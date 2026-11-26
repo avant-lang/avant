@@ -325,13 +325,19 @@ o=$(cd "$r" && TMPDIR=$w sh tools/test-map.sh --pick "$w/pickmap3" "$p1" "$p2" c
 [ -z "$o" ] && grep -q '^test-map.sh: compiler/x.av: 1 of 1 changed lines run by more than 50% of the test files' "$w/pick3.err"
 say map-pick-common $? "picked: $(echo "$o" | tr '\n' ' '); $(cat "$w/pick3.err")"
 
+# Every check from the line below to the end needs perf (the LangArena part
+# counts instructions, and change-check reads the counts): where perf cannot
+# count, each prints its skip line. The names are read from this script's own
+# `say NAME` lines below the line, never kept by hand, so a check added there
+# is skipped with the others and cannot be forgotten (tests/cases/test_tools.av
+# runs this script once with a perf that fails, which shows a check whose
+# name has no line).
+# NEEDS PERF FROM HERE
 perf_ok=0
 perf stat -x, -e instructions:u -o "$w/perf.txt" true > /dev/null 2>&1 && grep -q '^[0-9]' "$w/perf.txt" && perf_ok=1
-skip() { for n in "$@"; do echo "skip: $n: perf stat cannot count instructions here"; done; }
 if [ $perf_ok = 0 ]; then
-  skip check-map cache-la neutral-cache neutral-default-la check-first-kept check-kept check-rebuilt check-runtime check-failed check-worktree \
-    cache-la-base-refuses neutral-base-refuses check-base-refuses check-base-harness check-goldens-example check-goldens-golden check-map-none check-map-auto check-runner check-stem-prefix la-count-groups la-count-mem-parallel la-count-seeds check-hash-seeds check-hash-seeds-scope check-hash-seeds-forced la-count-fixed-path \
-    check-static-ok check-static-red check-runtime-skipped check-reuse check-reuse-off check-reuse-then-new
+  sed -n '/^# NEEDS PERF FROM HERE$/,$p' "$0" | grep -o 'say [a-z0-9-]* [$]' | sed 's/^say //; s/ [$]$//' | awk '!seen[$0]++' \
+    | while IFS= read -r n; do echo "skip: $n: perf stat cannot count instructions here"; done
   echo done; exit 0
 fi
 

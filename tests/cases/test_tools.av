@@ -42,6 +42,22 @@ fn tools_checks(c: Checks, what: String, code: Int, log: String, names: Array(St
   }
 }
 
+// A script run where a tool it needs is missing: every check must still
+// print its line, `ok` or `skip` (the skip it declares), and none fails.
+fn tools_declared(c: Checks, what: String, code: Int, log: String, names: Array(String)) {
+  text = fs.read(log) ?? ""
+  c.eq_int(code, 0, "${what}: the script ran to its end")
+  c.expect(text.contains("\ndone\n") || (text.size >= 5 && text[..5] == "done\n"), "${what}: the script printed every check")
+  missing = ""
+  for n in names {
+    got = tools_line(text, n)
+    if got != "ok" && !got.starts_with("skip: ${n}: ") {
+      missing = "${missing} ${n} (${got})"
+    }
+  }
+  c.expect(missing.size == 0, "${what}: every check printed ok or its skip:${missing}")
+}
+
 fn test_tools(c: Checks) {
   c.suite("tests/cases/test_tools.av")
   outer = gc_env_outer("")
@@ -173,6 +189,19 @@ fn test_tools(c: Checks) {
   jobs.push(HJob.new("/usr/bin/env", ["CC_RUNNER=${cc}-no-runner", "TEST_MAP=${cc}-no-map", "CC_BASE_LANGARENA=${cc}-no-harness", "CC_SEEDS=0", "LA_SEEDS=12", "/bin/sh", "${root}/tests/tools/change-check.sh", cc], "${cc}.log"))
   whats.push("base-cache.sh and change-check.sh")
   names.push(["cache-build", "cache-reuse", "cache-partial", "cache-concurrent", "digests-normalized", "prune-dry-run", "prune-removes-unread", "prune-keeps-read", "prune-keeps-in-use", "prune-after-reader", "prune-days-checked", "cache-read-stamp", "map-pick-carried", "map-pick-widened", "map-pick-unmapped", "map-pick-common", "cache-la", "neutral-cache", "neutral-default-la", "check-first-kept", "check-kept", "check-rebuilt", "check-runtime", "check-failed", "check-worktree", "cache-la-base-refuses", "neutral-base-refuses", "check-base-refuses", "check-base-harness", "check-map", "check-goldens-example", "check-goldens-golden", "check-map-none", "check-map-auto", "check-runner", "la-count-seeds", "la-count-fixed-path", "check-hash-seeds", "check-hash-seeds-scope", "check-hash-seeds-forced", "check-static-ok", "check-static-red", "check-runtime-skipped", "check-reuse", "check-reuse-off", "check-reuse-then-new"])
+  // The same script where perf cannot count (a hosted runner has no
+  // counters): a `perf` that fails, first on PATH. Every check of the list
+  // above must still print its line (a skip), so a check that needs perf
+  // and is not declared so fails here, on this machine, not first on CI.
+  ccn = "${scratch_dir()}/change-check-noperf"
+  mkdir_p("${ccn}-bin")
+  c.wrote(fs.write("${ccn}-bin/perf", "#!/bin/sh\necho 'perf: a stub that cannot count' >&2\nexit 1\n"), "change-check without perf: write the failing perf")
+  chmod_x("${ccn}-bin/perf")
+  path = process.env("PATH") ?? "/usr/bin:/bin"
+  noperf = jobs.size
+  jobs.push(HJob.new("/usr/bin/env", ["PATH=${ccn}-bin:${path}", "CC_RUNNER=${cc}-no-runner", "TEST_MAP=${cc}-no-map", "CC_BASE_LANGARENA=${cc}-no-harness", "CC_SEEDS=0", "LA_SEEDS=12", "/bin/sh", "${root}/tests/tools/change-check.sh", ccn], "${ccn}.log"))
+  whats.push("base-cache.sh and change-check.sh without perf")
+  names.push(names[names.size - 1])
   // The runtime's link check: a hidden function another object calls and
   // the exports file does not list fails the build, named.
   rl = "${scratch_dir()}/runtime-link"
@@ -235,7 +264,11 @@ fn test_tools(c: Checks) {
   // beyond wave-final-stop.sh's 10 s bound on a stop.
   run_jobs(jobs)
   for k in 0..jobs.size {
-    tools_checks(c, whats[k], jobs[k].code, jobs[k].log, names[k])
+    if k == noperf {
+      tools_declared(c, whats[k], jobs[k].code, jobs[k].log, names[k])
+    } else {
+      tools_checks(c, whats[k], jobs[k].code, jobs[k].log, names[k])
+    }
   }
 }
 
