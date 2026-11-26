@@ -8,6 +8,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Building the compiler](#building-the-compiler)
 - [The gate and the suite](#the-gate-and-the-suite)
 - [Checking a change](#checking-a-change)
+- [Generated programs: the differential](#generated-programs-the-differential)
 - [Checking the documentation](#checking-the-documentation)
 
 ## How the compiler works
@@ -81,6 +82,20 @@ These tools compare a change with its base on a machine shared by several checko
 | `sh tools/wave-final.sh OUT [BASE_STATS]` | the final evidence: the gate, the letters' sha256 and exports, the goldens in every mode, the GC statistics, the smoke test of the packed C′, the neutrality against the base cache (`WAVE_BASE`, read as its merge base with `HEAD`) and, with `WAVE_LA=1`, the LangArena timing and its table; one line per step in `OUT/SUMMARY.txt`. Its first step compiles every test file (`tools/cases-check.sh`; `WAVE_CASES_STOP=1` ends the run there when one is refused). It runs in a private `/tmp` (a mount namespace, as the gate), so its litter check sees only what it leaves |
 
 **The machine lock.** Instruction counts, builds, suites and the gate give the same verdict on a busy machine, so they run beside other work; only a timing needs the machine to itself. `wave-final.sh` with `WAVE_RUNNER` (the lock runner's command words) runs every step on the lock's shared side but the LangArena prod pass and its re-measure, which alone hold the whole machine; its `lock:` and `langarena:` lines say so and how long the machine was held. Without `WAVE_RUNNER`, the steps run under whatever lock the run was started with; a run started inside an exclusive lock runner (the whole machine for every step) says so in its first line and its `lock:` line. `WAVE_GROUP=1` takes the shared lock once for the shared steps instead of once a step: another checkout's timing that arrives meanwhile then waits for all of them instead of going first at the next step. Run `change-check.sh` and `base-cache.sh` on the shared side too.
+
+## Generated programs: the differential
+
+`tests/gen/gen.av` writes, from a seed, a well-typed program whose output the language fixes: integers of every width with their overflow, division, shift and conversion traps, floats, strings and slices, arrays (and loops that index them by their variable), hashes and sets walked in insertion order, a struct with methods, a class, linked lists and trees, an enum, a union, optionals and a failure type, closures that capture by reference, every loop form with `break` and `continue`, `switch` over integers, strings, the enum and the union, `defer`, and tasks (`spawn` joined in a fixed order, `.parallel`, a channel with one producer, a mutex several tasks add to). It leaves out what the language leaves open or what would make the output depend on more than the program: a NaN's sign and payload (a NaN prints `nan`, and no program reads a float's bits), the order tasks run in (a task prints nothing and its result is read by a join; the trap lines of two tasks are compared as a set), the order of a binary operator's operands (a call that prints is always a whole statement), a change to a walked container's size or order inside its walk, and time, randomness, the environment and addresses. Every program ends: functions call only earlier ones, every loop has a fixed bound, and the strings and arrays it stores are capped. About two programs in five also use the forms that can trap (an index, a slice, a divisor, a shift amount or a conversion out of range, a large literal), so about one in three ends in a trap.
+
+`tests/gen/gendiff.av` is the differential: each program is compiled `--debug`, `--release` and bare (`compile`'s default) in the verify mode (`AVANT_VERIFY=1`) and each binary is run plain and under `AVANT_GC_STRESS=1`, `AVANT_YOUNG_MB=1`, `AVANT_GC_VERIFY=1` and `AVANT_NURSERY=0`. Every side must give the same stdout, exit status and trap line. A side that fails names its stage, so two sides failing at different stages disagree even with equal statuses: for a compile, the front end, the MIR verifier, the emitter (LLVM refuses the text), LLVM, the link or the compiler itself; for a run, a trap, another status, a signal or the time limit. A program the front end refuses on every side is a refusal, a fault of the generator, counted and never run. A bare binary byte-identical to the `--release` one is not run again.
+
+| Command | What it gives |
+| --- | --- |
+| `sh tools/gen-diff.sh N SEED OUT` | programs `SEED` to `SEED+N-1` through the differential (`GEN_JOBS` at once, default the CPUs `ledger run` granted, else 4; `GEN_COMPILER`, default C′); `OUT/summary.txt` has the counts (programs, compiles, runs, agreements, refusals, compile failures, disagreements), the traps by kind and the programs using each feature, `OUT/results.tsv` one line per program, and each program that does not agree keeps its source, logs and outputs in `OUT/p<seed>/`, its reduced form in `OUT/reduced/<seed>/`. About 1.6 CPU-seconds a program |
+| `avant run tests/gen/gendiff.av -- gen SEED FILE` | the program of one seed, to reproduce a finding |
+| `avant run tests/gen/gendiff.av -- reduce FILE OUT` | shrinks a program whose sides disagree by its structure (whole statements and blocks removed, blocks unwrapped) while the same two sides still disagree in the same stages: `OUT/reduced.av` |
+
+`tests/cases/test_gen_diff.av` runs 24 programs from a fixed seed in every suite (about 46 CPU-seconds on four CPUs, 15 s of wall time alone), one check per program.
 
 ## Checking the documentation
 
