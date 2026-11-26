@@ -4,7 +4,7 @@ import std.fs
 import std.process
 
 // The fuzz corpora replayed: every target of tests/fuzz/ (a directory
-// with a target.av) is composed into its program by `tools/fuzz.sh
+// with a target.av, or one a level below) is composed into its program by `tools/fuzz.sh
 // --source`, compiled by the compiler under test (--debug, the kit's C
 // without the engine), and run over every file of its checked-in corpus
 // (`TARGET --replay tests/fuzz/TARGET/corpus`): each input libFuzzer kept
@@ -14,6 +14,8 @@ import std.process
 // its corpus and exit 0. Its time is the targets' compiles (one each, in
 // parallel) and the replays, under 30 s on this machine.
 
+// Every directory of tests/fuzz/ with a target.av, and every one a level
+// below (tests/fuzz/http/NAME, as "http/NAME"), sorted.
 fn targets(root: String): Array(String) {
   out: Array(String) = []
   names = fs.list("${root}/tests/fuzz") ?? empty_strs()
@@ -21,6 +23,14 @@ fn targets(root: String): Array(String) {
   for nm in names {
     if fs.exists("${root}/tests/fuzz/${nm}/target.av") {
       out.push(nm)
+    } else if fs.is_dir("${root}/tests/fuzz/${nm}") {
+      subs = fs.list("${root}/tests/fuzz/${nm}") ?? empty_strs()
+      subs.sort()
+      for sub in subs {
+        if fs.exists("${root}/tests/fuzz/${nm}/${sub}/target.av") {
+          out.push("${nm}/${sub}")
+        }
+      }
     }
   }
   out

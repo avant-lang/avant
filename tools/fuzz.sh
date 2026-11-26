@@ -10,7 +10,7 @@
 #                                           into DIR (what is compiled)
 #   sh tools/fuzz.sh --list                 the targets
 #
-# A target is tests/fuzz/TARGET/target.av (its property and its main, on
+# A target is tests/fuzz/TARGET/target.av, TARGET a name or GROUP/NAME (its property and its main, on
 # tests/fuzz/kit.av and kit.c) with its checked-in corpus in
 # tests/fuzz/TARGET/corpus/. What is compiled is the target's program
 # (--source): target.av with kit.av beside it, and after it every
@@ -73,10 +73,12 @@ usage() {
   exit 2
 }
 
+# A target is a directory of tests/fuzz/ with a target.av, or one a level
+# below (tests/fuzz/http/NAME, named http/NAME).
 list_targets() {
-  for d in "$root"/tests/fuzz/*/; do
-    [ -f "$d/target.av" ] && basename "$d"
-  done
+  (cd "$root/tests/fuzz" && for f in */target.av */*/target.av; do
+    [ -f "$f" ] && dirname "$f"
+  done)
 }
 
 [ $# -ge 1 ] || usage
