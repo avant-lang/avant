@@ -364,9 +364,11 @@ grep -q '^langarena: files 2 ll-same 2 LL-DIFF 0 ' "$w/neutral2/summary.txt" && 
 say neutral-default-la $? "$(grep '^langarena' "$w/neutral2/summary.txt" 2>/dev/null); left in TMPDIR: $(ls "$w/tmp" | tr '\n' ' ')"
 
 # Sections 16 to 22 need none of 6 to 15's commits: they run at once beside
-# them, in a copy of the fake repository as it stands here with a cache of its
-# own, their lines printed after these.
+# them, in two parts (16 to 19, and 20 to 22, which need none of 16 to 19's
+# commits either), each in a copy of the fake repository as it stands here
+# with a cache of its own, their lines printed after these.
 cp -a "$w/repo" "$w/repo-b" && mkdir -p "$w/cache-b"
+cp -a "$w/repo" "$w/repo-c" && mkdir -p "$w/cache-c"
 (
 r=$w/repo-b/avant
 BASE_CACHE="$w/cache-b" STUB_BUILDS="$w/builds-b"; export BASE_CACHE STUB_BUILDS
@@ -453,6 +455,12 @@ say check-hash-seeds-scope $? "$(grep 'hash seeds' "$w/cc19/cache.txt" | cut -c1
 (cd "$r" && CC_SEEDS=2 TEST_MAP=none sh tools/change-check.sh HEAD~2 HEAD "$w/cc19b" < /dev/null > "$w/cc19b.log" 2>&1)
 [ "$(awk -F'\t' '{ print split($6, c, ",") }' "$w/cc19b/01-"*/ins.seeds.tsv "$w/cc19b/02-"*/ins.seeds.tsv | sort -u)" = 2 ] && grep -q '^hash seeds: every commit under 2 seeds' "$w/cc19b/cache.txt"
 say check-hash-seeds-forced $? "$(grep 'hash seeds' "$w/cc19b/cache.txt" | cut -c1-120)"
+) > "$w/part-b.out" 2>&1 &
+part_b=$!
+(
+r=$w/repo-c/avant
+BASE_CACHE="$w/cache-c" STUB_BUILDS="$w/builds-c"; export BASE_CACHE STUB_BUILDS
+row() { grep -F "| $1 |" "$t" 2>/dev/null; }
 
 # 20. The static column: the gate's seconds-long checks with the commit's own
 # tools (here tools/no-ledger-refs.sh alone; the others are not in the fake).
@@ -498,60 +506,16 @@ third() { grep -F '| reuse: a third |' "$1" | cut -d'|' -f3-8; }
 [ $rd -eq 0 ] && [ "$(grep -c '| reused |$' "$w/cc22d/table.md")" = 2 ] && [ -n "$(third "$w/cc22d/table.md")" ] && [ "$(third "$w/cc22d/table.md")" = "$(third "$w/cc22e/table.md")" ] \
   && [ -e "$(ls -d "$w/cc22d/03-"*)/letters-previous.log" ]
 say check-reuse-then-new $? "rd=$rd $(third "$w/cc22d/table.md") / $(third "$w/cc22e/table.md")"
-) > "$w/part-b.out" 2>&1 &
-part_b=$!
+) > "$w/part-c.out" 2>&1 &
+part_c=$!
 
-# 6. change-check over five commits after the third.
-b=$(git -C "$r" rev-parse HEAD)
-echo '# a note' >> "$r/tools/gcstats.sh"; g add -A && g commit -q -m 'a tool changed'
-echo 'other, again' > "$r/tests/cases/test_other.av"; g add -A && g commit -q -m 'a test changed'
-echo 'v2' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler changed'
-echo 'r2' > "$r/runtime/rt.txt"; g add -A && g commit -q -m 'the runtime changed'
-printf 'import std.m\nFAILME\n' > "$r/tests/cases/test_m.av"; g add -A && g commit -q -m 'a test fails'
-(cd "$r" && TEST_MAP=none sh tools/change-check.sh "$b" HEAD "$w/cc" < /dev/null > "$w/cc.log" 2>&1); rc=$?
-t=$w/cc/table.md
+# Sections 8 to 15 need none of 6 and 7's commits either: a third copy, at
+# once beside them.
+cp -a "$w/repo" "$w/repo-d" && mkdir -p "$w/cache-d"
+(
+r=$w/repo-d/avant
+BASE_CACHE="$w/cache-d" STUB_BUILDS="$w/builds-d"; export BASE_CACHE STUB_BUILDS
 row() { grep -F "| $1 |" "$t" 2>/dev/null; }
-row 'a tool changed' | grep -q '| 1 | kept | none matched | 0 | - (no rebuild) | - |'
-say check-first-kept $? "$(row 'a tool changed')"
-row 'a test changed' | grep -q '| 1 | kept | 0 failed, 1 passed: test_other | 1: tests/cases/test_other.av | - (no rebuild) | - |'
-say check-kept $? "$(row 'a test changed')"
-row 'the compiler changed' | grep -q '| 1 | rebuilt | none matched | 10: .* | 2: a.av, b.av | a [0-9.]*, b [0-9.]* |'
-say check-rebuilt $? "$(row 'the compiler changed')"
-row 'the runtime changed' | grep -q '| 1 | rebuilt | none matched | 0 | 0 | a [0-9.]*, b [0-9.]* |'
-say check-runtime $? "$(row 'the runtime changed')"
-[ $rc -eq 1 ] && row 'a test fails' | grep -q '| FAILED (rc=1) 1 failed, 0 passed: test_m |'
-say check-failed $? "rc=$rc $(row 'a test fails') $(tail -n 3 "$w/cc.log" | tr '\n' ';')"
-[ ! -e "$w/cc/work" ] && [ "$(git -C "$r" worktree list | wc -l)" = 1 ]; say check-worktree $? "$(git -C "$r" worktree list | tr '\n' ';')"
-
-# 7. A base that refuses the caller's LangArena tasks: the tasks gain a
-# spelling only a tree with lib/spell knows, and the head adds lib/spell.
-nb=$(git -C "$r" rev-parse HEAD)
-mkdir -p "$w/oldla"; (cd "$r/langarena" && tar --exclude=./tmp -cf - .) | tar -xf - -C "$w/oldla"
-for x in a b; do echo NEWSPELL >> "$r/langarena/tasks/$x.av"; done
-: > "$r/lib/spell"; g add -A && g commit -q -m 'a new spelling'
-lap=$(cd "$r" && sh tools/base-cache.sh --la "$nb" 2> "$w/la-refused.err" < /dev/null); rc=$?
-[ $rc -eq 0 ] && [ -f "$lap/COMPLETE" ] && grep -q '^refused	2	2$' "$lap/refused.txt" \
-  && grep -q '^first	a.av	error: unknown spelling NEWSPELL in a.av$' "$lap/refused.txt" && [ "$(grep -c '	compile-failed	' "$lap/ins.tsv")" = 2 ]
-say cache-la-base-refuses $? "rc=$rc $(tr '\n' ';' < "$lap/refused.txt" 2>/dev/null) $(tail -n 3 "$w/la-refused.err" | tr '\n' ';')"
-(cd "$r" && sh tools/letters.sh > /dev/null 2>&1 < /dev/null)
-git -C "$r" diff --name-only "$nb" HEAD > "$w/changed2.txt"
-NEUTRAL_CHANGED="$w/changed2.txt" sh "$r/tools/neutral.sh" "$(dirname "$lap")" "$r" "$w/neutral3" < /dev/null > "$w/neutral3.log" 2>&1; rc=$?
-[ $rc -eq 0 ] && grep -q '^sources: files 13 ll-same 10 LL-DIFF 0 refused-same 1 refused-msg 0 STATUS 0 new 0 changed 0 not-comparable 2 ' "$w/neutral3/summary.txt" \
-  && grep -q '^langarena: files 2 ll-same 0 LL-DIFF 0 refused-same 0 refused-msg 0 STATUS 0 new 0 changed 0 not-comparable 2 ' "$w/neutral3/summary.txt" \
-  && grep -qx 'langarena: not comparable: the base refuses 2 of 2 (first message: a.av: error: unknown spelling NEWSPELL in a.av); the sources corpus is judged alone' "$w/neutral3/summary.txt" \
-  && [ "$(grep -c '^not-comparable ' "$w/neutral3/la-result.txt")" = 2 ]
-say neutral-base-refuses $? "rc=$rc $(tr '\n' ';' < "$w/neutral3/summary.txt" 2>/dev/null) $(tail -n 2 "$w/neutral3.log" | tr '\n' ';')"
-(cd "$r" && TEST_MAP=none sh tools/change-check.sh "$nb" HEAD "$w/cc2" < /dev/null > "$w/cc2.log" 2>&1); rc=$?
-[ $rc -eq 0 ] && grep -F '| a new spelling |' "$w/cc2/table.md" | grep -q '| 2: a.av, b.av | a new (the base refused it), b new (the base refused it) |'
-say check-base-refuses $? "rc=$rc $(grep -F '| a new spelling |' "$w/cc2/table.md" 2>/dev/null) $(tail -n 3 "$w/cc2.log" | tr '\n' ';')"
-echo 'task c' > "$r/langarena/tasks/c.av"
-(cd "$r" && TEST_MAP=none CC_BASE_LANGARENA="$w/oldla" sh tools/change-check.sh "$nb" HEAD "$w/cc4" < /dev/null > "$w/cc4.log" 2>&1); rc=$?
-rm -f "$r/langarena/tasks/c.av"
-[ $rc -eq 0 ] && grep -F '| a new spelling |' "$w/cc4/table.md" | grep -q "| 3: a.av, b.av, c.av | a [0-9][0-9.]*, b [0-9][0-9.]*, c new (not a program of the base's harness) |" \
-  && ! grep -F '| a new spelling |' "$w/cc4/table.md" | grep -q 'refused\|OUTPUT' \
-  && grep -q "^langarena: the base refuses 2 of this checkout's programs; the base's side read from its own harness $w/oldla " "$w/cc4/cache.txt"
-say check-base-harness $? "rc=$rc $(grep -F '| a new spelling |' "$w/cc4/table.md" 2>/dev/null) $(cat "$w/cc4/cache.txt" 2>/dev/null | tr '\n' ';') $(tail -n 3 "$w/cc4.log" | tr '\n' ';')"
-
 # 8. change-check with a test map: the map's test file joins the ones by
 # name, and the cell says which came from the map.
 mkdir -p "$w/map2/hits"; printf 'tree: %s\n' "$(git -C "$r" rev-parse 'HEAD^{tree}')" > "$w/map2/MANIFEST"; : > "$w/map2/COMPLETE"
@@ -641,6 +605,62 @@ t=$w/cc7/table.md
 row 'the ffi lowering' | grep -q '| 0 failed, 2 passed: test_ffi test_ffi_llvm |' && ! row 'a library file of that name' | grep -q 'test_ffi'
 say check-stem-prefix $? "$(row 'the ffi lowering'); $(row 'a library file of that name')"
 
+) > "$w/part-d.out" 2>&1 &
+part_d=$!
+
+# 6. change-check over five commits after the third.
+b=$(git -C "$r" rev-parse HEAD)
+echo '# a note' >> "$r/tools/gcstats.sh"; g add -A && g commit -q -m 'a tool changed'
+echo 'other, again' > "$r/tests/cases/test_other.av"; g add -A && g commit -q -m 'a test changed'
+echo 'v2' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler changed'
+echo 'r2' > "$r/runtime/rt.txt"; g add -A && g commit -q -m 'the runtime changed'
+printf 'import std.m\nFAILME\n' > "$r/tests/cases/test_m.av"; g add -A && g commit -q -m 'a test fails'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh "$b" HEAD "$w/cc" < /dev/null > "$w/cc.log" 2>&1); rc=$?
+t=$w/cc/table.md
+row() { grep -F "| $1 |" "$t" 2>/dev/null; }
+row 'a tool changed' | grep -q '| 1 | kept | none matched | 0 | - (no rebuild) | - |'
+say check-first-kept $? "$(row 'a tool changed')"
+row 'a test changed' | grep -q '| 1 | kept | 0 failed, 1 passed: test_other | 1: tests/cases/test_other.av | - (no rebuild) | - |'
+say check-kept $? "$(row 'a test changed')"
+row 'the compiler changed' | grep -q '| 1 | rebuilt | none matched | 10: .* | 2: a.av, b.av | a [0-9.]*, b [0-9.]* |'
+say check-rebuilt $? "$(row 'the compiler changed')"
+row 'the runtime changed' | grep -q '| 1 | rebuilt | none matched | 0 | 0 | a [0-9.]*, b [0-9.]* |'
+say check-runtime $? "$(row 'the runtime changed')"
+[ $rc -eq 1 ] && row 'a test fails' | grep -q '| FAILED (rc=1) 1 failed, 0 passed: test_m |'
+say check-failed $? "rc=$rc $(row 'a test fails') $(tail -n 3 "$w/cc.log" | tr '\n' ';')"
+[ ! -e "$w/cc/work" ] && [ "$(git -C "$r" worktree list | wc -l)" = 1 ]; say check-worktree $? "$(git -C "$r" worktree list | tr '\n' ';')"
+
+# 7. A base that refuses the caller's LangArena tasks: the tasks gain a
+# spelling only a tree with lib/spell knows, and the head adds lib/spell.
+nb=$(git -C "$r" rev-parse HEAD)
+mkdir -p "$w/oldla"; (cd "$r/langarena" && tar --exclude=./tmp -cf - .) | tar -xf - -C "$w/oldla"
+for x in a b; do echo NEWSPELL >> "$r/langarena/tasks/$x.av"; done
+: > "$r/lib/spell"; g add -A && g commit -q -m 'a new spelling'
+lap=$(cd "$r" && sh tools/base-cache.sh --la "$nb" 2> "$w/la-refused.err" < /dev/null); rc=$?
+[ $rc -eq 0 ] && [ -f "$lap/COMPLETE" ] && grep -q '^refused	2	2$' "$lap/refused.txt" \
+  && grep -q '^first	a.av	error: unknown spelling NEWSPELL in a.av$' "$lap/refused.txt" && [ "$(grep -c '	compile-failed	' "$lap/ins.tsv")" = 2 ]
+say cache-la-base-refuses $? "rc=$rc $(tr '\n' ';' < "$lap/refused.txt" 2>/dev/null) $(tail -n 3 "$w/la-refused.err" | tr '\n' ';')"
+(cd "$r" && sh tools/letters.sh > /dev/null 2>&1 < /dev/null)
+git -C "$r" diff --name-only "$nb" HEAD > "$w/changed2.txt"
+NEUTRAL_CHANGED="$w/changed2.txt" sh "$r/tools/neutral.sh" "$(dirname "$lap")" "$r" "$w/neutral3" < /dev/null > "$w/neutral3.log" 2>&1; rc=$?
+[ $rc -eq 0 ] && grep -q '^sources: files 13 ll-same 10 LL-DIFF 0 refused-same 1 refused-msg 0 STATUS 0 new 0 changed 0 not-comparable 2 ' "$w/neutral3/summary.txt" \
+  && grep -q '^langarena: files 2 ll-same 0 LL-DIFF 0 refused-same 0 refused-msg 0 STATUS 0 new 0 changed 0 not-comparable 2 ' "$w/neutral3/summary.txt" \
+  && grep -qx 'langarena: not comparable: the base refuses 2 of 2 (first message: a.av: error: unknown spelling NEWSPELL in a.av); the sources corpus is judged alone' "$w/neutral3/summary.txt" \
+  && [ "$(grep -c '^not-comparable ' "$w/neutral3/la-result.txt")" = 2 ]
+say neutral-base-refuses $? "rc=$rc $(tr '\n' ';' < "$w/neutral3/summary.txt" 2>/dev/null) $(tail -n 2 "$w/neutral3.log" | tr '\n' ';')"
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh "$nb" HEAD "$w/cc2" < /dev/null > "$w/cc2.log" 2>&1); rc=$?
+[ $rc -eq 0 ] && grep -F '| a new spelling |' "$w/cc2/table.md" | grep -q '| 2: a.av, b.av | a new (the base refused it), b new (the base refused it) |'
+say check-base-refuses $? "rc=$rc $(grep -F '| a new spelling |' "$w/cc2/table.md" 2>/dev/null) $(tail -n 3 "$w/cc2.log" | tr '\n' ';')"
+echo 'task c' > "$r/langarena/tasks/c.av"
+(cd "$r" && TEST_MAP=none CC_BASE_LANGARENA="$w/oldla" sh tools/change-check.sh "$nb" HEAD "$w/cc4" < /dev/null > "$w/cc4.log" 2>&1); rc=$?
+rm -f "$r/langarena/tasks/c.av"
+[ $rc -eq 0 ] && grep -F '| a new spelling |' "$w/cc4/table.md" | grep -q "| 3: a.av, b.av, c.av | a [0-9][0-9.]*, b [0-9][0-9.]*, c new (not a program of the base's harness) |" \
+  && ! grep -F '| a new spelling |' "$w/cc4/table.md" | grep -q 'refused\|OUTPUT' \
+  && grep -q "^langarena: the base refuses 2 of this checkout's programs; the base's side read from its own harness $w/oldla " "$w/cc4/cache.txt"
+say check-base-harness $? "rc=$rc $(grep -F '| a new spelling |' "$w/cc4/table.md" 2>/dev/null) $(cat "$w/cc4/cache.txt" 2>/dev/null | tr '\n' ';') $(tail -n 3 "$w/cc4.log" | tr '\n' ';')"
+
 wait "$part_b"
-cat "$w/part-b.out"
+wait "$part_c"
+wait "$part_d"
+cat "$w/part-b.out" "$w/part-c.out" "$w/part-d.out"
 echo done
