@@ -2,6 +2,45 @@ import harness
 import std.fs
 import std.process
 
+// The first `n` CPUs this process may use, from its own affinity mask
+// (`Cpus_allowed_list` in /proc/self/status), as a list `taskset -c` takes
+// ("5" or "4,5,6,7"); "" when the mask holds fewer than `n` CPUs or cannot
+// be read. A fixed number such as CPU 0 is not in every mask: a container's
+// cpuset or a run pinned to other CPUs excludes it, and `taskset` then
+// fails for that reason alone.
+fn ut_allowed_cpus(n: Int): String {
+  out = ""
+  got = 0
+  if st = fs.read("/proc/self/status") {
+    for line in st.split("\n") {
+      if line.starts_with("Cpus_allowed_list:") {
+        list = line["Cpus_allowed_list:".size..line.size].strip()
+        for part in list.split(",") {
+          bounds = part.split("-")
+          lo = bounds[0].to_i() ?? -1
+          hi = lo
+          if bounds.size > 1 {
+            hi = bounds[1].to_i() ?? -1
+          }
+          k = lo
+          while lo >= 0 && k <= hi && got < n {
+            if got > 0 {
+              out = out + ","
+            }
+            out = out + "${k}"
+            got += 1
+            k += 1
+          }
+        }
+      }
+    }
+  }
+  if got < n {
+    return ""
+  }
+  out
+}
+
 fn ut_quote(s: String): String {
   b = Buf.new()
   b.push_str("'")
@@ -739,7 +778,7 @@ fn test_user_test(c: Checks) {
     c.expect(ms >= left_hi && ms >= right_hi, "exclusive file does not overlap other files")
 
     // --jobs defaults to the CPUs the process may
-    // use. Under `taskset -c 0` it is one, so the two files of a pair that
+    // use. Under `taskset` to one CPU (the first the mask allows) it is one, so the two files of a pair that
     // wait up to a second for each other run one after the other: the first
     // never sees the second start. (Before, it was the online processors,
     // and the two ran at once.)
@@ -750,10 +789,12 @@ fn test_user_test(c: Checks) {
     _ = fs.write("${one}/tests/test_a.av", ut_sub(ut_fill_name(ut_fill(pair, one), "a"), "OTHER", "b"))
     _ = fs.write("${one}/tests/test_b.av", ut_sub(ut_fill_name(ut_fill(pair, one), "b"), "OTHER", "a"))
     one_rc = "${root}/onecpu.rc"
-    one_sh = "#!/bin/sh\ncd ${ut_quote(one)} && /usr/bin/taskset -c 0 ${ut_quote(compiler)} test > ${ut_quote(root)}/onecpu.log 2>&1; echo $? > ${ut_quote(one_rc)}\n"
-    c.eq_int(ut_sh(one_sh, one_rc), 0, "the pair under taskset -c 0 exits 0")
+    one_cpu = ut_allowed_cpus(1)
+    c.expect(one_cpu.size > 0, "the process's affinity mask names a CPU")
+    one_sh = "#!/bin/sh\ncd ${ut_quote(one)} && /usr/bin/taskset -c ${one_cpu} ${ut_quote(compiler)} test > ${ut_quote(root)}/onecpu.log 2>&1; echo $? > ${ut_quote(one_rc)}\n"
+    c.eq_int(ut_sh(one_sh, one_rc), 0, "the pair under taskset to one CPU exits 0")
     c.expect(fs.exists("${one}/a.start") && fs.exists("${one}/b.start"), "both files of the pair ran")
-    c.expect(!(fs.exists("${one}/a.met") && fs.exists("${one}/b.met")), "under taskset -c 0 the default --jobs is 1: the pair ran one after the other")
+    c.expect(!(fs.exists("${one}/a.met") && fs.exists("${one}/b.met")), "under taskset to one CPU the default --jobs is 1: the pair ran one after the other")
 
     // [test] first: with one job, the listed file compiles and runs
     // before the next file compiles (no phase barrier), so its ok line
