@@ -2987,6 +2987,8 @@ typedef struct HeadScan {
   int upgrade;
   int ws_key;
   int ws_version;
+  /* More than one Connection line: the list is read from every one. */
+  int connection_more;
 } HeadScan;
 
 /* The seam between the bytes and the server: a request head, the length
@@ -3019,7 +3021,7 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   h->minor_version = 0;
   h->content_length = 0;
   h->has_cl = 0;
-  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1};
+  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0};
   req->num_headers = HTTP_MAX_HEADERS;
   h->pret = phr_parse_request(at, len, &req->method, &req->method_len, &req->target,
                               &req->target_len, &h->minor_version, req->headers,
@@ -3027,7 +3029,10 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   if (h->pret == -2) {
     return len > HTTP_MAX_HEADER_BLOCK ? 400 : HTTP_HEAD_PARTIAL;
   }
-  if (h->pret < 0) {
+  if (h->pret < 0 || h->pret > HTTP_MAX_HEADER_BLOCK) {
+    /* A head past the limit is refused whether it arrives in parts (above)
+     * or in one read: the loop's receive buffer is 512 KiB, so a whole
+     * head of up to that much used to be taken. */
     return 400;
   }
   /* One pass over the header lines. Every Content-Length line is
@@ -3043,18 +3048,22 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
    * (identical or not), and a Host continued on a folded line is an
    * invalid value, as is one that is not uri-host [ ":" port ]; a
    * request that names two hosts is read one way here and maybe the
-   * other way by a proxy or a virtual-host router in front. */
+   * other way by a proxy or a virtual-host router in front. A line
+   * continued on the next (obs-fold, the parser's line without a name) is
+   * refused wherever it is: RFC 9112 5.2 has a server reject it with 400
+   * or replace it with spaces, and it used to reach the handler as a line
+   * without a name, the value cut where a proxy that unfolds reads it
+   * whole. */
   for (hi = 0; hi < req->num_headers; hi++) {
     const char *nm = req->headers[hi].name;
     size_t nl = req->headers[hi].name_len;
     if (!nm) {
-      continue;
+      return 400;
     }
     switch (nl) {
       case 4:
         if (ascii_ieq(nm, nl, "Host", 4)) {
-          if (++hosts > 1 || (hi + 1 < req->num_headers && !req->headers[hi + 1].name) ||
-              !http_host_valid(req->headers[hi].value, req->headers[hi].value_len)) {
+          if (++hosts > 1 || !http_host_valid(req->headers[hi].value, req->headers[hi].value_len)) {
             return 400;
           }
         }
@@ -3070,15 +3079,18 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
         }
         break;
       case 10:
-        if (h->hs.connection < 0 && ascii_ieq(nm, nl, "Connection", 10)) {
-          h->hs.connection = (int)hi;
+        if (ascii_ieq(nm, nl, "Connection", 10)) {
+          if (h->hs.connection < 0) {
+            h->hs.connection = (int)hi;
+          } else {
+            h->hs.connection_more = 1;
+          }
         }
         break;
       case 14:
         if (ascii_ieq(nm, nl, "Content-Length", 14)) {
           long one = 0;
-          if ((hi + 1 < req->num_headers && !req->headers[hi + 1].name) ||
-              !parse_content_length(req->headers[hi].value, req->headers[hi].value_len, &one) ||
+          if (!parse_content_length(req->headers[hi].value, req->headers[hi].value_len, &one) ||
               h->has_cl) {
             return 400;
           }
@@ -3111,39 +3123,88 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   return 0;
 }
 
+/* Whether a Connection value (a comma-separated list, RFC 9110 7.6.1)
+ * holds the token tok, compared without case: "closed" is not "close". */
+static inline __attribute__((always_inline)) int
+token_list_has(const char *v, size_t vl, const char *tok, size_t tl) {
+  size_t i = 0;
+  while (i < vl) {
+    size_t start, end;
+    while (i < vl && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) {
+      i++;
+    }
+    start = i;
+    while (i < vl && v[i] != ',') {
+      i++;
+    }
+    end = i;
+    while (end > start && (v[end - 1] == ' ' || v[end - 1] == '\t')) {
+      end--;
+    }
+    if (end > start && ascii_ieq(v + start, end - start, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Whether the request's Connection list, from every Connection line,
+ * holds tok. */
+static int http_head_connection_has(const AvantHttpReq *req, const HttpHead *h,
+                                    const char *tok, size_t tl) {
+  size_t i;
+  if (h->hs.connection < 0) {
+    return 0;
+  }
+  if (token_list_has(req->headers[h->hs.connection].value,
+                     req->headers[h->hs.connection].value_len, tok, tl)) {
+    return 1;
+  }
+  if (!h->hs.connection_more) {
+    return 0;
+  }
+  for (i = (size_t)h->hs.connection + 1; i < req->num_headers; i++) {
+    if (ascii_ieq(req->headers[i].name, req->headers[i].name_len, "Connection", 10) &&
+        token_list_has(req->headers[i].value, req->headers[i].value_len, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* Whether the connection stays open after the answer: HTTP/1.1's default
- * or 1.0's, then the Connection header's close or keep-alive. */
+ * or 1.0's, then the Connection list's close or keep-alive (close wins).
+ * The list is read by its tokens, from every Connection line: a value
+ * was searched for the words, so "Connection: closed" closed, and a
+ * second line was not read, so a close in it was missed. */
 static inline __attribute__((always_inline)) int
 http_head_keep_alive(const AvantHttpReq *req, const HttpHead *h) {
   int keep_alive = h->minor_version == 1;
   if (h->hs.connection >= 0) {
-    const char *v = req->headers[h->hs.connection].value;
-    size_t vl = req->headers[h->hs.connection].value_len;
-    if (ascii_ieq_contains(v, vl, "close")) {
+    if (http_head_connection_has(req, h, "close", 5)) {
       keep_alive = 0;
-    } else if (ascii_ieq_contains(v, vl, "keep-alive")) {
+    } else if (http_head_connection_has(req, h, "keep-alive", 10)) {
       keep_alive = 1;
     }
   }
   return keep_alive;
 }
 
-/* WebSocket upgrade: a request carrying an Upgrade header naming
- * websocket must be a well-formed RFC 6455 handshake (GET, HTTP/1.1,
- * Connection: upgrade, version 13, a valid key) or it is answered 400.
+/* WebSocket upgrade: a request whose Upgrade list names websocket must
+ * be a well-formed RFC 6455 handshake (GET, HTTP/1.1, upgrade in its
+ * Connection list, version 13, a valid key) or it is answered 400.
  * 0: not an upgrade; 1: a well-formed handshake; -1: a malformed one. */
 static inline __attribute__((always_inline)) int
 http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
   const HeadScan *hs = &h->hs;
   int ok = 1;
   if (hs->upgrade < 0 ||
-      !ascii_ieq_contains(req->headers[hs->upgrade].value, req->headers[hs->upgrade].value_len, "websocket")) {
+      !token_list_has(req->headers[hs->upgrade].value, req->headers[hs->upgrade].value_len, "websocket", 9)) {
     return 0;
   }
   if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
   if (h->minor_version != 1) { ok = 0; }
-  if (hs->connection < 0 ||
-      !ascii_ieq_contains(req->headers[hs->connection].value, req->headers[hs->connection].value_len, "upgrade")) {
+  if (!http_head_connection_has(req, h, "upgrade", 7)) {
     ok = 0;
   }
   if (hs->ws_version < 0 ||

@@ -19,7 +19,8 @@
  * Avant's verdict (`ok HEAD+BODY keep|close`, `partial-head`,
  * `partial-body`, or the refusing status), class is `agree` or the reading
  * of a disagreement (`avant-wrong`, `llhttp-lenient`, `choice`), and the
- * request is written with C escapes (\r \n \t \\ \xHH). Lines starting
+ * request is written with C escapes (\r \n \t \\ \xHH, and \*N; for N
+ * more of the byte before). Lines starting
  * with # are comments. */
 #include <stdint.h>
 #include <stdio.h>
@@ -166,6 +167,14 @@ static size_t unescape(const char *s, char *out) {
           out[n++] = (char)v;
           break;
         }
+        case '*': {
+          /* \*N; : the byte before, N more times. */
+          long k = strtol(s + 1, (char **)&s, 10);
+          char c = n ? out[n - 1] : ' ';
+          if (*s == ';') { s++; }
+          while (k-- > 0) { out[n++] = c; }
+          break;
+        }
         default: out[n++] = *s++; break;
       }
     } else {
@@ -200,8 +209,8 @@ static char *trim(char *s) {
 
 static int run_cases(const char *path, int check) {
   FILE *f = fopen(path, "r");
-  char line[65536];
-  static char req[65536];
+  static char line[65536];
+  static char req[1 << 20];
   int bad = 0, n = 0, agree = 0, differ = 0;
   if (!f) {
     fprintf(stderr, "diff: cannot read %s\n", path);

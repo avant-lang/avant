@@ -49,7 +49,7 @@ te-not-last-chunked | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encod
 # te-10: RFC 9112 6.1: a Transfer-Encoding in an HTTP/1.0 message is faulty framing; llhttp applies it.
 te-10 | 411 | llhttp-lenient | POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n
 te-space-before-colon | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\nContent-Length: 5\r\n\r\nhello
-te-folded | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n chunked\r\nContent-Length: 5\r\n\r\nhello
+te-folded | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n chunked\r\nContent-Length: 5\r\n\r\nhello
 te-empty | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\nContent-Length: 5\r\n\r\nhello
 # Host (RFC 9112 3.2: exactly one in HTTP/1.1, a valid uri-host).
 # no-host: RFC 9112 3.2: a server answers 400 to an HTTP/1.1 request without Host; llhttp leaves Host to its caller.
@@ -94,17 +94,23 @@ value-nul | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n
 value-cr | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n
 value-del | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\x7fb\r\n\r\n
 value-obs-text | ok 34+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nX: \x80\xff\r\n\r\n
-# fold: RFC 9112 5.2: a server MUST reject a request with obs-fold (400) or replace it with spaces; Avant handed the continuation to the handler as a line without a name.
-fold | ok 37+0 keep | avant-wrong | GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n
+# fold: RFC 9112 5.2: a server rejects obs-fold (400) or replaces it with spaces; Avant rejects it on any line.
+fold | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n
 first-line-folded | 400 | agree | GET / HTTP/1.1\r\n X: a\r\nHost: a\r\n\r\n
 # Connection and upgrades.
 conn-close-keep | ok 58+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: close, keep-alive\r\n\r\n
 conn-keep-close | ok 58+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, close\r\n\r\n
-# conn-closed: Connection is a list of tokens (RFC 9110 7.6.1) and "closed" is not "close"; Avant read a substring (safe: it closes).
-conn-closed | ok 47+0 close | avant-wrong | GET / HTTP/1.1\r\nHost: a\r\nConnection: closed\r\n\r\n
-# conn-two-lines: two Connection lines are one list (RFC 9110 5.3); Avant read the first line only, so a close on the second was missed.
-conn-two-lines | ok 67+0 keep | avant-wrong | GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nConnection: close\r\n\r\n
-ws | ok 142+0 keep | agree | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n
+# Connection is a list of tokens (RFC 9110 7.6.1), read from every line.
+conn-closed | ok 47+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: closed\r\n\r\n
+conn-two-lines | ok 67+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nConnection: close\r\n\r\n
+conn-spaces | ok 52+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection:  x , Close \r\n\r\n
+conn-10-keep-closed | ok 43+0 close | agree | GET / HTTP/1.0\r\nConnection: keep-alived\r\n\r\n
+ok 142+0 keep | agree | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n
 # ws-bad-key: the handshake is RFC 6455 4.2.1 and the server checks it; the parser does not.
 ws-bad-key | 400 | llhttp-lenient | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n
+ws-upgrade-list | ok 159+0 keep | agree | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: h2c, websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n
 upgrade-h2c | ok 62+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n
+# The head's limit: 16 KiB, whether the head arrives whole or in parts.
+head-at-limit | ok 16384+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\*16351;\r\n\r\n
+# head-over-limit: llhttp has no limit of its own (Node sets 16 KiB above it); Avant refuses a head over 16 KiB however it arrives.
+head-over-limit | 400 | llhttp-lenient | GET / HTTP/1.1\r\nHost: a\r\nX: a\*16352;\r\n\r\n
