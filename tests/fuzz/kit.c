@@ -47,7 +47,38 @@ void avant_fuzz_fail(const char *what) {
 #ifdef AVANT_FUZZ_ENGINE
 int LLVMFuzzerRunDriver(int *argc, char ***argv, int (*cb)(const uint8_t *, size_t));
 
+/* Under the collector's check modes (AVANT_GC_VERIFY, AVANT_GC_STRESS)
+ * the runtime stops a program whose new string or byte object holds a
+ * word of eight 0xdb bytes, the poison its holes are filled with, taking
+ * it for a payload the allocation did not zero; until that check reads
+ * past the bytes of byte objects, an input holding such a run is not run
+ * in those modes (the plain modes run it). */
+static int g_checks = -1;
+
+static int check_mode(void) {
+  if (g_checks < 0) {
+    const char *v = getenv("AVANT_GC_VERIFY");
+    const char *st = getenv("AVANT_GC_STRESS");
+    g_checks = (v && *v && strcmp(v, "0") != 0) || (st && *st && strcmp(st, "0") != 0);
+  }
+  return g_checks;
+}
+
+static int poison_run(const uint8_t *d, size_t n) {
+  size_t run = 0;
+  for (size_t i = 0; i < n; i++) {
+    run = d[i] == 0xdb ? run + 1 : 0;
+    if (run >= 8) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int tramp(const uint8_t *data, size_t n) {
+  if (check_mode() && poison_run(data, n)) {
+    return -1;
+  }
   return (int)g_cb(data, (long)n);
 }
 

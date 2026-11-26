@@ -138,6 +138,12 @@ def mutate(rng, files, pool, max_nest):
             lines.insert(k, olines[rng.randrange(len(olines))])
             toks = tokens(b"\n".join(lines))
         else:
+            # Nesting goes around a value (a number or a name) where it
+            # can: the depth reaches the parser and the checker, not only
+            # a syntax error.
+            vals = [j for j in sig if re.match(rb"[0-9A-Za-z_]", toks[j])]
+            if vals:
+                i = vals[rng.randrange(len(vals))]
             o, c = NESTS[rng.randrange(len(NESTS))]
             depth = rng.choice([8, 64, 300, 1000, max_nest])
             toks[i] = o * depth + toks[i] + c * depth

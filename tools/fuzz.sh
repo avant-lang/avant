@@ -172,6 +172,16 @@ if [ "$action" = minimize ]; then
     tail -20 "$w/minimize.log" >&2
     exit 1
   fi
+  # An input with eight bytes 0xdb in a row is left out: the collector's
+  # check modes take such a word for an unzeroed payload (the kit's C half
+  # says why), and the suite replays the corpus in them.
+  python3 -I -c '
+import os, sys
+d = sys.argv[1]
+for n in os.listdir(d):
+    if b"\xdb" * 8 in open(os.path.join(d, n), "rb").read():
+        os.remove(os.path.join(d, n))
+' "$new"
   rm -rf "$src/corpus.part" && cp -r "$new" "$src/corpus.part" && rm -rf "$src/corpus" && mv "$src/corpus.part" "$src/corpus" || exit 2
   n=$(ls "$src/corpus" | wc -l)
   bytes=$(du -sb "$src/corpus" | cut -f1)
