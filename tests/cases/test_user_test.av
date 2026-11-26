@@ -481,6 +481,19 @@ fn test_user_test(c: Checks) {
     c.expect(ut_has(usage_log, "\ncpu: the test programs at --cpu=") && ut_has(usage_log, "; user ") && ut_has(usage_log, "; most: tests/test_spin.av "), "usage: the run's report says the level the test programs compiled at, the CPU and the file that used most: ${usage_log}")
     c.expect(ut_has(fs.read("${root}/usage.xml") ?? "", "<!-- avant test: the test programs compiled for cpu="), "usage: the JUnit report says the level the test programs compiled at")
 
+    // The internal variables of a pass under an emulator: AVANT_TEST_CPU
+    // sets the level the test programs compile at, AVANT_TEST_WRAP the words
+    // every test process starts under; neither reaches the test process.
+    mkdir_p("${root}/wrap/tests")
+    _ = fs.write("${root}/wrap/avant.toml", "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/wrap/tests/test_wrapped.av", "import std.testing\nimport std.process\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check((process.env(\"WRAPPED_BY\") ?? \"\") == \"env\", \"started under the wrap\")\n  t.check((process.env(\"AVANT_TEST_WRAP\") ?? \"unset\") == \"unset\" && (process.env(\"AVANT_TEST_CPU\") ?? \"unset\") == \"unset\", \"the variables stay the runner's\")\n  t.finish()\n}\n")
+    wrap_rc = "${root}/wrap.rc"
+    wrap_sh = "#!/bin/sh\ncd ${ut_quote(root)}/wrap && AVANT_TEST_CPU=baseline AVANT_TEST_WRAP='/usr/bin/env WRAPPED_BY=env' ${ut_quote(compiler)} test --junit ${ut_quote(root)}/wrap.xml > ${ut_quote(root)}/wrap.log 2>&1; echo $? > ${ut_quote(wrap_rc)}\n"
+    c.eq_int(ut_sh(wrap_sh, wrap_rc), 0, "wrap: the test process ran under the wrap, without the variables")
+    wrap_log = fs.read("${root}/wrap.log") ?? ""
+    c.expect(ut_has(wrap_log, "\ncpu: the test programs at --cpu=baseline;"), "wrap: AVANT_TEST_CPU sets the level the test programs compile at: ${wrap_log}")
+    c.expect(ut_has(fs.read("${root}/wrap.xml") ?? "", "compiled for cpu=baseline"), "wrap: the JUnit report says that level")
+
     // A test file that hangs held the run until the job's own limit with
     // no line naming it. --file-limit (or AVANT_TEST_FILE_LIMIT) stops a
     // test process that runs past it (TERM to its group, KILL five seconds

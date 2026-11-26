@@ -526,6 +526,10 @@ fn env_plain(compiler: String, coverage: Bool, map: String): Array(String) {
 fn env_run(compiler: String, names: String, only: String, coverage: Bool, frag: String, filter: String, matches: String, results: String): Array(String) {
   a = env_base(compiler, names, only, frag, filter, matches)
   a.push("AVANT_TEST_RESULTS=${results}")
+  // The level and the wrap are this run's: a test that runs `avant test`
+  // itself runs its own files the usual way.
+  a.push("AVANT_TEST_CPU")
+  a.push("AVANT_TEST_WRAP")
   if coverage {
     a.push("AVANT_COVERAGE=")
     a.push("AVANT_COVERAGE_LCOV=0")
@@ -616,6 +620,48 @@ fn job_failed(f: FileRun, cmd: JobCmd) {
   }
 }
 
+// The level the test programs compile at: the machine's highest, or the
+// internal variable AVANT_TEST_CPU's value (v4, say), for a pass that runs
+// them under an emulator of a newer CPU (tools/v4-pass.sh).
+fn test_cpu: String {
+  if v = process.env("AVANT_TEST_CPU") {
+    if v.size > 0 {
+      return v
+    }
+  }
+  llvm_cpu_name(llvm_host_level())
+}
+
+// The words every test process starts under (the internal variable
+// AVANT_TEST_WRAP, split at spaces; none by default): an emulator's command,
+// `sde64 -spr --` for one. The compiles never do.
+fn test_wrap: Array(String) {
+  out: Array(String) = []
+  if v = process.env("AVANT_TEST_WRAP") {
+    for w in v.split(" ") {
+      if w.size > 0 {
+        out.push(w)
+      }
+    }
+  }
+  out
+}
+
+// A test process's job: the binary, or the wrap's first word with the rest
+// and the binary as its arguments.
+fn test_job(env: Array(String), bin: String, log: String, kind: Int, at: Int): JobCmd {
+  wrap = test_wrap()
+  if wrap.size == 0 {
+    return JobCmd.new(env, bin, empty_args(), log, kind, at)
+  }
+  args: Array(String) = []
+  for k in 1..wrap.size {
+    args.push(wrap[k])
+  }
+  args.push(bin)
+  JobCmd.new(env, wrap[0], args, log, kind, at)
+}
+
 fn empty_args: Array(String) {
   a: Array(String) = []
   a
@@ -650,7 +696,7 @@ fn queue_run(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
   }
   results = "${base}.results"
   env = env_run(host.tests_compiler, names, "", host.coverage, frag, host.filter, matches, results)
-  run = JobCmd.new(env, f.bin, empty_args(), "${base}.log", 1, at)
+  run = test_job(env, f.bin, "${base}.log", 1, at)
   run.rel = f.rel
   run.names = names
   run.matches = matches
@@ -668,7 +714,7 @@ fn queue_parallels(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
     }
     results = "${host.fresh()}.results"
     env = env_run(host.tests_compiler, "", name, host.coverage, frag, "", "", results)
-    cmd = JobCmd.new(env, f.bin, empty_args(), "${host.fresh()}.log", 2, at)
+    cmd = test_job(env, f.bin, "${host.fresh()}.log", 2, at)
     cmd.rel = f.rel
     cmd.results = results
     cmd.what = "the parallel test \"${name}\""
@@ -765,8 +811,8 @@ fn run_many(host: TestHost, files: Array(FileRun)) {
     args.push(f.abs)
     args.push(f.bin)
     args.push("--debug")
-    // The tests are local runs: the machine's highest level.
-    args.push("--cpu=${llvm_cpu_name(llvm_host_level())}")
+    // The tests are local runs: the machine's highest level (test_cpu).
+    args.push("--cpu=${test_cpu()}")
     cjob = JobCmd.new(env, host.self_path, args, "${host.fresh()}.log", 0, i)
     cjob.what = "the compile"
     cjob.rel = f.rel
@@ -1208,7 +1254,7 @@ fn write_junit(path: String, files: Array(FileRun)) {
   // The level every test program was compiled at (the machine's highest):
   // a report says which code it tested (no double hyphen: XML comments
   // cannot hold one).
-  b.push_str("  <!-- avant test: the test programs compiled for cpu=${llvm_cpu_name(llvm_host_level())} -->\n")
+  b.push_str("  <!-- avant test: the test programs compiled for cpu=${test_cpu()} -->\n")
   b.push_str(body.to_s())
   if fb_tests > 0 {
     b.push_str("  <testsuite name=\"avant test\" tests=\"${fb_tests}\" failures=\"${fb_bad}\" time=\"0.000\">\n")
@@ -1618,7 +1664,7 @@ pub fn driver_test(args: Array(String)) {
   bad = host.bad
   good = host.good
   if junit.size > 0 && bad + good > 0 {
-    puts(usage_line(files, llvm_cpu_name(llvm_host_level())))
+    puts(usage_line(files, test_cpu()))
   }
   // `--name` that no file matched is an error naming the pattern and
   // the files.
