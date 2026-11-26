@@ -478,7 +478,8 @@ fn test_user_test(c: Checks) {
     usage_got = fs.read("${root}/usage-parse.out") ?? ""
     c.expect(usage_got.starts_with("ok "), "usage: the file's properties name it, its CPU (its children's included, the compile's part), its largest resident set, its two processes and its wall: ${usage_got}")
     usage_log = fs.read("${root}/usage.log") ?? ""
-    c.expect(ut_has(usage_log, "\ncpu: user ") && ut_has(usage_log, "; most: tests/test_spin.av "), "usage: the run's report says the CPU and the file that used most: ${usage_log}")
+    c.expect(ut_has(usage_log, "\ncpu: the test programs at --cpu=") && ut_has(usage_log, "; user ") && ut_has(usage_log, "; most: tests/test_spin.av "), "usage: the run's report says the level the test programs compiled at, the CPU and the file that used most: ${usage_log}")
+    c.expect(ut_has(fs.read("${root}/usage.xml") ?? "", "<!-- avant test: the test programs compiled for cpu="), "usage: the JUnit report says the level the test programs compiled at")
 
     // A test file that hangs held the run until the job's own limit with
     // no line naming it. --file-limit (or AVANT_TEST_FILE_LIMIT) stops a

@@ -1108,7 +1108,7 @@ fn with_props(text: String, props: String): String {
 // One line for the run's report: the CPU of every file's processes, and
 // the three files that used most, each with its wall from its first
 // process's start to its last one's end.
-fn usage_line(files: Array(FileRun)): String {
+fn usage_line(files: Array(FileRun), cpu: String): String {
   user = 0
   sys = 0
   top: Array(FileRun) = []
@@ -1130,7 +1130,7 @@ fn usage_line(files: Array(FileRun)): String {
     }
   }
   b = Buf.new()
-  b.push_str("cpu: user ${usage_secs(user)} s, sys ${usage_secs(sys)} s; most:")
+  b.push_str("cpu: the test programs at --cpu=${cpu}; user ${usage_secs(user)} s, sys ${usage_secs(sys)} s; most:")
   sep = " "
   for f in top {
     b.push_str("${sep}${f.rel} ${usage_secs(f.user_us + f.sys_us)} s (wall ${secs_str(f.last_ms - f.first_ms)} s)")
@@ -1205,6 +1205,10 @@ fn write_junit(path: String, files: Array(FileRun)) {
   b = Buf.new()
   b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
   b.push_str("<testsuites tests=\"${tests}\" failures=\"${bad}\" time=\"${secs_str(total_ms)}\">\n")
+  // The level every test program was compiled at (the machine's highest):
+  // a report says which code it tested (no double hyphen: XML comments
+  // cannot hold one).
+  b.push_str("  <!-- avant test: the test programs compiled for cpu=${llvm_cpu_name(llvm_host_level())} -->\n")
   b.push_str(body.to_s())
   if fb_tests > 0 {
     b.push_str("  <testsuite name=\"avant test\" tests=\"${fb_tests}\" failures=\"${fb_bad}\" time=\"0.000\">\n")
@@ -1614,7 +1618,7 @@ pub fn driver_test(args: Array(String)) {
   bad = host.bad
   good = host.good
   if junit.size > 0 && bad + good > 0 {
-    puts(usage_line(files))
+    puts(usage_line(files, llvm_cpu_name(llvm_host_level())))
   }
   // `--name` that no file matched is an error naming the pattern and
   // the files.
