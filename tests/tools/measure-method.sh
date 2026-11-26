@@ -16,6 +16,15 @@
 #   verdict-faster: one below at three layouts by 2% gains by it;
 #   verdict-sessions: a task timed one layout a session reads the runs of
 #     all its sessions;
+#   repeat-not-repeated: a row flagged by the per-layout rule alone at equal
+#     instructions whose repeat session does not flag it reads within, the
+#     table naming its repeat; a pooled verdict is not touched;
+#   repeat-repeated: one its repeat flags again keeps its flag, named;
+#   repeat-unequal-stands: a flag at unequal instructions stands without a
+#     repeat; one at equal instructions without a repeat keeps its flag,
+#     named as needing a repeat, also on standard output;
+#   repeat-plan: --repeat-plan writes one hold.py chunk that times the rows
+#     needing a repeat as their session did (rounds, RUN_JS, sides, layouts);
 #   loop-no-warm-up: a fake task counts its runs: N rounds run it N times
 #     a side, and session.txt says there is no warm-up;
 #   loop-warm-up: --warm-up runs it once more;
@@ -94,6 +103,40 @@ done
 $R verdict --layouts 0,16,32,48 --out "$w/sout" "$w/s0" "$w/s16" "$w/s32" "$w/s48" < /dev/null > "$w/s.log" 2>&1; rc=$?
 [ $rc -eq 0 ] && grep -q '^| B::Layout .*| 3 / 0 | .* | loses by the per-layout rule |$' "$w/sout/layouts.md"
 say verdict-sessions $? "rc=$rc $(grep 'B::Layout' "$w/sout/layouts.md")"
+
+# 1b. A second session decides a per-layout flag at equal instructions.
+printf 'rounds: 12 (no warm-up)\nrun_js: %s/run.js\nside base: %s/lay/base\nside head: %s/lay/head\n' "$w" "$w" "$w" > "$w/v1/session.txt"
+# The repeat: B::Layout's head now meets the base everywhere; D::Faster faster again at three layouts.
+mkdir -p "$w/rep"; printf 'short\t0.2\nsides\tbase head\nlayouts\t0 16 32 48\n' > "$w/rep/params.tsv"
+k=0
+for L in 0 16 32 48; do
+  for i in 1 2 3; do
+    k=$((k + 1))
+    run rep $k base B::Layout $L $((1000000000 + L * 10000000 + i * 1000000)); run rep $k head B::Layout $L $((1001000000 + L * 10000000 + i * 1000000))
+    if [ $L = 48 ]; then run rep $k base D::Faster $L $((1000000000 + i * 1000000)); run rep $k head D::Faster $L $((1001000000 + i * 1000000))
+    else run rep $k base D::Faster $L $((1000000000 + L * 10000000 + i * 1000000)); run rep $k head D::Faster $L $((980000000 + L * 10000000 + i * 1000000)); fi
+  done
+done
+# Counts: every row equal but D::Faster's, 2% fewer instructions in a second set.
+printf 'a_pooled\t100\nb_layout\t100\nc_small\t100\nd_faster\t100\n' > "$w/ins-base.tsv"; cp "$w/ins-base.tsv" "$w/ins-head.tsv"
+sed 's/^d_faster\t100$/d_faster\t98/' "$w/ins-base.tsv" > "$w/ins-head2.tsv"
+$R verdict --out "$w/r1" --counts "$w/ins-base.tsv" "$w/ins-head.tsv" --repeat "$w/rep" "$w/v1" < /dev/null > "$w/r1.log" 2>&1; rc=$?
+rrow() { grep "^| $2 " "$w/$1/layouts.md" | awk -F'|' '{ print $(NF-1) }' | sed 's/^ *//; s/ *$//'; }
+rnote() { grep "^| $2 " "$w/$1/layouts.md" | awk -F'|' '{ print $(NF-2) }' | sed 's/^ *//; s/ *$//'; }
+case "$(rnote r1 B::Layout)" in "loses by the per-layout rule (repeat "*"; not repeated)") ok=0 ;; *) ok=1 ;; esac
+[ $rc -eq 0 ] && [ $ok = 0 ] && [ "$(rrow r1 B::Layout)" = "within spread" ] && [ "$(rrow r1 A::Pooled)" = "loses beyond spread" ]
+say repeat-not-repeated $? "rc=$rc '$(rnote r1 B::Layout)' '$(rrow r1 B::Layout)' $(cat "$w/r1.log")"
+case "$(rnote r1 D::Faster)" in "repeated (repeat "*"gains by the per-layout rule)") ok=0 ;; *) ok=1 ;; esac
+[ $ok = 0 ] && [ "$(rrow r1 D::Faster)" = "gains by the per-layout rule" ]
+say repeat-repeated $? "'$(rnote r1 D::Faster)' '$(rrow r1 D::Faster)'"
+$R verdict --out "$w/r2" --counts "$w/ins-base.tsv" "$w/ins-head2.tsv" --repeat-plan "$w/plan" --repeat-out "$w/again" "$w/v1" < /dev/null > "$w/r2.log" 2>&1; rc=$?
+[ $rc -eq 0 ] && [ "$(rrow r2 D::Faster)" = "gains by the per-layout rule" ] && [ -z "$(rnote r2 D::Faster)" ] \
+  && [ "$(rrow r2 B::Layout)" = "loses by the per-layout rule" ] && [ "$(rnote r2 B::Layout)" = "needs a repeat" ] \
+  && grep -qx 'needs a repeat: B::Layout' "$w/r2.log"
+say repeat-unequal-stands $? "rc=$rc '$(rrow r2 D::Faster)' '$(rnote r2 B::Layout)' $(cat "$w/r2.log")"
+grep -q "^chunk repeat -- python3 -I .*/tools/rounds.py langarena --rounds 12 --timeout 300 --run-js '$w/run.js' --side 'base=$w/lay/base' --side 'head=$w/lay/head' --out '$w/again/1' --layouts 0,16,32,48 'B::Layout'\$" "$w/plan" \
+  && [ "$(grep -c '^chunk ' "$w/plan")" = 1 ]
+say repeat-plan $? "$(cat "$w/plan" 2>/dev/null)"
 
 # 2. The loop. Each fake task appends a line to its side's count file at every run.
 lp=$w/loop

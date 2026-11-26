@@ -1182,8 +1182,19 @@ def write_tables(d):
 def cmd_verdict(argv):
     """rounds.py verdict --out DIR [options] SESSION...: every row's verdict, base against head, over one or more
     sessions of this script (a task in several sessions, as one timed a layout a session, reads all of their runs),
-    into DIR/layouts.md and DIR/layouts.tsv; the line `verdicts: ...` on standard output."""
+    into DIR/layouts.md and DIR/layouts.tsv; the line `verdicts: ...` on standard output, and `needs a repeat: ...`
+    when a per-layout flag has no repeat session yet.
+
+    A second session decides a per-layout flag: a row flagged by the per-layout rule alone (within the pooled spread)
+    at equal instructions (head/base within --equal-ins, default 0.1%, or every such row without --counts) counts only
+    when a repeat session (--repeat DIR, the same binaries timed again: one slot, the same rounds and layouts) flags
+    it again in the same direction; otherwise it reads "within spread" and the table names its repeat. A flag at
+    unequal instructions has a named cause and stands. --repeat-plan FILE writes the repeat of every such row that
+    has none yet as a tools/hold.py plan (one chunk: run it with --nodes N, one slot, in the integration's hold or
+    right after it), its sessions under --repeat-out DIR (default OUT/repeat), named from the rows' own sessions
+    (their RUN_JS, sides, rounds and layouts)."""
     out, lays, lib, counts, all_runs, apart, title = None, None, None, None, [], [], ""
+    repeats, plan, plan_out, eq_ins = [], None, None, 0.001
     base, head = "base", "head"
     k, gap = PL_LAYOUTS, PL_GAP
     sess = []
@@ -1191,7 +1202,7 @@ def cmd_verdict(argv):
     while a:
         x = a.pop(0)
         if x in ("--out", "--layouts", "--library", "--counts", "--all-runs", "--apart", "--title", "--base", "--head",
-                 "--pl-layouts", "--pl-gap"):
+                 "--pl-layouts", "--pl-gap", "--repeat", "--repeat-plan", "--repeat-out", "--equal-ins"):
             if not a or (x == "--counts" and len(a) < 2):
                 die("%s needs a value" % x)
             v = a.pop(0)
@@ -1215,6 +1226,14 @@ def cmd_verdict(argv):
                 head = v
             elif x == "--pl-layouts":
                 k = int(v)
+            elif x == "--repeat":
+                repeats.append(v)
+            elif x == "--repeat-plan":
+                plan = v
+            elif x == "--repeat-out":
+                plan_out = v
+            elif x == "--equal-ins":
+                eq_ins = float(v)
             else:
                 gap = float(v)
         elif x.startswith("-"):
@@ -1223,22 +1242,11 @@ def cmd_verdict(argv):
             sess.append(x)
     if not out or not sess:
         die("usage: rounds.py verdict --out DIR [--layouts L,...] [--library TSV] [--counts BASE.tsv HEAD.tsv] "
-            "[--all-runs TASK,...] [--apart TASK,...] [--title TEXT] [--base NAME] [--head NAME] [--pl-layouts K] [--pl-gap F] SESSION...")
-    runs, seen = {}, []
-    for d in sess:
-        p = os.path.join(d, "params.tsv")
-        if os.path.exists(p):
-            for L in dict(l.rstrip("\n").split("\t", 1) for l in open(p)).get("layouts", "").split():
-                if L not in seen:
-                    seen.append(L)
-        for rid, rs in read_runs(d).items():
-            for r in rs:
-                if r.get("side") not in (base, head):
-                    continue
-                if r.get("undisturbed", "yes") != "yes" and r["task"] not in all_runs:
-                    continue
-                runs.setdefault((r["side"], r["task"]), []).append((r.get("layout", ""), int(r["wall_ns"]) / 1e9))
+            "[--all-runs TASK,...] [--apart TASK,...] [--title TEXT] [--base NAME] [--head NAME] [--pl-layouts K] [--pl-gap F] "
+            "[--equal-ins F] [--repeat DIR]... [--repeat-plan FILE [--repeat-out DIR]] SESSION...")
+    runs, seen, where = verdict_runs(sess, base, head, all_runs)
     lays = lays or seen or [""]
+    rep_runs = verdict_runs(repeats, base, head, all_runs)[0] if repeats else {}
     ins = {}
     if counts:
         for side, f in zip((base, head), counts):
@@ -1271,9 +1279,28 @@ def cmd_verdict(argv):
             per.append(statistics.median(lh) / statistics.median(lb) if lb and lh else float("nan"))
         s = slug_of(t)
         ir = ins[(head, s)] / ins[(base, s)] if (base, s) in ins and (head, s) in ins else float("nan")
+        # A per-layout flag at equal instructions is decided by a second session.
+        note, need = "", False
+        if v.endswith("by the per-layout rule") and not (ir == ir and abs(ir - 1) > eq_ins):
+            rb, rh = rep_runs.get((base, t), []), rep_runs.get((head, t), [])
+            if rb and rh:
+                rv, (rab, rbe) = verdict_of(rb, rh, lays, k, gap)
+                rr = statistics.median(w for _, w in rh) / statistics.median(w for _, w in rb)
+                same = {"loses by the per-layout rule": ("loses beyond spread", "loses by the per-layout rule"),
+                        "gains by the per-layout rule": ("gains beyond spread", "gains by the per-layout rule"),
+                        "both ways by the per-layout rule": ("both ways by the per-layout rule",)}[v]
+                note = "repeat %.3f, %d / %d: %s" % (rr, rab, rbe, rv)
+                if rv not in same:
+                    note = "%s (%s; not repeated)" % (v, note)
+                    v = "within spread"
+                else:
+                    note = "repeated (%s)" % note
+            else:
+                need = True
+                note = "needs a repeat"
         rows.append(dict(task=t, slug=s, twin=t in twins, n=(len(bw), len(hw)), bm=bm, bmin=min(bw), bmax=max(bw), hm=hm,
                          hmin=min(hw), hmax=max(hw), r=hm / bm, per=per, v=v, ab=ab, be=be, ir=ir,
-                         bsp=(max(bw) - min(bw)) / bm, hsp=(max(hw) - min(hw)) / hm))
+                         bsp=(max(bw) - min(bw)) / bm, hsp=(max(hw) - min(hw)) / hm, note=note, need=need))
     os.makedirs(out, exist_ok=True)
     tasks = [x for x in rows if not x["twin"]]
     tw = {x["task"]: x for x in rows if x["twin"]}
@@ -1338,16 +1365,79 @@ def cmd_verdict(argv):
         sel = [x for x in rows if x["v"] == kind]
         w("%s: %d (%s)" % (kind, len(sel), ", ".join("%s %.3f" % (x["task"], x["r"]) for x in sorted(sel, key=lambda x: x["r"])) or "none"))
     w("")
-    w("| Task | Base s (min–max) | Head s (min–max) | Head/base | per layout %s | layouts above / below | Instructions | Verdict |"
+    if repeats:
+        w("Repeat sessions (a per-layout flag at equal instructions counts only when its repeat flags it again): %s." % ", ".join(repeats))
+        w("")
+    w("| Task | Base s (min–max) | Head s (min–max) | Head/base | per layout %s | layouts above / below | Instructions | Repeat | Verdict |"
       % " / ".join(L or "-" for L in lays))
-    w("| --- | --- | --- | ---: | --- | --- | ---: | --- |")
+    w("| --- | --- | --- | ---: | --- | --- | ---: | --- | --- |")
     for x in sorted(rows, key=lambda x: (x["twin"], x["r"])):
-        w("| %s%s | %.3f (%.3f–%.3f) | %.3f (%.3f–%.3f) | %.3f | %s | %d / %d | %.4f | %s |" % (
+        w("| %s%s | %.3f (%.3f–%.3f) | %.3f (%.3f–%.3f) | %.3f | %s | %d / %d | %.4f | %s | %s |" % (
             x["task"], " (twin)" if x["twin"] else "", x["bm"], x["bmin"], x["bmax"], x["hm"], x["hmin"], x["hmax"], x["r"],
-            " / ".join("%.3f" % p for p in x["per"]), x["ab"], x["be"], x["ir"], x["v"]))
+            " / ".join("%.3f" % p for p in x["per"]), x["ab"], x["be"], x["ir"], x["note"], x["v"]))
+    need = [x["task"] for x in rows if x["need"]]
+    if need:
+        w("")
+        w("Needs a repeat session (flagged by the per-layout rule alone at equal instructions): %s." % ", ".join(need))
     open(os.path.join(out, "layouts.md"), "w").write("\n".join(md) + "\n")
     print("verdicts: %s" % "; ".join("%s %d" % (kind, sum(1 for x in rows if x["v"] == kind)) for kind in names + ("within spread",)))
+    if need:
+        print("needs a repeat: %s" % ", ".join(need))
+    if plan:
+        write_repeat_plan(plan, plan_out or os.path.join(out, "repeat"), need, where, base, head)
+        print("repeat plan: %s (%d row%s)" % (plan, len(need), "" if len(need) == 1 else "s"))
     return 0
+
+
+def verdict_runs(sess, base, head, all_runs):
+    """({(side, task): [(layout, wall)]}, the layouts in session order, {task: [session dirs]}) of the sessions named."""
+    runs, seen, where = {}, [], {}
+    for d in sess:
+        p = os.path.join(d, "params.tsv")
+        if os.path.exists(p):
+            for L in dict(l.rstrip("\n").split("\t", 1) for l in open(p)).get("layouts", "").split():
+                if L not in seen:
+                    seen.append(L)
+        for rid, rs in read_runs(d).items():
+            for r in rs:
+                if r.get("side") not in (base, head):
+                    continue
+                if d not in where.setdefault(r["task"], []):
+                    where[r["task"]].append(d)
+                if r.get("undisturbed", "yes") != "yes" and r["task"] not in all_runs:
+                    continue
+                runs.setdefault((r["side"], r["task"]), []).append((r.get("layout", ""), int(r["wall_ns"]) / 1e9))
+    return runs, seen, where
+
+
+def write_repeat_plan(path, out, tasks, where, base, head):
+    """A tools/hold.py plan: one chunk that times TASKS again, both sides, the way their sessions timed them (each
+    session's RUN_JS, sides, rounds and layouts, read from its session.txt and params.tsv), into OUT/N."""
+    me = os.path.abspath(__file__)
+    groups = {}
+    for t in tasks:
+        d = where[t][0]
+        sess = open(os.path.join(d, "session.txt")).read()
+        params = dict(l.rstrip("\n").split("\t", 1) for l in open(os.path.join(d, "params.tsv")))
+        m = re.search(r"^rounds: (\d+)", sess, re.M)
+        js = re.search(r"^run_js: (.*)$", sess, re.M)
+        sides = {n: re.search(r"^side %s: (.*)$" % re.escape(n), sess, re.M) for n in (base, head)}
+        if not m or not js or not all(sides.values()):
+            die("repeat plan: %s does not name its rounds, RUN_JS or sides" % d)
+        key = (m.group(1), js.group(1), sides[base].group(1), sides[head].group(1), params.get("layouts", ""))
+        groups.setdefault(key, []).append(t)
+    cmds = []
+    for i, ((n, js, bd, hd, lays), ts) in enumerate(sorted(groups.items()), 1):
+        c = "python3 -I %s langarena --rounds %s --timeout 300 --run-js '%s' --side '%s=%s' --side '%s=%s' --out '%s/%d'" % (
+            me, n, js, base, bd, head, hd, out, i)
+        if lays:
+            c += " --layouts %s" % ",".join(lays.split())
+        cmds.append(c + " " + " ".join("'%s'" % t for t in ts))
+    with open(path, "w") as f:
+        f.write("# the repeat of the rows flagged by the per-layout rule alone at equal instructions (rounds.py verdict --repeat-plan):\n"
+                "# one chunk, one slot: tools/hold.py THIS --nodes N; then rounds.py verdict ... --repeat %s/N\n" % out)
+        if cmds:
+            f.write("chunk repeat -- %s\n" % " && ".join(cmds))
 
 
 def cmd_judge(res_path, threads=None):
