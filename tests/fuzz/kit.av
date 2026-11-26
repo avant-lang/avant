@@ -1,0 +1,112 @@
+// The fuzz kit's Avant half. A target (tests/fuzz/NAME/target.av) is a
+// program with one property function, `fn one(data: Bytes)`, that feeds
+// the bytes to the code under test and calls `kit.fail` when a property
+// does not hold (a trap inside the code under test is a failure too). Its
+// main either replays files (`--replay PATH...`: the suite's replay of the
+// checked-in corpus, tests/cases/test_fuzz_corpus.av) or hands a C
+// callback to libFuzzer through tests/fuzz/kit.c (tools/fuzz.sh builds it
+// with the engine). A target imports this file as `import kit`: what is
+// compiled is the program `tools/fuzz.sh --source TARGET DIR` writes, the
+// target with this file beside it.
+//
+//   lib fuzz_engine {
+//     fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+//   }
+//
+//   fn entry(p: Ptr(UInt8), n: Int): Int {
+//     one(Bytes.from_c(p, n))
+//     0
+//   }
+//
+//   fn main: Int {
+//     if kit.replaying() {
+//       return kit.replay(one)
+//     }
+//     fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+//   }
+//
+// (A C callback must be a function named where it is passed, so each
+// target declares its own `lib` block and `entry`.)
+import std.fs
+import std.process
+
+lib fuzz_kit {
+  fun avant_fuzz_current(name: String)
+  fun avant_fuzz_fail(what: String)
+}
+
+// The program was started as `TARGET --replay PATH...`.
+pub fn replaying: Bool {
+  args = process.args()
+  args.size > 1 && args[1] == "--replay"
+}
+
+pub fn program: String {
+  args = process.args()
+  if args.size > 0 {
+    return args[0]
+  }
+  "fuzz"
+}
+
+// The arguments after the program's name, one per line, for libFuzzer.
+pub fn engine_args: String {
+  args = process.args()
+  b = Buf.new()
+  for i in 1..args.size {
+    b.push_str(args[i])
+    b.push_str("\n")
+  }
+  b.to_s()
+}
+
+// A property did not hold: the message and the input's name on standard
+// error, then abort (libFuzzer keeps the input as a crash).
+pub fn fail(what: String) {
+  fuzz_kit.avant_fuzz_fail(what)
+}
+
+// Fails unless `cond`.
+pub fn check(cond: Bool, what: String) {
+  if !cond {
+    fail(what)
+  }
+}
+
+// Every file named, a directory's files sorted by name, each read and
+// given to `one` in that order; prints how many inputs ran. Status 0, or
+// 2 when a path cannot be read (a failed property aborts).
+pub fn replay(one: fn(Bytes)): Int {
+  args = process.args()
+  files: Array(String) = []
+  for i in 2..args.size {
+    p = args[i]
+    if fs.is_dir(p) {
+      names = fs.walk(p) else e {
+        eputs("fuzz: cannot list ${p}: ${e.message}")
+        return 2
+      }
+      for nm in names {
+        full = "${p}/${nm}"
+        if !fs.is_dir(full) {
+          files.push(full)
+        }
+      }
+    } else {
+      files.push(p)
+    }
+  }
+  n = 0
+  for f in files {
+    text = fs.read(f) else e {
+      eputs("fuzz: cannot read ${f}: ${e.message}")
+      return 2
+    }
+    fuzz_kit.avant_fuzz_current(f)
+    one(text.bytes)
+    n += 1
+  }
+  fuzz_kit.avant_fuzz_current("")
+  puts("replayed ${n} inputs")
+  0
+}

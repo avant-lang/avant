@@ -1,0 +1,70 @@
+// std.base64 on any bytes. Properties: decode . encode is the identity,
+// in both alphabets, and the _into forms write what the plain ones
+// return; any bytes given to a decoder decode or are an error, and what
+// decodes encodes to a text that decodes to the same bytes.
+import kit
+import std.base64
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn same(a: Bytes, b: Bytes): Bool {
+  a.to_s() == b.to_s()
+}
+
+fn one(data: Bytes) {
+  t = data.to_base64()
+  back = t.bytes.from_base64() else e {
+    kit.fail("to_base64's text does not decode: ${e.message}")
+    return
+  }
+  kit.check(same(back, data), "from_base64 . to_base64 changed the bytes")
+  u = data.to_base64_url()
+  kit.check(!u.contains("+") && !u.contains("/"), "to_base64_url wrote + or /")
+  uback = u.bytes.from_base64_url() else e {
+    kit.fail("to_base64_url's text does not decode: ${e.message}")
+    return
+  }
+  kit.check(same(uback, data), "from_base64_url . to_base64_url changed the bytes")
+  dst = Buf.new()
+  dst.push_str("x")
+  if err = data.to_base64_into(dst) {
+    kit.fail("to_base64_into failed: ${err.message}")
+  }
+  kit.check(dst.to_s() == "x${t}", "to_base64_into wrote another text")
+  if d = data.from_base64() {
+    again = d.to_base64().bytes.from_base64() else e {
+      kit.fail("a decoded input's encoding does not decode")
+      return
+    }
+    kit.check(same(again, d), "a decoded input does not round-trip")
+    into = Buf.new()
+    if err = data.from_base64_into(into) {
+      kit.fail("from_base64_into refused what from_base64 decoded")
+    }
+    kit.check(into.to_s() == d.to_s(), "from_base64_into decoded other bytes")
+  } else e {
+    into = Buf.new()
+    into.push_str("kept")
+    if _ = data.from_base64_into(into) {
+    } else {
+      kit.fail("from_base64_into decoded what from_base64 refused")
+    }
+  }
+  if d = data.from_base64_url() {
+    kit.check(same(d.to_base64_url().bytes.from_base64_url() ?? "".bytes, d), "a url-decoded input does not round-trip")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

@@ -1,0 +1,75 @@
+// http.Params.parse on any text (a query string or a form body).
+// Properties, against a splitter written here: the pieces between &,
+// the empty ones skipped, are the parameters in wire order; each name and
+// value is http.decode_component's reading with + as a space; get and
+// has agree with the first of a name, get_all with every one, and
+// name_at and value_at end at count.
+import kit
+import std.http
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn plus_space(s: String): String {
+  b = Buf.new()
+  for c in s.bytes {
+    if c == 43 {
+      b.push_byte(32)
+    } else {
+      b.push_byte(c)
+    }
+  }
+  b.to_s()
+}
+
+fn one(data: Bytes) {
+  s = data.to_s()
+  p = http.Params.parse(s)
+  names: Array(String) = []
+  values: Array(String) = []
+  for piece in s.split("&") {
+    if piece.size == 0 {
+      continue
+    }
+    eq = piece.index_of("=") ?? piece.size
+    names.push(http.decode_component(plus_space(piece[..eq])))
+    if eq < piece.size {
+      values.push(http.decode_component(plus_space(piece[eq + 1..])))
+    } else {
+      values.push("")
+    }
+  }
+  kit.check(p.count() == names.size, "count ${p.count()} is not the ${names.size} pieces")
+  n = p.count()
+  for i in 0..n {
+    nm = p.name_at(i) ?? ""
+    v = p.value_at(i) ?? ""
+    if i < names.size {
+      kit.check(nm == names[i], "name_at(${i}) is not the piece's name")
+      kit.check(v == values[i], "value_at(${i}) is not the piece's value")
+    }
+    kit.check(p.has(nm), "has is false for a name the parameters hold")
+    first = p.get(nm) ?? ""
+    all = p.get_all(nm)
+    kit.check(all.size >= 1 && all[0] == first, "get is not the first of get_all")
+  }
+  if _ = p.name_at(n) {
+    kit.fail("name_at past count")
+  }
+  if _ = p.value_at(n) {
+    kit.fail("value_at past count")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

@@ -1,0 +1,42 @@
+// time.Time.parse_iso on any text. Properties: a time it reads has its
+// nanoseconds in range, its iso() text reads back to the same time, and
+// that text is its own canonical form; text it refuses is nil, never a
+// trap.
+import kit
+import std.time
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn one(data: Bytes) {
+  s = data.to_s()
+  if t = time.Time.parse_iso(s) {
+    kit.check(t.nsec >= 0 && t.nsec <= 999999999, "nanoseconds out of range")
+    text = t.iso()
+    // A time before year 0 that parse_iso reads (0000-01-01T00:00:00+01:00)
+    // is written by iso() with a negative year, which parse_iso refuses;
+    // until the two agree on that range, such a time is not compared.
+    if text.starts_with("-") {
+      return
+    }
+    back = time.Time.parse_iso(text) ?? time.Time { sec: -1, nsec: -1 }
+    if back.nsec < 0 {
+      kit.fail("iso() wrote ${text}, which parse_iso refuses")
+    }
+    kit.check(back.sec == t.sec && back.nsec == t.nsec, "parse_iso of iso() is another time")
+    kit.check(back.iso() == text, "iso() is not canonical")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

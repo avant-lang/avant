@@ -1,0 +1,77 @@
+// http.decode_component on any text, against a percent-decoder written
+// here: each %XX (two hex digits, either case) is its byte, any other
+// byte (a lone %, a +) is itself, and bytes that are not UTF-8 then
+// read as U+FFFD, as a router decodes a path segment. Properties: the
+// two agree, the result is UTF-8, and the percent-encoding of any text
+// decodes back to the text (when the text is UTF-8).
+import kit
+import std.http
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn hex(c: Int): Int {
+  if c >= 48 && c <= 57 {
+    return c - 48
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55
+  }
+  if c >= 97 && c <= 102 {
+    return c - 87
+  }
+  -1
+}
+
+fn percent_decoded(s: String): String {
+  b = Buf.new()
+  i = 0
+  while i < s.size {
+    c = s[i]
+    if c == 37 && i + 2 < s.size && hex(s[i + 1]) >= 0 && hex(s[i + 2]) >= 0 {
+      b.push_byte(hex(s[i + 1]) * 16 + hex(s[i + 2]))
+      i += 3
+    } else {
+      b.push_byte(c)
+      i += 1
+    }
+  }
+  b.to_s()
+}
+
+fn encoded(s: String): String {
+  b = Buf.new()
+  digits = "0123456789ABCDEF"
+  for c in s.bytes {
+    b.push_byte(37)
+    b.push_byte(digits[c >> 4])
+    b.push_byte(digits[c & 15])
+  }
+  b.to_s()
+}
+
+fn one(data: Bytes) {
+  s = data.to_s()
+  got = http.decode_component(s)
+  kit.check(got.is_utf8(), "decode_component gave text that is not UTF-8")
+  bytes = percent_decoded(s)
+  if bytes.is_utf8() {
+    kit.check(got == bytes, "decode_component and the reference decoder disagree")
+  }
+  if s.is_utf8() {
+    kit.check(http.decode_component(encoded(s)) == s, "decode_component of the percent-encoding is not the text")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

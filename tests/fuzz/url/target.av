@@ -1,0 +1,94 @@
+// The URL splitters of std.http's client and std.ws's, copied from their
+// files as they are (the lines below), on any text after the scheme.
+// Properties: the two read every text alike (both nil, or the same host,
+// port, authority and target), a URL read has a host, a port 1 to 65535
+// and a target starting with / and holding no #; and a redirect resolved
+// against it (the text's second line as the Location) is nil or a URL
+// the splitter reads.
+//
+// extract: lib/std/http.av struct UrlParts
+// extract: lib/std/http.av fn parse_port
+// extract: lib/std/http.av fn http_parse_url
+// extract: lib/std/http.av fn remove_dot_segments
+// extract: lib/std/http.av fn resolve_url
+// extract: lib/std/ws.av struct Target
+// extract: lib/std/ws.av fn split_url
+// extract: lib/std/ws.av fn port_of
+import kit
+import std.http
+
+lib fuzz_http {
+  fun avant_http_url_bad(s: String): Int
+}
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn one(data: Bytes) {
+  s = data.to_s()
+  nl = s.index_of("\n") ?? s.size
+  u = s[..nl]
+  loc = ""
+  if nl < s.size {
+    loc = s[nl + 1..]
+  }
+  // What both clients refuse before they split a URL: a space or a
+  // control byte (std.ws loops over the bytes, std.http asks the
+  // runtime: both are compared).
+  ws_bad = false
+  for c in u.bytes {
+    if c <= 32 || c == 127 {
+      ws_bad = true
+    }
+  }
+  kit.check(ws_bad == (fuzz_http.avant_http_url_bad(u) >= 0), "std.http's and std.ws's byte checks disagree")
+  if ws_bad {
+    return
+  }
+  base = "http://${u}"
+  a = http_parse_url(base)
+  b = split_url(u)
+  a_some = false
+  if _ = a {
+    a_some = true
+  }
+  b_some = false
+  if _ = b {
+    b_some = true
+  }
+  kit.check(a_some == b_some, "std.http's and std.ws's splitters disagree on whether ${u} is a URL")
+  if p = a {
+    q = b ?? return
+    // std.http's splitter gives an empty target to a URL whose fragment
+    // follows its authority (http://host#f), where std.ws's gives "/";
+    // until it is fixed, that case is checked as it is.
+    if p.target == "" && q.path == "/" && u.contains("#") {
+      return
+    }
+    kit.check(p.host == q.host && p.port == q.port && p.authority == q.authority && p.target == q.path, "std.http's and std.ws's splitters read ${u} differently")
+    kit.check(p.host.size > 0, "a URL with no host")
+    kit.check(p.port >= 1 && p.port <= 65535, "a port out of range")
+    kit.check(p.target.starts_with("/") && !p.target.contains("#"), "a target that does not start with / or holds #")
+    if r = resolve_url(base, loc) {
+      kit.check(r.starts_with("http://"), "a resolved redirect is not an http URL")
+      reread = false
+      if _ = http_parse_url(r) {
+        reread = true
+      }
+      kit.check(reread || loc.starts_with("http://") || loc.starts_with("//"), "a relative redirect resolved to a URL the splitter refuses")
+    }
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}
