@@ -28,6 +28,16 @@
 //   (each walk's body leaves its own container's size and order alone);
 // - time, randomness, the environment, addresses and identity printing.
 //
+// Every program also makes a few megabytes of garbage (`churn`) at least
+// twice while its structures are live, so that each collector mode
+// collects: a program's own allocation is tens of kilobytes, below the
+// young budget of AVANT_YOUNG_MB=1 and the first full collection of
+// AVANT_NURSERY=0 (4 MiB).
+//
+// Inside an `if` or `switch` head no lambda is written beside another
+// argument (`Array(T).new(n, (i) { ... })`): the parser refuses that form
+// there today.
+//
 // Every program terminates: a function calls only functions declared
 // before it (the one recursive function takes a bounded depth), and every
 // loop has a bound fixed when it is generated; strings and arrays are
@@ -180,6 +190,10 @@ class Gen {
   pub feats: Hash(String, Int) = Hash(String, Int).new()
   stmts_left: Int = 0
   has_tasks: Bool = false
+  // Inside a statement's head (if, switch): a lambda passed beside
+  // another argument is not written there (the parser refuses it: a
+  // known fault), the builder forms are left out.
+  head_depth: Int = 0
   // Walks around the current statement: an array element's own array
   // (a grid's row) changes its size only outside every walk.
   walk_depth: Int = 0
@@ -368,6 +382,41 @@ class Gen {
   }
 
   // ---- expressions ----
+
+  fn hd_bool(d: Int): String {
+    self.head_depth += 1
+    e = e_bool(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_int(d: Int): String {
+    self.head_depth += 1
+    e = e_int(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_opt(d: Int): String {
+    self.head_depth += 1
+    e = e_opt(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_color(d: Int): String {
+    self.head_depth += 1
+    e = e_color(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_str(d: Int): String {
+    self.head_depth += 1
+    e = e_str(d)
+    self.head_depth -= 1
+    e
+  }
 
   pub fn expr(t: Int, d: Int): String {
     switch t {
@@ -1194,7 +1243,7 @@ class Gen {
     if v.size > 0 && (d <= 0 || rng.chance(60)) {
       return v
     }
-    if rng.chance(30) {
+    if rng.chance(30) && head_depth == 0 {
       x = fresh("lb")
       return "Array(Bag).new(${e_int(d - 1)} & 3, (${x}) { Bag.new(\"n\${${x}}\") })"
     }
@@ -1207,7 +1256,7 @@ class Gen {
     if v.size > 0 && (d <= 0 || rng.chance(60)) {
       return v
     }
-    if rng.chance(30) {
+    if rng.chance(30) && head_depth == 0 {
       x = fresh("lg")
       return "Array(Array(Int)).new(${e_int(d - 1)} & 3, (${x}) { [${x}, ${lit_int()}] })"
     }
@@ -1343,7 +1392,7 @@ class Gen {
       return
     }
     self.stmts_left -= 1
-    r = rng.below(130)
+    r = rng.below(134)
     if r < 18 {
       decl(decl_type())
     } else if r < 30 {
@@ -1396,8 +1445,10 @@ class Gen {
       dense_stmt()
     } else if r < 122 {
       lambda_stmt()
-    } else {
+    } else if r < 130 {
       ref_stmt()
+    } else {
+      churn_stmt()
     }
   }
 
@@ -1652,10 +1703,10 @@ class Gen {
 
   fn if_stmt {
     feat("if")
-    line("if ${e_bool(3)} {")
+    line("if ${hd_bool(3)} {")
     block(rng.range(1, 3))
     if rng.chance(30) {
-      line("} else if ${e_bool(2)} {")
+      line("} else if ${hd_bool(2)} {")
       block(rng.range(1, 2))
     }
     if rng.chance(50) {
@@ -1670,7 +1721,7 @@ class Gen {
     if r < 2 {
       feat("optional-bind")
       b = fresh("v")
-      line("if ${b} = ${e_opt(3)} {")
+      line("if ${b} = ${hd_opt(3)} {")
       self.ind += 1
       open_scope()
       bv = declare(b, t_int)
@@ -1689,7 +1740,7 @@ class Gen {
     feat("error-bind")
     b = fresh("v")
     e = fresh("e")
-    line("if ${b} = check_g(${e_int(3)}) {")
+    line("if ${b} = check_g(${hd_int(3)}) {")
     self.ind += 1
     line("puts(${b})")
     self.ind -= 1
@@ -1931,7 +1982,7 @@ class Gen {
     r = rng.below(4)
     if r == 0 {
       feat("switch-int")
-      line("switch ${e_int(3)} % 8 {")
+      line("switch ${hd_int(3)} % 8 {")
       for lab in int_labels() {
         line("case ${lab} {")
         block(1)
@@ -1945,7 +1996,7 @@ class Gen {
       line("}")
     } else if r == 1 {
       feat("switch-enum")
-      line("switch ${e_color(2)} {")
+      line("switch ${hd_color(2)} {")
       n = rng.range(1, 4)
       for i in 0..n {
         line("case c${i} {")
@@ -1989,7 +2040,7 @@ class Gen {
       line("}")
     } else {
       feat("switch-string")
-      line("switch ${e_str(2)} {")
+      line("switch ${hd_str(2)} {")
       used: Array(String) = []
       for i in 0..rng.range(1, 3) {
         w = words[rng.below(words.size)]
@@ -2061,7 +2112,7 @@ class Gen {
       if rng.chance(50) {
         w = "continue"
       }
-      line("if ${e_bool(2)} {")
+      line("if ${hd_bool(2)} {")
       self.ind += 1
       line(w)
       self.ind -= 1
@@ -2070,7 +2121,7 @@ class Gen {
     }
     if !in_defer && lambda_mark < 0 && ret_ty >= 0 {
       feat("early-return")
-      line("if ${e_bool(2)} {")
+      line("if ${hd_bool(2)} {")
       self.ind += 1
       line("return ${ret_value()}")
       self.ind -= 1
@@ -2731,6 +2782,19 @@ class Gen {
     filler()
   }
 
+  // Garbage by the megabyte: enough that the young generation of
+  // AVANT_YOUNG_MB=1 and the full collections of AVANT_NURSERY=0 run while
+  // the program's structures are live (a program's own allocation is tens
+  // of kilobytes); few objects each, so a stress run stays short.
+  fn churn_stmt {
+    if mult > 1 || !cur_prints || lambda_mark >= 0 {
+      filler()
+      return
+    }
+    feat("churn")
+    line("puts(\"churn \${churn(${rng.range(300, 2500)}, ${e_int(1)})}\")")
+  }
+
   fn buf_stmt {
     feat("buf")
     b = fresh("v")
@@ -2791,8 +2855,18 @@ class Gen {
     self.ind = 1
     self.stmts_left = rng.range(25, 70)
     open_scope()
+    // A churn in the first third and one in the second: every program
+    // collects in every collector mode while what it built is live.
+    first = stmts_left - stmts_left / 3
+    second = stmts_left / 3
+    churned = 0
     while stmts_left > 0 {
       stmt()
+      if churned == 0 && stmts_left <= first || churned == 1 && stmts_left <= second {
+        churned += 1
+        self.mult = 1
+        churn_stmt()
+      }
     }
     print_stmt()
     close_scope()
@@ -2862,7 +2936,7 @@ class Gen {
   fn leave_stmt_quiet {
     if ret_ty >= 0 {
       feat("early-return")
-      line("if ${e_bool(2)} {")
+      line("if ${hd_bool(2)} {")
       self.ind += 1
       line("return ${ret_value()}")
       self.ind -= 1
@@ -2902,6 +2976,7 @@ class Gen {
     b.push_str("fn show_bags(xs: Array(Bag)): String {\n  parts: Array(String) = []\n  for b in xs {\n    parts.push(show_bag(b))\n  }\n  \"<\${parts.join(\";\")}>\"\n}\n\n")
     b.push_str("fn show_grid(g: Array(Array(Int))): String {\n  parts: Array(String) = []\n  for row in g {\n    parts.push(show_ints(row))\n  }\n  \"[\${parts.join(\",\")}]\"\n}\n\n")
     b.push_str("fn show_hsb(h: Hash(String, Bag)): String {\n  parts: Array(String) = []\n  for k, b in h {\n    parts.push(\"\${k}=\${show_bag(b)}\")\n  }\n  \"{\${parts.join(\",\")}}\"\n}\n\n")
+    b.push_str("fn churn(n: Int, seed: Int): Int {\n  keep: Array(String) = []\n  acc = 0\n  for i in 0..n {\n    s = \"\${seed}-\${i}.\".repeat(200 + i % 300)\n    acc = (acc &* 31) &+ s.size\n    if i % 64 == 0 {\n      keep.push(s)\n    }\n  }\n  acc &+ keep.size\n}\n\n")
     b.push_str("fn show_pt(p: Pt): String {\n  \"(\${p.x},\${p.y},\${p.tag})\"\n}\n\n")
     b.push_str("fn show_bag(b: Bag): String {\n  \"\${b.name}:\${b.n}:\${show_ints(b.items)}\"\n}\n\n")
     b.to_s()

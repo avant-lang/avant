@@ -11,10 +11,13 @@ import std.process
 // per program: it agrees on every side. A program that disagrees is
 // reproduced by `avant run tests/gen/gendiff.av -- gen SEED FILE` and
 // shrunk by `... -- reduce FILE OUT`; tools/gen-diff.sh runs the long
-// form (N programs from any seed).
+// form (N programs from any seed). The stage each side names is checked
+// first, on the programs of tests/gen/stages/, each made to stop at one
+// stage (the front end, the link, a trap, a status of its own): a side
+// that failed at another stage would disagree with them.
 //
-// Its cost: about 50 CPU-seconds on four CPUs, 15 s of wall time (16
-// programs, 48 compiles, 160 runs). Under an outer collector
+// Its cost: about 36 CPU-seconds on four CPUs, 12 s of wall time (the
+// four stage programs and 16 generated ones: 60 compiles, 220 runs). Under an outer collector
 // environment (the suite's collector passes) it is skipped: its sides set
 // every collector mode themselves, so such a pass would repeat this one.
 
@@ -38,9 +41,28 @@ fn test_gen_diff(c: Checks) {
       c.eq_str(fs.read(log) ?? "(no log)", "", "tests/gen/gendiff.av compiles (its log)")
     }
     c.eq_int(code, 0, "tests/gen/gendiff.av compiles")
+    abs_compiler = compiler_abs("c", compiler)
+    for st in [["front", "front", "refused"], ["link", "link", "compile-failed"], ["trap", "trap", "agree"], ["status", "status", "agree"]] {
+      sides_log = "${dir}/sides-${st[0]}.log"
+      sc = run_out("/usr/bin/env", ["AVANT_COMPILER=${abs_compiler}", bin, "sides", "${root}/tests/gen/stages/${st[0]}.av", "${dir}/sides-${st[0]}"], sides_log) ?? -1
+      c.eq_int(sc, 0, "the sides of tests/gen/stages/${st[0]}.av")
+      named = 0
+      verdict = ""
+      for l in (fs.read(sides_log) ?? "").split("\n") {
+        f = l.split(" ")
+        if f.size == 3 {
+          c.eq_str(f[1], st[1], "${st[0]}.av: ${f[0]} names its stage")
+          named += 1
+        } else if f.size == 2 && f[0] == "verdict" {
+          verdict = f[1]
+        }
+      }
+      c.eq_int(named, 15, "${st[0]}.av: every side")
+      c.eq_str(verdict, st[2], "${st[0]}.av: the verdict")
+    }
     out = "${dir}/out"
     run_log = "${dir}/diff.log"
-    st = run_out("/usr/bin/env", ["AVANT_COMPILER=${compiler_abs("c", compiler)}", bin, "diff", "${gen_count}", "${gen_seed}", out, "4"], run_log) ?? -1
+    st = run_out("/usr/bin/env", ["AVANT_COMPILER=${abs_compiler}", bin, "diff", "${gen_count}", "${gen_seed}", out, "4"], run_log) ?? -1
     if st != 0 {
       c.eq_str(fs.read(run_log) ?? "(no log)", "", "the differential's summary")
     }

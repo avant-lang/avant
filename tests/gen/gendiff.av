@@ -18,6 +18,8 @@
 //       programs SEED .. SEED+N-1 into OUT: OUT/summary.txt,
 //       OUT/results.tsv, and OUT/p<seed>/ kept for every program that is
 //       not an agreement (GEN_KEEP=1 keeps them all)
+//   avant run tests/gen/gendiff.av -- sides FILE OUT
+//       every side of FILE, its stage and status, and the verdict
 //   avant run tests/gen/gendiff.av -- reduce FILE OUT
 //       shrinks FILE, a program whose sides disagree, by its structure
 //       (whole statements and blocks, then blocks unwrapped) while the
@@ -178,7 +180,13 @@ fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
   // The address space is capped at 8 GiB, so a program that grows without
   // bound fails alone instead of taking the machine's memory (the heap's
   // reservation shrinks to fit; no generated program comes near it).
-  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ulimit -v 8388608; cd \"$(dirname \"$1\")\" && timeout -k 5 60 \"$@\" > \"$o\" 2> \"$e\""
+  // A stress run collects before every allocation: up to a few hundred
+  // times slower than a plain one, so its limit is longer.
+  limit = 60
+  if env.contains("STRESS") {
+    limit = 300
+  }
+  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ulimit -v 8388608; cd \"$(dirname \"$1\")\" && timeout -k 5 ${limit} \"$@\" > \"$o\" 2> \"$e\""
   st = sh(script, [o, e, bin])
   s.status = st
   s.out = read_or(o)
@@ -376,7 +384,7 @@ fn worker(compiler: String, n: Int, seed: Int, out: String, jobs: Int, part: Int
 }
 
 fn usage: Int {
-  puts("usage: gendiff gen SEED [FILE] | diff N SEED OUT [JOBS] | reduce FILE OUT")
+  puts("usage: gendiff gen SEED [FILE] | diff N SEED OUT [JOBS] | reduce FILE OUT | sides FILE OUT")
   2
 }
 
@@ -662,6 +670,32 @@ fn cmd_reduce(av: Array(String)): Int {
   0
 }
 
+// Every side of one program, a line each: its name, the stage it ended
+// in and its status, then the verdict. The suite checks the stages with it
+// on programs made to fail at each stage it can reach.
+fn cmd_sides(av: Array(String)): Int {
+  if av.size < 4 {
+    return usage()
+  }
+  compiler = compiler_of()
+  if compiler.size == 0 {
+    puts("gendiff: AVANT_COMPILER is not set")
+    return 2
+  }
+  out = av[3]
+  _ = sh("mkdir -p \"$1\"", [out])
+  src = "${out}/prog.av"
+  _ = fs.write(src, fs.read(av[2]) ?? "")
+  sides = all_sides(compiler, src, out, [])
+  for s in sides.all {
+    puts("${s.name} ${s.stage} ${s.status}")
+  }
+  v = Verdict.new()
+  judge(sides, v)
+  puts("verdict ${v.kind}")
+  0
+}
+
 fn main: Int {
   av = process.args()
   if av.size < 2 {
@@ -675,6 +709,9 @@ fn main: Int {
   }
   if av[1] == "reduce" {
     return cmd_reduce(av)
+  }
+  if av[1] == "sides" {
+    return cmd_sides(av)
   }
   usage()
 }
