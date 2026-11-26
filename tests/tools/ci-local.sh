@@ -21,6 +21,8 @@
 #   job-runs: the job script, run on this machine with /ci/ paths moved
 #     under WORK, runs the steps, says each one's status and exits 1 when
 #     one failed;
+#   actions-pinned: every action the workflows use is pinned by a commit,
+#     its release tag in a comment;
 #   at-once, stop-kills, refuse-few: tools/ci-local.sh itself on a fake
 #     checkout of two one-job workflows with a stub docker: the two run at
 #     once, each on a CPU set of its own (where this process may use two
@@ -38,7 +40,7 @@ say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 py=$root/tools/ci-local.py
 # PyYAML reads the workflows; a machine without it (python3-yaml) skips every check, said
 if ! python3 -I -c 'import yaml' 2> /dev/null; then
-  for n in real-plan expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs at-once stop-kills refuse-few; do
+  for n in real-plan expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs actions-pinned at-once stop-kills refuse-few; do
     echo "skip: $n: python3 has no PyYAML here (python3-yaml)"
   done
   echo done; exit 0
@@ -50,6 +52,11 @@ rc=$?
 want="seed:seed seed:install-check release:binary release:install-check native:native"
 got=$(sed -n 's/^\([a-z-]*:[a-z-]*\): green (dry.*/\1/p' "$w/dry/summary.txt" | tr '\n' ' ' | sed 's/ $//')
 [ $rc -eq 0 ] && [ "$got" = "$want" ]; say real-plan $? "status $rc, jobs '$got' ($(tail -3 "$w/dry.out" | tr '\n' ' '))"
+
+# actions-pinned: every `uses:` of the real workflows names a commit and its tag
+uses=$(grep -h -E '^ *(- )?uses:' "$root"/.github/workflows/*.yml)
+bad=$(printf '%s\n' "$uses" | grep -v -E 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # v[0-9][0-9.]*$')
+[ -n "$uses" ] && [ -z "$bad" ]; say actions-pinned $? "not pinned by a commit with its tag: $(echo "$bad" | tr '\n' ';')"
 
 # a fake checkout with one workflow
 f=$w/repo; mkdir -p "$f/.github/workflows" "$f/tools"

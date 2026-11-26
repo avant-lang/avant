@@ -59,6 +59,10 @@ env:
       - master
   pull_request:
 
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it): a tag moved upstream runs no new code in these jobs, one
+# of which builds the release asset. An update changes the two together
+# (tests/tools/ci-local.sh checks every `uses:` has both).
 permissions:
   contents: read
 
@@ -74,7 +78,7 @@ jobs:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Prefer non-Azure Ubuntu mirrors
         run: bash .github/setup-apt-mirrors.sh
@@ -98,7 +102,7 @@ jobs:
 
       - name: Cache LLVM 22.1.8
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -148,6 +152,12 @@ jobs:
       - name: Smoke hello
         run: ./bin/avant-b run examples/hello.av
 
+      # Which code this runner's suite tests: the level the test programs
+      # compile at and each vendored library's CPU path (hosted runners
+      # differ, some with AVX-512, some without).
+      - name: CPU paths
+        run: sh .github/cpu-paths.sh bin/avant-b
+
       - name: Native suite on B
         env:
           AVANT_COMPILER: ./bin/avant-b
@@ -171,7 +181,7 @@ jobs:
 
       - name: Upload LCOV and JUnit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-reports
           path: |
@@ -182,7 +192,7 @@ jobs:
       - name: Codecov coverage (soft)
         if: always()
         continue-on-error: true
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/lcov.info
@@ -192,7 +202,7 @@ jobs:
       - name: Codecov test analytics (soft)
         if: always()
         continue-on-error: true
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: junit.xml
