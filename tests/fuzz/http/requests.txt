@@ -83,6 +83,11 @@ method-lower | ok 27+0 keep | llhttp-strict | get / HTTP/1.1\r\nHost: a\r\n\r\n
 # method-extension: the same.
 method-extension | ok 27+0 keep | llhttp-strict | FOO / HTTP/1.1\r\nHost: a\r\n\r\n
 connect | ok 37+0 keep | agree | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\n\r\n
+# connect-cl: RFC 9110 9.3.6: a CONNECT request has no content, and llhttp reads what follows its head as the tunnel's; Avant read the Content-Length as a body, so the two found the next request at different bytes. Avant now refuses it (400): a choice, the safe side.
+connect-cl | 400 | choice | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\nContent-Length: 5\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+connect-cl0 | 400 | choice | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\nContent-Length: 0\r\n\r\n
+# conn-10-close-keep: a close in the list closes (RFC 9112 9.6); llhttp keeps an HTTP/1.0 connection whose list also names keep-alive.
+conn-10-close-keep | ok 49+0 close | llhttp-lenient | GET / HTTP/1.0\r\nConnection: close, keep-alive\r\n\r\n
 asterisk | ok 31+0 keep | agree | OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n
 # target-authority: RFC 9112 3.2.3: the authority form is CONNECT's only; Avant takes it as any method's target (its router then finds no route).
 target-authority | ok 30+0 keep | avant-wrong | GET h:80 HTTP/1.1\r\nHost: a\r\n\r\n

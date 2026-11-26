@@ -1677,10 +1677,12 @@ fn test_std_http_safety(c: Checks, root: String) {
     // A folded line on any header reached the handler as a line without
     // a name, a head over the limit was taken when it came in one read,
     // and the Connection list was searched for words in its first line
-    // only. RFC 9112 5.2: obs-fold is 400; the head limit holds however
-    // the head arrives; Connection is a list of tokens, from every line.
+    // only, and a CONNECT's Content-Length was read as a body. RFC 9112
+    // 5.2: obs-fold is 400; the head limit holds however the head
+    // arrives; Connection is a list of tokens, from every line; a CONNECT
+    // has no content (RFC 9110 9.3.6), so one with a length is 400.
     iwant: Array(String) = []
-    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,second-close:200,closed-is-not-close:200")
+    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200")
     expect_lines(c, out, iwant, "folded lines, the head limit and the Connection list:")
   } else {
     c.expect(false, "listen for the close-unread test")

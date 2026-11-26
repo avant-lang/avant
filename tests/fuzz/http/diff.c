@@ -318,6 +318,10 @@ static const Part lines_host[] = {
     {"Host:", "host:empty"}, {"Host: a b", "host:space"},
     {"Host: a@b", "host:userinfo"}, {"Host: a/b", "host:path"},
     {"host: a", "host:lower"}, {"Host : a", "host:space-before-colon"}};
+/* A Host line after the request's own: a second Host, in each shape. */
+static const Part lines_host2[] = {
+    {"Host: a", "host2:same"}, {"Host: b", "host2:other"}, {"Host:", "host2:empty"},
+    {"host: a", "host2:lower"}, {"Host: a b", "host2:space"}, {"Host: a@b", "host2:userinfo"}};
 static const Part lines_cl[] = {
     {"Content-Length: 5", "cl:5"}, {"Content-Length: 0", "cl:0"},
     {"Content-Length: 05", "cl:leading-zero"}, {"Content-Length: +5", "cl:plus"},
@@ -373,6 +377,7 @@ static const Part nexts[] = {
 
 typedef struct GenCase {
   int method, target, version, eol, body, next;
+  int no_host;  /* the request has no Host line of its own */
   int nlines;
   const Part *lines[MAX_LINES];
   int line_eol[MAX_LINES];
@@ -387,6 +392,8 @@ static void gen_case(GenCase *c) {
   c->eol = pick(8) ? 0 : pick(NPARTS(eols));
   if (pick(10)) {
     c->lines[c->nlines++] = &lines_host[pick(3) ? 0 : pick(NPARTS(lines_host))];
+  } else {
+    c->no_host = 1;
   }
   {
     int extra = pick(5);
@@ -394,7 +401,7 @@ static void gen_case(GenCase *c) {
       int which = pick(4);
       const Part *p = which == 0 ? &lines_cl[pick(NPARTS(lines_cl))]
                       : which == 1 ? &lines_te[pick(NPARTS(lines_te))]
-                      : which == 2 ? &lines_host[pick(NPARTS(lines_host))]
+                      : which == 2 ? &lines_host2[pick(NPARTS(lines_host2))]
                                    : &lines_other[pick(NPARTS(lines_other))];
       c->lines[c->nlines] = p;
       c->line_eol[c->nlines] = pick(10) ? 0 : pick(NPARTS(eols));
@@ -482,6 +489,19 @@ static void reduce(GenCase *c, char *buf, const char *want) {
          * request's meaning, not its shape. */
         continue;
       }
+      if (i == 0 && !c->no_host) {
+        /* The request's own Host is set back to the default, never
+         * removed: without it a request is refused for that alone. */
+        if (c->lines[0] != &lines_host[0]) {
+          t = *c;
+          t.lines[0] = &lines_host[0];
+          if (disagrees(&t, buf, dis, sizeof(dis)) && strcmp(dis, want) == 0) {
+            *c = t;
+            changed = 1;
+          }
+        }
+        continue;
+      }
       t = *c;
       for (j = i; j + 1 < t.nlines; j++) {
         t.lines[j] = t.lines[j + 1];
@@ -515,6 +535,7 @@ static void shape(const GenCase *c, const char *dis, char *out, size_t cap) {
   const char *tags[MAX_LINES + 8];
   int nt = 0, i;
   size_t n;
+  if (c->no_host) { tags[nt++] = "host:none"; }
   if (methods[c->method].tag) { tags[nt++] = methods[c->method].tag; }
   if (targets[c->target].tag) { tags[nt++] = targets[c->target].tag; }
   if (versions[c->version].tag) { tags[nt++] = versions[c->version].tag; }

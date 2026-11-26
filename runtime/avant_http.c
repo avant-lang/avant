@@ -3120,6 +3120,14 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   if (hosts == 0 && h->minor_version >= 1) {
     return 400;
   }
+  if (__builtin_expect(h->has_cl, 0) && req->method_len == 7 &&
+      memcmp(req->method, "CONNECT", 7) == 0) {
+    /* A CONNECT request has no content (RFC 9110 9.3.6): a proxy in front
+     * reads the bytes after its head as a tunnel's or as the next
+     * request, never as a body, while the Content-Length was read here,
+     * so the next request began elsewhere for each (request smuggling). */
+    return 400;
+  }
   return 0;
 }
 

@@ -441,7 +441,9 @@ def lines():
     # The head's lines beyond Content-Length and Host: a line continued
     # on the next (obs-fold) is 400 and close on any header (RFC 9112
     # 5.2), as is a head over the 16 KiB limit that arrives in one read;
-    # the Connection list is read by its tokens, from every line.
+    # the Connection list is read by its tokens, from every line; a
+    # CONNECT with a Content-Length is 400 (it has no content, RFC 9110
+    # 9.3.6, so a proxy finds the next request where its body was read).
     hidden = get("/hidden")
     out = []
 
@@ -457,6 +459,7 @@ def lines():
     room = 16384 - len(big) - 4
     case("head-at-limit", big + b"a" * room + b"\r\n\r\n", 200, True)
     case("head-over-limit", big + b"a" * (room + 1) + b"\r\n\r\n" + hidden, 400, True)
+    case("connect-length", b"CONNECT x:80 HTTP/1.1\r\nHost: x:80\r\nContent-Length: 5\r\n\r\n" + hidden, 400, True)
     case("second-close", b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n" + hidden, 200, True)
     s = connect()
     s.sendall(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: closed\r\n\r\n" + get("/ping"))
