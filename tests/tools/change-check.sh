@@ -24,7 +24,9 @@
 #     holds the stitched programs, their compile arguments, digests and
 #     counts;
 #   digests-normalized: the same programs in two checkouts read the same
-#     digests (each checkout's path written as @ROOT@);
+#     digests (each checkout's path written as @ROOT@); digests-la-placeless:
+#     stitched programs naming their helper's full path read the same in two
+#     places (the checkout of a langarena/tmp written as @ROOT@ too);
 #   neutral-cache: tools/neutral.sh with a cache entry as its base reads
 #     the programs the same, and the change's own file apart
 #     (NEUTRAL_CHANGED), status 0; neutral-default-la: with two checkouts
@@ -260,6 +262,18 @@ sh "$r/tools/ll-digests.sh" "$e2/avant" "$w/list.txt" "$w/d1.tsv" < /dev/null
 sh "$r/tools/ll-digests.sh" "$r" "$w/list.txt" "$w/d2.tsv" < /dev/null
 cmp -s "$w/d1.tsv" "$w/d2.tsv" && [ "$(wc -l < "$w/d1.tsv")" = 6 ] && ! grep -q "$r" "$w/d2.tsv"
 say digests-normalized $? "$(diff "$w/d1.tsv" "$w/d2.tsv" | head -n 4 | tr '\n' ';')"
+# digests-la-placeless: stitched programs that name their helper by its full
+# path, in two places, read the same (a stub compiler whose .ll is its source)
+for x in one two-longer; do
+  mkdir -p "$w/pl-$x/avant/langarena/tmp" "$w/pl-root/bin"
+  printf '// file: %s\nfn main {}\n' "$w/pl-$x/avant/langarena/helper.av" > "$w/pl-$x/avant/langarena/tmp/p.av"
+done
+printf '#!/bin/sh\n[ "$1" = __emit-ll ] && cat "$2" > "$3"\n' > "$w/pl-root/bin/avant-c-llvm"; chmod +x "$w/pl-root/bin/avant-c-llvm"
+echo p.av > "$w/pl-list.txt"
+sh "$r/tools/ll-digests.sh" "$w/pl-root" "$w/pl-list.txt" "$w/pl-1.tsv" "$w/pl-one/avant/langarena/tmp" < /dev/null
+sh "$r/tools/ll-digests.sh" "$w/pl-root" "$w/pl-list.txt" "$w/pl-2.tsv" "$w/pl-two-longer/avant/langarena/tmp" < /dev/null
+cmp -s "$w/pl-1.tsv" "$w/pl-2.tsv" && [ "$(cut -f3 "$w/pl-1.tsv")" != - ]
+say digests-la-placeless $? "$(cat "$w/pl-1.tsv" "$w/pl-2.tsv" | tr '\n' ';')"
 
 # 3b. --prune: a stub cache of four entries, by their last read.
 pc=$w/pcache

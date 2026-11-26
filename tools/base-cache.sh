@@ -243,8 +243,10 @@ la_digest() {
     # (each path as langarena/PATH, whichever directory holds it)
     (cd "$lah" && find . -path ./tmp -prune -o -path ./.git -prune -o -type f -print | LC_ALL=C sort | xargs sha256sum | sed 's#  \./#  langarena/#')
     sha256sum < "$root/../LangArena/run.js"
-    # How la-count.sh takes a count: counts taken another way are another part.
+    # How la-count.sh takes a count, and how ll-digests.sh writes the
+    # programs' places: counts or digests taken another way are another part.
     sh "$here/la-count.sh" --method
+    sh "$here/ll-digests.sh" --method
   } | sha256sum | cut -c1-12
 }
 
