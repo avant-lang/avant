@@ -380,6 +380,7 @@ avant_int avant_base64url_encode_into(const char *s, void *buf);
 avant_int avant_base64url_decode_into(const char *s, void *buf);
 avant_int avant_base64_decode_into(const char *s, void *buf);
 avant_int avant_base64_take_status(void);
+avant_int avant_base64_codec(void);
 char *avant_zlib_compress(const char *s);
 char *avant_zlib_uncompress(const char *s);
 avant_int avant_zlib_compress_into(const char *s, void *buf);
