@@ -24,6 +24,19 @@ pub class FileRun {
   pending: Int = 0
   why: String = ""
   unmatched: Bool = false
+  // What the file's processes used (its compile, its serial run, each
+  // parallel test), from wait4: user and system CPU in microseconds, the
+  // compile's share of both, the largest resident set of any one of them
+  // in kilobytes, how many there were, and the clock from the first one's
+  // start to the last one's end. A file whose CPU grows shows here even
+  // when the suite's wall falls.
+  user_us: Int = 0
+  sys_us: Int = 0
+  compile_us: Int = 0
+  rss_kb: Int = 0
+  procs: Int = 0
+  first_ms: Int = 0
+  last_ms: Int = 0
 
   fn initialize(abs: String, rel: String, bin: String) {
     self.abs = abs
@@ -50,6 +63,12 @@ lib job_rt {
   fun avant_job_signal: Int
   // The CPUs the process may use (its affinity mask).
   fun avant_usable_cpus: Int
+  // The job the last wait returned: its user and system CPU in
+  // microseconds and its largest resident set in kilobytes (wait4's
+  // rusage, the descendants it waited for included).
+  fun avant_job_user_us: Int
+  fun avant_job_sys_us: Int
+  fun avant_job_maxrss_kb: Int
 }
 
 // One test job: the program prog with args, its environment changed by env
@@ -88,6 +107,11 @@ pub class JobCmd {
   term_ms: Int = 0
   killed: Bool = false
   timed_out: Bool = false
+  // What it used (wait4) and the clock when it ended.
+  user_us: Int = 0
+  sys_us: Int = 0
+  rss_kb: Int = 0
+  ended_ms: Int = 0
 
   fn initialize(env: Array(String), prog: String, args: Array(String), log: String, kind: Int, file: Int) {
     self.env = env
@@ -260,6 +284,10 @@ pub class JobSched {
       if cmd.started && cmd.pid == got && !cmd.finished {
         cmd.code = job_rt.avant_job_status()
         cmd.signal = job_rt.avant_job_signal()
+        cmd.user_us = job_rt.avant_job_user_us()
+        cmd.sys_us = job_rt.avant_job_sys_us()
+        cmd.rss_kb = job_rt.avant_job_maxrss_kb()
+        cmd.ended_ms = now_ms()
         cmd.finished = true
         return i
       }
@@ -650,6 +678,28 @@ fn queue_parallels(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
   }
 }
 
+// Adds what a finished job used to its file's totals.
+fn add_usage(f: FileRun, cmd: JobCmd) {
+  if cmd.unstarted {
+    return
+  }
+  f.user_us += cmd.user_us
+  f.sys_us += cmd.sys_us
+  if cmd.kind == 0 {
+    f.compile_us += cmd.user_us + cmd.sys_us
+  }
+  if cmd.rss_kb > f.rss_kb {
+    f.rss_kb = cmd.rss_kb
+  }
+  if f.procs == 0 || cmd.started_ms < f.first_ms {
+    f.first_ms = cmd.started_ms
+  }
+  if cmd.ended_ms > f.last_ms {
+    f.last_ms = cmd.ended_ms
+  }
+  f.procs += 1
+}
+
 fn take_par_logs(f: FileRun) {
   for par_log in f.par_logs {
     f.output = append_text(f.output, read_text(par_log))
@@ -730,6 +780,7 @@ fn run_many(host: TestHost, files: Array(FileRun)) {
     }
     cmd = sched.jobs[k]
     f = files[cmd.file]
+    add_usage(f, cmd)
     if cmd.kind == 0 {
       if cmd.code != 0 {
         f.ok = false
@@ -1013,6 +1064,81 @@ fn secs_str(ms: Int): String {
   "${whole}.${fs}"
 }
 
+fn usage_secs(us: Int): String {
+  secs_str(us / 1000)
+}
+
+// A file's usage as JUnit properties (the fragments' suites are all named
+// std.testing, so the file is a property too).
+fn usage_props(f: FileRun): String {
+  b = Buf.new()
+  b.push_str("\n    <properties>\n")
+  b.push_str("      <property name=\"avant.file\" value=\"${xml_escape(f.rel)}\"/>\n")
+  b.push_str("      <property name=\"avant.wall_s\" value=\"${secs_str(f.last_ms - f.first_ms)}\"/>\n")
+  b.push_str("      <property name=\"avant.cpu_user_s\" value=\"${usage_secs(f.user_us)}\"/>\n")
+  b.push_str("      <property name=\"avant.cpu_sys_s\" value=\"${usage_secs(f.sys_us)}\"/>\n")
+  b.push_str("      <property name=\"avant.compile_cpu_s\" value=\"${usage_secs(f.compile_us)}\"/>\n")
+  b.push_str("      <property name=\"avant.max_rss_kb\" value=\"${f.rss_kb}\"/>\n")
+  b.push_str("      <property name=\"avant.processes\" value=\"${f.procs}\"/>\n")
+  b.push_str("    </properties>")
+  b.to_s()
+}
+
+// The fragment text with the file's properties as the first child of its
+// first <testsuite> (unchanged when it has none, or only an empty one).
+fn with_props(text: String, props: String): String {
+  key = "<testsuite "
+  i = 0
+  while i + key.size <= text.size {
+    if text[i..i + key.size] == key {
+      j = i + key.size
+      while j < text.size && text[j] != 62 {
+        j += 1
+      }
+      if j >= text.size || text[j - 1] == 47 {
+        return text
+      }
+      return "${text[..j + 1]}${props}${text[j + 1..]}"
+    }
+    i += 1
+  }
+  text
+}
+
+// One line for the run's report: the CPU of every file's processes, and
+// the three files that used most, each with its wall from its first
+// process's start to its last one's end.
+fn usage_line(files: Array(FileRun)): String {
+  user = 0
+  sys = 0
+  top: Array(FileRun) = []
+  for f in files {
+    if f.procs == 0 {
+      continue
+    }
+    user += f.user_us
+    sys += f.sys_us
+    k = 0
+    while k < top.size && top[k].user_us + top[k].sys_us >= f.user_us + f.sys_us {
+      k += 1
+    }
+    if k < 3 {
+      top.insert(k, f)
+      if top.size > 3 {
+        _ = top.pop()
+      }
+    }
+  }
+  b = Buf.new()
+  b.push_str("cpu: user ${usage_secs(user)} s, sys ${usage_secs(sys)} s; most:")
+  sep = " "
+  for f in top {
+    b.push_str("${sep}${f.rel} ${usage_secs(f.user_us + f.sys_us)} s (wall ${secs_str(f.last_ms - f.first_ms)} s)")
+    sep = ", "
+  }
+  b.to_s()
+}
+
 fn write_junit(path: String, files: Array(FileRun)) {
   tests = 0
   bad = 0
@@ -1035,6 +1161,9 @@ fn write_junit(path: String, files: Array(FileRun)) {
     }
     frag_bad = 0
     if fragtext.size > 0 {
+      if f.procs > 0 {
+        fragtext = with_props(fragtext, usage_props(f))
+      }
       body.push_str(fragtext)
       if fragtext[fragtext.size - 1] != 10 {
         body.push_str("\n")
@@ -1484,6 +1613,9 @@ pub fn driver_test(args: Array(String)) {
   }
   bad = host.bad
   good = host.good
+  if junit.size > 0 && bad + good > 0 {
+    puts(usage_line(files))
+  }
   // `--name` that no file matched is an error naming the pattern and
   // the files.
   if name_pat.size > 0 && bad + good == 0 {

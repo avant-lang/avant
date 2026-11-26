@@ -824,6 +824,9 @@ avant_int avant_job_wait_for(avant_int ms);
 avant_int avant_job_stop(avant_int pid, avant_int sig);
 avant_int avant_job_status(void);
 avant_int avant_job_signal(void);
+avant_int avant_job_user_us(void);
+avant_int avant_job_sys_us(void);
+avant_int avant_job_maxrss_kb(void);
 
 void avant_cov_init(const char *map_path);
 void avant_cov_hit(int32_t slot);

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -742,6 +743,19 @@ static volatile pid_t g_jobs[JOB_MAX];
 static volatile int32_t g_njobs;
 static int32_t g_job_status;
 static int32_t g_job_signal;
+/* The resources of the job avant_job_wait or avant_job_wait_for last
+ * returned, from wait4: its user and system CPU time in microseconds and
+ * its largest resident set in kilobytes, each its own and that of the
+ * descendants it waited for. The test runner adds them per test file. */
+static int64_t g_job_user_us;
+static int64_t g_job_sys_us;
+static int64_t g_job_maxrss_kb;
+
+static void job_usage(const struct rusage *ru) {
+  g_job_user_us = (int64_t)ru->ru_utime.tv_sec * 1000000 + ru->ru_utime.tv_usec;
+  g_job_sys_us = (int64_t)ru->ru_stime.tv_sec * 1000000 + ru->ru_stime.tv_usec;
+  g_job_maxrss_kb = ru->ru_maxrss;
+}
 
 /* The environment changes of a child, from an Avant Array(String) (NULL or
  * empty: none), made before the fork (no allocation in the child): an entry
@@ -1015,9 +1029,10 @@ avant_int avant_job_wait(void) {
     if (g_njobs == 0) {
       return -1;
     }
+    struct rusage ru;
     /* The process wait is native (rule 2). */
     avant_gc_native_begin();
-    pid = waitpid(-1, &st, 0);
+    pid = wait4(-1, &st, 0, &ru);
     avant_gc_native_end();
     if (pid < 0) {
       if (errno == EINTR) {
@@ -1031,6 +1046,7 @@ avant_int avant_job_wait(void) {
         g_njobs = g_njobs - 1;
         g_job_status = exit_code_of(st);
         g_job_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+        job_usage(&ru);
         return (int32_t)pid;
       }
     }
@@ -1052,10 +1068,11 @@ avant_int avant_job_wait_for(avant_int ms) {
     int32_t i;
     pid_t pid;
     struct timespec t1;
+    struct rusage ru;
     if (g_njobs == 0) {
       return -1;
     }
-    pid = waitpid(-1, &st, WNOHANG);
+    pid = wait4(-1, &st, WNOHANG, &ru);
     if (pid < 0) {
       if (errno == EINTR) {
         continue;
@@ -1069,6 +1086,7 @@ avant_int avant_job_wait_for(avant_int ms) {
           g_njobs = g_njobs - 1;
           g_job_status = exit_code_of(st);
           g_job_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+          job_usage(&ru);
           return (int32_t)pid;
         }
       }
@@ -1107,6 +1125,18 @@ avant_int avant_job_status(void) {
 
 avant_int avant_job_signal(void) {
   return g_job_signal;
+}
+
+avant_int avant_job_user_us(void) {
+  return g_job_user_us;
+}
+
+avant_int avant_job_sys_us(void) {
+  return g_job_sys_us;
+}
+
+avant_int avant_job_maxrss_kb(void) {
+  return g_job_maxrss_kb;
 }
 
 /* A blocking run of a tool the compiler starts (myc-llvm, cc, re2c, the

@@ -459,6 +459,27 @@ fn test_user_test(c: Checks) {
     c.expect(ut_has(ctlchar_got, ctlchar_text.to_s()), "control characters: the failure's text is the file's output, each byte XML cannot carry as \\xNN")
     c.expect(ut_has(ctlchar_got, "case named \\x1b[1m bold\n"), "control characters: a check's name with a control character is written with \\xNN")
 
+    // What each file's processes used (wait4) is in the JUnit report, as
+    // properties of the file's first suite, and in one line of the run's
+    // report: a file whose CPU grows shows even when the suite's wall
+    // falls. The fixture's test process waits for a shell that spins for a
+    // while, so its CPU counts what its children used.
+    mkdir_p("${root}/usage/tests")
+    _ = fs.write("${root}/usage/avant.toml", "[package]\nname = \"usage\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/usage/tests/test_spin.av", "import std.testing\nimport std.process\n\nfn main: Int {\n  t = testing.Test.new()\n  args: Array(String) = []\n  args.push(\"-c\")\n  args.push(\"i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done\")\n  t.check((process.run(\"/bin/sh\", args) ?? -1) == 0, \"spun\")\n  t.finish()\n}\n")
+    usage_rc = "${root}/usage.rc"
+    usage_sh = "#!/bin/sh\ncd ${ut_quote(root)}/usage && ${ut_quote(compiler)} test --junit ${ut_quote(root)}/usage.xml > ${ut_quote(root)}/usage.log 2>&1; echo $? > ${ut_quote(usage_rc)}\n"
+    c.eq_int(ut_sh(usage_sh, usage_rc), 0, "usage: the run passes")
+    usage_py = "import sys, xml.etree.ElementTree as E\np = {}\nfor q in E.parse(sys.argv[1]).iter('property'):\n  p[q.get('name')] = q.get('value')\nok = p.get('avant.file') == 'tests/test_spin.av' and float(p.get('avant.cpu_user_s', 0)) + float(p.get('avant.cpu_sys_s', 0)) >= 0.1 and p.get('avant.processes') == '2' and float(p.get('avant.wall_s', 0)) > 0 and int(p.get('avant.max_rss_kb', 0)) > 0 and 0 < float(p.get('avant.compile_cpu_s', 0)) < float(p.get('avant.cpu_user_s', 0)) + float(p.get('avant.cpu_sys_s', 0))\nsys.stdout.write(('ok ' if ok else 'bad ') + repr(sorted(p.items())))\n"
+    _ = fs.write("${root}/usage.py", usage_py)
+    usage_prc = "${root}/usage-parse.rc"
+    usage_psh = "#!/bin/sh\npython3 -I ${ut_quote(root)}/usage.py ${ut_quote(root)}/usage.xml > ${ut_quote(root)}/usage-parse.out 2>&1; echo $? > ${ut_quote(usage_prc)}\n"
+    c.eq_int(ut_sh(usage_psh, usage_prc), 0, "usage: the report parses")
+    usage_got = fs.read("${root}/usage-parse.out") ?? ""
+    c.expect(usage_got.starts_with("ok "), "usage: the file's properties name it, its CPU (its children's included, the compile's part), its largest resident set, its two processes and its wall: ${usage_got}")
+    usage_log = fs.read("${root}/usage.log") ?? ""
+    c.expect(ut_has(usage_log, "\ncpu: user ") && ut_has(usage_log, "; most: tests/test_spin.av "), "usage: the run's report says the CPU and the file that used most: ${usage_log}")
+
     // A test file that hangs held the run until the job's own limit with
     // no line naming it. --file-limit (or AVANT_TEST_FILE_LIMIT) stops a
     // test process that runs past it (TERM to its group, KILL five seconds
