@@ -8,6 +8,7 @@
 // sign and payload are left unspecified); strings and their slices;
 // arrays, hashes (walked in insertion order, which the language fixes),
 // a struct with methods, a class with an array field, clone and aliases;
+// arrays and hashes of objects and arrays of arrays, stored into while old;
 // an enum, a union, optionals and a failure type; closures that capture by
 // reference; loops of every form with break and continue; switch over
 // integers, strings, the enum and the union; defer; tasks joined in a
@@ -83,7 +84,10 @@ const t_fn = 12
 const t_apt = 13
 const t_i32 = 14
 const t_u64 = 15
-const n_types = 16
+const t_abag = 16
+const t_grid = 17
+const t_hsb = 18
+const n_types = 19
 
 pub fn type_name(t: Int): String {
   switch t {
@@ -103,6 +107,9 @@ pub fn type_name(t: Int): String {
     case t_apt { "Array(Pt)" }
     case t_i32 { "Int32" }
     case t_u64 { "UInt64" }
+    case t_abag { "Array(Bag)" }
+    case t_grid { "Array(Array(Int))" }
+    case t_hsb { "Hash(String, Bag)" }
     else { "?" }
   }
 }
@@ -173,6 +180,9 @@ class Gen {
   pub feats: Hash(String, Int) = Hash(String, Int).new()
   stmts_left: Int = 0
   has_tasks: Bool = false
+  // Walks around the current statement: an array element's own array
+  // (a grid's row) changes its size only outside every walk.
+  walk_depth: Int = 0
   risky: Bool = false
 
   fn initialize(seed: Int) {
@@ -377,6 +387,9 @@ class Gen {
       case t_apt { e_apt(d) }
       case t_i32 { e_i32(d) }
       case t_u64 { e_u64(d) }
+      case t_abag { e_abag(d) }
+      case t_grid { e_grid(d) }
+      case t_hsb { e_hsb(d) }
       else { "0" }
     }
   }
@@ -438,7 +451,7 @@ class Gen {
       }
       return lit_int()
     }
-    r = rng.below(40)
+    r = rng.below(42)
     if r < 10 {
       ops = ["+", "-", "*", "+", "-", "&+", "&-", "&*", "&", "|", "^"]
       op = ops[rng.below(ops.size)]
@@ -603,6 +616,24 @@ class Gen {
       feat("string-parse")
       return "(${e_str(d - 1)}.to_i() ?? ${lit_int()})"
     }
+    if r == 36 {
+      feat("array-of-class")
+      if rng.chance(50) {
+        return "${e_abag(d - 1)}.size"
+      }
+      return "(${e_abag(d - 1)}.get(${e_int(d - 1)} & 3) ?? Bag.new(\"none\")).n"
+    }
+    if r == 37 {
+      feat("grid")
+      if rng.chance(50) {
+        return "${e_grid(d - 1)}.size"
+      }
+      return "(${e_grid(d - 1)}.get(${e_int(d - 1)} & 3) ?? [0]).sum()"
+    }
+    if r == 38 {
+      feat("hash-of-class")
+      return "(${e_hsb(d - 1)}[${e_str(d - 1)}] ?? Bag.new(\"none\")).total()"
+    }
     v = pick_var(t_int, false)
     if v.size > 0 {
       return v
@@ -755,6 +786,19 @@ class Gen {
     if r == 22 {
       feat("hash")
       return "show_hash(${e_hsi(d - 1)})"
+    }
+    if r == 23 && rng.chance(50) {
+      k = rng.below(3)
+      if k == 0 {
+        feat("array-of-class")
+        return "show_bags(${e_abag(d - 1)})"
+      }
+      if k == 1 {
+        feat("grid")
+        return "show_grid(${e_grid(d - 1)})"
+      }
+      feat("hash-of-class")
+      return "show_hsb(${e_hsb(d - 1)})"
     }
     feat("array")
     "show_ints(${e_ai(d - 1)})"
@@ -1086,6 +1130,13 @@ class Gen {
     if v.size > 0 && (d <= 0 || rng.chance(60)) {
       return v
     }
+    if d > 0 && rng.chance(20) {
+      a = pick_var(t_abag, false)
+      if a.size > 0 {
+        feat("array-of-class")
+        return "(${a}.get(${e_int(d - 1)} & 3) ?? Bag.new(\"none\"))"
+      }
+    }
     "Bag.new(cap_s(${e_str(d - 1)}))"
   }
 
@@ -1135,6 +1186,59 @@ class Gen {
       return "Array(Pt).new(${e_int(d - 1)} & 3, ${e_pt(d - 1)})"
     }
     arr_lit(t_pt, d)
+  }
+
+  fn e_abag(d: Int): String {
+    feat("array-of-class")
+    v = pick_var(t_abag, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    if rng.chance(30) {
+      x = fresh("lb")
+      return "Array(Bag).new(${e_int(d - 1)} & 3, (${x}) { Bag.new(\"n\${${x}}\") })"
+    }
+    arr_lit(t_bag, d)
+  }
+
+  fn e_grid(d: Int): String {
+    feat("grid")
+    v = pick_var(t_grid, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    if rng.chance(30) {
+      x = fresh("lg")
+      return "Array(Array(Int)).new(${e_int(d - 1)} & 3, (${x}) { [${x}, ${lit_int()}] })"
+    }
+    arr_lit(t_ai, d)
+  }
+
+  fn e_hsb(d: Int): String {
+    feat("hash-of-class")
+    v = pick_var(t_hsb, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    n = rng.range(0, 3)
+    if n == 0 {
+      return "Hash(String, Bag).new()"
+    }
+    b = Buf.new()
+    b.push_str("[")
+    used: Array(String) = []
+    for i in 0..n {
+      w = words[rng.below(words.size)]
+      if !used.has(w) {
+        if used.size > 0 {
+          b.push_str(", ")
+        }
+        used.push(w)
+        b.push_str("\"${w}\": ${e_bag(d - 1)}")
+      }
+    }
+    b.push_str("]")
+    b.to_s()
   }
 
   fn e_i32(d: Int): String {
@@ -1217,15 +1321,19 @@ class Gen {
       e = "cap_as(${e})"
     } else if t == t_apt {
       e = "cap_ap(${e})"
-    } else if t == t_hsi {
+    } else if t == t_hsi || t == t_hsb {
       e = "${e}.clone()"
+    } else if t == t_abag {
+      e = "cap_ab(${e})"
+    } else if t == t_grid {
+      e = "cap_g(${e})"
     }
     line("${name}: ${type_name(t)} = ${e}")
     _ = declare(name, t)
   }
 
   fn decl_type: Int {
-    ts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_ai, t_as, t_hsi, t_opt, t_val, t_pt, t_bag, t_color, t_fn, t_apt, t_i32, t_u64]
+    ts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_ai, t_as, t_hsi, t_opt, t_val, t_pt, t_bag, t_color, t_fn, t_apt, t_i32, t_u64, t_abag, t_grid, t_hsb]
     ts[rng.below(ts.size)]
   }
 
@@ -1235,7 +1343,7 @@ class Gen {
       return
     }
     self.stmts_left -= 1
-    r = rng.below(122)
+    r = rng.below(130)
     if r < 18 {
       decl(decl_type())
     } else if r < 30 {
@@ -1286,8 +1394,10 @@ class Gen {
       keyed_stmt()
     } else if r < 117 {
       dense_stmt()
-    } else {
+    } else if r < 122 {
       lambda_stmt()
+    } else {
+      ref_stmt()
     }
   }
 
@@ -1340,7 +1450,7 @@ class Gen {
       decl(t)
       return
     }
-    if t == t_ai || t == t_as || t == t_hsi || t == t_apt {
+    if t == t_ai || t == t_as || t == t_hsi || t == t_apt || t == t_abag || t == t_grid || t == t_hsb {
       // Replacing a container is a change of its size: not while it is
       // walked.
       if vv = var_of(v) {
@@ -1372,8 +1482,12 @@ class Gen {
       e = "cap_as(${e})"
     } else if t == t_apt {
       e = "cap_ap(${e})"
-    } else if t == t_hsi {
+    } else if t == t_hsi || t == t_hsb {
       e = "${e}.clone()"
+    } else if t == t_abag {
+      e = "cap_ab(${e})"
+    } else if t == t_grid {
+      e = "cap_g(${e})"
     }
     line("${v} = ${e}")
   }
@@ -1474,10 +1588,12 @@ class Gen {
       return
     }
     r = rng.below(4)
+    // Keys are capped as every stored string is: a key made from the
+    // hash itself (show_hash) would double at each step of a loop.
     if r < 2 {
-      line("${v}[${e_str(2)}] = ${e_int(2)}")
+      line("${v}[cap_s(${e_str(2)})] = ${e_int(2)}")
     } else if r == 2 {
-      line("${v}.inc(${e_str(2)}, ${e_int(1)})")
+      line("${v}.inc(cap_s(${e_str(2)}), ${e_int(1)})")
     } else {
       line("_ = ${v}.delete(${e_str(2)})")
     }
@@ -1704,7 +1820,9 @@ class Gen {
       was = w.resizable
       w.resizable = false
     }
+    self.walk_depth += 1
     loop_body(bound, n)
+    self.walk_depth -= 1
     if w = vv {
       w.resizable = was
     }
@@ -1775,7 +1893,9 @@ class Gen {
     }
     saved = mult
     self.mult = mult * 64
+    self.walk_depth += 1
     block(rng.range(0, 1))
+    self.walk_depth -= 1
     self.mult = saved
     if w = vv {
       w.resizable = was
@@ -2483,6 +2603,134 @@ class Gen {
     }
   }
 
+  // Containers that hold references: an array of objects, a grid (an
+  // array of arrays), a hash of objects; stores into old containers of
+  // new objects, for the collector's barriers.
+  fn ref_stmt {
+    r = rng.below(9)
+    if r == 0 || r == 1 {
+      v = resizable_var(t_abag)
+      if v.size == 0 {
+        decl(t_abag)
+        return
+      }
+      feat("array-of-class")
+      line("${v}.push(${e_bag(2)})")
+      return
+    }
+    if r == 2 && mult <= 64 {
+      v = pick_var(t_abag, false)
+      if v.size > 0 {
+        feat("array-of-class")
+        b = fresh("x")
+        line("for ${b} in ${v} {")
+        open_scope()
+        bv = declare(b, t_bag)
+        bv.assignable = false
+        self.ind += 1
+        line("${b}.add(${e_int(1)})")
+        self.ind -= 1
+        walked(v, 64, rng.range(0, 2))
+        close_scope()
+        line("}")
+        return
+      }
+    }
+    if r == 3 {
+      v = pick_var(t_abag, false)
+      if v.size > 0 {
+        feat("array-of-class")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        line("  ${v}[${j}].add(${e_int(1)})")
+        line("}")
+        return
+      }
+    }
+    if r == 4 {
+      v = resizable_var(t_grid)
+      if v.size == 0 {
+        decl(t_grid)
+        return
+      }
+      feat("grid")
+      line("${v}.push(${arr_lit(t_int, 2)})")
+      return
+    }
+    if r == 5 && walk_depth == 0 && lambda_mark < 0 {
+      // A row's push changes the grid: never a parameter's grid (the
+      // caller may be walking one of its rows).
+      v = resizable_var(t_grid)
+      if v.size > 0 {
+        feat("grid")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        line("  ${v}[${j}].push(${e_int(1)})")
+        if rng.chance(50) {
+          line("  ${v}[${j}][0] = ${e_int(1)}")
+        }
+        line("}")
+        return
+      }
+    }
+    if r == 6 && mult <= 64 {
+      v = pick_var(t_grid, false)
+      if v.size > 0 {
+        feat("grid")
+        row = fresh("x")
+        acc = pick_var(t_int, true)
+        line("for ${row} in ${v} {")
+        open_scope()
+        rv = declare(row, t_ai)
+        rv.assignable = false
+        rv.resizable = false
+        self.ind += 1
+        if acc.size > 0 {
+          line("${acc} &+= ${row}.sum()")
+        } else {
+          line("puts(show_ints(${row}))")
+        }
+        self.ind -= 1
+        walked(v, 64, rng.range(0, 1))
+        close_scope()
+        line("}")
+        return
+      }
+    }
+    if r == 7 {
+      v = resizable_var(t_hsb)
+      if v.size == 0 {
+        decl(t_hsb)
+        return
+      }
+      feat("hash-of-class")
+      line("${v}[cap_s(${e_str(1)})] = ${e_bag(2)}")
+      return
+    }
+    v = pick_var(t_hsb, false)
+    if v.size > 0 && mult <= 64 {
+      feat("hash-of-class")
+      k = fresh("k")
+      b = fresh("x")
+      line("for ${k}, ${b} in ${v} {")
+      open_scope()
+      kv = declare(k, t_str)
+      kv.assignable = false
+      bv = declare(b, t_bag)
+      bv.assignable = false
+      self.ind += 1
+      line("${b}.add(${k}.size)")
+      self.ind -= 1
+      walked(v, 64, rng.range(0, 1))
+      close_scope()
+      line("}")
+      return
+    }
+    filler()
+  }
+
   fn buf_stmt {
     feat("buf")
     b = fresh("v")
@@ -2523,7 +2771,7 @@ class Gen {
     for i in 0..nf {
       f = FnSig.new("f${i}")
       np = rng.range(1, 3)
-      pts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_as, t_hsi, t_opt, t_val, t_pt, t_bag, t_color, t_i32, t_u64]
+      pts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_as, t_hsi, t_opt, t_val, t_pt, t_bag, t_color, t_i32, t_u64, t_abag, t_grid]
       for j in 0..np {
         f.params.push(pts[rng.below(pts.size)])
       }
@@ -2649,6 +2897,11 @@ class Gen {
     b.push_str("fn cap_ap(xs: Array(Pt)): Array(Pt) {\n  xs[..xs.size.min(64)]\n}\n\n")
     b.push_str("fn show_ints(xs: Array(Int)): String {\n  parts: Array(String) = []\n  for x in xs {\n    parts.push(\"\${x}\")\n  }\n  \"[\${parts.join(\",\")}]\"\n}\n\n")
     b.push_str("fn show_hash(h: Hash(String, Int)): String {\n  parts: Array(String) = []\n  for k, v in h {\n    parts.push(\"\${k}:\${v}\")\n  }\n  \"{\${parts.join(\",\")}}\"\n}\n\n")
+    b.push_str("fn cap_ab(xs: Array(Bag)): Array(Bag) {\n  xs[..xs.size.min(64)]\n}\n\n")
+    b.push_str("fn cap_g(xs: Array(Array(Int))): Array(Array(Int)) {\n  out: Array(Array(Int)) = []\n  for row in xs[..xs.size.min(16)] {\n    out.push(cap_ai(row))\n  }\n  out\n}\n\n")
+    b.push_str("fn show_bags(xs: Array(Bag)): String {\n  parts: Array(String) = []\n  for b in xs {\n    parts.push(show_bag(b))\n  }\n  \"<\${parts.join(\";\")}>\"\n}\n\n")
+    b.push_str("fn show_grid(g: Array(Array(Int))): String {\n  parts: Array(String) = []\n  for row in g {\n    parts.push(show_ints(row))\n  }\n  \"[\${parts.join(\",\")}]\"\n}\n\n")
+    b.push_str("fn show_hsb(h: Hash(String, Bag)): String {\n  parts: Array(String) = []\n  for k, b in h {\n    parts.push(\"\${k}=\${show_bag(b)}\")\n  }\n  \"{\${parts.join(\",\")}}\"\n}\n\n")
     b.push_str("fn show_pt(p: Pt): String {\n  \"(\${p.x},\${p.y},\${p.tag})\"\n}\n\n")
     b.push_str("fn show_bag(b: Bag): String {\n  \"\${b.name}:\${b.n}:\${show_ints(b.items)}\"\n}\n\n")
     b.to_s()

@@ -175,7 +175,10 @@ fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
   if env.size > 0 {
     exports = "export ${env}; "
   }
-  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; cd \"$(dirname \"$1\")\" && timeout -k 5 60 \"$@\" > \"$o\" 2> \"$e\""
+  // The address space is capped at 8 GiB, so a program that grows without
+  // bound fails alone instead of taking the machine's memory (the heap's
+  // reservation shrinks to fit; no generated program comes near it).
+  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ulimit -v 8388608; cd \"$(dirname \"$1\")\" && timeout -k 5 60 \"$@\" > \"$o\" 2> \"$e\""
   st = sh(script, [o, e, bin])
   s.status = st
   s.out = read_or(o)
