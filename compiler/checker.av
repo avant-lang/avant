@@ -3819,12 +3819,21 @@ pub class Checker {
     ty_array(elem_ty)
   }
 
+  // `[:]` is the empty Hash; an empty Set is written `[]`.
+  pub fn empty_hash_for_set_text(want: Ty): String {
+    "[:] is an empty Hash; an empty ${want.show()} is []"
+  }
+
   // `["tea": 12, "milk": 3]`: a new Hash(K, V) holding the entries, set
   // in the written order (a later equal key replaces an earlier one, as
   // `h[k] = v` does). K and V are a declared type's, else the first
   // entry's key and value; `[:]` needs a declared type.
   pub fn check_hash_literal(expr: Expr, has_want: Bool, want: Ty): Ty {
     if expr.elems.size == 0 {
+      if has_want && want.is_set() {
+        fail(expr.loc, empty_hash_for_set_text(want))
+        return want
+      }
       if has_want && want.is_hash() {
         if wk0 = want.key {
           key_fns(wk0, expr.loc)
@@ -5628,14 +5637,15 @@ pub class Checker {
           fail(expr.loc, "[:] is a hash, expected ${want.show()}")
           return want
         }
-        fail(expr.loc, "an empty hash literal needs a type, e.g. h: Hash(String, Int) = [:]")
+        // Only a Set is left here: the parameters a call fits its
+        // arguments to hold no type parameter, and an empty hash fits
+        // every Hash.
+        fail(expr.loc, empty_hash_for_set_text(want))
         return want
       }
       if !want.is_array() && !type.ty_has_var(want) {
         fail(expr.loc, "[] is an array, expected ${want.show()}")
-        return want
       }
-      fail(expr.loc, "empty array needs a type, e.g. xs: Array(Int) = []")
       return want
     }
     if ty_assignable(got, want) {

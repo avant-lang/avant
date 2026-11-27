@@ -462,11 +462,10 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       if sig.node.generic {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
       }
+      // A lambda or function name that does not fit was refused by
+      // check_fn_arg itself; what it returns binds the parameters.
       got = checker_self.check_fn_arg(expr.args[i], pty)
-      if !checker_self.unify_ty(pty, got, keys, vals) && !ty_assignable(got, pty) && !checker_self.fn_compatible(got, pty) {
-        n = i + 1
-        checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, pty)}")
-      }
+      _ = checker_self.unify_ty(pty, got, keys, vals)
     }
     i += 1
   }

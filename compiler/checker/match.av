@@ -442,7 +442,13 @@ pub fn (checker_self: Checker) fill_defaults(expr: Expr, fnn: Function) {
       spliced.is_default = true
       expr.args.push(spliced)
     } else {
-      checker_self.fail(expr.loc, "${fnn.name} ${arity_text(fnn)}, given ${expr.args.size}")
+      // Reached only past a default that is not trailing (refused at
+      // the declaration): the count fits, this parameter is left out.
+      shown = fnn.name
+      if fnn.name == "initialize" && fnn.owner.size > 0 {
+        shown = "${fnn.owner}.new"
+      }
+      checker_self.fail(expr.loc, "${fnn.params[i].name} of ${shown} has no default and no argument")
       return
     }
   }
@@ -947,9 +953,9 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
     } else if all.size > 0 {
       checker_self.fail_no_fit(loc, shown, all, arg_tys)
     } else if checker_self.call_mod.size > 0 {
+      // A bare call reaches match_func only when a function of its name
+      // is visible (check_call), so only a qualified one can name none.
       checker_self.fail_hint(loc, "unknown function ${shown}", checker_self.module_name_hint(checker_self.call_mod, name))
-    } else if !checker_self.refuse_std_bare(loc, name) {
-      checker_self.fail_hint(loc, "unknown function ${shown}", checker_self.fn_hint(name))
     }
     return nil
   }
@@ -960,10 +966,11 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
   }
   chosen = cands[0]
   if chosen.node.generic {
+    // A generic candidate's substitution was found above with these
+    // same arguments.
     if subst = checker_self.infer_subst(chosen.node, chosen.params, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), chosen.ret, expected) {
       return checker_self.instantiate_function(chosen, subst, loc)
     }
-    checker_self.fail(loc, "cannot infer type argument")
     return nil
   }
   chosen
@@ -1178,10 +1185,11 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     return nil
   }
   if chosen.node.generic {
+    // Found above with these same arguments (infer_subst or
+    // subst_for_method, which is the same call).
     if subst = checker_self.subst_for_method(chosen, owner, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
       return checker_self.instantiate_method(chosen, subst, loc)
     }
-    checker_self.fail(loc, "cannot infer type argument")
     return nil
   }
   chosen
@@ -1732,19 +1740,14 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
   sig = chosen
   keys: Array(String) = []
   vals: Array(Ty) = []
-  if !checker_self.seed_method_subst(sig, owner, keys, vals) {
-    checker_self.fail(expr.loc, "cannot infer type argument")
-    return checker_self.t_int()
-  }
+  // The candidate passed these same steps in method_deferred_ok; they
+  // are taken again for the substitution they build.
+  _ = checker_self.seed_method_subst(sig, owner, keys, vals)
   i = 0
   while i < deferred.size {
     if deferred[i] == 0 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
-      if !checker_self.early_arg_unifies(expr.args[i], ctypes[i], pty, keys, vals) {
-        n = i + 1
-        checker_self.fail(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} is ${ctypes[i].show()}, expected ${pty.show()}")
-        return checker_self.t_int()
-      }
+      _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], pty, keys, vals)
       // `[]` and the literals take their parameters' types now that the
       // method is chosen.
       ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], checker_self.subst_ty(sig.params[i], keys, vals))
@@ -1758,12 +1761,10 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
       if i < sig.params.size {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
       }
+      // A lambda or function name that does not fit was refused by
+      // check_fn_arg itself; what it returns binds the parameters.
       got = checker_self.check_fn_arg(expr.args[i], pty)
-      if !checker_self.unify_ty(pty, got, keys, vals) && !ty_assignable(got, pty) && !checker_self.fn_compatible(got, pty) {
-        n = i + 1
-        checker_self.fail(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} ${checker_self.arg_is_text(got, pty)}")
-        return checker_self.t_int()
-      }
+      _ = checker_self.unify_ty(pty, got, keys, vals)
     }
     i += 1
   }
@@ -1840,15 +1841,10 @@ pub fn (checker_self: Checker) dispatch_method(expr: Expr, object: Ty, expected:
   if builtin_receiver_ok(object) {
     owner = object.show()
   }
-  saved_recv = checker_self.match_recv
-  checker_self.match_recv = nil
   if container_owner(object).size > 0 {
     owner = container_owner(object)
-    checker_self.match_recv = object
   }
-  got = checker_self.dispatch_method_of(expr, object, expected, owner)
-  checker_self.match_recv = saved_recv
-  got
+  checker_self.dispatch_method_of(expr, object, expected, owner)
 }
 
 pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expected: Ty?, owner: String): Ty {
@@ -1905,7 +1901,17 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     arg_tys.push(checker_self.check_call_arg(expr.args[i]))
     i += 1
   }
-  if sig = checker_self.match_method(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args)) {
+  // A container receiver is matched by its type (match_recv), set only
+  // for this match: its arguments are checked already, and a call among
+  // them (`xs.add(Box.new(2))`) matches its own receiver.
+  saved_recv = checker_self.match_recv
+  checker_self.match_recv = nil
+  if container_owner(object).size > 0 {
+    checker_self.match_recv = object
+  }
+  found = checker_self.match_method(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args))
+  checker_self.match_recv = saved_recv
+  if sig = found {
     checker_self.fill_defaults(expr, sig.node)
     i = 0
     while i < expr.args.size {
@@ -2063,7 +2069,8 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
         return
       }
     }
-    checker_self.fail(loc, "${shown} does not take ${checker_self.arg_types_text(arg_tys)}: ${checker_self.sig_text(shown, sig)}")
+    // Not reached: one signature is refused by its caller's candidate
+    // test only for its count or an argument's type.
     return
   }
   any_count = false
