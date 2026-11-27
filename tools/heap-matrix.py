@@ -168,9 +168,28 @@ fn strict: Bool {
   true
 }
 
+// Under AVANT_GC_STRESS=1 every allocation is a collection already, so
+// the garbage that makes collections in the other modes is a fortieth as
+// long there: still hundreds of collections between a store and its
+// check, at a fortieth of the time (the stress runs were nine tenths of
+// the matrix's time).
+fn stressed: Bool {
+  if v = process.env("AVANT_GC_STRESS") {
+    return v.size > 0
+  }
+  false
+}
+
+fn scaled(n: Int): Int {
+  if stressed() {
+    return n / 40 + 1
+  }
+  n
+}
+
 fn junk(n: Int): Int {
   t = 0
-  for i in 0..n {
+  for i in 0..scaled(n) {
     x = Node.new()
     if _ = x.next {
       t += 2
@@ -228,7 +247,7 @@ REACH = {
   }
   b = make(N)
   a = mx.mx_addr(b, target())
-  lim = 20000
+  lim = scaled(20000)
   if st {
     lim = 2000000
   }
@@ -278,8 +297,8 @@ REACH = {
   b
 """,
     "tenured": """  head = Node.new()
-  lim = 20000
-  from = 10000
+  lim = scaled(20000)
+  from = scaled(10000)
   if st {
     lim = 6000000
     from = 600000
