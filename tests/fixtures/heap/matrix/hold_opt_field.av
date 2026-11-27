@@ -4,7 +4,7 @@
 // The heap-state matrix's primitive hold_opt_field: an optional String stored into a field, into a class instance (its fields).
 // Run as `PROGRAM STATE AGE`, one cell: STATE is the container's state
 // when the primitive runs (young, survivor, aged, old, large, pinned,
-// tenured: the generator says what each is), AGE the stored element's
+// tenured, mature, mature_large: the generator says what each is), AGE the stored element's
 // (young: made just before the store and held by nothing else after it;
 // old: made first and made old by two complete collections). The program
 // puts the container in its state (checked through
@@ -57,6 +57,7 @@ lib mx {
   fun mx_addr(b: Box, w: Int): Int
   fun mx_pin(b: Box, w: Int)
   fun mx_unpin
+  fun avant_alloc_in_mature(on: Int32)
   fun avant_gc_collect
   fun avant_gc_collect_young
 }
@@ -322,6 +323,22 @@ fn reach_tenured(st: Bool): Box {
   b
 }
 
+fn reach_mature(st: Bool): Box {
+  b = make(16)
+  if st && mx.mx_flags(b, target()) & 32 == 0 {
+    miss("young", b)
+  }
+  b
+}
+
+fn reach_mature_large(st: Bool): Box {
+  b = make(2000)
+  if st && mx.mx_flags(b, target()) & 96 != 96 {
+    miss("young and large", b)
+  }
+  b
+}
+
 fn reach(state: String, st: Bool): Box {
   if state == "young" {
     return reach_young(st)
@@ -341,12 +358,18 @@ fn reach(state: String, st: Bool): Box {
   if state == "pinned" {
     return reach_pinned(st)
   }
-  reach_tenured(st)
+  if state == "tenured" {
+    return reach_tenured(st)
+  }
+  if state == "mature" {
+    return reach_mature(st)
+  }
+  reach_mature_large(st)
 }
 
 // The container's size: past the large-object size for the large state.
 fn size_of(state: String): Int {
-  if state == "large" {
+  if state == "large" || state == "mature_large" {
     return 2000
   }
   16
@@ -377,11 +400,18 @@ fn run {
   m = model0(size_of(state))
   b = reach(state, st)
   bad = 0
+  mature = state == "mature" || state == "mature_large"
+  if mature {
+    mx.avant_alloc_in_mature(1)
+  }
   for r in 0..8 {
     op(b, m, r, olds, y)
     if r == 0 {
       mx.avant_gc_collect_young()
     }
+  }
+  if mature {
+    mx.avant_alloc_in_mature(0)
   }
   t = shake()
   bad += check(b, m)

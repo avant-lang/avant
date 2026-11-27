@@ -8,11 +8,12 @@ import std.process
 // primitive that stores, moves or removes a reference: the runtime's
 // stores and moves, and generated code's stores) x (the state its
 // container is in: young, survivor, aged in place, old, large, pinned,
-// tenured) x (the stored element young or old); each primitive is one
-// program, each cell one run of it (`PROGRAM STATE AGE`). A run puts the
-// container in its state (and checks it got there, where the mode makes
-// that state), runs the primitive with collections between, and checks
-// every value against a model in numbers; it prints "ok".
+// tenured, run while the thread allocates in the mature space) x (the
+// stored element young or old); each primitive is one program, each cell
+// one run of it (`PROGRAM STATE AGE`). A run puts the container in its
+// state (and checks it got there, where the mode makes that state), runs
+// the primitive with collections between, and checks every value against
+// a model in numbers; it prints "ok".
 //
 // Here: the programs are what the generator writes; then the programs of
 // the cells chosen below are compiled (--debug), and each such cell runs
@@ -21,14 +22,15 @@ import std.process
 // The whole matrix, every cell under every collector mode, is
 // `sh tools/heap-matrix.sh run OUT --modes all`.
 //
-// The cells chosen: every primitive with its container old, large and
-// pinned and a young element (the states where a missing barrier, card
-// mark or root loses the element); aged and tenured, which take a build
+// The cells chosen: every primitive with its container old, large,
+// pinned and run while the thread allocates in the mature space (small
+// and large), and a young element (the states where a missing barrier,
+// card mark or root loses the element); aged and tenured, which take a build
 // of several megabytes each, for one primitive of each container kind.
 // The other states and the old elements are the whole matrix's.
 //
-// Its cost: 237 cells of 72 programs, about 60 compiles and 474 runs, 6 s
-// of wall time and 40 CPU-seconds here (24 jobs at once). Under an outer
+// Its cost: 372 cells of 72 programs, 72 compiles and 744 runs, 8 s of
+// wall time and 50 CPU-seconds here (24 jobs at once). Under an outer
 // collector environment (the suite's collector passes) it is skipped:
 // each run sets its collector mode itself, so such a pass would repeat
 // this one.
@@ -41,7 +43,7 @@ fn chosen(name: String): Bool {
   prim = p[0]
   state = p[1]
   age = p[2]
-  if age == "young" && (state == "old" || state == "large" || state == "pinned") {
+  if age == "young" && (state == "old" || state == "large" || state == "pinned" || state == "mature" || state == "mature_large") {
     return true
   }
   if state == "aged" || state == "tenured" {
@@ -85,8 +87,8 @@ fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
       }
     }
   }
-  c.expect(all.size >= 900, "the matrix has its cells (${all.size})")
-  c.expect(names.size >= 200, "the cells chosen here (${names.size})")
+  c.expect(all.size >= 1200, "the matrix has its cells (${all.size})")
+  c.expect(names.size >= 350, "the cells chosen here (${names.size})")
   jobs: Array(HJob) = []
   for p in progs {
     jobs.push(compile_job_flags("", compiler, "${mdir}/${p}.av", "${dir}/${p}", "${dir}/${p}.log", ["--cc", "${mdir}/matrix.c"]))
