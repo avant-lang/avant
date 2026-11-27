@@ -200,7 +200,10 @@ static uint64_t splitmix64(uint64_t *x) {
 
 static pthread_once_t g_hash_seed_once = PTHREAD_ONCE_INIT;
 
-static void hash_seed_draw_once(void) {
+/* Cold, as the draw's call is: it runs once a process, and out of the
+ * hot section it leaves the code every program links after it where it
+ * was before the draw moved here. */
+static __attribute__((noinline, cold)) void hash_seed_draw_once(void) {
   uint32_t v = 0;
   uint64_t k[4];
   int i;
