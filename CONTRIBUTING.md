@@ -12,6 +12,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Sanitizers and the runtime's coverage](#sanitizers-and-the-runtimes-coverage)
 - [Fuzzing](#fuzzing)
 - [Generated programs: the differential](#generated-programs-the-differential)
+- [Checked verdicts](#checked-verdicts)
 - [Mutation testing of the checker](#mutation-testing-of-the-checker)
 - [The heap-state matrix](#the-heap-state-matrix)
 - [Planted defects](#planted-defects)
@@ -136,6 +137,12 @@ The runtime can be built instrumented, for checking it and never for shipping: `
 | `avant run tests/gen/gendiff.av -- reduce FILE OUT` | shrinks a program whose sides disagree by its structure (whole statements and blocks removed, blocks unwrapped) while the same two sides still disagree in the same stages, or a program that fails to compile on every side past the front end while it still fails at that stage: `OUT/reduced.av` |
 
 `tests/cases/test_gen_diff.av` checks the stage each side names on the programs of `tests/gen/stages/` (each stops at one stage: the front end, the link, a trap, a status of its own), then runs 16 programs from a fixed seed, one check per program (about 46 CPU-seconds on four CPUs, 15 s of wall time; 91 checks).
+
+## Checked verdicts
+
+A few analyses leave a check out where they prove it cannot fail: the checker's bounds and range facts, loop versioning, the runs of bounds checks, the loop tile, the loads taken out of loops, the walk proof and the others [DESIGN.md](DESIGN.md#the-analyses-that-leave-out-a-check) lists, each with its reason. A compiler run with `AVANT_CHECK_VERDICTS=1` (an internal variable, never for shipping) builds every program in their checked form: the analyses decide as in the default build, and each check they leave out is made anyway as a verdict check, which stops the program with `a proven check failed: ...` naming the analysis and the line. Such a trap is a defect of the compiler, not of the program: reduce it and fix the proof. The variable changes nothing else, and without it every program compiles to the same code (`tools/neutral.sh` shows it).
+
+The checked runs are the standing tools with the variable set: the suite (`AVANT_CHECK_VERDICTS=1 ./bin/avant-c-llvm test`, where the tests that compare generated code, a dump or a check count with a golden read red by design: the checked code differs), `AVANT_CHECK_VERDICTS=1 sh tools/la-modes.sh OUT` (the 50 tasks and 14 twins in every collector mode), and `AVANT_CHECK_VERDICTS=1 sh tools/gen-diff.sh N SEED OUT`, whose summary's traps by kind must hold no `a proven check failed`. The verify mode of each covers the fresh objects' barriers. `tests/cases/test_verdicts.av` compiles a program each analysis acts on both ways and checks that the two print the same, that the checked build keeps that analysis's verdict checks and that the default build has none.
 
 ## Mutation testing of the checker
 
