@@ -1,6 +1,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,11 +169,38 @@ typedef struct ArrHold {
    * count of the cap word, so it is never thawed and never counted
    * among the method calls' holds. */
   int walk;
+  /* A walk's mark: the mark below it (g_walk_at's value when it was
+   * made), so a reorder asks the marks alone, innermost first. */
+  int prev_walk;
 } ArrHold;
 
 static __thread ArrHold *g_arr_holds;
 static __thread int g_arr_hold_n;
 static __thread int g_arr_hold_cap;
+/* The innermost walk's mark: its index in g_arr_holds plus one, 0 when
+ * no walk of this thread is marked. */
+static __thread int g_walk_at;
+
+/* The holds' stack is the thread's C memory: freed when the thread ends
+ * (a pool worker, an HTTP server's loop thread, a C thread that called
+ * back), by the key's destructor, which the stack's first growth sets
+ * for the thread. */
+static pthread_once_t arr_holds_once = PTHREAD_ONCE_INIT;
+static pthread_key_t arr_holds_key;
+static int arr_holds_keyed;
+
+static void arr_holds_exit(void *p) {
+  (void)p;
+  free(g_arr_holds);
+  g_arr_holds = NULL;
+  g_arr_hold_n = 0;
+  g_arr_hold_cap = 0;
+  g_walk_at = 0;
+}
+
+static void arr_holds_key_make(void) {
+  arr_holds_keyed = pthread_key_create(&arr_holds_key, arr_holds_exit) == 0;
+}
 
 static __attribute__((noinline, cold)) void arr_holds_grow(void) {
   int cap = g_arr_hold_cap ? g_arr_hold_cap * 2 : 16;
@@ -181,6 +209,12 @@ static __attribute__((noinline, cold)) void arr_holds_grow(void) {
     fflush(stdout);
     fputs("avant runtime: out of memory for a method call's freeze\n", stderr);
     exit(1);
+  }
+  if (!g_arr_holds) {
+    (void)pthread_once(&arr_holds_once, arr_holds_key_make);
+    if (arr_holds_keyed) {
+      (void)pthread_setspecific(arr_holds_key, h);
+    }
   }
   g_arr_holds = h;
   g_arr_hold_cap = cap;
@@ -222,7 +256,9 @@ __attribute__((visibility("hidden"))) int avant_array_hold_depth(void) {
 __attribute__((visibility("hidden"))) void avant_array_hold_drop(int n) {
   while (g_arr_hold_n > n) {
     ArrHold *h = &g_arr_holds[--g_arr_hold_n];
-    if (!h->walk) {
+    if (h->walk) {
+      g_walk_at = h->prev_walk;
+    } else {
       avant_array_thaw(*h->slot, 1, h->elem_size);
     }
   }
@@ -255,6 +291,8 @@ void avant_array_walk_begin(void **slot, const char *site) {
   h->slot = slot;
   h->site = site;
   h->walk = 1;
+  h->prev_walk = g_walk_at;
+  g_walk_at = g_arr_hold_n;
 }
 
 void avant_array_walk_end(void **slot) {
@@ -263,17 +301,21 @@ void avant_array_walk_end(void **slot) {
     fputs("avant runtime: internal error: a walk's end that is not the innermost mark\n", stderr);
     abort();
   }
-  g_arr_hold_n--;
+  g_walk_at = g_arr_holds[--g_arr_hold_n].prev_walk;
 }
 
 /* A reorder (op, AVANT_FROZEN_*) of arr at site: it traps when a walk of
- * this thread holds arr, naming the innermost such walk. */
+ * this thread holds arr, naming the innermost such walk. Only the marks
+ * are read, innermost first (a program with a marked walk asks at every
+ * reorder, mostly with one walk open or none). */
 void avant_array_walk_check(void *arr, int32_t op, const char *site) {
-  int i;
-  for (i = g_arr_hold_n - 1; i >= 0; i--) {
-    if (g_arr_holds[i].walk && *g_arr_holds[i].slot == arr) {
-      avant_trap_walk_reorder(op, g_arr_holds[i].site, site);
+  int w = g_walk_at;
+  while (w) {
+    ArrHold *h = &g_arr_holds[w - 1];
+    if (*h->slot == arr) {
+      avant_trap_walk_reorder(op, h->site, site);
     }
+    w = h->prev_walk;
   }
 }
 

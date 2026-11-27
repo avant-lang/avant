@@ -1,0 +1,50 @@
+// A thread's walk marks are C memory freed when the thread ends: waves of
+// C threads that Avant never started (tests/fixtures/ffi/ffi.c,
+// exit_start/exit_join) each call back into a walk the compiler marks
+// (its body calls a function value, which may reach the walked array),
+// and exit. The C library's count of allocated bytes (ffi_malloc_in_use)
+// is read after a first wave and after 50 more: once every thread that
+// had marked a walk kept the mark's stack (640 bytes) after it ended, as
+// an HTTP server's loop threads did. Prints "walks: 3200", "bad: 0" and
+// "walk marks freed: true".
+lib fc {
+  fun exit_start(f: fn(Int32): Int32, n: Int32, rounds: Int32, explicit: Bool)
+  fun exit_join: Int32
+  fun ffi_malloc_in_use: Int
+}
+
+fn twice(x: Int): Int {
+  x * 2
+}
+
+// A walk over xs whose body calls a function value: marked.
+fn walk_with(xs: Array(Int), f: fn(Int): Int): Int {
+  t = 0
+  for x in xs {
+    t += f(x)
+  }
+  t
+}
+
+fn cb(i: Int32): Int32 {
+  xs = [1, 2, 3, 4]
+  if walk_with(xs, twice) != 20 {
+    return 1
+  }
+  0
+}
+
+fn main {
+  bad = 0
+  fc.exit_start(cb, 8, 4, false)
+  bad += fc.exit_join().to_i()
+  before = fc.ffi_malloc_in_use()
+  for w in 0..50 {
+    fc.exit_start(cb, 8, 8, w % 2 == 1)
+    bad += fc.exit_join().to_i()
+  }
+  grew = fc.ffi_malloc_in_use() - before
+  puts("walks: ${50 * 8 * 8}")
+  puts("bad: ${bad}")
+  puts("walk marks freed: ${grew < 100000}")
+}
