@@ -1,0 +1,3004 @@
+// The program generator of the differential (tests/gen/gendiff.av runs
+// it): from a seed, one well-typed Avant program whose output is fixed by
+// the language, so that every compile mode and every collector mode must
+// print the same thing, or trap with the same line.
+//
+// What a program holds: integers of four widths and their overflow,
+// division, shift and conversion traps; floats (no NaN is made, since its
+// sign and payload are left unspecified); strings and their slices;
+// arrays, hashes (walked in insertion order, which the language fixes),
+// a struct with methods, a class with an array field, clone and aliases;
+// arrays and hashes of objects and arrays of arrays, stored into while old;
+// an enum, a union, optionals and a failure type; closures that capture by
+// reference; loops of every form with break and continue; switch over
+// integers, strings, the enum and the union; defer; tasks joined in a
+// fixed order and `.parallel`; a generic function and module constants.
+//
+// What it avoids, because the language leaves it open or because it would
+// make the output depend on more than the program:
+// - a NaN's sign and payload: a NaN prints as `nan` whatever its sign, and
+//   no program reads a float's bits;
+// - the order in which tasks run: a task prints nothing and touches no
+//   shared value, its result is read by a join in a fixed order, and a
+//   trap inside a task is compared as a set of lines (the order of two
+//   tasks' trap lines on stderr is not fixed);
+// - the order in which a binary operator's operands are evaluated: a call
+//   that prints is only ever a statement's whole expression;
+// - a change of a walked array's or hash's size or order inside the walk
+//   (each walk's body leaves its own container's size and order alone);
+// - time, randomness, the environment, addresses and identity printing.
+//
+// Every program also makes a megabyte or two of garbage (`churn`) every
+// three to seven statements of main, while its structures are live, so
+// that each collector mode collects again and again: a program's own
+// allocation is tens of kilobytes, below the young budget of
+// AVANT_YOUNG_MB=1 and the first full collection of AVANT_NURSERY=0
+// (4 MiB).
+//
+// Inside an `if` or `switch` head no lambda is written beside another
+// argument (`Array(T).new(n, (i) { ... })`): the parser refuses that form
+// there today.
+//
+// Every program terminates: a function calls only functions declared
+// before it (the one recursive function takes a bounded depth), and every
+// loop has a bound fixed when it is generated; strings and arrays are
+// capped where they are stored, so no program grows without bound.
+
+// splitmix64: the generator's only source of choices.
+class Rng {
+  s: UInt64 = 0u64
+
+  fn initialize(seed: Int) {
+    self.s = seed.wrap_u64() ^ 0x5DEECE66Du64
+  }
+
+  pub fn next: UInt64 {
+    self.s = s &+ 0x9E3779B97F4A7C15u64
+    z = s
+    z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) &* 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+  }
+
+  // 0 <= r < n (n >= 1).
+  pub fn below(n: Int): Int {
+    if n <= 1 {
+      return 0
+    }
+    (next() % n.to_u64()).to_i()
+  }
+
+  // lo <= r <= hi.
+  pub fn range(lo: Int, hi: Int): Int {
+    lo + below(hi - lo + 1)
+  }
+
+  pub fn chance(pct: Int): Bool {
+    below(100) < pct
+  }
+}
+
+// The types a generated value can have.
+const t_int = 0
+const t_str = 1
+const t_bool = 2
+const t_flt = 3
+const t_ai = 4
+const t_as = 5
+const t_hsi = 6
+const t_opt = 7
+const t_val = 8
+const t_pt = 9
+const t_bag = 10
+const t_color = 11
+const t_fn = 12
+const t_apt = 13
+const t_i32 = 14
+const t_u64 = 15
+const t_abag = 16
+const t_grid = 17
+const t_hsb = 18
+const n_types = 19
+
+pub fn type_name(t: Int): String {
+  switch t {
+    case t_int { "Int" }
+    case t_str { "String" }
+    case t_bool { "Bool" }
+    case t_flt { "Float64" }
+    case t_ai { "Array(Int)" }
+    case t_as { "Array(String)" }
+    case t_hsi { "Hash(String, Int)" }
+    case t_opt { "Int?" }
+    case t_val { "Val" }
+    case t_pt { "Pt" }
+    case t_bag { "Bag" }
+    case t_color { "Color" }
+    case t_fn { "fn(Int): Int" }
+    case t_apt { "Array(Pt)" }
+    case t_i32 { "Int32" }
+    case t_u64 { "UInt64" }
+    case t_abag { "Array(Bag)" }
+    case t_grid { "Array(Array(Int))" }
+    case t_hsb { "Hash(String, Bag)" }
+    else { "?" }
+  }
+}
+
+// A value that may cross into a task as a copy.
+fn plain(t: Int): Bool {
+  t == t_int || t == t_str || t == t_bool || t == t_flt || t == t_color || t == t_i32 || t == t_u64
+}
+
+class Var {
+  pub name: String
+  pub ty: Int
+  // May be assigned (a parameter and a loop variable may not).
+  pub assignable: Bool = true
+  // Its size and order may change here (not a parameter's container,
+  // not a container being walked).
+  pub resizable: Bool = true
+  // A struct walk's variable: the element in place, never captured.
+  pub place: Bool = false
+
+  fn initialize(self.name, self.ty) {
+  }
+}
+
+class FnSig {
+  pub name: String
+  pub params: Array(Int) = []
+  pub ret: Int = 0
+  // Its body prints: it is called only as a whole statement of the main
+  // thread, never inside an expression or a task.
+  pub prints: Bool = false
+
+  fn initialize(self.name) {
+  }
+}
+
+pub class GenOut {
+  pub source: String = ""
+  pub features: Array(String) = []
+}
+
+const words = ["a", "b", "ab", "ba", "abc", "x", "yz", "q,r", "k-v", "", " a ", "zz", "AB", "n9", "é"]
+
+class Gen {
+  pub rng: Rng
+  pub out: Buf = Buf.new()
+  ind: Int = 0
+  vars: Array(Var) = []
+  marks: Array(Int) = []
+  next_id: Int = 0
+  // Loop nesting where break and continue are allowed (0 inside a lambda
+  // or a deferred block, whose body is a function of its own or may not
+  // leave).
+  loop_depth: Int = 0
+  // How many times the current statement may run: the product of the
+  // enclosing loops' bounds (a walk counts 64).
+  mult: Int = 1
+  lambda_mark: Int = -1
+  in_defer: Bool = false
+  // The current function's result type, or -1 in main.
+  ret_ty: Int = -1
+  // The current function's signature index (it may call only those
+  // before it); main may call every function.
+  cur_fn: Int = 0
+  in_main: Bool = true
+  cur_prints: Bool = false
+  pub fns: Array(FnSig) = []
+  pub feats: Hash(String, Int) = Hash(String, Int).new()
+  stmts_left: Int = 0
+  has_tasks: Bool = false
+  // Inside a head (an if's or a switch's, a statement or a value): a
+  // lambda passed beside another argument is not written there (the
+  // parser refuses it: a known fault), the builder forms are left out.
+  head_depth: Int = 0
+  // Walks around the current statement: an array element's own array
+  // (a grid's row) changes its size only outside every walk.
+  walk_depth: Int = 0
+  risky: Bool = false
+
+  fn initialize(seed: Int) {
+    self.rng = Rng.new(seed)
+  }
+
+  // A form that may trap: only in a risky program (about two in five), and
+  // there with probability pct; the others keep to the forms that cannot
+  // trap, so they run to their end.
+  fn trap(pct: Int): Bool {
+    risky && rng.chance(pct)
+  }
+
+  fn feat(name: String) {
+    feats.inc(name)
+  }
+
+  fn fresh(prefix: String): String {
+    self.next_id += 1
+    "${prefix}${next_id}"
+  }
+
+  fn line(s: String) {
+    for i in 0..ind {
+      out.push_str("  ")
+    }
+    out.push_str(s)
+    out.push_str("\n")
+  }
+
+  fn open_scope {
+    marks.push(vars.size)
+  }
+
+  fn close_scope {
+    m = marks.pop() ?? 0
+    while vars.size > m {
+      _ = vars.pop()
+    }
+  }
+
+  fn declare(name: String, t: Int): Var {
+    v = Var.new(name, t)
+    vars.push(v)
+    v
+  }
+
+  // A visible variable of type t (respecting capture rules), or "".
+  fn pick_var(t: Int, want_assign: Bool): String {
+    n = 0
+    for i in 0..vars.size {
+      if usable(i, t, want_assign) {
+        n += 1
+      }
+    }
+    if n == 0 {
+      return ""
+    }
+    k = rng.below(n)
+    for i in 0..vars.size {
+      if usable(i, t, want_assign) {
+        if k == 0 {
+          return vars[i].name
+        }
+        k -= 1
+      }
+    }
+    ""
+  }
+
+  fn usable(i: Int, t: Int, want_assign: Bool): Bool {
+    v = vars[i]
+    if v.ty != t {
+      return false
+    }
+    if want_assign && !v.assignable {
+      return false
+    }
+    if lambda_mark >= 0 && i < lambda_mark && (v.place || want_assign && !plain(v.ty)) {
+      return false
+    }
+    true
+  }
+
+  fn var_of(name: String): Var? {
+    i = vars.size - 1
+    while i >= 0 {
+      if vars[i].name == name {
+        return vars[i]
+      }
+      i -= 1
+    }
+    nil
+  }
+
+  fn resizable_var(t: Int): String {
+    n = 0
+    for i in 0..vars.size {
+      if ok_resize(i, t) {
+        n += 1
+      }
+    }
+    if n == 0 {
+      return ""
+    }
+    k = rng.below(n)
+    for i in 0..vars.size {
+      if ok_resize(i, t) {
+        if k == 0 {
+          return vars[i].name
+        }
+        k -= 1
+      }
+    }
+    ""
+  }
+
+  fn ok_resize(i: Int, t: Int): Bool {
+    v = vars[i]
+    if v.ty != t || !v.resizable {
+      return false
+    }
+    // A lambda changes no outer container's size (it may run inside a
+    // walk of that container).
+    !(lambda_mark >= 0 && i < lambda_mark)
+  }
+
+  // ---- literals ----
+
+  fn lit_int: String {
+    r = rng.below(1000)
+    if r < 600 {
+      return "${rng.range(0, 20)}"
+    }
+    if r < 800 {
+      return "(-${rng.range(1, 20)})"
+    }
+    if r < 965 {
+      return "${rng.range(21, 100000)}"
+    }
+    if !risky {
+      return "${rng.range(21, 100000)}"
+    }
+    if r < 990 {
+      feat("int-huge-literal")
+      return "${rng.range(1000000000, 4611686018427387903)}"
+    }
+    feat("int-extreme-literal")
+    if rng.chance(50) {
+      return "9223372036854775807"
+    }
+    "(-9223372036854775807)"
+  }
+
+  fn lit_small: String {
+    "${rng.range(0, 9)}"
+  }
+
+  fn lit_str: String {
+    w = words[rng.below(words.size)]
+    "\"${w}\""
+  }
+
+  fn lit_flt: String {
+    r = rng.below(6)
+    if r == 0 {
+      return "0.5"
+    }
+    if r == 1 {
+      return "(-2.25)"
+    }
+    if r == 2 {
+      return "1e3"
+    }
+    if r == 3 {
+      return "0.1"
+    }
+    "${rng.range(0, 99)}.${rng.range(0, 9)}"
+  }
+
+  fn lit_color: String {
+    "Color.c${rng.below(4)}"
+  }
+
+  // ---- expressions ----
+
+  fn hd_bool(d: Int): String {
+    self.head_depth += 1
+    e = e_bool(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_int(d: Int): String {
+    self.head_depth += 1
+    e = e_int(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_opt(d: Int): String {
+    self.head_depth += 1
+    e = e_opt(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_color(d: Int): String {
+    self.head_depth += 1
+    e = e_color(d)
+    self.head_depth -= 1
+    e
+  }
+
+  fn hd_str(d: Int): String {
+    self.head_depth += 1
+    e = e_str(d)
+    self.head_depth -= 1
+    e
+  }
+
+  pub fn expr(t: Int, d: Int): String {
+    switch t {
+      case t_int { e_int(d) }
+      case t_str { e_str(d) }
+      case t_bool { e_bool(d) }
+      case t_flt { e_flt(d) }
+      case t_ai { e_ai(d) }
+      case t_as { e_as(d) }
+      case t_hsi { e_hsi(d) }
+      case t_opt { e_opt(d) }
+      case t_val { e_val(d) }
+      case t_pt { e_pt(d) }
+      case t_bag { e_bag(d) }
+      case t_color { e_color(d) }
+      case t_fn { e_fn(d) }
+      case t_apt { e_apt(d) }
+      case t_i32 { e_i32(d) }
+      case t_u64 { e_u64(d) }
+      case t_abag { e_abag(d) }
+      case t_grid { e_grid(d) }
+      case t_hsb { e_hsb(d) }
+      else { "0" }
+    }
+  }
+
+  // A call of an earlier pure function whose result is t, or "".
+  fn call_of(t: Int, d: Int): String {
+    n = 0
+    lim = callable_limit()
+    for i in 0..lim {
+      if fns[i].ret == t && !fns[i].prints {
+        n += 1
+      }
+    }
+    if n == 0 {
+      return ""
+    }
+    k = rng.below(n)
+    for i in 0..lim {
+      if fns[i].ret == t && !fns[i].prints {
+        if k == 0 {
+          return call_text(fns[i], d)
+        }
+        k -= 1
+      }
+    }
+    ""
+  }
+
+  fn callable_limit: Int {
+    if in_main {
+      return fns.size
+    }
+    cur_fn
+  }
+
+  fn call_text(f: FnSig, d: Int): String {
+    feat("call")
+    b = Buf.new()
+    b.push_str(f.name)
+    b.push_str("(")
+    for i in 0..f.params.size {
+      if i > 0 {
+        b.push_str(", ")
+      }
+      b.push_str(expr(f.params[i], d - 1))
+    }
+    b.push_str(")")
+    b.to_s()
+  }
+
+  fn e_int(d: Int): String {
+    if d <= 0 || rng.chance(25) {
+      v = pick_var(t_int, false)
+      if v.size > 0 && rng.chance(70) {
+        return v
+      }
+      if rng.chance(10) {
+        return "kc${rng.below(2)}"
+      }
+      return lit_int()
+    }
+    r = rng.below(42)
+    if r < 10 {
+      ops = ["+", "-", "*", "+", "-", "&+", "&-", "&*", "&", "|", "^"]
+      op = ops[rng.below(ops.size)]
+      if op == "+" || op == "-" || op == "*" {
+        feat("int-checked-op")
+      } else {
+        feat("int-wrapping-op")
+      }
+      return "(${e_int(d - 1)} ${op} ${e_int(d - 1)})"
+    }
+    if r < 12 {
+      feat("int-div")
+      op = "/"
+      if rng.chance(50) {
+        op = "%"
+      }
+      if !trap(30) {
+        return "(${e_int(d - 1)} ${op} ${rng.range(1, 13)})"
+      }
+      return "(${e_int(d - 1)} ${op} ${e_int(d - 1)})"
+    }
+    if r == 12 {
+      feat("int-shift")
+      op = "<<"
+      if rng.chance(50) {
+        op = ">>"
+      }
+      amount = pick_var(t_int, false)
+      if amount.size == 0 || !trap(30) {
+        return "(${e_int(d - 1)} ${op} (${e_int(d - 1)} & 63))"
+      }
+      // A variable amount: a literal one out of range is a compile error.
+      feat("int-shift-trap")
+      return "(${e_int(d - 1)} ${op} ${amount})"
+    }
+    if r == 13 {
+      feat("string")
+      return "${e_str(d - 1)}.size"
+    }
+    if r == 14 {
+      feat("array")
+      return "${e_ai(d - 1)}.size"
+    }
+    if r == 15 {
+      feat("array-index")
+      if !trap(30) {
+        return "(${e_ai(d - 1)}.get(${e_int(d - 1)}) ?? ${lit_int()})"
+      }
+      feat("array-index-trap")
+      return "${e_ai(d - 1)}[(${e_int(d - 1)} & 7)]"
+    }
+    if r == 16 {
+      feat("array-sum")
+      return "${e_ai(d - 1)}.sum()"
+    }
+    if r == 17 {
+      feat("optional")
+      return "(${e_opt(d - 1)} ?? ${lit_int()})"
+    }
+    if r == 18 {
+      feat("hash")
+      return "(${e_hsi(d - 1)}[${e_str(d - 1)}] ?? ${lit_int()})"
+    }
+    if r == 19 {
+      c = call_of(t_int, d)
+      if c.size > 0 {
+        return c
+      }
+      return lit_int()
+    }
+    if r == 20 {
+      feat("if-expr")
+      return "(if ${hd_bool(d - 1)} { ${e_int(d - 1)} } else { ${e_int(d - 1)} })"
+    }
+    if r == 21 {
+      return switch_int_expr(d)
+    }
+    if r == 22 {
+      feat("conversion")
+      k = rng.below(4)
+      if k == 0 {
+        return "${e_bool(d - 1)}.to_i()"
+      }
+      if k == 1 {
+        return "${e_i32(d - 1)}.to_i()"
+      }
+      if k == 2 {
+        return "${e_u64(d - 1)}.wrap_i()"
+      }
+      feat("float-to-int")
+      if !trap(50) {
+        return "(${e_flt(d - 1)}).clamp(-1e15, 1e15).floor().to_i()"
+      }
+      return "(${e_flt(d - 1)}).floor().to_i()"
+    }
+    if r == 23 {
+      ms = [".abs()", ".count_ones()", ".min(@)", ".max(@)", ".clamp(-50, 50)", ".leading_zeros()"]
+      m = ms[rng.below(ms.size)]
+      if m.contains("@") {
+        m = m.replace("@", e_int(d - 1))
+      }
+      return "${e_int(d - 1)}${m}"
+    }
+    if r == 24 {
+      feat("string-search")
+      if rng.chance(50) {
+        return "${e_str(d - 1)}.count(${lit_needle()})"
+      }
+      return "(${e_str(d - 1)}.index_of(${lit_needle()}) ?? (-1))"
+    }
+    if r == 25 {
+      feat("struct")
+      if rng.chance(50) {
+        return "${e_pt(d - 1)}.x"
+      }
+      return "${e_pt(d - 1)}.norm()"
+    }
+    if r == 26 {
+      feat("class")
+      if rng.chance(50) {
+        return "${e_bag(d - 1)}.n"
+      }
+      return "${e_bag(d - 1)}.total()"
+    }
+    if r == 27 {
+      feat("enum")
+      return "${e_color(d - 1)}.to_i()"
+    }
+    if r == 28 {
+      v = pick_var(t_fn, false)
+      if v.size > 0 {
+        feat("closure-call")
+        return "${v}(${e_int(d - 1)})"
+      }
+      return lit_int()
+    }
+    if r == 29 {
+      feat("generic")
+      return "gpick(${e_int(d - 1)}, ${e_int(d - 1)}, ${e_bool(d - 1)})"
+    }
+    if r == 30 {
+      feat("string-byte")
+      return "(${e_str(d - 1)}.get(${e_int(d - 1)} & 3) ?? 0)"
+    }
+    if r == 31 {
+      feat("union")
+      return "val_int(${e_val(d - 1)})"
+    }
+    if r == 32 {
+      feat("error")
+      return "(check_g(${e_int(d - 1)}) ?? ${lit_int()})"
+    }
+    if r == 33 {
+      feat("recursion")
+      return "rec((${e_int(d - 1)} & 15), ${e_int(d - 1)})"
+    }
+    if r == 34 {
+      feat("hash")
+      return "${e_hsi(d - 1)}.size"
+    }
+    if r == 35 {
+      feat("string-parse")
+      return "(${e_str(d - 1)}.to_i() ?? ${lit_int()})"
+    }
+    if r == 36 {
+      feat("array-of-class")
+      if rng.chance(50) {
+        return "${e_abag(d - 1)}.size"
+      }
+      return "(${e_abag(d - 1)}.get(${e_int(d - 1)} & 3) ?? Bag.new(\"none\")).n"
+    }
+    if r == 37 {
+      feat("grid")
+      if rng.chance(50) {
+        return "${e_grid(d - 1)}.size"
+      }
+      return "(${e_grid(d - 1)}.get(${e_int(d - 1)} & 3) ?? [0]).sum()"
+    }
+    if r == 38 {
+      feat("hash-of-class")
+      return "(${e_hsb(d - 1)}[${e_str(d - 1)}] ?? Bag.new(\"none\")).total()"
+    }
+    v = pick_var(t_int, false)
+    if v.size > 0 {
+      return v
+    }
+    lit_int()
+  }
+
+  fn lit_needle: String {
+    ns = ["\"a\"", "\"b\"", "\",\"", "'a'", "\"zz\"", "\" \""]
+    ns[rng.below(ns.size)]
+  }
+
+  fn switch_int_expr(d: Int): String {
+    feat("switch-int")
+    b = Buf.new()
+    b.push_str("(switch (${hd_int(d - 1)} % 8) {")
+    for lab in int_labels() {
+      b.push_str(" case ${lab} { ${e_int(d - 1)} }")
+    }
+    b.push_str(" else { ${e_int(d - 1)} } })")
+    b.to_s()
+  }
+
+  // Two to four disjoint labels over -2..12, single values or ranges.
+  fn int_labels: Array(String) {
+    labs: Array(String) = []
+    at = rng.range(-2, 2)
+    arms = rng.range(1, 4)
+    for i in 0..arms {
+      w = rng.range(1, 3)
+      lo = at
+      hi = at + w - 1
+      if w == 1 {
+        labs.push("${lo}")
+      } else {
+        labs.push("${lo}..=${hi}")
+      }
+      at = hi + 1 + rng.below(3)
+    }
+    labs
+  }
+
+  fn e_str(d: Int): String {
+    if d <= 0 || rng.chance(30) {
+      v = pick_var(t_str, false)
+      if v.size > 0 && rng.chance(65) {
+        return v
+      }
+      return lit_str()
+    }
+    r = rng.below(24)
+    if r < 4 {
+      feat("string-concat")
+      return "(${e_str(d - 1)} + ${e_str(d - 1)})"
+    }
+    if r < 7 {
+      feat("interpolation")
+      k = rng.below(7)
+      if k == 0 {
+        return "\"<\${${e_int(d - 1)}}|\${${e_str(d - 1)}}>\""
+      }
+      if k == 1 {
+        return "\"\${${e_bool(d - 1)}}\""
+      }
+      if k == 2 {
+        feat("float-print")
+        return "\"\${${e_flt(d - 1)}}\""
+      }
+      if k == 3 {
+        feat("enum")
+        return "\"\${${e_color(d - 1)}}\""
+      }
+      if k == 4 {
+        feat("union")
+        return "\"\${${e_val(d - 1)}}\""
+      }
+      if k == 5 {
+        return "\"\${${e_i32(d - 1)}}/\${${e_u64(d - 1)}}\""
+      }
+      return "\"\${${e_int(d - 1)}}\""
+    }
+    if r == 7 {
+      ms = [".to_ascii_upper()", ".to_ascii_lower()", ".strip()", ".replace(\"a\", \"xy\")", ".delete_prefix(\"a\")"]
+      return "${e_str(d - 1)}${ms[rng.below(ms.size)]}"
+    }
+    if r == 8 {
+      return "${e_str(d - 1)}.repeat(${e_int(d - 1)} & 3)"
+    }
+    if r == 9 {
+      feat("string-slice")
+      if !trap(25) {
+        return "(${e_str(d - 1)}.try_slice(${e_int(d - 1)} & 3, ${e_int(d - 1)} & 7) ?? \"-\")"
+      }
+      feat("string-slice-trap")
+      return "${e_str(d - 1)}[(${e_int(d - 1)} & 3)..(${e_int(d - 1)} & 7)]"
+    }
+    if r == 10 {
+      feat("array-join")
+      return "${e_as(d - 1)}.join(\"-\")"
+    }
+    if r == 11 {
+      feat("int-to-s")
+      if rng.chance(50) {
+        return "${e_int(d - 1)}.to_s()"
+      }
+      return "${e_int(d - 1)}.to_s(16)"
+    }
+    if r == 12 {
+      feat("struct")
+      return "${e_pt(d - 1)}.tag"
+    }
+    if r == 13 {
+      feat("class")
+      return "${e_bag(d - 1)}.name"
+    }
+    if r == 14 {
+      feat("enum")
+      return "${e_color(d - 1)}.name()"
+    }
+    if r == 15 {
+      c = call_of(t_str, d)
+      if c.size > 0 {
+        return c
+      }
+      return lit_str()
+    }
+    if r == 16 {
+      feat("if-expr")
+      return "(if ${hd_bool(d - 1)} { ${e_str(d - 1)} } else { ${e_str(d - 1)} })"
+    }
+    if r == 17 {
+      feat("string-pad")
+      return "${e_str(d - 1)}.pad_left(${e_int(d - 1)} & 7, '.')"
+    }
+    if r == 18 {
+      feat("float-print")
+      return "fmt_float(${e_flt(d - 1)}, ${rng.below(4)})"
+    }
+    if r == 19 {
+      return switch_str_expr(d)
+    }
+    if r == 20 {
+      feat("generic")
+      return "gpick(${e_str(d - 1)}, ${e_str(d - 1)}, ${e_bool(d - 1)})"
+    }
+    if r == 21 {
+      feat("union")
+      return "val_str(${e_val(d - 1)})"
+    }
+    if r == 22 {
+      feat("hash")
+      return "show_hash(${e_hsi(d - 1)})"
+    }
+    if r == 23 && rng.chance(50) {
+      k = rng.below(3)
+      if k == 0 {
+        feat("array-of-class")
+        return "show_bags(${e_abag(d - 1)})"
+      }
+      if k == 1 {
+        feat("grid")
+        return "show_grid(${e_grid(d - 1)})"
+      }
+      feat("hash-of-class")
+      return "show_hsb(${e_hsb(d - 1)})"
+    }
+    feat("array")
+    "show_ints(${e_ai(d - 1)})"
+  }
+
+  fn switch_str_expr(d: Int): String {
+    feat("switch-string")
+    b = Buf.new()
+    b.push_str("(switch ${hd_str(d - 1)} {")
+    used: Array(String) = []
+    arms = rng.range(1, 3)
+    for i in 0..arms {
+      w = words[rng.below(words.size)]
+      if !used.has(w) {
+        used.push(w)
+        b.push_str(" case \"${w}\" { ${e_str(d - 1)} }")
+      }
+    }
+    b.push_str(" else { ${e_str(d - 1)} } })")
+    b.to_s()
+  }
+
+  fn e_bool(d: Int): String {
+    if d <= 0 || rng.chance(20) {
+      v = pick_var(t_bool, false)
+      if v.size > 0 && rng.chance(60) {
+        return v
+      }
+      if rng.chance(50) {
+        return "true"
+      }
+      return "false"
+    }
+    r = rng.below(16)
+    if r < 5 {
+      ops = ["<", "<=", ">", ">=", "==", "!="]
+      return "(${e_int(d - 1)} ${ops[rng.below(ops.size)]} ${e_int(d - 1)})"
+    }
+    if r == 5 {
+      ops = ["<", "==", "!=", ">="]
+      return "(${e_str(d - 1)} ${ops[rng.below(ops.size)]} ${e_str(d - 1)})"
+    }
+    if r == 6 {
+      return "(!${e_bool(d - 1)})"
+    }
+    if r == 7 {
+      ops = ["&&", "||"]
+      return "(${e_bool(d - 1)} ${ops[rng.below(2)]} ${e_bool(d - 1)})"
+    }
+    if r == 8 {
+      feat("array")
+      return "${e_ai(d - 1)}.has(${e_int(d - 1)})"
+    }
+    if r == 9 {
+      feat("string-search")
+      ms = ["contains", "starts_with", "ends_with"]
+      return "${e_str(d - 1)}.${ms[rng.below(3)]}(${lit_needle()})"
+    }
+    if r == 10 {
+      feat("hash")
+      return "${e_hsi(d - 1)}.has(${e_str(d - 1)})"
+    }
+    if r == 11 {
+      feat("struct-eq")
+      return "(${e_pt(d - 1)} == ${e_pt(d - 1)})"
+    }
+    if r == 12 {
+      feat("enum")
+      return "(${e_color(d - 1)} == ${lit_color()})"
+    }
+    if r == 13 {
+      feat("array-eq")
+      return "(${e_ai(d - 1)} == ${e_ai(d - 1)})"
+    }
+    if r == 14 {
+      c = call_of(t_bool, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    feat("float-compare")
+    "(${e_flt(d - 1)} < ${e_flt(d - 1)})"
+  }
+
+  fn e_flt(d: Int): String {
+    if d <= 0 || rng.chance(30) {
+      v = pick_var(t_flt, false)
+      if v.size > 0 && rng.chance(60) {
+        return v
+      }
+      return lit_flt()
+    }
+    feat("float")
+    r = rng.below(8)
+    if r < 3 {
+      ops = ["+", "-", "*"]
+      return "(${e_flt(d - 1)} ${ops[rng.below(3)]} ${e_flt(d - 1)})"
+    }
+    if r == 3 {
+      return "(${e_flt(d - 1)} / ${rng.range(1, 9)}.5)"
+    }
+    if r == 4 {
+      return "(${e_int(d - 1)} % 1000).to_f()"
+    }
+    if r == 5 {
+      ms = [".abs().sqrt()", ".floor()", ".ceil()", ".round()", ".abs()"]
+      return "${e_flt(d - 1)}${ms[rng.below(ms.size)]}"
+    }
+    if r == 6 {
+      c = call_of(t_flt, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    lit_flt()
+  }
+
+  fn arr_lit(t: Int, d: Int): String {
+    n = rng.range(1, 5)
+    b = Buf.new()
+    b.push_str("[")
+    for i in 0..n {
+      if i > 0 {
+        b.push_str(", ")
+      }
+      if t == t_str {
+        // Every string stored in an aggregate is capped: a loop that
+        // rebuilds an element from the array would double it each time.
+        b.push_str("cap_s(${e_str(d - 1)})")
+      } else {
+        b.push_str(expr(t, d - 1))
+      }
+    }
+    b.push_str("]")
+    b.to_s()
+  }
+
+  fn e_ai(d: Int): String {
+    if d <= 0 || rng.chance(30) {
+      v = pick_var(t_ai, false)
+      if v.size > 0 && rng.chance(70) {
+        return v
+      }
+      return arr_lit(t_int, 1)
+    }
+    feat("array")
+    r = rng.below(12)
+    if r < 2 {
+      return arr_lit(t_int, d)
+    }
+    if r == 2 {
+      return "${e_ai(d - 1)}.sorted()"
+    }
+    if r == 3 {
+      return "${e_ai(d - 1)}.reversed()"
+    }
+    if r == 4 {
+      return "cap_ai(${e_ai(d - 1)} + ${e_ai(d - 1)})"
+    }
+    if r == 5 {
+      feat("array-slice")
+      if !trap(25) {
+        return "(${e_ai(d - 1)}.try_slice(${e_int(d - 1)} & 3, ${e_int(d - 1)} & 7) ?? [0])"
+      }
+      feat("array-slice-trap")
+      return "${e_ai(d - 1)}[(${e_int(d - 1)} & 3)..(${e_int(d - 1)} & 7)]"
+    }
+    if r == 6 {
+      return "Array(Int).new(${e_int(d - 1)} & 7, ${e_int(d - 1)})"
+    }
+    if r == 7 {
+      return "${e_ai(d - 1)}.unique()"
+    }
+    if r == 8 {
+      c = call_of(t_ai, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    if r == 9 {
+      feat("class")
+      return "${e_bag(d - 1)}.items"
+    }
+    if r == 10 {
+      feat("array-sort-lambda")
+      return "${e_ai(d - 1)}.sorted((sa, sb) { sa > sb })"
+    }
+    arr_lit(t_int, d)
+  }
+
+  fn e_as(d: Int): String {
+    if d <= 0 || rng.chance(30) {
+      v = pick_var(t_as, false)
+      if v.size > 0 && rng.chance(70) {
+        return v
+      }
+      return arr_lit(t_str, 1)
+    }
+    feat("array")
+    r = rng.below(6)
+    if r == 0 {
+      feat("string-split")
+      return "${e_str(d - 1)}.split(\",\")"
+    }
+    if r == 1 {
+      return "${e_as(d - 1)}.sorted()"
+    }
+    if r == 2 {
+      return "cap_as(${e_as(d - 1)} + ${e_as(d - 1)})"
+    }
+    if r == 3 {
+      feat("hash-keys")
+      return "${e_hsi(d - 1)}.keys()"
+    }
+    arr_lit(t_str, d)
+  }
+
+  fn e_hsi(d: Int): String {
+    if d <= 0 || rng.chance(40) {
+      v = pick_var(t_hsi, false)
+      if v.size > 0 && rng.chance(75) {
+        return v
+      }
+    }
+    feat("hash")
+    n = rng.range(0, 4)
+    if n == 0 {
+      return "Hash(String, Int).new()"
+    }
+    b = Buf.new()
+    b.push_str("[")
+    used: Array(String) = []
+    for i in 0..n {
+      w = words[rng.below(words.size)]
+      if !used.has(w) {
+        if used.size > 0 {
+          b.push_str(", ")
+        }
+        used.push(w)
+        b.push_str("\"${w}\": ${e_int(d - 1)}")
+      }
+    }
+    b.push_str("]")
+    b.to_s()
+  }
+
+  fn e_opt(d: Int): String {
+    feat("optional")
+    if d <= 0 || rng.chance(25) {
+      v = pick_var(t_opt, false)
+      if v.size > 0 {
+        return v
+      }
+      return "${e_ai(0)}.first()"
+    }
+    r = rng.below(8)
+    if r == 0 {
+      return "${e_ai(d - 1)}.get(${e_int(d - 1)})"
+    }
+    if r == 1 {
+      return "${e_hsi(d - 1)}[${e_str(d - 1)}]"
+    }
+    if r == 2 {
+      return "${e_str(d - 1)}.to_i()"
+    }
+    if r == 3 {
+      return "${e_ai(d - 1)}.index_of(${e_int(d - 1)})"
+    }
+    if r == 4 {
+      return "${e_ai(d - 1)}.max()"
+    }
+    if r == 5 {
+      c = call_of(t_opt, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    if r == 6 {
+      return "${e_str(d - 1)}.index_of(${lit_needle()})"
+    }
+    "${e_ai(d - 1)}.last()"
+  }
+
+  fn e_val(d: Int): String {
+    v = pick_var(t_val, false)
+    if v.size > 0 && rng.chance(50) {
+      return v
+    }
+    if d > 0 && rng.chance(25) {
+      c = call_of(t_val, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    if rng.chance(50) {
+      return e_int(d - 1)
+    }
+    e_str(d - 1)
+  }
+
+  fn e_pt(d: Int): String {
+    feat("struct")
+    v = pick_var(t_pt, false)
+    if v.size > 0 && (d <= 0 || rng.chance(50)) {
+      return v
+    }
+    if d > 0 && rng.chance(20) {
+      c = call_of(t_pt, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    if d > 0 && rng.chance(15) {
+      a = pick_var(t_apt, false)
+      if a.size > 0 {
+        if !trap(40) {
+          return "(${a}.get(${e_int(d - 1)} & 3) ?? (Pt { x: 0, y: 0, tag: \"\" }))"
+        }
+        feat("array-index-trap")
+        return "${a}[(${e_int(d - 1)} & 3)]"
+      }
+    }
+    "(Pt { x: ${e_int(d - 1)}, y: ${e_int(d - 1)}, tag: cap_s(${e_str(d - 1)}) })"
+  }
+
+  fn e_bag(d: Int): String {
+    feat("class")
+    v = pick_var(t_bag, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    if d > 0 && rng.chance(20) {
+      a = pick_var(t_abag, false)
+      if a.size > 0 {
+        feat("array-of-class")
+        return "(${a}.get(${e_int(d - 1)} & 3) ?? Bag.new(\"none\"))"
+      }
+    }
+    "Bag.new(cap_s(${e_str(d - 1)}))"
+  }
+
+  fn e_color(d: Int): String {
+    feat("enum")
+    v = pick_var(t_color, false)
+    if v.size > 0 && rng.chance(50) {
+      return v
+    }
+    if d > 0 && rng.chance(30) {
+      return "(Color.from_i(${e_int(d - 1)} & 3) ?? Color.c0)"
+    }
+    if d > 0 && rng.chance(20) {
+      c = call_of(t_color, d)
+      if c.size > 0 {
+        return c
+      }
+    }
+    lit_color()
+  }
+
+  fn e_fn(d: Int): String {
+    v = pick_var(t_fn, false)
+    if v.size > 0 && rng.chance(40) {
+      return v
+    }
+    feat("closure")
+    p = fresh("lp")
+    saved = lambda_mark
+    self.lambda_mark = vars.size
+    open_scope()
+    pv = declare(p, t_int)
+    pv.assignable = false
+    body = e_int(d - 1)
+    close_scope()
+    self.lambda_mark = saved
+    "(${p}: Int): Int { ${body} }"
+  }
+
+  fn e_apt(d: Int): String {
+    feat("struct-array")
+    v = pick_var(t_apt, false)
+    if v.size > 0 && rng.chance(60) {
+      return v
+    }
+    if rng.chance(30) {
+      return "Array(Pt).new(${e_int(d - 1)} & 3, ${e_pt(d - 1)})"
+    }
+    arr_lit(t_pt, d)
+  }
+
+  fn e_abag(d: Int): String {
+    feat("array-of-class")
+    v = pick_var(t_abag, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    if rng.chance(30) && head_depth == 0 {
+      x = fresh("lb")
+      return "Array(Bag).new(${e_int(d - 1)} & 3, (${x}) { Bag.new(\"n\${${x}}\") })"
+    }
+    arr_lit(t_bag, d)
+  }
+
+  fn e_grid(d: Int): String {
+    feat("grid")
+    v = pick_var(t_grid, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    if rng.chance(30) && head_depth == 0 {
+      x = fresh("lg")
+      return "Array(Array(Int)).new(${e_int(d - 1)} & 3, (${x}) { [${x}, ${lit_int()}] })"
+    }
+    arr_lit(t_ai, d)
+  }
+
+  fn e_hsb(d: Int): String {
+    feat("hash-of-class")
+    v = pick_var(t_hsb, false)
+    if v.size > 0 && (d <= 0 || rng.chance(60)) {
+      return v
+    }
+    n = rng.range(0, 3)
+    if n == 0 {
+      return "Hash(String, Bag).new()"
+    }
+    b = Buf.new()
+    b.push_str("[")
+    used: Array(String) = []
+    for i in 0..n {
+      w = words[rng.below(words.size)]
+      if !used.has(w) {
+        if used.size > 0 {
+          b.push_str(", ")
+        }
+        used.push(w)
+        b.push_str("\"${w}\": ${e_bag(d - 1)}")
+      }
+    }
+    b.push_str("]")
+    b.to_s()
+  }
+
+  fn e_i32(d: Int): String {
+    feat("int32")
+    if d <= 0 || rng.chance(30) {
+      v = pick_var(t_i32, false)
+      if v.size > 0 && rng.chance(70) {
+        return v
+      }
+      if !trap(15) {
+        return "${rng.range(0, 1000)}.to_i32()"
+      }
+      return "2147483647.to_i32()"
+    }
+    r = rng.below(4)
+    if r == 0 {
+      ops = ["+", "-", "*", "&+", "^"]
+      return "(${e_i32(d - 1)} ${ops[rng.below(ops.size)]} ${e_i32(d - 1)})"
+    }
+    if r == 1 && risky {
+      feat("conversion")
+      return "${e_int(d - 1)}.to_i32()"
+    }
+    if r == 2 {
+      return "${e_int(d - 1)}.wrap_i32()"
+    }
+    "(${e_i32(d - 1)} / ${rng.range(1, 5)})"
+  }
+
+  fn e_u64(d: Int): String {
+    feat("uint64")
+    if d <= 0 || rng.chance(30) {
+      v = pick_var(t_u64, false)
+      if v.size > 0 && rng.chance(70) {
+        return v
+      }
+      return "${rng.range(0, 100000)}u64"
+    }
+    r = rng.below(5)
+    if r == 0 {
+      ops = ["&+", "&*", "^", "|", "+", "-"]
+      return "(${e_u64(d - 1)} ${ops[rng.below(ops.size)]} ${e_u64(d - 1)})"
+    }
+    if r == 1 {
+      // The shifted value is never a literal: `5u64 >> n` with an Int n is
+      // refused by the checker (a known fault), `u >> n` is not.
+      return "(${rng.range(0, 100000)}.wrap_u64() >> (${e_int(d - 1)} & 63))"
+    }
+    if r == 2 {
+      return "${e_int(d - 1)}.wrap_u64()"
+    }
+    if r == 3 {
+      return "(${e_u64(d - 1)} % ${rng.range(1, 99)}u64)"
+    }
+    "0xFFFFFFFFFFFFFFFFu64"
+  }
+
+  // ---- statements ----
+
+  fn block(n: Int) {
+    self.ind += 1
+    open_scope()
+    i = 0
+    while i < n {
+      stmt()
+      i += 1
+    }
+    close_scope()
+    self.ind -= 1
+  }
+
+  fn decl(t: Int) {
+    name = fresh("v")
+    e = expr(t, 3)
+    if t == t_str {
+      e = "cap_s(${e})"
+    } else if t == t_ai {
+      e = "cap_ai(${e})"
+    } else if t == t_as {
+      e = "cap_as(${e})"
+    } else if t == t_apt {
+      e = "cap_ap(${e})"
+    } else if t == t_hsi || t == t_hsb {
+      e = "${e}.clone()"
+    } else if t == t_abag {
+      e = "cap_ab(${e})"
+    } else if t == t_grid {
+      e = "cap_g(${e})"
+    }
+    line("${name}: ${type_name(t)} = ${e}")
+    _ = declare(name, t)
+  }
+
+  fn decl_type: Int {
+    ts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_ai, t_as, t_hsi, t_opt, t_val, t_pt, t_bag, t_color, t_fn, t_apt, t_i32, t_u64, t_abag, t_grid, t_hsb]
+    ts[rng.below(ts.size)]
+  }
+
+  fn stmt {
+    if stmts_left <= 0 {
+      print_stmt()
+      return
+    }
+    self.stmts_left -= 1
+    r = rng.below(134)
+    if r < 18 {
+      decl(decl_type())
+    } else if r < 30 {
+      print_stmt()
+    } else if r < 38 {
+      assign_stmt()
+    } else if r < 45 {
+      array_stmt()
+    } else if r < 49 {
+      hash_stmt()
+    } else if r < 53 {
+      object_stmt()
+    } else if r < 59 {
+      if_stmt()
+    } else if r < 63 {
+      bind_stmt()
+    } else if r < 69 {
+      for_range_stmt()
+    } else if r < 73 {
+      walk_stmt()
+    } else if r < 75 {
+      while_stmt()
+    } else if r < 78 {
+      switch_stmt()
+    } else if r < 80 {
+      defer_stmt()
+    } else if r < 83 {
+      closure_stmt()
+    } else if r < 86 {
+      leave_stmt()
+    } else if r < 89 {
+      task_stmt()
+    } else if r < 91 {
+      alloc_stmt()
+    } else if r < 94 {
+      call_stmt()
+    } else if r < 96 {
+      buf_stmt()
+    } else if r < 100 {
+      propagate_stmt()
+    } else if r < 107 {
+      index_stmt()
+    } else if r < 110 {
+      linked_stmt()
+    } else if r < 112 {
+      sync_stmt()
+    } else if r < 115 {
+      keyed_stmt()
+    } else if r < 117 {
+      dense_stmt()
+    } else if r < 122 {
+      lambda_stmt()
+    } else if r < 130 {
+      ref_stmt()
+    } else {
+      churn_stmt()
+    }
+  }
+
+  // A statement that changes nothing: a print where printing is allowed.
+  fn filler {
+    if cur_prints {
+      print_stmt()
+    } else {
+      decl(t_int)
+    }
+  }
+
+  fn print_stmt {
+    feat("print")
+    r = rng.below(10)
+    if r < 3 {
+      line("puts(${e_int(3)})")
+    } else if r < 6 {
+      line("puts(${e_str(3)})")
+    } else if r == 6 {
+      line("puts(${e_bool(3)})")
+    } else if r == 7 {
+      feat("float-print")
+      line("puts(${e_flt(3)})")
+    } else if r == 8 {
+      v = pick_var(t_ai, false)
+      if v.size > 0 {
+        line("puts(show_ints(${v}))")
+      } else {
+        line("puts(show_ints(${e_ai(2)}))")
+      }
+    } else {
+      k = rng.below(4)
+      if k == 0 {
+        line("puts(show_hash(${e_hsi(2)}))")
+      } else if k == 1 {
+        line("puts(show_pt(${e_pt(2)}))")
+      } else if k == 2 {
+        line("puts(show_bag(${e_bag(2)}))")
+      } else {
+        line("puts(${e_as(2)}.join(\"|\"))")
+      }
+    }
+  }
+
+  fn assign_stmt {
+    t = decl_type()
+    v = pick_var(t, true)
+    if v.size == 0 {
+      decl(t)
+      return
+    }
+    if t == t_ai || t == t_as || t == t_hsi || t == t_apt || t == t_abag || t == t_grid || t == t_hsb {
+      // Replacing a container is a change of its size: not while it is
+      // walked.
+      if vv = var_of(v) {
+        if !vv.resizable {
+          filler()
+          return
+        }
+      }
+    }
+    feat("assign")
+    if t == t_int && rng.chance(50) {
+      ops = ["+=", "-=", "&*=", "&+=", "^=", "|="]
+      if risky {
+        ops[2] = "*="
+      }
+      line("${v} ${ops[rng.below(ops.size)]} ${e_int(2)}")
+      return
+    }
+    if t == t_str && rng.chance(40) {
+      line("${v} = cap_s(${v} + ${e_str(2)})")
+      return
+    }
+    e = expr(t, 3)
+    if t == t_str {
+      e = "cap_s(${e})"
+    } else if t == t_ai {
+      e = "cap_ai(${e})"
+    } else if t == t_as {
+      e = "cap_as(${e})"
+    } else if t == t_apt {
+      e = "cap_ap(${e})"
+    } else if t == t_hsi || t == t_hsb {
+      e = "${e}.clone()"
+    } else if t == t_abag {
+      e = "cap_ab(${e})"
+    } else if t == t_grid {
+      e = "cap_g(${e})"
+    }
+    line("${v} = ${e}")
+  }
+
+  fn array_stmt {
+    feat("array-mutate")
+    r = rng.below(12)
+    if r == 11 {
+      v = pick_var(t_apt, false)
+      if v.size > 0 {
+        feat("struct-array")
+        ix = "(${e_int(1)} & 3)"
+        if !trap(40) {
+          j = fresh("v")
+          line("${j} = ${ix}")
+          ix = j
+          line("if ${j} < ${v}.size {")
+          self.ind += 1
+        }
+        if rng.chance(50) {
+          line("${v}[${ix}].x = ${e_int(2)}")
+        } else {
+          line("${v}[${ix}].shift(${e_int(2)})")
+        }
+        if !ix.starts_with("(") {
+          self.ind -= 1
+          line("}")
+        }
+        return
+      }
+    }
+    if r == 10 {
+      // An element store changes no size.
+      v = pick_var(t_ai, false)
+      if v.size > 0 {
+        if !trap(40) {
+          j = fresh("v")
+          line("${j} = (${e_int(1)} & 7)")
+          line("if ${j} < ${v}.size {")
+          line("  ${v}[${j}] = ${e_int(2)}")
+          line("}")
+          return
+        }
+        feat("array-index-trap")
+        line("${v}[(${e_int(1)} & 7)] = ${e_int(2)}")
+        return
+      }
+    }
+    v = resizable_var(t_ai)
+    if v.size == 0 {
+      decl(t_ai)
+      return
+    }
+    if r < 4 {
+      line("${v}.push(${e_int(2)})")
+    } else if r == 4 {
+      if rng.chance(50) || !cur_prints {
+        line("_ = ${v}.pop()")
+      } else {
+        b = fresh("v")
+        line("if ${b} = ${v}.pop() {")
+        self.ind += 1
+        line("puts(${b})")
+        self.ind -= 1
+        line("}")
+      }
+    } else if r == 5 {
+      if trap(50) {
+        line("${v}.insert(${e_int(1)} & 3, ${e_int(2)})")
+      } else {
+        line("${v}.insert((${e_int(1)} & 3).min(${v}.size), ${e_int(2)})")
+      }
+    } else if r == 6 {
+      line("_ = ${v}.try_delete_at(${e_int(1)} & 3)")
+    } else if r == 7 {
+      if rng.chance(50) {
+        line("${v}.sort()")
+      } else {
+        line("${v}.reverse()")
+      }
+    } else if r == 8 {
+      if mult == 1 {
+        line("${v}.concat(cap_ai(${e_ai(2)}))")
+      } else {
+        line("${v}.push(${e_int(2)})")
+      }
+    } else {
+      feat("array-delete-if")
+      line("${v}.delete_if (dx) { dx % 3 == 0 }")
+    }
+  }
+
+  fn hash_stmt {
+    feat("hash-mutate")
+    v = resizable_var(t_hsi)
+    if v.size == 0 {
+      decl(t_hsi)
+      return
+    }
+    r = rng.below(4)
+    // Keys are capped as every stored string is: a key made from the
+    // hash itself (show_hash) would double at each step of a loop.
+    if r < 2 {
+      line("${v}[cap_s(${e_str(2)})] = ${e_int(2)}")
+    } else if r == 2 {
+      line("${v}.inc(cap_s(${e_str(2)}), ${e_int(1)})")
+    } else {
+      line("_ = ${v}.delete(${e_str(2)})")
+    }
+  }
+
+  fn object_stmt {
+    r = rng.below(6)
+    if r < 2 {
+      v = pick_var(t_pt, true)
+      if v.size == 0 {
+        v = pick_place()
+      }
+      if v.size > 0 {
+        feat("struct-mutate")
+        if rng.chance(50) {
+          line("${v}.x = ${e_int(2)}")
+        } else {
+          line("${v}.shift(${e_int(2)})")
+        }
+        return
+      }
+      decl(t_pt)
+      return
+    }
+    v = pick_var(t_bag, false)
+    if v.size == 0 {
+      decl(t_bag)
+      return
+    }
+    feat("class-mutate")
+    if r < 4 {
+      line("${v}.add(${e_int(2)})")
+    } else if r == 4 {
+      line("${v}.n = ${e_int(2)}")
+    } else {
+      feat("class-alias")
+      a = fresh("v")
+      line("${a} = ${v}")
+      line("${a}.add(${e_int(2)})")
+      c = fresh("v")
+      feat("clone")
+      line("${c} = ${v}.clone()")
+      line("${c}.add(1)")
+      line("puts(\"\${${v}.n} \${${a}.n} \${${c}.n}\")")
+    }
+  }
+
+  fn pick_place: String {
+    for i in 0..vars.size {
+      if vars[i].place && vars[i].ty == t_pt && !(lambda_mark >= 0 && i < lambda_mark) {
+        return vars[i].name
+      }
+    }
+    ""
+  }
+
+  fn if_stmt {
+    feat("if")
+    line("if ${hd_bool(3)} {")
+    block(rng.range(1, 3))
+    if rng.chance(30) {
+      line("} else if ${hd_bool(2)} {")
+      block(rng.range(1, 2))
+    }
+    if rng.chance(50) {
+      line("} else {")
+      block(rng.range(1, 2))
+    }
+    line("}")
+  }
+
+  fn bind_stmt {
+    r = rng.below(3)
+    if r < 2 {
+      feat("optional-bind")
+      b = fresh("v")
+      line("if ${b} = ${hd_opt(3)} {")
+      self.ind += 1
+      open_scope()
+      bv = declare(b, t_int)
+      bv.assignable = false
+      line("puts(${b})")
+      self.ind -= 1
+      block(rng.range(0, 2))
+      close_scope()
+      if rng.chance(50) {
+        line("} else {")
+        block(1)
+      }
+      line("}")
+      return
+    }
+    feat("error-bind")
+    b = fresh("v")
+    e = fresh("e")
+    line("if ${b} = check_g(${hd_int(3)}) {")
+    self.ind += 1
+    line("puts(${b})")
+    self.ind -= 1
+    line("} else ${e} {")
+    self.ind += 1
+    line("puts(\"failed: \${${e}}\")")
+    self.ind -= 1
+    line("}")
+  }
+
+  fn loop_body(bound: Int, n: Int) {
+    saved = mult
+    self.mult = mult * bound
+    self.loop_depth += 1
+    block(n)
+    self.loop_depth -= 1
+    self.mult = saved
+  }
+
+  fn loop_bound: Int {
+    room = 1500 / mult
+    if room < 2 {
+      return 1
+    }
+    hi = room
+    if hi > 40 {
+      hi = 40
+    }
+    if rng.chance(10) && room >= 200 {
+      return rng.range(100, 200)
+    }
+    rng.range(1, hi)
+  }
+
+  fn for_range_stmt {
+    if mult >= 750 {
+      print_stmt()
+      return
+    }
+    feat("for-range")
+    i = fresh("i")
+    k = loop_bound()
+    r = rng.below(5)
+    head = "for ${i} in 0..${k} {"
+    if r == 1 {
+      head = "for ${i} in 1..=${k} {"
+    } else if r == 2 {
+      feat("for-step")
+      head = "for ${i} in 0..${k * 2} by 2 {"
+    } else if r == 3 {
+      feat("for-step")
+      head = "for ${i} in 0..${k} by -1 {"
+    }
+    line(head)
+    open_scope()
+    iv = declare(i, t_int)
+    iv.assignable = false
+    loop_body(k, rng.range(1, 3))
+    close_scope()
+    line("}")
+  }
+
+  fn walk_stmt {
+    if mult > 64 {
+      for_range_stmt()
+      return
+    }
+    r = rng.below(6)
+    if r == 0 {
+      v = pick_var(t_apt, false)
+      if v.size > 0 {
+        walk_struct(v)
+        return
+      }
+    }
+    if r == 1 {
+      v = pick_var(t_hsi, false)
+      if v.size > 0 {
+        walk_hash(v)
+        return
+      }
+    }
+    if r == 2 {
+      v = pick_var(t_ai, false)
+      if v.size > 0 {
+        walk_each(v)
+        return
+      }
+    }
+    t = t_ai
+    if rng.chance(30) {
+      t = t_as
+    }
+    v = pick_var(t, false)
+    if v.size == 0 {
+      decl(t)
+      return
+    }
+    feat("for-array")
+    x = fresh("x")
+    if rng.chance(30) {
+      feat("for-index")
+      j = fresh("i")
+      line("for ${j}, ${x} in ${v} {")
+      open_scope()
+      jv = declare(j, t_int)
+      jv.assignable = false
+    } else {
+      line("for ${x} in ${v} {")
+      open_scope()
+    }
+    elem = t_int
+    if t == t_as {
+      elem = t_str
+    }
+    xv = declare(x, elem)
+    xv.assignable = false
+    walked(v, 64, rng.range(1, 3))
+    close_scope()
+    line("}")
+  }
+
+  // The body of a walk over the container v: v's size and order stay.
+  fn walked(v: String, bound: Int, n: Int) {
+    vv = var_of(v)
+    was = true
+    if w = vv {
+      was = w.resizable
+      w.resizable = false
+    }
+    self.walk_depth += 1
+    loop_body(bound, n)
+    self.walk_depth -= 1
+    if w = vv {
+      w.resizable = was
+    }
+  }
+
+  fn walk_struct(v: String) {
+    feat("for-struct-place")
+    p = fresh("p")
+    line("for ${p} in ${v} {")
+    open_scope()
+    pv = declare(p, t_pt)
+    pv.assignable = false
+    pv.place = true
+    self.ind += 1
+    if rng.chance(50) {
+      line("${p}.x += ${e_int(1)}")
+    } else {
+      line("${p}.shift(${e_int(1)})")
+    }
+    self.ind -= 1
+    walked(v, 64, rng.range(0, 2))
+    close_scope()
+    line("}")
+  }
+
+  fn walk_hash(v: String) {
+    feat("for-hash")
+    k = fresh("k")
+    x = fresh("x")
+    line("for ${k}, ${x} in ${v} {")
+    open_scope()
+    kv = declare(k, t_str)
+    kv.assignable = false
+    xv = declare(x, t_int)
+    xv.assignable = false
+    self.ind += 1
+    line("puts(\"\${${k}}=\${${x}}\")")
+    self.ind -= 1
+    walked(v, 64, rng.range(0, 2))
+    close_scope()
+    line("}")
+  }
+
+  fn walk_each(v: String) {
+    feat("each-lambda")
+    x = fresh("x")
+    line("${v}.each (${x}) {")
+    open_scope()
+    xv = declare(x, t_int)
+    xv.assignable = false
+    saved_loop = loop_depth
+    saved_mark = lambda_mark
+    self.lambda_mark = vars.size - 1
+    self.loop_depth = 0
+    self.ind += 1
+    acc = pick_var(t_int, true)
+    if acc.size > 0 && rng.chance(70) {
+      line("${acc} &+= ${x}")
+    } else {
+      line("puts(${x})")
+    }
+    self.ind -= 1
+    vv = var_of(v)
+    was = true
+    if w = vv {
+      was = w.resizable
+      w.resizable = false
+    }
+    saved = mult
+    self.mult = mult * 64
+    self.walk_depth += 1
+    block(rng.range(0, 1))
+    self.walk_depth -= 1
+    self.mult = saved
+    if w = vv {
+      w.resizable = was
+    }
+    self.loop_depth = saved_loop
+    self.lambda_mark = saved_mark
+    close_scope()
+    line("}")
+  }
+
+  fn while_stmt {
+    if mult >= 750 {
+      print_stmt()
+      return
+    }
+    feat("while")
+    w = fresh("w")
+    k = loop_bound()
+    line("${w} = 0")
+    line("while ${w} < ${k} {")
+    open_scope()
+    self.ind += 1
+    line("${w} += 1")
+    self.ind -= 1
+    loop_body(k, rng.range(1, 3))
+    close_scope()
+    line("}")
+    wv = declare(w, t_int)
+    wv.assignable = false
+  }
+
+  fn switch_stmt {
+    r = rng.below(4)
+    if r == 0 {
+      feat("switch-int")
+      line("switch ${hd_int(3)} % 8 {")
+      for lab in int_labels() {
+        line("case ${lab} {")
+        block(1)
+        line("}")
+      }
+      if rng.chance(60) {
+        line("else {")
+        block(1)
+        line("}")
+      }
+      line("}")
+    } else if r == 1 {
+      feat("switch-enum")
+      line("switch ${hd_color(2)} {")
+      n = rng.range(1, 4)
+      for i in 0..n {
+        line("case c${i} {")
+        block(1)
+        line("}")
+      }
+      if n < 4 {
+        line("else {")
+        block(1)
+        line("}")
+      }
+      line("}")
+    } else if r == 2 {
+      feat("switch-union")
+      a = fresh("v")
+      b = fresh("v")
+      u = fresh("v")
+      // The subject is a Val: a plain Int or String would not be a union.
+      line("${u}: Val = ${e_val(2)}")
+      line("switch ${u} {")
+      line("case ${a}: Int {")
+      self.ind += 1
+      open_scope()
+      av = declare(a, t_int)
+      av.assignable = false
+      line("puts(${a})")
+      self.ind -= 1
+      block(rng.range(0, 1))
+      close_scope()
+      line("}")
+      line("case ${b}: String {")
+      self.ind += 1
+      open_scope()
+      bv = declare(b, t_str)
+      bv.assignable = false
+      line("puts(${b})")
+      self.ind -= 1
+      block(rng.range(0, 1))
+      close_scope()
+      line("}")
+      line("}")
+    } else {
+      feat("switch-string")
+      line("switch ${hd_str(2)} {")
+      used: Array(String) = []
+      for i in 0..rng.range(1, 3) {
+        w = words[rng.below(words.size)]
+        if !used.has(w) {
+          used.push(w)
+          line("case \"${w}\" {")
+          block(1)
+          line("}")
+        }
+      }
+      line("else {")
+      block(1)
+      line("}")
+      line("}")
+    }
+  }
+
+  fn defer_stmt {
+    feat("defer")
+    line("defer {")
+    saved_loop = loop_depth
+    saved_d = in_defer
+    self.loop_depth = 0
+    self.in_defer = true
+    self.ind += 1
+    line("puts(\"defer ${next_id}\")")
+    self.ind -= 1
+    block(rng.range(0, 1))
+    self.loop_depth = saved_loop
+    self.in_defer = saved_d
+    line("}")
+    // A defer is never its block's last statement.
+    print_stmt()
+  }
+
+  fn closure_stmt {
+    r = rng.below(3)
+    if r < 2 {
+      feat("closure")
+      f = fresh("fv")
+      line("${f}: fn(Int): Int = ${e_fn(3)}")
+      _ = declare(f, t_fn)
+      line("puts(${f}(${e_int(2)}))")
+      v = pick_var(t_int, true)
+      if v.size > 0 {
+        feat("closure-capture-write")
+        line("${v} = ${e_int(1)}")
+        line("puts(${f}(${e_int(1)}))")
+      }
+      return
+    }
+    // A closure that writes a captured local.
+    feat("closure-capture-write")
+    acc = fresh("v")
+    f = fresh("fv")
+    line("${acc} = ${e_int(1)}")
+    k = fresh("lp")
+    line("${f} = (${k}: Int) { ${acc} &+= ${k} }")
+    line("${f}(${e_int(1)})")
+    line("${f}(${e_int(1)})")
+    line("puts(${acc})")
+    _ = declare(acc, t_int)
+  }
+
+  fn leave_stmt {
+    if loop_depth > 0 && rng.chance(70) {
+      feat("break-continue")
+      w = "break"
+      if rng.chance(50) {
+        w = "continue"
+      }
+      line("if ${hd_bool(2)} {")
+      self.ind += 1
+      line(w)
+      self.ind -= 1
+      line("}")
+      return
+    }
+    if !in_defer && lambda_mark < 0 && ret_ty >= 0 {
+      feat("early-return")
+      line("if ${hd_bool(2)} {")
+      self.ind += 1
+      line("return ${ret_value()}")
+      self.ind -= 1
+      line("}")
+      return
+    }
+    print_stmt()
+  }
+
+  fn ret_value: String {
+    if ret_ty == t_opt && rng.chance(30) {
+      return "nil"
+    }
+    ret_expr(ret_ty)
+  }
+
+  fn ret_expr(t: Int): String {
+    e = expr(t, 3)
+    if t == t_str {
+      return "cap_s(${e})"
+    }
+    if t == t_ai {
+      return "cap_ai(${e})"
+    }
+    e
+  }
+
+  // Tasks: each task's block calls a function with plain values; the
+  // handles are joined in order, so the output does not depend on which
+  // task runs first.
+  fn task_stmt {
+    if !in_main || mult > 1 || lambda_mark >= 0 || in_defer {
+      print_stmt()
+      return
+    }
+    // A function a task may call: it prints nothing.
+    cands: Array(Int) = []
+    for i in 0..fns.size {
+      f = fns[i]
+      if !f.prints && plain_params(f) && plain(f.ret) {
+        cands.push(i)
+      }
+    }
+    if cands.size == 0 {
+      print_stmt()
+      return
+    }
+    f = fns[cands[rng.below(cands.size)]]
+    self.has_tasks = true
+    r = rng.below(3)
+    if r == 0 {
+      feat("spawn")
+      h = fresh("h")
+      args = task_args(f)
+      line("${h} = spawn { ${f.name}(${args}) }")
+      line("puts(\"task \${${h}.join() ?? ${default_of(f.ret)}}\")")
+    } else if r == 1 {
+      feat("spawn-many")
+      hs = fresh("hs")
+      i = fresh("i")
+      c = fresh("c")
+      n = rng.range(2, 6)
+      line("${hs}: Array(JoinHandle(${type_name(f.ret)})) = []")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${c} = ${i}")
+      open_scope()
+      cv = declare(c, t_int)
+      cv.assignable = false
+      line("${hs}.push(spawn { ${f.name}(${task_args_with(f, c)}) })")
+      close_scope()
+      self.ind -= 1
+      line("}")
+      h = fresh("h")
+      line("for ${h} in ${hs} {")
+      self.ind += 1
+      line("puts(\"task \${${h}.join() ?? ${default_of(f.ret)}}\")")
+      self.ind -= 1
+      line("}")
+    } else {
+      if f.params.size == 1 && f.params[0] == t_int {
+        feat("parallel")
+        xs = pick_var(t_ai, false)
+        if xs.size == 0 {
+          xs = arr_lit(t_int, 1)
+        }
+        y = fresh("v")
+        x = fresh("x")
+        line("${y} = ${xs}.parallel (${x}) { ${f.name}(${x}) }")
+        if f.ret == t_int {
+          line("puts(show_ints(${y}))")
+        } else {
+          line("puts(${y}.size)")
+        }
+      } else {
+        feat("spawn")
+        h = fresh("h")
+        line("${h} = spawn { ${f.name}(${task_args(f)}) }")
+        line("puts(\"task \${${h}.join() ?? ${default_of(f.ret)}}\")")
+      }
+    }
+  }
+
+  fn plain_params(f: FnSig): Bool {
+    for p in f.params {
+      if !plain(p) {
+        return false
+      }
+    }
+    true
+  }
+
+  fn task_args(f: FnSig): String {
+    task_args_with(f, "")
+  }
+
+  // Leaves only: a task's block captures plain values (copies).
+  fn task_args_with(f: FnSig, first_int: String): String {
+    b = Buf.new()
+    used_first = false
+    for i in 0..f.params.size {
+      if i > 0 {
+        b.push_str(", ")
+      }
+      t = f.params[i]
+      if t == t_int && first_int.size > 0 && !used_first {
+        b.push_str(first_int)
+        used_first = true
+      } else {
+        b.push_str(expr(t, 0))
+      }
+    }
+    b.to_s()
+  }
+
+  fn default_of(t: Int): String {
+    switch t {
+      case t_int { "-1" }
+      case t_str { "\"?\"" }
+      case t_bool { "false" }
+      case t_flt { "0.0" }
+      case t_color { "Color.c0" }
+      case t_i32 { "0.to_i32()" }
+      case t_u64 { "0u64" }
+      else { "0" }
+    }
+  }
+
+  // An allocation-heavy loop, for the collector modes.
+  fn alloc_stmt {
+    if mult > 1 || lambda_mark >= 0 {
+      print_stmt()
+      return
+    }
+    feat("alloc-loop")
+    n = rng.range(200, 3000)
+    i = fresh("i")
+    acc = fresh("v")
+    keep = fresh("v")
+    line("${keep}: Array(String) = []")
+    line("${acc} = 0")
+    line("for ${i} in 0..${n} {")
+    self.ind += 1
+    s = fresh("v")
+    r = rng.below(3)
+    if r == 0 {
+      line("${s} = \"\${${i}}-\${${i} % 7}\"")
+      line("${acc} = (${acc} &* 31) &+ ${s}.size")
+      line("if ${i} % ${rng.range(3, 50)} == 0 {")
+      line("  ${keep}.push(${s})")
+      line("}")
+    } else if r == 1 {
+      line("${s} = Bag.new(\"b\${${i}}\")")
+      line("${s}.add(${i})")
+      line("${acc} = (${acc} &* 31) &+ ${s}.total()")
+      line("if ${i} % ${rng.range(3, 50)} == 0 {")
+      line("  ${keep}.push(${s}.name)")
+      line("}")
+    } else {
+      line("${s} = [${i}, ${i} + 1, ${i} * 2]")
+      line("${acc} = (${acc} &* 31) &+ ${s}.sum()")
+      line("if ${i} % ${rng.range(3, 50)} == 0 {")
+      line("  ${keep}.push(show_ints(${s}))")
+      line("}")
+    }
+    self.ind -= 1
+    line("}")
+    line("puts(\"alloc \${${acc}} \${${keep}.size} \${${keep}.join(\",\").size}\")")
+    _ = declare(acc, t_int)
+  }
+
+  // A call of a function that prints, as a whole statement.
+  fn call_stmt {
+    if !in_main && !cur_prints {
+      print_stmt()
+      return
+    }
+    lim = callable_limit()
+    cands: Array(Int) = []
+    for i in 0..lim {
+      cands.push(i)
+    }
+    if cands.size == 0 || lambda_mark >= 0 {
+      print_stmt()
+      return
+    }
+    f = fns[cands[rng.below(cands.size)]]
+    if f.ret == t_str || f.ret == t_int || f.ret == t_bool || f.ret == t_flt {
+      line("puts(${call_text(f, 2)})")
+    } else {
+      line("_ = ${call_text(f, 2)}")
+    }
+  }
+
+  // Loops that index an array by their variable: the shapes whose bounds
+  // checks the compiler proves, hoists or drops.
+  fn index_stmt {
+    if mult > 64 || !cur_prints {
+      filler()
+      return
+    }
+    v = pick_var(t_ai, false)
+    if v.size == 0 {
+      decl(t_ai)
+      return
+    }
+    feat("index-loop")
+    acc = fresh("v")
+    i = fresh("i")
+    line("${acc} = 0")
+    r = rng.below(11)
+    if r == 0 {
+      line("for ${i} in 0..${v}.size {")
+      line("  ${acc} = (${acc} &* 31) &+ ${v}[${i}]")
+      line("}")
+    } else if r == 1 {
+      line("for ${i} in 1..${v}.size {")
+      line("  ${acc} &+= ${v}[${i}] &- ${v}[${i} - 1]")
+      line("}")
+    } else if r == 2 {
+      line("for ${i} in 0..${v}.size by -1 {")
+      line("  ${acc} = (${acc} &* 7) &+ ${v}[${i}]")
+      line("}")
+    } else if r == 3 && risky {
+      feat("index-loop-trap")
+      line("for ${i} in 0..${v}.size + ${rng.range(0, 2)} {")
+      line("  ${acc} &+= ${v}[${i}]")
+      line("}")
+    } else if r == 4 {
+      step = rng.range(1, 3)
+      line("${i} = 0")
+      line("while ${i} < ${v}.size {")
+      line("  ${acc} = (${acc} &* 31) &+ ${v}[${i}]")
+      line("  ${i} += ${step}")
+      line("}")
+    } else if r == 5 && v != "" && resizable_name(v) {
+      feat("index-loop-write")
+      line("for ${i} in 0..${v}.size {")
+      line("  ${v}[${i}] = (${v}[${i}] &* 3) &+ ${i}")
+      line("  ${acc} &+= ${v}[${i}]")
+      line("}")
+    } else if r == 6 {
+      j = fresh("i")
+      line("for ${i} in 0..${v}.size.min(40) {")
+      line("  for ${j} in ${i}..${v}.size.min(40) {")
+      line("    ${acc} &+= ${v}[${i}] &* ${v}[${j}]")
+      line("  }")
+      line("}")
+    } else if r == 7 {
+      sv = pick_var(t_str, false)
+      if sv.size == 0 {
+        sv = lit_str()
+      }
+      line("for ${i} in 0..${sv}.size {")
+      line("  ${acc} = (${acc} &* 31) &+ ${sv}[${i}]")
+      line("}")
+    } else if r == 8 {
+      x = fresh("x")
+      line("for ${i}, ${x} in ${v} {")
+      line("  if ${i} > 0 {")
+      line("    ${acc} &+= ${x} &- ${v}[${i} - 1]")
+      line("  }")
+      line("}")
+    } else if r == 9 && risky {
+      feat("index-loop-trap")
+      line("for ${i} in 0..${rng.range(1, 8)} {")
+      line("  ${acc} &+= ${v}[${i}]")
+      line("}")
+    } else {
+      // A window: the check of the last index covers the loop.
+      k = rng.range(1, 3)
+      line("for ${i} in 0..${v}.size - ${k} {")
+      line("  ${acc} &+= ${v}[${i}] &+ ${v}[${i} + ${k}]")
+      line("}")
+    }
+    line("puts(\"idx \${${acc}}\")")
+    _ = declare(acc, t_int)
+  }
+
+  fn resizable_name(v: String): Bool {
+    if vv = var_of(v) {
+      return vv.assignable
+    }
+    false
+  }
+
+  // A linked list or a tree built and walked: chains of objects for the
+  // collector to trace and move.
+  fn linked_stmt {
+    if mult > 4 || !cur_prints || lambda_mark >= 0 {
+      filler()
+      return
+    }
+    acc = fresh("v")
+    if rng.chance(50) {
+      feat("linked-list")
+      hd = fresh("v")
+      i = fresh("i")
+      cur = fresh("v")
+      nd = fresh("v")
+      n = rng.range(10, 2000)
+      line("${hd}: Node? = nil")
+      line("for ${i} in 0..${n} {")
+      line("  ${hd} = Node.new(${i} &* ${rng.range(1, 99)}, ${hd})")
+      line("}")
+      line("${acc} = 0")
+      line("${cur} = ${hd}")
+      line("while ${nd} = ${cur} {")
+      line("  ${acc} = (${acc} &* 31) &+ ${nd}.v")
+      line("  ${cur} = ${nd}.next")
+      line("}")
+    } else {
+      feat("tree")
+      t = fresh("v")
+      line("${t} = build_tree((${e_int(1)} & 7) + 3, ${e_int(1)})")
+      line("${acc} = sum_tree(${t})")
+    }
+    line("puts(\"linked \${${acc}}\")")
+    _ = declare(acc, t_int)
+  }
+
+  // A channel with one producer (its values arrive in the order sent) or
+  // a mutex several tasks add to (the sum does not depend on the order).
+  fn sync_stmt {
+    if !in_main || mult > 1 || lambda_mark >= 0 || in_defer {
+      filler()
+      return
+    }
+    f = ""
+    for x in fns {
+      if f.size == 0 && !x.prints && x.params.size == 1 && x.params[0] == t_int && x.ret == t_int {
+        f = x.name
+      }
+    }
+    self.has_tasks = true
+    tot = fresh("v")
+    if rng.chance(50) {
+      feat("channel")
+      ch = fresh("v")
+      pr = fresh("h")
+      i = fresh("i")
+      x = fresh("x")
+      n = rng.range(1, 300)
+      val = "${i} &* 7"
+      if f.size > 0 {
+        val = "${f}(${i})"
+      }
+      line("${ch} = sync.Channel(Int).new(${rng.range(0, 8)})")
+      line("${pr} = spawn {")
+      line("  for ${i} in 0..${n} {")
+      line("    ${ch}.send(${val})")
+      line("  }")
+      line("  ${ch}.close()")
+      line("}")
+      line("${tot} = 0")
+      line("for ${x} in ${ch} {")
+      line("  ${tot} = (${tot} &* 31) &+ ${x}")
+      line("}")
+      line("_ = ${pr}.join()")
+      line("puts(\"chan \${${tot}}\")")
+    } else {
+      feat("mutex")
+      m = fresh("v")
+      hs = fresh("hs")
+      i = fresh("i")
+      c = fresh("c")
+      j = fresh("i")
+      nn = fresh("v")
+      h = fresh("h")
+      k = rng.range(2, 6)
+      line("${m} = sync.Mutex(Int).new(0)")
+      line("${hs}: Array(JoinHandle(Void)) = []")
+      line("for ${i} in 0..${k} {")
+      line("  ${c} = ${i}")
+      line("  ${hs}.push(spawn {")
+      line("    for ${j} in 0..${rng.range(1, 200)} {")
+      line("      ${m}.with (${nn}) { ${nn} &+= (${c} &* 1000) &+ ${j} }")
+      line("    }")
+      line("  })")
+      line("}")
+      line("for ${h} in ${hs} {")
+      line("  _ = ${h}.join()")
+      line("}")
+      line("${tot} = ${m}.with (${nn}) { ${nn} }")
+      line("puts(\"mutex \${${tot}}\")")
+    }
+    _ = declare(tot, t_int)
+  }
+
+  // An Int-keyed hash counted, walked with the visited key deleted, and a
+  // set: the tables' growth, deletion and compaction.
+  fn keyed_stmt {
+    if mult > 8 || !cur_prints || lambda_mark >= 0 {
+      filler()
+      return
+    }
+    hm = fresh("v")
+    i = fresh("i")
+    k = fresh("k")
+    x = fresh("x")
+    n = rng.range(1, 400)
+    m = rng.range(2, 60)
+    if rng.chance(60) {
+      feat("hash-int")
+      line("${hm} = Hash(Int, Int).new()")
+      line("for ${i} in 0..${n} {")
+      line("  ${hm}.inc((${i} &* ${rng.range(1, 999)}) % ${m}, ${rng.range(1, 9)})")
+      line("}")
+      line("for ${k}, ${x} in ${hm} {")
+      line("  if ${x} % ${rng.range(2, 4)} == 0 {")
+      line("    _ = ${hm}.delete(${k})")
+      line("  }")
+      line("}")
+      s = fresh("v")
+      line("${s} = 0")
+      k2 = fresh("k")
+      x2 = fresh("x")
+      line("for ${k2}, ${x2} in ${hm} {")
+      line("  ${s} = (${s} &* 31) &+ ((${k2} &* 1000) &+ ${x2})")
+      line("}")
+      line("puts(\"keyed \${${hm}.size} \${${s}}\")")
+    } else {
+      feat("set")
+      line("${hm} = Set(Int).new()")
+      line("for ${i} in 0..${n} {")
+      line("  _ = ${hm}.add((${i} &* ${rng.range(1, 999)}) % ${m})")
+      line("}")
+      s = fresh("v")
+      line("${s} = 0")
+      line("for ${x} in ${hm} {")
+      line("  ${s} = (${s} &* 31) &+ ${x}")
+      line("}")
+      line("puts(\"set \${${hm}.size} \${${s}} \${${hm}.has(${rng.range(0, 60)})}\")")
+    }
+  }
+
+  // A dense Int32 array: four bytes per element, Int32 arithmetic.
+  fn dense_stmt {
+    if mult > 8 || !cur_prints {
+      filler()
+      return
+    }
+    feat("int32-array")
+    a = fresh("v")
+    i = fresh("i")
+    x = fresh("x")
+    s = fresh("v")
+    n = rng.range(1, 200)
+    line("${a}: Array(Int32) = []")
+    line("for ${i} in 0..${n} {")
+    line("  ${a}.push(((${i} &* ${rng.range(1, 99999)}) % ${rng.range(2, 100000)}).to_i32())")
+    line("}")
+    if rng.chance(50) {
+      line("${a}.sort()")
+    }
+    line("${s} = 0")
+    line("for ${x} in ${a} {")
+    line("  ${s} = (${s} &* 31) &+ ${x}.to_i()")
+    line("}")
+    if trap(50) {
+      line("puts(\"dense \${${a}.sum()}\")")
+    }
+    line("puts(\"dense \${${a}.size} \${${s}} \${(${a}.max() ?? 0.to_i32())}\")")
+  }
+
+  // The builtins that take a lambda, and the building form of Array.new.
+  fn lambda_stmt {
+    if !cur_prints {
+      filler()
+      return
+    }
+    feat("lambda-builtin")
+    v = pick_var(t_ai, false)
+    if v.size == 0 {
+      v = arr_lit(t_int, 1)
+    }
+    x = fresh("x")
+    k = e_int(1)
+    r = rng.below(7)
+    if r == 0 {
+      line("puts(${v}.any((${x}) { ${x} > ${k} }))")
+    } else if r == 1 {
+      line("puts(${v}.all((${x}) { ${x} % 2 == 0 }))")
+    } else if r == 2 {
+      line("puts(${v}.find((${x}) { ${x} > ${k} }) ?? (-1))")
+    } else if r == 3 {
+      line("puts(${v}.index_of((${x}) { ${x} == ${k} }) ?? (-1))")
+    } else if r == 4 {
+      line("puts(${v}.min_by((${x}) { ${x} &* ${x} }) ?? 0)")
+    } else if r == 5 {
+      feat("array-builder")
+      b = fresh("v")
+      n = rng.range(0, 40)
+      saved = lambda_mark
+      self.lambda_mark = vars.size
+      open_scope()
+      xv = declare(x, t_int)
+      xv.assignable = false
+      body = e_int(2)
+      close_scope()
+      self.lambda_mark = saved
+      line("${b} = Array(Int).new(${n}, (${x}) { ${body} })")
+      line("puts(show_ints(${b}))")
+    } else {
+      feat("sort-by")
+      b = fresh("v")
+      line("${b} = ${v}.sorted()")
+      line("${b}.sort_by (${x}) { ${x} % ${rng.range(2, 7)} }")
+      line("puts(show_ints(${b}))")
+    }
+  }
+
+  // Containers that hold references: an array of objects, a grid (an
+  // array of arrays), a hash of objects; stores into old containers of
+  // new objects, for the collector's barriers.
+  fn ref_stmt {
+    r = rng.below(9)
+    if r == 0 || r == 1 {
+      v = resizable_var(t_abag)
+      if v.size == 0 {
+        decl(t_abag)
+        return
+      }
+      feat("array-of-class")
+      line("${v}.push(${e_bag(2)})")
+      return
+    }
+    if r == 2 && mult <= 64 {
+      v = pick_var(t_abag, false)
+      if v.size > 0 {
+        feat("array-of-class")
+        b = fresh("x")
+        line("for ${b} in ${v} {")
+        open_scope()
+        bv = declare(b, t_bag)
+        bv.assignable = false
+        self.ind += 1
+        line("${b}.add(${e_int(1)})")
+        self.ind -= 1
+        walked(v, 64, rng.range(0, 2))
+        close_scope()
+        line("}")
+        return
+      }
+    }
+    if r == 3 {
+      v = pick_var(t_abag, false)
+      if v.size > 0 {
+        feat("array-of-class")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        line("  ${v}[${j}].add(${e_int(1)})")
+        line("}")
+        return
+      }
+    }
+    if r == 4 {
+      v = resizable_var(t_grid)
+      if v.size == 0 {
+        decl(t_grid)
+        return
+      }
+      feat("grid")
+      line("${v}.push(${arr_lit(t_int, 2)})")
+      return
+    }
+    if r == 5 && walk_depth == 0 && lambda_mark < 0 {
+      // A row's push changes the grid: never a parameter's grid (the
+      // caller may be walking one of its rows).
+      v = resizable_var(t_grid)
+      if v.size > 0 {
+        feat("grid")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        line("  ${v}[${j}].push(${e_int(1)})")
+        if rng.chance(50) {
+          line("  ${v}[${j}][0] = ${e_int(1)}")
+        }
+        line("}")
+        return
+      }
+    }
+    if r == 6 && mult <= 64 {
+      v = pick_var(t_grid, false)
+      if v.size > 0 {
+        feat("grid")
+        row = fresh("x")
+        acc = pick_var(t_int, true)
+        line("for ${row} in ${v} {")
+        open_scope()
+        rv = declare(row, t_ai)
+        rv.assignable = false
+        rv.resizable = false
+        self.ind += 1
+        if acc.size > 0 {
+          line("${acc} &+= ${row}.sum()")
+        } else {
+          line("puts(show_ints(${row}))")
+        }
+        self.ind -= 1
+        walked(v, 64, rng.range(0, 1))
+        close_scope()
+        line("}")
+        return
+      }
+    }
+    if r == 7 {
+      v = resizable_var(t_hsb)
+      if v.size == 0 {
+        decl(t_hsb)
+        return
+      }
+      feat("hash-of-class")
+      line("${v}[cap_s(${e_str(1)})] = ${e_bag(2)}")
+      return
+    }
+    v = pick_var(t_hsb, false)
+    if v.size > 0 && mult <= 64 {
+      feat("hash-of-class")
+      k = fresh("k")
+      b = fresh("x")
+      line("for ${k}, ${b} in ${v} {")
+      open_scope()
+      kv = declare(k, t_str)
+      kv.assignable = false
+      bv = declare(b, t_bag)
+      bv.assignable = false
+      self.ind += 1
+      line("${b}.add(${k}.size)")
+      self.ind -= 1
+      walked(v, 64, rng.range(0, 1))
+      close_scope()
+      line("}")
+      return
+    }
+    filler()
+  }
+
+  // Garbage by the megabyte: enough that the young generation of
+  // AVANT_YOUNG_MB=1 and the full collections of AVANT_NURSERY=0 run while
+  // the program's structures are live (a program's own allocation is tens
+  // of kilobytes); few objects each, so a stress run stays short.
+  fn churn_stmt {
+    if mult > 1 || !cur_prints || lambda_mark >= 0 {
+      filler()
+      return
+    }
+    churn_n(rng.range(300, 2500))
+  }
+
+  fn churn_n(n: Int) {
+    feat("churn")
+    line("puts(\"churn \${churn(${n}, ${e_int(1)})}\")")
+  }
+
+  fn buf_stmt {
+    feat("buf")
+    b = fresh("v")
+    line("${b} = Buf.new()")
+    n = rng.range(1, 4)
+    for i in 0..n {
+      if rng.chance(70) {
+        line("${b}.push_str(${e_str(2)})")
+      } else {
+        line("${b}.push_byte(${e_int(1)} & 127)")
+      }
+    }
+    line("puts(${b}.to_s())")
+  }
+
+  // `?` in a function whose result can carry nil.
+  fn propagate_stmt {
+    if ret_ty == t_opt && lambda_mark < 0 && !in_defer {
+      feat("propagate")
+      b = fresh("v")
+      line("${b} = ${e_opt(2)}?")
+      _ = declare(b, t_int)
+      return
+    }
+    decl(decl_type())
+  }
+
+  // ---- the program ----
+
+  pub fn program: String {
+    // The functions' signatures first, so any later function may call an
+    // earlier one.
+    self.risky = rng.chance(40)
+    if risky {
+      feat("risky")
+    }
+    nf = rng.range(2, 7)
+    for i in 0..nf {
+      f = FnSig.new("f${i}")
+      np = rng.range(1, 3)
+      pts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_as, t_hsi, t_opt, t_val, t_pt, t_bag, t_color, t_i32, t_u64, t_abag, t_grid]
+      for j in 0..np {
+        f.params.push(pts[rng.below(pts.size)])
+      }
+      rts = [t_int, t_int, t_int, t_str, t_str, t_bool, t_flt, t_ai, t_opt, t_val, t_pt, t_color, t_u64]
+      f.ret = rts[rng.below(rts.size)]
+      f.prints = rng.chance(25)
+      fns.push(f)
+    }
+    out.push_str(prelude())
+    for i in 0..nf {
+      function(i)
+    }
+    out.push_str("fn main {\n")
+    self.in_main = true
+    self.ret_ty = -1
+    self.cur_prints = true
+    self.ind = 1
+    self.stmts_left = rng.range(25, 70)
+    open_scope()
+    // A churn every few statements: every program collects in every
+    // collector mode, again and again, while what it built is live (a
+    // young collection between a container's birth and a store into it,
+    // another before the store is read).
+    every = rng.range(3, 7)
+    since = 0
+    while stmts_left > 0 {
+      stmt()
+      since += 1
+      if since >= every && stmts_left > 0 {
+        since = 0
+        churn_n(rng.range(400, 900))
+      }
+    }
+    print_stmt()
+    close_scope()
+    out.push_str("}\n")
+    out.to_s()
+  }
+
+  fn function(i: Int) {
+    f = fns[i]
+    self.cur_fn = i
+    self.in_main = false
+    self.ret_ty = f.ret
+    self.cur_prints = f.prints
+    self.mult = 1
+    self.loop_depth = 0
+    ps = Buf.new()
+    open_scope()
+    for j in 0..f.params.size {
+      if j > 0 {
+        ps.push_str(", ")
+      }
+      pn = fresh("a")
+      ps.push_str("${pn}: ${type_name(f.params[j])}")
+      pv = declare(pn, f.params[j])
+      pv.assignable = false
+      // A parameter's container is the caller's: it may be walked there.
+      pv.resizable = false
+    }
+    out.push_str("fn ${f.name}(${ps.to_s()}): ${type_name(f.ret)} {\n")
+    self.ind = 1
+    self.stmts_left = rng.range(1, 8)
+    if f.prints && rng.chance(60) {
+      feat("defer")
+      line("defer { puts(\"leave ${f.name}\") }")
+    }
+    while stmts_left > 0 {
+      if f.prints {
+        stmt()
+      } else {
+        quiet_stmt()
+      }
+    }
+    line(ret_expr(f.ret))
+    close_scope()
+    out.push_str("}\n\n")
+  }
+
+  // A statement of a function that prints nothing (a task may call it).
+  fn quiet_stmt {
+    self.stmts_left -= 1
+    r = rng.below(10)
+    if r < 4 {
+      decl(decl_type())
+    } else if r < 6 {
+      assign_stmt()
+    } else if r == 6 {
+      array_stmt()
+    } else if r == 7 {
+      leave_stmt_quiet()
+    } else if r == 8 {
+      propagate_stmt()
+    } else {
+      hash_stmt()
+    }
+  }
+
+  fn leave_stmt_quiet {
+    if ret_ty >= 0 {
+      feat("early-return")
+      line("if ${hd_bool(2)} {")
+      self.ind += 1
+      line("return ${ret_value()}")
+      self.ind -= 1
+      line("}")
+      return
+    }
+    decl(t_int)
+  }
+
+  fn prelude: String {
+    b = Buf.new()
+    b.push_str("import std.sync\n\n")
+    b.push_str("enum Color { c0, c1, c2, c3 }\n\n")
+    b.push_str("type Val = Int | String\n\n")
+    b.push_str("const kc0 = ${rng.range(0, 50)}\n")
+    b.push_str("const kc1 = ${rng.range(-50, 50)}\n\n")
+    b.push_str("struct Pt {\n  x: Int\n  y: Int\n  tag: String\n\n  fn shift(k: Int) {\n    self.x = x + k\n    self.y = y - k\n  }\n\n  fn norm: Int {\n    x.abs() + y.abs()\n  }\n}\n\n")
+    b.push_str("class Bag {\n  n: Int = 0\n  items: Array(Int) = []\n  name: String\n\n  fn initialize(self.name) {\n  }\n\n  fn add(v: Int) {\n    self.n += 1\n    items.push(v)\n    if items.size > 64 {\n      _ = items.delete_at(0)\n    }\n  }\n\n  fn total: Int {\n    items.sum()\n  }\n}\n\n")
+    b.push_str("class Node {\n  pub v: Int\n  pub next: Node?\n\n  fn initialize(self.v, self.next) {\n  }\n}\n\n")
+    b.push_str("class Tree {\n  pub v: Int\n  pub left: Tree?\n  pub right: Tree?\n\n  fn initialize(self.v) {\n  }\n}\n\n")
+    b.push_str("fn build_tree(d: Int, v: Int): Tree {\n  t = Tree.new(v)\n  if d > 0 {\n    t.left = build_tree(d - 1, (v &* 3) &+ 1)\n    t.right = build_tree(d - 1, (v &* 5) &- 2)\n  }\n  t\n}\n\n")
+    b.push_str("fn sum_tree(t: Tree?): Int {\n  if n = t {\n    return ((n.v &* 7) &+ sum_tree(n.left)) &* 3 &+ sum_tree(n.right)\n  }\n  0\n}\n\n")
+    b.push_str("struct GErr: Error {\n  message: String\n}\n\n")
+    b.push_str("fn check_g(n: Int): Int | GErr {\n  if n < 0 {\n    return GErr { message: \"negative \${n}\" }\n  }\n  n\n}\n\n")
+    b.push_str("fn gpick(a: T, b: T, first: Bool): T {\n  if first { a } else { b }\n}\n\n")
+    b.push_str("fn rec(n: Int, acc: Int): Int {\n  if n <= 0 {\n    return acc\n  }\n  rec(n - 1, (acc &* 31) &+ n)\n}\n\n")
+    b.push_str("fn val_int(v: Val): Int {\n  switch v {\n    case n: Int { n }\n    case s: String { s.size }\n  }\n}\n\n")
+    b.push_str("fn val_str(v: Val): String {\n  switch v {\n    case n: Int { \"#\${n}\" }\n    case s: String { s }\n  }\n}\n\n")
+    b.push_str("fn cap_s(s: String): String {\n  if s.size > 64 {\n    return s[..64]\n  }\n  s\n}\n\n")
+    b.push_str("fn cap_ai(xs: Array(Int)): Array(Int) {\n  xs[..xs.size.min(64)]\n}\n\n")
+    b.push_str("fn cap_as(xs: Array(String)): Array(String) {\n  xs[..xs.size.min(64)]\n}\n\n")
+    b.push_str("fn cap_ap(xs: Array(Pt)): Array(Pt) {\n  xs[..xs.size.min(64)]\n}\n\n")
+    b.push_str("fn show_ints(xs: Array(Int)): String {\n  parts: Array(String) = []\n  for x in xs {\n    parts.push(\"\${x}\")\n  }\n  \"[\${parts.join(\",\")}]\"\n}\n\n")
+    b.push_str("fn show_hash(h: Hash(String, Int)): String {\n  parts: Array(String) = []\n  for k, v in h {\n    parts.push(\"\${k}:\${v}\")\n  }\n  \"{\${parts.join(\",\")}}\"\n}\n\n")
+    b.push_str("fn cap_ab(xs: Array(Bag)): Array(Bag) {\n  xs[..xs.size.min(64)]\n}\n\n")
+    b.push_str("fn cap_g(xs: Array(Array(Int))): Array(Array(Int)) {\n  out: Array(Array(Int)) = []\n  for row in xs[..xs.size.min(16)] {\n    out.push(cap_ai(row))\n  }\n  out\n}\n\n")
+    b.push_str("fn show_bags(xs: Array(Bag)): String {\n  parts: Array(String) = []\n  for b in xs {\n    parts.push(show_bag(b))\n  }\n  \"<\${parts.join(\";\")}>\"\n}\n\n")
+    b.push_str("fn show_grid(g: Array(Array(Int))): String {\n  parts: Array(String) = []\n  for row in g {\n    parts.push(show_ints(row))\n  }\n  \"[\${parts.join(\",\")}]\"\n}\n\n")
+    b.push_str("fn show_hsb(h: Hash(String, Bag)): String {\n  parts: Array(String) = []\n  for k, b in h {\n    parts.push(\"\${k}=\${show_bag(b)}\")\n  }\n  \"{\${parts.join(\",\")}}\"\n}\n\n")
+    b.push_str("fn churn(n: Int, seed: Int): Int {\n  keep: Array(String) = []\n  acc = 0\n  for i in 0..n {\n    s = \"\${seed}-\${i}.\".repeat(200 + i % 300)\n    acc = (acc &* 31) &+ s.size\n    if i % 64 == 0 {\n      keep.push(s)\n    }\n  }\n  acc &+ keep.size\n}\n\n")
+    b.push_str("fn show_pt(p: Pt): String {\n  \"(\${p.x},\${p.y},\${p.tag})\"\n}\n\n")
+    b.push_str("fn show_bag(b: Bag): String {\n  \"\${b.name}:\${b.n}:\${show_ints(b.items)}\"\n}\n\n")
+    b.to_s()
+  }
+}
+
+// One program from its seed, with the features its text uses.
+pub fn generate(seed: Int): GenOut {
+  g = Gen.new(seed)
+  r = GenOut.new()
+  r.source = "// generated by tests/gen/gen.av from seed ${seed}\n\n${g.program()}"
+  keys = g.feats.keys()
+  keys.sort()
+  r.features = keys
+  if g.has_tasks {
+    r.features.push("tasks")
+  }
+  r
+}
