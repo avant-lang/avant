@@ -1,0 +1,77 @@
+// What a thread keeps in C memory is freed when the thread ends: waves
+// of C threads that Avant never started (tests/fixtures/ffi/ffi.c,
+// exit_start/exit_join) each call back into a walk the compiler marks
+// (its body calls a function value, which may reach the walked array)
+// and delete a key whose value is wider than 16 bytes from a Hash (the
+// copy of the value goes through a buffer of the thread's), and exit. The
+// C library's count of allocated bytes (ffi_malloc_in_use) is read after
+// a first wave of each kind and after 50 more: once every thread that had marked a
+// walk kept the mark's stack (640 bytes) after it ended, as an HTTP
+// server's loop threads did, and every thread that had deleted such a
+// value kept its buffer. Prints "walks: 3200", "bad: 0" and "thread
+// memory freed: true".
+lib fc {
+  fun exit_start(f: fn(Int32): Int32, n: Int32, rounds: Int32, explicit: Bool)
+  fun exit_join: Int32
+  fun ffi_malloc_in_use: Int
+}
+
+fn twice(x: Int): Int {
+  x * 2
+}
+
+// A walk over xs whose body calls a function value: marked.
+fn walk_with(xs: Array(Int), f: fn(Int): Int): Int {
+  t = 0
+  for x in xs {
+    t += f(x)
+  }
+  t
+}
+
+// 24 bytes.
+struct Trio {
+  a: Int
+  b: Int
+  c: Int
+}
+
+fn cb(i: Int32): Int32 {
+  xs = [1, 2, 3, 4]
+  if walk_with(xs, twice) != 20 {
+    return 1
+  }
+  h = Hash(Int, Trio).new()
+  h[7] = Trio { a: 1, b: 2, c: i.to_i() }
+  if t = h.delete(7) {
+    if t.c != i.to_i() {
+      return 1
+    }
+  } else {
+    return 1
+  }
+  0
+}
+
+fn main {
+  bad = 0
+  // A first wave of each kind (threads that register themselves and
+  // threads that do not): what the runtime keeps once a process is made
+  // before the count is read.
+  fc.exit_start(cb, 8, 4, false)
+  bad += fc.exit_join().to_i()
+  fc.exit_start(cb, 8, 4, true)
+  bad += fc.exit_join().to_i()
+  before = fc.ffi_malloc_in_use()
+  for w in 0..50 {
+    fc.exit_start(cb, 8, 8, w % 2 == 1)
+    bad += fc.exit_join().to_i()
+  }
+  grew = fc.ffi_malloc_in_use() - before
+  puts("walks: ${50 * 8 * 8}")
+  puts("bad: ${bad}")
+  // The bar: 400 threads that each kept 48 bytes would pass it; about
+  // 12 KB the runtime keeps once (the same after 50 waves as after 100)
+  // stays under it.
+  puts("thread memory freed: ${grew < 20000}")
+}
