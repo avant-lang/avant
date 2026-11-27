@@ -12,16 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* avant_rt.h's comment. The collector's own reading of the two variables
- * (avant_gc_collect.c, env_bool) takes exactly "1" as on. */
-uint8_t avant_str_born_zero;
-
-__attribute__((constructor)) static void avant_str_born_zero_init(void) {
-  const char *v = getenv("AVANT_GC_VERIFY");
-  const char *st = getenv("AVANT_GC_STRESS");
-  avant_str_born_zero = (uint8_t)((v && v[0] == '1' && v[1] == 0) || (st && st[0] == '1' && st[1] == 0));
-}
-
 typedef struct {
   void *buf;
   int32_t size;

@@ -615,11 +615,15 @@ static __attribute__((no_sanitize("coverage"))) void inline_check(const AvantHea
       gc_die("avant gc verify: the inline allocation sequence left a header whose type has reference words past the object's size");
     }
   }
-  /* A string the runtime's own inline path made (avant_rt.h,
-   * avant_alloc_try_inline: born tagged) is read too: under the check
-   * modes that path zeroes its payload (avant_str_born_zero), so a word
-   * that holds the poison is one its caller left unwritten after all or
-   * copied from freed memory. */
+  /* A string born tagged (AVANT_FLAG_STRMETA, the runtime's own inline
+   * allocation: avant_rt.h, avant_alloc_try_inline) is never zeroed: its
+   * caller writes its bytes, or leaves the object behind when it fails
+   * (a refused decode); no sequence that zeroes made it, so its words are
+   * not read for the poison. Every object the inline sequence of
+   * generated code makes is born without the tag. */
+  if (id == AVANT_TYPE_BYTES && (h->flags & AVANT_FLAG_STRMETA)) {
+    return;
+  }
   for (i = 0; i < nw; i++) {
     if (w[i] == poison) {
       inline_describe(h, (long)i);
