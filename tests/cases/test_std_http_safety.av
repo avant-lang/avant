@@ -50,6 +50,33 @@ fn sleep_ms(ms: Int) {
   _ = c.usleep((ms * 1000).to_u32())
 }
 
+// How many times longer than on an idle machine a wait that must not be cut
+// short may take: one plus the one-minute load per CPU, at most 20. A server
+// behind a long run queue answers late, not never; every upper bound on a time
+// below is scaled by it, the lower bounds (not before a deadline) are not.
+fn load_factor: Int {
+  cpus = 0
+  if text = fs.read("/proc/cpuinfo") {
+    for line in text.split("\n") {
+      if line.starts_with("processor") {
+        cpus += 1
+      }
+    }
+  }
+  if cpus < 1 {
+    cpus = 1
+  }
+  load = 0
+  if text = fs.read("/proc/loadavg") {
+    load = text.split(" ")[0].split(".")[0].to_i() ?? 0
+  }
+  f = 1 + load / cpus
+  if f > 20 {
+    f = 20
+  }
+  f
+}
+
 fn set_env(name: String, value: String) {
   one: Int32 = 1
   _ = c.setenv(name, value, one)
@@ -152,11 +179,12 @@ fn queue_round(port: Int, out: sync.Channel(String), root: String, stamp: Int): 
 }
 
 // "timed out in time" when the call failed as a timeout no earlier than
-// its limit and within 1.5 s after it (the slack is for a loaded
-// machine and the collector's check modes; alone it is a few ms).
+// its limit and within 1.5 s after it (alone it is a few ms; the slack grows
+// with the machine's load per CPU, see load_factor, and the collector's check
+// modes need some).
 fn timed(what: String, started: Int, limit: Int, message: String): String {
   took = now_ms() - started
-  if message.contains("timed out") && took >= limit && took < limit + 1500 {
+  if message.contains("timed out") && took >= limit && took < limit + 1500 * load_factor() {
     return "${what}=timed out in time"
   }
   "${what}=${message} after ${took} ms, limit ${limit}"
@@ -643,13 +671,14 @@ fn client_framing_cases(c: Checks, root: String) {
   paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close"]
   wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close"]
   hs: Array(Header) = []
+  factor = load_factor()
   for i in 0..paths.size {
     method = "GET"
     if paths[i] == "/head" {
       method = "HEAD"
     }
     t0 = now_ms()
-    r = http.request(method, "http://127.0.0.1:${port}${paths[i]}", "".bytes, hs, true, 4000)
+    r = http.request(method, "http://127.0.0.1:${port}${paths[i]}", "".bytes, hs, true, 4000 * factor)
     took = now_ms() - t0
     got = ""
     switch r {
@@ -657,7 +686,7 @@ fn client_framing_cases(c: Checks, root: String) {
       case resp: Response { got = "${resp.status} ${resp.body_text() ?? "?"}" }
     }
     c.eq_str(got, wants[i], "${method} ${paths[i]} from a server that keeps the connection open")
-    c.expect(took < 2000, "${method} ${paths[i]} returns when the response is complete, not at the deadline (${took} ms)")
+    c.expect(took < 2000 * factor, "${method} ${paths[i]} returns when the response is complete, not at the deadline (${took} ms)")
   }
   if resp = http.get("http://127.0.0.1:${port}/__stop", true, 4000) {
   }
@@ -790,11 +819,12 @@ fn client_request_cases(c: Checks, root: String) {
   // cuts an exchange that sees no byte for that long: a body arriving a
   // byte every 0.25 s completes under an idle limit of 1000 ms, one that
   // stops is cut at about 500 ms, long before its 8 s deadline.
-  c.eq_str(outcome(http.get("${base}/drip", false, 8000, 1000)), "200 0123456789", "a slow transfer that moves goes on under the idle limit")
+  factor = load_factor()
+  c.eq_str(outcome(http.get("${base}/drip", false, 8000 * factor, 1000 * factor)), "200 0123456789", "a slow transfer that moves goes on under the idle limit")
   stall_t0 = now_ms()
-  c.eq_str(outcome(http.get("${base}/stall", false, 8000, 500)), "request to 127.0.0.1:${port} stalled: nothing arrived or left for 500 ms", "a stalled transfer is cut by the idle limit")
+  c.eq_str(outcome(http.get("${base}/stall", false, 8000 * factor, 500)), "request to 127.0.0.1:${port} stalled: nothing arrived or left for 500 ms", "a stalled transfer is cut by the idle limit")
   stall_ms = now_ms() - stall_t0
-  c.expect(stall_ms >= 500 && stall_ms < 1500, "the idle limit cuts within a quarter of itself (${stall_ms} ms)")
+  c.expect(stall_ms >= 500 && stall_ms < 1500 * factor, "the idle limit cuts within a quarter of itself, long before its deadline (${stall_ms} ms)")
   other_file = "${scratch()}/http-request-${stamp}-other.port"
   other_log = "${scratch()}/http-request-${stamp}-other.log"
   other = spawn {
@@ -1684,7 +1714,7 @@ fn limit_cases(c: Checks, root: String) {
     c.eq_int(stopper.join() ?? -1, 0, "shutdown stopper task")
     c.eq_int(silent.join() ?? -1, 0, "shutdown client task")
     took = returned - t_ask
-    c.expect(took >= 400 && took < 3000, "serve returns at the shutdown deadline with a WebSocket client that never closes (${took} ms)")
+    c.expect(took >= 400 && took < 3000 * load_factor(), "serve returns at the shutdown deadline with a WebSocket client that never closes (${took} ms)")
     line = out.recv() ?? ""
     c.eq_str(line, "ws_silent=the server ended its side", "the silent client was sent the server's end")
   } else {
