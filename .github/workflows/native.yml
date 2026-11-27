@@ -122,8 +122,8 @@ jobs:
       # The runtime's coverage: its objects built again with clang's
       # source coverage into runtime/build/san/coverage, which every
       # program the suite builds links (AVANT_RUNTIME_SANITIZE on the
-      # suite's step), each process adding its counts to
-      # coverage/prof/. runtime/build/ itself is unchanged.
+      # suite's step), each process writing its counts into a file of its
+      # own in coverage/prof/. runtime/build/ itself is unchanged.
       - name: Build the runtime with source coverage
         run: sh runtime/build.sh --sanitize=coverage
 
@@ -169,7 +169,7 @@ jobs:
           AVANT_COVERAGE_LCOV: "0"
           AVANT_COVERAGE_REPORT: "0"
           AVANT_RUNTIME_SANITIZE: coverage
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/coverage/prof/%4m.profraw
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/coverage/prof/%p.profraw
         run: |
           set -euo pipefail
           ./bin/avant-b test --coverage --junit junit.xml
@@ -194,8 +194,14 @@ jobs:
         run: |
           set -eu
           llvm=/opt/llvm-22.1.8/bin
-          ls coverage/prof/*.profraw > /dev/null 2>&1 || { echo "no runtime counts: the suite did not run"; exit 1; }
-          "$llvm/llvm-profdata" merge -sparse -o coverage/runtime.profdata coverage/prof/*.profraw
+          # One count file per process: a file several processes share
+          # (LLVM's %Nm pool) is lost whole when one of them is stopped
+          # while it writes (a test's ulimit -f, a killed child); such a
+          # process's own file is read past.
+          find coverage/prof -name '*.profraw' > coverage/prof.list
+          [ -s coverage/prof.list ] || { echo "no runtime counts: the suite did not run"; exit 1; }
+          echo "count files: $(wc -l < coverage/prof.list)"
+          "$llvm/llvm-profdata" merge -sparse --failure-mode=all -f coverage/prof.list -o coverage/runtime.profdata
           set --
           for o in runtime/build/san/coverage/*.o; do set -- "$@" -object "$o"; done
           shift
