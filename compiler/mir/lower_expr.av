@@ -292,6 +292,8 @@ pub fn mir_cmp_op(op: Int): Int {
 
 pub fn (lw: MirLower) lower_binary(e: Expr): MOperand {
   b = lw.lw_b
+  index_sum = lw.lw_index_sum
+  lw.lw_index_sum = false
   zero = b.c_i32(0)
   if e.resolved.size > 0 {
     return lw.lower_op_method(e)
@@ -331,7 +333,7 @@ pub fn (lw: MirLower) lower_binary(e: Expr): MOperand {
     if e.op == tk_less_less || e.op == tk_greater_greater {
       return lw.shift(e.op, lt, rt, a, c, e.loc)
     }
-    return lw.arith(e.op, lt, a, c, e.proven, e.loc)
+    return lw.arith_v(e.op, lt, a, c, e.proven, e.proven && !index_sum, e.loc)
   }
   lw.refuse(e.loc, "this binary operator")
   zero
@@ -436,9 +438,28 @@ pub fn (lw: MirLower) int_const(ty: Int, v: Int): MOperand {
 // proven. % of (MIN, -1) is 0 for every signed type: rem.chk gives it; /
 // of (MIN, -1) keeps its overflow trap.
 pub fn (lw: MirLower) arith(op: Int, ty: Int, a: MOperand, c: MOperand, proven: Bool, loc: Location): MOperand {
+  lw.arith_v(op, ty, a, c, proven, proven, loc)
+}
+
+// arith, where verdict says whether a proven operation is a proof of the
+// checker's facts that the checked mode tests (a verdict check).
+pub fn (lw: MirLower) arith_v(op: Int, ty: Int, a: MOperand, c: MOperand, proven: Bool, verdict: Bool, loc: Location): MOperand {
   b = lw.lw_b
   f = ty == mt_f64
   plain = f || proven
+  if !f && verdict && lw.lw_m.verdicts && (op == tk_plus || op == tk_minus || op == tk_star || op == tk_slash || op == tk_percent) {
+    vop = mop_add
+    if op == tk_minus {
+      vop = mop_sub
+    } else if op == tk_star {
+      vop = mop_mul
+    } else if op == tk_slash {
+      vop = mop_div
+    } else if op == tk_percent {
+      vop = mop_rem
+    }
+    return lw.tmp(ty, b.rv_chk_verdict(vop, a, c, mir_by_facts()))
+  }
   if op == tk_plus || op == tk_minus || op == tk_star {
     mop = mop_add
     if op == tk_minus {

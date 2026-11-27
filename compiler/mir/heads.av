@@ -659,6 +659,17 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
                 outs.push(hd_assign(st.loc, held[q], hd_use(hd_word(arrs[q], words[q]))))
                 pend[q] = false
               }
+              if m.verdicts {
+                // The checked mode: the word is read here too, into a
+                // local of its own, and compared with the held one.
+                t = mir_verdict_local(f, f.locals[d].ty)
+                hd_grow(made, f)
+                made[t] = true
+                outs.push(hd_assign(st.loc, t, hd_use(hd_word(arrs[q], words[q]))))
+                vs = mir_verdict_same(m, f, st.loc, t, held[q], "an array's size or buffer word proven unchanged since it was read changed", mir_by_heads())
+                hd_grow(made, f)
+                outs.concat(vs)
+              }
               st = hd_assign(st.loc, d, hd_use(hd_copy_local(held[q])))
             }
           }

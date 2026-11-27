@@ -445,7 +445,7 @@ fn rn_chain(f: MFunc, b: Int, preds: Array(Array(Int))): Array(Int) {
 // statements before the run, a copy of the run (its blocks, their trap
 // branches kept) without the run's checks, the run as it was, and a new
 // block holding what followed the run's last check. Returns that block.
-fn rn_split(f: MFunc, chain: Array(Int), cb: Array(Int), cj: Array(Int), run: RnRun): MBlock {
+fn rn_split(m: MModule, f: MFunc, chain: Array(Int), cb: Array(Int), cj: Array(Int), run: RnRun): MBlock {
   p = run.at[0]
   q = run.at[run.at.size - 1]
   bp = cb[p]
@@ -490,6 +490,9 @@ fn rn_split(f: MFunc, chain: Array(Int), cb: Array(Int), cj: Array(Int), run: Rn
     while k <= to {
       if !skip[i][k] {
         fb.stmts.push(rn_stmt_copy(src.stmts[k]))
+      } else if m.verdicts {
+        // The checked mode: the run's check stays as its verdict check.
+        fb.stmts.push(mir_verdict_of(m, src.stmts[k], mir_by_runs()))
       }
       k += 1
     }
@@ -609,7 +612,7 @@ fn rn_str_key(st: MStmt): Int {
   -1
 }
 
-fn rn_str_reuse(f: MFunc, preds: Array(Array(Int))) {
+fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int))) {
   defs: Array(Int) = []
   for i in 0..f.locals.size {
     defs.push(0)
@@ -632,10 +635,14 @@ fn rn_str_reuse(f: MFunc, preds: Array(Array(Int))) {
       for c in chain {
         seen[c] = true
         blk = f.blocks[c]
+        // The checked mode's verdict checks, each to go before the
+        // statement at its position.
+        ins_j: Array(Int) = []
+        ins_s: Array(Array(MStmt)) = []
         for j in 0..blk.stmts.size {
           st = blk.stmts[j]
           k = rn_str_key(st)
-          if k >= 0 && defs[st.dest] == 1 {
+          if k >= 0 && defs[st.dest] == 1 && !mir_is_verdict_local(f, st.dest) {
             hit = -1
             for x in 0..keys.size {
               if keys[x] == k && names[x] == st.callee && f.locals[vals[x]].ty == f.locals[st.dest].ty {
@@ -646,6 +653,20 @@ fn rn_str_reuse(f: MFunc, preds: Array(Array(Int))) {
               r = MRvalue.new(mrk_use)
               r.a = rn_copy_local(hit)
               blk.stmts[j] = rn_assign(st.loc, st.dest, r)
+              if m.verdicts {
+                // The checked mode: the read stays, into a local of its
+                // own, compared with the first, before the copy.
+                t = mir_verdict_local(f, f.locals[st.dest].ty)
+                vc = MStmt.new(msk_call, st.loc)
+                vc.dest = t
+                vc.callee = st.callee
+                vc.args.concat(st.args)
+                vc.collects = false
+                vs: Array(MStmt) = [vc]
+                vs.concat(mir_verdict_same(m, f, st.loc, t, hit, "a string's size, view test or bytes' address proven unchanged since it was read changed", mir_by_strings()))
+                ins_j.push(j)
+                ins_s.push(vs)
+              }
             } else {
               names.push(st.callee)
               keys.push(k)
@@ -672,6 +693,18 @@ fn rn_str_reuse(f: MFunc, preds: Array(Array(Int))) {
             keys = nk
             vals = nv
           }
+        }
+        if ins_j.size > 0 {
+          ns: Array(MStmt) = []
+          x = 0
+          for j in 0..blk.stmts.size {
+            if x < ins_j.size && ins_j[x] == j {
+              ns.concat(ins_s[x])
+              x += 1
+            }
+            ns.push(blk.stmts[j])
+          }
+          blk.stmts = ns
         }
       }
     }
@@ -728,13 +761,13 @@ pub fn mir_runs_pass(m: MModule) {
           }
         }
         if run = rn_find(m, f, flat, keep) {
-          rest = rn_split(f, chain, cb, cj, run)
+          rest = rn_split(m, f, chain, cb, cj, run)
           work.push(rest.id)
           budget -= 1
           preds = mir_preds(f)
         }
       }
-      rn_str_reuse(f, preds)
+      rn_str_reuse(m, f, preds)
     }
   }
 }

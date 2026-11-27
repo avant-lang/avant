@@ -409,6 +409,13 @@ pub class MModule {
   // frozen for good, so the element stores test the freeze as in a
   // program that spawns (lower_arr.av frozen_check).
   pub const_arrays: Bool = false
+  // The checked mode of the analyses that leave out a check on a proof
+  // (AVANT_CHECK_VERDICTS=1, an internal variable for testing the
+  // compiler, never for shipping): each check an analysis proved
+  // unneeded is kept as a verdict check (mir_verdict_check below), whose
+  // failure is a defect of the compiler. False, the default, leaves the
+  // checks out.
+  pub verdicts: Bool = false
   // The x86-64 level the module is compiled for (llvm/glue.av
   // llvm_cpu_parse's number; 0 when none was named): the loop tiles'
   // shape (tile.av).
@@ -552,4 +559,149 @@ fn mir_calls(m: MModule, f: MFunc, only_traps: Bool): Bool {
     }
   }
   false
+}
+
+// ---- verdict checks (MModule.verdicts)
+//
+// A verdict check is a check an analysis proved can never fail, kept in
+// the checked mode so that the run tests the proof: `check.bounds i, n,
+// "text"` (a third operand, the trap's text) traps when i >= n as
+// unsigned numbers; an overflow-checked operation whose rvalue carries
+// the text as its one extra operand (mir_rv_verdict) traps when it
+// overflows or divides by zero. Either trap says "a proven check
+// failed", names the analysis and the program's line, and stops the
+// program as any trap does. The passes that remove checks take only the
+// two-operand form, so a verdict check stays where it was put.
+
+// The analyses a verdict check's trap names.
+pub fn mir_by_facts: String {
+  "the checker's facts (compiler/checker/facts.av)"
+}
+
+pub fn mir_by_rows: String {
+  "rows out of loops (compiler/mir/rows.av)"
+}
+
+pub fn mir_by_heads: String {
+  "header words out of loops (compiler/mir/heads.av)"
+}
+
+pub fn mir_by_strings: String {
+  "string sizes and addresses read once (compiler/mir/loops.av, runs.av)"
+}
+
+pub fn mir_by_versioning: String {
+  "loop versioning (compiler/mir/loops.av)"
+}
+
+pub fn mir_by_runs: String {
+  "the runs of bounds checks (compiler/mir/runs.av)"
+}
+
+pub fn mir_by_tile: String {
+  "the loop tile (compiler/mir/tile.av)"
+}
+
+// The trap's text of a verdict check: what failed and which analysis
+// proved it could not.
+pub fn mir_verdict_text(m: MModule, what: String, by: String): MOperand {
+  text = "a proven check failed: ${what}, which ${by} proved impossible (a defect of the compiler, not of the program)"
+  id = 0
+  if got = m.str_index.get(text) {
+    id = got
+  } else {
+    id = m.strs.size
+    m.strs.push(text)
+    m.str_index[text] = id
+  }
+  o = MOperand.new(mok_str, mt_str)
+  o.sid = id
+  o
+}
+
+// The verdict check of `check.bounds i, n` an analysis left out.
+pub fn mir_verdict_check(m: MModule, loc: MLoc, i: MOperand, n: MOperand, by: String): MStmt {
+  st = MStmt.new(msk_check_bounds, loc)
+  st.args.push(i)
+  st.args.push(n)
+  st.args.push(mir_verdict_text(m, "an index proven in range is out of bounds", by))
+  st
+}
+
+// The verdict form of a bounds check st (a copy; st itself is unchanged).
+pub fn mir_verdict_of(m: MModule, st: MStmt, by: String): MStmt {
+  mir_verdict_check(m, st.loc, st.args[0], st.args[1], by)
+}
+
+pub fn mir_is_verdict(st: MStmt): Bool {
+  st.kind == msk_check_bounds && st.args.size == 3
+}
+
+// Whether r is an overflow-checked operation kept as a verdict check:
+// the base build's plain operation.
+pub fn mir_rv_verdict(r: MRvalue): Bool {
+  r.kind == mrk_checked && r.ops.size == 1 && r.ops[0].kind == mok_str
+}
+
+// A new local of a verdict check's own (named so no pass takes its
+// value for one of the program's: rows.av and heads.av leave it alone).
+pub fn mir_verdict_local(f: MFunc, ty: Int): Int {
+  f.locals.push(MLocal.new(ty, "verdict.check"))
+  f.locals.size - 1
+}
+
+pub fn mir_is_verdict_local(f: MFunc, l: Int): Bool {
+  l >= 0 && l < f.locals.size && f.locals[l].name == "verdict.check"
+}
+
+// The verdicts that the value in local v equals the one in local w: v
+// read again where the pass would have read it, `ne` with w, then
+// mir_verdict_false (the statements, for the caller to place after the
+// read of v).
+pub fn mir_verdict_same(m: MModule, f: MFunc, loc: MLoc, v: Int, w: Int, what: String, by: String): Array(MStmt) {
+  c = mir_verdict_local(f, mt_bool)
+  cmp = MStmt.new(msk_assign, loc)
+  cmp.place = MPlace.new(c)
+  rv = MRvalue.new(mrk_cmp)
+  rv.op = mop_ne
+  a = MOperand.new(mok_copy, f.locals[v].ty)
+  a.place = MPlace.new(v)
+  b = MOperand.new(mok_copy, f.locals[w].ty)
+  b.place = MPlace.new(w)
+  rv.a = a
+  rv.b = b
+  cmp.rv = rv
+  out: Array(MStmt) = [cmp]
+  out.concat(mir_verdict_false(m, f, loc, c, what, by))
+  out
+}
+
+// The verdict that a Bool local c is false: `cast c to i64` into a new
+// local, then `check.bounds that, 1, "text"` (the two statements, for
+// the caller to place).
+pub fn mir_verdict_false(m: MModule, f: MFunc, loc: MLoc, c: Int, what: String, by: String): Array(MStmt) {
+  mir_verdict_false_text(f, loc, c, mir_verdict_text(m, what, by))
+}
+
+// mir_verdict_false with its trap's text made (mir_verdict_text).
+pub fn mir_verdict_false_text(f: MFunc, loc: MLoc, c: Int, text: MOperand): Array(MStmt) {
+  f.locals.push(MLocal.new(mt_i64, ""))
+  w = f.locals.size - 1
+  cast = MStmt.new(msk_assign, loc)
+  cast.place = MPlace.new(w)
+  rv = MRvalue.new(mrk_cast)
+  src = MOperand.new(mok_copy, mt_bool)
+  src.place = MPlace.new(c)
+  rv.a = src
+  rv.ty = mt_i64
+  cast.rv = rv
+  chk = MStmt.new(msk_check_bounds, loc)
+  wo = MOperand.new(mok_copy, mt_i64)
+  wo.place = MPlace.new(w)
+  chk.args.push(wo)
+  one = MOperand.new(mok_int, mt_i64)
+  one.ival = 1
+  chk.args.push(one)
+  chk.args.push(text)
+  [cast, chk]
 }

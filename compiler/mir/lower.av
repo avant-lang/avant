@@ -17,6 +17,7 @@
 // method, so a local of the same name would silently write the field.
 
 import location
+import std.process
 import diagnostic
 import source
 import type
@@ -149,9 +150,11 @@ pub fn mir_is_walk_entry(h: Int): Bool {
 
 // The walks that take a mark: a `for` over an Array, and the builtins
 // with a block that walk one, unless the checker proved the body cannot
-// reach the Array through another name.
-pub fn mir_stmt_walk_marked(st: Stmt): Bool {
-  if st.kind != st_while || st.for_kind != 2 || st.walk_proven || st.pre.size == 0 {
+// reach the Array through another name. In the checked mode (checked:
+// MModule.verdicts) a proven walk takes one too: a reorder its body
+// makes through another name then traps, naming the proof.
+pub fn mir_stmt_walk_marked(st: Stmt, checked: Bool): Bool {
+  if st.kind != st_while || st.for_kind != 2 || (st.walk_proven && !checked) || st.pre.size == 0 {
     return false
   }
   if v = st.pre[0].value, t = v.ty {
@@ -164,8 +167,8 @@ pub fn mir_block_walk(c: String): Bool {
   c == "each" || c == "any" || c == "all" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if"
 }
 
-pub fn mir_call_walk_marked(e: Expr): Bool {
-  if e.kind != ex_call || e.walk_proven || !mir_block_walk(e.callee) {
+pub fn mir_call_walk_marked(e: Expr, checked: Bool): Bool {
+  if e.kind != ex_call || (e.walk_proven && !checked) || !mir_block_walk(e.callee) {
     return false
   }
   if bl = e.block {
@@ -288,6 +291,17 @@ pub class MirLower {
   // method_symbol): counted once, when the first symbol is made.
   pub lw_fn_names: Hash(String, Int)? = nil
   pub lw_method_names: Hash(String, Int)? = nil
+  // The checked mode (MModule.verdicts): the next binary operation
+  // lower_binary meets is an index `i + k` or `i - k` of an Array, a Buf
+  // or a string, whose wrap the bounds check after it catches (the
+  // checker leaves such a sum unchecked for that reason, not on a proof
+  // that it cannot overflow), so it keeps no verdict check.
+  pub lw_index_sum: Bool = false
+  // The checked mode: the element method calls that hold their Array only
+  // because the checked mode holds every one (the checker's types said
+  // the call cannot reach it), by site and name (lower_fn.av
+  // prewalk_hold).
+  pub lw_hold_verdicts: Hash(String, Bool) = Hash(String, Bool).new()
   pub lw_cl: MirClosures
   pub lw_ffi: MirFfi
   pub lw_task: MirTasks
@@ -909,6 +923,9 @@ pub fn mir_lower_program(program: Program, symbols: SymbolTable, root_path: Stri
     i -= 1
   }
   lw = MirLower.new(program, symbols, dir, avant_root)
+  if v = process.env("AVANT_CHECK_VERDICTS"), v == "1" {
+    lw.lw_m.verdicts = true
+  }
   if cov_map.size > 0 {
     lw.lw_cov.on = true
     lw.lw_cov.map_path = cov_map

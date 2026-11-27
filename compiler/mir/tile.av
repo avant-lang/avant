@@ -457,6 +457,11 @@ fn tl_latch(f: MFunc, q: Int, hdr: Int, out: TlLatch, preds: Array(Array(Int))):
     for j in 0..n - 2 {
       out.stmts.push(blk.stmts[j])
     }
+    if vm = out.vm {
+      out.stmts.push(w_st)
+      out.stmts.push(f_st)
+      out.stmts.concat(mir_verdict_false(vm, f, t.loc, fl, "an array proven not frozen is frozen", mir_by_tile()))
+    }
     cur = t.targets[1]
   }
   false
@@ -468,6 +473,10 @@ class TlLatch {
   frozen: Array(Int) = []
   // The freeze tests' own locals (read nowhere else).
   locals: Array(Int) = []
+  // The checked mode: the module, for the trap's text of a freeze test
+  // kept as a verdict check (the tile tests the array once, where it
+  // starts), else nil.
+  vm: MModule? = nil
 
   fn initialize {
   }
@@ -487,7 +496,7 @@ fn tl_drop_tail(xs: Array(MStmt), k: Int): Array(MStmt) {
   out
 }
 
-fn tl_nest(f: MFunc, rec: TlRec, recs: Array(TlRec)): TlNest? {
+fn tl_nest(f: MFunc, rec: TlRec, recs: Array(TlRec), vm: MModule?): TlNest? {
   hd0 = tl_header(f, rec.fast) ?? return nil
   nest = TlNest.new(hd0)
   nest.h0 = rec.fast
@@ -500,6 +509,7 @@ fn tl_nest(f: MFunc, rec: TlRec, recs: Array(TlRec)): TlNest? {
   hd1 = tl_header(f, r1.fast) ?? return nil
   preds = mir_preds(f)
   l0 = TlLatch.new()
+  l0.vm = vm
   if !tl_latch(f, hd1.exit, rec.fast, l0, preds) {
     return nil
   }
@@ -538,6 +548,7 @@ fn tl_nest(f: MFunc, rec: TlRec, recs: Array(TlRec)): TlNest? {
     return nil
   }
   l1 = TlLatch.new()
+  l1.vm = vm
   if !tl_latch(f, hd2.exit, r1.fast, l1, preds) {
     return nil
   }
@@ -642,7 +653,8 @@ fn tl_stmt_ok(f: MFunc, st: MStmt, pure: Hash(String, Int)): Bool {
   if st.kind == msk_check_bounds {
     // Only in the pre statements (tl_try): the tile tests it where it
     // starts or in its scan.
-    return st.args.size == 2 && tl_plain_operand(st.args[0]) && tl_plain_operand(st.args[1]) && st.args[0].kind != mok_global && st.args[1].kind != mok_global
+    // A verdict check (the checked mode) is copied with every instance.
+    return (st.args.size == 2 || mir_is_verdict(st)) && tl_plain_operand(st.args[0]) && tl_plain_operand(st.args[1]) && st.args[0].kind != mok_global && st.args[1].kind != mok_global
   }
   if st.kind != msk_assign {
     return false
@@ -653,6 +665,12 @@ fn tl_stmt_ok(f: MFunc, st: MStmt, pure: Hash(String, Int)): Bool {
   }
   r = st.rv ?? return false
   k = r.kind
+  verdict = mir_rv_verdict(r)
+  if verdict {
+    // The checked mode's verdict check of an operation the base build
+    // leaves plain: taken as that plain operation.
+    k = mrk_binary
+  }
   if k != mrk_use && k != mrk_binary && k != mrk_cmp && k != mrk_cast && k != mrk_unary && k != mrk_checked && k != mrk_zero {
     return false
   }
@@ -664,7 +682,7 @@ fn tl_stmt_ok(f: MFunc, st: MStmt, pure: Hash(String, Int)): Bool {
       return false
     }
   }
-  if r.ops.size > 0 {
+  if r.ops.size > 0 && !verdict {
     return false
   }
   if rp = r.place {
@@ -748,10 +766,14 @@ fn tl_pure_kind(g: MFunc): Int {
       }
       r = st.rv ?? return 0
       k = r.kind
+      verdict = mir_rv_verdict(r)
+      if verdict {
+        k = mrk_binary
+      }
       if k != mrk_use && k != mrk_binary && k != mrk_cmp && k != mrk_cast && k != mrk_unary && k != mrk_checked {
         return 0
       }
-      if r.ops.size > 0 {
+      if r.ops.size > 0 && !verdict {
         return 0
       }
       if rp = r.place {
@@ -890,6 +912,10 @@ class TlNames {
   ix: Array(Int) = []
   jname: Int = -1
   jy: Array(Int) = []
+  // The checked mode (MModule.verdicts): the module, for the trap texts
+  // of the verdict checks the tile keeps where it leaves a check out (a
+  // pre statement's bounds check, a checked operation), else nil.
+  vm: MModule? = nil
 
   fn initialize {
   }
@@ -969,17 +995,40 @@ fn tl_c_stmt(f: MFunc, nm: TlNames, st: MStmt, x: Int, y: Int): MStmt {
     c.sig = st.sig
     return c
   }
+  if st.kind == msk_check_bounds {
+    // A verdict check, or (the checked mode) a check the tile tested
+    // where it starts, kept as its verdict check.
+    c.args.push(tl_c_operand(f, nm, st.args[0], x, y))
+    c.args.push(tl_c_operand(f, nm, st.args[1], x, y))
+    if st.args.size == 3 {
+      c.args.push(st.args[2])
+    } else if vm = nm.vm {
+      c.args.push(mir_verdict_text(vm, "an index proven in range is out of bounds", mir_by_tile()))
+    }
+    return c
+  }
   if r = st.rv {
-    // A checked operation of the tile cannot overflow (tl_try): plain.
+    // A checked operation of the tile cannot overflow (tl_try): plain,
+    // or in the checked mode its verdict check.
     kind = r.kind
+    vops: MOperand? = nil
     if kind == mrk_checked {
-      kind = mrk_binary
+      if mir_rv_verdict(r) {
+        vops = r.ops[0]
+      } else if vm = nm.vm {
+        vops = mir_verdict_text(vm, "an operation proven not to overflow or divide by zero did", mir_by_tile())
+      } else {
+        kind = mrk_binary
+      }
     }
     cr = MRvalue.new(kind)
     cr.op = r.op
     cr.ty = r.ty
     cr.a = tl_c_opt(f, nm, r.a, x, y)
     cr.b = tl_c_opt(f, nm, r.b, x, y)
+    if vx = vops {
+      cr.ops.push(vx)
+    }
     c.rv = cr
   }
   if p = st.place {
@@ -1031,8 +1080,12 @@ fn tl_emit(f: MFunc, nm: TlNames, blk: MBlock, xs: Array(MStmt), nx: Int, ny: In
     }
     return
   }
+  keep_checks = false
+  if _ = nm.vm {
+    keep_checks = true
+  }
   for st in xs {
-    if st.kind != msk_check_bounds {
+    if st.kind != msk_check_bounds || mir_is_verdict(st) || keep_checks {
       v = tl_varies(nm, st)
       for x in 0..nx {
         for y in 0..ny {
@@ -1166,7 +1219,7 @@ fn tl_emit_distinct(f: MFunc, nm: TlNames, loc: MLoc, blk0: MBlock, stores: Arra
 
 // ---- one nest
 
-fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int)): Bool {
+fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int), vm: MModule?): Bool {
   uj = uj0
   if nest.depth == 2 {
     uj = 1
@@ -1179,6 +1232,7 @@ fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int)): B
     }
   }
   nm = TlNames.new()
+  nm.vm = vm
   nm.ind_i = nest.ind_i
   nm.ind_j = nest.ind_j
   nm.vi = mir_bools(n, false)
@@ -1258,7 +1312,7 @@ fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int)): B
   // So are the arguments of a call of a pure function with a checked
   // operation (mir_tile_pure), whose operands are its parameters.
   for st in all {
-    if r = st.rv, r.kind == mrk_checked {
+    if r = st.rv, r.kind == mrk_checked && !mir_rv_verdict(r) {
       ops: Array(MOperand?) = [r.a, r.b]
       for oo in ops {
         o = oo ?? return false
@@ -1299,21 +1353,21 @@ fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int)): B
   // no place to go before the tile.
   for xs in [nest.bn, nest.post0, nest.post1, f.blocks[nest.hn].stmts] {
     for st in xs {
-      if st.kind == msk_check_bounds {
+      if st.kind == msk_check_bounds && !mir_is_verdict(st) {
         return false
       }
     }
   }
   for b in nest.g1 {
     for st in f.blocks[b].stmts {
-      if st.kind == msk_check_bounds {
+      if st.kind == msk_check_bounds && !mir_is_verdict(st) {
         return false
       }
     }
   }
   for b in nest.g2 {
     for st in f.blocks[b].stmts {
-      if st.kind == msk_check_bounds {
+      if st.kind == msk_check_bounds && !mir_is_verdict(st) {
         return false
       }
     }
@@ -2007,7 +2061,9 @@ fn tl_step(f: MFunc, loc: MLoc, blk: MBlock, v: Int, by: Int) {
 // left them.
 // Returns whether a cache tile now calls avant_tile_fit (the caller
 // declares it in the module).
-pub fn mir_tile_func(f: MFunc, recs: Array(TlRec), headers: Array(Int), bodies: Array(Array(Bool)), cpu: Int, pure: Hash(String, Int)): Bool {
+// vm: in the checked mode (MModule.verdicts) the module, for the trap
+// texts of the tile's verdict checks; else nil.
+pub fn mir_tile_func(f: MFunc, recs: Array(TlRec), headers: Array(Int), bodies: Array(Array(Bool)), cpu: Int, pure: Hash(String, Int), vm: MModule?): Bool {
   if recs.size < 1 {
     return false
   }
@@ -2070,8 +2126,8 @@ pub fn mir_tile_func(f: MFunc, recs: Array(TlRec), headers: Array(Int), bodies: 
   }
   for r in cands {
     if r.fast < n0 && !cold[r.fast] {
-      if nest = tl_nest(f, r, recs) {
-        if tl_try(f, nest, shape[0], shape[1], pure) {
+      if nest = tl_nest(f, r, recs, vm) {
+        if tl_try(f, nest, shape[0], shape[1], pure, vm) {
           made = true
           for li in 0..headers.size {
             if headers[li] == r.fast {

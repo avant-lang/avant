@@ -367,7 +367,13 @@ fn tk_dead_after(t: TkFunc, outs: Array(Array(Bool)), b: Int, j: Int, x: Int): B
 }
 
 fn tk_declare(m: MModule) {
-  name = "avant_buf_take_str"
+  tk_declare_one(m, "avant_buf_take_str")
+  if m.verdicts {
+    tk_declare_one(m, "avant_buf_clear")
+  }
+}
+
+fn tk_declare_one(m: MModule, name: String) {
   if got = m.extern_index.get(name) {
     return
   }
@@ -383,7 +389,7 @@ fn tk_declare(m: MModule) {
 }
 
 // The take sites of one function; returns how many calls it rewrote.
-fn tk_rewrite(t: TkFunc): Int {
+fn tk_rewrite(m: MModule, t: TkFunc): Int {
   f = t.f
   n = 0
   outs: Array(Array(Bool)) = []
@@ -406,6 +412,28 @@ fn tk_rewrite(t: TkFunc): Int {
             if tk_dead_after(t, outs, b, j, x) {
               st.callee = "avant_buf_take_str"
               n += 1
+              if m.verdicts {
+                // The checked mode: the Buf is emptied right after,
+                // whatever its size (the runtime's take empties only a
+                // large one), so a use the proof missed reads an empty
+                // Buf in every program the checked corpus runs, and the
+                // program's output, compared with the base build's,
+                // shows it.
+                c = MStmt.new(msk_call, st.loc)
+                c.callee = "avant_buf_clear"
+                c.args.push(st.args[0])
+                c.collects = false
+                ns: Array(MStmt) = []
+                for q in 0..j + 1 {
+                  ns.push(blk.stmts[q])
+                }
+                ns.push(c)
+                for q in j + 1..blk.stmts.size {
+                  ns.push(blk.stmts[q])
+                }
+                blk.stmts = ns
+                j += 1
+              }
             }
           }
         }
@@ -453,7 +481,7 @@ pub fn mir_take_pass(m: MModule) {
   }
   n = 0
   for info in pass.infos {
-    n += tk_rewrite(info)
+    n += tk_rewrite(m, info)
   }
   if n > 0 {
     tk_declare(m)
