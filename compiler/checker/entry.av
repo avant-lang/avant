@@ -137,6 +137,12 @@ pub fn (checker_self: Checker) wrap_entry(fnn: Function, t: TypeName) {
   src = Source.new("<avant>", b.to_s())
   lex = Lexer.new(src)
   tokens = lex.tokenize()
+  // The wrapper's every position is the user's declaration of main: an
+  // error or a trap site in it names the program's own file and line,
+  // never the generated text's.
+  for tk in tokens {
+    tk.loc = fnn.loc
+  }
   ps = Parser.new(src, tokens)
   p = ps.parse()
   for lb in p.libs {

@@ -2025,6 +2025,12 @@ pub class Checker {
           }
         }
       }
+      if target.kind != ex_name && target.kind != ex_field && target.kind != ex_index && target.kind != ex_call {
+        // A literal or an operator's value (`1 = 2`) is no place: it
+        // was accepted here and refused only by the back end.
+        fail(stmt.loc, "cannot assign to this expression")
+        return
+      }
       self.target_expr = target
       place = check_expr(target)
       self.target_expr = nil
@@ -3848,10 +3854,16 @@ pub class Checker {
         forced = true
       }
     }
+    // Without a declared element type the first element gives it, and is
+    // checked once: checking it again against its own type made nested
+    // literals cost a power of their depth (`[[[...1...]]]`).
+    from = 0
     if !forced {
       elem_ty = check_expr(expr.elems[0])
+      from = 1
     }
-    for el in expr.elems {
+    for i in from..expr.elems.size {
+      el = expr.elems[i]
       got = check_expr_as(el, elem_ty)
       if !ty_assignable(got, elem_ty) {
         fail(el.loc, "array element is ${got.show()}, expected ${elem_ty.show()}")
@@ -3901,7 +3913,9 @@ pub class Checker {
         return t_int()
       }
     }
-    i = 0
+    // The first entry, when it gave the types, is checked once (as an
+    // array literal's first element).
+    i = if forced { 0 } else { 2 }
     while i + 1 < expr.elems.size {
       gk = check_expr_as(expr.elems[i], key)
       if !ty_assignable(gk, key) {
@@ -4681,6 +4695,26 @@ pub class Checker {
     false
   }
 
+  // Whether a literal expression (is_lit_expr) has a literal written
+  // with a type suffix in it (`5u64`, `-(1u64 << 3)`).
+  pub fn lit_suffixed(e: Expr): Bool {
+    if e.kind == ex_int {
+      return e.int_suffix.size > 0
+    }
+    if e.kind == ex_unary {
+      if inner = e.inner {
+        return lit_suffixed(inner)
+      }
+      return false
+    }
+    if e.kind == ex_binary {
+      if l = e.left, r = e.right {
+        return lit_suffixed(l) || lit_suffixed(r)
+      }
+    }
+    false
+  }
+
   // `[]` written with no element, or `[:]`.
   pub fn is_empty_array(e: Expr): Bool {
     (e.kind == ex_array || e.kind == ex_hash_lit) && e.elems.size == 0
@@ -5074,8 +5108,9 @@ pub class Checker {
       }
       // An integer literal on the left adopts the right operand's
       // integer type, as one on the right adopts the left's (`1 + x`
-      // types as `x + 1`).
-      left_lit = is_lit_expr(l) && !is_lit_expr(r)
+      // types as `x + 1`). A shift's amount gives no type to a literal
+      // written with a suffix: `5u64 >> n` is a UInt64 shifted by an Int.
+      left_lit = is_lit_expr(l) && !is_lit_expr(r) && !(shift_op(op) && lit_suffixed(l))
       if left_lit {
         rfirst = check_expr(r)
         if rfirst.is_integer() || rfirst.is_float() {

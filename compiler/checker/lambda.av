@@ -67,56 +67,16 @@ pub fn (checker_self: Checker) ann_present(ann: TypeName): Bool {
   ann.name.size > 0
 }
 
-pub fn (checker_self: Checker) ty_has_var(ty: Ty): Bool {
-  if ty.is_var() {
-    return true
-  }
-  for ty_arg in ty.ty_args {
-    if checker_self.ty_has_var(ty_arg) {
-      return true
-    }
-  }
-  if ty.is_array() {
-    if e = ty.inner {
-      return checker_self.ty_has_var(e)
-    }
-  }
-  if ty.is_ptr() {
-    if e = ty.inner {
-      return checker_self.ty_has_var(e)
-    }
-  }
-  if ty.is_hash() {
-    if k = ty.key, checker_self.ty_has_var(k) {
-      return true
-    }
-    if v = ty.val {
-      return checker_self.ty_has_var(v)
-    }
-  }
-  if ty.is_fn() {
-    for mem in ty.members {
-      if checker_self.ty_has_var(mem) {
-        return true
-      }
-    }
-    if r = ty.inner {
-      return checker_self.ty_has_var(r)
-    }
-  }
-  false
-}
-
 pub fn (checker_self: Checker) fn_param_needs_type(ty: Ty): Bool {
   if ty.is_fn() {
     for mem in ty.members {
-      if checker_self.ty_has_var(mem) {
+      if type.ty_has_var(mem) {
         return true
       }
     }
     return false
   }
-  checker_self.ty_has_var(ty)
+  type.ty_has_var(ty)
 }
 
 pub fn (checker_self: Checker) subst_ty(ty: Ty, keys: Array(String), vals: Array(Ty)): Ty {
@@ -148,6 +108,15 @@ pub fn (checker_self: Checker) subst_ty(ty: Ty, keys: Array(String), vals: Array
     if e = ty.inner {
       return ty_join(checker_self.subst_ty(e, keys, vals))
     }
+  }
+  if ty.is_union() && !ty.rec {
+    // `T?` and `T | E`: each member (a recursive alias names no type
+    // parameter).
+    ms: Array(Ty) = []
+    for m in ty.members {
+      ms.push(checker_self.subst_ty(m, keys, vals))
+    }
+    return ty_union_build(ms)
   }
   if ty.is_fn() {
     ps: Array(Ty) = []
@@ -859,7 +828,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       return checker_self.t_int()
     }
     for mem in want.members {
-      if checker_self.ty_has_var(mem) {
+      if type.ty_has_var(mem) {
         checker_self.fail(expr.loc, "lambda parameter needs a type")
         return checker_self.t_int()
       }

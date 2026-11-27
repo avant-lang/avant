@@ -167,6 +167,20 @@ pub fn (lw: MirLower) block_head(stmts: Array(Stmt), cont: Int, exit: Int) {
 // A value block (emit_pred_block, emit_cmp_block): every statement but
 // the last, then the last one's expression (a trailing `return e` yields
 // e there, as in the old back end).
+// A value block's statements before its last, the one whose expression
+// is the value: every path that lowers such a block (a block's, a
+// lambda's, an array verb's, Array(T).new's builder) runs these as its
+// head, its deferred blocks waiting until the value is held.
+pub fn stmts_but_last(body: Array(Stmt)): Array(Stmt) {
+  head: Array(Stmt) = []
+  i = 0
+  while i < body.size - 1 {
+    head.push(body[i])
+    i += 1
+  }
+  head
+}
+
 pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
   b = lw.lw_b
   if bl.paren && bl.returns {
@@ -179,12 +193,7 @@ pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
     lw.refuse(bl.loc, "an empty value block")
     return b.c_bool(false)
   }
-  head: Array(Stmt) = []
-  i = 0
-  while i < bl.body.size - 1 {
-    head.push(bl.body[i])
-    i += 1
-  }
+  head = stmts_but_last(bl.body)
   mark = lw.lw_ffi.pins.size
   lw.block_head(head, cont, exit)
   if lw.failed() {
@@ -284,12 +293,7 @@ pub fn (lw: MirLower) arr_build(e: Expr, bl: Block): MOperand {
     lw.at(e.loc)
     return lw.array_header(aty, d, lw.tmp(mt_i32, b.rv_cast(b.copy_local(k), mt_i32)))
   }
-  first: Array(Stmt) = []
-  j = 0
-  while j < bl.body.size - 1 {
-    first.push(bl.body[j])
-    j += 1
-  }
+  first = stmts_but_last(bl.body)
   mark = lw.lw_ffi.pins.size
   lw.block_head(first, step, exit)
   if lw.failed() {
@@ -703,13 +707,7 @@ pub fn (lw: MirLower) lam_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: 
   lw.lam_open(end, slot, want)
   mark = lw.lw_ffi.pins.size
   if bl.body.size > 0 {
-    head: Array(Stmt) = []
-    j = 0
-    while j < bl.body.size - 1 {
-      head.push(bl.body[j])
-      j += 1
-    }
-    lw.lam_head(head, cont, exit)
+    lw.lam_head(stmts_but_last(bl.body), cont, exit)
     if !lw.failed() && lw.open_now() {
       last = bl.body[bl.body.size - 1]
       if x = last.expr, last.kind == st_expr && slot >= 0 {
@@ -768,12 +766,7 @@ pub fn (lw: MirLower) verb_value(bl: Block, want: Ty, mty: Int, cont: Int, exit:
     }
     return b.c_i32(0)
   }
-  head: Array(Stmt) = []
-  i = 0
-  while i < bl.body.size - 1 {
-    head.push(bl.body[i])
-    i += 1
-  }
+  head = stmts_but_last(bl.body)
   mark = lw.lw_ffi.pins.size
   lw.block_head(head, cont, exit)
   if lw.failed() || !lw.open_now() || bl.body.size == 0 {

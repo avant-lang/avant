@@ -3168,7 +3168,15 @@ pub class Parser {
           }
         } else {
           field = self.take_name_after_dot()
-          if self.current().kind == tk_l_paren {
+          if field.kind != tk_ident {
+            // No name after the dot (refused above): the member ends
+            // here, so what follows (`x.() {}`) never reads a name that
+            // is not there.
+            fa = Expr.new(ex_field, at)
+            fa.object = cur
+            fa.bare_name = field.loc
+            cur = fa
+          } else if self.current().kind == tk_l_paren {
             took_type = false
             qual_pre = qual_of(cur)
             // `xs.each (x) { ... }`: a lambda, never a qualified type's
@@ -3499,6 +3507,9 @@ pub class Parser {
     if self.current().kind != tk_l_paren {
       return nil
     }
+    if self.literal_in_parens(self.index) {
+      return nil
+    }
     saved_index = self.index
     saved_mark = self.err_count()
     self.bump()
@@ -3641,6 +3652,11 @@ pub class Parser {
     }
     expect(tk_l_paren)
     self.skip_newlines()
+    // Inside the parentheses the arguments read as any call's do, also in
+    // a statement's head (`if Array(Int).new(3, (i) { i }).size > 2 {`):
+    // the `{` there cannot begin the body.
+    old_lit = self.allow_struct_lit
+    self.allow_struct_lit = true
     size = self.parse_expr()
     self.skip_newlines()
     e = Expr.new(ex_array_new, tok.loc)
@@ -3651,6 +3667,7 @@ pub class Parser {
       e.elems.push(self.parse_expr())
       self.skip_newlines()
     }
+    self.allow_struct_lit = old_lit
     expect(tk_r_paren)
     // `Array(T).new(n, (i) { ... })`: a lambda written there builds each
     // element (the call named "Array.new" with the block); an array of n
@@ -3729,7 +3746,10 @@ pub class Parser {
       self.bump()
       self.skip_newlines()
       if self.current().kind != tk_r_paren {
+        old_lit = self.allow_struct_lit
+        self.allow_struct_lit = true
         cap = self.parse_expr()
+        self.allow_struct_lit = old_lit
         self.skip_newlines()
       }
       expect(tk_r_paren)
@@ -3815,6 +3835,36 @@ pub class Parser {
         segs.push(expr.ident)
         return true
       }
+    }
+    false
+  }
+
+  // Whether a literal (a number or a string) stands inside the
+  // parentheses that open at index i, before the `)` that closes them: no
+  // type holds one, so they are not type arguments. Read before the type
+  // reading is tried, which otherwise reads every nested call's arguments
+  // as types again (`f(f(f(1)))` took time of the square of its depth). A
+  // splice (`#`) may hold an expression: then no answer, the reading
+  // decides.
+  pub fn literal_in_parens(i: Int): Bool {
+    level = 0
+    j = i
+    n = self.tokens.size
+    while j < n {
+      k = self.tokens[j].kind
+      if k == tk_l_paren {
+        level += 1
+      } else if k == tk_r_paren {
+        level -= 1
+        if level == 0 {
+          return false
+        }
+      } else if k == tk_integer || k == tk_float || k == tk_string || k == tk_interp_open {
+        return true
+      } else if k == tk_pound || k == tk_eof {
+        return false
+      }
+      j += 1
     }
     false
   }

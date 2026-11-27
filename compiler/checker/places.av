@@ -1207,45 +1207,56 @@ fn wp_stmts(p: WalkProof, body: Array(Stmt)) {
 }
 
 fn wp_stmt(p: WalkProof, s: Stmt) {
-  wp_opt(p, s.expr)
-  wp_opt(p, s.target)
-  wp_opt(p, s.value)
-  wp_opt(p, s.cond)
+  if x_expr = s.expr {
+    wp_expr(p, x_expr)
+  }
+  if x_target = s.target {
+    wp_expr(p, x_target)
+  }
+  if x_value = s.value {
+    wp_expr(p, x_value)
+  }
+  if x_cond = s.cond {
+    wp_expr(p, x_cond)
+  }
   wp_stmts(p, s.pre)
   wp_stmts(p, s.then_body)
   wp_stmts(p, s.else_body)
   wp_stmts(p, s.body)
 }
 
-fn wp_opt(p: WalkProof, e: Expr?) {
-  if x = e {
-    wp_expr(p, x)
+// Whether an operand of e (a call into Avant code's but its receiver,
+// an operator's, an interpolation's parts) may be or lead to an Array of
+// the walked type.
+fn wp_operands_give(p: WalkProof, e: Expr): Bool {
+  if o = e.object, wp_gives(p, o) {
+    return true
   }
-}
-
-// The operands of a call into Avant code but its receiver.
-fn wp_operands(e: Expr): Array(Expr) {
-  out: Array(Expr) = []
-  if o = e.object {
-    out.push(o)
+  if l = e.left, wp_gives(p, l) {
+    return true
   }
-  if l = e.left {
-    out.push(l)
+  if r = e.right, wp_gives(p, r) {
+    return true
   }
-  if r = e.right {
-    out.push(r)
+  if x = e.inner, wp_gives(p, x) {
+    return true
   }
-  if x = e.inner {
-    out.push(x)
-  }
-  out.concat(e.args)
-  out.concat(e.field_exprs)
-  for pt in e.parts {
-    if pe = pt.expr {
-      out.push(pe)
+  for a in e.args {
+    if wp_gives(p, a) {
+      return true
     }
   }
-  out
+  for f in e.field_exprs {
+    if wp_gives(p, f) {
+      return true
+    }
+  }
+  for pt in e.parts {
+    if pe = pt.expr, wp_gives(p, pe) {
+      return true
+    }
+  }
+  false
 }
 
 fn wp_expr(p: WalkProof, e: Expr) {
@@ -1289,10 +1300,8 @@ fn wp_expr(p: WalkProof, e: Expr) {
         p.hooks = true
       }
     }
-    for o0 in wp_operands(e) {
-      if wp_gives(p, o0) {
-        p.hooks = true
-      }
+    if wp_operands_give(p, e) {
+      p.hooks = true
     }
   }
   if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
@@ -1307,23 +1316,37 @@ fn wp_expr(p: WalkProof, e: Expr) {
       // Maybe a method of self, called without `self.`.
       given = true
     }
-    for o in wp_operands(e) {
-      if wp_gives(p, o) {
-        given = true
-      }
+    if !given && wp_operands_give(p, e) {
+      given = true
     }
     if given {
       p.callees.push(e.resolved)
     }
   }
-  wp_opt(p, e.left)
-  wp_opt(p, e.right)
-  wp_opt(p, e.object)
-  wp_opt(p, e.cond)
-  wp_opt(p, e.receiver)
-  wp_opt(p, e.inner)
-  wp_opt(p, e.size_expr)
-  wp_opt(p, e.splice)
+  if x_left = e.left {
+    wp_expr(p, x_left)
+  }
+  if x_right = e.right {
+    wp_expr(p, x_right)
+  }
+  if x_object = e.object {
+    wp_expr(p, x_object)
+  }
+  if x_cond = e.cond {
+    wp_expr(p, x_cond)
+  }
+  if x_receiver = e.receiver {
+    wp_expr(p, x_receiver)
+  }
+  if x_inner = e.inner {
+    wp_expr(p, x_inner)
+  }
+  if x_size_expr = e.size_expr {
+    wp_expr(p, x_size_expr)
+  }
+  if x_splice = e.splice {
+    wp_expr(p, x_splice)
+  }
   for a in e.args {
     wp_expr(p, a)
   }
@@ -1334,7 +1357,9 @@ fn wp_expr(p: WalkProof, e: Expr) {
     wp_expr(p, f)
   }
   for pt in e.parts {
-    wp_opt(p, pt.expr)
+    if x_expr = pt.expr {
+      wp_expr(p, x_expr)
+    }
   }
   for c in e.cases {
     wp_stmts(p, c.body)
@@ -1441,20 +1466,22 @@ fn ws_stmts(sc: WsScan, body: Array(Stmt)) {
 }
 
 fn ws_stmt(sc: WsScan, s: Stmt) {
-  ws_opt(sc, s.expr)
-  ws_opt(sc, s.target)
-  ws_opt(sc, s.value)
-  ws_opt(sc, s.cond)
+  if x_expr = s.expr {
+    ws_expr(sc, x_expr)
+  }
+  if x_target = s.target {
+    ws_expr(sc, x_target)
+  }
+  if x_value = s.value {
+    ws_expr(sc, x_value)
+  }
+  if x_cond = s.cond {
+    ws_expr(sc, x_cond)
+  }
   ws_stmts(sc, s.pre)
   ws_stmts(sc, s.then_body)
   ws_stmts(sc, s.else_body)
   ws_stmts(sc, s.body)
-}
-
-fn ws_opt(sc: WsScan, e: Expr?) {
-  if x = e {
-    ws_expr(sc, x)
-  }
 }
 
 fn ws_reorder_ty(sc: WsScan, r: Expr?) {
@@ -1494,14 +1521,30 @@ fn ws_expr(sc: WsScan, e: Expr) {
   if e.resolved.size > 0 && k != ex_lambda && !e.indirect && k != ex_const_ref {
     sc.calls.push(e.resolved)
   }
-  ws_opt(sc, e.left)
-  ws_opt(sc, e.right)
-  ws_opt(sc, e.object)
-  ws_opt(sc, e.cond)
-  ws_opt(sc, e.receiver)
-  ws_opt(sc, e.inner)
-  ws_opt(sc, e.size_expr)
-  ws_opt(sc, e.splice)
+  if x_left = e.left {
+    ws_expr(sc, x_left)
+  }
+  if x_right = e.right {
+    ws_expr(sc, x_right)
+  }
+  if x_object = e.object {
+    ws_expr(sc, x_object)
+  }
+  if x_cond = e.cond {
+    ws_expr(sc, x_cond)
+  }
+  if x_receiver = e.receiver {
+    ws_expr(sc, x_receiver)
+  }
+  if x_inner = e.inner {
+    ws_expr(sc, x_inner)
+  }
+  if x_size_expr = e.size_expr {
+    ws_expr(sc, x_size_expr)
+  }
+  if x_splice = e.splice {
+    ws_expr(sc, x_splice)
+  }
   for a in e.args {
     ws_expr(sc, a)
   }
@@ -1512,7 +1555,9 @@ fn ws_expr(sc: WsScan, e: Expr) {
     ws_expr(sc, f)
   }
   for pt in e.parts {
-    ws_opt(sc, pt.expr)
+    if x_expr = pt.expr {
+      ws_expr(sc, x_expr)
+    }
   }
   for c in e.cases {
     ws_stmts(sc, c.body)
@@ -1523,27 +1568,57 @@ fn ws_expr(sc: WsScan, e: Expr) {
   }
 }
 
-fn ws_build(ws: WalkSummary) {
-  for f in ws.fns {
+// The summaries of the functions the answers need: those the pending
+// walks hand a value to, the methods a builtin may run unseen, and every
+// function those may call, deep; each body scanned once. A function none
+// of them can call never changes an answer (whether a function may
+// reorder depends only on what it may call), so it is not read.
+fn ws_build(ws: WalkSummary, seeds: Array(Int)) {
+  n = ws.fns.size
+  scanned: Array(Bool) = []
+  for i in 0..n {
+    none: Array(Int) = []
+    ws.calls.push(none)
+    no_tys: Array(Ty) = []
+    ws.rtys.push(no_tys)
+    ws.unknown.push(false)
+    none2: Array(Int) = []
+    ws.callers.push(none2)
+    scanned.push(false)
+  }
+  todo: Array(Int) = []
+  for s0 in seeds {
+    if s0 >= 0 && !scanned[s0] {
+      scanned[s0] = true
+      todo.push(s0)
+    }
+  }
+  q = 0
+  while q < todo.size {
+    i = todo[q]
+    q += 1
     sc = WsScan.new()
-    ws_stmts(sc, f.body)
+    ws_stmts(sc, ws.fns[i].body)
     ids: Array(Int) = []
     for c in sc.calls {
-      ids.push(ws_find(ws, c))
+      j = ws_find(ws, c)
+      ids.push(j)
+      if j >= 0 && !scanned[j] {
+        scanned[j] = true
+        todo.push(j)
+      }
     }
     if sc.rtys.size > 0 {
-      ws.reorders.push(ws.calls.size)
+      ws.reorders.push(i)
     }
-    ws.calls.push(ids)
-    ws.rtys.push(sc.rtys)
-    ws.unknown.push(sc.unknown)
-    none: Array(Int) = []
-    ws.callers.push(none)
+    ws.calls[i] = ids
+    ws.rtys[i] = sc.rtys
+    ws.unknown[i] = sc.unknown
   }
-  for i in 0..ws.fns.size {
-    for j in ws.calls[i] {
-      if j >= 0 {
-        ws.callers[j].push(i)
+  for i2 in todo {
+    for j2 in ws.calls[i2] {
+      if j2 >= 0 {
+        ws.callers[j2].push(i2)
       }
     }
   }
@@ -1634,7 +1709,14 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
   for f2 in checker_self.pending {
     ws_add(ws, f2)
   }
-  ws_build(ws)
+  seeds: Array(Int) = []
+  seeds.concat(ws.hook_fns)
+  for w0 in checker_self.walk_pending {
+    for c0 in w0.callees {
+      seeds.push(ws_find(ws, c0))
+    }
+  }
+  ws_build(ws, seeds)
   for w in checker_self.walk_pending {
     may = ws_answers(ws, w.arr, checker_self.walk_reach)
     key = mangle_ty(w.arr)

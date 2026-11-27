@@ -12,6 +12,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Sanitizers and the runtime's coverage](#sanitizers-and-the-runtimes-coverage)
 - [Fuzzing](#fuzzing)
 - [Generated programs: the differential](#generated-programs-the-differential)
+- [Mutation testing of the checker](#mutation-testing-of-the-checker)
 - [Checking the documentation](#checking-the-documentation)
 - [The HTTP parsing on buffers](#the-http-parsing-on-buffers)
 
@@ -133,6 +134,19 @@ The runtime can be built instrumented, for checking it and never for shipping: `
 | `avant run tests/gen/gendiff.av -- reduce FILE OUT` | shrinks a program whose sides disagree by its structure (whole statements and blocks removed, blocks unwrapped) while the same two sides still disagree in the same stages, or a program that fails to compile on every side past the front end while it still fails at that stage: `OUT/reduced.av` |
 
 `tests/cases/test_gen_diff.av` checks the stage each side names on the programs of `tests/gen/stages/` (each stops at one stage: the front end, the link, a trap, a status of its own), then runs 16 programs from a fixed seed, one check per program (about 46 CPU-seconds on four CPUs, 15 s of wall time; 91 checks).
+
+## Mutation testing of the checker
+
+A refusal site is one call of the checker's `fail`, `fail_alone` or `fail_hint` (`compiler/checker.av` and `compiler/checker/*.av`). `python3 -I tools/checker-mutants.py` asks, for each site, whether a test notices when that refusal is not made: a mutant is the checker with that one call skipped.
+
+| Command | What it gives |
+| --- | --- |
+| `python3 -I tools/checker-mutants.py sites` | the sites, numbered in file and line order |
+| `python3 -I tools/checker-mutants.py build OUT` | a copy of the checkout in `OUT/work` whose every site calls through a guard (`fail_at(N, ...)`), and its C′: one compiler for every mutant. The internal variable `AVANT_CHECKER_SKIP=N` makes site N record nothing; unset, the copy refuses as written. About a minute |
+| `python3 -I tools/checker-mutants.py run OUT MAP` | each mutant against the test files whose run executed its line, by a test map (`sh tools/test-map.sh REV`; the lines are carried to the map's tree), fastest first, until one fails: `killed`; none fails: `survived`; no test file runs the line: `unreached`. Every listed file first runs once with nothing skipped, and one that fails there is left out. `--jobs J` mutants at once, `--until S` (a step of a campaign: results append to `OUT/results.tsv`, a later run takes the rest), `--sites A-B`, `--also TEST` (a test file added to every list) |
+| `python3 -I tools/checker-mutants.py report OUT` | the score and each site not killed |
+
+A mutant that survives is a refusal no test can tell from its absence: it gets a test, or it is dead code and leaves, or its reason is written where it stands. The tests it gets are `tests/refusals/`: one program each the checker must refuse, its expected message and place at its top (`// refused: TEXT`, `// at: LINE:COL`), checked by `tests/cases/test_refusals.av` through `dump --check` (about 2 ms a program).
 
 ## Checking the documentation
 
