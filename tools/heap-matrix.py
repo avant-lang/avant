@@ -227,6 +227,18 @@ fn shake: Int {
   t
 }
 
+// The last element of a buffer of ES-byte elements that starts in the
+// 256-byte card of its first element: the next one starts in the next
+// card (cards are counted from the heap's start, which is card-aligned).
+fn edge(b: Box, es: Int): Int {
+  room = 256 - mx.mx_addr(b, target()) % 256
+  k = (room + es - 1) / es - 1
+  if k < 0 {
+    return 0
+  }
+  k
+}
+
 fn miss(what: String, b: Box) {
   puts("state not reached: ${what} (flags ${mx.mx_flags(b, target())})")
 }
@@ -956,6 +968,12 @@ KINDS = {
                        "  j = (r * 3) % (b.c.size + 1)\n  b.c.insert(j, elem(c, olds))\n  m.insert(j, c)\n", {}),
             "delete_at": ("an element store, then delete_at before it (the stored element moves down)",
                           J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  k = j / 2\n  gone = b.c.delete_at(k)\n  if gone.size == 0 {\n    puts(\"never\")\n  }\n  _ = m.delete_at(k)\n", {}),
+            "insert_edge": ("an insert at the last element of a card (found from the buffer's address: the elements after it move into the next card, the inserted one stays in its card)",
+                            "  k = edge(b, 8)\n  if k > b.c.size {\n    k = b.c.size\n  }\n  b.c.insert(k, elem(c, olds))\n  m.insert(k, c)\n", {}),
+            "insert_cross": ("an insert at the last element of a card, then an insert at 0 (the inserted element moves into the next card)",
+                             "  k = edge(b, 8)\n  if k > b.c.size {\n    k = b.c.size\n  }\n  b.c.insert(k, elem(c, olds))\n  m.insert(k, c)\n  b.c.insert(0, v(1))\n  m.insert(0, 1)\n", {}),
+            "delete_cross": ("a store at the first element of a card, then delete_at(0) (the stored element moves into the card before)",
+                             "  k = edge(b, 8) + 1\n  if k >= b.c.size {\n    k = b.c.size - 1\n  }\n  b.c[k] = elem(c, olds)\n  m[k] = c\n  _ = b.c.delete_at(0)\n  _ = m.delete_at(0)\n", {}),
             "pop": ("two pushes and a pop (the emptied slot is cleared)",
                     "  b.c.push(elem(c, olds))\n  m.push(c)\n  b.c.push(v(c + 1))\n  if q = b.c.pop() {\n    if q.size == 0 {\n      puts(\"never\")\n    }\n  }\n", {}),
             "reverse": ("an element store, then reverse (every element moves)",
@@ -1000,6 +1018,12 @@ KINDS = {
                        "  j = (r * 3) % (b.c.size + 1)\n  b.c.insert(j, Entry { name: elem(c, olds), n: c })\n  m.insert(j, c)\n", {}),
             "delete_at": ("an element store, then delete_at before it",
                           J + "  b.c[j] = Entry { name: elem(c, olds), n: c }\n  m[j] = c\n  k = j / 2\n  gone = b.c.delete_at(k)\n  if gone.name.size == 0 {\n    puts(\"never\")\n  }\n  _ = m.delete_at(k)\n", {}),
+            "insert_edge": ("an insert at the last element of a card (found from the buffer's address: the elements after it move into the next card, the inserted one stays in its card)",
+                            "  k = edge(b, 16)\n  if k > b.c.size {\n    k = b.c.size\n  }\n  b.c.insert(k, Entry { name: elem(c, olds), n: c })\n  m.insert(k, c)\n", {}),
+            "insert_cross": ("an insert at the last element of a card, then an insert at 0 (the inserted element moves into the next card)",
+                             "  k = edge(b, 16)\n  if k > b.c.size {\n    k = b.c.size\n  }\n  b.c.insert(k, Entry { name: elem(c, olds), n: c })\n  m.insert(k, c)\n  b.c.insert(0, Entry { name: v(1), n: 1 })\n  m.insert(0, 1)\n", {}),
+            "delete_cross": ("a store at the first element of a card, then delete_at(0) (the stored element moves into the card before)",
+                             "  k = edge(b, 16) + 1\n  if k >= b.c.size {\n    k = b.c.size - 1\n  }\n  b.c[k] = Entry { name: elem(c, olds), n: c }\n  m[k] = c\n  _ = b.c.delete_at(0)\n  _ = m.delete_at(0)\n", {}),
             "reverse": ("an element store, then reverse",
                         J + "  b.c[j] = Entry { name: elem(c, olds), n: c }\n  m[j] = c\n  b.c.reverse()\n  m.reverse()\n", {}),
             "sort_cmp": ("an element store, then a sort with a comparator",
@@ -1022,6 +1046,12 @@ KINDS = {
                           "  for k in 0..8 {\n    b.c.push(elem(c, olds))\n    m.push(c)\n  }\n", {}),
             "insert": ("insert",
                        "  j = (r * 3) % (b.c.size + 1)\n  b.c.insert(j, elem(c, olds))\n  m.insert(j, c)\n", {}),
+            "insert_edge": ("an insert at the last element of a card (found from the buffer's address: the elements after it move into the next card, the inserted one stays in its card)",
+                            "  k = edge(b, 16)\n  if k > b.c.size {\n    k = b.c.size\n  }\n  b.c.insert(k, elem(c, olds))\n  m.insert(k, c)\n", {}),
+            "insert_cross": ("an insert at the last element of a card, then an insert at 0 (the inserted element moves into the next card)",
+                             "  k = edge(b, 16)\n  if k > b.c.size {\n    k = b.c.size\n  }\n  b.c.insert(k, elem(c, olds))\n  m.insert(k, c)\n  b.c.insert(0, v(1))\n  m.insert(0, 1)\n", {}),
+            "delete_cross": ("a store at the first element of a card, then delete_at(0) (the stored element moves into the card before)",
+                             "  k = edge(b, 16) + 1\n  if k >= b.c.size {\n    k = b.c.size - 1\n  }\n  b.c[k] = elem(c, olds)\n  m[k] = c\n  _ = b.c.delete_at(0)\n  _ = m.delete_at(0)\n", {}),
             "reverse": ("an element store, then reverse",
                         J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  b.c.reverse()\n  m.reverse()\n", {}),
         },
