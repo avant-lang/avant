@@ -164,35 +164,49 @@ typedef struct ArrHold {
   uint64_t elem_size;
   const char *name;
   const char *site;
+  /* A walk's mark (avant_array_walk_begin), not a freeze: it holds no
+   * count of the cap word, so it is never thawed and never counted
+   * among the method calls' holds. */
+  int walk;
 } ArrHold;
 
 static __thread ArrHold *g_arr_holds;
 static __thread int g_arr_hold_n;
 static __thread int g_arr_hold_cap;
 
-void avant_array_hold(void **slot, uint64_t elem_size, const char *name, const char *site) {
-  if (g_arr_hold_n == g_arr_hold_cap) {
-    int cap = g_arr_hold_cap ? g_arr_hold_cap * 2 : 16;
-    ArrHold *h = (ArrHold *)realloc(g_arr_holds, (size_t)cap * sizeof(ArrHold));
-    if (!h) {
-      fflush(stdout);
-      fputs("avant runtime: out of memory for a method call's freeze\n", stderr);
-      exit(1);
-    }
-    g_arr_holds = h;
-    g_arr_hold_cap = cap;
+static __attribute__((noinline, cold)) void arr_holds_grow(void) {
+  int cap = g_arr_hold_cap ? g_arr_hold_cap * 2 : 16;
+  ArrHold *h = (ArrHold *)realloc(g_arr_holds, (size_t)cap * sizeof(ArrHold));
+  if (!h) {
+    fflush(stdout);
+    fputs("avant runtime: out of memory for a method call's freeze\n", stderr);
+    exit(1);
   }
-  g_arr_holds[g_arr_hold_n].slot = slot;
-  g_arr_holds[g_arr_hold_n].elem_size = elem_size;
-  g_arr_holds[g_arr_hold_n].name = name;
-  g_arr_holds[g_arr_hold_n].site = site;
-  g_arr_hold_n++;
+  g_arr_holds = h;
+  g_arr_hold_cap = cap;
+}
+
+static void arr_hold_push(void **slot, uint64_t elem_size, const char *name, const char *site) {
+  ArrHold *h;
+  if (g_arr_hold_n == g_arr_hold_cap) {
+    arr_holds_grow();
+  }
+  h = &g_arr_holds[g_arr_hold_n++];
+  h->slot = slot;
+  h->elem_size = elem_size;
+  h->name = name;
+  h->site = site;
+  h->walk = 0;
+}
+
+void avant_array_hold(void **slot, uint64_t elem_size, const char *name, const char *site) {
+  arr_hold_push(slot, elem_size, name, site);
   avant_array_freeze(*slot, 1);
 }
 
 void avant_array_unhold(void **slot) {
   ArrHold *h;
-  if (g_arr_hold_n <= 0 || g_arr_holds[g_arr_hold_n - 1].slot != slot) {
+  if (g_arr_hold_n <= 0 || g_arr_holds[g_arr_hold_n - 1].slot != slot || g_arr_holds[g_arr_hold_n - 1].walk) {
     fflush(stdout);
     fputs("avant runtime: internal error: a method call's thaw that is not the innermost freeze\n", stderr);
     abort();
@@ -208,7 +222,58 @@ __attribute__((visibility("hidden"))) int avant_array_hold_depth(void) {
 __attribute__((visibility("hidden"))) void avant_array_hold_drop(int n) {
   while (g_arr_hold_n > n) {
     ArrHold *h = &g_arr_holds[--g_arr_hold_n];
-    avant_array_thaw(*h->slot, 1, h->elem_size);
+    if (!h->walk) {
+      avant_array_thaw(*h->slot, 1, h->elem_size);
+    }
+  }
+}
+
+/* A walk's mark (compiler/mir/lower_arr.av walk_mark_begin). A walk over
+ * an Array reads each element by its position, so a reorder of the Array
+ * during the walk would make it read some elements twice and miss
+ * others. Through the walked name the compiler refuses it; through
+ * another name it is caught here: a walk the compiler cannot prove safe
+ * marks its Array for the walk (an entry of this thread's holds, naming
+ * the slot of a local holding the Array, rewritten by a collection that
+ * moves it, and the walk's site), and every reorder asks first
+ * (avant_array_walk_check) whether a walk of this thread holds its
+ * Array. The mark freezes nothing: a push, a pop or a clear keeps the
+ * meaning a walk gives it. Only this thread's marks are asked: an Array
+ * reaches another task only frozen, copied or inside a Mutex's block.
+ * The marks nest with the holds (a walk ends before the method call
+ * around it returns), and a trap that ends a task or a handler drops
+ * them with the holds (avant_array_hold_drop). */
+void avant_array_walk_begin(void **slot, const char *site) {
+  /* The hot path of a short walk in a loop: three stores and a count, the
+   * growth out of line. A walk's entry is read only for its slot, its
+   * site and its kind. */
+  ArrHold *h;
+  if (__builtin_expect(g_arr_hold_n == g_arr_hold_cap, 0)) {
+    arr_holds_grow();
+  }
+  h = &g_arr_holds[g_arr_hold_n++];
+  h->slot = slot;
+  h->site = site;
+  h->walk = 1;
+}
+
+void avant_array_walk_end(void **slot) {
+  if (g_arr_hold_n <= 0 || g_arr_holds[g_arr_hold_n - 1].slot != slot || !g_arr_holds[g_arr_hold_n - 1].walk) {
+    fflush(stdout);
+    fputs("avant runtime: internal error: a walk's end that is not the innermost mark\n", stderr);
+    abort();
+  }
+  g_arr_hold_n--;
+}
+
+/* A reorder (op, AVANT_FROZEN_*) of arr at site: it traps when a walk of
+ * this thread holds arr, naming the innermost such walk. */
+void avant_array_walk_check(void *arr, int32_t op, const char *site) {
+  int i;
+  for (i = g_arr_hold_n - 1; i >= 0; i--) {
+    if (g_arr_holds[i].walk && *g_arr_holds[i].slot == arr) {
+      avant_trap_walk_reorder(op, g_arr_holds[i].site, site);
+    }
   }
 }
 
@@ -226,7 +291,7 @@ void avant_array_frozen_at(void *arr, int32_t op, int32_t site) {
     return;
   }
   for (i = g_arr_hold_n - 1; i >= 0; i--) {
-    if (*g_arr_holds[i].slot == arr) {
+    if (!g_arr_holds[i].walk && *g_arr_holds[i].slot == arr) {
       mine++;
     }
   }
@@ -254,7 +319,7 @@ void avant_array_recv_store(void *p, const char *site) {
     char *lo;
     int32_t c;
     int32_t mine = 0;
-    if (!a || !a->buf) {
+    if (g_arr_holds[i].walk || !a || !a->buf) {
       continue;
     }
     lo = (char *)a->buf;
@@ -266,7 +331,7 @@ void avant_array_recv_store(void *p, const char *site) {
       return;
     }
     for (j = g_arr_hold_n - 1; j >= 0; j--) {
-      if (*g_arr_holds[j].slot == (void *)a) {
+      if (!g_arr_holds[j].walk && *g_arr_holds[j].slot == (void *)a) {
         mine++;
       }
     }
@@ -281,7 +346,7 @@ void avant_array_recv_store(void *p, const char *site) {
 static void arr_frozen_trap_at(void *arr, int32_t op, int32_t site) {
   int i;
   for (i = g_arr_hold_n - 1; i >= 0; i--) {
-    if (*g_arr_holds[i].slot == arr) {
+    if (!g_arr_holds[i].walk && *g_arr_holds[i].slot == arr) {
       avant_trap_frozen_call(op, g_arr_holds[i].name, g_arr_holds[i].site);
     }
   }
@@ -291,7 +356,7 @@ static void arr_frozen_trap_at(void *arr, int32_t op, int32_t site) {
 static void arr_frozen_trap(void *arr, int32_t op) {
   int i;
   for (i = g_arr_hold_n - 1; i >= 0; i--) {
-    if (*g_arr_holds[i].slot == arr) {
+    if (!g_arr_holds[i].walk && *g_arr_holds[i].slot == arr) {
       avant_trap_frozen_call(op, g_arr_holds[i].name, g_arr_holds[i].site);
     }
   }

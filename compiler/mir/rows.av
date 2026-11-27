@@ -168,13 +168,18 @@ fn rw_helper_keeps(name: String): Bool {
   if name == "avant_array_set_ptr" || name == "avant_array_copy" || name == "avant_array_reverse" {
     return false
   }
+  if name.starts_with("avant_array_sort_") {
+    // A sort keeps the sizes (loops.av's list) but moves the elements:
+    // an Array(String)'s row at a fixed index is another string after it.
+    return false
+  }
   if mir_lv_keeps_sizes(name) {
     return true
   }
   if name.starts_with("avant_buf_") {
     return true
   }
-  keep = ["avant_array_push_i32", "avant_array_push_i64", "avant_array_reserve", "avant_array_freeze", "avant_array_thaw", "avant_array_hold", "avant_array_unhold", "avant_array_frozen_at"]
+  keep = ["avant_array_push_i32", "avant_array_push_i64", "avant_array_reserve", "avant_array_freeze", "avant_array_thaw", "avant_array_hold", "avant_array_unhold", "avant_array_frozen_at", "avant_array_walk_begin", "avant_array_walk_end", "avant_array_walk_check"]
   for k in keep {
     if name == k {
       return true

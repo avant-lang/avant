@@ -775,9 +775,26 @@ fn main {
 
 - **`..` excludes its end** (`for i in 1..n` never reaches `n`); **`..=` includes it** (`for i in 1..=n` ends with `n`, even the largest `Int`, without overflow).
 - The bounds are evaluated once. The loop variable is a new name, only inside the loop: a name that already exists there (a local, a parameter, an outer loop's variable) is a compile error, since the loop would otherwise assign it at every step and leave its last value behind; give the loop's variable a name of its own. Two loops one after the other may use the same name. `break`, `continue` and `return` work as in `while`.
-- **Over an array of structs the loop variable is the element itself**, in place: `p.x = 1`, `p.pos.x += 1` and a method that changes its receiver (`p.step()`) change the element in the array, as a *class* element's field changes its object. A copy is still a copy (`q = p`, an argument, `ys.push(p)`). While the loop runs, the array's size and order cannot change through its own name (`xs.push`, `pop`, `clear`, `reserve`, `sort` and `reverse` there are compile errors; collect the changes and apply them after the loop); a change through another name that removes the element stops the program at the variable's next use, as a bad index does. A method call on the variable (`p.step(b)`) that may reach the array freezes it for the call ([Structs](#structs)). `p = other` replaces the element in the array, as `xs[i] = other` does. The variable cannot be captured by a lambda or a task (copy it first: `q = p`). The parameter of `each`, `any` and `all` over an array of structs is the same place.
+- **Over an array of structs the loop variable is the element itself**, in place: `p.x = 1`, `p.pos.x += 1` and a method that changes its receiver (`p.step()`) change the element in the array, as a *class* element's field changes its object. A copy is still a copy (`q = p`, an argument, `ys.push(p)`). While the loop runs, the array's size and order cannot change through its own name (`xs.push`, `pop`, `clear`, `reserve`, `sort` and `reverse` there are compile errors; collect the changes and apply them after the loop); a change through another name that removes the element stops the program at the variable's next use, as a bad index does, and a reorder through another name stops it at the reorder, as for a walk over plain values (below). A method call on the variable (`p.step(b)`) that may reach the array freezes it for the call ([Structs](#structs)). `p = other` replaces the element in the array, as `xs[i] = other` does. The variable cannot be captured by a lambda or a task (copy it first: `q = p`). The parameter of `each`, `any` and `all` over an array of structs is the same place.
 - **Any other loop variable cannot be assigned** (it is a fresh copy at each step): `i = 5` and `x += 1` are compile errors. Store through an index (`xs[i] = v`), or use `while` for a range that skips or repeats steps.
-- A walk over an array of plain values (numbers, strings, classes; `for`, `each`, `any`, `all`) reads each element when it reaches it, and reads the size again at each step: an element pushed during the walk is visited, and a `pop` or `clear` ends the walk sooner. A `sort` or `reverse` of the walked array through its own name inside the walk is a compile error (the walk would read some elements twice and miss others); through another name (`ys = xs`, then `ys.sort()` in the walk of `xs`) it is not detected yet, with the same effect; sort before or after the loop.
+- A walk over an array of plain values (numbers, strings, classes; `for`, `each`, `any`, `all`) reads each element when it reaches it, and reads the size again at each step: an element pushed during the walk is visited, and a `pop` or `clear` ends the walk sooner. A reorder of the walked array (`sort`, `sort_by`, `reverse`, `shuffle`, `insert`, `delete_at`, `try_delete_at`, `delete_if`) through its own name inside the walk is a compile error (the walk would read some elements twice and miss others); through another name (`ys = xs`, then `ys.sort()` in the walk of `xs`, or a function given `xs` that sorts it) it stops the program at the reorder, naming the walk (`avant runtime: sort of an array while a walk of it at main.av:4:3 runs: …`); reorder before or after the loop, or walk a copy (`xs.dup()`). The same holds for `find`, `index_of`, `min_by`, `max_by` and `delete_if`, which walk too. Where the compiler can show that nothing the body runs can reorder an array of the walked type (it reorders no array that may be one, and hands values that may hold one only to functions that reorder none, at any depth), the walk costs nothing; elsewhere it costs two runtime calls per walk, not per element.
+
+<!-- check: trap -->
+```avant
+fn main {
+  xs = [3, 1, 2]
+  ys = xs
+  for x in xs {
+    ys.sort()
+    puts(x)
+  }
+}
+```
+
+<!-- check: stderr -->
+```text
+avant runtime: sort of an array while a walk of it at main.av:4:3 runs: the walk reads the elements by their positions, so it would read some twice and miss others; reorder it before or after the walk, or walk a copy (dup()) at main.av:5:7
+```
 
 ```avant
 struct Ball {
@@ -1735,7 +1752,7 @@ A slice traps unless `0 <= a <= b <= size` (`avant runtime: slice 2..5 out of ra
 - `xs.join(sep)` joins an `Array(String)` ([String operations](#string-operations)).
 - No `map`, `select` or `reduce` is built in yet: write a loop, or a three-line generic function ([Lambdas](#lambdas)).
 - `sort` and `sorted` are stable: elements neither of which comes before the other keep their order (with a lambda, one that says whether `a` comes strictly first, `a.x < b.x`, never `<=`).
-- A sort with a lambda (and `sort_by`) is a merge sort that takes the runs already in order as they are, a strictly descending run reversed: at most about n log2 n comparisons, n - 1 on input already in order or strictly descending, and a scratch of half the array, allocated only when two runs merge. A lambda that is no order (`a <= b`, an answer at random) leaves the elements in some order and never loses one.
+- A sort with a lambda (and `sort_by`) is a merge sort that takes the runs already in order as they are, a strictly descending run reversed: at most about n log2 n comparisons, n - 1 on input already in order or strictly descending, and a scratch of half the array, allocated only when two runs merge. A lambda that is no order (`a <= b`, an answer at random) leaves the elements in some order and never loses one. A comparator that removes elements of the array it sorts in place, through another name (a `pop` or a `clear`), stops the program after that comparison (`avant runtime: an element was removed from an Array while a sort with a comparator of it ran …`): a comparator only compares.
 - Those builtins (but `parallel`) take a function too, by its name or as a variable holding one: `xs.each(show)`, `xs.any(is_big)`, `xs.sort(by_age)` run the same loop with one call of it per element; a lambda written there is inlined instead.
 - One spelling each: `delete_if` (no `retain`), `unique` (no in-place twin), `delete_at` (no `remove`).
 - The lambdas given to `each`, `any`, `all`, `find`, `index_of`, `min_by`, `max_by`, `delete_if`, `sort` and `parallel` are compiled as inlined loops; `return` in one ends that element's turn, and a `for` leaves early ([Lambdas given to builtins](#lambdas-given-to-builtins)).

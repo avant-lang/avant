@@ -310,6 +310,12 @@ pub class Expr {
   // buf_new, a `for` over s.fields() slicing each field), which may name
   // a prelude twin a program may not write.
   pub derived: Bool = false
+  // A walk of an Array by a builtin with a block (`each`, `any`, `all`,
+  // `find`, `index_of`, `min_by`, `max_by`, `delete_if`) whose body the
+  // checker proved cannot reach the Array through another name
+  // (checker/places.av walk_proven): the lowering then leaves out the
+  // walk's mark. False, the default, keeps the mark.
+  pub walk_proven: Bool = false
   pub mod_name: String = ""
   pub splice: Expr? = nil
   // A comparison the checker resolved to a function: op_fn() when `resolved` is a function of both operands (an
@@ -384,6 +390,11 @@ pub class Stmt {
   // (mir lower_while), after the deferred blocks of the body have run;
   // its `continue`s get no step of their own (parser for_advance).
   pub latch: Int = 0
+  // A `for` over an Array whose body the checker proved cannot reach the
+  // Array through another name (checker/places.av walk_proven): the
+  // lowering then leaves out the walk's mark. False, the default, keeps
+  // the mark.
+  pub walk_proven: Bool = false
 
   fn initialize(kind: Int, loc: Location) {
     self.kind = kind

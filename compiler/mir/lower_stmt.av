@@ -339,7 +339,7 @@ pub fn (lw: MirLower) scope_end(mark: Int) {
     h = lw.lw_ffi.pins[top]
     lw.lw_ffi.pins.pop()
     lw.lw_ffi.pin_depth.pop()
-    if h <= mir_defer_base() {
+    if h <= mir_defer_base() && !mir_is_walk_entry(h) {
       st = lw.lw_ffi.defers[mir_defer_base() - h]
       lw.lw_ffi.defers.pop()
       if !lw.failed() && lw.open_now() {
@@ -422,6 +422,23 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   if lw.failed() || !lw.open_now() {
     return
   }
+  mk = -1
+  if mir_stmt_walk_marked(st) {
+    // The walk's mark (lower_arr.av), on the hidden local holding the
+    // walked Array.
+    if pt = st.pre[0].target, v = st.pre[0].value {
+      aty = lw.ety(v)
+      if lw.failed() {
+        return
+      }
+      h = lw.var_find(pt.ident, aty)
+      if h < 0 {
+        lw.refuse(st.loc, "a walk without its array's local")
+        return
+      }
+      mk = lw.walk_mark_begin(true, h, st.loc)
+    }
+  }
   head = lw.lw_b.block()
   lw.at(st.loc)
   lw.lw_b.goto(head)
@@ -440,6 +457,7 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   }
   if st.latch > 0 && (st.for_kind == 1 || st.for_kind == 2) {
     lw.lower_latched(st, head, body, exit)
+    lw.walk_mark_end(mk, st.loc)
     return
   }
   lw.lw_heads.push(head)
@@ -451,6 +469,7 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   lw.lw_heads.pop()
   lw.lw_exits.pop()
   lw.lw_b.at(exit)
+  lw.walk_mark_end(mk, st.loc)
 }
 
 // The body of a `for` whose body holds a `defer` (parser parse_for): the

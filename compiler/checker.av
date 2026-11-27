@@ -346,6 +346,11 @@ pub class Checker {
   pub copy_calls: Array(Expr) = []
   pub copy_call_names: Array(String) = []
   pub copy_call_kinds: Array(Int) = []
+  // The walks whose proof waits for its callees' summaries
+  // (checker/places.av check_walk_proofs).
+  pub walk_pending: Array(WalkPending) = []
+  // ty_may_reach's answers for the walks' proofs, by the two types' texts.
+  pub walk_reach: Hash(String, Bool) = Hash(String, Bool).new()
   pub witness_note: String = ""
   pub impls: Array(ImplFact)
   pub sig_params: Array(Ty)
@@ -1326,6 +1331,9 @@ pub class Checker {
         loop_region_end(region_stamp, region_uses, region_kills)
       }
       cap_kill_assigned_in(stmt.body)
+      if stmt.for_kind == 2 && !self.has_err() {
+        note_for_walk_proof(stmt)
+      }
       pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
       pop_loop_facts(saved_facts)
       if at_tail && !expected.is_void() {

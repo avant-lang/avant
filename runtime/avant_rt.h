@@ -514,6 +514,12 @@ void avant_array_frozen_at(void *arr, int32_t op, int32_t site);
  * program with such calls that spawns: traps when p is an element of an
  * array this thread's call holds and a task reads too. */
 void avant_array_recv_store(void *p, const char *site);
+/* A walk's mark (avant_array.c): slot is a slot holding the walked
+ * array; check traps when a walk of this thread holds arr, for a reorder
+ * (op, AVANT_FROZEN_*) at site. */
+void avant_array_walk_begin(void **slot, const char *site);
+void avant_array_walk_end(void **slot);
+void avant_array_walk_check(void *arr, int32_t op, const char *site);
 /* What a frozen array refuses: the operation avant_trap_frozen names. */
 #define AVANT_FROZEN_PUSH 0
 #define AVANT_FROZEN_POP 1
@@ -613,6 +619,9 @@ __attribute__((noreturn, cold)) void avant_trap_frozen(int32_t op);
 __attribute__((noreturn, cold)) void avant_trap_frozen_at(int32_t op, int32_t site);
 __attribute__((noreturn, cold)) void avant_trap_frozen_call(int32_t op, const char *name, const char *site);
 __attribute__((noreturn, cold)) void avant_trap_frozen_hash(int32_t op);
+/* A reorder (op, AVANT_FROZEN_*) at site of an Array a walk of this
+ * thread holds, the walk at walk (avant_array.c, the walk's mark). */
+__attribute__((noreturn, cold)) void avant_trap_walk_reorder(int32_t op, const char *walk, const char *site);
 /* `with` on a poisoned mutex. */
 __attribute__((noreturn, cold)) void avant_trap_poisoned(void);
 __attribute__((noreturn, cold)) void avant_trap_poisoned_at(int32_t site);

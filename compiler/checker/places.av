@@ -1000,3 +1000,673 @@ pub fn (checker_self: Checker) note_for_position(stmt: Stmt) {
     }
   }
 }
+
+// ---- the walk's proof
+//
+// A walk over an Array reads each element by its position; a reorder of
+// that Array during the walk (a sort, a sort_by, a reverse, a shuffle, an
+// insert, a delete_at, a try_delete_at or a delete_if) would make it read
+// some elements twice and miss others, and make a place name another
+// element. Through the walked name it is refused (refuse_walk_change);
+// through another name it is found at run time: the walk marks its Array
+// for its duration (one entry on the thread's stack of holds,
+// runtime/avant_array.c) and every reorder asks whether a walk of this
+// thread holds the Array, trapping if so. A push, a pop or a clear stays
+// allowed, with the meaning the walk gives it (an element pushed is
+// visited, a pop or a clear ends the walk sooner); so do element stores,
+// which change values, not positions. Other threads need no mark: an
+// Array reaches another task only frozen (a capture), copied (a channel)
+// or inside a Mutex's block.
+//
+// The mark is left out where the checker proves that nothing the body
+// runs can reorder an Array of the walked type, whatever names it holds.
+// An Array is reordered only by a reorder (a builtin's, or a generic
+// verb's such as `shuffle`), by code a call runs, or by code a builtin
+// runs unseen (an element's ==, hash, compare, to_s, a for's next). So the
+// proof reads the checked body once (place uses already written as
+// indexes) and holds when:
+// - no reorder in the body has a receiver whose type may lead to the
+//   walked Array's type (ty_may_reach: an Array(Int) may be the walked
+//   Array(Int); an Array(String) or a class holding none cannot);
+// - no call in the body is of a function value (what the value captured
+//   may lead anywhere);
+// - every call into Avant code (a function, a method, an operator's or a
+//   formatting method) given a value whose type may lead to the walked
+//   Array's type, and every call without a written receiver where `self`
+//   may (it may be the method's implicit receiver), is of a function that
+//   may not reorder an Array of that type;
+// - when a builtin, an index or an operator of the body is given such a
+//   value, no method a builtin may run unseen may reorder an Array of
+//   that type.
+// A body that gives no such value to any call is proven at once; the
+// others are answered once every function is checked, by the callees'
+// summaries (below, check_walk_proofs, which also hold every method a
+// builtin may run unseen to the rule, since a callee's own builtins may
+// run them); until then the walk keeps
+// the mark, and a walk the checker never proves (one written by the
+// compiler after checking, a copy of the tree not checked again) keeps it
+// for good, since the flag's default is "not proven". A module has no
+// variables, so a call reaches only what it is given.
+
+// A `for` over an Array, its body checked: the proof, waiting on the loop
+// for the callees' summaries.
+pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
+  stmt.walk_proven = false
+  if stmt.pre.size < 2 {
+    return
+  }
+  if pa = stmt.pre[0].target, at = checker_self.lookup(pa.ident), at.is_array() {
+    p = checker_self.walk_proof(stmt.body, at, av_reorders)
+    if p.ok && p.callees.size == 0 && !p.hooks {
+      stmt.walk_proven = true
+    } else if p.ok {
+      w = WalkPending.new(at, p.callees)
+      w.stmt = stmt
+      checker_self.walk_pending.push(w)
+    }
+  }
+}
+
+// A builtin's walk of an Array with a block (`each`, `any`, `all`,
+// `find`, `index_of`, `min_by`, `max_by`, `delete_if`), its block
+// checked: the proof, waiting on the call.
+pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array: Ty, elem: Ty) {
+  expr.walk_proven = false
+  p = checker_self.walk_proof(b.body, array, av_reorders)
+  if p.ok && p.callees.size == 0 && !p.hooks {
+    expr.walk_proven = true
+  } else if p.ok {
+    w = WalkPending.new(array, p.callees)
+    w.expr = expr
+    checker_self.walk_pending.push(w)
+  }
+}
+
+// An in-place sort's comparator, its block checked: the sort reads the
+// array's size once, so a comparator that removed elements of the array
+// through another name would leave it reading emptied slots, and the
+// lowering tests the size after each comparison (mir/lower_sort.av
+// sort_cmp). The test is left out when the comparator's body cannot
+// shrink an Array of the sorted type: the walk's proof with the shrinks
+// (pop, clear, delete_at, try_delete_at, delete_if) in place of the
+// reorders, proven at once only (no call given a value of that type, no
+// builtin's hook: the callees' summaries are of reorders).
+pub fn (checker_self: Checker) note_sort_proof(expr: Expr, b: Block, array: Ty) {
+  expr.walk_proven = false
+  p = checker_self.walk_proof(b.body, array, av_shrinks)
+  expr.walk_proven = p.ok && p.callees.size == 0 && !p.hooks
+}
+
+// A walk proven but for the callees' summaries: its loop or its call, the
+// walked Array's type and the functions its body hands a value of a type
+// that may lead to it.
+pub class WalkPending {
+  pub arr: Ty
+  pub callees: Array(String)
+  pub stmt: Stmt? = nil
+  pub expr: Expr? = nil
+
+  fn initialize(arr: Ty, callees: Array(String)) {
+    self.arr = arr
+    self.callees = callees
+  }
+}
+
+pub class WalkProof {
+  pub arr: Ty
+  pub self_reach: Bool = false
+  pub ok: Bool = true
+  // The functions given a value whose type may lead to the Array's: the
+  // proof holds only if none of them may reorder such an Array.
+  pub callees: Array(String) = []
+  // A builtin, an index or an operator of the body may run a method of the
+  // program unseen on a value whose type may lead to the Array's: the
+  // proof then waits for those methods' summary too.
+  pub hooks: Bool = false
+  // ty_may_reach's answers (Checker.walk_reach): the walked type's text
+  // and the other type's, joined.
+  pub reach: Hash(String, Bool)
+  pub arr_key: String = ""
+  // The changes the proof looks for (array_verbs.av bits): a walk's,
+  // the reorders; a sort's comparator's, the shrinks.
+  pub verbs: Int = 0
+
+  fn initialize(arr: Ty, reach: Hash(String, Bool)) {
+    self.arr = arr
+    self.reach = reach
+    self.arr_key = mangle_ty(arr)
+  }
+}
+
+// The body's part of the proof of a walk over an Array of type arr.
+pub fn (checker_self: Checker) walk_proof(body: Array(Stmt), arr: Ty, verbs: Int): WalkProof {
+  p = WalkProof.new(arr, checker_self.walk_reach)
+  p.verbs = verbs
+  if type.ty_has_var(arr) {
+    // A generic body's Array may be any instance's: proven per instance.
+    p.ok = false
+    return p
+  }
+  if st = checker_self.self_ty {
+    p.self_reach = wp_reaches(p, st)
+  }
+  wp_stmts(p, body)
+  p
+}
+
+fn wp_reaches(p: WalkProof, t: Ty): Bool {
+  if wp_flat(t) {
+    return false
+  }
+  wp_reaches_cached(p.reach, p.arr, p.arr_key, t)
+}
+
+fn wp_reaches_cached(cache: Hash(String, Bool), arr: Ty, arr_key: String, t: Ty): Bool {
+  if wp_flat(t) {
+    return false
+  }
+  key = "${arr_key} ${mangle_ty(t)}"
+  if got = cache.get(key) {
+    return got
+  }
+  r = wp_reaches_ty(arr, t)
+  cache[key] = r
+  r
+}
+
+// A type that holds no reference at all.
+fn wp_flat(t: Ty): Bool {
+  t.is_integer() || t.is_float() || t.is_bool() || t.is_string() || t.is_bytes() || t.is_void() || t.is_nil() || t.is_enum() || t.is_module() || t.is_buf()
+}
+
+fn wp_reaches_ty(arr: Ty, t: Ty): Bool {
+  if wp_flat(t) {
+    // No reference to an Array (ty_may_reach's first answers), without
+    // the list of the types seen.
+    return false
+  }
+  seen: Array(String) = []
+  ty_may_reach(t, arr, seen)
+}
+
+// Whether the value of e may be or lead to an Array of the walked type (a
+// value without a type may).
+fn wp_gives(p: WalkProof, e: Expr): Bool {
+  if t = e.ty {
+    return wp_reaches(p, t)
+  }
+  true
+}
+
+fn wp_stmts(p: WalkProof, body: Array(Stmt)) {
+  i = 0
+  while i < body.size && p.ok {
+    wp_stmt(p, body[i])
+    i += 1
+  }
+}
+
+fn wp_stmt(p: WalkProof, s: Stmt) {
+  wp_opt(p, s.expr)
+  wp_opt(p, s.target)
+  wp_opt(p, s.value)
+  wp_opt(p, s.cond)
+  wp_stmts(p, s.pre)
+  wp_stmts(p, s.then_body)
+  wp_stmts(p, s.else_body)
+  wp_stmts(p, s.body)
+}
+
+fn wp_opt(p: WalkProof, e: Expr?) {
+  if x = e {
+    wp_expr(p, x)
+  }
+}
+
+// The operands of a call into Avant code but its receiver.
+fn wp_operands(e: Expr): Array(Expr) {
+  out: Array(Expr) = []
+  if o = e.object {
+    out.push(o)
+  }
+  if l = e.left {
+    out.push(l)
+  }
+  if r = e.right {
+    out.push(r)
+  }
+  if x = e.inner {
+    out.push(x)
+  }
+  out.concat(e.args)
+  out.concat(e.field_exprs)
+  for pt in e.parts {
+    if pe = pt.expr {
+      out.push(pe)
+    }
+  }
+  out
+}
+
+fn wp_expr(p: WalkProof, e: Expr) {
+  if !p.ok {
+    return
+  }
+  k = e.kind
+  if k == ex_call || (k == ex_field && e.method_call) {
+    name = e.callee
+    recv = e.receiver
+    if k == ex_field {
+      name = e.ident
+      recv = e.object
+    }
+    if array_verb_has(name, p.verbs) {
+      if r = recv {
+        if wp_gives(p, r) {
+          p.ok = false
+          return
+        }
+      }
+    }
+    tv = array_verb_of_template(e.callee)
+    if tv.size > 0 && array_verb_has(tv, p.verbs) {
+      if e.args.size == 0 || wp_gives(p, e.args[0]) {
+        p.ok = false
+        return
+      }
+    }
+    if k == ex_call && e.indirect {
+      // A function value's call: what it captured may lead anywhere.
+      p.ok = false
+      return
+    }
+  }
+  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || (k == ex_field && e.method_call)) {
+    // A builtin, an index or an operator: it may run an element's ==,
+    // hash, compare or to_s on what it is given.
+    if r0 = e.receiver {
+      if wp_gives(p, r0) {
+        p.hooks = true
+      }
+    }
+    for o0 in wp_operands(e) {
+      if wp_gives(p, o0) {
+        p.hooks = true
+      }
+    }
+  }
+  if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
+    // A call into Avant code (a bare method name included): what it is
+    // given, it may reorder.
+    given = false
+    if r2 = e.receiver {
+      if !e.type_call && wp_gives(p, r2) {
+        given = true
+      }
+    } else if p.self_reach && (k == ex_call || k == ex_name) {
+      // Maybe a method of self, called without `self.`.
+      given = true
+    }
+    for o in wp_operands(e) {
+      if wp_gives(p, o) {
+        given = true
+      }
+    }
+    if given {
+      p.callees.push(e.resolved)
+    }
+  }
+  wp_opt(p, e.left)
+  wp_opt(p, e.right)
+  wp_opt(p, e.object)
+  wp_opt(p, e.cond)
+  wp_opt(p, e.receiver)
+  wp_opt(p, e.inner)
+  wp_opt(p, e.size_expr)
+  wp_opt(p, e.splice)
+  for a in e.args {
+    wp_expr(p, a)
+  }
+  for x in e.elems {
+    wp_expr(p, x)
+  }
+  for f in e.field_exprs {
+    wp_expr(p, f)
+  }
+  for pt in e.parts {
+    wp_opt(p, pt.expr)
+  }
+  for c in e.cases {
+    wp_stmts(p, c.body)
+  }
+  wp_stmts(p, e.else_body)
+  if bl = e.block {
+    wp_stmts(p, bl.body)
+  }
+}
+
+// ---- the callees' summaries
+//
+// A function may reorder an Array of type T when its body reorders a
+// receiver whose type may lead to T (a builtin's reorder, a generic
+// verb's), calls a function value (what it captured may lead anywhere),
+// or calls a function that may (or one the summary does not know). The
+// set is closed over the callers, per T, from the functions that reorder
+// directly. The functions a builtin runs for an element without a call
+// in the tree (an `==`, a `hash`, a `compare`, a `to_s`, a `next`) are
+// asked too: when any of them may reorder an Array of type T, no walk
+// over T is proven by a summary. A constructor (`T.new`) is its
+// `initialize` (field defaults reach no existing Array: they cannot read
+// self, and a module has no variables).
+
+pub class WalkSummary {
+  pub fns: Array(Function) = []
+  pub index: Hash(String, Int) = Hash(String, Int).new()
+  // The owners of the program's initialize methods.
+  pub init_owners: Array(String) = []
+  // Per function: its callees' indexes (-1 for a name not known, -2 for
+  // a constructor that runs no initialize), the
+  // types of the receivers it reorders, whether it calls a function value.
+  pub calls: Array(Array(Int)) = []
+  pub rtys: Array(Array(Ty)) = []
+  pub unknown: Array(Bool) = []
+  // The callers of each function.
+  pub callers: Array(Array(Int)) = []
+  // Per T (by its text): whether each function may reorder an Array of T,
+  // and whether no function a builtin runs unseen may.
+  pub answers: Hash(String, Array(Bool)) = Hash(String, Array(Bool)).new()
+  pub hooks_ok: Hash(String, Bool) = Hash(String, Bool).new()
+  // The functions that may reorder an Array of any type, and those with a
+  // reorder of their own.
+  pub base: Array(Bool) = []
+  pub reorders: Array(Int) = []
+  // The methods a builtin may run unseen.
+  pub hook_fns: Array(Int) = []
+
+  fn initialize {
+  }
+}
+
+fn ws_add(ws: WalkSummary, f: Function) {
+  if f.generic || f.emit_name.size == 0 || ws.index.has(f.emit_name) {
+    return
+  }
+  if ws_hook(f.name) || ws_hook(f.shown_name) {
+    ws.hook_fns.push(ws.fns.size)
+  }
+  ws.index[f.emit_name] = ws.fns.size
+  ws.fns.push(f)
+  if f.name == "initialize" && f.owner.size > 0 {
+    ws.init_owners.push(f.owner)
+  }
+}
+
+// The function a call's resolved name runs.
+fn ws_find(ws: WalkSummary, name: String): Int {
+  if i = ws.index.get(name) {
+    return i
+  }
+  if name.ends_with("__new") {
+    base = name[0..name.size - 5]
+    if j = ws.index.get("${base}__initialize") {
+      return j
+    }
+    for owner in ws.init_owners {
+      if base.contains(owner) {
+        // An initialize this name may run under another spelling.
+        return -1
+      }
+    }
+    // A type without initialize: its fields' defaults, which reach no
+    // Array that exists already.
+    return -2
+  }
+  -1
+}
+
+// What one function's body does: its calls, its reorders.
+class WsScan {
+  pub calls: Array(String) = []
+  pub rtys: Array(Ty) = []
+  pub unknown: Bool = false
+
+  fn initialize {
+  }
+}
+
+fn ws_stmts(sc: WsScan, body: Array(Stmt)) {
+  for st in body {
+    ws_stmt(sc, st)
+  }
+}
+
+fn ws_stmt(sc: WsScan, s: Stmt) {
+  ws_opt(sc, s.expr)
+  ws_opt(sc, s.target)
+  ws_opt(sc, s.value)
+  ws_opt(sc, s.cond)
+  ws_stmts(sc, s.pre)
+  ws_stmts(sc, s.then_body)
+  ws_stmts(sc, s.else_body)
+  ws_stmts(sc, s.body)
+}
+
+fn ws_opt(sc: WsScan, e: Expr?) {
+  if x = e {
+    ws_expr(sc, x)
+  }
+}
+
+fn ws_reorder_ty(sc: WsScan, r: Expr?) {
+  if x = r {
+    if t = x.ty {
+      sc.rtys.push(t)
+      return
+    }
+  }
+  sc.unknown = true
+}
+
+fn ws_expr(sc: WsScan, e: Expr) {
+  k = e.kind
+  if k == ex_call || (k == ex_field && e.method_call) {
+    name = e.callee
+    recv = e.receiver
+    if k == ex_field {
+      name = e.ident
+      recv = e.object
+    }
+    if array_verb_has(name, av_reorders) {
+      ws_reorder_ty(sc, recv)
+    }
+    tv = array_verb_of_template(e.callee)
+    if tv.size > 0 && array_verb_has(tv, av_reorders) {
+      if e.args.size > 0 {
+        ws_reorder_ty(sc, e.args[0])
+      } else {
+        sc.unknown = true
+      }
+    }
+    if k == ex_call && e.indirect {
+      sc.unknown = true
+    }
+  }
+  if e.resolved.size > 0 && k != ex_lambda && !e.indirect && k != ex_const_ref {
+    sc.calls.push(e.resolved)
+  }
+  ws_opt(sc, e.left)
+  ws_opt(sc, e.right)
+  ws_opt(sc, e.object)
+  ws_opt(sc, e.cond)
+  ws_opt(sc, e.receiver)
+  ws_opt(sc, e.inner)
+  ws_opt(sc, e.size_expr)
+  ws_opt(sc, e.splice)
+  for a in e.args {
+    ws_expr(sc, a)
+  }
+  for x in e.elems {
+    ws_expr(sc, x)
+  }
+  for f in e.field_exprs {
+    ws_expr(sc, f)
+  }
+  for pt in e.parts {
+    ws_opt(sc, pt.expr)
+  }
+  for c in e.cases {
+    ws_stmts(sc, c.body)
+  }
+  ws_stmts(sc, e.else_body)
+  if bl = e.block {
+    ws_stmts(sc, bl.body)
+  }
+}
+
+fn ws_build(ws: WalkSummary) {
+  for f in ws.fns {
+    sc = WsScan.new()
+    ws_stmts(sc, f.body)
+    ids: Array(Int) = []
+    for c in sc.calls {
+      ids.push(ws_find(ws, c))
+    }
+    if sc.rtys.size > 0 {
+      ws.reorders.push(ws.calls.size)
+    }
+    ws.calls.push(ids)
+    ws.rtys.push(sc.rtys)
+    ws.unknown.push(sc.unknown)
+    none: Array(Int) = []
+    ws.callers.push(none)
+  }
+  for i in 0..ws.fns.size {
+    for j in ws.calls[i] {
+      if j >= 0 {
+        ws.callers[j].push(i)
+      }
+    }
+  }
+}
+
+// Adds f and every function that calls it, deep, to may.
+fn ws_close(ws: WalkSummary, may: Array(Bool), seeds: Array(Int)) {
+  todo: Array(Int) = []
+  for f in seeds {
+    if !may[f] {
+      may[f] = true
+      todo.push(f)
+    }
+  }
+  q = 0
+  while q < todo.size {
+    g = todo[q]
+    q += 1
+    for c in ws.callers[g] {
+      if !may[c] {
+        may[c] = true
+        todo.push(c)
+      }
+    }
+  }
+}
+
+// Whether each function may reorder an Array of type t: those that call a
+// function value or a function not known, for any t (computed once), and
+// those that reorder a receiver whose type may lead to t, with every
+// caller of either.
+fn ws_answers(ws: WalkSummary, t: Ty, cache: Hash(String, Bool)): Array(Bool) {
+  key = mangle_ty(t)
+  if got = ws.answers.get(key) {
+    return got
+  }
+  if ws.base.size == 0 {
+    for i in 0..ws.fns.size {
+      ws.base.push(false)
+    }
+    seeds: Array(Int) = []
+    for i in 0..ws.fns.size {
+      m = ws.unknown[i]
+      for j in ws.calls[i] {
+        if j == -1 {
+          m = true
+        }
+      }
+      if m {
+        seeds.push(i)
+      }
+    }
+    ws_close(ws, ws.base, seeds)
+  }
+  may: Array(Bool) = []
+  may.concat(ws.base)
+  seeds2: Array(Int) = []
+  for f in ws.reorders {
+    if !may[f] {
+      for rt in ws.rtys[f] {
+        if wp_reaches_cached(cache, t, key, rt) {
+          seeds2.push(f)
+          break
+        }
+      }
+    }
+  }
+  ws_close(ws, may, seeds2)
+  ws.answers[key] = may
+  may
+}
+
+fn ws_hook(name: String): Bool {
+  name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=" || name == "hash" || name == "compare" || name == "to_s" || name == "next" || name == "equals"
+}
+
+pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
+  if checker_self.walk_pending.size == 0 || checker_self.any_err() {
+    return
+  }
+  ws = WalkSummary.new()
+  for f in fns {
+    ws_add(ws, f)
+  }
+  for ms in checker_self.methods {
+    ws_add(ws, ms.node)
+  }
+  for f2 in checker_self.pending {
+    ws_add(ws, f2)
+  }
+  ws_build(ws)
+  for w in checker_self.walk_pending {
+    may = ws_answers(ws, w.arr, checker_self.walk_reach)
+    key = mangle_ty(w.arr)
+    ok = true
+    if h = ws.hooks_ok.get(key) {
+      ok = h
+    } else {
+      for i in ws.hook_fns {
+        if may[i] {
+          ok = false
+          break
+        }
+      }
+      ws.hooks_ok[key] = ok
+    }
+    if ok {
+      for c in w.callees {
+        j = ws_find(ws, c)
+        if j == -1 || (j >= 0 && may[j]) {
+          ok = false
+          break
+        }
+      }
+    }
+    if ok {
+      if st = w.stmt {
+        st.walk_proven = true
+      }
+      if ex = w.expr {
+        ex.walk_proven = true
+      }
+    }
+  }
+  checker_self.walk_pending = []
+}

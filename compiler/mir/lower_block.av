@@ -340,6 +340,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
   head = b.block()
@@ -357,6 +358,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   zero
 }
 
@@ -375,6 +377,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
   res = b.temp(mt_bool)
   b.assign(b.pl(res), b.rv_use(b.c_bool(!is_any)))
   i = b.temp(mt_i32)
@@ -407,6 +410,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   b.copy_local(res)
 }
 
@@ -824,6 +828,7 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
   i = b.temp(mt_i32)
@@ -859,6 +864,7 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   b.copy_local(d)
 }
 
@@ -894,6 +900,7 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
   // The best element so far, as the result (nil until the first).
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
@@ -960,6 +967,7 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   b.copy_local(d)
 }
 
@@ -979,6 +987,8 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   }
   lw.at(e.loc)
   lw.frozen_check(h, mir_frozen_delete_if(), e.loc)
+  lw.walk_reorder_check(h, mir_frozen_delete_if(), e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
   w = b.temp(mt_i32)
   b.assign(b.pl(w), b.rv_use(b.c_i32(0)))
   i = b.temp(mt_i32)
@@ -1011,6 +1021,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   et = lw.elem_of(aty)
   if b.types.ref_carrying(et) {
     n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))
