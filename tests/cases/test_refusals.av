@@ -1,0 +1,108 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The checker's refusals, one program each: every file of tests/refusals/
+// (a NAME.av, or a NAME/ directory whose main.av is the root, for a
+// refusal that needs a module) is a program the checker must refuse, with
+// what it must say written at the top:
+//
+//   // refused: TEXT     the message holds TEXT (one line per text)
+//   // at: LINE:COL      the first error is there (optional)
+//
+// Each is checked by `dump --check` (the front end and the checker, no
+// code): status 1, every TEXT in what it printed, the place when given.
+// The programs were written for the refusal sites no other test file
+// reached: a site skipped in the checker (the mutation campaign) makes its
+// program's check fail. About 3 ms a program.
+
+class Refusal {
+  pub name: String = ""
+  pub root: String = ""
+  pub texts: Array(String) = []
+  pub at: String = ""
+}
+
+fn header(path: String, r: Refusal) {
+  body = fs.read(path) ?? ""
+  for ln in body.split("\n") {
+    if ln.starts_with("// refused: ") {
+      r.texts.push(ln[12..])
+    } else if ln.starts_with("// at: ") {
+      r.at = ln[7..]
+    } else if !ln.starts_with("//") && ln.size > 0 {
+      break
+    }
+  }
+}
+
+fn refusals(root: String): Array(Refusal) {
+  out: Array(Refusal) = []
+  names = fs.list("${root}/tests/refusals") ?? empty_strs()
+  names.sort()
+  for nm in names {
+    r = Refusal.new()
+    r.name = nm
+    if fs.is_dir("${root}/tests/refusals/${nm}") {
+      r.root = "${root}/tests/refusals/${nm}/main.av"
+    } else if nm.ends_with(".av") {
+      r.root = "${root}/tests/refusals/${nm}"
+    } else {
+      continue
+    }
+    header(r.root, r)
+    out.push(r)
+  }
+  out
+}
+
+fn test_refusals(c: Checks) {
+  c.suite("tests/cases/test_refusals.av")
+  compiler = process.env("AVANT_COMPILER") ?? ""
+  if compiler.size == 0 {
+    c.skip("the refusals", "AVANT_COMPILER is not set")
+    return
+  }
+  root = cwd_here()
+  dir = scratch_dir()
+  rs = refusals(root)
+  c.expect(rs.size > 0, "tests/refusals holds the programs (${rs.size})")
+  jobs: Array(HJob) = []
+  for i in 0..rs.size {
+    jobs.push(HJob.new(compiler, ["dump", "--check", rs[i].root], "${dir}/r${i}.log"))
+  }
+  run_waves(jobs)
+  for i in 0..rs.size {
+    r = rs[i]
+    out = fs.read(jobs[i].log) ?? ""
+    ok = jobs[i].code == 1 && r.texts.size > 0
+    missing = ""
+    for t in r.texts {
+      if !out.contains(t) {
+        ok = false
+        missing = t
+      }
+    }
+    if r.at.size > 0 && !out.contains("${r.root}:${r.at}\n") {
+      ok = false
+      missing = "at ${r.at}"
+    }
+    if ok {
+      c.expect(true, "${r.name}: refused")
+    } else {
+      first = out.split("\n")[0]
+      c.expect(false, "${r.name}: refused (status ${jobs[i].code}; missing: ${missing}; said: ${first})")
+    }
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_refusals(c)
+  c.finish()
+}
