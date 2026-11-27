@@ -422,12 +422,12 @@ __attribute__((noinline, cold)) static int32_t array_grow_last(int32_t ncap, int
   return ncap;
 }
 
-/* Below this room a doubling stays within one object's storage for
- * elements of up to 64 bytes, so the ordinary growth compares the room
- * once a doubling, as it did before the storage's ceiling was counted;
- * a wider element type past the storage is refused by the allocation
- * (avant_alloc's trap). */
-#define ARRAY_GROW_FAST_MAX (1 << 25)
+/* Below this many bytes of room a doubling stays within one object's
+ * storage (at most 4294967295 bytes) for any element size, so the
+ * ordinary growth compares the room's bytes once a doubling; past it the
+ * last doublings stop at the exact ceiling (array_grow_last), for an
+ * element of any width. */
+#define ARRAY_GROW_FAST_BYTES (1ull << 31)
 
 /* min_cap is checked against the ceiling here, before anything is
  * allocated: every growth comes through this one. */
@@ -437,7 +437,7 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
   }
   int32_t ncap = a->cap ? a->cap : 4;
   while (ncap < min_cap) {
-    if (ncap > ARRAY_GROW_FAST_MAX) {
+    if ((uint64_t)ncap * elem_size >= ARRAY_GROW_FAST_BYTES) {
       ncap = array_grow_last(ncap, min_cap, elem_size);
       break;
     }
