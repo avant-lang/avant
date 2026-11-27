@@ -109,10 +109,12 @@ static uint64_t hs_stall_reports;
 
 /* AVANT_GC_VERIFY=1: the handshake has waited
  * gc_heap.set.stall_ms for the threads still running. Each is reported
- * with its kernel thread id, its name, and its innermost Avant frame (the
- * innermost generated function's frame record on its chain, and what
- * lies above it: user C's frames from avant_gc_enter, runtime C's
- * scopes); the collection keeps waiting. A running thread that does not
+ * with its kernel thread id, its name, and the innermost frame record a
+ * generated function linked on its chain, with what lies above it (user
+ * C's frames from avant_gc_enter, runtime C's scopes); the collection
+ * keeps waiting. A generated function with no root slot links no record,
+ * so the function named may be a caller of the one that called the C
+ * (the report says so). A running thread that does not
  * arrive runs C that blocks or loops without avant_gc_native_begin/end
  * around it (or a long loop that has no safepoint, a leaf, rule 5). The
  * chain is read while that thread runs: it is stuck below its innermost
@@ -157,8 +159,9 @@ static void hs_report_stalled(uint64_t waited_ns) {
     if (gen) {
       fprintf(stderr,
               "avant gc verify: a collection has waited %.1f s for thread %d (%s) to reach a safepoint; it is running, "
-              "and its innermost Avant frame is a generated function's frame record at %p (%u root slots; %u C frame(s) "
-              "and %u runtime scope(s) above it, stack %p-%p): C called from there blocks or loops without "
+              "and the innermost generated function with a frame record on its chain has it at %p (%u root slots; %u C "
+              "frame(s) and %u runtime scope(s) above it, stack %p-%p): C called from that function, or from a function "
+              "it calls that keeps no frame record (one with no root slot), blocks or loops without "
               "avant_gc_native_begin/end around it (the collection keeps waiting)\n",
               (double)waited_ns / 1e9, t->tid, name, (const void *)gen, gc_frame_slot_count(gen), above_c, above_scope,
               t->stack_lo,
