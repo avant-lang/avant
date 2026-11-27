@@ -13,6 +13,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/random.h>
 
 /* The collection driver and its policy (moved from
  * avant_rt.c): initialization from the environment (the settings,
@@ -157,6 +158,21 @@ static const char *const retired_knobs[] = {
 static void gc_tune_read(void);
 #endif
 
+/* The check modes' hole poison (gc_poison_checked): 64 random bits, from
+ * the kernel's generator (or, failing it, the clock and an address mixed),
+ * never zero, which is what a zeroed word holds. */
+static uint64_t hole_poison_draw(void) {
+  uint64_t v = 0;
+  if (getrandom(&v, sizeof v, GRND_NONBLOCK) != (ssize_t)sizeof v) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    v = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)(uintptr_t)&v;
+    v *= 0x9e3779b97f4a7c15ULL;
+    v ^= v >> 29;
+  }
+  return v ? v : 0x9e3779b97f4a7c15ULL;
+}
+
 static void gc_settings_read(GcSettings *s) {
   size_t i;
   /* Sizes in MiB stay below 2^44 so the byte count fits (1 << 20 GiB). */
@@ -172,6 +188,9 @@ static void gc_settings_read(GcSettings *s) {
   s->stats = env_bool("AVANT_GC_STATS", 0);
   s->stress = env_bool("AVANT_GC_STRESS", 0);
   s->walk = s->stats | s->verify | s->stress;
+  if (s->verify | s->stress) {
+    s->hole_poison = hole_poison_draw();
+  }
   s->stall_ms = env_u64("AVANT_GC_VERIFY_STALL_MS", 10000, 0, 1ull << 40);
 #ifdef AVANT_GC_TUNE
   gc_tune_read();

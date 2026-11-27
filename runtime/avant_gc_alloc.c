@@ -583,6 +583,7 @@ static void inline_check(const AvantHeader *h) {
   uint32_t id = h->type_id;
   size_t nw = (size_t)h->size / sizeof(uint64_t);
   const uint64_t *w = (const uint64_t *)payload_of((AvantHeader *)h);
+  const uint64_t poison = gc_heap.set.hole_poison;
   size_t i;
   if (id != AVANT_TYPE_BYTES && id != AVANT_TYPE_PTRS) {
     const TypeMap *m;
@@ -594,8 +595,17 @@ static void inline_check(const AvantHeader *h) {
       gc_die("avant gc verify: the inline allocation sequence left a header whose type has reference words past the object's size");
     }
   }
+  /* A string born tagged (AVANT_FLAG_STRMETA, the runtime's own inline
+   * allocation: avant_rt.h, avant_alloc_try_inline) is never zeroed: its
+   * caller writes its bytes, or leaves the object behind when it fails
+   * (a refused decode); no sequence that zeroes made it, so its words are
+   * not read for the poison. Every object the inline sequence of
+   * generated code makes is born without the tag. */
+  if (id == AVANT_TYPE_BYTES && (h->flags & AVANT_FLAG_STRMETA)) {
+    return;
+  }
   for (i = 0; i < nw; i++) {
-    if (w[i] == GC_POISON_WORD) {
+    if (w[i] == poison) {
       gc_die("avant gc verify: the inline allocation sequence left a payload word it did not zero");
     }
   }

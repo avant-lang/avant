@@ -1314,6 +1314,10 @@ typedef struct GcSettings {
    * handshake that has waited this long for a thread to reach a safepoint
    * reports it and keeps waiting; 10000 by default, 0 never. */
   uint64_t stall_ms;
+  /* verify or stress: the word a hole holds until something is allocated
+   * in it (gc_poison_checked), drawn at random when the settings are
+   * read. */
+  uint64_t hole_poison;
 } GcSettings;
 
 /* The proof that the old heap is unchanged (avant_gc_proof.c holds the
@@ -2518,15 +2522,28 @@ static inline void gc_poison(void *p, size_t n) {
   }
 }
 /* Under either check mode (AVANT_GC_VERIFY=1 or AVANT_GC_STRESS=1): a
- * hole handed to the young cursor (young_note_hole) is filled with
- * GC_POISON before anything is allocated in it, so that a payload word
- * an allocation sequence failed to zero still holds the poison when
- * inline_walk reads the run; and under the verifier the lines a young
- * sweep frees in a block it keeps are filled too, and must still hold
- * it when they become allocatable again (gc_verify_held_lines). */
+ * hole handed to the young cursor (young_note_hole) is filled with the
+ * hole poison before anything is allocated in it, so that a payload word
+ * an allocation sequence failed to zero still holds it when inline_walk
+ * reads the run. The hole poison is a word drawn at random when the
+ * settings are read (gc_heap.set.hole_poison), not a fixed pattern: a
+ * program's own data may be any bytes (a string of 0xdb bytes, a field
+ * whose 64 bits are some constant), and a fixed pattern let such data
+ * stop a correct program, while no program can aim at a word it cannot
+ * know (one word of data matches it with odds of 2^-64). A missed
+ * zeroing leaves the drawn word, which the check finds as it found the
+ * fixed one. (Under the verifier the lines a young sweep frees in a
+ * block it keeps are filled with GC_POISON and must still hold it when
+ * they become allocatable again, gc_verify_held_lines: free lines, which
+ * no correct program writes.) N is a whole number of lines. */
 static inline void gc_poison_checked(void *p, size_t n) {
   if (gc_heap.set.verify | gc_heap.set.stress) {
-    memset(p, GC_POISON, n);
+    uint64_t *w = (uint64_t *)p;
+    uint64_t v = gc_heap.set.hole_poison;
+    size_t i;
+    for (i = 0; i < n / sizeof(uint64_t); i++) {
+      w[i] = v;
+    }
   }
 }
 
