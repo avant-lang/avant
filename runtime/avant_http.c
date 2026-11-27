@@ -5440,8 +5440,11 @@ static void ws_client_fail(WsClient *c, int code) {
  * lock, so a reader holding the mutex could miss the change it waited
  * for. */
 static void ws_client_process(WsClient *c) {
-  if (c->failed) {
-    /* Nothing more is read once the connection has failed. */
+  if (c->failed || c->close_clean) {
+    /* Nothing more is read once the connection has failed or the
+     * server's close frame has come (RFC 6455 5.5.1: nothing follows it);
+     * the frames after a close were read as messages, and a second
+     * close as another end. */
     return;
   }
   for (;;) {
@@ -5521,6 +5524,11 @@ static void ws_client_process(WsClient *c) {
         c->closed = 1;
         pthread_mutex_unlock(&c->mu);
         ws_client_inbox_push(c, 0, 1, NULL, 0);
+        if (c->len > frame_len) {
+          memmove(c->buf, c->buf + frame_len, c->len - frame_len);
+        }
+        c->len -= frame_len;
+        return;
       } else if (opcode == 0 || !fin) {
         /* A fragment: ws_frame_next has checked that it begins a message
          * or continues the one begun, and that the message stays within
