@@ -1217,9 +1217,18 @@ def stat(line, key):
     return 0
 
 
+import threading
+
+# HEAP_MATRIX_FIRST=1: the first red run stops the others (a planted defect
+# needs one red cell, not all of them); the cells not run are counted.
+STOP = threading.Event()
+
+
 def run_prog(job):
     import subprocess
     prog, cellnames, out, compiler, modes = job
+    if STOP.is_set():
+        return [(name, m, "skipped", "after the first red run") for name in cellnames for m in modes]
     exe = os.path.join(out, "bin", prog)
     src = os.path.join(OUT, prog + ".av")
     env = {k: v for k, v in os.environ.items() if k not in GC_VARS}
@@ -1237,6 +1246,9 @@ def run_prog(job):
             fh.write(detail)
         return [(name, m, "red", "compile failed") for name in cellnames for m in modes]
     for name in cellnames:
+        if STOP.is_set():
+            res.extend((name, m, "skipped", "after the first red run") for m in modes)
+            continue
         res.extend(run_one(name, exe, env, out, modes))
     try:
         os.remove(exe)
@@ -1288,6 +1300,9 @@ def run_one(name, exe, env, out, modes):
             with open(f"{log}.{m}", "w") as fh:
                 fh.write(f"status {code}\n--- stdout\n{so[:20000]}\n--- stderr\n{se[:20000]}\n")
         res.append((name, m, "red" if why else "green", why))
+        if why and os.environ.get("HEAP_MATRIX_FIRST") == "1":
+            STOP.set()
+            break
     return res
 
 
@@ -1333,12 +1348,14 @@ def run(args):
             rows.extend(res)
     wall = time.time() - t0
     red = [r for r in rows if r[2] == "red"]
+    skipped = [r for r in rows if r[2] == "skipped"]
     with open(os.path.join(out, "results.tsv"), "w") as fh:
         for r in rows:
             fh.write("\t".join(r) + "\n")
     cells_red = sorted({r[0] for r in red})
     summary = [f"heap-matrix: {len(progs)} programs, {len(names)} cells x {len(modes)} modes ({','.join(modes)}): "
-               f"{len(rows) - len(red)} green, {len(red)} red, {len(cells_red)} red cells; {wall:.0f} s on {jobs} jobs"]
+               f"{len(rows) - len(red) - len(skipped)} green, {len(red)} red, {len(cells_red)} red cells"
+               + (f", {len(skipped)} not run after the first red" if skipped else "") + f"; {wall:.0f} s on {jobs} jobs"]
     for r in red:
         summary.append(f"red: {r[0]} [{r[1]}] {r[3]}")
     with open(os.path.join(out, "summary.txt"), "w") as fh:

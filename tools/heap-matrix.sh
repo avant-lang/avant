@@ -19,7 +19,9 @@
 # Settings: AVANT_COMPILER, the compiler (default bin/avant-c-llvm, C');
 # AVANT_ROOT, as for any compile (a runtime copy with a planted defect, say);
 # HEAP_MATRIX_FLAGS, compile flags (--debug, --release; default none, the
-# compile command's default); HEAP_MATRIX_JOBS, the cells at once (default LEDGER_CPUS when ledger run
+# compile command's default); HEAP_MATRIX_FIRST=1, stop at the first red
+# run (the rest are counted as not run: a planted defect needs one);
+# HEAP_MATRIX_JOBS, the programs at once (default LEDGER_CPUS when ledger run
 # granted CPUs, else 4). Every collector variable of the caller's
 # environment is unset first, so a mode is exactly the one it names.
 # Status 0 when every run is green, 1 when one is red, 2 on a usage error.
