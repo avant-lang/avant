@@ -934,13 +934,12 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
     /* The next search starts where this match ended, or one byte past an
      * empty match, as Regex.matches steps: an empty match found ahead of
      * `start` (`$` on "ab": at 2 from 0) was found again from its own
-     * position and counted twice. */
+     * position and counted twice. A match starts at or after `start`, so
+     * this one compare also moves past an empty match at `start` (and
+     * past a match that would end before it starts, \K's). */
     next = ov[1];
-    if (ov[0] == ov[1]) {
-      next = ov[1] + 1;
-    }
-    if (next <= start) {
-      next = start + 1;
+    if (next <= ov[0]) {
+      next = ov[0] + 1;
     }
     start = next;
   }
