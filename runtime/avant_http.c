@@ -472,6 +472,46 @@ char *avant_http_param_at(const char *data, const char *name, avant_int index) {
   return avant_str_empty();
 }
 
+/* The index of the first header at or after `from` named `name` (without
+ * case), -1 when there is none: Headers.get_all walks the set once with
+ * it. */
+avant_int avant_http_header_next(const char *data, const char *name, avant_int from) {
+  size_t name_len = avant_str_n(name);
+  uint32_t count = packed_count(data, avant_str_n(data));
+  const uint32_t *words = (const uint32_t *)(const void *)data;
+  const char *raw;
+  uint32_t i;
+  if (!data || from < 0 || (uint64_t)from >= count) {
+    return -1;
+  }
+  raw = packed_raw(data, count);
+  for (i = (uint32_t)from; i < count; i++) {
+    if (ascii_ieq(raw + words[1 + i * 4], words[1 + i * 4 + 1], name, name_len)) {
+      return (avant_int)i;
+    }
+  }
+  return -1;
+}
+
+/* As avant_http_header_next, the name compared exactly (Params.get_all). */
+avant_int avant_http_param_next(const char *data, const char *name, avant_int from) {
+  size_t name_len = avant_str_n(name);
+  uint32_t count = packed_count(data, avant_str_n(data));
+  const uint32_t *words = (const uint32_t *)(const void *)data;
+  const char *raw;
+  uint32_t i;
+  if (!data || from < 0 || (uint64_t)from >= count) {
+    return -1;
+  }
+  raw = packed_raw(data, count);
+  for (i = (uint32_t)from; i < count; i++) {
+    if (words[1 + i * 4 + 1] == name_len && memcmp(raw + words[1 + i * 4], name, name_len) == 0) {
+      return (avant_int)i;
+    }
+  }
+  return -1;
+}
+
 char *avant_http_header_name_at(const char *data, avant_int index) {
   size_t n = avant_str_n(data);
   uint32_t count = packed_count(data, n);

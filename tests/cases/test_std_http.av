@@ -107,6 +107,19 @@ fn client_round(port: Int, out: sync.Channel(String)): Int {
   } else {
     out.send("untyped=ERR")
   }
+  // A fragment right after the authority left an empty target (the
+  // request line "GET  HTTP/1.1", answered 400): it is cut before the
+  // "/" default now.
+  if resp = http.get("${base}#top") {
+    out.send("fragment=${resp.status}:${body_text(resp)}")
+  } else {
+    out.send("fragment=ERR")
+  }
+  if resp = http.get("${base}?k=v#top") {
+    out.send("fragment-query=${resp.status}:${body_text(resp)}")
+  } else {
+    out.send("fragment-query=ERR")
+  }
   if resp = http.get("${base}/__stop") {
   }
   0
@@ -292,6 +305,31 @@ fn param_cases(c: Checks) {
   c.eq_int(p.count(), 9, "empty pieces are skipped")
   c.eq_str("${p.name_at(3) ?? "-"}=${p.value_at(3) ?? "-"}", "x y=1 2", "parameters keep their order")
   c.eq_int(Request.build("GET", "/s").params().count(), 0, "no query, no parameters")
+  // get_all looked each value up from the first parameter, so a name
+  // repeated n times took time in n squared (100,000 repeats about 25 s);
+  // it walks the parameters once now, and Headers.get_all the same. The
+  // stress collector's pass checks the values on a smaller set.
+  reps = 100000
+  if gc_stress_outer() {
+    reps = 2000
+  }
+  pieces = Buf.new()
+  hdr: Array(Header) = []
+  for i in 0..reps {
+    pieces.push_str("a=${i % 10}&b=x&")
+    if i < 2000 {
+      hdr.push(Header { name: "X-A", value: "${i % 10}" })
+      hdr.push(Header { name: "X-B", value: "y" })
+    }
+  }
+  t0 = now_ms()
+  many = http.Params.parse(pieces.to_s()).get_all("a")
+  took = now_ms() - t0
+  c.eq_str("${many.size} ${many[0]} ${many[1]} ${many[reps - 1]}", "${reps} 0 1 9", "get_all of a name repeated ${reps} times, in order")
+  c.expect(reps < 100000 || took < 5000, "get_all of a name repeated ${reps} times takes one pass (${took} ms)")
+  hs = Request.build("GET", "/", hdr).headers()
+  hall = hs.get_all("x-a")
+  c.eq_str("${hall.size} ${hall[0]} ${hall[1999]} ${hs.get_all("X-B").size} ${hs.get_all("X-C").size}", "2000 0 9 2000 0", "Headers.get_all reads every value once, without case")
   form = http.Params.parse("name=Ada+Lovelace&lang=%E2%9C%93")
   c.eq_str("${form.get("name") ?? "-"}|${form.get("lang") ?? "-"}", "Ada Lovelace|✓", "a form body")
   c.eq_str(http.decode_component("caf%C3%A9+x%2Fy%"), "café+x/y%", "a path segment: %XX decoded, + kept")
@@ -341,6 +379,9 @@ fn test_std_http(c: Checks) {
     server = opened
     server.get("/hello", (req) {
       Response.text("hello http")
+    })
+    server.get("/", (req) {
+      Response.text("root ${req.query() ?? "-"}")
     })
     server.get("/q", (req) {
       Response.text("${req.path}|${req.query() ?? ""}")
@@ -415,6 +456,8 @@ fn test_std_http(c: Checks) {
     want.push("peer=127.0.0.1")
     want.push("json=1:application/json")
     want.push("untyped=204:0")
+    want.push("fragment=200:root -")
+    want.push("fragment-query=200:root k=v")
     i = 0
     while i < want.size {
       if line = out.recv() {

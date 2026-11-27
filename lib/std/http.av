@@ -3,6 +3,7 @@ lib httpc {
   fun avant_http_header_count(data: Bytes): Int
   fun avant_http_header_has(data: Bytes, name: String): Int
   fun avant_http_header_at(data: Bytes, name: String, index: Int): String
+  fun avant_http_header_next(data: Bytes, name: String, from: Int): Int
   fun avant_http_header_name_at(data: Bytes, index: Int): String
   fun avant_http_header_value_at(data: Bytes, index: Int): String
   fun avant_http_req_method(req: Ptr(Void)): String
@@ -18,6 +19,7 @@ lib httpc {
   fun avant_http_decode_component(text: String): String
   fun avant_http_param_has(data: Bytes, name: String): Int
   fun avant_http_param_at(data: Bytes, name: String, index: Int): String
+  fun avant_http_param_next(data: Bytes, name: String, from: Int): Int
   fun avant_http_req_respond(req: Ptr(Void), status: Int, ctype: String, head: String, body: Bytes)
   fun avant_http_req_seq(req: Ptr(Void)): Int
   fun avant_http_req_reply(seq: Int): Int
@@ -101,16 +103,15 @@ pub struct Headers {
     v
   }
 
+  // One pass over the set: each value is found from the one before it
+  // (the i-th was looked for from the first header, which took time in
+  // the square of the count).
   pub fn get_all(name: String): Array(String) {
     out: Array(String) = []
-    i = 0
-    while true {
-      v = httpc.avant_http_header_at(self.data, name, i)
-      if httpc.avant_http_take_status() != 0 {
-        return out
-      }
-      out.push(v)
-      i += 1
+    i = httpc.avant_http_header_next(self.data, name, 0)
+    while i >= 0 {
+      out.push(httpc.avant_http_header_value_at(self.data, i))
+      i = httpc.avant_http_header_next(self.data, name, i + 1)
     }
     out
   }
@@ -164,16 +165,16 @@ pub struct Params {
     v
   }
 
+  // One pass over the parameters, as Headers.get_all: the i-th value was
+  // looked for from the first parameter, so a name repeated n times took
+  // time in n squared (32,000 repeats 2.4 s, a 1 MB form about two
+  // minutes).
   pub fn get_all(name: String): Array(String) {
     out: Array(String) = []
-    i = 0
-    while true {
-      v = httpc.avant_http_param_at(self.data, name, i)
-      if httpc.avant_http_take_status() != 0 {
-        return out
-      }
-      out.push(v)
-      i += 1
+    i = httpc.avant_http_param_next(self.data, name, 0)
+    while i >= 0 {
+      out.push(httpc.avant_http_header_value_at(self.data, i))
+      i = httpc.avant_http_param_next(self.data, name, i + 1)
     }
     out
   }
@@ -1285,12 +1286,11 @@ fn http_parse_url(url: String): UrlParts? {
   if host.size == 0 {
     return nil
   }
+  // The fragment is cut first, then the "/" default applies: cut after
+  // it, a fragment right after the authority (http://host#top) left an
+  // empty target, a request line "GET  HTTP/1.1". std.ws's split_url
+  // reads the same.
   target = tail
-  if target.size == 0 {
-    target = "/"
-  } else if target.starts_with("?") {
-    target = "/${target}"
-  }
   hash = 0
   while hash < target.size {
     if target[hash] == 35 {
@@ -1299,6 +1299,11 @@ fn http_parse_url(url: String): UrlParts? {
     } else {
       hash += 1
     }
+  }
+  if target.size == 0 {
+    target = "/"
+  } else if target.starts_with("?") {
+    target = "/${target}"
   }
   UrlParts { host: host, port: port, authority: authority, target: target }
 }

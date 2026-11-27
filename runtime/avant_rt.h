@@ -870,6 +870,8 @@ avant_int avant_http_take_status(void);
 avant_int avant_http_header_count(const char *data);
 avant_int avant_http_header_has(const char *data, const char *name);
 char *avant_http_header_at(const char *data, const char *name, avant_int index);
+avant_int avant_http_header_next(const char *data, const char *name, avant_int from);
+avant_int avant_http_param_next(const char *data, const char *name, avant_int from);
 char *avant_http_header_name_at(const char *data, avant_int index);
 char *avant_http_header_value_at(const char *data, avant_int index);
 char *avant_http_req_method(void *req);
