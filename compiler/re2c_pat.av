@@ -655,6 +655,13 @@ pub class RePat {
           fail("non-greedy")
           return ""
         }
+        // The loop ends at the first occurrence of the literal, PCRE2's
+        // lazy end only when nothing follows the literal in this scope
+        // (`.*?c(?:c)` on "cacc": PCRE2 lengthens the loop past "c").
+        if i + 2 != merged.size {
+          fail("non-greedy")
+          return ""
+        }
         lit = nxt[1..]
         mid = until_lit(lit)
         if self.bad {
@@ -1361,13 +1368,38 @@ pub class ReShape {
     if j >= items.size {
       return refuse("a lazy loop at the end")
     }
+    // The scanner ends the loop at the first occurrence of what follows
+    // it, which is PCRE2's lazy end only when nothing else follows: so
+    // one or two literal bytes, the end of the pattern after them (with
+    // more, PCRE2 lengthens the loop when the rest fails: `.*?b\Sc` on
+    // "bbac").
+    if items.size - j > 2 {
+      return refuse("a lazy loop followed by more than two bytes")
+    }
     while j < items.size {
-      if items[j].kind != 1 {
+      if items[j].kind != 1 || !literal_set(items[j].set) {
         return refuse("a lazy loop followed by more than bytes")
       }
       j += 1
     }
     true
+  }
+
+  // One byte, or a letter in either case in a caseless pattern.
+  pub fn literal_set(set: Array(Bool)): Bool {
+    n = 0
+    first = -1
+    for i in 0..256 {
+      if set[i] {
+        if n == 0 {
+          first = i
+        } else if !(n == 1 && self.caseless != 0 && (i == first + 32) && first >= 65 && first <= 90) {
+          return false
+        }
+        n += 1
+      }
+    }
+    n >= 1
   }
 
   // A group inside a loop keeps, in PCRE2, what it matched in an earlier

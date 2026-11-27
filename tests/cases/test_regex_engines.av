@@ -356,7 +356,10 @@ fn shapes_program(n: Int): String {
       fl = "true"
     }
     o.push_str("  q${i} = ${av_lit(p)} + \"\"\n")
-    o.push_str("  if l = regex.Regex.compile(${av_lit(p)}, ${fl}) {\n    if r = regex.Regex.compile(q${i}, ${fl}) {\n      d += cmp(${av_lit(p + " " + fl)}, l, r)\n    }\n  }\n")
+    // Each closed after its comparison: a program of more patterns than
+    // the regex cache holds would otherwise end with entries no handle
+    // can free (LeakSanitizer reports them).
+    o.push_str("  if l = regex.Regex.compile(${av_lit(p)}, ${fl}) {\n    if r = regex.Regex.compile(q${i}, ${fl}) {\n      d += cmp(${av_lit(p + " " + fl)}, l, r)\n      r.close()\n    }\n    l.close()\n  }\n")
   }
   o.push_str("  puts(\"differ \${d}\")\n}\n")
   o.to_s()
