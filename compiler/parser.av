@@ -3168,7 +3168,15 @@ pub class Parser {
           }
         } else {
           field = self.take_name_after_dot()
-          if self.current().kind == tk_l_paren {
+          if field.kind != tk_ident {
+            // No name after the dot (refused above): the member ends
+            // here, so what follows (`x.() {}`) never reads a name that
+            // is not there.
+            fa = Expr.new(ex_field, at)
+            fa.object = cur
+            fa.bare_name = field.loc
+            cur = fa
+          } else if self.current().kind == tk_l_paren {
             took_type = false
             qual_pre = qual_of(cur)
             // `xs.each (x) { ... }`: a lambda, never a qualified type's
