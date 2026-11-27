@@ -1085,25 +1085,13 @@ fn ws_target_round(root: String, n: Int, out: sync.Channel(String)) {
   _ = server.join()
 }
 
-// ws.connect (its message limit 1000 bytes) against
-// tests/fixtures/http/ws_bad_server.py in `mode`: what the connection
-// gave, and what the server read back.
-fn ws_bad_round(root: String, mode: String): String {
-  stamp = now_ms()
-  port_file = "${scratch()}/ws-bad-${stamp}-${mode}.port"
-  log = "${scratch()}/ws-bad-${stamp}-${mode}.log"
-  server = spawn {
-    args: Array(String) = []
-    args.push("${root}/tests/fixtures/http/ws_bad_server.py")
-    args.push(mode)
-    args.push(port_file)
-    run_out("/usr/bin/python3", args, log) ?? -1
-  }
-  port = wait_port(port_file)
-  got = ""
-  r = ws.connect("ws://127.0.0.1:${port}/", 5000, 1000)
+// ws.connect (its message limit 1000 bytes) to `port`, the target
+// naming the mode of tests/fixtures/http/ws_bad_server.py: what the
+// connection gave.
+fn ws_bad_client(port: Int, mode: String): String {
+  r = ws.connect("ws://127.0.0.1:${port}/${mode}", 5000, 1000)
   switch r {
-    case e: HttpError { got = e.message.replace("127.0.0.1:${port}", "HOST") }
+    case e: HttpError { e.message.replace("127.0.0.1:${port}", "HOST") }
     case conn: WsConnection {
       msgs = ""
       ended = "open"
@@ -1120,12 +1108,9 @@ fn ws_bad_round(root: String, mode: String): String {
         k += 1
       }
       conn.close()
-      got = "[${msgs}] ${ended}"
+      "[${msgs}] ${ended}"
     }
   }
-  _ = server.join()
-  said = (fs.read(log) ?? "").strip()
-  "${mode}: ${got}; server ${said}"
 }
 
 // The WebSocket client checked its handshake answer by searching the
@@ -1138,20 +1123,42 @@ fn ws_bad_round(root: String, mode: String): String {
 // Connection and Sec-WebSocket-Accept are read as fields (a folded one
 // joined), an extension it did not ask for refused; the client fails the
 // connection with 1002 (protocol), 1007 (not UTF-8) or 1009 (past its
-// max_message), and answers a close with a close. Every mode runs at
-// once, each with a server of its own.
+// max_message), and answers a close with a close. One server answers
+// every mode (one connection each, the target naming it), and the
+// connections are made one after another from this thread: a task per
+// mode, each waiting for a server task of its own, could hold every
+// worker of a small pool while the servers' tasks waited for one.
 fn ws_bad_cases(c: Checks, root: String) {
   modes = ["status-elsewhere", "accept-elsewhere", "accept-wrong", "no-upgrade", "extension", "accept-folded", "rsv", "opcode", "masked", "control-long", "control-cut", "continuation", "utf8", "close-bad", "fragments-over", "single-over", "fragments-ok", "close"]
-  failed = "websocket handshake with HOST failed"
+  failed = "websocket handshake with HOST failed; server answered"
   shut = "[] closed 1006  false; server"
-  wants = ["${failed}; server answered", "${failed}; server answered", "${failed}; server answered", "${failed}; server answered", "${failed}; server answered", "[] closed 1000  true; server close 1000", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1007", "${shut} close 1002", "${shut} close 1009", "${shut} close 1009", "[900,] closed 1000 bye true; server pong,close 1000", "[] closed 1000 bye true; server close 1000"]
-  handles: Array(JoinHandle(String)) = []
+  wants = [failed, failed, failed, failed, failed, "[] closed 1000  true; server close 1000", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1007", "${shut} close 1002", "${shut} close 1009", "${shut} close 1009", "[900,] closed 1000 bye true; server pong,close 1000", "[] closed 1000 bye true; server close 1000"]
+  stamp = now_ms()
+  port_file = "${scratch()}/ws-bad-${stamp}.port"
+  log = "${scratch()}/ws-bad-${stamp}.log"
+  count = modes.size
+  server = spawn {
+    args: Array(String) = []
+    args.push("${root}/tests/fixtures/http/ws_bad_server.py")
+    args.push(port_file)
+    args.push("${count}")
+    run_out("/usr/bin/python3", args, log) ?? -1
+  }
+  port = wait_port(port_file)
+  c.expect(port > 0, "the refusing WebSocket server is listening")
+  gots: Array(String) = []
   for mode in modes {
-    m = mode
-    handles.push(spawn { ws_bad_round(root, m) })
+    gots.push(ws_bad_client(port, mode))
+  }
+  c.eq_int(server.join() ?? -1, 0, "the refusing WebSocket server ends")
+  said = Hash(String, String).new()
+  for line in (fs.read(log) ?? "").split("\n") {
+    if colon = line.index_of(": ") {
+      said[line[..colon]] = line[colon + 2..]
+    }
   }
   for i in 0..modes.size {
-    c.eq_str(handles[i].join() ?? "${modes[i]}: trapped", "${modes[i]}: ${wants[i]}", "the WebSocket client refuses what a server must not send: ${modes[i]}")
+    c.eq_str("${gots[i]}; server ${said[modes[i]] ?? "-"}", wants[i], "the WebSocket client refuses what a server must not send: ${modes[i]}")
   }
 }
 
