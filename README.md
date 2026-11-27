@@ -1748,7 +1748,7 @@ A slice traps unless `0 <= a <= b <= size` (`avant runtime: slice 2..5 out of ra
 | `xs.any (x) { ... }`, `xs.all (x) { ... }` | `Bool`, stopping at the first answer |
 | `xs.parallel (x) { ... }` | a new array, computed [in parallel](#parallel) |
 
-- The element order used by `sort`, `min` and `max` exists for integers, `Float64` (NaN after every number), `String` and `Bytes` (byte order) and `Bool`. Any other element type sorts with a comparator block. On floats, `min` is the smallest number (NaN only when every element is NaN) and `max` is NaN when any element is.
+- The element order used by `sort`, `min` and `max` exists for integers, `Float64` (NaN after every number), `String` and `Bytes` (byte order); `sort` also orders `Bool` (`false` first), which has no `<` and so no `min` or `max` (`all` and `any` say it). Any other element type sorts with a comparator block. On floats, `min` is the smallest number (NaN only when every element is NaN) and `max` is NaN when any element is.
 - `xs.join(sep)` joins an `Array(String)` ([String operations](#string-operations)).
 - No `map`, `select` or `reduce` is built in yet: write a loop, or a three-line generic function ([Lambdas](#lambdas)).
 - `sort` and `sorted` are stable: elements neither of which comes before the other keep their order (with a lambda, one that says whether `a` comes strictly first, `a.x < b.x`, never `<=`).

@@ -713,6 +713,16 @@ pub class Checker {
   pub fn t_buf: Ty { self.resolver.t_buf }
   pub fn t_bytes: Ty { self.resolver.t_bytes }
 
+  // Array.min and Array.max take the order of `<`: a type `sort` orders
+  // but `<` does not (Bool) has neither; any and all say it.
+  pub fn check_min_max_elem(loc: Location, name: String, e: Ty) {
+    if e.is_bool() {
+      fail(loc, "Array.${name} is not defined on Bool, which has no order for <: xs.all (x) { x } says whether every element is true, xs.any (x) { x } whether one is")
+    } else if !is_ordered_ty(e) {
+      fail(loc, "Array.${name} needs an ordered element type")
+    }
+  }
+
   pub fn is_ordered_ty(ty: Ty): Bool {
     if ty.is_integer() {
       return true
@@ -3184,13 +3194,7 @@ pub class Checker {
         if expr.ident == "min" {
           expr.method_call = true
           if e = object.inner {
-            if is_ordered_ty(e) {
-              if e.is_bool() {
-                fail(expr.loc, "Array.min needs an ordered element type")
-              }
-            } else {
-              fail(expr.loc, "Array.min needs an ordered element type")
-            }
+            check_min_max_elem(expr.loc, "min", e)
             return ty_nilable(e)
           }
           return ty_nilable(t_int())
@@ -3198,13 +3202,7 @@ pub class Checker {
         if expr.ident == "max" {
           expr.method_call = true
           if e = object.inner {
-            if is_ordered_ty(e) {
-              if e.is_bool() {
-                fail(expr.loc, "Array.max needs an ordered element type")
-              }
-            } else {
-              fail(expr.loc, "Array.max needs an ordered element type")
-            }
+            check_min_max_elem(expr.loc, "max", e)
             return ty_nilable(e)
           }
           return ty_nilable(t_int())
