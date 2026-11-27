@@ -611,6 +611,87 @@ pub fn (lw: MirLower) mutator_frozen_check(h: Int, op: Int, loc: Location) {
   }
 }
 
+// ---- the walk's mark
+//
+// A walk over an Array whose body the checker could not prove unable to
+// reach the Array through another name (checker/places.av, the walk's
+// proof; Stmt.walk_proven, Expr.walk_proven) marks it for the walk: an
+// entry on the thread's stack of holds (runtime/avant_array.c
+// avant_array_walk_begin) naming a local that holds the Array (its
+// address: a collection that moves the Array rewrites it) and the walk's
+// site. The mark freezes nothing: a push, a pop or a clear keeps the
+// meaning the walk gives it. Every reorder (sort, sort_by, reverse,
+// shuffle, insert, delete_at, try_delete_at, delete_if) asks first
+// whether a walk of this thread holds its Array
+// (avant_array_walk_check), and traps if so, naming the walk. The mark
+// is an entry of the pin stack, so it ends on every way out of the walk,
+// as a pin is unpinned: at the loop's exit (a break goes there), before
+// a return or a `?` that returns, before a lambda's return when the walk
+// is inside an inlined lambda; a trap that ends a task or a handler drops
+// it with the holds (avant_array_hold_drop). Only a program with a marked
+// walk (MModule.walk_marks, set by the pre-walk) asks at its reorders.
+
+// The mark of the walk over the Array in local h, before its first step:
+// its entry, or -1 when the walk needs none.
+pub fn (lw: MirLower) walk_mark_begin(marked: Bool, h: Int, loc: Location): Int {
+  if !marked || lw.failed() || !lw.open_now() {
+    return -1
+  }
+  if !lw.lw_m.walk_marks {
+    lw.refuse(loc, "a walk the pre-walk did not see")
+    return -1
+  }
+  b = lw.lw_b
+  aty = b.func.locals[h].ty
+  lw.at(loc)
+  k = b.temp(aty)
+  b.assign(b.pl(k), b.rv_use(b.copy_local(h)))
+  slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
+  b.call(-1, "avant_array_walk_begin", lw.two(slot, b.str_const(lw.site_text(loc))))
+  lw.lw_ffi.pins.push(mir_walk_base() - k)
+  lw.lw_ffi.pin_depth.push(lw.lw_heads.size)
+  k
+}
+
+// The end of the mark k (walk_mark_begin) at the walk's exit.
+pub fn (lw: MirLower) walk_mark_end(k: Int, loc: Location) {
+  if k < 0 || lw.failed() {
+    return
+  }
+  top = lw.lw_ffi.pins.size - 1
+  if top < 0 || lw.lw_ffi.pins[top] != mir_walk_base() - k {
+    lw.refuse(loc, "a walk's mark that is not the innermost entry")
+    return
+  }
+  lw.lw_ffi.pins.pop()
+  lw.lw_ffi.pin_depth.pop()
+  if lw.open_now() {
+    lw.at(loc)
+    lw.walk_unmark(mir_walk_base() - k)
+  }
+}
+
+// The runtime's end of the mark of pin entry h.
+pub fn (lw: MirLower) walk_unmark(h: Int) {
+  b = lw.lw_b
+  k = mir_walk_base() - h
+  aty = b.func.locals[k].ty
+  slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
+  b.call(-1, "avant_array_walk_end", lw.one(slot))
+}
+
+// A reorder (op, AVANT_FROZEN_*) of the Array in local h: in a program
+// with a marked walk, the question whether a walk of this thread holds
+// it, with the reorder's site for the trap.
+pub fn (lw: MirLower) walk_reorder_check(h: Int, op: Int, loc: Location) {
+  if !lw.lw_m.walk_marks || lw.failed() || !lw.open_now() {
+    return
+  }
+  b = lw.lw_b
+  lw.at(loc)
+  b.call(-1, "avant_array_walk_check", lw.three(b.copy_local(h), b.c_i32(op), b.str_const(lw.site_text(loc))))
+}
+
 // An array verb written as a generic function of the program
 // (checker/verbs.av) changes its array (the first argument) by element
 // stores, which a running element method's freeze lets through: the
@@ -631,6 +712,9 @@ pub fn (lw: MirLower) verb_frozen_check(e: Expr, args: Array(MOperand)) {
   }
   h = lw.hold(args[0], aty)
   lw.frozen_check(h, op, e.loc)
+  if array_verb_has(array_verb_of_template(e.callee), av_reorders) {
+    lw.walk_reorder_check(h, op, e.loc)
+  }
   args[0] = lw.lw_b.copy_local(h)
 }
 
@@ -1056,6 +1140,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     lw.at(e.loc)
     hi = lw.hold(a, aty)
     lw.mutator_frozen_check(hi, mir_frozen_insert(), e.loc)
+    lw.walk_reorder_check(hi, mir_frozen_insert(), e.loc)
     four = lw.two(b.copy_local(hi), ip)
     four.push(lw.elem_size(aty))
     four.push(lw.buf_tid(aty))
@@ -1076,6 +1161,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     hd = lw.hold(a, aty)
     k = lw.hold(ip, mt_int)
     lw.frozen_check(hd, mir_frozen_delete_at(), e.loc)
+    lw.walk_reorder_check(hd, mir_frozen_delete_at(), e.loc)
     pl = lw.seq_place(hd, aty, b.copy_local(k), false)
     got = lw.tmp(et, b.rv_use(b.copy(pl)))
     four = lw.two(b.copy_local(hd), b.copy_local(k))
@@ -1171,6 +1257,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   }
   if name == "reverse" {
     lw.mutator_frozen_check(h2, mir_frozen_reverse(), e.loc)
+    lw.walk_reorder_check(h2, mir_frozen_reverse(), e.loc)
     b.call(-1, "avant_array_reverse", lw.two(b.copy_local(h2), lw.elem_size(aty)))
     return zero
   }
@@ -1194,6 +1281,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     }
     if name == "sort" {
       lw.mutator_frozen_check(h2, mir_frozen_sort(), e.loc)
+      lw.walk_reorder_check(h2, mir_frozen_sort(), e.loc)
       b.call(-1, sf, lw.one(b.copy_local(h2)))
       return zero
     }

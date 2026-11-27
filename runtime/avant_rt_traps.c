@@ -248,6 +248,15 @@ void avant_trap_frozen_at(int32_t op, int32_t site) {
   avant_trap_frozen(op);
 }
 
+/* A reorder of an Array while a walk of it runs (avant_array.c, the
+ * walk's mark): the walk's site in the text, the reorder's as the trap's. */
+void avant_trap_walk_reorder(int32_t op, const char *walk, const char *site) {
+  g_trap_loc = site;
+  trap_head();
+  trap_out("%s of an array while a walk of it at %s runs: the walk reads the elements by their positions, so it would read some twice and miss others; reorder it before or after the walk, or walk a copy (dup())", frozen_op(op), walk ? walk : "?");
+  trap_tail();
+}
+
 void avant_trap_frozen_hash(int32_t op) {
   static const char *names[] = {"a store", "delete", "clear"};
   int by = frozen_by();

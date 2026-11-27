@@ -154,6 +154,9 @@ pub fn (lw: MirLower) prewalk_stmts(body: Array(Stmt), encl: String) {
       lw.prewalk_stmts(st.then_body, encl)
       lw.prewalk_stmts(st.else_body, encl)
     } else if k == st_while {
+      if mir_stmt_walk_marked(st) {
+        lw.lw_m.walk_marks = true
+      }
       lw.prewalk_stmts(st.pre, encl)
       lw.prewalk_opt(st.cond, encl)
       lw.prewalk_stmts(st.body, encl)
@@ -192,6 +195,9 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
   }
   k = e.kind
   if k == ex_call {
+    if mir_call_walk_marked(e) {
+      lw.lw_m.walk_marks = true
+    }
     lw.prewalk_opt(e.inner, encl)
     // The spawn and .parallel records at the old points (decl.av
     // collect_expr): a .parallel's after its receiver, a spawn's before
