@@ -7584,7 +7584,11 @@ pub class Checker {
         result = check_with_body(b, !dropped)
         inline_leave(s)
         if !dropped && !res.is_var() && !self.has_err() {
-          if !ty_assignable(result, res) {
+          if b.body.size == 0 && !res.is_void() {
+            // A written result and nothing to give it: no last
+            // expression to point at.
+            fail(b.loc, "block needs a value")
+          } else if !ty_assignable(result, res) {
             fail(b.body[b.body.size - 1].loc, "the lambda's result is ${res.show()}, its last expression ${result.show()}")
           }
           result = res
