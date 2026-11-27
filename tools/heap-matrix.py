@@ -1034,6 +1034,52 @@ fn check(b: Box, m: Array(Int)): Int {
 }
 """
 
+CALLS_MAKE = """// The runtime's calls that take a String or a Buf and allocate while they
+// hold it: each round pushes the result of a round trip of a long young
+// String (made in the call, held by nothing else), each argument made
+// just before the call (under the stress mode an object two allocations
+// old is old and never moves again), so a reference the call keeps in C
+// without its handle reads a moved or freed copy under the stress mode.
+fn lv(k: Int): String {
+  "v${k}-round-trip-padding-padding-padding-padding-padding-padding-padding-padding"
+}
+
+fn make(n: Int): Box {
+  xs: Array(String) = []
+  for i in 0..n {
+    xs.push(lv(i))
+  }
+  Box.new(xs)
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(i)
+  }
+  m
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size && xs[i] != lv(m[i]) {
+      bad += 1
+    }
+  }
+  bad
+}
+
+fn keep(b: Box, m: Array(Int), c: Int, got: String) {
+  b.c.push(got)
+  m.push(c)
+}
+"""
+
 J = "  j = (r * 5 + 1) % b.c.size\n"
 
 KINDS = {
@@ -1285,6 +1331,28 @@ KINDS = {
         "prims": {
             "chars": ("the container replaced by the chars of its own text",
                       "  t = Buf.new()\n  for x in b.c {\n    t.push_str(x)\n  }\n  b.c = t.to_s().chars()\n", {}),
+        },
+    },
+    "calls": {
+        "desc": "an Array(String) of round-trip results of the runtime's String, Buf, base64 and zlib calls",
+        "import": "import std.base64\nimport std.zlib", "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            'b64': ('to_base64 and from_base64 of a young String',
+                       '  t = lv(c).bytes.to_base64()\n  if raw = t.bytes.from_base64() {\n    keep(b, m, c, String.from_utf8(raw) ?? "")\n  }\n', {}),
+            'b64_into': ('to_base64_into and from_base64_into a Buf',
+                       '  x = lv(c).bytes\n  e = Buf.new()\n  if _ = x.to_base64_into(e) {\n    puts("never")\n  }\n  t = e.to_s().bytes\n  d = Buf.new()\n  if _ = t.from_base64_into(d) {\n    puts("never")\n  }\n  keep(b, m, c, d.to_s())\n', {}),
+            'b64url': ('to_base64_url and from_base64_url of a young String',
+                       '  t = lv(c).bytes.to_base64_url()\n  if raw = t.bytes.from_base64_url() {\n    keep(b, m, c, String.from_utf8(raw) ?? "")\n  }\n', {}),
+            'b64url_into': ('to_base64_url_into and from_base64_url_into a Buf',
+                       '  x = lv(c).bytes\n  e = Buf.new()\n  if _ = x.to_base64_url_into(e) {\n    puts("never")\n  }\n  t = e.to_s().bytes\n  d = Buf.new()\n  if _ = t.from_base64_url_into(d) {\n    puts("never")\n  }\n  keep(b, m, c, d.to_s())\n', {}),
+            'zlib': ('compress and uncompress of a young String',
+                       '  z = lv(c).bytes.compress()\n  if back = z.uncompress(), text = String.from_utf8(back) {\n    keep(b, m, c, text)\n  }\n', {}),
+            'zlib_into': ('compress_into and uncompress_into a Buf',
+                       '  x = lv(c).bytes\n  e = Buf.new()\n  if _ = x.compress_into(e) {\n    puts("never")\n  }\n  t = e.to_bytes()\n  d = Buf.new()\n  if _ = t.uncompress_into(d) {\n    puts("never")\n  }\n  keep(b, m, c, d.to_s())\n', {}),
+            'buf_ops': ('a Buf built by push_bytes of another Buf, a slice and to_buf',
+                       '  x = lv(c).bytes.to_buf()\n  g = Buf.new()\n  g.push_bytes(x)\n  z = g[0..g.size]\n  keep(b, m, c, z.to_s())\n', {}),
+            'slice_push': ('push_slice of a young String into a Buf',
+                       '  t = "pre-${lv(c)}-post"\n  g = Buf.new()\n  g.push_slice(t, 4, t.size - 5)\n  keep(b, m, c, g.to_s())\n', {}),
         },
     },
     "set": {
