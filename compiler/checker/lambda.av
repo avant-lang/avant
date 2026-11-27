@@ -838,8 +838,6 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     // not one its `break` or `continue` can leave.
     saved_loops = checker_self.loop_depth
     checker_self.loop_depth = 0
-    saved_build = checker_self.in_build
-    checker_self.in_build = 0
     i = 0
     while i < b.params.size {
       pty = want.members[i]
@@ -955,7 +953,6 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     checker_self.try_in = saved_try
     checker_self.try_body = saved_body
     checker_self.loop_depth = saved_loops
-    checker_self.in_build = saved_build
     checker_self.pop_lambda()
     if !result_ret.is_void() && result_ret.is_var() {
       checker_self.fail(expr.loc, "cannot infer type argument")
@@ -1692,7 +1689,6 @@ pub fn (checker_self: Checker) check_bound_uses {
 pub class InlineSave {
   pub ret: Ty
   pub loops: Int = 0
-  pub build: Int = 0
   pub try_in: String = ""
   pub try_body: String = ""
   pub entry_void: Bool = false
@@ -1717,7 +1713,6 @@ pub class InlineSave {
 pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): InlineSave {
   s = InlineSave.new(checker_self.return_type)
   s.loops = checker_self.loop_depth
-  s.build = checker_self.in_build
   s.try_in = checker_self.try_in
   s.try_body = checker_self.try_body
   s.entry_void = checker_self.entry_void
@@ -1726,7 +1721,6 @@ pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): In
   s.target = checker_self.inline_target
   checker_self.return_type = res
   checker_self.loop_depth = 0
-  checker_self.in_build = 0
   checker_self.try_in = "a lambda given to ${what}"
   checker_self.try_body = "the lambda"
   checker_self.entry_void = false
@@ -1739,7 +1733,6 @@ pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): In
 pub fn (checker_self: Checker) inline_leave(s: InlineSave) {
   checker_self.return_type = s.ret
   checker_self.loop_depth = s.loops
-  checker_self.in_build = s.build
   checker_self.try_in = s.try_in
   checker_self.try_body = s.try_body
   checker_self.entry_void = s.entry_void
