@@ -14,6 +14,139 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "avant_chaos.h"
+
+/* ---- The chaos points (avant_chaos.h), in the chaos build only.
+ *
+ * The points of this file, by number (the kind of place; each kind
+ * marks every place of it in this file):
+ *   0  before pool_mu is taken (a plain lock or avant_gc_lock)
+ *   1  just after pool_mu is taken
+ *   2  just before or after pool_mu is given up
+ *   3  before a gate bucket's mutex is taken
+ *   4  just after a gate bucket's mutex is taken
+ *   5  just before or after a gate bucket's mutex is given up
+ *   6  before a compare-and-swap or atomic write of a gate's word (the
+ *      lock, the unlock, a waiter or poison bit)
+ *   7  just after a gate word's compare-and-swap or atomic write
+ *   8  before a condition wait (the pool's, a join's, a gate's park)
+ *   9  just after a condition wait returns
+ *  10  before a signal or broadcast (the pool's, a task's end, a gate's)
+ *  11  just after a signal or broadcast
+ *  12  before a thread turns native (avant_gc_native_begin)
+ *  13  just after a thread is back from native (avant_gc_native_end)
+ *  14  before state another thread reads is published or claimed: a job
+ *      queued or taken, a task's end (its handle's task word cleared),
+ *      a pool thread started, the pool size's word
+ *  15  just after such a publish or claim
+ * Channels and Mutexes are Avant code (lib/std/sync.av) over the gates:
+ * their slots are written under the gate's lock, so the gate's points
+ * cover them.
+ *
+ * At each point the thread's own generator (xorshift64*, seeded from the
+ * process's seed and the thread's order of arrival at its first point)
+ * draws a number: one in AVANT_CHAOS_YIELD (default 8) yields the CPU,
+ * one in AVANT_CHAOS_SLEEP (default 256) of the others sleeps up to
+ * AVANT_CHAOS_SLEEP_US microseconds (default 200); 0 turns either off.
+ * The defaults: a yield at one point in eight changes the order of
+ * threads contending on a lock often enough that every path of a gate
+ * (spin, park, wake) is taken in each run of a hammer fixture, while
+ * a point still costs well under a microsecond on average; a sleep
+ * of up to 200 us (longer than a gate's 2 to 4 us spin, shorter than a
+ * scheduler's slice) at one point in 256 lets other threads run whole
+ * operations inside a window (a waiter between its test and its park,
+ * a lock holder between its unlock and its signal), and keeps the
+ * slowdown of the threads fixtures within a few times. AVANT_CHAOS_SEED
+ * sets the process's seed (else the clock and the process id);
+ * AVANT_CHAOS_VERBOSE=1 prints it once on stderr, so a failure can be
+ * run again with it. A thread's order of arrival depends on the
+ * schedule, so a seed makes a run likely, not certain, to repeat.
+ * AVANT_CHAOS_POINTS (a number, 0x for hex) keeps only the points
+ * whose bit is set. Settings are read once, before main (a
+ * constructor: one thread), so a point reads plain words. A point takes
+ * no lock and allocates nothing, so one reached in a signal handler
+ * (none is) would only yield or sleep. */
+#ifdef AVANT_CHAOS
+static uint64_t chaos_seed;
+static uint64_t chaos_yield_n = 8;
+static uint64_t chaos_sleep_n = 256;
+static uint64_t chaos_sleep_us = 200;
+static uint64_t chaos_mask = ~0ull;
+static unsigned chaos_threads;
+static __thread uint64_t chaos_state;
+
+static uint64_t chaos_env(const char *name, uint64_t dflt) {
+  const char *v = getenv(name);
+  char *end = NULL;
+  unsigned long long x;
+  if (!v || !*v) {
+    return dflt;
+  }
+  x = strtoull(v, &end, 0);
+  return (end && *end == 0) ? (uint64_t)x : dflt;
+}
+
+static uint64_t chaos_mix(uint64_t z) {
+  z += 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+__attribute__((constructor)) static void chaos_init(void) {
+  struct timespec ts;
+  const char *verbose = getenv("AVANT_CHAOS_VERBOSE");
+  clock_gettime(CLOCK_REALTIME, &ts);
+  chaos_seed = chaos_env("AVANT_CHAOS_SEED",
+                         chaos_mix((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) ^ (uint64_t)getpid());
+  chaos_yield_n = chaos_env("AVANT_CHAOS_YIELD", chaos_yield_n);
+  chaos_sleep_n = chaos_env("AVANT_CHAOS_SLEEP", chaos_sleep_n);
+  chaos_sleep_us = chaos_env("AVANT_CHAOS_SLEEP_US", chaos_sleep_us);
+  chaos_mask = chaos_env("AVANT_CHAOS_POINTS", chaos_mask);
+  if (verbose && *verbose && strcmp(verbose, "0") != 0) {
+    char line[200];
+    int n = snprintf(line, sizeof line,
+                     "avant chaos: seed %llu, yield 1 in %llu, sleep 1 in %llu up to %llu us, points 0x%llx\n",
+                     (unsigned long long)chaos_seed, (unsigned long long)chaos_yield_n,
+                     (unsigned long long)chaos_sleep_n, (unsigned long long)chaos_sleep_us,
+                     (unsigned long long)chaos_mask);
+    if (n > 0) {
+      ssize_t w = write(2, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+      (void)w;
+    }
+  }
+}
+
+void avant_chaos_point(int where) {
+  uint64_t x = chaos_state;
+  uint64_t r;
+  if (!((chaos_mask >> (where & 63)) & 1)) {
+    return;
+  }
+  if (__builtin_expect(x == 0, 0)) {
+    unsigned k = __atomic_add_fetch(&chaos_threads, 1, __ATOMIC_RELAXED);
+    x = chaos_mix(chaos_seed ^ ((uint64_t)k * 0xD1B54A32D192ED03ull));
+    if (x == 0) {
+      x = 1;
+    }
+  }
+  x ^= x >> 12;
+  x ^= x << 25;
+  x ^= x >> 27;
+  chaos_state = x;
+  r = x * 0x2545F4914F6CDD1Dull;
+  if (chaos_yield_n && (r >> 32) % chaos_yield_n == 0) {
+    sched_yield();
+  } else if (chaos_sleep_n && chaos_sleep_us && ((r >> 8) & 0xFFFFFF) % chaos_sleep_n == 0) {
+    struct timespec ts;
+    uint64_t us = 1 + (r & 0xFFFFFFull) % chaos_sleep_us;
+    ts.tv_sec = (time_t)(us / 1000000);
+    ts.tv_nsec = (long)(us % 1000000) * 1000;
+    nanosleep(&ts, NULL);
+  }
+}
+#endif
+
 /*
  * Bounded pool shared by spawn and .parallel.
  * The bound is the program's chosen thread count (avant_chosen_threads:
@@ -366,7 +499,9 @@ static void *worker_main(void *p);
 static void pool_kick(void) {
   if (pool_resuming > 0) {
     if (pool_running < pool_bound) {
+      AVANT_CHAOS_POINT(10);
       pthread_cond_signal(&resume_cv);
+      AVANT_CHAOS_POINT(11);
     }
     return;
   }
@@ -374,7 +509,9 @@ static void pool_kick(void) {
     return;
   }
   if (pool_idle > 0) {
+    AVANT_CHAOS_POINT(10);
     pthread_cond_signal(&queue_cv);
+    AVANT_CHAOS_POINT(11);
     return;
   }
   if (pool_starting > 0) {
@@ -383,9 +520,11 @@ static void pool_kick(void) {
   }
   if (pool_threads < pool_limit) {
     pthread_t th;
+    AVANT_CHAOS_POINT(14);
     if (pthread_create(&th, NULL, worker_main, NULL) != 0) {
       die_task("pool thread");
     }
+    AVANT_CHAOS_POINT(15);
     pthread_detach(th);
     pool_threads++;
     pool_starting++;
@@ -403,6 +542,7 @@ static void pool_kick(void) {
 }
 
 static void enqueue_one(Job *job) {
+  AVANT_CHAOS_POINT(14);
   job->next = NULL;
   job->prev = queue_tail;
   job->queued = 1;
@@ -412,6 +552,7 @@ static void enqueue_one(Job *job) {
     queue_head = job;
   }
   queue_tail = job;
+  AVANT_CHAOS_POINT(15);
 }
 
 static void enqueue(Job *job) {
@@ -422,6 +563,7 @@ static void enqueue(Job *job) {
 /* Takes a queued job off the queue (pool_mu held): the head, for a
  * worker, or one a nested join runs in place. */
 static void unlink_job(Job *job) {
+  AVANT_CHAOS_POINT(14);
   if (job->prev) {
     job->prev->next = job->next;
   } else {
@@ -437,6 +579,7 @@ static void unlink_job(Job *job) {
   if (job->kind == 1) {
     job->task->job = NULL;
   }
+  AVANT_CHAOS_POINT(15);
 }
 
 /* The worker's task is about to wait on a gate (a bucket's mutex may be
@@ -446,10 +589,14 @@ static void pool_block(void) {
     return;
   }
   pool_blocked = 1;
+  AVANT_CHAOS_POINT(0);
   pthread_mutex_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   pool_running--;
   pool_kick();
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
 }
 
 /* The gate call that waited is done (no bucket's mutex held): the task
@@ -459,15 +606,21 @@ static void pool_resume(void) {
     return;
   }
   pool_blocked = 0;
+  AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   pool_resuming++;
   while (pool_running >= pool_bound) {
+    AVANT_CHAOS_POINT(8);
     avant_gc_cond_wait(&resume_cv, &pool_mu);
+    AVANT_CHAOS_POINT(9);
   }
   pool_resuming--;
   pool_running++;
   pool_kick();
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
 }
 
 /* A task about to wait natively outside a gate (std.process's signal
@@ -494,7 +647,9 @@ void avant_task_wait_end(void) {
 static long g_pool_size;
 
 void avant_set_flag_threads(long n) {
+  AVANT_CHAOS_POINT(14);
   __atomic_store_n(&g_pool_size, n, __ATOMIC_RELEASE);
+  AVANT_CHAOS_POINT(15);
 }
 
 /* std.sync's set_pool_size(n), n in 1..AVANT_POOL_SIZE_MAX (std.sync
@@ -513,7 +668,9 @@ avant_int avant_set_pool_size(avant_int n) {
     if (s & POOL_SIZE_FIXED) {
       return 1;
     }
+    AVANT_CHAOS_POINT(14);
     if (__atomic_compare_exchange_n(&g_pool_size, &s, (long)n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      AVANT_CHAOS_POINT(15);
       return 0;
     }
   }
@@ -576,7 +733,9 @@ avant_int avant_chosen_threads(void) {
 /* The chosen count, fixed from now on (the pool's start, a server's
  * loop count). */
 avant_int avant_pool_size_fix(void) {
+  AVANT_CHAOS_POINT(14);
   __atomic_fetch_or(&g_pool_size, POOL_SIZE_FIXED, __ATOMIC_ACQ_REL);
+  AVANT_CHAOS_POINT(15);
   return avant_chosen_threads();
 }
 
@@ -767,9 +926,12 @@ static long pool_thread_limit(long n) {
 static void ensure_pool(void) {
   long n;
   long i;
+  AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   if (pool_started) {
     pthread_mutex_unlock(&pool_mu);
+    AVANT_CHAOS_POINT(2);
     return;
   }
   pool_started = 1;
@@ -778,12 +940,16 @@ static void ensure_pool(void) {
   pool_limit = pool_thread_limit(n);
   pool_threads = n;
   pool_starting = n;
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
   for (i = 0; i < n; i++) {
     pthread_t th;
+    AVANT_CHAOS_POINT(14);
     if (pthread_create(&th, NULL, worker_main, NULL) != 0) {
       die_task("pool thread");
     }
+    AVANT_CHAOS_POINT(15);
     pthread_detach(th);
   }
 }
@@ -874,17 +1040,23 @@ static void task_end(AvantTask *t) {
     }
     up = t->parent;
     par = t->parent_par;
+    AVANT_CHAOS_POINT(14);
     t->done = 1;
     hd = (AvantJoinHandle *)t->hroot.obj;
     hd->task = NULL;
     avant_gc_task_root_drop(&t->hroot);
+    AVANT_CHAOS_POINT(15);
+    AVANT_CHAOS_POINT(10);
     pthread_cond_broadcast(&t->done_cv);
+    AVANT_CHAOS_POINT(11);
     if (t->waiters == 0) {
       task_free(t);
     }
     if (par) {
       if (--par->remaining == 0) {
+        AVANT_CHAOS_POINT(10);
         pthread_cond_signal(&par->cv);
+        AVANT_CHAOS_POINT(11);
       }
       return;
     }
@@ -895,7 +1067,9 @@ static void task_end(AvantTask *t) {
 /* A .parallel body is done (pool_mu held). */
 static void par_end(ParDone *par) {
   if (--par->remaining == 0) {
+    AVANT_CHAOS_POINT(10);
     pthread_cond_signal(&par->cv);
+    AVANT_CHAOS_POINT(11);
   }
 }
 
@@ -965,9 +1139,14 @@ static void run_task(AvantTask *t) {
   if (t->arg) {
     avant_gc_task_root_drop(&t->root);
   }
+  AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   task_end(t);
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
+  AVANT_CHAOS_POINT(12);
   avant_gc_native_begin();
 }
 
@@ -1008,8 +1187,11 @@ static void run_par(Job *job) {
   }
   cur_task = outer_task;
   cur_par = outer_par;
+  AVANT_CHAOS_POINT(12);
   avant_gc_native_begin();
+  AVANT_CHAOS_POINT(0);
   pthread_mutex_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   if (trapped) {
     if (par->trapped++ == 0 || job->index < par->first) {
       free(par->what);
@@ -1023,7 +1205,9 @@ static void run_par(Job *job) {
     }
   }
   par_end(par);
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
 }
 
 /* A worker is native between jobs (rule 2): it returns to
@@ -1033,6 +1217,7 @@ static void run_par(Job *job) {
  * gc-lint: holds nothing (the job and its task are C memory). */
 static void run_job(Job *job) {
   avant_gc_native_end();
+  AVANT_CHAOS_POINT(13);
   if (job->kind == 1) {
     run_task(job->task);
     free(job);
@@ -1048,11 +1233,15 @@ static void worker_wait(pthread_cond_t *cv, int (*done)(void *), void *what) {
   pool_running--;
   pool_kick();
   while (!done(what)) {
+    AVANT_CHAOS_POINT(8);
     avant_gc_cond_wait(cv, &pool_mu);
+    AVANT_CHAOS_POINT(9);
   }
   pool_resuming++;
   while (pool_running >= pool_bound) {
+    AVANT_CHAOS_POINT(8);
     avant_gc_cond_wait(&resume_cv, &pool_mu);
+    AVANT_CHAOS_POINT(9);
   }
   pool_resuming--;
   pool_running++;
@@ -1072,9 +1261,12 @@ static void *worker_main(void *p) {
    * worker was storing into. */
   /* Native while it waits for a job (rule 2): a collection never waits
    * for an idle worker. */
+  AVANT_CHAOS_POINT(12);
   avant_gc_native_begin();
   /* Plain lock and wait: the thread is native here. */
+  AVANT_CHAOS_POINT(0);
   pthread_mutex_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   pool_starting--;
   for (;;) {
     Job *job;
@@ -1082,7 +1274,9 @@ static void *worker_main(void *p) {
      * gate wait (pool_kick). */
     while (!queue_head || pool_running >= pool_bound || pool_resuming > 0) {
       pool_idle++;
+      AVANT_CHAOS_POINT(8);
       pthread_cond_wait(&queue_cv, &pool_mu);
+      AVANT_CHAOS_POINT(9);
       pool_idle--;
     }
     job = queue_head;
@@ -1090,9 +1284,13 @@ static void *worker_main(void *p) {
     pool_running++;
     /* Another queued job may start too, on another worker. */
     pool_kick();
+    AVANT_CHAOS_POINT(2);
     pthread_mutex_unlock(&pool_mu);
+    AVANT_CHAOS_POINT(2);
     run_job(job);
+    AVANT_CHAOS_POINT(0);
     pthread_mutex_lock(&pool_mu);
+    AVANT_CHAOS_POINT(1);
     pool_running--;
     pool_kick();
   }
@@ -1176,11 +1374,15 @@ void *avant_spawn_h(void *fn, void *arg, void *fail, void *handle) {
   t = task_new(fn, arg, fail);
   avant_gc_task_root_add(&t->hroot, handle);
   ensure_pool();
+  AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   hd = (AvantJoinHandle *)t->hroot.obj;
   hd->task = t;
   task_queue(t);
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
   return hd;
 }
 
@@ -1217,11 +1419,16 @@ static void join_on_worker(AvantJoinHandle **hdp) {
     if (t->job && t->job->queued) {
       Job *job = t->job;
       unlink_job(job);
+      AVANT_CHAOS_POINT(2);
       pthread_mutex_unlock(&pool_mu);
+      AVANT_CHAOS_POINT(2);
       run_task(t);
       free(job);
       avant_gc_native_end();
+      AVANT_CHAOS_POINT(13);
+      AVANT_CHAOS_POINT(0);
       avant_gc_lock(&pool_mu);
+      AVANT_CHAOS_POINT(1);
       continue;
     }
     t->waiters++;
@@ -1246,7 +1453,9 @@ avant_int avant_join(void *handle) {
    * stopping this one). */
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &hd);
+  AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   if (on_worker) {
     join_on_worker(&hd);
   }
@@ -1254,10 +1463,14 @@ avant_int avant_join(void *handle) {
    * and the task is then freed by the last join that waited on it. */
   while ((t = hd->task) != NULL) {
     t->waiters++;
+    AVANT_CHAOS_POINT(8);
     avant_gc_cond_wait(&t->done_cv, &pool_mu);
+    AVANT_CHAOS_POINT(9);
     join_woke(t);
   }
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
   return 0;
 }
 
@@ -1314,7 +1527,9 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
     die_task("out of memory");
   }
   ensure_pool();
+  AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
+  AVANT_CHAOS_POINT(1);
   for (i = 0; i < n; i++) {
     Job *job = &jobs[i];
     job->kind = 2;
@@ -1332,19 +1547,28 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
     for (i = (int32_t)n - 1; i >= 0; i--) {
       if (jobs[i].queued) {
         unlink_job(&jobs[i]);
+        AVANT_CHAOS_POINT(2);
         pthread_mutex_unlock(&pool_mu);
+        AVANT_CHAOS_POINT(2);
         run_par(&jobs[i]);
         avant_gc_native_end();
+        AVANT_CHAOS_POINT(13);
+        AVANT_CHAOS_POINT(0);
         avant_gc_lock(&pool_mu);
+        AVANT_CHAOS_POINT(1);
       }
     }
     worker_wait(&done.cv, par_done, &done);
   } else {
     while (done.remaining > 0) {
+      AVANT_CHAOS_POINT(8);
       avant_gc_cond_wait(&done.cv, &pool_mu);
+      AVANT_CHAOS_POINT(9);
     }
   }
+  AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
+  AVANT_CHAOS_POINT(2);
   pthread_cond_destroy(&done.cv);
   avant_gc_task_root_drop(&done.root);
   free(jobs);
@@ -1528,7 +1752,9 @@ static void gate_settle(GateBucket *b, GateEnt *e, uint64_t *w) {
   GateEnt **p;
   uint64_t clear = (e->lock_waiters > 0 ? 0 : GATE_LWAIT) | (e->cond_waiters > 0 ? 0 : GATE_CWAIT);
   if (clear) {
+    AVANT_CHAOS_POINT(6);
     __atomic_fetch_and(w, ~clear, __ATOMIC_RELAXED);
+    AVANT_CHAOS_POINT(7);
   }
   if (e->lock_waiters > 0 || e->cond_waiters > 0 || e->dead) {
     return;
@@ -1591,8 +1817,12 @@ static inline int gate_spin_over(uint64_t start) {
  * poisoned (whatever its waiter bits). */
 static inline int gate_try(uint64_t *w) {
   uint64_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
-  return !(v & (GATE_LOCKED | GATE_POISON)) &&
-         __atomic_compare_exchange_n(w, &v, v | GATE_LOCKED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+  int ok;
+  AVANT_CHAOS_POINT(6);
+  ok = !(v & (GATE_LOCKED | GATE_POISON)) &&
+       __atomic_compare_exchange_n(w, &v, v | GATE_LOCKED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+  AVANT_CHAOS_POINT(7);
+  return ok;
 }
 
 /* Spins for the lock of the gate at w (the caller running): 1 when it
@@ -1610,7 +1840,9 @@ static int gate_spin_lock(uint64_t *w) {
       return 0;
     }
     if (!(v & GATE_LOCKED)) {
+      AVANT_CHAOS_POINT(6);
       if (__atomic_compare_exchange_n(w, &v, v | GATE_LOCKED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        AVANT_CHAOS_POINT(7);
         return 1;
       }
       continue;
@@ -1624,7 +1856,11 @@ static int gate_spin_lock(uint64_t *w) {
 
 uint64_t avant_gate_new(void) {
   pthread_once(&gate_once, gate_init);
-  return __atomic_add_fetch(&gate_next, 1, __ATOMIC_RELAXED) << 4;
+  uint64_t id;
+  AVANT_CHAOS_POINT(14);
+  id = __atomic_add_fetch(&gate_next, 1, __ATOMIC_RELAXED) << 4;
+  AVANT_CHAOS_POINT(15);
+  return id;
 }
 
 /* The lock past the fast path, without noting it held (the caller does):
@@ -1646,16 +1882,22 @@ static int gate_lock_park(void **objp, uint64_t off) {
     v = __atomic_load_n(w, __ATOMIC_RELAXED);
     id = v & ~GATE_BITS;
     b = gate_bucket(id);
+    AVANT_CHAOS_POINT(3);
     pthread_mutex_lock(&b->mu);
+    AVANT_CHAOS_POINT(4);
     v = __atomic_load_n(w, __ATOMIC_RELAXED);
     if (!(v & GATE_LOCKED)) {
       /* Free (poisoned or not: the poison is the word's, for good). */
+      AVANT_CHAOS_POINT(6);
       if (__atomic_compare_exchange_n(w, &v, v | GATE_LOCKED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        AVANT_CHAOS_POINT(7);
         pthread_mutex_unlock(&b->mu);
+        AVANT_CHAOS_POINT(5);
         pool_resume();
         return (v & GATE_POISON) != 0;
       }
       pthread_mutex_unlock(&b->mu);
+      AVANT_CHAOS_POINT(5);
       continue;
     }
     e = gate_entry(b, id);
@@ -1663,26 +1905,36 @@ static int gate_lock_park(void **objp, uint64_t off) {
       /* Its holder's task trapped (gate_dead): the lock is this
        * thread's now, and the gate poisoned. */
       e->dead = 0;
+      AVANT_CHAOS_POINT(6);
       __atomic_fetch_or(w, GATE_POISON, __ATOMIC_ACQUIRE);
+      AVANT_CHAOS_POINT(7);
       gate_settle(b, e, w);
       pthread_mutex_unlock(&b->mu);
+      AVANT_CHAOS_POINT(5);
       pool_resume();
       return 1;
     }
+    AVANT_CHAOS_POINT(6);
     if (!(v & GATE_LWAIT) && !__atomic_compare_exchange_n(w, &v, v | GATE_LWAIT, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       /* Unlocked meanwhile: look again. */
       gate_settle(b, e, w);
       pthread_mutex_unlock(&b->mu);
+      AVANT_CHAOS_POINT(5);
       continue;
     }
+    AVANT_CHAOS_POINT(7);
     /* Marked while locked: the unlock comes to the bucket and wakes a
      * locker counted here. */
     e->lock_waiters++;
     pool_block();
+    AVANT_CHAOS_POINT(8);
     avant_gc_cond_wait(&e->lock_cv, &b->mu);
+    AVANT_CHAOS_POINT(9);
     e->lock_waiters--;
     gate_settle(b, e, gate_word(*objp, off));
+    AVANT_CHAOS_POINT(5);
     pthread_mutex_unlock(&b->mu);
+    AVANT_CHAOS_POINT(5);
   }
 }
 
@@ -1707,8 +1959,10 @@ static __attribute__((noinline)) int gate_lock_slow(void *obj, uint64_t off) {
 void avant_gate_lock(void *obj, uint64_t off) {
   uint64_t *w = gate_word(obj, off);
   uint64_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+  AVANT_CHAOS_POINT(6);
   if (!(v & (GATE_LOCKED | GATE_POISON)) &&
       __atomic_compare_exchange_n(w, &v, v | GATE_LOCKED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    AVANT_CHAOS_POINT(7);
     held_push(v & ~GATE_BITS);
     return;
   }
@@ -1718,8 +1972,10 @@ void avant_gate_lock(void *obj, uint64_t off) {
 int32_t avant_gate_lock_with(void *obj, uint64_t off) {
   uint64_t *w = gate_word(obj, off);
   uint64_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+  AVANT_CHAOS_POINT(6);
   if (!(v & (GATE_LOCKED | GATE_POISON)) &&
       __atomic_compare_exchange_n(w, &v, v | GATE_LOCKED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    AVANT_CHAOS_POINT(7);
     held_push(v & ~GATE_BITS);
     return 0;
   }
@@ -1743,12 +1999,15 @@ int32_t avant_gate_poisoned(void *obj, uint64_t off) {
     return 0;
   }
   b = gate_bucket(id);
+  AVANT_CHAOS_POINT(3);
   pthread_mutex_lock(&b->mu);
+  AVANT_CHAOS_POINT(4);
   e = gate_find(b, id);
   if (e && e->dead) {
     r = 1;
   }
   pthread_mutex_unlock(&b->mu);
+  AVANT_CHAOS_POINT(5);
   return r;
 }
 
@@ -1757,7 +2016,9 @@ int32_t avant_gate_poisoned(void *obj, uint64_t off) {
  * word's bit. The caller holds the lock, so no thread takes a dead entry
  * meanwhile (the only other writer of the bit). */
 void avant_gate_clear_poison(void *obj, uint64_t off) {
+  AVANT_CHAOS_POINT(6);
   __atomic_fetch_and(gate_word(obj, off), ~GATE_POISON, __ATOMIC_RELAXED);
+  AVANT_CHAOS_POINT(7);
 }
 
 /* The task that held the gate numbered id trapped (recover_end): its lock
@@ -1769,26 +2030,37 @@ void avant_gate_clear_poison(void *obj, uint64_t off) {
 static void gate_dead(uint64_t id) {
   GateBucket *b = gate_bucket(id);
   GateEnt *e;
+  AVANT_CHAOS_POINT(3);
   pthread_mutex_lock(&b->mu);
+  AVANT_CHAOS_POINT(4);
   e = gate_entry(b, id);
   e->dead = 1;
   if (e->lock_waiters > 0) {
+    AVANT_CHAOS_POINT(10);
     pthread_cond_signal(&e->lock_cv);
+    AVANT_CHAOS_POINT(11);
   }
   if (e->cond_waiters > 0) {
+    AVANT_CHAOS_POINT(10);
     pthread_cond_broadcast(&e->cond_cv);
+    AVANT_CHAOS_POINT(11);
   }
   pthread_mutex_unlock(&b->mu);
+  AVANT_CHAOS_POINT(5);
 }
 
 /* The unlock of a gate with a parked locker (the caller running and holding it): the
  * lock is freed, then one parked locker is woken (a spinner may take the
  * lock first: the woken one then looks again). */
 static __attribute__((noinline)) void gate_unlock_slow(uint64_t *w) {
-  uint64_t v = __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
-  uint64_t id = v & ~GATE_BITS;
+  uint64_t v;
+  uint64_t id;
   GateBucket *b;
   GateEnt *e;
+  AVANT_CHAOS_POINT(6);
+  v = __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
+  AVANT_CHAOS_POINT(7);
+  id = v & ~GATE_BITS;
   if (!(v & GATE_LOCKED)) {
     die_task("gate unlocked without its lock");
   }
@@ -1797,22 +2069,29 @@ static __attribute__((noinline)) void gate_unlock_slow(uint64_t *w) {
     return;
   }
   b = gate_bucket(id);
+  AVANT_CHAOS_POINT(3);
   pthread_mutex_lock(&b->mu);
+  AVANT_CHAOS_POINT(4);
   e = gate_find(b, id);
   if (e) {
     if (e->lock_waiters > 0) {
+      AVANT_CHAOS_POINT(10);
       pthread_cond_signal(&e->lock_cv);
+      AVANT_CHAOS_POINT(11);
     } else {
       gate_settle(b, e, w);
     }
   }
   pthread_mutex_unlock(&b->mu);
+  AVANT_CHAOS_POINT(5);
 }
 
 static inline void gate_release(uint64_t *w) {
   uint64_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+  AVANT_CHAOS_POINT(6);
   if ((v & (GATE_LOCKED | GATE_LWAIT)) == GATE_LOCKED &&
       __atomic_compare_exchange_n(w, &v, v & ~GATE_LOCKED, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    AVANT_CHAOS_POINT(7);
     return;
   }
   gate_unlock_slow(w);
@@ -1890,7 +2169,9 @@ void avant_gate_wait(void *obj, uint64_t off) {
   v = __atomic_load_n(w, __ATOMIC_RELAXED);
   id = v & ~GATE_BITS;
   b = gate_bucket(id);
+  AVANT_CHAOS_POINT(3);
   pthread_mutex_lock(&b->mu);
+  AVANT_CHAOS_POINT(4);
   if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & GATE_LOCKED)) {
     die_task("gate wait without its lock");
   }
@@ -1898,17 +2179,27 @@ void avant_gate_wait(void *obj, uint64_t off) {
   /* Queued before the lock is given up: the signal that follows a change
    * comes from a holder that took the lock after it, so it finds the bit
    * and the count. */
+  AVANT_CHAOS_POINT(6);
   __atomic_fetch_or(w, GATE_CWAIT, __ATOMIC_RELAXED);
+  AVANT_CHAOS_POINT(7);
   e->cond_waiters++;
+  AVANT_CHAOS_POINT(6);
   __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
+  AVANT_CHAOS_POINT(7);
   if (e->lock_waiters > 0) {
+    AVANT_CHAOS_POINT(10);
     pthread_cond_signal(&e->lock_cv);
+    AVANT_CHAOS_POINT(11);
   }
   pool_block();
+  AVANT_CHAOS_POINT(8);
   avant_gc_cond_wait(&e->cond_cv, &b->mu);
+  AVANT_CHAOS_POINT(9);
   e->cond_waiters--;
   gate_settle(b, e, gate_word(obj, off));
+  AVANT_CHAOS_POINT(5);
   pthread_mutex_unlock(&b->mu);
+  AVANT_CHAOS_POINT(5);
   /* The lock again (pool_resume at its end); a poisoned gate's waiter
    * is not told here: the next `with` is. */
   if (!gate_try(gate_word(obj, off))) {
@@ -1932,16 +2223,21 @@ static void gate_wake(uint64_t *w, int all) {
   }
   v &= ~GATE_BITS;
   b = gate_bucket(v);
+  AVANT_CHAOS_POINT(3);
   pthread_mutex_lock(&b->mu);
+  AVANT_CHAOS_POINT(4);
   e = gate_find(b, v);
   if (e && e->cond_waiters > 0) {
+    AVANT_CHAOS_POINT(10);
     if (all) {
       pthread_cond_broadcast(&e->cond_cv);
     } else {
       pthread_cond_signal(&e->cond_cv);
     }
+    AVANT_CHAOS_POINT(11);
   }
   pthread_mutex_unlock(&b->mu);
+  AVANT_CHAOS_POINT(5);
 }
 
 void avant_gate_signal(void *obj, uint64_t off) {
