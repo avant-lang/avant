@@ -695,9 +695,12 @@ fn test_poison_held(c: Checks, compiler: String, root: String, dir: String) {
   jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/poison_held.av", "${dir}/poison_held", "${dir}/poison_held.log", ["--cc", "${root}/tests/fixtures/ffi/poison_held.c"]))
   run_waves(jobs)
   c.eq_int(jobs[0].code, 0, "poison_held.av: compiles")
-  plain = "-u AVANT_GC_VERIFY -u AVANT_GC_STRESS"
-  verify = "-u AVANT_GC_STRESS AVANT_GC_VERIFY=1"
-  stress = "-u AVANT_GC_VERIFY AVANT_GC_STRESS=1"
+  // The inline path is open only with a young generation and no fixed
+  // budget: the outer pass's collector variables are cleared.
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_HEAP_MAX_MB"
+  plain = "${clean} -u AVANT_GC_VERIFY -u AVANT_GC_STRESS"
+  verify = "${clean} -u AVANT_GC_STRESS AVANT_GC_VERIFY=1"
+  stress = "${clean} -u AVANT_GC_VERIFY AVANT_GC_STRESS=1"
   runs: Array(HJob) = []
   runs.push(run_job_env(dir, "poison_held held", "poison_held.ph", plain))
   runs.push(run_job_env(dir, "poison_held dropped", "poison_held.pd", plain))
