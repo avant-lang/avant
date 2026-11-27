@@ -2612,6 +2612,7 @@ extern int gc_verify_rebase;
 int gc_quarantine_block(Block *b);
 void gc_quarantine_release(void);
 void gc_verify_held_lines(void);
+void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi);
 void gc_quarantine_seal(void);
 int gc_quarantine_run(AvantHeader *h);
 void gc_quarantine_drop_seal(AvantHeader *h, int drop);

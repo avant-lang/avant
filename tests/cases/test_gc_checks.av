@@ -762,6 +762,41 @@ fn test_stress_age(c: Checks, compiler: String, root: String, dir: String) {
   c.eq_str(log_text("${dir}/stress_age.e${envs.size - 1}.err"), "avant runtime: warning: AVANT_GC_STRESS_AGE=1 is not a number from 2 to 255; the default applies\n", "stress_age.av under AVANT_GC_STRESS_AGE=1: the value is reported once")
 }
 
+// ffi/held_read.av (its C half ffi/held_read.c): a read through a
+// reference kept outside the roots after the young collection that freed
+// its object. Under AVANT_GC_VERIFY=1 a block whose freed lines the young
+// sweep poisoned is held until the next collection, and each of its pages
+// that holds only freed lines is not readable meanwhile: C's read of a
+// word through every kept address stops the program at once. Before, the
+// read found the poison and went on (only a write was found, at the next
+// collection). Without the read the program prints `held_read: ok 80 0
+// bad` in every collector mode.
+fn test_held_read(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/held_read.av", "${dir}/held_read", "${dir}/held_read.log", ["--cc", "${root}/tests/fixtures/ffi/held_read.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "held_read.av: compiles")
+  envs = ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "held_read", "held_read.e${e}", "HELD_READ=0 ${envs[e]}"))
+  }
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE"
+  runs.push(run_job_env(dir, "held_read", "held_read.read", "${clean} HELD_READ=1 AVANT_GC_VERIFY=1"))
+  run_waves(runs)
+  for e in 0..envs.size {
+    what = "held_read.av"
+    if envs[e].size > 0 {
+      what = "held_read.av under ${envs[e]}"
+    }
+    c.eq_int(runs[e].code, 0, "${what}: exit 0")
+    c.eq_str(log_text("${dir}/held_read.e${e}.out"), "held_read: ok 80 0 bad\n", "${what}: the known stdout")
+  }
+  c.expect(runs[envs.size].code != 0, "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: stops")
+  c.expect(log_text("${dir}/held_read.read.err").contains("is protected"), "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: at a page the verifier holds")
+  c.eq_str(log_text("${dir}/held_read.read.out"), "", "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: before it prints")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_gc_checks.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -781,6 +816,7 @@ fn test_main(c: Checks) {
     test_poison_data(c, compiler, avant_test_root(), scratch_dir())
     test_poison_held(c, compiler, avant_test_root(), scratch_dir())
     test_stress_age(c, compiler, avant_test_root(), scratch_dir())
+    test_held_read(c, compiler, avant_test_root(), scratch_dir())
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

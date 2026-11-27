@@ -2034,6 +2034,7 @@ void gc_sticky_collect(int tenure, int evac_mixed) {
           gc_heap.verify_holes_range[gc_heap.verify_holes_n][0] = gc_heap.swept_lo;
           gc_heap.verify_holes_range[gc_heap.verify_holes_n][1] = gc_heap.swept_hi;
           b->kept = VERIFY_HELD;
+          gc_verify_hold_pages(b, gc_heap.verify_holes_n, gc_heap.swept_lo, gc_heap.swept_hi);
           gc_sticky_push(&gc_heap.verify_holes, &gc_heap.verify_holes_n, &gc_heap.verify_holes_cap, b);
         } else {
           gc_sticky_push(&gc_heap.part_blocks, &gc_heap.part_blocks_n, &gc_heap.part_blocks_cap, b);

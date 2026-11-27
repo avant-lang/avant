@@ -2062,13 +2062,65 @@ void gc_quarantine_seal(void) {
  * object that died at that collection, through a reference kept where
  * no collection saw it (a C local, a register, a frame slot left out of
  * its record). A freed block is held PROT_NONE and faults at such a
- * write; a freed line in a block with live lines cannot be, so it is
- * read here. Stops the program at the first such line. */
+ * write, and so does a page of freed lines alone (gc_verify_hold_pages,
+ * opened here first); a freed line on a page with a live line cannot be,
+ * so it is read here. Stops the program at the first such line. */
+/* The pages of each held block that hold only lines the sweep freed
+ * (gc_verify_hold_pages): one bit a page, by the block's place in
+ * gc_heap.verify_holes. */
+static uint8_t *held_pages;
+static uint32_t held_pages_cap;
+#define LINES_PER_PAGE (PAGE_SIZE / LINE_SIZE)
+
+/* AVANT_GC_VERIFY=1, at the young sweep that holds block B back (its
+ * place I in gc_heap.verify_holes; LO to HI the lines it swept): every
+ * page whose lines all lie in that range and are all free is made
+ * PROT_NONE until the block is released (gc_verify_held_check), so a
+ * read through a reference to an object that died there faults at once,
+ * where the poison check sees only a write, and that only at the next
+ * collection. A page that keeps a live line stays open: its freed lines
+ * are checked for writes as before. */
+void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi) {
+  int pg;
+  uint8_t bits = 0;
+  if (i >= held_pages_cap) {
+    uint32_t n = held_pages_cap ? held_pages_cap * 2 : 64;
+    while (n <= i) {
+      n *= 2;
+    }
+    held_pages = gc_xrealloc(held_pages, (size_t)n);
+    held_pages_cap = n;
+  }
+  for (pg = 0; pg < LINES_PER_BLOCK / LINES_PER_PAGE; pg++) {
+    int l0 = pg * LINES_PER_PAGE;
+    int l;
+    if (l0 < lo || l0 + LINES_PER_PAGE > hi) {
+      continue;
+    }
+    for (l = l0; l < l0 + LINES_PER_PAGE && !line_live(b, l); l++) {
+    }
+    if (l == l0 + LINES_PER_PAGE &&
+        mprotect(b->base + (size_t)l0 * LINE_SIZE, PAGE_SIZE, PROT_NONE) == 0) {
+      bits = (uint8_t)(bits | (1u << pg));
+    }
+  }
+  held_pages[i] = bits;
+}
+
 static void gc_verify_held_check(void) {
   uint32_t i;
   for (i = 0; i < gc_heap.verify_holes_n; i++) {
     const Block *b = gc_heap.verify_holes[i];
     int l;
+    if (i < held_pages_cap && held_pages[i]) {
+      int pg;
+      for (pg = 0; pg < LINES_PER_BLOCK / LINES_PER_PAGE; pg++) {
+        if (held_pages[i] & (1u << pg)) {
+          mprotect(b->base + (size_t)pg * PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE);
+        }
+      }
+      held_pages[i] = 0;
+    }
     for (l = gc_heap.verify_holes_range[i][0]; l < gc_heap.verify_holes_range[i][1]; l++) {
       const uint64_t *w = (const uint64_t *)(b->base + (size_t)l * LINE_SIZE);
       size_t k;

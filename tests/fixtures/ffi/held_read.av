@@ -1,0 +1,77 @@
+// A read through a reference kept outside the roots, after the young
+// collection that freed its object, under AVANT_GC_VERIFY=1. Old objects
+// are left one every 512 Cells, so after a full collection their blocks
+// have runs of free lines a page or more long; young Cells fill those
+// holes, and C keeps the address of each (tests/fixtures/ffi/held_read.c)
+// where no collection sees it. A young collection frees them all: their
+// lines are poisoned and the blocks held until the next collection, the
+// verifier's freed lines. With HELD_READ=1 C then reads a word through
+// every kept address: a page of such a block that holds only freed lines
+// is not readable while it is held, so the read stops the program at
+// once (a read of the poison went unseen: only a write is found, and only
+// at the next collection). Without HELD_READ the program reads nothing
+// stale and prints `held_read: ok` in every collector mode.
+//
+// Its entry is `fn run`, not `fn main`: with HELD_READ=1 it stops by
+// design, so it is no run golden; tests/cases/test_gc_checks.av runs it.
+class Cell {
+  v: Int
+  w: Int
+
+  fn initialize(v: Int) {
+    self.v = v
+    self.w = v * 3
+  }
+}
+
+lib hr {
+  fun hr_keep(c: Cell)
+  fun hr_count: Int
+  fun hr_read_all: Int
+  fun avant_gc_collect
+  fun avant_gc_collect_young
+}
+
+// One Cell in 512 kept: the blocks they lie in keep a line each, with
+// free runs of several pages between.
+fn sparse_old: Array(Cell) {
+  all: Array(Cell) = []
+  for i in 0..40960 {
+    all.push(Cell.new(i))
+  }
+  keep: Array(Cell) = []
+  for i in 0..all.size {
+    if i % 512 == 0 {
+      keep.push(all[i])
+    }
+  }
+  keep
+}
+
+// Young Cells in the holes, each address kept by C alone.
+fn young_kept(n: Int) {
+  for i in 0..n {
+    hr.hr_keep(Cell.new(1000000 + i))
+  }
+}
+
+fn run {
+  keep = sparse_old()
+  hr.avant_gc_collect()
+  hr.avant_gc_collect()
+  young_kept(20000)
+  hr.avant_gc_collect_young()
+  bad = 0
+  for c in keep {
+    if c.w != c.v * 3 {
+      bad += 1
+    }
+  }
+  if v = process.env("HELD_READ"), v == "1" {
+    print("held_read: read ${hr.hr_read_all() != 0}\n")
+  }
+  print("held_read: ok ${keep.size} ${bad} bad\n")
+}
+
+// Imported last, so no line a message names moves.
+import std.process
