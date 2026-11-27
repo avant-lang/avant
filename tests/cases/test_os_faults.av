@@ -26,6 +26,10 @@ import std.process
 // SIGTERM (the scratch handler) and SIGSEGV (the crash handler), each in
 // both build modes. (Held past the handler's two-second bound, the job
 // outlives the program: the bound is the documented limit.)
+//
+// Last, a stdout that a reader never drains
+// (tests/fixtures/os/stdout_blocked.av): a stack overflow, and a SIGTERM,
+// must still end the program within a few seconds.
 
 fn shq(s: String): String {
   "'${s}'"
@@ -136,6 +140,7 @@ fn test_main(c: Checks) {
     run_jobs(wave)
   }
   job_cases(c, compiler, root, dir, so)
+  blocked_cases(c, compiler, root, dir)
   for k in 0..jobs.size {
     err = log_text("${dir}/r${k}/err")
     fired = fs.exists("${dir}/r${k}/faults.log")
@@ -177,6 +182,31 @@ fn job_cases(c: Checks, compiler: String, root: String, dir: String, so: String)
           c.expect(alive != 0, "${m} signal ${sig}: ${j} is stopped with the program")
         }
       }
+    }
+  }
+}
+
+fn blocked_cases(c: Checks, compiler: String, root: String, dir: String) {
+  bin = "${dir}/stdout_blocked"
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/stdout_blocked.av", bin, "${dir}/stdout_blocked.log"), 0, "the blocked-stdout program compiles")
+  for m in ["overflow", "print"] {
+    w = "${dir}/blocked-${m}"
+    mkdir_p(w)
+    // The reader opens the pipe and sleeps; the program is ended by
+    // SIGTERM a second after it starts in the print case; the time limit
+    // (KILL after 10 s) is the hang.
+    term = ""
+    if m == "print" {
+      term = "sleep 1; kill -TERM $p; "
+    }
+    a = ["-c", "cd ${w} && mkfifo ff && { sleep 15 < ff & r=$!; }; timeout -s KILL 10 ${bin} ${m} > ff 2> err < /dev/null & p=$!; ${term}wait $p; echo $? > status; kill $r 2> /dev/null"]
+    _ = run_out("/bin/sh", a, "${w}/sh.log")
+    code = log_text("${w}/status").strip().to_i() ?? -1
+    if m == "overflow" {
+      c.eq_int(code, 1, "a stack overflow beside a blocked stdout ends the program, status 1")
+      c.expect(log_text("${w}/err").contains("avant runtime: stack overflow in deep on the main thread"), "a stack overflow beside a blocked stdout is told")
+    } else {
+      c.eq_int(code, 143, "SIGTERM ends a program whose stdout is blocked")
     }
   }
 }
