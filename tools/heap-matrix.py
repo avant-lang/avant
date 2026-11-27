@@ -1379,6 +1379,9 @@ KINDS = {
         "desc": "a class instance (its fields)",
         "decl": HOLD_DECL, "ct": "Holder", "model": "Array(Int)", "target": 0, "no_large": True,
         "prims": {
+            "reinit": ("initialize called again on the instance (its fields stored afresh)",
+                       '  h = b.c\n  h.initialize(c)\n  m[0] = c\n',
+                       {"read": "if h.s != v(want) || h.en.name != v(want) || h.xs[0] != v(want) {\n    bad += 1\n  }"}),
             "literal_keep": ("an array literal of the instance's own String field stored into another field (the literal's stores take no barrier: an array born old is barriered by its allocation's slow path)",
                              '  keep = b.c.s\n  b.c.xs = [keep, keep]\n',
                              {"read": "if h.xs.size != 2 || h.xs[1] != v(want) || h.s != v(want) {\n    bad += 1\n  }"}),
