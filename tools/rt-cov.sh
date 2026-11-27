@@ -11,8 +11,8 @@
 # (AVANT_RUNTIME_SANITIZE=coverage), each process writing its counts into
 # a file of its own (LLVM_PROFILE_FILE), merged at the step's end into
 # OUT/prof/STEP.profdata (a process a test starts with a cleared
-# environment writes default.profraw in its working directory instead, and
-# its counts are not read). The steps (RT_COV_STEPS to choose), each one
+# environment writes default.profraw in its working directory instead: one
+# the step leaves in the checkout is moved in with the others). The steps (RT_COV_STEPS to choose), each one
 # run of RT_COV_RUNNER:
 #
 #   build      the instrumented runtime, and the instrumented compiler:
@@ -85,7 +85,7 @@ do_step() {
   # One count file per process, merged at the step's end: a file shared by
   # several processes (LLVM's %Nm pool) is lost whole when one of them is
   # stopped while it writes (a test's ulimit -f, a killed child).
-  rm -rf "$out/raw-$n"; mkdir -p "$out/raw-$n"
+  rm -rf "$out/raw-$n"; mkdir -p "$out/raw-$n"; : > "$out/raw-$n/.start"
   prof="LLVM_PROFILE_FILE=$out/raw-$n/%p.profraw"
   start=$(date +%s)
   case "$n" in
@@ -121,6 +121,15 @@ do_step() {
   esac
   rc=$?
   echo "rc=$rc" >> "$log"
+  # A process a test starts with a cleared environment writes
+  # default.profraw in its working directory: those the step left in the
+  # checkout are its counts too, moved in with the others.
+  if [ -d "$out/raw-$n" ]; then
+    k=0
+    for f in $(find "$root" -maxdepth 4 -path "$root/results" -prune -o -name default.profraw -newer "$out/raw-$n/.start" -print 2> /dev/null); do
+      k=$((k + 1)); mv "$f" "$out/raw-$n/default-$k.profraw"
+    done
+  fi
   if [ -d "$out/raw-$n" ]; then
     # The step's counts merged into one file (an unreadable one, a process
     # stopped while it wrote, is counted and left out).
