@@ -266,15 +266,23 @@ def flood():
     return "held back" if sent < limit // 2 else "the server took %d bytes of requests" % sent
 
 
-def wait_closed(s, limit):
+def wait_closed(s, limit, from_last=False):
     """True when the server closes the connection (end or reset) within
-    `limit` seconds; what arrives before that is thrown away."""
+    `limit` seconds; what arrives before that is thrown away. With
+    from_last the window counts from the last byte read (at most 60 s in
+    all): a connection the server closed with megabytes still queued for
+    a client that reads slowly is closed when they are read, however
+    slowly the client drains them."""
     s.settimeout(0.25)
-    end = time.time() + limit
+    start = time.time()
+    end = start + limit
     while time.time() < end:
         try:
-            if s.recv(65536) == b"":
+            got = s.recv(65536)
+            if got == b"":
                 return True
+            if from_last:
+                end = min(time.time() + limit, start + 60)
         except socket.timeout:
             continue
         except OSError:
@@ -332,7 +340,7 @@ def idle():
     # was accepted: the same sweep or the next one (4 s later) closes them.
     if not wait_closed(once, 6):
         return "once still open"
-    if not wait_closed(stalled, 6):
+    if not wait_closed(stalled, 6, True):
         return "stalled still open"
     busy.close()
     return "idle closed,busy alive"

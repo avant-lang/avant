@@ -3182,6 +3182,26 @@ http_target_other_valid(const AvantHttpReq *req) {
   return 0;
 }
 
+/* The checks only a request with a Content-Length or with a target other
+ * than the origin form needs, out of line: the common request (no body,
+ * a target that begins with '/') pays one branch for both. A target the
+ * method may not have is 400 (http_target_other_valid). A CONNECT request
+ * has no content (RFC 9110 9.3.6): a proxy in front reads the bytes after
+ * its head as a tunnel's or as the next request, never as a body, while
+ * the Content-Length was read here, so the next request began elsewhere
+ * for each (request smuggling): 400. (The parser refuses a target of no
+ * bytes, so its first byte is always there.) */
+static __attribute__((noinline, cold)) int
+http_head_rare(const AvantHttpReq *req, const HttpHead *h) {
+  if (req->target[0] != '/' && !http_target_other_valid(req)) {
+    return 400;
+  }
+  if (h->has_cl && req->method_len == 7 && memcmp(req->method, "CONNECT", 7) == 0) {
+    return 400;
+  }
+  return 0;
+}
+
 /* http_head_parse's answer for a head not whole yet (and not past the
  * head limit): wait for more bytes. */
 #define HTTP_HEAD_PARTIAL (-2)
@@ -3211,10 +3231,6 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
     /* A head past the limit is refused whether it arrives in parts (above)
      * or in one read: the loop's receive buffer is 512 KiB, so a whole
      * head of up to that much used to be taken. */
-    return 400;
-  }
-  if (__builtin_expect(req->target_len == 0 || req->target[0] != '/', 0) &&
-      !http_target_other_valid(req)) {
     return 400;
   }
   /* One pass over the header lines. Every Content-Length line is
@@ -3305,13 +3321,8 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   if (hosts == 0 && h->minor_version >= 1) {
     return 400;
   }
-  if (__builtin_expect(h->has_cl, 0) && req->method_len == 7 &&
-      memcmp(req->method, "CONNECT", 7) == 0) {
-    /* A CONNECT request has no content (RFC 9110 9.3.6): a proxy in front
-     * reads the bytes after its head as a tunnel's or as the next
-     * request, never as a body, while the Content-Length was read here,
-     * so the next request began elsewhere for each (request smuggling). */
-    return 400;
+  if (__builtin_expect(h->has_cl | (req->target[0] != '/'), 0)) {
+    return http_head_rare(req, h);
   }
   return 0;
 }
