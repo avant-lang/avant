@@ -3848,10 +3848,16 @@ pub class Checker {
         forced = true
       }
     }
+    // Without a declared element type the first element gives it, and is
+    // checked once: checking it again against its own type made nested
+    // literals cost a power of their depth (`[[[...1...]]]`).
+    from = 0
     if !forced {
       elem_ty = check_expr(expr.elems[0])
+      from = 1
     }
-    for el in expr.elems {
+    for i in from..expr.elems.size {
+      el = expr.elems[i]
       got = check_expr_as(el, elem_ty)
       if !ty_assignable(got, elem_ty) {
         fail(el.loc, "array element is ${got.show()}, expected ${elem_ty.show()}")
@@ -3901,7 +3907,9 @@ pub class Checker {
         return t_int()
       }
     }
-    i = 0
+    // The first entry, when it gave the types, is checked once (as an
+    // array literal's first element).
+    i = if forced { 0 } else { 2 }
     while i + 1 < expr.elems.size {
       gk = check_expr_as(expr.elems[i], key)
       if !ty_assignable(gk, key) {

@@ -35,6 +35,12 @@ fn shape(kind: String, n: Int): String {
   if kind == "index" {
     return "fn main {\n  a = [0]\n  puts(${rep("a[", n)}0${rep("]", n)})\n}\n"
   }
+  if kind == "hash" {
+    return "fn main {\n  x = ${rep("[\"k\": ", n)}1${rep("]", n)}\n  puts(x.size)\n}\n"
+  }
+  if kind == "call" {
+    return "fn f(a: Int): Int {\n  a\n}\n\nfn main {\n  puts(${rep("f(", n)}1${rep(")", n)})\n}\n"
+  }
   if kind == "type" {
     return "fn f(a: ${rep("Array(", n)}Int${rep(")", n)}) {\n}\n\nfn main {\n  puts(1)\n}\n"
   }
@@ -45,7 +51,12 @@ fn test_nesting(c: Checks) {
   c.suite("tests/cases/test_nesting.av")
   if compiler = process.env("AVANT_COMPILER") {
     stamp = now_ms()
-    kinds = ["block", "paren", "chain", "index", "type", "unary"]
+    // A nested hash literal and nested calls once took time of a power
+    // of their depth to check (56 s and 1 s at 990 levels): each level
+    // checked its first entry twice, and read each call's arguments as
+    // type arguments again; at 990 levels each compiles in a fraction of
+    // a second, far inside the file's time limit.
+    kinds = ["block", "paren", "chain", "index", "type", "unary", "hash", "call"]
     for kind in kinds {
       ok_src = "${scratch()}/nesting-${stamp}-${kind}-ok.av"
       ok_bin = "${scratch()}/nesting-${stamp}-${kind}-ok.bin"
