@@ -28,11 +28,12 @@
 //   (each walk's body leaves its own container's size and order alone);
 // - time, randomness, the environment, addresses and identity printing.
 //
-// Every program also makes a few megabytes of garbage (`churn`) at least
-// twice while its structures are live, so that each collector mode
-// collects: a program's own allocation is tens of kilobytes, below the
-// young budget of AVANT_YOUNG_MB=1 and the first full collection of
-// AVANT_NURSERY=0 (4 MiB).
+// Every program also makes a megabyte or two of garbage (`churn`) every
+// three to seven statements of main, while its structures are live, so
+// that each collector mode collects again and again: a program's own
+// allocation is tens of kilobytes, below the young budget of
+// AVANT_YOUNG_MB=1 and the first full collection of AVANT_NURSERY=0
+// (4 MiB).
 //
 // Inside an `if` or `switch` head no lambda is written beside another
 // argument (`Array(T).new(n, (i) { ... })`): the parser refuses that form
@@ -2791,8 +2792,12 @@ class Gen {
       filler()
       return
     }
+    churn_n(rng.range(300, 2500))
+  }
+
+  fn churn_n(n: Int) {
     feat("churn")
-    line("puts(\"churn \${churn(${rng.range(300, 2500)}, ${e_int(1)})}\")")
+    line("puts(\"churn \${churn(${n}, ${e_int(1)})}\")")
   }
 
   fn buf_stmt {
@@ -2855,17 +2860,18 @@ class Gen {
     self.ind = 1
     self.stmts_left = rng.range(25, 70)
     open_scope()
-    // A churn in the first third and one in the second: every program
-    // collects in every collector mode while what it built is live.
-    first = stmts_left - stmts_left / 3
-    second = stmts_left / 3
-    churned = 0
+    // A churn every few statements: every program collects in every
+    // collector mode, again and again, while what it built is live (a
+    // young collection between a container's birth and a store into it,
+    // another before the store is read).
+    every = rng.range(3, 7)
+    since = 0
     while stmts_left > 0 {
       stmt()
-      if churned == 0 && stmts_left <= first || churned == 1 && stmts_left <= second {
-        churned += 1
-        self.mult = 1
-        churn_stmt()
+      since += 1
+      if since >= every && stmts_left > 0 {
+        since = 0
+        churn_n(rng.range(400, 900))
       }
     }
     print_stmt()
