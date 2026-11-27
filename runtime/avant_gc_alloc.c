@@ -579,6 +579,18 @@ static size_t map_words_used(const TypeMap *m) {
  * its type's map and passes over a word past the size without a look;
  * and no payload word holds the hole's poison, which a sequence that
  * zeroed the payload short leaves there (young_note_hole). */
+/* The object an inline run's check stops at, named before the stop: its
+ * header's address and fields, and the payload word at issue (WORD, or
+ * -1 for none). */
+static __attribute__((cold, noinline)) void inline_describe(const AvantHeader *h, long word) {
+  fprintf(stderr, "avant gc verify:   the object at %p: type %u size %u flags %#x", (void *)payload_of((AvantHeader *)h),
+          (unsigned)h->type_id, (unsigned)h->size, (unsigned)h->flags);
+  if (word >= 0) {
+    fprintf(stderr, ", payload word %ld of %u", word, (unsigned)(h->size / sizeof(uint64_t)));
+  }
+  fprintf(stderr, "\n");
+}
+
 static void inline_check(const AvantHeader *h) {
   uint32_t id = h->type_id;
   size_t nw = (size_t)h->size / sizeof(uint64_t);
@@ -588,10 +600,12 @@ static void inline_check(const AvantHeader *h) {
   if (id != AVANT_TYPE_BYTES && id != AVANT_TYPE_PTRS) {
     const TypeMap *m;
     if (id >= MAX_TYPES || !gc_heap.type_set[id]) {
+      inline_describe(h, -1);
       gc_die("avant gc verify: the inline allocation sequence left a header whose type id no module registered");
     }
     m = &gc_heap.types[id];
     if (!m->stride && map_words_used(m) > nw) {
+      inline_describe(h, -1);
       gc_die("avant gc verify: the inline allocation sequence left a header whose type has reference words past the object's size");
     }
   }
@@ -606,6 +620,7 @@ static void inline_check(const AvantHeader *h) {
   }
   for (i = 0; i < nw; i++) {
     if (w[i] == poison) {
+      inline_describe(h, (long)i);
       gc_die("avant gc verify: the inline allocation sequence left a payload word it did not zero");
     }
   }
@@ -621,6 +636,7 @@ static __attribute__((noinline)) void inline_walk(uint8_t *lo, uint8_t *hi) {
      * (avant_rt.h, avant_alloc_try_inline). */
     uint16_t fl = h->type_id == AVANT_TYPE_BYTES ? (uint16_t)(h->flags & ~AVANT_FLAG_STRMETA) : h->flags;
     if (check && (fl != (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG) || h->size == 0)) {
+      inline_describe(h, -1);
       gc_die("avant gc verify: the inline allocation sequence left a header that is not a fresh young object's");
     }
     if (check) {
