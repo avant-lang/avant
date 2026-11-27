@@ -1,0 +1,5061 @@
+module http shared
+file 0 "lib/std/http.av"
+file 1 "http.av"
+file 2 "<task>"
+
+layout %std.http.HttpError = class { 0 message: ref str }  size 8 align 8 id 1
+layout %std.http.HttpState = class { 0 routes: ref %Array(std.http.Route), 1 ws_routes: ref %Array(std.http.WsRoute), 2 ws_open_routes: ref %Array(std.http.WsOpenRoute), 3 ws_close_routes: ref %Array(std.http.WsCloseRoute), 4 fallbacks: ref %Array(std.http.Route), 5 timers: ref %Array(std.http.Hook), 6 close_hooks: ref %Array(std.http.Hook), 7 hooks_ran: bool, 8 closed: bool, 9 serving: bool, 10 bound_port: i64 }  size 72 align 8 id 2
+layout %task.TaskError = class { 0 what: ref str, 1 site: ref str }  size 16 align 8 id 3
+layout %std.http.Headers = struct { 0 data: ref str }  size 8 align 8
+layout %std.http.Request = struct { 0 method: ref str, 1 path: ref str, 2 raw_query: ref str, 3 hs: %std.http.Headers, 4 data: ref str, 5 seq: i64 }  size 48 align 8
+layout %std.http.Response = struct { 0 status: i64, 1 hs: %std.http.Headers, 2 ctype: ref str, 3 head: ref str, 4 body: ref str, 5 deferred: bool }  size 48 align 8
+layout %fn(std.http.Request):std.http.Response = fnval { 0 env: ref, 1 code: code(ref, %std.http.Request) -> %std.http.Response }  size 16 align 8
+layout %std.http.Route = struct { 0 method: ref str, 1 path: ref str, 2 handler: %fn(std.http.Request):std.http.Response }  size 32 align 8
+layout %elems(std.http.Route) = elems { 0: %std.http.Route }  size 32 align 8 id 8
+layout %Array(std.http.Route) = array { 0 data: ref %elems(std.http.Route), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %std.http.WsConn = struct { 0 id: i64, 1 handle: ptr }  size 16 align 8
+layout %std.http.WsMessage = struct { 0 is_text: bool, 1 body: ref str }  size 16 align 8
+layout %fn(std.http.WsConn,std.http.WsMessage):Void = fnval { 0 env: ref, 1 code: code(ref, %std.http.WsConn, %std.http.WsMessage) -> void }  size 16 align 8
+layout %std.http.WsRoute = struct { 0 path: ref str, 1 handler: %fn(std.http.WsConn,std.http.WsMessage):Void, 2 next: i64 }  size 32 align 8
+layout %elems(std.http.WsRoute) = elems { 0: %std.http.WsRoute }  size 32 align 8 id 10
+layout %Array(std.http.WsRoute) = array { 0 data: ref %elems(std.http.WsRoute), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %fn(std.http.WsConn,std.http.Request):Void = fnval { 0 env: ref, 1 code: code(ref, %std.http.WsConn, %std.http.Request) -> void }  size 16 align 8
+layout %std.http.WsOpenRoute = struct { 0 path: ref str, 1 handler: %fn(std.http.WsConn,std.http.Request):Void }  size 24 align 8
+layout %elems(std.http.WsOpenRoute) = elems { 0: %std.http.WsOpenRoute }  size 24 align 8 id 11
+layout %Array(std.http.WsOpenRoute) = array { 0 data: ref %elems(std.http.WsOpenRoute), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %fn(std.http.WsConn,Int,String):Void = fnval { 0 env: ref, 1 code: code(ref, %std.http.WsConn, i64, ref str) -> void }  size 16 align 8
+layout %std.http.WsCloseRoute = struct { 0 path: ref str, 1 handler: %fn(std.http.WsConn,Int,String):Void }  size 24 align 8
+layout %elems(std.http.WsCloseRoute) = elems { 0: %std.http.WsCloseRoute }  size 24 align 8 id 12
+layout %Array(std.http.WsCloseRoute) = array { 0 data: ref %elems(std.http.WsCloseRoute), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %fn():Void = fnval { 0 env: ref, 1 code: code(ref) -> void }  size 16 align 8
+layout %std.http.Hook = struct { 0 handler: %fn():Void }  size 16 align 8
+layout %elems(std.http.Hook) = elems { 0: %std.http.Hook }  size 16 align 8 id 9
+layout %Array(std.http.Hook) = array { 0 data: ref %elems(std.http.Hook), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %std.http.Server = struct { 0 handle: ptr, 1 state: ref %std.http.HttpState }  size 16 align 8
+layout %box(std.http.Server) = record { 0 v: %std.http.Server }  size 16 align 8 id 4
+layout %env(av.http/main#lam1) = record { 0 server: ref %box(std.http.Server) }  size 8 align 8 id 5
+layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 6
+layout %spawn_cap(av.http/main#spawn1) = record { 0 port: i64 }  size 8 align 8
+layout %std.http.TargetParts = struct { 0 path: ref str, 1 query: ref str }  size 16 align 8
+layout %(Nil|Int) = union { 0 tag: i32, 1 m0: i64 }  size 16 align 8
+layout %std.http.UrlParts = struct { 0 host: ref str, 1 port: i64, 2 authority: ref str, 3 target: ref str }  size 32 align 8
+layout %(Nil|std.http.UrlParts) = union { 0 tag: i32, 1 m0: %std.http.UrlParts }  size 40 align 8
+layout %elems(String) = elems { 0: ref str }  size 8 align 8 id 65535
+layout %Array(String) = array { 0 data: ref %elems(String), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %elems(u8) = elems { 0: u8 }  size 1 align 1
+layout %Buf = buf { 0 data: ref %elems(u8), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1021
+layout %(Bytes|String) = union { 0 tag: i32, 1 m0: ref str, 2 m1: ref str }  size 24 align 8
+layout %std.http.Header = struct { 0 name: ref str, 1 value: ref str }  size 16 align 8
+layout %elems(std.http.Header) = elems { 0: %std.http.Header }  size 16 align 8 id 7
+layout %Array(std.http.Header) = array { 0 data: ref %elems(std.http.Header), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %(std.http.HttpError|std.http.Response) = union { 0 tag: i32, 1 m0: ref %std.http.HttpError, 2 m1: %std.http.Response }  size 64 align 8
+layout %(std.http.HttpError|std.http.Server) = union { 0 tag: i32, 1 m0: ref %std.http.HttpError, 2 m1: %std.http.Server }  size 32 align 8
+layout %Hash = hash { 0 keys: ref, 1 vals: ref, 2 meta: ref, 3 size: i32, 4 cap: i32, 5 desc: i32, 6 seed: i32, 7 used: i32, 8 widths: i32, 9 changes: u32 }  size 56 align 8 id 1023
+layout %(Int|task.TaskError) = union { 0 tag: i32, 1 m0: i64, 2 m1: ref %task.TaskError }  size 24 align 8
+layout %std.http.Params = struct { 0 data: ref str }  size 8 align 8
+layout %std.http.HttpReply = struct { 0 id: i64 }  size 8 align 8
+layout %std.http.WsSender = struct { 0 id: i64 }  size 8 align 8
+layout %(Void|std.http.WsSendError) = union { 0 tag: i32, 1 m0: u8 }  size 8 align 4
+layout %(Void|std.http.ReplyError) = union { 0 tag: i32, 1 m0: u8 }  size 8 align 4
+layout %std.http.ServerCloser = struct { 0 id: i64 }  size 8 align 8
+
+const str.0 = ""
+const str.1 = "content-length"
+const str.2 = "connection"
+const str.3 = "httpc.avant_http_req_method"
+const str.4 = "httpc.avant_http_req_query"
+const str.5 = "httpc.avant_http_req_path"
+const str.6 = "httpc.avant_ws_event_path"
+const str.7 = "httpc.avant_ws_event_reason"
+const str.8 = "lib/std/http.av:880:5"
+const str.9 = "["
+const str.10 = "/"
+const str.11 = "?"
+const str.12 = "."
+const str.13 = ".."
+const str.14 = "http://"
+const str.15 = "https://"
+const str.16 = "//"
+const str.17 = "http:"
+const str.18 = "empty"
+const str.19 = "byte "
+const str.20 = " at "
+const str.21 = "authorization"
+const str.22 = "proxy-authorization"
+const str.23 = "cookie"
+const str.24 = "letters, digits and !#$%&'*+-.^_`|~ (RFC 9110)"
+const str.25 = "invalid request method ("
+const str.26 = "): a method is a token: "
+const str.27 = "invalid request header name (header "
+const str.28 = ", "
+const str.29 = "): a header name is "
+const str.30 = "invalid request header value of "
+const str.31 = " ("
+const str.32 = "): a header value holds no CR, LF or other control character but tab (RFC 9110)"
+const str.33 = "invalid URL ("
+const str.34 = "): a URL holds no space or control character (RFC 3986)"
+const str.35 = "https is not supported yet: std.http speaks plain http:// only"
+const str.36 = "only http:// URLs are supported"
+const str.37 = " "
+const str.38 = " HTTP/1.1\0D\0AHost: "
+const str.39 = "host"
+const str.40 = "\0D\0A"
+const str.41 = ": "
+const str.42 = "Content-Length: "
+const str.43 = "\0D\0AConnection: close\0D\0A\0D\0A"
+const str.44 = "request to "
+const str.45 = " timed out"
+const str.46 = "could not connect to "
+const str.47 = " stalled: nothing arrived or left for "
+const str.48 = " ms"
+const str.49 = " failed"
+const str.50 = "invalid HTTP response from "
+const str.51 = "HEAD"
+const str.52 = "invalid HTTP response body from "
+const str.53 = "invalid URL: "
+const str.54 = "could not listen on "
+const str.55 = ":"
+const str.56 = "httpc.avant_http_decode_component"
+const str.57 = "GET"
+const str.58 = "content-type"
+const str.59 = "Content-Type"
+const str.60 = "text/plain; charset=utf-8"
+const str.61 = "application/octet-stream"
+const str.62 = "POST"
+const str.63 = "Location"
+const str.64 = "too many redirects"
+const str.65 = "invalid redirect location: "
+const str.66 = "127.0.0.1"
+const str.67 = "Hello Avant"
+const str.68 = "httpc.avant_http_header_at"
+const str.69 = "httpc.avant_http_header_value_at"
+const str.70 = "httpc.avant_http_header_name_at"
+const str.71 = "httpc.avant_http_param_at"
+const str.72 = "header(name)"
+const str.73 = "headers()"
+const str.74 = "http.Request."
+const str.75 = " after the request's handler returned: a received request's headers and peer are read while its handler runs (the connection's buffer then holds the next requests); a request handed to a task takes them first (req.headers(), req.peer())"
+const str.76 = "peer()"
+const str.77 = "httpc.avant_http_headers_peer"
+const str.78 = "http.Request.reply() is called by the request's own handler while it runs: a request built in memory, or one kept past its handler, has no connection to answer"
+const str.79 = "http.Request.reply(): a WebSocket upgrade's request is answered by the upgrade, never later"
+const str.80 = "Content-Type: "
+const str.81 = "the WebSocket connection is closed"
+const str.82 = "the WebSocket connection's send queue is full"
+const str.83 = "WsSendError"
+const str.84 = "the request was answered already or its connection closed"
+const str.85 = "http.HttpReply.send(Response.later()): a reply sends the final answer"
+const str.86 = "PUT"
+const str.87 = "DELETE"
+const str.88 = "PATCH"
+const str.89 = "http.Server.every("
+const str.90 = "): a period is 1 ms or more"
+const str.91 = "head_timeout"
+const str.92 = "min_rate"
+const str.93 = "body_budget"
+const str.94 = "memory_ceiling"
+const str.95 = "max_connections"
+const str.96 = "idle_timeout"
+const str.97 = "websocket_idle_timeout"
+const str.98 = "shutdown_timeout"
+const str.99 = "reply_timeout"
+const str.100 = "http.Server."
+const str.101 = " called while the server is serving: set every limit before serve"
+const str.102 = "route "
+const str.103 = " registered while the server is serving: register every route before serve"
+const str.104 = "fallback route registered while the server is serving: register every route before serve"
+const str.105 = "every timer registered while the server is serving: register every route before serve"
+const str.106 = "on_close hook registered while the server is serving: register every route before serve"
+const str.107 = "lib/std/http.av:665:5"
+const str.108 = "websocket route "
+const str.109 = "websocket_open route "
+const str.110 = "websocket_close route "
+const str.111 = "lib/std/http.av:746:5"
+const str.112 = "not found"
+const str.113 = "the task trapped: "
+const str.114 = "http://127.0.0.1:"
+
+typemap 1022 %Array(*) stride 0 bits [0x1]
+typemap 1021 %Buf stride 0 bits [0x1]
+typemap 1023 %Hash stride 0 bits [0x7]
+typemap 1020 %String view stride 0 bits [0x1]
+typemap 1 %std.http.HttpError stride 0 bits [0x1]
+typemap 2 %std.http.HttpState stride 0 bits [0x7f]
+typemap 3 %task.TaskError stride 0 bits [0x3]
+typemap 4 %box(std.http.Server) stride 0 bits [0x2]
+typemap 5 %env(av.http/main#lam1) stride 0 bits [0x1]
+typemap 6 %task_handle(Int) stride 0 bits [0x6]
+typemap 7 %elems(std.http.Header) stride 2 bits [0x3]
+typemap 8 %elems(std.http.Route) stride 4 bits [0x7]
+typemap 9 %elems(std.http.Hook) stride 2 bits [0x1]
+typemap 10 %elems(std.http.WsRoute) stride 4 bits [0x3]
+typemap 11 %elems(std.http.WsOpenRoute) stride 3 bits [0x3]
+typemap 12 %elems(std.http.WsCloseRoute) stride 3 bits [0x3]
+
+extern __avant_type_maps() -> void never
+extern avant_alloc(u64, u32) -> ref collects alloc
+extern avant_array_pop_ptr(ref) -> ref never
+extern avant_array_push_ptr(ref, ref, u32) -> void collects
+extern avant_array_push_slot(ref, u64, u32) -> addr collects
+extern avant_array_walk_begin(ptr, ref str) -> void never
+extern avant_array_walk_end(ptr) -> void never
+extern avant_array_zero_range(ref, i64, i64, u64) -> void never
+extern avant_buf_new(i64) -> ref collects
+extern avant_buf_push_byte(ref, i64) -> void collects
+extern avant_buf_push_fmt_i(ref, i64) -> void collects
+extern avant_buf_push_str(ref, ref str) -> void collects
+extern avant_buf_take_str(ref) -> ref str collects
+extern avant_buf_to_str(ref) -> ref str collects
+extern avant_clock_ms() -> i64 never
+extern avant_exit(i32) -> void never noreturn
+extern avant_gc_poll() -> void collects
+extern avant_hash_create(u32) -> ref collects
+extern avant_hash_walk(ref, i32) -> i32 never
+extern avant_hash_walk_key(ref, i32) -> ptr never
+extern avant_hash_walk_ok(ref, u32, i32) -> i32 never
+extern avant_hash_walk_val(ref, i32) -> ptr never
+extern avant_http_add_timer(ptr, i64) -> i64 collects
+extern avant_http_close(ptr) -> i64 collects
+extern avant_http_close_by_id(i64) -> i64 collects
+extern avant_http_closer_id(ptr) -> i64 collects
+extern avant_http_decode_component(ref str) -> ref str collects
+extern avant_http_fetch(ref str, i64, ref str, i64, i64) -> ref str collects
+extern avant_http_header_at(ref str, ref str, i64) -> ref str collects
+extern avant_http_header_check(ref str, ref str) -> ref str collects
+extern avant_http_header_count(ref str) -> i64 collects
+extern avant_http_header_has(ref str, ref str) -> i64 collects
+extern avant_http_header_name_at(ref str, i64) -> ref str collects
+extern avant_http_header_next(ref str, ref str, i64) -> i64 collects
+extern avant_http_header_value_at(ref str, i64) -> ref str collects
+extern avant_http_headers_pack(ref str) -> ref str collects
+extern avant_http_headers_peer(ref str) -> ref str collects
+extern avant_http_listen(ref str, i64, i64, i64, i64) -> ptr collects
+extern avant_http_param_at(ref str, ref str, i64) -> ref str collects
+extern avant_http_param_has(ref str, ref str) -> i64 collects
+extern avant_http_param_next(ref str, ref str, i64) -> i64 collects
+extern avant_http_params_pack(ref str) -> ref str collects
+extern avant_http_port(ptr) -> i64 collects
+extern avant_http_reply_send(i64, i64, ref str, ref str, ref str) -> i64 collects
+extern avant_http_req_body(ptr) -> ref str collects
+extern avant_http_req_headers_now(i64) -> ref str collects
+extern avant_http_req_later(ptr) -> void collects
+extern avant_http_req_method(ptr) -> ref str collects
+extern avant_http_req_path(ptr) -> ref str collects
+extern avant_http_req_query(ptr) -> ref str collects
+extern avant_http_req_reply(i64) -> i64 collects
+extern avant_http_req_respond(ptr, i64, ref str, ref str, ref str) -> void collects
+extern avant_http_req_route(ptr) -> i64 collects
+extern avant_http_req_seq(ptr) -> i64 collects
+extern avant_http_req_ws_conn(ptr) -> ptr collects
+extern avant_http_req_ws_id(ptr) -> i64 collects
+extern avant_http_req_ws_upgrade(ptr, i64) -> i64 collects
+extern avant_http_resp_body(ref str) -> ref str collects
+extern avant_http_resp_headers(ref str) -> ref str collects
+extern avant_http_resp_status(ref str) -> i64 collects
+extern avant_http_route_add(ptr, ref str, ref str) -> void collects
+extern avant_http_serve(ptr, ref %std.http.HttpState, ptr, ptr, ptr) -> i64 collects
+extern avant_http_set_limit(ptr, ref str, i64, i64, i64) -> ref str collects
+extern avant_http_take_status() -> i64 collects
+extern avant_http_timer_index(ptr) -> i64 collects
+extern avant_http_token_bad(ref str) -> i64 collects
+extern avant_http_url_bad(ref str) -> i64 collects
+extern avant_http_value_bad(ref str) -> i64 collects
+extern avant_io_init_argv(i32, ptr) -> void collects
+extern avant_join(ref) -> i64 collects
+extern avant_join_site(ref) -> ref str never
+extern avant_join_what(ref) -> ref str never
+extern avant_puts_str(ref str) -> void never
+extern avant_seq_find(ref, i32, ref, i32, i64, i32) -> i64 never
+extern avant_spawn_h(ptr, ref, ptr, ref) -> ref collects
+extern avant_str_concat(ref str, ref str) -> ref str collects
+extern avant_str_data(ref str, i32) -> ptr u8 never
+extern avant_str_eq(ref str, ref str) -> i32 never
+extern avant_str_flat(ref str) -> ref str collects
+extern avant_str_from_int(i64) -> ref str collects
+extern avant_str_from_utf8(ref str, ptr) -> ref str collects
+extern avant_str_size(ref str) -> i64 never
+extern avant_str_slice(ref str, i64, i64) -> ref str collects
+extern avant_str_split(ref str, ref str) -> ref collects
+extern avant_str_view_test(ref str) -> i32 never
+extern avant_task_cb_enter() -> void never
+extern avant_task_cb_leave() -> void never
+extern avant_task_handle() -> ref never
+extern avant_task_pin(ref) -> void never
+extern avant_task_unpin(ref) -> void never
+extern avant_trap_byte(i64) -> void never noreturn
+extern avant_trap_c_null(ref str) -> void never noreturn
+extern avant_trap_enum(i64, ref str) -> void never noreturn
+extern avant_trap_expect(ref str) -> void never noreturn
+extern avant_trap_frozen(i32) -> void never noreturn
+extern avant_trap_walk(i32) -> void never noreturn
+extern avant_ws_close_by_id(i64, i64, ref str) -> i64 collects
+extern avant_ws_close_direct(ptr, i64, i64, ref str) -> i64 collects
+extern avant_ws_event_code(ptr) -> i64 collects
+extern avant_ws_event_conn(ptr) -> ptr collects
+extern avant_ws_event_conn_id(ptr) -> i64 collects
+extern avant_ws_event_data(ptr) -> ref str collects
+extern avant_ws_event_is_text(ptr) -> i64 collects
+extern avant_ws_event_kind(ptr) -> i64 collects
+extern avant_ws_event_path(ptr) -> ref str collects
+extern avant_ws_event_reason(ptr) -> ref str collects
+extern avant_ws_event_route(ptr) -> i64 collects
+extern avant_ws_send_bytes_by_id(i64, ref str) -> i64 collects
+extern avant_ws_send_bytes_direct(ptr, i64, ref str) -> i64 collects
+extern avant_ws_send_text_by_id(i64, ref str) -> i64 collects
+extern avant_ws_send_text_bytes_by_id(i64, ref str) -> i64 collects
+extern avant_ws_send_text_bytes_direct(ptr, i64, ref str) -> i64 collects
+extern avant_ws_send_text_direct(ptr, i64, ref str) -> i64 collects
+
+fn av.std.http/empty_headers() -> %std.http.Headers frame @lib/std/http.av:199:1 {
+  let _0: %std.http.Headers
+  let _1: %std.http.Headers
+
+bb0:
+  _1 = struct %std.http.Headers (const str.0)   @200:3
+  _0 = copy _1   @200:3
+  return   @200:3
+}
+
+fn av.std.http/headers_of(_1: ref str) -> %std.http.Headers frame @lib/std/http.av:205:1 {
+  let _0: %std.http.Headers
+  let _1 (block): ref str slot
+  let _2: ref str slot
+  let _3: ref str
+  let _4: %std.http.Headers
+
+bb0:
+  _2 = zero   @205:1
+  gc.enter   @205:1
+  gc.roots _1, _2   @205:1
+  _2 = call avant_str_flat(copy _1) collects   @205:1
+  _1 = zero   @205:1
+  _3 = call avant_http_headers_pack(copy _2) collects   @206:24
+  _4 = struct %std.http.Headers (copy _3)   @206:3
+  _0 = copy _4   @206:3
+  gc.leave   @206:3
+  return   @206:3
+}
+
+fn av.std.http/is_managed_header(_1: ref str) -> bool frame @lib/std/http.av:416:1 {
+  let _0: bool
+  let _1 (name): ref str
+  let _2: i64
+  let _3: bool
+  let _4: bool
+  let _5: i64
+  let _6: bool
+
+bb0:
+  _2 = call avant_seq_find(copy _1, const i32 0, const str.1, const i32 0, const i64 0, const i32 5) nocollect   @417:7
+  _3 = eq copy _2, const i64 1   @417:7
+  _4 = copy _3   @417:47
+  branch copy _4, bb2, bb1   @417:47
+
+bb1:
+  _5 = call avant_seq_find(copy _1, const i32 0, const str.2, const i32 0, const i64 0, const i32 5) nocollect   @417:54
+  _6 = eq copy _5, const i64 1   @417:54
+  _4 = copy _6   @417:47
+  goto bb2   @417:47
+
+bb2:
+  _0 = copy _4   @417:47
+  return   @417:47
+}
+
+fn av.std.http/received_request(_1: ptr, _2: ref str, _3: ref str) -> %std.http.Request frame @lib/std/http.av:765:1 {
+  let _0: %std.http.Request
+  let _1 (raw): ptr slot
+  let _2 (path): ref str slot
+  let _3 (query): ref str slot
+  let _4: ref str
+  let _5: bool
+  let _6 (method): ref str slot
+  let _7: ref str
+  let _8 (req_body): ref str slot
+  let _9: %std.http.Headers slot
+  let _10: i64
+  let _11: %std.http.Request
+
+bb0:
+  _6 = zero   @765:1
+  _8 = zero   @765:1
+  _9 = zero   @765:1
+  gc.enter   @765:1
+  gc.roots _1, _2, _3, _6, _8, _9   @765:1
+  _4 = call avant_http_req_method(copy _1) collects   @766:17
+  _5 = eq copy _4, const ref str null   @766:17
+  branch copy _5, bb1, bb2   @766:17
+
+bb1:
+  call avant_trap_c_null(const str.3) nocollect   @766:17
+  unreachable   @766:17
+
+bb2:
+  _6 = copy _4   @766:10
+  _7 = call avant_http_req_body(copy _1) collects   @767:19
+  _8 = copy _7   @767:12
+  _9 = call av.std.http/empty_headers() collects   @772:9
+  _10 = call avant_http_req_seq(copy _1) collects   @774:15
+  _11 = struct %std.http.Request (copy _6, copy _2, copy _3, copy _9, copy _8, copy _10)   @768:3
+  _0 = copy _11   @768:3
+  gc.leave   @768:3
+  return   @768:3
+}
+
+fn av.std.http/http_dispatch(_1: ref %std.http.HttpState, _2: ptr) -> void frame @lib/std/http.av:781:1 {
+  let _1 (state): ref %std.http.HttpState slot
+  let _2 (raw): ptr slot
+  let _3: i64
+  let _4 (found): i64
+  let _5: i64
+  let _6: i64
+  let _7 (i): i64
+  let _8 (query): ref str slot
+  let _9: i64
+  let _10: bool
+  let _11: ref str
+  let _12: bool
+  let _13: i64
+  let _14: bool
+  let _15: ref str
+  let _16: bool
+  let _17 (path): ref str slot
+  let _18: bool
+  let _19: i64
+  let _20: i64
+  let _21: bool
+  let _22: i64
+  let _23 (wid): i64
+  let _24: ptr
+  let _25 (whandle): ptr
+  let _26: %std.http.WsConn
+  let _27 (conn): %std.http.WsConn slot
+  let _28: bool
+  let _29: %std.http.Request
+  let _30: %std.http.Response
+  let _31: bool
+  let _32: ref %Array(std.http.Route)
+  let _33: i32
+  let _34: i64
+  let _35: ref %elems(std.http.Route)
+  let _36: %std.http.Route
+  let _37 (r): %std.http.Route slot
+  let _38: ref str slot
+  let _39: ref str slot
+  let _40: %std.http.Headers slot
+  let _41: ref str slot
+  let _42: i64
+  let _43: %std.http.Request
+  let _44 (req): %std.http.Request
+  let _45: %fn(std.http.Request):std.http.Response
+  let _46: %fn(std.http.Request):std.http.Response
+  let _47: %std.http.Response
+  let _48: ref str
+  let _49: bool
+  let _50: %std.http.Request
+  let _51: %std.http.Response
+  let _52 (resp): %std.http.Response slot
+  let _53: bool
+  let _54: i64
+  let _55: ref str slot
+  let _56: ref str slot
+  let _57: ref str slot
+  let _58: ref str slot
+  let _59: ref str slot
+  let _60: ref str slot
+
+bb0:
+  _8 = zero   @781:1
+  _17 = zero   @781:1
+  _27 = zero   @781:1
+  _37 = zero   @781:1
+  _38 = zero   @781:1
+  _39 = zero   @781:1
+  _40 = zero   @781:1
+  _41 = zero   @781:1
+  _52 = zero   @781:1
+  _55 = zero   @781:1
+  _56 = zero   @781:1
+  _57 = zero   @781:1
+  _58 = zero   @781:1
+  _59 = zero   @781:1
+  _60 = zero   @781:1
+  gc.enter   @781:1
+  gc.roots _1, _2, _8, _17, _27, _37, _38, _39, _40, _41, _52, _55, _56, _57, _58, _59, _60   @781:1
+  _3 = call avant_http_req_route(copy _2) collects   @787:16
+  _4 = copy _3   @787:9
+  _5 = shr copy _4, const i64 2   @788:14
+  _6 = sub.chk copy _5, const i64 1   @788:20
+  _7 = copy _6   @788:5
+  _8 = const ref str null   @789:3
+  _9 = and copy _4, const i64 1   @790:12
+  _10 = ne copy _9, const i64 0   @790:16
+  branch copy _10, bb1, bb2   @790:3
+
+bb1:
+  _8 = zero   @791:18
+  _11 = call avant_http_req_query(copy _2) collects   @791:18
+  _12 = eq copy _11, const ref str null   @791:18
+  branch copy _12, bb3, bb4   @791:18
+
+bb2:
+  _13 = and copy _4, const i64 2   @800:12
+  _14 = ne copy _13, const i64 0   @800:16
+  branch copy _14, bb5, bb6   @800:3
+
+bb3:
+  call avant_trap_c_null(const str.4) nocollect   @791:18
+  unreachable   @791:18
+
+bb4:
+  _8 = copy _11   @791:11
+  goto bb2   @790:3
+
+bb5:
+  _15 = call avant_http_req_path(copy _2) collects   @801:17
+  _16 = eq copy _15, const ref str null   @801:17
+  branch copy _16, bb7, bb8   @801:17
+
+bb6:
+  _31 = ge copy _7, const i64 0   @814:15
+  branch copy _31, bb17, bb15   @814:10
+
+bb7:
+  call avant_trap_c_null(const str.5) nocollect   @801:17
+  unreachable   @801:17
+
+bb8:
+  _17 = copy _15   @801:10
+  _18 = call av.std.http/HttpState.has_ws_route(copy _1, copy _17) collects   @802:13
+  branch copy _18, bb9, bb10   @802:5
+
+bb9:
+  _19 = call av.std.http/HttpState.first_ws_route(copy _1, copy _17) collects   @803:52
+  _20 = call avant_http_req_ws_upgrade(copy _2, copy _19) collects   @803:15
+  _21 = ne copy _20, const i64 0   @803:75
+  branch copy _21, bb11, bb12   @803:7
+
+bb10:
+  _17 = zero   @800:3
+  goto bb6   @800:3
+
+bb11:
+  _22 = call avant_http_req_ws_id(copy _2) collects   @804:20
+  _23 = copy _22   @804:13
+  _24 = call avant_http_req_ws_conn(copy _2) collects   @805:24
+  _25 = copy _24   @805:17
+  _26 = struct %std.http.WsConn (copy _23, copy _25)   @806:16
+  _27 = copy _26   @806:14
+  _28 = call av.std.http/HttpState.has_ws_open_route(copy _1, copy _17) collects   @807:17
+  branch copy _28, bb13, bb14   @807:9
+
+bb12:
+  gc.leave   @811:7
+  return   @811:7
+
+bb13:
+  _29 = call av.std.http/received_request(copy _2, copy _17, copy _8) collects   @808:46
+  _2 = zero   @808:46
+  _8 = zero   @808:46
+  call av.std.http/HttpState.ws_open_dispatch(copy _1, copy _17, copy _27, copy _29) collects   @808:16
+  goto bb14   @807:9
+
+bb14:
+  goto bb12   @803:7
+
+bb15:
+  _48 = call avant_http_req_path(copy _2) collects   @827:47
+  _49 = eq copy _48, const ref str null   @827:47
+  branch copy _49, bb18, bb19   @827:47
+
+bb16:
+  _52 = copy _30   @814:8
+  _53 = copy _52.5   @829:10
+  branch copy _53, bb20, bb21   @829:3
+
+bb17:
+  _32 = copy (*_1).0   @815:14
+  _1 = zero   @815:14
+  _33 = copy (*_32).1   @815:21
+  _34 = cast copy _33 to i64   @815:21
+  check.bounds copy _7, copy _34   @815:21
+  _35 = copy (*_32).0   @815:21
+  _36 = copy (*_35)[copy _7]   @815:21
+  _37 = copy _36   @815:7
+  _38 = copy _37.0   @817:16
+  _39 = copy _37.1   @818:14
+  _40 = call av.std.http/empty_headers() collects   @820:11
+  _41 = call avant_http_req_body(copy _2) collects   @821:18
+  _42 = call avant_http_req_seq(copy _2) collects   @822:17
+  _43 = struct %std.http.Request (copy _38, copy _39, copy _8, copy _40, copy _41, copy _42)   @816:11
+  _38 = zero   @816:11
+  _39 = zero   @816:11
+  _8 = zero   @816:11
+  _40 = zero   @816:11
+  _41 = zero   @816:11
+  _44 = copy _43   @816:9
+  _45 = copy _37.2   @824:7
+  _37 = zero   @824:7
+  _46 = copy _45   @824:16
+  _47 = call indirect copy _46(copy _44) collects   @824:16
+  _30 = copy _47   @824:16
+  goto bb16   @814:10
+
+bb18:
+  call avant_trap_c_null(const str.5) nocollect   @827:47
+  unreachable   @827:47
+
+bb19:
+  _50 = call av.std.http/received_request(copy _2, copy _48, copy _8) collects   @827:20
+  _8 = zero   @827:20
+  _51 = call av.std.http/HttpState.unrouted(copy _1, copy _50) collects   @827:10
+  _1 = zero   @827:10
+  _30 = copy _51   @827:10
+  goto bb16   @814:10
+
+bb20:
+  _52 = zero   @831:10
+  call avant_http_req_later(copy _2) collects   @831:10
+  gc.leave   @832:5
+  return   @832:5
+
+bb21:
+  _54 = copy _52.0   @838:41
+  _55 = copy _52.2   @838:54
+  _56 = call avant_str_flat(copy _55) collects   @838:54
+  _55 = zero   @838:54
+  _57 = copy _52.3   @838:66
+  _58 = call avant_str_flat(copy _57) collects   @838:66
+  _57 = zero   @838:66
+  _59 = copy _52.4   @838:77
+  _52 = zero   @838:77
+  _60 = call avant_str_flat(copy _59) collects   @838:77
+  _59 = zero   @838:77
+  call avant_http_req_respond(copy _2, copy _54, copy _56, copy _58, copy _60) collects   @838:8
+  gc.leave   @781:1
+  return   @781:1
+}
+
+fn av.std.http/timer_dispatch(_1: ref %std.http.HttpState, _2: ptr) -> void frame @lib/std/http.av:843:1 {
+  let _1 (state): ref %std.http.HttpState slot
+  let _2 (raw): ptr slot
+  let _3: i64
+  let _4 (i): i64
+  let _5: ref %Array(std.http.Hook)
+  let _6: i32
+  let _7: i64
+  let _8: ref %elems(std.http.Hook)
+  let _9: %fn():Void
+  let _10: %fn():Void
+
+bb0:
+  gc.enter   @843:1
+  gc.roots _1, _2   @843:1
+  _3 = call avant_http_timer_index(copy _2) collects   @844:12
+  _2 = zero   @844:12
+  _4 = copy _3   @844:5
+  _5 = copy (*_1).5   @845:9
+  _1 = zero   @845:9
+  _6 = copy (*_5).1   @845:16
+  _7 = cast copy _6 to i64   @845:16
+  check.bounds copy _4, copy _7   @845:16
+  _8 = copy (*_5).0   @845:16
+  _9 = copy (*_8)[copy _4].0   @845:19
+  _10 = copy _9   @845:28
+  call indirect copy _10() collects   @845:28
+  gc.leave   @843:1
+  return   @843:1
+}
+
+fn av.std.http/ws_dispatch(_1: ref %std.http.HttpState, _2: ptr) -> void frame @lib/std/http.av:852:1 {
+  let _1 (state): ref %std.http.HttpState slot
+  let _2 (raw): ptr slot
+  let _3: i64
+  let _4 (kind): i64
+  let _5: i64
+  let _6 (wid): i64
+  let _7: ptr
+  let _8 (whandle): ptr
+  let _9: %std.http.WsConn
+  let _10 (conn): %std.http.WsConn slot
+  let _11: bool
+  let _12: i64
+  let _13 (i): i64
+  let _14: bool
+  let _15: i64
+  let _16: bool
+  let _17 (is_text): bool
+  let _18: ref str
+  let _19 (data): ref str
+  let _20: %std.http.WsMessage
+  let _21 (msg): %std.http.WsMessage slot
+  let _22: bool
+  let _23: ref %Array(std.http.WsRoute)
+  let _24: i32
+  let _25: i64
+  let _26: ref %elems(std.http.WsRoute)
+  let _27: %std.http.WsRoute
+  let _28 (r): %std.http.WsRoute slot
+  let _29: %fn(std.http.WsConn,std.http.WsMessage):Void
+  let _30: %fn(std.http.WsConn,std.http.WsMessage):Void
+  let _31: i64
+  let _32: bool
+  let _33: ref str
+  let _34: bool
+  let _35 (path): ref str slot
+  let _36: i64
+  let _37 (code): i64
+  let _38: ref str
+  let _39: bool
+  let _40 (reason): ref str slot
+  let _41: ref %Array(std.http.WsCloseRoute)
+  let _42 (__for4_xs): ref %Array(std.http.WsCloseRoute) slot
+  let _43 (__for4_i): i64
+  let _44: ref %Array(std.http.WsCloseRoute) slot
+  let _45: ptr ref %Array(std.http.WsCloseRoute)
+  let _46: i32
+  let _47: i64
+  let _48: bool
+  let _49: i32
+  let _50: i64
+  let _51: ref %elems(std.http.WsCloseRoute)
+  let _52: ref str
+  let _53: i32
+  let _54: bool
+  let _55: i32
+  let _56: i64
+  let _57: ref %elems(std.http.WsCloseRoute)
+  let _58: %fn(std.http.WsConn,Int,String):Void
+  let _59: %fn(std.http.WsConn,Int,String):Void
+  let _60: i64
+  let _61: ptr ref %Array(std.http.WsCloseRoute)
+
+bb0:
+  _10 = zero   @852:1
+  _21 = zero   @852:1
+  _28 = zero   @852:1
+  _35 = zero   @852:1
+  _40 = zero   @852:1
+  _42 = zero   @852:1
+  _44 = zero   @852:1
+  gc.enter   @852:1
+  gc.roots _1, _2, _10, _21, _28, _35, _40, _42, _44   @852:1
+  _3 = call avant_ws_event_kind(copy _2) collects   @853:15
+  _4 = copy _3   @853:8
+  _5 = call avant_ws_event_conn_id(copy _2) collects   @854:14
+  _6 = copy _5   @854:7
+  _7 = call avant_ws_event_conn(copy _2) collects   @855:18
+  _8 = copy _7   @855:11
+  _9 = struct %std.http.WsConn (copy _6, copy _8)   @856:10
+  _10 = copy _9   @856:8
+  _11 = eq copy _4, const i64 1   @857:11
+  branch copy _11, bb1, bb2   @857:3
+
+bb1:
+  _12 = call avant_ws_event_route(copy _2) collects   @863:14
+  _13 = copy _12   @863:7
+  _14 = ge copy _13, const i64 0   @864:10
+  branch copy _14, bb3, bb4   @864:5
+
+bb2:
+  _32 = eq copy _4, const i64 2   @876:11
+  branch copy _32, bb8, bb9   @876:3
+
+bb3:
+  _15 = call avant_ws_event_is_text(copy _2) collects   @865:22
+  _16 = ne copy _15, const i64 0   @865:51
+  _17 = copy _16   @865:15
+  _18 = call avant_ws_event_data(copy _2) collects   @866:19
+  _2 = zero   @866:19
+  _19 = copy _18   @866:12
+  _20 = struct %std.http.WsMessage (copy _17, copy _19)   @867:13
+  _21 = copy _20   @867:11
+  goto bb5   @868:7
+
+bb4:
+  gc.leave   @874:5
+  return   @874:5
+
+bb5:
+  call avant_gc_poll() collects   @868:15
+  _22 = ge copy _13, const i64 0   @868:15
+  branch copy _22, bb6, bb7   @868:7
+
+bb6:
+  _23 = copy (*_1).1   @869:18
+  _24 = copy (*_23).1   @869:28
+  _25 = cast copy _24 to i64   @869:28
+  check.bounds copy _13, copy _25   @869:28
+  _26 = copy (*_23).0   @869:28
+  _27 = copy (*_26)[copy _13]   @869:28
+  _28 = copy _27   @869:11
+  _29 = copy _28.1   @870:11
+  _30 = copy _29   @870:20
+  call indirect copy _30(copy _10, copy _21) collects   @870:20
+  _31 = copy _28.2   @871:14
+  _28 = zero   @871:14
+  _13 = copy _31   @871:11
+  goto bb5   @868:7
+
+bb7:
+  goto bb4   @864:5
+
+bb8:
+  _33 = call avant_ws_event_path(copy _2) collects   @877:17
+  _34 = eq copy _33, const ref str null   @877:17
+  branch copy _34, bb10, bb11   @877:17
+
+bb9:
+  gc.leave   @852:1
+  return   @852:1
+
+bb10:
+  call avant_trap_c_null(const str.6) nocollect   @877:17
+  unreachable   @877:17
+
+bb11:
+  _35 = copy _33   @877:10
+  _36 = call avant_ws_event_code(copy _2) collects   @878:17
+  _37 = copy _36   @878:10
+  _38 = call avant_ws_event_reason(copy _2) collects   @879:19
+  _2 = zero   @879:19
+  _39 = eq copy _38, const ref str null   @879:19
+  branch copy _39, bb12, bb13   @879:19
+
+bb12:
+  call avant_trap_c_null(const str.7) nocollect   @879:19
+  unreachable   @879:19
+
+bb13:
+  _40 = copy _38   @879:12
+  _41 = copy (*_1).3   @880:20
+  _1 = zero   @880:20
+  _42 = copy _41   @880:5
+  _43 = const i64 0   @880:5
+  _44 = copy _42   @880:5
+  _45 = addr.raw _44   @880:5
+  call avant_array_walk_begin(copy _45, const str.8) nocollect   @880:5
+  goto bb14   @880:5
+
+bb14:
+  call avant_gc_poll() collects   @880:5
+  _46 = copy (*_42).1   @880:5
+  _47 = cast copy _46 to i64   @880:5
+  _48 = lt copy _43, copy _47   @880:5
+  branch copy _48, bb15, bb16   @880:5
+
+bb15:
+  _49 = copy (*_42).1   @881:10
+  _50 = cast copy _49 to i64   @881:10
+  check.bounds copy _43, copy _50   @881:10
+  _51 = copy (*_42).0   @881:10
+  _52 = copy (*_51)[copy _43].0   @881:12
+  _53 = call avant_str_eq(copy _52, copy _35) nocollect   @881:18
+  _54 = eq copy _53, const i32 1   @881:18
+  branch copy _54, bb17, bb18   @881:7
+
+bb16:
+  _61 = addr.raw _44   @880:5
+  call avant_array_walk_end(copy _61) nocollect   @880:5
+  goto bb9   @876:3
+
+bb17:
+  _55 = copy (*_42).1   @882:10
+  _56 = cast copy _55 to i64   @882:10
+  check.bounds copy _43, copy _56   @882:10
+  _57 = copy (*_42).0   @882:10
+  _58 = copy (*_57)[copy _43].1   @882:12
+  _59 = copy _58   @882:21
+  call indirect copy _59(copy _10, copy _37, copy _40) collects   @882:21
+  goto bb18   @881:7
+
+bb18:
+  _60 = add copy _43, const i64 1   @880:5
+  _43 = copy _60   @880:5
+  goto bb14   @880:5
+}
+
+fn av.std.http/parse_port(_1: ref str) -> %(Nil|Int) frame @lib/std/http.av:1204:1 {
+  let _0: %(Nil|Int)
+  let _1 (text): ref str
+  let _2 (n): i64
+  let _3: i64
+  let _4: bool
+  let _5: %(Nil|Int)
+  let _6 (i): i64
+  let _7: i64
+  let _8 (__for6_end): i64
+  let _9: bool
+  let _10: i32
+  let _11: ptr u8
+  let _12: u8
+  let _13: i64
+  let _14 (c): i64
+  let _15: bool
+  let _16: bool
+  let _17: bool
+  let _18: %(Nil|Int)
+  let _19: i64
+  let _20: i64
+  let _21: i64
+  let _22: bool
+  let _23: %(Nil|Int)
+  let _24: i64
+  let _25: bool
+  let _26: %(Nil|Int)
+  let _27: %(Nil|Int)
+  let _28: i32
+
+bb0:
+  _2 = const i64 0   @1205:5
+  _3 = call avant_str_size(copy _1) nocollect   @1206:10
+  _4 = eq copy _3, const i64 0   @1206:16
+  branch copy _4, bb1, bb2   @1206:3
+
+bb1:
+  _5 = union %(Nil|Int) tag 0   @1207:12
+  _0 = copy _5   @1207:5
+  return   @1207:5
+
+bb2:
+  _6 = const i64 0   @1209:3
+  _7 = call avant_str_size(copy _1) nocollect   @1209:19
+  _8 = copy _7   @1209:3
+  goto bb14   @1209:3
+
+bb3:
+  _9 = lt copy _6, copy _8   @1209:3
+  branch copy _9, bb4, bb5   @1209:3
+
+bb4:
+  _10 = copy _28   @1210:13
+  _11 = call avant_str_data(copy _1, copy _10) nocollect   @1210:13
+  _12 = copy (*_11)[copy _6]   @1210:13
+  _13 = cast copy _12 to i64   @1210:13
+  _14 = copy _13   @1210:7
+  _15 = lt copy _14, const i64 48   @1211:10
+  _16 = copy _15   @1211:15
+  branch copy _16, bb7, bb6   @1211:15
+
+bb5:
+  _25 = eq copy _2, const i64 0   @1219:8
+  branch copy _25, bb12, bb13   @1219:3
+
+bb6:
+  _17 = gt copy _14, const i64 57   @1211:20
+  _16 = copy _17   @1211:15
+  goto bb7   @1211:15
+
+bb7:
+  branch copy _16, bb8, bb9   @1211:5
+
+bb8:
+  _18 = union %(Nil|Int) tag 0   @1212:14
+  _0 = copy _18   @1212:7
+  return   @1212:7
+
+bb9:
+  _19 = mul.chk copy _2, const i64 10   @1214:11
+  _20 = sub.chk copy _14, const i64 48   @1214:21
+  _21 = add.chk copy _19, copy _20   @1214:16
+  _2 = copy _21   @1214:7
+  _22 = gt copy _2, const i64 65535   @1215:10
+  branch copy _22, bb10, bb11   @1215:5
+
+bb10:
+  _23 = union %(Nil|Int) tag 0   @1216:14
+  _0 = copy _23   @1216:7
+  return   @1216:7
+
+bb11:
+  _24 = add copy _6, const i64 1   @1209:3
+  _6 = copy _24   @1209:3
+  goto bb3   @1209:3
+
+bb12:
+  _26 = union %(Nil|Int) tag 0   @1220:12
+  _0 = copy _26   @1220:5
+  return   @1220:5
+
+bb13:
+  _27 = union %(Nil|Int) tag 1 (copy _2)   @1222:3
+  _0 = copy _27   @1222:3
+  return   @1222:3
+
+bb14:
+  _28 = call avant_str_view_test(copy _1) nocollect   @1209:3
+  goto bb3   @1209:3
+}
+
+fn av.std.http/http_parse_url(_1: ref str) -> %(Nil|std.http.UrlParts) frame @lib/std/http.av:1228:1 {
+  let _0: %(Nil|std.http.UrlParts)
+  let _1 (url): ref str slot
+  let _2: i64
+  let _3: ref str
+  let _4 (rest): ref str slot
+  let _5: i64
+  let _6 (auth_end): i64
+  let _7 (i): i64
+  let _8: i64
+  let _9: bool
+  let _10: i64
+  let _11: i32
+  let _12: ptr u8
+  let _13: u8
+  let _14: i64
+  let _15 (c): i64
+  let _16: bool
+  let _17: bool
+  let _18: bool
+  let _19: bool
+  let _20: bool
+  let _21: i64
+  let _22: i64
+  let _23: ref str
+  let _24 (authority): ref str slot
+  let _25: i64
+  let _26: ref str
+  let _27 (tail): ref str slot
+  let _28: i64
+  let _29: bool
+  let _30: %(Nil|std.http.UrlParts)
+  let _31 (at): i64
+  let _32: i64
+  let _33 (__for7_end): i64
+  let _34: bool
+  let _35: i32
+  let _36: ptr u8
+  let _37: u8
+  let _38: i64
+  let _39: bool
+  let _40: %(Nil|std.http.UrlParts)
+  let _41: i64
+  let _42 (host): ref str slot
+  let _43 (port): i64
+  let _44: i64
+  let _45: bool
+  let _46 (close): i64
+  let _47 (j): i64
+  let _48: i64
+  let _49: bool
+  let _50: i64
+  let _51: i32
+  let _52: ptr u8
+  let _53: u8
+  let _54: i64
+  let _55: bool
+  let _56: i64
+  let _57: i64
+  let _58: bool
+  let _59: %(Nil|std.http.UrlParts)
+  let _60: ref str
+  let _61: i64
+  let _62: i64
+  let _63: bool
+  let _64: i64
+  let _65: i64
+  let _66: i32
+  let _67: ptr u8
+  let _68: u8
+  let _69: i64
+  let _70: bool
+  let _71: %(Nil|std.http.UrlParts)
+  let _72: i64
+  let _73: i64
+  let _74: ref str
+  let _75: %(Nil|Int)
+  let _76: i64
+  let _77: i32
+  let _78: bool
+  let _79: %(Nil|std.http.UrlParts)
+  let _80: i64
+  let _81 (colon): i64
+  let _82: i64
+  let _83 (__for8_end): i64
+  let _84: bool
+  let _85: i32
+  let _86: ptr u8
+  let _87: u8
+  let _88: i64
+  let _89: bool
+  let _90: i64
+  let _91: bool
+  let _92: ref str
+  let _93: i64
+  let _94: i64
+  let _95: ref str
+  let _96: %(Nil|Int)
+  let _97: i64
+  let _98: i32
+  let _99: bool
+  let _100: %(Nil|std.http.UrlParts)
+  let _101: i64
+  let _102: i64
+  let _103: bool
+  let _104: %(Nil|std.http.UrlParts)
+  let _105 (target): ref str slot
+  let _106 (hash): i64
+  let _107: i64
+  let _108: bool
+  let _109: i64
+  let _110: i32
+  let _111: ptr u8
+  let _112: u8
+  let _113: i64
+  let _114: bool
+  let _115: ref str
+  let _116: i64
+  let _117: i64
+  let _118: i64
+  let _119: bool
+  let _120: i64
+  let _121: bool
+  let _122: ref str
+  let _123: %std.http.UrlParts
+  let _124: %(Nil|std.http.UrlParts)
+  let _125: i64
+  let _126: i32
+  let _127: i32
+  let _128: i32
+  let _129: i64
+  let _130: i32
+
+bb0:
+  _4 = zero   @1228:1
+  _24 = zero   @1228:1
+  _27 = zero   @1228:1
+  _42 = zero   @1228:1
+  _105 = zero   @1228:1
+  gc.enter   @1228:1
+  gc.roots _1, _4, _24, _27, _42, _105   @1228:1
+  _2 = call avant_str_size(copy _1) nocollect   @1229:13
+  _3 = call avant_str_slice(copy _1, const i64 7, copy _2) collects   @1229:13
+  _1 = zero   @1229:13
+  _4 = copy _3   @1229:8
+  _5 = call avant_str_size(copy _4) nocollect   @1230:18
+  _6 = copy _5   @1230:12
+  _7 = const i64 0   @1231:5
+  goto bb62   @1232:3
+
+bb1:
+  call avant_gc_poll() collects   @1232:17
+  _8 = copy _129   @1232:17
+  _9 = lt copy _7, copy _8   @1232:11
+  branch copy _9, bb2, bb3   @1232:3
+
+bb2:
+  _10 = copy _129   @1233:13
+  check.bounds copy _7, copy _10   @1233:13
+  _11 = copy _130   @1233:13
+  _12 = call avant_str_data(copy _4, copy _11) nocollect   @1233:13
+  _13 = copy (*_12)[copy _7]   @1233:13
+  _14 = cast copy _13 to i64   @1233:13
+  _15 = copy _14   @1233:7
+  _16 = eq copy _15, const i64 47   @1234:10
+  _17 = copy _16   @1234:16
+  branch copy _17, bb5, bb4   @1234:16
+
+bb3:
+  _23 = call avant_str_slice(copy _4, const i64 0, copy _6) collects   @1241:19
+  _24 = copy _23   @1241:13
+  _25 = call avant_str_size(copy _4) nocollect   @1242:14
+  _26 = call avant_str_slice(copy _4, copy _6, copy _25) collects   @1242:14
+  _4 = zero   @1242:14
+  _27 = copy _26   @1242:8
+  _28 = call avant_str_size(copy _24) nocollect   @1243:15
+  _29 = eq copy _28, const i64 0   @1243:21
+  branch copy _29, bb11, bb12   @1243:3
+
+bb4:
+  _18 = eq copy _15, const i64 63   @1234:21
+  _17 = copy _18   @1234:16
+  goto bb5   @1234:16
+
+bb5:
+  _19 = copy _17   @1234:27
+  branch copy _19, bb7, bb6   @1234:27
+
+bb6:
+  _20 = eq copy _15, const i64 35   @1234:32
+  _19 = copy _20   @1234:27
+  goto bb7   @1234:27
+
+bb7:
+  branch copy _19, bb8, bb9   @1234:5
+
+bb8:
+  _6 = copy _7   @1235:16
+  _21 = copy _129   @1236:15
+  _7 = copy _21   @1236:9
+  goto bb10   @1234:5
+
+bb9:
+  _22 = add.chk copy _7, const i64 1   @1238:9
+  _7 = copy _22   @1238:9
+  goto bb10   @1234:5
+
+bb10:
+  goto bb1   @1232:3
+
+bb11:
+  _30 = union %(Nil|std.http.UrlParts) tag 0   @1244:12
+  _0 = copy _30   @1244:5
+  gc.leave   @1244:5
+  return   @1244:5
+
+bb12:
+  _31 = const i64 0   @1246:3
+  _32 = call avant_str_size(copy _24) nocollect   @1246:25
+  _33 = copy _32   @1246:3
+  goto bb61   @1246:3
+
+bb13:
+  call avant_gc_poll() collects   @1246:3
+  _34 = lt copy _31, copy _33   @1246:3
+  branch copy _34, bb14, bb15   @1246:3
+
+bb14:
+  _35 = copy _128   @1247:17
+  _36 = call avant_str_data(copy _24, copy _35) nocollect   @1247:17
+  _37 = copy (*_36)[copy _31]   @1247:17
+  _38 = cast copy _37 to i64   @1247:17
+  _39 = eq copy _38, const i64 64   @1247:22
+  branch copy _39, bb16, bb17   @1247:5
+
+bb15:
+  _42 = copy _24   @1251:8
+  _43 = const i64 80   @1252:8
+  _44 = call avant_seq_find(copy _24, const i32 0, const str.9, const i32 0, const i64 0, const i32 2) nocollect   @1253:15
+  _45 = eq copy _44, const i64 1   @1253:15
+  branch copy _45, bb18, bb19   @1253:3
+
+bb16:
+  _40 = union %(Nil|std.http.UrlParts) tag 0   @1248:14
+  _0 = copy _40   @1248:7
+  gc.leave   @1248:7
+  return   @1248:7
+
+bb17:
+  _41 = add copy _31, const i64 1   @1246:3
+  _31 = copy _41   @1246:3
+  goto bb13   @1246:3
+
+bb18:
+  _42 = zero   @1254:11
+  _46 = const i64 0   @1254:11
+  _47 = const i64 0   @1255:7
+  goto bb59   @1256:5
+
+bb19:
+  _81 = const i64 -1   @1275:11
+  _47 = const i64 0   @1276:5
+  _82 = call avant_str_size(copy _24) nocollect   @1276:26
+  _83 = copy _82   @1276:5
+  goto bb60   @1276:5
+
+bb20:
+  _102 = call avant_str_size(copy _42) nocollect   @1286:10
+  _103 = eq copy _102, const i64 0   @1286:16
+  branch copy _103, bb46, bb47   @1286:3
+
+bb21:
+  call avant_gc_poll() collects   @1256:24
+  _48 = copy _125   @1256:24
+  _49 = lt copy _47, copy _48   @1256:13
+  branch copy _49, bb22, bb23   @1256:5
+
+bb22:
+  _50 = copy _125   @1257:19
+  check.bounds copy _47, copy _50   @1257:19
+  _51 = copy _126   @1257:19
+  _52 = call avant_str_data(copy _24, copy _51) nocollect   @1257:19
+  _53 = copy (*_52)[copy _47]   @1257:19
+  _54 = cast copy _53 to i64   @1257:19
+  _55 = eq copy _54, const i64 93   @1257:23
+  branch copy _55, bb24, bb25   @1257:7
+
+bb23:
+  _58 = eq copy _46, const i64 0   @1264:14
+  branch copy _58, bb27, bb28   @1264:5
+
+bb24:
+  _46 = copy _47   @1258:15
+  _56 = copy _125   @1259:22
+  _47 = copy _56   @1259:11
+  goto bb26   @1257:7
+
+bb25:
+  _57 = add.chk copy _47, const i64 1   @1261:11
+  _47 = copy _57   @1261:11
+  goto bb26   @1257:7
+
+bb26:
+  goto bb21   @1256:5
+
+bb27:
+  _59 = union %(Nil|std.http.UrlParts) tag 0   @1265:14
+  _0 = copy _59   @1265:7
+  gc.leave   @1265:7
+  return   @1265:7
+
+bb28:
+  _60 = call avant_str_slice(copy _24, const i64 1, copy _46) collects   @1267:21
+  _42 = copy _60   @1267:10
+  _61 = add.chk copy _46, const i64 1   @1268:14
+  _62 = call avant_str_size(copy _24) nocollect   @1268:29
+  _63 = lt copy _61, copy _62   @1268:18
+  branch copy _63, bb29, bb30   @1268:5
+
+bb29:
+  _64 = add copy _46, const i64 1   @1269:26
+  _65 = call avant_str_size(copy _24) nocollect   @1269:19
+  check.bounds copy _64, copy _65   @1269:19
+  _66 = call avant_str_view_test(copy _24) nocollect   @1269:19
+  _67 = call avant_str_data(copy _24, copy _66) nocollect   @1269:19
+  _68 = copy (*_67)[copy _64]   @1269:19
+  _69 = cast copy _68 to i64   @1269:19
+  _70 = ne copy _69, const i64 58   @1269:31
+  branch copy _70, bb31, bb32   @1269:7
+
+bb30:
+  goto bb20   @1253:3
+
+bb31:
+  _71 = union %(Nil|std.http.UrlParts) tag 0   @1270:16
+  _0 = copy _71   @1270:9
+  gc.leave   @1270:9
+  return   @1270:9
+
+bb32:
+  _72 = add.chk copy _46, const i64 2   @1272:41
+  _73 = call avant_str_size(copy _24) nocollect   @1272:34
+  _74 = call avant_str_slice(copy _24, copy _72, copy _73) collects   @1272:34
+  _75 = call av.std.http/parse_port(copy _74) collects   @1272:14
+  _77 = copy _75.0   @1272:49
+  _78 = eq copy _77, const i32 0   @1272:49
+  branch copy _78, bb33, bb34   @1272:49
+
+bb33:
+  _79 = union %(Nil|std.http.UrlParts) tag 0   @1272:59
+  _0 = copy _79   @1272:52
+  gc.leave   @1272:52
+  return   @1272:52
+
+bb34:
+  _80 = copy _75.1   @1272:52
+  _76 = copy _80   @1272:52
+  goto bb35   @1272:52
+
+bb35:
+  _43 = copy _76   @1272:12
+  goto bb30   @1268:5
+
+bb36:
+  call avant_gc_poll() collects   @1276:5
+  _84 = lt copy _47, copy _83   @1276:5
+  branch copy _84, bb37, bb38   @1276:5
+
+bb37:
+  _85 = copy _127   @1277:19
+  _86 = call avant_str_data(copy _24, copy _85) nocollect   @1277:19
+  _87 = copy (*_86)[copy _47]   @1277:19
+  _88 = cast copy _87 to i64   @1277:19
+  _89 = eq copy _88, const i64 58   @1277:23
+  branch copy _89, bb39, bb40   @1277:7
+
+bb38:
+  _91 = ge copy _81, const i64 0   @1281:14
+  branch copy _91, bb41, bb42   @1281:5
+
+bb39:
+  _81 = copy _47   @1278:15
+  goto bb40   @1277:7
+
+bb40:
+  _90 = add copy _47, const i64 1   @1276:5
+  _47 = copy _90   @1276:5
+  goto bb36   @1276:5
+
+bb41:
+  _42 = zero   @1282:23
+  _92 = call avant_str_slice(copy _24, const i64 0, copy _81) collects   @1282:23
+  _42 = copy _92   @1282:12
+  _93 = add.chk copy _81, const i64 1   @1283:41
+  _94 = call avant_str_size(copy _24) nocollect   @1283:34
+  _95 = call avant_str_slice(copy _24, copy _93, copy _94) collects   @1283:34
+  _96 = call av.std.http/parse_port(copy _95) collects   @1283:14
+  _98 = copy _96.0   @1283:49
+  _99 = eq copy _98, const i32 0   @1283:49
+  branch copy _99, bb43, bb44   @1283:49
+
+bb42:
+  goto bb20   @1253:3
+
+bb43:
+  _100 = union %(Nil|std.http.UrlParts) tag 0   @1283:59
+  _0 = copy _100   @1283:52
+  gc.leave   @1283:52
+  return   @1283:52
+
+bb44:
+  _101 = copy _96.1   @1283:52
+  _97 = copy _101   @1283:52
+  goto bb45   @1283:52
+
+bb45:
+  _43 = copy _97   @1283:12
+  goto bb42   @1281:5
+
+bb46:
+  _104 = union %(Nil|std.http.UrlParts) tag 0   @1287:12
+  _0 = copy _104   @1287:5
+  gc.leave   @1287:5
+  return   @1287:5
+
+bb47:
+  _105 = copy _27   @1293:10
+  _27 = zero   @1293:10
+  _106 = const i64 0   @1294:8
+  goto bb48   @1295:3
+
+bb48:
+  call avant_gc_poll() collects   @1295:22
+  _107 = call avant_str_size(copy _105) nocollect   @1295:22
+  _108 = lt copy _106, copy _107   @1295:14
+  branch copy _108, bb49, bb50   @1295:3
+
+bb49:
+  _109 = call avant_str_size(copy _105) nocollect   @1296:14
+  check.bounds copy _106, copy _109   @1296:14
+  _110 = call avant_str_view_test(copy _105) nocollect   @1296:14
+  _111 = call avant_str_data(copy _105, copy _110) nocollect   @1296:14
+  _112 = copy (*_111)[copy _106]   @1296:14
+  _113 = cast copy _112 to i64   @1296:14
+  _114 = eq copy _113, const i64 35   @1296:21
+  branch copy _114, bb51, bb52   @1296:5
+
+bb50:
+  _118 = call avant_str_size(copy _105) nocollect   @1303:12
+  _119 = eq copy _118, const i64 0   @1303:18
+  branch copy _119, bb54, bb55   @1303:3
+
+bb51:
+  _115 = call avant_str_slice(copy _105, const i64 0, copy _106) collects   @1297:22
+  _105 = copy _115   @1297:14
+  _116 = call avant_str_size(copy _105) nocollect   @1298:20
+  _106 = copy _116   @1298:12
+  goto bb53   @1296:5
+
+bb52:
+  _117 = add.chk copy _106, const i64 1   @1300:12
+  _106 = copy _117   @1300:12
+  goto bb53   @1296:5
+
+bb53:
+  goto bb48   @1295:3
+
+bb54:
+  _105 = const str.10   @1304:12
+  goto bb56   @1303:3
+
+bb55:
+  _120 = call avant_seq_find(copy _105, const i32 0, const str.11, const i32 0, const i64 0, const i32 2) nocollect   @1305:19
+  _121 = eq copy _120, const i64 1   @1305:19
+  branch copy _121, bb57, bb58   @1305:10
+
+bb56:
+  _123 = struct %std.http.UrlParts (copy _42, copy _43, copy _24, copy _105)   @1308:3
+  _124 = union %(Nil|std.http.UrlParts) tag 1 (copy _123)   @1308:3
+  _0 = copy _124   @1308:3
+  gc.leave   @1308:3
+  return   @1308:3
+
+bb57:
+  _122 = call avant_str_concat(const str.10, copy _105) collects   @1306:14
+  _105 = copy _122   @1306:12
+  goto bb58   @1305:10
+
+bb58:
+  goto bb56   @1303:3
+
+bb59:
+  _125 = call avant_str_size(copy _24) nocollect   @1256:5
+  _126 = call avant_str_view_test(copy _24) nocollect   @1256:5
+  goto bb21   @1256:5
+
+bb60:
+  _127 = call avant_str_view_test(copy _24) nocollect   @1276:5
+  goto bb36   @1276:5
+
+bb61:
+  _128 = call avant_str_view_test(copy _24) nocollect   @1246:3
+  goto bb13   @1246:3
+
+bb62:
+  _129 = call avant_str_size(copy _4) nocollect   @1232:3
+  _130 = call avant_str_view_test(copy _4) nocollect   @1232:3
+  goto bb1   @1232:3
+}
+
+fn av.std.http/remove_dot_segments(_1: ref str) -> ref str frame @lib/std/http.av:1312:1 {
+  let _0: ref str
+  let _1 (path): ref str slot
+  let _2: ref %Array(String)
+  let _3 (parts): ref %Array(String) slot
+  let _4: ref %Array(String)
+  let _5 (kept): ref %Array(String) slot
+  let _6 (__for9_xs): ref %Array(String) slot
+  let _7 (__for9_i): i64
+  let _8: i32
+  let _9: i64
+  let _10: bool
+  let _11: ref %elems(String)
+  let _12: ref str
+  let _13 (seg): ref str slot
+  let _14: i32
+  let _15: bool
+  let _16: i32
+  let _17: bool
+  let _18: i32
+  let _19: i64
+  let _20: bool
+  let _21: i32
+  let _22: bool
+  let _23: ref str
+  let _24: ref str
+  let _25: i32
+  let _26: bool
+  let _27: i64
+  let _28: ref %Buf
+  let _29 (buf): ref %Buf slot
+  let _30 (i): i64
+  let _31: i32
+  let _32: i64
+  let _33 (__for10_end): i64
+  let _34: bool
+  let _35: bool
+  let _36: ref %elems(String)
+  let _37: ref str slot
+  let _38: i64
+  let _39: ref str
+  let _40 (out): ref str slot
+  let _41: i64
+  let _42: bool
+  let _43: i64
+  let _44: bool
+  let _45: bool
+  let _46: ref str
+
+bb0:
+  _3 = zero   @1312:1
+  _5 = zero   @1312:1
+  _6 = zero   @1312:1
+  _13 = zero   @1312:1
+  _29 = zero   @1312:1
+  _37 = zero   @1312:1
+  _40 = zero   @1312:1
+  gc.enter   @1312:1
+  gc.roots _1, _3, _5, _6, _13, _29, _37, _40   @1312:1
+  _2 = call avant_str_split(copy _1, const str.10) collects   @1313:15
+  _1 = zero   @1313:15
+  _3 = copy _2   @1313:9
+  _4 = call avant_alloc(const u64 16, const u32 1022) collects   @1314:25
+  _5 = copy _4   @1314:3
+  _6 = copy _3   @1315:3
+  _3 = zero   @1315:3
+  _7 = const i64 0   @1315:3
+  goto bb1   @1315:3
+
+bb1:
+  call avant_gc_poll() collects   @1315:3
+  _8 = copy (*_6).1   @1315:3
+  _9 = cast copy _8 to i64   @1315:3
+  _10 = lt copy _7, copy _9   @1315:3
+  branch copy _10, bb2, bb3   @1315:3
+
+bb2:
+  _11 = copy (*_6).0   @1315:3
+  _12 = copy (*_11)[copy _7]   @1315:3
+  _13 = copy _12   @1315:3
+  _14 = call avant_str_eq(copy _13, const str.12) nocollect   @1316:12
+  _15 = eq copy _14, const i32 1   @1316:12
+  branch copy _15, bb4, bb5   @1316:5
+
+bb3:
+  _6 = zero   @1325:12
+  _28 = call avant_buf_new(const i64 0) collects   @1325:12
+  _29 = copy _28   @1325:7
+  _30 = const i64 0   @1326:3
+  _31 = copy (*_5).1   @1326:19
+  _32 = cast copy _31 to i64   @1326:19
+  _33 = copy _32   @1326:3
+  goto bb16   @1326:3
+
+bb4:
+  _13 = zero   @1316:5
+  goto bb6   @1316:5
+
+bb5:
+  _16 = call avant_str_eq(copy _13, const str.13) nocollect   @1317:19
+  _17 = eq copy _16, const i32 1   @1317:19
+  branch copy _17, bb7, bb8   @1317:12
+
+bb6:
+  _27 = add copy _7, const i64 1   @1315:3
+  _7 = copy _27   @1315:3
+  goto bb1   @1315:3
+
+bb7:
+  _13 = zero   @1318:14
+  _18 = copy (*_5).1   @1318:14
+  _19 = cast copy _18 to i64   @1318:14
+  _20 = gt copy _19, const i64 1   @1318:20
+  branch copy _20, bb10, bb11   @1318:7
+
+bb8:
+  _25 = copy (*_5).2   @1322:11
+  _26 = lt copy _25, const i32 0   @1322:11
+  branch copy _26, bb14, bb15   @1322:11
+
+bb9:
+  goto bb6   @1316:5
+
+bb10:
+  _21 = copy (*_5).2   @1319:13
+  _22 = lt copy _21, const i32 0   @1319:13
+  branch copy _22, bb12, bb13   @1319:13
+
+bb11:
+  goto bb9   @1317:12
+
+bb12:
+  call avant_trap_frozen(const i32 1) nocollect   @1319:13
+  unreachable   @1319:13
+
+bb13:
+  _23 = call avant_array_pop_ptr(copy _5) nocollect   @1319:13
+  _24 = copy _23   @1319:13
+  goto bb11   @1318:7
+
+bb14:
+  call avant_trap_frozen(const i32 0) nocollect   @1322:11
+  unreachable   @1322:11
+
+bb15:
+  call avant_array_push_ptr(copy _5, copy _13, const u32 65535) collects   @1322:11
+  _13 = zero   @1322:11
+  goto bb9   @1317:12
+
+bb16:
+  call avant_gc_poll() collects   @1326:3
+  _34 = lt copy _30, copy _33   @1326:3
+  branch copy _34, bb17, bb18   @1326:3
+
+bb17:
+  _35 = gt copy _30, const i64 0   @1327:10
+  branch copy _35, bb19, bb20   @1327:5
+
+bb18:
+  _5 = zero   @1332:12
+  _39 = call avant_buf_take_str(copy _29) collects   @1332:12
+  _29 = zero   @1332:12
+  _40 = copy _39   @1332:7
+  _41 = call avant_str_size(copy _40) nocollect   @1333:9
+  _42 = eq copy _41, const i64 0   @1333:15
+  branch copy _42, bb21, bb22   @1333:3
+
+bb19:
+  call avant_buf_push_str(copy _29, const str.10) collects   @1328:10
+  goto bb20   @1327:5
+
+bb20:
+  _36 = copy (*_5).0   @1330:22
+  _37 = copy (*_36)[copy _30]   @1330:22
+  call avant_buf_push_str(copy _29, copy _37) collects   @1330:8
+  _37 = zero   @1330:8
+  _38 = add copy _30, const i64 1   @1326:3
+  _30 = copy _38   @1326:3
+  goto bb16   @1326:3
+
+bb21:
+  _0 = const str.10   @1334:5
+  gc.leave   @1334:5
+  return   @1334:5
+
+bb22:
+  _43 = call avant_seq_find(copy _40, const i32 0, const str.10, const i32 0, const i64 0, const i32 2) nocollect   @1336:10
+  _44 = eq copy _43, const i64 1   @1336:10
+  _45 = not copy _44   @1336:6
+  branch copy _45, bb23, bb24   @1336:3
+
+bb23:
+  _46 = call avant_str_concat(const str.10, copy _40) collects   @1337:11
+  _40 = copy _46   @1337:9
+  goto bb24   @1336:3
+
+bb24:
+  _0 = copy _40   @1339:3
+  gc.leave   @1339:3
+  return   @1339:3
+}
+
+fn av.std.http/resolve_url(_1: ref str, _2: ref str) -> ref str frame @lib/std/http.av:1343:1 {
+  let _0: ref str
+  let _1 (base): ref str slot
+  let _2 (loc): ref str slot
+  let _3: i64
+  let _4: bool
+  let _5: i64
+  let _6: bool
+  let _7: i64
+  let _8: bool
+  let _9: ref str
+  let _10: %(Nil|std.http.UrlParts)
+  let _11 (parts): %(Nil|std.http.UrlParts)
+  let _12: i32
+  let _13: bool
+  let _14: %std.http.UrlParts
+  let _15 (p): %std.http.UrlParts slot
+  let _16: ref str slot
+  let _17: ref str
+  let _18 (origin): ref str slot
+  let _19: i64
+  let _20: bool
+  let _21: ref str
+  let _22: i64
+  let _23: bool
+  let _24: ref str slot
+  let _25: ref str slot
+  let _26: ref str
+  let _27: i64
+  let _28: bool
+  let _29: ref str
+  let _30 (base_path): ref str slot
+  let _31 (qi): i64
+  let _32: i64
+  let _33: bool
+  let _34: i64
+  let _35: i32
+  let _36: ptr u8
+  let _37: u8
+  let _38: i64
+  let _39: bool
+  let _40: ref str
+  let _41: i64
+  let _42: i64
+  let _43 (slash): i64
+  let _44 (j): i64
+  let _45: i64
+  let _46 (__for11_end): i64
+  let _47: bool
+  let _48: i32
+  let _49: ptr u8
+  let _50: u8
+  let _51: i64
+  let _52: bool
+  let _53: i64
+  let _54: i64
+  let _55: ref str slot
+  let _56: ref str
+  let _57 (merged): ref str
+  let _58: ref str slot
+  let _59: ref str
+  let _60: i32
+
+bb0:
+  _15 = zero   @1343:1
+  _16 = zero   @1343:1
+  _18 = zero   @1343:1
+  _24 = zero   @1343:1
+  _25 = zero   @1343:1
+  _30 = zero   @1343:1
+  _55 = zero   @1343:1
+  _58 = zero   @1343:1
+  gc.enter   @1343:1
+  gc.roots _1, _2, _15, _16, _18, _24, _25, _30, _55, _58   @1343:1
+  _3 = call avant_seq_find(copy _2, const i32 0, const str.14, const i32 0, const i64 0, const i32 2) nocollect   @1344:9
+  _4 = eq copy _3, const i64 1   @1344:9
+  branch copy _4, bb1, bb2   @1344:3
+
+bb1:
+  _0 = copy _2   @1345:5
+  gc.leave   @1345:5
+  return   @1345:5
+
+bb2:
+  _5 = call avant_seq_find(copy _2, const i32 0, const str.15, const i32 0, const i64 0, const i32 2) nocollect   @1347:9
+  _6 = eq copy _5, const i64 1   @1347:9
+  branch copy _6, bb3, bb4   @1347:3
+
+bb3:
+  _0 = const ref str null   @1348:5
+  gc.leave   @1348:5
+  return   @1348:5
+
+bb4:
+  _7 = call avant_seq_find(copy _2, const i32 0, const str.16, const i32 0, const i64 0, const i32 2) nocollect   @1350:9
+  _8 = eq copy _7, const i64 1   @1350:9
+  branch copy _8, bb5, bb6   @1350:3
+
+bb5:
+  _1 = zero   @1351:12
+  _9 = call avant_str_concat(const str.17, copy _2) collects   @1351:12
+  _0 = copy _9   @1351:5
+  gc.leave   @1351:5
+  return   @1351:5
+
+bb6:
+  _10 = call av.std.http/http_parse_url(copy _1) collects   @1353:11
+  _11 = copy _10   @1353:9
+  _12 = copy _11.0   @1354:3
+  _13 = ne copy _12, const i32 0   @1354:3
+  branch copy _13, bb7, bb8   @1354:3
+
+bb7:
+  _14 = copy _11.1   @1354:3
+  _15 = copy _14   @1354:3
+  _16 = copy _15.2   @1355:25
+  _17 = call avant_str_concat(const str.14, copy _16) collects   @1355:14
+  _16 = zero   @1355:14
+  _18 = copy _17   @1355:12
+  _19 = call avant_seq_find(copy _2, const i32 0, const str.10, const i32 0, const i64 0, const i32 2) nocollect   @1356:11
+  _20 = eq copy _19, const i64 1   @1356:11
+  branch copy _20, bb9, bb10   @1356:5
+
+bb8:
+  _0 = const ref str null   @1384:3
+  gc.leave   @1384:3
+  return   @1384:3
+
+bb9:
+  _1 = zero   @1357:14
+  _15 = zero   @1357:14
+  _21 = call avant_str_concat(copy _18, copy _2) collects   @1357:14
+  _0 = copy _21   @1357:7
+  gc.leave   @1357:7
+  return   @1357:7
+
+bb10:
+  _22 = call avant_seq_find(copy _2, const i32 0, const str.11, const i32 0, const i64 0, const i32 2) nocollect   @1359:11
+  _23 = eq copy _22, const i64 1   @1359:11
+  branch copy _23, bb11, bb12   @1359:5
+
+bb11:
+  _1 = zero   @1360:27
+  _24 = copy _15.3   @1360:27
+  _15 = zero   @1360:27
+  _25 = call avant_str_concat(copy _18, copy _24) collects   @1360:14
+  _18 = zero   @1360:14
+  _24 = zero   @1360:14
+  _26 = call avant_str_concat(copy _25, copy _2) collects   @1360:14
+  _0 = copy _26   @1360:7
+  gc.leave   @1360:7
+  return   @1360:7
+
+bb12:
+  _27 = call avant_str_size(copy _2) nocollect   @1362:11
+  _28 = eq copy _27, const i64 0   @1362:17
+  branch copy _28, bb13, bb14   @1362:5
+
+bb13:
+  _0 = copy _1   @1363:7
+  gc.leave   @1363:7
+  return   @1363:7
+
+bb14:
+  _1 = zero   @1365:18
+  _29 = copy _15.3   @1365:18
+  _15 = zero   @1365:18
+  _30 = copy _29   @1365:15
+  _31 = const i64 0   @1366:8
+  goto bb15   @1367:5
+
+bb15:
+  call avant_gc_poll() collects   @1367:25
+  _32 = call avant_str_size(copy _30) nocollect   @1367:25
+  _33 = lt copy _31, copy _32   @1367:14
+  branch copy _33, bb16, bb17   @1367:5
+
+bb16:
+  _34 = call avant_str_size(copy _30) nocollect   @1368:19
+  check.bounds copy _31, copy _34   @1368:19
+  _35 = call avant_str_view_test(copy _30) nocollect   @1368:19
+  _36 = call avant_str_data(copy _30, copy _35) nocollect   @1368:19
+  _37 = copy (*_36)[copy _31]   @1368:19
+  _38 = cast copy _37 to i64   @1368:19
+  _39 = eq copy _38, const i64 63   @1368:24
+  branch copy _39, bb18, bb19   @1368:7
+
+bb17:
+  _43 = const i64 -1   @1375:11
+  _44 = const i64 0   @1376:5
+  _45 = call avant_str_size(copy _30) nocollect   @1376:26
+  _46 = copy _45   @1376:5
+  goto bb26   @1376:5
+
+bb18:
+  _40 = call avant_str_slice(copy _30, const i64 0, copy _31) collects   @1369:30
+  _30 = copy _40   @1369:19
+  _41 = call avant_str_size(copy _30) nocollect   @1370:23
+  _31 = copy _41   @1370:12
+  goto bb20   @1368:7
+
+bb19:
+  _42 = add.chk copy _31, const i64 1   @1372:12
+  _31 = copy _42   @1372:12
+  goto bb20   @1368:7
+
+bb20:
+  goto bb15   @1367:5
+
+bb21:
+  call avant_gc_poll() collects   @1376:5
+  _47 = lt copy _44, copy _46   @1376:5
+  branch copy _47, bb22, bb23   @1376:5
+
+bb22:
+  _48 = copy _60   @1377:19
+  _49 = call avant_str_data(copy _30, copy _48) nocollect   @1377:19
+  _50 = copy (*_49)[copy _44]   @1377:19
+  _51 = cast copy _50 to i64   @1377:19
+  _52 = eq copy _51, const i64 47   @1377:23
+  branch copy _52, bb24, bb25   @1377:7
+
+bb23:
+  _54 = add.chk copy _43, const i64 1   @1381:35
+  _55 = call avant_str_slice(copy _30, const i64 0, copy _54) collects   @1381:26
+  _30 = zero   @1381:26
+  _56 = call avant_str_concat(copy _55, copy _2) collects   @1381:14
+  _55 = zero   @1381:14
+  _2 = zero   @1381:14
+  _57 = copy _56   @1381:12
+  _58 = call av.std.http/remove_dot_segments(copy _57) collects   @1382:24
+  _59 = call avant_str_concat(copy _18, copy _58) collects   @1382:12
+  _0 = copy _59   @1382:5
+  gc.leave   @1382:5
+  return   @1382:5
+
+bb24:
+  _43 = copy _44   @1378:15
+  goto bb25   @1377:7
+
+bb25:
+  _53 = add copy _44, const i64 1   @1376:5
+  _44 = copy _53   @1376:5
+  goto bb21   @1376:5
+
+bb26:
+  _60 = call avant_str_view_test(copy _30) nocollect   @1376:5
+  goto bb21   @1376:5
+}
+
+fn av.std.http/bad_byte(_1: ref str, _2: i64) -> ref str frame @lib/std/http.av:1388:1 {
+  let _0: ref str
+  let _1 (s): ref str
+  let _2 (i): i64
+  let _3: i64
+  let _4: bool
+  let _5: i64
+  let _6: i32
+  let _7: ptr u8
+  let _8: u8
+  let _9: i64
+  let _10: ref str slot
+  let _11: ref str slot
+  let _12: ref str slot
+  let _13: ref str slot
+  let _14: ref str
+
+bb0:
+  _10 = zero   @1388:1
+  _11 = zero   @1388:1
+  _12 = zero   @1388:1
+  _13 = zero   @1388:1
+  gc.enter   @1388:1
+  gc.roots _10, _11, _12, _13   @1388:1
+  _3 = call avant_str_size(copy _1) nocollect   @1389:12
+  _4 = ge copy _2, copy _3   @1389:8
+  branch copy _4, bb1, bb2   @1389:3
+
+bb1:
+  _0 = const str.18   @1390:5
+  gc.leave   @1390:5
+  return   @1390:5
+
+bb2:
+  _5 = call avant_str_size(copy _1) nocollect   @1392:12
+  check.bounds copy _2, copy _5   @1392:12
+  _6 = call avant_str_view_test(copy _1) nocollect   @1392:12
+  _7 = call avant_str_data(copy _1, copy _6) nocollect   @1392:12
+  _8 = copy (*_7)[copy _2]   @1392:12
+  _9 = cast copy _8 to i64   @1392:12
+  _10 = call avant_str_from_int(copy _9) collects   @1392:12
+  _11 = call avant_str_from_int(copy _2) collects   @1392:22
+  _12 = call avant_str_concat(const str.19, copy _10) collects   @1392:3
+  _10 = zero   @1392:3
+  _13 = call avant_str_concat(copy _12, const str.20) collects   @1392:3
+  _12 = zero   @1392:3
+  _14 = call avant_str_concat(copy _13, copy _11) collects   @1392:3
+  _0 = copy _14   @1392:3
+  gc.leave   @1392:3
+  return   @1392:3
+}
+
+fn av.std.http/body_bytes(_1: %(Bytes|String)) -> ref str frame @lib/std/http.av:1397:1 {
+  let _0: ref str
+  let _1 (body): %(Bytes|String)
+  let _2: ref str
+  let _3: i32
+  let _4: ref str
+  let _5 (s): ref str
+  let _6: ref str
+  let _7 (b): ref str
+
+bb0:
+  _2 = zero   @1398:3
+  _3 = copy _1.0   @1398:3
+  switch copy _3 [1: bb1] else bb2   @1398:3
+
+bb1:
+  _4 = copy _1.2   @1399:10
+  _5 = copy _4   @1399:5
+  _2 = copy _5   @1399:23
+  goto bb3   @1399:5
+
+bb2:
+  _6 = copy _1.1   @1400:10
+  _7 = copy _6   @1400:5
+  _2 = copy _7   @1400:21
+  goto bb3   @1400:5
+
+bb3:
+  _0 = copy _2   @1398:3
+  return   @1398:3
+}
+
+fn av.std.http/is_credential_header(_1: ref str) -> bool frame @lib/std/http.av:1406:1 {
+  let _0: bool
+  let _1 (name): ref str
+  let _2: i64
+  let _3: bool
+  let _4: bool
+  let _5: i64
+  let _6: bool
+  let _7: bool
+  let _8: i64
+  let _9: bool
+
+bb0:
+  _2 = call avant_seq_find(copy _1, const i32 0, const str.21, const i32 0, const i64 0, const i32 5) nocollect   @1407:7
+  _3 = eq copy _2, const i64 1   @1407:7
+  _4 = copy _3   @1407:46
+  branch copy _4, bb2, bb1   @1407:46
+
+bb1:
+  _5 = call avant_seq_find(copy _1, const i32 0, const str.22, const i32 0, const i64 0, const i32 5) nocollect   @1407:53
+  _6 = eq copy _5, const i64 1   @1407:53
+  _4 = copy _6   @1407:46
+  goto bb2   @1407:46
+
+bb2:
+  _7 = copy _4   @1407:98
+  branch copy _7, bb4, bb3   @1407:98
+
+bb3:
+  _8 = call avant_seq_find(copy _1, const i32 0, const str.23, const i32 0, const i64 0, const i32 5) nocollect   @1407:105
+  _9 = eq copy _8, const i64 1   @1407:105
+  _7 = copy _9   @1407:98
+  goto bb4   @1407:98
+
+bb4:
+  _0 = copy _7   @1407:98
+  return   @1407:98
+}
+
+fn av.std.http/same_authority(_1: %(Nil|std.http.UrlParts), _2: %(Nil|std.http.UrlParts)) -> bool frame @lib/std/http.av:1412:1 {
+  let _0: bool
+  let _1 (a): %(Nil|std.http.UrlParts)
+  let _2 (b): %(Nil|std.http.UrlParts)
+  let _3: i32
+  let _4: bool
+  let _5: %std.http.UrlParts
+  let _6 (x): %std.http.UrlParts
+  let _7: i32
+  let _8: bool
+  let _9: %std.http.UrlParts
+  let _10 (y): %std.http.UrlParts slot
+  let _11: i64
+  let _12: i64
+  let _13: bool
+  let _14: bool
+  let _15: ref str
+  let _16: i64
+  let _17: ref str
+  let _18: i64
+  let _19: bool
+  let _20: bool
+  let _21: ref str
+  let _22: ref str slot
+  let _23: ref str
+  let _24: ref str
+  let _25: i32
+  let _26: bool
+
+bb0:
+  _10 = zero   @1412:1
+  _22 = zero   @1412:1
+  gc.enter   @1412:1
+  gc.roots _10, _22   @1412:1
+  _3 = copy _1.0   @1413:3
+  _4 = ne copy _3, const i32 0   @1413:3
+  branch copy _4, bb1, bb2   @1413:3
+
+bb1:
+  _5 = copy _1.1   @1413:3
+  _6 = copy _5   @1413:3
+  _7 = copy _2.0   @1414:5
+  _8 = ne copy _7, const i32 0   @1414:5
+  branch copy _8, bb3, bb4   @1414:5
+
+bb2:
+  _0 = const bool false   @1418:3
+  gc.leave   @1418:3
+  return   @1418:3
+
+bb3:
+  _9 = copy _2.1   @1414:5
+  _10 = copy _9   @1414:5
+  _11 = copy _6.1   @1415:15
+  _12 = copy _10.1   @1415:25
+  _13 = eq copy _11, copy _12   @1415:21
+  _14 = copy _13   @1415:31
+  branch copy _14, bb5, bb6   @1415:31
+
+bb4:
+  goto bb2   @1413:3
+
+bb5:
+  _15 = copy _6.0   @1415:35
+  _16 = call avant_str_size(copy _15) nocollect   @1415:40
+  _17 = copy _10.0   @1415:50
+  _18 = call avant_str_size(copy _17) nocollect   @1415:55
+  _19 = eq copy _16, copy _18   @1415:46
+  _14 = copy _19   @1415:31
+  goto bb6   @1415:31
+
+bb6:
+  _20 = copy _14   @1415:61
+  branch copy _20, bb7, bb8   @1415:61
+
+bb7:
+  _21 = copy _6.0   @1415:77
+  _22 = call av.std.http/ascii_lower(copy _21) collects   @1415:64
+  _23 = copy _10.0   @1415:100
+  _10 = zero   @1415:100
+  _24 = call av.std.http/ascii_lower(copy _23) collects   @1415:87
+  _25 = call avant_str_eq(copy _22, copy _24) nocollect   @1415:84
+  _26 = eq copy _25, const i32 1   @1415:84
+  _20 = copy _26   @1415:61
+  goto bb8   @1415:61
+
+bb8:
+  _0 = copy _20   @1415:7
+  gc.leave   @1415:7
+  return   @1415:7
+}
+
+fn av.std.http/ascii_lower(_1: ref str) -> ref str frame @lib/std/http.av:1421:1 {
+  let _0: ref str
+  let _1 (s): ref str slot
+  let _2: ref %Buf
+  let _3 (buf): ref %Buf slot
+  let _4 (i): i64
+  let _5: i64
+  let _6 (__for12_end): i64
+  let _7: bool
+  let _8: i32
+  let _9: ptr u8
+  let _10: u8
+  let _11: i64
+  let _12 (ch): i64
+  let _13: bool
+  let _14: bool
+  let _15: bool
+  let _16: i64
+  let _17: i64
+  let _18: u64
+  let _19: bool
+  let _20: i64
+  let _21: ref str
+  let _22: i32
+
+bb0:
+  _3 = zero   @1421:1
+  gc.enter   @1421:1
+  gc.roots _1, _3   @1421:1
+  _2 = call avant_buf_new(const i64 0) collects   @1422:12
+  _3 = copy _2   @1422:7
+  _4 = const i64 0   @1423:3
+  _5 = call avant_str_size(copy _1) nocollect   @1423:16
+  _6 = copy _5   @1423:3
+  goto bb10   @1423:3
+
+bb1:
+  call avant_gc_poll() collects   @1423:3
+  _7 = lt copy _4, copy _6   @1423:3
+  branch copy _7, bb2, bb3   @1423:3
+
+bb2:
+  _8 = copy _22   @1424:11
+  _9 = call avant_str_data(copy _1, copy _8) nocollect   @1424:11
+  _10 = copy (*_9)[copy _4]   @1424:11
+  _11 = cast copy _10 to i64   @1424:11
+  _12 = copy _11   @1424:8
+  _13 = ge copy _12, const i64 65   @1425:11
+  _14 = copy _13   @1425:17
+  branch copy _14, bb4, bb5   @1425:17
+
+bb3:
+  _1 = zero   @1430:6
+  _21 = call avant_buf_take_str(copy _3) collects   @1430:6
+  _0 = copy _21   @1430:6
+  gc.leave   @1430:6
+  return   @1430:6
+
+bb4:
+  _15 = le copy _12, const i64 90   @1425:23
+  _14 = copy _15   @1425:17
+  goto bb5   @1425:17
+
+bb5:
+  branch copy _14, bb6, bb7   @1425:5
+
+bb6:
+  _16 = add copy _12, const i64 32   @1426:10
+  _12 = copy _16   @1426:10
+  goto bb7   @1425:5
+
+bb7:
+  _17 = copy _12   @1428:8
+  _18 = cast copy _17 to u64   @1428:8
+  _19 = le copy _18, const u64 255   @1428:8
+  branch copy _19, bb9, bb8   @1428:8
+
+bb8:
+  call avant_trap_byte(copy _17) nocollect   @1428:8
+  unreachable   @1428:8
+
+bb9:
+  call avant_buf_push_byte(copy _3, copy _17) collects   @1428:8
+  _20 = add copy _4, const i64 1   @1423:3
+  _4 = copy _20   @1423:3
+  goto bb1   @1423:3
+
+bb10:
+  _22 = call avant_str_view_test(copy _1) nocollect   @1423:3
+  goto bb1   @1423:3
+}
+
+fn av.std.http/request_refusal(_1: ref str, _2: ref str, _3: ref %Array(std.http.Header)) -> ref %std.http.HttpError frame @lib/std/http.av:1441:1 {
+  let _0: ref %std.http.HttpError
+  let _1 (method): ref str slot
+  let _2 (url): ref str slot
+  let _3 (headers): ref %Array(std.http.Header) slot
+  let _4 (token_rule): ref str slot
+  let _5: ref str slot
+  let _6: i64
+  let _7 (m): i64
+  let _8: bool
+  let _9: ref str slot
+  let _10: ref str slot
+  let _11: ref str slot
+  let _12: ref str slot
+  let _13: ref %std.http.HttpError slot
+  let _14: ref %std.http.HttpError
+  let _15: bool
+  let _16 (refused): ref %std.http.HttpError
+  let _17 (__for13_xs): ref %Array(std.http.Header) slot
+  let _18 (i): i64
+  let _19: i32
+  let _20: i64
+  let _21: bool
+  let _22: i32
+  let _23: i64
+  let _24: ref %elems(std.http.Header)
+  let _25: ref str slot
+  let _26: ref str slot
+  let _27: i64
+  let _28 (n): i64
+  let _29: bool
+  let _30: ref str slot
+  let _31: i32
+  let _32: i64
+  let _33: ref %elems(std.http.Header)
+  let _34: ref str
+  let _35: ref str slot
+  let _36: ref str slot
+  let _37: ref str slot
+  let _38: ref str slot
+  let _39: ref str slot
+  let _40: ref str slot
+  let _41: ref %std.http.HttpError slot
+  let _42: i32
+  let _43: i64
+  let _44: ref %elems(std.http.Header)
+  let _45: ref str slot
+  let _46: ref str slot
+  let _47: i64
+  let _48 (v): i64
+  let _49: bool
+  let _50: i32
+  let _51: i64
+  let _52: ref %elems(std.http.Header)
+  let _53: ref str slot
+  let _54: i32
+  let _55: i64
+  let _56: ref %elems(std.http.Header)
+  let _57: ref str
+  let _58: ref str slot
+  let _59: ref str slot
+  let _60: ref str slot
+  let _61: ref str slot
+  let _62: ref str slot
+  let _63: ref %std.http.HttpError slot
+  let _64: i64
+
+bb0:
+  _4 = zero   @1441:1
+  _5 = zero   @1441:1
+  _9 = zero   @1441:1
+  _10 = zero   @1441:1
+  _11 = zero   @1441:1
+  _12 = zero   @1441:1
+  _13 = zero   @1441:1
+  _17 = zero   @1441:1
+  _25 = zero   @1441:1
+  _26 = zero   @1441:1
+  _30 = zero   @1441:1
+  _35 = zero   @1441:1
+  _36 = zero   @1441:1
+  _37 = zero   @1441:1
+  _38 = zero   @1441:1
+  _39 = zero   @1441:1
+  _40 = zero   @1441:1
+  _41 = zero   @1441:1
+  _45 = zero   @1441:1
+  _46 = zero   @1441:1
+  _53 = zero   @1441:1
+  _58 = zero   @1441:1
+  _59 = zero   @1441:1
+  _60 = zero   @1441:1
+  _61 = zero   @1441:1
+  _62 = zero   @1441:1
+  _63 = zero   @1441:1
+  gc.enter   @1441:1
+  gc.roots _1, _2, _3, _4, _5, _9, _10, _11, _12, _13, _17, _25, _26, _30, _35, _36, _37, _38, _39, _40, _41, _45, _46, _53, _58, _59, _60, _61, _62, _63   @1441:1
+  _4 = const str.24   @1442:14
+  _5 = call avant_str_flat(copy _1) collects   @1442:14
+  _6 = call avant_http_token_bad(copy _5) collects   @1443:12
+  _5 = zero   @1443:12
+  _7 = copy _6   @1443:5
+  _8 = ge copy _7, const i64 0   @1444:8
+  branch copy _8, bb1, bb2   @1444:3
+
+bb1:
+  _2 = zero   @1445:53
+  _3 = zero   @1445:53
+  _9 = call av.std.http/bad_byte(copy _1, copy _7) collects   @1445:53
+  _1 = zero   @1445:53
+  _10 = call avant_str_concat(const str.25, copy _9) collects   @1445:26
+  _9 = zero   @1445:26
+  _11 = call avant_str_concat(copy _10, const str.26) collects   @1445:26
+  _10 = zero   @1445:26
+  _12 = call avant_str_concat(copy _11, copy _4) collects   @1445:26
+  _11 = zero   @1445:26
+  _4 = zero   @1445:26
+  _13 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1445:21
+  call av.std.http/HttpError.initialize(copy _13, copy _12) collects   @1445:21
+  _0 = copy _13   @1445:5
+  gc.leave   @1445:5
+  return   @1445:5
+
+bb2:
+  _1 = zero   @1447:16
+  _14 = call av.std.http/url_refusal(copy _2) collects   @1447:16
+  _2 = zero   @1447:16
+  _15 = ne copy _14, const ref %std.http.HttpError null   @1447:3
+  branch copy _15, bb3, bb4   @1447:3
+
+bb3:
+  _16 = copy _14   @1447:3
+  _0 = copy _16   @1448:5
+  gc.leave   @1448:5
+  return   @1448:5
+
+bb4:
+  _17 = copy _3   @1450:3
+  _3 = zero   @1450:3
+  _18 = const i64 0   @1450:3
+  goto bb5   @1450:3
+
+bb5:
+  call avant_gc_poll() collects   @1450:3
+  _19 = copy (*_17).1   @1450:3
+  _20 = cast copy _19 to i64   @1450:3
+  _21 = lt copy _18, copy _20   @1450:3
+  branch copy _21, bb6, bb7   @1450:3
+
+bb6:
+  _22 = copy (*_17).1   @1451:36
+  _23 = cast copy _22 to i64   @1451:36
+  check.bounds copy _18, copy _23   @1451:36
+  _24 = copy (*_17).0   @1451:36
+  _25 = copy (*_24)[copy _18].0   @1451:37
+  _26 = call avant_str_flat(copy _25) collects   @1451:37
+  _25 = zero   @1451:37
+  _27 = call avant_http_token_bad(copy _26) collects   @1451:14
+  _26 = zero   @1451:14
+  _28 = copy _27   @1451:7
+  _29 = ge copy _28, const i64 0   @1452:10
+  branch copy _29, bb8, bb9   @1452:5
+
+bb7:
+  _0 = const ref %std.http.HttpError null   @1460:3
+  gc.leave   @1460:3
+  return   @1460:3
+
+bb8:
+  _30 = call avant_str_from_int(copy _18) collects   @1453:67
+  _31 = copy (*_17).1   @1453:82
+  _32 = cast copy _31 to i64   @1453:82
+  check.bounds copy _18, copy _32   @1453:82
+  _33 = copy (*_17).0   @1453:82
+  _17 = zero   @1453:82
+  _34 = copy (*_33)[copy _18].0   @1453:83
+  _35 = call av.std.http/bad_byte(copy _34, copy _28) collects   @1453:73
+  _36 = call avant_str_concat(const str.27, copy _30) collects   @1453:28
+  _30 = zero   @1453:28
+  _37 = call avant_str_concat(copy _36, const str.28) collects   @1453:28
+  _36 = zero   @1453:28
+  _38 = call avant_str_concat(copy _37, copy _35) collects   @1453:28
+  _37 = zero   @1453:28
+  _35 = zero   @1453:28
+  _39 = call avant_str_concat(copy _38, const str.29) collects   @1453:28
+  _38 = zero   @1453:28
+  _40 = call avant_str_concat(copy _39, copy _4) collects   @1453:28
+  _39 = zero   @1453:28
+  _4 = zero   @1453:28
+  _41 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1453:23
+  call av.std.http/HttpError.initialize(copy _41, copy _40) collects   @1453:23
+  _0 = copy _41   @1453:7
+  gc.leave   @1453:7
+  return   @1453:7
+
+bb9:
+  _42 = copy (*_17).1   @1455:36
+  _43 = cast copy _42 to i64   @1455:36
+  check.bounds copy _18, copy _43   @1455:36
+  _44 = copy (*_17).0   @1455:36
+  _45 = copy (*_44)[copy _18].1   @1455:37
+  _46 = call avant_str_flat(copy _45) collects   @1455:37
+  _45 = zero   @1455:37
+  _47 = call avant_http_value_bad(copy _46) collects   @1455:14
+  _46 = zero   @1455:14
+  _48 = copy _47   @1455:7
+  _49 = ge copy _48, const i64 0   @1456:10
+  branch copy _49, bb10, bb11   @1456:5
+
+bb10:
+  _4 = zero   @1457:63
+  _50 = copy (*_17).1   @1457:63
+  _51 = cast copy _50 to i64   @1457:63
+  check.bounds copy _18, copy _51   @1457:63
+  _52 = copy (*_17).0   @1457:63
+  _53 = copy (*_52)[copy _18].0   @1457:64
+  _54 = copy (*_17).1   @1457:83
+  _55 = cast copy _54 to i64   @1457:83
+  check.bounds copy _18, copy _55   @1457:83
+  _56 = copy (*_17).0   @1457:83
+  _17 = zero   @1457:83
+  _57 = copy (*_56)[copy _18].1   @1457:84
+  _58 = call av.std.http/bad_byte(copy _57, copy _48) collects   @1457:74
+  _59 = call avant_str_concat(const str.30, copy _53) collects   @1457:28
+  _53 = zero   @1457:28
+  _60 = call avant_str_concat(copy _59, const str.31) collects   @1457:28
+  _59 = zero   @1457:28
+  _61 = call avant_str_concat(copy _60, copy _58) collects   @1457:28
+  _60 = zero   @1457:28
+  _58 = zero   @1457:28
+  _62 = call avant_str_concat(copy _61, const str.32) collects   @1457:28
+  _61 = zero   @1457:28
+  _63 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1457:23
+  call av.std.http/HttpError.initialize(copy _63, copy _62) collects   @1457:23
+  _0 = copy _63   @1457:7
+  gc.leave   @1457:7
+  return   @1457:7
+
+bb11:
+  _64 = add copy _18, const i64 1   @1450:3
+  _18 = copy _64   @1450:3
+  goto bb5   @1450:3
+}
+
+fn av.std.http/url_refusal(_1: ref str) -> ref %std.http.HttpError frame @lib/std/http.av:1463:1 {
+  let _0: ref %std.http.HttpError
+  let _1 (url): ref str slot
+  let _2: ref str slot
+  let _3: i64
+  let _4 (u): i64
+  let _5: bool
+  let _6: ref str slot
+  let _7: ref str slot
+  let _8: ref str slot
+  let _9: ref %std.http.HttpError slot
+
+bb0:
+  _2 = zero   @1463:1
+  _6 = zero   @1463:1
+  _7 = zero   @1463:1
+  _8 = zero   @1463:1
+  _9 = zero   @1463:1
+  gc.enter   @1463:1
+  gc.roots _1, _2, _6, _7, _8, _9   @1463:1
+  _2 = call avant_str_flat(copy _1) collects   @1463:1
+  _3 = call avant_http_url_bad(copy _2) collects   @1464:12
+  _2 = zero   @1464:12
+  _4 = copy _3   @1464:5
+  _5 = ge copy _4, const i64 0   @1465:8
+  branch copy _5, bb1, bb2   @1465:3
+
+bb1:
+  _6 = call av.std.http/bad_byte(copy _1, copy _4) collects   @1466:42
+  _1 = zero   @1466:42
+  _7 = call avant_str_concat(const str.33, copy _6) collects   @1466:26
+  _6 = zero   @1466:26
+  _8 = call avant_str_concat(copy _7, const str.34) collects   @1466:26
+  _7 = zero   @1466:26
+  _9 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1466:21
+  call av.std.http/HttpError.initialize(copy _9, copy _8) collects   @1466:21
+  _0 = copy _9   @1466:5
+  gc.leave   @1466:5
+  return   @1466:5
+
+bb2:
+  _0 = const ref %std.http.HttpError null   @1468:3
+  gc.leave   @1468:3
+  return   @1468:3
+}
+
+fn av.std.http/http_fetch_once(_1: ref str, _2: ref str, _3: ref str, _4: ref %Array(std.http.Header), _5: i64, _6: i64) -> %(std.http.HttpError|std.http.Response) frame @lib/std/http.av:1473:1 {
+  let _0: %(std.http.HttpError|std.http.Response)
+  let _1 (method): ref str slot
+  let _2 (url): ref str slot
+  let _3 (body): ref str slot
+  let _4 (headers): ref %Array(std.http.Header) slot
+  let _5 (deadline): i64
+  let _6 (idle_ms): i64
+  let _7: ref %std.http.HttpError
+  let _8: bool
+  let _9 (refused): ref %std.http.HttpError
+  let _10: %(std.http.HttpError|std.http.Response)
+  let _11: i64
+  let _12: bool
+  let _13: ref %std.http.HttpError slot
+  let _14: %(std.http.HttpError|std.http.Response)
+  let _15: i64
+  let _16: bool
+  let _17: bool
+  let _18: ref %std.http.HttpError slot
+  let _19: %(std.http.HttpError|std.http.Response)
+  let _20: %(Nil|std.http.UrlParts)
+  let _21 (parsed): %(Nil|std.http.UrlParts)
+  let _22: i32
+  let _23: bool
+  let _24: %std.http.UrlParts
+  let _25 (p): %std.http.UrlParts slot
+  let _26: ref %Buf
+  let _27 (buf): ref %Buf slot
+  let _28: ref str slot
+  let _29: ref str
+  let _30 (host_value): ref str slot
+  let _31 (__for14_xs): ref %Array(std.http.Header)
+  let _32 (__for14_i): i64
+  let _33: i32
+  let _34: i64
+  let _35: bool
+  let _36: i32
+  let _37: i64
+  let _38: ref %elems(std.http.Header)
+  let _39: ref str
+  let _40: i64
+  let _41: bool
+  let _42: i32
+  let _43: i64
+  let _44: ref %elems(std.http.Header)
+  let _45: ref str
+  let _46: i64
+  let _47 (i): i64
+  let _48: i32
+  let _49: i64
+  let _50: bool
+  let _51: ref %elems(std.http.Header)
+  let _52: ref str
+  let _53: bool
+  let _54: bool
+  let _55: bool
+  let _56: ref %elems(std.http.Header)
+  let _57: ref str
+  let _58: i64
+  let _59: bool
+  let _60: bool
+  let _61: ref %elems(std.http.Header)
+  let _62: ref str slot
+  let _63: ref %elems(std.http.Header)
+  let _64: ref str slot
+  let _65: i64
+  let _66: i64
+  let _67: i64
+  let _68: i64
+  let _69 (left): i64
+  let _70: bool
+  let _71: ref str slot
+  let _72: ref str slot
+  let _73: ref str slot
+  let _74: ref %std.http.HttpError slot
+  let _75: %(std.http.HttpError|std.http.Response)
+  let _76: ref str slot
+  let _77: ref str slot
+  let _78: i64
+  let _79: ref str slot
+  let _80: ref str slot
+  let _81: ref str
+  let _82 (raw): ref str slot
+  let _83: i64
+  let _84 (code): i64
+  let _85: bool
+  let _86: ref str slot
+  let _87: ref str slot
+  let _88: ref %std.http.HttpError slot
+  let _89: %(std.http.HttpError|std.http.Response)
+  let _90: bool
+  let _91: ref str slot
+  let _92: ref str slot
+  let _93: ref str slot
+  let _94: ref %std.http.HttpError slot
+  let _95: %(std.http.HttpError|std.http.Response)
+  let _96: bool
+  let _97: ref str slot
+  let _98: ref str slot
+  let _99: ref str slot
+  let _100: ref str slot
+  let _101: ref str slot
+  let _102: ref str slot
+  let _103: ref %std.http.HttpError slot
+  let _104: %(std.http.HttpError|std.http.Response)
+  let _105: bool
+  let _106: ref str slot
+  let _107: ref str slot
+  let _108: ref str slot
+  let _109: ref %std.http.HttpError slot
+  let _110: %(std.http.HttpError|std.http.Response)
+  let _111: ref str slot
+  let _112: i64
+  let _113 (status): i64
+  let _114: i64
+  let _115: bool
+  let _116: ref str slot
+  let _117: ref str slot
+  let _118: ref %std.http.HttpError slot
+  let _119: %(std.http.HttpError|std.http.Response)
+  let _120 (resp_body): ref str slot
+  let _121: i32
+  let _122: bool
+  let _123: ref str slot
+  let _124: ref str
+  let _125: i64
+  let _126: bool
+  let _127: ref str slot
+  let _128: ref str slot
+  let _129: ref %std.http.HttpError slot
+  let _130: %(std.http.HttpError|std.http.Response)
+  let _131: ref str slot
+  let _132: ref str
+  let _133 (resp_headers): ref str
+  let _134: %std.http.Headers
+  let _135: %std.http.Response
+  let _136: %(std.http.HttpError|std.http.Response)
+  let _137: ref str slot
+  let _138: ref %std.http.HttpError slot
+  let _139: %(std.http.HttpError|std.http.Response)
+
+bb0:
+  _13 = zero   @1473:1
+  _18 = zero   @1473:1
+  _25 = zero   @1473:1
+  _27 = zero   @1473:1
+  _28 = zero   @1473:1
+  _30 = zero   @1473:1
+  _62 = zero   @1473:1
+  _64 = zero   @1473:1
+  _71 = zero   @1473:1
+  _72 = zero   @1473:1
+  _73 = zero   @1473:1
+  _74 = zero   @1473:1
+  _76 = zero   @1473:1
+  _77 = zero   @1473:1
+  _79 = zero   @1473:1
+  _80 = zero   @1473:1
+  _82 = zero   @1473:1
+  _86 = zero   @1473:1
+  _87 = zero   @1473:1
+  _88 = zero   @1473:1
+  _91 = zero   @1473:1
+  _92 = zero   @1473:1
+  _93 = zero   @1473:1
+  _94 = zero   @1473:1
+  _97 = zero   @1473:1
+  _98 = zero   @1473:1
+  _99 = zero   @1473:1
+  _100 = zero   @1473:1
+  _101 = zero   @1473:1
+  _102 = zero   @1473:1
+  _103 = zero   @1473:1
+  _106 = zero   @1473:1
+  _107 = zero   @1473:1
+  _108 = zero   @1473:1
+  _109 = zero   @1473:1
+  _111 = zero   @1473:1
+  _116 = zero   @1473:1
+  _117 = zero   @1473:1
+  _118 = zero   @1473:1
+  _120 = zero   @1473:1
+  _123 = zero   @1473:1
+  _127 = zero   @1473:1
+  _128 = zero   @1473:1
+  _129 = zero   @1473:1
+  _131 = zero   @1473:1
+  _137 = zero   @1473:1
+  _138 = zero   @1473:1
+  gc.enter   @1473:1
+  gc.roots _1, _2, _3, _4, _13, _18, _25, _27, _28, _30, _62, _64, _71, _72, _73, _74, _76, _77, _79, _80, _82, _86, _87, _88, _91, _92, _93, _94, _97, _98, _99, _100, _101, _102, _103, _106, _107, _108, _109, _111, _116, _117, _118, _120, _123, _127, _128, _129, _131, _137, _138   @1473:1
+  _7 = call av.std.http/request_refusal(copy _1, copy _2, copy _4) collects   @1474:16
+  _8 = ne copy _7, const ref %std.http.HttpError null   @1474:3
+  branch copy _8, bb1, bb2   @1474:3
+
+bb1:
+  _9 = copy _7   @1474:3
+  _10 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _9)   @1475:12
+  _0 = copy _10   @1475:5
+  gc.leave   @1475:5
+  return   @1475:5
+
+bb2:
+  _11 = call avant_seq_find(copy _2, const i32 0, const str.15, const i32 0, const i64 0, const i32 2) nocollect   @1477:9
+  _12 = eq copy _11, const i64 1   @1477:9
+  branch copy _12, bb3, bb4   @1477:3
+
+bb3:
+  _1 = zero   @1478:21
+  _2 = zero   @1478:21
+  _3 = zero   @1478:21
+  _4 = zero   @1478:21
+  _13 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1478:21
+  call av.std.http/HttpError.initialize(copy _13, const str.35) collects   @1478:21
+  _14 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _13)   @1478:21
+  _0 = copy _14   @1478:5
+  gc.leave   @1478:5
+  return   @1478:5
+
+bb4:
+  _15 = call avant_seq_find(copy _2, const i32 0, const str.14, const i32 0, const i64 0, const i32 2) nocollect   @1480:10
+  _16 = eq copy _15, const i64 1   @1480:10
+  _17 = not copy _16   @1480:6
+  branch copy _17, bb5, bb6   @1480:3
+
+bb5:
+  _1 = zero   @1481:21
+  _2 = zero   @1481:21
+  _3 = zero   @1481:21
+  _4 = zero   @1481:21
+  _18 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1481:21
+  call av.std.http/HttpError.initialize(copy _18, const str.36) collects   @1481:21
+  _19 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _18)   @1481:21
+  _0 = copy _19   @1481:5
+  gc.leave   @1481:5
+  return   @1481:5
+
+bb6:
+  _20 = call av.std.http/http_parse_url(copy _2) collects   @1483:12
+  _21 = copy _20   @1483:10
+  _22 = copy _21.0   @1484:3
+  _23 = ne copy _22, const i32 0   @1484:3
+  branch copy _23, bb7, bb8   @1484:3
+
+bb7:
+  _2 = zero   @1484:3
+  _24 = copy _21.1   @1484:3
+  _25 = copy _24   @1484:3
+  _26 = call avant_buf_new(const i64 0) collects   @1485:14
+  _27 = copy _26   @1485:9
+  call avant_buf_push_str(copy _27, copy _1) collects   @1486:8
+  call avant_buf_push_str(copy _27, const str.37) collects   @1487:8
+  _28 = copy _25.3   @1488:19
+  call avant_buf_push_str(copy _27, copy _28) collects   @1488:8
+  _28 = zero   @1488:8
+  call avant_buf_push_str(copy _27, const str.38) collects   @1489:8
+  _29 = copy _25.2   @1493:19
+  _30 = copy _29   @1493:16
+  _31 = copy _4   @1494:5
+  _32 = const i64 0   @1494:5
+  goto bb9   @1494:5
+
+bb8:
+  _1 = zero   @1563:17
+  _3 = zero   @1563:17
+  _4 = zero   @1563:17
+  _137 = call avant_str_concat(const str.53, copy _2) collects   @1563:17
+  _2 = zero   @1563:17
+  _138 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1563:12
+  call av.std.http/HttpError.initialize(copy _138, copy _137) collects   @1563:12
+  _139 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _138)   @1563:12
+  _0 = copy _139   @1563:12
+  gc.leave   @1563:12
+  return   @1563:12
+
+bb9:
+  _33 = copy (*_31).1   @1494:5
+  _34 = cast copy _33 to i64   @1494:5
+  _35 = lt copy _32, copy _34   @1494:5
+  branch copy _35, bb10, bb11   @1494:5
+
+bb10:
+  _36 = copy (*_31).1   @1495:10
+  _37 = cast copy _36 to i64   @1495:10
+  check.bounds copy _32, copy _37   @1495:10
+  _38 = copy (*_31).0   @1495:10
+  _39 = copy (*_38)[copy _32].0   @1495:11
+  _40 = call avant_seq_find(copy _39, const i32 0, const str.39, const i32 0, const i64 0, const i32 5) nocollect   @1495:16
+  _41 = eq copy _40, const i64 1   @1495:16
+  branch copy _41, bb12, bb13   @1495:7
+
+bb11:
+  call avant_buf_push_str(copy _27, copy _30) collects   @1499:8
+  _30 = zero   @1499:8
+  call avant_buf_push_str(copy _27, const str.40) collects   @1500:8
+  _47 = const i64 0   @1501:7
+  goto bb14   @1506:5
+
+bb12:
+  _42 = copy (*_31).1   @1496:22
+  _43 = cast copy _42 to i64   @1496:22
+  check.bounds copy _32, copy _43   @1496:22
+  _44 = copy (*_31).0   @1496:22
+  _45 = copy (*_44)[copy _32].1   @1496:23
+  _30 = copy _45   @1496:20
+  goto bb13   @1495:7
+
+bb13:
+  _46 = add copy _32, const i64 1   @1494:5
+  _32 = copy _46   @1494:5
+  goto bb9   @1494:5
+
+bb14:
+  call avant_gc_poll() collects   @1506:22
+  _48 = copy (*_4).1   @1506:22
+  _49 = cast copy _48 to i64   @1506:22
+  _50 = lt copy _47, copy _49   @1506:13
+  branch copy _50, bb15, bb16   @1506:5
+
+bb15:
+  _51 = copy (*_4).0   @1507:36
+  _52 = copy (*_51)[copy _47].0   @1507:39
+  _53 = call av.std.http/is_managed_header(copy _52) collects   @1507:11
+  _54 = not copy _53   @1507:10
+  _55 = copy _54   @1507:46
+  branch copy _55, bb17, bb18   @1507:46
+
+bb16:
+  _4 = zero   @1515:41
+  _66 = call avant_str_size(copy _3) nocollect   @1515:41
+  call avant_buf_push_str(copy _27, const str.42) collects   @1515:8
+  call avant_buf_push_fmt_i(copy _27, copy _66) collects   @1515:8
+  call avant_buf_push_str(copy _27, const str.43) collects   @1515:8
+  call avant_buf_push_str(copy _27, copy _3) collects   @1520:8
+  _3 = zero   @1520:8
+  _67 = call avant_clock_ms() nocollect   @1521:23
+  _68 = sub.chk copy _5, copy _67   @1521:21
+  _69 = copy _68   @1521:10
+  _70 = le copy _69, const i64 0   @1522:13
+  branch copy _70, bb21, bb22   @1522:5
+
+bb17:
+  _56 = copy (*_4).0   @1507:57
+  _57 = copy (*_56)[copy _47].0   @1507:60
+  _58 = call avant_seq_find(copy _57, const i32 0, const str.39, const i32 0, const i64 0, const i32 5) nocollect   @1507:65
+  _59 = eq copy _58, const i64 1   @1507:65
+  _60 = not copy _59   @1507:49
+  _55 = copy _60   @1507:46
+  goto bb18   @1507:46
+
+bb18:
+  branch copy _55, bb19, bb20   @1507:7
+
+bb19:
+  _61 = copy (*_4).0   @1508:29
+  _62 = copy (*_61)[copy _47].0   @1508:32
+  call avant_buf_push_str(copy _27, copy _62) collects   @1508:12
+  _62 = zero   @1508:12
+  call avant_buf_push_str(copy _27, const str.41) collects   @1509:12
+  _63 = copy (*_4).0   @1510:29
+  _64 = copy (*_63)[copy _47].1   @1510:32
+  call avant_buf_push_str(copy _27, copy _64) collects   @1510:12
+  _64 = zero   @1510:12
+  call avant_buf_push_str(copy _27, const str.40) collects   @1511:12
+  goto bb20   @1507:7
+
+bb20:
+  _65 = add copy _47, const i64 1   @1513:9
+  _47 = copy _65   @1513:9
+  goto bb14   @1506:5
+
+bb21:
+  _1 = zero   @1523:43
+  _27 = zero   @1523:43
+  _71 = copy _25.2   @1523:43
+  _25 = zero   @1523:43
+  _72 = call avant_str_concat(const str.44, copy _71) collects   @1523:28
+  _71 = zero   @1523:28
+  _73 = call avant_str_concat(copy _72, const str.45) collects   @1523:28
+  _72 = zero   @1523:28
+  _74 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1523:23
+  call av.std.http/HttpError.initialize(copy _74, copy _73) collects   @1523:23
+  _75 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _74)   @1523:23
+  _0 = copy _75   @1523:7
+  gc.leave   @1523:7
+  return   @1523:7
+
+bb22:
+  _76 = copy _25.0   @1525:35
+  _77 = call avant_str_flat(copy _76) collects   @1525:35
+  _76 = zero   @1525:35
+  _78 = copy _25.1   @1525:43
+  _79 = call avant_buf_take_str(copy _27) collects   @1525:53
+  _27 = zero   @1525:53
+  _80 = call avant_str_flat(copy _79) collects   @1525:53
+  _79 = zero   @1525:53
+  _81 = call avant_http_fetch(copy _77, copy _78, copy _80, copy _69, copy _6) collects   @1525:16
+  _77 = zero   @1525:16
+  _80 = zero   @1525:16
+  _82 = copy _81   @1525:9
+  _83 = call avant_http_take_status() collects   @1526:17
+  _84 = copy _83   @1526:10
+  _85 = eq copy _84, const i64 1   @1527:13
+  branch copy _85, bb23, bb24   @1527:5
+
+bb23:
+  _1 = zero   @1528:53
+  _82 = zero   @1528:53
+  _86 = copy _25.2   @1528:53
+  _25 = zero   @1528:53
+  _87 = call avant_str_concat(const str.46, copy _86) collects   @1528:28
+  _86 = zero   @1528:28
+  _88 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1528:23
+  call av.std.http/HttpError.initialize(copy _88, copy _87) collects   @1528:23
+  _89 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _88)   @1528:23
+  _0 = copy _89   @1528:7
+  gc.leave   @1528:7
+  return   @1528:7
+
+bb24:
+  _90 = eq copy _84, const i64 2   @1530:13
+  branch copy _90, bb25, bb26   @1530:5
+
+bb25:
+  _1 = zero   @1531:43
+  _82 = zero   @1531:43
+  _91 = copy _25.2   @1531:43
+  _25 = zero   @1531:43
+  _92 = call avant_str_concat(const str.44, copy _91) collects   @1531:28
+  _91 = zero   @1531:28
+  _93 = call avant_str_concat(copy _92, const str.45) collects   @1531:28
+  _92 = zero   @1531:28
+  _94 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1531:23
+  call av.std.http/HttpError.initialize(copy _94, copy _93) collects   @1531:23
+  _95 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _94)   @1531:23
+  _0 = copy _95   @1531:7
+  gc.leave   @1531:7
+  return   @1531:7
+
+bb26:
+  _96 = eq copy _84, const i64 3   @1533:13
+  branch copy _96, bb27, bb28   @1533:5
+
+bb27:
+  _1 = zero   @1534:43
+  _82 = zero   @1534:43
+  _97 = copy _25.2   @1534:43
+  _25 = zero   @1534:43
+  _98 = call avant_str_from_int(copy _6) collects   @1534:94
+  _99 = call avant_str_concat(const str.44, copy _97) collects   @1534:28
+  _97 = zero   @1534:28
+  _100 = call avant_str_concat(copy _99, const str.47) collects   @1534:28
+  _99 = zero   @1534:28
+  _101 = call avant_str_concat(copy _100, copy _98) collects   @1534:28
+  _100 = zero   @1534:28
+  _98 = zero   @1534:28
+  _102 = call avant_str_concat(copy _101, const str.48) collects   @1534:28
+  _101 = zero   @1534:28
+  _103 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1534:23
+  call av.std.http/HttpError.initialize(copy _103, copy _102) collects   @1534:23
+  _104 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _103)   @1534:23
+  _0 = copy _104   @1534:7
+  gc.leave   @1534:7
+  return   @1534:7
+
+bb28:
+  _105 = ne copy _84, const i64 0   @1536:13
+  branch copy _105, bb29, bb30   @1536:5
+
+bb29:
+  _1 = zero   @1537:43
+  _82 = zero   @1537:43
+  _106 = copy _25.2   @1537:43
+  _25 = zero   @1537:43
+  _107 = call avant_str_concat(const str.44, copy _106) collects   @1537:28
+  _106 = zero   @1537:28
+  _108 = call avant_str_concat(copy _107, const str.49) collects   @1537:28
+  _107 = zero   @1537:28
+  _109 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1537:23
+  call av.std.http/HttpError.initialize(copy _109, copy _108) collects   @1537:23
+  _110 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _109)   @1537:23
+  _0 = copy _110   @1537:7
+  gc.leave   @1537:7
+  return   @1537:7
+
+bb30:
+  _111 = call avant_str_flat(copy _82) collects   @1537:7
+  _112 = call avant_http_resp_status(copy _111) collects   @1539:19
+  _111 = zero   @1539:19
+  _113 = copy _112   @1539:12
+  _114 = call avant_http_take_status() collects   @1540:13
+  _115 = ne copy _114, const i64 0   @1540:39
+  branch copy _115, bb31, bb32   @1540:5
+
+bb31:
+  _1 = zero   @1541:59
+  _82 = zero   @1541:59
+  _116 = copy _25.2   @1541:59
+  _25 = zero   @1541:59
+  _117 = call avant_str_concat(const str.50, copy _116) collects   @1541:28
+  _116 = zero   @1541:28
+  _118 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1541:23
+  call av.std.http/HttpError.initialize(copy _118, copy _117) collects   @1541:23
+  _119 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _118)   @1541:23
+  _0 = copy _119   @1541:7
+  gc.leave   @1541:7
+  return   @1541:7
+
+bb32:
+  _120 = const str.0   @1546:15
+  _121 = call avant_str_eq(copy _1, const str.51) nocollect   @1547:15
+  _1 = zero   @1547:15
+  _122 = eq copy _121, const i32 0   @1547:15
+  branch copy _122, bb33, bb34   @1547:5
+
+bb33:
+  _120 = zero   @1547:5
+  _123 = call avant_str_flat(copy _82) collects   @1547:5
+  _124 = call avant_http_resp_body(copy _123) collects   @1548:24
+  _123 = zero   @1548:24
+  _120 = copy _124   @1548:17
+  _125 = call avant_http_take_status() collects   @1549:15
+  _126 = ne copy _125, const i64 0   @1549:41
+  branch copy _126, bb35, bb36   @1549:7
+
+bb34:
+  _25 = zero   @1547:5
+  _131 = call avant_str_flat(copy _82) collects   @1547:5
+  _82 = zero   @1547:5
+  _132 = call avant_http_resp_headers(copy _131) collects   @1553:25
+  _133 = copy _132   @1553:18
+  _134 = struct %std.http.Headers (copy _133)   @1556:11
+  _135 = struct %std.http.Response (copy _113, copy _134, const str.0, const str.0, copy _120, const bool false)   @1554:12
+  _136 = union %(std.http.HttpError|std.http.Response) tag 1 (copy _135)   @1554:12
+  _0 = copy _136   @1554:5
+  gc.leave   @1554:5
+  return   @1554:5
+
+bb35:
+  _82 = zero   @1550:66
+  _120 = zero   @1550:66
+  _127 = copy _25.2   @1550:66
+  _25 = zero   @1550:66
+  _128 = call avant_str_concat(const str.52, copy _127) collects   @1550:30
+  _127 = zero   @1550:30
+  _129 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1550:25
+  call av.std.http/HttpError.initialize(copy _129, copy _128) collects   @1550:25
+  _130 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _129)   @1550:25
+  _0 = copy _130   @1550:9
+  gc.leave   @1550:9
+  return   @1550:9
+
+bb36:
+  _25 = zero   @1547:5
+  goto bb34   @1547:5
+}
+
+fn av.std.http/listen(_1: i64, _2: ref str, _3: i64, _4: i64, _5: i64) -> %(std.http.HttpError|std.http.Server) frame @lib/std/http.av:1581:5 {
+  let _0: %(std.http.HttpError|std.http.Server)
+  let _1 (port): i64
+  let _2 (host): ref str slot
+  let _3 (max_body): i64
+  let _4 (loops): i64
+  let _5 (max_message): i64
+  let _6: ref str slot
+  let _7: ptr
+  let _8 (handle): ptr slot
+  let _9: i64
+  let _10: bool
+  let _11: ref str slot
+  let _12: ref str slot
+  let _13: ref str slot
+  let _14: ref str slot
+  let _15: ref %std.http.HttpError slot
+  let _16: %(std.http.HttpError|std.http.Server)
+  let _17: ref %std.http.HttpState
+  let _18 (state): ref %std.http.HttpState slot
+  let _19: i64
+  let _20: %std.http.Server
+  let _21: %(std.http.HttpError|std.http.Server)
+
+bb0:
+  _6 = zero   @1581:5
+  _8 = zero   @1581:5
+  _11 = zero   @1581:5
+  _12 = zero   @1581:5
+  _13 = zero   @1581:5
+  _14 = zero   @1581:5
+  _15 = zero   @1581:5
+  _18 = zero   @1581:5
+  gc.enter   @1581:5
+  gc.roots _2, _6, _8, _11, _12, _13, _14, _15, _18   @1581:5
+  _6 = call avant_str_flat(copy _2) collects   @1581:5
+  _7 = call avant_http_listen(copy _6, copy _1, copy _3, copy _4, copy _5) collects   @1582:17
+  _6 = zero   @1582:17
+  _8 = copy _7   @1582:10
+  _9 = call avant_http_take_status() collects   @1583:11
+  _10 = ne copy _9, const i64 0   @1583:37
+  branch copy _10, bb1, bb2   @1583:3
+
+bb1:
+  _8 = zero   @1584:57
+  _11 = call avant_str_from_int(copy _1) collects   @1584:57
+  _12 = call avant_str_concat(const str.54, copy _2) collects   @1584:26
+  _2 = zero   @1584:26
+  _13 = call avant_str_concat(copy _12, const str.55) collects   @1584:26
+  _12 = zero   @1584:26
+  _14 = call avant_str_concat(copy _13, copy _11) collects   @1584:26
+  _13 = zero   @1584:26
+  _11 = zero   @1584:26
+  _15 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1584:21
+  call av.std.http/HttpError.initialize(copy _15, copy _14) collects   @1584:21
+  _16 = union %(std.http.HttpError|std.http.Server) tag 0 (copy _15)   @1584:21
+  _0 = copy _16   @1584:5
+  gc.leave   @1584:5
+  return   @1584:5
+
+bb2:
+  _2 = zero   @1586:20
+  _17 = call av.std.http/HttpState.new() collects   @1586:20
+  _18 = copy _17   @1586:9
+  _19 = call avant_http_port(copy _8) collects   @1587:27
+  (*_18).10 = copy _19   @1587:20
+  _20 = struct %std.http.Server (copy _8, copy _18)   @1588:3
+  _21 = union %(std.http.HttpError|std.http.Server) tag 1 (copy _20)   @1588:3
+  _0 = copy _21   @1588:3
+  gc.leave   @1588:3
+  return   @1588:3
+}
+
+fn av.std.http/get(_1: ref str, _2: bool, _3: i64, _4: i64, _5: ref %Hash) -> %(std.http.HttpError|std.http.Response) frame @lib/std/http.av:1603:5 {
+  let _0: %(std.http.HttpError|std.http.Response)
+  let _1 (url): ref str slot
+  let _2 (follow): bool
+  let _3 (timeout_ms): i64
+  let _4 (idle_ms): i64
+  let _5 (headers): ref %Hash
+  let _6: %(Bytes|String) slot
+  let _7: ref %Array(std.http.Header)
+  let _8: %(std.http.HttpError|std.http.Response)
+
+bb0:
+  _6 = zero   @1603:5
+  gc.enter   @1603:5
+  gc.roots _1, _6   @1603:5
+  _6 = union %(Bytes|String) tag 0 (const str.0)   @1604:31
+  _7 = call av.std.http/header_lines(copy _5) collects   @1604:39
+  _8 = call av.std.http/request_lines(const str.57, copy _1, copy _6, copy _7, copy _2, copy _3, copy _4) collects   @1604:3
+  _0 = copy _8   @1604:3
+  gc.leave   @1604:3
+  return   @1604:3
+}
+
+fn av.std.http/header_lines(_1: ref %Hash) -> ref %Array(std.http.Header) frame @lib/std/http.av:1630:1 {
+  let _0: ref %Array(std.http.Header)
+  let _1 (headers): ref %Hash slot
+  let _2: ref %Array(std.http.Header)
+  let _3 (out): ref %Array(std.http.Header) slot
+  let _4 (__for17_xs): ref %Hash
+  let _5: ref %Hash slot
+  let _6: u32
+  let _7: i32
+  let _8: i32
+  let _9: bool
+  let _10: ptr
+  let _11: ptr ref str
+  let _12: ref str
+  let _13 (name): ref str
+  let _14: ptr
+  let _15: ptr ref str
+  let _16: ref str
+  let _17 (value): ref str
+  let _18: %std.http.Header slot
+  let _19: i32
+  let _20: bool
+  let _21: addr %std.http.Header
+  let _22: u32
+  let _23: bool
+  let _24: i32
+  let _25: bool
+  let _26: i32
+
+bb0:
+  _3 = zero   @1630:1
+  _5 = zero   @1630:1
+  _18 = zero   @1630:1
+  gc.enter   @1630:1
+  gc.roots _1, _3, _5, _18   @1630:1
+  _2 = call avant_alloc(const u64 16, const u32 1022) collects   @1631:24
+  _3 = copy _2   @1631:3
+  _4 = copy _1   @1632:3
+  _1 = zero   @1632:3
+  goto bb1   @1632:3
+
+bb1:
+  goto bb2   @1632:3
+
+bb2:
+  _5 = copy _4   @1632:3
+  _6 = copy (*_5).9   @1632:3
+  _7 = const i32 0   @1632:3
+  goto bb4   @1632:3
+
+bb3:
+  _0 = copy _3   @1635:3
+  gc.leave   @1635:3
+  return   @1635:3
+
+bb4:
+  call avant_gc_poll() collects   @1632:3
+  _8 = call avant_hash_walk(copy _5, copy _7) nocollect   @1632:3
+  _9 = lt copy _8, const i32 0   @1632:3
+  branch copy _9, bb7, bb5   @1632:3
+
+bb5:
+  _7 = add copy _8, const i32 1   @1632:3
+  _10 = call avant_hash_walk_key(copy _5, copy _8) nocollect   @1632:3
+  _11 = cast copy _10 to ptr ref str   @1632:3
+  _12 = copy (*_11)   @1632:3
+  _13 = copy _12   @1632:3
+  _14 = call avant_hash_walk_val(copy _5, copy _8) nocollect   @1632:3
+  _15 = cast copy _14 to ptr ref str   @1632:3
+  _16 = copy (*_15)   @1632:3
+  _17 = copy _16   @1632:3
+  _18 = struct %std.http.Header (copy _13, copy _17)   @1633:14
+  _19 = copy (*_3).2   @1633:8
+  _20 = lt copy _19, const i32 0   @1633:8
+  branch copy _20, bb8, bb9   @1633:8
+
+bb6:
+  _22 = copy (*_5).9   @1632:3
+  _23 = ne copy _22, copy _6   @1632:3
+  branch copy _23, bb10, bb11   @1632:3
+
+bb7:
+  goto bb3   @1632:3
+
+bb8:
+  call avant_trap_frozen(const i32 0) nocollect   @1633:8
+  unreachable   @1633:8
+
+bb9:
+  _21 = call avant_array_push_slot(copy _3, const u64 16, const u32 7) collects   @1633:8
+  (*_21) = copy _18   @1633:8
+  _18 = zero   @1633:8
+  goto bb6   @1632:3
+
+bb10:
+  _24 = call avant_hash_walk_ok(copy _5, copy _6, copy _8) nocollect   @1632:3
+  _25 = ne copy _24, const i32 1   @1632:3
+  branch copy _25, bb12, bb13   @1632:3
+
+bb11:
+  goto bb4   @1632:3
+
+bb12:
+  _26 = add copy _24, const i32 0   @1632:3
+  call avant_trap_walk(copy _26) nocollect   @1632:3
+  unreachable   @1632:3
+
+bb13:
+  _6 = copy _22   @1632:3
+  goto bb11   @1632:3
+}
+
+fn av.std.http/request_lines(_1: ref str, _2: ref str, _3: %(Bytes|String), _4: ref %Array(std.http.Header), _5: bool, _6: i64, _7: i64) -> %(std.http.HttpError|std.http.Response) frame @lib/std/http.av:1663:1 {
+  let _0: %(std.http.HttpError|std.http.Response)
+  let _1 (method): ref str
+  let _2 (url): ref str slot
+  let _3 (body): %(Bytes|String)
+  let _4 (headers): ref %Array(std.http.Header) slot
+  let _5 (follow): bool
+  let _6 (timeout_ms): i64
+  let _7 (idle_ms): i64
+  let _8 (cur_method): ref str slot
+  let _9 (cur_url): ref str slot
+  let _10: ref str
+  let _11 (cur_body): ref str slot
+  let _12 (hops): i64
+  let _13 (limit): i64
+  let _14: bool
+  let _15: i64
+  let _16: i64
+  let _17 (deadline): i64
+  let _18: %(Nil|std.http.UrlParts)
+  let _19 (origin): %(Nil|std.http.UrlParts) slot
+  let _20: ref %Array(std.http.Header)
+  let _21 (elsewhere): ref %Array(std.http.Header) slot
+  let _22 (__for18_xs): ref %Array(std.http.Header) slot
+  let _23 (__for18_i): i64
+  let _24: i32
+  let _25: i64
+  let _26: bool
+  let _27: i32
+  let _28: i64
+  let _29: ref %elems(std.http.Header)
+  let _30: ref str
+  let _31: bool
+  let _32: bool
+  let _33: bool
+  let _34: i32
+  let _35: i64
+  let _36: ref %elems(std.http.Header)
+  let _37: ref str
+  let _38: i64
+  let _39: bool
+  let _40: bool
+  let _41: i32
+  let _42: i64
+  let _43: ref %elems(std.http.Header)
+  let _44: %std.http.Header slot
+  let _45: i32
+  let _46: bool
+  let _47: addr %std.http.Header
+  let _48: i64
+  let _49 (hop_headers): ref %Array(std.http.Header) slot
+  let _50: bool
+  let _51: bool
+  let _52: %(Nil|std.http.UrlParts)
+  let _53: bool
+  let _54: bool
+  let _55: %(std.http.HttpError|std.http.Response)
+  let _56: i32
+  let _57: bool
+  let _58: %std.http.Response
+  let _59 (resp): %std.http.Response slot
+  let _60: i64
+  let _61: bool
+  let _62: bool
+  let _63: i64
+  let _64: bool
+  let _65: bool
+  let _66: i64
+  let _67: bool
+  let _68: bool
+  let _69: i64
+  let _70: bool
+  let _71: bool
+  let _72: i64
+  let _73: bool
+  let _74 (redirect): bool
+  let _75: bool
+  let _76: bool
+  let _77: bool
+  let _78: %(std.http.HttpError|std.http.Response)
+  let _79: addr %std.http.Response
+  let _80: %std.http.Headers
+  let _81: %std.http.Headers slot
+  let _82: addr %std.http.Headers
+  let _83: ref str
+  let _84: ref str
+  let _85: bool
+  let _86: %(std.http.HttpError|std.http.Response)
+  let _87 (location): ref str slot
+  let _88: i64
+  let _89: bool
+  let _90: ref %std.http.HttpError slot
+  let _91: %(std.http.HttpError|std.http.Response)
+  let _92: ref str
+  let _93: ref str
+  let _94: bool
+  let _95: ref str slot
+  let _96: ref %std.http.HttpError slot
+  let _97: %(std.http.HttpError|std.http.Response)
+  let _98 (next_url): ref str
+  let _99: i64
+  let _100: bool
+  let _101: bool
+  let _102: i64
+  let _103: bool
+  let _104: bool
+  let _105: i64
+  let _106: bool
+  let _107: bool
+  let _108: i32
+  let _109: bool
+  let _110: ref %std.http.HttpError slot
+  let _111: %(std.http.HttpError|std.http.Response)
+
+bb0:
+  _8 = zero   @1663:1
+  _9 = zero   @1663:1
+  _11 = zero   @1663:1
+  _19 = zero   @1663:1
+  _21 = zero   @1663:1
+  _22 = zero   @1663:1
+  _44 = zero   @1663:1
+  _49 = zero   @1663:1
+  _59 = zero   @1663:1
+  _81 = zero   @1663:1
+  _87 = zero   @1663:1
+  _90 = zero   @1663:1
+  _95 = zero   @1663:1
+  _96 = zero   @1663:1
+  _110 = zero   @1663:1
+  gc.enter   @1663:1
+  gc.roots _2, _4, _8, _9, _11, _19, _21, _22, _44, _49, _59, _81, _87, _90, _95, _96, _110   @1663:1
+  _8 = copy _1   @1664:14
+  _9 = copy _2   @1665:11
+  _10 = call av.std.http/body_bytes(copy _3) collects   @1666:14
+  _11 = copy _10   @1666:12
+  _12 = const i64 0   @1667:8
+  _13 = copy _6   @1668:9
+  _14 = le copy _13, const i64 0   @1669:12
+  branch copy _14, bb1, bb2   @1669:3
+
+bb1:
+  _13 = const i64 10000   @1670:11
+  goto bb2   @1669:3
+
+bb2:
+  _15 = call avant_clock_ms() nocollect   @1672:14
+  _16 = add.chk copy _15, copy _13   @1672:23
+  _17 = copy _16   @1672:12
+  _18 = call av.std.http/http_parse_url(copy _2) collects   @1673:12
+  _2 = zero   @1673:12
+  _19 = copy _18   @1673:10
+  _20 = call avant_alloc(const u64 16, const u32 1022) collects   @1674:30
+  _21 = copy _20   @1674:3
+  _22 = copy _4   @1675:3
+  _23 = const i64 0   @1675:3
+  goto bb3   @1675:3
+
+bb3:
+  call avant_gc_poll() collects   @1675:3
+  _24 = copy (*_22).1   @1675:3
+  _25 = cast copy _24 to i64   @1675:3
+  _26 = lt copy _23, copy _25   @1675:3
+  branch copy _26, bb4, bb5   @1675:3
+
+bb4:
+  _27 = copy (*_22).1   @1676:30
+  _28 = cast copy _27 to i64   @1676:30
+  check.bounds copy _23, copy _28   @1676:30
+  _29 = copy (*_22).0   @1676:30
+  _30 = copy (*_29)[copy _23].0   @1676:31
+  _31 = call av.std.http/is_credential_header(copy _30) collects   @1676:9
+  _32 = not copy _31   @1676:8
+  _33 = copy _32   @1676:38
+  branch copy _33, bb6, bb7   @1676:38
+
+bb5:
+  _22 = zero   @1680:3
+  goto bb12   @1680:3
+
+bb6:
+  _34 = copy (*_22).1   @1676:42
+  _35 = cast copy _34 to i64   @1676:42
+  check.bounds copy _23, copy _35   @1676:42
+  _36 = copy (*_22).0   @1676:42
+  _37 = copy (*_36)[copy _23].0   @1676:43
+  _38 = call avant_seq_find(copy _37, const i32 0, const str.39, const i32 0, const i64 0, const i32 5) nocollect   @1676:48
+  _39 = eq copy _38, const i64 1   @1676:48
+  _40 = not copy _39   @1676:41
+  _33 = copy _40   @1676:38
+  goto bb7   @1676:38
+
+bb7:
+  branch copy _33, bb8, bb9   @1676:5
+
+bb8:
+  _41 = copy (*_22).1   @1677:22
+  _42 = cast copy _41 to i64   @1677:22
+  check.bounds copy _23, copy _42   @1677:22
+  _43 = copy (*_22).0   @1677:22
+  _44 = copy (*_43)[copy _23]   @1677:22
+  _45 = copy (*_21).2   @1677:16
+  _46 = lt copy _45, const i32 0   @1677:16
+  branch copy _46, bb10, bb11   @1677:16
+
+bb9:
+  _48 = add copy _23, const i64 1   @1675:3
+  _23 = copy _48   @1675:3
+  goto bb3   @1675:3
+
+bb10:
+  call avant_trap_frozen(const i32 0) nocollect   @1677:16
+  unreachable   @1677:16
+
+bb11:
+  _47 = call avant_array_push_slot(copy _21, const u64 16, const u32 7) collects   @1677:16
+  (*_47) = copy _44   @1677:16
+  _44 = zero   @1677:16
+  goto bb9   @1676:5
+
+bb12:
+  call avant_gc_poll() collects   @1680:3
+  branch const bool true, bb13, bb14   @1680:3
+
+bb13:
+  _49 = copy _4   @1681:17
+  _50 = gt copy _12, const i64 0   @1682:13
+  _51 = copy _50   @1682:17
+  branch copy _51, bb15, bb16   @1682:17
+
+bb14:
+  _4 = zero   @1702:12
+  _8 = zero   @1702:12
+  _9 = zero   @1702:12
+  _11 = zero   @1702:12
+  _19 = zero   @1702:12
+  _21 = zero   @1702:12
+  _110 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1702:12
+  call av.std.http/HttpError.initialize(copy _110, const str.64) collects   @1702:12
+  _111 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _110)   @1702:12
+  _0 = copy _111   @1702:12
+  gc.leave   @1702:12
+  return   @1702:12
+
+bb15:
+  _52 = call av.std.http/http_parse_url(copy _9) collects   @1682:44
+  _53 = call av.std.http/same_authority(copy _19, copy _52) collects   @1682:21
+  _54 = not copy _53   @1682:20
+  _51 = copy _54   @1682:17
+  goto bb16   @1682:17
+
+bb16:
+  branch copy _51, bb17, bb18   @1682:5
+
+bb17:
+  _49 = copy _21   @1683:19
+  goto bb18   @1682:5
+
+bb18:
+  _55 = call av.std.http/http_fetch_once(copy _8, copy _9, copy _11, copy _49, copy _17, copy _7) collects   @1685:12
+  _49 = zero   @1685:12
+  _56 = copy _55.0   @1685:90
+  _57 = eq copy _56, const i32 0   @1685:90
+  branch copy _57, bb19, bb20   @1685:90
+
+bb19:
+  _0 = copy _55   @1685:90
+  gc.leave   @1685:90
+  return   @1685:90
+
+bb20:
+  _58 = copy _55.2   @1685:90
+  _59 = copy _58   @1685:10
+  _60 = copy _59.0   @1686:20
+  _61 = eq copy _60, const i64 301   @1686:28
+  _62 = copy _61   @1686:35
+  branch copy _62, bb22, bb21   @1686:35
+
+bb21:
+  _63 = copy _59.0   @1686:42
+  _64 = eq copy _63, const i64 302   @1686:50
+  _62 = copy _64   @1686:35
+  goto bb22   @1686:35
+
+bb22:
+  _65 = copy _62   @1686:57
+  branch copy _65, bb24, bb23   @1686:57
+
+bb23:
+  _66 = copy _59.0   @1686:64
+  _67 = eq copy _66, const i64 303   @1686:72
+  _65 = copy _67   @1686:57
+  goto bb24   @1686:57
+
+bb24:
+  _68 = copy _65   @1686:79
+  branch copy _68, bb26, bb25   @1686:79
+
+bb25:
+  _69 = copy _59.0   @1686:86
+  _70 = eq copy _69, const i64 307   @1686:94
+  _68 = copy _70   @1686:79
+  goto bb26   @1686:79
+
+bb26:
+  _71 = copy _68   @1686:101
+  branch copy _71, bb28, bb27   @1686:101
+
+bb27:
+  _72 = copy _59.0   @1686:108
+  _73 = eq copy _72, const i64 308   @1686:116
+  _71 = copy _73   @1686:101
+  goto bb28   @1686:101
+
+bb28:
+  _74 = copy _71   @1686:14
+  _75 = not copy _5   @1687:8
+  _76 = copy _75   @1687:16
+  branch copy _76, bb30, bb29   @1687:16
+
+bb29:
+  _77 = not copy _74   @1687:19
+  _76 = copy _77   @1687:16
+  goto bb30   @1687:16
+
+bb30:
+  branch copy _76, bb31, bb32   @1687:5
+
+bb31:
+  _78 = union %(std.http.HttpError|std.http.Response) tag 1 (copy _59)   @1688:14
+  _0 = copy _78   @1688:7
+  gc.leave   @1688:7
+  return   @1688:7
+
+bb32:
+  _79 = addr _59   @1690:20
+  _80 = call av.std.http/Response.headers(copy _79) collects   @1690:20
+  _81 = copy _80   @1690:20
+  _82 = addr _81   @1690:30
+  _83 = call av.std.http/Headers.get(copy _82, const str.63) collects   @1690:30
+  _85 = eq copy _83, const ref str null   @1690:47
+  branch copy _85, bb33, bb34   @1690:47
+
+bb33:
+  _86 = union %(std.http.HttpError|std.http.Response) tag 1 (copy _59)   @1690:57
+  _0 = copy _86   @1690:50
+  gc.leave   @1690:50
+  return   @1690:50
+
+bb34:
+  _84 = copy _83   @1690:50
+  goto bb35   @1690:50
+
+bb35:
+  _87 = copy _84   @1690:14
+  _88 = add.chk copy _12, const i64 1   @1691:10
+  _12 = copy _88   @1691:10
+  _89 = gt copy _12, const i64 5   @1692:13
+  branch copy _89, bb36, bb37   @1692:5
+
+bb36:
+  _4 = zero   @1693:23
+  _8 = zero   @1693:23
+  _9 = zero   @1693:23
+  _11 = zero   @1693:23
+  _19 = zero   @1693:23
+  _21 = zero   @1693:23
+  _87 = zero   @1693:23
+  _90 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1693:23
+  call av.std.http/HttpError.initialize(copy _90, const str.64) collects   @1693:23
+  _91 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _90)   @1693:23
+  _0 = copy _91   @1693:7
+  gc.leave   @1693:7
+  return   @1693:7
+
+bb37:
+  _92 = call av.std.http/resolve_url(copy _9, copy _87) collects   @1695:16
+  _9 = zero   @1695:16
+  _94 = eq copy _92, const ref str null   @1695:47
+  branch copy _94, bb38, bb39   @1695:47
+
+bb38:
+  _4 = zero   @1695:71
+  _8 = zero   @1695:71
+  _11 = zero   @1695:71
+  _19 = zero   @1695:71
+  _21 = zero   @1695:71
+  _95 = call avant_str_concat(const str.65, copy _87) collects   @1695:71
+  _87 = zero   @1695:71
+  _96 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1695:66
+  call av.std.http/HttpError.initialize(copy _96, copy _95) collects   @1695:66
+  _97 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _96)   @1695:66
+  _0 = copy _97   @1695:50
+  gc.leave   @1695:50
+  return   @1695:50
+
+bb39:
+  _87 = zero   @1695:50
+  _93 = copy _92   @1695:50
+  goto bb40   @1695:50
+
+bb40:
+  _98 = copy _93   @1695:14
+  _99 = copy _59.0   @1696:12
+  _100 = eq copy _99, const i64 303   @1696:20
+  _101 = copy _100   @1696:27
+  branch copy _101, bb42, bb41   @1696:27
+
+bb41:
+  _102 = copy _59.0   @1696:36
+  _103 = eq copy _102, const i64 301   @1696:44
+  _104 = copy _103   @1696:51
+  branch copy _104, bb44, bb43   @1696:51
+
+bb42:
+  branch copy _101, bb47, bb48   @1696:5
+
+bb43:
+  _105 = copy _59.0   @1696:58
+  _106 = eq copy _105, const i64 302   @1696:66
+  _104 = copy _106   @1696:51
+  goto bb44   @1696:51
+
+bb44:
+  _107 = copy _104   @1696:74
+  branch copy _107, bb45, bb46   @1696:74
+
+bb45:
+  _108 = call avant_str_eq(copy _8, const str.62) nocollect   @1696:88
+  _109 = eq copy _108, const i32 1   @1696:88
+  _107 = copy _109   @1696:74
+  goto bb46   @1696:74
+
+bb46:
+  _101 = copy _107   @1696:27
+  goto bb42   @1696:27
+
+bb47:
+  _8 = const str.57   @1697:18
+  _11 = const str.0   @1698:16
+  goto bb48   @1696:5
+
+bb48:
+  _9 = copy _98   @1700:13
+  goto bb12   @1680:3
+}
+
+fn main(_1: i32, _2: ptr) -> i32 frame extern @http.av:3:1 {
+  let _0: i32
+  let _1 (argc): i32
+  let _2 (argv): ptr slot
+  let _3 (server): ref %box(std.http.Server) slot
+  let _4: %(std.http.HttpError|std.http.Server)
+  let _5: i32
+  let _6: bool
+  let _7: %std.http.Server slot
+  let _8: ref %env(av.http/main#lam1)
+  let _9: %fn(std.http.Request):std.http.Response
+  let _10: addr %std.http.Server
+  let _11: %std.http.Server
+  let _12: addr %std.http.Server
+  let _13: i64
+  let _14 (port): i64
+  let _15: ref %spawn_cap(av.http/main#spawn1) slot
+  let _16: ref
+  let _17: ref %task_handle(Int) slot
+  let _18 (handle): ref slot
+  let _19: addr %std.http.Server
+  let _20: ref slot
+  let _21: ref str
+  let _22: %(Int|task.TaskError)
+  let _23: bool
+  let _24: ref %task_handle(Int)
+  let _25: i64
+  let _26: %(Int|task.TaskError)
+  let _27: ref str
+  let _28: ref %task.TaskError
+  let _29: %(Int|task.TaskError)
+
+bb0:
+  _3 = zero   @3:1
+  _7 = zero   @3:1
+  _15 = zero   @3:1
+  _17 = zero   @3:1
+  _18 = zero   @3:1
+  _20 = zero   @3:1
+  gc.enter   @3:1
+  gc.roots _2, _3, _7, _15, _17, _18, _20   @3:1
+  call __avant_type_maps() nocollect   @3:1
+  call avant_io_init_argv(copy _1, copy _2) collects   @3:1
+  _2 = zero   @3:1
+  _3 = zero   @3:1
+  _3 = zero   @3:1
+  _4 = call av.std.http/listen(const i64 0, const str.66, const i64 1048576, const i64 0, const i64 1048576) collects   @4:19
+  _5 = copy _4.0   @4:3
+  _6 = ne copy _5, const i32 0   @4:3
+  branch copy _6, bb1, bb2   @4:3
+
+bb1:
+  _7 = copy _4.2   @4:3
+  _3 = call avant_alloc(const u64 16, const u32 4) collects fresh   @4:3
+  (*_3).0 = copy _7 fresh   @4:3
+  _7 = zero   @4:3
+  _8 = call avant_alloc(const u64 8, const u32 5) collects fresh   @5:21
+  (*_8).0 = copy _3 fresh   @5:21
+  _9 = fnval %fn(std.http.Request):std.http.Response (copy _8, const fn av.http/main#lam1)   @5:21
+  _10 = addr (*_3).0   @5:11
+  _11 = call av.std.http/Server.get(copy _10, const str.10, copy _9) collects   @5:11
+  _12 = addr (*_3).0   @9:18
+  _13 = call av.std.http/Server.port(copy _12) collects   @9:18
+  _14 = copy _13   @9:10
+  _15 = call avant_alloc(const u64 8, const u32 0) collects   @10:14
+  (*_15).0 = copy _14   @10:14
+  _17 = call avant_alloc(const u64 32, const u32 6) collects   @10:14
+  _16 = call avant_spawn_h(const fn av.http/main#spawn1, copy _15, const ptr null, copy _17) collects   @10:14
+  _15 = zero   @10:14
+  _17 = zero   @10:14
+  _18 = copy _16   @10:12
+  _19 = addr (*_3).0   @16:11
+  _3 = zero   @16:11
+  call av.std.http/Server.serve(copy _19) collects   @16:11
+  _20 = copy _18   @17:15
+  _18 = zero   @17:15
+  call avant_join(copy _20) collects   @17:15
+  _21 = call avant_join_what(copy _20) nocollect   @17:15
+  _23 = eq copy _21, const ref str null   @17:15
+  branch copy _23, bb3, bb4   @17:15
+
+bb2:
+  _0 = const i32 0   @3:1
+  call avant_exit(copy _0) nocollect   @3:1
+  unreachable   @3:1
+
+bb3:
+  _24 = cast copy _20 to ref %task_handle(Int)   @17:15
+  _25 = copy (*_24).3   @17:15
+  _26 = union %(Int|task.TaskError) tag 0 (copy _25)   @17:15
+  _22 = copy _26   @17:15
+  goto bb5   @17:15
+
+bb4:
+  _27 = call avant_join_site(copy _20) nocollect   @17:15
+  _20 = zero   @17:15
+  _28 = call av.task/__avant_task_error(copy _21, copy _27) collects   @17:15
+  _29 = union %(Int|task.TaskError) tag 1 (copy _28)   @17:15
+  _22 = copy _29   @17:15
+  goto bb5   @17:15
+
+bb5:
+  goto bb2   @4:3
+}
+
+fn av.http/main#lam1(_1: ref, _2: %std.http.Request) -> %std.http.Response frame @http.av:5:21 {
+  let _0: %std.http.Response
+  let _1 (env): ref
+  let _2 (req): %std.http.Request
+  let _3 (env): ref %env(av.http/main#lam1)
+  let _4: ref %box(std.http.Server)
+  let _5: addr %std.http.Server
+  let _6: %std.http.Response
+
+bb0:
+  _3 = cast copy _1 to ref %env(av.http/main#lam1)   @5:21
+  _4 = copy (*_3).0   @6:7
+  _5 = addr (*_4).0   @6:13
+  call av.std.http/Server.close(copy _5) collects   @6:13
+  _6 = call av.std.http/Response.text(const str.67, const i64 200) collects   @7:20
+  _0 = copy _6   @7:20
+  return   @7:20
+}
+
+fn av.task/__avant_task_error(_1: ref str, _2: ref str) -> ref %task.TaskError frame @<task>:22:5 {
+  let _0: ref %task.TaskError
+  let _1 (what): ref str slot
+  let _2 (site): ref str slot
+  let _3: ref %task.TaskError slot
+
+bb0:
+  _3 = zero   @22:5
+  gc.enter   @22:5
+  gc.roots _1, _2, _3   @22:5
+  _3 = call avant_alloc(const u64 16, const u32 3) collects fresh   @23:12
+  call av.task/TaskError.initialize(copy _3, copy _1, copy _2) collects   @23:12
+  _0 = copy _3   @23:12
+  gc.leave   @23:12
+  return   @23:12
+}
+
+fn av.std.http/Headers.get(_1: addr %std.http.Headers, _2: ref str) -> ref str frame @lib/std/http.av:98:7 {
+  let _0: ref str
+  let _1 (self): addr %std.http.Headers
+  let _2 (name): ref str slot
+  let _3: ref str slot
+  let _4: ref str slot
+  let _5: ref str slot
+  let _6: ref str
+  let _7: bool
+  let _8 (v): ref str slot
+  let _9: i64
+  let _10: bool
+
+bb0:
+  _3 = zero   @98:7
+  _4 = zero   @98:7
+  _5 = zero   @98:7
+  _8 = zero   @98:7
+  gc.enter   @98:7
+  gc.roots _2, _3, _4, _5, _8   @98:7
+  _3 = copy (*_1).0   @99:40
+  _4 = call avant_str_flat(copy _3) collects   @99:40
+  _3 = zero   @99:40
+  _5 = call avant_str_flat(copy _2) collects   @99:40
+  _2 = zero   @99:40
+  _6 = call avant_http_header_at(copy _4, copy _5, const i64 0) collects   @99:14
+  _4 = zero   @99:14
+  _5 = zero   @99:14
+  _7 = eq copy _6, const ref str null   @99:14
+  branch copy _7, bb1, bb2   @99:14
+
+bb1:
+  call avant_trap_c_null(const str.68) nocollect   @99:14
+  unreachable   @99:14
+
+bb2:
+  _8 = copy _6   @99:7
+  _9 = call avant_http_take_status() collects   @100:13
+  _10 = ne copy _9, const i64 0   @100:39
+  branch copy _10, bb3, bb4   @100:5
+
+bb3:
+  _0 = const ref str null   @101:7
+  gc.leave   @101:7
+  return   @101:7
+
+bb4:
+  _0 = copy _8   @103:5
+  gc.leave   @103:5
+  return   @103:5
+}
+
+fn av.std.http/Response.headers(_1: addr %std.http.Response) -> %std.http.Headers frame @lib/std/http.av:365:7 {
+  let _0: %std.http.Headers
+  let _1 (self): addr %std.http.Response
+  let _2: ref str
+  let _3: i64
+  let _4: bool
+  let _5: bool
+  let _6: ref str
+  let _7: i64
+  let _8: bool
+  let _9: %std.http.Headers
+  let _10: ref str
+  let _11: i64
+  let _12: bool
+  let _13: ref str
+  let _14: %std.http.Headers
+  let _15: ref str slot
+  let _16: ref str slot
+  let _17: ref str slot
+  let _18: ref str slot
+  let _19: ref str
+  let _20: %std.http.Headers
+
+bb0:
+  _15 = zero   @365:7
+  _16 = zero   @365:7
+  _17 = zero   @365:7
+  _18 = zero   @365:7
+  gc.enter   @365:7
+  gc.roots _15, _16, _17, _18   @365:7
+  _2 = copy (*_1).2   @366:12
+  _3 = call avant_str_size(copy _2) nocollect   @366:18
+  _4 = eq copy _3, const i64 0   @366:24
+  _5 = copy _4   @366:29
+  branch copy _5, bb1, bb2   @366:29
+
+bb1:
+  _6 = copy (*_1).3   @366:36
+  _7 = call avant_str_size(copy _6) nocollect   @366:41
+  _8 = eq copy _7, const i64 0   @366:47
+  _5 = copy _8   @366:29
+  goto bb2   @366:29
+
+bb2:
+  branch copy _5, bb3, bb4   @366:5
+
+bb3:
+  _9 = copy (*_1).1   @367:18
+  _0 = copy _9   @367:7
+  gc.leave   @367:7
+  return   @367:7
+
+bb4:
+  _10 = copy (*_1).2   @369:12
+  _11 = call avant_str_size(copy _10) nocollect   @369:18
+  _12 = eq copy _11, const i64 0   @369:24
+  branch copy _12, bb5, bb6   @369:5
+
+bb5:
+  _13 = copy (*_1).3   @370:29
+  _14 = call av.std.http/headers_of(copy _13) collects   @370:14
+  _0 = copy _14   @370:7
+  gc.leave   @370:7
+  return   @370:7
+
+bb6:
+  _15 = copy (*_1).2   @372:37
+  _16 = copy (*_1).3   @372:54
+  _17 = call avant_str_concat(const str.80, copy _15) collects   @372:16
+  _15 = zero   @372:16
+  _18 = call avant_str_concat(copy _17, const str.40) collects   @372:16
+  _17 = zero   @372:16
+  _19 = call avant_str_concat(copy _18, copy _16) collects   @372:16
+  _18 = zero   @372:16
+  _16 = zero   @372:16
+  _20 = call av.std.http/headers_of(copy _19) collects   @372:5
+  _0 = copy _20   @372:5
+  gc.leave   @372:5
+  return   @372:5
+}
+
+fn av.std.http/Response.body_text(_1: addr %std.http.Response) -> ref str frame @lib/std/http.av:376:7 {
+  let _0: ref str
+  let _1 (self): addr %std.http.Response
+  let _2: i32
+  let _3: ref str slot
+  let _4: ptr i32 slot
+  let _5: ref str
+  let _6: bool
+  let _7: ref str
+
+bb0:
+  _3 = zero   @376:7
+  _4 = zero   @376:7
+  gc.enter   @376:7
+  gc.roots _3, _4   @376:7
+  _2 = const i32 0   @377:11
+  _3 = copy (*_1).4   @377:26
+  _4 = addr.raw _2   @377:11
+  _5 = call avant_str_from_utf8(copy _3, copy _4) collects   @377:11
+  _6 = eq copy _2, const i32 1   @377:11
+  branch copy _6, bb1, bb2   @377:11
+
+bb1:
+  _7 = copy _5   @377:11
+  goto bb3   @377:11
+
+bb2:
+  _7 = const ref str null   @377:11
+  goto bb3   @377:11
+
+bb3:
+  _0 = copy _7   @377:11
+  gc.leave   @377:11
+  return   @377:11
+}
+
+fn av.std.http/Response.text(_1: ref str, _2: i64) -> %std.http.Response frame @lib/std/http.av:380:7 {
+  let _0: %std.http.Response
+  let _1 (body): ref str slot
+  let _2 (status): i64
+  let _3: %std.http.Headers
+  let _4: %std.http.Response
+
+bb0:
+  gc.enter   @380:7
+  gc.roots _1   @380:7
+  _3 = call av.std.http/empty_headers() collects   @381:36
+  _4 = struct %std.http.Response (copy _2, copy _3, const str.60, const str.0, copy _1, const bool false)   @381:5
+  _0 = copy _4   @381:5
+  gc.leave   @381:5
+  return   @381:5
+}
+
+fn av.std.http/Server.port(_1: addr %std.http.Server) -> i64 frame @lib/std/http.av:947:7 {
+  let _0: i64
+  let _1 (self): addr %std.http.Server
+  let _2: ref %std.http.HttpState
+  let _3: i64
+
+bb0:
+  _2 = copy (*_1).1   @948:9
+  _3 = copy (*_2).10   @948:15
+  _0 = copy _3   @948:15
+  return   @948:15
+}
+
+fn av.std.http/Server.get(_1: addr %std.http.Server, _2: ref str, _3: %fn(std.http.Request):std.http.Response) -> %std.http.Server frame @lib/std/http.av:951:7 {
+  let _0: %std.http.Server
+  let _1 (self): addr %std.http.Server slot
+  let _2 (path): ref str
+  let _3 (handler): %fn(std.http.Request):std.http.Response
+  let _4: ref %std.http.HttpState
+  let _5: %std.http.Server
+
+bb0:
+  gc.enter   @951:7
+  gc.roots _1   @951:7
+  _4 = copy (*_1).1   @952:9
+  call av.std.http/HttpState.add(copy _4, const str.57, copy _2, copy _3) collects   @952:15
+  _5 = copy (*_1)   @953:5
+  _0 = copy _5   @953:5
+  gc.leave   @953:5
+  return   @953:5
+}
+
+fn av.std.http/Server.serve(_1: addr %std.http.Server) -> void frame @lib/std/http.av:1141:7 {
+  let _1 (self): addr %std.http.Server slot
+  let _2: ref %std.http.HttpState
+  let _3: bool
+  let _4: ref %std.http.HttpState
+  let _5: ref %std.http.HttpState
+  let _6: ref %Array(std.http.Route)
+  let _7 (__for5_xs): ref %Array(std.http.Route) slot
+  let _8 (__for5_i): i64
+  let _9: i32
+  let _10: i64
+  let _11: bool
+  let _12: ptr slot
+  let _13: i32
+  let _14: i64
+  let _15: ref %elems(std.http.Route)
+  let _16: ref str slot
+  let _17: ref str slot
+  let _18: i32
+  let _19: i64
+  let _20: ref %elems(std.http.Route)
+  let _21: ref str slot
+  let _22: ref str slot
+  let _23: i64
+  let _24 (served): i64
+  let _25: ref %std.http.HttpState
+  let _26: ref %std.http.HttpState slot
+  let _27: ptr slot
+  let _28: ref %std.http.HttpState slot
+  let _29: i64
+  let _30: ref %std.http.HttpState
+  let _31: bool
+  let _32: ptr slot
+  let _33: i64
+  let _34: ref %std.http.HttpState
+  let _35: ref %std.http.HttpState
+
+bb0:
+  _7 = zero   @1141:7
+  _12 = zero   @1141:7
+  _16 = zero   @1141:7
+  _17 = zero   @1141:7
+  _21 = zero   @1141:7
+  _22 = zero   @1141:7
+  _26 = zero   @1141:7
+  _27 = zero   @1141:7
+  _28 = zero   @1141:7
+  _32 = zero   @1141:7
+  gc.enter   @1141:7
+  gc.roots _1, _7, _12, _16, _17, _21, _22, _26, _27, _28, _32   @1141:7
+  _2 = copy (*_1).1   @1142:12
+  _3 = copy (*_2).8   @1142:18
+  branch copy _3, bb1, bb2   @1142:5
+
+bb1:
+  gc.leave   @1143:7
+  return   @1143:7
+
+bb2:
+  _4 = copy (*_1).1   @1145:9
+  (*_4).9 = const bool true   @1145:24
+  _5 = copy (*_1).1   @1147:18
+  _6 = copy (*_5).0   @1147:24
+  _7 = copy _6   @1147:5
+  _8 = const i64 0   @1147:5
+  goto bb3   @1147:5
+
+bb3:
+  call avant_gc_poll() collects   @1147:5
+  _9 = copy (*_7).1   @1147:5
+  _10 = cast copy _9 to i64   @1147:5
+  _11 = lt copy _8, copy _10   @1147:5
+  branch copy _11, bb4, bb5   @1147:5
+
+bb4:
+  _12 = copy (*_1).0   @1148:38
+  _13 = copy (*_7).1   @1148:47
+  _14 = cast copy _13 to i64   @1148:47
+  check.bounds copy _8, copy _14   @1148:47
+  _15 = copy (*_7).0   @1148:47
+  _16 = copy (*_15)[copy _8].0   @1148:48
+  _17 = call avant_str_flat(copy _16) collects   @1148:48
+  _16 = zero   @1148:48
+  _18 = copy (*_7).1   @1148:57
+  _19 = cast copy _18 to i64   @1148:57
+  check.bounds copy _8, copy _19   @1148:57
+  _20 = copy (*_7).0   @1148:57
+  _21 = copy (*_20)[copy _8].1   @1148:58
+  _22 = call avant_str_flat(copy _21) collects   @1148:58
+  _21 = zero   @1148:58
+  call avant_http_route_add(copy _12, copy _17, copy _22) collects   @1148:12
+  _12 = zero   @1148:12
+  _17 = zero   @1148:12
+  _22 = zero   @1148:12
+  _23 = add copy _8, const i64 1   @1147:5
+  _8 = copy _23   @1147:5
+  goto bb3   @1147:5
+
+bb5:
+  _7 = zero   @1150:12
+  _24 = const i64 0   @1150:12
+  _25 = copy (*_1).1   @1151:13
+  _26 = copy _25   @1151:5
+  call avant_task_pin(copy _26) nocollect   @1151:5
+  _27 = copy (*_1).0   @1152:43
+  _28 = copy (*_1).1   @1152:56
+  _29 = call avant_http_serve(copy _27, copy _28, const fn av.std.http/http_dispatch#cb, const fn av.std.http/ws_dispatch#cb, const fn av.std.http/timer_dispatch#cb) collects   @1152:21
+  _27 = zero   @1152:21
+  _28 = zero   @1152:21
+  _24 = copy _29   @1152:14
+  call avant_task_unpin(copy _26) nocollect   @1151:5
+  _26 = zero   @1151:5
+  _30 = copy (*_1).1   @1154:9
+  (*_30).9 = const bool false   @1154:24
+  _31 = eq copy _24, const i64 2   @1155:15
+  branch copy _31, bb6, bb7   @1155:5
+
+bb6:
+  _32 = copy (*_1).0   @1157:38
+  _33 = call avant_http_close(copy _32) collects   @1157:16
+  _32 = zero   @1157:16
+  goto bb7   @1155:5
+
+bb7:
+  _34 = copy (*_1).1   @1161:9
+  (*_34).8 = const bool true   @1161:23
+  _35 = copy (*_1).1   @1162:9
+  _1 = zero   @1162:9
+  call av.std.http/HttpState.run_close_hooks(copy _35) collects   @1162:15
+  gc.leave   @1141:7
+  return   @1141:7
+}
+
+fn av.std.http/Server.close(_1: addr %std.http.Server) -> void frame @lib/std/http.av:1184:7 {
+  let _1 (self): addr %std.http.Server slot
+  let _2: ref %std.http.HttpState
+  let _3: bool
+  let _4: ref %std.http.HttpState
+  let _5: ptr slot
+  let _6: i64
+  let _7: ref %std.http.HttpState
+  let _8: bool
+  let _9: bool
+  let _10: ref %std.http.HttpState
+
+bb0:
+  _5 = zero   @1184:7
+  gc.enter   @1184:7
+  gc.roots _1, _5   @1184:7
+  _2 = copy (*_1).1   @1185:12
+  _3 = copy (*_2).8   @1185:18
+  branch copy _3, bb1, bb2   @1185:5
+
+bb1:
+  gc.leave   @1186:7
+  return   @1186:7
+
+bb2:
+  _4 = copy (*_1).1   @1188:9
+  (*_4).8 = const bool true   @1188:23
+  _5 = copy (*_1).0   @1189:32
+  _6 = call avant_http_close(copy _5) collects   @1189:10
+  _5 = zero   @1189:10
+  _7 = copy (*_1).1   @1190:13
+  _8 = copy (*_7).9   @1190:19
+  _9 = not copy _8   @1190:8
+  branch copy _9, bb3, bb4   @1190:5
+
+bb3:
+  _10 = copy (*_1).1   @1191:11
+  _1 = zero   @1191:11
+  call av.std.http/HttpState.run_close_hooks(copy _10) collects   @1191:17
+  goto bb4   @1190:5
+
+bb4:
+  gc.leave   @1184:7
+  return   @1184:7
+}
+
+fn av.std.http/HttpError.initialize(_1: ref %std.http.HttpError, _2: ref str) -> void frame @lib/std/http.av:71:3 {
+  let _1 (self): ref %std.http.HttpError
+  let _2 (message): ref str
+
+bb0:
+  (*_1).0 = copy _2 fresh   @72:18
+  return   @71:3
+}
+
+fn av.std.http/HttpState.add(_1: ref %std.http.HttpState, _2: ref str, _3: ref str, _4: %fn(std.http.Request):std.http.Response) -> void frame @lib/std/http.av:630:3 {
+  let _1 (self): ref %std.http.HttpState
+  let _2 (method): ref str slot
+  let _3 (path): ref str slot
+  let _4 (handler): %fn(std.http.Request):std.http.Response
+  let _5: bool
+  let _6: ref str slot
+  let _7: ref str slot
+  let _8: ref str slot
+  let _9: ref str
+  let _10: %std.http.Route slot
+  let _11: ref %Array(std.http.Route) slot
+  let _12: i32
+  let _13: bool
+  let _14: addr %std.http.Route
+
+bb0:
+  _6 = zero   @630:3
+  _7 = zero   @630:3
+  _8 = zero   @630:3
+  _10 = zero   @630:3
+  _11 = zero   @630:3
+  gc.enter   @630:3
+  gc.roots _2, _3, _6, _7, _8, _10, _11   @630:3
+  _5 = copy (*_1).9   @631:12
+  branch copy _5, bb1, bb2   @631:5
+
+bb1:
+  _6 = call avant_str_concat(const str.102, copy _2) collects   @632:13
+  _2 = zero   @632:13
+  _7 = call avant_str_concat(copy _6, const str.37) collects   @632:13
+  _6 = zero   @632:13
+  _8 = call avant_str_concat(copy _7, copy _3) collects   @632:13
+  _7 = zero   @632:13
+  _3 = zero   @632:13
+  _9 = call avant_str_concat(copy _8, const str.103) collects   @632:13
+  call avant_trap_expect(copy _9) nocollect   @632:7
+  unreachable   @632:7
+
+bb2:
+  _10 = struct %std.http.Route (copy _2, copy _3, copy _4)   @634:22
+  _2 = zero   @634:22
+  _3 = zero   @634:22
+  _11 = copy (*_1).0   @634:9
+  _12 = copy (*_11).2   @634:16
+  _13 = lt copy _12, const i32 0   @634:16
+  branch copy _13, bb3, bb4   @634:16
+
+bb3:
+  call avant_trap_frozen(const i32 0) nocollect   @634:16
+  unreachable   @634:16
+
+bb4:
+  _14 = call avant_array_push_slot(copy _11, const u64 32, const u32 8) collects   @634:16
+  (*_14) = copy _10   @634:16
+  gc.leave   @630:3
+  return   @630:3
+}
+
+fn av.std.http/HttpState.run_close_hooks(_1: ref %std.http.HttpState) -> void frame @lib/std/http.av:660:3 {
+  let _1 (self): ref %std.http.HttpState
+  let _2: bool
+  let _3: ref %Array(std.http.Hook)
+  let _4 (__for1_xs): ref %Array(std.http.Hook) slot
+  let _5 (__for1_i): i64
+  let _6: ref %Array(std.http.Hook) slot
+  let _7: ptr ref %Array(std.http.Hook)
+  let _8: i32
+  let _9: i64
+  let _10: bool
+  let _11: i32
+  let _12: i64
+  let _13: ref %elems(std.http.Hook)
+  let _14: %fn():Void
+  let _15: %fn():Void
+  let _16: i64
+  let _17: ptr ref %Array(std.http.Hook)
+
+bb0:
+  _4 = zero   @660:3
+  _6 = zero   @660:3
+  gc.enter   @660:3
+  gc.roots _4, _6   @660:3
+  _2 = copy (*_1).7   @661:12
+  branch copy _2, bb1, bb2   @661:5
+
+bb1:
+  gc.leave   @662:7
+  return   @662:7
+
+bb2:
+  (*_1).7 = const bool true   @664:20
+  _3 = copy (*_1).6   @665:18
+  _4 = copy _3   @665:5
+  _5 = const i64 0   @665:5
+  _6 = copy _4   @665:5
+  _7 = addr.raw _6   @665:5
+  call avant_array_walk_begin(copy _7, const str.107) nocollect   @665:5
+  goto bb3   @665:5
+
+bb3:
+  call avant_gc_poll() collects   @665:5
+  _8 = copy (*_4).1   @665:5
+  _9 = cast copy _8 to i64   @665:5
+  _10 = lt copy _5, copy _9   @665:5
+  branch copy _10, bb4, bb5   @665:5
+
+bb4:
+  _11 = copy (*_4).1   @666:8
+  _12 = cast copy _11 to i64   @666:8
+  check.bounds copy _5, copy _12   @666:8
+  _13 = copy (*_4).0   @666:8
+  _14 = copy (*_13)[copy _5].0   @666:9
+  _15 = copy _14   @666:18
+  call indirect copy _15() collects   @666:18
+  _16 = add copy _5, const i64 1   @665:5
+  _5 = copy _16   @665:5
+  goto bb3   @665:5
+
+bb5:
+  _17 = addr.raw _6   @665:5
+  call avant_array_walk_end(copy _17) nocollect   @665:5
+  gc.leave   @660:3
+  return   @660:3
+}
+
+fn av.std.http/HttpState.first_ws_route(_1: ref %std.http.HttpState, _2: ref str) -> i64 frame @lib/std/http.av:686:3 {
+  let _0: i64
+  let _1 (self): ref %std.http.HttpState
+  let _2 (path): ref str
+  let _3 (i): i64
+  let _4: ref %Array(std.http.WsRoute)
+  let _5: i32
+  let _6: i64
+  let _7: bool
+  let _8: ref %Array(std.http.WsRoute)
+  let _9: i32
+  let _10: i64
+  let _11: ref %elems(std.http.WsRoute)
+  let _12: ref str
+  let _13: i32
+  let _14: bool
+  let _15: i64
+
+bb0:
+  _3 = const i64 0   @687:7
+  goto bb1   @688:5
+
+bb1:
+  _4 = copy (*_1).1   @688:19
+  _5 = copy (*_4).1   @688:29
+  _6 = cast copy _5 to i64   @688:29
+  _7 = lt copy _3, copy _6   @688:13
+  branch copy _7, bb2, bb3   @688:5
+
+bb2:
+  _8 = copy (*_1).1   @689:14
+  _9 = copy (*_8).1   @689:24
+  _10 = cast copy _9 to i64   @689:24
+  check.bounds copy _3, copy _10   @689:24
+  _11 = copy (*_8).0   @689:24
+  _12 = copy (*_11)[copy _3].0   @689:27
+  _13 = call avant_str_eq(copy _12, copy _2) nocollect   @689:33
+  _14 = eq copy _13, const i32 1   @689:33
+  branch copy _14, bb4, bb5   @689:7
+
+bb3:
+  _0 = const i64 -1   @694:5
+  return   @694:5
+
+bb4:
+  _0 = copy _3   @690:9
+  return   @690:9
+
+bb5:
+  _15 = add copy _3, const i64 1   @692:9
+  _3 = copy _15   @692:9
+  goto bb1   @688:5
+}
+
+fn av.std.http/HttpState.has_ws_route(_1: ref %std.http.HttpState, _2: ref str) -> bool frame @lib/std/http.av:711:3 {
+  let _0: bool
+  let _1 (self): ref %std.http.HttpState
+  let _2 (path): ref str
+  let _3 (i): i64
+  let _4: ref %Array(std.http.WsRoute)
+  let _5: i32
+  let _6: i64
+  let _7: bool
+  let _8: ref %Array(std.http.WsRoute)
+  let _9: i32
+  let _10: i64
+  let _11: ref %elems(std.http.WsRoute)
+  let _12: ref str
+  let _13: i32
+  let _14: bool
+  let _15: i64
+  let _16: ref %Array(std.http.WsOpenRoute)
+  let _17: i32
+  let _18: i64
+  let _19: bool
+  let _20: ref %Array(std.http.WsOpenRoute)
+  let _21: i32
+  let _22: i64
+  let _23: ref %elems(std.http.WsOpenRoute)
+  let _24: ref str
+  let _25: i32
+  let _26: bool
+  let _27: i64
+  let _28: ref %Array(std.http.WsCloseRoute)
+  let _29: i32
+  let _30: i64
+  let _31: bool
+  let _32: ref %Array(std.http.WsCloseRoute)
+  let _33: i32
+  let _34: i64
+  let _35: ref %elems(std.http.WsCloseRoute)
+  let _36: ref str
+  let _37: i32
+  let _38: bool
+  let _39: i64
+
+bb0:
+  _3 = const i64 0   @712:7
+  goto bb1   @713:5
+
+bb1:
+  _4 = copy (*_1).1   @713:19
+  _5 = copy (*_4).1   @713:29
+  _6 = cast copy _5 to i64   @713:29
+  _7 = lt copy _3, copy _6   @713:13
+  branch copy _7, bb2, bb3   @713:5
+
+bb2:
+  _8 = copy (*_1).1   @714:14
+  _9 = copy (*_8).1   @714:24
+  _10 = cast copy _9 to i64   @714:24
+  check.bounds copy _3, copy _10   @714:24
+  _11 = copy (*_8).0   @714:24
+  _12 = copy (*_11)[copy _3].0   @714:27
+  _13 = call avant_str_eq(copy _12, copy _2) nocollect   @714:33
+  _14 = eq copy _13, const i32 1   @714:33
+  branch copy _14, bb4, bb5   @714:7
+
+bb3:
+  _3 = const i64 0   @719:7
+  goto bb6   @720:5
+
+bb4:
+  _0 = const bool true   @715:9
+  return   @715:9
+
+bb5:
+  _15 = add copy _3, const i64 1   @717:9
+  _3 = copy _15   @717:9
+  goto bb1   @713:5
+
+bb6:
+  _16 = copy (*_1).2   @720:19
+  _17 = copy (*_16).1   @720:34
+  _18 = cast copy _17 to i64   @720:34
+  _19 = lt copy _3, copy _18   @720:13
+  branch copy _19, bb7, bb8   @720:5
+
+bb7:
+  _20 = copy (*_1).2   @721:14
+  _21 = copy (*_20).1   @721:29
+  _22 = cast copy _21 to i64   @721:29
+  check.bounds copy _3, copy _22   @721:29
+  _23 = copy (*_20).0   @721:29
+  _24 = copy (*_23)[copy _3].0   @721:32
+  _25 = call avant_str_eq(copy _24, copy _2) nocollect   @721:38
+  _26 = eq copy _25, const i32 1   @721:38
+  branch copy _26, bb9, bb10   @721:7
+
+bb8:
+  _3 = const i64 0   @726:7
+  goto bb11   @727:5
+
+bb9:
+  _0 = const bool true   @722:9
+  return   @722:9
+
+bb10:
+  _27 = add copy _3, const i64 1   @724:9
+  _3 = copy _27   @724:9
+  goto bb6   @720:5
+
+bb11:
+  _28 = copy (*_1).3   @727:19
+  _29 = copy (*_28).1   @727:35
+  _30 = cast copy _29 to i64   @727:35
+  _31 = lt copy _3, copy _30   @727:13
+  branch copy _31, bb12, bb13   @727:5
+
+bb12:
+  _32 = copy (*_1).3   @728:14
+  _33 = copy (*_32).1   @728:30
+  _34 = cast copy _33 to i64   @728:30
+  check.bounds copy _3, copy _34   @728:30
+  _35 = copy (*_32).0   @728:30
+  _36 = copy (*_35)[copy _3].0   @728:33
+  _37 = call avant_str_eq(copy _36, copy _2) nocollect   @728:39
+  _38 = eq copy _37, const i32 1   @728:39
+  branch copy _38, bb14, bb15   @728:7
+
+bb13:
+  _0 = const bool false   @733:5
+  return   @733:5
+
+bb14:
+  _0 = const bool true   @729:9
+  return   @729:9
+
+bb15:
+  _39 = add copy _3, const i64 1   @731:9
+  _3 = copy _39   @731:9
+  goto bb11   @727:5
+}
+
+fn av.std.http/HttpState.has_ws_open_route(_1: ref %std.http.HttpState, _2: ref str) -> bool frame @lib/std/http.av:736:3 {
+  let _0: bool
+  let _1 (self): ref %std.http.HttpState
+  let _2 (path): ref str
+  let _3: ref %Array(std.http.WsOpenRoute)
+  let _4 (__for2_xs): ref %Array(std.http.WsOpenRoute)
+  let _5 (__for2_i): i64
+  let _6: i32
+  let _7: i64
+  let _8: bool
+  let _9: i32
+  let _10: i64
+  let _11: ref %elems(std.http.WsOpenRoute)
+  let _12: ref str
+  let _13: i32
+  let _14: bool
+  let _15: i64
+  let _16: bool
+  let _17: i32
+  let _18: i64
+  let _19: bool
+  let _20: i32
+  let _21: i64
+  let _22: i64
+  let _23: i64
+  let _24: bool
+  let _25: bool
+  let _26: i64
+  let _27: bool
+  let _28: i64
+  let _29: bool
+
+bb0:
+  _3 = copy (*_1).2   @737:18
+  _4 = copy _3   @737:5
+  _5 = const i64 0   @737:5
+  goto bb6   @737:5
+
+bb1:
+  _6 = copy (*_4).1   @737:5
+  _7 = cast copy _6 to i64   @737:5
+  _8 = lt copy _5, copy _7   @737:5
+  branch copy _8, bb2, bb3   @737:5
+
+bb2:
+  _9 = copy (*_4).1   @738:10
+  _10 = cast copy _9 to i64   @738:10
+  check.bounds copy _5, copy _10   @738:10
+  _11 = copy (*_4).0   @738:10
+  _12 = copy (*_11)[copy _5].0   @738:11
+  _13 = call avant_str_eq(copy _12, copy _2) nocollect   @738:17
+  _14 = eq copy _13, const i32 1   @738:17
+  branch copy _14, bb4, bb5   @738:7
+
+bb3:
+  _0 = const bool false   @742:5
+  return   @742:5
+
+bb4:
+  _0 = const bool true   @739:9
+  return   @739:9
+
+bb5:
+  _15 = add copy _5, const i64 1   @737:5
+  _5 = copy _15   @737:5
+  goto bb1 cold   @737:5
+
+bb6:
+  _16 = ne copy _4, const ref %Array(std.http.WsOpenRoute) null   @737:5
+  branch copy _16, bb7, bb1   @737:5
+
+bb7:
+  _17 = copy (*_4).1   @737:5
+  _18 = cast copy _17 to i64   @737:5
+  _19 = ne copy _4, const ref %Array(std.http.WsOpenRoute) null   @737:5
+  branch copy _19, bb8, bb1   @737:5
+
+bb8:
+  _20 = copy (*_4).1   @737:5
+  _21 = cast copy _20 to i64   @737:5
+  _22 = sub copy _21, const i64 1   @737:5
+  _23 = cast copy _5 to i64   @737:5
+  _24 = ge copy _23, const i64 -2147483648   @737:5
+  branch copy _24, bb9, bb1   @737:5
+
+bb9:
+  _25 = le copy _23, const i64 2147483647   @737:5
+  branch copy _25, bb10, bb1   @737:5
+
+bb10:
+  _26 = add copy _23, const i64 0   @737:5
+  _27 = ge copy _26, const i64 0   @737:5
+  branch copy _27, bb11, bb1   @737:5
+
+bb11:
+  _28 = add copy _22, const i64 0   @737:5
+  _29 = lt copy _28, copy _18   @737:5
+  branch copy _29, bb12, bb1   @737:5
+
+bb12:
+  goto bb13   @737:5
+
+bb13:
+  _6 = copy (*_4).1   @737:5
+  _7 = cast copy _6 to i64   @737:5
+  _8 = lt copy _5, copy _7   @737:5
+  branch copy _8, bb14, bb3   @737:5
+
+bb14:
+  _9 = copy (*_4).1   @738:10
+  _10 = cast copy _9 to i64   @738:10
+  _11 = copy (*_4).0   @738:10
+  _12 = copy (*_11)[copy _5].0   @738:11
+  _13 = call avant_str_eq(copy _12, copy _2) nocollect   @738:17
+  _14 = eq copy _13, const i32 1   @738:17
+  branch copy _14, bb4, bb15   @738:7
+
+bb15:
+  _15 = add copy _5, const i64 1   @737:5
+  _5 = copy _15   @737:5
+  goto bb13   @737:5
+}
+
+fn av.std.http/HttpState.ws_open_dispatch(_1: ref %std.http.HttpState, _2: ref str, _3: %std.http.WsConn, _4: %std.http.Request) -> void frame @lib/std/http.av:745:3 {
+  let _1 (self): ref %std.http.HttpState
+  let _2 (path): ref str slot
+  let _3 (conn): %std.http.WsConn slot
+  let _4 (req): %std.http.Request slot
+  let _5: ref %Array(std.http.WsOpenRoute)
+  let _6 (__for3_xs): ref %Array(std.http.WsOpenRoute) slot
+  let _7 (__for3_i): i64
+  let _8: ref %Array(std.http.WsOpenRoute) slot
+  let _9: ptr ref %Array(std.http.WsOpenRoute)
+  let _10: i32
+  let _11: i64
+  let _12: bool
+  let _13: i32
+  let _14: i64
+  let _15: ref %elems(std.http.WsOpenRoute)
+  let _16: ref str
+  let _17: i32
+  let _18: bool
+  let _19: i32
+  let _20: i64
+  let _21: ref %elems(std.http.WsOpenRoute)
+  let _22: %fn(std.http.WsConn,std.http.Request):Void
+  let _23: %fn(std.http.WsConn,std.http.Request):Void
+  let _24: i64
+  let _25: ptr ref %Array(std.http.WsOpenRoute)
+
+bb0:
+  _6 = zero   @745:3
+  _8 = zero   @745:3
+  gc.enter   @745:3
+  gc.roots _2, _3, _4, _6, _8   @745:3
+  _5 = copy (*_1).2   @746:18
+  _6 = copy _5   @746:5
+  _7 = const i64 0   @746:5
+  _8 = copy _6   @746:5
+  _9 = addr.raw _8   @746:5
+  call avant_array_walk_begin(copy _9, const str.111) nocollect   @746:5
+  goto bb1   @746:5
+
+bb1:
+  call avant_gc_poll() collects   @746:5
+  _10 = copy (*_6).1   @746:5
+  _11 = cast copy _10 to i64   @746:5
+  _12 = lt copy _7, copy _11   @746:5
+  branch copy _12, bb2, bb3   @746:5
+
+bb2:
+  _13 = copy (*_6).1   @747:10
+  _14 = cast copy _13 to i64   @747:10
+  check.bounds copy _7, copy _14   @747:10
+  _15 = copy (*_6).0   @747:10
+  _16 = copy (*_15)[copy _7].0   @747:11
+  _17 = call avant_str_eq(copy _16, copy _2) nocollect   @747:17
+  _18 = eq copy _17, const i32 1   @747:17
+  branch copy _18, bb4, bb5   @747:7
+
+bb3:
+  _25 = addr.raw _8   @746:5
+  call avant_array_walk_end(copy _25) nocollect   @746:5
+  gc.leave   @745:3
+  return   @745:3
+
+bb4:
+  _19 = copy (*_6).1   @748:10
+  _20 = cast copy _19 to i64   @748:10
+  check.bounds copy _7, copy _20   @748:10
+  _21 = copy (*_6).0   @748:10
+  _22 = copy (*_21)[copy _7].1   @748:11
+  _23 = copy _22   @748:20
+  call indirect copy _23(copy _3, copy _4) collects   @748:20
+  goto bb5   @747:7
+
+bb5:
+  _24 = add copy _7, const i64 1   @746:5
+  _7 = copy _24   @746:5
+  goto bb1   @746:5
+}
+
+fn av.std.http/HttpState.unrouted(_1: ref %std.http.HttpState, _2: %std.http.Request) -> %std.http.Response frame @lib/std/http.av:755:3 {
+  let _0: %std.http.Response
+  let _1 (self): ref %std.http.HttpState
+  let _2 (req): %std.http.Request
+  let _3: ref %Array(std.http.Route)
+  let _4: i32
+  let _5: i64
+  let _6: bool
+  let _7: ref %Array(std.http.Route)
+  let _8: i32
+  let _9: i64
+  let _10: ref %elems(std.http.Route)
+  let _11: %fn(std.http.Request):std.http.Response
+  let _12: %fn(std.http.Request):std.http.Response
+  let _13: %std.http.Response
+  let _14: %std.http.Response
+
+bb0:
+  _3 = copy (*_1).4   @756:12
+  _4 = copy (*_3).1   @756:22
+  _5 = cast copy _4 to i64   @756:22
+  _6 = gt copy _5, const i64 0   @756:28
+  branch copy _6, bb1, bb2   @756:5
+
+bb1:
+  _7 = copy (*_1).4   @757:19
+  _8 = copy (*_7).1   @757:29
+  _9 = cast copy _8 to i64   @757:29
+  check.bounds const i64 0, copy _9   @757:29
+  _10 = copy (*_7).0   @757:29
+  _11 = copy (*_10)[const i64 0].2   @757:32
+  _12 = copy _11   @757:41
+  _13 = call indirect copy _12(copy _2) collects   @757:41
+  _0 = copy _13   @757:7
+  return   @757:7
+
+bb2:
+  _14 = call av.std.http/Response.text(const str.112, const i64 404) collects   @759:13
+  _0 = copy _14   @759:13
+  return   @759:13
+}
+
+fn av.task/TaskError.initialize(_1: ref %task.TaskError, _2: ref str, _3: ref str) -> void frame @<task>:7:3 {
+  let _1 (self): ref %task.TaskError
+  let _2 (what): ref str
+  let _3 (site): ref str
+
+bb0:
+  (*_1).0 = copy _2 fresh   @8:15
+  (*_1).1 = copy _3 fresh   @9:15
+  return   @7:3
+}
+
+fn av.std.http/HttpState.new() -> ref %std.http.HttpState frame @lib/std/http.av:610:1 {
+  let _0: ref %std.http.HttpState
+  let _1: ref %std.http.HttpState slot
+  let _2: ref %Array(std.http.Route)
+  let _3: ref %Array(std.http.WsRoute)
+  let _4: ref %Array(std.http.WsOpenRoute)
+  let _5: ref %Array(std.http.WsCloseRoute)
+  let _6: ref %Array(std.http.Route)
+  let _7: ref %Array(std.http.Hook)
+  let _8: ref %Array(std.http.Hook)
+
+bb0:
+  _1 = zero   @610:1
+  gc.enter   @610:1
+  gc.roots _1   @610:1
+  _1 = call avant_alloc(const u64 72, const u32 2) collects   @610:1
+  _2 = call avant_alloc(const u64 16, const u32 1022) collects   @611:26
+  barrier copy _1   @611:3
+  (*_1).0 = copy _2   @611:3
+  _3 = call avant_alloc(const u64 16, const u32 1022) collects   @612:31
+  barrier copy _1   @612:3
+  (*_1).1 = copy _3   @612:3
+  _4 = call avant_alloc(const u64 16, const u32 1022) collects   @613:40
+  barrier copy _1   @613:3
+  (*_1).2 = copy _4   @613:3
+  _5 = call avant_alloc(const u64 16, const u32 1022) collects   @614:42
+  barrier copy _1   @614:3
+  (*_1).3 = copy _5   @614:3
+  _6 = call avant_alloc(const u64 16, const u32 1022) collects   @615:29
+  barrier copy _1   @615:3
+  (*_1).4 = copy _6   @615:3
+  _7 = call avant_alloc(const u64 16, const u32 1022) collects   @616:25
+  barrier copy _1   @616:3
+  (*_1).5 = copy _7   @616:3
+  _8 = call avant_alloc(const u64 16, const u32 1022) collects   @617:30
+  barrier copy _1   @617:3
+  (*_1).6 = copy _8   @617:3
+  (*_1).7 = const bool false   @618:3
+  (*_1).8 = const bool false   @619:3
+  (*_1).9 = const bool false   @620:3
+  (*_1).10 = const i64 0   @621:3
+  _0 = copy _1   @610:1
+  gc.leave   @610:1
+  return   @610:1
+}
+
+fn av.http/main#spawn1#body(_1: ref) -> i64 frame @http.av:10:14 {
+  let _0: i64
+  let _1 (cap): ref
+  let _2 (cap): ref %spawn_cap(av.http/main#spawn1)
+  let _3: i64
+  let _4 (port): i64
+  let _5: ref str slot
+  let _6: ref str slot
+  let _7: ref str slot
+  let _8: ref %Hash
+  let _9: %(std.http.HttpError|std.http.Response)
+  let _10: i32
+  let _11: bool
+  let _12: %std.http.Response
+  let _13 (resp): %std.http.Response slot
+  let _14: addr %std.http.Response
+  let _15: ref str
+  let _16: ref str
+  let _17: bool
+
+bb0:
+  _5 = zero   @10:14
+  _6 = zero   @10:14
+  _7 = zero   @10:14
+  _13 = zero   @10:14
+  gc.enter   @10:14
+  gc.roots _5, _6, _7, _13   @10:14
+  _2 = cast copy _1 to ref %spawn_cap(av.http/main#spawn1)   @10:14
+  _3 = copy (*_2).0   @10:14
+  _4 = copy _3   @10:14
+  _5 = call avant_str_from_int(copy _4) collects   @11:46
+  _6 = call avant_str_concat(const str.114, copy _5) collects   @11:26
+  _5 = zero   @11:26
+  _7 = call avant_str_concat(copy _6, const str.10) collects   @11:26
+  _6 = zero   @11:26
+  _8 = call avant_hash_create(const u32 6184) collects   @lib/std/http.av:1603:121
+  _9 = call av.std.http/get(copy _7, const bool true, const i64 10000, const i64 0, copy _8) collects   @11:21
+  _7 = zero   @11:21
+  _10 = copy _9.0   @11:7
+  _11 = ne copy _10, const i32 0   @11:7
+  branch copy _11, bb1, bb2   @11:7
+
+bb1:
+  _12 = copy _9.2   @11:7
+  _13 = copy _12   @11:7
+  _14 = addr _13   @12:18
+  _15 = call av.std.http/Response.body_text(copy _14) collects   @12:18
+  _17 = eq copy _15, const ref str null   @12:31
+  branch copy _17, bb3, bb4   @12:31
+
+bb2:
+  _0 = const i64 0   @10:14
+  gc.leave   @10:14
+  return   @10:14
+
+bb3:
+  _16 = const str.0   @12:31
+  goto bb5   @12:31
+
+bb4:
+  _16 = copy _15   @12:31
+  goto bb5   @12:31
+
+bb5:
+  call avant_puts_str(copy _16) nocollect   @12:9
+  goto bb2   @11:7
+}
+
+fn av.http/main#spawn1(_1: ref) -> i64 frame @http.av:10:14 {
+  let _0: i64
+  let _1 (cap): ref
+  let _2 (cap): ref %spawn_cap(av.http/main#spawn1)
+  let _3: i64
+  let _4: i64
+  let _5: ref
+  let _6 (handle): ref %task_handle(Int)
+
+bb0:
+  gc.enter   @10:14
+  gc.roots   @10:14
+  _2 = cast copy _1 to ref %spawn_cap(av.http/main#spawn1)   @10:14
+  _3 = call av.http/main#spawn1#body(copy _1) collects   @10:14
+  _4 = copy _3   @10:14
+  _5 = call avant_task_handle() nocollect   @10:14
+  _6 = cast copy _5 to ref %task_handle(Int)   @10:14
+  (*_6).3 = copy _4   @10:14
+  _0 = const i64 0   @10:14
+  gc.leave   @10:14
+  return   @10:14
+}
+
+fn av.std.http/http_dispatch#cb(_1: ref %std.http.HttpState, _2: ptr) -> void frame @lib/std/http.av:1152:64 {
+  let _1: ref %std.http.HttpState
+  let _2: ptr
+
+bb0:
+  gc.enter   @1152:64
+  gc.roots   @1152:64
+  call avant_task_cb_enter() nocollect   @1152:64
+  call av.std.http/http_dispatch(copy _1, copy _2) collects   @1152:64
+  call avant_task_cb_leave() nocollect   @1152:64
+  gc.leave   @1152:64
+  return   @1152:64
+}
+
+fn av.std.http/ws_dispatch#cb(_1: ref %std.http.HttpState, _2: ptr) -> void frame @lib/std/http.av:1152:79 {
+  let _1: ref %std.http.HttpState
+  let _2: ptr
+
+bb0:
+  gc.enter   @1152:79
+  gc.roots   @1152:79
+  call avant_task_cb_enter() nocollect   @1152:79
+  call av.std.http/ws_dispatch(copy _1, copy _2) collects   @1152:79
+  call avant_task_cb_leave() nocollect   @1152:79
+  gc.leave   @1152:79
+  return   @1152:79
+}
+
+fn av.std.http/timer_dispatch#cb(_1: ref %std.http.HttpState, _2: ptr) -> void frame @lib/std/http.av:1152:92 {
+  let _1: ref %std.http.HttpState
+  let _2: ptr
+
+bb0:
+  gc.enter   @1152:92
+  gc.roots   @1152:92
+  call avant_task_cb_enter() nocollect   @1152:92
+  call av.std.http/timer_dispatch(copy _1, copy _2) collects   @1152:92
+  call avant_task_cb_leave() nocollect   @1152:92
+  gc.leave   @1152:92
+  return   @1152:92
+}
