@@ -1379,6 +1379,12 @@ KINDS = {
         "desc": "a class instance (its fields)",
         "decl": HOLD_DECL, "ct": "Holder", "model": "Array(Int)", "target": 0, "no_large": True,
         "prims": {
+            "literal_keep": ("an array literal of the instance's own String field stored into another field (the literal's stores take no barrier: an array born old is barriered by its allocation's slow path)",
+                             '  keep = b.c.s\n  b.c.xs = [keep, keep]\n',
+                             {"read": "if h.xs.size != 2 || h.xs[1] != v(want) || h.s != v(want) {\n    bad += 1\n  }"}),
+            "rebuild": ("a new instance built and given the old one's String field, replacing it (stores into an object just made, which take no barrier of their own: the allocation's slow path barriers an object born old)",
+                        '  keep = b.c.s\n  nh = Holder.new(c)\n  nh.s = keep\n  b.c = nh\n',
+                        {"read": "if h.s != v(want) {\n    bad += 1\n  }"}),
             "struct_method": ("a struct method storing into its receiver, a struct field in place (h.en.rename(e))",
                               '  b.c.en.rename(elem(c, olds), c)\n  m[0] = c\n',
                               {"read": "if h.en.name != v(want) || h.en.n != want {\n    bad += 1\n  }"}),
