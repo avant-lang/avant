@@ -7,7 +7,7 @@ import std.http
 
 lib wsc {
   fun avant_ws_client_take_status: Int
-  fun avant_ws_client_connect(host: String, port: Int, target: String, key: String, timeout_ms: Int): Int
+  fun avant_ws_client_connect(host: String, port: Int, target: String, key: String, timeout_ms: Int, max_message: Int): Int
   fun avant_ws_client_recv(id: Int, timeout_ms: Int): Bytes
   fun avant_ws_client_last_is_text: Int
   fun avant_ws_client_close_code(id: Int): Int
@@ -200,7 +200,13 @@ fn port_of(text: String): Int? {
 // Connects and completes the handshake within timeout_ms milliseconds.
 // A URL with a space or a control character is refused without
 // connecting: the handshake's request line and Host are the URL's.
-pub fn connect(url: String, timeout_ms: Int = 10000): WsConnection | HttpError {
+// `max_message` is the largest message the connection takes, as the
+// server's limit of the same name: a longer one (whole or in fragments)
+// ends the connection with close code 1009, and `recv` then returns a
+// WsClosed. A frame that breaks the protocol (a reserved bit, an unknown
+// opcode, a masked or a fragmented control frame) ends it with 1002, a
+// text message that is not UTF-8 with 1007.
+pub fn connect(url: String, timeout_ms: Int = 10000, max_message: Int = 1048576): WsConnection | HttpError {
   if url.starts_with("wss://") {
     return HttpError.new("wss is not supported yet: std.ws speaks plain ws:// only")
   }
@@ -213,7 +219,7 @@ pub fn connect(url: String, timeout_ms: Int = 10000): WsConnection | HttpError {
     }
   }
   t = split_url(url[5..]) ?? return HttpError.new("invalid URL: ${url}")
-  id = wsc.avant_ws_client_connect(t.host, t.port, t.path, wsc.avant_ws_client_key(), timeout_ms)
+  id = wsc.avant_ws_client_connect(t.host, t.port, t.path, wsc.avant_ws_client_key(), timeout_ms, max_message)
   code = wsc.avant_ws_client_take_status()
   if code == 1 {
     return HttpError.new("could not connect to ${t.authority}")

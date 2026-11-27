@@ -11,6 +11,7 @@
 #include "picohttpparser.h"
 
 #include <arpa/inet.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -59,6 +60,17 @@ static void set_status(int32_t code) {
 
 #define HTTP_MAX_HEADERS 64
 #define HTTP_MAX_HEADER_BLOCK 16384
+
+/* uSockets calls a loop's wakeup and a timer's callback through a pointer
+ * of its own internal type, void (*)(struct us_internal_callback_t *),
+ * with the loop (a wakeup) or the timer as the argument: a function
+ * defined to take a struct us_loop_t * or a struct us_timer_t * and
+ * called so is undefined behaviour by C's rules (-fsanitize=function
+ * reports it, a control-flow-integrity build stops on it). Each such
+ * callback here takes the internal type and converts inside; these give
+ * it to the library under the type its setter names. */
+#define US_LOOP_CB(f) ((void (*)(struct us_loop_t *))(void (*)(struct us_internal_callback_t *))(f))
+#define US_TIMER_CB(f) ((void (*)(struct us_timer_t *))(void (*)(struct us_internal_callback_t *))(f))
 
 /* RC1: P (a C buffer, or an address inside a heap Bytes such as the
  * packed headers, which its slot relocates with its offset) is a handle
@@ -470,6 +482,46 @@ char *avant_http_param_at(const char *data, const char *name, avant_int index) {
   }
   set_status(1);
   return avant_str_empty();
+}
+
+/* The index of the first header at or after `from` named `name` (without
+ * case), -1 when there is none: Headers.get_all walks the set once with
+ * it. */
+avant_int avant_http_header_next(const char *data, const char *name, avant_int from) {
+  size_t name_len = avant_str_n(name);
+  uint32_t count = packed_count(data, avant_str_n(data));
+  const uint32_t *words = (const uint32_t *)(const void *)data;
+  const char *raw;
+  uint32_t i;
+  if (!data || from < 0 || (uint64_t)from >= count) {
+    return -1;
+  }
+  raw = packed_raw(data, count);
+  for (i = (uint32_t)from; i < count; i++) {
+    if (ascii_ieq(raw + words[1 + i * 4], words[1 + i * 4 + 1], name, name_len)) {
+      return (avant_int)i;
+    }
+  }
+  return -1;
+}
+
+/* As avant_http_header_next, the name compared exactly (Params.get_all). */
+avant_int avant_http_param_next(const char *data, const char *name, avant_int from) {
+  size_t name_len = avant_str_n(name);
+  uint32_t count = packed_count(data, avant_str_n(data));
+  const uint32_t *words = (const uint32_t *)(const void *)data;
+  const char *raw;
+  uint32_t i;
+  if (!data || from < 0 || (uint64_t)from >= count) {
+    return -1;
+  }
+  raw = packed_raw(data, count);
+  for (i = (uint32_t)from; i < count; i++) {
+    if (words[1 + i * 4 + 1] == name_len && memcmp(raw + words[1 + i * 4], name, name_len) == 0) {
+      return (avant_int)i;
+    }
+  }
+  return -1;
 }
 
 char *avant_http_header_name_at(const char *data, avant_int index) {
@@ -1690,39 +1742,14 @@ avant_int avant_http_reply_send(avant_int id, avant_int status, const char *ctyp
 
 static void reply_deliver(Conn *conn, struct us_socket_t *s);
 
-static int ascii_ieq_contains(const char *p, size_t n, const char *needle) {
-  size_t needle_len = strlen(needle);
-  size_t i;
-  if (needle_len == 0 || n < needle_len) {
-    return 0;
-  }
-  for (i = 0; i + needle_len <= n; i++) {
-    if (ascii_ieq(p + i, needle_len, needle, needle_len)) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static int find_header(struct phr_header *headers, size_t count,
-                       const char *name, const char **value,
-                       size_t *value_len) {
-  size_t name_len = strlen(name);
-  size_t i;
-  for (i = 0; i < count; i++) {
-    if (headers[i].name &&
-        ascii_ieq(headers[i].name, headers[i].name_len, name, name_len)) {
-      *value = headers[i].value;
-      *value_len = headers[i].value_len;
-      return 1;
-    }
-  }
-  return 0;
-}
-
+/* A Content-Length value: 1 with the length in *out, 0 when it is not a
+ * number (empty, or a byte other than a digit), 2 when it is a number
+ * past 2^31-1 (valid, larger than any body either side takes; *out not
+ * set). */
 static int parse_content_length(const char *p, size_t n, long *out) {
   long v = 0;
   size_t i;
+  int over = 0;
   if (n == 0) {
     return 0;
   }
@@ -1730,13 +1757,123 @@ static int parse_content_length(const char *p, size_t n, long *out) {
     if (p[i] < '0' || p[i] > '9') {
       return 0;
     }
-    v = v * 10 + (p[i] - '0');
-    if (v > 2147483647L) {
-      return 0;
+    if (!over) {
+      v = v * 10 + (p[i] - '0');
+      over = v > 2147483647L;
     }
+  }
+  if (over) {
+    return 2;
   }
   *out = v;
   return 1;
+}
+
+/* Whether a value byte is optional whitespace inside a field read from a
+ * response: a space or a tab, or the line end of a folded line that
+ * headers_unfold joined into the value (RFC 9112 5.2 reads it as spaces). */
+static int resp_ows(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* A response's folded lines joined to the field each continues (obs-fold:
+ * a line that begins with a space or a tab; picohttpparser gives it as a
+ * line with no name, its value with its leading whitespace). RFC 9112 5.2
+ * has a user agent replace each fold with spaces before it reads the
+ * value: the field's value now runs from its own first byte to the
+ * continuation's last, the line end between them read as spaces
+ * (resp_ows; packed_fold_spaces in the program's copy). The client
+ * packed a continuation as a header of its own, named "", with its name's
+ * offset taken from a NULL pointer. A continuation of only whitespace adds
+ * nothing. Returns whether any line was joined. */
+static int headers_unfold(struct phr_header *h, size_t *count) {
+  size_t i;
+  size_t out = 0;
+  int folded = 0;
+  for (i = 0; i < *count; i++) {
+    const char *v;
+    size_t vl;
+    struct phr_header *f;
+    if (h[i].name) {
+      h[out++] = h[i];
+      continue;
+    }
+    folded = 1;
+    if (out == 0) {
+      /* The parser never gives the first line without a name. */
+      continue;
+    }
+    v = h[i].value;
+    vl = h[i].value_len;
+    while (vl > 0 && (*v == ' ' || *v == '\t')) {
+      v++;
+      vl--;
+    }
+    if (vl == 0) {
+      continue;
+    }
+    f = &h[out - 1];
+    if (f->value_len == 0) {
+      f->value = v;
+      f->value_len = vl;
+    } else {
+      f->value_len = (size_t)(v + vl - f->value);
+    }
+  }
+  *count = out;
+  return folded;
+}
+
+/* Whether a response's Transfer-Encoding ends in chunked: 1 when its last
+ * coding is chunked, 0 when it has the field and the last coding is
+ * another (or there is none: an empty value), -1 when it has no such
+ * field. The codings are one list over every Transfer-Encoding line in
+ * order, their folded continuations included (RFC 9110 5.3, RFC 9112
+ * 5.2), each a token compared without case, its parameters after ';' not
+ * part of its name. RFC 9112 6.3: a response whose last coding is not
+ * chunked is read until the connection closes. The client looked for
+ * "chunked" anywhere in the first line, so "xchunked" and "chunked, gzip"
+ * read as a chunked body where a peer that reads the list by its tokens
+ * ends the body elsewhere. */
+static int resp_te_chunked(struct phr_header *headers, size_t count) {
+  size_t i;
+  int seen = 0;
+  int in_te = 0;
+  int last_chunked = 0;
+  for (i = 0; i < count; i++) {
+    const char *v = headers[i].value;
+    size_t vl = headers[i].value_len;
+    size_t k = 0;
+    if (headers[i].name) {
+      in_te = ascii_ieq(headers[i].name, headers[i].name_len, "Transfer-Encoding", 17);
+    }
+    if (!in_te) {
+      continue;
+    }
+    seen = 1;
+    while (k < vl) {
+      size_t start, end;
+      while (k < vl && (resp_ows(v[k]) || v[k] == ',')) {
+        k++;
+      }
+      if (k == vl) {
+        break;
+      }
+      start = k;
+      while (k < vl && v[k] != ',' && v[k] != ';') {
+        k++;
+      }
+      end = k;
+      while (end > start && resp_ows(v[end - 1])) {
+        end--;
+      }
+      last_chunked = ascii_ieq(v + start, end - start, "chunked", 7);
+      while (k < vl && v[k] != ',') {
+        k++;
+      }
+    }
+  }
+  return seen ? last_chunked : -1;
 }
 
 /* A received response's Content-Length: 0
@@ -1758,7 +1895,7 @@ static int resp_content_length(struct phr_header *headers, size_t count,
       continue;
     }
     if (seen || (i + 1 < count && !headers[i + 1].name) ||
-        !parse_content_length(headers[i].value, headers[i].value_len, &one)) {
+        parse_content_length(headers[i].value, headers[i].value_len, &one) != 1) {
       return -1;
     }
     *out = one;
@@ -2636,19 +2773,27 @@ ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
   return 1;
 }
 
-/* The next frame a client sent, at the start of buf (len bytes):
+/* The next frame the peer sent, at the start of buf (len bytes):
  * WS_FRAME_WHOLE when it has all arrived and may be read, *f filled;
  * WS_FRAME_PARTIAL when its end has not arrived; otherwise the close
  * code that fails the connection: 1002 for a protocol error (a reserved
  * bit, an unknown opcode, a control frame fragmented or over 125 bytes,
- * a continuation with no message begun or a new message inside one, an
- * unmasked frame), 1009 for a message over max_message. frag_opcode and
- * frag_len are the fragmented message in progress (-1 and 0 when none).
- * The checks run in this order, each as soon as its bytes are there, so
- * a frame is refused before its payload arrives. */
+ * a continuation with no message begun or a new message inside one, a
+ * frame masked otherwise than its sender must: a client masks every
+ * frame and a server none, RFC 6455 5.1), 1009 for a message over
+ * max_message. from_client is 1 for the server's reading of a client's
+ * frames, 0 for the client's reading of a server's (each call passes a
+ * constant). frag_opcode and frag_len are the fragmented message in
+ * progress (-1 and 0 when none). The checks run in this order, each as
+ * soon as its bytes are there, so a frame is refused before its payload
+ * arrives (a client's buffer, like the server's, never holds more than
+ * one message's limit and a read). The client checked none of these
+ * (RFC 6455 5.2 and 5.5 hold at both ends): a server's continuations grew
+ * its buffer without bound and an unknown opcode was skipped. */
 static inline __attribute__((always_inline)) int
 ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
-              size_t frag_len, size_t max_message, WsFrame *f) {
+              size_t frag_len, size_t max_message, int from_client,
+              WsFrame *f) {
   int masked, got;
   if (len < 2) { return WS_FRAME_PARTIAL; }
   f->fin = (buf[0] & 0x80) != 0;
@@ -2678,7 +2823,7 @@ ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
       }
     }
   }
-  if (!masked) { return 1002; }
+  if (masked != from_client) { return 1002; }
   if (len < f->header_len) { return WS_FRAME_PARTIAL; }
   if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
   return WS_FRAME_WHOLE;
@@ -2723,7 +2868,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
     unsigned char *payload;
     WsFrame f;
     st = ws_frame_next(buf, len, ws->frag_opcode, ws->frag_len,
-                       (size_t)srv->max_message, &f);
+                       (size_t)srv->max_message, 1, &f);
     if (st != WS_FRAME_WHOLE) {
       if (st != WS_FRAME_PARTIAL) { ws_fail(ws, st); }
       return;
@@ -3004,6 +3149,59 @@ typedef struct HttpHead {
   HeadScan hs;
 } HttpHead;
 
+/* Whether a request target that does not begin with '/' (the origin
+ * form) is one its method may have: the asterisk form ("*"), the
+ * absolute form (a scheme, then "://"), or for CONNECT any (its authority
+ * form, RFC 9112 3.2.3). The authority form was taken as any method's
+ * target ("GET h:80", routed and answered 404), where a proxy or a second
+ * parser refuses it. */
+static __attribute__((noinline, cold)) int
+http_target_other_valid(const AvantHttpReq *req) {
+  const char *t = req->target;
+  size_t n = req->target_len;
+  size_t i;
+  if (req->method_len == 7 && memcmp(req->method, "CONNECT", 7) == 0) {
+    return 1;
+  }
+  if (n == 1 && t[0] == '*') {
+    return 1;
+  }
+  if (n == 0 || !((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= 'A' && t[0] <= 'Z'))) {
+    return 0;
+  }
+  for (i = 1; i < n; i++) {
+    char c = t[i];
+    if (c == ':') {
+      return i + 2 < n && t[i + 1] == '/' && t[i + 2] == '/';
+    }
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '+' || c == '-' || c == '.')) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/* The checks only a request with a Content-Length or with a target other
+ * than the origin form needs, out of line: the common request (no body,
+ * a target that begins with '/') pays one branch for both. A target the
+ * method may not have is 400 (http_target_other_valid). A CONNECT request
+ * has no content (RFC 9110 9.3.6): a proxy in front reads the bytes after
+ * its head as a tunnel's or as the next request, never as a body, while
+ * the Content-Length was read here, so the next request began elsewhere
+ * for each (request smuggling): 400. (The parser refuses a target of no
+ * bytes, so its first byte is always there.) */
+static __attribute__((noinline, cold)) int
+http_head_rare(const AvantHttpReq *req, const HttpHead *h) {
+  if (req->target[0] != '/' && !http_target_other_valid(req)) {
+    return 400;
+  }
+  if (h->has_cl && req->method_len == 7 && memcmp(req->method, "CONNECT", 7) == 0) {
+    return 400;
+  }
+  return 0;
+}
+
 /* http_head_parse's answer for a head not whole yet (and not past the
  * head limit): wait for more bytes. */
 #define HTTP_HEAD_PARTIAL (-2)
@@ -3090,11 +3288,14 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
       case 14:
         if (ascii_ieq(nm, nl, "Content-Length", 14)) {
           long one = 0;
-          if (!parse_content_length(req->headers[hi].value, req->headers[hi].value_len, &one) ||
-              h->has_cl) {
+          int got = parse_content_length(req->headers[hi].value, req->headers[hi].value_len, &one);
+          if (!got || h->has_cl) {
             return 400;
           }
-          h->content_length = one;
+          /* A length past 2^31-1 is a valid number larger than any body
+           * the server takes: 413 (RFC 9110 15.5.14) once the head's other
+           * checks have passed; it was refused as invalid (400). */
+          h->content_length = got == 1 ? one : LONG_MAX;
           h->has_cl = 1;
         }
         break;
@@ -3120,13 +3321,8 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   if (hosts == 0 && h->minor_version >= 1) {
     return 400;
   }
-  if (__builtin_expect(h->has_cl, 0) && req->method_len == 7 &&
-      memcmp(req->method, "CONNECT", 7) == 0) {
-    /* A CONNECT request has no content (RFC 9110 9.3.6): a proxy in front
-     * reads the bytes after its head as a tunnel's or as the next
-     * request, never as a body, while the Content-Length was read here,
-     * so the next request began elsewhere for each (request smuggling). */
-    return 400;
+  if (__builtin_expect(h->has_cl | (req->target[0] != '/'), 0)) {
+    return http_head_rare(req, h);
   }
   return 0;
 }
@@ -3182,12 +3378,15 @@ static int http_head_connection_has(const AvantHttpReq *req, const HttpHead *h,
 
 /* Whether the connection stays open after the answer: HTTP/1.1's default
  * or 1.0's, then the Connection list's close or keep-alive (close wins).
+ * A later minor version (HTTP/1.2 to 1.9) is read as 1.1, the highest
+ * this server knows (RFC 9110 2.5): it was read as 1.0, closed after the
+ * answer.
  * The list is read by its tokens, from every Connection line: a value
  * was searched for the words, so "Connection: closed" closed, and a
  * second line was not read, so a close in it was missed. */
 static inline __attribute__((always_inline)) int
 http_head_keep_alive(const AvantHttpReq *req, const HttpHead *h) {
-  int keep_alive = h->minor_version == 1;
+  int keep_alive = h->minor_version >= 1;
   if (h->hs.connection >= 0) {
     if (http_head_connection_has(req, h, "close", 5)) {
       keep_alive = 0;
@@ -3211,7 +3410,7 @@ http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
     return 0;
   }
   if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
-  if (h->minor_version != 1) { ok = 0; }
+  if (h->minor_version < 1) { ok = 0; }
   if (!http_head_connection_has(req, h, "upgrade", 7)) {
     ok = 0;
   }
@@ -3765,7 +3964,8 @@ static void conn_request_timeout(Conn *conn, struct us_socket_t *s) {
  * since the start would not do: the kernel takes megabytes of an answer
  * at once, and that burst would cover a client that then reads nothing
  * for hours. */
-static void loop_sweep(struct us_timer_t *t) {
+static void loop_sweep(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   HttpLoop *hl = *(HttpLoop **)us_timer_ext(t);
   AvantHttpServer *srv = hl->srv;
   int64_t now = http_now_ms();
@@ -4141,7 +4341,8 @@ static struct us_socket_t *srv_on_writable(struct us_socket_t *s) {
 
 static void timers_stop(AvantHttpServer *srv);
 
-static void srv_on_wakeup(struct us_loop_t *loop) {
+static void srv_on_wakeup(struct us_internal_callback_t *cb) {
+  struct us_loop_t *loop = (struct us_loop_t *)cb;
   HttpLoop *hl = *(HttpLoop **)us_loop_ext(loop);
   if (!hl) {
     return;
@@ -4223,7 +4424,8 @@ static void srv_on_wakeup(struct us_loop_t *loop) {
 /* A program's timer fired (Server.every): its handler runs as a
  * handler does, in a recovery point (a trap is printed and the server
  * goes on), unless the server is closing. */
-static void timer_fire(struct us_timer_t *t) {
+static void timer_fire(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   HttpTimer *ht = *(HttpTimer **)us_timer_ext(t);
   AvantHttpServer *srv = ht->srv;
   if (srv->closing || !srv->timer_dispatch || !srv->state) {
@@ -4238,7 +4440,7 @@ static void timers_stop(AvantHttpServer *srv) {
   int i;
   for (i = 0; i < srv->ntimers; i++) {
     if (srv->timers[i].t) {
-      us_timer_set(srv->timers[i].t, timer_fire, 0, 0);
+      us_timer_set(srv->timers[i].t, US_TIMER_CB(timer_fire), 0, 0);
     }
   }
 }
@@ -4362,6 +4564,14 @@ static void loop_teardown(HttpLoop *hl) {
     us_listen_socket_close(0, hl->listen);
     hl->listen = NULL;
   }
+  if (hl->loop) {
+    /* A closed listening socket waits on the loop's close list for the
+     * end of the loop's turn (uSockets frees it there: it may be inside
+     * its accept loop); the loop has ended or never ran, so no turn
+     * comes, and each loop of a stopped server kept its socket. Freed
+     * here, before the context and the loop it names. */
+    us_internal_free_closed_sockets(hl->loop);
+  }
   if (hl->ctx) {
     us_socket_context_free(0, hl->ctx);
     hl->ctx = NULL;
@@ -4418,7 +4628,7 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
                        int32_t port) {
   struct us_socket_context_options_t options;
   hl->srv = srv;
-  hl->loop = us_create_loop(0, srv_on_wakeup, srv_pre, srv_post,
+  hl->loop = us_create_loop(0, US_LOOP_CB(srv_on_wakeup), srv_pre, srv_post,
                             (unsigned int)sizeof(HttpLoop *));
   if (!hl->loop) {
     return 1;
@@ -4704,7 +4914,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     ht->t = us_create_timer(srv->loops[0].loop, 1, (unsigned int)sizeof(HttpTimer *));
     if (ht->t) {
       *(HttpTimer **)us_timer_ext(ht->t) = ht;
-      us_timer_set(ht->t, timer_fire, (int)ht->ms, (int)ht->ms);
+      us_timer_set(ht->t, US_TIMER_CB(timer_fire), (int)ht->ms, (int)ht->ms);
     }
   }
   if (srv->mem_ceiling < 0) {
@@ -4732,7 +4942,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   {
     int iv = sweep_interval(srv);
     for (i = 0; i < srv->nloops; i++) {
-      us_timer_set(srv->loops[i].sweep, loop_sweep, iv, iv);
+      us_timer_set(srv->loops[i].sweep, US_TIMER_CB(loop_sweep), iv, iv);
     }
   }
   for (i = 1; i < srv->nloops; i++) {
@@ -4996,6 +5206,7 @@ typedef struct WsClient {
   size_t frag_len;
   size_t frag_cap;
   int frag_opcode;
+  size_t max_message; /* the largest message taken (1009 past it) */
   char expected_accept[29];
   int handshake_done;
   int handshake_ok;
@@ -5141,85 +5352,141 @@ static WsClient *ws_client_of_socket(struct us_socket_t *s) {
   return *(WsClient **)us_loop_ext(loop);
 }
 
-/* ws_client_frame_next's refusals: a masked frame (a server never masks:
- * the connection fails and is closed), a length past 2^62 (it fails). */
-#define WS_CLIENT_FRAME_MASKED (-1)
-#define WS_CLIENT_FRAME_TOO_LONG (-2)
+static int parse_response_head(const char *raw, size_t n, int *status,
+                               struct phr_header *headers,
+                               size_t *num_headers, int *pret);
 
-/* The next frame the server sent, at the start of buf (len bytes), after
- * the handshake: WS_FRAME_WHOLE when it has all arrived, *f filled;
- * WS_FRAME_PARTIAL when its end has not; otherwise one of the refusals
- * above. The client reads the opcode and the FIN bit as they come: what
- * it does with each opcode is ws_client_process's. */
-static inline __attribute__((always_inline)) int
-ws_client_frame_next(const unsigned char *buf, size_t len, WsFrame *f) {
-  int got;
-  f->fin = 0;
-  f->opcode = 0;
-  f->payload_len = 0;
-  f->header_len = 0;
-  if (len < 2) { return WS_FRAME_PARTIAL; }
-  f->fin = (buf[0] & 0x80) != 0;
-  f->opcode = buf[0] & 0x0f;
-  if (buf[1] & 0x80) { return WS_CLIENT_FRAME_MASKED; }
-  got = ws_frame_length(buf, len, &f->payload_len, &f->header_len);
-  if (got <= 0) { return got == 0 ? WS_FRAME_PARTIAL : WS_CLIENT_FRAME_TOO_LONG; }
-  if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
-  return WS_FRAME_WHOLE;
+/* The client's reading of the server's answer to its handshake, at the
+ * start of buf (len bytes): 0 while the head has not all arrived (and is
+ * not past the head limit), 1 when it is a valid acceptance, -1 when it
+ * is not; *head_len is where the frames begin. RFC 6455 4.1 has the
+ * client check the status line's code (101), the Upgrade field
+ * (websocket), the Connection field (upgrade), the Sec-WebSocket-Accept
+ * field (the value of the client's own key), and fail on an extension or
+ * a subprotocol it did not ask for (it asks for none). The client
+ * searched the whole head for " 101 " and for the accept value, so a
+ * head with either inside any line passed. */
+static int ws_client_handshake(const char *buf, size_t len,
+                               const char *expected_accept, size_t *head_len) {
+  int status = 0;
+  struct phr_header headers[HTTP_MAX_HEADERS];
+  size_t num_headers = 0;
+  int pret = 0;
+  size_t i;
+  int upgrade = 0, connection = 0, accepts = 0, accept_ok = 0;
+  size_t want = strlen(expected_accept);
+  if (!parse_response_head(buf, len, &status, headers, &num_headers, &pret)) {
+    if (pret == -2 && len <= HTTP_MAX_HEADER_BLOCK) {
+      return 0;
+    }
+    return -1;
+  }
+  *head_len = (size_t)pret;
+  if (status != 101 || (size_t)pret > HTTP_MAX_HEADER_BLOCK) {
+    return -1;
+  }
+  (void)headers_unfold(headers, &num_headers);
+  for (i = 0; i < num_headers; i++) {
+    const char *nm = headers[i].name;
+    size_t nl = headers[i].name_len;
+    const char *v = headers[i].value;
+    size_t vl = headers[i].value_len;
+    if (ascii_ieq(nm, nl, "Upgrade", 7)) {
+      upgrade |= token_list_has(v, vl, "websocket", 9);
+    } else if (ascii_ieq(nm, nl, "Connection", 10)) {
+      connection |= token_list_has(v, vl, "upgrade", 7);
+    } else if (ascii_ieq(nm, nl, "Sec-WebSocket-Accept", 20)) {
+      accepts++;
+      accept_ok = vl == want && memcmp(v, expected_accept, want) == 0;
+    } else if (ascii_ieq(nm, nl, "Sec-WebSocket-Extensions", 24) ||
+               ascii_ieq(nm, nl, "Sec-WebSocket-Protocol", 22)) {
+      size_t k;
+      for (k = 0; k < vl; k++) {
+        if (!resp_ows(v[k]) && v[k] != ',') {
+          return -1;
+        }
+      }
+    }
+  }
+  return upgrade && connection && accepts == 1 && accept_ok ? 1 : -1;
 }
 
+/* The client fails the connection (RFC 6455 7.1.7): a close frame with
+ * code goes out if none has, and the socket is closed after it; recv then
+ * reads the end (1006: no close frame came). Loop thread. */
+static void ws_client_fail(WsClient *c, int code) {
+  unsigned char payload[2];
+  int send;
+  payload[0] = (unsigned char)(code >> 8);
+  payload[1] = (unsigned char)code;
+  pthread_mutex_lock(&c->mu);
+  send = !c->close_sent;
+  c->close_sent = 1;
+  c->failed = 1;
+  pthread_mutex_unlock(&c->mu);
+  if (send) {
+    ws_client_send_frame(c, 8, (const char *)payload, 2);
+  }
+  if (c->sock && !us_socket_is_closed(0, c->sock)) {
+    ws_client_flush(c);
+    us_socket_close(0, c->sock, 0, NULL);
+  }
+}
+
+/* The client's reading of its buffer on the loop thread. The fields the
+ * caller's thread reads (the handshake's outcome, failed, closed, the
+ * close frame's code and reason, close_sent) are written under the
+ * client's mutex, as the caller reads them: they were written with no
+ * lock, so a reader holding the mutex could miss the change it waited
+ * for. */
 static void ws_client_process(WsClient *c) {
+  if (c->failed || c->close_clean) {
+    /* Nothing more is read once the connection has failed or the
+     * server's close frame has come (RFC 6455 5.5.1: nothing follows it);
+     * the frames after a close were read as messages, and a second
+     * close as another end. */
+    return;
+  }
   for (;;) {
     unsigned char *buf = (unsigned char *)c->buf;
     size_t len = c->len;
     if (!c->handshake_done) {
-      char *end = NULL;
-      size_t i;
-      for (i = 0; i + 3 < len; i++) {
-        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) { end = (char *)buf + i; break; }
-      }
-      if (!end) {
-        if (len > HTTP_MAX_HEADER_BLOCK) { c->failed = 1; }
+      size_t head_len = 0;
+      int hs = ws_client_handshake((const char *)buf, len, c->expected_accept,
+                                   &head_len);
+      if (hs == 0) {
         return;
       }
-      {
-        size_t head_len = (size_t)(end - (char *)buf) + 4;
-        char head[HTTP_MAX_HEADER_BLOCK + 1];
-        size_t hlen = head_len < sizeof(head) - 1 ? head_len : sizeof(head) - 1;
-        memcpy(head, buf, hlen);
-        head[hlen] = 0;
-        if (!strstr(head, " 101 ") && !strstr(head, " 101\r")) {
-          c->failed = 1;
-        } else if (!strstr(head, c->expected_accept)) {
-          c->failed = 1;
-        }
+      if (hs > 0) {
         if (c->len > head_len) {
           memmove(c->buf, c->buf + head_len, c->len - head_len);
         }
         c->len -= head_len;
-        c->handshake_done = 1;
-        c->handshake_ok = c->failed == 0;
-        pthread_mutex_lock(&c->mu);
-        pthread_cond_broadcast(&c->cond);
-        pthread_mutex_unlock(&c->mu);
-        if (c->failed) { return; }
-        continue;
       }
+      pthread_mutex_lock(&c->mu);
+      c->handshake_done = 1;
+      c->handshake_ok = hs > 0;
+      if (hs < 0) {
+        c->failed = 1;
+      }
+      pthread_cond_broadcast(&c->cond);
+      pthread_mutex_unlock(&c->mu);
+      if (hs < 0) { return; }
+      if (c->len == 0) { return; }
+      continue;
     }
     {
       WsFrame f;
-      int st = ws_client_frame_next(buf, len, &f);
+      int st = ws_frame_next(buf, len, c->frag_opcode, c->frag_len,
+                             c->max_message, 0, &f);
       int fin = f.fin;
       int opcode = f.opcode;
       size_t payload_len = f.payload_len;
       size_t frame_len;
       unsigned char *payload;
       if (st != WS_FRAME_WHOLE) {
-        if (st == WS_CLIENT_FRAME_MASKED) {
-          c->failed = 1;
-          c->closed = 1;
-        } else if (st == WS_CLIENT_FRAME_TOO_LONG) {
-          c->failed = 1;
+        if (st != WS_FRAME_PARTIAL) {
+          ws_client_fail(c, st);
         }
         return;
       }
@@ -5227,49 +5494,77 @@ static void ws_client_process(WsClient *c) {
       payload = buf + f.header_len;
       if (opcode == 9) {
         ws_client_send_frame(c, 10, (const char *)payload, payload_len);
+      } else if (opcode == 10) {
+        /* A pong: nothing to do. */
       } else if (opcode == 8) {
-        if (payload_len >= 2) {
-          size_t rl = payload_len - 2 > 123 ? 123 : payload_len - 2;
-          c->close_code = ((int)payload[0] << 8) | payload[1];
-          memcpy(c->close_reason, payload + 2, rl);
-          c->close_reason_len = rl;
-        } else {
-          /* No status in the frame: 1005 (RFC 6455 7.1.5). */
-          c->close_code = 1005;
+        int code;
+        const char *reason;
+        size_t reason_len;
+        int send;
+        st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
+        if (st) {
+          ws_client_fail(c, st);
+          return;
         }
+        pthread_mutex_lock(&c->mu);
+        c->close_code = code;
+        memcpy(c->close_reason, reason, reason_len);
+        c->close_reason_len = reason_len;
         c->close_clean = 1;
-        c->closed = 1;
-        if (!c->close_sent) {
-          c->close_sent = 1;
+        send = !c->close_sent;
+        c->close_sent = 1;
+        pthread_mutex_unlock(&c->mu);
+        /* The close is answered with one (RFC 6455 5.5.1), queued before
+         * the client counts as closed: once closed it queues nothing, and
+         * the answer was set closed first, so it never went out. */
+        if (send) {
           ws_client_send_frame(c, 8, (const char *)payload, payload_len);
         }
+        pthread_mutex_lock(&c->mu);
+        c->closed = 1;
+        pthread_mutex_unlock(&c->mu);
         ws_client_inbox_push(c, 0, 1, NULL, 0);
-      } else if (opcode == 1 || opcode == 2 || opcode == 0) {
-        if (opcode == 0 || !fin) {
-          if (c->frag_len + payload_len > c->frag_cap) {
-            size_t want = c->frag_cap ? c->frag_cap * 2 : 1024;
-            char *next;
-            while (want < c->frag_len + payload_len) { want *= 2; }
-            next = (char *)realloc(c->frag, want);
-            if (!next) { c->failed = 1; return; }
-            c->frag = next;
-            c->frag_cap = want;
-          }
-          if (opcode != 0) { c->frag_opcode = opcode; }
-          if (payload_len > 0) {
-            memcpy(c->frag + c->frag_len, payload, payload_len);
-          }
-          c->frag_len += payload_len;
-          if (fin) {
-            ws_client_inbox_push(c, c->frag_opcode == 1, 0, c->frag,
-                                 c->frag_len);
-            c->frag_len = 0;
-            c->frag_opcode = -1;
-          }
-        } else {
-          ws_client_inbox_push(c, opcode == 1, 0, (const char *)payload,
-                               payload_len);
+        if (c->len > frame_len) {
+          memmove(c->buf, c->buf + frame_len, c->len - frame_len);
         }
+        c->len -= frame_len;
+        return;
+      } else if (opcode == 0 || !fin) {
+        /* A fragment: ws_frame_next has checked that it begins a message
+         * or continues the one begun, and that the message stays within
+         * the limit. */
+        if (c->frag_len + payload_len > c->frag_cap) {
+          size_t want = c->frag_cap ? c->frag_cap * 2 : 1024;
+          char *next;
+          while (want < c->frag_len + payload_len) { want *= 2; }
+          next = (char *)realloc(c->frag, want);
+          if (!next) { ws_client_fail(c, 1011); return; }
+          c->frag = next;
+          c->frag_cap = want;
+        }
+        if (opcode != 0) { c->frag_opcode = opcode; }
+        if (payload_len > 0) {
+          memcpy(c->frag + c->frag_len, payload, payload_len);
+        }
+        c->frag_len += payload_len;
+        if (fin) {
+          if (c->frag_opcode == 1 &&
+              !ws_utf8_valid((const unsigned char *)c->frag, c->frag_len)) {
+            ws_client_fail(c, 1007);
+            return;
+          }
+          ws_client_inbox_push(c, c->frag_opcode == 1, 0, c->frag,
+                               c->frag_len);
+          c->frag_len = 0;
+          c->frag_opcode = -1;
+        }
+      } else {
+        if (opcode == 1 && !ws_utf8_valid(payload, payload_len)) {
+          ws_client_fail(c, 1007);
+          return;
+        }
+        ws_client_inbox_push(c, opcode == 1, 0, (const char *)payload,
+                             payload_len);
       }
       if (c->len > frame_len) {
         memmove(c->buf, c->buf + frame_len, c->len - frame_len);
@@ -5300,21 +5595,29 @@ static struct us_socket_t *ws_client_on_open(struct us_socket_t *s,
   return s;
 }
 
-static struct us_socket_t *ws_client_on_data(struct us_socket_t *s, char *data,
-                                             int length) {
-  WsClient *c = ws_client_of_socket(s);
-  if (c->len + (size_t)length > c->cap) {
+/* Bytes the server sent, appended to the client's buffer and read
+ * (ws_client_on_data; the parser's tests call it on a client with no
+ * socket). */
+static void ws_client_take(WsClient *c, const char *data, size_t length) {
+  if (c->len + length > c->cap) {
     size_t want = c->cap ? c->cap : 8192;
     char *next;
-    while (want < c->len + (size_t)length) { want *= 2; }
+    while (want < c->len + length) { want *= 2; }
     next = (char *)realloc(c->buf, want);
-    if (!next) { c->failed = 1; return s; }
+    if (!next) { ws_client_fail(c, 1011); return; }
     c->buf = next;
     c->cap = want;
   }
-  memcpy(c->buf + c->len, data, (size_t)length);
-  c->len += (size_t)length;
+  if (length > 0) {
+    memcpy(c->buf + c->len, data, length);
+  }
+  c->len += length;
   ws_client_process(c);
+}
+
+static struct us_socket_t *ws_client_on_data(struct us_socket_t *s, char *data,
+                                             int length) {
+  ws_client_take(ws_client_of_socket(s), data, (size_t)length);
   return s;
 }
 
@@ -5323,7 +5626,9 @@ static struct us_socket_t *ws_client_on_close(struct us_socket_t *s, int code,
   WsClient *c = ws_client_of_socket(s);
   (void)code;
   (void)reason;
+  pthread_mutex_lock(&c->mu);
   c->closed = 1;
+  pthread_mutex_unlock(&c->mu);
   ws_client_inbox_push(c, 0, 1, NULL, 0);
   return s;
 }
@@ -5352,18 +5657,23 @@ static struct us_socket_t *ws_client_on_connect_error(struct us_socket_t *s,
                                                       int code) {
   WsClient *c = ws_client_of_socket(s);
   (void)code;
+  pthread_mutex_lock(&c->mu);
   c->failed = 1;
   c->closed = 1;
-  pthread_mutex_lock(&c->mu);
   pthread_cond_broadcast(&c->cond);
   pthread_mutex_unlock(&c->mu);
   return us_socket_close(0, s, 0, NULL);
 }
 
-static void ws_client_wakeup(struct us_loop_t *loop) {
+static void ws_client_wakeup(struct us_internal_callback_t *cb) {
+  struct us_loop_t *loop = (struct us_loop_t *)cb;
   WsClient *c = *(WsClient **)us_loop_ext(loop);
+  int want_close;
   if (!c) { return; }
-  if (c->want_close) {
+  pthread_mutex_lock(&c->mu);
+  want_close = c->want_close;
+  pthread_mutex_unlock(&c->mu);
+  if (want_close) {
     if (c->sock && !us_socket_is_closed(0, c->sock)) {
       ws_client_flush(c);
       us_socket_close(0, c->sock, 0, NULL);
@@ -5407,12 +5717,27 @@ static void ws_client_free(WsClient *c) {
 
 static avant_int ws_client_register(WsClient *c);
 
+/* Marks the client closed (a recv waiting on another thread returns) and
+ * has its loop close the socket and end (ws_client_wakeup). Caller's
+ * thread. */
+static void ws_client_stop(WsClient *c) {
+  pthread_mutex_lock(&c->mu);
+  c->closed = 1;
+  c->want_close = 1;
+  pthread_cond_broadcast(&c->cond);
+  pthread_mutex_unlock(&c->mu);
+  us_wakeup_loop(c->loop);
+}
+
 /* The connection's id, never 0; 0 with a status through
  * avant_http_take_status: 1 connect failure, 2 timeout, 3 invalid
- * handshake, 4 out of memory. */
+ * handshake, 4 out of memory. max_message is the largest message the
+ * client takes, as the server's (0 or less: 1 MiB); a server's message
+ * past it fails the connection with 1009. */
 avant_int avant_ws_client_connect(const char *host, avant_int port,
                                   const char *target, const char *key_b64,
-                                  avant_int timeout_ms) {
+                                  avant_int timeout_ms,
+                                  avant_int max_message) {
   WsClient *c;
   avant_int id;
   struct us_socket_context_options_t options;
@@ -5430,6 +5755,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   }
   if (!c) { set_status(4); return 0; }
   c->frag_opcode = -1;
+  c->max_message = max_message > 0 ? (size_t)max_message : 1048576;
   c->close_code = 1006;
   pthread_mutex_init(&c->mu, NULL);
   /* The handshake's and recv's deadlines are kept on CLOCK_MONOTONIC: read
@@ -5445,7 +5771,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     pthread_condattr_destroy(&attr);
   }
   ws_accept_key(key_b64, strlen(key_b64), c->expected_accept);
-  c->loop = us_create_loop(0, ws_client_wakeup, srv_pre, srv_post,
+  c->loop = us_create_loop(0, US_LOOP_CB(ws_client_wakeup), srv_pre, srv_post,
                            (unsigned int)sizeof(WsClient *));
   if (!c->loop) { ws_client_free(c); set_status(1); return 0; }
   *(WsClient **)us_loop_ext(c->loop) = c;
@@ -5509,24 +5835,23 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   {
     int ok = c->handshake_ok;
     int failed = c->failed;
+    int answered = c->handshake_done;
     pthread_mutex_unlock(&c->mu);
     if (!ok) {
-      c->closed = 1;
-      c->want_close = 1;
-      us_wakeup_loop(c->loop);
+      ws_client_stop(c);
       avant_gc_native_begin();
       pthread_join(c->thread, NULL);
       avant_gc_native_end();
       ws_client_free(c);
-      set_status(failed ? 1 : 2);
+      /* A refused handshake is 3 (std.ws: "handshake failed"); it was
+       * reported as a failure to connect. */
+      set_status(!failed ? 2 : answered ? 3 : 1);
       return 0;
     }
   }
   id = ws_client_register(c);
   if (id == 0) {
-    c->closed = 1;
-    c->want_close = 1;
-    us_wakeup_loop(c->loop);
+    ws_client_stop(c);
     avant_gc_native_begin();
     pthread_join(c->thread, NULL);
     avant_gc_native_end();
@@ -5634,7 +5959,9 @@ avant_int avant_ws_client_close_clean(avant_int id) {
   WsClient *c = ws_client_acquire(id);
   avant_int clean;
   if (!c) { return 0; }
+  pthread_mutex_lock(&c->mu);
   clean = c->close_clean;
+  pthread_mutex_unlock(&c->mu);
   ws_client_release(c);
   return clean;
 }
@@ -5644,8 +5971,10 @@ char *avant_ws_client_close_reason(avant_int id) {
   char reason[124];
   size_t n;
   if (!c) { return avant_str_empty(); }
+  pthread_mutex_lock(&c->mu);
   n = c->close_reason_len;
   memcpy(reason, c->close_reason, n);
+  pthread_mutex_unlock(&c->mu);
   /* Not read after this: the allocation below may collect. */
   ws_client_release(c);
   return make_string(reason, n);
@@ -5661,7 +5990,9 @@ avant_int avant_ws_client_close_code(avant_int id) {
   WsClient *c = ws_client_acquire(id);
   avant_int code;
   if (!c) { return 1006; }
+  pthread_mutex_lock(&c->mu);
   code = c->close_code;
+  pthread_mutex_unlock(&c->mu);
   ws_client_release(c);
   return code;
 }
@@ -5781,18 +6112,17 @@ char *avant_ws_client_key(void) {
 avant_int avant_ws_client_close(avant_int id) {
   WsClient *c = ws_client_unregister(id);
   unsigned char payload[2] = {0x03, 0xe8};
+  int send;
   if (!c) { return 0; }
-  if (!c->close_sent) {
-    c->close_sent = 1;
+  pthread_mutex_lock(&c->mu);
+  send = !c->close_sent;
+  c->close_sent = 1;
+  pthread_mutex_unlock(&c->mu);
+  if (send) {
     ws_client_send_frame(c, 8, (const char *)payload, 2);
   }
   /* A recv waiting on another thread sees the close and returns. */
-  pthread_mutex_lock(&c->mu);
-  c->closed = 1;
-  pthread_cond_broadcast(&c->cond);
-  pthread_mutex_unlock(&c->mu);
-  c->want_close = 1;
-  us_wakeup_loop(c->loop);
+  ws_client_stop(c);
   avant_gc_native_begin();
   pthread_join(c->thread, NULL);
   /* Operations that found the client before it left the registry
@@ -5905,8 +6235,7 @@ static int fetch_complete(FetchState *st) {
     struct phr_header headers[HTTP_MAX_HEADERS];
     size_t num_headers = 0;
     int pret = 0;
-    const char *value = NULL;
-    size_t value_len = 0;
+    int te;
     long want = 0;
     for (;;) {
       if (!parse_response_head(st->buf + st->start, st->len - st->start,
@@ -5937,11 +6266,8 @@ static int fetch_complete(FetchState *st) {
     } else if ((st->request_len >= 5 && memcmp(st->request, "HEAD ", 5) == 0) ||
                status == 204 || status == 304) {
       st->framing = FETCH_NO_BODY;
-    } else if (find_header(headers, num_headers, "Transfer-Encoding", &value,
-                           &value_len)) {
-      st->framing = ascii_ieq_contains(value, value_len, "chunked")
-                        ? FETCH_CHUNKED
-                        : FETCH_UNTIL_CLOSE;
+    } else if ((te = resp_te_chunked(headers, num_headers)) >= 0) {
+      st->framing = te ? FETCH_CHUNKED : FETCH_UNTIL_CLOSE;
       memset(&st->chunks, 0, sizeof(st->chunks));
       st->chunks.consume_trailer = 1;
     } else {
@@ -6052,7 +6378,8 @@ static struct us_socket_t *fetch_on_timeout(struct us_socket_t *s) {
  * milliseconds), not the 4-second sweep uSockets counts socket
  * timeouts in, which made a 10 s connect timeout 12 s and a 1 s one
  * 4 s. */
-static void fetch_on_deadline(struct us_timer_t *t) {
+static void fetch_on_deadline(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   FetchState *st = *(FetchState **)us_timer_ext(t);
   if (st->sock) {
     st->failed = 2;
@@ -6065,7 +6392,8 @@ static void fetch_on_deadline(struct us_timer_t *t) {
  * left for idle_ms, the connect included. The deadline above bounds the
  * whole call; this one cuts a transfer that stopped, however long the
  * deadline, and lets a slow one that moves go on. */
-static void fetch_on_idle(struct us_timer_t *t) {
+static void fetch_on_idle(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   FetchState *st = *(FetchState **)us_timer_ext(t);
   if (st->sock && http_now_ms() - st->progress_at >= (int64_t)st->idle_ms) {
     st->failed = 3;
@@ -6086,7 +6414,8 @@ static struct us_socket_t *fetch_on_writable(struct us_socket_t *s) {
   return s;
 }
 
-static void fetch_wakeup(struct us_loop_t *loop) {
+static void fetch_wakeup(struct us_internal_callback_t *cb) {
+  struct us_loop_t *loop = (struct us_loop_t *)cb;
   (void)loop;
 }
 
@@ -6114,7 +6443,7 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   }
   st->write_chunk = http_ws_write_chunk();
   st->idle_ms = idle_ms <= 0 ? 0 : idle_ms > INT32_MAX ? INT32_MAX : (uint32_t)idle_ms;
-  loop = us_create_loop(0, fetch_wakeup, srv_pre, srv_post,
+  loop = us_create_loop(0, US_LOOP_CB(fetch_wakeup), srv_pre, srv_post,
                         (unsigned int)sizeof(FetchState *));
   if (!loop) {
     free(st);
@@ -6160,14 +6489,14 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   }
   st->sock = sock;
   deadline_ms = timeout_ms <= 0 ? 10000 : (timeout_ms > INT32_MAX ? INT32_MAX : (int)timeout_ms);
-  us_timer_set(deadline, fetch_on_deadline, deadline_ms, 0);
+  us_timer_set(deadline, US_TIMER_CB(fetch_on_deadline), deadline_ms, 0);
   if (st->idle_ms) {
     idle = us_create_timer(loop, 1, (unsigned int)sizeof(FetchState *));
     if (idle) {
       int period = (int)(st->idle_ms / 4 < 10 ? 10 : st->idle_ms / 4);
       *(FetchState **)us_timer_ext(idle) = st;
       st->progress_at = http_now_ms();
-      us_timer_set(idle, fetch_on_idle, period, period);
+      us_timer_set(idle, US_TIMER_CB(fetch_on_idle), period, period);
     }
   }
   st->request = request;
@@ -6238,18 +6567,54 @@ avant_int avant_http_resp_status(const char *raw) {
   return status;
 }
 
+/* Each fold inside a packed header set's values made spaces (RFC 9112
+ * 5.2: obs-fold, the whitespace around a line end, replaced by SP): the
+ * folds headers_unfold joined into the value they continue, the only
+ * line ends that lie inside a value. */
+static void packed_fold_spaces(char *out) {
+  uint32_t *words = (uint32_t *)(void *)out;
+  uint32_t count = words[0] & ~PACKED_PEER;
+  char *raw = out + 4 + (size_t)count * 16;
+  uint32_t i, k, j;
+  for (i = 0; i < count; i++) {
+    char *v = raw + words[1 + i * 4 + 2];
+    uint32_t vl = words[1 + i * 4 + 3];
+    for (k = 0; k < vl; k++) {
+      if (v[k] != '\r' && v[k] != '\n') {
+        continue;
+      }
+      for (j = k; j > 0 && v[j - 1] == '\t'; j--) {
+        v[j - 1] = ' ';
+      }
+      while (k < vl && resp_ows(v[k])) {
+        v[k++] = ' ';
+      }
+    }
+  }
+}
+
+/* gc-lint: holds nothing (build_packed_headers roots the response and
+ * takes the offsets before it allocates; packed_fold_spaces writes the
+ * new block only, with no allocation after it). */
 char *avant_http_resp_headers(const char *raw) {
   int status = 0;
   struct phr_header headers[HTTP_MAX_HEADERS];
   size_t num_headers = 0;
   int pret = 0;
+  int folded;
+  char *out;
   set_status(0);
   if (!parse_response_head(raw, avant_str_n(raw), &status, headers,
                            &num_headers, &pret)) {
     set_status(3);
     return make_bytes("", 0);
   }
-  return build_packed_headers(headers, num_headers, raw, (size_t)pret, NULL);
+  folded = headers_unfold(headers, &num_headers);
+  out = build_packed_headers(headers, num_headers, raw, (size_t)pret, NULL);
+  if (folded) {
+    packed_fold_spaces(out);
+  }
+  return out;
 }
 
 /* The body of a whole response, raw[0..n) (the seam the response's
@@ -6264,8 +6629,6 @@ static int resp_body_frame(const char *raw, size_t n, const char **body,
   struct phr_header headers[HTTP_MAX_HEADERS];
   size_t num_headers = 0;
   int pret = 0;
-  const char *value = NULL;
-  size_t value_len = 0;
   *work = NULL;
   *body = "";
   *body_len = 0;
@@ -6281,9 +6644,7 @@ static int resp_body_frame(const char *raw, size_t n, const char **body,
   }
   *body = raw + pret;
   *body_len = n - (size_t)pret;
-  if (find_header(headers, num_headers, "Transfer-Encoding", &value,
-                  &value_len) &&
-      ascii_ieq_contains(value, value_len, "chunked")) {
+  if (resp_te_chunked(headers, num_headers) == 1) {
     /* phr_decode_chunked rewrites the buffer in place; work on a copy. */
     size_t src_len = *body_len;
     struct phr_chunked_decoder decoder;

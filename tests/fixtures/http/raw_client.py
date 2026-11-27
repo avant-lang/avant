@@ -266,15 +266,23 @@ def flood():
     return "held back" if sent < limit // 2 else "the server took %d bytes of requests" % sent
 
 
-def wait_closed(s, limit):
+def wait_closed(s, limit, from_last=False):
     """True when the server closes the connection (end or reset) within
-    `limit` seconds; what arrives before that is thrown away."""
+    `limit` seconds; what arrives before that is thrown away. With
+    from_last the window counts from the last byte read (at most 60 s in
+    all): a connection the server closed with megabytes still queued for
+    a client that reads slowly is closed when they are read, however
+    slowly the client drains them."""
     s.settimeout(0.25)
-    end = time.time() + limit
+    start = time.time()
+    end = start + limit
     while time.time() < end:
         try:
-            if s.recv(65536) == b"":
+            got = s.recv(65536)
+            if got == b"":
                 return True
+            if from_last:
+                end = min(time.time() + limit, start + 60)
         except socket.timeout:
             continue
         except OSError:
@@ -332,7 +340,7 @@ def idle():
     # was accepted: the same sweep or the next one (4 s later) closes them.
     if not wait_closed(once, 6):
         return "once still open"
-    if not wait_closed(stalled, 6):
+    if not wait_closed(stalled, 6, True):
         return "stalled still open"
     busy.close()
     return "idle closed,busy alive"
@@ -466,6 +474,17 @@ def lines():
     got = read_answers(s, 2)
     s.close()
     out.append("closed-is-not-close:%s" % (200 if got == [(200, b"pong"), (200, b"pong")] else "BAD(%r)" % got))
+    # The protocol's defaults: a Content-Length past 2^31-1 is a length
+    # too large (413), not an invalid one; HTTP/1.2 to 1.9 are read as
+    # 1.1, so the connection stays open and the next request is answered;
+    # the authority form is CONNECT's only (RFC 9112 3.2.3).
+    case("length-past-2^31", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4294967301\r\n\r\n" + hidden, 413, True)
+    s = connect()
+    s.sendall(b"GET /ping HTTP/1.2\r\nHost: x\r\n\r\n" + get("/ping"))
+    got = read_answers(s, 2)
+    s.close()
+    out.append("version-12-keeps:%s" % (200 if got == [(200, b"pong"), (200, b"pong")] else "BAD(%r)" % got))
+    case("authority-form", b"GET x:80 HTTP/1.1\r\nHost: x\r\n\r\n" + hidden, 400, True)
     return ",".join(out)
 
 

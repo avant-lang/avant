@@ -47,6 +47,15 @@ ANSWERS = {
     "/cl-list": [b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello"],
     "/cl-folded": [b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n 2\r\n\r\nhello"],
     "/cl-bad": [b"HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\nhello"],
+    # Folded header lines (obs-fold), which the client joins to the field
+    # they continue.
+    "/folded": [b"HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\n\tc\r\nX-Empty:\r\n  d\r\nX-B: e\r\nContent-Length: 5\r\n\r\nhello"],
+    # Transfer-Encoding lists: chunked counts only as the last coding.
+    "/te-xchunked": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-chunked-gzip": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-gzip-chunked": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-two-lines": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-folded": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\r\n chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
 }
 
 

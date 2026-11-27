@@ -60,12 +60,6 @@ fn one(data: Bytes) {
   kit.check(a_some == b_some, "std.http's and std.ws's splitters disagree on whether ${u} is a URL")
   if p = a {
     q = b ?? return
-    // std.http's splitter gives an empty target to a URL whose fragment
-    // follows its authority (http://host#f), where std.ws's gives "/";
-    // until it is fixed, that case is checked as it is.
-    if p.target == "" && q.path == "/" && u.contains("#") {
-      return
-    }
     kit.check(p.host == q.host && p.port == q.port && p.authority == q.authority && p.target == q.path, "std.http's and std.ws's splitters read ${u} differently")
     kit.check(p.host.size > 0, "a URL with no host")
     kit.check(p.port >= 1 && p.port <= 65535, "a port out of range")
