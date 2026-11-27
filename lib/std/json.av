@@ -603,6 +603,19 @@ fn codec_found(n: Ptr(Void)): String {
 }
 
 fn codec_wrong(n: Ptr(Void), want: String): JsonError {
+  // An integer of the document past Int's range is read as a real, whose
+  // text (-9223372036854776000.0 for -9223372036854775809) is not the
+  // document's: said as what it is. The real rounds, so a number at Int's
+  // edge written as a real reads the same and is said so too.
+  if want == "an integer" && jsonc.avant_json_kind(n) == JsonKind.float.to_i() {
+    v = jsonc.avant_json_as_f64(n)
+    if v <= -9223372036854775808.0 {
+      return JsonError.new(": expected an integer, found a number at or below Int's least value")
+    }
+    if v >= 9223372036854775808.0 {
+      return JsonError.new(": expected an integer, found a number at or above Int's greatest value")
+    }
+  }
   JsonError.new(": expected ${want}, found ${codec_found(n)}")
 }
 
