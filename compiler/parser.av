@@ -3649,6 +3649,11 @@ pub class Parser {
     }
     expect(tk_l_paren)
     self.skip_newlines()
+    // Inside the parentheses the arguments read as any call's do, also in
+    // a statement's head (`if Array(Int).new(3, (i) { i }).size > 2 {`):
+    // the `{` there cannot begin the body.
+    old_lit = self.allow_struct_lit
+    self.allow_struct_lit = true
     size = self.parse_expr()
     self.skip_newlines()
     e = Expr.new(ex_array_new, tok.loc)
@@ -3659,6 +3664,7 @@ pub class Parser {
       e.elems.push(self.parse_expr())
       self.skip_newlines()
     }
+    self.allow_struct_lit = old_lit
     expect(tk_r_paren)
     // `Array(T).new(n, (i) { ... })`: a lambda written there builds each
     // element (the call named "Array.new" with the block); an array of n
@@ -3737,7 +3743,10 @@ pub class Parser {
       self.bump()
       self.skip_newlines()
       if self.current().kind != tk_r_paren {
+        old_lit = self.allow_struct_lit
+        self.allow_struct_lit = true
         cap = self.parse_expr()
+        self.allow_struct_lit = old_lit
         self.skip_newlines()
       }
       expect(tk_r_paren)
