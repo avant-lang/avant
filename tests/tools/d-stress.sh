@@ -15,8 +15,11 @@
 #   stress-kept: and kept with D_STRESS_KEEP=1;
 #   stress-differ: a D' that differs gives status 1, named;
 #   stress-build-fails: a failed build gives status 2;
-#   stress-timeout: a build past LETTERS_STRESS_TIMEOUT gives status 2, with
-#     the limit's status (124) in the line;
+#   stress-timeout: a build whose tree used more than LETTERS_STRESS_TIMEOUT
+#     seconds of CPU time gives status 2, with the limit's status (124) in the
+#     line;
+#   stress-stall: a build that burns no CPU and starts nothing for
+#     LETTERS_STALL seconds is stopped the same way;
 #   stress-no-c: no C' gives status 2.
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
@@ -52,7 +55,8 @@ fake() { # NAME
 [ "$1" = version ] && exit 0
 [ "$1" = compile ] || exit 2
 [ -e fail-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && { echo "stub: failed under stress" >&2; exit 1; }
-[ -e slow-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 30
+[ -e slow-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && timeout 60 sh -c 'while :; do :; done'
+[ -e stall-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 60
 out=$3
 echo "stress=${AVANT_GC_STRESS:-unset} verify=${AVANT_VERIFY:-unset}" >> calls.txt
 cp "$0" "$out"
@@ -100,6 +104,12 @@ f=$(fake slow); : > "$f/slow-stress"
 ds "$f" "$w/slow.out" LETTERS_STRESS_TIMEOUT=1
 [ $rc = 2 ] && grep -q "^d-stress: red at .* (the build failed with status 124 after " "$w/slow.out/d-stress.txt"
 say stress-timeout $? "status $rc; $(head -n 1 "$w/slow.out.log")"
+# A build that burns no CPU and starts nothing is stopped as hung too, by the
+# clock of its stall, not by a wall limit on the build.
+f=$(fake stall); : > "$f/stall-stress"
+ds "$f" "$w/stall.out" LETTERS_STALL=4
+[ $rc = 2 ] && grep -q "^d-stress: red at .* (the build failed with status 124 after " "$w/stall.out/d-stress.txt" && grep -q "nothing of its tree moved for 4 s" "$w/stall.out/letters.log"
+say stress-stall $? "status $rc; $(head -n 1 "$w/stall.out.log")"
 
 f=$(fake noc); rm -f "$f/bin/avant-c-llvm"
 ds "$f" "$w/noc.out"

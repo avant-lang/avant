@@ -27,7 +27,9 @@
 # ten times slower than asked (as on a machine so loaded that each wait of
 # the stop takes several times its nominal time): the stop's waits are
 # measured in elapsed time, so it still ends within the bound and makes fewer
-# than 25 of the slow waits (slow-rounds-by-clock). Prints one
+# than 25 of the slow waits (slow-rounds-by-clock). Two bystanders, one in
+# this script's process group and one in a session of its own, must survive all
+# of them (bystander-survives). Prints one
 # line per check,
 # `ok: NAME` or `FAIL: NAME: why`; test_tools.av expects each NAME.
 set -u
@@ -63,7 +65,15 @@ EOF
 fake3=$w/side3/avant
 mkdir -p "$w/side3"; cp -a "$w/side/." "$w/side3/"
 
-ka=60
+# How many times longer than on an idle machine a bound may run: one plus the
+# one-minute load per CPU (at most 20). A stop's waits are by the clock, but a
+# machine with a run queue of several per CPU starts each process late, and the
+# bounds below (the KILL that must not be needed, the outer timeout that must
+# fire during the step and not before it, the wait for the step to start) are
+# about the stop, not about how late the machine is.
+lf=$(awk -v n="$(nproc 2> /dev/null || echo 1)" '{ f = 1 + int($1 / n); if (f > 20) f = 20; print f }' /proc/loadavg 2> /dev/null || echo 1)
+[ -n "$lf" ] || lf=1
+ka=$((60 * lf))
 say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || return 1; case "$s" in Z*|"") return 1 ;; esac; return 0; }
 # The processes whose working directory is the fake checkout FAKE (or below
@@ -111,14 +121,22 @@ start() { # NAME LIMIT [VAR=VALUE...]   (in the checkout $sfake, default the sha
   env -i PATH="$PATH" HOME="$HOME" WAVE_BESIDE=0 "$@" WF_STUB="$w/$n.stub" WAVE_PRIVATE_TMP=0 timeout -k $ka "$l" sh "${sfake:-$fake}/tools/wave-final.sh" "$w/$n.out" < /dev/null > "$w/$n.log" 2>&1 &
   tp=$!
 }
-started() { # NAME: wait up to 60 s for the stub step to start
+started() { # NAME: wait up to 60 s (more on a loaded machine) for the stub step to start
   i=0
-  while [ ! -e "$w/$1.stub/started" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+  while [ ! -e "$w/$1.stub/started" ] && [ $i -lt $((600 * lf)) ]; do sleep 0.1; i=$((i + 1)); done
   [ -e "$w/$1.stub/started" ]
 }
 
+# Two bystanders that no stop may touch: a process in this script's own process
+# group (what a signal sent to a group would reach) and one in a session of its
+# own. Every check below signals only what it recorded; a stop that signalled a
+# group or a process it did not start would end a bystander (and, on a shared
+# machine, another run's builds).
+sleep 900 & by_group=$!
+setsid sleep 900 & by_session=$!
+
 # 3 starts first, in its own checkout; its checks come after the others'.
-sfake=$fake3; start expire 30; sfake=
+sfake=$fake3; start expire $((30 * lf)); sfake=
 tp3=$tp
 
 # 1. A run left to end: the steps' statuses reach SUMMARY.txt as before.
@@ -250,7 +268,7 @@ else
   say slow-leaves-nothing 1 "the stub step did not start"
 fi
 reap "$w/slow.stub"
-# 3. The outer timeout fires during the goldens step: its limit (30 s) is far
+# 3. The outer timeout fires during the goldens step: its limit (30 s, times lf) is far
 # longer than the script needs to reach that step, also on a machine so loaded
 # that a start of 4 s ended before the step began.
 started expire; st=$?
@@ -261,4 +279,10 @@ l=$(left "$w/expire.stub" "$fake3" | tr '\n' ' ')
 grep -q '^stopped: SIGTERM during goldens debug' "$w/expire.out/SUMMARY.txt"
 say expire-summary $? "$(tail -1 "$w/expire.out/SUMMARY.txt" 2>/dev/null)"
 reap "$w/expire.stub" "$fake3"
+# The bystanders are alive: nothing above signalled a group or a stranger.
+gone=""
+alive "$by_group" || gone="$gone group=$by_group"
+alive "$by_session" || gone="$gone session=$by_session"
+kill "$by_group" "$by_session" 2>/dev/null
+[ -z "$gone" ]; say bystander-survives $? "ended:$gone"
 echo done

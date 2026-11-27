@@ -29,7 +29,7 @@
 #            AVANT_GC_STRESS=1 (a collection at every allocation: the
 #            compiler's whole runtime traffic, the largest program
 #            there is, checked at each allocation) and as long a limit as
-#            it needs (LETTERS_STRESS_TIMEOUT, default 1800 s; 4 to 10
+#            it needs (LETTERS_STRESS_TIMEOUT, default 1800 CPU-seconds; 4 to 10
 #            minutes here); tools/d-stress.sh runs it and compares it
 #            with C'
 #
@@ -80,10 +80,20 @@
 #                     LETTERS_TIME_DIR/time-build-<step>.txt (b, c-llvm,
 #                     d-llvm, c-release, d-stress)
 #
-# Every child runs under `timeout -k 10` (runtime 300 s, a compiler build
-# 900 s) with stdin from /dev/null. Output goes to stdout and stderr. The
-# exit status is the first failing step's (124 on a timeout), else 0; 2 on
-# a usage error.
+# Every child runs under `bounded` below (runtime 300 CPU-seconds, a compiler
+# build 900) with stdin from /dev/null. Output goes to stdout and stderr. The
+# exit status is the first failing step's (124 when stopped as hung), else 0;
+# 2 on a usage error.
+#
+# The bound is the work's, not the wall's: a build that needs 80 CPU-seconds
+# takes four minutes on a machine with a run queue of several per CPU, and a
+# limit in wall seconds stopped such a build with an empty log (the same build
+# finishes alone). `bounded` stops a command (and everything it started) when
+# the CPU time of its whole process tree passes the limit (a spinning
+# compiler), or when neither that CPU time nor the set of its processes has
+# moved for LETTERS_STALL seconds (default 120: a blocked one). A loaded
+# machine slows both only by the share of a CPU each process gets, never to
+# none.
 set -u
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -167,14 +177,70 @@ link_setup() {
   fi
 }
 
+# tree_cpu PID: "PID TICKS" for PID and every live descendant: the CPU clock
+# ticks each used (user and system, with the children it has reaped).
+tree_cpu() {
+  ps -e -o pid= -o ppid= 2> /dev/null | awk -v root="$1" '
+    { p[NR] = $1; q[NR] = $2 }
+    END { want[root] = 1
+          do { more = 0; for (i = 1; i <= NR; i++) if (!(p[i] in want) && (q[i] in want)) { want[p[i]] = 1; more = 1 } } while (more)
+          for (k in want) print k }' | while read -r t_pid; do
+    { read -r t_line < "/proc/$t_pid/stat"; } 2> /dev/null || continue
+    t_rest=${t_line##*) }
+    # shellcheck disable=SC2086
+    set -- $t_rest
+    echo "$t_pid $(( ${12} + ${13} + ${14} + ${15} ))"
+  done
+}
+
+# bounded CPU_SECONDS COMMAND...: COMMAND, stdin from /dev/null, stopped as
+# hung (status 124, as timeout(1)) when its tree has used CPU_SECONDS of CPU
+# time, or has not moved for LETTERS_STALL seconds (see above). TERM first,
+# KILL 10 s later; the clock is read, not counted in rounds.
+bounded() {
+  b_ticks=$(getconf CLK_TCK 2> /dev/null || echo 100)
+  b_limit=$(( $1 * b_ticks )); shift
+  b_stall=${LETTERS_STALL:-120}
+  "$@" < /dev/null &
+  b_pid=$!
+  b_last=""; b_why=""
+  b_moved=$(date +%s); b_at=$b_moved
+  while kill -0 "$b_pid" 2> /dev/null; do
+    sleep 0.2
+    b_now=$(date +%s)
+    # a look at the tree every 2 s: a command that ends sooner is never looked at
+    [ "$b_now" -ge $(( b_at + 2 )) ] || continue
+    b_at=$b_now
+    b_snap=$(tree_cpu "$b_pid")
+    b_cpu=$(echo "$b_snap" | awk '{ s += $2 } END { print s + 0 }')
+    b_sig="$b_cpu $(echo "$b_snap" | awk '{ print $1 }' | sort -n | cksum)"
+    if [ "$b_sig" != "$b_last" ]; then b_last=$b_sig; b_moved=$b_now; fi
+    if [ "$b_cpu" -gt "$b_limit" ]; then b_why="its tree used more than $(( b_limit / b_ticks )) s of CPU time"; fi
+    if [ $(( b_now - b_moved )) -ge "$b_stall" ]; then b_why="nothing of its tree moved for $b_stall s"; fi
+    if [ -n "$b_why" ]; then
+      echo "letters: stopped as hung: $b_why: $*" >&2
+      b_all=$(echo "$b_snap" | awk '{ print $1 }' | tr '\n' ' ')
+      # shellcheck disable=SC2086
+      kill -TERM $b_all 2> /dev/null
+      b_t0=$(date +%s)
+      while kill -0 "$b_pid" 2> /dev/null && [ $(( $(date +%s) - b_t0 )) -lt 10 ]; do sleep 0.2; done
+      # shellcheck disable=SC2086
+      kill -KILL $b_all 2> /dev/null
+      wait "$b_pid" 2> /dev/null
+      return 124
+    fi
+  done
+  wait "$b_pid"
+}
+
 # starts OUT: the compiler just built runs.
 starts() {
   [ "${LETTERS_MOLD_CHECK:-}" = fail ] && return 1
-  env -u AVANT_ROOT timeout -k 5 60 "$1" version > /dev/null 2>&1 < /dev/null
+  bounded 60 env -u AVANT_ROOT "$1" version > /dev/null 2>&1
 }
 
 # b_env: extra VAR=value words for one build's environment, b_timeout: its
-# limit in seconds (900 when unset); both set by the step that needs them.
+# limit in CPU-seconds (900 when unset); both set by the step that needs them.
 b_env=""
 b_timeout=""
 # build LETTER COMPILER OUT MODE [FLAG]
@@ -192,12 +258,12 @@ build() {
   [ -n "$time_dir" ] && timer="/usr/bin/time -p -o $time_dir/time-build-$1.txt"
   rm -f "$3.versions.txt"
   # shellcheck disable=SC2086 # timer, the flag and link_env are words or empty
-  env -u AVANT_BACKEND -u AVANT_ROOT AVANT_VERIFY=1 $be $link_env timeout -k 10 "${bt:-900}" $timer "$2" compile compiler/main.av "$3" "$4" ${5:-} "$COMPILER_LINK" < /dev/null || return $?
+  bounded "${bt:-900}" env -u AVANT_BACKEND -u AVANT_ROOT AVANT_VERIFY=1 $be $link_env $timer "$2" compile compiler/main.av "$3" "$4" ${5:-} "$COMPILER_LINK" || return $?
   if [ -n "$link_env" ] && ! starts "$3"; then
     echo "letters: $3 linked by mold does not start: linked again with GNU ld, which the later steps use"
     link_env=""
     # shellcheck disable=SC2086 # timer and the flag are words or empty
-    env -u AVANT_BACKEND -u AVANT_ROOT AVANT_VERIFY=1 $be timeout -k 10 "${bt:-900}" $timer "$2" compile compiler/main.av "$3" "$4" ${5:-} "$COMPILER_LINK" < /dev/null || return $?
+    bounded "${bt:-900}" env -u AVANT_BACKEND -u AVANT_ROOT AVANT_VERIFY=1 $be $timer "$2" compile compiler/main.av "$3" "$4" ${5:-} "$COMPILER_LINK" || return $?
   fi
   record "$3" "$1"
 }
@@ -238,7 +304,7 @@ check_no_stackmaps() {
 
 for s in $steps; do
   case "$s" in
-    runtime) timeout -k 10 300 sh runtime/build.sh < /dev/null ;;
+    runtime) bounded 300 sh runtime/build.sh ;;
     b) build b "$seed/avant" bin/avant-b --debug --cpu=baseline && check_no_stackmaps bin/avant-b ;;
     c-llvm) build c-llvm ./bin/avant-b bin/avant-c-llvm --debug --cpu=baseline ;;
     d-llvm) build d-llvm ./bin/avant-c-llvm bin/avant-d-llvm --debug --cpu=baseline ;;
