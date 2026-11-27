@@ -13,6 +13,8 @@ cells of a primitive).
     python3 tools/heap-matrix.py --list    one line per cell: NAME KIND PRIM STATE AGE
                                            (NAME is KIND_PRIM__STATE__AGE)
     python3 tools/heap-matrix.py --na      the cells left out, with the reason
+    python3 tools/heap-matrix.py --stderr-ok  PROGRAM<TAB>PREFIX: the stderr lines a
+                                           primitive's program writes by design
     python3 tools/heap-matrix.py run OUT [--modes M,M|all] [--only GLOB]...
                                            compile every program and run every
                                            cell (or those whose name matches a
@@ -1163,6 +1165,121 @@ fn copy_one(w: Int): String {
 
 """
 
+
+HANDLES_DECL = """
+struct Entry {
+  name: String
+  n: Int
+}
+
+struct Key {
+  s: String
+  i: Int
+}
+
+// A key with its own equality and hash. A hot key's hash makes a young
+// collection, so the runtime call that hashes it may move a hash made
+// just before the call; the table never stores a hot key.
+struct CKey {
+  s: String
+  i: Int
+  hot: Bool
+
+  fn equals(other: CKey): Bool {
+    self.i == other.i
+  }
+
+  fn hash(h: Hasher) {
+    if self.hot {
+      mx.avant_gc_collect_young()
+    }
+    h.add(self.i)
+  }
+}
+
+// The region in which nothing collects (the runtime's entries for user
+// C): an object made and filled inside it is still young, with no
+// collection since its birth, when the region ends, so the call that
+// follows is the first to move it.
+lib rgn {
+  fun avant_gc_defer_enter
+  fun avant_gc_defer_leave
+}
+
+"""
+
+TASKS_DECL = """
+// N small dead objects, a fixed count in every mode: what is made after
+// them lies in another block than what was made before.
+fn pad(n: Int): Int {
+  t = 0
+  for i in 0..n {
+    x = Node.new()
+    if _ = x.next {
+      t += 2
+    } else {
+      t += 1
+    }
+  }
+  t
+}
+
+fn pick(xs: Array(Int), i: Int): Int {
+  xs[i]
+}
+
+// A joined task's trap: its text and site, as the join reports them.
+fn trap_of(t: JoinHandle(Int)): String {
+  v = t.join() else e {
+    return "${e.what}|${e.site}"
+  }
+  "value ${v}"
+}
+
+// The value a task gives through RES, or "bad" when it gives none
+// within about a second.
+fn await_one(res: sync.Mutex(Array(String))): String {
+  for i in 0..500 {
+    n = res.with((rs): Int {
+      rs.size
+    })
+    if n > 0 {
+      return res.with((rs): String {
+        rs[0]
+      })
+    }
+    time.sleep_ms(2)
+  }
+  "bad"
+}
+
+// The watchdog of a round whose task may be left waiting on a gate for
+// good: unless the round tells FIN it is done within a few seconds, the
+// program stops (status 3) instead of hanging.
+fn watch(fin: sync.Mutex(Array(Int))): JoinHandle(Int) {
+  spawn {
+    n = 0
+    i = 0
+    while n == 0 && i < 1500 {
+      n = fin.with((d): Int {
+        d.size
+      })
+      if n == 0 {
+        time.sleep_ms(2)
+      }
+      i += 1
+    }
+    if n == 0 {
+      puts("bad: a task waiting on a gate never went on")
+      exit(3)
+    }
+    n
+  }
+}
+"""
+
+FILL_CK = "  for i in 0..4 {\n    h[CKey { s: \"k${c + i}\", i: c + i, hot: false }] = lv(c + i)\n  }\n"
+
 J = "  j = (r * 5 + 1) % b.c.size\n"
 
 KINDS = {
@@ -1484,6 +1601,49 @@ KINDS = {
                        '  ar = ["-c", "printf %s ${lv(c)}"]\n  err = Buf.new()\n  out = Buf.new()\n  st = process.output_into("sh", ar, out, err) ?? -1\n  if st == 0 {\n    keep(b, m, c, out.to_s())\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
         },
     },
+    "handles": {
+        "desc": "an Array(String) of the results of the runtime's hash and array calls that keep an argument in C across an allocation, each argument made just before the call (or made and filled in a region where nothing collects), so under the stress mode the call's own allocation is the first collection that moves it",
+        "decl": HANDLES_DECL, "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            "slot_sk": ("a struct value stored under a String key into a hash made just before (the hash's slot entry, whose growth moves it)",
+                        '  e = Entry { name: lv(c), n: c }\n  k = "k${c}"\n  h = Hash(String, Entry).new()\n  h[k] = e\n  got = "bad"\n  if x = h[k] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "slot_ik": ("a struct value stored under an Int key into a hash made just before",
+                        '  e = Entry { name: lv(c), n: c }\n  h = Hash(Int, Entry).new()\n  h[c] = e\n  got = "bad"\n  if x = h[c] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "slot_xk": ("a struct value stored under a struct key into a hash made just before",
+                        '  e = Entry { name: lv(c), n: c }\n  k = Key { s: "k${c}", i: c }\n  h = Hash(Key, Entry).new()\n  h[k] = e\n  got = "bad"\n  if x = h[k] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "slot_uk": ("a struct value stored under a key with its own equality and hash into a hash made just before",
+                        '  e = Entry { name: lv(c), n: c }\n  k = CKey { s: "k${c}", i: c, hot: false }\n  h = Hash(CKey, Entry).new()\n  h[k] = e\n  got = "bad"\n  if x = h[k] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "set_ref_uk": ("a String stored under a key with its own equality and hash into a hash made just before",
+                           '  val = lv(c)\n  k = CKey { s: "k${c}", i: c, hot: false }\n  h = Hash(CKey, String).new()\n  h[k] = val\n  keep(b, m, c, h[k] ?? "bad")\n', {}),
+            "find_uk": ("a lookup by a key whose own hash collects, in a hash made and filled in a region where nothing collects",
+                        '  kc = CKey { s: "k${c}", i: c, hot: true }\n  rgn.avant_gc_defer_enter()\n  h = Hash(CKey, String).new()\n' + FILL_CK + '  rgn.avant_gc_defer_leave()\n  keep(b, m, c, h[kc] ?? "bad")\n', {}),
+            "take_uk": ("a delete by a key whose own hash collects, in a hash made and filled in a region where nothing collects",
+                        '  kc = CKey { s: "k${c}", i: c, hot: true }\n  rgn.avant_gc_defer_enter()\n  h = Hash(CKey, String).new()\n' + FILL_CK + '  rgn.avant_gc_defer_leave()\n  got = h.delete(kc) ?? "bad"\n  if h.size != 3 {\n    got = "bad"\n  }\n  keep(b, m, c, got)\n', {}),
+            "view_key": ("a store, an inc and a String store under a view key (a slice of a long String), each into a hash made just before (the view is copied flat first)",
+                         '  w = "${lv(c)}z"\n  k = w[0..w.size - 1]\n  h = Hash(String, Int).new()\n  h[k] = c\n  n = Hash(String, Int).new()\n  _ = n.inc(k)\n  val = lv(c)\n  s = Hash(String, String).new()\n  s[k] = val\n  got = "bad"\n  if (h[lv(c)] ?? -1) == c && (n[lv(c)] ?? 0) == 1 && h.size == 1 && n.size == 1 {\n    got = s[lv(c)] ?? "bad"\n  }\n  keep(b, m, c, got)\n', {}),
+            "collect": ("values() and keys() of hashes made and filled in a region where nothing collects",
+                        '  rgn.avant_gc_defer_enter()\n  h = Hash(Int, String).new()\n  h[c] = lv(c)\n  rgn.avant_gc_defer_leave()\n  vs = h.values()\n  rgn.avant_gc_defer_enter()\n  g = Hash(String, Int).new()\n  g[lv(c)] = c\n  rgn.avant_gc_defer_leave()\n  ks = g.keys()\n  got = "bad"\n  if vs.size == 1 && ks.size == 1 && ks[0] == vs[0] {\n    got = vs[0]\n  }\n  keep(b, m, c, got)\n', {}),
+            "push_i32": ("a push of an Int32 into an array made just before (the push's growth, the runtime's own push)",
+                         '  xs: Array(Int32) = []\n  xs.push(c.to_i32())\n  got = "bad"\n  if xs.size == 1 && xs[0] == c.to_i32() {\n    got = lv(c)\n  }\n  keep(b, m, c, got)\n', {}),
+            "push_ptr": ("a push of a String into an array made just before (the push's growth, the runtime's own push)",
+                         '  e = lv(c)\n  xs: Array(String) = []\n  xs.push(e)\n  got = "bad"\n  if xs.size == 1 {\n    got = xs[0]\n  }\n  keep(b, m, c, got)\n', {}),
+            "insert": ("an insert into an array made just before, and one into a full array made in a region where nothing collects",
+                       '  e = lv(c)\n  f = lv(c)\n  xs: Array(String) = []\n  xs.insert(0, e)\n  rgn.avant_gc_defer_enter()\n  ys = ["p", "q", "r", "s"]\n  rgn.avant_gc_defer_leave()\n  ys.insert(1, f)\n  got = "bad"\n  if xs.size == 1 && ys.size == 5 && ys[0] == "p" && ys[2] == "q" && ys[4] == "s" && ys[1] == xs[0] {\n    got = xs[0]\n  }\n  keep(b, m, c, got)\n', {}),
+        },
+    },
+    "tasks": {
+        "desc": "an Array(String) of the results of tasks that wait on a gate whose object a collection moves meanwhile, or that trap, the object made in a region where nothing collects (so the collection is the first since its birth)",
+        "import": "import std.sync\nimport std.time", "decl": HANDLES_DECL + TASKS_DECL, "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            "gate_lock": ("a task's lock of a mutex another task holds, the mutex made in a region where nothing collects (in a block of its own, apart from the task's record, which stays in place) and moved by a young collection while the task waits",
+                          '  fin = sync.Mutex(Array(Int)).new([])\n  dog = watch(fin)\n  e = lv(c)\n  res = sync.Mutex(Array(String)).new([])\n  pass = sync.Channel(sync.Mutex(Array(String))).new(1)\n  t = spawn {\n    if mt = pass.recv() {\n      mt.with (ys) {\n        ys.push(e)\n      }\n    }\n    res.with (rs) {\n      rs.push(e)\n    }\n  }\n  rgn.avant_gc_defer_enter()\n  _ = pad(2000)\n  mt = sync.Mutex(Array(String)).new([])\n  rgn.avant_gc_defer_leave()\n  mt.with (zs) {\n    if !pass.send(mt) {\n      puts("never")\n    }\n    time.sleep_ms(30)\n    mx.avant_gc_collect_young()\n  }\n  got = await_one(res)\n  _ = t.join()\n  if mt.with((ys): Int {\n    ys.size\n  }) != 1 {\n    got = "bad"\n  }\n  fin.with (d) {\n    d.push(1)\n  }\n  _ = dog.join()\n  keep(b, m, c, got)\n', {}),
+            "gate_wait": ("a task's receive waiting on an empty channel made in a region where nothing collects (in a block of its own, apart from the task's record), moved by a young collection while the task waits",
+                          '  fin = sync.Mutex(Array(Int)).new([])\n  dog = watch(fin)\n  e = lv(c)\n  res = sync.Mutex(Array(String)).new([])\n  pass = sync.Channel(sync.Channel(String)).new(1)\n  t = spawn {\n    tg = "bad"\n    if ch = pass.recv() {\n      tg = ch.recv() ?? "bad"\n    }\n    res.with (rs) {\n      rs.push(tg)\n    }\n  }\n  rgn.avant_gc_defer_enter()\n  _ = pad(2000)\n  ch = sync.Channel(String).new(1)\n  rgn.avant_gc_defer_leave()\n  if !pass.send(ch) {\n    puts("never")\n  }\n  time.sleep_ms(30)\n  mx.avant_gc_collect_young()\n  if !ch.send(e) {\n    puts("never")\n  }\n  got = await_one(res)\n  _ = t.join()\n  fin.with (d) {\n    d.push(1)\n  }\n  _ = dog.join()\n  keep(b, m, c, got)\n', {}),
+            "task_trap": ("a task that traps (its text and site kept in its join handle as Strings), joined after collections",
+                          '  k = 3 + c % 5\n  xs = [1, 2]\n  t = spawn {\n    _ = junk(200)\n    pick(xs, k)\n  }\n  time.sleep_ms(20)\n  _ = junk(2000)\n  mx.avant_gc_collect_young()\n  s = trap_of(t)\n  got = "bad"\n  if s.starts_with("index ${k} out of bounds (size 2)") {\n    got = lv(c)\n  }\n  keep(b, m, c, got)\n',
+                          {"stderr_ok": "avant runtime: index "}),
+        },
+    },
     "set": {
         "desc": "a Set(String)",
         "ct": "Set(String)", "model": "Hash(Int, Int)", "make": SET_MAKE, "target": 1,
@@ -1695,6 +1855,19 @@ def run_prog(job):
     return res
 
 
+def stderr_ok(name):
+    """The prefix of the stderr lines a cell's primitive writes by design
+    (a trapped task's report, which the runtime writes when the trap
+    happens), or None: those lines are left out of the cell's stderr test,
+    every other line still makes it red."""
+    kp = name.split("__")[0]
+    for kn, k in KINDS.items():
+        for pn, (_, _, opts) in k["prims"].items():
+            if f"{kn}_{pn}" == kp:
+                return opts.get("stderr_ok")
+    return None
+
+
 def run_one(name, exe, env, out, modes):
     import subprocess
     res = []
@@ -1725,6 +1898,9 @@ def run_one(name, exe, env, out, modes):
                 else:
                     keep.append(l)
             se = "\n".join(keep)
+        ok_err = stderr_ok(name)
+        if ok_err:
+            se = "\n".join(l for l in se.splitlines() if not l.startswith(ok_err))
         why = ""
         if code != 0:
             why = f"status {code}"
@@ -1805,7 +1981,7 @@ def run(args):
 def main(argv):
     if len(argv) >= 2 and argv[1] == "run":
         return run(argv[2:])
-    if len(argv) != 2 or argv[1] not in ("--write", "--check", "--list", "--na"):
+    if len(argv) != 2 or argv[1] not in ("--write", "--check", "--list", "--na", "--stderr-ok"):
         sys.stderr.write(__doc__)
         return 2
     mode = argv[1]
@@ -1813,6 +1989,14 @@ def main(argv):
         out, _ = cells()
         for c in out:
             print(" ".join(c))
+        return 0
+    if mode == "--stderr-ok":
+        # PROGRAM<TAB>PREFIX for each primitive whose program writes stderr
+        # lines by design (tests/cases/test_heap_matrix.av reads it)
+        for kn, k in KINDS.items():
+            for pn, (_, _, opts) in k["prims"].items():
+                if opts.get("stderr_ok"):
+                    print(f"{kn}_{pn}\t{opts['stderr_ok']}")
         return 0
     if mode == "--na":
         _, na = cells()

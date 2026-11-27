@@ -123,7 +123,7 @@
 #              verify,stress with --only for the cells whose holder is not
 #              young (*__old__young, *__large__young, *__pinned__young,
 #              *__tenured__young), *__survivor__old, *__mature* (rounds run
-#              while the thread allocates mature), calls_* and xcalls_* (runtime calls on
+#              while the thread allocates mature), calls_*, xcalls_*, handles_* and tasks_* (runtime calls on
 #              just-made young arguments), views_* and *method* (a struct
 #              method's store into its receiver): the verifier finds a
 #              lost barrier nearly free, the stress mode a lost root or scope

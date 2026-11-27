@@ -68,6 +68,21 @@ fn cells_of(c: Checks, dir: String, root: String): Array(String) {
   xs
 }
 
+// ERR without its lines that start with OK (a primitive's stderr by
+// design; OK empty: every line kept).
+fn unexpected_err(err: String, ok: String): String {
+  if ok.size == 0 {
+    return err
+  }
+  keep: Array(String) = []
+  for l in err.split("\n") {
+    if l.size > 0 && !l.starts_with(ok) {
+      keep.push(l)
+    }
+  }
+  keep.join("\n")
+}
+
 fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
   mdir = "${root}/tests/fixtures/heap/matrix"
   ck = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--check"], "${dir}/check.log") ?? -1
@@ -97,6 +112,18 @@ fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
   for k in 0..progs.size {
     c.eq_int(jobs[k].code, 0, "${progs[k]}.av: compiles")
   }
+  // The stderr lines a primitive's program writes by design (a trapped
+  // task's report): PROGRAM and the lines' prefix; every other line of a
+  // run's stderr is a red check.
+  okerr = Hash(String, String).new()
+  so = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--stderr-ok"], "${dir}/stderr-ok.txt") ?? -1
+  c.eq_int(so, 0, "tools/heap-matrix.py --stderr-ok")
+  for l in (fs.read("${dir}/stderr-ok.txt") ?? "").split("\n") {
+    f = l.split("\t")
+    if f.size == 2 {
+      okerr[f[0]] = f[1]
+    }
+  }
   modes = ["AVANT_GC_VERIFY=1", "AVANT_GC_STRESS=1"]
   runs: Array(HJob) = []
   for n in names {
@@ -115,7 +142,7 @@ fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
       r = runs[i * modes.size + k]
       c.eq_int(r.code, 0, "${n} under ${m}: exit 0")
       c.eq_str(fs.read("${dir}/${key}.out") ?? "", "ok\n", "${n} under ${m}: ok")
-      c.eq_str(fs.read("${dir}/${key}.err") ?? "", "", "${n} under ${m}: no stderr (no verifier report)")
+      c.eq_str(unexpected_err(fs.read("${dir}/${key}.err") ?? "", okerr[n.split("__")[0]] ?? ""), "", "${n} under ${m}: no stderr (no verifier report)")
     }
     i += 1
   }
