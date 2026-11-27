@@ -1,0 +1,24 @@
+# Suppressions of tools/san-suite.sh (lsan): each pattern has its reason
+# in words on the lines above it. A line leaves when its cause is fixed.
+
+# The runtime's own, to fix:
+# A spawned task's C record is freed only by its join: a task that is
+# never joined keeps its record (192 bytes) until the process ends.
+leak:task_new
+# A task that trapped hands its join a trap record and the trap's text,
+# and the join keeps both.
+leak:avant_task_trapped
+leak:avant_join
+# A listening socket that a server closes waits on its loop's close list
+# for the loop's next turn, and a stopped server frees its loop after the
+# last turn: each loop of a stopped server keeps its listening socket.
+leak:us_socket_context_listen
+
+# The C helpers of the layout example and fixtures allocate the C
+# structs the program reads and never free them: the helper's memory,
+# ending with the program.
+leak:nest_new
+leak:opq_new
+leak:pad_new
+leak:point_new
+leak:ffi_cell_new
