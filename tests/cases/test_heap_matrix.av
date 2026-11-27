@@ -121,8 +121,34 @@ fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
   }
 }
 
+// The planted-defect tool's sites (tools/plant.py list, which reads the
+// sources only): its tables name each line they plant by its function and
+// a pattern that must match exactly one place there, so a change to the
+// collector, the runtime or the compiler's barriers that moves or rewrites
+// such a line fails here, where it is made, and not at the next campaign.
+fn test_plant_sites(c: Checks, root: String, dir: String) {
+  lst = "${dir}/plant-sites.txt"
+  code = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/plant.py", "list"], lst) ?? -1
+  if code != 0 {
+    c.eq_str(fs.read(lst) ?? "(no output)", "", "tools/plant.py list (its output)")
+  }
+  c.eq_int(code, 0, "tools/plant.py list: every table entry names exactly one line of the sources")
+  kinds = ["barrier", "overwrite", "moved", "card", "root", "scope", "emitter", "atomic"]
+  for k in kinds {
+    n = 0
+    for l in (fs.read(lst) ?? "").split("\n") {
+      f = l.split(" ")
+      if f.size > 2 && f[1] == k {
+        n += 1
+      }
+    }
+    c.expect(n > 0, "tools/plant.py lists ${k} sites (${n})")
+  }
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_heap_matrix.av")
+  test_plant_sites(c, avant_test_root(), scratch_dir())
   outer = gc_env_outer("")
   if outer.size > 0 {
     c.skip("the heap-state matrix under verify and stress", "each run sets its collector mode itself; ${outer} is set outside")

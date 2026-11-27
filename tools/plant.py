@@ -168,95 +168,96 @@ def line_of(src, off):
 
 # card: the collector's card marks, remembered-set insertions and the
 # barrier's own slow-path decisions. Each entry is a defect one real edit
-# could make: (name, file, function, old text, new text, occurrence of
-# the old text within the function, what the line protects).
+# could make: (name, file, function, the pattern of the text it changes,
+# the new text, what the line protects). The pattern must match exactly
+# one place in the function (find_in_body: its tokens and placeholders).
 CARD = [
     ("slot_ptrs_card", "runtime/avant_gc_remset.c", "avant_barrier_slot",
-     "gc_heap.cards[gc_card_index(slot)] = 1;", "(void)0;", 0,
+     "gc_heap.cards[gc_card_index(%V)] = 1;", "(void)0;",
      "a store into a mature large pointer buffer marks the slot's card; without it the young collection, which reads only marked cards, misses the young reference"),
     ("slot_ptrs_outside_all", "runtime/avant_gc_remset.c", "avant_barrier_slot",
-     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "gc_hdr_or(%V, AVANT_FLAG_CARD_ALL);", "(void)0;",
      "a slot outside the pointer buffer counts every card"),
     ("slot_ptrs_rem", "runtime/avant_gc_remset.c", "avant_barrier_slot",
-     "barrier_carded_rem(obj, h);", "(void)0;", 0,
+     "barrier_carded_rem(%V, %V);", "(void)0;",
      "the pointer buffer whose card was marked joins the remembered set (REMC)"),
     ("slot_span_first", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "gc_heap.cards[c] = 1;", "(void)0;", 0,
+     "gc_heap.cards[%V] = 1;", "(void)0;",
      "an element store into a carded element buffer marks the slot's card"),
     ("slot_span_rest", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "gc_heap.cards[++c] = 1;", "++c;", 0,
+     "gc_heap.cards[++c] = 1;", "++c;",
      "an element whose reference words cross a card boundary marks every card of its span"),
     ("slot_span_outside_all", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "gc_hdr_or(%V, AVANT_FLAG_CARD_ALL);", "(void)0;",
      "a slot outside the element buffer counts every card"),
     ("slot_span_rem", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "barrier_carded_rem(obj, h);", "(void)0;", 0,
+     "barrier_carded_rem(%V, %V);", "(void)0;",
      "the element buffer whose cards were marked joins the remembered set"),
     ("slot_span_plain", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "avant_barrier(obj);", "(void)0;", 0,
+     "avant_barrier(%V);", "(void)0;",
      "a mature large object that is not carded is remembered whole by the slot barrier"),
     ("carded_rem_add", "runtime/avant_gc_remset.c", "barrier_carded_rem",
-     "rem_add_bit(obj, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "rem_add_bit(%V, AVANT_FLAG_REMC);", "(void)0;",
      "a carded buffer's first store since the set was emptied adds it to the set"),
     ("bulk_card_all", "runtime/avant_gc_remset.c", "avant_barrier",
-     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "gc_hdr_or(%V, AVANT_FLAG_CARD_ALL);", "(void)0;",
      "a carded buffer barriered without a slot (a bulk copy or fill) counts every card as marked"),
     ("bulk_carded_rem", "runtime/avant_gc_remset.c", "avant_barrier",
-     "rem_add_bit(obj, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "rem_add_bit(%V, AVANT_FLAG_REMC);", "(void)0;",
      "a carded buffer barriered without a slot joins the remembered set"),
     ("bulk_skip_remc", "runtime/avant_gc_remset.c", "avant_barrier",
-     "if (h->flags & AVANT_FLAG_REM) {", "if (h->flags & (AVANT_FLAG_REM | AVANT_FLAG_REMC)) {", 0,
+     "if (%F & AVANT_FLAG_REM) {", "if (%F & (AVANT_FLAG_REM | AVANT_FLAG_REMC)) {",
      "only a holder remembered whole skips the barrier: one remembered by its cards still needs every card counted on a bulk store"),
     ("skip_large", "runtime/avant_gc_remset.c", "avant_barrier",
-     "if (h->flags & AVANT_FLAG_YOUNG) {", "if (h->flags & (AVANT_FLAG_YOUNG | AVANT_FLAG_LARGE)) {", 0,
+     "if (%F & AVANT_FLAG_YOUNG) {", "if (%F & (AVANT_FLAG_YOUNG | AVANT_FLAG_LARGE)) {",
      "only a young holder skips the barrier (a large mature one must be remembered)"),
     ("old_holder_rem", "runtime/avant_gc_remset.c", "avant_barrier",
-     "rem_add(obj);", "(void)0;", 0,
+     "rem_add(%V);", "(void)0;",
      "an old holder's first store since the last young collection remembers it"),
     ("rem_bit_push", "runtime/avant_gc_remset.c", "rem_add_bit",
-     "rem_push(&gc_heap.remset, &gc_heap.rem_n, &gc_heap.rem_cap, obj);", "(void)0;", 0,
+     "rem_push(&gc_heap.remset, &gc_heap.rem_n, &gc_heap.rem_cap, %V);", "(void)0;",
      "a holder whose remembered bit is set is in the set (one thread, or a collection)"),
     ("rem_buf_push", "runtime/avant_gc_remset.c", "rem_add_bit",
-     "rem_push(&gc_thread.rembuf, &gc_thread.rembuf_n, &gc_thread.rembuf_cap, obj);", "(void)0;", 0,
+     "rem_push(&gc_thread.rembuf, &gc_thread.rembuf_n, &gc_thread.rembuf_cap, %V);", "(void)0;",
      "in a shared program the thread that set the bit appends the holder to its buffer, merged into the set at the next pause"),
     ("keep_young_holders", "runtime/avant_gc_remset.c", "gc_rem_keep_young_holders",
-     "rem_add(obj);", "(void)0;", 0,
+     "rem_add(%V);", "(void)0;",
      "a holder of a young large object that stays young after a young collection is remembered"),
     ("keep_large_card_all", "runtime/avant_gc_remset.c", "gc_rem_keep_large_holders",
-     "h->flags |= AVANT_FLAG_CARD_ALL;", "(void)0;", 0,
+     "%V->flags |= AVANT_FLAG_CARD_ALL;", "(void)0;",
      "after a full collection that left young buffers young, a carded holder counts every card"),
     ("keep_large_remc", "runtime/avant_gc_remset.c", "gc_rem_keep_large_holders",
-     "rem_add_bit(obj, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "rem_add_bit(%V, AVANT_FLAG_REMC);", "(void)0;",
      "after a full collection that left young buffers young, a carded holder of one is remembered"),
     ("keep_large_rem", "runtime/avant_gc_remset.c", "gc_rem_keep_large_holders",
-     "rem_add_bit(obj, AVANT_FLAG_REM);", "(void)0;", 0,
+     "rem_add_bit(%V, AVANT_FLAG_REM);", "(void)0;",
      "after a full collection that left young buffers young, a holder of one is remembered"),
     ("settle_scan_remark", "runtime/avant_gc_remset.c", "gc_cards_settle",
-     "gc_heap.cards[ecs_c_] = 1;", "(void)0;", 0,
+     "gc_heap.cards[%V] = 1;", "(void)0;",
      "a card read by its marks is marked again while one of its slots still names a young object"),
     ("settle_all_mark", "runtime/avant_gc_remset.c", "gc_cards_settle",
-     "gc_heap.cards[gc_card_index(slot)] = 1;", "(void)0;", 0,
+     "gc_heap.cards[gc_card_index(%V)] = 1;", "(void)0;",
      "a buffer scanned whole has the card of each slot naming a young object marked"),
     ("settle_rem", "runtime/avant_gc_remset.c", "gc_cards_settle",
-     "rem_add_bit(p, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "rem_add_bit(%V, AVANT_FLAG_REMC);", "(void)0;",
      "a carded buffer with a marked card after a young collection stays remembered"),
     ("scrub_card_all", "runtime/avant_gc_remset.c", "gc_rem_full_scrub",
-     "h->flags |= AVANT_FLAG_CARD_ALL;", "(void)0;", 0,
+     "%V->flags |= AVANT_FLAG_CARD_ALL;", "(void)0;",
      "a carded entry kept by a full collection counts every card (defragmentation moved what its cards said)"),
     ("scrub_drops_live", "runtime/avant_gc_remset.c", "gc_rem_full_scrub",
-     "!rem_names_young(obj)", "1", 0,
+     "!rem_names_young(obj)", "1",
      "the full collection's scrub keeps a live holder that still names a young object"),
     ("moved_card_all", "runtime/avant_gc_remset.c", "avant_gc_moved",
-     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "gc_hdr_or(%V, AVANT_FLAG_CARD_ALL);", "(void)0;",
      "references moved within a carded buffer (a sort, a reverse) make every card count"),
     ("at_barrier", "runtime/avant_gc_remset.c", "avant_barrier_at",
-     "avant_barrier(start);", "(void)0;", 0,
+     "avant_barrier(%V);", "(void)0;",
      "a store through an address inside a heap object remembers that object"),
     ("trace_rem_card_all", "runtime/avant_gc_sticky.c", "trace_object",
-     "if (from_mature && (fl & AVANT_FLAG_REMC) && !(fl & AVANT_FLAG_CARD_ALL)) {", "if (from_mature && (fl & AVANT_FLAG_REMC)) {", 0,
+     "if (from_mature && (%F & AVANT_FLAG_REMC) && !(%F & AVANT_FLAG_CARD_ALL)) {", "if (from_mature && (%F & AVANT_FLAG_REMC)) {",
      "a remembered buffer whose every card counts is traced whole, not by its marked cards"),
     ("rem_scan_card_all", "runtime/avant_gc_sticky.c", "trace_all",
-     "int carded = (oh->flags & AVANT_FLAG_REMC) && !(oh->flags & AVANT_FLAG_CARD_ALL);", "int carded = (oh->flags & AVANT_FLAG_REMC) != 0;", 0,
+     "int carded = (%F & AVANT_FLAG_REMC) && !(%F & AVANT_FLAG_CARD_ALL);", "int carded = (%F & AVANT_FLAG_REMC) != 0;",
      "a remembered set entry whose every card counts is scanned whole, not by its marked cards"),
 ]
 
@@ -265,32 +266,99 @@ CARD = [
 # barrier statements compiler/mir/ inserts are found, not listed.
 EMIT = [
     ("holder_call", "compiler/llvm/emit_gc.av", "ll_barrier_call",
-     'e.line("call void @avant_barrier(ptr ${h})")', "", 0,
+     'e.line("call void @avant_barrier(ptr ${%V})")', "",
      "the holder form of the barrier call (a store that is not an element of the holder's buffer) is emitted"),
     ("slot_call", "compiler/llvm/emit_gc.av", "ll_barrier_call",
-     'e.line("call void @avant_barrier_slot(ptr ${h}, ptr ${slot})")', "", 0,
+     'e.line("call void @avant_barrier_slot(ptr ${%V}, ptr ${%V})")', "",
      "the slot form of the barrier call (an element store: a large pointer buffer marks the slot's card) is emitted"),
     ("inline_test_skips_old", "compiler/llvm/emit_gc.av", "ll_barrier",
-     'e.line("${skip} = icmp ugt i16 ${mk}, -32768")', 'e.line("${skip} = icmp uge i16 ${mk}, -32768")', 0,
+     'e.line("${%V} = icmp ugt i16 ${%V}, -32768")', 'e.line("${%V} = icmp uge i16 ${%V}, -32768")',
      "the inline test skips the call only for a heap holder that is young or remembered, not for every heap holder"),
     ("nil_store_as_any", "compiler/llvm/emit_gc.av", "ll_barrier_stores_nil",
-     "return a.kind == mok_null", "return true", 0,
+     "return a.kind == mok_null", "return true",
      "only a store of nil takes the barrier that tests the store log alone"),
     ("barrier_at_call", "compiler/llvm/emit_gc.av", "ll_barrier_at",
-     'e.line("call void @avant_barrier_at(ptr ${a})")', "", 0,
+     'e.line("call void @avant_barrier_at(ptr ${%V})")', "",
      "the unknown-holder form (a store through an address that may be inside an object) is emitted"),
     ("birth_barrier", "compiler/llvm/emit_gc.av", "ll_alloc_birth",
-     'e.line("call void @avant_barrier(ptr ${r})")', "", 0,
+     'e.line("call void @avant_barrier(ptr ${%V})")', "",
      "an allocation's slow-path result that serves an open-holder store is barriered at birth (only the inline path is sure to return a young object)"),
     ("push_slot_call", "compiler/llvm/emit_gc.av", "ll_array_push",
-     'e.line("call void @avant_barrier_slot(ptr ${dp}, ptr ${ep})")', "", 0,
+     'e.line("call void @avant_barrier_slot(ptr ${%V}, ptr ${%V})")', "",
      "the inline push of a reference barriers the buffer's slot before the store"),
     ("push_test_skips_old", "compiler/llvm/emit_gc.av", "ll_array_push",
-     'e.line("${old} = icmp ule i16 ${yb}, -32768")', 'e.line("${old} = icmp ult i16 ${yb}, -32768")', 0,
+     'e.line("${%V} = icmp ule i16 ${%V}, -32768")', 'e.line("${%V} = icmp ult i16 ${%V}, -32768")',
      "the inline push's test takes the barrier for a heap buffer that is neither young nor remembered"),
     ("init_receiver_barrier", "compiler/mir/fresh.av", "mir_fresh_init_barriers",
-     "out.push(bst)", "", 0,
+     "out.push(bst)", "",
      "every call of an initialize gets a barrier on its receiver unless one is there, so the receiver is open"),
+]
+
+# atomic: the accesses a mutator makes to a word another thread may change
+# at the same time (a header's flag bits, the committed size, a block's
+# start words), atomic so that the barrier, the pin and the allocation
+# paths are free of data races; each plant makes one of them a plain
+# access, or a read-modify-write of two plain accesses. On one thread a
+# plant changes nothing (the instructions are the same on x86-64, or a
+# plain or replaces an atomic one): only a race detector sees it, so the
+# kind's detector is ThreadSanitizer over the suite's threaded files
+# (tsan; tsan-code with the program's code instrumented too, for the
+# compiler's own atomics).
+ATOMIC = [
+    ("hdr_or_plain", "runtime/avant_gc_remset.c", "gc_hdr_or",
+     "__atomic_fetch_or(&%V->flags, %V, __ATOMIC_RELAXED);", "%1->flags |= %2;",
+     "a mutator's change of a header's flag bits (REM, REMC, CARD_ALL, PINNED) is one atomic or: a plain one loses another thread's bit set at the same time"),
+    ("hdr_and_plain", "runtime/avant_gc_remset.c", "gc_hdr_and",
+     "__atomic_fetch_and(&%V->flags, %V, __ATOMIC_RELAXED);", "%1->flags &= %2;",
+     "a mutator's clearing of a header's flag bits is one atomic and"),
+    ("rem_bit_rmw_plain", "runtime/avant_gc_remset.c", "rem_add_bit",
+     "%V = __atomic_fetch_or(&%V->flags, %V, __ATOMIC_RELAXED);", "%1 = %2->flags; %2->flags = (uint16_t)(%1 | %3);",
+     "the one thread that sets a holder's remembered bit appends it: the bit is set by one atomic or, whose old value says which thread set it"),
+    ("rem_bit_test_plain", "runtime/avant_gc_remset.c", "rem_add_bit",
+     "avant_hdr_flags(%V) & %V", "%1->flags & %2",
+     "the remembered bit's first test in a shared program is an atomic load"),
+    ("barrier_flags_plain", "runtime/avant_gc_remset.c", "avant_barrier",
+     "%V = avant_hdr_flags(%V);", "%1 = %2->flags;",
+     "the barrier reads its holder's flags by one atomic load"),
+    ("barrier_remc_plain", "runtime/avant_gc_remset.c", "avant_barrier",
+     "!(avant_hdr_flags(%V) & AVANT_FLAG_REMC)", "!(%1->flags & AVANT_FLAG_REMC)",
+     "the barrier's second read of the carded bit, after the lookup, is an atomic load"),
+    ("carded_rem_plain", "runtime/avant_gc_remset.c", "barrier_carded_rem",
+     "!(avant_hdr_flags(%V) & AVANT_FLAG_REMC)", "!(%1->flags & AVANT_FLAG_REMC)",
+     "the slot barrier's test of the carded bit is an atomic load"),
+    ("slot_flags_plain", "runtime/avant_gc_remset.c", "avant_barrier_slot",
+     "(avant_hdr_flags(%V) & (", "(%1->flags & (",
+     "the slot barrier reads its holder's flags by one atomic load"),
+    ("slot_committed_plain", "runtime/avant_gc_remset.c", "avant_barrier_slot",
+     "gc_committed()", "gc_heap.committed",
+     "the slot barrier reads the committed size by an acquire load (another thread's allocation may commit a chunk meanwhile)"),
+    ("moved_flags_plain", "runtime/avant_gc_remset.c", "avant_gc_moved",
+     "(avant_hdr_flags(%V) & (", "(%1->flags & (",
+     "the moved-references report reads the buffer's flags by one atomic load"),
+    ("commit_store_plain", "runtime/avant_gc_heap.c", "commit_new_chunk",
+     "__atomic_store_n(&gc_heap.committed, %E, __ATOMIC_RELEASE);", "gc_heap.committed = %1;",
+     "a new chunk's committed size is stored with release order, after its side tables (a lookup that passes the bound reads committed memory)"),
+    ("pin_flags_plain", "runtime/avant_gc_roots.c", "pin_locked",
+     "avant_hdr_flags(%V) & AVANT_FLAG_PINNED", "%1->flags & AVANT_FLAG_PINNED",
+     "a pin reads the object's pinned bit by an atomic load"),
+    ("alloc_start_plain", "runtime/avant_gc_alloc.c", "bump_take",
+     "set_start_mt(%V, %V);", "set_start(%1, %2);",
+     "an allocation sets its object's start bit by relaxed atomic accesses to the block's start word, which other threads' lookups read"),
+    ("barrier_load_plain", "compiler/llvm/emit_gc.av", "ll_barrier",
+     'e.line("${%V} = load atomic i16, ptr ${%V} monotonic, align 2")', 'e.line("${%1} = load i16, ptr ${%2}, align 2")',
+     "the inline barrier's load of the holder's flags is atomic (monotonic)"),
+    ("push_load_plain", "compiler/llvm/emit_gc.av", "ll_array_push",
+     'e.line("${%V} = load atomic i16, ptr ${%V} monotonic, align 2")', 'e.line("${%1} = load i16, ptr ${%2}, align 2")',
+     "the inline push's load of the buffer's flags is atomic (monotonic)"),
+    ("pop_load_plain", "compiler/llvm/emit_gc.av", "ll_array_pop",
+     'e.line("${%V} = load atomic i16, ptr ${%V} monotonic, align 2")', 'e.line("${%1} = load i16, ptr ${%2}, align 2")',
+     "the inline pop's load of the buffer's flags is atomic (monotonic)"),
+    ("start_bit_store_plain", "compiler/llvm/emit_gc.av", "ll_alloc_start_bit",
+     'e.line("store atomic i64 ${%V}, ptr ${%V} monotonic, align 8")', 'e.line("store i64 ${%1}, ptr ${%2}, align 8")',
+     "the inline allocation's store of its block's start word is atomic (monotonic)"),
+    ("poll_load_plain", "compiler/llvm/emit_gc.av", "ll_gc_poll",
+     'e.line("${%V} = load atomic volatile i32, ptr @avant_gc_requested monotonic, align 4")', 'e.line("${%1} = load volatile i32, ptr @avant_gc_requested, align 4")',
+     "the safepoint poll's load of the request flag is atomic (monotonic)"),
 ]
 
 MIR_SKIP = {"selftest.av", "example.av"}
@@ -414,7 +482,7 @@ def make_c_patch(kind, name, a, b, m, src, func, start):
 
 
 def curated_c(entry, kind):
-    name, path, func, old, new, occ, note = entry
+    name, path, func, pat, new, note = entry
     src = read(os.path.join(WT, path))
     m = mask_c(src)
     owner, start = c_functions(m)
@@ -427,21 +495,80 @@ def curated_c(entry, kind):
         f1 += 1
     lo = sum(len(x) + 1 for x in lines[:f0])
     hi = sum(len(x) + 1 for x in lines[:f1 + 1])
-    return find_in_body(kind, name, path, func, src, lo, hi, old, new, occ, note)
+    return find_in_body(kind, name, path, func, src, m, lo, hi, pat, new, note)
 
 
-def find_in_body(kind, name, path, func, src, lo, hi, old, new, occ, note):
-    pos = lo
-    for _ in range(occ + 1):
-        k = src.find(old, pos, hi)
-        if k < 0:
-            raise SystemExit("plant: %s.%s: %r not found (occurrence %d) in %s of %s: the table is stale" % (kind, name, old, occ, func, path))
-        pos = k + 1
+# The table entries' patterns: what one real edit of the line could
+# change (a variable renamed, the header's flags read through a helper or
+# into a local, the line wrapped) does not stale an entry; a pattern names
+# its line by its tokens, and must match exactly one place in its function.
+#   %F  the header's flags however they are read: h->flags, oh->flags,
+#       avant_hdr_flags(h), a local copy such as fl
+#   %V  one identifier (a variable, a temporary's name)
+#   %E  an expression (no ';', '{' or '}'), as short as the match allows
+# Tokens (identifiers, numbers, placeholders, punctuation) may have any
+# white space between them, and at least one between two words. In the
+# new text a placeholder is what the pattern's placeholder of the same
+# letter matched, in order (the first %F of the new text is the first %F
+# of the pattern's match).
+PLACE = {"F": r"(?:avant_hdr_flags\(\s*\w+\s*\)|\w+\s*->\s*flags|\w+)",
+         "V": r"\w+",
+         "E": r"[^;{}]+?"}
+TOKEN = re.compile(r"%[FVE]|\w+|\S")
+
+
+def pattern_re(pat):
+    out = []
+    prev_word = False
+    for t in TOKEN.findall(pat):
+        word = t[0] == "%" or t[0].isalnum() or t[0] == "_"
+        if out:
+            out.append(r"\s+" if (word and prev_word) else r"\s*")
+        if t[0] == "%":
+            out.append("(%s)" % PLACE[t[1]])
+        else:
+            out.append(re.escape(t))
+        prev_word = word
+    return re.compile("".join(out))
+
+
+def fill(new, pat, mt):
+    """NEW with each placeholder replaced by what the same letter's
+    placeholder of PAT matched, in order."""
+    got = {}
+    for i, t in enumerate(re.findall(r"%[FVE]", pat)):
+        got.setdefault(t, []).append(mt.group(i + 1))
+    used = {}
+    allg = [mt.group(i + 1) for i in range(len(re.findall(r"%[FVE]", pat)))]
+
+    def one(m):
+        t = m.group(0)
+        if t[1].isdigit():
+            return allg[int(t[1]) - 1]
+        k = used.get(t, 0)
+        used[t] = k + 1
+        return got[t][k]
+    return re.sub(r"%[FVE1-9]", one, new)
+
+
+def find_in_body(kind, name, path, func, src, hay, lo, hi, pat, new, note):
+    """The one place of PAT in SRC[LO:HI] (HAY: SRC as matched, with C's
+    comments masked), as a Site; a pattern found nowhere or at more than
+    one place stops the tool, so a table never plants the wrong line."""
+    rx = pattern_re(pat)
+    found = [mt for mt in rx.finditer(hay, lo, hi)]
+    if len(found) != 1:
+        where = ", ".join("line %d" % (line_of(src, mt.start()) + 1) for mt in found)
+        raise SystemExit("plant: %s.%s: %r matches %s in %s of %s: the table is stale (one match is required)" % (
+            kind, name, pat, ("%d places (%s)" % (len(found), where)) if found else "nothing", func, path))
+    mt = found[0]
+    k, old = mt.start(), src[mt.start():mt.end()]
+    rep = fill(new, pat, mt)
     ln = line_of(src, k)
 
-    def patch(text, k=k, old=old, new=new):
+    def patch(text, k=k, old=old, rep=rep):
         assert text[k:k + len(old)] == old
-        return text[:k] + new + text[k + len(old):]
+        return text[:k] + rep + text[k + len(old):]
     return Site("%s.%s" % (kind, name), kind, path, ln + 1, func, src.split("\n")[ln].strip(), patch, note)
 
 
@@ -472,7 +599,7 @@ def av_functions(lines):
 
 
 def curated_av(entry, kind):
-    name, path, func, old, new, occ, note = entry
+    name, path, func, pat, new, note = entry
     src = read(os.path.join(WT, path))
     lines = src.split("\n")
     _, spans = av_functions(lines)
@@ -481,7 +608,7 @@ def curated_av(entry, kind):
     f0, f1 = spans[func]
     lo = sum(len(x) + 1 for x in lines[:f0])
     hi = sum(len(x) + 1 for x in lines[:f1 + 1])
-    return find_in_body(kind, name, path, func, src, lo, hi, old, new, occ, note)
+    return find_in_body(kind, name, path, func, src, src, lo, hi, pat, new, note)
 
 
 def mir_sites():
@@ -513,13 +640,14 @@ def mir_sites():
     return sites
 
 
-KINDS = ["barrier", "overwrite", "moved", "card", "root", "scope", "emitter"]
+KINDS = ["barrier", "overwrite", "moved", "card", "root", "scope", "emitter", "atomic"]
 
 
 def all_sites():
     sites = c_sites()
     sites += [curated_c(e, "card") for e in CARD]
     sites += [curated_av(e, "emitter") for e in EMIT]
+    sites += [(curated_av if e[1].endswith(".av") else curated_c)(e, "atomic") for e in ATOMIC]
     sites += mir_sites()
     order = {k: i for i, k in enumerate(KINDS)}
     sites.sort(key=lambda s: (order[s.kind], s.file, s.line, s.id))
@@ -971,7 +1099,7 @@ def build(sid, show=True):
         raise SystemExit("plant: run sh tools/plant.sh prepare first")
     pdir = os.path.join(P, "p", s.id)
     noop = os.environ.get("PLANT_NOOP") == "1"
-    if s.kind == "emitter":
+    if s.file.startswith("compiler/"):
         st = build_compiler(pdir, None if noop else s)
         if noop and st["status"] == "built":
             # the unplanted compiler, compared with the base compiler
@@ -1159,6 +1287,66 @@ def detector_gen(root, compiler, out):
     return ("green" if rc == 0 else "red"), note if rc else "status 0", wall, cpu
 
 
+# tsan: ThreadSanitizer over the suite's threaded files (tools/san-suite.sh's
+# thread mode, its build and suite steps) with the plant's runtime
+# instrumented, in a copy of the plant's runtime sources (the instrumented
+# build writes runtime/build/san/thread/, which must not reach the base
+# through the plant tree's hard links); a plant of the compiler's own code
+# runs with the programs' code instrumented too (SAN_SUITE_CODE=1). Red when
+# a step's programs misbehave or any report is left (the suppressions are
+# tests/san/tsan.supp's); the base has none. Run for the atomic kind only
+# (PLANT_TSAN_KINDS, a comma list, for others): no other kind's plant is a
+# race.
+def detector_tsan(root, compiler, out):
+    kinds = os.environ.get("PLANT_TSAN_KINDS", "atomic").split(",")
+    if OWN_KIND[0] not in kinds and OWN_KIND[0] != "base":
+        return "skipped", "tsan runs for the %s kinds only (PLANT_TSAN_KINDS)" % ",".join(kinds), 0, 0
+    t = os.path.join(out, "tsan-root")
+    if os.path.exists(t):
+        shutil.rmtree(t)
+    os.makedirs(os.path.join(t, "bin"))
+    shutil.copytree(os.path.join(root, "runtime"), os.path.join(t, "runtime"), symlinks=True,
+                    ignore=lambda d, names: ["build"] if d == os.path.join(root, "runtime") else [])
+    base = os.path.join(plant_dir(), "base")
+    for d in ("lib", "tests", "examples", "tools"):
+        os.symlink(os.path.join(root if d == "lib" else base, d), os.path.join(t, d))
+    os.symlink(os.path.join(base, "avant.toml"), os.path.join(t, "avant.toml"))
+    os.symlink(compiler, os.path.join(t, "bin", "avant-c-llvm"))
+    env = det_env(t, compiler, os.path.join(out, "tmp-tsan"))
+    env["SAN_SUITE_JOBS"] = jobs()
+    env["SAN_SUITE_RUNNER"] = ""
+    if OWN_FILE[0].startswith("compiler/") or os.environ.get("PLANT_TSAN_CODE") == "1":
+        env["SAN_SUITE_CODE"] = "1"
+    so = os.path.join(out, "tsan")
+    if os.path.exists(so):
+        shutil.rmtree(so)
+    os.makedirs(os.path.join(so, "reports"))
+    tool = os.path.join(t, "tools", "san-suite.sh")
+    log = os.path.join(out, "tsan.log")
+    wall = cpu = 0.0
+    note = ""
+    for step in ("build", "suite"):
+        rc, w, c = sh(["timeout", "-k", "10", "900", "sh", tool, "--step", step, so, "thread"], log, cwd=t, env=env)
+        wall += w
+        cpu += c
+        if rc != 0:
+            note = "the %s step failed (status %d)" % (step, rc)
+            break
+    reps = []
+    rd = os.path.join(so, "reports")
+    for dp, _, fn in os.walk(rd):
+        for x in fn:
+            with open(os.path.join(dp, x), errors="replace") as f:
+                for ln in f:
+                    if ln.startswith("WARNING: ThreadSanitizer"):
+                        reps.append(ln.strip()[len("WARNING: ThreadSanitizer: "):])
+    if reps:
+        note = ("%d reports: " % len(reps)) + "; ".join(sorted(set(reps))[:4]) + ((" (" + note + ")") if note else "")
+    clean_tmp(os.path.join(out, "tmp-tsan"))
+    shutil.rmtree(os.path.join(t, "runtime"), ignore_errors=True)
+    return ("red" if (reps or note) else "green"), note or "0 reports", wall, cpu
+
+
 # own-tests: the suite's files that exercise the planted site's own unit
 # (a collector unit's plant and an emitter plant take the collector's and
 # the closures' files).
@@ -1219,9 +1407,10 @@ def detector_own(root, compiler, out):
 
 
 OWN_UNIT = ["-"]
+OWN_FILE = ["-"]
 OWN_KIND = ["-"]
 
-DETECTORS = {"matrix": detector_matrix, "matrix-cf": detector_matrix_cf, "mature-matrix": detector_mature_matrix, "quick-matrix": detector_quick_matrix, "gen": detector_gen, "own-tests": detector_own}
+DETECTORS = {"tsan": detector_tsan, "matrix": detector_matrix, "matrix-cf": detector_matrix_cf, "mature-matrix": detector_mature_matrix, "quick-matrix": detector_quick_matrix, "gen": detector_gen, "own-tests": detector_own}
 for _m in MODES_ALL:
     DETECTORS["gc-" + _m] = gc_mode(_m)
 
@@ -1235,7 +1424,7 @@ def expand(dets):
         elif d in DETECTORS:
             out.append(d)
         else:
-            raise SystemExit("plant: no detector %s (quick-matrix, matrix, matrix-cf, gc-files or gc-MODE, gen, own-tests)" % d)
+            raise SystemExit("plant: no detector %s (quick-matrix, matrix, matrix-cf, gc-files or gc-MODE, gen, own-tests, tsan)" % d)
     return out
 
 
@@ -1287,7 +1476,8 @@ def run(sid, out, dets):
         open(rp, "a").write(line)
         print(line, end="")
         return
-    compiler = os.path.join(pdir, "bin", "avant") if s.kind == "emitter" else os.path.join(WT, "bin", "avant-c-llvm")
+    compiler = os.path.join(pdir, "bin", "avant") if s.file.startswith("compiler/") else os.path.join(WT, "bin", "avant-c-llvm")
+    OWN_FILE[0] = s.file
     OWN_UNIT[0] = s.file if sid != "base" else os.environ.get("PLANT_BASE_UNIT", "-")
     OWN_KIND[0] = s.kind
     every = os.environ.get("PLANT_ALL") == "1"
