@@ -1,0 +1,417 @@
+import harness
+import std.digest
+import std.fs
+import std.process
+import std.regex
+
+// std.regex's engines against each other, on the same patterns and texts.
+//
+// PCRE2's JIT against its interpreter: every pattern built at run time is
+// compiled by the JIT, code made at run time whose forms depend on the
+// CPU, and the interpreter runs only for the patterns the JIT refuses.
+// Here this program runs itself twice as a child, once as it is and once
+// with the runtime's internal variable AVANT_RE_NO_JIT=1 (no pattern
+// JIT-compiled), and both children must give the same finds, matches,
+// groups, counts, replacements and splits for every pattern on every
+// text (long texts with matches at every offset near the vector widths
+// included), the first having compiled its patterns with the JIT and
+// the second none.
+//
+// The scanners against PCRE2: a pattern written as a literal is compiled
+// into the program as a scanner when its translation keeps PCRE2's
+// answers. A program of patterns drawn at random from the grammar the
+// translation reads (bytes, classes, groups, alternations, loops, lazy
+// `.*?`, caseless or not) is written, compiled by the compiler under
+// test and run: each pattern's literal and its run-time copy must give
+// the same matches and groups on every text, and a fair share of the
+// patterns must be scanners (else the comparison would be empty).
+//
+// A count past 2^31 matches: the runtime's internal variable
+// AVANT_RE_COUNT_FROM starts a count from that many matches, so a short
+// text shows what only a text of 2^31 bytes reaches otherwise.
+
+lib reengines {
+  fun avant_regex_jit_compiled: Int
+}
+
+fn pcre_patterns: Array(String) {
+  [
+    "abc", "needle", "(?i)needle", "a+", "a*b", "[a-c]+", "[^a-c ]+", "\\d+", "\\w+", "\\s+", "\\bword\\b",
+    "(a+)\\1", "(\\w+)@(\\w+)\\.com", "x(?=yz)", "(?<=x)y", "(?<!x)y", "^\\w+", "\\w+$", "(?m)^\\w+$",
+    "a.*?b", "a.*b", "(?s)a.*b", "a++b", "(?>a+)b", "(a|ab)(c|bcd)", "(?<y>\\d{4})-(?<m>\\d\\d)",
+    "x{3,5}", "(?:ab){2,}", "é+", "(é|e)+", "[éè]", "\\{\\{(.*?)\\}\\}", "(?i)[a-z]+[0-9]", "(a)|b",
+    "((a)|(b))*c", "z", "zz", "(?i)z", "[xyz]{2}", "\\x00", "q|r|st|uvw", "\\s*,\\s*", "(?:(a)?b)*",
+  ]
+}
+
+// A text of n bytes from a seed: mostly letters, some spaces, digits and
+// newlines, a few UTF-8 pairs.
+fn text_of(seed: Int, n: Int): String {
+  b = Buf.new(n + 8)
+  x = (seed * 7919 + 12345) % 2147483648
+  for i in 0..n {
+    x = (x * 1103515245 + 12345) % 2147483648
+    k = (x >> 8) % 40
+    if k < 26 {
+      b.push_byte(97 + k)
+    } else if k < 30 {
+      b.push_byte(32)
+    } else if k < 35 {
+      b.push_byte(48 + k - 30)
+    } else if k == 35 {
+      b.push_byte(10)
+    } else if k == 36 {
+      b.push_byte(195)
+      b.push_byte(169)
+    } else {
+      b.push_byte(120 + k - 37)
+    }
+  }
+  b.to_s()
+}
+
+fn engine_texts: Array(String) {
+  t: Array(String) = ["", "a", "ab", "abc", "aab", "abcd", "aaab", "word words sword", "x@y.com a@b.com", "2026-11-27", "xyz yz xy", "éèe", "{{a}} {{b}}", "\x00x\x00", "q r st uvw", "a , b,c", "abbab", "line\nnext\n", "AbC aBc", "zz z"]
+  for n in [15, 16, 17, 31, 32, 33, 63, 64, 65, 200] {
+    t.push(text_of(n, n))
+  }
+  // A needle at every offset of a long text, and near its end.
+  for off in 0..70 {
+    b = Buf.new(300)
+    b.push_str(text_of(off + 100, off))
+    b.push_str("needle zz x{{k}} wordy 1234 xxx")
+    b.push_str(text_of(off + 200, 150))
+    t.push(b.to_s())
+  }
+  t.push(text_of(9, 4000))
+  t
+}
+
+fn answers(r: regex.Regex, s: String): String {
+  b = Buf.new()
+  if m = r.find(s) {
+    b.push_str("f${m.start}..${m.end}")
+  }
+  if m = r.find(s, s.size / 2) {
+    b.push_str(" h${m.start}..${m.end}")
+  }
+  it = r.matches(s)
+  while m = it.next() {
+    b.push_str(" ${m.start}..${m.end}")
+    for g in 1..4 {
+      if sp = m.span(g) {
+        b.push_str("/${sp.lo}..${sp.hi}")
+      } else {
+        b.push_str("/-")
+      }
+    }
+  }
+  b.push_str(" c${r.count(s)}")
+  b.push_str(" r${r.replace(s, "<$1>")}")
+  b.push_str(" s${r.split(s).size}")
+  b.to_s()
+}
+
+// The child: one line a pattern, the digest of its answers on every text.
+fn engine_child: Int {
+  texts = engine_texts()
+  for p in pcre_patterns() {
+    q = p + ""
+    for caseless in [false, true] {
+      if r = regex.Regex.compile(q, caseless) {
+        all = Buf.new()
+        for s in texts {
+          all.push_str(answers(r, s))
+          all.push_byte(10)
+        }
+        puts("${q} ${caseless} ${digest.sha256_hex(all.to_bytes())}")
+        r.close()
+      } else {
+        puts("${q} ${caseless} does not compile")
+      }
+    }
+  }
+  puts("jit ${reengines.avant_regex_jit_compiled()}")
+  0
+}
+
+fn count_child: Int {
+  q = "b*"
+  q = q + ""
+  if r = regex.Regex.compile(q) {
+    puts("count ${r.count("aaa")}")
+    tc = r.try_count("aaa")
+    if n = tc {
+      puts("try_count ${n}")
+    }
+  }
+  0
+}
+
+fn child_env: Array(String) {
+  ["-u", "AVANT_TEST_NAMES", "-u", "AVANT_TEST_ONLY", "-u", "AVANT_TEST_LIST", "-u", "AVANT_JUNIT_FRAGMENT", "-u", "AVANT_TEST_RESULTS", "-u", "AVANT_RE_NO_JIT", "-u", "AVANT_RE_COUNT_FROM"]
+}
+
+fn run_child(c: Checks, name: String, env: String, mode: String): String {
+  out = "${scratch_dir()}/engines-${name}.log"
+  args: Array(String) = []
+  args.concat(child_env())
+  if env.size > 0 {
+    args.push(env)
+  }
+  args.push(process.args()[0])
+  args.push(mode)
+  st = run_out("/usr/bin/env", args, out) ?? -1
+  c.eq_int(st, 0, "${name}: the child runs")
+  fs.read(out) ?? ""
+}
+
+fn test_jit_against_interpreter(c: Checks) {
+  jit = run_child(c, "jit", "", "--engines").split("\n")
+  interp = run_child(c, "interpreter", "AVANT_RE_NO_JIT=1", "--engines").split("\n")
+  c.eq_int(jit.size, interp.size, "both children answer for every pattern (${jit.size} lines)")
+  c.expect(jit.size > 2 * pcre_patterns().size, "a line a pattern and flag (${jit.size} lines)")
+  n = jit.size
+  if interp.size < n {
+    n = interp.size
+  }
+  same = 0
+  for i in 0..n {
+    if jit[i].starts_with("jit ") {
+      continue
+    }
+    if jit[i] == interp[i] {
+      same += 1
+    } else {
+      c.expect(false, "JIT and interpreter differ: ${jit[i]} | ${interp[i]}")
+    }
+  }
+  c.expect(same >= 2 * pcre_patterns().size, "JIT and interpreter agree on every pattern (${same})")
+  jit_line = ""
+  interp_line = ""
+  for l in jit {
+    if l.starts_with("jit ") {
+      jit_line = l
+    }
+  }
+  for l in interp {
+    if l.starts_with("jit ") {
+      interp_line = l
+    }
+  }
+  c.expect(jit_line.size > 4 && jit_line != "jit 0", "the first child compiled its patterns with the JIT (${jit_line})")
+  c.eq_str(interp_line, "jit 0", "under AVANT_RE_NO_JIT=1 no pattern is JIT-compiled")
+}
+
+fn test_count_past_int32(c: Checks) {
+  got = run_child(c, "count-from", "AVANT_RE_COUNT_FROM=2147483646", "--count")
+  c.eq_str(got, "count 2147483650\ntry_count 2147483650\n", "a count past 2^31 matches is the count (b* on aaa: four matches from 2147483646)")
+  plain = run_child(c, "count", "", "--count")
+  c.eq_str(plain, "count 4\ntry_count 4\n", "without the variable the count starts at 0")
+}
+
+// Patterns drawn from the translation's grammar by a fixed generator.
+class Gen {
+  x: Int = 1
+  caps: Int = 0
+
+  fn initialize(seed: Int) {
+    self.x = (seed * 7919 + 17) % 2147483648
+  }
+
+  fn next(n: Int): Int {
+    self.x = (self.x * 1103515245 + 12345) % 2147483648
+    (self.x >> 8) % n
+  }
+
+  fn atom(d: Int): String {
+    r = next(100)
+    if r < 45 || d > 2 {
+      return ["a", "b", "c", "a", "b", "A"][next(6)]
+    }
+    if r < 55 {
+      return "."
+    }
+    if r < 67 {
+      return ["[ab]", "[^a]", "[a-b]", "[bc]", "\\w", "\\s", "\\S", "[A-b]"][next(8)]
+    }
+    inner = alt(d + 1)
+    if self.caps == 0 && next(2) == 0 {
+      self.caps = 1
+      return "(${inner})"
+    }
+    "(?:${inner})"
+  }
+
+  fn piece(d: Int): String {
+    a = atom(d)
+    if next(100) < 55 {
+      return a
+    }
+    if a == "." && next(10) < 4 {
+      return ".*?"
+    }
+    // A group holding a loop takes a bounded count only, so that no
+    // pattern backtracks past PCRE2's match limit.
+    if a.size > 2 && (a.contains("*") || a.contains("+") || a.contains("{")) {
+      return a + ["?", "{1,2}", "{2}", "{0,2}"][next(4)]
+    }
+    a + ["*", "+", "?", "{1,2}", "{2}", "{0,2}"][next(6)]
+  }
+
+  fn fixed_alt: String {
+    ws: Array(String) = []
+    for k in 0..(2 + next(3)) {
+      w = Buf.new()
+      for j in 0..(1 + next(4)) {
+        w.push_str(["a", "b", "c"][next(3)])
+      }
+      ws.push(w.to_s())
+    }
+    if next(2) == 0 {
+      // Longest first, as an alternation of words usually is.
+      ws.sort_by((w) { 0 - w.size })
+    }
+    ws.join("|")
+  }
+
+  fn concat(d: Int): String {
+    b = Buf.new()
+    for k in 0..(1 + next(3)) {
+      b.push_str(piece(d))
+    }
+    b.to_s()
+  }
+
+  fn alt(d: Int): String {
+    if next(100) < 15 {
+      return fixed_alt()
+    }
+    s = concat(d)
+    if next(100) < 30 {
+      s = s + "|" + concat(d)
+    }
+    s
+  }
+
+  fn pattern: String {
+    self.caps = 0
+    alt(0)
+  }
+}
+
+fn av_lit(s: String): String {
+  b = Buf.new()
+  b.push_byte(34)
+  for i in 0..s.size {
+    ch = s[i]
+    if ch == 92 || ch == 34 || ch == 36 {
+      b.push_byte(92)
+      b.push_byte(ch)
+    } else if ch == 10 {
+      b.push_str("\\n")
+    } else {
+      b.push_byte(ch)
+    }
+  }
+  b.push_byte(34)
+  b.to_s()
+}
+
+fn shapes_program(n: Int): String {
+  g = Gen.new(20261127)
+  o = Buf.new(1 << 16)
+  o.push_str("import std.regex\n\n")
+  o.push_str("fn answers(r: regex.Regex, s: String): String {\n  b = Buf.new()\n  it = r.matches(s)\n  while m = it.next() {\n    b.push_str(\" \${m.start}..\${m.end}\")\n    if sp = m.span(1) {\n      b.push_str(\"(\${sp.lo}..\${sp.hi})\")\n    } else {\n      b.push_str(\"(-)\")\n    }\n  }\n  b.push_str(\" count \${r.count(s)}\")\n  b.to_s()\n}\n\n")
+  o.push_str("fn texts: Array(String) {\n  t: Array(String) = [\"\"]\n")
+  // Every text of up to four bytes over a b c, and some longer ones with
+  // other bytes.
+  level: Array(String) = [""]
+  for len in 1..5 {
+    nxt: Array(String) = []
+    for s in level {
+      for ch in ["a", "b", "c"] {
+        nxt.push(s + ch)
+      }
+    }
+    for s in nxt {
+      o.push_str("  t.push(${av_lit(s)})\n")
+    }
+    level = nxt
+  }
+  for k in 0..40 {
+    w = Buf.new()
+    for j in 0..(5 + g.next(6)) {
+      w.push_str(["a", "b", "c", "A", "B", "_", " ", "\n"][g.next(8)])
+    }
+    o.push_str("  t.push(${av_lit(w.to_s())})\n")
+  }
+  o.push_str("  t\n}\n\n")
+  o.push_str("fn cmp(name: String, lit: regex.Regex, dyn: regex.Regex): Int {\n  d = 0\n  for s in texts() {\n    a = answers(lit, s)\n    w = answers(dyn, s)\n    if a != w {\n      puts(\"differ: \${name} on \${s.size} bytes '\${s}': literal\${a} run-time\${w}\")\n      d += 1\n    }\n  }\n  d\n}\n\n")
+  o.push_str("fn main {\n  d = 0\n")
+  for i in 0..n {
+    p = g.pattern()
+    fl = "false"
+    if i % 3 == 0 {
+      fl = "true"
+    }
+    o.push_str("  q${i} = ${av_lit(p)} + \"\"\n")
+    o.push_str("  if l = regex.Regex.compile(${av_lit(p)}, ${fl}) {\n    if r = regex.Regex.compile(q${i}, ${fl}) {\n      d += cmp(${av_lit(p + " " + fl)}, l, r)\n    }\n  }\n")
+  }
+  o.push_str("  puts(\"differ \${d}\")\n}\n")
+  o.to_s()
+}
+
+fn test_scanners_against_pcre2(c: Checks, compiler: String) {
+  n = 240
+  dir = scratch_dir()
+  src = "${dir}/shapes.av"
+  bin = "${dir}/shapes.bin"
+  clog = "${dir}/shapes-compile.log"
+  rlog = "${dir}/shapes-run.log"
+  _ = fs.write(src, shapes_program(n))
+  c.eq_int(compile_av(compiler, src, bin, clog), 0, "the generated program of ${n} patterns compiles")
+  notes = fs.read(clog) ?? ""
+  stays = 0
+  for line in notes.split("\n") {
+    if line.starts_with("re2c: pattern stays on PCRE2") {
+      stays += 1
+    }
+  }
+  c.expect(n - stays >= n / 4, "at least a quarter of the patterns are scanners (${n - stays} of ${n})")
+  c.eq_int(run_av_bin(bin, rlog), 0, "the generated program runs")
+  out = fs.read(rlog) ?? ""
+  c.expect(out.ends_with("differ 0\n"), "each scanner gives its pattern's PCRE2 matches and groups on every text: ${out.size} bytes of output, last ${nth_line(out, count_lines(out) - 1)}")
+  if !out.ends_with("differ 0\n") {
+    for line in out.split("\n") {
+      if line.starts_with("differ: ") {
+        c.expect(false, line)
+        break
+      }
+    }
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  args = process.args()
+  if args.size >= 2 && args[1] == "--engines" {
+    return engine_child()
+  }
+  if args.size >= 2 && args[1] == "--count" {
+    return count_child()
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  c.suite("tests/cases/test_regex_engines.av")
+  test_jit_against_interpreter(c)
+  test_count_past_int32(c)
+  if compiler = process.env("AVANT_COMPILER") {
+    test_scanners_against_pcre2(c, compiler)
+  } else {
+    c.skip("scanners against PCRE2", "AVANT_COMPILER is not set")
+  }
+  c.finish()
+}
