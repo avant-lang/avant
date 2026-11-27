@@ -1060,6 +1060,8 @@ KINDS = {
         "desc": "a Hash(String, String)",
         "ct": "Hash(String, String)", "model": "Hash(Int, Int)", "make": HSS_MAKE, "target": 2,
         "prims": {
+            "compact_full": ("deletes of half the keys, then stores under as many new ones and more (the table fills and compacts where it is)",
+                             "  ks: Array(Int) = []\n  for k, x in m {\n    if x >= 0 {\n      ks.push(k)\n    }\n  }\n  d = ks.size / 2\n  for i in 0..d {\n    _ = b.c.delete(key(ks[i * 2]))\n    _ = m.delete(ks[i * 2])\n  }\n  for i in 0..d + 8 {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
             "set_new": ("a store under a new key",
                         "  k = 700000 + r\n  b.c[key(k)] = elem(c, olds)\n  m[k] = c\n", {}),
             "set_old": ("a store under a key it holds (the value replaced)",
@@ -1090,6 +1092,8 @@ KINDS = {
         "desc": "a Hash(Int, String)",
         "ct": "Hash(Int, String)", "model": "Hash(Int, Int)", "make": HIS_MAKE, "target": 2,
         "prims": {
+            "compact_full": ("deletes of half the keys, then stores under as many new ones and more (the table fills and compacts where it is)",
+                             "  ks: Array(Int) = []\n  for k, x in m {\n    if x >= 0 {\n      ks.push(k)\n    }\n  }\n  d = ks.size / 2\n  for i in 0..d {\n    _ = b.c.delete(key(ks[i * 2]))\n    _ = m.delete(ks[i * 2])\n  }\n  for i in 0..d + 8 {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
             "set_new": ("a store under a new key",
                         "  k = 700000 + r\n  b.c[key(k)] = elem(c, olds)\n  m[k] = c\n", {}),
             "set_old": ("a store under a key it holds",
@@ -1102,6 +1106,8 @@ KINDS = {
         "desc": "a Hash(Key, String) with a struct key holding a String",
         "ct": "Hash(Key, String)", "model": "Hash(Int, Int)", "make": HXS_MAKE, "target": 1,
         "prims": {
+            "compact_full": ("deletes of half the keys, then stores under as many new ones and more (the table fills and compacts where it is)",
+                             "  ks: Array(Int) = []\n  for k, x in m {\n    if x >= 0 {\n      ks.push(k)\n    }\n  }\n  d = ks.size / 2\n  for i in 0..d {\n    _ = b.c.delete(key(ks[i * 2]))\n    _ = m.delete(ks[i * 2])\n  }\n  for i in 0..d + 8 {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
             "set_new": ("a store under a new struct key",
                         "  b.c[Key { s: elem(c, olds), i: c }] = v(c)\n  m[c] = c\n", {}),
             "grow": ("stores under many new struct keys (the table grows)",
@@ -1114,6 +1120,8 @@ KINDS = {
         "desc": "a Hash(String, Entry) with struct values holding a String",
         "decl": ENTRY, "ct": "Hash(String, Entry)", "model": "Hash(Int, Int)", "make": HSE_MAKE, "target": 2,
         "prims": {
+            "compact_full": ("deletes of half the keys, then stores under as many new ones and more (the table fills and compacts where it is)",
+                             "  ks: Array(Int) = []\n  for k, x in m {\n    if x >= 0 {\n      ks.push(k)\n    }\n  }\n  d = ks.size / 2\n  for i in 0..d {\n    _ = b.c.delete(key(ks[i * 2]))\n    _ = m.delete(ks[i * 2])\n  }\n  for i in 0..d + 8 {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n    m[k] = c\n  }\n", {}),
             "set_new": ("a store of a struct value under a new key",
                         "  k = 700000 + r\n  b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n  m[k] = c\n", {}),
             "set_old": ("a store of a struct value under a key it holds",
@@ -1126,6 +1134,8 @@ KINDS = {
         "desc": "a Hash(UKey, String) whose key defines its own equality and hash",
         "ct": "Hash(UKey, String)", "model": "Hash(Int, Int)", "make": HUK_MAKE, "target": 2,
         "prims": {
+            "compact_full": ("deletes of half the keys, then stores under as many new ones and more (the table fills and compacts where it is)",
+                             "  ks: Array(Int) = []\n  for k, x in m {\n    if x >= 0 {\n      ks.push(k)\n    }\n  }\n  d = ks.size / 2\n  for i in 0..d {\n    _ = b.c.delete(key(ks[i * 2]))\n    _ = m.delete(ks[i * 2])\n  }\n  for i in 0..d + 8 {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
             "set_new": ("a store under a new key",
                         "  k = 700000 + r\n  b.c[key(k)] = elem(c, olds)\n  m[k] = c\n", {}),
             "set_old": ("a store under a key it holds",
@@ -1140,6 +1150,10 @@ KINDS = {
         "prims": {
             "split": ("an element store, then the container replaced by the split of its text",
                       J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  t = Buf.new()\n  for i in 0..b.c.size {\n    if i > 0 {\n      t.push_byte(44)\n    }\n    t.push_str(b.c[i])\n  }\n  b.c = t.to_s().split(\",\")\n", {}),
+            "values": ("an element store, then the container replaced by the values() of a hash of its elements",
+                       J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  h = Hash(Int, String).new()\n  for i in 0..b.c.size {\n    h[i] = b.c[i]\n  }\n  b.c = h.values()\n", {}),
+            "keys": ("an element store, then the container replaced by the keys() of a hash keyed by its elements",
+                     J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  h = Hash(String, Int).new()\n  for i in 0..b.c.size {\n    h[b.c[i]] = i\n  }\n  b.c = h.keys()\n", {}),
             "fields": ("an element store, then the container replaced by the fields of its text",
                        J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  t = Buf.new()\n  for i in 0..b.c.size {\n    t.push_str(\" \")\n    t.push_str(b.c[i])\n  }\n  b.c = t.to_s().fields()\n", {}),
         },
