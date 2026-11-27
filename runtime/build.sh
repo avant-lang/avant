@@ -295,7 +295,11 @@ rm -f "$out/picohttpparser.o"
 
 # aklomp/base64 e4cc438. LangArena's C port calls this library.
 # x86_64 builds the SIMD codecs; other machines get the plain codec.
-# The runtime picks a codec from CPUID on first use.
+# The runtime picks a codec from CPUID on first use. The AVX-512 codec is
+# left out on purpose (no AVX512_CFLAGS: the library's config.h then says
+# HAVE_AVX512 0), so a machine with AVX-512 runs the AVX2 codec; adding it
+# is a speed change, measured first, with "avx512" added to the suite's
+# forced codecs.
 b64="$root/third_party/base64"
 rm -f "$b64/lib/config.h" "$b64/lib/libbase64.o" "$b64/lib/exports.build.txt"
 simd=""

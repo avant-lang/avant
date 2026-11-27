@@ -8,18 +8,17 @@
  * other direction of tests/fixtures/http/clock_step.c (an hour early),
  * which a stalled handshake's report would not show: a deadline in the
  * past wakes the wait at once and the report keys on the monotonic
- * clock. Built with cc -shared -fPIC -o clock_ahead.so clock_ahead.c -ldl */
+ * clock. Built with cc -shared -fPIC -o clock_ahead.so clock_ahead.c */
 #define _GNU_SOURCE
-#include <dlfcn.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
+/* The real clock is read by the system call itself, not looked up with
+ * dlsym: a sanitizer's allocator reads the clock while it allocates, and
+ * a dlsym made inside malloc fails there. */
 int clock_gettime(clockid_t clk, struct timespec *ts) {
-  static int (*real)(clockid_t, struct timespec *);
-  int rc;
-  if (!real) {
-    real = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, "clock_gettime");
-  }
-  rc = real(clk, ts);
+  int rc = (int)syscall(SYS_clock_gettime, clk, ts);
   if (rc == 0 && clk == CLOCK_REALTIME) {
     ts->tv_sec += 3600;
   }

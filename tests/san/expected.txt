@@ -12,14 +12,6 @@ address tests/cases/test_std_http_safety.av a frame whose rest cannot be queued
 # The same zlib test, run again by the back end's file.
 address tests/cases/test_ffi_llvm.av tests/cases/test_std_zlib.av built by the llvm back end
 
-# The test puts a clock_gettime in front of the C library's (LD_PRELOAD)
-# that looks the real one up with dlsym on its first call; the
-# sanitizer's allocator reads the clock while it allocates, so that first
-# dlsym runs inside malloc and frees dlerror's buffer twice: the program
-# stops before it prints.
-address tests/cases/test_std_http_safety.av under a wall clock an hour back
-address tests/cases/test_gc_checks.av under a wall clock an hour ahead
-
 # The program measures how much its resident set grew while 64 threads
 # came and went; the sanitizer keeps freed memory in its quarantine and
 # its shadow grows with the heap, so the set grows past the bound.
@@ -32,11 +24,14 @@ address tests/cases/test_tls_place.av tls refusal
 undefined tests/cases/test_tls_place.av tls refusal
 thread tests/cases/test_tls_place.av tls refusal
 
-# The crash handler's name search reads the stack's words one by one,
-# past the frames' ends; AddressSanitizer stops the program at the first
-# read of a frame's guard bytes, before the handler names the overflow.
-address tests/cases/test_stack_output.av names the overflow
-address tests/cases/test_stack_output.av the overflow ends it with status 1
+# The crash handler names the program's innermost function from the
+# return addresses on the stack, trying at most 64 of the executable's;
+# AddressSanitizer's runtime is linked into the executable, and in the
+# --release program the C library's formatting runs under the sanitizer's
+# interceptors, whose frames use the tries up before the program's frame
+# is reached: the overflow is told without its function's name.
+address tests/cases/test_stack_output.av --release: names the overflow
+address tests/cases/test_stack_output.av --release: 5000-byte lines: names the overflow
 
 # The run golden of the same program as the frames' check above.
 address tests/fixtures/ffi/exit_inside.av stdout

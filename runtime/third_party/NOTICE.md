@@ -29,9 +29,10 @@ The tree is upstream v0.10.0 plus the change below, marked "Avant patch" in the 
 
 ## base64: local patches
 
-The tree is upstream `e4cc438` plus the change below, marked "Avant patch" in the source. An update of the pin re-applies it or drops it with the upstream change that makes it unnecessary, and says which in the commit message.
+The tree is upstream `e4cc438` plus the changes below, each marked "Avant patch" in the source. An update of the pin re-applies it or drops it with the upstream change that makes it unnecessary, and says which in the commit message.
 
 - `base64/lib/arch/avx2/dec_reshuffle.c`, `dec_reshuffle`, compiled by clang only: the lane permute's index is passed through an empty `asm` so that clang reads it as a register. As a constant, clang works out that the indices of the top two dwords pick zero dwords and adds a `vpblendd` with zero after every permute, one more instruction per 24 bytes decoded (1.2% of `Base64::Decode`'s instructions); those two dwords are written over by the next block's store, so their value never mattered. gcc's build is unchanged (the original line, under `#else`).
+- `base64/lib/lib.c`, `base64_stream_encode_init`: a codec is chosen again when any of the sixteen force bits is set, as `base64_stream_decode_init` does; upstream tests eight (`flags & 0xFF`), so `BASE64_FORCE_AVX512` (`1 << 8`) forced the decoder but not the encoder once a codec had been chosen. No behaviour changes here today (the runtime does not build the AVX-512 codec and forces no codec outside the suite's variable); a build that adds the codec forces both directions. The same one-character fix suits upstream.
 
 ## uSockets: local patches
 

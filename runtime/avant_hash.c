@@ -200,7 +200,10 @@ static uint64_t splitmix64(uint64_t *x) {
 
 static pthread_once_t g_hash_seed_once = PTHREAD_ONCE_INIT;
 
-static void hash_seed_draw_once(void) {
+/* Cold, as the draw's call is: it runs once a process, and out of the
+ * hot section it leaves the code every program links after it where it
+ * was before the draw moved here. */
+static __attribute__((noinline, cold)) void hash_seed_draw_once(void) {
   uint32_t v = 0;
   uint64_t k[4];
   int i;
@@ -582,19 +585,48 @@ static inline __attribute__((always_inline)) void zero_val(const AvantHash *h, v
   zero_w(d, h->vw);
 }
 
-/* A thread's buffer of at least N bytes, kept in *P (of size *PN) and
- * grown by malloc. */
-static void *thread_buf(void **p, size_t *pn, size_t n) {
-  if (*pn < n) {
-    void *q = malloc(n);
-    if (!q) {
-      avant_trap_text("out of memory for a Hash value");
-    }
-    free(*p);
-    *p = q;
-    *pn = n;
+/* The thread's buffer for a wider value a deletion took is its C memory,
+ * freed when the thread ends (a pool worker, an HTTP server's loop thread,
+ * a C thread that called back) by the key's destructor, set at the
+ * buffer's first allocation on the thread. */
+static pthread_once_t wide_taken_once = PTHREAD_ONCE_INIT;
+static pthread_key_t wide_taken_key;
+static int wide_taken_keyed;
+
+static void wide_taken_exit(void *p) {
+  (void)p;
+  free(g_hash_wide_taken);
+  g_hash_wide_taken = NULL;
+  g_hash_wide_taken_n = 0;
+}
+
+static void wide_taken_key_make(void) {
+  wide_taken_keyed = pthread_key_create(&wide_taken_key, wide_taken_exit) == 0;
+}
+
+static __attribute__((noinline, cold)) void wide_taken_grow(size_t n) {
+  void *q = malloc(n);
+  if (!q) {
+    avant_trap_text("out of memory for a Hash value");
   }
-  return *p;
+  if (!g_hash_wide_taken) {
+    (void)pthread_once(&wide_taken_once, wide_taken_key_make);
+    if (wide_taken_keyed) {
+      (void)pthread_setspecific(wide_taken_key, q);
+    }
+  }
+  free(g_hash_wide_taken);
+  g_hash_wide_taken = q;
+  g_hash_wide_taken_n = n;
+}
+
+/* The thread's buffer for a wider value a deletion took, at least n
+ * bytes. */
+static void *wide_taken_buf(size_t n) {
+  if (g_hash_wide_taken_n < n) {
+    wide_taken_grow(n);
+  }
+  return g_hash_wide_taken;
 }
 
 /* Bit 0x80 of an entry's state: the key is a heap string whose length is
@@ -1201,11 +1233,13 @@ static int open_compact_in_place(AvantHash *h) {
   return 1;
 }
 
-static void grow_to(AvantHash *h, int32_t ncap);
+static void grow_to(AvantHash *h, int64_t want);
 
 /* gc-lint: holds nothing (the growth is its last statement; grow_to roots the hash). */
 static void grow(AvantHash *h) {
-  int32_t ncap = h->cap ? h->cap * 2 : 8;
+  /* Doubled in 64 bits: past the ceiling it is a number grow_to refuses,
+   * never a wrapped one. */
+  int64_t ncap = h->cap ? (int64_t)h->cap * 2 : 8;
   /* A table whose live entries are at most three quarters of the entries
    * it takes (a quarter or more deleted): the live ones are compacted at
    * the same size, a compact table's where it is. A table that deletes
@@ -1229,12 +1263,14 @@ static void grow(AvantHash *h) {
 
 /* The table rebuilt at NCAP positions (a power of two), every live entry
  * moved into it. */
-static void grow_to(AvantHash *h, int32_t ncap) {
+static void grow_to(AvantHash *h, int64_t want) {
+  int32_t ncap;
   /* The slot ceiling, before anything is allocated: cap is a power of
    * two, so the next one would not fit. */
-  if (ncap > AVANT_HASH_SLOTS_MAX || ncap <= 0) {
+  if (want > AVANT_HASH_SLOTS_MAX || want <= 0) {
     avant_trap_size(AVANT_SIZE_HASH);
   }
+  ncap = (int32_t)want;
   void *nkeys = NULL;
   void *nmeta = NULL;
   void *nvals = NULL;
@@ -2065,7 +2101,7 @@ void avant_hash_set_ref_sk(void *hp, const char *key, void *val) {
 static void *take_at(AvantHash *h, int32_t e, int32_t *found) {
   void *into = g_hash_taken;
   if (__builtin_expect(h->vshift > 4, 0)) {
-    into = thread_buf(&g_hash_wide_taken, &g_hash_wide_taken_n, (size_t)1 << h->vshift);
+    into = wide_taken_buf((size_t)1 << h->vshift);
   }
   cp_val(h, into, val_at(h, h->vals, e));
   erase(h, e);

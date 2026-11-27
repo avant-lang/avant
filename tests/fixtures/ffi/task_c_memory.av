@@ -1,0 +1,111 @@
+// What a spawn leaves in C memory once its task is done: nothing,
+// joined or not. 20,000 tasks are spawned inside an outer task and never
+// joined, so the outer task's join returns once every one of them has
+// ended (a task completes when every task it spawned has); then 96 tasks
+// trap, each joined twice (the second join gives the same TaskError) and
+// dropped, and 96 more trap and are never joined, each trap phase twice.
+// The C library's count of allocated bytes (mallinfo2, through ffi.c) is
+// read before and after each phase: once a never-joined task's C record
+// lived until the process ended (about 200 bytes a task) and a trap's
+// record and text stayed in C memory with its handle. Prints three lines
+// "... freed: true", and the trap lines on standard error.
+
+lib ffi {
+  fun ffi_malloc_in_use: Int
+}
+
+fn in_use: Int {
+  ffi.ffi_malloc_in_use()
+}
+
+fn idle(n: Int): Int {
+  n + 1
+}
+
+fn at(xs: Array(Int), i: Int): Int {
+  xs[i]
+}
+
+// 20,000 tasks never joined, spawned in a task whose join returns once
+// they have all ended.
+fn unjoined_tasks {
+  outer = spawn {
+    for i in 0..20000 {
+      spawn { idle(i) }
+    }
+    0
+  }
+  _ = outer.join()
+}
+
+// 96 tasks that trap, each joined twice and dropped: how many gave the
+// same TaskError twice.
+fn joined_traps: Int {
+  xs = [1, 2, 3]
+  same = 0
+  for i in 0..96 {
+    k = i
+    h = spawn { at(xs, k - k + 10) }
+    same += twice_same(h)
+  }
+  same
+}
+
+// 96 tasks that trap and are never joined, spawned in a task whose join
+// returns once they have all ended.
+fn unjoined_traps {
+  xs = [1, 2, 3]
+  outer = spawn {
+    for i in 0..96 {
+      k = i
+      spawn { at(xs, k - k + 10) }
+    }
+    0
+  }
+  _ = outer.join()
+}
+
+// 1 when both joins of h give a TaskError, and the same one.
+fn twice_same(h: JoinHandle(Int)): Int {
+  v = h.join() else e {
+    w = h.join() else f {
+      if f.what == e.what && f.site == e.site {
+        return 1
+      }
+      return 0
+    }
+    return w - w
+  }
+  v - v
+}
+
+fn main {
+  // The pool's threads and the runtime's first records, made before the
+  // first reading.
+  warm = spawn {
+    for i in 0..64 {
+      spawn { idle(i) }
+    }
+    0
+  }
+  _ = warm.join()
+  // Each phase runs twice and the second is read: what the first made
+  // the collector keep for itself (its own C memory grows to the work's
+  // size once, under the stress mode and the verifier the most) is not
+  // counted.
+  unjoined_tasks()
+  before = in_use()
+  unjoined_tasks()
+  grew = in_use() - before
+  puts("never-joined tasks freed: ${grew < 200000}")
+  _ = joined_traps()
+  before = in_use()
+  same = joined_traps()
+  grew = in_use() - before
+  puts("joined traps freed: ${grew < 6000 && same == 96}")
+  unjoined_traps()
+  before = in_use()
+  unjoined_traps()
+  grew = in_use() - before
+  puts("never-joined traps freed: ${grew < 6000}")
+}

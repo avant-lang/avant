@@ -155,10 +155,8 @@ void *avant_argv(void) {
 }
 
 /* The error of the last failed prelude file or process call on this
- * thread: errno, the stage a process failed in
- * (1 its output file, 2 its program), and the signal that killed one. */
+ * thread: errno, and the signal that killed a process. */
 static _Thread_local int32_t g_sys_errno;
-static _Thread_local int32_t g_sys_stage;
 static _Thread_local int32_t g_sys_signal;
 
 /* The size a file reports is only a first buffer size: /proc files report
@@ -473,10 +471,6 @@ avant_int avant_sys_errno(void) {
   return g_sys_errno;
 }
 
-avant_int avant_sys_stage(void) {
-  return g_sys_stage;
-}
-
 avant_int avant_sys_signal(void) {
   return g_sys_signal;
 }
@@ -739,7 +733,15 @@ static void wait_end(void) {
     t_wait_slot = -1;
   }
 }
+/* The started jobs: each entry a job's pid, WAIT_STARTING while its
+ * process starts, or 0 when free. g_jobs_hi is one past the highest entry
+ * ever taken; a job takes the lowest free entry, and its end frees its
+ * entry where it is: no entry moves, so the crash handler, which reads
+ * g_jobs_hi once and then the entries below it while the runner's thread
+ * may start or end jobs, sees every job that was running when it read the
+ * bound (tmp_stop_children). g_njobs counts the running jobs. */
 static volatile pid_t g_jobs[JOB_MAX];
+static volatile int32_t g_jobs_hi;
 static volatile int32_t g_njobs;
 static int32_t g_job_status;
 static int32_t g_job_signal;
@@ -854,8 +856,7 @@ static int32_t run_child(const char *path, void *args, const char *out_path, con
  * looked up on PATH; stdout and
  * stderr go to out_path when it is not empty. The exit status of a
  * process that exited (0..255); -1 when it could not start
- * (avant_sys_stage(): 1 its output file, 2 its program; avant_sys_errno()
- * why); -2 when a signal killed it (avant_sys_signal()). The child
+ * (avant_sys_errno() why); -2 when a signal killed it (avant_sys_signal()). The child
  * reports a failed start on a close-on-exec pipe, so "could not start"
  * is never confused with a program that exits 127. */
 avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
@@ -868,17 +869,14 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   sigset_t mask;
   int e;
   g_sys_errno = 0;
-  g_sys_stage = 0;
   g_sys_signal = 0;
   argv = build_argv(path ? path : "", args);
   if (!argv) {
     g_sys_errno = ENOMEM;
-    g_sys_stage = 2;
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0) {
     g_sys_errno = errno;
-    g_sys_stage = 2;
     free_argv(argv);
     return -1;
   }
@@ -905,7 +903,6 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   }
   if (pid < 0) {
     g_sys_errno = errno;
-    g_sys_stage = 2;
     close(fds[0]);
     close(fds[1]);
     free_argv(argv);
@@ -927,7 +924,6 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     if (errno != EINTR) {
       wait_end();
       g_sys_errno = errno;
-      g_sys_stage = 2;
       avant_gc_native_end();
       return -1;
     }
@@ -935,7 +931,7 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   avant_gc_native_end();
   wait_end();
   if (got == (ssize_t)sizeof msg) {
-    g_sys_stage = msg[0];
+    /* msg[0] is the stage the child failed in, which no caller reads. */
     g_sys_errno = msg[1];
     return -1;
   }
@@ -988,9 +984,13 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
    * one thread, so only the handler reads the entry meanwhile. */
   pid = -1;
   if (start_begin(&mask)) {
-    n = g_njobs;
+    for (n = 0; n < g_jobs_hi && g_jobs[n] != 0; n++) {
+    }
     __atomic_store_n(&g_jobs[n], WAIT_STARTING, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_njobs, n + 1, __ATOMIC_SEQ_CST);
+    if (n == g_jobs_hi) {
+      __atomic_store_n(&g_jobs_hi, n + 1, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&g_njobs, g_njobs + 1, __ATOMIC_SEQ_CST);
     t_job_starting = 1;
     if (!__atomic_load_n(&g_stopping, __ATOMIC_SEQ_CST)) {
       pid = fork();
@@ -1004,7 +1004,7 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
       setpgid(pid, pid);
       __atomic_store_n(&g_jobs[n], pid, __ATOMIC_SEQ_CST);
     } else {
-      __atomic_store_n(&g_njobs, n, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&g_njobs, g_njobs - 1, __ATOMIC_SEQ_CST);
       __atomic_store_n(&g_jobs[n], 0, __ATOMIC_SEQ_CST);
     }
     t_job_starting = 0;
@@ -1015,6 +1015,12 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
     free_argv(envs);
   }
   return pid > 0 ? (int32_t)pid : -1;
+}
+
+/* A job's end frees its entry where it is (g_jobs). */
+static void job_free(int32_t i) {
+  __atomic_store_n(&g_jobs[i], 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&g_njobs, g_njobs - 1, __ATOMIC_SEQ_CST);
 }
 
 /* Waits for any started job to finish. Returns its pid, or -1 when no job
@@ -1040,10 +1046,9 @@ avant_int avant_job_wait(void) {
       }
       return -1;
     }
-    for (i = 0; i < g_njobs; i++) {
+    for (i = 0; i < g_jobs_hi; i++) {
       if (g_jobs[i] == pid) {
-        g_jobs[i] = g_jobs[g_njobs - 1];
-        g_njobs = g_njobs - 1;
+        job_free(i);
         g_job_status = exit_code_of(st);
         g_job_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
         job_usage(&ru);
@@ -1080,10 +1085,9 @@ avant_int avant_job_wait_for(avant_int ms) {
       return -1;
     }
     if (pid > 0) {
-      for (i = 0; i < g_njobs; i++) {
+      for (i = 0; i < g_jobs_hi; i++) {
         if (g_jobs[i] == pid) {
-          g_jobs[i] = g_jobs[g_njobs - 1];
-          g_njobs = g_njobs - 1;
+          job_free(i);
           g_job_status = exit_code_of(st);
           g_job_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
           job_usage(&ru);
@@ -1111,7 +1115,7 @@ avant_int avant_job_wait_for(avant_int ms) {
  * -1 when pid is not a running job. */
 avant_int avant_job_stop(avant_int pid, avant_int sig) {
   int32_t i;
-  for (i = 0; i < g_njobs; i++) {
+  for (i = 0; i < g_jobs_hi; i++) {
     if (g_jobs[i] == (pid_t)pid) {
       return kill(-(pid_t)pid, (int)sig) == 0 ? 0 : -1;
     }
@@ -1664,7 +1668,7 @@ static void tmp_stop_children(void) {
       kids[nk++] = p;
     }
   }
-  nj = __atomic_load_n(&g_njobs, __ATOMIC_SEQ_CST);
+  nj = __atomic_load_n(&g_jobs_hi, __ATOMIC_SEQ_CST);
   for (i = 0; i < nj && i < JOB_MAX; i++) {
     pid_t p = t_job_starting ? __atomic_load_n(&g_jobs[i], __ATOMIC_SEQ_CST) : start_settled(&g_jobs[i], &settle);
     if (p > 0) {

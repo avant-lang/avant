@@ -132,6 +132,14 @@ static int digest_cpu(void) {
   return p;
 }
 
+/* The paths std.digest takes on this CPU, as digest_cpu chose them: bit 1
+ * CRC-32's PCLMULQDQ fold, bit 2 SHA-256's SHA extensions (0 for the
+ * portable code alone). Internal: the suite and CI's CPU report read it,
+ * so they say what the runtime runs rather than what the CPU could. */
+avant_int avant_digest_paths(void) {
+  return digest_cpu() & 6;
+}
+
 /* digest.crc32_update(crc, data): zlib's crc32(crc, data, n). */
 uint32_t avant_digest_crc32(uint32_t crc, const char *s) {
   int paths = digest_cpu();

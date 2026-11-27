@@ -247,10 +247,29 @@ fn fixture_cases(c: Checks, compiler: String, stamp: Int) {
       c.expect(err.contains("avant runtime: .parallel: 1 of 6 bodies trapped; the first: index 9 out of bounds (size 3) in at (parallel_traps.av:"), ".parallel traps on the main thread: the .parallel's trap: ${err}")
     } else {
       c.eq_int(status, 0, ".parallel traps in a task: the program goes on")
-      c.expect(out.contains("task: .parallel: 3 of 6 bodies trapped; the first: index "), ".parallel traps in a task: the join gives it: ${out}")
+      c.expect(out.contains("task: .parallel: 3 of 6 bodies trapped; the first: index 8 out of bounds"), ".parallel traps in a task: the join gives it, the lowest index's trap: ${out}")
       c.expect(out.contains("after\n"), ".parallel traps in a task: after")
       c.eq_int(count_lines(err), 4, ".parallel traps in a task: three bodies' traps and the task's: ${err}")
     }
+  }
+}
+
+// A .parallel names the trap of its lowest-index body that trapped, not
+// the first in time: body 1 traps 100 ms after body 3, on any pool size.
+fn parallel_trap_order(c: Checks, compiler: String, root: String, stamp: Int) {
+  bin = "${scratch()}/task-results-porder-${stamp}.bin"
+  code = compile_av(compiler, "${root}/tests/fixtures/threads/parallel_trap_order.av", bin, "${scratch()}/task-results-porder-${stamp}.clog")
+  c.eq_int(code, 0, "the parallel-trap-order fixture compiles")
+  for n in [1, 2, 4] {
+    log = "${scratch()}/task-results-porder-${stamp}-${n}.log"
+    elog = "${log}.err"
+    args: Array(String) = []
+    args.push("-c")
+    args.push("timeout -k 5 60 ${bin} --avant-threads=${n} 2> ${elog}")
+    status = run_out("/bin/sh", args, log) ?? -1
+    err = fs.read(elog) ?? ""
+    c.eq_int(status, 1, ".parallel trap order with ${n} pool threads: status 1")
+    c.expect(err.ends_with("avant runtime: .parallel: 2 of 4 bodies trapped; the first: index 11 out of bounds (size 3) in at (parallel_trap_order.av:12:1)\n"), ".parallel trap order with ${n} pool threads: body 1's trap: ${err}")
   }
 }
 
@@ -261,6 +280,7 @@ fn test_task_results(c: Checks) {
   structured_cases(c)
   if compiler = process.env("AVANT_COMPILER") {
     fixture_cases(c, compiler, now_ms())
+    parallel_trap_order(c, compiler, avant_test_root(), now_ms())
   }
 }
 

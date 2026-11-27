@@ -18,7 +18,8 @@ layout %Array(String) = array { 0 data: ref %elems(String), 1 size: i32, 2 cap: 
 layout %par_cap(av.fresh/main#par2) = record { 0 in: ref %Array(String), 1 out: ref %Array(String) }  size 16 align 8 id 8
 layout %box(String) = record { 0 v: ref str }  size 8 align 8 id 9
 layout %env(av.fresh/main#lam2) = record { 0 w: ref %box(String) }  size 8 align 8 id 10
-layout %spawn_cap(av.fresh/main#spawn1) = record { 0 held: ref %std.sync.Mutex(fresh.Held) }  size 8 align 8 id 11
+layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 11
+layout %spawn_cap(av.fresh/main#spawn1) = record { 0 held: ref %std.sync.Mutex(fresh.Held) }  size 8 align 8 id 12
 layout %elems(JoinHandle(Int)) = elems { 0: ref }  size 8 align 8 id 65535
 layout %Array(JoinHandle(Int)) = array { 0 data: ref %elems(JoinHandle(Int)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %(Int|task.TaskError) = union { 0 tag: i32, 1 m0: i64, 2 m1: ref %task.TaskError }  size 24 align 8
@@ -52,7 +53,8 @@ typemap 7 %env(av.fresh/main#lam1) stride 0 bits [0x3]
 typemap 8 %par_cap(av.fresh/main#par2) stride 0 bits [0x3]
 typemap 9 %box(String) stride 0 bits [0x1]
 typemap 10 %env(av.fresh/main#lam2) stride 0 bits [0x1]
-typemap 11 %spawn_cap(av.fresh/main#spawn1) stride 0 bits [0x1]
+typemap 11 %task_handle(Int) stride 0 bits [0x6]
+typemap 12 %spawn_cap(av.fresh/main#spawn1) stride 0 bits [0x1]
 
 extern __avant_type_maps() -> void never
 extern avant_alloc(u64, u32) -> ref collects alloc
@@ -61,7 +63,6 @@ extern avant_array_get_ptr(ref, i64) -> ref never
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
 extern avant_array_set_ptr(ref, i64, ref) -> void never
 extern avant_array_thaw(ref, i32, u64) -> void never
-extern avant_c_str(ref str) -> ref str collects
 extern avant_chosen_threads() -> i64 collects
 extern avant_exit(i32) -> void never noreturn
 extern avant_gate_clear_poison(ref, u64) -> void never
@@ -80,10 +81,11 @@ extern avant_parallel_trap() -> void never
 extern avant_puts_bool(i32) -> void never
 extern avant_puts_str(ref str) -> void never
 extern avant_set_pool_size(i64) -> i64 collects
-extern avant_spawn(ptr, ref) -> ref collects
+extern avant_spawn_h(ptr, ref, ptr, ref) -> ref collects
 extern avant_str_concat(ref str, ref str) -> ref str collects
 extern avant_str_from_int(i64) -> ref str collects
 extern avant_str_size(ref str) -> i64 never
+extern avant_task_handle() -> ref never
 extern avant_trap_expect(ref str) -> void never noreturn
 extern avant_trap_frozen(i32) -> void never noreturn
 extern avant_trap_poisoned() -> void never noreturn
@@ -182,48 +184,47 @@ fn main(_1: i32, _2: ptr) -> i32 frame extern @fresh.av:25:1 {
   let _90: bool
   let _91: ref %spawn_cap(av.fresh/main#spawn1) slot
   let _92: ref slot
-  let _93: i32
-  let _94: bool
-  let _95: i64
-  let _96 (sum): i64
-  let _97: ref %Array(JoinHandle(Int)) slot
-  let _98: i32
+  let _93: ref %task_handle(Int) slot
+  let _94: i32
+  let _95: bool
+  let _96: i64
+  let _97 (sum): i64
+  let _98: ref %Array(JoinHandle(Int)) slot
   let _99: i32
-  let _100: bool
-  let _101: ref %elems(JoinHandle(Int))
-  let _102: ref
-  let _103 (h): ref
-  let _104: ref slot
-  let _105: i64
-  let _106: i64
-  let _107: ref str slot
-  let _108: %(Int|task.TaskError)
-  let _109: bool
-  let _110: %(Int|task.TaskError)
-  let _111: ref str slot
+  let _100: i32
+  let _101: bool
+  let _102: ref %elems(JoinHandle(Int))
+  let _103: ref
+  let _104 (h): ref
+  let _105: ref slot
+  let _106: ref str
+  let _107: %(Int|task.TaskError)
+  let _108: bool
+  let _109: ref %task_handle(Int)
+  let _110: i64
+  let _111: %(Int|task.TaskError)
   let _112: ref str
-  let _113: ref str slot
-  let _114: ref str
-  let _115: %(Int|task.TaskError)
-  let _116: i64
-  let _117: i32
-  let _118: bool
+  let _113: ref %task.TaskError
+  let _114: %(Int|task.TaskError)
+  let _115: i64
+  let _116: i32
+  let _117: bool
+  let _118: i64
   let _119: i64
-  let _120: i64
-  let _121: bool
-  let _122: i32
-  let _123: ref %std.sync.Mutex(fresh.Held) slot
-  let _124: i32
+  let _120: bool
+  let _121: i32
+  let _122: ref %std.sync.Mutex(fresh.Held) slot
+  let _123: i32
+  let _124: bool
   let _125: bool
-  let _126: bool
-  let _127: ref %fresh.Held
-  let _128: i64
-  let _129: ref str slot
-  let _130: ref %fresh.Held
+  let _126: ref %fresh.Held
+  let _127: i64
+  let _128: ref str slot
+  let _129: ref %fresh.Held
+  let _130: ref str slot
   let _131: ref str slot
-  let _132: ref str slot
+  let _132: ref str
   let _133: ref str
-  let _134: ref str
 
 bb0:
   _4 = zero   @25:1
@@ -258,17 +259,15 @@ bb0:
   _88 = zero   @25:1
   _91 = zero   @25:1
   _92 = zero   @25:1
-  _97 = zero   @25:1
-  _104 = zero   @25:1
-  _107 = zero   @25:1
-  _111 = zero   @25:1
-  _113 = zero   @25:1
-  _123 = zero   @25:1
-  _129 = zero   @25:1
+  _93 = zero   @25:1
+  _98 = zero   @25:1
+  _105 = zero   @25:1
+  _122 = zero   @25:1
+  _128 = zero   @25:1
+  _130 = zero   @25:1
   _131 = zero   @25:1
-  _132 = zero   @25:1
   gc.enter   @25:1
-  gc.roots _2, _4, _6, _8, _9, _13, _15, _16, _23, _28, _33, _38, _43, _44, _45, _46, _47, _48, _50, _53, _57, _59, _60, _70, _74, _78, _79, _80, _81, _86, _88, _91, _92, _97, _104, _107, _111, _113, _123, _129, _131, _132   @25:1
+  gc.roots _2, _4, _6, _8, _9, _13, _15, _16, _23, _28, _33, _38, _43, _44, _45, _46, _47, _48, _50, _53, _57, _59, _60, _70, _74, _78, _79, _80, _81, _86, _88, _91, _92, _93, _98, _105, _122, _128, _130, _131   @25:1
   call __avant_type_maps() nocollect   @25:1
   call avant_io_init_argv(copy _1, copy _2) collects   @25:1
   _2 = zero   @25:1
@@ -449,19 +448,21 @@ bb5:
   branch copy _90, bb6, bb7   @42:3
 
 bb6:
-  _91 = call avant_alloc(const u64 8, const u32 11) collects fresh   @43:13
+  _91 = call avant_alloc(const u64 8, const u32 12) collects fresh   @43:13
   (*_91).0 = copy _86 fresh   @43:13
-  _92 = call avant_spawn(const fn av.fresh/main#spawn1, copy _91) collects   @43:13
+  _93 = call avant_alloc(const u64 32, const u32 11) collects   @43:13
+  _92 = call avant_spawn_h(const fn av.fresh/main#spawn1, copy _91, const ptr null, copy _93) collects   @43:13
   _91 = zero   @43:13
-  _93 = copy (*_88).2   @43:7
-  _94 = lt copy _93, const i32 0   @43:7
-  branch copy _94, bb8, bb9   @43:7
+  _93 = zero   @43:13
+  _94 = copy (*_88).2   @43:7
+  _95 = lt copy _94, const i32 0   @43:7
+  branch copy _95, bb8, bb9   @43:7
 
 bb7:
-  _96 = const i64 0   @52:7
-  _97 = copy _88   @53:3
+  _97 = const i64 0   @52:7
+  _98 = copy _88   @53:3
   _88 = zero   @53:3
-  _98 = const i32 0   @53:5
+  _99 = const i32 0   @53:5
   goto bb10   @53:5
 
 bb8:
@@ -471,100 +472,95 @@ bb8:
 bb9:
   call avant_array_push_ptr(copy _88, copy _92, const u32 65535) collects   @43:7
   _92 = zero   @43:7
-  _95 = add copy _89, const i64 1   @50:11
-  _89 = copy _95   @50:7
+  _96 = add copy _89, const i64 1   @50:11
+  _89 = copy _96   @50:7
   goto bb5   @42:3
 
 bb10:
   call avant_gc_poll() collects   @53:5
-  _99 = copy (*_97).1   @53:5
-  _100 = lt copy _98, copy _99   @53:5
-  branch copy _100, bb11, bb13   @53:5
+  _100 = copy (*_98).1   @53:5
+  _101 = lt copy _99, copy _100   @53:5
+  branch copy _101, bb11, bb13   @53:5
 
 bb11:
-  _101 = copy (*_97).0   @53:5
-  _102 = copy (*_101)[copy _98]   @53:5
-  _103 = copy _102   @53:11
-  _104 = copy _103   @53:31
-  _105 = call avant_join(copy _104) collects   @53:31
-  _106 = copy _105   @53:31
-  _107 = call avant_join_what(copy _104) nocollect   @53:31
-  _109 = eq copy _107, const ref str null   @53:31
-  branch copy _109, bb14, bb15   @53:31
+  _102 = copy (*_98).0   @53:5
+  _103 = copy (*_102)[copy _99]   @53:5
+  _104 = copy _103   @53:11
+  _105 = copy _104   @53:31
+  call avant_join(copy _105) collects   @53:31
+  _106 = call avant_join_what(copy _105) nocollect   @53:31
+  _108 = eq copy _106, const ref str null   @53:31
+  branch copy _108, bb14, bb15   @53:31
 
 bb12:
-  _98 = add copy _98, const i32 1   @53:5
+  _99 = add copy _99, const i32 1   @53:5
   goto bb10   @53:5
 
 bb13:
-  _97 = zero   @54:12
-  _121 = gt copy _96, const i64 0   @54:12
-  _122 = cast copy _121 to i32   @54:3
-  call avant_puts_bool(copy _122) nocollect   @54:3
-  _123 = copy _86   @55:12
+  _98 = zero   @54:12
+  _120 = gt copy _97, const i64 0   @54:12
+  _121 = cast copy _120 to i32   @54:3
+  call avant_puts_bool(copy _121) nocollect   @54:3
+  _122 = copy _86   @55:12
   _86 = zero   @55:12
-  _124 = call avant_gate_lock_with(copy _123, const u64 8) collects   @55:12
-  _125 = ne copy _124, const i32 0   @55:12
-  branch copy _125, bb21, bb20   @55:12
+  _123 = call avant_gate_lock_with(copy _122, const u64 8) collects   @55:12
+  _124 = ne copy _123, const i32 0   @55:12
+  branch copy _124, bb21, bb20   @55:12
 
 bb14:
-  _104 = zero   @53:31
-  _107 = zero   @53:31
-  _110 = union %(Int|task.TaskError) tag 0 (copy _106)   @53:31
-  _108 = copy _110   @53:31
+  _109 = cast copy _105 to ref %task_handle(Int)   @53:31
+  _105 = zero   @53:31
+  _110 = copy (*_109).3   @53:31
+  _111 = union %(Int|task.TaskError) tag 0 (copy _110)   @53:31
+  _107 = copy _111   @53:31
   goto bb16   @53:31
 
 bb15:
-  _111 = call avant_join_site(copy _104) nocollect   @53:31
-  _104 = zero   @53:31
-  _112 = call avant_c_str(copy _107) collects   @53:31
-  _107 = zero   @53:31
-  _113 = copy _112   @53:31
-  _114 = call avant_c_str(copy _111) collects   @53:31
-  _111 = zero   @53:31
-  _115 = call av.task/__avant_join_result(copy _106, copy _113, copy _114) collects   @53:31
-  _113 = zero   @53:31
-  _108 = copy _115   @53:31
+  _112 = call avant_join_site(copy _105) nocollect   @53:31
+  _105 = zero   @53:31
+  _113 = call av.task/__avant_task_error(copy _106, copy _112) collects   @53:31
+  _114 = union %(Int|task.TaskError) tag 1 (copy _113)   @53:31
+  _107 = copy _114   @53:31
   goto bb16   @53:31
 
 bb16:
-  _117 = copy _108.0   @53:39
-  _118 = eq copy _117, const i32 1   @53:39
-  branch copy _118, bb17, bb18   @53:39
+  _116 = copy _107.0   @53:39
+  _117 = eq copy _116, const i32 1   @53:39
+  branch copy _117, bb17, bb18   @53:39
 
 bb17:
-  _116 = const i64 -1   @53:39
+  _115 = const i64 -1   @53:39
   goto bb19   @53:39
 
 bb18:
-  _119 = copy _108.1   @53:39
-  _116 = copy _119   @53:39
+  _118 = copy _107.1   @53:39
+  _115 = copy _118   @53:39
   goto bb19   @53:39
 
 bb19:
-  _120 = add.chk copy _96, copy _116   @53:27
-  _96 = copy _120   @53:21
+  _119 = add.chk copy _97, copy _115   @53:27
+  _97 = copy _119   @53:21
   goto bb12   @53:5
 
 bb20:
-  _127 = copy (*_123).0   @55:27
-  _128 = copy (*_127).0   @55:28
-  _129 = call avant_str_from_int(copy _128) collects   @55:28
-  _130 = copy (*_123).0   @55:34
-  _131 = copy (*_130).1   @55:35
-  _132 = call avant_str_concat(copy _129, const str.3) collects   @55:24
-  _129 = zero   @55:24
-  _133 = call avant_str_concat(copy _132, copy _131) collects   @55:24
-  _134 = copy _133   @55:12
-  call avant_gate_unlock(copy _123, const u64 8) nocollect   @55:12
-  call avant_puts_str(copy _134) nocollect   @55:3
+  _126 = copy (*_122).0   @55:27
+  _127 = copy (*_126).0   @55:28
+  _128 = call avant_str_from_int(copy _127) collects   @55:28
+  _129 = copy (*_122).0   @55:34
+  _130 = copy (*_129).1   @55:35
+  _131 = call avant_str_concat(copy _128, const str.3) collects   @55:24
+  _128 = zero   @55:24
+  _132 = call avant_str_concat(copy _131, copy _130) collects   @55:24
+  _133 = copy _132   @55:12
+  call avant_gate_unlock(copy _122, const u64 8) nocollect   @55:12
+  call avant_puts_str(copy _133) nocollect   @55:3
   _0 = const i32 0   @25:1
   call avant_exit(copy _0) nocollect   @25:1
   unreachable   @25:1
 
 bb21:
-  _126 = call av.std.sync/Mutex(fresh.Held).__avant_heal(copy _123) collects   @55:12
-  branch copy _126, bb23, bb22   @55:12
+  _125 = call av.std.sync/Mutex(fresh.Held).__avant_heal(copy _122) collects   @55:12
+  branch copy _125, bb23, bb22   @55:12
 
 bb22:
   call avant_trap_poisoned() nocollect   @55:12
@@ -574,39 +570,21 @@ bb23:
   goto bb20   @55:12
 }
 
-fn av.task/__avant_join_result(_1: i64, _2: ref str, _3: ref str) -> %(Int|task.TaskError) frame @<task>:22:5 {
-  let _0: %(Int|task.TaskError)
-  let _1 (value): i64
-  let _2 (what): ref str
-  let _3 (site): ref str slot
-  let _4: bool
-  let _5 (w): ref str slot
-  let _6: ref %task.TaskError slot
-  let _7: %(Int|task.TaskError)
-  let _8: %(Int|task.TaskError)
+fn av.task/__avant_task_error(_1: ref str, _2: ref str) -> ref %task.TaskError frame @<task>:22:5 {
+  let _0: ref %task.TaskError
+  let _1 (what): ref str slot
+  let _2 (site): ref str slot
+  let _3: ref %task.TaskError slot
 
 bb0:
-  _5 = zero   @22:5
-  _6 = zero   @22:5
+  _3 = zero   @22:5
   gc.enter   @22:5
-  gc.roots _3, _5, _6   @22:5
-  _4 = ne copy _2, const ref str null   @23:3
-  branch copy _4, bb1, bb2   @23:3
-
-bb1:
-  _5 = copy _2   @23:3
-  _6 = call avant_alloc(const u64 16, const u32 2) collects fresh   @24:21
-  call av.task/TaskError.initialize(copy _6, copy _5, copy _3) collects   @24:21
-  _7 = union %(Int|task.TaskError) tag 1 (copy _6)   @24:21
-  _0 = copy _7   @24:5
-  gc.leave   @24:5
-  return   @24:5
-
-bb2:
-  _8 = union %(Int|task.TaskError) tag 0 (copy _1)   @26:3
-  _0 = copy _8   @26:3
-  gc.leave   @26:3
-  return   @26:3
+  gc.roots _1, _2, _3   @22:5
+  _3 = call avant_alloc(const u64 16, const u32 2) collects fresh   @23:12
+  call av.task/TaskError.initialize(copy _3, copy _1, copy _2) collects   @23:12
+  _0 = copy _3   @23:12
+  gc.leave   @23:12
+  return   @23:12
 }
 
 fn av.fresh/Held.initialize(_1: ref %fresh.Held, _2: i64) -> void frame @fresh.av:20:3 {
@@ -907,7 +885,7 @@ bb0:
   return   @35:28
 }
 
-fn av.fresh/main#spawn1(_1: ref) -> i64 frame @fresh.av:43:13 {
+fn av.fresh/main#spawn1#body(_1: ref) -> i64 frame @fresh.av:43:13 {
   let _0: i64
   let _1 (cap): ref
   let _2 (cap): ref %spawn_cap(av.fresh/main#spawn1)
@@ -972,4 +950,27 @@ bb3:
 
 bb4:
   goto bb1   @44:11
+}
+
+fn av.fresh/main#spawn1(_1: ref) -> i64 frame @fresh.av:43:13 {
+  let _0: i64
+  let _1 (cap): ref
+  let _2 (cap): ref %spawn_cap(av.fresh/main#spawn1)
+  let _3: i64
+  let _4: i64
+  let _5: ref
+  let _6 (handle): ref %task_handle(Int)
+
+bb0:
+  gc.enter   @43:13
+  gc.roots   @43:13
+  _2 = cast copy _1 to ref %spawn_cap(av.fresh/main#spawn1)   @43:13
+  _3 = call av.fresh/main#spawn1#body(copy _1) collects   @43:13
+  _4 = copy _3   @43:13
+  _5 = call avant_task_handle() nocollect   @43:13
+  _6 = cast copy _5 to ref %task_handle(Int)   @43:13
+  (*_6).3 = copy _4   @43:13
+  _0 = const i64 0   @43:13
+  gc.leave   @43:13
+  return   @43:13
 }

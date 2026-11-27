@@ -715,20 +715,19 @@ void avant_set_flag_threads(long n);
 avant_int avant_set_pool_size(avant_int n);
 avant_int avant_pool_size_fix(void);
 avant_int avant_tile_fit(avant_int bytes, avant_int level, avant_int unit);
-void *avant_spawn(void *fn, void *arg);
-/* A spawn whose block may trap without ending the program: fail, when not null, is the block's end on a trap (the
- * captures' thaw and the captured channels' close), called with the
- * record on the worker after the trap returned to the task's entry. */
-void *avant_spawn_f(void *fn, void *arg, void *fail);
-/* A spawn whose block's value is not an Int: handle is the generated
- * code's (the task word, then the value's slot), returned once queued;
- * the block stores its value into avant_task_handle(). */
+/* A spawn: handle is the generated code's (the task word, the trap's
+ * text and site, then the value's slot), returned once queued; fail,
+ * when not null, is the block's end on a trap (the captures' thaw and
+ * the captured channels' close), called with the record on the worker
+ * after the trap returned to the task's entry. The block stores its
+ * value into avant_task_handle(). */
 void *avant_spawn_h(void *fn, void *arg, void *fail, void *handle);
 void *avant_task_handle(void);
+/* Waits until the task is done; returns 0. */
 avant_int avant_join(void *handle);
 /* After avant_join: the trap that ended the task (its text, without the
  * site), or null when the block returned; and the trap's site, "" when
- * none. Static C strings, valid for the run (an Avant String). */
+ * none. Heap Strings the handle holds. */
 char *avant_join_what(void *handle);
 char *avant_join_site(void *handle);
 /* A C callback's thunk in a program that spawns brackets its call:
@@ -802,7 +801,6 @@ void *avant_sys_list(const char *path);
 avant_int avant_sys_run(const char *path, void *args, const char *out_path);
 avant_int avant_sys_errno(void);
 avant_int avant_main_fail(const char *text);
-avant_int avant_sys_stage(void);
 avant_int avant_sys_signal(void);
 char *avant_sys_strerror(avant_int code);
 char *avant_sys_strsignal(avant_int sig);
