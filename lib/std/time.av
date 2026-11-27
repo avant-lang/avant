@@ -25,7 +25,10 @@ pub struct Time {
   // RFC 3339 text: `YYYY-MM-DDTHH:MM:SS`, then a fraction of a second
   // (one to nine digits, more are cut), then `Z` or an offset `+HH:MM`
   // or `-HH:MM`; `t` and `z` may be lower case. nil for anything else,
-  // or a field out of its range (a month 13, February 30, a second 60).
+  // a field out of its range (a month 13, February 30, a second 60), or
+  // a time that the offset takes before year 0 or past year 9999 in UTC
+  // (`0000-01-01T00:00:00+01:00`), whose RFC 3339 text in UTC would need
+  // a year of other than four digits.
   pub fn self.parse_iso(text: String): Time? {
     if text.size < 20 {
       return nil
@@ -84,12 +87,19 @@ pub struct Time {
     if i != text.size {
       return nil
     }
-    Time { sec: days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - off, nsec: ns }
+    at = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - off
+    if at < first_sec() || at > last_sec() {
+      return nil
+    }
+    Time { sec: at, nsec: ns }
   }
 
   // The RFC 3339 text of this time in UTC: `2026-11-18T09:30:00Z`, and
   // when nsec is not 0 its fraction, nine digits without the zeros that
-  // end them (`.5`, `.000001`). Time.parse_iso reads it back exactly.
+  // end them (`.5`, `.000001`). Time.parse_iso reads it back exactly, for
+  // every time from year 0 through year 9999 (every time parse_iso
+  // gives); a time outside them is written with its year as it is
+  // (`-0001-…`, `10000-…`), which RFC 3339 cannot hold.
   pub fn iso: String {
     days = floor_div(sec, 86400)
     rem = sec - days * 86400
@@ -147,6 +157,16 @@ pub fn sleep_ms(ms: Int) {
     return
   }
   time_os.avant_os_sleep_ms(ms)
+}
+
+// The first and last seconds RFC 3339 can write in UTC: 0000-01-01T00:00:00Z
+// and 9999-12-31T23:59:59Z.
+fn first_sec: Int {
+  days_from_civil(0, 1, 1) * 86400
+}
+
+fn last_sec: Int {
+  days_from_civil(9999, 12, 31) * 86400 + 86399
 }
 
 fn floor_div(a: Int, b: Int): Int {
