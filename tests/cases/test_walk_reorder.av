@@ -119,6 +119,8 @@ fn cases: Array(PCase) {
   xs.push(accepted("proof-push-alias-class", "class C {\n  pub n: Int = 0\n}\n\nfn main {\n  cs = [C.new(), C.new()]\n  ds = cs\n  k = 0\n  for c in cs {\n    ds.push(C.new())\n    k += 1\n    if k > 3 {\n      break\n    }\n  }\n  puts(cs.size)\n}\n", "6\n", 0))
   xs.push(accepted("proof-callee-summary", "class Node {\n  pub kids: Array(Node) = []\n  pub n: Int = 0\n}\n\nfn total(xs: Array(Node)): Int {\n  t = 0\n  for x in xs {\n    t += x.n + total(x.kids)\n  }\n  t\n}\n\nfn main {\n  a = Node.new()\n  a.n = 1\n  b = Node.new()\n  b.n = 2\n  a.kids.push(b)\n  puts(total([a, b]))\n}\n", "5\n", 0))
   xs.push(traps("callee-reorders-deep", "fn deep(a: Array(Int)) {\n  deeper(a)\n}\n\nfn deeper(a: Array(Int)) {\n  a.sort()\n}\n\nfn main {\n  xs = [3, 1, 2]\n  for x in xs {\n    deep(xs)\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-callee-reorders-deep.av:11:3 runs", 1))
+  xs.push(traps("sort-comparator-pops", "class C {\n  pub n: Int = 0\n}\n\nfn main {\n  cs = [C.new(), C.new(), C.new(), C.new()]\n  for i in 0..4 {\n    cs[i].n = 4 - i\n  }\n  ds = cs\n  k = 0\n  cs.sort (a, b) {\n    if k == 0 {\n      _ = ds.pop()\n      _ = ds.pop()\n    }\n    k += 1\n    a.n < b.n\n  }\n  puts(cs.size)\n}\n", "an element was removed from an Array while a sort with a comparator of it ran", -1))
+  xs.push(accepted("sort-comparator-pushes", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  k = 0\n  xs.sort (a, b) {\n    if k == 0 {\n      ys.push(0)\n    }\n    k += 1\n    a < b\n  }\n  puts(\"\${xs[0]} \${xs[1]} \${xs[2]} \${xs.size}\")\n}\n", "1 2 3 4\n", -1))
   xs
 }
 

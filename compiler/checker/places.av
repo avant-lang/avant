@@ -1056,7 +1056,7 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
     return
   }
   if pa = stmt.pre[0].target, at = checker_self.lookup(pa.ident), at.is_array() {
-    p = checker_self.walk_proof(stmt.body, at)
+    p = checker_self.walk_proof(stmt.body, at, av_reorders)
     if p.ok && p.callees.size == 0 && !p.hooks {
       stmt.walk_proven = true
     } else if p.ok {
@@ -1072,7 +1072,7 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
 // checked: the proof, waiting on the call.
 pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array: Ty, elem: Ty) {
   expr.walk_proven = false
-  p = checker_self.walk_proof(b.body, array)
+  p = checker_self.walk_proof(b.body, array, av_reorders)
   if p.ok && p.callees.size == 0 && !p.hooks {
     expr.walk_proven = true
   } else if p.ok {
@@ -1080,6 +1080,21 @@ pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array
     w.expr = expr
     checker_self.walk_pending.push(w)
   }
+}
+
+// An in-place sort's comparator, its block checked: the sort reads the
+// array's size once, so a comparator that removed elements of the array
+// through another name would leave it reading emptied slots, and the
+// lowering tests the size after each comparison (mir/lower_sort.av
+// sort_cmp). The test is left out when the comparator's body cannot
+// shrink an Array of the sorted type: the walk's proof with the shrinks
+// (pop, clear, delete_at, try_delete_at, delete_if) in place of the
+// reorders, proven at once only (no call given a value of that type, no
+// builtin's hook: the callees' summaries are of reorders).
+pub fn (checker_self: Checker) note_sort_proof(expr: Expr, b: Block, array: Ty) {
+  expr.walk_proven = false
+  p = checker_self.walk_proof(b.body, array, av_shrinks)
+  expr.walk_proven = p.ok && p.callees.size == 0 && !p.hooks
 }
 
 // A walk proven but for the callees' summaries: its loop or its call, the
@@ -1112,6 +1127,9 @@ pub class WalkProof {
   // and the other type's, joined.
   pub reach: Hash(String, Bool)
   pub arr_key: String = ""
+  // The changes the proof looks for (array_verbs.av bits): a walk's,
+  // the reorders; a sort's comparator's, the shrinks.
+  pub verbs: Int = 0
 
   fn initialize(arr: Ty, reach: Hash(String, Bool)) {
     self.arr = arr
@@ -1121,8 +1139,9 @@ pub class WalkProof {
 }
 
 // The body's part of the proof of a walk over an Array of type arr.
-pub fn (checker_self: Checker) walk_proof(body: Array(Stmt), arr: Ty): WalkProof {
+pub fn (checker_self: Checker) walk_proof(body: Array(Stmt), arr: Ty, verbs: Int): WalkProof {
   p = WalkProof.new(arr, checker_self.walk_reach)
+  p.verbs = verbs
   if type.ty_has_var(arr) {
     // A generic body's Array may be any instance's: proven per instance.
     p.ok = false
@@ -1241,7 +1260,7 @@ fn wp_expr(p: WalkProof, e: Expr) {
       name = e.ident
       recv = e.object
     }
-    if array_verb_has(name, av_reorders) {
+    if array_verb_has(name, p.verbs) {
       if r = recv {
         if wp_gives(p, r) {
           p.ok = false
@@ -1250,7 +1269,7 @@ fn wp_expr(p: WalkProof, e: Expr) {
       }
     }
     tv = array_verb_of_template(e.callee)
-    if tv.size > 0 && array_verb_has(tv, av_reorders) {
+    if tv.size > 0 && array_verb_has(tv, p.verbs) {
       if e.args.size == 0 || wp_gives(p, e.args[0]) {
         p.ok = false
         return

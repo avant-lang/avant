@@ -167,7 +167,9 @@ void avant_trap_empty_at(int32_t what, int32_t site) {
 
 /* A key added to a Hash, or an element to a Set, during its own walk
  * (h.each, s.each): the walk visits the keys it started with, so the new
- * one would be missed. what: 0 a Hash, 1 a Set. */
+ * one would be missed. what: 0 a Hash, 1 a Set; 2 and 3 another key or
+ * element deleted; 4 an Array shrunk by its own sort's comparator
+ * (compiler/mir/lower_sort.av sort_cmp). */
 void avant_trap_walk_at(int32_t what, int32_t site) {
   g_trap_loc = site_text(site);
   trap_head();
@@ -177,6 +179,8 @@ void avant_trap_walk_at(int32_t what, int32_t site) {
     trap_out("a key other than the visited one was deleted from a Hash during its walk (or the Hash was cleared), which walks the entries in place: delete the visited key only, collect the keys and delete them after the walk, or use delete_if");
   } else if (what == 3) {
     trap_out("an element other than the visited one was deleted from a Set during its walk (or the Set was cleared), which walks the elements in place: delete the visited element only, collect the elements and delete them after the walk, or use delete_if");
+  } else if (what == 4) {
+    trap_out("an element was removed from an Array while a sort with a comparator of it ran (a pop or a clear through another name in the comparator), which would leave the sort reading emptied slots: a comparator only compares; sort a copy (sorted) or change the array after the sort");
   } else {
     trap_out("a key was added to a Hash during its walk, which would miss it: collect the new entries and add them after the walk");
   }
