@@ -46,17 +46,19 @@
  * At each point the thread's own generator (xorshift64*, seeded from the
  * process's seed and the thread's order of arrival at its first point)
  * draws a number: one in AVANT_CHAOS_YIELD (default 8) yields the CPU,
- * one in AVANT_CHAOS_SLEEP (default 256) of the others sleeps up to
+ * one in AVANT_CHAOS_SLEEP (default 1024) of the others sleeps up to
  * AVANT_CHAOS_SLEEP_US microseconds (default 200); 0 turns either off.
  * The defaults: a yield at one point in eight changes the order of
  * threads contending on a lock often enough that every path of a gate
- * (spin, park, wake) is taken in each run of a hammer fixture, while
- * a point still costs well under a microsecond on average; a sleep
+ * (spin, park, wake) is taken in each run of a hammer fixture; a sleep
  * of up to 200 us (longer than a gate's 2 to 4 us spin, shorter than a
- * scheduler's slice) at one point in 256 lets other threads run whole
- * operations inside a window (a waiter between its test and its park,
- * a lock holder between its unlock and its signal), and keeps the
- * slowdown of the threads fixtures within a few times. AVANT_CHAOS_SEED
+ * scheduler's slice) lets other threads run whole operations inside a
+ * window (a waiter between its test and its park, a lock holder between
+ * its unlock and its signal). One sleep in 1024 points keeps
+ * gate_hammer.av within about four times its time with the points off
+ * (measured: 1.5 s off, 3.2 s yields only, 4.1 s with the sleeps); one
+ * in 256 took it to 31 s, as a sleep inside a held lock stalls every
+ * thread waiting for it. AVANT_CHAOS_SEED
  * sets the process's seed (else the clock and the process id);
  * AVANT_CHAOS_VERBOSE=1 prints it once on stderr, so a failure can be
  * run again with it. A thread's order of arrival depends on the
@@ -69,7 +71,7 @@
 #ifdef AVANT_CHAOS
 static uint64_t chaos_seed;
 static uint64_t chaos_yield_n = 8;
-static uint64_t chaos_sleep_n = 256;
+static uint64_t chaos_sleep_n = 1024;
 static uint64_t chaos_sleep_us = 200;
 static uint64_t chaos_mask = ~0ull;
 static unsigned chaos_threads;
