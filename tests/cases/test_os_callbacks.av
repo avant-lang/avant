@@ -1,0 +1,84 @@
+import harness
+import backends
+import std.process
+
+// Callbacks from a C library's own long-lived threads
+// (tests/fixtures/os/callback_loop.av and .c): event-loop threads that
+// wait in C between callbacks and are native there, each calling an
+// allocating Avant callback with its context many times while the main
+// thread allocates and collects; one starts before the program's first
+// allocation, two after collections ran (their callbacks store into a
+// Mutex the main thread reads and send on a Channel a task drains), and
+// six exit one after another while a collection is requested. The
+// program is compiled --debug and --release and each binary runs plain
+// and under every collector mode; every run prints the same counts, with
+// nothing on stderr (no verifier report).
+
+fn cl_envs: Array(String) {
+  ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1"]
+}
+
+fn cl_want: String {
+  "started: true\nmain bad: 0\nloop 0 (C context): 3000 calls, sum 16890, returned 16890\nloops 1 and 2: returned 25999 and 13001\nloop 3: returned 7782; exited while a collection was requested: 6 of 6\nbook: 3600 events, 46782 bytes, 0 bad; read bad 0\nchannel: 453 messages, 5907 bytes\n"
+}
+
+fn compile_mode(compiler: String, root: String, out: String, log: String, mode: String): HJob {
+  a: Array(String) = []
+  a.push("compile")
+  a.push("${root}/tests/fixtures/os/callback_loop.av")
+  a.push(out)
+  a.push(mode)
+  a.push("--cc")
+  a.push("${root}/tests/fixtures/os/callback_loop.c")
+  env_job("", compiler, a, log)
+}
+
+fn test_os_callbacks(c: Checks, compiler: String, root: String, dir: String) {
+  modes = ["--debug", "--release"]
+  names = ["cl_debug", "cl_release"]
+  bj: Array(HJob) = []
+  for m in 0..modes.size {
+    bj.push(compile_mode(compiler, root, "${dir}/${names[m]}", "${dir}/${names[m]}.log", modes[m]))
+  }
+  run_waves(bj)
+  for m in 0..modes.size {
+    c.eq_int(bj[m].code, 0, "callback_loop.av ${modes[m]}: compiles")
+  }
+  envs = cl_envs()
+  runs: Array(HJob) = []
+  for m in 0..modes.size {
+    for e in 0..envs.size {
+      runs.push(run_job_env(dir, names[m], "${names[m]}.r${e}", envs[e]))
+    }
+  }
+  run_waves(runs)
+  want = cl_want()
+  for m in 0..modes.size {
+    for e in 0..envs.size {
+      at = m * envs.size + e
+      k = "${names[m]}.r${e}"
+      c.eq_int(runs[at].code, 0, "callback_loop.av ${modes[m]} under '${envs[e]}': exit 0")
+      c.eq_str(log_text("${dir}/${k}.out"), want, "callback_loop.av ${modes[m]} under '${envs[e]}': the known stdout")
+      c.eq_str(log_text("${dir}/${k}.err"), "", "callback_loop.av ${modes[m]} under '${envs[e]}': no stderr (no verifier report)")
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_os_callbacks.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_os_callbacks(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}
