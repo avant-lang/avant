@@ -340,7 +340,9 @@ void avant_barrier(void *obj) {
       /* A carded object named without its slot: every
        * card counts as marked until the next young collection. */
       if (barrier_carded(fl, h) && gc_is_heap_payload(obj, NULL, NULL)) {
-        if (!(fl & AVANT_FLAG_REMC)) {
+        /* Read again after the lookup (fl would be kept in a register
+         * saved across the call, on every path of the function). */
+        if (!(avant_hdr_flags(h) & AVANT_FLAG_REMC)) {
           gc_proof_store(obj, h);
         }
         gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
