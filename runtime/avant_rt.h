@@ -942,11 +942,18 @@ static inline AvantHeader *avant_header(void *payload) {
  * again as avant_alloc does, so this charges nothing avant_alloc would
  * not: the runtime counts the bytes from the cursor at its next entry,
  * as it counts generated code's. The payload
- * is not zeroed: the caller writes every byte of it (the header's size)
+ * is not zeroed (but under the check modes, below): the caller writes every byte of it (the header's size)
  * before anything can collect; the padding past it is zeroed here. A
  * string is born with its tag (AVANT_FLAG_STRMETA), which the check
  * modes' walk of the inline objects allows on bytes. */
 #define AVANT_INLINE_MAX 256u
+/* 1 under the collector's check modes (AVANT_GC_VERIFY=1, AVANT_GC_STRESS=1),
+ * read at start-up (avant_str.c): the inline path below then zeroes the
+ * payload it hands out, so the check modes read a string it made for the
+ * hole's poison as they read every other inline object (a byte its caller
+ * did not write, or wrote from freed memory, holds the poison only then);
+ * 0 otherwise, and the payload is its caller's to write. */
+extern uint8_t avant_str_born_zero;
 static inline __attribute__((always_inline)) void *avant_alloc_try_inline(uint64_t nbytes, uint32_t type_id,
                                                                           uint16_t flags) {
   uint8_t *b = avant_gc_bump;
@@ -970,6 +977,9 @@ static inline __attribute__((always_inline)) void *avant_alloc_try_inline(uint64
     h->size = (uint32_t)nbytes;
     h->type_id = (uint16_t)type_id;
     h->flags = (uint16_t)(AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | flags);
+    if (__builtin_expect(avant_str_born_zero, 0)) {
+      __builtin_memset(h + 1, 0, (size_t)nbytes);
+    }
     return (void *)(h + 1);
   }
   return NULL;
