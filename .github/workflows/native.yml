@@ -150,7 +150,7 @@ jobs:
           AVANT_COVERAGE_MAP: ${{ github.workspace }}/coverage.map
         run: |
           set -euo pipefail
-          /tmp/avant-linux-x86_64/avant compile compiler/main.av bin/avant-b --debug runtime/build/avant_llvm.o runtime/build/avant_tls.o
+          /tmp/avant-linux-x86_64/avant compile compiler/main.av bin/avant-b --debug runtime/build/avant_llvm.o
 
       # Do not inherit AVANT_COVERAGE here. B would compile hello with
       # coverage and overwrite coverage.map, and the suite would then
@@ -194,6 +194,7 @@ jobs:
         run: |
           set -eu
           llvm=/opt/llvm-22.1.8/bin
+          ls coverage/prof/*.profraw > /dev/null 2>&1 || { echo "no runtime counts: the suite did not run"; exit 1; }
           "$llvm/llvm-profdata" merge -sparse -o coverage/runtime.profdata coverage/prof/*.profraw
           set --
           for o in runtime/build/san/coverage/*.o; do set -- "$@" -object "$o"; done
