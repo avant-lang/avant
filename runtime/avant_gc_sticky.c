@@ -1226,6 +1226,124 @@ static void mixed_restore(Block *b, uint32_t i) {
   }
 }
 
+/* AVANT_GC_STRESS_AGE=N under AVANT_GC_STRESS=1 (gc_stress_age): an
+ * object is kept young through its first N - 1 survivals, an aged copy at
+ * each, and promoted at its Nth. The plain stress mode ages an object once
+ * (YOUNG_AGE 2): it moves at the collection after its birth and the next,
+ * then is old and stays put, so a runtime call that keeps an argument in
+ * C without its handle reads a stale copy only when the argument was made
+ * by one of the last two allocations. Under the variant every object made
+ * by one of the last N - 1 allocations moves at every collection.
+ *
+ * The age is the survivor block's: an aged copy goes into a survivor
+ * block that holds only copies of its age (stress_age_dst), and the block
+ * keeps that age in stress_age_map (by block index) until the next
+ * collection evacuates it (the stress mode evacuates every young block
+ * with a survivor). During a collection a block this pass took carries
+ * STRESS_AGE_NOW beside its age; stress_age_settle then gives every other
+ * survivor block of the collection (holder aging's, splus_age_holders)
+ * age 1. Nothing here runs without the variant. */
+uint8_t gc_stress_age;
+#define STRESS_AGE_NOW 0x80u
+static uint8_t *stress_age_map;
+static uint64_t stress_age_map_n;
+static Block *stress_age_dst[256];
+
+static uint64_t stress_age_index(const Block *b) {
+  uint64_t bi = (uint64_t)(b->base - gc_heap.base) >> BLOCK_SHIFT;
+  if (bi >= stress_age_map_n) {
+    uint64_t n = (gc_heap.committed >> BLOCK_SHIFT) + 64;
+    if (n <= bi) {
+      n = bi + 64;
+    }
+    stress_age_map = gc_xrealloc(stress_age_map, (size_t)n);
+    memset(stress_age_map + stress_age_map_n, 0, (size_t)(n - stress_age_map_n));
+    stress_age_map_n = n;
+  }
+  return bi;
+}
+
+/* The survivals an object of block B has had: 0 for one that never
+ * survived (no SURVIVED), else its survivor block's age (at least 1). */
+static unsigned stress_age_of(const AvantHeader *h, const Block *b) {
+  uint64_t bi;
+  unsigned a;
+  if (!(h->flags & AVANT_FLAG_SURVIVED)) {
+    return 0;
+  }
+  bi = stress_age_index(b);
+  a = stress_age_map[bi] & ~STRESS_AGE_NOW;
+  return a ? a : 1;
+}
+
+/* splus_evacuate's copy loop under the variant: the same entries, each
+ * copied aged into the survivor block of its next age while that age is
+ * below gc_stress_age, else promoted. Returns the loop's HI. */
+static __attribute__((noinline)) uint32_t stress_age_copy(void **noted, uint32_t noted_n, const uint8_t *map,
+                                                         uintptr_t base8, int age, uint64_t *n_aged,
+                                                         uint64_t *n_prom) {
+  uint32_t i;
+  uint32_t hi = 0;
+  memset(stress_age_dst, 0, sizeof stress_age_dst);
+  for (i = 0; i < noted_n; i++) {
+    uintptr_t e = (uintptr_t)noted[i];
+    void *p;
+    void *to;
+    uint64_t bi;
+    AvantHeader *h;
+    unsigned next;
+    int aged;
+    if (!(e & NOTED_SURV)) {
+      hi = i + 1;
+      continue;
+    }
+    p = (void *)(e & ~NOTED_TAGS);
+    bi = (uint64_t)((uintptr_t)p - base8) >> BLOCK_SHIFT;
+    if (map[bi] != EVAC_MAP_EVAC) {
+      hi = i + 1;
+      continue;
+    }
+    h = avant_header(p);
+    next = stress_age_of(h, &gc_heap.blocks[bi]) + 1;
+    aged = age && next < gc_stress_age;
+    if (aged) {
+      gc_heap.splus_sdst = stress_age_dst[next];
+    }
+    to = splus_copy(h, aged, n_aged, n_prom);
+    if (aged && gc_heap.splus_sdst != stress_age_dst[next]) {
+      stress_age_dst[next] = gc_heap.splus_sdst;
+      if (gc_heap.splus_sdst) {
+        /* The index first: it may grow the map. */
+        uint64_t di = stress_age_index(gc_heap.splus_sdst);
+        stress_age_map[di] = (uint8_t)(next | STRESS_AGE_NOW);
+      }
+    }
+    if (!to) {
+      gc_heap.blocks[bi].kept = SPLUS_PART;
+      gc_heap.evac_map[bi] = EVAC_MAP_PART;
+      hi = i + 1;
+    } else {
+      noted[i] = (void *)((uintptr_t)to | (e & NOTED_TAGS) | NOTED_MOVED);
+    }
+  }
+  /* Holder aging, after this loop, copies first survivors: into an age-1
+   * block. */
+  gc_heap.splus_sdst = stress_age_dst[1];
+  return hi;
+}
+
+/* After splus_evacuate under the variant: each survivor block this
+ * collection made keeps its age; one this pass did not take (holder
+ * aging's) holds first survivors. */
+static __attribute__((noinline)) void stress_age_settle(void) {
+  uint32_t i;
+  for (i = 0; i < gc_heap.surv_blocks_n; i++) {
+    uint64_t bi = stress_age_index(gc_heap.surv_blocks[i]);
+    uint8_t v = stress_age_map[bi];
+    stress_age_map[bi] = (v & STRESS_AGE_NOW) ? (uint8_t)(v & ~STRESS_AGE_NOW) : 1;
+  }
+}
+
 static void splus_evacuate(void) {
   uint32_t i;
   int any = 0;
@@ -1389,6 +1507,9 @@ static void splus_evacuate(void) {
     /* One past the last entry this pass does not move: the clearing
      * stops there (gc_clear_noted). */
     uint32_t hi = 0;
+    if (__builtin_expect(gc_stress_age != 0, 0)) {
+      hi = stress_age_copy(noted, noted_n, map, base8, age, &n_aged, &n_prom);
+    } else
     for (i = 0; i < noted_n; i++) {
       uintptr_t e = (uintptr_t)noted[i];
       void *p;
@@ -1823,6 +1944,9 @@ void gc_sticky_collect(int tenure, int evac_mixed) {
   trace_all();
   if (gc_heap.splus_on) {
     splus_evacuate();
+    if (__builtin_expect(gc_stress_age != 0, 0)) {
+      stress_age_settle();
+    }
   }
   if (gc_heap.set.verify) {
     /* With the eager start bits in place of the real ones
