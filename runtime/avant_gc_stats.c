@@ -119,6 +119,9 @@ static void print_def(StatsLine *l) {
            u(c->blocks), u(c->live_lines), u(c->wasted), u(c->hist[0]), u(c->hist[1]),
            u(c->hist[2]), u(c->hist[3]), u(c->hist[4]), u(c->hist[5]), u(c->evac_blocks),
            u(c->evac_bytes), u(c->freed_blocks), u(c->skipped));
+  if (c->stop_lines) {
+    line_add(l, "def_stop_lines=%llu ", u(c->stop_lines));
+  }
 }
 
 static void print_srv(StatsLine *l) {

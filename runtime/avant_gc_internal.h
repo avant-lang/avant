@@ -1008,7 +1008,9 @@ typedef struct GcRemCounters {
  * 0, 1-32, 33-64, 65-96, 97-127, 128. Wasted bytes count only partly
  * live blocks ((128 - live) * LINE_SIZE); empty blocks are freed whole
  * by the existing sweep and are not fragmentation waste. The evac_*,
- * freed_blocks and skipped fields count the evacuation.
+ * freed_blocks and skipped fields count the evacuation; stop_lines the
+ * lines of a block whose evacuation stopped that only moved objects held
+ * (freed then; printed only in a program that had one).
  * Counters are cumulative over full collections. */
 typedef struct GcDefCounters {
   uint64_t blocks;
@@ -1019,6 +1021,7 @@ typedef struct GcDefCounters {
   uint64_t evac_bytes;
   uint64_t freed_blocks;
   uint64_t skipped;
+  uint64_t stop_lines;
 } GcDefCounters;
 
 /* srv, yng, pk: survival and peak-heap observability. srv: probes counts
