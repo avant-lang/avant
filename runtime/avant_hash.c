@@ -1201,11 +1201,13 @@ static int open_compact_in_place(AvantHash *h) {
   return 1;
 }
 
-static void grow_to(AvantHash *h, int32_t ncap);
+static void grow_to(AvantHash *h, int64_t want);
 
 /* gc-lint: holds nothing (the growth is its last statement; grow_to roots the hash). */
 static void grow(AvantHash *h) {
-  int32_t ncap = h->cap ? h->cap * 2 : 8;
+  /* Doubled in 64 bits: past the ceiling it is a number grow_to refuses,
+   * never a wrapped one. */
+  int64_t ncap = h->cap ? (int64_t)h->cap * 2 : 8;
   /* A table whose live entries are at most three quarters of the entries
    * it takes (a quarter or more deleted): the live ones are compacted at
    * the same size, a compact table's where it is. A table that deletes
@@ -1229,12 +1231,14 @@ static void grow(AvantHash *h) {
 
 /* The table rebuilt at NCAP positions (a power of two), every live entry
  * moved into it. */
-static void grow_to(AvantHash *h, int32_t ncap) {
+static void grow_to(AvantHash *h, int64_t want) {
+  int32_t ncap;
   /* The slot ceiling, before anything is allocated: cap is a power of
    * two, so the next one would not fit. */
-  if (ncap > AVANT_HASH_SLOTS_MAX || ncap <= 0) {
+  if (want > AVANT_HASH_SLOTS_MAX || want <= 0) {
     avant_trap_size(AVANT_SIZE_HASH);
   }
+  ncap = (int32_t)want;
   void *nkeys = NULL;
   void *nmeta = NULL;
   void *nvals = NULL;
