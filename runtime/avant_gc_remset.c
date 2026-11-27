@@ -58,7 +58,7 @@ static void rem_add_bit(void *obj, uint16_t bit) {
   AvantHeader *h = avant_header(obj);
   if (rem_locked() && !gc_thread.collecting) {
     uint16_t old;
-    if (h->flags & bit) {
+    if (avant_hdr_flags(h) & bit) {
       return;
     }
     old = __atomic_fetch_or(&h->flags, bit, __ATOMIC_RELAXED);
@@ -119,12 +119,16 @@ static __attribute__((noinline)) int type_carded(uint32_t id) {
   return (gc_heap.refs[id] & TYPE_REFS_CARD) != 0;
 }
 
-static inline int barrier_carded(const AvantHeader *h) {
-  return (h->flags & AVANT_FLAG_LARGE) && (h->type_id == AVANT_TYPE_PTRS || type_carded(h->type_id));
+/* FL is H's flags as the caller read them (avant_hdr_flags): LARGE and
+ * the type never change while the object lives. */
+static inline int barrier_carded(uint16_t fl, const AvantHeader *h) {
+  return (fl & AVANT_FLAG_LARGE) && (h->type_id == AVANT_TYPE_PTRS || type_carded(h->type_id));
 }
 
 static void rem_add(void *obj) {
-  if (__builtin_expect((avant_header(obj)->flags & AVANT_FLAG_LARGE) != 0, 0) && barrier_carded(avant_header(obj))) {
+  AvantHeader *h = avant_header(obj);
+  uint16_t fl = avant_hdr_flags(h);
+  if (__builtin_expect((fl & AVANT_FLAG_LARGE) != 0, 0) && barrier_carded(fl, h)) {
     rem_add_bit(obj, AVANT_FLAG_REMC);
     return;
   }
@@ -318,23 +322,27 @@ void avant_barrier(void *obj) {
    * is scanned from the roots, so the hot path is the flag in the header
    * and not a block-table lookup. */
   if (((uintptr_t)obj & (ALIGN - 1)) == 0) {
+    uint16_t fl;
     h = avant_header(obj);
-    if (h->flags & AVANT_FLAG_HEAP) {
+    fl = avant_hdr_flags(h);
+    if (fl & AVANT_FLAG_HEAP) {
       /* Already scanned from the roots. */
-      if (h->flags & AVANT_FLAG_YOUNG) {
+      if (fl & AVANT_FLAG_YOUNG) {
         return;
       }
       /* Already in the remembered set. (The proof's log is not asked: an
        * old object in the set was logged when the call below remembered
        * it, or it names a young object a collection left young, and the
        * store that put that reference there was logged.) */
-      if (h->flags & AVANT_FLAG_REM) {
+      if (fl & AVANT_FLAG_REM) {
         return;
       }
       /* A carded object named without its slot: every
        * card counts as marked until the next young collection. */
-      if (barrier_carded(h) && gc_is_heap_payload(obj, NULL, NULL)) {
-        if (!(h->flags & AVANT_FLAG_REMC)) {
+      if (barrier_carded(fl, h) && gc_is_heap_payload(obj, NULL, NULL)) {
+        /* Read again after the lookup (fl would be kept in a register
+         * saved across the call, on every path of the function). */
+        if (!(avant_hdr_flags(h) & AVANT_FLAG_REMC)) {
           gc_proof_store(obj, h);
         }
         gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
@@ -359,7 +367,7 @@ void avant_barrier(void *obj) {
  * PROOF_BIG, avant_gc_proof.c), and a store into a buffer already in the
  * set pays nothing for it. */
 static inline __attribute__((always_inline)) void barrier_carded_rem(void *obj, AvantHeader *h) {
-  if (!(h->flags & AVANT_FLAG_REMC)) {
+  if (!(avant_hdr_flags(h) & AVANT_FLAG_REMC)) {
     gc_proof_store(obj, h);
     rem_add_bit(obj, AVANT_FLAG_REMC);
   }
@@ -422,9 +430,9 @@ void avant_barrier_slot(void *obj, void *slot) {
    * range compare keeps the card index inside the table (no start-bit
    * lookup on this per-store path). */
   if (((uintptr_t)obj & (ALIGN - 1)) == 0 &&
-      (uint64_t)((uintptr_t)obj - (uintptr_t)gc_heap.base) < gc_heap.committed) {
+      (uint64_t)((uintptr_t)obj - (uintptr_t)gc_heap.base) < gc_committed()) {
     h = avant_header(obj);
-    if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_LARGE)) ==
+    if ((avant_hdr_flags(h) & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_LARGE)) ==
         (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE)) {
       /* A pointer buffer's slot is one word, in one card. */
       if (h->type_id == AVANT_TYPE_PTRS) {
@@ -446,11 +454,11 @@ void avant_barrier_slot(void *obj, void *slot) {
 void avant_gc_moved(void *obj) {
   AvantHeader *h;
   if (!obj || gc_thread.collecting || ((uintptr_t)obj & (ALIGN - 1)) != 0 ||
-      (uint64_t)((uintptr_t)obj - (uintptr_t)gc_heap.base) >= gc_heap.committed) {
+      (uint64_t)((uintptr_t)obj - (uintptr_t)gc_heap.base) >= gc_committed()) {
     return;
   }
   h = avant_header(obj);
-  if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_REMC | AVANT_FLAG_CARD_ALL)) ==
+  if ((avant_hdr_flags(h) & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_REMC | AVANT_FLAG_CARD_ALL)) ==
           (AVANT_FLAG_HEAP | AVANT_FLAG_REMC) &&
       gc_carded(h)) {
     gc_hdr_or(h, AVANT_FLAG_CARD_ALL);

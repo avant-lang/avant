@@ -143,7 +143,7 @@ fn test_threads_llvm(c: Checks, compiler: String, root: String, dir: String) {
   if t = fs.read("${dir}/vol1.ll") {
     vol_single = without_frame_links(t)
   }
-  c.expect(!vol_shared.contains("load volatile ptr") && !vol_shared.contains("store volatile") && vol_shared.contains("load volatile i32, ptr @avant_gc_requested"), "threads/spawn.av (shared): slot accesses are plain; the poll's flag load is volatile (the frame links aside)")
+  c.expect(!vol_shared.contains("load volatile ptr") && !vol_shared.contains("store volatile") && vol_shared.contains("load atomic volatile i32, ptr @avant_gc_requested monotonic"), "threads/spawn.av (shared): slot accesses are plain; the poll's flag load is atomic and volatile (the frame links aside)")
   c.expect(!vol_single.contains(" volatile "), "heap/loops.av (single-threaded): no volatile access but the frame links")
 
   // The second wave: every program, then the new ones under each GC environment,

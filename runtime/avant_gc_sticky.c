@@ -602,9 +602,12 @@ static uint64_t field_count(void *p) {
 static void rem_entry_check(void *obj) {
   AvantHeader *ol = NULL;
   if (!gc_is_heap_payload(obj, NULL, &ol)) {
+    fprintf(stderr, "avant gc verify:   the entry %p\n", obj);
     gc_die("avant gc verify: a remembered entry is not a live heap object at a young collection");
   }
   if ((ol != NULL) != ((avant_header(obj)->flags & AVANT_FLAG_LARGE) != 0)) {
+    fprintf(stderr, "avant gc verify:   the entry %p: type %u size %u flags %#x\n", obj, (unsigned)avant_header(obj)->type_id,
+            (unsigned)avant_header(obj)->size, (unsigned)avant_header(obj)->flags);
     gc_die("avant gc verify: a remembered entry's large flag differs from the heap's");
   }
 }

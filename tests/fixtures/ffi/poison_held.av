@@ -1,0 +1,43 @@
+// Under AVANT_GC_VERIFY=1 a string the runtime's inline path made is read
+// for the hole's poison, and the collection after decides: a string the
+// program still holds with a word nobody wrote stops it; one it dropped
+// is garbage and is not reported. C (poison_held.c) makes a 64-byte string
+// through that path and writes none of its bytes but the terminator.
+// With the argument `held` the program keeps it in an array across the
+// allocations that bring the next young collection; with `dropped` it
+// lets it go at once. Prints `poison_held: MODE N` (N the kept strings).
+// Without a check mode both modes print and end with status 0.
+//
+// Built with `--cc tests/fixtures/ffi/poison_held.c`.
+import std.process
+
+lib ph {
+  fun ph_unwritten(n: Int): String?
+}
+
+fn churn(n: Int): Int {
+  total = 0
+  for i in 0..n {
+    s = "x${i}"
+    total += s.size
+  }
+  total
+}
+
+fn main {
+  mode = "held"
+  args = process.args()
+  if args.size > 1 {
+    mode = args[1]
+  }
+  kept: Array(String) = []
+  for i in 0..4 {
+    if s = ph.ph_unwritten(64) {
+      if mode == "held" {
+        kept.push(s)
+      }
+    }
+    _ = churn(100000)
+  }
+  puts("poison_held: ${mode} ${kept.size}")
+}

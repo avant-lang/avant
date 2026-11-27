@@ -369,7 +369,9 @@ static uint64_t commit_new_chunk(void) {
   }
   memset(&gc_heap.chunks[c], 0, sizeof(GcChunk));
   gc_heap.chunks[c].kind = CHUNK_FREE;
-  gc_heap.committed += CHUNK_SIZE;
+  /* Release order: the chunk's slices above are committed before
+   * another thread can read the new bound (gc_committed). */
+  __atomic_store_n(&gc_heap.committed, gc_heap.committed + CHUNK_SIZE, __ATOMIC_RELEASE);
   return c;
 }
 
@@ -1109,7 +1111,7 @@ static __attribute__((noinline, cold)) int late_start(uintptr_t off, uint64_t g)
     return 0;
   }
   gc_lazy_touch(&gc_heap.blocks[off >> BLOCK_SHIFT]);
-  return (int)((gc_heap.starts[g >> 6] >> (g & 63)) & 1ULL);
+  return (int)((start_word(&gc_heap.starts[g >> 6]) >> (g & 63)) & 1ULL);
 }
 
 int gc_is_heap_payload(void *p, Block **ob, AvantHeader **ol) {
@@ -1119,11 +1121,16 @@ int gc_is_heap_payload(void *p, Block **ob, AvantHeader **ol) {
   if (!p || (uintptr_t)p % ALIGN) {
     return 0;
   }
-  if (!heap_offset((uint8_t *)p - sizeof(AvantHeader), &off)) {
+  /* The header's offset in integers: P may be any word a root holds (a
+   * root slot of a Ptr names whatever C put there, such as the small
+   * handle std.regex keeps for an re2c scanner), and a pointer moved
+   * below a small address is undefined in C. */
+  off = (uintptr_t)p - sizeof(AvantHeader) - (uintptr_t)gc_heap.base;
+  if (off >= gc_committed()) {
     return 0;
   }
   g = off >> 3;
-  if (!((gc_heap.starts[g >> 6] >> (g & 63)) & 1ULL) && !late_start(off, g)) {
+  if (!((start_word(&gc_heap.starts[g >> 6]) >> (g & 63)) & 1ULL) && !late_start(off, g)) {
     return 0;
   }
   kind = gc_heap.chunks[off >> CHUNK_SHIFT].kind;
@@ -1173,7 +1180,7 @@ static AvantHeader *large_holding(uintptr_t off) {
   } else {
     return NULL;
   }
-  if (!start_bit_at(hs)) {
+  if (!start_bit_at_mt(hs)) {
     return NULL;
   }
   return (AvantHeader *)hs;
@@ -1193,7 +1200,7 @@ void *gc_object_payload(void *p, Block **ob, AvantHeader **ol) {
   if (gc_is_heap_payload(p, ob, ol)) {
     return p;
   }
-  if (!p || !heap_offset(p, &off)) {
+  if (!p || !heap_offset_mt(p, &off)) {
     return NULL;
   }
   if (gc_heap.chunks[off >> CHUNK_SHIFT].kind == CHUNK_SMALL) {
@@ -1210,12 +1217,12 @@ void *gc_object_payload(void *p, Block **ob, AvantHeader **ol) {
     gc_lazy_touch(b);
     g = (size_t)((off & (BLOCK_SIZE - 1)) >> 3);
     w = g >> 6;
-    bits = b->start[w] & (~0ULL >> (63 - (g & 63)));
+    bits = start_word(&b->start[w]) & (~0ULL >> (63 - (g & 63)));
     while (!bits) {
       if (w == 0) {
         return NULL;
       }
-      bits = b->start[--w];
+      bits = start_word(&b->start[--w]);
     }
     {
       size_t cand = (w * 64 + (size_t)(63 - __builtin_clzll(bits))) * 8;
@@ -1270,15 +1277,17 @@ uint64_t avant_gc_heap_len;
  * object.) */
 int32_t avant_is_young(void *payload) {
   AvantHeader *h;
+  uint16_t fl;
   if (!payload || ((uintptr_t)payload & (ALIGN - 1)) != 0) {
     return 0;
   }
   h = avant_header(payload);
+  fl = avant_hdr_flags(h);
   /* A large object never moves, even when it is still in the young set. */
-  if (h->flags & (AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) {
+  if (fl & (AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) {
     return 0;
   }
-  if ((h->flags & (AVANT_FLAG_YOUNG | AVANT_FLAG_HEAP)) ==
+  if ((fl & (AVANT_FLAG_YOUNG | AVANT_FLAG_HEAP)) ==
       (AVANT_FLAG_YOUNG | AVANT_FLAG_HEAP)) {
     return 1;
   }

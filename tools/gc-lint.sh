@@ -51,6 +51,22 @@
 # runs it ("a reference was overwritten with no barrier before the
 # store", runtime/avant_gc_verify.c).
 #
+# The scope's completeness. A function that opens a handle scope must
+# root in it every allocation's result it keeps across a later
+# allocating call: a line `NAME = F(...)` (or a declaration with it), F
+# allocating and NAME a pointer the function declares, then an
+# allocating call on a later line (not a return statement's), then NAME
+# used after that call (before NAME is assigned again), needs
+# AVANT_GC_ROOT(I, &NAME) in the function, or the comment "gc-lint: not
+# a reference" (with its reason: F returns no heap object) in it. A
+# violation prints "file:line: function keeps NAME (from F at line A)
+# across the allocating call of line B without rooting it in its scope"
+# and the script exits 1. The existence check above cannot see a scope
+# too small for what the function holds (a table's growth with one of
+# its three new buffers rooted passed it); this one reads the lines, so
+# a value carried through a loop back to an earlier line, or through
+# another variable, is still the stress mode's to find.
+#
 # Usage: sh tools/gc-lint.sh [--stores] [ROOT]   (default: the checkout
 # this script is in). Prints "gc-lint: clean (N functions, M allocating;
 # K store a reference word, each after its barrier)" on success;
@@ -60,6 +76,93 @@ stores=0
 if [ "${1:-}" = --stores ]; then stores=1; shift; fi
 root=${1:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}
 files=$(ls "$root"/runtime/avant_*.c | grep -v -e '/avant_gc_' -e '/avant_rt_traps\.c$')
+# The scope's completeness (above), first: it prints nothing but its
+# violations, or the number of scoped functions it read.
+# shellcheck disable=SC2086
+if ! scopes=$(awk 'function defname(s,    d, i, c, n, w) {
+  while (s ~ /^__attribute__[ \t]*\(/) {
+    s = substr(s, index(s, "("))
+    d = 0
+    for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c == "(") d++; else if (c == ")") { d--; if (d == 0) break } }
+    s = substr(s, i + 1); sub(/^[ \t]+/, "", s)
+  }
+  sub(/\(.*/, "", s); n = split(s, w, /[ \t*]+/); return w[n]
+}
+function flush() { if (fn != "") { nfn++; fname[nfn] = fn; ffile[nfn] = FILENAME; fcalls[nfn] = calls; fok[nfn] = ok; fscoped[nfn] = scoped } fn = ""; calls = " "; ok = 0; scoped = 0 }
+FNR == 1 { flush(); incom = 0 }
+{
+  raw = $0; line = raw; out = ""
+  while (length(line) > 0) {
+    if (incom) { e = index(line, "*/"); if (e == 0) { line = ""; break }; line = substr(line, e + 2); incom = 0 }
+    else { b = index(line, "/*"); if (b == 0) { out = out line; line = ""; break }; out = out substr(line, 1, b - 1); line = substr(line, b + 2); incom = 1 }
+  }
+  sub(/\/\/.*/, "", out); gsub(/"([^"\\]|\\.)*"/, "\"\"", out)
+  if (fn == "" && out ~ /^[A-Za-z_]/ && out ~ /\(/ && out !~ /;[ \t]*$/ && out !~ /^(typedef|struct|enum|union|#|__asm__|asm)/) { fn = defname(out); calls = " "; next }
+  if (fn != "") {
+    if (raw ~ /gc-lint: not a reference/) ok = 1
+    if (out ~ /AVANT_GC_SCOPE\(/) scoped = 1
+    k = nfn + 1
+    nl[k]++; L = nl[k]; ltext[k, L] = out; lno[k, L] = FNR
+    t = out
+    if (match(out, /AVANT_GC_ROOT\([^,]*,[ \t]*&[ \t]*[A-Za-z_][A-Za-z_0-9]*/)) { r = substr(out, RSTART, RLENGTH); sub(/.*&[ \t]*/, "", r); rooted[k, r] = 1 }
+    t = out
+    while (match(t, /[A-Za-z_][A-Za-z_0-9]*[ \t]*\(/)) { nm = substr(t, RSTART, RLENGTH); sub(/[ \t]*\($/, "", nm); t = substr(t, RSTART + RLENGTH); if (index(calls, " " nm " ") == 0) calls = calls nm " " }
+    if (raw ~ /^}/) flush()
+  }
+}
+END {
+  flush()
+  alloc["avant_alloc"] = 1; alloc["avant_str_alloc"] = 1
+  changed = 1
+  while (changed) { changed = 0
+    for (i = 1; i <= nfn; i++) { if (fname[i] in alloc) continue; n = split(fcalls[i], c, " "); for (q = 1; q <= n; q++) if (c[q] in alloc && c[q] != fname[i]) { alloc[fname[i]] = 1; changed = 1; break } } }
+  bad = 0; nsc = 0
+  for (k = 1; k <= nfn; k++) {
+    if (!fscoped[k]) continue
+    nsc++
+    if (fok[k]) continue
+    # allocating call lines
+    for (L = 1; L <= nl[k]; L++) {
+      s = ltext[k, L]; isal[L] = 0
+      # A call a return statement makes: nothing of the function runs after it.
+      if (s ~ /(^|[{;])[ \t]*return[ \t(]/) continue
+      t = s
+      while (match(t, /[A-Za-z_][A-Za-z_0-9]*[ \t]*\(/)) { nm = substr(t, RSTART, RLENGTH); sub(/[ \t]*\($/, "", nm); t = substr(t, RSTART + RLENGTH); if ((nm in alloc) && nm != fname[k]) isal[L] = 1 }
+    }
+    for (L = 1; L <= nl[k]; L++) {
+      s = ltext[k, L]
+      # NAME = ALLOCFN(   with NAME declared as a pointer in the function
+      if (!match(s, /(^|[^A-Za-z_0-9>.])[A-Za-z_][A-Za-z_0-9]*[ \t]*=[ \t]*(\([^()]*\)[ \t]*)?[A-Za-z_][A-Za-z_0-9]*[ \t]*\(/)) continue
+      a = substr(s, RSTART, RLENGTH); sub(/^[^A-Za-z_]/, "", a)
+      v = a; sub(/[ \t]*=.*/, "", v); cal = a; sub(/[ \t]*\($/, "", cal); sub(/.*[ \t(=)]/, "", cal)
+      sub(/[ \t]*\($/, "", cal); gsub(/[ \t]/, "", cal)
+      if (!(cal in alloc)) continue
+      if ((k, v) in rooted) continue
+      # pointer declared?
+      ptr = 0
+      for (M = 1; M <= nl[k]; M++) if (ltext[k, M] ~ ("\\*[ \t]*" v "[ \t]*(=|;|,|\\))")) ptr = 1
+      if (!ptr) continue
+      # next allocating call strictly after L
+      L2 = 0; for (M = L + 1; M <= nl[k]; M++) if (isal[M]) { L2 = M; break }
+      if (!L2) continue
+      # reassigned between L and L2?
+      re = 0; for (M = L + 1; M <= L2; M++) if (ltext[k, M] ~ ("(^|[^A-Za-z_0-9>.])" v "[ \t]*=[^=]")) re = 1
+      if (re) continue
+      used = 0
+      for (M = L2 + 1; M <= nl[k]; M++) {
+        if (ltext[k, M] ~ ("(^|[^A-Za-z_0-9>.])" v "[ \t]*=[^=]") && ltext[k, M] !~ ("=.*[^A-Za-z_0-9]" v "([^A-Za-z_0-9]|$)")) break
+        if (ltext[k, M] ~ ("(^|[^A-Za-z_0-9>.])" v "([^A-Za-z_0-9]|$)")) { used = M; break }
+      }
+      if (used) { f = ffile[k]; sub(/.*\//, "runtime/", f); printf "%s:%d: %s keeps %s (from %s at line %d) across the allocating call of line %d without rooting it in its scope\n", f, lno[k, used], fname[k], v, cal, lno[k, L], lno[k, L2]; bad++ }
+    }
+  }
+  if (bad) { printf "gc-lint: %d violation(s)\n", bad; exit 1 }
+  printf "%d\n", nsc
+}
+' $files); then
+  printf '%s\n' "$scopes"
+  exit 1
+fi
 # shellcheck disable=SC2086
 awk '
 # The name a column-0 line defines: leading __attribute__((...)) groups are
@@ -198,7 +301,7 @@ want && /^[A-Za-z_]/ && /\(/ && !/;[ \t]*$/ {
 want && /^[ \t]*$/ { want = 0 }
 ' $files)
 # shellcheck disable=SC2086
-awk -v list="$stores" -v helperlist="$helpers" '
+awk -v list="$stores" -v helperlist="$helpers" -v scopes="$scopes" '
 # The name a column-0 line defines: leading __attribute__((...)) groups are
 # not the name (a weak or cold function is named by what follows them).
 function defname(s,    d, i, c) {
@@ -282,6 +385,6 @@ FNR == 1 { flush(); incom = 0; pending_ok = 0; pending_helper = 0
 END {
   flush()
   if (bad) { printf "\ngc-lint: %d violation(s)\n", bad; exit 1 }
-  printf "%s; %d store a reference word, each after its barrier)\n", (list && nst) ? "\ngc-lint: clean (as above" : "", nst
+  printf "%s; %d store a reference word, each after its barrier; %d scopes root what they keep)\n", (list && nst) ? "\ngc-lint: clean (as above" : "", nst, scopes
 }
 ' $files

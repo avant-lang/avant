@@ -159,7 +159,7 @@ void avant_gc_unregister_thread(void) {
  * (Brainfuck) and numeric methods spent the call on that pair. Frames
  * are kept on a thread-local freelist; the slot array is reused too. */
 void avant_gc_enter(void) {
-  gc_heap.ctr.root.enters++;
+  gc_ctr_add(&gc_thread.root_ctr.enters, 1);
   gc_init();
   if (!gc_thread.reg.head) {
     register_thread(1);
@@ -238,8 +238,8 @@ void avant_gc_leave(void) {
  * the inline forms a thread's outermost frame, in the call forms every
  * frame. */
 void avant_gc_frame_enter(Frame *f) {
-  gc_heap.ctr.root.enters++;
-  gc_heap.ctr.root.roots += gc_frame_slot_count(f);
+  gc_ctr_add(&gc_thread.root_ctr.enters, 1);
+  gc_ctr_add(&gc_thread.root_ctr.roots, gc_frame_slot_count(f));
   gc_init();
   if (!gc_thread.reg.head) {
     register_thread(1);
@@ -327,7 +327,7 @@ static void user_frame_check(Frame *f, const char *who) {
 }
 
 void avant_gc_root(void *slot) {
-  gc_heap.ctr.root.roots++;
+  gc_ctr_add(&gc_thread.root_ctr.roots, 1);
   if (gc_thread.quiet) {
     return;
   }
@@ -356,7 +356,7 @@ void avant_gc_root(void *slot) {
 }
 
 void *avant_gc_root_begin(uint32_t count) {
-  gc_heap.ctr.root.roots += count;
+  gc_ctr_add(&gc_thread.root_ctr.roots, count);
   if (!avant_gc_top) {
     gc_die("gc root begin without enter");
   }
@@ -376,7 +376,7 @@ void *avant_gc_root_begin(uint32_t count) {
 
 __attribute__((noinline))
 void *avant_gc_reload(void *slot) {
-  gc_heap.ctr.root.reloads++;
+  gc_ctr_add(&gc_thread.root_ctr.reloads, 1);
   /*
    * The old myc-llvm back end stored this return into the rooted alloca after
    * a collecting CALL. The load is opaque to LLVM isel, so a pre-call
@@ -394,7 +394,7 @@ static int pin_locked(void *payload) {
     return 0;
   }
   AvantHeader *h = avant_header(payload);
-  if (h->flags & AVANT_FLAG_PINNED) {
+  if (avant_hdr_flags(h) & AVANT_FLAG_PINNED) {
     for (PinEnt *p = gc_heap.pins; p; p = p->next) {
       if (p->payload == payload) {
         p->count += 1;
@@ -423,7 +423,7 @@ static void unpin_locked(void *payload) {
     return;
   }
   AvantHeader *h = avant_header(payload);
-  if ((h->flags & AVANT_FLAG_PINNED) == 0) {
+  if ((avant_hdr_flags(h) & AVANT_FLAG_PINNED) == 0) {
     return;
   }
   pp = &gc_heap.pins;

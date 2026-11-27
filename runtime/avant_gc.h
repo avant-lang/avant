@@ -419,8 +419,55 @@ __attribute__((visibility("hidden"))) int avant_gc_large_drop(void *payload, int
  * store into a remembered small buffer took two calls a store
  * (avant_barrier_slot, then avant_barrier to find the bit): a binary
  * heap's sift through avant_array_set_ptr spent 15% of its time there. */
+/* A header's flag bits as a mutator reads them in a shared program:
+ * a relaxed atomic load (on x86-64 the same 16-bit load as a plain
+ * read). Other threads change a mutator-visible header's bits only by
+ * atomic read-modify-writes (the barrier's REM, REMC and CARD_ALL, a
+ * pin's PINNED: gc_hdr_or and gc_hdr_and), so a plain read of the same
+ * 16 bits beside them is a data race by C's rules even though the value
+ * it may read is one of the values written. What a stale value may do:
+ * the barriers read REM or REMC clear when another thread has just set
+ * it, and make their call, which tests the bit again atomically and
+ * returns; they read one set, and skip a call whose effect another
+ * thread's barrier has already made (the object is in that thread's
+ * buffer, merged at the next collection's pause). The bits a mutator
+ * reads for a decision of its own (HEAP, YOUNG, LARGE, the type's) are
+ * set at the object's birth or by a collection, both ordered before any
+ * other thread holds the object, and no other thread changes them while
+ * the program runs. In a collection every other thread is stopped, and
+ * the collector reads the bits plainly. */
+static inline uint16_t avant_hdr_flags(const AvantHeader *h) {
+  return __atomic_load_n(&h->flags, __ATOMIC_RELAXED);
+}
+
+/* Whether any bit of MASK (of the flags' low byte) is set in H's flags:
+ * the relaxed load above and its test, written on x86-64 as the one test
+ * of memory a plain read compiled to (clang folds no atomic load into a
+ * test: the `movzwl` and `test` cost the runtime's element stores, whose
+ * barrier test this is, one instruction each). An aligned byte load is
+ * single-copy atomic on x86-64, and an assembly operand is no access of
+ * C's, so this is no data race either. Under ThreadSanitizer it is the
+ * atomic load itself, which the tool sees. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define AVANT_HDR_TEST_ATOMIC 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__) || !defined(__x86_64__)
+#define AVANT_HDR_TEST_ATOMIC 1
+#endif
+static inline int avant_hdr_low_any(const AvantHeader *h, uint8_t mask) {
+#ifdef AVANT_HDR_TEST_ATOMIC
+  return (avant_hdr_flags(h) & mask) != 0;
+#else
+  int r;
+  __asm__("testb %2, %1" : "=@ccnz"(r) : "m"(*(const uint8_t *)&h->flags), "i"(mask));
+  return r;
+#endif
+}
+
 static inline void avant_barrier_slot_young(void *obj, void *slot) {
-  if (!(avant_header(obj)->flags & 0x30u)) {
+  if (!avant_hdr_low_any(avant_header(obj), 0x30u)) {
     avant_barrier_slot(obj, slot);
   }
 }
@@ -441,6 +488,9 @@ __attribute__((visibility("hidden"))) void avant_gc_overwrite_slow(void *obj);
 static inline void avant_gc_overwrite(void *obj) {
   if (__builtin_expect(avant_gc_proof_logging, 0) && obj &&
       (avant_header(obj)->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG)) == AVANT_FLAG_HEAP) {
+    /* A plain read: the byte is set only while one thread runs (a
+     * second thread breaks the proof and clears it before it runs, under
+     * the handshake), so no other thread changes the flags meanwhile. */
     avant_gc_overwrite_slow(obj);
   }
 }

@@ -13,6 +13,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/random.h>
 
 /* The collection driver and its policy (moved from
  * avant_rt.c): initialization from the environment (the settings,
@@ -157,6 +158,21 @@ static const char *const retired_knobs[] = {
 static void gc_tune_read(void);
 #endif
 
+/* The check modes' hole poison (gc_poison_checked): 64 random bits, from
+ * the kernel's generator (or, failing it, the clock and an address mixed),
+ * never zero, which is what a zeroed word holds. */
+static uint64_t hole_poison_draw(void) {
+  uint64_t v = 0;
+  if (getrandom(&v, sizeof v, GRND_NONBLOCK) != (ssize_t)sizeof v) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    v = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)(uintptr_t)&v;
+    v *= 0x9e3779b97f4a7c15ULL;
+    v ^= v >> 29;
+  }
+  return v ? v : 0x9e3779b97f4a7c15ULL;
+}
+
 static void gc_settings_read(GcSettings *s) {
   size_t i;
   /* Sizes in MiB stay below 2^44 so the byte count fits (1 << 20 GiB). */
@@ -172,6 +188,9 @@ static void gc_settings_read(GcSettings *s) {
   s->stats = env_bool("AVANT_GC_STATS", 0);
   s->stress = env_bool("AVANT_GC_STRESS", 0);
   s->walk = s->stats | s->verify | s->stress;
+  if (s->verify | s->stress) {
+    s->hole_poison = hole_poison_draw();
+  }
   s->stall_ms = env_u64("AVANT_GC_VERIFY_STALL_MS", 10000, 0, 1ull << 40);
 #ifdef AVANT_GC_TUNE
   gc_tune_read();
@@ -936,6 +955,7 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
      * anything is swept or moved. */
     gc_lazy_build_live();
     if (gc_heap.set.verify) {
+      gc_verify_poison_strings(1);
       gc_verify_starts_end();
       if (gc_heap.sticky) {
         gc_verify_sticky_mark();
@@ -1370,7 +1390,7 @@ void gc_region_limit_check(uint64_t bytes) {
   /* A hold (std.gc): the same rule over the hold's own
    * allocations (its inline ones included: the count since its entry). */
   if (gc_heap.set.heap_max && gc_thread.hold &&
-      avant_g_stats.allocated_bytes - gc_thread.hold_base + bytes > gc_heap.set.heap_max) {
+      gc_ctr_get(&avant_g_stats.allocated_bytes) - gc_thread.hold_base + bytes > gc_heap.set.heap_max) {
     region_die_at("heap limit in a gc.hold block: its own allocations passed AVANT_HEAP_MAX_MB", gc_thread.hold_site);
   }
 }
@@ -1503,7 +1523,7 @@ void avant_gc_hold_begin(void) {
   if (gc_thread.hold++ == 0) {
     avant_gc_hold_open = 1;
     gc_alloc_sync();
-    gc_thread.hold_base = avant_g_stats.allocated_bytes;
+    gc_thread.hold_base = gc_ctr_get(&avant_g_stats.allocated_bytes);
     gc_thread.hold_site = __builtin_return_address(0);
     gc_thread.hold_young = 0;
   }

@@ -1662,7 +1662,49 @@ void gc_verify_remembered(void) {
   }
 }
 
+/* The noted strings (GcHeap.pstr, inline_check) against the collection
+ * that runs now, after its trace (FULL: a full collection's mark; else a
+ * young collection's trace and copy, called first by gc_verify_sticky),
+ * before anything is freed: a string the trace reached (copied, promoted
+ * or aged where it lies) holds a word nobody wrote, and the program stops; one
+ * it did not reach is garbage and is forgotten; one that became old
+ * without a trace (a retired budget promotes every young object where it
+ * lies) waits for the next full collection. */
+void gc_verify_poison_strings(int full) {
+  uint32_t i;
+  uint32_t k = 0;
+  for (i = 0; i < gc_heap.pstr_n; i++) {
+    void *p = gc_heap.pstr[i].obj;
+    AvantHeader *h = avant_header(p);
+    int reached;
+    int decided = 1;
+    if (full) {
+      reached = full_marked(h);
+    } else if (h->flags & AVANT_FLAG_FORWARDED) {
+      reached = 1;
+    } else if (h->flags & AVANT_FLAG_YOUNG) {
+      /* Young after the trace: aged where it lies (SURVIVED, set by this
+       * collection: a noted string is a new one, born without it), or
+       * not reached. */
+      reached = (h->flags & AVANT_FLAG_SURVIVED) != 0;
+    } else {
+      reached = (h->flags & AVANT_FLAG_MARKED) != 0;
+      decided = reached;
+    }
+    if (reached) {
+      fprintf(stderr, "avant gc verify:   the string at %p: size %u, payload word %u of %u holds the hole's poison\n", p,
+              (unsigned)h->size, (unsigned)gc_heap.pstr[i].word, (unsigned)(h->size / sizeof(uint64_t)));
+      gc_die("avant gc verify: a string the runtime made holds a word it did not write, and the program still holds it");
+    }
+    if (!decided) {
+      gc_heap.pstr[k++] = gc_heap.pstr[i];
+    }
+  }
+  gc_heap.pstr_n = k;
+}
+
 void gc_verify_sticky(void) {
+  gc_verify_poison_strings(0);
   if (v_incr_now && vi_sticky()) {
     gc_heap.v_tincr++;
   } else {

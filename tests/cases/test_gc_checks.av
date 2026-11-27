@@ -657,6 +657,68 @@ fn test_stress_held(c: Checks, compiler: String, root: String, dir: String) {
   c.expect(stat_value(err, "handshakes_held") > 0, "threads/parallel.av under the stress mode: stress collections with no other thread running keep the world lock (handshakes_held ${stat_value(err, "handshakes_held")} of ${stat_value(err, "collections")} collections)")
 }
 
+// heap/poison_data.av: a correct program's own data never stops it under
+// the check modes. A hole's poison is drawn at random per process, and the
+// runtime's inline strings (born tagged, written by their caller, not
+// zeroed) are not read for it: with a fixed pattern of 0xdb bytes, a
+// string of those bytes, the unwritten output of a refused base64 decode
+// and a record whose fields hold that pattern each stopped the program
+// with "the inline allocation sequence left a payload word it did not
+// zero". The check of a short zeroing itself is test_stress_inline's.
+fn test_poison_data(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job("", compiler, "${root}/tests/fixtures/heap/poison_data.av", "${dir}/poison_data", "${dir}/poison_data.log"))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "poison_data.av: compiles")
+  envs = ["-u AVANT_GC_VERIFY -u AVANT_GC_STRESS", "-u AVANT_GC_STRESS AVANT_GC_VERIFY=1", "-u AVANT_GC_VERIFY AVANT_GC_STRESS=1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "poison_data", "poison_data.e${e}", envs[e]))
+  }
+  run_waves(runs)
+  for e in 0..envs.size {
+    c.eq_int(runs[e].code, 0, "poison_data.av under '${envs[e]}': exit 0")
+    c.eq_str(log_text("${dir}/poison_data.e${e}.out"), "poison_data: bytes 580000 refused 200 fields 50000\n", "poison_data.av under '${envs[e]}': the known stdout")
+    c.eq_str(log_text("${dir}/poison_data.e${e}.err"), "", "poison_data.av under '${envs[e]}': no stderr (the check modes do not take the program's 0xdb bytes, a refused decode's output or a field of that pattern for an unzeroed word)")
+  }
+}
+
+// ffi/poison_held.av (its C half in ffi/poison_held.c): a string the
+// runtime's inline path made, with bytes nobody wrote, stops the program
+// under AVANT_GC_VERIFY=1 when the program still holds it at the next
+// collection ("a string the runtime made holds a word it did not write"),
+// and not when it dropped it (the refused decode's case: garbage). Plain,
+// both modes run; under the stress mode the inline path is never open, so
+// C gets no such string.
+fn test_poison_held(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/poison_held.av", "${dir}/poison_held", "${dir}/poison_held.log", ["--cc", "${root}/tests/fixtures/ffi/poison_held.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "poison_held.av: compiles")
+  // The inline path is open only with a young generation and no fixed
+  // budget: the outer pass's collector variables are cleared.
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_HEAP_MAX_MB"
+  plain = "${clean} -u AVANT_GC_VERIFY -u AVANT_GC_STRESS"
+  verify = "${clean} -u AVANT_GC_STRESS AVANT_GC_VERIFY=1"
+  stress = "${clean} -u AVANT_GC_VERIFY AVANT_GC_STRESS=1"
+  runs: Array(HJob) = []
+  runs.push(run_job_env(dir, "poison_held held", "poison_held.ph", plain))
+  runs.push(run_job_env(dir, "poison_held dropped", "poison_held.pd", plain))
+  runs.push(run_job_env(dir, "poison_held held", "poison_held.vh", verify))
+  runs.push(run_job_env(dir, "poison_held dropped", "poison_held.vd", verify))
+  runs.push(run_job_env(dir, "poison_held held", "poison_held.sh", stress))
+  run_waves(runs)
+  c.eq_int(runs[0].code, 0, "poison_held.av held: exit 0")
+  c.eq_str(log_text("${dir}/poison_held.ph.out"), "poison_held: held 4\n", "poison_held.av held: the four strings kept")
+  c.eq_int(runs[1].code, 0, "poison_held.av dropped: exit 0")
+  c.expect(runs[2].code != 0, "poison_held.av held under AVANT_GC_VERIFY=1: stops")
+  c.expect(log_text("${dir}/poison_held.vh.err").contains("avant gc verify: a string the runtime made holds a word it did not write, and the program still holds it"), "poison_held.av held under AVANT_GC_VERIFY=1: names the held string with a word nobody wrote")
+  c.eq_int(runs[3].code, 0, "poison_held.av dropped under AVANT_GC_VERIFY=1: exit 0 (a dropped string is garbage)")
+  c.eq_str(log_text("${dir}/poison_held.vd.out"), "poison_held: dropped 0\n", "poison_held.av dropped under AVANT_GC_VERIFY=1: the known stdout")
+  c.eq_str(log_text("${dir}/poison_held.vd.err"), "", "poison_held.av dropped under AVANT_GC_VERIFY=1: no stderr")
+  c.eq_int(runs[4].code, 0, "poison_held.av held under AVANT_GC_STRESS=1: exit 0 (the inline path is never open)")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_gc_checks.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -673,6 +735,8 @@ fn test_main(c: Checks) {
     test_full_poison(c, compiler, avant_test_root(), scratch_dir())
     test_stall_clock(c, compiler, avant_test_root(), scratch_dir())
     test_stress_held(c, compiler, avant_test_root(), scratch_dir())
+    test_poison_data(c, compiler, avant_test_root(), scratch_dir())
+    test_poison_held(c, compiler, avant_test_root(), scratch_dir())
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

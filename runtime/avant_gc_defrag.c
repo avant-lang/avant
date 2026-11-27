@@ -583,6 +583,41 @@ void gc_defrag_evacuate(uint64_t live_lines_this) {
         bits &= bits - 1;
       }
     }
+    /* And the lines that only moved objects held are no longer live:
+     * the mark made every line a marked object touches live, and the
+     * objects that left are named by no reference now, so such a line
+     * held nothing. Before, it stayed live through every sticky full
+     * collection (which keeps the line marks) until a trace, a leak of a
+     * few lines a stop. A line an object still there touches (marked, or
+     * young: a trace that leaves the young generation young marks no line
+     * of it) keeps its mark. */
+    {
+      uint8_t keep[LINES_PER_BLOCK];
+      const uint64_t *marks = block_marks(stopped_block);
+      int l;
+      memset(keep, 0, sizeof keep);
+      for (w = 0; w < START_WORDS; w++) {
+        uint64_t bits = stopped_block->start[w];
+        while (bits) {
+          int bit = __builtin_ctzll(bits);
+          size_t off = ((size_t)w * 64 + (size_t)bit) * 8;
+          AvantHeader *h = (AvantHeader *)(stopped_block->base + off);
+          if (((marks[w] >> bit) & 1ULL) || (h->flags & AVANT_FLAG_YOUNG)) {
+            size_t e = (off + gc_obj_total(h) - 1) >> LINE_SHIFT;
+            for (l = (int)(off >> LINE_SHIFT); l <= (int)e && l < LINES_PER_BLOCK; l++) {
+              keep[l] = 1;
+            }
+          }
+          bits &= bits - 1;
+        }
+      }
+      for (l = 0; l < LINES_PER_BLOCK; l++) {
+        if (!keep[l] && line_live(stopped_block, l)) {
+          stopped_block->line_mark[l] = 0;
+          gc_heap.ctr.def.stop_lines++;
+        }
+      }
+    }
   }
   /* The evacuated blocks are freed by gc_defrag_release, after gc_collect()
    * has let the verifier look at them from its own frame. */
