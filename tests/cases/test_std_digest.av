@@ -8,6 +8,47 @@ import std.digest
 // length 0..200 (one and two padding blocks); then the same checks in a
 // child run with the portable code alone (the suite's internal variable
 // AVANT_DIGEST_PORTABLE=1), so a machine with the fast paths checks both.
+// The paths the runtime reports it chose (avant_digest_paths) are the
+// ones /proc/cpuinfo's flags allow, and none in the portable child.
+
+lib digest_paths {
+  fun avant_digest_paths: Int
+}
+
+// The /proc/cpuinfo flags of the first CPU.
+fn cpu_flags: Array(String) {
+  out: Array(String) = []
+  if text = fs.read("/proc/cpuinfo") {
+    for line in text.split("\n") {
+      if line.starts_with("flags") {
+        parts = line.split(":")
+        if parts.size >= 2 {
+          for f in parts[1].strip().split(" ") {
+            out.push(f)
+          }
+        }
+        return out
+      }
+    }
+  }
+  out
+}
+
+// The paths avant_digest.c's tests take on a CPU with these flags.
+fn expected_paths(flags: Array(String)): Int {
+  has = Set(String).new()
+  for f in flags {
+    has.add(f)
+  }
+  p = 0
+  if has.has("pclmulqdq") && has.has("sse4_1") {
+    p += 2
+  }
+  if has.has("sha_ni") && has.has("sse4_1") && has.has("ssse3") {
+    p += 4
+  }
+  p
+}
 
 fn bitwise_crc32(b: Bytes): UInt32 {
   crc: UInt32 = 4294967295
@@ -61,6 +102,11 @@ fn test_std_digest(c: Checks) {
   }
   c.eq_int(sizes, 0, "sha256 gives 32 bytes")
   c.eq_str(digest.sha256_hex(all.to_bytes()), "3d8a570fa9cd3647c14780635fc2fcf2fb55adbc890bef55e0bce979cf7ac695", "sha256 on every length 0..200")
+  want = expected_paths(cpu_flags())
+  if v = process.env("AVANT_DIGEST_PORTABLE"), v == "1" {
+    want = 0
+  }
+  c.eq_int(digest_paths.avant_digest_paths(), want, "the paths the runtime chose are the ones the CPU's flags allow (bit 1 CRC-32's fold, bit 2 SHA-256's extensions)")
 }
 
 fn main: Int {
