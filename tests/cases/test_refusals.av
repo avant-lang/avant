@@ -42,6 +42,9 @@ fn refusals(root: String): Array(Refusal) {
   names = fs.list("${root}/tests/refusals") ?? empty_strs()
   names.sort()
   for nm in names {
+    if nm == "pairs" {
+      continue
+    }
     r = Refusal.new()
     r.name = nm
     if fs.is_dir("${root}/tests/refusals/${nm}") {
@@ -54,7 +57,68 @@ fn refusals(root: String): Array(Refusal) {
     header(r.root, r)
     out.push(r)
   }
+  pairs = fs.list("${root}/tests/refusals/pairs") ?? empty_strs()
+  pairs.sort()
+  for nm in pairs {
+    r = Refusal.new()
+    r.name = "pairs/${nm}"
+    if fs.is_dir("${root}/tests/refusals/pairs/${nm}") {
+      r.root = "${root}/tests/refusals/pairs/${nm}/main.av"
+    } else if nm.ends_with(".av") {
+      r.root = "${root}/tests/refusals/pairs/${nm}"
+    } else {
+      continue
+    }
+    header(r.root, r)
+    out.push(r)
+  }
   out
+}
+
+// A pair program (tests/refusals/pairs/) names the refusal sites it
+// tests by a piece of their line: `// backup: FILE: FRAGMENT` and
+// `// shadow: FILE: FRAGMENT`. Each piece must still name exactly one
+// refusal of its file, so an edit of the checker that moves or rewords
+// one shows here, not as a pair the mutation campaign cannot read.
+fn pair_sites_ok(root: String, path: String): String {
+  body = fs.read(path) ?? ""
+  for ln in body.split("\n") {
+    v = ""
+    if ln.starts_with("// backup: ") {
+      v = ln[11..]
+    } else if ln.starts_with("// shadow: ") {
+      v = ln[11..]
+    } else if !ln.starts_with("//") && ln.size > 0 {
+      break
+    } else {
+      continue
+    }
+    cut = v.index_of(": ") ?? -1
+    if cut < 0 {
+      return "no FILE: FRAGMENT in ${ln}"
+    }
+    file = v[0..cut]
+    frag = v[(cut + 2)..]
+    // FILE#K: the K-th of several refusals holding the same piece.
+    want = 1
+    exact = true
+    if k = file.index_of("#") {
+      want = file[(k + 1)..].to_i() ?? 0
+      file = file[0..k]
+      exact = false
+    }
+    src = fs.read("${root}/${file}") ?? ""
+    n = 0
+    for sl in src.split("\n") {
+      if sl.contains(frag) && (sl.contains("fail(") || sl.contains("fail_hint(") || sl.contains("fail_alone(")) && !sl.strip().starts_with("//") {
+        n += 1
+      }
+    }
+    if (exact && n != 1) || (!exact && (want < 1 || n < want)) {
+      return "${n} refusals of ${file} hold ${frag}"
+    }
+  }
+  ""
 }
 
 fn test_refusals(c: Checks) {
@@ -87,6 +151,13 @@ fn test_refusals(c: Checks) {
     if r.at.size > 0 && !out.contains("${r.root}:${r.at}\n") {
       ok = false
       missing = "at ${r.at}"
+    }
+    if ok && r.name.starts_with("pairs/") {
+      bad = pair_sites_ok(root, r.root)
+      if bad.size > 0 {
+        ok = false
+        missing = bad
+      }
     }
     if ok {
       c.expect(true, "${r.name}: refused")
