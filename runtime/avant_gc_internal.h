@@ -2521,6 +2521,13 @@ void gc_sticky_keep_drop(void);
 int gc_keep_young_or_live(Block *b);
 void gc_sticky_push(Block ***v, uint32_t *n, uint32_t *cap, Block *b);
 void gc_evac_map_ensure(void);
+/* AVANT_GC_STRESS_AGE (read only under AVANT_GC_STRESS=1, 3 to 255; 0
+ * when it is unset or the stress mode is off): the young collections a
+ * small object survives before the stress mode promotes it. Each survival
+ * before the last is an aged copy, still young, so the object moves at
+ * every one of them (avant_gc_sticky.c, stress_age_copy). It is not
+ * kept in gc_heap, whose layout the default build's code reads. */
+extern uint8_t gc_stress_age;
 
 /* avant_gc_mark.c */
 void gc_mark_roots(void);
