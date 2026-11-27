@@ -1041,6 +1041,8 @@ KINDS = {
         "desc": "an Array(String) (a buffer of references)",
         "ct": "Array(String)", "model": "Array(Int)", "make": ARR_MAKE, "target": 1,
         "prims": {
+            "grow_large": ("pushes in the first round that grow the buffer past the large-object size (a young large buffer the container names)",
+                           "  if r == 0 {\n    for k in 0..1500 {\n      b.c.push(elem(c, olds))\n      m.push(c)\n    }\n  } else {\n    b.c.push(elem(c, olds))\n    m.push(c)\n  }\n", {}),
             "reverse_only": ("one reverse, in the first round (eight would give the first order back; no store before it since the last complete collection, so the move or removal itself must tell the collector's store log)",
                              "  if r == 0 {\n    b.c.reverse()\n    m.reverse()\n  }\n", {}),
             "sort_only": ("a String sort alone (no store before it since the last complete collection, so the move or removal itself must tell the collector's store log)",
@@ -1101,6 +1103,8 @@ KINDS = {
         "desc": "an Array(Entry) of a struct holding a String (an element buffer)",
         "decl": ENTRY, "ct": "Array(Entry)", "model": "Array(Int)", "make": ENT_MAKE, "target": 1,
         "prims": {
+            "grow_large": ("pushes in the first round that grow the buffer past the large-object size (a young large buffer the container names)",
+                           "  if r == 0 {\n    for k in 0..1000 {\n      b.c.push(Entry { name: elem(c, olds), n: c })\n      m.push(c)\n    }\n  } else {\n    b.c.push(Entry { name: elem(c, olds), n: c })\n    m.push(c)\n  }\n", {}),
             "reverse_only": ("one reverse, in the first round (eight would give the first order back; no store before it since the last complete collection, so the move or removal itself must tell the collector's store log)",
                              "  if r == 0 {\n    b.c.reverse()\n    m.reverse()\n  }\n", {}),
             "delete_only": ("a delete_at(0) alone (no store before it since the last complete collection, so the move or removal itself must tell the collector's store log)",
