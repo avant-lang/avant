@@ -1,0 +1,146 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The heap-state matrix (tests/fixtures/heap/matrix/, written by
+// tools/heap-matrix.py, which says what each cell is): a cell is (a
+// primitive that stores, moves or removes a reference: the runtime's
+// stores and moves, and generated code's stores) x (the state its
+// container is in: young, survivor, aged in place, old, large, pinned,
+// tenured, run while the thread allocates in the mature space) x (the
+// stored element young or old); each primitive is one program, each cell
+// one run of it (`PROGRAM STATE AGE`). A run puts the container in its
+// state (and checks it got there, where the mode makes that state), runs
+// the primitive with collections between, and checks every value against
+// a model in numbers; it prints "ok".
+//
+// Here: the programs are what the generator writes; then the programs of
+// the cells chosen below are compiled (--debug), and each such cell runs
+// under AVANT_GC_VERIFY=1 and under AVANT_GC_STRESS=1, each run to exit 0,
+// print exactly "ok" and write nothing on stderr (no verifier report).
+// The whole matrix, every cell under every collector mode, is
+// `sh tools/heap-matrix.sh run OUT --modes all`.
+//
+// The cells chosen: every primitive with its container old, large,
+// pinned and run while the thread allocates in the mature space (small
+// and large), and a young element (the states where a missing barrier,
+// card mark or root loses the element); aged and tenured, which take a build
+// of several megabytes each, for one primitive of each container kind.
+// The other states and the old elements are the whole matrix's.
+//
+// Its cost: 624 cells of 124 programs, 124 compiles and 1,248 runs, 11 s
+// of wall time and 80 CPU-seconds here (24 jobs at once). Under an outer
+// collector environment (the suite's collector passes) it is skipped:
+// each run sets its collector mode itself, so such a pass would repeat
+// this one.
+
+fn chosen(name: String): Bool {
+  p = name.split("__")
+  if p.size != 3 {
+    return false
+  }
+  prim = p[0]
+  state = p[1]
+  age = p[2]
+  if age == "young" && (state == "old" || state == "large" || state == "pinned" || state == "mature" || state == "mature_large") {
+    return true
+  }
+  if state == "aged" || state == "tenured" {
+    return age == "young" && (prim == "arr_set" || prim == "ent_set" || prim == "uni_set" || prim == "hss_set_new" || prim == "hsi_inc_new" || prim == "his_set_new" || prim == "hxs_set_new" || prim == "hse_set_new" || prim == "set_add" || prim == "huk_set_new" || prim == "fresh_split" || prim == "hold_field" || prim == "buf_grow" || prim == "mutex_task_store" || prim == "chan_send")
+  }
+  false
+}
+
+// The cells of the matrix: KIND_PRIM__STATE__AGE (tools/heap-matrix.py
+// --list), each a run `KIND_PRIM STATE AGE` of the primitive's program.
+fn cells_of(c: Checks, dir: String, root: String): Array(String) {
+  lst = "${dir}/cells.txt"
+  code = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--list"], lst) ?? -1
+  c.eq_int(code, 0, "tools/heap-matrix.py --list")
+  xs: Array(String) = []
+  for l in (fs.read(lst) ?? "").split("\n") {
+    f = l.split(" ")
+    if f.size == 5 {
+      xs.push(f[0])
+    }
+  }
+  xs
+}
+
+fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
+  mdir = "${root}/tests/fixtures/heap/matrix"
+  ck = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--check"], "${dir}/check.log") ?? -1
+  if ck != 0 {
+    c.eq_str(fs.read("${dir}/check.log") ?? "(no log)", "", "the matrix's programs are what tools/heap-matrix.py writes (its log)")
+  }
+  c.eq_int(ck, 0, "the matrix's programs are what tools/heap-matrix.py writes")
+  all = cells_of(c, dir, root)
+  names: Array(String) = []
+  progs: Array(String) = []
+  for n in all {
+    if chosen(n) {
+      names.push(n)
+      p = n.split("__")[0]
+      if !progs.has(p) {
+        progs.push(p)
+      }
+    }
+  }
+  c.expect(all.size >= 1200, "the matrix has its cells (${all.size})")
+  c.expect(names.size >= 350, "the cells chosen here (${names.size})")
+  jobs: Array(HJob) = []
+  for p in progs {
+    jobs.push(compile_job_flags("", compiler, "${mdir}/${p}.av", "${dir}/${p}", "${dir}/${p}.log", ["--cc", "${mdir}/matrix.c"]))
+  }
+  run_waves(jobs)
+  for k in 0..progs.size {
+    c.eq_int(jobs[k].code, 0, "${progs[k]}.av: compiles")
+  }
+  modes = ["AVANT_GC_VERIFY=1", "AVANT_GC_STRESS=1"]
+  runs: Array(HJob) = []
+  for n in names {
+    f = n.split("__")
+    for m in modes {
+      key = "${n}.${m[..m.size - 2]}"
+      runs.push(HJob.new("/bin/sh", ["-c", "cd ${dir} && exec env -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_YOUNG_MB -u AVANT_NURSERY ${m} ./${f[0]} ${f[1]} ${f[2]} > ${key}.out 2> ${key}.err < /dev/null"], "${dir}/${key}.sh.log"))
+    }
+  }
+  run_waves(runs)
+  i = 0
+  for n in names {
+    for k in 0..modes.size {
+      m = modes[k]
+      key = "${n}.${m[..m.size - 2]}"
+      r = runs[i * modes.size + k]
+      c.eq_int(r.code, 0, "${n} under ${m}: exit 0")
+      c.eq_str(fs.read("${dir}/${key}.out") ?? "", "ok\n", "${n} under ${m}: ok")
+      c.eq_str(fs.read("${dir}/${key}.err") ?? "", "", "${n} under ${m}: no stderr (no verifier report)")
+    }
+    i += 1
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_heap_matrix.av")
+  outer = gc_env_outer("")
+  if outer.size > 0 {
+    c.skip("the heap-state matrix under verify and stress", "each run sets its collector mode itself; ${outer} is set outside")
+    return
+  }
+  if compiler = process.env("AVANT_COMPILER") {
+    test_heap_matrix(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

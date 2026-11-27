@@ -1,0 +1,183 @@
+#!/bin/sh
+# plant.sh — planted defects: does a check catch a barrier, a root or a
+# card mark that a real edit could lose?
+#
+#   sh tools/plant.sh list [KIND...]          every plant site, one a line:
+#                                             ID KIND FILE:LINE FUNCTION :: the line
+#   sh tools/plant.sh prepare                 the base, once (below)
+#   sh tools/plant.sh build ID                one plant's tree, built
+#   sh tools/plant.sh run ID OUT [DETECTORS]  the plant built and checked
+#   sh tools/plant.sh campaign OUT [KIND...]  every plant of the kinds, and the totals
+#   sh tools/plant.sh totals OUT              the totals of OUT/results.tsv again
+#
+# A plant is one edit of one line of the runtime or the compiler, made in a
+# copy (the checkout is never touched): a barrier call removed, a root
+# registered for a dummy, a card mark dropped. Every plant is a defect, so a
+# plant no detector catches (it survives) is a hole in the checks.
+#
+# The kinds, and where the sites come from (tools/plant.py finds them; C is
+# read by lines as clang-format writes it, comments and literals masked):
+#   barrier    each call of avant_barrier, avant_barrier_slot,
+#              avant_barrier_slot_young, avant_barrier_at and of the units'
+#              own barrier helpers (a function with "barrier" in its name:
+#              arr_barrier_slots, xkey_barrier) in the units outside the
+#              collector (runtime/avant_*.c but avant_gc_*.c and the
+#              compiler's avant_llvm.c); the plant makes the call (void)0.
+#   overwrite  each avant_gc_overwrite call there; moved: each
+#              avant_gc_moved call; both made (void)0.
+#   card       a hand-written table in tools/plant.py: the collector's card
+#              marks, its remembered-set insertions and the barrier's own
+#              slow-path decisions (avant_gc_remset.c, the young trace's
+#              carded scans in avant_gc_sticky.c), each with what it
+#              protects. A table entry that no longer matches its function
+#              stops the tool (the table is stale).
+#   root       each AVANT_GC_ROOT(I, &x) there, registered for a dummy
+#              instead (slot I exists, x is not rooted); each
+#              avant_gc_add_root, given the dummy's address; each
+#              avant_gc_task_root_add, whose node then holds the object
+#              without being linked into the collector's list.
+#   scope      each AVANT_GC_SCOPE(N): its declarations stay, so the
+#              function compiles, but the frame is never linked into the
+#              thread's chain, so none of its handles is seen.
+#   emitter    the barriers the compiler writes: a table of
+#              compiler/llvm/emit_gc.av's forms (the holder and slot calls,
+#              the inline test, the unknown-holder call, the birth barrier
+#              of a slow-path allocation, the inline push's barrier and
+#              test) and of compiler/mir/fresh.av's barrier before an
+#              initialize, and each barrier statement compiler/mir/'s
+#              lowering inserts (b.barrier, b.barrier_at), removed.
+# An ID is KIND.UNIT.FUNCTION.N (N: the site's place among the function's
+# sites of that kind) or KIND.NAME for a table entry: it stays the same
+# while the function keeps its sites, whatever lines move.
+#
+# prepare builds PLANT_DIR (default $SCRATCH/plant; with neither set the
+# tool stops rather than use /tmp):
+#   trace/   one run of runtime/build.sh in a copy, with the C compiler, ld,
+#            objcopy, mv and rm wrapped so that every command it runs is
+#            logged and every file it removes from build/ is kept; its
+#            objects must be the checkout's runtime/build ones, byte for byte
+#   base/    the checkout's runtime/ with its build/, lib/, tests/, examples/, tools/ and
+#            avant.toml: AVANT_ROOT of an unplanted program, the directory
+#            the collector's test files run from
+#   cache/   what the build removes after merging it (the collector's 14
+#            .unit.o, avant_stack's and avant_cov's parts, the vendored
+#            libraries' objects, the hot-section merge's script)
+#   build.json  the logged commands, with the base objects' sha256
+#   basec/   the unplanted compiler, built as an emitter plant's compiler
+#            is (bin/avant-b compiles compiler/main.av --debug, as
+#            tools/letters.sh builds C'), and its sha256
+# It then rebuilds every unit unplanted and requires the base's bytes: the
+# rebuild is exact, so a plant that changes no byte of any object is a noop.
+#
+# build ID makes PLANT_DIR/p/ID/ (runtime/ and lib/ hard links of the base;
+# tests/, examples/, tools/ and avant.toml links to the base's, since AVANT_ROOT is also
+# the test files' root for their fixtures and goldens),
+# writes the planted source file (a new file, never through a link) and
+# replays only the logged commands that read what the plant changed: the
+# unit's compile, then the merges, objcopy steps and section renames that
+# runtime/build.sh made of that object (a collector unit: the ld -r of the
+# 14 units, objcopy --keep-global-symbols=runtime/avant_rt.exports, the hot
+# functions' renames, the text merge; avant_stack.c into avant_cov.o,
+# avant_http.c with picohttpparser, avant_zlib.c with zlib, avant_re.c with
+# PCRE2), then runtime/link-check.sh. The build's flags are runtime/build.sh's
+# own, as logged, never a copy. It prints built (and the objects that
+# changed), noop (no byte of any object changed: never run) or build-failed,
+# and the wall time: about 1 to 5 s, against the 65 s of rebuilding the
+# whole runtime. An emitter plant builds its compiler instead (half a minute
+# or more), noop when it is the base compiler byte for byte. PLANT_NOOP=1
+# builds a site's tree with no edit, which must come out noop.
+#
+# run ID OUT [DETECTORS] builds the plant when PLANT_DIR/p/ID has no status
+# yet (PLANT_REBUILD=1 always) and runs the detectors (a comma list, default
+# PLANT_DETECTORS or quick-matrix,own-tests,gen) that OUT/ID has no verdict of yet,
+# in order, stopping at the first that fails (the kill) unless PLANT_ALL=1:
+# so one run may hold every detector, or a caller may give one at a time
+# and the verdicts add up. Programs are compiled by the checkout's C'
+# (bin/avant-c-llvm; an emitter plant's own compiler for that kind) with
+# AVANT_ROOT at the plant's tree, so they link the planted runtime. Each
+# detector's log goes to OUT/ID/ and its verdict to OUT/ID/verdicts.tsv
+# (detector, green or red, wall and CPU seconds, what failed). When the plant
+# is killed, or every detector of the full list has a verdict, one line goes
+# to OUT/results.tsv: ID KIND FILE:LINE killed-by=DETECTOR or survived (or
+# noop, build-failed: such a plant is never run, so it cannot count as a
+# kill), the seconds, each detector's verdict; and the plant's tree is
+# removed (PLANT_KEEP=1 keeps it). ID base runs the detectors on the
+# unplanted base, where each must be green. The detectors:
+#   quick-matrix  sh tools/heap-matrix.sh run OUT/ID/quick-matrix --modes
+#              verify,stress with --only for the cells whose holder is not
+#              young (*__old__young, *__large__young, *__pinned__young,
+#              *__tenured__young), *__survivor__old, *__mature* (rounds run
+#              while the thread allocates mature), calls_* (runtime calls on
+#              just-made young arguments), views_* and *method* (a struct
+#              method's store into its receiver): the verifier finds a
+#              lost barrier nearly free, the stress mode a lost root or scope
+#              (a root or scope plant runs the stress mode alone).
+#              Skipped for a unit no matrix program reaches (avant_http.c,
+#              avant_json.c, avant_sys.c, avant_os.c, avant_io.c).
+#   mature-matrix  only the *__mature* cells, verify then stress (skipped as
+#              quick-matrix is).
+#   matrix     the whole matrix, --modes PLANT_MATRIX_MODES (default all).
+#              Both run with AVANT_ROOT, AVANT_COMPILER, HEAP_MATRIX_JOBS=J
+#              and HEAP_MATRIX_FIRST=1 (the first red run ends it) unless
+#              PLANT_ALL=1; skipped, and said so, in a tree without the tool.
+#   matrix-cf  the whole matrix compiled with AVANT_LLVM_CALL_FORMS=1 (the
+#              barrier and the push as runtime calls instead of the
+#              emitter's inline copies, so the runtime's own fast paths run),
+#              --modes PLANT_MATRIX_CF_MODES (default stress,verify,plain).
+#   gc-MODE    the collector's test files (PLANT_GC_FILES, default every
+#              tests/cases/test_gc*.av, test_heap, test_safepoints,
+#              test_hash_keyed and test_tasks) run by `COMPILER test --jobs J`
+#              from base/ under one mode, with tools/suite-limit.sh's limit cut to
+#              PLANT_FILE_LIMIT (default 300 s; 0: no cut; a plant that makes a
+#              file spin is killed at the cut):
+#              gc-verify (AVANT_GC_VERIFY=1), gc-stress (AVANT_GC_STRESS=1),
+#              gc-plain, gc-young (AVANT_YOUNG_MB=1), gc-nursery
+#              (AVANT_NURSERY=0); a failing file kills. gc-files is the
+#              modes of PLANT_MODES (default verify,stress,plain,young,nursery)
+#              in that order. Each file's verdict and time go to
+#              OUT/ID/gc-files-each.tsv.
+#   gen        sh tools/gen-diff.sh 100 5000 OUT/ID/gen (PLANT_GEN_N,
+#              PLANT_GEN_SEED) with GEN_COMPILER, GEN_REDUCE=0 and GEN_JOBS;
+#              a disagreement kills; with PLANT_GEN_KINDS (a comma list of kinds) it
+#              runs only for those kinds' plants and is skipped for others
+#   own-tests  the suite's files of the planted site's own unit (a table in
+#              tools/plant.py: avant_http.c the HTTP files, avant_hash.c the
+#              hash files, ...; a collector unit or an emitter plant
+#              test_gc, test_safepoints, test_closures) under
+#              AVANT_GC_STRESS=1, then AVANT_GC_VERIFY=1, then plain
+#              (PLANT_OWN_MODES); the first red pass kills. With the default
+#              list it is the second check of every plant; alone it confirms a
+#              survivor (run ID OUT own-tests; on the base, ID base with
+#              PLANT_BASE_UNIT=runtime/avant_x.c). A plant only it kills is a
+#              gap in the collector's detectors, not a hole in the checks.
+# J is PLANT_JOBS, else the CPUs the runner granted (LEDGER_CPUS), else 2.
+# The test harness runs a file's own programs beside it, so a detector
+# uses about twice J's CPUs.
+#
+# campaign OUT [KIND...] runs every site of the kinds (default all) that
+# OUT/results.tsv has no line for yet (so a stopped campaign resumes),
+# PLANT_PAR plants at a time (default 2); PLANT_IDS (a space list) keeps only
+# those sites, in its order; after PLANT_DEADLINE (HH:MM) no plant starts. Each plant's build and each of its
+# detectors is its own command, PLANT_RUNNER's words (in them {id} becomes
+# the plant's ID and {step} the build or the detector) before
+# `python3 -I tools/plant.py build ID` or `... run ID OUT DETECTOR`: each
+# step runs under the runner's lock for minutes, and the driver holds none;
+# PLANT_ONE_STEP=1 makes a plant's build and all its detectors one call, and
+# PLANT_BATCH=N then N plants one call (python3 -I tools/plant.py runmany OUT
+# ID...): one wait for the runner's lock for minutes of work.
+# Then it prints the totals: plants, noop, build-failed, killed (by which
+# detector first) and survived.
+#
+# Cost (the server, shared with other work, J=2): prepare 90 s once; a
+# runtime plant's build 0.4 to 11 s (median 1.1 s), an emitter plant's
+# compiler 26 s. On the base: quick-matrix 70 s, the whole matrix in three
+# modes about 100 s, own-tests 4 to 200 s by unit (the HTTP files, one job),
+# gc-verify 161 s, gc-stress 378 s, gc-plain 126 s, gc-young 109 s,
+# gc-nursery 35 s, gen 169 s. A plant killed by quick-matrix,
+# own-tests or gen took a median 28 s, a survivor 62 s. A planted defect
+# can make a program spin: PLANT_FILE_LIMIT and the matrix's 900 s limit
+# stop it, and the stop counts as a kill. Every run's output is capped at
+# 20 MB a log. Stdin is /dev/null for every command the tool starts.
+set -eu
+here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+exec python3 -I "$here/plant.py" "$@"

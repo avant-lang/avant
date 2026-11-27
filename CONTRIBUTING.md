@@ -13,6 +13,8 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Fuzzing](#fuzzing)
 - [Generated programs: the differential](#generated-programs-the-differential)
 - [Mutation testing of the checker](#mutation-testing-of-the-checker)
+- [The heap-state matrix](#the-heap-state-matrix)
+- [Planted defects](#planted-defects)
 - [Checking the documentation](#checking-the-documentation)
 - [The HTTP parsing on buffers](#the-http-parsing-on-buffers)
 
@@ -147,6 +149,31 @@ A refusal site is one call of the checker's `fail`, `fail_alone` or `fail_hint` 
 | `python3 -I tools/checker-mutants.py report OUT` | the score and each site not killed |
 
 A mutant that survives is a refusal no test can tell from its absence: it gets a test, or it is dead code and leaves, or its reason is written where it stands. The tests it gets are `tests/refusals/`: one program each the checker must refuse, its expected message and place at its top (`// refused: TEXT`, `// at: LINE:COL`), checked by `tests/cases/test_refusals.av` through `dump --check` (about 2 ms a program).
+
+## The heap-state matrix
+
+A store of a reference can be right in most heap states and wrong in one: a reverse of a large old buffer that moved a young element from a marked card into a clear one was correct everywhere else, and no fixture reached that state until one was written for it. The matrix enumerates the states. A cell is (a primitive that stores, moves or removes a reference: the runtime's stores and moves, such as an element store, push, insert, delete_at, reverse, the sorts, concat, fill, a hash's stores, growth and compaction (also where it fills and compacts in place), an array's moves across a card's edge, a move or a removal with no store before it since the last complete collection (which must tell the collector's store log itself), a Buf's growth, split, fields, chars and the arrays keys() and values() make, a String view of a young element; the runtime's base64, zlib, Buf, String (replace, pad, split and join, lines, code points, an interpolation) and String-keyed hash calls on young arguments made just before the call, the handles' check under the stress mode; and generated code's stores: an element, a field, a struct copy, a struct method's store into its receiver in place, a union, an optional, an object or an array literal just built and given an existing young value (stores the allocation's barrier covers), a closure's capture, a task's capture under a `Mutex`, a channel's send) x (the state its container is in when it runs: young, a survivor copied into a survivor block, aged in place in a dense block, old, large and old, pinned, born while the collector retires whole young budgets, run while the thread allocates in the mature space with a small or a large container) x (the stored element young or old). `tools/heap-matrix.py` writes one program per primitive into `tests/fixtures/heap/matrix/` (its head says what each state is and how a program reaches it); each cell is one run, `PROGRAM STATE AGE`. A run puts its container in the state and checks, through `tests/fixtures/heap/matrix/matrix.c` (the object's header flags and address), that it got there where the collector mode makes that state; then it runs eight rounds of the primitive with collections between and compares every value with a model kept in numbers, and prints `ok`.
+
+| Command | What it gives |
+| --- | --- |
+| `python3 tools/heap-matrix.py --write` / `--check` | regenerates the programs / says whether they are what the generator writes (change the generator, never a program) |
+| `python3 tools/heap-matrix.py --list` / `--na` | every cell / the cells left out, with the reason |
+| `sh tools/heap-matrix.sh run OUT [--modes M,M\|all] [--only GLOB]` | every cell (or those matching a glob) compiled by `AVANT_COMPILER` (default C′, linking the runtime `AVANT_ROOT` names) and run under verify and stress, or `all` five collector modes; `OUT/summary.txt` and `OUT/results.tsv` (cell, mode, verdict, why), a log per red run. A run is green when it exits 0, prints exactly `ok` and writes nothing on stderr; the aged and tenured cells' verify runs also need the counter of `AVANT_GC_STATS=1` that shows the collector made their state. About 80 s for 2,180 cells in five modes on four CPUs (under `AVANT_GC_STRESS=1`, where every allocation collects, a program's garbage loops are a fortieth as long) |
+
+`tests/cases/test_heap_matrix.av` checks the programs are the generator's and runs 624 cells (every primitive with its container old, large, pinned and run under mature allocation, small and large, and a young element; aged and tenured for one primitive of each container kind) under `AVANT_GC_VERIFY=1` and `AVANT_GC_STRESS=1` in the suite: about 11 s and 80 CPU-seconds.
+
+## Planted defects
+
+A check is as good as the defects it would catch. `tools/plant.sh` plants one defect at a time in a scratch copy (the checkout is never touched) and runs the detectors on it: each call of a barrier, of `avant_gc_overwrite` and of `avant_gc_moved` in the runtime removed; each card mark and remembered-set insertion of the collector (a table in `tools/plant.py`, each entry with what it protects) dropped; each handle (`AVANT_GC_ROOT`) registered for a dummy and each handle scope (`AVANT_GC_SCOPE`) left out of the thread's chain; each barrier the compiler emits (`compiler/llvm/emit_gc.av`'s forms and the lowering's barrier statements in `compiler/mir/`) removed. A plant no detector catches survives: it gets a test (a cell of the heap-state matrix, mostly) or a written reason (an equivalent plant: another barrier covers the same store, or nothing collects between the store and the handle's last use).
+
+| Command | What it gives |
+| --- | --- |
+| `sh tools/plant.sh list [KIND...]` | every site, `ID KIND FILE:LINE FUNCTION :: line`; the ID (kind, unit, function, occurrence) stays while lines move |
+| `sh tools/plant.sh prepare` | the base, once, in `PLANT_DIR` (default `$SCRATCH/plant`; the tool never uses `/tmp`): one traced run of `runtime/build.sh`, whose objects must equal the checkout's, and the unplanted compiler |
+| `sh tools/plant.sh build ID` | one plant's tree, rebuilding only what the planted unit feeds by replaying `runtime/build.sh`'s own logged commands (about a second for a runtime plant; an emitter plant builds its compiler from B, about 26 s); a plant that changes no byte is `noop` |
+| `sh tools/plant.sh run ID OUT [DETECTORS]` / `campaign OUT [KIND...]` | the detectors, kill-first unless `PLANT_ALL=1`: the heap-state matrix, the collector's test files under each collector mode, the plant's own unit's test files, the differential over 100 fixed generated programs; `OUT/results.tsv` and the totals |
+
+The tool's head comment lists the settings (the detectors, the jobs, the deadline, the runner each step goes through).
 
 ## Checking the documentation
 
