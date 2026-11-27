@@ -1124,9 +1124,22 @@ GC_FILES = os.environ.get("PLANT_GC_FILES", "").split() or [
     "tests/cases/test_gc_pinned.av", "tests/cases/test_gc_sizing.av", "tests/cases/test_gc_tenured.av",
     "tests/cases/test_gc_typemaps.av", "tests/cases/test_gc_verify_incr.av", "tests/cases/test_hash_keyed.av",
     "tests/cases/test_safepoints.av", "tests/cases/test_tasks.av"]
+# age: the stress mode with every small object kept young (and moved at
+# every collection) through its first PLANT_STRESS_AGE collections
+# (default 16), so a handle a call lacks meets a moving object even when
+# its argument was made many allocations before the call.
+STRESS_AGE = os.environ.get("PLANT_STRESS_AGE", "16")
 MODES_ALL = {"verify": "AVANT_GC_VERIFY=1", "stress": "AVANT_GC_STRESS=1", "plain": "",
-             "young": "AVANT_YOUNG_MB=1", "nursery": "AVANT_NURSERY=0"}
-MODES = [(m, MODES_ALL[m]) for m in os.environ.get("PLANT_MODES", "verify,stress,plain,young,nursery").split(",")]
+             "young": "AVANT_YOUNG_MB=1", "nursery": "AVANT_NURSERY=0",
+             "age": "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=" + STRESS_AGE}
+MODES = [(m, MODES_ALL[m]) for m in os.environ.get("PLANT_MODES", "verify,stress,age,plain,young,nursery").split(",")]
+
+
+def set_mode(env, var):
+    """ENV with the variables of a mode (MODES_ALL's words) set."""
+    for kv in var.split():
+        k, v = kv.split("=", 1)
+        env[k] = v
 
 
 def plant_limit(lim):
@@ -1144,7 +1157,7 @@ def jobs():
 
 
 def det_env(root, compiler, tmp):
-    env = {k: v for k, v in os.environ.items() if k not in ("AVANT_BACKEND", "AVANT_COMPILER", "AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_YOUNG_MB", "AVANT_NURSERY")}
+    env = {k: v for k, v in os.environ.items() if k not in ("AVANT_BACKEND", "AVANT_COMPILER", "AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_GC_STRESS_AGE", "AVANT_YOUNG_MB", "AVANT_NURSERY")}
     env["AVANT_ROOT"] = root
     env["TMPDIR"] = tmp
     os.makedirs(tmp, exist_ok=True)
@@ -1217,8 +1230,9 @@ def detector_quick_matrix(root, compiler, out):
     if os.path.basename(OWN_UNIT[0]) in MATRIX_SKIP:
         return "skipped", "no matrix program reaches %s" % OWN_UNIT[0], 0, 0
     # A lost handle shows only when its object moves, which the stress
-    # mode forces at every allocation; the verifier adds nothing there.
-    modes = "stress" if OWN_KIND[0] in ("root", "scope") else "verify,stress"
+    # mode forces at every allocation (and its age variant for every
+    # object made in the last collections); the verifier adds nothing there.
+    modes = "stress,age" if OWN_KIND[0] in ("root", "scope") else "verify,stress"
     return matrix_run(root, compiler, out, "quick-matrix", modes, QUICK_ONLY)
 
 
@@ -1236,10 +1250,8 @@ def gc_mode(name):
         P = plant_dir()
         cwd = os.path.join(P, "base")
         env = det_env(root, compiler, os.path.join(out, "tmp-" + name))
-        if var:
-            k, v = var.split("=", 1)
-            env[k] = v
-        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + ([var] if var else []), cwd=WT,
+        set_mode(env, var)
+        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + var.split()[:1], cwd=WT,
                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
         lim = plant_limit(lim)
         log = os.path.join(out, "gc-%s.log" % name)
@@ -1365,7 +1377,7 @@ OWN = {
     "avant_array.c": "test_verbs test_walks",
     "emitter": "test_gc test_safepoints test_closures",
 }
-OWN_MODES = os.environ.get("PLANT_OWN_MODES", "stress,verify,plain").split(",")
+OWN_MODES = os.environ.get("PLANT_OWN_MODES", "stress,age,verify,plain").split(",")
 
 
 def own_files(unit):
@@ -1387,10 +1399,8 @@ def detector_own(root, compiler, out):
     for name in OWN_MODES:
         var = MODES_ALL[name]
         env = det_env(root, compiler, os.path.join(out, "tmp-own-" + name))
-        if var:
-            k, v = var.split("=", 1)
-            env[k] = v
-        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + ([var] if var else []), cwd=WT,
+        set_mode(env, var)
+        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + var.split()[:1], cwd=WT,
                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
         lim = plant_limit(lim)
         log = os.path.join(out, "own-%s.log" % name)

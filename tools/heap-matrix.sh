@@ -8,8 +8,10 @@
 #   sh tools/heap-matrix.sh run OUT [--modes M,M|all] [--only GLOB]...
 #
 # Modes: verify (AVANT_GC_VERIFY=1) and stress (AVANT_GC_STRESS=1) by
-# default; all adds plain, young (AVANT_YOUNG_MB=1) and nursery
-# (AVANT_NURSERY=0). A cell is green in a mode when it exits 0, prints
+# default; all adds plain, age (AVANT_GC_STRESS=1 with AVANT_GC_STRESS_AGE=16,
+# HEAP_MATRIX_STRESS_AGE to change it: every small object kept young and
+# moved at each collection through its first 16), young (AVANT_YOUNG_MB=1)
+# and nursery (AVANT_NURSERY=0). A cell is green in a mode when it exits 0, prints
 # exactly "ok" and writes nothing on stderr (no verifier report); under
 # verify the aged and tenured cells also run with AVANT_GC_STATS=1, and the
 # counter that shows the collector made their state (young_here,

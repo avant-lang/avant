@@ -18,7 +18,7 @@ cells of a primitive).
                                            cell (or those whose name matches a
                                            GLOB) in
                                            each mode (default verify,stress;
-                                           all: plain, verify, stress, young,
+                                           all: plain, verify, stress, age, young,
                                            nursery); tools/heap-matrix.sh is
                                            this command
 
@@ -1526,8 +1526,13 @@ MODES = {
     "stress": ["AVANT_GC_STRESS=1"],
     "young": ["AVANT_YOUNG_MB=1"],
     "nursery": ["AVANT_NURSERY=0"],
+    # The stress mode with every small object kept young, and so moved at
+    # every collection, through its first HEAP_MATRIX_STRESS_AGE
+    # collections (default 16): a handle a runtime call lacks meets a
+    # moving argument even when the argument was made well before the call.
+    "age": ["AVANT_GC_STRESS=1", "AVANT_GC_STRESS_AGE=" + os.environ.get("HEAP_MATRIX_STRESS_AGE", "16")],
 }
-GC_VARS = ("AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_YOUNG_MB", "AVANT_NURSERY",
+GC_VARS = ("AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_GC_STRESS_AGE", "AVANT_YOUNG_MB", "AVANT_NURSERY",
            "AVANT_GC_STATS", "AVANT_GC_PROOF", "AVANT_GC_STACK_REWRITE")
 
 # The counters of AVANT_GC_STATS=1 that show a state was made by the
@@ -1600,7 +1605,7 @@ def run_one(name, exe, env, out, modes):
             e["AVANT_GC_STATS"] = "1"
         try:
             rp = subprocess.run([exe, state, age], env=e, stdin=subprocess.DEVNULL, capture_output=True,
-                                timeout=900 if m == "stress" else 300)
+                                timeout=900 if m in ("stress", "age") else 300)
             so = rp.stdout.decode("utf-8", "replace")
             se = rp.stderr.decode("utf-8", "replace")
             code = rp.returncode
