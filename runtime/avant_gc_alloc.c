@@ -180,7 +180,7 @@ void gc_note_peak(void) {
   if (gc_heap.heap_bytes <= avant_g_stats.peak_heap) {
     return;
   }
-  avant_g_stats.peak_heap = gc_heap.heap_bytes;
+  __atomic_store_n(&avant_g_stats.peak_heap, gc_heap.heap_bytes, __ATOMIC_RELAXED);
   gc_heap.ctr.pk.nursery = gc_heap.space[SPACE_NURSERY].bytes;
   gc_heap.ctr.pk.mature = gc_heap.space[SPACE_MATURE].bytes;
   gc_heap.ctr.pk.cache = (uint64_t)gc_heap.cache_n * BLOCK_SIZE;
@@ -341,11 +341,11 @@ static void *bump_take(size_t need) {
    * the line marks. */
   if (!b->young_hi) {
     if (!gc_heap.space[b->space].fresh) {
-      clear_starts(b, off, need);
+      clear_starts_mt(b, off, need);
     }
     mark_lines(b, off, need);
   }
-  set_start(b, off);
+  set_start_mt(b, off);
   void *h = avant_gc_bump;
   avant_gc_bump += need;
   b->bump = avant_gc_bump;
@@ -639,7 +639,7 @@ static __attribute__((noinline)) void inline_walk(uint8_t *lo, uint8_t *hi) {
 static void sync_thread(GcThread *t, uint8_t *cur) {
   uint8_t *m = t->mark;
   uint64_t used = (uint64_t)(cur - m);
-  avant_g_stats.allocated_bytes += used;
+  gc_ctr_add(&avant_g_stats.allocated_bytes, used);
   avant_since_gc += used;
   avant_nursery_held += used;
   if (t->fast_block) {
@@ -710,7 +710,7 @@ void gc_tl_settle(GcThread *t) {
     y->bump = b;
     uint64_t used = (uint64_t)(b - t->tl_start);
     uint64_t unused = (uint64_t)(t->tl_end - b);
-    avant_g_stats.allocated_bytes += used;
+    gc_ctr_add(&avant_g_stats.allocated_bytes, used);
     avant_since_gc += used;
     avant_nursery_held -= unused;
   }
@@ -755,7 +755,7 @@ static AvantHeader *tl_bump(size_t total) {
   if (gc_thread.fast_ok != 2 || !h || !b || h + total > avant_gc_limit_mt) {
     return NULL;
   }
-  set_start(b, (size_t)(h - b->base));
+  set_start_mt(b, (size_t)(h - b->base));
   avant_gc_bump = h + total;
   b->bump = avant_gc_bump;
   return (AvantHeader *)h;
@@ -1021,7 +1021,7 @@ static AvantHeader *young_overflow(size_t total) {
     gc_thread.overflow = o;
   }
   h = o->bump;
-  set_start(o, (size_t)(h - o->base));
+  set_start_mt(o, (size_t)(h - o->base));
   o->bump = h + total;
   gc_heap.ctr.sticky.overflow++;
   /* The cursor's own hole was not bumped: its limit (gc_fast_settle). */
@@ -1170,7 +1170,7 @@ static void init_object(AvantHeader *h, size_t payload, uint32_t type_id, int yo
 }
 
 static void account_alloc(size_t total, int nursery) {
-  avant_g_stats.allocated_bytes += total;
+  gc_ctr_add(&avant_g_stats.allocated_bytes, total);
   if (gc_thread.nogc) {
     gc_thread.region_bytes += total;
   }
@@ -1310,7 +1310,7 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
      * path's limit (gc_fast_settle). */
     gc_fast_settle();
     obj = gc_los_alloc(payload, type_id);
-    avant_g_stats.allocated_bytes += total;
+    gc_ctr_add(&avant_g_stats.allocated_bytes, total);
     if (gc_thread.nogc) {
       gc_thread.region_bytes += total;
     }
@@ -1464,7 +1464,7 @@ __attribute__((visibility("hidden"))) void *avant_gc_verify_paged(void *old, uin
   pthread_mutex_lock(&gc_heap.world);
   if (!gc_heap.set.heap_max || gc_heap.heap_bytes + total + PAGE_SIZE <= gc_heap.set.heap_max) {
     obj = gc_los_alloc((size_t)nbytes, AVANT_TYPE_BYTES);
-    avant_g_stats.allocated_bytes += total;
+    gc_ctr_add(&avant_g_stats.allocated_bytes, total);
     if (gc_thread.nogc) {
       gc_thread.region_bytes += total;
     }

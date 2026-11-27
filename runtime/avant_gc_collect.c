@@ -1370,7 +1370,7 @@ void gc_region_limit_check(uint64_t bytes) {
   /* A hold (std.gc): the same rule over the hold's own
    * allocations (its inline ones included: the count since its entry). */
   if (gc_heap.set.heap_max && gc_thread.hold &&
-      avant_g_stats.allocated_bytes - gc_thread.hold_base + bytes > gc_heap.set.heap_max) {
+      gc_ctr_get(&avant_g_stats.allocated_bytes) - gc_thread.hold_base + bytes > gc_heap.set.heap_max) {
     region_die_at("heap limit in a gc.hold block: its own allocations passed AVANT_HEAP_MAX_MB", gc_thread.hold_site);
   }
 }
@@ -1503,7 +1503,7 @@ void avant_gc_hold_begin(void) {
   if (gc_thread.hold++ == 0) {
     avant_gc_hold_open = 1;
     gc_alloc_sync();
-    gc_thread.hold_base = avant_g_stats.allocated_bytes;
+    gc_thread.hold_base = gc_ctr_get(&avant_g_stats.allocated_bytes);
     gc_thread.hold_site = __builtin_return_address(0);
     gc_thread.hold_young = 0;
   }

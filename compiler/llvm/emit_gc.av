@@ -512,7 +512,13 @@ pub fn ll_barrier(e: LlEmit, o: MOperand) {
   fp = e.tmp()
   e.line("${fp} = getelementptr inbounds i8, ptr ${h}, i64 -2")
   fl = e.tmp()
-  e.line("${fl} = load i16, ptr ${fp}, align 2")
+  // Atomic (monotonic), as every read of a header's flags a mutator makes:
+  // in a program with threads another thread's barrier may set the
+  // holder's REM bit by an atomic or meanwhile, and a plain load beside it
+  // is a data race by LLVM's rules. Either value it reads is safe (a stale
+  // clear bit makes the call, which tests it again); on x86-64 it is the
+  // same 16-bit load.
+  e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
   // 0x8030 and 0x8000 as i16.
   mk = e.tmp()
   e.line("${mk} = and i16 ${fl}, -32720")
@@ -858,10 +864,14 @@ fn ll_alloc_start_bit(e: LlEmit, bump: String) {
   wp = e.tmp()
   e.line("${wp} = getelementptr inbounds i64, ptr ${st}, i64 ${wd}")
   old = e.tmp()
-  e.line("${old} = load i64, ptr ${wp}, align 8")
+  // Atomic (monotonic) accesses, as the runtime's to the start words: other
+  // threads' barriers and lookups read this word while this thread, its one
+  // writer, sets its new object's bit (runtime/avant_gc_internal.h,
+  // start_word). The same `or` to memory on x86-64.
+  e.line("${old} = load atomic i64, ptr ${wp} monotonic, align 8")
   nw = e.tmp()
   e.line("${nw} = or i64 ${old}, ${mask}")
-  e.line("store i64 ${nw}, ptr ${wp}, align 8")
+  e.line("store atomic i64 ${nw}, ptr ${wp} monotonic, align 8")
 }
 
 // The birth barrier of an allocation's call result R (ll_alloc), when
@@ -1083,7 +1093,8 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
     fp = e.tmp()
     e.line("${fp} = getelementptr inbounds i8, ptr ${dp}, i64 -2")
     fl = e.tmp()
-    e.line("${fl} = load i16, ptr ${fp}, align 2")
+    // Atomic, as ll_barrier's load of the flags (its comment).
+    e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
     yb = e.tmp()
     e.line("${yb} = and i16 ${fl}, -32720")
     old = e.tmp()
@@ -1200,7 +1211,8 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
     fp = e.tmp()
     e.line("${fp} = getelementptr inbounds i8, ptr ${dp}, i64 -2")
     fl = e.tmp()
-    e.line("${fl} = load i16, ptr ${fp}, align 2")
+    // Atomic, as ll_barrier's load of the flags (its comment).
+    e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
     hy = e.tmp()
     e.line("${hy} = and i16 ${fl}, -32224")
     nl = e.tmp()
@@ -1343,17 +1355,24 @@ pub fn ll_str_data(e: LlEmit, args: Array(MOperand)): String {
   r
 }
 
-// The safepoint poll at a loop head of a shared module: a volatile load
-// of the request flag (kept in every iteration), and the call, out of
-// line, only when a collection is requested; the call is a collecting
-// call of the MIR, so every reference live across it is in a slot and
-// reloaded after it.
+// The safepoint poll at a loop head of a shared module: a load of the
+// request flag, and the call, out of line, only when a collection is
+// requested; the call is a collecting call of the MIR, so every reference
+// live across it is in a slot and reloaded after it. The load is atomic
+// (monotonic), as the collector's stores of the flag are: a plain load
+// racing with them is a data race by LLVM's rules, which may read any
+// value. Monotonic is enough: the poll only decides whether to call, and
+// the call itself waits on the handshake's lock, which orders everything
+// after it; a poll that reads the flag a little late takes the call at
+// the next one. It stays volatile, so it is kept in every iteration (no
+// pass may hoist it out of a loop or merge two). On x86-64 it is the one
+// compare with memory it was.
 pub fn ll_gc_poll(e: LlEmit) {
   e.used_poll_global = true
   e.need("avant_gc_poll")
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
   r = e.tmp()
-  e.line("${r} = load volatile i32, ptr @avant_gc_requested, align 4")
+  e.line("${r} = load atomic volatile i32, ptr @avant_gc_requested monotonic, align 4")
   c = e.tmp()
   e.line("${c} = icmp ne i32 ${r}, 0")
   x = e.tmp()

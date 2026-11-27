@@ -182,7 +182,7 @@ __attribute__((noinline)) void gc_proof_log(void *obj, AvantHeader *h) {
 __attribute__((visibility("hidden"))) void avant_gc_overwrite_slow(void *obj) {
   uintptr_t off = (uintptr_t)obj - (uintptr_t)gc_heap.base - sizeof(AvantHeader);
   AvantHeader *h;
-  if (off >= gc_heap.committed || gc_thread.collecting) {
+  if (off >= gc_committed() || gc_thread.collecting) {
     return;
   }
   h = avant_header(obj);

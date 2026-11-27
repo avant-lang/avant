@@ -563,7 +563,7 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
   h->size = (uint32_t)payload;
   h->type_id = (uint16_t)type_id;
   h->flags = (uint16_t)(AVANT_FLAG_HEAP | AVANT_FLAG_LARGE);
-  start_bit_set(h, 1);
+  start_bit_set_mt(h);
   /* A carded object starts with clear cards (a freed run's may be left
    * marked). */
   if (gc_carded(h) && payload) {

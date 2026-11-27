@@ -366,6 +366,7 @@ void gc_thread_registered(int foreign) {
 void gc_thread_unregistering(void) {
   pthread_mutex_lock(&gc_heap.hs_mu);
   pthread_mutex_lock(&gc_heap.threads_mu);
+  gc_root_ctr_leave();
   {
     ThreadReg **pp = &gc_heap.threads;
     while (*pp) {

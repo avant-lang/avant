@@ -959,6 +959,30 @@ typedef struct GcRootCounters {
   uint64_t enters;
 } GcRootCounters;
 
+/* A counter written while other threads run. Every thread counts the
+ * root calls it makes in its own GcThread (root_ctr; roots, reloads and
+ * enters, the calls of avant_gc_enter, avant_gc_frame_enter,
+ * avant_gc_root, avant_gc_root_begin and avant_gc_reload, which take no
+ * lock), so each count has one writer and is exact; a thread's counts
+ * join gc_heap.ctr.root when it unregisters (gc_root_ctr_leave), and
+ * the statistics read the sum of the global part and every registered
+ * thread's (gc_root_ctr_sum), under the thread list's lock. The other
+ * counters a mutator writes outside a collection (avant_g_stats's
+ * allocated bytes and peak heap) are written under the world lock and
+ * read by a thread that holds no lock (`gc.hold`'s base,
+ * avant_gc_stats). Both kinds are read and written by relaxed atomic
+ * accesses: one writer at a time, so a load and a store make an exact
+ * increment (clang folds them into the one add to memory a plain `+=`
+ * was), and a reader beside a writer reads a value the counter had,
+ * where a plain read would be a data race by C's rules. */
+static inline uint64_t gc_ctr_get(const uint64_t *c) {
+  return __atomic_load_n(c, __ATOMIC_RELAXED);
+}
+
+static inline void gc_ctr_add(uint64_t *c, uint64_t n) {
+  __atomic_store_n(c, __atomic_load_n(c, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
+}
+
 /* rem: remembered-set observability: scans counts
  * every remembered-set scan in gc_gen_young_copy (probe and real passes
  * alike), entries/fields sum the set size and field slots visited at each
@@ -2153,6 +2177,8 @@ typedef struct GcThread {
   int hold_young;
   uint64_t hold_base;
   void *hold_site;
+  /* This thread's root calls (gc_ctr_add's comment). */
+  GcRootCounters root_ctr;
 } GcThread;
 
 extern __thread GcThread gc_thread;
@@ -2599,6 +2625,8 @@ void gc_verify_exit_run(void (*check)(void));
 
 /* avant_gc_stats.c */
 void gc_print_stats(void);
+void gc_root_ctr_leave(void);
+GcRootCounters gc_root_ctr_sum(void);
 
 /* avant_gc_roots.c */
 extern atomic_int g_avant_shared;
@@ -2656,9 +2684,32 @@ static inline size_t hash_ptr(void *p) {
  * address below the base wraps to a large offset); its chunk, block and
  * line are that offset shifted. block_of answers only for a block in
  * use, as the block hash it replaced did. */
+/* The committed size as code that may run beside another thread's
+ * allocation reads it. It only grows (commit_new_chunk, under the heap's
+ * lock, after the chunk's data and side slices are committed), stored
+ * with release order there and read here with acquire order: a thread
+ * that sees a bound sees every side table of the chunks below it
+ * committed, so a lookup that passes the compare reads committed memory.
+ * A stale (smaller) bound is harmless: an address in a chunk committed
+ * since reaches another thread only after its object was allocated,
+ * published through the runtime's synchronization (a spawn's captures, a
+ * channel, a mutex, a join), each an order that also carries the bound.
+ * On x86-64 the load is the plain load it was; a collection, which runs
+ * with every other thread stopped, may read the field plainly. */
+static inline uint64_t gc_committed(void) {
+  return __atomic_load_n(&gc_heap.committed, __ATOMIC_ACQUIRE);
+}
+
 static inline int heap_offset(const void *p, uintptr_t *off) {
   *off = (uintptr_t)p - (uintptr_t)gc_heap.base;
   return *off < gc_heap.committed;
+}
+
+/* heap_offset for code a mutator runs while other threads allocate (the
+ * lookups the barriers, pins and C's questions make). */
+static inline int heap_offset_mt(const void *p, uintptr_t *off) {
+  *off = (uintptr_t)p - (uintptr_t)gc_heap.base;
+  return *off < gc_committed();
 }
 
 static inline GcChunk *chunk_of(const void *p) {
@@ -2681,22 +2732,55 @@ static inline uint8_t *line_mark_of(const void *p) {
   return heap_offset(p, &off) ? &gc_heap.lines[off >> LINE_SHIFT] : NULL;
 }
 
+/* The start words beside running mutators. A barrier, a pin or a
+ * lookup of one thread reads a block's start word (gc_is_heap_payload,
+ * gc_object_payload) while the thread that allocates in that block sets
+ * the bits of its new objects in the same word: each read and each write
+ * a mutator can make while other threads run is a relaxed atomic access,
+ * the same instructions on x86-64 (clang folds the relaxed load, or and
+ * store into the one `or` to memory a plain `|=` was). A word has one
+ * writer at a time, so the load and the store need not be one atomic
+ * read-modify-write: a young block's bits are set by the thread whose
+ * cursor took its hole (no other thread's young allocation takes a young
+ * block, and the 64 words of a block are that block's alone), the
+ * mature cursor's block and a large-object chunk's words under the world
+ * lock, and every word by a collection while every other thread is
+ * stopped; a change of writer passes through the lock or the handshake,
+ * which orders the words' earlier values before it. A reader asks the
+ * bit of an object it holds, which was set before the object reached it
+ * (its allocation, then the synchronization that published it), and no
+ * writer clears a live object's bit outside a collection: whichever of
+ * the word's values it reads, that bit is set. A collection reads and
+ * writes the words plainly (set_start, start_bit_at, start_bit_set);
+ * the _mt forms are the mutators'. */
+static inline uint64_t start_word(const uint64_t *w) {
+  return __atomic_load_n(w, __ATOMIC_RELAXED);
+}
+
+static inline void start_word_put(uint64_t *w, uint64_t v) {
+  __atomic_store_n(w, v, __ATOMIC_RELAXED);
+}
+
+/* A collection's own (every other thread stopped). */
 static inline void set_start(Block *b, size_t off) {
   size_t bit = off / 8;
   b->start[bit / 64] |= 1ULL << (bit % 64);
 }
 
-static inline void clear_starts(Block *b, size_t off, size_t n) {
+/* An allocation's, beside other threads. */
+static inline void set_start_mt(Block *b, size_t off) {
+  size_t bit = off / 8;
+  uint64_t *w = &b->start[bit / 64];
+  start_word_put(w, start_word(w) | (1ULL << (bit % 64)));
+}
+
+static inline void clear_starts_mt(Block *b, size_t off, size_t n) {
   size_t i;
   for (i = 0; i < n; i += 8) {
     size_t bit = (off + i) / 8;
-    b->start[bit / 64] &= ~(1ULL << (bit % 64));
+    uint64_t *w = &b->start[bit / 64];
+    start_word_put(w, start_word(w) & ~(1ULL << (bit % 64)));
   }
-}
-
-static inline int has_start(Block *b, size_t off) {
-  size_t bit = off / 8;
-  return (int)((b->start[bit / 64] >> (bit % 64)) & 1ULL);
 }
 
 static inline int line_live(const Block *b, int i) {
@@ -2782,6 +2866,11 @@ static inline int start_bit_at(const void *p) {
   return (int)((gc_heap.starts[g >> 6] >> (g & 63)) & 1ULL);
 }
 
+static inline int start_bit_at_mt(const void *p) {
+  uint64_t g = granule_of(p);
+  return (int)((start_word(&gc_heap.starts[g >> 6]) >> (g & 63)) & 1ULL);
+}
+
 /* gc_object_payload with its common case in line: P is the exact start of an
  * object in a small-object block in
  * use, as nearly every traced field and root is. The tests are
@@ -2854,6 +2943,13 @@ static inline void start_bit_set(const void *p, int on) {
   } else {
     gc_heap.starts[g >> 6] &= ~(1ULL << (g & 63));
   }
+}
+
+/* start_bit_set for a large object's allocation, beside other threads. */
+static inline void start_bit_set_mt(const void *p) {
+  uint64_t g = granule_of(p);
+  uint64_t *w = &gc_heap.starts[g >> 6];
+  start_word_put(w, start_word(w) | (1ULL << (g & 63)));
 }
 
 static inline uint8_t *chunk_base(uint64_t c) {

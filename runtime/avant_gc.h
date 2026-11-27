@@ -419,8 +419,29 @@ __attribute__((visibility("hidden"))) int avant_gc_large_drop(void *payload, int
  * store into a remembered small buffer took two calls a store
  * (avant_barrier_slot, then avant_barrier to find the bit): a binary
  * heap's sift through avant_array_set_ptr spent 15% of its time there. */
+/* A header's flag bits as a mutator reads them in a shared program:
+ * a relaxed atomic load (on x86-64 the same 16-bit load as a plain
+ * read). Other threads change a mutator-visible header's bits only by
+ * atomic read-modify-writes (the barrier's REM, REMC and CARD_ALL, a
+ * pin's PINNED: gc_hdr_or and gc_hdr_and), so a plain read of the same
+ * 16 bits beside them is a data race by C's rules even though the value
+ * it may read is one of the values written. What a stale value may do:
+ * the barriers read REM or REMC clear when another thread has just set
+ * it, and make their call, which tests the bit again atomically and
+ * returns; they read one set, and skip a call whose effect another
+ * thread's barrier has already made (the object is in that thread's
+ * buffer, merged at the next collection's pause). The bits a mutator
+ * reads for a decision of its own (HEAP, YOUNG, LARGE, the type's) are
+ * set at the object's birth or by a collection, both ordered before any
+ * other thread holds the object, and no other thread changes them while
+ * the program runs. In a collection every other thread is stopped, and
+ * the collector reads the bits plainly. */
+static inline uint16_t avant_hdr_flags(const AvantHeader *h) {
+  return __atomic_load_n(&h->flags, __ATOMIC_RELAXED);
+}
+
 static inline void avant_barrier_slot_young(void *obj, void *slot) {
-  if (!(avant_header(obj)->flags & 0x30u)) {
+  if (!(avant_hdr_flags(avant_header(obj)) & 0x30u)) {
     avant_barrier_slot(obj, slot);
   }
 }
@@ -440,7 +461,7 @@ extern uint8_t avant_gc_proof_logging;
 __attribute__((visibility("hidden"))) void avant_gc_overwrite_slow(void *obj);
 static inline void avant_gc_overwrite(void *obj) {
   if (__builtin_expect(avant_gc_proof_logging, 0) && obj &&
-      (avant_header(obj)->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG)) == AVANT_FLAG_HEAP) {
+      (avant_hdr_flags(avant_header(obj)) & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG)) == AVANT_FLAG_HEAP) {
     avant_gc_overwrite_slow(obj);
   }
 }
