@@ -49,7 +49,8 @@ const gc_vars = "AVANT_YOUNG_MB AVANT_HEAP_MAX_MB AVANT_HEAP_RESERVE_GB AVANT_NU
 // What one side gave.
 class Side {
   pub name: String = ""
-  // ok, trap, status, crash, timeout (a run); front, mir-verify, emit,
+  // ok, silent (exit 0, no output), trap, status, crash, timeout (a run);
+  // front, mir-verify, emit,
   // llvm, link, compiler, compile (a compile that failed).
   pub stage: String = ""
   pub status: Int = 0
@@ -209,7 +210,14 @@ fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
   s.status = st
   s.out = read_or(o)
   s.err = sorted_lines(read_or(e))
-  if st == 0 {
+  if st == 0 && s.out.size == 0 {
+    // A program that exits 0 and prints nothing did not run its code:
+    // every generated program and every stage program ends in a line, so
+    // a binary that could not start (a sanitizer runtime that cannot
+    // reserve its shadow memory under the address-space cap, a loader
+    // failure behind a handler that exits 0) is not an "ok" run.
+    s.stage = "silent"
+  } else if st == 0 {
     s.stage = "ok"
   } else if st == 124 {
     s.stage = "timeout"
@@ -315,6 +323,12 @@ fn judge(sides: Sides, v: Verdict) {
   if diffs.size > 0 {
     v.kind = "disagree"
     v.detail = "${ref.name}:${ref.stage} vs ${diffs.join(",")}"
+    return
+  }
+  // Every side silent is no agreement: nothing ran (see run_one).
+  if ref.stage == "silent" {
+    v.kind = "disagree"
+    v.detail = "${ref.name}:silent on every side: exit 0 and no output where every program prints"
     return
   }
   if ref.stage == "front" {
@@ -578,6 +592,16 @@ fn unit_end(ls: Array(String), i: Int): Int {
   -1
 }
 
+// The stage the reducer matches: a run that exits 0 and prints nothing is
+// "silent" to the verdict, and a smaller program that prints nothing is
+// still the run that ended well ("ok").
+fn reduced_stage(s: Side): String {
+  if s.stage == "silent" {
+    return "ok"
+  }
+  s.stage
+}
+
 class Reducer {
   pub compiler: String = ""
   pub dir: String = ""
@@ -609,7 +633,7 @@ class Reducer {
       sa = sb
       sb = t
     }
-    sa.stage == a_stage && sb.stage == b_stage && sa.key != sb.key && sa.stage != "front"
+    reduced_stage(sa) == a_stage && reduced_stage(sb) == b_stage && sa.key != sb.key && sa.stage != "front"
   }
 }
 
@@ -647,10 +671,10 @@ fn cmd_reduce(av: Array(String)): Int {
   r.compiler = compiler
   r.dir = out
   r.a = ref.name
-  r.a_stage = ref.stage
+  r.a_stage = reduced_stage(ref)
   if found {
     r.b = other.name
-    r.b_stage = other.stage
+    r.b_stage = reduced_stage(other)
   }
   ls = text.split("\n")
   while ls.size > 0 && ls[ls.size - 1].size == 0 {

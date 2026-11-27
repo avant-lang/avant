@@ -60,6 +60,31 @@ fn test_gen_diff(c: Checks) {
       c.eq_int(named, 15, "${st[0]}.av: every side")
       c.eq_str(verdict, st[2], "${st[0]}.av: the verdict")
     }
+    // A binary that exits 0 and prints nothing did not run its program (an
+    // instrumented runtime that cannot start under the address-space cap
+    // does exactly that): every side reads "silent" and the verdict is a
+    // disagreement, never "agree". The same stub printing a line agrees.
+    for stub in [["silent", "exit 0", "silent", "disagree"], ["prints", "echo hello", "ok", "agree"]] {
+      stub_compiler = "${dir}/stub-${stub[0]}"
+      body = "#!/bin/sh\n[ \"$1\" = compile ] || exit 2\nprintf '#!/bin/sh\\n${stub[1]}\\n' > \"$3\"\nchmod +x \"$3\"\n"
+      c.wrote(fs.write(stub_compiler, body), "the ${stub[0]} stub compiler is written")
+      chmod_x(stub_compiler)
+      stub_log = "${dir}/stub-${stub[0]}.log"
+      sc = run_out("/usr/bin/env", ["AVANT_COMPILER=${stub_compiler}", bin, "sides", "${root}/tests/gen/stages/status.av", "${dir}/stub-${stub[0]}-sides"], stub_log) ?? -1
+      c.eq_int(sc, 0, "the sides of a program under the ${stub[0]} stub")
+      stages = ""
+      verdict = ""
+      for l in (fs.read(stub_log) ?? "").split("\n") {
+        f = l.split(" ")
+        if f.size == 3 && f[1] == stub[2] {
+          stages = "${stages}x"
+        } else if f.size == 2 && f[0] == "verdict" {
+          verdict = f[1]
+        }
+      }
+      c.eq_str(stages, "xxxxxxxxxxxxxxx", "the ${stub[0]} stub: every side reads ${stub[2]}")
+      c.eq_str(verdict, stub[3], "the ${stub[0]} stub: the verdict")
+    }
     out = "${dir}/out"
     run_log = "${dir}/diff.log"
     st = run_out("/usr/bin/env", ["AVANT_COMPILER=${abs_compiler}", bin, "diff", "${gen_count}", "${gen_seed}", out, "4"], run_log) ?? -1
