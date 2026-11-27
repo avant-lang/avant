@@ -27,10 +27,6 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
   c = expr.callee
   seq = object.is_string() || object.is_bytes() || object.is_buf() || object.is_array()
   if c == "is_empty" && (seq || object.is_hash() || object.is_set()) {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "is_empty does not take a block")
-      return checker_self.t_bool()
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "is_empty takes no arguments")
       return checker_self.t_bool()
@@ -40,10 +36,6 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
   }
   if (c == "try_shl" || c == "try_shr") && object.is_integer() {
     res = ty_nilable(object)
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${c} does not take a block")
-      return res
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "${c} takes one Int, the shift amount")
       return res
@@ -68,10 +60,6 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
     res = object
     if c == "try_slice" {
       res = ty_nilable(object)
-    }
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${c} does not take a block")
-      return res
     }
     if expr.args.size != 1 && expr.args.size != 2 {
       checker_self.fail(expr.loc, "${c} takes start and stop, or start alone (to the end)")
@@ -113,10 +101,6 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
     res = ty_nilable(checker_self.t_int())
   } else if c == "count" {
     res = checker_self.t_int()
-  }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${c} does not take a block")
-    return res
   }
   most = 1
   if c == "index_of" {
@@ -192,10 +176,6 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
     return checker_self.t_void()
   }
   if c == "join" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "join does not take a block")
-      return checker_self.t_string()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "join takes one String, the separator")
       return checker_self.t_string()
@@ -222,10 +202,6 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
   res = ty_array(e)
   if c == "first" || c == "last" {
     res = ty_nilable(e)
-  }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${c} does not take a block")
-    return res
   }
   if expr.args.size != 0 {
     checker_self.fail(expr.loc, "${c} takes no arguments")
@@ -352,10 +328,6 @@ pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty):
     res = ty_nilable(e)
   } else if c == "shuffled" {
     res = ty_array(e)
-  }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${c} does not take a block")
-    return res
   }
   want = 1
   if c == "insert" {

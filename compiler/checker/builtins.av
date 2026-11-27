@@ -32,10 +32,6 @@ pub fn (checker_self: Checker) expect_no_args(expr: Expr, ret: Ty, message: Stri
 }
 
 pub fn (checker_self: Checker) check_float_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "Float64.${expr.callee} does not take a block")
-    return checker_self.t_float()
-  }
   if float_math_unary(expr.callee).size > 0 {
     return checker_self.expect_no_args(expr, checker_self.t_float(), "Float64.${expr.callee} takes no arguments")
   }
@@ -65,10 +61,6 @@ pub fn (checker_self: Checker) check_float_method(expr: Expr): Ty {
 }
 
 pub fn (checker_self: Checker) check_int_method(expr: Expr, object: Ty): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${object.show()}.${expr.callee} does not take a block")
-    return object
-  }
   if expr.callee == "to_f" {
     return checker_self.expect_no_args(expr, checker_self.t_float(), "${object.show()}.to_f takes no arguments")
   }
@@ -98,10 +90,6 @@ pub fn (checker_self: Checker) check_int_method(expr: Expr, object: Ty): Ty {
 }
 
 pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "Bytes.${expr.callee} does not take a block")
-    return checker_self.t_bytes()
-  }
   if expr.callee == "get" {
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "get takes one Int")
@@ -152,10 +140,6 @@ pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
 }
 
 pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "String.${expr.callee} does not take a block")
-    return checker_self.t_string()
-  }
   if expr.callee == "split" {
     if expr.args.size != 1 && expr.args.size != 2 {
       checker_self.fail(expr.loc, "split takes a String separator and an optional limit, split(sep, limit)")
@@ -295,10 +279,6 @@ pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
 }
 
 pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "Buf.${expr.callee} does not take a block")
-    return checker_self.t_void()
-  }
   if expr.callee == "push_bytes" {
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "push_bytes takes one Bytes")
@@ -408,10 +388,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ordered
   }
   if expr.callee == "push" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "push does not take a block")
-      return checker_self.t_void()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "push takes one argument")
       return checker_self.t_void()
@@ -425,13 +401,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_void()
   }
   if expr.callee == "pop" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "pop does not take a block")
-      if e = array.inner {
-        return e
-      }
-      return checker_self.t_int()
-    }
     if expr.args.size == 0 {
       // The last element, removed, or nil when the array is empty.
       if e = array.inner {
@@ -559,19 +528,11 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_array(checker_self.t_int())
   }
   if expr.callee == "reverse" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "reverse does not take a block")
-      return checker_self.t_void()
-    }
     return checker_self.expect_no_args(expr, checker_self.t_void(), "reverse takes no arguments")
   }
   // `has` is the membership test of every collection.
   if expr.callee == "has" {
     member = expr.callee
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${member} does not take a block")
-      return checker_self.t_bool()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "${member} takes one argument")
       return checker_self.t_bool()
@@ -651,10 +612,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "last_index_of" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "last_index_of does not take a block")
-      return ty_nilable(checker_self.t_int())
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "last_index_of takes one value")
       return ty_nilable(checker_self.t_int())
@@ -670,13 +627,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "min" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "min does not take a block")
-      if e = array.inner {
-        return ty_nilable(e)
-      }
-      return ty_nilable(checker_self.t_int())
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "min takes no arguments")
     }
@@ -687,13 +637,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "max" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "max does not take a block")
-      if e = array.inner {
-        return ty_nilable(e)
-      }
-      return ty_nilable(checker_self.t_int())
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "max takes no arguments")
     }
@@ -704,13 +647,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "sum" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "sum does not take a block")
-      if e = array.inner {
-        return e
-      }
-      return checker_self.t_int()
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "sum takes no arguments")
     }
@@ -724,17 +660,9 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_int()
   }
   if expr.callee == "clear" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "clear does not take a block")
-      return checker_self.t_void()
-    }
     return checker_self.expect_no_args(expr, checker_self.t_void(), "clear takes no arguments")
   }
   if expr.callee == "fill" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "fill does not take a block")
-      return checker_self.t_void()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "fill takes one argument")
       return checker_self.t_void()
@@ -760,10 +688,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_void()
   }
   if expr.callee == "reserve" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "reserve does not take a block")
-      return checker_self.t_void()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "reserve takes one Int")
       return checker_self.t_void()
@@ -775,13 +699,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_void()
   }
   if expr.callee == "get" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "get does not take a block")
-      if e = array.inner {
-        return ty_nilable(e)
-      }
-      return checker_self.t_int()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "get takes one Int")
       if e = array.inner {

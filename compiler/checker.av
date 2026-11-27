@@ -5460,7 +5460,46 @@ pub class Checker {
     check_expr_as(arg, param)
   }
 
+  // A call has a block only where the parser gives one (`spawn { }`,
+  // `Array(T).new(n, (i) { ... })`, `gc.hold { }`) or a builtin that
+  // takes a function absorbed its lambda argument (lambda.av
+  // absorb_lambda_arg, the sort's comparator, a for loop's walk). Every
+  // other call's check may assume it has none: this is the one refusal
+  // of a block where it does not belong. `gc.hold { ... }` written as a
+  // value with gc a local, a field or a part of one reaches it today.
+  pub fn block_call_ok(expr: Expr): Bool {
+    c = expr.callee
+    if r = expr.receiver {
+      if c == "hold" {
+        // std.gc's, or no gc at all (refused as such further on).
+        if r.kind != ex_name || r.ident != "gc" {
+          return false
+        }
+        if found = lookup("gc") {
+          return false
+        }
+        if f = implicit_field("gc") {
+          return false
+        }
+        return true
+      }
+      return c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "with" || c == "try_with" || c == "sort_by"
+    }
+    c == "spawn" || c == "Array.new"
+  }
+
+  pub fn stray_block_text(expr: Expr): String {
+    if expr.callee == "hold" {
+      return "hold does not take a block: gc.hold { ... } is std.gc's, and gc here is a value (a local, a field or a part of one)"
+    }
+    "${expr.callee} does not take a block"
+  }
+
   pub fn check_call_parts(expr: Expr, has_want: Bool, want: Ty): Ty {
+    if b = expr.block, !block_call_ok(expr) {
+      fail(expr.loc, stray_block_text(expr))
+      return t_int()
+    }
     if expr.indirect {
       if inner = expr.inner {
         callee = check_expr(inner)
@@ -5609,10 +5648,6 @@ pub class Checker {
       return t_string()
     }
     if expr.callee == "#buf_new" {
-      if b = expr.block {
-        fail(expr.loc, "Buf.new does not take a block")
-        return t_buf()
-      }
       if expr.args.size == 0 {
         return t_buf()
       }
@@ -6510,10 +6545,6 @@ pub class Checker {
       return check_clone_call(expr, object, cexp)
     }
     if expr.callee == "or" {
-      if b = expr.block {
-        fail(expr.loc, "or does not take a block")
-        return object
-      }
       if expr.args.size == 1 {
         if can_coalesce(object) {
           return coalesce_result(object, expr.args[0], expr.loc, "or")
@@ -6639,10 +6670,6 @@ pub class Checker {
         check_expr(a)
       }
       fail(expr.loc, "expect opens an optional (T?), and ${object.show()} can fail with an error: read it with ?, if-assign, ?? or switch")
-      return payload
-    }
-    if b = expr.block {
-      fail(expr.loc, "expect takes no block: x.expect(\"why\")")
       return payload
     }
     if expr.args.size != 1 {
