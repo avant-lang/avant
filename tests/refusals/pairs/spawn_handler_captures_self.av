@@ -1,0 +1,26 @@
+// refused: an HTTP handler cannot capture self: its type, App, cannot cross to another thread
+// at: 15:29
+// shadow: compiler/checker/spawn.av: ${handler_word(node)} cannot capture ${expr.ident}
+// backup: compiler/checker/spawn.av: ${handler_word(node)} cannot capture self: its type
+// backup refuses: an HTTP handler cannot capture self: its type, App, cannot cross to another thread
+// A handler lambda in a method reads the field hits bare, so it
+// captures self, an App. The walk over its body refuses the read;
+// the check of the lambda's captures refuses self again.
+import std.http
+
+class App {
+  pub hits: Int = 0
+  fn routes(server: http.Server) {
+    server.get("/", (req) {
+      http.Response.text("${hits}")
+    })
+  }
+}
+
+fn main {
+  app = App.new()
+  if server = http.listen(0) {
+    app.routes(server)
+    server.close()
+  }
+}
