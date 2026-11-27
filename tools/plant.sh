@@ -123,13 +123,13 @@
 #              verify,stress with --only for the cells whose holder is not
 #              young (*__old__young, *__large__young, *__pinned__young,
 #              *__tenured__young), *__survivor__old, *__mature* (rounds run
-#              while the thread allocates mature), calls_* (runtime calls on
+#              while the thread allocates mature), calls_* and xcalls_* (runtime calls on
 #              just-made young arguments), views_* and *method* (a struct
 #              method's store into its receiver): the verifier finds a
 #              lost barrier nearly free, the stress mode a lost root or scope
 #              (a root or scope plant runs the stress mode alone).
 #              Skipped for a unit no matrix program reaches (avant_http.c,
-#              avant_json.c, avant_sys.c, avant_os.c, avant_io.c).
+#              avant_json.c, avant_os.c).
 #   mature-matrix  only the *__mature* cells, verify then stress (skipped as
 #              quick-matrix is).
 #   matrix     the whole matrix, --modes PLANT_MATRIX_MODES (default all).

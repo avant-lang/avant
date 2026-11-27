@@ -1165,8 +1165,8 @@ def det_env(root, compiler, tmp):
 
 
 # Units no matrix program reaches: a plant there skips the quick matrix.
-MATRIX_SKIP = {"avant_http.c", "avant_json.c", "avant_sys.c", "avant_os.c", "avant_io.c"}
-QUICK_ONLY = ["*__old__young", "*__large__young", "*__pinned__young", "*__tenured__young", "*__survivor__old", "*__mature*", "calls_*", "views_*", "*method*"]
+MATRIX_SKIP = {"avant_http.c", "avant_json.c", "avant_os.c"}
+QUICK_ONLY = ["*__old__young", "*__large__young", "*__pinned__young", "*__tenured__young", "*__survivor__old", "*__mature*", "calls_*", "xcalls_*", "views_*", "*method*"]
 
 
 def matrix_run(root, compiler, out, tag, modes, only):
@@ -1240,6 +1240,13 @@ def clean_tmp(t):
     shutil.rmtree(t, ignore_errors=True)
 
 
+# The collector's files the age pass leaves out: test_gc_checks.av runs
+# its own fixture under several ages and counts the moves each makes, which
+# an outer age changes (its inner runs read it), so it is red on the base
+# under the age pass; it runs in every other pass.
+AGE_SKIP = {"tests/cases/test_gc_checks.av"}
+
+
 def gc_mode(name):
     """The detector of one mode's pass over the collector's test files
     (gc-verify, gc-stress, gc-plain, gc-young, gc-nursery): a red pass
@@ -1255,7 +1262,8 @@ def gc_mode(name):
                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
         lim = plant_limit(lim)
         log = os.path.join(out, "gc-%s.log" % name)
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + GC_FILES,
+        files = [f for f in GC_FILES if not (name == "age" and f in AGE_SKIP)]
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
                            log, cwd=cwd, env=env, timeout=int(lim) + 120)
         clean_tmp(os.path.join(out, "tmp-" + name))
         fails = []

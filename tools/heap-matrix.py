@@ -1088,6 +1088,81 @@ fn keep(b: Box, m: Array(Int), c: Int, got: String) {
 }
 """
 
+XCALLS_DECL = """// The runtime's exported calls a program reaches only through a lib
+// declaration of its own (no library or lowering calls them), and
+// libc's strchr, whose result points inside the String it was given.
+lib rtb {
+  fun avant_buf_set_ident(b: Buf, n: Int)
+  fun avant_buf_set_size(b: Buf, n: Int)
+  fun avant_buf_fill_appends(b: Buf, d: Array(Int), s: Array(Int), l: Array(Int), e: Array(Int), n: Int)
+  fun avant_buf_copy_ranges(dst: Buf, src: Buf, d: Array(Int), s: Array(Int), l: Array(Int), n: Int)
+  fun avant_fs_copy(src: String, dst: String): Int
+}
+
+lib cstr {
+  fun strchr(s: String, c: Int32): String
+  fun getpid: Int32
+}
+
+fn ints2(a: Int, b: Int): Array(Int) {
+  xs: Array(Int) = [a, b]
+  xs
+}
+
+// One fill_appends of two entries on a Buf with no storage: entry 0
+// writes byte 33 at 0 (its growth collects), entry 1 byte 34 at 1, its
+// numbers read from the arrays after the growth. W names the argument
+// made again just before the call (0 the Buf, 1 to 4 the arrays).
+fn fill_one(w: Int): String {
+  g = Buf.new()
+  d = ints2(0, 1)
+  s = ints2(0, 0)
+  l = ints2(0, 0)
+  x = ints2(33, 34)
+  if w == 0 {
+    g = Buf.new()
+  } else if w == 1 {
+    d = ints2(0, 1)
+  } else if w == 2 {
+    s = ints2(0, 0)
+  } else if w == 3 {
+    l = ints2(0, 0)
+  } else {
+    x = ints2(33, 34)
+  }
+  rtb.avant_buf_fill_appends(g, d, s, l, x, 2)
+  rtb.avant_buf_set_size(g, 2)
+  g.to_s()
+}
+
+// One copy_ranges of two one-byte ranges from "ab" into a Buf with no
+// storage: range 0's growth collects, range 1 is read from the arrays
+// and the source after it. W names the argument made again just before
+// the call (0 the destination, 1 the source, 2 to 4 the arrays).
+fn copy_one(w: Int): String {
+  g = Buf.new()
+  f = "ab".bytes.to_buf()
+  d = ints2(0, 1)
+  s = ints2(0, 1)
+  l = ints2(1, 1)
+  if w == 0 {
+    g = Buf.new()
+  } else if w == 1 {
+    f = "ab".bytes.to_buf()
+  } else if w == 2 {
+    d = ints2(0, 1)
+  } else if w == 3 {
+    s = ints2(0, 1)
+  } else {
+    l = ints2(1, 1)
+  }
+  rtb.avant_buf_copy_ranges(g, f, d, s, l, 2)
+  rtb.avant_buf_set_size(g, 2)
+  g.to_s()
+}
+
+"""
+
 J = "  j = (r * 5 + 1) % b.c.size\n"
 
 KINDS = {
@@ -1377,6 +1452,36 @@ KINDS = {
                        '  k = lv(c)\n  h = Hash(String, String).new()\n  h[k] = lv(c)\n  n = Hash(String, Int).new()\n  _ = n.inc(k)\n  _ = n.inc(lv(c))\n  if (n[k] ?? 0) == 2 {\n    keep(b, m, c, h[lv(c)] ?? "")\n  }\n', {}),
             'slice_push': ('push_slice of a young String into a Buf',
                        '  t = "pre-${lv(c)}-post"\n  g = Buf.new()\n  g.push_slice(t, 4, t.size - 5)\n  keep(b, m, c, g.to_s())\n', {}),
+            'buf_filled': ('Buf.new(n, byte), its storage allocated after the Buf (a handle across it), then a young String pushed',
+                       '  g = Buf.new(6, 61)\n  g.push_str(lv(c))\n  keep(b, m, c, g.to_s().delete_prefix("======"))\n', {}),
+            'zlib_checked': ('compress and uncompress of a young String, a failed round trip kept as a wrong value',
+                       '  z = lv(c).bytes.compress()\n  if back = z.uncompress(), text = String.from_utf8(back) {\n    keep(b, m, c, text)\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'push_buf_young': ('push_bytes of a Buf made just before the call into an older Buf that grows',
+                       '  g = Buf.new()\n  g.push_str("<")\n  x = lv(c).bytes.to_buf()\n  g.push_bytes(x)\n  keep(b, m, c, g.to_s().delete_prefix("<"))\n', {}),
+            'cat_int_nul': ('an interpolation of a text holding a NUL byte and an Int (the text is a fresh String, built just before the call)',
+                       '  t = "q\\0${c}"\n  w = c.to_s()\n  if t.size == w.size + 2 && t[0] == 113 && t[1] == 0 && t[2..t.size] == w {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, t)\n  }\n', {}),
+            'replace_to': ('replace with a young replacement made just before the call',
+                       '  x = "${lv(c)}@@"\n  f = "@".repeat(2)\n  t = "-".repeat(2)\n  keep(b, m, c, x.replace(f, t).delete_suffix("--"))\n', {}),
+            'join_sep': ('join with a young separator made just before the call',
+                       '  parts = lv(c).split("-")\n  sep = "-".repeat(2)\n  keep(b, m, c, parts.join(sep).replace("--", "-"))\n', {}),
+        },
+    },
+    "xcalls": {
+        "desc": "an Array(String) of the results of runtime calls on arguments made just before the call: Buf calls and a file copy reached through a lib declaration, process capture, a C String pointing inside a heap String",
+        "import": "import std.sync\nimport std.fs", "decl": XCALLS_DECL, "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            'set_ident': ('avant_buf_set_ident on a Buf made just before the call, whose growth collects',
+                       '  g = Buf.new()\n  rtb.avant_buf_set_ident(g, 40)\n  e = Buf.new()\n  for k in 0..40 {\n    e.push_byte(k)\n  }\n  if g.to_s() == e.to_s() {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'fill_appends': ('avant_buf_fill_appends five times, each argument in turn made just before the call',
+                       '  ok = true\n  for w in 0..5 {\n    if fill_one(w) != "!\\"" {\n      ok = false\n    }\n  }\n  if ok {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'copy_ranges': ('avant_buf_copy_ranges five times, each argument in turn made just before the call',
+                       '  ok = true\n  for w in 0..5 {\n    if copy_one(w) != "ab" {\n      ok = false\n    }\n  }\n  if ok {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'c_str_inside': ("libc's strchr of a young String: the C result points inside the heap String, so the call's result is a copy made while the String is a handle",
+                       '  t = "#@${lv(c)}"\n  keep(b, m, c, cstr.strchr(t, 64).delete_prefix("@"))\n', {}),
+            'fs_copy': ('avant_fs_copy of the program to a destination path made just before the call, while a task allocates (its collections move the young path during the copy, which runs in a native region; the path names the process, so runs of the program at once never share it)',
+                       '  src = process.args()[0]\n  ch = sync.Channel(Int).new(4)\n  h = spawn {\n    _ = ch.send(1)\n    t = 0\n    for k in 0..400 {\n      t += lv(k).size\n    }\n    t\n  }\n  _ = ch.recv()\n  dst = "${src}.copy-${cstr.getpid()}-${c}"\n  st = rtb.avant_fs_copy(src, dst)\n  _ = h.join()\n  ok = st == 0 && fs.exists(dst)\n  _ = fs.delete(dst)\n  if ok {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'output_into': ('process.output_into a Buf made just before the call (the capture appends into it, growing it)',
+                       '  ar = ["-c", "printf %s ${lv(c)}"]\n  err = Buf.new()\n  out = Buf.new()\n  st = process.output_into("sh", ar, out, err) ?? -1\n  if st == 0 {\n    keep(b, m, c, out.to_s())\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
         },
     },
     "set": {
