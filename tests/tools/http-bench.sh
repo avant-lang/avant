@@ -15,6 +15,9 @@
 #     server there stops the run (status 2), named;
 #   http-build-named: `run.sh build avant` builds only that row: the stub
 #     Crystal is not run;
+#   http-build-ws-load: the same `build avant` builds the WebSocket load
+#     generator (a stub `go`) beside the server, so a HTTP_BENCH_NO_BUILD=1
+#     run of that directory finds it, and a second `build avant` builds nothing;
 #   http-crystal-flags: the Crystal servers are rebuilt when their flags
 #     differ (a flags file of another content), and not when only the
 #     script is newer;
@@ -86,6 +89,15 @@ while [ \$# -gt 0 ]; do [ "\$1" = -o ] && out=\$2; shift; done
 printf '#!/bin/sh\n' > "\$out"; chmod +x "\$out"
 EOF
 chmod +x "$w/bin/crystal"
+# The stub go: counts its builds, writes the binary named by -o.
+cat > "$w/bin/go" <<EOF
+#!/bin/sh
+echo "\$*" >> "$w/go.calls"
+while [ \$# -gt 0 ]; do [ "\$1" = -o ] && out=\$2; shift; done
+printf '#!/bin/sh\n' > "\$out"; chmod +x "\$out"
+EOF
+chmod +x "$w/bin/go"
+: > "$w/avant/bench/http/ws_load.go"
 # The stub compiler of the Avant row: `compile SRC OUT ...` writes OUT.
 printf '#!/bin/sh\n[ "$1" = compile ] || exit 2\nprintf "#!/bin/sh\\n" > "$3"; chmod +x "$3"\n' > "$w/bin/avantc"
 chmod +x "$w/bin/avantc"
@@ -114,6 +126,20 @@ mkdir -p "$w/b2"
 hb buildavant HTTP_BENCH_BUILD="$w/b2" AVANT_BENCH_COMPILER="$w/bin/avantc" -- build avant
 [ "$n1" = 2 ] && [ ! -e "$w/b2/crystal_server" ] && grep -q '^building avant into ' "$w/buildavant.log"
 say http-build-named $? "crystal builds for 'build crystal': $n1; $(tr '\n' ';' < "$w/buildavant.log" | cut -c1-200)"
+
+# `build ROW` of a row with a WebSocket server builds ws_load as well.
+: > "$w/go.calls"; rm -rf "$w/b3"; mkdir -p "$w/b3"
+hb buildws HTTP_BENCH_BUILD="$w/b3" AVANT_BENCH_COMPILER="$w/bin/avantc" -- build avant
+g1=$(wc -l < "$w/go.calls")
+ok=0; [ -x "$w/b3/ws_load" ] && [ "$g1" = 1 ] || ok=1
+hb buildws2 HTTP_BENCH_BUILD="$w/b3" AVANT_BENCH_COMPILER="$w/bin/avantc" -- build avant
+g2=$(wc -l < "$w/go.calls")
+[ "$g2" = 1 ] || ok=1
+hb buildws3 HTTP_BENCH_NO_BUILD=1 HTTP_BENCH_BUILD="$w/b3" METHOD=A HTTP_BENCH_RUNS=1 HTTP_BENCH_OUT="$w/bw.out" -- avant
+r3=$rc
+[ $r3 = 0 ] || ok=1
+[ $ok = 0 ]
+say http-build-ws-load $? "first build: $g1 go builds, ws_load $([ -x "$w/b3/ws_load" ] && echo present || echo missing); rebuild: $g2; no-build run rc=$r3"
 
 # Crystal's flags: by content.
 : > "$w/crystal.calls"
