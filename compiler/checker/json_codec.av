@@ -415,8 +415,11 @@ pub fn (checker_self: Checker) json_register(name: String, text: String, gen: Js
   tokens = lex.tokenize()
   ps = Parser.new(src, tokens)
   p = ps.parse()
+  // No program's source reaches this parse: a failure is a compiler
+  // bug, and refusing here keeps the callers from writing a call to a
+  // function that was never registered.
   if p.functions.size != 1 || ps.has_err() {
-    checker_self.fail(loc, "internal error: the code written for std.json does not parse:\n${text}")
+    checker_self.fail(loc, "internal: the code written for std.json does not parse:\n${text}")
     return nil
   }
   fnn = p.functions[0]

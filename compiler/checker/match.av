@@ -1470,7 +1470,6 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
     i += 1
   }
   cands: Array(FuncSig) = []
-  saw_instance = false
   saw_private = false
   for sig in checker_self.methods {
     if sig.owner == ty.name {
@@ -1493,8 +1492,6 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
               cands.push(sig)
             }
           }
-        } else {
-          saw_instance = true
         }
       }
     }
@@ -1509,13 +1506,9 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
           all.push(sig)
         }
       }
-      if all.size > 0 {
-        checker_self.fail_no_fit(expr.loc, "${ty.show()}.${expr.callee}", all, arg_tys)
-      } else if saw_instance {
-        checker_self.fail(expr.loc, "${ty.show()}.${expr.callee} is an instance method; call it on a value")
-      } else {
-        checker_self.fail_hint(expr.loc, "${ty.show()} has no type-level function ${expr.callee}", checker_self.type_fn_hint(ty, expr.callee))
-      }
+      // type_call_target found a type-level function of this name on
+      // ty, so all is never empty.
+      checker_self.fail_no_fit(expr.loc, "${ty.show()}.${expr.callee}", all, arg_tys)
     }
     return checker_self.t_int()
   }

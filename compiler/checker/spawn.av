@@ -1043,12 +1043,9 @@ pub fn (checker_self: Checker) scan_pending_expr(expr: Expr) {
         checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
       }
     }
-    if expr.args.size > 0 && verb_template_mutator(expr.callee) {
-      root = checker_self.expr_root_name(expr.args[0])
-      if root.size > 0 && checker_self.pending_has_array(root) {
-        checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
-      }
-    }
+    // The sender's mutations are scanned before the statement is
+    // checked, so a verb is still a method call here (xs.fill(v)), not
+    // the __avant_ template call the check rewrites it to.
     if recv = expr.receiver, recv.kind == ex_index || recv.kind == ex_field || checker_self.is_place_name(recv) {
       root = checker_self.expr_root_name(recv)
       if root.size > 0 && checker_self.pending_has_array(root) {

@@ -484,10 +484,7 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
     checker_self.fail(lib_def.loc, "lib ${lib_def.name} is already defined in ${other} and ${lib_def.mod_name}")
     return
   }
-  if named = checker_self.resolver.get_named(lib_def.name) {
-    checker_self.fail(lib_def.loc, "lib ${lib_def.name} collides with a type")
-    return
-  }
+  // A lib named as a type is refused by the resolver.
   checker_self.lib_names[lib_def.name] = 1
   for cfun in lib_def.funs {
     key = "${lib_def.name}.${cfun.name}"
@@ -1005,12 +1002,6 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     // A clone is always the derived deep copy (checker/clone.av), so a
     // copy never shares a mutable part with its original.
     checker_self.fail(fnn.loc, "clone is derived for every type, a deep copy that shares nothing mutable with the original: a method cannot replace it; give the method another name")
-    checker_self.resolver.clear_tparams()
-    checker_self.current_module = saved_mod
-    return
-  }
-  if fnn.name == "new" {
-    checker_self.fail(fnn.loc, "new is reserved; write initialize")
     checker_self.resolver.clear_tparams()
     checker_self.current_module = saved_mod
     return

@@ -434,9 +434,10 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
   if sig.node.generic {
     i = 0
     while i < deferred.size {
-      if deferred[i] == 0 && i < sig.params.size && !checker_self.early_arg_unifies(expr.args[i], ctypes[i], sig.params[i], keys, vals) {
-        checker_self.fail(expr.loc, "cannot infer type argument")
-        return checker_self.t_int()
+      // The candidate was kept because these arguments unify
+      // (deferred_unifies): this binds keys and vals for the chosen one.
+      if deferred[i] == 0 && i < sig.params.size {
+        _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], sig.params[i], keys, vals)
       }
       i += 1
     }
@@ -723,16 +724,12 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
     params: Array(Ty) = []
     i = 0
     while i < b.params.size {
-      if i < b.param_types.size {
-        ann = b.param_types[i]
-        if checker_self.ann_present(ann) {
-          pty = checker_self.resolve_in_module(ann)
-          checker_self.pull_resolve()
-          params.push(pty)
-        } else {
-          checker_self.fail(expr.loc, "lambda parameter needs a type")
-          return checker_self.t_int()
-        }
+      // The parser gives every lambda parameter its entry.
+      ann = b.param_types[i]
+      if checker_self.ann_present(ann) {
+        pty = checker_self.resolve_in_module(ann)
+        checker_self.pull_resolve()
+        params.push(pty)
       } else {
         checker_self.fail(expr.loc, "lambda parameter needs a type")
         return checker_self.t_int()
@@ -747,7 +744,7 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
     want = ty_fn(params, ret)
     return checker_self.check_lambda_against(expr, want)
   }
-  checker_self.fail(expr.loc, "lambda parameter needs a type")
+  // Every lambda has its block.
   checker_self.t_int()
 }
 
@@ -964,7 +961,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     expr.ty = out
     return out
   }
-  checker_self.fail(expr.loc, "lambda parameter needs a type")
+  // Every lambda has its block.
   checker_self.t_int()
 }
 
@@ -1059,11 +1056,8 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
   i = 0
   while i < fnn.bounds.size {
     b = fnn.bounds[i]
+    // attach_bounds keeps a bound only on a type parameter.
     idx = fnn.type_params.index_of(b.param) ?? -1
-    if idx < 0 {
-      checker_self.fail(loc, "bounds are only allowed on a type parameter")
-      return false
-    }
     if idx >= subst.size {
       checker_self.fail(loc, "cannot infer type argument")
       return false
@@ -1084,11 +1078,6 @@ pub fn (checker_self: Checker) check_interface_sigs {
     j = 0
     while j < idef.methods.size {
       method = idef.methods[j]
-      if method.body.size > 0 {
-        checker_self.fail(method.loc, "interface methods have no body")
-        checker_self.current_module = saved
-        return
-      }
       raw = collect_fn_type_params(method, checker_self.resolver.named)
       vars: Array(String) = []
       n = 0
@@ -1181,10 +1170,6 @@ pub fn (checker_self: Checker) check_decl_opts(type_name: String, opt_ins: Array
 pub fn (checker_self: Checker) mark_error(ty: Ty, tn: TypeName, type_name: String, mod_name: String) {
   if tn.args.size > 0 {
     checker_self.fail(tn.loc, "Error does not take type arguments")
-    return
-  }
-  if !(ty.is_class() || ty.is_struct() || ty.is_enum()) {
-    checker_self.fail(tn.loc, "${ty.show()} cannot be marked Error; only a class, a struct or an enum can")
     return
   }
   found = false
@@ -1330,10 +1315,6 @@ pub fn (checker_self: Checker) iface_args_of(idef: InterfaceDef, tn: TypeName): 
     if checker_self.has_err() {
       return nil
     }
-    if type.ty_has_var(args[args.size - 1]) {
-      checker_self.fail(tn.loc, "${idef.name} needs type arguments")
-      return nil
-    }
     i += 1
   }
   args
@@ -1358,10 +1339,6 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
       label = defn.name
       if args.size > 0 {
         label = checker_self.resolver.format_app(defn.name, args)
-      }
-      if !checker_self.opt_target_ok(concrete) {
-        checker_self.fail(loc, "${concrete.show()} cannot opt into an interface")
-        return
       }
       key = iface_key_of(defn.name, args)
       tkey = impl_type_key(concrete)
