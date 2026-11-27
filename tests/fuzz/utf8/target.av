@@ -1,0 +1,100 @@
+// String.from_utf8, is_utf8, chars and code_points on any bytes, against
+// a UTF-8 reader written here (RFC 3629: no overlong form, no surrogate,
+// nothing past U+10FFFF). Properties: from_utf8 and is_utf8 agree with
+// it; for valid text, chars and code_points give its code points, each
+// char is from_code_point of its code point, and joined they are the
+// text.
+import kit
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+// The code points of valid UTF-8, or nil.
+fn decode(s: String): Array(Int)? {
+  out: Array(Int) = []
+  i = 0
+  while i < s.size {
+    c = s[i]
+    n = 0
+    cp = 0
+    min = 0
+    if c < 0x80 {
+      out.push(c)
+      i += 1
+      continue
+    } else if c >= 0xc2 && c <= 0xdf {
+      n = 1
+      cp = c & 0x1f
+      min = 0x80
+    } else if c >= 0xe0 && c <= 0xef {
+      n = 2
+      cp = c & 0x0f
+      min = 0x800
+    } else if c >= 0xf0 && c <= 0xf4 {
+      n = 3
+      cp = c & 0x07
+      min = 0x10000
+    } else {
+      return nil
+    }
+    for k in 1..n + 1 {
+      if i + k >= s.size {
+        return nil
+      }
+      d = s[i + k]
+      if d < 0x80 || d > 0xbf {
+        return nil
+      }
+      cp = (cp << 6) | (d & 0x3f)
+    }
+    if cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+      return nil
+    }
+    out.push(cp)
+    i += n + 1
+  }
+  out
+}
+
+fn one(data: Bytes) {
+  raw = data.to_s()
+  want = decode(raw)
+  got = String.from_utf8(data)
+  valid = false
+  if _ = want {
+    valid = true
+  }
+  got_valid = false
+  if _ = got {
+    got_valid = true
+  }
+  kit.check(valid == got_valid, "from_utf8 and the reference disagree on validity")
+  kit.check(raw.is_utf8() == valid, "is_utf8 and the reference disagree")
+  if cps = want {
+    s = got ?? ""
+    kit.check(s == raw, "from_utf8 changed the bytes")
+    cs = s.chars()
+    ps = s.code_points()
+    kit.check(cs.size == cps.size && ps.size == cps.size, "chars or code_points counted another number")
+    b = Buf.new()
+    for i in 0..cps.size {
+      kit.check(ps[i] == cps[i], "code_points gave another code point")
+      kit.check(String.from_code_point(cps[i]) == cs[i], "a char is not from_code_point of its code point")
+      b.push_str(cs[i])
+    }
+    kit.check(b.to_s() == s, "the chars joined are not the text")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

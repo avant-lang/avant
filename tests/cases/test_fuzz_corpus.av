@@ -1,0 +1,100 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The fuzz corpora replayed: every target of tests/fuzz/ (a directory
+// with a target.av, or one a level below) is composed into its program by `tools/fuzz.sh
+// --source`, compiled by the compiler under test (--debug, the kit's C
+// without the engine), and run over every file of its checked-in corpus
+// (`TARGET --replay tests/fuzz/TARGET/corpus`): each input libFuzzer kept
+// for new coverage goes through the target's properties again, in the
+// collector mode the suite runs in. A failed property aborts with the
+// input's name, a trap names it too; a target must replay every file of
+// its corpus and exit 0. Its time is the targets' compiles (one each, in
+// parallel) and the replays: 2 s on this machine with about 5,700
+// inputs, 10 s under AVANT_GC_STRESS=1.
+
+// Every directory of tests/fuzz/ with a target.av, and every one a level
+// below (tests/fuzz/http/NAME, as "http/NAME"), sorted.
+fn targets(root: String): Array(String) {
+  out: Array(String) = []
+  names = fs.list("${root}/tests/fuzz") ?? empty_strs()
+  names.sort()
+  for nm in names {
+    if fs.exists("${root}/tests/fuzz/${nm}/target.av") {
+      out.push(nm)
+    } else if fs.is_dir("${root}/tests/fuzz/${nm}") {
+      subs = fs.list("${root}/tests/fuzz/${nm}") ?? empty_strs()
+      subs.sort()
+      for sub in subs {
+        if fs.exists("${root}/tests/fuzz/${nm}/${sub}/target.av") {
+          out.push("${nm}/${sub}")
+        }
+      }
+    }
+  }
+  out
+}
+
+fn corpus_size(root: String, t: String): Int {
+  n = 0
+  names = fs.list("${root}/tests/fuzz/${t}/corpus") ?? empty_strs()
+  for nm in names {
+    if !fs.is_dir("${root}/tests/fuzz/${t}/corpus/${nm}") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn test_fuzz_corpus(c: Checks) {
+  c.suite("tests/cases/test_fuzz_corpus.av")
+  compiler = process.env("AVANT_COMPILER") ?? ""
+  if compiler.size == 0 {
+    c.skip("the fuzz corpora", "AVANT_COMPILER is not set")
+    return
+  }
+  root = cwd_here()
+  dir = scratch_dir()
+  ts = targets(root)
+  c.expect(ts.size >= 10, "tests/fuzz holds the targets (${ts.size})")
+  compose: Array(HJob) = []
+  for t in ts {
+    mkdir_p("${dir}/${t}/src")
+    compose.push(HJob.new("/bin/sh", ["${root}/tools/fuzz.sh", "--source", t, "${dir}/${t}/src"], "${dir}/${t}/compose.log"))
+  }
+  run_jobs(compose)
+  builds: Array(HJob) = []
+  for i in 0..ts.size {
+    c.eq_int(compose[i].code, 0, "${ts[i]}: tools/fuzz.sh --source composes it")
+    builds.push(compile_job_flags("AVANT_RE2C=${root}/bin/re2c", compiler, "${dir}/${ts[i]}/src/target.av", "${dir}/${ts[i]}/replay", "${dir}/${ts[i]}/compile.log", ["--cc", "${root}/tests/fuzz/kit.c"]))
+  }
+  run_waves(builds)
+  runs: Array(HJob) = []
+  for i in 0..ts.size {
+    c.eq_int(builds[i].code, 0, "${ts[i]}: compiles (${log_text(builds[i].log)})")
+    runs.push(HJob.new("${dir}/${ts[i]}/replay", ["--replay", "${root}/tests/fuzz/${ts[i]}/corpus"], "${dir}/${ts[i]}/replay.log"))
+  }
+  run_waves(runs)
+  total = 0
+  for i in 0..ts.size {
+    n = corpus_size(root, ts[i])
+    total += n
+    out = log_text(runs[i].log)
+    c.eq_int(runs[i].code, 0, "${ts[i]}: replays its corpus (${out})")
+    c.expect(out.contains("replayed ${n} inputs"), "${ts[i]}: replays each of its ${n} inputs")
+    c.expect(n > 0, "${ts[i]}: has a corpus")
+  }
+  c.expect(total > 0, "the corpora hold inputs (${total})")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_fuzz_corpus(c)
+  c.finish()
+}

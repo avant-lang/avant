@@ -1,0 +1,74 @@
+// std.zlib on any bytes. Properties: uncompress . compress is the
+// identity, and the _into forms agree with the plain ones; any bytes
+// given to uncompress decompress or are an error, never a trap, and what
+// decompresses round-trips.
+import kit
+import std.zlib
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+// The length std.zlib's format writes first (four bytes, big-endian).
+fn claimed(data: Bytes): Int {
+  if data.size < 4 {
+    return 0
+  }
+  (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]
+}
+
+fn one(data: Bytes) {
+  packed = data.compress()
+  back = packed.uncompress() else e {
+    kit.fail("compress's output does not uncompress: ${e.message}")
+    return
+  }
+  kit.check(back.to_s() == data.to_s(), "uncompress . compress changed the bytes")
+  dst = Buf.new()
+  if err = data.compress_into(dst) {
+    kit.fail("compress_into failed: ${err.message}")
+  }
+  udst = Buf.new()
+  if err = dst.to_bytes().uncompress_into(udst) {
+    kit.fail("compress_into's output does not uncompress_into: ${err.message}")
+  }
+  kit.check(udst.to_s() == data.to_s(), "uncompress_into . compress_into changed the bytes")
+  // uncompress allocates the length the input claims before it reads
+  // the stream, up to the String ceiling, whatever the stream could hold
+  // (four bytes can make it take 2 GiB); until it is bounded by what a
+  // stream of that size can inflate to (deflate's 1032:1), an input that
+  // claims more is not decompressed here.
+  if claimed(data) > (data.size - 4) * 1032 + 64 {
+    return
+  }
+  if raw = data.uncompress() {
+    again = raw.compress().uncompress() else e {
+      kit.fail("a decompressed input does not round-trip")
+      return
+    }
+    kit.check(again.to_s() == raw.to_s(), "a decompressed input changed in its round trip")
+    into = Buf.new()
+    if err = data.uncompress_into(into) {
+      kit.fail("uncompress_into refused what uncompress accepted: ${err.message}")
+    }
+    kit.check(into.to_s() == raw.to_s(), "uncompress_into gave other bytes")
+  } else e {
+    into = Buf.new()
+    if _ = data.uncompress_into(into) {
+    } else {
+      kit.fail("uncompress_into accepted what uncompress refused")
+    }
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}
