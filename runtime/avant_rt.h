@@ -380,6 +380,7 @@ avant_int avant_base64url_encode_into(const char *s, void *buf);
 avant_int avant_base64url_decode_into(const char *s, void *buf);
 avant_int avant_base64_decode_into(const char *s, void *buf);
 avant_int avant_base64_take_status(void);
+avant_int avant_base64_codec(void);
 char *avant_zlib_compress(const char *s);
 char *avant_zlib_uncompress(const char *s);
 avant_int avant_zlib_compress_into(const char *s, void *buf);
@@ -824,6 +825,9 @@ avant_int avant_job_wait_for(avant_int ms);
 avant_int avant_job_stop(avant_int pid, avant_int sig);
 avant_int avant_job_status(void);
 avant_int avant_job_signal(void);
+avant_int avant_job_user_us(void);
+avant_int avant_job_sys_us(void);
+avant_int avant_job_maxrss_kb(void);
 
 void avant_cov_init(const char *map_path);
 void avant_cov_hit(int32_t slot);

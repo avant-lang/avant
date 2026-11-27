@@ -40,22 +40,32 @@ run() { # NAME ENV... : build the copy NAME, its log WORK/NAME.log
 }
 digests() { (cd "$w/$1/runtime/build" && find . -type f ! -name '.build.lock' | LC_ALL=C sort | xargs sha256sum); }
 
-copy serial; run serial RUNTIME_BUILD_SERIAL=1; rc=$?
-say par-serial-builds $rc "status $rc ($w/serial.log)"
-copy par; run par; rc=$?
-say par-builds $rc "status $rc ($w/par.log)"
-digests serial > "$w/serial.sha256"; digests par > "$w/par.sha256"
-if [ -s "$w/serial.sha256" ] && cmp -s "$w/serial.sha256" "$w/par.sha256"; then say par-same-bytes 0
-else say par-same-bytes 1 "$(diff "$w/serial.sha256" "$w/par.sha256" | head -n 3 | tr '\n' ' ')"; fi
-
-copy fail
+# The three builds run at once, each in its own copy: the serial one is the
+# longest, and what each checks (its status, its bytes, its message) does not
+# depend on the others. The failing one's compiler is a wrapper that refuses
+# avant_str.c.
 cat > "$w/fail-cc" <<EOS
 #!/bin/sh
 for a in "\$@"; do case "\$a" in */avant_str.c) echo "fail-cc: refused \$a" >&2; exit 1 ;; esac; done
 exec "$cc" "\$@"
 EOS
 chmod +x "$w/fail-cc"
-cc_real=$cc; cc=$w/fail-cc; run fail; rc=$?; cc=$cc_real
+copy serial; copy par; copy fail
+(run serial RUNTIME_BUILD_SERIAL=1; echo $? > "$w/serial.rc") &
+p1=$!
+(run par; echo $? > "$w/par.rc") &
+p2=$!
+(cc=$w/fail-cc; run fail; echo $? > "$w/fail.rc") &
+p3=$!
+wait $p1 $p2 $p3
+rc=$(cat "$w/serial.rc")
+say par-serial-builds $rc "status $rc ($w/serial.log)"
+rc=$(cat "$w/par.rc")
+say par-builds $rc "status $rc ($w/par.log)"
+digests serial > "$w/serial.sha256"; digests par > "$w/par.sha256"
+if [ -s "$w/serial.sha256" ] && cmp -s "$w/serial.sha256" "$w/par.sha256"; then say par-same-bytes 0
+else say par-same-bytes 1 "$(diff "$w/serial.sha256" "$w/par.sha256" | head -n 3 | tr '\n' ' ')"; fi
+rc=$(cat "$w/fail.rc")
 [ $rc -ne 0 ]; say par-fail-status $? "status 0 with a failing compile"
 grep -q 'a compile failed' "$w/fail.log" && [ ! -f "$w/fail/runtime/build/avant_zlib.o" ]
 say par-fail-named $? "$(tail -n 2 "$w/fail.log" | tr '\n' ' ')"

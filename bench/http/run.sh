@@ -97,7 +97,12 @@
 # with 16 answers unread), then the server is
 # stopped by its own mechanism (`GET /quit`; SIGTERM for h2o and valk,
 # which have no such route) and the port must be free; results in
-# HTTP_BENCH_OUT/check/<row>.json and <row>.stop.
+# HTTP_BENCH_OUT/check/<row>.json and <row>.stop. Each server's /quit
+# writes its answer before the process ends (none exits on a timer), so the
+# stop is judged by what happened, not by how fast: the answer read (curl's
+# status in the .stop line when not), the process gone and the port free,
+# each waited for up to 60 s, a bound for a hung server only, which a
+# machine at the CPU budget's worst load stays far under.
 # `METHOD=B run.sh syscalls [row ...|all]` counts system calls, also
 # untimed: each row's server is started under `strace -f -c`, the
 # method's wrk line runs once (HTTP_BENCH_DURATION seconds, 3), the
@@ -789,10 +794,11 @@ check_mode() {
         kill "$pid" 2>/dev/null || true ;;
       *)
         stop=quit
-        if [ "$(curl -s --max-time 5 "${URL}quit" 2>/dev/null || true)" = bye ]; then bye=ok; else bye=FAIL; bad=1; fi ;;
+        qa=$(curl -s --max-time 60 "${URL}quit" 2>/dev/null); qs=$?
+        if [ "$qa" = bye ]; then bye=ok; else bye="FAIL(curl=$qs)"; bad=1; fi ;;
     esac
     i=0
-    while kill -0 "$pid" 2>/dev/null && [ $i -lt 50 ]; do
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 600 ]; do
       i=$((i + 1))
       sleep 0.1
     done

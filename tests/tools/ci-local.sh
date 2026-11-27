@@ -20,7 +20,15 @@
 #   refuse-if: so is a condition it cannot read;
 #   job-runs: the job script, run on this machine with /ci/ paths moved
 #     under WORK, runs the steps, says each one's status and exits 1 when
-#     one failed.
+#     one failed;
+#   actions-pinned: every action the workflows use is pinned by a commit,
+#     its release tag in a comment;
+#   at-once, stop-kills, refuse-few: tools/ci-local.sh itself on a fake
+#     checkout of two one-job workflows with a stub docker: the two run at
+#     once, each on a CPU set of its own (where this process may use two
+#     CPUs); a TERM during a job kills its container by name and ends the
+#     rehearsal at once, status 143; a container of more CPUs than the
+#     process may use is refused, status 2.
 # Prints one line per check, `ok: NAME`, `skip: NAME: why` (no PyYAML) or
 # `FAIL: NAME: why`, then `done`.
 set -u
@@ -32,7 +40,7 @@ say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 py=$root/tools/ci-local.py
 # PyYAML reads the workflows; a machine without it (python3-yaml) skips every check, said
 if ! python3 -I -c 'import yaml' 2> /dev/null; then
-  for n in real-plan expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs; do
+  for n in real-plan expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs actions-pinned at-once stop-kills refuse-few; do
     echo "skip: $n: python3 has no PyYAML here (python3-yaml)"
   done
   echo done; exit 0
@@ -44,6 +52,11 @@ rc=$?
 want="seed:seed seed:install-check release:binary release:install-check native:native"
 got=$(sed -n 's/^\([a-z-]*:[a-z-]*\): green (dry.*/\1/p' "$w/dry/summary.txt" | tr '\n' ' ' | sed 's/ $//')
 [ $rc -eq 0 ] && [ "$got" = "$want" ]; say real-plan $? "status $rc, jobs '$got' ($(tail -3 "$w/dry.out" | tr '\n' ' '))"
+
+# actions-pinned: every `uses:` of the real workflows names a commit and its tag
+uses=$(grep -h -E '^ *(- )?uses:' "$root"/.github/workflows/*.yml)
+bad=$(printf '%s\n' "$uses" | grep -v -E 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # v[0-9][0-9.]*$')
+[ -n "$uses" ] && [ -z "$bad" ]; say actions-pinned $? "not pinned by a commit with its tag: $(echo "$bad" | tr '\n' ';')"
 
 # a fake checkout with one workflow
 f=$w/repo; mkdir -p "$f/.github/workflows" "$f/tools"
@@ -122,4 +135,82 @@ order=$(sed -n 's/^ci-local: step \([0-9]*\) \([a-zA-Z]*\) .*/\1 \2/p' "$run/log
 trace=$(tr '\n' '|' < "$run/out/trace")
 [ "$trace" = "first top-value $run/ws/sub v9.9.9 own-value top-value|miss|always k-$sum|" ]; say step-order $? "trace '$trace'"
 grep -q 'ci-local: step 7 ok' "$run/log" && ! grep -q '^not$' "$run/out/trace"; say if-always $? "$(grep 'step [67]' "$run/log")"
+
+# A fake checkout with two one-job workflows and a stub docker, for the
+# rehearsal's own running: the workflows at once on CPU sets of their own, a
+# stop that kills the containers, and a refusal of too few CPUs.
+fr=$w/fake; mkdir -p "$fr/tools" "$fr/.github/workflows"
+cp "$root/tools/ci-local.sh" "$root/tools/ci-local.py" "$fr/tools/"
+printf '[package]\nname = "fake"\nversion = "0.0.1"\n' > "$fr/avant.toml"
+for n in one two; do
+  cat > "$fr/.github/workflows/$n.yml" << EOF
+name: $n
+jobs:
+  job:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: step
+        run: true
+EOF
+done
+git -C "$fr" init -q && git -C "$fr" add -A && git -C "$fr" -c user.name=t -c user.email=t@t commit -q -m fake
+# The stub docker: `image inspect` finds every image; `run` records its name,
+# its --cpuset-cpus and its start, sleeps STUB_SLEEP seconds (its pid in
+# STUB_DIR/NAME.pid) and records its end; `kill NAME` records the kill and
+# ends that run.
+cat > "$w/docker" << 'EOF'
+#!/bin/sh
+d=$STUB_DIR
+case "$1" in
+  image) exit 0 ;;
+  kill) echo "kill $2" >> "$d/calls"; [ -s "$d/$2.pid" ] && kill "$(cat "$d/$2.pid")" 2> /dev/null; exit 0 ;;
+  run)
+    shift; name=""; cpus=""
+    while [ $# -gt 0 ]; do case "$1" in --name) name=$2; shift ;; --cpuset-cpus) cpus=$2; shift ;; esac; shift; done
+    echo "start $name $cpus $(date +%s.%N)" >> "$d/calls"
+    sleep "${STUB_SLEEP:-2}" & echo $! > "$d/$name.pid"; wait $!
+    echo "end $name $(date +%s.%N)" >> "$d/calls"
+    exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$w/docker"
+ncpus=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status | tr ',' '\n' | awk -F- '{ n += ($2 == "" ? 1 : $2 - $1 + 1) } END { print n }')
+
+# at-once: the two workflows at once, each on its own set of one CPU
+mkdir -p "$w/s1"
+if [ "$ncpus" -ge 2 ]; then
+  (cd "$fr" && STUB_DIR="$w/s1" STUB_SLEEP=3 DOCKER="$w/docker" CI_LOCAL_CPUS=1 LEDGER_CPUS=2 CI_LOCAL_CACHE="$w/cache" \
+    sh tools/ci-local.sh "$w/r1" one two > "$w/r1.out" 2>&1 < /dev/null); rc=$?
+  starts=$(grep -c '^start ' "$w/s1/calls" 2> /dev/null)
+  sets=$(awk '$1 == "start" { print $3 }' "$w/s1/calls" 2> /dev/null | sort -u | wc -l)
+  # overlap: the second start comes before the first end
+  over=$(awk '$1 == "start" { s[++n] = $4 } $1 == "end" && !e { e = $3 } END { print (n == 2 && s[2] < e) ? 1 : 0 }' "$w/s1/calls" 2> /dev/null)
+  [ $rc -eq 0 ] && [ "$starts" = 2 ] && [ "$sets" = 2 ] && [ "$over" = 1 ] && grep -q '^ci-local: 2 workflows, up to 2 at once, 1 CPUs each$' "$w/r1/summary.txt"
+  say at-once $? "status $rc, starts $starts, sets $sets, overlap $over; $(tr '\n' ';' < "$w/s1/calls" 2> /dev/null) $(tr '\n' ';' < "$w/r1/summary.txt" 2> /dev/null)"
+else
+  echo "skip: at-once: this process may use one CPU"
+fi
+
+# stop-kills: a TERM during a job kills its container (`docker kill NAME`) and the rehearsal ends at once
+mkdir -p "$w/s2"
+(cd "$fr" && STUB_DIR="$w/s2" STUB_SLEEP=120 DOCKER="$w/docker" CI_LOCAL_CACHE="$w/cache" CI_LOCAL_CPUS=1 CI_LOCAL_AT_ONCE=1 \
+  exec sh tools/ci-local.sh "$w/r2" one > "$w/r2.out" 2>&1 < /dev/null) &
+cp=$!
+i=0; while ! grep -q '^start ' "$w/s2/calls" 2> /dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+t0=$(date +%s)
+kill -TERM $cp; wait $cp; rc=$?
+t1=$(date +%s)
+name=$(awk '$1 == "start" { print $2; exit }' "$w/s2/calls" 2> /dev/null)
+sp=$(cat "$w/s2/$name.pid" 2> /dev/null)
+left=0; [ -n "$sp" ] && kill -0 "$sp" 2> /dev/null && left=1
+[ $rc -eq 143 ] && [ -n "$name" ] && grep -qx "kill $name" "$w/s2/calls" && [ $left = 0 ] && [ $((t1 - t0)) -lt 10 ] \
+  && grep -q '^ci-local: stopped by a signal; every container killed$' "$w/r2/summary.txt"
+say stop-kills $? "status $rc after $((t1 - t0)) s, container '$name', left $left; $(tr '\n' ';' < "$w/s2/calls" 2> /dev/null)"
+[ -n "$sp" ] && kill "$sp" 2> /dev/null
+
+# refuse-few: a container of more CPUs than the process may use is refused, named
+(cd "$fr" && DOCKER="$w/docker" CI_LOCAL_CACHE="$w/cache" CI_LOCAL_CPUS=100000 sh tools/ci-local.sh "$w/r3" one > "$w/r3.out" 2>&1 < /dev/null); rc=$?
+[ $rc -eq 2 ] && grep -q 'fewer than the 100000 a job.s container gets' "$w/r3.out"
+say refuse-few $? "status $rc: $(head -c 300 "$w/r3.out")"
 echo done

@@ -2,6 +2,45 @@ import harness
 import std.fs
 import std.process
 
+// The first `n` CPUs this process may use, from its own affinity mask
+// (`Cpus_allowed_list` in /proc/self/status), as a list `taskset -c` takes
+// ("5" or "4,5,6,7"); "" when the mask holds fewer than `n` CPUs or cannot
+// be read. A fixed number such as CPU 0 is not in every mask: a container's
+// cpuset or a run pinned to other CPUs excludes it, and `taskset` then
+// fails for that reason alone.
+fn ut_allowed_cpus(n: Int): String {
+  out = ""
+  got = 0
+  if st = fs.read("/proc/self/status") {
+    for line in st.split("\n") {
+      if line.starts_with("Cpus_allowed_list:") {
+        list = line["Cpus_allowed_list:".size..line.size].strip()
+        for part in list.split(",") {
+          bounds = part.split("-")
+          lo = bounds[0].to_i() ?? -1
+          hi = lo
+          if bounds.size > 1 {
+            hi = bounds[1].to_i() ?? -1
+          }
+          k = lo
+          while lo >= 0 && k <= hi && got < n {
+            if got > 0 {
+              out = out + ","
+            }
+            out = out + "${k}"
+            got += 1
+            k += 1
+          }
+        }
+      }
+    }
+  }
+  if got < n {
+    return ""
+  }
+  out
+}
+
 fn ut_quote(s: String): String {
   b = Buf.new()
   b.push_str("'")
@@ -420,6 +459,41 @@ fn test_user_test(c: Checks) {
     c.expect(ut_has(ctlchar_got, ctlchar_text.to_s()), "control characters: the failure's text is the file's output, each byte XML cannot carry as \\xNN")
     c.expect(ut_has(ctlchar_got, "case named \\x1b[1m bold\n"), "control characters: a check's name with a control character is written with \\xNN")
 
+    // What each file's processes used (wait4) is in the JUnit report, as
+    // properties of the file's first suite, and in one line of the run's
+    // report: a file whose CPU grows shows even when the suite's wall
+    // falls. The fixture's test process waits for a shell that spins for a
+    // while, so its CPU counts what its children used.
+    mkdir_p("${root}/usage/tests")
+    _ = fs.write("${root}/usage/avant.toml", "[package]\nname = \"usage\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/usage/tests/test_spin.av", "import std.testing\nimport std.process\n\nfn main: Int {\n  t = testing.Test.new()\n  args: Array(String) = []\n  args.push(\"-c\")\n  args.push(\"i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done\")\n  t.check((process.run(\"/bin/sh\", args) ?? -1) == 0, \"spun\")\n  t.finish()\n}\n")
+    usage_rc = "${root}/usage.rc"
+    usage_sh = "#!/bin/sh\ncd ${ut_quote(root)}/usage && ${ut_quote(compiler)} test --junit ${ut_quote(root)}/usage.xml > ${ut_quote(root)}/usage.log 2>&1; echo $? > ${ut_quote(usage_rc)}\n"
+    c.eq_int(ut_sh(usage_sh, usage_rc), 0, "usage: the run passes")
+    usage_py = "import sys, xml.etree.ElementTree as E\np = {}\nfor q in E.parse(sys.argv[1]).iter('property'):\n  p[q.get('name')] = q.get('value')\nok = p.get('avant.file') == 'tests/test_spin.av' and float(p.get('avant.cpu_user_s', 0)) + float(p.get('avant.cpu_sys_s', 0)) >= 0.1 and p.get('avant.processes') == '2' and float(p.get('avant.wall_s', 0)) > 0 and int(p.get('avant.max_rss_kb', 0)) > 0 and 0 < float(p.get('avant.compile_cpu_s', 0)) < float(p.get('avant.cpu_user_s', 0)) + float(p.get('avant.cpu_sys_s', 0))\nsys.stdout.write(('ok ' if ok else 'bad ') + repr(sorted(p.items())))\n"
+    _ = fs.write("${root}/usage.py", usage_py)
+    usage_prc = "${root}/usage-parse.rc"
+    usage_psh = "#!/bin/sh\npython3 -I ${ut_quote(root)}/usage.py ${ut_quote(root)}/usage.xml > ${ut_quote(root)}/usage-parse.out 2>&1; echo $? > ${ut_quote(usage_prc)}\n"
+    c.eq_int(ut_sh(usage_psh, usage_prc), 0, "usage: the report parses")
+    usage_got = fs.read("${root}/usage-parse.out") ?? ""
+    c.expect(usage_got.starts_with("ok "), "usage: the file's properties name it, its CPU (its children's included, the compile's part), its largest resident set, its two processes and its wall: ${usage_got}")
+    usage_log = fs.read("${root}/usage.log") ?? ""
+    c.expect(ut_has(usage_log, "\ncpu: the test programs at --cpu=") && ut_has(usage_log, "; user ") && ut_has(usage_log, "; most: tests/test_spin.av "), "usage: the run's report says the level the test programs compiled at, the CPU and the file that used most: ${usage_log}")
+    c.expect(ut_has(fs.read("${root}/usage.xml") ?? "", "<!-- avant test: the test programs compiled for cpu="), "usage: the JUnit report says the level the test programs compiled at")
+
+    // The internal variables of a pass under an emulator: AVANT_TEST_CPU
+    // sets the level the test programs compile at, AVANT_TEST_WRAP the words
+    // every test process starts under; neither reaches the test process.
+    mkdir_p("${root}/wrap/tests")
+    _ = fs.write("${root}/wrap/avant.toml", "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/wrap/tests/test_wrapped.av", "import std.testing\nimport std.process\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check((process.env(\"WRAPPED_BY\") ?? \"\") == \"env\", \"started under the wrap\")\n  t.check((process.env(\"AVANT_TEST_WRAP\") ?? \"unset\") == \"unset\" && (process.env(\"AVANT_TEST_CPU\") ?? \"unset\") == \"unset\", \"the variables stay the runner's\")\n  t.finish()\n}\n")
+    wrap_rc = "${root}/wrap.rc"
+    wrap_sh = "#!/bin/sh\ncd ${ut_quote(root)}/wrap && AVANT_TEST_CPU=baseline AVANT_TEST_WRAP='/usr/bin/env WRAPPED_BY=env' ${ut_quote(compiler)} test --junit ${ut_quote(root)}/wrap.xml > ${ut_quote(root)}/wrap.log 2>&1; echo $? > ${ut_quote(wrap_rc)}\n"
+    c.eq_int(ut_sh(wrap_sh, wrap_rc), 0, "wrap: the test process ran under the wrap, without the variables")
+    wrap_log = fs.read("${root}/wrap.log") ?? ""
+    c.expect(ut_has(wrap_log, "\ncpu: the test programs at --cpu=baseline;"), "wrap: AVANT_TEST_CPU sets the level the test programs compile at: ${wrap_log}")
+    c.expect(ut_has(fs.read("${root}/wrap.xml") ?? "", "compiled for cpu=baseline"), "wrap: the JUnit report says that level")
+
     // A test file that hangs held the run until the job's own limit with
     // no line naming it. --file-limit (or AVANT_TEST_FILE_LIMIT) stops a
     // test process that runs past it (TERM to its group, KILL five seconds
@@ -739,7 +813,7 @@ fn test_user_test(c: Checks) {
     c.expect(ms >= left_hi && ms >= right_hi, "exclusive file does not overlap other files")
 
     // --jobs defaults to the CPUs the process may
-    // use. Under `taskset -c 0` it is one, so the two files of a pair that
+    // use. Under `taskset` to one CPU (the first the mask allows) it is one, so the two files of a pair that
     // wait up to a second for each other run one after the other: the first
     // never sees the second start. (Before, it was the online processors,
     // and the two ran at once.)
@@ -750,10 +824,12 @@ fn test_user_test(c: Checks) {
     _ = fs.write("${one}/tests/test_a.av", ut_sub(ut_fill_name(ut_fill(pair, one), "a"), "OTHER", "b"))
     _ = fs.write("${one}/tests/test_b.av", ut_sub(ut_fill_name(ut_fill(pair, one), "b"), "OTHER", "a"))
     one_rc = "${root}/onecpu.rc"
-    one_sh = "#!/bin/sh\ncd ${ut_quote(one)} && /usr/bin/taskset -c 0 ${ut_quote(compiler)} test > ${ut_quote(root)}/onecpu.log 2>&1; echo $? > ${ut_quote(one_rc)}\n"
-    c.eq_int(ut_sh(one_sh, one_rc), 0, "the pair under taskset -c 0 exits 0")
+    one_cpu = ut_allowed_cpus(1)
+    c.expect(one_cpu.size > 0, "the process's affinity mask names a CPU")
+    one_sh = "#!/bin/sh\ncd ${ut_quote(one)} && /usr/bin/taskset -c ${one_cpu} ${ut_quote(compiler)} test > ${ut_quote(root)}/onecpu.log 2>&1; echo $? > ${ut_quote(one_rc)}\n"
+    c.eq_int(ut_sh(one_sh, one_rc), 0, "the pair under taskset to one CPU exits 0")
     c.expect(fs.exists("${one}/a.start") && fs.exists("${one}/b.start"), "both files of the pair ran")
-    c.expect(!(fs.exists("${one}/a.met") && fs.exists("${one}/b.met")), "under taskset -c 0 the default --jobs is 1: the pair ran one after the other")
+    c.expect(!(fs.exists("${one}/a.met") && fs.exists("${one}/b.met")), "under taskset to one CPU the default --jobs is 1: the pair ran one after the other")
 
     // [test] first: with one job, the listed file compiles and runs
     // before the next file compiles (no phase barrier), so its ok line

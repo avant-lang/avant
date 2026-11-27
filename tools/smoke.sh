@@ -11,7 +11,10 @@
 # (--debug, bare, --release), runs `avant test` on a small project, checks
 # that examples/, LICENSE and the third-party notices are there and that
 # `avant version` prints versions.txt's version and commit, and runs
-# `avant bind` when the bundled helper's libraries are present. It first
+# `avant bind` when the bundled helper's libraries are present
+# (SMOKE_REQUIRE_BIND=1: a helper whose libraries are not all present fails
+# instead of being skipped, as where CI has installed libclang 20, so a
+# packaging fault in the helper cannot pass as a skip). It first
 # proves that the release carries no myc-llvm (the
 # compiler's one back end is the in-process LLVM): none in the
 # install, none on the PATH the cases use, none named by the environment
@@ -436,6 +439,8 @@ EOF
   else
     fail path-bind "exit status $?"
   fi
+elif [ "${SMOKE_REQUIRE_BIND:-0}" = 1 ]; then
+  fail avant-bind "the helper's libraries are not all present, and SMOKE_REQUIRE_BIND=1: $(ldd "$helper" 2>&1 | grep "not found" | tr '\n' ' ')"
 else
   echo "skip avant-bind (the helper's libraries are not all present)"
 fi

@@ -8,7 +8,11 @@
 #
 # Needs curl, xz, a C++ compiler, make, and the static libstdc++ and libc
 # archives (Ubuntu: build-essential). Downloads and builds in a temporary
-# directory, removed at the end. With RE2C_TIMES=FILE, writes the seconds of
+# directory, removed at the end. The build is reproducible: the temporary
+# directory's random name would reach the binary (its source-file strings,
+# and through them its build ID), so the compiles map it to /re2c
+# (-ffile-prefix-map), and the same compiler on the same sources gives the
+# same bytes wherever it builds. With RE2C_TIMES=FILE, writes the seconds of
 # the download, the configure and the make to FILE (`download S`,
 # `configure S`, `make S`): the make, the same pinned sources and compiler
 # every time, is CI's reference timing of a runner's speed
@@ -48,7 +52,7 @@ tar -C "$work/src" -xJf "$work/re2c.tar.xz"
     --disable-dlang --disable-golang --disable-haskell --disable-java --disable-js \
     --disable-ocaml --disable-python --disable-rust --disable-swift --disable-vlang \
     --disable-zig \
-    CXXFLAGS="-O2" > "$work/configure.log" 2>&1 || {
+    CFLAGS="-O2 -ffile-prefix-map=$work=/re2c" CXXFLAGS="-O2 -ffile-prefix-map=$work=/re2c" > "$work/configure.log" 2>&1 || {
     cat "$work/configure.log" >&2
     exit 1
   }
