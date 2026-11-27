@@ -25,6 +25,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       CHECK(r.body_status == 0 && r.body_len == r.want, "the body is not the length the end was found by");
     }
   }
+  if (r.status) {
+    CHECK(r.unfold_ok, "a field without a name, or outside the bytes, after the folds are joined");
+  }
   if (r.body_status == 0) {
     CHECK(r.body_len <= len, "a body longer than the response");
   }

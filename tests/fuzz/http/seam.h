@@ -54,12 +54,28 @@ typedef void (*SeamWsEvent)(void *ctx, int kind, int is_text,
 int seam_ws_server(unsigned char *buf, size_t len, size_t max_message,
                    SeamWsEvent on_event, void *ctx, size_t *used);
 
-/* The client's reading of a server's frames after the handshake: the
- * count of whole frames, *used the bytes they took, *last the reading
- * that stopped it (0 the bytes ran out, -1 a masked frame, -2 a length
- * past 2^62). */
-size_t seam_ws_client(const unsigned char *buf, size_t len, size_t *used,
-                      int *last);
+/* The WebSocket client's reading of what a server sent (its own
+ * ws_client_take, on a client with no socket), the bytes given in two
+ * reads split at `split`: with_handshake, the server's answer to the
+ * handshake first (the client's key is SEAM_WS_KEY), else frames from the
+ * start; max_message the client's message limit. Each message and the
+ * close the client takes go to on_event (kind 1 and 2, as
+ * seam_ws_server's); pings answered are counted. */
+#define SEAM_WS_KEY "dGhlIHNhbXBsZSBub25jZQ=="
+#define SEAM_WS_ACCEPT "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+typedef struct SeamWsClient {
+  int handshake;   /* 1 accepted, -1 refused, 0 not all arrived */
+  int fail_code;   /* the close code of the frame the client failed the
+                      connection with, 0 when it did not */
+  int closed;      /* the server's close frame was read */
+  int close_code;  /* its code (1005 when it named none) */
+  int close_answered; /* the client queued a close in answer to it */
+  size_t pongs;    /* pongs queued in answer to pings */
+  size_t left;     /* bytes held unread (a frame not all arrived) */
+} SeamWsClient;
+void seam_ws_client(const unsigned char *buf, size_t len, size_t split,
+                    int with_handshake, size_t max_message,
+                    SeamWsEvent on_event, void *ctx, SeamWsClient *o);
 
 /* The client's framings (fetch_complete): not complete until the close,
  * by Content-Length, chunked, no body. */
@@ -84,6 +100,8 @@ typedef struct SeamResponse {
   int status;
   int body_status;
   size_t body_len;
+  int folded;          /* the head has a folded line */
+  int unfold_ok;       /* joined, every field has a name and lies in buf */
 } SeamResponse;
 void seam_response(const char *buf, size_t len, int is_head, size_t split,
                    SeamResponse *o);

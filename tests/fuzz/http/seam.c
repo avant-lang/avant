@@ -1,7 +1,7 @@
 /* The parser's tests' view of runtime/avant_http.c: the file itself is
  * included, so the wrappers below call the very functions the server and
  * the clients read their bytes with (http_head_parse, ws_frame_next,
- * ws_close_payload, ws_client_frame_next, fetch_complete,
+ * ws_close_payload, ws_client_take, fetch_complete,
  * resp_body_frame). Linked with the runtime's other objects in place of
  * avant_http.o (tools/http-seam.sh). */
 #include "../../../runtime/avant_http.c"
@@ -100,7 +100,7 @@ int seam_ws_server(unsigned char *buf, size_t len, size_t max_message,
     unsigned char *payload;
     const unsigned char *mask;
     int st = ws_frame_next(buf + off, len - off, frag_opcode, frag_len,
-                           max_message, &f);
+                           max_message, 1, &f);
     if (st != WS_FRAME_WHOLE) {
       result = st == WS_FRAME_PARTIAL ? 0 : st;
       break;
@@ -193,22 +193,78 @@ int seam_ws_server(unsigned char *buf, size_t len, size_t max_message,
   return result;
 }
 
-size_t seam_ws_client(const unsigned char *buf, size_t len, size_t *used,
-                      int *last) {
-  size_t off = 0;
-  size_t n = 0;
-  for (;;) {
-    WsFrame f;
-    int st = ws_client_frame_next(buf + off, len - off, &f);
-    if (st != WS_FRAME_WHOLE) {
-      *last = st == WS_FRAME_PARTIAL ? 0 : st;
-      break;
-    }
-    off += f.header_len + f.payload_len;
-    n++;
+void seam_ws_client(const unsigned char *buf, size_t len, size_t split,
+                    int with_handshake, size_t max_message,
+                    SeamWsEvent on_event, void *ctx, SeamWsClient *o) {
+  WsClient *c = (WsClient *)calloc(1, sizeof(WsClient));
+  WsClientMsg *m;
+  WsOut *w;
+  memset(o, 0, sizeof(*o));
+  if (!c) {
+    return;
   }
-  *used = off;
-  return n;
+  if (split > len) {
+    split = len;
+  }
+  /* What avant_ws_client_connect sets before the loop runs; no loop, no
+   * socket: a frame the client sends is queued and read back below. */
+  c->frag_opcode = -1;
+  c->max_message = max_message;
+  c->close_code = 1006;
+  pthread_mutex_init(&c->mu, NULL);
+  pthread_cond_init(&c->cond, NULL);
+  ws_accept_key(SEAM_WS_KEY, strlen(SEAM_WS_KEY), c->expected_accept);
+  c->handshake_done = !with_handshake;
+  c->handshake_ok = !with_handshake;
+  ws_client_take(c, (const char *)buf, split);
+  if (len > split) {
+    ws_client_take(c, (const char *)buf + split, len - split);
+  }
+  o->handshake = !c->handshake_done ? 0 : c->handshake_ok ? 1 : -1;
+  o->closed = c->close_clean;
+  o->close_code = c->close_code;
+  o->left = c->len;
+  for (m = c->in_head; m; m = m->next) {
+    if (m->is_close) {
+      if (c->close_clean) {
+        on_event(ctx, 2, 0, (const unsigned char *)c->close_reason,
+                 c->close_reason_len, c->close_code);
+      }
+    } else {
+      on_event(ctx, 1, m->is_text, (const unsigned char *)m->data, m->len, 0);
+    }
+  }
+  /* The client's own frames, masked: a pong counted, a close read for the
+   * code it failed with (a close that answers the server's carries the
+   * server's code). */
+  for (w = c->out_head; w; w = w->next) {
+    const unsigned char *d = (const unsigned char *)w->data;
+    size_t n = d[1] & 0x7f, h = 2;
+    if (n == 126) {
+      n = ((size_t)d[2] << 8) | d[3];
+      h = 4;
+    } else if (n == 127) {
+      int j;
+      n = 0;
+      for (j = 0; j < 8; j++) { n = (n << 8) | d[2 + j]; }
+      h = 10;
+    }
+    if ((d[0] & 0x0f) == 10) {
+      o->pongs++;
+    } else if ((d[0] & 0x0f) == 8 && c->close_clean) {
+      o->close_answered = 1;
+    } else if ((d[0] & 0x0f) == 8 && n >= 2) {
+      const unsigned char *mask = d + h;
+      o->fail_code = ((d[h + 4] ^ mask[0]) << 8) | (d[h + 5] ^ mask[1]);
+    }
+  }
+  if (c->failed && c->handshake_ok && !o->fail_code) {
+    /* A failure sends its close frame unless one went out before. */
+    o->fail_code = -1;
+  }
+  c->ctx = NULL;
+  c->loop = NULL;
+  ws_client_free(c);
 }
 
 /* fetch_complete on a FetchState that holds bytes the way fetch_on_data
@@ -271,7 +327,18 @@ void seam_response(const char *buf, size_t len, int is_head, size_t split,
    * (interim answers skipped), as avant_http_fetch does. */
   if (parse_response_head(buf + start, len - start, &status, headers,
                           &num_headers, &pret)) {
+    size_t i, before = num_headers;
     o->status = status;
+    /* The program's view of the head (avant_http_resp_headers): every
+     * folded line joined to a named field. */
+    o->folded = headers_unfold(headers, &num_headers);
+    o->unfold_ok = num_headers <= before;
+    for (i = 0; i < num_headers; i++) {
+      if (!headers[i].name || headers[i].name_len == 0 ||
+          headers[i].value + headers[i].value_len > buf + len) {
+        o->unfold_ok = 0;
+      }
+    }
   }
   o->body_status = resp_body_frame(buf + start, len - start, &body,
                                    &o->body_len, &work);

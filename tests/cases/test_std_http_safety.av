@@ -856,6 +856,51 @@ fn client_length_cases(c: Checks, root: String) {
   client_response_round(c, root, "a response with more than one Content-Length is refused", paths, wants)
 }
 
+// The client read a response as chunked when "chunked" appeared anywhere
+// in its first Transfer-Encoding line, so "xchunked" and "chunked, gzip"
+// ended where a peer that reads the list by its tokens does not. RFC 9112
+// 6.3: chunked counts only as the last coding of the list, which runs
+// over every Transfer-Encoding line and its folds; otherwise the body
+// runs to the close (these answers close after the bytes shown).
+fn client_coding_cases(c: Checks, root: String) {
+  raw = "200 2\r\nok\r\n0\r\n\r\n"
+  paths = ["/te-xchunked", "/te-chunked-gzip", "/te-gzip-chunked", "/te-two-lines", "/te-folded"]
+  wants = [raw, raw, "200 ok", "200 ok", "200 ok"]
+  client_response_round(c, root, "chunked is read as the last coding only", paths, wants)
+}
+
+// A folded response line (obs-fold) was given to the program as a
+// header named "" holding the continuation (its name's offset taken
+// from a NULL pointer). RFC 9112 5.2: the fold is replaced with spaces
+// and the continuation joins the field's value.
+fn client_fold_cases(c: Checks, root: String) {
+  stamp = now_ms()
+  port_file = "${scratch()}/http-fold-${stamp}.port"
+  log = "${scratch()}/http-fold-${stamp}.log"
+  server = spawn {
+    args: Array(String) = []
+    args.push("${root}/tests/fixtures/http/keep_server.py")
+    args.push(port_file)
+    args.push("0")
+    run_out("/usr/bin/python3", args, log) ?? -1
+  }
+  port = wait_port(port_file)
+  c.expect(port > 0, "the folding server is listening")
+  got = "ERR"
+  if resp = http.get("http://127.0.0.1:${port}/folded", false, 4000) {
+    hs = resp.headers()
+    names = ""
+    for name, value in hs {
+      names = "${names}[${name}]"
+    }
+    got = "${resp.status} ${hs.count()} ${names} [${hs.get("X-A") ?? "-"}] [${hs.get("X-Empty") ?? "-"}] [${hs.get("X-B") ?? "-"}] ${resp.body_text() ?? "?"}"
+  }
+  c.eq_str(got, "200 4 [X-A][X-Empty][X-B][Content-Length] [a   b   c] [d] [e] hello", "a folded response line joins the field it continues")
+  if resp = http.get("http://127.0.0.1:${port}/__stop", true, 4000) {
+  }
+  c.eq_int(server.join() ?? -1, 0, "the folding server ends")
+}
+
 // An interim answer (100 Continue, 102, 103
 // Early Hints) before the final one was returned as the response, the
 // final answer's bytes as its body. The client reads past every interim
@@ -1038,6 +1083,76 @@ fn ws_target_round(root: String, n: Int, out: sync.Channel(String)) {
     }
   }
   _ = server.join()
+}
+
+// ws.connect (its message limit 1000 bytes) against
+// tests/fixtures/http/ws_bad_server.py in `mode`: what the connection
+// gave, and what the server read back.
+fn ws_bad_round(root: String, mode: String): String {
+  stamp = now_ms()
+  port_file = "${scratch()}/ws-bad-${stamp}-${mode}.port"
+  log = "${scratch()}/ws-bad-${stamp}-${mode}.log"
+  server = spawn {
+    args: Array(String) = []
+    args.push("${root}/tests/fixtures/http/ws_bad_server.py")
+    args.push(mode)
+    args.push(port_file)
+    run_out("/usr/bin/python3", args, log) ?? -1
+  }
+  port = wait_port(port_file)
+  got = ""
+  r = ws.connect("ws://127.0.0.1:${port}/", 5000, 1000)
+  switch r {
+    case e: HttpError { got = e.message.replace("127.0.0.1:${port}", "HOST") }
+    case conn: WsConnection {
+      msgs = ""
+      ended = "open"
+      k = 0
+      while k < 4 {
+        switch conn.recv(5000) {
+          case m: http.WsMessage { msgs = "${msgs}${m.body.size}," }
+          case w: ws.WsClosed {
+            ended = "closed ${w.code} ${w.reason} ${w.clean}"
+            k = 4
+          }
+          else { k = 4 }
+        }
+        k += 1
+      }
+      conn.close()
+      got = "[${msgs}] ${ended}"
+    }
+  }
+  _ = server.join()
+  said = (fs.read(log) ?? "").strip()
+  "${mode}: ${got}; server ${said}"
+}
+
+// The WebSocket client checked its handshake answer by searching the
+// whole head for " 101 " and for the accept value, and read a server's
+// frames with none of the server's checks: a message in fragments grew
+// without bound, reserved bits and unknown opcodes were skipped, a text
+// message was not checked as UTF-8, and a server's close was never
+// answered (the client counted itself closed before it queued the
+// answer). RFC 6455 4.1, 5.2, 5.5, 8.1: the status line's 101, Upgrade,
+// Connection and Sec-WebSocket-Accept are read as fields (a folded one
+// joined), an extension it did not ask for refused; the client fails the
+// connection with 1002 (protocol), 1007 (not UTF-8) or 1009 (past its
+// max_message), and answers a close with a close. Every mode runs at
+// once, each with a server of its own.
+fn ws_bad_cases(c: Checks, root: String) {
+  modes = ["status-elsewhere", "accept-elsewhere", "accept-wrong", "no-upgrade", "extension", "accept-folded", "rsv", "opcode", "masked", "control-long", "control-cut", "continuation", "utf8", "close-bad", "fragments-over", "single-over", "fragments-ok", "close"]
+  failed = "websocket handshake with HOST failed"
+  shut = "[] closed 1006  false; server"
+  wants = ["${failed}; server answered", "${failed}; server answered", "${failed}; server answered", "${failed}; server answered", "${failed}; server answered", "[] closed 1000  true; server close 1000", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1007", "${shut} close 1002", "${shut} close 1009", "${shut} close 1009", "[900,] closed 1000 bye true; server pong,close 1000", "[] closed 1000 bye true; server close 1000"]
+  handles: Array(JoinHandle(String)) = []
+  for mode in modes {
+    m = mode
+    handles.push(spawn { ws_bad_round(root, m) })
+  }
+  for i in 0..modes.size {
+    c.eq_str(handles[i].join() ?? "${modes[i]}: trapped", "${modes[i]}: ${wants[i]}", "the WebSocket client refuses what a server must not send: ${modes[i]}")
+  }
 }
 
 // The WebSocket client's handshake: it was formatted
@@ -1680,9 +1795,13 @@ fn test_std_http_safety(c: Checks, root: String) {
     // only, and a CONNECT's Content-Length was read as a body. RFC 9112
     // 5.2: obs-fold is 400; the head limit holds however the head
     // arrives; Connection is a list of tokens, from every line; a CONNECT
-    // has no content (RFC 9110 9.3.6), so one with a length is 400.
+    // has no content (RFC 9110 9.3.6), so one with a length is 400. A
+    // Content-Length past 2^31-1 was 400 as if invalid (413 now), an
+    // HTTP/1.2 request was closed after its answer as 1.0's (read as 1.1
+    // now, RFC 9110 2.5), and the authority form was routed for any method
+    // (400 now outside CONNECT).
     iwant: Array(String) = []
-    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200")
+    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200,length-past-2^31:413,version-12-keeps:200,authority-form:400")
     expect_lines(c, out, iwant, "folded lines, the head limit and the Connection list:")
   } else {
     c.expect(false, "listen for the close-unread test")
@@ -1847,11 +1966,14 @@ fn main: Int {
   client_request_cases(c, avant_test_root())
   client_length_cases(c, avant_test_root())
   client_interim_cases(c, avant_test_root())
+  client_coding_cases(c, avant_test_root())
+  client_fold_cases(c, avant_test_root())
   ws_big_cases(c, avant_test_root())
   write_piece_cases(c)
   deadline_cases(c, avant_test_root())
   limit_cases(c, avant_test_root())
   ws_handshake_cases(c, avant_test_root())
+  ws_bad_cases(c, avant_test_root())
   ws_deadline_cases(c, avant_test_root())
   ws_cut_cases(c, avant_test_root())
   emfile_cases(c, avant_test_root())

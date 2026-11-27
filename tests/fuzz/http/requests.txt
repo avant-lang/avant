@@ -32,9 +32,15 @@ cl-empty | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n
 cl-space-inside | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 5\r\n\r\nhello
 cl-trailing-space | ok 48+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 \r\n\r\nhello
 cl-tab | ok 47+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\t5\r\n\r\nhello
-cl-huge | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n
-# cl-2-32: a Content-Length past 2^31-1 is refused as invalid (400): RFC 9110 8.6 has a recipient guard against overflow, and refusing is safe; llhttp reads 64 bits and waits for the body.
-cl-2-32 | 400 | choice | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4294967301\r\n\r\nhello
+cl-huge | 413 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n
+# cl-2-32: a Content-Length past 2^31-1 is a valid number larger than any body the server takes: 413 (RFC 9110 8.6, 15.5.14), the head's other checks first; llhttp reads 64 bits and waits for the body.
+cl-2-32 | 413 | choice | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4294967301\r\n\r\nhello
+# cl-2-31: the first length past 2^31-1: the same.
+cl-2-31 | 413 | choice | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2147483648\r\n\r\nhello
+# cl-huge-dup: two lengths past the limit: two Content-Length lines are refused as such (400) before the size is read; both refuse.
+cl-huge-dup | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4294967301\r\nContent-Length: 4294967301\r\n\r\n
+# cl-huge-bad: a length past the limit with a byte that is not a digit is not a number (400).
+cl-huge-bad | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 42949673010x\r\n\r\n
 cl-space-before-colon | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nhello
 cl-folded | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n 6\r\n\r\nhello!
 cl-nul | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\x00\r\n\r\nhello
@@ -69,8 +75,12 @@ bare-lf | ok 24+0 keep | choice | GET / HTTP/1.1\nHost: a\n\n
 bare-lf-mixed | ok 46+5 keep | choice | POST / HTTP/1.1\r\nHost: a\nContent-Length: 5\r\n\r\nhello
 bare-cr | 400 | agree | GET / HTTP/1.1\rHost: a\r\n\r\n
 leading-crlf | ok 29+0 keep | agree | \r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
-# version-12: RFC 9110 2.5: a higher minor version is processed as the highest the recipient knows (1.1), so the connection stays open; Avant reads it as 1.0 does and closes it (safe, a lost keep-alive).
-version-12 | ok 27+0 close | avant-wrong | GET / HTTP/1.2\r\nHost: a\r\n\r\n
+# version-12: RFC 9110 2.5: a higher minor version is processed as the highest the recipient knows (1.1), so the connection stays open, as Avant reads it; llhttp refuses a minor version other than 0 and 1.
+version-12 | ok 27+0 keep | llhttp-strict | GET / HTTP/1.2\r\nHost: a\r\n\r\n
+# version-19: the same.
+version-19 | ok 27+0 keep | llhttp-strict | GET / HTTP/1.9\r\nHost: a\r\n\r\n
+# version-12-close: a close in the list closes whatever the version.
+version-12-close | ok 46+0 close | llhttp-strict | GET / HTTP/1.2\r\nHost: a\r\nConnection: close\r\n\r\n
 # version-20: RFC 9112 2.3: an HTTP/1 message names version 1.x; llhttp takes 2.0 and 0.9 in HTTP/1 syntax.
 version-20 | 400 | llhttp-lenient | GET / HTTP/2.0\r\nHost: a\r\n\r\n
 # version-09: the same.
@@ -89,8 +99,12 @@ connect-cl0 | 400 | choice | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\nContent-Leng
 # conn-10-close-keep: a close in the list closes (RFC 9112 9.6); llhttp keeps an HTTP/1.0 connection whose list also names keep-alive.
 conn-10-close-keep | ok 49+0 close | llhttp-lenient | GET / HTTP/1.0\r\nConnection: close, keep-alive\r\n\r\n
 asterisk | ok 31+0 keep | agree | OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n
-# target-authority: RFC 9112 3.2.3: the authority form is CONNECT's only; Avant takes it as any method's target (its router then finds no route).
-target-authority | ok 30+0 keep | avant-wrong | GET h:80 HTTP/1.1\r\nHost: a\r\n\r\n
+# target-authority: RFC 9112 3.2.3: the authority form is CONNECT's only: 400 for any other method.
+target-authority | 400 | agree | GET h:80 HTTP/1.1\r\nHost: a\r\n\r\n
+target-authority-post | 400 | agree | POST h:80 HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n
+target-rootless | 400 | agree | GET a/b HTTP/1.1\r\nHost: a\r\n\r\n
+target-scheme-no-slashes | 400 | agree | GET a:b HTTP/1.1\r\nHost: a\r\n\r\n
+absolute-https | ok 37+0 keep | agree | GET https://a/p HTTP/1.1\r\nHost: a\r\n\r\n
 absolute | ok 36+0 keep | agree | GET http://a/p HTTP/1.1\r\nHost: a\r\n\r\n
 # Header names and values.
 name-space | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX : v\r\n\r\n
