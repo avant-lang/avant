@@ -8,6 +8,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Building the compiler](#building-the-compiler)
 - [The gate and the suite](#the-gate-and-the-suite)
 - [Checking a change](#checking-a-change)
+- [Sanitizers and the runtime's coverage](#sanitizers-and-the-runtimes-coverage)
 - [Checking the documentation](#checking-the-documentation)
 
 ## How the compiler works
@@ -81,6 +82,15 @@ These tools compare a change with its base on a machine shared by several checko
 | `sh tools/wave-final.sh OUT [BASE_STATS]` | the final evidence: the gate, the letters' sha256 and exports, the goldens in every mode, the GC statistics, the smoke test of the packed C′, the neutrality against the base cache (`WAVE_BASE`, read as its merge base with `HEAD`) and, with `WAVE_LA=1`, the LangArena timing and its table; one line per step in `OUT/SUMMARY.txt`. Its first step compiles every test file (`tools/cases-check.sh`; `WAVE_CASES_STOP=1` ends the run there when one is refused). It runs in a private `/tmp` (a mount namespace, as the gate), so its litter check sees only what it leaves |
 
 **The machine lock.** Instruction counts, builds, suites and the gate give the same verdict on a busy machine, so they run beside other work; only a timing needs the machine to itself. `wave-final.sh` with `WAVE_RUNNER` (the lock runner's command words) runs every step on the lock's shared side but the LangArena prod pass and its re-measure, which alone hold the whole machine; its `lock:` and `langarena:` lines say so and how long the machine was held. Without `WAVE_RUNNER`, the steps run under whatever lock the run was started with; a run started inside an exclusive lock runner (the whole machine for every step) says so in its first line and its `lock:` line. `WAVE_GROUP=1` takes the shared lock once for the shared steps instead of once a step: another checkout's timing that arrives meanwhile then waits for all of them instead of going first at the next step. Run `change-check.sh` and `base-cache.sh` on the shared side too.
+
+## Sanitizers and the runtime's coverage
+
+The runtime can be built instrumented, for checking it and never for shipping: `sh runtime/build.sh --sanitize=MODE` writes a copy of every runtime object, the vendored libraries' included, into `runtime/build/san/MODE/` (MODE `address`: AddressSanitizer with LeakSanitizer; `undefined`; `thread`; `coverage`: clang's source coverage; `fuzzer`: AddressSanitizer with libFuzzer's counters, for a libFuzzer driver of the program's own), and leaves `runtime/build/` byte for byte as it was. A compiler run with `AVANT_RUNTIME_SANITIZE=MODE` links that copy into every program it builds (each runtime object taken from the mode's directory, with the flags its `link.txt` names, the link run by `CC` when it is set and else by the clang that built it); with `AVANT_CODE_SANITIZE=address`, `thread` or `fuzzer` as well (the same mode), the program's own code is instrumented too (LLVM's sanitizer passes after the mode's pipeline). Both are internal variables of the tools below, not options for users.
+
+| Command | What it gives |
+| --- | --- |
+| `sh tools/san-suite.sh OUT MODE` | the suite, the run goldens' examples and fixtures (plain, under the verifier and under the stress collector) and the LangArena programs (plain and under the verifier) with the runtime built for `address`, `undefined` or `thread` (for `thread`, the test files that run tasks, the pool and the HTTP server's loops), and the compiler built against it writing its own IR under the stress collector; every report a sanitizer writes, grouped by site (`tools/san-report.py`) in `OUT/report.txt`. The sanitizers write their reports into `OUT/reports/`, never on a program's standard error, so the suite's checks still read what the programs print. Suppressions are `tests/san/*.supp`, and the checks that cannot pass with an instrumented runtime (a test's own `malloc` or clock in front of the C library's) are `tests/san/expected.txt`, each line with its reason. One pass is a few shared runs of a few minutes each (`OUT/summary.txt` has each step's time) |
+| `sh tools/rt-cov.sh OUT` | how much of the runtime the suite reaches: the suite run once plain (by the compiler built with its own coverage on, so its report of `compiler/` is measured on the compiler that ships) and once under each collector mode, with the runtime built for `coverage`; one merged report per file (lines, branches, functions) of the runtime's objects in `OUT/runtime.txt` and `OUT/runtime.lcov`, the compiler's in `OUT/compiler.lcov`, and `OUT/summary.txt`: the runtime's own files, the collector's production files and every own file under 60% of its lines |
 
 ## Checking the documentation
 
