@@ -1,0 +1,21 @@
+// refused: sync.Mutex(Box).new consumes b, but c, which holds a reference reached from it, is still in scope and would reach the guarded value without the lock
+// at: 18:29
+// A Mutex constructor consumes a variable while an if-binding holds a reference reached from it.
+import std.sync
+
+class Item {
+  pub v: Int = 0
+}
+
+class Box {
+  pub n: Int = 0
+  pub item: Item? = nil
+}
+
+fn main {
+  b = Box.new()
+  if c = b.item {
+    m = sync.Mutex(Box).new(b)
+    puts(m.with((x) { x.n }))
+  }
+}
