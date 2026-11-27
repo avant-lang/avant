@@ -1335,8 +1335,18 @@ pub class Checker {
       }
       cap_kill_assigned_in(stmt.body)
       self.loop_depth += 1
+      pending_before = self.pending_arrays.size
       check_block(stmt.body, expected, false)
       self.loop_depth -= 1
+      if !self.has_err() && self.pending_arrays.size > pending_before {
+        // A spawn the body starts and does not join may still run when
+        // the next round begins: the body's statements before it run
+        // beside that task too, so they are scanned again for a change
+        // of what it captured.
+        for st in stmt.body {
+          scan_pending_stmt(st)
+        }
+      }
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
       }
