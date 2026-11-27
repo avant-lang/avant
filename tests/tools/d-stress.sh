@@ -20,6 +20,7 @@
 #     line;
 #   stress-stall: a build that burns no CPU and starts nothing for
 #     LETTERS_STALL seconds is stopped the same way;
+#   stress-ps-fails: a failing process listing is not taken for a stall;
 #   stress-no-c: no C' gives status 2.
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
@@ -57,6 +58,7 @@ fake() { # NAME
 [ -e fail-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && { echo "stub: failed under stress" >&2; exit 1; }
 [ -e slow-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && timeout 60 sh -c 'while :; do :; done'
 [ -e stall-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 60
+[ -e nap-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 8
 out=$3
 echo "stress=${AVANT_GC_STRESS:-unset} verify=${AVANT_VERIFY:-unset}" >> calls.txt
 cp "$0" "$out"
@@ -110,6 +112,16 @@ f=$(fake stall); : > "$f/stall-stress"
 ds "$f" "$w/stall.out" LETTERS_STALL=4
 [ $rc = 2 ] && grep -q "^d-stress: red at .* (the build failed with status 124 after " "$w/stall.out/d-stress.txt" && grep -q "nothing of its tree moved for 4 s" "$w/stall.out/letters.log"
 say stress-stall $? "status $rc; $(head -n 1 "$w/stall.out.log")"
+
+# A listing of processes that fails (an overloaded machine's ps may) says nothing
+# about the build: it is not taken for a stall, so a build that only sleeps for
+# longer than the stall limit still ends green.
+mkdir -p "$w/failing-ps"
+printf '#!/bin/sh\nexit 1\n' > "$w/failing-ps/ps"; chmod +x "$w/failing-ps/ps"
+f=$(fake nap); : > "$f/nap-stress"
+ds "$f" "$w/nap.out" LETTERS_STALL=3 PATH="$w/failing-ps:$PATH"
+[ $rc = 0 ] && grep -q "^d-stress: D' built under AVANT_GC_STRESS=1 is C' byte for byte at " "$w/nap.out/d-stress.txt"
+say stress-ps-fails $? "status $rc; $(head -n 1 "$w/nap.out.log")"
 
 f=$(fake noc); rm -f "$f/bin/avant-c-llvm"
 ds "$f" "$w/noc.out"

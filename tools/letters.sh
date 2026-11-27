@@ -180,7 +180,8 @@ link_setup() {
 # tree_cpu PID: "PID TICKS" for PID and every live descendant: the CPU clock
 # ticks each used (user and system, with the children it has reaped).
 tree_cpu() {
-  ps -e -o pid= -o ppid= 2> /dev/null | awk -v root="$1" '
+  t_ps=$(ps -e -o pid= -o ppid= 2> /dev/null) || return 0
+  echo "$t_ps" | awk -v root="$1" '
     { p[NR] = $1; q[NR] = $2 }
     END { want[root] = 1
           do { more = 0; for (i = 1; i <= NR; i++) if (!(p[i] in want) && (q[i] in want)) { want[p[i]] = 1; more = 1 } } while (more)
@@ -214,7 +215,8 @@ bounded() {
     b_snap=$(tree_cpu "$b_pid")
     b_cpu=$(echo "$b_snap" | awk '{ s += $2 } END { print s + 0 }')
     b_sig="$b_cpu $(echo "$b_snap" | awk '{ print $1 }' | sort -n | cksum)"
-    if [ "$b_sig" != "$b_last" ]; then b_last=$b_sig; b_moved=$b_now; fi
+    # a listing that came back empty (ps failed on a loaded machine) says nothing: not a stall
+    if [ "$b_sig" != "$b_last" ] || [ -z "$b_snap" ]; then b_last=$b_sig; b_moved=$b_now; fi
     if [ "$b_cpu" -gt "$b_limit" ]; then b_why="its tree used more than $(( b_limit / b_ticks )) s of CPU time"; fi
     if [ $(( b_now - b_moved )) -ge "$b_stall" ]; then b_why="nothing of its tree moved for $b_stall s"; fi
     if [ -n "$b_why" ]; then
