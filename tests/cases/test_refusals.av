@@ -97,6 +97,54 @@ fn test_refusals(c: Checks) {
   }
 }
 
+// Every C name the checker reserves (compiler/checker/names.av) is one
+// the runtime defines or the compiler emits: a name left in the list
+// after its function was removed would refuse a program's binding for
+// nothing.
+fn test_reserved_names(c: Checks) {
+  root = cwd_here()
+  src = fs.read("${root}/compiler/checker/names.av") ?? ""
+  at = src.index_of("names = [") ?? -1
+  c.expect(at >= 0, "compiler/checker/names.av lists the reserved names")
+  if at < 0 {
+    return
+  }
+  stop = src.index_of("]", at) ?? src.size
+  defined = ""
+  files = fs.list("${root}/runtime") ?? empty_strs()
+  for f in files {
+    if f.ends_with(".c") {
+      defined = defined + (fs.read("${root}/runtime/${f}") ?? "")
+    }
+  }
+  emitted = ""
+  for d in ["compiler/mir", "compiler/llvm"] {
+    for f in fs.list("${root}/${d}") ?? empty_strs() {
+      if f.ends_with(".av") {
+        emitted = emitted + (fs.read("${root}/${d}/${f}") ?? "")
+      }
+    }
+  }
+  stale: Array(String) = []
+  n = 0
+  for ln in src[at..stop].split("\n") {
+    t = ln.strip()
+    if !t.starts_with("\"") {
+      continue
+    }
+    name = t.replace("\"", "").replace(",", "")
+    n += 1
+    if name == "main" {
+      continue
+    }
+    if !defined.contains("${name}(") && !emitted.contains("\"${name}\"") && !emitted.contains("@${name}(") {
+      stale.push(name)
+    }
+  }
+  c.expect(n > 100, "the reserved names are read (${n})")
+  c.expect(stale.size == 0, "every reserved C name is defined by the runtime or emitted by the compiler (not: ${stale.join(", ")})")
+}
+
 fn main: Int {
   if list_only() {
     return 0
@@ -104,5 +152,6 @@ fn main: Int {
   c = Checks.new()
   c.started = now_ms()
   test_refusals(c)
+  test_reserved_names(c)
   c.finish()
 }
