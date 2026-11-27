@@ -949,6 +949,91 @@ fn check(b: Box, m: Array(Int)): Int {
 }
 """
 
+VIEWS_MAKE = """// A long element (past the size from which a slice is a view of its
+// base, not a copy), and the same with one byte more: element K is
+// wide(K), and the model's -(K + 1) stands for long_of(K), the view of
+// wide(K) without its last byte.
+fn long_of(k: Int): String {
+  "v${k}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+
+fn wide(k: Int): String {
+  "${long_of(k)}z"
+}
+
+fn make(n: Int): Box {
+  xs: Array(String) = []
+  for i in 0..n {
+    xs.push(wide(i))
+  }
+  Box.new(xs)
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(i)
+  }
+  m
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size {
+      if m[i] >= 0 && xs[i] != wide(m[i]) {
+        bad += 1
+      }
+      if m[i] < 0 && xs[i] != long_of(-m[i] - 1) {
+        bad += 1
+      }
+    }
+  }
+  bad
+}
+"""
+
+CHR_MAKE = """// The container is the chars of a text of N letters; the model holds
+// each letter's byte.
+fn letters(n: Int): String {
+  t = Buf.new()
+  for i in 0..n {
+    t.push_byte(97 + i % 26)
+  }
+  t.to_s()
+}
+
+fn make(n: Int): Box {
+  Box.new(letters(n).chars())
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(97 + i % 26)
+  }
+  m
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size && (xs[i].size != 1 || xs[i][0] != m[i]) {
+      bad += 1
+    }
+  }
+  bad
+}
+"""
+
 J = "  j = (r * 5 + 1) % b.c.size\n"
 
 KINDS = {
@@ -1180,6 +1265,22 @@ KINDS = {
                      J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  h = Hash(String, Int).new()\n  for i in 0..b.c.size {\n    h[b.c[i]] = i\n  }\n  b.c = h.keys()\n", {}),
             "fields": ("an element store, then the container replaced by the fields of its text",
                        J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  t = Buf.new()\n  for i in 0..b.c.size {\n    t.push_str(\" \")\n    t.push_str(b.c[i])\n  }\n  b.c = t.to_s().fields()\n", {}),
+        },
+    },
+    "views": {
+        "desc": "an Array(String) of long Strings, into which a view of one of its own young elements is stored (a view is a small object naming its base)",
+        "ct": "Array(String)", "model": "Array(Int)", "make": VIEWS_MAKE, "target": 1,
+        "prims": {
+            "view": ("a slice of a long element (a view of it) stored into another element",
+                     J + "  k = (j + 1) % b.c.size\n  w = b.c[k]\n  if m[k] >= 0 {\n    b.c[j] = w[0..w.size - 1]\n    m[j] = -m[k] - 1\n  }\n", {}),
+        },
+    },
+    "chr": {
+        "desc": "the Array(String) chars() makes of a text (a fresh buffer the runtime fills)",
+        "ct": "Array(String)", "model": "Array(Int)", "make": CHR_MAKE, "target": 1,
+        "prims": {
+            "chars": ("the container replaced by the chars of its own text",
+                      "  t = Buf.new()\n  for x in b.c {\n    t.push_str(x)\n  }\n  b.c = t.to_s().chars()\n", {}),
         },
     },
     "set": {
