@@ -1232,3 +1232,8 @@ int64_t crash_bus(void) {
   }
   return m[0];
 }
+
+/* ---- the C library's count of the bytes malloc has handed out and not
+ * had back (task_c_memory.av): what a program's C memory holds. */
+#include <malloc.h>
+int64_t ffi_malloc_in_use(void) { return (int64_t)mallinfo2().uordblks; }

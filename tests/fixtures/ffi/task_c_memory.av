@@ -1,0 +1,84 @@
+// What a spawn leaves in C memory once its task is done: nothing,
+// joined or not. 20,000 tasks are spawned inside an outer task and never
+// joined, so the outer task's join returns once every one of them has
+// ended (a task completes when every task it spawned has); then 128 tasks
+// trap, each joined twice (the second join gives the same TaskError) and
+// dropped, and 128 more trap and are never joined. The C library's count
+// of allocated bytes (mallinfo2, through ffi.c) is read before and after each phase:
+// once a never-joined task's C record lived until the process ended
+// (about 200 bytes a task) and a trap's record and text stayed in C
+// memory with its handle. Prints three lines "... freed: true", and the
+// trap lines on standard error.
+
+lib ffi {
+  fun ffi_malloc_in_use: Int
+}
+
+fn in_use: Int {
+  ffi.ffi_malloc_in_use()
+}
+
+fn idle(n: Int): Int {
+  n + 1
+}
+
+fn at(xs: Array(Int), i: Int): Int {
+  xs[i]
+}
+
+// 1 when both joins of h give a TaskError, and the same one.
+fn twice_same(h: JoinHandle(Int)): Int {
+  v = h.join() else e {
+    w = h.join() else f {
+      if f.what == e.what && f.site == e.site {
+        return 1
+      }
+      return 0
+    }
+    return w - w
+  }
+  v - v
+}
+
+fn main {
+  // The pool's threads and the runtime's first records, made before the
+  // first reading.
+  warm = spawn {
+    for i in 0..64 {
+      spawn { idle(i) }
+    }
+    0
+  }
+  _ = warm.join()
+  before = in_use()
+  outer = spawn {
+    for i in 0..20000 {
+      spawn { idle(i) }
+    }
+    0
+  }
+  _ = outer.join()
+  grew = in_use() - before
+  puts("never-joined tasks freed: ${grew < 400000}")
+  xs = [1, 2, 3]
+  before = in_use()
+  same = 0
+  for i in 0..128 {
+    k = i
+    h = spawn { at(xs, k - k + 10) }
+    same += twice_same(h)
+  }
+  grew = in_use() - before
+  puts("joined traps freed: ${grew < 8000 && same == 128}")
+  before = in_use()
+  outer2 = spawn {
+    for i in 0..128 {
+      k = i
+      spawn { at(xs, k - k + 10) }
+    }
+    0
+  }
+  _ = outer2.join()
+  grew = in_use() - before
+  puts("never-joined traps freed: ${grew < 8000}")
+}

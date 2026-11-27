@@ -61,17 +61,15 @@ typedef void (*avant_par_fn)(avant_int, void *);
 typedef struct AvantTask {
   avant_task_fn fn;
   void *arg;
-  avant_int result;
   int done;
   pthread_cond_t done_cv;
+  /* The joins waiting on done_cv now (under pool_mu): the task is freed
+   * by its end when none waits, else by the last of them to wake. */
+  int waiters;
   /* Roots arg (avant_gc_task_root_add) until fn has returned. */
   AvantGcTaskRoot root;
-  /* the block's end on a trap (avant_spawn_f), and the trap that
-   * ended the task (malloc'd, kept for the run: join hands them out as
-   * Strings, and a handle may be joined twice), or null. */
+  /* the block's end on a trap, or null. */
   void (*fail)(void *);
-  char *what;
-  char *site;
   /* Structured completion (under pool_mu): one for the block, plus one
    * per nested task not yet ended; what spawned it (a task, or a
    * .parallel through one of its bodies), counted down when this task
@@ -81,12 +79,26 @@ typedef struct AvantTask {
   struct AvantTask *parent;
   struct ParDone *parent_par;
   struct Job *job;
-  /* A task whose result is not an Int: the handle the generated code
-   * made (with a slot for the result), rooted from the spawn until the
-   * task is done; the block stores its value there (avant_task_handle). */
-  int typed;
+  /* The handle the generated code made (AvantJoinHandle, below), rooted
+   * from the spawn until the task is done: the block stores its value
+   * there (avant_task_handle), a trap leaves its text there, and the
+   * task's end clears its task word. */
   AvantGcTaskRoot hroot;
 } AvantTask;
+
+/* The JoinHandle: a heap object the generated code makes and holds as a
+ * traced reference (compiler/mir/lower_task.av, handle_layout): the
+ * task word (the C task until the task is done, then 0), the trap's text
+ * and site (heap Strings, null until a trap ends the task), then the
+ * block's value, when it has one. The handle holds everything a join
+ * reads once the task is done, so the C task lives only as long as the
+ * task runs and the joins wait: a handle that is never joined costs the
+ * collector one small object, freed with it, and nothing in C memory. */
+typedef struct {
+  struct AvantTask *task;
+  char *what;
+  char *site;
+} AvantJoinHandle;
 
 /* A .parallel call's completion count and condition, and its context's
  * task root: the context is rooted, not pinned, for
@@ -832,26 +844,40 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   return 1;
 }
 
-/* The task t is done (pool_mu held): its block ended and so did every
- * task it spawned. Every join waiting on it wakes (a handle may be
- * joined twice), and what spawned it counts down in turn; the parent's
- * record outlives this call, since the parent is not done before it. */
+/* The task's C record, once it is done and no join waits on it. */
+static void task_free(AvantTask *t) {
+  pthread_cond_destroy(&t->done_cv);
+  free(t);
+}
+
+/* The task t is done (pool_mu held, the thread running: the handle is
+ * read from its root and written): its block ended and so did every
+ * task it spawned. Its handle's task word is cleared (the handle holds
+ * the value and the trap, so every join from now on returns at once),
+ * the handle's root is dropped, every join waiting on it wakes (a
+ * handle may be joined twice), and what spawned it counts down in
+ * turn; the parent's record outlives this call, since the parent is not
+ * done before it. The record is freed here when no join waits on it,
+ * else by the last join to wake (avant_join): a task that is never
+ * joined is freed at its end. */
 static void task_end(AvantTask *t) {
   while (t) {
     AvantTask *up;
     ParDone *par;
+    AvantJoinHandle *hd;
     if (--t->pending > 0) {
       return;
     }
     up = t->parent;
     par = t->parent_par;
     t->done = 1;
-    if (t->typed) {
-      /* The handle lives on as the program holds it: the result is in
-       * it. */
-      avant_gc_task_root_drop(&t->hroot);
-    }
+    hd = (AvantJoinHandle *)t->hroot.obj;
+    hd->task = NULL;
+    avant_gc_task_root_drop(&t->hroot);
     pthread_cond_broadcast(&t->done_cv);
+    if (t->waiters == 0) {
+      task_free(t);
+    }
     if (par) {
       if (--par->remaining == 0) {
         pthread_cond_signal(&par->cv);
@@ -869,10 +895,33 @@ static void par_end(ParDone *par) {
   }
 }
 
+/* A trap ended t's block (the thread running, back at the task's
+ * entry): its text and site go into the handle as heap Strings, which
+ * every join of it reads, and the C copies the trap made are freed. The
+ * copies allocate: the first is a handle across the second, and the
+ * handle is read from its root after both. */
+static void task_keep_trap(AvantTask *t, char *what, char *site) {
+  char *w;
+  char *s;
+  AvantJoinHandle *hd;
+  AVANT_GC_SCOPE(1);
+  w = avant_c_str(what ? what : (char *)"");
+  AVANT_GC_ROOT(0, &w);
+  s = avant_c_str(site ? site : (char *)"");
+  hd = (AvantJoinHandle *)t->hroot.obj;
+  avant_barrier(hd);
+  hd->what = w;
+  hd->site = s;
+  free(what);
+  free(site);
+}
+
 /* A spawned block, on a worker or in place under a nested join: running
  * on entry, native on return. The record is read from its root, which a
  * collection rewrites when the record moves (t->arg is its address at
- * spawn). */
+ * spawn). gc-lint: holds nothing (the task is C memory, and the record
+ * and the handle are read from their roots after every call that may
+ * collect). */
 static void run_task(AvantTask *t) {
   AvantRecover rec;
   AvantRecover *outer = g_recover;
@@ -892,31 +941,30 @@ static void run_task(AvantTask *t) {
   cur_task = t;
   cur_par = NULL;
   if (_setjmp(rec.jb) == 0) {
-    t->result = t->fn(t->arg ? t->root.obj : NULL);
+    (void)t->fn(t->arg ? t->root.obj : NULL);
     g_recover = outer;
   } else {
     /* The block trapped (avant_task_trapped): the task ends here. */
     g_recover = outer;
     recover_end(&rec);
     g_cb_depth = rec.cb;
-    t->result = 0;
-    t->what = rec.what;
-    t->site = rec.site;
+    task_keep_trap(t, rec.what, rec.site);
     if (t->fail && t->arg) {
       t->fail(t->root.obj);
     }
   }
   cur_task = outer_task;
   cur_par = outer_par;
-  avant_gc_native_begin();
   /* The record is the task's until its function returns; from
-   * here it lives only as long as something else names it. */
+   * here it lives only as long as something else names it. The task's
+   * end writes its handle, so it runs before the thread turns native. */
   if (t->arg) {
     avant_gc_task_root_drop(&t->root);
   }
-  pthread_mutex_lock(&pool_mu);
+  avant_gc_lock(&pool_mu);
   task_end(t);
   pthread_mutex_unlock(&pool_mu);
+  avant_gc_native_begin();
 }
 
 /* One .parallel body, on a worker or in place: running on entry, native
@@ -974,9 +1022,8 @@ static void run_par(Job *job) {
 /* A worker is native between jobs (rule 2): it returns to
  * running (a safepoint while a collection is in progress) before it reads
  * the job's heap argument and calls into Avant, and is native again once
- * the function has returned; the root drop and the pool lock that follow
- * touch only C memory and the root list (under the world lock, which the
- * collector holds while it collects). */
+ * the task's end has written its handle (run_task).
+ * gc-lint: holds nothing (the job and its task are C memory). */
 static void run_job(Job *job) {
   avant_gc_native_end();
   if (job->kind == 1) {
@@ -1005,6 +1052,7 @@ static void worker_wait(pthread_cond_t *cv, int (*done)(void *), void *what) {
   pool_kick();
 }
 
+/* gc-lint: holds nothing (the jobs are C memory). */
 static void *worker_main(void *p) {
   (void)p;
   on_worker = 1;
@@ -1048,41 +1096,21 @@ static void *worker_main(void *p) {
  * collector must trace except arg, the capture record, which the task
  * roots (avant_gc_task_root_add, a node in the task,
  * held in place while rooted) from here until its function has returned
- * (run_job drops the root). The record is not pinned: once
+ * (run_task drops the root), and the handle, rooted until the task is
+ * done (task_end). The record is not pinned: once
  * the generated code pinned it and the join unpinned it, so a spawn that
  * was never joined kept its record (and whatever it captured) and a pin
- * entry for the life of the process. The join frees the task. Earlier
- * still the task itself was a heap object pinned here and never unpinned.
+ * entry for the life of the process. The task itself is freed when it is
+ * done and no join waits on it (task_end, avant_join): once the join
+ * freed it, so a task that was never joined kept its C record for the
+ * life of the process. Earlier still the task itself was a heap object
+ * pinned here and never unpinned.
  *
- * The JoinHandle is a small heap object with no references
- * (AVANT_TYPE_BYTES: the task pointer and the result), which the
- * generated code holds as a traced reference (compiler/mir/lower_agg.av,
- * value_agg_ty) and the collector reclaims like any object. The first
- * join waits, frees the task, stores the result and clears the task
- * pointer; every later join returns the stored result at once (future
+ * The handle (AvantJoinHandle) is the generated code's, made before the
+ * spawn. The first join waits; every join after the task is done
+ * returns at once, the value and the trap read from the handle (future
  * semantics). Before C38 the handle was the task itself, so a second
  * join read freed memory and freed it again. */
-typedef struct {
-  AvantTask *task;
-  avant_int result;
-} AvantJoinHandle;
-
-/* a joined task that trapped leaves its trap in the handle's task
- * word, tagged with the low bit (the handle keeps its two words, so a
- * program's allocations are the same as before). */
-typedef struct {
-  char *what;
-  char *site;
-} TaskTrap;
-
-static TaskTrap *handle_trap(AvantJoinHandle *hd) {
-  uintptr_t w = (uintptr_t)hd->task;
-  return (w & 1u) ? (TaskTrap *)(w & ~(uintptr_t)1u) : NULL;
-}
-
-void *avant_spawn(void *fn, void *arg) {
-  return avant_spawn_f(fn, arg, NULL);
-}
 
 /* A new task for fn and its record arg (rooted), with its job; not
  * queued yet. */
@@ -1095,7 +1123,6 @@ static AvantTask *task_new(void *fn, void *arg, void *fail) {
   }
   t->fn = (avant_task_fn)fn;
   t->arg = arg;
-  t->result = 0;
   t->done = 0;
   t->pending = 1;
   t->fail = (void (*)(void *))fail;
@@ -1129,39 +1156,17 @@ static void task_queue(AvantTask *t) {
   enqueue(t->job);
 }
 
-void *avant_spawn_f(void *fn, void *arg, void *fail) {
-  AvantJoinHandle *hd;
-  AvantTask *t;
-  /* gc-lint: holds nothing (arg, the capture record, is a task root from
-   * before the first call that may collect, read from the root after
-   * it). The handle's allocation is the last call. */
-  t = task_new(fn, arg, fail);
-  /* The job is queued before the handle exists: the pool
-   * lock may wait natively (a collection may run there), and the handle
-   * is then allocated last, so this function holds no heap reference
-   * across any collecting call (the record is the task's root). The
-   * task is C memory; the join finds it through the handle. */
-  ensure_pool();
-  avant_gc_lock(&pool_mu);
-  task_queue(t);
-  pthread_mutex_unlock(&pool_mu);
-  hd = (AvantJoinHandle *)avant_alloc(sizeof(AvantJoinHandle), AVANT_TYPE_BYTES);
-  hd->task = t;
-  hd->result = 0;
-  return hd;
-}
-
-/* A spawn whose block's value is not an Int: the generated code made
- * the handle (its first word the task, then a slot for the value, typed
- * so the collector traces it) and the block stores its value there
- * (avant_task_handle) before it returns. The handle is rooted from here
+/* A spawn: handle is the generated code's (the task word, the trap's
+ * two words, then the value's slot), returned once queued; fail, when
+ * not null, is the block's end on a trap (the captures' thaw and the
+ * captured channels' close), called with the record on the worker after
+ * the trap returned to the task's entry. The handle is rooted from here
  * until the task is done, so a dropped handle still takes the value;
  * it is read from its root after the calls that may collect. */
 void *avant_spawn_h(void *fn, void *arg, void *fail, void *handle) {
   AvantTask *t;
   AvantJoinHandle *hd;
   t = task_new(fn, arg, fail);
-  t->typed = 1;
   avant_gc_task_root_add(&t->hroot, handle);
   ensure_pool();
   avant_gc_lock(&pool_mu);
@@ -1172,8 +1177,8 @@ void *avant_spawn_h(void *fn, void *arg, void *fail, void *handle) {
   return hd;
 }
 
-/* The handle of the task this thread runs: where a typed block stores
- * its value. */
+/* The handle of the task this thread runs: where the block stores its
+ * value. */
 void *avant_task_handle(void) {
   return cur_task ? cur_task->hroot.obj : NULL;
 }
@@ -1182,15 +1187,24 @@ static int task_done(void *p) {
   return ((AvantTask *)p)->done;
 }
 
+/* A join of t ends its wait (pool_mu held): the last join to wake on a
+ * task that is done frees it. */
+static void join_woke(AvantTask *t) {
+  if (--t->waiters == 0 && t->done) {
+    task_free(t);
+  }
+}
+
 /* A join on a pool worker (a task joining a task it spawned): the joined
  * task, if no worker took it yet, runs here, in place; else the worker
  * waits for it, giving its run back (worker_wait). pool_mu held, the
  * thread running; hd is rooted by the caller and read again after each
- * call that may collect. */
+ * call that may collect. gc-lint: holds nothing (hd is the caller's
+ * root, read through it). */
 static void join_on_worker(AvantJoinHandle **hdp) {
   for (;;) {
     AvantTask *t = (*hdp)->task;
-    if (!t || handle_trap(*hdp) || t->done) {
+    if (!t) {
       return;
     }
     if (t->job && t->job->queued) {
@@ -1203,14 +1217,18 @@ static void join_on_worker(AvantJoinHandle **hdp) {
       avant_gc_lock(&pool_mu);
       continue;
     }
+    t->waiters++;
     worker_wait(&t->done_cv, task_done, t);
+    join_woke(t);
   }
 }
 
+/* Waits until the handle's task is done; the value and the trap are then
+ * the handle's (avant_join_what, avant_join_site). Returns 0 (an Avant
+ * Int, as the call table has it). */
 avant_int avant_join(void *handle) {
   AvantJoinHandle *hd = (AvantJoinHandle *)handle;
   AvantTask *t;
-  avant_int result;
   if (!hd) {
     return 0;
   }
@@ -1225,46 +1243,24 @@ avant_int avant_join(void *handle) {
   if (on_worker) {
     join_on_worker(&hd);
   }
-  /* hd->task is read again after each wait: a join that finishes first
-   * clears it, and the task is then gone. */
-  while (hd->task && !handle_trap(hd) && !hd->task->done) {
-    avant_gc_cond_wait(&hd->task->done_cv, &pool_mu);
+  /* hd->task is read again after each wait: the task's end clears it,
+   * and the task is then freed by the last join that waited on it. */
+  while ((t = hd->task) != NULL) {
+    t->waiters++;
+    avant_gc_cond_wait(&t->done_cv, &pool_mu);
+    join_woke(t);
   }
-  t = handle_trap(hd) ? NULL : hd->task;
-  if (t) {
-    if (!t->typed) {
-      hd->result = t->result;
-    }
-    hd->task = NULL;
-    if (t->what) {
-      TaskTrap *tt = (TaskTrap *)malloc(sizeof(TaskTrap));
-      if (!tt) {
-        die_task("out of memory");
-      }
-      tt->what = t->what;
-      tt->site = t->site;
-      hd->task = (AvantTask *)((uintptr_t)tt | 1u);
-    }
-  }
-  result = t && t->typed ? 0 : hd->result;
   pthread_mutex_unlock(&pool_mu);
-  if (t) {
-    /* The worker dropped the record's root before it last touched the
-     * task under pool_mu (run_task), so the task can go now. */
-    pthread_cond_destroy(&t->done_cv);
-    free(t);
-  }
-  return result;
+  return 0;
 }
 
 char *avant_join_what(void *handle) {
-  TaskTrap *tt = handle ? handle_trap((AvantJoinHandle *)handle) : NULL;
-  return tt ? tt->what : NULL;
+  return handle ? ((AvantJoinHandle *)handle)->what : NULL;
 }
 
 char *avant_join_site(void *handle) {
-  TaskTrap *tt = handle ? handle_trap((AvantJoinHandle *)handle) : NULL;
-  return tt ? tt->site : (char *)"";
+  char *s = handle ? ((AvantJoinHandle *)handle)->site : NULL;
+  return s ? s : (char *)"";
 }
 
 static int par_done(void *p) {
