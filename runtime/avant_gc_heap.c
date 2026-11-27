@@ -1121,7 +1121,12 @@ int gc_is_heap_payload(void *p, Block **ob, AvantHeader **ol) {
   if (!p || (uintptr_t)p % ALIGN) {
     return 0;
   }
-  if (!heap_offset_mt((uint8_t *)p - sizeof(AvantHeader), &off)) {
+  /* The header's offset in integers: P may be any word a root holds (a
+   * root slot of a Ptr names whatever C put there, such as the small
+   * handle std.regex keeps for an re2c scanner), and a pointer moved
+   * below a small address is undefined in C. */
+  off = (uintptr_t)p - sizeof(AvantHeader) - (uintptr_t)gc_heap.base;
+  if (off >= gc_committed()) {
     return 0;
   }
   g = off >> 3;

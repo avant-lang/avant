@@ -270,7 +270,10 @@ void gc_proof_full_end(void) {
     p->broken = PROOF_THREADS;
   }
   avant_gc_proof_logging = (uint8_t)(p->broken == PROOF_INTACT || (gc_heap.set.verify && p->broken < PROOF_THREADS));
-  if (p->anchors_ok) {
+  /* qsort and bsearch take no null base, even for no element (C's
+   * rule; glibc's declarations say so): an empty list is not sorted or
+   * searched (here and in gc_proof_check). */
+  if (p->anchors_ok && p->anchors_n) {
     qsort(p->anchors, p->anchors_n, sizeof(void *), proof_ptr_cmp);
   }
   if (p->broken == PROOF_INTACT) {
@@ -374,10 +377,13 @@ GcProofWhy gc_proof_check(void) {
   for (i = 0; i < p->cur_n; i++) {
     p->cur[i] = p->cur[i] ? gc_object_payload(p->cur[i], NULL, NULL) : NULL;
   }
-  qsort(p->cur, p->cur_n, sizeof(void *), proof_ptr_cmp);
+  if (p->cur_n) {
+    qsort(p->cur, p->cur_n, sizeof(void *), proof_ptr_cmp);
+  }
   for (i = 0; i < p->miss_n; i++) {
-    if (!bsearch(&p->miss[i], p->cur, p->cur_n, sizeof(void *), proof_ptr_cmp) &&
-        (!p->anchors_ok || bsearch(&p->miss[i], p->anchors, p->anchors_n, sizeof(void *), proof_ptr_cmp))) {
+    if (!(p->cur_n && bsearch(&p->miss[i], p->cur, p->cur_n, sizeof(void *), proof_ptr_cmp)) &&
+        (!p->anchors_ok ||
+         (p->anchors_n && bsearch(&p->miss[i], p->anchors, p->anchors_n, sizeof(void *), proof_ptr_cmp)))) {
       return PROOF_ROOT_LOST;
     }
   }

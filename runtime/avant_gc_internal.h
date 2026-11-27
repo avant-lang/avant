@@ -83,7 +83,12 @@
  * a task root, a pin, a frame slot's own location and the keep list may
  * name the inside of an object (generated code roots a field's or an
  * element's address; runtime C roots what it holds), and are resolved by
- * the start bits (gc_object_payload).
+ * the start bits (gc_object_payload). A frame slot of a Ptr or an
+ * address (compiler/mir/types.av, words: a root word, never a heap
+ * reference word) may hold any value C gave it, a small handle among
+ * them (std.regex keeps an re2c scanner's number in a Ptr(Void)): the
+ * lookups take every root word as an integer until the range test
+ * passes it.
  *
  * What relies on it. The traces classify a field's word by one compare
  * (gc_field_object below: the header's offset from gc_heap.base against
