@@ -955,6 +955,7 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
      * anything is swept or moved. */
     gc_lazy_build_live();
     if (gc_heap.set.verify) {
+      gc_verify_poison_strings(1);
       gc_verify_starts_end();
       if (gc_heap.sticky) {
         gc_verify_sticky_mark();

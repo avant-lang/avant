@@ -618,10 +618,27 @@ static __attribute__((no_sanitize("coverage"))) void inline_check(const AvantHea
   /* A string born tagged (AVANT_FLAG_STRMETA, the runtime's own inline
    * allocation: avant_rt.h, avant_alloc_try_inline) is never zeroed: its
    * caller writes its bytes, or leaves the object behind when it fails
-   * (a refused decode); no sequence that zeroes made it, so its words are
-   * not read for the poison. Every object the inline sequence of
-   * generated code makes is born without the tag. */
+   * (a refused decode), so a poison word in it is no defect of any
+   * sequence (every object the inline sequence of generated code makes is
+   * born without the tag). It is one when the program still holds the
+   * string: its caller left that word unwritten, or wrote it from freed
+   * memory. So such a string is noted with its first poison word, and the
+   * next collection that knows whether it is reached decides
+   * (gc_verify_poison_strings): reached, the program stops; not, it was
+   * garbage, and is forgotten. */
   if (id == AVANT_TYPE_BYTES && (h->flags & AVANT_FLAG_STRMETA)) {
+    for (i = 0; i < nw; i++) {
+      if (w[i] == poison) {
+        if (gc_heap.pstr_n == gc_heap.pstr_cap) {
+          gc_heap.pstr_cap = gc_heap.pstr_cap ? gc_heap.pstr_cap * 2 : 16;
+          gc_heap.pstr = gc_xrealloc(gc_heap.pstr, (size_t)gc_heap.pstr_cap * sizeof(*gc_heap.pstr));
+        }
+        gc_heap.pstr[gc_heap.pstr_n].obj = (void *)w;
+        gc_heap.pstr[gc_heap.pstr_n].word = (uint32_t)i;
+        gc_heap.pstr_n++;
+        break;
+      }
+    }
     return;
   }
   for (i = 0; i < nw; i++) {

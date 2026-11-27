@@ -2028,6 +2028,19 @@ typedef struct GcHeap {
 
   /* avant_gc_stats.c. */
   GcCounters ctr;
+
+  /* The check modes (avant_gc_alloc.c, inline_check; avant_gc_verify.c,
+   * gc_verify_poison_strings): the strings the runtime's inline path
+   * made that held the hole's poison when their run was read, each with
+   * the first such word's index, waiting for a collection to say whether
+   * the program still holds them. Last in the struct, so no other
+   * field's offset depends on it. */
+  struct GcPoisonStr {
+    void *obj;
+    uint32_t word;
+  } *pstr;
+  uint32_t pstr_n;
+  uint32_t pstr_cap;
 } GcHeap;
 
 extern GcHeap gc_heap;
@@ -2575,6 +2588,7 @@ void gc_verify_no_stale_marks(void);
 void gc_verify_remembered(void);
 void gc_verify_defrag(void);
 void gc_verify_sticky(void);
+void gc_verify_poison_strings(int full);
 void gc_verify_lost(void);
 void gc_verify_init(void);
 void gc_verify_begin(int full);
