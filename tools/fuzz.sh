@@ -46,7 +46,7 @@
 # --minimize runs libFuzzer's merge over OUT/TARGET/corpus and the
 # checked-in corpus into a fresh directory that replaces
 # tests/fuzz/TARGET/corpus/ (each file named by its sha1, the smallest
-# set that keeps every edge); the suite's replay
+# set that keeps every edge, FUZZ_MERGE_ARGS below); the suite's replay
 # (tests/cases/test_fuzz_corpus.av) runs every file of it.
 #
 # frontend: tests/fuzz/frontend/mutate.py (its head says what it does).
@@ -60,6 +60,10 @@
 #   FUZZ_MAX_LEN   libFuzzer's -max_len (default 4096)
 #   FUZZ_TIMEOUT   seconds one input may take (default 10)
 #   FUZZ_ARGS      more libFuzzer flags, space-separated
+#   FUZZ_MERGE_ARGS  --minimize's merge flags (default -use_counters=0:
+#                  an input is kept for a new edge, not for a new hit
+#                  count of one: the JSON target's corpus is 80 KB so, 2.9 MB
+#                  with the counts)
 # AddressSanitizer runs with a 16 MB quarantine (its default 256 MB made a
 # 2.5-million-input run's peak 1 GB; the collector's heap is not the
 # sanitizer's) and without the leak check (the collector frees, not free).
@@ -165,23 +169,42 @@ if [ "$action" = minimize ]; then
   new=$w/minimized
   rm -rf "$new" && mkdir -p "$new" || exit 2
   # shellcheck disable=SC2086
-  (cd "$w" && env $mode_env ./target -merge=1 -max_len="${FUZZ_MAX_LEN:-4096}" -timeout="${FUZZ_TIMEOUT:-10}" -rss_limit_mb="${FUZZ_RSS_MB:-2048}" "$new" "$w/corpus" $seeds) > "$w/minimize.log" 2>&1 < /dev/null
+  (cd "$w" && env $mode_env ./target -merge=1 ${FUZZ_MERGE_ARGS--use_counters=0} -max_len="${FUZZ_MAX_LEN:-4096}" -timeout="${FUZZ_TIMEOUT:-10}" -rss_limit_mb="${FUZZ_RSS_MB:-2048}" "$new" "$w/corpus" $seeds) > "$w/minimize.log" 2>&1 < /dev/null
   rc=$?
   if [ $rc -ne 0 ]; then
     echo "fuzz.sh: the merge failed ($rc); the end of $w/minimize.log:" >&2
     tail -20 "$w/minimize.log" >&2
     exit 1
   fi
-  # An input with eight bytes 0xdb in a row is left out: the collector's
+  # An input that makes the target hold eight bytes 0xdb in a row (in
+  # the input, or in what it decodes to) is left out: the collector's
   # check modes take such a word for an unzeroed payload (the kit's C half
-  # says why), and the suite replays the corpus in them.
-  python3 -I -c '
-import os, sys
-d = sys.argv[1]
-for n in os.listdir(d):
-    if b"\xdb" * 8 in open(os.path.join(d, n), "rb").read():
-        os.remove(os.path.join(d, n))
-' "$new"
+  # says why), and the suite replays the corpus in them. Each kept input
+  # runs once under AVANT_GC_VERIFY=1; one that stops with that message
+  # is dropped, one that fails otherwise is a finding and stops here.
+  python3 -I - "$w/target" "$new" <<'EOF'
+import os, subprocess, sys
+target, d = sys.argv[1:]
+dropped = 0
+for n in sorted(os.listdir(d)):
+    f = os.path.join(d, n)
+    if b"\xdb" * 8 in open(f, "rb").read():
+        os.remove(f)
+        dropped += 1
+        continue
+    env = dict(os.environ, AVANT_GC_VERIFY="1")
+    p = subprocess.run([target, f], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    if p.returncode != 0:
+        if b"payload word it did not zero" in p.stdout:
+            os.remove(f)
+            dropped += 1
+        else:
+            sys.stderr.write("fuzz.sh: %s fails under AVANT_GC_VERIFY=1:\n%s\n" % (f, p.stdout[-2000:].decode("utf-8", "replace")))
+            sys.exit(1)
+if dropped:
+    print("fuzz.sh: %d inputs left out (eight bytes 0xdb under the check modes)" % dropped)
+EOF
+  [ $? -eq 0 ] || exit 1
   rm -rf "$src/corpus.part" && cp -r "$new" "$src/corpus.part" && rm -rf "$src/corpus" && mv "$src/corpus.part" "$src/corpus" || exit 2
   n=$(ls "$src/corpus" | wc -l)
   bytes=$(du -sb "$src/corpus" | cut -f1)

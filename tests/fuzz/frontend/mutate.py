@@ -145,7 +145,7 @@ def mutate(rng, files, pool, max_nest):
             if vals:
                 i = vals[rng.randrange(len(vals))]
             o, c = NESTS[rng.randrange(len(NESTS))]
-            depth = rng.choice([8, 64, 300, 1000, max_nest])
+            depth = rng.choice([8, 64, 300, 990, 1000, max_nest])
             toks[i] = o * depth + toks[i] + c * depth
     return name, b"".join(toks)
 
