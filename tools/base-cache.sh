@@ -42,7 +42,11 @@
 # or of the harness BASE_CACHE_LANGARENA names (a langarena/ directory,
 # such as the base's own copy when this checkout's tasks use a spelling
 # the base does not know), of LangArena/run.js beside the checkout, and of
-# the counting method tools/la-count.sh --method names; another harness, or
+# the counting method tools/la-count.sh --method names, and of LL_LA_CPU
+# when it is set (the stitched programs' .ll taken at that x86-64 level, `__emit-ll
+# --cpu=LEVEL`: LangArena builds them at v3, and the tile's shape depends on
+# the level; the base's C' must accept the option, or it refuses every
+# program, which the part records as refused.txt); another harness, or
 # counts taken another way, is another part):
 #   avant/langarena/      the harness, copied; avant/langarena/tmp/ holds
 #                         the 50 programs stitched for the prod run (the
@@ -225,7 +229,7 @@ build_entry() {
   (cd "$e/avant" && timeout -k 10 1500 sh tools/letters.sh runtime b c-llvm < /dev/null > "$log" 2>&1) || fail "$log" "the letters of $tree did not build"
   t1=$(now); echo "letters: $(secs "$t0" "$t1") s" >> "$e/MANIFEST"
   (cd "$e/avant" && find examples tests/fixtures tests/cases tests/probe_matrix.av compiler/main.av -name '*.av' 2>/dev/null | LC_ALL=C sort) > "$e/list.txt"
-  timeout -k 10 1800 sh "$here/ll-digests.sh" "$e/avant" "$e/list.txt" "$e/ll.tsv" < /dev/null >> "$log" 2>&1 || fail "$log" "the corpus's __emit-ll failed"
+  LL_CPU= timeout -k 10 1800 sh "$here/ll-digests.sh" "$e/avant" "$e/list.txt" "$e/ll.tsv" < /dev/null >> "$log" 2>&1 || fail "$log" "the corpus's __emit-ll failed"
   t2=$(now); echo "corpus: $(wc -l < "$e/ll.tsv") programs, $(secs "$t1" "$t2") s" >> "$e/MANIFEST"
   timeout -k 10 1800 sh "$here/gcstats.sh" "$e/avant" "$e/gcstats" < /dev/null >> "$log" 2>&1 || fail "$log" "a GC-statistics fixture did not compile"
   t3=$(now); echo "gcstats: $(ls "$e/gcstats" | grep -c '\.\(out\|err\)$') files, $(secs "$t2" "$t3") s" >> "$e/MANIFEST"
@@ -246,7 +250,7 @@ la_digest() {
     # How la-count.sh takes a count, and how ll-digests.sh writes the
     # programs' places: counts or digests taken another way are another part.
     sh "$here/la-count.sh" --method
-    sh "$here/ll-digests.sh" --method
+    LL_CPU=${LL_LA_CPU:-} sh "$here/ll-digests.sh" --method
   } | sha256sum | cut -c1-12
 }
 
@@ -284,9 +288,9 @@ EOF
   ls "$p/args" | LC_ALL=C sort | sed 's/$/.av/' > "$p/list.txt"
   t1=$(now); echo "stitch: $n programs, $(secs "$t0" "$t1") s" >> "$p/MANIFEST"
   tmp=$p/avant/langarena/tmp
-  timeout -k 10 1800 sh "$here/ll-digests.sh" "$e/avant" "$p/list.txt" "$p/ll.tsv" "$tmp" < /dev/null >> "$log" 2>&1 || fail "$log" "the stitched programs' __emit-ll failed"
+  LL_CPU=${LL_LA_CPU:-} timeout -k 10 1800 sh "$here/ll-digests.sh" "$e/avant" "$p/list.txt" "$p/ll.tsv" "$tmp" < /dev/null >> "$log" 2>&1 || fail "$log" "the stitched programs' __emit-ll failed"
   (cd "$p/avant" && find langarena/tasks -name '*.av' | LC_ALL=C sort) > "$p/tasks-list.txt"
-  timeout -k 10 1800 sh "$here/ll-digests.sh" "$e/avant" "$p/tasks-list.txt" "$p/tasks.tsv" "$p/avant" < /dev/null >> "$log" 2>&1 || fail "$log" "the task files' __emit-ll failed"
+  LL_CPU= timeout -k 10 1800 sh "$here/ll-digests.sh" "$e/avant" "$p/tasks-list.txt" "$p/tasks.tsv" "$p/avant" < /dev/null >> "$log" 2>&1 || fail "$log" "the task files' __emit-ll failed"
   t2=$(now); echo "ll: $(secs "$t1" "$t2") s" >> "$p/MANIFEST"
   if ! timeout -k 10 3600 sh "$here/la-count.sh" "$e/avant" "$p" "$p/ins.tsv" < /dev/null >> "$log" 2>&1; then
     # A program this tree's C' refuses (its __emit-ll in ll.tsv failed too:

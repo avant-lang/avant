@@ -170,7 +170,9 @@ __emit-ll)
   me=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
   # a spelling only a checkout with lib/spell knows (an older tree refuses it)
   if grep -q NEWSPELL "$1" && [ ! -f "$me/lib/spell" ]; then echo "error: unknown spelling NEWSPELL in $(pwd -P)/$1"; exit 1; fi
-  { echo "; compiler $V"; echo "; source $(pwd -P)/$1"; sed "s#^// file: $me/#// file: #" "$1"; } > "$2" ;;
+  { echo "; compiler $V"; echo "; source $(pwd -P)/$1"; sed "s#^// file: $me/#// file: #" "$1"; } > "$2"
+  # a level named after the output (`--cpu=LEVEL`) shapes the .ll
+  if [ -n "${3:-}" ]; then echo "; level $3" >> "$2"; fi ;;
 compile)
   me=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
   if grep -q NEWSPELL "$1" && [ ! -f "$me/lib/spell" ]; then echo "error: unknown spelling NEWSPELL in $(pwd -P)/$1"; exit 1; fi
@@ -382,6 +384,35 @@ mkdir -p "$w/tmp"
 TMPDIR="$w/tmp" sh "$r/tools/neutral.sh" "$e2/avant" "$r" "$w/neutral2" < /dev/null > "$w/neutral2.log" 2>&1
 grep -q '^langarena: files 2 ll-same 2 LL-DIFF 0 ' "$w/neutral2/summary.txt" && [ -z "$(ls "$w/tmp")" ]
 say neutral-default-la $? "$(grep '^langarena' "$w/neutral2/summary.txt" 2>/dev/null); left in TMPDIR: $(ls "$w/tmp" | tr '\n' ' ')"
+
+# 5c. A level for the digests (LL_CPU of ll-digests.sh, LL_LA_CPU of the
+# tools that read the stitched LangArena programs): the stub compiler writes
+# the level it was given into the .ll, so a digest moves with it; unset, the
+# digests are those of every earlier run; the corpus stays at the default
+# level whatever LL_LA_CPU says.
+echo examples/e.av > "$w/cpulist.txt"
+mkdir -p "$w/cpukeep"
+(cd "$r" && sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu0.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v3 LL_KEEP="$w/cpukeep" sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu3.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v3 sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu3b.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v2 sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu2.tsv" < /dev/null)
+(cd "$r" && LL_CPU= sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpue.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v9 sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu9.tsv" < /dev/null > /dev/null 2>&1); rc9=$?
+m0=$(cd "$r" && sh tools/ll-digests.sh --method); m3=$(cd "$r" && LL_CPU=v3 sh tools/ll-digests.sh --method)
+[ "$(cut -f3 "$w/cpu3.tsv")" != "$(cut -f3 "$w/cpu0.tsv")" ] && cmp -s "$w/cpu3.tsv" "$w/cpu3b.tsv" && ! cmp -s "$w/cpu2.tsv" "$w/cpu3.tsv" \
+  && cmp -s "$w/cpu0.tsv" "$w/cpue.tsv" && grep -qx '; level --cpu=v3' "$w/cpukeep/examples_e_av.ll" && [ "$rc9" = 2 ] \
+  && [ "$m3" = "$m0, at --cpu=v3" ] && ! grep -q 'level' "$w/cpu0.tsv"
+say digests-cpu $? "$(cat "$w/cpu0.tsv" "$w/cpu3.tsv" "$w/cpu2.tsv" | cut -c1-60 | tr '\n' ';') rc9=$rc9 [$m0] [$m3]"
+lap3=$(cd "$r" && LL_LA_CPU=v3 sh tools/base-cache.sh --la HEAD 2> "$w/la3.err" < /dev/null); rc=$?
+lap0=$(cd "$r" && sh tools/base-cache.sh --la HEAD 2> /dev/null < /dev/null)
+lape=$(cd "$r" && LL_LA_CPU= sh tools/base-cache.sh --la HEAD 2> /dev/null < /dev/null)
+[ $rc -eq 0 ] && [ -f "$lap3/COMPLETE" ] && [ "$lap3" != "$lap0" ] && [ "$lape" = "$lap0" ] && [ "$(cut -f1,2 "$lap3/ll.tsv")" = "$(cut -f1,2 "$lap0/ll.tsv")" ] \
+  && ! cmp -s "$lap3/ll.tsv" "$lap0/ll.tsv" && cmp -s "$lap3/tasks.tsv" "$lap0/tasks.tsv" \
+  && LL_CPU= sh "$r/tools/ll-digests.sh" "$(dirname "$lap3")/avant" "$(dirname "$lap3")/list.txt" "$w/cpu-corpus.tsv" < /dev/null && cmp -s "$w/cpu-corpus.tsv" "$(dirname "$lap3")/ll.tsv"
+say cache-la-cpu $? "rc=$rc $(basename "$lap3") $(basename "$lap0") $(tail -n 3 "$w/la3.err" | tr '\n' ';')"
+NEUTRAL_CHANGED="$w/changed.txt" LL_LA_CPU=v3 sh "$r/tools/neutral.sh" "$e2" "$r" "$w/neutral3c" < /dev/null > "$w/neutral3c.log" 2>&1; rc=$?
+grep -q '^langarena: files 2 ll-same 2 LL-DIFF 0 ' "$w/neutral3c/summary.txt" && grep -q '^sources: files 13 ll-same 11 ' "$w/neutral3c/summary.txt" && [ $rc -eq 0 ]
+say neutral-cpu-la $? "rc=$rc $(tr '\n' ';' < "$w/neutral3c/summary.txt" 2>/dev/null | cut -c1-300)"
 
 # Sections 16 to 22 need none of 6 to 15's commits: they run at once beside
 # them, in two parts (16 to 19, and 20 to 22, which need none of 16 to 19's
@@ -722,6 +753,16 @@ t=$w/cc25/table.md
   && [ "$(cat "$(ls -d "$w/cc25/01-"*)/goldens.args")" = tests/fixtures/heap/churn.av ] \
   && [ "$(cat "$(ls -d "$w/cc25/03-"*)/goldens.args")" = examples/e.av ]
 say check-goldens-run $? "rc=$rc $(cut -d'|' -f2,6 "$t" | tr '\n' ';' | cut -c1-600) $(tail -n 3 "$w/cc25.log" | tr '\n' ';')"
+# 26. LL_LA_CPU=v3: the LangArena column takes the stitched programs at that
+# level (and the base's part at it), the corpus column stays at the default
+# level; the table moves the same programs, the stitched digests differ.
+echo 'v10' > "$r/compiler/main.av"; g add -A && g commit -q -m 'cpu: the compiler'
+(cd "$r" && CC_REUSE=0 TEST_MAP=none sh tools/change-check.sh HEAD^ HEAD "$w/cc26a" < /dev/null > "$w/cc26a.log" 2>&1); ra=$?
+(cd "$r" && CC_REUSE=0 TEST_MAP=none LL_LA_CPU=v3 sh tools/change-check.sh HEAD^ HEAD "$w/cc26b" < /dev/null > "$w/cc26b.log" 2>&1); rb=$?
+da=$(ls -d "$w/cc26a/01-"*); db=$(ls -d "$w/cc26b/01-"*)
+[ $ra -eq 0 ] && [ $rb -eq 0 ] && cmp -s "$da/corpus.tsv" "$db/corpus.tsv" && ! cmp -s "$da/la.tsv" "$db/la.tsv" \
+  && cmp -s "$da/la.txt" "$db/la.txt" && [ -s "$db/la.txt" ] && cut -d'|' -f8 "$w/cc26b/table.md" | grep -q 'a.av, b.av'
+say check-la-cpu $? "ra=$ra rb=$rb $(cut -d'|' -f8 "$w/cc26b/table.md" | tr '\n' ';') $(tail -n 3 "$w/cc26b.log" | tr '\n' ';')"
 ) > "$w/part-e.out" 2>&1 &
 part_e=$!
 

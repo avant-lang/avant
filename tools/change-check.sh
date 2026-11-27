@@ -49,7 +49,14 @@
 #             message moved, by name, and their count
 #   langarena the 50 LangArena programs as the harness stitches them (the
 #             base cache's LangArena part) through `__emit-ll`: the moved
-#             ones, by name. The base's side is the base compiler on this
+#             ones, by name. LL_LA_CPU=v3 (any level `--cpu` takes) takes
+#             them, and the base cache's part they are compared with, at
+#             that x86-64 level (`__emit-ll --cpu=v3`: LangArena builds at v3,
+#             and the tile's shape depends on the level), so the column
+#             shows the shape the counts below run; unset, the compiler's
+#             default level, as every earlier run; the corpus column stays at
+#             the default level. A base whose compiler does not know the
+#             option refuses every program (its part reads refused.txt). The base's side is the base compiler on this
 #             checkout's langarena/; when the base compiler refuses some of
 #             those programs (this checkout's harness, or its tasks, use a
 #             name or a spelling the base does not know, such as a helper
@@ -382,7 +389,7 @@ for c in $commits; do
   # seed compiler and the tools that compute it.
   ctree=$(git rev-parse "$c^{tree}")
   rkey=$({ echo "change-check row 1"; echo "$ctree"; git rev-parse "$c^^{tree}"; echo "$vtree"; echo "seeds $seeds"
-    echo "map ${tmap:-none} $(sed -n 's/^tree: //p' "${tmap:-/nonexistent}/MANIFEST" 2> /dev/null)"; echo "la $lap $blap"
+    echo "map ${tmap:-none} $(sed -n 's/^tree: //p' "${tmap:-/nonexistent}/MANIFEST" 2> /dev/null)"; echo "la $lap $blap ${LL_LA_CPU:-}"
     cat "$out/state/corpus.tsv" "$out/state/la.tsv" "$out/state/ins.tsv" | sha256sum
     for x in change-check.sh la-count.sh ll-digests.sh test-map.sh la-run.c letters.sh; do sha256sum < "$here/$x" 2> /dev/null; done
     sha256sum < "$seed_abs/avant" 2> /dev/null; sha256sum < "$root/bin/re2c" 2> /dev/null; } | sha256sum | cut -c1-64)
@@ -441,7 +448,7 @@ for c in $commits; do
     { grep -F -x -f "$d/list.txt" "$d/changed.txt"; cut -f1 "$out/state/corpus.tsv" | LC_ALL=C sort > "$d/known.txt"; LC_ALL=C comm -23 "$d/list.txt" "$d/known.txt"; } | LC_ALL=C sort -u > "$d/compile.txt"
   fi
   : > "$d/new.tsv"
-  [ -s "$d/compile.txt" ] && rn "$short corpus" sh "$here/ll-digests.sh" "$work" "$d/compile.txt" "$d/new.tsv" < /dev/null 2>> "$log"
+  [ -s "$d/compile.txt" ] && rn "$short corpus" env LL_CPU= sh "$here/ll-digests.sh" "$work" "$d/compile.txt" "$d/new.tsv" < /dev/null 2>> "$log"
   # The commit's corpus state: the recompiled rows, the rest carried over, the removed dropped.
   awk -F'\t' 'FILENAME == ARGV[1] { n[$1] = $0; next } FILENAME == ARGV[2] { if ($1 in n) print n[$1]; else print; next }' \
     "$d/new.tsv" "$out/state/corpus.tsv" > "$d/carried.tsv"
@@ -461,7 +468,7 @@ for c in $commits; do
   # LangArena: after a rebuild, the stitched programs again.
   if [ $rebuilt = yes ]; then
     ls "$lap/avant/langarena/tmp" | grep '\.av$' | grep -v '\.cfg\.av$' | LC_ALL=C sort > "$d/la-list.txt"
-    rn "$short langarena" sh "$here/ll-digests.sh" "$work" "$d/la-list.txt" "$d/la.tsv" "$lap/avant/langarena/tmp" < /dev/null 2>> "$log"
+    rn "$short langarena" env LL_CPU="${LL_LA_CPU:-}" sh "$here/ll-digests.sh" "$work" "$d/la-list.txt" "$d/la.tsv" "$lap/avant/langarena/tmp" < /dev/null 2>> "$log"
     cmpr "$out/state/la.tsv" "$d/la.tsv" > "$d/la.txt"
     cp "$d/la.tsv" "$out/state/la.tsv"
   else : > "$d/la.txt"; fi

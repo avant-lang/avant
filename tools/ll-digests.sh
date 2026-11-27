@@ -26,11 +26,17 @@
 # LL_JOBS programs at once (default 8); every compile under
 # `timeout -k 5 300`, AVANT_ROOT unset, stdin from /dev/null. LL_KEEP=DIR
 # keeps each normalized .ll and output as DIR/KEY.ll and DIR/KEY.log
-# (KEY the path with `/` and `.` made `_`). Status 0, or 2 on a usage error.
+# (KEY the path with `/` and `.` made `_`). LL_CPU=LEVEL (baseline, v2, v3,
+# v4 or native) takes every .ll at that x86-64 level (`__emit-ll --cpu=LEVEL`:
+# the tile's shape depends on it, and the programs LangArena builds are
+# compiled at v3); unset or empty, the compiler's default level, and the
+# digests are those of every earlier run. The compiler must accept the option
+# (a tree before it was added refuses every program: status 1 and its message
+# in the LOG column). Status 0, or 2 on a usage error.
 set -u
 
 if [ "${1:-}" = --method ]; then
-  echo "ll-digests: DIR, the checkout of a DIR that is a langarena/tmp, and ROOT written as @ROOT@"
+  echo "ll-digests: DIR, the checkout of a DIR that is a langarena/tmp, and ROOT written as @ROOT@${LL_CPU:+, at --cpu=$LL_CPU}"
   exit 0
 fi
 
@@ -45,7 +51,7 @@ if [ "${1:-}" = --one ]; then
   f=$2
   k=$(echo "$f" | tr '/.' '__')
   t=$LLD_TMP/$k
-  (cd "$LLD_DIR" && env -u AVANT_ROOT timeout -k 5 300 "$LLD_ROOT/bin/avant-c-llvm" __emit-ll "$f" "$t.ll" > "$t.log" 2>&1 < /dev/null)
+  (cd "$LLD_DIR" && env -u AVANT_ROOT timeout -k 5 300 "$LLD_ROOT/bin/avant-c-llvm" __emit-ll "$f" "$t.ll" ${LL_CPU:+"--cpu=$LL_CPU"} > "$t.log" 2>&1 < /dev/null)
   rc=$?
   norm "$t.log"
   lg=$(sha256sum < "$t.log" | cut -c1-64)
@@ -72,6 +78,7 @@ case "$LLD_DIR" in */langarena/tmp) LLD_LA=$(dirname "$(dirname "$LLD_DIR")") ;;
 [ -x "$LLD_ROOT/bin/avant-c-llvm" ] || { echo "ll-digests.sh: $LLD_ROOT/bin/avant-c-llvm: no such compiler (build C' first)" >&2; exit 2; }
 if [ -n "${LL_KEEP:-}" ]; then LL_KEEP=$(realpath -m "$LL_KEEP"); mkdir -p "$LL_KEEP" || exit 2; export LL_KEEP; fi
 LLD_TMP=$(mktemp -d "$(dirname "$out")/.ll-digests.XXXXXX") || exit 2
+case "${LL_CPU:-}" in ''|baseline|v2|v3|v4|native) ;; *) echo "ll-digests.sh: LL_CPU is baseline, v2, v3, v4 or native" >&2; exit 2 ;; esac
 export LLD_ROOT LLD_DIR LLD_LA LLD_TMP
 self=$(realpath "$0")
 xargs -P "${LL_JOBS:-8}" -I{} sh "$self" --one {} < "$list" | LC_ALL=C sort > "$out.part"

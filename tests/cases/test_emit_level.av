@@ -1,0 +1,77 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// `__emit-ll` and `dump` take the x86-64 level of the code (--cpu=LEVEL, as
+// `compile` does): the tile's shape depends on it, and the digests of the
+// programs LangArena builds (at v3) are only those of that shape when the
+// .ll and the MIR are taken at it. tests/fixtures/llvm/tiles.av holds the
+// nests whose tile differs between v2 and v3: without the option the .ll and
+// the MIR are the default level's, which is v2's; at v3 both differ; the
+// option spelled `--cpu LEVEL` is the same; a level that does not exist, and
+// any other argument, are refused with a message.
+fn level_jobs(compiler: String, src: String, base: String): Array(HJob) {
+  jobs: Array(HJob) = []
+  for lv in ["", "v2", "v3"] {
+    args: Array(String) = ["__emit-ll", src, "${base}-${lv}.ll"]
+    if lv.size > 0 {
+      args.push("--cpu=${lv}")
+    }
+    jobs.push(HJob.new(compiler, args, "${base}-emit-${lv}.log"))
+  }
+  jobs.push(HJob.new(compiler, ["__emit-ll", src, "${base}-spaced.ll", "--cpu", "v3"], "${base}-emit-spaced.log"))
+  for lv in ["", "v2", "v3"] {
+    args: Array(String) = ["dump", src]
+    if lv.size > 0 {
+      args.push("--cpu=${lv}")
+    }
+    jobs.push(HJob.new(compiler, args, "${base}-dump-${lv}.log"))
+  }
+  jobs.push(HJob.new(compiler, ["__emit-ll", src, "${base}-bad.ll", "--cpu=v9"], "${base}-bad.log"))
+  jobs.push(HJob.new(compiler, ["__emit-ll", src, "${base}-arg.ll", "--foo"], "${base}-arg.log"))
+  jobs.push(HJob.new(compiler, ["dump", src, "--foo"], "${base}-dump-arg.log"))
+  jobs.push(HJob.new(compiler, ["dump", src, "--cpu=v9"], "${base}-dump-bad.log"))
+  jobs
+}
+
+fn test_emit_level(c: Checks) {
+  c.suite("tests/cases/test_emit_level.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    root = avant_test_root()
+    base = "${scratch()}/emit-level-${now_ms()}"
+    jobs = level_jobs(compiler, "${root}/tests/fixtures/llvm/tiles.av", base)
+    run_jobs(jobs)
+    for i in 0..7 {
+      c.eq_int(jobs[i].code, 0, "job ${i}: exits 0")
+    }
+    ll0 = fs.read("${base}-.ll") ?? "?0"
+    ll2 = fs.read("${base}-v2.ll") ?? "?2"
+    ll3 = fs.read("${base}-v3.ll") ?? "?3"
+    lls = fs.read("${base}-spaced.ll") ?? "?s"
+    c.expect(ll0.size > 100 && ll0 == ll2, "__emit-ll: no option is the v2 shape")
+    c.expect(ll3.size > 100 && ll3 != ll2, "__emit-ll --cpu=v3: the v3 shape differs")
+    c.expect(lls == ll3, "__emit-ll --cpu v3 reads as --cpu=v3")
+    m0 = log_text("${base}-dump-.log")
+    m2 = log_text("${base}-dump-v2.log")
+    m3 = log_text("${base}-dump-v3.log")
+    c.expect(m0.size > 100 && m0 == m2, "dump: no option is the v2 shape")
+    c.expect(m3.size > 100 && m3 != m2, "dump --cpu=v3: the v3 shape differs")
+    c.expect(jobs[7].code != 0 && log_text("${base}-bad.log").contains("unknown CPU level v9"), "__emit-ll --cpu=v9: refused with the level named")
+    c.expect(jobs[8].code != 0 && log_text("${base}-arg.log").contains("unknown __emit-ll argument --foo"), "__emit-ll --foo: refused, the argument named")
+    c.expect(jobs[9].code != 0 && log_text("${base}-dump-arg.log").contains("unknown dump argument --foo"), "dump --foo: refused, the argument named")
+    c.expect(jobs[10].code != 0 && log_text("${base}-dump-bad.log").contains("unknown CPU level v9"), "dump --cpu=v9: refused with the level named")
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_emit_level(c)
+  c.finish()
+}
