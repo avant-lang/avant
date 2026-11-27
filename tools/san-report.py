@@ -13,8 +13,8 @@ programs is one line. A leak that the program's own code allocated
 through a binding, as the C boundary's tests do) is counted apart. Prints one line per signature, most reports
 first: the count, the processes, the kind, the frames and one file that
 holds it; then the totals, and the suppressions the sanitizers say they
-used (LeakSanitizer's and ThreadSanitizer's "Suppressions used" blocks;
-UndefinedBehaviorSanitizer counts none). Status 0 when no report is
+used (LeakSanitizer's "Suppressions used" block and ThreadSanitizer's
+"Matched N suppressions" one; UndefinedBehaviorSanitizer counts none). Status 0 when no report is
 left, 1 when one is, 2 on a usage error.
 """
 
@@ -85,10 +85,22 @@ def reports(path):
     found = []
     supp = []
     in_supp = False
+    in_tsan = False
     for i, line in enumerate(lines):
         if "Suppressions used:" in line:
             in_supp = True
             continue
+        if "ThreadSanitizer: Matched " in line:
+            # ThreadSanitizer's own form: `Matched N suppressions (pid=P):`
+            # then one `COUNT PATTERN` line for each pattern it matched.
+            in_tsan = True
+            continue
+        if in_tsan:
+            m = re.match(r"^\s*(\d+)\s+(\S.*)$", line)
+            if m:
+                supp.append((m.group(2).strip(), int(m.group(1))))
+                continue
+            in_tsan = False
         if in_supp:
             m = SUPP.match(line)
             if m:

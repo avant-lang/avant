@@ -16,6 +16,9 @@
 #     suite 2);
 #   san-runner-plain: a runner without the word is called as before;
 #   san-goldens-jobs: the goldens' pool is SAN_SUITE_JOBS;
+#   report-tsan-suppressed: tools/san-report.py counts the suppressions
+#     ThreadSanitizer says it matched (`Matched N suppressions`, then `COUNT
+#     PATTERN`), as it counts LeakSanitizer's;
 #   seam-out-tracked, seam-out-root: tools/http-seam.sh refuses an OUT that
 #     holds a tracked file or is the checkout;
 #   seam-out-untracked, seam-out-outside: it accepts an OUT inside the
@@ -96,6 +99,14 @@ ss gj address SAN_SUITE_STEPS="goldens la" SAN_SUITE_JOBS=6
 got=$(tr '\n' ';' < "$w/gj.calls" 2> /dev/null)
 [ "$got" = "goldens vmem=0 jobs=6;la vmem=0 jobs=6;" ]
 say san-goldens-jobs $? "$got"
+
+# tools/san-report.py: ThreadSanitizer's matched suppressions.
+mkdir -p "$w/rep/a" || exit 2
+printf 'ThreadSanitizer: Matched 1 suppressions (pid=1):\n1 race:avant_out_whole\n' > "$w/rep/a/tsan.1"
+printf 'ThreadSanitizer: Matched 2 suppressions (pid=2):\n2 race:avant_out_whole\n1 race:other\n' > "$w/rep/a/tsan.2"
+got=$(python3 -I "$root/tools/san-report.py" "$w/rep/a" 2>&1 | grep -v '^reports: ' | tr -s ' ' | tr '\n' ';')
+[ "$got" = "suppressed: 3 race:avant_out_whole;suppressed: 1 race:other;" ]
+say report-tsan-suppressed $? "$got"
 
 # tools/http-seam.sh: where OUT may lie.
 s=$w/seam
