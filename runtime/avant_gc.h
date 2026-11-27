@@ -440,8 +440,34 @@ static inline uint16_t avant_hdr_flags(const AvantHeader *h) {
   return __atomic_load_n(&h->flags, __ATOMIC_RELAXED);
 }
 
+/* Whether any bit of MASK (of the flags' low byte) is set in H's flags:
+ * the relaxed load above and its test, written on x86-64 as the one test
+ * of memory a plain read compiled to (clang folds no atomic load into a
+ * test: the `movzwl` and `test` cost the runtime's element stores, whose
+ * barrier test this is, one instruction each). An aligned byte load is
+ * single-copy atomic on x86-64, and an assembly operand is no access of
+ * C's, so this is no data race either. Under ThreadSanitizer it is the
+ * atomic load itself, which the tool sees. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define AVANT_HDR_TEST_ATOMIC 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__) || !defined(__x86_64__)
+#define AVANT_HDR_TEST_ATOMIC 1
+#endif
+static inline int avant_hdr_low_any(const AvantHeader *h, uint8_t mask) {
+#ifdef AVANT_HDR_TEST_ATOMIC
+  return (avant_hdr_flags(h) & mask) != 0;
+#else
+  int r;
+  __asm__("testb %2, %1" : "=@ccnz"(r) : "m"(*(const uint8_t *)&h->flags), "i"(mask));
+  return r;
+#endif
+}
+
 static inline void avant_barrier_slot_young(void *obj, void *slot) {
-  if (!(avant_hdr_flags(avant_header(obj)) & 0x30u)) {
+  if (!avant_hdr_low_any(avant_header(obj), 0x30u)) {
     avant_barrier_slot(obj, slot);
   }
 }
@@ -461,7 +487,10 @@ extern uint8_t avant_gc_proof_logging;
 __attribute__((visibility("hidden"))) void avant_gc_overwrite_slow(void *obj);
 static inline void avant_gc_overwrite(void *obj) {
   if (__builtin_expect(avant_gc_proof_logging, 0) && obj &&
-      (avant_hdr_flags(avant_header(obj)) & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG)) == AVANT_FLAG_HEAP) {
+      (avant_header(obj)->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG)) == AVANT_FLAG_HEAP) {
+    /* A plain read: the byte is set only while one thread runs (a
+     * second thread breaks the proof and clears it before it runs, under
+     * the handshake), so no other thread changes the flags meanwhile. */
     avant_gc_overwrite_slow(obj);
   }
 }
