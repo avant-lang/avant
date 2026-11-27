@@ -23,8 +23,10 @@
 //   avant run tests/gen/gendiff.av -- reduce FILE OUT
 //       shrinks FILE, a program whose sides disagree, by its structure
 //       (whole statements and blocks, then blocks unwrapped) while the
-//       same two sides still disagree in the same stages: OUT/reduced.av
-//       and OUT/reduce.txt
+//       same two sides still disagree in the same stages (or, for a
+//       program that fails to compile on every side past the front end,
+//       while it still fails at that stage): OUT/reduced.av and
+//       OUT/reduce.txt
 //
 // The bare compile is --release's (compile's default); when its binary is
 // byte-identical to the --release one, its runs are the --release runs and
@@ -130,10 +132,20 @@ fn compile_stage(log: String, status: Int): String {
   "compile"
 }
 
+// The trap lines of a run, sorted. A `.parallel` whose bodies trapped
+// names "the first" body's trap, the first in time, which the order the
+// bodies ran in decides: the line keeps its count and drops that name
+// (every body's own trap line is printed, and compared, already).
 fn sorted_lines(s: String): String {
   ls: Array(String) = []
   for l in s.split("\n") {
     if l.size > 0 {
+      if l.contains(".parallel: ") {
+        if at = l.index_of("; the first: ") {
+          ls.push(l[..at])
+          continue
+        }
+      }
       ls.push(l)
     }
   }
@@ -180,13 +192,19 @@ fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
   // The address space is capped at 8 GiB, so a program that grows without
   // bound fails alone instead of taking the machine's memory (the heap's
   // reservation shrinks to fit; no generated program comes near it).
+  // GEN_RUN_VMEM_KB sets another cap, 0 none: a runtime built with a
+  // sanitizer reserves terabytes of shadow address space at its start.
+  vmem = "ulimit -v ${vmem_kb()}; "
+  if vmem_kb() == 0 {
+    vmem = ""
+  }
   // A stress run collects before every allocation: up to a few hundred
   // times slower than a plain one, so its limit is longer.
   limit = 60
   if env.contains("STRESS") {
     limit = 300
   }
-  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ulimit -v 8388608; cd \"$(dirname \"$1\")\" && timeout -k 5 ${limit} \"$@\" > \"$o\" 2> \"$e\""
+  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ${vmem}cd \"$(dirname \"$1\")\" && timeout -k 5 ${limit} \"$@\" > \"$o\" 2> \"$e\""
   st = sh(script, [o, e, bin])
   s.status = st
   s.out = read_or(o)
@@ -203,6 +221,13 @@ fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
     s.stage = "status"
   }
   s.key = "${s.stage}|${st}|${s.out}|${s.err}"
+}
+
+fn vmem_kb: Int {
+  if v = process.env("GEN_RUN_VMEM_KB") {
+    return v.to_i() ?? 8388608
+  }
+  8388608
 }
 
 fn same_file(a: String, b: String): Bool {
@@ -425,6 +450,13 @@ fn cmd_diff(av: Array(String)): Int {
   keep = (process.env("GEN_KEEP") ?? "") == "1"
   _ = sh("mkdir -p \"$1\"", [out])
   t0 = now_ms()
+  // The process's first String-keyed hash is made here, before the
+  // workers start: when several threads make their first one at once,
+  // the runtime draws its hashing secret in each, and a table made under
+  // one secret is then probed under another (a key it holds is missed
+  // and stored again).
+  first = Hash(String, Int).new()
+  first["workers"] = jobs
   hs: Array(JoinHandle(Array(String))) = []
   for k in 0..jobs {
     part = k
@@ -561,6 +593,11 @@ class Reducer {
     self.tests += 1
     src = "${dir}/cand.av"
     _ = fs.write(src, "${ls.join("\n")}\n")
+    if b.size == 0 {
+      // One side that fails to compile: it still fails at that stage.
+      one = all_sides(compiler, src, dir, [a])
+      return one.all.size == 1 && one.all[0].stage == a_stage
+    }
     sides = all_sides(compiler, src, dir, [a, b])
     if sides.all.size < 2 {
       return false
@@ -601,7 +638,8 @@ fn cmd_reduce(av: Array(String)): Int {
       found = true
     }
   }
-  if !found {
+  compile_failed = ref.stage != "front" && sides.compiles[0].stage != "ok"
+  if !found && !compile_failed {
     puts("gendiff reduce: every side agrees (${ref.stage}); nothing to reduce")
     return 1
   }
@@ -609,9 +647,11 @@ fn cmd_reduce(av: Array(String)): Int {
   r.compiler = compiler
   r.dir = out
   r.a = ref.name
-  r.b = other.name
   r.a_stage = ref.stage
-  r.b_stage = other.stage
+  if found {
+    r.b = other.name
+    r.b_stage = other.stage
+  }
   ls = text.split("\n")
   while ls.size > 0 && ls[ls.size - 1].size == 0 {
     _ = ls.pop()
@@ -664,7 +704,11 @@ fn cmd_reduce(av: Array(String)): Int {
   }
   final = "${ls.join("\n")}\n"
   _ = fs.write("${out}/reduced.av", final)
-  rep = "sides ${r.a} (${r.a_stage}) and ${r.b} (${r.b_stage}); ${text.split("\n").size} lines reduced to ${ls.size} in ${r.tests} tests\n"
+  what = "sides ${r.a} (${r.a_stage}) and ${r.b} (${r.b_stage})"
+  if r.b.size == 0 {
+    what = "every side failing to compile at ${r.a_stage}"
+  }
+  rep = "${what}; ${text.split("\n").size} lines reduced to ${ls.size} in ${r.tests} tests\n"
   _ = fs.write("${out}/reduce.txt", rep)
   print(rep)
   0

@@ -16,18 +16,21 @@
 # refusals, compile failures, disagreements; the traps by kind; the
 # programs using each feature), results.tsv (one line per program) and,
 # for every program that is not an agreement, p<seed>/ with its source,
-# its compile logs, each side's outputs and sides.txt. Each disagreement is
-# then reduced (tests/gen/gendiff.av's reduce: whole statements and blocks
-# removed, blocks unwrapped, while the same two sides still disagree in
-# the same stages) into OUT/reduced/<seed>/reduced.av; GEN_REDUCE=0 skips
-# that.
+# its compile logs, each side's outputs and sides.txt. Each disagreement,
+# and each program that fails to compile on every side past the front end,
+# is then reduced (tests/gen/gendiff.av's reduce: whole statements and
+# blocks removed, blocks unwrapped, while the same two sides still disagree
+# in the same stages, or the compile still fails at its stage) into
+# OUT/reduced/<seed>/reduced.av; GEN_REDUCE=0 skips that.
 #
 # Settings: GEN_COMPILER, the compiler under test (default bin/avant-c-llvm,
 # C' of tools/letters.sh), which also builds the driver; GEN_JOBS, the
 # programs checked at once (default: LEDGER_CPUS when ledger run granted
-# CPUs, else 4); GEN_KEEP=1 keeps every program's directory.
+# CPUs, else 4); GEN_KEEP=1 keeps every program's directory;
+# GEN_RUN_VMEM_KB, each run's address-space limit in KiB (default 8 GiB;
+# 0 for none, as a runtime built with a sanitizer needs).
 #
-# Cost: about 1.6 CPU-seconds a program on this machine (three compiles in
+# Cost: about 2.7 CPU-seconds a program on this machine (three compiles in
 # the verify mode, AVANT_VERIFY=1, and ten runs; the bare binary is the
 # --release one, byte for byte, and its runs are not repeated).
 #
@@ -56,7 +59,7 @@ AVANT_COMPILER=$compiler "$out/gendiff" diff "$n" "$seed" "$out" "$jobs" < /dev/
 rc=$?
 cat "$out/summary.txt" 2>/dev/null || cat "$out/diff.log"
 if [ "${GEN_REDUCE:-1}" = 1 ] && [ -f "$out/results.tsv" ]; then
-  awk -F'\t' '$3 == "disagree" { print $2 }' "$out/results.tsv" | while read -r s; do
+  awk -F'\t' '$3 == "disagree" || $3 == "compile-failed" { print $2 }' "$out/results.tsv" | while read -r s; do
     d="$out/reduced/$s"
     mkdir -p "$d"
     AVANT_COMPILER=$compiler "$out/gendiff" reduce "$out/p$s/g$s.av" "$d" < /dev/null > "$d/log.txt" 2>&1
