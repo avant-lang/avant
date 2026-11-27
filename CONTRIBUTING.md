@@ -12,6 +12,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Sanitizers and the runtime's coverage](#sanitizers-and-the-runtimes-coverage)
 - [Fuzzing](#fuzzing)
 - [Generated programs: the differential](#generated-programs-the-differential)
+- [The heap-state matrix](#the-heap-state-matrix)
 - [Checking the documentation](#checking-the-documentation)
 - [The HTTP parsing on buffers](#the-http-parsing-on-buffers)
 
@@ -133,6 +134,18 @@ The runtime can be built instrumented, for checking it and never for shipping: `
 | `avant run tests/gen/gendiff.av -- reduce FILE OUT` | shrinks a program whose sides disagree by its structure (whole statements and blocks removed, blocks unwrapped) while the same two sides still disagree in the same stages, or a program that fails to compile on every side past the front end while it still fails at that stage: `OUT/reduced.av` |
 
 `tests/cases/test_gen_diff.av` checks the stage each side names on the programs of `tests/gen/stages/` (each stops at one stage: the front end, the link, a trap, a status of its own), then runs 16 programs from a fixed seed, one check per program (about 46 CPU-seconds on four CPUs, 15 s of wall time; 91 checks).
+
+## The heap-state matrix
+
+A store of a reference can be right in most heap states and wrong in one: a reverse of a large old buffer that moved a young element from a marked card into a clear one was correct everywhere else, and no fixture reached that state until one was written for it. The matrix enumerates the states. A cell is (a primitive that stores, moves or removes a reference: the runtime's stores and moves, such as an element store, push, insert, delete_at, reverse, the sorts, concat, fill, a hash's stores, growth and compaction, a Buf's growth, split and fields; and generated code's stores: an element, a field, a struct copy, a union, an optional, a closure's capture, a task's capture under a `Mutex`, a channel's send) x (the state its container is in when it runs: young, a survivor copied into a survivor block, aged in place in a dense block, old, large and old, pinned, born while the collector retires whole young budgets) x (the stored element young or old). `tools/heap-matrix.py` writes one program per primitive into `tests/fixtures/heap/matrix/` (its head says what each state is and how a program reaches it); each cell is one run, `PROGRAM STATE AGE`. A run puts its container in the state and checks, through `tests/fixtures/heap/matrix/matrix.c` (the object's header flags and address), that it got there where the collector mode makes that state; then it runs eight rounds of the primitive with collections between and compares every value with a model kept in numbers, and prints `ok`.
+
+| Command | What it gives |
+| --- | --- |
+| `python3 tools/heap-matrix.py --write` / `--check` | regenerates the programs / says whether they are what the generator writes (change the generator, never a program) |
+| `python3 tools/heap-matrix.py --list` / `--na` | every cell / the cells left out, with the reason |
+| `sh tools/heap-matrix.sh run OUT [--modes M,M\|all] [--only GLOB]` | every cell (or those matching a glob) compiled by `AVANT_COMPILER` (default C′, linking the runtime `AVANT_ROOT` names) and run under verify and stress, or `all` five collector modes; `OUT/summary.txt` and `OUT/results.tsv` (cell, mode, verdict, why), a log per red run. A run is green when it exits 0, prints exactly `ok` and writes nothing on stderr; the aged and tenured cells' verify runs also need the counter of `AVANT_GC_STATS=1` that shows the collector made their state. About 3 minutes for 990 cells in five modes on four CPUs |
+
+`tests/cases/test_heap_matrix.av` checks the programs are the generator's and runs 237 cells (every primitive with its container old, large and pinned and a young element; aged and tenured for one primitive of each container kind) under `AVANT_GC_VERIFY=1` and `AVANT_GC_STRESS=1` in the suite: about 21 s and 140 CPU-seconds.
 
 ## Checking the documentation
 
