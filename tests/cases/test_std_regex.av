@@ -418,6 +418,22 @@ fn test_std_regex(c: Checks) {
   c.eq_int(counted.count("aa ba"), 2, "count")
   c.eq_int(counted.count("zz"), 0, "count none")
   counted.close()
+  // count is the number of matches `matches` walks, an empty match found
+  // ahead of where the search started included (it was counted twice:
+  // `$` on "ab" counted 2).
+  for pat in ["$", "(?i)$", "x*$", "\\b"] {
+    er = must_compile(c, pat, false, "count of ${pat}")
+    for t in ["ab", "x\n", "\x00\x03", "a b", ""] {
+      walked = 0
+      it = er.matches(t)
+      while m = it.next() {
+        walked += 1
+      }
+      c.eq_int(er.count(t), walked, "count of ${pat} on a text of ${t.size} bytes is the matches walked")
+      c.eq_str(count_of(er.try_count(t)), "count ${walked}", "try_count of ${pat} on a text of ${t.size} bytes is the matches walked")
+    }
+    er.close()
+  }
 
   back = "(a)\\1"
   bref = must_compile(c, back, false, "backref")
