@@ -2025,6 +2025,12 @@ pub class Checker {
           }
         }
       }
+      if target.kind != ex_name && target.kind != ex_field && target.kind != ex_index && target.kind != ex_call {
+        // A literal or an operator's value (`1 = 2`) is no place: it
+        // was accepted here and refused only by the back end.
+        fail(stmt.loc, "cannot assign to this expression")
+        return
+      }
       self.target_expr = target
       place = check_expr(target)
       self.target_expr = nil
