@@ -465,8 +465,12 @@ static int calls(const Exe *e, uintptr_t v, uintptr_t target) {
 }
 
 /* The first word from sp up that is a return address into a function of
- * the program (one that calls target, when target is not 0). */
-static int scan_name(const Exe *e, uintptr_t sp, uintptr_t target, char *out, size_t cap) {
+ * the program (one that calls target, when target is not 0). It reads the
+ * stack's words one by one, past the frames' ends and over any guard
+ * bytes an instrumented build put between a frame's locals, by design:
+ * AddressSanitizer is told not to check these reads (the attribute
+ * changes nothing in the default build). */
+__attribute__((no_sanitize("address"))) static int scan_name(const Exe *e, uintptr_t sp, uintptr_t target, char *out, size_t cap) {
   uintptr_t w;
   uintptr_t page = 0;
   int tries = 0;
