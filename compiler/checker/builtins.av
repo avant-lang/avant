@@ -378,17 +378,6 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
     checker_self.fail(expr.loc, "push_fmt_i is gone: write b.push_str(\"\${n}\")")
     return checker_self.t_void()
   }
-  if expr.callee == "starts_with" {
-    if expr.args.size != 1 {
-      checker_self.fail(expr.loc, "starts_with takes one String")
-      return checker_self.t_bool()
-    }
-    s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
-    if !ty_assignable(s, checker_self.t_string()) {
-      checker_self.fail(expr.args[0].loc, "starts_with expects String")
-    }
-    return checker_self.t_bool()
-  }
   if expr.callee == "to_s" {
     return checker_self.expect_no_args(expr, checker_self.t_string(), "to_s takes no arguments")
   }
@@ -1266,27 +1255,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   checker_self.t_int()
 }
 
-pub fn (checker_self: Checker) check_buf_string(expr: Expr): Ty {
-  if expr.args.size == 2 {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${expr.callee} takes Buf and String")
-      return checker_self.t_void()
-    }
-  } else {
-    checker_self.fail(expr.loc, "${expr.callee} takes Buf and String")
-    return checker_self.t_void()
-  }
-  buf = checker_self.check_expr(expr.args[0])
-  if !buf.is_buf() {
-    checker_self.fail(expr.args[0].loc, "${expr.callee} expects Buf")
-  }
-  s = checker_self.check_expr_as(expr.args[1], checker_self.t_string())
-  if !ty_assignable(s, checker_self.t_string()) {
-    checker_self.fail(expr.args[1].loc, "${expr.callee} expects String")
-  }
-  checker_self.t_void()
-}
-
 pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
   if expr.callee == "now_us" {
     if expr.args.size == 0 {
@@ -1374,25 +1342,3 @@ pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
   nil
 }
 
-pub fn (checker_self: Checker) check_i32_bytes_to_str(expr: Expr): Ty {
-  if expr.args.size == 1 {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "bytes_to_str takes Array(Int)")
-      return checker_self.t_string()
-    }
-  } else {
-    checker_self.fail(expr.loc, "bytes_to_str takes Array(Int)")
-    return checker_self.t_string()
-  }
-  got = checker_self.check_expr(expr.args[0])
-  ok = false
-  if got.is_array() {
-    if e = got.inner, e.is_int() {
-      ok = true
-    }
-  }
-  if !ok {
-    checker_self.fail(expr.args[0].loc, "bytes_to_str expects Array(Int)")
-  }
-  checker_self.t_string()
-}
