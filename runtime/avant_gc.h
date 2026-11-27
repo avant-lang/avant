@@ -211,7 +211,7 @@
  *     avant_argv, avant_sys_list                   C (array filled in
  *                                                  place)
  *     io dup_bytes, avant_llvm.c avant_string      N (C memory)
- *     avant_spawn (avant_task.c)                   C (the record is a
+ *     avant_spawn_h (avant_task.c)                 C (the record is a
  *                                                  task root, added
  *                                                  before the first
  *                                                  collecting call, read
@@ -529,7 +529,7 @@ __attribute__((visibility("hidden"))) void avant_gc_moved(void *obj);
 __attribute__((visibility("hidden"))) void *avant_gc_verify_paged(void *old, uint64_t nbytes, int move);
 
 /* Task roots: a spawned task's capture record
- * is rooted by the task, from avant_spawn until the task's function has
+ * is rooted by the task, from avant_spawn_h until the task's function has
  * returned, instead of pinned by the generated code until the join. A
  * root is a node in the task's own C memory (O(1) to add and drop, no
  * pin entry); every collection traces OBJ from it and rewrites the root
