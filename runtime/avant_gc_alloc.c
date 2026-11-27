@@ -628,7 +628,9 @@ static __attribute__((no_sanitize("coverage"))) void inline_check(const AvantHea
   }
 }
 
-static __attribute__((noinline)) void inline_walk(uint8_t *lo, uint8_t *hi) {
+/* Not instrumented for a fuzzer's coverage either: inline_check is
+ * inlined here, and its compare with the poison with it. */
+static __attribute__((noinline, no_sanitize("coverage"))) void inline_walk(uint8_t *lo, uint8_t *hi) {
   const int check = gc_heap.set.verify | gc_heap.set.stress;
   uint8_t *p = lo;
   uint64_t n = 0;
