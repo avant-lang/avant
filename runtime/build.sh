@@ -66,7 +66,9 @@ if [ -n "$san" ]; then
       # any C compiler links it (a test's own CC wrapper around gcc).
       pr=$("$cc" -print-runtime-dir)/libclang_rt.profile.a
       [ -f "$pr" ] || { echo "runtime/build.sh: --sanitize=coverage needs $pr (clang's compiler-rt)" >&2; exit 1; }
-      san_cflags="-fprofile-instr-generate -fcoverage-mapping"; san_link="$pr -Wl,-u,__llvm_profile_runtime" ;;
+      # AVANT_COVERAGE_COUNTS: the fault handler writes the counts of a
+      # process that ends in it, which never reaches the exit that would.
+      san_cflags="-fprofile-instr-generate -fcoverage-mapping -DAVANT_COVERAGE_COUNTS"; san_link="$pr -Wl,-u,__llvm_profile_runtime" ;;
     fuzzer)
       # The driver is the program's own (LLVMFuzzerRunDriver from a C
       # shim), so the link takes libFuzzer without its main.

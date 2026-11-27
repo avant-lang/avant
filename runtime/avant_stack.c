@@ -335,8 +335,11 @@ static int exe_has(const Exe *e, uintptr_t pc) {
 /* The name of the program's own function holding pc (an `av.` symbol
  * that is not the compiler's helper, or main, which is the program's),
  * shown as written: `av.mod/depth` is `depth`, `av.mod/Node.clone` is
- * `Node.clone`. 0 when pc is in no such function. */
-static int exe_name(const Exe *e, uintptr_t pc, char *out, size_t cap) {
+ * `Node.clone`. 0 when pc is in no such function; then [*lo, *hi) is the
+ * function of another name that holds pc, when the symbol table has one
+ * with its size (left as it was otherwise), so a caller can pass over
+ * that function's other addresses without reading the table again. */
+static int exe_name_in(const Exe *e, uintptr_t pc, char *out, size_t cap, uintptr_t *lo, uintptr_t *hi) {
   Elf64_Sym syms[64];
   uint64_t a = (uint64_t)(pc - e->bias);
   uint64_t off;
@@ -371,12 +374,13 @@ static int exe_name(const Exe *e, uintptr_t pc, char *out, size_t cap) {
         memcpy(out, "main", 5);
         return cap > 5;
       }
-      if (strncmp(nm, "av.", 3) != 0) {
-        return 0;
-      }
       p = strrchr(nm, '/');
       p = p ? p + 1 : nm + 3;
-      if (strncmp(p, "__avant", 7) == 0) {
+      if (strncmp(nm, "av.", 3) != 0 || strncmp(p, "__avant", 7) == 0) {
+        if (s->st_size) {
+          *lo = (uintptr_t)s->st_value + e->bias;
+          *hi = *lo + (uintptr_t)s->st_size;
+        }
         return 0;
       }
       for (k = 0; p[k] && p[k] != '#' && k < cap - 1; k++) {
@@ -387,6 +391,11 @@ static int exe_name(const Exe *e, uintptr_t pc, char *out, size_t cap) {
     }
   }
   return 0;
+}
+
+static int exe_name(const Exe *e, uintptr_t pc, char *out, size_t cap) {
+  uintptr_t lo = 0, hi = 0;
+  return exe_name_in(e, pc, out, cap, &lo, &hi);
 }
 
 static uintptr_t ctx_pc(void *ucv) {
@@ -469,10 +478,21 @@ static int calls(const Exe *e, uintptr_t v, uintptr_t target) {
  * stack's words one by one, past the frames' ends and over any guard
  * bytes an instrumented build put between a frame's locals, by design:
  * AddressSanitizer is told not to check these reads (the attribute
- * changes nothing in the default build). */
+ * changes nothing in the default build). Each lookup reads the symbol
+ * table, so at most SCAN_TRIES functions are looked up; a word into a
+ * function already found to be of another name (the C library's
+ * formatting, a sanitizer's interceptors, a C library linked in, whose
+ * frames hold many such words) is passed over without a lookup and
+ * without counting as one (the last SCAN_SEEN such functions are kept). */
+#define SCAN_TRIES 64
+#define SCAN_SEEN 32
 __attribute__((no_sanitize("address"))) static int scan_name(const Exe *e, uintptr_t sp, uintptr_t target, char *out, size_t cap) {
   uintptr_t w;
   uintptr_t page = 0;
+  uintptr_t seen_lo[SCAN_SEEN];
+  uintptr_t seen_hi[SCAN_SEEN];
+  int nseen = 0;
+  int next = 0;
   int tries = 0;
   /* Below st_lo is the guard (a thread's, mapped but not readable) or
    * nothing yet (the main thread's); above it, a page may still be
@@ -481,8 +501,10 @@ __attribute__((no_sanitize("address"))) static int scan_name(const Exe *e, uintp
     sp = st_lo;
   }
   sp &= ~(uintptr_t)7;
-  for (w = sp; w + 8 <= st_hi && w < sp + SCAN_WORDS * 8 && tries < 64; w += 8) {
+  for (w = sp; w + 8 <= st_hi && w < sp + SCAN_WORDS * 8 && tries < SCAN_TRIES; w += 8) {
     uintptr_t v;
+    uintptr_t lo = 0, hi = 0;
+    int j;
     if ((w & ~(uintptr_t)4095) != page) {
       page = w & ~(uintptr_t)4095;
       if (!page_mapped(page)) {
@@ -491,10 +513,24 @@ __attribute__((no_sanitize("address"))) static int scan_name(const Exe *e, uintp
       }
     }
     v = *(const uintptr_t *)w;
-    if (exe_has(e, v) && (!target || calls(e, v, target))) {
-      tries++;
-      if (exe_name(e, v, out, cap)) {
-        return 1;
+    if (!exe_has(e, v) || (target && !calls(e, v, target))) {
+      continue;
+    }
+    for (j = 0; j < nseen && !(v >= seen_lo[j] && v < seen_hi[j]); j++) {
+    }
+    if (j < nseen) {
+      continue;
+    }
+    tries++;
+    if (exe_name_in(e, v, out, cap, &lo, &hi)) {
+      return 1;
+    }
+    if (hi > lo) {
+      seen_lo[next] = lo;
+      seen_hi[next] = hi;
+      next = (next + 1) % SCAN_SEEN;
+      if (nseen < SCAN_SEEN) {
+        nseen++;
       }
     }
   }
@@ -548,15 +584,34 @@ static int old_foreign(const struct sigaction *o) {
   return o->sa_handler != SIG_DFL && o->sa_handler != SIG_IGN && o->sa_handler != avant_tmp_crash_handler();
 }
 
+/* A runtime built for coverage (runtime/build.sh --sanitize=coverage)
+ * writes a process's counts at its exit, which a process ending here
+ * never reaches: the fault paths write them themselves, last, so the
+ * cleanup's own code is counted too. Only for a fault in the
+ * executable's code: in the C library (a failed check of malloc's, which
+ * aborts with its lock held) the profile's writer, which allocates, could
+ * wait for good. The default build has no such call. */
+#ifdef AVANT_COVERAGE_COUNTS
+int __llvm_profile_write_file(void);
+static void crash_counts(int in_exe) {
+  if (in_exe) {
+    (void)__llvm_profile_write_file();
+  }
+}
+#else
+#define crash_counts(in_exe) ((void)(in_exe))
+#endif
+
 /* The default action, after the private directory's cleanup (its own
  * handler is not installed when this one was there first), as that
  * handler does it: the signal raised again stays pending until this
  * handler returns, and then ends the process with the default action
  * (a signal sent with kill or raise has no faulting instruction to run
  * again). */
-static void die_by(int sig) {
+static void die_by(int sig, int in_exe) {
   struct sigaction sa;
   avant_tmp_on_crash();
+  crash_counts(in_exe);
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = SIG_DFL;
   sigemptyset(&sa.sa_mask);
@@ -577,7 +632,7 @@ static void chain(int sig, siginfo_t *si, void *ucv) {
     o->sa_handler(sig);
     return;
   }
-  die_by(sig);
+  die_by(sig, 0);
 }
 
 /* stdout's buffered bytes, written with write(2), when the fault is
@@ -688,7 +743,7 @@ static void on_crash(int sig, siginfo_t *si, void *ucv) {
     /* abort() comes after its caller's own line (a failed assertion's, the
      * C library's "malloc(): corrupted ...", the runtime's fatal errors):
      * the program's output is kept, and no second line is added. */
-    die_by(sig);
+    die_by(sig, 0);
     return;
   }
   if (sig == SIGFPE || sig == SIGILL) {
@@ -706,7 +761,7 @@ static void on_crash(int sig, siginfo_t *si, void *ucv) {
       put(&m, " holds an instruction this processor cannot run, most likely in C code\n");
     }
     (void)!write(2, m.b, m.n);
-    die_by(sig);
+    die_by(sig, in_exe);
     return;
   }
   put(&m, sig == SIGBUS ? "avant runtime: bus error" : "avant runtime: segmentation fault");
@@ -727,7 +782,7 @@ static void on_crash(int sig, siginfo_t *si, void *ucv) {
     put(&m, " is not mapped (bad memory, most likely in C code)\n");
   }
   (void)!write(2, m.b, m.n);
-  die_by(sig);
+  die_by(sig, in_exe);
 }
 
 static void on_fault(int sig, siginfo_t *si, void *ucv) {
@@ -789,5 +844,6 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
   put(&m, " stack\n");
   (void)!write(2, m.b, m.n);
   avant_tmp_on_crash();
+  crash_counts(in_exe);
   _exit(1);
 }
