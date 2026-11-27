@@ -159,6 +159,9 @@ pub fn llvm_object(box: IrBox, job: LlvmJob, obj_path: String): String {
     cpu = llvm_cpu_default()
   }
   llvm_set_cpu(cpu)
+  if e = llvm_code_sanitize_error() {
+    return e
+  }
   gc_release.avant_gc_release()
   t1 = now_us()
   err = llvm_compile_text(text, "${name}.ll", job.codegen, obj_path)
@@ -365,6 +368,33 @@ pub fn llvm_runtime_sanitize: String {
   ""
 }
 
+// The instrumentation of the program's own code: the mode
+// AVANT_CODE_SANITIZE names (address, thread, or fuzzer: libFuzzer's
+// counters and comparison hooks with AddressSanitizer), added to LLVM's
+// pipeline by runtime/avant_llvm.c. An internal variable of the suite's
+// tools, as AVANT_RUNTIME_SANITIZE is, which it needs set to the same
+// mode: the instrumented code calls that runtime's sanitizer. "" when it
+// is not set.
+pub fn llvm_code_sanitize: String {
+  if v = process.env("AVANT_CODE_SANITIZE") {
+    return v
+  }
+  ""
+}
+
+// Sets the next compile's instrumentation; the message when the variable
+// names no mode or its runtime is not the same mode's.
+fn llvm_code_sanitize_error: String? {
+  san = llvm_code_sanitize()
+  if !llvm_set_sanitize(san) {
+    return "AVANT_CODE_SANITIZE=${san}: the modes are address, thread and fuzzer"
+  }
+  if san.size > 0 && llvm_runtime_sanitize() != san {
+    return "AVANT_CODE_SANITIZE=${san} needs AVANT_RUNTIME_SANITIZE=${san}: the instrumented code calls that runtime's sanitizer"
+  }
+  nil
+}
+
 // path, or its instrumented copy: a file of the runtime's build directory
 // base that the instrumented directory dir also holds is linked from dir.
 pub fn llvm_san_object(path: String, base: String, dir: String): String {
@@ -429,9 +459,11 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
 
 // llvm_link against the instrumented runtime of mode san
 // (llvm_runtime_sanitize): the same objects and flags, each runtime
-// object taken from runtime/build/san/SAN, the link run by the C compiler
-// that built them with the flags its link.txt names. No hot-function
-// script: the copy is for checking, not for timing.
+// object taken from runtime/build/san/SAN, with the flags its link.txt
+// names, the link run by CC when it is set (as every link is) and else by
+// the C compiler that built the objects, whose instrumentation runtime
+// they call. No hot-function script: the copy is for checking, not for
+// timing.
 fn llvm_link_sanitized(obj: String, job: LlvmJob, out_path: String, root: String, rt: Array(String), san: String): String {
   base = "${root}/runtime/build"
   dir = "${base}/san/${san}"
@@ -463,9 +495,13 @@ fn llvm_link_sanitized(obj: String, job: LlvmJob, out_path: String, root: String
   }
   args.push("-o")
   args.push(out_path)
-  code = tool_run(lines[0], args)
+  link = lines[0]
+  if v = process.env("CC"), fs.exists(v) {
+    link = v
+  }
+  code = tool_run(link, args)
   if code != 0 {
-    return "link failed: ${lines[0]} exited ${code}"
+    return "link failed: ${link} exited ${code}"
   }
   ""
 }

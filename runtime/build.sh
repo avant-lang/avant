@@ -61,7 +61,12 @@ if [ -n "$san" ]; then
     address) san_cflags="-fsanitize=address"; san_link="-fsanitize=address" ;;
     undefined) san_cflags="-fsanitize=undefined"; san_link="-fsanitize=undefined" ;;
     thread) san_cflags="-fsanitize=thread"; san_link="-fsanitize=thread" ;;
-    coverage) san_cflags="-fprofile-instr-generate -fcoverage-mapping"; san_link="-fprofile-instr-generate" ;;
+    coverage)
+      # The profile runtime named by its archive, not by clang's flag, so
+      # any C compiler links it (a test's own CC wrapper around gcc).
+      pr=$("$cc" -print-runtime-dir)/libclang_rt.profile.a
+      [ -f "$pr" ] || { echo "runtime/build.sh: --sanitize=coverage needs $pr (clang's compiler-rt)" >&2; exit 1; }
+      san_cflags="-fprofile-instr-generate -fcoverage-mapping"; san_link="$pr -Wl,-u,__llvm_profile_runtime" ;;
     fuzzer)
       # The driver is the program's own (LLVMFuzzerRunDriver from a C
       # shim), so the link takes libFuzzer without its main.
