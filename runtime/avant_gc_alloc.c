@@ -591,7 +591,13 @@ static __attribute__((cold, noinline)) void inline_describe(const AvantHeader *h
   fprintf(stderr, "\n");
 }
 
-static void inline_check(const AvantHeader *h) {
+/* Not instrumented for a fuzzer's coverage (no_sanitize("coverage")):
+ * libFuzzer reads the operands of every comparison it can see and puts
+ * them into its inputs, so the compare with the hole poison below taught
+ * it the drawn word, and a fuzzed string of it stopped a correct program
+ * (the base64 target under the verifier, within a second). The
+ * attribute changes nothing in a build without the instrumentation. */
+static __attribute__((no_sanitize("coverage"))) void inline_check(const AvantHeader *h) {
   uint32_t id = h->type_id;
   size_t nw = (size_t)h->size / sizeof(uint64_t);
   const uint64_t *w = (const uint64_t *)payload_of((AvantHeader *)h);
