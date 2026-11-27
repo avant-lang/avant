@@ -14,7 +14,7 @@
 # tests/expected/hello.out. Run it where the runtime's exports, its link
 # objects or the build's use of the seed change, and before a release names
 # a different floor. The cost is the runtime's build and one compile of the
-# compiler by the seed: about a minute and a half on 8 CPUs here.
+# compiler by the seed: a minute or two on 8 CPUs here.
 #
 # The seed's directory (holding `avant`): SEED_FLOOR_DIR, else bin/vX.Y.Z of
 # this checkout, else vX.Y.Z beside the directory the default seed's link
