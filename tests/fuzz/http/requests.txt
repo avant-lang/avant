@@ -1,0 +1,121 @@
+# The request framing of runtime/avant_http.c against llhttp, by hand:
+# name | Avant's verdict | agree, or the reading of the disagreement | the request
+# (tools/http-seam.sh; the verdicts: ok HEAD+BODY keep|close, partial-head,
+# partial-body, or the refusing status). A disagreement is read by RFC 9112
+# (and 9110 where it defines the field): avant-wrong (Avant departs from
+# the RFC), llhttp-lenient (llhttp accepts what the RFC refuses, or leaves
+# a check to its caller), llhttp-strict (llhttp refuses what the RFC
+# allows), choice (the RFC leaves room and Avant takes a side). Each is
+# said in the comment above it.
+#
+# Plain requests: both read them the same.
+get | ok 27+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\n\r\n
+get-10 | ok 18+0 close | agree | GET / HTTP/1.0\r\n\r\n
+get-10-keep | ok 42+0 keep | agree | GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n
+get-close | ok 46+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n
+post-cl | ok 47+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello
+post-cl0 | ok 47+0 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n
+post-short | partial-body | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel
+head-part | partial-head | agree | GET / HTTP/1.1\r\nHost: a\r\n
+pipelined | ok 28+0 keep | agree | GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n
+post-then-get | ok 47+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET / HTTP/1.1\r\nHost: a\r\n\r\n
+# Content-Length: repeated, listed, malformed (RFC 9112 6.3 (5): an
+# invalid Content-Length is unrecoverable, 400 and close).
+cl-dup-same | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello
+cl-dup-differ | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!
+cl-list | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\nhello
+cl-plus | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nhello
+cl-minus | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\nhello
+cl-hex | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\nhello
+cl-leading-zero | ok 48+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 05\r\n\r\nhello
+cl-empty | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n
+cl-space-inside | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 5\r\n\r\nhello
+cl-trailing-space | ok 48+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 \r\n\r\nhello
+cl-tab | ok 47+5 keep | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\t5\r\n\r\nhello
+cl-huge | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n
+# cl-2-32: a Content-Length past 2^31-1 is refused as invalid (400): RFC 9110 8.6 has a recipient guard against overflow, and refusing is safe; llhttp reads 64 bits and waits for the body.
+cl-2-32 | 400 | choice | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4294967301\r\n\r\nhello
+cl-space-before-colon | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nhello
+cl-folded | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n 6\r\n\r\nhello!
+cl-nul | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\x00\r\n\r\nhello
+cl-on-get | ok 46+5 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello
+# Transfer-Encoding: Avant reads request bodies by Content-Length only.
+# te-chunked: request bodies are read by Content-Length only and any Transfer-Encoding is answered 411 (RFC 9112 6.1 would have 501 for a coding not understood, and chunked be read); a refusal, so no two readings of the body.
+te-chunked | 411 | choice | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n
+te-and-cl | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n
+cl-and-te | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n
+te-identity | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n\r\nhello
+te-not-last-chunked | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\nhello
+# te-10: RFC 9112 6.1: a Transfer-Encoding in an HTTP/1.0 message is faulty framing; llhttp applies it.
+te-10 | 411 | llhttp-lenient | POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n
+te-space-before-colon | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\nContent-Length: 5\r\n\r\nhello
+te-folded | 400 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n chunked\r\nContent-Length: 5\r\n\r\nhello
+te-empty | 411 | agree | POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\nContent-Length: 5\r\n\r\nhello
+# Host (RFC 9112 3.2: exactly one in HTTP/1.1, a valid uri-host).
+# no-host: RFC 9112 3.2: a server answers 400 to an HTTP/1.1 request without Host; llhttp leaves Host to its caller.
+no-host | 400 | llhttp-lenient | GET / HTTP/1.1\r\n\r\n
+# two-hosts: RFC 9112 3.2: 400 to a request with two Host lines.
+two-hosts | 400 | llhttp-lenient | GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n
+# host-userinfo: RFC 9112 3.2: 400 to a Host that is not uri-host [ ":" port ].
+host-userinfo | 400 | llhttp-lenient | GET / HTTP/1.1\r\nHost: a@b\r\n\r\n
+# host-space: the same.
+host-space | 400 | llhttp-lenient | GET / HTTP/1.1\r\nHost: a b\r\n\r\n
+host-empty | ok 25+0 keep | agree | GET / HTTP/1.1\r\nHost:\r\n\r\n
+host-folded | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n
+# Line endings and the request line.
+# bare-lf: RFC 9112 2.2: a recipient MAY take a bare LF as a line end; llhttp refuses it in its strict mode.
+bare-lf | ok 24+0 keep | choice | GET / HTTP/1.1\nHost: a\n\n
+# bare-lf-mixed: the same, a bare LF among CRLFs.
+bare-lf-mixed | ok 46+5 keep | choice | POST / HTTP/1.1\r\nHost: a\nContent-Length: 5\r\n\r\nhello
+bare-cr | 400 | agree | GET / HTTP/1.1\rHost: a\r\n\r\n
+leading-crlf | ok 29+0 keep | agree | \r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+# version-12: RFC 9110 2.5: a higher minor version is processed as the highest the recipient knows (1.1), so the connection stays open; Avant reads it as 1.0 does and closes it (safe, a lost keep-alive).
+version-12 | ok 27+0 close | avant-wrong | GET / HTTP/1.2\r\nHost: a\r\n\r\n
+# version-20: RFC 9112 2.3: an HTTP/1 message names version 1.x; llhttp takes 2.0 and 0.9 in HTTP/1 syntax.
+version-20 | 400 | llhttp-lenient | GET / HTTP/2.0\r\nHost: a\r\n\r\n
+# version-09: the same.
+version-09 | 400 | llhttp-lenient | GET / HTTP/0.9\r\nHost: a\r\n\r\n
+version-lower | 400 | agree | GET / http/1.1\r\nHost: a\r\n\r\n
+double-space | ok 28+0 keep | agree | GET  / HTTP/1.1\r\nHost: a\r\n\r\n
+target-space | 400 | agree | GET /a b HTTP/1.1\r\nHost: a\r\n\r\n
+# method-lower: RFC 9110 9.1: a method is any token, case-sensitive; llhttp knows a fixed list.
+method-lower | ok 27+0 keep | llhttp-strict | get / HTTP/1.1\r\nHost: a\r\n\r\n
+# method-extension: the same.
+method-extension | ok 27+0 keep | llhttp-strict | FOO / HTTP/1.1\r\nHost: a\r\n\r\n
+connect | ok 37+0 keep | agree | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\n\r\n
+# connect-cl: RFC 9110 9.3.6: a CONNECT request has no content, and llhttp reads what follows its head as the tunnel's; Avant read the Content-Length as a body, so the two found the next request at different bytes. Avant now refuses it (400): a choice, the safe side.
+connect-cl | 400 | choice | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\nContent-Length: 5\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+connect-cl0 | 400 | choice | CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\nContent-Length: 0\r\n\r\n
+# conn-10-close-keep: a close in the list closes (RFC 9112 9.6); llhttp keeps an HTTP/1.0 connection whose list also names keep-alive.
+conn-10-close-keep | ok 49+0 close | llhttp-lenient | GET / HTTP/1.0\r\nConnection: close, keep-alive\r\n\r\n
+asterisk | ok 31+0 keep | agree | OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n
+# target-authority: RFC 9112 3.2.3: the authority form is CONNECT's only; Avant takes it as any method's target (its router then finds no route).
+target-authority | ok 30+0 keep | avant-wrong | GET h:80 HTTP/1.1\r\nHost: a\r\n\r\n
+absolute | ok 36+0 keep | agree | GET http://a/p HTTP/1.1\r\nHost: a\r\n\r\n
+# Header names and values.
+name-space | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX : v\r\n\r\n
+name-empty | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\n: v\r\n\r\n
+value-nul | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n
+value-cr | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n
+value-del | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\x7fb\r\n\r\n
+value-obs-text | ok 34+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nX: \x80\xff\r\n\r\n
+# fold: RFC 9112 5.2: a server rejects obs-fold (400) or replaces it with spaces; Avant rejects it on any line.
+fold | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n
+first-line-folded | 400 | agree | GET / HTTP/1.1\r\n X: a\r\nHost: a\r\n\r\n
+# Connection and upgrades.
+conn-close-keep | ok 58+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: close, keep-alive\r\n\r\n
+conn-keep-close | ok 58+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, close\r\n\r\n
+# Connection is a list of tokens (RFC 9110 7.6.1), read from every line.
+conn-closed | ok 47+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: closed\r\n\r\n
+conn-two-lines | ok 67+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nConnection: close\r\n\r\n
+conn-spaces | ok 52+0 close | agree | GET / HTTP/1.1\r\nHost: a\r\nConnection:  x , Close \r\n\r\n
+conn-10-keep-closed | ok 43+0 close | agree | GET / HTTP/1.0\r\nConnection: keep-alived\r\n\r\n
+ok 142+0 keep | agree | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n
+# ws-bad-key: the handshake is RFC 6455 4.2.1 and the server checks it; the parser does not.
+ws-bad-key | 400 | llhttp-lenient | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n
+ws-upgrade-list | ok 159+0 keep | agree | GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: h2c, websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n
+upgrade-h2c | ok 62+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n
+# The head's limit: 16 KiB, whether the head arrives whole or in parts.
+head-at-limit | ok 16384+0 keep | agree | GET / HTTP/1.1\r\nHost: a\r\nX: a\*16351;\r\n\r\n
+# head-over-limit: llhttp has no limit of its own (Node sets 16 KiB above it); Avant refuses a head over 16 KiB however it arrives.
+head-over-limit | 400 | llhttp-lenient | GET / HTTP/1.1\r\nHost: a\r\nX: a\*16352;\r\n\r\n

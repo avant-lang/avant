@@ -2594,6 +2594,117 @@ static int ws_close_code_valid(int code) {
   return 0;
 }
 
+/* The seam between the bytes and a WebSocket connection: a frame's head
+ * read from the start of a buffer, with no connection and no socket (the
+ * server's and the client's loops call these on their buffers, and the
+ * parser's tests and fuzzers on theirs). */
+typedef struct WsFrame {
+  int fin;
+  int opcode;
+  size_t header_len;  /* the frame's head, its mask included */
+  size_t payload_len;
+} WsFrame;
+
+/* ws_frame_next's and ws_client_frame_next's answers besides a close
+ * code: the frame's end has not arrived, or it is whole. */
+#define WS_FRAME_PARTIAL 0
+#define WS_FRAME_WHOLE 1
+
+/* A frame's payload length and the length of its head before any mask,
+ * from its second byte on (len >= 2): 1 when read, 0 when the extended
+ * length has not all arrived, -1 for a 64-bit length past 2^62 (no
+ * peer sends one; refusing it keeps every sum of lengths far from
+ * overflow). */
+static inline __attribute__((always_inline)) int
+ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
+                size_t *header_len) {
+  *payload_len = buf[1] & 0x7f;
+  *header_len = 2;
+  if (*payload_len == 126) {
+    if (len < 4) { return 0; }
+    *payload_len = ((size_t)buf[2] << 8) | buf[3];
+    *header_len = 4;
+  } else if (*payload_len == 127) {
+    uint64_t v = 0;
+    int j;
+    if (len < 10) { return 0; }
+    for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
+    if (v > (uint64_t)1 << 62) { return -1; }
+    *payload_len = (size_t)v;
+    *header_len = 10;
+  }
+  return 1;
+}
+
+/* The next frame a client sent, at the start of buf (len bytes):
+ * WS_FRAME_WHOLE when it has all arrived and may be read, *f filled;
+ * WS_FRAME_PARTIAL when its end has not arrived; otherwise the close
+ * code that fails the connection: 1002 for a protocol error (a reserved
+ * bit, an unknown opcode, a control frame fragmented or over 125 bytes,
+ * a continuation with no message begun or a new message inside one, an
+ * unmasked frame), 1009 for a message over max_message. frag_opcode and
+ * frag_len are the fragmented message in progress (-1 and 0 when none).
+ * The checks run in this order, each as soon as its bytes are there, so
+ * a frame is refused before its payload arrives. */
+static inline __attribute__((always_inline)) int
+ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
+              size_t frag_len, size_t max_message, WsFrame *f) {
+  int masked, got;
+  if (len < 2) { return WS_FRAME_PARTIAL; }
+  f->fin = (buf[0] & 0x80) != 0;
+  if (buf[0] & 0x70) { return 1002; }
+  f->opcode = buf[0] & 0x0f;
+  masked = (buf[1] & 0x80) != 0;
+  got = ws_frame_length(buf, len, &f->payload_len, &f->header_len);
+  if (got <= 0) { return got == 0 ? WS_FRAME_PARTIAL : 1002; }
+  if (masked) {
+    f->header_len += 4;
+  }
+  if (f->opcode >= 8) {
+    if (!f->fin || f->payload_len > 125) { return 1002; }
+    if (f->opcode != 8 && f->opcode != 9 && f->opcode != 10) {
+      return 1002;
+    }
+  } else {
+    if (f->opcode != 0 && f->opcode != 1 && f->opcode != 2) {
+      return 1002;
+    }
+    if (f->opcode == 0 && frag_opcode < 0) { return 1002; }
+    if (f->opcode != 0 && frag_opcode >= 0) { return 1002; }
+    {
+      size_t projected = frag_len + f->payload_len;
+      if (f->payload_len > max_message || projected > max_message) {
+        return 1009;
+      }
+    }
+  }
+  if (!masked) { return 1002; }
+  if (len < f->header_len) { return WS_FRAME_PARTIAL; }
+  if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
+  return WS_FRAME_WHOLE;
+}
+
+/* A close frame's payload, unmasked (n bytes): 0 with its code and
+ * reason (1005 and "" when it has none), 1002 for a one-byte payload or
+ * a code no endpoint may send, 1007 for a reason that is not UTF-8. */
+static int ws_close_payload(const unsigned char *payload, size_t n, int *code,
+                            const char **reason, size_t *reason_len) {
+  *code = 1005;
+  *reason = "";
+  *reason_len = 0;
+  if (n == 1) { return 1002; }
+  if (n >= 2) {
+    *code = ((int)payload[0] << 8) | payload[1];
+    if (!ws_close_code_valid(*code)) { return 1002; }
+    *reason = (const char *)payload + 2;
+    *reason_len = n - 2;
+    if (!ws_utf8_valid((const unsigned char *)*reason, *reason_len)) {
+      return 1007;
+    }
+  }
+  return 0;
+}
+
 /* Frame parser over the connection buffer. Unfragmented payloads are
  * unmasked in place and dispatched borrowing the buffer, exactly as
  * HTTP requests borrow it; only a fragmented message allocates (its
@@ -2606,60 +2717,21 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
   while (!ws->dead) {
     unsigned char *buf = (unsigned char *)conn->buf;
     size_t len = conn->len;
-    int fin, opcode;
+    int opcode, st;
     size_t payload_len, header_len, frame_len, i;
     unsigned char mask[4];
-    int masked;
     unsigned char *payload;
-    if (len < 2) { return; }
-    fin = (buf[0] & 0x80) != 0;
-    if (buf[0] & 0x70) { ws_fail(ws, 1002); return; }
-    opcode = buf[0] & 0x0f;
-    masked = (buf[1] & 0x80) != 0;
-    payload_len = buf[1] & 0x7f;
-    header_len = 2;
-    if (payload_len == 126) {
-      if (len < 4) { return; }
-      payload_len = ((size_t)buf[2] << 8) | buf[3];
-      header_len = 4;
-    } else if (payload_len == 127) {
-      uint64_t v = 0;
-      int j;
-      if (len < 10) { return; }
-      for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
-      if (v > (uint64_t)1 << 62) { ws_fail(ws, 1002); return; }
-      payload_len = (size_t)v;
-      header_len = 10;
+    WsFrame f;
+    st = ws_frame_next(buf, len, ws->frag_opcode, ws->frag_len,
+                       (size_t)srv->max_message, &f);
+    if (st != WS_FRAME_WHOLE) {
+      if (st != WS_FRAME_PARTIAL) { ws_fail(ws, st); }
+      return;
     }
-    if (masked) {
-      header_len += 4;
-    }
-    if (opcode >= 8) {
-      if (!fin || payload_len > 125) { ws_fail(ws, 1002); return; }
-      if (opcode != 8 && opcode != 9 && opcode != 10) {
-        ws_fail(ws, 1002);
-        return;
-      }
-    } else {
-      if (opcode != 0 && opcode != 1 && opcode != 2) {
-        ws_fail(ws, 1002);
-        return;
-      }
-      if (opcode == 0 && ws->frag_opcode < 0) { ws_fail(ws, 1002); return; }
-      if (opcode != 0 && ws->frag_opcode >= 0) { ws_fail(ws, 1002); return; }
-      {
-        size_t projected = ws->frag_len + payload_len;
-        if (payload_len > (size_t)srv->max_message ||
-            projected > (size_t)srv->max_message) {
-          ws_fail(ws, 1009);
-          return;
-        }
-      }
-    }
-    if (!masked) { ws_fail(ws, 1002); return; }
-    if (len < header_len) { return; }
+    opcode = f.opcode;
+    payload_len = f.payload_len;
+    header_len = f.header_len;
     frame_len = header_len + payload_len;
-    if (len < frame_len) { return; }
     memcpy(mask, buf + header_len - 4, 4);
     payload = buf + header_len;
     for (i = 0; i < payload_len; i++) {
@@ -2671,20 +2743,11 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
     } else if (opcode == 10) {
       /* pong: no action */
     } else if (opcode == 8) {
-      int code = 1005;
-      const char *reason = "";
-      size_t reason_len = 0;
-      if (payload_len == 1) { ws_fail(ws, 1002); return; }
-      if (payload_len >= 2) {
-        code = ((int)payload[0] << 8) | payload[1];
-        if (!ws_close_code_valid(code)) { ws_fail(ws, 1002); return; }
-        reason = (const char *)payload + 2;
-        reason_len = payload_len - 2;
-        if (!ws_utf8_valid((const unsigned char *)reason, reason_len)) {
-          ws_fail(ws, 1007);
-          return;
-        }
-      }
+      int code;
+      const char *reason;
+      size_t reason_len;
+      st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
+      if (st) { ws_fail(ws, st); return; }
       ws->close_received = 1;
       ws->received_code = code;
       ws->dead = 1;
@@ -2703,7 +2766,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       }
       conn->len -= frame_len;
       return;
-    } else if (opcode == 0 || fin) {
+    } else if (opcode == 0 || f.fin) {
       const char *msg = (const char *)payload;
       size_t msg_len = payload_len;
       int msg_opcode = opcode;
@@ -2725,7 +2788,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
         msg_len = ws->frag_len;
         msg_opcode = ws->frag_opcode;
       }
-      if (!fin) {
+      if (!f.fin) {
         /* Non-final continuation: appended above, nothing to dispatch. */
       } else if (msg_opcode == 1 &&
                  !ws_utf8_valid((const unsigned char *)msg, msg_len)) {
@@ -2734,7 +2797,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       } else {
         ws_dispatch_event(ws, 1, msg_opcode == 1, msg, msg_len, 0, NULL, 0);
       }
-      if (opcode == 0 && fin) {
+      if (opcode == 0 && f.fin) {
         free(ws->frag);
         ws->frag = NULL;
         ws->frag_len = 0;
@@ -2924,7 +2987,244 @@ typedef struct HeadScan {
   int upgrade;
   int ws_key;
   int ws_version;
+  /* More than one Connection line: the list is read from every one. */
+  int connection_more;
 } HeadScan;
+
+/* The seam between the bytes and the server: a request head, the length
+ * of its body and the WebSocket handshake read from the start of a
+ * buffer, with no connection, no socket and no heap (the server's loop
+ * calls these on its buffer, and the parser's tests and fuzzers on
+ * theirs, so both read requests the same way). */
+typedef struct HttpHead {
+  int pret;          /* the head's length: where the body begins */
+  int minor_version; /* HTTP/1.minor_version */
+  long content_length;
+  int has_cl;        /* a Content-Length line was read */
+  HeadScan hs;
+} HttpHead;
+
+/* http_head_parse's answer for a head not whole yet (and not past the
+ * head limit): wait for more bytes. */
+#define HTTP_HEAD_PARTIAL (-2)
+
+/* The request head at `at` (len bytes): 0 when it is whole and its
+ * framing is valid, *h and req's method, target and header lines filled;
+ * HTTP_HEAD_PARTIAL when its end has not arrived; otherwise the status
+ * that refuses it (400, or 411 for a Transfer-Encoding: request bodies
+ * are read by Content-Length only). The caller's limits come after it
+ * (the memory ceiling, the body limit's 413). */
+static inline __attribute__((always_inline)) int
+http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
+  size_t hi;
+  int hosts = 0;
+  h->minor_version = 0;
+  h->content_length = 0;
+  h->has_cl = 0;
+  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0};
+  req->num_headers = HTTP_MAX_HEADERS;
+  h->pret = phr_parse_request(at, len, &req->method, &req->method_len, &req->target,
+                              &req->target_len, &h->minor_version, req->headers,
+                              &req->num_headers, 0);
+  if (h->pret == -2) {
+    return len > HTTP_MAX_HEADER_BLOCK ? 400 : HTTP_HEAD_PARTIAL;
+  }
+  if (h->pret < 0 || h->pret > HTTP_MAX_HEADER_BLOCK) {
+    /* A head past the limit is refused whether it arrives in parts (above)
+     * or in one read: the loop's receive buffer is 512 KiB, so a whole
+     * head of up to that much used to be taken. */
+    return 400;
+  }
+  /* One pass over the header lines. Every Content-Length line is
+   * read, not the first only: lines that disagree, or one continued on
+   * a folded line, give two readings of where the body ends, and a
+   * proxy in front may take the other one (request smuggling). RFC
+   * 9112 6.3: 400 and close. Every repeat is refused too, identical or
+   * not (the owner's choice; nginx does the same): two lines "5" and
+   * one line "5, 5" are the same list (RFC 9110 5.3), and a list in one
+   * line is not a number here, so both spellings are 400. The same
+   * pass counts the Host lines: RFC 9112 3.2 has a server answer 400 to
+   * an HTTP/1.1 request without one and to any request with two
+   * (identical or not), and a Host continued on a folded line is an
+   * invalid value, as is one that is not uri-host [ ":" port ]; a
+   * request that names two hosts is read one way here and maybe the
+   * other way by a proxy or a virtual-host router in front. A line
+   * continued on the next (obs-fold, the parser's line without a name) is
+   * refused wherever it is: RFC 9112 5.2 has a server reject it with 400
+   * or replace it with spaces, and it used to reach the handler as a line
+   * without a name, the value cut where a proxy that unfolds reads it
+   * whole. */
+  for (hi = 0; hi < req->num_headers; hi++) {
+    const char *nm = req->headers[hi].name;
+    size_t nl = req->headers[hi].name_len;
+    if (!nm) {
+      return 400;
+    }
+    switch (nl) {
+      case 4:
+        if (ascii_ieq(nm, nl, "Host", 4)) {
+          if (++hosts > 1 || !http_host_valid(req->headers[hi].value, req->headers[hi].value_len)) {
+            return 400;
+          }
+        }
+        break;
+      case 6:
+        if (h->hs.expect < 0 && ascii_ieq(nm, nl, "Expect", 6)) {
+          h->hs.expect = (int)hi;
+        }
+        break;
+      case 7:
+        if (h->hs.upgrade < 0 && ascii_ieq(nm, nl, "Upgrade", 7)) {
+          h->hs.upgrade = (int)hi;
+        }
+        break;
+      case 10:
+        if (ascii_ieq(nm, nl, "Connection", 10)) {
+          if (h->hs.connection < 0) {
+            h->hs.connection = (int)hi;
+          } else {
+            h->hs.connection_more = 1;
+          }
+        }
+        break;
+      case 14:
+        if (ascii_ieq(nm, nl, "Content-Length", 14)) {
+          long one = 0;
+          if (!parse_content_length(req->headers[hi].value, req->headers[hi].value_len, &one) ||
+              h->has_cl) {
+            return 400;
+          }
+          h->content_length = one;
+          h->has_cl = 1;
+        }
+        break;
+      case 17:
+        if (h->hs.te < 0 && ascii_ieq(nm, nl, "Transfer-Encoding", 17)) {
+          h->hs.te = (int)hi;
+        } else if (h->hs.ws_key < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
+          h->hs.ws_key = (int)hi;
+        }
+        break;
+      case 21:
+        if (h->hs.ws_version < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
+          h->hs.ws_version = (int)hi;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (h->hs.te >= 0) {
+    return 411;
+  }
+  if (hosts == 0 && h->minor_version >= 1) {
+    return 400;
+  }
+  if (__builtin_expect(h->has_cl, 0) && req->method_len == 7 &&
+      memcmp(req->method, "CONNECT", 7) == 0) {
+    /* A CONNECT request has no content (RFC 9110 9.3.6): a proxy in front
+     * reads the bytes after its head as a tunnel's or as the next
+     * request, never as a body, while the Content-Length was read here,
+     * so the next request began elsewhere for each (request smuggling). */
+    return 400;
+  }
+  return 0;
+}
+
+/* Whether a Connection value (a comma-separated list, RFC 9110 7.6.1)
+ * holds the token tok, compared without case: "closed" is not "close". */
+static inline __attribute__((always_inline)) int
+token_list_has(const char *v, size_t vl, const char *tok, size_t tl) {
+  size_t i = 0;
+  while (i < vl) {
+    size_t start, end;
+    while (i < vl && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) {
+      i++;
+    }
+    start = i;
+    while (i < vl && v[i] != ',') {
+      i++;
+    }
+    end = i;
+    while (end > start && (v[end - 1] == ' ' || v[end - 1] == '\t')) {
+      end--;
+    }
+    if (end > start && ascii_ieq(v + start, end - start, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Whether the request's Connection list, from every Connection line,
+ * holds tok. */
+static int http_head_connection_has(const AvantHttpReq *req, const HttpHead *h,
+                                    const char *tok, size_t tl) {
+  size_t i;
+  if (h->hs.connection < 0) {
+    return 0;
+  }
+  if (token_list_has(req->headers[h->hs.connection].value,
+                     req->headers[h->hs.connection].value_len, tok, tl)) {
+    return 1;
+  }
+  if (!h->hs.connection_more) {
+    return 0;
+  }
+  for (i = (size_t)h->hs.connection + 1; i < req->num_headers; i++) {
+    if (ascii_ieq(req->headers[i].name, req->headers[i].name_len, "Connection", 10) &&
+        token_list_has(req->headers[i].value, req->headers[i].value_len, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Whether the connection stays open after the answer: HTTP/1.1's default
+ * or 1.0's, then the Connection list's close or keep-alive (close wins).
+ * The list is read by its tokens, from every Connection line: a value
+ * was searched for the words, so "Connection: closed" closed, and a
+ * second line was not read, so a close in it was missed. */
+static inline __attribute__((always_inline)) int
+http_head_keep_alive(const AvantHttpReq *req, const HttpHead *h) {
+  int keep_alive = h->minor_version == 1;
+  if (h->hs.connection >= 0) {
+    if (http_head_connection_has(req, h, "close", 5)) {
+      keep_alive = 0;
+    } else if (http_head_connection_has(req, h, "keep-alive", 10)) {
+      keep_alive = 1;
+    }
+  }
+  return keep_alive;
+}
+
+/* WebSocket upgrade: a request whose Upgrade list names websocket must
+ * be a well-formed RFC 6455 handshake (GET, HTTP/1.1, upgrade in its
+ * Connection list, version 13, a valid key) or it is answered 400.
+ * 0: not an upgrade; 1: a well-formed handshake; -1: a malformed one. */
+static inline __attribute__((always_inline)) int
+http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
+  const HeadScan *hs = &h->hs;
+  int ok = 1;
+  if (hs->upgrade < 0 ||
+      !token_list_has(req->headers[hs->upgrade].value, req->headers[hs->upgrade].value_len, "websocket", 9)) {
+    return 0;
+  }
+  if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
+  if (h->minor_version != 1) { ok = 0; }
+  if (!http_head_connection_has(req, h, "upgrade", 7)) {
+    ok = 0;
+  }
+  if (hs->ws_version < 0 ||
+      !ascii_ieq(req->headers[hs->ws_version].value, req->headers[hs->ws_version].value_len, "13", 2)) {
+    ok = 0;
+  }
+  if (hs->ws_key < 0 ||
+      !ws_key_valid(req->headers[hs->ws_key].value, req->headers[hs->ws_key].value_len)) {
+    ok = 0;
+  }
+  return ok ? 1 : -1;
+}
 
 /* Appends n bytes to the connection's input buffer (grown from 8 KiB);
  * 0 when memory ran out. */
@@ -3012,28 +3312,20 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     }
     const char *at = in + off;
     size_t len = in_len - off;
-    int minor_version = 0;
-    int pret;
-    long content_length = 0;
-    int has_cl = 0;
+    int st;
     int keep_alive;
     int trapped;
     size_t total;
-    size_t hi;
-    int hosts = 0;
-    HeadScan hs = {-1, -1, -1, -1, -1, -1};
+    HttpHead head;
     AvantHttpReq req;
 
     if (len == 0) {
       break;
     }
-    req.num_headers = HTTP_MAX_HEADERS;
-    pret = phr_parse_request(at, len, &req.method, &req.method_len, &req.target,
-                             &req.target_len, &minor_version, req.headers,
-                             &req.num_headers, 0);
-    if (pret == -2) {
-      if (len > HTTP_MAX_HEADER_BLOCK) {
-        send_error(conn, s, 400);
+    st = http_head_parse(at, len, &req, &head);
+    if (st != 0) {
+      if (st != HTTP_HEAD_PARTIAL) {
+        send_error(conn, s, st);
       } else if (!conn->head_at) {
         /* A head in parts: it has the head timeout from now (the
          * idle timeout restarted at every byte, so a client sending a
@@ -3043,110 +3335,24 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       }
       break;
     }
-    if (pret < 0) {
-      send_error(conn, s, 400);
-      break;
-    }
-    /* One pass over the header lines. Every Content-Length line is
-     * read, not the first only: lines that disagree, or one continued on
-     * a folded line, give two readings of where the body ends, and a
-     * proxy in front may take the other one (request smuggling). RFC
-     * 9112 6.3: 400 and close. Every repeat is refused too, identical or
-     * not (the owner's choice; nginx does the same): two lines "5" and
-     * one line "5, 5" are the same list (RFC 9110 5.3), and a list in one
-     * line is not a number here, so both spellings are 400. The same
-     * pass counts the Host lines: RFC 9112 3.2 has a server answer 400 to
-     * an HTTP/1.1 request without one and to any request with two
-     * (identical or not), and a Host continued on a folded line is an
-     * invalid value, as is one that is not uri-host [ ":" port ]; a
-     * request that names two hosts is read one way here and maybe the
-     * other way by a proxy or a virtual-host router in front. */
-    for (hi = 0; hi < req.num_headers; hi++) {
-      const char *nm = req.headers[hi].name;
-      size_t nl = req.headers[hi].name_len;
-      if (!nm) {
-        continue;
-      }
-      switch (nl) {
-        case 4:
-          if (ascii_ieq(nm, nl, "Host", 4)) {
-            if (++hosts > 1 || (hi + 1 < req.num_headers && !req.headers[hi + 1].name) ||
-                !http_host_valid(req.headers[hi].value, req.headers[hi].value_len)) {
-              send_error(conn, s, 400);
-              goto done;
-            }
-          }
-          break;
-        case 6:
-          if (hs.expect < 0 && ascii_ieq(nm, nl, "Expect", 6)) {
-            hs.expect = (int)hi;
-          }
-          break;
-        case 7:
-          if (hs.upgrade < 0 && ascii_ieq(nm, nl, "Upgrade", 7)) {
-            hs.upgrade = (int)hi;
-          }
-          break;
-        case 10:
-          if (hs.connection < 0 && ascii_ieq(nm, nl, "Connection", 10)) {
-            hs.connection = (int)hi;
-          }
-          break;
-        case 14:
-          if (ascii_ieq(nm, nl, "Content-Length", 14)) {
-            long one = 0;
-            if ((hi + 1 < req.num_headers && !req.headers[hi + 1].name) ||
-                !parse_content_length(req.headers[hi].value, req.headers[hi].value_len, &one) ||
-                has_cl) {
-              send_error(conn, s, 400);
-              goto done;
-            }
-            content_length = one;
-            has_cl = 1;
-          }
-          break;
-        case 17:
-          if (hs.te < 0 && ascii_ieq(nm, nl, "Transfer-Encoding", 17)) {
-            hs.te = (int)hi;
-          } else if (hs.ws_key < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
-            hs.ws_key = (int)hi;
-          }
-          break;
-        case 21:
-          if (hs.ws_version < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
-            hs.ws_version = (int)hi;
-          }
-          break;
-        default:
-          break;
-      }
-    }
-    if (hs.te >= 0) {
-      send_error(conn, s, 411);
-      break;
-    }
-    if (hosts == 0 && minor_version >= 1) {
-      send_error(conn, s, 400);
-      break;
-    }
     if (__builtin_expect(__atomic_load_n(&srv->over_mem, __ATOMIC_RELAXED), 0)) {
       /* The process is past its memory ceiling: new requests are shed
        * until the sweep reads it under again. */
       send_error(conn, s, 503);
       break;
     }
-    if (has_cl && content_length > srv->max_body) {
+    if (head.has_cl && head.content_length > srv->max_body) {
       send_error(conn, s, 413);
       break;
     }
-    total = (size_t)pret + (size_t)(has_cl ? content_length : 0);
+    total = (size_t)head.pret + (size_t)(head.has_cl ? head.content_length : 0);
     if (len < total) {
       /* The head is complete; the body waits for bytes, which must
        * come at the minimum rate once its grace has passed. The requests
        * before it leave the buffer first, so the rate is measured on
        * this one's bytes. */
-      int wants_continue = hs.expect >= 0 &&
-                           ascii_ieq(req.headers[hs.expect].value, req.headers[hs.expect].value_len,
+      int wants_continue = head.hs.expect >= 0 &&
+                           ascii_ieq(req.headers[head.hs.expect].value, req.headers[head.hs.expect].value_len,
                                      "100-continue", 12);
       conn->head_at = 0;
       if (!conn_keep_rest(conn, s, in, in_len, off, ext)) {
@@ -3159,13 +3365,13 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
         /* The body takes its length from the server's budget while it
          * waits (a body that arrives with its head takes none). */
         if (srv->body_budget &&
-            __atomic_add_fetch(&srv->body_held, content_length, __ATOMIC_RELAXED) >
+            __atomic_add_fetch(&srv->body_held, head.content_length, __ATOMIC_RELAXED) >
                 srv->body_budget) {
-          __atomic_sub_fetch(&srv->body_held, content_length, __ATOMIC_RELAXED);
+          __atomic_sub_fetch(&srv->body_held, head.content_length, __ATOMIC_RELAXED);
           send_error(conn, s, 503);
           break;
         }
-        conn->budget = srv->body_budget ? content_length : 0;
+        conn->budget = srv->body_budget ? head.content_length : 0;
         conn->body_at = http_now_ms();
         conn->body_from = conn->len;
         conn_watch(conn, s);
@@ -3180,49 +3386,24 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     if (conn->head_at | conn->body_at) {
       conn_wait_end(conn, s);
     }
-    keep_alive = minor_version == 1;
-    if (hs.connection >= 0) {
-      const char *v = req.headers[hs.connection].value;
-      size_t vl = req.headers[hs.connection].value_len;
-      if (ascii_ieq_contains(v, vl, "close")) {
-        keep_alive = 0;
-      } else if (ascii_ieq_contains(v, vl, "keep-alive")) {
-        keep_alive = 1;
-      }
-    }
+    keep_alive = http_head_keep_alive(&req, &head);
     req.is_ws = 0;
-    /* WebSocket upgrade: a request carrying an Upgrade header
-     * must be a well-formed RFC 6455 handshake or it is answered 400
-     * here; a well-formed one is flagged for the Avant dispatch, which
-     * decides from its route table whether to upgrade. */
-    if (hs.upgrade >= 0 &&
-        ascii_ieq_contains(req.headers[hs.upgrade].value, req.headers[hs.upgrade].value_len, "websocket")) {
-      int ok = 1;
-      if (req.method_len != 3 || memcmp(req.method, "GET", 3) != 0) { ok = 0; }
-      if (minor_version != 1) { ok = 0; }
-      if (hs.connection < 0 ||
-          !ascii_ieq_contains(req.headers[hs.connection].value, req.headers[hs.connection].value_len, "upgrade")) {
-        ok = 0;
-      }
-      if (hs.ws_version < 0 ||
-          !ascii_ieq(req.headers[hs.ws_version].value, req.headers[hs.ws_version].value_len, "13", 2)) {
-        ok = 0;
-      }
-      if (hs.ws_key < 0 ||
-          !ws_key_valid(req.headers[hs.ws_key].value, req.headers[hs.ws_key].value_len)) {
-        ok = 0;
-      }
-      if (!ok) {
+    /* A well-formed WebSocket handshake is flagged for the Avant
+     * dispatch, which decides from its route table whether to
+     * upgrade; a malformed one is answered 400 here. */
+    st = http_head_upgrade(&req, &head);
+    if (st != 0) {
+      if (st < 0) {
         send_error(conn, s, 400);
         break;
       }
       {
         /* The key for the upgrade primitive. */
-        size_t kl = req.headers[hs.ws_key].value_len;
+        size_t kl = req.headers[head.hs.ws_key].value_len;
         if (kl > sizeof(req.ws_key) - 1) {
           kl = sizeof(req.ws_key) - 1;
         }
-        memcpy(req.ws_key, req.headers[hs.ws_key].value, kl);
+        memcpy(req.ws_key, req.headers[head.hs.ws_key].value, kl);
         req.ws_key[kl] = 0;
         req.is_ws = 1;
       }
@@ -3231,10 +3412,10 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     req.conn = conn;
     req.sock = s;
     req.base = at;
-    req.body = at + pret;
-    req.body_len = (size_t)(has_cl ? content_length : 0);
+    req.body = at + head.pret;
+    req.body_len = (size_t)(head.has_cl ? head.content_length : 0);
     req.keep_alive = keep_alive;
-    req.minor_version = minor_version;
+    req.minor_version = head.minor_version;
     req.upgraded = 0;
     req.responded = 0;
     req.ws_conn = NULL;
@@ -3329,7 +3510,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       write_response(conn, s, 500, NULL, 0, "Content-Type: text/plain\r\n",
                      "Internal Server Error", strlen("Internal Server Error"),
                      !keep_alive ? "close"
-                                 : minor_version == 0 ? "keep-alive" : NULL);
+                                 : head.minor_version == 0 ? "keep-alive" : NULL);
     }
     conn->corking = 0;
     if (req.upgraded) {
@@ -3339,7 +3520,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       if (in_avant) {
         leave_avant();
       }
-      if (!conn_keep_rest(conn, s, in, in_len, off + (size_t)pret, ext)) {
+      if (!conn_keep_rest(conn, s, in, in_len, off + (size_t)head.pret, ext)) {
         return;
       }
       if (conn->len > 0) {
@@ -3360,7 +3541,6 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     off += total;
     conn->sent_continue = 0;
   }
-done:
   if (in_avant) {
     leave_avant();
   }
@@ -4961,6 +5141,33 @@ static WsClient *ws_client_of_socket(struct us_socket_t *s) {
   return *(WsClient **)us_loop_ext(loop);
 }
 
+/* ws_client_frame_next's refusals: a masked frame (a server never masks:
+ * the connection fails and is closed), a length past 2^62 (it fails). */
+#define WS_CLIENT_FRAME_MASKED (-1)
+#define WS_CLIENT_FRAME_TOO_LONG (-2)
+
+/* The next frame the server sent, at the start of buf (len bytes), after
+ * the handshake: WS_FRAME_WHOLE when it has all arrived, *f filled;
+ * WS_FRAME_PARTIAL when its end has not; otherwise one of the refusals
+ * above. The client reads the opcode and the FIN bit as they come: what
+ * it does with each opcode is ws_client_process's. */
+static inline __attribute__((always_inline)) int
+ws_client_frame_next(const unsigned char *buf, size_t len, WsFrame *f) {
+  int got;
+  f->fin = 0;
+  f->opcode = 0;
+  f->payload_len = 0;
+  f->header_len = 0;
+  if (len < 2) { return WS_FRAME_PARTIAL; }
+  f->fin = (buf[0] & 0x80) != 0;
+  f->opcode = buf[0] & 0x0f;
+  if (buf[1] & 0x80) { return WS_CLIENT_FRAME_MASKED; }
+  got = ws_frame_length(buf, len, &f->payload_len, &f->header_len);
+  if (got <= 0) { return got == 0 ? WS_FRAME_PARTIAL : WS_CLIENT_FRAME_TOO_LONG; }
+  if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
+  return WS_FRAME_WHOLE;
+}
+
 static void ws_client_process(WsClient *c) {
   for (;;) {
     unsigned char *buf = (unsigned char *)c->buf;
@@ -4999,31 +5206,25 @@ static void ws_client_process(WsClient *c) {
         continue;
       }
     }
-    if (len < 2) { return; }
     {
-      int fin = (buf[0] & 0x80) != 0;
-      int opcode = buf[0] & 0x0f;
-      size_t payload_len = buf[1] & 0x7f;
-      size_t header_len = 2;
+      WsFrame f;
+      int st = ws_client_frame_next(buf, len, &f);
+      int fin = f.fin;
+      int opcode = f.opcode;
+      size_t payload_len = f.payload_len;
       size_t frame_len;
       unsigned char *payload;
-      if (buf[1] & 0x80) { c->failed = 1; c->closed = 1; return; }
-      if (payload_len == 126) {
-        if (len < 4) { return; }
-        payload_len = ((size_t)buf[2] << 8) | buf[3];
-        header_len = 4;
-      } else if (payload_len == 127) {
-        uint64_t v = 0;
-        int j;
-        if (len < 10) { return; }
-        for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
-        if (v > (uint64_t)1 << 62) { c->failed = 1; return; }
-        payload_len = (size_t)v;
-        header_len = 10;
+      if (st != WS_FRAME_WHOLE) {
+        if (st == WS_CLIENT_FRAME_MASKED) {
+          c->failed = 1;
+          c->closed = 1;
+        } else if (st == WS_CLIENT_FRAME_TOO_LONG) {
+          c->failed = 1;
+        }
+        return;
       }
-      frame_len = header_len + payload_len;
-      if (len < frame_len) { return; }
-      payload = buf + header_len;
+      frame_len = f.header_len + payload_len;
+      payload = buf + f.header_len;
       if (opcode == 9) {
         ws_client_send_frame(c, 10, (const char *)payload, payload_len);
       } else if (opcode == 8) {
@@ -6051,67 +6252,89 @@ char *avant_http_resp_headers(const char *raw) {
   return build_packed_headers(headers, num_headers, raw, (size_t)pret, NULL);
 }
 
-/* gc-lint: holds nothing (make_bytes roots its source (an interior address of the response or a malloc copy); nothing heap is read after it). */
-char *avant_http_resp_body(const char *raw) {
-  size_t n = avant_str_n(raw);
+/* The body of a whole response, raw[0..n) (the seam the response's
+ * tests and fuzzers call): 0 with the body in *body (*body_len bytes):
+ * inside raw, or in *work, a malloc'd copy the caller frees, when it was
+ * chunked (*work is NULL otherwise); 3 when the response is invalid (its
+ * head, its chunks, or a Content-Length that is repeated, not a number
+ * or longer than what is there); 4 when memory ran out. */
+static int resp_body_frame(const char *raw, size_t n, const char **body,
+                           size_t *body_len, char **work) {
   int status = 0;
   struct phr_header headers[HTTP_MAX_HEADERS];
   size_t num_headers = 0;
   int pret = 0;
   const char *value = NULL;
   size_t value_len = 0;
-  const char *body;
-  size_t body_len;
-  set_status(0);
+  *work = NULL;
+  *body = "";
+  *body_len = 0;
   if (!parse_response_head(raw, n, &status, headers, &num_headers, &pret)) {
-    set_status(3);
-    return make_bytes("", 0);
+    return 3;
   }
   /* A 204 or a 304 has no body whatever its head says (RFC 9112 6.3):
    * a 304's Content-Length is the length the full answer would have, so
    * reading it as this body's length made the response invalid. A HEAD's
    * answer is the caller's to know (http_fetch_once). */
   if (status == 204 || status == 304) {
-    return make_bytes("", 0);
+    return 0;
   }
-  body = raw + pret;
-  body_len = n - (size_t)pret;
+  *body = raw + pret;
+  *body_len = n - (size_t)pret;
   if (find_header(headers, num_headers, "Transfer-Encoding", &value,
                   &value_len) &&
       ascii_ieq_contains(value, value_len, "chunked")) {
     /* phr_decode_chunked rewrites the buffer in place; work on a copy. */
-    char *work = (char *)malloc(body_len ? body_len : 1);
+    size_t src_len = *body_len;
     struct phr_chunked_decoder decoder;
-    size_t src_len = body_len;
     ssize_t done;
-    if (!work) {
-      set_status(4);
-      return make_bytes("", 0);
+    char *copy = (char *)malloc(src_len ? src_len : 1);
+    *body = "";
+    *body_len = 0;
+    if (!copy) {
+      return 4;
     }
-    memcpy(work, body, body_len);
+    memcpy(copy, raw + pret, src_len);
     memset(&decoder, 0, sizeof(decoder));
-    done = phr_decode_chunked(&decoder, work, &src_len);
+    done = phr_decode_chunked(&decoder, copy, &src_len);
     if (done < 0) {
-      free(work);
-      set_status(3);
-      return make_bytes("", 0);
+      free(copy);
+      return 3;
     }
-    {
-      char *out = make_bytes(work, src_len);
-      free(work);
-      return out;
-    }
+    *work = copy;
+    *body = copy;
+    *body_len = src_len;
+    return 0;
   }
   {
     long want = 0;
     int cl = resp_content_length(headers, num_headers, &want);
-    if (cl < 0 || (cl > 0 && (size_t)want > body_len)) {
-      set_status(3);
-      return make_bytes("", 0);
+    if (cl < 0 || (cl > 0 && (size_t)want > *body_len)) {
+      *body = "";
+      *body_len = 0;
+      return 3;
     }
     if (cl > 0) {
-      return make_bytes(body, (size_t)want);
+      *body_len = (size_t)want;
     }
   }
-  return make_bytes(body, body_len);
+  return 0;
+}
+
+/* gc-lint: holds nothing (make_bytes roots its source (an interior address of the response or a malloc copy); nothing heap is read after it). */
+char *avant_http_resp_body(const char *raw) {
+  const char *body;
+  size_t body_len;
+  char *work;
+  char *out;
+  int st;
+  set_status(0);
+  st = resp_body_frame(raw, avant_str_n(raw), &body, &body_len, &work);
+  if (st) {
+    set_status(st);
+    return make_bytes("", 0);
+  }
+  out = make_bytes(body, body_len);
+  free(work);
+  return out;
 }

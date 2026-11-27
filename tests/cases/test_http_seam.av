@@ -1,0 +1,40 @@
+import harness
+import std.fs
+
+// The HTTP server's and clients' parsing read from buffers, with no
+// socket (tools/http-seam.sh check): the hand-written requests of
+// tests/fuzz/http/requests.txt read by Avant and by llhttp, a second
+// HTTP/1 parser, each verdict and each agreement or disagreement as the
+// file states it; and the checked-in corpora of the four fuzz targets
+// (the request head, the requests of a connection, the WebSocket frames,
+// the client's response) replayed with their properties, under
+// AddressSanitizer and UndefinedBehaviorSanitizer. About 10 s, most of
+// it building llhttp and the seam.
+
+fn has(hay: String, needle: String): Bool {
+  hay.contains(needle)
+}
+
+fn test_http_seam(c: Checks) {
+  c.suite("tests/cases/test_http_seam.av")
+  root = avant_test_root()
+  out = scratch_dir()
+  log = "${scratch()}/http-seam.log"
+  status = run_out("/bin/sh", ["${root}/tools/http-seam.sh", "check", out], log) ?? -1
+  text = fs.read(log) ?? ""
+  c.eq_int(status, 0, "tools/http-seam.sh check: every case and property holds (${text})")
+  c.expect(has(text, ", as stated"), "the hand-written requests read as tests/fuzz/http/requests.txt states")
+  for t in ["request", "stream", "ws", "response"] {
+    c.expect(has(text, "replay ${t}: replayed "), "the ${t} target's corpus is replayed")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_http_seam(c)
+  c.finish()
+}

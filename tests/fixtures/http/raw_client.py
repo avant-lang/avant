@@ -437,6 +437,38 @@ def hosts():
     return ",".join(out)
 
 
+def lines():
+    # The head's lines beyond Content-Length and Host: a line continued
+    # on the next (obs-fold) is 400 and close on any header (RFC 9112
+    # 5.2), as is a head over the 16 KiB limit that arrives in one read;
+    # the Connection list is read by its tokens, from every line; a
+    # CONNECT with a Content-Length is 400 (it has no content, RFC 9110
+    # 9.3.6, so a proxy finds the next request where its body was read).
+    hidden = get("/hidden")
+    out = []
+
+    def case(name, raw, want_status, want_closed):
+        status, data, closed = exchange(raw)
+        ok = status == want_status and closed == want_closed and b"smuggled" not in data
+        out.append("%s:%s" % (name, status if ok else "BAD(%d,%s,%r)" % (status, closed, data[-40:])))
+
+    case("fold", b"GET /ping HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n" + hidden, 400, True)
+    big = b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX: "
+    # The whole head is the limit at most: line, Host, Connection, X and
+    # the blank line.
+    room = 16384 - len(big) - 4
+    case("head-at-limit", big + b"a" * room + b"\r\n\r\n", 200, True)
+    case("head-over-limit", big + b"a" * (room + 1) + b"\r\n\r\n" + hidden, 400, True)
+    case("connect-length", b"CONNECT x:80 HTTP/1.1\r\nHost: x:80\r\nContent-Length: 5\r\n\r\n" + hidden, 400, True)
+    case("second-close", b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n" + hidden, 200, True)
+    s = connect()
+    s.sendall(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: closed\r\n\r\n" + get("/ping"))
+    got = read_answers(s, 2)
+    s.close()
+    out.append("closed-is-not-close:%s" % (200 if got == [(200, b"pong"), (200, b"pong")] else "BAD(%r)" % got))
+    return ",".join(out)
+
+
 def header_split(port_file):
     # tests/fixtures/http/header_split.av writes its port to
     # port_file and answers GET /h with a header its handler sets. What
@@ -1090,6 +1122,8 @@ try:
         result = lengths()
     elif mode == "hosts":
         result = hosts()
+    elif mode == "lines":
+        result = lines()
     elif mode == "header_split":
         result = header_split(arg)
     elif mode == "trickle_head":

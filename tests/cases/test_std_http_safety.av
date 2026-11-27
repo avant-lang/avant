@@ -104,6 +104,7 @@ fn close_unread_round(port: Int, out: sync.Channel(String), root: String, stamp:
   out.send(raw_client(port, root, stamp, "close_unread", "2000"))
   out.send(raw_client(port, root, stamp, "lengths", ""))
   out.send(raw_client(port, root, stamp, "hosts", ""))
+  out.send(raw_client(port, root, stamp, "lines", ""))
   stop(port)
   0
 }
@@ -1673,6 +1674,16 @@ fn test_std_http_safety(c: Checks, root: String) {
     hwant: Array(String) = []
     hwant.push("hosts=none:400,two:400,same:400,case:400,folded:400,ws-none:400,1.0-two:400,1.0-none:200,empty:200,bad-space:400,bad-at:400,bad-path:400,bad-query:400,bad-colons:400,bad-port-alpha:400,bad-pct-bad:400,bad-pct-hex:400,bad-v6-open:400,bad-v6-empty:400,bad-v6-tail:400,bad-v6-space:400,bad-quote:400,bad-high:400,ok-name:200,ok-port:200,ok-v4:200,ok-v6:200,ok-v6-bare:200,ok-pct:200,ok-subdelims:200,ok-port-empty:200,one:200")
     expect_lines(c, out, hwant, "a request without Host, or with two, is refused:")
+    // A folded line on any header reached the handler as a line without
+    // a name, a head over the limit was taken when it came in one read,
+    // and the Connection list was searched for words in its first line
+    // only, and a CONNECT's Content-Length was read as a body. RFC 9112
+    // 5.2: obs-fold is 400; the head limit holds however the head
+    // arrives; Connection is a list of tokens, from every line; a CONNECT
+    // has no content (RFC 9110 9.3.6), so one with a length is 400.
+    iwant: Array(String) = []
+    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200")
+    expect_lines(c, out, iwant, "folded lines, the head limit and the Connection list:")
   } else {
     c.expect(false, "listen for the close-unread test")
   }
