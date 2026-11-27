@@ -2,6 +2,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -176,14 +177,16 @@ static inline AvantHashX *hx(const AvantHash *h) {
 
 /* The process's seed (above): drawn once, at the first hash made, from
  * the system's entropy; AVANT_HASH_SEED (a decimal number) fixes it, for
- * a measurement that must repeat its probes exactly. Every hash takes
- * it at its creation, so a race between two threads' first hashes only
- * gives each its own seed. With it, the secret String keys are hashed
- * under (hash_bytes): four 64-bit words, drawn from the system's entropy
- * as well, or derived from the fixed seed (AVANT_HASH_SEED=0 gives the
- * same secret in every run). The secret is written before the seed is
- * marked set, so a hash that read the seed reads the secret it goes
- * with. */
+ * a measurement that must repeat its probes exactly. With it, the
+ * secret String keys are hashed under (hash_bytes): four 64-bit words,
+ * drawn from the system's entropy as well, or derived from the fixed
+ * seed (AVANT_HASH_SEED=0 gives the same secret in every run). The draw
+ * happens once in the process, whichever threads make their first hash
+ * at the same moment: the first runs it and the others wait for it
+ * (pthread_once), since every hashing reads the one secret, and a table
+ * whose keys were placed under one secret would be probed under another
+ * and miss them. The secret is written before the seed is marked set,
+ * so a hash that read the seed reads the secret it goes with. */
 static uint32_t g_hash_seed;
 static int g_hash_seed_set;
 static uint64_t g_hash_secret[4];
@@ -195,7 +198,9 @@ static uint64_t splitmix64(uint64_t *x) {
   return z ^ (z >> 31);
 }
 
-static __attribute__((noinline, cold)) uint32_t hash_seed_draw(void) {
+static pthread_once_t g_hash_seed_once = PTHREAD_ONCE_INIT;
+
+static void hash_seed_draw_once(void) {
   uint32_t v = 0;
   uint64_t k[4];
   int i;
@@ -234,7 +239,11 @@ static __attribute__((noinline, cold)) uint32_t hash_seed_draw(void) {
   }
   __atomic_store_n(&g_hash_seed, v, __ATOMIC_RELAXED);
   __atomic_store_n(&g_hash_seed_set, 1, __ATOMIC_RELEASE);
-  return v;
+}
+
+static __attribute__((noinline, cold)) uint32_t hash_seed_draw(void) {
+  pthread_once(&g_hash_seed_once, hash_seed_draw_once);
+  return __atomic_load_n(&g_hash_seed, __ATOMIC_RELAXED);
 }
 
 static inline uint32_t hash_seed(void) {
