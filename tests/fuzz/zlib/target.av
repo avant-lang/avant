@@ -33,15 +33,11 @@ fn one(data: Bytes) {
     kit.fail("compress_into's output does not uncompress_into: ${err.message}")
   }
   kit.check(udst.to_s() == data.to_s(), "uncompress_into . compress_into changed the bytes")
-  // uncompress allocates the length the input claims before it reads
-  // the stream, up to the String ceiling, whatever the stream could hold
-  // (four bytes can make it take 2 GiB); until it is bounded by what a
-  // stream of that size can inflate to (deflate's 1032:1), an input that
-  // claims more is not decompressed here.
-  if claimed(data) > (data.size - 4) * 1032 + 64 {
-    return
-  }
+  // Any claimed length: a claim past what the stream can make is invalid
+  // data, and no claim is allocated before the stream makes it (the run's
+  // memory limit would stop a call that took 2 GiB for five bytes).
   if raw = data.uncompress() {
+    kit.check(raw.size == claimed(data), "uncompress gave other than the length the input claims")
     again = raw.compress().uncompress() else e {
       kit.fail("a decompressed input does not round-trip")
       return
