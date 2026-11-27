@@ -2546,11 +2546,26 @@ static inline void gc_poison(void *p, size_t n) {
  * no correct program writes.) N is a whole number of lines. */
 static inline void gc_poison_checked(void *p, size_t n) {
   if (gc_heap.set.verify | gc_heap.set.stress) {
+    /* The first line by word stores, then the filled part copied after
+     * itself, doubling: a hole of a few lines costs a few stores, a whole
+     * block a few library copies (a loop of word stores over the whole
+     * hole cost the stress mode a fifth more instructions; copies of 8,
+     * 16, 32 ... bytes, a call each, cost the many small holes the stress
+     * mode hands out). */
     uint64_t *w = (uint64_t *)p;
+    uint8_t *b = (uint8_t *)p;
     uint64_t v = gc_heap.set.hole_poison;
+    size_t first = n < LINE_SIZE ? n : LINE_SIZE;
+    size_t done;
     size_t i;
-    for (i = 0; i < n / sizeof(uint64_t); i++) {
+    for (i = 0; i < first / sizeof(uint64_t); i++) {
       w[i] = v;
+    }
+    done = first;
+    while (done < n) {
+      size_t k = done < n - done ? done : n - done;
+      memcpy(b + done, b, k);
+      done += k;
     }
   }
 }
