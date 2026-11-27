@@ -173,8 +173,14 @@
  *   code's allocations too, the inline path being
  *   off under it) that moves
  *   every young object S+ can move and fills freed memory with 0xdb
- *   (the stress mode, avant_gc_collect.c), so a function that breaks
- *   RC1 or RC2 reads poison or an old copy at once; AVANT_GC_VERIFY=1's
+ *   (the stress mode, avant_gc_collect.c). An object is young only
+ *   through two collections (an aged copy at the first, the promoting
+ *   copy at the second), so a function that breaks RC1 or RC2 reads
+ *   poison or an old copy at once only when the object it keeps was made
+ *   by one of the last two allocations; AVANT_GC_STRESS_AGE=N keeps every
+ *   object young, moved at each collection, through its first N
+ *   collections, so an argument made by any of the last N allocations
+ *   meets the move (the young-keeping variant); AVANT_GC_VERIFY=1's
  *   remembered-set check catches RC3; tools/gc-lint.sh fails the gate
  *   when an allocating call stands in a function with neither a scope,
  *   a region nor the comment.
@@ -300,6 +306,13 @@
  *                          (mixed blocks too), and freed memory (free
  *                          young lines, evacuated blocks, freed large
  *                          runs) is filled with 0xdb
+ *   AVANT_GC_STRESS_AGE    number, 2 to 255, default 2, read only under
+ *                          AVANT_GC_STRESS=1 (testing): the young
+ *                          collections an object lives through before
+ *                          the stress mode promotes it; each one before
+ *                          the last copies it, still young, so it moves
+ *                          at every one of its first N collections (2:
+ *                          the stress mode's own aging, one aged copy)
  *
  * Retired (setting one is reported and has no effect):
  * AVANT_NURSERY_DISCARD, AVANT_GC_REM_FRONTIER, AVANT_GC_YOUNG_SIZING,

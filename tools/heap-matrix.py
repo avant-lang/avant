@@ -1504,6 +1504,10 @@ def program(kn, pn):
         disp += f"  if state == \"{st}\" {{\n    return reach_{st}(st)\n  }}\n"
     disp += f"  reach_{STATES[-1]}(st)\n"
     text += MAIN.replace("DISPATCH", disp)
+    # One blank line between declarations, as `avant format` writes them
+    # (a kind's own declarations end with one already).
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
     return name, text
 
 
