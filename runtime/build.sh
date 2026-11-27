@@ -4,6 +4,9 @@
 #
 #   sh runtime/build.sh         build the objects
 #   sh runtime/build.sh --cc    print the C compiler it would build them with
+#   sh runtime/build.sh --sanitize=MODE
+#                               build an instrumented copy of the objects
+#                               into runtime/build/san/MODE/ (below)
 #
 # The C compiler is CC when it is set (CC=gcc builds the runtime with gcc,
 # the other compiler it is written for), else the clang of the LLVM the
@@ -12,8 +15,26 @@
 # runtime's. Measured against gcc 15.2 over every LangArena task, the
 # runtime clang builds runs most of the runtime-heavy tasks faster (a radix
 # sort, the suffix sorting, the JSON codec, the allocator's slow path).
+#
+# An instrumented runtime, for checking the runtime itself and not for
+# shipping: --sanitize=MODE compiles every object (the vendored libraries'
+# included) with a clang instrumentation and writes them into
+# runtime/build/san/MODE/, never into runtime/build/, whose objects stay
+# the same bytes. MODE is address (AddressSanitizer with LeakSanitizer),
+# undefined (UndefinedBehaviorSanitizer), thread (ThreadSanitizer),
+# coverage (clang's source coverage) or fuzzer (AddressSanitizer with
+# libFuzzer's edge counters and comparison hooks, the objects a libFuzzer
+# driver reads). A program links that copy when the compiler runs with
+# AVANT_RUNTIME_SANITIZE=MODE (compiler/llvm/driver.av, a variable of the
+# suite's tools, not of users): the link then runs the clang named in the
+# copy's link.txt with the flags written there, one a line after it.
+# Neither the bind helper nor the compiler's LLVM object is built there.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+san=""
+case "${1:-}" in
+  --sanitize=*) san=${1#--sanitize=} ;;
+esac
 llvm_default=/opt/llvm-22.1.8/bin/llvm-config
 [ -x "$llvm_default" ] || llvm_default=llvm-config-22
 if [ -n "${CC:-}" ]; then
@@ -31,10 +52,37 @@ if [ "${1:-}" = --cc ]; then
   exit 0
 fi
 mkdir -p "$root/build"
+out="$root/build"
+san_cflags=""
+san_link=""
+if [ -n "$san" ]; then
+  "$cc" --version 2> /dev/null | grep -q clang || { echo "runtime/build.sh: --sanitize needs clang; $cc is not" >&2; exit 1; }
+  case "$san" in
+    address) san_cflags="-fsanitize=address"; san_link="-fsanitize=address" ;;
+    undefined) san_cflags="-fsanitize=undefined"; san_link="-fsanitize=undefined" ;;
+    thread) san_cflags="-fsanitize=thread"; san_link="-fsanitize=thread" ;;
+    coverage)
+      # The profile runtime named by its archive, not by clang's flag, so
+      # any C compiler links it (a test's own CC wrapper around gcc).
+      pr=$("$cc" -print-runtime-dir)/libclang_rt.profile.a
+      [ -f "$pr" ] || { echo "runtime/build.sh: --sanitize=coverage needs $pr (clang's compiler-rt)" >&2; exit 1; }
+      san_cflags="-fprofile-instr-generate -fcoverage-mapping"; san_link="$pr -Wl,-u,__llvm_profile_runtime" ;;
+    fuzzer)
+      # The driver is the program's own (LLVMFuzzerRunDriver from a C
+      # shim), so the link takes libFuzzer without its main.
+      fz=$("$cc" -print-runtime-dir)/libclang_rt.fuzzer_no_main.a
+      [ -f "$fz" ] || { echo "runtime/build.sh: --sanitize=fuzzer needs $fz (clang's compiler-rt with libFuzzer)" >&2; exit 1; }
+      san_cflags="-fsanitize=address,fuzzer-no-link"; san_link="-fsanitize=address,fuzzer-no-link $fz -lstdc++" ;;
+    *) echo "runtime/build.sh: --sanitize=$san: the modes are address, undefined, thread, coverage and fuzzer" >&2; exit 1 ;;
+  esac
+  out="$root/build/san/$san"
+fi
 # One build of a tree's runtime at a time: the objects are written in
 # place, and a second build started meanwhile (another test run of the
 # same checkout) would link a runtime with half its units. The second
-# waits for the first, on a lock file in runtime/build.
+# waits for the first, on a lock file in runtime/build. An instrumented
+# build takes the same lock: the base64 library builds inside its own
+# source tree.
 if [ -z "${AVANT_RUNTIME_BUILD_LOCK:-}" ] && command -v flock > /dev/null 2>&1; then
   AVANT_RUNTIME_BUILD_LOCK=1 exec flock "$root/build/.build.lock" sh "$root/build.sh" "$@"
 fi
@@ -59,7 +107,9 @@ prefix="-ffile-prefix-map=$root=runtime"
 # stack clash probes, control-flow protection (endbr64), the fortified
 # libc calls. With Ubuntu's gcc they change no byte of any object. Every
 # compile below takes them, the vendored libraries' included.
-harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security"
+# An instrumented build (--sanitize) adds its instrumentation here, so the
+# vendored libraries take it too.
+harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
 cflags="-O2 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
 
 # The translation units compile at once: par starts a command in the
@@ -104,6 +154,17 @@ core_units="avant_rt_traps avant_gc_heap avant_gc_alloc avant_gc_los avant_gc_re
 # after the merge only the symbols avant_rt.exports lists stay global, so a
 # function or variable the units share with each
 # other never becomes part of the object's surface.
+# The instrumentation's own globals (an instrumented build's only): the
+# surface check reads past them, as they are the instrumentation's and not
+# the runtime's (AddressSanitizer's registration guard of the globals,
+# the coverage counters' and profile records' names).
+san_own() {
+  if [ -n "$san" ]; then
+    grep -Ev '^_{2,3}(asan|tsan|ubsan|sancov|llvm_profile|profc|profd|profbm|profvp|llvm_prf|covrec|llvm_coverage)_' || true
+  else
+    cat
+  fi
+}
 build_core() {
   out=$1
   mkdir -p "$out"
@@ -121,12 +182,12 @@ build_core() {
   # visibility and the runtime-internal section hidden.
   want_abi=$(sed -n '/^# runtime-internal$/q; /^[^#]/p' "$root/avant_rt.exports" | LC_ALL=C sort)
   want_int=$(sed -n '/^# runtime-internal$/,$p' "$root/avant_rt.exports" | sed -n '/^[^#]/p' | LC_ALL=C sort)
-  have=$(nm -g --defined-only "$out/avant_rt_merged.o" | awk '{print $3}' | LC_ALL=C sort)
+  have=$(nm -g --defined-only "$out/avant_rt_merged.o" | awk '{print $3}' | san_own | LC_ALL=C sort)
   if [ "$have" != "$(printf '%s\n%s\n' "$want_abi" "$want_int" | sed '/^$/d' | LC_ALL=C sort)" ]; then
     echo "runtime/build.sh: avant_rt.o's global symbols differ from avant_rt.exports" >&2
     exit 1
   fi
-  hidden=$(readelf -sW "$out/avant_rt_merged.o" | awk '$5 == "GLOBAL" && $7 != "UND" && $6 == "HIDDEN" {print $8}' | LC_ALL=C sort)
+  hidden=$(readelf -sW "$out/avant_rt_merged.o" | awk '$5 == "GLOBAL" && $7 != "UND" && $6 == "HIDDEN" {print $8}' | san_own | LC_ALL=C sort)
   if [ "$hidden" != "$want_int" ]; then
     echo "runtime/build.sh: avant_rt.o's hidden globals differ from avant_rt.exports' runtime-internal section" >&2
     exit 1
@@ -159,12 +220,15 @@ build_core() {
   par "$cc" -c $cflags -o "$out/avant_tls.o" "$root/avant_tls.c"
 }
 
-build_core "$root/build"
+# An instrumented copy is built whole each time: what an earlier build
+# left (an object of a mode's failed build) is never linked.
+[ -z "$san" ] || rm -rf "$out"
+build_core "$out"
 # The seed-ABI copy an older build made (a 32-bit avant_int for the
 # v0.40.0 seed's B) is gone; a checkout built before keeps none.
 rm -rf "$root/build/seed-abi"
 for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_digest.c; do
-  compile "$root/$name" "$root/build/${name%.c}.o"
+  compile "$root/$name" "$out/${name%.c}.o"
 done
 
 # zlib, vendored at the pin in third_party/zlib/PIN: the library
@@ -174,18 +238,18 @@ done
 # needs no -lz; only the avant_* symbols stay global, so a program that
 # binds a system zlib itself (examples/zlib.av) cannot clash.
 zl="$root/third_party/zlib"
-zl_out="$root/build/zlib"
+zl_out="$out/zlib"
 rm -rf "$zl_out"
 mkdir -p "$zl_out"
 for f in adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil; do
   par "$cc" -c -O3 -pthread -fno-omit-frame-pointer $harden -D_LARGEFILE64_SOURCE=1 -DHAVE_HIDDEN \
     -I"$zl" -o "$zl_out/$f.o" "$zl/$f.c"
 done
-par "$cc" -c $cflags -I"$zl" -o "$root/build/avant_zlib_own.o" "$root/avant_zlib.c"
+par "$cc" -c $cflags -I"$zl" -o "$out/avant_zlib_own.o" "$root/avant_zlib.c"
 par_wait
-ld -r -o "$root/build/avant_zlib.o" "$root/build/avant_zlib_own.o" "$zl_out"/*.o
-objcopy -w --keep-global-symbol='avant_*' "$root/build/avant_zlib.o"
-rm -rf "$zl_out" "$root/build/avant_zlib_own.o"
+ld -r -o "$out/avant_zlib.o" "$out/avant_zlib_own.o" "$zl_out"/*.o
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_zlib.o"
+rm -rf "$zl_out" "$out/avant_zlib_own.o"
 
 # PCRE2, vendored at the pin in third_party/pcre2/PIN: the 8-bit
 # library with JIT, configured as the system library std.regex linked
@@ -200,7 +264,7 @@ rm -rf "$zl_out" "$root/build/avant_zlib_own.o"
 # Its functions get sections of their own too, so its hot ones can be
 # placed (runtime/hot.txt, place_hot below).
 pcre="$root/third_party/pcre2"
-pcre_out="$root/build/pcre2"
+pcre_out="$out/pcre2"
 rm -rf "$pcre_out"
 mkdir -p "$pcre_out"
 for f in auto_possess chkdint chartables compile compile_cgroup compile_class config context convert \
@@ -210,24 +274,24 @@ do
   par "$cc" -c -O2 -pthread -fno-omit-frame-pointer -ffunction-sections $harden -DHAVE_CONFIG_H -DPCRE2_CODE_UNIT_WIDTH=8 \
     -DHEAP_LIMIT=262144 -I"$pcre/src" -o "$pcre_out/pcre2_$f.o" "$pcre/src/pcre2_$f.c"
 done
-par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$root/build/avant_re_own.o" "$root/avant_re.c"
+par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$out/avant_re_own.o" "$root/avant_re.c"
 # yyjson, the longest unit, and picohttpparser compile beside PCRE2;
 # avant_http.o's merge below reads them.
-compile "$root/third_party/yyjson/yyjson.c" "$root/build/yyjson.o"
-compile "$root/third_party/picohttpparser/picohttpparser.c" "$root/build/picohttpparser.o"
+compile "$root/third_party/yyjson/yyjson.c" "$out/yyjson.o"
+compile "$root/third_party/picohttpparser/picohttpparser.c" "$out/picohttpparser.o"
 par_wait
-ld -r -o "$root/build/avant_re.o" "$root/build/avant_re_own.o" "$pcre_out"/*.o
-objcopy -w --localize-symbol='pcre2_*' --localize-symbol='_pcre2_*' "$root/build/avant_re.o"
-rm -rf "$pcre_out" "$root/build/avant_re_own.o"
+ld -r -o "$out/avant_re.o" "$out/avant_re_own.o" "$pcre_out"/*.o
+objcopy -w --localize-symbol='pcre2_*' --localize-symbol='_pcre2_*' "$out/avant_re.o"
+rm -rf "$pcre_out" "$out/avant_re_own.o"
 
 
 # picohttpparser folds into avant_http.o: the seed's link table names
 # avant_http.o only, so a new object could not be linked by the old
 # seed. The compiler's std.http row names avant_http.o for the pair.
 par_wait
-ld -r -o "$root/build/avant_http_merged.o" "$root/build/avant_http.o" "$root/build/picohttpparser.o"
-mv "$root/build/avant_http_merged.o" "$root/build/avant_http.o"
-rm -f "$root/build/picohttpparser.o"
+ld -r -o "$out/avant_http_merged.o" "$out/avant_http.o" "$out/picohttpparser.o"
+mv "$out/avant_http_merged.o" "$out/avant_http.o"
+rm -f "$out/picohttpparser.o"
 
 # aklomp/base64 e4cc438. LangArena's C port calls this library.
 # x86_64 builds the SIMD codecs; other machines get the plain codec.
@@ -244,18 +308,18 @@ esac
 # The library's Makefile adds its own flags to CFLAGS; function sections,
 # so its hot codecs can be placed (runtime/hot.txt, place_hot below).
 ( cd "$b64" && env CC="$cc" CFLAGS="$harden -ffunction-sections" $simd make -j"$(nproc 2> /dev/null || echo 1)" lib/libbase64.o )
-cp "$b64/lib/libbase64.o" "$root/build/libbase64.o"
+cp "$b64/lib/libbase64.o" "$out/libbase64.o"
 # The aklomp object stays separate: the compiler links it only for a
 # program that imports std.base64. The SIMD codecs need their own -m
 # flags, so they cannot be one translation unit with avant_base64.c.
 
 us="$root/third_party/uSockets/src"
-compile "$us/bsd.c" "$root/build/us_bsd.o"
-compile "$us/context.c" "$root/build/us_context.o"
-compile "$us/loop.c" "$root/build/us_loop.o"
-compile "$us/socket.c" "$root/build/us_socket.o"
-compile "$us/udp.c" "$root/build/us_udp.o"
-compile "$us/eventing/epoll_kqueue.c" "$root/build/us_epoll_kqueue.o"
+compile "$us/bsd.c" "$out/us_bsd.o"
+compile "$us/context.c" "$out/us_context.o"
+compile "$us/loop.c" "$out/us_loop.o"
+compile "$us/socket.c" "$out/us_socket.o"
+compile "$us/udp.c" "$out/us_udp.o"
+compile "$us/eventing/epoll_kqueue.c" "$out/us_epoll_kqueue.o"
 par_wait
 
 # The hot functions' own place. A function of runtime/hot.txt (the
@@ -280,15 +344,15 @@ par_wait
 place_hot() {
   while read -r o f; do
     case "$o" in ''|'#'*) continue ;; esac
-    [ -f "$root/build/$o" ] || { echo "runtime/build.sh: runtime/hot.txt names $o, which is not built" >&2; exit 1; }
+    [ -f "$out/$o" ] || { echo "runtime/build.sh: runtime/hot.txt names $o, which is not built" >&2; exit 1; }
     k=5
     [ "$o" = avant_rt.o ] && k=9
     # The function's section, or its clones' (gcc names a specialized
     # copy NAME.constprop.0, NAME.isra.0, ...).
-    secs=$(readelf -SW "$root/build/$o" | awk -v f="$f" '{ for (i = 1; i <= NF; i++) if ($i == ".text." f || index($i, ".text." f ".") == 1) print $i }')
+    secs=$(readelf -SW "$out/$o" | awk -v f="$f" '{ for (i = 1; i <= NF; i++) if ($i == ".text." f || index($i, ".text." f ".") == 1) print $i }')
     [ -n "$secs" ] || { echo "runtime/build.sh: runtime/hot.txt names $f, which $o has no section for" >&2; exit 1; }
     for sec in $secs; do
-      objcopy --rename-section "$sec=.avant_hot.$k.${sec#.text.}" "$root/build/$o"
+      objcopy --rename-section "$sec=.avant_hot.$k.${sec#.text.}" "$out/$o"
     done
   done < "$root/hot.txt"
   # The other functions' sections go back into one .text per object (and
@@ -296,16 +360,16 @@ place_hot() {
   # reads a few sections per object, not thousands (it cost every link a
   # third more instructions), and lays the code out as before but for the
   # padding between functions.
-  printf 'SECTIONS\n{\n  .text.unlikely : { *(.text.unlikely .text.unlikely.*) }\n  .text.exit : { *(.text.exit .text.exit.*) }\n  .text.startup : { *(.text.startup .text.startup.*) }\n  .text.hot : { *(.text.hot .text.hot.*) }\n  .text : { *(.text .text.*) }\n}\n' > "$root/build/text_merge.ld"
-  for o in "$root"/build/*.o; do
+  printf 'SECTIONS\n{\n  .text.unlikely : { *(.text.unlikely .text.unlikely.*) }\n  .text.exit : { *(.text.exit .text.exit.*) }\n  .text.startup : { *(.text.startup .text.startup.*) }\n  .text.hot : { *(.text.hot .text.hot.*) }\n  .text : { *(.text .text.*) }\n}\n' > "$out/text_merge.ld"
+  for o in "$out"/*.o; do
     # avant_llvm.o is the compiler's alone; libbase64.o's functions keep
     # their library's 16-byte alignment, so one .text would place them
     # otherwise (and it holds a few dozen).
     case "$o" in */avant_llvm.o|*/libbase64.o) continue ;; esac
-    ld -r -T "$root/build/text_merge.ld" -o "$o.merged" "$o" || exit 1
+    ld -r -T "$out/text_merge.ld" -o "$o.merged" "$o" || exit 1
     mv "$o.merged" "$o"
   done
-  rm -f "$root/build/text_merge.ld"
+  rm -f "$out/text_merge.ld"
 }
 place_hot
 
@@ -315,7 +379,18 @@ place_hot
 # check cannot see that (the exports file is its reference); the link of
 # the first program needing that object would fail instead, far from the
 # cause. link-check.sh names the symbol, the object and the reason.
-sh "$root/link-check.sh" "$root/build" "$root/avant_rt.exports"
+sh "$root/link-check.sh" "$out" "$root/avant_rt.exports"
+
+# An instrumented build ends here, with the link it needs: link.txt holds
+# the C compiler that links a program against these objects (the clang
+# that built them, whose instrumentation runtime they call) on its first
+# line, then the link's flags, one a line.
+if [ -n "$san" ]; then
+  # shellcheck disable=SC2086
+  printf '%s\n' "$cc" $san_link > "$out/link.txt.part"
+  mv "$out/link.txt.part" "$out/link.txt"
+  exit 0
+fi
 
 # The bind helper: tools/bind.c against libclang, into
 # runtime/build/avant-bind. `avant bind` runs it and builds nothing itself;

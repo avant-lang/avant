@@ -9,6 +9,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [The gate and the suite](#the-gate-and-the-suite)
 - [Checking a change](#checking-a-change)
 - [CI and the release checks](#ci-and-the-release-checks)
+- [Sanitizers and the runtime's coverage](#sanitizers-and-the-runtimes-coverage)
 - [Checking the documentation](#checking-the-documentation)
 
 ## How the compiler works
@@ -100,6 +101,14 @@ What CI runs (`.github/workflows/`), rehearsed here before a push, and the check
 **Internal variables for these checks** (never for programs): `AVANT_TEST_CPU=v4` makes `avant test` compile the test programs for that level instead of this machine's highest, and `AVANT_TEST_WRAP="WORDS"` starts every test process under those words (an emulator's command); neither reaches the test processes. `AVANT_BASE64_CODEC=plain|ssse3|sse41|sse42|avx|avx2` forces std.base64's codec (`tests/cases/test_base64_paths.av` runs every codec this CPU has against the plain one; a name the runtime does not build stops the program), as `AVANT_DIGEST_PORTABLE=1` forces std.digest's portable code.
 
 **The CI workflows.** Every action is pinned by the commit of its release tag, the tag in a comment beside it (`tests/tools/ci-local.sh` checks every `uses:` has both). The install checks install libclang 20 and run the packaged `avant-bind` (`SMOKE_REQUIRE_BIND=1`: a helper whose libraries are missing fails the smoke test instead of being skipped). A check of the tools' tests that needs `perf` (instruction counts) declares it by where it stands, below the line its script marks, and `tests/cases/test_tools.av` runs that script once more with a `perf` that fails, so a check that would print nothing on a runner without counters fails here first.
+## Sanitizers and the runtime's coverage
+
+The runtime can be built instrumented, for checking it and never for shipping: `sh runtime/build.sh --sanitize=MODE` writes a copy of every runtime object, the vendored libraries' included, into `runtime/build/san/MODE/` (MODE `address`: AddressSanitizer with LeakSanitizer; `undefined`; `thread`; `coverage`: clang's source coverage; `fuzzer`: AddressSanitizer with libFuzzer's counters, for a libFuzzer driver of the program's own), and leaves `runtime/build/` byte for byte as it was. A compiler run with `AVANT_RUNTIME_SANITIZE=MODE` links that copy into every program it builds (each runtime object taken from the mode's directory, with the flags its `link.txt` names, the link run by `CC` when it is set and else by the clang that built it); with `AVANT_CODE_SANITIZE=address`, `thread` or `fuzzer` as well (the same mode), the program's own code is instrumented too (LLVM's sanitizer passes after the mode's pipeline). Both are internal variables of the tools below, not options for users.
+
+| Command | What it gives |
+| --- | --- |
+| `sh tools/san-suite.sh OUT MODE` | the suite, the run goldens' examples and fixtures (plain, under the verifier and under the stress collector) and the LangArena programs (plain and under the verifier) with the runtime built for `address`, `undefined` or `thread` (for `thread`, the test files that run tasks, the pool and the HTTP server's loops), and the compiler built against it writing its own IR under the stress collector; every report a sanitizer writes, grouped by site (`tools/san-report.py`) in `OUT/report.txt`. The sanitizers write their reports into `OUT/reports/`, never on a program's standard error, so the suite's checks still read what the programs print. Suppressions are `tests/san/*.supp`, and the checks that cannot pass with an instrumented runtime (a test's own `malloc` or clock in front of the C library's) are `tests/san/expected.txt`, each line with its reason. One pass is a few shared runs of a few minutes each (`OUT/summary.txt` has each step's time) |
+| `sh tools/rt-cov.sh OUT` | how much of the runtime the suite reaches: the suite run once plain (by the compiler built with its own coverage on, so its report of `compiler/` is measured on the compiler that ships) and once under each collector mode, with the runtime built for `coverage`; one merged report per file (lines, branches, functions) of the runtime's objects in `OUT/runtime.txt` and `OUT/runtime.lcov`, the compiler's in `OUT/compiler.lcov`, and `OUT/summary.txt`: the runtime's own files, the collector's production files and every own file under 60% of its lines |
 
 ## Checking the documentation
 

@@ -3,8 +3,10 @@
 # linux-x86_64, pinned by version and sha256 and checked against its release
 # manager's signature (the key's fingerprint pinned too), reduced to what
 # tools/build-llvm.sh reads (llvm-config, the LLVM headers, the static
-# libraries) and the clang runtime/build.sh compiles the runtime with
-# (clang, its compiler headers). The release workflows and a local machine install the same
+# libraries), the clang runtime/build.sh compiles the runtime with
+# (clang, its compiler headers) and what an instrumented runtime needs
+# (runtime/build.sh --sanitize: clang's sanitizer and profile runtime
+# libraries; llvm-profdata and llvm-cov, which read its coverage). The release workflows and a local machine install the same
 # bytes, so the compiler CI ships is the one measured locally.
 #
 #   sh tools/install-llvm.sh [DEST]    (default /opt/llvm-22.1.8; absent or empty)
@@ -48,7 +50,8 @@ GNUPGHOME="$work/gnupg" gpgconf --kill gpg-agent 2> /dev/null || true
 mkdir -p "$work/x"
 tar -C "$work/x" -xJf "$work/$name.tar.xz" --wildcards \
   "$name/bin/llvm-config" "$name/include/llvm/*" "$name/include/llvm-c/*" "$name/lib/libLLVM*.a" \
-  "$name/bin/clang" "$name/bin/clang-${version%%.*}" "$name/lib/clang/${version%%.*}/include/*"
+  "$name/bin/clang" "$name/bin/clang-${version%%.*}" "$name/lib/clang/${version%%.*}/include/*" \
+  "$name/lib/clang/${version%%.*}/lib/*" "$name/bin/llvm-profdata" "$name/bin/llvm-cov"
 mkdir -p "$dest"
 cp -a "$work/x/$name/." "$dest/"
 got=$("$dest/bin/llvm-config" --version)

@@ -159,6 +159,9 @@ pub fn llvm_object(box: IrBox, job: LlvmJob, obj_path: String): String {
     cpu = llvm_cpu_default()
   }
   llvm_set_cpu(cpu)
+  if e = llvm_code_sanitize_error() {
+    return e
+  }
   gc_release.avant_gc_release()
   t1 = now_us()
   err = llvm_compile_text(text, "${name}.ll", job.codegen, obj_path)
@@ -351,6 +354,59 @@ pub fn llvm_linker_reads_script(flags: Array(String), log: String): Bool {
   ok
 }
 
+// The instrumented runtime a program links in place of runtime/build's
+// objects: the mode AVANT_RUNTIME_SANITIZE names (address, undefined,
+// thread, coverage, fuzzer), whose copy runtime/build.sh --sanitize=MODE
+// writes into runtime/build/san/MODE with the link it needs (link.txt:
+// the C compiler on its first line, then the link's flags, one a line).
+// An internal variable of the suite's sanitizer and coverage tools, not a
+// user flag; "" when it is not set, and then the link is the usual one.
+pub fn llvm_runtime_sanitize: String {
+  if v = process.env("AVANT_RUNTIME_SANITIZE") {
+    return v
+  }
+  ""
+}
+
+// The instrumentation of the program's own code: the mode
+// AVANT_CODE_SANITIZE names (address, thread, or fuzzer: libFuzzer's
+// counters and comparison hooks with AddressSanitizer), added to LLVM's
+// pipeline by runtime/avant_llvm.c. An internal variable of the suite's
+// tools, as AVANT_RUNTIME_SANITIZE is, which it needs set to the same
+// mode: the instrumented code calls that runtime's sanitizer. "" when it
+// is not set.
+pub fn llvm_code_sanitize: String {
+  if v = process.env("AVANT_CODE_SANITIZE") {
+    return v
+  }
+  ""
+}
+
+// Sets the next compile's instrumentation; the message when the variable
+// names no mode or its runtime is not the same mode's.
+fn llvm_code_sanitize_error: String? {
+  san = llvm_code_sanitize()
+  if !llvm_set_sanitize(san) {
+    return "AVANT_CODE_SANITIZE=${san}: the modes are address, thread and fuzzer"
+  }
+  if san.size > 0 && llvm_runtime_sanitize() != san {
+    return "AVANT_CODE_SANITIZE=${san} needs AVANT_RUNTIME_SANITIZE=${san}: the instrumented code calls that runtime's sanitizer"
+  }
+  nil
+}
+
+// path, or its instrumented copy: a file of the runtime's build directory
+// base that the instrumented directory dir also holds is linked from dir.
+pub fn llvm_san_object(path: String, base: String, dir: String): String {
+  if path.starts_with("${base}/") {
+    alt = "${dir}/${path[base.size + 1..path.size]}"
+    if fs.exists(alt) {
+      return alt
+    }
+  }
+  path
+}
+
 // cc OBJ <runtime objects> <job objects> <the runtime's avant_tls.o>
 // <flags> -Wl,-T,avant_hot.ld -o OUT: the hot thread-locals' object comes
 // after every other object, so no other object's thread-locals come
@@ -361,6 +417,10 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
   args.push(obj)
   root = avant_root()
   rt = runtime_objects(root)
+  san = llvm_runtime_sanitize()
+  if san.size > 0 {
+    return llvm_link_sanitized(obj, job, out_path, root, rt, san)
+  }
   args.concat(rt)
   args.concat(job.objects)
   args.push(runtime_tls_object(root))
@@ -397,3 +457,51 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
   ""
 }
 
+// llvm_link against the instrumented runtime of mode san
+// (llvm_runtime_sanitize): the same objects and flags, each runtime
+// object taken from runtime/build/san/SAN, with the flags its link.txt
+// names, the link run by CC when it is set (as every link is) and else by
+// the C compiler that built the objects, whose instrumentation runtime
+// they call. No hot-function script: the copy is for checking, not for
+// timing.
+fn llvm_link_sanitized(obj: String, job: LlvmJob, out_path: String, root: String, rt: Array(String), san: String): String {
+  base = "${root}/runtime/build"
+  dir = "${base}/san/${san}"
+  text = fs.read("${dir}/link.txt") ?? ""
+  lines = text.split("\n")
+  if lines.size < 2 || lines[0].size == 0 || !fs.exists("${dir}/avant_rt.o") {
+    return "AVANT_RUNTIME_SANITIZE=${san}: ${dir} holds no instrumented runtime; build it with sh runtime/build.sh --sanitize=${san}"
+  }
+  args: Array(String) = []
+  args.push(obj)
+  for o in rt {
+    args.push(llvm_san_object(o, base, dir))
+  }
+  for o in job.objects {
+    args.push(llvm_san_object(o, base, dir))
+  }
+  args.push(llvm_san_object(runtime_tls_object(root), base, dir))
+  for w in linker_flags_s(job.flags).split(" ") {
+    if w.size > 0 {
+      args.push(w)
+    }
+  }
+  i = 1
+  while i < lines.size {
+    if lines[i].size > 0 {
+      args.push(lines[i])
+    }
+    i += 1
+  }
+  args.push("-o")
+  args.push(out_path)
+  link = lines[0]
+  if v = process.env("CC"), fs.exists(v) {
+    link = v
+  }
+  code = tool_run(link, args)
+  if code != 0 {
+    return "link failed: ${link} exited ${code}"
+  }
+  ""
+}

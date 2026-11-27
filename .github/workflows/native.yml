@@ -32,13 +32,15 @@
 #
 # Tag pushes are `release.yml` (the same seed builds B there, and B the
 # shipped compiler on the new back end).
-# `native` also writes junit.xml and coverage/lcov.info (soft Codecov; not the
-# merge gate). Suite sets AVANT_COVERAGE_REPORT=0; the compiler CLI is
+# `native` also writes junit.xml and three coverage reports, the compiler's
+# (coverage/compiler.lcov), the standard library's (coverage/lcov.info) and
+# the runtime's (coverage/runtime.lcov) (soft Codecov, one flag each; not
+# the merge gate). Suite sets AVANT_COVERAGE_REPORT=0; the compiler CLI is
 # quiet anyway so `run FILE.av` stdout stays the program.
 # `AVANT_COVERAGE_REPORT=0` also hides the table of a covered program.
 # Hit counters are one shared map.
-# The suite sets AVANT_COVERAGE_LCOV=0. A later step writes coverage/lcov.info
-# once, after those processes have exited.
+# The suite sets AVANT_COVERAGE_LCOV=0. A later step writes
+# coverage/compiler.lcov once, after those processes have exited.
 # Push runs on every branch so branch uploads reach Codecov. There is
 # no pull_request trigger: a same-repo PR is covered by the push of its
 # head branch, seed is the pull-request correctness gate, and one run
@@ -121,6 +123,14 @@ jobs:
       - name: Build runtime objects
         run: sh runtime/build.sh
 
+      # The runtime's coverage: its objects built again with clang's
+      # source coverage into runtime/build/san/coverage, which every
+      # program the suite builds links (AVANT_RUNTIME_SANITIZE on the
+      # suite's step), each process writing its counts into a file of its
+      # own in coverage/prof/. runtime/build/ itself is unchanged.
+      - name: Build the runtime with source coverage
+        run: sh runtime/build.sh --sanitize=coverage
+
       - name: Build the bundled re2c
         # The static re2c a release ships (tools/build-re2c.sh), beside
         # bin/avant-b so the suite uses it.
@@ -161,26 +171,55 @@ jobs:
       - name: CPU paths
         run: sh .github/cpu-paths.sh bin/avant-b
 
+      # Three reports from the one suite run: the compiler's (B's own
+      # hits, written below), the standard library's (`--coverage`: each
+      # test program compiled with coverage, its lib/ and tests/ lines in
+      # coverage/lcov.info) and the runtime's (the instrumented runtime's
+      # counts in coverage/prof/).
       - name: Native suite on B
         env:
           AVANT_COMPILER: ./bin/avant-b
           AVANT_COVERAGE_LCOV: "0"
           AVANT_COVERAGE_REPORT: "0"
+          AVANT_RUNTIME_SANITIZE: coverage
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/coverage/prof/%p.profraw
         run: |
           set -euo pipefail
-          ./bin/avant-b test --junit junit.xml
+          ./bin/avant-b test --coverage --junit junit.xml
 
       # One writer. The suite left the hit file complete and did not open
       # coverage/lcov.info. This process reads that file and writes the report.
       - name: Write coverage report
         if: always()
         env:
-          AVANT_COVERAGE_LCOV: coverage/lcov.info
+          AVANT_COVERAGE_LCOV: coverage/compiler.lcov
           AVANT_COVERAGE_REPORT: "0"
         run: |
           if [ -x ./bin/avant-b ]; then
             ./bin/avant-b help
           fi
+
+      # The runtime's counts merged, and its report per file of the
+      # instrumented objects (the source paths are runtime/..., as
+      # runtime/build.sh writes them).
+      - name: Write the runtime's coverage report
+        if: always()
+        run: |
+          set -eu
+          llvm=/opt/llvm-22.1.8/bin
+          # One count file per process: a file several processes share
+          # (LLVM's %Nm pool) is lost whole when one of them is stopped
+          # while it writes (a test's ulimit -f, a killed child); such a
+          # process's own file is read past.
+          find coverage/prof -name '*.profraw' > coverage/prof.list
+          [ -s coverage/prof.list ] || { echo "no runtime counts: the suite did not run"; exit 1; }
+          echo "count files: $(wc -l < coverage/prof.list)"
+          "$llvm/llvm-profdata" merge -sparse --failure-mode=all -f coverage/prof.list -o coverage/runtime.profdata
+          set --
+          for o in runtime/build/san/coverage/*.o; do set -- "$@" -object "$o"; done
+          shift
+          "$llvm/llvm-cov" export -format=lcov -instr-profile=coverage/runtime.profdata "$@" > coverage/runtime.lcov
+          "$llvm/llvm-cov" report -instr-profile=coverage/runtime.profdata "$@" | tail -n 1
 
       - name: Upload LCOV and JUnit
         if: always()
@@ -190,15 +229,42 @@ jobs:
           path: |
             junit.xml
             coverage/lcov.info
+            coverage/compiler.lcov
+            coverage/runtime.lcov
           if-no-files-found: warn
 
-      - name: Codecov coverage (soft)
+      # One upload per part, each with its flag, so Codecov shows the
+      # compiler, the standard library and the runtime apart.
+      - name: Codecov coverage, the compiler (soft)
+        if: always()
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/compiler.lcov
+          flags: compiler
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Codecov coverage, the standard library (soft)
         if: always()
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/lcov.info
+          flags: lib
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Codecov coverage, the runtime (soft)
+        if: always()
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/runtime.lcov
+          flags: runtime
           fail_ci_if_error: false
           disable_search: true
 
