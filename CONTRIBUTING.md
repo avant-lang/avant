@@ -13,6 +13,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Fuzzing](#fuzzing)
 - [Generated programs: the differential](#generated-programs-the-differential)
 - [The heap-state matrix](#the-heap-state-matrix)
+- [Planted defects](#planted-defects)
 - [Checking the documentation](#checking-the-documentation)
 - [The HTTP parsing on buffers](#the-http-parsing-on-buffers)
 
@@ -146,6 +147,19 @@ A store of a reference can be right in most heap states and wrong in one: a reve
 | `sh tools/heap-matrix.sh run OUT [--modes M,M\|all] [--only GLOB]` | every cell (or those matching a glob) compiled by `AVANT_COMPILER` (default C′, linking the runtime `AVANT_ROOT` names) and run under verify and stress, or `all` five collector modes; `OUT/summary.txt` and `OUT/results.tsv` (cell, mode, verdict, why), a log per red run. A run is green when it exits 0, prints exactly `ok` and writes nothing on stderr; the aged and tenured cells' verify runs also need the counter of `AVANT_GC_STATS=1` that shows the collector made their state. About 60 s for 2,180 cells in five modes on four CPUs (under `AVANT_GC_STRESS=1`, where every allocation collects, a program's garbage loops are a fortieth as long) |
 
 `tests/cases/test_heap_matrix.av` checks the programs are the generator's and runs 522 cells (every primitive with its container old, large, pinned and run under mature allocation, small and large, and a young element; aged and tenured for one primitive of each container kind) under `AVANT_GC_VERIFY=1` and `AVANT_GC_STRESS=1` in the suite: about 11 s and 70 CPU-seconds.
+
+## Planted defects
+
+A check is as good as the defects it would catch. `tools/plant.sh` plants one defect at a time in a scratch copy (the checkout is never touched) and runs the detectors on it: each call of a barrier, of `avant_gc_overwrite` and of `avant_gc_moved` in the runtime removed; each card mark and remembered-set insertion of the collector (a table in `tools/plant.py`, each entry with what it protects) dropped; each handle (`AVANT_GC_ROOT`) registered for a dummy and each handle scope (`AVANT_GC_SCOPE`) left out of the thread's chain; each barrier the compiler emits (`compiler/llvm/emit_gc.av`'s forms and the lowering's barrier statements in `compiler/mir/`) removed. A plant no detector catches survives: it gets a test (a cell of the heap-state matrix, mostly) or a written reason (an equivalent plant: another barrier covers the same store, or nothing collects between the store and the handle's last use).
+
+| Command | What it gives |
+| --- | --- |
+| `sh tools/plant.sh list [KIND...]` | every site, `ID KIND FILE:LINE FUNCTION :: line`; the ID (kind, unit, function, occurrence) stays while lines move |
+| `sh tools/plant.sh prepare` | the base, once, in `PLANT_DIR` (default `$SCRATCH/plant`; the tool never uses `/tmp`): one traced run of `runtime/build.sh`, whose objects must equal the checkout's, and the unplanted compiler |
+| `sh tools/plant.sh build ID` | one plant's tree, rebuilding only what the planted unit feeds by replaying `runtime/build.sh`'s own logged commands (about a second for a runtime plant; an emitter plant builds its compiler from B, about 26 s); a plant that changes no byte is `noop` |
+| `sh tools/plant.sh run ID OUT [DETECTORS]` / `campaign OUT [KIND...]` | the detectors, kill-first unless `PLANT_ALL=1`: the heap-state matrix, the collector's test files under each collector mode, the plant's own unit's test files, the differential over 100 fixed generated programs; `OUT/results.tsv` and the totals |
+
+The tool's head comment lists the settings (the detectors, the jobs, the deadline, the runner each step goes through).
 
 ## Checking the documentation
 

@@ -1,0 +1,1445 @@
+#!/usr/bin/env python3
+"""The planted-defect campaign's engine; tools/plant.sh is its front and
+documents it (the kinds, the detectors, the costs). Run it through
+plant.sh: python3 -I tools/plant.py COMMAND ...
+
+It finds the plant sites in the sources (C by lines, as clang-format
+writes the runtime, with comments and literals masked; Avant by lines),
+patches one site in a copy, and rebuilds only what the patched unit
+feeds by replaying the commands runtime/build.sh itself ran in one
+traced build (prepare), so the tool never carries a copy of the build's
+flags or merges.
+"""
+import hashlib
+import json
+import os
+import re
+import resource
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WT = os.path.dirname(HERE)
+
+# ---------------------------------------------------------------- sources
+
+# The units outside the collector (barrier, overwrite, moved, root and
+# scope sites): runtime/avant_*.c but the collector's avant_gc_*.c and the
+# compiler's own avant_llvm.c (no program links it).
+def runtime_units():
+    d = os.path.join(WT, "runtime")
+    return sorted(f for f in os.listdir(d)
+                  if f.startswith("avant_") and f.endswith(".c")
+                  and not f.startswith("avant_gc_") and f != "avant_llvm.c")
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        return f.read()
+
+
+def write(path, text):
+    # A fresh file, never a write through a hard link into the base.
+    if os.path.lexists(path):
+        os.unlink(path)
+    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+
+
+def mask_c(src):
+    """SRC with comments and the insides of string and character
+    literals blanked (newlines kept), so offsets stay the source's."""
+    out = list(src)
+    n = len(src)
+    i = 0
+
+    def blank(a, b):
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        if src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j)
+            i = j
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif src[i] in "\"'":
+            q = src[i]
+            j = i + 1
+            while j < n and src[j] != q and src[j] != "\n":
+                j += 2 if src[j] == "\\" else 1
+            blank(i + 1, min(j, n))
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+ATTR = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
+CALLNAME = re.compile(r"([A-Za-z_]\w*)\s*\(")
+
+
+def c_functions(masked):
+    """Per line (0-based) the name of the function or macro it lies in
+    ('' outside), and the line each function starts on: a function starts
+    at a column-0 line with a parenthesis that is not a declaration and
+    ends at the next column-0 '}' (tools/gc-lint.sh reads C the same way);
+    a #define's continued lines belong to '#NAME'."""
+    lines = masked.split("\n")
+    owner = [""] * len(lines)
+    start = {}
+    cur = ""
+    in_macro = ""
+    for k, ln in enumerate(lines):
+        if in_macro:
+            owner[k] = in_macro
+            if not ln.rstrip().endswith("\\"):
+                in_macro = ""
+            continue
+        m = re.match(r"#\s*define\s+(\w+)", ln)
+        if m:
+            if ln.rstrip().endswith("\\"):
+                in_macro = "#" + m.group(1)
+                owner[k] = in_macro
+            continue
+        if cur:
+            owner[k] = cur
+            if ln.startswith("}"):
+                cur = ""
+            continue
+        if ln and not ln[0].isspace() and ln[0] not in "#}/*" and "(" in ln and not ln.rstrip().endswith(";"):
+            m = CALLNAME.search(ATTR.sub("", ln))
+            if m:
+                cur = m.group(1)
+                start[cur] = k
+                owner[k] = cur
+    return owner, start
+
+
+def close_paren(masked, i):
+    """The index just after the ')' matching the '(' at I."""
+    depth = 0
+    n = len(masked)
+    while i < n:
+        c = masked[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise ValueError("unbalanced parenthesis")
+
+
+def split_args(masked, a, b):
+    """The (start, end) spans of the top-level arguments between A and B
+    (the parentheses' insides)."""
+    spans = []
+    depth = 0
+    s = a
+    for k in range(a, b):
+        c = masked[k]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            spans.append((s, k))
+            s = k + 1
+    spans.append((s, b))
+    return spans
+
+
+def line_of(src, off):
+    return src.count("\n", 0, off)
+
+
+# ---------------------------------------------------------------- the curated tables
+
+# card: the collector's card marks, remembered-set insertions and the
+# barrier's own slow-path decisions. Each entry is a defect one real edit
+# could make: (name, file, function, old text, new text, occurrence of
+# the old text within the function, what the line protects).
+CARD = [
+    ("slot_ptrs_card", "runtime/avant_gc_remset.c", "avant_barrier_slot",
+     "gc_heap.cards[gc_card_index(slot)] = 1;", "(void)0;", 0,
+     "a store into a mature large pointer buffer marks the slot's card; without it the young collection, which reads only marked cards, misses the young reference"),
+    ("slot_ptrs_outside_all", "runtime/avant_gc_remset.c", "avant_barrier_slot",
+     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "a slot outside the pointer buffer counts every card"),
+    ("slot_ptrs_rem", "runtime/avant_gc_remset.c", "avant_barrier_slot",
+     "barrier_carded_rem(obj, h);", "(void)0;", 0,
+     "the pointer buffer whose card was marked joins the remembered set (REMC)"),
+    ("slot_span_first", "runtime/avant_gc_remset.c", "barrier_slot_span",
+     "gc_heap.cards[c] = 1;", "(void)0;", 0,
+     "an element store into a carded element buffer marks the slot's card"),
+    ("slot_span_rest", "runtime/avant_gc_remset.c", "barrier_slot_span",
+     "gc_heap.cards[++c] = 1;", "++c;", 0,
+     "an element whose reference words cross a card boundary marks every card of its span"),
+    ("slot_span_outside_all", "runtime/avant_gc_remset.c", "barrier_slot_span",
+     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "a slot outside the element buffer counts every card"),
+    ("slot_span_rem", "runtime/avant_gc_remset.c", "barrier_slot_span",
+     "barrier_carded_rem(obj, h);", "(void)0;", 0,
+     "the element buffer whose cards were marked joins the remembered set"),
+    ("slot_span_plain", "runtime/avant_gc_remset.c", "barrier_slot_span",
+     "avant_barrier(obj);", "(void)0;", 0,
+     "a mature large object that is not carded is remembered whole by the slot barrier"),
+    ("carded_rem_add", "runtime/avant_gc_remset.c", "barrier_carded_rem",
+     "rem_add_bit(obj, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "a carded buffer's first store since the set was emptied adds it to the set"),
+    ("bulk_card_all", "runtime/avant_gc_remset.c", "avant_barrier",
+     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "a carded buffer barriered without a slot (a bulk copy or fill) counts every card as marked"),
+    ("bulk_carded_rem", "runtime/avant_gc_remset.c", "avant_barrier",
+     "rem_add_bit(obj, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "a carded buffer barriered without a slot joins the remembered set"),
+    ("bulk_skip_remc", "runtime/avant_gc_remset.c", "avant_barrier",
+     "if (h->flags & AVANT_FLAG_REM) {", "if (h->flags & (AVANT_FLAG_REM | AVANT_FLAG_REMC)) {", 0,
+     "only a holder remembered whole skips the barrier: one remembered by its cards still needs every card counted on a bulk store"),
+    ("skip_large", "runtime/avant_gc_remset.c", "avant_barrier",
+     "if (h->flags & AVANT_FLAG_YOUNG) {", "if (h->flags & (AVANT_FLAG_YOUNG | AVANT_FLAG_LARGE)) {", 0,
+     "only a young holder skips the barrier (a large mature one must be remembered)"),
+    ("old_holder_rem", "runtime/avant_gc_remset.c", "avant_barrier",
+     "rem_add(obj);", "(void)0;", 0,
+     "an old holder's first store since the last young collection remembers it"),
+    ("rem_bit_push", "runtime/avant_gc_remset.c", "rem_add_bit",
+     "rem_push(&gc_heap.remset, &gc_heap.rem_n, &gc_heap.rem_cap, obj);", "(void)0;", 0,
+     "a holder whose remembered bit is set is in the set (one thread, or a collection)"),
+    ("rem_buf_push", "runtime/avant_gc_remset.c", "rem_add_bit",
+     "rem_push(&gc_thread.rembuf, &gc_thread.rembuf_n, &gc_thread.rembuf_cap, obj);", "(void)0;", 0,
+     "in a shared program the thread that set the bit appends the holder to its buffer, merged into the set at the next pause"),
+    ("keep_young_holders", "runtime/avant_gc_remset.c", "gc_rem_keep_young_holders",
+     "rem_add(obj);", "(void)0;", 0,
+     "a holder of a young large object that stays young after a young collection is remembered"),
+    ("keep_large_card_all", "runtime/avant_gc_remset.c", "gc_rem_keep_large_holders",
+     "h->flags |= AVANT_FLAG_CARD_ALL;", "(void)0;", 0,
+     "after a full collection that left young buffers young, a carded holder counts every card"),
+    ("keep_large_remc", "runtime/avant_gc_remset.c", "gc_rem_keep_large_holders",
+     "rem_add_bit(obj, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "after a full collection that left young buffers young, a carded holder of one is remembered"),
+    ("keep_large_rem", "runtime/avant_gc_remset.c", "gc_rem_keep_large_holders",
+     "rem_add_bit(obj, AVANT_FLAG_REM);", "(void)0;", 0,
+     "after a full collection that left young buffers young, a holder of one is remembered"),
+    ("settle_scan_remark", "runtime/avant_gc_remset.c", "gc_cards_settle",
+     "gc_heap.cards[ecs_c_] = 1;", "(void)0;", 0,
+     "a card read by its marks is marked again while one of its slots still names a young object"),
+    ("settle_all_mark", "runtime/avant_gc_remset.c", "gc_cards_settle",
+     "gc_heap.cards[gc_card_index(slot)] = 1;", "(void)0;", 0,
+     "a buffer scanned whole has the card of each slot naming a young object marked"),
+    ("settle_rem", "runtime/avant_gc_remset.c", "gc_cards_settle",
+     "rem_add_bit(p, AVANT_FLAG_REMC);", "(void)0;", 0,
+     "a carded buffer with a marked card after a young collection stays remembered"),
+    ("scrub_card_all", "runtime/avant_gc_remset.c", "gc_rem_full_scrub",
+     "h->flags |= AVANT_FLAG_CARD_ALL;", "(void)0;", 0,
+     "a carded entry kept by a full collection counts every card (defragmentation moved what its cards said)"),
+    ("scrub_drops_live", "runtime/avant_gc_remset.c", "gc_rem_full_scrub",
+     "!rem_names_young(obj)", "1", 0,
+     "the full collection's scrub keeps a live holder that still names a young object"),
+    ("moved_card_all", "runtime/avant_gc_remset.c", "avant_gc_moved",
+     "gc_hdr_or(h, AVANT_FLAG_CARD_ALL);", "(void)0;", 0,
+     "references moved within a carded buffer (a sort, a reverse) make every card count"),
+    ("at_barrier", "runtime/avant_gc_remset.c", "avant_barrier_at",
+     "avant_barrier(start);", "(void)0;", 0,
+     "a store through an address inside a heap object remembers that object"),
+    ("trace_rem_card_all", "runtime/avant_gc_sticky.c", "trace_object",
+     "if (from_mature && (fl & AVANT_FLAG_REMC) && !(fl & AVANT_FLAG_CARD_ALL)) {", "if (from_mature && (fl & AVANT_FLAG_REMC)) {", 0,
+     "a remembered buffer whose every card counts is traced whole, not by its marked cards"),
+    ("rem_scan_card_all", "runtime/avant_gc_sticky.c", "trace_all",
+     "int carded = (oh->flags & AVANT_FLAG_REMC) && !(oh->flags & AVANT_FLAG_CARD_ALL);", "int carded = (oh->flags & AVANT_FLAG_REMC) != 0;", 0,
+     "a remembered set entry whose every card counts is scanned whole, not by its marked cards"),
+]
+
+# emitter: the barriers the compiler writes. compiler/llvm/emit_gc.av's
+# forms, each removed or weakened (the same fields as CARD's); the
+# barrier statements compiler/mir/ inserts are found, not listed.
+EMIT = [
+    ("holder_call", "compiler/llvm/emit_gc.av", "ll_barrier_call",
+     'e.line("call void @avant_barrier(ptr ${h})")', "", 0,
+     "the holder form of the barrier call (a store that is not an element of the holder's buffer) is emitted"),
+    ("slot_call", "compiler/llvm/emit_gc.av", "ll_barrier_call",
+     'e.line("call void @avant_barrier_slot(ptr ${h}, ptr ${slot})")', "", 0,
+     "the slot form of the barrier call (an element store: a large pointer buffer marks the slot's card) is emitted"),
+    ("inline_test_skips_old", "compiler/llvm/emit_gc.av", "ll_barrier",
+     'e.line("${skip} = icmp ugt i16 ${mk}, -32768")', 'e.line("${skip} = icmp uge i16 ${mk}, -32768")', 0,
+     "the inline test skips the call only for a heap holder that is young or remembered, not for every heap holder"),
+    ("nil_store_as_any", "compiler/llvm/emit_gc.av", "ll_barrier_stores_nil",
+     "return a.kind == mok_null", "return true", 0,
+     "only a store of nil takes the barrier that tests the store log alone"),
+    ("barrier_at_call", "compiler/llvm/emit_gc.av", "ll_barrier_at",
+     'e.line("call void @avant_barrier_at(ptr ${a})")', "", 0,
+     "the unknown-holder form (a store through an address that may be inside an object) is emitted"),
+    ("birth_barrier", "compiler/llvm/emit_gc.av", "ll_alloc_birth",
+     'e.line("call void @avant_barrier(ptr ${r})")', "", 0,
+     "an allocation's slow-path result that serves an open-holder store is barriered at birth (only the inline path is sure to return a young object)"),
+    ("push_slot_call", "compiler/llvm/emit_gc.av", "ll_array_push",
+     'e.line("call void @avant_barrier_slot(ptr ${dp}, ptr ${ep})")', "", 0,
+     "the inline push of a reference barriers the buffer's slot before the store"),
+    ("push_test_skips_old", "compiler/llvm/emit_gc.av", "ll_array_push",
+     'e.line("${old} = icmp ule i16 ${yb}, -32768")', 'e.line("${old} = icmp ult i16 ${yb}, -32768")', 0,
+     "the inline push's test takes the barrier for a heap buffer that is neither young nor remembered"),
+    ("init_receiver_barrier", "compiler/mir/fresh.av", "mir_fresh_init_barriers",
+     "out.push(bst)", "", 0,
+     "every call of an initialize gets a barrier on its receiver unless one is there, so the receiver is open"),
+]
+
+MIR_SKIP = {"selftest.av", "example.av"}
+
+
+class Site:
+    def __init__(self, sid, kind, file, line, func, text, patch, note=""):
+        self.id = sid
+        self.kind = kind
+        self.file = file          # relative to the checkout
+        self.line = line          # 1-based
+        self.func = func
+        self.text = text
+        self.patch = patch        # source text -> planted text
+        self.note = note
+
+
+def ident(s):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", s)
+
+
+def c_sites():
+    """barrier, overwrite, moved, root and scope sites of the units
+    outside the collector."""
+    sites = []
+    units = runtime_units()
+    srcs = {u: read(os.path.join(WT, "runtime", u)) for u in units}
+    masked = {u: mask_c(s) for u, s in srcs.items()}
+    # Local barrier wrappers: a function of these units with "barrier" in
+    # its name (arr_barrier_slots, xkey_barrier).
+    wrappers = set()
+    for u in units:
+        _, start = c_functions(masked[u])
+        wrappers.update(f for f in start if "barrier" in f)
+    barrier_names = ["avant_barrier", "avant_barrier_slot", "avant_barrier_slot_young", "avant_barrier_at"] + sorted(wrappers)
+    forms = [("barrier", n) for n in barrier_names] + [
+        ("overwrite", "avant_gc_overwrite"), ("moved", "avant_gc_moved"),
+        ("root", "AVANT_GC_ROOT"), ("root", "avant_gc_add_root"), ("root", "avant_gc_task_root_add"),
+        ("scope", "AVANT_GC_SCOPE")]
+    pat = re.compile(r"\b(" + "|".join(re.escape(n) for _, n in forms) + r")\s*\(")
+    kind_of = {n: k for k, n in forms}
+    for u in units:
+        src, m = srcs[u], masked[u]
+        owner, start = c_functions(m)
+        lines = src.split("\n")
+        count = {}
+        for mt in pat.finditer(m):
+            name = mt.group(1)
+            ln = line_of(m, mt.start())
+            func = owner[ln]
+            if not func:
+                continue
+            if not func.startswith("#") and start.get(func) == ln:
+                continue  # the definition's own line
+            line_text = m.split("\n")[ln]
+            if line_text and not line_text[0].isspace():
+                continue  # a declaration at column 0
+            kind = kind_of[name]
+            key = (kind, func)
+            n = count.get(key, 0)
+            count[key] = n + 1
+            sid = ident("%s.%s.%s.%d" % (kind, u[:-2].replace("avant_", "", 1), func.lstrip("#"), n))
+            a = mt.end() - 1
+            b = close_paren(m, a)
+            patch = make_c_patch(kind, name, a, b, m, src, func, start)
+            if patch is None:
+                continue
+            sites.append(Site(sid, kind, "runtime/" + u, ln + 1, func, lines[ln].strip(), patch))
+    return sites
+
+
+def make_c_patch(kind, name, a, b, m, src, func, start):
+    """The patch of one call NAME( at A .. B (just after its ')')."""
+    begin = a - len(name)
+    while m[begin:a].rstrip() != name:
+        begin -= 1
+    nl = src.count("\n", begin, b)
+
+    def removed(text):
+        return text[:begin] + "(void)0" + "\n" * nl + text[b:]
+
+    if kind in ("barrier", "overwrite", "moved"):
+        return removed
+    if kind == "scope":
+        nexpr = src[a + 1:b - 1]
+
+        def scope(text):
+            # The declarations stay (the AVANT_GC_ROOT lines compile and
+            # the cleanup's close sees no open scope); the frame is never
+            # linked into the thread's chain.
+            return text[:begin] + "void **gc_scope_slots_[(%s)]; AvantGcFrame gc_scope_ = {0}%s" % (nexpr, "\n" * nl) + text[b:]
+        return scope
+    if kind == "root":
+        args = split_args(m, a + 1, b - 1)
+        if func.startswith("#"):
+            return None  # no place for the dummy's declaration
+        fline = start[func]
+        if name == "avant_gc_task_root_add":
+            r = src[args[0][0]:args[0][1]].strip()
+            o = src[args[1][0]:args[1][1]].strip()
+
+            def task(text):
+                # The task's node holds the object (the worker reads it)
+                # but is never linked into the collector's list; prev
+                # names the node itself so its drop unlinks nothing else.
+                return text[:begin] + "(void)((%s)->obj = (%s), (%s)->prev = (%s), (%s)->next = NULL)%s" % (r, o, r, r, r, "\n" * nl) + text[b:]
+            return task
+        s, e = args[-1] if name == "AVANT_GC_ROOT" else args[0]
+        repl = "&plant_dummy_" if name == "AVANT_GC_ROOT" else "(void **)&plant_dummy_"
+
+        def root(text):
+            # The slot is registered, naming a dummy local instead of the
+            # reference; the dummy is declared on the function's first
+            # line, so no line moves.
+            out = text[:s] + " " + repl + "\n" * text.count("\n", s, e) + text[e:]
+            lines = out.split("\n")
+            lines[fline] = "static void *plant_dummy_; " + lines[fline]
+            return "\n".join(lines)
+        return root
+    return None
+
+
+def curated_c(entry, kind):
+    name, path, func, old, new, occ, note = entry
+    src = read(os.path.join(WT, path))
+    m = mask_c(src)
+    owner, start = c_functions(m)
+    if func not in start:
+        raise SystemExit("plant: %s.%s: no function %s in %s" % (kind, name, func, path))
+    lines = src.split("\n")
+    f0 = start[func]
+    f1 = f0
+    while f1 + 1 < len(lines) and owner[f1 + 1] == func:
+        f1 += 1
+    lo = sum(len(x) + 1 for x in lines[:f0])
+    hi = sum(len(x) + 1 for x in lines[:f1 + 1])
+    return find_in_body(kind, name, path, func, src, lo, hi, old, new, occ, note)
+
+
+def find_in_body(kind, name, path, func, src, lo, hi, old, new, occ, note):
+    pos = lo
+    for _ in range(occ + 1):
+        k = src.find(old, pos, hi)
+        if k < 0:
+            raise SystemExit("plant: %s.%s: %r not found (occurrence %d) in %s of %s: the table is stale" % (kind, name, old, occ, func, path))
+        pos = k + 1
+    ln = line_of(src, k)
+
+    def patch(text, k=k, old=old, new=new):
+        assert text[k:k + len(old)] == old
+        return text[:k] + new + text[k + len(old):]
+    return Site("%s.%s" % (kind, name), kind, path, ln + 1, func, src.split("\n")[ln].strip(), patch, note)
+
+
+AV_FN = re.compile(r"^(\s*)(?:pub\s+)?fn\s+(?:\([^)]*\)\s*)?(\w+)")
+
+
+def av_functions(lines):
+    """Per line the Avant function it lies in, and each function's
+    (first, last) line."""
+    owner = [""] * len(lines)
+    spans = {}
+    k = 0
+    while k < len(lines):
+        mt = AV_FN.match(lines[k])
+        if mt and lines[k].rstrip().endswith("{"):
+            ind, name = mt.group(1), mt.group(2)
+            j = k + 1
+            while j < len(lines) and not (lines[j].startswith(ind + "}") and not lines[j].startswith(ind + " ")):
+                j += 1
+            for x in range(k, min(j + 1, len(lines))):
+                if not owner[x] or len(ind) > 0:
+                    owner[x] = name
+            spans.setdefault(name, (k, j))
+            k += 1
+            continue
+        k += 1
+    return owner, spans
+
+
+def curated_av(entry, kind):
+    name, path, func, old, new, occ, note = entry
+    src = read(os.path.join(WT, path))
+    lines = src.split("\n")
+    _, spans = av_functions(lines)
+    if func not in spans:
+        raise SystemExit("plant: %s.%s: no function %s in %s" % (kind, name, func, path))
+    f0, f1 = spans[func]
+    lo = sum(len(x) + 1 for x in lines[:f0])
+    hi = sum(len(x) + 1 for x in lines[:f1 + 1])
+    return find_in_body(kind, name, path, func, src, lo, hi, old, new, occ, note)
+
+
+def mir_sites():
+    """Each barrier statement compiler/mir/ lowers (b.barrier(...),
+    b.barrier_at(...)), removed: the store it precedes has none."""
+    sites = []
+    d = os.path.join(WT, "compiler", "mir")
+    for f in sorted(os.listdir(d)):
+        if not f.endswith(".av") or f in MIR_SKIP:
+            continue
+        src = read(os.path.join(d, f))
+        lines = src.split("\n")
+        owner, _ = av_functions(lines)
+        count = {}
+        for k, ln in enumerate(lines):
+            mt = re.match(r"^(\s*)b\.barrier(_at)?\(\w+(\.\w+)*\)\s*$", ln)
+            if not mt:
+                continue
+            func = owner[k] or "top"
+            n = count.get(func, 0)
+            count[func] = n + 1
+
+            def patch(text, k=k, ind=mt.group(1)):
+                ls = text.split("\n")
+                ls[k] = ind
+                return "\n".join(ls)
+            sites.append(Site(ident("emitter.%s.%s.%d" % (f[:-3], func, n)), "emitter", "compiler/mir/" + f, k + 1, func, ln.strip(), patch,
+                              "the barrier statement the lowering puts before a reference store"))
+    return sites
+
+
+KINDS = ["barrier", "overwrite", "moved", "card", "root", "scope", "emitter"]
+
+
+def all_sites():
+    sites = c_sites()
+    sites += [curated_c(e, "card") for e in CARD]
+    sites += [curated_av(e, "emitter") for e in EMIT]
+    sites += mir_sites()
+    order = {k: i for i, k in enumerate(KINDS)}
+    sites.sort(key=lambda s: (order[s.kind], s.file, s.line, s.id))
+    ids = [s.id for s in sites]
+    if len(ids) != len(set(ids)):
+        raise SystemExit("plant: two sites share an id")
+    return sites
+
+
+def site_by_id(sid):
+    for s in all_sites():
+        if s.id == sid:
+            return s
+    raise SystemExit("plant: no site %s (sh tools/plant.sh list)" % sid)
+
+
+# ---------------------------------------------------------------- places
+
+def plant_dir():
+    p = os.environ.get("PLANT_DIR")
+    if not p:
+        s = os.environ.get("SCRATCH")
+        if not s:
+            raise SystemExit("plant: set SCRATCH (the plants are built in $SCRATCH/plant) or PLANT_DIR; the tool never defaults to /tmp")
+        p = os.path.join(s, "plant")
+    p = os.path.abspath(p)
+    if "=" in p:
+        raise SystemExit("plant: %s holds '=', which breaks the build's prefix map" % p)
+    return p
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def sh(cmd, log, cwd=None, env=None, timeout=900):
+    """Runs CMD (a list; the caller bounds it with timeout(1)) with stdin
+    from /dev/null, its output and errors capped at 20 MB into LOG;
+    returns (status, wall, cpu)."""
+    t0 = time.time()
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cap = 20000000
+    kept = 0
+    with open(log, "ab") as lf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=cwd, env=env)
+        while True:
+            blk = p.stdout.read(65536)
+            if not blk:
+                break
+            if kept < cap:
+                lf.write(blk[:cap - kept])
+                kept += len(blk)
+        p.wait()
+    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
+    return p.returncode, time.time() - t0, cpu
+
+
+# ---------------------------------------------------------------- prepare
+
+WRAP_TOOLS = ["ld", "objcopy", "mv", "rm"]
+
+LOGGER = r'''import json, os, shutil, sys
+log, snap, build, name, cwd = sys.argv[1:6]
+argv = sys.argv[6:]
+with open(log, "a") as f:
+    f.write(json.dumps({"tool": name, "cwd": cwd, "argv": argv}) + "\n")
+if name == "rm":
+    # What the build removes from build/ is kept: the merged units and
+    # the merges' scripts, which a plant's rebuild reads.
+    for a in argv:
+        if a.startswith("-"):
+            continue
+        p = os.path.abspath(os.path.join(cwd, a))
+        if not p.startswith(build + "/") or not os.path.lexists(p):
+            continue
+        d = os.path.join(snap, os.path.relpath(p, build))
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        if os.path.isdir(p):
+            shutil.copytree(p, d, dirs_exist_ok=True)
+        else:
+            shutil.copy2(p, d)
+'''
+
+
+def prepare():
+    P = plant_dir()
+    os.makedirs(P, exist_ok=True)
+    for need in ("runtime/build/avant_rt.o", "bin/avant-c-llvm", "bin/avant-b"):
+        if not os.path.exists(os.path.join(WT, need)):
+            raise SystemExit("plant: %s is missing in %s (sh tools/letters.sh)" % (need, WT))
+    t0 = time.time()
+    trace = os.path.join(P, "trace")
+    if os.path.exists(trace):
+        shutil.rmtree(trace)
+    os.makedirs(trace)
+    tr = os.path.join(trace, "runtime")
+    shutil.copytree(os.path.join(WT, "runtime"), tr, symlinks=True, ignore=lambda d, names: ["build"] if d == os.path.join(WT, "runtime") else [])
+    wrap = os.path.join(trace, "wrap")
+    os.makedirs(wrap)
+    snap = os.path.join(trace, "snap")
+    os.makedirs(snap)
+    log = os.path.join(trace, "commands.jsonl")
+    logger = os.path.join(wrap, "logger.py")
+    with open(logger, "w") as f:
+        f.write(LOGGER)
+    real_cc = subprocess.run(["sh", os.path.join(WT, "runtime/build.sh"), "--cc"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+    if not real_cc:
+        raise SystemExit("plant: runtime/build.sh --cc named no compiler")
+    real = {"cc": shutil.which(real_cc) or real_cc}
+    for t in WRAP_TOOLS:
+        real[t] = shutil.which(t)
+    for t, r in real.items():
+        w = os.path.join(wrap, t)
+        with open(w, "w") as f:
+            f.write('#!/bin/sh\npython3 -I %s %s %s %s %s "$PWD" "$@" || exit 1\nexec %s "$@"\n' % (
+                shlex.quote(logger), shlex.quote(log), shlex.quote(snap), shlex.quote(os.path.join(tr, "build")), t, shlex.quote(r)))
+        os.chmod(w, 0o755)
+    env = dict(os.environ)
+    env.update({"CC": os.path.join(wrap, "cc"), "PATH": wrap + ":" + env.get("PATH", ""),
+                "LLVM_CONFIG": "/nonexistent/llvm-config", "BIND_LLVM_CONFIG": "/nonexistent/llvm-config",
+                "AVANT_RUNTIME_BUILD_LOCK": "1"})
+    blog = os.path.join(trace, "build.log")
+    if os.path.exists(blog):
+        os.unlink(blog)
+    rc, wall, cpu = sh(["sh", os.path.join(tr, "build.sh")], blog, cwd=trace, env=env, timeout=600)
+    if rc != 0:
+        raise SystemExit("plant: the traced build failed (%s)" % blog)
+    print("prepare: traced build of the runtime: %.1f s wall, %.1f s CPU (%s)" % (wall, cpu, blog))
+    # The traced build makes the worktree's objects, byte for byte.
+    wb = os.path.join(WT, "runtime", "build")
+    tb = os.path.join(tr, "build")
+    finals = sorted(f for f in os.listdir(wb) if f.endswith(".o") and f != "avant_llvm.o")
+    diff = [f for f in finals if not os.path.exists(os.path.join(tb, f)) or sha(os.path.join(tb, f)) != sha(os.path.join(wb, f))]
+    if diff:
+        raise SystemExit("plant: the traced build's objects differ from the worktree's: %s (is runtime/build current?)" % " ".join(diff))
+    print("prepare: the traced build's %d objects are the worktree's, byte for byte" % len(finals))
+    # The base: the worktree's runtime with its build, lib and tests.
+    base = os.path.join(P, "base")
+    if os.path.exists(base):
+        shutil.rmtree(base)
+    os.makedirs(base)
+    for d in ("runtime", "lib", "tests", "examples", "tools"):
+        shutil.copytree(os.path.join(WT, d), os.path.join(base, d), symlinks=True,
+                        ignore=lambda d, names: [n for n in names if n == ".build.lock"])
+    shutil.copy2(os.path.join(WT, "avant.toml"), os.path.join(base, "avant.toml"))
+    cache = os.path.join(P, "cache")
+    if os.path.exists(cache):
+        shutil.rmtree(cache)
+    shutil.copytree(snap, cache)
+    cmds = [json.loads(x) for x in open(log)]
+    with open(os.path.join(P, "build.json"), "w") as f:
+        json.dump({"trace_root": tr, "commands": cmds, "real": real, "finals": finals,
+                   "sha": {f: sha(os.path.join(wb, f)) for f in finals}}, f)
+    # Every unit's rebuild, unplanted, gives the base's bytes: the replay
+    # is exact, so a plant that changes no byte is a noop and not a run.
+    units = sorted(set(os.path.relpath(c, tr) for c in compiled_sources(cmds, tr)))
+    bad = []
+    tt = []
+    for u in units:
+        d = os.path.join(P, "selfcheck")
+        if os.path.exists(d):
+            shutil.rmtree(d)
+        st = rebuild(d, u, None, quiet=True)
+        tt.append(st["secs"])
+        if st["status"] != "noop":
+            bad.append("%s (%s)" % (u, st["status"]))
+    shutil.rmtree(os.path.join(P, "selfcheck"), ignore_errors=True)
+    if bad:
+        raise SystemExit("plant: an unplanted rebuild differs from the base: %s" % ", ".join(bad))
+    print("prepare: every unit's unplanted rebuild (%d units, %.1f s to %.1f s each) gives the base's bytes" % (len(units), min(tt), max(tt)))
+    # The base compiler for the emitter's plants: B compiles the
+    # unplanted compiler as the planted ones are compiled; it must be C'.
+    bc = os.path.join(P, "basec")
+    if os.path.exists(bc):
+        shutil.rmtree(bc)
+    st = build_compiler(bc, None)
+    if st["status"] != "built":
+        raise SystemExit("plant: the base compiler did not build (%s)" % st.get("log"))
+    same = sha(os.path.join(bc, "bin", "avant")) == sha(os.path.join(WT, "bin", "avant-c-llvm"))
+    with open(os.path.join(P, "basec.sha"), "w") as f:
+        f.write(sha(os.path.join(bc, "bin", "avant")) + "\n")
+    print("prepare: the base compiler built in %.1f s; %s" % (st["secs"], "it is C' byte for byte" if same else "it differs from C' (a plant compiler is compared with this one)"))
+    print("prepare: done in %.0f s; PLANT_DIR=%s" % (time.time() - t0, P))
+
+
+def compiled_sources(cmds, tr):
+    out = []
+    for c in cmds:
+        if c["tool"] == "cc" and "-c" in c["argv"]:
+            for a in c["argv"]:
+                if a.endswith(".c") and a.startswith(tr + "/") and "/third_party/" not in a:
+                    out.append(a)
+    return out
+
+
+# ---------------------------------------------------------------- the replay
+
+OBJCOPY_VALUE = {"--rename-section", "-R", "-j", "-N", "-K", "-L", "-W", "-G", "--add-section", "--set-section-flags", "-I", "-O", "-B"}
+
+
+def io_of(c):
+    """(inputs, outputs, in_place) of one logged command."""
+    t, a = c["tool"], c["argv"]
+    cwd = c["cwd"]
+
+    def ab(x):
+        return os.path.normpath(os.path.join(cwd, x))
+    if t == "cc":
+        if "-c" not in a or "-o" not in a:
+            return [], [], False
+        out = ab(a[a.index("-o") + 1])
+        ins = [ab(x) for x in a if x.endswith((".c", ".S")) and not x.startswith("-")]
+        return ins, [out], False
+    if t == "ld":
+        out = None
+        ins = []
+        i = 0
+        while i < len(a):
+            x = a[i]
+            if x == "-o":
+                out = ab(a[i + 1])
+                i += 2
+                continue
+            if x == "-T":
+                ins.append(ab(a[i + 1]))
+                i += 2
+                continue
+            if not x.startswith("-"):
+                ins.append(ab(x))
+            i += 1
+        return ins, [out] if out else [], False
+    if t == "objcopy":
+        pos = []
+        extra = []
+        i = 0
+        while i < len(a):
+            x = a[i]
+            if x in OBJCOPY_VALUE:
+                i += 2
+                continue
+            if x.startswith("-"):
+                if x.startswith("--keep-global-symbols="):
+                    extra.append(ab(x[len("--keep-global-symbols="):]))
+                i += 1
+                continue
+            pos.append(ab(x))
+            i += 1
+        if len(pos) == 1:
+            return pos + extra, pos, True
+        return pos[:1] + extra, pos[1:2], False
+    if t == "mv":
+        pos = [ab(x) for x in a if not x.startswith("-")]
+        return pos[:1], pos[1:2], False
+    return [], [], False
+
+
+def rebuild(pdir, unit, patch, quiet=False):
+    """Makes PDIR/runtime from the base (hard links), applies PATCH (a
+    function of the source text, or None) to UNIT (a path under
+    runtime/), and replays the logged commands that the unit feeds.
+    Returns the status record (also written to PDIR/status.json)."""
+    P = plant_dir()
+    with open(os.path.join(P, "build.json")) as f:
+        bj = json.load(f)
+    tr = bj["trace_root"]
+    t0 = time.time()
+    if os.path.exists(pdir):
+        shutil.rmtree(pdir)
+    os.makedirs(pdir)
+    base = os.path.join(P, "base")
+    for d in ("runtime", "lib"):
+        subprocess.run(["cp", "-al", os.path.join(base, d), os.path.join(pdir, d)], check=True, stdin=subprocess.DEVNULL)
+    link_rest(base, pdir)
+    rt = os.path.join(pdir, "runtime")
+    bdir = os.path.join(rt, "build")
+    src_path = os.path.join(rt, unit)
+    status = {"unit": unit}
+    if patch is not None:
+        text = read(src_path)
+        new = patch(text)
+        write(src_path, new)
+        if new == text:
+            status.update({"status": "noop", "why": "the patch changed no source text", "secs": time.time() - t0})
+            return finish(pdir, status, quiet)
+    # The intermediates the build removed, as it read them.
+    cache = os.path.join(P, "cache")
+    linked = []
+    for dp, dn, fn in os.walk(cache):
+        for x in fn:
+            s = os.path.join(dp, x)
+            d = os.path.join(bdir, os.path.relpath(s, cache))
+            if not os.path.lexists(d):
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                os.link(s, d)
+                linked.append(d)
+
+    def mp(x):
+        return rt + x[len(tr):] if x == tr or x.startswith(tr + "/") else x
+    dirty = {os.path.join(tr, unit)}
+    written = set()
+    blog = os.path.join(pdir, "build.log")
+    ran = 0
+    for c in bj["commands"]:
+        ins, outs, inplace = io_of(c)
+        if not outs or not any(i in dirty for i in ins):
+            continue
+        # The paths of the trace's tree become the plant's (the objects'
+        # bytes do not depend on it: the build maps the tree's path away).
+        argv = [mp(x) for x in c["argv"]]
+        tool = c["tool"]
+        exe = bj["real"][tool]
+        for o in outs:
+            po = mp(o)
+            if inplace:
+                if os.path.exists(po) and os.stat(po).st_nlink > 1:
+                    shutil.copy2(po, po + ".plant-copy")
+                    os.replace(po + ".plant-copy", po)
+            elif os.path.lexists(po):
+                os.unlink(po)
+        with open(blog, "a") as lf:
+            lf.write("+ %s %s\n" % (tool, " ".join(shlex.quote(x) for x in argv)))
+        r = subprocess.run([exe] + argv, cwd=mp(c["cwd"]) if os.path.isdir(mp(c["cwd"])) else rt,
+                           stdin=subprocess.DEVNULL, stdout=open(blog, "a"), stderr=subprocess.STDOUT)
+        ran += 1
+        if r.returncode != 0:
+            status.update({"status": "build-failed", "why": "%s exited %d" % (tool, r.returncode), "secs": time.time() - t0, "log": blog})
+            return finish(pdir, status, quiet)
+        if tool == "mv":
+            dirty.discard(ins[0])
+        for o in outs:
+            dirty.add(o)
+            written.add(o)
+    # The intermediates leave: the tree is the base's but for the plant.
+    for d in linked:
+        if os.path.lexists(d):
+            os.unlink(d)
+    for f in os.listdir(bdir):
+        p = os.path.join(bdir, f)
+        if f not in bj["finals"] and f not in os.listdir(os.path.join(base, "runtime", "build")):
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+    changed = []
+    for f in bj["finals"]:
+        tf = os.path.join(tr, "build", f)
+        if tf in written:
+            if sha(os.path.join(bdir, f)) != bj["sha"][f]:
+                changed.append(f)
+    if not written:
+        status.update({"status": "build-failed", "why": "no command of the build reads %s" % unit, "secs": time.time() - t0})
+        return finish(pdir, status, quiet)
+    lc = subprocess.run(["sh", os.path.join(rt, "link-check.sh"), bdir, os.path.join(rt, "avant_rt.exports")],
+                        stdin=subprocess.DEVNULL, stdout=open(blog, "a"), stderr=subprocess.STDOUT)
+    if lc.returncode != 0:
+        status.update({"status": "build-failed", "why": "link-check.sh failed", "secs": time.time() - t0, "log": blog})
+        return finish(pdir, status, quiet)
+    status.update({"status": "built" if changed else "noop", "commands": ran, "changed": changed,
+                   "why": "" if changed else "the planted objects are the base's, byte for byte",
+                   "secs": time.time() - t0})
+    return finish(pdir, status, quiet)
+
+
+def finish(pdir, status, quiet):
+    with open(os.path.join(pdir, "status.json"), "w") as f:
+        json.dump(status, f)
+    if not quiet:
+        print("build: %s %s in %.1f s%s" % (status["status"], status["unit"], status["secs"],
+                                           (": " + status["why"]) if status.get("why") else (" (%s)" % ", ".join(status.get("changed", [])))))
+    return status
+
+
+def link_rest(base, pdir):
+    """The rest of a test root: AVANT_ROOT is also where the test files
+    find their fixtures, goldens and examples (avant_test_root), so the
+    plant's tree names the base's (read only)."""
+    for d in ("tests", "examples", "tools"):
+        os.symlink(os.path.join(base, d), os.path.join(pdir, d))
+    if not os.path.exists(os.path.join(pdir, "avant.toml")):
+        os.symlink(os.path.join(base, "avant.toml"), os.path.join(pdir, "avant.toml"))
+
+
+def build_compiler(pdir, site):
+    """PDIR/bin/avant: B compiles the compiler of a copy of compiler/
+    (planted at SITE when given), as tools/letters.sh builds C', against
+    the base runtime (hard links). Status built, noop (the compiler is the
+    base compiler's bytes) or build-failed."""
+    P = plant_dir()
+    t0 = time.time()
+    if os.path.exists(pdir):
+        shutil.rmtree(pdir)
+    os.makedirs(os.path.join(pdir, "bin"))
+    base = os.path.join(P, "base")
+    for d in ("runtime", "lib"):
+        subprocess.run(["cp", "-al", os.path.join(base, d), os.path.join(pdir, d)], check=True, stdin=subprocess.DEVNULL)
+    link_rest(base, pdir)
+    shutil.copytree(os.path.join(WT, "compiler"), os.path.join(pdir, "compiler"))
+    status = {"unit": site.file if site else "compiler (unplanted)"}
+    if site:
+        path = os.path.join(pdir, site.file)
+        text = read(path)
+        new = site.patch(text)
+        if new == text:
+            status.update({"status": "noop", "why": "the patch changed no source text", "secs": time.time() - t0})
+            return finish(pdir, status, True)
+        write(path, new)
+    env = {k: v for k, v in os.environ.items() if k not in ("AVANT_BACKEND", "AVANT_ROOT")}
+    env["AVANT_VERIFY"] = "1"
+    mold = shutil.which("mold")
+    if mold:
+        # The link letters.sh makes: mold reads the LLVM object faster.
+        d = os.path.join(P, "ld")
+        os.makedirs(d, exist_ok=True)
+        if not os.path.lexists(os.path.join(d, "ld.mold")):
+            os.symlink(mold, os.path.join(d, "ld.mold"))
+        with open(os.path.join(d, "cc"), "w") as f:
+            f.write('#!/bin/sh\nexec %s -B%s -fuse-ld=mold "$@"\n' % (os.environ.get("CC", "cc"), d))
+        os.chmod(os.path.join(d, "cc"), 0o755)
+        env["CC"] = os.path.join(d, "cc")
+    env["TMPDIR"] = os.path.join(pdir, "tmp")
+    os.makedirs(env["TMPDIR"], exist_ok=True)
+    blog = os.path.join(pdir, "build.log")
+    rc, wall, cpu = sh(["timeout", "-k", "10", "900", os.path.join(WT, "bin", "avant-b"), "compile", "compiler/main.av", "bin/avant",
+                        "--debug", "--cpu=baseline", "runtime/build/avant_llvm.o"], blog, cwd=pdir, env=env, timeout=900)
+    shutil.rmtree(env["TMPDIR"], ignore_errors=True)
+    if rc != 0:
+        status.update({"status": "build-failed", "why": "B exited %d" % rc, "secs": time.time() - t0, "log": blog})
+        return finish(pdir, status, True)
+    shutil.rmtree(os.path.join(pdir, "compiler"))
+    status["secs"] = time.time() - t0
+    status["cpu"] = cpu
+    bs = os.path.join(P, "basec.sha")
+    if site and os.path.exists(bs) and sha(os.path.join(pdir, "bin", "avant")) == open(bs).read().strip():
+        status.update({"status": "noop", "why": "the planted compiler is the base compiler, byte for byte"})
+    else:
+        status.update({"status": "built", "changed": ["bin/avant"]})
+    return finish(pdir, status, True)
+
+
+def build(sid, show=True):
+    s = site_by_id(sid)
+    P = plant_dir()
+    if not os.path.exists(os.path.join(P, "build.json")):
+        raise SystemExit("plant: run sh tools/plant.sh prepare first")
+    pdir = os.path.join(P, "p", s.id)
+    noop = os.environ.get("PLANT_NOOP") == "1"
+    if s.kind == "emitter":
+        st = build_compiler(pdir, None if noop else s)
+        if noop and st["status"] == "built":
+            # the unplanted compiler, compared with the base compiler
+            st["status"] = "noop" if sha(os.path.join(pdir, "bin", "avant")) == open(os.path.join(P, "basec.sha")).read().strip() else "built"
+            finish(pdir, st, True)
+    else:
+        st = rebuild(pdir, s.file[len("runtime/"):], None if noop else s.patch, quiet=True)
+        if noop and st["status"] == "built":
+            pass
+    if show:
+        print("build %s: %s in %.1f s%s" % (s.id, st["status"], st["secs"],
+                                            (": " + st["why"]) if st.get("why") else " (%s)" % ", ".join(st.get("changed", []))))
+    return s, st
+
+
+# ---------------------------------------------------------------- detectors
+
+GC_FILES = os.environ.get("PLANT_GC_FILES", "").split() or [
+    "tests/cases/test_gc_runtime_stores.av", "tests/cases/test_gc.av", "tests/cases/test_heap.av",
+    "tests/cases/test_gc_complete.av", "tests/cases/test_gc_behavior.av", "tests/cases/test_gc_checks.av",
+    "tests/cases/test_gc_defrag.av", "tests/cases/test_gc_foundation.av", "tests/cases/test_gc_hints.av",
+    "tests/cases/test_gc_pinned.av", "tests/cases/test_gc_sizing.av", "tests/cases/test_gc_tenured.av",
+    "tests/cases/test_gc_typemaps.av", "tests/cases/test_gc_verify_incr.av", "tests/cases/test_hash_keyed.av",
+    "tests/cases/test_safepoints.av", "tests/cases/test_tasks.av"]
+MODES_ALL = {"verify": "AVANT_GC_VERIFY=1", "stress": "AVANT_GC_STRESS=1", "plain": "",
+             "young": "AVANT_YOUNG_MB=1", "nursery": "AVANT_NURSERY=0"}
+MODES = [(m, MODES_ALL[m]) for m in os.environ.get("PLANT_MODES", "verify,stress,plain,young,nursery").split(",")]
+
+
+def plant_limit(lim):
+    """A file's limit under a plant: the suite's, cut to PLANT_FILE_LIMIT
+    (default 300 s, about three times the slowest collector file on the
+    loaded base). A planted defect often makes a program spin, and a
+    spinning file would hold the plant for the whole suite limit; a file
+    past the cut fails, which is a kill like any other red."""
+    cut = os.environ.get("PLANT_FILE_LIMIT", "300")
+    return str(min(int(lim), int(cut))) if cut != "0" else lim
+
+
+def jobs():
+    return os.environ.get("PLANT_JOBS") or os.environ.get("LEDGER_CPUS") or "2"
+
+
+def det_env(root, compiler, tmp):
+    env = {k: v for k, v in os.environ.items() if k not in ("AVANT_BACKEND", "AVANT_COMPILER", "AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_YOUNG_MB", "AVANT_NURSERY")}
+    env["AVANT_ROOT"] = root
+    env["TMPDIR"] = tmp
+    os.makedirs(tmp, exist_ok=True)
+    return env
+
+
+# Units no matrix program reaches: a plant there skips the quick matrix.
+MATRIX_SKIP = {"avant_http.c", "avant_json.c", "avant_sys.c", "avant_os.c", "avant_io.c"}
+QUICK_ONLY = ["*__old__young", "*__large__young", "*__pinned__young", "*__tenured__young", "*__survivor__old", "*__mature*", "calls_*", "views_*", "*method*"]
+
+
+def matrix_run(root, compiler, out, tag, modes, only):
+    tool = os.path.join(WT, "tools", "heap-matrix.sh")
+    if not os.path.exists(tool):
+        return "skipped", "tools/heap-matrix.sh is not in this tree yet", 0, 0
+    env = det_env(root, compiler, os.path.join(out, "tmp-" + tag))
+    env["AVANT_COMPILER"] = compiler
+    env["HEAP_MATRIX_JOBS"] = jobs()
+    if os.environ.get("PLANT_ALL") != "1":
+        # the first red run ends the matrix: a kill needs one
+        env["HEAP_MATRIX_FIRST"] = "1"
+    args = ["--modes", modes]
+    for o in only:
+        args += ["--only", o]
+    log = os.path.join(out, tag + ".log")
+    if os.path.exists(os.path.join(out, tag)):
+        shutil.rmtree(os.path.join(out, tag))
+    rc, wall, cpu = sh(["timeout", "-k", "10", "900", "sh", tool, "run", os.path.join(out, tag)] + args, log, cwd=WT, env=env)
+    clean_tmp(os.path.join(out, "tmp-" + tag))
+    reds = [ln[5:].strip() for ln in open(log, errors="replace") if ln.startswith("red: ")]
+    note = ("%d red: " % len(reds) + "; ".join(reds[:4])) if reds else "status %d" % rc
+    if rc == 124:
+        # a hang: the time limit stopped it (caught, but say where)
+        bd = os.path.join(out, tag, "bin")
+        progs = sorted(os.listdir(bd), key=lambda f: os.path.getmtime(os.path.join(bd, f))) if os.path.isdir(bd) else []
+        note = "hang: the 900 s limit stopped it in program %s; " % (progs[-1] if progs else "?") + note
+    return ("green" if rc == 0 else "red"), note, wall, cpu
+
+
+def detector_matrix(root, compiler, out):
+    """The whole matrix in PLANT_MATRIX_MODES (default all five)."""
+    return matrix_run(root, compiler, out, "matrix", os.environ.get("PLANT_MATRIX_MODES", "all"), [])
+
+
+def detector_matrix_cf(root, compiler, out):
+    """The whole matrix compiled with AVANT_LLVM_CALL_FORMS=1 (the barrier
+    and the push as runtime calls, not the emitter's inline copies: the
+    runtime's own fast paths, such as a push's slot barrier, run only so),
+    --modes stress,verify,plain (PLANT_MATRIX_CF_MODES)."""
+    os.environ["AVANT_LLVM_CALL_FORMS"] = "1"
+    try:
+        return matrix_run(root, compiler, out, "matrix-cf", os.environ.get("PLANT_MATRIX_CF_MODES", "stress,verify,plain"), [])
+    finally:
+        del os.environ["AVANT_LLVM_CALL_FORMS"]
+
+
+def detector_mature_matrix(root, compiler, out):
+    """The matrix's cells whose rounds run while the thread allocates in
+    the mature space (states mature, mature_large), verify then stress."""
+    if os.path.basename(OWN_UNIT[0]) in MATRIX_SKIP:
+        return "skipped", "no matrix program reaches %s" % OWN_UNIT[0], 0, 0
+    return matrix_run(root, compiler, out, "mature-matrix", "verify,stress", ["*__mature*"])
+
+
+def detector_quick_matrix(root, compiler, out):
+    """The matrix's cells that hold a young reference in an object that is
+    not young (old, large, pinned, tenured holders) and an old one in a
+    survivor, under the verifier (barriers, nearly free) then the stress
+    mode (roots and scopes); skipped for a unit no matrix program reaches."""
+    if os.path.basename(OWN_UNIT[0]) in MATRIX_SKIP:
+        return "skipped", "no matrix program reaches %s" % OWN_UNIT[0], 0, 0
+    # A lost handle shows only when its object moves, which the stress
+    # mode forces at every allocation; the verifier adds nothing there.
+    modes = "stress" if OWN_KIND[0] in ("root", "scope") else "verify,stress"
+    return matrix_run(root, compiler, out, "quick-matrix", modes, QUICK_ONLY)
+
+
+def clean_tmp(t):
+    shutil.rmtree(t, ignore_errors=True)
+
+
+def gc_mode(name):
+    """The detector of one mode's pass over the collector's test files
+    (gc-verify, gc-stress, gc-plain, gc-young, gc-nursery): a red pass
+    (any file failing) is a kill."""
+    var = MODES_ALL[name]
+
+    def det(root, compiler, out):
+        P = plant_dir()
+        cwd = os.path.join(P, "base")
+        env = det_env(root, compiler, os.path.join(out, "tmp-" + name))
+        if var:
+            k, v = var.split("=", 1)
+            env[k] = v
+        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + ([var] if var else []), cwd=WT,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
+        lim = plant_limit(lim)
+        log = os.path.join(out, "gc-%s.log" % name)
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + GC_FILES,
+                           log, cwd=cwd, env=env, timeout=int(lim) + 120)
+        clean_tmp(os.path.join(out, "tmp-" + name))
+        fails = []
+        # Each file's verdict and own time (its last "Time:" line before
+        # its verdict line).
+        last = ""
+        with open(os.path.join(out, "gc-files-each.tsv"), "a") as f:
+            for ln in open(log, errors="replace"):
+                if ln.startswith("Time:"):
+                    last = ln.split()[1]
+                elif ln.startswith(("ok tests/", "FAIL tests/")):
+                    w = ln.split()
+                    f.write("%s\t%s\t%s\t%s\n" % (name, w[1].rstrip(":"), w[0], last))
+                    if w[0] == "FAIL":
+                        fails.append(os.path.basename(w[1].rstrip(":")))
+                    last = ""
+        return ("green" if rc == 0 else "red"), " ".join(fails) or "status %d" % rc, wall, cpu
+    return det
+
+
+def detector_gen(root, compiler, out):
+    kinds = os.environ.get("PLANT_GEN_KINDS")
+    if kinds and OWN_KIND[0] not in kinds.split(","):
+        return "skipped", "gen runs for %s plants only here (PLANT_GEN_KINDS)" % kinds, 0, 0
+    env = det_env(root, compiler, os.path.join(out, "tmp-gen"))
+    env["GEN_COMPILER"] = compiler
+    env["GEN_REDUCE"] = "0"
+    env["GEN_JOBS"] = jobs()
+    n = os.environ.get("PLANT_GEN_N", "100")
+    seed = os.environ.get("PLANT_GEN_SEED", "5000")
+    rc, wall, cpu = sh(["timeout", "-k", "10", "900", "sh", os.path.join(WT, "tools", "gen-diff.sh"), n, seed, os.path.join(out, "gen")],
+                       os.path.join(out, "gen.log"), cwd=WT, env=env)
+    clean_tmp(os.path.join(out, "tmp-gen"))
+    note = ""
+    try:
+        bad = [ln.rstrip("\n").split("\t") for ln in open(os.path.join(out, "gen", "results.tsv"))]
+        bad = [b for b in bad if len(b) > 2 and not b[0].startswith("#") and b[2] != "agree"]
+        note = "%d programs: " % len(bad) + " ".join(b[1] + ":" + b[2] for b in bad[:8])
+    except OSError:
+        pass
+    return ("green" if rc == 0 else "red"), note if rc else "status 0", wall, cpu
+
+
+# own-tests: the suite's files that exercise the planted site's own unit
+# (a collector unit's plant and an emitter plant take the collector's and
+# the closures' files).
+OWN = {
+    "avant_http.c": "test_std_http test_std_http_safety test_http_seam",
+    "avant_zlib.c": "test_std_zlib",
+    "avant_base64.c": "test_std_base64 test_base64_paths",
+    "avant_json.c": "test_std_json test_json_decode",
+    "avant_str.c": "test_strings test_stdlib test_types_and_text",
+    "avant_buf.c": "test_stdlib test_strings",
+    "avant_io.c": "test_io test_system",
+    "avant_sys.c": "test_system",
+    "avant_os.c": "test_system",
+    "avant_task.c": "test_tasks test_threads test_task_results",
+    "avant_hash.c": "test_hash_keyed test_hash_slice_key test_hash_walks",
+    "avant_array.c": "test_verbs test_walks",
+    "emitter": "test_gc test_safepoints test_closures",
+}
+OWN_MODES = os.environ.get("PLANT_OWN_MODES", "stress,verify,plain").split(",")
+
+
+def own_files(unit):
+    key = "emitter" if unit.startswith(("compiler/", "runtime/avant_gc_")) else os.path.basename(unit)
+    names = OWN.get(key, "").split()
+    return [f for f in ("tests/cases/%s.av" % n for n in names) if os.path.exists(os.path.join(WT, f))]
+
+
+def detector_own(root, compiler, out):
+    """The planted unit's own test files under AVANT_GC_STRESS=1, then
+    AVANT_GC_VERIFY=1, then plain; the first red pass kills (a file that
+    opens ports runs alone: one job for avant_http.c)."""
+    unit = OWN_UNIT[0]
+    files = own_files(unit)
+    if not files:
+        return "skipped", "no own test files for %s" % unit, 0, 0
+    P = plant_dir()
+    tw = tc = 0.0
+    for name in OWN_MODES:
+        var = MODES_ALL[name]
+        env = det_env(root, compiler, os.path.join(out, "tmp-own-" + name))
+        if var:
+            k, v = var.split("=", 1)
+            env[k] = v
+        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + ([var] if var else []), cwd=WT,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
+        lim = plant_limit(lim)
+        log = os.path.join(out, "own-%s.log" % name)
+        j = "1" if unit.endswith("avant_http.c") else jobs()
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", j, "--file-limit", lim] + files,
+                           log, cwd=os.path.join(P, "base"), env=env, timeout=int(lim) + 120)
+        clean_tmp(os.path.join(out, "tmp-own-" + name))
+        tw += wall
+        tc += cpu
+        if rc != 0:
+            fails = [os.path.basename(ln.split()[1].rstrip(":")) for ln in open(log, errors="replace") if ln.startswith("FAIL tests/")]
+            return "red", "%s: %s" % (name, " ".join(fails) or "status %d" % rc), tw, tc
+    return "green", "", tw, tc
+
+
+OWN_UNIT = ["-"]
+OWN_KIND = ["-"]
+
+DETECTORS = {"matrix": detector_matrix, "matrix-cf": detector_matrix_cf, "mature-matrix": detector_mature_matrix, "quick-matrix": detector_quick_matrix, "gen": detector_gen, "own-tests": detector_own}
+for _m in MODES_ALL:
+    DETECTORS["gc-" + _m] = gc_mode(_m)
+
+
+def expand(dets):
+    """A detector list with gc-files as its modes' passes (PLANT_MODES)."""
+    out = []
+    for d in dets:
+        if d == "gc-files":
+            out += ["gc-" + m for m, _ in MODES]
+        elif d in DETECTORS:
+            out.append(d)
+        else:
+            raise SystemExit("plant: no detector %s (quick-matrix, matrix, matrix-cf, gc-files or gc-MODE, gen, own-tests)" % d)
+    return out
+
+
+def full_dets():
+    return expand(os.environ.get("PLANT_DETECTORS", "quick-matrix,own-tests,gen").split(","))
+
+
+def verdicts_of(d):
+    rows = []
+    p = os.path.join(d, "verdicts.tsv")
+    if os.path.exists(p):
+        rows = [ln.rstrip("\n").split("\t") for ln in open(p)]
+    return rows
+
+
+def run(sid, out, dets):
+    """Runs the detectors DETS on plant SID that OUT/SID has no verdict of
+    yet, stopping at a red one unless PLANT_ALL=1; when the plant is then
+    killed, or every detector of the full list (PLANT_DETECTORS) has a
+    verdict, its line goes to OUT/results.tsv and its tree is removed."""
+    out = os.path.abspath(out)
+    os.makedirs(out, exist_ok=True)
+    P = plant_dir()
+    pdir = os.path.join(P, "p", sid)
+    st_path = os.path.join(pdir, "status.json")
+    d = os.path.join(out, sid)
+    if sid == "base":
+        # The unplanted base, through the same detectors: each must be
+        # green here, or it tells no plant from the base.
+        pdir = os.path.join(P, "base")
+        s = Site("base", "base", "-", 0, "-", "", None)
+        st = {"status": "built", "secs": 0.0, "unit": "-"}
+    else:
+        s = site_by_id(sid)
+        if os.path.exists(st_path) and os.environ.get("PLANT_REBUILD") != "1":
+            st = json.load(open(st_path))
+        else:
+            if os.path.exists(d):
+                shutil.rmtree(d)  # verdicts of an earlier build
+            _, st = build(sid)
+    os.makedirs(d, exist_ok=True)
+    json.dump(st, open(os.path.join(d, "build.json"), "w"))
+    site = "%s:%d" % (s.file, s.line)
+    rp = os.path.join(out, "results.tsv")
+    if st["status"] != "built":
+        # A plant that changed nothing (or did not build) is never run:
+        # no detector can count it as a kill.
+        line = "%s\t%s\t%s\t%s\t%.0f\t\n" % (sid, s.kind, site, st["status"], st["secs"])
+        open(rp, "a").write(line)
+        print(line, end="")
+        return
+    compiler = os.path.join(pdir, "bin", "avant") if s.kind == "emitter" else os.path.join(WT, "bin", "avant-c-llvm")
+    OWN_UNIT[0] = s.file if sid != "base" else os.environ.get("PLANT_BASE_UNIT", "-")
+    OWN_KIND[0] = s.kind
+    every = os.environ.get("PLANT_ALL") == "1"
+    for name in dets:
+        rows = verdicts_of(d)
+        if any(r[0] == name for r in rows):
+            continue
+        if not every and any(r[1] == "red" for r in rows):
+            break
+        v, note, wall, cpu = DETECTORS[name](pdir, compiler, d)
+        with open(os.path.join(d, "verdicts.tsv"), "a") as f:
+            f.write("%s\t%s\t%.1f\t%.1f\t%s\n" % (name, v, wall, cpu, note))
+        print("%s %s: %s in %.0f s (%.0f CPU s) %s" % (sid, name, v, wall, cpu, note if v != "green" else ""))
+        if v == "red" and not every:
+            break
+    rows = verdicts_of(d)
+    have = {r[0] for r in rows}
+    reds = [r[0] for r in rows if r[1] == "red"]
+    if (reds and not every) or all(x in have for x in full_dets()):
+        res = ("killed-by=" + reds[0]) if reds else "survived"
+        secs = st["secs"] + sum(float(r[2]) for r in rows)
+        line = "%s\t%s\t%s\t%s\t%.0f\t%s\n" % (sid, s.kind, site, res, secs, " ".join("%s=%s(%.0fs)" % (r[0], r[1], float(r[2])) for r in rows))
+        if not os.path.exists(rp) or not any(ln.split("\t")[0] == sid for ln in open(rp)):
+            open(rp, "a").write(line)
+        print(line, end="")
+        if os.environ.get("PLANT_KEEP") != "1" and sid != "base":
+            shutil.rmtree(pdir, ignore_errors=True)
+
+
+def campaign(out, kinds):
+    """Every site of KINDS without a line in OUT/results.tsv, PLANT_PAR at
+    a time; each plant's build and each detector its own runner command."""
+    out = os.path.abspath(out)
+    os.makedirs(out, exist_ok=True)
+    sites = [s for s in all_sites() if not kinds or s.kind in kinds]
+    if os.environ.get("PLANT_IDS"):
+        want = os.environ["PLANT_IDS"].split()
+        by = {s.id: s for s in sites}
+        sites = [by[w] for w in want if w in by]
+    rp = os.path.join(out, "results.tsv")
+    done = {ln.split("\t")[0] for ln in open(rp)} if os.path.exists(rp) else set()
+    runner = shlex.split(os.environ.get("PLANT_RUNNER", ""))
+    par = int(os.environ.get("PLANT_PAR", "2"))
+    todo = [s for s in sites if s.id not in done]
+    me = [sys.executable, "-I", os.path.abspath(__file__)]
+    lg = os.path.join(out, "campaign.log")
+
+    def chain(sid):
+        # one plant: its build, then each detector, each a runner call
+        steps = [["build", sid]] + [["run", sid, out, x] for x in full_dets()]
+        if os.environ.get("PLANT_ONE_STEP") == "1":
+            # the plant's build and every detector in one runner call (one
+            # wait for the lock and the CPUs, when a plant takes minutes)
+            steps = [["run", sid, out]]
+        for st in steps:
+            if st[0] == "run":
+                rows = verdicts_of(os.path.join(out, sid))
+                if os.path.exists(rp) and any(ln.split("\t")[0] == sid for ln in open(rp)):
+                    return
+            words = [w.replace("{id}", sid).replace("{step}", st[0] if len(st) < 4 else st[3]) for w in runner]
+            with open(lg, "a") as f:
+                subprocess.run(words + me + st, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+    import threading
+    sem = threading.Semaphore(par)
+    threads = []
+    deadline = os.environ.get("PLANT_DEADLINE")  # HH:MM today: no plant starts after it
+    batch = int(os.environ.get("PLANT_BATCH", "1")) if os.environ.get("PLANT_ONE_STEP") == "1" else 1
+    groups = [todo[i:i + batch] for i in range(0, len(todo), batch)]
+
+    def chain_many(ids):
+        # several plants, each built and run whole, in one runner call:
+        # one wait for the lock and the CPUs for minutes of work
+        words = [w.replace("{id}", ids[0] + ("+%d" % (len(ids) - 1) if len(ids) > 1 else "")).replace("{step}", "run") for w in runner]
+        with open(lg, "a") as f:
+            subprocess.run(words + me + ["runmany", out] + ids, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+    for g in groups:
+        sem.acquire()
+        if deadline and time.strftime("%H:%M") >= deadline:
+            sem.release()
+            with open(lg, "a") as f:
+                f.write("campaign: PLANT_DEADLINE %s passed; not started: %s\n" % (deadline, " ".join(x.id for x in todo[todo.index(g[0]):])))
+            break
+
+        def go(g=g):
+            try:
+                if len(g) == 1:
+                    chain(g[0].id)
+                else:
+                    chain_many([x.id for x in g])
+            finally:
+                sem.release()
+        t = threading.Thread(target=go)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    totals(out)
+
+
+def totals(out):
+    rows = [ln.rstrip("\n").split("\t") for ln in open(os.path.join(out, "results.tsv"))]
+    n = len(rows)
+    c = {}
+    for r in rows:
+        c[r[3]] = c.get(r[3], 0) + 1
+    killed = sum(v for k, v in c.items() if k.startswith("killed-by="))
+    print("plants %d: noop %d, build-failed %d, killed %d (%s), survived %d" % (
+        n, c.get("noop", 0), c.get("build-failed", 0), killed,
+        ", ".join("%s %d" % (k[len("killed-by="):], v) for k, v in sorted(c.items()) if k.startswith("killed-by=")),
+        c.get("survived", 0)))
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv):
+    if not argv:
+        raise SystemExit("usage: sh tools/plant.sh list|prepare|build ID|run ID OUT [DETECTORS]|campaign OUT [KIND...]")
+    cmd = argv[0]
+    if cmd == "list":
+        sites = all_sites()
+        kinds = argv[1:]
+        for s in sites:
+            if kinds and s.kind not in kinds:
+                continue
+            print("%s %s %s:%d %s :: %s" % (s.id, s.kind, s.file, s.line, s.func, s.text))
+        cnt = {}
+        for s in sites:
+            cnt[s.kind] = cnt.get(s.kind, 0) + 1
+        print("# %d sites: %s" % (len(sites), ", ".join("%s %d" % (k, cnt.get(k, 0)) for k in KINDS)), file=sys.stderr)
+    elif cmd == "prepare":
+        prepare()
+    elif cmd == "build" and len(argv) == 2:
+        build(argv[1])
+    elif cmd == "run" and len(argv) in (3, 4):
+        dets = expand(argv[3].split(",")) if len(argv) == 4 else full_dets()
+        run(argv[1], argv[2], dets)
+    elif cmd == "campaign" and len(argv) >= 2:
+        for k in argv[2:]:
+            if k not in KINDS:
+                raise SystemExit("plant: no kind %s (%s)" % (k, ", ".join(KINDS)))
+        campaign(argv[1], argv[2:])
+    elif cmd == "runmany" and len(argv) >= 3:
+        for sid in argv[2:]:
+            try:
+                run(sid, argv[1], full_dets())
+            except Exception as e:  # one plant's failure is its own line, not the batch's
+                print("plant: %s: %s" % (sid, e))
+    elif cmd == "totals" and len(argv) == 2:
+        totals(argv[1])
+    else:
+        raise SystemExit("usage: sh tools/plant.sh list|prepare|build ID|run ID OUT [DETECTORS]|campaign OUT [KIND...]")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
