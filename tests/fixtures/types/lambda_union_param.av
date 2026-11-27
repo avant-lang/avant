@@ -1,0 +1,27 @@
+// A lambda passed to a generic function whose parameter type holds the
+// type parameter inside an optional or a union (`fn(T?): Bool`): the
+// parameter is typed once T is known from the other arguments.
+fn keep(xs: Array(T), f: fn(T?): Bool): Int {
+  n = 0
+  for x in xs {
+    if f(x) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn first_or(xs: Array(T), f: fn(T | Nil): T): T {
+  if xs.size > 0 {
+    return f(xs[0])
+  }
+  f(nil)
+}
+
+fn main {
+  puts(keep([1, 2, 3], (v) { if w = v { w > 1 } else { false } }))
+  puts(keep(["a", "bb"], (v) { if w = v { w.size == 2 } else { false } }))
+  puts(first_or([7, 8], (v) { if w = v { w * 2 } else { 0 } }))
+  empty: Array(String) = []
+  puts(first_or(empty, (v) { if w = v { w } else { "none" } }))
+}
