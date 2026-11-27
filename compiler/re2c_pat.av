@@ -593,7 +593,17 @@ pub class RePat {
     if ob != ch2 && self.caseless != 0 {
       eb = class_atom(ob)
     }
-    "([^${ca}${ea}\\n] | ${quoted} [^${cb}${eb}\\n])*"
+    // The text before the first occurrence of the two bytes x y, so that
+    // the scanner, which takes the longest match, stops there as PCRE2's
+    // lazy loop does: a text with no x y in it, no newline (`.`), and
+    // after which x y is the first occurrence. When x and y are the same
+    // byte (`}}`) the text also does not end in x; when they differ it
+    // may end in any run of x (`a.*?bc` on "abbc" takes "b").
+    same = ch == ch2 || (self.caseless != 0 && oa == ch2)
+    if same {
+      return "(![^${ca}${ea}\\n] | ${quoted} [^${cb}${eb}\\n])*"
+    }
+    "(![^${ca}${ea}\\n] | ${quoted}+ [^${ca}${ea}${cb}${eb}\\n])* ${quoted}*"
   }
 
   pub fn fold(parts: Array(String)): String {
@@ -710,7 +720,720 @@ pub class RePat {
       fail("empty pattern")
       return ""
     }
+    // A scanner answers with the longest match: a pattern where PCRE2's
+    // first choice can be shorter stays on PCRE2 (ReShape).
+    shape = ReShape.new()
+    refused = shape.check(pat, caseless)
+    if refused.size > 0 {
+      fail(refused)
+      return ""
+    }
     got
+  }
+}
+
+// Which patterns a scanner may serve. A scanner gives the longest match
+// at a start, its groups chosen leftmost-first among the parses of that
+// match; PCRE2 gives the first match in its order of preference (an
+// alternation's first branch, a greedy loop's next iteration, a lazy
+// loop's exit). The two agree where no choice the pattern makes can
+// end the match shorter than another choice would: `a|ab` on "ab" is
+// "a" for PCRE2 and "ab" for a scanner, `a?(?:ab)?` on "ab" too. A
+// pattern is served by a scanner only when every choice in it is one
+// of these:
+// - decided by the next byte: the branches of an alternation start with
+//   disjoint bytes and none matches the empty text (or each branch is
+//   one byte, a class), and a loop over more than one byte starts with
+//   bytes that cannot follow it;
+// - a loop over one byte (a class, a letter) whose following bytes are
+//   disjoint from it, or that stands in the pattern's last run of
+//   single-byte items (`[A-Za-z_]\w*`, `\S+@\S+`: there the greedy
+//   choice is the longest);
+// - a lazy `.*?` whose only choice before it is none, followed by the
+//   one or two bytes that end the pattern (the scanner stops at their
+//   first occurrence, as PCRE2's lazy loop does).
+pub class ShapeNode {
+  // 1 a byte (set), 2 a sequence, 3 an alternation, 4 a group, 5 a repeat.
+  pub kind: Int = 0
+  pub set: Array(Bool)
+  pub kids: Array(ShapeNode)
+  pub lo: Int = 0
+  // -1: no upper bound.
+  pub hi: Int = 0
+  pub lazy: Bool = false
+  // A group that captures.
+  pub cap: Bool = false
+
+  fn initialize(kind: Int) {
+    self.kind = kind
+    self.set = []
+    self.kids = []
+  }
+}
+
+pub class ReShape {
+  s: String = ""
+  at: Int = 0
+  caseless: Int = 0
+  bad: Bool = false
+  why: String = ""
+
+  fn initialize {
+  }
+
+  pub fn peek: Int {
+    if self.at >= self.s.size {
+      return -1
+    }
+    self.s[self.at]
+  }
+
+  pub fn empty_set: Array(Bool) {
+    out: Array(Bool) = []
+    for i in 0..256 {
+      out.push(false)
+    }
+    out
+  }
+
+  pub fn add(set: Array(Bool), c: Int) {
+    set[c] = true
+    if self.caseless != 0 {
+      if c >= 65 && c <= 90 {
+        set[c + 32] = true
+      }
+      if c >= 97 && c <= 122 {
+        set[c - 32] = true
+      }
+    }
+  }
+
+  pub fn add_range(set: Array(Bool), a: Int, b: Int) {
+    c = a
+    while c <= b {
+      add(set, c)
+      c += 1
+    }
+  }
+
+  pub fn add_digit(set: Array(Bool)) {
+    add_range(set, 48, 57)
+  }
+
+  pub fn add_word(set: Array(Bool)) {
+    add_range(set, 48, 57)
+    add_range(set, 65, 90)
+    add_range(set, 97, 122)
+    add(set, 95)
+  }
+
+  pub fn add_space(set: Array(Bool)) {
+    add(set, 32)
+    add_range(set, 9, 13)
+  }
+
+  pub fn negate(set: Array(Bool)): Array(Bool) {
+    out = empty_set()
+    for i in 0..256 {
+      out[i] = !set[i]
+    }
+    out
+  }
+
+  pub fn byte_node(set: Array(Bool)): ShapeNode {
+    n = ShapeNode.new(1)
+    n.set = set
+    n
+  }
+
+  // An escape outside a class (the translation refuses the others).
+  pub fn escape_set: Array(Bool) {
+    set = empty_set()
+    c = peek()
+    self.at += 1
+    if c == 100 || c == 68 {
+      add_digit(set)
+    } else if c == 119 || c == 87 {
+      add_word(set)
+    } else if c == 115 || c == 83 {
+      add_space(set)
+    } else if c == 110 {
+      add(set, 10)
+    } else if c == 114 {
+      add(set, 13)
+    } else if c == 116 {
+      add(set, 9)
+    } else if c == 102 {
+      add(set, 12)
+    } else if c == 98 {
+      add(set, 8)
+    } else if c >= 0 {
+      add(set, c)
+    } else {
+      self.bad = true
+    }
+    if c == 68 || c == 87 || c == 83 {
+      return negate(set)
+    }
+    set
+  }
+
+  pub fn class_set: Array(Bool) {
+    self.at += 1
+    neg = false
+    if peek() == 94 {
+      neg = true
+      self.at += 1
+    }
+    set = empty_set()
+    first = true
+    while self.at < self.s.size && (peek() != 93 || first) {
+      first = false
+      c = peek()
+      if c == 92 {
+        self.at += 1
+        one = escape_set()
+        for i in 0..256 {
+          if one[i] {
+            set[i] = true
+          }
+        }
+      } else if self.at + 2 < self.s.size && self.s[self.at + 1] == 45 && self.s[self.at + 2] != 93 {
+        add_range(set, c, self.s[self.at + 2])
+        self.at += 3
+      } else {
+        add(set, c)
+        self.at += 1
+      }
+    }
+    if peek() != 93 {
+      self.bad = true
+      return set
+    }
+    self.at += 1
+    if neg {
+      return negate(set)
+    }
+    set
+  }
+
+  pub fn parse_alt: ShapeNode {
+    first = parse_concat()
+    if peek() != 124 {
+      return first
+    }
+    alt = ShapeNode.new(3)
+    alt.kids.push(first)
+    while peek() == 124 {
+      self.at += 1
+      alt.kids.push(parse_concat())
+    }
+    alt
+  }
+
+  pub fn parse_concat: ShapeNode {
+    seq = ShapeNode.new(2)
+    while self.at < self.s.size && peek() != 124 && peek() != 41 && !self.bad {
+      seq.kids.push(parse_repeat())
+    }
+    seq
+  }
+
+  pub fn read_int: Int {
+    n = 0
+    while peek() >= 48 && peek() <= 57 {
+      n = n * 10 + peek() - 48
+      if n > 100000 {
+        n = 100000
+      }
+      self.at += 1
+    }
+    n
+  }
+
+  pub fn parse_repeat: ShapeNode {
+    atom = parse_atom()
+    c = peek()
+    lo = 1
+    hi = 1
+    if c == 42 {
+      lo = 0
+      hi = -1
+    } else if c == 43 {
+      lo = 1
+      hi = -1
+    } else if c == 63 {
+      lo = 0
+      hi = 1
+    } else if c == 123 {
+      self.at += 1
+      lo = read_int()
+      hi = lo
+      if peek() == 44 {
+        self.at += 1
+        if peek() == 125 {
+          hi = -1
+        } else {
+          hi = read_int()
+        }
+      }
+      if peek() != 125 {
+        self.bad = true
+        return atom
+      }
+    } else {
+      return atom
+    }
+    self.at += 1
+    rep = ShapeNode.new(5)
+    rep.kids.push(atom)
+    rep.lo = lo
+    rep.hi = hi
+    if peek() == 63 {
+      rep.lazy = true
+      self.at += 1
+    }
+    rep
+  }
+
+  pub fn parse_atom: ShapeNode {
+    c = peek()
+    if c == 46 {
+      self.at += 1
+      set = empty_set()
+      for i in 0..256 {
+        set[i] = i != 10
+      }
+      return byte_node(set)
+    }
+    if c == 91 {
+      return byte_node(class_set())
+    }
+    if c == 92 {
+      self.at += 1
+      return byte_node(escape_set())
+    }
+    if c == 40 {
+      self.at += 1
+      g = ShapeNode.new(4)
+      g.cap = true
+      if peek() == 63 {
+        self.at += 2
+        g.cap = false
+      }
+      g.kids.push(parse_alt())
+      if peek() != 41 {
+        self.bad = true
+        return g
+      }
+      self.at += 1
+      return g
+    }
+    if c < 0 {
+      self.bad = true
+      return ShapeNode.new(2)
+    }
+    self.at += 1
+    set = empty_set()
+    add(set, c)
+    byte_node(set)
+  }
+
+  pub fn nullable(n: ShapeNode): Bool {
+    if n.kind == 1 {
+      return false
+    }
+    if n.kind == 2 {
+      for k in n.kids {
+        if !nullable(k) {
+          return false
+        }
+      }
+      return true
+    }
+    if n.kind == 3 {
+      for k in n.kids {
+        if nullable(k) {
+          return true
+        }
+      }
+      return false
+    }
+    if n.kind == 4 {
+      return nullable(n.kids[0])
+    }
+    n.lo == 0 || nullable(n.kids[0])
+  }
+
+  pub fn union_into(dst: Array(Bool), src: Array(Bool)) {
+    for i in 0..256 {
+      if src[i] {
+        dst[i] = true
+      }
+    }
+  }
+
+  pub fn disjoint(a: Array(Bool), b: Array(Bool)): Bool {
+    for i in 0..256 {
+      if a[i] && b[i] {
+        return false
+      }
+    }
+    true
+  }
+
+  // The bytes a non-empty match of n can start with.
+  pub fn first_of(n: ShapeNode): Array(Bool) {
+    if n.kind == 1 {
+      return n.set
+    }
+    out = empty_set()
+    if n.kind == 2 {
+      for k in n.kids {
+        union_into(out, first_of(k))
+        if !nullable(k) {
+          return out
+        }
+      }
+      return out
+    }
+    if n.kind == 3 {
+      for k in n.kids {
+        union_into(out, first_of(k))
+      }
+      return out
+    }
+    if n.kind == 5 && n.hi == 0 {
+      return out
+    }
+    first_of(n.kids[0])
+  }
+
+  // One byte: a byte node, or a group, sequence or alternation of
+  // nothing but single bytes (a class).
+  pub fn one_byte(n: ShapeNode): Bool {
+    if n.kind == 1 {
+      return true
+    }
+    if n.kind == 2 {
+      return n.kids.size == 1 && one_byte(n.kids[0])
+    }
+    if n.kind == 4 {
+      return one_byte(n.kids[0])
+    }
+    if n.kind == 3 {
+      for k in n.kids {
+        if !one_byte(k) {
+          return false
+        }
+      }
+      return true
+    }
+    false
+  }
+
+  // A group that is no choice of its own splices into its sequence.
+  // A group holding a lazy loop and more stays a group: the translation
+  // ends the loop at the bytes inside the group, so check_lazy refuses
+  // it there (`(a.*?b)c`).
+  pub fn flatten(items: Array(ShapeNode), out: Array(ShapeNode)) {
+    for it in items {
+      if it.kind == 4 && it.kids[0].kind == 2 && it.kids[0].kids.size > 1 && has_lazy(it.kids[0].kids) {
+        out.push(it)
+      } else if it.kind == 4 && it.kids[0].kind == 2 {
+        flatten(it.kids[0].kids, out)
+      } else if it.kind == 4 && it.kids[0].kind != 3 {
+        one: Array(ShapeNode) = []
+        one.push(it.kids[0])
+        flatten(one, out)
+      } else if it.kind == 2 {
+        flatten(it.kids, out)
+      } else {
+        out.push(it)
+      }
+    }
+  }
+
+  pub fn has_lazy(items: Array(ShapeNode)): Bool {
+    for it in items {
+      if it.kind == 5 && it.lazy {
+        return true
+      }
+    }
+    false
+  }
+
+  pub fn flat_item(n: ShapeNode): Bool {
+    if one_byte(n) {
+      return true
+    }
+    n.kind == 5 && !n.lazy && one_byte(n.kids[0])
+  }
+
+  pub fn refuse(why: String): Bool {
+    if !self.bad {
+      self.bad = true
+      self.why = why
+    }
+    false
+  }
+
+  pub fn check_node(n: ShapeNode, follow: Array(Bool), top: Bool): Bool {
+    if n.kind == 2 || n.kind == 4 {
+      one: Array(ShapeNode) = []
+      one.push(n)
+      return check_seq(one, follow, top)
+    }
+    if n.kind == 3 {
+      return check_alt(n, follow, top)
+    }
+    one: Array(ShapeNode) = []
+    one.push(n)
+    check_seq(one, follow, top)
+  }
+
+  // A branch of fixed length, one byte set a position: its sets in out.
+  pub fn fixed_seq(n: ShapeNode, out: Array(Array(Bool))): Bool {
+    one: Array(ShapeNode) = []
+    one.push(n)
+    items: Array(ShapeNode) = []
+    flatten(one, items)
+    for it in items {
+      if one_byte(it) {
+        out.push(first_of(it))
+      } else if it.kind == 5 && !it.lazy && it.lo == it.hi && it.lo <= 64 && one_byte(it.kids[0]) {
+        for k in 0..it.lo {
+          out.push(first_of(it.kids[0]))
+        }
+      } else {
+        return false
+      }
+    }
+    out.size > 0
+  }
+
+  // Two fixed branches, a shorter than b: can a match of a be the start
+  // of a match of b?
+  pub fn prefix_overlap(a: Array(Array(Bool)), b: Array(Array(Bool))): Bool {
+    for i in 0..a.size {
+      if disjoint(a[i], b[i]) {
+        return false
+      }
+    }
+    true
+  }
+
+  // Two branches are told apart by PCRE2 and the scanner alike when no
+  // text lets both match from one start, or when every text that lets
+  // both match ends them at one place. That holds when they start with
+  // disjoint bytes; for two branches of fixed length, when the shorter
+  // cannot match the start of the longer, or they are equally long; and
+  // at the end of the pattern (nothing follows: at_end), also when the
+  // longer comes first (`crawler|crawl`), since PCRE2 then takes the
+  // longest branch that matches.
+  pub fn check_alt(n: ShapeNode, follow: Array(Bool), top: Bool): Bool {
+    if one_byte(n) {
+      return true
+    }
+    at_end = top
+    for i in 0..256 {
+      if follow[i] {
+        at_end = false
+      }
+    }
+    fixed: Array(Array(Array(Bool))) = []
+    is_fixed: Array(Bool) = []
+    for k in n.kids {
+      if nullable(k) {
+        return refuse("an alternation with an empty branch")
+      }
+      sets: Array(Array(Bool)) = []
+      is_fixed.push(fixed_seq(k, sets))
+      fixed.push(sets)
+    }
+    for i in 0..n.kids.size {
+      fi = first_of(n.kids[i])
+      j = i + 1
+      while j < n.kids.size {
+        if !disjoint(fi, first_of(n.kids[j])) {
+          if !(is_fixed[i] && is_fixed[j]) {
+            return refuse("an alternation whose branches start alike")
+          }
+          a = fixed[i]
+          b = fixed[j]
+          if a.size < b.size && prefix_overlap(a, b) {
+            return refuse("an alternation whose shorter branch comes first")
+          }
+          if b.size < a.size && prefix_overlap(b, a) && !at_end {
+            return refuse("an alternation whose branches can end apart")
+          }
+        }
+        j += 1
+      }
+    }
+    for k in n.kids {
+      if !check_node(k, follow, top) {
+        return false
+      }
+    }
+    true
+  }
+
+  // items in sequence, followed by the bytes `follow` (or the end of the
+  // match); top: the sequence ends the pattern, or one of the pattern's
+  // top-level branches.
+  pub fn check_seq(raw: Array(ShapeNode), follow: Array(Bool), top: Bool): Bool {
+    items: Array(ShapeNode) = []
+    flatten(raw, items)
+    tail = items.size
+    while tail > 0 && flat_item(items[tail - 1]) {
+      tail -= 1
+    }
+    fol = empty_set()
+    union_into(fol, follow)
+    i = items.size - 1
+    while i >= 0 {
+      it = items[i]
+      if it.kind == 5 && it.lazy {
+        if !check_lazy(items, i, top) {
+          return false
+        }
+      } else if it.kind == 3 {
+        if !check_alt(it, fol, top && i == items.size - 1) {
+          return false
+        }
+      } else if it.kind == 4 {
+        if !check_node(it.kids[0], fol, top && i == items.size - 1) {
+          return false
+        }
+      } else if it.kind == 5 {
+        body = it.kids[0]
+        f = first_of(body)
+        if it.lo != it.hi {
+          if one_byte(body) {
+            if !(top && i >= tail) && !disjoint(f, fol) {
+              return refuse("a loop over a byte that can also follow it")
+            }
+          } else {
+            if nullable(body) {
+              return refuse("a loop whose body can match the empty text")
+            }
+            if !disjoint(f, fol) {
+              return refuse("a loop whose body starts with a byte that can also follow it")
+            }
+          }
+        }
+        if !one_byte(body) {
+          inner = empty_set()
+          union_into(inner, fol)
+          union_into(inner, f)
+          if !check_node(body, inner, false) {
+            return false
+          }
+        }
+      }
+      // What follows items[i - 1]: this item's first bytes, and what
+      // followed it when it can match the empty text.
+      if nullable(it) {
+        union_into(fol, first_of(it))
+      } else {
+        fol = empty_set()
+        union_into(fol, first_of(it))
+      }
+      i -= 1
+    }
+    true
+  }
+
+  // `.*?` (the translation's only lazy loop): no choice before it in its
+  // sequence, and only single bytes after it to the end of the pattern.
+  pub fn check_lazy(items: Array(ShapeNode), at: Int, top: Bool): Bool {
+    if !top {
+      return refuse("a lazy loop inside a group or loop")
+    }
+    for j in 0..at {
+      it = items[j]
+      if !(one_byte(it) || (it.kind == 5 && it.lo == it.hi && one_byte(it.kids[0]))) {
+        return refuse("a lazy loop after a choice")
+      }
+    }
+    j = at + 1
+    if j >= items.size {
+      return refuse("a lazy loop at the end")
+    }
+    while j < items.size {
+      if items[j].kind != 1 {
+        return refuse("a lazy loop followed by more than bytes")
+      }
+      j += 1
+    }
+    true
+  }
+
+  // A group inside a loop keeps, in PCRE2, what it matched in an earlier
+  // iteration when a later one passes it by (`(?:(a)?b)*` on "abb":
+  // group 1 is 0..1); a scanner forgets it. So a group under a loop must
+  // take part in every iteration of every loop around it: no
+  // alternation and no optional repeat between the outermost loop and
+  // the group. in_loop: inside a loop's body; opt: since that loop, a
+  // way past the group.
+  pub fn check_caps(n: ShapeNode, in_loop: Bool, opt: Bool): Bool {
+    if n.kind == 4 {
+      if n.cap && in_loop && opt {
+        return refuse("a group inside a loop that an iteration can pass by")
+      }
+      return check_caps(n.kids[0], in_loop, opt)
+    }
+    if n.kind == 2 {
+      for k in n.kids {
+        if !check_caps(k, in_loop, opt) {
+          return false
+        }
+      }
+      return true
+    }
+    if n.kind == 3 {
+      for k in n.kids {
+        if !check_caps(k, in_loop, in_loop) {
+          return false
+        }
+      }
+      return true
+    }
+    if n.kind == 5 {
+      skip = opt || (in_loop && n.lo == 0)
+      if n.hi > 1 || n.hi < 0 {
+        return check_caps(n.kids[0], true, skip)
+      }
+      return check_caps(n.kids[0], in_loop, skip)
+    }
+    true
+  }
+
+  // "" when a scanner gives PCRE2's answers for pat, else the reason.
+  pub fn check(pat: String, caseless: Int): String {
+    self.s = pat
+    self.at = 0
+    self.caseless = caseless
+    self.bad = false
+    self.why = ""
+    root = parse_alt()
+    if self.bad || self.at != pat.size {
+      return "a form the shape check does not read"
+    }
+    if !check_caps(root, false, false) {
+      return self.why
+    }
+    none = empty_set()
+    if root.kind == 3 {
+      check_alt(root, none, true)
+    } else {
+      check_node(root, none, true)
+    }
+    if self.bad {
+      return self.why
+    }
+    ""
   }
 }
 
@@ -974,8 +1697,11 @@ pub class Re2cCollect {
       buf.push_str("      re2c:yyfill:enable = 0;\n")
       buf.push_str("      re2c:eof = 0;\n")
       buf.push_str("      re2c:define:YYCTYPE = \"unsigned char\";\n")
+      // Groups are chosen leftmost-first among the parses of the longest
+      // match, as PCRE2 chooses them (ReShape keeps the patterns where
+      // that longest match is PCRE2's).
       if any_cap {
-        buf.push_str("      re2c:posix-captures = 1;\n")
+        buf.push_str("      re2c:leftmost-captures = 1;\n")
       }
       buf.push_str("\n      ${body} {\n")
       if cap {
@@ -990,8 +1716,9 @@ pub class Re2cCollect {
         buf.push_str("          *c0 = (avant_int)(yypmatch[2] - base);\n")
         buf.push_str("          *c1 = (avant_int)(yypmatch[3] - base);\n")
         buf.push_str("        } else {\n")
-        buf.push_str("          *c0 = *m0;\n")
-        buf.push_str("          *c1 = *m1;\n")
+        // A group that took no part in the match (`(a|b)*c` on "c").
+        buf.push_str("          *c0 = -1;\n")
+        buf.push_str("          *c1 = -1;\n")
         buf.push_str("        }\n")
       } else {
         buf.push_str("        *m0 = (avant_int)(start - base);\n")
