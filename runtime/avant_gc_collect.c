@@ -191,6 +191,11 @@ static void gc_settings_read(GcSettings *s) {
   if (s->verify | s->stress) {
     s->hole_poison = hole_poison_draw();
   }
+  if (s->stress) {
+    /* 2 is the stress mode's own aging (one aged copy), so it is off. */
+    uint64_t age = env_u64("AVANT_GC_STRESS_AGE", 2, 2, 255);
+    gc_stress_age = age > YOUNG_AGE ? (uint8_t)age : 0;
+  }
   s->stall_ms = env_u64("AVANT_GC_VERIFY_STALL_MS", 10000, 0, 1ull << 40);
 #ifdef AVANT_GC_TUNE
   gc_tune_read();
