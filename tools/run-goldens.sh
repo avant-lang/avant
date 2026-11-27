@@ -184,6 +184,7 @@ skip_reason() { # PATH -> prints a reason when the program is excluded
     examples/http.av) echo "opens a loopback listener and connects to it (no network ports here)" ;;
     tests/fixtures/format/*) echo "formatter input, not a program" ;;
     tests/fixtures/ffi/ceiling.av) echo "size-ceiling probes, run per mode by tests/cases/test_ceiling.av (every mode traps)" ;;
+    tests/fixtures/threads/parallel_trap_order.av) echo "its bodies' trap lines come in the order they trapped in time; the .parallel's own line is checked per pool size by tests/cases/test_task_results.av" ;;
     tests/fixtures/ffi/full_poison.av) echo "a stale read whose output names the mode, run per mode by tests/cases/test_gc_checks.av" ;;
     tests/fixtures/llvm/tiles.av) echo "prints how many NaN outputs differ in sign or payload, which depends on the build mode and CPU level; run per level and mode by tests/cases/test_loop_tiles.av" ;;
   esac

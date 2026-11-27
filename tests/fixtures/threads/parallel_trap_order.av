@@ -1,0 +1,30 @@
+// A .parallel whose bodies trapped names the trap of the body with the
+// lowest index among them, whichever trapped first in time, so its last
+// line is the same at every run. Body 1 waits 100 ms before it traps and
+// body 3 traps at once: the .parallel's trap names body 1's (index 11),
+// where it once named body 3's (index 13), the first in time. The bodies'
+// own lines come in the order they trapped.
+
+lib c {
+  fun usleep(micros: UInt32): Int32
+}
+
+fn at(xs: Array(Int), i: Int): Int {
+  xs[i]
+}
+
+fn main {
+  xs = [1, 2, 3]
+  ids = [0, 1, 2, 3]
+  ys = ids.parallel (i) {
+    if i == 1 {
+      _ = c.usleep(100000)
+      at(xs, 10 + i)
+    } else if i == 3 {
+      at(xs, 10 + i)
+    } else {
+      i
+    }
+  }
+  puts(ys.size)
+}

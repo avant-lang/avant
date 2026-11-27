@@ -109,8 +109,12 @@ typedef struct ParDone {
   pthread_cond_t cv;
   AvantGcTaskRoot root;
   /* The bodies that trapped (each a recovery point: the trap is told
-   * when it happens and the body ends), and the first one's trap. */
+   * when it happens and the body ends), and the trap of the one with the
+   * lowest index among them (whichever trapped first in time: the
+   * .parallel's own trap is a function of the program, not of the
+   * schedule). */
   int trapped;
+  int32_t first;
   char *what;
   char *site;
 } ParDone;
@@ -1007,7 +1011,10 @@ static void run_par(Job *job) {
   avant_gc_native_begin();
   pthread_mutex_lock(&pool_mu);
   if (trapped) {
-    if (par->trapped++ == 0) {
+    if (par->trapped++ == 0 || job->index < par->first) {
+      free(par->what);
+      free(par->site);
+      par->first = job->index;
       par->what = rec.what;
       par->site = rec.site;
     } else {
@@ -1298,6 +1305,7 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
   /* n is an Array's size, within the ceiling. */
   done.remaining = (int32_t)n;
   done.trapped = 0;
+  done.first = 0;
   done.what = NULL;
   done.site = NULL;
   /* One block for every body's job, the call's to free. */
@@ -1352,8 +1360,9 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
 
 /* After a .parallel whose bodies trapped, and after its thaw: the
  * .parallel traps in its caller (in a task, that ends the task; on the
- * main thread, the program), naming how many bodies trapped and the
- * first one's trap (each was told on stderr when it happened). */
+ * main thread, the program), naming how many bodies trapped and the trap
+ * of the first of them by index (each was told on stderr when it
+ * happened). */
 void avant_parallel_trap(void) {
   char msg[1024];
   char *what = g_par_what;
