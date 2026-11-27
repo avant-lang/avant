@@ -18,8 +18,8 @@
 #                                            the checked-in one)
 #   sh tools/http-seam.sh build OUT          the build alone
 #
-# OUT is a scratch directory (created; never inside the checkout's
-# tracked files). The build compiles tests/fuzz/http/seam.c, which
+# OUT is a scratch directory (created; outside the checkout or in a place
+# of it that holds no tracked file). The build compiles tests/fuzz/http/seam.c, which
 # includes runtime/avant_http.c itself, so the cases and the targets call
 # the server's and the clients' own parsing functions; it links them
 # with the runtime's other objects (runtime/build/, built first by
@@ -53,8 +53,19 @@ out=$2
 shift 2
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd)
+# OUT may lie inside the checkout (a run's results folder, a suite pass's
+# temporary directory under it) as long as it holds no tracked file, so the
+# build can never overwrite a source; where that cannot be told (no git
+# metadata of its own, as in an unpacked archive), only a place outside the
+# checkout is accepted.
 case "$out" in
-  "$root"|"$root"/*) echo "http-seam.sh: OUT must be outside the checkout ($out)" >&2; exit 2 ;;
+  "$root"|"$root"/*)
+    top=$(git -C "$root" rev-parse --show-toplevel 2> /dev/null) || top=
+    if [ -z "$top" ] || [ "$(CDPATH= cd -- "$top" && pwd -P)" != "$(CDPATH= cd -- "$root" && pwd -P)" ] \
+      || ! tracked=$(git -C "$root" ls-files -- "$out" 2> /dev/null) || [ -n "$tracked" ] || [ "$out" = "$root" ]; then
+      echo "http-seam.sh: OUT must be outside the checkout, or inside it holding no tracked file ($out)" >&2
+      exit 2
+    fi ;;
 esac
 src=$root/tests/fuzz/http
 ll=$root/tests/third_party/llhttp

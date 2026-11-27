@@ -4,7 +4,7 @@
 # --skip-exclusive and --only-exclusive over tests/cases/test_*.av and
 # avant.toml's [test] exclusive) in a JUnit file and prints a total; a file
 # whose text holds FAIL-IN-MODE fails under AVANT_GC_VERIFY, one holding
-# LEAVE-TMP leaves an entry in TMPDIR. Run by tests/cases/test_tools.av; by
+# LEAVE-TMP leaves an entry in TMPDIR, one holding SLOW-FILE reports 40 s. Run by tests/cases/test_tools.av; by
 # hand:
 #
 #   sh tests/tools/suite-modes.sh WORK
@@ -23,6 +23,13 @@
 #     depth line (DIFFERENT), status 1;
 #   modes-runner: with SUITE_MODES_RUNNER each step is one call of the
 #     runner, in order;
+#   modes-cpus: a runner word `@CPUS@` becomes each step's own CPUs from
+#     SUITE_MODES_JOBS (10): stressx 1, stress1 15, stress2 and stress3 9,
+#     plain 10, young 4, verify 6, nursery 8; a runner without it as before;
+#   modes-order-current, modes-order-stale: the summary ends with the suite's start order read against
+#     the plain pass's times: `current` when every file of 30 s or more is
+#     in [test] first or exclusive, `stale` naming a slow file outside them
+#     (a stale order does not make the run red);
 #   modes-limit: a step's limit is tools/suite-limit.sh's for its mode
 #     (tests/limits.txt) and reaches avant test as --file-limit;
 #   modes-usage: no argument, an existing OUT, SUITE_MODES_SLICES=0: status 2.
@@ -35,9 +42,9 @@ say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 unset SUITE_MODES_RUNNER SUITE_MODES_JOBS SUITE_MODES_SLICES SUITE_MODES_STEPS SUITE_LIMIT
 r=$w/fake
 mkdir -p "$r/tools" "$r/bin" "$r/tests/cases" || exit 2
-cp "$root/tools/suite-modes.sh" "$root/tools/suite-limit.sh" "$r/tools/"
+cp "$root/tools/suite-modes.sh" "$root/tools/suite-limit.sh" "$root/tools/test-order.sh" "$r/tools/"
 for n in a1 a2 a3 a4 a5 x1 x2; do echo "test $n" > "$r/tests/cases/test_$n.av"; done
-printf '[package]\nname = "fake"\n\n[test]\nexclusive = ["tests/cases/test_x1.av", "tests/cases/test_x2.av"]\n' > "$r/avant.toml"
+printf '[package]\nname = "fake"\n\n[test]\nfirst = ["tests/cases/test_a1.av"]\nexclusive = ["tests/cases/test_x1.av", "tests/cases/test_x2.av"]\n' > "$r/avant.toml"
 printf 'tests/cases/test_a1.av AVANT_GC_STRESS=1 1500 a long file\n' > "$r/tests/limits.txt"
 cat > "$r/bin/avant-c-llvm" <<'STUB'
 #!/bin/sh
@@ -82,7 +89,8 @@ f=0; p=0
 for t in $files; do
   fail=0
   if [ -n "${AVANT_GC_VERIFY:-}" ] && grep -q FAIL-IN-MODE "$t"; then fail=1; f=$((f + 1)); echo "FAIL $t"; else p=$((p + 1)); echo "ok $t"; fi
-  echo "<testsuite name=\"$t\" tests=\"1\" failures=\"$fail\" time=\"0.1\"/>" >> "$junit.part"
+  tm=0.1; grep -q SLOW-FILE "$t" && tm=40
+  echo "<testsuite name=\"$t\" tests=\"1\" failures=\"$fail\" time=\"$tm\"/>" >> "$junit.part"
   if grep -q LEAVE-TMP "$t"; then : > "$TMPDIR/left-by-$mode"; fi
 done
 { echo "<testsuites tests=\"$((f + p))\" failures=\"$f\">"; cat "$junit.part"; echo "</testsuites>"; } > "$junit"
@@ -137,6 +145,20 @@ printf '#!/bin/sh\necho "call: $*" >> "%s/runner-calls.log"\nexec "$@"\n' "$w" >
 sm runner SUITE_MODES_RUNNER="sh $w/call-runner"
 [ $rc = 0 ] && [ "$(sed 's/^call: sh [^ ]*suite-modes.sh --step \([^ ]*\) .*/\1/' "$w/runner-calls.log" | tr '\n' ' ')" = "stressx stress1 stress2 stress3 plain young verify nursery " ]
 say modes-runner $? "rc=$rc $(sed 's/^call: sh [^ ]*suite-modes.sh --step \([^ ]*\) .*/\1/' "$w/runner-calls.log" 2>/dev/null | tr '\n' ' ')"
+
+printf '#!/bin/sh\ncpus=$1; shift\necho "$4 $cpus" >> "%s/cpu-calls.log"\nexec "$@"\n' "$w" > "$w/cpu-runner"
+sm cpus SUITE_MODES_JOBS=10 SUITE_MODES_RUNNER="sh $w/cpu-runner @CPUS@"
+got=$(tr '\n' ';' < "$w/cpu-calls.log" 2>/dev/null)
+[ $rc = 0 ] && [ "$got" = "stressx 1;stress1 15;stress2 9;stress3 9;plain 10;young 4;verify 6;nursery 8;" ]
+say modes-cpus $? "rc=$rc $got"
+
+grep -q '^test order: current' "$w/green/summary.txt"
+say modes-order-current $? "$(grep '^test order' "$w/green/summary.txt" 2>/dev/null)"
+echo 'SLOW-FILE' >> "$r/tests/cases/test_a3.av"
+sm slow X=1
+[ $rc = 0 ] && grep -q '^test order: stale, files of 30 s or more outside \[test\] first: tests/cases/test_a3.av (40 s);' "$w/slow/summary.txt" && [ "$(tail -n 1 "$w/slow.log")" = "suite-modes: every pass is green" ]
+say modes-order-stale $? "rc=$rc $(grep '^test order' "$w/slow/summary.txt" 2>/dev/null) $(tail -n 1 "$w/slow.log")"
+echo "test a3" > "$r/tests/cases/test_a3.av"
 
 sm limit X=1
 [ "$(grep '^stress' "$r/calls.txt" | grep -c 'limit=1500')" = 4 ] && [ "$(grep -v '^stress' "$r/calls.txt" | grep -c 'limit=900')" = 4 ]
