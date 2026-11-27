@@ -454,6 +454,14 @@ ENTRY = """
 struct Entry {
   name: String
   n: Int
+
+  // A store through the receiver, which is the element itself where the
+  // struct lies in a buffer or a field (the generated code's barrier on
+  // an address, not on a holder it knows).
+  fn rename(s: String, k: Int) {
+    self.n = k
+    self.name = s
+  }
 }
 """
 
@@ -1149,6 +1157,8 @@ KINDS = {
         "desc": "an Array(Entry) of a struct holding a String (an element buffer)",
         "decl": ENTRY, "ct": "Array(Entry)", "model": "Array(Int)", "make": ENT_MAKE, "target": 1,
         "prims": {
+            "method": ("a struct method storing into its receiver, an element in place (xs[j].rename(e))",
+                       J + '  b.c[j].rename(elem(c, olds), c)\n  m[j] = c\n', {}),
             "grow_large": ("pushes in the first round that grow the buffer past the large-object size (a young large buffer the container names)",
                            "  if r == 0 {\n    for k in 0..1000 {\n      b.c.push(Entry { name: elem(c, olds), n: c })\n      m.push(c)\n    }\n  } else {\n    b.c.push(Entry { name: elem(c, olds), n: c })\n    m.push(c)\n  }\n", {}),
             "reverse_only": ("one reverse, in the first round (eight would give the first order back; no store before it since the last complete collection, so the move or removal itself must tell the collector's store log)",
@@ -1369,6 +1379,9 @@ KINDS = {
         "desc": "a class instance (its fields)",
         "decl": HOLD_DECL, "ct": "Holder", "model": "Array(Int)", "target": 0, "no_large": True,
         "prims": {
+            "struct_method": ("a struct method storing into its receiver, a struct field in place (h.en.rename(e))",
+                              '  b.c.en.rename(elem(c, olds), c)\n  m[0] = c\n',
+                              {"read": "if h.en.name != v(want) || h.en.n != want {\n    bad += 1\n  }"}),
             "field": ("a store into a String field",
                       "  b.c.s = elem(c, olds)\n  m[0] = c\n",
                       {"read": "if h.s != v(want) {\n    bad += 1\n  }"}),
