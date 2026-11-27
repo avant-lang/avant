@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -83,6 +84,97 @@ char *avant_zlib_compress(const char *s) {
   return out;
 }
 
+/* The length a stream claims is read from its first four bytes, before
+ * the stream is: five bytes could claim 2 GiB, and that much was
+ * allocated before zlib looked at the data. Deflate makes at most 1,032
+ * bytes of one byte of stream, so a claim past that is invalid data. A
+ * claim up to ZLIB_FAST_RATIO times the stream (and 1 MiB more) is
+ * allocated at once, as before; a larger one is inflated into C memory
+ * that grows with what the stream really makes (doubling, never past the
+ * claim), so the memory a call takes follows its output, not its
+ * input's word. */
+#define ZLIB_MAX_RATIO 1032u
+#define ZLIB_FAST_RATIO 64u
+#define ZLIB_FAST_SLACK (1u << 20)
+
+/* 0 the claim is allocated at once, 1 it is inflated in steps, 2 it is
+ * more than the stream can make. */
+static int claim_kind(uint32_t orig, size_t stream) {
+  if ((uint64_t)orig <= (uint64_t)stream * ZLIB_FAST_RATIO + ZLIB_FAST_SLACK) {
+    return 0;
+  }
+  if ((uint64_t)orig > (uint64_t)stream * ZLIB_MAX_RATIO) {
+    return 2;
+  }
+  return 1;
+}
+
+/* Inflates in[0..in_n) in steps into C memory growing towards orig.
+ * Returns the bytes (exactly orig of them, malloc'd) or NULL when the
+ * stream is invalid or does not make exactly orig bytes. */
+static uint8_t *inflate_grown(const uint8_t *in, size_t in_n, uint32_t orig) {
+  z_stream zs;
+  size_t cap = (size_t)in_n * ZLIB_FAST_RATIO + ZLIB_FAST_SLACK;
+  size_t made = 0;
+  uint8_t *out;
+  int rc;
+  memset(&zs, 0, sizeof zs);
+  if (cap > (size_t)orig + 1) {
+    cap = (size_t)orig + 1;
+  }
+  out = (uint8_t *)malloc(cap);
+  if (!out) {
+    zlib_out_of_memory("uncompress");
+  }
+  rc = inflateInit(&zs);
+  if (rc == Z_MEM_ERROR) {
+    zlib_out_of_memory("uncompress");
+  }
+  if (rc != Z_OK) {
+    free(out);
+    return NULL;
+  }
+  zs.next_in = (Bytef *)in;
+  zs.avail_in = (uInt)in_n;
+  for (;;) {
+    zs.next_out = (Bytef *)(out + made);
+    zs.avail_out = (uInt)(cap - made);
+    rc = inflate(&zs, Z_NO_FLUSH);
+    made = cap - zs.avail_out;
+    if (rc == Z_STREAM_END) {
+      break;
+    }
+    if (rc == Z_MEM_ERROR) {
+      zlib_out_of_memory("uncompress");
+    }
+    /* One byte past the claim is room the stream must not use: a stream
+     * that fills it makes more than it claimed. */
+    if ((rc == Z_OK || rc == Z_BUF_ERROR) && zs.avail_out == 0 && cap < (size_t)orig + 1) {
+      size_t next = cap * 2;
+      uint8_t *grown;
+      if (next > (size_t)orig + 1) {
+        next = (size_t)orig + 1;
+      }
+      grown = (uint8_t *)realloc(out, next);
+      if (!grown) {
+        zlib_out_of_memory("uncompress");
+      }
+      out = grown;
+      cap = next;
+      continue;
+    }
+    inflateEnd(&zs);
+    free(out);
+    return NULL;
+  }
+  inflateEnd(&zs);
+  if (made != (size_t)orig) {
+    free(out);
+    return NULL;
+  }
+  return out;
+}
+
 char *avant_zlib_uncompress(const char *s) {
   size_t n = avant_str_n(s);
   const uint8_t *p = (const uint8_t *)(s ? s : "");
@@ -90,6 +182,7 @@ char *avant_zlib_uncompress(const char *s) {
   uLong dest_len;
   char *out;
   int rc;
+  int kind;
   set_status(0);
   if (n < 4) {
     set_status(1);
@@ -103,10 +196,30 @@ char *avant_zlib_uncompress(const char *s) {
     set_status(1);
     return avant_str_empty();
   }
+  kind = claim_kind(orig, n - 4);
+  if (kind == 2) {
+    set_status(1);
+    return avant_str_empty();
+  }
   /* RC1/RC2: the text is a handle; its bytes are formed after the
    * allocation. */
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &s);
+  if (kind == 1) {
+    /* No allocation of the heap until the stream is read: its bytes stay
+     * where they are. */
+    uint8_t *made = inflate_grown(p + 4, n - 4, orig);
+    if (!made) {
+      set_status(1);
+      return avant_str_empty();
+    }
+    out = avant_str_alloc((uint64_t)orig);
+    memcpy(out, made, orig);
+    free(made);
+    out[orig] = 0;
+    avant_str_tag(out);
+    return out;
+  }
   out = avant_str_alloc((uint64_t)orig);
   p = (const uint8_t *)s;
   if (orig == 0) {
@@ -181,6 +294,7 @@ avant_int avant_zlib_uncompress_into(const char *s, void *buf) {
   int32_t need;
   uint8_t *data;
   int rc;
+  int kind;
   set_status(0);
   if (!buf || n < 4) {
     set_status(1);
@@ -195,6 +309,34 @@ avant_int avant_zlib_uncompress_into(const char *s, void *buf) {
   }
   need = at + (int32_t)orig;
   if (orig == 0) {
+    return 0;
+  }
+  kind = claim_kind(orig, n - 4);
+  if (kind == 2) {
+    set_status(1);
+    return 1;
+  }
+  if (kind == 1) {
+    /* Read first, then the Buf grows once to what the stream made. */
+    uint8_t *made = inflate_grown(p + 4, n - 4, orig);
+    if (!made) {
+      set_status(1);
+      return 1;
+    }
+    {
+      AVANT_GC_SCOPE(1);
+      AVANT_GC_ROOT(0, &buf);
+      avant_buf_ensure(buf, need);
+    }
+    data = avant_buf_bytes(buf);
+    if (!data) {
+      free(made);
+      set_status(2);
+      return 2;
+    }
+    memcpy(data + at, made, orig);
+    free(made);
+    avant_buf_set_size(buf, need);
     return 0;
   }
   /* RC1/RC2: the growth may collect; the text and the Buf are handles,

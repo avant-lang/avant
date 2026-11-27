@@ -14,12 +14,6 @@ fn one(data: Bytes) {
   if t = time.Time.parse_iso(s) {
     kit.check(t.nsec >= 0 && t.nsec <= 999999999, "nanoseconds out of range")
     text = t.iso()
-    // A time before year 0 that parse_iso reads (0000-01-01T00:00:00+01:00)
-    // is written by iso() with a negative year, which parse_iso refuses;
-    // until the two agree on that range, such a time is not compared.
-    if text.starts_with("-") {
-      return
-    }
     back = time.Time.parse_iso(text) ?? time.Time { sec: -1, nsec: -1 }
     if back.nsec < 0 {
       kit.fail("iso() wrote ${text}, which parse_iso refuses")

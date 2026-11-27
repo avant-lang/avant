@@ -3,6 +3,8 @@ import std.fs
 import std.process
 import std.zlib
 
+type ZlibError = zlib.ZlibError
+
 fn test_std_zlib(c: Checks) {
   c.suite("tests/cases/test_std_zlib.av")
   raw = "hello".bytes
@@ -39,6 +41,92 @@ fn test_std_zlib(c: Checks) {
   }
 }
 
+// This process's peak resident memory in kB (VmHWM), 0 when unreadable.
+fn peak_rss_kb: Int {
+  if text = fs.read("/proc/self/status") {
+    for line in text.split("\n") {
+      if line.starts_with("VmHWM:") {
+        digits = Buf.new()
+        for k in 6..line.size {
+          if line[k] >= 48 && line[k] <= 57 {
+            digits.push_byte(line[k])
+          }
+        }
+        return digits.to_s().to_i() ?? 0
+      }
+    }
+  }
+  0
+}
+
+// A stream with its first four bytes (the length it claims) replaced.
+fn with_claim(stream: Bytes, claim: Int): Bytes {
+  b = Buf.new(stream.size)
+  b.push_byte((claim >> 24) & 255)
+  b.push_byte((claim >> 16) & 255)
+  b.push_byte((claim >> 8) & 255)
+  b.push_byte(claim & 255)
+  b.push_bytes(stream.slice(4, stream.size))
+  b.to_bytes()
+}
+
+fn invalid(r: Bytes | ZlibError): Bool {
+  switch r {
+    case e: ZlibError { e == ZlibError.invalid_data }
+    else { false }
+  }
+}
+
+fn invalid_into(r: ZlibError?): Bool {
+  if e = r {
+    return e == ZlibError.invalid_data
+  }
+  false
+}
+
+// The length a stream claims is not allocated before the stream is read:
+// five bytes claiming 2 GiB are invalid data at once (deflate makes at
+// most 1,032 bytes of a byte), a claim far past the stream's size is
+// inflated in steps and gives the bytes when the stream makes them, and
+// a claim the stream does not make exactly is invalid data.
+fn claimed_length_cases(c: Checks) {
+  before = peak_rss_kb()
+  five = with_claim("hello".bytes.compress().slice(0, 5), 2147483647)
+  c.eq_int(five.size, 5, "five bytes")
+  c.expect(invalid(five.uncompress()), "five bytes claiming 2 GiB: invalid data")
+  c.expect(invalid_into(five.uncompress_into(Buf.new())), "five bytes claiming 2 GiB: invalid data (into)")
+  hello = "hello hello hello".bytes
+  c.expect(invalid(hello.uncompress()), "a text read as a claim of 1.7 GB: invalid data")
+  after = peak_rss_kb()
+  c.expect(after - before < 262144, "and no claim was allocated: the peak grew ${after - before} kB")
+  // Four MiB of one byte: about four KiB of stream, a claim past 64 times
+  // the stream and a mebibyte, so it is inflated in steps.
+  big = Buf.new(1 << 22)
+  for i in 0..(1 << 22) {
+    big.push_byte(97 + (i >> 20))
+  }
+  data = big.to_bytes()
+  z = data.compress()
+  c.expect(z.size * 64 + (1 << 20) < data.size, "the stream is small against what it makes (${z.size} bytes)")
+  if back = z.uncompress() {
+    c.expect(back.size == data.size && back == data, "a stream inflated in steps gives its bytes")
+  } else {
+    c.expect(false, "a stream inflated in steps gives its bytes")
+  }
+  into = Buf.new(8)
+  into.push_str("x")
+  if err = z.uncompress_into(into) {
+    c.expect(false, "a stream inflated in steps, into a Buf: ${err}")
+  } else {
+    c.expect(into.size == data.size + 1 && into.to_bytes().slice(1, into.size) == data, "a stream inflated in steps, into a Buf after its bytes")
+  }
+  c.expect(invalid(with_claim(z, data.size + 1).uncompress()), "a claim one byte past what the stream makes: invalid data")
+  c.expect(invalid(with_claim(z, data.size - 1).uncompress()), "a claim one byte short of what the stream makes: invalid data")
+  c.expect(invalid_into(with_claim(z, data.size - 1).uncompress_into(Buf.new())), "a claim one byte short (into): invalid data")
+  c.expect(invalid(z.slice(0, z.size - 9).uncompress()), "a cut stream inflated in steps: invalid data")
+  c.expect(invalid(with_claim(z, (z.size - 4) * 1032 + 1).uncompress()), "a claim past 1,032 times the stream: invalid data")
+}
+
 // Memory running out inside zlib (its compressor's state cannot be
 // allocated) stops the program as any allocation of the runtime does: it
 // is not a failure of the data, so no ZlibError (too_large before) names
@@ -71,6 +159,7 @@ fn main: Int {
   c = Checks.new()
   c.started = now_ms()
   test_std_zlib(c)
+  claimed_length_cases(c)
   out_of_memory_cases(c, avant_test_root())
   c.finish()
 }

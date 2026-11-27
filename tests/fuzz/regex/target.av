@@ -27,23 +27,9 @@ fn one(data: Bytes) {
   }
   n = 0
   last = 0
-  at = 0
-  // count counts twice an empty match it finds ahead of where it looked
-  // (after one match, from the end of the previous: `$` on "ab" counts
-  // 2 against one match); until that is fixed, a text with such a match
-  // has its count not compared.
-  empty_ahead = false
   failed = false
   it = re.try_matches(text)
   while m = it.next() {
-    if m.start == m.end && m.start > at {
-      empty_ahead = true
-    }
-    if m.start == m.end {
-      at = m.end + 1
-    } else {
-      at = m.end
-    }
     kit.check(m.start >= 0 && m.start <= m.end && m.end <= text.size, "a match outside the text")
     kit.check(m.start >= last, "the matches went backwards")
     for g in 0..m.group_count() + 1 {
@@ -60,7 +46,7 @@ fn one(data: Bytes) {
   }
   if !failed {
     switch re.try_count(text) {
-      case c: Int { kit.check(c == n || empty_ahead, "count ${c} is not the ${n} matches") }
+      case c: Int { kit.check(c == n, "count ${c} is not the ${n} matches") }
       case e: regex.RegexError { }
     }
     switch re.try_split(text) {

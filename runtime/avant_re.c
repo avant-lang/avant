@@ -240,6 +240,26 @@ static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int g_re_err;
 static __thread int32_t g_re_off;
 
+/* AVANT_RE_NO_JIT=1 is an internal variable for the suite, not a user
+ * setting: patterns compiled while it is set are not JIT-compiled, so
+ * every match runs on PCRE2's interpreter. The JIT is code made at run
+ * time whose forms depend on the CPU; tests/cases/test_regex_engines.av
+ * runs the same patterns and texts both ways and compares the answers.
+ * Read at each compile (a compile is never a hot path). */
+static int re_no_jit(void) {
+  const char *v = getenv("AVANT_RE_NO_JIT");
+  return v && v[0] == '1' && v[1] == 0;
+}
+
+/* How many patterns this process compiled with the JIT: the suite's view
+ * (tests/cases/test_regex_engines.av reads it to see that
+ * AVANT_RE_NO_JIT reached the compiles), not a library call. */
+static int64_t g_re_jit_compiled;
+
+avant_int avant_regex_jit_compiled(void) {
+  return (avant_int)__atomic_load_n(&g_re_jit_compiled, __ATOMIC_RELAXED);
+}
+
 static pcre2_code *compile_pat(const char *pat, int32_t flags, int32_t *ngroups) {
   int err = 0;
   PCRE2_SIZE erroff = 0;
@@ -256,7 +276,9 @@ static pcre2_code *compile_pat(const char *pat, int32_t flags, int32_t *ngroups)
   }
   if (code) {
     uint32_t caps = 0;
-    (void)pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
+    if (!re_no_jit()) {
+      (void)pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
+    }
     if (pcre2_pattern_info(code, PCRE2_INFO_CAPTURECOUNT, &caps) == 0) {
       *ngroups = (int32_t)caps;
     } else {
@@ -449,6 +471,9 @@ void *avant_regex_compile(const char *pat, avant_int flags,
     size_t jit_size = 0;
     e->jit = pcre2_pattern_info(code, PCRE2_INFO_JITSIZE, &jit_size) == 0 &&
              jit_size > 0;
+    if (e->jit) {
+      __atomic_add_fetch(&g_re_jit_compiled, 1, __ATOMIC_RELAXED);
+    }
   }
   e->refs = 1;
   e->cached = 0;
@@ -616,7 +641,9 @@ int64_t avant_regex_span_pair(avant_int i) {
   }
   lo = spans[2 * i];
   hi = spans[2 * i + 1];
-  return ((int64_t)lo << 32) | (uint32_t)hi;
+  /* Packed as unsigned: lo is -1 for a group that did not take part, and
+   * a negative value shifted left is undefined in C. */
+  return (int64_t)(((uint64_t)(uint32_t)lo << 32) | (uint32_t)hi);
 }
 
 /* Why this thread's last avant_regex_find returned -2, or its last
@@ -805,6 +832,29 @@ int64_t avant_regex_find(void *handle, const char *s, avant_int from) {
  * match traps (Regex.count) when `trap` is set; else the count is -1,
  * its PCRE2 code in g_re_match_err (Regex.try_count). Inlined into both
  * entries, so count's loop keeps its constant. */
+/* AVANT_RE_COUNT_FROM is an internal variable for the suite, not a user
+ * setting: a count starts from that many matches (1 to 2^40), so
+ * tests/cases/test_regex_engines.av can see a count past 2^31 on a short
+ * text, where the real one needs a text of 2^31 bytes and two minutes.
+ * Read once in the process. */
+static avant_int g_re_count_from = -1;
+
+static avant_int re_count_from(void) {
+  avant_int v = __atomic_load_n(&g_re_count_from, __ATOMIC_RELAXED);
+  if (__builtin_expect(v < 0, 0)) {
+    const char *e = getenv("AVANT_RE_COUNT_FROM");
+    v = 0;
+    if (e && e[0] >= '0' && e[0] <= '9') {
+      long long x = strtoll(e, NULL, 10);
+      if (x > 0 && x <= (1LL << 40)) {
+        v = (avant_int)x;
+      }
+    }
+    __atomic_store_n(&g_re_count_from, v, __ATOMIC_RELAXED);
+  }
+  return v;
+}
+
 static inline __attribute__((always_inline)) avant_int re_count(void *handle, const char *s, int trap) {
   ReEntry *e;
   pcre2_match_data *md;
@@ -828,6 +878,7 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
   if (!md) {
     return 0;
   }
+  n = re_count_from();
   /* pcre2_jit_match reaches the JIT code after a lighter entry than
    * pcre2_match. A pattern that was not JIT-compiled runs on the
    * interpreter, on a match data of this call's own (md_own). */
@@ -880,9 +931,15 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
     }
     n = n + 1;
     ov = pcre2_get_ovector_pointer(md);
+    /* The next search starts where this match ended, or one byte past an
+     * empty match, as Regex.matches steps: an empty match found ahead of
+     * `start` (`$` on "ab": at 2 from 0) was found again from its own
+     * position and counted twice. A match starts at or after `start`, so
+     * this one compare also moves past an empty match at `start` (and
+     * past a match that would end before it starts, \K's). */
     next = ov[1];
-    if (next <= start) {
-      next = start + 1;
+    if (next <= ov[0]) {
+      next = ov[0] + 1;
     }
     start = next;
   }

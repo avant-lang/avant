@@ -5,7 +5,10 @@
 // Property: both give the same find, find from a position, every match
 // with its first group, count, replace and split. (Each pattern is
 // written twice, as the literal and as the run-time copy: a literal
-// pattern's scanner is made where the literal is.)
+// pattern's scanner is made where the literal is.) The patterns cover
+// classes, lazy `.*?` ends of one and two bytes, groups under loops,
+// alternations of words and of disjoint branches; a pattern the compiler
+// keeps on PCRE2 (`(ab|a)c?`) compares PCRE2 with itself.
 import kit
 import std.regex
 
@@ -49,29 +52,10 @@ fn answers(r: regex.Regex, s: String, from: Int, groups: Bool): String {
   b.to_s()
 }
 
-fn walked(r: regex.Regex, s: String): Int {
-  n = 0
-  it = r.matches(s)
-  while m = it.next() {
-    n += 1
-  }
-  n
-}
-
-// Two defects of the scanner are known and filed; until they are fixed,
-// the comparison steps around them, each as narrowly as it can:
-// - a group under a star that matched no time is reported as the text
-//   after it (`(a|b)*c` on "c": group 1 is 0..1, where PCRE2 has none):
-//   the two patterns with such a group are compared without their
-//   groups (`groups` false);
-// - a lazy `.*?` followed by more than one byte misses matches
-//   (`a.*?bc` finds nothing in "abbc"): for the three lazy patterns
-//   (`lazy` true) a text where the scanner walks fewer matches than
-//   PCRE2 is not compared.
-fn compare(lit: regex.Regex, dyn: regex.Regex, s: String, from: Int, what: String, groups: Bool, lazy: Bool) {
-  a = answers(lit, s, from, groups)
-  w = answers(dyn, s, from, groups)
-  if a != w && !(lazy && walked(lit, s) < walked(dyn, s)) {
+fn compare(lit: regex.Regex, dyn: regex.Regex, s: String, from: Int, what: String) {
+  a = answers(lit, s, from, true)
+  w = answers(dyn, s, from, true)
+  if a != w {
     kit.fail("${what}: the literal (re2c) says ${a}; the run-time copy (PCRE2) says ${w}")
   }
   lit.close()
@@ -83,7 +67,7 @@ fn one(data: Bytes) {
   if s.size < 2 {
     return
   }
-  pick = s[0] % 32
+  pick = s[0] % 48
   from = s[1] % (s.size - 1)
   text = s[2..]
   if pick == 0 {
@@ -95,7 +79,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [a] does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 1 {
     q = "[a-c]+"
@@ -106,7 +90,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [a-c]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 2 {
     q = "[a-c]+"
@@ -117,7 +101,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of [a-c]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 3 {
     q = "[^a-c]+"
@@ -128,7 +112,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [^a-c]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 4 {
     q = "[^a-c]+"
@@ -139,7 +123,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of [^a-c]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 5 {
     q = "x[yz]"
@@ -150,7 +134,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of x[yz] does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 6 {
     q = "a.*?b"
@@ -161,7 +145,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of a.*?b does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, true)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 7 {
     q = "a.*?bc"
@@ -172,7 +156,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of a.*?bc does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, true)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 8 {
     q = "\\{\\{(.*?)\\}\\}"
@@ -183,7 +167,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of \\{\\{(.*?)\\}\\} does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, true)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 9 {
     q = "ab"
@@ -194,7 +178,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of ab does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 10 {
     q = "ab"
@@ -205,7 +189,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of ab does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 11 {
     q = "[0-9]+"
@@ -216,7 +200,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [0-9]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 12 {
     q = "\\d+\\.\\d*"
@@ -227,7 +211,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of \\d+\\.\\d* does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 13 {
     q = "\\w+"
@@ -238,7 +222,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of \\w+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 14 {
     q = "\\s+"
@@ -249,7 +233,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of \\s+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 15 {
     q = "[A-Za-z_][A-Za-z0-9_]*"
@@ -260,7 +244,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [A-Za-z_][A-Za-z0-9_]* does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 16 {
     q = "(a|b)*c"
@@ -271,7 +255,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of (a|b)*c does not compile")
     }
-    return compare(lit, dyn, text, from, q, false, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 17 {
     q = "a{2,3}"
@@ -282,7 +266,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of a{2,3} does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 18 {
     q = "colou?r"
@@ -293,7 +277,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of colou?r does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 19 {
     q = "[^\\n]+"
@@ -304,7 +288,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [^\\n]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 20 {
     q = "."
@@ -315,7 +299,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of . does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 21 {
     q = "(.)"
@@ -326,7 +310,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of (.) does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 22 {
     q = "[\\t ]+"
@@ -337,7 +321,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [\\t ]+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 23 {
     q = "'([^'\\\\]|\\\\.)*'"
@@ -348,7 +332,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of '([^'\\\\]|\\\\.)*' does not compile")
     }
-    return compare(lit, dyn, text, from, q, false, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 24 {
     q = "<[a-z]+>"
@@ -359,7 +343,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of <[a-z]+> does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 25 {
     q = "(ab|a)c?"
@@ -370,7 +354,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of (ab|a)c? does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 26 {
     q = "x*y+z?"
@@ -381,7 +365,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of x*y+z? does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 27 {
     q = "[^a]"
@@ -392,7 +376,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of [^a] does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 28 {
     q = "([0-9a-f]{2})+"
@@ -403,7 +387,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q, true) else e {
       return kit.fail("the run-time copy of ([0-9a-f]{2})+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 29 {
     q = "\\S+@\\S+"
@@ -414,7 +398,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of \\S+@\\S+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 30 {
     q = "a|b|cd|efg"
@@ -425,7 +409,7 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of a|b|cd|efg does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
   }
   if pick == 31 {
     q = "(é|e)+"
@@ -436,7 +420,183 @@ fn one(data: Bytes) {
     dyn = regex.Regex.compile(q) else e {
       return kit.fail("the run-time copy of (é|e)+ does not compile")
     }
-    return compare(lit, dyn, text, from, q, true, false)
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 32 {
+    q = "a.*?bc"
+    q = q + ""
+    lit = regex.Regex.compile("a.*?bc") else e {
+      return kit.fail("the literal a.*?bc does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of a.*?bc does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 33 {
+    q = "x.*?yy"
+    q = q + ""
+    lit = regex.Regex.compile("x.*?yy") else e {
+      return kit.fail("the literal x.*?yy does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of x.*?yy does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 34 {
+    q = "(.*?)ab"
+    q = q + ""
+    lit = regex.Regex.compile("(.*?)ab") else e {
+      return kit.fail("the literal (.*?)ab does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of (.*?)ab does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 35 {
+    q = "(?:(a)b)*c"
+    q = q + ""
+    lit = regex.Regex.compile("(?:(a)b)*c") else e {
+      return kit.fail("the literal (?:(a)b)*c does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of (?:(a)b)*c does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 36 {
+    q = "(ab)+"
+    q = q + ""
+    lit = regex.Regex.compile("(ab)+") else e {
+      return kit.fail("the literal (ab)+ does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of (ab)+ does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 37 {
+    q = "([a-c])*d"
+    q = q + ""
+    lit = regex.Regex.compile("([a-c])*d") else e {
+      return kit.fail("the literal ([a-c])*d does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of ([a-c])*d does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 38 {
+    q = "x(y|z)*"
+    q = q + ""
+    lit = regex.Regex.compile("x(y|z)*") else e {
+      return kit.fail("the literal x(y|z)* does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of x(y|z)* does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 39 {
+    q = "ab|cd|e"
+    q = q + ""
+    lit = regex.Regex.compile("ab|cd|e") else e {
+      return kit.fail("the literal ab|cd|e does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of ab|cd|e does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 40 {
+    q = "(?:foo|bar)+"
+    q = q + ""
+    lit = regex.Regex.compile("(?:foo|bar)+", true) else e {
+      return kit.fail("the literal (?:foo|bar)+ does not compile")
+    }
+    dyn = regex.Regex.compile(q, true) else e {
+      return kit.fail("the run-time copy of (?:foo|bar)+ does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 41 {
+    q = "\\d+(?:\\.\\d+)?"
+    q = q + ""
+    lit = regex.Regex.compile("\\d+(?:\\.\\d+)?") else e {
+      return kit.fail("the literal \\d+(?:\\.\\d+)? does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of \\d+(?:\\.\\d+)? does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 42 {
+    q = "[a-z]+(?:-[a-z]+)*"
+    q = q + ""
+    lit = regex.Regex.compile("[a-z]+(?:-[a-z]+)*") else e {
+      return kit.fail("the literal [a-z]+(?:-[a-z]+)* does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of [a-z]+(?:-[a-z]+)* does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 43 {
+    q = "crawler|crawl|craw"
+    q = q + ""
+    lit = regex.Regex.compile("crawler|crawl|craw", true) else e {
+      return kit.fail("the literal crawler|crawl|craw does not compile")
+    }
+    dyn = regex.Regex.compile(q, true) else e {
+      return kit.fail("the run-time copy of crawler|crawl|craw does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 44 {
+    q = "get|post|put"
+    q = q + ""
+    lit = regex.Regex.compile("get|post|put") else e {
+      return kit.fail("the literal get|post|put does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of get|post|put does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 45 {
+    q = "x(?:a.*?b|c)"
+    q = q + ""
+    lit = regex.Regex.compile("x(?:a.*?b|c)") else e {
+      return kit.fail("the literal x(?:a.*?b|c) does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of x(?:a.*?b|c) does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 46 {
+    q = "[ab]*ab"
+    q = q + ""
+    lit = regex.Regex.compile("[ab]*ab") else e {
+      return kit.fail("the literal [ab]*ab does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of [ab]*ab does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
+  }
+  if pick == 47 {
+    q = "(a)?b"
+    q = q + ""
+    lit = regex.Regex.compile("(a)?b") else e {
+      return kit.fail("the literal (a)?b does not compile")
+    }
+    dyn = regex.Regex.compile(q) else e {
+      return kit.fail("the run-time copy of (a)?b does not compile")
+    }
+    return compare(lit, dyn, text, from, q)
   }
 }
 
