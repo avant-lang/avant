@@ -121,7 +121,11 @@ static uint64_t hs_stall_reports;
  * around it (or a long loop that has no safepoint, a leaf, rule 5). The
  * chain is read while that thread runs: it is stuck below its innermost
  * frame, and the walk is bounded. Under hs_mu. */
-static void hs_report_stalled(uint64_t waited_ns) {
+/* Not inlined and not instrumented: it reads a running thread's frames on
+ * purpose (above), which ThreadSanitizer reports as races once the
+ * generated code is instrumented; inlined into hs_raise_locked, a
+ * suppression naming it would hide the handshake's real races. */
+__attribute__((noinline, no_sanitize("thread"))) static void hs_report_stalled(uint64_t waited_ns) {
   ThreadReg *t;
   for (t = gc_heap.threads; t; t = t->next) {
     const Frame *gen = NULL;
