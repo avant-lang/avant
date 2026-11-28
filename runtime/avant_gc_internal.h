@@ -2521,6 +2521,13 @@ void gc_sticky_keep_drop(void);
 int gc_keep_young_or_live(Block *b);
 void gc_sticky_push(Block ***v, uint32_t *n, uint32_t *cap, Block *b);
 void gc_evac_map_ensure(void);
+/* AVANT_GC_STRESS_AGE (read only under AVANT_GC_STRESS=1, 3 to 255; 0
+ * when it is unset or the stress mode is off): the young collections a
+ * small object survives before the stress mode promotes it. Each survival
+ * before the last is an aged copy, still young, so the object moves at
+ * every one of them (avant_gc_sticky.c, stress_age_copy). It is not
+ * kept in gc_heap, whose layout the default build's code reads. */
+extern uint8_t gc_stress_age;
 
 /* avant_gc_mark.c */
 void gc_mark_roots(void);
@@ -2705,6 +2712,27 @@ void gc_thread_unregistering(void);
 void gc_thread_exiting(void);
 void gc_lock(pthread_mutex_t *m);
 void gc_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m);
+/* The chaos build (runtime/build.sh's chaos instrumentation, AVANT_CHAOS):
+ * GC_CHAOS(W) calls avant_chaos_point (the task runtime defines it in that
+ * build), which may yield or sleep, at each step of the safepoint
+ * handshake where another thread's timing matters, so the windows
+ * between the steps are widened at random. W names the place, in
+ * avant_gc_safepoint.c: the requester after it raises the flag (16), before
+ * each wait for a thread (17; 30 in the verifier's wait), after the held
+ * handshake raises it (18); the poll's slow path before it parks (19) and
+ * after it wakes (20), as a thread that met another's request in
+ * gc_stop_world (31); native_begin before and after its state store (21,
+ * 22); native_end before and after its store of running (23, 24) and after
+ * it wakes from a collection (25); registration before it takes the lock
+ * (26) and once it is in the list (27); unregistration before the lock
+ * (28) and once it has left the list (29). In every other build it is
+ * nothing. */
+#ifdef AVANT_CHAOS
+void avant_chaos_point(int where);
+#define GC_CHAOS(w) avant_chaos_point(w)
+#else
+#define GC_CHAOS(w) ((void)0)
+#endif
 static inline void gc_safepoint(void) {
   if (__builtin_expect(atomic_load_explicit(&avant_gc_requested, memory_order_acquire) != 0, 0)) {
     gc_safepoint_slow();

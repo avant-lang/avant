@@ -18,6 +18,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Checking the documentation](#checking-the-documentation)
 - [The HTTP parsing on buffers](#the-http-parsing-on-buffers)
 - [The operating-system boundary under faults](#the-operating-system-boundary-under-faults)
+- [The chaos build of the task runtime](#the-chaos-build-of-the-task-runtime)
 
 ## How the compiler works
 
@@ -73,6 +74,7 @@ AVANT_COMPILER=./bin/avant-c-llvm ./bin/avant-c-llvm test
 - For the compiler's suite, `--junit PATH` writes one case per check, with durations; output is printed per file as each finishes, and the summary totals the run.
 - The compiler's own coverage report is an instrumented compiler build's hit file, written once after the processes updating it finish; it is not `avant test --coverage`, which reports the tests.
 - Goldens live in `tests/goldens/`.
+- Under `AVANT_GC_STRESS=1` (a young collection before every allocation) an object is young, and moved, only at its first two collections, so a runtime function that keeps an argument without its handle reads a stale copy only when the argument was made by one of the last two allocations. `AVANT_GC_STRESS_AGE=N` (2 to 255, read only with the stress mode) keeps every object young through its first N collections, each one a move: a run of the suite or of one program under it meets a missing handle for an argument made by any of the last N allocations. `tests/cases/test_gc_checks.av` (`ffi/stress_age.av`) checks that each collection moves the object.
 
 ## Checking a change
 
@@ -209,3 +211,9 @@ llhttp (Node's HTTP/1 parser, sharing no code with picohttpparser) is vendored u
 | `avant test tests/cases/test_os_callbacks.av` | C threads running event loops that call back into Avant between waits in C (`tests/fixtures/os/callback_loop.c`), started before and after collections and exiting during one, under every collector mode in both build modes |
 
 A row is added to the table with the line its run gives, after reading it: a new operation in `fault_ops.av` first runs under every rule of its kind by hand (each rule in its own session, to see processes left), and only rows that end within a few seconds go into the table.
+
+## The chaos build of the task runtime
+
+`sh runtime/build.sh --sanitize=chaos` builds the runtime's copy in `runtime/build/san/chaos/` with the chaos points on (`runtime/avant_chaos.h`): at each lock, atomic, park, wake and native transition of the task runtime (`runtime/avant_task.c`, whose head lists the points' numbers 0 to 15) and of the collector's handshake (16 to 31), the thread may yield the CPU or sleep up to a few hundred microseconds, at random, so the interleavings a quiet machine rarely shows come up in a few hundred runs. `--sanitize=chaos-thread` adds ThreadSanitizer. In every other build a point is no code: the default objects are byte for byte the same. A program links the copy with `AVANT_RUNTIME_SANITIZE=chaos`; its run reads `AVANT_CHAOS_SEED` (else the clock), `AVANT_CHAOS_YIELD` and `AVANT_CHAOS_SLEEP` (one point in N yields, one in N of the others sleeps; defaults 8 and 1024; 0 turns one off), `AVANT_CHAOS_SLEEP_US` (the longest sleep, default 200), `AVANT_CHAOS_POINTS` (a mask of the point numbers kept, to narrow a failure to some kinds) and `AVANT_CHAOS_VERBOSE=1` (the seed and settings once on stderr). A thread's generator is seeded from the seed and the thread's order of arrival, so a seed makes a failure likely to repeat, not certain.
+
+`sh tools/chaos.sh OUT [ROUNDS]` builds the copy, compiles every threads fixture with a run golden (`tests/fixtures/threads/`, `gate_hammer.av` among them) `--debug` and `--release`, runs each ROUNDS times (default 200) under each collector mode (plain, `AVANT_YOUNG_MB=1`, `AVANT_GC_VERIFY=1`, `AVANT_NURSERY=0`, `AVANT_GC_STRESS=1`), compares each run's stdout, stderr and status with its golden, and writes `OUT/summary.txt`: per program, mode and build the runs, failures, hangs (a run past `CHAOS_LIMIT`, default 180 s, 600 s under stress) and the seeds of both. `--step build|compile|run|tests|summary` runs one step, `--modes`, `--builds`, `--programs` and `--first N` (the first round's number, so later steps get other seeds) split a campaign into runs of a few minutes; `--step tests` runs the threads test files under `avant test` against the copy. Each run's seed is in its row of `OUT/runs.tsv`, and a failed run's output is kept in `OUT/fail/`; the tool's header shows how to replay one. Its header also lists the settings (`CHAOS_JOBS`, `CHAOS_RUNTIME=chaos-thread`, ...). A run takes about 0.5 s on average outside the stress mode and about 6 s under it (the 39 fixtures; `gate_hammer.av` about 4 times its time with the points off, 5 to 90 s on a loaded machine), about 2.5 s under `chaos-thread`: one round of every program, mode and build is about 650 run-seconds, a few minutes at 5 runs at once; the threads test files under `--step tests` take about 50 s a round.

@@ -22,9 +22,12 @@
 # runtime/build/san/MODE/, never into runtime/build/, whose objects stay
 # the same bytes. MODE is address (AddressSanitizer with LeakSanitizer),
 # undefined (UndefinedBehaviorSanitizer), thread (ThreadSanitizer),
-# coverage (clang's source coverage) or fuzzer (AddressSanitizer with
+# coverage (clang's source coverage), fuzzer (AddressSanitizer with
 # libFuzzer's edge counters and comparison hooks, the objects a libFuzzer
-# driver reads). A program links that copy when the compiler runs with
+# driver reads), chaos (the task runtime's chaos points, a random yield
+# or sleep at each lock, atomic, park and native transition:
+# runtime/avant_chaos.h, tools/chaos.sh) or chaos-thread (the chaos
+# points under ThreadSanitizer). A program links that copy when the compiler runs with
 # AVANT_RUNTIME_SANITIZE=MODE (compiler/llvm/driver.av, a variable of the
 # suite's tools, not of users): the link then runs the clang named in the
 # copy's link.txt with the flags written there, one a line after it.
@@ -61,6 +64,12 @@ if [ -n "$san" ]; then
     address) san_cflags="-fsanitize=address"; san_link="-fsanitize=address" ;;
     undefined) san_cflags="-fsanitize=undefined"; san_link="-fsanitize=undefined" ;;
     thread) san_cflags="-fsanitize=thread"; san_link="-fsanitize=thread" ;;
+    # The chaos points (runtime/avant_chaos.h): a yield or a short sleep
+    # at random at each lock, atomic, park and native transition of the
+    # task runtime, no instrumentation; chaos-thread adds
+    # ThreadSanitizer, which then sees the interleavings the points make.
+    chaos) san_cflags="-DAVANT_CHAOS" ;;
+    chaos-thread) san_cflags="-DAVANT_CHAOS -fsanitize=thread"; san_link="-fsanitize=thread" ;;
     coverage)
       # The profile runtime named by its archive, not by clang's flag, so
       # any C compiler links it (a test's own CC wrapper around gcc).
@@ -75,7 +84,7 @@ if [ -n "$san" ]; then
       fz=$("$cc" -print-runtime-dir)/libclang_rt.fuzzer_no_main.a
       [ -f "$fz" ] || { echo "runtime/build.sh: --sanitize=fuzzer needs $fz (clang's compiler-rt with libFuzzer)" >&2; exit 1; }
       san_cflags="-fsanitize=address,fuzzer-no-link"; san_link="-fsanitize=address,fuzzer-no-link $fz -lstdc++" ;;
-    *) echo "runtime/build.sh: --sanitize=$san: the modes are address, undefined, thread, coverage and fuzzer" >&2; exit 1 ;;
+    *) echo "runtime/build.sh: --sanitize=$san: the modes are address, undefined, thread, coverage, fuzzer, chaos and chaos-thread" >&2; exit 1 ;;
   esac
   out="$root/build/san/$san"
 fi

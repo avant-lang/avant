@@ -436,8 +436,10 @@ fn test_rem_invariant(c: Checks, compiler: String, root: String, dir: String) {
     runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.g${e}", envs[e]))
   }
   for e in 0..brks.size {
-    // An outer AVANT_NURSERY=0 pass would leave nothing young to report.
-    runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.b${e}", "-u AVANT_NURSERY REM_INVARIANT_BREAK=1 ${brks[e]}"))
+    // An outer AVANT_NURSERY=0 pass would leave nothing young to report,
+    // and an outer AVANT_GC_STRESS_AGE would keep the Cell young past its
+    // second collection, so the store would not be an old holder's.
+    runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.b${e}", "-u AVANT_NURSERY -u AVANT_GC_STRESS_AGE REM_INVARIANT_BREAK=1 ${brks[e]}"))
   }
   runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.n0", "REM_INVARIANT_BREAK=1 AVANT_GC_VERIFY=1 AVANT_NURSERY=0"))
   // The store after the verifier's
@@ -719,6 +721,47 @@ fn test_poison_held(c: Checks, compiler: String, root: String, dir: String) {
   c.eq_int(runs[4].code, 0, "poison_held.av held under AVANT_GC_STRESS=1: exit 0 (the inline path is never open)")
 }
 
+// ffi/stress_age.av (its C half ffi/stress_age.c): the stress mode's
+// young-keeping variant. Under AVANT_GC_STRESS=1 an object moves at the
+// collection after its birth and the next (an aged copy, then the copy that
+// promotes it), then stays put: a runtime call that keeps an argument in C
+// without its handle reads a stale copy only when the argument was made by
+// one of the last two allocations. AVANT_GC_STRESS_AGE=N keeps it young
+// through its first N - 1 survivals, so it moves at its first N
+// collections. The fixture reads a fresh String's address at each of 300
+// allocations after its first collection and prints how many found it
+// moved (N - 1) and at which one it was old; then it runs a join, a
+// concatenation, hash keys and a Buf with arguments made a few allocations
+// earlier, every value checked. Outside the stress mode the variable has no
+// effect, and a value out of its range is reported and the default applies.
+// The variant's proof on a planted defect (the separator's handle of
+// avant_str_join removed: caught by the variant at N of 12 and more, missed
+// by the stress mode alone) is the change's record; a plant cannot be
+// part of the suite.
+fn test_stress_age(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/stress_age.av", "${dir}/stress_age", "${dir}/stress_age.log", ["--cc", "${root}/tests/fixtures/ffi/stress_age.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "stress_age.av: compiles")
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_HEAP_MAX_MB -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE"
+  envs = ["AVANT_GC_STRESS=1", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=2", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=3", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=8", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=255", "AVANT_GC_STRESS=1 AVANT_GC_VERIFY=1 AVANT_GC_STRESS_AGE=16", "AVANT_GC_STRESS_AGE=8", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=1"]
+  wants = ["moved 1 old at 1", "moved 1 old at 1", "moved 2 old at 2", "moved 7 old at 7", "moved 254 old at 254", "moved 15 old at 15", "moved 0 old at -1", "moved 1 old at 1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "stress_age", "stress_age.e${e}", "${clean} ${envs[e]}"))
+  }
+  run_waves(runs)
+  for e in 0..envs.size {
+    what = "stress_age.av under ${envs[e]}"
+    c.eq_int(runs[e].code, 0, "${what}: exit 0")
+    c.eq_str(log_text("${dir}/stress_age.e${e}.out"), "stress_age: ${wants[e]}\nstress_age: 0 bad\n", "${what}: the known stdout")
+  }
+  for e in 0..envs.size - 1 {
+    c.eq_str(log_text("${dir}/stress_age.e${e}.err"), "", "stress_age.av under ${envs[e]}: no stderr")
+  }
+  c.eq_str(log_text("${dir}/stress_age.e${envs.size - 1}.err"), "avant runtime: warning: AVANT_GC_STRESS_AGE=1 is not a number from 2 to 255; the default applies\n", "stress_age.av under AVANT_GC_STRESS_AGE=1: the value is reported once")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_gc_checks.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -737,6 +780,7 @@ fn test_main(c: Checks) {
     test_stress_held(c, compiler, avant_test_root(), scratch_dir())
     test_poison_data(c, compiler, avant_test_root(), scratch_dir())
     test_poison_held(c, compiler, avant_test_root(), scratch_dir())
+    test_stress_age(c, compiler, avant_test_root(), scratch_dir())
   } else {
     c.expect(false, "AVANT_COMPILER")
   }
