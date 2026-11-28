@@ -15,9 +15,13 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <sys/random.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -694,6 +698,12 @@ typedef struct Conn {
    * wait in the buffer, answers stay in order) and its idle timeout is
    * off; the answer comes from a task through reply_deliver. */
   struct HttpReply *reply;
+  /* The idle timeout's reading of the kernel's count of the answer's
+   * bytes the client has acknowledged, and when (http_now_ms; 0: none
+   * yet), for a connection whose answer has all left the server but not
+   * the kernel (conn_kernel_draining). Touched by the idle timeout only. */
+  uint64_t acked_last;
+  int64_t acked_at;
 } Conn;
 
 /* One event loop per loop thread, all binding the same port through
@@ -4313,7 +4323,59 @@ static struct us_socket_t *srv_on_end(struct us_socket_t *s) {
   return us_socket_close(0, s, 0, NULL);
 }
 
-/* An HTTP connection's idle timeout closes it. A WebSocket connection
+/* Whether an HTTP connection whose idle timeout passed is still taking
+ * its answer from the kernel: the server holds nothing for it (no request
+ * begun, no answer queued, none to come), but the kernel still holds
+ * bytes of an answer the server handed over whole (SIOCOUTQ: up to the
+ * send buffer, 8 MiB here), which a slow client drains for longer than
+ * the idle timeout; the clock was last started when the server's queue
+ * emptied, so the client was closed mid-answer. The kernel's count of
+ * the bytes the client acknowledged (TCP_INFO's bytes_acked, which only
+ * grows) is read at the timeout: the first time, the connection is kept
+ * one tick more to measure; then it is kept while the bytes acknowledged
+ * since the last reading are at least the minimum rate's over the time
+ * between, and closed when they are not (a client that stopped reading).
+ * Nothing is read or stored on the request path. */
+static __attribute__((noinline, cold)) int
+conn_kernel_draining(Conn *conn, struct us_socket_t *s) {
+  int fd;
+  int queued = 0;
+  struct tcp_info ti;
+  socklen_t len = (socklen_t)sizeof(ti);
+  int64_t now;
+  uint64_t acked;
+  if (conn->ws || conn->reply || conn->len != 0 || conn_out_pending(conn)) {
+    return 0;
+  }
+  fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  if (ioctl(fd, SIOCOUTQ, &queued) != 0 || queued <= 0) {
+    return 0;
+  }
+  memset(&ti, 0, sizeof(ti));
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0 ||
+      (size_t)len < offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
+    return 0;
+  }
+  now = http_now_ms();
+  acked = ti.tcpi_bytes_acked;
+  if (conn->acked_at == 0 || acked < conn->acked_last) {
+    conn->acked_last = acked;
+    conn->acked_at = now;
+    us_socket_timeout(0, s, 1);
+    return 1;
+  }
+  if (acked == conn->acked_last ||
+      http_too_slow((size_t)(acked - conn->acked_last), now - conn->acked_at, conn->srv->rate)) {
+    return 0;
+  }
+  conn->acked_last = acked;
+  conn->acked_at = now;
+  idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+  return 1;
+}
+
+/* An HTTP connection's idle timeout closes it, unless its answer is
+ * still leaving the kernel at the minimum rate (conn_kernel_draining). A WebSocket connection
  * that has received nothing for its idle timeout is pinged first (a
  * pong, or anything else that arrives, starts the timeout again); when
  * it passes again with nothing received, or the connection is closing,
@@ -4327,6 +4389,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && conn_kernel_draining(&node->conn, s)) {
     return s;
   }
   return us_socket_close(0, s, 0, NULL);
