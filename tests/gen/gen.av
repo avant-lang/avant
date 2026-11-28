@@ -739,6 +739,11 @@ class Gen {
     }
     if r == 10 {
       feat("array-join")
+      if rng.chance(50) {
+        // A separator made at run time, a heap string the join must hold.
+        feat("array-join-made")
+        return "${e_as(d - 1)}.join(\"<\${${e_int(0)}}>\")"
+      }
       return "${e_as(d - 1)}.join(\"-\")"
     }
     if r == 11 {
@@ -1599,9 +1604,26 @@ class Gen {
       decl(t_hsi)
       return
     }
-    r = rng.below(4)
+    r = rng.below(5)
     // Keys are capped as every stored string is: a key made from the
     // hash itself (show_hash) would double at each step of a loop.
+    if r == 4 {
+      // An Int-keyed hash of objects, stored and read back.
+      feat("hash-int-objects")
+      hb = fresh("v")
+      i = fresh("i")
+      m = rng.range(3, 40)
+      line("${hb} = Hash(Int, Bag).new()")
+      line("for ${i} in 0..${rng.range(5, 120)} {")
+      line("  ${hb}[(${i} &* ${rng.range(1, 99)}) % ${m}] = Bag.new(\"h\${${i}}\")")
+      x = fresh("x")
+      line("  if ${x} = ${hb}[${i} % ${m}] {")
+      line("    ${x}.add(${i})")
+      line("  }")
+      line("}")
+      line("puts(\"hb \${${hb}.size} \${(${hb}[0] ?? Bag.new(\"z\")).total()}\")")
+      return
+    }
     if r < 2 {
       line("${v}[cap_s(${e_str(2)})] = ${e_int(2)}")
     } else if r == 2 {
