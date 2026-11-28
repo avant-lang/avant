@@ -1166,7 +1166,7 @@ def det_env(root, compiler, tmp):
 
 # Units no matrix program reaches: a plant there skips the quick matrix.
 MATRIX_SKIP = {"avant_http.c", "avant_json.c", "avant_os.c"}
-QUICK_ONLY = ["*__old__young", "*__large__young", "*__pinned__young", "*__tenured__young", "*__survivor__old", "*__mature*", "calls_*", "xcalls_*", "handles_*", "tasks_*", "views_*", "*method*"]
+QUICK_ONLY = ["*__old__young", "*__large__young", "*__pinned__young", "*__tenured__young", "*__survivor__old", "*__mature*", "calls_*", "xcalls_*", "handles_*", "tasks_*", "bufx_*", "big_*", "huge_*", "views_*", "*method*"]
 
 
 def matrix_run(root, compiler, out, tag, modes, only):

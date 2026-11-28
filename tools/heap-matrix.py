@@ -1280,6 +1280,197 @@ fn watch(fin: sync.Mutex(Array(Int))): JoinHandle(Int) {
 
 FILL_CK = "  for i in 0..4 {\n    h[CKey { s: \"k${c + i}\", i: c + i, hot: false }] = lv(c + i)\n  }\n"
 
+# Long young Strings (large objects of their own, past the size from
+# which a buffer of scalars is one): the model's -(K + 1) stands for
+# big(K); the container's other elements are v(K).
+BIG_MAKE = """fn pad(n: Int): String {
+  "x".repeat(n)
+}
+
+fn big(k: Int): String {
+  "${v(k)}-${pad(7000)}"
+}
+
+// The young big element joins the container by a concat of a fresh
+// array, in a function of its own, so that no slot of the caller names
+// it or the array afterwards: only the container's buffer does.
+fn add_big(xs: Array(String), k: Int) {
+  zs: Array(String) = [big(k)]
+  xs.concat(zs)
+}
+
+fn make(n: Int): Box {
+  xs: Array(String) = []
+  for i in 0..n {
+    xs.push(v(i))
+  }
+  Box.new(xs)
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(i)
+  }
+  m
+}
+
+fn want(k: Int): String {
+  if k < 0 {
+    return big(-k - 1)
+  }
+  v(k)
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size && xs[i] != want(m[i]) {
+      bad += 1
+    }
+  }
+  bad
+}
+"""
+
+# A young String of 1 MiB and more (a buffer a full collection the
+# growth trigger runs leaves young, remembering its holders): the
+# model's -(K + 1) stands for huge(K). mx_fulls (matrix.c) counts the
+# complete collections.
+HUGE_MAKE = """lib mxk {
+  fun mx_fulls: Int
+}
+
+fn hpad: String {
+  "h".repeat(1100000)
+}
+
+fn huge(k: Int): String {
+  "${v(k)}-${hpad()}"
+}
+
+// The huge element stored into element J in a function of its own, so
+// that no slot of the caller names it afterwards: only the container's
+// buffer does.
+fn put_huge(b: Box, j: Int, k: Int) {
+  b.c[j] = huge(k)
+}
+
+// Allocation in the mature space until a complete collection runs: the
+// collection the growth trigger asks for (no explicit one), which
+// leaves a young buffer of 1 MiB or more young.
+fn full_by_growth {
+  f = mxk.mx_fulls()
+  mx.avant_alloc_in_mature(1)
+  i = 0
+  while i < 64 && mxk.mx_fulls() == f {
+    _ = junk(20000)
+    i += 1
+  }
+  mx.avant_alloc_in_mature(0)
+}
+
+fn mature_run: Bool {
+  args = process.args()
+  args.size > 1 && (args[1] == "mature" || args[1] == "mature_large")
+}
+
+fn make(n: Int): Box {
+  xs: Array(String) = []
+  for i in 0..n {
+    xs.push(v(i))
+  }
+  Box.new(xs)
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(i)
+  }
+  m
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size {
+      if m[i] >= 0 && xs[i] != v(m[i]) {
+        bad += 1
+      }
+      if m[i] < 0 && (xs[i].size != 1100000 + v(-m[i] - 1).size + 1 || !xs[i].starts_with("${v(-m[i] - 1)}-hh")) {
+        bad += 1
+      }
+    }
+  }
+  bad
+}
+"""
+
+# A directory listing (the runtime fills a fresh array: its buffer, then
+# each name) of a directory whose names do not change while the program
+# runs; the check compares the container with a new listing. mx_young_gap
+# (matrix.c) leaves the young budget G bytes short of full, so that the
+# listing's own allocations meet the young collection where the cell
+# wants it: G of 32 or less, at the buffer's allocation (the array object
+# made just before it is promoted, then names the young buffer); G a
+# little more than the array object and its buffer, at the first name's.
+DIRS_MAKE = """lib mxd {
+  fun mx_young_gap(g: Int)
+}
+
+fn dir: String {
+  "/proc/self"
+}
+
+fn listing: Array(String) {
+  fs.list(dir()) ?? ["none"]
+}
+
+fn make(n: Int): Box {
+  Box.new(listing())
+}
+
+fn model0(n: Int): Array(Int) {
+  [0]
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  ys = listing()
+  bad = 0
+  if xs.size != ys.size || xs.size < 2 {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < ys.size && xs[i] != ys[i] {
+      bad += 1
+    }
+  }
+  bad
+}
+
+// The budget's edge where the mode has one (not under the stress mode,
+// whose every allocation collects, nor with the nursery off).
+fn edge_mode: Bool {
+  if stressed() {
+    return false
+  }
+  if n = process.env("AVANT_NURSERY") {
+    return n != "0"
+  }
+  true
+}
+"""
+
 J = "  j = (r * 5 + 1) % b.c.size\n"
 
 KINDS = {
@@ -1343,6 +1534,8 @@ KINDS = {
                         J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  b.c.reserve(b.c.size * 2 + 8)\n", {}),
             "delete_if": ("an element store, then delete_if of another element (the rest move down)",
                           J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  d = m[(j + 1) % m.size]\n  ds = v(d)\n  b.c.delete_if((s) { s == ds })\n  m.delete_if((p) { p == d })\n", {}),
+            "build_return": ("an element store, then the container replaced by an Array(String).new(n, block) whose block gives each element by a return (under mature allocation the new buffer is born old, and its stores' barrier alone remembers it)",
+                             J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  xs = b.c\n  b.c = Array(String).new(xs.size, (i) {\n    if i < 0 {\n      return \"\"\n    }\n    return xs[i]\n  })\n", {}),
         },
     },
     "ent": {
@@ -1385,6 +1578,8 @@ KINDS = {
                        "  ys: Array(Entry) = []\n  ys.push(Entry { name: elem(c, olds), n: c })\n  b.c.concat(ys)\n  m.push(c)\n", {}),
             "dup": ("an element store, then the container replaced by its dup",
                     J + "  b.c[j] = Entry { name: elem(c, olds), n: c }\n  m[j] = c\n  b.c = b.c.dup()\n", {}),
+            "push_fresh": ("the container replaced by a fresh array that one push fills with its first element (the push grows the empty array: under mature allocation the new buffer is born old, and the push's own barrier alone remembers it)",
+                           "  ys: Array(Entry) = []\n  ys.push(b.c[0])\n  b.c = ys\n  k = m[0]\n  m.clear()\n  m.push(k)\n", {}),
         },
     },
     "uni": {
@@ -1475,6 +1670,8 @@ KINDS = {
                      "  for i in 0..40 {\n    k = 700000 + r * 100 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
             "compact": ("deletes, then stores under new struct keys",
                         "  for i in 0..m.size / 2 {\n    k = (r * 7 + i * 3) % 700000\n    _ = b.c.delete(key(k))\n    _ = m.delete(k)\n  }\n  for i in 0..12 {\n    k = 700000 + r * 100 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
+            "grow_until": ("stores under new struct keys until the table grows into new buffers (in the first two rounds; under mature allocation a large container's new key buffer is born old, and the moved entries' own barriers alone mark its cards)",
+                           "  a = mx.mx_addr(b, target())\n  i = 0\n  lim = 1\n  if r < 2 {\n    lim = 5000\n  }\n  while i < lim && (i == 0 || mx.mx_addr(b, target()) == a) {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n    i += 1\n  }\n", {}),
         },
     },
     "hse": {
@@ -1489,6 +1686,8 @@ KINDS = {
                         "  k = (r * 5 + 1) % m.size\n  b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n  m[k] = c\n", {}),
             "grow": ("stores of struct values under many new keys (the table grows)",
                      "  for i in 0..40 {\n    k = 700000 + r * 100 + i\n    b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n    m[k] = c\n  }\n", {}),
+            "grow_until": ("stores of struct values under new keys until the table grows into new buffers (in the first two rounds; under mature allocation a large container's new value buffer is born old, and the growth's one barrier of the whole buffer alone counts its cards)",
+                           "  a = mx.mx_addr(b, target())\n  i = 0\n  lim = 1\n  if r < 2 {\n    lim = 5000\n  }\n  while i < lim && (i == 0 || mx.mx_addr(b, target()) == a) {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n    m[k] = c\n    i += 1\n  }\n", {}),
         },
     },
     "huk": {
@@ -1644,6 +1843,22 @@ KINDS = {
                           {"stderr_ok": "avant runtime: index "}),
         },
     },
+    "big": {
+        "desc": "an Array(String) into which young Strings that are large objects of their own are concatenated",
+        "ct": "Array(String)", "model": "Array(Int)", "make": BIG_MAKE, "target": 1,
+        "prims": {
+            "concat_collect": ("a young large String concatenated (the buffer's every card counts: a barrier without a slot), then two young collections while a slot of the caller names the container (the trace reaches the remembered buffer through it, and the large String stays young at its first)",
+                               "  xs = b.c\n  if y {\n    add_big(xs, c)\n    m.push(-(c + 1))\n  } else {\n    zs: Array(String) = [elem(c, olds)]\n    xs.concat(zs)\n    m.push(c)\n  }\n  mx.avant_gc_collect_young()\n  mx.avant_gc_collect_young()\n  if xs.size == 0 {\n    puts(\"never\")\n  }\n", {}),
+        },
+    },
+    "huge": {
+        "desc": "an Array(String) holding a young String of 1 MiB and more across a complete collection the growth trigger runs",
+        "ct": "Array(String)", "model": "Array(Int)", "make": HUGE_MAKE, "target": 1,
+        "prims": {
+            "keep_full": ("in the first round, a young String of 1 MiB and more stored into an element (outside mature allocation), then mature allocation until the growth trigger runs a complete collection, which leaves that String young and must keep the element's buffer remembered (an old element of the old pool, which no round reads, is overwritten first: the old heap lost a reference, so that collection is a complete trace, not the one a held proof runs; two young collections, each after some garbage, follow before any other store into the buffer)",
+                          "  if r == 0 && y {\n    olds[63] = v(c)\n    on = mature_run()\n    mx.avant_alloc_in_mature(0)\n    j = 1 % b.c.size\n    put_huge(b, j, c)\n    m[j] = -(c + 1)\n    full_by_growth()\n    for k in 0..2 {\n      if junk(2000) > 0 {\n        mx.avant_gc_collect_young()\n      }\n    }\n    if on {\n      mx.avant_alloc_in_mature(1)\n    }\n  } else {\n    j = (r * 5 + 2) % b.c.size\n    b.c[j] = elem(c, olds)\n    m[j] = c\n  }\n", {}),
+        },
+    },
     "set": {
         "desc": "a Set(String)",
         "ct": "Set(String)", "model": "Hash(Int, Int)", "make": SET_MAKE, "target": 1,
@@ -1701,6 +1916,22 @@ KINDS = {
                      "  b.c.push_str(elem(c, olds))\n  b.c.push_byte(44)\n  m.push(c)\n", {}),
             "grow": ("many push_str (the storage grows)",
                      "  for k in 0..200 {\n    b.c.push_str(elem(c, olds))\n    b.c.push_byte(44)\n    m.push(c)\n  }\n", {}),
+        },
+    },
+    "bufx": {
+        "desc": "a Buf (its storage) that a runtime C call writes",
+        "import": "import std.base64", "ct": "Buf", "model": "Array(Int)", "make": BUF_MAKE, "target": 0, "no_large": True,
+        "prims": {
+            "b64_into": ("from_base64_into the Buf of the element's text and a comma (C writes the storage: under the verifier a storage in a block first moves to its own pages, which the Buf must then remember)",
+                         "  t = \"${elem(c, olds)},\".bytes.to_base64()\n  if _ = t.bytes.from_base64_into(b.c) {\n    puts(\"never\")\n  }\n  m.push(c)\n", {}),
+        },
+    },
+    "dirs": {
+        "desc": "the Array(String) of a directory's names (a fresh array the runtime fills: its buffer, then each name), stored in place of the container",
+        "import": "import std.fs", "ct": "Array(String)", "model": "Array(Int)", "make": DIRS_MAKE, "target": 1, "no_large": True,
+        "prims": {
+            "list_at_name": ("the container replaced by a new listing whose first name's allocation is the one that meets a young collection (the buffer is promoted by it and then has the other names stored into it)",
+                             "  n = b.c.size\n  if edge_mode() {\n    mxd.mx_young_gap(40 + 4 * n)\n  }\n  b.c = listing()\n", {}),
         },
     },
     "mutex": {
