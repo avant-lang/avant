@@ -110,7 +110,7 @@ san_env() {
     undefined)
       echo "UBSAN_OPTIONS=log_path=$rep/ubsan:$sig:print_stacktrace=1:halt_on_error=0:suppressions=$supp/ubsan.supp" ;;
     thread)
-      echo "TSAN_OPTIONS=log_path=$rep/tsan:$sig:exitcode=0:second_deadlock_stack=1:suppressions=$supp/tsan.supp:print_suppressions=1" ;;
+      echo "TSAN_OPTIONS=log_path=$rep/tsan:$sig:allocator_may_return_null=1:exitcode=0:second_deadlock_stack=1:suppressions=$supp/tsan.supp:print_suppressions=1" ;;
   esac
 }
 
