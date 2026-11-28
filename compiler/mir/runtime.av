@@ -574,6 +574,23 @@ fn mir_rt_fill(t: MRtTable) {
   t.row("avant_task_cb_enter", "", "void", n, "")
   t.row("avant_stack_ensure", "", "void", n, "")
   t.row("avant_task_cb_leave", "", "void", n, "")
+  // A call of a `fun blocking` (lower_ffi.av): its heap arguments
+  // pinned (no collection: the collector's pins), the thread native from
+  // begin to end. Begin collects (other threads collect from then on).
+  // End waits while a collection runs, yet is never: what is live across
+  // it was live across the C call before it, a collecting call, and so
+  // is in a root slot, except the C call's result, which is C's memory
+  // or a pinned argument (C holds no other heap address while native);
+  // so the result's local is no slot and nothing writes the frame record
+  // while the thread is native. A C callback's rejoin inside such a call
+  // (before the thunk's frame: its arguments come from C) and its return
+  // to native after it.
+  t.row("avant_blocking_pin", "ref, i32", "void", n, "")
+  t.row("avant_blocking_unpin", "ref, i32", "void", n, "")
+  t.row("avant_blocking_begin", "", "void", c, "")
+  t.row("avant_blocking_end", "", "void", n, "")
+  t.row("avant_blocking_cb_enter", "", "i32", n, "")
+  t.row("avant_blocking_cb_leave", "i32", "void", n, "")
   t.row("avant_gate_lock_with", "ref, u64", "i32", c, "")
   t.row("avant_gate_poisoned", "ref, u64", "i32", n, "")
   // The gate functions take the object that holds the gate word and the

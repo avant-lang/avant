@@ -774,6 +774,16 @@ __attribute__((visibility("hidden"), noreturn)) void avant_trap_text(const char 
  * it stops counting as running in the pool meanwhile (avant_task.c). */
 __attribute__((visibility("hidden"))) void avant_task_wait_begin(void);
 __attribute__((visibility("hidden"))) void avant_task_wait_end(void);
+/* A call of a `fun blocking` (avant_task.c): native between begin and
+ * end, its heap arguments pinned for the call (with_buf: an Array's or a
+ * Buf's elements too); a C callback inside it rejoins the collector
+ * (cb_enter returns what cb_leave takes). */
+void avant_blocking_begin(void);
+void avant_blocking_end(void);
+void avant_blocking_pin(void *obj, int32_t with_buf);
+void avant_blocking_unpin(void *obj, int32_t with_buf);
+int32_t avant_blocking_cb_enter(void);
+void avant_blocking_cb_leave(int32_t was);
 /* A recovery point around one call of an Avant function from C
  * (std.http's handlers): 0 when fn returned, 1 when it trapped. */
 int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b);

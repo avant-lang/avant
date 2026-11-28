@@ -637,6 +637,90 @@ void avant_task_wait_end(void) {
   pool_resume();
 }
 
+/* A call of a `fun blocking` (compiler/mir/lower_ffi.av): the generated
+ * code pins the call's heap arguments, then calls avant_blocking_begin,
+ * the C function, avant_blocking_end, and unpins. Between begin and end
+ * the thread is native: other threads' collections go on without it
+ * (they find it native and never wait for it), so the C function may
+ * block for as long as it likes, or wait for another thread that needs a
+ * collection (a C library's own thread calling back into Avant). In a
+ * task it also stops counting as running in the pool, as a gate's wait
+ * does, so a queued task starts at once; the end waits for a run before
+ * the task goes on. What C reads of the heap meanwhile is only what the
+ * pins keep in place: the arguments and an array's or a Buf's elements.
+ * g_blocking is 1 while the thread is native inside such a call, so that
+ * a C callback running on this thread inside it (C calling back before
+ * it returns) rejoins the collector first (avant_blocking_cb_enter). No
+ * lock may be held across the pair. */
+static __thread int g_blocking;
+
+void avant_blocking_begin(void) {
+  pool_block();
+  AVANT_CHAOS_POINT(12);
+  g_blocking = 1;
+  avant_gc_native_begin();
+}
+
+void avant_blocking_end(void) {
+  avant_gc_native_end();
+  g_blocking = 0;
+  AVANT_CHAOS_POINT(13);
+  pool_resume();
+}
+
+/* A blocking call's heap argument, pinned for the call; with_buf: an
+ * Array's or a Buf's element buffer too (its first word), which C reads
+ * in place. A value that is not a heap object (a literal string, NULL)
+ * takes no pin. */
+/* gc-lint: holds nothing (the pins are the collector's; nothing is read after them). */
+void avant_blocking_pin(void *obj, int32_t with_buf) {
+  if (!obj) {
+    return;
+  }
+  avant_pin(obj);
+  if (with_buf) {
+    avant_pin(*(void **)obj);
+  }
+}
+
+/* gc-lint: holds nothing (the pins given back are the collector's). */
+void avant_blocking_unpin(void *obj, int32_t with_buf) {
+  if (!obj) {
+    return;
+  }
+  if (with_buf) {
+    avant_unpin(*(void **)obj);
+  }
+  avant_unpin(obj);
+}
+
+/* A C callback's first act in a program that declares a blocking `fun`,
+ * before the thunk opens its frame: when C calls back on a thread that is
+ * native inside a blocking call, the thread rejoins the collector (it
+ * waits while a collection runs) and 1 is returned, so that
+ * avant_blocking_cb_leave makes it native again when the callback
+ * returns to C; otherwise nothing changes and 0 is returned (a thread C
+ * started is returned to running by the callback's frame, as before).
+ * The callback's arguments come from C, which holds no heap address the
+ * pins do not keep in place, so nothing the thunk holds moves while it
+ * waits here. */
+int32_t avant_blocking_cb_enter(void) {
+  if (!g_blocking) {
+    return 0;
+  }
+  g_blocking = 0;
+  avant_gc_native_end();
+  return 1;
+}
+
+void avant_blocking_cb_leave(int32_t was) {
+  if (!was) {
+    return;
+  }
+  g_blocking = 1;
+  avant_gc_native_begin();
+}
+
 /* The program's one chosen thread count: --avant-threads=N, which the
  * generated startup records, or std.sync's set_pool_size, else the CPUs
  * the process may use. The pool and the HTTP server's loop count both

@@ -1,0 +1,103 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// C functions marked `fun blocking` (tests/fixtures/blocking/blocking.av
+// and .c): a task waiting in C while main collects, two tasks waiting in
+// C with a pool of 2 while a third starts, a C thread calling back while
+// its caller waits in C, a callback on the caller's own thread inside a
+// blocking call while a task collects, heap arguments read by C after
+// another thread's collections, and a result and an `&p` answer read
+// back after the call. Each wait in C is bounded, so a call that held the
+// collection or the pool prints -1 rather than hanging. Compiled --debug
+// and --release; each binary runs plain and under every collector mode
+// (the stress modes included) with the same output and nothing on
+// stderr. Then the mark's parse: `blocking { }` groups and a C function
+// named `blocking`.
+
+fn bk_envs: Array(String) {
+  ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16"]
+}
+
+fn bk_want: String {
+  "collect: 1 true\npool: 1 1 7\nthread: true\nhere: true\npinned: true true true\nanswer: from C 6\n"
+}
+
+fn compile_mode(compiler: String, root: String, out: String, log: String, mode: String): HJob {
+  a: Array(String) = []
+  a.push("compile")
+  a.push("${root}/tests/fixtures/blocking/blocking.av")
+  a.push(out)
+  a.push(mode)
+  a.push("--cc")
+  a.push("${root}/tests/fixtures/blocking/blocking.c")
+  env_job("", compiler, a, log)
+}
+
+fn test_blocking_runs(c: Checks, compiler: String, root: String, dir: String) {
+  modes = ["--debug", "--release"]
+  names = ["bk_debug", "bk_release"]
+  bj: Array(HJob) = []
+  for m in 0..modes.size {
+    bj.push(compile_mode(compiler, root, "${dir}/${names[m]}", "${dir}/${names[m]}.log", modes[m]))
+  }
+  run_waves(bj)
+  for m in 0..modes.size {
+    c.eq_int(bj[m].code, 0, "blocking.av ${modes[m]}: compiles")
+  }
+  envs = bk_envs()
+  runs: Array(HJob) = []
+  for m in 0..modes.size {
+    for e in 0..envs.size {
+      runs.push(run_job_env_stress(dir, names[m], "${names[m]}.r${e}", envs[e]))
+    }
+  }
+  run_waves(runs)
+  want = bk_want()
+  for m in 0..modes.size {
+    for e in 0..envs.size {
+      at = m * envs.size + e
+      k = "${names[m]}.r${e}"
+      c.eq_int(runs[at].code, 0, "blocking.av ${modes[m]} under '${envs[e]}': exit 0")
+      c.eq_str(log_text("${dir}/${k}.out"), want, "blocking.av ${modes[m]} under '${envs[e]}': the known stdout")
+      c.eq_str(log_text("${dir}/${k}.err"), "", "blocking.av ${modes[m]} under '${envs[e]}': no stderr (no verifier report)")
+    }
+  }
+}
+
+// The parse: a group and the word's two readings; a group holds only
+// `fun` declarations.
+fn test_blocking_parse(c: Checks, compiler: String, dir: String) {
+  ok_src = "lib c {\n  blocking {\n    fun usleep(us: UInt32): Int32\n\n    fun blocking strlen(s: String): Int\n  }\n  fun blocking(x: Int32): Int32\n  fun blocking abs(n: Int32): Int32\n}\n\nfn main {\n  puts(c.abs(-4))\n  puts(c.usleep(1))\n  puts(c.strlen(\"abc\"))\n}\n"
+  _ = fs.write("${dir}/bk_parse.av", ok_src)
+  code = run_out(compiler, ["run", "${dir}/bk_parse.av"], "${dir}/bk_parse.out") ?? -1
+  c.eq_int(code, 0, "a blocking group, fun blocking NAME and a C function named blocking: compile and run")
+  c.eq_str(log_text("${dir}/bk_parse.out"), "4\n0\n3\n", "a blocking group, fun blocking NAME and a C function named blocking: their output")
+  bad_src = "lib c {\n  blocking {\n    struct S {\n      a: Int32\n    }\n  }\n}\n\nfn main {\n  puts(1)\n}\n"
+  _ = fs.write("${dir}/bk_bad.av", bad_src)
+  code2 = run_out(compiler, ["compile", "${dir}/bk_bad.av", "${dir}/bk_bad"], "${dir}/bk_bad.out") ?? -1
+  c.expect(code2 != 0 && code2 != -1, "a struct inside a blocking group: refused")
+  c.expect(log_text("${dir}/bk_bad.out").contains("inside a blocking group, write fun"), "a struct inside a blocking group: the message says what the group holds")
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_ffi_blocking.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    dir = scratch_dir()
+    test_blocking_runs(c, compiler, avant_test_root(), dir)
+    test_blocking_parse(c, compiler, dir)
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}
