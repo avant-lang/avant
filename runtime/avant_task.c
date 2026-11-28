@@ -1952,17 +1952,19 @@ uint64_t avant_gate_new(void) {
 /* The lock past the fast path, without noting it held (the caller does):
  * spins, then parks until it takes it; 1 when the gate is poisoned. *objp
  * is the object, rooted by the caller (it is read again after each native
- * wait). A task that waited here gets a run again before it returns
- * (pool_resume). */
+ * wait). A task that parked here (or in a gate's wait before it) gets a run
+ * again (pool_resume) before it tries the lock again, so it never holds the
+ * lock while it waits for a run: the tasks that park behind a lock wait
+ * for a holder that runs. */
 static int gate_lock_park(void **objp, uint64_t off) {
   for (;;) {
+    pool_resume();
     uint64_t *w = gate_word(*objp, off);
     uint64_t v;
     uint64_t id;
     GateBucket *b;
     GateEnt *e;
     if (gate_spin_lock(w)) {
-      pool_resume();
       return 0;
     }
     v = __atomic_load_n(w, __ATOMIC_RELAXED);
@@ -1979,7 +1981,6 @@ static int gate_lock_park(void **objp, uint64_t off) {
         AVANT_CHAOS_POINT(7);
         pthread_mutex_unlock(&b->mu);
         AVANT_CHAOS_POINT(5);
-        pool_resume();
         return (v & GATE_POISON) != 0;
       }
       pthread_mutex_unlock(&b->mu);
@@ -1997,7 +1998,6 @@ static int gate_lock_park(void **objp, uint64_t off) {
       gate_settle(b, e, w);
       pthread_mutex_unlock(&b->mu);
       AVANT_CHAOS_POINT(5);
-      pool_resume();
       return 1;
     }
     AVANT_CHAOS_POINT(6);
@@ -2286,12 +2286,12 @@ void avant_gate_wait(void *obj, uint64_t off) {
   AVANT_CHAOS_POINT(5);
   pthread_mutex_unlock(&b->mu);
   AVANT_CHAOS_POINT(5);
-  /* The lock again (pool_resume at its end); a poisoned gate's waiter
-   * is not told here: the next `with` is. */
+  /* A run first, then the lock again: the lock is never held while its
+   * taker waits for a run (gate_lock_park). A poisoned gate's waiter is
+   * not told here: the next `with` is. */
+  pool_resume();
   if (!gate_try(gate_word(obj, off))) {
     (void)gate_lock_park(&obj, off);
-  } else {
-    pool_resume();
   }
 }
 
