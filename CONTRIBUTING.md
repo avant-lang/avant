@@ -17,6 +17,7 @@ For working on Avant itself: the compiler, the runtime, the suite and the docume
 - [Planted defects](#planted-defects)
 - [Checking the documentation](#checking-the-documentation)
 - [The HTTP parsing on buffers](#the-http-parsing-on-buffers)
+- [The operating-system boundary under faults](#the-operating-system-boundary-under-faults)
 
 ## How the compiler works
 
@@ -196,3 +197,15 @@ The HTTP server and clients read their bytes through functions that take a buffe
 | `sh tools/http-seam.sh fuzz OUT TARGET SECONDS [CORPUS]` | one target under libFuzzer on one CPU: `request` (a head and its body's length, and the same verdict from any prefix that is not partial), `stream` (a connection's requests in one read or two), `ws` (the server's and the client's frames: limits, UTF-8, a cut frame; the client's handshake answer, its failure codes and the same reading in two reads as in one), `response` (the client's end of a response at once or in two reads, the body it takes, and its folded lines joined to named fields). A crash or a failed property lands in `OUT/artifacts-TARGET/` |
 
 llhttp (Node's HTTP/1 parser, sharing no code with picohttpparser) is vendored under `tests/third_party/llhttp` at the release its `PIN` names, with its licence; the tool alone compiles it, it is never linked into the runtime and never packaged. A change to how the server reads a request updates `requests.txt` with the new verdict, and a new disagreement with its reading by RFC 9112: `avant-wrong`, `llhttp-lenient`, `llhttp-strict` or `choice`.
+
+## The operating-system boundary under faults
+
+`tests/fixtures/os/fault_shim.c` is an `LD_PRELOAD` shim that makes chosen C library calls fail as the kernel can: an errno, an interrupted call, a short count, a slow call (for `fork`, the parent returns late, after the child exists), a stepped clock. `AVANT_FAULT` holds its rules, `CALL:KIND[:WHICH[:MATCH]]` separated by `;` (`fork:EAGAIN`, `write:ENOSPC:*:fd>=3`, `read:EINTR:%2:sock`, `fork:delay=1000:4`); the shim's head comment lists the calls (the fortified forms a `_FORTIFY_SOURCE` build calls included), the kinds, which calls (`*`, the Nth, from the Nth, every Kth) and the filters (a path, a descriptor, sockets, the clock). `AVANT_FAULT_LOG` names a file with one line per fault made. The shim takes its variables and `LD_PRELOAD` out of the environment, so the programs a process runs do not inherit it.
+
+| Command | What it gives |
+| --- | --- |
+| `avant test tests/cases/test_os_faults.av` | the fault table (`tests/fixtures/os/fault_table.txt`, about 330 rows): each runs one operation of `tests/fixtures/os/fault_ops.av` (a process run, a capture, file reads and writes, directories, stdout, sleeps, an HTTP server and its client) under one rule or a real limit (`prlimit`'s descriptors and processes, stdout on `/dev/full`), and must end in its row's error value, its result, or a documented trap: never a hang (20 s), a death by a signal, a descriptor left open, or a rule its call never met. Then the job table under a signal while a job is held in its fork, a crash and a SIGTERM beside a stdout nobody reads, and the runtime's checked-arithmetic entry points. About 20 s |
+| `cc -shared -fPIC -o fault_shim.so tests/fixtures/os/fault_shim.c -ldl`, then `AVANT_FAULT=RULE LD_PRELOAD=$PWD/fault_shim.so PROGRAM` | one program under one rule, to explore a new row or reproduce one |
+| `avant test tests/cases/test_os_callbacks.av` | C threads running event loops that call back into Avant between waits in C (`tests/fixtures/os/callback_loop.c`), started before and after collections and exiting during one, under every collector mode in both build modes |
+
+A row is added to the table with the line its run gives, after reading it: a new operation in `fault_ops.av` first runs under every rule of its kind by hand (each rule in its own session, to see processes left), and only rows that end within a few seconds go into the table.
