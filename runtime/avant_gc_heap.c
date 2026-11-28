@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 
 /* The heap's shape (the reservation, chunks and side
@@ -304,27 +305,68 @@ static int reserve_all(uint64_t bytes) {
   return 1;
 }
 
-/* The reservation is AVANT_HEAP_RESERVE_GB GiB (gc_heap.set.reserve_gb,
- * default 64); when the system refuses it (ulimit -v, a container's
- * address-space limit), the size is halved until it succeeds, down to 1
- * GiB. It is the heap's ceiling for the process's life (gc_block_take).
+/* The reservation is AVANT_HEAP_RESERVE_GB GiB (gc_heap.set.reserve_gb;
+ * unset, 64, or a quarter of an address-space limit: reserve_mb_first);
+ * when the system refuses it (ulimit -v, a container's address-space
+ * limit), the size is halved until it succeeds, down to 256 MiB, and a
+ * refusal there is a trap. It is the heap's ceiling for the process's life (gc_block_take).
  * Called once, by gc_init_slow. */
+/* The smallest reservation tried: 256 MiB, a multiple of the chunk. A
+ * smaller heap is still a heap (its ceiling is lower: "heap reservation
+ * exhausted" comes sooner), and every part of the collector sizes its
+ * tables from the reserved bytes, so any multiple of the chunk is sound. */
+#define HEAP_RESERVE_MB_MIN 256ull
+
+/* The default reservation's first size in MiB: 64 GiB, or under an
+ * address-space limit (RLIMIT_AS, `ulimit -v`) a quarter of what the limit
+ * allows (a multiple of the chunk, at least the minimum), so the rest of
+ * the process keeps three quarters: the threads' stacks and the C
+ * library's arenas (each thread that allocates in C may reserve one of
+ * 64 MiB, and the pool has a thread per CPU) and file mappings. The
+ * largest range that fits, which halving from 64 GiB finds, left them
+ * so little that a task's thread could not start under a 4 GiB limit.
+ * The side tables add about 5% to the range. */
+static uint64_t reserve_mb_first(void) {
+  struct rlimit rl;
+  uint64_t mb = (uint64_t)HEAP_RESERVE_GB_DEFAULT << 10;
+  if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+    uint64_t q = ((uint64_t)rl.rlim_cur >> 22) & ~(uint64_t)((CHUNK_SIZE >> 20) - 1);
+    if (q < HEAP_RESERVE_MB_MIN) {
+      q = HEAP_RESERVE_MB_MIN;
+    }
+    if (mb > q) {
+      mb = q;
+    }
+  }
+  return mb;
+}
+
 void gc_heap_reserve(void) {
-  uint64_t gb;
+  uint64_t mb;
   if (gc_heap.base) {
     return;
   }
   gc_heap.line_epoch = 1;
-  /* 0 only if a block is taken before gc_init_slow read the settings. */
-  gb = gc_heap.set.reserve_gb ? gc_heap.set.reserve_gb : HEAP_RESERVE_GB_DEFAULT;
+  /* 0 when the setting is unset (or a block is taken before gc_init_slow
+   * read the settings). */
+  mb = gc_heap.set.reserve_gb ? gc_heap.set.reserve_gb << 10 : reserve_mb_first();
   for (;;) {
-    if (reserve_all(gb << 30)) {
+    if (reserve_all(mb << 20)) {
       return;
     }
-    if (gb <= HEAP_RESERVE_GB_MIN) {
-      gc_die("cannot reserve the heap's address range (1 GiB minimum)");
+    if (mb <= HEAP_RESERVE_MB_MIN) {
+      /* A trap (status 1), as a program's own failure is: the system
+       * refused even the smallest range, which is the process's
+       * environment (an address-space limit, the memory map full), not a
+       * fault of the collector. */
+      avant_trap_text("cannot reserve the heap's address range: the system refused 256 MiB of address space "
+                      "and its side tables (an address-space limit such as `ulimit -v` must allow the program "
+                      "at least about 512 MiB)");
     }
-    gb /= 2;
+    mb = (mb / 2) & ~(uint64_t)((CHUNK_SIZE >> 20) - 1);
+    if (mb < HEAP_RESERVE_MB_MIN) {
+      mb = HEAP_RESERVE_MB_MIN;
+    }
   }
 }
 

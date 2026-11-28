@@ -179,8 +179,9 @@ static void gc_settings_read(GcSettings *s) {
   uint64_t mb_max = 1ull << 30;
   s->young_fixed = env_u64("AVANT_YOUNG_MB", 0, 0, mb_max) * 1024ull * 1024ull;
   s->heap_max = env_u64("AVANT_HEAP_MAX_MB", 0, 0, mb_max) * 1024ull * 1024ull;
-  s->reserve_gb = env_u64("AVANT_HEAP_RESERVE_GB", HEAP_RESERVE_GB_DEFAULT, HEAP_RESERVE_GB_MIN,
-                          1ull << 20);
+  /* 0 when unset: gc_heap_reserve sizes it (64 GiB, or a quarter of an
+   * address-space limit). */
+  s->reserve_gb = env_u64("AVANT_HEAP_RESERVE_GB", 0, HEAP_RESERVE_GB_MIN, 1ull << 20);
   s->nursery_off = !env_bool("AVANT_NURSERY", 1);
   s->defrag = env_bool("AVANT_GC_DEFRAG", 1);
   s->proof = env_bool("AVANT_GC_PROOF", 1);

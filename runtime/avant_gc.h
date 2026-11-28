@@ -282,9 +282,11 @@
  *                          32 MiB)
  *   AVANT_HEAP_MAX_MB      number, 0..2^30, default 0: the heap limit in
  *                          MiB ("heap limit" past it); 0 is no limit
- *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64: the heap's
- *                          address reservation in GiB, halved on refusal
- *                          down to 1
+ *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64 (under an
+ *                          address-space limit, a quarter of it): the
+ *                          heap's address reservation in GiB, halved on
+ *                          refusal down to 256 MiB; refused there, a trap
+ *                          (status 1) before main
  *   AVANT_NURSERY          switch, default 1: the young generation; 0
  *                          is full, non-moving collections only
  *   AVANT_GC_DEFRAG        switch, default 1: mature evacuation in full
