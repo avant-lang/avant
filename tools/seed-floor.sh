@@ -53,9 +53,15 @@ work=$out/work/avant
 git worktree add -q --detach "$work" HEAD > /dev/null 2> "$out/worktree.log" < /dev/null || { echo "seed-floor.sh: git worktree add failed ($out/worktree.log)" >&2; exit 2; }
 cleanup() { git -C "$root" worktree remove --force "$work" > /dev/null 2>&1; rm -rf "$out/work"; }
 trap 'cleanup; exit 130' INT TERM HUP
-[ -f bin/re2c ] && mkdir -p "$work/bin" && cp bin/re2c "$work/bin/re2c"
+mkdir -p "$work/bin"
+[ -f bin/re2c ] && cp bin/re2c "$work/bin/re2c"
+# The seed as the letters find it in a checkout: unpacked (here linked) under
+# bin/ and named by a path relative to the checkout. A seed named by its own
+# absolute path takes the runtime of the tree around it, not the work tree's,
+# and a floor then fails to link for a runtime that is not the tree's.
+ln -s "$seed" "$work/bin/$floor"
 t0=$(date +%s)
-(cd "$work" && LETTERS_SEED=$seed timeout -k 10 1800 sh tools/letters.sh runtime b < /dev/null > "$out/letters.log" 2>&1)
+(cd "$work" && LETTERS_SEED=bin/$floor timeout -k 10 1800 sh tools/letters.sh runtime b < /dev/null > "$out/letters.log" 2>&1)
 rc=$?
 t1=$(date +%s)
 if [ $rc -ne 0 ]; then

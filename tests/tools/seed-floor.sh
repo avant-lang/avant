@@ -40,7 +40,8 @@ cat > "$r/tools/letters.sh" <<'STUB'
 #!/bin/sh
 # A seed must be older than nothing: it must be v0.3.0 or later.
 [ "${1:-}" = --print-seed ] && { echo bin/v0.9.0; exit 0; }
-echo "$LETTERS_SEED $*" >> "${STUB_LOG:-/dev/null}"
+echo "$(readlink -f "$LETTERS_SEED") $*" >> "${STUB_LOG:-/dev/null}"
+[ "$LETTERS_SEED" = "bin/v0.3.0" ] || [ "$LETTERS_SEED" = "bin/v0.4.0" ] || { echo "stub letters: the seed is not named as bin/vX.Y.Z: $LETTERS_SEED"; exit 1; }
 grep -q BROKEN "$LETTERS_SEED/avant" && { echo "link: undefined reference to avant_gone"; exit 1; }
 mkdir -p bin
 if grep -q WRONGHELLO "$LETTERS_SEED/avant"; then printf '#!/bin/sh\necho Goodbye\n' > bin/avant-b
