@@ -222,6 +222,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [layouts and Ptr](#layouts-and-ptr)
   - [strings in C memory](#strings-in-c-memory)
   - [callbacks](#callbacks)
+  - [blocking calls](#blocking-calls)
   - [linking C code](#linking-c-code)
   - [avant bind](#avant-bind)
 - [Macros](#macros):
@@ -3840,6 +3841,7 @@ A `lib NAME { ... }` block holds `fun` declarations (`fun` for a C function, `fn
 - One C function may be bound in several `lib` blocks (a program's own beside a library module's, such as `std.sync`'s) when each declares the same signature; each call goes through its own binding. Another signature is a compile error naming the first binding (`C function avant_chosen_threads is already bound as pool_rt.avant_chosen_threads(): Int in std.sync; a second binding of it must declare the same signature, not (): Int32`).
 - The runtime's own C functions (`avant_c_str`, `avant_alloc_slow`, every entry the compiler calls) are reserved: a `fun` of that name is a compile error (`C function avant_c_str is reserved: ...`).
 - A C function that answers through a pointer (`int *out`, `natsMsg **msg`) takes `&x`, the address of a local: C writes it during the call, and afterwards `x` holds what C wrote (`msg: Ptr(Msg)? = nil`, then `nats.natsMsg_Create(&msg, ...)`). `x` is a local whose type is the parameter's pointee (`Int32` for `Ptr(Int32)`, `Ptr(Msg)?` for `Ptr(Ptr(Msg)?)`; a narrow pointee such as `Ptr(UInt8)` takes an `Int`, range-checked on the way in); `&x` is only a `fun` argument, never a field, an element or a value, so C never holds the address of anything the collector moves.
+- A C function that may wait (a driver's request, a read of a socket, a sleep) is declared `fun blocking NAME(...)`, or inside a `blocking { }` group of the `lib`: [Blocking calls](#blocking-calls).
 - C++ is reached only through `extern "C"` functions.
 
 ```avant
@@ -4015,7 +4017,7 @@ A plain `Ptr(T)` can still hold NULL when C gives one: a field read or written t
 
 The collector moves objects, so a heap value handed to C must stay put while C can see it.
 
-- **For a call**, nothing is needed: arguments stay put while the C function runs.
+- **For a call**, nothing is needed: arguments stay put while the C function runs (a [blocking call](#blocking-calls)'s are pinned for it).
 - **For a bounded span longer than a call**, `pin(value) { ... }` keeps it put for the block and unpins it on every way out; pins are counted, so nested pins compose.
 - **Stored into a C field** (`h.name = s`), a `String` stays pinned until `release` says C is done with that field; overwriting the field keeps the old value pinned too. A slice that shares its string's bytes is stored as a copy of its own.
 
@@ -4099,6 +4101,45 @@ fn main {
 ```
 
 A capturing lambda, a `fn` value held in a variable, and a C function returning a function pointer do not compile. A callback's type may use the five narrow names (`fn(UInt8, Float32): Int16`): the Avant function takes and returns their Avant types (`fn(Int, Float64): Int`), each argument converts exactly on the way in, and the result is checked on the way out (out of range traps; a `Float64` rounds to the nearest `Float32`), as for a `fun`'s own parameters.
+
+A callback may run on a thread the C library started (an event loop's, a delivery thread), and a binding written for such a library has four things to know:
+
+- The thread needs nothing from the binding: its first callback registers it with the collector, it is native between callbacks (it holds no collection up while it waits in C), and its exit unregisters it.
+- An Avant object C keeps for later callbacks (a context passed as `ctx`, `closure` or `privdata`) must stay put as long as C holds it: pin it (`pin(ctx) { ... }`) around the whole span in which C may call back with it, not only the call that hands it over.
+- The checker cannot see that C shares the context with another thread: a callback that writes the context's fields directly races the program's own threads, and nothing refuses it. Share through a `sync.Mutex` or a `sync.Channel` the context holds instead: a callback may lock the one and send on the other, so a library's thread can hand each message to a task.
+- A C function that waits for such a callback to run (a synchronous call that the library's own thread completes, a disconnect that joins its event loop) is declared [`fun blocking`](#blocking-calls). Without the mark the program hangs: the callback's registration, and any collection it needs, waits for the caller, which waits in C for the callback.
+
+### Blocking calls
+
+A C function that can wait (for the network, a disk, a lock, a timer or another thread) is declared `fun blocking`, or inside a `blocking { }` group of its `lib`:
+
+```avant
+lib c {
+  fun blocking usleep(us: UInt32): Int32
+  blocking {
+    fun sleep(seconds: UInt32): UInt32
+  }
+}
+
+fn main {
+  h = spawn {
+    _ = c.usleep(200000)    // 0.2 s in C; the other threads go on meanwhile
+    1
+  }
+  n = 0
+  for i in 0..100000 {
+    n += "item-${i}".size   // allocates, and collects, while the task waits
+  }
+  puts(n + (h.join() ?? 0))   // => 988891
+}
+```
+
+- **While a blocking call runs, its thread is native:** the other threads allocate and collect without waiting for it. An unmarked call that blocks holds every other thread's next collection until it returns, and one that waits for another Avant thread (a C library's thread calling back) never returns.
+- **In a task, the call gives its pool run back** while C blocks, so a queued task starts at once, and waits for a run again before the task goes on: two tasks in a driver's round trip no longer keep a pool of 2 from running a third.
+- **Its heap arguments stay pinned for the call:** a `String` or `Bytes`, an array, a hash, a `Buf` or a class object, and an array's or a `Buf`'s elements, which C may read in place; the strings of a struct passed by value too. The result, and what C wrote through `&x`, are read after the thread is back.
+- **What C may touch meanwhile** is C memory and the call's own arguments: not other Avant objects (what an argument's fields point to may move), and no runtime function except through a callback. A callback C makes during the call, on the caller's thread or its own, runs as any Avant code: the thread rejoins the collector for it and is native again after it.
+- **When to mark:** every call that may wait: a driver's request (`valkeyCommandArgv`, `mongoc_cursor_next`, `natsSubscription_NextMsg`, `sqlite3_step` on a busy database), a read of a socket or a pipe, a sleep, a lock, a join. A call that only computes (`strlen`, `crc32`) stays unmarked: an unmarked call compiles to the call alone, and a marked one adds a few runtime calls and its pins.
+- `avant bind` never adds the mark: whether a function waits is in its documentation, not in its header.
 
 ### Linking C code
 
