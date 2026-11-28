@@ -92,7 +92,9 @@ fn test_reach(c: Checks, compiler: String, root: String, dir: String) {
   for i in 0..modes.size {
     runs.push(run_job(dir, "ways.${tags[i]}", "ways.${tags[i]}.r"))
     for e in 0..envs.size {
-      runs.push(run_job_env(dir, "ways.${tags[i]}", "ways.${tags[i]}.g${e}", envs[e]))
+      // Its verifier runs keep an outer stress mode: the file took 8.4 s under
+      // AVANT_GC_STRESS=1 with them, 8.2 s without (one job, a loaded machine).
+      runs.push(run_job_env_stress(dir, "ways.${tags[i]}", "ways.${tags[i]}.g${e}", envs[e]))
     }
   }
   run_waves(runs)
