@@ -106,3 +106,24 @@ int64_t mxa_barrier_at(void *p, int64_t n) {
   }
   return n;
 }
+
+/* avant_gc_stats' result (avant_rt.h: seven counters). */
+typedef struct {
+  uint64_t collections, young, full, allocated, copied, live, peak;
+} MxaStats;
+
+void avant_gc_stats(MxaStats *out);
+
+/* N reads of the program's statistics, which other threads' allocations
+ * change meanwhile (the allocated bytes, the heap's peak): their sum's
+ * last bit, so the reads are used. */
+int64_t mxa_stats(int64_t n) {
+  MxaStats st;
+  uint64_t t = 0;
+  int64_t i;
+  for (i = 0; i < n; i++) {
+    avant_gc_stats(&st);
+    t += st.allocated + st.peak;
+  }
+  return (int64_t)(t & 1) + n;
+}

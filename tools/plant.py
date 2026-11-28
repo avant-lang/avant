@@ -356,6 +356,18 @@ ATOMIC = [
     ("overflow_start_plain", "runtime/avant_gc_alloc.c", "young_overflow",
      "set_start_mt(%V, (size_t)(%V - %V->base));", "set_start(%1, (size_t)(%2 - %3->base));",
      "an allocation in the overflow block (a young object past a line) sets its start bit by relaxed atomic accesses"),
+    ("settle_ctr_plain", "runtime/avant_gc_alloc.c", "gc_tl_settle",
+     "gc_ctr_add(&avant_g_stats.allocated_bytes, %V);", "avant_g_stats.allocated_bytes += %1;",
+     "a thread's allocated bytes join the program's count by a relaxed atomic add, which another thread's avant_gc_stats reads without the lock"),
+    ("peak_store_plain", "runtime/avant_gc_alloc.c", "gc_note_peak",
+     "__atomic_store_n(&avant_g_stats.peak_heap, %E, __ATOMIC_RELAXED);", "avant_g_stats.peak_heap = %1;",
+     "the heap's peak is stored by a relaxed atomic store, read by another thread's avant_gc_stats"),
+    ("stats_alloc_plain", "runtime/avant_gc_stats.c", "avant_gc_stats",
+     "gc_ctr_get(&avant_g_stats.allocated_bytes)", "avant_g_stats.allocated_bytes",
+     "avant_gc_stats reads the allocated bytes, which other threads' allocations add to, by a relaxed atomic load"),
+    ("stats_peak_plain", "runtime/avant_gc_stats.c", "avant_gc_stats",
+     "gc_ctr_get(&avant_g_stats.peak_heap)", "avant_g_stats.peak_heap",
+     "avant_gc_stats reads the heap's peak, which another thread's allocation may raise, by a relaxed atomic load"),
     ("barrier_load_plain", "compiler/llvm/emit_gc.av", "ll_barrier",
      'e.line("${%V} = load atomic i16, ptr ${%V} monotonic, align 2")', 'e.line("${%1} = load i16, ptr ${%2}, align 2")',
      "the inline barrier's load of the holder's flags is atomic (monotonic)"),
@@ -1298,7 +1310,10 @@ def gc_mode(name):
                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
         lim = plant_limit(lim)
         log = os.path.join(out, "gc-%s.log" % name)
-        files = list(GC_FILES)
+        # Only the files the base has: a base prepared before a file was
+        # added would fail the run on the missing path, a red that is no
+        # kill.
+        files = [f for f in GC_FILES if os.path.exists(os.path.join(cwd, f))]
         bound = files_bound(lim, len(files), jobs())
         rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
                            log, cwd=cwd, env=env, timeout=bound)
@@ -1429,7 +1444,8 @@ OWN_MODES = os.environ.get("PLANT_OWN_MODES", "stress,age,verify,plain").split("
 def own_files(unit):
     key = "emitter" if unit.startswith(("compiler/", "runtime/avant_gc_")) else os.path.basename(unit)
     names = OWN.get(key, "").split()
-    return [f for f in ("tests/cases/%s.av" % n for n in names) if os.path.exists(os.path.join(WT, f))]
+    # the files the base has (its tests run from there)
+    return [f for f in ("tests/cases/%s.av" % n for n in names) if os.path.exists(os.path.join(plant_dir(), "base", f))]
 
 
 def detector_own(root, compiler, out):
