@@ -110,6 +110,138 @@ static inline void vb_clear(uint64_t *bits, void *start, uint16_t flag) {
   }
 }
 
+/* The verifier's lookups, with their common case in line. Every word the
+ * checks examine is classified by the general lookup (gc_is_heap_payload,
+ * gc_object_payload, avant_gc_heap.c): that judgement is what the checks
+ * rest on, and it is kept for every word. Nearly every word is the exact
+ * start of an object in a small-object block in use, and for such a word
+ * the general lookup's answer comes from its first tests alone, in this
+ * order: the word is 8-aligned, the header right before it lies inside
+ * the committed range, the header's granule has its start bit, the chunk
+ * is a small-object chunk and the block is in use. v_small_start makes
+ * those same tests on the same tables and nothing else; when all pass,
+ * gc_is_heap_payload would return 1 with that block (and no large header)
+ * and gc_object_payload would return the word itself, which is what the
+ * forms below return. The other common word, null or an address outside
+ * the heap (a static object), fails both of the general lookup's range
+ * tests, the header's and the address's, and it finds nothing: so do the
+ * forms below. When any other test fails the general function runs and
+ * answers, from its first test on (a clear start bit, a large or huge
+ * chunk, an address inside an object: all go there). So every word gets
+ * the general lookup's verdict, the same object, block and large header.
+ *
+ * The start bits read here are the ones the general lookup reads at the
+ * same moment: during the verifier's passes before and after a young
+ * collection's trace, the young blocks' words with the eager bits or-ed
+ * in (gc_verify_starts_eager), so an object the inline path allocated has
+ * its bit in both. The in-line form answers only when the bit is set; the
+ * general lookup's one effect (late_start: a sync, and a block's late bits
+ * built) comes only when the bit is clear, and then the general function
+ * runs and makes it. The checks that use these forms run inside a
+ * collection, every other thread stopped, so the plain loads here read
+ * what the general function's relaxed and acquire loads read. */
+static inline __attribute__((always_inline)) int v_small_start(const void *p, Block **ob) {
+  uintptr_t d = (uintptr_t)p - (uintptr_t)gc_heap.base;
+  uintptr_t off = d - sizeof(AvantHeader);
+  uint64_t g;
+  Block *b;
+  if (off >= gc_heap.committed) {
+    /* Null, a static or foreign address: neither the header's offset nor
+     * the address itself lies in the committed range, so the general
+     * lookup finds nothing (gc_is_heap_payload's range test, then
+     * gc_object_payload's). An address in the heap's first granule goes
+     * to the general lookup. */
+    return d >= gc_heap.committed ? 0 : -1;
+  }
+  if ((uintptr_t)p & (ALIGN - 1)) {
+    return -1;
+  }
+  g = off >> 3;
+  if (!((gc_heap.starts[g >> 6] >> (g & 63)) & 1ULL) || gc_heap.chunks[off >> CHUNK_SHIFT].kind != CHUNK_SMALL) {
+    return -1;
+  }
+  b = &gc_heap.blocks[off >> BLOCK_SHIFT];
+  if (!b->in_use) {
+    return -1;
+  }
+  *ob = b;
+  return 1;
+}
+
+/* gc_object_payload (P, NULL, NULL). */
+static inline __attribute__((always_inline)) void *v_object(void *p) {
+  Block *b;
+  int k = v_small_start(p, &b);
+  if (k >= 0) {
+    return k ? p : NULL;
+  }
+  return gc_object_payload(p, NULL, NULL);
+}
+
+/* gc_object_payload (P, OB, OL). */
+static inline __attribute__((always_inline)) void *v_object_at(void *p, Block **ob, AvantHeader **ol) {
+  Block *b;
+  int k = v_small_start(p, &b);
+  if (k > 0) {
+    *ob = b;
+    *ol = NULL;
+    return p;
+  }
+  if (k == 0) {
+    return NULL;
+  }
+  return gc_object_payload(p, ob, ol);
+}
+
+/* gc_is_heap_payload (P, OB, OL). */
+static inline __attribute__((always_inline)) int v_heap_payload(void *p, Block **ob, AvantHeader **ol) {
+  Block *b;
+  int k = v_small_start(p, &b);
+  if (k > 0) {
+    if (ob) {
+      *ob = b;
+    }
+    if (ol) {
+      *ol = NULL;
+    }
+    return 1;
+  }
+  if (k == 0) {
+    return 0;
+  }
+  return gc_is_heap_payload(p, ob, ol);
+}
+
+/* gc_work_push in line: the same list, growth and high-water mark. */
+static inline __attribute__((always_inline)) void v_work_push(void *p) {
+  if (__builtin_expect(gc_heap.work_n == gc_heap.work_cap, 0)) {
+    gc_work_push(p);
+    return;
+  }
+  gc_heap.work[gc_heap.work_n++] = p;
+  if (gc_heap.work_n > gc_heap.work_hw) {
+    gc_heap.work_hw = gc_heap.work_n;
+  }
+}
+
+/* The lists of objects a check walks after its trace (the noted and the
+ * named objects) touch each object's bit, in the side bitmap or in its
+ * header, in the list's order, which is the trace's and not the heap's:
+ * each one a likely cache miss. The walk asks for the word V_AHEAD items
+ * ahead before it needs it. A prefetch reads nothing the program can see
+ * and changes no answer (it never faults, on any address). */
+#define V_AHEAD 8u
+
+static inline void v_prefetch_bit(const uint64_t *bits, void *start) {
+  uintptr_t off;
+  const AvantHeader *h = avant_header(start);
+  if (vb_side && heap_offset(h, &off)) {
+    __builtin_prefetch(&bits[(off >> 3) >> 6], 1);
+  } else {
+    __builtin_prefetch(h, 1);
+  }
+}
+
 /* START (an object's start, after any forward) is traced: flagged, noted
  * and pushed, unless this check traced it already. */
 static inline __attribute__((always_inline)) void verify_visit(void *start) {
@@ -121,7 +253,7 @@ static inline __attribute__((always_inline)) void verify_visit(void *start) {
     gc_heap.vnoted = gc_xrealloc(gc_heap.vnoted, gc_heap.vnoted_cap * sizeof(void *));
   }
   gc_heap.vnoted[gc_heap.vnoted_n++] = start;
-  gc_work_push(start);
+  v_work_push(start);
 }
 
 /* The trace of one reference P (one object lookup
@@ -130,7 +262,7 @@ static inline __attribute__((always_inline)) void verify_visit(void *start) {
  * Returns the object P names (its start, before following a forward), or
  * NULL when P names no object. */
 static inline __attribute__((always_inline)) void *verify_trace_r(void *p) {
-  void *found = gc_object_payload(p, NULL, NULL);
+  void *found = v_object(p);
   void *start = found;
   if (!start) {
     return NULL;
@@ -171,6 +303,9 @@ static void vr_record(int fresh) {
     vr_valid = 1;
   }
   for (i = 0; vr_valid && i < gc_heap.vnoted_n; i++) {
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      v_prefetch_bit(vb_reach, gc_heap.vnoted[i + V_AHEAD]);
+    }
     (void)vb_set(vb_reach, gc_heap.vnoted[i], 0);
   }
 }
@@ -178,6 +313,9 @@ static void vr_record(int fresh) {
 static void verify_clear_traced(void) {
   size_t i;
   for (i = 0; i < gc_heap.vnoted_n; i++) {
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      v_prefetch_bit(vb_seen, gc_heap.vnoted[i + V_AHEAD]);
+    }
     vb_clear(vb_seen, gc_heap.vnoted[i], AVANT_FLAG_VSEEN);
   }
   gc_heap.vnoted_n = 0;
@@ -265,7 +403,7 @@ static uint64_t verify_stale_start(void *start, const char *where, void *holder)
 }
 
 static uint64_t verify_stale(void *p, const char *where, void *holder) {
-  return verify_stale_start(gc_object_payload(p, NULL, NULL), where, holder);
+  return verify_stale_start(v_object(p), where, holder);
 }
 
 static uint64_t verify_stale_found(void *start, void *holder) {
@@ -281,7 +419,7 @@ static const char *sticky_why(void *v) {
   AvantHeader *h = avant_header(v);
   Block *b = NULL;
   AvantHeader *ol = NULL;
-  if (!gc_is_heap_payload(v, &b, &ol)) {
+  if (!v_heap_payload(v, &b, &ol)) {
     return NULL;
   }
   if (ol) {
@@ -333,7 +471,11 @@ static void verify_sticky_whole(void) {
   for (i = 0; i < gc_heap.vnoted_n; i++) {
     void *v = gc_heap.vnoted[i];
     AvantHeader *h = avant_header(v);
-    const char *why = sticky_why(v);
+    const char *why;
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      __builtin_prefetch(avant_header(gc_heap.vnoted[i + V_AHEAD]));
+    }
+    why = sticky_why(v);
     if (why) {
       if (bad++ < 32) {
         fprintf(stderr, "avant gc verify: %s: %p flags=0x%x type=%u size=%u coll=%llu\n", why, v,
@@ -469,7 +611,7 @@ static int verify_young_at(void *start, Block *b, AvantHeader *ol) {
 static int verify_names_young(void *p, void **out) {
   Block *b = NULL;
   AvantHeader *ol = NULL;
-  void *start = gc_object_payload(p, &b, &ol);
+  void *start = v_object_at(p, &b, &ol);
   *out = start;
   return start && verify_young_at(start, b, ol);
 }
@@ -493,7 +635,7 @@ static void rem_named_found(void *start) {
  * collection traces it whether or not the roots reach its holder, so the
  * field rule and the lost-reference check are asked of it here too. */
 static void rem_named_field(void *holder, void **slot) {
-  void *st = gc_object_payload(*slot, NULL, NULL);
+  void *st = v_object(*slot);
   verify_lost_found(*slot, st, "field of remembered", holder);
   verify_field_rule(*slot, st, slot, holder);
   rem_named_found(st);
@@ -641,7 +783,7 @@ static void verify_remembered_whole(void) {
     uint32_t ri;
     for (ri = 0; ri < gc_heap.rem_n; ri++) {
       void *obj = gc_heap.remset[ri];
-      if (gc_is_heap_payload(obj, NULL, NULL)) {
+      if (v_heap_payload(obj, NULL, NULL)) {
         if (rem_by_cards(avant_header(obj))) {
           EACH_CARD_SLOT(obj, slot, { rem_named_field(obj, slot); });
         } else {
@@ -657,6 +799,9 @@ static void verify_remembered_whole(void) {
   }
   gc_heap.missing_barriers += found;
   for (i = 0; i < gc_heap.rnamed_n; i++) {
+    if (i + V_AHEAD < gc_heap.rnamed_n) {
+      v_prefetch_bit(vb_named, gc_heap.rnamed[i + V_AHEAD]);
+    }
     vb_clear(vb_named, gc_heap.rnamed[i], AVANT_FLAG_MARKED);
   }
   gc_heap.rnamed_n = 0;
@@ -1184,7 +1329,7 @@ static inline int vi_has_refs(const AvantHeader *h) {
 
 /* Does the trace go into START: a young object, one outside the heap, or
  * one with a slot on a hot page? */
-static int vi_wants(void *start) {
+static inline int vi_wants(void *start) {
   AvantHeader *h = avant_header(start);
   uintptr_t off;
   size_t p0;
@@ -1212,8 +1357,8 @@ static int vi_wants(void *start) {
 
 /* verify_trace_r for an incremental check: the object P names (its start
  * before a forward), traced when vi_wants it. */
-static void *vi_trace(void *p) {
-  void *found = gc_object_payload(p, NULL, NULL);
+static inline __attribute__((always_inline)) void *vi_trace(void *p) {
+  void *found = v_object(p);
   void *start = found;
   if (!start) {
     return NULL;
@@ -1340,7 +1485,7 @@ static uint64_t yholders_check_hot(void) {
  * every check fell back to the whole one again, and the compiler's dump
  * under a 1 MiB young generation made a third of its checks whole until
  * a full collection freed the buffer. */
-static int vr_unreached(void *start) {
+static inline int vr_unreached(void *start) {
   AvantHeader *h = avant_header(start);
   uintptr_t off;
   uint64_t g;
@@ -1434,7 +1579,7 @@ static void vi_sources(size_t pages, void (*examine)(void *)) {
 }
 
 /* M's examination of one slot of P (PY: P is young). */
-static inline void vi_m_slot(void **slot, int py, int *ny) {
+static inline __attribute__((always_inline)) void vi_m_slot(void **slot, int py, int *ny) {
   void *st = vi_trace(*slot);
   vi_cand += (uint64_t)vi_lost(*slot, st);
   /* The field rule (verify_field_rule: the whole check reports it). */
@@ -1456,7 +1601,7 @@ static inline void vi_m_slot(void **slot, int py, int *ny) {
 /* rem_named_field in an incremental check: a broken or lost field is a
  * candidate. */
 static void vi_rem_named_field(void **slot) {
-  void *st = gc_object_payload(*slot, NULL, NULL);
+  void *st = v_object(*slot);
   vi_cand += (uint64_t)vi_lost(*slot, st);
   vi_cand += (uint64_t)field_rule_broken(*slot, st);
   rem_named_found(st);
@@ -1481,6 +1626,9 @@ static void vi_m_root(void **slot) {
 static void vi_m_end(void) {
   size_t i;
   for (i = 0; i < gc_heap.rnamed_n; i++) {
+    if (i + V_AHEAD < gc_heap.rnamed_n) {
+      v_prefetch_bit(vb_named, gc_heap.rnamed[i + V_AHEAD]);
+    }
     vb_clear(vb_named, gc_heap.rnamed[i], AVANT_FLAG_MARKED);
   }
   gc_heap.rnamed_n = 0;
@@ -1510,7 +1658,7 @@ static int vi_remembered(void) {
     uint32_t ri;
     for (ri = 0; ri < gc_heap.rem_n; ri++) {
       void *obj = gc_heap.remset[ri];
-      if (gc_is_heap_payload(obj, NULL, NULL)) {
+      if (v_heap_payload(obj, NULL, NULL)) {
         if (rem_by_cards(avant_header(obj))) {
           EACH_CARD_SLOT(obj, slot, {
             if (vi_hot(slot)) {
@@ -1539,7 +1687,7 @@ static int vi_remembered(void) {
 }
 
 /* T's examination of one slot, and of one object. */
-static inline void vi_t_slot(void **slot) {
+static inline __attribute__((always_inline)) void vi_t_slot(void **slot) {
   void *st = vi_trace(*slot);
   if (st && (avant_header(st)->flags & AVANT_FLAG_FORWARDED)) {
     vi_cand++;
@@ -1556,7 +1704,7 @@ static void vi_t_root(void **slot) {
 }
 
 static inline int vi_stale(void *p) {
-  void *st = gc_object_payload(p, NULL, NULL);
+  void *st = v_object(p);
   return st && (avant_header(st)->flags & AVANT_FLAG_FORWARDED);
 }
 
@@ -1619,6 +1767,9 @@ static int vi_sticky(void) {
   }
   gc_each_runtime_root(vi_stale_root);
   for (i = 0; i < gc_heap.vnoted_n; i++) {
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      __builtin_prefetch(avant_header(gc_heap.vnoted[i + V_AHEAD]));
+    }
     vi_cand += sticky_why(gc_heap.vnoted[i]) != NULL;
   }
   for (i = 0; i < gc_heap.young_blocks_n; i++) {
