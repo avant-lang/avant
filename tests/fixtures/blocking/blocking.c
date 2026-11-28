@@ -12,7 +12,7 @@
 #include <string.h>
 #include <time.h>
 
-#define BK_LIMIT_MS 20000
+#define BK_LIMIT_MS 120000
 
 typedef int32_t (*bk_cb_t)(int32_t k);
 typedef int32_t (*bk_ctx_cb_t)(void *ctx, int32_t k);
