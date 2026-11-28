@@ -97,6 +97,16 @@ pub fn run_job_env(dir: String, bin: String, key: String, envs: String): HJob {
   HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
 }
 
+// run_job_env that keeps an outer AVANT_GC_STRESS for a verifier run too:
+// for a file whose verifier runs fit the suite's time under both modes.
+// Each caller says beside its call what its file took with them.
+pub fn run_job_env_stress(dir: String, bin: String, key: String, envs: String): HJob {
+  a: Array(String) = []
+  a.push("-c")
+  a.push("cd ${dir} && exec env ${envs} ./${bin} > ${key}.out 2> ${key}.err < /dev/null")
+  HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
+}
+
 // Jobs in waves of at most 24, so a large list does not start every
 // compiler at once.
 pub fn run_waves(jobs: Array(HJob)) {

@@ -92,9 +92,11 @@ void gc_safepoint_slow(void) {
   if (!gc_thread.reg.head || gc_thread.nogc || gc_thread.collector || gc_thread.native_on) {
     return;
   }
+  GC_CHAOS(19);
   pthread_mutex_lock(&gc_heap.hs_mu);
   if (atomic_load(&avant_gc_requested)) {
     hs_wait_locked(GC_SAFEPOINT);
+    GC_CHAOS(20);
   }
   atomic_store(&gc_thread.reg.state, GC_RUNNING);
   pthread_mutex_unlock(&gc_heap.hs_mu);
@@ -194,6 +196,7 @@ static void hs_wait_verify(uint64_t t0) {
     }
     ts.tv_sec = (time_t)(next / 1000000000ull);
     ts.tv_nsec = (long)(next % 1000000000ull);
+    GC_CHAOS(30);
     pthread_cond_timedwait(&gc_heap.hs_stopped_cv, &gc_heap.hs_mu, &ts);
   }
 }
@@ -215,6 +218,7 @@ static void hs_raise_locked(void) {
   uint64_t t0;
   int others;
   atomic_store(&avant_gc_requested, 1);
+  GC_CHAOS(16);
   gc_thread.collector = 1;
   others = gc_heap.threads && (gc_heap.threads != &gc_thread.reg || gc_heap.threads->next);
   if (others) {
@@ -223,6 +227,7 @@ static void hs_raise_locked(void) {
       hs_wait_verify(t0);
     } else {
       while (others_running()) {
+        GC_CHAOS(17);
         pthread_cond_wait(&gc_heap.hs_stopped_cv, &gc_heap.hs_mu);
       }
     }
@@ -244,6 +249,7 @@ int gc_stop_world(void) {
      * that is not registered (no frame yet) cannot be told apart from
      * the others; it waits too. */
     hs_wait_locked(GC_SAFEPOINT);
+    GC_CHAOS(31);
     atomic_store(&gc_thread.reg.state, GC_RUNNING);
     pthread_mutex_unlock(&gc_heap.hs_mu);
     return 0;
@@ -282,6 +288,7 @@ int gc_stop_world_held(void) {
     return 0;
   }
   atomic_store(&avant_gc_requested, 1);
+  GC_CHAOS(18);
   if (others_running()) {
     atomic_store(&avant_gc_requested, 0);
     pthread_cond_broadcast(&gc_heap.hs_resume_cv);
@@ -317,6 +324,7 @@ void gc_thread_registered(int foreign) {
   gc_thread.reg.owner = &gc_thread;
   gc_thread.foreign = foreign;
   atomic_store(&gc_thread.reg.state, GC_RUNNING);
+  GC_CHAOS(26);
   pthread_mutex_lock(&gc_heap.hs_mu);
   while (atomic_load(&avant_gc_requested)) {
     pthread_cond_wait(&gc_heap.hs_resume_cv, &gc_heap.hs_mu);
@@ -329,6 +337,7 @@ void gc_thread_registered(int foreign) {
     became_shared = 1;
   }
   pthread_mutex_unlock(&gc_heap.threads_mu);
+  GC_CHAOS(27);
   /* The thread that makes the program shared waits, by a handshake, until
    * the one mutator before it has reached a safepoint: until then that
    * mutator may be inside an allocation without the world lock (the
@@ -367,6 +376,7 @@ void gc_thread_registered(int foreign) {
  * waiting for it is woken: it no longer counts). It holds no heap
  * reference once it unregisters. */
 void gc_thread_unregistering(void) {
+  GC_CHAOS(28);
   pthread_mutex_lock(&gc_heap.hs_mu);
   pthread_mutex_lock(&gc_heap.threads_mu);
   gc_root_ctr_leave();
@@ -383,6 +393,7 @@ void gc_thread_unregistering(void) {
   gc_thread.reg.head = NULL;
   gc_thread.reg.next = NULL;
   pthread_mutex_unlock(&gc_heap.threads_mu);
+  GC_CHAOS(29);
   pthread_cond_broadcast(&gc_heap.hs_stopped_cv);
   pthread_mutex_unlock(&gc_heap.hs_mu);
 }
@@ -424,7 +435,9 @@ void avant_gc_native_begin(void) {
     return;
   }
   gc_thread.native_on = 1;
+  GC_CHAOS(21);
   atomic_store(&gc_thread.reg.state, GC_NATIVE);
+  GC_CHAOS(22);
   if (atomic_load(&avant_gc_requested)) {
     hs_announce();
   }
@@ -446,7 +459,9 @@ static void native_end_holding(pthread_mutex_t *m) {
   }
   gc_thread.native_on = 0;
   for (;;) {
+    GC_CHAOS(23);
     atomic_store(&gc_thread.reg.state, GC_RUNNING);
+    GC_CHAOS(24);
     if (!atomic_load(&avant_gc_requested)) {
       return;
     }
@@ -457,6 +472,7 @@ static void native_end_holding(pthread_mutex_t *m) {
     pthread_mutex_lock(&gc_heap.hs_mu);
     hs_wait_locked(GC_NATIVE);
     pthread_mutex_unlock(&gc_heap.hs_mu);
+    GC_CHAOS(25);
     if (m) {
       pthread_mutex_lock(m);
     }

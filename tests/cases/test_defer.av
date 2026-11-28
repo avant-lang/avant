@@ -124,7 +124,9 @@ fn run_fixture(c: Checks, compiler: String, root: String, dir: String) {
   runs: Array(HJob) = []
   runs.push(run_job(dir, "df-fixture.bin", "df-fixture.b"))
   for e in 0..envs.size {
-    runs.push(run_job_env(dir, "df-fixture.bin", "df-fixture.g${e}", envs[e]))
+    // Its verifier runs keep an outer stress mode: the file took 14.5 s under
+    // AVANT_GC_STRESS=1 with them, 6.8 s without (one job, a loaded machine).
+    runs.push(run_job_env_stress(dir, "df-fixture.bin", "df-fixture.g${e}", envs[e]))
   }
   run_waves(runs)
   want = golden_out(root, p)

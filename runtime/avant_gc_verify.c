@@ -1034,6 +1034,21 @@ static uint64_t v_report_count(void) {
  * no check has reported. After the warm-up the bits are kept cleared for
  * the next verification, so every later write, the collection's own
  * included, is seen by it. */
+/* gc_verify_marks_old's incremental form (its comment): sd_map holds,
+ * at this verification, the pages written since the last one (the
+ * stale-mark check read it, incremental); and the last verification ran
+ * the side-mark check whole or incrementally and found nothing, with no
+ * full collection since (only a full collection sets side marks). */
+static int vmo_sd_fresh;
+static int vmo_valid;
+/* The marks whose headers it did not read (the statistics line's
+ * verify_marks_clean). */
+static uint64_t vmo_clean;
+
+uint64_t gc_verify_marks_clean(void) {
+  return vmo_clean;
+}
+
 void gc_verify_begin(int full) {
   int incr = 0;
   if (!sd_probed && gc_heap.v_whole + gc_heap.v_incr + 1 >= SD_WARM) {
@@ -1045,9 +1060,14 @@ void gc_verify_begin(int full) {
   if (v_report_count()) {
     v_reported = 1;
   }
+  vmo_sd_fresh = 0;
+  if (full) {
+    vmo_valid = 0;
+  }
   if (gc_heap.sd_mode && !full && sd_based && verify_no_stale_marks_incr()) {
     gc_heap.v_incr++;
     incr = 1;
+    vmo_sd_fresh = 1;
   } else {
     gc_verify_no_stale_marks();
     gc_heap.v_whole++;
@@ -2062,13 +2082,81 @@ void gc_quarantine_seal(void) {
  * object that died at that collection, through a reference kept where
  * no collection saw it (a C local, a register, a frame slot left out of
  * its record). A freed block is held PROT_NONE and faults at such a
- * write; a freed line in a block with live lines cannot be, so it is
- * read here. Stops the program at the first such line. */
+ * write, and so does a page of freed lines alone (gc_verify_hold_pages,
+ * opened here first); a freed line on a page with a live line cannot be,
+ * so it is read here. Stops the program at the first such line. */
+/* The pages of each held block that hold only lines the sweep freed
+ * (gc_verify_hold_pages): one bit a page, by the block's place in
+ * gc_heap.verify_holes. */
+static uint8_t *held_pages;
+static uint32_t held_pages_cap;
+#define LINES_PER_PAGE (PAGE_SIZE / LINE_SIZE)
+
+/* AVANT_GC_VERIFY=1, at the young sweep that holds block B back (its
+ * place I in gc_heap.verify_holes; LO to HI the lines it swept): every
+ * page whose lines all lie in that range and are all free is made
+ * PROT_NONE until the block is released (gc_verify_held_check), so a
+ * read through a reference to an object that died there faults at once,
+ * where the poison check sees only a write, and that only at the next
+ * collection. A page that keeps a live line stays open: its freed lines
+ * are checked for writes as before. */
+/* mprotect each run of the pages BITS names in block B; returns the pages
+ * whose run the call took. */
+static uint8_t held_pages_protect(const Block *b, uint8_t bits, int prot) {
+  uint8_t done = 0;
+  int pg = 0;
+  while (pg < LINES_PER_BLOCK / LINES_PER_PAGE) {
+    int end;
+    if (!(bits & (1u << pg))) {
+      pg++;
+      continue;
+    }
+    for (end = pg; end < LINES_PER_BLOCK / LINES_PER_PAGE && (bits & (1u << end)); end++) {
+    }
+    if (mprotect(b->base + (size_t)pg * PAGE_SIZE, (size_t)(end - pg) * PAGE_SIZE, prot) == 0) {
+      done = (uint8_t)(done | (((1u << end) - 1u) & ~((1u << pg) - 1u)));
+    }
+    pg = end;
+  }
+  return done;
+}
+
+void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi) {
+  int pg;
+  uint8_t bits = 0;
+  if (i >= held_pages_cap) {
+    uint32_t n = held_pages_cap ? held_pages_cap * 2 : 64;
+    while (n <= i) {
+      n *= 2;
+    }
+    held_pages = gc_xrealloc(held_pages, (size_t)n);
+    held_pages_cap = n;
+  }
+  for (pg = 0; pg < LINES_PER_BLOCK / LINES_PER_PAGE; pg++) {
+    int l0 = pg * LINES_PER_PAGE;
+    int l;
+    if (l0 < lo || l0 + LINES_PER_PAGE > hi) {
+      continue;
+    }
+    for (l = l0; l < l0 + LINES_PER_PAGE && !line_live(b, l); l++) {
+    }
+    if (l == l0 + LINES_PER_PAGE) {
+      bits = (uint8_t)(bits | (1u << pg));
+    }
+  }
+  /* One call for each run of such pages. */
+  held_pages[i] = held_pages_protect(b, bits, PROT_NONE);
+}
+
 static void gc_verify_held_check(void) {
   uint32_t i;
   for (i = 0; i < gc_heap.verify_holes_n; i++) {
     const Block *b = gc_heap.verify_holes[i];
     int l;
+    if (i < held_pages_cap && held_pages[i]) {
+      (void)held_pages_protect(b, held_pages[i], PROT_READ | PROT_WRITE);
+      held_pages[i] = 0;
+    }
     for (l = gc_heap.verify_holes_range[i][0]; l < gc_heap.verify_holes_range[i][1]; l++) {
       const uint64_t *w = (const uint64_t *)(b->base + (size_t)l * LINE_SIZE);
       size_t k;
@@ -2683,7 +2771,15 @@ void gc_verify_proof(int full, int holds) {
 void gc_verify_marks_old(void) {
   uint64_t n = gc_heap.committed >> CHUNK_SHIFT;
   uint64_t c;
+  /* The headers are read only on the pages written since the last
+   * verification, when that one checked every mark: a header is young only
+   * if a write to its page made it so (an allocation over a freed line, an
+   * aged copy), and every other header was read there and found old. The
+   * block's state and its start bits, outside the heap, are read for every
+   * mark. */
+  const int clean_ok = vmo_valid && vmo_sd_fresh;
   if (!gc_heap.proof.lines_saved || gc_heap.proof.no_sticky) {
+    vmo_valid = 0;
     return;
   }
   for (c = 0; c < n; c++) {
@@ -2694,9 +2790,22 @@ void gc_verify_marks_old(void) {
     for (k = c * BLOCKS_PER_CHUNK; k < (c + 1) * BLOCKS_PER_CHUNK; k++) {
       const Block *b = &gc_heap.blocks[k];
       const uint64_t *m = &gc_heap.marks[k * START_WORDS];
+      const size_t p0 = (size_t)(b->base - gc_heap.base) / PAGE_SIZE;
       int w;
       for (w = 0; w < START_WORDS; w++) {
         uint64_t bits = m[w];
+        if (!bits) {
+          continue;
+        }
+        if (b->in_use && !(bits & ~b->start[w]) && clean_ok) {
+          /* Every mark of the word is at an object's start: its headers
+           * are read only if their page was written. */
+          size_t pi = p0 + ((size_t)w * 64 * 8) / PAGE_SIZE;
+          if (pi < sd_map_cap && !(sd_map[pi] & SD_BIT)) {
+            vmo_clean += (uint64_t)__builtin_popcountll(bits);
+            continue;
+          }
+        }
         while (bits) {
           int bit = __builtin_ctzll(bits);
           const uint8_t *at = b->base + ((size_t)w * 64 + (size_t)bit) * 8;
@@ -2719,6 +2828,7 @@ void gc_verify_marks_old(void) {
       }
     }
   }
+  vmo_valid = 1;
 }
 
 /* The sticky full collection's mark is done (gc_collect, after the late

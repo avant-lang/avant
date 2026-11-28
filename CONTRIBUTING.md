@@ -74,6 +74,7 @@ AVANT_COMPILER=./bin/avant-c-llvm ./bin/avant-c-llvm test
 - For the compiler's suite, `--junit PATH` writes one case per check, with durations; output is printed per file as each finishes, and the summary totals the run.
 - The compiler's own coverage report is an instrumented compiler build's hit file, written once after the processes updating it finish; it is not `avant test --coverage`, which reports the tests.
 - Goldens live in `tests/goldens/`.
+- Under `AVANT_GC_STRESS=1` (a young collection before every allocation) an object is young, and moved, only at its first two collections, so a runtime function that keeps an argument without its handle reads a stale copy only when the argument was made by one of the last two allocations. `AVANT_GC_STRESS_AGE=N` (2 to 255, read only with the stress mode) keeps every object young through its first N collections, each one a move: a run of the suite or of one program under it meets a missing handle for an argument made by any of the last N allocations. `tests/cases/test_gc_checks.av` (`ffi/stress_age.av`) checks that each collection moves the object.
 
 ## Checking a change
 
