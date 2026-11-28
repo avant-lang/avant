@@ -148,6 +148,7 @@ fn test_main(c: Checks) {
   job_cases(c, compiler, root, dir, so)
   blocked_cases(c, compiler, root, dir)
   checked_cases(c, compiler, root, dir)
+  c_free_cases(c, compiler, root, dir)
   for k in 0..jobs.size {
     err = log_text("${dir}/r${k}/err")
     fired = fs.exists("${dir}/r${k}/faults.log")
@@ -215,6 +216,30 @@ fn blocked_cases(c: Checks, compiler: String, root: String, dir: String) {
     } else {
       c.eq_int(code, 143, "SIGTERM ends a program whose stdout is blocked")
     }
+  }
+}
+
+// A String a C function returned, handed back to C's free: the program's
+// copy, which C never allocated. Today the C library ends the program
+// with its own message (SIGABRT); under the address runtime its free
+// writes below the block and the fault handler names a segmentation
+// fault. What the program printed before is kept either way.
+fn c_free_cases(c: Checks, compiler: String, root: String, dir: String) {
+  bin = "${dir}/c_free_string"
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/c_free_string.av", bin, "${dir}/c_free_string.log"), 0, "the C free program compiles")
+  w = "${dir}/cfree"
+  mkdir_p(w)
+  _ = run_out("/bin/sh", ["-c", "${bin} > ${w}/out 2> ${w}/err; echo $? > ${w}/status"], "${w}/sh.log")
+  code = log_text("${w}/status").strip().to_i() ?? -1
+  err = log_text("${w}/err")
+  c.eq_str(log_text("${w}/out"), "copied: handed back\n", "a String handed back to C's free: the output before it is kept")
+  san = process.env("AVANT_RUNTIME_SANITIZE") ?? ""
+  if san == "address" {
+    c.expect(code == 139 && err.contains("avant runtime: segmentation fault in main on the main thread"), "a String handed back to C's free: the address runtime's free faults: status ${code}: ${err}")
+  } else if san == "thread" {
+    c.expect(code != 0, "a String handed back to C's free ends the program")
+  } else {
+    c.expect(code == 134 && err.contains("free(): invalid pointer"), "a String handed back to C's free: the C library ends the program: status ${code}: ${err}")
   }
 }
 

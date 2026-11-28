@@ -187,6 +187,7 @@ skip_reason() { # PATH -> prints a reason when the program is excluded
     tests/fixtures/threads/parallel_trap_order.av) echo "its bodies' trap lines come in the order they trapped in time; the .parallel's own line is checked per pool size by tests/cases/test_task_results.av" ;;
     tests/fixtures/ffi/full_poison.av) echo "a stale read whose output names the mode, run per mode by tests/cases/test_gc_checks.av" ;;
     tests/fixtures/ffi/poison_held.av) echo "stops under the verifier by design and needs its own C half, run per mode by tests/cases/test_gc_checks.av" ;;
+    tests/fixtures/os/c_free_string.av) echo "hands C's free a pointer C never allocated, so how it ends is the C library's or the sanitizer's; checked per runtime by tests/cases/test_os_faults.av" ;;
     tests/fixtures/llvm/tiles.av) echo "prints how many NaN outputs differ in sign or payload, which depends on the build mode and CPU level; run per level and mode by tests/cases/test_loop_tiles.av" ;;
   esac
 }
