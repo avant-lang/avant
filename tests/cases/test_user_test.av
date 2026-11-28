@@ -496,10 +496,12 @@ fn test_user_test(c: Checks) {
 
     // A test file that hangs held the run until the job's own limit with
     // no line naming it. --file-limit (or AVANT_TEST_FILE_LIMIT) stops a
-    // test process that runs past it (TERM to its group, KILL five seconds
-    // later), fails its file with the limit in the FAIL line and the JUnit
-    // failure, and the runner names the processes running past the report
-    // interval meanwhile; a file that ends in time is not touched.
+    // test process whose tree has not moved for the limit (here, less than
+    // the stall time) or has used it in CPU time (TERM to its group, KILL
+    // five seconds later), fails its file with the reason in the FAIL line
+    // and the JUnit failure, and the runner names the processes running
+    // past the report interval meanwhile; a file that ends in time is not
+    // touched. The hung file sleeps: nothing of it moves.
     mkdir_p("${root}/hung/tests")
     _ = fs.write("${root}/hung/avant.toml", "[package]\nname = \"hung\"\nversion = \"0.1.0\"\n")
     _ = fs.write("${root}/hung/tests/test_hang.av", "import std.time\n\nfn main: Int {\n  time.sleep_ms(600000)\n  0\n}\n")
@@ -513,17 +515,32 @@ fn test_user_test(c: Checks) {
     c.eq_int(ut_sh(hang_sh, hang_rc), 0, "file limit: the runs end")
     hung_text = fs.read("${root}/hung.log") ?? ""
     c.eq_str((fs.read("${root}/hung-flag.rc") ?? "").strip(), "1", "file limit: a hung file fails the run")
-    c.expect(ut_has(hung_text, "FAIL tests/test_hang.av: ") && ut_has(hung_text, " timed out after 12 s (--file-limit)\n"), "file limit: the FAIL line names the file and the limit")
+    c.expect(ut_has(hung_text, "FAIL tests/test_hang.av: ") && ut_has(hung_text, " did not move for 12 s (--file-limit)\n"), "file limit: the FAIL line names the file and the limit")
     c.expect(ut_has(hung_text, "ok tests/test_quick.av\n"), "file limit: the file that ends in time passes")
     c.expect(ut_has(hung_text, "1 failed, 1 passed"), "file limit: the total counts the hung file once")
     c.expect(ut_has(hung_text, "avant test: still running, ") && ut_has(hung_text, "tests/test_hang.av ("), "file limit: the runner names the process still running")
     c.expect(ut_read_ms("${root}/hung-flag.secs") >= 0 && ut_read_ms("${root}/hung-flag.secs") < 120, "file limit: the run ends within the limit and the grace, not at the file's own end")
     hung_xml = fs.read("${root}/hung.xml") ?? ""
-    c.expect(ut_has(hung_xml, " timed out after 12 s (--file-limit)\">"), "file limit: the JUnit failure says how the file ended")
+    c.expect(ut_has(hung_xml, " did not move for 12 s (--file-limit)\">"), "file limit: the JUnit failure says how the file ended")
     c.eq_str((fs.read("${root}/hung-env.rc") ?? "").strip(), "1", "file limit: AVANT_TEST_FILE_LIMIT stops a hung file too")
-    c.expect(ut_has(fs.read("${root}/hung-env.log") ?? "", "FAIL tests/test_hang.av: ") && ut_has(fs.read("${root}/hung-env.log") ?? "", " timed out after 10 s (--file-limit)\n"), "file limit: the environment's limit is the one named")
+    c.expect(ut_has(fs.read("${root}/hung-env.log") ?? "", "FAIL tests/test_hang.av: ") && ut_has(fs.read("${root}/hung-env.log") ?? "", " did not move for 10 s (--file-limit)\n"), "file limit: the environment's limit is the one named")
     c.eq_str((fs.read("${root}/hung-bad.rc") ?? "").strip(), "1", "file limit: a limit that is not a number is an error")
     c.expect(ut_has(fs.read("${root}/hung-bad.log") ?? "", "--file-limit needs a number of seconds"), "file limit: the error says what it needs")
+
+    // A test whose child spins: the limit counts the CPU time of the test
+    // process's whole tree, so the child's is counted, and the file stops
+    // once the tree has used the limit; on a machine so loaded that the
+    // tree gets less than a quarter of a CPU, the clock's bound (four times
+    // the limit) stops it first, with its own words.
+    mkdir_p("${root}/spin/tests")
+    _ = fs.write("${root}/spin/avant.toml", "[package]\nname = \"spin\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/spin/tests/test_spin.av", "import std.process\n\nfn main: Int {\n  _ = process.run(\"sh\", [\"-c\", \"while :; do :; done\"])\n  0\n}\n")
+    spin_rc = "${root}/spin.rc"
+    spin_sh = "#!/bin/sh\ncd ${ut_quote(root)}/spin || exit 9\n${clear_gc} ${ut_quote(compiler)} test --file-limit 6 > ${ut_quote(root)}/spin.log 2>&1; echo $? > ${ut_quote(root)}/spin-flag.rc\necho 0 > ${ut_quote(spin_rc)}\n"
+    c.eq_int(ut_sh(spin_sh, spin_rc), 0, "file limit: the spinning run ends")
+    spin_text = fs.read("${root}/spin.log") ?? ""
+    c.eq_str((fs.read("${root}/spin-flag.rc") ?? "").strip(), "1", "file limit: a spinning file fails the run")
+    c.expect(ut_has(spin_text, "FAIL tests/test_spin.av: the test process used 6 s of CPU time (--file-limit)\n") || ut_has(spin_text, "FAIL tests/test_spin.av: the test process timed out after 24 s, four times --file-limit\n"), "file limit: a spinning child's CPU time stops its test")
 
     // The slices of a run with --shard I/N --skip-exclusive and the run of
     // --only-exclusive together are every file once (the gate splits its

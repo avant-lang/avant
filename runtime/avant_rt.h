@@ -830,6 +830,9 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
 avant_int avant_job_wait(void);
 avant_int avant_job_wait_for(avant_int ms);
 avant_int avant_job_stop(avant_int pid, avant_int sig);
+avant_int avant_job_tree_scan(void);
+avant_int avant_job_tree_cpu_ms(avant_int pid);
+avant_int avant_job_tree_mark(avant_int pid);
 avant_int avant_job_status(void);
 avant_int avant_job_signal(void);
 avant_int avant_job_user_us(void);
