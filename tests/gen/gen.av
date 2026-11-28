@@ -1316,6 +1316,10 @@ class Gen {
   }
 
   fn decl(t: Int) {
+    _ = decl_named(t)
+  }
+
+  fn decl_named(t: Int): String {
     name = fresh("v")
     e = expr(t, 3)
     if t == t_str {
@@ -1335,6 +1339,7 @@ class Gen {
     }
     line("${name}: ${type_name(t)} = ${e}")
     _ = declare(name, t)
+    name
   }
 
   fn decl_type: Int {
@@ -1367,9 +1372,9 @@ class Gen {
       bind_stmt()
     } else if r < 69 {
       for_range_stmt()
-    } else if r < 73 {
-      walk_stmt()
     } else if r < 75 {
+      walk_stmt()
+    } else if r < 76 {
       while_stmt()
     } else if r < 78 {
       switch_stmt()
@@ -1764,20 +1769,24 @@ class Gen {
       for_range_stmt()
       return
     }
-    r = rng.below(6)
+    // An array of structs walked in place and a hash walked are each a
+    // quarter of the walks; one is declared first when none is in scope.
+    r = rng.below(4)
     if r == 0 {
       v = pick_var(t_apt, false)
-      if v.size > 0 {
-        walk_struct(v)
-        return
+      if v.size == 0 {
+        v = decl_named(t_apt)
       }
+      walk_struct(v)
+      return
     }
     if r == 1 {
       v = pick_var(t_hsi, false)
-      if v.size > 0 {
-        walk_hash(v)
-        return
+      if v.size == 0 {
+        v = decl_named(t_hsi)
       }
+      walk_hash(v)
+      return
     }
     if r == 2 {
       v = pick_var(t_ai, false)
@@ -2127,7 +2136,9 @@ class Gen {
     }
     f = fns[cands[rng.below(cands.size)]]
     self.has_tasks = true
-    r = rng.below(3)
+    // Half of these are a .parallel (the generated function of one Int,
+    // else the prelude's pmix), a quarter each one spawn and a loop of them.
+    r = rng.below(4)
     if r == 0 {
       feat("spawn")
       h = fresh("h")
@@ -2158,7 +2169,19 @@ class Gen {
       self.ind -= 1
       line("}")
     } else {
-      if f.params.size == 1 && f.params[0] == t_int {
+      if !(f.params.size == 1 && f.params[0] == t_int) && rng.chance(80) {
+        // The prelude's pure function of one Int, when no generated one
+        // takes a single Int: .parallel in about a third of the tasks.
+        feat("parallel")
+        xs = pick_var(t_ai, false)
+        if xs.size == 0 {
+          xs = arr_lit(t_int, 1)
+        }
+        y = fresh("v")
+        x = fresh("x")
+        line("${y} = ${xs}.parallel (${x}) { pmix(${x}) }")
+        line("puts(show_ints(${y}))")
+      } else if f.params.size == 1 && f.params[0] == t_int {
         feat("parallel")
         xs = pick_var(t_ai, false)
         if xs.size == 0 {
@@ -2179,6 +2202,23 @@ class Gen {
         line("puts(\"task \${${h}.join() ?? ${default_of(f.ret)}}\")")
       }
     }
+  }
+
+  fn first_hash_tasks {
+    feat("first-hash-tasks")
+    self.has_tasks = true
+    fh = fresh("fh")
+    i = fresh("i")
+    c = fresh("c")
+    h = fresh("h")
+    line("${fh}: Array(JoinHandle(String)) = []")
+    line("for ${i} in 0..${rng.range(2, 8)} {")
+    line("  ${c} = ${i}")
+    line("  ${fh}.push(spawn { first_keys(${c}, ${rng.range(0, 99)}, ${rng.range(50, 900)}) })")
+    line("}")
+    line("for ${h} in ${fh} {")
+    line("  puts(\"keys \${${h}.join() ?? \"?\"}\")")
+    line("}")
   }
 
   fn plain_params(f: FnSig): Bool {
@@ -2815,6 +2855,13 @@ class Gen {
     self.ind = 1
     self.stmts_left = rng.range(25, 70)
     open_scope()
+    // In about a third of the programs, the process's first String-keyed
+    // hashes and sets are made by tasks started together: a table made
+    // under one thread's view of the hash state and read under another's
+    // shows as a wrong count.
+    if rng.chance(33) {
+      first_hash_tasks()
+    }
     // A churn every few statements: every program collects in every
     // collector mode, again and again, while what it built is live (a
     // young collection between a container's birth and a store into it,
@@ -2938,6 +2985,8 @@ class Gen {
     b.push_str("fn show_grid(g: Array(Array(Int))): String {\n  parts: Array(String) = []\n  for row in g {\n    parts.push(show_ints(row))\n  }\n  \"[\${parts.join(\",\")}]\"\n}\n\n")
     b.push_str("fn show_hsb(h: Hash(String, Bag)): String {\n  parts: Array(String) = []\n  for k, b in h {\n    parts.push(\"\${k}=\${show_bag(b)}\")\n  }\n  \"{\${parts.join(\",\")}}\"\n}\n\n")
     b.push_str("fn churn(n: Int, seed: Int): Int {\n  keep: Array(String) = []\n  acc = 0\n  for i in 0..n {\n    s = \"\${seed}-\${i}.\".repeat(200 + i % 300)\n    acc = (acc &* 31) &+ s.size\n    if i % 64 == 0 {\n      keep.push(s)\n    }\n  }\n  acc &+ keep.size\n}\n\n")
+    b.push_str("fn pmix(n: Int): Int {\n  ((n &* 40503) &+ kc0) % 1009\n}\n\n")
+    b.push_str("fn first_keys(c: Int, s: Int, n: Int): String {\n  h = Hash(String, Int).new()\n  st = Set(String).new()\n  for i in 0..n {\n    k = \"k\${((i &* 7) &+ c) % 13}-\${s % 5}\"\n    h.inc(k, 1)\n    _ = st.add(k)\n  }\n  ks = h.keys()\n  ks.sort()\n  b = Buf.new()\n  for k in ks {\n    b.push_str(\"\${k}=\${h[k] ?? 0};\")\n  }\n  \"\${h.size}/\${st.size}/\${b.to_s()}\"\n}\n\n")
     b.push_str("fn show_pt(p: Pt): String {\n  \"(\${p.x},\${p.y},\${p.tag})\"\n}\n\n")
     b.push_str("fn show_bag(b: Bag): String {\n  \"\${b.name}:\${b.n}:\${show_ints(b.items)}\"\n}\n\n")
     b.to_s()
