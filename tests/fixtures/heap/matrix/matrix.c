@@ -60,3 +60,50 @@ void mx_unpin(void) {
   avant_unpin(mx_pinned);
   mx_pinned = 0;
 }
+
+/* The complete collections so far (avant_gc_stats, avant_rt.h: seven
+ * counters, the full collections third). */
+typedef struct {
+  uint64_t collections, young, full, allocated, copied, live, peak;
+} MxStats;
+
+void avant_gc_stats(MxStats *out);
+
+int64_t mx_fulls(void) {
+  MxStats s;
+  avant_gc_stats(&s);
+  return (int64_t)s.full;
+}
+
+/* A young collection, then allocations nothing keeps (Bytes objects)
+ * until the young budget's room is G bytes or a little more (below
+ * G + 16): the next allocations meet the budget's young collection at a
+ * place the cell chooses. It stops when an allocation does not count
+ * (mature allocation, or no young generation). */
+extern uint64_t avant_nursery_held;
+extern uint64_t avant_young_bytes;
+void *avant_alloc(uint64_t nbytes, uint32_t type_id);
+void avant_gc_collect_young(void);
+
+static int mx_room_over(uint64_t lim) {
+  return avant_young_bytes > avant_nursery_held && avant_young_bytes - avant_nursery_held >= lim;
+}
+
+void mx_young_gap(int64_t g) {
+  avant_gc_collect_young();
+  (void)avant_alloc(8, 0);
+  while (mx_room_over((uint64_t)g + 8192)) {
+    uint64_t was = avant_nursery_held;
+    (void)avant_alloc(4096, 0);
+    if (avant_nursery_held <= was) {
+      return;
+    }
+  }
+  while (mx_room_over((uint64_t)g + 16)) {
+    uint64_t was = avant_nursery_held;
+    (void)avant_alloc(8, 0);
+    if (avant_nursery_held <= was) {
+      return;
+    }
+  }
+}

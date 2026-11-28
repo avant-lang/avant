@@ -29,8 +29,15 @@
 #              marks, its remembered-set insertions and the barrier's own
 #              slow-path decisions (avant_gc_remset.c, the young trace's
 #              carded scans in avant_gc_sticky.c), each with what it
-#              protects. A table entry that no longer matches its function
-#              stops the tool (the table is stale).
+#              protects. An entry names its line by its function and a
+#              pattern of tokens, so an edit that renames a variable, reads
+#              the header's flags another way (h->flags, a local copy,
+#              avant_hdr_flags(h)) or wraps the line leaves it valid; an
+#              entry whose pattern matches nothing or more than one place
+#              in its function stops the tool (the table is stale or
+#              ambiguous), and tests/cases/test_heap_matrix.av lists the
+#              sites, so a source change that stales an entry fails the
+#              suite where it is made.
 #   root       each AVANT_GC_ROOT(I, &x) there, registered for a dummy
 #              instead (slot I exists, x is not rooted); each
 #              avant_gc_add_root, given the dummy's address; each
@@ -46,9 +53,18 @@
 #              test) and of compiler/mir/fresh.av's barrier before an
 #              initialize, and each barrier statement compiler/mir/'s
 #              lowering inserts (b.barrier, b.barrier_at), removed.
+#   atomic     a table, as card's: the accesses a mutator makes to a word
+#              another thread may change meanwhile (a header's flag bits,
+#              the committed size, a block's start word; the runtime's in
+#              the barriers, the pins and the allocation, the compiler's in
+#              its inline barrier, push, pop, allocation and safepoint
+#              poll), each made a plain access. On one thread it changes
+#              nothing, so the kind's detector is tsan (below).
 # An ID is KIND.UNIT.FUNCTION.N (N: the site's place among the function's
 # sites of that kind) or KIND.NAME for a table entry: it stays the same
-# while the function keeps its sites, whatever lines move.
+# while the function keeps its sites, whatever lines move; the list's last
+# field is the site's line, so a call added before another in the same
+# function (which renumbers N) shows as a changed line for that ID.
 #
 # prepare builds PLANT_DIR (default $SCRATCH/plant; with neither set the
 # tool stops rather than use /tmp):
@@ -107,13 +123,13 @@
 #              verify,stress with --only for the cells whose holder is not
 #              young (*__old__young, *__large__young, *__pinned__young,
 #              *__tenured__young), *__survivor__old, *__mature* (rounds run
-#              while the thread allocates mature), calls_* (runtime calls on
+#              while the thread allocates mature), calls_*, xcalls_*, handles_*, tasks_*, bufx_*, big_*, huge_* (runtime calls on
 #              just-made young arguments), views_* and *method* (a struct
 #              method's store into its receiver): the verifier finds a
 #              lost barrier nearly free, the stress mode a lost root or scope
 #              (a root or scope plant runs the stress mode alone).
 #              Skipped for a unit no matrix program reaches (avant_http.c,
-#              avant_json.c, avant_sys.c, avant_os.c, avant_io.c).
+#              avant_json.c, avant_os.c).
 #   mature-matrix  only the *__mature* cells, verify then stress (skipped as
 #              quick-matrix is).
 #   matrix     the whole matrix, --modes PLANT_MATRIX_MODES (default all).
@@ -140,6 +156,13 @@
 #              PLANT_GEN_SEED) with GEN_COMPILER, GEN_REDUCE=0 and GEN_JOBS;
 #              a disagreement kills; with PLANT_GEN_KINDS (a comma list of kinds) it
 #              runs only for those kinds' plants and is skipped for others
+#   tsan       ThreadSanitizer: tools/san-suite.sh's thread mode, its
+#              build and suite steps (the threaded files), with the plant's
+#              runtime instrumented, built in a copy of the plant's runtime
+#              sources; a plant of the compiler's code runs with the
+#              programs' code instrumented too (SAN_SUITE_CODE=1); red when
+#              a program misbehaves or a report is left. For the atomic
+#              kind only (PLANT_TSAN_KINDS to choose), skipped for others.
 #   own-tests  the suite's files of the planted site's own unit (a table in
 #              tools/plant.py: avant_http.c the HTTP files, avant_hash.c the
 #              hash files, ...; a collector unit or an emitter plant

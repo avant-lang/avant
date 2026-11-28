@@ -13,12 +13,14 @@ cells of a primitive).
     python3 tools/heap-matrix.py --list    one line per cell: NAME KIND PRIM STATE AGE
                                            (NAME is KIND_PRIM__STATE__AGE)
     python3 tools/heap-matrix.py --na      the cells left out, with the reason
+    python3 tools/heap-matrix.py --stderr-ok  PROGRAM<TAB>PREFIX: the stderr lines a
+                                           primitive's program writes by design
     python3 tools/heap-matrix.py run OUT [--modes M,M|all] [--only GLOB]...
                                            compile every program and run every
                                            cell (or those whose name matches a
                                            GLOB) in
                                            each mode (default verify,stress;
-                                           all: plain, verify, stress, young,
+                                           all: plain, verify, stress, age, young,
                                            nursery); tools/heap-matrix.sh is
                                            this command
 
@@ -1088,6 +1090,387 @@ fn keep(b: Box, m: Array(Int), c: Int, got: String) {
 }
 """
 
+XCALLS_DECL = """// The runtime's exported calls a program reaches only through a lib
+// declaration of its own (no library or lowering calls them), and
+// libc's strchr, whose result points inside the String it was given.
+lib rtb {
+  fun avant_buf_set_ident(b: Buf, n: Int)
+  fun avant_buf_set_size(b: Buf, n: Int)
+  fun avant_buf_fill_appends(b: Buf, d: Array(Int), s: Array(Int), l: Array(Int), e: Array(Int), n: Int)
+  fun avant_buf_copy_ranges(dst: Buf, src: Buf, d: Array(Int), s: Array(Int), l: Array(Int), n: Int)
+  fun avant_fs_copy(src: String, dst: String): Int
+}
+
+lib cstr {
+  fun strchr(s: String, c: Int32): String
+  fun getpid: Int32
+}
+
+fn ints2(a: Int, b: Int): Array(Int) {
+  xs: Array(Int) = [a, b]
+  xs
+}
+
+// One fill_appends of two entries on a Buf with no storage: entry 0
+// writes byte 33 at 0 (its growth collects), entry 1 byte 34 at 1, its
+// numbers read from the arrays after the growth. W names the argument
+// made again just before the call (0 the Buf, 1 to 4 the arrays).
+fn fill_one(w: Int): String {
+  g = Buf.new()
+  d = ints2(0, 1)
+  s = ints2(0, 0)
+  l = ints2(0, 0)
+  x = ints2(33, 34)
+  if w == 0 {
+    g = Buf.new()
+  } else if w == 1 {
+    d = ints2(0, 1)
+  } else if w == 2 {
+    s = ints2(0, 0)
+  } else if w == 3 {
+    l = ints2(0, 0)
+  } else {
+    x = ints2(33, 34)
+  }
+  rtb.avant_buf_fill_appends(g, d, s, l, x, 2)
+  rtb.avant_buf_set_size(g, 2)
+  g.to_s()
+}
+
+// One copy_ranges of two one-byte ranges from "ab" into a Buf with no
+// storage: range 0's growth collects, range 1 is read from the arrays
+// and the source after it. W names the argument made again just before
+// the call (0 the destination, 1 the source, 2 to 4 the arrays).
+fn copy_one(w: Int): String {
+  g = Buf.new()
+  f = "ab".bytes.to_buf()
+  d = ints2(0, 1)
+  s = ints2(0, 1)
+  l = ints2(1, 1)
+  if w == 0 {
+    g = Buf.new()
+  } else if w == 1 {
+    f = "ab".bytes.to_buf()
+  } else if w == 2 {
+    d = ints2(0, 1)
+  } else if w == 3 {
+    s = ints2(0, 1)
+  } else {
+    l = ints2(1, 1)
+  }
+  rtb.avant_buf_copy_ranges(g, f, d, s, l, 2)
+  rtb.avant_buf_set_size(g, 2)
+  g.to_s()
+}
+
+"""
+
+
+HANDLES_DECL = """
+struct Entry {
+  name: String
+  n: Int
+}
+
+struct Key {
+  s: String
+  i: Int
+}
+
+// A key with its own equality and hash. A hot key's hash makes a young
+// collection, so the runtime call that hashes it may move a hash made
+// just before the call; the table never stores a hot key.
+struct CKey {
+  s: String
+  i: Int
+  hot: Bool
+
+  fn equals(other: CKey): Bool {
+    self.i == other.i
+  }
+
+  fn hash(h: Hasher) {
+    if self.hot {
+      mx.avant_gc_collect_young()
+    }
+    h.add(self.i)
+  }
+}
+
+// The region in which nothing collects (the runtime's entries for user
+// C): an object made and filled inside it is still young, with no
+// collection since its birth, when the region ends, so the call that
+// follows is the first to move it.
+lib rgn {
+  fun avant_gc_defer_enter
+  fun avant_gc_defer_leave
+}
+
+"""
+
+TASKS_DECL = """
+// N small dead objects, a fixed count in every mode: what is made after
+// them lies in another block than what was made before.
+fn pad(n: Int): Int {
+  t = 0
+  for i in 0..n {
+    x = Node.new()
+    if _ = x.next {
+      t += 2
+    } else {
+      t += 1
+    }
+  }
+  t
+}
+
+fn pick(xs: Array(Int), i: Int): Int {
+  xs[i]
+}
+
+// A joined task's trap: its text and site, as the join reports them.
+fn trap_of(t: JoinHandle(Int)): String {
+  v = t.join() else e {
+    return "${e.what}|${e.site}"
+  }
+  "value ${v}"
+}
+
+// The value a task gives through RES, or "bad" when it gives none
+// within about a second.
+fn await_one(res: sync.Mutex(Array(String))): String {
+  for i in 0..500 {
+    n = res.with((rs): Int {
+      rs.size
+    })
+    if n > 0 {
+      return res.with((rs): String {
+        rs[0]
+      })
+    }
+    time.sleep_ms(2)
+  }
+  "bad"
+}
+
+// The watchdog of a round whose task may be left waiting on a gate for
+// good: unless the round tells FIN it is done within a few seconds, the
+// program stops (status 3) instead of hanging.
+fn watch(fin: sync.Mutex(Array(Int))): JoinHandle(Int) {
+  spawn {
+    n = 0
+    i = 0
+    while n == 0 && i < 1500 {
+      n = fin.with((d): Int {
+        d.size
+      })
+      if n == 0 {
+        time.sleep_ms(2)
+      }
+      i += 1
+    }
+    if n == 0 {
+      puts("bad: a task waiting on a gate never went on")
+      exit(3)
+    }
+    n
+  }
+}
+"""
+
+FILL_CK = "  for i in 0..4 {\n    h[CKey { s: \"k${c + i}\", i: c + i, hot: false }] = lv(c + i)\n  }\n"
+
+# Long young Strings (large objects of their own, past the size from
+# which a buffer of scalars is one): the model's -(K + 1) stands for
+# big(K); the container's other elements are v(K).
+BIG_MAKE = """fn pad(n: Int): String {
+  "x".repeat(n)
+}
+
+fn big(k: Int): String {
+  "${v(k)}-${pad(7000)}"
+}
+
+// The young big element joins the container by a concat of a fresh
+// array, in a function of its own, so that no slot of the caller names
+// it or the array afterwards: only the container's buffer does.
+fn add_big(xs: Array(String), k: Int) {
+  zs: Array(String) = [big(k)]
+  xs.concat(zs)
+}
+
+fn make(n: Int): Box {
+  xs: Array(String) = []
+  for i in 0..n {
+    xs.push(v(i))
+  }
+  Box.new(xs)
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(i)
+  }
+  m
+}
+
+fn want(k: Int): String {
+  if k < 0 {
+    return big(-k - 1)
+  }
+  v(k)
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size && xs[i] != want(m[i]) {
+      bad += 1
+    }
+  }
+  bad
+}
+"""
+
+# A young String of 1 MiB and more (a buffer a full collection the
+# growth trigger runs leaves young, remembering its holders): the
+# model's -(K + 1) stands for huge(K). mx_fulls (matrix.c) counts the
+# complete collections.
+HUGE_MAKE = """lib mxk {
+  fun mx_fulls: Int
+}
+
+fn hpad: String {
+  "h".repeat(1100000)
+}
+
+fn huge(k: Int): String {
+  "${v(k)}-${hpad()}"
+}
+
+// The huge element stored into element J in a function of its own, so
+// that no slot of the caller names it afterwards: only the container's
+// buffer does.
+fn put_huge(b: Box, j: Int, k: Int) {
+  b.c[j] = huge(k)
+}
+
+// Allocation in the mature space until a complete collection runs: the
+// collection the growth trigger asks for (no explicit one), which
+// leaves a young buffer of 1 MiB or more young.
+fn full_by_growth {
+  f = mxk.mx_fulls()
+  mx.avant_alloc_in_mature(1)
+  i = 0
+  while i < 64 && mxk.mx_fulls() == f {
+    _ = junk(20000)
+    i += 1
+  }
+  mx.avant_alloc_in_mature(0)
+}
+
+fn mature_run: Bool {
+  args = process.args()
+  args.size > 1 && (args[1] == "mature" || args[1] == "mature_large")
+}
+
+fn make(n: Int): Box {
+  xs: Array(String) = []
+  for i in 0..n {
+    xs.push(v(i))
+  }
+  Box.new(xs)
+}
+
+fn model0(n: Int): Array(Int) {
+  m: Array(Int) = []
+  for i in 0..n {
+    m.push(i)
+  }
+  m
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  bad = 0
+  if xs.size != m.size {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < m.size {
+      if m[i] >= 0 && xs[i] != v(m[i]) {
+        bad += 1
+      }
+      if m[i] < 0 && (xs[i].size != 1100000 + v(-m[i] - 1).size + 1 || !xs[i].starts_with("${v(-m[i] - 1)}-hh")) {
+        bad += 1
+      }
+    }
+  }
+  bad
+}
+"""
+
+# A directory listing (the runtime fills a fresh array: its buffer, then
+# each name) of a directory whose names do not change while the program
+# runs; the check compares the container with a new listing. mx_young_gap
+# (matrix.c) leaves the young budget G bytes short of full, so that the
+# listing's own allocations meet the young collection where the cell
+# wants it: G of 32 or less, at the buffer's allocation (the array object
+# made just before it is promoted, then names the young buffer); G a
+# little more than the array object and its buffer, at the first name's.
+DIRS_MAKE = """lib mxd {
+  fun mx_young_gap(g: Int)
+}
+
+fn dir: String {
+  "/proc/self"
+}
+
+fn listing: Array(String) {
+  fs.list(dir()) ?? ["none"]
+}
+
+fn make(n: Int): Box {
+  Box.new(listing())
+}
+
+fn model0(n: Int): Array(Int) {
+  [0]
+}
+
+fn check(b: Box, m: Array(Int)): Int {
+  xs = b.c
+  ys = listing()
+  bad = 0
+  if xs.size != ys.size || xs.size < 2 {
+    bad += 1000
+  }
+  for i in 0..xs.size {
+    if i < ys.size && xs[i] != ys[i] {
+      bad += 1
+    }
+  }
+  bad
+}
+
+// The budget's edge where the mode has one (not under the stress mode,
+// whose every allocation collects, nor with the nursery off).
+fn edge_mode: Bool {
+  if stressed() {
+    return false
+  }
+  if n = process.env("AVANT_NURSERY") {
+    return n != "0"
+  }
+  true
+}
+"""
+
 J = "  j = (r * 5 + 1) % b.c.size\n"
 
 KINDS = {
@@ -1151,6 +1534,8 @@ KINDS = {
                         J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  b.c.reserve(b.c.size * 2 + 8)\n", {}),
             "delete_if": ("an element store, then delete_if of another element (the rest move down)",
                           J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  d = m[(j + 1) % m.size]\n  ds = v(d)\n  b.c.delete_if((s) { s == ds })\n  m.delete_if((p) { p == d })\n", {}),
+            "build_return": ("an element store, then the container replaced by an Array(String).new(n, block) whose block gives each element by a return (under mature allocation the new buffer is born old, and its stores' barrier alone remembers it)",
+                             J + "  b.c[j] = elem(c, olds)\n  m[j] = c\n  xs = b.c\n  b.c = Array(String).new(xs.size, (i) {\n    if i < 0 {\n      return \"\"\n    }\n    return xs[i]\n  })\n", {}),
         },
     },
     "ent": {
@@ -1193,6 +1578,8 @@ KINDS = {
                        "  ys: Array(Entry) = []\n  ys.push(Entry { name: elem(c, olds), n: c })\n  b.c.concat(ys)\n  m.push(c)\n", {}),
             "dup": ("an element store, then the container replaced by its dup",
                     J + "  b.c[j] = Entry { name: elem(c, olds), n: c }\n  m[j] = c\n  b.c = b.c.dup()\n", {}),
+            "push_fresh": ("the container replaced by a fresh array that one push fills with its first element (the push grows the empty array: under mature allocation the new buffer is born old, and the push's own barrier alone remembers it)",
+                           "  ys: Array(Entry) = []\n  ys.push(b.c[0])\n  b.c = ys\n  k = m[0]\n  m.clear()\n  m.push(k)\n", {}),
         },
     },
     "uni": {
@@ -1283,6 +1670,8 @@ KINDS = {
                      "  for i in 0..40 {\n    k = 700000 + r * 100 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
             "compact": ("deletes, then stores under new struct keys",
                         "  for i in 0..m.size / 2 {\n    k = (r * 7 + i * 3) % 700000\n    _ = b.c.delete(key(k))\n    _ = m.delete(k)\n  }\n  for i in 0..12 {\n    k = 700000 + r * 100 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n  }\n", {}),
+            "grow_until": ("stores under new struct keys until the table grows into new buffers (in the first two rounds; under mature allocation a large container's new key buffer is born old, and the moved entries' own barriers alone mark its cards)",
+                           "  a = mx.mx_addr(b, target())\n  i = 0\n  lim = 1\n  if r < 2 {\n    lim = 5000\n  }\n  while i < lim && (i == 0 || mx.mx_addr(b, target()) == a) {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = elem(c, olds)\n    m[k] = c\n    i += 1\n  }\n", {}),
         },
     },
     "hse": {
@@ -1297,6 +1686,8 @@ KINDS = {
                         "  k = (r * 5 + 1) % m.size\n  b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n  m[k] = c\n", {}),
             "grow": ("stores of struct values under many new keys (the table grows)",
                      "  for i in 0..40 {\n    k = 700000 + r * 100 + i\n    b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n    m[k] = c\n  }\n", {}),
+            "grow_until": ("stores of struct values under new keys until the table grows into new buffers (in the first two rounds; under mature allocation a large container's new value buffer is born old, and the growth's one barrier of the whole buffer alone counts its cards)",
+                           "  a = mx.mx_addr(b, target())\n  i = 0\n  lim = 1\n  if r < 2 {\n    lim = 5000\n  }\n  while i < lim && (i == 0 || mx.mx_addr(b, target()) == a) {\n    k = 700000 + r * 10000 + i\n    b.c[key(k)] = Entry { name: elem(c, olds), n: c }\n    m[k] = c\n    i += 1\n  }\n", {}),
         },
     },
     "huk": {
@@ -1377,6 +1768,95 @@ KINDS = {
                        '  k = lv(c)\n  h = Hash(String, String).new()\n  h[k] = lv(c)\n  n = Hash(String, Int).new()\n  _ = n.inc(k)\n  _ = n.inc(lv(c))\n  if (n[k] ?? 0) == 2 {\n    keep(b, m, c, h[lv(c)] ?? "")\n  }\n', {}),
             'slice_push': ('push_slice of a young String into a Buf',
                        '  t = "pre-${lv(c)}-post"\n  g = Buf.new()\n  g.push_slice(t, 4, t.size - 5)\n  keep(b, m, c, g.to_s())\n', {}),
+            'buf_filled': ('Buf.new(n, byte), its storage allocated after the Buf (a handle across it), then a young String pushed',
+                       '  g = Buf.new(6, 61)\n  g.push_str(lv(c))\n  keep(b, m, c, g.to_s().delete_prefix("======"))\n', {}),
+            'zlib_checked': ('compress and uncompress of a young String, a failed round trip kept as a wrong value',
+                       '  z = lv(c).bytes.compress()\n  if back = z.uncompress(), text = String.from_utf8(back) {\n    keep(b, m, c, text)\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'push_buf_young': ('push_bytes of a Buf made just before the call into an older Buf that grows',
+                       '  g = Buf.new()\n  g.push_str("<")\n  x = lv(c).bytes.to_buf()\n  g.push_bytes(x)\n  keep(b, m, c, g.to_s().delete_prefix("<"))\n', {}),
+            'cat_int_nul': ('an interpolation of a text holding a NUL byte and an Int (the text is a fresh String, built just before the call)',
+                       '  t = "q\\0${c}"\n  w = c.to_s()\n  if t.size == w.size + 2 && t[0] == 113 && t[1] == 0 && t[2..t.size] == w {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, t)\n  }\n', {}),
+            'replace_to': ('replace with a young replacement made just before the call',
+                       '  x = "${lv(c)}@@"\n  f = "@".repeat(2)\n  t = "-".repeat(2)\n  keep(b, m, c, x.replace(f, t).delete_suffix("--"))\n', {}),
+            'join_sep': ('join with a young separator made just before the call',
+                       '  parts = lv(c).split("-")\n  sep = "-".repeat(2)\n  keep(b, m, c, parts.join(sep).replace("--", "-"))\n', {}),
+        },
+    },
+    "xcalls": {
+        "desc": "an Array(String) of the results of runtime calls on arguments made just before the call: Buf calls and a file copy reached through a lib declaration, process capture, a C String pointing inside a heap String",
+        "import": "import std.sync\nimport std.fs", "decl": XCALLS_DECL, "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            'set_ident': ('avant_buf_set_ident on a Buf made just before the call, whose growth collects',
+                       '  g = Buf.new()\n  rtb.avant_buf_set_ident(g, 40)\n  e = Buf.new()\n  for k in 0..40 {\n    e.push_byte(k)\n  }\n  if g.to_s() == e.to_s() {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'fill_appends': ('avant_buf_fill_appends five times, each argument in turn made just before the call',
+                       '  ok = true\n  for w in 0..5 {\n    if fill_one(w) != "!\\"" {\n      ok = false\n    }\n  }\n  if ok {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'copy_ranges': ('avant_buf_copy_ranges five times, each argument in turn made just before the call',
+                       '  ok = true\n  for w in 0..5 {\n    if copy_one(w) != "ab" {\n      ok = false\n    }\n  }\n  if ok {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'c_str_inside': ("libc's strchr of a young String: the C result points inside the heap String, so the call's result is a copy made while the String is a handle",
+                       '  t = "#@${lv(c)}"\n  keep(b, m, c, cstr.strchr(t, 64).delete_prefix("@"))\n', {}),
+            'fs_copy': ('avant_fs_copy of the program to a destination path made just before the call, while a task allocates (its collections move the young path during the copy, which runs in a native region; the path names the process, so runs of the program at once never share it)',
+                       '  src = process.args()[0]\n  ch = sync.Channel(Int).new(4)\n  h = spawn {\n    _ = ch.send(1)\n    t = 0\n    for k in 0..400 {\n      t += lv(k).size\n    }\n    t\n  }\n  _ = ch.recv()\n  dst = "${src}.copy-${cstr.getpid()}-${c}"\n  st = rtb.avant_fs_copy(src, dst)\n  _ = h.join()\n  ok = st == 0 && fs.exists(dst)\n  _ = fs.delete(dst)\n  if ok {\n    keep(b, m, c, lv(c))\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+            'output_into': ('process.output_into a Buf made just before the call (the capture appends into it, growing it)',
+                       '  ar = ["-c", "printf %s ${lv(c)}"]\n  err = Buf.new()\n  out = Buf.new()\n  st = process.output_into("sh", ar, out, err) ?? -1\n  if st == 0 {\n    keep(b, m, c, out.to_s())\n  } else {\n    keep(b, m, c, "bad")\n  }\n', {}),
+        },
+    },
+    "handles": {
+        "desc": "an Array(String) of the results of the runtime's hash and array calls that keep an argument in C across an allocation, each argument made just before the call (or made and filled in a region where nothing collects), so under the stress mode the call's own allocation is the first collection that moves it",
+        "decl": HANDLES_DECL, "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            "slot_sk": ("a struct value stored under a String key into a hash made just before (the hash's slot entry, whose growth moves it)",
+                        '  e = Entry { name: lv(c), n: c }\n  k = "k${c}"\n  h = Hash(String, Entry).new()\n  h[k] = e\n  got = "bad"\n  if x = h[k] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "slot_ik": ("a struct value stored under an Int key into a hash made just before",
+                        '  e = Entry { name: lv(c), n: c }\n  h = Hash(Int, Entry).new()\n  h[c] = e\n  got = "bad"\n  if x = h[c] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "slot_xk": ("a struct value stored under a struct key into a hash made just before",
+                        '  e = Entry { name: lv(c), n: c }\n  k = Key { s: "k${c}", i: c }\n  h = Hash(Key, Entry).new()\n  h[k] = e\n  got = "bad"\n  if x = h[k] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "slot_uk": ("a struct value stored under a key with its own equality and hash into a hash made just before",
+                        '  e = Entry { name: lv(c), n: c }\n  k = CKey { s: "k${c}", i: c, hot: false }\n  h = Hash(CKey, Entry).new()\n  h[k] = e\n  got = "bad"\n  if x = h[k] {\n    if x.n == c {\n      got = x.name\n    }\n  }\n  keep(b, m, c, got)\n', {}),
+            "set_ref_uk": ("a String stored under a key with its own equality and hash into a hash made just before",
+                           '  val = lv(c)\n  k = CKey { s: "k${c}", i: c, hot: false }\n  h = Hash(CKey, String).new()\n  h[k] = val\n  keep(b, m, c, h[k] ?? "bad")\n', {}),
+            "find_uk": ("a lookup by a key whose own hash collects, in a hash made and filled in a region where nothing collects",
+                        '  kc = CKey { s: "k${c}", i: c, hot: true }\n  rgn.avant_gc_defer_enter()\n  h = Hash(CKey, String).new()\n' + FILL_CK + '  rgn.avant_gc_defer_leave()\n  keep(b, m, c, h[kc] ?? "bad")\n', {}),
+            "take_uk": ("a delete by a key whose own hash collects, in a hash made and filled in a region where nothing collects",
+                        '  kc = CKey { s: "k${c}", i: c, hot: true }\n  rgn.avant_gc_defer_enter()\n  h = Hash(CKey, String).new()\n' + FILL_CK + '  rgn.avant_gc_defer_leave()\n  got = h.delete(kc) ?? "bad"\n  if h.size != 3 {\n    got = "bad"\n  }\n  keep(b, m, c, got)\n', {}),
+            "view_key": ("a store, an inc and a String store under a view key (a slice of a long String), each into a hash made just before (the view is copied flat first)",
+                         '  w = "${lv(c)}z"\n  k = w[0..w.size - 1]\n  h = Hash(String, Int).new()\n  h[k] = c\n  n = Hash(String, Int).new()\n  _ = n.inc(k)\n  val = lv(c)\n  s = Hash(String, String).new()\n  s[k] = val\n  got = "bad"\n  if (h[lv(c)] ?? -1) == c && (n[lv(c)] ?? 0) == 1 && h.size == 1 && n.size == 1 {\n    got = s[lv(c)] ?? "bad"\n  }\n  keep(b, m, c, got)\n', {}),
+            "collect": ("values() and keys() of hashes made and filled in a region where nothing collects",
+                        '  rgn.avant_gc_defer_enter()\n  h = Hash(Int, String).new()\n  h[c] = lv(c)\n  rgn.avant_gc_defer_leave()\n  vs = h.values()\n  rgn.avant_gc_defer_enter()\n  g = Hash(String, Int).new()\n  g[lv(c)] = c\n  rgn.avant_gc_defer_leave()\n  ks = g.keys()\n  got = "bad"\n  if vs.size == 1 && ks.size == 1 && ks[0] == vs[0] {\n    got = vs[0]\n  }\n  keep(b, m, c, got)\n', {}),
+            "push_i32": ("a push of an Int32 into an array made just before (the push's growth, the runtime's own push)",
+                         '  xs: Array(Int32) = []\n  xs.push(c.to_i32())\n  got = "bad"\n  if xs.size == 1 && xs[0] == c.to_i32() {\n    got = lv(c)\n  }\n  keep(b, m, c, got)\n', {}),
+            "push_ptr": ("a push of a String into an array made just before (the push's growth, the runtime's own push)",
+                         '  e = lv(c)\n  xs: Array(String) = []\n  xs.push(e)\n  got = "bad"\n  if xs.size == 1 {\n    got = xs[0]\n  }\n  keep(b, m, c, got)\n', {}),
+            "insert": ("an insert into an array made just before, and one into a full array made in a region where nothing collects",
+                       '  e = lv(c)\n  f = lv(c)\n  xs: Array(String) = []\n  xs.insert(0, e)\n  rgn.avant_gc_defer_enter()\n  ys = ["p", "q", "r", "s"]\n  rgn.avant_gc_defer_leave()\n  ys.insert(1, f)\n  got = "bad"\n  if xs.size == 1 && ys.size == 5 && ys[0] == "p" && ys[2] == "q" && ys[4] == "s" && ys[1] == xs[0] {\n    got = xs[0]\n  }\n  keep(b, m, c, got)\n', {}),
+        },
+    },
+    "tasks": {
+        "desc": "an Array(String) of the results of tasks that wait on a gate whose object a collection moves meanwhile, or that trap, the object made in a region where nothing collects (so the collection is the first since its birth)",
+        "import": "import std.sync\nimport std.time", "decl": HANDLES_DECL + TASKS_DECL, "ct": "Array(String)", "model": "Array(Int)", "make": CALLS_MAKE, "target": 1,
+        "prims": {
+            "gate_lock": ("a task's lock of a mutex another task holds, the mutex made in a region where nothing collects (in a block of its own, apart from the task's record, which stays in place) and moved by a young collection while the task waits",
+                          '  fin = sync.Mutex(Array(Int)).new([])\n  dog = watch(fin)\n  e = lv(c)\n  res = sync.Mutex(Array(String)).new([])\n  pass = sync.Channel(sync.Mutex(Array(String))).new(1)\n  t = spawn {\n    if mt = pass.recv() {\n      mt.with (ys) {\n        ys.push(e)\n      }\n    }\n    res.with (rs) {\n      rs.push(e)\n    }\n  }\n  rgn.avant_gc_defer_enter()\n  _ = pad(2000)\n  mt = sync.Mutex(Array(String)).new([])\n  rgn.avant_gc_defer_leave()\n  mt.with (zs) {\n    if !pass.send(mt) {\n      puts("never")\n    }\n    time.sleep_ms(30)\n    mx.avant_gc_collect_young()\n  }\n  got = await_one(res)\n  _ = t.join()\n  if mt.with((ys): Int {\n    ys.size\n  }) != 1 {\n    got = "bad"\n  }\n  fin.with (d) {\n    d.push(1)\n  }\n  _ = dog.join()\n  keep(b, m, c, got)\n', {}),
+            "gate_wait": ("a task's receive waiting on an empty channel made in a region where nothing collects (in a block of its own, apart from the task's record), moved by a young collection while the task waits",
+                          '  fin = sync.Mutex(Array(Int)).new([])\n  dog = watch(fin)\n  e = lv(c)\n  res = sync.Mutex(Array(String)).new([])\n  pass = sync.Channel(sync.Channel(String)).new(1)\n  t = spawn {\n    tg = "bad"\n    if ch = pass.recv() {\n      tg = ch.recv() ?? "bad"\n    }\n    res.with (rs) {\n      rs.push(tg)\n    }\n  }\n  rgn.avant_gc_defer_enter()\n  _ = pad(2000)\n  ch = sync.Channel(String).new(1)\n  rgn.avant_gc_defer_leave()\n  if !pass.send(ch) {\n    puts("never")\n  }\n  time.sleep_ms(30)\n  mx.avant_gc_collect_young()\n  if !ch.send(e) {\n    puts("never")\n  }\n  got = await_one(res)\n  _ = t.join()\n  fin.with (d) {\n    d.push(1)\n  }\n  _ = dog.join()\n  keep(b, m, c, got)\n', {}),
+            "task_trap": ("a task that traps (its text and site kept in its join handle as Strings), joined after collections",
+                          '  k = 3 + c % 5\n  xs = [1, 2]\n  t = spawn {\n    _ = junk(200)\n    pick(xs, k)\n  }\n  time.sleep_ms(20)\n  _ = junk(2000)\n  mx.avant_gc_collect_young()\n  s = trap_of(t)\n  got = "bad"\n  if s.starts_with("index ${k} out of bounds (size 2)") {\n    got = lv(c)\n  }\n  keep(b, m, c, got)\n',
+                          {"stderr_ok": "avant runtime: index "}),
+        },
+    },
+    "big": {
+        "desc": "an Array(String) into which young Strings that are large objects of their own are concatenated",
+        "ct": "Array(String)", "model": "Array(Int)", "make": BIG_MAKE, "target": 1,
+        "prims": {
+            "concat_collect": ("a young large String concatenated (the buffer's every card counts: a barrier without a slot), then two young collections while a slot of the caller names the container (the trace reaches the remembered buffer through it, and the large String stays young at its first)",
+                               "  xs = b.c\n  if y {\n    add_big(xs, c)\n    m.push(-(c + 1))\n  } else {\n    zs: Array(String) = [elem(c, olds)]\n    xs.concat(zs)\n    m.push(c)\n  }\n  mx.avant_gc_collect_young()\n  mx.avant_gc_collect_young()\n  if xs.size == 0 {\n    puts(\"never\")\n  }\n", {}),
+        },
+    },
+    "huge": {
+        "desc": "an Array(String) holding a young String of 1 MiB and more across a complete collection the growth trigger runs",
+        "ct": "Array(String)", "model": "Array(Int)", "make": HUGE_MAKE, "target": 1,
+        "prims": {
+            "keep_full": ("in the first round, a young String of 1 MiB and more stored into an element (outside mature allocation), then mature allocation until the growth trigger runs a complete collection, which leaves that String young and must keep the element's buffer remembered (an old element of the old pool, which no round reads, is overwritten first: the old heap lost a reference, so that collection is a complete trace, not the one a held proof runs; two young collections, each after some garbage, follow before any other store into the buffer)",
+                          "  if r == 0 && y {\n    olds[63] = v(c)\n    on = mature_run()\n    mx.avant_alloc_in_mature(0)\n    j = 1 % b.c.size\n    put_huge(b, j, c)\n    m[j] = -(c + 1)\n    full_by_growth()\n    for k in 0..2 {\n      if junk(2000) > 0 {\n        mx.avant_gc_collect_young()\n      }\n    }\n    if on {\n      mx.avant_alloc_in_mature(1)\n    }\n  } else {\n    j = (r * 5 + 2) % b.c.size\n    b.c[j] = elem(c, olds)\n    m[j] = c\n  }\n", {}),
         },
     },
     "set": {
@@ -1436,6 +1916,22 @@ KINDS = {
                      "  b.c.push_str(elem(c, olds))\n  b.c.push_byte(44)\n  m.push(c)\n", {}),
             "grow": ("many push_str (the storage grows)",
                      "  for k in 0..200 {\n    b.c.push_str(elem(c, olds))\n    b.c.push_byte(44)\n    m.push(c)\n  }\n", {}),
+        },
+    },
+    "bufx": {
+        "desc": "a Buf (its storage) that a runtime C call writes",
+        "import": "import std.base64", "ct": "Buf", "model": "Array(Int)", "make": BUF_MAKE, "target": 0, "no_large": True,
+        "prims": {
+            "b64_into": ("from_base64_into the Buf of the element's text and a comma (C writes the storage: under the verifier a storage in a block first moves to its own pages, which the Buf must then remember)",
+                         "  t = \"${elem(c, olds)},\".bytes.to_base64()\n  if _ = t.bytes.from_base64_into(b.c) {\n    puts(\"never\")\n  }\n  m.push(c)\n", {}),
+        },
+    },
+    "dirs": {
+        "desc": "the Array(String) of a directory's names (a fresh array the runtime fills: its buffer, then each name), stored in place of the container",
+        "import": "import std.fs", "ct": "Array(String)", "model": "Array(Int)", "make": DIRS_MAKE, "target": 1, "no_large": True,
+        "prims": {
+            "list_at_name": ("the container replaced by a new listing whose first name's allocation is the one that meets a young collection (the buffer is promoted by it and then has the other names stored into it)",
+                             "  n = b.c.size\n  if edge_mode() {\n    mxd.mx_young_gap(40 + 4 * n)\n  }\n  b.c = listing()\n", {}),
         },
     },
     "mutex": {
@@ -1504,6 +2000,10 @@ def program(kn, pn):
         disp += f"  if state == \"{st}\" {{\n    return reach_{st}(st)\n  }}\n"
     disp += f"  reach_{STATES[-1]}(st)\n"
     text += MAIN.replace("DISPATCH", disp)
+    # One blank line between declarations, as `avant format` writes them
+    # (a kind's own declarations end with one already).
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
     return name, text
 
 
@@ -1522,8 +2022,13 @@ MODES = {
     "stress": ["AVANT_GC_STRESS=1"],
     "young": ["AVANT_YOUNG_MB=1"],
     "nursery": ["AVANT_NURSERY=0"],
+    # The stress mode with every small object kept young, and so moved at
+    # every collection, through its first HEAP_MATRIX_STRESS_AGE
+    # collections (default 16): a handle a runtime call lacks meets a
+    # moving argument even when the argument was made well before the call.
+    "age": ["AVANT_GC_STRESS=1", "AVANT_GC_STRESS_AGE=" + os.environ.get("HEAP_MATRIX_STRESS_AGE", "16")],
 }
-GC_VARS = ("AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_YOUNG_MB", "AVANT_NURSERY",
+GC_VARS = ("AVANT_GC_VERIFY", "AVANT_GC_STRESS", "AVANT_GC_STRESS_AGE", "AVANT_YOUNG_MB", "AVANT_NURSERY",
            "AVANT_GC_STATS", "AVANT_GC_PROOF", "AVANT_GC_STACK_REWRITE")
 
 # The counters of AVANT_GC_STATS=1 that show a state was made by the
@@ -1581,6 +2086,19 @@ def run_prog(job):
     return res
 
 
+def stderr_ok(name):
+    """The prefix of the stderr lines a cell's primitive writes by design
+    (a trapped task's report, which the runtime writes when the trap
+    happens), or None: those lines are left out of the cell's stderr test,
+    every other line still makes it red."""
+    kp = name.split("__")[0]
+    for kn, k in KINDS.items():
+        for pn, (_, _, opts) in k["prims"].items():
+            if f"{kn}_{pn}" == kp:
+                return opts.get("stderr_ok")
+    return None
+
+
 def run_one(name, exe, env, out, modes):
     import subprocess
     res = []
@@ -1596,7 +2114,7 @@ def run_one(name, exe, env, out, modes):
             e["AVANT_GC_STATS"] = "1"
         try:
             rp = subprocess.run([exe, state, age], env=e, stdin=subprocess.DEVNULL, capture_output=True,
-                                timeout=900 if m == "stress" else 300)
+                                timeout=900 if m in ("stress", "age") else 300)
             so = rp.stdout.decode("utf-8", "replace")
             se = rp.stderr.decode("utf-8", "replace")
             code = rp.returncode
@@ -1611,6 +2129,9 @@ def run_one(name, exe, env, out, modes):
                 else:
                     keep.append(l)
             se = "\n".join(keep)
+        ok_err = stderr_ok(name)
+        if ok_err:
+            se = "\n".join(l for l in se.splitlines() if not l.startswith(ok_err))
         why = ""
         if code != 0:
             why = f"status {code}"
@@ -1691,7 +2212,7 @@ def run(args):
 def main(argv):
     if len(argv) >= 2 and argv[1] == "run":
         return run(argv[2:])
-    if len(argv) != 2 or argv[1] not in ("--write", "--check", "--list", "--na"):
+    if len(argv) != 2 or argv[1] not in ("--write", "--check", "--list", "--na", "--stderr-ok"):
         sys.stderr.write(__doc__)
         return 2
     mode = argv[1]
@@ -1699,6 +2220,14 @@ def main(argv):
         out, _ = cells()
         for c in out:
             print(" ".join(c))
+        return 0
+    if mode == "--stderr-ok":
+        # PROGRAM<TAB>PREFIX for each primitive whose program writes stderr
+        # lines by design (tests/cases/test_heap_matrix.av reads it)
+        for kn, k in KINDS.items():
+            for pn, (_, _, opts) in k["prims"].items():
+                if opts.get("stderr_ok"):
+                    print(f"{kn}_{pn}\t{opts['stderr_ok']}")
         return 0
     if mode == "--na":
         _, na = cells()

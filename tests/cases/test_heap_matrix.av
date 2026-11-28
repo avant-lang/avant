@@ -29,8 +29,9 @@ import std.process
 // of several megabytes each, for one primitive of each container kind.
 // The other states and the old elements are the whole matrix's.
 //
-// Its cost: 624 cells of 124 programs, 124 compiles and 1,248 runs, 11 s
-// of wall time and 80 CPU-seconds here (24 jobs at once). Under an outer
+// Its cost: 795 cells of 159 programs, 159 compiles and 1,590 runs, 28 s
+// of wall time and 120 CPU-seconds here (6 jobs at once on a loaded
+// machine), with the planted-defect tool's site list (half a second). Under an outer
 // collector environment (the suite's collector passes) it is skipped:
 // each run sets its collector mode itself, so such a pass would repeat
 // this one.
@@ -68,6 +69,21 @@ fn cells_of(c: Checks, dir: String, root: String): Array(String) {
   xs
 }
 
+// ERR without its lines that start with OK (a primitive's stderr by
+// design; OK empty: every line kept).
+fn unexpected_err(err: String, ok: String): String {
+  if ok.size == 0 {
+    return err
+  }
+  keep: Array(String) = []
+  for l in err.split("\n") {
+    if l.size > 0 && !l.starts_with(ok) {
+      keep.push(l)
+    }
+  }
+  keep.join("\n")
+}
+
 fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
   mdir = "${root}/tests/fixtures/heap/matrix"
   ck = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--check"], "${dir}/check.log") ?? -1
@@ -97,6 +113,18 @@ fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
   for k in 0..progs.size {
     c.eq_int(jobs[k].code, 0, "${progs[k]}.av: compiles")
   }
+  // The stderr lines a primitive's program writes by design (a trapped
+  // task's report): PROGRAM and the lines' prefix; every other line of a
+  // run's stderr is a red check.
+  okerr = Hash(String, String).new()
+  so = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--stderr-ok"], "${dir}/stderr-ok.txt") ?? -1
+  c.eq_int(so, 0, "tools/heap-matrix.py --stderr-ok")
+  for l in (fs.read("${dir}/stderr-ok.txt") ?? "").split("\n") {
+    f = l.split("\t")
+    if f.size == 2 {
+      okerr[f[0]] = f[1]
+    }
+  }
   modes = ["AVANT_GC_VERIFY=1", "AVANT_GC_STRESS=1"]
   runs: Array(HJob) = []
   for n in names {
@@ -115,14 +143,40 @@ fn test_heap_matrix(c: Checks, compiler: String, root: String, dir: String) {
       r = runs[i * modes.size + k]
       c.eq_int(r.code, 0, "${n} under ${m}: exit 0")
       c.eq_str(fs.read("${dir}/${key}.out") ?? "", "ok\n", "${n} under ${m}: ok")
-      c.eq_str(fs.read("${dir}/${key}.err") ?? "", "", "${n} under ${m}: no stderr (no verifier report)")
+      c.eq_str(unexpected_err(fs.read("${dir}/${key}.err") ?? "", okerr[n.split("__")[0]] ?? ""), "", "${n} under ${m}: no stderr (no verifier report)")
     }
     i += 1
   }
 }
 
+// The planted-defect tool's sites (tools/plant.py list, which reads the
+// sources only): its tables name each line they plant by its function and
+// a pattern that must match exactly one place there, so a change to the
+// collector, the runtime or the compiler's barriers that moves or rewrites
+// such a line fails here, where it is made, and not at the next campaign.
+fn test_plant_sites(c: Checks, root: String, dir: String) {
+  lst = "${dir}/plant-sites.txt"
+  code = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/plant.py", "list"], lst) ?? -1
+  if code != 0 {
+    c.eq_str(fs.read(lst) ?? "(no output)", "", "tools/plant.py list (its output)")
+  }
+  c.eq_int(code, 0, "tools/plant.py list: every table entry names exactly one line of the sources")
+  kinds = ["barrier", "overwrite", "moved", "card", "root", "scope", "emitter", "atomic"]
+  for k in kinds {
+    n = 0
+    for l in (fs.read(lst) ?? "").split("\n") {
+      f = l.split(" ")
+      if f.size > 2 && f[1] == k {
+        n += 1
+      }
+    }
+    c.expect(n > 0, "tools/plant.py lists ${k} sites (${n})")
+  }
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_heap_matrix.av")
+  test_plant_sites(c, avant_test_root(), scratch_dir())
   outer = gc_env_outer("")
   if outer.size > 0 {
     c.skip("the heap-state matrix under verify and stress", "each run sets its collector mode itself; ${outer} is set outside")
