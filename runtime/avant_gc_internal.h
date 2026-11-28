@@ -3053,6 +3053,17 @@ static inline uint64_t gc_card_index(const void *a) {
   return (uint64_t)((uintptr_t)a - (uintptr_t)gc_heap.base) >> CARD_SHIFT;
 }
 
+/* A mutator's mark of card C: a relaxed atomic byte store. Threads mark
+ * cards of one buffer without a common lock (the bodies of a .parallel
+ * store their results into one large buffer, and two slots 256 bytes
+ * apart share a card), so a plain store beside another thread's is a
+ * data race by C's rules, though both write 1; the relaxed store is the
+ * same one-byte move on x86-64. Only a collection clears a card or reads
+ * one, with every other thread stopped, so no order is needed. */
+static inline void gc_card_mark(uint64_t c) {
+  __atomic_store_n(&gc_heap.cards[c], (uint8_t)1, __ATOMIC_RELAXED);
+}
+
 /* Visit the reference slots of carded payload P that lie in its marked
  * cards, as `void **SLOT`, each once (cards partition addresses; a run
  * of eight clear cards is skipped at once), running CARD once for each
