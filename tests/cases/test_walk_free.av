@@ -1,0 +1,63 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// A walk's mark must not keep the walked Array alive after the walk. A
+// walk the checker cannot prove safe is marked (mir/lower_arr.av
+// walk_mark_begin): the Array is copied into a local of the mark's own,
+// whose address the runtime keeps for the walk; the frame pass never
+// clears a slot whose address was taken, so the mark's end empties the
+// local itself. The program walks an Array of 20,000 cells in two functions, one
+// whose body the proof covers (no mark), one whose body may reverse it
+// through another name (marked), drops every other reference, collects, and prints
+// whether the live bytes fell: both must read "freed 1", in every
+// collector mode. Before the fix the marked walk read "freed 0".
+// Built with `--cc tests/fixtures/ffi/ffi.c` (the collector's counter).
+
+fn program: String {
+  "lib cc {\n  fun ffi_gc_count(which: Int): Int\n  fun avant_gc_collect\n}\n\nclass Cell {\n  v: String\n\n  fn initialize(v: String) {\n    self.v = v\n  }\n}\n\nclass Keep {\n  cells: Array(Cell)?\n}\n\nfn live: Int {\n  cc.ffi_gc_count(2)\n}\n\nfn settle {\n  cc.avant_gc_collect()\n  cc.avant_gc_collect()\n  cc.avant_gc_collect()\n}\n\nfn fill(k: Keep) {\n  all: Array(Cell) = []\n  for i in 0..20000 {\n    all.push(Cell.new(\"cell-\${i}\"))\n  }\n  k.cells = all\n}\n\n// May reorder the array the walk walks: the walk's proof fails, so the\n// walk is marked.\nfn peek(k: Keep): Int {\n  if cs = k.cells {\n    if cs.size < 0 {\n      cs.reverse()\n    }\n  }\n  0\n}\n\n// The live bytes before and after: 1 when they fell by the array's\n// size (the walked array freed).\nfn fell(before: Int): Int {\n  cc.avant_gc_collect()\n  if before - live() >= 200000 {\n    return 1\n  }\n  0\n}\n\n// A walk the proof covers: no mark.\nfn way_proven: Int {\n  k = Keep.new()\n  fill(k)\n  settle()\n  before = live()\n  sum = 0\n  if cs = k.cells {\n    for c in cs {\n      sum += c.v.size\n    }\n  }\n  k.cells = nil\n  fell(before) + sum - sum\n}\n\n// A walk whose body may reverse the array through another name: marked.\nfn way_marked: Int {\n  k = Keep.new()\n  fill(k)\n  settle()\n  before = live()\n  sum = 0\n  if cs = k.cells {\n    for c in cs {\n      sum += c.v.size + peek(k)\n    }\n  }\n  k.cells = nil\n  fell(before) + sum - sum\n}\n\nfn main {\n  puts(\"proven walk: freed \${way_proven()}\")\n  puts(\"marked walk: freed \${way_marked()}\")\n}\n"
+}
+
+fn test_walk_free(c: Checks, compiler: String, root: String, dir: String) {
+  src = "${dir}/walk-free.av"
+  _ = fs.write(src, program())
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, src, "${dir}/walk-free", "${dir}/walk-free.log", ["--cc", "${root}/tests/fixtures/ffi/ffi.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "walk-free.av: compiles")
+  envs = ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1", "AVANT_NURSERY=0", "-u AVANT_GC_VERIFY AVANT_GC_STRESS=1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "walk-free", "walk-free.r${e}", envs[e]))
+  }
+  run_waves(runs)
+  for e in 0..envs.size {
+    what = "plain"
+    if envs[e].size > 0 {
+      what = "under ${envs[e]}"
+    }
+    c.eq_int(runs[e].code, 0, "walk-free.av ${what}: exit 0")
+    c.eq_str(log_text("${dir}/walk-free.r${e}.out"), "proven walk: freed 1\nmarked walk: freed 1\n", "walk-free.av ${what}: the walked array is freed after a proven and a marked walk")
+    c.eq_str(log_text("${dir}/walk-free.r${e}.err"), "", "walk-free.av ${what}: no stderr")
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_walk_free.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_walk_free(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

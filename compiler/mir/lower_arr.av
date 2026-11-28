@@ -713,13 +713,16 @@ pub fn (lw: MirLower) walk_mark_end(k: Int, loc: Location) {
   }
 }
 
-// The runtime's end of the mark of pin entry h.
+// The runtime's end of the mark of pin entry h, then the mark's local
+// emptied: its address was taken, so the frame pass never clears its
+// slot, and it would keep the walked Array alive to the function's end.
 pub fn (lw: MirLower) walk_unmark(h: Int) {
   b = lw.lw_b
   k = mir_walk_base() - h
   aty = b.func.locals[k].ty
   slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
   b.call(-1, "avant_array_walk_end", lw.one(slot))
+  b.assign(b.pl(k), b.rv_zero())
 }
 
 // A reorder (op, AVANT_FROZEN_*) of the Array in local h: in a program
