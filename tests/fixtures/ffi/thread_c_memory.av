@@ -14,6 +14,7 @@ lib fc {
   fun exit_start(f: fn(Int32): Int32, n: Int32, rounds: Int32, explicit: Bool)
   fun exit_join: Int32
   fun ffi_malloc_in_use: Int
+  fun ffi_malloc_one_arena
 }
 
 fn twice(x: Int): Int {
@@ -54,6 +55,9 @@ fn cb(i: Int32): Int32 {
 }
 
 fn main {
+  // One malloc arena for the count: the threads' own arenas, more of
+  // them when threads contend, hold bookkeeping the count would read.
+  fc.ffi_malloc_one_arena()
   bad = 0
   // A first wave of each kind (threads that register themselves and
   // threads that do not): what the runtime keeps once a process is made

@@ -1247,3 +1247,10 @@ int64_t crash_bus(void) {
  * had back (task_c_memory.av): what a program's C memory holds. */
 #include <malloc.h>
 int64_t ffi_malloc_in_use(void) { return (int64_t)mallinfo2().uordblks; }
+
+/* thread_c_memory.av: malloc makes no more arenas (M_ARENA_MAX 1), so
+ * the count above does not also read the bookkeeping of the arenas the
+ * C library makes for threads that contend: more of them when more
+ * threads meet, which moved the count by up to twice its usual growth
+ * from run to run. */
+void ffi_malloc_one_arena(void) { (void)mallopt(M_ARENA_MAX, 1); }
