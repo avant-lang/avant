@@ -1,0 +1,110 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The heap-state matrix's threaded cells (tests/fixtures/heap/matrix/
+// atomic_*.av, written by tools/heap-matrix.py, which says what each one
+// meets; their C half atomic.c): in each, two threads meet a word the
+// collector's mutator paths change without a common lock (a header's flag
+// bits, a large buffer's cards, a block's start words, the committed size,
+// the safepoint poll's flag) while the program checks its values.
+//
+// Here each program is compiled (--debug) and run, to exit 0, print exactly
+// "ok" and write nothing on stderr: in the environment the suite gives it
+// (under every collector pass of the suite, so each pass runs the cells
+// once), and with no collector environment outside also under
+// AVANT_GC_VERIFY=1, AVANT_GC_STRESS=1 and AVANT_GC_STRESS=1
+// AVANT_GC_STRESS_AGE=16. Under an instrumented runtime
+// (AVANT_RUNTIME_SANITIZE, as tools/san-suite.sh thread runs this file) the
+// programs run once, in the suite's environment: there the race detector
+// is the check (a plain access to one of those words beside another
+// thread's is a reported race), and a collection at every allocation
+// would only shorten the windows in which two threads meet.
+//
+// Its cost: three programs, three compiles and twelve runs, about 10 s of
+// wall time here (the stress runs of atomic_parallel.av are the longest,
+// about 5 s); under ThreadSanitizer about a minute.
+
+fn programs(c: Checks, dir: String, root: String): Array(String) {
+  lst = "${dir}/atomic.txt"
+  code = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--atomic"], lst) ?? -1
+  c.eq_int(code, 0, "tools/heap-matrix.py --atomic")
+  xs: Array(String) = []
+  for l in (fs.read(lst) ?? "").split("\n") {
+    if l.size > 0 {
+      xs.push(l)
+    }
+  }
+  xs
+}
+
+fn test_heap_atomic(c: Checks, compiler: String, root: String, dir: String) {
+  mdir = "${root}/tests/fixtures/heap/matrix"
+  progs = programs(c, dir, root)
+  c.expect(progs.size >= 3, "the threaded cells (${progs.size})")
+  jobs: Array(HJob) = []
+  for p in progs {
+    jobs.push(compile_job_flags("", compiler, "${mdir}/${p}.av", "${dir}/${p}", "${dir}/${p}.log", ["--cc", "${mdir}/atomic.c"]))
+  }
+  run_waves(jobs)
+  for k in 0..progs.size {
+    c.eq_int(jobs[k].code, 0, "${progs[k]}.av: compiles")
+  }
+  // The modes: the suite's own environment (""), and with no collector
+  // environment outside and no instrumented runtime, the check modes too.
+  modes = [""]
+  sanitized = (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0
+  if gc_env_outer("").size == 0 && !sanitized {
+    modes.push("AVANT_GC_VERIFY=1")
+    modes.push("AVANT_GC_STRESS=1")
+    modes.push("AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16")
+  }
+  runs: Array(HJob) = []
+  keys: Array(String) = []
+  for p in progs {
+    for k in 0..modes.size {
+      key = "${p}.m${k}"
+      keys.push(key)
+      envs = ""
+      if modes[k].size > 0 {
+        envs = "env -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE -u AVANT_YOUNG_MB -u AVANT_NURSERY ${modes[k]} "
+      }
+      runs.push(HJob.new("/bin/sh", ["-c", "cd ${dir} && exec ${envs}./${p} > ${key}.out 2> ${key}.err < /dev/null"], "${dir}/${key}.sh.log"))
+    }
+  }
+  run_waves(runs)
+  i = 0
+  for p in progs {
+    for k in 0..modes.size {
+      key = keys[i]
+      what = "${p}"
+      if modes[k].size > 0 {
+        what = "${p} under ${modes[k]}"
+      }
+      c.eq_int(runs[i].code, 0, "${what}: exit 0")
+      c.eq_str(fs.read("${dir}/${key}.out") ?? "", "ok\n", "${what}: ok")
+      c.eq_str(fs.read("${dir}/${key}.err") ?? "", "", "${what}: no stderr (no verifier report)")
+      i += 1
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_heap_atomic.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_heap_atomic(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

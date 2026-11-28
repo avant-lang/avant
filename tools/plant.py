@@ -350,6 +350,12 @@ ATOMIC = [
     ("alloc_start_plain", "runtime/avant_gc_alloc.c", "bump_take",
      "set_start_mt(%V, %V);", "set_start(%1, %2);",
      "an allocation sets its object's start bit by relaxed atomic accesses to the block's start word, which other threads' lookups read"),
+    ("tl_start_plain", "runtime/avant_gc_alloc.c", "tl_bump",
+     "set_start_mt(%V, (size_t)(%V - %V->base));", "set_start(%1, (size_t)(%2 - %3->base));",
+     "a shared program's allocation without the world lock (the thread's own hole) sets its object's start bit by relaxed atomic accesses to the block's start word, which other threads' lookups read"),
+    ("overflow_start_plain", "runtime/avant_gc_alloc.c", "young_overflow",
+     "set_start_mt(%V, (size_t)(%V - %V->base));", "set_start(%1, (size_t)(%2 - %3->base));",
+     "an allocation in the overflow block (a young object past a line) sets its start bit by relaxed atomic accesses"),
     ("barrier_load_plain", "compiler/llvm/emit_gc.av", "ll_barrier",
      'e.line("${%V} = load atomic i16, ptr ${%V} monotonic, align 2")', 'e.line("${%1} = load i16, ptr ${%2}, align 2")',
      "the inline barrier's load of the holder's flags is atomic (monotonic)"),
@@ -1115,6 +1121,14 @@ def build(sid, show=True):
         st = rebuild(pdir, s.file[len("runtime/"):], None if noop else s.patch, quiet=True)
         if noop and st["status"] == "built":
             pass
+        if not noop and s.kind == "atomic" and st["status"] == "noop" and st.get("changed") == []:
+            # A plain access can compile to the atomic one's bytes in the
+            # default build (a relaxed load is a load on x86-64), but it
+            # is still a data race, and the kind's detector builds the
+            # runtime again under ThreadSanitizer from the planted source,
+            # where the two differ: such a plant is run.
+            st.update({"status": "built", "why": "the default objects are the base's; the ThreadSanitizer build is not"})
+            finish(pdir, st, True)
     if show:
         print("build %s: %s in %.1f s%s" % (s.id, st["status"], st["secs"],
                                             (": " + st["why"]) if st.get("why") else " (%s)" % ", ".join(st.get("changed", []))))
