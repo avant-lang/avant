@@ -665,12 +665,15 @@ typedef AvantGcFrame Frame;
   } while (0)
 
 /* Whether a record holds its root words in place (generated code's), and
- * its desc. */
-static inline uintptr_t gc_frame_desc(const Frame *f) {
+ * its desc. These helpers and gc_thread_frames are always in line, so the
+ * stalled-handshake report, which reads a running thread's chain on
+ * purpose and is not instrumented by ThreadSanitizer, reads it with no
+ * instrumented call of its own. */
+static inline __attribute__((always_inline)) uintptr_t gc_frame_desc(const Frame *f) {
   return (uintptr_t)f->slots;
 }
 
-static inline int gc_frame_inplace(const Frame *f) {
+static inline __attribute__((always_inline)) int gc_frame_inplace(const Frame *f) {
   return (gc_frame_desc(f) & (AVANT_GC_FRAME_INPLACE | AVANT_GC_FRAME_MAPPED)) != 0;
 }
 
@@ -719,17 +722,17 @@ static inline void **gc_frame_words(const Frame *f) {
 /* A record's scope bits (AVANT_GC_SCOPE_OPEN, AVANT_GC_FRAME_C): none
  * for an in-place record, whose words after prev and desc are its
  * function's locals. */
-static inline uint32_t gc_frame_scope(const Frame *f) {
+static inline __attribute__((always_inline)) uint32_t gc_frame_scope(const Frame *f) {
   return gc_frame_inplace(f) ? 0u : f->scope;
 }
 
 /* A record generated code linked (not a runtime scope, not a user C
  * frame), and its slot count. */
-static inline int gc_frame_generated(const Frame *f) {
+static inline __attribute__((always_inline)) int gc_frame_generated(const Frame *f) {
   return (gc_frame_scope(f) & (AVANT_GC_SCOPE_OPEN | AVANT_GC_FRAME_C)) == 0;
 }
 
-static inline uint32_t gc_frame_slot_count(const Frame *f) {
+static inline __attribute__((always_inline)) uint32_t gc_frame_slot_count(const Frame *f) {
   uintptr_t d = gc_frame_desc(f);
   if (d & AVANT_GC_FRAME_INPLACE) {
     return (uint32_t)__builtin_popcountll((uint64_t)d >> 1);
@@ -758,7 +761,7 @@ typedef struct ThreadReg {
 } ThreadReg;
 
 /* A registered thread's frame chain, from its innermost record. */
-static inline Frame *gc_thread_frames(const ThreadReg *t) {
+static inline __attribute__((always_inline)) Frame *gc_thread_frames(const ThreadReg *t) {
   return t->head ? *t->head : NULL;
 }
 
