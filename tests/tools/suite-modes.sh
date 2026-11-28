@@ -9,13 +9,18 @@
 #
 #   sh tests/tools/suite-modes.sh WORK
 #
-#   modes-green: seven files (two exclusive), the default three slices: eight
-#     steps (plain, young, verify, nursery, stress1 to stress3, stressx), all
-#     green, each with its own environment, the depth line saying the stress
-#     passes ran the plain pass's seven files each once, status 0;
+#   modes-green: seven files (two exclusive), the default three slices:
+#     twelve steps (plain, young, verify, nursery, stress1 to stress3,
+#     stressx, and the sixth pass under AVANT_GC_STRESS_AGE=16, age1 to age3
+#     and agex), all green, each with its own environment, the depth lines
+#     saying the stress passes and the age passes each ran the plain pass's
+#     seven files each once, status 0;
+#   modes-age-outer: an AVANT_GC_STRESS_AGE set outside reaches no step but
+#     the age passes, which run at SUITE_MODES_STRESS_AGE (8 here);
 #   modes-slices: the slices hold the files of round-robin slices of the
 #     non-exclusive ones, stressx only the two exclusive;
-#   modes-one-slice: SUITE_MODES_SLICES=1 runs one whole stress pass;
+#   modes-one-slice: SUITE_MODES_SLICES=1 runs one whole stress pass and one
+#     whole age pass;
 #   modes-red: a file that fails under the verify mode makes that step and
 #     the run red, named, the other steps green, status 1;
 #   modes-litter: a step that leaves an entry in its TMPDIR is red;
@@ -24,14 +29,16 @@
 #   modes-runner: with SUITE_MODES_RUNNER each step is one call of the
 #     runner, in order;
 #   modes-cpus: a runner word `@CPUS@` becomes each step's own CPUs from
-#     SUITE_MODES_JOBS (10): stressx 1, stress1 15, stress2 and stress3 9,
-#     plain 10, young 4, verify 6, nursery 8; a runner without it as before;
+#     SUITE_MODES_JOBS (10): stressx and agex 1, stress1 and age1 15,
+#     stress2, stress3, age2 and age3 9, plain 10, young 4, verify 6,
+#     nursery 8; a runner without it as before;
 #   modes-order-current, modes-order-stale: the summary ends with the suite's start order read against
 #     the plain pass's times: `current` when every file of 30 s or more is
 #     in [test] first or exclusive, `stale` naming a slow file outside them
 #     (a stale order does not make the run red);
 #   modes-limit: a step's limit is tools/suite-limit.sh's for its mode
-#     (tests/limits.txt) and reaches avant test as --file-limit;
+#     (tests/limits.txt; the age passes the stress mode's) and reaches avant
+#     test as --file-limit;
 #   modes-usage: no argument, an existing OUT, SUITE_MODES_SLICES=0: status 2.
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
@@ -67,6 +74,7 @@ mode=plain
 [ -n "${AVANT_GC_VERIFY:-}" ] && mode=verify
 [ -n "${AVANT_NURSERY:-}" ] && mode=nursery
 [ -n "${AVANT_GC_STRESS:-}" ] && mode=stress
+[ -n "${AVANT_GC_STRESS_AGE:-}" ] && mode=$mode-age$AVANT_GC_STRESS_AGE
 echo "$mode|$shard|$skip$only|limit=$limit" >> calls.txt
 files=""; pool=""
 for f in tests/cases/test_*.av; do
@@ -108,18 +116,24 @@ files_of() { sed -n 's/.*name="tests\/cases\/test_\([a-z0-9]*\)\.av".*/\1/p' "$1
 sm green X=1
 steps=$(ls "$w/green"/step-*.txt 2>/dev/null | sed 's#.*/step-##; s#\.txt##' | LC_ALL=C sort | tr '\n' ' ')
 modes=$(cut -d'|' -f1 "$r/calls.txt" | LC_ALL=C sort | uniq -c | tr -s ' ' | tr '\n' ';')
-[ $rc = 0 ] && [ "$steps" = "nursery plain stress1 stress2 stress3 stressx verify young " ] \
+[ $rc = 0 ] && [ "$steps" = "age1 age2 age3 agex nursery plain stress1 stress2 stress3 stressx verify young " ] \
   && grep -q '^depth: the stress passes ran the 7 files of the plain pass, each once$' "$w/green/summary.txt" \
+  && grep -q '^depth: the age passes ran the 7 files of the plain pass, each once$' "$w/green/summary.txt" \
   && [ "$(tail -n 1 "$w/green.log")" = "suite-modes: every pass is green" ] \
-  && [ "$modes" = " 1 nursery; 1 plain; 4 stress; 1 verify; 1 young;" ]
+  && [ "$modes" = " 1 nursery; 1 plain; 4 stress; 4 stress-age16; 1 verify; 1 young;" ]
 say modes-green $? "rc=$rc steps: $steps; modes: $modes; $(tail -n 3 "$w/green.log" | tr '\n' ';')"
 [ "$(files_of "$w/green/junit-plain.xml")" = "a1,a2,a3,a4,a5,x1,x2," ] && [ "$(files_of "$w/green/junit-stress1.xml")" = "a1,a4," ] \
   && [ "$(files_of "$w/green/junit-stress2.xml")" = "a2,a5," ] && [ "$(files_of "$w/green/junit-stress3.xml")" = "a3," ] && [ "$(files_of "$w/green/junit-stressx.xml")" = "x1,x2," ]
 say modes-slices $? "$(for s in plain stress1 stress2 stress3 stressx; do echo "$s=$(files_of "$w/green/junit-$s.xml")"; done | tr '\n' ' ')"
 
+sm age-outer AVANT_GC_STRESS_AGE=5 SUITE_MODES_STRESS_AGE=8
+modes=$(cut -d'|' -f1 "$r/calls.txt" | LC_ALL=C sort | uniq -c | tr -s ' ' | tr '\n' ';')
+[ $rc = 0 ] && [ "$modes" = " 1 nursery; 1 plain; 4 stress; 4 stress-age8; 1 verify; 1 young;" ]
+say modes-age-outer $? "rc=$rc modes: $modes"
+
 sm one SUITE_MODES_SLICES=1
 steps=$(ls "$w/one"/step-*.txt 2>/dev/null | sed 's#.*/step-##; s#\.txt##' | LC_ALL=C sort | tr '\n' ' ')
-[ $rc = 0 ] && [ "$steps" = "nursery plain stress1 verify young " ] && [ "$(files_of "$w/one/junit-stress1.xml")" = "a1,a2,a3,a4,a5,x1,x2," ] && grep -q '^depth: the stress passes ran the 7 files' "$w/one/summary.txt"
+[ $rc = 0 ] && [ "$steps" = "age1 nursery plain stress1 verify young " ] && [ "$(files_of "$w/one/junit-stress1.xml")" = "a1,a2,a3,a4,a5,x1,x2," ] && [ "$(files_of "$w/one/junit-age1.xml")" = "a1,a2,a3,a4,a5,x1,x2," ] && grep -q '^depth: the stress passes ran the 7 files' "$w/one/summary.txt" && grep -q '^depth: the age passes ran the 7 files' "$w/one/summary.txt"
 say modes-one-slice $? "rc=$rc steps: $steps; stress1: $(files_of "$w/one/junit-stress1.xml")"
 
 echo 'FAIL-IN-MODE' >> "$r/tests/cases/test_a2.av"
@@ -131,7 +145,7 @@ echo "test a2" > "$r/tests/cases/test_a2.av"
 
 echo 'LEAVE-TMP' >> "$r/tests/cases/test_a3.av"
 sm litter X=1
-[ $rc = 1 ] && [ "$(grep -c 'left-in-tmp=1 ' "$w/litter/summary.txt")" = 5 ] && [ "$(tail -n 1 "$w/litter.log")" = "suite-modes: red" ]
+[ $rc = 1 ] && [ "$(grep -c 'left-in-tmp=1 ' "$w/litter/summary.txt")" = 6 ] && [ "$(tail -n 1 "$w/litter.log")" = "suite-modes: red" ]
 say modes-litter $? "rc=$rc $(grep -c 'left-in-tmp=1' "$w/litter/summary.txt" 2>/dev/null) passes with litter; $(tail -n 1 "$w/litter.log")"
 echo "test a3" > "$r/tests/cases/test_a3.av"
 
@@ -143,13 +157,13 @@ rm -f "$r/lose-file"
 
 printf '#!/bin/sh\necho "call: $*" >> "%s/runner-calls.log"\nexec "$@"\n' "$w" > "$w/call-runner"
 sm runner SUITE_MODES_RUNNER="sh $w/call-runner"
-[ $rc = 0 ] && [ "$(sed 's/^call: sh [^ ]*suite-modes.sh --step \([^ ]*\) .*/\1/' "$w/runner-calls.log" | tr '\n' ' ')" = "stressx stress1 stress2 stress3 plain young verify nursery " ]
+[ $rc = 0 ] && [ "$(sed 's/^call: sh [^ ]*suite-modes.sh --step \([^ ]*\) .*/\1/' "$w/runner-calls.log" | tr '\n' ' ')" = "stressx stress1 stress2 stress3 agex age1 age2 age3 plain young verify nursery " ]
 say modes-runner $? "rc=$rc $(sed 's/^call: sh [^ ]*suite-modes.sh --step \([^ ]*\) .*/\1/' "$w/runner-calls.log" 2>/dev/null | tr '\n' ' ')"
 
 printf '#!/bin/sh\ncpus=$1; shift\necho "$4 $cpus" >> "%s/cpu-calls.log"\nexec "$@"\n' "$w" > "$w/cpu-runner"
 sm cpus SUITE_MODES_JOBS=10 SUITE_MODES_RUNNER="sh $w/cpu-runner @CPUS@"
 got=$(tr '\n' ';' < "$w/cpu-calls.log" 2>/dev/null)
-[ $rc = 0 ] && [ "$got" = "stressx 1;stress1 15;stress2 9;stress3 9;plain 10;young 4;verify 6;nursery 8;" ]
+[ $rc = 0 ] && [ "$got" = "stressx 1;stress1 15;stress2 9;stress3 9;agex 1;age1 15;age2 9;age3 9;plain 10;young 4;verify 6;nursery 8;" ]
 say modes-cpus $? "rc=$rc $got"
 
 grep -q '^test order: current' "$w/green/summary.txt"
@@ -161,7 +175,7 @@ say modes-order-stale $? "rc=$rc $(grep '^test order' "$w/slow/summary.txt" 2>/d
 echo "test a3" > "$r/tests/cases/test_a3.av"
 
 sm limit X=1
-[ "$(grep '^stress' "$r/calls.txt" | grep -c 'limit=1500')" = 4 ] && [ "$(grep -v '^stress' "$r/calls.txt" | grep -c 'limit=900')" = 4 ]
+[ "$(grep '^stress|' "$r/calls.txt" | grep -c 'limit=1500')" = 4 ] && [ "$(grep '^stress-age' "$r/calls.txt" | grep -c 'limit=1500')" = 4 ] && [ "$(grep -v '^stress' "$r/calls.txt" | grep -c 'limit=900')" = 4 ]
 say modes-limit $? "$(cut -d'|' -f1,4 "$r/calls.txt" | tr '\n' ';')"
 
 (cd "$r" && sh tools/suite-modes.sh < /dev/null > /dev/null 2>&1); u1=$?

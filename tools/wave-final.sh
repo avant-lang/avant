@@ -33,7 +33,7 @@
 # call's wall and wait; the steps' own walls then have no wait beside them.
 #
 # WAVE_ONLY=stats,la (any of cases, gate, goldens, stats, smoke, neutral,
-# la; unset: every step): run only those steps, after the head's provenance,
+# dstress, la; unset: every step): run only those steps, after the head's provenance,
 # the letters' hashes and the nm check. A run without the gate builds C' first
 # (tools/letters.sh runtime b c-llvm, one shared run `final: build`;
 # WAVE_BUILD=0 when bin/ is current). Its last line reads `WAVE PARTIAL GREEN`
@@ -73,7 +73,18 @@
 #      once on stdout too; with WAVE_CASES_STOP=1 a red one ends the run
 #      there (the gate's suites would only say it again, later)
 #   2. the gate (tools/gate.sh) with the standard GC list (overlapping
-#      two at a time, the gate's default): OUT/gate, gate.out, gate-wall.txt
+#      two at a time, the gate's default): OUT/gate, gate.out, gate-wall.txt.
+#      The list is the stress mode, the young generation of 1 MiB, the
+#      verifier and the nursery off, and, in a final that touches the
+#      collector, the runtime or the compiler, the sixth pass: the stress
+#      mode with every object kept young, and moved, through its first 16
+#      collections (AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16), which finds a
+#      runtime call that keeps an argument made several allocations before
+#      it without a handle where the stress mode alone cannot. "Touches":
+#      a file under runtime/ or compiler/ differs from WAVE_BASE's merge
+#      base; without WAVE_BASE every final runs it. WAVE_SIXTH=1 runs it
+#      whatever the files, WAVE_SIXTH=0 never (WAVE_STRESS_AGE: another age);
+#      SUMMARY.txt's `sixth:` line says which and why
 #   3. letters.txt: sha256 of B, C', D' and avant_rt.o; nm.txt: the global
 #      symbols of avant_rt.o against runtime/avant_rt.exports
 #   4. the run goldens with C' in --debug, bare and --release, and once
@@ -99,6 +110,11 @@
 #      x86-64), and install.sh from the tarball into a private HOME with
 #      the smoke cases on the installed compiler: archive.txt,
 #      isa-check.log, install-check.log; red when either fails
+#   5d. d-stress: the compiler built by itself under the full stress mode
+#      (tools/d-stress.sh: D' must be C' byte for byte), and, when the sixth
+#      pass runs (step 2), again under its variant: OUT/dstress,
+#      OUT/dstress-age, dstress.log; red when a D' differs or a build fails.
+#      One thread each, beside the gate with WAVE_BESIDE
 #   5c. only with WAVE_BASE (a revision, such as the branch the wave starts
 #      from): the neutrality, tools/neutral.sh with the base cache's entry
 #      of the base (tools/base-cache.sh, built when missing) as the base,
@@ -511,11 +527,11 @@ case "$held_mode" in
 esac
 [ "${WAVE_PART:-}" = shared ] || echo "wave-final: $lock_line"
 # want STEP: whether WAVE_ONLY (a comma-separated list of cases, gate,
-# goldens, stats, smoke, neutral, la; unset: all) names the step.
+# goldens, stats, smoke, neutral, dstress, la; unset: all) names the step.
 # beside_steps: the steps the beside run (WAVE_BESIDE, below) takes once it is
 # started (beside_used set; beside_pid is its process until it is waited for):
 # this instance neither runs nor reports them itself.
-beside_steps=goldens,stats,smoke,neutral
+beside_steps=goldens,stats,smoke,neutral,dstress
 want() {
   [ -n "$beside_used" ] && case ",$beside_steps," in *",$1,"*) return 1 ;; esac
   [ -z "${WAVE_ONLY:-}" ] && return 0; case ",$WAVE_ONLY," in *",$1,"*) return 0 ;; esac; return 1
@@ -526,9 +542,25 @@ partial=""
 if [ -n "${WAVE_ONLY:-}" ]; then
   partial=1
   for w_x in $(echo "$WAVE_ONLY" | tr ',' ' '); do
-    case "$w_x" in cases|gate|goldens|stats|smoke|neutral|la) ;; *) echo "wave-final: WAVE_ONLY names '$w_x': one of cases, gate, goldens, stats, smoke, neutral, la" >&2; exit 2 ;; esac
+    case "$w_x" in cases|gate|goldens|stats|smoke|neutral|dstress|la) ;; *) echo "wave-final: WAVE_ONLY names '$w_x': one of cases, gate, goldens, stats, smoke, neutral, dstress, la" >&2; exit 2 ;; esac
   done
 fi
+# The sixth collector pass (step 2) and the d-stress under it (5d): in a
+# final that touches runtime/ or compiler/ since WAVE_BASE's merge base, in
+# every final without WAVE_BASE; WAVE_SIXTH=1 or 0 decides it instead (the
+# beside run is given this run's choice).
+stress_age=${WAVE_STRESS_AGE:-16}
+case "${WAVE_SIXTH:-}" in
+  1) sixth=1; sixth_why="WAVE_SIXTH=1" ;;
+  0) sixth=0; sixth_why="WAVE_SIXTH=0" ;;
+  *) if [ -z "${WAVE_BASE:-}" ]; then sixth=1; sixth_why="WAVE_BASE unset"
+     else
+       s_base=$(git merge-base "$WAVE_BASE" HEAD 2> /dev/null) || s_base=$WAVE_BASE
+       s_n=$(git diff --name-only "$s_base" HEAD -- runtime compiler 2> /dev/null | wc -l)
+       if [ "$s_n" -gt 0 ]; then sixth=1; sixth_why="$s_n files under runtime/ or compiler/ changed since $(git rev-parse --short=8 "$s_base" 2> /dev/null)"
+       else sixth=0; sixth_why="no file under runtime/ or compiler/ changed since $(git rev-parse --short=8 "$s_base" 2> /dev/null)"; fi
+     fi ;;
+esac
 # The steps on the shared side, 1b to 5c: run step by step, each through
 # the runner, or (WAVE_GROUP=1, with WAVE_RUNNER) by the script itself
 # called again (WAVE_PART=shared) under one runner call.
@@ -553,15 +585,15 @@ else skipped cases cases; fi
 # while the gate runs here. They are the same checks; what they prove is the
 # copy's C', which step 3's sha256 check against the gate's own C' makes the
 # one the gate proved. The wall drops by the goldens' stress pass and the rest.
-if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || want smoke || want neutral; }; then
-  bo=""; for b_x in goldens stats smoke neutral; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
+if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || want smoke || want neutral || want dstress; }; then
+  bo=""; for b_x in goldens stats smoke neutral dstress; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
   beside_tree=$out/beside-tree
   if mkdir -p "$beside_tree" && git worktree add -q --detach "$beside_tree/avant" HEAD < /dev/null > "$out/beside-setup.log" 2>&1 \
      && mkdir -p "$beside_tree/avant/bin" && cp -a bin/re2c "$beside_tree/avant/bin/re2c" && { for b_s in bin/v*; do [ -e "$b_s" ] && cp -a "$b_s" "$beside_tree/avant/bin/"; done; true; } \
      && { [ ! -d langarena ] || cp -a langarena "$beside_tree/avant/langarena"; } \
      && ln -s "$(realpath "$root/../LangArena" 2>/dev/null || echo /nonexistent)" "$beside_tree/LangArena"; then
     rm -rf "$beside_tree/avant/langarena/tmp"
-    (cd "$beside_tree/avant" && exec env WAVE_FINAL_RUN="$run_mark" WAVE_ONLY="$bo" WAVE_BESIDE=0 WAVE_GROUP=0 WAVE_PART= WAVE_LA=0 ${WAVE_BESIDE_STRESS_LIMIT:+GOLDEN_RUN_LIMIT_STRESS=$WAVE_BESIDE_STRESS_LIMIT} sh tools/wave-final.sh "$out/beside" ${base:+"$base"} < /dev/null > "$out/beside.log" 2>&1) &
+    (cd "$beside_tree/avant" && exec env WAVE_FINAL_RUN="$run_mark" WAVE_ONLY="$bo" WAVE_SIXTH="$sixth" WAVE_BESIDE=0 WAVE_GROUP=0 WAVE_PART= WAVE_LA=0 ${WAVE_BESIDE_STRESS_LIMIT:+GOLDEN_RUN_LIMIT_STRESS=$WAVE_BESIDE_STRESS_LIMIT} sh tools/wave-final.sh "$out/beside" ${base:+"$base"} < /dev/null > "$out/beside.log" 2>&1) &
     beside_pid=$!; beside_used=1
     echo "wave-final: $bo run beside the gate in $beside_tree/avant (WAVE_BESIDE=1, the default; WAVE_BESIDE=0 runs them after it), pid $beside_pid"
   else
@@ -571,9 +603,12 @@ if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || w
 fi
 
 # 2. the gate
+if want gate || want dstress; then step "sixth: $([ "$sixth" = 1 ] && echo "the stress pass that keeps objects young (AVANT_GC_STRESS_AGE=$stress_age) runs" || echo "not run") ($sixth_why)"; fi
 if want gate; then
 t0=$(now); curname=gate
-lk shared gate env GATE_OUT="$out/gate" GATE_GC_ENV='AVANT_GC_STRESS=1;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0' \
+gc_list='AVANT_GC_STRESS=1;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0'
+[ "$sixth" = 1 ] && gc_list="AVANT_GC_STRESS=1;AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=$stress_age;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0"
+lk shared gate env GATE_OUT="$out/gate" GATE_GC_ENV="$gc_list" \
   timeout -k 10 3600 sh tools/gate.sh < /dev/null > "$out/gate.out" 2>&1
 rc=$?; t1=$(now); echo "wall $(own "$t0" "$t1")" > "$out/gate-wall.txt"
 if [ $rc -eq 0 ] && grep -q '^GATE PASS' "$out/gate.out"; then step "gate: pass, $(cat "$out/gate-wall.txt")"; else step "gate: red (rc=$rc; $(tail -1 "$out/gate.out"))"; fi
@@ -606,7 +641,7 @@ if [ -n "$beside_pid" ]; then
   curname=beside
   wait "$beside_pid"; brc=$?; beside_pid=""
   # Its steps' lines (not its provenance, the skipped steps, nor its final line).
-  grep '^\(build\|goldens\|gcstats\|archive\|smoke\|neutral\):' "$out/beside/SUMMARY.txt" 2>/dev/null | grep -v ': skipped (WAVE_ONLY' > "$out/beside-lines.txt"
+  grep '^\(build\|goldens\|gcstats\|archive\|smoke\|neutral\|d-stress\):' "$out/beside/SUMMARY.txt" 2>/dev/null | grep -v ': skipped (WAVE_ONLY' > "$out/beside-lines.txt"
   while IFS= read -r b_l; do step "$b_l"; done < "$out/beside-lines.txt"
   # The copy's C' is the gate's: the same bytes (a tree built in another directory gives them).
   b_bad=""
@@ -738,6 +773,25 @@ elif [ -n "${WAVE_BASE:-}" ]; then
     fi
   fi
 else step "neutral: skipped (WAVE_BASE unset)"; fi
+
+# 5d. d-stress: D' built under the full stress mode, and under the sixth
+# pass's variant when that pass runs, each C' byte for byte.
+if want dstress; then
+  curname=d-stress; ds_line=""; ds_red=""
+  for ds_m in plain age; do
+    [ "$ds_m" = age ] && [ "$sixth" != 1 ] && continue
+    ds_out=$out/dstress; ds_env=""
+    [ "$ds_m" = age ] && { ds_out=$out/dstress-age; ds_env="AVANT_GC_STRESS_AGE=$stress_age"; }
+    t0=$(now)
+    # shellcheck disable=SC2086
+    lk shared "d-stress $ds_m" env -u AVANT_GC_STRESS_AGE $ds_env timeout -k 10 3600 sh tools/d-stress.sh "$ds_out" < /dev/null >> "$out/dstress.log" 2>&1
+    ds_rc=$?; t1=$(now)
+    ds_l=$(tail -n 1 "$ds_out/d-stress.txt" 2> /dev/null)
+    [ $ds_rc -eq 0 ] || ds_red=1
+    ds_line="$ds_line${ds_line:+; }${ds_l:-no line (rc=$ds_rc: dstress.log)}, $(own "$t0" "$t1")"
+  done
+  if [ -z "$ds_red" ]; then step "d-stress: green ($ds_line)"; else step "d-stress: red ($ds_line)"; fi
+else skipped dstress d-stress; fi
 }
 
 if [ "${WAVE_PART:-}" = shared ]; then shared_steps; exit 0; fi

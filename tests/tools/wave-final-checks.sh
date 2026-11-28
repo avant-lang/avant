@@ -91,7 +91,13 @@
 #     cache's part stitches (the harness's paths aside); a changed fixture,
 #     a changed program or a final with no la/stitched.txt is refused, named;
 #   neutral-count: the neutral line counts the programs that moved outside
-#     the change (by kind) and names the first five.
+#     the change (by kind) and names the first five;
+#   sixth-on, sixth-off: a head that changes runtime/ since WAVE_BASE runs
+#     the gate with the sixth collector pass (AVANT_GC_STRESS_AGE=16 in its
+#     list) and d-stress twice, plain and under the variant, each line in
+#     the d-stress line; a head that changes neither runtime/ nor compiler/
+#     runs neither (the `sixth:` line says why), and WAVE_SIXTH=1 forces
+#     them.
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
 [ $# -eq 1 ] || { echo "usage: sh tests/tools/wave-final-checks.sh WORK" >&2; exit 2; }
@@ -547,6 +553,33 @@ STUB
 final "$f" "$w/ncount.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=neutral
 has 'outside the change: 6 moved (4 sources, 2 LangArena), the first five: a/one.av a/two.av a/three.av a/five.av six ' "$w/ncount.out/SUMMARY.txt"
 say neutral-count $? "$(line neutral: "$w/ncount.out/SUMMARY.txt")"
+# 15b. The sixth collector pass and the d-stress under it: a final that
+# touches runtime/ or compiler/ runs both.
+f=$(fake sixth)
+printf '#!/bin/sh\necho "$GATE_GC_ENV" > "$(dirname "$0")/../gate-env.txt"\necho "GATE PASS (stub)"\n' > "$f/tools/gate.sh"
+cat > "$f/tools/d-stress.sh" <<'STUB'
+#!/bin/sh
+mkdir -p "$1"; echo "d-stress: D' built under AVANT_GC_STRESS=1${AVANT_GC_STRESS_AGE:+ AVANT_GC_STRESS_AGE=$AVANT_GC_STRESS_AGE} is C' byte for byte at stub (1 s)" > "$1/d-stress.txt"
+STUB
+mkdir -p "$f/runtime"; echo a > "$f/runtime/x.c"; printf '/gate-env.txt\n' > "$f/.gitignore"
+(cd "$f" && git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -q -m t && git branch -q base && echo b > runtime/x.c && git -c user.name=t -c user.email=t@t commit -q -am t2) > /dev/null 2>&1
+final "$f" "$w/sixth.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=gate,dstress
+s=$w/sixth.out/SUMMARY.txt
+grep -q 'AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16;' "$f/gate-env.txt" 2>/dev/null && has '^sixth: the stress pass that keeps objects young (AVANT_GC_STRESS_AGE=16) runs (1 files under runtime/ or compiler/ changed since ' "$s" \
+  && has "^d-stress: green (d-stress: D' built under AVANT_GC_STRESS=1 is C' byte for byte at stub (1 s), .*; d-stress: D' built under AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16 is C' byte for byte" "$s"
+say sixth-on $? "$(cat "$f/gate-env.txt" 2>/dev/null); $(line sixth: "$s"); $(line d-stress: "$s")"
+(cd "$f" && echo doc > notes.txt && git add notes.txt && git -c user.name=t -c user.email=t@t commit -q -m t3 && git branch -q -f base) > /dev/null 2>&1
+(cd "$f" && echo doc2 > notes.txt && git -c user.name=t -c user.email=t@t commit -q -am t4) > /dev/null 2>&1
+final "$f" "$w/sixth2.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=gate,dstress
+s=$w/sixth2.out/SUMMARY.txt
+! grep -q 'STRESS_AGE' "$f/gate-env.txt" 2>/dev/null && has '^sixth: not run (no file under runtime/ or compiler/ changed since ' "$s" \
+  && has "^d-stress: green (d-stress: D' built under AVANT_GC_STRESS=1 is C' byte for byte at stub (1 s), [^;]*)$" "$s"
+r1=$?
+final "$f" "$w/sixth3.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=gate WAVE_SIXTH=1
+grep -q 'AVANT_GC_STRESS_AGE=16' "$f/gate-env.txt" 2>/dev/null && has '^sixth: the stress pass .* runs (WAVE_SIXTH=1)$' "$w/sixth3.out/SUMMARY.txt"
+r2=$?
+[ $r1 = 0 ] && [ $r2 = 0 ]
+say sixth-off $? "$r1 $r2 $(line sixth: "$s"); $(line d-stress: "$s"); $(line sixth: "$w/sixth3.out/SUMMARY.txt")"
 # 16. WAVE_BESIDE (default 1): the goldens and the statistics run in a copy (a detached
 # worktree of HEAD with its own build of C') while the gate runs; their lines
 # join the summary, and the copy's C' must be the gate's byte for byte.
