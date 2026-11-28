@@ -7,11 +7,14 @@
 # and repeated lengths: /echo answers with the
 # request's head as it arrived, the lines joined by "|"; /to?URL answers
 # 302 with Location: URL; /drip sends its body a byte every 0.25 s and
-# /stall two bytes of it, then nothing for 5 s.
+# /stall two bytes of it, then nothing for 5 s; /reset sends half a head
+# and resets the connection (SO_LINGER 0), /reset-first resets it before
+# a byte of its answer, /nothing closes it cleanly before a byte.
 # Usage: keep_server.py PORT_FILE KEEP. Writes its port to PORT_FILE and
 # serves until GET /__stop, which it answers and then exits.
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -79,6 +82,13 @@ def serve(c):
             # Two bytes of a body of 10, then nothing for 5 s.
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
             time.sleep(5)
+            return
+        if path in ("/reset", "/reset-first", "/nothing"):
+            if path == "/reset":
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-")
+                time.sleep(0.1)
+            if path != "/nothing":
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             return
         if path.startswith("/to?"):
             # A redirect to the URL after "?", as given.

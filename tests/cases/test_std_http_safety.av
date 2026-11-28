@@ -641,8 +641,10 @@ fn client_framing_cases(c: Checks, root: String) {
   }
   port = wait_port(port_file)
   c.expect(port > 0, "the keep-open server is listening")
-  paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close"]
-  wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close"]
+  // A reset before the answer is whole, or a close before a byte of it,
+  // is named as such (both were "invalid HTTP response").
+  paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close", "/reset", "/reset-first", "/nothing"]
+  wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close", "the connection to 127.0.0.1:${port} was reset", "the connection to 127.0.0.1:${port} was reset", "127.0.0.1:${port} closed the connection without answering"]
   hs: Array(Header) = []
   factor = load_factor()
   for i in 0..paths.size {
@@ -1287,6 +1289,43 @@ fn emfile_cases(c: Checks, root: String) {
     c.eq_str(fs.read(log) ?? "", "cpu while accept failed: under 300 ms\n", "a failing accept does not spin the loop")
   } else {
     c.expect(false, "AVANT_COMPILER is set for the EMFILE test")
+  }
+}
+
+// A socket whose writes fail for good (the peer reset it: EPIPE,
+// ECONNRESET) was polled for writable and written again each time, a
+// busy loop of about 100,000 writes a second until the client gave up;
+// such a socket is now shut down for writing and closed by the peer's
+// close. The fault shim of tests/fixtures/os makes every socket write
+// fail; the count of writes it failed (its log has a line each) must
+// stay small, and every request must end, named as the close it met.
+// And a receive a signal interrupted (EINTR) ended the connection, read
+// by the client as an invalid response: it is read again.
+fn write_fail_cases(c: Checks, root: String) {
+  if compiler = process.env("AVANT_COMPILER") {
+    stamp = now_ms()
+    dir = "${scratch()}/write-fail-${stamp}"
+    mkdir_p(dir)
+    so = "${dir}/fault_shim.so"
+    bin = "${dir}/fault_ops"
+    cargs = ["-shared", "-fPIC", "-O1", "-o", so, "${root}/tests/fixtures/os/fault_shim.c", "-ldl"]
+    c.eq_int(run_out("cc", cargs, "${dir}/shim.log") ?? -1, 0, "the fault shim builds")
+    c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/fault_ops.av", bin, "${dir}/ops.log"), 0, "the operations' program compiles")
+    rules = ["write:EPIPE:*:sock", "write:ECONNRESET:*:sock", "read:EINTR:%2:sock"]
+    wants = ["closed the connection without answering", "closed the connection without answering", "ok served: 200 200 200"]
+    for i in 0..rules.size {
+      w = "${dir}/r${i}"
+      mkdir_p(w)
+      a = ["-c", "cd ${w} && exec timeout -s KILL 30 env LD_PRELOAD=${so} AVANT_FAULT='${rules[i]}' AVANT_FAULT_LOG=${w}/faults.log ${bin} http ${w} > ${w}/out 2> ${w}/err < /dev/null"]
+      code = run_out("/bin/sh", a, "${w}/sh.log") ?? -1
+      err = fs.read("${w}/err") ?? ""
+      faults = (fs.read("${w}/faults.log") ?? "").split("\n").size - 1
+      c.eq_int(code, 0, "the server and its client end under ${rules[i]}")
+      c.expect(err.contains(wants[i]), "under ${rules[i]} each request ends as: ${wants[i]} (${err.strip()})")
+      c.expect(faults > 0 && faults < 100, "under ${rules[i]} the failing calls are not retried in a loop (${faults} made)")
+    }
+  } else {
+    c.expect(false, "AVANT_COMPILER is set for the write failure test")
   }
 }
 
@@ -1987,6 +2026,7 @@ fn main: Int {
   ws_deadline_cases(c, avant_test_root())
   ws_cut_cases(c, avant_test_root())
   emfile_cases(c, avant_test_root())
+  write_fail_cases(c, avant_test_root())
   later_cases(c, avant_test_root())
   ws_live_cases(c, live.join() ?? "the liveness task trapped")
   c.finish()

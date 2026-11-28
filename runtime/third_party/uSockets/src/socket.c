@@ -18,6 +18,7 @@
 #ifndef LIBUS_USE_IO_URING
 
 #include "libusockets.h"
+#include <errno.h>
 #include "internal/internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,25 @@ void *us_socket_get_native_handle(int ssl, struct us_socket_t *s) {
     return (void *) (uintptr_t) us_poll_fd((struct us_poll_t *) s);
 }
 
+/* Avant patch (runtime/third_party/NOTICE.md): a write that failed for
+ * good (the peer reset the connection, EPIPE, ENOTCONN, any error but a
+ * full buffer, an interruption or a short supply of kernel memory) shuts
+ * the socket down for writing, so that it is no longer polled for
+ * writable: it was retried every time epoll said writable, a busy loop
+ * for as long as the socket stayed open. The peer's close, or the error
+ * event that comes with a reset, then closes it. Returns 1 when it did. */
+static int us_internal_write_failed_for_good(struct us_socket_t *s, int written) {
+    if (written >= 0) {
+        return 0;
+    }
+    int err = errno;
+    if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ENOBUFS || err == ENOMEM) {
+        return 0;
+    }
+    us_socket_shutdown(0, s);
+    return 1;
+}
+
 /* This is not available for SSL sockets as it makes no sense. */
 int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int header_length, const char *payload, int payload_length) {
 
@@ -163,6 +183,9 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
     }
 
     int written = bsd_write2(us_poll_fd(&s->p), header, header_length, payload, payload_length);
+    if (us_internal_write_failed_for_good(s, written)) {
+        return 0;
+    }
     if (written != header_length + payload_length) {
         /* Avant patch (runtime/third_party/NOTICE.md):
          * mark the failed write as us_socket_write does. Without it a short
@@ -188,6 +211,9 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
     }
 
     int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
+    if (us_internal_write_failed_for_good(s, written)) {
+        return 0;
+    }
     if (written != length) {
         s->context->loop->data.last_write_failed = 1;
         us_poll_change(&s->p, s->context->loop, LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);

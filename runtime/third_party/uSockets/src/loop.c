@@ -21,6 +21,7 @@
 #include "internal/internal.h"
 #include <stdlib.h>
 #include <errno.h>
+#include <sys/socket.h>
 
 /* Avant patch (runtime/third_party/NOTICE.md): accept failed because the
  * process or the system is out of descriptors or memory (EMFILE, ENFILE,
@@ -340,8 +341,15 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
 
             /* Such as epollerr epollhup */
             if (error) {
-                /* Todo: decide what code we give here */
-                s = us_socket_close(0, s, 0, NULL);
+                /* Avant patch (runtime/third_party/NOTICE.md): the socket's
+                 * pending error (a reset, a refused or timed-out connection)
+                 * is the close code, 0 when it has none, as the read path's. */
+                int err = 0;
+                socklen_t err_len = sizeof(err);
+                if (getsockopt(us_poll_fd(&s->p), SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
+                    err = 0;
+                }
+                s = us_socket_close(0, s, err, NULL);
                 return;
             }
 
@@ -416,9 +424,15 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
                         us_poll_change(&s->p, us_socket_context(0, s)->loop, us_poll_events(&s->p) & LIBUS_SOCKET_WRITABLE);
                         s = s->context->on_end(s);
                     }
-                } else if (length == LIBUS_SOCKET_ERROR && !bsd_would_block()) {
-                    /* Todo: decide also here what kind of reason we should give */
-                    s = us_socket_close(0, s, 0, NULL);
+                } else if (length == LIBUS_SOCKET_ERROR && !bsd_would_block() && errno != EINTR) {
+                    /* Avant patch (runtime/third_party/NOTICE.md): a receive a
+                     * signal interrupted (EINTR) is not an error of the
+                     * connection: the socket stays readable and the next
+                     * iteration reads it again (the poll is level-triggered). Any
+                     * other error closes it with its errno as the close code, so
+                     * that on_close can tell a reset from a clean close (0). */
+                    int err = errno;
+                    s = us_socket_close(0, s, err ? err : -1, NULL);
                 }
             }
         }

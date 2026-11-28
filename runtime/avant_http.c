@@ -11,6 +11,7 @@
 #include "picohttpparser.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -6343,11 +6344,20 @@ static struct us_socket_t *fetch_on_data(struct us_socket_t *s, char *data,
   return s;
 }
 
+/* code is the socket's error when the connection failed (a reset, a
+ * receive error), 0 when this side or the peer closed it cleanly. The
+ * exchange closes the socket itself with 0 once the response is whole,
+ * so an error here came before it was: a reset (5) or another failure
+ * of the connection (4), where the partial response was read as an
+ * invalid one. */
 static struct us_socket_t *fetch_on_close(struct us_socket_t *s, int code,
                                           void *reason) {
-  (void)code;
+  FetchState *st = fetch_of_socket(s);
   (void)reason;
-  fetch_of_socket(s)->sock = NULL;
+  if (code != 0 && !st->failed) {
+    st->failed = code == ECONNRESET || code == EPIPE ? 5 : 4;
+  }
+  st->sock = NULL;
   return s;
 }
 
@@ -6529,8 +6539,16 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     free(st);
     return avant_str_empty();
   }
-  if (st->failed == 2) {
-    set_status(2);
+  if (st->failed == 2 || st->failed == 4 || st->failed == 5) {
+    set_status(st->failed);
+    free(st->buf);
+    free(st);
+    return avant_str_empty();
+  }
+  if (st->len == 0) {
+    /* The server closed the connection before a byte of its answer (an
+     * interim answer alone is an invalid response, as before). */
+    set_status(6);
     free(st->buf);
     free(st);
     return avant_str_empty();
