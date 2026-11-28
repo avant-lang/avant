@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <execinfo.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -919,6 +920,145 @@ static int sd_read(const void *addr, size_t n, uint64_t *out) {
   return 1;
 }
 
+/* The written pages by the pagemap file's PAGEMAP_SCAN ioctl (newer
+ * kernels), the same record the file's entries hold: a read of the file
+ * gives every page an 8-byte entry the kernel builds from the page (its
+ * frame, its kind, whether it is mapped once: a lookup of the page for
+ * each present one, most of the kernel's time in a verification), the
+ * ioctl only the ranges of pages whose soft-dirty bit is set, from the
+ * page table's bit and the mapping's as the file's entry reads them. Used
+ * only when the probe found both answering alike (sd_scan_probe); a failed
+ * call reads the file instead, then and for the rest of the run. */
+#if defined(__linux__) && defined(_IOWR)
+/* The ioctl's argument and result, as <linux/fs.h> declares them (that
+ * header is not included: its BLOCK_SIZE would replace the collector's). */
+struct sd_page_region {
+  uint64_t start;
+  uint64_t end;
+  uint64_t categories;
+};
+struct sd_scan_arg {
+  uint64_t size;
+  uint64_t flags;
+  uint64_t start;
+  uint64_t end;
+  uint64_t walk_end;
+  uint64_t vec;
+  uint64_t vec_len;
+  uint64_t max_pages;
+  uint64_t category_inverted;
+  uint64_t category_mask;
+  uint64_t category_anyof_mask;
+  uint64_t return_mask;
+};
+#define SD_PAGEMAP_SCAN _IOWR('f', 16, struct sd_scan_arg)
+#define SD_PAGE_IS_SOFT_DIRTY (1ULL << 7)
+static int sd_scan;
+static struct sd_page_region sd_vec[512];
+
+static int sd_scan_dirty(const void *addr, size_t n, uint64_t *out) {
+  uint64_t lo = (uint64_t)(uintptr_t)addr;
+  uint64_t end = lo + (uint64_t)n * PAGE_SIZE;
+  uint64_t at = lo;
+  memset(out, 0, n * sizeof(uint64_t));
+  while (at < end) {
+    struct sd_scan_arg a;
+    long k;
+    long j;
+    memset(&a, 0, sizeof a);
+    a.size = sizeof a;
+    a.start = at;
+    a.end = end;
+    a.vec = (uint64_t)(uintptr_t)sd_vec;
+    a.vec_len = sizeof sd_vec / sizeof sd_vec[0];
+    a.category_mask = SD_PAGE_IS_SOFT_DIRTY;
+    a.return_mask = SD_PAGE_IS_SOFT_DIRTY;
+    k = ioctl(sd_pagemap, SD_PAGEMAP_SCAN, &a);
+    if (k < 0) {
+      return 0;
+    }
+    for (j = 0; j < k; j++) {
+      uint64_t p;
+      if (sd_vec[j].start < at || sd_vec[j].end > end || sd_vec[j].start > sd_vec[j].end) {
+        return 0;
+      }
+      for (p = (sd_vec[j].start - lo) / PAGE_SIZE; p < (sd_vec[j].end - lo) / PAGE_SIZE; p++) {
+        out[p] = SD_BIT;
+      }
+    }
+    if (a.walk_end >= end) {
+      break;
+    }
+    if (a.walk_end <= at) {
+      return 0;
+    }
+    at = a.walk_end;
+  }
+  return 1;
+}
+
+/* Do the file and the ioctl say the same of pages written before and after
+ * a clear, and of a mapping made after it and never written (the kernel
+ * counts every page of a new mapping written, and of a mapping a new one
+ * was merged into: so the written pattern is asked before the new one is
+ * made, and agreement after)? */
+static int sd_scan_agree(const volatile uint8_t *a, size_t n, uint64_t *f, uint64_t *s) {
+  size_t i;
+  if (!sd_read((const void *)a, n, f) || !sd_scan_dirty((const void *)a, n, s)) {
+    return 0;
+  }
+  for (i = 0; i < n; i++) {
+    if ((f[i] & SD_BIT) != s[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int sd_scan_probe(void) {
+  uint64_t f[4];
+  uint64_t s[4];
+  int ok = 0;
+  int i;
+  volatile uint8_t *pg = mmap(NULL, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  volatile uint8_t *fresh;
+  if (pg == MAP_FAILED) {
+    return 0;
+  }
+  for (i = 0; i < 4; i++) {
+    pg[(size_t)i * PAGE_SIZE] = 1;
+  }
+  if (sd_clear_all()) {
+    pg[PAGE_SIZE] = 2;
+    pg[3 * PAGE_SIZE] = 2;
+    ok = sd_scan_agree(pg, 4, f, s) && !s[0] && s[1] && !s[2] && s[3];
+    fresh = ok ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+    if (fresh != MAP_FAILED) {
+      ok = sd_scan_agree(fresh, 1, f, s) && sd_scan_agree(pg, 4, f, s);
+      munmap((void *)fresh, PAGE_SIZE);
+    } else {
+      ok = 0;
+    }
+  }
+  munmap((void *)pg, 4 * PAGE_SIZE);
+  return ok;
+}
+#endif
+
+/* The soft-dirty bits of N pages from ADDR into OUT (SD_BIT where set;
+ * the other bits of a pagemap entry may be set too); 1 when all read. */
+static int sd_read_dirty(const void *addr, size_t n, uint64_t *out) {
+#ifdef SD_PAGEMAP_SCAN
+  if (sd_scan) {
+    if (sd_scan_dirty(addr, n, out)) {
+      return 1;
+    }
+    sd_scan = 0;
+  }
+#endif
+  return sd_read(addr, n, out);
+}
+
 static void sd_off(void) {
   gc_heap.sd_mode = 0;
   sd_based = 0;
@@ -946,6 +1086,9 @@ static int sd_probe(void) {
     ok = sd_read((const void *)pg, 1, &e) && (e & SD_BIT);
   }
   munmap((void *)pg, PAGE_SIZE);
+#ifdef SD_PAGEMAP_SCAN
+  sd_scan = ok && sd_scan_probe();
+#endif
   return ok;
 }
 
@@ -1010,7 +1153,7 @@ static int verify_no_stale_marks_incr(void) {
     sd_map_cap = pages;
     sd_map = gc_xrealloc(sd_map, sd_map_cap * sizeof(uint64_t));
   }
-  if (!sd_read(gc_heap.base, pages, sd_map)) {
+  if (!sd_read_dirty(gc_heap.base, pages, sd_map)) {
     return 0;
   }
   {
@@ -1771,7 +1914,7 @@ static int vi_sticky(void) {
   }
   /* The pages written since the clear (or, without one at this
    * collection, since the last): this collection's own writes. */
-  if (!sd_read(gc_heap.base, pages, sd_map)) {
+  if (!sd_read_dirty(gc_heap.base, pages, sd_map)) {
     return 0;
   }
   pg_build_hot(pg_recm, pages);
