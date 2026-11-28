@@ -2279,11 +2279,30 @@ class Gen {
     keep = fresh("v")
     line("${keep}: Array(String) = []")
     line("${acc} = 0")
+    r = rng.below(4)
+    hk = fresh("v")
+    if r == 3 {
+      line("${hk} = Hash(String, Int).new()")
+    }
     line("for ${i} in 0..${n} {")
     self.ind += 1
     s = fresh("v")
-    r = rng.below(3)
-    if r == 0 {
+    if r == 3 {
+      // Everything kept: the array of strings grows past the size the
+      // collector makes in place (a buffer of thousands of references),
+      // a string goes in at the front now and then (the slots after it
+      // move), and a String-keyed hash grows while its new keys are
+      // young.
+      feat("alloc-keep-all")
+      line("${s} = \"k\${${i}}.\${${i} % 13}\"")
+      line("if ${i} % ${rng.range(5, 40)} == 0 {")
+      line("  ${keep}.insert(0, ${s})")
+      line("} else {")
+      line("  ${keep}.push(${s})")
+      line("}")
+      line("${hk}[${s}] = ${i}")
+      line("${acc} = (${acc} &* 31) &+ ${keep}[${i} / 2].size")
+    } else if r == 0 {
       line("${s} = \"\${${i}}-\${${i} % 7}\"")
       line("${acc} = (${acc} &* 31) &+ ${s}.size")
       line("if ${i} % ${rng.range(3, 50)} == 0 {")
@@ -2306,6 +2325,9 @@ class Gen {
     self.ind -= 1
     line("}")
     line("puts(\"alloc \${${acc}} \${${keep}.size} \${${keep}.join(\",\").size}\")")
+    if r == 3 {
+      line("puts(\"keyed \${${hk}.size} \${${hk}[${keep}[0]] ?? -1} \${${hk}[${keep}[${keep}.size - 1]] ?? -1}\")")
+    }
     _ = declare(acc, t_int)
   }
 
