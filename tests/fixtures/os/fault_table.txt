@@ -12,10 +12,6 @@
 #   trap TEXT the program ends with status 1 and TEXT on stderr
 # Every row must also end within its time, not by a signal, with no
 # descriptor left open, and (but for a real limit) with the fault made.
-# Left out, until it is fixed: the http operation under 12 and 16
-# descriptors, whose client ends by a segmentation fault now and then
-# when the descriptors run out (about 1 run in 20 to 60 alone, both rows under
-# AVANT_GC_VERIFY=1 in the suite: a defect of the HTTP client's start).
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -342,4 +338,18 @@ http	write:EAGAIN:%2:sock	= http: ok served: 200 200 200
 http	write:EINTR:%2:sock	= http: ok served: 200 200 200
 http	write:ENOBUFS:3:sock	= http: ok served: 200 200 200
 http	close:EIO:*:fd>=3	= http: ok served: 200 200 200
+http	real:nofile=12	~ any
+http	real:nofile=16	~ any
 http	real:nofile=24	~ any
+http	loop:EMFILE:1:epoll	= http: error could not listen on 127.0.0.1:0
+http	loop:EMFILE:2:epoll	~ ok
+http	loop:EMFILE:4:epoll	~ ok
+http	loop:EMFILE:1:timerfd	= http: error could not listen on 127.0.0.1:0
+http	loop:EMFILE:2:timerfd	= http: error could not listen on 127.0.0.1:0
+http	loop:EMFILE:3:timerfd	~ ok
+http	loop:EMFILE:4:timerfd	~ ok
+http	loop:ENFILE:5:timerfd	~ ok
+http	loop:EMFILE:1:eventfd	= http: error could not listen on 127.0.0.1:0
+http	loop:EMFILE:2:eventfd	~ ok
+http	loop:EMFILE:*	= http: error could not listen on 127.0.0.1:0
+http	loop:EMFILE:2+:epoll	~ ok

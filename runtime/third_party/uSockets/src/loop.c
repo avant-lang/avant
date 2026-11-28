@@ -40,10 +40,20 @@ static void avant_accept_failed(struct us_listen_socket_t *ls, struct us_loop_t 
 }
 
 /* The loop has 2 fallthrough polls */
-void us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct us_loop_t *loop),
+/* Avant patch (runtime/third_party/NOTICE.md): returns 0, with what it made
+ * freed, when the sweep timer, the receive buffer or the wakeup cannot be
+ * had (a process out of descriptors or memory); the loop is not made. */
+int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct us_loop_t *loop),
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     loop->data.sweep_timer = us_create_timer(loop, 1, 0);
+    if (!loop->data.sweep_timer) {
+        return 0;
+    }
     loop->data.recv_buf = malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    if (!loop->data.recv_buf) {
+        us_timer_close(loop->data.sweep_timer);
+        return 0;
+    }
     loop->data.ssl_data = 0;
     loop->data.head = 0;
     loop->data.iterator = 0;
@@ -56,7 +66,13 @@ void us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct
     loop->data.iteration_nr = 0;
 
     loop->data.wakeup_async = us_internal_create_async(loop, 1, 0);
+    if (!loop->data.wakeup_async) {
+        free(loop->data.recv_buf);
+        us_timer_close(loop->data.sweep_timer);
+        return 0;
+    }
     us_internal_async_set(loop->data.wakeup_async, (void (*)(struct us_internal_async *)) wakeup_cb);
+    return 1;
 }
 
 void us_internal_loop_data_free(struct us_loop_t *loop) {

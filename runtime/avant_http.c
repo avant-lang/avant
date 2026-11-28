@@ -6443,11 +6443,13 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   }
   st->write_chunk = http_ws_write_chunk();
   st->idle_ms = idle_ms <= 0 ? 0 : idle_ms > INT32_MAX ? INT32_MAX : (uint32_t)idle_ms;
+  /* A loop, a context or a timer that cannot be made (the process is out
+   * of descriptors or memory) fails the request (4), never the connect. */
   loop = us_create_loop(0, US_LOOP_CB(fetch_wakeup), srv_pre, srv_post,
                         (unsigned int)sizeof(FetchState *));
   if (!loop) {
     free(st);
-    set_status(1);
+    set_status(4);
     return avant_str_empty();
   }
   *(FetchState **)us_loop_ext(loop) = st;
@@ -6456,7 +6458,7 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   if (!ctx) {
     us_loop_free(loop);
     free(st);
-    set_status(1);
+    set_status(4);
     return avant_str_empty();
   }
   us_socket_context_on_open(0, ctx, fetch_on_open);
