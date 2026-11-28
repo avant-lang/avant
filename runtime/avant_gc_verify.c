@@ -1579,22 +1579,35 @@ static void vi_sources(size_t pages, void (*examine)(void *)) {
 }
 
 /* M's examination of one slot of P (PY: P is young). */
+/* The word's examination reads the slot and the object's flags once:
+ * nothing the examination writes (the verifier's own lists and bits, and
+ * outside the heap's side bits the header's VSEEN) is a slot or one of the
+ * flags it tests. */
 static inline __attribute__((always_inline)) void vi_m_slot(void **slot, int py, int *ny) {
-  void *st = vi_trace(*slot);
-  vi_cand += (uint64_t)vi_lost(*slot, st);
-  /* The field rule (verify_field_rule: the whole check reports it). */
-  vi_cand += (uint64_t)field_rule_broken(*slot, st);
-  /* An object the last whole T proved unreached is named again. */
-  vi_cand += (uint64_t)(st && vr_unreached(st));
-  vi_note(slot, st);
-  if (st) {
-    if (py) {
-      if (vi_from_roots) {
-        rem_named_found(st);
-      }
-    } else if (avant_header(st)->flags & AVANT_FLAG_YOUNG) {
-      *ny = 1;
+  void *w = *slot;
+  void *st = vi_trace(w);
+  uint16_t fl;
+  if (!st) {
+    /* vi_lost, then vi_note with nothing found. */
+    if (vi_lost(w, st)) {
+      vi_cand++;
+      vi_note(slot, st);
     }
+    return;
+  }
+  fl = avant_header(st)->flags;
+  /* The field rule (verify_field_rule: the whole check reports it), and
+   * an object the last whole T proved unreached named again. */
+  vi_cand += (uint64_t)field_rule_broken(w, st) + (uint64_t)vr_unreached(st);
+  if (fl & (AVANT_FLAG_YOUNG | AVANT_FLAG_FORWARDED)) {
+    vi_note(slot, st);
+  }
+  if (py) {
+    if (vi_from_roots) {
+      rem_named_found(st);
+    }
+  } else if (fl & AVANT_FLAG_YOUNG) {
+    *ny = 1;
   }
 }
 
@@ -1688,11 +1701,20 @@ static int vi_remembered(void) {
 
 /* T's examination of one slot, and of one object. */
 static inline __attribute__((always_inline)) void vi_t_slot(void **slot) {
-  void *st = vi_trace(*slot);
-  if (st && (avant_header(st)->flags & AVANT_FLAG_FORWARDED)) {
+  void *w = *slot;
+  void *st = vi_trace(w);
+  if (!st) {
+    if (vi_lost(w, st)) {
+      vi_note(slot, st);
+    }
+    return;
+  }
+  if (avant_header(st)->flags & AVANT_FLAG_FORWARDED) {
     vi_cand++;
   }
-  vi_note(slot, st);
+  if (avant_header(st)->flags & (AVANT_FLAG_YOUNG | AVANT_FLAG_FORWARDED)) {
+    vi_note(slot, st);
+  }
 }
 
 static void vi_t_object(void *p) {
