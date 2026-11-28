@@ -131,6 +131,11 @@ fn test_refusals(c: Checks) {
   root = cwd_here()
   dir = scratch_dir()
   rs = refusals(root)
+  // In the mutation campaign's copy (tools/checker-mutants.py build) every
+  // refusal calls through a numbered guard, so the pieces the pairs name
+  // are read there by the campaign's own `pairs` step instead.
+  ck = fs.read("${root}/compiler/checker.av") ?? ""
+  mutant_copy = ck.contains("pub fn mutant_skips(")
   c.expect(rs.size > 0, "tests/refusals holds the programs (${rs.size})")
   jobs: Array(HJob) = []
   for i in 0..rs.size {
@@ -152,7 +157,7 @@ fn test_refusals(c: Checks) {
       ok = false
       missing = "at ${r.at}"
     }
-    if ok && r.name.starts_with("pairs/") {
+    if ok && r.name.starts_with("pairs/") && !mutant_copy {
       bad = pair_sites_ok(root, r.root)
       if bad.size > 0 {
         ok = false
