@@ -204,6 +204,7 @@ flags_of() { # PATH -> the extra compile flags the suite uses
     examples/zlib.av) echo "--lib z" ;;
     tests/fixtures/ffi/drop_wait.av) echo "--cc $root/tests/fixtures/ffi/drop_wait.c" ;;
     tests/fixtures/ffi/*) echo "--cc $root/tests/fixtures/ffi/ffi.c" ;;
+    tests/fixtures/os/callback_loop.av) echo "--cc $root/tests/fixtures/os/callback_loop.c" ;;
   esac
 }
 scalar_programs() {
