@@ -17,6 +17,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -3151,9 +3152,10 @@ typedef struct HttpHead {
 } HttpHead;
 
 /* Whether a request target that does not begin with '/' (the origin
- * form) is one its method may have: the asterisk form ("*"), the
- * absolute form (a scheme, then "://"), or for CONNECT any (its authority
- * form, RFC 9112 3.2.3). The authority form was taken as any method's
+ * form) is one its method may have: the asterisk form ("*") for OPTIONS
+ * only (RFC 9112 3.2.4; "GET *" was taken and routed), the absolute form
+ * (a scheme, then "://"), or for CONNECT any (its authority form, RFC 9112
+ * 3.2.3). The authority form was taken as any method's
  * target ("GET h:80", routed and answered 404), where a proxy or a second
  * parser refuses it. */
 static __attribute__((noinline, cold)) int
@@ -3165,7 +3167,7 @@ http_target_other_valid(const AvantHttpReq *req) {
     return 1;
   }
   if (n == 1 && t[0] == '*') {
-    return 1;
+    return req->method_len == 7 && memcmp(req->method, "OPTIONS", 7) == 0;
   }
   if (n == 0 || !((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= 'A' && t[0] <= 'Z'))) {
     return 0;
@@ -5212,6 +5214,9 @@ typedef struct WsClient {
   int handshake_done;
   int handshake_ok;
   int failed;
+  /* The close code this side failed the connection with (1002, 1007,
+   * 1009, 1011; std.ws's WsClosed.failed), 0 when it did not. */
+  int fail_code;
   int closed;
   int close_sent;
   int close_code;
@@ -5283,12 +5288,28 @@ static void ws_client_flush(WsClient *c) {
   pthread_mutex_unlock(&c->mu);
 }
 
+/* The masks and the key from getrandom(2): one system call, no
+ * descriptor (each frame opened, read and closed /dev/urandom: three
+ * calls and a FILE). /dev/urandom stays the fallback where the call is
+ * missing, rand() the last. */
 static void ws_client_random(unsigned char *out, size_t n) {
-  FILE *f = fopen("/dev/urandom", "rb");
   size_t got = 0;
-  if (f) {
-    got = fread(out, 1, n, f);
-    fclose(f);
+  while (got < n) {
+    ssize_t r = getrandom(out + got, n - got, 0);
+    if (r > 0) {
+      got += (size_t)r;
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  if (got < n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+      got += fread(out + got, 1, n - got, f);
+      fclose(f);
+    }
   }
   while (got < n) {
     out[got] = (unsigned char)(rand() >> 7);
@@ -5424,6 +5445,9 @@ static void ws_client_fail(WsClient *c, int code) {
   send = !c->close_sent;
   c->close_sent = 1;
   c->failed = 1;
+  if (!c->fail_code) {
+    c->fail_code = code;
+  }
   pthread_mutex_unlock(&c->mu);
   if (send) {
     ws_client_send_frame(c, 8, (const char *)payload, 2);
@@ -5985,6 +6009,19 @@ char *avant_ws_client_close_reason(avant_int id) {
  * avant_http_take_status: a C function is bound by one module). */
 avant_int avant_ws_client_take_status(void) {
   return avant_http_take_status();
+}
+
+/* The close code this side failed the connection with, 0 when it did
+ * not (or the connection is gone). */
+avant_int avant_ws_client_fail_code(avant_int id) {
+  WsClient *c = ws_client_acquire(id);
+  avant_int code;
+  if (!c) { return 0; }
+  pthread_mutex_lock(&c->mu);
+  code = c->fail_code;
+  pthread_mutex_unlock(&c->mu);
+  ws_client_release(c);
+  return code;
 }
 
 avant_int avant_ws_client_close_code(avant_int id) {

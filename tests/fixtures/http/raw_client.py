@@ -502,6 +502,8 @@ def lines():
     s.close()
     out.append("version-12-keeps:%s" % (200 if got == [(200, b"pong"), (200, b"pong")] else "BAD(%r)" % got))
     case("authority-form", b"GET x:80 HTTP/1.1\r\nHost: x\r\n\r\n" + hidden, 400, True)
+    # The asterisk form is OPTIONS's only (RFC 9112 3.2.4).
+    case("asterisk-get", b"GET * HTTP/1.1\r\nHost: x\r\n\r\n" + hidden, 400, True)
     return ",".join(out)
 
 

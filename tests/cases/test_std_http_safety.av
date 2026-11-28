@@ -1105,7 +1105,7 @@ fn ws_bad_client(port: Int, mode: String): String {
         switch conn.recv(5000) {
           case m: http.WsMessage { msgs = "${msgs}${m.body.size}," }
           case w: ws.WsClosed {
-            ended = "closed ${w.code} ${w.reason} ${w.clean}"
+            ended = "closed ${w.code} ${w.reason} ${w.clean} failed ${w.failed}"
             k = 4
           }
           else { k = 4 }
@@ -1136,8 +1136,13 @@ fn ws_bad_client(port: Int, mode: String): String {
 fn ws_bad_cases(c: Checks, root: String) {
   modes = ["status-elsewhere", "accept-elsewhere", "accept-wrong", "no-upgrade", "extension", "accept-folded", "rsv", "opcode", "masked", "control-long", "control-cut", "continuation", "utf8", "close-bad", "fragments-over", "single-over", "fragments-ok", "close"]
   failed = "websocket handshake with HOST failed; server answered"
-  shut = "[] closed 1006  false; server"
-  wants = [failed, failed, failed, failed, failed, "[] closed 1000  true; server close 1000", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1007", "${shut} close 1002", "${shut} close 1009", "${shut} close 1009", "[900,] closed 1000 bye true; server pong,close 1000", "[] closed 1000 bye true; server close 1000"]
+  // A connection the client fails ends without the server's close frame
+  // (1006), and WsClosed.failed names the code the client sent (it read
+  // as a lost connection).
+  shut = "[] closed 1006  false failed"
+  wants = [failed, failed, failed, failed, failed, "[] closed 1000  true failed 0; server close 1000", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1007; server close 1007", "${shut} 1002; server close 1002", "${shut} 1009; server close 1009", "${shut} 1009; server close 1009", "[900,] closed 1000 bye true failed 0; server pong,close 1000", "[] closed 1000 bye true failed 0; server close 1000"]
+  too_big = ws.WsClosed { code: 1006, reason: "", clean: false, failed: 1009 }
+  c.eq_str("${too_big}", "the WebSocket connection was ended with 1009: a message was larger than max_message", "a connection the client failed says why")
   stamp = now_ms()
   port_file = "${scratch()}/ws-bad-${stamp}.port"
   log = "${scratch()}/ws-bad-${stamp}.log"
@@ -1850,7 +1855,7 @@ fn test_std_http_safety(c: Checks, root: String) {
     // now, RFC 9110 2.5), and the authority form was routed for any method
     // (400 now outside CONNECT).
     iwant: Array(String) = []
-    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200,length-past-2^31:413,version-12-keeps:200,authority-form:400")
+    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200,length-past-2^31:413,version-12-keeps:200,authority-form:400,asterisk-get:400")
     expect_lines(c, out, iwant, "folded lines, the head limit and the Connection list:")
   } else {
     c.expect(false, "listen for the close-unread test")
