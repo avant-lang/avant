@@ -1143,7 +1143,7 @@ GC_FILES = os.environ.get("PLANT_GC_FILES", "").split() or [
     "tests/cases/test_gc_defrag.av", "tests/cases/test_gc_foundation.av", "tests/cases/test_gc_hints.av",
     "tests/cases/test_gc_pinned.av", "tests/cases/test_gc_sizing.av", "tests/cases/test_gc_tenured.av",
     "tests/cases/test_gc_typemaps.av", "tests/cases/test_gc_verify_incr.av", "tests/cases/test_hash_keyed.av",
-    "tests/cases/test_safepoints.av", "tests/cases/test_tasks.av"]
+    "tests/cases/test_safepoints.av", "tests/cases/test_tasks.av", "tests/cases/test_heap_waits.av"]
 # age: the stress mode with every small object kept young (and moved at
 # every collection) through its first PLANT_STRESS_AGE collections
 # (default 16), so a handle a call lacks meets a moving object even when
@@ -1412,9 +1412,9 @@ OWN = {
     "avant_http.c": "test_std_http test_std_http_safety test_http_seam",
     "avant_zlib.c": "test_std_zlib",
     "avant_base64.c": "test_std_base64 test_base64_paths",
-    "avant_json.c": "test_std_json test_json_decode",
+    "avant_json.c": "test_std_json test_json_decode test_heap_waits",
     "avant_str.c": "test_strings test_stdlib test_types_and_text",
-    "avant_buf.c": "test_stdlib test_strings",
+    "avant_buf.c": "test_stdlib test_strings test_heap_waits",
     "avant_io.c": "test_io test_system",
     "avant_sys.c": "test_system",
     "avant_os.c": "test_system",

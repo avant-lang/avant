@@ -665,6 +665,16 @@ __attribute__((visibility("hidden"))) int avant_gc_large_trim(void *payload, uin
     return 0;
   }
   gc_lock(&gc_heap.world);
+  /* Under AVANT_GC_STRESS=1 the lock's wait collects once: another
+   * thread may collect while this one waits for the lock (gc_lock waits
+   * natively), so what the caller keeps across this call, but the large
+   * PAYLOAD, must be a handle, and one thread never shows it (it never
+   * waits). The stress mode makes that collection itself, under the lock
+   * as at every allocation, so a missing handle meets a moved or freed
+   * object with one thread too. */
+  if (__builtin_expect(gc_heap.set.stress, 0)) {
+    gc_stress_point();
+  }
   h = (AvantHeader *)payload - 1;
   if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) == (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE) &&
       h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size && h != gc_heap.los_spare) {

@@ -141,7 +141,7 @@
 #              emitter's inline copies, so the runtime's own fast paths run),
 #              --modes PLANT_MATRIX_CF_MODES (default stress,verify,plain).
 #   gc-MODE    the collector's test files (PLANT_GC_FILES, default every
-#              tests/cases/test_gc*.av, test_heap, test_safepoints,
+#              tests/cases/test_gc*.av, test_heap, test_heap_waits, test_safepoints,
 #              test_hash_keyed and test_tasks) run by `COMPILER test --jobs J`
 #              from base/ under one mode, with tools/suite-limit.sh's limit cut to
 #              PLANT_FILE_LIMIT (default 300 s; 0: no cut; a plant that makes a
