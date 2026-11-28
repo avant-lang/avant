@@ -93,6 +93,19 @@ fn test_ffi(c: Checks) {
     } else {
       c.expect(false, "callback binary exists")
     }
+    // --cc takes an object as well as a C file: the object is linked as
+    // it is, never handed to the C compiler again.
+    cb_obj = "${scratch()}/ffi-waveg-${stamp}-callback.o"
+    c.eq_int(run_out("cc", ["-c", "-O2", "-o", cb_obj, "${root}/examples/c/callback.c"], "${cb_obj}.log") ?? -1, 0, "callback.c compiles to an object")
+    ob_bin = "${cb_bin}-obj"
+    c.eq_int(compile_av_flags(compiler, cb_src, ob_bin, "${cb_clog}-obj", ["--cc", cb_obj]), 0, "compile callback proof with --cc FILE.o")
+    if fs.exists(ob_bin) {
+      chmod_x(ob_bin)
+      c.eq_int(run_av_bin(ob_bin, "${cb_rlog}-obj"), 0, "run callback proof linked from --cc FILE.o")
+      c.eq_str(fs.read("${cb_rlog}-obj") ?? "", "123579\n975321\n123579\n", "the object given to --cc is the one linked")
+    } else {
+      c.expect(false, "callback binary from --cc FILE.o exists")
+    }
 
     cap_src = "${scratch()}/ffi-waveg-${stamp}-cap.av"
     cap_bin = "${scratch()}/ffi-waveg-${stamp}-cap"
