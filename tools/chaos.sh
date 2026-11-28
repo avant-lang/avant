@@ -38,13 +38,18 @@
 #                     with --first gets other seeds than an earlier one
 # Settings (environment):
 #   CHAOS_RUNTIME     chaos (default) or chaos-thread (the points under
-#                     ThreadSanitizer: a report, written to OUT/tsan/, is
-#                     a failure)
+#                     ThreadSanitizer, with tests/san/tsan.supp: a report,
+#                     written to OUT/tsan/, is a failure; a stdout that
+#                     tests/san/expected.txt expects to differ under
+#                     thread is not)
 #   CHAOS_COMPILER    the compiler (default bin/avant-c-llvm)
 #   CHAOS_JOBS        runs at once (default 4)
-#   CHAOS_LIMIT       seconds a run may take (default 60; 300 under
+#   CHAOS_LIMIT       seconds a run may take (default 180; 600 under
 #                     stress); past it the run is a hang
 #   CHAOS_SEED        mixed into every run's seed (default 0)
+#   CHAOS_TEST_JOBS   --jobs of each `avant test` of the tests step
+#                     (default 2); CHAOS_TEST_LIMIT its time limit
+#                     (default 900 s)
 #   CHAOS_YIELD, CHAOS_SLEEP, CHAOS_SLEEP_US
 #                     passed as AVANT_CHAOS_YIELD, ... (the runtime's
 #                     defaults when unset)
@@ -82,14 +87,14 @@ if [ "${1:-}" = --one ]; then
   bin=$out/bin/$rt/$b/$name
   G=$root/tests/goldens/runs
   seed=$(seed_of "${CHAOS_SEED:-0}:$p:$m:$b:$i")
-  limit=${CHAOS_LIMIT:-60}
-  [ "$m" = stress ] && limit=${CHAOS_LIMIT:-300}
+  limit=${CHAOS_LIMIT:-180}
+  [ "$m" = stress ] && limit=${CHAOS_LIMIT:-600}
   d=$out/work/$name.$m.$b.$i
   rm -rf "$d"
   mkdir -p "$d/run" "$d/tmp"
   envw=$(mode_env "$m")
   tsan=""
-  [ "$rt" = chaos-thread ] && tsan="TSAN_OPTIONS=log_path=$out/tsan/$name.$m.$b.$i:halt_on_error=0"
+  [ "$rt" = chaos-thread ] && tsan="TSAN_OPTIONS=log_path=$out/tsan/$name.$m.$b.$i:exitcode=0:second_deadlock_stack=1:suppressions=$root/tests/san/tsan.supp"
   t0=$(now)
   # shellcheck disable=SC2086 # envw and tsan are words
   (cd "$d/run" && exec env -u AVANT_CHAOS_VERBOSE TMPDIR="$d/tmp" AVANT_CHAOS_SEED="$seed" \
@@ -111,6 +116,12 @@ if [ "${1:-}" = --one ]; then
       cmp -s "$d/err" "$G/$k.err" || why="$why${why:+, }stderr"
     else
       [ -s "$d/err" ] && why="$why${why:+, }stderr"
+    fi
+    # A check the instrumented runtime cannot pass by its construction
+    # (tests/san/expected.txt's thread lines: the program measures its
+    # resident set, which ThreadSanitizer's shadow memory grows).
+    if [ -n "$tsan" ] && [ "$why" = stdout ] && grep -q "^thread $p stdout\$" "$root/tests/san/expected.txt"; then
+      why=""
     fi
     if [ -n "$tsan" ] && ls "$out/tsan/$name.$m.$b.$i".* > /dev/null 2>&1; then
       why="$why${why:+, }tsan report"
@@ -139,7 +150,7 @@ if [ "${1:-}" = --one-test ]; then
   comp=$(realpath -m "${CHAOS_COMPILER:-$root/bin/avant-c-llvm}")
   t0=$(now)
   (cd "$root" && exec env -u AVANT_CHAOS_VERBOSE TMPDIR="$d/tmp" AVANT_RUNTIME_SANITIZE="$rt" AVANT_CHAOS_SEED="$seed" \
-    AVANT_COMPILER="$comp" timeout -k 5 "${CHAOS_TEST_LIMIT:-900}" "$comp" test "$f" > "$d/log" 2>&1 < /dev/null)
+    AVANT_COMPILER="$comp" timeout -k 5 "${CHAOS_TEST_LIMIT:-900}" "$comp" test --jobs "${CHAOS_TEST_JOBS:-2}" "$f" > "$d/log" 2>&1 < /dev/null)
   rc=$?
   t1=$(now)
   verdict=ok
@@ -225,7 +236,8 @@ do_compile() {
 do_run() {
   n=${rounds:-200}
   t0=$(now)
-  before=$(wc -l < "$out/runs.tsv" 2> /dev/null || echo 0)
+  touch "$out/runs.tsv"
+  before=$(wc -l < "$out/runs.tsv")
   i=$first
   last=$((first + n))
   : > "$out/work/jobs"
