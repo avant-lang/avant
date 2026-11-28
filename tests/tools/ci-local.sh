@@ -38,6 +38,11 @@ w=$(realpath -m "$1")
 rm -rf "$w"; mkdir -p "$w" || exit 2
 say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 py=$root/tools/ci-local.py
+# How many times longer than on an idle machine a bound may run: one plus the
+# one-minute load per CPU (at most 20): a stop that must end "at once" is about
+# the stop, not about how late a loaded machine starts each process.
+lf=$(awk -v n="$(nproc 2> /dev/null || echo 1)" '{ f = 1 + int($1 / n); if (f > 20) f = 20; print f }' /proc/loadavg 2> /dev/null || echo 1)
+[ -n "$lf" ] || lf=1
 # PyYAML reads the workflows; a machine without it (python3-yaml) skips every check, said
 if ! python3 -I -c 'import yaml' 2> /dev/null; then
   for n in real-plan expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs actions-pinned at-once stop-kills refuse-few; do
@@ -197,14 +202,14 @@ mkdir -p "$w/s2"
 (cd "$fr" && STUB_DIR="$w/s2" STUB_SLEEP=120 DOCKER="$w/docker" CI_LOCAL_CACHE="$w/cache" CI_LOCAL_CPUS=1 CI_LOCAL_AT_ONCE=1 \
   exec sh tools/ci-local.sh "$w/r2" one > "$w/r2.out" 2>&1 < /dev/null) &
 cp=$!
-i=0; while ! grep -q '^start ' "$w/s2/calls" 2> /dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while ! grep -q '^start ' "$w/s2/calls" 2> /dev/null && [ $i -lt $((300 * lf)) ]; do sleep 0.1; i=$((i + 1)); done
 t0=$(date +%s)
 kill -TERM $cp; wait $cp; rc=$?
 t1=$(date +%s)
 name=$(awk '$1 == "start" { print $2; exit }' "$w/s2/calls" 2> /dev/null)
 sp=$(cat "$w/s2/$name.pid" 2> /dev/null)
 left=0; [ -n "$sp" ] && kill -0 "$sp" 2> /dev/null && left=1
-[ $rc -eq 143 ] && [ -n "$name" ] && grep -qx "kill $name" "$w/s2/calls" && [ $left = 0 ] && [ $((t1 - t0)) -lt 10 ] \
+[ $rc -eq 143 ] && [ -n "$name" ] && grep -qx "kill $name" "$w/s2/calls" && [ $left = 0 ] && [ $((t1 - t0)) -lt $((10 * lf)) ] \
   && grep -q '^ci-local: stopped by a signal; every container killed$' "$w/r2/summary.txt"
 say stop-kills $? "status $rc after $((t1 - t0)) s, container '$name', left $left; $(tr '\n' ';' < "$w/s2/calls" 2> /dev/null)"
 [ -n "$sp" ] && kill "$sp" 2> /dev/null

@@ -86,7 +86,8 @@
 #      in three modes, under the default environment, AVANT_NURSERY=0,
 #      AVANT_GC_VERIFY=1 and AVANT_YOUNG_MB=1, AVANT_GC_STATS=1: 36 .out
 #      and 36 .err files): OUT/gcstats; with BASE_STATS (an earlier run's
-#      OUT/gcstats), else the base cache's set when WAVE_BASE is given
+#      OUT/gcstats, or that run's own OUT, whose gcstats/ or beside/gcstats/
+#      is read), else the base cache's set when WAVE_BASE is given
 #      (of the merge base, as 5c),
 #      stats.txt compares every file with the pause_*_ns fields removed
 #   5b. the smoke test: tools/package.sh packs C' (bin/avant-c-llvm, with
@@ -194,7 +195,8 @@ if [ "${1:-}" = --stats-base ]; then
   root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd); cd "$root" || exit 2
   sp=$(realpath -m "$2"); srev=${3:-HEAD}
   sno() { echo "stats base: no ($1)"; exit 1; }
-  [ -d "$sp/gcstats" ] && [ -s "$sp/la/table.md" ] || sno "$sp has no gcstats/ or la/table.md"
+  # (a final that ran its statistics beside the gate keeps them in beside/gcstats)
+  { [ -d "$sp/gcstats" ] || [ -d "$sp/beside/gcstats" ]; } && [ -s "$sp/la/table.md" ] || sno "$sp has no gcstats/ (or beside/gcstats/) or la/table.md"
   tail -n 1 "$sp/SUMMARY.txt" 2> /dev/null | grep -q '^WAVE \(FINAL\|PARTIAL\) GREEN' || sno "$sp did not end green"
   sptree=$(sed -n '2p' "$sp/head.txt" 2> /dev/null)
   srtree=$(git rev-parse -q --verify "$srev^{tree}") || sno "no commit $srev"
@@ -214,6 +216,14 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 out=$(realpath -m "$1")
 base=${2:+$(realpath -m "$2")}
+# BASE_STATS is an earlier run's gcstats directory, or the run's own
+# directory (its gcstats/, or beside/gcstats/ when its statistics ran beside
+# the gate). `base_final` is the directory of that run: its la/ is there.
+if [ -n "$base" ]; then
+  if [ -d "$base/gcstats" ]; then base=$base/gcstats
+  elif [ -d "$base/beside/gcstats" ]; then base=$base/beside/gcstats; fi
+fi
+base_final() { bf=$(dirname "$base"); if [ "$(basename "$bf")" = beside ] && [ ! -d "$bf/la" ]; then bf=$(dirname "$bf"); fi; echo "$bf"; }
 # (OUT is made before the private /tmp, to be bound into it: the run inside
 # finds it made.)
 [ "${WAVE_IN_PRIVATE_TMP:-}" != 1 ] && [ -e "$out" ] && { echo "wave-final: $out exists" >&2; exit 2; }
@@ -901,7 +911,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     twins_at_once=0
     if [ "${WAVE_LA_TWINS_AT_ONCE:-1}" != 0 ] && command -v numactl > /dev/null 2>&1 \
       && [ "$(ls -d /sys/devices/system/node/node[0-9]* 2>/dev/null | wc -l)" -ge 2 ]; then twins_at_once=1; fi
-    est=""; [ -n "$base" ] && [ -f "$(dirname "$base")/la/lr-avant-pure.tsv" ] && est=$(dirname "$base")/la/lr-avant-pure.tsv
+    est=""; [ -n "$base" ] && [ -f "$(base_final)/la/lr-avant-pure.tsv" ] && est=$(base_final)/la/lr-avant-pure.tsv
     # The timing alone holds the whole machine: the prod pass, then the LR
     # re-measure of its binaries (the tasks; with the twins at once, then
     # the twins on the nodes and the harness's reports again). Its own
@@ -944,7 +954,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     if [ "$rc" = 0 ] && [ $lrc -eq 0 ]; then step "langarena: prod rc=0 wall=$pw s$twl; LR table la/table.md against $ref$ref_from$(la_disturbed); $held_what ${held:-?} s"; else step "langarena: red (prod rc=$rc, LR table rc=$lrc)"; fi
     # The floor: tools/floor.py on la/table.md, beside the base's.
     fbase=${WAVE_FLOOR_BASE:-}
-    [ -z "$fbase" ] && [ -n "$base" ] && [ -f "$(dirname "$base")/la/table.md" ] && fbase=$(dirname "$base")/la/table.md
+    [ -z "$fbase" ] && [ -n "$base" ] && [ -f "$(base_final)/la/table.md" ] && fbase=$(base_final)/la/table.md
     if [ $lrc -eq 0 ]; then
       {
         echo "# The floor: tasks where Avant is behind Crystal or Go, in time or memory"

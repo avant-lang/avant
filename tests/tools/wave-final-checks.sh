@@ -80,6 +80,10 @@
 #     no gate, and ends `WAVE FINAL GREEN (carried over ...)`; a changed
 #     compiler file, another avant.toml line or a C' whose sha256 is not the
 #     final's is refused, named, and the whole final runs;
+#   base-stats-own, base-stats-beside: BASE_STATS may name an earlier final's
+#     own directory, whose gcstats/ or beside/gcstats/ the statistics are
+#     compared with;
+#   stats-base-beside: --stats-base reads an earlier final's beside/gcstats/;
 #   stats-base-yes, stats-base-fixtures, stats-base-programs, stats-base-old:
 #     --stats-base takes an earlier final as a commit's statistics base when
 #     the commit differs from its head only outside compiler/, runtime/, lib/
@@ -513,6 +517,15 @@ final "$f" "$w/only2.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=cases,gate
 s=$w/only2.out/SUMMARY.txt
 has '^cases: 2 files compile' "$s" && has '^gate: pass' "$s" && has '^gcstats: skipped' "$s" && [ ! -e "$f/letters.log" ] && has '^WAVE PARTIAL GREEN (only: cases,gate; not a final)$' "$s"
 say only-gate-no-build $? "$(tr '\n' ';' < "$s" 2>/dev/null)"
+# BASE_STATS may be an earlier final's own directory: its gcstats/, or its
+# beside/gcstats/ when its statistics ran beside the gate.
+for bs in own beside; do
+  b=$w/base-$bs; mkdir -p "$b"
+  if [ $bs = own ]; then cp -R "$w/only.out/gcstats" "$b/gcstats"; else mkdir -p "$b/beside"; cp -R "$w/only.out/gcstats" "$b/beside/gcstats"; fi
+  (cd "$f" && env -i PATH="$PATH" HOME="$w/home" WAVE_BESIDE=0 WAVE_LA_ON_RED=1 WAVE_TMP="$w/tmp1" WAVE_ONLY=stats timeout -k 10 300 sh tools/wave-final.sh "$w/bs-$bs.out" "$b" < /dev/null > "$w/bs-$bs.out.log" 2>&1)
+  has "^gcstats: 2 files; against $b/.*gcstats: same=2 differ=0" "$w/bs-$bs.out/SUMMARY.txt"
+  say base-stats-$bs $? "$(line gcstats: "$w/bs-$bs.out/SUMMARY.txt")"
+done
 final "$f" "$w/only3.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=stats,nonsense
 has 'WAVE_ONLY names .nonsense.' "$w/only3.out.log" && [ ! -e "$w/only3.out/SUMMARY.txt" ]
 say only-unknown $? "$(head -n 2 "$w/only3.out.log" 2>/dev/null | tr '\n' ';')"
@@ -645,6 +658,10 @@ printf '%s  a.av\n' "$(sed 's#^// file: .*/langarena/#// file: langarena/#' "$w/
 sbase() { (cd "$f" && sh tools/wave-final.sh --stats-base "$p" HEAD < /dev/null 2>&1); }
 o=$(sbase); r1=$?
 [ $r1 -eq 0 ] && echo "$o" | grep -q '^stats base: yes'; say stats-base-yes $? "rc=$r1 $o"
+mkdir -p "$p/beside"; mv "$p/gcstats" "$p/beside/gcstats"
+o=$(sbase); r1=$?
+[ $r1 -eq 0 ] && echo "$o" | grep -q '^stats base: yes'; say stats-base-beside $? "rc=$r1 $o"
+mv "$p/beside/gcstats" "$p/gcstats"; rmdir "$p/beside"
 echo 'fx2' > "$f/tests/fixtures/a.av"; rcommit "$f" fixture
 o=$(sbase); [ $? -eq 1 ] && echo "$o" | grep -q '^stats base: no (tests/fixtures/ differs'; say stats-base-fixtures $? "$o"
 echo 'fx' > "$f/tests/fixtures/a.av"; rcommit "$f" fixture-back

@@ -68,9 +68,9 @@ fn dump_mir(c: Checks, compiler: String, src: String, golden: String, stamp: Int
 
 // Each row of tests/goldens/list.txt for this file: every layer it
 // names, dumped and compared with tests/goldens/STEM.<layer>. A
-// program that imports std has no MIR layer: its MIR names the std
-// files by the absolute path the compiler found them at (json.av
-// runs against its run golden, std.http is test_std_http_llvm.av).
+// program that imports std has a MIR layer too: its MIR names the std
+// files lib/std/NAME.av, whichever tree's lib/ the compiler found them in
+// (check_std_names).
 fn dump_row(c: Checks, compiler: String, root: String, stamp: Int, row: GoldenRow) {
   src = "${root}/${row.src}"
   base = "${root}/tests/goldens/${row.stem}"
@@ -120,6 +120,38 @@ fn check_through_loader(c: Checks, compiler: String, stamp: Int) {
   c.expect((fs.read(none) ?? "").contains("cannot find lnone.av"), "dump --check names the missing import")
 }
 
+// The MIR dump names a std file lib/std/NAME.av whatever the compiler's own
+// record says: a copy of the compiler whose record names this tree's lib/
+// and the runtime of another tree (the Avant root a compiler reads is its
+// runtime's) dumps what the compiler itself dumps, which is the golden.
+fn check_std_names(c: Checks, compiler: String, root: String, stamp: Int) {
+  libline = ""
+  if t = fs.read("${compiler}.versions.txt") {
+    for line in t.split("\n") {
+      if line.size > 5 && line[..5] == "lib: " {
+        libline = line
+      }
+    }
+  }
+  what = "examples/json.av's MIR names its std file lib/std/json.av, from a compiler whose record names another runtime"
+  if libline.size == 0 {
+    c.skip(what, "${compiler}.versions.txt has no lib: line")
+    return
+  }
+  dir = "${scratch()}/goldens-${stamp}-copy"
+  mkdir_p("${dir}/bin")
+  mkdir_p("${dir}/other/runtime/build")
+  c.wrote(fs.write("${dir}/other/runtime/build/avant_rt.o", ""), "write the other runtime's object")
+  copy = "${dir}/bin/avant-c-llvm"
+  c.eq_int(process.run("/bin/cp", [compiler, copy]) ?? -1, 0, "copy the compiler")
+  c.wrote(fs.write("${copy}.versions.txt", "${libline}\nruntime: ${dir}/other/runtime\n"), "write the copy's record")
+  out = "${dir}/json.mir"
+  c.eq_int(dump_av(copy, "${root}/examples/json.av", out), 0, "dump with the copy")
+  got = fs.read(out) ?? ""
+  c.expect(got.contains("file 0 \"lib/std/json.av\"\n"), what)
+  expect_file(c, out, "${root}/tests/goldens/examples/json.mir", "examples-json-mir (the copy)", root)
+}
+
 fn test_goldens(c: Checks) {
   c.suite("tests/cases/test_goldens.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -129,6 +161,7 @@ fn test_goldens(c: Checks) {
       dump_row(c, compiler, root, stamp, row)
     }
     check_through_loader(c, compiler, stamp)
+    check_std_names(c, compiler, root, stamp)
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

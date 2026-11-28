@@ -27,7 +27,8 @@ fn expect_err_bounded(c: Checks, compiler: String, stamp: Int, tag: String, body
   log = "${scratch()}/errors-${stamp}-${tag}.log"
   _ = fs.write(src, body)
   args: Array(String) = []
-  args.push("20")
+  factor = load_factor()
+  args.push("${20 * factor}")
   args.push(compiler)
   args.push("compile")
   args.push(src)
@@ -37,7 +38,7 @@ fn expect_err_bounded(c: Checks, compiler: String, stamp: Int, tag: String, body
   code = run_out("/usr/bin/timeout", args, log) ?? -1
   c.expect(code != 124, "${tag} finishes")
   c.expect(code != 0 && code != -1, "${tag} exits non-zero")
-  c.expect(now_ms() - started < 10000, "${tag} finishes in time")
+  c.expect(now_ms() - started < 10000 * factor, "${tag} finishes in time")
   c.expect(!fs.exists(bin), "${tag} bin absent")
   if err = fs.read(log) {
     c.expect(err.contains(needle), tag)

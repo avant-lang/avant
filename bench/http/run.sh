@@ -331,6 +331,13 @@ build_rows() {
   for r in "$@"; do
     build_row "$r"
   done
+  # The WebSocket load generator goes with the rows that have a WebSocket
+  # server (a later HTTP_BENCH_NO_BUILD=1 run of the directory needs it).
+  for r in "$@"; do
+    case "$r" in
+      avant | h2o | rust | go | crystal) build_ws_load; break ;;
+    esac
+  done
 }
 
 port_open() {

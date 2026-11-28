@@ -25,8 +25,11 @@
 # last lines say whether every pass is green and whether the stress slices and
 # the exclusive pass together ran the files the plain pass ran, each once (the
 # depth check: a slice list that lost a file would be a lighter mode, not a
-# faster one). Status 0 when every step is green and the files agree, 1
-# otherwise, 2 on a usage error.
+# faster one), then the suite's start order (tools/test-order.sh --check) read
+# against the plain pass's times: `test order: stale` names the files of 30 s
+# or more outside avant.toml's `[test] first`, so a lane sees it before its
+# final (the line informs; it is not red). Status 0 when every step is green
+# and the files agree, 1 otherwise, 2 on a usage error.
 #
 # Environment:
 #   SUITE_MODES_RUNNER  the runner's command words (such as `python3 -I
@@ -36,6 +39,17 @@
 #   SUITE_MODES_SLICES  slices of the stress pass (default 3; 1: not split)
 #   SUITE_MODES_STEPS   the steps to run, in order (default: all)
 # Each pass's limit is tools/suite-limit.sh's for its mode (tests/limits.txt).
+# A word of the runner that is `@CPUS@` becomes the CPUs the step uses
+# (`--cpus @CPUS@`): SUITE_MODES_JOBS times a factor per step, since a test
+# file starts compilers and children of its own beside the jobs, and the
+# modes' files differ in how long they hold the jobs busy. The factors are
+# the CPUs the steps used on average in the runs of the last two rounds at 16 jobs
+# (stress1 20.5, stress2 13.6, stress3 12.4, plain 15.6, young 5.2, verify
+# 8.1, nursery 12.1; stressx, the files that run alone, 1.0 whatever the
+# jobs): stress1 150%, stress2 and stress3 90%, plain 100%, young 35%,
+# verify 55%, nursery 80%. At fewer jobs the same steps use relatively more
+# (stress1 16.7 at 8 jobs: its files' own compilers do not shrink). A runner
+# without the word is used as it is.
 # Stdin from /dev/null.
 set -u
 step=""
@@ -77,6 +91,20 @@ step_args() {
   esac
 }
 
+# The CPUs a step uses, from the factors above.
+step_cpus() {
+  case "$1" in
+    stressx) echo 1; return ;;
+    stress1) f=150 ;;
+    stress[0-9]*) f=90 ;;
+    young) f=35 ;;
+    verify) f=55 ;;
+    nursery) f=80 ;;
+    *) f=100 ;;
+  esac
+  echo $(( (jobs * f + 99) / 100 ))
+}
+
 do_step() {
   n=$1
   e=$(step_env "$n") || { echo "suite-modes.sh: no step $n" >&2; exit 2; }
@@ -104,8 +132,9 @@ mkdir -p "$out" || exit 2
 bad=0
 for n in $steps; do
   if [ -n "$runner" ]; then
+    words=$(printf '%s' "$runner" | sed "s/@CPUS@/$(step_cpus "$n")/g")
     # shellcheck disable=SC2086
-    $runner sh "$0" --step "$n" "$out" < /dev/null
+    $words sh "$0" --step "$n" "$out" < /dev/null
   else sh "$0" --step "$n" "$out" < /dev/null; fi || bad=$((bad + 1))
 done
 : > "$out/summary.txt"
@@ -134,7 +163,14 @@ case " $steps " in
       bad=$((bad + 1))
     fi ;;
 esac
+# The start order of the suite against the plain pass's times (report only,
+# as the final prints it): a lane that adds or slows a test file sees the
+# stale order here, before its final, and rewrites the list with
+# tools/test-order.sh --write.
+if [ -s "$out/junit-plain.xml" ] && [ -f "$here/test-order.sh" ]; then
+  sh "$here/test-order.sh" --check "$out/junit-plain.xml" 30 2>&1 | head -n 1 >> "$out/summary.txt"
+fi
 cat "$out/summary.txt"
-[ "$(grep -c -v ': rc=0 .* left-in-tmp=0 \|^depth: the stress' "$out/summary.txt")" -eq 0 ] || bad=$((bad + 1))
+[ "$(grep -c -v ': rc=0 .* left-in-tmp=0 \|^depth: the stress\|^test order: ' "$out/summary.txt")" -eq 0 ] || bad=$((bad + 1))
 if [ "$bad" -eq 0 ]; then echo "suite-modes: every pass is green"; exit 0; fi
 echo "suite-modes: red"; exit 1

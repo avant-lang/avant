@@ -50,17 +50,11 @@
 #   OUT/summary.txt      one line per job and per failed step, per workflow's CPUs, per check of an archive
 #   OUT/jobs/JOB/        the job's script and steps; OUT/artifacts/ the artifacts
 #
-# With CI_LOCAL_CANON=DIR (the release record's canonical sources, DIR/*.av)
-# and CI_LOCAL_CANON_SUMS=FILE (their binaries' sha256 lines, `SUM  PATH/NAME`),
-# each archive the rehearsal built (the seed workflow's seed-archive, the
-# release workflow's release-archive) is unpacked and compiles every source
-# (`--release --cpu=v3`, as the published tables were built): the summary's
-# `canon:ARTIFACT:` line says how many of them are the listed bytes
-# (tools/canon-check.sh). With CI_LOCAL_COMPARE=ARCHIVE (an archive of the same
-# commit built elsewhere: the pull request's seed-archive, or an earlier
-# rehearsal's), the seed-archive is compared with it (tools/archive-same.sh):
-# the same bytes, or the same files with only versions.txt's commit line and
-# the entries' times apart (a pull request builds GitHub's merge commit).
+# With CI_LOCAL_CANON=DIR (canonical sources, DIR/*.av) and CI_LOCAL_COMPARE=
+# ARCHIVE the archives the rehearsal built are checked too (tools/ci-archives.sh:
+# the canonical binaries of the seed and release archives compared with each
+# other, with the release's tables when CI_LOCAL_CANON_SUMS=FILE is given, the
+# seed archive against another build of the commit).
 #
 # Environment: CI_LOCAL_REF, CI_LOCAL_CPUS, CI_LOCAL_AT_ONCE, CI_LOCAL_CACHE, CI_LOCAL_TAG
 # (release: the tag, default v and avant.toml's version), CI_LOCAL_TIMEOUT
@@ -254,27 +248,7 @@ for p in $chains; do wait "$p"; done
 chains=""
 
 # The archives the rehearsal built: the canonical binaries, and the seed-archive against another build of the commit.
-if [ "${CI_LOCAL_DRY:-0}" != 1 ]; then
-  if [ -n "${CI_LOCAL_CANON:-}" ]; then
-    for a in seed-archive release-archive; do
-      tgz=$out/artifacts/$a/dist/avant-linux-x86_64.tar.gz
-      [ -f "$tgz" ] || continue
-      if sh tools/canon-check.sh "$tgz" "$CI_LOCAL_CANON" "${CI_LOCAL_CANON_SUMS:?CI_LOCAL_CANON needs CI_LOCAL_CANON_SUMS}" "$out/canon-$a" > "$out/canon-$a.log" 2>&1; then
-        echo "canon:$a: $(tail -n 1 "$out/canon-$a.log")" >> "$out/summary.txt"
-      else
-        echo "canon:$a: RED: $(tail -n 1 "$out/canon-$a.log") ($out/canon-$a.log)" >> "$out/summary.txt"
-      fi
-    done
-  fi
-  if [ -n "${CI_LOCAL_COMPARE:-}" ]; then
-    tgz=$out/artifacts/seed-archive/dist/avant-linux-x86_64.tar.gz
-    if sh tools/archive-same.sh "$CI_LOCAL_COMPARE" "$tgz" > "$out/compare.log" 2>&1; then
-      echo "compare: $(tail -n 1 "$out/compare.log")" >> "$out/summary.txt"
-    else
-      echo "compare: RED: $(tail -n 1 "$out/compare.log") ($out/compare.log)" >> "$out/summary.txt"
-    fi
-  fi
-fi
+if [ "${CI_LOCAL_DRY:-0}" != 1 ]; then sh tools/ci-archives.sh "$out" < /dev/null; fi
 bad=$(grep -c -E '^[a-z-]+:[a-z-]+: (RED|cannot rehearse|skipped)|^(canon:[a-z-]+|compare): RED' "$out/summary.txt")
 cat "$out/summary.txt"
 if [ $bad -eq 0 ]; then echo "ci-local: every job green"; exit 0; fi

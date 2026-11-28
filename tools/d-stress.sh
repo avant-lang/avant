@@ -23,8 +23,9 @@
 # compared unless D_STRESS_KEEP=1.
 #
 # Exit status: 0 when D' is C' byte for byte; 1 when it differs; 2 when C'
-# is missing, the build fails or runs past LETTERS_STRESS_TIMEOUT (default
-# 1800 s).
+# is missing, the build fails or is stopped as hung: its tree used more than
+# LETTERS_STRESS_TIMEOUT seconds of CPU time (default 1800), or nothing of it
+# moved for LETTERS_STALL seconds (tools/letters.sh, `bounded`).
 set -u
 top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$(pwd)
 cd "$top" || exit 2

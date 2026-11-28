@@ -65,7 +65,7 @@ pub fn show_usage {
   puts("")
   puts("  avant run [RUN-OPTIONS] FILE.av [-- PROGRAM-ARGS...]")
   puts("  avant test [TEST-OPTIONS] [PATH...]")
-  puts("  avant dump FILE.av")
+  puts("  avant dump FILE.av [--cpu=LEVEL]")
   puts("  avant compile FILE.av [OUT] [--debug|--release] [--cpu=LEVEL] [--lib NAME] [--cc FILE.c]")
   puts("  avant format PATH... [--check|--write]")
   puts("  avant bind [--lib NAME] HEADER.h")
@@ -328,6 +328,31 @@ fn driver_dump_checked(path: String) {
   diag_exit(1)
 }
 
+// The x86-64 level of `dump` and `__emit-ll` (the tile's shape depends on
+// it): the one option they take, --cpu=LEVEL or --cpu LEVEL, as `compile`
+// reads it. Without it the level is 0, the default shape every digest of the
+// default build holds.
+fn cpu_option(rest: Array(String), verb: String): Int {
+  if rest.size == 0 {
+    return 0
+  }
+  v = ""
+  if rest.size == 2 && rest[0] == "--cpu" {
+    v = rest[1]
+  } else if rest.size == 1 && rest[0].starts_with("--cpu=") {
+    v = rest[0][6..]
+  } else {
+    diag_puts("unknown ${verb} argument ${rest[0]}")
+    show_usage()
+    diag_exit(1)
+  }
+  if llvm_cpu_parse(v) == 0 {
+    diag_puts("unknown CPU level ${v} (--cpu=baseline, v2, v3, v4 or native)")
+    diag_exit(1)
+  }
+  code_level(v)
+}
+
 pub fn driver_dump(args: Array(String)) {
   if args.size > 0 && dump_layer_mode(args[0]) {
     if args.size != 2 {
@@ -348,12 +373,8 @@ pub fn driver_dump(args: Array(String)) {
     show_usage()
     diag_exit(1)
   }
-  if split.rest.size > 0 {
-    diag_puts("unknown dump argument ${split.rest[0]}")
-    show_usage()
-    diag_exit(1)
-  }
-  box = compile_av_paths(split.paths)
+  cpu = cpu_option(split.rest, "dump")
+  box = compile_av_paths(split.paths, "", cpu)
   if box.ok {
     if m = box.mir {
       // The final-stage MIR; a module the verifier rejects is
@@ -759,13 +780,14 @@ fn driver_version(args: Array(String)) {
 }
 
 fn driver_emit_ll(args: Array(String)) {
-  if args.size != 2 || !args[0].ends_with(".av") {
-    diag_puts("usage: avant __emit-ll SRC.av OUT.ll")
+  if args.size < 2 || !args[0].ends_with(".av") {
+    diag_puts("usage: avant __emit-ll SRC.av OUT.ll [--cpu=LEVEL]")
     diag_exit(1)
   }
   paths: Array(String) = []
   paths.push(args[0])
-  box = compile_av_paths(paths)
+  cpu = cpu_option(args[2..], "__emit-ll")
+  box = compile_av_paths(paths, "", cpu)
   if box.ok {
     if _ = box.mir {
       err = llvm_emit_ll(box, llvm_inline_fast(), args[1])

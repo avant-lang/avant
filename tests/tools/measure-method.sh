@@ -153,10 +153,14 @@ for sd in base head; do
 done
 chmod +x "$lp"/*/0/fake_*
 printf '[\n  {\n    "name": "Fake::Meets",\n    "checksum": 111,\n  },\n  {\n    "name": "Fake::Apart",\n    "checksum": 222,\n  },\n]\n' > "$lp/run.js"
+# --retries 0: a run is never run again, whatever the machine's load (the outside
+# CPU time the rule reads spans the spawner's own start, so a program of a few
+# milliseconds on a loaded machine can read above even the loosened limit, and a
+# run again is one more run in the counts below).
 loop() { # OUT ROUNDS FLAGS...
   o=$1; n=$2; shift 2; rm -f "$lp"/*.meets "$lp"/*.apart
   $R langarena --rounds "$n" --run-js "$lp/run.js" --out "$lp/$o" --side base="$lp/base" --side head="$lp/head" --layouts 0 --allow-governor \
-    --cpu-tolerance 1 --max-involuntary 100000 --max-outside 100 "$@" < /dev/null > "$lp/$o.log" 2>&1
+    --cpu-tolerance 1 --max-involuntary 100000 --max-outside 100 --retries 0 "$@" < /dev/null > "$lp/$o.log" 2>&1
 }
 loop nowarm 2 Fake::Apart; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.apart")" = 2 ] && [ "$(wc -l < "$lp/head.apart")" = 2 ] && grep -qx 'rounds: 2 (no warm-up)' "$lp/nowarm/session.txt"
