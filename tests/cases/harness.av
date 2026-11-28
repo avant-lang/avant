@@ -205,6 +205,34 @@ pub fn gc_stress_outer: Bool {
   false
 }
 
+// How many times longer than on an idle machine a wait that must not be cut
+// short may take: one plus the one-minute load per CPU, at most 20. A program
+// behind a long run queue finishes late, not never; an upper bound on a time
+// (a compile that must not hang, a deadline that must come) is scaled by it, a
+// lower bound (not before a deadline) is not.
+pub fn load_factor: Int {
+  cpus = 0
+  if text = fs.read("/proc/cpuinfo") {
+    for line in text.split("\n") {
+      if line.starts_with("processor") {
+        cpus += 1
+      }
+    }
+  }
+  if cpus < 1 {
+    cpus = 1
+  }
+  load = 0
+  if text = fs.read("/proc/loadavg") {
+    load = text.split(" ")[0].split(".")[0].to_i() ?? 0
+  }
+  f = 1 + load / cpus
+  if f > 20 {
+    f = 20
+  }
+  f
+}
+
 // The names of the collector's environment variables set (non-empty) in
 // this test's own environment and not among `stated` (the
 // space-separated names a check sets itself for the program it runs),

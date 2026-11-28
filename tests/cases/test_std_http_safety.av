@@ -50,33 +50,6 @@ fn sleep_ms(ms: Int) {
   _ = c.usleep((ms * 1000).to_u32())
 }
 
-// How many times longer than on an idle machine a wait that must not be cut
-// short may take: one plus the one-minute load per CPU, at most 20. A server
-// behind a long run queue answers late, not never; every upper bound on a time
-// below is scaled by it, the lower bounds (not before a deadline) are not.
-fn load_factor: Int {
-  cpus = 0
-  if text = fs.read("/proc/cpuinfo") {
-    for line in text.split("\n") {
-      if line.starts_with("processor") {
-        cpus += 1
-      }
-    }
-  }
-  if cpus < 1 {
-    cpus = 1
-  }
-  load = 0
-  if text = fs.read("/proc/loadavg") {
-    load = text.split(" ")[0].split(".")[0].to_i() ?? 0
-  }
-  f = 1 + load / cpus
-  if f > 20 {
-    f = 20
-  }
-  f
-}
-
 fn set_env(name: String, value: String) {
   one: Int32 = 1
   _ = c.setenv(name, value, one)

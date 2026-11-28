@@ -326,7 +326,7 @@ fn param_cases(c: Checks) {
   many = http.Params.parse(pieces.to_s()).get_all("a")
   took = now_ms() - t0
   c.eq_str("${many.size} ${many[0]} ${many[1]} ${many[reps - 1]}", "${reps} 0 1 9", "get_all of a name repeated ${reps} times, in order")
-  c.expect(reps < 100000 || took < 5000, "get_all of a name repeated ${reps} times takes one pass (${took} ms)")
+  c.expect(reps < 100000 || took < 5000 * load_factor(), "get_all of a name repeated ${reps} times takes one pass (${took} ms)")
   hs = Request.build("GET", "/", hdr).headers()
   hall = hs.get_all("x-a")
   c.eq_str("${hall.size} ${hall[0]} ${hall[1999]} ${hs.get_all("X-B").size} ${hs.get_all("X-C").size}", "2000 0 9 2000 0", "Headers.get_all reads every value once, without case")
