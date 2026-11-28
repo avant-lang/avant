@@ -147,13 +147,18 @@ int64_t avant_llvm_init(void) {
      * with it, at every code layout (Brainfuck::Array 63 to 87 million
      * mispredictions down to 6 to 9 million, 27% faster), where the
      * chain placement's misses changed by a third with the loop's
-     * address. */
+     * address. The model's search grows faster than the square of a
+     * function's blocks, so a function of more than 2048 blocks keeps the
+     * chain placement: a literal nested 400 levels deep (about 3,000
+     * blocks in one function) spent 45% of its 4 s compile there, and no
+     * LangArena program has a function that large (their binaries are
+     * the same with and without the limit). */
     {
-      static const char *const argv[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=5", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
-      static const char *const argv16[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=4", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
-      static const char *const argv64[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=6", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
+      static const char *const argv[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=5", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=2048"};
+      static const char *const argv16[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=4", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=2048"};
+      static const char *const argv64[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=6", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=2048"};
       int a = loop_align();
-      LLVMParseCommandLineOptions(4, a == 16 ? argv16 : a == 64 ? argv64 : argv, "avant");
+      LLVMParseCommandLineOptions(5, a == 16 ? argv16 : a == 64 ? argv64 : argv, "avant");
     }
     g_initialized = 1;
   }
