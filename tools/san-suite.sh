@@ -47,15 +47,27 @@
 # verdict, its time), then tools/san-report.py's table of every report
 # left, by site. Each step is one run of SAN_SUITE_RUNNER (the lock
 # runner's command words, as tools/suite-modes.sh's SUITE_MODES_RUNNER),
-# each under about ten minutes on this machine.
+# each under about ten minutes on this machine. A word of the runner that
+# is `@CPUS@` becomes the CPUs the step uses (`--cpus @CPUS@`), so the shared
+# budget counts each step as it is and not the busiest one: the build 3
+# (make's jobs; 2.3 to 2.9 measured), the suite SAN_SUITE_JOBS (12.3 to 17.1
+# used at 16; the thread mode's five files 2, 1.6 to 1.7 used), the goldens
+# SAN_SUITE_JOBS (their own pool, 7.1 to 12.4 used at 16), la half of
+# SAN_SUITE_JOBS rounded up (4.9 to 7.5 used at 16: its programs are short),
+# self 1 (0.94 to 1.0: one compile). A runner without the word is used as it is.
 #
 # Environment:
 #   SAN_SUITE_RUNNER  the runner's command words for each step
-#   SAN_SUITE_JOBS    test processes at once (default: half the CPUs)
+#   SAN_SUITE_JOBS    test processes at once, also the goldens' and the
+#                     programs' (default: half the CPUs)
 #   SAN_SUITE_STEPS   the steps (default: those of MODE, above)
 #   SAN_THREAD_TESTS  the thread mode's test files
 #   SAN_SUITE_CODE=1  the programs' own code instrumented too
 #                     (AVANT_CODE_SANITIZE=MODE; address and thread)
+# Set for the steps of address and thread (the caller's value is replaced):
+# GEN_RUN_VMEM_KB=0, since an instrumented runtime reserves terabytes of
+# address space and cannot start under the 8 GiB cap the generated
+# programs' differential puts on each program otherwise.
 #
 # Status 0 when every step's programs behaved and no report is left, 1
 # otherwise, 2 on a usage error. C' (bin/avant-c-llvm) must be built.
@@ -102,6 +114,17 @@ san_env() {
   esac
 }
 
+# The CPUs a step uses (the comment on SAN_SUITE_RUNNER has the measures).
+step_cpus() {
+  case "$1" in
+    build) echo 3 ;;
+    suite) if [ "$mode" = thread ] && [ "$jobs" -gt 2 ]; then echo 2; else echo "$jobs"; fi ;;
+    goldens|goldens-verify|goldens-stress) echo "$jobs" ;;
+    la) echo $(( (jobs + 1) / 2 )) ;;
+    *) echo 1 ;;
+  esac
+}
+
 do_step() {
   n=$1
   rep=$out/reports/$n
@@ -110,6 +133,11 @@ do_step() {
   set -- TMPDIR="$t"
   for w in $(san_env "$rep"); do set -- "$@" "$w"; done
   export AVANT_RUNTIME_SANITIZE="$mode"
+  # The generated programs' differential caps each program's address space
+  # (GEN_RUN_VMEM_KB); an address or thread runtime reserves terabytes of
+  # shadow at its start and cannot start under any cap, so the cap is lifted
+  # for those modes, whatever the caller set.
+  case "$mode" in address|thread) export GEN_RUN_VMEM_KB=0 ;; esac
   if [ "${SAN_SUITE_CODE:-0}" = 1 ] && [ "$mode" != undefined ]; then export AVANT_CODE_SANITIZE="$mode"; fi
   log=$out/$n.log
   start=$(date +%s)
@@ -127,7 +155,7 @@ do_step() {
       sets=examples,fixtures
       [ "$mode" = thread ] && sets=threads
       # The goldens' runner passes GOLDEN_ENV to each compile and run.
-      env -u AVANT_BACKEND "$@" GOLDEN_ENV="$ge" GOLDEN_OUT="$out/goldens-$n" sh tools/run-goldens.sh --set "$sets" > "$log" 2>&1 ;;
+      env -u AVANT_BACKEND "$@" GOLDEN_JOBS="$jobs" GOLDEN_ENV="$ge" GOLDEN_OUT="$out/goldens-$n" sh tools/run-goldens.sh --set "$sets" > "$log" 2>&1 ;;
     la)
       env -u AVANT_BACKEND "$@" LA_MODES="plain AVANT_GC_VERIFY=1" LA_MODES_JOBS="$jobs" sh tools/la-modes.sh "$out/la" > "$log" 2>&1 ;;
     self)
@@ -182,8 +210,9 @@ esac
 mkdir -p "$out/reports" || exit 2
 for n in $steps; do
   if [ -n "$runner" ]; then
+    words=$(printf '%s' "$runner" | sed "s/@CPUS@/$(step_cpus "$n")/g")
     # shellcheck disable=SC2086
-    $runner sh "$0" --step "$n" "$out" "$mode" < /dev/null
+    $words sh "$0" --step "$n" "$out" "$mode" < /dev/null
   else sh "$0" --step "$n" "$out" "$mode" < /dev/null; fi
   [ "$n" = build ] && ! [ -f "$out/step-build.txt" ] && break
   [ "$n" = build ] && read -r _ brc _ < "$out/step-build.txt" && [ "$brc" != 0 ] && break
