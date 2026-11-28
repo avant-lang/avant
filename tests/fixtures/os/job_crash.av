@@ -64,8 +64,11 @@ fn main: Int {
   }
   go.send(1)
   j4 = long_job(dir, "j4")
-  // Not reached when the signal ended the program.
-  puts("after the fourth job ${j4}")
+  // The task never ends: the signal it raises ends the program, whose
+  // handler may still be stopping the jobs when the held fork returns
+  // here, so this thread waits for the task before it prints. Not
+  // reached when the signal ended the program.
   _ = t.join()
+  puts("after the fourth job ${j4}")
   0
 }
