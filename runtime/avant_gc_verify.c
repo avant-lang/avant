@@ -2100,6 +2100,27 @@ static uint32_t held_pages_cap;
  * where the poison check sees only a write, and that only at the next
  * collection. A page that keeps a live line stays open: its freed lines
  * are checked for writes as before. */
+/* mprotect each run of the pages BITS names in block B; returns the pages
+ * whose run the call took. */
+static uint8_t held_pages_protect(const Block *b, uint8_t bits, int prot) {
+  uint8_t done = 0;
+  int pg = 0;
+  while (pg < LINES_PER_BLOCK / LINES_PER_PAGE) {
+    int end;
+    if (!(bits & (1u << pg))) {
+      pg++;
+      continue;
+    }
+    for (end = pg; end < LINES_PER_BLOCK / LINES_PER_PAGE && (bits & (1u << end)); end++) {
+    }
+    if (mprotect(b->base + (size_t)pg * PAGE_SIZE, (size_t)(end - pg) * PAGE_SIZE, prot) == 0) {
+      done = (uint8_t)(done | (((1u << end) - 1u) & ~((1u << pg) - 1u)));
+    }
+    pg = end;
+  }
+  return done;
+}
+
 void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi) {
   int pg;
   uint8_t bits = 0;
@@ -2119,12 +2140,12 @@ void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi) {
     }
     for (l = l0; l < l0 + LINES_PER_PAGE && !line_live(b, l); l++) {
     }
-    if (l == l0 + LINES_PER_PAGE &&
-        mprotect(b->base + (size_t)l0 * LINE_SIZE, PAGE_SIZE, PROT_NONE) == 0) {
+    if (l == l0 + LINES_PER_PAGE) {
       bits = (uint8_t)(bits | (1u << pg));
     }
   }
-  held_pages[i] = bits;
+  /* One call for each run of such pages. */
+  held_pages[i] = held_pages_protect(b, bits, PROT_NONE);
 }
 
 static void gc_verify_held_check(void) {
@@ -2133,12 +2154,7 @@ static void gc_verify_held_check(void) {
     const Block *b = gc_heap.verify_holes[i];
     int l;
     if (i < held_pages_cap && held_pages[i]) {
-      int pg;
-      for (pg = 0; pg < LINES_PER_BLOCK / LINES_PER_PAGE; pg++) {
-        if (held_pages[i] & (1u << pg)) {
-          mprotect(b->base + (size_t)pg * PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE);
-        }
-      }
+      (void)held_pages_protect(b, held_pages[i], PROT_READ | PROT_WRITE);
       held_pages[i] = 0;
     }
     for (l = gc_heap.verify_holes_range[i][0]; l < gc_heap.verify_holes_range[i][1]; l++) {
