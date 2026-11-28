@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -58,7 +59,8 @@
  * async-signal-safe calls (write, open, pread, close, sigaction, raise,
  * _exit, nanosleep, and ppoll as a system call), and ftrylockfile, which
  * never waits, for stdout's lock (out_pending); in a build for coverage,
- * the profile's writer (crash_counts). FUNCTION is read from the executable's own symbol table
+ * the profile's writer (crash_counts); with AVANT_CRASH_STACK=DIR, the
+ * fault's record written to a file there (crash_dump). FUNCTION is read from the executable's own symbol table
  * at the fault; when none is found the message leaves it out. */
 
 #define ALT_SIZE (64u * 1024u)
@@ -81,6 +83,10 @@ static struct sigaction st_old_fpe;
 static struct sigaction st_old_ill;
 static struct sigaction st_old_abrt;
 static int st_installed;
+/* AVANT_CRASH_STACK's directory, read once at the handler's install: a
+ * fault the handler ends also writes DIR/crash-PID-TID.txt (crash_dump),
+ * so a crash a check meets once leaves more than its line. */
+static char st_dump_dir[256];
 
 static void on_fault(int sig, siginfo_t *si, void *ucv);
 
@@ -106,8 +112,12 @@ static void st_thread_exit(void *alt) {
 
 static void st_install(void) {
   struct sigaction sa;
+  const char *dump = getenv("AVANT_CRASH_STACK");
   if (pthread_key_create(&st_key, st_thread_exit) != 0) {
     return;
+  }
+  if (dump && dump[0] && strlen(dump) < sizeof st_dump_dir - 64) {
+    memcpy(st_dump_dir, dump, strlen(dump) + 1);
   }
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_fault;
@@ -374,16 +384,21 @@ static int exe_name_in(const Exe *e, uintptr_t pc, char *out, size_t cap, uintpt
       }
       if (strcmp(nm, "main") == 0) {
         /* The program's main is the executable's C main. */
+        if (s->st_size) {
+          *lo = (uintptr_t)s->st_value + e->bias;
+          *hi = *lo + (uintptr_t)s->st_size;
+        }
         memcpy(out, "main", 5);
         return cap > 5;
       }
       p = strrchr(nm, '/');
       p = p ? p + 1 : nm + 3;
+      /* The function's range, named or not (crash_dump's next words). */
+      if (s->st_size) {
+        *lo = (uintptr_t)s->st_value + e->bias;
+        *hi = *lo + (uintptr_t)s->st_size;
+      }
       if (strncmp(nm, "av.", 3) != 0 || strncmp(p, "__avant", 7) == 0) {
-        if (s->st_size) {
-          *lo = (uintptr_t)s->st_value + e->bias;
-          *hi = *lo + (uintptr_t)s->st_size;
-        }
         return 0;
       }
       for (k = 0; p[k] && p[k] != '#' && k < cap - 1; k++) {
@@ -560,6 +575,133 @@ static int fault_name(const Exe *e, uintptr_t pc, uintptr_t sp, char *out, size_
   return scan_name(e, sp, 0, out, cap);
 }
 
+/* The fault's record for AVANT_CRASH_STACK (st_dump_dir): the line the
+ * handler wrote, the fault's address and stack pointer, then the
+ * program's functions whose return addresses are on the stack, from the
+ * stack pointer up (as scan_name finds them: a word that looks like one
+ * may be stale, so it is a hint, not a backtrace), a run of one name
+ * written once with its count. Only system calls and the executable's
+ * own symbol table; nothing when the file cannot be made. */
+#define DUMP_NAMES 48
+#define DUMP_TRIES 4096
+static void put_x(Msg *m, uint64_t v);
+__attribute__((no_sanitize("address"))) static void crash_dump(const Msg *line, void *ucv) {
+  Msg m;
+  Exe e;
+  int fd;
+  uintptr_t sp = ctx_sp(ucv);
+  uintptr_t w, page = 0;
+  char name[200], last[200];
+  uintptr_t last_lo = 0, last_hi = 0;
+  uintptr_t rej_lo = 0, rej_hi = 0;
+  uint64_t run = 0;
+  int names = 0;
+  int tries = 0;
+  if (!st_dump_dir[0]) {
+    return;
+  }
+  m.n = 0;
+  put(&m, st_dump_dir);
+  put(&m, "/crash-");
+  put_u(&m, (uint64_t)getpid());
+  put(&m, "-");
+  put_u(&m, (uint64_t)syscall(SYS_gettid));
+  put(&m, ".txt");
+  m.b[m.n] = 0;
+  fd = open(m.b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return;
+  }
+  (void)!write(fd, line->b, line->n);
+  m.n = 0;
+  put(&m, "pc ");
+  put_x(&m, (uint64_t)ctx_pc(ucv));
+  put(&m, " sp ");
+  put_x(&m, (uint64_t)sp);
+  put(&m, " stack ");
+  put_x(&m, (uint64_t)st_lo);
+  put(&m, "-");
+  put_x(&m, (uint64_t)st_hi);
+  put(&m, "\nthe program's functions on the stack, innermost first:\n");
+  (void)!write(fd, m.b, m.n);
+  last[0] = 0;
+  if (exe_open(&e) && st_hi > st_lo) {
+    if (sp < st_lo) {
+      sp = st_lo;
+    }
+    sp &= ~(uintptr_t)7;
+    for (w = sp; w + 8 <= st_hi && names < DUMP_NAMES && tries < DUMP_TRIES; w += 8) {
+      uintptr_t v, lo = 0, hi = 0;
+      if ((w & ~(uintptr_t)4095) != page) {
+        page = w & ~(uintptr_t)4095;
+        if (!page_mapped(page)) {
+          w = page + 4096 - 8;
+          continue;
+        }
+      }
+      v = *(const uintptr_t *)w;
+      if (!exe_has(&e, v)) {
+        continue;
+      }
+      /* A word into the function just named needs no lookup (a deep
+       * recursion's frames). */
+      if (v >= last_lo && v < last_hi) {
+        run++;
+        continue;
+      }
+      if (v >= rej_lo && v < rej_hi) {
+        continue;
+      }
+      tries++;
+      if (!exe_name_in(&e, v, name, sizeof name, &lo, &hi)) {
+        /* A C function's: the next word into it is passed over. */
+        rej_lo = lo;
+        rej_hi = hi;
+        continue;
+      }
+      if (strcmp(name, last) == 0) {
+        run++;
+        last_lo = lo;
+        last_hi = hi;
+        continue;
+      }
+      if (last[0]) {
+        m.n = 0;
+        put(&m, "  ");
+        put_n(&m, last, sizeof last);
+        if (run > 1) {
+          put(&m, " (");
+          put_u(&m, run);
+          put(&m, " words)");
+        }
+        put(&m, "\n");
+        (void)!write(fd, m.b, m.n);
+        names++;
+      }
+      memcpy(last, name, sizeof name);
+      last_lo = lo;
+      last_hi = hi;
+      run = 1;
+    }
+  }
+  if (last[0] && names < DUMP_NAMES) {
+    m.n = 0;
+    put(&m, "  ");
+    put_n(&m, last, sizeof last);
+    if (run > 1) {
+      put(&m, " (");
+      put_u(&m, run);
+      put(&m, " words)");
+    }
+    put(&m, "\n");
+    (void)!write(fd, m.b, m.n);
+  }
+  if (e.fd >= 0) {
+    close(e.fd);
+  }
+  close(fd);
+}
+
 /* The handler that was there before this one, for sig. */
 static struct sigaction *old_of(int sig) {
   if (sig == SIGBUS) {
@@ -644,9 +786,12 @@ static void chain(int sig, siginfo_t *si, void *ucv) {
  * buffer in the middle of one of them: [write base, write pointer) holds
  * whole earlier writes, never part of the one under way (copied before
  * the pointer moves) and never bytes already written out (a flush moves
- * the pointer back as soon as its write returns); the process ends next,
- * so the buffer is not flushed again. glibc's FILE fields; on another C
- * library, nothing.
+ * the pointer back as soon as its write returns). The bytes are then
+ * marked written, the write pointer back at the write base, as a flush
+ * does: the process ends next, but a runtime that flushes every stream
+ * on its way out (ThreadSanitizer's, at _exit) would write them again.
+ * What could not go out is dropped with them. glibc's FILE fields; on
+ * another C library, nothing.
  *
  * Never for good: a reader that stopped reading (a pipe that is full) or
  * another thread that holds stdout's lock while its own write waits on
@@ -690,17 +835,18 @@ void avant_out_pending(void) {
     size_t n = (size_t)(p - b) < 4096u ? (size_t)(p - b) : 4096u;
     ssize_t w;
     if (!out_ready(&left)) {
-      return;
+      break;
     }
     w = write(1, b, n);
     if (w < 0 && errno == EINTR) {
       continue;
     }
     if (w <= 0) {
-      return;
+      break;
     }
     b += w;
   }
+  f->_IO_write_ptr = f->_IO_write_base;
 #endif
 }
 
@@ -791,6 +937,8 @@ static void on_crash(int sig, siginfo_t *si, void *ucv) {
     /* abort() comes after its caller's own line (a failed assertion's, the
      * C library's "malloc(): corrupted ...", the runtime's fatal errors):
      * the program's output is kept, and no second line is added. */
+    put(&m, "abort\n");
+    crash_dump(&m, ucv);
     die_by(sig, 0);
     return;
   }
@@ -809,6 +957,7 @@ static void on_crash(int sig, siginfo_t *si, void *ucv) {
       put(&m, " holds an instruction this processor cannot run, most likely in C code\n");
     }
     (void)!write(2, m.b, m.n);
+    crash_dump(&m, ucv);
     die_by(sig, in_exe);
     return;
   }
@@ -830,6 +979,7 @@ static void on_crash(int sig, siginfo_t *si, void *ucv) {
     put(&m, " is not mapped (bad memory, most likely in C code)\n");
   }
   (void)!write(2, m.b, m.n);
+  crash_dump(&m, ucv);
   die_by(sig, in_exe);
 }
 
@@ -888,6 +1038,7 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
   }
   put(&m, " stack\n");
   (void)!write(2, m.b, m.n);
+  crash_dump(&m, ucv);
   avant_tmp_on_crash();
   crash_counts(in_exe);
   _exit(1);

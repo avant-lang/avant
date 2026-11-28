@@ -1160,6 +1160,199 @@ avant_int avant_job_stop(avant_int pid, avant_int sig) {
   return -1;
 }
 
+/* The process trees of the running jobs, for the runner's limits
+ * (compiler/test_cmd.av), which bound a test process by the CPU time its
+ * tree uses and by how long nothing of it moved, not by the wall clock: a
+ * loaded machine slows a test, it does not make it hang.
+ * avant_job_tree_scan reads every process's parent and CPU time from /proc
+ * once; avant_job_tree_cpu_ms(pid) then sums the CPU time of pid and of
+ * every process below it (user and system, each one's own and that of the
+ * children it waited for, so a child that ended is still counted once,
+ * in its parent), and avant_job_tree_mark(pid) gives a number that changes
+ * when that CPU time or the set of the tree's processes does. Both are -1
+ * when the last scan failed or pid was not in it. A process that left the
+ * tree (a daemon re-parented to init) is not counted. */
+typedef struct {
+  pid_t pid;
+  pid_t ppid;
+  int64_t ticks;
+  int in;
+} TreeProc;
+
+static TreeProc *g_tree;
+static size_t g_tree_n;
+static size_t g_tree_cap;
+static int g_tree_ok;
+
+/* One process's parent and CPU ticks from /proc/PID/stat (the fields after
+ * the command's closing parenthesis, which the command may itself hold). */
+static int tree_read(const char *name, TreeProc *t) {
+  char path[64];
+  char buf[1024];
+  int fd;
+  ssize_t n;
+  char *q;
+  long long f[15];
+  int k;
+  snprintf(path, sizeof path, "/proc/%s/stat", name);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return 0;
+  }
+  n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) {
+    return 0;
+  }
+  buf[n] = 0;
+  q = strrchr(buf, ')');
+  if (!q) {
+    return 0;
+  }
+  q++;
+  /* state, ppid, pgrp, session, tty, tpgid, flags, minflt, cminflt,
+   * majflt, cmajflt, utime, stime, cutime, cstime */
+  while (*q == ' ') {
+    q++;
+  }
+  if (*q) {
+    q++;
+  }
+  for (k = 0; k < 14; k++) {
+    char *e;
+    f[k] = strtoll(q, &e, 10);
+    if (e == q) {
+      return 0;
+    }
+    q = e;
+  }
+  t->pid = (pid_t)atoi(name);
+  t->ppid = (pid_t)f[0];
+  t->ticks = f[10] + f[11] + f[12] + f[13];
+  t->in = 0;
+  return 1;
+}
+
+static int tree_by_pid(const void *a, const void *b) {
+  pid_t x = ((const TreeProc *)a)->pid, y = ((const TreeProc *)b)->pid;
+  return x < y ? -1 : x > y;
+}
+
+/* The scan's entry of pid (sorted by pid), or NULL. */
+static TreeProc *tree_find(pid_t pid) {
+  size_t lo = 0, hi = g_tree_n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (g_tree[mid].pid < pid) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < g_tree_n && g_tree[lo].pid == pid ? &g_tree[lo] : NULL;
+}
+
+avant_int avant_job_tree_scan(void) {
+  DIR *d;
+  struct dirent *e;
+  avant_gc_native_begin();
+  g_tree_n = 0;
+  g_tree_ok = 0;
+  d = opendir("/proc");
+  if (d) {
+    while ((e = readdir(d)) != NULL) {
+      if (e->d_name[0] < '1' || e->d_name[0] > '9') {
+        continue;
+      }
+      if (g_tree_n == g_tree_cap) {
+        size_t cap = g_tree_cap ? g_tree_cap * 2 : 1024;
+        TreeProc *m = realloc(g_tree, cap * sizeof *m);
+        if (!m) {
+          break;
+        }
+        g_tree = m;
+        g_tree_cap = cap;
+      }
+      if (tree_read(e->d_name, &g_tree[g_tree_n])) {
+        g_tree_n++;
+      }
+    }
+    closedir(d);
+    g_tree_ok = g_tree_n > 0;
+    qsort(g_tree, g_tree_n, sizeof *g_tree, tree_by_pid);
+  }
+  avant_gc_native_end();
+  return g_tree_ok ? 0 : -1;
+}
+
+/* Marks pid's tree in the last scan: the number of its processes, 0 when
+ * pid is not there. */
+static size_t tree_mark(pid_t pid) {
+  size_t i, n = 0;
+  int more = 1;
+  if (!g_tree_ok) {
+    return 0;
+  }
+  for (i = 0; i < g_tree_n; i++) {
+    g_tree[i].in = g_tree[i].pid == pid;
+    n += (size_t)g_tree[i].in;
+  }
+  if (n == 0) {
+    return 0;
+  }
+  /* A pass adds every process whose parent is in; as many passes as the
+   * tree is deep. */
+  while (more) {
+    more = 0;
+    for (i = 0; i < g_tree_n; i++) {
+      if (!g_tree[i].in && g_tree[i].ppid > 0) {
+        TreeProc *p = tree_find(g_tree[i].ppid);
+        if (p && p->in) {
+          g_tree[i].in = 1;
+          n++;
+          more = 1;
+        }
+      }
+    }
+  }
+  return n;
+}
+
+avant_int avant_job_tree_cpu_ms(avant_int pid) {
+  static long tck;
+  size_t i;
+  int64_t t = 0;
+  if (!tree_mark((pid_t)pid)) {
+    return -1;
+  }
+  if (tck <= 0) {
+    tck = sysconf(_SC_CLK_TCK);
+    if (tck <= 0) {
+      tck = 100;
+    }
+  }
+  for (i = 0; i < g_tree_n; i++) {
+    if (g_tree[i].in) {
+      t += g_tree[i].ticks;
+    }
+  }
+  return (avant_int)(t * 1000 / tck);
+}
+
+avant_int avant_job_tree_mark(avant_int pid) {
+  size_t i;
+  uint64_t h = 1469598103934665603ull;
+  if (!tree_mark((pid_t)pid)) {
+    return -1;
+  }
+  for (i = 0; i < g_tree_n; i++) {
+    if (g_tree[i].in) {
+      h += ((uint64_t)(uint32_t)g_tree[i].pid * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)g_tree[i].ticks << 20);
+    }
+  }
+  return (avant_int)(h & 0x7fffffffffffffffull);
+}
+
 avant_int avant_job_status(void) {
   return g_job_status;
 }

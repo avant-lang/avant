@@ -208,7 +208,14 @@ kill -TERM $cp; wait $cp; rc=$?
 t1=$(date +%s)
 name=$(awk '$1 == "start" { print $2; exit }' "$w/s2/calls" 2> /dev/null)
 sp=$(cat "$w/s2/$name.pid" 2> /dev/null)
-left=0; [ -n "$sp" ] && kill -0 "$sp" 2> /dev/null && left=1
+# The stub's `docker kill` signals the container's process; it is gone a
+# moment later (a loaded machine runs the signal's end late): looked at for
+# up to 5 s, scaled, before it counts as left.
+left=0
+if [ -n "$sp" ]; then
+  i=0; while kill -0 "$sp" 2> /dev/null && [ $i -lt $((50 * lf)) ]; do sleep 0.1; i=$((i + 1)); done
+  kill -0 "$sp" 2> /dev/null && left=1
+fi
 [ $rc -eq 143 ] && [ -n "$name" ] && grep -qx "kill $name" "$w/s2/calls" && [ $left = 0 ] && [ $((t1 - t0)) -lt $((10 * lf)) ] \
   && grep -q '^ci-local: stopped by a signal; every container killed$' "$w/r2/summary.txt"
 say stop-kills $? "status $rc after $((t1 - t0)) s, container '$name', left $left; $(tr '\n' ';' < "$w/s2/calls" 2> /dev/null)"

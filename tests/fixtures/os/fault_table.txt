@@ -2,7 +2,8 @@
 # of tests/fixtures/os/fault_ops.av and fault the shim
 # tests/fixtures/os/fault_shim.c makes (its AVANT_FAULT rule), or a real
 # limit (`real:nofile=N`: prlimit's descriptor limit; `real:nproc=1`: the
-# process limit; `real:stdout=/dev/full`: stdout on a full device).
+# process limit; `real:as=BYTES`: the address-space limit;
+# `real:stdout=/dev/full`: stdout on a full device).
 # Columns, separated by tabs: OP, RULE, what the run must give:
 #   = LINE    the program's last line on stderr, exactly (DIR is the
 #             run's directory, PORT a port it chose)
@@ -16,6 +17,16 @@
 # descriptors, whose client ends by a segmentation fault now and then
 # when the descriptors run out (about 1 run in 20 to 60 alone, both rows under
 # AVANT_GC_VERIFY=1 in the suite: a defect of the HTTP client's start).
+# Left out too: a thread the task pool cannot start (`thread:EAGAIN`, ENOMEM,
+# EPERM, and `real:nproc=1` for tasks), which ends the program by abort()
+# with the line `avant runtime: pool thread`, even when the pool has a
+# thread already; and the heap's address range refused (`mmap:ENOMEM` of
+# 1 MiB or more from the first call, `real:as=1073741824`), which ends it
+# by abort() with `avant runtime: cannot reserve the heap's address range
+# (1 GiB minimum)` before main: both a fatal error, not yet a trap. The
+# tasks under a 4 GiB address-space limit meet the first of them now and
+# then under the stress and verify modes (the heap's reservation leaves
+# too little room for the pool threads' stacks), so their row waits too.
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -343,3 +354,78 @@ http	write:EINTR:%2:sock	= http: ok served: 200 200 200
 http	write:ENOBUFS:3:sock	= http: ok served: 200 200 200
 http	close:EIO:*:fd>=3	= http: ok served: 200 200 200
 http	real:nofile=24	~ any
+list	opendir:EACCES	= list: error cannot list DIR/l: Permission denied
+list	opendir:ENOENT	= list: error cannot list DIR/l: No such file or directory
+list	opendir:EMFILE	= list: error cannot list DIR/l: Too many open files
+list	opendir:ENFILE	= list: error cannot list DIR/l: Too many open files in system
+list	opendir:ENOMEM	= list: error cannot list DIR/l: Cannot allocate memory
+list	opendir:ENOTDIR	= list: error cannot list DIR/l: Not a directory
+list	stat:EACCES	= list: ok 3 entries
+list	stat:EIO	= list: ok 3 entries
+list	stat:ENOENT	= list: ok 3 entries
+list	stat:ELOOP	= list: ok 3 entries
+list	stat:ENAMETOOLONG	= list: ok 3 entries
+list	stat:ENOMEM	= list: ok 3 entries
+walk	opendir:EACCES	= walk: error cannot list DIR/t: Permission denied
+walk	opendir:ENOENT	= walk: error cannot list DIR/t: No such file or directory
+walk	opendir:EMFILE	= walk: error cannot list DIR/t: Too many open files
+walk	opendir:ENFILE	= walk: error cannot list DIR/t: Too many open files in system
+walk	opendir:ENOMEM	= walk: error cannot list DIR/t: Cannot allocate memory
+walk	opendir:ENOTDIR	= walk: error cannot list DIR/t: Not a directory
+walk	stat:EACCES	= walk: error cannot list DIR/t: Permission denied
+walk	stat:EIO	= walk: error cannot list DIR/t: Input/output error
+walk	stat:ENOENT	= walk: ok 2 paths
+walk	stat:ELOOP	= walk: error cannot list DIR/t: Too many levels of symbolic links
+walk	stat:ENAMETOOLONG	= walk: error cannot list DIR/t: File name too long
+walk	stat:EINTR:%2	= walk: ok 3 paths
+walk	stat:ENOMEM	= walk: error cannot list DIR/t: Cannot allocate memory
+delete	unlink:EACCES	= delete: error cannot delete DIR/data.txt: Permission denied
+delete	unlink:EBUSY	= delete: error cannot delete DIR/data.txt: Device or resource busy
+delete	unlink:EIO	= delete: error cannot delete DIR/data.txt: Input/output error
+delete	unlink:ENOENT	= delete: error cannot delete DIR/data.txt: No such file or directory
+delete	unlink:EROFS	= delete: error cannot delete DIR/data.txt: Read-only file system
+delete	unlink:EPERM	= delete: error cannot delete DIR/data.txt: Operation not permitted
+delete	unlink:EISDIR	= delete: error cannot delete DIR/data.txt: Is a directory
+exists	stat:EACCES	= exists: ok exists true dir false missing false
+exists	stat:EIO	= exists: ok exists true dir false missing false
+exists	stat:ENOENT	= exists: ok exists true dir false missing false
+exists	stat:ELOOP	= exists: ok exists true dir false missing false
+exists	stat:ENAMETOOLONG	= exists: ok exists true dir false missing false
+size	stat:EACCES	= size: error cannot stat DIR/data.txt: Permission denied
+size	stat:EIO	= size: error cannot stat DIR/data.txt: Input/output error
+size	stat:ENOENT	= size: error cannot stat DIR/data.txt: No such file or directory
+size	stat:ELOOP	= size: error cannot stat DIR/data.txt: Too many levels of symbolic links
+size	stat:ENAMETOOLONG	= size: error cannot stat DIR/data.txt: File name too long
+random	random:EINTR:1	= random: ok 64 bytes
+random	random:EAGAIN	trap avant runtime: cannot read the system's entropy (getrandom): Resource temporarily unavailable
+random	random:EIO	trap avant runtime: cannot read the system's entropy (getrandom): Input/output error
+random	random:EPERM	trap avant runtime: cannot read the system's entropy (getrandom): Operation not permitted
+random	random:ENOMEM	trap avant runtime: cannot read the system's entropy (getrandom): Cannot allocate memory
+random	random:partial	= random: ok 64 bytes
+alloc	mmap:ENOMEM:2	= alloc: ok 200 blocks 209715200 bytes
+tasks	mmap:ENOMEM:2	= tasks: ok 1799986
+read	mmap:ENOMEM:2	= read: ok 100000 bytes
+output-big	mmap:ENOMEM:2	= output-big: ok exit 0 out 200000 err 200000
+tasks	real:nofile=8	= tasks: ok 1799986
+tasks	real:nofile=10	= tasks: ok 1799986
+tasks	real:nofile=12	= tasks: ok 1799986
+list	real:nofile=8	= list: ok 3 entries
+list	real:nofile=10	= list: ok 3 entries
+list	real:nofile=12	= list: ok 3 entries
+walk	real:nofile=8	= walk: ok 3 paths
+walk	real:nofile=10	= walk: ok 3 paths
+walk	real:nofile=12	= walk: ok 3 paths
+delete	real:nofile=8	= delete: ok
+delete	real:nofile=10	= delete: ok
+delete	real:nofile=12	= delete: ok
+exists	real:nofile=8	= exists: ok exists true dir true missing false
+exists	real:nofile=10	= exists: ok exists true dir true missing false
+exists	real:nofile=12	= exists: ok exists true dir true missing false
+random	real:nofile=8	= random: ok 64 bytes
+random	real:nofile=10	= random: ok 64 bytes
+random	real:nofile=12	= random: ok 64 bytes
+alloc	real:nofile=8	= alloc: ok 200 blocks 209715200 bytes
+alloc	real:nofile=10	= alloc: ok 200 blocks 209715200 bytes
+alloc	real:nofile=12	= alloc: ok 200 blocks 209715200 bytes
+alloc	real:as=4294967296	= alloc: ok 200 blocks 209715200 bytes
+read	real:as=4294967296	= read: ok 100000 bytes
