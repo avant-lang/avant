@@ -644,9 +644,12 @@ static void chain(int sig, siginfo_t *si, void *ucv) {
  * buffer in the middle of one of them: [write base, write pointer) holds
  * whole earlier writes, never part of the one under way (copied before
  * the pointer moves) and never bytes already written out (a flush moves
- * the pointer back as soon as its write returns); the process ends next,
- * so the buffer is not flushed again. glibc's FILE fields; on another C
- * library, nothing.
+ * the pointer back as soon as its write returns). The bytes are then
+ * marked written, the write pointer back at the write base, as a flush
+ * does: the process ends next, but a runtime that flushes every stream
+ * on its way out (ThreadSanitizer's, at _exit) would write them again.
+ * What could not go out is dropped with them. glibc's FILE fields; on
+ * another C library, nothing.
  *
  * Never for good: a reader that stopped reading (a pipe that is full) or
  * another thread that holds stdout's lock while its own write waits on
@@ -690,17 +693,18 @@ void avant_out_pending(void) {
     size_t n = (size_t)(p - b) < 4096u ? (size_t)(p - b) : 4096u;
     ssize_t w;
     if (!out_ready(&left)) {
-      return;
+      break;
     }
     w = write(1, b, n);
     if (w < 0 && errno == EINTR) {
       continue;
     }
     if (w <= 0) {
-      return;
+      break;
     }
     b += w;
   }
+  f->_IO_write_ptr = f->_IO_write_base;
 #endif
 }
 
