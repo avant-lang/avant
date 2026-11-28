@@ -4323,12 +4323,14 @@ static struct us_socket_t *srv_on_end(struct us_socket_t *s) {
 }
 
 /* Whether an HTTP connection whose idle timeout passed is still taking
- * its answer from the kernel: the server holds nothing for it (no request
- * begun, no answer queued, none to come), but the kernel still holds
- * bytes of an answer the server handed over whole (SIOCOUTQ: up to the
- * send buffer, 8 MiB here), which a slow client drains for longer than
- * the idle timeout; the clock was last started when the server's queue
- * emptied, so the client was closed mid-answer. The kernel's count of
+ * its answer from the kernel: the kernel holds bytes of an answer (SIOCOUTQ:
+ * up to the send buffer, 8 MiB here), which a slow client drains for
+ * longer than the idle timeout. The clock was last started when the
+ * server's queue last moved, and the queue's tail moves only when the
+ * kernel's buffer has room again, so a client reading steadily was closed
+ * mid-answer: after its last byte when the server's queue had emptied, or
+ * with the queue's tail lost when it had not. (A client that does not
+ * read is closed by the queue's minimum rate as well.) The kernel's count of
  * the bytes the client acknowledged (TCP_INFO's bytes_acked, which only
  * grows) is read at the timeout: the first time, the connection is kept
  * one tick more to measure; then it is kept while the bytes acknowledged
@@ -4343,7 +4345,7 @@ conn_kernel_draining(Conn *conn, struct us_socket_t *s) {
   socklen_t len = (socklen_t)sizeof(ti);
   int64_t now;
   uint64_t acked;
-  if (conn->ws || conn->reply || conn->len != 0 || conn_out_pending(conn)) {
+  if (conn->ws || conn->reply) {
     return 0;
   }
   fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
