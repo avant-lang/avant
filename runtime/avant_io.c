@@ -166,9 +166,41 @@ static _Thread_local int32_t g_sys_signal;
  * reports 4096. stdio only. read_all returns the
  * bytes in C memory (*n of them, NUL-terminated), or NULL with errno set;
  * open_read makes a directory EISDIR. */
+/* fopen, again when a signal interrupted it (EINTR: a handler a C
+ * library installed without SA_RESTART, on a slow file system), as the
+ * reads and writes below go on after one. */
+static FILE *open_file(const char *path, const char *mode) {
+  FILE *f;
+  do {
+    f = fopen(path, mode);
+  } while (!f && errno == EINTR);
+  return f;
+}
+
+/* fwrite of all n bytes, going on after an interrupted write; 0, or -1
+ * with errno set (EIO when the stream gave none). */
+static int write_all(FILE *f, const char *p, size_t n) {
+  while (n) {
+    size_t k = fwrite(p, 1, n, f);
+    p += k;
+    n -= k;
+    if (n) {
+      if (ferror(f) && errno == EINTR) {
+        clearerr(f);
+        continue;
+      }
+      if (!errno) {
+        errno = EIO;
+      }
+      return -1;
+    }
+  }
+  return 0;
+}
+
 static FILE *open_read(const char *path) {
   struct stat st;
-  FILE *f = fopen(path, "rb");
+  FILE *f = open_file(path, "rb");
   if (!f) {
     return NULL;
   }
@@ -230,6 +262,10 @@ static char *read_all(FILE *f, size_t *np) {
     size_t got = fread(raw + n, 1, cap - n, f);
     n += got;
     if (got == 0) {
+      if (ferror(f) && errno == EINTR) {
+        clearerr(f);
+        continue;
+      }
       if (ferror(f)) {
         int e = errno ? errno : EIO;
         free(raw);
@@ -290,13 +326,14 @@ avant_int avant_sys_write(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = fopen(path ? path : "", "wb");
+  f = open_file(path ? path : "", "wb");
   if (!f) {
     g_sys_errno = errno;
     return -1;
   }
-  if (n && fwrite(body, 1, n, f) != n) {
-    g_sys_errno = errno ? errno : EIO;
+  errno = 0;
+  if (write_all(f, body, n) != 0) {
+    g_sys_errno = errno;
     fclose(f);
     return -1;
   }
@@ -2171,6 +2208,14 @@ __attribute__((constructor)) static void test_status_init(void) {
 
 char *avant_io_dup(const char *s, size_t n) {
   return dup_bytes(s, n);
+}
+
+FILE *avant_io_open_file(const char *path, const char *mode) {
+  return open_file(path, mode);
+}
+
+int avant_io_write_all(FILE *f, const char *p, size_t n) {
+  return write_all(f, p, n);
 }
 
 FILE *avant_io_open_read(const char *path) {

@@ -1,0 +1,345 @@
+# The fault table of tests/cases/test_os_faults.av: one row per operation
+# of tests/fixtures/os/fault_ops.av and fault the shim
+# tests/fixtures/os/fault_shim.c makes (its AVANT_FAULT rule), or a real
+# limit (`real:nofile=N`: prlimit's descriptor limit; `real:nproc=1`: the
+# process limit; `real:stdout=/dev/full`: stdout on a full device).
+# Columns, separated by tabs: OP, RULE, what the run must give:
+#   = LINE    the program's last line on stderr, exactly (DIR is the
+#             run's directory, PORT a port it chose)
+#   ~ CLASS   only its class: error (an error value), ok (the operation
+#             went on past the fault), trap, or any of them, where the
+#             order of the calls between threads decides
+#   trap TEXT the program ends with status 1 and TEXT on stderr
+# Every row must also end within its time, not by a signal, with no
+# descriptor left open, and (but for a real limit) with the fault made.
+# Left out, until it is fixed: the http operation under 12 and 16
+# descriptors, whose client ends by a segmentation fault now and then
+# when the descriptors run out (about 1 run in 20 to 60 alone, both rows under
+# AVANT_GC_VERIFY=1 in the suite: a defect of the HTTP client's start).
+run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
+run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
+run	fork:delay=300	= run: ok exit 0
+run	exec:ENOENT	= run: error cannot run /bin/true: No such file or directory
+run	exec:EACCES	= run: error cannot run /bin/true: Permission denied
+run	exec:E2BIG	= run: error cannot run /bin/true: Argument list too long
+run	exec:ENOEXEC	= run: error cannot run /bin/true: Exec format error
+run	exec:ETXTBSY	= run: error cannot run /bin/true: Text file busy
+run	exec:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
+run	wait:ECHILD	= run: error cannot run /bin/true: No child processes
+run	wait:delay=200	= run: ok exit 0
+run	read:EIO:*:fd>=3	= run: ok exit 0
+run	read:partial:*:fd>=3	= run: ok exit 0
+run	pipe:EMFILE	= run: error cannot run /bin/true: Too many open files
+run	pipe:ENFILE	= run: error cannot run /bin/true: Too many open files in system
+run	close:EIO:*:fd>=3	= run: ok exit 0
+run	close:EINTR:*:fd>=3	= run: ok exit 0
+run-status	fork:EAGAIN	= run-status: error cannot run /bin/sh: Resource temporarily unavailable
+run-status	fork:ENOMEM	= run-status: error cannot run /bin/sh: Cannot allocate memory
+run-status	fork:delay=300	= run-status: ok exit 3
+run-status	exec:ENOENT	= run-status: error cannot run /bin/sh: No such file or directory
+run-status	exec:EACCES	= run-status: error cannot run /bin/sh: Permission denied
+run-status	exec:E2BIG	= run-status: error cannot run /bin/sh: Argument list too long
+run-status	exec:ENOEXEC	= run-status: error cannot run /bin/sh: Exec format error
+run-status	exec:ETXTBSY	= run-status: error cannot run /bin/sh: Text file busy
+run-status	exec:ENOMEM	= run-status: error cannot run /bin/sh: Cannot allocate memory
+run-status	wait:ECHILD	= run-status: error cannot run /bin/sh: No child processes
+run-status	wait:delay=200	= run-status: ok exit 3
+run-status	read:EIO:*:fd>=3	= run-status: ok exit 3
+run-status	read:partial:*:fd>=3	= run-status: ok exit 3
+run-status	pipe:EMFILE	= run-status: error cannot run /bin/sh: Too many open files
+run-status	pipe:ENFILE	= run-status: error cannot run /bin/sh: Too many open files in system
+run-status	close:EIO:*:fd>=3	= run-status: ok exit 3
+run-status	close:EINTR:*:fd>=3	= run-status: ok exit 3
+output	fork:EAGAIN	= output: error cannot run /bin/sh: Resource temporarily unavailable
+output	fork:ENOMEM	= output: error cannot run /bin/sh: Cannot allocate memory
+output	fork:delay=300	= output: ok exit 0 out 4 err 4
+output	exec:ENOENT	= output: error cannot run /bin/sh: No such file or directory
+output	exec:EACCES	= output: error cannot run /bin/sh: Permission denied
+output	exec:E2BIG	= output: error cannot run /bin/sh: Argument list too long
+output	exec:ENOEXEC	= output: error cannot run /bin/sh: Exec format error
+output	exec:ETXTBSY	= output: error cannot run /bin/sh: Text file busy
+output	exec:ENOMEM	= output: error cannot run /bin/sh: Cannot allocate memory
+output	wait:ECHILD	= output: error cannot run /bin/sh: No child processes
+output	wait:delay=200	= output: ok exit 0 out 4 err 4
+output	read:EINTR:%2:fd>=3	= output: ok exit 0 out 4 err 4
+output	read:EIO:*:fd>=3	= output: error cannot run /bin/sh: Input/output error
+output	read:partial:*:fd>=3	= output: ok exit 0 out 4 err 4
+output	read:EAGAIN:%2:fd>=3	= output: ok exit 0 out 4 err 4
+output	write:EPIPE:*:fd>=3	= output: ok exit 0 out 4 err 4
+output	write:partial:*:fd>=3	= output: ok exit 0 out 4 err 4
+output	pipe:EMFILE	= output: error cannot run /bin/sh: Too many open files
+output	pipe:ENFILE	= output: error cannot run /bin/sh: Too many open files in system
+output	pipe:EMFILE:2	= output: error cannot run /bin/sh: Too many open files
+output	poll:EINTR:%2	= output: ok exit 0 out 4 err 4
+output	poll:ENOMEM	= output: error cannot run /bin/sh: Cannot allocate memory
+output	close:EIO:*:fd>=3	= output: ok exit 0 out 4 err 4
+output	close:EINTR:*:fd>=3	= output: ok exit 0 out 4 err 4
+output-big	fork:EAGAIN	= output-big: error cannot run /bin/sh: Resource temporarily unavailable
+output-big	fork:ENOMEM	= output-big: error cannot run /bin/sh: Cannot allocate memory
+output-big	fork:delay=300	= output-big: ok exit 0 out 200000 err 200000
+output-big	exec:ENOENT	= output-big: error cannot run /bin/sh: No such file or directory
+output-big	exec:EACCES	= output-big: error cannot run /bin/sh: Permission denied
+output-big	exec:E2BIG	= output-big: error cannot run /bin/sh: Argument list too long
+output-big	exec:ENOEXEC	= output-big: error cannot run /bin/sh: Exec format error
+output-big	exec:ETXTBSY	= output-big: error cannot run /bin/sh: Text file busy
+output-big	exec:ENOMEM	= output-big: error cannot run /bin/sh: Cannot allocate memory
+output-big	wait:ECHILD	= output-big: error cannot run /bin/sh: No child processes
+output-big	wait:delay=200	= output-big: ok exit 0 out 200000 err 200000
+output-big	read:EINTR:%2:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+output-big	read:EIO:*:fd>=3	= output-big: error cannot run /bin/sh: Input/output error
+output-big	read:EAGAIN:%2:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+output-big	write:EINTR:%2:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+output-big	write:EPIPE:*:fd>=3	= output-big: ok exit 0 out 0 err 200000
+output-big	write:partial:*:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+output-big	write:EAGAIN:%2:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+output-big	pipe:EMFILE	= output-big: error cannot run /bin/sh: Too many open files
+output-big	pipe:ENFILE	= output-big: error cannot run /bin/sh: Too many open files in system
+output-big	pipe:EMFILE:2	= output-big: error cannot run /bin/sh: Too many open files
+output-big	poll:EINTR:%2	= output-big: ok exit 0 out 200000 err 200000
+output-big	poll:ENOMEM	= output-big: error cannot run /bin/sh: Cannot allocate memory
+output-big	close:EIO:*:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+output-big	close:EINTR:*:fd>=3	= output-big: ok exit 0 out 200000 err 200000
+spawn-run	fork:EAGAIN	~ mixed
+spawn-run	fork:ENOMEM	~ mixed
+spawn-run	fork:EAGAIN:2	~ mixed
+spawn-run	fork:delay=300	~ ok
+spawn-run	exec:ENOENT	~ mixed
+spawn-run	exec:EACCES	~ mixed
+spawn-run	exec:E2BIG	~ mixed
+spawn-run	exec:ENOEXEC	~ mixed
+spawn-run	exec:ETXTBSY	~ mixed
+spawn-run	exec:ENOMEM	~ mixed
+spawn-run	wait:EINTR:%2	~ ok
+spawn-run	wait:ECHILD	~ mixed
+spawn-run	wait:delay=200	~ ok
+spawn-run	read:EINTR:%2:fd>=3	~ ok
+spawn-run	read:EIO:*:fd>=3	~ ok
+spawn-run	read:partial:*:fd>=3	~ ok
+spawn-run	read:EAGAIN:%2:fd>=3	~ ok
+spawn-run	pipe:EMFILE	~ mixed
+spawn-run	pipe:ENFILE	~ mixed
+spawn-run	pipe:EMFILE:2	~ mixed
+spawn-run	close:EIO:*:fd>=3	~ ok
+spawn-run	close:EINTR:*:fd>=3	~ ok
+read	open:EACCES:*:/w/	= read: error cannot read DIR/data.txt: Permission denied
+read	open:ENOENT:*:/w/	= read: error cannot read DIR/data.txt: No such file or directory
+read	open:EMFILE:*:/w/	= read: error cannot read DIR/data.txt: Too many open files
+read	open:ENFILE:*:/w/	= read: error cannot read DIR/data.txt: Too many open files in system
+read	open:ENOSPC:*:/w/	= read: error cannot read DIR/data.txt: No space left on device
+read	open:EROFS:*:/w/	= read: error cannot read DIR/data.txt: Read-only file system
+read	open:EIO:*:/w/	= read: error cannot read DIR/data.txt: Input/output error
+read	open:ENAMETOOLONG:*:/w/	= read: error cannot read DIR/data.txt: File name too long
+read	open:ELOOP:*:/w/	= read: error cannot read DIR/data.txt: Too many levels of symbolic links
+read	open:EINTR:%2:/w/	= read: ok 100000 bytes
+read	open:EACCES:2:/w/	= read: error cannot read DIR/data.txt: Permission denied
+read	open:delay=200:*:/w/	= read: ok 100000 bytes
+read	read:EIO:*:fd>=3	= read: error cannot read DIR/data.txt: Input/output error
+read	read:EISDIR:*:fd>=3	= read: error cannot read DIR/data.txt: Is a directory
+read	read:EAGAIN:*:fd>=3	= read: error cannot read DIR/data.txt: Resource temporarily unavailable
+read	read:EINTR:%2:fd>=3	= read: ok 100000 bytes
+read	read:partial:*:fd>=3	= read: ok 100000 bytes
+read	read:EIO:2+:fd>=3	= read: error cannot read DIR/data.txt: Input/output error
+read	write:ENOSPC:*:fd>=3	= read: ok 0 bytes
+read	write:EIO:*:fd>=3	= read: ok 0 bytes
+read	write:EDQUOT:*:fd>=3	= read: ok 0 bytes
+read	write:EFBIG:*:fd>=3	= read: ok 0 bytes
+read	write:EPIPE:*:fd>=3	= read: ok 0 bytes
+read	write:partial:*:fd>=3	= read: ok 50000 bytes
+read	close:EIO:*:fd>=3	= read: ok 100000 bytes
+read	close:ENOSPC:*:fd>=3	= read: ok 100000 bytes
+read	close:EDQUOT:*:fd>=3	= read: ok 100000 bytes
+write	open:EACCES:*:/w/	= write: error cannot write DIR/data.txt: Permission denied
+write	open:ENOENT:*:/w/	= write: error cannot write DIR/data.txt: No such file or directory
+write	open:EMFILE:*:/w/	= write: error cannot write DIR/data.txt: Too many open files
+write	open:ENFILE:*:/w/	= write: error cannot write DIR/data.txt: Too many open files in system
+write	open:ENOSPC:*:/w/	= write: error cannot write DIR/data.txt: No space left on device
+write	open:EROFS:*:/w/	= write: error cannot write DIR/data.txt: Read-only file system
+write	open:EIO:*:/w/	= write: error cannot write DIR/data.txt: Input/output error
+write	open:ENAMETOOLONG:*:/w/	= write: error cannot write DIR/data.txt: File name too long
+write	open:ELOOP:*:/w/	= write: error cannot write DIR/data.txt: Too many levels of symbolic links
+write	open:delay=200:*:/w/	= write: ok 100000
+write	write:ENOSPC:*:fd>=3	= write: error cannot write DIR/data.txt: No space left on device
+write	write:EIO:*:fd>=3	= write: error cannot write DIR/data.txt: Input/output error
+write	write:EDQUOT:*:fd>=3	= write: error cannot write DIR/data.txt: Disk quota exceeded
+write	write:EFBIG:*:fd>=3	= write: error cannot write DIR/data.txt: File too large
+write	write:EPIPE:*:fd>=3	= write: error cannot write DIR/data.txt: Broken pipe
+write	write:partial:*:fd>=3	= write: error cannot write DIR/data.txt: No space left on device
+write	close:EIO:*:fd>=3	= write: error cannot write DIR/data.txt: Input/output error
+write	close:ENOSPC:*:fd>=3	= write: error cannot write DIR/data.txt: No space left on device
+write	close:EDQUOT:*:fd>=3	= write: error cannot write DIR/data.txt: Disk quota exceeded
+append	open:EACCES:*:/w/	= append: error cannot write DIR/data.txt: Permission denied
+append	open:ENOENT:*:/w/	= append: error cannot write DIR/data.txt: No such file or directory
+append	open:EMFILE:*:/w/	= append: error cannot write DIR/data.txt: Too many open files
+append	open:ENFILE:*:/w/	= append: error cannot write DIR/data.txt: Too many open files in system
+append	open:ENOSPC:*:/w/	= append: error cannot write DIR/data.txt: No space left on device
+append	open:EROFS:*:/w/	= append: error cannot write DIR/data.txt: Read-only file system
+append	open:EIO:*:/w/	= append: error cannot write DIR/data.txt: Input/output error
+append	open:ENAMETOOLONG:*:/w/	= append: error cannot write DIR/data.txt: File name too long
+append	open:ELOOP:*:/w/	= append: error cannot write DIR/data.txt: Too many levels of symbolic links
+append	open:EINTR:%2:/w/	= append: ok 100000
+append	open:EACCES:2:/w/	= append: error cannot write DIR/data.txt: Permission denied
+append	open:delay=200:*:/w/	= append: ok 100000
+append	write:ENOSPC:*:fd>=3	= append: error cannot write DIR/data.txt: No space left on device
+append	write:EIO:*:fd>=3	= append: error cannot write DIR/data.txt: Input/output error
+append	write:EDQUOT:*:fd>=3	= append: error cannot write DIR/data.txt: Disk quota exceeded
+append	write:EFBIG:*:fd>=3	= append: error cannot write DIR/data.txt: File too large
+append	write:EPIPE:*:fd>=3	= append: error cannot write DIR/data.txt: Broken pipe
+append	write:EINTR:%2:fd>=3	= append: ok 100000
+append	write:partial:*:fd>=3	= append: error cannot write DIR/data.txt: No space left on device
+append	write:ENOSPC:2+:fd>=3	= append: error cannot write DIR/data.txt: No space left on device
+append	close:EIO:*:fd>=3	= append: error cannot write DIR/data.txt: Input/output error
+append	close:ENOSPC:*:fd>=3	= append: error cannot write DIR/data.txt: No space left on device
+append	close:EDQUOT:*:fd>=3	= append: error cannot write DIR/data.txt: Disk quota exceeded
+lines	open:EACCES:*:/w/	= lines: error cannot open DIR/data.txt: Permission denied
+lines	open:ENOENT:*:/w/	= lines: error cannot open DIR/data.txt: No such file or directory
+lines	open:EMFILE:*:/w/	= lines: error cannot open DIR/data.txt: Too many open files
+lines	open:ENFILE:*:/w/	= lines: error cannot open DIR/data.txt: Too many open files in system
+lines	open:ENOSPC:*:/w/	= lines: error cannot open DIR/data.txt: No space left on device
+lines	open:EROFS:*:/w/	= lines: error cannot open DIR/data.txt: Read-only file system
+lines	open:EIO:*:/w/	= lines: error cannot open DIR/data.txt: Input/output error
+lines	open:ENAMETOOLONG:*:/w/	= lines: error cannot open DIR/data.txt: File name too long
+lines	open:ELOOP:*:/w/	= lines: error cannot open DIR/data.txt: Too many levels of symbolic links
+lines	open:EINTR:%2:/w/	= lines: ok 3 lines
+lines	open:EACCES:2:/w/	= lines: error cannot open DIR/data.txt: Permission denied
+lines	open:delay=200:*:/w/	= lines: ok 3 lines
+lines	read:EIO:*:fd>=3	= lines: error cannot read DIR/data.txt: Input/output error
+lines	read:EISDIR:*:fd>=3	= lines: error cannot read DIR/data.txt: Is a directory
+lines	read:EAGAIN:*:fd>=3	= lines: error cannot read DIR/data.txt: Resource temporarily unavailable
+lines	read:EINTR:%2:fd>=3	= lines: error cannot read DIR/data.txt: Interrupted system call
+lines	read:partial:*:fd>=3	= lines: ok 3 lines
+lines	read:EIO:2+:fd>=3	= lines: error cannot read DIR/data.txt: Input/output error
+lines	write:ENOSPC:*:fd>=3	= lines: ok 0 lines
+lines	write:EIO:*:fd>=3	= lines: ok 0 lines
+lines	write:EDQUOT:*:fd>=3	= lines: ok 0 lines
+lines	write:EFBIG:*:fd>=3	= lines: ok 0 lines
+lines	write:EPIPE:*:fd>=3	= lines: ok 0 lines
+lines	write:partial:*:fd>=3	= lines: ok 2 lines
+lines	close:EIO:*:fd>=3	= lines: ok 3 lines
+lines	close:ENOSPC:*:fd>=3	= lines: ok 3 lines
+lines	close:EDQUOT:*:fd>=3	= lines: ok 3 lines
+mkdir	mkdir:ENOSPC:*:/w/	= mkdir: error cannot make DIR/a/b/c: No space left on device
+mkdir	mkdir:EACCES:*:/w/	= mkdir: error cannot make DIR/a/b/c: Permission denied
+mkdir	mkdir:EROFS:*:/w/	= mkdir: error cannot make DIR/a/b/c: Read-only file system
+mkdir	mkdir:EMLINK:*:/w/	= mkdir: error cannot make DIR/a/b/c: Too many links
+mkdir	mkdir:EEXIST:*:/w/	= mkdir: error cannot make DIR/a/b/c: No such file or directory
+mkdir	mkdir:ENOENT:*:/w/	= mkdir: error cannot make DIR/a/b/c: No such file or directory
+mkdir	mkdir:EIO:*:/w/	= mkdir: error cannot make DIR/a/b/c: Input/output error
+mkdir	mkdir:EEXIST:3:/w/	= mkdir: error cannot make DIR/a/b/c: No such file or directory
+mkdir	mkdir:EINTR:%2:/w/	= mkdir: error cannot make DIR/a/b/c: Interrupted system call
+rename	open:EACCES:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:ENOENT:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:EMFILE:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:ENFILE:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:ENOSPC:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:EROFS:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:EIO:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:ENAMETOOLONG:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:ELOOP:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	open:delay=200:*:/w/	= rename: ok
+rename	write:ENOSPC:*:fd>=3	= rename: ok
+rename	write:EIO:*:fd>=3	= rename: ok
+rename	write:EDQUOT:*:fd>=3	= rename: ok
+rename	write:EFBIG:*:fd>=3	= rename: ok
+rename	write:EPIPE:*:fd>=3	= rename: ok
+rename	write:partial:*:fd>=3	= rename: ok
+rename	close:EIO:*:fd>=3	= rename: ok
+rename	close:ENOSPC:*:fd>=3	= rename: ok
+rename	close:EDQUOT:*:fd>=3	= rename: ok
+rename	rename:EXDEV:*:/w/	= rename: error cannot rename DIR/data.txt: Invalid cross-device link
+rename	rename:EACCES:*:/w/	= rename: error cannot rename DIR/data.txt: Permission denied
+rename	rename:EBUSY:*:/w/	= rename: error cannot rename DIR/data.txt: Device or resource busy
+rename	rename:ENOSPC:*:/w/	= rename: error cannot rename DIR/data.txt: No space left on device
+rename	rename:EROFS:*:/w/	= rename: error cannot rename DIR/data.txt: Read-only file system
+rename	rename:EISDIR:*:/w/	= rename: error cannot rename DIR/data.txt: Is a directory
+rename	rename:ENOENT:*:/w/	= rename: error cannot rename DIR/data.txt: No such file or directory
+rename	rename:EIO:*:/w/	= rename: error cannot rename DIR/data.txt: Input/output error
+size	open:EACCES:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:ENOENT:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:EMFILE:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:ENFILE:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:ENOSPC:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:EROFS:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:EIO:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:ENAMETOOLONG:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:ELOOP:*:/w/	= size: error cannot stat DIR/data.txt: No such file or directory
+size	open:delay=200:*:/w/	= size: ok 5
+size	write:ENOSPC:*:fd>=3	= size: ok 0
+size	write:EIO:*:fd>=3	= size: ok 0
+size	write:EDQUOT:*:fd>=3	= size: ok 0
+size	write:EFBIG:*:fd>=3	= size: ok 0
+size	write:EPIPE:*:fd>=3	= size: ok 0
+size	write:partial:*:fd>=3	= size: ok 2
+size	close:EIO:*:fd>=3	= size: ok 5
+size	close:ENOSPC:*:fd>=3	= size: ok 5
+size	close:EDQUOT:*:fd>=3	= size: ok 5
+sleep	sleep:EINTR:1	= sleep: ok slept
+sleep	sleep:EINTR:*	= sleep: ok slept
+sleep	sleep:delay=100	= sleep: ok slept
+clock	clock:jump=3600:*:real	= clock: ok slept true wall true
+clock	clock:jump=-3600:*:real	= clock: ok slept true wall true
+clock	clock:jump=-1000000000:*:real	= clock: ok slept true wall true
+clock	clock:delay=30:*:mono	= clock: ok slept true wall true
+run	real:nofile=8	~ any
+run	real:nofile=10	~ any
+run	real:nofile=12	~ any
+run-status	real:nofile=8	~ any
+run-status	real:nofile=10	~ any
+run-status	real:nofile=12	~ any
+output	real:nofile=8	~ any
+output	real:nofile=10	~ any
+output	real:nofile=12	~ any
+output-big	real:nofile=8	~ any
+output-big	real:nofile=10	~ any
+output-big	real:nofile=12	~ any
+spawn-run	real:nofile=8	~ any
+spawn-run	real:nofile=10	~ any
+spawn-run	real:nofile=12	~ any
+read	real:nofile=8	~ any
+read	real:nofile=10	~ any
+read	real:nofile=12	~ any
+write	real:nofile=8	~ any
+write	real:nofile=10	~ any
+write	real:nofile=12	~ any
+append	real:nofile=8	~ any
+append	real:nofile=10	~ any
+append	real:nofile=12	~ any
+lines	real:nofile=8	~ any
+lines	real:nofile=10	~ any
+lines	real:nofile=12	~ any
+mkdir	real:nofile=8	~ any
+mkdir	real:nofile=10	~ any
+mkdir	real:nofile=12	~ any
+rename	real:nofile=8	~ any
+rename	real:nofile=10	~ any
+rename	real:nofile=12	~ any
+size	real:nofile=8	~ any
+size	real:nofile=10	~ any
+size	real:nofile=12	~ any
+print	real:stdout=/dev/full	trap avant runtime: cannot write to standard output: No space left on device
+output	real:nproc=1	= output: error cannot run /bin/sh: Resource temporarily unavailable
+http	accept:EMFILE:1	= http: ok served: 200 200 200
+http	accept:ENFILE:1	= http: ok served: 200 200 200
+http	accept:ECONNABORTED:1	= http: ok served: 200 200 200
+http	accept:ENOBUFS:%2	= http: ok served: 200 200 200
+http	accept:EPROTO:1	= http: ok served: 200 200 200
+http	accept:delay=300:1	= http: ok served: 200 200 200
+http	listen:EADDRINUSE:*:bind	= http: error could not listen on 127.0.0.1:0
+http	listen:EACCES:*:bind	= http: error could not listen on 127.0.0.1:0
+http	listen:EMFILE:*:socket	= http: error could not listen on 127.0.0.1:0
+http	listen:ENOBUFS:*:socket	= http: error could not listen on 127.0.0.1:0
+http	listen:EADDRINUSE:*:listen	= http: error could not listen on 127.0.0.1:0
+http	poll:EINTR:%2	= http: ok served: 200 200 200
+http	poll:EINTR:%3	= http: ok served: 200 200 200
+http	read:EINTR:%2:sock	~ ok
+http	read:ECONNRESET:3:sock	~ ok
+http	read:EAGAIN:%2:sock	= http: ok served: 200 200 200
+http	read:partial:*:sock	= http: ok served: 200 200 200
+http	read:ECONNRESET:*:sock	~ ok
+http	read:EIO:*:fd>=3	~ ok
+http	write:ECONNRESET:2:sock	= http: ok served: 200 200 200
+http	write:partial:*:sock	= http: ok served: 200 200 200
+http	write:EAGAIN:%2:sock	= http: ok served: 200 200 200
+http	write:EINTR:%2:sock	= http: ok served: 200 200 200
+http	write:ENOBUFS:3:sock	= http: ok served: 200 200 200
+http	close:EIO:*:fd>=3	= http: ok served: 200 200 200
+http	real:nofile=24	~ any

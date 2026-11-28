@@ -1,0 +1,71 @@
+import std.fs
+import std.process
+import std.sync
+import std.time
+
+// The test runner's job table and the handler that stops the jobs when
+// the program ends by a signal, run by tests/cases/test_os_faults.av
+// under the LD_PRELOAD shim tests/fixtures/os/fault_shim.c with
+// `fork:delay=1500:4`: the fourth fork (the fourth job's) returns to the
+// runtime 1.5 s after its child exists.
+//
+//   job_crash DIR SIG
+//
+// Three jobs start (the second ends at once and leaves its entry free;
+// the first and third sleep, each writing its pid first), then the main
+// thread starts the fourth, which takes the free entry and is held in
+// its fork, while a task raises SIG on its own thread as soon as that
+// job's process has written its pid: the
+// handler runs there, on another thread than the one starting the job,
+// finds the fourth entry still being filled and waits for its pid. Every
+// job running then must be stopped with the program: the test reads the
+// pid files and checks that each process is gone.
+
+lib job_rt {
+  fun avant_job_start(path: String, args: Array(String), out: String): Int
+  fun avant_job_wait: Int
+}
+
+lib job_c {
+  fun raise(sig: Int32): Int32
+}
+
+fn long_job(dir: String, name: String): Int {
+  job_rt.avant_job_start("/bin/sh", ["-c", "echo $$ > ${dir}/${name}.part && mv ${dir}/${name}.part ${dir}/${name}.pid && exec sleep 30"], "${dir}/${name}.log")
+}
+
+fn main: Int {
+  a = process.args()
+  if a.size < 3 {
+    // Without its arguments (the run goldens) it only says how it runs.
+    eputs("usage: job_crash DIR SIG")
+    return 2
+  }
+  dir = a[1]
+  sig = (a[2].to_i() ?? 15).to_i32()
+  j1 = long_job(dir, "j1")
+  j2 = job_rt.avant_job_start("/bin/sh", ["-c", "exit 0"], "${dir}/j2.log")
+  j3 = long_job(dir, "j3")
+  ended = job_rt.avant_job_wait()
+  while !fs.exists("${dir}/j1.pid") || !fs.exists("${dir}/j3.pid") {
+    time.sleep_ms(5)
+  }
+  puts("started ${j1 > 0} ${j2 > 0} ${j3 > 0}; ended ${ended == j2}")
+  go = sync.Channel(Int).new(1)
+  // The task raises the signal once the fourth job's process exists
+  // (it writes its pid at once), while the shim still holds the fork's
+  // return in the parent: the entry is still being filled.
+  t = spawn {
+    _ = go.recv()
+    while !fs.exists("${dir}/j4.pid") {
+      time.sleep_ms(2)
+    }
+    job_c.raise(sig)
+  }
+  go.send(1)
+  j4 = long_job(dir, "j4")
+  // Not reached when the signal ended the program.
+  puts("after the fourth job ${j4}")
+  _ = t.join()
+  0
+}

@@ -28,6 +28,8 @@
 /* avant_io.c's, for this object. */
 char *avant_io_dup(const char *s, size_t n);
 FILE *avant_io_open_read(const char *path);
+FILE *avant_io_open_file(const char *path, const char *mode);
+int avant_io_write_all(FILE *f, const char *p, size_t n);
 int avant_io_list_names(const char *path, char ***out, int32_t *np);
 void *avant_io_names_array(char **names, int32_t n);
 char **avant_io_build_argv(const char *path, void *args);
@@ -217,13 +219,14 @@ avant_int avant_sys_append(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = fopen(path ? path : "", "ab");
+  f = avant_io_open_file(path ? path : "", "ab");
   if (!f) {
     g_sys_errno = errno;
     return -1;
   }
-  if (n && fwrite(body, 1, n, f) != n) {
-    g_sys_errno = errno ? errno : EIO;
+  errno = 0;
+  if (avant_io_write_all(f, body, n) != 0) {
+    g_sys_errno = errno;
     fclose(f);
     return -1;
   }
@@ -387,13 +390,21 @@ typedef struct {
   size_t n;
   size_t cap;
   int big;
+  int err;
 } CapBuf;
 
+/* One read of the child's output: 1 to go on, 0 at its end; a read that
+ * fails (but for an interrupted or empty one) ends it too, its errno in
+ * b->err, so the capture is an error and never a shorter output. */
 static int cap_read(int fd, CapBuf *b) {
   char chunk[65536];
   ssize_t got = read(fd, chunk, sizeof chunk);
   if (got < 0) {
-    return errno == EINTR || errno == EAGAIN ? 1 : 0;
+    if (errno == EINTR || errno == EAGAIN) {
+      return 1;
+    }
+    b->err = errno;
+    return 0;
   }
   if (got == 0) {
     return 0;
@@ -440,8 +451,10 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   sigset_t pending;
   sigset_t start_mask;
   int had_pipe;
+  int poll_err = 0;
   int i;
   memset(bufs, 0, sizeof bufs);
+  fds[0] = fds[1] = in_p[0] = in_p[1] = out_p[0] = out_p[1] = err_p[0] = err_p[1] = -1;
   cap_free();
   g_sys_errno = 0;
   g_sys_signal = 0;
@@ -460,9 +473,18 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0 || pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0) {
-    /* The descriptors opened so far stay with the process: rare enough
-     * (EMFILE) that the leak of up to six descriptors is accepted. */
-    g_sys_errno = errno;
+    /* The pipes made before the one that failed (out of descriptors:
+     * EMFILE, ENFILE) are closed, so a program that tries again does not
+     * run out for good. */
+    int e = errno;
+    int *all[4] = {fds, in_p, out_p, err_p};
+    for (i = 0; i < 4; i++) {
+      if (all[i][0] >= 0) {
+        close(all[i][0]);
+        close(all[i][1]);
+      }
+    }
+    g_sys_errno = e;
     avant_io_free_argv(argv);
     free(in_c);
     return -1;
@@ -563,6 +585,10 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
         if (errno == EINTR) {
           continue;
         }
+        /* The output cannot be read (the kernel's memory for the poll):
+         * the capture fails with that reason, not with the child's end
+         * that closing its pipes brings (a SIGPIPE). */
+        poll_err = errno;
         break;
       }
       if (at_out >= 0 && pf[at_out].revents) {
@@ -628,6 +654,11 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   if (st == -1) {
     cap_free();
     g_sys_errno = ECHILD;
+    return -1;
+  }
+  if (poll_err || bufs[0].err || bufs[1].err) {
+    cap_free();
+    g_sys_errno = poll_err ? poll_err : bufs[0].err ? bufs[0].err : bufs[1].err;
     return -1;
   }
   if (bufs[0].big || bufs[1].big) {

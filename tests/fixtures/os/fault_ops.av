@@ -1,0 +1,232 @@
+import std.fs
+import std.http
+import std.process
+import std.time
+
+// One operation of the runtime's operating-system boundary, run by
+// tests/cases/test_os_faults.av under the LD_PRELOAD shim
+// tests/fixtures/os/fault_shim.c, which makes the system calls it makes
+// fail (an errno, an interrupted call, a short count, a slow call).
+//
+//   fault_ops OP DIR
+//
+// OP is one of the operations below; DIR a directory of the test's own.
+// The program prints one line, `OP: ` and what the operation gave (`ok`
+// and its value, or the error value's text), then `fds +N` when the
+// operation left N more open descriptors than before it. Whatever the
+// fault, the line comes, or the program ends with a trap's message
+// (status 1); never a hang or a crash.
+
+fn fds: Int {
+  if names = fs.list("/proc/self/fd") {
+    return names.size
+  }
+  -1
+}
+
+fn show_run(r: Int | ProcessError): String {
+  switch r {
+    case n: Int { "ok exit ${n}" }
+    case e: ProcessError { "error ${e}" }
+  }
+}
+
+fn show_io(r: Int | IoError): String {
+  switch r {
+    case n: Int { "ok ${n}" }
+    case e: IoError { "error ${e}" }
+  }
+}
+
+fn show_str(r: String | IoError): String {
+  switch r {
+    case s: String { "ok ${s.size} bytes" }
+    case e: IoError { "error ${e}" }
+  }
+}
+
+fn show_void(r: Void | IoError): String {
+  switch r {
+    case e: IoError { "error ${e}" }
+    else { "ok" }
+  }
+}
+
+fn big(n: Int): String {
+  b = Buf.new()
+  i = 0
+  while i < n {
+    b.push_str("0123456789abcdef")
+    i += 16
+  }
+  b.to_s()
+}
+
+fn lines(path: String): String {
+  switch fs.open(path) {
+    case e: IoError { return "error ${e}" }
+    case r: fs.Reader {
+      count = 0
+      while true {
+        switch r.read_line() {
+          case e2: IoError {
+            r.close()
+            return "error ${e2}"
+          }
+          case String { count += 1 }
+          else {
+            r.close()
+            return "ok ${count} lines"
+          }
+        }
+      }
+    }
+  }
+  "unreached"
+}
+
+fn op(name: String, dir: String): String {
+  file = "${dir}/data.txt"
+  switch name {
+    case "run" {
+      none: Array(String) = []
+      show_run(process.run("/bin/true", none))
+    }
+    case "run-status" {
+      show_run(process.run("/bin/sh", ["-c", "exit 3"]))
+    }
+    case "output" {
+      switch process.output("/bin/sh", ["-c", "echo out; echo err >&2"], "in") {
+        case o: process.Output { "ok exit ${o.status} out ${o.stdout.size} err ${o.stderr.size}" }
+        case e: ProcessError { "error ${e}" }
+      }
+    }
+    case "output-big" {
+      // More than a pipe's 64 KiB each way: the reads and writes
+      // interleave.
+      switch process.output("/bin/sh", ["-c", "cat; head -c 200000 /dev/zero >&2"], big(200000)) {
+        case o: process.Output { "ok exit ${o.status} out ${o.stdout.size} err ${o.stderr.size}" }
+        case e: ProcessError { "error ${e}" }
+      }
+    }
+    case "spawn-run" {
+      // Four tasks each running a program at once.
+      ts = [spawn { show_run(process.run("/bin/sh", ["-c", "exit 1"])) }, spawn { show_run(process.run("/bin/sh", ["-c", "exit 2"])) }, spawn { show_run(process.run("/bin/sh", ["-c", "exit 3"])) }, spawn { show_run(process.run("/bin/sh", ["-c", "exit 4"])) }]
+      out = ""
+      for t in ts {
+        out = "${out}[${t.join() ?? "trapped"}]"
+      }
+      out
+    }
+    case "read" {
+      _ = fs.write(file, big(100000))
+      show_str(fs.read(file))
+    }
+    case "write" {
+      show_io(fs.write(file, big(100000)))
+    }
+    case "append" {
+      _ = fs.write(file, "a\n")
+      show_io(fs.append(file, big(100000)))
+    }
+    case "lines" {
+      _ = fs.write(file, "one\ntwo\nthree\n")
+      lines(file)
+    }
+    case "mkdir" {
+      show_void(fs.make_dir("${dir}/a/b/c"))
+    }
+    case "rename" {
+      _ = fs.write(file, "x")
+      show_void(fs.rename(file, "${dir}/moved.txt"))
+    }
+    case "size" {
+      _ = fs.write(file, "12345")
+      switch fs.size(file) {
+        case n: Int { "ok ${n}" }
+        case e: IoError { "error ${e}" }
+      }
+    }
+    case "print" {
+      // stdout's writes: many lines, then the flush at exit.
+      i = 0
+      while i < 2000 {
+        puts("line ${i} ${big(64)}")
+        i += 1
+      }
+      "ok printed"
+    }
+    case "sleep" {
+      time.sleep_ms(50)
+      "ok slept"
+    }
+    case "clock" {
+      // The wall clock read around a sleep: a clock stepped by the shim
+      // reads as stepped, and nothing waits on it.
+      t0 = time.now()
+      m0 = now_ms()
+      time.sleep_ms(20)
+      t1 = time.now()
+      m1 = now_ms()
+      "ok slept ${m1 - m0 >= 20} wall ${t1.sec - t0.sec >= 0}"
+    }
+    case "http" {
+      // A server on a free port and a client of its own: three requests,
+      // then the client closes the server. accept, the event loop's waits and the sockets'
+      // reads and writes meet the shim.
+      switch http.listen(0, "127.0.0.1", 1048576, 1) {
+        case e: http.HttpError { "error ${e}" }
+        case server: http.Server {
+          server.get("/ping", (req) {
+            http.Response.text("pong")
+          })
+          port = server.port()
+          closer = server.closer()
+          client = spawn {
+            got = ""
+            for i in [1, 2, 3] {
+              switch http.get("http://127.0.0.1:${port}/ping", true, 5000) {
+                case r: http.Response { got = "${got} ${r.status}" }
+                case e2: http.HttpError { got = "${got} [${e2}]" }
+              }
+            }
+            closer.close()
+            got
+          }
+          server.serve()
+          "ok served:${client.join() ?? "trapped"}"
+        }
+      }
+    }
+    else {
+      "unknown operation"
+    }
+  }
+}
+
+fn main: Int {
+  a = process.args()
+  if a.size < 3 {
+    eputs("usage: fault_ops OP DIR")
+    return 2
+  }
+  before = fds()
+  got = op(a[1], a[2])
+  // A descriptor another thread holds for a moment (a pool worker
+  // starting while the operation's tasks end) is not left open: the
+  // count is read again for up to a second before it is a leak.
+  after = fds()
+  tries = 0
+  while after != before && tries < 20 {
+    time.sleep_ms(50)
+    after = fds()
+    tries += 1
+  }
+  extra = after - before
+  if extra != 0 {
+    eputs("${a[1]}: ${got}; fds +${extra}")
+  } else {
+    eputs("${a[1]}: ${got}")
+  }
+  0
+}
