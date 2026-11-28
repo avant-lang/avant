@@ -20,7 +20,7 @@ import std.process
 // Then the job table and the handler that stops the jobs at the
 // program's end (tests/fixtures/os/job_crash.av): a signal handled on a
 // task's thread while the main thread's fourth job is held in its fork
-// by the shim for a second (`fork:delay=1000:4`), so the handler finds
+// by the shim for 1.5 s (`fork:delay=1500:4`), so the handler finds
 // that job's entry still being filled and must wait for its pid; every
 // job, the held one included, must be gone with the program, under
 // SIGTERM (the scratch handler) and SIGSEGV (the crash handler), each in
@@ -172,12 +172,12 @@ fn job_cases(c: Checks, compiler: String, root: String, dir: String, so: String)
       mkdir_p(w)
       // The shell keeps the program's status (a death by a signal is
       // 128 + n) in a file: the program ends by the signal on purpose.
-      a = ["-c", "cd ${w} && timeout -s KILL 20 env LD_PRELOAD=${shq(so)} AVANT_FAULT=fork:delay=1000:4 AVANT_FAULT_LOG=${w}/faults.log ${bin} ${w} ${sig} > ${w}/out 2> ${w}/err < /dev/null; echo $? > ${w}/status"]
+      a = ["-c", "cd ${w} && timeout -s KILL 20 env LD_PRELOAD=${shq(so)} AVANT_FAULT=fork:delay=1500:4 AVANT_FAULT_LOG=${w}/faults.log ${bin} ${w} ${sig} > ${w}/out 2> ${w}/err < /dev/null; echo $? > ${w}/status"]
       _ = run_out("/bin/sh", a, "${w}/sh.log")
       code = log_text("${w}/status").strip().to_i() ?? -1
       c.eq_int(code, 128 + sig, "${m} signal ${sig}: the program ends by the signal")
       c.eq_str(log_text("${w}/out"), "started true true true; ended true\n", "${m} signal ${sig}: three jobs started, the second ended")
-      c.expect(log_text("${w}/faults.log").contains("fork delay=1000 #4"), "${m} signal ${sig}: the fourth job's fork was held")
+      c.expect(log_text("${w}/faults.log").contains("fork delay=1500 #4"), "${m} signal ${sig}: the fourth job's fork was held")
       for j in ["j1", "j3", "j4"] {
         pid = (log_text("${w}/${j}.pid").strip().to_i() ?? 0)
         c.expect(pid > 0, "${m} signal ${sig}: ${j} wrote its pid")

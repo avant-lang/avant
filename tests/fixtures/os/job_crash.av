@@ -6,15 +6,16 @@ import std.time
 // The test runner's job table and the handler that stops the jobs when
 // the program ends by a signal, run by tests/cases/test_os_faults.av
 // under the LD_PRELOAD shim tests/fixtures/os/fault_shim.c with
-// `fork:delay=1000:4`: the fourth fork (the fourth job's) returns to the
-// runtime a second after its child exists.
+// `fork:delay=1500:4`: the fourth fork (the fourth job's) returns to the
+// runtime 1.5 s after its child exists.
 //
 //   job_crash DIR SIG
 //
 // Three jobs start (the second ends at once and leaves its entry free;
 // the first and third sleep, each writing its pid first), then the main
 // thread starts the fourth, which takes the free entry and is held in
-// its fork, while a task raises SIG on its own thread 300 ms later: the
+// its fork, while a task raises SIG on its own thread as soon as that
+// job's process has written its pid: the
 // handler runs there, on another thread than the one starting the job,
 // finds the fourth entry still being filled and waits for its pid. Every
 // job running then must be stopped with the program: the test reads the
@@ -51,9 +52,14 @@ fn main: Int {
   }
   puts("started ${j1 > 0} ${j2 > 0} ${j3 > 0}; ended ${ended == j2}")
   go = sync.Channel(Int).new(1)
+  // The task raises the signal once the fourth job's process exists
+  // (it writes its pid at once), while the shim still holds the fork's
+  // return in the parent: the entry is still being filled.
   t = spawn {
     _ = go.recv()
-    time.sleep_ms(300)
+    while !fs.exists("${dir}/j4.pid") {
+      time.sleep_ms(2)
+    }
     job_c.raise(sig)
   }
   go.send(1)
