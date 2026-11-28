@@ -1,6 +1,7 @@
 import std.fs
 import std.http
 import std.process
+import std.random
 import std.time
 
 // One operation of the runtime's operating-system boundary, run by
@@ -197,6 +198,66 @@ fn op(name: String, dir: String): String {
           "ok served:${client.join() ?? "trapped"}"
         }
       }
+    }
+    case "tasks" {
+      // Eight tasks at once: the pool's threads are started for them.
+      ts: Array(JoinHandle(Int)) = []
+      for k in 0..8 {
+        ts.push(spawn {
+          t = 0
+          for i in 0..100000 {
+            t += i % (k + 2)
+          }
+          t
+        })
+      }
+      sum = 0
+      for t in ts {
+        sum += t.join() ?? -1
+      }
+      "ok ${sum}"
+    }
+    case "list" {
+      d = "${dir}/l"
+      _ = fs.make_dir(d)
+      for n in ["a", "b", "c"] {
+        _ = fs.write("${d}/${n}", n)
+      }
+      switch fs.list(d) {
+        case names: Array(String) { "ok ${names.size} entries" }
+        case e: IoError { "error ${e}" }
+      }
+    }
+    case "walk" {
+      _ = fs.make_dir("${dir}/t/u")
+      _ = fs.write("${dir}/t/one", "1")
+      _ = fs.write("${dir}/t/u/two", "2")
+      switch fs.walk("${dir}/t") {
+        case names: Array(String) { "ok ${names.size} paths" }
+        case e: IoError { "error ${e}" }
+      }
+    }
+    case "delete" {
+      _ = fs.write(file, "x")
+      show_void(fs.delete(file))
+    }
+    case "exists" {
+      _ = fs.write(file, "x")
+      "ok exists ${fs.exists(file)} dir ${fs.is_dir(dir)} missing ${fs.exists("${dir}/none")}"
+    }
+    case "random" {
+      "ok ${random.bytes(64).size} bytes"
+    }
+    case "alloc" {
+      // About 200 MiB kept alive at once: the heap grows by new mappings.
+      keep: Array(String) = []
+      total = 0
+      for i in 0..200 {
+        s = big(1048576)
+        total += s.size
+        keep.push(s)
+      }
+      "ok ${keep.size} blocks ${total} bytes"
     }
     else {
       "unknown operation"

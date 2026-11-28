@@ -105,12 +105,15 @@ fn test_main(c: Checks) {
   ops: Array(String) = []
   rules: Array(String) = []
   wants: Array(String) = []
+  // An instrumented runtime maps its sanitizer's shadow, terabytes of
+  // address space: the address-space limit's rows are for the plain one.
+  sanitized = (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0
   for l in text.split("\n") {
     if l.size == 0 || l[0] == 35 {
       continue
     }
     f = l.split("\t")
-    if f.size == 3 {
+    if f.size == 3 && !(sanitized && f[1].starts_with("real:as=")) {
       ops.push(f[0])
       rules.push(f[1])
       wants.push(f[2])
@@ -127,6 +130,8 @@ fn test_main(c: Checks) {
     if rule.starts_with("real:nofile=") {
       n = rule[12..]
       pre = "prlimit --nofile=${n}:${n} --"
+    } else if rule.starts_with("real:as=") {
+      pre = "prlimit --as=${rule[8..]} --"
     } else if rule == "real:nproc=1" {
       pre = "prlimit --nproc=1:1 --"
     } else if rule == "real:stdout=/dev/full" {
