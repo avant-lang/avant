@@ -3718,6 +3718,8 @@ The size is fixed when the pool starts, at the first `spawn` or `.parallel`, or 
 
 A task waiting in a channel's `recv` or `send`, or for a `Mutex`, stops counting as running, so a queued task may start, on a free pool thread or a new one, up to 1,024 threads (or `N`, if larger): two consumers waiting in `recv` with `--avant-threads=2` do not block a producer spawned after them. A task whose wait ends goes on once fewer than `N` tasks run. Past the thread limit, the runtime says so once on standard error (`avant runtime: tasks are queued while the pool's 1024 threads are all taken, …`) and queued tasks wait for a free thread.
 
+The system may refuse a thread (a process limit such as `ulimit -u`, a container's `pids.max`, no memory for its stack). If the pool cannot start its first thread, the program stops like a trap (`avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable`, status 1; in an HTTP handler, its request fails). If it has threads already, it goes on with them: the runtime says so once (`avant runtime: the task pool cannot start another thread (…); it goes on with its 2 threads, …`), a queued task waits for a free thread as past the thread limit, and a new thread is tried again the next time one is needed.
+
 ## Memory
 
 Allocate with `Type.new()`, literals and `push`; there is no arena or bump allocator, nothing is freed by hand, and no program needs a setting from this section.

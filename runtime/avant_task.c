@@ -522,9 +522,24 @@ static void pool_kick(void) {
   }
   if (pool_threads < pool_limit) {
     pthread_t th;
+    int err;
     AVANT_CHAOS_POINT(14);
-    if (pthread_create(&th, NULL, worker_main, NULL) != 0) {
-      die_task("pool thread");
+    err = pthread_create(&th, NULL, worker_main, NULL);
+    if (err != 0) {
+      /* The system starts no thread now (a process limit, a
+       * container's pids.max, no memory for a stack): the pool goes on
+       * with the threads it has, which is at least one (ensure_pool);
+       * the queued task waits for one of them to be free, as past the
+       * limit, and the next kick tries to start a thread again. The
+       * program is told once. */
+      if (!pool_warned) {
+        pool_warned = 1;
+        fprintf(stderr,
+                "avant runtime: the task pool cannot start another thread (%s); it goes on with its %ld threads, "
+                "a queued task waits for one of them to be free, and a thread is tried again when one is needed\n",
+                strerror(err), pool_threads);
+      }
+      return;
     }
     AVANT_CHAOS_POINT(15);
     pthread_detach(th);
@@ -1060,9 +1075,31 @@ static void ensure_pool(void) {
   AVANT_CHAOS_POINT(2);
   for (i = 0; i < n; i++) {
     pthread_t th;
+    int err;
     AVANT_CHAOS_POINT(14);
-    if (pthread_create(&th, NULL, worker_main, NULL) != 0) {
-      die_task("pool thread");
+    err = pthread_create(&th, NULL, worker_main, NULL);
+    if (err != 0) {
+      /* The system starts no more threads now. With some started, the
+       * pool goes on with them (pool_kick tries again when it needs one);
+       * with none, no task could ever run: a trap. */
+      AVANT_CHAOS_POINT(0);
+      avant_gc_lock(&pool_mu);
+      AVANT_CHAOS_POINT(1);
+      pool_threads -= n - i;
+      pool_starting -= n - i;
+      if (i == 0) {
+        /* Started again by the next spawn, if a trap recovered (an HTTP
+         * handler's request fails, the program goes on). */
+        pool_started = 0;
+      }
+      AVANT_CHAOS_POINT(2);
+      pthread_mutex_unlock(&pool_mu);
+      if (i == 0) {
+        char what[160];
+        snprintf(what, sizeof what, "cannot start a thread for the task pool: %s", strerror(err));
+        avant_trap_text(what);
+      }
+      break;
     }
     AVANT_CHAOS_POINT(15);
     pthread_detach(th);
