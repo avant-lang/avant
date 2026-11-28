@@ -1,0 +1,28 @@
+import std.process
+
+// The runtime's checked arithmetic entry points, called through C
+// (tests/fixtures/os/checked_ops.c, built with --cc), run by
+// tests/cases/test_os_faults.av: `checked_ops ok` makes the calls that do
+// not overflow and prints their results; `checked_ops K` (12 to 22) makes
+// call K, which must trap (an integer overflow or a division by zero,
+// status 1). It has `fn run`, not `fn main`: the run goldens, which
+// compile without the C file, leave it to the test.
+
+lib checked_c {
+  fun checked_op(k: Int): Int
+}
+
+fn run: Int {
+  a = process.args()
+  if a.size < 2 {
+    return 2
+  }
+  if a[1] == "ok" {
+    for k in 1..12 {
+      puts(checked_c.checked_op(k))
+    }
+    return 0
+  }
+  puts(checked_c.checked_op(a[1].to_i() ?? 0))
+  0
+}

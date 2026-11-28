@@ -29,7 +29,10 @@ import std.process
 //
 // Last, a stdout that a reader never drains
 // (tests/fixtures/os/stdout_blocked.av): a stack overflow, and a SIGTERM,
-// must still end the program within a few seconds.
+// must still end the program within a few seconds. And the runtime's
+// checked arithmetic entry points, which code built by an older compiler
+// calls (tests/fixtures/os/checked_ops.av): each result, and each
+// overflow and division by zero a trap.
 
 fn shq(s: String): String {
   "'${s}'"
@@ -144,6 +147,7 @@ fn test_main(c: Checks) {
   }
   job_cases(c, compiler, root, dir, so)
   blocked_cases(c, compiler, root, dir)
+  checked_cases(c, compiler, root, dir)
   for k in 0..jobs.size {
     err = log_text("${dir}/r${k}/err")
     fired = fs.exists("${dir}/r${k}/faults.log")
@@ -211,6 +215,22 @@ fn blocked_cases(c: Checks, compiler: String, root: String, dir: String) {
     } else {
       c.eq_int(code, 143, "SIGTERM ends a program whose stdout is blocked")
     }
+  }
+}
+
+fn checked_cases(c: Checks, compiler: String, root: String, dir: String) {
+  bin = "${dir}/checked_ops"
+  c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/checked_ops.av", bin, "${dir}/checked_ops.log", ["--cc", "${root}/tests/fixtures/os/checked_ops.c"]), 0, "the checked arithmetic's program compiles")
+  w = "${dir}/checked"
+  mkdir_p(w)
+  _ = run_out("/bin/sh", ["-c", "${bin} ok > ${w}/ok.out 2> ${w}/ok.err; echo $? > ${w}/ok.status"], "${w}/ok.sh.log")
+  c.eq_str(log_text("${w}/ok.out"), "42\n38\n-42\n3\n1\n4\n-3\n-1\n0\n7\n1\n", "the checked entry points' results")
+  texts = ["integer overflow", "integer overflow", "integer overflow", "integer overflow", "integer overflow", "integer overflow", "division by zero", "integer overflow", "division by zero", "division by zero", "division by zero"]
+  for i in 0..texts.size {
+    k = 12 + i
+    _ = run_out("/bin/sh", ["-c", "${bin} ${k} > ${w}/${k}.out 2> ${w}/${k}.err; echo $? > ${w}/${k}.status"], "${w}/${k}.sh.log")
+    c.eq_int(log_text("${w}/${k}.status").strip().to_i() ?? -1, 1, "checked call ${k} traps, status 1")
+    c.eq_str(log_text("${w}/${k}.err"), "avant runtime: ${texts[i]}\n", "checked call ${k}: ${texts[i]}")
   }
 }
 
