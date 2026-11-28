@@ -112,11 +112,11 @@
 # (bin/avant-c-llvm; an emitter plant's own compiler for that kind) with
 # AVANT_ROOT at the plant's tree, so they link the planted runtime. Each
 # detector's log goes to OUT/ID/ and its verdict to OUT/ID/verdicts.tsv
-# (detector, green or red, wall and CPU seconds, what failed). When the plant
-# is killed, or every detector of the full list has a verdict, one line goes
-# to OUT/results.tsv: ID KIND FILE:LINE killed-by=DETECTOR or survived (or
-# noop, build-failed: such a plant is never run, so it cannot count as a
-# kill), the seconds, each detector's verdict; and the plant's tree is
+# (detector, green, red or timeout, wall and CPU seconds, what failed). When
+# the plant is killed, or every detector of the full list has a verdict, one
+# line goes to OUT/results.tsv: ID KIND FILE:LINE killed-by=DETECTOR,
+# survived or timed-out=DETECTORS (no verdict: run it again) (or noop,
+# build-failed: such a plant is never run, so it cannot count as a kill), the seconds, each detector's verdict; and the plant's tree is
 # removed (PLANT_KEEP=1 keeps it). ID base runs the detectors on the
 # unplanted base, where each must be green. The detectors:
 #   quick-matrix  sh tools/heap-matrix.sh run OUT/ID/quick-matrix --modes
@@ -151,7 +151,12 @@
 #              (AVANT_NURSERY=0); a failing file kills. gc-files is the
 #              modes of PLANT_MODES (default verify,stress,plain,young,nursery)
 #              in that order. Each file's verdict and time go to
-#              OUT/ID/gc-files-each.tsv.
+#              OUT/ID/gc-files-each.tsv. The run as a whole is bounded
+#              only against a hang (the cut times the rounds of J files it
+#              takes, and two minutes): a run past that bound with no file
+#              failed is no verdict (`timeout` in verdicts.tsv: a loaded
+#              machine, not the plant), run again by the next run of the
+#              plant, never a kill; own-tests the same.
 #   gen        sh tools/gen-diff.sh 100 5000 OUT/ID/gen (PLANT_GEN_N,
 #              PLANT_GEN_SEED) with GEN_COMPILER, GEN_REDUCE=0 and GEN_JOBS;
 #              a disagreement kills; with PLANT_GEN_KINDS (a comma list of kinds) it
@@ -185,11 +190,18 @@
 # the plant's ID and {step} the build or the detector) before
 # `python3 -I tools/plant.py build ID` or `... run ID OUT DETECTOR`: each
 # step runs under the runner's lock for minutes, and the driver holds none;
-# PLANT_ONE_STEP=1 makes a plant's build and all its detectors one call, and
-# PLANT_BATCH=N then N plants one call (python3 -I tools/plant.py runmany OUT
-# ID...): one wait for the runner's lock for minutes of work.
+# PLANT_ONE_STEP=1 makes a plant's build and its quick detectors one call
+# (the detectors of the list up to the first one not in PLANT_QUICK, default
+# tsan,quick-matrix,mature-matrix,own-tests: a few minutes), and PLANT_BATCH=N
+# then N plants one call (python3 -I tools/plant.py runmany OUT --dets LIST
+# ID...): one wait for the runner's lock for minutes of work; every later
+# detector of a plant that survived them (the whole matrix, its call forms,
+# one mode's pass over the collector's files, the differential: each up to
+# about ten minutes) is a call of its own, so no call holds the lock for a
+# survivor's whole second tier (20 to 30 minutes, which kept a whole-machine
+# request waiting as long).
 # Then it prints the totals: plants, noop, build-failed, killed (by which
-# detector first) and survived.
+# detector first), survived and those with no verdict (a detector timed out).
 #
 # Cost (the server, shared with other work, J=2): prepare 90 s once; a
 # runtime plant's build 0.4 to 11 s (median 1.1 s), an emitter plant's

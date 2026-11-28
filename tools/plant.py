@@ -1260,11 +1260,27 @@ def clean_tmp(t):
     shutil.rmtree(t, ignore_errors=True)
 
 
-# The collector's files the age pass leaves out: test_gc_checks.av runs
-# its own fixture under several ages and counts the moves each makes, which
-# an outer age changes (its inner runs read it), so it is red on the base
-# under the age pass; it runs in every other pass.
-AGE_SKIP = {"tests/cases/test_gc_checks.av"}
+# A detector's run of several test files is bounded as a whole only
+# against a hang: each file has its own limit (--file-limit, the cut that
+# kills a spinning plant), and the files run JOBS at a time, so the whole
+# run's bound is the files' limit times the rounds of JOBS it takes, and
+# two minutes. A run that passes it with no file failed has no verdict (a
+# loaded machine, not the plant): its row reads `timeout` and the next run
+# of the plant runs that detector again; it is never a kill.
+def files_bound(lim, nfiles, j):
+    rounds = max(1, -(-nfiles // max(1, int(j))))
+    return int(lim) * rounds + 120
+
+
+def files_verdict(rc, log, fails, bound):
+    if fails:
+        return "red", " ".join(fails)
+    if rc == 124 or rc == 137:
+        oks = sum(1 for ln in open(log, errors="replace") if ln.startswith("ok tests/"))
+        return "timeout", "the run's bound of %d s passed with no file failed (%d files ok); no verdict: run again" % (bound, oks)
+    if rc != 0:
+        return "red", "status %d" % rc
+    return "green", ""
 
 
 def gc_mode(name):
@@ -1282,9 +1298,10 @@ def gc_mode(name):
                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
         lim = plant_limit(lim)
         log = os.path.join(out, "gc-%s.log" % name)
-        files = [f for f in GC_FILES if not (name == "age" and f in AGE_SKIP)]
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
-                           log, cwd=cwd, env=env, timeout=int(lim) + 120)
+        files = list(GC_FILES)
+        bound = files_bound(lim, len(files), jobs())
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
+                           log, cwd=cwd, env=env, timeout=bound)
         clean_tmp(os.path.join(out, "tmp-" + name))
         fails = []
         # Each file's verdict and own time (its last "Time:" line before
@@ -1300,7 +1317,8 @@ def gc_mode(name):
                     if w[0] == "FAIL":
                         fails.append(os.path.basename(w[1].rstrip(":")))
                     last = ""
-        return ("green" if rc == 0 else "red"), " ".join(fails) or "status %d" % rc, wall, cpu
+        v, note = files_verdict(rc, log, fails, bound)
+        return v, note, wall, cpu
     return det
 
 
@@ -1433,14 +1451,16 @@ def detector_own(root, compiler, out):
         lim = plant_limit(lim)
         log = os.path.join(out, "own-%s.log" % name)
         j = "1" if unit.endswith("avant_http.c") else jobs()
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", j, "--file-limit", lim] + files,
-                           log, cwd=os.path.join(P, "base"), env=env, timeout=int(lim) + 120)
+        bound = files_bound(lim, len(files), j)
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", j, "--file-limit", lim] + files,
+                           log, cwd=os.path.join(P, "base"), env=env, timeout=bound)
         clean_tmp(os.path.join(out, "tmp-own-" + name))
         tw += wall
         tc += cpu
         if rc != 0:
             fails = [os.path.basename(ln.split()[1].rstrip(":")) for ln in open(log, errors="replace") if ln.startswith("FAIL tests/")]
-            return "red", "%s: %s" % (name, " ".join(fails) or "status %d" % rc), tw, tc
+            v, note = files_verdict(rc, log, fails, bound)
+            return v, "%s: %s" % (name, note), tw, tc
     return "green", "", tw, tc
 
 
@@ -1468,6 +1488,26 @@ def expand(dets):
 
 def full_dets():
     return expand(os.environ.get("PLANT_DETECTORS", "quick-matrix,own-tests,gen").split(","))
+
+
+# The quick detectors: a plant's first runner call (with PLANT_ONE_STEP=1)
+# runs its build and the detectors of the full list up to the first one not
+# in PLANT_QUICK, each a few minutes at most; every later detector (the
+# whole matrix, its call forms, one mode's pass over the collector's files,
+# the differential: up to about ten minutes each) is a runner call of its
+# own, made only while the plant survives. One call holding the lock for a
+# survivor's whole second tier (20 to 30 minutes) kept a whole-machine
+# request waiting that long.
+QUICK = set(os.environ.get("PLANT_QUICK", "tsan,quick-matrix,mature-matrix,own-tests").split(","))
+
+
+def split_dets():
+    """(the first call's detectors, the later ones, one call each)."""
+    dets = full_dets()
+    k = 0
+    while k < len(dets) and dets[k] in QUICK:
+        k += 1
+    return dets[:k], dets[k:]
 
 
 def verdicts_of(d):
@@ -1521,7 +1561,8 @@ def run(sid, out, dets):
     every = os.environ.get("PLANT_ALL") == "1"
     for name in dets:
         rows = verdicts_of(d)
-        if any(r[0] == name for r in rows):
+        # A detector's verdict stands; its time-out is none (run again).
+        if any(r[0] == name and r[1] != "timeout" for r in rows):
             continue
         if not every and any(r[1] == "red" for r in rows):
             break
@@ -1532,10 +1573,17 @@ def run(sid, out, dets):
         if v == "red" and not every:
             break
     rows = verdicts_of(d)
+    # The last row of each detector is its verdict (a time-out may be
+    # followed by a run that gave one).
+    last = {}
+    for r in rows:
+        last[r[0]] = r
+    rows = list(last.values())
     have = {r[0] for r in rows}
     reds = [r[0] for r in rows if r[1] == "red"]
+    touts = [r[0] for r in rows if r[1] == "timeout"]
     if (reds and not every) or all(x in have for x in full_dets()):
-        res = ("killed-by=" + reds[0]) if reds else "survived"
+        res = ("killed-by=" + reds[0]) if reds else ("timed-out=" + ",".join(touts)) if touts else "survived"
         secs = st["secs"] + sum(float(r[2]) for r in rows)
         line = "%s\t%s\t%s\t%s\t%.0f\t%s\n" % (sid, s.kind, site, res, secs, " ".join("%s=%s(%.0fs)" % (r[0], r[1], float(r[2])) for r in rows))
         if not os.path.exists(rp) or not any(ln.split("\t")[0] == sid for ln in open(rp)):
@@ -1567,9 +1615,11 @@ def campaign(out, kinds):
         # one plant: its build, then each detector, each a runner call
         steps = [["build", sid]] + [["run", sid, out, x] for x in full_dets()]
         if os.environ.get("PLANT_ONE_STEP") == "1":
-            # the plant's build and every detector in one runner call (one
-            # wait for the lock and the CPUs, when a plant takes minutes)
-            steps = [["run", sid, out]]
+            # the plant's build and its quick detectors in one runner call
+            # (one wait for the lock and the CPUs, when a plant takes
+            # minutes), then each later detector a call of its own
+            first, later = split_dets()
+            steps = ([["run", sid, out, ",".join(first)]] if first else [["build", sid]]) + [["run", sid, out, x] for x in later]
         for st in steps:
             if st[0] == "run":
                 rows = verdicts_of(os.path.join(out, sid))
@@ -1586,11 +1636,21 @@ def campaign(out, kinds):
     groups = [todo[i:i + batch] for i in range(0, len(todo), batch)]
 
     def chain_many(ids):
-        # several plants, each built and run whole, in one runner call:
-        # one wait for the lock and the CPUs for minutes of work
+        # several plants, each built and run through its quick detectors,
+        # in one runner call: one wait for the lock and the CPUs for
+        # minutes of work; then each survivor's later detectors, each a
+        # call of its own
+        first, later = split_dets()
         words = [w.replace("{id}", ids[0] + ("+%d" % (len(ids) - 1) if len(ids) > 1 else "")).replace("{step}", "run") for w in runner]
         with open(lg, "a") as f:
-            subprocess.run(words + me + ["runmany", out] + ids, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+            subprocess.run(words + me + ["runmany", out, "--dets", ",".join(first)] + ids, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+        for sid in ids:
+            for x in later:
+                if os.path.exists(rp) and any(ln.split("\t")[0] == sid for ln in open(rp)):
+                    break
+                words = [w.replace("{id}", sid).replace("{step}", x) for w in runner]
+                with open(lg, "a") as f:
+                    subprocess.run(words + me + ["run", sid, out, x], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     for g in groups:
         sem.acquire()
         if deadline and time.strftime("%H:%M") >= deadline:
@@ -1622,10 +1682,11 @@ def totals(out):
     for r in rows:
         c[r[3]] = c.get(r[3], 0) + 1
     killed = sum(v for k, v in c.items() if k.startswith("killed-by="))
-    print("plants %d: noop %d, build-failed %d, killed %d (%s), survived %d" % (
+    touts = sum(v for k, v in c.items() if k.startswith("timed-out="))
+    print("plants %d: noop %d, build-failed %d, killed %d (%s), survived %d, no verdict (a detector timed out) %d" % (
         n, c.get("noop", 0), c.get("build-failed", 0), killed,
         ", ".join("%s %d" % (k[len("killed-by="):], v) for k, v in sorted(c.items()) if k.startswith("killed-by=")),
-        c.get("survived", 0)))
+        c.get("survived", 0), touts))
 
 
 # ---------------------------------------------------------------- main
@@ -1658,9 +1719,15 @@ def main(argv):
                 raise SystemExit("plant: no kind %s (%s)" % (k, ", ".join(KINDS)))
         campaign(argv[1], argv[2:])
     elif cmd == "runmany" and len(argv) >= 3:
-        for sid in argv[2:]:
+        dets, ids = full_dets(), argv[2:]
+        if len(ids) >= 2 and ids[0] == "--dets":
+            dets, ids = (expand(ids[1].split(",")) if ids[1] else []), ids[2:]
+        for sid in ids:
             try:
-                run(sid, argv[1], full_dets())
+                if dets:
+                    run(sid, argv[1], dets)
+                else:
+                    build(sid)
             except Exception as e:  # one plant's failure is its own line, not the batch's
                 print("plant: %s: %s" % (sid, e))
     elif cmd == "totals" and len(argv) == 2:

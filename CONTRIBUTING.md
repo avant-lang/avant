@@ -190,7 +190,7 @@ A check is as good as the defects it would catch. `tools/plant.sh` plants one de
 | `sh tools/plant.sh build ID` | one plant's tree, rebuilding only what the planted unit feeds by replaying `runtime/build.sh`'s own logged commands (about a second for a runtime plant; an emitter plant builds its compiler from B, about 26 s); a plant that changes no byte is `noop` |
 | `sh tools/plant.sh run ID OUT [DETECTORS]` / `campaign OUT [KIND...]` | the detectors, kill-first unless `PLANT_ALL=1`: the heap-state matrix, the collector's test files under each collector mode (the `age` mode among them), the plant's own unit's test files, the differential over 100 fixed generated programs, ThreadSanitizer over the threaded test files (the heap matrix's threaded cells among them) for the atomic kind, whose plant is run even when the default build's bytes are the base's (a relaxed load compiles to a plain one on x86-64; the instrumented build differs); `OUT/results.tsv` and the totals |
 
-The tool's head comment lists the settings (the detectors, the jobs, the deadline, the runner each step goes through).
+The tool's head comment lists the settings (the detectors, the jobs, the deadline, the runner each step goes through). A detector's run of several test files that passes its whole bound with no file failed is no verdict (`timeout`, run again), never a kill: only a file's own cut, where a planted defect made it spin, is one. With `PLANT_ONE_STEP=1` a plant's build and its quick detectors are one runner call and each later detector of a survivor is a call of its own, each under about ten minutes.
 
 ## Checking the documentation
 
