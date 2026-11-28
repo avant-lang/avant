@@ -183,10 +183,10 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
     }
 
     int written = bsd_write2(us_poll_fd(&s->p), header, header_length, payload, payload_length);
-    if (us_internal_write_failed_for_good(s, written)) {
-        return 0;
-    }
     if (written != header_length + payload_length) {
+        if (us_internal_write_failed_for_good(s, written)) {
+            return 0;
+        }
         /* Avant patch (runtime/third_party/NOTICE.md):
          * mark the failed write as us_socket_write does. Without it a short
          * write2 made from inside on_writable lost its writable poll when
@@ -211,10 +211,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
     }
 
     int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
-    if (us_internal_write_failed_for_good(s, written)) {
-        return 0;
-    }
     if (written != length) {
+        if (us_internal_write_failed_for_good(s, written)) {
+            return 0;
+        }
         s->context->loop->data.last_write_failed = 1;
         us_poll_change(&s->p, s->context->loop, LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);
     }
