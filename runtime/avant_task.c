@@ -668,30 +668,59 @@ void avant_blocking_end(void) {
   pool_resume();
 }
 
-/* A blocking call's heap argument, pinned for the call; with_buf: an
- * Array's or a Buf's element buffer too (its first word), which C reads
- * in place. A value that is not a heap object (a literal string, NULL)
- * takes no pin. */
-/* gc-lint: holds nothing (the pins are the collector's; nothing is read after them). */
+/* A blocking call's pins: avant_blocking_mark before them, then
+ * avant_blocking_pin for each heap argument (with_buf: an Array's or a
+ * Buf's element buffer too, its first word, which C reads in place), and
+ * avant_blocking_release(mark) after the call gives back every pin taken
+ * since the mark. The pinned values are kept on a thread-local stack the
+ * collector does not read: a pinned object never moves and the pins are
+ * roots, so the stack holds them as C would. Kept apart from the
+ * generated code's locals so that nothing of the call's arguments is
+ * read from the frame record while the thread is native (another thread's
+ * collection rewrites those slots). A value that is not a heap object (a
+ * literal string, NULL) takes no pin. */
+static __thread void **g_bpins;
+static __thread int32_t g_bpin_n;
+static __thread int32_t g_bpin_cap;
+
+int32_t avant_blocking_mark(void) {
+  return g_bpin_n;
+}
+
+static void bpin_push(void *p) {
+  if (g_bpin_n == g_bpin_cap) {
+    int32_t cap = g_bpin_cap ? g_bpin_cap * 2 : 16;
+    void **np = (void **)realloc(g_bpins, (size_t)cap * sizeof(void *));
+    if (!np) {
+      die_task("out of memory");
+    }
+    g_bpins = np;
+    g_bpin_cap = cap;
+  }
+  g_bpins[g_bpin_n++] = p;
+}
+
+/* gc-lint: holds nothing (the values are pinned before they are kept, and a pin is a root). */
 void avant_blocking_pin(void *obj, int32_t with_buf) {
   if (!obj) {
     return;
   }
   avant_pin(obj);
+  bpin_push(obj);
   if (with_buf) {
-    avant_pin(*(void **)obj);
+    void *buf = *(void **)obj;
+    if (buf) {
+      avant_pin(buf);
+      bpin_push(buf);
+    }
   }
 }
 
 /* gc-lint: holds nothing (the pins given back are the collector's). */
-void avant_blocking_unpin(void *obj, int32_t with_buf) {
-  if (!obj) {
-    return;
+void avant_blocking_release(int32_t mark) {
+  while (g_bpin_n > mark) {
+    avant_unpin(g_bpins[--g_bpin_n]);
   }
-  if (with_buf) {
-    avant_unpin(*(void **)obj);
-  }
-  avant_unpin(obj);
 }
 
 /* A C callback's first act in a program that declares a blocking `fun`,

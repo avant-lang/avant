@@ -639,7 +639,9 @@ pub class MVerifier {
       if st.sig >= 0 {
         sig = st.sig
       }
-      want = mir_class_collects(e.cls)
+      // A blocking C call (MStmt.pinned_args) is marked as one that
+      // does not collect, whatever its callee's class: lower_ffi.av.
+      want = mir_class_collects(e.cls) && !st.pinned_args
       alloc_rule(st, e, b, j)
     } else {
       err(7, b, j, loc, "unknown callee ${st.callee}")

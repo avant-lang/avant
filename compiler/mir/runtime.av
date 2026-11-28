@@ -574,21 +574,24 @@ fn mir_rt_fill(t: MRtTable) {
   t.row("avant_task_cb_enter", "", "void", n, "")
   t.row("avant_stack_ensure", "", "void", n, "")
   t.row("avant_task_cb_leave", "", "void", n, "")
-  // A call of a `fun blocking` (lower_ffi.av): its heap arguments
-  // pinned (no collection: the collector's pins), the thread native from
-  // begin to end. Begin collects (other threads collect from then on).
-  // End waits while a collection runs, yet is never: what is live across
-  // it was live across the C call before it, a collecting call, and so
-  // is in a root slot, except the C call's result, which is C's memory
-  // or a pinned argument (C holds no other heap address while native);
-  // so the result's local is no slot and nothing writes the frame record
-  // while the thread is native. A C callback's rejoin inside such a call
-  // (before the thunk's frame: its arguments come from C) and its return
-  // to native after it.
+  // A call of a `fun blocking` (lower_ffi.av): the mark of the pins,
+  // the heap arguments pinned (the collector's pins: no collection),
+  // the thread native from begin to end, and the pins given back to the
+  // mark. Begin and end are never: between them the thread is native and
+  // nothing may read or write a root slot, so no local may be one for
+  // them; what is live across begin is either an argument of the C call
+  // (pinned, so it does not move and is kept alive) or live across the
+  // release too. End waits while a collection runs and returns with the
+  // thread running; the release after it is the collecting row, so every
+  // slot is read again after it (a collection during the call, or in a
+  // callback it made, may have rewritten them). A C callback's rejoin
+  // inside such a call (before the thunk's frame: its arguments come
+  // from C) and its return to native after it.
+  t.row("avant_blocking_mark", "", "i32", n, "")
   t.row("avant_blocking_pin", "ref, i32", "void", n, "")
-  t.row("avant_blocking_unpin", "ref, i32", "void", n, "")
-  t.row("avant_blocking_begin", "", "void", c, "")
+  t.row("avant_blocking_begin", "", "void", n, "")
   t.row("avant_blocking_end", "", "void", n, "")
+  t.row("avant_blocking_release", "i32", "void", c, "")
   t.row("avant_blocking_cb_enter", "", "i32", n, "")
   t.row("avant_blocking_cb_leave", "i32", "void", n, "")
   t.row("avant_gate_lock_with", "ref, u64", "i32", c, "")
