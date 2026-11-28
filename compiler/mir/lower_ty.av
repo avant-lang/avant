@@ -162,6 +162,19 @@ pub fn mir_str_builtin_arity(c: String): Int {
 // parentheses; any other type is refused before a symbol or a layout
 // needs it, so its shown name is enough here.
 pub fn mir_mty(t: Ty): String {
+  if t.mir_name.size > 0 {
+    return t.mir_name
+  }
+  name = mir_mty_made(t)
+  if t.is_array() || t.is_hash() || t.is_union() || t.is_fn() || t.is_ptr() || t.is_join() || t.is_carray() || (t.origin.size > 0 && t.ty_args.size > 0) {
+    // Only a name built from its parts is kept: the others cost nothing
+    // to give again.
+    t.mir_name = name
+  }
+  name
+}
+
+fn mir_mty_made(t: Ty): String {
   if t.c_scalar > 0 {
     // A narrow C scalar (a Ptr's pointee): its C name, so Ptr(UInt8)
     // and Ptr(Int) stay two types.

@@ -5,6 +5,7 @@ turn, and the tests that run it asked whether any of them notices.
     python3 -I tools/checker-mutants.py sites [ROOT]
     python3 -I tools/checker-mutants.py build OUT
     python3 -I tools/checker-mutants.py run OUT MAP [--jobs J] [--until S] [--sites A-B] [--also TEST...]
+    python3 -I tools/checker-mutants.py pairs OUT
     python3 -I tools/checker-mutants.py report OUT
 
 A refusal site is one call of the checker's `fail`, `fail_alone` or
@@ -39,8 +40,21 @@ file to every site's list (a new test written for survivors). Before the
 first mutant every listed test file runs once with no site skipped, and a
 file that fails there is left out of every list (named in OUT/baseline.tsv).
 
+`pairs OUT` tests the defensive refusals: a site that an earlier refusal
+always shadows (a backup) survives every single mutant, since the earlier
+one still refuses. Each program of tests/refusals/pairs/ (this checkout's)
+names its backup and the sites shadowing it by a piece of their line
+(`// backup: FILE: FRAGMENT`, `// shadow: FILE: FRAGMENT`, FILE#K for the
+K-th of identical lines) and what the backup says (`// backup refuses:
+TEXT`). With the shadows skipped (AVANT_CHECKER_SKIP=S1,S2,...) the backup
+must refuse the program with that text; with the backup skipped as well
+the text must be gone: then the pair kills the backup. OUT/pairs.tsv has
+one row per program; the status is 1 when a pair does not both refuse and
+kill.
+
 `report OUT` prints the score (killed of reached and of all sites) and one
-line per survivor and unreached site.
+line per survivor and unreached site; a survivor its pair kills (pairs.tsv)
+counts as killed in the score of all sites.
 
 Its cost per run: the build about 2 minutes on one CPU; each mutant the
 time of its test files up to the first that fails (a few seconds for a site
@@ -92,17 +106,24 @@ def find_sites(root):
 GUARD = '''
   // The mutation campaign's guard (tools/checker-mutants.py): every
   // refusal site of this copy calls through one of these with its number;
-  // the site AVANT_CHECKER_SKIP names records nothing.
-  mutant_site: Int = -2
+  // the sites AVANT_CHECKER_SKIP names (one number, or several separated
+  // by commas: a pair) record nothing.
+  mutant_read: Bool = false
+  mutant_sites: Array(Int) = []
 
   pub fn mutant_skips(site: Int): Bool {
-    if self.mutant_site == -2 {
-      self.mutant_site = 0
+    if !self.mutant_read {
+      self.mutant_read = true
       if v = process.env("AVANT_CHECKER_SKIP") {
-        self.mutant_site = v.to_i() ?? 0
+        for part in v.split(",") {
+          n = part.to_i() ?? 0
+          if n > 0 {
+            self.mutant_sites.push(n)
+          }
+        }
       }
     }
-    site == self.mutant_site
+    self.mutant_sites.has(site)
   }
 
   pub fn fail_at(site: Int, loc: Location, message: String) {
@@ -416,6 +437,152 @@ def cmd_run(out, mp, args):
     return 0
 
 
+PAIRS_DIR = "tests/refusals/pairs"
+
+
+def read_pair(path):
+    """A pair program's head: its plain refusal (`// refused:`), the
+    backup site (`// backup: FILE: FRAGMENT`), the sites that shadow it
+    (`// shadow: FILE: FRAGMENT`, one or more) and what the backup must
+    say once they are skipped (`// backup refuses: TEXT`, one or more)."""
+    hd = {"refused": [], "backup": [], "shadow": [], "refuses": []}
+    with open(path) as h:
+        for ln in h:
+            ln = ln.rstrip("\n")
+            if not ln.startswith("//"):
+                if ln.strip():
+                    break
+                continue
+            for key, tag in (("refuses", "// backup refuses: "), ("backup", "// backup: "), ("shadow", "// shadow: "), ("refused", "// refused: ")):
+                if ln.startswith(tag):
+                    v = ln[len(tag):]
+                    if key in ("backup", "shadow"):
+                        f, _, frag = v.partition(": ")
+                        v = (f.strip(), frag)
+                    hd[key].append(v)
+                    break
+    return hd
+
+
+def pair_files(root):
+    d = os.path.join(root, PAIRS_DIR)
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for nm in sorted(os.listdir(d)):
+        p = os.path.join(d, nm)
+        if os.path.isdir(p):
+            p = os.path.join(p, "main.av")
+        elif not nm.endswith(".av"):
+            continue
+        out.append((nm, p))
+    return out
+
+
+def resolve_site(sites, f, frag):
+    """The one site of file f whose line holds frag; an error text when
+    none or several do."""
+    k = 0
+    if "#" in f:
+        f, _, kk = f.partition("#")
+        k = int(kk)
+    got = [n for n, sf, line, form, text in sites if sf == f and frag in text]
+    if k > 0:
+        if len(got) < k:
+            return None, "%d sites of %s hold %r, not %d" % (len(got), f, frag, k)
+        return got[k - 1], ""
+    if len(got) != 1:
+        return None, "%d sites of %s hold %r" % (len(got), f, frag)
+    return got[0], ""
+
+
+def run_check(work, prog, skip, logdir, tag):
+    env = dict(os.environ)
+    env["AVANT_CHECKER_SKIP"] = ",".join(str(x) for x in skip)
+    env.pop("AVANT_BACKEND", None)
+    tmp = os.path.join(logdir, "tmp-pair-%s" % tag)
+    os.makedirs(tmp, exist_ok=True)
+    env["TMPDIR"] = tmp
+    try:
+        r = subprocess.run(["timeout", "-k", "5", "60", "./bin/avant-c-llvm", "dump", "--check", prog],
+                           cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        rc, out = r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+    except OSError:
+        rc, out = 255, ""
+    shutil.rmtree(tmp, ignore_errors=True)
+    return rc, out
+
+
+def cmd_pairs(out):
+    """Each pair program of the copy: with its shadows skipped the backup
+    must refuse it with its text (`refuses`); with the backup skipped as
+    well that text must be gone (`kills`). A backup is killed by its pair
+    when both hold."""
+    work = os.path.join(out, "work")
+    sites = read_sites(out)
+    logdir = os.path.join(out, "logs")
+    os.makedirs(logdir, exist_ok=True)
+    rows = []
+    bad = 0
+    # The pair programs of this checkout (written after the copy was
+    # built, as a campaign's new tests are), checked by the copy's C'.
+    for nm, prog in pair_files(os.getcwd()):
+        hd = read_pair(prog)
+        rel = os.path.abspath(prog)
+        err = ""
+        if len(hd["backup"]) != 1 or not hd["shadow"] or not hd["refuses"]:
+            err = "the head needs one backup, a shadow and a backup refuses line"
+        b, e = (None, "")
+        shadows = []
+        if not err:
+            b, e = resolve_site(sites, *hd["backup"][0])
+            err = e
+            for sf, frag in hd["shadow"]:
+                n, e = resolve_site(sites, sf, frag)
+                if e:
+                    err = err or e
+                else:
+                    shadows.append(n)
+        if err:
+            rows.append((nm, "", "", "error", "error", err))
+            bad += 1
+            continue
+        rc1, o1 = run_check(work, rel, shadows, logdir, nm + "-1")
+        refuses = rc1 == 1 and all(t in o1 for t in hd["refuses"])
+        rc2, o2 = run_check(work, rel, shadows + [b], logdir, nm + "-2")
+        kills = not (rc2 == 1 and all(t in o2 for t in hd["refuses"]))
+        note = ""
+        if not refuses:
+            note = "with the shadows skipped: status %d, said: %s" % (rc1, (o1.split("\n") or [""])[0][:200])
+        elif not kills:
+            note = "the backup skipped too, the text stays: %s" % ((o2.split("\n") or [""])[0][:200])
+        rows.append((nm, str(b), ",".join(str(x) for x in shadows), "yes" if refuses else "NO", "yes" if kills else "NO", note))
+        if not (refuses and kills):
+            bad += 1
+    with open(os.path.join(out, "pairs.tsv"), "w") as h:
+        h.write("program\tbackup\tshadows\trefuses\tkills\tnote\n")
+        for r in rows:
+            h.write("\t".join(r) + "\n")
+    print("checker-mutants: %d pairs, %d kill their backup, %d do not" % (len(rows), len(rows) - bad, bad))
+    for r in rows:
+        if r[3] != "yes" or r[4] != "yes":
+            print("%s\t%s\t%s" % (r[0], r[3] + "/" + r[4], r[5]))
+    return 0 if bad == 0 else 1
+
+
+def pair_kills(out):
+    got = {}
+    p = os.path.join(out, "pairs.tsv")
+    if os.path.exists(p):
+        with open(p) as h:
+            next(h, None)
+            for ln in h:
+                r = ln.rstrip("\n").split("\t")
+                if len(r) >= 5 and r[3] == "yes" and r[4] == "yes":
+                    got.setdefault(int(r[1]), []).append(r[0])
+    return got
+
+
 def cmd_report(out):
     sites = {s[0]: s for s in read_sites(out)}
     res = {}
@@ -423,18 +590,23 @@ def cmd_report(out):
         for ln in h:
             p = ln.rstrip("\n").split("\t")
             res[int(p[0])] = p
+    pk = pair_kills(out)
     k = sum(1 for p in res.values() if p[3] == "killed")
     s = sum(1 for p in res.values() if p[3] == "survived")
     u = sum(1 for p in res.values() if p[3] == "unreached")
-    print("sites %d, run %d: killed %d, survived %d, unreached %d" % (len(sites), len(res), k, s, u))
+    kp = sum(1 for n, p in res.items() if p[3] != "killed" and n in pk)
+    print("sites %d, run %d: killed %d, survived %d, unreached %d; of the survivors %d killed by their pair" % (len(sites), len(res), k, s, u, kp))
     if res:
         print("score: %.1f%% of all run (killed / run), %.1f%% of those reached" % (100.0 * k / len(res), 100.0 * k / max(1, k + s)))
+        print("score with the pairs: %.1f%% of all sites (killed, or a backup its pair kills, / every site)" % (100.0 * (k + kp) / max(1, len(sites))))
     for n in sorted(res):
         p = res[n]
         if p[3] != "killed":
-            print("%s\t%d\t%s:%s\t%s" % (p[3], n, p[1], p[2], sites[n][4][:140]))
+            how = p[3]
+            if n in pk:
+                how = "pair-killed (%s)" % ", ".join(pk[n])
+            print("%s\t%d\t%s:%s\t%s" % (how, n, p[1], p[2], sites[n][4][:140]))
     return 0
-
 
 def main(argv):
     if len(argv) < 2:
@@ -447,6 +619,8 @@ def main(argv):
         return cmd_build(argv[2])
     if c == "run" and len(argv) >= 4:
         return cmd_run(argv[2], argv[3], argv[4:])
+    if c == "pairs" and len(argv) == 3:
+        return cmd_pairs(argv[2])
     if c == "report" and len(argv) == 3:
         return cmd_report(argv[2])
     sys.stderr.write(__doc__)

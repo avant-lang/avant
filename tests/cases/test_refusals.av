@@ -42,6 +42,9 @@ fn refusals(root: String): Array(Refusal) {
   names = fs.list("${root}/tests/refusals") ?? empty_strs()
   names.sort()
   for nm in names {
+    if nm == "pairs" {
+      continue
+    }
     r = Refusal.new()
     r.name = nm
     if fs.is_dir("${root}/tests/refusals/${nm}") {
@@ -54,7 +57,68 @@ fn refusals(root: String): Array(Refusal) {
     header(r.root, r)
     out.push(r)
   }
+  pairs = fs.list("${root}/tests/refusals/pairs") ?? empty_strs()
+  pairs.sort()
+  for nm in pairs {
+    r = Refusal.new()
+    r.name = "pairs/${nm}"
+    if fs.is_dir("${root}/tests/refusals/pairs/${nm}") {
+      r.root = "${root}/tests/refusals/pairs/${nm}/main.av"
+    } else if nm.ends_with(".av") {
+      r.root = "${root}/tests/refusals/pairs/${nm}"
+    } else {
+      continue
+    }
+    header(r.root, r)
+    out.push(r)
+  }
   out
+}
+
+// A pair program (tests/refusals/pairs/) names the refusal sites it
+// tests by a piece of their line: `// backup: FILE: FRAGMENT` and
+// `// shadow: FILE: FRAGMENT`. Each piece must still name exactly one
+// refusal of its file, so an edit of the checker that moves or rewords
+// one shows here, not as a pair the mutation campaign cannot read.
+fn pair_sites_ok(root: String, path: String): String {
+  body = fs.read(path) ?? ""
+  for ln in body.split("\n") {
+    v = ""
+    if ln.starts_with("// backup: ") {
+      v = ln[11..]
+    } else if ln.starts_with("// shadow: ") {
+      v = ln[11..]
+    } else if !ln.starts_with("//") && ln.size > 0 {
+      break
+    } else {
+      continue
+    }
+    cut = v.index_of(": ") ?? -1
+    if cut < 0 {
+      return "no FILE: FRAGMENT in ${ln}"
+    }
+    file = v[0..cut]
+    frag = v[(cut + 2)..]
+    // FILE#K: the K-th of several refusals holding the same piece.
+    want = 1
+    exact = true
+    if k = file.index_of("#") {
+      want = file[(k + 1)..].to_i() ?? 0
+      file = file[0..k]
+      exact = false
+    }
+    src = fs.read("${root}/${file}") ?? ""
+    n = 0
+    for sl in src.split("\n") {
+      if sl.contains(frag) && (sl.contains("fail(") || sl.contains("fail_hint(") || sl.contains("fail_alone(")) && !sl.strip().starts_with("//") {
+        n += 1
+      }
+    }
+    if (exact && n != 1) || (!exact && (want < 1 || n < want)) {
+      return "${n} refusals of ${file} hold ${frag}"
+    }
+  }
+  ""
 }
 
 fn test_refusals(c: Checks) {
@@ -67,6 +131,11 @@ fn test_refusals(c: Checks) {
   root = cwd_here()
   dir = scratch_dir()
   rs = refusals(root)
+  // In the mutation campaign's copy (tools/checker-mutants.py build) every
+  // refusal calls through a numbered guard, so the pieces the pairs name
+  // are read there by the campaign's own `pairs` step instead.
+  ck = fs.read("${root}/compiler/checker.av") ?? ""
+  mutant_copy = ck.contains("pub fn mutant_skips(")
   c.expect(rs.size > 0, "tests/refusals holds the programs (${rs.size})")
   jobs: Array(HJob) = []
   for i in 0..rs.size {
@@ -88,6 +157,13 @@ fn test_refusals(c: Checks) {
       ok = false
       missing = "at ${r.at}"
     }
+    if ok && r.name.starts_with("pairs/") && !mutant_copy {
+      bad = pair_sites_ok(root, r.root)
+      if bad.size > 0 {
+        ok = false
+        missing = bad
+      }
+    }
     if ok {
       c.expect(true, "${r.name}: refused")
     } else {
@@ -97,6 +173,54 @@ fn test_refusals(c: Checks) {
   }
 }
 
+// Every C name the checker reserves (compiler/checker/names.av) is one
+// the runtime defines or the compiler emits: a name left in the list
+// after its function was removed would refuse a program's binding for
+// nothing.
+fn test_reserved_names(c: Checks) {
+  root = cwd_here()
+  src = fs.read("${root}/compiler/checker/names.av") ?? ""
+  at = src.index_of("names = [") ?? -1
+  c.expect(at >= 0, "compiler/checker/names.av lists the reserved names")
+  if at < 0 {
+    return
+  }
+  stop = src.index_of("]", at) ?? src.size
+  defined = ""
+  files = fs.list("${root}/runtime") ?? empty_strs()
+  for f in files {
+    if f.ends_with(".c") {
+      defined = defined + (fs.read("${root}/runtime/${f}") ?? "")
+    }
+  }
+  emitted = ""
+  for d in ["compiler/mir", "compiler/llvm"] {
+    for f in fs.list("${root}/${d}") ?? empty_strs() {
+      if f.ends_with(".av") {
+        emitted = emitted + (fs.read("${root}/${d}/${f}") ?? "")
+      }
+    }
+  }
+  stale: Array(String) = []
+  n = 0
+  for ln in src[at..stop].split("\n") {
+    t = ln.strip()
+    if !t.starts_with("\"") {
+      continue
+    }
+    name = t.replace("\"", "").replace(",", "")
+    n += 1
+    if name == "main" {
+      continue
+    }
+    if !defined.contains("${name}(") && !emitted.contains("\"${name}\"") && !emitted.contains("@${name}(") {
+      stale.push(name)
+    }
+  }
+  c.expect(n > 100, "the reserved names are read (${n})")
+  c.expect(stale.size == 0, "every reserved C name is defined by the runtime or emitted by the compiler (not: ${stale.join(", ")})")
+}
+
 fn main: Int {
   if list_only() {
     return 0
@@ -104,5 +228,6 @@ fn main: Int {
   c = Checks.new()
   c.started = now_ms()
   test_refusals(c)
+  test_reserved_names(c)
   c.finish()
 }

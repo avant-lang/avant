@@ -22,10 +22,6 @@ import checker
 // written into expr in place (a scalar's receiver is checked already; any
 // other is checked as an interpolation part).
 pub fn (checker_self: Checker) scalar_to_s(expr: Expr, object: Ty): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${object.show()}.to_s does not take a block")
-    return checker_self.t_string()
-  }
   if expr.args.size != 0 {
     if object.is_integer() {
       checker_self.fail(expr.loc, "${object.show()}.to_s takes no arguments, or one base (n.to_s(16))")
@@ -122,10 +118,6 @@ pub fn (checker_self: Checker) error_text_call(inner: Expr, ty: Ty): Expr? {
 // `puts()` and `eputs()` write an empty line.
 pub fn (checker_self: Checker) check_output_call(expr: Expr): Ty {
   name = expr.callee
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${name} does not take a block")
-    return checker_self.t_void()
-  }
   line = name == "puts" || name == "eputs"
   if expr.args.size == 0 && line {
     return checker_self.t_void()
@@ -191,10 +183,6 @@ pub fn (checker_self: Checker) check_output_call(expr: Expr): Ty {
 // it runs). It never returns, so a block that ends with it leaves
 // (ast_is_exit_call).
 pub fn (checker_self: Checker) check_exit_call(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "exit does not take a block")
-    return checker_self.t_void()
-  }
   if expr.args.size != 1 {
     checker_self.fail(expr.loc, "exit takes one Int, the exit status")
     return checker_self.t_void()
@@ -210,10 +198,6 @@ pub fn (checker_self: Checker) check_exit_call(expr: Expr): Ty {
 // that ends with it leaves (ast_is_exit_call), and it may stand after
 // `??` where `return` may (parser.av parse_infix_rest).
 pub fn (checker_self: Checker) check_panic_call(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "panic does not take a block")
-    return checker_self.t_void()
-  }
   if expr.args.size != 1 {
     checker_self.fail(expr.loc, "panic takes one String, the message")
     return checker_self.t_void()

@@ -484,10 +484,7 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
     checker_self.fail(lib_def.loc, "lib ${lib_def.name} is already defined in ${other} and ${lib_def.mod_name}")
     return
   }
-  if named = checker_self.resolver.get_named(lib_def.name) {
-    checker_self.fail(lib_def.loc, "lib ${lib_def.name} collides with a type")
-    return
-  }
+  // A lib named as a type is refused by the resolver.
   checker_self.lib_names[lib_def.name] = 1
   for cfun in lib_def.funs {
     key = "${lib_def.name}.${cfun.name}"
@@ -495,14 +492,10 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
       checker_self.fail(cfun.loc, "fun ${cfun.name} is already defined in lib ${lib_def.name}")
       return
     }
-    if existing = checker_self.find_fn(cfun.name) {
-      checker_self.fail(cfun.loc, "C function ${cfun.name} collides with an Avant function")
-      return
-    }
-    if id = checker_self.method_index.get(cfun.name) {
-      checker_self.fail(cfun.loc, "C function ${cfun.name} collides with an Avant function")
-      return
-    }
+    // No Avant function or method is registered yet (the libs come
+    // first, Checker.check): a function of a C function's name is
+    // refused by register_function, and a method's name never meets a
+    // C function's (its symbol carries its owner and module).
     if checker_self.reserved.has(cfun.name) {
       checker_self.fail(cfun.loc, "C function ${cfun.name} is reserved: the runtime defines it and the compiler calls it with its own signature; choose another name")
       return
@@ -968,12 +961,9 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
         checker_self.current_module = saved_mod
         return
       }
-    } else {
-      checker_self.fail(fnn.loc, "unknown type")
-      checker_self.resolver.clear_tparams()
-      checker_self.current_module = saved_mod
-      return
     }
+    // Without an owner a method has a receiver (fn_is_method; a type
+    // body's methods carry their owner).
   }
   if !has_owner {
     checker_self.resolver.clear_tparams()
@@ -1005,12 +995,6 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     // A clone is always the derived deep copy (checker/clone.av), so a
     // copy never shares a mutable part with its original.
     checker_self.fail(fnn.loc, "clone is derived for every type, a deep copy that shares nothing mutable with the original: a method cannot replace it; give the method another name")
-    checker_self.resolver.clear_tparams()
-    checker_self.current_module = saved_mod
-    return
-  }
-  if fnn.name == "new" {
-    checker_self.fail(fnn.loc, "new is reserved; write initialize")
     checker_self.resolver.clear_tparams()
     checker_self.current_module = saved_mod
     return

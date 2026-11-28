@@ -304,9 +304,6 @@ pub class Checker {
   // result type is inferred: branches that all give nothing make it a
   // statement (Void) rather than an error.
   pub if_void_ok: Bool = false
-  // Inside the block of `Array(T).new(n, (i) { ... })` (how deep): a
-  // `break` or `continue` there gets its own message.
-  pub in_build: Int = 0
   // The calls whose defaults name an earlier parameter, counted
   // (fill_defaults): each gets the next number as its argument frame.
   pub arg_frames: Int = 0
@@ -713,6 +710,16 @@ pub class Checker {
   pub fn t_buf: Ty { self.resolver.t_buf }
   pub fn t_bytes: Ty { self.resolver.t_bytes }
 
+  // Array.min and Array.max take the order of `<`: a type `sort` orders
+  // but `<` does not (Bool) has neither; any and all say it.
+  pub fn check_min_max_elem(loc: Location, name: String, e: Ty) {
+    if e.is_bool() {
+      fail(loc, "Array.${name} is not defined on Bool, which has no order for <: xs.all (x) { x } says whether every element is true, xs.any (x) { x } whether one is")
+    } else if !is_ordered_ty(e) {
+      fail(loc, "Array.${name} needs an ordered element type")
+    }
+  }
+
   pub fn is_ordered_ty(ty: Ty): Bool {
     if ty.is_integer() {
       return true
@@ -752,7 +759,7 @@ pub class Checker {
       ret = sig.ret
       params = sig.params
     } else {
-      fail(fnn.loc, "unknown function ${fnn.name}")
+      fail(fnn.loc, "internal: ${fnn.name} has no signature; an earlier refusal of its declaration should have stopped the check before its body")
       self.current_module = saved_mod
       return
     }
@@ -803,12 +810,6 @@ pub class Checker {
       if got_owner {
         self.self_ty = owner
         self.self_name = fn_self_name(fnn)
-        if existing = lookup(self.self_name) {
-          fail(fnn.loc, "duplicate parameter ${self.self_name}")
-          self.pop_scope()
-          self.current_module = saved_mod
-          return
-        }
         bind(self.self_name, owner)
       } else {
         if recv = fnn.receiver {
@@ -816,12 +817,6 @@ pub class Checker {
           self.pull_resolve()
           if ptr_method_ok(ty) || builtin_receiver_ok(ty) || container_owner(ty).size > 0 {
             self.self_name = recv.name
-            if existing = lookup(self.self_name) {
-              fail(fnn.loc, "duplicate parameter ${self.self_name}")
-              self.pop_scope()
-              self.current_module = saved_mod
-              return
-            }
             bind(self.self_name, ty)
           }
         }
@@ -1155,7 +1150,7 @@ pub class Checker {
         if t2 = check_if_value(stmt, true, expected) {
           return
         }
-        fail(stmt.loc, "missing return value")
+        fail(stmt.loc, "missing return value") // a final if/else none of whose branches gives a value
         return
       }
       if stmt.pre.size > 0 {
@@ -1325,8 +1320,10 @@ pub class Checker {
       }
       cap_kill_assigned_in(stmt.body)
       self.loop_depth += 1
+      pending_before = self.pending_arrays.size
       check_block(stmt.body, expected, false)
       self.loop_depth -= 1
+      rescan_round(stmt.body, pending_before)
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
       }
@@ -1357,14 +1354,12 @@ pub class Checker {
           fail(stmt.loc, defer_exit_message("break"))
         } else if self.inline_what.size > 0 {
           fail(stmt.loc, inline_exit_message("break", self.inline_what))
-        } else if self.in_build > 0 {
-          fail(stmt.loc, "break inside the lambda of Array(T).new(n, (i) { ... }) would leave elements unbuilt; every index gets a value")
         } else {
           fail(stmt.loc, "break is only valid inside a loop")
         }
       }
       if at_tail && !expected.is_void() {
-        fail(stmt.loc, "missing return value")
+        fail(stmt.loc, "missing return value") // a break at a function's tail
       }
       return
     }
@@ -1374,14 +1369,12 @@ pub class Checker {
           fail(stmt.loc, defer_exit_message("continue"))
         } else if self.inline_what.size > 0 {
           fail(stmt.loc, inline_exit_message("continue", self.inline_what))
-        } else if self.in_build > 0 {
-          fail(stmt.loc, "continue inside the lambda of Array(T).new(n, (i) { ... }) would leave elements unbuilt; every index gets a value")
         } else {
           fail(stmt.loc, "continue is only valid inside a loop")
         }
       }
       if at_tail && !expected.is_void() {
-        fail(stmt.loc, "missing return value")
+        fail(stmt.loc, "missing return value") // a continue at a function's tail
       }
       return
     }
@@ -1853,11 +1846,7 @@ pub class Checker {
       }
       return nil
     }
-    if success = ty_success_part(got) {
-      return success
-    }
-    fail(loc, "${what} on ${got.show()}: it has no success value, every member is a failure (Nil or marked Error)")
-    nil
+    ty_success_part(got)
   }
 
   pub fn check_assign(stmt: Stmt) {
@@ -1972,10 +1961,6 @@ pub class Checker {
         target.ty = got
         return
       }
-      if extra = stmt.declared {
-        fail(stmt.loc, "type annotation only belongs on a new name")
-        return
-      }
       if target.kind == ex_index {
         if arr = target.left, ix = target.right {
           self.carray_ok = true
@@ -2055,7 +2040,6 @@ pub class Checker {
       }
       return
     }
-    fail(stmt.loc, "cannot assign to this expression")
   }
 
   // `x op= v` where x's type defines the operator: `x = x op v`, the
@@ -2104,10 +2088,6 @@ pub class Checker {
   }
 
   pub fn check_compound_assign(stmt: Stmt) {
-    if declared = stmt.declared {
-      fail(stmt.loc, "type annotation only belongs on a new name")
-      return
-    }
     if target = stmt.target, value = stmt.value {
       if refuse_const_write(target) {
         return
@@ -2187,12 +2167,8 @@ pub class Checker {
       // only, a shift's amount), checked as the binary expression is.
       opx = Expr.new(ex_binary, stmt.loc)
       opx.op = binop
-      res = binary_typed(opx, target, value, binop, place, got)
+      _ = binary_typed(opx, target, value, binop, place, got)
       if self.has_err() {
-        return
-      }
-      if !res.same_as(place) {
-        fail(stmt.loc, "cannot assign ${res.show()} to ${place.show()}")
         return
       }
       if binop == tk_percent || shift_op(binop) || bitwise_op(binop) {
@@ -2206,7 +2182,9 @@ pub class Checker {
               stmt.proven = true
             }
           }
-          if stmt.op == tk_minus_eq && (fact_any_slack(target.ident) >= 0 || nn_has(target.ident)) {
+          // x - k stays above the least value when x is not negative:
+          // true of a signed x only (an unsigned x below k underflows).
+          if stmt.op == tk_minus_eq && !place.is_unsigned() && (fact_any_slack(target.ident) >= 0 || nn_has(target.ident)) {
             stmt.proven = true
           }
         }
@@ -2826,15 +2804,11 @@ pub class Checker {
   // already checked), so `s.strip` is `s.strip()` and an unknown name
   // reads "no method name on T".
   pub fn field_as_call(expr: Expr, object: Ty): Ty {
-    if obj = expr.object {
-      expr.kind = ex_call
-      expr.callee = expr.ident
-      expr.receiver = obj
-      expr.object = nil
-      return builtin_method(expr, object)
-    }
-    fail_hint(expr.loc, "${object.show()} has no field ${expr.ident}", builtin_hint(object, expr.ident))
-    t_int()
+    expr.kind = ex_call
+    expr.callee = expr.ident
+    expr.receiver = expr.object
+    expr.object = nil
+    builtin_method(expr, object)
   }
 
   // A Bool as a number (`alive.to_i32`): 1 for true, 0 for false, in the
@@ -3078,8 +3052,6 @@ pub class Checker {
           expr.object = nil
           return t_int()
         }
-        fail(expr.loc, "${object.show()} is a C array: read it with [i] and .size (.to_s() reads an Int8 or UInt8 array as text)")
-        return t_int()
       }
       if self.recv_type.size > 0 {
         fail_no_type_fn(expr.loc, obj, self.recv_type, expr.ident)
@@ -3184,13 +3156,7 @@ pub class Checker {
         if expr.ident == "min" {
           expr.method_call = true
           if e = object.inner {
-            if is_ordered_ty(e) {
-              if e.is_bool() {
-                fail(expr.loc, "Array.min needs an ordered element type")
-              }
-            } else {
-              fail(expr.loc, "Array.min needs an ordered element type")
-            }
+            check_min_max_elem(expr.loc, "min", e)
             return ty_nilable(e)
           }
           return ty_nilable(t_int())
@@ -3198,13 +3164,7 @@ pub class Checker {
         if expr.ident == "max" {
           expr.method_call = true
           if e = object.inner {
-            if is_ordered_ty(e) {
-              if e.is_bool() {
-                fail(expr.loc, "Array.max needs an ordered element type")
-              }
-            } else {
-              fail(expr.loc, "Array.max needs an ordered element type")
-            }
+            check_min_max_elem(expr.loc, "max", e)
             return ty_nilable(e)
           }
           return ty_nilable(t_int())
@@ -3634,7 +3594,6 @@ pub class Checker {
       fail(expr.loc, "cannot index ${container.show()}: it points to no elements Avant knows; give it a type first (p.as(UInt8))")
       return t_int()
     }
-    fail(expr.loc, "cannot index ${container.show()}")
     t_int()
   }
 
@@ -3671,15 +3630,24 @@ pub class Checker {
           }
         }
       }
+      // `i + k` or `i - k` (k a literal) needs no overflow check of its
+      // own where the index is bounds-checked: a wrapped sum is out of
+      // bounds and that check stops it. A Hash key and a user `[]`'s
+      // argument have no such check, so there the sum keeps its own (at
+      // i = Int.max, h[i + 1] would read the key Int.min).
+      wrap_caught = false
       if ix.kind == ex_binary && (ix.op == tk_plus || ix.op == tk_minus) {
         if il = ix.left, ir = ix.right, il.kind == ex_int || ir.kind == ex_int {
-          ix.proven = true
+          wrap_caught = true
         }
       }
       self.carray_ok = true
       container = check_expr(arr)
       self.carray_ok = false
       if container.is_carray() {
+        if wrap_caught {
+          ix.proven = true
+        }
         got = check_expr_as(ix, t_int())
         if !got.is_int() {
           fail(ix.loc, "a C array's index must be Int, got ${got.show()}")
@@ -3699,6 +3667,9 @@ pub class Checker {
         return t_int()
       }
       if container.is_string() || container.is_buf() || container.is_bytes() {
+        if wrap_caught {
+          ix.proven = true
+        }
         got = check_expr_as(ix, t_int())
         if !got.is_int() {
           fail(ix.loc, "index must be Int, got ${got.show()}")
@@ -3722,6 +3693,9 @@ pub class Checker {
         return t_int()
       }
       if container.is_array() {
+        if wrap_caught {
+          ix.proven = true
+        }
         got = check_expr_as(ix, t_int())
         if !got.is_int() {
           fail(ix.loc, "array index must be Int, got ${got.show()}")
@@ -3815,17 +3789,9 @@ pub class Checker {
       bind(b.params[0], t_int())
       saved_loops = self.loop_depth
       self.loop_depth = 0
-      saved_build = self.in_build
-      self.in_build += 1
-      bt = t_int()
-      if b.paren {
-        s = inline_enter(b, "Array(T).new", elem)
-        bt = check_block_value_as(b, true, elem)
-        inline_leave(s)
-      } else {
-        bt = check_block_value_as(b, true, elem)
-      }
-      self.in_build = saved_build
+      s = inline_enter(b, "Array(T).new", elem)
+      bt = check_block_value_as(b, true, elem)
+      inline_leave(s)
       self.loop_depth = saved_loops
       self.pop_scope()
       if !self.has_err() && !ty_assignable(bt, elem) {
@@ -3872,12 +3838,21 @@ pub class Checker {
     ty_array(elem_ty)
   }
 
+  // `[:]` is the empty Hash; an empty Set is written `[]`.
+  pub fn empty_hash_for_set_text(want: Ty): String {
+    "[:] is an empty Hash; an empty ${want.show()} is []"
+  }
+
   // `["tea": 12, "milk": 3]`: a new Hash(K, V) holding the entries, set
   // in the written order (a later equal key replaces an earlier one, as
   // `h[k] = v` does). K and V are a declared type's, else the first
   // entry's key and value; `[:]` needs a declared type.
   pub fn check_hash_literal(expr: Expr, has_want: Bool, want: Ty): Ty {
     if expr.elems.size == 0 {
+      if has_want && want.is_set() {
+        fail(expr.loc, empty_hash_for_set_text(want))
+        return want
+      }
       if has_want && want.is_hash() {
         if wk0 = want.key {
           key_fns(wk0, expr.loc)
@@ -4201,7 +4176,6 @@ pub class Checker {
       self.scopes = saved_scopes
       return
     }
-    fail(expr.loc, "missing field ${f.name}")
   }
 
   // ": a literal leaves out only a field that declares a default" when
@@ -4293,18 +4267,20 @@ pub class Checker {
     false
   }
 
-  pub fn apply_want_args(origin: String, params: Array(String), has_want: Bool, want: Ty, keys: Array(String), vals: Array(Ty)): Bool {
+  // Binds each type parameter of the template from the wanted type's
+  // arguments: each is a fresh variable bound once (the parser refuses a
+  // repeated type parameter), so no binding conflicts.
+  pub fn apply_want_args(origin: String, params: Array(String), has_want: Bool, want: Ty, keys: Array(String), vals: Array(Ty)) {
     if has_want && want.origin == origin && want.ty_args.size == params.size {
       i = 0
       while i < params.size {
         warg = want.ty_args[i]
-        if !type.ty_has_var(warg) && !unify_ty(ty_var(params[i]), warg, keys, vals) {
-          return false
+        if !type.ty_has_var(warg) {
+          _ = unify_ty(ty_var(params[i]), warg, keys, vals)
         }
         i += 1
       }
     }
-    true
   }
 
   pub fn solved_args(params: Array(String), keys: Array(String), vals: Array(Ty), loc: Location): Array(Ty)? {
@@ -4352,10 +4328,7 @@ pub class Checker {
     }
     keys: Array(String) = []
     vals: Array(Ty) = []
-    if !apply_want_args(tmpl.name, params, has_want, want, keys, vals) {
-      fail(expr.loc, "conflicting type arguments")
-      return t_int()
-    }
+    apply_want_args(tmpl.name, params, has_want, want, keys, vals)
     seen = Hash(String, Int).new()
     gots: Array(Ty) = []
     got_names: Array(String) = []
@@ -4919,7 +4892,6 @@ pub class Checker {
         fail(expr.loc, "~ expects an integer")
         return t_int()
       }
-      fail(expr.loc, "unsupported unary operator")
       return t_int()
     }
     t_int()
@@ -5021,7 +4993,6 @@ pub class Checker {
     if op == tk_greater_eq {
       return t_bool()
     }
-    fail(self.program.loc, "unsupported operator")
     ty
   }
 
@@ -5056,7 +5027,6 @@ pub class Checker {
     if op == tk_greater_eq {
       return t_bool()
     }
-    fail(loc, "unsupported operator on Float64")
     t_float()
   }
 
@@ -5286,7 +5256,8 @@ pub class Checker {
             }
           }
         }
-        if op == tk_minus && l.kind == ex_name && r.kind == ex_int && (fact_any_slack(l.ident) >= 0 || nn_has(l.ident)) {
+        // As for `x -= k`: a signed x only.
+        if op == tk_minus && !left.is_unsigned() && l.kind == ex_name && r.kind == ex_int && (fact_any_slack(l.ident) >= 0 || nn_has(l.ident)) {
           expr.proven = true
         }
         if (op == tk_plus || op == tk_star || op == tk_minus) && arith_proven(op, l, r, left) {
@@ -5462,7 +5433,46 @@ pub class Checker {
     check_expr_as(arg, param)
   }
 
+  // A call has a block only where the parser gives one (`spawn { }`,
+  // `Array(T).new(n, (i) { ... })`, `gc.hold { }`) or a builtin that
+  // takes a function absorbed its lambda argument (lambda.av
+  // absorb_lambda_arg, the sort's comparator, a for loop's walk). Every
+  // other call's check may assume it has none: this is the one refusal
+  // of a block where it does not belong. `gc.hold { ... }` written as a
+  // value with gc a local, a field or a part of one reaches it today.
+  pub fn block_call_ok(expr: Expr): Bool {
+    c = expr.callee
+    if r = expr.receiver {
+      if c == "hold" {
+        // std.gc's, or no gc at all (refused as such further on).
+        if r.kind != ex_name || r.ident != "gc" {
+          return false
+        }
+        if found = lookup("gc") {
+          return false
+        }
+        if f = implicit_field("gc") {
+          return false
+        }
+        return true
+      }
+      return c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "with" || c == "try_with" || c == "sort_by"
+    }
+    c == "spawn" || c == "Array.new"
+  }
+
+  pub fn stray_block_text(expr: Expr): String {
+    if expr.callee == "hold" {
+      return "hold does not take a block: gc.hold { ... } is std.gc's, and gc here is a value (a local, a field or a part of one)"
+    }
+    "${expr.callee} does not take a block"
+  }
+
   pub fn check_call_parts(expr: Expr, has_want: Bool, want: Ty): Ty {
+    if b = expr.block, !block_call_ok(expr) {
+      fail(expr.loc, stray_block_text(expr))
+      return t_int()
+    }
     if expr.indirect {
       if inner = expr.inner {
         callee = check_expr(inner)
@@ -5512,56 +5522,24 @@ pub class Checker {
     }
     if expr.callee == "now_ms" {
       if expr.args.size == 0 {
-        if b = expr.block {
-          fail(expr.loc, "now_ms takes no arguments")
-          return t_int()
-        }
         return t_int()
       }
       fail(expr.loc, "now_ms takes no arguments")
       return t_int()
     }
+    // The three runtime entries std.fs and std.process wrap (#argv,
+    // #env_get, #file_exists; checker/visibility.av std_io_builtin):
+    // names no program can write, called only by those modules' own code
+    // with their arguments.
     if expr.callee == "#argv" {
-      if expr.args.size == 0 {
-        if b = expr.block {
-          fail(expr.loc, "process.args takes no arguments")
-          return ty_array(t_string())
-        }
-        return ty_array(t_string())
-      }
-      fail(expr.loc, "process.args takes no arguments")
       return ty_array(t_string())
     }
     if expr.callee == "#env_get" {
-      if expr.args.size == 1 {
-        if b = expr.block {
-          fail(expr.loc, "env_get takes one String")
-          return ty_nilable(t_string())
-        }
-      } else {
-        fail(expr.loc, "env_get takes one String")
-        return ty_nilable(t_string())
-      }
-      got = check_expr_as(expr.args[0], t_string())
-      if !ty_assignable(got, t_string()) {
-        fail(expr.args[0].loc, "env_get expects String")
-      }
+      _ = check_expr_as(expr.args[0], t_string())
       return ty_nilable(t_string())
     }
     if expr.callee == "#file_exists" {
-      if expr.args.size == 1 {
-        if b = expr.block {
-          fail(expr.loc, "file_exists takes one String")
-          return t_bool()
-        }
-      } else {
-        fail(expr.loc, "file_exists takes one String")
-        return t_bool()
-      }
-      got = check_expr_as(expr.args[0], t_string())
-      if !ty_assignable(got, t_string()) {
-        fail(expr.args[0].loc, "file_exists expects String")
-      }
+      _ = check_expr_as(expr.args[0], t_string())
       return t_bool()
     }
     if ty = check_langarena_call(expr) {
@@ -5571,12 +5549,7 @@ pub class Checker {
       return ty
     }
     if expr.callee == "chr" {
-      if expr.args.size == 1 {
-        if b = expr.block {
-          fail(expr.loc, "chr takes one Int")
-          return t_string()
-        }
-      } else {
+      if expr.args.size != 1 {
         fail(expr.loc, "chr takes one Int")
         return t_string()
       }
@@ -5587,34 +5560,14 @@ pub class Checker {
       return t_string()
     }
     if expr.callee == "#str_slice" {
-      if expr.args.size == 3 {
-        if b = expr.block {
-          fail(expr.loc, "a string slice takes String, start, stop")
-          return t_string()
-        }
-      } else {
-        fail(expr.loc, "a string slice takes String, start, stop")
-        return t_string()
-      }
-      s = check_expr_as(expr.args[0], t_string())
-      if !ty_assignable(s, t_string()) {
-        fail(expr.args[0].loc, "a string slice expects String")
-      }
-      start = check_expr_as(expr.args[1], t_int())
-      stop = check_expr_as(expr.args[2], t_int())
-      if !start.is_int() {
-        fail(expr.args[1].loc, "start must be Int")
-      }
-      if !stop.is_int() {
-        fail(expr.args[2].loc, "stop must be Int")
-      }
+      // Written only by a for loop over a String's fields
+      // (checker/places.av for_fields): the String, start and stop.
+      _ = check_expr_as(expr.args[0], t_string())
+      _ = check_expr_as(expr.args[1], t_int())
+      _ = check_expr_as(expr.args[2], t_int())
       return t_string()
     }
     if expr.callee == "#buf_new" {
-      if b = expr.block {
-        fail(expr.loc, "Buf.new does not take a block")
-        return t_buf()
-      }
       if expr.args.size == 0 {
         return t_buf()
       }
@@ -5704,14 +5657,15 @@ pub class Checker {
           fail(expr.loc, "[:] is a hash, expected ${want.show()}")
           return want
         }
-        fail(expr.loc, "an empty hash literal needs a type, e.g. h: Hash(String, Int) = [:]")
+        // Only a Set is left here: the parameters a call fits its
+        // arguments to hold no type parameter, and an empty hash fits
+        // every Hash.
+        fail(expr.loc, empty_hash_for_set_text(want))
         return want
       }
       if !want.is_array() && !type.ty_has_var(want) {
         fail(expr.loc, "[] is an array, expected ${want.show()}")
-        return want
       }
-      fail(expr.loc, "empty array needs a type, e.g. xs: Array(Int) = []")
       return want
     }
     if ty_assignable(got, want) {
@@ -5833,10 +5787,7 @@ pub class Checker {
     params = cdef.type_params
     keys: Array(String) = []
     vals: Array(Ty) = []
-    if !apply_want_args(cdef.name, params, has_want, want, keys, vals) {
-      fail(expr.loc, "conflicting type arguments")
-      return t_int()
-    }
+    apply_want_args(cdef.name, params, has_want, want, keys, vals)
     pre: Array(Ty) = []
     if init = template_initialize(cdef) {
       self.resolver.set_tparams(params)
@@ -6380,12 +6331,7 @@ pub class Checker {
             if lib_is_visible(recv.ident, self.current_module) {
               return check_lib_call(expr, recv.ident)
             }
-            spelled = std_type_bare_spelling(recv.ident)
-            if spelled.size > 0 {
-              fail(recv.loc, "${recv.ident} needs its module's name: write ${spelled}; a std module's types are not named bare")
-            } else {
-              fail(recv.loc, "unknown name ${recv.ident}")
-            }
+            fail(recv.loc, "unknown name ${recv.ident}")
             return t_int()
           }
           if k = self.known_mods.get(recv.ident), qualifier_ok(recv.ident, self.current_module) {
@@ -6512,10 +6458,6 @@ pub class Checker {
       return check_clone_call(expr, object, cexp)
     }
     if expr.callee == "or" {
-      if b = expr.block {
-        fail(expr.loc, "or does not take a block")
-        return object
-      }
       if expr.args.size == 1 {
         if can_coalesce(object) {
           return coalesce_result(object, expr.args[0], expr.loc, "or")
@@ -6643,10 +6585,6 @@ pub class Checker {
       fail(expr.loc, "expect opens an optional (T?), and ${object.show()} can fail with an error: read it with ?, if-assign, ?? or switch")
       return payload
     }
-    if b = expr.block {
-      fail(expr.loc, "expect takes no block: x.expect(\"why\")")
-      return payload
-    }
     if expr.args.size != 1 {
       for a in expr.args {
         check_expr(a)
@@ -6699,9 +6637,6 @@ pub class Checker {
     ranges: Array(CaseLabel) = []
     has_range = false
     for arm in expr.cases {
-      if arm.labels.size == 0 {
-        fail(arm.loc, "case needs a label")
-      }
       if arm.labels.size > 1 {
         for bl in arm.labels {
           if bl.bind.size > 0 {
@@ -6936,7 +6871,6 @@ pub class Checker {
         return true
       }
     }
-    fail(label.loc, "${label.value_of} has no member ${label.text}")
     false
   }
 
@@ -7247,10 +7181,6 @@ pub class Checker {
       return ty_join(t_int())
     }
     if b = expr.block {
-      if b.params.size != 0 {
-        fail(b.loc, "spawn { } does not take block parameters; use items.parallel")
-        return ty_join(t_int())
-      }
       self.in_task += 1
       saved_loops = self.loop_depth
       self.loop_depth = 0
@@ -7418,88 +7348,6 @@ pub class Checker {
     t_void()
   }
 
-  // Whether a `return` or a postfix `?` appears in body (outside lambdas,
-  // which return from themselves).
-  pub fn leaves_by_return(body: Array(Stmt)): Bool {
-    for st in body {
-      if st.kind == st_return {
-        return true
-      }
-      if leaves_by_return(st.pre) || leaves_by_return(st.then_body) || leaves_by_return(st.else_body) || leaves_by_return(st.body) {
-        return true
-      }
-      if e = st.expr, expr_has_try(e) {
-        return true
-      }
-      if e2 = st.value, expr_has_try(e2) {
-        return true
-      }
-      if e3 = st.cond, expr_has_try(e3) {
-        return true
-      }
-    }
-    false
-  }
-
-  pub fn expr_has_try(e: Expr): Bool {
-    if e.kind == ex_try || e.kind == ex_lambda {
-      return e.kind == ex_try
-    }
-    if e.kind == ex_switch && e.op == tk_return {
-      return leaves_by_return(e.else_body)
-    }
-    if x1 = e.left, expr_has_try(x1) {
-      return true
-    }
-    if x2 = e.right, expr_has_try(x2) {
-      return true
-    }
-    if x3 = e.object, expr_has_try(x3) {
-      return true
-    }
-    if x4 = e.receiver, expr_has_try(x4) {
-      return true
-    }
-    if x5 = e.inner, expr_has_try(x5) {
-      return true
-    }
-    if x6 = e.cond, expr_has_try(x6) {
-      return true
-    }
-    for el in e.elems {
-      if expr_has_try(el) {
-        return true
-      }
-    }
-    for fe in e.field_exprs {
-      if expr_has_try(fe) {
-        return true
-      }
-    }
-    for part in e.parts {
-      if pe = part.expr, expr_has_try(pe) {
-        return true
-      }
-    }
-    for a in e.args {
-      if expr_has_try(a) {
-        return true
-      }
-    }
-    for c in e.cases {
-      if leaves_by_return(c.body) {
-        return true
-      }
-    }
-    if leaves_by_return(e.else_body) {
-      return true
-    }
-    if b = e.block {
-      return leaves_by_return(b.body)
-    }
-    false
-  }
-
   pub fn is_mutex_ty(ty: Ty): Bool {
     is_sync_ty(ty, "Mutex")
   }
@@ -7518,40 +7366,10 @@ pub class Checker {
         fail(b.loc, "sync.Mutex.with takes a lambda of one parameter: m.with (x) { ... }")
         return t_void()
       }
-      if object.ty_args.size != 1 {
-        fail(expr.loc, "Mutex needs one type argument")
-        return t_void()
-      }
+      // std.sync's Mutex(T): one type argument, cell: T, gate: UInt64.
       t = object.ty_args[0]
-      if cell = object.field_named("cell") {
-        if !cell.same_as(t) {
-          fail(expr.loc, "Mutex cell has the wrong type")
-          return t_void()
-        }
-      } else {
-        fail(expr.loc, "Mutex needs a cell field")
-        return t_void()
-      }
-      if gate = object.field_named("gate") {
-        if !gate.is_uint64() {
-          fail(expr.loc, "Mutex needs a gate field")
-          return t_void()
-        }
-      } else {
-        fail(expr.loc, "Mutex needs a gate field")
-        return t_void()
-      }
       dropped = self.with_drop == expr.loc.show()
       self.with_drop = ""
-      if self.try_in.size > 0 && self.try_in != "a lambda whose result type is inferred" && self.try_in != "a spawn block" && self.try_in != "a parallel block" && self.inline_what.size == 0 && !b.paren {
-        // `return` and `?` leave a `with` as they leave the code around
-        // it, which here cannot return (a spawn or parallel block, a
-        // field default): refused there as before.
-        if leaves_by_return(b.body) {
-          fail(b.loc, "return or ? inside sync.Mutex.with inside ${self.try_in}: ${self.try_in} cannot return")
-          return t_void()
-        }
-      }
       refuse_block_param_outer(b, expr.callee)
       self.push_scope()
       bind(b.params[0], t)
@@ -7584,7 +7402,11 @@ pub class Checker {
         result = check_with_body(b, !dropped)
         inline_leave(s)
         if !dropped && !res.is_var() && !self.has_err() {
-          if !ty_assignable(result, res) {
+          if b.body.size == 0 && !res.is_void() {
+            // A written result and nothing to give it: no last
+            // expression to point at.
+            fail(b.loc, "block needs a value")
+          } else if !ty_assignable(result, res) {
             fail(b.body[b.body.size - 1].loc, "the lambda's result is ${res.show()}, its last expression ${result.show()}")
           }
           result = res
@@ -7618,15 +7440,8 @@ pub class Checker {
       fail(expr.loc, "${expr.callee} is internal to the standard library: use sync.Channel(T) and sync.Mutex(T) from std.sync (import std.sync)")
       return t_void()
     }
+    // Called only by std.sync's own code, as it declares them.
     if expr.callee == "avant_gate_new" {
-      if expr.args.size == 0 {
-        if b = expr.block {
-          fail(expr.loc, "avant_gate_new takes no arguments")
-          return t_uint64()
-        }
-        return t_uint64()
-      }
-      fail(expr.loc, "avant_gate_new takes no arguments")
       return t_uint64()
     }
     is_gate = false
@@ -7652,26 +7467,9 @@ pub class Checker {
       is_gate = true
     }
     if is_gate {
-      if expr.args.size == 1 {
-        if b = expr.block {
-          fail(expr.loc, "${expr.callee} takes one UInt64")
-          return t_void()
-        }
-      } else {
-        fail(expr.loc, "${expr.callee} takes one UInt64")
-        return t_void()
-      }
-      got = check_expr_as(expr.args[0], t_uint64())
-      if !got.is_uint64() {
-        fail(expr.args[0].loc, "${expr.callee} expects UInt64")
-        return t_void()
-      }
-      // The gate is a word in its object: the call takes the field, whose
-      // address the lowering passes.
-      a = expr.args[0]
-      if !(a.kind == ex_field || (a.kind == ex_name && a.implicit_field)) {
-        fail(a.loc, "${expr.callee} takes the object's gate field (a UInt64 field holding avant_gate_new())")
-      }
+      // The gate is a word in its object: std.sync passes the field,
+      // whose address the lowering passes.
+      _ = check_expr_as(expr.args[0], t_uint64())
       if expr.callee == "avant_gate_poisoned" {
         return t_bool()
       }
@@ -7692,11 +7490,7 @@ pub class Checker {
       }
       return t_int()
     }
-    if expr.args.size == 0 {
-      if b = expr.block {
-        fail(expr.loc, "join takes no arguments")
-      }
-    } else {
+    if expr.args.size != 0 {
       fail(expr.loc, "join takes no arguments")
     }
     if inner = handle.inner {

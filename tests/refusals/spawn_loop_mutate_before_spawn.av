@@ -1,0 +1,15 @@
+// refused: cannot mutate xs while a spawn using it is running; join first
+// at: 10:7
+// A loop that changes xs before it starts a task capturing xs: the task
+// of the round before may still run when the change is made.
+fn main {
+  xs = [2, 1]
+  h = spawn { 0 }
+  i = 0
+  while i < 2 {
+    xs.push(1)
+    h = spawn { xs.size }
+    i += 1
+  }
+  puts(h.join() ?? -1)
+}
