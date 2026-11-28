@@ -30,14 +30,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The address conversions are called through their plain symbols. With
-   _FORTIFY_SOURCE, glibc 2.42's headers route inet_pton and inet_ntop to
-   __inet_pton_chk and __inet_ntop_chk, which exist only from glibc 2.42,
-   and the runtime is linked into every user program, which must run on
-   glibc 2.38. The fortified forms only check that the destination is as
-   large as the address family needs; both calls below pass destinations
-   sized by the family (struct in_addr, INET6_ADDRSTRLEN with its size). */
-extern int avant_inet_pton(int af, const char *restrict src, void *restrict dst) __asm__("inet_pton");
+/* The address conversion is called through its plain symbol. With
+   _FORTIFY_SOURCE, glibc 2.42's headers route inet_ntop to
+   __inet_ntop_chk, which exists only from glibc 2.42, and the runtime is
+   linked into every user program, which must run on glibc 2.38. The
+   fortified form only checks that the destination is as large as the
+   address family needs; the call below passes INET6_ADDRSTRLEN with its
+   size. */
 extern const char *avant_inet_ntop(int af, const void *restrict src, char *restrict dst,
                                    socklen_t size) __asm__("inet_ntop");
 
@@ -4731,38 +4730,6 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
   return 0;
 }
 
-/* Picks a free loopback port for an ephemeral (0) request: the
- * vendored listen path enables SO_REUSEPORT only for a non-zero
- * port, so every loop must bind a concrete port for all of them to
- * share it. The probe socket is closed before the loops bind; the
- * race window is the usual one for port 0. */
-static int32_t pick_ephemeral_port(const char *host) {
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in addr;
-  socklen_t len = sizeof(addr);
-  int32_t port = 0;
-  if (fd < 0) {
-    return 0;
-  }
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = 0;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (strcmp(host, "127.0.0.1") != 0 && strcmp(host, "localhost") != 0) {
-    struct in_addr ia;
-    _Static_assert(sizeof ia == 4, "an IPv4 address is 4 bytes");
-    if (avant_inet_pton(AF_INET, host, &ia) == 1) {
-      addr.sin_addr = ia;
-    }
-  }
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-      getsockname(fd, (struct sockaddr *)&addr, &len) == 0) {
-    port = (int32_t)ntohs(addr.sin_port);
-  }
-  close(fd);
-  return port;
-}
-
 /* The memory limit of the container the process runs in: the smallest
  * cgroup v2 memory.max from its own cgroup up (or cgroup v1's
  * memory.limit_in_bytes), 0 when there is none. */
@@ -4836,13 +4803,6 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     set_status(1);
     return NULL;
   }
-  if (port == 0) {
-    port = pick_ephemeral_port(host);
-    if (port == 0) {
-      set_status(1);
-      return NULL;
-    }
-  }
   n = loops > 0 ? (int)loops : (int)avant_pool_size_fix();
   if (n < 1) {
     n = 1;
@@ -4872,7 +4832,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     return NULL;
   }
   srv->nloops = n;
-  if (listen_port_taken(host, (int32_t)port, srv)) {
+  if (port != 0 && listen_port_taken(host, (int32_t)port, srv)) {
     free(srv->loops);
     free(srv);
     set_status(1);
