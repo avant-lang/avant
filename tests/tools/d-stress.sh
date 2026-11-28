@@ -13,7 +13,8 @@
 #   stress-env-plain: the plain letters' D' did not set the stress mode;
 #   stress-removed: bin/avant-d-stress is removed after the comparison;
 #   stress-kept: and kept with D_STRESS_KEEP=1;
-#   stress-differ: a D' that differs gives status 1, named;
+#   stress-differ: a D' that differs gives status 1, named, and is kept in
+#     OUT with its first difference (cmp.txt);
 #   stress-build-fails: a failed build gives status 2;
 #   stress-timeout: a build whose tree used more than LETTERS_STRESS_TIMEOUT
 #     seconds of CPU time gives status 2, with the limit's status (124) in the
@@ -94,7 +95,7 @@ say stress-env-plain $? "$(tr '\n' ';' < "$f/calls.txt" 2>/dev/null)"
 
 f=$(fake differ); : > "$f/drift"
 ds "$f" "$w/differ.out"
-[ $rc = 1 ] && grep -q "^d-stress: red at .* (D' built under AVANT_GC_STRESS=1 differs from C'" "$w/differ.out/d-stress.txt"
+[ $rc = 1 ] && grep -q "^d-stress: red at .* (D' built under AVANT_GC_STRESS=1 differs from C'" "$w/differ.out/d-stress.txt" && [ -x "$w/differ.out/avant-d-stress" ] && grep -q '^bytes that differ: ' "$w/differ.out/cmp.txt"
 say stress-differ $? "status $rc; $(head -n 1 "$w/differ.out.log")"
 
 f=$(fake build); : > "$f/fail-stress"
