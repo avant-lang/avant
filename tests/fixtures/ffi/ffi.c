@@ -524,18 +524,18 @@ int32_t ox_run(foreign_cb_t f, int32_t n) {
  * thread's stack: in its guard page (the overflow was caught there), or
  * past it (a frame larger than the guard stepped over it). It ends the
  * program with status 42. ffi_guard_install() is called on the thread
- * that will overflow. */
+ * that will overflow, and reads that thread's stack bounds there: the
+ * handler only compares (pthread_getattr_np allocates and reads
+ * /proc/self/maps for the main thread, which a signal handler must not
+ * do). */
+static uintptr_t ffi_guard_lo;
+static size_t ffi_guard_size;
+
 static void ffi_guard_on_segv(int sig, siginfo_t *si, void *ctx) {
   (void)sig;
   (void)ctx;
-  pthread_attr_t a;
-  void *lo = 0;
-  size_t size = 0, guard = 0;
-  if (pthread_getattr_np(pthread_self(), &a) == 0) {
-    pthread_attr_getstack(&a, &lo, &size);
-    pthread_attr_getguardsize(&a, &guard);
-  }
-  uintptr_t f = (uintptr_t)si->si_addr, l = (uintptr_t)lo;
+  uintptr_t f = (uintptr_t)si->si_addr, l = ffi_guard_lo;
+  size_t guard = ffi_guard_size;
   const char *msg = "fault inside the stack or above it\n";
   if (f >= l - guard && f < l) {
     msg = "fault in the guard page\n";
@@ -548,6 +548,16 @@ static void ffi_guard_on_segv(int sig, siginfo_t *si, void *ctx) {
 }
 
 void ffi_guard_install(void) {
+  pthread_attr_t a;
+  void *lo = 0;
+  size_t size = 0, guard = 0;
+  if (pthread_getattr_np(pthread_self(), &a) == 0) {
+    pthread_attr_getstack(&a, &lo, &size);
+    pthread_attr_getguardsize(&a, &guard);
+    pthread_attr_destroy(&a);
+  }
+  ffi_guard_lo = (uintptr_t)lo;
+  ffi_guard_size = guard;
   stack_t ss;
   ss.ss_sp = malloc(1 << 16);
   ss.ss_size = 1 << 16;
