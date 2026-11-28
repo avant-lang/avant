@@ -47,13 +47,26 @@ tar -C "$work/src" -xJf "$work/re2c.tar.xz"
 (
   cd "$work/build"
   t=$(now)
+  # `RM` is a variable configure and libtool read as the command that removes
+  # files: a caller's `RM` (a directory, a path that is not rm) makes configure
+  # print `Is a directory` and still exit 0 without a Makefile, and the build
+  # then stops at make's `No targets specified`, a message that names nothing
+  # of the cause. The build never takes the caller's.
+  unset RM
   # Only re2c (C) is built; the other language front ends are on by default.
   "$work/src/re2c-$RE2C_VERSION/configure" --quiet --disable-dependency-tracking \
     --disable-dlang --disable-golang --disable-haskell --disable-java --disable-js \
     --disable-ocaml --disable-python --disable-rust --disable-swift --disable-vlang \
     --disable-zig \
     CFLAGS="-O2 -ffile-prefix-map=$work=/re2c" CXXFLAGS="-O2 -ffile-prefix-map=$work=/re2c" > "$work/configure.log" 2>&1 || {
-    cat "$work/configure.log" >&2
+    echo "build-re2c: configure failed; the end of its log:" >&2
+    tail -40 "$work/configure.log" >&2
+    exit 1
+  }
+  # A configure that exits 0 and leaves no Makefile failed all the same.
+  [ -f Makefile ] || {
+    echo "build-re2c: configure left no Makefile; the end of its log:" >&2
+    tail -40 "$work/configure.log" >&2
     exit 1
   }
   lap configure "$t"; t=$(now)

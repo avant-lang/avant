@@ -146,7 +146,7 @@
 #
 # Output files in GATE_OUT (L is b and c-llvm, and c-llvm-gc, or one
 # c-llvm-gc-SLUG per environment of a list, under GATE_GC_ENV):
-# build-runtime.log,
+# build-runtime.log, exports.txt (tools/exports-count.sh's line),
 # build-L.log and time-build-L.txt; suite-L.log, junit-L.xml, time-L.txt;
 # {before,after}-L.{tmp,repo} snapshots and the new-/gone- differences;
 # readme-check.log, readme-links.log, contributing-check.log,
@@ -274,6 +274,13 @@ letters runtime > "$out/build-runtime.log" 2>&1 || { fail "runtime build failed 
 # libclang is missing, so the gate stops here with that reason rather
 # than in the suite.
 [ -x runtime/build/avant-bind ] || { fail "avant-bind was not built: $(grep 'skipped avant-bind' "$out/build-runtime.log" | tail -n 1 | sed 's/^runtime\/build.sh: //') (build-runtime.log)"; finish; }
+# The runtime object's global symbols against runtime/avant_rt.exports,
+# counted (tools/exports-count.sh): the build already stops on a difference,
+# and this puts what it checked in the summary.
+if [ -f runtime/build/avant_rt.o ] && [ -f runtime/avant_rt.exports ] && [ -f tools/exports-count.sh ]; then
+  if sh tools/exports-count.sh > "$out/exports.txt" 2>&1 < /dev/null; then echo "gate: $(tail -n 1 "$out/exports.txt")" | tee -a "$out/summary.txt"
+  else fail "avant_rt.o's globals differ from avant_rt.exports (exports.txt)"; finish; fi
+fi
 letters b > "$out/build-b.log" 2>&1 || { fail "B build failed (rc=$?)"; finish; }
 
 build_c() {

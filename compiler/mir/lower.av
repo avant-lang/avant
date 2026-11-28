@@ -242,6 +242,24 @@ pub class MirCov {
   pub lam_index: Hash(String, Int) = Hash(String, Int).new()
 }
 
+// The directory that holds the lib/ the program's standard library modules
+// were loaded from ("" when it imports none): the parent of the lib/ whose
+// std/ a module named std.NAME ends in. The compiler's build record can name
+// the lib/ of one tree and the runtime of another, and the Avant root then
+// is not where the standard library was found; a std file's name in a dump
+// is still lib/std/NAME.av.
+fn lower_std_base(program: Program): String {
+  for m in program.mods {
+    if m.name.starts_with("std.") {
+      suffix = "/lib/${m.name.replace(".", "/")}.av"
+      if m.path.ends_with(suffix) {
+        return m.path[..m.path.size - suffix.size]
+      }
+    }
+  }
+  ""
+}
+
 pub class MirLower {
   pub lw_m: MModule
   pub lw_b: MirBuilder
@@ -249,6 +267,7 @@ pub class MirLower {
   pub lw_syms: SymbolTable
   lw_root_dir: String = ""
   lw_avant_root: String = ""
+  lw_std_base: String = ""
   lw_err: String = ""
   pub lw_fn_syms: Hash(String, String)
   // A constructor's resolved name (`ty_owned_symbol(t, "new")`) to its
@@ -300,6 +319,7 @@ pub class MirLower {
     self.lw_syms = symbols
     self.lw_root_dir = root_dir
     self.lw_avant_root = avant_root
+    self.lw_std_base = lower_std_base(program)
     self.lw_err = ""
     self.lw_fn_syms = Hash(String, String).new()
     self.lw_ctor_cls = Hash(String, Int).new()
@@ -381,13 +401,17 @@ pub class MirLower {
   }
 
   // ---- locations (9): the file table holds paths relative to the root
-  // source's directory, else to the Avant root, else as given.
+  // source's directory, else to the Avant root, else (a standard library
+  // file) to the directory of the lib/ the loader found, else as given.
   pub fn rel_path(path: String): String {
     if self.lw_root_dir.size > 0 && path.starts_with("${self.lw_root_dir}/") {
       return path[self.lw_root_dir.size + 1..]
     }
     if self.lw_avant_root.size > 0 && path.starts_with("${self.lw_avant_root}/") {
       return path[self.lw_avant_root.size + 1..]
+    }
+    if self.lw_std_base.size > 0 && path.starts_with("${self.lw_std_base}/lib/") {
+      return path[self.lw_std_base.size + 1..]
     }
     path
   }

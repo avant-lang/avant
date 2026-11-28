@@ -20,7 +20,15 @@
 #             row, or a changed golden of its STEM, selects the row's TEST,
 #             as examples/http.av selects test_goldens.av); test_examples.av
 #             for a changed examples/STEM.av or tests/expected/STEM.out
-#             when tests/expected/STEM.out exists (the example it runs).
+#             when tests/expected/STEM.out exists (the example it runs);
+#             a changed tests/fixtures/**.av or examples/*.av that has a run
+#             golden (tests/goldens/runs/KEY.out, KEY the path without
+#             tests/ and .av), or a changed such golden, also runs that
+#             program through tools/run-goldens.sh (one shared run, `SHORT
+#             goldens`): a test file that prints a fixture's output does not
+#             compare the golden, so a stale golden stayed through a whole
+#             range; the cell then ends `; goldens: N same, M different:
+#             KEYS` (`goldens FAILED (rc=N)` and a red row when one differs)
 #             Only tests/cases/test_*.av files run (a helper beside them,
 #             such as harness.av, is not a test). With a test map
 #             (tools/test-map.sh) also every test file whose run executed a
@@ -41,7 +49,14 @@
 #             message moved, by name, and their count
 #   langarena the 50 LangArena programs as the harness stitches them (the
 #             base cache's LangArena part) through `__emit-ll`: the moved
-#             ones, by name. The base's side is the base compiler on this
+#             ones, by name. LL_LA_CPU=v3 (any level `--cpu` takes) takes
+#             them, and the base cache's part they are compared with, at
+#             that x86-64 level (`__emit-ll --cpu=v3`: LangArena builds at v3,
+#             and the tile's shape depends on the level), so the column
+#             shows the shape the counts below run; unset, the compiler's
+#             default level, as every earlier run; the corpus column stays at
+#             the default level. A base whose compiler does not know the
+#             option refuses every program (its part reads refused.txt). The base's side is the base compiler on this
 #             checkout's langarena/; when the base compiler refuses some of
 #             those programs (this checkout's harness, or its tasks, use a
 #             name or a spelling the base does not know, such as a helper
@@ -125,7 +140,48 @@
 # `ledger run` around the script, as before). Stdin from /dev/null.
 # Status 0 when every commit's tests passed and every counted program kept
 # its output, 1 otherwise, 2 on a usage error.
+#
+# A commit that does not build (its row reads `build failed`, the log in
+# OUT/NN-SHORT/letters.log) does not end the run: the next commits go on
+# against the last commit that built (its corpus, LangArena and count state
+# stay), and the first row after it that builds says in its C' cell which
+# commits did not and which built commit it is compared with (`rebuilt, built
+# over a broken SHORT`). The status is 1.
+#
+#   sh tools/change-check.sh --build [STEPS...]
+#
+# An integration's merge can build on neither side's own check: two branches
+# that each build and merge without a textual conflict can still call what
+# the other removed. Before the merge is committed (the merged tree in the
+# work tree: `git merge --no-commit`), this builds that tree once in the
+# checkout it is run from, `sh tools/letters.sh STEPS` (default `b c-llvm`,
+# `runtime b c-llvm` when the merge changes runtime/, tools/bind.c or
+# tools/build-llvm.sh against HEAD; about a minute without the runtime): the
+# fix for a call to a removed name goes into the merge commit, not into a
+# later one. One shared run through CC_RUNNER when it is set (`change-check:
+# merged build`); prints `ok: the merged tree builds (STEPS)` and exits 0, or
+# `build failed (the log's last lines)` and exits 1.
 set -u
+
+# --build [STEPS...]: the merged work tree's build (above).
+if [ "${1:-}" = --build ]; then
+  shift
+  steps="$*"
+  if [ -z "$steps" ]; then
+    steps="b c-llvm"
+    git diff --name-only HEAD -- runtime tools/bind.c tools/build-llvm.sh < /dev/null 2> /dev/null | grep -q . && steps="runtime b c-llvm"
+  fi
+  bl=$(mktemp "${TMPDIR:-/tmp}/change-check-build.XXXXXX") || exit 2
+  # shellcheck disable=SC2086
+  if [ -n "${CC_RUNNER:-}" ]; then
+    $CC_RUNNER --step "change-check: merged build" --kind "${CC_RUN_KIND:-new}" -- sh -c 'exec timeout -k 10 1500 sh tools/letters.sh "$@"' cc-build $steps < /dev/null > "$bl" 2>&1
+  else timeout -k 10 1500 sh tools/letters.sh $steps < /dev/null > "$bl" 2>&1; fi
+  rc=$?
+  if [ $rc -eq 0 ]; then echo "ok: the merged tree builds ($steps)"
+  else echo "build failed (rc=$rc, letters: $steps):"; tail -n 8 "$bl"; fi
+  rm -f "$bl"
+  exit $((rc != 0))
+fi
 
 # --static WORK DIR: the static column of one commit, run in its work tree
 # (one shared run through the runner); prints `ok`, `-` or `RED: ...`.
@@ -273,6 +329,8 @@ ptree=$(git rev-parse "$first^^{tree}"); pcommit=$(git rev-parse "$first^")
 # vtree, vcommit: the build the rows so far left (ptree, pcommit, the work
 # tree's actual C', fall behind it after a reused row).
 vtree=$ptree; vcommit=$pcommit
+# The commits of this run that did not build since the last that did.
+broken=""
 
 touched() { # the changed paths on stdin -> test files of the work tree
   while IFS= read -r p; do
@@ -331,7 +389,7 @@ for c in $commits; do
   # seed compiler and the tools that compute it.
   ctree=$(git rev-parse "$c^{tree}")
   rkey=$({ echo "change-check row 1"; echo "$ctree"; git rev-parse "$c^^{tree}"; echo "$vtree"; echo "seeds $seeds"
-    echo "map ${tmap:-none} $(sed -n 's/^tree: //p' "${tmap:-/nonexistent}/MANIFEST" 2> /dev/null)"; echo "la $lap $blap"
+    echo "map ${tmap:-none} $(sed -n 's/^tree: //p' "${tmap:-/nonexistent}/MANIFEST" 2> /dev/null)"; echo "la $lap $blap ${LL_LA_CPU:-}"
     cat "$out/state/corpus.tsv" "$out/state/la.tsv" "$out/state/ins.tsv" | sha256sum
     for x in change-check.sh la-count.sh ll-digests.sh test-map.sh la-run.c letters.sh; do sha256sum < "$here/$x" 2> /dev/null; done
     sha256sum < "$seed_abs/avant" 2> /dev/null; sha256sum < "$root/bin/re2c" 2> /dev/null; } | sha256sum | cut -c1-64)
@@ -371,7 +429,14 @@ for c in $commits; do
     rsteps="b c-llvm"
     [ -n "$(git diff --name-only "$ptree" "$ctree" -- runtime tools/bind.c tools/build-llvm.sh)" ] && rsteps="runtime b c-llvm"
     echo "letters: $rsteps" > "$d/letters.log"
-    rn "$short build" sh -c 'cd "$1" && shift && exec timeout -k 10 1500 sh tools/letters.sh "$@"' cc-build "$work" $rsteps < /dev/null >> "$d/letters.log" 2>&1 || { echo "| $short | $subj | $(wc -l < "$d/changed.txt") | build failed | | | | | | |" >> "$out/table.md"; bad=1; break; }
+    if ! rn "$short build" sh -c 'cd "$1" && shift && exec timeout -k 10 1500 sh tools/letters.sh "$@"' cc-build "$work" $rsteps < /dev/null >> "$d/letters.log" 2>&1; then
+      # The run goes on: the state stays the last built commit's, and the
+      # next commit's build starts from it (ptree is that commit's tree).
+      line="| $short | $subj | $(wc -l < "$d/changed.txt") | build failed ($(basename "$d")/letters.log) | | | | | | $(secs "$t0" "$(now)") s |"
+      echo "$line" >> "$out/table.md"; echo "$line"
+      bad=1; broken="$broken${broken:+ }$short"
+      continue
+    fi
     ptree=$ctree; pcommit=$c
   else rebuilt=no; fi
   runtime_moved=no
@@ -383,7 +448,7 @@ for c in $commits; do
     { grep -F -x -f "$d/list.txt" "$d/changed.txt"; cut -f1 "$out/state/corpus.tsv" | LC_ALL=C sort > "$d/known.txt"; LC_ALL=C comm -23 "$d/list.txt" "$d/known.txt"; } | LC_ALL=C sort -u > "$d/compile.txt"
   fi
   : > "$d/new.tsv"
-  [ -s "$d/compile.txt" ] && rn "$short corpus" sh "$here/ll-digests.sh" "$work" "$d/compile.txt" "$d/new.tsv" < /dev/null 2>> "$log"
+  [ -s "$d/compile.txt" ] && rn "$short corpus" env LL_CPU= sh "$here/ll-digests.sh" "$work" "$d/compile.txt" "$d/new.tsv" < /dev/null 2>> "$log"
   # The commit's corpus state: the recompiled rows, the rest carried over, the removed dropped.
   awk -F'\t' 'FILENAME == ARGV[1] { n[$1] = $0; next } FILENAME == ARGV[2] { if ($1 in n) print n[$1]; else print; next }' \
     "$d/new.tsv" "$out/state/corpus.tsv" > "$d/carried.tsv"
@@ -403,7 +468,7 @@ for c in $commits; do
   # LangArena: after a rebuild, the stitched programs again.
   if [ $rebuilt = yes ]; then
     ls "$lap/avant/langarena/tmp" | grep '\.av$' | grep -v '\.cfg\.av$' | LC_ALL=C sort > "$d/la-list.txt"
-    rn "$short langarena" sh "$here/ll-digests.sh" "$work" "$d/la-list.txt" "$d/la.tsv" "$lap/avant/langarena/tmp" < /dev/null 2>> "$log"
+    rn "$short langarena" env LL_CPU="${LL_LA_CPU:-}" sh "$here/ll-digests.sh" "$work" "$d/la-list.txt" "$d/la.tsv" "$lap/avant/langarena/tmp" < /dev/null 2>> "$log"
     cmpr "$out/state/la.tsv" "$d/la.tsv" > "$d/la.txt"
     cp "$d/la.tsv" "$out/state/la.tsv"
   else : > "$d/la.txt"; fi
@@ -468,6 +533,32 @@ EOF
     [ -n "$tmap" ] && tests="$tests; by the map, $(wc -l < "$d/tests-map.txt") ($(wc -l < "$d/tests-maponly.txt") more): $(sn "$d/tests-maponly.txt")"
     [ $trc -eq 0 ] || { rowbad=1; tests="FAILED (rc=$trc) $tests"; }
   fi
+  # The run goldens of the changed programs: a changed tests/fixtures/**.av
+  # or examples/*.av that has a golden (tests/goldens/runs/KEY.out), or a
+  # changed golden of one, runs that program through tools/run-goldens.sh.
+  : > "$d/goldens.txt"
+  if [ -f "$work/tools/run-goldens.sh" ]; then
+    while IFS= read -r p; do
+      case "$p" in
+        tests/goldens/runs/*.out|tests/goldens/runs/*.err) k=${p#tests/goldens/runs/}; k=${k%.*}
+          case "$k" in examples/*) g=$k.av ;; fixtures/*) g=tests/$k.av ;; *) continue ;; esac ;;
+        examples/*.av) g=$p; k=${p%.av} ;;
+        tests/fixtures/*.av) g=$p; k=${p#tests/}; k=${k%.av} ;;
+        *) continue ;;
+      esac
+      [ -f "$work/$g" ] && [ -f "$work/tests/goldens/runs/$k.out" ] && echo "$g"
+    done < "$d/changed.txt" | LC_ALL=C sort -u > "$d/goldens.txt"
+  fi
+  if [ -s "$d/goldens.txt" ]; then
+    # shellcheck disable=SC2046
+    rn "$short goldens" sh -c 'cd "$1" && o=$2 && shift 2 && exec env -u AVANT_COMPILER -u AVANT_BACKEND GOLDEN_OUT="$o" GOLDEN_JOBS=4 timeout -k 10 1800 sh tools/run-goldens.sh "$@"' cc-goldens "$work" "$d/goldens" $(cat "$d/goldens.txt") < /dev/null > "$d/goldens.log" 2>&1
+    grc=$?
+    gnames=$(sed 's#^tests/##; s#\.av$##' "$d/goldens.txt" | tr '\n' ' ' | sed 's/ $//')
+    gsum=$(sed -n 's/^\([0-9]* same, [0-9]* different\).*/\1/p' "$d/goldens.log" | tail -n 1)
+    gcell="goldens: ${gsum:-no summary}: $gnames"
+    [ $grc -eq 0 ] || { rowbad=1; gcell="goldens FAILED (rc=$grc): ${gsum:-no summary}: $gnames"; }
+    case "$tests" in "none matched") tests=$gcell ;; *) tests="$tests; $gcell" ;; esac
+  fi
   names() { # FILE: "N: a, b" (at most 6 names)
     n=$(wc -l < "$1")
     if [ "$n" -eq 0 ]; then echo 0; else echo "$n: $(head -n 6 "$1" | sed 's/^changed .*) //; s/^[^ ]* //; s/^[^ ]*->[^ ]* //' | tr '\n' ',' | sed 's/,$//; s/,/, /g')$([ "$n" -gt 6 ] && echo ", ...")"; fi
@@ -476,7 +567,12 @@ EOF
   static=$(rn "$short static" sh "$here/change-check.sh" --static "$work" "$d" < /dev/null 2>> "$log") || rowbad=1
   [ -n "$static" ] || static="? (run.log)"
   la_col=$( [ $rebuilt = yes ] && names "$d/la.txt" || echo "- (no rebuild)")
-  cells="| $short | $subj | $(wc -l < "$d/changed.txt") | $([ $rebuilt = yes ] && echo rebuilt || echo kept) | $tests | $(names "$d/corpus.txt") | $la_col | $ins | $static |"
+  cc_col=$([ $rebuilt = yes ] && echo rebuilt || echo kept)
+  if [ -n "$broken" ]; then
+    cc_col="$cc_col, built over a broken $broken (against $(git rev-parse --short=8 "$vcommit"))"
+    broken=""
+  fi
+  cells="| $short | $subj | $(wc -l < "$d/changed.txt") | $cc_col | $tests | $(names "$d/corpus.txt") | $la_col | $ins | $static |"
   line="$cells $(secs "$t0" "$(now)") s |"
   echo "$line" >> "$out/table.md"
   echo "$line"

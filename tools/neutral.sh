@@ -57,6 +57,14 @@
 # comparable: the base refuses N of M (first message: ...)`; the sources
 # corpus is judged as ever.
 #
+# LL_LA_CPU=LEVEL (baseline, v2, v3, v4, native; both forms): corpus 2's
+# programs, the stitched LangArena ones, are taken at that x86-64 level
+# (`__emit-ll --cpu=LEVEL`; LangArena builds them at v3, and the tile's shape
+# depends on the level), the sources corpus at the default level as ever.
+# Both compilers must accept the option, and the cache entry's LangArena part
+# must be one made under the same LL_LA_CPU (tools/base-cache.sh --la). Unset,
+# every digest is what it was.
+#
 # NEUTRAL_CHANGED=FILE (both forms): FILE lists the paths the change being
 # judged edited, one per line (`git diff --name-only BASE HEAD`). A program
 # in it (compiler/main.av too when a compiler/ path is in it) that reads
@@ -69,13 +77,14 @@ if [ "${1:-}" = --one ]; then
   # through xargs). KIND is src or la.
   kind=$2 f=$3
   k=$(echo "$f" | tr '/.' '__')
+  cpu=""
   if [ "$kind" = la ]; then
-    wa=$LA wb=$LA src=$f
+    wa=$LA wb=$LA src=$f cpu=${LL_LA_CPU:-}
   else
     wa=$BW wb=$NW src=$f
   fi
   if [ "$kind" = la ] || [ -e "$BW/$f" ]; then
-    (cd "$wa" && env -u AVANT_ROOT timeout -k 5 300 "$BW/bin/avant-c-llvm" __emit-ll "$src" "$OUT/a/$k.ll" > "$OUT/a/$k.log" 2>&1 < /dev/null; echo $? > "$OUT/a/$k.rc")
+    (cd "$wa" && env -u AVANT_ROOT timeout -k 5 300 "$BW/bin/avant-c-llvm" __emit-ll "$src" "$OUT/a/$k.ll" ${cpu:+"--cpu=$cpu"} > "$OUT/a/$k.log" 2>&1 < /dev/null; echo $? > "$OUT/a/$k.rc")
     if [ "$kind" = src ]; then
       [ -e "$OUT/a/$k.ll" ] && sed -i "s#$BW#$NW#g" "$OUT/a/$k.ll"
       sed -i "s#$BW#$NW#g" "$OUT/a/$k.log"
@@ -83,7 +92,7 @@ if [ "${1:-}" = --one ]; then
   else
     echo new > "$OUT/a/$k.rc"; : > "$OUT/a/$k.log"
   fi
-  (cd "$wb" && env -u AVANT_ROOT timeout -k 5 300 "$NW/bin/avant-c-llvm" __emit-ll "$src" "$OUT/b/$k.ll" > "$OUT/b/$k.log" 2>&1 < /dev/null; echo $? > "$OUT/b/$k.rc")
+  (cd "$wb" && env -u AVANT_ROOT timeout -k 5 300 "$NW/bin/avant-c-llvm" __emit-ll "$src" "$OUT/b/$k.ll" ${cpu:+"--cpu=$cpu"} > "$OUT/b/$k.log" 2>&1 < /dev/null; echo $? > "$OUT/b/$k.rc")
   ra=$(cat "$OUT/a/$k.rc"); rb=$(cat "$OUT/b/$k.rc")
   if [ "$ra" = new ]; then
     echo "new $f"; rm -f "$OUT/b/$k.ll"
@@ -140,11 +149,11 @@ compare() {
 }
 if [ $cached = 1 ]; then
   # NEW's side compiled; a difference's .ll kept in OUT/b.
-  LL_JOBS=$jobs LL_KEEP="$OUT/b/keep" sh "$here/ll-digests.sh" "$NW" "$OUT/list.txt" "$OUT/b.tsv" < /dev/null
+  LL_CPU= LL_JOBS=$jobs LL_KEEP="$OUT/b/keep" sh "$here/ll-digests.sh" "$NW" "$OUT/list.txt" "$OUT/b.tsv" < /dev/null
   cat "$BW/ll.tsv" "$lap/tasks.tsv" | LC_ALL=C sort > "$OUT/a.tsv"
   compare "$OUT/a.tsv" "$OUT/b.tsv" > "$OUT/result.txt"
   ls "$lap/avant/langarena/tmp" | grep -v '\.cfg\.av$' | grep '\.av$' | LC_ALL=C sort > "$OUT/la-list.txt"
-  LL_JOBS=$jobs LL_KEEP="$OUT/b/keep-la" sh "$here/ll-digests.sh" "$NW" "$OUT/la-list.txt" "$OUT/la-b.tsv" "$lap/avant/langarena/tmp" < /dev/null
+  LL_CPU=${LL_LA_CPU:-} LL_JOBS=$jobs LL_KEEP="$OUT/b/keep-la" sh "$here/ll-digests.sh" "$NW" "$OUT/la-list.txt" "$OUT/la-b.tsv" "$lap/avant/langarena/tmp" < /dev/null
   compare "$lap/ll.tsv" "$OUT/la-b.tsv" > "$OUT/la-result.txt"
   # The programs the base's C' refuses and NEW's compiles (the part's
   # refused.txt: NEW's harness writes its tasks in a spelling the base does
