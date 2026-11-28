@@ -859,6 +859,9 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   if rt = recv.ty {
     name = "${rt.show_bare()}.${name}"
   }
+  if lw.lw_hold_verdicts.has("${lw.site_text(e.loc)} ${e.callee} ${e.ident}") {
+    name = "${name} (a proven check failed: the types said this call cannot reach the array that holds its receiver, compiler/mir/lower_fn.av prewalk_hold; a defect of the compiler, not of the program)"
+  }
   hargs: Array(MOperand) = []
   hargs.push(slot)
   hargs.push(lw.elem_size(aty))

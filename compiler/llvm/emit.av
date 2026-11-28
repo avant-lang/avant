@@ -829,6 +829,11 @@ fn ll_bounds(e: LlEmit, st: MStmt) {
   n = e.value(st.args[1])
   c = e.tmp()
   e.line("${c} = icmp uge ${e.llt(ity)} ${i}, ${n}")
+  if st.args.size == 3 {
+    // A verdict check (mir/ir.av mir_verdict_check): its own trap.
+    ll_verdict_trap(e, c, st.args[2])
+    return
+  }
   oob = e.part("oob")
   ok = e.part("ok")
   e.line("br i1 ${c}, label %${oob}, label %${ok}")
@@ -1318,6 +1323,9 @@ fn ll_rvalue(e: LlEmit, r: MRvalue, pt: Int): String {
         return ll_cmp(e, r.op, ty, x, y)
       }
       if k == mrk_checked {
+        if mir_rv_verdict(r) {
+          return ll_checked_verdict(e, r.op, ty, x, y, r.ops[0])
+        }
         return ll_checked(e, r.op, ty, x, y)
       }
       return ll_binary(e, r.op, ty, x, y)
@@ -1600,6 +1608,77 @@ fn ll_trap_stubs(e: LlEmit) {
     o.push_str("define internal void ${ll_stub(e, "#td")}(i32 %s) #1 {\n")
     o.push_str("  call void @avant_trap_div_zero_in(i32 %s)\n  unreachable\n}\n\n")
   }
+}
+
+// A verdict check's trap (mir/ir.av, verdict checks): when c holds, the
+// runtime's trap with the check's text and the statement's site, from a
+// block of its own. Only the checked mode emits one, so its cost stays
+// out of every other build.
+fn ll_verdict_trap(e: LlEmit, c: String, text: MOperand) {
+  fail = e.part("verdict")
+  ok = e.part("verdict.ok")
+  e.line("br i1 ${c}, label %${fail}, label %${ok}")
+  e.block(fail)
+  keep = e.ov_ty
+  t = e.value(text)
+  e.ov_ty = keep
+  e.need("avant_trap_const_at")
+  e.line("call void @avant_trap_const_at(ptr ${t}, i32 ${e.site_ref()})")
+  e.line("unreachable")
+  e.block(ok)
+}
+
+// An overflow-checked operation kept as a verdict check: the plain
+// operation's value, and the verdict trap when it overflows, divides by
+// zero, or divides the least value by -1 (a % that the checker proved
+// safe is plain `srem` in the base build, where that pair is undefined).
+fn ll_checked_verdict(e: LlEmit, op: Int, ty: Int, x: String, y: String, text: MOperand): String {
+  lt = e.llt(ty)
+  signed = e.ts.is_signed_int(ty)
+  s = ll_pick(signed, "s", "u")
+  if op == mop_add || op == mop_sub || op == mop_mul {
+    name = "add"
+    if op == mop_sub {
+      name = "sub"
+    } else if op == mop_mul {
+      name = "mul"
+    }
+    pair = "{ ${lt}, i1 }"
+    e.need_intrinsic("declare ${pair} @llvm.${s}${name}.with.overflow.${lt}(${lt}, ${lt})")
+    r = e.tmp()
+    e.line("${r} = call ${pair} @llvm.${s}${name}.with.overflow.${lt}(${lt} ${x}, ${lt} ${y})")
+    o = e.tmp()
+    e.line("${o} = extractvalue ${pair} ${r}, 1")
+    ll_verdict_trap(e, o, text)
+    v = e.tmp()
+    e.line("${v} = extractvalue ${pair} ${r}, 0")
+    return v
+  }
+  z = e.tmp()
+  e.line("${z} = icmp eq ${lt} ${y}, 0")
+  if signed {
+    min = "-2147483648"
+    mt = e.ts.get(ty)
+    if mt.bits == 64 {
+      min = "-9223372036854775808"
+    } else if mt.bits == 8 {
+      min = "-128"
+    }
+    m1 = e.tmp()
+    e.line("${m1} = icmp eq ${lt} ${x}, ${min}")
+    m2 = e.tmp()
+    e.line("${m2} = icmp eq ${lt} ${y}, -1")
+    mm = e.tmp()
+    e.line("${mm} = and i1 ${m1}, ${m2}")
+    zz = e.tmp()
+    e.line("${zz} = or i1 ${z}, ${mm}")
+    z = zz
+  }
+  ll_verdict_trap(e, z, text)
+  name = ll_pick(op == mop_div, ll_pick(signed, "sdiv", "udiv"), ll_pick(signed, "srem", "urem"))
+  t = e.tmp()
+  e.line("${t} = ${name} ${lt} ${x}, ${y}")
+  t
 }
 
 fn ll_checked(e: LlEmit, op: Int, ty: Int, x: String, y: String): String {

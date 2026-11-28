@@ -1400,7 +1400,7 @@ fn lv_freezes(lp: LvLoop, hs: Array(Int)): Array(Int) {
   out
 }
 
-fn lv_version(lp: LvLoop, terms: LvTerms): Int {
+fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
   f = lp.f
   n0 = f.blocks.size
   hdr = lp.header
@@ -1545,12 +1545,29 @@ fn lv_version(lp: LvLoop, terms: LvTerms): Int {
       while j < keep_to {
         if !lp.removed[b][j] {
           dst.stmts.push(lv_stmt_copy(src.stmts[j]))
+        } else if m.verdicts {
+          // The checked mode: a removed check stays as its verdict
+          // check, and the size read it reads stays with it.
+          st = src.stmts[j]
+          if st.kind == msk_check_bounds {
+            dst.stmts.push(mir_verdict_of(m, st, mir_by_versioning()))
+          } else {
+            dst.stmts.push(lv_stmt_copy(st))
+          }
         }
         j += 1
       }
       if fskip[b] {
         // The freeze test, done by the guard: on to the store.
         if t = src.term {
+          if m.verdicts {
+            // The checked mode: the test stays, as a verdict check.
+            w_st = lv_stmt_copy(src.stmts[keep_to])
+            f_st = lv_stmt_copy(src.stmts[keep_to + 1])
+            dst.stmts.push(w_st)
+            dst.stmts.push(f_st)
+            dst.stmts.concat(mir_verdict_false(m, f, t.loc, mir_stmt_def(f_st), "an array proven not frozen is frozen", mir_by_versioning()))
+          }
           dst.term = lv_goto(t.loc, map[t.targets[1]])
         }
       } else if t = src.term {
@@ -1652,7 +1669,7 @@ fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: 
     return -1
   }
   g0 = f.blocks.size
-  copy = lv_version(lp, terms)
+  copy = lv_version(m, lp, terms)
   recs.push(TlRec.new(g0, copy, hdr))
   copy
 }
@@ -1755,7 +1772,7 @@ fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool,
       while j < blk.stmts.size {
         st = blk.stmts[j]
         data = st.kind == msk_call && st.callee == "avant_str_data" && st.args.size == 2 && st.dest >= 0 && !lv_has(again, st.dest) && (quiet || reformable)
-        if data || (st.kind == msk_call && (st.callee == "avant_str_size" || st.callee == "avant_str_view_test") && st.args.size == 1 && st.dest >= 0) {
+        if (data || (st.kind == msk_call && (st.callee == "avant_str_size" || st.callee == "avant_str_view_test") && st.args.size == 1 && st.dest >= 0)) && !mir_is_verdict_local(f, st.dest) {
           v = lv_local(st.args[0])
           if v >= 0 && !def_in[v] && !addr[v] && f.locals[v].ty == mt_str {
             k = 0
@@ -1800,6 +1817,28 @@ fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool,
             r = MRvalue.new(mrk_use)
             r.a = lv_copy_local(held[k])
             blk.stmts[j] = lv_assign(st.loc, st.dest, r)
+            if m.verdicts {
+              // The checked mode: the call stays, into a local of its
+              // own, compared with the held value, before the copy.
+              t = mir_verdict_local(f, f.locals[st.dest].ty)
+              vc = MStmt.new(msk_call, st.loc)
+              vc.dest = t
+              vc.callee = st.callee
+              vc.args.concat(st.args)
+              vc.collects = false
+              vs: Array(MStmt) = [vc]
+              vs.concat(mir_verdict_same(m, f, st.loc, t, held[k], "a string's size, view test or bytes' address proven unchanged since it was read changed", mir_by_strings()))
+              ns: Array(MStmt) = []
+              for q in 0..j {
+                ns.push(blk.stmts[q])
+              }
+              ns.concat(vs)
+              for q in j..blk.stmts.size {
+                ns.push(blk.stmts[q])
+              }
+              blk.stmts = ns
+              j += vs.size
+            }
           }
         }
         j += 1
@@ -1953,13 +1992,17 @@ pub fn mir_loop_pass(m: MModule) {
   keep = mir_lv_summary(m)
   pure = mir_tile_pure(m)
   coll = mir_lv_collects(m)
+  vm: MModule? = nil
+  if m.verdicts {
+    vm = m
+  }
   for f in m.funcs {
     if f.kind == mfk_unset && f.blocks.size > 1 {
       recs: Array(TlRec) = []
       lv_func(m, f, keep, recs)
       if recs.size >= 1 {
         lps = mir_lv_loops(f)
-        if mir_tile_func(f, recs, lps.headers, lps.bodies, m.cpu, pure) {
+        if mir_tile_func(f, recs, lps.headers, lps.bodies, m.cpu, pure, vm) {
           lv_declare(m, "avant_tile_fit")
         }
       }

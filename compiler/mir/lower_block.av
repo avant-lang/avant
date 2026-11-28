@@ -344,7 +344,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
   head = b.block()
@@ -381,7 +381,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   res = b.temp(mt_bool)
   b.assign(b.pl(res), b.rv_use(b.c_bool(!is_any)))
   i = b.temp(mt_i32)
@@ -821,7 +821,7 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
   i = b.temp(mt_i32)
@@ -893,7 +893,7 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   // The best element so far, as the result (nil until the first).
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
@@ -981,7 +981,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.at(e.loc)
   lw.frozen_check(h, mir_frozen_delete_if(), e.loc)
   lw.walk_reorder_check(h, mir_frozen_delete_if(), e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e), h, e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   w = b.temp(mt_i32)
   b.assign(b.pl(w), b.rv_use(b.c_i32(0)))
   i = b.temp(mt_i32)

@@ -255,7 +255,7 @@ pub fn (lw: MirLower) lower_str_binary(e: Expr, l: Expr, r: Expr): MOperand {
 // `ptr u8` used at once.
 pub fn (lw: MirLower) lower_str_index(e: Expr, arr: Expr, ix: Expr): MOperand {
   b = lw.lw_b
-  i = lw.snap(lw.lower_expr(ix), arr)
+  i = lw.snap(lw.lower_index(ix), arr)
   s = lw.lower_expr(arr)
   if lw.failed() {
     return b.c_i32(0)
@@ -264,6 +264,9 @@ pub fn (lw: MirLower) lower_str_index(e: Expr, arr: Expr, ix: Expr): MOperand {
   if !e.proven {
     n = lw.int_call1("avant_str_size", lw.dup(s))
     b.check_bounds(lw.dup(i), n)
+  } else if lw.lw_m.verdicts {
+    n = lw.int_call1("avant_str_size", lw.dup(s))
+    b.verdict_bounds(lw.dup(i), n, mir_by_facts())
   }
   pv = lw.str_data(s)
   byte = lw.tmp(mt_u8, b.rv_use(b.copy(b.index(b.deref(b.pl(pv)), i))))

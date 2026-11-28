@@ -422,7 +422,7 @@ fn rw_match(m: MModule, lp: RwLoop, blk: MBlock, j: Int, out: Array(Int)): Bool 
     return false
   }
   r = mir_stmt_def(st)
-  if r < 0 || lp.defs[r] != 1 || lp.addr[r] || !rw_row_type(ts, f.locals[r].ty) {
+  if r < 0 || lp.defs[r] != 1 || lp.addr[r] || !rw_row_type(ts, f.locals[r].ty) || mir_is_verdict_local(f, r) {
     return false
   }
   rv = st.rv ?? MRvalue.new(0)
@@ -658,6 +658,23 @@ fn rw_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
             // The loop's load becomes a copy of _R, and its reads of _r
             // read _R.
             blk.stmts[j] = rw_assign(st.loc, r, rw_use(rw_copy_local(nr)))
+            if m.verdicts {
+              // The checked mode: the load stays, into a local of its
+              // own, and is compared with _R before the copy.
+              t = mir_verdict_local(f, f.locals[r].ty)
+              vs: Array(MStmt) = [rw_assign(st.loc, t, st.rv ?? rw_use(rw_copy_local(nr)))]
+              vs.concat(mir_verdict_same(m, f, st.loc, t, nr, "a row proven the same object on every iteration of a loop changed", mir_by_rows()))
+              ns: Array(MStmt) = []
+              for q in 0..j {
+                ns.push(blk.stmts[q])
+              }
+              ns.concat(vs)
+              for q in j..blk.stmts.size {
+                ns.push(blk.stmts[q])
+              }
+              blk.stmts = ns
+              j += vs.size
+            }
             for by in 0..n0 {
               if body[by] {
                 bk = f.blocks[by]

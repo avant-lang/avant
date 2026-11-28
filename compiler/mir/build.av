@@ -479,6 +479,25 @@ pub class MirBuilder {
     st
   }
 
+  // The verdict check of a bounds check an analysis proved (ir.av).
+  pub fn verdict_bounds(i: MOperand, n: MOperand, by: String): MStmt {
+    push(mir_verdict_check(self.module, self.cur_loc, i, n, by))
+  }
+
+  // The verdict that the Bool local c is false (ir.av mir_verdict_false).
+  pub fn verdict_false(c: Int, what: String, by: String) {
+    for st in mir_verdict_false(self.module, self.func, self.cur_loc, c, what, by) {
+      push(st)
+    }
+  }
+
+  // An overflow-checked operation kept as a verdict check (ir.av).
+  pub fn rv_chk_verdict(op: Int, a: MOperand, b: MOperand, by: String): MRvalue {
+    r = rv2(mrk_checked, op, a, b)
+    r.ops.push(mir_verdict_text(self.module, "an operation proven not to overflow or divide by zero did", by))
+    r
+  }
+
   // The frame statements: the frame pass inserts them; the tests
   // write final-stage MIR by hand.
   pub fn gc_enter: MStmt { push(MStmt.new(msk_gc_enter, self.cur_loc)) }

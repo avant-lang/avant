@@ -456,6 +456,22 @@ pub fn (lw: MirLower) fresh_zero_strings(p: MPlace, t: Ty, mt: Int) {
 
 // ---- indexing
 
+// Before lowering ix, the index of an Array, a Buf, a string or a C
+// array: the checker marks `i + k` and `i - k` (k a literal) proven
+// because the bounds check after it catches a wrapped sum, not because
+// the sum cannot overflow, so the checked mode keeps no verdict check on
+// that operation (MirLower.lw_index_sum).
+pub fn (lw: MirLower) lower_index(ix: Expr): MOperand {
+  if lw.lw_m.verdicts && ix.kind == ex_binary && (ix.op == tk_plus || ix.op == tk_minus) {
+    if l = ix.left, r = ix.right, l.kind == ex_int || r.kind == ex_int {
+      lw.lw_index_sum = true
+    }
+  }
+  i = lw.lower_expr(ix)
+  lw.lw_index_sum = false
+  i
+}
+
 // Whether e indexes an Array or a Buf (a hash index read is a union).
 pub fn mir_is_seq_index(e: Expr): Bool {
   if e.kind != ex_index {
@@ -468,12 +484,16 @@ pub fn mir_is_seq_index(e: Expr): Bool {
 }
 
 // The bounds check of i against the size of the array or Buf in _h
-// (loops.av:4432-4448), unless the checker proved the index.
+// (loops.av:4432-4448), unless the checker proved the index (then, in
+// the checked mode, its verdict check).
 pub fn (lw: MirLower) seq_bounds(h: Int, i: MOperand, proven: Bool) {
+  b = lw.lw_b
   if proven {
+    if lw.lw_m.verdicts {
+      b.verdict_bounds(lw.dup(i), lw.seq_size(h), mir_by_facts())
+    }
     return
   }
-  b = lw.lw_b
   b.check_bounds(lw.dup(i), lw.seq_size(h))
 }
 
@@ -488,8 +508,13 @@ pub fn (lw: MirLower) seq_size(h: Int): MOperand {
 // The element place of an Array or Buf held in _h at index i: the bounds
 // check, then the buffer loaded into a local (the place's holder, V13).
 pub fn (lw: MirLower) seq_place(h: Int, aty: Int, i: MOperand, proven: Bool): MPlace {
-  b = lw.lw_b
   lw.seq_bounds(h, i, proven)
+  lw.seq_elem(h, aty, i)
+}
+
+// The element place of seq_place without its check (the caller made it).
+pub fn (lw: MirLower) seq_elem(h: Int, aty: Int, i: MOperand): MPlace {
+  b = lw.lw_b
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
   b.assign(b.pl(d), b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 0))))
   b.index(b.deref(b.pl(d)), i)
@@ -582,10 +607,20 @@ pub fn mir_frozen_store: Int {
 // calls did (they freeze the size and the order, not the elements).
 pub fn (lw: MirLower) frozen_check(h: Int, op: Int, loc: Location) {
   holds = lw.lw_m.elem_holds
+  b = lw.lw_b
   if !lw.lw_m.shared && !lw.lw_m.const_arrays && (!holds || op == mir_frozen_store()) {
+    if !holds && lw.lw_m.verdicts {
+      // The checked mode: nothing in this program can freeze an array
+      // (it spawns nothing, uses no .parallel, holds no constant array
+      // and no element method holds one), so the test is a verdict check.
+      w0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
+      fz = lw.tmp(mt_bool, b.rv_cmp(mop_lt, w0, b.c_i32(0)))
+      if fp = fz.place {
+        b.verdict_false(fp.local, "an array proven never frozen in this program is frozen", "the pre-walk's program facts (compiler/mir/lower_fn.av, lower_task.av)")
+      }
+    }
     return
   }
-  b = lw.lw_b
   w = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
   frozen = lw.tmp(mt_bool, b.rv_cmp(mop_lt, w, b.c_i32(0)))
   ok = lw.trap_open(frozen, true)
@@ -632,8 +667,11 @@ pub fn (lw: MirLower) mutator_frozen_check(h: Int, op: Int, loc: Location) {
 // walk (MModule.walk_marks, set by the pre-walk) asks at its reorders.
 
 // The mark of the walk over the Array in local h, before its first step:
-// its entry, or -1 when the walk needs none.
-pub fn (lw: MirLower) walk_mark_begin(marked: Bool, h: Int, loc: Location): Int {
+// its entry, or -1 when the walk needs none. proven: the checker proved
+// the body cannot reach the Array through another name, and the walk
+// is marked only in the checked mode, its site's text saying so, so a
+// reorder it meets is a defect of that proof.
+pub fn (lw: MirLower) walk_mark_begin(marked: Bool, h: Int, loc: Location, proven: Bool): Int {
   if !marked || lw.failed() || !lw.open_now() {
     return -1
   }
@@ -647,7 +685,11 @@ pub fn (lw: MirLower) walk_mark_begin(marked: Bool, h: Int, loc: Location): Int 
   k = b.temp(aty)
   b.assign(b.pl(k), b.rv_use(b.copy_local(h)))
   slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
-  b.call(-1, "avant_array_walk_begin", lw.two(slot, b.str_const(lw.site_text(loc))))
+  site = lw.site_text(loc)
+  if proven {
+    site = "${site} (a proven check failed: the walk proof, compiler/checker/places.av, proved that this walk's body cannot reach the array through another name; a defect of the compiler, not of the program)"
+  }
+  b.call(-1, "avant_array_walk_begin", lw.two(slot, b.str_const(site)))
   lw.lw_ffi.pins.push(mir_walk_base() - k)
   lw.lw_ffi.pin_depth.push(lw.lw_heads.size)
   k
@@ -671,13 +713,16 @@ pub fn (lw: MirLower) walk_mark_end(k: Int, loc: Location) {
   }
 }
 
-// The runtime's end of the mark of pin entry h.
+// The runtime's end of the mark of pin entry h, then the mark's local
+// emptied: its address was taken, so the frame pass never clears its
+// slot, and it would keep the walked Array alive to the function's end.
 pub fn (lw: MirLower) walk_unmark(h: Int) {
   b = lw.lw_b
   k = mir_walk_base() - h
   aty = b.func.locals[k].ty
   slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
   b.call(-1, "avant_array_walk_end", lw.one(slot))
+  b.assign(b.pl(k), b.rv_zero())
 }
 
 // A reorder (op, AVANT_FROZEN_*) of the Array in local h: in a program
@@ -848,7 +893,7 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
   lw.lw_task.hold_req = false
   if arr = e.left, ix = e.right {
     aty = lw.ety(arr)
-    i = lw.snap(lw.lower_expr(ix), arr)
+    i = lw.snap(lw.lower_index(ix), arr)
     a = lw.lower_expr(arr)
     if lw.failed() {
       return b.pl(0)
@@ -860,11 +905,13 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
         lw.lw_task.hold_arr = h
       }
     }
-    if store && lw.lw_m.shared {
+    // (The checked mode tests the freeze where nothing can freeze, too:
+    // frozen_check's verdict check.)
+    if store && (lw.lw_m.shared || lw.lw_m.verdicts) {
       if at = arr.ty, at.is_array() {
         lw.seq_bounds(h, i, e.proven)
         lw.frozen_check(h, mir_frozen_store(), e.loc)
-        return lw.seq_place(h, aty, i, true)
+        return lw.seq_elem(h, aty, i)
       }
     }
     return lw.seq_place(h, aty, i, e.proven)
@@ -924,7 +971,7 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
           val = lw.snap(lw.lower_coerced(v, et, want), arr)
           val = lw.snap(val, ix)
           a = lw.snap(lw.lower_expr(arr), ix)
-          i = lw.lower_expr(ix)
+          i = lw.lower_index(ix)
           if lw.failed() {
             return
           }

@@ -154,7 +154,7 @@ pub fn (lw: MirLower) prewalk_stmts(body: Array(Stmt), encl: String) {
       lw.prewalk_stmts(st.then_body, encl)
       lw.prewalk_stmts(st.else_body, encl)
     } else if k == st_while {
-      if mir_stmt_walk_marked(st) {
+      if mir_stmt_walk_marked(st, lw.lw_m.verdicts) {
         lw.lw_m.walk_marks = true
       }
       lw.prewalk_stmts(st.pre, encl)
@@ -195,7 +195,7 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
   }
   k = e.kind
   if k == ex_call {
-    if mir_call_walk_marked(e) {
+    if mir_call_walk_marked(e, lw.lw_m.verdicts) {
       lw.lw_m.walk_marks = true
     }
     lw.prewalk_opt(e.inner, encl)
@@ -864,6 +864,11 @@ pub fn (lw: MirLower) prewalk_hold(e: Expr, recv: Expr) {
       } else {
         reach = true
       }
+    }
+    if !reach && lw.lw_m.verdicts {
+      // The checked mode: held anyway, its trap's text naming the proof.
+      lw.lw_hold_verdicts["${lw.site_text(e.loc)} ${e.callee} ${e.ident}"] = true
+      reach = true
     }
     if reach {
       e.elem_hold = true
