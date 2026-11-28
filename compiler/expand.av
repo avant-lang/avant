@@ -225,6 +225,9 @@ pub class Expander {
     i = 0
     while i < fnn.params.size {
       fnn.params[i].type = fill_type_name(fnn.params[i].type)
+      if d = fnn.params[i].default {
+        fnn.params[i].default = fill_expr(d)
+      }
       i += 1
     }
     body: Array(Stmt) = []
@@ -674,8 +677,15 @@ pub class Expander {
     ""
   }
 
+  // A keyword is not a name: a call spliced as `#("spawn")(...)` would
+  // reach the checker as an ordinary call named spawn, a form no program
+  // can write.
   pub fn ident_from_string(s: String, loc: Location): String {
     if ident_ok(s) {
+      if kw = keyword_table().get(s) {
+        fail(loc, "splice ${s} is a keyword, not a name")
+        return s
+      }
       return s
     }
     fail(loc, "splice is not an identifier ${s}")
@@ -704,6 +714,10 @@ pub class Expander {
     for i in 0..fnn.params.size {
       if mapped = map.get(fnn.params[i].name) {
         fnn.params[i].name = mapped
+      }
+      // A default may name an earlier parameter, renamed with it.
+      if d = fnn.params[i].default {
+        fnn.params[i].default = rename_expr(d, map)
       }
     }
     if r = fnn.receiver, mapped = map.get(r.name) {
@@ -1167,10 +1181,15 @@ pub class Expander {
     e
   }
 
+  // Pastes the quotes of a body: its own statements', its nested
+  // statements', and those of every block its expressions hold (a
+  // lambda's, a call's trailing block, `spawn`'s, a switch's arms, an
+  // `if` used as a value), each in place.
   pub fn expand_stmt_list(body: Array(Stmt)): Array(Stmt) {
     out: Array(Stmt) = []
     for s in body {
       k = s.kind
+      expand_stmt_exprs(s)
       if k == st_quote {
         filled = fill_stmt_list(s.body)
         hygiened = hygiene_stmts(filled)
@@ -1201,27 +1220,78 @@ pub class Expander {
         n.expr = s.expr
         n.body = expand_stmt_list(s.body)
         out.push(n)
-      } else if k == st_expr {
-        if e = s.expr {
-          if e.kind == ex_switch {
-            sw = clone_expr(e)
-            j = 0
-            while j < sw.cases.size {
-              sw.cases[j].body = expand_stmt_list(e.cases[j].body)
-              j += 1
-            }
-            sw.else_body = expand_stmt_list(e.else_body)
-            out.push(stmt_expr(s.loc, sw))
-          } else {
-            out.push(s)
-          }
-        } else {
-          out.push(s)
-        }
       } else {
         out.push(s)
       }
     }
     out
+  }
+
+  // The expressions a statement holds, each walked by expand_expr (a
+  // quote's own statements are walked when the quote is pasted).
+  pub fn expand_stmt_exprs(s: Stmt) {
+    if s.kind == st_quote {
+      return
+    }
+    if e = s.expr {
+      expand_expr(e)
+    }
+    if c = s.cond {
+      expand_expr(c)
+    }
+    if t = s.target {
+      expand_expr(t)
+    }
+    if v = s.value {
+      expand_expr(v)
+    }
+  }
+
+  // Every block inside e, at any depth, has its quotes pasted.
+  pub fn expand_expr(e: Expr) {
+    if b = e.block {
+      b.body = expand_stmt_list(b.body)
+    }
+    if x = e.left {
+      expand_expr(x)
+    }
+    if x = e.right {
+      expand_expr(x)
+    }
+    if x = e.object {
+      expand_expr(x)
+    }
+    if x = e.cond {
+      expand_expr(x)
+    }
+    if x = e.receiver {
+      expand_expr(x)
+    }
+    if x = e.inner {
+      expand_expr(x)
+    }
+    if x = e.size_expr {
+      expand_expr(x)
+    }
+    for a in e.args {
+      expand_expr(a)
+    }
+    for a in e.elems {
+      expand_expr(a)
+    }
+    for a in e.field_exprs {
+      expand_expr(a)
+    }
+    for p in e.parts {
+      if x = p.expr {
+        expand_expr(x)
+      }
+    }
+    for arm in e.cases {
+      arm.body = expand_stmt_list(arm.body)
+    }
+    if e.else_body.size > 0 {
+      e.else_body = expand_stmt_list(e.else_body)
+    }
   }
 }
