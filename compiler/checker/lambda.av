@@ -1806,25 +1806,31 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
 // pipes, checked as the code around it (its `return` leaves the
 // function); a lambda of its own in parentheses (inline_enter).
 pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
+  pending_before = checker_self.pending_arrays.size
   if b.paren {
     s = checker_self.inline_enter(b, what, checker_self.t_void())
     checker_self.check_body(b.body, checker_self.t_void(), false)
     checker_self.inline_leave(s)
-    return
+  } else {
+    checker_self.check_body(b.body, checker_self.return_type, false)
   }
-  checker_self.check_body(b.body, checker_self.return_type, false)
+  checker_self.rescan_round(b.body, pending_before)
 }
 
 // The value of an inlined block (`any`, `all`, the comparators): for a
 // lambda in parentheses, a `return` in it gives that value, res.
 pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty): Ty {
+  pending_before = checker_self.pending_arrays.size
+  bt = checker_self.t_void()
   if b.paren {
     s = checker_self.inline_enter(b, what, res)
     bt = checker_self.check_block_value(b)
     checker_self.inline_leave(s)
-    return bt
+  } else {
+    bt = checker_self.check_block_value(b)
   }
-  checker_self.check_block_value(b)
+  checker_self.rescan_round(b.body, pending_before)
+  bt
 }
 
 // The result a lambda in parentheses inlined by a builtin whose value is

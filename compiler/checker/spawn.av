@@ -933,6 +933,19 @@ pub fn (checker_self: Checker) pending_join(handle: String) {
   checker_self.pending_arrays = kept_a
 }
 
+// A loop's round (a `while` or `for` body, a walk's block) that leaves a
+// spawn it started running: the next round runs beside that task, so the
+// statements before the spawn are scanned again for a change of what it
+// captured. before is the count of pending arrays when the round began.
+pub fn (checker_self: Checker) rescan_round(body: Array(Stmt), before: Int) {
+  if checker_self.has_err() || checker_self.pending_arrays.size <= before {
+    return
+  }
+  for st in body {
+    checker_self.scan_pending_stmt(st)
+  }
+}
+
 pub fn (checker_self: Checker) scan_pending_stmt(stmt: Stmt) {
   for st in stmt.pre {
     checker_self.scan_pending_stmt(st)
