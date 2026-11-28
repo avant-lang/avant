@@ -240,6 +240,205 @@ static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int g_re_err;
 static __thread int32_t g_re_off;
 
+/* PCRE2's JIT is skipped by two guards, and the pattern is then matched by
+ * PCRE2's interpreter, with the same answers and the same limits.
+ *
+ * The JIT's compile time grows faster than the pattern: PCRE2 bounds the
+ * compiled pattern (64 KiB of code), and below that bound a 22-byte
+ * pattern took 2.7 s of JIT compile and a 30-byte one 1.5 s, while
+ * pcre2_compile took under a millisecond for each. Measured on random
+ * patterns and on the fuzz corpus, what drives it is a recursion or
+ * subroutine call ((?0), (?1), (?&name)) times the size of the pattern it
+ * recurses into, multiplied again when an assertion is repeated: without a
+ * recursion no pattern took more than 10 ms at any size.
+ *
+ * The size guard: a compiled pattern larger than RE_JIT_MAX_SIZE bytes
+ * (PCRE2_INFO_SIZE) is not JIT-compiled. At 4 KiB the slowest JIT compile
+ * measured is about 20 ms (2 KiB: 4 ms, 8 KiB: 73 ms, 16 KiB: 190 ms); the
+ * largest pattern the repository's tests and the benchmark programs
+ * compile is 859 bytes, and a typical one 150 to 300.
+ *
+ * The shape guard: a pattern with a lookaround assertion under a repeat
+ * (re_assert_under_repeat below) is not JIT-compiled at any size, since a
+ * repeated assertion multiplies the JIT's code by the repeat count (the
+ * 22-byte pattern above is (?=a|(?0){222,}b){76,}). */
+#define RE_JIT_MAX_SIZE 4096u
+
+/* Whether a pattern holds a lookaround assertion under a repeat: an
+ * assertion that is itself quantified, or one inside a group that is (a
+ * conditional group's assertion included). The scan reads the pattern's
+ * syntax only as far as it needs to pair the parentheses: escapes (one
+ * character after a backslash, \Q...\E), the character classes, (?#...)
+ * comments, the verbs and start options of the (*NAME) form. It errs on
+ * one side only: a pattern it cannot follow (one that may set the
+ * extended option, whose # comments it does not read, or a callout with a
+ * text argument, which may hold a parenthesis) counts as holding the
+ * shape, so a wrong answer costs the JIT's speed, never its compile time.
+ * It runs on patterns PCRE2 compiled, so every class and group closes. */
+static int re_assert_under_repeat(const char *p) {
+  enum { DEPTH = 256 };
+  /* Per open group: 1 if it is an assertion, 2 if it holds one. */
+  unsigned char st[DEPTH];
+  int d = 0;
+  size_t i = 0;
+  for (;;) {
+    char c = p[i];
+    if (c == 0) {
+      return 0;
+    }
+    if (c == '\\') {
+      if (p[i + 1] == 'Q') {
+        const char *e = strstr(p + i + 2, "\\E");
+        if (!e) {
+          return 0;
+        }
+        i = (size_t)(e - p) + 2;
+        continue;
+      }
+      if (p[i + 1] == 0) {
+        return 0;
+      }
+      i += 2;
+      continue;
+    }
+    if (c == '[') {
+      /* A class: ] first (or after ^) is a member; [:name:] inside is a
+       * POSIX class; a backslash escapes the next character. */
+      i += 1;
+      if (p[i] == '^') {
+        i += 1;
+      }
+      if (p[i] == ']') {
+        i += 1;
+      }
+      for (;;) {
+        if (p[i] == 0) {
+          return 0;
+        }
+        if (p[i] == '\\') {
+          if (p[i + 1] == 0) {
+            return 0;
+          }
+          i += 2;
+          continue;
+        }
+        if (p[i] == '[' && p[i + 1] == ':') {
+          const char *e = strstr(p + i + 2, ":]");
+          if (e) {
+            i = (size_t)(e - p) + 2;
+            continue;
+          }
+        }
+        if (p[i] == ']') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (c == '(') {
+      unsigned char kind = 0;
+      const char *q = p + i + 1;
+      if (q[0] == '?') {
+        if (q[1] == '#') {
+          const char *e = strchr(q, ')');
+          if (!e) {
+            return 0;
+          }
+          i = (size_t)(e - p) + 1;
+          continue;
+        }
+        if (q[1] == '=' || q[1] == '!' || q[1] == '*' ||
+            (q[1] == '<' && (q[2] == '=' || q[2] == '!' || q[2] == '*'))) {
+          kind = 1;
+        } else if (q[1] == 'C' && q[2] != ')' && !(q[2] >= '0' && q[2] <= '9')) {
+          return 1;
+        } else {
+          /* An option setting with x turns on # comments, which this scan
+           * does not follow: read as the shape. */
+          size_t k = 1;
+          while (q[k] == '^' || q[k] == '-' || (q[k] >= 'a' && q[k] <= 'z') ||
+                 (q[k] >= 'A' && q[k] <= 'Z')) {
+            if (q[k] == 'x') {
+              return 1;
+            }
+            k += 1;
+          }
+        }
+      } else if (q[0] == '*') {
+        /* (*name:...) is a group (an assertion for the lookaround names);
+         * any other (*...) is a verb or a start option, its argument read
+         * to the next ) as PCRE2 reads it. */
+        static const char *const looks[] = {
+            "pla:", "nla:", "plb:", "nlb:", "napla:", "naplb:",
+            "positive_lookahead:", "negative_lookahead:",
+            "positive_lookbehind:", "negative_lookbehind:",
+            "non_atomic_positive_lookahead:", "non_atomic_positive_lookbehind:",
+            NULL};
+        static const char *const groups[] = {
+            "atomic:", "sr:", "asr:", "script_run:", "atomic_script_run:", NULL};
+        int found = 0;
+        for (int k = 0; looks[k]; k++) {
+          if (strncmp(q + 1, looks[k], strlen(looks[k])) == 0) {
+            kind = 1;
+            found = 1;
+          }
+        }
+        for (int k = 0; groups[k]; k++) {
+          if (strncmp(q + 1, groups[k], strlen(groups[k])) == 0) {
+            found = 1;
+          }
+        }
+        if (!found) {
+          const char *e = strchr(q, ')');
+          if (!e) {
+            return 0;
+          }
+          i = (size_t)(e - p) + 1;
+          continue;
+        }
+      }
+      if (d == DEPTH) {
+        return 1;
+      }
+      st[d++] = kind;
+      i += 1;
+      continue;
+    }
+    if (c == ')') {
+      unsigned char mine;
+      size_t k;
+      int quantified;
+      i += 1;
+      if (d == 0) {
+        continue;
+      }
+      mine = st[--d];
+      k = i;
+      quantified = p[k] == '*' || p[k] == '+' || p[k] == '?';
+      if (p[k] == '{') {
+        /* {n}, {n,}, {n,m}, {,m}, with spaces around the numbers: a {
+         * that starts none of them is a literal; one this scan cannot
+         * tell from a quantifier counts as one. */
+        k += 1;
+        while (p[k] == ' ' || p[k] == '\t') {
+          k += 1;
+        }
+        quantified = (p[k] >= '0' && p[k] <= '9') || p[k] == ',';
+      }
+      if (mine && quantified) {
+        return 1;
+      }
+      if (mine && d > 0) {
+        st[d - 1] |= 2;
+      }
+      continue;
+    }
+    i += 1;
+  }
+}
+
 /* AVANT_RE_NO_JIT=1 is an internal variable for the suite, not a user
  * setting: patterns compiled while it is set are not JIT-compiled, so
  * every match runs on PCRE2's interpreter. The JIT is code made at run
@@ -276,7 +475,9 @@ static pcre2_code *compile_pat(const char *pat, int32_t flags, int32_t *ngroups)
   }
   if (code) {
     uint32_t caps = 0;
-    if (!re_no_jit()) {
+    size_t size = 0;
+    if (!re_no_jit() && pcre2_pattern_info(code, PCRE2_INFO_SIZE, &size) == 0 &&
+        size <= RE_JIT_MAX_SIZE && !re_assert_under_repeat(pat)) {
       (void)pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
     }
     if (pcre2_pattern_info(code, PCRE2_INFO_CAPTURECOUNT, &caps) == 0) {
