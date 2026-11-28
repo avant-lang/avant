@@ -3628,15 +3628,24 @@ pub class Checker {
           }
         }
       }
+      // `i + k` or `i - k` (k a literal) needs no overflow check of its
+      // own where the index is bounds-checked: a wrapped sum is out of
+      // bounds and that check stops it. A Hash key and a user `[]`'s
+      // argument have no such check, so there the sum keeps its own (at
+      // i = Int.max, h[i + 1] would read the key Int.min).
+      wrap_caught = false
       if ix.kind == ex_binary && (ix.op == tk_plus || ix.op == tk_minus) {
         if il = ix.left, ir = ix.right, il.kind == ex_int || ir.kind == ex_int {
-          ix.proven = true
+          wrap_caught = true
         }
       }
       self.carray_ok = true
       container = check_expr(arr)
       self.carray_ok = false
       if container.is_carray() {
+        if wrap_caught {
+          ix.proven = true
+        }
         got = check_expr_as(ix, t_int())
         if !got.is_int() {
           fail(ix.loc, "a C array's index must be Int, got ${got.show()}")
@@ -3656,6 +3665,9 @@ pub class Checker {
         return t_int()
       }
       if container.is_string() || container.is_buf() || container.is_bytes() {
+        if wrap_caught {
+          ix.proven = true
+        }
         got = check_expr_as(ix, t_int())
         if !got.is_int() {
           fail(ix.loc, "index must be Int, got ${got.show()}")
@@ -3679,6 +3691,9 @@ pub class Checker {
         return t_int()
       }
       if container.is_array() {
+        if wrap_caught {
+          ix.proven = true
+        }
         got = check_expr_as(ix, t_int())
         if !got.is_int() {
           fail(ix.loc, "array index must be Int, got ${got.show()}")
