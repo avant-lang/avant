@@ -1034,6 +1034,21 @@ static uint64_t v_report_count(void) {
  * no check has reported. After the warm-up the bits are kept cleared for
  * the next verification, so every later write, the collection's own
  * included, is seen by it. */
+/* gc_verify_marks_old's incremental form (its comment): sd_map holds,
+ * at this verification, the pages written since the last one (the
+ * stale-mark check read it, incremental); and the last verification ran
+ * the side-mark check whole or incrementally and found nothing, with no
+ * full collection since (only a full collection sets side marks). */
+static int vmo_sd_fresh;
+static int vmo_valid;
+/* The marks whose headers it did not read (the statistics line's
+ * verify_marks_clean). */
+static uint64_t vmo_clean;
+
+uint64_t gc_verify_marks_clean(void) {
+  return vmo_clean;
+}
+
 void gc_verify_begin(int full) {
   int incr = 0;
   if (!sd_probed && gc_heap.v_whole + gc_heap.v_incr + 1 >= SD_WARM) {
@@ -1045,9 +1060,14 @@ void gc_verify_begin(int full) {
   if (v_report_count()) {
     v_reported = 1;
   }
+  vmo_sd_fresh = 0;
+  if (full) {
+    vmo_valid = 0;
+  }
   if (gc_heap.sd_mode && !full && sd_based && verify_no_stale_marks_incr()) {
     gc_heap.v_incr++;
     incr = 1;
+    vmo_sd_fresh = 1;
   } else {
     gc_verify_no_stale_marks();
     gc_heap.v_whole++;
@@ -2735,7 +2755,15 @@ void gc_verify_proof(int full, int holds) {
 void gc_verify_marks_old(void) {
   uint64_t n = gc_heap.committed >> CHUNK_SHIFT;
   uint64_t c;
+  /* The headers are read only on the pages written since the last
+   * verification, when that one checked every mark: a header is young only
+   * if a write to its page made it so (an allocation over a freed line, an
+   * aged copy), and every other header was read there and found old. The
+   * block's state and its start bits, outside the heap, are read for every
+   * mark. */
+  const int clean_ok = vmo_valid && vmo_sd_fresh;
   if (!gc_heap.proof.lines_saved || gc_heap.proof.no_sticky) {
+    vmo_valid = 0;
     return;
   }
   for (c = 0; c < n; c++) {
@@ -2746,9 +2774,22 @@ void gc_verify_marks_old(void) {
     for (k = c * BLOCKS_PER_CHUNK; k < (c + 1) * BLOCKS_PER_CHUNK; k++) {
       const Block *b = &gc_heap.blocks[k];
       const uint64_t *m = &gc_heap.marks[k * START_WORDS];
+      const size_t p0 = (size_t)(b->base - gc_heap.base) / PAGE_SIZE;
       int w;
       for (w = 0; w < START_WORDS; w++) {
         uint64_t bits = m[w];
+        if (!bits) {
+          continue;
+        }
+        if (b->in_use && !(bits & ~b->start[w]) && clean_ok) {
+          /* Every mark of the word is at an object's start: its headers
+           * are read only if their page was written. */
+          size_t pi = p0 + ((size_t)w * 64 * 8) / PAGE_SIZE;
+          if (pi < sd_map_cap && !(sd_map[pi] & SD_BIT)) {
+            vmo_clean += (uint64_t)__builtin_popcountll(bits);
+            continue;
+          }
+        }
         while (bits) {
           int bit = __builtin_ctzll(bits);
           const uint8_t *at = b->base + ((size_t)w * 64 + (size_t)bit) * 8;
@@ -2771,6 +2812,7 @@ void gc_verify_marks_old(void) {
       }
     }
   }
+  vmo_valid = 1;
 }
 
 /* The sticky full collection's mark is done (gc_collect, after the late
