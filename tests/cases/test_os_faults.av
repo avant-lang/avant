@@ -228,7 +228,8 @@ fn blocked_cases(c: Checks, compiler: String, root: String, dir: String) {
 // copy, which C never allocated. Today the C library ends the program
 // with its own message (SIGABRT); under the address runtime its free
 // writes below the block and the fault handler names a segmentation
-// fault. What the program printed before is kept either way.
+// fault. What the program printed before is kept either way (under the
+// thread runtime its allocator stops the program first, stdout unwritten).
 fn c_free_cases(c: Checks, compiler: String, root: String, dir: String) {
   bin = "${dir}/c_free_string"
   c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/c_free_string.av", bin, "${dir}/c_free_string.log"), 0, "the C free program compiles")
@@ -237,12 +238,17 @@ fn c_free_cases(c: Checks, compiler: String, root: String, dir: String) {
   _ = run_out("/bin/sh", ["-c", "${bin} > ${w}/out 2> ${w}/err; echo $? > ${w}/status"], "${w}/sh.log")
   code = log_text("${w}/status").strip().to_i() ?? -1
   err = log_text("${w}/err")
-  c.eq_str(log_text("${w}/out"), "copied: handed back\n", "a String handed back to C's free: the output before it is kept")
   san = process.env("AVANT_RUNTIME_SANITIZE") ?? ""
+  // ThreadSanitizer's allocator stops the process on a check of its own
+  // (its status the suite's exitcode setting), before stdout is written.
+  if san != "thread" {
+    c.eq_str(log_text("${w}/out"), "copied: handed back\n", "a String handed back to C's free: the output before it is kept")
+  }
   if san == "address" {
     c.expect(code == 139 && err.contains("avant runtime: segmentation fault in main on the main thread"), "a String handed back to C's free: the address runtime's free faults: status ${code}: ${err}")
   } else if san == "thread" {
-    c.expect(code != 0, "a String handed back to C's free ends the program")
+    // Its line goes to the sanitizer's log (log_path), not to stderr.
+    c.expect(!log_text("${w}/out").contains("not reached"), "a String handed back to C's free: the thread runtime's allocator stops the program")
   } else {
     c.expect(code == 134 && err.contains("free(): invalid pointer"), "a String handed back to C's free: the C library ends the program: status ${code}: ${err}")
   }
