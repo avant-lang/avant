@@ -2182,7 +2182,9 @@ pub class Checker {
               stmt.proven = true
             }
           }
-          if stmt.op == tk_minus_eq && (fact_any_slack(target.ident) >= 0 || nn_has(target.ident)) {
+          // x - k stays above the least value when x is not negative:
+          // true of a signed x only (an unsigned x below k underflows).
+          if stmt.op == tk_minus_eq && !place.is_unsigned() && (fact_any_slack(target.ident) >= 0 || nn_has(target.ident)) {
             stmt.proven = true
           }
         }
@@ -5254,7 +5256,8 @@ pub class Checker {
             }
           }
         }
-        if op == tk_minus && l.kind == ex_name && r.kind == ex_int && (fact_any_slack(l.ident) >= 0 || nn_has(l.ident)) {
+        // As for `x -= k`: a signed x only.
+        if op == tk_minus && !left.is_unsigned() && l.kind == ex_name && r.kind == ex_int && (fact_any_slack(l.ident) >= 0 || nn_has(l.ident)) {
           expr.proven = true
         }
         if (op == tk_plus || op == tk_star || op == tk_minus) && arith_proven(op, l, r, left) {
