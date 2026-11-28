@@ -39,6 +39,48 @@ avant_int avant_regex_take_status(void) {
 static __thread pcre2_match_data *g_md = NULL;
 static __thread uint32_t g_md_pairs = 0;
 
+/* A pattern with more than 63 groups (the pairs were once capped at 64,
+ * so groups past the 63rd read as "did not take part"): its pairs go to
+ * a buffer of this thread sized from the pattern (spans_for below). */
+static __thread int32_t *g_more_spans;
+static __thread int32_t g_more_cap;
+
+/* The thread's match data and its larger span buffer are the thread's C
+ * memory: freed when the thread ends (a pool worker, an HTTP server's
+ * loop thread, a C thread that called back) by the key's destructor, set
+ * for the thread when the first of the two is allocated on it. */
+static pthread_once_t re_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t re_tls_key;
+static int re_tls_keyed;
+
+static void re_tls_exit(void *p) {
+  (void)p;
+  if (g_md) {
+    pcre2_match_data_free(g_md);
+  }
+  g_md = NULL;
+  g_md_pairs = 0;
+  free(g_more_spans);
+  g_more_spans = NULL;
+  g_more_cap = 0;
+}
+
+static void re_tls_key_make(void) {
+  re_tls_keyed = pthread_key_create(&re_tls_key, re_tls_exit) == 0;
+}
+
+/* Called before the thread's first match data or span buffer is kept:
+ * the key's value only has to be set (a destructor runs for a value that
+ * is not NULL); the destructor frees what the thread holds then. */
+static void re_tls_keep(void) {
+  if (!g_md && !g_more_spans) {
+    (void)pthread_once(&re_tls_once, re_tls_key_make);
+    if (re_tls_keyed) {
+      (void)pthread_setspecific(re_tls_key, &re_tls_keyed);
+    }
+  }
+}
+
 static pcre2_match_data *md_for(pcre2_code *code) {
   uint32_t want = 16;
   uint32_t caps = 0;
@@ -54,6 +96,8 @@ static pcre2_match_data *md_for(pcre2_code *code) {
   if (!g_md || g_md_pairs < want) {
     if (g_md) {
       pcre2_match_data_free(g_md);
+    } else {
+      re_tls_keep();
     }
     g_md = pcre2_match_data_create(want, NULL);
     g_md_pairs = want;
@@ -808,18 +852,17 @@ static void re_text_free(ReText *t) {
  * once, so no allocation happens on the find path. */
 static __thread int32_t g_last_spans[128];
 static __thread int32_t g_last_pairs;
-/* A pattern with more than 63 groups (the pairs
- * were once capped at 64, so groups past the 63rd read as "did not take
- * part"): its pairs go to a buffer of this thread sized from the
- * pattern, and g_last_spans stays the home of every other match. */
-static __thread int32_t *g_more_spans;
-static __thread int32_t g_more_cap;
+/* g_last_spans is the home of every match of a pattern with at most 63
+ * groups; a larger one's pairs go to g_more_spans (above). */
 
 static int32_t *spans_for(int32_t pairs) {
   if (pairs <= 64) {
     return g_last_spans;
   }
   if (pairs > g_more_cap) {
+    if (!g_more_spans) {
+      re_tls_keep();
+    }
     int32_t *next = (int32_t *)realloc(g_more_spans,
                                        (size_t)pairs * 2 * sizeof(int32_t));
     if (!next) {
