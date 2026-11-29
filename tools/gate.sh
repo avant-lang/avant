@@ -315,8 +315,11 @@ suite_pass() {
   lim=$(sh tools/suite-limit.sh $pass_env 2> "$out/limit-$1.txt") || { fail "suite limit for $1: $(cat "$out/limit-$1.txt")"; return; }
   echo "$lim" > "$out/limit-$1.txt"
   snap "$out/before-$1"
+  # The pass's own wall bound stays behind the runner's: avant test stops a
+  # file by its process tree's CPU time, by a stall, and at the latest at
+  # four times --file-limit on the clock, so a loaded machine finishes.
   # shellcheck disable=SC2086 # pass_env holds VAR=value words, pass_shard flags or nothing
-  env -u AVANT_BACKEND -u AVANT_COMPILER $pass_env timeout -k 10 "$((lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$2 test $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
+  env -u AVANT_BACKEND -u AVANT_COMPILER $pass_env timeout -k 10 "$((4 * lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$2 test $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
   rc=$?
   echo "rc=$rc" >> "$out/suite-$1.log"
   [ $rc -eq 0 ] || fail "suite on $1 failed (rc=$rc)"
@@ -453,8 +456,11 @@ gc_pass() {
   lim=$(sh tools/suite-limit.sh $pass_env 2> "$out/limit-$1.txt") || { echo "suite limit for $1: $(cat "$out/limit-$1.txt")" >> "$out/fails-$1.txt"; return; }
   echo "$lim" > "$out/limit-$1.txt"
   find . -path ./.git -prune -o -path ./results -prune -o -print | LC_ALL=C sort > "$out/before-$1.repo"
+  # The pass's own wall bound stays behind the runner's: avant test stops a
+  # file by its process tree's CPU time, by a stall, and at the latest at
+  # four times --file-limit on the clock, so a loaded machine finishes.
   # shellcheck disable=SC2086 # pass_env holds VAR=value words, pass_shard flags or nothing
-  env -u AVANT_BACKEND -u AVANT_COMPILER TMPDIR="$t" $pass_env timeout -k 10 "$((lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$C test --jobs "$3" $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
+  env -u AVANT_BACKEND -u AVANT_COMPILER TMPDIR="$t" $pass_env timeout -k 10 "$((4 * lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$C test --jobs "$3" $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
   rc=$?
   echo "rc=$rc" >> "$out/suite-$1.log"
   [ $rc -eq 0 ] || echo "suite on $1 failed (rc=$rc)" >> "$out/fails-$1.txt"

@@ -113,8 +113,11 @@ do_step() {
   # shellcheck disable=SC2086
   lim=$(sh tools/suite-limit.sh $e 2> "$out/limit-$n.txt") || { echo "suite-modes.sh: $n: $(cat "$out/limit-$n.txt")" >&2; exit 2; }
   t=$out/tmp-$n; rm -rf "$t"; mkdir -p "$t"
+  # The pass's own wall bound stays behind the runner's: avant test stops a
+  # file by its process tree's CPU time, by a stall, and at the latest at
+  # four times --file-limit on the clock, so a loaded machine finishes.
   # shellcheck disable=SC2086
-  env -u AVANT_BACKEND -u AVANT_COMPILER TMPDIR="$t" $e timeout -k 10 "$((lim + 120))" /usr/bin/time -p -o "$out/time-$n.txt" ./bin/avant-c-llvm test --jobs "$jobs" $a --file-limit "$lim" --junit "$out/junit-$n.xml" > "$out/suite-$n.log" 2>&1 < /dev/null
+  env -u AVANT_BACKEND -u AVANT_COMPILER TMPDIR="$t" $e timeout -k 10 "$((4 * lim + 120))" /usr/bin/time -p -o "$out/time-$n.txt" ./bin/avant-c-llvm test --jobs "$jobs" $a --file-limit "$lim" --junit "$out/junit-$n.xml" > "$out/suite-$n.log" 2>&1 < /dev/null
   rc=$?
   echo "rc=$rc" >> "$out/suite-$n.log"
   left=$(find "$t" -mindepth 1 | wc -l)
