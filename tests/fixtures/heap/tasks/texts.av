@@ -1,0 +1,37 @@
+// A threaded cell in Avant alone (tests/cases/test_heap_tasks.av runs it,
+// under ThreadSanitizer too): several tasks, released together, each ask
+// the runtime for the texts it makes once and shares among threads (the
+// empty string, from a strip of blanks and a repeat by zero; one-byte
+// strings, from chr) for the first time in the process. The first thread
+// to ask makes such a text and publishes it; a plain publication would be
+// a race with the other threads' reads (and would name the text before it
+// is pinned). Run with no arguments it prints "ok".
+import std.sync
+
+fn main {
+  go = sync.Channel(Int).new()
+  hs: Array(JoinHandle(String)) = []
+  for id in 0..8 {
+    k = id
+    hs.push(spawn {
+      _ = go.recv()
+      e = "   ".strip()
+      r = "ab".repeat(0)
+      c = chr(65 + k % 3)
+      "${e.size}${r.size}${c}"
+    })
+  }
+  go.close()
+  bad = 0
+  for i in 0..hs.size {
+    want = "00${chr(65 + i % 3)}"
+    if (hs[i].join() ?? "") != want {
+      bad += 1
+    }
+  }
+  if bad == 0 {
+    puts("ok")
+  } else {
+    puts("bad ${bad}")
+  }
+}

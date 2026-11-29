@@ -66,12 +66,17 @@ fn main {
   for round in 0..rounds {
     for n in [64, large] {
       is = idx(n)
+      // A small buffer collects often, so that it is old (and its
+      // remembered bit cleared again) while most of its stores come.
       every = 61 + round * 7
+      if n == 64 {
+        every = 4
+      }
       es = is.parallel((i) {
         if junk(g) == 0 {
           puts("never")
         }
-        if i % every == 5 {
+        if i % every == 5 % every {
           gc.collect()
         }
         Entry { name: "e${i}", n: i }
@@ -80,7 +85,7 @@ fn main {
         if junk(g) == 0 {
           puts("never")
         }
-        if i % every == 7 {
+        if i % every == 7 % every {
           gc.collect()
         }
         "s${i}"

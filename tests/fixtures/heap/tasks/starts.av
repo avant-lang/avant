@@ -120,9 +120,15 @@ fn renames(r: Int): Int {
   }
   want = 0
   keep: Array(Node) = []
+  texts: Array(String) = []
   for k in 0..16 {
     es: Array(Entry) = []
+    // Small buffers, and buffers past a line (the sender's copy then
+    // lies in its overflow block, after the one before).
     m = 3 + (r + k) % 6
+    if k % 2 == 1 {
+      m = 18 + (r + k) % 24
+    }
     for i in 0..m {
       es.push(Entry { name: "e${i}", n: i })
     }
@@ -133,9 +139,10 @@ fn renames(r: Int): Int {
     for i in 0..8 {
       keep.push(Node.new())
     }
+    texts.push(text("t", 280 + (r + k) % 40))
   }
   got = h.join() ?? 0
-  if got != want || keep.size != 128 {
+  if got != want || keep.size != 128 || texts.size != 16 {
     return 1
   }
   0
@@ -149,6 +156,8 @@ fn main {
   }
   for r in 0..60 {
     bad += stream(r)
+  }
+  for r in 0..120 {
     bad += renames(r)
   }
   if bad == 0 {

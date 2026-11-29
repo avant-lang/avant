@@ -7,11 +7,12 @@ import std.process
 // in each, two or more tasks meet a word the collector's mutator paths
 // change without a common lock (a header's flag bits, a large buffer's
 // cards, a block's start words, the committed size, the allocated bytes,
-// the safepoint poll's flag) with no C of the program's own and no call of
-// a runtime entry by name: what an ordinary program does reaches them. The
-// heap matrix's threaded cells (test_heap_atomic.av) reach the same words
-// with a C partner calling the runtime's entries; these show which of them
-// two tasks of Avant code meet by themselves.
+// the safepoint poll's flag, the texts the runtime makes once and shares)
+// with no C of the program's own and no call of a runtime entry by name:
+// what an ordinary program does reaches them. The heap matrix's threaded
+// cells (test_heap_atomic.av) reach the same words with a C partner
+// calling the runtime's entries; these show which of them two tasks of
+// Avant code meet by themselves.
 //
 // Each program is compiled (--debug) and run, to exit 0, print exactly
 // "ok" and write nothing on stderr: in the environment the suite gives it
@@ -23,13 +24,12 @@ import std.process
 // the check, and a collection at every allocation would only shorten the
 // windows in which two threads meet.
 //
-// Its cost: three programs, three compiles and twelve runs, about 15 s of
-// wall time here (the stress runs are the longest); under
-// ThreadSanitizer about a minute.
+// Its cost: four programs, four compiles and sixteen runs, about 10 s of
+// wall time here; under ThreadSanitizer about half a minute.
 
 fn test_heap_tasks(c: Checks, compiler: String, root: String, dir: String) {
   tdir = "${root}/tests/fixtures/heap/tasks"
-  progs = ["results", "growth", "starts"]
+  progs = ["results", "growth", "starts", "texts"]
   jobs: Array(HJob) = []
   for p in progs {
     jobs.push(compile_job_flags("", compiler, "${tdir}/${p}.av", "${dir}/${p}", "${dir}/${p}.log", []))
