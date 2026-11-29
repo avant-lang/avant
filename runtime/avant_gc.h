@@ -354,6 +354,10 @@ void avant_gc_heap_goal_collect(void);
 void avant_gc_add_root(void **slot);
 extern atomic_int avant_gc_requested;
 void avant_gc_poll(void);
+/* A native region (avant_rt.h has the rule): between these the thread
+ * touches no heap object it has not pinned and no slot of its own frame
+ * records or handle scopes, which another thread's collection reads and
+ * writes back meanwhile. */
 void avant_gc_native_begin(void);
 void avant_gc_native_end(void);
 /* Runtime-internal: a blocking lock or condition wait at
