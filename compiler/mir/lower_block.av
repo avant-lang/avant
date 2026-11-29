@@ -181,7 +181,15 @@ pub fn stmts_but_last(body: Array(Stmt)): Array(Stmt) {
   head
 }
 
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
+  ready = lw.box_ready_copy()
+  r = lw.block_value_scoped(bl, cont, exit)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) block_value_scoped(bl: Block, cont: Int, exit: Int): MOperand {
   b = lw.lw_b
   if bl.paren && bl.returns {
     if v = lw.lam_value(bl, ty_bool(), mt_bool, cont, exit) {
@@ -228,7 +236,15 @@ pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
 // reference. A reference-carrying element is stored behind the buffer's
 // barrier, as an array literal's and as block_store's (the fresh pass
 // removes the barrier while the buffer is still open).
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) arr_build(e: Expr, bl: Block): MOperand {
+  ready = lw.box_ready_copy()
+  r = lw.arr_build_scoped(e, bl)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   b = lw.lw_b
   zero = b.c_i32(0)
   aty = lw.ety(e)
@@ -697,7 +713,15 @@ pub fn (lw: MirLower) walk_body(bl: Block, cont: Int, exit: Int) {
 // lambda of `Array(T).new`, `with`, `parallel`): every statement, the
 // last one's value into a slot as each `return`'s, then the slot where
 // the runs join; nil for a body without a value (want Void).
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) lam_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
+  ready = lw.box_ready_copy()
+  r = lw.lam_value_scoped(bl, want, mty, cont, exit)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
   b = lw.lw_b
   slot = -1
   if !want.is_void() {
@@ -758,7 +782,15 @@ pub fn (lw: MirLower) lam_head(stmts: Array(Stmt), cont: Int, exit: Int) {
 // The value of a lambda an array verb inlines (find, index_of, min_by,
 // max_by, delete_if), of type want: the lambda's own result slot when a
 // `return` in it ends its run, else its last expression.
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) verb_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand {
+  ready = lw.box_ready_copy()
+  r = lw.verb_value_scoped(bl, want, mty, cont, exit)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) verb_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand {
   b = lw.lw_b
   if bl.returns {
     if v = lw.lam_value(bl, want, mty, cont, exit) {

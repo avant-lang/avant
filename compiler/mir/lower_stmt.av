@@ -71,7 +71,17 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
 
 // A block's statements: the deferred blocks its `defer` statements
 // leave run at its end, the latest first, when the end is reached.
+// A block is a scope for the boxes its variables are made in
+// (box_ready_copy).
 pub fn (lw: MirLower) lower_stmts(body: Array(Stmt)) {
+  ready = lw.box_ready_copy()
+  lw.lower_stmts_open(body)
+  lw.lw_cl.box_ready = ready
+}
+
+// The same, its variables staying in the enclosing scope (a loop's
+// statements before its head: its counter and bound).
+pub fn (lw: MirLower) lower_stmts_open(body: Array(Stmt)) {
   mark = lw.lw_ffi.pins.size
   lw.lower_stmts_in(body)
   lw.scope_end(mark)
@@ -365,12 +375,7 @@ pub fn (lw: MirLower) scope_value(v: MOperand, ty: Int, mark: Int): MOperand {
 // made in each copy (a copy on another way out does not pass through
 // this one).
 pub fn (lw: MirLower) run_defer(st: Stmt) {
-  ready = Set(String).new()
-  for key in lw.lw_cl.box_ready {
-    ready.add(key)
-  }
   lw.lower_stmts(st.body)
-  lw.lw_cl.box_ready = ready
 }
 
 pub fn (lw: MirLower) lower_if(st: Stmt) {
@@ -418,7 +423,7 @@ pub fn (lw: MirLower) goto_if_open(bb: Int, loc: Location) {
 }
 
 pub fn (lw: MirLower) lower_while(st: Stmt) {
-  lw.lower_stmts(st.pre)
+  lw.lower_stmts_open(st.pre)
   if lw.failed() || !lw.open_now() {
     return
   }
