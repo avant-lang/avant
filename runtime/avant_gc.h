@@ -371,6 +371,13 @@ void avant_gc_native_end(void);
  * and reads no heap object while waiting. A wait inside a no-GC region
  * stays running. timedwait returns pthread_cond_timedwait's result. */
 __attribute__((visibility("hidden"))) void avant_gc_lock(pthread_mutex_t *m);
+/* Runtime-internal: the lock of the process's environment
+ * (avant_io.c). Every runtime setenv and unsetenv holds it, and so does
+ * the copy of the environment a child with changes of its own is given
+ * (made before the fork: the child never changes its environment, whose
+ * C library lock another thread may have held at the fork). Taken with
+ * avant_gc_lock. */
+__attribute__((visibility("hidden"))) extern pthread_mutex_t avant_env_mu;
 __attribute__((visibility("hidden"))) void avant_gc_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m);
 __attribute__((visibility("hidden"))) int avant_gc_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *m,
                                                                  const struct timespec *deadline);
