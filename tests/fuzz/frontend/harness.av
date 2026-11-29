@@ -1,0 +1,107 @@
+// The front end in one process, for the front-end fuzzer: every mutant of
+// a list is given to the same code `avant dump` runs (the loader, the
+// expander, the checker, the lowering, the MIR printer and the verifier),
+// and the ones the list marks to the formatter as `avant format --check`
+// runs it, one after another in this process instead of a compiler
+// process per mutant.
+//
+//   HARNESS LIST     (tests/fuzz/frontend/mutate.py builds and drives it)
+//
+// LIST has one line per mutant, `PATH` or `PATH format`. For each one,
+// standard output gets a begin line, then whatever the compiler would
+// print to standard error for that command, then an end line with the
+// command's exit status (0 or 1, as the compiler's), each marker line
+// starting with the byte 1:
+//
+//   ^AB I dump          ^AE I dump RC
+//   ^AB I format        ^AE I format RC
+//
+// The driver sends standard error to the same file: diag_puts flushes
+// standard output first, and the markers are written unbuffered, so the
+// lines keep their order and a mutant that stops the process (a trap, a
+// signal, a stack overflow) is the one whose begin line has no end line.
+// The driver then runs that mutant alone through the compiler and starts
+// this program again after it.
+//
+// This file has no import lines of its own: the driver builds it in a
+// directory that links every entry of compiler/, with compiler/main.av's
+// imports put before it, so the harness sees the compiler's modules as
+// main.av does and keeps up with them by itself.
+
+lib harness_young {
+  fun avant_gc_young_fixed(mb: Int)
+}
+
+fn mark(s: String) {
+  out_puts("\u{1}${s}")
+}
+
+fn dump_one(path: String): Int {
+  box = compile_av_path(path, "", 0)
+  if !box.ok {
+    return 1
+  }
+  if m = box.mir {
+    // `avant dump` prints this; the text is made and dropped here.
+    text = mir_print(m, true)
+    if text.size < 0 {
+      return 2
+    }
+    bad = llvm_verify(m)
+    if bad.size > 0 {
+      diag_puts(bad)
+      return 1
+    }
+    return 0
+  }
+  1
+}
+
+fn format_one(path: String): Int {
+  if text = fs.read(path) {
+    got = format_source(path, text)
+    if !got.ok {
+      diag_puts(got.err)
+      return 1
+    }
+    if text != got.text {
+      out_puts("would change ${path}")
+      return 1
+    }
+    out_puts("canonical")
+    return 0
+  }
+  diag_puts("cannot read ${path}")
+  1
+}
+
+fn main {
+  harness_young.avant_gc_young_fixed(16)
+  args = process.args()
+  if args.size != 2 {
+    diag_puts("usage: HARNESS LIST")
+    diag_exit(2)
+  }
+  list = fs.read(args[1]) ?? ""
+  i = 0
+  for line in list.split("\n") {
+    if line.size == 0 {
+      continue
+    }
+    path = line
+    fmt = false
+    if line.ends_with(" format") {
+      path = line[..line.size - 7]
+      fmt = true
+    }
+    mark("B ${i} dump")
+    rc = dump_one(path)
+    mark("E ${i} dump ${rc}")
+    if fmt {
+      mark("B ${i} format")
+      rc = format_one(path)
+      mark("E ${i} format ${rc}")
+    }
+    i += 1
+  }
+}

@@ -49,7 +49,10 @@
 # set that keeps every edge, FUZZ_MERGE_ARGS below); the suite's replay
 # (tests/cases/test_fuzz_corpus.av) runs every file of it.
 #
-# frontend: tests/fuzz/frontend/mutate.py (its head says what it does).
+# frontend: tests/fuzz/frontend/mutate.py (its head says what it does): by
+# default the mutants go through tests/fuzz/frontend/harness.av, the front
+# end built once into one program that takes batches of them, and only a
+# mutant that stops it or holds it is run through the compiler alone.
 #
 # Environment:
 #   FUZZ_MODE      plain (default), young, verify, nursery or stress: the
