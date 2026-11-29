@@ -13,39 +13,111 @@ import std.process
 // collection or the pool prints -1 rather than hanging. Compiled --debug
 // and --release; each binary runs plain and under every collector mode
 // (the stress modes included) with the same output and nothing on
-// stderr. Then the mark's parse: `blocking { }` groups and a C function
-// named `blocking`.
+// stderr. tests/fixtures/blocking/slots.av: arguments held in root slots
+// (lowered before a later argument's collecting call) reach C through
+// plain copies, so its MIR reads and writes no slot between
+// avant_blocking_begin and avant_blocking_end, while the thread is
+// native; it runs beside a task's young collections in both modes. Then
+// the mark's parse: `blocking { }` groups and a C function named
+// `blocking`.
 
 fn bk_envs: Array(String) {
   ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16"]
+}
+
+// slots.av's modes: its point is the generated code, read in the MIR,
+// so the plain run and the collector's verifier and small-nursery modes.
+fn slot_envs: Array(String) {
+  ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1"]
 }
 
 fn bk_want: String {
   "collect: 1 true\npool: 1 1 7\nthread: true\nhere: true\npinned: true true true\nanswer: from C 6\n"
 }
 
-fn compile_mode(compiler: String, root: String, out: String, log: String, mode: String): HJob {
+fn compile_mode(compiler: String, root: String, prog: String, out: String, log: String, mode: String): HJob {
   a: Array(String) = []
   a.push("compile")
-  a.push("${root}/tests/fixtures/blocking/blocking.av")
+  a.push("${root}/tests/fixtures/blocking/${prog}.av")
   a.push(out)
   a.push(mode)
   a.push("--cc")
-  a.push("${root}/tests/fixtures/blocking/blocking.c")
+  a.push("${root}/tests/fixtures/blocking/${prog}.c")
   env_job("", compiler, a, log)
+}
+
+fn slot_number(tok: String): Int {
+  if tok.size > 1 && tok.starts_with("_") {
+    return tok[1..].to_i() ?? -1
+  }
+  -1
+}
+
+// `windows N` (the calls to avant_blocking_begin in a MIR dump), then
+// each line between such a call and the next call to avant_blocking_end
+// that names a local declared `slot` in its function.
+fn native_slot_lines(mir: String): String {
+  bad = Buf.new()
+  slots = Set(Int).new()
+  open = false
+  windows = 0
+  for line in mir.split("\n") {
+    t = line.strip()
+    if line.starts_with("fn ") {
+      slots = Set(Int).new()
+      open = false
+    } else if t.starts_with("let _") && t.ends_with(" slot") {
+      head = t[4..].split(" ")[0].split(":")[0]
+      k = slot_number(head)
+      if k >= 0 {
+        slots.add(k)
+      }
+    } else if t.contains("call avant_blocking_begin(") {
+      open = true
+      windows += 1
+    } else if t.contains("call avant_blocking_end(") {
+      open = false
+    } else if open {
+      words = t.split("(").join(" ").split(")").join(" ").split(",").join(" ").split(".").join(" ").split(" ")
+      hit = false
+      for w in words {
+        k = slot_number(w)
+        if k >= 0 && slots.has(k) {
+          hit = true
+        }
+      }
+      if hit {
+        bad.push_str("${t}\n")
+      }
+    }
+  }
+  "windows ${windows}\n${bad.to_s()}"
 }
 
 fn test_blocking_runs(c: Checks, compiler: String, root: String, dir: String) {
   modes = ["--debug", "--release"]
-  names = ["bk_debug", "bk_release"]
+  progs = ["blocking", "slots"]
   bj: Array(HJob) = []
-  for m in 0..modes.size {
-    bj.push(compile_mode(compiler, root, "${dir}/${names[m]}", "${dir}/${names[m]}.log", modes[m]))
+  for p in progs {
+    for m in 0..modes.size {
+      n = "${p}_${m}"
+      bj.push(compile_mode(compiler, root, p, "${dir}/${n}", "${dir}/${n}.log", modes[m]))
+    }
   }
+  da: Array(String) = []
+  da.push("dump")
+  da.push("${root}/tests/fixtures/blocking/slots.av")
+  bj.push(env_job("", compiler, da, "${dir}/slots.mir"))
   run_waves(bj)
-  for m in 0..modes.size {
-    c.eq_int(bj[m].code, 0, "blocking.av ${modes[m]}: compiles")
+  for pi in 0..progs.size {
+    for m in 0..modes.size {
+      c.eq_int(bj[pi * modes.size + m].code, 0, "${progs[pi]}.av ${modes[m]}: compiles")
+    }
   }
+  c.eq_int(bj[progs.size * modes.size].code, 0, "slots.av: dump exits 0")
+  found = native_slot_lines(log_text("${dir}/slots.mir"))
+  c.eq_str(found, "windows 2\n", "slots.av: its two blocking calls' native windows, and no root slot read or written between avant_blocking_begin and avant_blocking_end")
+  names = ["blocking_0", "blocking_1"]
   envs = bk_envs()
   runs: Array(HJob) = []
   for m in 0..modes.size {
@@ -53,7 +125,22 @@ fn test_blocking_runs(c: Checks, compiler: String, root: String, dir: String) {
       runs.push(run_job_env(dir, names[m], "${names[m]}.r${e}", envs[e]))
     }
   }
+  senvs = slot_envs()
+  for m in 0..modes.size {
+    for e in 0..senvs.size {
+      runs.push(run_job_env(dir, "slots_${m}", "slots_${m}.r${e}", senvs[e]))
+    }
+  }
   run_waves(runs)
+  for m in 0..modes.size {
+    for e in 0..senvs.size {
+      k = "slots_${m}.r${e}"
+      at = modes.size * envs.size + m * senvs.size + e
+      c.eq_int(runs[at].code, 0, "slots.av ${modes[m]} under '${senvs[e]}': exit 0")
+      c.eq_str(log_text("${dir}/${k}.out"), "48895\n", "slots.av ${modes[m]} under '${senvs[e]}': the known stdout")
+      c.eq_str(log_text("${dir}/${k}.err"), "", "slots.av ${modes[m]} under '${senvs[e]}': no stderr")
+    }
+  }
   want = bk_want()
   for m in 0..modes.size {
     for e in 0..envs.size {

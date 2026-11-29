@@ -262,11 +262,10 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         }
         // A reference the C function holds, or an aggregate the emitter
         // passes by the C ABI (its C ABI lowering), is a bare local of the call.
-        // A blocking call's own: a fresh local, written before the thread
-        // turns native (a program's variable is a root slot the call
-        // would read while it is native).
+        // A blocking call's operands are copied again just before the
+        // thread turns native (blocking_operands).
         k = b.types.kind(ps[i])
-        if (b.types.traced(ps[i]) || k == mk_agg) && (mir_bare_copy(o) < 0 || blocking) {
+        if (b.types.traced(ps[i]) || k == mk_agg) && mir_bare_copy(o) < 0 {
           lw.at(a.loc)
           o = lw.tmp(ps[i], b.rv_use(o))
         }
@@ -305,6 +304,7 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       nops: Array(MOperand) = []
       mark = b.temp(mt_i32)
       b.call(mark, "avant_blocking_mark", nops)
+      lw.blocking_operands(args, ps)
       lw.blocking_pins(cs, ps, args, agg_pins, agg_tys, e.loc)
       nops1: Array(MOperand) = []
       b.call(-1, "avant_blocking_begin", nops1)
@@ -318,11 +318,15 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       // From avant_blocking_begin to avant_blocking_end the thread is
       // native: another thread's collection reads and rewrites the frame
       // record's root slots meanwhile, so nothing between them may read
-      // or write one. The C call is marked as one that does not collect
-      // (verify_core.av's rule for a call with pinned arguments), and so
-      // are begin and end: no local is a root slot for them, the
+      // or write one (the verifier refuses it: verify_gc.av's rule for
+      // the native window). The C call is marked as one that does not
+      // collect (verify_core.av's rule for a call with pinned arguments),
+      // and so are begin and end: no local is a root slot for them, the
       // arguments are pinned (and pins are roots), and no slot is
-      // reloaded or cleared between them. The result goes into a local of
+      // reloaded or cleared between them: the operands are locals of
+      // their own, written after the last collecting call before begin
+      // (blocking_operands), so none is a slot, and a slot whose last
+      // read was its operand's copy dies (and is cleared) before begin. The result goes into a local of
       // its own once the thread is back, and the release that follows is
       // the collecting call: every slot is read again after it, when a
       // collection that ran during the call (or in a callback it made)
@@ -423,6 +427,30 @@ pub fn (lw: MirLower) native_cell_ptr(word: Int, pty: Int): Int {
   raw = lw.tmp(b.types.ptr_to(mt_u64), b.rv_addr_raw(b.pl(word)))
   up = lw.tmp(mt_ptr, b.rv_cast(raw, mt_ptr))
   lw.hold(lw.tmp(pty, b.rv_cast(up, pty)), pty)
+}
+
+// A blocking call's operands that name a local, each copied into a
+// fresh local just before the thread turns native. An argument lowered
+// before a later argument's collecting call (a second string's flat
+// form, say) is live across that call, so its local is a root slot, and
+// the C call would read it, and its death clear would write it, while
+// another thread's collection reads and writes the thread's slots back.
+// The copy is made after the last collecting call before the C call, so
+// it is never a slot, and the slot's last read is the copy, before
+// begin. A scalar local is never a slot, so only a traced one is
+// copied, and an operand with a projection (a field read through what
+// may be a slot) whatever its type.
+pub fn (lw: MirLower) blocking_operands(args: Array(MOperand), ps: Array(Int)) {
+  b = lw.lw_b
+  i = 0
+  while i < args.size && i < ps.size {
+    if p = args[i].place {
+      if p.proj.size > 0 || b.types.traced(b.func.locals[p.local].ty) {
+        args[i] = lw.tmp(ps[i], b.rv_use(args[i]))
+      }
+    }
+    i += 1
+  }
 }
 
 // A blocking call's pins, given back together after the call

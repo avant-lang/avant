@@ -1,7 +1,7 @@
 // The verifier's GC and dataflow rules (6): V9 (no read before a write,
 // lowered), V11 and V12 (traced locals live across a collecting call are
 // slots, final), V14 (the fresh exemption: an open holder), V15-V17 (leaf and frame shape, final), V19 (shared
-// modules, final).
+// modules, final), V22 (no slot access while the thread is native, final).
 
 import mir.types
 import mir.runtime
@@ -24,6 +24,68 @@ pub fn mir_verify_gc(v: MVerifier) {
     mir_v11_v12(v)
   }
   mir_v14(v)
+  if v.on(22) {
+    mir_v22(v)
+  }
+}
+
+fn mir_is_call_to(st: MStmt, name: String): Bool {
+  st.kind == msk_call && !mir_is_indirect(st) && st.callee == name
+}
+
+// V22: from a call to avant_blocking_begin to the next call to
+// avant_blocking_end the thread is native (a `fun blocking` call), and
+// another thread's collection reads and writes back every root slot of
+// its frame records meanwhile: no statement between the two reads or
+// writes a slot (a read races with the collection's write-back, and a
+// write, such as a slot's death clear, can be lost under it), and the
+// window closes in the block it opens in (the lowering emits it as one
+// straight run).
+fn mir_v22(v: MVerifier) {
+  f = v.func
+  reads: Array(Int) = []
+  b = 0
+  while b < f.blocks.size {
+    blk = f.blocks[b]
+    open = false
+    j = 0
+    while j < blk.stmts.size {
+      st = blk.stmts[j]
+      if mir_is_call_to(st, "avant_blocking_begin") {
+        open = true
+      } else if mir_is_call_to(st, "avant_blocking_end") {
+        open = false
+      } else if open {
+        reads.clear()
+        mir_stmt_reads(st, reads)
+        if p = st.place {
+          reads.push(p.local)
+        }
+        d = mir_stmt_def(st)
+        if d >= 0 {
+          reads.push(d)
+        }
+        hit = -1
+        for k in reads {
+          if hit < 0 && f.valid_local(k) && f.locals[k].slot {
+            hit = k
+          }
+        }
+        if hit >= 0 {
+          v.err(22, b, j, st.loc, "the slot _${hit} is read or written between avant_blocking_begin and avant_blocking_end, while the thread is native")
+        }
+      }
+      j += 1
+    }
+    if open {
+      loc = f.loc
+      if t = blk.term {
+        loc = t.loc
+      }
+      v.err(22, b, -1, loc, "avant_blocking_begin with no avant_blocking_end after it in its block")
+    }
+    b += 1
+  }
 }
 
 fn mir_is_indirect(st: MStmt): Bool {

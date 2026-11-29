@@ -1,0 +1,61 @@
+// `fun blocking` calls whose arguments are lowered before a later
+// argument's collecting call (a second string's flat form, a struct's
+// strings as C reads them), so the locals holding them are live across a
+// collecting call: root slots. While the call runs its thread is native
+// and another thread's young collection reads and writes back every root
+// slot of the thread, so the call's code must read no slot and clear none
+// between avant_blocking_begin and avant_blocking_end: the C call reads
+// plain copies made before begin, and the slots die before it.
+// tests/cases/test_ffi_blocking.av reads the MIR of this program for
+// that, and runs it while a task churns young collections (under
+// ThreadSanitizer a slot access in the window is a reported race).
+import std.sync
+
+struct Pair {
+  name: String
+  n: Int
+}
+
+lib bs {
+  fun blocking bs_echo(s: String, t: String, i: Int32): String
+  fun blocking bs_pair(s: String, p: Pair, i: Int32): Int
+  fun bs_stop
+  fun bs_running: Int32
+  fun avant_gc_collect_young
+}
+
+fn work(n: Int): Int {
+  hold = "hold-${n}"
+  other = "other-${n * 2}"
+  bs.avant_gc_collect_young()
+  r = bs.bs_echo(hold, other, n.to_i32())
+  p = Pair { name: "pair-${n}", n: n }
+  k = bs.bs_pair(hold, p, n.to_i32())
+  bs.avant_gc_collect_young()
+  hold.size + other.size + r.size + k + p.name.size
+}
+
+fn churn: Int {
+  t = 0
+  while bs.bs_running() != 0 {
+    for k in 0..200 {
+      t += "c-${k}".size
+    }
+    bs.avant_gc_collect_young()
+  }
+  t
+}
+
+fn main {
+  sync.set_pool_size(2)
+  h = spawn {
+    churn()
+  }
+  t = 0
+  for i in 0..1000 {
+    t += work(i)
+  }
+  bs.bs_stop()
+  _ = h.join()
+  puts("${t}")
+}
