@@ -104,7 +104,7 @@ pub fn (checker_self: Checker) body_vstep(body: Array(Stmt), ivar: String): Int 
   step = -1
   for stmt in body {
     got = checker_self.stmt_vstep(stmt, ivar)
-    if got == 0 - 2 {
+    if got == -2 {
       return -1
     }
     if got > 0 {
@@ -125,7 +125,7 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
         if v = s.value, v.kind == ex_int && v.int_bits >= 1 && v.int_bits <= 1000000 {
           return v.int_bits.to_i()
         }
-        return 0 - 2
+        return -2
       }
       if s.op == tk_eq {
         if v = s.value, v.kind == ex_binary && v.op == tk_plus, l = v.left, r = v.right {
@@ -136,15 +136,15 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
             return l.int_bits.to_i()
           }
         }
-        return 0 - 2
+        return -2
       }
-      return 0 - 2
+      return -2
     }
   }
   for st in s.then_body {
     got = checker_self.stmt_vstep(st, ivar)
-    if got == 0 - 2 {
-      return 0 - 2
+    if got == -2 {
+      return -2
     }
     if got > 0 {
       return got
@@ -152,8 +152,8 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
   }
   for st in s.else_body {
     got = checker_self.stmt_vstep(st, ivar)
-    if got == 0 - 2 {
-      return 0 - 2
+    if got == -2 {
+      return -2
     }
     if got > 0 {
       return got
@@ -161,8 +161,8 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
   }
   for st in s.body {
     got = checker_self.stmt_vstep(st, ivar)
-    if got == 0 - 2 {
-      return 0 - 2
+    if got == -2 {
+      return -2
     }
     if got > 0 {
       return got
@@ -570,7 +570,7 @@ pub fn (checker_self: Checker) bound_delta_of(e: Expr): Int {
     }
     cc = checker_self.cs_cont_of_var(e.ident)
     if cc.size > 0 {
-      return 0 - checker_self.cs_delta_of_var(e.ident)
+      return -checker_self.cs_delta_of_var(e.ident)
     }
     return 0
   }
@@ -716,7 +716,7 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
                   if sl2.kind == ex_name && checker_self.lit_small(sr2) {
                     d = sr2.int_bits.to_i()
                     if sz.op == tk_minus {
-                      d = 0 - d
+                      d = -d
                     }
                     checker_self.cs_put(v, sl2.ident, d, checker_self.next_stamp())
                   }
@@ -1116,9 +1116,9 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
     }
     delta = checker_self.bound_delta_of(b)
     if is_le {
-      slack = (0 - delta) - 1
+      slack = (-delta) - 1
     } else {
-      slack = 0 - delta
+      slack = -delta
     }
     if slack < 0 {
       return
@@ -1193,7 +1193,7 @@ pub fn (checker_self: Checker) cap_get(name: String): Int {
       return checker_self.facts.cap_val[i]
     }
   }
-  0 - 1
+  -1
 }
 
 pub fn (checker_self: Checker) cap_remove(name: String) {
@@ -1220,7 +1220,7 @@ pub fn (checker_self: Checker) gcap_put(name: String, val: Int) {
 }
 
 pub fn (checker_self: Checker) gcap_get(name: String): Int {
-  best = 0 - 1
+  best = -1
   for i in 0..checker_self.facts.gcap_var.size {
     if checker_self.facts.gcap_live[i] == 1 && checker_self.facts.gcap_var[i] == name && (best < 0 || checker_self.facts.gcap_val[i] < best) {
       best = checker_self.facts.gcap_val[i]
@@ -1430,7 +1430,7 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     if e.int_bits <= 4611686018427387904 {
       return e.int_bits.to_i()
     }
-    return 0 - 1
+    return -1
   }
   if e.kind == ex_name {
     return checker_self.cap_of(e.ident)
@@ -1443,34 +1443,34 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     if e.ident == "size" {
       return 2147483647
     }
-    return 0 - 1
+    return -1
   }
   if e.kind == ex_binary {
     if l = e.left, r = e.right {
       cl = checker_self.cap_of_expr(l)
       if cl < 0 {
-        return 0 - 1
+        return -1
       }
       if e.op == tk_plus {
         cr = checker_self.cap_of_expr(r)
         if cr < 0 {
-          return 0 - 1
+          return -1
         }
         if cl > 2305843009213693952 - cr {
-          return 0 - 1
+          return -1
         }
         return cl + cr
       }
       if e.op == tk_star {
         cr = checker_self.cap_of_expr(r)
         if cr < 0 {
-          return 0 - 1
+          return -1
         }
         if cl == 0 || cr == 0 {
           return 0
         }
         if cl > 9223372036854775807 / cr {
-          return 0 - 1
+          return -1
         }
         return cl * cr
       }
@@ -1478,11 +1478,11 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
         if checker_self.expr_nonneg(r) {
           return cl
         }
-        return 0 - 1
+        return -1
       }
     }
   }
-  0 - 1
+  -1
 }
 
 pub fn (checker_self: Checker) flip_cmp(op: Int): Int {

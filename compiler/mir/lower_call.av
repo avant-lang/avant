@@ -607,9 +607,9 @@ pub fn (lw: MirLower) int_abs(ty: Int, v: MOperand, loc: Location): MOperand {
   join = b.block()
   b.branch(c, neg, join)
   b.at(neg)
-  min = lw.int_const(ty, 0 - 2147483647 - 1)
+  min = lw.int_const(ty, -2147483647 - 1)
   if ty == mt_i64 {
-    min = lw.int_const(ty, 0 - 9223372036854775807 - 1)
+    min = lw.int_const(ty, -9223372036854775807 - 1)
   }
   is_min = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(d), min))
   ok = lw.trap_open(is_min, true)
@@ -660,7 +660,7 @@ pub fn (lw: MirLower) int_convert(v: MOperand, from: Int, to: Int, loc: Location
   if mir_int_signed(from) {
     c0 = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), lw.int_const(from, 0)))
     if to == mt_i32 {
-      lo = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), b.c_i64(0 - 2147483648)))
+      lo = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), b.c_i64(-2147483648)))
       hi = lw.tmp(mt_bool, b.rv_cmp(mop_le, b.copy_local(x), b.c_i64(2147483647)))
       inside = lw.tmp(mt_bool, b.rv_bin(mop_and, lo, hi))
     } else if to == mt_u32 && from == mt_i64 {

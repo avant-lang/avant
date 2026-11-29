@@ -203,7 +203,7 @@ fn tl_wide(f: MFunc, loc: MLoc, blk0: MBlock, o: MOperand, fail: Int, out: Array
     r.a = tl_int(o.ival.to_i(), mt_i64)
     blk.stmts.push(tl_assign(loc, w, r))
     out[0] = w
-    if o.ival.to_i() < 0 - 2147483647 - 1 || o.ival.to_i() > 2147483647 {
+    if o.ival.to_i() < -2147483647 - 1 || o.ival.to_i() > 2147483647 {
       // Out of the i32 range: never tiled (the test fails).
       return tl_cmp_test(f, loc, blk, mop_lt, tl_int(1, mt_i64), tl_int(0, mt_i64), fail)
     }
@@ -215,7 +215,7 @@ fn tl_wide(f: MFunc, loc: MLoc, blk0: MBlock, o: MOperand, fail: Int, out: Array
   if f.locals[v].ty != mt_i64 {
     return blk
   }
-  blk = tl_cmp_test(f, loc, blk, mop_ge, tl_copy(w), tl_int(0 - 2147483647 - 1, mt_i64), fail)
+  blk = tl_cmp_test(f, loc, blk, mop_ge, tl_copy(w), tl_int(-2147483647 - 1, mt_i64), fail)
   tl_cmp_test(f, loc, blk, mop_le, tl_copy(w), tl_int(2147483647, mt_i64), fail)
 }
 
@@ -793,7 +793,7 @@ fn tl_pure_kind(g: MFunc): Int {
         for oo in ops {
           o = oo ?? return 0
           if o.kind == mok_int {
-            if o.ival.to_i() < 0 - 2147483647 || o.ival.to_i() > 2147483647 {
+            if o.ival.to_i() < -2147483647 || o.ival.to_i() > 2147483647 {
               return 0
             }
           } else {
@@ -1491,7 +1491,7 @@ fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int), vm
 // too (both tested where the tile starts).
 fn tl_range_ok(f: MFunc, nest: TlNest, nm: TlNames, o: MOperand): Bool {
   if o.kind == mok_int {
-    return o.ival.to_i() >= 0 - 2147483647 && o.ival.to_i() <= 2147483647
+    return o.ival.to_i() >= -2147483647 && o.ival.to_i() <= 2147483647
   }
   v = tl_local(o)
   if v < 0 || !tl_int_type(f.locals[v].ty) {
@@ -1538,7 +1538,7 @@ fn tl_range_ok(f: MFunc, nest: TlNest, nm: TlNames, o: MOperand): Bool {
   ends: Array(MOperand) = [start, bound]
   for e in ends {
     if e.kind == mok_int {
-      if e.ival.to_i() < 0 - 2147483647 || e.ival.to_i() > 2147483647 {
+      if e.ival.to_i() < -2147483647 || e.ival.to_i() > 2147483647 {
         return false
       }
     } else {
