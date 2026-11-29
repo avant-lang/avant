@@ -1848,11 +1848,31 @@ static int tmp_is_dot(const char *n) {
   return n[0] == '.' && (n[1] == 0 || (n[1] == '.' && n[2] == 0));
 }
 
+/* The listing buffer of a directory below the top one: room for one
+ * entry of the longest name (a 255-byte name takes 280 bytes), so that
+ * the walk's 64 levels fit the 64 KiB signal stack the crash handler runs
+ * on (2 KiB a level overflowed it: a deep private tree faulted the
+ * cleanup again, in a task, and on the main thread overwrote what lies
+ * below the static signal stack). The top level keeps a larger one. */
+#define TMP_DENTS_TOP 2048
+#define TMP_DENTS_SUB 320
+
+static void tmp_empty_with(int fd, int depth, char *buf, long size);
+
+static void tmp_empty_sub(int fd, int depth) {
+  char buf[TMP_DENTS_SUB];
+  tmp_empty_with(fd, depth, buf, (long)sizeof buf);
+}
+
 /* Empties the directory open at fd, depth-first. Deleting while reading
  * can skip entries, so each level re-reads from the start until a pass
  * finds nothing left to delete. */
 static void tmp_empty_dir(int fd, int depth) {
-  char buf[2048];
+  char buf[TMP_DENTS_TOP];
+  tmp_empty_with(fd, depth, buf, (long)sizeof buf);
+}
+
+static void tmp_empty_with(int fd, int depth, char *buf, long size) {
   int again = 1;
   int passes = 0;
   if (depth > 64) {
@@ -1863,7 +1883,7 @@ static void tmp_empty_dir(int fd, int depth) {
     passes++;
     lseek(fd, 0, SEEK_SET);
     for (;;) {
-      long n = syscall(SYS_getdents64, fd, buf, sizeof buf);
+      long n = syscall(SYS_getdents64, fd, buf, size);
       long off = 0;
       if (n <= 0) {
         break;
@@ -1881,7 +1901,7 @@ static void tmp_empty_dir(int fd, int depth) {
         if (errno == EISDIR || errno == EPERM) {
           int sub = openat(fd, d->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
           if (sub >= 0) {
-            tmp_empty_dir(sub, depth + 1);
+            tmp_empty_sub(sub, depth + 1);
             close(sub);
           }
           unlinkat(fd, d->d_name, AT_REMOVEDIR);
