@@ -966,6 +966,14 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
 
 pub fn (checker_self: Checker) attach_bounds(fnn: Function) {
   for param in fnn.params {
+    tn = param.type
+    if fnn.owner.size > 0 && tn.bounds.size > 0 && tn.members.size == 0 && !tn.fn_type && !tn.nilable && !fnn.type_params.has(tn.name) {
+      // A method's parameter of its class's type parameter: in an
+      // instance the name is the type argument already, so the place is
+      // the parameter's own, never the call that made the instance.
+      checker_self.fail(param.loc, "a method's bound is only allowed on its own type parameters: a class's type parameter takes its bound where the class declares it (class Top(T: Ranked))")
+      return
+    }
     checker_self.collect_bounds(fnn, param.type)
     if checker_self.has_err() {
       return

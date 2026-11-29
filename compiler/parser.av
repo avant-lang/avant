@@ -2621,6 +2621,7 @@ pub class Parser {
       by = rb.by
       seen_range = self.defers_seen
       raw_body = self.parse_block()
+      self.refuse_for_else()
       end_name = "__for${id}_end"
       pending = false
       if _ = rb.named {
@@ -2662,6 +2663,7 @@ pub class Parser {
     }
     seen_walk = self.defers_seen
     raw_body2 = self.parse_block()
+    self.refuse_for_else()
     self.for_last = ""
     xs_name = "__for${id}_xs"
     idx_name = "__for${id}_i"
@@ -2702,6 +2704,25 @@ pub class Parser {
       s2.latch = s2.body.size - n_walk
     }
     s2
+  }
+
+  // `for v in c { ... } else e { ... }`, written as the while form's
+  // else: a for has none. The else and its block are read and dropped,
+  // so the rest of the file still parses.
+  pub fn refuse_for_else {
+    if self.current().kind != tk_else {
+      return
+    }
+    fail(self.current().loc, "a for loop has no else: a walk whose step can fail is written while v = it.next() { ... } else e { ... }, whose else runs once when the loop ends, with the failure in e")
+    self.bump()
+    self.skip_newlines()
+    if self.current().kind == tk_ident {
+      self.bump()
+      self.skip_newlines()
+    }
+    if self.current().kind == tk_l_brace {
+      _ = self.parse_block()
+    }
   }
 
   pub fn parse_switch: Expr {
@@ -3861,6 +3882,12 @@ pub class Parser {
 
   pub fn collect_idents(expr: Expr, segs: Array(String)): Bool {
     if expr.kind == ex_name {
+      if expr.type_args.size > 0 {
+        // `Bag.new(s)` read as a type application is no name of a
+        // qualifier: `Bag.new(s).items.has(n)` is a method call on it,
+        // not `has` of a module `new.items`.
+        return false
+      }
       segs.push(expr.ident)
       return true
     }

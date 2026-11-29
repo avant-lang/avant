@@ -381,13 +381,22 @@ pub fn (checker_self: Checker) json_call_to(expr: Expr, sig: FuncSig, arg_tys: A
     }
     got = checker_self.fit_call_arg(expr.args[i], got, sig.params[i])
     if !ty_assignable(got, sig.params[i]) {
+      // The number as written: decode's type, its second argument, is
+      // no longer among the arguments.
       n = i + 1
+      if expr.callee == "decode" && i > 0 {
+        n = i + 2
+      }
       checker_self.fail(expr.args[i].loc, "argument ${n} of json.${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}")
     }
     i += 1
   }
   if expr.args.size > sig.params.size {
-    checker_self.fail(expr.loc, "json.${expr.callee} takes at most ${sig.params.size + 1} arguments")
+    most = sig.params.size
+    if expr.callee == "decode" {
+      most += 1
+    }
+    checker_self.fail(expr.loc, "json.${expr.callee} takes at most ${most} arguments")
   }
   expr.resolved = sig.node.emit_name
   expr.receiver = nil
