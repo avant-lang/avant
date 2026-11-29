@@ -591,10 +591,7 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
     }
   }
   expr.field_exprs = []
-  names: Array(String) = []
-  for i in 0..npos {
-    names.push("")
-  }
+  names: Array(String) = Array(String).new(npos, "")
   for i in npos..fnn.params.size {
     if given[i].size > 0 {
       names.push(fnn.params[i].name)
@@ -615,10 +612,7 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
       return given
     }
   }
-  order: Array(Int) = []
-  for i in 0..npos {
-    order.push(i)
-  }
+  order: Array(Int) = Array(Int).new(npos, (i) { i })
   order.concat(written)
   for i in npos..fnn.params.size {
     if given[i].size == 0 {
@@ -716,12 +710,7 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
     return nil
   }
   from = sig.node.type_params
-  to: Array(TypeName) = []
-  i = 0
-  while i < from.size {
-    to.push(ty_to_type_name(subst[i], loc))
-    i += 1
-  }
+  to: Array(TypeName) = Array(TypeName).new(from.size, (i) { ty_to_type_name(subst[i], loc) })
   emit = sig_mangle(sig.node.name, subst)
   if existing = checker_self.find_instance(emit) {
     return checker_self.find_sig_by_node(existing)

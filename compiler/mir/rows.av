@@ -661,10 +661,7 @@ fn rw_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
               t = mir_verdict_local(f, f.locals[r].ty)
               vs: Array(MStmt) = [rw_assign(st.loc, t, st.rv ?? rw_use(rw_copy_local(nr)))]
               vs.concat(mir_verdict_same(m, f, st.loc, t, nr, "a row proven the same object on every iteration of a loop changed", mir_by_rows()))
-              ns: Array(MStmt) = []
-              for q in 0..j {
-                ns.push(blk.stmts[q])
-              }
+              ns: Array(MStmt) = Array(MStmt).new(j, (q) { blk.stmts[q] })
               ns.concat(vs)
               for q in j..blk.stmts.size {
                 ns.push(blk.stmts[q])

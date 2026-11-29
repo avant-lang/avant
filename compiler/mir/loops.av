@@ -1393,14 +1393,11 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
   // The copy's block numbers come after the guard's, so map them last.
   g0 = lv_new_block(f)
   blk = g0
-  sizes: Array(Int) = []
-  i = 0
-  while i < terms.hs.size {
+  sizes: Array(Int) = Array(Int).new(terms.hs.size, (i) {
     out: Array(Int) = [0]
     blk = lv_holder_size(f, loc, blk, terms.hs[i], terms.hks[i], hdr, out)
-    sizes.push(out[0])
-    i += 1
-  }
+    out[0]
+  })
   xp = -1
   if terms.uses_bound() {
     x64 = -1
@@ -1506,10 +1503,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
   }
   last = blk
   // The copy.
-  map: Array(Int) = []
-  for b in 0..n0 {
-    map.push(-1)
-  }
+  map: Array(Int) = Array(Int).new(n0, -1)
   for b in 0..n0 {
     if lp.body[b] {
       nb = lv_new_block(f)
@@ -1803,10 +1797,7 @@ fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool,
               vc.collects = false
               vs: Array(MStmt) = [vc]
               vs.concat(mir_verdict_same(m, f, st.loc, t, held[k], "a string's size, view test or bytes' address proven unchanged since it was read changed", mir_by_strings()))
-              ns: Array(MStmt) = []
-              for q in 0..j {
-                ns.push(blk.stmts[q])
-              }
+              ns: Array(MStmt) = Array(MStmt).new(j, (q) { blk.stmts[q] })
               ns.concat(vs)
               for q in j..blk.stmts.size {
                 ns.push(blk.stmts[q])
