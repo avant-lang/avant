@@ -599,7 +599,7 @@ pub fn (lw: MirLower) recv_store_check(p: MPlace, loc: Location) {
     return
   }
   b = lw.lw_b
-  b.call(-1, "avant_array_recv_store", lw.two(b.copy_local(lw.lw_self), b.str_const(lw.site_text(loc))))
+  b.call(-1, "avant_array_recv_store", [b.copy_local(lw.lw_self), b.str_const(lw.site_text(loc))])
 }
 
 // FILE:LINE:COL as every trap names its site (the file relative to the
@@ -862,7 +862,7 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   v = lw.call_to(ret, sym, all)
   k = if ret != mt_void { lw.hold(v, ret) } else { -1 }
   lw.at(e.loc)
-  b.call(-1, "avant_array_unhold", lw.one(lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))))
+  b.call(-1, "avant_array_unhold", [lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))])
   if k >= 0 {
     return b.copy_local(k)
   }
@@ -894,7 +894,7 @@ pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty): MOperand {
   b = lw.lw_b
   h = lw.hold(o, aty)
   c = b.temp(aty)
-  b.call(c, "avant_array_copy", lw.three(b.copy_local(h), lw.elem_size(aty), lw.buf_tid(aty)))
+  b.call(c, "avant_array_copy", [b.copy_local(h), lw.elem_size(aty), lw.buf_tid(aty)])
   if inner = t.inner, inner.is_array() {
     ity = lw.elem_of(aty)
     n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), 1))))

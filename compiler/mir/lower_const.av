@@ -170,7 +170,7 @@ pub fn (lw: MirLower) lower_const_inits {
       }
       lw.at(d.loc)
       where = "${lw.rel_path(d.loc.path)}:${d.loc.line()}:${d.loc.column()}"
-      b.call(-1, "avant_const_begin", lw.one(b.str_const("the constant ${d.name} (${where})")))
+      b.call(-1, "avant_const_begin", [b.str_const("the constant ${d.name} (${where})")])
       v = lw.lower_expr(d.value)
       if lw.failed() {
         return
@@ -192,7 +192,7 @@ pub fn (lw: MirLower) lower_const_inits {
         for fl in fails {
           shown.push(fl.show())
         }
-        b.call(-1, "avant_trap_const", lw.one(b.str_const("the constant ${d.name} has no value: computed before main, its value is a failure (${shown.join(" or ")})")))
+        b.call(-1, "avant_trap_const", [b.str_const("the constant ${d.name} has no value: computed before main, its value is a failure (${shown.join(" or ")})")])
         b.unreachable()
         b.at(bok)
         lw.at(d.loc)
@@ -219,7 +219,7 @@ pub fn (lw: MirLower) lower_const_inits {
         }
         slot = MOperand.new(mok_global, mt_ptr)
         slot.text = d.slot
-        b.call(-1, "avant_const_ready", lw.two(slot, b.c_u64(mask.wrap_i())))
+        b.call(-1, "avant_const_ready", [slot, b.c_u64(mask.wrap_i())])
       }
     }
   }

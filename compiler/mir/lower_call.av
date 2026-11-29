@@ -306,16 +306,16 @@ pub fn (lw: MirLower) lower_puts(arg: Expr, unsigned: Bool, loc: Location): MOpe
   }
   lw.at(loc)
   if !unsigned && ty == mt_f64 {
-    b.call(-1, "avant_puts_f64", lw.one(v))
+    b.call(-1, "avant_puts_f64", [v])
     return b.c_i32(0)
   }
   if !unsigned && ty == mt_str {
-    b.call(-1, "avant_puts_str", lw.one(v))
+    b.call(-1, "avant_puts_str", [v])
     return b.c_i32(0)
   }
   if !unsigned && ty == mt_bool {
     w = lw.tmp(mt_i32, b.rv_cast(v, mt_i32))
-    b.call(-1, "avant_puts_bool", lw.one(w))
+    b.call(-1, "avant_puts_bool", [w])
     return b.c_i32(0)
   }
   if unsigned || ty == mt_u32 || ty == mt_u64 {
@@ -326,13 +326,13 @@ pub fn (lw: MirLower) lower_puts(arg: Expr, unsigned: Bool, loc: Location): MOpe
     if ty != mt_u64 {
       v = lw.tmp(mt_u64, b.rv_cast(v, mt_u64))
     }
-    b.call(-1, "avant_puts_u64", lw.one(v))
+    b.call(-1, "avant_puts_u64", [v])
     return b.c_i32(0)
   }
   if ty != mt_i64 {
     v = lw.tmp(mt_i64, b.rv_cast(v, mt_i64))
   }
-  b.call(-1, "avant_puts_i64", lw.one(v))
+  b.call(-1, "avant_puts_i64", [v])
   b.c_i32(0)
 }
 
@@ -376,7 +376,7 @@ pub fn (lw: MirLower) lower_out(arg: Expr, how: Int, loc: Location): MOperand {
 pub fn (lw: MirLower) lower_out_str(v: MOperand, puts: Bool, how: Int): MOperand {
   b = lw.lw_b
   if puts {
-    b.call(-1, "avant_puts_str", lw.one(v))
+    b.call(-1, "avant_puts_str", [v])
     return b.c_i32(0)
   }
   args: Array(MOperand) = []
@@ -399,7 +399,7 @@ pub fn (lw: MirLower) lower_exit(e: Expr): MOperand {
     v = lw.tmp(mt_int, b.rv_cast(v, mt_int))
   }
   st = lw.exit_status(v, e.loc)
-  b.call(-1, "avant_exit", lw.one(st))
+  b.call(-1, "avant_exit", [st])
   b.unreachable()
   b.c_i32(0)
 }
@@ -413,7 +413,7 @@ pub fn (lw: MirLower) lower_panic(e: Expr): MOperand {
     return b.c_i32(0)
   }
   lw.at(e.loc)
-  b.call(-1, "avant_trap_expect", lw.one(v))
+  b.call(-1, "avant_trap_expect", [v])
   b.unreachable()
   b.c_i32(0)
 }
@@ -665,7 +665,7 @@ pub fn (lw: MirLower) int_convert(v: MOperand, from: Int, to: Int, loc: Location
     wide = lw.tmp(mt_i64, b.rv_cast(b.copy_local(x), mt_i64))
   }
   kind = 16 + mir_convert_code(from) * 4 + mir_convert_code(to)
-  lw.trap_close(ok, "avant_trap_convert", lw.two(wide, b.c_i32(kind)), loc)
+  lw.trap_close(ok, "avant_trap_convert", [wide, b.c_i32(kind)], loc)
   lw.tmp(to, b.rv_cast(b.copy_local(x), to))
 }
 
@@ -683,7 +683,7 @@ pub fn (lw: MirLower) f64_to_i32(v: MOperand, loc: Location): MOperand {
   c2 = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(x), hi))
   inside = lw.tmp(mt_bool, b.rv_bin(mop_and, c1, c2))
   ok = lw.trap_open(inside, false)
-  lw.trap_close(ok, "avant_trap_to_i", lw.one(b.copy_local(x)), loc)
+  lw.trap_close(ok, "avant_trap_to_i", [b.copy_local(x)], loc)
   lw.tmp(mt_int, b.rv_cast(b.copy_local(x), mt_int))
 }
 

@@ -582,12 +582,12 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
     b.assign(b.pl(k), b.rv_use(nv))
     neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
     ok = lw.trap_open(neg, true)
-    lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(4)), e.loc)
+    lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(4)], e.loc)
     e.size_expr = nil
     h = lw.lower_hash_new(e)
     e.size_expr = x
     hk = lw.hold(h, ty)
-    b.call(-1, "avant_hash_reserve", lw.two(b.copy_local(hk), b.copy_local(k)))
+    b.call(-1, "avant_hash_reserve", [b.copy_local(hk), b.copy_local(k)])
     return b.copy_local(hk)
   }
   d = if t = e.ty { lw.hash_desc(t, e.loc) } else { 0 }
@@ -598,7 +598,7 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
   if t = e.ty, lw.hash_typed(t, e.loc) {
     return lw.hash_create_typed(e, t, ty, d)
   }
-  lw.call_to(ty, "avant_hash_create", lw.one(b.c_u32(d)))
+  lw.call_to(ty, "avant_hash_create", [b.c_u32(d)])
 }
 
 // Whether the hash is made by avant_hash_create_typed: a struct key
@@ -811,16 +811,16 @@ pub fn (lw: MirLower) hash_set(ht: Ty, h: MOperand, key: MOperand, val: MOperand
   b = lw.lw_b
   k = lw.hash_key_arg(ht, key, loc)
   if lw.hash_val_ref(ht, loc) {
-    b.call(-1, lw.hash_op(ht, "set_ref", loc), lw.three(h, k, val))
+    b.call(-1, lw.hash_op(ht, "set_ref", loc), [h, k, val])
     return
   }
   if lw.hash_val_agg(ht, loc) {
     s = b.temp(b.types.addr_of(vty))
-    b.call(s, lw.hash_op(ht, "slot", loc), lw.two(h, k))
+    b.call(s, lw.hash_op(ht, "slot", loc), [h, k])
     b.assign(b.deref(b.pl(s)), b.rv_use(val))
     return
   }
-  p = lw.call_to(mt_ptr, lw.hash_op(ht, "put", loc), lw.two(h, k))
+  p = lw.call_to(mt_ptr, lw.hash_op(ht, "put", loc), [h, k])
   q = lw.hash_slot(p, vty)
   b.assign(b.deref(b.pl(q)), b.rv_use(val))
 }
@@ -1347,7 +1347,7 @@ pub fn (lw: MirLower) buf_new_filled(e: Expr): MOperand {
   b.assign(b.pl(k), b.rv_use(ops[0]))
   neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
   ok = lw.trap_open(neg, true)
-  lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(3)), e.loc)
+  lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(3)], e.loc)
   v = lw.byte_checked(ops[1], e.loc)
-  lw.call_to(ty, "avant_buf_new_filled", lw.two(b.copy_local(k), v))
+  lw.call_to(ty, "avant_buf_new_filled", [b.copy_local(k), v])
 }
