@@ -211,6 +211,13 @@ void avant_trap_walk_at(int32_t what, int32_t site) {
  * their other callers. */
 static const char *frozen_op(int32_t op) {
   static const char *names[] = {"push", "pop", "clear", "fill", "sort", "reverse", "reserve", "an element store", "delete_if", "insert", "delete_at", "concat", "shuffle"};
+  /* 13 is the receiver's store (AVANT_FROZEN_RECV, named by its own
+   * text); 14 is try_delete_at, which the compiler passes for itself so
+   * that the trap names the method the program called, not the delete_at
+   * it is made of. */
+  if (op == 14) {
+    return "try_delete_at";
+  }
   return op >= 0 && op <= 12 ? names[op] : "a change";
 }
 
