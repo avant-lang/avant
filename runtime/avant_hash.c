@@ -1582,7 +1582,11 @@ void avant_hash_clear(void *hp) {
     memset(h->vals, 0, (size_t)end << h->vshift);
   }
   memset(h->meta, 0, (size_t)meta_bytes(h, h->cap));
-  h->changes += HASH_DELETED * (uint32_t)h->size;
+  /* A walk reads a clear of one key as that key's deletion, and of more
+   * as a deletion of another key (it traps); the step is capped at two
+   * deletions, since the count wraps: a clear of 65536 keys, counted
+   * whole, left it as it was (no trap), and of 65537 as one deletion. */
+  h->changes += HASH_DELETED * (uint32_t)(h->size < 2 ? h->size : 2);
   h->size = 0;
   h->used = 0;
 }
@@ -1623,8 +1627,9 @@ static int needs_grow(const AvantHash *h) {
 }
 
 /* The value of KEY, inserted holding zero when absent (*found 0, else 1;
- * found may be NULL). GROW_FIRST: room is made before the lookup, as a
- * set always did; else only when the key is absent. A growth may
+ * found may be NULL). GROW_FIRST: the call is a set (a String key it
+ * finds is replaced by the one given). Room is made only when the key is
+ * absent, after the lookup, for a set too. A growth may
  * collect; the address stays valid until the caller's next call that may
  * collect. Scalar values only: the caller's store needs no barrier. When
  * no growth is due, the key is found or inserted with no handle scope
@@ -1668,23 +1673,24 @@ static void *put_ik(AvantHash *h, avant_int key, int32_t *found, int grow_first)
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   uint32_t hv = hash_int(key, h->seed);
-  int grow = needs_grow(h);
-  if (!(grow_first && grow)) {
-    if (find_int(h, key, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      return val_at(h, h->vals, e);
+  /* The key is looked up before any growth, a set's too: a store into a
+   * key already there never grows or compacts the table, whose entry
+   * numbers a walk in progress keeps (a growth renumbers them, and a
+   * walk that had deleted its visited key then skipped the next one). */
+  if (find_int(h, key, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
-    if (!grow) {
-      if (found) {
-        *found = 0;
-      }
-      e = claim(h, pos, 1, hv);
-      ikey_put(h, h->keys, e, key);
-      zero_val(h, val_at(h, h->vals, e));
-      return val_at(h, h->vals, e);
+    return val_at(h, h->vals, e);
+  }
+  if (!needs_grow(h)) {
+    if (found) {
+      *found = 0;
     }
+    e = claim(h, pos, 1, hv);
+    ikey_put(h, h->keys, e, key);
+    zero_val(h, val_at(h, h->vals, e));
+    return val_at(h, h->vals, e);
   }
   return put_ik_slow(h, key, hv, found, grow_first);
 }
@@ -1739,28 +1745,26 @@ static void *put_sk(AvantHash *h, const char *key, int32_t *found, int grow_firs
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   size_t n = avant_str_n(key);
   uint32_t hv = hash_bytes(key, n, h->seed);
-  int grow = needs_grow(h);
-  if (!(grow_first && grow)) {
-    if (find_bytes(h, key, n, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      /* A set keeps the key it was given, as the table always did. */
-      if (grow_first && skey_at(h->keys, e) != key) {
-        store_str_key(h, e, key, hv);
-        states_of(h)[e] = occ_mark(key, n);
-      }
-      return val_at(h, h->vals, e);
+  /* Looked up before any growth, as put_ik. */
+  if (find_bytes(h, key, n, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
-    if (!grow) {
-      if (found) {
-        *found = 0;
-      }
-      e = claim(h, pos, occ_mark(key, n), hv);
+    /* A set keeps the key it was given, as the table always did. */
+    if (grow_first && skey_at(h->keys, e) != key) {
       store_str_key(h, e, key, hv);
-      zero_val(h, val_at(h, h->vals, e));
-      return val_at(h, h->vals, e);
+      states_of(h)[e] = occ_mark(key, n);
     }
+    return val_at(h, h->vals, e);
+  }
+  if (!needs_grow(h)) {
+    if (found) {
+      *found = 0;
+    }
+    e = claim(h, pos, occ_mark(key, n), hv);
+    store_str_key(h, e, key, hv);
+    zero_val(h, val_at(h, h->vals, e));
+    return val_at(h, h->vals, e);
   }
   return put_sk_slow(h, key, n, hv, found, grow_first);
 }
@@ -1920,13 +1924,13 @@ static void *put_xk(AvantHash *h, const char *k, int32_t *found, int grow_first)
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   uint32_t hv = xkey_hash(h, k);
-  if (!(grow_first && needs_grow(h))) {
-    if (find_struct(h, k, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      return val_at(h, h->vals, e);
+  (void)grow_first;
+  /* Looked up before any growth, as put_ik. */
+  if (find_struct(h, k, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
+    return val_at(h, h->vals, e);
   }
   if (needs_grow(h)) {
     {
@@ -2362,13 +2366,13 @@ static void *put_uk(AvantHash *h, const char *k, int32_t *found, int grow_first)
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &h);
   uint32_t hv = ukey_hash(&h, k);
-  if (!(grow_first && needs_grow(h))) {
-    if (find_user(&h, k, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      return val_at(h, h->vals, e);
+  (void)grow_first;
+  /* Looked up before any growth, as put_ik. */
+  if (find_user(&h, k, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
+    return val_at(h, h->vals, e);
   }
   if (needs_grow(h)) {
     grow(h);
