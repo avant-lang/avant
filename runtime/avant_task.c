@@ -362,7 +362,8 @@ static void die_task(const char *msg) {
  * collector runs no destructors, and the block's frames are garbage once
  * the frame chain is set back to the entry's). There the task ends:
  * every gate the block still held is poisoned and given up (a Mutex held
- * at the trap: its next `with` is told, avant_gate_lock_with), the
+ * at the trap: its next `with` is told, avant_gate_lock_with; a no-GC
+ * region C opened is left), the
  * block's end on a trap runs (the generated `#fail` thunk: the captured
  * arrays thawed, the captured channels closed), and the join gives
  * the trap as a TaskError. The normal path pays the jump buffer's save
@@ -388,6 +389,10 @@ typedef struct AvantRecover {
   int cb;
   int pins;
   int holds;
+  /* The thread's no-GC region depth (GcThread.nogc) at the recovery
+   * point: a trap inside a region C opened (avant_gc_defer_enter) skips
+   * its leave, and the depth is set back to this. */
+  int nogc;
   int arr_holds;
   int hash_probes;
   char *what;
@@ -1335,6 +1340,11 @@ static void ensure_pool(void) {
  * held. */
 static void recover_end(AvantRecover *rec) {
   int i;
+  /* First the region depth: a no-GC region C opened below the recovery
+   * point is left (its leave was skipped), or the thread would run every
+   * later task inside it, never stopping for another thread's collection,
+   * which then waited for good; a hold's end below may collect. */
+  avant_gc_nogc_restore(rec->nogc);
   for (i = g_held_n; i > rec->held; i--) {
     gate_dead(held_at(i - 1));
   }
@@ -1369,6 +1379,7 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   rec.cb = g_cb_depth + 1;
   rec.pins = g_pin_n;
   rec.holds = g_hold_n;
+  rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
   rec.what = NULL;
@@ -1486,6 +1497,7 @@ static void run_task(AvantTask *t) {
   rec.cb = g_cb_depth;
   rec.pins = g_pin_n;
   rec.holds = g_hold_n;
+  rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
   rec.what = NULL;
@@ -1544,6 +1556,7 @@ static void run_par(Job *job) {
   rec.cb = g_cb_depth;
   rec.pins = g_pin_n;
   rec.holds = g_hold_n;
+  rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
   rec.what = NULL;

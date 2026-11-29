@@ -1018,6 +1018,18 @@ __attribute__((visibility("hidden"))) void avant_gc_nogc_end(void) {
   }
 }
 
+__attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void) {
+  return gc_thread.nogc;
+}
+
+/* A recovery point's depth set back: the regions opened below it are
+ * left, as their leaves would have (the end collects nothing). */
+__attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth) {
+  if (depth >= 0 && depth < gc_thread.nogc) {
+    gc_thread.nogc = depth;
+  }
+}
+
 void avant_world_lock(void) {
   gc_init();
   pthread_mutex_lock(&gc_heap.world);

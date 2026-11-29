@@ -378,6 +378,11 @@ extern atomic_int g_avant_shared;
  * avant_gc_defer_enter/leave, which open and close the same region. */
 __attribute__((visibility("hidden"))) void avant_gc_nogc_begin(void);
 __attribute__((visibility("hidden"))) void avant_gc_nogc_end(void);
+/* The calling thread's region depth, and the depth set back to one read
+ * before (the task runtime's recovery point: a trap inside a region C
+ * opened skips its leave). Hidden. */
+__attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void);
+__attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth);
 /* A helper about to replace a young large object it allocated before
  * (avant_json_parse's pool) runs the due young collection first when the
  * new one alone fills the young budget (avant_gc_alloc.c).

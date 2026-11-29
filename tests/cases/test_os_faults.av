@@ -262,11 +262,14 @@ fn c_free_cases(c: Checks, compiler: String, root: String, dir: String) {
 // nested Mutex blocks gives up the gates it held, every one
 // (tests/fixtures/os/held_deep.av), and a callback inside a blocking
 // call that waits keeps no pool run for the rest of the call
-// (tests/fixtures/os/callback_run.av, a pool of one).
+// (tests/fixtures/os/callback_run.av, a pool of one), and a trap inside
+// a no-GC region C opened leaves the region with the task
+// (tests/fixtures/os/region_trap.av).
 fn pool_cases(c: Checks, compiler: String, root: String, dir: String) {
-  wants = ["held_deep", "callback_run"]
+  wants = ["held_deep", "callback_run", "region_trap"]
   outs = ["task trapped: true\nfirst poisoned: true\nfirst lockable: true\n33rd entered by a second holder while held: false\n33rd poisoned: false\n",
-    "round 0 contend false: waiter 1 (1: the setter ran), setter 7\nround 1 contend true: waiter 1 (1: the setter ran), setter 7\nround 2 contend false: waiter 1 (1: the setter ran), setter 7\n"]
+    "round 0 contend false: waiter 1 (1: the setter ran), setter 7\nround 1 contend true: waiter 1 (1: the setter ran), setter 7\nround 2 contend false: waiter 1 (1: the setter ran), setter 7\n",
+    "task trapped\nworker got 15\n"]
   for i in 0..wants.size {
     n = wants[i]
     bin = "${dir}/${n}"
