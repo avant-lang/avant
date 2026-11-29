@@ -2095,7 +2095,14 @@ class Gen {
   }
 
   fn closure_stmt {
-    r = rng.below(3)
+    r = rng.below(4)
+    if r == 3 && lambda_mark < 0 && !in_defer && mult <= 8 {
+      sibling_capture_stmt()
+      return
+    }
+    if r >= 2 {
+      r = 2
+    }
     if r < 2 {
       feat("closure")
       f = fresh("fv")
@@ -2121,6 +2128,112 @@ class Gen {
     line("${f}(${e_int(1)})")
     line("puts(${acc})")
     _ = declare(acc, t_int)
+  }
+
+  // Sibling blocks that each declare a variable of one name, captured by
+  // a closure: every branch, switch arm and block is a variable of its
+  // own (its own cell), and so is the name declared again after them. A
+  // loop runs the branches in one frame in an order the draw fixes, so
+  // a branch that runs before the first one in the text, or a cell shared
+  // between two of them, prints another line. (Every other variable the
+  // generator makes has a name of its own.)
+  fn sibling_capture_stmt {
+    feat("sibling-capture")
+    fs = fresh("v")
+    m = fresh("i")
+    nm = fresh("sb")
+    line("${fs}: Array(fn(): Int) = []")
+    vals: Array(Int) = []
+    for j in 0..rng.range(2, 5) {
+      vals.push(rng.below(4))
+    }
+    parts: Array(String) = []
+    for x in vals {
+      parts.push("${x}")
+    }
+    // What every closure returns, in order: the program checks its own
+    // sum against it (a result every side gets wrong alike is no
+    // disagreement, so the program says so itself).
+    want: Array(Int) = []
+    c0 = rng.range(0, 9)
+    c1 = rng.range(0, 9)
+    line("for ${m} in [${parts.join(", ")}] {")
+    self.ind += 1
+    if rng.chance(50) {
+      line("if ${m} == 0 {")
+      line("  ${nm} = ${m} &+ ${c0}")
+      line("  ${fs}.push(() { ${nm} &* 3 })")
+      line("} else if ${m} == 1 {")
+      line("  ${nm} = ${m} &+ ${c1}")
+      line("  ${fs}.push(() { ${nm} &+ 100 })")
+      line("} else if ${m} == 2 {")
+      line("  ${nm} = \"s\${${m}}\"")
+      line("  ${fs}.push(() { ${nm}.size &+ 1000 })")
+      line("}")
+      for x in vals {
+        if x == 0 {
+          want.push(c0 * 3)
+        } else if x == 1 {
+          want.push(1 + c1 + 100)
+        } else if x == 2 {
+          want.push(1002)
+        }
+      }
+    } else {
+      line("switch ${m} {")
+      line("  case 0 {")
+      line("    ${nm} = ${m} &+ ${c0}")
+      line("    ${fs}.push(() { ${nm} &* 5 })")
+      line("  }")
+      line("  case 1 {")
+      line("    ${nm} = ${m} &+ ${c1}")
+      line("    ${fs}.push(() { ${nm} &+ 200 })")
+      line("  }")
+      line("  else {")
+      line("    ${nm} = ${m} &* 7")
+      line("    ${fs}.push(() { ${nm} &+ 300 })")
+      line("  }")
+      line("}")
+      for x in vals {
+        if x == 0 {
+          want.push(c0 * 5)
+        } else if x == 1 {
+          want.push(1 + c1 + 200)
+        } else {
+          want.push(x * 7 + 300)
+        }
+      }
+    }
+    self.ind -= 1
+    line("}")
+    if rng.chance(50) {
+      a = rng.range(0, 9)
+      b = rng.range(0, 9)
+      line("[${a}, ${b}].each (${m}) {")
+      line("  ${nm} = ${m} &* 11")
+      line("  ${fs}.push(() { ${nm} })")
+      line("}")
+      want.push(a * 11)
+      want.push(b * 11)
+    }
+    c2 = rng.range(0, 9)
+    line("${nm} = ${c2}")
+    line("${fs}.push(() { ${nm} &- 1 })")
+    want.push(c2 - 1)
+    total = 0
+    for w in want {
+      total = (total &* 31) &+ w
+    }
+    k = fresh("x")
+    acc = fresh("v")
+    line("${acc} = 0")
+    line("for ${k} in ${fs} {")
+    line("  ${acc} = (${acc} &* 31) &+ ${k}()")
+    line("}")
+    line("puts(\"sib \${${fs}.size} \${${acc}}\")")
+    line("if ${acc} != ${total} || ${fs}.size != ${want.size} {")
+    line("  puts(\"gen-check failed: sibling captures gave \${${acc}}, not ${total}\")")
+    line("}")
   }
 
   fn leave_stmt {

@@ -360,6 +360,20 @@ fn judge(sides: Sides, v: Verdict) {
     v.detail = "${ref.name}:silent on every side: exit 0 and no output where every program prints"
     return
   }
+  // A program that checks a value it knows (the generator's own oracle,
+  // for results every side would get wrong alike) and found it wrong, or
+  // one that dies by a signal on every side (no generated program
+  // does), is not an agreement either.
+  if ref.out.contains("gen-check failed") {
+    v.kind = "disagree"
+    v.detail = "self-check failed on every side (${ref.name}:${ref.stage})"
+    return
+  }
+  if ref.stage == "crash" {
+    v.kind = "disagree"
+    v.detail = "a signal on every side (${ref.name}:crash, status ${ref.status})"
+    return
+  }
   if ref.stage == "front" {
     v.kind = "refused"
     v.detail = ref.err
