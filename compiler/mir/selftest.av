@@ -130,10 +130,7 @@ fn st_diamond(b: MirBuilder, both: Bool) {
 }
 
 fn st_case(out: Buf, name: String, stage: Int, m: MModule) {
-  sname = "lowered"
-  if stage == mst_final {
-    sname = "final"
-  }
+  sname = if stage == mst_final { "final" } else { "lowered" }
   out.push_str("case ${name} ${sname} ${mir_verify_rules(m, stage)}\n")
   errs = mir_verify(m, stage)
   for err in errs {
@@ -545,10 +542,7 @@ fn st_pass_report(out: Buf, name: String, m: MModule, first: Int) {
   mir_gc_passes(m)
   for i in first..m.funcs.size {
     f = m.funcs[i]
-    kind = "frame"
-    if f.kind == mfk_leaf {
-      kind = "leaf"
-    }
+    kind = if f.kind == mfk_leaf { "leaf" } else { "frame" }
     sl = Buf.new()
     for k, local in f.locals {
       if f.valid_local(k) && local.slot {
@@ -622,10 +616,7 @@ fn st_passes(out: Buf) {
     st_fn(b, "d", st_tys(-1, -1), vd, un)
     b.call(-1, "av.t/churn", st_none())
     b.ret()
-    name = "pass_leaves"
-    if sh == 1 {
-      name = "pass_leaves_shared"
-    }
+    name = if sh == 1 { "pass_leaves_shared" } else { "pass_leaves" }
     st_pass_report(out, name, b.module, first)
   }
 }

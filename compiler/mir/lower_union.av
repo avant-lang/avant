@@ -333,10 +333,7 @@ fn (lw: MirLower) retag_ref(src: Int, from: Ty, to: Ty, tty: Int, loc: Location)
 fn (lw: MirLower) ref_is_null(src: Int, eq: Bool): MOperand {
   b = lw.lw_b
   ty = b.func.locals[src].ty
-  op = mop_eq
-  if !eq {
-    op = mop_ne
-  }
+  op = if !eq { mop_ne } else { mop_eq }
   if b.types.kind(ty) == mk_agg {
     // The code word as an untyped pointer (a code value fits a `ptr`
     // place), compared with null.
@@ -383,10 +380,7 @@ pub fn (lw: MirLower) tag_is(src: Int, uty: Ty, k: Int, eq: Bool): MOperand {
     return lw.ref_is_null(src, eq == uty.members[k].no_payload())
   }
   tag = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(src), 0))))
-  op = mop_eq
-  if !eq {
-    op = mop_ne
-  }
+  op = if !eq { mop_ne } else { mop_eq }
   lw.tmp(mt_bool, b.rv_cmp(op, tag, b.c_i32(k)))
 }
 
@@ -449,10 +443,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
       entry[k4] = arms[entry_arm[k4]]
     }
   }
-  other = -1
-  if e.has_else || lw.lw_cov.on {
-    other = b.block()
-  }
+  other = if e.has_else || lw.lw_cov.on { b.block() } else { -1 }
   join = b.block()
   // The default: the else, or (without one) the last arm's member.
   dflt = other
@@ -469,10 +460,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
   }
   lw.at(e.loc)
   if r = mir_opt_word(uty) {
-    kn = 0
-    if em = uty.empty_member() {
-      kn = uty.tag_of(em)
-    }
+    kn = if em = uty.empty_member() { uty.tag_of(em) } else { 0 }
     kr = uty.tag_of(r)
     tn = entry[kn]
     tr = entry[kr]
@@ -544,10 +532,7 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
     src = lw.hold(u, lty)
     // A `Void | E` on the left: the success is nothing, so no value.
     void = result.is_void()
-    d = -1
-    if !void {
-      d = b.temp(rty)
-    }
+    d = if !void { b.temp(rty) } else { -1 }
     fails = ty_failures(uty)
     bnil = b.block()
     bval = b.block()
@@ -776,10 +761,7 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
     src = lw.hold(u, cty)
     bt = b.block()
     bf = b.block()
-    join = bf
-    if st.else_body.size > 0 || lw.lw_cov.on {
-      join = b.block()
-    }
+    join = if st.else_body.size > 0 || lw.lw_cov.on { b.block() } else { bf }
     if fails.size == 1 {
       ok = lw.tag_is(src, uty, uty.tag_of(fails[0]), false)
       b.branch(ok, bt, bf)
@@ -1066,10 +1048,7 @@ pub fn (lw: MirLower) lower_get(e: Expr, recv: Expr, rt: Ty, args: Array(Expr)):
       n = lw.call_to(mt_int, "avant_str_size", lw.one(b.copy_local(h)))
     }
     oref = mir_is_opt_word(t)
-    l = -1
-    if !oref {
-      l = b.types.layout_of(wty)
-    }
+    l = if !oref { b.types.layout_of(wty) } else { -1 }
     d = b.temp(wty)
     if oref {
       b.assign(b.pl(d), b.rv_use(lw.opt_nil(wty)))
@@ -1142,10 +1121,7 @@ pub fn (lw: MirLower) lower_arr_opt(e: Expr, recv: Expr, rt: Ty, name: String, a
     want = lw.elem_ty_of(recv)
     if name == "index_of" && args.size == 1 {
       // An Array(UInt32) is searched by its bits, as Int32's.
-      cet = et
-      if et == mt_u32 {
-        cet = mt_i32
-      }
+      cet = if et == mt_u32 { mt_i32 } else { et }
       f = lw.kind_fn("avant_array_index", cet, true)
       if f.size == 0 {
         lw.refuse(e.loc, "Array.index_of on ${want.show()}")
@@ -1201,13 +1177,14 @@ pub fn (lw: MirLower) lower_hash_read(e: Expr, recv: Expr, ht: Ty, name: String,
     }
     lw.at(e.loc)
     fl = lw.found_local()
-    f = ""
-    if (name == "get" || name == "delete") && args.size == 1 {
-      f = name
+    f = if (name == "get" || name == "delete") && args.size == 1 {
+      name
     } else if name == "get_slice" && args.size == 3 {
-      f = "avant_hash_get_str_slice"
+      "avant_hash_get_str_slice"
     } else if name == "get_concat" && args.size == 2 {
-      f = "avant_hash_get_concat"
+      "avant_hash_get_concat"
+    } else {
+      ""
     }
     if f.size == 0 {
       lw.refuse(e.loc, "Hash.${name} here")
@@ -1231,10 +1208,7 @@ pub fn (lw: MirLower) lower_hash_read(e: Expr, recv: Expr, ht: Ty, name: String,
     }
     lw.at(e.loc)
     if f == "get" || f == "delete" {
-      op = "find"
-      if f == "delete" {
-        op = "take"
-      }
+      op = if f == "delete" { "take" } else { "find" }
       v = lw.hash_find_load(ht, op, ops[0], lw.hash_key_arg(ht, ops[1], e.loc), fl, vty, e.loc)
       return lw.opt_of(t, lw.found_is(fl), v, vt, e.loc)
     }

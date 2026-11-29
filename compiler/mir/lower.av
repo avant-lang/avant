@@ -488,12 +488,7 @@ pub class MirLower {
     // would be a defect of the scheme, so it stops the lowering.
     taken = Set(String).new()
     for f in fns {
-      sym = ""
-      if fn_is_method(f) {
-        sym = method_symbol(f)
-      } else {
-        sym = symbol_of(f)
-      }
+      sym = if fn_is_method(f) { method_symbol(f) } else { symbol_of(f) }
       if self.failed() {
         return
       }
@@ -704,10 +699,7 @@ pub class MirLower {
 
   pub fn lower_function(fnn: Function) {
     begin_function(fnn)
-    sym = ""
-    if got = self.lw_fn_syms.get(fnn.emit_name) {
-      sym = got
-    }
+    sym = if got = self.lw_fn_syms.get(fnn.emit_name) { got } else { "" }
     recv = -1
     if fn_is_method(fnn) && !fnn.type_method {
       recv = method_receiver(fnn)
@@ -738,15 +730,9 @@ pub class MirLower {
       }
       self.lw_ret = ret
       self.lw_ret_ty = fs.ret
-      sret = ret
-      if self.lw_main {
-        sret = mt_i32
-      }
+      sret = if self.lw_main { mt_i32 } else { ret }
       // The source name a trap prints: Owner.name for a method.
-      sname = fnn.name
-      if fnn.owner.size > 0 {
-        sname = "${fnn.owner}.${fnn.name}"
-      }
+      sname = if fnn.owner.size > 0 { "${fnn.owner}.${fnn.name}" } else { fnn.name }
       mf = self.lw_b.begin_fn(sym, self.lw_b.sig(params, sret, false), mloc(fnn.loc), sname)
       mf.in_lib = mir_lib_source(fnn.mod_name, fnn.loc.path)
       if !self.lw_main {
@@ -861,14 +847,8 @@ pub class MirLower {
     self.lw_b.name_param(1, "argc")
     self.lw_b.name_param(2, "argv")
     main_prologue(r.loc)
-    sym = ""
-    if got = self.lw_fn_syms.get(r.emit_name) {
-      sym = got
-    }
-    rty = mt_void
-    if fs = self.lw_syms.find_fn(r.emit_name) {
-      rty = mir_scalar_ty(fs.ret)
-    }
+    sym = if got = self.lw_fn_syms.get(r.emit_name) { got } else { "" }
+    rty = if fs = self.lw_syms.find_fn(r.emit_name) { mir_scalar_ty(fs.ret) } else { mt_void }
     none: Array(MOperand) = []
     if rty == mt_int {
       t = self.lw_b.temp(mt_int)
@@ -894,10 +874,7 @@ pub class MirLower {
       b.assign(b.pl(t32), b.rv_cast(b.copy_local(t), mt_i32))
       b.assign(b.pl(0), b.rv_use(b.copy_local(t32)))
     } else {
-      dest = -1
-      if rty != mt_void && rty >= 0 {
-        dest = self.lw_b.temp(rty)
-      }
+      dest = if rty != mt_void && rty >= 0 { self.lw_b.temp(rty) } else { -1 }
       self.lw_b.call(dest, sym, none)
       self.lw_b.assign(self.lw_b.pl(0), self.lw_b.rv_use(self.lw_b.c_i32(0)))
     }

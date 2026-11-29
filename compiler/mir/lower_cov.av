@@ -70,10 +70,7 @@ pub fn (lw: MirLower) cov_branch(loc: Location) {
 
 // A function's entry, named `fn` or `Owner.fn` (the old back end's cov_func).
 pub fn (lw: MirLower) cov_func(fnn: Function) {
-  name = fnn.name
-  if fnn.owner.size > 0 {
-    name = "${fnn.owner}.${fnn.name}"
-  }
+  name = if fnn.owner.size > 0 { "${fnn.owner}.${fnn.name}" } else { fnn.name }
   lw.cov_at(3, fnn.loc, name)
 }
 
@@ -142,10 +139,7 @@ pub fn (lw: MirLower) cov_finish {
   n = 0
   for o in order {
     s0 = starts[o]
-    s1 = c.kinds.size
-    if o + 1 < starts.size {
-      s1 = starts[o + 1]
-    }
+    s1 = if o + 1 < starts.size { starts[o + 1] } else { c.kinds.size }
     for k in s0..s1 {
       if !present.has(k) && lib_paths.has(c.paths[k]) {
         continue
@@ -186,10 +180,7 @@ pub fn (lw: MirLower) cov_finish {
 }
 
 pub fn mir_cov_line(buf: Buf, kind: Int, path: String, line: Int, name: String) {
-  tag = "S"
-  if kind == 2 {
-    tag = "B"
-  }
+  tag = if kind == 2 { "B" } else { "S" }
   if kind == 3 {
     tag = "F"
   }

@@ -337,10 +337,7 @@ pub class TypeResolver {
       what.push_str(owner)
       spell.push_str("${owner}.${name}")
     }
-    both = "both "
-    if owners.size > 2 {
-      both = ""
-    }
+    both = if owners.size > 2 { "" } else { "both " }
     "${name} is a type of ${both}${what.to_s()}: write ${spell.to_s()}"
   }
 
@@ -582,9 +579,10 @@ pub class TypeResolver {
       for arg in tn.args {
         params.push(no_hasher(resolve_value_uninline(arg), arg, "a function type"))
       }
-      ret = self.t_void
-      if r = tn.ret {
-        ret = no_hasher(resolve_uninline(r), r, "a function type")
+      ret = if r = tn.ret {
+        no_hasher(resolve_uninline(r), r, "a function type")
+      } else {
+        self.t_void
       }
       return ty_fn(params, ret)
     }
@@ -1070,10 +1068,7 @@ pub class TypeResolver {
       return self.t_int
     }
     if tn.args.size != n {
-      word = "type arguments"
-      if n == 1 {
-        word = "type argument"
-      }
+      word = if n == 1 { "type argument" } else { "type arguments" }
       fail(tn.loc, "${idef.name} takes ${n} ${word}")
       return self.t_int
     }
@@ -1466,10 +1461,7 @@ pub class TypeResolver {
     }
     if tn.args.size != params.size {
       n = params.size
-      word = "type arguments"
-      if n == 1 {
-        word = "type argument"
-      }
+      word = if n == 1 { "type argument" } else { "type arguments" }
       fail(tn.loc, "${tn.name} takes ${n} ${word}")
       return self.t_int
     }
@@ -1489,9 +1481,10 @@ pub class TypeResolver {
       pat.mod_name = mod_name
       return pat
     }
-    origin_key = tn.name
-    if flag = self.collide.get(tn.name) {
-      origin_key = "${mod_emit_prefix(mod_name)}__${tn.name}"
+    origin_key = if flag = self.collide.get(tn.name) {
+      "${mod_emit_prefix(mod_name)}__${tn.name}"
+    } else {
+      tn.name
     }
     key = inst_key(origin_key, arg_tys)
     label = format_app(tn.name, arg_tys)

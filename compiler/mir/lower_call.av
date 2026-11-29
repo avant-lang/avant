@@ -242,12 +242,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     return lw.lower_out_str(lw.lw_b.str_const(""), c == "puts", 3)
   }
   if (c == "print" || c == "eputs" || c == "eprint") && e.args.size == 1 {
-    how = 0
-    if c == "eputs" {
-      how = 3
-    } else if c == "eprint" {
-      how = 2
-    }
+    how = if c == "eputs" { 3 } else if c == "eprint" { 2 } else { 0 }
     return lw.lower_out(e.args[0], how, e.loc)
   }
   if c == "exit" && e.args.size == 1 && !e.indirect {
@@ -260,10 +255,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
   if c == "now_ms" || c == "now_us" {
     lw.at(e.loc)
     none: Array(MOperand) = []
-    unit = "ms"
-    if c == "now_us" {
-      unit = "us"
-    }
+    unit = if c == "now_us" { "us" } else { "ms" }
     return lw.call_to(mt_i64, "avant_clock_${unit}", none)
   }
   if mir_str_builtin_arity(c) == e.args.size {
@@ -571,20 +563,11 @@ pub fn (lw: MirLower) member(obj: Expr, ot: Ty, name: String, e: Expr): MOperand
     if op.size > 0 {
       // One LLVM operation on the value's bits (64 or 32 of them); the
       // count as an Int.
-      w = mt_i64
-      if from == mt_i32 || from == mt_u32 {
-        w = mt_i32
-      }
-      x = v
-      if from != w {
-        x = lw.tmp(w, b.rv_cast(v, w))
-      }
+      w = if from == mt_i32 || from == mt_u32 { mt_i32 } else { mt_i64 }
+      x = if from != w { lw.tmp(w, b.rv_cast(v, w)) } else { v }
       args: Array(MOperand) = []
       args.push(x)
-      wn = "i64"
-      if w == mt_i32 {
-        wn = "i32"
-      }
+      wn = if w == mt_i32 { "i32" } else { "i64" }
       r = lw.call_to(w, "avant_bits_${op}_${wn}", args)
       if w == mt_i64 {
         return r
@@ -708,10 +691,7 @@ pub fn (lw: MirLower) f64_to_i32(v: MOperand, loc: Location): MOperand {
 // enum's width.
 pub fn (lw: MirLower) enum_const(t: Ty, member: String): MOperand {
   idx = t.enum_index(member)
-  v = 0
-  if idx >= 0 {
-    v = t.enum_vals()[idx]
-  }
+  v = if idx >= 0 { t.enum_vals()[idx] } else { 0 }
   lw.lw_b.c_int(mir_enum_ty(t), v)
 }
 

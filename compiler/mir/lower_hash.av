@@ -472,10 +472,7 @@ pub fn (lw: MirLower) key_part_ops(kp: MirKeyPart): Array(MOperand) {
   if lw.failed() {
     return out
   }
-  sty = mt_str
-  if kp.buf {
-    sty = lw.ety(kp.src)
-  }
+  sty = if kp.buf { lw.ety(kp.src) } else { mt_str }
   hs = lw.hold(s, sty)
   out.push(b.copy_local(hs))
   if ops.size == 0 {
@@ -526,10 +523,7 @@ pub fn (lw: MirLower) part_set(kp: MirKeyPart, ht: Ty, h: MOperand, kops: Array(
   b = lw.lw_b
   is_ref = lw.hash_val_ref(ht, loc)
   if is_ref || lw.hash_val_agg(ht, loc) {
-    flag = 1
-    if is_ref {
-      flag = 0
-    }
+    flag = if is_ref { 0 } else { 1 }
     s = b.temp(b.types.addr_of(vty))
     ops: Array(MOperand) = []
     ops.push(h)
@@ -596,10 +590,7 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
     b.call(-1, "avant_hash_reserve", lw.two(b.copy_local(hk), b.copy_local(k)))
     return b.copy_local(hk)
   }
-  d = 0
-  if t = e.ty {
-    d = lw.hash_desc(t, e.loc)
-  }
+  d = if t = e.ty { lw.hash_desc(t, e.loc) } else { 0 }
   if lw.failed() {
     return b.c_i32(0)
   }
@@ -977,13 +968,14 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
     lw.at(e.loc)
     return lw.call_to(ty, "avant_hash_keys", ops0)
   }
-  op = ""
-  if name == "add" {
-    op = "upsert"
+  op = if name == "add" {
+    "upsert"
   } else if name == "has" {
-    op = "find"
+    "find"
   } else if name == "delete" {
-    op = "take"
+    "take"
+  } else {
+    ""
   }
   if op.size == 0 || args.size != 1 {
     lw.refuse(e.loc, "the member .${name} of ${ht.show()}")
@@ -1255,11 +1247,12 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
   lw.at(e.loc)
   h = lw.hold(r, lw.ety(recv))
   for i, val in vals {
-    f = "avant_buf_push_str"
-    if kinds[i] == 1 {
-      f = "avant_buf_push_fmt_i"
+    f = if kinds[i] == 1 {
+      "avant_buf_push_fmt_i"
     } else if kinds[i] == 2 {
-      f = "avant_buf_push_float"
+      "avant_buf_push_float"
+    } else {
+      "avant_buf_push_str"
     }
     ops: Array(MOperand) = []
     ops.push(b.copy_local(h))
@@ -1291,15 +1284,9 @@ pub fn (lw: MirLower) str_heap_member(e: Expr, recv: Expr, rt: Ty, name: String,
   } else if rt.is_string() && name == "lines" {
     f = "avant_str_lines"
   } else if name == "chars" {
-    f = "avant_str_chars"
-    if rt.is_bytes() {
-      f = "avant_bytes_chars"
-    }
+    f = if rt.is_bytes() { "avant_bytes_chars" } else { "avant_str_chars" }
   } else if name == "code_points" {
-    f = "avant_str_code_points"
-    if rt.is_bytes() {
-      f = "avant_bytes_code_points"
-    }
+    f = if rt.is_bytes() { "avant_bytes_code_points" } else { "avant_str_code_points" }
   } else if rt.is_bytes() && name == "to_buf" {
     f = "avant_bytes_to_buf"
   }

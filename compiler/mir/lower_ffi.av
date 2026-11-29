@@ -88,11 +88,10 @@ pub fn (lw: MirLower) clayout_layout(t: Ty, loc: Location): Int {
   fields: Array(Int) = []
   names: Array(String) = []
   for field in t.fields {
-    ft = -1
-    if field.ty.is_carray() {
-      ft = lw.carray_mty(field.ty, loc)
+    ft = if field.ty.is_carray() {
+      lw.carray_mty(field.ty, loc)
     } else {
-      ft = lw.field_mty(field.ty, loc)
+      lw.field_mty(field.ty, loc)
     }
     if field.ty.c_scalar > 0 {
       ft = lw.c_scalar_mty(field.ty.c_scalar)
@@ -201,11 +200,10 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         o = lw.cb_pointer(a, cs.params[i])
       } else if a.kind == ex_unary && a.op == tk_amp {
         via = blocking && b.types.traced(lw.lw_m.types.pointee(ps[i]))
-        cell = 0
-        if via {
-          cell = lw.out_cell_native(a, cs.params[i], ps[i])
+        cell = if via {
+          lw.out_cell_native(a, cs.params[i], ps[i])
         } else {
-          cell = lw.out_cell(a, cs.params[i], ps[i])
+          lw.out_cell(a, cs.params[i], ps[i])
         }
         if lw.failed() {
           return zero
@@ -218,10 +216,7 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
             cells_via.push(-1)
           }
           outs.push(x)
-          ck = 0
-          if inner = cs.params[i].inner {
-            ck = inner.c_scalar
-          }
+          ck = if inner = cs.params[i].inner { inner.c_scalar } else { 0 }
           out_ks.push(ck)
         }
         lw.at(a.loc)
@@ -314,10 +309,7 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       nops1: Array(MOperand) = []
       b.call(-1, "avant_blocking_begin", nops1)
     }
-    dest = -1
-    if ret != mt_void {
-      dest = b.temp(ret)
-    }
+    dest = if ret != mt_void { b.temp(ret) } else { -1 }
     st = b.call(dest, e.callee, args)
     if b.module.externs[x].sig != sig {
       st.sig = sig
@@ -447,10 +439,7 @@ pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOp
     pt = cs.params[i]
     if !pt.is_fn() && b.types.is_refkind(ps[i]) {
       wb = 0
-      t = pt
-      if r = mir_opt_ref(pt) {
-        t = r
-      }
+      t = if r = mir_opt_ref(pt) { r } else { pt }
       if t.is_array() || t.is_buf() {
         wb = 1
       }
@@ -582,10 +571,7 @@ pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth:
 // takes the string as it is and reads a view's bytes itself, so its call
 // stays one that never collects.
 pub fn (lw: MirLower) c_string_arg(o: MOperand, ty: Int, runtime: Bool): MOperand {
-  f = "avant_str_c_arg"
-  if runtime {
-    f = "avant_str_flat"
-  }
+  f = if runtime { "avant_str_flat" } else { "avant_str_c_arg" }
   args: Array(MOperand) = []
   args.push(o)
   lw.call_to(ty, f, args)
@@ -675,10 +661,7 @@ pub fn (lw: MirLower) cb_pointer(arg: Expr, fty: Ty): MOperand {
   target = ""
   lam = false
   if arg.kind == ex_lambda {
-    t = fty
-    if at = arg.ty {
-      t = at
-    }
+    t = if at = arg.ty { at } else { fty }
     target = arg.resolved
     if !target.starts_with("av.") {
       base = lw.lw_cl.base
@@ -747,10 +730,7 @@ pub fn (lw: MirLower) lower_cb_thunks {
     }
     j = 0
     while j <= ps.size {
-      t = ret
-      if j < ps.size {
-        t = ps[j]
-      }
+      t = if j < ps.size { ps[j] } else { ret }
       if b.types.kind(t) == mk_agg {
         lw.refuse(cb.loc, "a C callback with a value of type ${b.types.text(t)} (a struct, union or fn value by value is passed by the C ABI only in calls into C)")
         return
@@ -764,10 +744,7 @@ pub fn (lw: MirLower) lower_cb_thunks {
     // is linked only once the thread runs, and makes the thread native
     // again after it. Any other program's thunk is the `#cb` function.
     split = lw.lw_syms.declares_blocking()
-    body_sym = cb.sym
-    if split {
-      body_sym = "${cb.sym}_body"
-    }
+    body_sym = if split { "${cb.sym}_body" } else { cb.sym }
     cbf = b.begin_fn(body_sym, b.sig(ps, ret, false), lw.mloc(cb.loc), "callback")
     // C calls it, on any thread: its frame registers a thread C started
     // and returns it to running (gc.av's first-frame rule).
@@ -856,10 +833,7 @@ pub fn (lw: MirLower) lower_cb_rejoin(cb: MirCb, ps: Array(Int), ret: Int, body_
   was = b.temp(mt_i32)
   b.call(was, "avant_blocking_cb_enter", none)
   args: Array(MOperand) = Array(MOperand).new(ps.size, (j) { b.copy_local(j + 1) })
-  d = -1
-  if ret != mt_void {
-    d = b.temp(ret)
-  }
+  d = if ret != mt_void { b.temp(ret) } else { -1 }
   b.call(d, body_sym, args)
   b.call(-1, "avant_blocking_cb_leave", lw.one(b.copy_local(was)))
   if d >= 0 {
@@ -1331,10 +1305,7 @@ pub fn (lw: MirLower) unpin(h: Int) {
     // A `Mutex.with` block's lock, its mutex in local -2 - h
     // (lower_task.av lower_mutex_with).
     m = -2 - h
-    gi = 0
-    if g = lw.lw_ffi.with_gate.get(m) {
-      gi = g
-    }
+    gi = if g = lw.lw_ffi.with_gate.get(m) { g } else { 0 }
     lw.lw_b.call(-1, "avant_gate_unlock", lw.gate_args(m, gi))
     return
   }
@@ -1452,10 +1423,7 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
   if flags.kind == ex_int && flags.int_bits <= 2147483647 {
     fv = flags.int_bits.to_i()
   } else if flags.kind == ex_bool {
-    fv = 0
-    if flags.bool_val {
-      fv = 1
-    }
+    fv = if flags.bool_val { 1 } else { 0 }
     if t = flags.ty {
     } else {
       flags.ty = ty_bool()
@@ -1464,17 +1432,11 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
   if fv < 0 {
     return nil
   }
-  rid = 0
-  if id = lw.lw_prog.re2c_ids.get(re2c_key(pat.value_str, fv)) {
-    rid = id
-  }
+  rid = if id = lw.lw_prog.re2c_ids.get(re2c_key(pat.value_str, fv)) { id } else { 0 }
   if rid <= 0 {
     return nil
   }
-  groups = 0
-  if rid <= lw.lw_prog.re2c_groups.size {
-    groups = lw.lw_prog.re2c_groups[rid - 1]
-  }
+  groups = if rid <= lw.lw_prog.re2c_groups.size { lw.lw_prog.re2c_groups[rid - 1] } else { 0 }
   if sym = lw.lw_fn_syms.get("regex_from_re2c") {
     b = lw.lw_b
     args: Array(MOperand) = []

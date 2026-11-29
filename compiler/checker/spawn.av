@@ -1158,10 +1158,7 @@ pub fn (checker_self: Checker) scan_pending_if_head(stmt: Stmt) {
 pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
   if stmt.kind == st_assign {
     if v = stmt.value, v.kind == ex_call, v.callee == "spawn" {
-      handle = ""
-      if t = stmt.target, t.kind == ex_name {
-        handle = t.ident
-      }
+      handle = if t = stmt.target, t.kind == ex_name { t.ident } else { "" }
       for i, cap_name in v.cap_names {
         if v.cap_tys[i].is_array() || v.cap_tys[i].is_hash() {
           checker_self.pending_handles.push(handle)
@@ -1304,10 +1301,7 @@ pub fn (checker_self: Checker) check_element_writes {
     }
     if r = recv, rt = r.ty, rt.is_struct(), e.resolved.size > 0, rw_element_place(r) {
       if rw.writes(e.resolved) {
-        name = e.callee
-        if e.kind == ex_field {
-          name = e.ident
-        }
+        name = if e.kind == ex_field { e.ident } else { e.callee }
         if side == 1 {
           checker_self.fail(e.loc, "spawn cannot mutate captured Array ${root}: ${rt.show()}.${name} changes its receiver, an element of ${root}; it is read-only until join")
         } else if side == 3 {

@@ -726,11 +726,12 @@ fn driver_version(args: Array(String)) {
     diag_exit(1)
   }
   exe = self_exe_path()
-  text = ""
-  if t = fs.read("${exe}.versions.txt") {
-    text = t
+  text = if t = fs.read("${exe}.versions.txt") {
+    t
   } else if t = fs.read("${path_dirname(exe)}/versions.txt") {
-    text = t
+    t
+  } else {
+    ""
   }
   if text.size == 0 {
     puts("avant (version unknown: no versions.txt beside ${exe})")
@@ -754,14 +755,8 @@ fn driver_version(args: Array(String)) {
   if version.size == 0 {
     version = tag
   }
-  head = "avant (version unknown)"
-  if version.size > 0 {
-    head = "avant ${version}"
-  }
-  built = "commit unknown"
-  if commit.size > 0 && commit != "unknown" {
-    built = "commit ${commit}"
-  }
+  head = if version.size > 0 { "avant ${version}" } else { "avant (version unknown)" }
+  built = if commit.size > 0 && commit != "unknown" { "commit ${commit}" } else { "commit unknown" }
   if dirty {
     built = "${built}, with uncommitted changes"
   }

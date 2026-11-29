@@ -57,10 +57,7 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
     return checker_self.check_search_verb(expr, object)
   }
   if (c == "slice" || c == "try_slice") && seq {
-    res = object
-    if c == "try_slice" {
-      res = ty_nilable(object)
-    }
+    res = if c == "try_slice" { ty_nilable(object) } else { object }
     if expr.args.size != 1 && expr.args.size != 2 {
       checker_self.fail(expr.loc, "${c} takes start and stop, or start alone (to the end)")
       return res
@@ -73,10 +70,7 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
       }
     }
     if c == "try_slice" {
-      name = "__avant_try_slice"
-      if expr.args.size == 1 {
-        name = "__avant_try_slice_from"
-      }
+      name = if expr.args.size == 1 { "__avant_try_slice_from" } else { "__avant_try_slice" }
       checker_self.call_verb_template(expr, name, object)
     }
     return res
@@ -102,10 +96,7 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
   } else if c == "count" {
     res = checker_self.t_int()
   }
-  most = 1
-  if c == "index_of" {
-    most = 2
-  }
+  most = if c == "index_of" { 2 } else { 1 }
   if expr.args.size < 1 || expr.args.size > most {
     shape = "one pattern: a String, Bytes, Buf or a byte"
     if c == "index_of" {
@@ -148,9 +139,10 @@ pub fn (checker_self: Checker) search_array_from(expr: Expr, e: Ty) {
       checker_self.derive_eq_method(e, expr.loc)
     }
   }
-  name = "__avant_index_of_from"
-  if expr.callee == "last_index_of" {
-    name = "__avant_last_index_of"
+  name = if expr.callee == "last_index_of" {
+    "__avant_last_index_of"
+  } else {
+    "__avant_index_of_from"
   }
   checker_self.call_verb_template(expr, name, e)
 }
@@ -309,10 +301,7 @@ pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty):
   } else if c == "shuffled" {
     res = ty_array(e)
   }
-  want = 1
-  if c == "insert" {
-    want = 2
-  }
+  want = if c == "insert" { 2 } else { 1 }
   if expr.args.size != want {
     shape = "one argument"
     if c == "insert" {
@@ -515,10 +504,7 @@ pub fn verb_template_source(name: String): String {
     return "fn __avant_shuffled(xs: Array(T), rng: R): Array(T) {\n  ys = xs.dup()\n  ys.shuffle(rng)\n  ys\n}\n"
   }
   if name == "__avant_try_shl" || name == "__avant_try_shr" {
-    op = "<<"
-    if name == "__avant_try_shr" {
-      op = ">>"
-    }
+    op = if name == "__avant_try_shr" { ">>" } else { "<<" }
     return "fn ${name}(x: T, n: Int, width: Int): T? {\n  if n < 0 || n >= width {\n    return nil\n  }\n  x ${op} n\n}\n"
   }
   ""

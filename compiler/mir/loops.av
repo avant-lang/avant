@@ -992,10 +992,7 @@ fn lv_freshness(lp: LvLoop) {
   preds = mir_preds(f)
   ins = mir_bools(n, true)
   hdr_true = f.blocks[lp.header].term
-  t_true = -1
-  if ht = hdr_true {
-    t_true = ht.targets[0]
-  }
+  t_true = if ht = hdr_true { ht.targets[0] } else { -1 }
   changed = true
   while changed {
     changed = false
@@ -1331,9 +1328,10 @@ fn lv_freeze_test(f: MFunc, b: Int): Int {
   if fl < 0 || wl < 0 || lv_opt_local(t.cond) != fl {
     return -1
   }
-  h = -1
-  if r = w_st.rv, r.kind == mrk_use, a = r.a, p = a.place, p.proj.size == 2 && p.proj[0].kind == mpk_deref && p.proj[1].kind == mpk_field && p.proj[1].field == 2 {
-    h = p.local
+  h = if r = w_st.rv, r.kind == mrk_use, a = r.a, p = a.place, p.proj.size == 2 && p.proj[0].kind == mpk_deref && p.proj[1].kind == mpk_field && p.proj[1].field == 2 {
+    p.local
+  } else {
+    -1
   }
   if r = f_st.rv, b2 = r.b, r.kind == mrk_cmp && r.op == mop_lt && lv_opt_local(r.a) == wl && b2.kind == mok_int && b2.ival.to_i() == 0 {
   } else {
@@ -1368,10 +1366,7 @@ fn lv_freezes(lp: LvLoop, hs: Array(Int)): Array(Int) {
   for b, member in lp.body {
     if member {
       h = lv_freeze_test(f, b)
-      nx = -1
-      if t = f.blocks[b].term, h >= 0 {
-        nx = t.targets[1]
-      }
+      nx = if t = f.blocks[b].term, h >= 0 { t.targets[1] } else { -1 }
       if h >= 0 && lp.invariant(h) && nx >= 0 && nx < lp.body.size && lp.body[nx] {
         out.push(b)
         if !lv_listed(hs, h) {
@@ -1515,10 +1510,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
       src = f.blocks[b]
       dst = f.blocks[map[b]]
       j = 0
-      keep_to = src.stmts.size
-      if fskip[b] {
-        keep_to = src.stmts.size - 2
-      }
+      keep_to = if fskip[b] { src.stmts.size - 2 } else { src.stmts.size }
       while j < keep_to {
         if !lp.removed[b][j] {
           dst.stmts.push(lv_stmt_copy(src.stmts[j]))
@@ -1551,10 +1543,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
         c = MTerm.new(t.kind, t.loc)
         c.cond = t.cond
         for x in t.targets {
-          tgt = x
-          if x < n0 && lp.body[x] {
-            tgt = map[x]
-          }
+          tgt = if x < n0 && lp.body[x] { map[x] } else { x }
           c.targets.push(tgt)
         }
         c.values.concat(t.values)
@@ -1729,10 +1718,7 @@ fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool,
   held: Array(Int) = []
   reform: Array(MStmt) = []
   pre = MBlock.new(f.blocks.size)
-  loc = f.loc
-  if t0 = f.blocks[hdr].term {
-    loc = t0.loc
-  }
+  loc = if t0 = f.blocks[hdr].term { t0.loc } else { f.loc }
   n0 = f.blocks.size
   for bx in 0..n0 {
     if body[bx] {
@@ -1751,10 +1737,7 @@ fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool,
             if k == strs.size {
               strs.push(v)
               kinds.push(st.callee)
-              rt = mt_i64
-              if st.callee == "avant_str_view_test" {
-                rt = mt_i32
-              }
+              rt = if st.callee == "avant_str_view_test" { mt_i32 } else { mt_i64 }
               if data {
                 rt = f.locals[st.dest].ty
               }

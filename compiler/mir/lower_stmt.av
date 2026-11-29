@@ -384,10 +384,7 @@ pub fn (lw: MirLower) lower_if(st: Stmt) {
     }
     bt = lw.lw_b.block()
     bf = lw.lw_b.block()
-    join = bf
-    if st.else_body.size > 0 || lw.lw_cov.on {
-      join = lw.lw_b.block()
-    }
+    join = if st.else_body.size > 0 || lw.lw_cov.on { lw.lw_b.block() } else { bf }
     lw.at(st.loc)
     lw.lw_b.branch(cv, bt, bf)
     lw.lw_b.at(bt)
@@ -501,10 +498,7 @@ pub fn (lw: MirLower) lower_latched(st: Stmt, head: Int, body: Int, exit: Int) {
 // temporary, zeroed first (an arm without a value, or no match without
 // else, leaves the zero).
 pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
-  rty = mt_void
-  if t = e.ty {
-    rty = lw.ty_at(t, e.loc, "a switch value")
-  }
+  rty = if t = e.ty { lw.ty_at(t, e.loc, "a switch value") } else { mt_void }
   if lw.failed() {
     return lw.lw_b.c_i32(0)
   }
@@ -564,9 +558,10 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
     // (enum_switch_on), numbered before the arms: an edge to a block
     // numbered lower than its source is a back edge, and a back edge
     // polls (mir/gc.av).
-    pre = -1
-    if et0 = enum_ty, !lw.lw_cov.on && e.cases.size > 1 && enum_labels_dense(e) {
-      pre = lw.lw_b.block()
+    pre = if et0 = enum_ty, !lw.lw_cov.on && e.cases.size > 1 && enum_labels_dense(e) {
+      lw.lw_b.block()
+    } else {
+      -1
     }
     // A range label is two compares before the switch, in a block
     // numbered before the arms (no back edge, no poll): chosen by time,
@@ -639,14 +634,8 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
         j += 1
       }
     }
-    other = -1
-    if e.has_else || lw.lw_cov.on {
-      other = lw.lw_b.block()
-    }
-    trap = -1
-    if et = enum_ty {
-      trap = lw.lw_b.block()
-    }
+    other = if e.has_else || lw.lw_cov.on { lw.lw_b.block() } else { -1 }
+    trap = if et = enum_ty { lw.lw_b.block() } else { -1 }
     join = lw.lw_b.block()
     if other < 0 {
       other = join
@@ -901,24 +890,15 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
         lab_size.push(k0)
         lab_text.push(label3.text)
         lab_loc.push(label3.loc)
-        nx = -1
-        if size != 0 {
-          nx = b.block()
-        }
+        nx = if size != 0 { b.block() } else { -1 }
         lab_next.push(nx)
-        en = -1
-        if lw.lw_cov.on {
-          en = b.block()
-        }
+        en = if lw.lw_cov.on { b.block() } else { -1 }
         lab_entry.push(en)
       }
     }
   }
   arms: Array(Int) = Array(Int).new(e.cases.size, (i) { b.block() })
-  other = -1
-  if e.has_else || lw.lw_cov.on {
-    other = b.block()
-  }
+  other = if e.has_else || lw.lw_cov.on { b.block() } else { -1 }
   join = b.block()
   if other < 0 {
     other = join

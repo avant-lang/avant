@@ -421,11 +421,12 @@ fn rn_chain(f: MFunc, b: Int, preds: Array(Array(Int))): Array(Int) {
     if t.kind != mtk_branch || t.targets.size != 2 {
       return chain
     }
-    nx = -1
-    if rn_trap_block(f, t.targets[1]) {
-      nx = t.targets[0]
+    nx = if rn_trap_block(f, t.targets[1]) {
+      t.targets[0]
     } else if rn_trap_block(f, t.targets[0]) {
-      nx = t.targets[1]
+      t.targets[1]
+    } else {
+      -1
     }
     if nx < 0 || nx >= preds.size || preds[nx].size != 1 {
       return chain
@@ -478,10 +479,7 @@ fn rn_split(m: MModule, f: MFunc, chain: Array(Int), cb: Array(Int), cj: Array(I
   for i in bp..bq + 1 {
     src = f.blocks[chain[i]]
     fb = fast[i - bp]
-    from = 0
-    if i == bp {
-      from = jp
-    }
+    from = if i == bp { jp } else { 0 }
     to = src.stmts.size - 1
     if i == bq {
       to = jq

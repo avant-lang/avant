@@ -521,10 +521,7 @@ pub fn (checker_self: Checker) split_named_args(expr: Expr) {
     if a.is_default {
       continue
     }
-    name = ""
-    if i < expr.field_names.size {
-      name = expr.field_names[i]
-    }
+    name = if i < expr.field_names.size { expr.field_names[i] } else { "" }
     if name.size > 0 {
       names.push(name)
       vals.push(a)
@@ -1336,10 +1333,7 @@ pub fn (checker_self: Checker) fail_no_type_fn(loc: Location, recv: Expr, tn: St
       }
     }
   }
-  hint = ""
-  if t2 = ty_seen {
-    hint = checker_self.type_fn_hint(t2, callee)
-  }
+  hint = if t2 = ty_seen { checker_self.type_fn_hint(t2, callee) } else { "" }
   checker_self.fail_hint(loc, "${tn} has no type-level function ${callee}", hint)
 }
 
@@ -1775,10 +1769,7 @@ pub fn (checker_self: Checker) field_fn_call(expr: Expr, object: Ty, field_ty: T
 }
 
 pub fn (checker_self: Checker) dispatch_method(expr: Expr, object: Ty, expected: Ty?): Ty {
-  owner = object.name
-  if builtin_receiver_ok(object) {
-    owner = object.show()
-  }
+  owner = if builtin_receiver_ok(object) { object.show() } else { object.name }
   if container_owner(object).size > 0 {
     owner = container_owner(object)
   }
@@ -2029,10 +2020,7 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
     list.push_str(" and ${more} more")
   }
   if !any_count {
-    word = "arguments"
-    if argc == 1 {
-      word = "argument"
-    }
+    word = if argc == 1 { "argument" } else { "arguments" }
     checker_self.fail(loc, "no overload of ${shown} takes ${argc} ${word}: ${list.to_s()}")
     return
   }

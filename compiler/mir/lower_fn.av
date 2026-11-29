@@ -46,10 +46,7 @@ pub fn (lw: MirLower) fn_layout(t: Ty, loc: Location): Int {
   for member in t.members {
     ps.push(lw.ty_at(member, loc, "an fn parameter"))
   }
-  ret = mt_void
-  if r = t.inner {
-    ret = lw.ty_at(r, loc, "an fn result")
-  }
+  ret = if r = t.inner { lw.ty_at(r, loc, "an fn result") } else { mt_void }
   if lw.failed() {
     return -1
   }
@@ -131,10 +128,7 @@ pub fn (lw: MirLower) prewalk_function(fnn: Function) {
 // The symbol a function's lambdas are named after: its own, or
 // `av.<module>/main` for main (which keeps its C name).
 pub fn (lw: MirLower) lam_base(fnn: Function): String {
-  sym = ""
-  if got = lw.lw_fn_syms.get(fnn.emit_name) {
-    sym = got
-  }
+  sym = if got = lw.lw_fn_syms.get(fnn.emit_name) { got } else { "" }
   if sym.starts_with("av.") {
     return sym
   }
@@ -260,10 +254,7 @@ pub fn mir_has_block(e: Expr): Bool {
 
 // The next lambda symbol inside encl.
 pub fn (lw: MirLower) lambda_symbol(encl: String): String {
-  n = 1
-  if got = lw.lw_cl.lam_n.get(encl) {
-    n = got + 1
-  }
+  n = if got = lw.lw_cl.lam_n.get(encl) { got + 1 } else { 1 }
   lw.lw_cl.lam_n[encl] = n
   "${encl}#lam${n}"
 }

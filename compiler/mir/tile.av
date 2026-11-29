@@ -429,9 +429,10 @@ fn tl_latch(f: MFunc, q: Int, hdr: Int, out: TlLatch, preds: Array(Array(Int))):
     if fl < 0 || tl_local(t.cond) != fl || wl < 0 {
       return false
     }
-    h = -1
-    if r = w_st.rv, r.kind == mrk_use, a = r.a, p = a.place, p.proj.size == 2 && p.proj[0].kind == mpk_deref && p.proj[1].kind == mpk_field && p.proj[1].field == 2 {
-      h = p.local
+    h = if r = w_st.rv, r.kind == mrk_use, a = r.a, p = a.place, p.proj.size == 2 && p.proj[0].kind == mpk_deref && p.proj[1].kind == mpk_field && p.proj[1].field == 2 {
+      p.local
+    } else {
+      -1
     }
     ok = false
     if r = f_st.rv, b = r.b, r.kind == mrk_cmp && r.op == mop_lt && tl_local(r.a) == wl && b.kind == mok_int && b.ival.to_i() == 0 {
@@ -928,14 +929,8 @@ fn tl_name(f: MFunc, nm: TlNames, l: Int, x: Int, y: Int, def: Bool): Int {
   if l < 0 || l >= nm.inreg.size || !nm.inreg[l] {
     return l
   }
-  kx = 0
-  if nm.vi[l] {
-    kx = x
-  }
-  ky = 0
-  if nm.vj[l] {
-    ky = y
-  }
+  kx = if nm.vi[l] { x } else { 0 }
+  ky = if nm.vj[l] { y } else { 0 }
   key = (l * 64 + kx) * 64 + ky
   if v = nm.map.get(key) {
     return v
@@ -1187,10 +1182,7 @@ fn tl_emit_distinct(f: MFunc, nm: TlNames, loc: MLoc, blk0: MBlock, stores: Arra
   blk = blk0
   for ld in loads {
     if ld.level == level {
-      n2 = 1
-      if nm.vi[ld.arr] {
-        n2 = nx
-      }
+      n2 = if nm.vi[ld.arr] { nx } else { 1 }
       for x2 in 0..n2 {
         rd = -1
         for s, store in stores {
@@ -1214,10 +1206,7 @@ fn tl_emit_distinct(f: MFunc, nm: TlNames, loc: MLoc, blk0: MBlock, stores: Arra
 // ---- one nest
 
 fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int), vm: MModule?): Bool {
-  uj = uj0
-  if nest.depth == 2 {
-    uj = 1
-  }
+  uj = if nest.depth == 2 { 1 } else { uj0 }
   n = f.locals.size
   all = tl_all(f, nest)
   for st in all {
@@ -1445,9 +1434,10 @@ fn tl_try(f: MFunc, nest: TlNest, ui: Int, uj0: Int, pure: Hash(String, Int), vm
               level = -1
             }
           } else if nest.depth == 3 && tl_defines(nest.pre1, h) {
-            level = 1
-            if tl_defines(nest.bn, h) || tl_defines(nest.post1, h) || tl_defines(nest.post0, h) || tl_defines(lev0, h) {
-              level = -1
+            level = if tl_defines(nest.bn, h) || tl_defines(nest.post1, h) || tl_defines(nest.post0, h) || tl_defines(lev0, h) {
+              -1
+            } else {
+              1
             }
           }
           if level < 0 {
@@ -1511,10 +1501,7 @@ fn tl_range_ok(f: MFunc, nest: TlNest, nm: TlNames, o: MOperand): Bool {
   }
   // The inner induction: set once by its own level's pre statements,
   // increased by one at the end of the inner body, nowhere else.
-  pre = nest.pre1
-  if nest.depth == 2 {
-    pre = nest.pre0
-  }
+  pre = if nest.depth == 2 { nest.pre0 } else { nest.pre1 }
   init: MOperand? = nil
   count = 0
   for st in tl_all(f, nest) {

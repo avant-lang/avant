@@ -504,10 +504,7 @@ fn rw_build(f: MFunc, loc: MLoc, cur: MBlock, g: Int, yo: MOperand, bt: Int, nr:
   s64 = rw_new_local(f, mt_i64)
   b2.stmts.push(rw_assign(loc, s64, rw_cast(rw_copy_local(s32), mt_i64)))
   y64 = rw_new_local(f, mt_i64)
-  yty = yo.ty
-  if yl = yo.place {
-    yty = f.locals[yl.local].ty
-  }
+  yty = if yl = yo.place { f.locals[yl.local].ty } else { yo.ty }
   if yty == mt_i64 {
     b2.stmts.push(rw_assign(loc, y64, rw_use(yo)))
   } else {
@@ -598,10 +595,7 @@ fn rw_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
   }
   n0 = f.blocks.size
   lp.def_in = rw_defs_in(f, body, n0)
-  loc = f.loc
-  if t0 = f.blocks[hdr].term {
-    loc = t0.loc
-  }
+  loc = if t0 = f.blocks[hdr].term { t0.loc } else { f.loc }
   // The preheader: a chain of blocks, one guarded load a row, made at
   // the first row found.
   first = MBlock.new(-1)

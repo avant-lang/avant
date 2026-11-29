@@ -1210,10 +1210,7 @@ pub fn (checker_self: Checker) cap_remove(name: String) {
 }
 
 pub fn (checker_self: Checker) gcap_put(name: String, val: Int) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gcap_var.push(name)
   checker_self.facts.gcap_val.push(val)
   checker_self.facts.gcap_live.push(live)
@@ -1245,28 +1242,19 @@ pub fn (checker_self: Checker) cap_of(name: String): Int {
 }
 
 pub fn (checker_self: Checker) gnn_put(name: String) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gnn_var.push(name)
   checker_self.facts.gnn_live.push(live)
 }
 
 pub fn (checker_self: Checker) gpos_put(name: String) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gpos_var.push(name)
   checker_self.facts.gpos_live.push(live)
 }
 
 pub fn (checker_self: Checker) gne_put(name: String) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gne_var.push(name)
   checker_self.facts.gne_live.push(live)
 }
@@ -1538,10 +1526,7 @@ pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
     if op == tk_less || op == tk_less_eq {
       cb = checker_self.cap_of_expr(b)
       if cb >= 0 {
-        cap = cb
-        if op == tk_less {
-          cap = cb - 1
-        }
+        cap = if op == tk_less { cb - 1 } else { cb }
         if cap >= 0 {
           checker_self.gcap_put(v, cap)
         }

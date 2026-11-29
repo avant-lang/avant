@@ -205,10 +205,7 @@ pub fn (checker_self: Checker) check_json_call(expr: Expr): Ty {
   if expr.callee == "decode" {
     return checker_self.check_json_decode(expr)
   }
-  want = 1
-  if expr.callee == "encode_into" {
-    want = 2
-  }
+  want = if expr.callee == "encode_into" { 2 } else { 1 }
   if expr.args.size != want || expr.field_exprs.size > 0 {
     for a in expr.args {
       checker_self.check_expr(a)
@@ -588,10 +585,7 @@ pub fn json_dec_call(ty: Ty, j: String, deps: Array(Ty)): String {
 // (a struct or a class, or an Array or a Hash holding one), which moves
 // the cursor.
 pub fn json_nests(ty: Ty): Bool {
-  t = ty
-  if ty.is_nilable() && ty.members.size == 2 {
-    t = ty_without_nil(ty)
-  }
+  t = if ty.is_nilable() && ty.members.size == 2 { ty_without_nil(ty) } else { ty }
   if t.is_int() || t.is_float() || t.is_string() || t.is_bool() || t.is_enum() || json_std_type(t, "Json") || json_std_type(t, "JsonValue") {
     return false
   }
@@ -773,10 +767,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
     if opt && f.defaulted {
       b.push_str("  s${i} = false\n")
     }
-    inner = f.ty
-    if opt {
-      inner = ty_without_nil(f.ty)
-    }
+    inner = if opt { ty_without_nil(f.ty) } else { f.ty }
     reader = json_scalar_reader(inner)
     if reader.size > 0 {
       // A scalar is read by name in one runtime call, as `doc.f64(name)`

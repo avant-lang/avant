@@ -900,10 +900,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       // A result given by `return` while the end gives none: the end
       // would leave the lambda without its value.
       if !checker_self.has_err() && !result_ret.is_void() && !checker_self.inferred_tail && checker_self.fallthrough(b.body) {
-        last_loc = b.loc
-        if b.body.size > 0 {
-          last_loc = b.body[b.body.size - 1].loc
-        }
+        last_loc = if b.body.size > 0 { b.body[b.body.size - 1].loc } else { b.loc }
         checker_self.fail(last_loc, "this lambda ends without a value and ${checker_self.inferred_at}: every return and its end give one result; end it with a value or write the result type")
       }
       checker_self.inferred_ret = saved_ty
@@ -1298,9 +1295,10 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
       return
     }
     if args = got {
-      label = defn.name
-      if args.size > 0 {
-        label = checker_self.resolver.format_app(defn.name, args)
+      label = if args.size > 0 {
+        checker_self.resolver.format_app(defn.name, args)
+      } else {
+        defn.name
       }
       key = iface_key_of(defn.name, args)
       tkey = impl_type_key(concrete)
@@ -1347,9 +1345,10 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
       return false
     }
     if args = got {
-      label = defn.name
-      if args.size > 0 {
-        label = checker_self.resolver.format_app(defn.name, args)
+      label = if args.size > 0 {
+        checker_self.resolver.format_app(defn.name, args)
+      } else {
+        defn.name
       }
       key = iface_key_of(defn.name, args)
       tkey = impl_type_key(concrete)
@@ -1687,13 +1686,12 @@ pub fn (checker_self: Checker) absorb_lambda_arg(expr: Expr, object: Ty) {
     return
   }
   c = expr.callee
-  takes = false
-  if object.is_array() {
-    takes = c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if"
+  takes = if object.is_array() {
+    c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if"
   } else if object.is_hash() || object.is_set() {
-    takes = c == "each" || c == "delete_if"
+    c == "each" || c == "delete_if"
   } else {
-    takes = c == "with" || c == "try_with"
+    c == "with" || c == "try_with"
   }
   if !takes {
     return
@@ -1734,10 +1732,7 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
   } else if checker_self.fn_indices_named(f.ident).size == 0 {
     return nil
   }
-  n = 1
-  if c == "sort" || c == "sorted" {
-    n = 2
-  }
+  n = if c == "sort" || c == "sorted" { 2 } else { 1 }
   b = Block.new(f.loc)
   b.paren = true
   call = Expr.new(ex_call, f.loc)

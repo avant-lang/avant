@@ -842,10 +842,7 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   b = lw.lw_b
   aty = b.func.locals[h].ty
   slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))
-  name = e.callee
-  if e.kind == ex_field {
-    name = e.ident
-  }
+  name = if e.kind == ex_field { e.ident } else { e.callee }
   if rt = recv.ty {
     name = "${rt.show_bare()}.${name}"
   }
@@ -863,10 +860,7 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   all.concat(ops)
   lw.at(e.loc)
   v = lw.call_to(ret, sym, all)
-  k = -1
-  if ret != mt_void {
-    k = lw.hold(v, ret)
-  }
+  k = if ret != mt_void { lw.hold(v, ret) } else { -1 }
   lw.at(e.loc)
   b.call(-1, "avant_array_unhold", lw.one(lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))))
   if k >= 0 {
@@ -976,10 +970,7 @@ pub fn (lw: MirLower) lower_ctors {
 // the object.
 pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   b = lw.lw_b
-  sym = ""
-  if got = lw.lw_fn_syms.get(ty_owned_symbol(t, "new")) {
-    sym = got
-  }
+  sym = if got = lw.lw_fn_syms.get(ty_owned_symbol(t, "new")) { got } else { "" }
   lw.lw_vars = Hash(String, Int).new()
   lw.reset_closures()
   lw.lw_self = 0

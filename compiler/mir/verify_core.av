@@ -41,10 +41,7 @@ pub class MVerr {
     if self.block < 0 {
       return self.func
     }
-    at = "term"
-    if self.index >= 0 {
-      at = "${self.index}"
-    }
+    at = if self.index >= 0 { "${self.index}" } else { "term" }
     "${self.func}: bb${self.block}[${at}]"
   }
 
@@ -248,13 +245,14 @@ pub class MVerifier {
       if ta < 0 {
         return -1
       }
-      ok = false
-      if r.op == mop_neg {
-        ok = self.ts.is_int(ta) || ta == mt_f64
+      ok = if r.op == mop_neg {
+        self.ts.is_int(ta) || ta == mt_f64
       } else if r.op == mop_not {
-        ok = self.ts.is_int(ta) || ta == mt_bool
+        self.ts.is_int(ta) || ta == mt_bool
       } else if r.op == mop_neg_chk {
-        ok = self.ts.is_signed_int(ta)
+        self.ts.is_signed_int(ta)
+      } else {
+        false
       }
       return check6(ok, ta, b, i, loc, "${mop_name(r.op)} of ${tx(ta)}")
     }
@@ -495,10 +493,7 @@ pub class MVerifier {
     loc = st.loc
     k = st.kind
     if k == msk_assign {
-      p = self.no_place
-      if x = st.place {
-        p = x
-      }
+      p = if x = st.place { x } else { self.no_place }
       pt = place_ty(p, b, j, loc)
       if r = st.rv {
         rt = rv_ty(r, pt, b, j, loc)
@@ -623,10 +618,7 @@ pub class MVerifier {
       sig = g.sig
       want = g.kind != mfk_leaf
     } else if e = self.m.ext(st.callee) {
-      sig = e.sig
-      if st.sig >= 0 {
-        sig = st.sig
-      }
+      sig = if st.sig >= 0 { st.sig } else { e.sig }
       // A blocking C call (MStmt.pinned_args) is marked as one that
       // does not collect, whatever its callee's class: lower_ffi.av.
       want = mir_class_collects(e.cls) && !st.pinned_args

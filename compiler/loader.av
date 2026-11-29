@@ -551,10 +551,7 @@ pub class Loader {
       }
     }
     if hits.size == 0 {
-      anchor = self.project_dir
-      if self.manifest_dir.size > 0 {
-        anchor = self.manifest_dir
-      }
+      anchor = if self.manifest_dir.size > 0 { self.manifest_dir } else { self.project_dir }
       if set = self.dep_set {
         for stray in set.stray {
           cand = join_dir("${self.manifest_dir}/deps/${stray}", rel)
@@ -761,10 +758,7 @@ pub class Loader {
       root = self.programs[id]
       merged = Program.new(root.loc)
       for name in self.order {
-        pid = 0
-        if found = self.loaded.get(name) {
-          pid = found
-        }
+        pid = if found = self.loaded.get(name) { found } else { 0 }
         merge_decls(merged, self.programs[pid])
       }
       merged.imports = root.imports

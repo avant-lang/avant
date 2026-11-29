@@ -356,10 +356,7 @@ pub fn (lw: MirLower) lower_logical(e: Expr): MOperand {
     // Under coverage the short path has its own block, and each path counts its
     // branch in the old order (the old back end's emit_logical: THEN, then
     // ELSE: && evaluates the right side in THEN, || in ELSE).
-    short = join
-    if lw.lw_cov.on {
-      short = b.block()
-    }
+    short = if lw.lw_cov.on { b.block() } else { join }
     if e.op == tk_amp_amp {
       b.branch(b.copy_local(d), right, short)
     } else {
@@ -448,25 +445,21 @@ pub fn (lw: MirLower) arith_v(op: Int, ty: Int, a: MOperand, c: MOperand, proven
   f = ty == mt_f64
   plain = f || proven
   if !f && verdict && lw.lw_m.verdicts && (op == tk_plus || op == tk_minus || op == tk_star || op == tk_slash || op == tk_percent) {
-    vop = mop_add
-    if op == tk_minus {
-      vop = mop_sub
+    vop = if op == tk_minus {
+      mop_sub
     } else if op == tk_star {
-      vop = mop_mul
+      mop_mul
     } else if op == tk_slash {
-      vop = mop_div
+      mop_div
     } else if op == tk_percent {
-      vop = mop_rem
+      mop_rem
+    } else {
+      mop_add
     }
     return lw.tmp(ty, b.rv_chk_verdict(vop, a, c, mir_by_facts()))
   }
   if op == tk_plus || op == tk_minus || op == tk_star {
-    mop = mop_add
-    if op == tk_minus {
-      mop = mop_sub
-    } else if op == tk_star {
-      mop = mop_mul
-    }
+    mop = if op == tk_minus { mop_sub } else if op == tk_star { mop_mul } else { mop_add }
     if plain {
       return lw.tmp(ty, b.rv_bin(mop, a, c))
     }
@@ -527,12 +520,7 @@ pub fn (lw: MirLower) shift(op: Int, ty: Int, at: Int, a: MOperand, c: MOperand,
     kind = 19
   }
   if c.kind != mok_int || c.ival < 0 || c.ival >= width {
-    ut = at
-    if at == mt_i32 {
-      ut = mt_u32
-    } else if at == mt_i64 {
-      ut = mt_u64
-    }
+    ut = if at == mt_i32 { mt_u32 } else if at == mt_i64 { mt_u64 } else { at }
     u = lw.dup(c)
     if ut != at {
       u = lw.tmp(ut, b.rv_cast(u, ut))
@@ -551,10 +539,7 @@ pub fn (lw: MirLower) shift(op: Int, ty: Int, at: Int, a: MOperand, c: MOperand,
     }
     lw.trap_close(ok, "avant_trap_shift", lw.two(amt64, b.c_i32(kind)), loc)
   }
-  amt = c
-  if at != ty {
-    amt = lw.tmp(ty, b.rv_cast(c, ty))
-  }
+  amt = if at != ty { lw.tmp(ty, b.rv_cast(c, ty)) } else { c }
   if op == tk_less_less {
     return lw.tmp(ty, b.rv_bin(mop_shl, a, amt))
   }

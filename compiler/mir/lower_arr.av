@@ -406,9 +406,10 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
   // A buffer of scalars the fill below writes whole is not zeroed first
   // (a large one: avant_alloc_unzeroed); one that holds references is,
   // since the collector reads its words before the fill reaches them.
-  alloc = "avant_alloc"
-  if e.elems.size == 1 && !zero_member && !rc {
-    alloc = "avant_alloc_unzeroed"
+  alloc = if e.elems.size == 1 && !zero_member && !rc {
+    "avant_alloc_unzeroed"
+  } else {
+    "avant_alloc"
   }
   b.call(d, alloc, lw.two(bytes, lw.buf_tid(aty)))
   if zero_member {
@@ -1179,10 +1180,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
       return zero
     }
     // An Array(UInt32) is searched by its bits, as Int32's.
-    cet = et
-    if et == mt_u32 {
-      cet = mt_i32
-    }
+    cet = if et == mt_u32 { mt_i32 } else { et }
     cf = lw.kind_fn("avant_array_contains", cet, true)
     if cf.size == 0 {
       lw.refuse(e.loc, "Array.${name} on ${want.show()}")

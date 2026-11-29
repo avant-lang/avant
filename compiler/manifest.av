@@ -511,15 +511,16 @@ pub fn pkg_apply_c(m: PkgManifest, key: String, val: String, path: String, line_
     m.err = "${path}:${line_no}: ${k} needs a list of strings"
     return false
   }
-  dest = m.c_sources
-  if k == "include" {
-    dest = m.c_include
+  dest = if k == "include" {
+    m.c_include
   } else if k == "flags" {
-    dest = m.c_flags
+    m.c_flags
   } else if k == "libs" {
-    dest = m.c_libs
+    m.c_libs
   } else if k == "system" {
-    dest = m.c_system
+    m.c_system
+  } else {
+    m.c_sources
   }
   if dest.size > 0 {
     m.err = "${path}:${line_no}: duplicate c key ${k}"
@@ -1065,10 +1066,7 @@ pub fn pkg_find_dep(deps: Array(PkgDep), name: String): PkgDep? {
 pub fn pkg_dep_set(dir: String): DepSet {
   man_path = man_join(dir, "avant.toml")
   root = PkgManifest.new()
-  text = ""
-  if t = fs.read(man_path) {
-    text = t
-  }
+  text = if t = fs.read(man_path) { t } else { "" }
   root = pkg_parse_manifest(text, man_path)
   set = DepSet.new(root)
   if !root.ok {

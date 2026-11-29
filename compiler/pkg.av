@@ -251,9 +251,10 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
     }
     // The commit the lockfile already chose, while git and rev are the
     // ones it was fetched with.
-    locked_sha = ""
-    if ent = lock.find(dep.name), ent.git == dep.git && (ent.rev.size == 0 || ent.rev == dep.rev) {
-      locked_sha = ent.sha
+    locked_sha = if ent = lock.find(dep.name), ent.git == dep.git && (ent.rev.size == 0 || ent.rev == dep.rev) {
+      ent.sha
+    } else {
+      ""
     }
     if fs.exists(dest) && !fs.is_dir(pkg_join(dest, ".git")) {
       diag_puts("avant fetch: ${dest} exists and is not a git checkout; move it away, then fetch again")
@@ -297,10 +298,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
       }
     }
     if sha.size == 0 {
-      what = rev
-      if wanted.size > 0 {
-        what = wanted
-      }
+      what = if wanted.size > 0 { wanted } else { rev }
       diag_puts("avant fetch: ${dep.name} has no commit ${what} in ${source}")
       return false
     }

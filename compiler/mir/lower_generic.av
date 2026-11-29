@@ -96,10 +96,7 @@ pub fn (lw: MirLower) fn_name_counts: Hash(String, Int) {
   for o in lw.lw_all {
     if !o.generic && !fn_is_method(o) && o.inst_args.size == 0 {
       key = "${o.mod_name}\n${o.name}"
-      n = 0
-      if c = h.get(key) {
-        n = c
-      }
+      n = if c = h.get(key) { c } else { 0 }
       h[key] = n + 1
     }
   }
@@ -117,10 +114,7 @@ pub fn (lw: MirLower) method_name_counts: Hash(String, Int) {
   for o in lw.lw_syms.methods {
     if !o.node.generic && o.node.inst_args.size == 0 {
       key = "${o.owner}\n${o.node.owner_mod}\n${o.name}"
-      n = 0
-      if c = h.get(key) {
-        n = c
-      }
+      n = if c = h.get(key) { c } else { 0 }
       h[key] = n + 1
     }
   }
@@ -200,10 +194,7 @@ pub fn (lw: MirLower) callee_params(resolved: String, e: Expr): Array(Ty) {
       if o.name == "initialize" && !o.node.generic {
         onode2 = o.node
         if ot = lw.owner_ty(onode2) {
-          want = t
-          if t.is_union() {
-            want = ty_without_nil(t)
-          }
+          want = if t.is_union() { ty_without_nil(t) } else { t }
           if ot.same_as(want) {
             return o.params
           }

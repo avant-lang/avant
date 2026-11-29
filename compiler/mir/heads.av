@@ -585,10 +585,7 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
   if !moving {
     return false
   }
-  loc = f.loc
-  if t0 = f.blocks[hdr].term {
-    loc = t0.loc
-  }
+  loc = if t0 = f.blocks[hdr].term { t0.loc } else { f.loc }
   first = MBlock.new(f.blocks.size)
   f.blocks.push(first)
   cur = first
@@ -682,10 +679,7 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
       }
       for q, arr in arrs {
         if pend[q] {
-          ploc = loc
-          if t = blk.term {
-            ploc = t.loc
-          }
+          ploc = if t = blk.term { t.loc } else { loc }
           outs.push(hd_assign(ploc, held[q], hd_use(hd_word(arr, words[q]))))
         }
       }

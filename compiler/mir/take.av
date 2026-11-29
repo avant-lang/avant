@@ -257,10 +257,7 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
       }
       return
     }
-    avant = false
-    if g = pass.m.func(st.callee) {
-      avant = g.blocks.size > 0
-    }
+    avant = if g = pass.m.func(st.callee) { g.blocks.size > 0 } else { false }
     for k, a in st.args {
       x = tk_local(a)
       if x >= 0 && t.member(x) {
@@ -294,10 +291,7 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
         tk_addr(t, p)
       }
     }
-    whole_local = false
-    if p = st.place {
-      whole_local = p.proj.size == 0 && p.local != 0
-    }
+    whole_local = if p = st.place { p.proj.size == 0 && p.local != 0 } else { false }
     if r.kind == mrk_use && whole_local {
       // A copy into a whole local stays in the class (joined above).
       return

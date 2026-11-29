@@ -482,10 +482,7 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
   lw.goto_if_open(step, e.loc)
   b.at(step)
   lw.at(e.loc)
-  what = 0
-  if bl.params.size == 1 {
-    what = 1
-  }
+  what = if bl.params.size == 1 { 1 } else { 0 }
   lw.walk_changed_check(h, c0, ent, what, e.loc)
   b.goto(head)
   b.at(exit)
@@ -558,10 +555,7 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
     lw.at(e.loc)
     b.branch(p, del, keep)
   }
-  what = 0
-  if bl.params.size == 1 {
-    what = 1
-  }
+  what = if bl.params.size == 1 { 1 } else { 0 }
   b.at(del)
   lw.at(e.loc)
   lw.walk_changed_check(h, c0, ent, what, e.loc)
@@ -699,10 +693,7 @@ pub fn (lw: MirLower) walk_body(bl: Block, cont: Int, exit: Int) {
 // the runs join; nil for a body without a value (want Void).
 pub fn (lw: MirLower) lam_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
   b = lw.lw_b
-  slot = -1
-  if !want.is_void() {
-    slot = b.temp(mty)
-  }
+  slot = if !want.is_void() { b.temp(mty) } else { -1 }
   end = b.block()
   lw.lam_open(end, slot, want)
   mark = lw.lw_ffi.pins.size

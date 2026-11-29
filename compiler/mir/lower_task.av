@@ -45,10 +45,7 @@ import mir.lower_cov
 // The next `#spawnN` or `#parN` symbol inside encl.
 pub fn (lw: MirLower) task_symbol(encl: String, kind: String): String {
   key = "${encl}#${kind}"
-  n = 1
-  if got = lw.lw_task.n.get(key) {
-    n = got + 1
-  }
+  n = if got = lw.lw_task.n.get(key) { got + 1 } else { 1 }
   lw.lw_task.n[key] = n
   "${encl}#${kind}${n}"
 }
@@ -253,10 +250,7 @@ pub fn (lw: MirLower) lower_spawn(e: Expr): MOperand {
     lw.refuse(e.loc, "a spawn the pre-walk did not name (internal)")
     return b.c_i32(0)
   }
-  idx = 0
-  if got = lw.lw_task.index.get(sym) {
-    idx = got
-  }
+  idx = if got = lw.lw_task.index.get(sym) { got } else { 0 }
   if !lw.lw_task.queued.has(sym) {
     lw.lw_task.queued.add(sym)
     lw.lw_task.pending.push(MirTask.new(e, sym, false, idx))
@@ -267,10 +261,7 @@ pub fn (lw: MirLower) lower_spawn(e: Expr): MOperand {
     if lw.failed() {
       return b.c_i32(0)
     }
-    tid = 0
-    if b.types.layouts[l].ref_words.size > 0 {
-      tid = b.type_id(l)
-    }
+    tid = if b.types.layouts[l].ref_words.size > 0 { b.type_id(l) } else { 0 }
     c = lw.new_record(l, tid, e.loc)
     lw.store_captures(e, c, 0)
     if lw.failed() {
@@ -290,10 +281,7 @@ pub fn (lw: MirLower) lower_spawn(e: Expr): MOperand {
     if lw.failed() {
       return b.c_i32(0)
     }
-    htid = 0
-    if b.types.layouts[hl].ref_words.size > 0 {
-      htid = b.type_id(hl)
-    }
+    htid = if b.types.layouts[hl].ref_words.size > 0 { b.type_id(hl) } else { 0 }
     hc = lw.new_record(hl, htid, e.loc)
     fail = b.c_null(mt_ptr)
     if lw.task_fails(e) {
@@ -405,10 +393,7 @@ pub fn (lw: MirLower) lower_typed_join(e: Expr, h0: MOperand, vt: Ty): MOperand 
   w = b.temp(mt_str)
   b.call(w, "avant_join_what", lw.one(b.copy_local(h)))
   ety = lw.ety(e)
-  et = vt
-  if t = e.ty {
-    et = t
-  }
+  et = if t = e.ty { t } else { vt }
   out = b.temp(ety)
   none = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(w), b.c_null(mt_str)))
   ok = b.block()
@@ -483,10 +468,7 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
     lw.refuse(e.loc, "a .parallel the pre-walk did not name (internal)")
     return zero
   }
-  idx = 0
-  if got = lw.lw_task.index.get(sym) {
-    idx = got
-  }
+  idx = if got = lw.lw_task.index.get(sym) { got } else { 0 }
   if !lw.lw_task.queued.has(sym) {
     lw.lw_task.queued.add(sym)
     lw.lw_task.pending.push(MirTask.new(e, sym, true, idx))
@@ -889,10 +871,7 @@ pub fn (lw: MirLower) lower_typed_spawn(t: MirTask, vt: Ty) {
   e = t.expr
   b = lw.lw_b
   if bl = e.block {
-    l = -1
-    if e.cap_names.size > 0 {
-      l = lw.task_layout(e, t.sym, false)
-    }
+    l = if e.cap_names.size > 0 { lw.task_layout(e, t.sym, false) } else { -1 }
     hl = lw.handle_layout(vt, e.loc)
     if lw.failed() {
       return

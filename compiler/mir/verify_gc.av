@@ -383,10 +383,7 @@ fn mir_v11_report(v: MVerifier, b: Int, j: Int, st: MStmt, w: Int, x: UInt64) {
     if ((x >> i.to_u64()) & 1) != 0 {
       k = w * 64 + i
       if k != st.dest {
-        rule = 11
-        if ts.is_addr(f.locals[k].ty) {
-          rule = 12
-        }
+        rule = if ts.is_addr(f.locals[k].ty) { 12 } else { 11 }
         callee = st.callee
         if mir_is_indirect(st) {
           callee = "an indirect callee"
@@ -549,10 +546,7 @@ fn mir_v14_block(v: MVerifier, b: Int, op: Array(UInt64), report: Bool) {
   blk = f.blocks[b]
   for j, st in blk.stmts {
     if report && v.stage == mst_final && mir_v14_init_call(v, st) {
-      h = -1
-      if st.args.size > 0 {
-        h = mir_bare_local(st.args[0])
-      }
+      h = if st.args.size > 0 { mir_bare_local(st.args[0]) } else { -1 }
       if h < 0 || !mir_bit(op, 0, h) {
         v.err(14, b, j, st.loc, "the receiver of a call to ${st.callee} is not open (an object just allocated, or barriered, with no collecting call since)")
       }

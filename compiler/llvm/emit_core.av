@@ -199,9 +199,10 @@ pub class LlEmit {
   // address: a constant address in a cold block was hoisted into hot
   // loops as a live register (+5.8% instructions on Maze::AStar).
   pub fn site_ref: String {
-    path = "?"
-    if self.cur_file >= 0 && self.cur_file < self.m.files.size {
-      path = self.m.files[self.cur_file]
+    path = if self.cur_file >= 0 && self.cur_file < self.m.files.size {
+      self.m.files[self.cur_file]
+    } else {
+      "?"
     }
     text_ref("${path}:${self.cur_line}:${self.cur_col}")
   }
@@ -481,12 +482,7 @@ pub class LlEmit {
     // A value local is reached only through a deref (ll_ssa_plan): its
     // value is the pointer the first deref would load.
     held = ssa(p.local)
-    ptr = ""
-    if held {
-      ptr = self.ssa_val[p.local]
-    } else {
-      ptr = read_addr(p.local)
-    }
+    ptr = if held { self.ssa_val[p.local] } else { read_addr(p.local) }
     ty = self.f.locals[p.local].ty
     volatile = slot_vol(p.local)
     // The memory the place is in, from its last deref: 0 a local, 1 an
@@ -552,14 +548,12 @@ pub class LlEmit {
         }
         pend = 0
       } else {
-        et = ty
-        if mt.kind == mk_agg && (self.ts.layouts[mt.layout].kind == mlk_elems || self.ts.layouts[mt.layout].kind == mlk_carray) {
-          et = self.ts.layouts[mt.layout].fields[0]
+        et = if mt.kind == mk_agg && (self.ts.layouts[mt.layout].kind == mlk_elems || self.ts.layouts[mt.layout].kind == mlk_carray) {
+          self.ts.layouts[mt.layout].fields[0]
+        } else {
+          ty
         }
-        idx = "0"
-        if o = pr.index {
-          idx = index64(o)
-        }
+        idx = if o = pr.index { index64(o) } else { "0" }
         t = self.tmp()
         line("${t} = getelementptr inbounds ${llt(et)}, ptr ${ptr}, i64 ${idx}")
         ptr = t

@@ -406,9 +406,10 @@ fn ll_const_facts(e: LlEmit) {
             for a in st2.args {
               at = a.ty
               if p = a.place {
-                at = mt_ref
-                if p.proj.size == 0 && p.local < f2.locals.size {
-                  at = f2.locals[p.local].ty
+                at = if p.proj.size == 0 && p.local < f2.locals.size {
+                  f2.locals[p.local].ty
+                } else {
+                  mt_ref
                 }
               }
               if e.ts.is_refkind(at) && at != mt_str {
@@ -507,10 +508,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
   e.trap_bounds = false
   e.arith_reset()
   s = e.ts.sigs[f.sig]
-  linkage = "internal "
-  if f.external {
-    linkage = ""
-  }
+  linkage = if f.external { "" } else { "internal " }
   // A C callback thunk (`#cb`) has the C boundary's types (`zeroext`
   // on Bool).
   c_abi = f.symbol.ends_with("#cb")
@@ -871,10 +869,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       ll_gc_poll(e)
       return
     }
-    sig = x.sig
-    if st.sig >= 0 {
-      sig = st.sig
-    }
+    sig = if st.sig >= 0 { st.sig } else { x.sig }
     s = e.ts.sigs[sig]
     ret = s.ret
     if ll_cabi_needed(e.ts, sig) || ll_cabi_needed(e.ts, x.sig) {
@@ -884,10 +879,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       return
     }
     intr = ll_math_intrinsic(e.ts, x)
-    bits = ""
-    if intr.size == 0 {
-      bits = ll_bits_op(e, x.name, st.args)
-    }
+    bits = if intr.size == 0 { ll_bits_op(e, x.name, st.args) } else { "" }
     if intr.size > 0 {
       // The libm row as its LLVM intrinsic (no errno, so LLVM may
       // vectorize and fold it; a NaN where libm gives one).
@@ -1007,10 +999,7 @@ fn ll_bits_op(e: LlEmit, name: String, args: Array(MOperand)): String {
     e.line("${t2} = bitcast i64 ${x} to double")
     return t2
   }
-  w = "i64"
-  if name.ends_with("_i32") {
-    w = "i32"
-  }
+  w = if name.ends_with("_i32") { "i32" } else { "i64" }
   op = ""
   for o in ["ctpop", "ctlz", "cttz"] {
     if name.starts_with("avant_bits_${o}_") {
@@ -1056,10 +1045,7 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     return r
   }
   if (name == "avant_bits_carry_u64" || name == "avant_bits_borrow_u64") && xs.size == 3 {
-    op = "uadd"
-    if name == "avant_bits_borrow_u64" {
-      op = "usub"
-    }
+    op = if name == "avant_bits_borrow_u64" { "usub" } else { "uadd" }
     e.need_intrinsic("declare { i64, i1 } @llvm.${op}.with.overflow.i64(i64, i64)")
     s1 = e.tmp()
     e.line("${s1} = call { i64, i1 } @llvm.${op}.with.overflow.i64(i64 ${xs[0]}, i64 ${xs[1]})")
@@ -1087,10 +1073,7 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     // same operands, become one.
     qr = e.tmp()
     e.line("${qr} = call { i64, i64 } asm \"divq $4\", \"={rax},={rdx},0,1,r,~{dirflag},~{fpsr},~{flags}\"(i64 ${xs[1]}, i64 ${xs[0]}, i64 ${xs[2]}) nounwind willreturn memory(none)")
-    k = 0
-    if name == "avant_bits_divr_u64" {
-      k = 1
-    }
+    k = if name == "avant_bits_divr_u64" { 1 } else { 0 }
     r3 = e.tmp()
     e.line("${r3} = extractvalue { i64, i64 } ${qr}, ${k}")
     return r3
@@ -1102,10 +1085,7 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     return r4
   }
   if (name == "avant_bits_bitrev_u64" || name == "avant_bits_bswap_u64") && xs.size == 1 {
-    f = "bitreverse"
-    if name == "avant_bits_bswap_u64" {
-      f = "bswap"
-    }
+    f = if name == "avant_bits_bswap_u64" { "bswap" } else { "bitreverse" }
     e.need_intrinsic("declare i64 @llvm.${f}.i64(i64)")
     r5 = e.tmp()
     e.line("${r5} = call i64 @llvm.${f}.i64(i64 ${xs[0]})")
@@ -1162,10 +1142,7 @@ fn ll_args(e: LlEmit, ops: Array(MOperand), params: Array(Int), c_boundary: Bool
   buf = Buf.new()
   for i, op in ops {
     x = e.value(op)
-    ty = e.ov_ty
-    if i < params.size {
-      ty = params[i]
-    }
+    ty = if i < params.size { params[i] } else { e.ov_ty }
     if i > 0 {
       buf.push_str(", ")
     }
@@ -1256,10 +1233,7 @@ fn ll_term(e: LlEmit, t: MTerm) {
   if k == mtk_goto {
     e.line("br label %bb${t.targets[0]}${ll_cold_md(e, t)}")
   } else if k == mtk_branch {
-    c = "false"
-    if o = t.cond {
-      c = e.value(o)
-    }
+    c = if o = t.cond { e.value(o) } else { "false" }
     e.line("br i1 ${c}, label %bb${t.targets[0]}, label %bb${t.targets[1]}${ll_cold_md(e, t)}")
   } else if k == mtk_switch {
     if o = t.cond {
@@ -1398,27 +1372,28 @@ fn ll_binary(e: LlEmit, op: Int, ty: Int, x: String, y: String): String {
   lt = e.llt(ty)
   signed = e.ts.is_signed_int(ty)
   f = ty == mt_f64
-  name = "add"
-  if op == mop_add {
-    name = ll_pick(f, "fadd", "add")
+  name = if op == mop_add {
+    ll_pick(f, "fadd", "add")
   } else if op == mop_sub {
-    name = ll_pick(f, "fsub", "sub")
+    ll_pick(f, "fsub", "sub")
   } else if op == mop_mul {
-    name = ll_pick(f, "fmul", "mul")
+    ll_pick(f, "fmul", "mul")
   } else if op == mop_div {
-    name = ll_pick(f, "fdiv", ll_pick(signed, "sdiv", "udiv"))
+    ll_pick(f, "fdiv", ll_pick(signed, "sdiv", "udiv"))
   } else if op == mop_rem {
-    name = ll_pick(f, "frem", ll_pick(signed, "srem", "urem"))
+    ll_pick(f, "frem", ll_pick(signed, "srem", "urem"))
   } else if op == mop_and {
-    name = "and"
+    "and"
   } else if op == mop_or {
-    name = "or"
+    "or"
   } else if op == mop_xor {
-    name = "xor"
+    "xor"
   } else if op == mop_shl {
-    name = "shl"
+    "shl"
   } else if op == mop_shr {
-    name = ll_pick(signed, "ashr", "lshr")
+    ll_pick(signed, "ashr", "lshr")
+  } else {
+    "add"
   }
   t = e.tmp()
   e.line("${t} = ${name} ${lt} ${x}, ${y}")
@@ -1480,10 +1455,7 @@ fn ll_overflow(e: LlEmit, name: String, ty: Int, x: String, y: String): String {
     e.line("${v} = extractvalue ${pair} ${r}, 0")
     return v
   }
-  flag = "nsw"
-  if name.starts_with("u") {
-    flag = "nuw"
-  }
+  flag = if name.starts_with("u") { "nuw" } else { "nsw" }
   v = e.tmp()
   e.line("${v} = ${name[1..]} ${flag} ${lt} ${x}, ${y}")
   v
@@ -1514,10 +1486,7 @@ fn ll_arith_trap(e: LlEmit, c: String, div_zero: Bool) {
 // traps that name their function: arithmetic (the check's line, and its
 // column when the line has one check's), bounds (the function's start).
 fn ll_fn_site_at(e: LlEmit, file: Int, line: Int, col: Int): String {
-  path = "?"
-  if file >= 0 && file < e.m.files.size {
-    path = e.m.files[file]
-  }
+  path = if file >= 0 && file < e.m.files.size { e.m.files[file] } else { "?" }
   fname = e.f.source_name
   if fname.size == 0 {
     fname = e.f.symbol
@@ -1622,12 +1591,7 @@ fn ll_checked_verdict(e: LlEmit, op: Int, ty: Int, x: String, y: String, text: M
   signed = e.ts.is_signed_int(ty)
   s = ll_pick(signed, "s", "u")
   if op == mop_add || op == mop_sub || op == mop_mul {
-    name = "add"
-    if op == mop_sub {
-      name = "sub"
-    } else if op == mop_mul {
-      name = "mul"
-    }
+    name = if op == mop_sub { "sub" } else if op == mop_mul { "mul" } else { "add" }
     pair = "{ ${lt}, i1 }"
     e.need_intrinsic("declare ${pair} @llvm.${s}${name}.with.overflow.${lt}(${lt}, ${lt})")
     r = e.tmp()

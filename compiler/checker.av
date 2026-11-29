@@ -2471,10 +2471,7 @@ pub class Checker {
     if !(fails.size == 1 && fails[0].is_nil()) || !left.is_nilable() {
       // A failure other than nil, or a success part of several
       // members: the fallback is a value of the success part.
-      payload = left
-      if s = ty_success_part(left) {
-        payload = s
-      }
+      payload = if s = ty_success_part(left) { s } else { left }
       right = check_expr_as(right_expr, payload)
       if ty_assignable(right, payload) {
         return payload
@@ -3518,10 +3515,7 @@ pub class Checker {
 
   pub fn check_ptr_member(expr: Expr, object: Ty): Ty {
     owner = method_owner_name(object)
-    pointee = object
-    if inner = object.inner {
-      pointee = inner
-    }
+    pointee = if inner = object.inner { inner } else { object }
     if pointee.is_clayout() {
       if field_ty = pointee.field_named(expr.ident) {
         for ms0 in self.methods {
@@ -5122,10 +5116,7 @@ pub class Checker {
       if op == tk_eq_eq || op == tk_not_eq {
         fail(expr.loc, "cannot compare ${left.show()} with ${right.show()}: == and != compare two values of one enum")
       } else {
-        et = left
-        if !left.is_enum() {
-          et = right
-        }
+        et = if !left.is_enum() { right } else { left }
         fail(expr.loc, "only == and != apply to ${et.show()}: an enum has no order and no arithmetic")
       }
       return t_bool()
@@ -6785,10 +6776,7 @@ pub class Checker {
         return check_const_label(label, disc)
       }
       if label.kind == lb_int && !label.neg && label.bits <= 1 {
-        word = "false"
-        if label.bits == 1 {
-          word = "true"
-        }
+        word = if label.bits == 1 { "true" } else { "false" }
         fail(label.loc, "a case label of a switch over Bool is true or false: write `case ${word}`")
         return false
       }
@@ -6890,10 +6878,7 @@ pub class Checker {
   // An integer, name or range label as written, for messages.
   pub fn case_label_text(label: CaseLabel): String {
     if label.kind == lb_range {
-      op = ".."
-      if label.incl {
-        op = "..="
-      }
+      op = if label.incl { "..=" } else { ".." }
       lo_text = ""
       hi_text = ""
       if a = label.lo {
@@ -6923,14 +6908,8 @@ pub class Checker {
         if a.kind != lb_range && b.kind != lb_range {
           continue
         }
-        a_hi = a.int_val
-        if a.kind == lb_range {
-          a_hi = a.hi_val
-        }
-        b_hi = b.int_val
-        if b.kind == lb_range {
-          b_hi = b.hi_val
-        }
+        a_hi = if a.kind == lb_range { a.hi_val } else { a.int_val }
+        b_hi = if b.kind == lb_range { b.hi_val } else { b.int_val }
         lo = case_ord(a.int_val, disc)
         if case_ord(b.int_val, disc) > lo {
           lo = case_ord(b.int_val, disc)
@@ -7350,10 +7329,7 @@ pub class Checker {
           // and the last expression read as errors of their own.
           written = inline_result(b)
           if !written.is_void() && !self.has_err() {
-            who = "m"
-            if o = expr.object, o.kind == ex_name {
-              who = o.ident
-            }
+            who = if o = expr.object, o.kind == ex_name { o.ident } else { "m" }
             fail(b.loc, "this ${expr.callee}'s value is unused: it is a statement, and its lambda declares the result ${written.show()}; to drop the value, write `_ = ${who}.${expr.callee}(...)`, or remove the result type")
             self.pop_scope()
             return t_void()

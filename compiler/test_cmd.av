@@ -185,10 +185,7 @@ pub class JobSched {
       if cmd.started && !cmd.finished && cmd.pid > 0 && now - cmd.started_ms >= self.report_ms {
         n += 1
         if n <= 6 {
-          sep = ", "
-          if n == 1 {
-            sep = ""
-          }
+          sep = if n == 1 { "" } else { ", " }
           secs = (now - cmd.started_ms) / 1000
           names = "${names}${sep}${cmd.rel} (${cmd.what}, ${secs} s)"
         }
@@ -749,10 +746,7 @@ fn queue_run(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
     frag = "${base}.junit"
     f.frags.push(frag)
   }
-  matches = ""
-  if host.filter.size > 0 {
-    matches = "${base}.matches"
-  }
+  matches = if host.filter.size > 0 { "${base}.matches" } else { "" }
   results = "${base}.results"
   env = env_run(host.tests_compiler, names, "", host.coverage, frag, host.filter, matches, results)
   run = test_job(env, f.bin, "${base}.log", 1, at)
@@ -1285,10 +1279,7 @@ fn write_junit(path: String, files: Array(FileRun)) {
       } else {
         fb_bad += 1
         bad += 1
-        why = "failed"
-        if f.why.size > 0 {
-          why = f.why
-        }
+        why = if f.why.size > 0 { f.why } else { "failed" }
         fb.push_str(">\n      <failure message=\"")
         fb.push_str(xml_escape(why))
         fb.push_str("\"><![CDATA[")
@@ -1510,10 +1501,7 @@ pub fn driver_test(args: Array(String)) {
       cov_exclude.concat(m.cov_exclude)
     }
   }
-  anchor = cwd
-  if man_dir.size > 0 {
-    anchor = man_dir
-  }
+  anchor = if man_dir.size > 0 { man_dir } else { cwd }
   if coverage {
     for dir in cov_include {
       require_cov_dir(anchor, dir, "include")
@@ -1550,10 +1538,7 @@ pub fn driver_test(args: Array(String)) {
       if !fs.exists(arg) {
         test_fail("test path does not exist: ${arg}")
       }
-      abs = arg
-      if arg.size == 0 || arg[0] != 47 {
-        abs = abs_join(cwd, arg)
-      }
+      abs = if arg.size == 0 || arg[0] != 47 { abs_join(cwd, arg) } else { arg }
       if arg.ends_with(".av") {
         seq += 1
         files.push(FileRun.new(abs, rel_of(cwd, abs), tmp_path("bin-${seq}")))

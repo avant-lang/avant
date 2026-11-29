@@ -742,10 +742,7 @@ pub fn ty_c_scalar(k: Int): Ty {
   if k == cs_uint32 {
     return Ty.new(tyk_uint32)
   }
-  kind = tyk_int
-  if k == cs_float32 {
-    kind = tyk_float
-  }
+  kind = if k == cs_float32 { tyk_float } else { tyk_int }
   t = Ty.new(kind)
   t.c_scalar = k
   t.label = c_scalar_name(k)
@@ -986,10 +983,7 @@ pub fn mangle_ty(ty: Ty): String {
   }
   if ty.origin.size > 0 && ty.ty_args.size > 0 {
     buf = Buf.new()
-    base = ty.origin
-    if ty.emit_base.size > 0 {
-      base = ty.emit_base
-    }
+    base = if ty.emit_base.size > 0 { ty.emit_base } else { ty.origin }
     buf.push_str(base)
     for ty_arg in ty.ty_args {
       buf.push_str("__")

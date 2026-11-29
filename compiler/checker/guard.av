@@ -101,10 +101,7 @@ pub class GuardWalk {
   }
 
   pub fn declare(name: String, reached: Bool) {
-    v = 0
-    if reached {
-      v = 1
-    }
+    v = if reached { 1 } else { 0 }
     self.scopes[self.scopes.size - 1][name] = v
   }
 
@@ -1052,12 +1049,7 @@ pub fn (checker_self: Checker) check_consumes(body: Array(Stmt)) {
     if checker_self.has_err() {
       return
     }
-    place = ""
-    if call.callee == "spawn" {
-      place = checker_self.consume_names[ci]
-    } else {
-      place = call.args[0].ident
-    }
+    place = if call.callee == "spawn" { checker_self.consume_names[ci] } else { call.args[0].ident }
     w = GuardWalk.new(place)
     w.consume = true
     w.call_loc = call.loc.show()
@@ -1153,10 +1145,7 @@ pub fn (checker_self: Checker) guard_consume_at(w: GuardWalk, e: Expr) {
 // consuming call's, in the task's words.
 pub fn (checker_self: Checker) guard_move_at(w: GuardWalk, e: Expr) {
   head = "spawn cannot capture ${w.place}: its type, ${w.ctor}, cannot be shared with another task"
-  at = e.loc
-  if cl = w.cap_loc {
-    at = cl
-  }
+  at = if cl = w.cap_loc { cl } else { e.loc }
   if !w.is_consumed_var(w.place) {
     checker_self.fail(at, "${head}, and it moves into the task only from a local variable whose every value is new (a constructor call, a literal or a clone); ${w.place} is a parameter or a name the code around holds, which another reference may reach; capture a clone (c = ${w.place}.clone(), then use c in the block)")
     return
@@ -1433,10 +1422,7 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
     // A call's value may be its receiver's part or one of its arguments
     // (a method that returns its parameter), and a
     // constructor's object holds them.
-    bits = 0
-    if recv = e.receiver {
-      bits = checker_self.cw_root(w, recv)
-    }
+    bits = if recv = e.receiver { checker_self.cw_root(w, recv) } else { 0 }
     for a in e.args {
       bits = bits | checker_self.cw_root(w, a)
     }
@@ -1463,10 +1449,7 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
     return 0
   }
   if k == ex_binary {
-    bits = 0
-    if l = e.left {
-      bits = checker_self.cw_root(w, l)
-    }
+    bits = if l = e.left { checker_self.cw_root(w, l) } else { 0 }
     if r = e.right {
       bits = bits | checker_self.cw_root(w, r)
     }

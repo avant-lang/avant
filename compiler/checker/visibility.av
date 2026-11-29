@@ -257,10 +257,7 @@ pub fn (checker_self: Checker) type_is_visible(name: String, from_mod: String, q
 }
 
 pub fn (checker_self: Checker) lib_is_visible(name: String, from_mod: String): Bool {
-  owner = from_mod
-  if o = checker_self.lib_mod.get(name) {
-    owner = o
-  }
+  owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
   if owner == from_mod {
     return true
   }
@@ -479,10 +476,7 @@ pub fn left_prelude_text(name: String): String {
   }
   spelled = moved_io_name(name)
   if spelled.size > 0 {
-    mod = "std.fs"
-    if spelled.starts_with("process.") {
-      mod = "std.process"
-    }
+    mod = if spelled.starts_with("process.") { "std.process" } else { "std.fs" }
     return "${name} is now ${spelled}: import ${mod}"
   }
   ""
@@ -564,10 +558,7 @@ pub fn (checker_self: Checker) fail_ambiguous_call(loc: Location, name: String, 
     defs.push_str("${mods[k]}.${name}")
     calls.push_str("${mods[k]}.${name}()")
   }
-  both = "both"
-  if mods.size > 2 {
-    both = "all"
-  }
+  both = if mods.size > 2 { "all" } else { "both" }
   checker_self.fail(loc, "${plain}: ${defs.to_s()} ${both} match; write ${calls.to_s()}")
 }
 
@@ -723,10 +714,7 @@ pub fn (checker_self: Checker) clash_message(name: String, from_mod: String): St
     }
   }
   if id = checker_self.lib_names.get(name), checker_self.lib_is_visible(name, from_mod) {
-    owner = from_mod
-    if o = checker_self.lib_mod.get(name) {
-      owner = o
-    }
+    owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
     kinds.push("a lib")
     mods.push(owner)
   }
@@ -788,10 +776,7 @@ pub fn (checker_self: Checker) clash_unqualified(name: String, from_mod: String)
     ti += 1
   }
   if id = checker_self.lib_names.get(name), checker_self.lib_is_visible(name, from_mod) {
-    owner = from_mod
-    if o = checker_self.lib_mod.get(name) {
-      owner = o
-    }
+    owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
     origins.push("lib:${owner}")
   }
   fn_mods = Hash(String, Int).new()
