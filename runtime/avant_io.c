@@ -289,20 +289,27 @@ static char *read_all(FILE *f, size_t *np) {
 }
 
 /* The prelude's file_read: the text, or NULL
- * with avant_sys_errno() telling why. */
-/* gc-lint: holds nothing (the text read is C memory; the path is not read after dup_bytes). */
+ * with avant_sys_errno() telling why. The open runs native too, on a C
+ * copy of the path: an open can block for as long as a read (a FIFO no
+ * writer has opened, a hung network file system), and a thread blocked
+ * while running holds every other thread's collection. */
+/* gc-lint: holds nothing (the path is copied to C memory before anything collects; the text read is C memory). */
 char *avant_sys_read(const char *path) {
   size_t n = 0;
-  char *raw;
-  FILE *f = open_read(path ? path : "");
-  if (!f) {
-    g_sys_errno = errno;
+  char *raw = NULL;
+  char *cpath = strdup(path ? path : "");
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
     return NULL;
   }
   avant_gc_native_begin();
-  raw = read_all(f, &n);
+  FILE *f = open_read(cpath);
+  if (f) {
+    raw = read_all(f, &n);
+  }
   g_sys_errno = raw ? 0 : errno;
   avant_gc_native_end();
+  free(cpath);
   if (!raw) {
     return NULL;
   }
@@ -312,10 +319,16 @@ char *avant_sys_read(const char *path) {
 }
 
 /* The prelude's file_write: the bytes written, or -1 with
- * avant_sys_errno() telling why (opening, writing or closing). */
+ * avant_sys_errno() telling why (opening, writing or closing). The open,
+ * the writes and the close run native (each can block: a FIFO no reader
+ * has opened, a full pipe, a hung network file system), on a C copy of
+ * the path and with the body pinned, so another thread's collection
+ * neither waits for this one nor moves the bytes it writes. */
+/* gc-lint: holds nothing (the body is pinned and the path copied before the native region; nothing here collects). */
 avant_int avant_sys_write(const char *path, const char *body) {
   FILE *f;
   size_t n;
+  int rc = 0;
   if (!body) {
     body = "";
   }
@@ -326,23 +339,34 @@ avant_int avant_sys_write(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = open_file(path ? path : "", "wb");
+  char *cpath = strdup(path ? path : "");
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return -1;
+  }
+  avant_pin((void *)body);
+  avant_gc_native_begin();
+  f = open_file(cpath, "wb");
   if (!f) {
+    rc = -1;
     g_sys_errno = errno;
-    return -1;
+  } else {
+    errno = 0;
+    if (write_all(f, body, n) != 0) {
+      rc = -1;
+      g_sys_errno = errno;
+      fclose(f);
+    } else if (fclose(f) != 0) {
+      rc = -1;
+      g_sys_errno = errno;
+    } else {
+      g_sys_errno = 0;
+    }
   }
-  errno = 0;
-  if (write_all(f, body, n) != 0) {
-    g_sys_errno = errno;
-    fclose(f);
-    return -1;
-  }
-  if (fclose(f) != 0) {
-    g_sys_errno = errno;
-    return -1;
-  }
-  g_sys_errno = 0;
-  return (int32_t)n;
+  avant_gc_native_end();
+  avant_unpin((void *)body);
+  free(cpath);
+  return rc ? -1 : (int32_t)n;
 }
 
 /* An entry point's failure: `fn main: Void |
