@@ -41,21 +41,21 @@ pub class HashKeyUse {
 }
 
 pub class TypeResolver {
-  pub named: Hash(String, Int)
-  pub collide: Hash(String, Int)
+  pub named: Hash(String, Int) = Hash(String, Int).new()
+  pub collide: Hash(String, Int) = Hash(String, Int).new()
   // The opaque C types, by type_key(module, name): one per module that
   // writes the name (a module's lib block, else its other declarations
   // when no lib block writes it), so two packages' Ptr(Ctx) are two
   // types; opaque_mod is a name's first module, opaque_n its count of
   // modules and opaque_text them all ("a and b").
-  opaques: Hash(String, Int)
-  opaque_mod: Hash(String, String)
-  opaque_n: Hash(String, Int)
-  opaque_text: Hash(String, String)
+  opaques: Hash(String, Int) = Hash(String, Int).new()
+  opaque_mod: Hash(String, String) = Hash(String, String).new()
+  opaque_n: Hash(String, Int) = Hash(String, Int).new()
+  opaque_text: Hash(String, String) = Hash(String, String).new()
   interned: Array(Ty)
   failed: Bool = false
   err: CompileError? = nil
-  pub errors: DiagBag
+  pub errors: DiagBag = DiagBag.new()
   pub t_int: Ty
   pub t_uint64: Ty
   pub t_bool: Ty
@@ -65,17 +65,17 @@ pub class TypeResolver {
   pub t_nil: Ty
   pub t_buf: Ty
   pub t_bytes: Ty
-  tparams: Hash(String, Int)
-  pub tparam_names: Array(String)
+  tparams: Hash(String, Int) = Hash(String, Int).new()
+  pub tparam_names: Array(String) = []
   program: Program? = nil
-  struct_inflight: Array(String)
+  struct_inflight: Array(String) = []
   inst_depth: Int = 0
   // Set while a `fun` signature or a C layout's fields resolve: the only
   // places a C scalar type (Int8 ... Float32) may be named.
   pub c_scalar_ok: Bool = false
   // Every declared type name, for "did you mean", with its module.
-  type_names: Array(String)
-  type_name_mods: Array(String)
+  type_names: Array(String) = []
+  type_name_mods: Array(String) = []
   // The module a type name is being resolved in, when the caller knows
   // it (the checker's resolve_in_module, a type's fields): a suggestion
   // names only a type that module sees; "" offers every type.
@@ -83,38 +83,26 @@ pub class TypeResolver {
   // The type aliases (`type Ty = A | B`): by type_key(module, name), and
   // by the bare name when one module declares it (-1 when two do); the
   // ones being resolved, so an alias that names itself is an error.
-  aliases: Array(AliasDef)
-  alias_ix: Hash(String, Int)
-  alias_inflight: Array(String)
+  aliases: Array(AliasDef) = []
+  alias_ix: Hash(String, Int) = Hash(String, Int).new()
+  alias_inflight: Array(String) = []
   // For each alias in flight, how many Array elements and Hash values
   // deep the resolution was when it began (in_container then): an alias
   // met again deeper than that is a recursive alias.
-  alias_depth: Array(Int)
+  alias_depth: Array(Int) = []
   in_container: Int = 0
   // The recursive aliases (Ty.rec) by type_key: made when the body first
   // names the alias, filled when the body is resolved.
-  rec_aliases: Hash(String, Ty)
+  rec_aliases: Hash(String, Ty) = Hash(String, Ty).new()
   // A Hash whose value is a recursive alias still being resolved (its
   // members unknown then): checked once the alias is.
-  rec_hash_at: Array(Location)
-  rec_hash_key: Array(Ty)
-  rec_hash_val: Array(Ty)
-  pub bound_uses: Array(BoundUse)
-  pub hash_key_uses: Array(HashKeyUse)
+  rec_hash_at: Array(Location) = []
+  rec_hash_key: Array(Ty) = []
+  rec_hash_val: Array(Ty) = []
+  pub bound_uses: Array(BoundUse) = []
+  pub hash_key_uses: Array(HashKeyUse) = []
 
   fn initialize {
-    n = Hash(String, Int).new()
-    self.named = n
-    col = Hash(String, Int).new()
-    self.collide = col
-    o = Hash(String, Int).new()
-    self.opaques = o
-    om = Hash(String, String).new()
-    self.opaque_mod = om
-    on = Hash(String, Int).new()
-    self.opaque_n = on
-    ot = Hash(String, String).new()
-    self.opaque_text = ot
     inn: Array(Ty) = []
     inn.push(ty_void())
     self.interned = inn
@@ -127,30 +115,6 @@ pub class TypeResolver {
     self.t_nil = ty_nil()
     self.t_buf = ty_buf()
     self.t_bytes = ty_bytes()
-    tp = Hash(String, Int).new()
-    self.tparams = tp
-    self.tparam_names = []
-    self.program = nil
-    self.struct_inflight = []
-    self.type_names = []
-    self.type_name_mods = []
-    self.scope_mod = ""
-    self.aliases = []
-    ai = Hash(String, Int).new()
-    self.alias_ix = ai
-    self.alias_inflight = []
-    self.alias_depth = []
-    ra = Hash(String, Ty).new()
-    self.rec_aliases = ra
-    self.rec_hash_at = []
-    self.rec_hash_key = []
-    self.rec_hash_val = []
-    self.bound_uses = []
-    self.hash_key_uses = []
-    self.inst_depth = 0
-    self.failed = false
-    self.err = nil
-    self.errors = DiagBag.new()
   }
 
   pub fn set_tparams(names: Array(String)) {

@@ -12,15 +12,10 @@ import typed_ir
 import checker.names
 
 pub class Scope {
-  pub names: Hash(String, Int)
+  pub names: Hash(String, Int) = Hash(String, Int).new()
   // The names a failed statement bound to a failed value's Int (the
   // cascade rule): reading one reports nothing more.
   pub failed: Hash(String, Int)? = nil
-
-  fn initialize {
-    n = Hash(String, Int).new()
-    self.names = n
-  }
 }
 
 // The flow facts the checker proves inside one function body (bounds,
@@ -96,28 +91,28 @@ pub fn defer_exit_message(what: String): String {
 pub class Checker {
   source: Source
   pub program: Program
-  pub resolver: TypeResolver
+  pub resolver: TypeResolver = TypeResolver.new()
   pub functions: Array(FuncSig)
-  pub fn_index: Hash(String, Int)
-  pub methods: Array(FuncSig)
-  pub method_index: Hash(String, Int)
+  pub fn_index: Hash(String, Int) = Hash(String, Int).new()
+  pub methods: Array(FuncSig) = []
+  pub method_index: Hash(String, Int) = Hash(String, Int).new()
   // Every index of functions (from 1) and of methods by name,
   // ascending: the scans that look for a name visit only these. (a
   // name's list is lists[k], k its entry in the Hash).
-  pub fns_named: Hash(String, Int)
-  pub methods_named: Hash(String, Int)
-  pub fn_lists: Array(Array(Int))
-  pub method_lists: Array(Array(Int))
-  pub none_named: Array(Int)
-  pub cfuns: Array(CFunSig)
-  pub cfun_index: Hash(String, Int)
-  pub lib_names: Hash(String, Int)
-  pub c_symbols: Hash(String, String)
+  pub fns_named: Hash(String, Int) = Hash(String, Int).new()
+  pub methods_named: Hash(String, Int) = Hash(String, Int).new()
+  pub fn_lists: Array(Array(Int)) = []
+  pub method_lists: Array(Array(Int)) = []
+  pub none_named: Array(Int) = []
+  pub cfuns: Array(CFunSig) = []
+  pub cfun_index: Hash(String, Int) = Hash(String, Int).new()
+  pub lib_names: Hash(String, Int) = Hash(String, Int).new()
+  pub c_symbols: Hash(String, String) = Hash(String, String).new()
   pub reserved: Set(String)
-  pub scopes: Array(Scope)
+  pub scopes: Array(Scope) = []
   failed: Bool = false
   pub err: CompileError? = nil
-  pub errors: DiagBag
+  pub errors: DiagBag = DiagBag.new()
   resolver_pulled: Int = 0
   // How much of the resolver's bag the checker has seen: its pushes, its
   // hidden errors, and its kept items as of the last pull.
@@ -161,29 +156,29 @@ pub class Checker {
   pub carray_ok: Bool = false
   pub recv_type: String = ""
   pub self_name: String = ""
-  pub pending: Array(Function)
-  pub instances: Array(Function)
+  pub pending: Array(Function) = []
+  pub instances: Array(Function) = []
   next_ol: Int = 1
   pub current_module: String = ""
   pub call_mod: String = ""
   pub root_module: String = ""
-  pub type_mod: Hash(String, String)
-  pub type_vis: Hash(String, Int)
-  pub type_list: Hash(String, String)
-  pub type_multi: Hash(String, Int)
+  pub type_mod: Hash(String, String) = Hash(String, String).new()
+  pub type_vis: Hash(String, Int) = Hash(String, Int).new()
+  pub type_list: Hash(String, String) = Hash(String, String).new()
+  pub type_multi: Hash(String, Int) = Hash(String, Int).new()
   // Each type alias's type by type_slot(module, name), resolved once where
   // it is declared (check_aliases); an alias whose body failed is absent.
-  pub alias_tys: Hash(String, Ty)
-  pub lib_mod: Hash(String, String)
-  pub lib_vis: Hash(String, Int)
-  pub known_mods: Hash(String, Int)
+  pub alias_tys: Hash(String, Ty) = Hash(String, Ty).new()
+  pub lib_mod: Hash(String, String) = Hash(String, String).new()
+  pub lib_vis: Hash(String, Int) = Hash(String, Int).new()
+  pub known_mods: Hash(String, Int) = Hash(String, Int).new()
   // The last names of the imports that have a dot (std.time: time), so a
   // name that is none of them is not looked at twice (qualify_last_name).
-  pub last_names: Hash(String, Int)
+  pub last_names: Hash(String, Int) = Hash(String, Int).new()
   // The module constants (checker/consts.av), and each one's index
   // there by module and name (const_slot).
-  pub const_list: Array(ConstVal)
-  pub const_vals: Hash(String, Int)
+  pub const_list: Array(ConstVal) = []
+  pub const_vals: Hash(String, Int) = Hash(String, Int).new()
   // The start-up order of the constant whose value is being checked
   // (checker/const_values.av), -1 elsewhere.
   pub const_checking: Int = -1
@@ -221,8 +216,8 @@ pub class Checker {
   pub handle_tys: Array(Ty) = []
   pub handle_at: Array(Location) = []
   pub handle_what: Array(String) = []
-  pub lam_exprs: Array(Expr)
-  pub lam_scopes: Array(Int)
+  pub lam_exprs: Array(Expr) = []
+  pub lam_scopes: Array(Int) = []
   pub lambda_infer: Bool = false
   pub inferred_ret: Ty
   // In a lambda whose result is inferred: whether a `return` or its end
@@ -237,16 +232,16 @@ pub class Checker {
   // inline_enter). Empty and nil in a function or a lambda of its own.
   pub inline_what: String = ""
   pub inline_target: Block? = nil
-  pub spawn_skip: Array(String)
+  pub spawn_skip: Array(String) = []
   // A `.parallel` body's element parameter while its body is walked for
   // captures (checker/spawn.av): the element is the frozen input's own,
   // so a change through it is refused as one through a captured name.
   pub par_param: String = ""
   pub par_param_ty: Ty? = nil
-  pub pending_handles: Array(String)
-  pub pending_arrays: Array(String)
-  pub facts: FlowFacts
-  pub adopted: Hash(String, Int)
+  pub pending_handles: Array(String) = []
+  pub pending_arrays: Array(String) = []
+  pub facts: FlowFacts = FlowFacts.new()
+  pub adopted: Hash(String, Int) = Hash(String, Int).new()
   pub adopt_pending: Bool = false
   pub ready_adopt: Bool = false
   pub in_adopt: Bool = false
@@ -349,99 +344,27 @@ pub class Checker {
   // ty_may_reach's answers for the walks' proofs, by the two types' texts.
   pub walk_reach: Hash(String, Bool) = Hash(String, Bool).new()
   pub witness_note: String = ""
-  pub impls: Array(ImplFact)
-  pub sig_params: Array(Ty)
+  pub impls: Array(ImplFact) = []
+  pub sig_params: Array(Ty) = []
   pub sig_ret: Ty
-  pub sig_vars: Array(String)
-  pub wit_params: Array(Ty)
+  pub sig_vars: Array(String) = []
+  pub wit_params: Array(Ty) = []
   pub wit_ret: Ty
-  pub wit_vars: Array(String)
+  pub wit_vars: Array(String) = []
 
   fn initialize(source: Source, program: Program) {
     self.source = source
     self.program = program
-    self.resolver = TypeResolver.new()
     fns: Array(FuncSig) = []
     dummy_fn = Function.new(program.loc, "")
     dummy_params: Array(Ty) = []
     fns.push(FuncSig.new("", dummy_fn, dummy_params, ty_void()))
     self.functions = fns
-    fi = Hash(String, Int).new()
-    self.fn_index = fi
-    self.methods = []
-    mi = Hash(String, Int).new()
-    self.method_index = mi
-    self.fns_named = Hash(String, Int).new()
-    self.methods_named = Hash(String, Int).new()
-    self.fn_lists = []
-    self.method_lists = []
-    self.none_named = []
-    self.cfuns = []
-    cfi = Hash(String, Int).new()
-    self.cfun_index = cfi
-    ln = Hash(String, Int).new()
-    self.lib_names = ln
-    cs = Hash(String, String).new()
-    self.c_symbols = cs
     self.reserved = reserved_c_names()
-    self.scopes = []
-    self.failed = false
-    self.err = nil
-    self.errors = DiagBag.new()
-    self.resolver_pulled = 0
-    self.resolver_pushes = 0
-    self.resolver_hidden = 0
-    self.resolver_kept = 0
-    self.poisoned = false
     self.return_type = ty_void()
-    self.loop_depth = 0
-    self.self_name = ""
-    self.pending = []
-    self.instances = []
-    self.next_ol = 1
-    self.current_module = ""
-    self.root_module = ""
-    tm = Hash(String, String).new()
-    self.type_mod = tm
-    tv = Hash(String, Int).new()
-    self.type_vis = tv
-    tl = Hash(String, String).new()
-    self.type_list = tl
-    tmu = Hash(String, Int).new()
-    self.type_multi = tmu
-    ats = Hash(String, Ty).new()
-    self.alias_tys = ats
-    lm = Hash(String, String).new()
-    self.lib_mod = lm
-    lv = Hash(String, Int).new()
-    self.lib_vis = lv
-    km = Hash(String, Int).new()
-    self.known_mods = km
-    lnm = Hash(String, Int).new()
-    self.last_names = lnm
-    self.const_list = []
-    self.const_vals = Hash(String, Int).new()
-    self.lam_exprs = []
-    self.lam_scopes = []
-    self.lambda_infer = false
     self.inferred_ret = ty_void()
-    self.spawn_skip = []
-    self.pending_handles = []
-    self.pending_arrays = []
-    self.facts = FlowFacts.new()
-    ad = Hash(String, Int).new()
-    self.adopted = ad
-    self.adopt_pending = false
-    self.ready_adopt = false
-    self.in_adopt = false
-    self.in_task = 0
-    self.impls = []
-    self.sig_params = []
     self.sig_ret = ty_void()
-    self.sig_vars = []
-    self.wit_params = []
     self.wit_ret = ty_void()
-    self.wit_vars = []
   }
 
   pub fn has_err: Bool {

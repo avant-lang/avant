@@ -259,8 +259,8 @@ pub class MLive {
   pub gen: Array(UInt64)
   pub kill: Array(UInt64)
   pub outs: Array(UInt64)
-  pub succ: Array(Int)
-  pub succ_at: Array(Int)
+  pub succ: Array(Int) = []
+  pub succ_at: Array(Int) = []
 
   fn initialize(n: Int, nb: Int) {
     self.n = n
@@ -269,8 +269,6 @@ pub class MLive {
     self.gen = mir_zero_words(nb * self.nw)
     self.kill = mir_zero_words(nb * self.nw)
     self.outs = mir_zero_words(nb * self.nw)
-    self.succ = []
-    self.succ_at = []
   }
 }
 
@@ -425,34 +423,23 @@ pub class MModule {
   pub cpu: Int = 0
   pub files: Array(String) = []
   pub globals: Array(MGlobal) = []
-  pub types: MTypes
-  pub strs: Array(String)
-  pub str_index: Hash(String, Int)
-  pub maps: Array(MTypeMap)
+  pub types: MTypes = MTypes.new()
+  pub strs: Array(String) = []
+  pub str_index: Hash(String, Int) = Hash(String, Int).new()
+  pub maps: Array(MTypeMap) = []
   pub next_dyn: Int = 0
-  pub externs: Array(MExtern)
-  pub extern_index: Hash(String, Int)
-  pub funcs: Array(MFunc)
-  pub func_index: Hash(String, Int)
+  pub externs: Array(MExtern) = []
+  pub extern_index: Hash(String, Int) = Hash(String, Int).new()
+  pub funcs: Array(MFunc) = []
+  pub func_index: Hash(String, Int) = Hash(String, Int).new()
   // The functions a `const fn` operand names (a function value, a
   // callback, a task's code): called through a pointer, with no site.
-  pub fn_values: Hash(String, Bool)
+  pub fn_values: Hash(String, Bool) = Hash(String, Bool).new()
   pub error: String = ""
-  pub rt: MRtTable
+  pub rt: MRtTable = MRtTable.new()
 
   fn initialize(name: String) {
     self.name = name
-    self.types = MTypes.new()
-    self.strs = []
-    self.str_index = Hash(String, Int).new()
-    self.maps = []
-    self.externs = []
-    self.extern_index = Hash(String, Int).new()
-    self.funcs = []
-    self.func_index = Hash(String, Int).new()
-    self.fn_values = Hash(String, Bool).new()
-    self.error = ""
-    self.rt = MRtTable.new()
     add_fixed_map(1022, "Array(*)", 1)
     add_fixed_map(1021, "Buf", 1)
     add_fixed_map(1023, "Hash", 7)

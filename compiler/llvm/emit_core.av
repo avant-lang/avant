@@ -30,7 +30,7 @@ pub class LlEmit {
   pub ts: MTypes
   pub v: MVerifier
   pub f: MFunc
-  pub out: Buf
+  pub out: Buf = Buf.new()
   pub tn: Int = 0
   pub label: String = ""
   pub bk: Int = 0
@@ -45,10 +45,10 @@ pub class LlEmit {
   pub used_str_nil: Bool = false
   pub used_buf_nil: Bool = false
   pub frame_words: Int = -1
-  pub frame_at: Array(Int)
+  pub frame_at: Array(Int) = []
   pub frame_align: Int = 8
   pub frame_desc: String = ""
-  pub frame_maps: Array(String)
+  pub frame_maps: Array(String) = []
   // Whether the function being emitted names each slot local's address
   // once, in its entry block (%sl<n>, an optimized build), instead of a
   // GEP at each use (local_addr).
@@ -57,14 +57,14 @@ pub class LlEmit {
   // allocas (ll_ssa_plan, an optimized build): defined once and read only
   // after that in the same block, so the value itself stands for every
   // read; ssa_val holds it once its definition is emitted.
-  pub ssa_ok: Array(Bool)
-  pub ssa_val: Array(String)
+  pub ssa_ok: Array(Bool) = []
+  pub ssa_val: Array(String) = []
   // The slot locals read through a copy of their own (ll_shadow_slots):
   // true at each such local's index, in the function being emitted;
   // whether this module's functions get them (an optimized build), and
   // whether a call was emitted since the copies were last read again from
   // the frame record (resync).
-  pub shadow: Array(Bool)
+  pub shadow: Array(Bool) = []
   pub shadows_on: Bool = false
   pub resync_pending: Bool = false
   // Where a copy is read again (ll_shadow_plan), as word bit sets over
@@ -75,45 +75,45 @@ pub class LlEmit {
   // expansion is emitted (its slow block's reload also keeps what the
   // rest of the statement reads).
   pub sh_nw: Int = 0
-  pub sh_mask: Array(UInt64)
-  pub sh_live: Array(UInt64)
-  pub sh_after: Array(UInt64)
+  pub sh_mask: Array(UInt64) = []
+  pub sh_live: Array(UInt64) = []
+  pub sh_after: Array(UInt64) = []
   pub sh_inner: Bool = false
   pub cur_file: Int = 0
   pub cur_line: Int = 0
   pub cur_col: Int = 0
-  pub tlocs: Array(String)
-  tloc_seen: Hash(String, Int)
+  pub tlocs: Array(String) = []
+  tloc_seen: Hash(String, Int) = Hash(String, Int).new()
   pub trap_ovf: Bool = false
   pub trap_div0: Bool = false
   // The function's arithmetic trap blocks, one per kind and source line
   // (ll_arith_trap): "ovf FILE LINE" or "div0 FILE LINE", the column of
   // the line's first check (-1 when its checks have several), and the
   // index of each key.
-  pub arith_keys: Array(String)
-  pub arith_cols: Array(Int)
-  arith_seen: Hash(String, Int)
+  pub arith_keys: Array(String) = []
+  pub arith_cols: Array(Int) = []
+  arith_seen: Hash(String, Int) = Hash(String, Int).new()
   pub trap_bounds: Bool = false
   pub used_stubs: Bool = false
-  pub rt_names: Array(String)
-  rt_seen: Hash(String, Int)
-  pub intrinsics: Array(String)
-  intr_seen: Hash(String, Int)
+  pub rt_names: Array(String) = []
+  rt_seen: Hash(String, Int) = Hash(String, Int).new()
+  pub intrinsics: Array(String) = []
+  intr_seen: Hash(String, Int) = Hash(String, Int).new()
   pa_ty: Int = 0
   pub pa_vol: Bool = false
   pub pa_tbaa: String = ""
   pub pa_atomic: Bool = false
   pub pa_size: Bool = false
   pub used_tbaa: Bool = false
-  pub loop_md: Hash(String, Int)
+  pub loop_md: Hash(String, Int) = Hash(String, Int).new()
   pub loop_md_n: Int = 0
   // The metadata numbers after ll_tbaa_last are shared by the cold
   // loops' nodes and the field tags (field_tag): field_md maps a byte
   // offset to its access tag's number (its type node is the number
   // before it), field_at a tag's or type node's number to its offset;
   // cold_loops whether a cold loop node exists.
-  pub field_md: Hash(Int, Int)
-  pub field_at: Hash(Int, Int)
+  pub field_md: Hash(Int, Int) = Hash(Int, Int).new()
+  pub field_at: Hash(Int, Int) = Hash(Int, Int).new()
   pub cold_loops: Bool = false
   pub ov_ty: Int = 0
   // What LLVM is told about the constants computed before main
@@ -136,29 +136,7 @@ pub class LlEmit {
     self.ts = m.types
     self.v = MVerifier.new(m, mst_final)
     self.f = MFunc.new("", 0, mir_loc0())
-    self.out = Buf.new()
-    self.label = ""
-    self.rt_names = []
-    self.rt_seen = Hash(String, Int).new()
-    self.intrinsics = []
-    self.intr_seen = Hash(String, Int).new()
-    self.loop_md = Hash(String, Int).new()
     self.loop_md_n = ll_tbaa_last
-    self.field_md = Hash(Int, Int).new()
-    self.field_at = Hash(Int, Int).new()
-    self.frame_at = []
-    self.frame_maps = []
-    self.shadow = []
-    self.ssa_ok = []
-    self.ssa_val = []
-    self.sh_mask = []
-    self.sh_live = []
-    self.sh_after = []
-    self.tlocs = []
-    self.tloc_seen = Hash(String, Int).new()
-    self.arith_keys = []
-    self.arith_cols = []
-    self.arith_seen = Hash(String, Int).new()
   }
 
   // A new function: no arithmetic trap blocks yet.

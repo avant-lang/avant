@@ -272,27 +272,27 @@ pub class MirLower {
   lw_avant_root: String = ""
   lw_std_base: String = ""
   lw_err: String = ""
-  pub lw_fn_syms: Hash(String, String)
+  pub lw_fn_syms: Hash(String, String) = Hash(String, String).new()
   // A constructor's resolved name (`ty_owned_symbol(t, "new")`) to its
   // class's index in lw_prog.classes (inline constructors).
-  pub lw_ctor_cls: Hash(String, Int)
-  pub lw_vars: Hash(String, Int)
+  pub lw_ctor_cls: Hash(String, Int) = Hash(String, Int).new()
+  pub lw_vars: Hash(String, Int) = Hash(String, Int).new()
   // The arguments of the calls being lowered whose defaults may name an
   // earlier parameter: each hidden name (ast arg_frame_name) with the
   // operand lowered for that argument, innermost call last.
-  pub lw_arg_names: Array(String)
-  pub lw_arg_ops: Array(MOperand)
-  pub lw_heads: Array(Int)
-  pub lw_exits: Array(Int)
+  pub lw_arg_names: Array(String) = []
+  pub lw_arg_ops: Array(MOperand) = []
+  pub lw_heads: Array(Int) = []
+  pub lw_exits: Array(Int) = []
   // The lambdas in parentheses a builtin inlines whose body returns
   // (Block.returns), innermost last: where a `return` goes on (the end
   // of that run of the body), the local its value goes to (-1 for none),
   // that value's type, and the pins open when the body began
   // (lower_block.av lam_open).
-  pub lw_lam_ends: Array(Int)
-  pub lw_lam_slots: Array(Int)
-  pub lw_lam_tys: Array(Ty)
-  pub lw_lam_pins: Array(Int)
+  pub lw_lam_ends: Array(Int) = []
+  pub lw_lam_slots: Array(Int) = []
+  pub lw_lam_tys: Array(Ty) = []
+  pub lw_lam_pins: Array(Int) = []
   pub lw_ret: Int = 0
   pub lw_main: Bool = false
   pub lw_fn_loc: Location
@@ -300,9 +300,9 @@ pub class MirLower {
   pub lw_self_struct: Bool = false
   pub lw_self_name: String = ""
   pub lw_self_ty: Ty? = nil
-  pub lw_busy: Hash(String, Int)
-  pub lw_pend_struct: Array(String)
-  pub lw_pend_elems: Array(Int)
+  pub lw_busy: Hash(String, Int) = Hash(String, Int).new()
+  pub lw_pend_struct: Array(String) = []
+  pub lw_pend_elems: Array(Int) = []
   pub lw_ret_ty: Ty? = nil
   pub lw_all: Array(Function)
   // How many plain functions of a module, and how many methods of an
@@ -321,10 +321,10 @@ pub class MirLower {
   // the call cannot reach it), by site and name (lower_fn.av
   // prewalk_hold).
   pub lw_hold_verdicts: Hash(String, Bool) = Hash(String, Bool).new()
-  pub lw_cl: MirClosures
-  pub lw_ffi: MirFfi
-  pub lw_task: MirTasks
-  pub lw_cov: MirCov
+  pub lw_cl: MirClosures = MirClosures.new()
+  pub lw_ffi: MirFfi = MirFfi.new()
+  pub lw_task: MirTasks = MirTasks.new()
+  pub lw_cov: MirCov = MirCov.new()
 
   fn initialize(program: Program, symbols: SymbolTable, root_dir: String, avant_root: String) {
     self.lw_m = mir_module(mir_module_part(program.root_module))
@@ -334,28 +334,8 @@ pub class MirLower {
     self.lw_root_dir = root_dir
     self.lw_avant_root = avant_root
     self.lw_std_base = lower_std_base(program)
-    self.lw_err = ""
-    self.lw_fn_syms = Hash(String, String).new()
-    self.lw_ctor_cls = Hash(String, Int).new()
-    self.lw_vars = Hash(String, Int).new()
-    self.lw_arg_names = []
-    self.lw_arg_ops = []
-    self.lw_heads = []
-    self.lw_exits = []
-    self.lw_lam_ends = []
-    self.lw_lam_slots = []
-    self.lw_lam_tys = []
-    self.lw_lam_pins = []
     self.lw_fn_loc = program.loc
-    self.lw_self_name = ""
-    self.lw_busy = Hash(String, Int).new()
-    self.lw_pend_struct = []
-    self.lw_pend_elems = []
     self.lw_all = program_all_functions(program)
-    self.lw_cl = MirClosures.new()
-    self.lw_ffi = MirFfi.new()
-    self.lw_task = MirTasks.new()
-    self.lw_cov = MirCov.new()
   }
 
   // ---- refusals
