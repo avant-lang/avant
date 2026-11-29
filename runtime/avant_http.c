@@ -682,6 +682,11 @@ typedef struct Conn {
   size_t body_from;
   int64_t out_at;
   size_t out_from;
+  /* The kernel's count of the bytes the client has acknowledged when the
+   * tail's window began (conn_acked; out_acked_ok 0: not read), so the
+   * rate counts what the client took from the kernel too. */
+  uint64_t out_acked;
+  int out_acked_ok;
   /* The bytes of the server's body budget this request's body holds
    * while it waits (its Content-Length), 0 when none. */
   int64_t budget;
@@ -896,6 +901,22 @@ static void idle_arm(struct us_socket_t *s, uint32_t secs, uint32_t mins) {
   } else {
     us_socket_timeout(0, s, secs);
   }
+}
+
+/* The kernel's count of the bytes the peer has acknowledged on S
+ * (TCP_INFO's bytes_acked, which only grows): 1 and *out, or 0 when it
+ * cannot be read (not a TCP socket, an older kernel). */
+static int conn_acked(struct us_socket_t *s, uint64_t *out) {
+  int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  struct tcp_info ti;
+  socklen_t len = (socklen_t)sizeof(ti);
+  memset(&ti, 0, sizeof(ti));
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0 ||
+      (size_t)len < offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
+    return 0;
+  }
+  *out = ti.tcpi_bytes_acked;
+  return 1;
 }
 
 /* An HTTP connection's idle clock after the server handed the kernel
@@ -1180,6 +1201,7 @@ conn_send_raw(Conn *conn, struct us_socket_t *s, const char *a, size_t an,
     /* The tail must leave at the minimum rate (loop_sweep). */
     conn->out_at = http_now_ms();
     conn->out_from = conn->out_off;
+    conn->out_acked_ok = conn_acked(s, &conn->out_acked);
     conn_watch(conn, s);
   }
   conn_poll(s, LIBUS_SOCKET_WRITABLE);
@@ -4081,12 +4103,23 @@ static void loop_sweep(struct us_internal_callback_t *cb) {
       }
     } else if (conn->out_at && srv->rate &&
                now - conn->out_at >= (int64_t)srv->grace_ms) {
-      if (http_too_slow(conn->out_off - conn->out_from, now - conn->out_at,
-                        srv->rate)) {
+      /* What left in the window: the tail's bytes the socket took, or,
+       * when more, the bytes the client acknowledged, so a client taking
+       * megabytes the kernel holds is not read as stalled while the
+       * tail waits for room. */
+      size_t moved = conn->out_off - conn->out_from;
+      uint64_t acked = 0;
+      int ok = conn_acked(s, &acked);
+      if (ok && conn->out_acked_ok && acked > conn->out_acked && acked - conn->out_acked > (uint64_t)moved) {
+        moved = (size_t)(acked - conn->out_acked);
+      }
+      if (http_too_slow(moved, now - conn->out_at, srv->rate)) {
         us_socket_close(0, s, 0, NULL);
       } else {
         conn->out_at = now;
         conn->out_from = conn->out_off;
+        conn->out_acked = acked;
+        conn->out_acked_ok = ok;
       }
     }
     node = next;
@@ -4373,16 +4406,13 @@ static __attribute__((noinline, cold)) int conn_idle_reading(Conn *conn, struct 
   int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
   int queued = 0;
   int moved = 0;
-  struct tcp_info ti;
-  socklen_t len = (socklen_t)sizeof(ti);
+  uint64_t acked;
   if (ioctl(fd, SIOCOUTQ, &queued) != 0) {
     queued = 0;
   }
-  memset(&ti, 0, sizeof(ti));
-  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) == 0 &&
-      (size_t)len >= offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
-    moved = conn->kticks > 0 && ti.tcpi_bytes_acked != conn->kacked;
-    conn->kacked = ti.tcpi_bytes_acked;
+  if (conn_acked(s, &acked)) {
+    moved = conn->kticks > 0 && acked != conn->kacked;
+    conn->kacked = acked;
   }
   conn->kticks = moved ? 1 : conn->kticks + 1;
   if (conn->kticks >= ticks) {

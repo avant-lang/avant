@@ -1409,7 +1409,12 @@ fn ws_live_run(root: String): String {
 // the others (main), as the liveness round does.
 fn drain_run(root: String): String {
   if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
-    server = opened.idle_timeout(4000)
+    // The minimum rate's window shortened to 2 s: the answer's tail in
+    // the server's queue moves only when the kernel has room, seconds
+    // apart for a slow reader, so its rate is read from the bytes the
+    // client took from the kernel too (a window of the queue alone read
+    // as stalled cut the answer).
+    server = opened.idle_timeout(4000).min_rate(240, 2000)
     big = Buf.new()
     for i in 0..8388608 {
       big.push_byte(97 + i % 26)
