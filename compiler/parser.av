@@ -1663,8 +1663,12 @@ pub class Parser {
         self.bump()
         self.skip_newlines()
         if self.current().kind != tk_fn && self.current().kind != tk_ident {
-          fail(self.current().loc, "pub in a type body prefixes fn or a field")
-          break
+          if kw = self.keyword_field_name() {
+            // parse_field says so and reads the field on.
+          } else {
+            fail(self.current().loc, "pub in a type body prefixes fn or a field")
+            break
+          }
         }
       }
       if self.current().kind == tk_fn {
@@ -1692,8 +1696,28 @@ pub class Parser {
     body
   }
 
+  // The keyword written where a field's name goes (`release: String`),
+  // or nil.
+  pub fn keyword_field_name: String? {
+    t = token_name(self.current().kind)
+    if t.size > 2 && t[0] == 96 && t[t.size - 1] == 96 {
+      t = t[1..t.size - 1]
+    }
+    if keyword_table().has(t) && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_colon {
+      return t
+    }
+    nil
+  }
+
   pub fn parse_field: Field {
-    name = expect(tk_ident)
+    name = self.current()
+    if kw = self.keyword_field_name() {
+      // Read as the field's name, so the rest of the type still parses.
+      fail(self.current().loc, "${kw} is a keyword, not a name: give the field another name")
+      self.bump()
+    } else {
+      name = expect(tk_ident)
+    }
     expect(tk_colon)
     self.skip_newlines()
     type = self.parse_type_name()
