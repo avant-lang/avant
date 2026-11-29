@@ -820,7 +820,7 @@ pub fn (lw: MirLower) hash_set(ht: Ty, h: MOperand, key: MOperand, val: MOperand
   b = lw.lw_b
   k = lw.hash_key_arg(ht, key, loc)
   if lw.hash_val_ref(ht, loc) {
-    dummy = b.call(-1, lw.hash_op(ht, "set_ref", loc), lw.three(h, k, val))
+    b.call(-1, lw.hash_op(ht, "set_ref", loc), lw.three(h, k, val))
     return
   }
   if lw.hash_val_agg(ht, loc) {
@@ -943,7 +943,7 @@ pub fn (lw: MirLower) lower_set_lit(e: Expr, st: Ty): MOperand {
     up.push(h)
     up.push(lw.hash_key_arg(st, v, el.loc))
     up.push(b.c_null(mt_ptr))
-    dummy = lw.call_to(mt_ptr, lw.hash_op(st, "upsert", el.loc), up)
+    lw.call_to(mt_ptr, lw.hash_op(st, "upsert", el.loc), up)
   }
   h
 }
@@ -998,7 +998,7 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
       }
       lw.at(e.loc)
       fl1 = lw.found_local()
-      dummy1 = lw.part_call(kp, op, h1, kops, lw.found_ptr(fl1))
+      lw.part_call(kp, op, h1, kops, lw.found_ptr(fl1))
       if name == "add" {
         return lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(fl1), b.c_i32(0)))
       }
@@ -1015,7 +1015,7 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
   fops.push(ops[0])
   fops.push(lw.hash_key_arg(ht, ops[1], e.loc))
   fops.push(lw.found_ptr(fl))
-  dummy = lw.call_to(mt_ptr, lw.hash_op(ht, op, e.loc), fops)
+  lw.call_to(mt_ptr, lw.hash_op(ht, op, e.loc), fops)
   if name == "add" {
     return lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(fl), b.c_i32(0)))
   }
@@ -1079,7 +1079,7 @@ pub fn (lw: MirLower) hash_member(e: Expr, recv: Expr, ht: Ty, name: String, arg
     fops.push(ops[0])
     fops.push(lw.hash_key_arg(ht, ops[1], e.loc))
     fops.push(lw.found_ptr(fl))
-    dummy = lw.call_to(mt_ptr, f, fops)
+    lw.call_to(mt_ptr, f, fops)
     return lw.found_is(fl)
   }
   if name == "inc" {
@@ -1106,7 +1106,7 @@ pub fn (lw: MirLower) hash_part_member(e: Expr, recv: Expr, name: String, args: 
   lw.at(e.loc)
   if name == "has" {
     fl = lw.found_local()
-    dummy = lw.part_call(kp, "find", h, kops, lw.found_ptr(fl))
+    lw.part_call(kp, "find", h, kops, lw.found_ptr(fl))
     return lw.found_is(fl)
   }
   p = lw.part_call(kp, "upsert", h, kops, b.c_null(mt_ptr))
