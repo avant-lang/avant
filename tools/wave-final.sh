@@ -23,6 +23,15 @@
 # whole machine for every step whatever WAVE_RUNNER says: the `lock:` line
 # and the script's first line on stdout say so.
 #
+# The CPUs a step declares: a word of the runner that is `@CPUS@` becomes the
+# CPUs the step uses (`--cpus @CPUS@`: the runner's own queue counts each
+# shared run's declared CPUs against its budget, so a step that declares 1 and
+# uses 12 lets the budget hold far more than it says). Each step names its
+# own, the CPUs it used on average in the finals of the last rounds (the gate
+# 11 to 18, the goldens' passes 3 to 11, the neutrality 1 to 4, the cases'
+# check 13, a build 1 to 2, the stress pass of d-stress 1 to 2, the
+# LangArena counts 3). A runner without `@CPUS@` declares nothing, as before.
+#
 # WAVE_GROUP=1 (with WAVE_RUNNER): the shared steps from 1b to 5c run in one
 # runner call, `final: shared steps` (the script calling itself with
 # WAVE_PART=shared), instead of one call each: the lock is taken once, so
@@ -313,19 +322,25 @@ fi
 [ -n "$run_start" ] || run_start=$(date +%s%N)
 run_mark=${WAVE_FINAL_RUN:+$WAVE_FINAL_RUN/}$$-$run_start
 run() { env --default-signal=INT,QUIT WAVE_FINAL_RUN="$run_mark" "$@" & cur=$!; wait "$cur"; rc_run=$?; cur=""; return $rc_run; }
-# lk shared|timed STEP CMD...: run CMD through WAVE_RUNNER on that side of
+# lk shared[/CPUS]|timed STEP CMD...: run CMD through WAVE_RUNNER on that side of
 # the machine lock, as `final: STEP`; without WAVE_RUNNER, run it as it is.
+# CPUS (shared only) is what the step uses: it replaces a word `@CPUS@` of the
+# runner; a step that names none, or a timed one (it holds the whole machine),
+# runs without `--cpus @CPUS@`, whatever the runner's own default is.
 runner=${WAVE_RUNNER:-}
 via=""
 lk() {
-  l_side=$1 l_step=$2; shift 2
+  l_side=${1%%/*} l_cpus=""; case "$1" in */*) l_cpus=${1#*/} ;; esac
+  l_step=$2; shift 2
   lk_start=""; rm -f "$out/.lk-start.$$"
   if [ -n "$runner" ]; then
     via=1
+    if [ -n "$l_cpus" ] && [ "$l_side" = shared ]; then l_runner=$(printf '%s' "$runner" | sed "s/@CPUS@/$l_cpus/g")
+    else l_runner=$(printf '%s' "$runner" | sed 's/ *--cpus @CPUS@//'); fi
     # The command's own start, the lock granted, in OUT/.lk-start: a step's
     # wall leaves the lock's wait out (lk_wait).
     # shellcheck disable=SC2086,SC2016
-    run $runner --"$l_side" --step "final: $l_step" --kind "${WAVE_RUN_KIND:-new}" -- sh -c 'date +%s.%N > "$0"; exec "$@"' "$out/.lk-start.$$" "$@"
+    run $l_runner --"$l_side" --step "final: $l_step" --kind "${WAVE_RUN_KIND:-new}" -- sh -c 'date +%s.%N > "$0"; exec "$@"' "$out/.lk-start.$$" "$@"
   else run "$@"; fi
   l_rc=$?; via=""
   [ -s "$out/.lk-start.$$" ] && lk_start=$(cat "$out/.lk-start.$$"); rm -f "$out/.lk-start.$$"
@@ -568,7 +583,7 @@ shared_steps() {
 # 1b. the test files compile: a minute's check before the gate's suites.
 if want cases; then
 curname=cases
-lk shared cases timeout -k 10 900 sh tools/cases-check.sh "$out/cases" < /dev/null > "$out/cases.log" 2>&1
+lk shared/13 cases timeout -k 10 900 sh tools/cases-check.sh "$out/cases" < /dev/null > "$out/cases.log" 2>&1
 crc=$?
 if [ -f "$out/cases/summary.txt" ]; then cases_line=$(head -n 1 "$out/cases/summary.txt")
 else cases_line="cases: red (rc=$crc, no summary: cases.log)"; fi
@@ -608,7 +623,7 @@ if want gate; then
 t0=$(now); curname=gate
 gc_list='AVANT_GC_STRESS=1;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0'
 [ "$sixth" = 1 ] && gc_list="AVANT_GC_STRESS=1;AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=$stress_age;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0"
-lk shared gate env GATE_OUT="$out/gate" GATE_GC_ENV="$gc_list" \
+lk shared/16 gate env GATE_OUT="$out/gate" GATE_GC_ENV="$gc_list" \
   timeout -k 10 3600 sh tools/gate.sh < /dev/null > "$out/gate.out" 2>&1
 rc=$?; t1=$(now); echo "wall $(own "$t0" "$t1")" > "$out/gate-wall.txt"
 if [ $rc -eq 0 ] && grep -q '^GATE PASS' "$out/gate.out"; then step "gate: pass, $(cat "$out/gate-wall.txt")"; else step "gate: red (rc=$rc; $(tail -1 "$out/gate.out"))"; fi
@@ -623,7 +638,7 @@ else
   # (WAVE_BUILD=0: the checkout's bin/ is current).
   if [ "${WAVE_BUILD:-1}" != 0 ] && { want gate || want goldens || want stats || want smoke || want neutral || want la; }; then
     t0=$(now); curname=build
-    lk shared build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1
+    lk shared/2 build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1
     rc=$?; t1=$(now)
     if [ $rc -eq 0 ] && [ -x bin/avant-c-llvm ]; then step "build: C' built by the letters (runtime, b, c-llvm), $(own "$t0" "$t1")"; else step "build: red (rc=$rc: build.log)"; fi
   fi
@@ -656,9 +671,11 @@ fi
 
 # 4. the run goldens
 if want goldens; then
+# golden_cpus NAME: the CPUs a goldens pass uses (the finals' averages: debug 3 to 5, bare 7 to 10, release 7 to 11, stress 4 to 10).
+golden_cpus() { case "$1" in debug) echo 5 ;; bare) echo 8 ;; release) echo 11 ;; stress) echo 6 ;; *) echo 4 ;; esac; }
 golden() { # NAME MODE ENV
   t0=$(now); curname="goldens $1"
-  lk shared "goldens $1" env GOLDEN_COMPILER=bin/avant-c-llvm GOLDEN_ENV="$3" GOLDEN_MODE="$2" GOLDEN_OUT="$out/goldens-$1" \
+  lk shared/$(golden_cpus "$1") "goldens $1" env GOLDEN_COMPILER=bin/avant-c-llvm GOLDEN_ENV="$3" GOLDEN_MODE="$2" GOLDEN_OUT="$out/goldens-$1" \
     timeout -k 10 3600 sh tools/run-goldens.sh < /dev/null > "$out/goldens-$1.log" 2>&1
   rc=$?; t1=$(now)
   line=$(grep -iE 'same|different|skipped' "$out/goldens-$1.log" | tail -1)
@@ -689,7 +706,7 @@ entry=""; entry_why=""
 if [ -n "${WAVE_BASE:-}" ] && { want stats || want neutral || want la; }; then
   wbase=$(git merge-base "$WAVE_BASE" HEAD 2>/dev/null) || wbase=$WAVE_BASE
   curname="base cache"
-  if lk shared "base cache" sh -c 'sh tools/base-cache.sh "$1" > "$2/base-cache.txt" 2> "$2/base-cache.log" < /dev/null' base-cache "$wbase" "$out"; then
+  if lk shared/2 "base cache" sh -c 'sh tools/base-cache.sh "$1" > "$2/base-cache.txt" 2> "$2/base-cache.log" < /dev/null' base-cache "$wbase" "$out"; then
     entry=$(cat "$out/base-cache.txt")
     # Held shared while the steps read it: tools/base-cache.sh --prune
     # removes no entry a run holds.
@@ -699,7 +716,7 @@ if [ -n "${WAVE_BASE:-}" ] && { want stats || want neutral || want la; }; then
 fi
 [ -z "$base" ] && [ -n "$entry" ] && base=$entry/gcstats
 if want stats; then
-lk shared gcstats timeout -k 10 1800 sh tools/gcstats.sh . "$g" < /dev/null > "$out/gcstats.log" 2>&1
+lk shared/1 gcstats timeout -k 10 1800 sh tools/gcstats.sh . "$g" < /dev/null > "$out/gcstats.log" 2>&1
 cfail=$?
 files=$(ls "$g"/*.out "$g"/*.err 2>/dev/null | wc -l)
 if [ $cfail -ne 0 ]; then step "gcstats: red (a fixture did not compile; logs in gcstats/bin)"
@@ -719,7 +736,7 @@ else skipped stats gcstats; fi
 if want smoke; then
 curname=smoke
 # shellcheck disable=SC2016
-lk shared smoke sh -c 'sh tools/package.sh "$1/smoke" bin/avant-c-llvm bin/re2c < /dev/null > "$1/package.log" 2>&1 || exit 3
+lk shared/1 smoke sh -c 'sh tools/package.sh "$1/smoke" bin/avant-c-llvm bin/re2c < /dev/null > "$1/package.log" 2>&1 || exit 3
   t=$(sed -n "s/^package: \(.*\.tar\.gz\)\$/\1/p" "$1/package.log" | tail -n 1)
   [ -n "$t" ] || exit 4
   timeout -k 10 1200 sh tools/smoke.sh "$t" < /dev/null > "$1/smoke.log" 2>&1; r=$?
@@ -759,7 +776,7 @@ elif [ -n "${WAVE_BASE:-}" ]; then
   else
     curname=neutral
     git diff --name-only "$wbase" HEAD > "$out/changed.txt" 2>/dev/null
-    lk shared neutral env NEUTRAL_CHANGED="$out/changed.txt" timeout -k 10 1800 sh tools/neutral.sh "$entry" . "$out/neutral" < /dev/null > "$out/neutral.log" 2>&1
+    lk shared/4 neutral env NEUTRAL_CHANGED="$out/changed.txt" timeout -k 10 1800 sh tools/neutral.sh "$entry" . "$out/neutral" < /dev/null > "$out/neutral.log" 2>&1
     nrc=$?
     if [ ! -f "$out/neutral/summary.txt" ]; then step "neutral: red (rc=$nrc, no summary: neutral.log)"
     else
@@ -784,7 +801,7 @@ if want dstress; then
     [ "$ds_m" = age ] && { ds_out=$out/dstress-age; ds_env="AVANT_GC_STRESS_AGE=$stress_age"; }
     t0=$(now)
     # shellcheck disable=SC2086
-    lk shared "d-stress $ds_m" env -u AVANT_GC_STRESS_AGE $ds_env timeout -k 10 3600 sh tools/d-stress.sh "$ds_out" < /dev/null >> "$out/dstress.log" 2>&1
+    lk shared/$([ "$ds_m" = age ] && echo 2 || echo 1) "d-stress $ds_m" env -u AVANT_GC_STRESS_AGE $ds_env timeout -k 10 3600 sh tools/d-stress.sh "$ds_out" < /dev/null >> "$out/dstress.log" 2>&1
     ds_rc=$?; t1=$(now)
     ds_l=$(tail -n 1 "$ds_out/d-stress.txt" 2> /dev/null)
     [ $ds_rc -eq 0 ] || ds_red=1
@@ -843,7 +860,7 @@ if [ -n "${WAVE_REUSE:-}" ] && [ "${WAVE_PART:-}" != shared ]; then
   fi
   if [ -z "$rwhy" ]; then
     t0=$(now)
-    if lk shared build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1; then
+    if lk shared/2 build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1; then
       step "build: C' built by the letters (runtime, b, c-llvm), $(own "$t0" "$(now)")"
       sha256sum bin/avant-b bin/avant-c-llvm runtime/build/avant_rt.o > "$out/letters.txt" 2>&1
       for r_f in bin/avant-b bin/avant-c-llvm runtime/build/avant_rt.o; do
@@ -859,7 +876,7 @@ if [ -n "${WAVE_REUSE:-}" ] && [ "${WAVE_PART:-}" != shared ]; then
     # The documents' checks, as the gate runs them, on C'.
     curname=documents
     # shellcheck disable=SC2016
-    lk shared documents sh -c 'cc=$1/bin/avant-c-llvm; d=$2; bad=""; mkdir -p "$d"
+    lk shared/1 documents sh -c 'cc=$1/bin/avant-c-llvm; d=$2; bad=""; mkdir -p "$d"
       for m in README.md CONTRIBUTING.md DESIGN.md; do
         [ "$m" = DESIGN.md ] && ! grep -q "^\`\`\`" DESIGN.md && continue
         env -u AVANT_BACKEND AVANT_COMPILER="$cc" timeout -k 10 900 sh tools/readme-check.sh "$m" > "$d/check-$m.log" 2>&1 < /dev/null || bad="$bad check:$m"
@@ -878,7 +895,7 @@ if [ -n "${WAVE_REUSE:-}" ] && [ "${WAVE_PART:-}" != shared ]; then
     git grep -l -E 'README|CHANGELOG|BENCHMARKS|avant\.toml' -- 'tests/cases/test_*.av' > "$out/reuse-tests.txt" 2>/dev/null
     curname="document tests"
     # shellcheck disable=SC2046
-    lk shared "document tests" env -u AVANT_BACKEND -u AVANT_COMPILER timeout -k 10 1800 ./bin/avant-c-llvm test --junit "$out/reuse-tests.xml" $(cat "$out/reuse-tests.txt") < /dev/null > "$out/reuse-tests.log" 2>&1
+    lk shared/8 "document tests" env -u AVANT_BACKEND -u AVANT_COMPILER timeout -k 10 1800 ./bin/avant-c-llvm test --junit "$out/reuse-tests.xml" $(cat "$out/reuse-tests.txt") < /dev/null > "$out/reuse-tests.log" 2>&1
     trc=$?
     if [ $trc -eq 0 ]; then step "document tests: $(grep -E 'failed, .* passed' "$out/reuse-tests.log" | tail -n 1) ($(wc -l < "$out/reuse-tests.txt") files naming the documents or avant.toml: reuse-tests.txt)"
     else step "document tests: red (rc=$trc; $(grep -E 'failed, .* passed' "$out/reuse-tests.log" | tail -n 1): reuse-tests.log)"; fi
@@ -895,7 +912,7 @@ if [ -n "$runner" ] && [ "${WAVE_GROUP:-0}" = 1 ]; then
   # itself runs them (WAVE_PART=shared), in this private /tmp; its lines go
   # to SUMMARY.txt as the steps end.
   t0=$(now); curname="shared steps"
-  lk shared "shared steps" env WAVE_PART=shared WAVE_RUNNER= WAVE_IN_PRIVATE_TMP=1 WAVE_PRIVATE_TMP_MODE="$pt_mode" \
+  lk shared/24 "shared steps" env WAVE_PART=shared WAVE_RUNNER= WAVE_IN_PRIVATE_TMP=1 WAVE_PRIVATE_TMP_MODE="$pt_mode" \
     sh "$root/tools/wave-final.sh" "$out" ${base:+"$base"} < /dev/null
   grc=$?; t1=$(now)
   # What the steps left for the later ones: the verdicts, the base cache's entry.
@@ -958,7 +975,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     # The harness binary of that checkout, built once (tools/la-harness.sh):
     # a build, on the shared side.
     # shellcheck disable=SC2016
-    lk shared "langarena harness" sh -c 'cd "$1" && h=$(sh tools/la-harness.sh 2> "$2/harness-build.log" < /dev/null) && echo "$h" > "$2/harness.txt"' la-harness "$side/avant" "$la"
+    lk shared/2 "langarena harness" sh -c 'cd "$1" && h=$(sh tools/la-harness.sh 2> "$2/harness-build.log" < /dev/null) && echo "$h" > "$2/harness.txt"' la-harness "$side/avant" "$la"
     # The twins at once on the NUMA nodes (tools/la-twins.py), where the
     # machine has two or more and numactl: the estimates that order them
     # are the base's twin times when BASE_STATS's final has them.
@@ -1050,7 +1067,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     elif [ "$btree" != "$(basename "$entry")" ] && ! same_built "$btree" "$(basename "$entry")"; then step "layout: skipped (the floor's base table is of tree ${btree:-unknown}, the base cache's entry of $(basename "$entry"), which differ in what the programs are built from (compiler/, runtime/, lib/, tests/fixtures/, langarena/, or the stitched programs, la/stitched.txt): times and counts of two bases; a statistics base of that tree: check out $WAVE_BASE (tree $(basename "$entry")), run WAVE_ONLY=stats,la WAVE_LA=1 sh tools/wave-final.sh there, and name its OUT as BASE_STATS)"
     else
       # shellcheck disable=SC2016
-      lk shared "langarena counts" sh -c 'lap=$(BASE_CACHE=$(dirname "$1") sh tools/base-cache.sh --la "$(basename "$1")" 2> "$2/ins-head.log" < /dev/null) || exit 3
+      lk shared/3 "langarena counts" sh -c 'lap=$(BASE_CACHE=$(dirname "$1") sh tools/base-cache.sh --la "$(basename "$1")" 2> "$2/ins-head.log" < /dev/null) || exit 3
         echo "$lap" > "$2/la-part.txt"
         sh tools/la-count.sh . "$lap" "$2/ins-head.tsv" < /dev/null >> "$2/ins-head.log" 2>&1; exit 0' la-counts "$entry" "$la"
       if [ -s "$la/ins-head.tsv" ] && [ -s "$la/la-part.txt" ]; then
@@ -1062,7 +1079,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
         spread=""
         if [ -n "$ll" ] && [ "$(wc -l < "$la/layout.tsv")" -gt 1 ]; then
           # shellcheck disable=SC2046
-          lk shared "layout check build" sh tools/layout-check.sh build "$(cat "$la/la-part.txt")" "$la/layout-check" $(awk -F'\t' 'NR > 1 { print $2 }' "$la/layout.tsv") < /dev/null > "$la/layout-check.log" 2>&1 \
+          lk shared/3 "layout check build" sh tools/layout-check.sh build "$(cat "$la/la-part.txt")" "$la/layout-check" $(awk -F'\t' 'NR > 1 { print $2 }' "$la/layout.tsv") < /dev/null > "$la/layout-check.log" 2>&1 \
             && lk timed "layout check" sh tools/layout-check.sh time "$la/layout-check" "$side/LangArena/run.js" < /dev/null >> "$la/layout-check.log" 2>&1 \
             && spread=$(python3 -I tools/layout-flag.py --spread "$la/layout.tsv" "$la/layout-check/rounds" 2>> "$la/layout.err")
           [ -n "$spread" ] && ll=$spread || ll="$ll; the check across layouts failed (la/layout-check.log), so every one stays layout?"

@@ -48,7 +48,11 @@
 #                    begins): the script then does each piece of its work
 #                    through it, as one run of its own (stitch, compile,
 #                    one per mode), so none holds the machine lock past its
-#                    limit (about 25 minutes in all here, a mode 2 to 10)
+#                    limit (about 25 minutes in all here, a mode 2 to 10).
+#                    A word of the runner that is `@CPUS@` becomes the CPUs
+#                    the step uses (`--cpus @CPUS@`: 4 for the stitching,
+#                    half the jobs for the compile, 40% of the jobs for a
+#                    mode), so the runner's queue counts what the step costs
 #
 # The programs run side by side but each at its own pace; nothing here
 # times a program for comparison (`/usr/bin/time` records the seconds and
@@ -185,11 +189,23 @@ esac
 [ -x "$cc_root/bin/avant-c-llvm" ] || { echo "la-modes.sh: no compiler $cc_root/bin/avant-c-llvm" >&2; exit 2; }
 [ -e "$out" ] && { echo "la-modes.sh: $out exists" >&2; exit 2; }
 mkdir -p "$out" || exit 2
+# step_cpus STEP: the CPUs a step uses, for a runner that asks (`@CPUS@`): the
+# stitching builds the harness (4), the compile runs half the jobs, and a mode
+# keeps about 40% of the jobs busy on average (most programs are short; the
+# finals' steps read 4.3 and 5.8 CPUs at 16 jobs).
+step_cpus() {
+  case "$1" in
+    stitch) echo 4 ;;
+    compile) echo "$cjobs" ;;
+    *) c=$((jobs * 40 / 100)); [ "$c" -ge 1 ] || c=1; echo "$c" ;;
+  esac
+}
 # rn STEP: this script's step, through the runner when there is one.
 rn() {
   if [ -n "$runner" ]; then
+    words=$(printf '%s' "$runner" | sed "s/@CPUS@/$(step_cpus "$1")/g")
     # shellcheck disable=SC2086
-    $runner sh "$0" --step "$1" "$out" $slugs < /dev/null
+    $words sh "$0" --step "$1" "$out" $slugs < /dev/null
   else sh "$0" --step "$1" "$out" $slugs < /dev/null; fi
 }
 rn stitch || exit 2

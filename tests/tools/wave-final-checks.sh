@@ -25,6 +25,9 @@
 #   runner-sides: with WAVE_RUNNER (a stub that logs its arguments and runs
 #     the command), only the LangArena timing goes through it `--timed`,
 #     every other step `--shared`, each named `final: STEP`;
+#   runner-cpus: a runner with the word `@CPUS@` (`--cpus @CPUS@`) gets, for
+#     each shared step, the CPUs that step uses (the gate 16, the goldens'
+#     passes 5, 8, 11 and 6), and none for the timed step;
 #   runner-lock-line: SUMMARY.txt says so; runner-none: without
 #     WAVE_RUNNER its `lock:` line says the caller holds the lock;
 #   runner-wall: through the runner, the gate's wall is its own, the lock's
@@ -217,12 +220,15 @@ say la-red-skipped $? "$(line langarena: "$s"); $(line WAVE "$s")"
 # step, then runs the command after `--`.
 cat > "$w/runner" <<'EOF'
 #!/bin/sh
+cpus=-
+if [ "$1" = --cpus ]; then cpus=$2; shift 2; fi
 echo "$1 $3" >> "$WF_RUNLOG"
+echo "$1 $3 cpus=$cpus" >> "$WF_RUNLOG.cpus"
 while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 EOF
-final "$f" "$w/runner.out" WAVE_TMP="$w/tmp1" WAVE_LA=1 WAVE_LA_SIDE="$side" WAVE_LR_DEFAULT="$w/default" WAVE_RUNNER="sh $w/runner" WF_RUNLOG="$w/runner.log"
+final "$f" "$w/runner.out" WAVE_TMP="$w/tmp1" WAVE_LA=1 WAVE_LA_SIDE="$side" WAVE_LR_DEFAULT="$w/default" WAVE_RUNNER="sh $w/runner --cpus @CPUS@" WF_RUNLOG="$w/runner.log"
 r=$w/runner.log
 sides() {
   [ "$(grep -c '^--timed ' "$r" 2>/dev/null)" = 1 ] && grep -q '^--timed final: langarena$' "$r" || return 1
@@ -232,8 +238,20 @@ sides() {
   done
 }
 sides; say runner-sides $? "$(tr '\n' ';' < "$r" 2>/dev/null)"
+# Each shared step declares the CPUs it uses (the word @CPUS@ of the runner), a number from 1 up that
+# the step's own table gives (the gate 16, the goldens' passes 5, 8, 11 and 6); the timed step none.
+cpus_ok() {
+  c=$r.cpus
+  [ "$(grep -c -v '^--\(timed\|shared\) final: ' "$c")" = 0 ] || return 1
+  [ "$(grep -c '^--shared .* cpus=[1-9][0-9]*$' "$c")" = "$(grep -c '^--shared ' "$c")" ] || return 1
+  grep -q '^--timed final: langarena cpus=-$' "$c" || return 1
+  for e in 'gate cpus=16' 'goldens debug cpus=5' 'goldens bare cpus=8' 'goldens release cpus=11' 'goldens stress cpus=6'; do
+    grep -q "^--shared final: $e\$" "$c" || return 1
+  done
+}
+cpus_ok; say runner-cpus $? "$(tr '\n' ';' < "$r.cpus" 2>/dev/null)"
 s=$w/runner.out/SUMMARY.txt
-has '^lock: through WAVE_RUNNER (sh .*runner): shared for every step but the LangArena timing, the whole machine for that$' "$s"
+has '^lock: through WAVE_RUNNER (sh .*runner.*): shared for every step but the LangArena timing, the whole machine for that$' "$s"
 say runner-lock-line $? "$(line lock: "$s")"
 s=$w/ref-default.out/SUMMARY.txt
 has "^lock: the caller's (WAVE_RUNNER unset" "$s"; say runner-none $? "$(line lock: "$s")"
@@ -321,7 +339,7 @@ has "^lock: the caller's (WAVE_RUNNER unset: every step runs under the lock the 
   && head -n 1 "$w/oldform.out.log" | grep -q '^wave-final: lock: .*the old form; start wave-final.sh outside ledger run, with WAVE_RUNNER'
 say lock-old-form $? "$(line lock: "$s"); stdout: $(head -n 1 "$w/oldform.out.log")"
 final "$f" "$w/oldform-runner.out" WAVE_TMP="$w/tmp1" LEDGER_LOCK_HELD="exclusive:$w/machine.lock" WAVE_RUNNER="sh $w/runner" WF_RUNLOG="$w/runner-old.log"
-has '^lock: through WAVE_RUNNER (sh .*runner): shared for every step but the LangArena timing, the whole machine for that; but the whole run is inside an exclusive' "$w/oldform-runner.out/SUMMARY.txt"
+has '^lock: through WAVE_RUNNER (sh .*runner.*): shared for every step but the LangArena timing, the whole machine for that; but the whole run is inside an exclusive' "$w/oldform-runner.out/SUMMARY.txt"
 say lock-old-form-runner $? "$(line lock: "$w/oldform-runner.out/SUMMARY.txt")"
 ! has 'the old form' "$w/runner.out/SUMMARY.txt" && ! grep -q 'old form' "$w/runner.out.log"
 say lock-new-form-quiet $? "$(line lock: "$w/runner.out/SUMMARY.txt")"
