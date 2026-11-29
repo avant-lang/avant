@@ -395,6 +395,55 @@ fn test_scanners_against_pcre2(c: Checks, compiler: String) {
   }
 }
 
+// The two guards that keep a pattern off PCRE2's JIT, read through the
+// runtime's count of JIT-compiled patterns: a compiled pattern larger than
+// 4 KiB, and a lookaround assertion under a repeat, are matched by the
+// interpreter (each JIT compile below took seconds: 2.7 s and 1.5 s at 22
+// and 30 bytes), with the same answers; a pattern of the usual kind, and
+// an assertion that no repeat holds, keep the JIT.
+fn jit_count_after(q: String, small: Bool): Int {
+  before = reengines.avant_regex_jit_compiled()
+  match_limit = 10000000
+  depth_limit = 10000000
+  if small {
+    match_limit = 20000
+    depth_limit = 2000
+  }
+  r = regex.Regex.compile(q, false, match_limit, depth_limit) else e {
+    return -1
+  }
+  _ = r.try_find("aab aab ab")
+  r.close()
+  reengines.avant_regex_jit_compiled() - before
+}
+
+fn test_jit_guards(c: Checks) {
+  if v = process.env("AVANT_RE_NO_JIT") {
+    c.skip("the JIT's guards", "AVANT_RE_NO_JIT is set")
+    return
+  }
+  keep = ["\\w+@\\w+\\.com", "x(?=yz)", "(?<=x)y+", "(?=a)\\w+", "(?:ab|cd){200}", "(?:x(?0)?){200}"]
+  for q in keep {
+    c.eq_int(jit_count_after(q, false), 1, "${q} is JIT-compiled")
+  }
+  skip = ["(?:ab|cd){300}", "(?:x(?0)?){300}", "(?=a)+b", "(?:(?=a)\\w)+", "(?:x(?<!y)a){2,}", "(?(?=a)ab|b)*", "(*pla:a)?b"]
+  for q in skip {
+    c.eq_int(jit_count_after(q, false), 0, "${q} is matched by the interpreter")
+  }
+  slow = ["(?=a|(?0){222,}b){76,}", "(?*y(((v)).).(?0){2222},){05,}"]
+  for q in slow {
+    c.eq_int(jit_count_after(q, true), 0, "${q} is matched by the interpreter")
+  }
+  if r = regex.Regex.compile("(?:(?=a)\\w)+") {
+    if m = r.find("baab") {
+      c.eq_str("${m.start}..${m.end}", "1..3", "a repeated assertion still matches")
+    } else {
+      c.expect(false, "a repeated assertion still matches")
+    }
+    r.close()
+  }
+}
+
 fn main: Int {
   if list_only() {
     return 0
@@ -411,6 +460,7 @@ fn main: Int {
   c.suite("tests/cases/test_regex_engines.av")
   test_jit_against_interpreter(c)
   test_count_past_int32(c)
+  test_jit_guards(c)
   if compiler = process.env("AVANT_COMPILER") {
     test_scanners_against_pcre2(c, compiler)
   } else {

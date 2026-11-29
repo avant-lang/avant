@@ -1,0 +1,82 @@
+// What a thread keeps in C memory for std.regex is freed when the thread
+// ends: waves of C threads that Avant never started (tests/fixtures/ffi/ffi.c,
+// exit_start/exit_join) each match a pattern of 70 groups built at run
+// time (its match data, and its pairs, past the 63 groups a thread keeps
+// in a fixed array, go to a buffer of the thread's) and a pattern of one
+// group, and exit. The C library's count of allocated bytes
+// (ffi_malloc_in_use) is read after a first wave of each kind and after
+// 50 more: once every thread that had matched kept its match data and its
+// span buffer (about 1.9 KB) after it ended, as an HTTP server's loop
+// threads did. Prints "matches: 800", "bad: 0" and "thread memory
+// freed: true".
+import std.regex
+
+lib fc {
+  fun exit_start(f: fn(Int32): Int32, n: Int32, rounds: Int32, explicit: Bool)
+  fun exit_join: Int32
+  fun ffi_malloc_in_use: Int
+}
+
+fn times(s: String, n: Int): String {
+  b = Buf.new()
+  for i in 0..n {
+    b.push_str(s)
+  }
+  b.to_s()
+}
+
+fn cb(i: Int32): Int32 {
+  wide = regex.Regex.compile(times("(a)", 70)) else e {
+    return 1
+  }
+  text = times("a", 70)
+  bad = 0
+  if m = wide.find(text) {
+    if sp = m.span(70) {
+      if sp.lo != 69 {
+        bad = 1
+      }
+    } else {
+      bad = 1
+    }
+  } else {
+    bad = 1
+  }
+  wide.close()
+  one = regex.Regex.compile(times("(b+)", 1)) else e {
+    return 1
+  }
+  if m = one.find("abbbc") {
+    if m.start != 1 || m.end != 4 {
+      bad = 1
+    }
+  } else {
+    bad = 1
+  }
+  one.close()
+  bad.to_i32()
+}
+
+fn main {
+  bad = 0
+  // A first wave of each kind (threads that register themselves and
+  // threads that do not): what the runtime keeps once a process is made
+  // (the compiled patterns in the cache among it) before the count is
+  // read.
+  fc.exit_start(cb, 8, 1, false)
+  bad += fc.exit_join().to_i()
+  fc.exit_start(cb, 8, 1, true)
+  bad += fc.exit_join().to_i()
+  before = fc.ffi_malloc_in_use()
+  for w in 0..50 {
+    fc.exit_start(cb, 8, 2, w % 2 == 1)
+    bad += fc.exit_join().to_i()
+  }
+  grew = fc.ffi_malloc_in_use() - before
+  puts("matches: ${50 * 8 * 2}")
+  puts("bad: ${bad}")
+  // The bar: the 400 threads of the 50 waves kept 757 KB when each kept
+  // its buffers; what the runtime keeps once (about 21 KB, the same after
+  // 150 waves as after 50) stays under it.
+  puts("thread memory freed: ${grew < 100000}")
+}
