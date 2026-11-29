@@ -1,0 +1,30 @@
+// A task writes to a FIFO no reader has opened yet, and reads one no
+// writer has opened (tests/cases/test_file_native.av runs it): each open
+// blocks until the other side comes. Meanwhile the main thread allocates
+// through many collections, which must not wait for the blocked task,
+// then opens the FIFOs itself (it reads the first, writes the second),
+// which releases the task. It prints what each side got.
+import std.fs
+import std.process
+import std.time
+
+fn main {
+  dir = process.args()[1]
+  w = "${dir}/to_main"
+  r = "${dir}/to_task"
+  t = spawn {
+    n = fs.write(w, "from task") ?? -1
+    got = fs.read(r) ?? "?"
+    "${n} ${got}"
+  }
+  time.sleep_ms(200)
+  total = 0
+  for i in 0..2000000 {
+    s = "v${i}"
+    total += s.size
+  }
+  got = fs.read(w) ?? "?"
+  n = fs.write(r, "from main") ?? -1
+  puts("main: ${got} ${n} ${total}")
+  puts("task: ${t.join() ?? "trapped"}")
+}
