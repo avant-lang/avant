@@ -182,15 +182,10 @@ pub fn (lw: MirLower) cov_finish {
   // A coverage build without its slot map cannot be reported on (the
   // counters would have no lines): the build fails and says why (the
   // failure was dropped and the binary built).
-  if e = mir_cov_write_failure(fs.write(c.map_path, buf.to_s())) {
+  _ = fs.write(c.map_path, buf.to_s()) else e {
     lw.fail_build("error: the coverage map was not written: ${e.message()}")
+    return
   }
-}
-
-// A write's failure, or nil.
-fn mir_cov_write_failure(r: Int | IoError): IoError? {
-  _ = r?
-  nil
 }
 
 pub fn mir_cov_line(buf: Buf, kind: Int, path: String, line: Int, name: String) {

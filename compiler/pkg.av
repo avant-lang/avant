@@ -181,11 +181,8 @@ pub class PkgFetched {
 // wanted is already in the checkout.
 pub fn pkg_fetch(dir: String, update: Bool): Bool {
   manifest_path = pkg_join(dir, "avant.toml")
-  text = ""
-  if t = fs.read(manifest_path) {
-    text = t
-  } else {
-    diag_puts("avant fetch: cannot read ${manifest_path}")
+  text = fs.read(manifest_path) else e {
+    diag_puts("avant fetch: ${e.message()}")
     return false
   }
   m = pkg_parse_manifest(text, manifest_path)
@@ -339,7 +336,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
     }
   }
   lock_path2 = pkg_join(dir, "avant.lock")
-  if e = write_failure(fs.write(lock_path2, pkg_lock_render(resolved))) {
+  _ = fs.write(lock_path2, pkg_lock_render(resolved)) else e {
     diag_puts("avant fetch: ${e.message()}")
     return false
   }

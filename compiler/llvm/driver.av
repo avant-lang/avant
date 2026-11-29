@@ -148,7 +148,7 @@ pub fn llvm_object(box: IrBox, job: LlvmJob, obj_path: String): String {
   name = r.name
   r = LlvmText.new()
   if job.keep_ll.size > 0 {
-    if e = write_failure(fs.write(job.keep_ll, text)) {
+    _ = fs.write(job.keep_ll, text) else e {
       return e.message()
     }
   }
@@ -179,7 +179,7 @@ pub fn llvm_emit_ll(box: IrBox, inline_fast: Bool, ll_path: String): String {
   if r.err.size > 0 {
     return r.err
   }
-  if e = write_failure(fs.write(ll_path, r.text)) {
+  _ = fs.write(ll_path, r.text) else e {
     return e.message()
   }
   ""
@@ -438,7 +438,7 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
   script = ""
   if llvm_linker_reads_script(flags, "${dir}/linker.txt") {
     script = "${dir}/avant_hot.ld"
-    if e = write_failure(fs.write(script, llvm_hot_script())) {
+    _ = fs.write(script, llvm_hot_script()) else e {
       return e.message()
     }
     args.push("-Wl,-T,${script}")
