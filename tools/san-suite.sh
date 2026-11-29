@@ -22,7 +22,9 @@
 #             among them, the HTTP server's several-loop tests, and the
 #             heap matrix's threaded cells (test_heap_atomic.av: two threads
 #             meeting each word the collector's mutator paths change without
-#             a common lock)
+#             a common lock), and the threaded cells in Avant alone
+#             (test_heap_tasks.av: tasks of ordinary code meeting those
+#             words, with no C of their own)
 #   goldens   the run goldens' examples and fixtures (tools/run-goldens.sh,
 #             compared with their goldens) plain, then under
 #             AVANT_GC_VERIFY=1 and under AVANT_GC_STRESS=1 (three steps:
@@ -94,7 +96,7 @@ steps=${SAN_SUITE_STEPS:-$all}
 jobs=${SAN_SUITE_JOBS:-$(( $(nproc 2> /dev/null || echo 2) / 2 ))}
 [ "$jobs" -ge 1 ] || jobs=1
 runner=${SAN_SUITE_RUNNER:-}
-thread_tests=${SAN_THREAD_TESTS:-tests/cases/test_tasks.av tests/cases/test_task_results.av tests/cases/test_threads.av tests/cases/test_threads_llvm.av tests/cases/test_std_http.av tests/cases/test_heap_atomic.av}
+thread_tests=${SAN_THREAD_TESTS:-tests/cases/test_tasks.av tests/cases/test_task_results.av tests/cases/test_threads.av tests/cases/test_threads_llvm.av tests/cases/test_std_http.av tests/cases/test_heap_atomic.av tests/cases/test_heap_tasks.av}
 supp=$root/tests/san
 
 # The sanitizers' settings, for every process of a step (rep: the step's
