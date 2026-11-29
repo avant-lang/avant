@@ -72,6 +72,10 @@ def main():
                     counters[k] = counters.get(k, 0) + int(v)
             except (IndexError, ValueError):
                 counters["unexpected"] = counters.get("unexpected", 0) + 1
+                if kept < 1 << 20:
+                    with open(unexpected, "ab") as f:
+                        f.write(time.strftime("%Y-%m-%dT%H:%M:%S ").encode() + line[:2000])
+                    kept += len(line)
         else:
             for name, rx in expect:
                 if rx.search(line):

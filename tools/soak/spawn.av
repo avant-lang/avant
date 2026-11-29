@@ -22,6 +22,9 @@ import std.time
 // US the round's microseconds, ops the tasks it ran, err the results that
 // were wrong (0 in a correct runtime), traps the traps it caused on
 // purpose (each prints its own line, which tools/soak/stderr.py counts).
+// The line is written by one eprint with its newline in the string: an
+// eputs writes the newline apart, and a task's trap line written between
+// the two would join this line.
 // While the file PAUSE exists the program waits between rounds (the soak
 // gives it load only inside its pieces); it says `soak: pause 0 paused=1`
 // once each time it starts waiting.
@@ -69,7 +72,7 @@ fn main {
   round = 0
   while true {
     if fs.exists(pause) {
-      eputs("soak: pause 0 paused=1")
+      eprint("soak: pause 0 paused=1\n")
       while fs.exists(pause) {
         time.sleep_ms(200)
       }
@@ -204,6 +207,6 @@ fn main {
     }
 
     round += 1
-    eputs("soak: round ${now_us() - t0} ops=${ops} err=${errs} traps=${traps}")
+    eprint("soak: round ${now_us() - t0} ops=${ops} err=${errs} traps=${traps}\n")
   }
 }
