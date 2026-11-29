@@ -435,6 +435,37 @@ fn st_rejecting(out: Buf) {
   b.call(0, "avant_alloc", st_two(b.c_u64(6), b.c_u32(0)))
   b.ret()
   st_case(out, "v21_partial_element", lo, b.module)
+
+  // V22: a slot live across a collecting call, then a blocking window:
+  // passed to C through a plain copy made before begin, it verifies; read
+  // inside the window, or with a window that does not close, it does not.
+  for form in 0..3 {
+    b = st_base(false)
+    st_fn(b, "f", st_tys(-1, -1), vd, mfk_frame)
+    l1 = b.local(mt_str, "")
+    b.set_slot(l1)
+    b.assign(b.pl(l1), b.rv_zero())
+    b.gc_enter()
+    b.gc_roots(st_ints(l1, -1))
+    b.call(l1, "av.t/mk", st_none())
+    b.call(-1, "av.t/churn", st_none())
+    l2 = b.local(mt_str, "")
+    b.assign(b.pl(l2), b.rv_use(b.copy_local(l1)))
+    b.call(-1, "avant_blocking_begin", st_none())
+    arg = b.copy_local(l2)
+    if form == 1 {
+      arg = b.copy_local(l1)
+    }
+    b.call(-1, "printf", st_two(b.str_const("%s\n"), arg))
+    if form != 2 {
+      b.call(-1, "avant_blocking_end", st_none())
+    }
+    b.call(-1, "av.t/use", st_one(b.copy_local(l1)))
+    b.gc_leave()
+    b.ret()
+    names = ["ok_blocking_window", "v22_slot_in_window", "v22_window_open"]
+    st_case(out, names[form], fi, b.module)
+  }
 }
 
 // The accepting cases that verify at both stages, by name (also what
