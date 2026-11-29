@@ -138,11 +138,8 @@ pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
   if checker_self.lam_exprs.size == 0 {
     return
   }
-  if st = checker_self.self_ty {
-    if !st.is_struct() {
-      return
-    }
-  } else {
+  st = checker_self.self_ty ?? return
+  if !st.is_struct() {
     return
   }
   cur = target
@@ -295,18 +292,12 @@ pub fn (checker_self: Checker) refuse_for_field_write(target: Expr, loc: Locatio
   }
   cur = target
   while cur.kind == ex_field {
-    if o = cur.object {
-      if ot = o.ty {
-        if !ot.is_struct() {
-          return false
-        }
-      } else {
-        return false
-      }
-      cur = o
-    } else {
+    o = cur.object ?? return false
+    ot = o.ty ?? return false
+    if !ot.is_struct() {
       return false
     }
+    cur = o
   }
   if cur.kind != ex_name {
     return false

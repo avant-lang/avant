@@ -196,11 +196,8 @@ pub fn (checker_self: Checker) init_stmts(w: InitWalk, stmts: Array(Stmt), start
     if w.failed {
       return set
     }
-    if next = checker_self.init_stmt(w, st, set) {
-      set = next
-    } else {
-      return nil
-    }
+    next = checker_self.init_stmt(w, st, set) ?? return nil
+    set = next
   }
   set
 }
@@ -231,11 +228,8 @@ pub fn (checker_self: Checker) init_stmt(w: InitWalk, st: Stmt, set: Array(Strin
         }
         base = set
         if v = st.value {
-          if got = checker_self.init_value(w, v, set) {
-            base = got
-          } else {
-            return nil
-          }
+          got = checker_self.init_value(w, v, set) ?? return nil
+          base = got
         }
         out = init_copy(base)
         if !init_has(out, f) {

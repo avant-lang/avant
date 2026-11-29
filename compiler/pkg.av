@@ -397,12 +397,9 @@ pub fn pkg_prune(deps_dir: String, fetched: Array(PkgFetched)): Bool {
       puts("note: kept ${path}: no dependency names it and it is not a git checkout; the compiler does not read it")
       continue
     }
-    if text = pkg_status(path, "prune-${e}") {
-      if text.size > 0 {
-        puts("note: kept ${path}: no dependency names it any more, but it has changes git does not have; the compiler does not read it")
-        continue
-      }
-    } else {
+    text = pkg_status(path, "prune-${e}") ?? continue
+    if text.size > 0 {
+      puts("note: kept ${path}: no dependency names it any more, but it has changes git does not have; the compiler does not read it")
       continue
     }
     if fs_remove_tree(path) != 0 {

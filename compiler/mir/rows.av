@@ -439,17 +439,14 @@ fn rw_match(m: MModule, lp: RwLoop, blk: MBlock, j: Int, out: Array(Int)): Bool 
   }
   bl = p.local
   y = -1
-  if io = p.proj[1].index {
-    if io.kind == mok_int {
-      y = -1
-    } else {
-      y = rw_local_of(io)
-      if y < 0 || lp.def_in[y] || lp.addr[y] || !ts.is_int(f.locals[y].ty) {
-        return false
-      }
-    }
+  io = p.proj[1].index ?? return false
+  if io.kind == mok_int {
+    y = -1
   } else {
-    return false
+    y = rw_local_of(io)
+    if y < 0 || lp.def_in[y] || lp.addr[y] || !ts.is_int(f.locals[y].ty) {
+      return false
+    }
   }
   // _b's definition, earlier in the block, unchanged since.
   k = j - 1

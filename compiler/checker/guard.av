@@ -1200,11 +1200,8 @@ pub fn (checker_self: Checker) check_send(expr: Expr) {
     if t.is_array() && !checker_self.send_crosses(t) {
       leaf = t
       while leaf.is_array() {
-        if e = leaf.inner {
-          leaf = e
-        } else {
-          break
-        }
+        e = leaf.inner ?? break
+        leaf = e
       }
       checker_self.fail(arg.loc, "sync.Channel.send: an ${t.show()} is copied at the send, but its elements (${leaf.show()}) cannot cross to another task: a mutable object reaches another task only inside a Mutex")
       return

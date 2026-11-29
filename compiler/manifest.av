@@ -963,17 +963,14 @@ pub fn pkg_checkout_head(dir: String): String {
   gd = man_join(dir, ".git")
   if !fs.is_dir(gd) {
     // A .git file names the repository elsewhere (a worktree).
-    if text = fs.read(gd) {
-      t = text.strip()
-      if t.starts_with("gitdir: ") {
-        p = t[8..].strip()
-        if p.size > 0 && p[0] == 47 {
-          gd = p
-        } else {
-          gd = man_join(dir, p)
-        }
+    text = fs.read(gd) ?? return ""
+    t = text.strip()
+    if t.starts_with("gitdir: ") {
+      p = t[8..].strip()
+      if p.size > 0 && p[0] == 47 {
+        gd = p
       } else {
-        return ""
+        gd = man_join(dir, p)
       }
     } else {
       return ""

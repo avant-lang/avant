@@ -305,17 +305,14 @@ fn tl_chain(f: MFunc, rec: TlRec): Array(Int)? {
         return nil
       }
     }
-    if t = blk.term {
-      if t.kind == mtk_goto && t.targets.size == 1 {
-        if t.targets[0] == rec.fast {
-          return out
-        }
-        cur = t.targets[0]
-      } else if t.kind == mtk_branch && t.targets.size == 2 && t.targets[1] == rec.slow && tl_local(t.cond) >= 0 {
-        cur = t.targets[0]
-      } else {
-        return nil
+    t = blk.term ?? return nil
+    if t.kind == mtk_goto && t.targets.size == 1 {
+      if t.targets[0] == rec.fast {
+        return out
       }
+      cur = t.targets[0]
+    } else if t.kind == mtk_branch && t.targets.size == 2 && t.targets[1] == rec.slow && tl_local(t.cond) >= 0 {
+      cur = t.targets[0]
     } else {
       return nil
     }

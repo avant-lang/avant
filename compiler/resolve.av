@@ -1354,38 +1354,35 @@ pub class TypeResolver {
     found = find_alias(tn)
     depth = 0
     while depth < 16 {
-      if al = found {
-        t = al.target
-        if t.fn_type || t.members.size > 0 || t.nilable || t.args.size > 0 || t.pinned {
-          return nil
-        }
-        mod = t.mod_name
-        if mod.size == 0 {
-          if template_in(al.mod_name, t.name) {
-            mod = al.mod_name
-          } else {
-            saved = self.scope_mod
-            self.scope_mod = al.mod_name
-            owners = template_owners(t.name)
-            self.scope_mod = saved
-            if owners.size == 1 {
-              mod = owners[0]
-            }
-          }
-        }
-        if mod.size > 0 && template_in(mod, t.name) {
-          out = TypeName.new(tn.loc, t.name)
-          out.mod_name = mod
-          return out
-        }
-        saved2 = self.scope_mod
-        self.scope_mod = al.mod_name
-        found = find_alias(t)
-        self.scope_mod = saved2
-        depth += 1
-      } else {
+      al = found ?? return nil
+      t = al.target
+      if t.fn_type || t.members.size > 0 || t.nilable || t.args.size > 0 || t.pinned {
         return nil
       }
+      mod = t.mod_name
+      if mod.size == 0 {
+        if template_in(al.mod_name, t.name) {
+          mod = al.mod_name
+        } else {
+          saved = self.scope_mod
+          self.scope_mod = al.mod_name
+          owners = template_owners(t.name)
+          self.scope_mod = saved
+          if owners.size == 1 {
+            mod = owners[0]
+          }
+        }
+      }
+      if mod.size > 0 && template_in(mod, t.name) {
+        out = TypeName.new(tn.loc, t.name)
+        out.mod_name = mod
+        return out
+      }
+      saved2 = self.scope_mod
+      self.scope_mod = al.mod_name
+      found = find_alias(t)
+      self.scope_mod = saved2
+      depth += 1
     }
     nil
   }

@@ -279,11 +279,8 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
   }
   out: Array(Ty) = []
   for tparam in tparams {
-    if got = checker_self.subst_get(keys, vals, tparam) {
-      out.push(got)
-    } else {
-      return nil
-    }
+    got = checker_self.subst_get(keys, vals, tparam) ?? return nil
+    out.push(got)
   }
   out
 }
@@ -325,11 +322,8 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
   }
   out: Array(Ty) = []
   for tparam in tparams {
-    if got = checker_self.subst_get(keys, vals, tparam) {
-      out.push(got)
-    } else {
-      return nil
-    }
+    got = checker_self.subst_get(keys, vals, tparam) ?? return nil
+    out.push(got)
   }
   out
 }
@@ -1274,11 +1268,8 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   // first name before building it.
   root = recv
   while root.kind == ex_field {
-    if o = root.object {
-      root = o
-    } else {
-      return ""
-    }
+    o = root.object ?? return ""
+    root = o
   }
   if root.kind != ex_name {
     return ""
@@ -1749,11 +1740,8 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
         return checker_self.t_int()
       }
     }
-    if inst = checker_self.instantiate_method(sig, subst, expr.loc) {
-      sig = inst
-    } else {
-      return checker_self.t_int()
-    }
+    inst = checker_self.instantiate_method(sig, subst, expr.loc) ?? return checker_self.t_int()
+    sig = inst
   }
   base = deferred.size
   given = expr.args.size
