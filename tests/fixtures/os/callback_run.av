@@ -1,0 +1,80 @@
+// A callback C makes on a task's thread inside a blocking `fun`: the
+// task gave its pool run back for the call. When the callback waited (a
+// contended Mutex, round 1; a blocking call of its own, round 2), the
+// wait's end took a run back and the task kept it for the rest of the C
+// call, which waits for a flag a queued task sets: with a pool of one
+// that task never started and the C call's wait ran out (-1). Round 0,
+// an uncontended lock, is the control. Built with --cc
+// tests/fixtures/os/callback_run.c.
+import std.sync
+
+class Box {
+  n: Int
+}
+
+class Shared {
+  m: sync.Mutex(Box)
+
+  fn initialize {
+    self.m = sync.Mutex(Box).new(Box.new())
+  }
+}
+
+lib cw {
+  blocking {
+    fun cbw_call_then_wait(f: fn(Shared, Int32): Int32, ctx: Shared, i: Int32, delay: Int32, wait: Int32): Int32
+    fun cbw_nap(ms: Int32)
+  }
+  fun cbw_sleep(ms: Int32)
+  fun cbw_set(i: Int32)
+}
+
+fn on_cb(sh: Shared, k: Int32): Int32 {
+  sh.m.with((b) {
+    b.n = b.n + 1
+  })
+  k
+}
+
+// The callback makes a blocking call of its own (a nested blocking
+// call: its end's pool_resume takes the run the outer call gave).
+fn on_cb_nap(sh: Shared, k: Int32): Int32 {
+  cw.cbw_nap(5)
+  k
+}
+
+fn round(sh: Shared, i: Int, contend: Bool): String {
+  a = spawn {
+    if i == 2 {
+      cw.cbw_call_then_wait(on_cb_nap, sh, i.to_i32(), 100, 10000).to_i()
+    } else {
+      cw.cbw_call_then_wait(on_cb, sh, i.to_i32(), 100, 10000).to_i()
+    }
+  }
+  if contend {
+    // Held while the callback asks for it: its lock parks.
+    sh.m.with((b) {
+      cw.cbw_sleep(300)
+      b.n = b.n + 100
+    })
+  }
+  // The callback has returned; the C call waits for flag i.
+  cw.cbw_sleep(400)
+  b = spawn {
+    cw.cbw_set(i.to_i32())
+    7
+  }
+  ra = a.join() ?? -9
+  rb = b.join() ?? -9
+  "round ${i} contend ${contend}: waiter ${ra} (1: the setter ran), setter ${rb}"
+}
+
+fn main {
+  sync.set_pool_size(1)
+  sh = Shared.new()
+  pin(sh) {
+    puts(round(sh, 0, false))
+    puts(round(sh, 1, true))
+    puts(round(sh, 2, false))
+  }
+}

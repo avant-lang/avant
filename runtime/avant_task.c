@@ -336,6 +336,14 @@ static __thread AvantTask *cur_task;
 static __thread ParDone *cur_par;
 /* This worker's task waits on a gate in the current gate call. */
 static __thread int pool_blocked;
+/* Above 0 while a callback C makes inside a blocking call runs on this
+ * thread (avant_blocking_cb_enter): the task gave its run back for the
+ * call, and the callback runs outside the pool's count, its waits too
+ * (a contended lock, a nested blocking call, a join): none of them takes
+ * a run, so none is kept for the rest of the C call. A wait's end once
+ * took the run back, and the task kept it while C went on waiting: with
+ * a bounded pool a queued task that would end C's wait never started. */
+static __thread int g_pool_off;
 
 static void die_task(const char *msg) {
   fprintf(stderr, "avant runtime: %s\n", msg);
@@ -408,21 +416,48 @@ static __thread AvantRecover *g_recover;
 static __thread int g_cb_depth;
 
 /* The gates this thread holds, innermost last (their numbers: a word's
- * address is not stable across a collection, its number is). Past
- * HELD_MAX nested locks the count goes on and the numbers are not kept:
- * a trap then stays the process's. */
+ * address is not stable across a collection, its number is): the first
+ * HELD_MAX in place, the deeper ones in a list of the thread's own that
+ * grows (held_far), so every number is kept however deep the nesting.
+ * A slot past HELD_MAX once wrapped onto the first: a trap back at a
+ * shallow depth then poisoned the gate the wrapped slot named (one
+ * already given up) and left the first one locked for good. */
 #define HELD_MAX 32
 static __thread uint64_t g_held[HELD_MAX];
 static __thread int g_held_n;
+static __thread uint64_t *g_held_far;
+static __thread int g_held_far_cap;
 
-/* A lock and an unlock pair up, so the count needs no test; a slot past
- * HELD_MAX wraps (the count says the numbers are not all kept). Noting
- * only inside a recovery point (a pool worker's block) was measured: it
- * saves 3 instructions a lock on the main thread and costs 4 in a task
- * (the recovery point's load and test each way), so every thread notes. */
+/* The number of the gate held at depth N (0: the outermost). */
+static inline uint64_t held_at(int n) {
+  return n < HELD_MAX ? g_held[n] : g_held_far[n - HELD_MAX];
+}
+
+static __attribute__((noinline, cold)) void held_far(int n, uint64_t id) {
+  int k = n - HELD_MAX;
+  if (k >= g_held_far_cap) {
+    int cap = g_held_far_cap ? g_held_far_cap * 2 : 32;
+    uint64_t *np = (uint64_t *)realloc(g_held_far, (size_t)cap * sizeof(uint64_t));
+    if (!np) {
+      die_task("out of memory");
+    }
+    g_held_far = np;
+    g_held_far_cap = cap;
+  }
+  g_held_far[k] = id;
+}
+
+/* A lock and an unlock pair up, so the pop needs no test. Noting only
+ * inside a recovery point (a pool worker's block) was measured: it saves
+ * 3 instructions a lock on the main thread and costs 4 in a task (the
+ * recovery point's load and test each way), so every thread notes. */
 static inline void held_push(uint64_t id) {
   int n = g_held_n;
-  g_held[n & (HELD_MAX - 1)] = id;
+  if (__builtin_expect(n < HELD_MAX, 1)) {
+    g_held[n] = id;
+  } else {
+    held_far(n, id);
+  }
   g_held_n = n + 1;
 }
 
@@ -470,7 +505,7 @@ void avant_task_hold_end(void) {
 
 int avant_task_can_recover(void) {
   AvantRecover *r = g_recover;
-  return r && g_cb_depth == r->cb && g_held_n <= HELD_MAX && g_pin_n <= PIN_MAX;
+  return r && g_cb_depth == r->cb && g_pin_n <= PIN_MAX;
 }
 
 static char *dup_text(const char *s) {
@@ -669,7 +704,7 @@ static void pool_block(void) {
  * waits for a run, natively, before it goes on. */
 static void pool_resume(void) {
   int was = pool_blocked;
-  if (!was) {
+  if (!was || g_pool_off) {
     return;
   }
   pool_blocked = 0;
@@ -938,6 +973,7 @@ int32_t avant_blocking_cb_enter(void) {
     return 0;
   }
   g_blocking = 0;
+  g_pool_off++;
   avant_gc_native_end();
   return 1;
 }
@@ -946,6 +982,7 @@ void avant_blocking_cb_leave(int32_t was) {
   if (!was) {
     return;
   }
+  g_pool_off--;
   g_blocking = 1;
   avant_gc_native_begin();
 }
@@ -1299,7 +1336,7 @@ static void ensure_pool(void) {
 static void recover_end(AvantRecover *rec) {
   int i;
   for (i = g_held_n; i > rec->held; i--) {
-    gate_dead(g_held[i - 1]);
+    gate_dead(held_at(i - 1));
   }
   g_held_n = rec->held;
   while (g_pin_n > rec->pins) {
@@ -1569,6 +1606,15 @@ static void run_job(Job *job) {
  * the thread running): it gives its run back first, as a gate wait
  * does, so a queued task may start, and waits for a run again after. */
 static void worker_wait(pthread_cond_t *cv, int (*done)(void *), void *what) {
+  if (g_pool_off) {
+    /* A callback inside a blocking call: no run to give or take. */
+    while (!done(what)) {
+      AVANT_CHAOS_POINT(8);
+      pool_cond_wait(cv, &pool_mu);
+      AVANT_CHAOS_POINT(9);
+    }
+    return;
+  }
   pool_running--;
   pool_kick();
   while (!done(what)) {

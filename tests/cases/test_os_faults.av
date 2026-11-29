@@ -157,6 +157,7 @@ fn test_main(c: Checks) {
   blocked_cases(c, compiler, root, dir)
   checked_cases(c, compiler, root, dir)
   c_free_cases(c, compiler, root, dir)
+  pool_cases(c, compiler, root, dir)
   for k in 0..jobs.size {
     err = log_text("${dir}/r${k}/err")
     fired = fs.exists("${dir}/r${k}/faults.log")
@@ -254,6 +255,27 @@ fn c_free_cases(c: Checks, compiler: String, root: String, dir: String) {
     c.expect(!log_text("${w}/out").contains("not reached"), "a String handed back to C's free: the thread runtime's allocator stops the program")
   } else {
     c.expect(code == 134 && err.contains("free(): invalid pointer"), "a String handed back to C's free: the C library ends the program: status ${code}: ${err}")
+  }
+}
+
+// The task pool's own bookkeeping at the C boundary: a trap under 33
+// nested Mutex blocks gives up the gates it held, every one
+// (tests/fixtures/os/held_deep.av), and a callback inside a blocking
+// call that waits keeps no pool run for the rest of the call
+// (tests/fixtures/os/callback_run.av, a pool of one).
+fn pool_cases(c: Checks, compiler: String, root: String, dir: String) {
+  wants = ["held_deep", "callback_run"]
+  outs = ["task trapped: true\nfirst poisoned: true\nfirst lockable: true\n33rd entered by a second holder while held: false\n33rd poisoned: false\n",
+    "round 0 contend false: waiter 1 (1: the setter ran), setter 7\nround 1 contend true: waiter 1 (1: the setter ran), setter 7\nround 2 contend false: waiter 1 (1: the setter ran), setter 7\n"]
+  for i in 0..wants.size {
+    n = wants[i]
+    bin = "${dir}/${n}"
+    c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/${n}.av", bin, "${dir}/${n}.log", ["--cc", "${root}/tests/fixtures/os/${n}.c"]), 0, "${n} compiles")
+    w = "${dir}/${n}-run"
+    mkdir_p(w)
+    _ = run_out("/bin/sh", ["-c", "timeout -s KILL 60 ${bin} > ${w}/out 2> ${w}/err < /dev/null; echo $? > ${w}/status"], "${w}/sh.log")
+    c.eq_int(log_text("${w}/status").strip().to_i() ?? -1, 0, "${n} ends, status 0: ${log_text("${w}/err")}")
+    c.eq_str(log_text("${w}/out"), outs[i], "${n}'s output")
   }
 }
 

@@ -1,0 +1,85 @@
+// A task that nests 33 Mutex `with` blocks and traps back at the
+// outermost one: the gates a thread holds are noted for a trap to give
+// up, and past the 32nd the list once wrapped onto its first slot, so the
+// trap poisoned the 33rd gate (given up already) and left the first one
+// locked for good; a second holder then entered the 33rd while it was
+// held, and the program aborted ("gate unlocked without its lock"). Each
+// Mutex has a recover function, so a lock that finds the poison runs its
+// block. Built with --cc tests/fixtures/os/held_deep.c.
+import std.sync
+
+class Box {
+  inside: Int
+  saw: Int
+}
+
+lib hw {
+  blocking {
+    fun hw_wait(i: Int32, ms: Int32): Int32
+  }
+  fun hw_sleep(ms: Int32)
+  fun hw_set(i: Int32)
+}
+
+fn rec(ms: Array(sync.Mutex(Box)), i: Int, n: Int): Int {
+  ms[i].with((b) {
+    if i + 1 < n {
+      _ = rec(ms, i + 1, n)
+    }
+    if i == 0 {
+      empty: Array(Int) = []
+      b.saw = empty[3]
+    }
+    0
+  })
+}
+
+fn main {
+  sync.set_pool_size(4)
+  ms: Array(sync.Mutex(Box)) = []
+  for i in 0..40 {
+    ms.push(sync.Mutex(Box).new(Box.new(), recover: () { Box.new() }))
+  }
+  t = spawn {
+    rec(ms, 0, 33)
+  }
+  r = t.join() ?? -1
+  puts("task trapped: ${r == -1}")
+  puts("first poisoned: ${ms[0].poisoned()}")
+  // The first Mutex is free again: another task takes it.
+  u = spawn {
+    ms[0].with((b) {
+      b.saw = 1
+    })
+    hw.hw_set(0)
+    1
+  }
+  puts("first lockable: ${hw.hw_wait(0, 5000) == 1}")
+  _ = u.join()
+  // The 33rd Mutex: a holder X, and Y contending while X is inside.
+  x = spawn {
+    ms[32].with((b) {
+      b.inside = 1
+      hw.hw_set(1)
+      hw.hw_sleep(400)
+      b.inside = 0
+    })
+    1
+  }
+  _ = hw.hw_wait(1, 5000)
+  y = spawn {
+    ms[32].with((b) {
+      b.saw = 10 + b.inside
+      hw.hw_set(2)
+    })
+    1
+  }
+  _ = x.join()
+  _ = y.join()
+  // Y's block read X's mark: 11 when it ran while X was inside.
+  seen = ms[32].with((b) {
+    b.saw
+  })
+  puts("33rd entered by a second holder while held: ${seen == 11}")
+  puts("33rd poisoned: ${ms[32].poisoned()}")
+}
