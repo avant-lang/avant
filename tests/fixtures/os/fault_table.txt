@@ -16,14 +16,13 @@
 # A thread the task pool cannot start: with no thread started yet the
 # program ends with the trap below; with one or more started (the fault
 # from the second thread on) it goes on with those (the rows at the end).
-# Left out: the heap's address range refused (`mmap:ENOMEM` of
-# 1 MiB or more from the first call, `real:as=1073741824`), which ends it
-# by abort() with `avant runtime: cannot reserve the heap's address range
-# (1 GiB minimum)` before main: both a fatal error, not yet a trap. The
-# tasks under a 4 GiB address-space limit meet the first of them now and
-# then under the stress and verify modes (the heap's reservation leaves
-# too little room for the pool threads' stacks: the pool's first thread
-# meets the trap below), so their row waits too.
+# The heap's address range refused (`mmap:ENOMEM` or EAGAIN of 1 MiB or
+# more from the first call) stops the program before main with the trap
+# below; under a 1 GiB address-space limit the heap reserves a quarter of
+# it, so an operation that keeps less than about 200 MiB goes on. Left out,
+# until it is fixed: alloc under that limit, which keeps 200 MiB alive in
+# the 256 MiB heap and ends by abort() with `avant runtime: heap
+# reservation exhausted`, a fatal error, not yet a trap.
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -440,6 +439,26 @@ alloc	real:nofile=10	= alloc: ok 200 blocks 209715200 bytes
 alloc	real:nofile=12	= alloc: ok 200 blocks 209715200 bytes
 alloc	real:as=4294967296	= alloc: ok 200 blocks 209715200 bytes
 read	real:as=4294967296	= read: ok 100000 bytes
+alloc	mmap:ENOMEM:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+alloc	mmap:ENOMEM:3+:mib>=1	trap avant runtime: cannot reserve the heap's address range
+alloc	mmap:EAGAIN:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+alloc	mmap:ENOMEM:%3	trap avant runtime: cannot reserve the heap's address range
+tasks	mmap:ENOMEM:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+tasks	mmap:ENOMEM:3+:mib>=1	trap avant runtime: cannot reserve the heap's address range
+tasks	mmap:EAGAIN:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+tasks	mmap:ENOMEM:%3	trap avant runtime: cannot reserve the heap's address range
+read	mmap:ENOMEM:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+read	mmap:ENOMEM:3+:mib>=1	trap avant runtime: cannot reserve the heap's address range
+read	mmap:EAGAIN:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+read	mmap:ENOMEM:%3	trap avant runtime: cannot reserve the heap's address range
+output-big	mmap:ENOMEM:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+output-big	mmap:ENOMEM:3+:mib>=1	trap avant runtime: cannot reserve the heap's address range
+output-big	mmap:EAGAIN:*:mib>=1	trap avant runtime: cannot reserve the heap's address range
+output-big	mmap:ENOMEM:%3	trap avant runtime: cannot reserve the heap's address range
+tasks	real:as=1073741824	= tasks: ok 1799986
+read	real:as=1073741824	= read: ok 100000 bytes
+output-big	real:as=1073741824	= output-big: ok exit 0 out 200000 err 200000
+tasks	real:as=4294967296	= tasks: ok 1799986
 tasks	thread:EAGAIN	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
 tasks	thread:ENOMEM	trap avant runtime: cannot start a thread for the task pool: Cannot allocate memory
 tasks	thread:EPERM	trap avant runtime: cannot start a thread for the task pool: Operation not permitted
