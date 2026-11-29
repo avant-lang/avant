@@ -1,0 +1,121 @@
+# The runtime's trap table: one row per kind of message a program can stop
+# with (`avant runtime: ...` on stderr), checked by
+# tests/cases/test_trap_table.av, which compiles every fixture named here
+# with --debug and with --release, runs it with no arguments, and compares
+# its exit status and the last `avant runtime: ` line of its stderr with
+# the row.
+#
+# Columns, separated by " | ":
+#   kind      a name for the kind of trap
+#   fixture   the program that raises it, or - when no deterministic
+#             program can (the note says why and where it is checked)
+#   status    the program's exit status
+#   message   the text after `avant runtime: `; an @ in it stands for the
+#             position (the traps that write it inside their text); a
+#             message without @ is followed by ` at POSITION` when the
+#             row has a position
+#   debug     the position under --debug: FILE:LINE:COL, FILE:LINE, or
+#             none when the message has no position
+#   release   the same under --release
+#   note      (optional) why the position is what it is
+#
+# Generated code: the trap's site is known, so the message names it.
+overflow | tests/fixtures/scalars/trap_add.av | 1 | integer overflow in add (@) | trap_add.av:5:5 | trap_add.av:5:5 | the function and the check's line and column (the line's checks share one exit)
+overflow-line | tests/fixtures/traps/overflow_line.av | 1 | integer overflow in main (@) | overflow_line.av:9 | overflow_line.av:9 | a line with two checks names the line only
+overflow-u64 | tests/fixtures/scalars/trap_u64.av | 1 | integer overflow in sub (@) | trap_u64.av:4:5 | trap_u64.av:4:5
+overflow-neg | tests/fixtures/scalars/trap_neg.av | 1 | integer overflow in neg (@) | trap_neg.av:4:3 | trap_neg.av:4:3
+overflow-abs | tests/fixtures/traps/abs_overflow.av | 1 | integer overflow | abs_overflow.av:8:9 | abs_overflow.av:8:9 | abs's own check: the operation's position, not the function's form
+div-zero | tests/fixtures/scalars/trap_div.av | 1 | division by zero in div (@) | trap_div.av:5:5 | trap_div.av:5:5
+rem-zero | tests/fixtures/scalars/trap_rem.av | 1 | division by zero in rem (@) | trap_rem.av:6:5 | trap_rem.av:6:5
+bounds | tests/fixtures/heap/trap_index.av | 1 | index 3 out of bounds (size 3) in main (@) | trap_index.av:4:1 | trap_index.av:4:1 | where the function starts: a function's index checks share one exit
+bounds-string | tests/fixtures/strings/trap_index.av | 1 | index 5 out of bounds (size 3) in main (@) | trap_index.av:14:1 | trap_index.av:14:1 | where the function starts
+bounds-loop | tests/fixtures/heap/trap_loop_str.av | 1 | index -1 out of bounds (size 5) in main (@) | trap_loop_str.av:7:1 | trap_loop_str.av:7:1 | where the function starts
+shift | tests/fixtures/scalars/trap_shl.av | 1 | shift amount 64 out of range for Int (0..63) | trap_shl.av:18:10 | trap_shl.av:18:10
+shift-i32 | tests/fixtures/scalars/trap_shl_i32.av | 1 | shift amount 32 out of range for Int32 (0..31) | trap_shl_i32.av:18:12 | trap_shl_i32.av:18:12
+shift-unsigned | tests/fixtures/scalars/trap_shr_u64.av | 1 | shift amount 18446744073709551615 out of range for UInt64 (0..63) | trap_shr_u64.av:18:14 | trap_shr_u64.av:18:14
+to-i-float | tests/fixtures/scalars/trap_to_i_nan.av | 1 | to_i of Float64 nan out of range for Int | trap_to_i_nan.av:16:4 | trap_to_i_nan.av:16:4
+to-i-float-high | tests/fixtures/scalars/trap_to_i_high.av | 1 | to_i of Float64 9223372036854776000.0 out of range for Int | trap_to_i_high.av:18:4 | trap_to_i_high.av:18:4
+convert | tests/fixtures/traps/convert.av | 1 | to_i32 of Int 5000000001 out of range for Int32 | convert.av:7:11 | convert.av:7:11
+convert-unsigned | tests/fixtures/traps/convert_u64.av | 1 | to_u64 of Int -2 out of range for UInt64 | convert_u64.av:7:9 | convert_u64.av:7:9
+byte | tests/fixtures/traps/byte.av | 1 | byte 300 out of range (0..255) | byte.av:8:4 | byte.av:8:4
+negative-array | tests/fixtures/traps/negative_array.av | 1 | Array size -5 is negative | negative_array.av:7:8 | negative_array.av:7:8
+negative-buf | tests/fixtures/traps/negative_buf.av | 1 | Buf size -5 is negative | negative_buf.av:7:10 | negative_buf.av:7:10
+negative-hash | tests/fixtures/traps/negative_hash.av | 1 | Hash capacity -2 is negative | negative_hash.av:7:7 | negative_hash.av:7:7
+c-range | tests/fixtures/traps/c_range.av | 1 | 256 out of range for the C type UInt8 (0..255) | c_range.av:11:18 | c_range.av:11:18
+c-null | tests/fixtures/traps/c_null.av | 1 | C function c.getenv returned NULL for String (declare String?) | c_null.av:9:8 | c_null.av:9:8
+c-enum | tests/fixtures/traps/c_enum.av | 1 | 3 is not a member of Color | c_enum.av:13:9 | c_enum.av:13:9
+exit-status | tests/fixtures/traps/exit_status.av | 1 | exit status 256 out of range (0..255) | exit_status.av:6:7 | exit_status.av:6:7
+expect | tests/fixtures/heap/trap_pop.av | 1 | ns is not empty | trap_pop.av:22:16 | trap_pop.av:22:16
+panic | tests/fixtures/traps/panic.av | 1 | n must be at least 1, got 0 | panic.av:6:5 | panic.av:6:5
+library-precondition | tests/fixtures/threads/sleep_negative.av | 1 | time.sleep_ms(ms) needs ms >= 0, got -1 | sleep_negative.av:7:7 | sleep_negative.av:7:7 | a library's panic names its caller's site
+library-precondition-regex | tests/fixtures/traps/regex_limit_arg.av | 1 | regex.Regex.compile: match_limit must be at least 1 (got 0) | regex_limit_arg.av:8:22 | regex_limit_arg.av:8:22
+const-failure | tests/fixtures/traps/const_failure.av | 1 | the constant port has no value: computed before main, its value is a failure (Nil) | const_failure.av:2:7 | const_failure.av:2:7
+const-trap | tests/fixtures/traps/const_trap.av | 1 | index 3 out of bounds (size 3) in pick (@), computing the constant third (const_trap.av:8:7) before main | const_trap.av:3:1 | const_trap.av:3:1 | a trap while a constant is computed names the constant after its own text
+frozen | tests/fixtures/threads/frozen_trap.av | 1 | push on an array a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the array | frozen_trap.av:88:7 | frozen_trap.av:88:7
+frozen-clear | tests/fixtures/threads/frozen_held_site.av | 1 | clear on an array a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the array | frozen_held_site.av:18:5 | frozen_held_site.av:18:5
+frozen-try-delete-at | tests/fixtures/traps/frozen_try_delete_at.av | 1 | try_delete_at on an array a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the array | frozen_try_delete_at.av:7:9 | frozen_try_delete_at.av:7:9
+frozen-const | tests/fixtures/traps/frozen_const.av | 1 | push on an array a constant holds: a constant's value never changes, at any depth; change a copy (clone()) | frozen_const.av:9:5 | frozen_const.av:9:5
+frozen-const-or-task | tests/fixtures/traps/frozen_const_or_task.av | 1 | push on an array a constant holds or a running task reads: a constant's value never changes, at any depth, and a spawn or .parallel that captured an array keeps it unchanged until the task ends; change a copy (clone()), or join the task before changing the array | frozen_const_or_task.av:12:5 | frozen_const_or_task.av:12:5
+frozen-method-call | tests/fixtures/traps/frozen_call.av | 1 | push on an array while Pos.grow, called on one of its elements, runs: the method changes its receiver, so the array's size and order cannot change until it returns; copy the element, call the method on the copy and store it back | frozen_call.av:24:10 | frozen_call.av:24:10 | the method call's site, not the push's
+receiver-store | tests/fixtures/threads/receiver_store.av | 1 | a store to the receiver of Pos.tally, an element of an array a running task reads: a task started during the call reads the array until it ends; join it before the method changes its receiver | receiver_store.av:17:12 | receiver_store.av:17:12
+walk-reorder | tests/fixtures/traps/walk_reorder.av | 1 | sort of an array while a walk of it at walk_reorder.av:6:3 runs: the walk reads the elements by their positions, so it would read some twice and miss others; reorder it before or after the walk, or walk a copy (dup()) | walk_reorder.av:8:7 | walk_reorder.av:8:7 | the walk's site in the text, the sort's after it
+walk-hash-add | tests/fixtures/traps/walk_hash_add.av | 1 | a key was added to a Hash during its walk, which would miss it: collect the new entries and add them after the walk | walk_hash_add.av:4:3 | walk_hash_add.av:4:3 | the walk's site: the walk finds the change at its next step
+walk-set-add | tests/fixtures/traps/walk_set_add.av | 1 | an element was added to a Set during its walk, which would miss it: collect the new elements and add them after the walk | walk_set_add.av:4:3 | walk_set_add.av:4:3 | the walk's site
+walk-hash-delete | tests/fixtures/traps/walk_hash_delete.av | 1 | a key other than the visited one was deleted from a Hash during its walk (or the Hash was cleared), which walks the entries in place: delete the visited key only, collect the keys and delete them after the walk, or use delete_if | walk_hash_delete.av:4:3 | walk_hash_delete.av:4:3 | the walk's site
+walk-set-delete | tests/fixtures/traps/walk_set_delete.av | 1 | an element other than the visited one was deleted from a Set during its walk (or the Set was cleared), which walks the elements in place: delete the visited element only, collect the elements and delete them after the walk, or use delete_if | walk_set_delete.av:5:3 | walk_set_delete.av:5:3 | the walk's site
+walk-sort-shrink | tests/fixtures/traps/walk_sort_pop.av | 1 | an element was removed from an Array while a sort with a comparator of it ran (a pop or a clear through another name in the comparator), which would leave the sort reading emptied slots: a comparator only compares; sort a copy (sorted) or change the array after the sort | walk_sort_pop.av:15:5 | walk_sort_pop.av:15:5 | the sort's site
+poisoned | tests/fixtures/traps/poisoned.av | 1 | sync.Mutex.with on a poisoned mutex: a task or an HTTP handler trapped while it held this mutex, so its value may be half-changed | poisoned.av:27:8 | poisoned.av:27:8
+parallel | tests/fixtures/threads/parallel_traps.av | 1 | .parallel: 1 of 6 bodies trapped; the first: index 9 out of bounds (size 3) in at (@) | parallel_traps.av:9:1 | parallel_traps.av:9:1 | the first body's trap, its own position inside
+verdict-check | - | - | a proven check failed: WHAT, which ANALYSIS proved impossible (a defect of the compiler, not of the program) | FILE:LINE:COL | FILE:LINE:COL | only a build under AVANT_CHECK_VERDICTS=1 keeps these checks, and only a defect of the compiler fails one; tests/cases/test_verdicts.av checks that the checked build keeps them
+verdict-walk-proof | - | - | sort of an array while a walk of it at FILE:LINE:COL (a proven check failed: the walk proof, ...) runs: ... | FILE:LINE:COL | FILE:LINE:COL | the walk reorder's text with the proof named, kept only where the walk proof dropped the check; a defect of the compiler
+verdict-receiver-hold | - | - | push on an array while NAME (a proven check failed: the types said this call cannot reach the array that holds its receiver, ...), called on one of its elements, runs: ... | FILE:LINE:COL | FILE:LINE:COL | the method call freeze's text with the proof named; a defect of the compiler
+#
+# Inside a runtime function: the runtime is not given the site, so the
+# message names the operation and its values and no position.
+slice | tests/fixtures/heap/trap_slice.av | 1 | slice 2..5 out of range (size 3) | none | none
+slice-search-from | tests/fixtures/strings/trap_search_from.av | 1 | slice 4..3 out of range (size 3) | none | none | a search from past the end traps as the slice s[from..] would
+insert | tests/fixtures/heap/trap_insert.av | 1 | insert at 9 out of range (size 4) | none | none
+byte-runtime | tests/fixtures/traps/byte_runtime.av | 1 | byte 257 out of range (0..255) | none | none
+negative-repeat | tests/fixtures/traps/negative_repeat.av | 1 | repeat count -3 is negative | none | none
+negative-repeat-byte | tests/fixtures/traps/negative_repeat_byte.av | 1 | repeat_byte count -4 is negative | none | none
+precision | tests/fixtures/traps/precision.av | 1 | precision 65 out of range (0..64) | none | none
+sum | tests/fixtures/traps/sum_overflow.av | 1 | integer overflow in sum of an Array(Int) | none | none
+code-point | tests/fixtures/strings/code_point_bad.av | 1 | String.from_code_point: 55296 is not a code point | none | none
+code-points-utf8 | tests/fixtures/strings/code_points_bad.av | 1 | Bytes.code_points needs valid UTF-8 | none | none
+chars-utf8 | tests/fixtures/traps/chars_utf8.av | 1 | String.chars needs valid UTF-8 | none | none
+parse-base | tests/fixtures/traps/str_base.av | 1 | base 41 out of range (2..36) | none | none
+split-limit | tests/fixtures/traps/split_limit.av | 1 | split limit 0 is less than 1 | none | none
+split-empty | tests/fixtures/traps/split_empty.av | 1 | split separator is empty | none | none
+count-empty | tests/fixtures/traps/count_empty.av | 1 | count of an empty pattern | none | none
+replace-empty | tests/fixtures/traps/replace_empty.av | 1 | replace of an empty pattern | none | none
+regex-limit | tests/fixtures/traps/regex_limit.av | 1 | regex.Regex.find: match limit exceeded (PCRE2 error -47) | none | none
+frozen-hash | tests/fixtures/traps/frozen_hash.av | 1 | a store on a hash a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the hash | none | none | the store is the runtime's own
+frozen-hash-const | tests/fixtures/traps/frozen_hash_const.av | 1 | a store on a hash a constant holds: a constant's value never changes, at any depth; change a copy (clone()) | none | none | the store is the runtime's own
+size-ceiling | - | - | String would exceed 2147483647 bytes (also Buf, Array elements, Hash slots; an Array of large elements; an object of N bytes) | none | none | needs gigabytes: tests/cases/test_ceiling.av runs tests/fixtures/ffi/ceiling.av in every mode
+empty-pop | - | - | pop on an empty Array (or shift on an empty Array) | FILE:LINE:COL | FILE:LINE:COL | no program reaches it: pop gives an optional, and the compiler emits no call of this trap
+hash-before-created | - | - | a Hash was used before it was created (or a Hash with a struct key) | none | none | a guard for a C caller's null Hash; Avant code always creates its hashes
+out-of-memory | - | - | out of memory for a Hash value (and the HTTP server's, zlib's state, a method call's freeze) | none | none | needs the system to refuse memory
+heap-reserve | - | - | cannot reserve the heap's address range: the system refused 256 MiB of address space ... | none | none | needs an address-space limit below the heap's reservation
+#
+# The C side of a program.
+gc-root-guard | tests/fixtures/ffi/root_guard.av | 134 | avant_gc_root_begin without avant_gc_enter: the innermost frame is a generated function's frame record, not one this C code opened (call avant_gc_enter first, avant_gc_leave after) | none | none | C code's misuse of the collector's interface, which aborts
+#
+# Faults: the signal handler names the innermost function of the program
+# on the stack and the thread, never a position.
+stack-overflow | tests/fixtures/heap/stack_overflow.av | 1 | stack overflow in depth on the main thread: the calls nest too deep for its 8 MiB stack | none | none
+stack-overflow-method | tests/fixtures/heap/stack_overflow_clone.av | 1 | stack overflow in Node.clone on the main thread: the calls nest too deep for its 8 MiB stack | none | none
+stack-overflow-task | tests/fixtures/threads/stack_overflow_task.av | 1 | stack overflow in depth in a task: the calls nest too deep for a pool worker's 8 MiB stack | none | none
+stack-overflow-c-thread | tests/fixtures/ffi/stack_overflow_thread.av | 1 | stack overflow in depth in a callback on a C thread: the calls nest too deep for its 8 MiB stack | none | none
+stack-overflow-in-c | - | - | stack overflow in deep on the main thread: the calls nest too deep for its 8 MiB stack | none | none | the overflow inside the C library's formatting; tests/cases/test_stack_output.av checks the message and that stdout stays whole
+segfault | - | - | segmentation fault in main on the main thread: address 0x0 is not mapped (a null pointer, most likely in C code) | none | none | status 139 and a core dump where the system keeps one; tests/cases/test_crash_cleanup.av checks it on each kind of thread
+bus-error | - | - | bus error in main on the main thread: address 0x... | none | none | status 135; tests/cases/test_crash_cleanup.av
+arithmetic-fault | - | - | arithmetic fault | none | none | C code's division by zero, status 136; tests/cases/test_crash_cleanup.av
+illegal-instruction | - | - | illegal instruction | none | none | status 132; tests/cases/test_crash_cleanup.av
+#
+# Before main and around the program.
+cpu-level | - | - | this program was built for x86-64-v4 (--cpu=v4), and this CPU has only x86-64-v3: rebuild it with --cpu=v3 (or, built with --cpu=native, the machine's level named) | none | none | needs a CPU below the level the program was built for
+stdout-write | - | - | cannot write to stdout: ERROR | none | none | tests/fixtures/os/stdout_blocked.av with its argument, checked by its test
+threads-flag | - | - | --avant-threads=N: the thread pool's size is --avant-threads=N, N from 1 to MAX | none | none | a wrong value of the program's own flag
+base64-codec | - | - | AVANT_BASE64_CODEC=NAME names no codec this runtime builds (plain, ssse3, sse41, sse42, avx, avx2) | none | none | an internal testing variable; tests/cases/test_base64_paths.av
+entropy | - | - | cannot read the system's entropy (getrandom): ERROR | none | none | needs getrandom to fail
+internal | - | - | internal error: ... (a thaw of an array that is not frozen, a walk's end that is not the innermost mark, ...) | none | none | the runtime's own consistency checks; a defect of the runtime
