@@ -2,6 +2,7 @@ import std.fs
 import std.http
 import std.process
 import std.random
+import std.sync
 import std.time
 
 // One operation of the runtime's operating-system boundary, run by
@@ -216,6 +217,34 @@ fn op(name: String, dir: String): String {
         sum += t.join() ?? -1
       }
       "ok ${sum}"
+    }
+    case "wait-all" {
+      // A pool of two and four tasks that each wait for all four to have
+      // started: two of them start only on threads the pool adds while
+      // the first two wait. With every new thread refused, no task can
+      // end, and the pool's watchdog stops the program.
+      sync.set_pool_size(2)
+      up = sync.Channel(Int).new(0)
+      go = sync.Channel(Int).new(0)
+      hs: Array(JoinHandle(Int)) = []
+      for k in 0..4 {
+        hs.push(spawn {
+          up.send(k)
+          v = go.recv() ?? 0
+          v * 10
+        })
+      }
+      for k in 0..4 {
+        _ = up.recv()
+      }
+      for k in 0..4 {
+        go.send(k + 1)
+      }
+      t = 0
+      for h in hs {
+        t += h.join() ?? 0
+      }
+      "ok ${t}"
     }
     case "list" {
       d = "${dir}/l"

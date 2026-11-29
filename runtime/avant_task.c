@@ -3,6 +3,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -294,6 +295,41 @@ static long pool_starting;
 static long pool_resuming;
 static int pool_warned;
 static __thread int on_worker;
+
+/* The pool's watchdog: a program whose pool cannot grow may wait for
+ * good. When the system refuses the thread a queued task needs (a
+ * process limit, a container's pids.max, no memory for a stack) the pool
+ * goes on with the threads it has (pool_kick), and a queued task waits
+ * for one of them; if every one of them waits on a task that is queued
+ * behind them (four tasks in a pool of two, each waiting for all four),
+ * none ever frees. So while a growth is refused, each wait of a pool
+ * task or a join (on a gate, a task's end, a .parallel) is a timed one
+ * (pool_cond_wait), and each tick looks at the pool: when a task is
+ * queued, no thread is free or starting, every worker waits in one of
+ * those waits (none runs, none is inside a blocking C call or a native
+ * wait of its own, none waits for a run), and none of them has woken and
+ * no task has ended for the watchdog's time, the program stops with a
+ * trap naming the refused growth (pool_watch_trap). The time,
+ * AVANT_POOL_WATCHDOG_MS, is long against any wait a correct program
+ * makes on a loaded machine while the pool is in that state (README);
+ * what can still pass it is a program whose every task waits on its main
+ * thread, which runs or sleeps all that time without a word to them. Off
+ * the refused state the pool pays one load at each such wait, and a
+ * count at each task's end and each worker's wake.
+ *
+ * Under pool_mu: the refusal (its errno; 0: none, cleared by a thread
+ * started or the queue found empty), the pool's moves (a task's or a
+ * body's end, a worker back from a wait), the moves and the time
+ * (CLOCK_MONOTONIC, ms) of the last look that found the pool otherwise,
+ * and the workers inside a blocking C call or a native wait outside the
+ * pool's own. */
+static int pool_refused;
+static uint64_t pool_moves;
+static uint64_t pool_watch_mark;
+static int64_t pool_watch_since;
+static long pool_outside;
+#define POOL_WATCHDOG_MS 60000
+static long pool_watch_ms = -1;
 /* The task, or the .parallel whose body, this thread runs now (a nested
  * spawn counts in it). */
 static __thread AvantTask *cur_task;
@@ -526,6 +562,10 @@ static void pool_kick(void) {
     AVANT_CHAOS_POINT(14);
     err = pthread_create(&th, NULL, worker_main, NULL);
     if (err != 0) {
+      if (!pool_refused) {
+        pool_watch_since = 0;
+      }
+      __atomic_store_n(&pool_refused, err, __ATOMIC_RELAXED);
       /* The system starts no thread now (a process limit, a
        * container's pids.max, no memory for a stack): the pool goes on
        * with the threads it has, which is at least one (ensure_pool);
@@ -543,6 +583,7 @@ static void pool_kick(void) {
     }
     AVANT_CHAOS_POINT(15);
     pthread_detach(th);
+    __atomic_store_n(&pool_refused, 0, __ATOMIC_RELAXED);
     pool_threads++;
     pool_starting++;
     return;
@@ -600,32 +641,43 @@ static void unlink_job(Job *job) {
 }
 
 /* The worker's task is about to wait on a gate (a bucket's mutex may be
- * held: the lock order is bucket, then pool_mu). Once per gate call. */
-static void pool_block(void) {
+ * held: the lock order is bucket, then pool_mu). Once per gate call.
+ * OUTSIDE: the wait is not one of the pool's own (a blocking C call, a
+ * native wait of the program's): the watchdog never stops the program
+ * while a worker is in one. */
+static void pool_block_as(int outside) {
   if (!on_worker || pool_blocked) {
     return;
   }
-  pool_blocked = 1;
+  pool_blocked = 1 + outside;
   AVANT_CHAOS_POINT(0);
   pthread_mutex_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
   pool_running--;
+  pool_outside += outside;
   pool_kick();
   AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
   AVANT_CHAOS_POINT(2);
 }
 
+static void pool_block(void) {
+  pool_block_as(0);
+}
+
 /* The gate call that waited is done (no bucket's mutex held): the task
  * waits for a run, natively, before it goes on. */
 static void pool_resume(void) {
-  if (!pool_blocked) {
+  int was = pool_blocked;
+  if (!was) {
     return;
   }
   pool_blocked = 0;
   AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
+  pool_outside -= was - 1;
+  pool_moves++;
   pool_resuming++;
   while (pool_running >= pool_bound) {
     AVANT_CHAOS_POINT(8);
@@ -640,12 +692,145 @@ static void pool_resume(void) {
   AVANT_CHAOS_POINT(2);
 }
 
+/* The watchdog's time: AVANT_POOL_WATCHDOG_MS, milliseconds from 100
+ * to 86400000, else POOL_WATCHDOG_MS; 0 turns it off. Read once. */
+static long pool_watch_limit(void) {
+  long ms = __atomic_load_n(&pool_watch_ms, __ATOMIC_RELAXED);
+  if (ms < 0) {
+    const char *v = getenv("AVANT_POOL_WATCHDOG_MS");
+    ms = POOL_WATCHDOG_MS;
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && (x == 0 || (x >= 100 && x <= 86400000))) {
+        ms = x;
+      }
+    }
+    __atomic_store_n(&pool_watch_ms, ms, __ATOMIC_RELAXED);
+  }
+  return ms;
+}
+
+static int64_t pool_mono_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* One look at the pool while a growth is refused (pool_mu held): 1 when
+ * it has been stuck for the watchdog's time (the file's comment above),
+ * 0 otherwise; the refusal is dropped once no task is queued. */
+static int pool_watch_due(void) {
+  int64_t now;
+  long limit = pool_watch_limit();
+  if (!pool_refused || limit == 0) {
+    return 0;
+  }
+  if (!queue_head) {
+    __atomic_store_n(&pool_refused, 0, __ATOMIC_RELAXED);
+    return 0;
+  }
+  now = pool_mono_ms();
+  if (pool_idle > 0 || pool_starting > 0 || pool_running > 0 || pool_resuming > 0 || pool_outside > 0 ||
+      pool_moves != pool_watch_mark || pool_watch_since == 0) {
+    pool_watch_mark = pool_moves;
+    pool_watch_since = now;
+    return 0;
+  }
+  /* Stuck at this tick: the thread the queued task needs is asked for
+   * again (a refusal may pass: a process limit's other processes end). */
+  pool_kick();
+  if (!pool_refused) {
+    return 0;
+  }
+  return now - pool_watch_since >= limit;
+}
+
+/* The pool is stuck: the program ends as a trap does (its output first,
+ * its children stopped, status 1). Never a task's trap: the program
+ * cannot go on, whichever task the watchdog's tick came on. Called with
+ * no lock held, the thread running. */
+static __attribute__((noreturn, cold, noinline)) void pool_watch_trap(int err, long threads, long ms) {
+  avant_exit_claim();
+  fflush(stdout);
+  fprintf(stderr,
+          "avant runtime: the task pool cannot start another thread (%s), and every one of its %ld threads has "
+          "waited for %ld ms with a task queued that only a new thread could run: the program cannot go on (the "
+          "system refuses threads: a process limit such as `ulimit -u`, a container's pids.max, or no memory for a "
+          "stack)\n",
+          strerror(err), threads, ms);
+  avant_stop_children();
+  exit(1);
+}
+
+/* A wait of a pool task or a join on CV with M held (M a bucket's mutex,
+ * or pool_mu), the thread running: a native wait, as avant_gc_cond_wait,
+ * which may return without a signal (every caller waits in a loop on its
+ * condition). While a growth is refused, the wait is a timed one whose
+ * ticks look at the pool (pool_watch_due) and go back to waiting without
+ * letting M go, so no signal is missed between two ticks and a tick is
+ * no move of the pool; the wait ends at a signal, or when the refusal
+ * has gone. */
+static __attribute__((noinline, cold)) void pool_cond_wait_watched(pthread_cond_t *cv, pthread_mutex_t *m) {
+  long limit = pool_watch_limit();
+  long tick = limit / 8 < 10 ? 10 : limit / 8 > 1000 ? 1000 : limit / 8;
+  int stop = 0;
+  int err = 0;
+  long threads = 0;
+  avant_gc_native_begin();
+  for (;;) {
+    struct timespec dl;
+    int still;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += tick / 1000;
+    dl.tv_nsec += (tick % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+      dl.tv_sec++;
+      dl.tv_nsec -= 1000000000L;
+    }
+    AVANT_CHAOS_POINT(8);
+    if (pthread_cond_timedwait(cv, m, &dl) != ETIMEDOUT) {
+      break;
+    }
+    AVANT_CHAOS_POINT(9);
+    if (m != &pool_mu) {
+      pthread_mutex_lock(&pool_mu);
+    }
+    stop = pool_watch_due();
+    err = pool_refused;
+    still = err != 0;
+    threads = pool_threads;
+    if (m != &pool_mu) {
+      pthread_mutex_unlock(&pool_mu);
+    }
+    if (stop || !still) {
+      break;
+    }
+  }
+  /* Back to running without M, as the end of a native wait that meets a
+   * collection does, and M taken again as at a collecting entry. */
+  pthread_mutex_unlock(m);
+  avant_gc_native_end();
+  if (stop) {
+    pool_watch_trap(err, threads, limit);
+  }
+  avant_gc_lock(m);
+}
+
+static inline void pool_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m) {
+  if (__builtin_expect(__atomic_load_n(&pool_refused, __ATOMIC_RELAXED) == 0, 1)) {
+    avant_gc_cond_wait(cv, m);
+    return;
+  }
+  pool_cond_wait_watched(cv, m);
+}
+
 /* A task about to wait natively outside a gate (std.process's signal
  * reader blocked on its pipe): it stops counting as running, as in a
  * channel's recv, so a queued task may start; the end waits for a run
  * as a gate's wait does. No lock may be held across the pair. */
 void avant_task_wait_begin(void) {
-  pool_block();
+  pool_block_as(1);
 }
 
 void avant_task_wait_end(void) {
@@ -670,7 +855,7 @@ void avant_task_wait_end(void) {
 static __thread int g_blocking;
 
 void avant_blocking_begin(void) {
-  pool_block();
+  pool_block_as(1);
   AVANT_CHAOS_POINT(12);
   g_blocking = 1;
   avant_gc_native_begin();
@@ -1194,6 +1379,7 @@ static void task_end(AvantTask *t) {
     par = t->parent_par;
     AVANT_CHAOS_POINT(14);
     t->done = 1;
+    pool_moves++;
     hd = (AvantJoinHandle *)t->hroot.obj;
     hd->task = NULL;
     avant_gc_task_root_drop(&t->hroot);
@@ -1218,6 +1404,7 @@ static void task_end(AvantTask *t) {
 
 /* A .parallel body is done (pool_mu held). */
 static void par_end(ParDone *par) {
+  pool_moves++;
   if (--par->remaining == 0) {
     AVANT_CHAOS_POINT(10);
     pthread_cond_signal(&par->cv);
@@ -1386,9 +1573,10 @@ static void worker_wait(pthread_cond_t *cv, int (*done)(void *), void *what) {
   pool_kick();
   while (!done(what)) {
     AVANT_CHAOS_POINT(8);
-    avant_gc_cond_wait(cv, &pool_mu);
+    pool_cond_wait(cv, &pool_mu);
     AVANT_CHAOS_POINT(9);
   }
+  pool_moves++;
   pool_resuming++;
   while (pool_running >= pool_bound) {
     AVANT_CHAOS_POINT(8);
@@ -1616,7 +1804,7 @@ avant_int avant_join(void *handle) {
   while ((t = hd->task) != NULL) {
     t->waiters++;
     AVANT_CHAOS_POINT(8);
-    avant_gc_cond_wait(&t->done_cv, &pool_mu);
+    pool_cond_wait(&t->done_cv, &pool_mu);
     AVANT_CHAOS_POINT(9);
     join_woke(t);
   }
@@ -1714,7 +1902,7 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
   } else {
     while (done.remaining > 0) {
       AVANT_CHAOS_POINT(8);
-      avant_gc_cond_wait(&done.cv, &pool_mu);
+      pool_cond_wait(&done.cv, &pool_mu);
       AVANT_CHAOS_POINT(9);
     }
   }
@@ -2080,7 +2268,7 @@ static int gate_lock_park(void **objp, uint64_t off) {
     e->lock_waiters++;
     pool_block();
     AVANT_CHAOS_POINT(8);
-    avant_gc_cond_wait(&e->lock_cv, &b->mu);
+    pool_cond_wait(&e->lock_cv, &b->mu);
     AVANT_CHAOS_POINT(9);
     e->lock_waiters--;
     gate_settle(b, e, gate_word(*objp, off));
@@ -2345,7 +2533,7 @@ void avant_gate_wait(void *obj, uint64_t off) {
   }
   pool_block();
   AVANT_CHAOS_POINT(8);
-  avant_gc_cond_wait(&e->cond_cv, &b->mu);
+  pool_cond_wait(&e->cond_cv, &b->mu);
   AVANT_CHAOS_POINT(9);
   e->cond_waiters--;
   gate_settle(b, e, gate_word(obj, off));

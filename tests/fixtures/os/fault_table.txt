@@ -6,7 +6,7 @@
 # `real:stdout=/dev/full`: stdout on a full device).
 # Columns, separated by tabs: OP, RULE, what the run must give:
 #   = LINE    the program's last line on stderr, exactly (DIR is the
-#             run's directory, PORT a port it chose)
+#             run's directory)
 #   ~ CLASS   only its class: error (an error value), ok (the operation
 #             went on past the fault), trap, or any of them, where the
 #             order of the calls between threads decides
@@ -16,6 +16,10 @@
 # A thread the task pool cannot start: with no thread started yet the
 # program ends with the trap below; with one or more started (the fault
 # from the second thread on) it goes on with those (the rows at the end).
+# When every thread it has waits on a task only a new thread could run
+# (wait-all: four tasks in a pool of two, each waiting for all four) and
+# every new thread is refused, its watchdog stops the program with the
+# trap below; the test runs every row with AVANT_POOL_WATCHDOG_MS=1000.
 # The heap's address range refused (`mmap:ENOMEM` or EAGAIN of 1 MiB or
 # more from the first call) stops the program before main with the trap
 # below; under a 1 GiB address-space limit the heap reserves a quarter of
@@ -478,3 +482,7 @@ http	thread:EAGAIN:2+	= http: ok served: 200 200 200
 http	thread:ENOMEM:2+	= http: ok served: 200 200 200
 http	thread:EAGAIN:3+	= http: ok served: 200 200 200
 tasks	real:nproc=1	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
+wait-all	thread:EAGAIN:3+	trap avant runtime: the task pool cannot start another thread (Resource temporarily unavailable), and every one of its 2 threads has waited for 1000 ms
+wait-all	thread:ENOMEM:3+	trap avant runtime: the task pool cannot start another thread (Cannot allocate memory), and every one of its 2 threads has waited for 1000 ms
+wait-all	thread:EAGAIN:3	= wait-all: ok 100
+wait-all	thread:EAGAIN:4	= wait-all: ok 100
