@@ -1,0 +1,134 @@
+// A threaded cell in Avant alone (tests/cases/test_heap_tasks.av runs it,
+// under ThreadSanitizer too): tasks that share no object meet the heap's
+// own words. Two tasks grow the heap (large texts kept, so new chunks are
+// committed and the heap's peak rises, each thread's allocated bytes
+// joining the program's count) while two others store references into
+// their own large old buffers (a pointer buffer of Strings by the
+// runtime's element store, an element buffer of structs by the generated
+// barrier and a field store in place): every such store's barrier reads
+// the committed size, which the growing threads' commits change, and each
+// thread's allocation settles its bytes into the shared count. Each task
+// checks its own values; run with no arguments it prints "ok". Under
+// AVANT_GC_STRESS=1, where every allocation collects, the rounds are
+// fewer (the same shapes, a few seconds).
+import std.gc
+import std.process
+
+class Node {
+  next: Node?
+}
+
+struct Entry {
+  name: String
+  n: Int
+}
+
+fn junk(n: Int): Int {
+  t = 0
+  for i in 0..n {
+    x = Node.new()
+    if _ = x.next {
+      t += 2
+    } else {
+      t += 1
+    }
+  }
+  t
+}
+
+// Keeps up to KEEP texts of 64 KiB and more (large objects: the heap
+// grows by chunks), dropping the oldest when full, so the heap's peak
+// keeps moving.
+fn grower(id: Int, rounds: Int, keep: Int): JoinHandle(Int) {
+  spawn {
+    big: Array(String) = []
+    t = 0
+    for r in 0..rounds {
+      big.push("g${id}.${r}".repeat(16384 + (r % 7) * 1024))
+      if big.size > keep {
+        big.delete_at(0)
+      }
+      t += big.size + junk(16) % 2
+    }
+    t
+  }
+}
+
+// A large buffer made in the task and made old (two complete
+// collections), then ROUNDS stores into it while the growers commit.
+fn strings(rounds: Int): JoinHandle(Int) {
+  spawn {
+    n = 6000
+    xs: Array(String) = []
+    for i in 0..n {
+      xs.push("x${i}")
+    }
+    gc.collect()
+    gc.collect()
+    bad = 0
+    for r in 0..rounds {
+      j = (r * 13) % n
+      xs[j] = "v${r}"
+      if xs[j] != "v${r}" {
+        bad += 1
+      }
+      if junk(4) == 0 {
+        bad += 1
+      }
+    }
+    bad
+  }
+}
+
+fn entries(rounds: Int): JoinHandle(Int) {
+  spawn {
+    n = 3000
+    es: Array(Entry) = []
+    for i in 0..n {
+      es.push(Entry { name: "e${i}", n: i })
+    }
+    gc.collect()
+    gc.collect()
+    bad = 0
+    for r in 0..rounds {
+      j = (r * 7) % n
+      es[j] = Entry { name: "v${r}", n: j }
+      es[j].name = "w${r}"
+      if es[j].n != j || es[j].name != "w${r}" {
+        bad += 1
+      }
+      if junk(4) == 0 {
+        bad += 1
+      }
+    }
+    bad
+  }
+}
+
+fn main {
+  bad = 0
+  rounds = 3
+  stores = 20000
+  grows = 400
+  if (process.env("AVANT_GC_STRESS") ?? "").size > 0 {
+    rounds = 1
+    stores = 6000
+    grows = 160
+  }
+  for round in 0..rounds {
+    g1 = grower(1, grows, 48)
+    g2 = grower(2, grows, 48)
+    s = strings(stores)
+    e = entries(stores)
+    bad += s.join() ?? 1
+    bad += e.join() ?? 1
+    if (g1.join() ?? 0) <= 0 || (g2.join() ?? 0) <= 0 {
+      bad += 1
+    }
+  }
+  if bad == 0 {
+    puts("ok")
+  } else {
+    puts("bad ${bad}")
+  }
+}

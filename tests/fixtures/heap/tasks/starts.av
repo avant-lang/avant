@@ -1,0 +1,159 @@
+// A threaded cell in Avant alone (tests/cases/test_heap_tasks.av runs it,
+// under ThreadSanitizer too): a task looks up the start bit of an object
+// another thread made (a pin block, which finds the object's start; a
+// store through a struct method's receiver, an element of a buffer the
+// other thread copied, which finds the buffer's start) while the thread
+// that made it allocates right after it, in the same block and often the
+// same start word: objects of the inline sequence (a class's
+// constructor), of the runtime's allocation (a text it makes) and past a
+// line (the overflow block). Run with no arguments it prints "ok".
+import std.sync
+
+class Node {
+  next: Node?
+  k: Int
+}
+
+struct Entry {
+  name: String
+  n: Int
+
+  fn rename(s: String) {
+    self.name = s
+  }
+}
+
+fn text(c: String, n: Int): String {
+  c.repeat(n)
+}
+
+// One round: S is made, a task pins it (its start looked up) while this
+// thread allocates beside it.
+fn round(r: Int, long: Bool): Int {
+  n = 2 + r % 5
+  if long {
+    n = 300 + r % 64
+  }
+  s = text("s", n)
+  h = spawn {
+    t = 0
+    for k in 0..24 {
+      pin(s) {
+        t += s.size
+      }
+    }
+    t
+  }
+  keep: Array(Node) = []
+  texts: Array(String) = []
+  for k in 0..12 {
+    nd = Node.new()
+    nd.k = k
+    keep.push(nd)
+    texts.push(text("u", n + k))
+  }
+  got = h.join() ?? 0
+  bad = 0
+  for k in 0..12 {
+    if keep[k].k != k || texts[k] != text("u", n + k) {
+      bad += 1
+    }
+  }
+  if got != 24 * n {
+    bad += 1
+  }
+  bad
+}
+
+// Texts past a line streamed to a task, each pinned there while this
+// thread makes the next one: once the hole cannot hold one, they follow
+// each other in the overflow block.
+fn stream(r: Int): Int {
+  ch = sync.Channel(String).new(64)
+  h = spawn {
+    t = 0
+    for k in 0..40 {
+      if x = ch.recv() {
+        pin(x) {
+          t += x.size
+        }
+      }
+    }
+    t
+  }
+  want = 0
+  for k in 0..40 {
+    x = text("o", 300 + (r + k) % 16)
+    want += x.size
+    if !ch.send(x) {
+      puts("never")
+    }
+  }
+  got = h.join() ?? 0
+  if got != want {
+    return 1
+  }
+  0
+}
+
+// Buffers of structs sent to a task (a send copies an array, on the
+// sending thread), whose elements the task renames in place (a store
+// through a struct method's receiver: the buffer's start is looked up
+// by the element's address) while this thread allocates after them.
+fn renames(r: Int): Int {
+  ch = sync.Channel(Array(Entry)).new(8)
+  h = spawn {
+    t = 0
+    for k in 0..16 {
+      if es = ch.recv() {
+        for i in 0..es.size {
+          es[i].rename("r${i}")
+        }
+        for i in 0..es.size {
+          if es[i].name == "r${i}" {
+            t += 1
+          }
+        }
+      }
+    }
+    t
+  }
+  want = 0
+  keep: Array(Node) = []
+  for k in 0..16 {
+    es: Array(Entry) = []
+    m = 3 + (r + k) % 6
+    for i in 0..m {
+      es.push(Entry { name: "e${i}", n: i })
+    }
+    want += m
+    if !ch.send(es) {
+      puts("never")
+    }
+    for i in 0..8 {
+      keep.push(Node.new())
+    }
+  }
+  got = h.join() ?? 0
+  if got != want || keep.size != 128 {
+    return 1
+  }
+  0
+}
+
+fn main {
+  bad = 0
+  for r in 0..160 {
+    bad += round(r, false)
+    bad += round(r, true)
+  }
+  for r in 0..60 {
+    bad += stream(r)
+    bad += renames(r)
+  }
+  if bad == 0 {
+    puts("ok")
+  } else {
+    puts("bad ${bad}")
+  }
+}

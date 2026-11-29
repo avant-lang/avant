@@ -1,0 +1,95 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The threaded cells written in Avant alone (tests/fixtures/heap/tasks/):
+// in each, two or more tasks meet a word the collector's mutator paths
+// change without a common lock (a header's flag bits, a large buffer's
+// cards, a block's start words, the committed size, the allocated bytes,
+// the safepoint poll's flag) with no C of the program's own and no call of
+// a runtime entry by name: what an ordinary program does reaches them. The
+// heap matrix's threaded cells (test_heap_atomic.av) reach the same words
+// with a C partner calling the runtime's entries; these show which of them
+// two tasks of Avant code meet by themselves.
+//
+// Each program is compiled (--debug) and run, to exit 0, print exactly
+// "ok" and write nothing on stderr: in the environment the suite gives it
+// (under every collector pass of the suite), and with no collector
+// environment outside also under AVANT_GC_VERIFY=1, AVANT_GC_STRESS=1 and
+// AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16. Under an instrumented runtime
+// (AVANT_RUNTIME_SANITIZE, as tools/san-suite.sh thread runs this file)
+// they run once, in the suite's environment: there the race detector is
+// the check, and a collection at every allocation would only shorten the
+// windows in which two threads meet.
+//
+// Its cost: three programs, three compiles and twelve runs, about 15 s of
+// wall time here (the stress runs are the longest); under
+// ThreadSanitizer about a minute.
+
+fn test_heap_tasks(c: Checks, compiler: String, root: String, dir: String) {
+  tdir = "${root}/tests/fixtures/heap/tasks"
+  progs = ["results", "growth", "starts"]
+  jobs: Array(HJob) = []
+  for p in progs {
+    jobs.push(compile_job_flags("", compiler, "${tdir}/${p}.av", "${dir}/${p}", "${dir}/${p}.log", []))
+  }
+  run_waves(jobs)
+  for k in 0..progs.size {
+    c.eq_int(jobs[k].code, 0, "${progs[k]}.av: compiles")
+  }
+  modes = [""]
+  sanitized = (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0
+  if gc_env_outer("").size == 0 && !sanitized {
+    modes.push("AVANT_GC_VERIFY=1")
+    modes.push("AVANT_GC_STRESS=1")
+    modes.push("AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16")
+  }
+  runs: Array(HJob) = []
+  keys: Array(String) = []
+  for p in progs {
+    for k in 0..modes.size {
+      key = "${p}.m${k}"
+      keys.push(key)
+      envs = ""
+      if modes[k].size > 0 {
+        envs = "env -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE -u AVANT_YOUNG_MB -u AVANT_NURSERY ${modes[k]} "
+      }
+      runs.push(HJob.new("/bin/sh", ["-c", "cd ${dir} && exec ${envs}./${p} > ${key}.out 2> ${key}.err < /dev/null"], "${dir}/${key}.sh.log"))
+    }
+  }
+  run_waves(runs)
+  i = 0
+  for p in progs {
+    for k in 0..modes.size {
+      key = keys[i]
+      what = "${p}"
+      if modes[k].size > 0 {
+        what = "${p} under ${modes[k]}"
+      }
+      c.eq_int(runs[i].code, 0, "${what}: exit 0")
+      c.eq_str(fs.read("${dir}/${key}.out") ?? "", "ok\n", "${what}: ok")
+      c.eq_str(fs.read("${dir}/${key}.err") ?? "", "", "${what}: no stderr (no verifier report)")
+      i += 1
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_heap_tasks.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_heap_tasks(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}
