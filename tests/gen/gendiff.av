@@ -230,7 +230,11 @@ fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
   if v = process.env("GEN_RUN_LIMIT"), v.size > 0 {
     limit = v.to_i() ?? limit
   }
-  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ${vmem}cd \"$(dirname \"$1\")\" && timeout -k 5 ${limit} \"$@\" > \"$o\" 2> \"$e\""
+  // Each output file is capped at 32 MiB (ulimit -f, in 512-byte blocks):
+  // a generated program prints kilobytes, and one that a defect under test
+  // sends into an endless print loop is stopped by SIGXFSZ (a crash), not
+  // left to fill the disk with gigabytes per side.
+  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ulimit -f 65536; ${vmem}cd \"$(dirname \"$1\")\" && timeout -k 5 ${limit} \"$@\" > \"$o\" 2> \"$e\""
   st = sh(script, [o, e, bin])
   s.status = st
   s.out = read_or(o)
