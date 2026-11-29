@@ -154,6 +154,34 @@
 #error "CARD_SHIFT above 10: a chunk's card slice would not be whole pages"
 #endif
 #define CARD_SIZE (1u << CARD_SHIFT)
+/* The heap's geometry above is the collector's own, and some of its names
+ * are common: <linux/fs.h> defines BLOCK_SIZE as 1024, other system
+ * headers PAGE_SIZE and PAGE_SHIFT. A system header included after this
+ * one would replace a value with no warning (none is given for a system
+ * header), and every unit that read it would see a wrong heap. So each
+ * name is final: with clang a later definition of one is an error, in a
+ * system header too. */
+#ifdef __clang__
+#pragma clang final(ALIGN)
+#pragma clang final(LINE_SHIFT)
+#pragma clang final(BLOCK_SHIFT)
+#pragma clang final(CHUNK_SHIFT)
+#pragma clang final(LINE_SIZE)
+#pragma clang final(LINES_PER_BLOCK)
+#pragma clang final(BLOCK_SIZE)
+#pragma clang final(CHUNK_SIZE)
+#pragma clang final(BLOCKS_PER_CHUNK)
+#pragma clang final(START_WORDS)
+#pragma clang final(PAGE_SHIFT)
+#pragma clang final(PAGE_SIZE)
+#pragma clang final(PAGES_PER_CHUNK)
+#pragma clang final(PAGE_WORDS)
+#pragma clang final(CHUNK_START_WORDS)
+#pragma clang final(LOS_LIMIT)
+#pragma clang final(CARD_SHIFT)
+#pragma clang final(CARD_SIZE)
+#pragma clang diagnostic error "-Wfinal-macro"
+#endif
 #define SCALAR_LOS_MIN 6144
 _Static_assert(SCALAR_LOS_MIN == AVANT_GC_BYTES_LARGE, "avant_gc.h's large Bytes size is SCALAR_LOS_MIN");
 /* The default young budget: 4 MiB, chosen among 4, 8 and 16 MiB on the
