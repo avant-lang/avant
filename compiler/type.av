@@ -675,14 +675,34 @@ pub class Ty {
       }
       return buf.to_s()
     }
+    // A message shows the success members first, then the failures, nil
+    // last, as a program writes the union (`Int | E`, `String | IoError |
+    // Nil`); the bare form keeps the members' own order, which keys and
+    // symbols read.
     buf = Buf.new()
-    i = 0
-    while i < self.members.size {
-      if i > 0 {
-        buf.push_str(" | ")
+    n = 0
+    for pass in 0..3 {
+      for m in self.members {
+        // The bare form in one pass; a message's passes the successes,
+        // the failures marked Error, then nil.
+        keep = pass == 0
+        if q {
+          rank = 0
+          if m.is_nil() {
+            rank = 2
+          } else if m.error_mark {
+            rank = 1
+          }
+          keep = rank == pass
+        }
+        if keep {
+          if n > 0 {
+            buf.push_str(" | ")
+          }
+          buf.push_str(m.show_as(q))
+          n += 1
+        }
       }
-      buf.push_str(self.members[i].show_as(q))
-      i += 1
     }
     buf.to_s()
   }
