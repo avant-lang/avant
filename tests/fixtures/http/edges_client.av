@@ -1,0 +1,93 @@
+import std.http
+import std.ws
+import std.fs
+import std.gc
+import std.process
+import std.time
+
+// The clients of tests/cases/test_http_edges.av, one per mode. Without
+// arguments (the run goldens) it says so and stops.
+//
+//   after_close PORT  ws.connect to a peer (tests/fixtures/http/edges_peer.py)
+//                     that sends its close frame and then goes on sending;
+//                     the client takes the close and waits 3 s
+//   head PORT         http.get of a response whose head never ends
+//   thread_fail PORT  20 ws.connect calls to a port nobody listens on (the
+//                     test fails every thread start): how many descriptors
+//                     they left open
+//   lookup MARK       a task's http.get of a name whose lookup the shim
+//                     tests/fixtures/http/slow_resolve.c holds for 4 s
+//                     (it writes MARK when the lookup starts); meanwhile
+//                     the main thread collects, and says how long that took
+
+fn open_fds: Int {
+  if names = fs.list("/proc/self/fd") {
+    return names.size
+  }
+  -1
+}
+
+fn main: Int {
+  a = process.args()
+  if a.size < 3 {
+    puts("edges_client: a mode and its argument")
+    return 0
+  }
+  mode = a[1]
+  arg = a[2]
+  if mode == "after_close" {
+    if c = ws.connect("ws://127.0.0.1:${arg}/x", 5000) {
+      if got = c.recv(5000) {
+        puts("a message")
+      } else e {
+        puts("closed")
+      }
+      time.sleep_ms(3000)
+      c.close()
+    } else e {
+      puts("connect failed: ${e}")
+    }
+  } else if mode == "head" {
+    t0 = now_ms()
+    if r = http.get("http://127.0.0.1:${arg}/head", false, 20000) {
+      puts("status ${r.status}")
+    } else e {
+      puts("${e}")
+    }
+    eprint("took ${now_ms() - t0} ms\n")
+  } else if mode == "thread_fail" {
+    before = open_fds()
+    failed = 0
+    for i in 0..20 {
+      if c = ws.connect("ws://127.0.0.1:${arg}/x", 2000) {
+        c.close()
+      } else e {
+        failed += 1
+      }
+    }
+    puts("failed ${failed}, descriptors lost ${open_fds() - before}")
+  } else if mode == "lookup" {
+    t = spawn {
+      if r = http.get("http://slow.invalid:80/", false, 30000) {
+        "answered ${r.status}"
+      } else e {
+        "${e}"
+      }
+    }
+    waited = 0
+    while !fs.exists(arg) && waited < 1000 {
+      time.sleep_ms(10)
+      waited += 1
+    }
+    t0 = now_ms()
+    gc.collect()
+    took = now_ms() - t0
+    got = t.join() ?? "the task trapped"
+    if took < 2000 {
+      puts("collected at once; then ${got}")
+    } else {
+      puts("collected after ${took} ms; then ${got}")
+    }
+  }
+  0
+}

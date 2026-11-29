@@ -1,0 +1,141 @@
+import harness
+import std.fs
+import std.process
+
+// The HTTP server's and clients' edges, each a defect that had no test:
+// a WebSocket connection the server had failed kept every byte the peer
+// sent after it; a task's send by id landed inside a frame the loop
+// thread had begun on the wire; a close by id could shut the socket down
+// before its close frame was queued; a close refused for a full queue
+// could never be sent; sends after the peer reset the connection were
+// reported sent; at the connection limit a request waiting for a task's
+// answer was dropped before idle connections; a loop whose thread did not
+// start kept its share of the port's connections; the WebSocket client
+// kept every byte a server sent after its close frame, and leaked its
+// socket when its thread could not start; the client's fetch had no
+// bound on a response head; a host lookup held every other thread's
+// collection. The servers are tests/fixtures/http/edges_server.av and
+// the clients tests/fixtures/http/edges_client.av, driven by the
+// byte-level peer tests/fixtures/http/edges_peer.py, which prints one
+// line per mode; the thread failures come from the fault shim
+// tests/fixtures/os/fault_shim.c, the slow lookup from
+// tests/fixtures/http/slow_resolve.c. The modes run at once; about 15 s,
+// most of it the order round and the slow lookup.
+
+fn peer(root: String, work: String, mode: String, bin: String, n: Int, preload: String, fault: String): String {
+  log = "${work}/peer-${mode}.log"
+  args: Array(String) = []
+  args.push("120")
+  args.push("/usr/bin/python3")
+  args.push("-I")
+  args.push("${root}/tests/fixtures/http/edges_peer.py")
+  args.push(mode)
+  args.push(bin)
+  args.push(work)
+  args.push("${n}")
+  if preload.size > 0 {
+    args.push(preload)
+    args.push(fault)
+  }
+  _ = run_out("/usr/bin/timeout", args, log)
+  text = fs.read(log) ?? ""
+  // The mode's line; anything else the peer printed (a traceback) is
+  // kept for the message.
+  for line in text.split("\n") {
+    if line.starts_with("${mode}=") {
+      return line
+    }
+  }
+  text
+}
+
+fn build_shim(root: String, work: String, src: String, so: String): Int {
+  args: Array(String) = []
+  args.push("cc")
+  args.push("-shared")
+  args.push("-fPIC")
+  args.push("-O1")
+  args.push("-o")
+  args.push(so)
+  args.push("${root}/${src}")
+  args.push("-ldl")
+  run_out("/usr/bin/env", args, "${so}.cclog") ?? -1
+}
+
+fn client(work: String, bin: String, mode: String, arg: String, preload: String, env: String): String {
+  log = "${work}/client-${mode}.log"
+  args: Array(String) = []
+  args.push("60")
+  args.push("/usr/bin/env")
+  args.push("LD_PRELOAD=${preload}")
+  args.push(env)
+  args.push(bin)
+  args.push(mode)
+  args.push(arg)
+  status = run_out("/usr/bin/timeout", args, log) ?? -1
+  text = fs.read(log) ?? ""
+  "${text.strip()} (status ${status})"
+}
+
+fn test_http_edges(c: Checks) {
+  c.suite("tests/cases/test_http_edges.av")
+  root = avant_test_root()
+  compiler = process.env("AVANT_COMPILER") ?? ""
+  if compiler.size == 0 {
+    c.expect(false, "AVANT_COMPILER is set for the HTTP edges test")
+    return
+  }
+  work = scratch_dir()
+  server = "${work}/edges_server.bin"
+  cl = "${work}/edges_client.bin"
+  fault_so = "${work}/fault_shim.so"
+  slow_so = "${work}/slow_resolve.so"
+  builds = spawn {
+    compile_av(compiler, "${root}/tests/fixtures/http/edges_client.av", cl, "${work}/edges_client.clog")
+  }
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/http/edges_server.av", server, "${work}/edges_server.clog"), 0, "the edges server fixture compiles")
+  c.eq_int(builds.join() ?? -1, 0, "the edges client fixture compiles")
+  c.eq_int(build_shim(root, work, "tests/fixtures/os/fault_shim.c", fault_so), 0, "the fault shim builds")
+  c.eq_int(build_shim(root, work, "tests/fixtures/http/slow_resolve.c", slow_so), 0, "the slow-lookup shim builds")
+
+  // Each round is a task: the lines are compared once all have ended.
+  flood = spawn { peer(root, work, "flood", server, 64, "", "") }
+  order = spawn { peer(root, work, "order", server, 40, "", "") }
+  close_id = spawn { peer(root, work, "close_id", server, 400, "", "") }
+  close_full = spawn { peer(root, work, "close_full", server, 0, "", "") }
+  reset = spawn { peer(root, work, "reset", server, 0, "", "") }
+  evict = spawn { peer(root, work, "evict", server, 0, "", "") }
+  loops = spawn { peer(root, work, "loops", server, 40, fault_so, "thread:EAGAIN:1") }
+  after_close = spawn { peer(root, work, "after_close", cl, 64, "", "") }
+  head = spawn { peer(root, work, "head", cl, 16, "", "") }
+  thread_fail = spawn { client(work, cl, "thread_fail", "1", fault_so, "AVANT_FAULT=thread:EAGAIN") }
+  mark = "${work}/lookup.mark"
+  lookup = spawn { client(work, cl, "lookup", mark, slow_so, "AVANT_TEST_LOOKUP_MARK=${mark}") }
+
+  // A frame past max_message fails the connection with 1009; the 64 MiB
+  // the peer then sends were all kept by the server.
+  c.eq_str(flood.join() ?? "trapped", "flood=close 1009; held little", "a failed WebSocket connection drops what the peer sends after the failure")
+  // The loop thread's 4 MiB answers while a task sends by id: a task's
+  // frame landed inside an answer begun on the wire.
+  c.eq_str(order.join() ?? "trapped", "order=every frame whole", "a task's send by id never lands inside a frame the loop thread has begun")
+  c.eq_str(close_id.join() ?? "trapped", "close_id=400 of 400 with a close frame", "a close by id from a task sends its close frame before the stream ends")
+  c.eq_str(close_full.join() ?? "trapped", "close_full=first close: sent; second close: the WebSocket connection is closed; frames [(2, 33554432), (8, 5)]", "a close while the send queue is full is queued, after the message")
+  closed = "the WebSocket connection is closed"
+  c.eq_str(reset.join() ?? "trapped", "reset=after the reset: ${closed}; ${closed}; ${closed}; ${closed}; ${closed};; close handler: 1006", "sends after the peer reset the connection answer closed")
+  c.eq_str(evict.join() ?? "trapped", "evict=D HTTP/1.1 200 OK root; A HTTP/1.1 200 OK slow; B closed; C HTTP/1.1 200 OK root", "at the connection limit the longest idle connection makes room, not one waiting for a later answer")
+  c.eq_str(loops.join() ?? "trapped", "loops=40 of 40 answered", "a loop whose thread did not start takes no connection")
+  c.eq_str(after_close.join() ?? "trapped", "after_close=closed; held little", "the WebSocket client drops what a server sends after its close frame")
+  c.eq_str(head.join() ?? "trapped", "head=the response head from 127.0.0.1:PORT is larger than 16384 bytes", "the client stops at a response head past 16384 bytes")
+  c.eq_str(thread_fail.join() ?? "trapped", "failed 20, descriptors lost 0 (status 0)", "ws.connect whose thread cannot start closes its socket")
+  c.eq_str(lookup.join() ?? "trapped", "collected at once; then could not connect to slow.invalid:80 (status 0)", "a task's host lookup does not hold another thread's collection")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_http_edges(c)
+  c.finish()
+}
