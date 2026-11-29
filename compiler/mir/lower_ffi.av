@@ -87,18 +87,16 @@ pub fn (lw: MirLower) clayout_layout(t: Ty, loc: Location): Int {
   id = lw.lw_b.note_layout(name, mlk_clayout, none, nonames)
   fields: Array(Int) = []
   names: Array(String) = []
-  j = 0
-  while j < t.fields.size {
-    ft = -1
-    if t.fields[j].ty.is_carray() {
-      ft = lw.carray_mty(t.fields[j].ty, loc)
+  for field in t.fields {
+    ft = if field.ty.is_carray() {
+      lw.carray_mty(field.ty, loc)
     } else {
-      ft = lw.field_mty(t.fields[j].ty, loc)
+      lw.field_mty(field.ty, loc)
     }
-    if t.fields[j].ty.c_scalar > 0 {
-      ft = lw.c_scalar_mty(t.fields[j].ty.c_scalar)
+    if field.ty.c_scalar > 0 {
+      ft = lw.c_scalar_mty(field.ty.c_scalar)
     }
-    if t.fields[j].ty.is_enum() {
+    if field.ty.is_enum() {
       // C's int: read through enum_from_c, written through
       // enum_to_c.
       ft = mt_i32
@@ -107,8 +105,7 @@ pub fn (lw: MirLower) clayout_layout(t: Ty, loc: Location): Int {
       return -1
     }
     fields.push(ft)
-    names.push(t.fields[j].name)
-    j += 1
+    names.push(field.name)
   }
   lw.lw_busy[name] = 0
   lw.lw_m.types.set_fields(id, fields, names)
@@ -203,11 +200,10 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         o = lw.cb_pointer(a, cs.params[i])
       } else if a.kind == ex_unary && a.op == tk_amp {
         via = blocking && b.types.traced(lw.lw_m.types.pointee(ps[i]))
-        cell = 0
-        if via {
-          cell = lw.out_cell_native(a, cs.params[i], ps[i])
+        cell = if via {
+          lw.out_cell_native(a, cs.params[i], ps[i])
         } else {
-          cell = lw.out_cell(a, cs.params[i], ps[i])
+          lw.out_cell(a, cs.params[i], ps[i])
         }
         if lw.failed() {
           return zero
@@ -220,10 +216,7 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
             cells_via.push(-1)
           }
           outs.push(x)
-          ck = 0
-          if inner = cs.params[i].inner {
-            ck = inner.c_scalar
-          }
+          ck = if inner = cs.params[i].inner { inner.c_scalar } else { 0 }
           out_ks.push(ck)
         }
         lw.at(a.loc)
@@ -316,10 +309,7 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       nops1: Array(MOperand) = []
       b.call(-1, "avant_blocking_begin", nops1)
     }
-    dest = -1
-    if ret != mt_void {
-      dest = b.temp(ret)
-    }
+    dest = if ret != mt_void { b.temp(ret) } else { -1 }
     st = b.call(dest, e.callee, args)
     if b.module.externs[x].sig != sig {
       st.sig = sig
@@ -347,10 +337,10 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         b.assign(b.pl(d2), b.rv_use(b.copy_local(dest)))
         dest = d2
       }
-      b.call(-1, "avant_blocking_release", lw.one(b.copy_local(mark)))
+      b.call(-1, "avant_blocking_release", [b.copy_local(mark)])
     }
-    for k in 0..cells.size {
-      lw.out_back(cells[k], outs[k], out_ks[k], cells_via[k], e.loc)
+    for k, cell in cells {
+      lw.out_back(cell, outs[k], out_ks[k], cells_via[k], e.loc)
     }
     if dest < 0 {
       return zero
@@ -449,24 +439,19 @@ pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOp
     pt = cs.params[i]
     if !pt.is_fn() && b.types.is_refkind(ps[i]) {
       wb = 0
-      t = pt
-      if r = mir_opt_ref(pt) {
-        t = r
-      }
+      t = if r = mir_opt_ref(pt) { r } else { pt }
       if t.is_array() || t.is_buf() {
         wb = 1
       }
       a = mir_bare_copy(args[i])
       if a >= 0 {
-        b.call(-1, f, lw.two(b.copy_local(a), b.c_i32(wb)))
+        b.call(-1, f, [b.copy_local(a), b.c_i32(wb)])
       }
     }
     i += 1
   }
-  k = 0
-  while k < aggs.size {
-    lw.blocking_agg_pins(b.pl(aggs[k]), agg_tys[k], f, loc, 0)
-    k += 1
+  for k, agg in aggs {
+    lw.blocking_agg_pins(b.pl(agg), agg_tys[k], f, loc, 0)
   }
 }
 
@@ -477,18 +462,16 @@ pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Locati
   if depth > 16 {
     return
   }
-  k = 0
-  while k < t.fields.size {
-    ft = t.fields[k].ty
+  for k, field in t.fields {
+    ft = field.ty
     if lw.c_ret_string(ft) {
       fty = lw.ty_at(ft, loc, "a C argument's field")
       v = b.temp(fty)
       b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
-      b.call(-1, f, lw.two(b.copy_local(v), b.c_i32(0)))
+      b.call(-1, f, [b.copy_local(v), b.c_i32(0)])
     } else if ft.is_struct() {
       lw.blocking_agg_pins(b.field(p, k), ft, f, loc, depth + 1)
     }
-    k += 1
   }
 }
 
@@ -562,9 +545,8 @@ pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth:
   if depth > 16 {
     return
   }
-  k = 0
-  while k < t.fields.size {
-    ft = t.fields[k].ty
+  for k, field in t.fields {
+    ft = field.ty
     fp = b.field(p, k)
     if lw.c_ret_string(ft) {
       v = b.temp(lw.ty_at(ft, loc, "a C result's field"))
@@ -573,7 +555,6 @@ pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth:
     } else if ft.is_struct() {
       lw.c_strings_owned_in(fp, ft, loc, depth + 1)
     }
-    k += 1
   }
 }
 
@@ -590,10 +571,7 @@ pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth:
 // takes the string as it is and reads a view's bytes itself, so its call
 // stays one that never collects.
 pub fn (lw: MirLower) c_string_arg(o: MOperand, ty: Int, runtime: Bool): MOperand {
-  f = "avant_str_c_arg"
-  if runtime {
-    f = "avant_str_flat"
-  }
+  f = if runtime { "avant_str_flat" } else { "avant_str_c_arg" }
   args: Array(MOperand) = []
   args.push(o)
   lw.call_to(ty, f, args)
@@ -611,7 +589,7 @@ pub fn (lw: MirLower) str_flat_if_view(val: MOperand, ty: Int): Int {
   v0 = lw.hold(val, ty)
   res = b.temp(ty)
   b.assign(b.pl(res), b.rv_use(b.copy_local(v0)))
-  t = lw.call_to(mt_i32, "avant_str_view_test", lw.one(b.copy_local(v0)))
+  t = lw.call_to(mt_i32, "avant_str_view_test", [b.copy_local(v0)])
   isv = lw.tmp(mt_bool, b.rv_cmp(mop_ne, t, b.c_i32(0)))
   bv = b.block()
   join = b.block()
@@ -619,7 +597,7 @@ pub fn (lw: MirLower) str_flat_if_view(val: MOperand, ty: Int): Int {
   b.at(bv)
   v1 = b.temp(ty)
   b.assign(b.pl(v1), b.rv_use(b.copy_local(v0)))
-  b.call(res, "avant_str_flat", lw.one(b.copy_local(v1)))
+  b.call(res, "avant_str_flat", [b.copy_local(v1)])
   b.goto(join)
   b.at(join)
   res
@@ -649,9 +627,8 @@ pub fn (lw: MirLower) c_strings_out_in(p: MPlace, t: Ty, runtime: Bool, loc: Loc
   if depth > 16 {
     return
   }
-  k = 0
-  while k < t.fields.size {
-    ft = t.fields[k].ty
+  for k, field in t.fields {
+    ft = field.ty
     if lw.c_ret_string(ft) {
       fty = lw.ty_at(ft, loc, "a C argument's field")
       v = b.temp(fty)
@@ -660,7 +637,6 @@ pub fn (lw: MirLower) c_strings_out_in(p: MPlace, t: Ty, runtime: Bool, loc: Loc
     } else if ft.is_struct() {
       lw.c_strings_out_in(b.field(p, k), ft, runtime, loc, depth + 1)
     }
-    k += 1
   }
 }
 
@@ -685,10 +661,7 @@ pub fn (lw: MirLower) cb_pointer(arg: Expr, fty: Ty): MOperand {
   target = ""
   lam = false
   if arg.kind == ex_lambda {
-    t = fty
-    if at = arg.ty {
-      t = at
-    }
+    t = if at = arg.ty { at } else { fty }
     target = arg.resolved
     if !target.starts_with("av.") {
       base = lw.lw_cl.base
@@ -731,18 +704,16 @@ pub fn (lw: MirLower) lower_cb_thunks {
     cb = lw.lw_ffi.cbs[i]
     lw.begin_at(cb.loc)
     ps: Array(Int) = []
-    j = 0
-    while j < cb.fty.members.size {
-      if cb.fty.members[j].is_enum() {
+    for member in cb.fty.members {
+      if member.is_enum() {
         // C's int, checked on the way in.
         ps.push(mt_i32)
-      } else if cb.fty.members[j].c_scalar > 0 {
+      } else if member.c_scalar > 0 {
         // C's width, converted exactly to its Avant view on the way in.
-        ps.push(lw.c_scalar_mty(cb.fty.members[j].c_scalar))
+        ps.push(lw.c_scalar_mty(member.c_scalar))
       } else {
-        ps.push(lw.ty_at(cb.fty.members[j], cb.loc, "a C callback parameter"))
+        ps.push(lw.ty_at(member, cb.loc, "a C callback parameter"))
       }
-      j += 1
     }
     ret = mt_void
     if r = cb.fty.inner {
@@ -759,10 +730,7 @@ pub fn (lw: MirLower) lower_cb_thunks {
     }
     j = 0
     while j <= ps.size {
-      t = ret
-      if j < ps.size {
-        t = ps[j]
-      }
+      t = if j < ps.size { ps[j] } else { ret }
       if b.types.kind(t) == mk_agg {
         lw.refuse(cb.loc, "a C callback with a value of type ${b.types.text(t)} (a struct, union or fn value by value is passed by the C ABI only in calls into C)")
         return
@@ -776,10 +744,7 @@ pub fn (lw: MirLower) lower_cb_thunks {
     // is linked only once the thread runs, and makes the thread native
     // again after it. Any other program's thunk is the `#cb` function.
     split = lw.lw_syms.declares_blocking()
-    body_sym = cb.sym
-    if split {
-      body_sym = "${cb.sym}_body"
-    }
+    body_sym = if split { "${cb.sym}_body" } else { cb.sym }
     cbf = b.begin_fn(body_sym, b.sig(ps, ret, false), lw.mloc(cb.loc), "callback")
     // C calls it, on any thread: its frame registers a thread C started
     // and returns it to running (gc.av's first-frame rule).
@@ -867,18 +832,10 @@ pub fn (lw: MirLower) lower_cb_rejoin(cb: MirCb, ps: Array(Int), ret: Int, body_
   none: Array(MOperand) = []
   was = b.temp(mt_i32)
   b.call(was, "avant_blocking_cb_enter", none)
-  args: Array(MOperand) = []
-  j = 0
-  while j < ps.size {
-    args.push(b.copy_local(j + 1))
-    j += 1
-  }
-  d = -1
-  if ret != mt_void {
-    d = b.temp(ret)
-  }
+  args: Array(MOperand) = Array(MOperand).new(ps.size, (j) { b.copy_local(j + 1) })
+  d = if ret != mt_void { b.temp(ret) } else { -1 }
   b.call(d, body_sym, args)
-  b.call(-1, "avant_blocking_cb_leave", lw.one(b.copy_local(was)))
+  b.call(-1, "avant_blocking_cb_leave", [b.copy_local(was)])
   if d >= 0 {
     b.assign(b.pl(0), b.rv_use(b.copy_local(d)))
   }
@@ -934,18 +891,23 @@ pub fn (lw: MirLower) to_c_scalar(v: MOperand, k: Int, loc: Location): MOperand 
   b.assign(b.pl(x), b.rv_use(v))
   lo = -128
   hi = 127
-  if k == cs_int16 {
-    lo = -32768
-    hi = 32767
-  } else if k == cs_uint8 {
-    lo = 0
-    hi = 255
-  } else if k == cs_uint16 {
-    lo = 0
-    hi = 65535
-  } else if k == cs_uint32 {
-    lo = 0
-    hi = 4294967295
+  switch k {
+    case cs_int16 {
+      lo = -32768
+      hi = 32767
+    }
+    case cs_uint8 {
+      lo = 0
+      hi = 255
+    }
+    case cs_uint16 {
+      lo = 0
+      hi = 65535
+    }
+    case cs_uint32 {
+      lo = 0
+      hi = 4294967295
+    }
   }
   c1 = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), lw.int_const(vt, lo)))
   c2 = lw.tmp(mt_bool, b.rv_cmp(mop_le, b.copy_local(x), lw.int_const(vt, hi)))
@@ -955,7 +917,7 @@ pub fn (lw: MirLower) to_c_scalar(v: MOperand, k: Int, loc: Location): MOperand 
   if vt != mt_i64 {
     x64 = lw.tmp(mt_i64, b.rv_cast(b.copy_local(x), mt_i64))
   }
-  lw.trap_close(ok, "avant_trap_c_range", lw.two(x64, b.c_i32(k)), loc)
+  lw.trap_close(ok, "avant_trap_c_range", [x64, b.c_i32(k)], loc)
   lw.tmp(nt, b.rv_cast(b.copy_local(x), nt))
 }
 
@@ -1162,12 +1124,12 @@ pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
     sig = b.sig(ps, mt_u64, false)
     x = b.extern_c("strnlen", sig)
     n = b.temp(mt_u64)
-    st = b.call(n, "strnlen", lw.two(b.copy_local(a), b.c_u64(rt.count)))
+    st = b.call(n, "strnlen", [b.copy_local(a), b.c_u64(rt.count)])
     if b.module.externs[x].sig != sig {
       st.sig = sig
     }
     n64 = lw.tmp(mt_int, b.rv_cast(b.copy_local(n), mt_int))
-    return lw.call_to(mt_str, "avant_str_from_c", lw.two(b.copy_local(a), n64))
+    return lw.call_to(mt_str, "avant_str_from_c", [b.copy_local(a), n64])
   }
   lw.refuse(e.loc, "this C array's text")
   b.c_i32(0)
@@ -1204,7 +1166,7 @@ pub fn (lw: MirLower) lower_from_c(e: Expr, what: String): MOperand {
   targs: Array(MOperand) = []
   targs.push(b.str_const("${what}.from_c needs a length of 0 or more and, for a length above 0, a pointer that is not NULL"))
   lw.trap_close(ok, "avant_trap_expect", targs, e.loc)
-  lw.call_to(mt_str, "avant_str_from_c", lw.two(b.copy_local(p), b.copy_local(n)))
+  lw.call_to(mt_str, "avant_str_from_c", [b.copy_local(p), b.copy_local(n)])
 }
 
 // A reference-carrying value stored into a C-layout field (the old
@@ -1296,7 +1258,7 @@ pub fn (lw: MirLower) lower_pin(st: Stmt) {
         k = lw.var_find(e.ident, ty)
         if k >= 0 {
           fv = b.temp(ty)
-          b.call(fv, "avant_str_flat", lw.one(v))
+          b.call(fv, "avant_str_flat", [v])
           b.assign(b.pl(k), b.rv_use(b.copy_local(fv)))
           v = b.copy_local(k)
         }
@@ -1348,10 +1310,7 @@ pub fn (lw: MirLower) unpin(h: Int) {
     // A `Mutex.with` block's lock, its mutex in local -2 - h
     // (lower_task.av lower_mutex_with).
     m = -2 - h
-    gi = 0
-    if g = lw.lw_ffi.with_gate.get(m) {
-      gi = g
-    }
+    gi = if g = lw.lw_ffi.with_gate.get(m) { g } else { 0 }
     lw.lw_b.call(-1, "avant_gate_unlock", lw.gate_args(m, gi))
     return
   }
@@ -1469,10 +1428,7 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
   if flags.kind == ex_int && flags.int_bits <= 2147483647 {
     fv = flags.int_bits.to_i()
   } else if flags.kind == ex_bool {
-    fv = 0
-    if flags.bool_val {
-      fv = 1
-    }
+    fv = if flags.bool_val { 1 } else { 0 }
     if t = flags.ty {
     } else {
       flags.ty = ty_bool()
@@ -1481,17 +1437,11 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
   if fv < 0 {
     return nil
   }
-  rid = 0
-  if id = lw.lw_prog.re2c_ids.get(re2c_key(pat.value_str, fv)) {
-    rid = id
-  }
+  rid = if id = lw.lw_prog.re2c_ids.get(re2c_key(pat.value_str, fv)) { id } else { 0 }
   if rid <= 0 {
     return nil
   }
-  groups = 0
-  if rid <= lw.lw_prog.re2c_groups.size {
-    groups = lw.lw_prog.re2c_groups[rid - 1]
-  }
+  groups = if rid <= lw.lw_prog.re2c_groups.size { lw.lw_prog.re2c_groups[rid - 1] } else { 0 }
   if sym = lw.lw_fn_syms.get("regex_from_re2c") {
     b = lw.lw_b
     args: Array(MOperand) = []
@@ -1558,7 +1508,7 @@ pub fn (lw: MirLower) enum_from_c(v: MOperand, t: Ty, loc: Location): MOperand {
     b.at(bad)
   }
   x64 = lw.tmp(mt_i64, b.rv_cast(b.copy_local(x), mt_i64))
-  lw.trap_close(ok, "avant_trap_enum", lw.two(x64, b.str_const(t.show())), loc)
+  lw.trap_close(ok, "avant_trap_enum", [x64, b.str_const(t.show())], loc)
   et = mir_enum_ty(t)
   if et == mt_i32 {
     return b.copy_local(x)

@@ -257,10 +257,7 @@ pub fn (checker_self: Checker) type_is_visible(name: String, from_mod: String, q
 }
 
 pub fn (checker_self: Checker) lib_is_visible(name: String, from_mod: String): Bool {
-  owner = from_mod
-  if o = checker_self.lib_mod.get(name) {
-    owner = o
-  }
+  owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
   if owner == from_mod {
     return true
   }
@@ -492,10 +489,7 @@ pub fn left_prelude_text(name: String): String {
   }
   spelled = moved_io_name(name)
   if spelled.size > 0 {
-    mod = "std.fs"
-    if spelled.starts_with("process.") {
-      mod = "std.process"
-    }
+    mod = if spelled.starts_with("process.") { "std.process" } else { "std.fs" }
     return "${name} is now ${spelled}: import ${mod}"
   }
   ""
@@ -577,10 +571,7 @@ pub fn (checker_self: Checker) fail_ambiguous_call(loc: Location, name: String, 
     defs.push_str("${mods[k]}.${name}")
     calls.push_str("${mods[k]}.${name}()")
   }
-  both = "both"
-  if mods.size > 2 {
-    both = "all"
-  }
+  both = if mods.size > 2 { "all" } else { "both" }
   checker_self.fail(loc, "${plain}: ${defs.to_s()} ${both} match; write ${calls.to_s()}")
 }
 
@@ -588,7 +579,7 @@ pub fn (checker_self: Checker) fail_ambiguous_call(loc: Location, name: String, 
 // a call's candidates, under the name the call wrote.
 pub fn (checker_self: Checker) sigs_text(shown: String, cands: Array(FuncSig)): String {
   b = Buf.new()
-  for k in 0..cands.size {
+  for k, cand in cands {
     if k > 0 {
       if k == cands.size - 1 {
         b.push_str(" and ")
@@ -596,7 +587,7 @@ pub fn (checker_self: Checker) sigs_text(shown: String, cands: Array(FuncSig)): 
         b.push_str(", ")
       }
     }
-    b.push_str(checker_self.sig_text(shown, cands[k]))
+    b.push_str(checker_self.sig_text(shown, cand))
   }
   b.to_s()
 }
@@ -627,7 +618,7 @@ pub fn (checker_self: Checker) fail_ambiguous_method(loc: Location, shown: Strin
   if mods.size > 1 {
     mods.sort (a, b) { str_lt(a, b) }
     defs = Buf.new()
-    for k in 0..mods.size {
+    for k, mod in mods {
       if k > 0 {
         if k == mods.size - 1 {
           defs.push_str(" and ")
@@ -635,7 +626,7 @@ pub fn (checker_self: Checker) fail_ambiguous_method(loc: Location, shown: Strin
           defs.push_str(", ")
         }
       }
-      defs.push_str(mods[k])
+      defs.push_str(mod)
     }
     checker_self.fail(loc, "ambiguous call to ${shown}: the methods of modules ${defs.to_s()} ${checker_self.both_word(mods.size)} match, and a method call cannot name its module; call it from a module that imports only one of them")
     return
@@ -736,10 +727,7 @@ pub fn (checker_self: Checker) clash_message(name: String, from_mod: String): St
     }
   }
   if id = checker_self.lib_names.get(name), checker_self.lib_is_visible(name, from_mod) {
-    owner = from_mod
-    if o = checker_self.lib_mod.get(name) {
-      owner = o
-    }
+    owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
     kinds.push("a lib")
     mods.push(owner)
   }
@@ -801,10 +789,7 @@ pub fn (checker_self: Checker) clash_unqualified(name: String, from_mod: String)
     ti += 1
   }
   if id = checker_self.lib_names.get(name), checker_self.lib_is_visible(name, from_mod) {
-    owner = from_mod
-    if o = checker_self.lib_mod.get(name) {
-      owner = o
-    }
+    owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
     origins.push("lib:${owner}")
   }
   fn_mods = Hash(String, Int).new()
@@ -1155,10 +1140,8 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
   }
   saved = checker_self.current_module
   arg_tys: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
-    arg_tys.push(checker_self.check_call_arg(expr.args[i]))
-    i += 1
+  for arg in expr.args {
+    arg_tys.push(checker_self.check_call_arg(arg))
   }
   checker_self.call_mod = mod
   matched = checker_self.match_func(expr.callee, arg_tys, none, expr.loc, checker_self.int_literal_flags(expr.args))
@@ -1297,18 +1280,12 @@ pub fn module_last_name(m: String): String {
 pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
   root = expr
   if root.kind == ex_call {
-    if r = root.receiver {
-      root = r
-    } else {
-      return
-    }
+    r = root.receiver ?? return
+    root = r
   }
   while root.kind == ex_field {
-    if o = root.object {
-      root = o
-    } else {
-      return
-    }
+    o = root.object ?? return
+    root = o
   }
   if root.kind != ex_name || root.type_args.size > 0 || root.ident.size == 0 {
     return
@@ -1340,8 +1317,8 @@ pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
 pub fn moved_io_name(name: String): String {
   olds = ["file_read", "file_write", "dir_list", "file_exists", "dir_exists", "dir_walk", "process_run", "argv", "env_get"]
   news = ["fs.read(path)", "fs.write(path, body)", "fs.list(path)", "fs.exists(path)", "fs.is_dir(path)", "fs.walk(path)", "process.run(program, args)", "process.args()", "process.env(name)"]
-  for i in 0..olds.size {
-    if olds[i] == name {
+  for i, old in olds {
+    if old == name {
       return news[i]
     }
   }

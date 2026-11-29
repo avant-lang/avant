@@ -248,12 +248,14 @@ rl t --time-identical; rc=$?
 say rounds-identical-timed $? "rc=$rc $(tail -3 "$ri/t.log" | tr '\n' ';')"
 
 # 4c. --reuse-base: a record of two sides, then sessions that reuse its
-# base. The record's spread is widened by hand (0.001 to 0.5 s) so the
-# drift rows' verdict does not depend on this machine's noise: with the
-# base's drift program as before it is within, and the other task is timed
-# on the head alone, its base runs the record's; with the drift program
-# made 1 s slower (the same bytes, a delay file it reads) it is a drift,
-# and the whole base is timed again. Another RUN_JS refuses the reuse.
+# base. The record's spread is widened by hand (0.001 s to 0.5 s, or to ten
+# times the longest wall the record's own runs took when the machine's load
+# made them longer) so the drift rows' verdict does not depend on this
+# machine's noise: with the base's drift program as before it is within, and
+# the other task is timed on the head alone, its base runs the record's;
+# with the drift program made a second slower than the spread's top (the
+# same bytes, a delay file it reads) it is a drift, and the whole base is
+# timed again. Another RUN_JS refuses the reuse.
 rb=$w/rb
 for sd in base head; do
   mkdir -p "$rb/$sd/0"
@@ -268,16 +270,21 @@ rr() { # OUT FLAGS...
     --cpu-tolerance 1 --max-involuntary 100000 --max-outside 100 "$@" < /dev/null > "$rb/$o.log" 2>&1
 }
 rr rec; rc0=$?
+# The spread's top: 0.5 s, or ten times the longest wall the record's own runs of the drift program took (they
+# do nothing, so their wall is the machine's cost of starting a process: on a loaded machine it is the load's,
+# and a fixed top would put a run of nothing beyond it). The drift case's delay is then a whole second above it.
+mw=$(cat "$rb"/rec/raw/round-*/base--fake_one.run | awk -F'\t' '$1 == "wall_ns" && $2 + 0 > m { m = $2 + 0 } END { printf "%d", m }')
+hi=$((mw * 10)); [ "$hi" -lt 500000000 ] && hi=500000000
 for k in 1 2 3; do
   f=$rb/rec/raw/round-$k/base--fake_one.run
-  [ $k = 1 ] && sed -i 's/^wall_ns\t.*/wall_ns\t1000000/' "$f"; [ $k = 3 ] && sed -i 's/^wall_ns\t.*/wall_ns\t500000000/' "$f"
+  [ $k = 1 ] && sed -i 's/^wall_ns\t.*/wall_ns\t1000000/' "$f"; [ $k = 3 ] && sed -i "s/^wall_ns\t.*/wall_ns\t$hi/" "$f"
 done
 rr ok --reuse-base "$rb/rec" --drift Fake::One; rc=$?
 [ $rc0 -eq 0 ] && [ $rc -eq 0 ] && grep -q '^Fake::One	.*	within$' "$rb/ok/drift.tsv" && grep -q '^reused	' "$rb/ok/raw/round-2/base--fake_two.run" \
   && grep -q 'base reuse: from .* for 1 tasks, drift rows Fake::One' "$rb/ok/session.txt" && [ -e "$rb/ok/raw/round-2/head--fake_two.run" ] \
   && [ -e "$rb/ok/raw/round-2/base--fake_one.run" ] && ! grep -q '^reused' "$rb/ok/raw/round-2/base--fake_one.run" && grep -q '^Base reuse' "$rb/ok/rounds.md"
 say rounds-reuse-within $? "rc=$rc0/$rc $(tail -3 "$rb/ok.log" | tr '\n' ';')"
-echo 1 > "$rb/delay"
+echo $((hi / 1000000000 + 1)) > "$rb/delay"
 rr drift --reuse-base "$rb/rec" --drift Fake::One; rc=$?
 [ $rc -eq 0 ] && grep -q '	DRIFT$' "$rb/drift/drift.tsv" && [ -e "$rb/drift/raw/round-2/base--fake_two.run" ] && ! grep -q '^reused' "$rb/drift/raw/round-2/base--fake_two.run" \
   && grep -q 'whole base is timed again' "$rb/drift/session.txt"

@@ -325,9 +325,10 @@ pub fn (checker_self: Checker) spell_method(fnn: Function) {
   if fnn.lazy || fnn.shown_name.size > 0 {
     return
   }
-  pt = "T"
-  if fnn.params.size == 1 && fnn.params[0].type.name.size > 0 {
-    pt = fnn.params[0].type.name
+  pt = if fnn.params.size == 1 && fnn.params[0].type.name.size > 0 {
+    fnn.params[0].type.name
+  } else {
+    "T"
   }
   if fnn.name == "==" {
     checker_self.fail(fnn.loc, "fn == is spelled equals: write fn equals(other: ${pt}): Bool: == calls it")
@@ -797,12 +798,16 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
     return checker_self.t_bool()
   }
   if checker_self.resolve_compare(expr, left, right, "<") {
-    if op == tk_greater {
-      expr.op_form = op_swap
-    } else if op == tk_less_eq {
-      expr.op_form = op_swap + op_not
-    } else if op == tk_greater_eq {
-      expr.op_form = op_not
+    switch op {
+      case tk_greater {
+        expr.op_form = op_swap
+      }
+      case tk_less_eq {
+        expr.op_form = op_swap + op_not
+      }
+      case tk_greater_eq {
+        expr.op_form = op_not
+      }
     }
   }
   checker_self.t_bool()

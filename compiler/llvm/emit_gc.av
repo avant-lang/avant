@@ -99,13 +99,11 @@ pub fn ll_gc_frame_layout(e: LlEmit, f: MFunc) {
   }
   name = "@__avant_frame_map.${e.frame_maps.size}"
   text = "${name} = private unnamed_addr constant { i64, [${roots.size} x i32] } { i64 ${roots.size}, [${roots.size} x i32] ["
-  j = 0
-  while j < roots.size {
+  for j, root in roots {
     if j > 0 {
       text = text + ", "
     }
-    text = text + "i32 ${roots[j]}"
-    j += 1
+    text = text + "i32 ${root}"
   }
   e.frame_maps.push(text + "] }, align 8")
   e.frame_desc = "ptr getelementptr (i8, ptr ${name}, i64 2)"
@@ -137,8 +135,8 @@ pub fn ll_shadow_slots(e: LlEmit, f: MFunc) {
     return
   }
   any = false
-  for i in 0..f.locals.size {
-    ok = i < e.frame_at.size && e.frame_at[i] >= 0 && f.valid_local(i) && e.llt(f.locals[i].ty) == "ptr"
+  for i, local in f.locals {
+    ok = i < e.frame_at.size && e.frame_at[i] >= 0 && f.valid_local(i) && e.llt(local.ty) == "ptr"
     e.shadow.push(ok)
     if ok {
       any = true
@@ -695,10 +693,7 @@ pub fn ll_alloc(e: LlEmit, callee: String, args: Array(MOperand), birth: Bool): 
   e.used_alloc_globals = true
   e.need_intrinsic("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
   shared = e.m.shared
-  limit = "@avant_gc_limit"
-  if shared {
-    limit = "@avant_gc_limit_mt"
-  }
+  limit = if shared { "@avant_gc_limit_mt" } else { "@avant_gc_limit" }
   bump = e.tmp()
   e.line("${bump} = load ptr, ptr @avant_gc_bump, align 8")
   lim = e.tmp()
@@ -1043,13 +1038,17 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
   v = e.value(args[1])
   et = "ptr"
   esz = "8"
-  if name == "avant_array_push_i32" {
-    et = "i32"
-    esz = "4"
-  } else if name == "avant_array_push_i64" {
-    et = "i64"
-  } else if name == "avant_array_push_slot" {
-    esz = v
+  switch name {
+    case "avant_array_push_i32" {
+      et = "i32"
+      esz = "4"
+    }
+    case "avant_array_push_i64" {
+      et = "i64"
+    }
+    case "avant_array_push_slot" {
+      esz = v
+    }
   }
   slot_form = name == "avant_array_push_slot"
   isn = e.tmp()
@@ -1161,10 +1160,7 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
   a = e.value(args[0])
   ptr_form = name == "avant_array_pop_ptr"
-  esz = "8"
-  if !ptr_form {
-    esz = e.value(args[1])
-  }
+  esz = if !ptr_form { e.value(args[1]) } else { "8" }
   isn = e.tmp()
   e.line("${isn} = icmp eq ptr ${a}, null")
   test = e.part("arrhas")

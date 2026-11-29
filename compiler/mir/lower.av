@@ -43,9 +43,8 @@ pub class MirLowered {
   pub module: MModule
   pub err: String = ""
 
-  fn initialize(m: MModule, err: String) {
+  fn initialize(m: MModule, self.err) {
     self.module = m
-    self.err = err
   }
 }
 
@@ -54,9 +53,7 @@ pub class MirLam {
   pub expr: Expr
   pub sym: String = ""
 
-  fn initialize(expr: Expr, sym: String) {
-    self.expr = expr
-    self.sym = sym
+  fn initialize(self.expr, self.sym) {
   }
 }
 
@@ -95,12 +92,7 @@ pub class MirCb {
   pub lambda: Bool = false
   pub loc: Location
 
-  fn initialize(sym: String, target: String, fty: Ty, lambda: Bool, loc: Location) {
-    self.sym = sym
-    self.target = target
-    self.fty = fty
-    self.lambda = lambda
-    self.loc = loc
+  fn initialize(self.sym, self.target, self.fty, self.lambda, self.loc) {
   }
 }
 
@@ -190,11 +182,7 @@ pub class MirTask {
   pub par: Bool = false
   pub index: Int = 0
 
-  fn initialize(expr: Expr, sym: String, par: Bool, index: Int) {
-    self.expr = expr
-    self.sym = sym
-    self.par = par
-    self.index = index
+  fn initialize(self.expr, self.sym, self.par, self.index) {
   }
 }
 
@@ -272,27 +260,27 @@ pub class MirLower {
   lw_avant_root: String = ""
   lw_std_base: String = ""
   lw_err: String = ""
-  pub lw_fn_syms: Hash(String, String)
+  pub lw_fn_syms: Hash(String, String) = Hash(String, String).new()
   // A constructor's resolved name (`ty_owned_symbol(t, "new")`) to its
   // class's index in lw_prog.classes (inline constructors).
-  pub lw_ctor_cls: Hash(String, Int)
-  pub lw_vars: Hash(String, Int)
+  pub lw_ctor_cls: Hash(String, Int) = Hash(String, Int).new()
+  pub lw_vars: Hash(String, Int) = Hash(String, Int).new()
   // The arguments of the calls being lowered whose defaults may name an
   // earlier parameter: each hidden name (ast arg_frame_name) with the
   // operand lowered for that argument, innermost call last.
-  pub lw_arg_names: Array(String)
-  pub lw_arg_ops: Array(MOperand)
-  pub lw_heads: Array(Int)
-  pub lw_exits: Array(Int)
+  pub lw_arg_names: Array(String) = []
+  pub lw_arg_ops: Array(MOperand) = []
+  pub lw_heads: Array(Int) = []
+  pub lw_exits: Array(Int) = []
   // The lambdas in parentheses a builtin inlines whose body returns
   // (Block.returns), innermost last: where a `return` goes on (the end
   // of that run of the body), the local its value goes to (-1 for none),
   // that value's type, and the pins open when the body began
   // (lower_block.av lam_open).
-  pub lw_lam_ends: Array(Int)
-  pub lw_lam_slots: Array(Int)
-  pub lw_lam_tys: Array(Ty)
-  pub lw_lam_pins: Array(Int)
+  pub lw_lam_ends: Array(Int) = []
+  pub lw_lam_slots: Array(Int) = []
+  pub lw_lam_tys: Array(Ty) = []
+  pub lw_lam_pins: Array(Int) = []
   pub lw_ret: Int = 0
   pub lw_main: Bool = false
   pub lw_fn_loc: Location
@@ -300,9 +288,9 @@ pub class MirLower {
   pub lw_self_struct: Bool = false
   pub lw_self_name: String = ""
   pub lw_self_ty: Ty? = nil
-  pub lw_busy: Hash(String, Int)
-  pub lw_pend_struct: Array(String)
-  pub lw_pend_elems: Array(Int)
+  pub lw_busy: Hash(String, Int) = Hash(String, Int).new()
+  pub lw_pend_struct: Array(String) = []
+  pub lw_pend_elems: Array(Int) = []
   pub lw_ret_ty: Ty? = nil
   pub lw_all: Array(Function)
   // How many plain functions of a module, and how many methods of an
@@ -321,10 +309,10 @@ pub class MirLower {
   // the call cannot reach it), by site and name (lower_fn.av
   // prewalk_hold).
   pub lw_hold_verdicts: Hash(String, Bool) = Hash(String, Bool).new()
-  pub lw_cl: MirClosures
-  pub lw_ffi: MirFfi
-  pub lw_task: MirTasks
-  pub lw_cov: MirCov
+  pub lw_cl: MirClosures = MirClosures.new()
+  pub lw_ffi: MirFfi = MirFfi.new()
+  pub lw_task: MirTasks = MirTasks.new()
+  pub lw_cov: MirCov = MirCov.new()
 
   fn initialize(program: Program, symbols: SymbolTable, root_dir: String, avant_root: String) {
     self.lw_m = mir_module(mir_module_part(program.root_module))
@@ -334,28 +322,8 @@ pub class MirLower {
     self.lw_root_dir = root_dir
     self.lw_avant_root = avant_root
     self.lw_std_base = lower_std_base(program)
-    self.lw_err = ""
-    self.lw_fn_syms = Hash(String, String).new()
-    self.lw_ctor_cls = Hash(String, Int).new()
-    self.lw_vars = Hash(String, Int).new()
-    self.lw_arg_names = []
-    self.lw_arg_ops = []
-    self.lw_heads = []
-    self.lw_exits = []
-    self.lw_lam_ends = []
-    self.lw_lam_slots = []
-    self.lw_lam_tys = []
-    self.lw_lam_pins = []
     self.lw_fn_loc = program.loc
-    self.lw_self_name = ""
-    self.lw_busy = Hash(String, Int).new()
-    self.lw_pend_struct = []
-    self.lw_pend_elems = []
     self.lw_all = program_all_functions(program)
-    self.lw_cl = MirClosures.new()
-    self.lw_ffi = MirFfi.new()
-    self.lw_task = MirTasks.new()
-    self.lw_cov = MirCov.new()
   }
 
   // ---- refusals
@@ -487,23 +455,16 @@ pub class MirLower {
     // Symbols are collision-free by construction; a collision
     // would be a defect of the scheme, so it stops the lowering.
     taken = Set(String).new()
-    i = 0
-    while i < fns.size {
-      sym = ""
-      if fn_is_method(fns[i]) {
-        sym = method_symbol(fns[i])
-      } else {
-        sym = symbol_of(fns[i])
-      }
+    for f in fns {
+      sym = if fn_is_method(f) { method_symbol(f) } else { symbol_of(f) }
       if self.failed() {
         return
       }
       if !taken.add(sym) {
-        refuse(fns[i].loc, "a second function with the symbol ${sym} (internal)")
+        refuse(f.loc, "a second function with the symbol ${sym} (internal)")
         return
       }
-      self.lw_fn_syms[fns[i].emit_name] = sym
-      i += 1
+      self.lw_fn_syms[f.emit_name] = sym
     }
     self.note_ctor_symbols()
     // Lambda symbols, then the box and environment maps in the old back
@@ -592,8 +553,7 @@ pub class MirLower {
         }
         scanned += 1
       }
-      for i in 0..fns.size {
-        f = fns[i]
+      for i, f in fns {
         if !f.lazy || self.failed() {
           continue
         }
@@ -707,10 +667,7 @@ pub class MirLower {
 
   pub fn lower_function(fnn: Function) {
     begin_function(fnn)
-    sym = ""
-    if got = self.lw_fn_syms.get(fnn.emit_name) {
-      sym = got
-    }
+    sym = if got = self.lw_fn_syms.get(fnn.emit_name) { got } else { "" }
     recv = -1
     if fn_is_method(fnn) && !fnn.type_method {
       recv = method_receiver(fnn)
@@ -741,15 +698,9 @@ pub class MirLower {
       }
       self.lw_ret = ret
       self.lw_ret_ty = fs.ret
-      sret = ret
-      if self.lw_main {
-        sret = mt_i32
-      }
+      sret = if self.lw_main { mt_i32 } else { ret }
       // The source name a trap prints: Owner.name for a method.
-      sname = fnn.name
-      if fnn.owner.size > 0 {
-        sname = "${fnn.owner}.${fnn.name}"
-      }
+      sname = if fnn.owner.size > 0 { "${fnn.owner}.${fnn.name}" } else { fnn.name }
       mf = self.lw_b.begin_fn(sym, self.lw_b.sig(params, sret, false), mloc(fnn.loc), sname)
       mf.in_lib = mir_lib_source(fnn.mod_name, fnn.loc.path)
       if !self.lw_main {
@@ -781,10 +732,10 @@ pub class MirLower {
           bind_receiver(fnn, recv)
         }
         pn: Array(String) = []
-        for i in 0..fnn.params.size {
-          self.lw_b.name_param(i + 1 + base, fnn.params[i].name)
-          self.lw_vars[var_key(fnn.params[i].name, params[i + base])] = i + 1 + base
-          pn.push(fnn.params[i].name)
+        for i, param in fnn.params {
+          self.lw_b.name_param(i + 1 + base, param.name)
+          self.lw_vars[var_key(param.name, params[i + base])] = i + 1 + base
+          pn.push(param.name)
         }
         begin_boxes(fnn.box_names, pn, fs.params, base)
       }
@@ -864,14 +815,8 @@ pub class MirLower {
     self.lw_b.name_param(1, "argc")
     self.lw_b.name_param(2, "argv")
     main_prologue(r.loc)
-    sym = ""
-    if got = self.lw_fn_syms.get(r.emit_name) {
-      sym = got
-    }
-    rty = mt_void
-    if fs = self.lw_syms.find_fn(r.emit_name) {
-      rty = mir_scalar_ty(fs.ret)
-    }
+    sym = if got = self.lw_fn_syms.get(r.emit_name) { got } else { "" }
+    rty = if fs = self.lw_syms.find_fn(r.emit_name) { mir_scalar_ty(fs.ret) } else { mt_void }
     none: Array(MOperand) = []
     if rty == mt_int {
       t = self.lw_b.temp(mt_int)
@@ -897,10 +842,7 @@ pub class MirLower {
       b.assign(b.pl(t32), b.rv_cast(b.copy_local(t), mt_i32))
       b.assign(b.pl(0), b.rv_use(b.copy_local(t32)))
     } else {
-      dest = -1
-      if rty != mt_void && rty >= 0 {
-        dest = self.lw_b.temp(rty)
-      }
+      dest = if rty != mt_void && rty >= 0 { self.lw_b.temp(rty) } else { -1 }
       self.lw_b.call(dest, sym, none)
       self.lw_b.assign(self.lw_b.pl(0), self.lw_b.rv_use(self.lw_b.c_i32(0)))
     }
@@ -962,11 +904,9 @@ pub fn mir_lower_program(program: Program, symbols: SymbolTable, root_path: Stri
   if errs.size > 0 {
     buf = Buf.new()
     buf.push_str("internal error: the llvm back end's lowering broke the MIR verifier at stage lowered:")
-    j = 0
-    while j < errs.size {
+    for err in errs {
       buf.push_str("\n")
-      buf.push_str(errs[j].show())
-      j += 1
+      buf.push_str(err.show())
     }
     return MirLowered.new(lw.lw_m, buf.to_s())
   }

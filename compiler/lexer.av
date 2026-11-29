@@ -112,13 +112,13 @@ pub class Lexer {
   pos: Int = 0
   line: Int = 1
   column: Int = 1
-  queue: Array(Token)
+  queue: Array(Token) = []
   qpos: Int = 0
-  intern_map: Hash(String, String)
+  intern_map: Hash(String, String) = Hash(String, String).new()
   keywords: Hash(String, Int)
   failed: Bool = false
   pub err: CompileError? = nil
-  pub errors: DiagBag
+  pub errors: DiagBag = DiagBag.new()
   str_kind: Int = 0
   str_frag: String = ""
   keep_comments: Bool = false
@@ -131,26 +131,11 @@ pub class Lexer {
   // nested levels overflowed the compiler's stack before the refusal.
   interp_depth: Int = 0
 
-  fn initialize(source: Source) {
-    self.source = source
+  fn initialize(self.source) {
     self.src_text = source.text
     self.text_n = source.text.size
     self.path = source.path
-    self.pos = 0
-    self.line = 1
-    self.column = 1
-    self.queue = []
-    self.qpos = 0
-    im = Hash(String, String).new()
-    self.intern_map = im
     self.keywords = keyword_table()
-    self.failed = false
-    self.err = nil
-    self.errors = DiagBag.new()
-    self.str_kind = 0
-    self.str_frag = ""
-    self.keep_comments = false
-    self.interp_depth = 0
   }
 
   pub fn has_err: Bool {
@@ -401,9 +386,9 @@ pub class Lexer {
       return raw
     }
     b = Buf.new()
-    for i in 0..raw.size {
-      if raw[i] != '_' {
-        b.push_byte(raw[i])
+    for c in raw.bytes {
+      if c != '_' {
+        b.push_byte(c)
       }
     }
     b.to_s()
@@ -425,10 +410,7 @@ pub class Lexer {
       return Token.new(tk_eof, loc, "")
     }
     if ch_is_digit(self.peek()) {
-      article = "a"
-      if base == 8 {
-        article = "an"
-      }
+      article = if base == 8 { "an" } else { "a" }
       return fail_tok(self.here(), "${chr(self.peek())} is not ${article} ${name} digit")
     }
     text = number_text(start)
@@ -491,8 +473,8 @@ pub class Lexer {
       }
       rest = digits[i..]
       octal = true
-      for j in 0..rest.size {
-        if rest[j] > '7' {
+      for c in rest.bytes {
+        if c > '7' {
           octal = false
         }
       }
@@ -558,10 +540,7 @@ pub class Lexer {
     if c == 'u' {
       return read_code_escape(at)
     }
-    what = "string"
-    if qc == 39 {
-      what = "character"
-    }
+    what = if qc == 39 { "character" } else { "string" }
     fail_tok(at, "unknown ${what} escape \\" + chr(c) + "; the escapes are \\n \\t \\r \\\\ \\0 \\xNN \\u{N} and " + escape_quotes(qc))
     0
   }
@@ -892,10 +871,8 @@ pub class Lexer {
       rest = self.lex_interpolation()
       self.interp_depth -= 1
       first = Token.new(tk_interp_open, loc, intern_str(first_frag))
-      i = 0
-      while i < rest.size {
-        queue_push(rest[i])
-        i += 1
+      for tok in rest {
+        queue_push(tok)
       }
       return first
     }
@@ -1320,10 +1297,8 @@ pub class Lexer {
       if self.has_err() {
         return Token.new(tk_eof, loc, "")
       }
-      i = 0
-      while i < rest.size {
-        queue_push(rest[i])
-        i += 1
+      for tok in rest {
+        queue_push(tok)
       }
       return Token.new(tk_interp_open, loc, raw_open)
     }

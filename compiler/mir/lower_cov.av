@@ -70,10 +70,7 @@ pub fn (lw: MirLower) cov_branch(loc: Location) {
 
 // A function's entry, named `fn` or `Owner.fn` (the old back end's cov_func).
 pub fn (lw: MirLower) cov_func(fnn: Function) {
-  name = fnn.name
-  if fnn.owner.size > 0 {
-    name = "${fnn.owner}.${fnn.name}"
-  }
+  name = if fnn.owner.size > 0 { "${fnn.owner}.${fnn.name}" } else { fnn.name }
   lw.cov_at(3, fnn.loc, name)
 }
 
@@ -105,19 +102,16 @@ pub fn (lw: MirLower) cov_finish {
     }
   }
   order: Array(Int) = []
-  for i in 0..starts.size {
+  for i, start in starts {
     j = order.size
     order.push(i)
-    while j > 0 && c.ranks[starts[order[j - 1]]] > c.ranks[starts[i]] {
+    while j > 0 && c.ranks[starts[order[j - 1]]] > c.ranks[start] {
       order[j] = order[j - 1]
       j -= 1
     }
     order[j] = i
   }
-  slot_of: Array(Int) = []
-  for i in 0..c.kinds.size {
-    slot_of.push(0)
-  }
+  slot_of: Array(Int) = Array(Int).new(c.kinds.size, 0)
   // The points of a standard library function the program does not
   // reach (lowered, then dropped: reach.av) get no slot: the map lists
   // the library code the program can run, and every function of the
@@ -143,12 +137,9 @@ pub fn (lw: MirLower) cov_finish {
   buf.push_str("avant-cov 1\n")
   line_slot = Hash(String, Int).new()
   n = 0
-  for r in 0..order.size {
-    s0 = starts[order[r]]
-    s1 = c.kinds.size
-    if order[r] + 1 < starts.size {
-      s1 = starts[order[r] + 1]
-    }
+  for o in order {
+    s0 = starts[o]
+    s1 = if o + 1 < starts.size { starts[o + 1] } else { c.kinds.size }
     for k in s0..s1 {
       if !present.has(k) && lib_paths.has(c.paths[k]) {
         continue
@@ -182,22 +173,14 @@ pub fn (lw: MirLower) cov_finish {
   // A coverage build without its slot map cannot be reported on (the
   // counters would have no lines): the build fails and says why (the
   // failure was dropped and the binary built).
-  if e = mir_cov_write_failure(fs.write(c.map_path, buf.to_s())) {
+  _ = fs.write(c.map_path, buf.to_s()) else e {
     lw.fail_build("error: the coverage map was not written: ${e.message()}")
+    return
   }
-}
-
-// A write's failure, or nil.
-fn mir_cov_write_failure(r: Int | IoError): IoError? {
-  _ = r?
-  nil
 }
 
 pub fn mir_cov_line(buf: Buf, kind: Int, path: String, line: Int, name: String) {
-  tag = "S"
-  if kind == 2 {
-    tag = "B"
-  }
+  tag = if kind == 2 { "B" } else { "S" }
   if kind == 3 {
     tag = "F"
   }

@@ -3,27 +3,16 @@ import ast
 
 pub class Re2cPlan {
   pub src: String = ""
-  pub ids: Hash(String, Int)
-  pub groups: Array(Int)
+  pub ids: Hash(String, Int) = Hash(String, Int).new()
+  pub groups: Array(Int) = []
   pub count: Int = 0
   // The compiler's notes on patterns that stay on PCRE2, for its caller
   // to print on stderr (they were printed on stdout, where `avant run`
   // put them ahead of the program's output).
-  pub notes: Array(String)
+  pub notes: Array(String) = []
   // Each scanner's key (re2c_key) and pattern, by id - 1.
-  pub keys: Array(String)
-  pub pats: Array(String)
-
-  fn initialize {
-    h = Hash(String, Int).new()
-    self.ids = h
-    self.groups = []
-    self.notes = []
-    self.keys = []
-    self.pats = []
-    self.src = ""
-    self.count = 0
-  }
+  pub keys: Array(String) = []
+  pub pats: Array(String) = []
 }
 
 // Capture groups a re2c scanner can serve: group 0 and group 1 only,
@@ -124,15 +113,10 @@ pub class RePat {
   }
 
   pub fn quote_lit(raw: String): String {
-    q = 34
-    if self.caseless != 0 {
-      q = 39
-    }
+    q = if self.caseless != 0 { 39 } else { 34 }
     buf = Buf.new(raw.size + 2)
     buf.push_byte(q)
-    i = 0
-    while i < raw.size {
-      c = raw[i]
+    for c in raw.bytes {
       if c == q || c == 92 {
         buf.push_byte(92)
         buf.push_byte(c)
@@ -145,7 +129,6 @@ pub class RePat {
       } else {
         buf.push_byte(c)
       }
-      i += 1
     }
     buf.push_byte(q)
     buf.to_s()
@@ -561,13 +544,11 @@ pub class RePat {
       fail("non-greedy")
       return ""
     }
-    i = 0
-    while i < raw.size {
-      if raw[i] == 10 {
+    for c in raw.bytes {
+      if c == 10 {
         fail("non-greedy")
         return ""
       }
-      i += 1
     }
     if raw.size == 1 {
       one = class_atom(raw[0])
@@ -762,8 +743,8 @@ pub class RePat {
 pub class ShapeNode {
   // 1 a byte (set), 2 a sequence, 3 an alternation, 4 a group, 5 a repeat.
   pub kind: Int = 0
-  pub set: Array(Bool)
-  pub kids: Array(ShapeNode)
+  pub set: Array(Bool) = []
+  pub kids: Array(ShapeNode) = []
   pub lo: Int = 0
   // -1: no upper bound.
   pub hi: Int = 0
@@ -771,10 +752,7 @@ pub class ShapeNode {
   // A group that captures.
   pub cap: Bool = false
 
-  fn initialize(kind: Int) {
-    self.kind = kind
-    self.set = []
-    self.kids = []
+  fn initialize(self.kind) {
   }
 }
 
@@ -796,10 +774,7 @@ pub class ReShape {
   }
 
   pub fn empty_set: Array(Bool) {
-    out: Array(Bool) = []
-    for i in 0..256 {
-      out.push(false)
-    }
+    out: Array(Bool) = Array(Bool).new(256, false)
     out
   }
 
@@ -963,33 +938,39 @@ pub class ReShape {
     c = peek()
     lo = 1
     hi = 1
-    if c == 42 {
-      lo = 0
-      hi = -1
-    } else if c == 43 {
-      lo = 1
-      hi = -1
-    } else if c == 63 {
-      lo = 0
-      hi = 1
-    } else if c == 123 {
-      self.at += 1
-      lo = read_int()
-      hi = lo
-      if peek() == 44 {
+    switch c {
+      case 42 {
+        lo = 0
+        hi = -1
+      }
+      case 43 {
+        lo = 1
+        hi = -1
+      }
+      case 63 {
+        lo = 0
+        hi = 1
+      }
+      case 123 {
         self.at += 1
-        if peek() == 125 {
-          hi = -1
-        } else {
-          hi = read_int()
+        lo = read_int()
+        hi = lo
+        if peek() == 44 {
+          self.at += 1
+          if peek() == 125 {
+            hi = -1
+          } else {
+            hi = read_int()
+          }
+        }
+        if peek() != 125 {
+          self.bad = true
+          return atom
         }
       }
-      if peek() != 125 {
-        self.bad = true
+      else {
         return atom
       }
-    } else {
-      return atom
     }
     self.at += 1
     rep = ShapeNode.new(5)
@@ -1222,8 +1203,8 @@ pub class ReShape {
   // Two fixed branches, a shorter than b: can a match of a be the start
   // of a match of b?
   pub fn prefix_overlap(a: Array(Array(Bool)), b: Array(Array(Bool))): Bool {
-    for i in 0..a.size {
-      if disjoint(a[i], b[i]) {
+    for i, x in a {
+      if disjoint(x, b[i]) {
         return false
       }
     }
@@ -1258,8 +1239,8 @@ pub class ReShape {
       is_fixed.push(fixed_seq(k, sets))
       fixed.push(sets)
     }
-    for i in 0..n.kids.size {
-      fi = first_of(n.kids[i])
+    for i, kid in n.kids {
+      fi = first_of(kid)
       j = i + 1
       while j < n.kids.size {
         if !disjoint(fi, first_of(n.kids[j])) {
@@ -1474,12 +1455,10 @@ pub fn re2c_key(pat: String, flags: Int): String {
 }
 
 pub fn body_has_capture(body: String): Bool {
-  i = 0
-  while i < body.size {
-    if body[i] == 40 {
+  for c in body.bytes {
+    if c == 40 {
       return true
     }
-    i += 1
   }
   false
 }
@@ -1492,34 +1471,18 @@ pub fn re2c_show(pat: String): String {
 }
 
 pub class Re2cCollect {
-  ids: Hash(String, Int)
-  pats: Array(String)
-  flags: Array(Int)
-  groups: Array(Int)
-  bodies: Array(String)
-  firsts: Array(Int)
-  notes: Array(String)
-  keys: Array(String)
+  ids: Hash(String, Int) = Hash(String, Int).new()
+  pats: Array(String) = []
+  flags: Array(Int) = []
+  groups: Array(Int) = []
+  bodies: Array(String) = []
+  firsts: Array(Int) = []
+  notes: Array(String) = []
+  keys: Array(String) = []
   // Keys of patterns kept on PCRE2 whatever their form, with the reason
   // (re2c warned about their scanner: compile_re2c).
-  skip: Hash(String, String)
-  skipped: Hash(String, Int)
-
-  fn initialize {
-    h = Hash(String, Int).new()
-    self.ids = h
-    sk = Hash(String, String).new()
-    self.skip = sk
-    sd = Hash(String, Int).new()
-    self.skipped = sd
-    self.keys = []
-    self.pats = []
-    self.flags = []
-    self.groups = []
-    self.bodies = []
-    self.firsts = []
-    self.notes = []
-  }
+  skip: Hash(String, String) = Hash(String, String).new()
+  skipped: Hash(String, Int) = Hash(String, Int).new()
 
   pub fn note_pat(pat: String, flags: Int) {
     if !(flags == 0 || flags == 1) {
@@ -1611,30 +1574,22 @@ pub class Re2cCollect {
     if a = expr.size_expr {
       walk_expr(a)
     }
-    i = 0
-    while i < expr.args.size {
-      walk_expr(expr.args[i])
-      i += 1
+    for arg in expr.args {
+      walk_expr(arg)
     }
-    i = 0
-    while i < expr.elems.size {
-      walk_expr(expr.elems[i])
-      i += 1
+    for elem in expr.elems {
+      walk_expr(elem)
     }
-    i = 0
-    while i < expr.field_exprs.size {
-      walk_expr(expr.field_exprs[i])
-      i += 1
+    for field_expr in expr.field_exprs {
+      walk_expr(field_expr)
     }
     for part in expr.parts {
       if inner = part.expr {
         walk_expr(inner)
       }
     }
-    i = 0
-    while i < expr.cases.size {
-      walk_stmts(expr.cases[i].body)
-      i += 1
+    for c in expr.cases {
+      walk_stmts(c.body)
     }
     if b = expr.block {
       walk_stmts(b.body)
@@ -1662,10 +1617,8 @@ pub class Re2cCollect {
   }
 
   pub fn walk_fns(fns: Array(Function)) {
-    i = 0
-    while i < fns.size {
-      walk_stmts(fns[i].body)
-      i += 1
+    for f in fns {
+      walk_stmts(f.body)
     }
   }
 
@@ -1693,9 +1646,8 @@ pub class Re2cCollect {
         any_cap = true
       }
     }
-    for i in 0..self.bodies.size {
+    for i, body in self.bodies {
       id = i + 1
-      body = self.bodies[i]
       cap = body_has_capture(body)
       buf.push_str("static int32_t avant_re2c_find_${id}(const char *s, avant_int from, avant_int *m0, avant_int *m1, avant_int *c0, avant_int *c1) {\n")
       buf.push_str("  size_t n = avant_str_n(s ? s : \"\");\n")

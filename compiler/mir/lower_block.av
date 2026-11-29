@@ -244,14 +244,14 @@ pub fn (lw: MirLower) arr_build(e: Expr, bl: Block): MOperand {
   b.assign(b.pl(k), b.rv_use(nv))
   neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
   ok = lw.trap_open(neg, true)
-  lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(0)), e.loc)
+  lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(0)], e.loc)
   big = lw.tmp(mt_bool, b.rv_cmp(mop_gt, b.copy_local(k), b.c_i64(2147483647)))
   ok2 = lw.trap_open(big, true)
-  lw.trap_close(ok2, "avant_trap_size", lw.one(b.c_i32(2)), e.loc)
+  lw.trap_close(ok2, "avant_trap_size", [b.c_i32(2)], e.loc)
   n64 = lw.tmp(mt_u64, b.rv_cast(b.copy_local(k), mt_u64))
   bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(aty)))
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
-  b.call(d, "avant_alloc", lw.two(bytes, lw.buf_tid(aty)))
+  b.call(d, "avant_alloc", [bytes, lw.buf_tid(aty)])
   et = lw.elem_of(aty)
   want = lw.elem_ty_of(e)
   rc = b.types.ref_carrying(et)
@@ -482,10 +482,7 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
   lw.goto_if_open(step, e.loc)
   b.at(step)
   lw.at(e.loc)
-  what = 0
-  if bl.params.size == 1 {
-    what = 1
-  }
+  what = if bl.params.size == 1 { 1 } else { 0 }
   lw.walk_changed_check(h, c0, ent, what, e.loc)
   b.goto(head)
   b.at(exit)
@@ -558,10 +555,7 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
     lw.at(e.loc)
     b.branch(p, del, keep)
   }
-  what = 0
-  if bl.params.size == 1 {
-    what = 1
-  }
+  what = if bl.params.size == 1 { 1 } else { 0 }
   b.at(del)
   lw.at(e.loc)
   lw.walk_changed_check(h, c0, ent, what, e.loc)
@@ -614,7 +608,7 @@ pub fn (lw: MirLower) walk_changed_check(h: Int, c0: Int, ent: Int, what: Int, l
   bad = lw.tmp(mt_bool, b.rv_cmp(mop_ne, r, b.c_i32(1)))
   ok = lw.trap_open(bad, true)
   w = lw.tmp(mt_i32, b.rv_bin(mop_add, r, b.c_i32(what)))
-  lw.trap_close(ok, "avant_trap_walk", lw.one(w), loc)
+  lw.trap_close(ok, "avant_trap_walk", [w], loc)
   b.assign(b.pl(c0), b.rv_use(b.copy_local(c)))
   b.goto(join)
   b.at(join)
@@ -699,10 +693,7 @@ pub fn (lw: MirLower) walk_body(bl: Block, cont: Int, exit: Int) {
 // the runs join; nil for a body without a value (want Void).
 pub fn (lw: MirLower) lam_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
   b = lw.lw_b
-  slot = -1
-  if !want.is_void() {
-    slot = b.temp(mty)
-  }
+  slot = if !want.is_void() { b.temp(mty) } else { -1 }
   end = b.block()
   lw.lam_open(end, slot, want)
   mark = lw.lw_ffi.pins.size
@@ -1020,7 +1011,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
     n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))
     lo = lw.tmp(mt_int, b.rv_cast(b.copy_local(w), mt_int))
     hi = lw.tmp(mt_int, b.rv_cast(n, mt_int))
-    four = lw.two(b.copy_local(h), lo)
+    four = [b.copy_local(h), lo]
     four.push(hi)
     four.push(lw.elem_size(aty))
     b.call(-1, "avant_array_zero_range", four)

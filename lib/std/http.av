@@ -684,12 +684,10 @@ class HttpState {
 
   // The index of the first message route on path, -1 when it has none.
   fn first_ws_route(path: String): Int {
-    i = 0
-    while i < self.ws_routes.size {
-      if self.ws_routes[i].path == path {
+    for i, ws_route in self.ws_routes {
+      if ws_route.path == path {
         return i
       }
-      i += 1
     }
     -1
   }
@@ -709,26 +707,20 @@ class HttpState {
   }
 
   fn has_ws_route(path: String): Bool {
-    i = 0
-    while i < self.ws_routes.size {
-      if self.ws_routes[i].path == path {
+    for ws_route in self.ws_routes {
+      if ws_route.path == path {
         return true
       }
-      i += 1
     }
-    i = 0
-    while i < self.ws_open_routes.size {
-      if self.ws_open_routes[i].path == path {
+    for ws_open_route in self.ws_open_routes {
+      if ws_open_route.path == path {
         return true
       }
-      i += 1
     }
-    i = 0
-    while i < self.ws_close_routes.size {
-      if self.ws_close_routes[i].path == path {
+    for ws_close_route in self.ws_close_routes {
+      if ws_close_route.path == path {
         return true
       }
-      i += 1
     }
     false
   }
@@ -1206,8 +1198,7 @@ fn parse_port(text: String): Int? {
   if text.size == 0 {
     return nil
   }
-  for i in 0..text.size {
-    c = text[i]
+  for c in text.bytes {
     if c < 48 || c > 57 {
       return nil
     }

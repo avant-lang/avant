@@ -45,10 +45,7 @@ import mir.lower_cov
 // The next `#spawnN` or `#parN` symbol inside encl.
 pub fn (lw: MirLower) task_symbol(encl: String, kind: String): String {
   key = "${encl}#${kind}"
-  n = 1
-  if got = lw.lw_task.n.get(key) {
-    n = got + 1
-  }
+  n = if got = lw.lw_task.n.get(key) { got + 1 } else { 1 }
   lw.lw_task.n[key] = n
   "${encl}#${kind}${n}"
 }
@@ -64,7 +61,7 @@ pub fn (lw: MirLower) prewalk_spawn(e: Expr, encl: String) {
   if vt = spawn_value_ty(e) {
     hl = lw.handle_layout(vt, e.loc)
     if hl >= 0 && lw.lw_m.types.layouts[hl].ref_words.size > 0 {
-      dummy0 = lw.lw_b.type_id(hl)
+      lw.lw_b.type_id(hl)
     }
   }
   if e.cap_names.size == 0 {
@@ -72,7 +69,7 @@ pub fn (lw: MirLower) prewalk_spawn(e: Expr, encl: String) {
   }
   l = lw.task_layout(e, sym, false)
   if l >= 0 && lw.lw_m.types.layouts[l].ref_words.size > 0 {
-    dummy = lw.lw_b.type_id(l)
+    lw.lw_b.type_id(l)
   }
 }
 
@@ -86,7 +83,7 @@ pub fn (lw: MirLower) prewalk_par(e: Expr, encl: String) {
   lw.lw_task.count += 1
   l = lw.task_layout(e, sym, true)
   if l >= 0 {
-    dummy = lw.lw_b.type_id(l)
+    lw.lw_b.type_id(l)
   }
 }
 
@@ -115,9 +112,9 @@ pub fn (lw: MirLower) task_layout(e: Expr, sym: String, par: Bool): Int {
       names.push("out")
     }
   }
-  for i in 0..e.cap_names.size {
+  for i, cap_name in e.cap_names {
     fields.push(lw.field_mty(e.cap_tys[i], e.loc))
-    names.push(e.cap_names[i])
+    names.push(cap_name)
   }
   if lw.failed() {
     return -1
@@ -239,7 +236,7 @@ pub fn (lw: MirLower) new_record(l: Int, tid: Int, loc: Location): Int {
   b = lw.lw_b
   lw.at(loc)
   c = b.temp(b.types.ref_to(l))
-  b.call(c, "avant_alloc", lw.two(b.c_u64(b.types.layouts[l].size.to_i()), b.c_u32(tid)))
+  b.call(c, "avant_alloc", [b.c_u64(b.types.layouts[l].size.to_i()), b.c_u32(tid)])
   c
 }
 
@@ -253,10 +250,7 @@ pub fn (lw: MirLower) lower_spawn(e: Expr): MOperand {
     lw.refuse(e.loc, "a spawn the pre-walk did not name (internal)")
     return b.c_i32(0)
   }
-  idx = 0
-  if got = lw.lw_task.index.get(sym) {
-    idx = got
-  }
+  idx = if got = lw.lw_task.index.get(sym) { got } else { 0 }
   if !lw.lw_task.queued.has(sym) {
     lw.lw_task.queued.add(sym)
     lw.lw_task.pending.push(MirTask.new(e, sym, false, idx))
@@ -267,10 +261,7 @@ pub fn (lw: MirLower) lower_spawn(e: Expr): MOperand {
     if lw.failed() {
       return b.c_i32(0)
     }
-    tid = 0
-    if b.types.layouts[l].ref_words.size > 0 {
-      tid = b.type_id(l)
-    }
+    tid = if b.types.layouts[l].ref_words.size > 0 { b.type_id(l) } else { 0 }
     c = lw.new_record(l, tid, e.loc)
     lw.store_captures(e, c, 0)
     if lw.failed() {
@@ -290,10 +281,7 @@ pub fn (lw: MirLower) lower_spawn(e: Expr): MOperand {
     if lw.failed() {
       return b.c_i32(0)
     }
-    htid = 0
-    if b.types.layouts[hl].ref_words.size > 0 {
-      htid = b.type_id(hl)
-    }
+    htid = if b.types.layouts[hl].ref_words.size > 0 { b.type_id(hl) } else { 0 }
     hc = lw.new_record(hl, htid, e.loc)
     fail = b.c_null(mt_ptr)
     if lw.task_fails(e) {
@@ -401,14 +389,11 @@ pub fn (lw: MirLower) lower_typed_join(e: Expr, h0: MOperand, vt: Ty): MOperand 
   lw.at(e.loc)
   h = b.temp(mt_ref)
   b.assign(b.pl(h), b.rv_use(h0))
-  b.call(-1, "avant_join", lw.one(b.copy_local(h)))
+  b.call(-1, "avant_join", [b.copy_local(h)])
   w = b.temp(mt_str)
-  b.call(w, "avant_join_what", lw.one(b.copy_local(h)))
+  b.call(w, "avant_join_what", [b.copy_local(h)])
   ety = lw.ety(e)
-  et = vt
-  if t = e.ty {
-    et = t
-  }
+  et = if t = e.ty { t } else { vt }
   out = b.temp(ety)
   none = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(w), b.c_null(mt_str)))
   ok = b.block()
@@ -432,8 +417,8 @@ pub fn (lw: MirLower) lower_typed_join(e: Expr, h0: MOperand, vt: Ty): MOperand 
   sym = lw.task_error_sym()
   te = lw.task_error_ty(et)
   if tet = te, sym.size > 0 {
-    st = lw.call_to(mt_str, "avant_join_site", lw.one(b.copy_local(h)))
-    ev = lw.call_to(lw.ty_at(tet, e.loc, "a TaskError"), sym, lw.two(b.copy_local(w), st))
+    st = lw.call_to(mt_str, "avant_join_site", [b.copy_local(h)])
+    ev = lw.call_to(lw.ty_at(tet, e.loc, "a TaskError"), sym, [b.copy_local(w), st])
     b.assign(b.pl(out), b.rv_use(lw.coerce(ev, tet, et, e.loc)))
   } else {
     lw.refuse(e.loc, "a join without the task module (internal)")
@@ -483,10 +468,7 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
     lw.refuse(e.loc, "a .parallel the pre-walk did not name (internal)")
     return zero
   }
-  idx = 0
-  if got = lw.lw_task.index.get(sym) {
-    idx = got
-  }
+  idx = if got = lw.lw_task.index.get(sym) { got } else { 0 }
   if !lw.lw_task.queued.has(sym) {
     lw.lw_task.queued.add(sym)
     lw.lw_task.pending.push(MirTask.new(e, sym, true, idx))
@@ -507,7 +489,7 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
   n64 = lw.tmp(mt_u64, b.rv_cast(lw.dup(n), mt_u64))
   bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(oty)))
   d = b.temp(b.types.ref_to(lw.elems_of(oty)))
-  b.call(d, "avant_alloc", lw.two(bytes, lw.buf_tid(oty)))
+  b.call(d, "avant_alloc", [bytes, lw.buf_tid(oty)])
   out = lw.tmp(oty, b.rv_use(lw.array_header(oty, d, lw.dup(n))))
   l = lw.task_layout(e, sym, true)
   if lw.failed() {
@@ -534,7 +516,7 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
   }
   lw.at(e.loc)
   n64i = lw.tmp(mt_int, b.rv_cast(lw.dup(n), mt_int))
-  tr = lw.call_to(mt_i32, "avant_parallel_for", lw.three(n64i, b.c_fn(sym), b.copy_local(c)))
+  tr = lw.call_to(mt_i32, "avant_parallel_for", [n64i, b.c_fn(sym), b.copy_local(c)])
   trl = lw.tmp(mt_i32, b.rv_use(tr))
   lw.thaw_captures(e, c, 2)
   in0 = lw.tmp(aty, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), 0))))
@@ -570,7 +552,7 @@ pub fn (lw: MirLower) lower_par_store(t: MirTask, l: Int, wm: Int) {
   b.name_param(1, "i")
   b.name_param(2, "ctx")
   lw.at(e.loc)
-  got = lw.call_to(wm, "${t.sym}#body", lw.two(b.copy_local(1), b.copy_local(2)))
+  got = lw.call_to(wm, "${t.sym}#body", [b.copy_local(1), b.copy_local(2)])
   ts = b.types
   r = lw.tmp(wm, b.rv_use(got))
   c = b.local(ts.ref_to(l), "cap")
@@ -580,7 +562,7 @@ pub fn (lw: MirLower) lower_par_store(t: MirTask, l: Int, wm: Int) {
   dh = mir_bare_copy(d)
   ot = lw.elem_of(oty)
   if ts.is_refkind(ot) {
-    b.call(-1, "avant_array_set_ptr", lw.three(b.copy_local(dh), b.copy_local(1), r))
+    b.call(-1, "avant_array_set_ptr", [b.copy_local(dh), b.copy_local(1), r])
   } else {
     ob = b.temp(ts.ref_to(lw.elems_of(oty)))
     b.assign(b.pl(ob), b.rv_use(b.copy(b.field(b.deref(b.pl(dh)), 0))))
@@ -716,13 +698,11 @@ pub fn (lw: MirLower) task_boxes_opt(e: Expr?, names: Array(String), tys: Array(
 
 pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(Ty)) {
   if e.kind == ex_lambda {
-    i = 0
-    while i < e.cap_names.size {
-      if mir_name_index(names, e.cap_names[i]) < 0 {
-        names.push(e.cap_names[i])
+    for i, cap_name in e.cap_names {
+      if mir_name_index(names, cap_name) < 0 {
+        names.push(cap_name)
         tys.push(e.cap_tys[i])
       }
-      i += 1
     }
     return
   }
@@ -733,30 +713,20 @@ pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(
   lw.task_boxes_opt(e.object, names, tys)
   lw.task_boxes_opt(e.cond, names, tys)
   lw.task_boxes_opt(e.size_expr, names, tys)
-  i = 0
-  while i < e.args.size {
-    lw.task_boxes_expr(e.args[i], names, tys)
-    i += 1
+  for arg in e.args {
+    lw.task_boxes_expr(arg, names, tys)
   }
-  i = 0
-  while i < e.elems.size {
-    lw.task_boxes_expr(e.elems[i], names, tys)
-    i += 1
+  for elem in e.elems {
+    lw.task_boxes_expr(elem, names, tys)
   }
-  i = 0
-  while i < e.field_exprs.size {
-    lw.task_boxes_expr(e.field_exprs[i], names, tys)
-    i += 1
+  for field_expr in e.field_exprs {
+    lw.task_boxes_expr(field_expr, names, tys)
   }
-  i = 0
-  while i < e.parts.size {
-    lw.task_boxes_opt(e.parts[i].expr, names, tys)
-    i += 1
+  for part in e.parts {
+    lw.task_boxes_opt(part.expr, names, tys)
   }
-  i = 0
-  while i < e.cases.size {
-    lw.task_boxes(e.cases[i].body, names, tys)
-    i += 1
+  for c in e.cases {
+    lw.task_boxes(c.body, names, tys)
   }
   lw.task_boxes(e.else_body, names, tys)
   if bl = e.block {
@@ -901,10 +871,7 @@ pub fn (lw: MirLower) lower_typed_spawn(t: MirTask, vt: Ty) {
   e = t.expr
   b = lw.lw_b
   if bl = e.block {
-    l = -1
-    if e.cap_names.size > 0 {
-      l = lw.task_layout(e, t.sym, false)
-    }
+    l = if e.cap_names.size > 0 { lw.task_layout(e, t.sym, false) } else { -1 }
     hl = lw.handle_layout(vt, e.loc)
     if lw.failed() {
       return
@@ -960,9 +927,9 @@ pub fn (lw: MirLower) lower_typed_spawn(t: MirTask, vt: Ty) {
       b.assign(b.pl(cl), b.rv_cast(b.copy_local(1), b.types.ref_to(l)))
     }
     if vt.is_void() {
-      b.call(-1, "${t.sym}#body", lw.one(b.copy_local(1)))
+      b.call(-1, "${t.sym}#body", [b.copy_local(1)])
     } else {
-      v = lw.call_to(vm, "${t.sym}#body", lw.one(b.copy_local(1)))
+      v = lw.call_to(vm, "${t.sym}#body", [b.copy_local(1)])
       vl = lw.tmp(vm, b.rv_use(v))
       hr = b.temp(mt_ref)
       none: Array(MOperand) = []
@@ -1033,7 +1000,7 @@ pub fn (lw: MirLower) lower_par_thunk(t: MirTask) {
     v = b.c_i32(0)
     if ts.is_refkind(et) {
       gl = b.temp(et)
-      b.call(gl, "avant_array_get_ptr", lw.two(b.copy_local(ah), b.copy_local(1)))
+      b.call(gl, "avant_array_get_ptr", [b.copy_local(ah), b.copy_local(1)])
       v = b.copy_local(gl)
     } else {
       buf = b.temp(ts.ref_to(lw.elems_of(aty)))
@@ -1065,7 +1032,7 @@ pub fn (lw: MirLower) lower_par_thunk(t: MirTask) {
       ot = lw.elem_of(oty)
       r = lw.tmp(ot, b.rv_use(got))
       if ts.is_refkind(ot) {
-        b.call(-1, "avant_array_set_ptr", lw.three(b.copy_local(dh), b.copy_local(1), r))
+        b.call(-1, "avant_array_set_ptr", [b.copy_local(dh), b.copy_local(1), r])
       } else {
         ob = b.temp(ts.ref_to(lw.elems_of(oty)))
         b.assign(b.pl(ob), b.rv_use(b.copy(b.field(b.deref(b.pl(dh)), 0))))
@@ -1118,7 +1085,7 @@ pub fn (lw: MirLower) gate_args(h: Int, gi: Int): Array(MOperand) {
   } else {
     lw.fail_build("internal error: the offset of a gate field is unknown (mir/lower_task.av gate_args)")
   }
-  lw.two(b.copy_local(h), b.c_u64(off))
+  [b.copy_local(h), b.c_u64(off)]
 }
 
 // `m.with (x) { ... }` (calls.av emit_mutex_with): the mutex once into

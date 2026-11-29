@@ -42,8 +42,8 @@ pub fn (checker_self: Checker) bare_receiver: Ty? {
 pub fn (checker_self: Checker) receiver_method_fits(st: Ty, name: String, argc: Int): Bool {
   owner = st.name
   named = checker_self.method_indices_named(name)
-  for x in 0..named.size {
-    sig = checker_self.methods[named[x]]
+  for idx in named {
+    sig = checker_self.methods[idx]
     if !sig.node.type_method && sig.owner == owner && sig.name == name && arity_ok(sig.node, argc) {
       if st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name {
         return true
@@ -60,8 +60,8 @@ pub fn (checker_self: Checker) free_fn_fits(name: String, argc: Int): Bool {
     return true
   }
   named = checker_self.fn_indices_named(name)
-  for x in 0..named.size {
-    sig = checker_self.functions[named[x]]
+  for idx in named {
+    sig = checker_self.functions[idx]
     if sig.name == name && checker_self.fn_is_visible(sig.node, checker_self.current_module) && arity_ok(sig.node, argc) {
       return true
     }
@@ -138,11 +138,8 @@ pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
   if checker_self.lam_exprs.size == 0 {
     return
   }
-  if st = checker_self.self_ty {
-    if !st.is_struct() {
-      return
-    }
-  } else {
+  st = checker_self.self_ty ?? return
+  if !st.is_struct() {
     return
   }
   cur = target
@@ -173,8 +170,8 @@ pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
 // block parameter) is not taken for the loop's.
 pub fn (checker_self: Checker) note_for_var(name: String, kind: Int) {
   at = checker_self.lookup_index(name)
-  for i in 0..checker_self.for_names.size {
-    if checker_self.for_scopes[i] == at && checker_self.for_names[i] == name {
+  for i, for_name in checker_self.for_names {
+    if checker_self.for_scopes[i] == at && for_name == name {
       return
     }
   }
@@ -295,18 +292,12 @@ pub fn (checker_self: Checker) refuse_for_field_write(target: Expr, loc: Locatio
   }
   cur = target
   while cur.kind == ex_field {
-    if o = cur.object {
-      if ot = o.ty {
-        if !ot.is_struct() {
-          return false
-        }
-      } else {
-        return false
-      }
-      cur = o
-    } else {
+    o = cur.object ?? return false
+    ot = o.ty ?? return false
+    if !ot.is_struct() {
       return false
     }
+    cur = o
   }
   if cur.kind != ex_name {
     return false

@@ -28,23 +28,14 @@ pub class MVerr {
   loc: MLoc
   message: String = ""
 
-  fn initialize(rule: Int, func: String, block: Int, index: Int, loc: MLoc, message: String) {
-    self.rule = rule
-    self.func = func
-    self.block = block
-    self.index = index
-    self.loc = loc
-    self.message = message
+  fn initialize(self.rule, self.func, self.block, self.index, self.loc, self.message) {
   }
 
   pub fn where: String {
     if self.block < 0 {
       return self.func
     }
-    at = "term"
-    if self.index >= 0 {
-      at = "${self.index}"
-    }
+    at = if self.index >= 0 { "${self.index}" } else { "term" }
     "${self.func}: bb${self.block}[${at}]"
   }
 
@@ -71,7 +62,7 @@ pub class MVerifier {
   pub m: MModule
   pub ts: MTypes
   pub stage: Int = 0
-  pub errs: Array(MVerr)
+  pub errs: Array(MVerr) = []
   pub func: MFunc
   pub bad: Bool = false
   via_ptr: Bool = false
@@ -79,16 +70,12 @@ pub class MVerifier {
   // assign without one is checked as (_0, never changed), and the
   // list V3 checks a statement's locals in.
   no_place: MPlace
-  used: Array(Int)
+  used: Array(Int) = []
 
-  fn initialize(m: MModule, stage: Int) {
-    self.m = m
+  fn initialize(self.m, self.stage) {
     self.ts = m.types
-    self.stage = stage
-    self.errs = []
     self.func = MFunc.new("", 0, mir_loc(0, 0, 0))
     self.no_place = MPlace.new(0)
-    self.used = []
   }
 
   pub fn on(rule: Int): Bool {
@@ -132,9 +119,7 @@ pub class MVerifier {
     if ty < 0 {
       return -1
     }
-    k = 0
-    while k < p.proj.size {
-      pr = p.proj[k]
+    for k, pr in p.proj {
       mt = self.ts.get(ty)
       if pr.kind == mpk_deref {
         if self.ts.is_refkind(ty) && mt.layout >= 0 {
@@ -180,7 +165,6 @@ pub class MVerifier {
           return -1
         }
       }
-      k += 1
     }
     ty
   }
@@ -251,13 +235,14 @@ pub class MVerifier {
       if ta < 0 {
         return -1
       }
-      ok = false
-      if r.op == mop_neg {
-        ok = self.ts.is_int(ta) || ta == mt_f64
+      ok = if r.op == mop_neg {
+        self.ts.is_int(ta) || ta == mt_f64
       } else if r.op == mop_not {
-        ok = self.ts.is_int(ta) || ta == mt_bool
+        self.ts.is_int(ta) || ta == mt_bool
       } else if r.op == mop_neg_chk {
-        ok = self.ts.is_signed_int(ta)
+        self.ts.is_signed_int(ta)
+      } else {
+        false
       }
       return check6(ok, ta, b, i, loc, "${mop_name(r.op)} of ${tx(ta)}")
     }
@@ -405,9 +390,7 @@ pub class MVerifier {
   pub fn func_rules {
     f = self.func
     // V1, V2
-    b = 0
-    while b < f.blocks.size {
-      blk = f.blocks[b]
+    for b, blk in f.blocks {
       if t = blk.term {
         for tg in t.targets {
           if tg < 0 || tg >= f.blocks.size {
@@ -422,7 +405,6 @@ pub class MVerifier {
         err(1, b, -1, f.loc, "bb${b} has no terminator")
         self.bad = true
       }
-      b += 1
     }
     locals_rule()
     s = self.ts.sigs[f.sig]
@@ -453,18 +435,14 @@ pub class MVerifier {
       self.bad = true
       return
     }
-    for k in 0..s.params.size {
-      if f.locals[k + 1].ty != s.params[k] {
-        ferr(3, "_${k + 1} is ${tx(f.locals[k + 1].ty)}, the signature says ${tx(s.params[k])}")
+    for k, param in s.params {
+      if f.locals[k + 1].ty != param {
+        ferr(3, "_${k + 1} is ${tx(f.locals[k + 1].ty)}, the signature says ${tx(param)}")
         self.bad = true
       }
     }
-    b = 0
-    while b < f.blocks.size {
-      blk = f.blocks[b]
-      j = 0
-      while j < blk.stmts.size {
-        st = blk.stmts[j]
+    for b, blk in f.blocks {
+      for j, st in blk.stmts {
         uses = self.used
         uses.clear()
         mir_stmt_reads(st, uses)
@@ -479,7 +457,6 @@ pub class MVerifier {
         }
         uses.concat(st.locals)
         check_used(uses, b, j, st.loc)
-        j += 1
       }
       if t = blk.term {
         uses = self.used
@@ -487,7 +464,6 @@ pub class MVerifier {
         mir_term_reads(f, t, uses)
         check_used(uses, b, -1, t.loc)
       }
-      b += 1
     }
   }
 
@@ -506,30 +482,31 @@ pub class MVerifier {
     st = blk.stmts[j]
     loc = st.loc
     k = st.kind
-    if k == msk_assign {
-      p = self.no_place
-      if x = st.place {
-        p = x
-      }
-      pt = place_ty(p, b, j, loc)
-      if r = st.rv {
-        rt = rv_ty(r, pt, b, j, loc)
-        if pt >= 0 && rt >= 0 {
-          if !self.ts.compat(rt, pt, false) {
-            err(5, b, j, loc, "${tx(rt)} is not assignable to ${tx(pt)}")
-          }
-          if self.ts.is_addr(pt) && p.proj.size > 0 {
-            err(10, b, j, loc, "a derived address stored through ${mir_place_text(self.ts, p)}")
-          }
-          if !st.fresh {
-            barrier_rule(blk, b, j, p, pt, r)
+    switch k {
+      case msk_assign {
+        p = if x = st.place { x } else { self.no_place }
+        pt = place_ty(p, b, j, loc)
+        if r = st.rv {
+          rt = rv_ty(r, pt, b, j, loc)
+          if pt >= 0 && rt >= 0 {
+            if !self.ts.compat(rt, pt, false) {
+              err(5, b, j, loc, "${tx(rt)} is not assignable to ${tx(pt)}")
+            }
+            if self.ts.is_addr(pt) && p.proj.size > 0 {
+              err(10, b, j, loc, "a derived address stored through ${mir_place_text(self.ts, p)}")
+            }
+            if !st.fresh {
+              barrier_rule(blk, b, j, p, pt, r)
+            }
           }
         }
       }
-    } else if k == msk_call {
-      call_rule(st, b, j)
-    } else if k == msk_barrier || k == msk_barrier_at || k == msk_check_bounds {
-      operand_stmt_rule(st, b, j)
+      case msk_call {
+        call_rule(st, b, j)
+      }
+      case msk_barrier, msk_barrier_at, msk_check_bounds {
+        operand_stmt_rule(st, b, j)
+      }
     }
   }
 
@@ -635,10 +612,7 @@ pub class MVerifier {
       sig = g.sig
       want = g.kind != mfk_leaf
     } else if e = self.m.ext(st.callee) {
-      sig = e.sig
-      if st.sig >= 0 {
-        sig = st.sig
-      }
+      sig = if st.sig >= 0 { st.sig } else { e.sig }
       // A blocking C call (MStmt.pinned_args) is marked as one that
       // does not collect, whatever its callee's class: lower_ffi.av.
       want = mir_class_collects(e.cls) && !st.pinned_args
@@ -656,8 +630,8 @@ pub class MVerifier {
       err(7, b, j, loc, "${st.args.size} arguments for ${s.text}")
       return
     }
-    for k in 0..st.args.size {
-      t = op_ty(st.args[k], b, j, loc)
+    for k, arg in st.args {
+      t = op_ty(arg, b, j, loc)
       if t >= 0 {
         if k < fixed {
           if !self.ts.compat(t, s.params[k + env], false) {

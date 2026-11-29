@@ -145,7 +145,7 @@ fn (lw: MirLower) sort_cmp(bl: Block, want: Ty, et: Int, xv: MOperand, yv: MOper
       return r
     }
     ok = lw.trap_open(shrunk, true)
-    lw.trap_close(ok, "avant_trap_walk", lw.one(b.c_i32(4)), loc)
+    lw.trap_close(ok, "avant_trap_walk", [b.c_i32(4)], loc)
   }
   r
 }
@@ -164,7 +164,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   lw.at(e.loc)
   if do_copy {
     c = b.temp(aty)
-    b.call(c, "avant_array_copy", lw.three(b.copy_local(arr), lw.elem_size(aty), lw.buf_tid(aty)))
+    b.call(c, "avant_array_copy", [b.copy_local(arr), lw.elem_size(aty), lw.buf_tid(aty)])
     arr = c
   } else {
     lw.walk_reorder_check(arr, mir_frozen_sort(), e.loc)
@@ -513,7 +513,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   half = lw.sort_int(b.rv_bin(mop_div, b.copy_local(n), b.c_i32(2)))
   sn = lw.tmp(mt_u64, b.rv_cast(b.copy_local(half), mt_u64))
   bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, sn, lw.elem_size(aty)))
-  b.call(s, "avant_alloc", lw.two(bytes, lw.buf_tid(aty)))
+  b.call(s, "avant_alloc", [bytes, lw.buf_tid(aty)])
   b.assign(b.pl(has_s), b.rv_use(b.c_bool(true)))
   b.goto(copy_in)
   // The shorter run into the scratch: the left one merges up from the

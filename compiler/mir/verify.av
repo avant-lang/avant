@@ -29,10 +29,8 @@ pub fn mir_verify_errors(m: MModule, stage: Int): Array(MVerr) {
 pub fn mir_verify(m: MModule, stage: Int): Array(String) {
   errs = mir_verify_errors(m, stage)
   out: Array(String) = []
-  i = 0
-  while i < errs.size {
-    out.push(errs[i].show())
-    i += 1
+  for err in errs {
+    out.push(err.show())
   }
   out
 }
@@ -58,13 +56,10 @@ pub fn mir_verify_rules(m: MModule, stage: Int): String {
 }
 
 fn mir_seen_rules(errs: Array(MVerr)): Array(Bool) {
-  seen: Array(Bool) = []
-  for r in 0..64 {
-    seen.push(false)
-  }
-  for i in 0..errs.size {
-    if errs[i].rule > 0 && errs[i].rule < 64 {
-      seen[errs[i].rule] = true
+  seen: Array(Bool) = Array(Bool).new(64, false)
+  for err in errs {
+    if err.rule > 0 && err.rule < 64 {
+      seen[err.rule] = true
     }
   }
   seen

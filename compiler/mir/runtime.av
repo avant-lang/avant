@@ -43,11 +43,7 @@ pub class MRtRow {
   varargs: Bool = false
   pub attrs: String = ""
 
-  fn initialize(name: String, params: String, ret: String, cls: Int) {
-    self.name = name
-    self.params = params
-    self.ret = ret
-    self.cls = cls
+  fn initialize(self.name, self.params, self.ret, self.cls) {
   }
 }
 
@@ -65,16 +61,22 @@ pub class MRtTable {
     r = MRtRow.new(name, params, ret, cls)
     words = flags.split(" ")
     for w in words {
-      if w == "alloc" {
-        r.alloc = true
-      } else if w == "slot" {
-        r.slot = true
-      } else if w == "peek" {
-        r.peek = true
-      } else if w == "noreturn" {
-        r.noreturn = true
-      } else if w == "varargs" {
-        r.varargs = true
+      switch w {
+        case "alloc" {
+          r.alloc = true
+        }
+        case "slot" {
+          r.slot = true
+        }
+        case "peek" {
+          r.peek = true
+        }
+        case "noreturn" {
+          r.noreturn = true
+        }
+        case "varargs" {
+          r.varargs = true
+        }
       }
     }
     self.index[name] = self.rows.size
@@ -117,14 +119,12 @@ pub class MRtTable {
     ps: Array(Int) = []
     if r.params.size > 0 {
       parts = r.params.split(", ")
-      i = 0
-      while i < parts.size {
-        t = ts.parse_text(parts[i])
+      for part in parts {
+        t = ts.parse_text(part)
         if t < 0 {
           return -1
         }
         ps.push(t)
-        i += 1
       }
     }
     rt = ts.parse_text(r.ret)

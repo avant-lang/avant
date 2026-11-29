@@ -137,14 +137,12 @@ pub fn join_dir(dir: String, rel: String): String {
 
 pub fn import_rel(name: String): String {
   buf = Buf.new()
-  i = 0
-  while i < name.size {
-    if name[i] == 46 {
+  for i, c in name.bytes {
+    if c == 46 {
       buf.push_str("/")
     } else {
       buf.push_str(name[i..i + 1])
     }
-    i += 1
   }
   buf.push_str(".av")
   buf.to_s()
@@ -165,14 +163,12 @@ pub fn rel_module_name(dir: String, path: String): String {
     }
   }
   buf = Buf.new()
-  i = 0
-  while i < rel.size {
-    if rel[i] == 47 {
+  for i, c in rel.bytes {
+    if c == 47 {
       buf.push_str(".")
     } else {
       buf.push_str(rel[i..i + 1])
     }
-    i += 1
   }
   buf.to_s()
 }
@@ -203,8 +199,8 @@ pub fn find_manifest(start: String): String {
 }
 
 pub fn hit_listed(list: Array(String), path: String): Bool {
-  for i in 0..list.size {
-    if list[i] == path {
+  for p in list {
+    if p == path {
       return true
     }
   }
@@ -216,27 +212,27 @@ pub fn tag_module(program: Program, name: String, path: String) {
   program.module_path = path
   for sdef in program.structs {
     sdef.mod_name = name
-    for j in 0..sdef.methods.size {
-      sdef.methods[j].mod_name = name
+    for method in sdef.methods {
+      method.mod_name = name
     }
   }
   for cdef in program.classes {
     cdef.mod_name = name
-    for j in 0..cdef.methods.size {
-      cdef.methods[j].mod_name = name
+    for method in cdef.methods {
+      method.mod_name = name
     }
   }
-  for i in 0..program.functions.size {
-    program.functions[i].mod_name = name
+  for function in program.functions {
+    function.mod_name = name
   }
   for idef in program.interfaces {
     idef.mod_name = name
-    for j in 0..idef.methods.size {
-      idef.methods[j].mod_name = name
+    for method in idef.methods {
+      method.mod_name = name
     }
   }
-  for i in 0..program.opt_ins.size {
-    program.opt_ins[i].mod_name = name
+  for opt_in in program.opt_ins {
+    opt_in.mod_name = name
   }
   for cdef in program.consts {
     cdef.mod_name = name
@@ -246,59 +242,59 @@ pub fn tag_module(program: Program, name: String, path: String) {
   }
   for lib_def in program.libs {
     lib_def.mod_name = name
-    for j in 0..lib_def.layouts.size {
-      lib_def.layouts[j].mod_name = name
-      lib_def.layouts[j].vis = lib_def.vis
+    for layout in lib_def.layouts {
+      layout.mod_name = name
+      layout.vis = lib_def.vis
     }
   }
   for q in program.quotes {
     q.mod_name = name
-    for j in 0..q.functions.size {
-      q.functions[j].mod_name = name
+    for function in q.functions {
+      function.mod_name = name
     }
   }
   for c in program.comptimes {
     c.mod_name = name
     c.qdecl.mod_name = name
-    for j in 0..c.qdecl.functions.size {
-      c.qdecl.functions[j].mod_name = name
+    for function in c.qdecl.functions {
+      function.mod_name = name
     }
   }
   for sdef in program.structs {
     for q in sdef.quotes {
       q.mod_name = name
-      for k in 0..q.functions.size {
-        q.functions[k].mod_name = name
+      for function in q.functions {
+        function.mod_name = name
       }
     }
     for c in sdef.comptimes {
       c.mod_name = name
       c.qdecl.mod_name = name
-      for k in 0..c.qdecl.functions.size {
-        c.qdecl.functions[k].mod_name = name
+      for function in c.qdecl.functions {
+        function.mod_name = name
       }
     }
   }
   for cdef in program.classes {
     for q in cdef.quotes {
       q.mod_name = name
-      for k in 0..q.functions.size {
-        q.functions[k].mod_name = name
+      for function in q.functions {
+        function.mod_name = name
       }
     }
     for c in cdef.comptimes {
       c.mod_name = name
       c.qdecl.mod_name = name
-      for k in 0..c.qdecl.functions.size {
-        c.qdecl.functions[k].mod_name = name
+      for function in c.qdecl.functions {
+        function.mod_name = name
       }
     }
   }
 }
 
 pub fn path_in_list(list: Array(String), path: String): Bool {
-  for i in 0..list.size {
-    if list[i] == path {
+  for p in list {
+    if p == path {
       return true
     }
   }
@@ -306,19 +302,19 @@ pub fn path_in_list(list: Array(String), path: String): Bool {
 }
 
 pub class Loader {
-  loaded: Hash(String, Int)
-  programs: Array(Program)
-  stack: Array(String)
-  order: Array(String)
-  mods: Array(ModInfo)
+  loaded: Hash(String, Int) = Hash(String, Int).new()
+  programs: Array(Program) = []
+  stack: Array(String) = []
+  order: Array(String) = []
+  mods: Array(ModInfo) = []
   failed: Bool = false
   pub err: CompileError? = nil
-  pub errors: DiagBag
-  dep_dirs: Array(String)
+  pub errors: DiagBag = DiagBag.new()
+  dep_dirs: Array(String) = []
   project_dir: String = ""
   pub manifest_dir: String = ""
-  mod_paths: Hash(String, String)
-  std_names: Hash(String, String)
+  mod_paths: Hash(String, String) = Hash(String, String).new()
+  std_names: Hash(String, String) = Hash(String, String).new()
   wants_prelude: Bool = false
   wants_task: Bool = false
   wants_fmt: Bool = false
@@ -326,25 +322,6 @@ pub class Loader {
   lib_read: Bool = false
   lib_rec: String = ""
   pub dep_set: DepSet? = nil
-
-  fn initialize {
-    h = Hash(String, Int).new()
-    self.loaded = h
-    self.programs = []
-    self.stack = []
-    self.order = []
-    self.mods = []
-    self.failed = false
-    self.err = nil
-    self.errors = DiagBag.new()
-    self.dep_dirs = []
-    self.project_dir = ""
-    self.manifest_dir = ""
-    mp = Hash(String, String).new()
-    self.mod_paths = mp
-    sn = Hash(String, String).new()
-    self.std_names = sn
-  }
 
   pub fn module_label(path: String): String {
     if n = self.std_names.get(path) {
@@ -555,10 +532,7 @@ pub class Loader {
       }
     }
     if hits.size == 0 {
-      anchor = self.project_dir
-      if self.manifest_dir.size > 0 {
-        anchor = self.manifest_dir
-      }
+      anchor = if self.manifest_dir.size > 0 { self.manifest_dir } else { self.project_dir }
       if set = self.dep_set {
         for stray in set.stray {
           cand = join_dir("${self.manifest_dir}/deps/${stray}", rel)
@@ -676,11 +650,11 @@ pub class Loader {
     if path_in_list(self.stack, path) {
       buf = Buf.new()
       buf.push_str("import cycle: ")
-      for i in 0..self.stack.size {
+      for i, name in self.stack {
         if i > 0 {
           buf.push_str(" -> ")
         }
-        buf.push_str(module_label(self.stack[i]))
+        buf.push_str(module_label(name))
       }
       buf.push_str(" -> ")
       buf.push_str(module_label(path))
@@ -730,29 +704,23 @@ pub class Loader {
       seen = Hash(String, Int).new()
       seen_path = Hash(String, String).new()
       imports: Array(String) = []
-      i = 0
-      while i < program.imports.size {
-        imp = program.imports[i]
+      for imp in program.imports {
         if prev = seen.get(imp.name) {
           fail(imp.loc, "already imported ${imp.name}")
-          i += 1
           continue
         }
         seen[imp.name] = 1
         child = resolve_import(path, imp.name, imp.loc)
         if child == "" {
-          i += 1
           continue
         }
         if prior = seen_path.get(child) {
           fail(imp.loc, "import ${prior} and ${imp.name} open the same file ${child}")
-          i += 1
           continue
         }
         seen_path[child] = imp.name
         load_file(child)
         imports.push(module_label(child))
-        i += 1
       }
       info = ModInfo.new(name, path)
       info.imports = imports
@@ -770,11 +738,8 @@ pub class Loader {
     if id = self.loaded.get(root_path) {
       root = self.programs[id]
       merged = Program.new(root.loc)
-      for i in 0..self.order.size {
-        pid = 0
-        if found = self.loaded.get(self.order[i]) {
-          pid = found
-        }
+      for name in self.order {
+        pid = if found = self.loaded.get(name) { found } else { 0 }
         merge_decls(merged, self.programs[pid])
       }
       merged.imports = root.imports

@@ -25,12 +25,11 @@ pub class MirBuilder {
   // The file table's index of each path (its first entry), and how many
   // of module.files it has seen: entries added by another builder of the
   // same module are taken in before a lookup.
-  file_at: Hash(String, Int)
+  file_at: Hash(String, Int) = Hash(String, Int).new()
   file_seen: Int = 0
 
   fn initialize(m: MModule) {
     self.module = m
-    self.file_at = Hash(String, Int).new()
     self.types = m.types
     self.cur_loc = mir_loc(0, 0, 0)
     self.func = MFunc.new("", 0, self.cur_loc)
@@ -89,11 +88,9 @@ pub class MirBuilder {
     names: Array(String) = []
     fields.push(mt_i32)
     names.push("tag")
-    i = 0
-    while i < payloads.size {
-      fields.push(payloads[i])
+    for i, payload in payloads {
+      fields.push(payload)
       names.push("m${i}")
-      i += 1
     }
     l = self.types.note_layout(name, mlk_union, fields, names)
     self.types.layouts[l].nil_tag = nil_tag

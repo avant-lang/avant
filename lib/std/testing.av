@@ -129,28 +129,13 @@ pub class Test {
   filter: String = ""
   matches_path: String = ""
   matched: Int = 0
-  names: Array(String)
-  rec_name: Array(String)
-  rec_ok: Array(Int)
-  rec_ms: Array(Int)
+  names: Array(String) = []
+  rec_name: Array(String) = []
+  rec_ok: Array(Int) = []
+  rec_ms: Array(Int) = []
   rec_at: Int = 0
 
   fn initialize {
-    self.passed = 0
-    self.failed = 0
-    self.depth = 0
-    self.mode = 0
-    self.dup = false
-    self.lost = false
-    self.only = ""
-    self.names_path = ""
-    self.filter = ""
-    self.matches_path = ""
-    self.matched = 0
-    self.names = []
-    self.rec_name = []
-    self.rec_ok = []
-    self.rec_ms = []
     self.rec_at = now_ms()
     if v = process.env("AVANT_TEST_ONLY"), v.size > 0 {
       self.mode = 2
@@ -406,11 +391,9 @@ pub class Test {
       return
     }
     b = Buf.new()
-    i = 0
-    while i < self.names.size {
-      b.push_str(self.names[i])
+    for name in self.names {
+      b.push_str(name)
       b.push_str("\n")
-      i += 1
     }
     // The runner starts the parallel bodies from this file: if it is
     // not written they never run, so the run fails and says why (the

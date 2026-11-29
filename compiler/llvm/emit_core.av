@@ -30,7 +30,7 @@ pub class LlEmit {
   pub ts: MTypes
   pub v: MVerifier
   pub f: MFunc
-  pub out: Buf
+  pub out: Buf = Buf.new()
   pub tn: Int = 0
   pub label: String = ""
   pub bk: Int = 0
@@ -45,10 +45,10 @@ pub class LlEmit {
   pub used_str_nil: Bool = false
   pub used_buf_nil: Bool = false
   pub frame_words: Int = -1
-  pub frame_at: Array(Int)
+  pub frame_at: Array(Int) = []
   pub frame_align: Int = 8
   pub frame_desc: String = ""
-  pub frame_maps: Array(String)
+  pub frame_maps: Array(String) = []
   // Whether the function being emitted names each slot local's address
   // once, in its entry block (%sl<n>, an optimized build), instead of a
   // GEP at each use (local_addr).
@@ -57,14 +57,14 @@ pub class LlEmit {
   // allocas (ll_ssa_plan, an optimized build): defined once and read only
   // after that in the same block, so the value itself stands for every
   // read; ssa_val holds it once its definition is emitted.
-  pub ssa_ok: Array(Bool)
-  pub ssa_val: Array(String)
+  pub ssa_ok: Array(Bool) = []
+  pub ssa_val: Array(String) = []
   // The slot locals read through a copy of their own (ll_shadow_slots):
   // true at each such local's index, in the function being emitted;
   // whether this module's functions get them (an optimized build), and
   // whether a call was emitted since the copies were last read again from
   // the frame record (resync).
-  pub shadow: Array(Bool)
+  pub shadow: Array(Bool) = []
   pub shadows_on: Bool = false
   pub resync_pending: Bool = false
   // Where a copy is read again (ll_shadow_plan), as word bit sets over
@@ -75,45 +75,45 @@ pub class LlEmit {
   // expansion is emitted (its slow block's reload also keeps what the
   // rest of the statement reads).
   pub sh_nw: Int = 0
-  pub sh_mask: Array(UInt64)
-  pub sh_live: Array(UInt64)
-  pub sh_after: Array(UInt64)
+  pub sh_mask: Array(UInt64) = []
+  pub sh_live: Array(UInt64) = []
+  pub sh_after: Array(UInt64) = []
   pub sh_inner: Bool = false
   pub cur_file: Int = 0
   pub cur_line: Int = 0
   pub cur_col: Int = 0
-  pub tlocs: Array(String)
-  tloc_seen: Hash(String, Int)
+  pub tlocs: Array(String) = []
+  tloc_seen: Hash(String, Int) = Hash(String, Int).new()
   pub trap_ovf: Bool = false
   pub trap_div0: Bool = false
   // The function's arithmetic trap blocks, one per kind and source line
   // (ll_arith_trap): "ovf FILE LINE" or "div0 FILE LINE", the column of
   // the line's first check (-1 when its checks have several), and the
   // index of each key.
-  pub arith_keys: Array(String)
-  pub arith_cols: Array(Int)
-  arith_seen: Hash(String, Int)
+  pub arith_keys: Array(String) = []
+  pub arith_cols: Array(Int) = []
+  arith_seen: Hash(String, Int) = Hash(String, Int).new()
   pub trap_bounds: Bool = false
   pub used_stubs: Bool = false
-  pub rt_names: Array(String)
-  rt_seen: Hash(String, Int)
-  pub intrinsics: Array(String)
-  intr_seen: Hash(String, Int)
+  pub rt_names: Array(String) = []
+  rt_seen: Hash(String, Int) = Hash(String, Int).new()
+  pub intrinsics: Array(String) = []
+  intr_seen: Hash(String, Int) = Hash(String, Int).new()
   pa_ty: Int = 0
   pub pa_vol: Bool = false
   pub pa_tbaa: String = ""
   pub pa_atomic: Bool = false
   pub pa_size: Bool = false
   pub used_tbaa: Bool = false
-  pub loop_md: Hash(String, Int)
+  pub loop_md: Hash(String, Int) = Hash(String, Int).new()
   pub loop_md_n: Int = 0
   // The metadata numbers after ll_tbaa_last are shared by the cold
   // loops' nodes and the field tags (field_tag): field_md maps a byte
   // offset to its access tag's number (its type node is the number
   // before it), field_at a tag's or type node's number to its offset;
   // cold_loops whether a cold loop node exists.
-  pub field_md: Hash(Int, Int)
-  pub field_at: Hash(Int, Int)
+  pub field_md: Hash(Int, Int) = Hash(Int, Int).new()
+  pub field_at: Hash(Int, Int) = Hash(Int, Int).new()
   pub cold_loops: Bool = false
   pub ov_ty: Int = 0
   // What LLVM is told about the constants computed before main
@@ -131,34 +131,11 @@ pub class LlEmit {
   pa_cslot: Int = -1
   pa_cfield: Bool = false
 
-  fn initialize(m: MModule) {
-    self.m = m
+  fn initialize(self.m) {
     self.ts = m.types
     self.v = MVerifier.new(m, mst_final)
     self.f = MFunc.new("", 0, mir_loc0())
-    self.out = Buf.new()
-    self.label = ""
-    self.rt_names = []
-    self.rt_seen = Hash(String, Int).new()
-    self.intrinsics = []
-    self.intr_seen = Hash(String, Int).new()
-    self.loop_md = Hash(String, Int).new()
     self.loop_md_n = ll_tbaa_last
-    self.field_md = Hash(Int, Int).new()
-    self.field_at = Hash(Int, Int).new()
-    self.frame_at = []
-    self.frame_maps = []
-    self.shadow = []
-    self.ssa_ok = []
-    self.ssa_val = []
-    self.sh_mask = []
-    self.sh_live = []
-    self.sh_after = []
-    self.tlocs = []
-    self.tloc_seen = Hash(String, Int).new()
-    self.arith_keys = []
-    self.arith_cols = []
-    self.arith_seen = Hash(String, Int).new()
   }
 
   // A new function: no arithmetic trap blocks yet.
@@ -199,9 +176,10 @@ pub class LlEmit {
   // address: a constant address in a cold block was hoisted into hot
   // loops as a live register (+5.8% instructions on Maze::AStar).
   pub fn site_ref: String {
-    path = "?"
-    if self.cur_file >= 0 && self.cur_file < self.m.files.size {
-      path = self.m.files[self.cur_file]
+    path = if self.cur_file >= 0 && self.cur_file < self.m.files.size {
+      self.m.files[self.cur_file]
+    } else {
+      "?"
     }
     text_ref("${path}:${self.cur_line}:${self.cur_col}")
   }
@@ -481,12 +459,7 @@ pub class LlEmit {
     // A value local is reached only through a deref (ll_ssa_plan): its
     // value is the pointer the first deref would load.
     held = ssa(p.local)
-    ptr = ""
-    if held {
-      ptr = self.ssa_val[p.local]
-    } else {
-      ptr = read_addr(p.local)
-    }
+    ptr = if held { self.ssa_val[p.local] } else { read_addr(p.local) }
     ty = self.f.locals[p.local].ty
     volatile = slot_vol(p.local)
     // The memory the place is in, from its last deref: 0 a local, 1 an
@@ -521,12 +494,16 @@ pub class LlEmit {
         if self.ts.is_refkind(ty) && mt.layout >= 0 {
           lk = self.ts.layouts[mt.layout].kind
           arr = lk == mlk_array
-          if lk == mlk_elems {
-            pend = 1
-          } else if lk == mlk_array || lk == mlk_buf {
-            pend = 2
-          } else if lk == mlk_class || lk == mlk_record {
-            pend = 3
+          switch lk {
+            case mlk_elems {
+              pend = 1
+            }
+            case mlk_array, mlk_buf {
+              pend = 2
+            }
+            case mlk_class, mlk_record {
+              pend = 3
+            }
           }
           ty = self.ts.agg(mt.layout)
         } else {
@@ -552,14 +529,12 @@ pub class LlEmit {
         }
         pend = 0
       } else {
-        et = ty
-        if mt.kind == mk_agg && (self.ts.layouts[mt.layout].kind == mlk_elems || self.ts.layouts[mt.layout].kind == mlk_carray) {
-          et = self.ts.layouts[mt.layout].fields[0]
+        et = if mt.kind == mk_agg && (self.ts.layouts[mt.layout].kind == mlk_elems || self.ts.layouts[mt.layout].kind == mlk_carray) {
+          self.ts.layouts[mt.layout].fields[0]
+        } else {
+          ty
         }
-        idx = "0"
-        if o = pr.index {
-          idx = index64(o)
-        }
+        idx = if o = pr.index { index64(o) } else { "0" }
         t = self.tmp()
         line("${t} = getelementptr inbounds ${llt(et)}, ptr ${ptr}, i64 ${idx}")
         ptr = t
@@ -831,8 +806,7 @@ pub fn ll_plain(s: String): Bool {
   if s.size == 0 {
     return false
   }
-  for i in 0..s.size {
-    c = s[i]
+  for i, c in s.bytes {
     ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 36 || c == 46 || c == 95
     if !ok && c >= 48 && c <= 57 {
       ok = i > 0

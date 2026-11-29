@@ -14,11 +14,7 @@ pub class FuncSig {
   pub ret: Ty
   pub owner: String = ""
 
-  fn initialize(name: String, node: Function, params: Array(Ty), ret: Ty) {
-    self.name = name
-    self.node = node
-    self.params = params
-    self.ret = ret
+  fn initialize(self.name, self.node, self.params, self.ret) {
   }
 
   pub fn mangled: String {
@@ -47,17 +43,13 @@ pub class CFunSig {
   // run native, their heap arguments pinned (mir/lower_ffi.av).
   pub blocking: Bool = false
 
-  fn initialize(name: String, lib_name: String, params: Array(Ty), ret: Ty) {
-    self.name = name
-    self.lib_name = lib_name
-    self.params = params
-    self.ret = ret
+  fn initialize(self.name, self.lib_name, self.params, self.ret) {
   }
 }
 
 pub fn required_arity(fnn: Function): Int {
-  for i in 0..fnn.params.size {
-    if d = fnn.params[i].default {
+  for i, param in fnn.params {
+    if d = param.default {
       return i
     }
   }
@@ -76,8 +68,8 @@ pub fn params_same(a: Array(Ty), b: Array(Ty)): Bool {
   if a.size != b.size {
     return false
   }
-  for i in 0..a.size {
-    if !a[i].same_as(b[i]) {
+  for i, x in a {
+    if !x.same_as(b[i]) {
       return false
     }
   }
@@ -97,22 +89,13 @@ pub fn sig_mangle(base: String, params: Array(Ty)): String {
 pub class SymbolTable {
   pub resolver: TypeResolver
   functions: Array(FuncSig) = []
-  fn_index: Hash(String, Int)
-  pub methods: Array(FuncSig)
-  method_index: Hash(String, Int)
-  cfuns: Array(CFunSig)
-  cfun_index: Hash(String, Int)
+  fn_index: Hash(String, Int) = Hash(String, Int).new()
+  pub methods: Array(FuncSig) = []
+  method_index: Hash(String, Int) = Hash(String, Int).new()
+  cfuns: Array(CFunSig) = []
+  cfun_index: Hash(String, Int) = Hash(String, Int).new()
 
-  fn initialize(resolver: TypeResolver) {
-    self.resolver = resolver
-    fi = Hash(String, Int).new()
-    self.fn_index = fi
-    self.methods = []
-    mi = Hash(String, Int).new()
-    self.method_index = mi
-    self.cfuns = []
-    cfi = Hash(String, Int).new()
-    self.cfun_index = cfi
+  fn initialize(self.resolver) {
   }
 
   pub fn add_function(sig: FuncSig) {

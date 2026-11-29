@@ -46,8 +46,7 @@ pub class IrBox {
   pub pkg_c: Array(PkgCUnit) = []
   pub mir: MModule? = nil
 
-  fn initialize(ok: Bool) {
-    self.ok = ok
+  fn initialize(self.ok) {
   }
 }
 
@@ -351,10 +350,8 @@ pub fn runtime_object_names: Array(String) {
 pub fn runtime_objects(root: String): Array(String) {
   names = runtime_object_names()
   objs: Array(String) = []
-  i = 0
-  while i < names.size {
-    objs.push("${root}/runtime/build/${names[i]}")
-    i += 1
+  for name in names {
+    objs.push("${root}/runtime/build/${name}")
   }
   objs
 }
@@ -370,9 +367,9 @@ pub fn runtime_tls_object(root: String): String {
 pub fn linker_flags_s(extra: Array(String)): String {
   buf = Buf.new()
   buf.push_str("-pthread -lm")
-  for i in 0..extra.size {
+  for text in extra {
     buf.push_str(" ")
-    buf.push_str(extra[i])
+    buf.push_str(text)
   }
   buf.to_s()
 }
@@ -642,19 +639,17 @@ pub class PkgCUnit {
   pub flags: Array(String) = []
   pub libs: Array(String) = []
 
-  fn initialize(name: String, dir: String) {
-    self.name = name
-    self.dir = dir
+  fn initialize(self.name, self.dir) {
   }
 }
 
 pub fn pkg_c_list(xs: Array(String)): String {
   b = Buf.new()
-  for i in 0..xs.size {
+  for i, x in xs {
     if i > 0 {
       b.push_str(", ")
     }
-    b.push_str(xs[i])
+    b.push_str(x)
   }
   b.to_s()
 }
@@ -852,8 +847,7 @@ pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
         dest = ""
       }
     }
-    for i in 0..unit.sources.size {
-      src = unit.sources[i]
+    for i, src in unit.sources {
       obj_name = "${i}-${path_basename(src)}.o"
       cached = ""
       if dest.size > 0 {
@@ -1022,13 +1016,7 @@ pub fn re2c_bin: String {
 // and the scanners re2c warned about, by id, with its first message.
 pub class Re2cBuild {
   pub obj: String = ""
-  pub bad: Hash(Int, String)
-
-  fn initialize {
-    h = Hash(Int, String).new()
-    self.bad = h
-    self.obj = ""
-  }
+  pub bad: Hash(Int, String) = Hash(Int, String).new()
 }
 
 // The scanner id (avant_re2c_find_ID) whose lines hold each line of the
@@ -1093,7 +1081,7 @@ pub fn compile_re2c(plan: Re2cPlan): Re2cBuild {
   re_path = "${base}.re"
   c_path = "${base}.c"
   log_path = "${base}.log"
-  if e = write_failure(fs.write(re_path, src)) {
+  _ = fs.write(re_path, src) else e {
     diag_puts("re2c: ${e.message()}")
     return build
   }
@@ -1173,10 +1161,7 @@ pub fn compile_c_file(path: String): String {
     return ""
   }
   base = path_basename(path)
-  name = base
-  if base.ends_with(".c") {
-    name = base[..base.size - 2]
-  }
+  name = if base.ends_with(".c") { base[..base.size - 2] } else { base }
   obj = "${tmp_new_dir()}/${name}.o"
   args: Array(String) = []
   args.push("-c")
@@ -1339,12 +1324,12 @@ pub fn split_run_args(args: Array(String)): RunSplit {
   }
   split.has_dash = seen
   files = 0
-  for j in 0..left.size {
-    if left[j].ends_with(".av") {
+  for f in left {
+    if f.ends_with(".av") {
       files += 1
-      split.file = left[j]
+      split.file = f
     } else {
-      split.link.push(left[j])
+      split.link.push(f)
     }
   }
   if files == 0 {

@@ -18,7 +18,8 @@
 #             under tools/ or tests/tools/; the test file that checks a
 #             dump golden (tests/goldens/list.txt: a changed SOURCE of a
 #             row, or a changed golden of its STEM, selects the row's TEST,
-#             as examples/http.av selects test_goldens.av); test_examples.av
+#             as examples/http.av selects test_goldens.av; so does a SOURCE
+#             that the commit's compiler moves, the corpus column's programs); test_examples.av
 #             for a changed examples/STEM.av or tests/expected/STEM.out
 #             when tests/expected/STEM.out exists (the example it runs);
 #             a changed tests/fixtures/**.av or examples/*.av that has a run
@@ -513,6 +514,16 @@ EOF
   # The touched tests, with this commit's C': by name, path and import,
   # and by the test map (the tests whose hits meet the changed lines).
   touched < "$d/changed.txt" > "$d/tests-name.txt"
+  # A program this commit moved (corpus.txt: its .ll or its message) that a dump
+  # golden's row names as its SOURCE: the row's test file checks the golden the
+  # compiler writes, and a change to the compiler moves it as a change to the
+  # program's own source would (the stale golden showed only in a full suite).
+  if [ -f "$work/tests/goldens/list.txt" ] && [ -s "$d/corpus.txt" ]; then
+    awk '{ print $NF }' "$d/corpus.txt" | LC_ALL=C sort -u | while IFS= read -r mp; do
+      awk -v p="$mp" '!/^#/ && NF >= 3 && $3 == p { print "tests/cases/" $1 ".av" }' "$work/tests/goldens/list.txt"
+    done | while IFS= read -r mt; do [ -f "$work/$mt" ] && echo "$mt"; done >> "$d/tests-name.txt"
+    LC_ALL=C sort -u -o "$d/tests-name.txt" "$d/tests-name.txt"
+  fi
   : > "$d/tests-map.txt"
   if [ -n "$tmap" ]; then
     # shellcheck disable=SC2046

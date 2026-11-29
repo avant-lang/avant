@@ -14,10 +14,7 @@ import mir.types
 import mir.ir
 
 pub fn mir_bools(n: Int, v: Bool): Array(Bool) {
-  xs: Array(Bool) = []
-  for i in 0..n {
-    xs.push(v)
-  }
+  xs: Array(Bool) = Array(Bool).new(n, v)
   xs
 }
 
@@ -31,12 +28,10 @@ fn mir_place_reads(p: MPlace, as_value: Bool, out: Array(Int)) {
   if as_value || p.last_deref() >= 0 {
     out.push(p.local)
   }
-  i = 0
-  while i < p.proj.size {
-    if o = p.proj[i].index {
+  for step in p.proj {
+    if o = step.index {
       mir_operand_reads(o, out)
     }
-    i += 1
   }
 }
 
@@ -62,17 +57,13 @@ pub fn mir_stmt_reads(st: MStmt, out: Array(Int)) {
     if p = r.place {
       mir_place_reads(p, false, out)
     }
-    i = 0
-    while i < r.ops.size {
-      mir_operand_reads(r.ops[i], out)
-      i += 1
+    for op in r.ops {
+      mir_operand_reads(op, out)
     }
   }
   mir_opt_reads(st.indirect, out)
-  i = 0
-  while i < st.args.size {
-    mir_operand_reads(st.args[i], out)
-    i += 1
+  for arg in st.args {
+    mir_operand_reads(arg, out)
   }
 }
 
@@ -180,8 +171,8 @@ pub fn mir_live_step(st: MStmt, live: Array(Bool)) {
 }
 
 fn mir_mark(live: Array(Bool), xs: Array(Int)) {
-  for i in 0..xs.size {
-    live[xs[i]] = true
+  for x in xs {
+    live[x] = true
   }
 }
 
@@ -189,8 +180,7 @@ pub fn mir_preds(f: MFunc): Array(Array(Int)) {
   ps: Array(Array(Int)) = []
   b = 0
   while b < f.blocks.size {
-    e: Array(Int) = []
-    ps.push(e)
+    ps.push([])
     b += 1
   }
   b = 0
@@ -234,13 +224,11 @@ pub fn mir_defined_in(f: MFunc): Array(UInt64) {
       outs[at + w] = full[w]
     }
     blk = f.blocks[b]
-    j = 0
-    while j < blk.stmts.size {
-      d = mir_stmt_def(blk.stmts[j])
+    for stmt in blk.stmts {
+      d = mir_stmt_def(stmt)
       if d >= 0 && d < n {
         mir_bit_on(defs, at, d)
       }
-      j += 1
     }
     b += 1
   }
@@ -438,8 +426,8 @@ pub fn mir_live_same_succ(lv: MLive, b: Int, blk: MBlock): Bool {
     if t.targets.size != hi - lo {
       return false
     }
-    for i in 0..t.targets.size {
-      if t.targets[i] != lv.succ[lo + i] {
+    for i, target in t.targets {
+      if target != lv.succ[lo + i] {
         return false
       }
     }

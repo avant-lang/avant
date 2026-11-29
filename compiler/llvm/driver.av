@@ -37,8 +37,7 @@ pub class LlvmJob {
 
   // codegen: "debug" or "release"
   // (verb_codegen's names).
-  fn initialize(codegen: String) {
-    self.codegen = codegen
+  fn initialize(self.codegen) {
   }
 }
 
@@ -64,17 +63,15 @@ pub fn llvm_verify(m: MModule): String {
     return ""
   }
   buf = Buf.new()
-  i = 0
-  while i < errs.size {
+  for i, err in errs {
     if i > 0 {
       buf.push_str("\n")
     }
-    r = errs[i].render(m)
+    r = err.render(m)
     if r.size > 0 && r[r.size - 1] == 10 {
       r = r[..r.size - 1]
     }
     buf.push_str(r)
-    i += 1
   }
   buf.to_s()
 }
@@ -150,7 +147,7 @@ pub fn llvm_object(box: IrBox, job: LlvmJob, obj_path: String): String {
   name = r.name
   r = LlvmText.new()
   if job.keep_ll.size > 0 {
-    if e = write_failure(fs.write(job.keep_ll, text)) {
+    _ = fs.write(job.keep_ll, text) else e {
       return e.message()
     }
   }
@@ -181,7 +178,7 @@ pub fn llvm_emit_ll(box: IrBox, inline_fast: Bool, ll_path: String): String {
   if r.err.size > 0 {
     return r.err
   }
-  if e = write_failure(fs.write(ll_path, r.text)) {
+  _ = fs.write(ll_path, r.text) else e {
     return e.message()
   }
   ""
@@ -294,10 +291,7 @@ pub fn llvm_linker_name_reads(path: String): Int {
 // link costs every program three processes: the suite's wall read 3%
 // more with it).
 pub fn llvm_linker_reads_script(flags: Array(String), log: String): Bool {
-  probe = false
-  if v = process.env("CC") {
-    probe = v.size > 0
-  }
+  probe = if v = process.env("CC") { v.size > 0 } else { false }
   for f in flags {
     if f.starts_with("-fuse-ld=") {
       u = f[9..f.size]
@@ -430,19 +424,17 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
   line = linker_flags_s(extra)
   words = line.split(" ")
   flags: Array(String) = []
-  i = 0
-  while i < words.size {
-    if words[i].size > 0 {
-      args.push(words[i])
-      flags.push(words[i])
+  for word in words {
+    if word.size > 0 {
+      args.push(word)
+      flags.push(word)
     }
-    i += 1
   }
   dir = llvm_out_parent(obj)
   script = ""
   if llvm_linker_reads_script(flags, "${dir}/linker.txt") {
     script = "${dir}/avant_hot.ld"
-    if e = write_failure(fs.write(script, llvm_hot_script())) {
+    _ = fs.write(script, llvm_hot_script()) else e {
       return e.message()
     }
     args.push("-Wl,-T,${script}")

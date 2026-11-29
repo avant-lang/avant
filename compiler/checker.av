@@ -12,15 +12,10 @@ import typed_ir
 import checker.names
 
 pub class Scope {
-  pub names: Hash(String, Int)
+  pub names: Hash(String, Int) = Hash(String, Int).new()
   // The names a failed statement bound to a failed value's Int (the
   // cascade rule): reading one reports nothing more.
   pub failed: Hash(String, Int)? = nil
-
-  fn initialize {
-    n = Hash(String, Int).new()
-    self.names = n
-  }
 }
 
 // The flow facts the checker proves inside one function body (bounds,
@@ -96,28 +91,28 @@ pub fn defer_exit_message(what: String): String {
 pub class Checker {
   source: Source
   pub program: Program
-  pub resolver: TypeResolver
+  pub resolver: TypeResolver = TypeResolver.new()
   pub functions: Array(FuncSig)
-  pub fn_index: Hash(String, Int)
-  pub methods: Array(FuncSig)
-  pub method_index: Hash(String, Int)
+  pub fn_index: Hash(String, Int) = Hash(String, Int).new()
+  pub methods: Array(FuncSig) = []
+  pub method_index: Hash(String, Int) = Hash(String, Int).new()
   // Every index of functions (from 1) and of methods by name,
   // ascending: the scans that look for a name visit only these. (a
   // name's list is lists[k], k its entry in the Hash).
-  pub fns_named: Hash(String, Int)
-  pub methods_named: Hash(String, Int)
-  pub fn_lists: Array(Array(Int))
-  pub method_lists: Array(Array(Int))
-  pub none_named: Array(Int)
-  pub cfuns: Array(CFunSig)
-  pub cfun_index: Hash(String, Int)
-  pub lib_names: Hash(String, Int)
-  pub c_symbols: Hash(String, String)
+  pub fns_named: Hash(String, Int) = Hash(String, Int).new()
+  pub methods_named: Hash(String, Int) = Hash(String, Int).new()
+  pub fn_lists: Array(Array(Int)) = []
+  pub method_lists: Array(Array(Int)) = []
+  pub none_named: Array(Int) = []
+  pub cfuns: Array(CFunSig) = []
+  pub cfun_index: Hash(String, Int) = Hash(String, Int).new()
+  pub lib_names: Hash(String, Int) = Hash(String, Int).new()
+  pub c_symbols: Hash(String, String) = Hash(String, String).new()
   pub reserved: Set(String)
-  pub scopes: Array(Scope)
+  pub scopes: Array(Scope) = []
   failed: Bool = false
   pub err: CompileError? = nil
-  pub errors: DiagBag
+  pub errors: DiagBag = DiagBag.new()
   resolver_pulled: Int = 0
   // How much of the resolver's bag the checker has seen: its pushes, its
   // hidden errors, and its kept items as of the last pull.
@@ -161,29 +156,29 @@ pub class Checker {
   pub carray_ok: Bool = false
   pub recv_type: String = ""
   pub self_name: String = ""
-  pub pending: Array(Function)
-  pub instances: Array(Function)
+  pub pending: Array(Function) = []
+  pub instances: Array(Function) = []
   next_ol: Int = 1
   pub current_module: String = ""
   pub call_mod: String = ""
   pub root_module: String = ""
-  pub type_mod: Hash(String, String)
-  pub type_vis: Hash(String, Int)
-  pub type_list: Hash(String, String)
-  pub type_multi: Hash(String, Int)
+  pub type_mod: Hash(String, String) = Hash(String, String).new()
+  pub type_vis: Hash(String, Int) = Hash(String, Int).new()
+  pub type_list: Hash(String, String) = Hash(String, String).new()
+  pub type_multi: Hash(String, Int) = Hash(String, Int).new()
   // Each type alias's type by type_slot(module, name), resolved once where
   // it is declared (check_aliases); an alias whose body failed is absent.
-  pub alias_tys: Hash(String, Ty)
-  pub lib_mod: Hash(String, String)
-  pub lib_vis: Hash(String, Int)
-  pub known_mods: Hash(String, Int)
+  pub alias_tys: Hash(String, Ty) = Hash(String, Ty).new()
+  pub lib_mod: Hash(String, String) = Hash(String, String).new()
+  pub lib_vis: Hash(String, Int) = Hash(String, Int).new()
+  pub known_mods: Hash(String, Int) = Hash(String, Int).new()
   // The last names of the imports that have a dot (std.time: time), so a
   // name that is none of them is not looked at twice (qualify_last_name).
-  pub last_names: Hash(String, Int)
+  pub last_names: Hash(String, Int) = Hash(String, Int).new()
   // The module constants (checker/consts.av), and each one's index
   // there by module and name (const_slot).
-  pub const_list: Array(ConstVal)
-  pub const_vals: Hash(String, Int)
+  pub const_list: Array(ConstVal) = []
+  pub const_vals: Hash(String, Int) = Hash(String, Int).new()
   // The start-up order of the constant whose value is being checked
   // (checker/const_values.av), -1 elsewhere.
   pub const_checking: Int = -1
@@ -221,8 +216,8 @@ pub class Checker {
   pub handle_tys: Array(Ty) = []
   pub handle_at: Array(Location) = []
   pub handle_what: Array(String) = []
-  pub lam_exprs: Array(Expr)
-  pub lam_scopes: Array(Int)
+  pub lam_exprs: Array(Expr) = []
+  pub lam_scopes: Array(Int) = []
   pub lambda_infer: Bool = false
   pub inferred_ret: Ty
   // In a lambda whose result is inferred: whether a `return` or its end
@@ -237,16 +232,16 @@ pub class Checker {
   // inline_enter). Empty and nil in a function or a lambda of its own.
   pub inline_what: String = ""
   pub inline_target: Block? = nil
-  pub spawn_skip: Array(String)
+  pub spawn_skip: Array(String) = []
   // A `.parallel` body's element parameter while its body is walked for
   // captures (checker/spawn.av): the element is the frozen input's own,
   // so a change through it is refused as one through a captured name.
   pub par_param: String = ""
   pub par_param_ty: Ty? = nil
-  pub pending_handles: Array(String)
-  pub pending_arrays: Array(String)
-  pub facts: FlowFacts
-  pub adopted: Hash(String, Int)
+  pub pending_handles: Array(String) = []
+  pub pending_arrays: Array(String) = []
+  pub facts: FlowFacts = FlowFacts.new()
+  pub adopted: Hash(String, Int) = Hash(String, Int).new()
   pub adopt_pending: Bool = false
   pub ready_adopt: Bool = false
   pub in_adopt: Bool = false
@@ -349,99 +344,25 @@ pub class Checker {
   // ty_may_reach's answers for the walks' proofs, by the two types' texts.
   pub walk_reach: Hash(String, Bool) = Hash(String, Bool).new()
   pub witness_note: String = ""
-  pub impls: Array(ImplFact)
-  pub sig_params: Array(Ty)
+  pub impls: Array(ImplFact) = []
+  pub sig_params: Array(Ty) = []
   pub sig_ret: Ty
-  pub sig_vars: Array(String)
-  pub wit_params: Array(Ty)
+  pub sig_vars: Array(String) = []
+  pub wit_params: Array(Ty) = []
   pub wit_ret: Ty
-  pub wit_vars: Array(String)
+  pub wit_vars: Array(String) = []
 
-  fn initialize(source: Source, program: Program) {
-    self.source = source
-    self.program = program
-    self.resolver = TypeResolver.new()
+  fn initialize(self.source, self.program) {
     fns: Array(FuncSig) = []
     dummy_fn = Function.new(program.loc, "")
     dummy_params: Array(Ty) = []
     fns.push(FuncSig.new("", dummy_fn, dummy_params, ty_void()))
     self.functions = fns
-    fi = Hash(String, Int).new()
-    self.fn_index = fi
-    self.methods = []
-    mi = Hash(String, Int).new()
-    self.method_index = mi
-    self.fns_named = Hash(String, Int).new()
-    self.methods_named = Hash(String, Int).new()
-    self.fn_lists = []
-    self.method_lists = []
-    self.none_named = []
-    self.cfuns = []
-    cfi = Hash(String, Int).new()
-    self.cfun_index = cfi
-    ln = Hash(String, Int).new()
-    self.lib_names = ln
-    cs = Hash(String, String).new()
-    self.c_symbols = cs
     self.reserved = reserved_c_names()
-    self.scopes = []
-    self.failed = false
-    self.err = nil
-    self.errors = DiagBag.new()
-    self.resolver_pulled = 0
-    self.resolver_pushes = 0
-    self.resolver_hidden = 0
-    self.resolver_kept = 0
-    self.poisoned = false
     self.return_type = ty_void()
-    self.loop_depth = 0
-    self.self_name = ""
-    self.pending = []
-    self.instances = []
-    self.next_ol = 1
-    self.current_module = ""
-    self.root_module = ""
-    tm = Hash(String, String).new()
-    self.type_mod = tm
-    tv = Hash(String, Int).new()
-    self.type_vis = tv
-    tl = Hash(String, String).new()
-    self.type_list = tl
-    tmu = Hash(String, Int).new()
-    self.type_multi = tmu
-    ats = Hash(String, Ty).new()
-    self.alias_tys = ats
-    lm = Hash(String, String).new()
-    self.lib_mod = lm
-    lv = Hash(String, Int).new()
-    self.lib_vis = lv
-    km = Hash(String, Int).new()
-    self.known_mods = km
-    lnm = Hash(String, Int).new()
-    self.last_names = lnm
-    self.const_list = []
-    self.const_vals = Hash(String, Int).new()
-    self.lam_exprs = []
-    self.lam_scopes = []
-    self.lambda_infer = false
     self.inferred_ret = ty_void()
-    self.spawn_skip = []
-    self.pending_handles = []
-    self.pending_arrays = []
-    self.facts = FlowFacts.new()
-    ad = Hash(String, Int).new()
-    self.adopted = ad
-    self.adopt_pending = false
-    self.ready_adopt = false
-    self.in_adopt = false
-    self.in_task = 0
-    self.impls = []
-    self.sig_params = []
     self.sig_ret = ty_void()
-    self.sig_vars = []
-    self.wit_params = []
     self.wit_ret = ty_void()
-    self.wit_vars = []
   }
 
   pub fn has_err: Bool {
@@ -822,9 +743,7 @@ pub class Checker {
         }
       }
     }
-    i = 0
-    while i < fnn.params.size {
-      param = fnn.params[i]
+    for i, param in fnn.params {
       if existing = lookup(param.name) {
         fail(param.loc, "duplicate parameter ${param.name}")
         self.pop_scope()
@@ -833,12 +752,7 @@ pub class Checker {
       }
       bind(param.name, params[i])
       if default = param.default {
-        earlier: Array(String) = []
-        j = 0
-        while j < i {
-          earlier.push(fnn.params[j].name)
-          j += 1
-        }
+        earlier: Array(String) = Array(String).new(i, (j) { fnn.params[j].name })
         hit = default_assigns(default, earlier)
         if hit.size > 0 {
           fail(default.loc, "the default of ${param.name} assigns to the earlier parameter ${hit}: a default only reads the parameters before it (the assignment would change a copy no one else sees); compute the new value in the function's body")
@@ -862,7 +776,6 @@ pub class Checker {
           return
         }
       }
-      i += 1
     }
     self.current_fn = fnn
     saved_consumes = self.consumes
@@ -983,22 +896,20 @@ pub class Checker {
   }
 
   pub fn check_body(body: Array(Stmt), expected: Ty, at_tail: Bool) {
-    i = 0
-    while i < body.size {
+    for i, stmt in body {
       last = false
       if at_tail && i == body.size - 1 {
         last = true
       }
-      if body[i].kind == st_while && i > 0 {
-        annotate_vstep(body[i - 1], body[i])
+      if stmt.kind == st_while && i > 0 {
+        annotate_vstep(body[i - 1], stmt)
       }
       self.clear_poison()
       self.facts.after_follows = true
-      check_block_stmt(body[i], expected, last)
+      check_block_stmt(stmt, expected, last)
       if !self.has_err() {
-        fact_after_stmt(body[i])
+        fact_after_stmt(stmt)
       }
-      i += 1
     }
   }
 
@@ -2495,10 +2406,7 @@ pub class Checker {
     if !(fails.size == 1 && fails[0].is_nil()) || !left.is_nilable() {
       // A failure other than nil, or a success part of several
       // members: the fallback is a value of the success part.
-      payload = left
-      if s = ty_success_part(left) {
-        payload = s
-      }
+      payload = if s = ty_success_part(left) { s } else { left }
       right = check_expr_as(right_expr, payload)
       if ty_assignable(right, payload) {
         return payload
@@ -3542,10 +3450,7 @@ pub class Checker {
 
   pub fn check_ptr_member(expr: Expr, object: Ty): Ty {
     owner = method_owner_name(object)
-    pointee = object
-    if inner = object.inner {
-      pointee = inner
-    }
+    pointee = if inner = object.inner { inner } else { object }
     if pointee.is_clayout() {
       if field_ty = pointee.field_named(expr.ident) {
         for ms0 in self.methods {
@@ -4070,9 +3975,7 @@ pub class Checker {
       return ty
     }
     seen = Hash(String, Int).new()
-    i = 0
-    while i < expr.field_names.size {
-      fname = expr.field_names[i]
+    for i, fname in expr.field_names {
       value = expr.field_exprs[i]
       if prev = seen.get(fname) {
         fail(value.loc, "duplicate field ${fname}")
@@ -4090,7 +3993,6 @@ pub class Checker {
         label = ty.show()
         fail(value.loc, "no field ${fname} on ${label}")
       }
-      i += 1
     }
     // Once per literal: the first private field it leaves out.
     private_said = false
@@ -4164,8 +4066,7 @@ pub class Checker {
       saved_floors = self.lam_scopes
       saved_in = self.in_default
       saved_owner = self.default_owner
-      fresh: Array(Scope) = []
-      self.scopes = fresh
+      self.scopes = []
       push_scope()
       floors: Array(Int) = []
       for fl in saved_floors {
@@ -4286,27 +4187,20 @@ pub class Checker {
   // repeated type parameter), so no binding conflicts.
   pub fn apply_want_args(origin: String, params: Array(String), has_want: Bool, want: Ty, keys: Array(String), vals: Array(Ty)) {
     if has_want && want.origin == origin && want.ty_args.size == params.size {
-      i = 0
-      while i < params.size {
+      for i, param in params {
         warg = want.ty_args[i]
         if !type.ty_has_var(warg) {
-          _ = unify_ty(ty_var(params[i]), warg, keys, vals)
+          _ = unify_ty(ty_var(param), warg, keys, vals)
         }
-        i += 1
       }
     }
   }
 
   pub fn solved_args(params: Array(String), keys: Array(String), vals: Array(Ty), loc: Location): Array(Ty)? {
     out: Array(Ty) = []
-    i = 0
-    while i < params.size {
-      if got = subst_get(keys, vals, params[i]) {
-        out.push(got)
-      } else {
-        return nil
-      }
-      i += 1
+    for param in params {
+      got = subst_get(keys, vals, param) ?? return nil
+      out.push(got)
     }
     out
   }
@@ -4314,10 +4208,8 @@ pub class Checker {
   pub fn instantiate_applied(name: String, mod_name: String, args: Array(Ty), loc: Location): Ty {
     tn = TypeName.new(loc, name)
     tn.mod_name = mod_name
-    i = 0
-    while i < args.size {
-      tn.args.push(ty_to_type_name(args[i], loc))
-      i += 1
+    for arg in args {
+      tn.args.push(ty_to_type_name(arg, loc))
     }
     ty = resolve_in_module(tn)
     self.pull_resolve()
@@ -4329,12 +4221,10 @@ pub class Checker {
     self.resolver.set_tparams(params)
     patterns: Array(Ty) = []
     names: Array(String) = []
-    i = 0
-    while i < tmpl.fields.size {
-      names.push(tmpl.fields[i].name)
-      patterns.push(self.resolver.resolve_value(tmpl.fields[i].type))
+    for field in tmpl.fields {
+      names.push(field.name)
+      patterns.push(self.resolver.resolve_value(field.type))
       self.pull_resolve()
-      i += 1
     }
     self.resolver.clear_tparams()
     if self.has_err() {
@@ -4371,8 +4261,8 @@ pub class Checker {
       }
       seen[fname] = 1
       pat: Ty? = nil
-      for j in 0..names.size {
-        if names[j] == fname {
+      for j, name in names {
+        if name == fname {
           pat = patterns[j]
         }
       }
@@ -4488,7 +4378,7 @@ pub class Checker {
         // receiver: the name becomes self.name.
         r0 = Expr.new(ex_name, expr.loc)
         r0.ident = self.self_name
-        dummy0 = check_expr(r0)
+        check_expr(r0)
         expr.kind = ex_field
         expr.object = r0
         return field_ty
@@ -5191,10 +5081,7 @@ pub class Checker {
       if op == tk_eq_eq || op == tk_not_eq {
         fail(expr.loc, "cannot compare ${left.show()} with ${right.show()}: == and != compare two values of one enum")
       } else {
-        et = left
-        if !left.is_enum() {
-          et = right
-        }
+        et = if !left.is_enum() { right } else { left }
         fail(expr.loc, "only == and != apply to ${et.show()}: an enum has no order and no arithmetic")
       }
       return t_bool()
@@ -5754,9 +5641,7 @@ pub class Checker {
       fail(expr.loc, "${label} takes ${args_word(params.size)}, given ${expr.args.size}")
       return
     }
-    i = 0
-    while i < expr.args.size {
-      call_arg = expr.args[i]
+    for i, call_arg in expr.args {
       got = t_int()
       if params[i].is_fn() {
         if call_arg.kind == ex_name {
@@ -5775,7 +5660,6 @@ pub class Checker {
         n = i + 1
         fail(call_arg.loc, "argument ${n} of ${label} is ${got.show()}, expected ${params[i].show()}")
       }
-      i += 1
     }
   }
 
@@ -5847,11 +5731,9 @@ pub class Checker {
       saved_scope = self.resolver.scope_mod
       self.resolver.scope_mod = cdef.mod_name
       pats: Array(Ty) = []
-      i = 0
-      while i < init.params.size {
-        pats.push(self.resolver.resolve_value(init.params[i].type))
+      for param in init.params {
+        pats.push(self.resolver.resolve_value(param.type))
         self.pull_resolve()
-        i += 1
       }
       self.resolver.scope_mod = saved_scope
       self.resolver.clear_tparams()
@@ -5909,10 +5791,8 @@ pub class Checker {
         if has_pre {
           arg_tys.concat(pre)
         } else {
-          ai = 0
-          while ai < expr.args.size {
-            arg_tys.push(check_call_arg(expr.args[ai]))
-            ai += 1
+          for arg in expr.args {
+            arg_tys.push(check_call_arg(arg))
           }
         }
         none: Ty? = nil
@@ -6152,8 +6032,7 @@ pub class Checker {
   // arguments (type_app_as_call) is dropped so no later walk meets it.
   pub fn take_type_app(recv: Expr) {
     if recv.kind == ex_name && recv.type_args.size > 0 {
-      none: Array(Expr) = []
-      recv.args = none
+      recv.args = []
     }
   }
 
@@ -6768,14 +6647,12 @@ pub class Checker {
     }
     branch_tys: Array(Ty) = []
     branch_locs: Array(Location) = []
-    i = 0
-    while i < expr.cases.size {
-      bt = check_switch_branch_bound(expr.cases[i].body, has_want, want, arm_binding(expr.cases[i]), arm_binding_ty(expr.cases[i], disc))
-      if !arm_leaves(expr.cases[i].body) {
+    for c in expr.cases {
+      bt = check_switch_branch_bound(c.body, has_want, want, arm_binding(c), arm_binding_ty(c, disc))
+      if !arm_leaves(c.body) {
         branch_tys.push(bt)
-        branch_locs.push(arm_value_loc(expr.cases[i].body, expr.loc))
+        branch_locs.push(arm_value_loc(c.body, expr.loc))
       }
-      i += 1
     }
     if expr.has_else {
       et = check_switch_branch(expr.else_body, has_want, want)
@@ -6786,8 +6663,8 @@ pub class Checker {
     }
     all_void = true
     any_void = false
-    for ix in 0..branch_tys.size {
-      if branch_tys[ix].is_void() {
+    for branch_ty in branch_tys {
+      if branch_ty.is_void() {
         any_void = true
       } else {
         all_void = false
@@ -6806,8 +6683,7 @@ pub class Checker {
     }
     if has_want && !want.is_void() {
       one = true
-      for bi in 0..branch_tys.size {
-        branch_ty = branch_tys[bi]
+      for bi, branch_ty in branch_tys {
         if !ty_assignable(branch_ty, want) {
           fail(branch_locs[bi], "switch branch is ${branch_ty.show()}, expected ${want.show()}")
         }
@@ -6876,10 +6752,7 @@ pub class Checker {
         return check_const_label(label, disc)
       }
       if label.kind == lb_int && !label.neg && label.bits <= 1 {
-        word = "false"
-        if label.bits == 1 {
-          word = "true"
-        }
+        word = if label.bits == 1 { "true" } else { "false" }
         fail(label.loc, "a case label of a switch over Bool is true or false: write `case ${word}`")
         return false
       }
@@ -6981,10 +6854,7 @@ pub class Checker {
   // An integer, name or range label as written, for messages.
   pub fn case_label_text(label: CaseLabel): String {
     if label.kind == lb_range {
-      op = ".."
-      if label.incl {
-        op = "..="
-      }
+      op = if label.incl { "..=" } else { ".." }
       lo_text = ""
       hi_text = ""
       if a = label.lo {
@@ -7008,21 +6878,14 @@ pub class Checker {
   // both, where one is a range (two equal values are the duplicate
   // error).
   pub fn check_label_overlaps(labels: Array(CaseLabel), disc: Ty) {
-    for j in 0..labels.size {
-      b = labels[j]
+    for j, b in labels {
       for i in 0..j {
         a = labels[i]
         if a.kind != lb_range && b.kind != lb_range {
           continue
         }
-        a_hi = a.int_val
-        if a.kind == lb_range {
-          a_hi = a.hi_val
-        }
-        b_hi = b.int_val
-        if b.kind == lb_range {
-          b_hi = b.hi_val
-        }
+        a_hi = if a.kind == lb_range { a.hi_val } else { a.int_val }
+        b_hi = if b.kind == lb_range { b.hi_val } else { b.int_val }
         lo = case_ord(a.int_val, disc)
         if case_ord(b.int_val, disc) > lo {
           lo = case_ord(b.int_val, disc)
@@ -7132,8 +6995,8 @@ pub class Checker {
   }
 
   pub fn first_payload_index(disc: Ty): Int {
-    for i in 0..disc.members.size {
-      if !disc.members[i].is_nil() {
+    for i, member in disc.members {
+      if !member.is_nil() {
         return i
       }
     }
@@ -7177,8 +7040,7 @@ pub class Checker {
   pub fn quote_label(text: String): String {
     buf = Buf.new()
     buf.push_str("\"")
-    for i in 0..text.size {
-      c = text[i]
+    for c in text.bytes {
       if c == 34 || c == 92 {
         buf.push_byte(92)
       }
@@ -7211,11 +7073,11 @@ pub class Checker {
     if disc.is_enum() {
       names = disc.enum_names()
       vals = disc.enum_vals()
-      for i in 0..names.size {
+      for i, name in names {
         if covered.has(vals[i]) {
           continue
         }
-        missing.push(names[i])
+        missing.push(name)
       }
     }
     missing
@@ -7223,11 +7085,11 @@ pub class Checker {
 
   pub fn join_names(names: Array(String)): String {
     buf = Buf.new()
-    for i in 0..names.size {
+    for i, name in names {
       if i > 0 {
         buf.push_str(", ")
       }
-      buf.push_str(names[i])
+      buf.push_str(name)
     }
     buf.to_s()
   }
@@ -7337,9 +7199,7 @@ pub class Checker {
     }
     self.push_scope()
     last = block.body[block.body.size - 1]
-    i = 0
-    while i < block.body.size {
-      stmt = block.body[i]
+    for i, stmt in block.body {
       if i == block.body.size - 1 {
         if stmt.kind == st_expr {
           if e = stmt.expr {
@@ -7377,7 +7237,6 @@ pub class Checker {
         return t_int()
       }
       check_block_stmt(stmt, self.return_type, false)
-      i += 1
     }
     self.pop_scope()
     t_int()
@@ -7456,10 +7315,7 @@ pub class Checker {
           // and the last expression read as errors of their own.
           written = inline_result(b)
           if !written.is_void() && !self.has_err() {
-            who = "m"
-            if o = expr.object, o.kind == ex_name {
-              who = o.ident
-            }
+            who = if o = expr.object, o.kind == ex_name { o.ident } else { "m" }
             fail(b.loc, "this ${expr.callee}'s value is unused: it is a statement, and its lambda declares the result ${written.show()}; to drop the value, write `_ = ${who}.${expr.callee}(...)`, or remove the result type")
             self.pop_scope()
             return t_void()
@@ -7607,9 +7463,7 @@ pub class Checker {
       self.pop_scope()
       return t_void()
     }
-    i = 0
-    while i < body.size {
-      stmt = body[i]
+    for i, stmt in body {
       if i == body.size - 1 {
         if stmt.kind == st_expr && !ast_stmt_exits(stmt) {
           if e = stmt.expr {
@@ -7630,7 +7484,6 @@ pub class Checker {
         return t_void()
       }
       check_block_stmt(stmt, self.return_type, false)
-      i += 1
     }
     self.pop_scope()
     t_void()
@@ -7749,9 +7602,7 @@ pub class Checker {
   pub fn check_value_branch(body: Array(Stmt), has_want: Bool, want: Ty): Ty? {
     self.push_scope()
     result: Ty? = t_void()
-    i = 0
-    while i < body.size {
-      st = body[i]
+    for i, st in body {
       if i == body.size - 1 {
         k = st.kind
         if k == st_expr && !ast_stmt_exits(st) {
@@ -7777,7 +7628,6 @@ pub class Checker {
       } else {
         check_block_stmt(st, self.return_type, false)
       }
-      i += 1
     }
     self.pop_scope()
     result

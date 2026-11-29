@@ -208,7 +208,7 @@ pub fn (checker_self: Checker) resolve_range_step(stmt: Stmt) {
         } else if cv.iv == Int.min {
           checker_self.fail(named.loc, "for ... by ${what}: the constant ${what} is too large a step")
         } else if cv.iv < 0 {
-          by = (0 - cv.iv).to_u64()
+          by = (-cv.iv).to_u64()
           down = !down
         } else {
           by = cv.iv.to_u64()
@@ -418,10 +418,7 @@ pub fn (checker_self: Checker) refuse_walk_change(expr: Expr, recv: Expr): Bool 
   if checker_self.place_names.size == 0 && checker_self.walk_texts.size == 0 {
     return false
   }
-  c = expr.callee
-  if expr.kind == ex_field {
-    c = expr.ident
-  }
+  c = if expr.kind == ex_field { expr.ident } else { expr.callee }
   // A change of the size, of the storage or of the order (array_verbs.av);
   // an overwrite in place (fill) moves no element.
   if !array_verb_has(c, av_shrinks + av_grows + av_moves + av_reorders) {
@@ -484,18 +481,12 @@ pub fn (checker_self: Checker) check_copy_calls {
   for f in checker_self.pending {
     rw.add(f)
   }
-  i = 0
-  while i < checker_self.copy_calls.size {
-    e = checker_self.copy_calls[i]
+  for i, e in checker_self.copy_calls {
     if rw.writes(e.resolved) {
-      name = e.callee
-      if e.kind == ex_field {
-        name = e.ident
-      }
+      name = if e.kind == ex_field { e.ident } else { e.callee }
       checker_self.fail(e.loc, "this call changes a copy: ${name} changes its receiver, and ${copy_param_what(checker_self.copy_call_names[i], checker_self.copy_call_kinds[i])}")
       return
     }
-    i += 1
   }
 }
 
@@ -536,10 +527,7 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
     if stmt.pre.size < 2 || stmt.body.size < 2 {
       return ""
     }
-    pos = ""
-    if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") {
-      pos = pi.ident
-    }
+    pos = if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") { pi.ident } else { "" }
     if pty.is_array() && pos.size == 0 {
       if v = pre0.value, src = string_of_fields(v) {
         checker_self.for_fields(stmt, src)
@@ -555,11 +543,12 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
     if pos.size > 0 {
       return "for ${pos}, ... in: a position is counted over an Array, Bytes, a Buf or s.bytes, got ${pty.show()}; count it beside the loop (${pos} = 0 before it, ${pos} += 1 at the end of the body)"
     }
-    method = ""
-    if checker_self.is_sync_ty(pty, "Channel") {
-      method = "recv"
+    method = if checker_self.is_sync_ty(pty, "Channel") {
+      "recv"
     } else if pty.is_agg() && checker_self.user_op(pty, "next") {
-      method = "next"
+      "next"
+    } else {
+      ""
     }
     if method.size == 0 {
       if pty.is_agg() {
@@ -647,10 +636,7 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
     if checker_self.name_failed(pt.ident) {
       return false
     }
-    pos = ""
-    if !pi.ident.starts_with("__for") {
-      pos = pi.ident
-    }
+    pos = if !pi.ident.starts_with("__for") { pi.ident } else { "" }
     base = pt.ident[..pt.ident.size - 2]
     params: Array(String) = []
     if pos.size > 0 && pty.is_struct() && pty.mod_name == "std.http" && (pty.origin == "Headers" || pty.name == "Headers") {
@@ -956,8 +942,8 @@ pub fn for_unadvance_expr(e: Expr, counter: String) {
     return
   }
   if e.kind == ex_switch {
-    for ci in 0..e.cases.size {
-      e.cases[ci].body = for_unadvance(e.cases[ci].body, counter)
+    for c in e.cases {
+      c.body = for_unadvance(c.body, counter)
     }
     e.else_body = for_unadvance(e.else_body, counter)
   }
@@ -1106,9 +1092,7 @@ pub class WalkPending {
   pub stmt: Stmt? = nil
   pub expr: Expr? = nil
 
-  fn initialize(arr: Ty, callees: Array(String)) {
-    self.arr = arr
-    self.callees = callees
+  fn initialize(self.arr, self.callees) {
   }
 }
 
@@ -1131,9 +1115,7 @@ pub class WalkProof {
   // the reorders; a sort's comparator's, the shrinks.
   pub verbs: Int = 0
 
-  fn initialize(arr: Ty, reach: Hash(String, Bool)) {
-    self.arr = arr
-    self.reach = reach
+  fn initialize(self.arr, self.reach) {
     self.arr_key = mangle_ty(arr)
   }
 }
@@ -1577,13 +1559,10 @@ fn ws_build(ws: WalkSummary, seeds: Array(Int)) {
   n = ws.fns.size
   scanned: Array(Bool) = []
   for i in 0..n {
-    none: Array(Int) = []
-    ws.calls.push(none)
-    no_tys: Array(Ty) = []
-    ws.rtys.push(no_tys)
+    ws.calls.push([])
+    ws.rtys.push([])
     ws.unknown.push(false)
-    none2: Array(Int) = []
-    ws.callers.push(none2)
+    ws.callers.push([])
     scanned.push(false)
   }
   todo: Array(Int) = []
