@@ -19,10 +19,8 @@ import std.process
 fn golden_progs(c: Checks): Array(String) {
   xs: Array(String) = []
   names = golden_names_of(c, "test_strings")
-  i = 0
-  while i < names.size {
-    xs.push("tests/fixtures/strings/${names[i]}.av")
-    i += 1
+  for name in names {
+    xs.push("tests/fixtures/strings/${name}.av")
   }
   xs
 }
@@ -72,11 +70,9 @@ fn test_strings(c: Checks, compiler: String, root: String, dir: String) {
 
   // The first wave: the compiles and the dumps.
   jobs: Array(HJob) = []
-  i = 0
-  while i < progs.size {
-    k = key_of(progs[i])
-    jobs.push(compile_job("AVANT_BACKEND=llvm", compiler, "${root}/${progs[i]}", "${dir}/${k}.new", "${dir}/${k}.new.log"))
-    i += 1
+  for prog in progs {
+    k = key_of(prog)
+    jobs.push(compile_job("AVANT_BACKEND=llvm", compiler, "${root}/${prog}", "${dir}/${k}.new", "${dir}/${k}.new.log"))
   }
   i = 0
   while i < gp.size {
@@ -116,16 +112,14 @@ fn test_strings(c: Checks, compiler: String, root: String, dir: String) {
   envs = gc_envs()
   per = 1 + envs.size
   runs: Array(HJob) = []
-  i = 0
-  while i < progs.size {
-    k = key_of(progs[i])
+  for prog in progs {
+    k = key_of(prog)
     runs.push(run_job(dir, "${k}.new", "${k}.b"))
     e = 0
     while e < envs.size {
       runs.push(run_job_env(dir, "${k}.new", "${k}.g${e}", envs[e]))
       e += 1
     }
-    i += 1
   }
   run_waves(runs)
   i = 0
@@ -137,12 +131,10 @@ fn test_strings(c: Checks, compiler: String, root: String, dir: String) {
     c.eq_int(runs[per * i].code, golden_status(root, p), "${p}: the golden exit status")
     c.eq_str(log_text("${dir}/${k}.b.out"), want_out, "${p}: the golden stdout")
     c.eq_str(log_text("${dir}/${k}.b.err"), want_err, "${p}: the golden stderr")
-    e = 0
-    while e < envs.size {
-      c.eq_int(runs[per * i + 1 + e].code, golden_status(root, p), "${p} under ${envs[e]}: the golden exit status")
-      c.eq_str(log_text("${dir}/${k}.g${e}.out"), want_out, "${p} under ${envs[e]}: the golden stdout")
-      c.eq_str(log_text("${dir}/${k}.g${e}.err"), want_err, "${p} under ${envs[e]}: the golden stderr (no verifier report)")
-      e += 1
+    for e, env in envs {
+      c.eq_int(runs[per * i + 1 + e].code, golden_status(root, p), "${p} under ${env}: the golden exit status")
+      c.eq_str(log_text("${dir}/${k}.g${e}.out"), want_out, "${p} under ${env}: the golden stdout")
+      c.eq_str(log_text("${dir}/${k}.g${e}.err"), want_err, "${p} under ${env}: the golden stderr (no verifier report)")
     }
     i += 1
   }

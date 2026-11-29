@@ -128,11 +128,11 @@ fn listed_line(lines: Array(String), want: String): Bool {
 fn ut_fill(template: String, dir: String): String {
   parts = template.split("DIR")
   b = Buf.new()
-  for i in 0..parts.size {
+  for i, part in parts {
     if i > 0 {
       b.push_str(dir)
     }
-    b.push_str(parts[i])
+    b.push_str(part)
   }
   b.to_s()
 }
@@ -246,9 +246,7 @@ fn test_user_test(c: Checks) {
     _ = fs.write("${root}/failcheck/tests/test_pass.av", "import std.testing\n\nfn main {\n  t = testing.Test.new()\n  t.check(true, \"true holds\")\n  puts(\"done\")\n}\n")
     failcheck_names = ["void", "zero", "task"]
     failcheck_fails = ["one is two", "one is two", "fails on a task"]
-    i = 0
-    while i < failcheck_names.size {
-      nm = failcheck_names[i]
+    for i, nm in failcheck_names {
       d_rc = "${root}/failcheck-${nm}.rc"
       d_log = "${root}/failcheck-${nm}.log"
       d_sh = "#!/bin/sh\ncd ${ut_quote(root)}/failcheck && ${ut_quote(compiler)} test tests/test_${nm}.av --junit ${ut_quote(root)}/failcheck-${nm}.xml > ${ut_quote(d_log)} 2>&1; echo $? > ${ut_quote(d_rc)}\n"
@@ -264,7 +262,6 @@ fn test_user_test(c: Checks) {
         d_xml = t
       }
       c.expect(ut_has(d_xml, "failures=\"1\""), "failed check: the JUnit report counts tests/test_${nm}.av as a failure")
-      i += 1
     }
     // The test walk does not follow a symbolic link to a directory: one
     // leading out of the tree (its test would fail) and one back into it
@@ -557,22 +554,22 @@ fn test_user_test(c: Checks) {
     part_rc = ["0", "0", "0", "0", "1", "1"]
     part_sh = Buf.new()
     part_sh.push_str("#!/bin/sh\ncd ${ut_quote(root)}/parts || exit 9\n")
-    for k in 0..part_flags.size {
-      part_sh.push_str("${ut_quote(compiler)} test ${part_flags[k]} > ${ut_quote(root)}/parts-${k}.log 2>&1; echo $? > ${ut_quote(root)}/parts-${k}.rc\n")
+    for k, part_flag in part_flags {
+      part_sh.push_str("${ut_quote(compiler)} test ${part_flag} > ${ut_quote(root)}/parts-${k}.log 2>&1; echo $? > ${ut_quote(root)}/parts-${k}.rc\n")
     }
     part_sh.push_str("echo 0 > ${ut_quote(root)}/parts.rc\n")
     c.eq_int(ut_sh(part_sh.to_s(), "${root}/parts.rc"), 0, "slices: the runs end")
-    for k in 0..part_flags.size {
+    for k, part_flag in part_flags {
       got: Array(String) = []
       for line in (fs.read("${root}/parts-${k}.log") ?? "").split("\n") {
         if line.size > 3 && line[..3] == "ok " {
           got.push(line)
         }
       }
-      c.eq_str((fs.read("${root}/parts-${k}.rc") ?? "").strip(), part_rc[k], "slices: ${part_flags[k]}: status ${part_rc[k]}")
-      c.eq_int(got.size, part_want[k].size, "slices: ${part_flags[k]}: how many files ran")
+      c.eq_str((fs.read("${root}/parts-${k}.rc") ?? "").strip(), part_rc[k], "slices: ${part_flag}: status ${part_rc[k]}")
+      c.eq_int(got.size, part_want[k].size, "slices: ${part_flag}: how many files ran")
       for wn in part_want[k] {
-        c.expect(listed_line(got, "ok tests/test_${wn}.av"), "slices: ${part_flags[k]}: tests/test_${wn}.av ran")
+        c.expect(listed_line(got, "ok tests/test_${wn}.av"), "slices: ${part_flag}: tests/test_${wn}.av ran")
       }
     }
 
@@ -715,12 +712,12 @@ fn test_user_test(c: Checks) {
     nm_want = ["alpha check", "inside gamma", "inside epsilon", "alpha check beta check"]
     nm_what = ["one check", "one t.test body", "one t.parallel body", "every name that contains the pattern"]
     all_names = ["alpha check", "beta check", "inside gamma", "inside delta", "inside epsilon", "inside zeta"]
-    for k in 0..nm_pats.size {
+    for k, nm_pat in nm_pats {
       nm_rc = "${nm_dir}/run-${k}.rc"
       nm_log = "${nm_dir}/run-${k}.log"
       nm_xml = "${nm_dir}/run-${k}.xml"
-      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} test tests/test_pick.av --name ${ut_quote(nm_pats[k])} --junit ${ut_quote(nm_xml)} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
-      c.eq_int(ut_sh(nm_sh, nm_rc), 0, "--name: --name ${nm_pats[k]} (${nm_what[k]}) passes")
+      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} test tests/test_pick.av --name ${ut_quote(nm_pat)} --junit ${ut_quote(nm_xml)} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
+      c.eq_int(ut_sh(nm_sh, nm_rc), 0, "--name: --name ${nm_pat} (${nm_what[k]}) passes")
       nm_text = fs.read(nm_log) ?? ""
       nm_report = fs.read(nm_xml) ?? ""
       wants = " ${nm_want[k]} "
@@ -737,9 +734,9 @@ fn test_user_test(c: Checks) {
           unlisted_ok = unlisted_ok && !ut_has(nm_report, "<testcase name=\"${nm}\"")
         }
       }
-      c.expect(shown && hidden, "--name: --name ${nm_pats[k]} runs ${nm_what[k]} and nothing else")
-      c.expect(listed_ok && unlisted_ok, "--name: --name ${nm_pats[k]}: the JUnit report lists only what ran")
-      c.expect(ut_has(nm_text, "ok tests/test_pick.av\n") && ut_has(nm_text, "0 failed, 1 passed\n"), "--name: --name ${nm_pats[k]}: the file is reported")
+      c.expect(shown && hidden, "--name: --name ${nm_pat} runs ${nm_what[k]} and nothing else")
+      c.expect(listed_ok && unlisted_ok, "--name: --name ${nm_pat}: the JUnit report lists only what ran")
+      c.expect(ut_has(nm_text, "ok tests/test_pick.av\n") && ut_has(nm_text, "0 failed, 1 passed\n"), "--name: --name ${nm_pat}: the file is reported")
     }
     // Several files: the one where nothing matches is not reported.
     nm_rc = "${nm_dir}/two.rc"
@@ -752,10 +749,10 @@ fn test_user_test(c: Checks) {
     nm_errs = ["test tests/test_pick.av --name nothing", "test --name nothing", "test tests/test_pick.av --name", "test tests/test_pick.av --name=", "test tests/test_pick.av --name alpha --name beta"]
     nm_err_want = ["--name nothing matches no check, test or parallel test in tests/test_pick.av\n", "--name nothing matches no check, test or parallel test in the 2 files: tests/test_other.av, tests/test_pick.av\n", "--name needs a pattern\n", "--name needs a pattern that is not empty\n", "--name is given twice\n"]
     nm_err_what = ["no match in the file", "no match in a walk", "--name without a pattern", "an empty pattern", "two --name flags"]
-    for k in 0..nm_errs.size {
+    for k, nm_err in nm_errs {
       nm_rc = "${nm_dir}/err-${k}.rc"
       nm_log = "${nm_dir}/err-${k}.log"
-      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} ${nm_errs[k]} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
+      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} ${nm_err} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
       c.eq_int(ut_sh(nm_sh, nm_rc), 1, "--name: ${nm_err_what[k]} is an error")
       c.expect(ut_has(fs.read(nm_log) ?? "", nm_err_want[k]), "--name: ${nm_err_what[k]} says ${nm_err_want[k].strip()}")
     }
@@ -903,11 +900,11 @@ fn test_user_test(c: Checks) {
 fn ut_sub(template: String, key: String, val: String): String {
   parts = template.split(key)
   b = Buf.new()
-  for i in 0..parts.size {
+  for i, part in parts {
     if i > 0 {
       b.push_str(val)
     }
-    b.push_str(parts[i])
+    b.push_str(part)
   }
   b.to_s()
 }
@@ -915,11 +912,11 @@ fn ut_sub(template: String, key: String, val: String): String {
 fn ut_fill_name(template: String, name: String): String {
   parts = template.split("NAME")
   b = Buf.new()
-  for i in 0..parts.size {
+  for i, part in parts {
     if i > 0 {
       b.push_str(name)
     }
-    b.push_str(parts[i])
+    b.push_str(part)
   }
   b.to_s()
 }

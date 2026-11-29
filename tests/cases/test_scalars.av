@@ -22,10 +22,8 @@ import std.process
 fn golden_progs(c: Checks): Array(String) {
   xs: Array(String) = []
   names = golden_names_of(c, "test_scalars")
-  i = 0
-  while i < names.size {
-    xs.push("tests/fixtures/scalars/${names[i]}.av")
-    i += 1
+  for name in names {
+    xs.push("tests/fixtures/scalars/${name}.av")
   }
   xs.push("examples/hello.av")
   xs.push("examples/fact.av")
@@ -72,11 +70,9 @@ fn test_scalars(c: Checks, compiler: String, root: String, dir: String) {
 
   // The first wave: the compiles, the dumps, the refusals.
   jobs: Array(HJob) = []
-  i = 0
-  while i < progs.size {
-    k = key_of(progs[i])
-    jobs.push(compile_job("AVANT_BACKEND=llvm", compiler, "${root}/${progs[i]}", "${dir}/${k}.new", "${dir}/${k}.new.log"))
-    i += 1
+  for prog in progs {
+    k = key_of(prog)
+    jobs.push(compile_job("AVANT_BACKEND=llvm", compiler, "${root}/${prog}", "${dir}/${k}.new", "${dir}/${k}.new.log"))
   }
   i = 0
   while i < gp.size {
@@ -141,11 +137,9 @@ fn test_scalars(c: Checks, compiler: String, root: String, dir: String) {
 
   // The second wave: every program, then the one in the created directory.
   runs: Array(HJob) = []
-  i = 0
-  while i < progs.size {
-    k = key_of(progs[i])
+  for prog in progs {
+    k = key_of(prog)
     runs.push(run_job(dir, "${k}.new", "${k}.b"))
-    i += 1
   }
   runs.push(run_job(dir, "outdir-llvm/a/b/hello", "outdir-llvm"))
   run_waves(runs)
