@@ -1378,7 +1378,7 @@ class Gen {
       return
     }
     self.stmts_left -= 1
-    r = rng.below(138)
+    r = rng.below(142)
     if r < 18 {
       decl(decl_type())
     } else if r < 30 {
@@ -1435,8 +1435,12 @@ class Gen {
       ref_stmt()
     } else if r < 134 {
       churn_stmt()
-    } else {
+    } else if r < 138 {
       pressure_stmt()
+    } else {
+      // The stores ref_stmt's r 9 to 12 make: an index store of a new
+      // reference and a struct method's store into an element.
+      ref_store_stmt(9 + rng.below(4))
     }
   }
 
@@ -2919,7 +2923,10 @@ class Gen {
   // array of arrays), a hash of objects; stores into old containers of
   // new objects, for the collector's barriers.
   fn ref_stmt {
-    r = rng.below(9)
+    ref_store_stmt(rng.below(13))
+  }
+
+  fn ref_store_stmt(r: Int) {
     if r == 0 || r == 1 {
       v = resizable_var(t_abag)
       if v.size == 0 {
@@ -3020,6 +3027,70 @@ class Gen {
       feat("hash-of-class")
       line("${v}[cap_s(${e_str(1)})] = ${e_bag(2)}")
       return
+    }
+    if r == 11 && walk_depth == 0 && lambda_mark < 0 {
+      // `initialize` called again on an old object, with a new string:
+      // the barrier before an initialize call's receiver.
+      v = resizable_var(t_abag)
+      if v.size == 0 {
+        decl(t_abag)
+        return
+      }
+      feat("reinitialize")
+      j = fresh("v")
+      line("${j} = (${e_int(1)} & 3)")
+      line("if ${j} < ${v}.size {")
+      line("  ${v}[${j}].initialize(\"n\${${e_int(1)}}.\${${j}}\")")
+      line("}")
+      return
+    }
+    if r == 9 && walk_depth == 0 && lambda_mark < 0 {
+      // A new object or string stored by index into an array made
+      // statements before (old by now, after the churns): the store's
+      // barrier with its slot.
+      t = t_abag
+      if rng.chance(50) {
+        t = t_as
+      }
+      v = resizable_var(t)
+      if v.size == 0 {
+        // One to store into later, when it is old.
+        decl(t)
+        return
+      }
+      if v.size > 0 {
+        feat("index-store-ref")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        if t == t_abag {
+          line("  ${v}[${j}] = Bag.new(\"r\${${j}}.\${${e_int(1)}}\")")
+          line("  ${v}[${j}].add(${j})")
+        } else {
+          line("  ${v}[${j}] = \"w\${${e_int(1)}}.\${${j}}\"")
+        }
+        line("}")
+        return
+      }
+    }
+    if (r == 10 || r == 12) && walk_depth == 0 && lambda_mark < 0 {
+      // A struct method storing a new string into its receiver, an
+      // element in an array's buffer: the store's barrier on a holder
+      // known only by address.
+      v = resizable_var(t_apt)
+      if v.size == 0 {
+        decl(t_apt)
+        return
+      }
+      if v.size > 0 {
+        feat("struct-field-store")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        line("  ${v}[${j}].retag(\"q\${${e_int(1)}}\")")
+        line("}")
+        return
+      }
     }
     v = pick_var(t_hsb, false)
     if v.size > 0 && mult <= 64 {
@@ -3226,7 +3297,7 @@ class Gen {
     b.push_str("type Val = Int | String\n\n")
     b.push_str("const kc0 = ${rng.range(0, 50)}\n")
     b.push_str("const kc1 = ${rng.range(-50, 50)}\n\n")
-    b.push_str("struct Pt {\n  x: Int\n  y: Int\n  tag: String\n\n  fn shift(k: Int) {\n    self.x = x + k\n    self.y = y - k\n  }\n\n  fn norm: Int {\n    x.abs() + y.abs()\n  }\n}\n\n")
+    b.push_str("struct Pt {\n  x: Int\n  y: Int\n  tag: String\n\n  fn shift(k: Int) {\n    self.x = x + k\n    self.y = y - k\n  }\n\n  fn norm: Int {\n    x.abs() + y.abs()\n  }\n\n  fn retag(t: String) {\n    self.tag = cap_s(t)\n  }\n}\n\n")
     b.push_str("class Bag {\n  n: Int = 0\n  items: Array(Int) = []\n  name: String\n\n  fn initialize(self.name) {\n  }\n\n  fn add(v: Int) {\n    self.n += 1\n    items.push(v)\n    if items.size > 64 {\n      _ = items.delete_at(0)\n    }\n  }\n\n  fn total: Int {\n    items.sum()\n  }\n}\n\n")
     b.push_str("struct UKey {\n  s: String\n  i: Int\n\n  fn equals(other: UKey): Bool {\n    self.i == other.i && self.s == other.s\n  }\n\n  fn hash(h: Hasher) {\n    t = \"\${self.s}/\${self.i}\"\n    h.add(t.size)\n    h.add(self.i)\n  }\n}\n\n")
     b.push_str("class Node {\n  pub v: Int\n  pub next: Node?\n\n  fn initialize(self.v, self.next) {\n  }\n}\n\n")
