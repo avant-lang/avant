@@ -89,7 +89,9 @@
 # for selfbuild, the one soaked; default bin/avant-c-llvm), SOAK_ENV
 # (VAR=VALUE words given to the soaked process, such as AVANT_GC_VERIFY=1),
 # SOAK_LOOPS (the server's loops, 4), SOAK_POOL (the programs' task pool,
-# 4), SOAK_SCALE (the client's rate, 1.0), SOAK_BUILDS (100), SOAK_SEED.
+# 4), SOAK_SCALE (the client's rate, 1.0), SOAK_BUILDS (100), SOAK_SEED,
+# SOAK_SELF_ROOT (selfbuild: the checkout the builds run in, by default
+# the one above the compiler's bin/).
 #
 # Cost: the soak's own HOURS of load plus about a minute of rest a piece;
 # a piece of http uses about 0.5 CPU (the server 0.15, the client 0.3),
@@ -174,12 +176,20 @@ if [ "$resume" = 0 ]; then
     # this compiler: --debug, plain x86-64, the verify mode, the in-process
     # LLVM linked, mold when the letters set it up), so each output must
     # be the soaked compiler byte for byte.
+    # It runs in the compiler's own checkout (SOAK_SELF_ROOT, by default
+    # the directory above the compiler's bin/), whose runtime/build holds
+    # the in-process LLVM object the link needs.
+    self_root=${SOAK_SELF_ROOT:-$(cd "$(dirname "$compiler")/.." && pwd)}
+    if [ ! -f "$self_root/compiler/main.av" ] || [ ! -f "$self_root/runtime/build/avant_llvm.o" ]; then
+      echo "soak.sh: $self_root has no compiler/main.av or runtime/build/avant_llvm.o (set SOAK_SELF_ROOT to the soaked compiler's checkout)" >&2
+      exit 2
+    fi
     ccw=""
-    [ -x "$root/bin/.letters-ld/cc" ] && ccw="\"CC\": \"$root/bin/.letters-ld/cc\", "
+    [ -x "$self_root/bin/.letters-ld/cc" ] && ccw="\"CC\": \"$self_root/bin/.letters-ld/cc\", "
     ref=$(sha256sum "$compiler" | cut -d ' ' -f 1)
     cat > "$out/soak.json" <<EOF
 {"kind": "selfbuild", "hours": $hours, "node": $node, "piece_min": $piece_min, "builds": $builds,
- "compiler": "$compiler", "source": "compiler/main.av", "root": "$root", "reference": "$ref",
+ "compiler": "$compiler", "source": "compiler/main.av", "root": "$self_root", "reference": "$ref",
  "build_args": ["--debug", "--cpu=baseline", "runtime/build/avant_llvm.o"], "build_env": {${ccw}"AVANT_VERIFY": "1"},
  "env": $(json_env), "pid": 0, "name": ""}
 EOF
