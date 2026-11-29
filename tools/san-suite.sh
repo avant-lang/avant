@@ -19,7 +19,10 @@
 #   suite     address, undefined: `avant test` over every test file;
 #             thread: the test files that run tasks, channels, gates and
 #             the pool (SAN_THREAD_TESTS), the gate hammer's pool sizes
-#             among them, and the HTTP server's several-loop tests
+#             among them, the HTTP server's several-loop tests, and the
+#             heap matrix's threaded cells (test_heap_atomic.av: two threads
+#             meeting each word the collector's mutator paths change without
+#             a common lock)
 #   goldens   the run goldens' examples and fixtures (tools/run-goldens.sh,
 #             compared with their goldens) plain, then under
 #             AVANT_GC_VERIFY=1 and under AVANT_GC_STRESS=1 (three steps:
@@ -51,7 +54,7 @@
 # is `@CPUS@` becomes the CPUs the step uses (`--cpus @CPUS@`), so the shared
 # budget counts each step as it is and not the busiest one: the build 3
 # (make's jobs; 2.3 to 2.9 measured), the suite SAN_SUITE_JOBS (12.3 to 17.1
-# used at 16; the thread mode's five files 2, 1.6 to 1.7 used), the goldens
+# used at 16; the thread mode's six files 2, 1.6 to 1.7 used), the goldens
 # SAN_SUITE_JOBS (their own pool, 7.1 to 12.4 used at 16), la half of
 # SAN_SUITE_JOBS rounded up (4.9 to 7.5 used at 16: its programs are short),
 # self 1 (0.94 to 1.0: one compile). A runner without the word is used as it is.
@@ -91,7 +94,7 @@ steps=${SAN_SUITE_STEPS:-$all}
 jobs=${SAN_SUITE_JOBS:-$(( $(nproc 2> /dev/null || echo 2) / 2 ))}
 [ "$jobs" -ge 1 ] || jobs=1
 runner=${SAN_SUITE_RUNNER:-}
-thread_tests=${SAN_THREAD_TESTS:-tests/cases/test_tasks.av tests/cases/test_task_results.av tests/cases/test_threads.av tests/cases/test_threads_llvm.av tests/cases/test_std_http.av}
+thread_tests=${SAN_THREAD_TESTS:-tests/cases/test_tasks.av tests/cases/test_task_results.av tests/cases/test_threads.av tests/cases/test_threads_llvm.av tests/cases/test_std_http.av tests/cases/test_heap_atomic.av}
 supp=$root/tests/san
 
 # The sanitizers' settings, for every process of a step (rep: the step's

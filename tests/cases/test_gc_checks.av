@@ -797,6 +797,36 @@ fn test_held_read(c: Checks, compiler: String, root: String, dir: String) {
   c.eq_str(log_text("${dir}/held_read.read.out"), "", "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: before it prints")
 }
 
+// heap/reserve_limit.av under an address-space limit (prlimit --as):
+// the heap's default reservation is a quarter of the limit, so 512 MiB
+// runs it; 256 MiB leaves too little for the smallest reservation (256
+// MiB and its side tables), a trap: status 1 and the line, before main.
+// Each run clears the collector's variables (a check mode's own mappings
+// are no part of what this checks). Not under an instrumented runtime,
+// whose shadow needs terabytes of address space.
+fn test_reserve_limit(c: Checks, compiler: String, root: String, dir: String) {
+  if (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0 {
+    c.skip("heap/reserve_limit.av under an address-space limit", "an instrumented runtime's shadow needs terabytes of address space")
+    return
+  }
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/heap/reserve_limit.av", "${dir}/reserve_limit", "${dir}/reserve_limit.log", []))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "reserve_limit.av: compiles")
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE -u AVANT_HEAP_RESERVE_GB -u AVANT_HEAP_MAX_MB"
+  limits = [536870912, 268435456]
+  runs: Array(HJob) = []
+  for k in 0..limits.size {
+    runs.push(HJob.new("/bin/sh", ["-c", "cd ${dir} && exec env ${clean} prlimit --as=${limits[k]}:${limits[k]} -- ./reserve_limit > reserve_limit.l${k}.out 2> reserve_limit.l${k}.err < /dev/null"], "${dir}/reserve_limit.l${k}.sh.log"))
+  }
+  run_waves(runs)
+  c.eq_int(runs[0].code, 0, "reserve_limit.av under a 512 MiB address-space limit: exit 0")
+  c.eq_str(log_text("${dir}/reserve_limit.l0.out"), "reserve_limit: ok 100000\n", "reserve_limit.av under a 512 MiB address-space limit: the known stdout")
+  c.eq_int(runs[1].code, 1, "reserve_limit.av under a 256 MiB address-space limit: a trap, status 1")
+  c.expect(log_text("${dir}/reserve_limit.l1.err").starts_with("avant runtime: cannot reserve the heap's address range: the system refused 256 MiB"), "reserve_limit.av under a 256 MiB address-space limit: the trap's line")
+  c.eq_str(log_text("${dir}/reserve_limit.l1.out"), "", "reserve_limit.av under a 256 MiB address-space limit: before main")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_gc_checks.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -817,6 +847,7 @@ fn test_main(c: Checks) {
     test_poison_held(c, compiler, avant_test_root(), scratch_dir())
     test_stress_age(c, compiler, avant_test_root(), scratch_dir())
     test_held_read(c, compiler, avant_test_root(), scratch_dir())
+    test_reserve_limit(c, compiler, avant_test_root(), scratch_dir())
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

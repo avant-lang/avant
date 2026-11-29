@@ -180,7 +180,12 @@
  *   by one of the last two allocations; AVANT_GC_STRESS_AGE=N keeps every
  *   object young, moved at each collection, through its first N
  *   collections, so an argument made by any of the last N allocations
- *   meets the move (the young-keeping variant); AVANT_GC_VERIFY=1's
+ *   meets the move (the young-keeping variant). The stress mode also
+ *   collects once in the world lock's wait of avant_gc_large_trim, a
+ *   call that does not collect itself but whose wait lets another thread
+ *   collect: one thread never waits there, so a handle that matters
+ *   only then (the Buf of avant_buf_take_str, the parse's pool) is
+ *   checked too; AVANT_GC_VERIFY=1's
  *   remembered-set check catches RC3; tools/gc-lint.sh fails the gate
  *   when an allocating call stands in a function with neither a scope,
  *   a region nor the comment.
@@ -277,9 +282,11 @@
  *                          32 MiB)
  *   AVANT_HEAP_MAX_MB      number, 0..2^30, default 0: the heap limit in
  *                          MiB ("heap limit" past it); 0 is no limit
- *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64: the heap's
- *                          address reservation in GiB, halved on refusal
- *                          down to 1
+ *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64 (under an
+ *                          address-space limit, a quarter of it): the
+ *                          heap's address reservation in GiB, halved on
+ *                          refusal down to 256 MiB; refused there, a trap
+ *                          (status 1) before main
  *   AVANT_NURSERY          switch, default 1: the young generation; 0
  *                          is full, non-moving collections only
  *   AVANT_GC_DEFRAG        switch, default 1: mature evacuation in full

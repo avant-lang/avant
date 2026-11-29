@@ -398,9 +398,9 @@ static __attribute__((noinline)) void barrier_slot_span(void *obj, void *slot) {
       last = end - 1;
     }
     ce = gc_card_index(last);
-    gc_heap.cards[c] = 1;
+    gc_card_mark(c);
     while (c < ce) {
-      gc_heap.cards[++c] = 1;
+      gc_card_mark(++c);
     }
   } else {
     gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
@@ -437,7 +437,7 @@ void avant_barrier_slot(void *obj, void *slot) {
       /* A pointer buffer's slot is one word, in one card. */
       if (h->type_id == AVANT_TYPE_PTRS) {
         if ((uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < (uint8_t *)obj + h->size) {
-          gc_heap.cards[gc_card_index(slot)] = 1;
+          gc_card_mark(gc_card_index(slot));
         } else {
           gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
         }

@@ -173,7 +173,7 @@ def line_of(src, off):
 # one place in the function (find_in_body: its tokens and placeholders).
 CARD = [
     ("slot_ptrs_card", "runtime/avant_gc_remset.c", "avant_barrier_slot",
-     "gc_heap.cards[gc_card_index(%V)] = 1;", "(void)0;",
+     "gc_card_mark(gc_card_index(%V));", "(void)0;",
      "a store into a mature large pointer buffer marks the slot's card; without it the young collection, which reads only marked cards, misses the young reference"),
     ("slot_ptrs_outside_all", "runtime/avant_gc_remset.c", "avant_barrier_slot",
      "gc_hdr_or(%V, AVANT_FLAG_CARD_ALL);", "(void)0;",
@@ -182,10 +182,10 @@ CARD = [
      "barrier_carded_rem(%V, %V);", "(void)0;",
      "the pointer buffer whose card was marked joins the remembered set (REMC)"),
     ("slot_span_first", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "gc_heap.cards[%V] = 1;", "(void)0;",
+     "gc_card_mark(%V);", "(void)0;",
      "an element store into a carded element buffer marks the slot's card"),
     ("slot_span_rest", "runtime/avant_gc_remset.c", "barrier_slot_span",
-     "gc_heap.cards[++c] = 1;", "++c;",
+     "gc_card_mark(++c);", "++c;",
      "an element whose reference words cross a card boundary marks every card of its span"),
     ("slot_span_outside_all", "runtime/avant_gc_remset.c", "barrier_slot_span",
      "gc_hdr_or(%V, AVANT_FLAG_CARD_ALL);", "(void)0;",
@@ -335,6 +335,12 @@ ATOMIC = [
     ("moved_flags_plain", "runtime/avant_gc_remset.c", "avant_gc_moved",
      "(avant_hdr_flags(%V) & (", "(%1->flags & (",
      "the moved-references report reads the buffer's flags by one atomic load"),
+    ("slot_card_plain", "runtime/avant_gc_remset.c", "avant_barrier_slot",
+     "gc_card_mark(gc_card_index(%V));", "gc_heap.cards[gc_card_index(%1)] = 1;",
+     "a store's mark of a pointer buffer's card is a relaxed atomic byte store: threads mark the cards of one buffer without a lock (a .parallel's results)"),
+    ("span_card_plain", "runtime/avant_gc_remset.c", "barrier_slot_span",
+     "gc_card_mark(%V);", "gc_heap.cards[%1] = 1;",
+     "an element store's mark of its first card is a relaxed atomic byte store"),
     ("commit_store_plain", "runtime/avant_gc_heap.c", "commit_new_chunk",
      "__atomic_store_n(&gc_heap.committed, %E, __ATOMIC_RELEASE);", "gc_heap.committed = %1;",
      "a new chunk's committed size is stored with release order, after its side tables (a lookup that passes the bound reads committed memory)"),
@@ -344,6 +350,24 @@ ATOMIC = [
     ("alloc_start_plain", "runtime/avant_gc_alloc.c", "bump_take",
      "set_start_mt(%V, %V);", "set_start(%1, %2);",
      "an allocation sets its object's start bit by relaxed atomic accesses to the block's start word, which other threads' lookups read"),
+    ("tl_start_plain", "runtime/avant_gc_alloc.c", "tl_bump",
+     "set_start_mt(%V, (size_t)(%V - %V->base));", "set_start(%1, (size_t)(%2 - %3->base));",
+     "a shared program's allocation without the world lock (the thread's own hole) sets its object's start bit by relaxed atomic accesses to the block's start word, which other threads' lookups read"),
+    ("overflow_start_plain", "runtime/avant_gc_alloc.c", "young_overflow",
+     "set_start_mt(%V, (size_t)(%V - %V->base));", "set_start(%1, (size_t)(%2 - %3->base));",
+     "an allocation in the overflow block (a young object past a line) sets its start bit by relaxed atomic accesses"),
+    ("settle_ctr_plain", "runtime/avant_gc_alloc.c", "gc_tl_settle",
+     "gc_ctr_add(&avant_g_stats.allocated_bytes, %V);", "avant_g_stats.allocated_bytes += %1;",
+     "a thread's allocated bytes join the program's count by a relaxed atomic add, which another thread's avant_gc_stats reads without the lock"),
+    ("peak_store_plain", "runtime/avant_gc_alloc.c", "gc_note_peak",
+     "__atomic_store_n(&avant_g_stats.peak_heap, %E, __ATOMIC_RELAXED);", "avant_g_stats.peak_heap = %1;",
+     "the heap's peak is stored by a relaxed atomic store, read by another thread's avant_gc_stats"),
+    ("stats_alloc_plain", "runtime/avant_gc_stats.c", "avant_gc_stats",
+     "gc_ctr_get(&avant_g_stats.allocated_bytes)", "avant_g_stats.allocated_bytes",
+     "avant_gc_stats reads the allocated bytes, which other threads' allocations add to, by a relaxed atomic load"),
+    ("stats_peak_plain", "runtime/avant_gc_stats.c", "avant_gc_stats",
+     "gc_ctr_get(&avant_g_stats.peak_heap)", "avant_g_stats.peak_heap",
+     "avant_gc_stats reads the heap's peak, which another thread's allocation may raise, by a relaxed atomic load"),
     ("barrier_load_plain", "compiler/llvm/emit_gc.av", "ll_barrier",
      'e.line("${%V} = load atomic i16, ptr ${%V} monotonic, align 2")', 'e.line("${%1} = load i16, ptr ${%2}, align 2")',
      "the inline barrier's load of the holder's flags is atomic (monotonic)"),
@@ -1109,6 +1133,14 @@ def build(sid, show=True):
         st = rebuild(pdir, s.file[len("runtime/"):], None if noop else s.patch, quiet=True)
         if noop and st["status"] == "built":
             pass
+        if not noop and s.kind == "atomic" and st["status"] == "noop" and st.get("changed") == []:
+            # A plain access can compile to the atomic one's bytes in the
+            # default build (a relaxed load is a load on x86-64), but it
+            # is still a data race, and the kind's detector builds the
+            # runtime again under ThreadSanitizer from the planted source,
+            # where the two differ: such a plant is run.
+            st.update({"status": "built", "why": "the default objects are the base's; the ThreadSanitizer build is not"})
+            finish(pdir, st, True)
     if show:
         print("build %s: %s in %.1f s%s" % (s.id, st["status"], st["secs"],
                                             (": " + st["why"]) if st.get("why") else " (%s)" % ", ".join(st.get("changed", []))))
@@ -1123,7 +1155,7 @@ GC_FILES = os.environ.get("PLANT_GC_FILES", "").split() or [
     "tests/cases/test_gc_defrag.av", "tests/cases/test_gc_foundation.av", "tests/cases/test_gc_hints.av",
     "tests/cases/test_gc_pinned.av", "tests/cases/test_gc_sizing.av", "tests/cases/test_gc_tenured.av",
     "tests/cases/test_gc_typemaps.av", "tests/cases/test_gc_verify_incr.av", "tests/cases/test_hash_keyed.av",
-    "tests/cases/test_safepoints.av", "tests/cases/test_tasks.av"]
+    "tests/cases/test_safepoints.av", "tests/cases/test_tasks.av", "tests/cases/test_heap_waits.av"]
 # age: the stress mode with every small object kept young (and moved at
 # every collection) through its first PLANT_STRESS_AGE collections
 # (default 16), so a handle a call lacks meets a moving object even when
@@ -1240,11 +1272,27 @@ def clean_tmp(t):
     shutil.rmtree(t, ignore_errors=True)
 
 
-# The collector's files the age pass leaves out: test_gc_checks.av runs
-# its own fixture under several ages and counts the moves each makes, which
-# an outer age changes (its inner runs read it), so it is red on the base
-# under the age pass; it runs in every other pass.
-AGE_SKIP = {"tests/cases/test_gc_checks.av"}
+# A detector's run of several test files is bounded as a whole only
+# against a hang: each file has its own limit (--file-limit, the cut that
+# kills a spinning plant), and the files run JOBS at a time, so the whole
+# run's bound is the files' limit times the rounds of JOBS it takes, and
+# two minutes. A run that passes it with no file failed has no verdict (a
+# loaded machine, not the plant): its row reads `timeout` and the next run
+# of the plant runs that detector again; it is never a kill.
+def files_bound(lim, nfiles, j):
+    rounds = max(1, -(-nfiles // max(1, int(j))))
+    return int(lim) * rounds + 120
+
+
+def files_verdict(rc, log, fails, bound):
+    if fails:
+        return "red", " ".join(fails)
+    if rc == 124 or rc == 137:
+        oks = sum(1 for ln in open(log, errors="replace") if ln.startswith("ok tests/"))
+        return "timeout", "the run's bound of %d s passed with no file failed (%d files ok); no verdict: run again" % (bound, oks)
+    if rc != 0:
+        return "red", "status %d" % rc
+    return "green", ""
 
 
 def gc_mode(name):
@@ -1262,9 +1310,13 @@ def gc_mode(name):
                              capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
         lim = plant_limit(lim)
         log = os.path.join(out, "gc-%s.log" % name)
-        files = [f for f in GC_FILES if not (name == "age" and f in AGE_SKIP)]
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
-                           log, cwd=cwd, env=env, timeout=int(lim) + 120)
+        # Only the files the base has: a base prepared before a file was
+        # added would fail the run on the missing path, a red that is no
+        # kill.
+        files = [f for f in GC_FILES if os.path.exists(os.path.join(cwd, f))]
+        bound = files_bound(lim, len(files), jobs())
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
+                           log, cwd=cwd, env=env, timeout=bound)
         clean_tmp(os.path.join(out, "tmp-" + name))
         fails = []
         # Each file's verdict and own time (its last "Time:" line before
@@ -1280,7 +1332,8 @@ def gc_mode(name):
                     if w[0] == "FAIL":
                         fails.append(os.path.basename(w[1].rstrip(":")))
                     last = ""
-        return ("green" if rc == 0 else "red"), " ".join(fails) or "status %d" % rc, wall, cpu
+        v, note = files_verdict(rc, log, fails, bound)
+        return v, note, wall, cpu
     return det
 
 
@@ -1374,9 +1427,9 @@ OWN = {
     "avant_http.c": "test_std_http test_std_http_safety test_http_seam",
     "avant_zlib.c": "test_std_zlib",
     "avant_base64.c": "test_std_base64 test_base64_paths",
-    "avant_json.c": "test_std_json test_json_decode",
+    "avant_json.c": "test_std_json test_json_decode test_heap_waits",
     "avant_str.c": "test_strings test_stdlib test_types_and_text",
-    "avant_buf.c": "test_stdlib test_strings",
+    "avant_buf.c": "test_stdlib test_strings test_heap_waits",
     "avant_io.c": "test_io test_system",
     "avant_sys.c": "test_system",
     "avant_os.c": "test_system",
@@ -1391,7 +1444,8 @@ OWN_MODES = os.environ.get("PLANT_OWN_MODES", "stress,age,verify,plain").split("
 def own_files(unit):
     key = "emitter" if unit.startswith(("compiler/", "runtime/avant_gc_")) else os.path.basename(unit)
     names = OWN.get(key, "").split()
-    return [f for f in ("tests/cases/%s.av" % n for n in names) if os.path.exists(os.path.join(WT, f))]
+    # the files the base has (its tests run from there)
+    return [f for f in ("tests/cases/%s.av" % n for n in names) if os.path.exists(os.path.join(plant_dir(), "base", f))]
 
 
 def detector_own(root, compiler, out):
@@ -1413,14 +1467,16 @@ def detector_own(root, compiler, out):
         lim = plant_limit(lim)
         log = os.path.join(out, "own-%s.log" % name)
         j = "1" if unit.endswith("avant_http.c") else jobs()
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(int(lim) + 120), compiler, "test", "--jobs", j, "--file-limit", lim] + files,
-                           log, cwd=os.path.join(P, "base"), env=env, timeout=int(lim) + 120)
+        bound = files_bound(lim, len(files), j)
+        rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", j, "--file-limit", lim] + files,
+                           log, cwd=os.path.join(P, "base"), env=env, timeout=bound)
         clean_tmp(os.path.join(out, "tmp-own-" + name))
         tw += wall
         tc += cpu
         if rc != 0:
             fails = [os.path.basename(ln.split()[1].rstrip(":")) for ln in open(log, errors="replace") if ln.startswith("FAIL tests/")]
-            return "red", "%s: %s" % (name, " ".join(fails) or "status %d" % rc), tw, tc
+            v, note = files_verdict(rc, log, fails, bound)
+            return v, "%s: %s" % (name, note), tw, tc
     return "green", "", tw, tc
 
 
@@ -1448,6 +1504,26 @@ def expand(dets):
 
 def full_dets():
     return expand(os.environ.get("PLANT_DETECTORS", "quick-matrix,own-tests,gen").split(","))
+
+
+# The quick detectors: a plant's first runner call (with PLANT_ONE_STEP=1)
+# runs its build and the detectors of the full list up to the first one not
+# in PLANT_QUICK, each a few minutes at most; every later detector (the
+# whole matrix, its call forms, one mode's pass over the collector's files,
+# the differential: up to about ten minutes each) is a runner call of its
+# own, made only while the plant survives. One call holding the lock for a
+# survivor's whole second tier (20 to 30 minutes) kept a whole-machine
+# request waiting that long.
+QUICK = set(os.environ.get("PLANT_QUICK", "tsan,quick-matrix,mature-matrix,own-tests").split(","))
+
+
+def split_dets():
+    """(the first call's detectors, the later ones, one call each)."""
+    dets = full_dets()
+    k = 0
+    while k < len(dets) and dets[k] in QUICK:
+        k += 1
+    return dets[:k], dets[k:]
 
 
 def verdicts_of(d):
@@ -1501,7 +1577,8 @@ def run(sid, out, dets):
     every = os.environ.get("PLANT_ALL") == "1"
     for name in dets:
         rows = verdicts_of(d)
-        if any(r[0] == name for r in rows):
+        # A detector's verdict stands; its time-out is none (run again).
+        if any(r[0] == name and r[1] != "timeout" for r in rows):
             continue
         if not every and any(r[1] == "red" for r in rows):
             break
@@ -1512,10 +1589,17 @@ def run(sid, out, dets):
         if v == "red" and not every:
             break
     rows = verdicts_of(d)
+    # The last row of each detector is its verdict (a time-out may be
+    # followed by a run that gave one).
+    last = {}
+    for r in rows:
+        last[r[0]] = r
+    rows = list(last.values())
     have = {r[0] for r in rows}
     reds = [r[0] for r in rows if r[1] == "red"]
+    touts = [r[0] for r in rows if r[1] == "timeout"]
     if (reds and not every) or all(x in have for x in full_dets()):
-        res = ("killed-by=" + reds[0]) if reds else "survived"
+        res = ("killed-by=" + reds[0]) if reds else ("timed-out=" + ",".join(touts)) if touts else "survived"
         secs = st["secs"] + sum(float(r[2]) for r in rows)
         line = "%s\t%s\t%s\t%s\t%.0f\t%s\n" % (sid, s.kind, site, res, secs, " ".join("%s=%s(%.0fs)" % (r[0], r[1], float(r[2])) for r in rows))
         if not os.path.exists(rp) or not any(ln.split("\t")[0] == sid for ln in open(rp)):
@@ -1547,9 +1631,11 @@ def campaign(out, kinds):
         # one plant: its build, then each detector, each a runner call
         steps = [["build", sid]] + [["run", sid, out, x] for x in full_dets()]
         if os.environ.get("PLANT_ONE_STEP") == "1":
-            # the plant's build and every detector in one runner call (one
-            # wait for the lock and the CPUs, when a plant takes minutes)
-            steps = [["run", sid, out]]
+            # the plant's build and its quick detectors in one runner call
+            # (one wait for the lock and the CPUs, when a plant takes
+            # minutes), then each later detector a call of its own
+            first, later = split_dets()
+            steps = ([["run", sid, out, ",".join(first)]] if first else [["build", sid]]) + [["run", sid, out, x] for x in later]
         for st in steps:
             if st[0] == "run":
                 rows = verdicts_of(os.path.join(out, sid))
@@ -1566,11 +1652,21 @@ def campaign(out, kinds):
     groups = [todo[i:i + batch] for i in range(0, len(todo), batch)]
 
     def chain_many(ids):
-        # several plants, each built and run whole, in one runner call:
-        # one wait for the lock and the CPUs for minutes of work
+        # several plants, each built and run through its quick detectors,
+        # in one runner call: one wait for the lock and the CPUs for
+        # minutes of work; then each survivor's later detectors, each a
+        # call of its own
+        first, later = split_dets()
         words = [w.replace("{id}", ids[0] + ("+%d" % (len(ids) - 1) if len(ids) > 1 else "")).replace("{step}", "run") for w in runner]
         with open(lg, "a") as f:
-            subprocess.run(words + me + ["runmany", out] + ids, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+            subprocess.run(words + me + ["runmany", out, "--dets", ",".join(first)] + ids, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+        for sid in ids:
+            for x in later:
+                if os.path.exists(rp) and any(ln.split("\t")[0] == sid for ln in open(rp)):
+                    break
+                words = [w.replace("{id}", sid).replace("{step}", x) for w in runner]
+                with open(lg, "a") as f:
+                    subprocess.run(words + me + ["run", sid, out, x], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     for g in groups:
         sem.acquire()
         if deadline and time.strftime("%H:%M") >= deadline:
@@ -1602,10 +1698,11 @@ def totals(out):
     for r in rows:
         c[r[3]] = c.get(r[3], 0) + 1
     killed = sum(v for k, v in c.items() if k.startswith("killed-by="))
-    print("plants %d: noop %d, build-failed %d, killed %d (%s), survived %d" % (
+    touts = sum(v for k, v in c.items() if k.startswith("timed-out="))
+    print("plants %d: noop %d, build-failed %d, killed %d (%s), survived %d, no verdict (a detector timed out) %d" % (
         n, c.get("noop", 0), c.get("build-failed", 0), killed,
         ", ".join("%s %d" % (k[len("killed-by="):], v) for k, v in sorted(c.items()) if k.startswith("killed-by=")),
-        c.get("survived", 0)))
+        c.get("survived", 0), touts))
 
 
 # ---------------------------------------------------------------- main
@@ -1638,9 +1735,15 @@ def main(argv):
                 raise SystemExit("plant: no kind %s (%s)" % (k, ", ".join(KINDS)))
         campaign(argv[1], argv[2:])
     elif cmd == "runmany" and len(argv) >= 3:
-        for sid in argv[2:]:
+        dets, ids = full_dets(), argv[2:]
+        if len(ids) >= 2 and ids[0] == "--dets":
+            dets, ids = (expand(ids[1].split(",")) if ids[1] else []), ids[2:]
+        for sid in ids:
             try:
-                run(sid, argv[1], full_dets())
+                if dets:
+                    run(sid, argv[1], dets)
+                else:
+                    build(sid)
             except Exception as e:  # one plant's failure is its own line, not the batch's
                 print("plant: %s: %s" % (sid, e))
     elif cmd == "totals" and len(argv) == 2:

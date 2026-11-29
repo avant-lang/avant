@@ -21,7 +21,10 @@ limit=${SUITE_LIMIT:-900}
 case "$limit" in ''|*[!0-9]*) echo "suite-limit.sh: SUITE_LIMIT must be a number" >&2; exit 2 ;; esac
 # A SHARD=... word (tools/gate.sh: the slice of the suite a pass runs) is no
 # part of the environment: the limits of a mode hold for each of its slices.
-env=$(printf '%s' "$*" | tr -s ' ' '\n' | grep -v '^SHARDS\{0,1\}=' | paste -s -d, -)
+# Nor is AVANT_GC_STRESS_AGE: the stress mode that keeps objects young runs
+# the stress mode's files at about its time (13% more CPU in its first
+# standing run), so it takes the stress mode's limits.
+env=$(printf '%s' "$*" | tr -s ' ' '\n' | grep -v '^SHARDS\{0,1\}=\|^AVANT_GC_STRESS_AGE=' | paste -s -d, -)
 [ -n "$env" ] || env=plain
 f=tests/limits.txt
 [ -f "$f" ] || { echo "$limit"; exit 0; }
