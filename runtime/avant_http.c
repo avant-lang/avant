@@ -4957,6 +4957,8 @@ avant_int avant_http_port(void *srvp) {
  * young blocks while serving (the mature space before),
  * unregister after the loop has drained (no Avant frame is active
  * then). */
+static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead);
+
 static void *loop_thread_main(void *arg) {
   HttpLoop *hl = (HttpLoop *)arg;
   avant_gc_register_thread();
@@ -5037,16 +5039,11 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                        &srv->loops[i]) == 0) {
       srv->loops[i].spawned = 1;
     } else {
-      /* A loop whose thread the system refused serves nothing, but its
-       * listening socket, bound with the others through SO_REUSEPORT,
-       * still took its share of the connections, which nobody ever
-       * accepted: a client's request waited for good. It is closed now
-       * (the loop never runs, so teardown frees it with the loop), and
-       * serving continues on fewer loops. */
+      /* The system refused this loop's thread: its listening socket goes
+       * (loop_hand_over), and serving continues on fewer loops. */
       srv->loops[i].spawned = 0;
       if (srv->loops[i].listen) {
-        us_listen_socket_close(0, srv->loops[i].listen);
-        srv->loops[i].listen = NULL;
+        loop_hand_over(srv, &srv->loops[i]);
       }
     }
   }
@@ -5066,6 +5063,28 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   return 0;
 }
 
+
+/* A loop whose thread the system refused serves nothing, but its
+ * listening socket, bound with the others through SO_REUSEPORT, took its
+ * share of the connections, which nobody ever accepted: a client's
+ * request waited for good. On the serving thread, before the first loop
+ * runs: the connections already in the socket's backlog are accepted
+ * into the first loop (which serves them as its own), and the socket is
+ * closed, so the kernel routes no more to it (one arriving between the
+ * two is reset, which its client sees). The loop never runs; teardown
+ * frees the closed socket with it. */
+static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead) {
+  struct us_listen_socket_t *ls = dead->listen;
+  int fd = us_poll_fd((struct us_poll_t *)ls);
+  struct bsd_addr_t addr;
+  LIBUS_SOCKET_DESCRIPTOR client;
+  while ((client = bsd_accept_socket(fd, &addr)) != LIBUS_SOCKET_ERROR) {
+    us_adopt_accepted_socket(0, srv->loops[0].ctx, client, (unsigned int)ls->socket_ext_size,
+                             bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
+  }
+  us_listen_socket_close(0, ls);
+  dead->listen = NULL;
+}
 
 /* A limit of Server's setters (std.http), set before serve: which is
  * 1 head_timeout (a, ms), 2 min_rate (a bytes a second, b the grace in
