@@ -128,7 +128,7 @@ fn test_main(c: Checks) {
     w = "${dir}/r${i}/w"
     mkdir_p(w)
     rule = rules[i]
-    pre = "env AVANT_POOL_WATCHDOG_MS=1000 LD_PRELOAD=${shq(so)} AVANT_FAULT=${shq(rule)} AVANT_FAULT_LOG=${dir}/r${i}/faults.log"
+    pre = "env LD_PRELOAD=${shq(so)} AVANT_FAULT=${shq(rule)} AVANT_FAULT_LOG=${dir}/r${i}/faults.log"
     out = "${dir}/r${i}/out"
     if rule.starts_with("real:nofile=") {
       n = rule[12..]
@@ -141,7 +141,7 @@ fn test_main(c: Checks) {
       pre = "env"
       out = "/dev/full"
     }
-    a = ["-c", "cd ${dir}/r${i} && exec timeout -s KILL 20 ${pre} ${bin} ${ops[i]} ${w} > ${out} 2> ${dir}/r${i}/err < /dev/null"]
+    a = ["-c", "cd ${dir}/r${i} && exec env AVANT_POOL_WATCHDOG_MS=1000 timeout -s KILL 20 ${pre} ${bin} ${ops[i]} ${w} > ${out} 2> ${dir}/r${i}/err < /dev/null"]
     jobs.push(HJob.new("/bin/sh", a, "${dir}/r${i}/sh.log"))
   }
   i = 0

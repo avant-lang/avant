@@ -276,6 +276,34 @@ fn op(name: String, dir: String): String {
       }
       "ok ${t}"
     }
+    case "wait-all-limit" {
+      // The same four tasks with the pool's own thread limit at two (its
+      // test setting, read when the pool starts): no thread is refused,
+      // the limit stops the growth, and the watchdog stops the program.
+      process.env_set("AVANT_POOL_THREAD_LIMIT", "2")
+      sync.set_pool_size(2)
+      up = sync.Channel(Int).new(0)
+      go = sync.Channel(Int).new(0)
+      hs: Array(JoinHandle(Int)) = []
+      for k in 0..4 {
+        hs.push(spawn {
+          up.send(k)
+          v = go.recv() ?? 0
+          v * 10
+        })
+      }
+      for k in 0..4 {
+        _ = up.recv()
+      }
+      for k in 0..4 {
+        go.send(k + 1)
+      }
+      t = 0
+      for h in hs {
+        t += h.join() ?? 0
+      }
+      "ok ${t}"
+    }
     case "list" {
       d = "${dir}/l"
       _ = fs.make_dir(d)

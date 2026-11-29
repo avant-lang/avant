@@ -302,7 +302,9 @@ static __thread int on_worker;
  * goes on with the threads it has (pool_kick), and a queued task waits
  * for one of them; if every one of them waits on a task that is queued
  * behind them (four tasks in a pool of two, each waiting for all four),
- * none ever frees. So while a growth is refused, each wait of a pool
+ * none ever frees. The same holds at the pool's own thread limit
+ * (POOL_AT_LIMIT), where no growth is tried. So while a growth is
+ * refused or stopped at the limit, each wait of a pool
  * task or a join (on a gate, a task's end, a .parallel) is a timed one
  * (pool_cond_wait), and each tick looks at the pool: when a task is
  * queued, no thread is free or starting, every worker waits in one of
@@ -329,6 +331,9 @@ static uint64_t pool_watch_mark;
 static int64_t pool_watch_since;
 static long pool_outside;
 #define POOL_WATCHDOG_MS 60000
+/* pool_refused's value when the growth stops at the pool's own thread
+ * limit, not at the system's refusal (no errno is negative). */
+#define POOL_AT_LIMIT (-1)
 static long pool_watch_ms = -1;
 /* The task, or the .parallel whose body, this thread runs now (a nested
  * spawn counts in it). */
@@ -628,6 +633,12 @@ static void pool_kick(void) {
     pool_starting++;
     return;
   }
+  /* At the limit the pool cannot grow either: the watchdog watches it
+   * as a refused growth (POOL_AT_LIMIT for its errno). */
+  if (!pool_refused) {
+    pool_watch_since = 0;
+  }
+  __atomic_store_n(&pool_refused, POOL_AT_LIMIT, __ATOMIC_RELAXED);
   if (!pool_warned) {
     pool_warned = 1;
     fprintf(stderr,
@@ -793,6 +804,15 @@ static int pool_watch_due(void) {
 static __attribute__((noreturn, cold, noinline)) void pool_watch_trap(int err, long threads, long ms) {
   avant_exit_claim();
   fflush(stdout);
+  if (err == POOL_AT_LIMIT) {
+    fprintf(stderr,
+            "avant runtime: the task pool has reached its limit of %ld threads, and every one of them has waited for "
+            "%ld ms with a task queued that only a new thread could run: the program cannot go on (its tasks wait "
+            "for more tasks than the limit; AVANT_POOL_WATCHDOG_MS waits longer)\n",
+            threads, ms);
+    avant_stop_children();
+    exit(1);
+  }
   fprintf(stderr,
           "avant runtime: the task pool cannot start another thread (%s), and every one of its %ld threads has "
           "waited for %ld ms with a task queued that only a new thread could run: the program cannot go on (the "

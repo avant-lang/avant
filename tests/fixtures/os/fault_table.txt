@@ -19,7 +19,10 @@
 # When every thread it has waits on a task only a new thread could run
 # (wait-all: four tasks in a pool of two, each waiting for all four) and
 # every new thread is refused, its watchdog stops the program with the
-# trap below; the test runs every row with AVANT_POOL_WATCHDOG_MS=1000.
+# trap below; so it does at the pool's own thread limit (wait-all-limit,
+# the limit at two, its row a real limit of 64 descriptors only to be a
+# row with no fault made); the test runs every row with
+# AVANT_POOL_WATCHDOG_MS=1000.
 # The heap's address range refused (`mmap:ENOMEM` or EAGAIN of 1 MiB or
 # more from the first call) stops the program before main with the trap
 # below; under a 1 GiB address-space limit the heap reserves a quarter of
@@ -488,3 +491,4 @@ wait-all	thread:EAGAIN:3	= wait-all: ok 100
 wait-all	thread:EAGAIN:4	= wait-all: ok 100
 http-loops	thread:EAGAIN:2+	= http-loops: ok served: 200 200 200 200 200 200 200 200
 http-loops	thread:EAGAIN:3	= http-loops: ok served: 200 200 200 200 200 200 200 200
+wait-all-limit	real:nofile=64	trap avant runtime: the task pool has reached its limit of 2 threads, and every one of them has waited for 1000 ms
