@@ -437,7 +437,9 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
   }
   int32_t ncap = a->cap ? a->cap : 4;
   while (ncap < min_cap) {
-    if ((uint64_t)ncap * elem_size >= ARRAY_GROW_FAST_BYTES) {
+    /* Past 2^30 elements a doubling leaves int32_t (one-byte elements,
+     * whose room is still under ARRAY_GROW_FAST_BYTES there). */
+    if (ncap >= (INT32_C(1) << 30) || (uint64_t)ncap * elem_size >= ARRAY_GROW_FAST_BYTES) {
       ncap = array_grow_last(ncap, min_cap, elem_size);
       break;
     }
