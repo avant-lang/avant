@@ -277,6 +277,15 @@ pub fn (lw: MirLower) array_header_empty(aty: Int): MOperand {
 // references in a mature buffer that was not remembered until that
 // barrier, so the collector's invariant could not be asked of buffers,
 // avant_gc_verify.c. The verifier no longer accepts that form.)
+//
+// A first element that is itself a literal (`[[...], ...]`) is made
+// before the buffer: otherwise every level of a nested literal holds its
+// own buffer live while the levels inside it are made, so a literal n
+// levels deep keeps n roots, every allocation's slow path reloads all of
+// them, and the code grows with the square of n (LLVM's passes then took
+// seconds at 100 levels and minutes at 400). Made first, each level
+// holds one value, the one it is about to store, and its buffer is still
+// fresh when that value goes in.
 pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
   b = lw.lw_b
   if t = e.ty, t.is_set() {
@@ -293,12 +302,26 @@ pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
   if n == 0 {
     return lw.array_header_empty(aty)
   }
+  first = -1
+  if e.elems[0].kind == ex_array {
+    v0 = lw.lower_coerced(e.elems[0], et, want)
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    first = lw.hold(v0, et)
+    lw.at(e.loc)
+  }
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
   size = b.types.size_of(et) * n
   b.call(d, "avant_alloc", lw.two(b.c_u64(size.to_i()), lw.buf_tid(aty)))
   rc = b.types.ref_carrying(et)
   for i in 0..n {
-    v = lw.lower_coerced(e.elems[i], et, want)
+    v = b.c_i32(0)
+    if i == 0 && first >= 0 {
+      v = b.copy_local(first)
+    } else {
+      v = lw.lower_coerced(e.elems[i], et, want)
+    }
     if lw.failed() {
       return b.c_i32(0)
     }

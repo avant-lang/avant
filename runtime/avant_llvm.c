@@ -147,13 +147,20 @@ int64_t avant_llvm_init(void) {
      * with it, at every code layout (Brainfuck::Array 63 to 87 million
      * mispredictions down to 6 to 9 million, 27% faster), where the
      * chain placement's misses changed by a third with the loop's
-     * address. */
+     * address. The model's search grows faster than the square of a
+     * function's blocks, so a function of more than 4096 blocks keeps the
+     * chain placement: an array literal nested 990 levels deep (about
+     * 6,000 blocks in one function) took 13 s to compile with the model
+     * and 5 s without it. Below the limit nothing changes: the LangArena
+     * programs, the suite's programs and the compiler built --release
+     * have the same code with and without it (a limit of 2048 moved
+     * functions of the --release compiler). */
     {
-      static const char *const argv[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=5", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
-      static const char *const argv16[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=4", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
-      static const char *const argv64[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=6", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
+      static const char *const argv[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=5", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=4096"};
+      static const char *const argv16[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=4", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=4096"};
+      static const char *const argv64[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=6", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=4096"};
       int a = loop_align();
-      LLVMParseCommandLineOptions(4, a == 16 ? argv16 : a == 64 ? argv64 : argv, "avant");
+      LLVMParseCommandLineOptions(5, a == 16 ? argv16 : a == 64 ? argv64 : argv, "avant");
     }
     g_initialized = 1;
   }
