@@ -2862,7 +2862,7 @@ void gc_verify_proof_rebase(void) {
   vp_shadow_len = (size_t)gc_heap.committed;
   vp_shadow = mmap(NULL, vp_shadow_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (vp_shadow == MAP_FAILED) {
-    gc_die("avant gc verify: proof: no memory for the copy of the old objects");
+    gc_stop("avant gc verify: proof: no memory for the copy of the old objects");
   }
   EACH_MATURE_BLOCK(mb, { gc_foreach_block_object(mb, vp_rebase_one); });
   gc_large_iter_init(&it);

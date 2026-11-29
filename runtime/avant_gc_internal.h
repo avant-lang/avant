@@ -2265,6 +2265,10 @@ void gc_mature_normalize(void);
 int gc_type_word_is_ref(const AvantHeader *h, size_t w);
 void gc_type_refs_update(uint32_t id);
 __attribute__((noreturn)) void gc_die(const char *msg);
+/* A stop for the program's environment or settings (the heap limit, no
+ * memory): status 1 as a trap, never a task's (avant_gc_heap.c). */
+__attribute__((noreturn)) void gc_stop(const char *msg);
+__attribute__((noreturn)) void gc_heap_limit_stop(void);
 void *gc_xrealloc(void *p, size_t n);
 void gc_work_push(void *p);
 int gc_block_live_lines(Block *b);

@@ -585,7 +585,7 @@ static void limit_progress_check(void) {
     return;
   }
   if (++gc_heap.limit_strikes >= 2) {
-    gc_die("heap limit");
+    gc_heap_limit_stop();
   }
 }
 
@@ -1378,7 +1378,7 @@ static __attribute__((noreturn)) void region_die_at(const char *what, void *site
   } else {
     snprintf(msg, sizeof msg, "%s (called from %p)", what, site);
   }
-  gc_die(msg);
+  gc_stop(msg);
 }
 
 static __attribute__((noreturn)) void region_die(const char *what) {

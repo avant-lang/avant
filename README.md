@@ -3803,7 +3803,7 @@ Each setting is an environment variable read once at start: a switch is `1` (on)
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `AVANT_HEAP_MAX_MB` | `0` (no limit) | the heap limit in MiB; a program that passes it stops with a "heap limit" message |
+| `AVANT_HEAP_MAX_MB` | `0` (no limit) | the heap limit in MiB; a program that passes it stops with status 1 and `heap limit: the live heap needs more than AVANT_HEAP_MAX_MB=N MiB`, as one stops when the system gives the collector no memory (`out of memory …`) |
 | `AVANT_YOUNG_MB` | `0` (adaptive, 4 to 32 MiB) | a fixed budget for the young generation, in MiB |
 | `AVANT_NURSERY` | `1` | `0` turns the young generation off: full, non-moving collections only |
 | `AVANT_GC_DEFRAG` | `1` | `0` turns off defragmentation of the mature space |

@@ -172,13 +172,13 @@ fn test_gc_checks(c: Checks, compiler: String, root: String, dir: String) {
     e += 1
   }
   lr = runs[progs.size + 1 + senvs.size]
-  c.expect(lr.code != 0, "limit_region.av under AVANT_HEAP_MAX_MB=4: fails")
+  c.eq_int(lr.code, 1, "limit_region.av under AVANT_HEAP_MAX_MB=4: fails as a trap, status 1")
   c.expect(log_text("${dir}/limit_region.l.err").contains("avant runtime: heap limit in a no-GC region (in main)\n"), "limit_region.av under AVANT_HEAP_MAX_MB=4: heap limit in a no-GC region, named by its function")
   e = 0
   while e < tenvs.size {
     tr = runs[progs.size + 2 + senvs.size + e]
-    c.expect(tr.code != 0, "limit_defer.av under ${tenvs[e]}: fails")
-    c.eq_str(log_text("${dir}/limit_defer.t${e}.err"), "avant runtime: heap limit\n", "limit_defer.av under ${tenvs[e]}: heap limit")
+    c.eq_int(tr.code, 1, "limit_defer.av under ${tenvs[e]}: fails as a trap, status 1")
+    c.eq_str(log_text("${dir}/limit_defer.t${e}.err"), "avant runtime: heap limit: the live heap needs more than AVANT_HEAP_MAX_MB=8 MiB\n", "limit_defer.av under ${tenvs[e]}: heap limit")
     e += 1
   }
 }

@@ -1,0 +1,47 @@
+// The collector's stops for the program's settings and environment, on
+// the main thread and in a task: kept strings past AVANT_HEAP_MAX_MB (the
+// heap limit), or past what an address-space limit lets the collector's
+// tables have (out of memory). Each ended by abort(), status 134; now as
+// a trap, status 1, the output first, and never a task's trap (the heap
+// is mid-change), so the main thread's line after the join never comes.
+import std.process
+
+fn big(n: Int): String {
+  b = Buf.new()
+  for i in 0..n {
+    b.push_byte(97 + i % 26)
+  }
+  b.to_s()
+}
+
+fn fill(mib: Int): Int {
+  keep: Array(String) = []
+  for i in 0..mib {
+    keep.push(big(1048576))
+  }
+  keep.size
+}
+
+// heap_stops [main|task] [MIB]: MIB strings of 1 MiB kept (4 without
+// arguments: within any setting).
+fn main {
+  a = process.args()
+  where = "main"
+  mib = 4
+  if a.size > 1 {
+    where = a[1]
+  }
+  if a.size > 2 {
+    mib = a[2].to_i() ?? 4
+  }
+  puts("before")
+  if where == "task" {
+    h = spawn {
+      fill(mib)
+    }
+    r = h.join() ?? -1
+    puts("after ${r}")
+  } else {
+    puts("after ${fill(mib)}")
+  }
+}

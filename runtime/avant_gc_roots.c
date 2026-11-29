@@ -177,7 +177,7 @@ void avant_gc_enter(void) {
   } else {
     CFrame *cf = calloc(1, sizeof(CFrame));
     if (!cf) {
-      gc_die("out of memory");
+      gc_stop("out of memory");
     }
     cf->all = gc_thread.frame_all;
     gc_thread.frame_all = cf;
@@ -405,7 +405,7 @@ static int pin_locked(void *payload) {
   PinEnt *e = (PinEnt *)malloc(sizeof(PinEnt));
   if (!e) {
     pthread_mutex_unlock(&gc_heap.world);
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   gc_hdr_or(h, AVANT_FLAG_PINNED);
   e->payload = payload;
@@ -551,7 +551,7 @@ static void *field_alloc(size_t n) {
   void *p = calloc(1, n);
   if (!p) {
     pthread_mutex_unlock(&gc_heap.world);
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   return p;
 }
@@ -606,7 +606,7 @@ void avant_pin_field(void *field, void *payload) {
         FieldVal *nv = (FieldVal *)realloc(r->vals, cap * sizeof(FieldVal));
         if (!nv) {
           pthread_mutex_unlock(&gc_heap.world);
-          gc_die("out of memory");
+          gc_stop("out of memory");
         }
         r->vals = nv;
         r->cap = cap;
@@ -724,7 +724,7 @@ static void const_map_grow(ConstMap *m) {
   g.from = (void **)calloc(g.cap, sizeof(void *));
   g.to = (void **)calloc(g.cap, sizeof(void *));
   if (!g.from || !g.to) {
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   for (i = 0; i < m->cap; i++) {
     if (m->from[i]) {
@@ -772,7 +772,7 @@ static void *const_region_take(size_t payload) {
     size_t chunk = need > (size_t)(1u << 16) ? need : (size_t)(1u << 16);
     g_const_cur = (uint8_t *)aligned_alloc(16, chunk);
     if (!g_const_cur) {
-      gc_die("out of memory");
+      gc_stop("out of memory");
     }
     g_const_left = chunk;
   }

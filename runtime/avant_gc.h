@@ -281,7 +281,8 @@
  *                          adaptive budget (4 MiB to start, within 4 to
  *                          32 MiB)
  *   AVANT_HEAP_MAX_MB      number, 0..2^30, default 0: the heap limit in
- *                          MiB ("heap limit" past it); 0 is no limit
+ *                          MiB ("heap limit" past it, a stop with status
+ *                          1); 0 is no limit
  *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64 (under an
  *                          address-space limit, a quarter of it): the
  *                          heap's address reservation in GiB, halved on
