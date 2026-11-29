@@ -338,18 +338,79 @@ fn lv_intersect(idom: Array(Int), num: Array(Int), a0: Int, b0: Int): Int {
   a
 }
 
-fn lv_dominates(idom: Array(Int), h: Int, b0: Int): Bool {
-  b = b0
-  while true {
-    if b == h {
-      return true
-    }
-    if b == 0 || idom[b] < 0 {
-      return false
-    }
-    b = idom[b]
+// The dominator tree's preorder and postorder numbers (each block
+// reachable from bb0 gets both): h dominates b exactly when b's interval
+// lies inside h's, a test of constant time where walking b's dominators
+// up to h takes one step per level of nesting.
+fn lv_dom_order(idom: Array(Int), rpo: Array(Int), n: Int, pre: Array(Int), post: Array(Int)) {
+  first = Array(Int).new(n, -1)
+  next = Array(Int).new(n, -1)
+  i = rpo.size - 1
+  while i >= 1 {
+    b = rpo[i]
+    d = idom[b]
+    next[b] = first[d]
+    first[d] = b
+    i -= 1
   }
-  false
+  at = Array(Int).new(n, -1)
+  stack: Array(Int) = [0]
+  clock = 0
+  pre[0] = clock
+  clock += 1
+  at[0] = first[0]
+  while stack.size > 0 {
+    top = stack[stack.size - 1]
+    c = at[top]
+    if c >= 0 {
+      at[top] = next[c]
+      pre[c] = clock
+      clock += 1
+      at[c] = first[c]
+      stack.push(c)
+    } else {
+      post[top] = clock
+      clock += 1
+      stack.pop()
+    }
+  }
+}
+
+// The representative of x's set: the header of the outermost loop found
+// so far that holds x, or x itself; the path is shortened on the way.
+fn lv_find(rep: Array(Int), x0: Int): Int {
+  r = x0
+  while rep[r] >= 0 {
+    r = rep[r]
+  }
+  x = x0
+  while rep[x] >= 0 {
+    nx = rep[x]
+    rep[x] = r
+    x = nx
+  }
+  r
+}
+
+// Marks every block of the loop with header h in body: its own blocks
+// and those of the loops inside it.
+fn lv_mark_loop(body: Array(Bool), h: Int, own_first: Array(Int), kid_first: Array(Int), sib_next: Array(Int)) {
+  stack: Array(Int) = [h]
+  while stack.size > 0 {
+    g = stack[stack.size - 1]
+    stack.pop()
+    body[g] = true
+    x = own_first[g]
+    while x >= 0 {
+      body[x] = true
+      x = sib_next[x]
+    }
+    kid = kid_first[g]
+    while kid >= 0 {
+      stack.push(kid)
+      kid = sib_next[kid]
+    }
+  }
 }
 
 pub fn mir_lv_loops(f: MFunc): LvLoops {
@@ -414,69 +475,149 @@ pub fn mir_lv_loops(f: MFunc): LvLoops {
       }
     }
   }
+  pre = Array(Int).new(n, -1)
+  post = Array(Int).new(n, -1)
+  lv_dom_order(idom, rpo, n, pre, post)
   lp = LvLoops.new()
+  lp.depth = Array(Int).new(n)
+  // A block is a header when one of its predecessors is a back edge (a
+  // predecessor the header dominates).
+  is_hdr = Array(Bool).new(n)
+  hdrs: Array(Int) = []
   for h in rpo {
-    // A block is a header when one of its predecessors is a back edge;
-    // only then does it get a body (one flag per block), so a function
-    // of n blocks allocates n flags per loop, not per block.
-    header = false
     k = 0
-    while k < preds[h].size && !header {
+    while k < preds[h].size && !is_hdr[h] {
       p = preds[h][k]
-      if num[p] >= 0 && lv_dominates(idom, h, p) {
-        header = true
+      if num[p] >= 0 && pre[h] <= pre[p] && post[p] <= post[h] {
+        is_hdr[h] = true
+        hdrs.push(h)
       }
       k += 1
     }
-    if !header {
-      continue
-    }
-    body = mir_bools(n, false)
-    found = false
+  }
+  if hdrs.size == 0 {
+    return lp
+  }
+  // The loop forest, innermost loops first (a loop's header comes after
+  // the header of every loop around it in reverse postorder). A loop's
+  // body is its header and every block that reaches one of its back
+  // edges without passing the header; a loop inside it lies wholly in
+  // it and is entered only through its own header, so once a loop is
+  // found it stands for all of its blocks (rep, with the header as the
+  // representative), and the walk of an outer loop steps over it in one
+  // step: each block is walked once in all, not once per loop around it.
+  rep = Array(Int).new(n, -1)
+  parent = Array(Int).new(n, -1)
+  inner = Array(Int).new(n, -1)
+  size = Array(Int).new(n)
+  heavy = Array(Int).new(n, -1)
+  own_first = Array(Int).new(n, -1)
+  kid_first = Array(Int).new(n, -1)
+  sib_next = Array(Int).new(n, -1)
+  seen_by = Array(Int).new(n, -1)
+  t = hdrs.size - 1
+  while t >= 0 {
+    h = hdrs[t]
+    seen_by[h] = h
+    inner[h] = h
+    sz = 1
+    work: Array(Int) = []
     k = 0
     while k < preds[h].size {
       p = preds[h][k]
-      if num[p] >= 0 && lv_dominates(idom, h, p) {
-        found = true
-        body[h] = true
-        work: Array(Int) = []
-        if !body[p] {
-          body[p] = true
-          work.push(p)
-        }
-        while work.size > 0 {
-          // The last element, then its removal: the compiler is built by
-          // a seed whose pop gives the element itself.
-          x = work[work.size - 1]
-          work.pop()
-          j = 0
-          while j < preds[x].size {
-            y = preds[x][j]
-            if num[y] >= 0 && !body[y] {
-              body[y] = true
-              work.push(y)
-            }
-            j += 1
-          }
+      if num[p] >= 0 && pre[h] <= pre[p] && post[p] <= post[h] {
+        r = lv_find(rep, p)
+        if seen_by[r] != h {
+          seen_by[r] = h
+          work.push(r)
         }
       }
       k += 1
     }
-    if found {
-      lp.headers.push(h)
-      lp.bodies.push(body)
+    while work.size > 0 {
+      // The last element, then its removal: the compiler is built by a
+      // seed whose pop gives the element itself.
+      x = work[work.size - 1]
+      work.pop()
+      rep[x] = h
+      if is_hdr[x] {
+        parent[x] = h
+        sib_next[x] = kid_first[h]
+        kid_first[h] = x
+        sz += size[x]
+        if heavy[h] < 0 || size[x] > size[heavy[h]] {
+          heavy[h] = x
+        }
+      } else {
+        inner[x] = h
+        sib_next[x] = own_first[h]
+        own_first[h] = x
+        sz += 1
+      }
+      j = 0
+      while j < preds[x].size {
+        y = preds[x][j]
+        if num[y] >= 0 {
+          r = lv_find(rep, y)
+          if seen_by[r] != h {
+            seen_by[r] = h
+            work.push(r)
+          }
+        }
+        j += 1
+      }
+    }
+    size[h] = sz
+    t -= 1
+  }
+  // The bodies, one flag per block, inner loops first: a loop's body
+  // starts as a copy of its largest inner loop's, then takes its own
+  // blocks and those of its other inner loops (a block is marked again
+  // only for a loop around it that is not its loop's largest, at most
+  // log n times).
+  made: Array(Array(Bool)) = []
+  at = Array(Int).new(n, -1)
+  t = hdrs.size - 1
+  while t >= 0 {
+    h = hdrs[t]
+    body: Array(Bool) = []
+    c = heavy[h]
+    if c >= 0 {
+      body.concat(made[at[c]])
+    } else {
+      body = Array(Bool).new(n)
+    }
+    body[h] = true
+    x = own_first[h]
+    while x >= 0 {
+      body[x] = true
+      x = sib_next[x]
+    }
+    kid = kid_first[h]
+    while kid >= 0 {
+      if kid != c {
+        lv_mark_loop(body, kid, own_first, kid_first, sib_next)
+      }
+      kid = sib_next[kid]
+    }
+    at[h] = made.size
+    made.push(body)
+    t -= 1
+  }
+  ld = Array(Int).new(n)
+  for h in hdrs {
+    lp.headers.push(h)
+    lp.bodies.push(made[at[h]])
+    ld[h] = 1
+    if parent[h] >= 0 {
+      ld[h] = ld[parent[h]] + 1
     }
   }
-  i = 0
-  while i < n {
-    lp.depth.push(0)
-    i += 1
-  }
-  for bd in lp.bodies {
-    for ix in 0..n {
-      if bd[ix] {
-        lp.depth[ix] += 1
-      }
+  // A block's count of the loops holding it: the depth of its innermost
+  // loop in the forest.
+  for ix in 0..n {
+    if inner[ix] >= 0 {
+      lp.depth[ix] = ld[inner[ix]]
     }
   }
   lp
@@ -848,6 +989,36 @@ pub class LvTerms {
 
 // The header's test: sets ind, le, and the bound; false when the shape
 // does not fit.
+// The tests of lv_header on the header block alone, before the body is
+// read: a loop whose header fails them is not versioned, and the try
+// stops before its scans of the body (a loop nested in n others is read
+// once by each of them).
+fn lv_header_shape(lp: LvLoop): Bool {
+  f = lp.f
+  hb = f.blocks[lp.header]
+  if t = hb.term {
+    if t.kind != mtk_branch || t.targets.size != 2 || hb.stmts.size == 0 {
+      return false
+    }
+    if !lp.body[t.targets[0]] || t.targets[0] == t.targets[1] || t.targets[0] == lp.header {
+      return false
+    }
+    cl = lv_opt_local(t.cond)
+    cmp = hb.stmts[hb.stmts.size - 1]
+    if cl < 0 || mir_stmt_def(cmp) != cl || cmp.kind != msk_assign {
+      return false
+    }
+    if r = cmp.rv {
+      if r.kind != mrk_cmp || (r.op != mop_lt && r.op != mop_le) {
+        return false
+      }
+      i = lv_opt_local(r.a)
+      return i >= 0 && lv_int_local(f, i) && !lp.addr_taken[i]
+    }
+  }
+  false
+}
+
 fn lv_header(m: MModule, lp: LvLoop, lps: LvLoops): Bool {
   f = lp.f
   hb = f.blocks[lp.header]
@@ -1133,10 +1304,9 @@ fn lv_listed(xs: Array(Int), v: Int): Bool {
 
 // Classifies every check of the loop; marks the removable ones (and the
 // size reads only they read) in lp.removed and adds their guard terms.
-fn lv_checks(m: MModule, lp: LvLoop, lps: LvLoops, terms: LvTerms) {
+fn lv_checks(m: MModule, lp: LvLoop, lps: LvLoops, terms: LvTerms, only: Array(Bool)) {
   f = lp.f
   ts = m.types
-  only = lv_check_only(f)
   hdepth = lps.depth[lp.header]
   b = 0
   while b < f.blocks.size {
@@ -1629,15 +1799,20 @@ fn lv_count_stmts(f: MFunc): Int {
 }
 
 // Tries to version the loop with header lps.headers[li]; returns the
-// copy's header, or -1.
-fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: Array(TlRec)): Int {
+// copy's header, or -1. addr and only are f's address-taken and
+// check-only locals (lv_addr_taken, lv_check_only), made once for the
+// round: a try that fails leaves f as it was.
+fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: Array(TlRec), addr: Array(Bool), only: Array(Bool)): Int {
   body = lps.bodies[li]
   hdr = lps.headers[li]
   if hdr == 0 {
     return -1
   }
   lp = LvLoop.new(f, body, hdr)
-  lp.addr_taken = lv_addr_taken(f)
+  lp.addr_taken = addr
+  if !lv_header_shape(lp) {
+    return -1
+  }
   lp.def_in = mir_bools(f.locals.size, false)
   size = 0
   b = 0
@@ -1665,7 +1840,7 @@ fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: 
   }
   lv_freshness(lp)
   terms = LvTerms.new()
-  lv_checks(m, lp, lps, terms)
+  lv_checks(m, lp, lps, terms, only)
   if !lp.any_own {
     return -1
   }
@@ -1687,13 +1862,23 @@ fn lv_func(m: MModule, f: MFunc, keep: Array(Bool), recs: Array(TlRec)) {
     while done.size < f.blocks.size {
       done.push(false)
     }
+    // f changes only when a loop is versioned, which ends the round: its
+    // size and its locals' facts are read once a round, not once a loop.
+    count = -1
+    addr: Array(Bool) = []
+    only: Array(Bool) = []
     li = 0
     while li < lps.headers.size && !progress {
       h = lps.headers[li]
       if !done[h] {
         done[h] = true
-        if lv_count_stmts(f) < budget {
-          copy = lv_try(m, f, lps, li, keep, recs)
+        if count < 0 {
+          count = lv_count_stmts(f)
+          addr = lv_addr_taken(f)
+          only = lv_check_only(f)
+        }
+        if count < budget {
+          copy = lv_try(m, f, lps, li, keep, recs, addr, only)
           if copy >= 0 {
             while done.size < f.blocks.size {
               done.push(false)
@@ -1725,8 +1910,22 @@ fn lv_func(m: MModule, f: MFunc, keep: Array(Bool), recs: Array(TlRec)) {
 // string is invariant in.
 // again holds the locals of addresses formed again after calls (a later
 // round leaves those calls where they are).
-fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool, coll: Array(Bool), again: Array(Int)): Bool {
-  addr = lv_addr_taken(f)
+// addr is f's address-taken locals (lv_addr_taken), made once for the
+// round: a loop that has nothing to hoist leaves f as it was.
+fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool, coll: Array(Bool), again: Array(Int), addr: Array(Bool), cand: Array(Bool)): Bool {
+  // A loop with no block holding a call it could hoist has nothing to
+  // do.
+  any = false
+  b = 0
+  while b < cand.size && !any {
+    if body[b] && cand[b] {
+      any = true
+    }
+    b += 1
+  }
+  if !any {
+    return false
+  }
   def_in = mir_bools(f.locals.size, false)
   // A loop with no call that may collect, in a program with one thread:
   // no object moves while it runs.
@@ -1953,6 +2152,22 @@ fn lv_has(xs: Array(Int), x: Int): Bool {
   false
 }
 
+// The blocks holding a call lv_hoist_one could take out of a loop (its
+// test on the call alone).
+fn lv_hoist_blocks(f: MFunc): Array(Bool) {
+  out = Array(Bool).new(f.blocks.size)
+  b = 0
+  while b < f.blocks.size {
+    for st in f.blocks[b].stmts {
+      if st.kind == msk_call && st.dest >= 0 && ((st.callee == "avant_str_data" && st.args.size == 2) || ((st.callee == "avant_str_size" || st.callee == "avant_str_view_test") && st.args.size == 1)) {
+        out[b] = true
+      }
+    }
+    b += 1
+  }
+  out
+}
+
 fn lv_hoist_sizes(m: MModule, f: MFunc, shared: Bool, coll: Array(Bool)) {
   again: Array(Int) = []
   rounds = 0
@@ -1960,9 +2175,15 @@ fn lv_hoist_sizes(m: MModule, f: MFunc, shared: Bool, coll: Array(Bool)) {
   while progress && rounds < 256 {
     progress = false
     lps = mir_lv_loops(f)
+    addr: Array(Bool) = []
+    cand: Array(Bool) = []
+    if lps.headers.size > 0 {
+      addr = lv_addr_taken(f)
+      cand = lv_hoist_blocks(f)
+    }
     li = lps.headers.size - 1
     while li >= 0 && !progress {
-      if lps.headers[li] != 0 && lv_hoist_one(m, f, lps.bodies[li], lps.headers[li], shared, coll, again) {
+      if lps.headers[li] != 0 && lv_hoist_one(m, f, lps.bodies[li], lps.headers[li], shared, coll, again, addr, cand) {
         progress = true
       }
       li -= 1
