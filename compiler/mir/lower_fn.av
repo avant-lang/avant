@@ -351,6 +351,21 @@ pub fn mir_box_key(name: String, t: Ty): String {
   "${name}|${t.show_bare()}"
 }
 
+// The boxes made so far in this frame, for a scope to put back at its
+// end: a variable declared in a block is a new variable each time a block
+// declares its name, so a sibling branch, a later block or a statement
+// after the block that binds the same name allocates a box of its own
+// (before, the first binding in lowering order marked the name's box
+// made, and a sibling branch that ran instead stored into a box never
+// allocated, or into the first branch's box when both ran in one frame).
+pub fn (lw: MirLower) box_ready_copy: Set(String) {
+  s = Set(String).new()
+  for key in lw.lw_cl.box_ready {
+    s.add(key)
+  }
+  s
+}
+
 // ensure_box (calls.av:1740-1754): the box of a boxed variable of this
 // frame, allocated at its first need (the memory comes zeroed, which is
 // the old back end's explicit zero store).

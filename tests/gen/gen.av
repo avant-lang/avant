@@ -28,6 +28,15 @@
 //   (each walk's body leaves its own container's size and order alone);
 // - time, randomness, the environment, addresses and identity printing.
 //
+// Most programs also hold a loop of calls into the runtime's entries that
+// keep their arguments in handles while they allocate (`pressure_stmt`):
+// hashes keyed by a struct whose hash allocates, by a struct passed by
+// address, by Int and String, of objects made just before each store;
+// the string entries that make arrays and strings; Bufs filled from
+// strings and from each other; an array grown in the middle, cut and
+// sorted. Each argument is made just before its call, after other
+// allocations, so a collection inside the call finds it young.
+//
 // Every program also makes a megabyte or two of garbage (`churn`) every
 // three to seven statements of main, while its structures are live, so
 // that each collector mode collects again and again: a program's own
@@ -1369,7 +1378,7 @@ class Gen {
       return
     }
     self.stmts_left -= 1
-    r = rng.below(134)
+    r = rng.below(142)
     if r < 18 {
       decl(decl_type())
     } else if r < 30 {
@@ -1424,8 +1433,14 @@ class Gen {
       lambda_stmt()
     } else if r < 130 {
       ref_stmt()
-    } else {
+    } else if r < 134 {
       churn_stmt()
+    } else if r < 138 {
+      pressure_stmt()
+    } else {
+      // The stores ref_stmt's r 9 to 12 make: an index store of a new
+      // reference and a struct method's store into an element.
+      ref_store_stmt(9 + rng.below(4))
     }
   }
 
@@ -2080,7 +2095,14 @@ class Gen {
   }
 
   fn closure_stmt {
-    r = rng.below(3)
+    r = rng.below(4)
+    if r == 3 && lambda_mark < 0 && !in_defer && mult <= 8 {
+      sibling_capture_stmt()
+      return
+    }
+    if r >= 2 {
+      r = 2
+    }
     if r < 2 {
       feat("closure")
       f = fresh("fv")
@@ -2106,6 +2128,112 @@ class Gen {
     line("${f}(${e_int(1)})")
     line("puts(${acc})")
     _ = declare(acc, t_int)
+  }
+
+  // Sibling blocks that each declare a variable of one name, captured by
+  // a closure: every branch, switch arm and block is a variable of its
+  // own (its own cell), and so is the name declared again after them. A
+  // loop runs the branches in one frame in an order the draw fixes, so
+  // a branch that runs before the first one in the text, or a cell shared
+  // between two of them, prints another line. (Every other variable the
+  // generator makes has a name of its own.)
+  fn sibling_capture_stmt {
+    feat("sibling-capture")
+    fs = fresh("v")
+    m = fresh("i")
+    nm = fresh("sb")
+    line("${fs}: Array(fn(): Int) = []")
+    vals: Array(Int) = []
+    for j in 0..rng.range(2, 5) {
+      vals.push(rng.below(4))
+    }
+    parts: Array(String) = []
+    for x in vals {
+      parts.push("${x}")
+    }
+    // What every closure returns, in order: the program checks its own
+    // sum against it (a result every side gets wrong alike is no
+    // disagreement, so the program says so itself).
+    want: Array(Int) = []
+    c0 = rng.range(0, 9)
+    c1 = rng.range(0, 9)
+    line("for ${m} in [${parts.join(", ")}] {")
+    self.ind += 1
+    if rng.chance(50) {
+      line("if ${m} == 0 {")
+      line("  ${nm} = ${m} &+ ${c0}")
+      line("  ${fs}.push(() { ${nm} &* 3 })")
+      line("} else if ${m} == 1 {")
+      line("  ${nm} = ${m} &+ ${c1}")
+      line("  ${fs}.push(() { ${nm} &+ 100 })")
+      line("} else if ${m} == 2 {")
+      line("  ${nm} = \"s\${${m}}\"")
+      line("  ${fs}.push(() { ${nm}.size &+ 1000 })")
+      line("}")
+      for x in vals {
+        if x == 0 {
+          want.push(c0 * 3)
+        } else if x == 1 {
+          want.push(1 + c1 + 100)
+        } else if x == 2 {
+          want.push(1002)
+        }
+      }
+    } else {
+      line("switch ${m} {")
+      line("  case 0 {")
+      line("    ${nm} = ${m} &+ ${c0}")
+      line("    ${fs}.push(() { ${nm} &* 5 })")
+      line("  }")
+      line("  case 1 {")
+      line("    ${nm} = ${m} &+ ${c1}")
+      line("    ${fs}.push(() { ${nm} &+ 200 })")
+      line("  }")
+      line("  else {")
+      line("    ${nm} = ${m} &* 7")
+      line("    ${fs}.push(() { ${nm} &+ 300 })")
+      line("  }")
+      line("}")
+      for x in vals {
+        if x == 0 {
+          want.push(c0 * 5)
+        } else if x == 1 {
+          want.push(1 + c1 + 200)
+        } else {
+          want.push(x * 7 + 300)
+        }
+      }
+    }
+    self.ind -= 1
+    line("}")
+    if rng.chance(50) {
+      a = rng.range(0, 9)
+      b = rng.range(0, 9)
+      line("[${a}, ${b}].each (${m}) {")
+      line("  ${nm} = ${m} &* 11")
+      line("  ${fs}.push(() { ${nm} })")
+      line("}")
+      want.push(a * 11)
+      want.push(b * 11)
+    }
+    c2 = rng.range(0, 9)
+    line("${nm} = ${c2}")
+    line("${fs}.push(() { ${nm} &- 1 })")
+    want.push(c2 - 1)
+    total = 0
+    for w in want {
+      total = (total &* 31) &+ w
+    }
+    k = fresh("x")
+    acc = fresh("v")
+    line("${acc} = 0")
+    line("for ${k} in ${fs} {")
+    line("  ${acc} = (${acc} &* 31) &+ ${k}()")
+    line("}")
+    line("puts(\"sib \${${fs}.size} \${${acc}}\")")
+    line("if ${acc} != ${total} || ${fs}.size != ${want.size} {")
+    line("  puts(\"gen-check failed: sibling captures gave \${${acc}}, not ${total}\")")
+    line("}")
   }
 
   fn leave_stmt {
@@ -2366,6 +2494,199 @@ class Gen {
     line("puts(\"alloc \${${acc}} \${${keep}.size} \${${keep}.join(\",\").size}\")")
     if r == 3 {
       line("puts(\"keyed \${${hk}.size} \${${hk}[${keep}[0]] ?? -1} \${${hk}[${keep}[${keep}.size - 1]] ?? -1}\")")
+    }
+    _ = declare(acc, t_int)
+  }
+
+  // A loop of calls into the runtime's entries that hold their arguments
+  // in handles while they allocate, each argument made just before its
+  // call and each call following other allocations: under the stress
+  // mode a collection runs inside the call while its arguments are young,
+  // so an argument the entry did not keep in a handle is read after it
+  // moved. A key type whose hash allocates (UKey) collects inside the
+  // hash table's own entries, between the table's reads; what the calls
+  // make is kept and printed, so a lost object shows as a wrong line.
+  fn pressure_stmt {
+    if mult > 1 || lambda_mark >= 0 || in_defer {
+      print_stmt()
+      return
+    }
+    feat("handle-pressure")
+    n = rng.range(40, 200)
+    i = fresh("i")
+    acc = fresh("v")
+    line("${acc} = 0")
+    r = rng.below(6)
+    m = rng.range(5, 61)
+    junk = rng.range(8, 60)
+    if r == 0 {
+      // A hash keyed by a type's own hash and equals, of objects.
+      feat("pressure-ukey")
+      h = fresh("v")
+      k = fresh("v")
+      b = fresh("v")
+      g = fresh("v")
+      line("${h} = Hash(UKey, Bag).new()")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${acc} = ${acc} &+ \"\${${i}}\".repeat(${junk}).size")
+      line("${k} = UKey { s: \"u\${${i} % ${m}}\", i: ${i} % ${m} }")
+      line("${b} = Bag.new(\"b\${${i}}\")")
+      line("${b}.add(${i})")
+      line("${h}[${k}] = ${b}")
+      line("if ${i} % ${rng.range(2, 9)} == 0 {")
+      line("  _ = ${h}.delete(UKey { s: \"u\${(${i} / 2) % ${m}}\", i: (${i} / 2) % ${m} })")
+      line("}")
+      line("if ${g} = ${h}[(UKey { s: \"u\${${i} % ${rng.range(2, 9)}}\", i: ${i} % ${rng.range(2, 9)} })] {")
+      line("  ${acc} = (${acc} &* 31) &+ ${g}.total() &+ ${g}.name.size")
+      line("}")
+      self.ind -= 1
+      line("}")
+      line("for ${k}, ${b} in ${h} {")
+      line("  ${acc} = (${acc} &* 31) &+ ${k}.i &+ ${k}.s.size &+ ${b}.name.size &+ ${b}.total()")
+      line("}")
+      if rng.chance(30) {
+        line("${h}.clear()")
+      }
+      line("puts(\"ukey \${${h}.size} \${${acc}}\")")
+    } else if r == 1 {
+      // A hash keyed by a struct passed by address, of strings.
+      feat("pressure-xkey")
+      h = fresh("v")
+      k = fresh("v")
+      v = fresh("v")
+      line("${h} = Hash(Pt, String).new()")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${acc} = ${acc} &+ \"\${${i}}\".repeat(${junk}).size")
+      line("${h}[Pt { x: ${i} % ${m}, y: 0 - ${i} % 13, tag: \"t\${${i} % ${m}}\" }] = \"v\${${i}}\".repeat(1 + ${i} % 5)")
+      line("if ${i} % ${rng.range(2, 9)} == 0 {")
+      line("  _ = ${h}.delete(Pt { x: (${i} / 3) % ${m}, y: 0 - (${i} / 3) % 13, tag: \"t\${(${i} / 3) % ${m}}\" })")
+      line("}")
+      line("${acc} = (${acc} &* 31) &+ (${h}[Pt { x: ${i} % 11, y: 0 - ${i} % 13, tag: \"t\${${i} % 11}\" }] ?? \"\").size")
+      self.ind -= 1
+      line("}")
+      line("for ${k}, ${v} in ${h} {")
+      line("  ${acc} = (${acc} &* 31) &+ ${k}.x &+ ${k}.tag.size &+ ${v}.size")
+      line("}")
+      line("puts(\"xkey \${${h}.size} \${${acc}}\")")
+    } else if r == 2 {
+      // An Int-keyed hash and a String-keyed one of objects made just
+      // before each store, grown and deleted from.
+      feat("pressure-ikey")
+      h = fresh("v")
+      hs = fresh("v")
+      k = fresh("v")
+      b = fresh("v")
+      line("${h} = Hash(Int, Bag).new()")
+      line("${hs} = Hash(String, Bag).new()")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${acc} = ${acc} &+ \"\${${i}}\".repeat(${junk}).size")
+      line("${b} = Bag.new(\"i\${${i}}\")")
+      line("${b}.add(${i} % 17)")
+      line("${h}[${i} % ${m * 3}] = ${b}")
+      line("${hs}[\"s\${${i} % ${m}}\"] = Bag.new(\"s\${${i}}\")")
+      line("if ${i} % ${rng.range(2, 9)} == 0 {")
+      line("  _ = ${h}.delete((${i} / 2) % ${m * 3})")
+      line("  _ = ${hs}.delete(\"s\${(${i} / 3) % ${m}}\")")
+      line("}")
+      self.ind -= 1
+      line("}")
+      line("for ${k}, ${b} in ${h} {")
+      line("  ${acc} = (${acc} &* 31) &+ ${k} &+ ${b}.name.size &+ ${b}.total()")
+      line("}")
+      line("for ${k}, ${b} in ${hs} {")
+      line("  ${acc} = (${acc} &* 31) &+ ${k}.size &+ ${b}.name.size")
+      line("}")
+      line("puts(\"ikey \${${h}.size} \${${hs}.size} \${${acc}}\")")
+    } else if r == 3 {
+      // The string entries that make arrays and strings, each given a
+      // string made just before it.
+      feat("pressure-str")
+      keep = fresh("v")
+      sv = fresh("v")
+      line("${keep}: Array(String) = []")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${acc} = ${acc} &+ \"\${${i}}\".repeat(${junk}).size")
+      line("${sv} = \"\${${i}} a\${${i} % 7}\\tb\${${i} % 3}\\nc\${${i}} d\"")
+      parts: Array(String) = []
+      for j in 0..rng.range(3, 7) {
+        w = rng.below(9)
+        if w == 0 {
+          parts.push("${sv}.fields().join(\"\${${i} % 4}|\").size")
+        } else if w == 1 {
+          parts.push("${sv}.lines()[0].size")
+        } else if w == 2 {
+          parts.push("${sv}.split(\"\${${i} % 3}\").size")
+        } else if w == 3 {
+          parts.push("${sv}.replace(\"a\${${i} % 7}\", \"<\${${i}}>\").size")
+        } else if w == 4 {
+          parts.push("\"\${${i}}\".pad_left(${rng.range(4, 12)} + ${i} % 5, 42).size")
+        } else if w == 5 {
+          parts.push("${sv}.to_ascii_upper().size")
+        } else if w == 6 {
+          parts.push("${sv}.chars().size")
+        } else if w == 7 {
+          parts.push("${sv}.code_points().size")
+        } else {
+          parts.push("(${sv} + \"\${${i} % 9}\").bytes.to_s().size")
+        }
+      }
+      line("${acc} = (${acc} &* 31) &+ ${parts.join(" &+ ")}")
+      line("if ${i} % ${rng.range(3, 20)} == 0 {")
+      line("  ${keep}.push(${sv}.replace(\"c\", \"\${${i} % 10}\"))")
+      line("  ${keep}.push(${sv}.fields().join(\"\${${i} % 5}\"))")
+      line("}")
+      self.ind -= 1
+      line("}")
+      line("puts(\"pstr \${${acc}} \${${keep}.size} \${${keep}.join(\",\").size} \${${keep}[${keep}.size - 1]}\")")
+    } else if r == 4 {
+      // Bufs made, filled from a fresh string and from each other.
+      feat("pressure-buf")
+      keep = fresh("v")
+      a = fresh("v")
+      c = fresh("v")
+      d = fresh("v")
+      line("${keep}: Array(String) = []")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${acc} = ${acc} &+ \"\${${i}}\".repeat(${junk}).size")
+      line("${a} = Buf.new()")
+      line("${a}.push_str(\"x\${${i}}\")")
+      line("${c} = Buf.new(${rng.range(1, 6)} + ${i} % 5, 65 + ${i} % 26)")
+      line("${c}.push_str(${a})")
+      line("${d} = \"\${${i}}-q\".bytes.to_buf()")
+      line("${d}.push_str(${c})")
+      line("${acc} = (${acc} &* 31) &+ ${d}.to_s().size &+ ${c}.size")
+      line("if ${i} % ${rng.range(3, 20)} == 0 {")
+      line("  ${keep}.push(${d}.to_s())")
+      line("}")
+      self.ind -= 1
+      line("}")
+      line("puts(\"pbuf \${${acc}} \${${keep}.size} \${${keep}.join(\";\").size} \${${keep}[0]}\")")
+    } else {
+      // An array of strings grown in the middle, concatenated with a
+      // fresh literal, cut and sorted; an Int32 array beside it.
+      feat("pressure-arr")
+      xs = fresh("v")
+      zs = fresh("v")
+      line("${xs}: Array(String) = []")
+      line("${zs}: Array(Int32) = []")
+      line("for ${i} in 0..${n} {")
+      self.ind += 1
+      line("${acc} = ${acc} &+ \"\${${i}}\".repeat(${junk}).size")
+      line("${xs}.insert(${xs}.size / 2, \"m\${${i}}\")")
+      line("${xs}.concat([\"\${${i}}\", \"\${${i} + 1}\"])")
+      line("if ${xs}.size > ${rng.range(40, 400)} {")
+      line("  ${xs} = ${xs}[${rng.range(5, 40)}..]")
+      line("}")
+      line("${zs}.push((${i} % 1000).to_i32())")
+      self.ind -= 1
+      line("}")
+      line("${xs}.sort()")
+      line("puts(\"parr \${${acc}} \${${xs}.size} \${${xs}.join(\",\").size} \${${xs}[0]} \${${zs}.size} \${${zs}[${zs}.size - 1]}\")")
     }
     _ = declare(acc, t_int)
   }
@@ -2715,7 +3036,10 @@ class Gen {
   // array of arrays), a hash of objects; stores into old containers of
   // new objects, for the collector's barriers.
   fn ref_stmt {
-    r = rng.below(9)
+    ref_store_stmt(rng.below(13))
+  }
+
+  fn ref_store_stmt(r: Int) {
     if r == 0 || r == 1 {
       v = resizable_var(t_abag)
       if v.size == 0 {
@@ -2816,6 +3140,70 @@ class Gen {
       feat("hash-of-class")
       line("${v}[cap_s(${e_str(1)})] = ${e_bag(2)}")
       return
+    }
+    if r == 11 && walk_depth == 0 && lambda_mark < 0 {
+      // `initialize` called again on an old object, with a new string:
+      // the barrier before an initialize call's receiver.
+      v = resizable_var(t_abag)
+      if v.size == 0 {
+        decl(t_abag)
+        return
+      }
+      feat("reinitialize")
+      j = fresh("v")
+      line("${j} = (${e_int(1)} & 3)")
+      line("if ${j} < ${v}.size {")
+      line("  ${v}[${j}].initialize(\"n\${${e_int(1)}}.\${${j}}\")")
+      line("}")
+      return
+    }
+    if r == 9 && walk_depth == 0 && lambda_mark < 0 {
+      // A new object or string stored by index into an array made
+      // statements before (old by now, after the churns): the store's
+      // barrier with its slot.
+      t = t_abag
+      if rng.chance(50) {
+        t = t_as
+      }
+      v = resizable_var(t)
+      if v.size == 0 {
+        // One to store into later, when it is old.
+        decl(t)
+        return
+      }
+      if v.size > 0 {
+        feat("index-store-ref")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        if t == t_abag {
+          line("  ${v}[${j}] = Bag.new(\"r\${${j}}.\${${e_int(1)}}\")")
+          line("  ${v}[${j}].add(${j})")
+        } else {
+          line("  ${v}[${j}] = \"w\${${e_int(1)}}.\${${j}}\"")
+        }
+        line("}")
+        return
+      }
+    }
+    if (r == 10 || r == 12) && walk_depth == 0 && lambda_mark < 0 {
+      // A struct method storing a new string into its receiver, an
+      // element in an array's buffer: the store's barrier on a holder
+      // known only by address.
+      v = resizable_var(t_apt)
+      if v.size == 0 {
+        decl(t_apt)
+        return
+      }
+      if v.size > 0 {
+        feat("struct-field-store")
+        j = fresh("v")
+        line("${j} = (${e_int(1)} & 3)")
+        line("if ${j} < ${v}.size {")
+        line("  ${v}[${j}].retag(\"q\${${e_int(1)}}\")")
+        line("}")
+        return
+      }
     }
     v = pick_var(t_hsb, false)
     if v.size > 0 && mult <= 64 {
@@ -3022,8 +3410,9 @@ class Gen {
     b.push_str("type Val = Int | String\n\n")
     b.push_str("const kc0 = ${rng.range(0, 50)}\n")
     b.push_str("const kc1 = ${rng.range(-50, 50)}\n\n")
-    b.push_str("struct Pt {\n  x: Int\n  y: Int\n  tag: String\n\n  fn shift(k: Int) {\n    self.x = x + k\n    self.y = y - k\n  }\n\n  fn norm: Int {\n    x.abs() + y.abs()\n  }\n}\n\n")
+    b.push_str("struct Pt {\n  x: Int\n  y: Int\n  tag: String\n\n  fn shift(k: Int) {\n    self.x = x + k\n    self.y = y - k\n  }\n\n  fn norm: Int {\n    x.abs() + y.abs()\n  }\n\n  fn retag(t: String) {\n    self.tag = cap_s(t)\n  }\n}\n\n")
     b.push_str("class Bag {\n  n: Int = 0\n  items: Array(Int) = []\n  name: String\n\n  fn initialize(self.name) {\n  }\n\n  fn add(v: Int) {\n    self.n += 1\n    items.push(v)\n    if items.size > 64 {\n      _ = items.delete_at(0)\n    }\n  }\n\n  fn total: Int {\n    items.sum()\n  }\n}\n\n")
+    b.push_str("struct UKey {\n  s: String\n  i: Int\n\n  fn equals(other: UKey): Bool {\n    self.i == other.i && self.s == other.s\n  }\n\n  fn hash(h: Hasher) {\n    t = \"\${self.s}/\${self.i}\"\n    h.add(t.size)\n    h.add(self.i)\n  }\n}\n\n")
     b.push_str("class Node {\n  pub v: Int\n  pub next: Node?\n\n  fn initialize(self.v, self.next) {\n  }\n}\n\n")
     b.push_str("class Tree {\n  pub v: Int\n  pub left: Tree?\n  pub right: Tree?\n\n  fn initialize(self.v) {\n  }\n}\n\n")
     b.push_str("fn build_tree(d: Int, v: Int): Tree {\n  t = Tree.new(v)\n  if d > 0 {\n    t.left = build_tree(d - 1, (v &* 3) &+ 1)\n    t.right = build_tree(d - 1, (v &* 5) &- 2)\n  }\n  t\n}\n\n")
