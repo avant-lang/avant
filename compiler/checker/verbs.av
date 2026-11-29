@@ -294,12 +294,16 @@ pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
 pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty): Ty {
   c = expr.callee
   res = checker_self.t_void()
-  if c == "delete_at" {
-    res = e
-  } else if c == "try_delete_at" {
-    res = ty_nilable(e)
-  } else if c == "shuffled" {
-    res = ty_array(e)
+  switch c {
+    case "delete_at" {
+      res = e
+    }
+    case "try_delete_at" {
+      res = ty_nilable(e)
+    }
+    case "shuffled" {
+      res = ty_array(e)
+    }
   }
   want = if c == "insert" { 2 } else { 1 }
   if expr.args.size != want {

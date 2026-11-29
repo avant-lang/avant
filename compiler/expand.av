@@ -711,52 +711,61 @@ pub class Expander {
   pub fn collect_introduced(body: Array(Stmt), into: Array(String)) {
     for s in body {
       k = s.kind
-      if k == st_assign {
-        if t = s.target, t.kind == ex_name && t.ident != "_" {
-          into.push(t.ident)
+      switch k {
+        case st_assign {
+          if t = s.target, t.kind == ex_name && t.ident != "_" {
+            into.push(t.ident)
+          }
+          if v = s.value {
+            collect_introduced_expr(v, into)
+          }
         }
-        if v = s.value {
-          collect_introduced_expr(v, into)
+        case st_if {
+          collect_introduced(s.pre, into)
+          if s.bind.size > 0 {
+            into.push(s.bind)
+          }
+          if s.else_bind.size > 0 {
+            into.push(s.else_bind)
+          }
+          if c = s.cond {
+            collect_introduced_expr(c, into)
+          }
+          collect_introduced(s.then_body, into)
+          collect_introduced(s.else_body, into)
         }
-      } else if k == st_if {
-        collect_introduced(s.pre, into)
-        if s.bind.size > 0 {
-          into.push(s.bind)
+        case st_while {
+          collect_introduced(s.pre, into)
+          if c = s.cond {
+            collect_introduced_expr(c, into)
+          }
+          collect_introduced(s.body, into)
         }
-        if s.else_bind.size > 0 {
-          into.push(s.else_bind)
+        case st_quote {
+          collect_introduced(s.body, into)
         }
-        if c = s.cond {
-          collect_introduced_expr(c, into)
+        case st_pin, st_hold, st_defer {
+          // The names a `pin` block assigns are the quote's too (a
+          // `gc.hold` block's as well).
+          if pe = s.expr {
+            collect_introduced_expr(pe, into)
+          }
+          collect_introduced(s.body, into)
         }
-        collect_introduced(s.then_body, into)
-        collect_introduced(s.else_body, into)
-      } else if k == st_while {
-        collect_introduced(s.pre, into)
-        if c = s.cond {
-          collect_introduced_expr(c, into)
+        case st_release {
+          if re = s.expr {
+            collect_introduced_expr(re, into)
+          }
         }
-        collect_introduced(s.body, into)
-      } else if k == st_quote {
-        collect_introduced(s.body, into)
-      } else if k == st_pin || k == st_hold || k == st_defer {
-        // The names a `pin` block assigns are the quote's too (a
-        // `gc.hold` block's as well).
-        if pe = s.expr {
-          collect_introduced_expr(pe, into)
+        case st_expr {
+          if e = s.expr {
+            collect_introduced_expr(e, into)
+          }
         }
-        collect_introduced(s.body, into)
-      } else if k == st_release {
-        if re = s.expr {
-          collect_introduced_expr(re, into)
-        }
-      } else if k == st_expr {
-        if e = s.expr {
-          collect_introduced_expr(e, into)
-        }
-      } else if k == st_return {
-        if e = s.expr {
-          collect_introduced_expr(e, into)
+        case st_return {
+          if e = s.expr {
+            collect_introduced_expr(e, into)
+          }
         }
       }
     }
@@ -1129,38 +1138,44 @@ pub class Expander {
     for s in body {
       k = s.kind
       expand_stmt_exprs(s)
-      if k == st_quote {
-        filled = fill_stmt_list(s.body)
-        hygiened = hygiene_stmts(filled)
-        nested = expand_stmt_list(hygiened)
-        out.concat(nested)
-      } else if k == st_if {
-        n = Stmt.new(st_if, s.loc)
-        n.bind = s.bind
-        n.else_bind = s.else_bind
-        n.loop_head = s.loop_head
-        n.cond = s.cond
-        n.pre = expand_stmt_list(s.pre)
-        n.then_body = expand_stmt_list(s.then_body)
-        n.else_body = expand_stmt_list(s.else_body)
-        out.push(n)
-      } else if k == st_while {
-        n = Stmt.new(st_while, s.loc)
-        n.for_kind = s.for_kind
-        n.latch = s.latch
-        n.cond = s.cond
-        n.expr = s.expr
-        n.op = s.op
-        n.pre = expand_stmt_list(s.pre)
-        n.body = expand_stmt_list(s.body)
-        out.push(n)
-      } else if k == st_pin || k == st_hold || k == st_defer {
-        n = Stmt.new(k, s.loc)
-        n.expr = s.expr
-        n.body = expand_stmt_list(s.body)
-        out.push(n)
-      } else {
-        out.push(s)
+      switch k {
+        case st_quote {
+          filled = fill_stmt_list(s.body)
+          hygiened = hygiene_stmts(filled)
+          nested = expand_stmt_list(hygiened)
+          out.concat(nested)
+        }
+        case st_if {
+          n = Stmt.new(st_if, s.loc)
+          n.bind = s.bind
+          n.else_bind = s.else_bind
+          n.loop_head = s.loop_head
+          n.cond = s.cond
+          n.pre = expand_stmt_list(s.pre)
+          n.then_body = expand_stmt_list(s.then_body)
+          n.else_body = expand_stmt_list(s.else_body)
+          out.push(n)
+        }
+        case st_while {
+          n = Stmt.new(st_while, s.loc)
+          n.for_kind = s.for_kind
+          n.latch = s.latch
+          n.cond = s.cond
+          n.expr = s.expr
+          n.op = s.op
+          n.pre = expand_stmt_list(s.pre)
+          n.body = expand_stmt_list(s.body)
+          out.push(n)
+        }
+        case st_pin, st_hold, st_defer {
+          n = Stmt.new(k, s.loc)
+          n.expr = s.expr
+          n.body = expand_stmt_list(s.body)
+          out.push(n)
+        }
+        else {
+          out.push(s)
+        }
       }
     }
     out

@@ -1052,38 +1052,44 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
   bound: Expr? = nil
   slack = 0
   is_le = false
-  if e.op == tk_less {
-    if l = e.left, l.kind == ex_name {
-      ivar = l.ident
-      if r = e.right {
-        bound = r
+  switch e.op {
+    case tk_less {
+      if l = e.left, l.kind == ex_name {
+        ivar = l.ident
+        if r = e.right {
+          bound = r
+        }
       }
     }
-  } else if e.op == tk_less_eq {
-    is_le = true
-    if l = e.left, l.kind == ex_name {
-      ivar = l.ident
-      if r = e.right {
-        bound = r
+    case tk_less_eq {
+      is_le = true
+      if l = e.left, l.kind == ex_name {
+        ivar = l.ident
+        if r = e.right {
+          bound = r
+        }
       }
     }
-  } else if e.op == 47 {
-    if r = e.right, r.kind == ex_name {
-      ivar = r.ident
-      if l = e.left {
-        bound = l
+    case 47 {
+      if r = e.right, r.kind == ex_name {
+        ivar = r.ident
+        if l = e.left {
+          bound = l
+        }
       }
     }
-  } else if e.op == 48 {
-    is_le = true
-    if r = e.right, r.kind == ex_name {
-      ivar = r.ident
-      if l = e.left {
-        bound = l
+    case 48 {
+      is_le = true
+      if r = e.right, r.kind == ex_name {
+        ivar = r.ident
+        if l = e.left {
+          bound = l
+        }
       }
     }
-  } else {
-    return
+    else {
+      return
+    }
   }
   if ivar.size == 0 || checker_self.lw_has(ivar) {
     return

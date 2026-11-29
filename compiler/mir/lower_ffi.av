@@ -891,18 +891,23 @@ pub fn (lw: MirLower) to_c_scalar(v: MOperand, k: Int, loc: Location): MOperand 
   b.assign(b.pl(x), b.rv_use(v))
   lo = -128
   hi = 127
-  if k == cs_int16 {
-    lo = -32768
-    hi = 32767
-  } else if k == cs_uint8 {
-    lo = 0
-    hi = 255
-  } else if k == cs_uint16 {
-    lo = 0
-    hi = 65535
-  } else if k == cs_uint32 {
-    lo = 0
-    hi = 4294967295
+  switch k {
+    case cs_int16 {
+      lo = -32768
+      hi = 32767
+    }
+    case cs_uint8 {
+      lo = 0
+      hi = 255
+    }
+    case cs_uint16 {
+      lo = 0
+      hi = 65535
+    }
+    case cs_uint32 {
+      lo = 0
+      hi = 4294967295
+    }
   }
   c1 = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), lw.int_const(vt, lo)))
   c2 = lw.tmp(mt_bool, b.rv_cmp(mop_le, b.copy_local(x), lw.int_const(vt, hi)))

@@ -938,33 +938,39 @@ pub class ReShape {
     c = peek()
     lo = 1
     hi = 1
-    if c == 42 {
-      lo = 0
-      hi = -1
-    } else if c == 43 {
-      lo = 1
-      hi = -1
-    } else if c == 63 {
-      lo = 0
-      hi = 1
-    } else if c == 123 {
-      self.at += 1
-      lo = read_int()
-      hi = lo
-      if peek() == 44 {
+    switch c {
+      case 42 {
+        lo = 0
+        hi = -1
+      }
+      case 43 {
+        lo = 1
+        hi = -1
+      }
+      case 63 {
+        lo = 0
+        hi = 1
+      }
+      case 123 {
         self.at += 1
-        if peek() == 125 {
-          hi = -1
-        } else {
-          hi = read_int()
+        lo = read_int()
+        hi = lo
+        if peek() == 44 {
+          self.at += 1
+          if peek() == 125 {
+            hi = -1
+          } else {
+            hi = read_int()
+          }
+        }
+        if peek() != 125 {
+          self.bad = true
+          return atom
         }
       }
-      if peek() != 125 {
-        self.bad = true
+      else {
         return atom
       }
-    } else {
-      return atom
     }
     self.at += 1
     rep = ShapeNode.new(5)

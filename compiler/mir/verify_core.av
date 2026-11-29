@@ -482,27 +482,31 @@ pub class MVerifier {
     st = blk.stmts[j]
     loc = st.loc
     k = st.kind
-    if k == msk_assign {
-      p = if x = st.place { x } else { self.no_place }
-      pt = place_ty(p, b, j, loc)
-      if r = st.rv {
-        rt = rv_ty(r, pt, b, j, loc)
-        if pt >= 0 && rt >= 0 {
-          if !self.ts.compat(rt, pt, false) {
-            err(5, b, j, loc, "${tx(rt)} is not assignable to ${tx(pt)}")
-          }
-          if self.ts.is_addr(pt) && p.proj.size > 0 {
-            err(10, b, j, loc, "a derived address stored through ${mir_place_text(self.ts, p)}")
-          }
-          if !st.fresh {
-            barrier_rule(blk, b, j, p, pt, r)
+    switch k {
+      case msk_assign {
+        p = if x = st.place { x } else { self.no_place }
+        pt = place_ty(p, b, j, loc)
+        if r = st.rv {
+          rt = rv_ty(r, pt, b, j, loc)
+          if pt >= 0 && rt >= 0 {
+            if !self.ts.compat(rt, pt, false) {
+              err(5, b, j, loc, "${tx(rt)} is not assignable to ${tx(pt)}")
+            }
+            if self.ts.is_addr(pt) && p.proj.size > 0 {
+              err(10, b, j, loc, "a derived address stored through ${mir_place_text(self.ts, p)}")
+            }
+            if !st.fresh {
+              barrier_rule(blk, b, j, p, pt, r)
+            }
           }
         }
       }
-    } else if k == msk_call {
-      call_rule(st, b, j)
-    } else if k == msk_barrier || k == msk_barrier_at || k == msk_check_bounds {
-      operand_stmt_rule(st, b, j)
+      case msk_call {
+        call_rule(st, b, j)
+      }
+      case msk_barrier, msk_barrier_at, msk_check_bounds {
+        operand_stmt_rule(st, b, j)
+      }
     }
   }
 

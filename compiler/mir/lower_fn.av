@@ -140,28 +140,35 @@ pub fn (lw: MirLower) prewalk_stmts(body: Array(Stmt), encl: String) {
   while i < body.size && !lw.failed() {
     st = body[i]
     k = st.kind
-    if k == st_if {
-      lw.prewalk_stmts(st.pre, encl)
-      lw.prewalk_opt(st.cond, encl)
-      lw.prewalk_stmts(st.then_body, encl)
-      lw.prewalk_stmts(st.else_body, encl)
-    } else if k == st_while {
-      if mir_stmt_walk_marked(st, lw.lw_m.verdicts) {
-        lw.lw_m.walk_marks = true
+    switch k {
+      case st_if {
+        lw.prewalk_stmts(st.pre, encl)
+        lw.prewalk_opt(st.cond, encl)
+        lw.prewalk_stmts(st.then_body, encl)
+        lw.prewalk_stmts(st.else_body, encl)
       }
-      lw.prewalk_stmts(st.pre, encl)
-      lw.prewalk_opt(st.cond, encl)
-      lw.prewalk_stmts(st.body, encl)
-    } else if k == st_pin || k == st_hold || k == st_defer {
-      lw.prewalk_opt(st.expr, encl)
-      lw.prewalk_stmts(st.body, encl)
-    } else if k == st_release {
-      lw.prewalk_opt(st.expr, encl)
-    } else if k == st_assign {
-      lw.prewalk_opt(st.target, encl)
-      lw.prewalk_opt(st.value, encl)
-    } else if k == st_expr || k == st_return {
-      lw.prewalk_opt(st.expr, encl)
+      case st_while {
+        if mir_stmt_walk_marked(st, lw.lw_m.verdicts) {
+          lw.lw_m.walk_marks = true
+        }
+        lw.prewalk_stmts(st.pre, encl)
+        lw.prewalk_opt(st.cond, encl)
+        lw.prewalk_stmts(st.body, encl)
+      }
+      case st_pin, st_hold, st_defer {
+        lw.prewalk_opt(st.expr, encl)
+        lw.prewalk_stmts(st.body, encl)
+      }
+      case st_release {
+        lw.prewalk_opt(st.expr, encl)
+      }
+      case st_assign {
+        lw.prewalk_opt(st.target, encl)
+        lw.prewalk_opt(st.value, encl)
+      }
+      case st_expr, st_return {
+        lw.prewalk_opt(st.expr, encl)
+      }
     }
     i += 1
   }
@@ -184,63 +191,74 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
     return
   }
   k = e.kind
-  if k == ex_call {
-    if mir_call_walk_marked(e, lw.lw_m.verdicts) {
-      lw.lw_m.walk_marks = true
-    }
-    lw.prewalk_opt(e.inner, encl)
-    // The spawn and .parallel records at the old points (decl.av
-    // collect_expr): a .parallel's after its receiver, a spawn's before
-    // its arguments; their blocks are walked in the enclosing function
-    // (the checker boxes their locals there).
-    if recv = e.receiver {
-      lw.prewalk_expr(recv, encl)
-      lw.prewalk_hold(e, recv)
-      if rt = recv.ty, rt.is_array() && e.callee == "parallel" && mir_has_block(e) {
-        lw.prewalk_par(e, encl)
+  switch k {
+    case ex_call {
+      if mir_call_walk_marked(e, lw.lw_m.verdicts) {
+        lw.lw_m.walk_marks = true
       }
-      if mir_handler_freezes(e) {
-        lw.lw_m.shared = true
+      lw.prewalk_opt(e.inner, encl)
+      // The spawn and .parallel records at the old points (decl.av
+      // collect_expr): a .parallel's after its receiver, a spawn's before
+      // its arguments; their blocks are walked in the enclosing function
+      // (the checker boxes their locals there).
+      if recv = e.receiver {
+        lw.prewalk_expr(recv, encl)
+        lw.prewalk_hold(e, recv)
+        if rt = recv.ty, rt.is_array() && e.callee == "parallel" && mir_has_block(e) {
+          lw.prewalk_par(e, encl)
+        }
+        if mir_handler_freezes(e) {
+          lw.lw_m.shared = true
+        }
+      } else if e.callee == "spawn" && mir_has_block(e) {
+        lw.prewalk_spawn(e, encl)
       }
-    } else if e.callee == "spawn" && mir_has_block(e) {
-      lw.prewalk_spawn(e, encl)
-    }
-    lw.prewalk_list(e.args, encl)
-    if b = e.block {
-      lw.prewalk_stmts(b.body, encl)
-    }
-  } else if k == ex_unary || k == ex_try {
-    lw.prewalk_opt(e.inner, encl)
-  } else if k == ex_binary || k == ex_index {
-    lw.prewalk_opt(e.left, encl)
-    lw.prewalk_opt(e.right, encl)
-  } else if k == ex_field {
-    lw.prewalk_opt(e.object, encl)
-    if e.method_call {
-      if obj = e.object {
-        lw.prewalk_hold(e, obj)
+      lw.prewalk_list(e.args, encl)
+      if b = e.block {
+        lw.prewalk_stmts(b.body, encl)
       }
     }
-  } else if k == ex_struct {
-    lw.prewalk_list(e.field_exprs, encl)
-  } else if k == ex_array || k == ex_hash_lit {
-    lw.prewalk_list(e.elems, encl)
-  } else if k == ex_array_new {
-    lw.prewalk_opt(e.size_expr, encl)
-    lw.prewalk_list(e.elems, encl)
-  } else if k == ex_interp {
-    for pt in e.parts {
-      lw.prewalk_opt(pt.expr, encl)
+    case ex_unary, ex_try {
+      lw.prewalk_opt(e.inner, encl)
     }
-  } else if k == ex_lambda {
-    lw.prewalk_lambda(e, encl)
-  } else if k == ex_switch {
-    lw.prewalk_opt(e.cond, encl)
-    for cas in e.cases {
-      lw.prewalk_stmts(cas.body, encl)
+    case ex_binary, ex_index {
+      lw.prewalk_opt(e.left, encl)
+      lw.prewalk_opt(e.right, encl)
     }
-    if e.has_else {
-      lw.prewalk_stmts(e.else_body, encl)
+    case ex_field {
+      lw.prewalk_opt(e.object, encl)
+      if e.method_call {
+        if obj = e.object {
+          lw.prewalk_hold(e, obj)
+        }
+      }
+    }
+    case ex_struct {
+      lw.prewalk_list(e.field_exprs, encl)
+    }
+    case ex_array, ex_hash_lit {
+      lw.prewalk_list(e.elems, encl)
+    }
+    case ex_array_new {
+      lw.prewalk_opt(e.size_expr, encl)
+      lw.prewalk_list(e.elems, encl)
+    }
+    case ex_interp {
+      for pt in e.parts {
+        lw.prewalk_opt(pt.expr, encl)
+      }
+    }
+    case ex_lambda {
+      lw.prewalk_lambda(e, encl)
+    }
+    case ex_switch {
+      lw.prewalk_opt(e.cond, encl)
+      for cas in e.cases {
+        lw.prewalk_stmts(cas.body, encl)
+      }
+      if e.has_else {
+        lw.prewalk_stmts(e.else_body, encl)
+      }
     }
   }
 }

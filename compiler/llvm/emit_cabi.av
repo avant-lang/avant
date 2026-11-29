@@ -200,15 +200,19 @@ fn ll_cabi_param_texts(ts: MTypes, plan: CAbiSig): Array(String) {
     out.push("ptr sret(${ll_type_text(ts, plan.ret.ty)}) align ${ts.align_of(plan.ret.ty)}")
   }
   for v in plan.args {
-    if v.kind == cabi_parts {
-      out.concat(v.parts)
-    } else if v.kind == cabi_memory {
-      out.push("ptr byval(${ll_type_text(ts, v.ty)}) align 8")
-    } else if v.kind == cabi_direct {
-      if v.ty == mt_bool {
-        out.push("i1 zeroext")
-      } else {
-        out.push(ll_type_text(ts, v.ty))
+    switch v.kind {
+      case cabi_parts {
+        out.concat(v.parts)
+      }
+      case cabi_memory {
+        out.push("ptr byval(${ll_type_text(ts, v.ty)}) align 8")
+      }
+      case cabi_direct {
+        if v.ty == mt_bool {
+          out.push("i1 zeroext")
+        } else {
+          out.push(ll_type_text(ts, v.ty))
+        }
       }
     }
   }
@@ -256,25 +260,29 @@ pub fn ll_cabi_call(e: LlEmit, st: MStmt, name: String, sig: Int) {
   i = 0
   while i < plan.args.size && i < st.args.size {
     v = plan.args[i]
-    if v.kind == cabi_direct {
-      x = e.value(st.args[i])
-      if v.ty == mt_bool {
-        args.push("i1 zeroext ${x}")
-      } else {
-        args.push("${e.llt(v.ty)} ${x}")
+    switch v.kind {
+      case cabi_direct {
+        x = e.value(st.args[i])
+        if v.ty == mt_bool {
+          args.push("i1 zeroext ${x}")
+        } else {
+          args.push("${e.llt(v.ty)} ${x}")
+        }
       }
-    } else if v.kind == cabi_memory {
-      a = ll_cabi_addr(e, st.args[i])
-      args.push("ptr byval(${e.llt(v.ty)}) align 8 ${a}")
-    } else if v.kind == cabi_parts {
-      a2 = ll_cabi_addr(e, st.args[i])
-      vol = e.pa_vol
-      for j, part in v.parts {
-        g = e.tmp()
-        e.line("${g} = getelementptr inbounds i8, ptr ${a2}, i64 ${v.offs[j]}")
-        x2 = e.tmp()
-        e.line("${x2} = load${e.vol(vol)} ${part}, ptr ${g}, align ${e.align(v.ty)}")
-        args.push("${part} ${x2}")
+      case cabi_memory {
+        a = ll_cabi_addr(e, st.args[i])
+        args.push("ptr byval(${e.llt(v.ty)}) align 8 ${a}")
+      }
+      case cabi_parts {
+        a2 = ll_cabi_addr(e, st.args[i])
+        vol = e.pa_vol
+        for j, part in v.parts {
+          g = e.tmp()
+          e.line("${g} = getelementptr inbounds i8, ptr ${a2}, i64 ${v.offs[j]}")
+          x2 = e.tmp()
+          e.line("${x2} = load${e.vol(vol)} ${part}, ptr ${g}, align ${e.align(v.ty)}")
+          args.push("${part} ${x2}")
+        }
       }
     }
     i += 1
