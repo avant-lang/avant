@@ -70,6 +70,8 @@
 #     dump goldens' row names (tests/goldens/list.txt) and test_examples.av
 #     (its tests/expected/STEM.out exists); check-goldens-golden: a changed
 #     golden selects its row's test file;
+#   check-goldens-moved: a compiler change that moves a program a goldens row
+#     names as its SOURCE selects the row's test file;
 #   check-map-auto: a range changing compiler/ with no map builds the
 #     base's (a stub test-map.sh) and runs the test file it picks;
 #     check-map-none: TEST_MAP=none builds none and says so;
@@ -594,6 +596,13 @@ row 'an example changed' | grep -q '| 0 failed, 2 passed: test_examples test_gol
 say check-goldens-example $? "rc=$rc $(row 'an example changed') $(tail -n 3 "$w/cc5.log" | tr '\n' ';')"
 row 'a golden changed' | grep -q '| 0 failed, 1 passed: test_goldens |'
 say check-goldens-golden $? "rc=$rc $(row 'a golden changed')"
+# A compiler change that moves a row's SOURCE selects the row's test file (the stub compiler writes its own
+# text into every program's .ll, so every program moves).
+echo 'compiler, changed' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler moves the example'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD^ HEAD "$w/cc5b" < /dev/null > "$w/cc5b.log" 2>&1); rc=$?
+grep -F '| the compiler moves the example |' "$w/cc5b/table.md" | grep -q '| 0 failed, 1 passed: test_goldens |'
+say check-goldens-moved $? "rc=$rc $(grep -F '| the compiler moves the example |' "$w/cc5b/table.md" 2>/dev/null)"
+git -C "$r" reset -q --hard HEAD^
 grep -qx 'test map: none (TEST_MAP=none)' "$w/cc5/cache.txt"
 say check-map-none $? "$(tr '\n' ';' < "$w/cc5/cache.txt" 2>/dev/null)"
 
@@ -634,7 +643,7 @@ chmod +x "$w/runner"
 : > "$w/maps"
 (cd "$r" && STUB_MAPS="$w/maps" RUNNER_LOG="$w/runner.log" CC_RUNNER="$w/runner" sh tools/change-check.sh HEAD^ HEAD "$w/cc6" < /dev/null > "$w/cc6.log" 2>&1); rc=$?
 t=$w/cc6/table.md
-[ $rc -eq 0 ] && [ "$(wc -l < "$w/maps")" = 1 ] && row 'the compiler once more' | grep -q '| 0 failed, 1 passed: -; by the map, 1 (1 more): test_other |' \
+[ $rc -eq 0 ] && [ "$(wc -l < "$w/maps")" = 1 ] && row 'the compiler once more' | grep -q '| 0 failed, 2 passed: test_goldens; by the map, 1 (1 more): test_other |' \
   && grep -q '^test map: built for the base, the range changing compiler/ or lib/ ' "$w/cc6/cache.txt"
 say check-map-auto $? "rc=$rc maps=$(wc -l < "$w/maps") $(row 'the compiler once more') $(tr '\n' ';' < "$w/cc6/cache.txt" 2>/dev/null) $(tail -n 3 "$w/cc6.log" | tr '\n' ';')"
 s6=$(git -C "$r" rev-parse --short=8 HEAD)
