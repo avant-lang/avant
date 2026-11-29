@@ -209,6 +209,7 @@ flags_of() { # PATH -> the extra compile flags the suite uses
     tests/fixtures/os/held_deep.av) echo "--cc $root/tests/fixtures/os/held_deep.c" ;;
     tests/fixtures/os/callback_run.av) echo "--cc $root/tests/fixtures/os/callback_run.c" ;;
     tests/fixtures/os/region_trap.av) echo "--cc $root/tests/fixtures/os/region_trap.c" ;;
+    tests/fixtures/os/exit_fault.av) echo "--cc $root/tests/fixtures/os/exit_fault.c" ;;
     tests/fixtures/blocking/blocking.av) echo "--cc $root/tests/fixtures/blocking/blocking.c" ;;
   esac
 }

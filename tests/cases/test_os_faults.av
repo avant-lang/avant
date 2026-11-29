@@ -286,8 +286,18 @@ fn pool_cases(c: Checks, compiler: String, root: String, dir: String) {
 // The collector's stops for a setting: past AVANT_HEAP_MAX_MB, on the
 // main thread and in a task, the program ends with status 1 and the heap
 // limit's line after its output, never as the task's trap
-// (tests/fixtures/os/heap_stops.av).
+// (tests/fixtures/os/heap_stops.av). And two endings at once: the main
+// thread's exit under AVANT_GC_VERIFY=1 beside a task that faulted
+// holding the collector's world lock ends, its check skipped
+// (tests/fixtures/os/exit_fault.av).
 fn stop_cases(c: Checks, compiler: String, root: String, dir: String) {
+  ebin = "${dir}/exit_fault"
+  c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/exit_fault.av", ebin, "${dir}/exit_fault.log", ["--cc", "${root}/tests/fixtures/os/exit_fault.c"]), 0, "exit_fault compiles")
+  ed = "${dir}/exit-fault"
+  mkdir_p(ed)
+  _ = run_out("/bin/sh", ["-c", "AVANT_GC_VERIFY=1 timeout -s KILL 30 ${ebin} > ${ed}/out 2> ${ed}/err < /dev/null; echo $? > ${ed}/status"], "${ed}/sh.log")
+  c.eq_int(log_text("${ed}/status").strip().to_i() ?? -1, 0, "an exit beside a thread that faulted holding the collector's lock ends, status 0 (${log_text("${ed}/err")})")
+  c.eq_str(log_text("${ed}/out"), "start\nheld\n", "an exit beside a thread that faulted holding the collector's lock: its output")
   bin = "${dir}/heap_stops"
   c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/heap_stops.av", bin, "${dir}/heap_stops.log"), 0, "heap_stops compiles")
   for w in ["main", "task"] {

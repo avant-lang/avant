@@ -66,6 +66,10 @@
 
 atomic_int avant_gc_requested;
 
+/* The requester's wait for the other threads to stop reads their states
+ * again at least this often (hs_raise_locked). */
+#define HS_TICK_MS 20
+
 static uint64_t hs_now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -231,8 +235,16 @@ static void hs_raise_locked(void) {
       hs_wait_verify(t0);
     } else {
       while (others_running()) {
+        /* A tick of HS_TICK_MS: a thread that turned native from a
+         * fault handler announces it only when the handshake's mutex is
+         * free (avant_gc_native_begin_signal), so its state is read
+         * again without a wake. */
+        struct timespec ts;
+        uint64_t next = hs_now_ns() + HS_TICK_MS * 1000000ull;
+        ts.tv_sec = (time_t)(next / 1000000000ull);
+        ts.tv_nsec = (long)(next % 1000000000ull);
         GC_CHAOS(17);
-        pthread_cond_wait(&gc_heap.hs_stopped_cv, &gc_heap.hs_mu);
+        pthread_cond_timedwait(&gc_heap.hs_stopped_cv, &gc_heap.hs_mu, &ts);
       }
     }
     {
@@ -447,6 +459,28 @@ void avant_gc_native_begin(void) {
   }
 }
 
+/* avant_gc_native_begin for a thread that will never run again, called
+ * from a fault handler (the exit claim's loser, avant_rt_traps.c): the
+ * state is stored native, and a waiting collection is woken only when
+ * the handshake's mutex is free; when it is not (another thread holds
+ * it, or this one did when it faulted) the requester's ticks read the
+ * state (hs_raise_locked). Never waits for a lock. */
+__attribute__((visibility("hidden"))) void avant_gc_native_begin_signal(void) {
+  if (gc_thread.native++ > 0) {
+    return;
+  }
+  if (!gc_thread.reg.head || gc_thread.nogc || gc_thread.collector) {
+    gc_thread.native_on = 0;
+    return;
+  }
+  gc_thread.native_on = 1;
+  atomic_store(&gc_thread.reg.state, GC_NATIVE);
+  if (atomic_load(&avant_gc_requested) && pthread_mutex_trylock(&gc_heap.hs_mu) == 0) {
+    pthread_cond_broadcast(&gc_heap.hs_stopped_cv);
+    pthread_mutex_unlock(&gc_heap.hs_mu);
+  }
+}
+
 /* The end of the outermost native region; M, when not NULL, is a mutex
  * the thread holds, released while it waits for a collection to end
  * (the collector may need it: the world lock) and held again before
@@ -494,6 +528,46 @@ void gc_lock(pthread_mutex_t *m) {
   avant_gc_native_begin();
   pthread_mutex_lock(m);
   native_end_holding(m);
+}
+
+/* gc_lock waiting at most MS milliseconds: 1 with M held, 0 without it
+ * (the exit-time check's locks, which a thread that faulted holding one
+ * never gives back). */
+int gc_lock_bounded(pthread_mutex_t *m, int ms) {
+  struct timespec ts;
+  int rc;
+  if (pthread_mutex_trylock(m) == 0) {
+    return 1;
+  }
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += ms / 1000;
+  ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  }
+  avant_gc_native_begin();
+  rc = pthread_mutex_timedlock(m, &ts);
+  native_end_holding(rc == 0 ? m : NULL);
+  return rc == 0;
+}
+
+/* gc_stop_world for the exit-time check: 0 when the handshake's mutex
+ * is not had within MS milliseconds (nothing raised), else as
+ * gc_stop_world. */
+int gc_stop_world_bounded(int ms) {
+  if (!gc_lock_bounded(&gc_heap.hs_mu, ms)) {
+    return -1;
+  }
+  if (atomic_load(&avant_gc_requested)) {
+    hs_wait_locked(GC_SAFEPOINT);
+    atomic_store(&gc_thread.reg.state, GC_RUNNING);
+    pthread_mutex_unlock(&gc_heap.hs_mu);
+    return 0;
+  }
+  hs_raise_locked();
+  pthread_mutex_unlock(&gc_heap.hs_mu);
+  return 1;
 }
 
 void gc_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m) {

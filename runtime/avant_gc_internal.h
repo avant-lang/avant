@@ -2713,6 +2713,11 @@ extern atomic_int g_avant_shared;
  * (native while it waits, rule 2); gc_cond_wait waits natively. */
 extern atomic_int avant_gc_requested;
 int gc_stop_world(void);
+/* The exit-time check's forms: a lock and a stop that wait at most MS
+ * milliseconds for the collector's mutexes (gc_lock_bounded: 1 when held;
+ * gc_stop_world_bounded: -1 when the handshake's mutex was not had). */
+int gc_lock_bounded(pthread_mutex_t *m, int ms);
+int gc_stop_world_bounded(int ms);
 int gc_stop_world_held(void);
 void gc_resume_world(void);
 void gc_safepoint_slow(void);

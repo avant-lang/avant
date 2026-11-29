@@ -1,0 +1,25 @@
+// Two endings at once: the main thread ends the program while a task's C
+// code faults holding the collector's world lock. Under AVANT_GC_VERIFY=1
+// the main thread's exit checks the heap, which needs that lock; the
+// faulting thread loses the exit to it and waits for good, so the check
+// waited for good too and the program never ended. The exit's check now
+// waits a bounded time for the collector's locks and is skipped, said on
+// stderr, when a thread that will never give them back holds one. Built
+// with --cc tests/fixtures/os/exit_fault.c.
+lib ef {
+  blocking {
+    fun ef_fault_holding(ms: Int): Int
+    fun ef_wait_held(ms: Int): Int
+  }
+}
+
+fn main {
+  puts("start")
+  h = spawn {
+    ef.ef_fault_holding(300)
+  }
+  if ef.ef_wait_held(5000) == 1 {
+    puts("held")
+  }
+  _ = h
+}

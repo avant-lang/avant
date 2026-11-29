@@ -383,6 +383,10 @@ __attribute__((visibility("hidden"))) void avant_gc_nogc_end(void);
  * before (the task runtime's recovery point: a trap inside a region C
  * opened skips its leave). Hidden. */
 __attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void);
+/* avant_gc_native_begin from a fault handler: the state stored, a waiting
+ * collection woken only when the handshake's mutex is free; never waits
+ * (the exit claim's loser, avant_rt_traps.c). Hidden. */
+__attribute__((visibility("hidden"))) void avant_gc_native_begin_signal(void);
 __attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth);
 /* A helper about to replace a young large object it allocated before
  * (avant_json_parse's pool) runs the due young collection first when the
