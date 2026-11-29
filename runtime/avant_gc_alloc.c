@@ -1560,7 +1560,11 @@ __attribute__((visibility("hidden"))) void *avant_alloc_bytes_unzeroed(uint64_t 
  * storage past its size. */
 void *avant_alloc_unzeroed(uint64_t nbytes, uint32_t type_id) {
   void *obj;
-  if (type_id != AVANT_TYPE_BYTES) {
+  /* A size past one object's storage traps in avant_alloc; it gets there
+   * with the flag clear: a trap recovered in a task or a handler (a long
+   * jump) would leave the flag set, and every later large object of the
+   * thread, of any type, unzeroed, its stale words traced as references. */
+  if (type_id != AVANT_TYPE_BYTES || nbytes > UINT32_MAX) {
     return avant_alloc(nbytes, type_id);
   }
   gc_init();
