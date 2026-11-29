@@ -249,6 +249,7 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
     if i < arg_tys.size {
       if checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(params[i]) {
         // `[]` says nothing of a type parameter.
+        checker_self.infer_note = empty_array_note(i)
         return nil
       }
       if params[i].is_union() {
@@ -294,8 +295,14 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
   out
 }
 
+// Why a call cannot infer a type parameter from its argument i, a `[]`.
+pub fn empty_array_note(i: Int): String {
+  ": argument ${i + 1} is [], which says nothing of the element type; give it one (xs: Array(Int) = [] before the call)"
+}
+
 pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
   checker_self.infer_err_params = []
+  checker_self.infer_note = ""
   keys: Array(String) = []
   vals: Array(Ty) = []
   if pat.origin.size == 0 && act.origin.size == 0 {
@@ -318,6 +325,11 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
   }
   i = 0
   while i < params.size {
+    if i < arg_tys.size && checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(checker_self.subst_ty(params[i], keys, vals)) {
+      // `[]` says nothing of a type parameter the receiver leaves open.
+      checker_self.infer_note = empty_array_note(i)
+      return nil
+    }
     if i < arg_tys.size && !checker_self.unify_ty(params[i], arg_tys[i], keys, vals) {
       return nil
     }
@@ -492,6 +504,12 @@ pub fn (checker_self: Checker) check_default_arg(expr: Expr, i: Int, params: Arr
   for f in saved_floors {
     floors.push(0)
   }
+  if !fnn.generic && fnn.inst_args.size == 0 && checker_self.err_at(expr.args[i].loc) {
+    // Refused where it is written (below); checking it again here would
+    // say it a second time.
+    checker_self.scopes = saved_scopes
+    return params[i]
+  }
   checker_self.lam_scopes = floors
   checker_self.current_module = fnn.mod_name
   checker_self.self_ty = nil
@@ -503,6 +521,17 @@ pub fn (checker_self: Checker) check_default_arg(expr: Expr, i: Int, params: Arr
   checker_self.lam_scopes = saved_floors
   checker_self.scopes = saved_scopes
   got
+}
+
+// Whether an error was reported at loc already.
+pub fn (checker_self: Checker) err_at(loc: Location): Bool {
+  at = "${loc.show()}: "
+  for e in checker_self.errors.items {
+    if e.show().starts_with(at) {
+      return true
+    }
+  }
+  false
 }
 
 pub fn (checker_self: Checker) drop_spliced_defaults(expr: Expr) {
@@ -1125,7 +1154,8 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   }
   if cands.size == 0 {
     if saw_generic {
-      checker_self.fail(loc, "cannot infer type argument")
+      checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
+      checker_self.infer_note = ""
     } else {
       all: Array(FuncSig) = []
       for x2 in 0..named.size {
@@ -1181,7 +1211,12 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
       return checker_self.instantiate_method(chosen, subst_c2, loc)
     }
-    checker_self.fail(loc, "cannot infer type argument")
+    // A defensive stop: the candidate was chosen by the same
+    // container_subst with these arguments, so it gives an answer here
+    // unless the receiver changed between the two (the stale receiver
+    // once did).
+    checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
+    checker_self.infer_note = ""
     return nil
   }
   if chosen.node.generic {
@@ -1527,7 +1562,7 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
   }
   sig = cands[0]
   if sig.node.generic {
-    checker_self.fail(expr.loc, "type-level functions on generic types are not supported yet")
+    checker_self.fail(expr.loc, "${ty.show()}.${expr.callee} has type parameters of its own, which a type-level function cannot have yet: write it as a plain function")
     return checker_self.t_int()
   }
   given = expr.args.size
@@ -1562,12 +1597,6 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
   if got = checker_self.dispatch_deferred(expr, expected) {
     return got
   }
-  arg_tys: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
-    arg_tys.push(checker_self.check_call_arg(expr.args[i]))
-    i += 1
-  }
   visible = false
   named = checker_self.fn_indices_named(expr.callee)
   for x in 0..named.size {
@@ -1575,6 +1604,18 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
     if sig.name == expr.callee && checker_self.fn_is_visible(sig.node, checker_self.current_module) {
       visible = true
     }
+  }
+  arg_tys: Array(Ty) = []
+  i = 0
+  while i < expr.args.size {
+    if !visible && expr.args[i].kind == ex_lambda {
+      // A lambda takes its parameters' types from the function it is
+      // passed to; with no such function only the unknown name is said.
+      arg_tys.push(checker_self.t_int())
+    } else {
+      arg_tys.push(checker_self.check_call_arg(expr.args[i]))
+    }
+    i += 1
   }
   if !visible {
     if !checker_self.refuse_std_bare(expr.loc, expr.callee) {

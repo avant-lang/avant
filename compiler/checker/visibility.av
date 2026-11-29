@@ -270,6 +270,19 @@ pub fn (checker_self: Checker) lib_is_visible(name: String, from_mod: String): B
   false
 }
 
+// Why a lib block declared in another module is not seen here: not pub,
+// or its module not imported by this one.
+pub fn (checker_self: Checker) lib_hidden_text(name: String): String {
+  owner = ""
+  if o = checker_self.lib_mod.get(name) {
+    owner = o
+  }
+  if v = checker_self.lib_vis.get(name), v == 1 {
+    return "lib ${name} is declared in module ${owner}, which this module does not import; import ${owner}"
+  }
+  "lib ${name} is private to module ${owner}; mark it pub"
+}
+
 pub fn (checker_self: Checker) fn_is_visible(fnn: Function, from_mod: String): Bool {
   checker_self.fn_is_visible_q(fnn, from_mod, checker_self.call_mod)
 }

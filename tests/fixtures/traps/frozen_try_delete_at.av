@@ -1,0 +1,21 @@
+// try_delete_at on an Array a running task reads: the trap names the
+// operation as the program wrote it (try_delete_at, not the delete_at it
+// is made of), at the call's own file, line and column.
+import std.sync
+
+fn drop_first(xs: Array(Int)) {
+  _ = xs.try_delete_at(0)
+}
+
+fn main {
+  xs = [1, 2, 3]
+  c = sync.Channel(Int).new()
+  h = spawn {
+    _ = c.recv()
+    xs.size
+  }
+  puts("before")
+  drop_first(xs)
+  c.send(1)
+  puts(h.join() ?? -1)
+}

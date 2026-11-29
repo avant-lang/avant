@@ -617,6 +617,17 @@ pub fn c_sigs_same(ap: Array(Ty), ar: Ty, bp: Array(Ty), br: Ty): Bool {
 // `is GOT, expected WANT` of an argument's message; when the two read the
 // same (two modules' C types of one name), each C type is named with its
 // module.
+// t as a message shows it beside other: with each C layout and opaque C
+// type named by its module when the two would read the same
+// (`cannot assign Ptr(ma.Ctx) to Ptr(mb.Ctx)`).
+pub fn (checker_self: Checker) show_beside(t: Ty, other: Ty): String {
+  shown = t.show()
+  if shown == other.show() {
+    return c_ty_text_mod(t)
+  }
+  shown
+}
+
 pub fn (checker_self: Checker) arg_is_text(got: Ty, want: Ty): String {
   g = got.show()
   w = want.show()
@@ -1007,7 +1018,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     }
   }
   if field_ty = field_owner.field_named(fnn.name) {
-    checker_self.fail(fnn.loc, "${field_owner.name}.${fnn.name} is both a field and a method")
+    checker_self.fail(fnn.loc, "${field_owner.show()}.${fnn.name} is both a field and a method: rename one")
     checker_self.resolver.clear_tparams()
     checker_self.current_module = saved_mod
     return
@@ -1352,7 +1363,7 @@ pub fn (checker_self: Checker) check_field_defaults {
             checker_self.push_scope()
             got = checker_self.check_expr_as(default, want)
             if !ty_assignable(got, want) {
-              checker_self.fail(default.loc, "cannot assign ${got.show()} to ${want.show()}")
+              checker_self.fail(default.loc, "cannot assign ${checker_self.show_beside(got, want)} to ${checker_self.show_beside(want, got)}")
             }
             checker_self.pop_scope()
           }
@@ -1380,7 +1391,7 @@ pub fn (checker_self: Checker) check_field_defaults {
             checker_self.push_scope()
             sgot = checker_self.check_expr_as(sd, swant)
             if !ty_assignable(sgot, swant) {
-              checker_self.fail(sd.loc, "cannot assign ${sgot.show()} to ${swant.show()}")
+              checker_self.fail(sd.loc, "cannot assign ${checker_self.show_beside(sgot, swant)} to ${checker_self.show_beside(swant, sgot)}")
             }
             checker_self.pop_scope()
           }

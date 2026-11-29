@@ -349,6 +349,15 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
       found = checker_self.find_const(e.ident, m, e.loc)
     } else if obj = e.object, obj.kind == ex_name {
       found = checker_self.find_qualified_const(obj.ident, e.ident, m)
+      if _ = found {
+      } else if hidden = checker_self.const_at(obj.ident, e.ident) {
+        if d = hidden.def, !d.vis {
+          checker_self.fail(e.loc, "constant ${e.ident} is private to module ${obj.ident}; mark it pub")
+        } else {
+          checker_self.fail(e.loc, "constant ${obj.ident}.${e.ident} is in a module this one does not import; import ${obj.ident}")
+        }
+        return nil
+      }
     }
     if cv = found {
       if checker_self.const_value(cv, e.loc) {
@@ -378,6 +387,9 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
       return nil
     }
   }
+  // A defensive stop: a constant whose value is not of these forms is
+  // computed before main (const_values.av) and never folded here; a
+  // qualified name another module hides is refused above.
   checker_self.fail(e.loc, "a constant holds a scalar (an integer, a Float64, a Bool or a character literal), computed from literals, other constants and operators")
   nil
 }

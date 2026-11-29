@@ -816,7 +816,11 @@ pub fn (checker_self: Checker) resolve_compare(expr: Expr, left: Ty, right: Ty, 
   none: Ty? = nil
   if sig = checker_self.match_method(left.name, name, arg_tys, none, expr.loc, left.name, left.mod_name, checker_self.no_int_literals()) {
     if !sig.ret.is_bool() {
-      checker_self.fail(expr.loc, "${left.show()}.${name} returns ${sig.ret.show()}; a comparison derived from it needs Bool")
+      shown = name
+      if sig.node.shown_name.size > 0 {
+        shown = sig.node.shown_name
+      }
+      checker_self.fail(expr.loc, "${left.show()}.${shown} returns ${sig.ret.show()}; a comparison derived from it needs Bool")
       return false
     }
     expr.resolved = sig.node.emit_name
