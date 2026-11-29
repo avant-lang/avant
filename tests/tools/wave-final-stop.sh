@@ -71,7 +71,11 @@ mkdir -p "$w/side3"; cp -a "$w/side/." "$w/side3/"
 # bounds below (the KILL that must not be needed, the outer timeout that must
 # fire during the step and not before it, the wait for the step to start) are
 # about the stop, not about how late the machine is.
-lf=$(awk -v n="$(nproc 2> /dev/null || echo 1)" '{ f = 1 + int($1 / n); if (f > 20) f = 20; print f }' /proc/loadavg 2> /dev/null || echo 1)
+# The load average counts the whole machine's run queue, so it is divided by
+# every CPU the machine has (nproc --all), not by the ones this process may
+# use: in a container given 4 of 32 CPUs, nproc alone made a load of 80 read
+# as 20 times slower.
+lf=$(awk -v n="$(nproc --all 2> /dev/null || nproc 2> /dev/null || echo 1)" '{ f = 1 + int($1 / n); if (f > 20) f = 20; print f }' /proc/loadavg 2> /dev/null || echo 1)
 [ -n "$lf" ] || lf=1
 ka=$((60 * lf))
 say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
@@ -136,7 +140,11 @@ sleep 900 & by_group=$!
 setsid sleep 900 & by_session=$!
 
 # 3 starts first, in its own checkout; its checks come after the others'.
-sfake=$fake3; start expire $((30 * lf)); sfake=
+# Its limit stays under 300 s whatever the load: once the other runs are done,
+# nothing of this script moves while it waits (a sleeping step), and avant
+# test stops a test whose processes neither run nor start or end for 300 s.
+el=$((30 * lf)); [ $el -gt 240 ] && el=240
+sfake=$fake3; start expire $el; sfake=
 tp3=$tp
 
 # 1. A run left to end: the steps' statuses reach SUMMARY.txt as before.
@@ -268,7 +276,7 @@ else
   say slow-leaves-nothing 1 "the stub step did not start"
 fi
 reap "$w/slow.stub"
-# 3. The outer timeout fires during the goldens step: its limit (30 s, times lf) is far
+# 3. The outer timeout fires during the goldens step: its limit (30 s, times lf, at most 240 s) is far
 # longer than the script needs to reach that step, also on a machine so loaded
 # that a start of 4 s ended before the step began.
 started expire; st=$?
