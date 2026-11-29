@@ -97,7 +97,7 @@ fn test_nesting(c: Checks) {
       c.eq_int(run_out(rel_bin, [], out_log) ?? -1, 0, "array: 990 levels: the optimized program runs")
       c.eq_str(read_text(out_log), "1\n", "array: 990 levels: the optimized program prints the outer size")
     }
-    test_deep_loops(c, compiler, stamp)
+    test_deep_loops_and_later_literals(c, compiler, stamp)
     // A string interpolation inside another one: two levels compile and
     // format; past the bound (1,000 levels), one error where the 1,001st
     // string opens, with no crash: the lexers (compile's and format's)
@@ -140,7 +140,7 @@ fn test_nesting(c: Checks) {
   }
 }
 
-// Loops nested deep.
+// Loops nested deep, and a literal nested along a later element.
 //
 // The loop passes find each function's loops again in every round, and
 // a loop nested in n others was walked once by each of them, so finding
@@ -149,7 +149,14 @@ fn test_nesting(c: Checks) {
 // form nested deep, compiled optimized (the loop passes run), the
 // innermost body run once: the program prints 1. (The `for` nest is
 // shallower: the checker's own time grows faster than its depth.)
-fn test_deep_loops(c: Checks, compiler: String, stamp: Int) {
+//
+// `[[], [[], [...]]]` (the empty literals typed by the variable) once
+// held, at every level, its buffer while the levels inside it were made,
+// so the code grew with the square of the depth (optimized, 100 levels
+// took 16 s of CPU, 200 levels 112 s, and 400 levels did not end in
+// 300 s); the inner literal is now made before the empty one and the
+// buffer, and each level costs the same.
+fn test_deep_loops_and_later_literals(c: Checks, compiler: String, stamp: Int) {
   fors = Buf.new()
   for k in 0..100 {
     fors.push_str("for i${k} in 0..1 {\n")
@@ -171,6 +178,24 @@ fn test_deep_loops(c: Checks, compiler: String, stamp: Int) {
       out = "${scratch()}/nesting-${stamp}-loops-${names[i]}.out"
       c.eq_int(run_out(bin, [], out) ?? -1, 0, "loops ${names[i]}: the nest runs")
       c.eq_str(read_text(out), "1\n", "loops ${names[i]}: the innermost body runs once")
+    }
+  }
+  for m in [990, 400] {
+    ty = "${rep("Array(", m)}Int${rep(")", m)}"
+    src = "${scratch()}/nesting-${stamp}-later-${m}.av"
+    c.wrote(fs.write(src, "fn main {\n  x: ${ty} = ${rep("[[], ", m - 1)}[1]${rep("]", m - 1)}\n  puts(x.size)\n  puts(x[1][1][0].size)\n}\n"), "write later ${m}")
+    flag = "--debug"
+    if m == 400 {
+      flag = "--release"
+    }
+    bin = "${scratch()}/nesting-${stamp}-later-${m}.bin"
+    log = "${scratch()}/nesting-${stamp}-later-${m}.log"
+    code = compile_nest_flags(compiler, src, bin, log, flag)
+    c.eq_int(code, 0, "later literal: ${m} levels compile with ${flag}")
+    if code == 0 {
+      out = "${scratch()}/nesting-${stamp}-later-${m}.out"
+      c.eq_int(run_out(bin, [], out) ?? -1, 0, "later literal: ${m} levels run")
+      c.eq_str(read_text(out), "2\n0\n", "later literal: ${m} levels: the outer size, then an empty level's")
     }
   }
 }
