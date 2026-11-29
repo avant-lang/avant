@@ -1211,6 +1211,10 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
       return checker_self.instantiate_method(chosen, subst_c2, loc)
     }
+    // A defensive stop: the candidate was chosen by the same
+    // container_subst with these arguments, so it gives an answer here
+    // unless the receiver changed between the two (the stale receiver
+    // once did).
     checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
     checker_self.infer_note = ""
     return nil

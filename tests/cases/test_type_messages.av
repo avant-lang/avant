@@ -185,6 +185,10 @@ fn cases: Array(TCase) {
   xs.push(with_mods(only("audit-c-types-assign", "import opqpa\nimport opqpb\n\nfn main {\n  p = opqpa.open()\n  p = opqpb.open()\n  puts(1)\n}\n", "cannot assign Ptr(opqpb.Ctx) to Ptr(opqpa.Ctx)", "6:12"), ["opqpa", "lib opqa {\n  fun malloc(n: Int): Ptr(Ctx)\n}\n\npub fn open: Ptr(Ctx) {\n  opqa.malloc(8)\n}\n", "opqpb", "lib opqb {\n  fun calloc(n: Int, size: Int): Ptr(Ctx)\n}\n\npub fn open: Ptr(Ctx) {\n  opqb.calloc(1, 16)\n}\n"]))
   xs.push(with_mods(only("audit-c-types-last-expression", "import opqpa\nimport opqpb\n\nfn mine: Ptr(opqpa.Ctx) {\n  opqpb.open()\n}\n\nfn main {\n  p = mine()\n  puts(1)\n}\n", "last expression is Ptr(opqpb.Ctx), expected Ptr(opqpa.Ctx)", "5:8"), ["opqpa", "lib opqa {\n  fun malloc(n: Int): Ptr(Ctx)\n}\n\npub fn open: Ptr(Ctx) {\n  opqa.malloc(8)\n}\n", "opqpb", "lib opqb {\n  fun calloc(n: Int, size: Int): Ptr(Ctx)\n}\n\npub fn open: Ptr(Ctx) {\n  opqb.calloc(1, 16)\n}\n"]))
 
+  xs.push(accepted("audit-literal-empty-first", "struct Box(T) {\n  xs: Array(T)\n  v: T\n}\n\nfn main {\n  b = Box { xs: [], v: 1 }\n  puts(b.xs.size)\n}\n", "0\n"))
+  xs.push(accepted("audit-literal-nil-first", "struct Box(T) {\n  v: T?\n  w: T\n}\n\nfn main {\n  b = Box { v: nil, w: 1 }\n  puts(b.w)\n}\n", "1\n"))
+  xs.push(accepted("audit-literal-lambda-first", "struct Box(T) {\n  f: fn(T): T\n  v: T\n}\n\nfn main {\n  b = Box { f: (x) { x }, v: 1 }\n  puts(b.v)\n}\n", "1\n"))
+  xs.push(first("audit-spawn-arguments", "fn main {\n  h = spawn(1)\n  puts(1)\n}\n", "spawn takes a block, not arguments: spawn { ... }", "2:12"))
   xs
 }
 

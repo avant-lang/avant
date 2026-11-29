@@ -3980,10 +3980,15 @@ pub class Parser {
       self.bump()
     }
     self.skip_newlines()
-    block = self.parse_trailing_block()
     e = Expr.new(ex_call, tok.loc)
     e.callee = "spawn"
-    e.block = block
+    if self.current().kind != tk_l_brace {
+      // `spawn(f)`, `spawn f()`: what the task runs is a block.
+      fail(self.current().loc, "spawn takes a block, not arguments: spawn { ... }, whose last expression the handle's join() returns")
+      e.block = Block.new(tok.loc)
+      return e
+    }
+    e.block = self.parse_trailing_block()
     e
   }
 

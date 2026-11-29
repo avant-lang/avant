@@ -1467,7 +1467,10 @@ pub class Checker {
       }
       return
     }
-    fail(stmt.loc, "unknown statement")
+    // Every statement kind the parser builds is checked above, and the
+    // expander leaves no quote or splice behind: kept as the stop for a
+    // kind added without its check.
+    fail(stmt.loc, "internal: a statement of a kind the checker does not know")
   }
 
   pub fn check_if_assign(stmt: Stmt, expected: Ty, at_tail: Bool) {
@@ -2339,7 +2342,9 @@ pub class Checker {
     if k == ex_interp {
       return check_interp(expr)
     }
-    fail(expr.loc, "unknown expression")
+    // As for statements: every kind is checked above, and no quote or
+    // splice is left after the expander; the stop for a new kind.
+    fail(expr.loc, "internal: an expression of a kind the checker does not know")
     t_int()
   }
 
@@ -4341,8 +4346,24 @@ pub class Checker {
     seen = Hash(String, Int).new()
     gots: Array(Ty) = []
     got_names: Array(String) = []
-    i = 0
-    while i < expr.field_names.size {
+    // A value that says nothing of a type parameter (`nil`, `[]`, `[:]`,
+    // a lambda) is checked after the others, which fix the parameters it
+    // then takes: `Box { xs: [], v: 1 }` reads as `Box { v: 1, xs: [] }`.
+    order: Array(Int) = []
+    later: Array(Int) = []
+    for oi in 0..expr.field_names.size {
+      fv = expr.field_exprs[oi]
+      if fv.kind == ex_nil || fv.kind == ex_lambda || is_empty_array(fv) {
+        later.push(oi)
+      } else {
+        order.push(oi)
+      }
+    }
+    order.concat(later)
+    k = 0
+    while k < order.size {
+      i = order[k]
+      k += 1
       fname = expr.field_names[i]
       value = expr.field_exprs[i]
       if prev = seen.get(fname) {
@@ -4361,7 +4382,9 @@ pub class Checker {
         gots.push(got)
         got_names.push(fname)
         if !unify_ty(pat_ty, got, keys, vals) {
-          if type.ty_has_var(p) {
+          if type.ty_has_var(pat_ty) {
+            fail(value.loc, "cannot infer type argument: field ${fname} is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${tmpl.name}(...) { ... })")
+          } else if type.ty_has_var(p) {
             fail(value.loc, "conflicting type arguments: field ${fname} is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
           } else {
             fail(value.loc, "field ${fname} is ${show_beside(got, pat_ty)}, expected ${show_beside(pat_ty, got)}")
@@ -4370,7 +4393,6 @@ pub class Checker {
       } else {
         fail(value.loc, "no field ${fname} on ${tmpl.name}")
       }
-      i += 1
     }
     if solved = solved_args(params, keys, vals, expr.loc) {
       ty = instantiate_applied(tmpl.name, expr.mod_name, solved, expr.loc)
@@ -4381,6 +4403,9 @@ pub class Checker {
         if field_ty = ty.field_named(got_names[i2]) {
           check_field_visible(ty, got_names[i2], expr.loc)
           if !ty_assignable(gots[i2], field_ty) {
+            // A defensive stop: each value unified with its field's pattern
+            // above, which for every form tried implies it fits the solved
+            // field type.
             fail(expr.loc, "field ${got_names[i2]} is ${gots[i2].show()}, expected ${field_ty.show()}")
           }
         }
@@ -7207,11 +7232,9 @@ pub class Checker {
     buf.to_s()
   }
 
+  // The parser gives every spawn its block and no arguments (a spliced
+  // keyword is the expander's refusal), so neither is checked here.
   pub fn check_spawn(expr: Expr): Ty {
-    if expr.args.size != 0 {
-      fail(expr.loc, "spawn takes a block, not arguments")
-      return ty_join(t_int())
-    }
     if b = expr.block {
       self.in_task += 1
       saved_loops = self.loop_depth
@@ -7248,7 +7271,9 @@ pub class Checker {
       collect_spawn_captures(expr, b.body)
       return ty_join(result)
     }
-    fail(expr.loc, "spawn needs a block")
+    // Unreachable (above): kept as the stop, since a call with no block
+    // would otherwise be accepted as a task that runs nothing.
+    fail(expr.loc, "internal: a spawn reached the checker without its block")
     ty_join(t_int())
   }
 

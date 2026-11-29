@@ -951,6 +951,9 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     checker_self.loop_depth = saved_loops
     checker_self.pop_lambda()
     if !result_ret.is_void() && result_ret.is_var() {
+      // A defensive stop: every tail tried gives a lambda a concrete
+      // result or an error first; a result left a type variable here
+      // would reach the lowering as one.
       checker_self.fail(expr.loc, "cannot infer type argument")
       result_ret = checker_self.t_void()
     }
@@ -1066,6 +1069,8 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
     // attach_bounds keeps a bound only on a type parameter.
     idx = fnn.type_params.index_of(b.param) ?? -1
     if idx >= subst.size {
+      // A defensive stop: every caller builds one entry of subst for each
+      // type parameter, so a bound's parameter is always inside it.
       checker_self.fail(loc, "cannot infer type argument")
       return false
     }
