@@ -11,11 +11,17 @@
 #include "picohttpparser.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <sys/random.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -24,14 +30,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The address conversions are called through their plain symbols. With
-   _FORTIFY_SOURCE, glibc 2.42's headers route inet_pton and inet_ntop to
-   __inet_pton_chk and __inet_ntop_chk, which exist only from glibc 2.42,
-   and the runtime is linked into every user program, which must run on
-   glibc 2.38. The fortified forms only check that the destination is as
-   large as the address family needs; both calls below pass destinations
-   sized by the family (struct in_addr, INET6_ADDRSTRLEN with its size). */
-extern int avant_inet_pton(int af, const char *restrict src, void *restrict dst) __asm__("inet_pton");
+/* The address conversion is called through its plain symbol. With
+   _FORTIFY_SOURCE, glibc 2.42's headers route inet_ntop to
+   __inet_ntop_chk, which exists only from glibc 2.42, and the runtime is
+   linked into every user program, which must run on glibc 2.38. The
+   fortified form only checks that the destination is as large as the
+   address family needs; the call below passes INET6_ADDRSTRLEN with its
+   size. */
 extern const char *avant_inet_ntop(int af, const void *restrict src, char *restrict dst,
                                    socklen_t size) __asm__("inet_ntop");
 
@@ -692,6 +697,12 @@ typedef struct Conn {
    * wait in the buffer, answers stay in order) and its idle timeout is
    * off; the answer comes from a task through reply_deliver. */
   struct HttpReply *reply;
+  /* The idle timeout's reading of the kernel's count of the answer's
+   * bytes the client has acknowledged, and when (http_now_ms; 0: none
+   * yet), for a connection whose answer has all left the server but not
+   * the kernel (conn_kernel_draining). Touched by the idle timeout only. */
+  uint64_t acked_last;
+  int64_t acked_at;
 } Conn;
 
 /* One event loop per loop thread, all binding the same port through
@@ -3150,9 +3161,10 @@ typedef struct HttpHead {
 } HttpHead;
 
 /* Whether a request target that does not begin with '/' (the origin
- * form) is one its method may have: the asterisk form ("*"), the
- * absolute form (a scheme, then "://"), or for CONNECT any (its authority
- * form, RFC 9112 3.2.3). The authority form was taken as any method's
+ * form) is one its method may have: the asterisk form ("*") for OPTIONS
+ * only (RFC 9112 3.2.4; "GET *" was taken and routed), the absolute form
+ * (a scheme, then "://"), or for CONNECT any (its authority form, RFC 9112
+ * 3.2.3). The authority form was taken as any method's
  * target ("GET h:80", routed and answered 404), where a proxy or a second
  * parser refuses it. */
 static __attribute__((noinline, cold)) int
@@ -3164,7 +3176,7 @@ http_target_other_valid(const AvantHttpReq *req) {
     return 1;
   }
   if (n == 1 && t[0] == '*') {
-    return 1;
+    return req->method_len == 7 && memcmp(req->method, "OPTIONS", 7) == 0;
   }
   if (n == 0 || !((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= 'A' && t[0] <= 'Z'))) {
     return 0;
@@ -4310,7 +4322,61 @@ static struct us_socket_t *srv_on_end(struct us_socket_t *s) {
   return us_socket_close(0, s, 0, NULL);
 }
 
-/* An HTTP connection's idle timeout closes it. A WebSocket connection
+/* Whether an HTTP connection whose idle timeout passed is still taking
+ * its answer from the kernel: the kernel holds bytes of an answer (SIOCOUTQ:
+ * up to the send buffer, 8 MiB here), which a slow client drains for
+ * longer than the idle timeout. The clock was last started when the
+ * server's queue last moved, and the queue's tail moves only when the
+ * kernel's buffer has room again, so a client reading steadily was closed
+ * mid-answer: after its last byte when the server's queue had emptied, or
+ * with the queue's tail lost when it had not. (A client that does not
+ * read is closed by the queue's minimum rate as well.) The kernel's count of
+ * the bytes the client acknowledged (TCP_INFO's bytes_acked, which only
+ * grows) is read at the timeout: the first time, the connection is kept
+ * one tick more to measure; then it is kept while the bytes acknowledged
+ * since the last reading are at least the minimum rate's over the time
+ * between, and closed when they are not (a client that stopped reading).
+ * Nothing is read or stored on the request path. */
+static __attribute__((noinline, cold)) int
+conn_kernel_draining(Conn *conn, struct us_socket_t *s) {
+  int fd;
+  int queued = 0;
+  struct tcp_info ti;
+  socklen_t len = (socklen_t)sizeof(ti);
+  int64_t now;
+  uint64_t acked;
+  if (conn->ws || conn->reply) {
+    return 0;
+  }
+  fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  if (ioctl(fd, SIOCOUTQ, &queued) != 0 || queued <= 0) {
+    return 0;
+  }
+  memset(&ti, 0, sizeof(ti));
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0 ||
+      (size_t)len < offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
+    return 0;
+  }
+  now = http_now_ms();
+  acked = ti.tcpi_bytes_acked;
+  if (conn->acked_at == 0 || acked < conn->acked_last) {
+    conn->acked_last = acked;
+    conn->acked_at = now;
+    us_socket_timeout(0, s, 1);
+    return 1;
+  }
+  if (acked == conn->acked_last ||
+      http_too_slow((size_t)(acked - conn->acked_last), now - conn->acked_at, conn->srv->rate)) {
+    return 0;
+  }
+  conn->acked_last = acked;
+  conn->acked_at = now;
+  idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+  return 1;
+}
+
+/* An HTTP connection's idle timeout closes it, unless its answer is
+ * still leaving the kernel at the minimum rate (conn_kernel_draining). A WebSocket connection
  * that has received nothing for its idle timeout is pinged first (a
  * pong, or anything else that arrives, starts the timeout again); when
  * it passes again with nothing received, or the connection is closing,
@@ -4324,6 +4390,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && conn_kernel_draining(&node->conn, s)) {
     return s;
   }
   return us_socket_close(0, s, 0, NULL);
@@ -4663,38 +4732,6 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
   return 0;
 }
 
-/* Picks a free loopback port for an ephemeral (0) request: the
- * vendored listen path enables SO_REUSEPORT only for a non-zero
- * port, so every loop must bind a concrete port for all of them to
- * share it. The probe socket is closed before the loops bind; the
- * race window is the usual one for port 0. */
-static int32_t pick_ephemeral_port(const char *host) {
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in addr;
-  socklen_t len = sizeof(addr);
-  int32_t port = 0;
-  if (fd < 0) {
-    return 0;
-  }
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = 0;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (strcmp(host, "127.0.0.1") != 0 && strcmp(host, "localhost") != 0) {
-    struct in_addr ia;
-    _Static_assert(sizeof ia == 4, "an IPv4 address is 4 bytes");
-    if (avant_inet_pton(AF_INET, host, &ia) == 1) {
-      addr.sin_addr = ia;
-    }
-  }
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-      getsockname(fd, (struct sockaddr *)&addr, &len) == 0) {
-    port = (int32_t)ntohs(addr.sin_port);
-  }
-  close(fd);
-  return port;
-}
-
 /* The memory limit of the container the process runs in: the smallest
  * cgroup v2 memory.max from its own cgroup up (or cgroup v1's
  * memory.limit_in_bytes), 0 when there is none. */
@@ -4768,13 +4805,6 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     set_status(1);
     return NULL;
   }
-  if (port == 0) {
-    port = pick_ephemeral_port(host);
-    if (port == 0) {
-      set_status(1);
-      return NULL;
-    }
-  }
   n = loops > 0 ? (int)loops : (int)avant_pool_size_fix();
   if (n < 1) {
     n = 1;
@@ -4804,7 +4834,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     return NULL;
   }
   srv->nloops = n;
-  if (listen_port_taken(host, (int32_t)port, srv)) {
+  if (port != 0 && listen_port_taken(host, (int32_t)port, srv)) {
     free(srv->loops);
     free(srv);
     set_status(1);
@@ -5211,6 +5241,9 @@ typedef struct WsClient {
   int handshake_done;
   int handshake_ok;
   int failed;
+  /* The close code this side failed the connection with (1002, 1007,
+   * 1009, 1011; std.ws's WsClosed.failed), 0 when it did not. */
+  int fail_code;
   int closed;
   int close_sent;
   int close_code;
@@ -5282,12 +5315,28 @@ static void ws_client_flush(WsClient *c) {
   pthread_mutex_unlock(&c->mu);
 }
 
+/* The masks and the key from getrandom(2): one system call, no
+ * descriptor (each frame opened, read and closed /dev/urandom: three
+ * calls and a FILE). /dev/urandom stays the fallback where the call is
+ * missing, rand() the last. */
 static void ws_client_random(unsigned char *out, size_t n) {
-  FILE *f = fopen("/dev/urandom", "rb");
   size_t got = 0;
-  if (f) {
-    got = fread(out, 1, n, f);
-    fclose(f);
+  while (got < n) {
+    ssize_t r = getrandom(out + got, n - got, 0);
+    if (r > 0) {
+      got += (size_t)r;
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  if (got < n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+      got += fread(out + got, 1, n - got, f);
+      fclose(f);
+    }
   }
   while (got < n) {
     out[got] = (unsigned char)(rand() >> 7);
@@ -5423,6 +5472,9 @@ static void ws_client_fail(WsClient *c, int code) {
   send = !c->close_sent;
   c->close_sent = 1;
   c->failed = 1;
+  if (!c->fail_code) {
+    c->fail_code = code;
+  }
   pthread_mutex_unlock(&c->mu);
   if (send) {
     ws_client_send_frame(c, 8, (const char *)payload, 2);
@@ -5986,6 +6038,19 @@ avant_int avant_ws_client_take_status(void) {
   return avant_http_take_status();
 }
 
+/* The close code this side failed the connection with, 0 when it did
+ * not (or the connection is gone). */
+avant_int avant_ws_client_fail_code(avant_int id) {
+  WsClient *c = ws_client_acquire(id);
+  avant_int code;
+  if (!c) { return 0; }
+  pthread_mutex_lock(&c->mu);
+  code = c->fail_code;
+  pthread_mutex_unlock(&c->mu);
+  ws_client_release(c);
+  return code;
+}
+
 avant_int avant_ws_client_close_code(avant_int id) {
   WsClient *c = ws_client_acquire(id);
   avant_int code;
@@ -6343,11 +6408,20 @@ static struct us_socket_t *fetch_on_data(struct us_socket_t *s, char *data,
   return s;
 }
 
+/* code is the socket's error when the connection failed (a reset, a
+ * receive error), 0 when this side or the peer closed it cleanly. The
+ * exchange closes the socket itself with 0 once the response is whole,
+ * so an error here came before it was: a reset (5) or another failure
+ * of the connection (4), where the partial response was read as an
+ * invalid one. */
 static struct us_socket_t *fetch_on_close(struct us_socket_t *s, int code,
                                           void *reason) {
-  (void)code;
+  FetchState *st = fetch_of_socket(s);
   (void)reason;
-  fetch_of_socket(s)->sock = NULL;
+  if (code != 0 && !st->failed) {
+    st->failed = code == ECONNRESET || code == EPIPE ? 5 : 4;
+  }
+  st->sock = NULL;
   return s;
 }
 
@@ -6443,11 +6517,13 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   }
   st->write_chunk = http_ws_write_chunk();
   st->idle_ms = idle_ms <= 0 ? 0 : idle_ms > INT32_MAX ? INT32_MAX : (uint32_t)idle_ms;
+  /* A loop, a context or a timer that cannot be made (the process is out
+   * of descriptors or memory) fails the request (4), never the connect. */
   loop = us_create_loop(0, US_LOOP_CB(fetch_wakeup), srv_pre, srv_post,
                         (unsigned int)sizeof(FetchState *));
   if (!loop) {
     free(st);
-    set_status(1);
+    set_status(4);
     return avant_str_empty();
   }
   *(FetchState **)us_loop_ext(loop) = st;
@@ -6456,7 +6532,7 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   if (!ctx) {
     us_loop_free(loop);
     free(st);
-    set_status(1);
+    set_status(4);
     return avant_str_empty();
   }
   us_socket_context_on_open(0, ctx, fetch_on_open);
@@ -6527,8 +6603,16 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     free(st);
     return avant_str_empty();
   }
-  if (st->failed == 2) {
-    set_status(2);
+  if (st->failed == 2 || st->failed == 4 || st->failed == 5) {
+    set_status(st->failed);
+    free(st->buf);
+    free(st);
+    return avant_str_empty();
+  }
+  if (st->len == 0) {
+    /* The server closed the connection before a byte of its answer (an
+     * interim answer alone is an invalid response, as before). */
+    set_status(6);
     free(st->buf);
     free(st);
     return avant_str_empty();

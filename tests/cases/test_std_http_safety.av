@@ -641,8 +641,10 @@ fn client_framing_cases(c: Checks, root: String) {
   }
   port = wait_port(port_file)
   c.expect(port > 0, "the keep-open server is listening")
-  paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close"]
-  wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close"]
+  // A reset before the answer is whole, or a close before a byte of it,
+  // is named as such (both were "invalid HTTP response").
+  paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close", "/reset", "/reset-first", "/nothing"]
+  wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close", "the connection to 127.0.0.1:${port} was reset", "the connection to 127.0.0.1:${port} was reset", "127.0.0.1:${port} closed the connection without answering"]
   hs: Array(Header) = []
   factor = load_factor()
   for i in 0..paths.size {
@@ -1103,7 +1105,7 @@ fn ws_bad_client(port: Int, mode: String): String {
         switch conn.recv(5000) {
           case m: http.WsMessage { msgs = "${msgs}${m.body.size}," }
           case w: ws.WsClosed {
-            ended = "closed ${w.code} ${w.reason} ${w.clean}"
+            ended = "closed ${w.code} ${w.reason} ${w.clean} failed ${w.failed}"
             k = 4
           }
           else { k = 4 }
@@ -1134,8 +1136,13 @@ fn ws_bad_client(port: Int, mode: String): String {
 fn ws_bad_cases(c: Checks, root: String) {
   modes = ["status-elsewhere", "accept-elsewhere", "accept-wrong", "no-upgrade", "extension", "accept-folded", "rsv", "opcode", "masked", "control-long", "control-cut", "continuation", "utf8", "close-bad", "fragments-over", "single-over", "fragments-ok", "close"]
   failed = "websocket handshake with HOST failed; server answered"
-  shut = "[] closed 1006  false; server"
-  wants = [failed, failed, failed, failed, failed, "[] closed 1000  true; server close 1000", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1002", "${shut} close 1007", "${shut} close 1002", "${shut} close 1009", "${shut} close 1009", "[900,] closed 1000 bye true; server pong,close 1000", "[] closed 1000 bye true; server close 1000"]
+  // A connection the client fails ends without the server's close frame
+  // (1006), and WsClosed.failed names the code the client sent (it read
+  // as a lost connection).
+  shut = "[] closed 1006  false failed"
+  wants = [failed, failed, failed, failed, failed, "[] closed 1000  true failed 0; server close 1000", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1007; server close 1007", "${shut} 1002; server close 1002", "${shut} 1009; server close 1009", "${shut} 1009; server close 1009", "[900,] closed 1000 bye true failed 0; server pong,close 1000", "[] closed 1000 bye true failed 0; server close 1000"]
+  too_big = ws.WsClosed { code: 1006, reason: "", clean: false, failed: 1009 }
+  c.eq_str("${too_big}", "the WebSocket connection was ended with 1009: a message was larger than max_message", "a connection the client failed says why")
   stamp = now_ms()
   port_file = "${scratch()}/ws-bad-${stamp}.port"
   log = "${scratch()}/ws-bad-${stamp}.log"
@@ -1290,6 +1297,43 @@ fn emfile_cases(c: Checks, root: String) {
   }
 }
 
+// A socket whose writes fail for good (the peer reset it: EPIPE,
+// ECONNRESET) was polled for writable and written again each time, a
+// busy loop of about 100,000 writes a second until the client gave up;
+// such a socket is now shut down for writing and closed by the peer's
+// close. The fault shim of tests/fixtures/os makes every socket write
+// fail; the count of writes it failed (its log has a line each) must
+// stay small, and every request must end, named as the close it met.
+// And a receive a signal interrupted (EINTR) ended the connection, read
+// by the client as an invalid response: it is read again.
+fn write_fail_cases(c: Checks, root: String) {
+  if compiler = process.env("AVANT_COMPILER") {
+    stamp = now_ms()
+    dir = "${scratch()}/write-fail-${stamp}"
+    mkdir_p(dir)
+    so = "${dir}/fault_shim.so"
+    bin = "${dir}/fault_ops"
+    cargs = ["-shared", "-fPIC", "-O1", "-o", so, "${root}/tests/fixtures/os/fault_shim.c", "-ldl"]
+    c.eq_int(run_out("cc", cargs, "${dir}/shim.log") ?? -1, 0, "the fault shim builds")
+    c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/fault_ops.av", bin, "${dir}/ops.log"), 0, "the operations' program compiles")
+    rules = ["write:EPIPE:*:sock", "write:ECONNRESET:*:sock", "read:EINTR:%2:sock"]
+    wants = ["closed the connection without answering", "closed the connection without answering", "ok served: 200 200 200"]
+    for i in 0..rules.size {
+      w = "${dir}/r${i}"
+      mkdir_p(w)
+      a = ["-c", "cd ${w} && exec timeout -s KILL 30 env LD_PRELOAD=${so} AVANT_FAULT='${rules[i]}' AVANT_FAULT_LOG=${w}/faults.log ${bin} http ${w} > ${w}/out 2> ${w}/err < /dev/null"]
+      code = run_out("/bin/sh", a, "${w}/sh.log") ?? -1
+      err = fs.read("${w}/err") ?? ""
+      faults = (fs.read("${w}/faults.log") ?? "").split("\n").size - 1
+      c.eq_int(code, 0, "the server and its client end under ${rules[i]}")
+      c.expect(err.contains(wants[i]), "under ${rules[i]} each request ends as: ${wants[i]} (${err.strip()})")
+      c.expect(faults > 0 && faults < 100, "under ${rules[i]} the failing calls are not retried in a loop (${faults} made)")
+    }
+  } else {
+    c.expect(false, "AVANT_COMPILER is set for the write failure test")
+  }
+}
+
 // A WebSocket connection had no deadline at
 // all: the upgrade cleared the idle timeout, and the head timeout and the
 // minimum rate covered HTTP only. A peer gone without a FIN (one that
@@ -1347,6 +1391,58 @@ fn ws_live_run(root: String): String {
     server.serve()
     joined = task.join() ?? -1
     return "${joined}|${out.recv() ?? "no line"}|${refused.with((v) { v })}"
+  }
+  "listen failed"
+}
+
+// An answer the server has handed whole to its kernel, which holds most
+// of it (the send buffer grows to 8 MiB here) for a client that takes it
+// slowly: the server's idle clock started when its own queue emptied, and
+// the timeout (4 to 8 s) passed while the kernel was still sending, so
+// the connection was closed under a client that was reading (after the
+// last byte; its next request found it closed). The timeout now keeps a
+// connection whose answer is still leaving the kernel at the minimum
+// rate, and closes one whose client stopped taking it. The round takes
+// about 35 s (a slow read, then a stopped one): it runs beside the
+// others (main), as the liveness round does.
+fn drain_run(root: String): String {
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+    server = opened.idle_timeout(4000)
+    big = Buf.new()
+    for i in 0..8388608 {
+      big.push_byte(97 + i % 26)
+    }
+    big_bytes = big.to_s().bytes
+    server.get("/big", (req) {
+      Response.bytes(big_bytes)
+    })
+    hb = Buf.new()
+    for i in 0..4194304 {
+      hb.push_byte(97 + i % 26)
+    }
+    half = hb.to_s().bytes
+    server.get("/half", (req) {
+      Response.bytes(half)
+    })
+    server.get("/ping", (req) {
+      Response.text("pong")
+    })
+    server.get("/__stop", (req) {
+      server.close()
+      Response.text("bye")
+    })
+    port = server.port()
+    stamp = now_ms()
+    out = sync.Channel(String).new(2)
+    task = spawn {
+      out.send(raw_client(port, root, stamp, "drain", ""))
+      out.send(raw_client(port, root, stamp, "drain_stop", ""))
+      stop(port)
+      0
+    }
+    server.serve()
+    joined = task.join() ?? -1
+    return "${joined}|${out.recv() ?? "no line"}|${out.recv() ?? "no line"}"
   }
   "listen failed"
 }
@@ -1811,7 +1907,7 @@ fn test_std_http_safety(c: Checks, root: String) {
     // now, RFC 9110 2.5), and the authority form was routed for any method
     // (400 now outside CONNECT).
     iwant: Array(String) = []
-    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200,length-past-2^31:413,version-12-keeps:200,authority-form:400")
+    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200,length-past-2^31:413,version-12-keeps:200,authority-form:400,asterisk-get:400")
     expect_lines(c, out, iwant, "folded lines, the head limit and the Connection list:")
   } else {
     c.expect(false, "listen for the close-unread test")
@@ -1964,6 +2060,9 @@ fn main: Int {
   live = spawn {
     ws_live_run(root)
   }
+  drain = spawn {
+    drain_run(root)
+  }
   test_std_http_safety(c, avant_test_root())
   client_cases(c)
   ws_route_cases(c)
@@ -1987,7 +2086,9 @@ fn main: Int {
   ws_deadline_cases(c, avant_test_root())
   ws_cut_cases(c, avant_test_root())
   emfile_cases(c, avant_test_root())
+  write_fail_cases(c, avant_test_root())
   later_cases(c, avant_test_root())
   ws_live_cases(c, live.join() ?? "the liveness task trapped")
+  c.eq_str(drain.join() ?? "the drain task trapped", "0|drain=whole,then pong|drain_stop=closed", "a connection whose answer the kernel is still sending to a slow reader is not idle; one whose reader stopped is closed")
   c.finish()
 }

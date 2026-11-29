@@ -95,6 +95,12 @@ struct us_loop_t *us_timer_loop(struct us_timer_t *t) {
 /* Loop */
 struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(struct us_loop_t *loop), void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop), unsigned int ext_size) {
     struct us_loop_t *loop = (struct us_loop_t *) malloc(sizeof(struct us_loop_t) + ext_size);
+    /* Avant patch (runtime/third_party/NOTICE.md): a loop that cannot get
+     * its memory, its poll descriptor, its sweep timer, its receive buffer
+     * or its wakeup descriptor is not made: NULL, with what it made freed. */
+    if (!loop) {
+        return 0;
+    }
     loop->num_polls = 0;
     /* These could be accessed if we close a poll before starting the loop */
     loop->num_ready_polls = 0;
@@ -105,8 +111,16 @@ struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(struct us_loop_t 
 #else
     loop->fd = kqueue();
 #endif
+    if (loop->fd == -1) {
+        free(loop);
+        return 0;
+    }
 
-    us_internal_loop_data_init(loop, wakeup_cb, pre_cb, post_cb);
+    if (!us_internal_loop_data_init(loop, wakeup_cb, pre_cb, post_cb)) {
+        close(loop->fd);
+        free(loop);
+        return 0;
+    }
     return loop;
 }
 
@@ -287,9 +301,19 @@ unsigned int us_internal_accept_poll_event(struct us_poll_t *p) {
 /* Timer */
 #ifdef LIBUS_USE_EPOLL
 struct us_timer_t *us_create_timer(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    struct us_poll_t *p = us_create_poll(loop, fallthrough, sizeof(struct us_internal_callback_t) - sizeof(struct us_poll_t) + ext_size);
+    /* Avant patch (runtime/third_party/NOTICE.md): the descriptor first,
+     * so that a timer that cannot get one leaves no poll allocated or
+     * counted behind it; NULL when the memory fails too. */
     int timerfd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timerfd == -1) {
+      return NULL;
+    }
+    struct us_poll_t *p = us_create_poll(loop, fallthrough, sizeof(struct us_internal_callback_t) - sizeof(struct us_poll_t) + ext_size);
+    if (!p) {
+      if (!fallthrough) {
+        loop->num_polls--;
+      }
+      close(timerfd);
       return NULL;
     }
     us_poll_init(p, timerfd, POLL_TYPE_CALLBACK);
@@ -372,8 +396,21 @@ void us_timer_set(struct us_timer_t *t, void (*cb)(struct us_timer_t *t), int ms
 /* Async (internal helper for loop's wakeup feature) */
 #ifdef LIBUS_USE_EPOLL
 struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
+    /* Avant patch (runtime/third_party/NOTICE.md): NULL when the eventfd
+     * or the memory cannot be had, with nothing left behind. */
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd == -1) {
+        return NULL;
+    }
     struct us_poll_t *p = us_create_poll(loop, fallthrough, sizeof(struct us_internal_callback_t) - sizeof(struct us_poll_t) + ext_size);
-    us_poll_init(p, eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), POLL_TYPE_CALLBACK);
+    if (!p) {
+        if (!fallthrough) {
+            loop->num_polls--;
+        }
+        close(efd);
+        return NULL;
+    }
+    us_poll_init(p, efd, POLL_TYPE_CALLBACK);
 
     struct us_internal_callback_t *cb = (struct us_internal_callback_t *) p;
     cb->loop = loop;

@@ -14,7 +14,10 @@
  *          fopen, fopen64); mkdir; rename; pipe (pipe, pipe2); accept
  *          (accept, accept4); listen (socket, bind, listen; MATCH names
  *          which); poll (poll, epoll_wait); clock (clock_gettime); sleep
- *          (nanosleep). The fortified forms a program built with
+ *          (nanosleep); loop (epoll_create1, epoll_create,
+ *          timerfd_create, eventfd: the descriptors an event loop and its
+ *          timers are made of; MATCH `epoll`, `timerfd` or `eventfd` names
+ *          which). The fortified forms a program built with
  *          _FORTIFY_SOURCE calls (__read_chk, __open_2, ...) count as
  *          their plain calls
  *   KIND   an errno's name (EAGAIN, EINTR, ENOSPC, ...): the call does
@@ -52,17 +55,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <poll.h>
 #include <time.h>
 #include <unistd.h>
 
-enum { C_FORK, C_EXEC, C_WAIT, C_READ, C_WRITE, C_CLOSE, C_OPEN, C_MKDIR, C_RENAME, C_PIPE, C_ACCEPT, C_LISTEN, C_POLL, C_CLOCK, C_SLEEP, C_N };
-static const char *const call_names[C_N] = {"fork", "exec", "wait", "read", "write", "close", "open", "mkdir", "rename", "pipe", "accept", "listen", "poll", "clock", "sleep"};
+enum { C_FORK, C_EXEC, C_WAIT, C_READ, C_WRITE, C_CLOSE, C_OPEN, C_MKDIR, C_RENAME, C_PIPE, C_ACCEPT, C_LISTEN, C_POLL, C_CLOCK, C_SLEEP, C_LOOP, C_N };
+static const char *const call_names[C_N] = {"fork", "exec", "wait", "read", "write", "close", "open", "mkdir", "rename", "pipe", "accept", "listen", "poll", "clock", "sleep", "loop"};
 
 enum { K_ERRNO, K_PARTIAL, K_DELAY, K_JUMP };
 enum { W_ALL, W_ONLY, W_FROM, W_EVERY };
@@ -755,6 +760,48 @@ int poll(struct pollfd *fds, nfds_t n, int ms) {
 int __poll_chk(struct pollfd *fds, nfds_t n, int ms, size_t cap) {
   (void)cap;
   return poll(fds, n, ms);
+}
+
+/* ---- the descriptors of an event loop */
+
+int epoll_create1(int flags) {
+  REAL(int, "epoll_create1", int)
+  Rule *u = pick(C_LOOP, "epoll", -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return -1;
+  }
+  return real_fn(flags);
+}
+
+int epoll_create(int size) {
+  REAL(int, "epoll_create", int)
+  Rule *u = pick(C_LOOP, "epoll", -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return -1;
+  }
+  return real_fn(size);
+}
+
+int timerfd_create(int clock, int flags) {
+  REAL(int, "timerfd_create", int, int)
+  Rule *u = pick(C_LOOP, "timerfd", -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return -1;
+  }
+  return real_fn(clock, flags);
+}
+
+int eventfd(unsigned int value, int flags) {
+  REAL(int, "eventfd", unsigned int, int)
+  Rule *u = pick(C_LOOP, "eventfd", -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return -1;
+  }
+  return real_fn(value, flags);
 }
 
 int epoll_wait(int ep, struct epoll_event *ev, int n, int ms) {
