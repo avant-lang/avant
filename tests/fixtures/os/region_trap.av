@@ -1,0 +1,47 @@
+// A trap inside a no-GC region that C opened (avant_gc_defer_enter),
+// recovered in a task: the region's leave never runs, and the recovery
+// once left the worker's region depth above zero, so the worker ran
+// every later task inside a region, never stopping for a collection nor
+// turning native. A later task on it waits on a channel for the main
+// thread, whose collection waited for the worker: neither moved. Built
+// with --cc tests/fixtures/os/region_trap.c.
+import std.sync
+
+lib rg {
+  fun rg_trap_in_region(n: Int): Int
+}
+
+fn main {
+  sync.set_pool_size(1)
+  h = spawn {
+    rg.rg_trap_in_region(5000000000)
+  }
+  switch h.join() {
+    case n: Int { puts("returned ${n}") }
+    case TaskError { puts("task trapped") }
+  }
+  ch = sync.Channel(String).new(4)
+  w = spawn {
+    got = 0
+    for i in 0..3 {
+      if s = ch.recv() {
+        got += s.size
+      }
+    }
+    got
+  }
+  keep: Array(String) = []
+  for r in 0..3 {
+    for i in 0..60000 {
+      keep.push("main-${r}-${i}")
+    }
+    keep = []
+    if !ch.send("msg-${r}") {
+      puts("send failed")
+    }
+  }
+  switch w.join() {
+    case n: Int { puts("worker got ${n}") }
+    case TaskError { puts("worker trapped") }
+  }
+}

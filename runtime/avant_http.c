@@ -16,7 +16,11 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -690,6 +694,11 @@ typedef struct Conn {
   size_t body_from;
   int64_t out_at;
   size_t out_from;
+  /* The kernel's count of the bytes the client has acknowledged when the
+   * tail's window began (conn_acked; out_acked_ok 0: not read), so the
+   * rate counts what the client took from the kernel too. */
+  uint64_t out_acked;
+  int out_acked_ok;
   /* The bytes of the server's body budget this request's body holds
    * while it waits (its Content-Length), 0 when none. */
   int64_t budget;
@@ -705,6 +714,14 @@ typedef struct Conn {
    * wait in the buffer, answers stay in order) and its idle timeout is
    * off; the answer comes from a task through reply_deliver. */
   struct HttpReply *reply;
+  /* The idle clock after an answer (conn_read_arm, conn_idle_reading):
+   * kread is 1 while the clock ticks once a uSockets tick (4 s) to read
+   * the kernel's count of the bytes the client has acknowledged (kacked,
+   * TCP_INFO), and kticks counts the ticks since the arm or since the
+   * last reading that saw the count move. */
+  uint8_t kread;
+  uint32_t kticks;
+  uint64_t kacked;
 } Conn;
 
 /* One event loop per loop thread, all binding the same port through
@@ -733,7 +750,10 @@ struct AvantHttpServer {
   void *state;
   AvantHttpDispatch dispatch;
   AvantHttpDispatch ws_dispatch;
-  volatile int closing;
+  /* Set by a closer on any thread (avant_http_close_by_id, under
+   * g_srv_mu), read by the loops and serve: atomic accesses (relaxed: the
+   * loops' wakeup orders the rest). */
+  int closing;
   int running;
   int port;
   int32_t max_body;
@@ -896,6 +916,46 @@ static void idle_arm(struct us_socket_t *s, uint32_t secs, uint32_t mins) {
   } else {
     us_socket_timeout(0, s, secs);
   }
+}
+
+/* The kernel's count of the bytes the peer has acknowledged on S
+ * (TCP_INFO's bytes_acked, which only grows): 1 and *out, or 0 when it
+ * cannot be read (not a TCP socket, an older kernel). */
+static int conn_acked(struct us_socket_t *s, uint64_t *out) {
+  int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  struct tcp_info ti;
+  socklen_t len = (socklen_t)sizeof(ti);
+  memset(&ti, 0, sizeof(ti));
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0 ||
+      (size_t)len < offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
+    return 0;
+  }
+  *out = ti.tcpi_bytes_acked;
+  return 1;
+}
+
+/* An HTTP connection's idle clock after the server handed the kernel
+ * answer bytes (the answer written, or its queued tail moving): the
+ * kernel may hold them (up to its send buffer, 8 MiB here) for a client
+ * that takes them slowly, so the client is idle only once it has taken
+ * none for the idle timeout. The clock ticks at every uSockets tick
+ * (4 s), each tick a reading of the bytes the client has acknowledged
+ * (conn_idle_reading), so the reading that decides at the timeout was
+ * taken a tick before it. The request path pays two stores and the
+ * arm. */
+static void conn_read_arm(Conn *conn, struct us_socket_t *s) {
+  AvantHttpServer *srv = conn->srv;
+  if (__builtin_expect(srv->idle_secs == 0, 0)) {
+    if (srv->idle_mins == 0) {
+      conn->kread = 0;
+      us_socket_timeout(0, s, 0);
+      return;
+    }
+    us_socket_long_timeout(0, s, 0);
+  }
+  conn->kread = 1;
+  conn->kticks = 0;
+  us_socket_timeout(0, s, 4);
 }
 
 /* A write hands the socket at most 1 GiB at a time (the server's
@@ -1156,6 +1216,7 @@ conn_send_raw(Conn *conn, struct us_socket_t *s, const char *a, size_t an,
     /* The tail must leave at the minimum rate (loop_sweep). */
     conn->out_at = http_now_ms();
     conn->out_from = conn->out_off;
+    conn->out_acked_ok = conn_acked(s, &conn->out_acked);
     conn_watch(conn, s);
   }
   conn_poll(s, LIBUS_SOCKET_WRITABLE);
@@ -3888,7 +3949,7 @@ static void conn_flush(Conn *conn, struct us_socket_t *s) {
                                conn->srv->ws_write_chunk);
     if (conn->out_off > before) {
       /* The client took queued bytes: it is not stalled. */
-      idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+      conn_read_arm(conn, s);
     }
     if (!done) {
       /* us_socket_write polls for readable again; this connection is
@@ -3960,7 +4021,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
   }
   pthread_mutex_unlock(&g_reply_mu);
   conn->reply = NULL;
-  keep = r->keep_alive && !conn->srv->closing && !conn->answered && (!conn->peer_ended || conn->len > 0);
+  keep = r->keep_alive && !__atomic_load_n(&conn->srv->closing, __ATOMIC_RELAXED) && !conn->answered && (!conn->peer_ended || conn->len > 0);
   if (!keep) {
     conn_header = "close";
   } else if (r->minor_version == 0) {
@@ -3975,7 +4036,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
   if (us_socket_is_closed(0, s)) {
     return;
   }
-  idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+  conn_read_arm(conn, s);
   if (!keep) {
     if (conn->peer_ended && !conn_out_pending(conn)) {
       us_socket_shutdown(0, s);
@@ -4070,6 +4131,7 @@ static int http_too_slow(size_t got, int64_t ms, uint32_t rate) {
 static void conn_request_timeout(Conn *conn, struct us_socket_t *s) {
   send_error(conn, s, 408);
   if (!us_socket_is_closed(0, s)) {
+    conn->kread = 0;
     us_socket_timeout(0, s, 1);
   }
 }
@@ -4162,12 +4224,23 @@ static void loop_sweep(struct us_internal_callback_t *cb) {
       }
     } else if (conn->out_at && srv->rate &&
                now - conn->out_at >= (int64_t)srv->grace_ms) {
-      if (http_too_slow(conn->out_off - conn->out_from, now - conn->out_at,
-                        srv->rate)) {
+      /* What left in the window: the tail's bytes the socket took, or,
+       * when more, the bytes the client acknowledged, so a client taking
+       * megabytes the kernel holds is not read as stalled while the
+       * tail waits for room. */
+      size_t moved = conn->out_off - conn->out_from;
+      uint64_t acked = 0;
+      int ok = conn_acked(s, &acked);
+      if (ok && conn->out_acked_ok && acked > conn->out_acked && acked - conn->out_acked > (uint64_t)moved) {
+        moved = (size_t)(acked - conn->out_acked);
+      }
+      if (http_too_slow(moved, now - conn->out_at, srv->rate)) {
         us_socket_close(0, s, 0, NULL);
       } else {
         conn->out_at = now;
         conn->out_from = conn->out_off;
+        conn->out_acked = acked;
+        conn->out_acked_ok = ok;
       }
     }
     node = next;
@@ -4295,6 +4368,7 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
   }
   if (!conn->ws) {
     /* Request bytes arrived: the idle timeout starts again. */
+    conn->kread = 0;
     idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
   } else if (__builtin_expect(conn->ws->dead, 0)) {
     /* The connection has failed, or the peer's close frame has come:
@@ -4452,7 +4526,57 @@ static struct us_socket_t *srv_on_end(struct us_socket_t *s) {
   return us_socket_close(0, s, 0, NULL);
 }
 
-/* An HTTP connection's idle timeout closes it. A WebSocket connection
+/* One tick of the idle clock after an answer (conn_read_arm): 1 when
+ * the connection stays, 0 when its idle timeout has passed. The idle
+ * timeout is `ticks` uSockets ticks (idle_limit's count, the one the
+ * plain clock closes at). Each tick reads the kernel's count of the
+ * bytes the client has acknowledged (TCP_INFO's bytes_acked, which only
+ * grows) and whether the kernel still holds answer bytes (SIOCOUTQ);
+ * the first tick's reading is the baseline. A reading that sees the
+ * count moved starts the count of ticks again at 1 (the client took
+ * bytes since the last reading, so at most a tick ago); a connection is
+ * closed when the count reaches `ticks`, so it has taken nothing for at
+ * least ticks - 1 ticks, which is the idle timeout: a client that stopped
+ * reading is closed at its timeout, the tick the plain clock would close
+ * it, and one still taking its answer is kept. Once the kernel and the
+ * server hold nothing for it, the plain clock runs what is left of the
+ * timeout, so a client that took its last byte is idle from then on, not
+ * from the last reading. A socket whose count cannot be read (not TCP)
+ * is read as not moving. */
+static __attribute__((noinline, cold)) int conn_idle_reading(Conn *conn, struct us_socket_t *s) {
+  AvantHttpServer *srv = conn->srv;
+  uint32_t ticks = srv->idle_secs ? srv->idle_secs / 4 : srv->idle_mins * 15;
+  int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  int queued = 0;
+  int moved = 0;
+  uint64_t acked;
+  if (ioctl(fd, SIOCOUTQ, &queued) != 0) {
+    queued = 0;
+  }
+  if (conn_acked(s, &acked)) {
+    moved = conn->kticks > 0 && acked != conn->kacked;
+    conn->kacked = acked;
+  }
+  conn->kticks = moved ? 1 : conn->kticks + 1;
+  if (conn->kticks >= ticks) {
+    conn->kread = 0;
+    return 0;
+  }
+  if (queued > 0 || conn_out_pending(conn)) {
+    us_socket_timeout(0, s, 4);
+    return 1;
+  }
+  conn->kread = 0;
+  if (srv->idle_mins) {
+    us_socket_long_timeout(0, s, (ticks - conn->kticks + 14) / 15);
+  } else {
+    us_socket_timeout(0, s, (ticks - conn->kticks) * 4);
+  }
+  return 1;
+}
+
+/* An HTTP connection's idle timeout closes it (after an answer, the
+ * clock's ticks decide: conn_idle_reading). A WebSocket connection
  * that has received nothing for its idle timeout is pinged first (a
  * pong, or anything else that arrives, starts the timeout again); when
  * it passes again with nothing received, or the connection is closing,
@@ -4466,6 +4590,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && node->conn.kread && conn_idle_reading(&node->conn, s)) {
     return s;
   }
   return us_socket_close(0, s, 0, NULL);
@@ -4491,7 +4618,7 @@ static void srv_on_wakeup(struct us_internal_callback_t *cb) {
   }
   /* A task answered a reply of this loop's (HttpReply.send). */
   loop_replies(hl, 0);
-  if (!hl->srv->closing) {
+  if (!__atomic_load_n(&hl->srv->closing, __ATOMIC_RELAXED)) {
     /* A cross-thread WebSocket send queued frames and woke the loop, or
      * a frame was cut (ws_cut): that connection is closed. */
     ConnNode *node = hl->conns_head;
@@ -4567,7 +4694,7 @@ static void timer_fire(struct us_internal_callback_t *cb) {
   struct us_timer_t *t = (struct us_timer_t *)cb;
   HttpTimer *ht = *(HttpTimer **)us_timer_ext(t);
   AvantHttpServer *srv = ht->srv;
-  if (srv->closing || !srv->timer_dispatch || !srv->state) {
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED) || !srv->timer_dispatch || !srv->state) {
     return;
   }
   enter_avant();
@@ -4949,7 +5076,7 @@ avant_int avant_http_close_by_id(avant_int id) {
     }
   }
   if (srv) {
-    srv->closing = 1;
+    __atomic_store_n(&srv->closing, 1, __ATOMIC_RELAXED);
     for (i = 0; i < srv->nloops; i++) {
       if (srv->loops[i].loop) {
         us_wakeup_loop(srv->loops[i].loop);
@@ -4970,6 +5097,8 @@ avant_int avant_http_port(void *srvp) {
  * young blocks while serving (the mature space before),
  * unregister after the loop has drained (no Avant frame is active
  * then). */
+static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead);
+
 static void *loop_thread_main(void *arg) {
   HttpLoop *hl = (HttpLoop *)arg;
   avant_gc_register_thread();
@@ -4996,7 +5125,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     set_status(1);
     return 1;
   }
-  if (srv->closing) {
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
     /* A closer stopped it before it served: std.http releases it. */
     return 2;
   }
@@ -5050,17 +5179,17 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                        &srv->loops[i]) == 0) {
       srv->loops[i].spawned = 1;
     } else {
-      /* A loop that could not start: serving continues on fewer loops.
-       * Its listening socket is closed now, which takes it out of the
-       * port's SO_REUSEPORT group: left open until teardown, the kernel
-       * kept handing it its share of new connections, which no loop
-       * accepted or read (they waited for their own timeout). Nothing
-       * else touches the loop: its thread never ran. */
+      /* The system refused this loop's thread: its listening socket goes,
+       * which takes it out of the port's SO_REUSEPORT group (left open
+       * until teardown, the kernel kept handing it its share of new
+       * connections, which no loop accepted or read); what its backlog
+       * already holds is handed to the first loop (loop_hand_over), and
+       * serving continues on fewer loops. Nothing else touches the loop:
+       * its thread never ran, so its closed socket is freed now. */
       HttpLoop *hl = &srv->loops[i];
       srv->loops[i].spawned = 0;
       if (hl->listen) {
-        us_listen_socket_close(0, hl->listen);
-        hl->listen = NULL;
+        loop_hand_over(srv, hl);
         us_internal_free_closed_sockets(hl->loop);
       }
     }
@@ -5081,6 +5210,28 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   return 0;
 }
 
+
+/* A loop whose thread the system refused serves nothing, but its
+ * listening socket, bound with the others through SO_REUSEPORT, took its
+ * share of the connections, which nobody ever accepted: a client's
+ * request waited for good. On the serving thread, before the first loop
+ * runs: the connections already in the socket's backlog are accepted
+ * into the first loop (which serves them as its own), and the socket is
+ * closed, so the kernel routes no more to it (one arriving between the
+ * two is reset, which its client sees). The loop never runs; teardown
+ * frees the closed socket with it. */
+static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead) {
+  struct us_listen_socket_t *ls = dead->listen;
+  int fd = us_poll_fd((struct us_poll_t *)ls);
+  struct bsd_addr_t addr;
+  LIBUS_SOCKET_DESCRIPTOR client;
+  while ((client = bsd_accept_socket(fd, &addr)) != LIBUS_SOCKET_ERROR) {
+    us_adopt_accepted_socket(0, srv->loops[0].ctx, client, (unsigned int)ls->socket_ext_size,
+                             bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
+  }
+  us_listen_socket_close(0, ls);
+  dead->listen = NULL;
+}
 
 /* A limit of Server's setters (std.http), set before serve: which is
  * 1 head_timeout (a, ms), 2 min_rate (a bytes a second, b the grace in
@@ -5276,7 +5427,7 @@ avant_int avant_http_close(void *srvp) {
     return 0;
   }
   if (srv->running) {
-    srv->closing = 1;
+    __atomic_store_n(&srv->closing, 1, __ATOMIC_RELAXED);
     for (i = 0; i < srv->nloops; i++) {
       if (srv->loops[i].loop) {
         us_wakeup_loop(srv->loops[i].loop);

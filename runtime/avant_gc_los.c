@@ -520,7 +520,7 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
     } else {
       gc_collect(GC_FULL, 1, GC_WHY_LIMIT);
       if (gc_heap.heap_bytes + bytes > gc_heap.set.heap_max) {
-        gc_die("heap limit");
+        gc_heap_limit_stop();
       }
     }
   }

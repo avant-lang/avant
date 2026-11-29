@@ -120,7 +120,7 @@ void gc_die(const char *msg) {
 void *gc_xrealloc(void *p, size_t n) {
   void *q = realloc(p, n);
   if (!q) {
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   return q;
 }
@@ -374,6 +374,45 @@ static int commit(void *p, uint64_t len) {
   return mprotect(p, (size_t)len, PROT_READ | PROT_WRITE) == 0;
 }
 
+/* The collector's stops for the program's environment or its settings
+ * (the heap limit, memory the system will not give, the reservation's
+ * end): the program ends as a trap does (status 1, its output first,
+ * its children stopped, the private directory removed at exit), never
+ * by abort(). Never a trap a task's recovery point could take: the
+ * thread is inside an allocation or a collection with the heap's state
+ * half changed, so the process ends here, and the exit-time verification
+ * (AVANT_GC_VERIFY) is skipped, as for an exit inside a collection. The
+ * collector's own consistency checks stay gc_die's. */
+__attribute__((noreturn, cold, noinline)) void gc_stop(const char *msg) {
+  avant_exit_claim();
+  gc_thread.nogc = 1;
+  fflush(stdout);
+  fprintf(stderr, "avant runtime: %s\n", msg);
+  avant_stop_children();
+  exit(1);
+}
+
+/* The heap limit (AVANT_HEAP_MAX_MB) cannot be kept: gc_stop. */
+__attribute__((noreturn, cold, noinline)) void gc_heap_limit_stop(void) {
+  char msg[200];
+  snprintf(msg, sizeof msg, "heap limit: the live heap needs more than AVANT_HEAP_MAX_MB=%llu MiB",
+           (unsigned long long)(gc_heap.set.heap_max >> 20));
+  gc_stop(msg);
+}
+
+/* Every chunk of the reservation is in use: a stop of gc_stop's kind (the
+ * range is the process's environment: a quarter of an address-space
+ * limit, or AVANT_HEAP_RESERVE_GB). */
+static __attribute__((noreturn, cold, noinline)) void reserve_full(void) {
+  char msg[320];
+  snprintf(msg, sizeof msg,
+           "heap reservation exhausted: the heap's address range of %llu MiB is full "
+           "(AVANT_HEAP_RESERVE_GB raises it; under an address-space limit such as `ulimit -v` the range is a "
+           "quarter of the limit)",
+           (unsigned long long)(gc_heap.reserved >> 20));
+  gc_stop(msg);
+}
+
 /* Commit the next chunk past the high-water mark: its data, its slices
  * of the block records, start bits, mark bits, line marks and page
  * table, and the chunk map's pages holding its entry. Fresh anonymous
@@ -385,7 +424,7 @@ static uint64_t commit_new_chunk(void) {
   uint64_t b0 = c * BLOCKS_PER_CHUNK;
   uint64_t i;
   if (gc_heap.committed + CHUNK_SIZE > gc_heap.reserved) {
-    gc_die("heap reservation exhausted (AVANT_HEAP_RESERVE_GB raises it)");
+    reserve_full();
   }
   {
     uintptr_t e0 = (uintptr_t)&gc_heap.chunks[c] & ~(uintptr_t)4095;
@@ -398,7 +437,7 @@ static uint64_t commit_new_chunk(void) {
         !commit(&gc_heap.lines[b0 * LINES_PER_BLOCK], BLOCKS_PER_CHUNK * LINES_PER_BLOCK) ||
         !commit(&gc_heap.pages[c * PAGES_PER_CHUNK], PAGES_PER_CHUNK * sizeof(uint32_t)) ||
         !commit(&gc_heap.cards[(uint64_t)c << (CHUNK_SHIFT - CARD_SHIFT)], CHUNK_SIZE >> CARD_SHIFT)) {
-      gc_die("out of memory (a heap chunk could not be committed)");
+      gc_stop("out of memory (a heap chunk could not be committed)");
     }
   }
   for (i = 0; i < BLOCKS_PER_CHUNK; i++) {
@@ -431,7 +470,7 @@ static void take_free_chunk(uint64_t k) {
    * collection clears only the chunks in use when it starts. */
   if (gc_heap.chunks[k].decommitted) {
     if (!commit(chunk_base(k), CHUNK_SIZE)) {
-      gc_die("out of memory (a heap chunk could not be committed)");
+      gc_stop("out of memory (a heap chunk could not be committed)");
     }
     gc_heap.chunks[k].decommitted = 0;
   } else {
@@ -471,7 +510,7 @@ int gc_chunk_take_at(uint64_t first, uint64_t n) {
  * large-object chunk, or a huge object's run): the first run of N free
  * chunks below the high-water mark, else N new chunks past it. Their
  * GcChunk entries keep only `dirty`. Never fails: past the reservation
- * it dies. */
+ * the program ends (reserve_full). */
 uint64_t gc_chunk_take(uint64_t n) {
   uint64_t hw;
   uint64_t c;
@@ -650,8 +689,8 @@ static __attribute__((noinline)) GcChunk *block_take_chunk(void) {
  * (gc_new_block makes it so): from the lowest small chunk that has one
  * (the chunk the last block came from while that still holds,
  * gc_heap.small_take; block_take_chunk otherwise). Never fails: past the
- * reservation it dies. Memory is not charged here; gc_heap.heap_bytes is
- * gc_new_block's. */
+ * reservation the program ends (reserve_full). Memory is not charged
+ * here; gc_heap.heap_bytes is gc_new_block's. */
 Block *gc_block_take(void) {
   Block *b;
   GcChunk *ch = gc_heap.small_take;
@@ -1450,7 +1489,7 @@ void avant_type_map_at(uint32_t type_id, uint32_t stride_words, uint32_t word_ba
   if (chunk >= m->nchunks) {
     uint64_t *nw = calloc((size_t)chunk + 1, sizeof(uint64_t));
     if (!nw) {
-      gc_die("out of memory");
+      gc_stop("out of memory");
     }
     memcpy(nw, m->words, (size_t)m->nchunks * sizeof(uint64_t));
     if (m->words != &m->first) {

@@ -78,20 +78,18 @@ __attribute__((format(printf, 1, 2))) static void trap_out(const char *fmt, ...)
  * at once hung the program under AVANT_GC_VERIFY=1).
  *
  * The fault handlers call it too (avant_stack.c), so the waiting thread
- * may be in a signal handler, where avant_gc_native_begin's wake of a
- * waiting collection (the handshake's mutex and a broadcast) is not
- * async-signal-safe. What that can cost is a wait: the thread's state is
- * stored native before the mutex is taken, so no collection waits for
- * it; if the fault came while this thread held the mutex, or a lock
- * inside the broadcast, the thread stays there instead of in pause(),
- * which it would never leave either, and the process ends by the first
- * thread's exit, unless that exit needs the handshake's mutex itself (a
- * collection at exit): two faults at once, one of them inside the
- * handshake. The wake itself is needed: a collection waiting for the
- * thread to stop sleeps until a thread's state changes. */
+ * may be in a signal handler, where waiting for a lock is not safe: it
+ * stores its state native and wakes a waiting collection only when the
+ * handshake's mutex is free (avant_gc_native_begin_signal), never
+ * waiting for it; a collection's wait for the other threads reads their
+ * states at every tick of its own, so no wake is needed. A thread that
+ * faulted holding one of the collector's mutexes keeps it for good, so
+ * the first thread's exit-time check (AVANT_GC_VERIFY) waits a bounded
+ * time for them and is skipped without them: two faults at once, one
+ * inside the collector, hung that exit. */
 void avant_exit_claim(void) {
   if (__atomic_exchange_n(&g_trap_exiting, 1, __ATOMIC_ACQ_REL)) {
-    avant_gc_native_begin();
+    avant_gc_native_begin_signal();
     for (;;) {
       pause();
     }

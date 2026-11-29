@@ -281,12 +281,14 @@
  *                          adaptive budget (4 MiB to start, within 4 to
  *                          32 MiB)
  *   AVANT_HEAP_MAX_MB      number, 0..2^30, default 0: the heap limit in
- *                          MiB ("heap limit" past it); 0 is no limit
+ *                          MiB ("heap limit" past it, a stop with status
+ *                          1); 0 is no limit
  *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64 (under an
  *                          address-space limit, a quarter of it): the
  *                          heap's address reservation in GiB, halved on
  *                          refusal down to 256 MiB; refused there, a trap
- *                          (status 1) before main
+ *                          (status 1) before main; a heap that fills it,
+ *                          a trap too ("heap reservation exhausted")
  *   AVANT_NURSERY          switch, default 1: the young generation; 0
  *                          is full, non-moving collections only
  *   AVANT_GC_DEFRAG        switch, default 1: mature evacuation in full
@@ -388,6 +390,15 @@ extern atomic_int g_avant_shared;
  * avant_gc_defer_enter/leave, which open and close the same region. */
 __attribute__((visibility("hidden"))) void avant_gc_nogc_begin(void);
 __attribute__((visibility("hidden"))) void avant_gc_nogc_end(void);
+/* The calling thread's region depth, and the depth set back to one read
+ * before (the task runtime's recovery point: a trap inside a region C
+ * opened skips its leave). Hidden. */
+__attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void);
+/* avant_gc_native_begin from a fault handler: the state stored, a waiting
+ * collection woken only when the handshake's mutex is free; never waits
+ * (the exit claim's loser, avant_rt_traps.c). Hidden. */
+__attribute__((visibility("hidden"))) void avant_gc_native_begin_signal(void);
+__attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth);
 /* A helper about to replace a young large object it allocated before
  * (avant_json_parse's pool) runs the due young collection first when the
  * new one alone fills the young budget (avant_gc_alloc.c).

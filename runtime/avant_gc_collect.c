@@ -585,7 +585,7 @@ static void limit_progress_check(void) {
     return;
   }
   if (++gc_heap.limit_strikes >= 2) {
-    gc_die("heap limit");
+    gc_heap_limit_stop();
   }
 }
 
@@ -1255,19 +1255,46 @@ void gc_init_slow(void) {
  * same handshake (every other thread stopped at a safepoint or native).
  * Not inside a collection or a no-GC region, where the heap is not in a
  * state a collection could start from. */
+/* The exit-time check waits at most this long for each of the
+ * collector's mutexes: at exit another thread may hold one for good (it
+ * faulted holding it and lost the exit to this one, waiting in its fault
+ * handler), and the check is then skipped, said on stderr, so the exit
+ * ends. */
+#define VERIFY_EXIT_LOCK_MS 2000
+
+static void verify_exit_skipped(void) {
+  static const char m[] =
+      "avant gc verify: the check at exit is skipped: another thread holds the collector's lock and will not give it "
+      "back (it faulted holding it)\n";
+  (void)!write(2, m, sizeof m - 1);
+}
+
 void gc_verify_exit_run(void (*check)(void)) {
   int resume = 0;
   if (gc_thread.collecting || gc_thread.nogc) {
     return;
   }
   gc_alloc_sync();
-  gc_lock(&gc_heap.world);
+  if (!gc_lock_bounded(&gc_heap.world, VERIFY_EXIT_LOCK_MS)) {
+    verify_exit_skipped();
+    return;
+  }
   if (!gc_thread.collector) {
     for (;;) {
       int mine;
       pthread_mutex_unlock(&gc_heap.world);
-      mine = gc_stop_world();
-      pthread_mutex_lock(&gc_heap.world);
+      mine = gc_stop_world_bounded(VERIFY_EXIT_LOCK_MS);
+      if (mine < 0) {
+        verify_exit_skipped();
+        return;
+      }
+      if (!gc_lock_bounded(&gc_heap.world, VERIFY_EXIT_LOCK_MS)) {
+        if (mine) {
+          gc_resume_world();
+        }
+        verify_exit_skipped();
+        return;
+      }
       if (mine) {
         break;
       }
@@ -1378,7 +1405,7 @@ static __attribute__((noreturn)) void region_die_at(const char *what, void *site
   } else {
     snprintf(msg, sizeof msg, "%s (called from %p)", what, site);
   }
-  gc_die(msg);
+  gc_stop(msg);
 }
 
 static __attribute__((noreturn)) void region_die(const char *what) {

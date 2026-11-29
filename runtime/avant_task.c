@@ -3,6 +3,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -294,12 +295,60 @@ static long pool_starting;
 static long pool_resuming;
 static int pool_warned;
 static __thread int on_worker;
+
+/* The pool's watchdog: a program whose pool cannot grow may wait for
+ * good. When the system refuses the thread a queued task needs (a
+ * process limit, a container's pids.max, no memory for a stack) the pool
+ * goes on with the threads it has (pool_kick), and a queued task waits
+ * for one of them; if every one of them waits on a task that is queued
+ * behind them (four tasks in a pool of two, each waiting for all four),
+ * none ever frees. The same holds at the pool's own thread limit
+ * (POOL_AT_LIMIT), where no growth is tried. So while a growth is
+ * refused or stopped at the limit, each wait of a pool
+ * task or a join (on a gate, a task's end, a .parallel) is a timed one
+ * (pool_cond_wait), and each tick looks at the pool: when a task is
+ * queued, no thread is free or starting, every worker waits in one of
+ * those waits (none runs, none is inside a blocking C call or a native
+ * wait of its own, none waits for a run), and none of them has woken and
+ * no task has ended for the watchdog's time, the program stops with a
+ * trap naming the refused growth (pool_watch_trap). The time,
+ * AVANT_POOL_WATCHDOG_MS, is long against any wait a correct program
+ * makes on a loaded machine while the pool is in that state (README);
+ * what can still pass it is a program whose every task waits on its main
+ * thread, which runs or sleeps all that time without a word to them. Off
+ * the refused state the pool pays one load at each such wait, and a
+ * count at each task's end and each worker's wake.
+ *
+ * Under pool_mu: the refusal (its errno; 0: none, cleared by a thread
+ * started or the queue found empty), the pool's moves (a task's or a
+ * body's end, a worker back from a wait), the moves and the time
+ * (CLOCK_MONOTONIC, ms) of the last look that found the pool otherwise,
+ * and the workers inside a blocking C call or a native wait outside the
+ * pool's own. */
+static int pool_refused;
+static uint64_t pool_moves;
+static uint64_t pool_watch_mark;
+static int64_t pool_watch_since;
+static long pool_outside;
+#define POOL_WATCHDOG_MS 60000
+/* pool_refused's value when the growth stops at the pool's own thread
+ * limit, not at the system's refusal (no errno is negative). */
+#define POOL_AT_LIMIT (-1)
+static long pool_watch_ms = -1;
 /* The task, or the .parallel whose body, this thread runs now (a nested
  * spawn counts in it). */
 static __thread AvantTask *cur_task;
 static __thread ParDone *cur_par;
 /* This worker's task waits on a gate in the current gate call. */
 static __thread int pool_blocked;
+/* Above 0 while a callback C makes inside a blocking call runs on this
+ * thread (avant_blocking_cb_enter): the task gave its run back for the
+ * call, and the callback runs outside the pool's count, its waits too
+ * (a contended lock, a nested blocking call, a join): none of them takes
+ * a run, so none is kept for the rest of the C call. A wait's end once
+ * took the run back, and the task kept it while C went on waiting: with
+ * a bounded pool a queued task that would end C's wait never started. */
+static __thread int g_pool_off;
 
 static void die_task(const char *msg) {
   fprintf(stderr, "avant runtime: %s\n", msg);
@@ -318,7 +367,8 @@ static void die_task(const char *msg) {
  * collector runs no destructors, and the block's frames are garbage once
  * the frame chain is set back to the entry's). There the task ends:
  * every gate the block still held is poisoned and given up (a Mutex held
- * at the trap: its next `with` is told, avant_gate_lock_with), the
+ * at the trap: its next `with` is told, avant_gate_lock_with; a no-GC
+ * region C opened is left), the
  * block's end on a trap runs (the generated `#fail` thunk: the captured
  * arrays thawed, the captured channels closed), and the join gives
  * the trap as a TaskError. The normal path pays the jump buffer's save
@@ -344,6 +394,10 @@ typedef struct AvantRecover {
   int cb;
   int pins;
   int holds;
+  /* The thread's no-GC region depth (GcThread.nogc) at the recovery
+   * point: a trap inside a region C opened (avant_gc_defer_enter) skips
+   * its leave, and the depth is set back to this. */
+  int nogc;
   int arr_holds;
   int hash_probes;
   char *what;
@@ -372,21 +426,48 @@ static __thread AvantRecover *g_recover;
 static __thread int g_cb_depth;
 
 /* The gates this thread holds, innermost last (their numbers: a word's
- * address is not stable across a collection, its number is). Past
- * HELD_MAX nested locks the count goes on and the numbers are not kept:
- * a trap then stays the process's. */
+ * address is not stable across a collection, its number is): the first
+ * HELD_MAX in place, the deeper ones in a list of the thread's own that
+ * grows (held_far), so every number is kept however deep the nesting.
+ * A slot past HELD_MAX once wrapped onto the first: a trap back at a
+ * shallow depth then poisoned the gate the wrapped slot named (one
+ * already given up) and left the first one locked for good. */
 #define HELD_MAX 32
 static __thread uint64_t g_held[HELD_MAX];
 static __thread int g_held_n;
+static __thread uint64_t *g_held_far;
+static __thread int g_held_far_cap;
 
-/* A lock and an unlock pair up, so the count needs no test; a slot past
- * HELD_MAX wraps (the count says the numbers are not all kept). Noting
- * only inside a recovery point (a pool worker's block) was measured: it
- * saves 3 instructions a lock on the main thread and costs 4 in a task
- * (the recovery point's load and test each way), so every thread notes. */
+/* The number of the gate held at depth N (0: the outermost). */
+static inline uint64_t held_at(int n) {
+  return n < HELD_MAX ? g_held[n] : g_held_far[n - HELD_MAX];
+}
+
+static __attribute__((noinline, cold)) void held_far(int n, uint64_t id) {
+  int k = n - HELD_MAX;
+  if (k >= g_held_far_cap) {
+    int cap = g_held_far_cap ? g_held_far_cap * 2 : 32;
+    uint64_t *np = (uint64_t *)realloc(g_held_far, (size_t)cap * sizeof(uint64_t));
+    if (!np) {
+      die_task("out of memory");
+    }
+    g_held_far = np;
+    g_held_far_cap = cap;
+  }
+  g_held_far[k] = id;
+}
+
+/* A lock and an unlock pair up, so the pop needs no test. Noting only
+ * inside a recovery point (a pool worker's block) was measured: it saves
+ * 3 instructions a lock on the main thread and costs 4 in a task (the
+ * recovery point's load and test each way), so every thread notes. */
 static inline void held_push(uint64_t id) {
   int n = g_held_n;
-  g_held[n & (HELD_MAX - 1)] = id;
+  if (__builtin_expect(n < HELD_MAX, 1)) {
+    g_held[n] = id;
+  } else {
+    held_far(n, id);
+  }
   g_held_n = n + 1;
 }
 
@@ -434,7 +515,7 @@ void avant_task_hold_end(void) {
 
 int avant_task_can_recover(void) {
   AvantRecover *r = g_recover;
-  return r && g_cb_depth == r->cb && g_held_n <= HELD_MAX && g_pin_n <= PIN_MAX;
+  return r && g_cb_depth == r->cb && g_pin_n <= PIN_MAX;
 }
 
 static char *dup_text(const char *s) {
@@ -526,6 +607,10 @@ static void pool_kick(void) {
     AVANT_CHAOS_POINT(14);
     err = pthread_create(&th, NULL, worker_main, NULL);
     if (err != 0) {
+      if (!pool_refused) {
+        pool_watch_since = 0;
+      }
+      __atomic_store_n(&pool_refused, err, __ATOMIC_RELAXED);
       /* The system starts no thread now (a process limit, a
        * container's pids.max, no memory for a stack): the pool goes on
        * with the threads it has, which is at least one (ensure_pool);
@@ -543,10 +628,17 @@ static void pool_kick(void) {
     }
     AVANT_CHAOS_POINT(15);
     pthread_detach(th);
+    __atomic_store_n(&pool_refused, 0, __ATOMIC_RELAXED);
     pool_threads++;
     pool_starting++;
     return;
   }
+  /* At the limit the pool cannot grow either: the watchdog watches it
+   * as a refused growth (POOL_AT_LIMIT for its errno). */
+  if (!pool_refused) {
+    pool_watch_since = 0;
+  }
+  __atomic_store_n(&pool_refused, POOL_AT_LIMIT, __ATOMIC_RELAXED);
   if (!pool_warned) {
     pool_warned = 1;
     fprintf(stderr,
@@ -600,32 +692,43 @@ static void unlink_job(Job *job) {
 }
 
 /* The worker's task is about to wait on a gate (a bucket's mutex may be
- * held: the lock order is bucket, then pool_mu). Once per gate call. */
-static void pool_block(void) {
+ * held: the lock order is bucket, then pool_mu). Once per gate call.
+ * OUTSIDE: the wait is not one of the pool's own (a blocking C call, a
+ * native wait of the program's): the watchdog never stops the program
+ * while a worker is in one. */
+static void pool_block_as(int outside) {
   if (!on_worker || pool_blocked) {
     return;
   }
-  pool_blocked = 1;
+  pool_blocked = 1 + outside;
   AVANT_CHAOS_POINT(0);
   pthread_mutex_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
   pool_running--;
+  pool_outside += outside;
   pool_kick();
   AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
   AVANT_CHAOS_POINT(2);
 }
 
+static void pool_block(void) {
+  pool_block_as(0);
+}
+
 /* The gate call that waited is done (no bucket's mutex held): the task
  * waits for a run, natively, before it goes on. */
 static void pool_resume(void) {
-  if (!pool_blocked) {
+  int was = pool_blocked;
+  if (!was || g_pool_off) {
     return;
   }
   pool_blocked = 0;
   AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
+  pool_outside -= was - 1;
+  pool_moves++;
   pool_resuming++;
   while (pool_running >= pool_bound) {
     AVANT_CHAOS_POINT(8);
@@ -640,12 +743,154 @@ static void pool_resume(void) {
   AVANT_CHAOS_POINT(2);
 }
 
+/* The watchdog's time: AVANT_POOL_WATCHDOG_MS, milliseconds from 100
+ * to 86400000, else POOL_WATCHDOG_MS; 0 turns it off. Read once. */
+static long pool_watch_limit(void) {
+  long ms = __atomic_load_n(&pool_watch_ms, __ATOMIC_RELAXED);
+  if (ms < 0) {
+    const char *v = getenv("AVANT_POOL_WATCHDOG_MS");
+    ms = POOL_WATCHDOG_MS;
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && (x == 0 || (x >= 100 && x <= 86400000))) {
+        ms = x;
+      }
+    }
+    __atomic_store_n(&pool_watch_ms, ms, __ATOMIC_RELAXED);
+  }
+  return ms;
+}
+
+static int64_t pool_mono_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* One look at the pool while a growth is refused (pool_mu held): 1 when
+ * it has been stuck for the watchdog's time (the file's comment above),
+ * 0 otherwise; the refusal is dropped once no task is queued. */
+static int pool_watch_due(void) {
+  int64_t now;
+  long limit = pool_watch_limit();
+  if (!pool_refused || limit == 0) {
+    return 0;
+  }
+  if (!queue_head) {
+    __atomic_store_n(&pool_refused, 0, __ATOMIC_RELAXED);
+    return 0;
+  }
+  now = pool_mono_ms();
+  if (pool_idle > 0 || pool_starting > 0 || pool_running > 0 || pool_resuming > 0 || pool_outside > 0 ||
+      pool_moves != pool_watch_mark || pool_watch_since == 0) {
+    pool_watch_mark = pool_moves;
+    pool_watch_since = now;
+    return 0;
+  }
+  /* Stuck at this tick: the thread the queued task needs is asked for
+   * again (a refusal may pass: a process limit's other processes end). */
+  pool_kick();
+  if (!pool_refused) {
+    return 0;
+  }
+  return now - pool_watch_since >= limit;
+}
+
+/* The pool is stuck: the program ends as a trap does (its output first,
+ * its children stopped, status 1). Never a task's trap: the program
+ * cannot go on, whichever task the watchdog's tick came on. Called with
+ * no lock held, the thread running. */
+static __attribute__((noreturn, cold, noinline)) void pool_watch_trap(int err, long threads, long ms) {
+  avant_exit_claim();
+  fflush(stdout);
+  if (err == POOL_AT_LIMIT) {
+    fprintf(stderr,
+            "avant runtime: the task pool has reached its limit of %ld threads, and every one of them has waited for "
+            "%ld ms with a task queued that only a new thread could run: the program cannot go on (its tasks wait "
+            "for more tasks than the limit; AVANT_POOL_WATCHDOG_MS waits longer)\n",
+            threads, ms);
+    avant_stop_children();
+    exit(1);
+  }
+  fprintf(stderr,
+          "avant runtime: the task pool cannot start another thread (%s), and every one of its %ld threads has "
+          "waited for %ld ms with a task queued that only a new thread could run: the program cannot go on (the "
+          "system refuses threads: a process limit such as `ulimit -u`, a container's pids.max, or no memory for a "
+          "stack)\n",
+          strerror(err), threads, ms);
+  avant_stop_children();
+  exit(1);
+}
+
+/* A wait of a pool task or a join on CV with M held (M a bucket's mutex,
+ * or pool_mu), the thread running: a native wait, as avant_gc_cond_wait,
+ * which may return without a signal (every caller waits in a loop on its
+ * condition). While a growth is refused, the wait is a timed one whose
+ * ticks look at the pool (pool_watch_due) and go back to waiting without
+ * letting M go, so no signal is missed between two ticks and a tick is
+ * no move of the pool; the wait ends at a signal, or when the refusal
+ * has gone. */
+static __attribute__((noinline, cold)) void pool_cond_wait_watched(pthread_cond_t *cv, pthread_mutex_t *m) {
+  long limit = pool_watch_limit();
+  long tick = limit / 8 < 10 ? 10 : limit / 8 > 1000 ? 1000 : limit / 8;
+  int stop = 0;
+  int err = 0;
+  long threads = 0;
+  avant_gc_native_begin();
+  for (;;) {
+    struct timespec dl;
+    int still;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += tick / 1000;
+    dl.tv_nsec += (tick % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+      dl.tv_sec++;
+      dl.tv_nsec -= 1000000000L;
+    }
+    AVANT_CHAOS_POINT(8);
+    if (pthread_cond_timedwait(cv, m, &dl) != ETIMEDOUT) {
+      break;
+    }
+    AVANT_CHAOS_POINT(9);
+    if (m != &pool_mu) {
+      pthread_mutex_lock(&pool_mu);
+    }
+    stop = pool_watch_due();
+    err = pool_refused;
+    still = err != 0;
+    threads = pool_threads;
+    if (m != &pool_mu) {
+      pthread_mutex_unlock(&pool_mu);
+    }
+    if (stop || !still) {
+      break;
+    }
+  }
+  /* Back to running without M, as the end of a native wait that meets a
+   * collection does, and M taken again as at a collecting entry. */
+  pthread_mutex_unlock(m);
+  avant_gc_native_end();
+  if (stop) {
+    pool_watch_trap(err, threads, limit);
+  }
+  avant_gc_lock(m);
+}
+
+static inline void pool_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m) {
+  if (__builtin_expect(__atomic_load_n(&pool_refused, __ATOMIC_RELAXED) == 0, 1)) {
+    avant_gc_cond_wait(cv, m);
+    return;
+  }
+  pool_cond_wait_watched(cv, m);
+}
+
 /* A task about to wait natively outside a gate (std.process's signal
  * reader blocked on its pipe): it stops counting as running, as in a
  * channel's recv, so a queued task may start; the end waits for a run
  * as a gate's wait does. No lock may be held across the pair. */
 void avant_task_wait_begin(void) {
-  pool_block();
+  pool_block_as(1);
 }
 
 void avant_task_wait_end(void) {
@@ -670,7 +915,7 @@ void avant_task_wait_end(void) {
 static __thread int g_blocking;
 
 void avant_blocking_begin(void) {
-  pool_block();
+  pool_block_as(1);
   AVANT_CHAOS_POINT(12);
   g_blocking = 1;
   avant_gc_native_begin();
@@ -753,6 +998,7 @@ int32_t avant_blocking_cb_enter(void) {
     return 0;
   }
   g_blocking = 0;
+  g_pool_off++;
   avant_gc_native_end();
   return 1;
 }
@@ -761,6 +1007,7 @@ void avant_blocking_cb_leave(int32_t was) {
   if (!was) {
     return;
   }
+  g_pool_off--;
   g_blocking = 1;
   avant_gc_native_begin();
 }
@@ -1113,8 +1360,13 @@ static void ensure_pool(void) {
  * held. */
 static void recover_end(AvantRecover *rec) {
   int i;
+  /* First the region depth: a no-GC region C opened below the recovery
+   * point is left (its leave was skipped), or the thread would run every
+   * later task inside it, never stopping for another thread's collection,
+   * which then waited for good; a hold's end below may collect. */
+  avant_gc_nogc_restore(rec->nogc);
   for (i = g_held_n; i > rec->held; i--) {
-    gate_dead(g_held[i - 1]);
+    gate_dead(held_at(i - 1));
   }
   g_held_n = rec->held;
   while (g_pin_n > rec->pins) {
@@ -1147,6 +1399,7 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   rec.cb = g_cb_depth + 1;
   rec.pins = g_pin_n;
   rec.holds = g_hold_n;
+  rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
   rec.what = NULL;
@@ -1194,6 +1447,7 @@ static void task_end(AvantTask *t) {
     par = t->parent_par;
     AVANT_CHAOS_POINT(14);
     t->done = 1;
+    pool_moves++;
     hd = (AvantJoinHandle *)t->hroot.obj;
     hd->task = NULL;
     avant_gc_task_root_drop(&t->hroot);
@@ -1218,6 +1472,7 @@ static void task_end(AvantTask *t) {
 
 /* A .parallel body is done (pool_mu held). */
 static void par_end(ParDone *par) {
+  pool_moves++;
   if (--par->remaining == 0) {
     AVANT_CHAOS_POINT(10);
     pthread_cond_signal(&par->cv);
@@ -1262,6 +1517,7 @@ static void run_task(AvantTask *t) {
   rec.cb = g_cb_depth;
   rec.pins = g_pin_n;
   rec.holds = g_hold_n;
+  rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
   rec.what = NULL;
@@ -1320,6 +1576,7 @@ static void run_par(Job *job) {
   rec.cb = g_cb_depth;
   rec.pins = g_pin_n;
   rec.holds = g_hold_n;
+  rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
   rec.what = NULL;
@@ -1382,13 +1639,23 @@ static void run_job(Job *job) {
  * the thread running): it gives its run back first, as a gate wait
  * does, so a queued task may start, and waits for a run again after. */
 static void worker_wait(pthread_cond_t *cv, int (*done)(void *), void *what) {
+  if (g_pool_off) {
+    /* A callback inside a blocking call: no run to give or take. */
+    while (!done(what)) {
+      AVANT_CHAOS_POINT(8);
+      pool_cond_wait(cv, &pool_mu);
+      AVANT_CHAOS_POINT(9);
+    }
+    return;
+  }
   pool_running--;
   pool_kick();
   while (!done(what)) {
     AVANT_CHAOS_POINT(8);
-    avant_gc_cond_wait(cv, &pool_mu);
+    pool_cond_wait(cv, &pool_mu);
     AVANT_CHAOS_POINT(9);
   }
+  pool_moves++;
   pool_resuming++;
   while (pool_running >= pool_bound) {
     AVANT_CHAOS_POINT(8);
@@ -1616,7 +1883,7 @@ avant_int avant_join(void *handle) {
   while ((t = hd->task) != NULL) {
     t->waiters++;
     AVANT_CHAOS_POINT(8);
-    avant_gc_cond_wait(&t->done_cv, &pool_mu);
+    pool_cond_wait(&t->done_cv, &pool_mu);
     AVANT_CHAOS_POINT(9);
     join_woke(t);
   }
@@ -1714,7 +1981,7 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
   } else {
     while (done.remaining > 0) {
       AVANT_CHAOS_POINT(8);
-      avant_gc_cond_wait(&done.cv, &pool_mu);
+      pool_cond_wait(&done.cv, &pool_mu);
       AVANT_CHAOS_POINT(9);
     }
   }
@@ -2080,7 +2347,7 @@ static int gate_lock_park(void **objp, uint64_t off) {
     e->lock_waiters++;
     pool_block();
     AVANT_CHAOS_POINT(8);
-    avant_gc_cond_wait(&e->lock_cv, &b->mu);
+    pool_cond_wait(&e->lock_cv, &b->mu);
     AVANT_CHAOS_POINT(9);
     e->lock_waiters--;
     gate_settle(b, e, gate_word(*objp, off));
@@ -2345,7 +2612,7 @@ void avant_gate_wait(void *obj, uint64_t off) {
   }
   pool_block();
   AVANT_CHAOS_POINT(8);
-  avant_gc_cond_wait(&e->cond_cv, &b->mu);
+  pool_cond_wait(&e->cond_cv, &b->mu);
   AVANT_CHAOS_POINT(9);
   e->cond_waiters--;
   gate_settle(b, e, gate_word(obj, off));

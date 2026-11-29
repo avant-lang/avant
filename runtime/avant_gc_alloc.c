@@ -1169,7 +1169,7 @@ static AvantHeader *place(size_t total, uint8_t space, int tried_gc) {
       gc_collect(GC_FULL, 1, GC_WHY_LIMIT);
       return place(total, space, 1);
     }
-    gc_die("heap limit");
+    gc_heap_limit_stop();
   }
   if (space == SPACE_NURSERY) {
     b->kept = SPLUS_FRESH;

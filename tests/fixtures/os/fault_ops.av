@@ -2,6 +2,7 @@ import std.fs
 import std.http
 import std.process
 import std.random
+import std.sync
 import std.time
 
 // One operation of the runtime's operating-system boundary, run by
@@ -199,6 +200,36 @@ fn op(name: String, dir: String): String {
         }
       }
     }
+    case "http-loops" {
+      // A server on four event loops and eight requests, each on a
+      // connection of its own, so the kernel spreads them over the
+      // loops' listening sockets. A loop whose thread the system refuses
+      // must not keep its socket: its share of the connections waited
+      // for good.
+      switch http.listen(0, "127.0.0.1", 1048576, 4) {
+        case e: http.HttpError { "error ${e}" }
+        case server: http.Server {
+          server.get("/ping", (req) {
+            http.Response.text("pong")
+          })
+          port = server.port()
+          closer = server.closer()
+          client = spawn {
+            got = ""
+            for i in 0..8 {
+              switch http.get("http://127.0.0.1:${port}/ping", true, 2000) {
+                case r: http.Response { got = "${got} ${r.status}" }
+                case e2: http.HttpError { got = "${got} [${e2}]" }
+              }
+            }
+            closer.close()
+            got
+          }
+          server.serve()
+          "ok served:${client.join() ?? "trapped"}"
+        }
+      }
+    }
     case "tasks" {
       // Eight tasks at once: the pool's threads are started for them.
       ts: Array(JoinHandle(Int)) = []
@@ -216,6 +247,62 @@ fn op(name: String, dir: String): String {
         sum += t.join() ?? -1
       }
       "ok ${sum}"
+    }
+    case "wait-all" {
+      // A pool of two and four tasks that each wait for all four to have
+      // started: two of them start only on threads the pool adds while
+      // the first two wait. With every new thread refused, no task can
+      // end, and the pool's watchdog stops the program.
+      sync.set_pool_size(2)
+      up = sync.Channel(Int).new(0)
+      go = sync.Channel(Int).new(0)
+      hs: Array(JoinHandle(Int)) = []
+      for k in 0..4 {
+        hs.push(spawn {
+          up.send(k)
+          v = go.recv() ?? 0
+          v * 10
+        })
+      }
+      for k in 0..4 {
+        _ = up.recv()
+      }
+      for k in 0..4 {
+        go.send(k + 1)
+      }
+      t = 0
+      for h in hs {
+        t += h.join() ?? 0
+      }
+      "ok ${t}"
+    }
+    case "wait-all-limit" {
+      // The same four tasks with the pool's own thread limit at two (its
+      // test setting, read when the pool starts): no thread is refused,
+      // the limit stops the growth, and the watchdog stops the program.
+      process.env_set("AVANT_POOL_THREAD_LIMIT", "2")
+      sync.set_pool_size(2)
+      up = sync.Channel(Int).new(0)
+      go = sync.Channel(Int).new(0)
+      hs: Array(JoinHandle(Int)) = []
+      for k in 0..4 {
+        hs.push(spawn {
+          up.send(k)
+          v = go.recv() ?? 0
+          v * 10
+        })
+      }
+      for k in 0..4 {
+        _ = up.recv()
+      }
+      for k in 0..4 {
+        go.send(k + 1)
+      }
+      t = 0
+      for h in hs {
+        t += h.join() ?? 0
+      }
+      "ok ${t}"
     }
     case "list" {
       d = "${dir}/l"

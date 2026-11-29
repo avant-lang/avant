@@ -6,7 +6,7 @@
 # `real:stdout=/dev/full`: stdout on a full device).
 # Columns, separated by tabs: OP, RULE, what the run must give:
 #   = LINE    the program's last line on stderr, exactly (DIR is the
-#             run's directory, PORT a port it chose)
+#             run's directory)
 #   ~ CLASS   only its class: error (an error value), ok (the operation
 #             went on past the fault), trap, or any of them, where the
 #             order of the calls between threads decides
@@ -16,13 +16,19 @@
 # A thread the task pool cannot start: with no thread started yet the
 # program ends with the trap below; with one or more started (the fault
 # from the second thread on) it goes on with those (the rows at the end).
+# When every thread it has waits on a task only a new thread could run
+# (wait-all: four tasks in a pool of two, each waiting for all four) and
+# every new thread is refused, its watchdog stops the program with the
+# trap below; so it does at the pool's own thread limit (wait-all-limit,
+# the limit at two, its row a real limit of 64 descriptors only to be a
+# row with no fault made); the test runs every row with
+# AVANT_POOL_WATCHDOG_MS=1000.
 # The heap's address range refused (`mmap:ENOMEM` or EAGAIN of 1 MiB or
 # more from the first call) stops the program before main with the trap
 # below; under a 1 GiB address-space limit the heap reserves a quarter of
-# it, so an operation that keeps less than about 200 MiB goes on. Left out,
-# until it is fixed: alloc under that limit, which keeps 200 MiB alive in
-# the 256 MiB heap and ends by abort() with `avant runtime: heap
-# reservation exhausted`, a fatal error, not yet a trap.
+# it, so an operation that keeps less than about 200 MiB goes on, and
+# alloc, which keeps 200 MiB alive in that 256 MiB range, fills it and ends
+# with the reservation's trap.
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -457,6 +463,7 @@ output-big	mmap:EAGAIN:*:mib>=1	trap avant runtime: cannot reserve the heap's ad
 output-big	mmap:ENOMEM:%3	trap avant runtime: cannot reserve the heap's address range
 tasks	real:as=1073741824	= tasks: ok 1799986
 read	real:as=1073741824	= read: ok 100000 bytes
+alloc	real:as=1073741824	trap avant runtime: heap reservation exhausted
 output-big	real:as=1073741824	= output-big: ok exit 0 out 200000 err 200000
 tasks	real:as=4294967296	= tasks: ok 1799986
 tasks	thread:EAGAIN	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
@@ -478,3 +485,10 @@ http	thread:EAGAIN:2+	= http: ok served: 200 200 200
 http	thread:ENOMEM:2+	= http: ok served: 200 200 200
 http	thread:EAGAIN:3+	= http: ok served: 200 200 200
 tasks	real:nproc=1	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
+wait-all	thread:EAGAIN:3+	trap avant runtime: the task pool cannot start another thread (Resource temporarily unavailable), and every one of its 2 threads has waited for 1000 ms
+wait-all	thread:ENOMEM:3+	trap avant runtime: the task pool cannot start another thread (Cannot allocate memory), and every one of its 2 threads has waited for 1000 ms
+wait-all	thread:EAGAIN:3	= wait-all: ok 100
+wait-all	thread:EAGAIN:4	= wait-all: ok 100
+http-loops	thread:EAGAIN:2+	= http-loops: ok served: 200 200 200 200 200 200 200 200
+http-loops	thread:EAGAIN:3	= http-loops: ok served: 200 200 200 200 200 200 200 200
+wait-all-limit	real:nofile=64	trap avant runtime: the task pool has reached its limit of 2 threads, and every one of them has waited for 1000 ms

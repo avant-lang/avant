@@ -1395,6 +1395,66 @@ fn ws_live_run(root: String): String {
   "listen failed"
 }
 
+// An answer the server has handed whole to its kernel, which holds most
+// of it (the send buffer grows to 8 MiB here) for a client that takes it
+// slowly: the server's idle clock started when its own queue emptied, and
+// the timeout (4 to 8 s) passed while the kernel was still sending, so
+// the connection was closed under a client that was reading (after the
+// last byte; its next request found it closed). The idle clock now
+// reads, at each 4-second tick after an answer, whether the client took
+// bytes from the kernel since the last tick: a client still taking its
+// answer is kept, one asked again 2 s after its last byte too, and one
+// whose client stopped taking it is closed at its timeout. The round
+// takes about 50 s (two slow reads, then a stopped one): it runs beside
+// the others (main), as the liveness round does.
+fn drain_run(root: String): String {
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+    // The minimum rate's window shortened to 2 s: the answer's tail in
+    // the server's queue moves only when the kernel has room, seconds
+    // apart for a slow reader, so its rate is read from the bytes the
+    // client took from the kernel too (a window of the queue alone read
+    // as stalled cut the answer).
+    server = opened.idle_timeout(4000).min_rate(240, 2000)
+    big = Buf.new()
+    for i in 0..8388608 {
+      big.push_byte(97 + i % 26)
+    }
+    big_bytes = big.to_s().bytes
+    server.get("/big", (req) {
+      Response.bytes(big_bytes)
+    })
+    hb = Buf.new()
+    for i in 0..4194304 {
+      hb.push_byte(97 + i % 26)
+    }
+    half = hb.to_s().bytes
+    server.get("/half", (req) {
+      Response.bytes(half)
+    })
+    server.get("/ping", (req) {
+      Response.text("pong")
+    })
+    server.get("/__stop", (req) {
+      server.close()
+      Response.text("bye")
+    })
+    port = server.port()
+    stamp = now_ms()
+    out = sync.Channel(String).new(3)
+    task = spawn {
+      out.send(raw_client(port, root, stamp, "drain", ""))
+      out.send(raw_client(port, root, stamp, "drain_pause", ""))
+      out.send(raw_client(port, root, stamp, "drain_stop", ""))
+      stop(port)
+      0
+    }
+    server.serve()
+    joined = task.join() ?? -1
+    return "${joined}|${out.recv() ?? "no line"}|${out.recv() ?? "no line"}|${out.recv() ?? "no line"}"
+  }
+  "listen failed"
+}
+
 fn ws_live_cases(c: Checks, seen: String) {
   parts = seen.split("|")
   c.eq_str(parts.get(0) ?? "", "0", "ws liveness task (${seen})")
@@ -2008,6 +2068,9 @@ fn main: Int {
   live = spawn {
     ws_live_run(root)
   }
+  drain = spawn {
+    drain_run(root)
+  }
   test_std_http_safety(c, avant_test_root())
   client_cases(c)
   ws_route_cases(c)
@@ -2034,5 +2097,6 @@ fn main: Int {
   write_fail_cases(c, avant_test_root())
   later_cases(c, avant_test_root())
   ws_live_cases(c, live.join() ?? "the liveness task trapped")
+  c.eq_str(drain.join() ?? "the drain task trapped", "0|drain=whole,then pong|drain_pause=whole,then pong|drain_stop=closed", "a connection whose answer the kernel is still sending to a slow reader is not idle, nor is one asked again 2 s after its last byte; one whose reader stopped is closed")
   c.finish()
 }
