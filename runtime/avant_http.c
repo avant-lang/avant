@@ -738,7 +738,10 @@ struct AvantHttpServer {
   void *state;
   AvantHttpDispatch dispatch;
   AvantHttpDispatch ws_dispatch;
-  volatile int closing;
+  /* Set by a closer on any thread (avant_http_close_by_id, under
+   * g_srv_mu), read by the loops and serve: atomic accesses (relaxed: the
+   * loops' wakeup orders the rest). */
+  int closing;
   int running;
   int port;
   int32_t max_body;
@@ -3900,7 +3903,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
   }
   pthread_mutex_unlock(&g_reply_mu);
   conn->reply = NULL;
-  keep = r->keep_alive && !conn->srv->closing && !conn->answered && (!conn->peer_ended || conn->len > 0);
+  keep = r->keep_alive && !__atomic_load_n(&conn->srv->closing, __ATOMIC_RELAXED) && !conn->answered && (!conn->peer_ended || conn->len > 0);
   if (!keep) {
     conn_header = "close";
   } else if (r->minor_version == 0) {
@@ -4475,7 +4478,7 @@ static void srv_on_wakeup(struct us_internal_callback_t *cb) {
   }
   /* A task answered a reply of this loop's (HttpReply.send). */
   loop_replies(hl, 0);
-  if (!hl->srv->closing) {
+  if (!__atomic_load_n(&hl->srv->closing, __ATOMIC_RELAXED)) {
     /* A cross-thread WebSocket send queued frames and woke the loop, or
      * a frame was cut (ws_cut): that connection is closed. */
     ConnNode *node = hl->conns_head;
@@ -4554,7 +4557,7 @@ static void timer_fire(struct us_internal_callback_t *cb) {
   struct us_timer_t *t = (struct us_timer_t *)cb;
   HttpTimer *ht = *(HttpTimer **)us_timer_ext(t);
   AvantHttpServer *srv = ht->srv;
-  if (srv->closing || !srv->timer_dispatch || !srv->state) {
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED) || !srv->timer_dispatch || !srv->state) {
     return;
   }
   enter_avant();
@@ -4936,7 +4939,7 @@ avant_int avant_http_close_by_id(avant_int id) {
     }
   }
   if (srv) {
-    srv->closing = 1;
+    __atomic_store_n(&srv->closing, 1, __ATOMIC_RELAXED);
     for (i = 0; i < srv->nloops; i++) {
       if (srv->loops[i].loop) {
         us_wakeup_loop(srv->loops[i].loop);
@@ -4985,7 +4988,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     set_status(1);
     return 1;
   }
-  if (srv->closing) {
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
     /* A closer stopped it before it served: std.http releases it. */
     return 2;
   }
@@ -5280,7 +5283,7 @@ avant_int avant_http_close(void *srvp) {
     return 0;
   }
   if (srv->running) {
-    srv->closing = 1;
+    __atomic_store_n(&srv->closing, 1, __ATOMIC_RELAXED);
     for (i = 0; i < srv->nloops; i++) {
       if (srv->loops[i].loop) {
         us_wakeup_loop(srv->loops[i].loop);
