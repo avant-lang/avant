@@ -18,7 +18,8 @@ import std.process
 // that failed at another stage would disagree with them.
 //
 // Its cost: about 46 CPU-seconds on four CPUs, 15 s of wall time (the
-// four stage programs and 16 generated ones: 60 compiles, 220 runs). Under an outer collector
+// four stage programs on every side, and 16 generated ones on the five
+// sides GEN_STRESS16=0 keeps: 60 compiles, about 230 runs). Under an outer collector
 // environment (the suite's collector passes) it is skipped: its sides set
 // every collector mode themselves, so such a pass would repeat this one.
 
@@ -88,7 +89,9 @@ fn test_gen_diff(c: Checks) {
     }
     out = "${dir}/out"
     run_log = "${dir}/diff.log"
-    st = run_out("/usr/bin/env", ["AVANT_COMPILER=${abs_compiler}", bin, "diff", "${gen_count}", "${gen_seed}", out, "4"], run_log) ?? -1
+    // The five sides of the base differential: the sixth (stress16) would
+    // raise this sample's cost by half, and the campaign runs it.
+    st = run_out("/usr/bin/env", ["AVANT_COMPILER=${abs_compiler}", "GEN_STRESS16=0", bin, "diff", "${gen_count}", "${gen_seed}", out, "4"], run_log) ?? -1
     if st != 0 {
       c.eq_str(fs.read(run_log) ?? "(no log)", "", "the differential's summary")
     }

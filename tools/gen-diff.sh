@@ -32,11 +32,13 @@
 # programs checked at once (default: LEDGER_CPUS when ledger run granted
 # CPUs, else 4); GEN_KEEP=1 keeps every program's directory;
 # GEN_RUN_VMEM_KB, each run's address-space limit in KiB (default 8 GiB;
-# 0 for none, as a runtime built with a sanitizer needs).
+# 0 for none, as a runtime built with a sanitizer needs); GEN_STRESS16=0
+# leaves out the sixth side (the suite's fixed sample does).
 #
-# Cost: about 2.7 CPU-seconds a program on this machine (three compiles in
-# the verify mode, AVANT_VERIFY=1, and ten runs; the bare binary is the
-# --release one, byte for byte, and its runs are not repeated).
+# Cost: about 3.7 CPU-seconds a program on this machine (three compiles in
+# the verify mode, AVANT_VERIFY=1, and twelve runs; the bare binary is the
+# --release one, byte for byte, and its runs are not repeated); about 2.9
+# with GEN_STRESS16=0.
 #
 # Exit status: 0 when every program agrees; 1 when one disagrees, fails to
 # compile on every side, or is refused; 2 on a usage or build error.

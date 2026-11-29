@@ -51,6 +51,16 @@ const compile_flags = ["--debug", "--release", ""]
 const run_names = ["plain", "stress", "young1", "verify", "nursery0", "stress16"]
 const run_envs = ["", "AVANT_GC_STRESS=1", "AVANT_YOUNG_MB=1", "AVANT_GC_VERIFY=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16"]
 
+// The run sides in use: all six, or the first five with GEN_STRESS16=0
+// (the suite's fixed sample, whose cost the sixth side would raise by
+// half; the campaign runs all six).
+fn run_count: Int {
+  if v = process.env("GEN_STRESS16"), v == "0" {
+    return run_names.size - 1
+  }
+  run_names.size
+}
+
 // Every collector setting the runner's own environment may hold (the
 // suite's collector passes): unset before each compile and run, so a side
 // runs in exactly the mode it names.
@@ -293,7 +303,7 @@ fn all_sides(compiler: String, src: String, dir: String, only: Array(String)): S
     cs = r.compiles[ci]
     // The bare binary equal to --release's: its runs are those.
     reuse = ci == 2 && cs.stage == "ok" && r.compiles[1].stage == "ok" && same_file(bins[1], bins[2])
-    for ri in 0..run_names.size {
+    for ri in 0..run_count() {
       name = "${compile_names[ci]}/${run_names[ri]}"
       if only.size > 0 && !only.has(name) {
         continue
@@ -309,7 +319,7 @@ fn all_sides(compiler: String, src: String, dir: String, only: Array(String)): S
         s.err = cs.err
         s.key = cs.key
       } else if reuse && only.size == 0 {
-        prev = r.all[run_names.size + ri]
+        prev = r.all[run_count() + ri]
         s.stage = prev.stage
         s.status = prev.status
         s.out = prev.out
