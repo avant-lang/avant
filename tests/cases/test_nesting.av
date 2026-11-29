@@ -97,6 +97,7 @@ fn test_nesting(c: Checks) {
       c.eq_int(run_out(rel_bin, [], out_log) ?? -1, 0, "array: 990 levels: the optimized program runs")
       c.eq_str(read_text(out_log), "1\n", "array: 990 levels: the optimized program prints the outer size")
     }
+    test_deep_loops(c, compiler, stamp)
     // A string interpolation inside another one: two levels compile and
     // format; past the bound (1,000 levels), one error where the 1,001st
     // string opens, with no crash: the lexers (compile's and format's)
@@ -136,6 +137,41 @@ fn test_nesting(c: Checks) {
     c.expect(read_text(at_log).contains("--> ${at_src}:2:1006"), "the error is at the level past the bound")
   } else {
     c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+// Loops nested deep.
+//
+// The loop passes find each function's loops again in every round, and
+// a loop nested in n others was walked once by each of them, so finding
+// the loops of a nest took time of the square of its depth (and more
+// work per loop around it); each block is now walked once. Loops of each
+// form nested deep, compiled optimized (the loop passes run), the
+// innermost body run once: the program prints 1. (The `for` nest is
+// shallower: the checker's own time grows faster than its depth.)
+fn test_deep_loops(c: Checks, compiler: String, stamp: Int) {
+  fors = Buf.new()
+  for k in 0..100 {
+    fors.push_str("for i${k} in 0..1 {\n")
+  }
+  srcs = [
+    "fn main {\n  c = 0\n  k = 1\n${rep("while c < k {\n", 300)}c += 1\nk = 0\n${rep("}\n", 300)}  puts(c)\n}\n",
+    "fn main {\n  c = 0\n${fors.to_s()}c += 1\n${rep("}\n", 100)}  puts(c)\n}\n",
+    "fn main {\n  c = 0\n${rep("while true {\n", 300)}c += 1\n${rep("break\n}\n", 300)}  puts(c)\n}\n",
+  ]
+  names = ["while", "for", "break"]
+  for i in 0..srcs.size {
+    src = "${scratch()}/nesting-${stamp}-loops-${names[i]}.av"
+    bin = "${scratch()}/nesting-${stamp}-loops-${names[i]}.bin"
+    log = "${scratch()}/nesting-${stamp}-loops-${names[i]}.log"
+    c.wrote(fs.write(src, srcs[i]), "write loops ${names[i]}")
+    code = compile_nest_flags(compiler, src, bin, log, "--release")
+    c.eq_int(code, 0, "loops ${names[i]}: the nest compiles with --release")
+    if code == 0 {
+      out = "${scratch()}/nesting-${stamp}-loops-${names[i]}.out"
+      c.eq_int(run_out(bin, [], out) ?? -1, 0, "loops ${names[i]}: the nest runs")
+      c.eq_str(read_text(out), "1\n", "loops ${names[i]}: the innermost body runs once")
+    }
   }
 }
 
