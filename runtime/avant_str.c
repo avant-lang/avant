@@ -220,19 +220,22 @@ char *avant_str_c_arg(const char *s) {
  * garbage, and takes the winner's. A plain store published a young,
  * unpinned object before its pin and raced with another thread's load.
  * gc-lint: holds nothing (its input is C bytes; the result is pinned before any other call). */
-static char *shared_text(char **cell, const char *bytes, size_t n) {
-  char *p = __atomic_load_n(cell, __ATOMIC_ACQUIRE);
+static __attribute__((noinline, cold)) char *shared_text_make(char **cell, const char *bytes, size_t n) {
   char *won = NULL;
-  if (p) {
-    return p;
-  }
-  p = dup_bytes(bytes, n);
+  char *p = dup_bytes(bytes, n);
   avant_pin(p);
   if (__atomic_compare_exchange_n(cell, &won, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     return p;
   }
   avant_unpin(p);
   return won;
+}
+
+/* The text once made: one acquire load (a plain load on x86-64), in
+ * line; the making is out of line. */
+static inline __attribute__((always_inline)) char *shared_text(char **cell, const char *bytes, size_t n) {
+  char *p = __atomic_load_n(cell, __ATOMIC_ACQUIRE);
+  return p ? p : shared_text_make(cell, bytes, n);
 }
 
 static char *empty_str(void) {
