@@ -1,0 +1,26 @@
+// delete_if over a full table whose predicate stores into a key already
+// there through another name (tests/cases/test_hash_walk_tables.av runs
+// it): the store makes no room, so delete_if deletes exactly the entries
+// its predicate said true for, by their numbers. It prints the keys
+// visited and the keys left.
+fn main {
+  h = Hash(String, Int).new()
+  for i in 0..6 {
+    h["k${i}"] = i
+  }
+  g = h
+  seen = ""
+  h.delete_if((k, v) {
+    seen = "${seen}${k} "
+    if k == "k2" {
+      g["k1"] = 100
+    }
+    k == "k0" || k == "k2"
+  })
+  left = ""
+  for k, v in h {
+    left = "${left}${k} "
+  }
+  puts("visited: ${seen}")
+  puts("left: ${left}")
+}

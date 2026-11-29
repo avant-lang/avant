@@ -212,13 +212,34 @@ char *avant_str_c_arg(const char *s) {
   return dup_bytes_at(s, 0, v->len);
 }
 
-/* gc-lint: holds nothing (its input is a C literal; the result is pinned before any other call). */
-static char *empty_str(void) {
-  if (!g_empty) {
-    g_empty = dup_bytes("", 0);
-    avant_pin(g_empty);
+/* A text the runtime makes once and every thread shares (the empty
+ * string, the one-byte strings): the first thread that asks makes it and
+ * pins it, then publishes it by one compare-and-swap with release order,
+ * so another thread sees it only pinned and written (an acquire load);
+ * a thread that loses the race unpins its own copy, which is then
+ * garbage, and takes the winner's. A plain store published a young,
+ * unpinned object before its pin and raced with another thread's load.
+ * gc-lint: holds nothing (its input is C bytes; the result is pinned before any other call). */
+static __attribute__((noinline, cold)) char *shared_text_make(char **cell, const char *bytes, size_t n) {
+  char *won = NULL;
+  char *p = dup_bytes(bytes, n);
+  avant_pin(p);
+  if (__atomic_compare_exchange_n(cell, &won, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return p;
   }
-  return g_empty;
+  avant_unpin(p);
+  return won;
+}
+
+/* The text once made: one acquire load (a plain load on x86-64), in
+ * line; the making is out of line. */
+static inline __attribute__((always_inline)) char *shared_text(char **cell, const char *bytes, size_t n) {
+  char *p = __atomic_load_n(cell, __ATOMIC_ACQUIRE);
+  return p ? p : shared_text_make(cell, bytes, n);
+}
+
+static char *empty_str(void) {
+  return shared_text(&g_empty, "", 0);
 }
 
 /* A string that came from C: a C function's `String` result, a `String`
@@ -559,15 +580,8 @@ char *avant_str_from_byte(avant_int b) {
   if ((uint64_t)(int64_t)b > 255u) {
     avant_trap_byte(b);
   }
-  unsigned idx = (unsigned)b;
-  if (g_byte_str[idx]) {
-    return g_byte_str[idx];
-  }
-  char c = (char)idx;
-  char *p = dup_bytes(&c, 1);
-  avant_pin(p);
-  g_byte_str[idx] = p;
-  return p;
+  char c = (char)(unsigned)b;
+  return shared_text(&g_byte_str[(unsigned)b], &c, 1);
 }
 
 char *avant_str_cat_int(const char *prefix, avant_int n) {

@@ -248,7 +248,13 @@ void avant_gc_unregister_thread(void);
  * without touching the Avant heap, a thread is native:
  * avant_gc_native_begin before it, avant_gc_native_end after (they nest;
  * the end waits while a collection is in progress). Between them the
- * thread must not read or write a heap object it has not pinned. A C call
+ * thread must not read or write a heap object it has not pinned, nor a
+ * slot of its own frame records or handle scopes: another thread's young
+ * collection reads every slot of a native thread and writes each back,
+ * moved or not, so a store into one in between is lost and a load may
+ * read it before the collection has rewritten it. A value the native
+ * code needs is read out of its slot before avant_gc_native_begin, and a
+ * result stored into one after avant_gc_native_end. A C call
  * that blocks without them holds every thread's collection until it
  * returns (and deadlocks if it waits for another Avant thread); under
  * AVANT_GC_VERIFY=1 a collection that has waited AVANT_GC_VERIFY_STALL_MS

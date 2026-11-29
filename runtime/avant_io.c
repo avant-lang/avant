@@ -289,20 +289,27 @@ static char *read_all(FILE *f, size_t *np) {
 }
 
 /* The prelude's file_read: the text, or NULL
- * with avant_sys_errno() telling why. */
-/* gc-lint: holds nothing (the text read is C memory; the path is not read after dup_bytes). */
+ * with avant_sys_errno() telling why. The open runs native too, on a C
+ * copy of the path: an open can block for as long as a read (a FIFO no
+ * writer has opened, a hung network file system), and a thread blocked
+ * while running holds every other thread's collection. */
+/* gc-lint: holds nothing (the path is copied to C memory before anything collects; the text read is C memory). */
 char *avant_sys_read(const char *path) {
   size_t n = 0;
-  char *raw;
-  FILE *f = open_read(path ? path : "");
-  if (!f) {
-    g_sys_errno = errno;
+  char *raw = NULL;
+  char *cpath = strdup(path ? path : "");
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
     return NULL;
   }
   avant_gc_native_begin();
-  raw = read_all(f, &n);
+  FILE *f = open_read(cpath);
+  if (f) {
+    raw = read_all(f, &n);
+  }
   g_sys_errno = raw ? 0 : errno;
   avant_gc_native_end();
+  free(cpath);
   if (!raw) {
     return NULL;
   }
@@ -312,10 +319,16 @@ char *avant_sys_read(const char *path) {
 }
 
 /* The prelude's file_write: the bytes written, or -1 with
- * avant_sys_errno() telling why (opening, writing or closing). */
+ * avant_sys_errno() telling why (opening, writing or closing). The open,
+ * the writes and the close run native (each can block: a FIFO no reader
+ * has opened, a full pipe, a hung network file system), on a C copy of
+ * the path and with the body pinned, so another thread's collection
+ * neither waits for this one nor moves the bytes it writes. */
+/* gc-lint: holds nothing (the body is pinned and the path copied before the native region; nothing here collects). */
 avant_int avant_sys_write(const char *path, const char *body) {
   FILE *f;
   size_t n;
+  int rc = 0;
   if (!body) {
     body = "";
   }
@@ -326,23 +339,34 @@ avant_int avant_sys_write(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = open_file(path ? path : "", "wb");
+  char *cpath = strdup(path ? path : "");
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return -1;
+  }
+  avant_pin((void *)body);
+  avant_gc_native_begin();
+  f = open_file(cpath, "wb");
   if (!f) {
+    rc = -1;
     g_sys_errno = errno;
-    return -1;
+  } else {
+    errno = 0;
+    if (write_all(f, body, n) != 0) {
+      rc = -1;
+      g_sys_errno = errno;
+      fclose(f);
+    } else if (fclose(f) != 0) {
+      rc = -1;
+      g_sys_errno = errno;
+    } else {
+      g_sys_errno = 0;
+    }
   }
-  errno = 0;
-  if (write_all(f, body, n) != 0) {
-    g_sys_errno = errno;
-    fclose(f);
-    return -1;
-  }
-  if (fclose(f) != 0) {
-    g_sys_errno = errno;
-    return -1;
-  }
-  g_sys_errno = 0;
-  return (int32_t)n;
+  avant_gc_native_end();
+  avant_unpin((void *)body);
+  free(cpath);
+  return rc ? -1 : (int32_t)n;
 }
 
 /* An entry point's failure: `fn main: Void |
@@ -625,7 +649,8 @@ static void child_stdin_null(void) {
  * compiler runs: myc-llvm reads all of a non-terminal stdin before
  * its arguments, so an inherited pipe or socket made it hang or take the
  * input as a source file. */
-static void child_exec(const char *path, char **argv, const char *out_path, const char *err_path, int job, int no_stdin, int errfd) {
+static void child_exec(const char *path, char **argv, char **envp, const char *out_path, const char *err_path, int job, int no_stdin,
+                       int errfd) {
   if (job) {
     setpgid(0, 0);
     signal(SIGINT, SIG_DFL);
@@ -646,7 +671,13 @@ static void child_exec(const char *path, char **argv, const char *out_path, cons
   /* The prelude's process_run looks a name without '/' up on PATH; the
    * runtime's internal runs name their programs. */
   if (errfd >= 0) {
-    execvp(path, argv);
+    if (envp) {
+      execvpe(path, argv, envp);
+    } else {
+      execvp(path, argv);
+    }
+  } else if (envp) {
+    execve(path, argv, envp);
   } else {
     execv(path, argv);
   }
@@ -798,12 +829,13 @@ static void job_usage(const struct rusage *ru) {
 
 /* The environment changes of a child, from an Avant Array(String) (NULL or
  * empty: none), made before the fork (no allocation in the child): an entry
- * NAME=VALUE sets NAME, an entry without '=' unsets it. The program is then
+ * NAME=VALUE sets NAME, an entry without '=' unsets it (compose_env makes
+ * the child's whole environment of them). The program is then
  * started directly, never through env(1): env reads any word with '=' before
  * the program as an assignment, so a program whose path holds '=' (a
  * TMPDIR such as .../AVANT_NURSERY=0/...) would not run and env would print
  * the environment instead, with status 0. */
-static char **build_envs(void *env) {
+static char **env_changes(void *env) {
   AvantArray *e = (AvantArray *)env;
   if (!e || e->size <= 0) {
     return NULL;
@@ -811,18 +843,90 @@ static char **build_envs(void *env) {
   return build_argv("", env);
 }
 
-static void child_envs(char **envs) {
-  int32_t i;
-  if (!envs) {
-    return;
+pthread_mutex_t avant_env_mu = PTHREAD_MUTEX_INITIALIZER;
+
+extern char **environ;
+
+/* Whether ENTRY (NAME=VALUE) names the variable an environment change
+ * CH (NAME=VALUE or NAME) names. */
+static int env_same_name(const char *entry, const char *ch) {
+  size_t k = strcspn(ch, "=");
+  return strncmp(entry, ch, k) == 0 && entry[k] == '=';
+}
+
+/* The whole environment of a child with changes of its own (ENVS, from
+ * build_envs: entry 0 unused), made before the fork: this process's
+ * environment, copied under avant_env_mu, less every variable a change
+ * names, then each change that sets one (the last of a name wins). The
+ * child is started with it (execve), so it never calls putenv or
+ * unsetenv between fork and exec: another thread may hold the C
+ * library's environment lock at the fork (a task's process.env_set), and
+ * the child, whose only thread is the forking one, then waited for that
+ * lock forever. NULL when the copy fails (ENOMEM). */
+static char **compose_env(char **envs) {
+  size_t n = 0;
+  size_t m = 0;
+  size_t i;
+  size_t j;
+  size_t o = 0;
+  char **out;
+  avant_gc_lock(&avant_env_mu);
+  while (environ && environ[n]) {
+    n++;
   }
-  for (i = 1; envs[i]; i++) {
-    if (strchr(envs[i], '=')) {
-      putenv(envs[i]);
-    } else {
-      unsetenv(envs[i]);
+  while (envs[m + 1]) {
+    m++;
+  }
+  out = (char **)calloc(n + m + 1, sizeof(char *));
+  if (!out) {
+    pthread_mutex_unlock(&avant_env_mu);
+    return NULL;
+  }
+  for (i = 0; i < n; i++) {
+    int named = 0;
+    for (j = 1; j <= m && !named; j++) {
+      named = env_same_name(environ[i], envs[j]);
+    }
+    if (!named) {
+      if (!(out[o++] = strdup(environ[i]))) {
+        pthread_mutex_unlock(&avant_env_mu);
+        free_argv(out);
+        return NULL;
+      }
     }
   }
+  pthread_mutex_unlock(&avant_env_mu);
+  for (j = 1; j <= m; j++) {
+    int later = 0;
+    size_t q;
+    if (!strchr(envs[j], '=')) {
+      continue;
+    }
+    for (q = j + 1; q <= m && !later; q++) {
+      later = strncmp(envs[q], envs[j], strcspn(envs[j], "=")) == 0 &&
+              (envs[q][strcspn(envs[j], "=")] == '=' || envs[q][strcspn(envs[j], "=")] == 0);
+    }
+    if (!later && !(out[o++] = strdup(envs[j]))) {
+      free_argv(out);
+      return NULL;
+    }
+  }
+  return out;
+}
+
+/* The environment a child is started with when ENV (an Avant
+ * Array(String)) holds changes: NULL when it holds none (the child takes
+ * this process's), and NULL too when the copy fails, which the callers
+ * tell apart by ENV's size. */
+static char **build_envs(void *env) {
+  char **ch = env_changes(env);
+  char **out;
+  if (!ch) {
+    return NULL;
+  }
+  out = compose_env(ch);
+  free_argv(ch);
+  return out;
 }
 
 static int32_t run_child_env(const char *path, void *args, void *env, const char *out_path, const char *err_path, int no_stdin) {
@@ -854,8 +958,7 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
     pid = fork();
     if (pid == 0) {
       start_child(&mask);
-      child_envs(envs);
-      child_exec(path, argv, out_path, err_path, 0, no_stdin, -1);
+      child_exec(path, argv, envs, out_path, err_path, 0, no_stdin, -1);
     }
     wait_begin(pid);
     start_end(&mask);
@@ -931,7 +1034,7 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     if (pid == 0) {
       start_child(&mask);
       close(fds[0]);
-      child_exec(argv[0], argv, out_path, NULL, 0, 0, fds[1]);
+      child_exec(argv[0], argv, NULL, out_path, NULL, 0, 0, fds[1]);
     }
     e = errno;
     wait_begin(pid);
@@ -1033,8 +1136,7 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
       pid = fork();
       if (pid == 0) {
         start_child(&mask);
-        child_envs(envs);
-        child_exec(path, argv, out_path, NULL, 1, 1, -1);
+        child_exec(path, argv, envs, out_path, NULL, 1, 1, -1);
       }
     }
     if (pid > 0) {
@@ -1533,7 +1635,9 @@ char *avant_file_identity(const char *path) {
  * starts. Internal plumbing (the probe cache), no prelude name. */
 void avant_env_set(const char *name, const char *value) {
   if (name && name[0] && value) {
+    avant_gc_lock(&avant_env_mu);
     setenv(name, value, 1);
+    pthread_mutex_unlock(&avant_env_mu);
   }
 }
 
@@ -1560,12 +1664,21 @@ char *avant_env_get(const char *name, int32_t *ok) {
   }
   /* A terminated name (avant_file_exists). */
   name = avant_str_flat(name);
+  /* The value is copied to C memory under the environment's lock: a
+   * setenv on another thread may grow the variables' array meanwhile. */
+  char *c = NULL;
+  avant_gc_lock(&avant_env_mu);
   const char *s = getenv(name);
-  if (!s) {
+  if (s) {
+    c = strdup(s);
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (!c) {
     return NULL;
   }
-  size_t n = strlen(s);
-  char *heap = dup_bytes(s, n);
+  size_t n = strlen(c);
+  char *heap = dup_bytes(c, n);
+  free(c);
   if (ok) {
     *ok = 1;
   }
@@ -1735,11 +1848,31 @@ static int tmp_is_dot(const char *n) {
   return n[0] == '.' && (n[1] == 0 || (n[1] == '.' && n[2] == 0));
 }
 
+/* The listing buffer of a directory below the top one: room for one
+ * entry of the longest name (a 255-byte name takes 280 bytes), so that
+ * the walk's 64 levels fit the 64 KiB signal stack the crash handler runs
+ * on (2 KiB a level overflowed it: a deep private tree faulted the
+ * cleanup again, in a task, and on the main thread overwrote what lies
+ * below the static signal stack). The top level keeps a larger one. */
+#define TMP_DENTS_TOP 2048
+#define TMP_DENTS_SUB 320
+
+static void tmp_empty_with(int fd, int depth, char *buf, long size);
+
+static void tmp_empty_sub(int fd, int depth) {
+  char buf[TMP_DENTS_SUB];
+  tmp_empty_with(fd, depth, buf, (long)sizeof buf);
+}
+
 /* Empties the directory open at fd, depth-first. Deleting while reading
  * can skip entries, so each level re-reads from the start until a pass
  * finds nothing left to delete. */
 static void tmp_empty_dir(int fd, int depth) {
-  char buf[2048];
+  char buf[TMP_DENTS_TOP];
+  tmp_empty_with(fd, depth, buf, (long)sizeof buf);
+}
+
+static void tmp_empty_with(int fd, int depth, char *buf, long size) {
   int again = 1;
   int passes = 0;
   if (depth > 64) {
@@ -1750,7 +1883,7 @@ static void tmp_empty_dir(int fd, int depth) {
     passes++;
     lseek(fd, 0, SEEK_SET);
     for (;;) {
-      long n = syscall(SYS_getdents64, fd, buf, sizeof buf);
+      long n = syscall(SYS_getdents64, fd, buf, size);
       long off = 0;
       if (n <= 0) {
         break;
@@ -1768,7 +1901,7 @@ static void tmp_empty_dir(int fd, int depth) {
         if (errno == EISDIR || errno == EPERM) {
           int sub = openat(fd, d->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
           if (sub >= 0) {
-            tmp_empty_dir(sub, depth + 1);
+            tmp_empty_sub(sub, depth + 1);
             close(sub);
           }
           unlinkat(fd, d->d_name, AT_REMOVEDIR);

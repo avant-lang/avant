@@ -965,9 +965,17 @@ static void splus_copied(uint64_t n_aged, uint64_t n_prom) {
   gc_heap.live += n_aged + n_prom;
 }
 
+/* A root slot's word after the copy, written only when it changes (as a
+ * field's is): the slots of a native thread are read and fixed while
+ * that thread runs C, and a store of the word as it was would undo one
+ * the thread made in between. */
 static void splus_fix_slot(void **slot) {
   int aged = 0;
-  *slot = splus_new_addr(*slot, &aged);
+  void *o = *slot;
+  void *n = splus_new_addr(o, &aged);
+  if (n != o) {
+    *slot = n;
+  }
 }
 
 /* A field's word after the copy:
