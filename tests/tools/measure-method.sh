@@ -29,8 +29,10 @@
 #     a side, and session.txt says there is no warm-up;
 #   loop-warm-up: --warm-up runs it once more;
 #   stop-settled: a task whose runs meet on both sides (each run is fast
-#     or slow in turn, the base slow first and the head fast first) leaves the rotation after round 2 of 4, and is
-#     named; a task whose head is far slower runs every round;
+#     or slow in turn, the base slow first and the head fast first) leaves the rotation at the first round
+#     where the walls it recorded meet (round 2 of 4 on an idle machine), and is named; a task whose head is
+#     far slower runs every round; the round is read from the recorded walls, so a loaded machine, which adds
+#     to each wall what it likes, moves neither the expectation nor the verdict;
 #   stop-exempt: --stop-exempt keeps the meeting task every round;
 #   stop-needs-two: --stop-settled with one side is refused;
 #   hold-longest-first: tools/hold.py on two nodes, unpinned, takes the
@@ -168,14 +170,42 @@ say loop-no-warm-up $? "rc=$rc runs $(cat "$lp/base.apart" 2>/dev/null | wc -l);
 loop warm 2 --warm-up Fake::Apart; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.apart")" = 3 ] && grep -qx 'rounds: 2 (after one unmeasured warm-up of every row)' "$lp/warm/session.txt"
 say loop-warm-up $? "rc=$rc runs $(cat "$lp/base.apart" 2>/dev/null | wc -l)"
+# The round after which a fake task's rows leave the rotation, read from the walls the runs recorded: the first
+# round whose runs so far, on each side, have ranges that meet (the rule of tools/rounds.py's settled, one layout);
+# 0 when none of the first N - 1 rounds does (the last round is never followed by a decision). The fakes sleep
+# for fixed times, but the wall a run records is the sleep plus whatever the machine's load adds, so the case
+# does not expect a round: it expects the loop to leave at the round the recorded walls allow, whatever the
+# load made of them (on an idle machine that is round 2 for Fake::Meets and none for Fake::Apart).
+leave_round() { # DIR SLUG N
+  r=1; blo=; bhi=; hlo=; hhi=
+  while [ $r -lt "$3" ]; do
+    bw=$(awk -F'\t' '$1 == "wall_ns" { print $2 }' "$1/raw/round-$r/base--$2.run" 2>/dev/null)
+    hw=$(awk -F'\t' '$1 == "wall_ns" { print $2 }' "$1/raw/round-$r/head--$2.run" 2>/dev/null)
+    [ -n "$bw" ] && [ -n "$hw" ] || break
+    { [ -z "$blo" ] || [ "$bw" -lt "$blo" ]; } && blo=$bw
+    { [ -z "$bhi" ] || [ "$bw" -gt "$bhi" ]; } && bhi=$bw
+    { [ -z "$hlo" ] || [ "$hw" -lt "$hlo" ]; } && hlo=$hw
+    { [ -z "$hhi" ] || [ "$hw" -gt "$hhi" ]; } && hhi=$hw
+    if [ "$hlo" -le "$bhi" ] && [ "$hhi" -ge "$blo" ]; then echo "$r"; return; fi
+    r=$((r + 1))
+  done
+  echo 0
+}
+# stop_case SLUG COUNTFILE: the loop ran the task's rows up to the round it left at (all 4 when the walls never
+# met) and said so, and no round after it.
+stop_case() {
+  lr=$(leave_round "$lp/stop" "$1" 4); e=$lr; [ "$lr" = 0 ] && e=4
+  [ "$(wc -l < "$lp/$2" 2>/dev/null)" = "$e" ] && [ -e "$lp/stop/raw/round-$e/head--$1.run" ] \
+    && { [ "$e" = 4 ] || [ ! -e "$lp/stop/raw/round-$((e + 1))/head--$1.run" ]; } \
+    && { [ "$lr" = 0 ] || grep "^round $lr: settled, leaving the rotation: " "$lp/stop/session.txt" | grep -Eq "base--$1( .*)? head--$1( |\$)"; } \
+    && { [ "$lr" != 0 ] || ! grep -q "settled, leaving the rotation: .*$1" "$lp/stop/session.txt"; }
+}
 loop stop 4 --stop-settled; rc=$?
-[ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.meets")" = 2 ] && [ "$(wc -l < "$lp/head.apart")" = 4 ] \
-  && grep -q 'round 2: settled, leaving the rotation: base--fake_meets head--fake_meets' "$lp/stop/session.txt" \
-  && [ -e "$lp/stop/raw/round-2/head--fake_meets.run" ] && [ ! -e "$lp/stop/raw/round-3/head--fake_meets.run" ] && [ -e "$lp/stop/raw/round-4/head--fake_apart.run" ] \
+[ $rc -eq 0 ] && stop_case fake_meets base.meets && stop_case fake_apart head.apart \
   && grep -q '^stop: a row whose verdict is settled' "$lp/stop/session.txt"
-say stop-settled $? "rc=$rc meets $(cat "$lp/base.meets" 2>/dev/null | wc -l) apart $(cat "$lp/head.apart" 2>/dev/null | wc -l); $(grep settled "$lp/stop/session.txt" 2>/dev/null)"
+say stop-settled $? "rc=$rc meets left at $(leave_round "$lp/stop" fake_meets 4) ran $(cat "$lp/base.meets" 2>/dev/null | wc -l), apart left at $(leave_round "$lp/stop" fake_apart 4) ran $(cat "$lp/head.apart" 2>/dev/null | wc -l); $(grep settled "$lp/stop/session.txt" 2>/dev/null)"
 loop exempt 4 --stop-settled --stop-exempt Fake::Meets; rc=$?
-[ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.meets")" = 4 ] && ! grep -q 'leaving the rotation' "$lp/exempt/session.txt"
+[ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.meets")" = 4 ] && ! grep -q 'leaving the rotation: .*fake_meets' "$lp/exempt/session.txt"
 say stop-exempt $? "rc=$rc meets $(cat "$lp/base.meets" 2>/dev/null | wc -l)"
 $R langarena --rounds 2 --run-js "$lp/run.js" --out "$lp/one" --side base="$lp/base" --layouts 0 --allow-governor --stop-settled < /dev/null > "$lp/one.log" 2>&1; rc=$?
 [ $rc -ne 0 ] && grep -q 'stop-settled needs two sides' "$lp/one.log"
