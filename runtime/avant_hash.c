@@ -1626,6 +1626,17 @@ static int needs_grow(const AvantHash *h) {
   return h->used >= fill_max(h->cap);
 }
 
+/* A set into a full table at the slot ceiling, whose growth would not
+ * compact it, traps before its lookup, as it did when a set made room
+ * first: the table can take no other entry (a store into a key already
+ * there is refused with it at that one size, two to the thirtieth). */
+static inline void put_ceiling(const AvantHash *h) {
+  if (__builtin_expect(h->cap >= AVANT_HASH_SLOTS_MAX, 0) && needs_grow(h) &&
+      h->size > fill_max(h->cap) - fill_max(h->cap) / 4) {
+    avant_trap_size(AVANT_SIZE_HASH);
+  }
+}
+
 /* The value of KEY, inserted holding zero when absent (*found 0, else 1;
  * found may be NULL). GROW_FIRST: the call is a set (a String key it
  * finds is replaced by the one given). Room is made only when the key is
@@ -1672,6 +1683,9 @@ static void *put_ik(AvantHash *h, avant_int key, int32_t *found, int grow_first)
     return g_hash_scratch;
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = hash_int(key, h->seed);
   /* The key is looked up before any growth, a set's too: a store into a
    * key already there never grows or compacts the table, whose entry
@@ -1744,6 +1758,9 @@ static void *put_sk(AvantHash *h, const char *key, int32_t *found, int grow_firs
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   size_t n = avant_str_n(key);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = hash_bytes(key, n, h->seed);
   /* Looked up before any growth, as put_ik. */
   if (find_bytes(h, key, n, hv, &e, &pos)) {
@@ -1923,8 +1940,10 @@ static void *put_xk(AvantHash *h, const char *k, int32_t *found, int grow_first)
     avant_trap_text("a Hash with a struct key was used before it was created");
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = xkey_hash(h, k);
-  (void)grow_first;
   /* Looked up before any growth, as put_ik. */
   if (find_struct(h, k, hv, &e, &pos)) {
     if (found) {
@@ -2365,8 +2384,10 @@ static void *put_uk(AvantHash *h, const char *k, int32_t *found, int grow_first)
   probe_guard(h, AVANT_FROZEN_HASH_STORE);
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &h);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = ukey_hash(&h, k);
-  (void)grow_first;
   /* Looked up before any growth, as put_ik. */
   if (find_user(&h, k, hv, &e, &pos)) {
     if (found) {
