@@ -31,6 +31,8 @@
 # C' of tools/letters.sh), which also builds the driver; GEN_JOBS, the
 # programs checked at once (default: LEDGER_CPUS when ledger run granted
 # CPUs, else 4); GEN_KEEP=1 keeps every program's directory;
+# GEN_DRIVER_COMPILER and GEN_DRIVER_ROOT, the compiler and the AVANT_ROOT
+# the driver is built with (default: GEN_COMPILER and the environment's);
 # GEN_RUN_VMEM_KB, each run's address-space limit in KiB (default 8 GiB;
 # 0 for none, as a runtime built with a sanitizer needs); GEN_STRESS16=0
 # leaves out the sixth side (the suite's fixed sample does).
@@ -58,7 +60,15 @@ fi
 jobs=${GEN_JOBS:-${LEDGER_CPUS:-4}}
 mkdir -p "$out" || exit 2
 out=$(realpath -m "$out")
-"$compiler" compile tests/gen/gendiff.av "$out/gendiff" --release > "$out/build.log" 2>&1 || {
+# The driver itself is built by GEN_DRIVER_COMPILER with GEN_DRIVER_ROOT as
+# its AVANT_ROOT when they are set: a planted compiler or runtime under test
+# then reaches only the generated programs, not the program judging them.
+driver_compiler=${GEN_DRIVER_COMPILER:-$compiler}
+if [ -n "${GEN_DRIVER_ROOT:-}" ]; then
+  AVANT_ROOT=$GEN_DRIVER_ROOT "$driver_compiler" compile tests/gen/gendiff.av "$out/gendiff" --release > "$out/build.log" 2>&1
+else
+  "$driver_compiler" compile tests/gen/gendiff.av "$out/gendiff" --release > "$out/build.log" 2>&1
+fi || {
   echo "gen-diff: the driver does not build: $out/build.log"; exit 2
 }
 AVANT_COMPILER=$compiler "$out/gendiff" diff "$n" "$seed" "$out" "$jobs" < /dev/null > "$out/diff.log" 2>&1
