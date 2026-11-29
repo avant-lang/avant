@@ -766,7 +766,14 @@ pub fn (lw: MirLower) walk_reorder_check(h: Int, op: Int, loc: Location) {
 // change is tested against the array's freeze here, at the call, under
 // the verb's own name (frozen_check, above).
 pub fn mir_verb_frozen_op(callee: String): Int {
-  array_verb_frozen_op(array_verb_of_template(callee))
+  verb = array_verb_of_template(callee)
+  if verb == "try_delete_at" {
+    // The runtime's own name for it (frozen_op 14), so that a trap names
+    // the method the program called rather than the delete_at it shares
+    // its effects with.
+    return 14
+  }
+  array_verb_frozen_op(verb)
 }
 
 pub fn (lw: MirLower) verb_frozen_check(e: Expr, args: Array(MOperand)) {

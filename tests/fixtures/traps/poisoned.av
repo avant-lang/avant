@@ -1,0 +1,29 @@
+// A task that traps while it holds a mutex poisons it: the main thread's
+// next `with` stops the program at its site.
+import std.sync
+
+struct Acc {
+  n: Int
+}
+
+fn pick(xs: Array(Int), i: Int): Int {
+  xs[i]
+}
+
+fn main {
+  xs = [1, 2, 3]
+  m = sync.Mutex(Acc).new(Acc { n: 0 })
+  h = spawn {
+    m.with (acc) {
+      acc.n = pick(xs, 4)
+    }
+    0
+  }
+  if r = h.join() {
+    puts(r)
+  } else e {
+    puts("the task failed")
+  }
+  n = m.with (acc) { acc.n }
+  puts(n)
+}
