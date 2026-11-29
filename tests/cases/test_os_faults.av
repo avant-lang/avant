@@ -107,13 +107,16 @@ fn test_main(c: Checks) {
   wants: Array(String) = []
   // An instrumented runtime maps its sanitizer's shadow, terabytes of
   // address space: the address-space limit's rows are for the plain one.
+  // So is the process limit's: the sanitizer's own leak check needs a
+  // thread at the exit, and under one process it ends the program its
+  // own way (status 0 after the trap's line, under the address runtime).
   sanitized = (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0
   for l in text.split("\n") {
     if l.size == 0 || l[0] == 35 {
       continue
     }
     f = l.split("\t")
-    if f.size == 3 && !(sanitized && f[1].starts_with("real:as=")) {
+    if f.size == 3 && !(sanitized && (f[1].starts_with("real:as=") || f[1] == "real:nproc=1")) {
       ops.push(f[0])
       rules.push(f[1])
       wants.push(f[2])

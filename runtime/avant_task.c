@@ -522,9 +522,24 @@ static void pool_kick(void) {
   }
   if (pool_threads < pool_limit) {
     pthread_t th;
+    int err;
     AVANT_CHAOS_POINT(14);
-    if (pthread_create(&th, NULL, worker_main, NULL) != 0) {
-      die_task("pool thread");
+    err = pthread_create(&th, NULL, worker_main, NULL);
+    if (err != 0) {
+      /* The system starts no thread now (a process limit, a
+       * container's pids.max, no memory for a stack): the pool goes on
+       * with the threads it has, which is at least one (ensure_pool);
+       * the queued task waits for one of them to be free, as past the
+       * limit, and the next kick tries to start a thread again. The
+       * program is told once. */
+      if (!pool_warned) {
+        pool_warned = 1;
+        fprintf(stderr,
+                "avant runtime: the task pool cannot start another thread (%s); it goes on with its %ld threads, "
+                "a queued task waits for one of them to be free, and a thread is tried again when one is needed\n",
+                strerror(err), pool_threads);
+      }
+      return;
     }
     AVANT_CHAOS_POINT(15);
     pthread_detach(th);
@@ -635,6 +650,119 @@ void avant_task_wait_begin(void) {
 
 void avant_task_wait_end(void) {
   pool_resume();
+}
+
+/* A call of a `fun blocking` (compiler/mir/lower_ffi.av): the generated
+ * code pins the call's heap arguments, then calls avant_blocking_begin,
+ * the C function, avant_blocking_end, and unpins. Between begin and end
+ * the thread is native: other threads' collections go on without it
+ * (they find it native and never wait for it), so the C function may
+ * block for as long as it likes, or wait for another thread that needs a
+ * collection (a C library's own thread calling back into Avant). In a
+ * task it also stops counting as running in the pool, as a gate's wait
+ * does, so a queued task starts at once; the end waits for a run before
+ * the task goes on. What C reads of the heap meanwhile is only what the
+ * pins keep in place: the arguments and an array's or a Buf's elements.
+ * g_blocking is 1 while the thread is native inside such a call, so that
+ * a C callback running on this thread inside it (C calling back before
+ * it returns) rejoins the collector first (avant_blocking_cb_enter). No
+ * lock may be held across the pair. */
+static __thread int g_blocking;
+
+void avant_blocking_begin(void) {
+  pool_block();
+  AVANT_CHAOS_POINT(12);
+  g_blocking = 1;
+  avant_gc_native_begin();
+}
+
+void avant_blocking_end(void) {
+  avant_gc_native_end();
+  g_blocking = 0;
+  AVANT_CHAOS_POINT(13);
+  pool_resume();
+}
+
+/* A blocking call's pins: avant_blocking_mark before them, then
+ * avant_blocking_pin for each heap argument (with_buf: an Array's or a
+ * Buf's element buffer too, its first word, which C reads in place), and
+ * avant_blocking_release(mark) after the call gives back every pin taken
+ * since the mark. The pinned values are kept on a thread-local stack the
+ * collector does not read: a pinned object never moves and the pins are
+ * roots, so the stack holds them as C would. Kept apart from the
+ * generated code's locals so that nothing of the call's arguments is
+ * read from the frame record while the thread is native (another thread's
+ * collection rewrites those slots). A value that is not a heap object (a
+ * literal string, NULL) takes no pin. */
+static __thread void **g_bpins;
+static __thread int32_t g_bpin_n;
+static __thread int32_t g_bpin_cap;
+
+int32_t avant_blocking_mark(void) {
+  return g_bpin_n;
+}
+
+static void bpin_push(void *p) {
+  if (g_bpin_n == g_bpin_cap) {
+    int32_t cap = g_bpin_cap ? g_bpin_cap * 2 : 16;
+    void **np = (void **)realloc(g_bpins, (size_t)cap * sizeof(void *));
+    if (!np) {
+      die_task("out of memory");
+    }
+    g_bpins = np;
+    g_bpin_cap = cap;
+  }
+  g_bpins[g_bpin_n++] = p;
+}
+
+/* gc-lint: holds nothing (the values are pinned before they are kept, and a pin is a root). */
+void avant_blocking_pin(void *obj, int32_t with_buf) {
+  if (!obj) {
+    return;
+  }
+  avant_pin(obj);
+  bpin_push(obj);
+  if (with_buf) {
+    void *buf = *(void **)obj;
+    if (buf) {
+      avant_pin(buf);
+      bpin_push(buf);
+    }
+  }
+}
+
+/* gc-lint: holds nothing (the pins given back are the collector's). */
+void avant_blocking_release(int32_t mark) {
+  while (g_bpin_n > mark) {
+    avant_unpin(g_bpins[--g_bpin_n]);
+  }
+}
+
+/* A C callback's first act in a program that declares a blocking `fun`,
+ * before the thunk opens its frame: when C calls back on a thread that is
+ * native inside a blocking call, the thread rejoins the collector (it
+ * waits while a collection runs) and 1 is returned, so that
+ * avant_blocking_cb_leave makes it native again when the callback
+ * returns to C; otherwise nothing changes and 0 is returned (a thread C
+ * started is returned to running by the callback's frame, as before).
+ * The callback's arguments come from C, which holds no heap address the
+ * pins do not keep in place, so nothing the thunk holds moves while it
+ * waits here. */
+int32_t avant_blocking_cb_enter(void) {
+  if (!g_blocking) {
+    return 0;
+  }
+  g_blocking = 0;
+  avant_gc_native_end();
+  return 1;
+}
+
+void avant_blocking_cb_leave(int32_t was) {
+  if (!was) {
+    return;
+  }
+  g_blocking = 1;
+  avant_gc_native_begin();
 }
 
 /* The program's one chosen thread count: --avant-threads=N, which the
@@ -947,9 +1075,31 @@ static void ensure_pool(void) {
   AVANT_CHAOS_POINT(2);
   for (i = 0; i < n; i++) {
     pthread_t th;
+    int err;
     AVANT_CHAOS_POINT(14);
-    if (pthread_create(&th, NULL, worker_main, NULL) != 0) {
-      die_task("pool thread");
+    err = pthread_create(&th, NULL, worker_main, NULL);
+    if (err != 0) {
+      /* The system starts no more threads now. With some started, the
+       * pool goes on with them (pool_kick tries again when it needs one);
+       * with none, no task could ever run: a trap. */
+      AVANT_CHAOS_POINT(0);
+      avant_gc_lock(&pool_mu);
+      AVANT_CHAOS_POINT(1);
+      pool_threads -= n - i;
+      pool_starting -= n - i;
+      if (i == 0) {
+        /* Started again by the next spawn, if a trap recovered (an HTTP
+         * handler's request fails, the program goes on). */
+        pool_started = 0;
+      }
+      AVANT_CHAOS_POINT(2);
+      pthread_mutex_unlock(&pool_mu);
+      if (i == 0) {
+        char what[160];
+        snprintf(what, sizeof what, "cannot start a thread for the task pool: %s", strerror(err));
+        avant_trap_text(what);
+      }
+      break;
     }
     AVANT_CHAOS_POINT(15);
     pthread_detach(th);
@@ -1868,17 +2018,19 @@ uint64_t avant_gate_new(void) {
 /* The lock past the fast path, without noting it held (the caller does):
  * spins, then parks until it takes it; 1 when the gate is poisoned. *objp
  * is the object, rooted by the caller (it is read again after each native
- * wait). A task that waited here gets a run again before it returns
- * (pool_resume). */
+ * wait). A task that parked here (or in a gate's wait before it) gets a run
+ * again (pool_resume) before it tries the lock again, so it never holds the
+ * lock while it waits for a run: the tasks that park behind a lock wait
+ * for a holder that runs. */
 static int gate_lock_park(void **objp, uint64_t off) {
   for (;;) {
+    pool_resume();
     uint64_t *w = gate_word(*objp, off);
     uint64_t v;
     uint64_t id;
     GateBucket *b;
     GateEnt *e;
     if (gate_spin_lock(w)) {
-      pool_resume();
       return 0;
     }
     v = __atomic_load_n(w, __ATOMIC_RELAXED);
@@ -1895,7 +2047,6 @@ static int gate_lock_park(void **objp, uint64_t off) {
         AVANT_CHAOS_POINT(7);
         pthread_mutex_unlock(&b->mu);
         AVANT_CHAOS_POINT(5);
-        pool_resume();
         return (v & GATE_POISON) != 0;
       }
       pthread_mutex_unlock(&b->mu);
@@ -1913,7 +2064,6 @@ static int gate_lock_park(void **objp, uint64_t off) {
       gate_settle(b, e, w);
       pthread_mutex_unlock(&b->mu);
       AVANT_CHAOS_POINT(5);
-      pool_resume();
       return 1;
     }
     AVANT_CHAOS_POINT(6);
@@ -2202,12 +2352,12 @@ void avant_gate_wait(void *obj, uint64_t off) {
   AVANT_CHAOS_POINT(5);
   pthread_mutex_unlock(&b->mu);
   AVANT_CHAOS_POINT(5);
-  /* The lock again (pool_resume at its end); a poisoned gate's waiter
-   * is not told here: the next `with` is. */
+  /* A run first, then the lock again: the lock is never held while its
+   * taker waits for a run (gate_lock_park). A poisoned gate's waiter is
+   * not told here: the next `with` is. */
+  pool_resume();
   if (!gate_try(gate_word(obj, off))) {
     (void)gate_lock_park(&obj, off);
-  } else {
-    pool_resume();
   }
 }
 

@@ -13,16 +13,17 @@
 #   trap TEXT the program ends with status 1 and TEXT on stderr
 # Every row must also end within its time, not by a signal, with no
 # descriptor left open, and (but for a real limit) with the fault made.
-# Left out, until it is fixed: a thread the task pool cannot start (`thread:EAGAIN`, ENOMEM,
-# EPERM, and `real:nproc=1` for tasks), which ends the program by abort()
-# with the line `avant runtime: pool thread`, even when the pool has a
-# thread already; and the heap's address range refused (`mmap:ENOMEM` of
+# A thread the task pool cannot start: with no thread started yet the
+# program ends with the trap below; with one or more started (the fault
+# from the second thread on) it goes on with those (the rows at the end).
+# Left out: the heap's address range refused (`mmap:ENOMEM` of
 # 1 MiB or more from the first call, `real:as=1073741824`), which ends it
 # by abort() with `avant runtime: cannot reserve the heap's address range
 # (1 GiB minimum)` before main: both a fatal error, not yet a trap. The
 # tasks under a 4 GiB address-space limit meet the first of them now and
 # then under the stress and verify modes (the heap's reservation leaves
-# too little room for the pool threads' stacks), so their row waits too.
+# too little room for the pool threads' stacks: the pool's first thread
+# meets the trap below), so their row waits too.
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -439,3 +440,22 @@ alloc	real:nofile=10	= alloc: ok 200 blocks 209715200 bytes
 alloc	real:nofile=12	= alloc: ok 200 blocks 209715200 bytes
 alloc	real:as=4294967296	= alloc: ok 200 blocks 209715200 bytes
 read	real:as=4294967296	= read: ok 100000 bytes
+tasks	thread:EAGAIN	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
+tasks	thread:ENOMEM	trap avant runtime: cannot start a thread for the task pool: Cannot allocate memory
+tasks	thread:EPERM	trap avant runtime: cannot start a thread for the task pool: Operation not permitted
+tasks	thread:EAGAIN:2+	= tasks: ok 1799986
+tasks	thread:ENOMEM:2+	= tasks: ok 1799986
+tasks	thread:EAGAIN:3+	= tasks: ok 1799986
+spawn-run	thread:EAGAIN	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
+spawn-run	thread:ENOMEM	trap avant runtime: cannot start a thread for the task pool: Cannot allocate memory
+spawn-run	thread:EPERM	trap avant runtime: cannot start a thread for the task pool: Operation not permitted
+spawn-run	thread:EAGAIN:2+	= spawn-run: [ok exit 1][ok exit 2][ok exit 3][ok exit 4]
+spawn-run	thread:ENOMEM:2+	= spawn-run: [ok exit 1][ok exit 2][ok exit 3][ok exit 4]
+spawn-run	thread:EAGAIN:3+	= spawn-run: [ok exit 1][ok exit 2][ok exit 3][ok exit 4]
+http	thread:EAGAIN	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable
+http	thread:ENOMEM	trap avant runtime: cannot start a thread for the task pool: Cannot allocate memory
+http	thread:EPERM	trap avant runtime: cannot start a thread for the task pool: Operation not permitted
+http	thread:EAGAIN:2+	= http: ok served: 200 200 200
+http	thread:ENOMEM:2+	= http: ok served: 200 200 200
+http	thread:EAGAIN:3+	= http: ok served: 200 200 200
+tasks	real:nproc=1	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable

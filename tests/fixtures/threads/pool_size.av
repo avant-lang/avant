@@ -25,28 +25,28 @@ fn main: Int {
     }
     sync.set_pool_size(n)
     puts(sync.pool_size())
-    running = sync.Mutex(Int).new(0)
-    most = sync.Mutex(Int).new(0)
+    // The bodies running at once, counted under a C mutex (tally_new,
+    // below), not a sync.Mutex: a body parked on a Mutex gives its run
+    // back, by design, so a count kept under one would count a body
+    // that waits for it as running, and could exceed the bound.
+    t = tally_new()
     work: Array(Int) = []
     for i in 0..12 {
       work.push(i)
     }
     _ = work.parallel (w) {
-      now = running.with (r) {
-        r += 1
-        r
-      }
-      most.with (m) {
-        if now > m {
-          m = now
-        }
-      }
+      tally_enter(t)
       wait: UInt32 = 20000
       _ = c.usleep(wait)
-      running.with (r) { r -= 1 }
+      tally_leave(t)
       w
     }
-    top = most.with (m) { m }
+    top = t.most
+    // The most at once is read after every body ended, so no lock is
+    // needed for it. (The lines above keep the line numbers of the
+    // traps below, which the run goldens and the test name, as they
+    // were before the count moved to C memory: the trap lines below
+    // are where they were.)
     puts("most at once ${top}")
     return 0
   }
@@ -68,3 +68,41 @@ fn main: Int {
 
 // Imported last, so no line the goldens name moves.
 import std.process
+
+// A count under a C mutex, in C memory: the layout's first five words
+// are a glibc pthread_mutex_t (calloc's zeroes are an unlocked one),
+// then the bodies running and the most at once. A body waiting for
+// this mutex holds its run, as a running body does.
+lib cm {
+  struct Tally {
+    mu0: Int
+    mu1: Int
+    mu2: Int
+    mu3: Int
+    mu4: Int
+    running: Int
+    most: Int
+  }
+  fun calloc(n: Int, size: Int): Ptr(Tally)
+  fun pthread_mutex_lock(m: Ptr(Tally)): Int32
+  fun pthread_mutex_unlock(m: Ptr(Tally)): Int32
+}
+
+fn tally_new: Ptr(Tally) {
+  cm.calloc(1, Tally.size)
+}
+
+fn tally_enter(t: Ptr(Tally)) {
+  _ = cm.pthread_mutex_lock(t)
+  t.running += 1
+  if t.running > t.most {
+    t.most = t.running
+  }
+  _ = cm.pthread_mutex_unlock(t)
+}
+
+fn tally_leave(t: Ptr(Tally)) {
+  _ = cm.pthread_mutex_lock(t)
+  t.running -= 1
+  _ = cm.pthread_mutex_unlock(t)
+}

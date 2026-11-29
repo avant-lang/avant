@@ -152,11 +152,13 @@ pub fn (lw: MirLower) carray_mty(t: Ty, loc: Location): Int {
 // `ptr`, the address of a `#cb` thunk); the first binding of a C name
 // declares it, a call through another binding carries its own signature.
 // The class is the call table's for the C name, else `collects`;
-// a function that takes a callback always collects.
+// a function that takes a callback always collects, and so does one
+// declared `fun blocking` (lower_blocking_call).
 pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
   b = lw.lw_b
   zero = b.c_i32(0)
   if cs = lw.lw_syms.find_cfun(e.lib_name, e.callee) {
+    blocking = cs.blocking
     ps: Array(Int) = []
     has_cb = false
     for param in cs.params {
@@ -186,8 +188,13 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
     // The `&x` arguments: a cell in the frame per argument, read back
     // into x after the call.
     cells: Array(Int) = []
+    cells_via: Array(Int) = []
     outs: Array(Expr) = []
     out_ks: Array(Int) = []
+    // A blocking call's structs by value that hold strings (their copies'
+    // locals), whose strings are pinned with the arguments.
+    agg_pins: Array(Int) = []
+    agg_tys: Array(Ty) = []
     i = 0
     while i < e.args.size && i < ps.size {
       a = e.args[i]
@@ -195,12 +202,23 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       if cs.params[i].is_fn() {
         o = lw.cb_pointer(a, cs.params[i])
       } else if a.kind == ex_unary && a.op == tk_amp {
-        cell = lw.out_cell(a, cs.params[i], ps[i])
+        via = blocking && b.types.traced(lw.lw_m.types.pointee(ps[i]))
+        cell = 0
+        if via {
+          cell = lw.out_cell_native(a, cs.params[i], ps[i])
+        } else {
+          cell = lw.out_cell(a, cs.params[i], ps[i])
+        }
         if lw.failed() {
           return zero
         }
         if x = a.inner {
           cells.push(cell)
+          if via {
+            cells_via.push(ps[i])
+          } else {
+            cells_via.push(-1)
+          }
           outs.push(x)
           ck = 0
           if inner = cs.params[i].inner {
@@ -209,7 +227,11 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
           out_ks.push(ck)
         }
         lw.at(a.loc)
-        o = lw.tmp(ps[i], b.rv_addr_raw(b.pl(cell)))
+        if via {
+          o = b.copy_local(lw.native_cell_ptr(cell, ps[i]))
+        } else {
+          o = lw.tmp(ps[i], b.rv_addr_raw(b.pl(cell)))
+        }
       } else {
         o = lw.lower_expr(a)
         if t = a.ty {
@@ -227,7 +249,9 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         // A runtime entry reads a string's length from its header, so it
         // gets the flat form whoever declares it (a program's own lib
         // block may bind one): a view's bytes in place have no header.
-        rt_entry = cs.runtime || e.callee.starts_with("avant_")
+        // A blocking call's string is pinned for the call, and a pin
+        // holds an object's start: the flat form too.
+        rt_entry = cs.runtime || e.callee.starts_with("avant_") || blocking
         if lw.c_ret_string(cs.params[i]) && !(cs.runtime && b.module.rt.class_of(e.callee) == mcc_never) {
           o = lw.c_string_arg(o, ps[i], rt_entry)
         } else if cs.params[i].is_struct() && lw.has_c_strings(cs.params[i], 0) {
@@ -237,12 +261,19 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
           cp = b.temp(ps[i])
           b.assign(b.pl(cp), b.rv_use(b.copy_local(sv)))
           lw.c_strings_out_in(b.pl(cp), cs.params[i], rt_entry, a.loc, 0)
+          if blocking {
+            agg_pins.push(cp)
+            agg_tys.push(cs.params[i])
+          }
           o = b.copy_local(cp)
         }
         // A reference the C function holds, or an aggregate the emitter
         // passes by the C ABI (its C ABI lowering), is a bare local of the call.
+        // A blocking call's own: a fresh local, written before the thread
+        // turns native (a program's variable is a root slot the call
+        // would read while it is native).
         k = b.types.kind(ps[i])
-        if (b.types.traced(ps[i]) || k == mk_agg) && mir_bare_copy(o) < 0 {
+        if (b.types.traced(ps[i]) || k == mk_agg) && (mir_bare_copy(o) < 0 || blocking) {
           lw.at(a.loc)
           o = lw.tmp(ps[i], b.rv_use(o))
         }
@@ -276,6 +307,15 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
     if has_cb {
       b.module.externs[x].cls = mcc_collects
     }
+    mark = -1
+    if blocking {
+      nops: Array(MOperand) = []
+      mark = b.temp(mt_i32)
+      b.call(mark, "avant_blocking_mark", nops)
+      lw.blocking_pins(cs, ps, args, agg_pins, agg_tys, e.loc)
+      nops1: Array(MOperand) = []
+      b.call(-1, "avant_blocking_begin", nops1)
+    }
     dest = -1
     if ret != mt_void {
       dest = b.temp(ret)
@@ -284,8 +324,33 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
     if b.module.externs[x].sig != sig {
       st.sig = sig
     }
+    if blocking {
+      // From avant_blocking_begin to avant_blocking_end the thread is
+      // native: another thread's collection reads and rewrites the frame
+      // record's root slots meanwhile, so nothing between them may read
+      // or write one. The C call is marked as one that does not collect
+      // (verify_core.av's rule for a call with pinned arguments), and so
+      // are begin and end: no local is a root slot for them, the
+      // arguments are pinned (and pins are roots), and no slot is
+      // reloaded or cleared between them. The result goes into a local of
+      // its own once the thread is back, and the release that follows is
+      // the collecting call: every slot is read again after it, when a
+      // collection that ran during the call (or in a callback it made)
+      // has rewritten them.
+      st.pinned_args = true
+      st.collects = false
+      lw.at(e.loc)
+      nops2: Array(MOperand) = []
+      b.call(-1, "avant_blocking_end", nops2)
+      if dest >= 0 {
+        d2 = b.temp(ret)
+        b.assign(b.pl(d2), b.rv_use(b.copy_local(dest)))
+        dest = d2
+      }
+      b.call(-1, "avant_blocking_release", lw.one(b.copy_local(mark)))
+    }
     for k in 0..cells.size {
-      lw.out_back(cells[k], outs[k], out_ks[k], e.loc)
+      lw.out_back(cells[k], outs[k], out_ks[k], cells_via[k], e.loc)
     }
     if dest < 0 {
       return zero
@@ -336,9 +401,101 @@ pub fn (lw: MirLower) out_cell(a: Expr, pt: Ty, pty: Int): Int {
   0
 }
 
+// `&x` of a pointer passed to a blocking call: C writes the pointer
+// while the thread is native, when another thread's collection may read
+// and rewrite the frame record's root slots, so the cell is a plain word
+// of the frame outside the record (an Int's room: a pointer's), reached
+// through its address (native_cell_ptr). The word's local is returned.
+// What C writes there is C's, read back after the call.
+pub fn (lw: MirLower) out_cell_native(a: Expr, pt: Ty, pty: Int): Int {
+  b = lw.lw_b
+  if x = a.inner {
+    v = lw.lower_expr(x)
+    if lw.failed() {
+      return 0
+    }
+    lw.at(a.loc)
+    word = b.temp(mt_u64)
+    b.assign(b.pl(word), b.rv_use(b.c_u64(0)))
+    p = lw.native_cell_ptr(word, pty)
+    b.assign(b.deref(b.pl(p)), b.rv_use(v))
+    return word
+  }
+  lw.refuse(a.loc, "&x without a local")
+  0
+}
+
+// The address of out_cell_native's word as the parameter's pointer type
+// pty, in a new local: made where it is used, so no pointer to the word
+// lives across the call.
+pub fn (lw: MirLower) native_cell_ptr(word: Int, pty: Int): Int {
+  b = lw.lw_b
+  raw = lw.tmp(b.types.ptr_to(mt_u64), b.rv_addr_raw(b.pl(word)))
+  up = lw.tmp(mt_ptr, b.rv_cast(raw, mt_ptr))
+  lw.hold(lw.tmp(pty, b.rv_cast(up, pty)), pty)
+}
+
+// A blocking call's pins, given back together after the call
+// (avant_blocking_release, to the mark taken before them): every heap
+// argument (a String or Bytes in its flat form, a class object, an array,
+// a hash, a Buf; an array's and a Buf's element buffer too), and the
+// strings of a struct passed by value. C memory (a Ptr, a callback's
+// address) takes none.
+pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOperand), aggs: Array(Int), agg_tys: Array(Ty), loc: Location) {
+  b = lw.lw_b
+  f = "avant_blocking_pin"
+  i = 0
+  while i < args.size && i < cs.params.size {
+    pt = cs.params[i]
+    if !pt.is_fn() && b.types.is_refkind(ps[i]) {
+      wb = 0
+      t = pt
+      if r = mir_opt_ref(pt) {
+        t = r
+      }
+      if t.is_array() || t.is_buf() {
+        wb = 1
+      }
+      a = mir_bare_copy(args[i])
+      if a >= 0 {
+        b.call(-1, f, lw.two(b.copy_local(a), b.c_i32(wb)))
+      }
+    }
+    i += 1
+  }
+  k = 0
+  while k < aggs.size {
+    lw.blocking_agg_pins(b.pl(aggs[k]), agg_tys[k], f, loc, 0)
+    k += 1
+  }
+}
+
+// The strings of a struct by value (through nested structs), each
+// pinned or unpinned by f.
+pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Location, depth: Int) {
+  b = lw.lw_b
+  if depth > 16 {
+    return
+  }
+  k = 0
+  while k < t.fields.size {
+    ft = t.fields[k].ty
+    if lw.c_ret_string(ft) {
+      fty = lw.ty_at(ft, loc, "a C argument's field")
+      v = b.temp(fty)
+      b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
+      b.call(-1, f, lw.two(b.copy_local(v), b.c_i32(0)))
+    } else if ft.is_struct() {
+      lw.blocking_agg_pins(b.field(p, k), ft, f, loc, depth + 1)
+    }
+    k += 1
+  }
+}
+
 // After the call: what C wrote into the cell, back into the local x (a
-// narrow C scalar converted to its Avant view).
-pub fn (lw: MirLower) out_back(cell: Int, x: Expr, ck: Int, loc: Location) {
+// narrow C scalar converted to its Avant view); via_ty, when not -1: the
+// cell is out_cell_native's word, read through its address of that type.
+pub fn (lw: MirLower) out_back(cell: Int, x: Expr, ck: Int, via_ty: Int, loc: Location) {
   b = lw.lw_b
   if xt = x.ty {
     ty = lw.ety(x)
@@ -347,6 +504,10 @@ pub fn (lw: MirLower) out_back(cell: Int, x: Expr, ck: Int, loc: Location) {
     }
     lw.at(loc)
     v = b.copy_local(cell)
+    if via_ty >= 0 {
+      p = lw.native_cell_ptr(cell, via_ty)
+      v = lw.tmp(ty, b.rv_use(b.copy(b.deref(b.pl(p)))))
+    }
     if ck > 0 {
       v = lw.from_c_scalar(v, ck)
     }
@@ -608,7 +769,18 @@ pub fn (lw: MirLower) lower_cb_thunks {
       }
       j += 1
     }
-    cbf = b.begin_fn(cb.sym, b.sig(ps, ret, false), lw.mloc(cb.loc), "callback")
+    // In a program that declares a blocking `fun`, C may call back on a
+    // thread that is native inside a blocking call: the `#cb` function C
+    // calls opens no frame and first rejoins the collector
+    // (avant_blocking_cb_enter), then calls the thunk proper, whose frame
+    // is linked only once the thread runs, and makes the thread native
+    // again after it. Any other program's thunk is the `#cb` function.
+    split = lw.lw_syms.declares_blocking()
+    body_sym = cb.sym
+    if split {
+      body_sym = "${cb.sym}_body"
+    }
+    cbf = b.begin_fn(body_sym, b.sig(ps, ret, false), lw.mloc(cb.loc), "callback")
     // C calls it, on any thread: its frame registers a thread C started
     // and returns it to running (gc.av's first-frame rule).
     cbf.entry = true
@@ -676,8 +848,42 @@ pub fn (lw: MirLower) lower_cb_thunks {
     }
     b.ret()
     b.end_fn()
+    if split {
+      lw.lower_cb_rejoin(cb, ps, ret, body_sym)
+    }
     i += 1
   }
+}
+
+// The `#cb` function of a program that declares a blocking `fun`
+// (lower_cb_thunks): C's signature, no frame (no local of it lives
+// across a collecting call: its arguments go straight to the thunk), the
+// rejoin, the thunk proper, the return to native.
+pub fn (lw: MirLower) lower_cb_rejoin(cb: MirCb, ps: Array(Int), ret: Int, body_sym: String) {
+  b = lw.lw_b
+  lw.begin_at(cb.loc)
+  b.begin_fn(cb.sym, b.sig(ps, ret, false), lw.mloc(cb.loc), "callback")
+  lw.at(cb.loc)
+  none: Array(MOperand) = []
+  was = b.temp(mt_i32)
+  b.call(was, "avant_blocking_cb_enter", none)
+  args: Array(MOperand) = []
+  j = 0
+  while j < ps.size {
+    args.push(b.copy_local(j + 1))
+    j += 1
+  }
+  d = -1
+  if ret != mt_void {
+    d = b.temp(ret)
+  }
+  b.call(d, body_sym, args)
+  b.call(-1, "avant_blocking_cb_leave", lw.one(b.copy_local(was)))
+  if d >= 0 {
+    b.assign(b.pl(0), b.rv_use(b.copy_local(d)))
+  }
+  b.ret()
+  b.end_fn()
 }
 
 // ---- C-layout fields

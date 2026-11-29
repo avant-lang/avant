@@ -43,6 +43,9 @@ pub class CFunSig {
   // runtime's own C function, which gives back strings that already
   // carry their length (no copy on the way in).
   pub runtime: Bool = false
+  // Declared `fun blocking` (or in a `blocking { }` group): its calls
+  // run native, their heap arguments pinned (mir/lower_ffi.av).
+  pub blocking: Bool = false
 
   fn initialize(name: String, lib_name: String, params: Array(Ty), ret: Ty) {
     self.name = name
@@ -144,6 +147,16 @@ pub class SymbolTable {
       return self.methods[id]
     }
     nil
+  }
+
+  // Whether any `lib` of the program declares a `fun blocking`.
+  pub fn declares_blocking: Bool {
+    for c in self.cfuns {
+      if c.blocking {
+        return true
+      }
+    }
+    false
   }
 
   pub fn find_cfun(lib_name: String, name: String): CFunSig? {

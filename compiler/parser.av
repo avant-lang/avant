@@ -1487,6 +1487,30 @@ pub class Parser {
         }
         fail(self.current().loc, "inside lib, write ${shown}, not fn: a lib block declares C functions, without a body; an Avant function goes outside the block")
         break
+      } else if self.current().kind == tk_ident && self.current().value == "blocking" && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_l_brace {
+        // `blocking { fun ... }`: every C function of the group blocks,
+        // as `fun blocking name` says of one.
+        self.bump()
+        expect(tk_l_brace)
+        self.skip_newlines()
+        while self.current().kind == tk_fun {
+          decl = self.parse_fun_decl()
+          decl.blocking = true
+          defn.funs.push(decl)
+          if new_err_since(mark0) {
+            break
+          }
+          self.skip_newlines()
+        }
+        if new_err_since(mark0) {
+          break
+        }
+        if self.current().kind != tk_r_brace {
+          fail(self.current().loc, "inside a blocking group, write fun: the group marks C functions that block")
+          break
+        }
+        expect(tk_r_brace)
+        self.skip_newlines()
       } else if self.current().kind != tk_fun {
         fail(self.current().loc, "inside lib, write fun, struct or enum")
         break
@@ -1568,8 +1592,18 @@ pub class Parser {
 
   pub fn parse_fun_decl: FunDecl {
     loc = expect(tk_fun).loc
+    // `fun blocking name(...)`: a C function that blocks (I/O, a lock,
+    // another thread). A C function named `blocking` is still
+    // `fun blocking(...)` or `fun blocking: T`: the mark is the word
+    // followed by the name.
+    blocking = false
+    if self.current().kind == tk_ident && self.current().value == "blocking" && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
+      self.bump()
+      blocking = true
+    }
     name_tok = expect(tk_ident)
     decl = FunDecl.new(loc, name_tok.value)
+    decl.blocking = blocking
     if self.current().kind == tk_l_paren {
       self.bump()
       self.skip_newlines()
