@@ -19,10 +19,9 @@
 # The heap's address range refused (`mmap:ENOMEM` or EAGAIN of 1 MiB or
 # more from the first call) stops the program before main with the trap
 # below; under a 1 GiB address-space limit the heap reserves a quarter of
-# it, so an operation that keeps less than about 200 MiB goes on. Left out,
-# until it is fixed: alloc under that limit, which keeps 200 MiB alive in
-# the 256 MiB heap and ends by abort() with `avant runtime: heap
-# reservation exhausted`, a fatal error, not yet a trap.
+# it, so an operation that keeps less than about 200 MiB goes on, and
+# alloc, which keeps 200 MiB alive in that 256 MiB range, fills it and ends
+# with the reservation's trap.
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -457,6 +456,7 @@ output-big	mmap:EAGAIN:*:mib>=1	trap avant runtime: cannot reserve the heap's ad
 output-big	mmap:ENOMEM:%3	trap avant runtime: cannot reserve the heap's address range
 tasks	real:as=1073741824	= tasks: ok 1799986
 read	real:as=1073741824	= read: ok 100000 bytes
+alloc	real:as=1073741824	trap avant runtime: heap reservation exhausted
 output-big	real:as=1073741824	= output-big: ok exit 0 out 200000 err 200000
 tasks	real:as=4294967296	= tasks: ok 1799986
 tasks	thread:EAGAIN	trap avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable

@@ -3808,7 +3808,7 @@ Each setting is an environment variable read once at start: a switch is `1` (on)
 | `AVANT_NURSERY` | `1` | `0` turns the young generation off: full, non-moving collections only |
 | `AVANT_GC_DEFRAG` | `1` | `0` turns off defragmentation of the mature space |
 | `AVANT_GC_PROOF` | `1` | `0` makes every complete collection (`gc.collect()`) a full one, even when the collector can prove that only young objects can have died |
-| `AVANT_HEAP_RESERVE_GB` | `64`, or a quarter of an address-space limit (`ulimit -v`) | the address space reserved for the heap, in GiB (halved automatically if the OS refuses, down to 256 MiB; refused there, the program stops before `main` with status 1: `cannot reserve the heap's address range`) |
+| `AVANT_HEAP_RESERVE_GB` | `64`, or a quarter of an address-space limit (`ulimit -v`) | the address space reserved for the heap, in GiB (halved automatically if the OS refuses, down to 256 MiB; refused there, the program stops before `main` with status 1: `cannot reserve the heap's address range`; a heap that fills the range stops the program with status 1: `heap reservation exhausted`) |
 | `AVANT_GC_STATS` | `0` | `1` prints one line of collector statistics on stderr at exit |
 | `AVANT_GC_VERIFY` | `0` | `1` runs the collector's self-checks (slow; for debugging the runtime) |
 | `AVANT_GC_STRESS` | `0` | `1` collects before every allocation (very slow; for testing) |

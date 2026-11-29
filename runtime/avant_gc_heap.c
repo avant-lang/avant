@@ -374,6 +374,28 @@ static int commit(void *p, uint64_t len) {
   return mprotect(p, (size_t)len, PROT_READ | PROT_WRITE) == 0;
 }
 
+/* Every chunk of the reservation is in use: the program ends as a trap
+ * does (status 1, its output first, its children stopped, the private
+ * directory removed at exit), never by abort(): the range is the
+ * process's environment (a quarter of an address-space limit, or
+ * AVANT_HEAP_RESERVE_GB), not a fault of the collector. Not a trap a
+ * task's recovery point could take: this thread is inside an allocation
+ * with the heap's state half changed, so the process ends here, and the
+ * exit-time verification (AVANT_GC_VERIFY) is skipped, as it is for an
+ * exit inside a collection. */
+static __attribute__((noreturn, cold, noinline)) void reserve_full(void) {
+  avant_exit_claim();
+  gc_thread.nogc = 1;
+  fflush(stdout);
+  fprintf(stderr,
+          "avant runtime: heap reservation exhausted: the heap's address range of %llu MiB is full "
+          "(AVANT_HEAP_RESERVE_GB raises it; under an address-space limit such as `ulimit -v` the range is a "
+          "quarter of the limit)\n",
+          (unsigned long long)(gc_heap.reserved >> 20));
+  avant_stop_children();
+  exit(1);
+}
+
 /* Commit the next chunk past the high-water mark: its data, its slices
  * of the block records, start bits, mark bits, line marks and page
  * table, and the chunk map's pages holding its entry. Fresh anonymous
@@ -385,7 +407,7 @@ static uint64_t commit_new_chunk(void) {
   uint64_t b0 = c * BLOCKS_PER_CHUNK;
   uint64_t i;
   if (gc_heap.committed + CHUNK_SIZE > gc_heap.reserved) {
-    gc_die("heap reservation exhausted (AVANT_HEAP_RESERVE_GB raises it)");
+    reserve_full();
   }
   {
     uintptr_t e0 = (uintptr_t)&gc_heap.chunks[c] & ~(uintptr_t)4095;
@@ -471,7 +493,7 @@ int gc_chunk_take_at(uint64_t first, uint64_t n) {
  * large-object chunk, or a huge object's run): the first run of N free
  * chunks below the high-water mark, else N new chunks past it. Their
  * GcChunk entries keep only `dirty`. Never fails: past the reservation
- * it dies. */
+ * the program ends (reserve_full). */
 uint64_t gc_chunk_take(uint64_t n) {
   uint64_t hw;
   uint64_t c;
@@ -650,8 +672,8 @@ static __attribute__((noinline)) GcChunk *block_take_chunk(void) {
  * (gc_new_block makes it so): from the lowest small chunk that has one
  * (the chunk the last block came from while that still holds,
  * gc_heap.small_take; block_take_chunk otherwise). Never fails: past the
- * reservation it dies. Memory is not charged here; gc_heap.heap_bytes is
- * gc_new_block's. */
+ * reservation the program ends (reserve_full). Memory is not charged
+ * here; gc_heap.heap_bytes is gc_new_block's. */
 Block *gc_block_take(void) {
   Block *b;
   GcChunk *ch = gc_heap.small_take;
