@@ -111,12 +111,16 @@ fn test_main(c: Checks) {
   // thread at the exit, and under one process it ends the program its
   // own way (status 0 after the trap's line, under the address runtime).
   sanitized = (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0
+  // ThreadSanitizer's runtime starts a thread of its own before the
+  // program's first: the shim's count of thread creations is one off, so
+  // the thread rules are for the other runtimes.
+  tsan = (process.env("AVANT_RUNTIME_SANITIZE") ?? "") == "thread"
   for l in text.split("\n") {
     if l.size == 0 || l[0] == 35 {
       continue
     }
     f = l.split("\t")
-    if f.size == 3 && !(sanitized && (f[1].starts_with("real:as=") || f[1] == "real:nproc=1")) {
+    if f.size == 3 && !(sanitized && (f[1].starts_with("real:as=") || f[1] == "real:nproc=1")) && !(tsan && f[1].starts_with("thread:")) {
       ops.push(f[0])
       rules.push(f[1])
       wants.push(f[2])
