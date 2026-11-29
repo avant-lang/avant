@@ -850,6 +850,30 @@ void avant_out_pending(void) {
 #endif
 }
 
+/* The process's end from a fault handler, after the line: _exit, but
+ * under ThreadSanitizer's runtime the exit_group system call itself.
+ * ThreadSanitizer's _exit flushes every stream first, and a stdout whose
+ * reader stopped (its lock held by a thread blocked in a write, which
+ * out_pending gave up on) made that flush wait for good: the program
+ * never ended. The plain runtime's _exit is that system call already. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define AVANT_STACK_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define AVANT_STACK_TSAN 1
+#endif
+static __attribute__((noreturn)) void crash_exit(int status) {
+#ifdef AVANT_STACK_TSAN
+  for (;;) {
+    syscall(SYS_exit_group, status);
+  }
+#else
+  _exit(status);
+#endif
+}
+
 /* The program's output before a fault's message: stdout's lock (this
  * thread's own when the fault is inside one of its stdio calls: the lock
  * is recursive), waited for OUT_WAIT_MS at most, then its buffered bytes
@@ -1041,5 +1065,5 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
   crash_dump(&m, ucv);
   avant_tmp_on_crash();
   crash_counts(in_exe);
-  _exit(1);
+  crash_exit(1);
 }
