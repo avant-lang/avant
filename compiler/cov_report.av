@@ -170,10 +170,7 @@ pub class CovReport {
 
   fn walk_tree(dir_abs: String, excludes: Array(String)) {
     names = fs.list(dir_abs) ?? []
-    i = 0
-    while i < names.size {
-      name = names[i]
-      i += 1
+    for name in names {
       if name.size == 0 {
         continue
       }
@@ -203,10 +200,8 @@ pub class CovReport {
   fn add_bare(rel: String, abs: String) {
     if text = fs.read(abs) {
       lines = cov_code_lines(text)
-      i = 0
-      while i < lines.size {
-        add_slot("L", rel, lines[i], "", 0, true)
-        i += 1
+      for line in lines {
+        add_slot("L", rel, line, "", 0, true)
       }
       if lines.size == 0 {
         add_slot("L", rel, 0, "", 0, true)
@@ -353,11 +348,11 @@ pub class CovReport {
       }
     }
     out = Buf.new()
-    for i in 0..nums.size {
+    for i, num in nums {
       if i > 0 {
         out.push_str(",")
       }
-      out.push_str("${nums[i]}")
+      out.push_str("${num}")
       if out.to_s().size > 40 {
         out.push_str("...")
         break
@@ -420,8 +415,8 @@ pub class CovReport {
     for s in self.slots {
       if s.path == path && s.kind == "L" && s.line > 0 {
         have = false
-        for j in 0..seen.size {
-          if seen[j] == s.line {
+        for n in seen {
+          if n == s.line {
             have = true
           }
         }
@@ -483,14 +478,11 @@ fn cov_parse_u(s: String): Int {
     return -1
   }
   n = 0
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     if c < 48 || c > 57 {
       return -1
     }
     n = n * 10 + (c - 48)
-    i += 1
   }
   n
 }

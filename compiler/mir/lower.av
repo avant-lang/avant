@@ -487,23 +487,21 @@ pub class MirLower {
     // Symbols are collision-free by construction; a collision
     // would be a defect of the scheme, so it stops the lowering.
     taken = Set(String).new()
-    i = 0
-    while i < fns.size {
+    for f in fns {
       sym = ""
-      if fn_is_method(fns[i]) {
-        sym = method_symbol(fns[i])
+      if fn_is_method(f) {
+        sym = method_symbol(f)
       } else {
-        sym = symbol_of(fns[i])
+        sym = symbol_of(f)
       }
       if self.failed() {
         return
       }
       if !taken.add(sym) {
-        refuse(fns[i].loc, "a second function with the symbol ${sym} (internal)")
+        refuse(f.loc, "a second function with the symbol ${sym} (internal)")
         return
       }
-      self.lw_fn_syms[fns[i].emit_name] = sym
-      i += 1
+      self.lw_fn_syms[f.emit_name] = sym
     }
     self.note_ctor_symbols()
     // Lambda symbols, then the box and environment maps in the old back
@@ -592,8 +590,7 @@ pub class MirLower {
         }
         scanned += 1
       }
-      for i in 0..fns.size {
-        f = fns[i]
+      for i, f in fns {
         if !f.lazy || self.failed() {
           continue
         }
@@ -781,10 +778,10 @@ pub class MirLower {
           bind_receiver(fnn, recv)
         }
         pn: Array(String) = []
-        for i in 0..fnn.params.size {
-          self.lw_b.name_param(i + 1 + base, fnn.params[i].name)
-          self.lw_vars[var_key(fnn.params[i].name, params[i + base])] = i + 1 + base
-          pn.push(fnn.params[i].name)
+        for i, param in fnn.params {
+          self.lw_b.name_param(i + 1 + base, param.name)
+          self.lw_vars[var_key(param.name, params[i + base])] = i + 1 + base
+          pn.push(param.name)
         }
         begin_boxes(fnn.box_names, pn, fs.params, base)
       }
@@ -962,11 +959,9 @@ pub fn mir_lower_program(program: Program, symbols: SymbolTable, root_path: Stri
   if errs.size > 0 {
     buf = Buf.new()
     buf.push_str("internal error: the llvm back end's lowering broke the MIR verifier at stage lowered:")
-    j = 0
-    while j < errs.size {
+    for err in errs {
       buf.push_str("\n")
-      buf.push_str(errs[j].show())
-      j += 1
+      buf.push_str(err.show())
     }
     return MirLowered.new(lw.lw_m, buf.to_s())
   }

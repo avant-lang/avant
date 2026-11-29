@@ -185,12 +185,10 @@ fn tk_classes(m: MModule, t: TkFunc) {
       }
     }
   }
-  i = 0
-  while i < f.locals.size {
-    if tk_is_buf(m, f.locals[i].ty) {
+  for i, local in f.locals {
+    if tk_is_buf(m, local.ty) {
       t.bufc[t.find(i)] = true
     }
-    i += 1
   }
   // Ownership: every definition of a member is fresh, zero, or a copy
   // within the class; a parameter is defined elsewhere.
@@ -263,9 +261,7 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
     if g = pass.m.func(st.callee) {
       avant = g.blocks.size > 0
     }
-    k = 0
-    while k < st.args.size {
-      a = st.args[k]
+    for k, a in st.args {
       x = tk_local(a)
       if x >= 0 && t.member(x) {
         kept = true
@@ -282,7 +278,6 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
       } else {
         tk_keeping(t, a)
       }
-      k += 1
     }
     return
   }
@@ -313,10 +308,8 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
     if b = r.b {
       tk_keeping(t, b)
     }
-    i = 0
-    while i < r.ops.size {
-      tk_keeping(t, r.ops[i])
-      i += 1
+    for op in r.ops {
+      tk_keeping(t, op)
     }
   }
 }
@@ -327,10 +320,8 @@ fn tk_escapes(pass: TkPass, t: TkFunc) {
     t.escapes[i] = false
   }
   for blk in f.blocks {
-    j = 0
-    while j < blk.stmts.size {
-      tk_stmt_escapes(pass, t, blk.stmts[j])
-      j += 1
+    for stmt in blk.stmts {
+      tk_stmt_escapes(pass, t, stmt)
     }
     if tm = blk.term, c = tm.cond {
       tk_keeping(t, c)

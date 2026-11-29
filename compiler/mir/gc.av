@@ -102,12 +102,10 @@ fn mir_func_blocks_leaf(m: MModule, f: MFunc, cand: Set(String)): Bool {
 
 // V19: whether f holds root words in any local (parameters included).
 fn mir_holds_roots(m: MModule, f: MFunc): Bool {
-  k = 0
-  while k < f.locals.size {
-    if f.valid_local(k) && m.types.traced(f.locals[k].ty) {
+  for k, local in f.locals {
+    if f.valid_local(k) && m.types.traced(local.ty) {
       return true
     }
-    k += 1
   }
   false
 }
@@ -172,9 +170,7 @@ pub fn mir_slot_need(m: MModule, f: MFunc, lv: MLive): Array(Bool) {
   need = mir_zero_words(nw)
   live = mir_zero_words(nw)
   reads: Array(Int) = []
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
+  for b, blk in f.blocks {
     mir_words_load(live, lv.outs, b * nw, nw)
     if t = blk.term {
       reads.clear()
@@ -210,7 +206,6 @@ pub fn mir_slot_need(m: MModule, f: MFunc, lv: MLive): Array(Bool) {
       mir_live_step_bits(st, live, n, reads)
       j -= 1
     }
-    b += 1
   }
   out = mir_bools(n, false)
   for k in 0..n {
@@ -270,12 +265,10 @@ fn mir_add_polls(m: MModule, f: MFunc, lv: MLive) {
   for h in 0..n {
     if heads[h] && !outer[h] {
       live = mir_live_in_bits(lv, h)
-      k = 0
-      while k < f.locals.size {
-        if mir_bit(live, 0, k) && !need0[k] && f.valid_local(k) && ts.traced(f.locals[k].ty) {
+      for k, local in f.locals {
+        if mir_bit(live, 0, k) && !need0[k] && f.valid_local(k) && ts.traced(local.ty) {
           heads[h] = false
         }
-        k += 1
       }
     }
   }
@@ -529,8 +522,8 @@ fn mir_clear_dead_slots(f: MFunc, lv: MLive, need: Array(Bool)) {
     if found {
       xs: Array(MStmt) = []
       xs.concat(head)
-      for j2 in 0..blk.stmts.size {
-        xs.push(blk.stmts[j2])
+      for j2, stmt in blk.stmts {
+        xs.push(stmt)
         xs.concat(after[j2])
       }
       blk.stmts = xs
@@ -557,13 +550,11 @@ fn mir_add_frame(m: MModule, f: MFunc) {
   }
   need = mir_slot_need(m, f, lv)
   slots: Array(Int) = []
-  k = 0
-  while k < f.locals.size {
+  for k, local in f.locals {
     if need[k] {
-      f.locals[k].slot = true
+      local.slot = true
       slots.push(k)
     }
-    k += 1
   }
   if slots.size > 0 {
     mir_clear_dead_slots(f, lv, need)
@@ -575,15 +566,13 @@ fn mir_add_frame(m: MModule, f: MFunc) {
     return
   }
   pro: Array(MStmt) = []
-  i = 0
-  while i < slots.size {
-    if !f.is_param(slots[i]) {
+  for slot in slots {
+    if !f.is_param(slot) {
       z = MStmt.new(msk_assign, f.loc)
-      z.place = MPlace.new(slots[i])
+      z.place = MPlace.new(slot)
       z.rv = MRvalue.new(mrk_zero)
       pro.push(z)
     }
-    i += 1
   }
   pro.push(MStmt.new(msk_gc_enter, f.loc))
   roots = MStmt.new(msk_gc_roots, f.loc)
@@ -601,8 +590,8 @@ fn mir_add_frame(m: MModule, f: MFunc) {
     reads: Array(Int) = []
     mir_live_block(f, lv, 0, reads)
     f.live = lv
-    for ix in 0..lv.succ.size {
-      if lv.succ[ix] == 0 {
+    for b in lv.succ {
+      if b == 0 {
         f.live = nil
       }
     }

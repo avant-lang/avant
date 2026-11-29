@@ -277,8 +277,7 @@ pub fn (checker_self: Checker) check_json_decode(expr: Expr): Ty {
     return checker_self.t_int()
   }
   sig = checker_self.json_decode_root(ty, expr.loc) ?? return checker_self.t_int()
-  for k in 0..expr.field_names.size {
-    named = expr.field_names[k]
+  for k, named in expr.field_names {
     known = false
     for prm in sig.node.params {
       if prm.name == named && prm.name != "text" {
@@ -291,9 +290,9 @@ pub fn (checker_self: Checker) check_json_decode(expr: Expr): Ty {
     }
   }
   args: Array(Expr) = []
-  for i in 0..expr.args.size {
+  for i, arg in expr.args {
     if i != 1 {
-      args.push(expr.args[i])
+      args.push(arg)
     }
   }
   expr.args = args
@@ -481,8 +480,8 @@ pub fn json_mark_stmts(body: Array(Stmt), from: Array(String), to: Array(TypeNam
 
 pub fn json_mark_expr(e: Expr, from: Array(String), to: Array(TypeName)) {
   if e.kind == ex_struct || e.kind == ex_name {
-    for i in 0..from.size {
-      if (e.kind == ex_struct && e.type_name == from[i]) || (e.kind == ex_name && e.ident == from[i]) {
+    for i, name in from {
+      if (e.kind == ex_struct && e.type_name == name) || (e.kind == ex_name && e.ident == name) {
         e.derived = true
         e.elem_type = clone_type_name(to[i])
       }
@@ -761,8 +760,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   b.push_str("  }\n")
   b.push_str("  found = 0\n")
   names: Array(String) = []
-  for i in 0..ty.fields.size {
-    f = ty.fields[i]
+  for i, f in ty.fields {
     key = json_quote(f.name)
     names.push(key)
     tf = gen.ph(f.ty)
@@ -859,8 +857,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   lit = Buf.new()
   lit.push_str("${t0} {")
   first = true
-  for i in 0..ty.fields.size {
-    f = ty.fields[i]
+  for i, f in ty.fields {
     if !f.defaulted {
       if !f.ty.is_nilable() {
         b.push_str("  g${i} = f${i} ?? return codec_missing(${json_quote(f.name)})\n")
@@ -878,8 +875,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   }
   lit.push_str(" }")
   b.push_str("  out = ${lit.to_s()}\n")
-  for i in 0..ty.fields.size {
-    f = ty.fields[i]
+  for i, f in ty.fields {
     if f.defaulted {
       if f.ty.is_nilable() {
         b.push_str("  if s${i} {\n")

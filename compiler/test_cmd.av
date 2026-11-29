@@ -297,9 +297,7 @@ pub class JobSched {
 
   fn pick: Int {
     best = -1
-    i = 0
-    while i < self.jobs.size {
-      cmd = self.jobs[i]
+    for i, cmd in self.jobs {
       if !cmd.started {
         if best < 0 {
           best = i
@@ -307,7 +305,6 @@ pub class JobSched {
           best = i
         }
       }
-      i += 1
     }
     best
   }
@@ -416,14 +413,11 @@ fn parse_u(s: String): Int {
     return -1
   }
   n = 0
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     if c < 48 || c > 57 {
       return -1
     }
     n = n * 10 + (c - 48)
-    i += 1
   }
   n
 }
@@ -445,8 +439,8 @@ fn absolute_tool(path: String): String {
 
 // Whether path names a directory part (a bare name is looked up on PATH).
 fn has_slash(path: String): Bool {
-  for i in 0..path.size {
-    if path[i] == 47 {
+  for c in path.bytes {
+    if c == 47 {
       return true
     }
   }
@@ -832,17 +826,15 @@ fn order_first(files: Array(FileRun), first_abs: Array(String)): Array(FileRun) 
     taken.push(0)
     f += 1
   }
-  e = 0
-  while e < first_abs.size {
+  for path in first_abs {
     f = 0
     while f < files.size {
-      if taken[f] == 0 && files[f].abs == first_abs[e] {
+      if taken[f] == 0 && files[f].abs == path {
         taken[f] = 1
         out.push(files[f])
       }
       f += 1
     }
-    e += 1
   }
   f = 0
   while f < files.size {
@@ -1068,9 +1060,7 @@ fn xml_chars(s: String): String {
 fn xml_escape(text: String): String {
   s = xml_chars(text)
   b = Buf.new()
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     if c == 38 {
       b.push_str("&amp;")
     } else if c == 60 {
@@ -1082,7 +1072,6 @@ fn xml_escape(text: String): String {
     } else {
       b.push_byte(c)
     }
-    i += 1
   }
   b.to_s()
 }
@@ -1335,8 +1324,8 @@ fn write_junit(path: String, files: Array(FileRun)) {
 
 fn shard_index(spec: String, want_index: Bool): Int {
   slash = -1
-  for i in 0..spec.size {
-    if spec[i] == 47 {
+  for i, c in spec.bytes {
+    if c == 47 {
       slash = i
     }
   }
@@ -1530,11 +1519,11 @@ pub fn driver_test(args: Array(String)) {
     anchor = man_dir
   }
   if coverage {
-    for k in 0..cov_include.size {
-      require_cov_dir(anchor, cov_include[k], "include")
+    for dir in cov_include {
+      require_cov_dir(anchor, dir, "include")
     }
-    for k in 0..cov_exclude.size {
-      require_cov_dir(anchor, cov_exclude[k], "exclude")
+    for dir in cov_exclude {
+      require_cov_dir(anchor, dir, "exclude")
     }
   }
   files: Array(FileRun) = []
@@ -1580,10 +1569,8 @@ pub fn driver_test(args: Array(String)) {
   }
   sort_files(files)
   ex_abs: Array(String) = []
-  e = 0
-  while e < exclusive.size {
-    ex_abs.push(abs_join(anchor, exclusive[e]))
-    e += 1
+  for rel in exclusive {
+    ex_abs.push(abs_join(anchor, rel))
   }
   if paths.size == 0 {
     for ex in 0..ex_abs.size {
@@ -1599,10 +1586,8 @@ pub fn driver_test(args: Array(String)) {
     }
   }
   first_abs: Array(String) = []
-  e = 0
-  while e < first.size {
-    first_abs.push(abs_join(anchor, first[e]))
-    e += 1
+  for rel in first {
+    first_abs.push(abs_join(anchor, rel))
   }
   if paths.size == 0 {
     for e2 in 0..first_abs.size {
@@ -1617,12 +1602,10 @@ pub fn driver_test(args: Array(String)) {
       }
     }
   }
-  f = 0
-  while f < files.size {
-    if listed(ex_abs, files[f].abs) {
-      files[f].exclusive = true
+  for file in files {
+    if listed(ex_abs, file.abs) {
+      file.exclusive = true
     }
-    f += 1
   }
   if shard.size > 0 {
     idx = shard_index(shard, true)
@@ -1640,12 +1623,10 @@ pub fn driver_test(args: Array(String)) {
       test_fail("--shard cannot include an exclusive file (pass --skip-exclusive)")
     }
     pool: Array(FileRun) = []
-    f = 0
-    while f < files.size {
-      if !(skip_ex && files[f].exclusive) {
-        pool.push(files[f])
+    for file in files {
+      if !(skip_ex && file.exclusive) {
+        pool.push(file)
       }
-      f += 1
     }
     picked: Array(FileRun) = []
     for fx in 0..pool.size {
@@ -1656,12 +1637,10 @@ pub fn driver_test(args: Array(String)) {
     files = picked
   } else if skip_ex {
     kept: Array(FileRun) = []
-    f = 0
-    while f < files.size {
-      if !files[f].exclusive {
-        kept.push(files[f])
+    for file in files {
+      if !file.exclusive {
+        kept.push(file)
       }
-      f += 1
     }
     files = kept
   }
@@ -1670,12 +1649,10 @@ pub fn driver_test(args: Array(String)) {
       test_fail("--only-exclusive cannot be combined with --skip-exclusive or --shard")
     }
     kept_ex: Array(FileRun) = []
-    f = 0
-    while f < files.size {
-      if files[f].exclusive {
-        kept_ex.push(files[f])
+    for file in files {
+      if file.exclusive {
+        kept_ex.push(file)
       }
-      f += 1
     }
     files = kept_ex
   }
@@ -1746,8 +1723,8 @@ pub fn driver_test(args: Array(String)) {
   puts("${bad} failed, ${good} passed")
   lost = false
   if coverage {
-    for k in 0..cov_include.size {
-      host.cov.add_tree(abs_join(anchor, cov_include[k]), cov_exclude)
+    for dir in cov_include {
+      host.cov.add_tree(abs_join(anchor, dir), cov_exclude)
     }
     if host.cov.has_rows() {
       fs_mkdir_p("coverage")

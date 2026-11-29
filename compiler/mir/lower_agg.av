@@ -62,15 +62,13 @@ pub fn (lw: MirLower) note_classes {
     if t = lw.class_ty(cdef) {
       fields: Array(Int) = []
       names: Array(String) = []
-      j = 0
-      while j < t.fields.size {
-        ft = lw.field_mty(t.fields[j].ty, cdef.loc)
+      for field in t.fields {
+        ft = lw.field_mty(field.ty, cdef.loc)
         if lw.failed() {
           return
         }
         fields.push(ft)
-        names.push(t.fields[j].name)
-        j += 1
+        names.push(field.name)
       }
       lw.lw_m.types.set_fields(lw.lw_m.types.layout_named(mir_mty(t)), fields, names)
     }
@@ -168,15 +166,13 @@ pub fn (lw: MirLower) struct_layout(t: Ty, loc: Location): Int {
   lw.lw_busy[name] = 1
   fields: Array(Int) = []
   names: Array(String) = []
-  j = 0
-  while j < t.fields.size {
-    ft = lw.field_mty(t.fields[j].ty, loc)
+  for field in t.fields {
+    ft = lw.field_mty(field.ty, loc)
     if lw.failed() {
       return -1
     }
     fields.push(ft)
-    names.push(t.fields[j].name)
-    j += 1
+    names.push(field.name)
   }
   lw.lw_busy[name] = 0
   ahead = lw.lw_m.types.layout_named(name)
@@ -232,9 +228,7 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
   }
   payloads: Array(Int) = []
   nil_tag = -1
-  i = 0
-  while i < t.members.size {
-    m = t.members[i]
+  for i, m in t.members {
     if m.no_payload() {
       nil_tag = i
     } else {
@@ -244,7 +238,6 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
       }
       payloads.push(pt)
     }
-    i += 1
   }
   if t.rec {
     lw.lw_busy[name] = 0
@@ -254,8 +247,8 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
       un: Array(String) = []
       uf.push(mt_i32)
       un.push("tag")
-      for j in 0..payloads.size {
-        uf.push(payloads[j])
+      for j, payload in payloads {
+        uf.push(payload)
         un.push("m${j}")
       }
       lw.lw_m.types.set_fields(ahead, uf, un)
@@ -324,9 +317,7 @@ pub fn (lw: MirLower) owner_text(ot: Ty, mod_name: String): String {
 // named by the checker's resolved name (`ty_owned_symbol(ty, "new")`).
 pub fn (lw: MirLower) note_ctor_symbols {
   p = lw.lw_prog
-  i = 0
-  while i < p.classes.size {
-    cls = p.classes[i]
+  for i, cls in p.classes {
     if cls.type_params.size == 0 {
       if t = lw.class_ty(cls) {
         owner = lw.owner_text(t, t.mod_name)
@@ -334,7 +325,6 @@ pub fn (lw: MirLower) note_ctor_symbols {
         lw.lw_ctor_cls[ty_owned_symbol(t, "new")] = i
       }
     }
-    i += 1
   }
 }
 
@@ -684,8 +674,8 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
       slots.push(b.c_i32(0))
       have.push(false)
     }
-    for i in 0..e.field_names.size {
-      k = lw.field_of(t, e.field_names[i], e.loc)
+    for i, field_name in e.field_names {
+      k = lw.field_of(t, field_name, e.loc)
       if lw.failed() {
         return b.c_i32(0)
       }
@@ -1025,9 +1015,9 @@ pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   nf = b.begin_fn(sym, b.sig(params, cty, false), lw.mloc(cdef.loc), "new")
   nf.in_lib = mir_lib_source(cdef.mod_name, cdef.loc.path)
   if f2 = init {
-    for i in 0..f2.params.size {
-      b.name_param(i + 1, f2.params[i].name)
-      lw.lw_vars[lw.var_key(f2.params[i].name, params[i])] = i + 1
+    for i, param in f2.params {
+      b.name_param(i + 1, param.name)
+      lw.lw_vars[lw.var_key(param.name, params[i])] = i + 1
     }
   }
   lw.at(cdef.loc)
@@ -1198,8 +1188,8 @@ pub fn (lw: MirLower) zero_strings(p: MPlace, t: Ty, mt: Int) {
   }
   if t.is_struct() {
     l = b.types.layout_of(mt)
-    for i in 0..t.fields.size {
-      ft = t.fields[i].ty
+    for i, field in t.fields {
+      ft = field.ty
       if ft.is_string() || ft.is_struct() {
         lw.zero_strings(b.field(p, i), ft, b.types.layouts[l].fields[i])
       }

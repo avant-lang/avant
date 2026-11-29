@@ -154,12 +154,11 @@ pub fn (lw: MirLower) lower_args_in(args: Array(Expr), params: Array(Ty), frame:
   }
   out: Array(MOperand) = []
   mark = lw.lw_arg_names.size
-  i = 0
-  while i < args.size {
-    o = lw.lower_expr(args[i])
+  for i, arg in args {
+    o = lw.lower_expr(arg)
     if i < params.size {
-      if t = args[i].ty {
-        o = lw.coerce(o, t, params[i], args[i].loc)
+      if t = arg.ty {
+        o = lw.coerce(o, t, params[i], arg.loc)
       }
     }
     j = i + 1
@@ -172,7 +171,6 @@ pub fn (lw: MirLower) lower_args_in(args: Array(Expr), params: Array(Ty), frame:
       lw.lw_arg_names.push(arg_frame_name(frame, i))
       lw.lw_arg_ops.push(o)
     }
-    i += 1
   }
   while lw.lw_arg_names.size > mark {
     lw.lw_arg_names.pop()
@@ -187,8 +185,7 @@ pub fn (lw: MirLower) lower_args_ordered(args: Array(Expr), params: Array(Ty), f
     out.push(lw.lw_b.c_i32(0))
   }
   mark = lw.lw_arg_names.size
-  for k in 0..ord.size {
-    i = ord[k]
+  for k, i in ord {
     o = lw.lower_expr(args[i])
     if i < params.size {
       if t = args[i].ty {
@@ -257,8 +254,8 @@ pub fn (lw: MirLower) retag(o: MOperand, from: Ty, to: Ty, loc: Location): MOper
   targets: Array(Int) = []
   arms: Array(Int) = []
   members: Array(Int) = []
-  for i in 0..from.members.size {
-    if to.includes_member(from.members[i]) {
+  for i, member in from.members {
+    if to.includes_member(member) {
       arm = b.block()
       values.push(i.to_i())
       targets.push(arm)
@@ -268,8 +265,8 @@ pub fn (lw: MirLower) retag(o: MOperand, from: Ty, to: Ty, loc: Location): MOper
   }
   join = b.block()
   b.switch_on(tag, values, targets, join)
-  for i in 0..arms.size {
-    b.at(arms[i])
+  for i, arm in arms {
+    b.at(arm)
     m = from.members[members[i]]
     k = to.tag_of(m)
     if m.no_payload() {
@@ -430,8 +427,8 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
   for m2 in uty.members {
     entry.push(-1)
   }
-  for i2 in 0..e.cases.size {
-    for label in e.cases[i2].labels {
+  for i2, c in e.cases {
+    for label in c.labels {
       k = label.int_val
       if k < 0 || k >= entry_arm.size || entry_arm[k] >= 0 {
         continue
@@ -501,14 +498,13 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
     }
     b.switch_on(tag, values, targets, dflt)
   }
-  for q in 0..cov_entries.size {
-    b.at(cov_entries[q])
+  for q, cov_entry in cov_entries {
+    b.at(cov_entry)
     lw.cov_branch(cov_locs[q])
     lw.at(e.loc)
     b.goto(arms[cov_arms[q]])
   }
-  for i3 in 0..e.cases.size {
-    arm = e.cases[i3]
+  for i3, arm in e.cases {
     b.at(arms[i3])
     if arm.labels.size == 1 && arm.labels[0].kind == lb_type && arm.labels[0].bind.size > 0 {
       k3 = arm.labels[0].int_val
@@ -935,12 +931,10 @@ pub fn (lw: MirLower) lower_branch(body: Array(Stmt), mode: Int, dest: Int, want
 
 pub fn (lw: MirLower) lower_branch_in(body: Array(Stmt), mode: Int, dest: Int, want: Ty?) {
   b = lw.lw_b
-  i = 0
-  while i < body.size {
+  for i, st in body {
     if lw.failed() || !lw.open_now() {
       return
     }
-    st = body[i]
     if i == body.size - 1 {
       if st.kind == st_if && st.else_body.size > 0 {
         lw.cov_stmt(st)
@@ -977,7 +971,6 @@ pub fn (lw: MirLower) lower_branch_in(body: Array(Stmt), mode: Int, dest: Int, w
       }
     }
     lw.lower_stmt(st)
-    i += 1
   }
 }
 

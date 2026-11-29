@@ -249,11 +249,11 @@ pub class MTypes {
   pub fn sig(params: Array(Int), ret: Int, varargs: Bool): Int {
     buf = Buf.new()
     buf.push_str("(")
-    for i in 0..params.size {
+    for i, param in params {
       if i > 0 {
         buf.push_str(", ")
       }
-      buf.push_str(text(params[i]))
+      buf.push_str(text(param))
     }
     if varargs {
       if params.size > 0 {
@@ -335,23 +335,21 @@ pub class MTypes {
     l.root_words = w
     off = 0
     al = 1
-    i = 0
-    while i < fields.size {
-      fa = align_of(fields[i])
+    for i, field in fields {
+      fa = align_of(field)
       off = mir_align_up(off, fa)
-      l.fields.push(fields[i])
+      l.fields.push(field)
       if i < names.size {
         l.names.push(names[i])
       } else {
         l.names.push("")
       }
       l.offsets.push(off)
-      words(fields[i], off, l.ref_words, l.root_words)
-      off += size_of(fields[i])
+      words(field, off, l.ref_words, l.root_words)
+      off += size_of(field)
       if fa > al {
         al = fa
       }
-      i += 1
     }
     l.align = al
     l.size = mir_align_up(off, al)
@@ -397,10 +395,8 @@ pub class MTypes {
       roots.push(base / 8)
     } else if k == mk_agg {
       l = self.layouts[self.all[ty].layout]
-      i = 0
-      while i < l.fields.size {
-        words(l.fields[i], base + l.offsets[i], refs, roots)
-        i += 1
+      for i, field in l.fields {
+        words(field, base + l.offsets[i], refs, roots)
       }
     }
   }

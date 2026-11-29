@@ -254,9 +254,9 @@ pub fn mir_lv_summary(m: MModule): Array(Bool) {
   changed = true
   while changed {
     changed = false
-    for i in 0..m.funcs.size {
+    for i, func in m.funcs {
       if keep[i] {
-        f = m.funcs[i]
+        f = func
         b = 0
         while b < f.blocks.size && keep[i] {
           blk = f.blocks[b]
@@ -383,10 +383,8 @@ pub fn mir_lv_loops(f: MFunc): LvLoops {
     num.push(-1)
     idom.push(-1)
   }
-  i = 0
-  while i < rpo.size {
-    num[rpo[i]] = i
-    i += 1
+  for i, b in rpo {
+    num[b] = i
   }
   preds = mir_preds(f)
   idom[0] = 0
@@ -531,12 +529,10 @@ pub class LvLoop {
 fn lv_addr_taken(f: MFunc): Array(Bool) {
   out = mir_bools(f.locals.size, false)
   for blk in f.blocks {
-    j = 0
-    while j < blk.stmts.size {
-      if r = blk.stmts[j].rv, p = r.place, (r.kind == mrk_addr || r.kind == mrk_addr_raw) && p.frame_local() {
+    for stmt in blk.stmts {
+      if r = stmt.rv, p = r.place, (r.kind == mrk_addr || r.kind == mrk_addr_raw) && p.frame_local() {
         out[p.local] = true
       }
-      j += 1
     }
   }
   out
@@ -886,13 +882,11 @@ fn lv_header(m: MModule, lp: LvLoop, lps: LvLoops): Bool {
   // Every write of the variable in the loop is an increment; when all
   // add the same constant s, every value is entry + m * s.
   lp.step = 0
-  b = 0
-  while b < f.blocks.size {
+  for b, block in f.blocks {
     if lp.body[b] {
-      blk = f.blocks[b]
-      j = 0
-      while j < blk.stmts.size {
-        if mir_stmt_def(blk.stmts[j]) == i {
+      blk = block
+      for j, stmt in blk.stmts {
+        if mir_stmt_def(stmt) == i {
           c0 = lv_increment(blk, j, i)
           if c0 == 0 {
             return false
@@ -903,10 +897,8 @@ fn lv_header(m: MModule, lp: LvLoop, lps: LvLoops): Bool {
             lp.step = 1
           }
         }
-        j += 1
       }
     }
-    b += 1
   }
   if lp.step == 0 {
     lp.step = 1
@@ -1036,13 +1028,11 @@ fn lv_freshness(lp: LvLoop) {
     if lp.body[b] {
       cur = ins[b] && b != lp.header
       blk = f.blocks[b]
-      j = 0
-      while j < blk.stmts.size {
+      for stmt in blk.stmts {
         row.push(cur)
-        if mir_stmt_def(blk.stmts[j]) == lp.ind {
+        if mir_stmt_def(stmt) == lp.ind {
           cur = false
         }
-        j += 1
       }
       row.push(cur)
     }
@@ -1051,12 +1041,10 @@ fn lv_freshness(lp: LvLoop) {
 }
 
 fn lv_block_defs(blk: MBlock, v: Int): Bool {
-  j = 0
-  while j < blk.stmts.size {
-    if mir_stmt_def(blk.stmts[j]) == v {
+  for stmt in blk.stmts {
+    if mir_stmt_def(stmt) == v {
       return true
     }
-    j += 1
   }
   false
 }
@@ -1064,10 +1052,9 @@ fn lv_block_defs(blk: MBlock, v: Int): Bool {
 // Whether every statement of the loop keeps every Array and Buf size.
 fn lv_loop_keeps(m: MModule, lp: LvLoop, keep: Array(Bool)): Bool {
   f = lp.f
-  b = 0
-  while b < f.blocks.size {
+  for b, block in f.blocks {
     if lp.body[b] {
-      blk = f.blocks[b]
+      blk = block
       j = 0
       while j < blk.stmts.size {
         if !lv_stmt_keeps(m, f, blk, j, keep) {
@@ -1076,7 +1063,6 @@ fn lv_loop_keeps(m: MModule, lp: LvLoop, keep: Array(Bool)): Bool {
         j += 1
       }
     }
-    b += 1
   }
   true
 }
@@ -1123,8 +1109,8 @@ fn lv_check_only(f: MFunc): Array(Bool) {
 }
 
 fn lv_listed(xs: Array(Int), v: Int): Bool {
-  for i in 0..xs.size {
-    if xs[i] == v {
+  for x in xs {
+    if x == v {
       return true
     }
   }
@@ -1138,11 +1124,10 @@ fn lv_checks(m: MModule, lp: LvLoop, lps: LvLoops, terms: LvTerms) {
   ts = m.types
   only = lv_check_only(f)
   hdepth = lps.depth[lp.header]
-  b = 0
-  while b < f.blocks.size {
+  for b, block in f.blocks {
     row: Array(Bool) = []
     if lp.body[b] {
-      blk = f.blocks[b]
+      blk = block
       j = 0
       while j < blk.stmts.size {
         row.push(false)
@@ -1184,19 +1169,17 @@ fn lv_checks(m: MModule, lp: LvLoop, lps: LvLoops, terms: LvTerms) {
       lv_drop_sizes(lp, ts, blk, row, only)
     }
     lp.removed.push(row)
-    b += 1
   }
 }
 
 // In the copy, a size read that only removed checks read goes too (an
 // unused avant_str_size call would otherwise stay: LLVM cannot drop it).
 fn lv_drop_sizes(lp: LvLoop, ts: MTypes, blk: MBlock, row: Array(Bool), only: Array(Bool)) {
-  k = 0
-  while k < blk.stmts.size {
-    v = mir_stmt_def(blk.stmts[k])
+  for k, stmt in blk.stmts {
+    v = mir_stmt_def(stmt)
     if v >= 0 && only[v] {
       sz = LvSize.new()
-      lv_size_stmt(lp, ts, blk.stmts[k], sz)
+      lv_size_stmt(lp, ts, stmt, sz)
       if sz.h >= 0 {
         all = true
         j = k + 1
@@ -1215,7 +1198,6 @@ fn lv_drop_sizes(lp: LvLoop, ts: MTypes, blk: MBlock, row: Array(Bool), only: Ar
         }
       }
     }
-    k += 1
   }
 }
 
@@ -1374,8 +1356,8 @@ fn lv_freeze_test(f: MFunc, b: Int): Int {
 fn lv_freezes(lp: LvLoop, hs: Array(Int)): Array(Int) {
   f = lp.f
   out: Array(Int) = []
-  for b in 0..lp.body.size {
-    if lp.body[b] {
+  for b, member in lp.body {
+    if member {
       for st in f.blocks[b].stmts {
         if st.kind == msk_call && st.collects {
           return out
@@ -1383,8 +1365,8 @@ fn lv_freezes(lp: LvLoop, hs: Array(Int)): Array(Int) {
       }
     }
   }
-  for b in 0..lp.body.size {
-    if lp.body[b] {
+  for b, member in lp.body {
+    if member {
       h = lv_freeze_test(f, b)
       nx = -1
       if t = f.blocks[b].term, h >= 0 {
@@ -1640,21 +1622,17 @@ fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: 
   lp.addr_taken = lv_addr_taken(f)
   lp.def_in = mir_bools(f.locals.size, false)
   size = 0
-  b = 0
-  while b < f.blocks.size {
+  for b, block in f.blocks {
     if body[b] {
-      blk = f.blocks[b]
+      blk = block
       size += blk.stmts.size
-      j = 0
-      while j < blk.stmts.size {
-        d = mir_stmt_def(blk.stmts[j])
+      for stmt in blk.stmts {
+        d = mir_stmt_def(stmt)
         if d >= 0 {
           lp.def_in[d] = true
         }
-        j += 1
       }
     }
-    b += 1
   }
   if size > 4000 {
     return -1
@@ -1735,26 +1713,22 @@ fn lv_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, shared: Bool,
   // a call that returns an element's slot cannot have: the store through
   // the slot must follow it at once (V13).
   reformable = !shared
-  b = 0
-  while b < f.blocks.size {
+  for b, block in f.blocks {
     if body[b] {
-      blk = f.blocks[b]
-      j = 0
-      while j < blk.stmts.size {
-        d = mir_stmt_def(blk.stmts[j])
+      blk = block
+      for stmt in blk.stmts {
+        d = mir_stmt_def(stmt)
         if d >= 0 {
           def_in[d] = true
         }
-        if mir_lv_call_collects(m, blk.stmts[j], coll) {
+        if mir_lv_call_collects(m, stmt, coll) {
           quiet = false
           if d >= 0 && m.types.is_addr(f.locals[d].ty) {
             reformable = false
           }
         }
-        j += 1
       }
     }
-    b += 1
   }
   strs: Array(Int) = []
   kinds: Array(String) = []
@@ -1922,9 +1896,9 @@ pub fn mir_lv_collects(m: MModule): Array(Bool) {
   changed = true
   while changed {
     changed = false
-    for i in 0..m.funcs.size {
+    for i, func in m.funcs {
       if !coll[i] {
-        f = m.funcs[i]
+        f = func
         if f.external {
           coll[i] = true
           changed = true

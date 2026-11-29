@@ -21,9 +21,7 @@ pub fn dump_tokens(tokens: Array(Token)) {
 
 pub fn escape_dump(s: String): String {
   buf = Buf.new(s.size)
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     if c == 92 {
       buf.push_str("\\\\")
     } else if c == 10 {
@@ -33,7 +31,6 @@ pub fn escape_dump(s: String): String {
     } else {
       buf.push_byte(c)
     }
-    i += 1
   }
   buf.to_s()
 }
@@ -48,11 +45,11 @@ pub fn dump_type(t: TypeName): String {
       buf.push_str("(")
     }
     buf.push_str("fn(")
-    for i in 0..t.args.size {
+    for i, arg in t.args {
       if i > 0 {
         buf.push_str(",")
       }
-      buf.push_str(dump_type(t.args[i]))
+      buf.push_str(dump_type(arg))
     }
     buf.push_str(")")
     if r = t.ret {
@@ -84,11 +81,11 @@ pub fn dump_type(t: TypeName): String {
     buf.push_str(t.name)
     if t.args.size > 0 {
       buf.push_str("(")
-      for i in 0..t.args.size {
+      for i, arg in t.args {
         if i > 0 {
           buf.push_str(",")
         }
-        buf.push_str(dump_type(t.args[i]))
+        buf.push_str(dump_type(arg))
       }
       buf.push_str(")")
     }
@@ -478,9 +475,9 @@ pub fn dump_program(program: Program): String {
       // An enum: its members and their values.
       buf.push_str(" (enum ")
       buf.push_str(s.name)
-      for i in 0..decl.names.size {
+      for i, name in decl.names {
         buf.push_str(" (")
-        buf.push_str(decl.names[i])
+        buf.push_str(name)
         buf.push_str(" ")
         if decl.first_named >= 0 && i >= decl.first_named && decl.val_kinds[i] != 1 {
           // Computed by the checker: the constant, or the next.

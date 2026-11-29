@@ -141,9 +141,7 @@ pub fn (checker_self: Checker) guard_with_block(place: String, b: Block, value_u
   w.declare(place, true)
   w.push()
   last = b.body.size - 1
-  i = 0
-  while i < b.body.size {
-    st = b.body[i]
+  for i, st in b.body {
     if i == last && value_used && st.kind == st_expr {
       // The block's value: its type is checked by leaves_mutex_with
       // in checker.av check_mutex_with.
@@ -156,7 +154,6 @@ pub fn (checker_self: Checker) guard_with_block(place: String, b: Block, value_u
     if checker_self.has_err() {
       return
     }
-    i += 1
   }
 }
 
@@ -886,9 +883,7 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
       w.declare(p, recv_bad)
     }
     last = b.body.size - 1
-    i = 0
-    while i < b.body.size {
-      st = b.body[i]
+    for i, st in b.body {
       if i == last && !recv_bad && st.kind == st_expr {
         if v = st.expr {
           checker_self.guard_use(w, v, "the block's value")
@@ -899,7 +894,6 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
       if checker_self.has_err() {
         break
       }
-      i += 1
     }
     w.loops -= 1
     w.pop()
@@ -1054,8 +1048,7 @@ pub fn (checker_self: Checker) recover_capture_ok(t: Ty): Bool {
 
 // The function walks for the consuming calls check_mutex_new recorded.
 pub fn (checker_self: Checker) check_consumes(body: Array(Stmt)) {
-  for ci in 0..checker_self.consumes.size {
-    call = checker_self.consumes[ci]
+  for ci, call in checker_self.consumes {
     if checker_self.has_err() {
       return
     }
@@ -1294,16 +1287,13 @@ pub class ClassWalk {
 }
 
 pub fn (checker_self: Checker) check_guarded_types {
-  i = 0
-  while i < checker_self.guarded.size {
+  for i, t in checker_self.guarded {
     if checker_self.any_err() {
       return
     }
-    t = checker_self.guarded[i]
     if checker_self.guarded_ok.add(t.show()) {
       checker_self.check_guarded(t, checker_self.guarded_at[i], checker_self.guarded_by[i])
     }
-    i += 1
   }
 }
 
@@ -1374,12 +1364,10 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         // The file's own name, not its path: a message is the same from
         // any directory (the probe matrix compares it).
         base = at.path
-        j = 0
-        while j < at.path.size {
-          if at.path[j] == 47 {
+        for j, c in at.path.bytes {
+          if c == 47 {
             base = at.path[j + 1..]
           }
-          j += 1
         }
         w.at = "${base}:${at.line()}:${at.column()}"
         w.owner = ct.show()

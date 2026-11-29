@@ -132,9 +132,7 @@ pub class MVerifier {
     if ty < 0 {
       return -1
     }
-    k = 0
-    while k < p.proj.size {
-      pr = p.proj[k]
+    for k, pr in p.proj {
       mt = self.ts.get(ty)
       if pr.kind == mpk_deref {
         if self.ts.is_refkind(ty) && mt.layout >= 0 {
@@ -180,7 +178,6 @@ pub class MVerifier {
           return -1
         }
       }
-      k += 1
     }
     ty
   }
@@ -405,9 +402,7 @@ pub class MVerifier {
   pub fn func_rules {
     f = self.func
     // V1, V2
-    b = 0
-    while b < f.blocks.size {
-      blk = f.blocks[b]
+    for b, blk in f.blocks {
       if t = blk.term {
         for tg in t.targets {
           if tg < 0 || tg >= f.blocks.size {
@@ -422,7 +417,6 @@ pub class MVerifier {
         err(1, b, -1, f.loc, "bb${b} has no terminator")
         self.bad = true
       }
-      b += 1
     }
     locals_rule()
     s = self.ts.sigs[f.sig]
@@ -453,18 +447,14 @@ pub class MVerifier {
       self.bad = true
       return
     }
-    for k in 0..s.params.size {
-      if f.locals[k + 1].ty != s.params[k] {
-        ferr(3, "_${k + 1} is ${tx(f.locals[k + 1].ty)}, the signature says ${tx(s.params[k])}")
+    for k, param in s.params {
+      if f.locals[k + 1].ty != param {
+        ferr(3, "_${k + 1} is ${tx(f.locals[k + 1].ty)}, the signature says ${tx(param)}")
         self.bad = true
       }
     }
-    b = 0
-    while b < f.blocks.size {
-      blk = f.blocks[b]
-      j = 0
-      while j < blk.stmts.size {
-        st = blk.stmts[j]
+    for b, blk in f.blocks {
+      for j, st in blk.stmts {
         uses = self.used
         uses.clear()
         mir_stmt_reads(st, uses)
@@ -479,7 +469,6 @@ pub class MVerifier {
         }
         uses.concat(st.locals)
         check_used(uses, b, j, st.loc)
-        j += 1
       }
       if t = blk.term {
         uses = self.used
@@ -487,7 +476,6 @@ pub class MVerifier {
         mir_term_reads(f, t, uses)
         check_used(uses, b, -1, t.loc)
       }
-      b += 1
     }
   }
 
@@ -656,8 +644,8 @@ pub class MVerifier {
       err(7, b, j, loc, "${st.args.size} arguments for ${s.text}")
       return
     }
-    for k in 0..st.args.size {
-      t = op_ty(st.args[k], b, j, loc)
+    for k, arg in st.args {
+      t = op_ty(arg, b, j, loc)
       if t >= 0 {
         if k < fixed {
           if !self.ts.compat(t, s.params[k + env], false) {

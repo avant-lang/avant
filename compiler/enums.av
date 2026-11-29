@@ -65,10 +65,10 @@ pub fn enum_name_method(loc: Location, owner: String, decl: EnumDecl): Function 
   fnn = enum_synth_fn(loc, owner, "name", TypeName.new(loc, "String"))
   sw = Expr.new(ex_switch, loc)
   sw.cond = enum_name_expr(loc, "self")
-  for i in 0..decl.names.size {
+  for name in decl.names {
     label = CaseLabel.new(lb_member, loc)
-    label.text = decl.names[i]
-    sw.cases.push(enum_arm(loc, label, enum_str_expr(loc, decl.names[i])))
+    label.text = name
+    sw.cases.push(enum_arm(loc, label, enum_str_expr(loc, name)))
   }
   fnn.body.push(stmt_expr(loc, sw))
   fnn
@@ -88,13 +88,13 @@ pub fn enum_from_i_method(loc: Location, owner: String, decl: EnumDecl): Functio
   // member's value, which the checker gives it (value_of)
   sw = Expr.new(ex_switch, loc)
   sw.cond = enum_name_expr(loc, "n")
-  for i in 0..decl.names.size {
+  for name in decl.names {
     label = CaseLabel.new(lb_member, loc)
-    label.text = decl.names[i]
+    label.text = name
     label.value_of = owner
     arm = SwitchCase.new(loc)
     arm.labels.push(label)
-    arm.body.push(stmt_return(loc, enum_member_expr(loc, owner, decl.names[i])))
+    arm.body.push(stmt_return(loc, enum_member_expr(loc, owner, name)))
     sw.cases.push(arm)
   }
   fnn.body.push(stmt_expr(loc, sw))
@@ -110,12 +110,12 @@ pub fn enum_from_name_method(loc: Location, owner: String, decl: EnumDecl): Func
   // the size, then one memcmp per name of that size)
   sw = Expr.new(ex_switch, loc)
   sw.cond = enum_name_expr(loc, "s")
-  for i in 0..decl.names.size {
+  for name in decl.names {
     label = CaseLabel.new(lb_string, loc)
-    label.text = decl.names[i]
+    label.text = name
     arm = SwitchCase.new(loc)
     arm.labels.push(label)
-    arm.body.push(stmt_return(loc, enum_member_expr(loc, owner, decl.names[i])))
+    arm.body.push(stmt_return(loc, enum_member_expr(loc, owner, name)))
     sw.cases.push(arm)
   }
   fnn.body.push(stmt_expr(loc, sw))
@@ -129,8 +129,8 @@ pub fn enum_members_method(loc: Location, owner: String, decl: EnumDecl): Functi
   fnn = enum_synth_fn(loc, owner, "members", ret)
   fnn.type_method = true
   arr = Expr.new(ex_array, loc)
-  for i in 0..decl.names.size {
-    arr.elems.push(enum_member_expr(loc, owner, decl.names[i]))
+  for name in decl.names {
+    arr.elems.push(enum_member_expr(loc, owner, name))
   }
   fnn.body.push(stmt_expr(loc, arr))
   fnn
@@ -150,8 +150,7 @@ pub fn enum_message_method(loc: Location, owner: String): Function {
 // A member written with capitals, in snake_case (`NotFound` -> `not_found`).
 pub fn enum_snake(name: String): String {
   buf = Buf.new()
-  for i in 0..name.size {
-    c = name[i]
+  for i, c in name.bytes {
     if c >= 65 && c <= 90 {
       if i > 0 && name[i - 1] != 95 {
         buf.push_str("_")

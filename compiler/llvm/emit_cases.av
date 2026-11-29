@@ -45,24 +45,20 @@ pub fn mir_build_module(name: String): MModule? {
     if f = m.func("av.main/tag") {
       blk = f.blocks[1]
       kept: Array(MStmt) = []
-      i = 0
-      while i < blk.stmts.size {
-        if blk.stmts[i].kind != msk_barrier {
-          kept.push(blk.stmts[i])
+      for stmt in blk.stmts {
+        if stmt.kind != msk_barrier {
+          kept.push(stmt)
         }
-        i += 1
       }
       blk.stmts = kept
     }
     return m
   }
   finals = mir_selftest_finals()
-  i = 0
-  while i < finals.size {
-    if finals[i] == name {
+  for final in finals {
+    if final == name {
       return st_ok_module(name)
     }
-    i += 1
   }
   nil
 }
@@ -125,15 +121,13 @@ fn ec_main_begin(b: MirBuilder) {
 
 fn ec_prologue(b: MirBuilder) {
   slots: Array(Int) = []
-  i = 0
-  while i < b.func.locals.size {
-    if b.func.locals[i].slot {
+  for i, local in b.func.locals {
+    if local.slot {
       slots.push(i)
       if !b.func.is_param(i) {
         b.assign(b.pl(i), b.rv_zero())
       }
     }
-    i += 1
   }
   b.gc_enter()
   b.gc_roots(slots)

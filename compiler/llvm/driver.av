@@ -64,17 +64,15 @@ pub fn llvm_verify(m: MModule): String {
     return ""
   }
   buf = Buf.new()
-  i = 0
-  while i < errs.size {
+  for i, err in errs {
     if i > 0 {
       buf.push_str("\n")
     }
-    r = errs[i].render(m)
+    r = err.render(m)
     if r.size > 0 && r[r.size - 1] == 10 {
       r = r[..r.size - 1]
     }
     buf.push_str(r)
-    i += 1
   }
   buf.to_s()
 }
@@ -430,13 +428,11 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
   line = linker_flags_s(extra)
   words = line.split(" ")
   flags: Array(String) = []
-  i = 0
-  while i < words.size {
-    if words[i].size > 0 {
-      args.push(words[i])
-      flags.push(words[i])
+  for word in words {
+    if word.size > 0 {
+      args.push(word)
+      flags.push(word)
     }
-    i += 1
   }
   dir = llvm_out_parent(obj)
   script = ""

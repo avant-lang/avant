@@ -76,10 +76,8 @@ pub class Expander {
     empty_c: Array(ComptimeWalk) = []
     self.program.comptimes = empty_c
     fns = program_all_functions(self.program)
-    i = 0
-    while i < fns.size {
-      fns[i].body = expand_stmt_list(fns[i].body)
-      i += 1
+    for f in fns {
+      f.body = expand_stmt_list(f.body)
     }
     self.program
   }
@@ -90,11 +88,9 @@ pub class Expander {
       if own.size == 0 {
         own = q.owner
       }
-      j = 0
-      while j < q.functions.size {
-        fnn = fill_and_hygiene_fn(clone_function(q.functions[j]))
+      for function in q.functions {
+        fnn = fill_and_hygiene_fn(clone_function(function))
         inject_function(fnn, own, q.mod_name)
-        j += 1
       }
     }
   }
@@ -106,19 +102,15 @@ pub class Expander {
       if own.size == 0 {
         own = walk.owner
       }
-      j = 0
-      while j < fields.size {
+      for field in fields {
         self.ctx_var = walk.var_name
-        self.ctx_field = fields[j]
-        k = 0
-        while k < walk.qdecl.functions.size {
-          fnn = fill_and_hygiene_fn(clone_function(walk.qdecl.functions[k]))
+        self.ctx_field = field
+        for function in walk.qdecl.functions {
+          fnn = fill_and_hygiene_fn(clone_function(function))
           inject_function(fnn, own, walk.mod_name)
-          k += 1
         }
         self.ctx_var = ""
         self.ctx_field = nil
-        j += 1
       }
     }
   }
@@ -222,19 +214,15 @@ pub class Expander {
     if t = fnn.return_type {
       fnn.return_type = fill_type_name(t)
     }
-    i = 0
-    while i < fnn.params.size {
-      fnn.params[i].type = fill_type_name(fnn.params[i].type)
-      if d = fnn.params[i].default {
-        fnn.params[i].default = fill_expr(d)
+    for param in fnn.params {
+      param.type = fill_type_name(param.type)
+      if d = param.default {
+        param.default = fill_expr(d)
       }
-      i += 1
     }
     body: Array(Stmt) = []
-    i = 0
-    while i < fnn.body.size {
-      body.push(fill_stmt(fnn.body[i]))
-      i += 1
+    for stmt in fnn.body {
+      body.push(fill_stmt(stmt))
     }
     fnn.body = body
   }
@@ -244,20 +232,16 @@ pub class Expander {
       return splice_to_type(sp)
     }
     args: Array(TypeName) = []
-    i = 0
-    while i < tn.args.size {
-      args.push(fill_type_name(tn.args[i]))
-      i += 1
+    for arg in tn.args {
+      args.push(fill_type_name(arg))
     }
     tn.args = args
     if r = tn.ret {
       tn.ret = fill_type_name(r)
     }
     members: Array(TypeName) = []
-    i = 0
-    while i < tn.members.size {
-      members.push(fill_type_name(tn.members[i]))
-      i += 1
+    for member in tn.members {
+      members.push(fill_type_name(member))
     }
     tn.members = members
     tn
@@ -285,20 +269,14 @@ pub class Expander {
       if c = s.cond {
         out.cond = fill_expr(c)
       }
-      i = 0
-      while i < s.pre.size {
-        out.pre.push(fill_stmt(s.pre[i]))
-        i += 1
+      for stmt in s.pre {
+        out.pre.push(fill_stmt(stmt))
       }
-      i = 0
-      while i < s.then_body.size {
-        out.then_body.push(fill_stmt(s.then_body[i]))
-        i += 1
+      for stmt in s.then_body {
+        out.then_body.push(fill_stmt(stmt))
       }
-      i = 0
-      while i < s.else_body.size {
-        out.else_body.push(fill_stmt(s.else_body[i]))
-        i += 1
+      for stmt in s.else_body {
+        out.else_body.push(fill_stmt(stmt))
       }
       return out
     }
@@ -313,15 +291,11 @@ pub class Expander {
         out.expr = fill_expr(e)
       }
       out.op = s.op
-      i = 0
-      while i < s.pre.size {
-        out.pre.push(fill_stmt(s.pre[i]))
-        i += 1
+      for stmt in s.pre {
+        out.pre.push(fill_stmt(stmt))
       }
-      i = 0
-      while i < s.body.size {
-        out.body.push(fill_stmt(s.body[i]))
-        i += 1
+      for stmt in s.body {
+        out.body.push(fill_stmt(stmt))
       }
       return out
     }
@@ -337,10 +311,8 @@ pub class Expander {
       if e = s.expr {
         out.expr = fill_expr(e)
       }
-      i = 0
-      while i < s.body.size {
-        out.body.push(fill_stmt(s.body[i]))
-        i += 1
+      for stmt in s.body {
+        out.body.push(fill_stmt(stmt))
       }
       return out
     }
@@ -366,10 +338,8 @@ pub class Expander {
 
   pub fn fill_stmt_list(body: Array(Stmt)): Array(Stmt) {
     out: Array(Stmt) = []
-    i = 0
-    while i < body.size {
-      out.push(fill_stmt(body[i]))
-      i += 1
+    for stmt in body {
+      out.push(fill_stmt(stmt))
     }
     out
   }
@@ -388,10 +358,8 @@ pub class Expander {
         e.receiver = fill_expr(r)
       }
       args: Array(Expr) = []
-      i = 0
-      while i < e.args.size {
-        args.push(fill_expr(e.args[i]))
-        i += 1
+      for arg in e.args {
+        args.push(fill_expr(arg))
       }
       e.args = args
       if b = e.block {
@@ -466,20 +434,16 @@ pub class Expander {
     if k == ex_struct {
       out = clone_expr(e)
       fe: Array(Expr) = []
-      i = 0
-      while i < e.field_exprs.size {
-        fe.push(fill_expr(e.field_exprs[i]))
-        i += 1
+      for field_expr in e.field_exprs {
+        fe.push(fill_expr(field_expr))
       }
       out.field_exprs = fe
       return out
     }
     if k == ex_array || k == ex_hash_lit {
       out = Expr.new(k, e.loc)
-      i = 0
-      while i < e.elems.size {
-        out.elems.push(fill_expr(e.elems[i]))
-        i += 1
+      for elem in e.elems {
+        out.elems.push(fill_expr(elem))
       }
       return out
     }
@@ -535,10 +499,8 @@ pub class Expander {
         arm.body = fill_stmt_list(arm.body)
       }
       eb: Array(Stmt) = []
-      i = 0
-      while i < e.else_body.size {
-        eb.push(fill_stmt(e.else_body[i]))
-        i += 1
+      for stmt in e.else_body {
+        eb.push(fill_stmt(stmt))
       }
       out.else_body = eb
       return out
@@ -711,13 +673,13 @@ pub class Expander {
     if map.size == 0 {
       return
     }
-    for i in 0..fnn.params.size {
-      if mapped = map.get(fnn.params[i].name) {
-        fnn.params[i].name = mapped
+    for param in fnn.params {
+      if mapped = map.get(param.name) {
+        param.name = mapped
       }
       // A default may name an earlier parameter, renamed with it.
-      if d = fnn.params[i].default {
-        fnn.params[i].default = rename_expr(d, map)
+      if d = param.default {
+        param.default = rename_expr(d, map)
       }
     }
     if r = fnn.receiver, mapped = map.get(r.name) {
@@ -819,10 +781,8 @@ pub class Expander {
       if r = e.receiver {
         collect_introduced_expr(r, into)
       }
-      i = 0
-      while i < e.args.size {
-        collect_introduced_expr(e.args[i], into)
-        i += 1
+      for arg in e.args {
+        collect_introduced_expr(arg, into)
       }
       return
     }
@@ -857,18 +817,14 @@ pub class Expander {
       return
     }
     if k == ex_struct {
-      i = 0
-      while i < e.field_exprs.size {
-        collect_introduced_expr(e.field_exprs[i], into)
-        i += 1
+      for field_expr in e.field_exprs {
+        collect_introduced_expr(field_expr, into)
       }
       return
     }
     if k == ex_array || k == ex_hash_lit {
-      i = 0
-      while i < e.elems.size {
-        collect_introduced_expr(e.elems[i], into)
-        i += 1
+      for elem in e.elems {
+        collect_introduced_expr(elem, into)
       }
       return
     }
@@ -902,15 +858,13 @@ pub class Expander {
       if c = e.cond {
         collect_introduced_expr(c, into)
       }
-      i = 0
-      while i < e.cases.size {
-        for label in e.cases[i].labels {
+      for c in e.cases {
+        for label in c.labels {
           if label.bind.size > 0 {
             into.push(label.bind)
           }
         }
-        collect_introduced(e.cases[i].body, into)
-        i += 1
+        collect_introduced(c.body, into)
       }
       collect_introduced(e.else_body, into)
       return
@@ -925,10 +879,8 @@ pub class Expander {
 
   pub fn rename_stmt_list(body: Array(Stmt), map: Hash(String, String)): Array(Stmt) {
     out: Array(Stmt) = []
-    i = 0
-    while i < body.size {
-      out.push(rename_stmt(body[i], map))
-      i += 1
+    for stmt in body {
+      out.push(rename_stmt(stmt, map))
     }
     out
   }
@@ -1037,10 +989,8 @@ pub class Expander {
         out.receiver = rename_expr(r, map)
       }
       args: Array(Expr) = []
-      i = 0
-      while i < e.args.size {
-        args.push(rename_expr(e.args[i], map))
-        i += 1
+      for arg in e.args {
+        args.push(rename_expr(arg, map))
       }
       out.args = args
       if b = e.block {
@@ -1097,10 +1047,8 @@ pub class Expander {
     if k == ex_struct {
       out = clone_expr(e)
       fe: Array(Expr) = []
-      i = 0
-      while i < e.field_exprs.size {
-        fe.push(rename_expr(e.field_exprs[i], map))
-        i += 1
+      for field_expr in e.field_exprs {
+        fe.push(rename_expr(field_expr, map))
       }
       out.field_exprs = fe
       return out
@@ -1119,8 +1067,8 @@ pub class Expander {
       if sz = e.size_expr {
         out.size_expr = rename_expr(sz, map)
       }
-      for i in 0..e.elems.size {
-        out.elems[i] = rename_expr(e.elems[i], map)
+      for i, elem in e.elems {
+        out.elems[i] = rename_expr(elem, map)
       }
       return out
     }

@@ -130,9 +130,7 @@ pub class RePat {
     }
     buf = Buf.new(raw.size + 2)
     buf.push_byte(q)
-    i = 0
-    while i < raw.size {
-      c = raw[i]
+    for c in raw.bytes {
       if c == q || c == 92 {
         buf.push_byte(92)
         buf.push_byte(c)
@@ -145,7 +143,6 @@ pub class RePat {
       } else {
         buf.push_byte(c)
       }
-      i += 1
     }
     buf.push_byte(q)
     buf.to_s()
@@ -561,13 +558,11 @@ pub class RePat {
       fail("non-greedy")
       return ""
     }
-    i = 0
-    while i < raw.size {
-      if raw[i] == 10 {
+    for c in raw.bytes {
+      if c == 10 {
         fail("non-greedy")
         return ""
       }
-      i += 1
     }
     if raw.size == 1 {
       one = class_atom(raw[0])
@@ -1222,8 +1217,8 @@ pub class ReShape {
   // Two fixed branches, a shorter than b: can a match of a be the start
   // of a match of b?
   pub fn prefix_overlap(a: Array(Array(Bool)), b: Array(Array(Bool))): Bool {
-    for i in 0..a.size {
-      if disjoint(a[i], b[i]) {
+    for i, x in a {
+      if disjoint(x, b[i]) {
         return false
       }
     }
@@ -1258,8 +1253,8 @@ pub class ReShape {
       is_fixed.push(fixed_seq(k, sets))
       fixed.push(sets)
     }
-    for i in 0..n.kids.size {
-      fi = first_of(n.kids[i])
+    for i, kid in n.kids {
+      fi = first_of(kid)
       j = i + 1
       while j < n.kids.size {
         if !disjoint(fi, first_of(n.kids[j])) {
@@ -1474,12 +1469,10 @@ pub fn re2c_key(pat: String, flags: Int): String {
 }
 
 pub fn body_has_capture(body: String): Bool {
-  i = 0
-  while i < body.size {
-    if body[i] == 40 {
+  for c in body.bytes {
+    if c == 40 {
       return true
     }
-    i += 1
   }
   false
 }
@@ -1611,30 +1604,22 @@ pub class Re2cCollect {
     if a = expr.size_expr {
       walk_expr(a)
     }
-    i = 0
-    while i < expr.args.size {
-      walk_expr(expr.args[i])
-      i += 1
+    for arg in expr.args {
+      walk_expr(arg)
     }
-    i = 0
-    while i < expr.elems.size {
-      walk_expr(expr.elems[i])
-      i += 1
+    for elem in expr.elems {
+      walk_expr(elem)
     }
-    i = 0
-    while i < expr.field_exprs.size {
-      walk_expr(expr.field_exprs[i])
-      i += 1
+    for field_expr in expr.field_exprs {
+      walk_expr(field_expr)
     }
     for part in expr.parts {
       if inner = part.expr {
         walk_expr(inner)
       }
     }
-    i = 0
-    while i < expr.cases.size {
-      walk_stmts(expr.cases[i].body)
-      i += 1
+    for c in expr.cases {
+      walk_stmts(c.body)
     }
     if b = expr.block {
       walk_stmts(b.body)
@@ -1662,10 +1647,8 @@ pub class Re2cCollect {
   }
 
   pub fn walk_fns(fns: Array(Function)) {
-    i = 0
-    while i < fns.size {
-      walk_stmts(fns[i].body)
-      i += 1
+    for f in fns {
+      walk_stmts(f.body)
     }
   }
 
@@ -1693,9 +1676,8 @@ pub class Re2cCollect {
         any_cap = true
       }
     }
-    for i in 0..self.bodies.size {
+    for i, body in self.bodies {
       id = i + 1
-      body = self.bodies[i]
       cap = body_has_capture(body)
       buf.push_str("static int32_t avant_re2c_find_${id}(const char *s, avant_int from, avant_int *m0, avant_int *m1, avant_int *c0, avant_int *c1) {\n")
       buf.push_str("  size_t n = avant_str_n(s ? s : \"\");\n")

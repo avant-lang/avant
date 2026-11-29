@@ -484,9 +484,7 @@ pub fn (checker_self: Checker) check_copy_calls {
   for f in checker_self.pending {
     rw.add(f)
   }
-  i = 0
-  while i < checker_self.copy_calls.size {
-    e = checker_self.copy_calls[i]
+  for i, e in checker_self.copy_calls {
     if rw.writes(e.resolved) {
       name = e.callee
       if e.kind == ex_field {
@@ -495,7 +493,6 @@ pub fn (checker_self: Checker) check_copy_calls {
       checker_self.fail(e.loc, "this call changes a copy: ${name} changes its receiver, and ${copy_param_what(checker_self.copy_call_names[i], checker_self.copy_call_kinds[i])}")
       return
     }
-    i += 1
   }
 }
 
@@ -956,8 +953,8 @@ pub fn for_unadvance_expr(e: Expr, counter: String) {
     return
   }
   if e.kind == ex_switch {
-    for ci in 0..e.cases.size {
-      e.cases[ci].body = for_unadvance(e.cases[ci].body, counter)
+    for c in e.cases {
+      c.body = for_unadvance(c.body, counter)
     }
     e.else_body = for_unadvance(e.else_body, counter)
   }

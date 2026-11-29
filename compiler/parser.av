@@ -27,8 +27,8 @@ pub fn hex_digit_val(c: Int): Int {
 pub fn parse_u64_digits(s: String, radix: Int): UInt64? {
   n = 0u64
   r = radix.to_u64()
-  for i in 0..s.size {
-    v = hex_digit_val(s[i])
+  for c in s.bytes {
+    v = hex_digit_val(c)
     if v < 0 || v >= radix {
       return nil
     }
@@ -46,8 +46,7 @@ pub fn parse_u64_digits(s: String, radix: Int): UInt64? {
 // max_depth.
 pub fn snake_case_of(name: String): String {
   b = Buf.new()
-  for i in 0..name.size {
-    c = name[i]
+  for i, c in name.bytes {
     if c >= 65 && c <= 90 {
       if i > 0 && name[i - 1] != 95 && !(name[i - 1] >= 65 && name[i - 1] <= 90) {
         b.push_byte(95)
@@ -510,9 +509,7 @@ pub class Parser {
   // that follows a value statement nobody uses (the old reading joined
   // the two lines into one expression).
   pub fn lead_check(stmts: Array(Stmt)) {
-    i = 0
-    while i < stmts.size {
-      s = stmts[i]
+    for i, s in stmts {
       if s.lead != 0 {
         t = lead_text(s.lead)
         hint = "to continue the line before, end it with the operator or an open bracket (`total = a -` then `b`)"
@@ -530,7 +527,6 @@ pub class Parser {
           }
         }
       }
-      i += 1
     }
     if stmts.size > 0 && stmts[stmts.size - 1].kind == st_defer {
       // Nothing follows it in its block: it would run at once.
@@ -941,12 +937,10 @@ pub class Parser {
     self.tparam_bounds = []
     while true {
       tok = expect(tk_ident)
-      i = 0
-      while i < names.size {
-        if names[i] == tok.value {
+      for name in names {
+        if name == tok.value {
           fail(tok.loc, "duplicate type parameter ${tok.value}")
         }
-        i += 1
       }
       names.push(tok.value)
       self.skip_newlines()
@@ -1132,8 +1126,8 @@ pub class Parser {
         value = 0
       }
       if decl.first_named < 0 {
-        for j in 0..decl.vals.size {
-          if fits && decl.vals[j] == value {
+        for j, val in decl.vals {
+          if fits && val == value {
             fail(tok.loc, "members ${decl.names[j]} and ${mname} of ${name} have the same value ${value}")
           }
         }
@@ -3907,11 +3901,11 @@ pub class Parser {
     segs: Array(String) = []
     if collect_idents(expr, segs) {
       buf = Buf.new()
-      for i in 0..segs.size {
+      for i, seg in segs {
         if i > 0 {
           buf.push_str(".")
         }
-        buf.push_str(segs[i])
+        buf.push_str(seg)
       }
       return buf.to_s()
     }
@@ -4582,8 +4576,8 @@ pub fn range_advance_expr(rs: RangeStep, e: Expr, counter: String, loc: Location
     return
   }
   if e.kind == ex_switch {
-    for ci in 0..e.cases.size {
-      e.cases[ci].body = range_advance(rs, e.cases[ci].body, counter, loc)
+    for c in e.cases {
+      c.body = range_advance(rs, c.body, counter, loc)
     }
     e.else_body = range_advance(rs, e.else_body, counter, loc)
   }

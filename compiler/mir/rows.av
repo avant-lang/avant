@@ -236,9 +236,9 @@ fn rw_summary(m: MModule): Array(Bool) {
   changed = true
   while changed {
     changed = false
-    for i in 0..m.funcs.size {
+    for i, func in m.funcs {
       if keep[i] {
-        f = m.funcs[i]
+        f = func
         ok = true
         for blk in f.blocks {
           for st in blk.stmts {
@@ -393,8 +393,8 @@ class RwLoop {
 // Whether the loop keeps row objects of type rt held by arrays of type gt.
 fn rw_loop_keeps(m: MModule, lp: RwLoop, rt: Int, gt: Int, keep: Array(Bool)): Bool {
   f = lp.f
-  for b in 0..lp.body.size {
-    if lp.body[b] {
+  for b, member in lp.body {
+    if member {
       for st in f.blocks[b].stmts {
         if st.kind == msk_assign {
           if p = st.place, rw_store_changes(m.types, f, p, rt, gt, false) {
@@ -678,9 +678,9 @@ fn rw_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
             for by in 0..n0 {
               if body[by] {
                 bk = f.blocks[by]
-                for q in 0..bk.stmts.size {
+                for q, stmt in bk.stmts {
                   if !(by == bx && q == j) {
-                    rw_stmt(bk.stmts[q], r, nr)
+                    rw_stmt(stmt, r, nr)
                   }
                 }
                 if t = bk.term {

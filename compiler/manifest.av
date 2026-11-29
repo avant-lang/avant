@@ -46,8 +46,8 @@ pub class PkgManifest {
   }
 
   pub fn link_mode(name: String): String {
-    for i in 0..self.link_names.size {
-      if self.link_names[i] == name {
+    for i, link_name in self.link_names {
+      if link_name == name {
         return self.link_modes[i]
       }
     }
@@ -196,9 +196,7 @@ pub fn pkg_is_sha(s: String): Bool {
   if s.size != 40 {
     return false
   }
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     ok = false
     if c >= 48 && c <= 57 {
       ok = true
@@ -212,7 +210,6 @@ pub fn pkg_is_sha(s: String): Bool {
     if !ok {
       return false
     }
-    i += 1
   }
   true
 }
@@ -402,14 +399,12 @@ pub fn pkg_apply_coverage(m: PkgManifest, key: String, val: String, path: String
     }
     list = pkg_string_list(val)
     if list.ok {
-      i = 0
-      while i < list.items.size {
+      for item in list.items {
         if k == "include" {
-          m.cov_include.push(list.items[i])
+          m.cov_include.push(item)
         } else {
-          m.cov_exclude.push(list.items[i])
+          m.cov_exclude.push(item)
         }
-        i += 1
       }
     } else {
       pkg_note_cov(m, "${path}:${line_no}: ${k} needs a string or a list of strings")
@@ -456,12 +451,10 @@ pub fn pkg_inside_path(p: String): Bool {
   if p.size == 0 || p[0] == 47 {
     return false
   }
-  i = 0
-  while i < p.size {
-    if p[i] == 92 {
+  for c in p.bytes {
+    if c == 92 {
       return false
     }
-    i += 1
   }
   for seg in p.split("/") {
     if seg == ".." || seg.size == 0 {
@@ -476,14 +469,11 @@ pub fn pkg_lib_name(n: String): Bool {
   if n.size == 0 || n[0] == 45 {
     return false
   }
-  i = 0
-  while i < n.size {
-    c = n[i]
+  for c in n.bytes {
     ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45 || c == 46 || c == 43
     if !ok {
       return false
     }
-    i += 1
   }
   true
 }
@@ -923,13 +913,11 @@ pub fn pkg_lock_push(lock: PkgLock, name: String, source: String, rev: String) {
 // A string as a TOML basic string's body: `"` and `\\` escaped.
 pub fn pkg_toml_escape(s: String): String {
   b = Buf.new()
-  i = 0
-  while i < s.size {
-    if s[i] == 34 || s[i] == 92 {
+  for c in s.bytes {
+    if c == 34 || c == 92 {
       b.push_byte(92)
     }
-    b.push_byte(s[i])
-    i += 1
+    b.push_byte(c)
   }
   b.to_s()
 }
@@ -1132,8 +1120,7 @@ pub fn pkg_dep_set(dir: String): DepSet {
     set.fail(man_path, "avant.toml names dependencies and there is no avant.lock (${fetch_hint})")
     return set
   }
-  for ni in 0..needed.size {
-    name = needed[ni]
+  for name in needed {
     if ent = lock.find(name) {
       if d = pkg_find_dep(root.deps, name) {
         if d.git != ent.git {
@@ -1239,14 +1226,11 @@ pub fn pkg_dep_name_ok(name: String): Bool {
   if name.size == 0 || name[0] == 46 {
     return false
   }
-  i = 0
-  while i < name.size {
-    c = name[i]
+  for c in name.bytes {
     ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45 || c == 46
     if !ok {
       return false
     }
-    i += 1
   }
   true
 }

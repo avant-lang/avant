@@ -341,8 +341,7 @@ fn rn_find(m: MModule, f: MFunc, blk: MBlock, keep: Array(Bool)): RnRun? {
   runs: Array(RnRun) = []
   ix = [0, 0, 0]
   sz = [0, 0, 0]
-  for j in 0..blk.stmts.size {
-    st = blk.stmts[j]
+  for j, st in blk.stmts {
     // What this statement changes closes the runs it touches.
     d = mir_stmt_def(st)
     kept = rn_keeps(m, f, st, keep)
@@ -458,8 +457,8 @@ fn rn_split(m: MModule, f: MFunc, chain: Array(Int), cb: Array(Int), cj: Array(I
   loc = first.stmts[jp].loc
   // Each statement's place in the run: skip the run's checks in the copy.
   skip: Array(Array(Bool)) = []
-  for i in 0..chain.size {
-    skip.push(mir_bools(f.blocks[chain[i]].stmts.size, false))
+  for b in chain {
+    skip.push(mir_bools(f.blocks[b].stmts.size, false))
   }
   for a in run.at {
     skip[cb[a]][cj[a]] = true
@@ -645,8 +644,8 @@ fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int))) {
           k = rn_str_key(st)
           if k >= 0 && defs[st.dest] == 1 && !mir_is_verdict_local(f, st.dest) {
             hit = -1
-            for x in 0..keys.size {
-              if keys[x] == k && names[x] == st.callee && f.locals[vals[x]].ty == f.locals[st.dest].ty {
+            for x, key in keys {
+              if key == k && names[x] == st.callee && f.locals[vals[x]].ty == f.locals[st.dest].ty {
                 hit = vals[x]
               }
             }
@@ -682,11 +681,11 @@ fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int))) {
             nn: Array(String) = []
             nk: Array(Int) = []
             nv: Array(Int) = []
-            for x in 0..keys.size {
-              gone = keys[x] == d || vals[x] == d || (drop_data && names[x] == "avant_str_data")
+            for x, key in keys {
+              gone = key == d || vals[x] == d || (drop_data && names[x] == "avant_str_data")
               if !gone {
                 nn.push(names[x])
-                nk.push(keys[x])
+                nk.push(key)
                 nv.push(vals[x])
               }
             }
@@ -698,12 +697,12 @@ fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int))) {
         if ins_j.size > 0 {
           ns: Array(MStmt) = []
           x = 0
-          for j in 0..blk.stmts.size {
+          for j, stmt in blk.stmts {
             if x < ins_j.size && ins_j[x] == j {
               ns.concat(ins_s[x])
               x += 1
             }
-            ns.push(blk.stmts[j])
+            ns.push(stmt)
           }
           blk.stmts = ns
         }
@@ -755,8 +754,8 @@ pub fn mir_runs_pass(m: MModule) {
         cj: Array(Int) = []
         for i in 0..chain.size {
           blk = f.blocks[chain[i]]
-          for j in 0..blk.stmts.size {
-            flat.stmts.push(blk.stmts[j])
+          for j, stmt in blk.stmts {
+            flat.stmts.push(stmt)
             cb.push(i)
             cj.push(j)
           }

@@ -388,8 +388,8 @@ fn hd_guarded(f: MFunc, body: Array(Bool), hdr: Int, n0: Int, a: Int, clob: Arra
     if body[b] {
       v = inb[b]
       blk = f.blocks[b]
-      for j in 0..blk.stmts.size {
-        if hd_derefs(blk.stmts[j], a) {
+      for j, stmt in blk.stmts {
+        if hd_derefs(stmt, a) {
           v = true
         }
         if clob[b][j] && !v {
@@ -497,8 +497,8 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
           a = out[0]
           if !made[d] && cx.mark[a] != cx.stamp && !(a < cx.addr.size && cx.addr[a]) {
             seen = false
-            for q in 0..arrs.size {
-              if arrs[q] == a && words[q] == out[1] {
+            for q, arr in arrs {
+              if arr == a && words[q] == out[1] {
                 seen = true
               }
             }
@@ -526,9 +526,9 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
     c3: Array(Bool) = []
     if body[b] {
       blk = f.blocks[b]
-      for j in 0..blk.stmts.size {
+      for j, stmt in blk.stmts {
         x = hd_changes(m, f, blk, j, keep)
-        y = mir_lv_call_collects(m, blk.stmts[j], coll)
+        y = mir_lv_call_collects(m, stmt, coll)
         c1.push(x)
         c2.push(y)
         c3.push(x || y)
@@ -545,24 +545,24 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
   // array).
   in_hdr = mir_bools(arrs.size, false)
   ok = mir_bools(arrs.size, false)
-  for q in 0..arrs.size {
+  for q, arr in arrs {
     for st in f.blocks[hdr].stmts {
-      if hd_derefs(st, arrs[q]) {
+      if hd_derefs(st, arr) {
         in_hdr[q] = true
       }
     }
   }
-  for q in 0..arrs.size {
+  for q, arr in arrs {
     prev = -1
     for r in 0..q {
-      if arrs[r] == arrs[q] {
+      if arrs[r] == arr {
         prev = r
       }
     }
     if prev >= 0 {
       ok[q] = ok[prev]
     } else {
-      ok[q] = in_hdr[q] || hd_guarded(f, body, hdr, n0, arrs[q], any, preds)
+      ok[q] = in_hdr[q] || hd_guarded(f, body, hdr, n0, arr, any, preds)
     }
   }
   // Only a word some iteration can run without reading again: a path
@@ -594,8 +594,7 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
   cur = first
   held: Array(Int) = []
   moved = 0
-  for q in 0..arrs.size {
-    a = arrs[q]
+  for q, a in arrs {
     k = words[q]
     h = -1
     if ok[q] {
@@ -653,10 +652,10 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
         st = blk.stmts[j]
         if hd_match(ts, f, st, out) {
           d = mir_stmt_def(st)
-          for q in 0..arrs.size {
-            if held[q] >= 0 && arrs[q] == out[0] && words[q] == out[1] && !made[d] {
+          for q, arr in arrs {
+            if held[q] >= 0 && arr == out[0] && words[q] == out[1] && !made[d] {
               if pend[q] {
-                outs.push(hd_assign(st.loc, held[q], hd_use(hd_word(arrs[q], words[q]))))
+                outs.push(hd_assign(st.loc, held[q], hd_use(hd_word(arr, words[q]))))
                 pend[q] = false
               }
               if m.verdicts {
@@ -665,7 +664,7 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
                 t = mir_verdict_local(f, f.locals[d].ty)
                 hd_grow(made, f)
                 made[t] = true
-                outs.push(hd_assign(st.loc, t, hd_use(hd_word(arrs[q], words[q]))))
+                outs.push(hd_assign(st.loc, t, hd_use(hd_word(arr, words[q]))))
                 vs = mir_verdict_same(m, f, st.loc, t, held[q], "an array's size or buffer word proven unchanged since it was read changed", mir_by_heads())
                 hd_grow(made, f)
                 outs.concat(vs)
@@ -681,13 +680,13 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
           }
         }
       }
-      for q in 0..arrs.size {
+      for q, arr in arrs {
         if pend[q] {
           ploc = loc
           if t = blk.term {
             ploc = t.loc
           }
-          outs.push(hd_assign(ploc, held[q], hd_use(hd_word(arrs[q], words[q]))))
+          outs.push(hd_assign(ploc, held[q], hd_use(hd_word(arr, words[q]))))
         }
       }
       blk.stmts = outs
@@ -724,15 +723,15 @@ fn hd_func(m: MModule, f: MFunc, keep: Array(Bool), coll: Array(Bool)) {
   // with its row's words held. Innermost loops never share a block, and
   // a preheader changes only its own header's predecessors, so one loop
   // forest serves them all.
-  for li in 0..lps.headers.size {
+  for li, header in lps.headers {
     inner = false
     for h2 in lps.headers {
-      if h2 != lps.headers[li] && lps.bodies[li][h2] {
+      if h2 != header && lps.bodies[li][h2] {
         inner = true
       }
     }
-    if lps.headers[li] != 0 && !inner {
-      hd_hoist_one(m, f, lps.bodies[li], lps.headers[li], keep, coll, made, cx)
+    if header != 0 && !inner {
+      hd_hoist_one(m, f, lps.bodies[li], header, keep, coll, made, cx)
     }
   }
 }

@@ -115,9 +115,9 @@ pub fn (lw: MirLower) task_layout(e: Expr, sym: String, par: Bool): Int {
       names.push("out")
     }
   }
-  for i in 0..e.cap_names.size {
+  for i, cap_name in e.cap_names {
     fields.push(lw.field_mty(e.cap_tys[i], e.loc))
-    names.push(e.cap_names[i])
+    names.push(cap_name)
   }
   if lw.failed() {
     return -1
@@ -716,13 +716,11 @@ pub fn (lw: MirLower) task_boxes_opt(e: Expr?, names: Array(String), tys: Array(
 
 pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(Ty)) {
   if e.kind == ex_lambda {
-    i = 0
-    while i < e.cap_names.size {
-      if mir_name_index(names, e.cap_names[i]) < 0 {
-        names.push(e.cap_names[i])
+    for i, cap_name in e.cap_names {
+      if mir_name_index(names, cap_name) < 0 {
+        names.push(cap_name)
         tys.push(e.cap_tys[i])
       }
-      i += 1
     }
     return
   }
@@ -733,30 +731,20 @@ pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(
   lw.task_boxes_opt(e.object, names, tys)
   lw.task_boxes_opt(e.cond, names, tys)
   lw.task_boxes_opt(e.size_expr, names, tys)
-  i = 0
-  while i < e.args.size {
-    lw.task_boxes_expr(e.args[i], names, tys)
-    i += 1
+  for arg in e.args {
+    lw.task_boxes_expr(arg, names, tys)
   }
-  i = 0
-  while i < e.elems.size {
-    lw.task_boxes_expr(e.elems[i], names, tys)
-    i += 1
+  for elem in e.elems {
+    lw.task_boxes_expr(elem, names, tys)
   }
-  i = 0
-  while i < e.field_exprs.size {
-    lw.task_boxes_expr(e.field_exprs[i], names, tys)
-    i += 1
+  for field_expr in e.field_exprs {
+    lw.task_boxes_expr(field_expr, names, tys)
   }
-  i = 0
-  while i < e.parts.size {
-    lw.task_boxes_opt(e.parts[i].expr, names, tys)
-    i += 1
+  for part in e.parts {
+    lw.task_boxes_opt(part.expr, names, tys)
   }
-  i = 0
-  while i < e.cases.size {
-    lw.task_boxes(e.cases[i].body, names, tys)
-    i += 1
+  for c in e.cases {
+    lw.task_boxes(c.body, names, tys)
   }
   lw.task_boxes(e.else_body, names, tys)
   if bl = e.block {

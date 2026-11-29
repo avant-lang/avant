@@ -87,18 +87,17 @@ pub fn (lw: MirLower) clayout_layout(t: Ty, loc: Location): Int {
   id = lw.lw_b.note_layout(name, mlk_clayout, none, nonames)
   fields: Array(Int) = []
   names: Array(String) = []
-  j = 0
-  while j < t.fields.size {
+  for field in t.fields {
     ft = -1
-    if t.fields[j].ty.is_carray() {
-      ft = lw.carray_mty(t.fields[j].ty, loc)
+    if field.ty.is_carray() {
+      ft = lw.carray_mty(field.ty, loc)
     } else {
-      ft = lw.field_mty(t.fields[j].ty, loc)
+      ft = lw.field_mty(field.ty, loc)
     }
-    if t.fields[j].ty.c_scalar > 0 {
-      ft = lw.c_scalar_mty(t.fields[j].ty.c_scalar)
+    if field.ty.c_scalar > 0 {
+      ft = lw.c_scalar_mty(field.ty.c_scalar)
     }
-    if t.fields[j].ty.is_enum() {
+    if field.ty.is_enum() {
       // C's int: read through enum_from_c, written through
       // enum_to_c.
       ft = mt_i32
@@ -107,8 +106,7 @@ pub fn (lw: MirLower) clayout_layout(t: Ty, loc: Location): Int {
       return -1
     }
     fields.push(ft)
-    names.push(t.fields[j].name)
-    j += 1
+    names.push(field.name)
   }
   lw.lw_busy[name] = 0
   lw.lw_m.types.set_fields(id, fields, names)
@@ -349,8 +347,8 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       }
       b.call(-1, "avant_blocking_release", lw.one(b.copy_local(mark)))
     }
-    for k in 0..cells.size {
-      lw.out_back(cells[k], outs[k], out_ks[k], cells_via[k], e.loc)
+    for k, cell in cells {
+      lw.out_back(cell, outs[k], out_ks[k], cells_via[k], e.loc)
     }
     if dest < 0 {
       return zero
@@ -463,10 +461,8 @@ pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOp
     }
     i += 1
   }
-  k = 0
-  while k < aggs.size {
-    lw.blocking_agg_pins(b.pl(aggs[k]), agg_tys[k], f, loc, 0)
-    k += 1
+  for k, agg in aggs {
+    lw.blocking_agg_pins(b.pl(agg), agg_tys[k], f, loc, 0)
   }
 }
 
@@ -477,9 +473,8 @@ pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Locati
   if depth > 16 {
     return
   }
-  k = 0
-  while k < t.fields.size {
-    ft = t.fields[k].ty
+  for k, field in t.fields {
+    ft = field.ty
     if lw.c_ret_string(ft) {
       fty = lw.ty_at(ft, loc, "a C argument's field")
       v = b.temp(fty)
@@ -488,7 +483,6 @@ pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Locati
     } else if ft.is_struct() {
       lw.blocking_agg_pins(b.field(p, k), ft, f, loc, depth + 1)
     }
-    k += 1
   }
 }
 
@@ -562,9 +556,8 @@ pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth:
   if depth > 16 {
     return
   }
-  k = 0
-  while k < t.fields.size {
-    ft = t.fields[k].ty
+  for k, field in t.fields {
+    ft = field.ty
     fp = b.field(p, k)
     if lw.c_ret_string(ft) {
       v = b.temp(lw.ty_at(ft, loc, "a C result's field"))
@@ -573,7 +566,6 @@ pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth:
     } else if ft.is_struct() {
       lw.c_strings_owned_in(fp, ft, loc, depth + 1)
     }
-    k += 1
   }
 }
 
@@ -649,9 +641,8 @@ pub fn (lw: MirLower) c_strings_out_in(p: MPlace, t: Ty, runtime: Bool, loc: Loc
   if depth > 16 {
     return
   }
-  k = 0
-  while k < t.fields.size {
-    ft = t.fields[k].ty
+  for k, field in t.fields {
+    ft = field.ty
     if lw.c_ret_string(ft) {
       fty = lw.ty_at(ft, loc, "a C argument's field")
       v = b.temp(fty)
@@ -660,7 +651,6 @@ pub fn (lw: MirLower) c_strings_out_in(p: MPlace, t: Ty, runtime: Bool, loc: Loc
     } else if ft.is_struct() {
       lw.c_strings_out_in(b.field(p, k), ft, runtime, loc, depth + 1)
     }
-    k += 1
   }
 }
 
@@ -731,18 +721,16 @@ pub fn (lw: MirLower) lower_cb_thunks {
     cb = lw.lw_ffi.cbs[i]
     lw.begin_at(cb.loc)
     ps: Array(Int) = []
-    j = 0
-    while j < cb.fty.members.size {
-      if cb.fty.members[j].is_enum() {
+    for member in cb.fty.members {
+      if member.is_enum() {
         // C's int, checked on the way in.
         ps.push(mt_i32)
-      } else if cb.fty.members[j].c_scalar > 0 {
+      } else if member.c_scalar > 0 {
         // C's width, converted exactly to its Avant view on the way in.
-        ps.push(lw.c_scalar_mty(cb.fty.members[j].c_scalar))
+        ps.push(lw.c_scalar_mty(member.c_scalar))
       } else {
-        ps.push(lw.ty_at(cb.fty.members[j], cb.loc, "a C callback parameter"))
+        ps.push(lw.ty_at(member, cb.loc, "a C callback parameter"))
       }
-      j += 1
     }
     ret = mt_void
     if r = cb.fty.inner {

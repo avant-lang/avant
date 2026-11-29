@@ -99,13 +99,11 @@ pub fn ll_gc_frame_layout(e: LlEmit, f: MFunc) {
   }
   name = "@__avant_frame_map.${e.frame_maps.size}"
   text = "${name} = private unnamed_addr constant { i64, [${roots.size} x i32] } { i64 ${roots.size}, [${roots.size} x i32] ["
-  j = 0
-  while j < roots.size {
+  for j, root in roots {
     if j > 0 {
       text = text + ", "
     }
-    text = text + "i32 ${roots[j]}"
-    j += 1
+    text = text + "i32 ${root}"
   }
   e.frame_maps.push(text + "] }, align 8")
   e.frame_desc = "ptr getelementptr (i8, ptr ${name}, i64 2)"
@@ -137,8 +135,8 @@ pub fn ll_shadow_slots(e: LlEmit, f: MFunc) {
     return
   }
   any = false
-  for i in 0..f.locals.size {
-    ok = i < e.frame_at.size && e.frame_at[i] >= 0 && f.valid_local(i) && e.llt(f.locals[i].ty) == "ptr"
+  for i, local in f.locals {
+    ok = i < e.frame_at.size && e.frame_at[i] >= 0 && f.valid_local(i) && e.llt(local.ty) == "ptr"
     e.shadow.push(ok)
     if ok {
       any = true

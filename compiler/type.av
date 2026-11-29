@@ -244,8 +244,7 @@ pub class Ty {
   }
 
   pub fn field_index(name: String): Int {
-    for i in 0..self.fields.size {
-      f = self.fields[i]
+    for i, f in self.fields {
       if f.name == name {
         return i
       }
@@ -368,8 +367,8 @@ pub class Ty {
     }
     if k == tyk_iface {
       if self.name == other.name && self.ty_args.size == other.ty_args.size {
-        for i in 0..self.ty_args.size {
-          if !self.ty_args[i].same_as(other.ty_args[i]) {
+        for i, ty_arg in self.ty_args {
+          if !ty_arg.same_as(other.ty_args[i]) {
             return false
           }
         }
@@ -381,8 +380,8 @@ pub class Ty {
       if self.members.size != other.members.size {
         return false
       }
-      for i in 0..self.members.size {
-        if !self.members[i].same_as(other.members[i]) {
+      for i, member in self.members {
+        if !member.same_as(other.members[i]) {
           return false
         }
       }
@@ -477,8 +476,8 @@ pub class Ty {
     if self.origin.size > 0 {
       if other.origin.size > 0 {
         if self.origin == other.origin && self.ty_args.size == other.ty_args.size {
-          for i in 0..self.ty_args.size {
-            if !self.ty_args[i].same_as(other.ty_args[i]) {
+          for i, ty_arg in self.ty_args {
+            if !ty_arg.same_as(other.ty_args[i]) {
               return false
             }
           }
@@ -516,11 +515,11 @@ pub class Ty {
         buf.push_str(".")
         buf.push_str(self.origin)
         buf.push_str("(")
-        for i in 0..self.ty_args.size {
+        for i, ty_arg in self.ty_args {
           if i > 0 {
             buf.push_str(", ")
           }
-          buf.push_str(self.ty_args[i].show_as(q))
+          buf.push_str(ty_arg.show_as(q))
         }
         buf.push_str(")")
         return buf.to_s()
@@ -640,13 +639,11 @@ pub class Ty {
   pub fn show_fn_as(q: Bool): String {
     buf = Buf.new()
     buf.push_str("fn(")
-    i = 0
-    while i < self.members.size {
+    for i, member in self.members {
       if i > 0 {
         buf.push_str(", ")
       }
-      buf.push_str(self.members[i].show_as(q))
-      i += 1
+      buf.push_str(member.show_as(q))
     }
     buf.push_str("): ")
     if r = self.inner {
@@ -676,13 +673,11 @@ pub class Ty {
       return buf.to_s()
     }
     buf = Buf.new()
-    i = 0
-    while i < self.members.size {
+    for i, member in self.members {
       if i > 0 {
         buf.push_str(" | ")
       }
-      buf.push_str(self.members[i].show_as(q))
-      i += 1
+      buf.push_str(member.show_as(q))
     }
     buf.to_s()
   }
@@ -691,8 +686,8 @@ pub class Ty {
 // The last name of a module's whole name (sync of std.sync).
 pub fn std_last_name(mod_name: String): String {
   at = 0
-  for i in 0..mod_name.size {
-    if mod_name[i] == 46 {
+  for i, c in mod_name.bytes {
+    if c == 46 {
       at = i + 1
     }
   }
@@ -966,11 +961,11 @@ pub fn mangle_ty(ty: Ty): String {
   }
   if k == tyk_union {
     buf = Buf.new()
-    for i in 0..ty.members.size {
+    for i, member in ty.members {
       if i > 0 {
         buf.push_str("_")
       }
-      buf.push_str(mangle_ty(ty.members[i]))
+      buf.push_str(mangle_ty(member))
     }
     return buf.to_s()
   }
@@ -1010,14 +1005,12 @@ pub fn mangle_ty(ty: Ty): String {
 
 pub fn mod_emit_prefix(mod_name: String): String {
   buf = Buf.new()
-  i = 0
-  while i < mod_name.size {
-    if mod_name[i] == 46 {
+  for i, c in mod_name.bytes {
+    if c == 46 {
       buf.push_str("__")
     } else {
       buf.push_str(mod_name[i..i + 1])
     }
-    i += 1
   }
   buf.to_s()
 }
@@ -1166,10 +1159,8 @@ pub fn ty_app(kind: Int, name: String, origin: String, label: String, args: Arra
 
 pub fn ty_flatten_into(ty: Ty, into: Array(Ty)) {
   if ty.is_union() {
-    i = 0
-    while i < ty.members.size {
-      ty_flatten_into(ty.members[i], into)
-      i += 1
+    for member in ty.members {
+      ty_flatten_into(member, into)
     }
   } else {
     into.push(ty)
@@ -1202,13 +1193,11 @@ pub fn ty_member_before(a: Ty, b: Ty): Bool {
 }
 
 fn ty_qual_list(buf: Buf, tys: Array(Ty), sep: String) {
-  i = 0
-  while i < tys.size {
+  for i, ty in tys {
     if i > 0 {
       buf.push_str(sep)
     }
-    buf.push_str(ty_qual_key(tys[i]))
-    i += 1
+    buf.push_str(ty_qual_key(ty))
   }
 }
 
@@ -1291,20 +1280,18 @@ pub fn ty_union_build(types: Array(Ty)): Ty {
   flat: Array(Ty) = []
   rec: Ty? = nil
   has_rec = false
-  i = 0
-  while i < types.size {
-    if types[i].rec {
-      rec = types[i]
+  for ty in types {
+    if ty.rec {
+      rec = ty
       has_rec = true
     }
-    ty_flatten_into(types[i], flat)
-    i += 1
+    ty_flatten_into(ty, flat)
   }
   uniq: Array(Ty) = []
   for t in flat {
     seen = false
-    for j in 0..uniq.size {
-      if uniq[j].same_as(t) {
+    for ty in uniq {
+      if ty.same_as(t) {
         seen = true
       }
     }

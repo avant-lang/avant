@@ -67,10 +67,8 @@ pub fn ll_cabi_needed(ts: MTypes, sig: Int): Bool {
 fn ll_cabi_leaves(ts: MTypes, ty: Int, base: Int, offs: Array(Int), fps: Array(Bool)) {
   if ts.kind(ty) == mk_agg {
     l = ts.layouts[ts.get(ty).layout]
-    i = 0
-    while i < l.fields.size {
-      ll_cabi_leaves(ts, l.fields[i], base + l.offsets[i], offs, fps)
-      i += 1
+    for i, field in l.fields {
+      ll_cabi_leaves(ts, field, base + l.offsets[i], offs, fps)
     }
     return
   }
@@ -91,8 +89,8 @@ fn ll_cabi_split(ts: MTypes, ty: Int, v: CAbiVal) {
   for i in 0..n {
     sse = false
     any = false
-    for j in 0..offs.size {
-      if offs[j] >= 8 * i && offs[j] < 8 * i + 8 {
+    for j, off in offs {
+      if off >= 8 * i && off < 8 * i + 8 {
         if !any {
           sse = true
           any = true
@@ -224,11 +222,11 @@ fn ll_cabi_param_texts(ts: MTypes, plan: CAbiSig): Array(String) {
 
 fn ll_cabi_join(xs: Array(String)): String {
   buf = Buf.new()
-  for i in 0..xs.size {
+  for i, x in xs {
     if i > 0 {
       buf.push_str(", ")
     }
-    buf.push_str(xs[i])
+    buf.push_str(x)
   }
   buf.to_s()
 }
@@ -276,12 +274,12 @@ pub fn ll_cabi_call(e: LlEmit, st: MStmt, name: String, sig: Int) {
     } else if v.kind == cabi_parts {
       a2 = ll_cabi_addr(e, st.args[i])
       vol = e.pa_vol
-      for j in 0..v.parts.size {
+      for j, part in v.parts {
         g = e.tmp()
         e.line("${g} = getelementptr inbounds i8, ptr ${a2}, i64 ${v.offs[j]}")
         x2 = e.tmp()
-        e.line("${x2} = load${e.vol(vol)} ${v.parts[j]}, ptr ${g}, align ${e.align(v.ty)}")
-        args.push("${v.parts[j]} ${x2}")
+        e.line("${x2} = load${e.vol(vol)} ${part}, ptr ${g}, align ${e.align(v.ty)}")
+        args.push("${part} ${x2}")
       }
     }
     i += 1
@@ -322,7 +320,7 @@ pub fn ll_cabi_call(e: LlEmit, st: MStmt, name: String, sig: Int) {
     e.store(rv.ty, r, e.local_addr(d), slot)
     return
   }
-  for j in 0..rv.parts.size {
+  for j, part in rv.parts {
     x = r
     if rv.parts.size > 1 {
       x = e.tmp()
@@ -330,6 +328,6 @@ pub fn ll_cabi_call(e: LlEmit, st: MStmt, name: String, sig: Int) {
     }
     g = e.tmp()
     e.line("${g} = getelementptr inbounds i8, ptr ${e.local_addr(d)}, i64 ${rv.offs[j]}")
-    e.line("store${e.vol(slot)} ${rv.parts[j]} ${x}, ptr ${g}, align ${e.align(rv.ty)}")
+    e.line("store${e.vol(slot)} ${part} ${x}, ptr ${g}, align ${e.align(rv.ty)}")
   }
 }

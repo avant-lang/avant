@@ -28,11 +28,11 @@ import checker
 pub fn type_name_text(tn: TypeName): String {
   if tn.members.size > 0 {
     b = Buf.new()
-    for i in 0..tn.members.size {
+    for i, member in tn.members {
       if i > 0 {
         b.push_str(" | ")
       }
-      b.push_str(type_name_text(tn.members[i]))
+      b.push_str(type_name_text(member))
     }
     return b.to_s()
   }
@@ -42,11 +42,11 @@ pub fn type_name_text(tn: TypeName): String {
   }
   if tn.args.size > 0 {
     ab = Buf.new()
-    for j in 0..tn.args.size {
+    for j, arg in tn.args {
       if j > 0 {
         ab.push_str(", ")
       }
-      ab.push_str(type_name_text(tn.args[j]))
+      ab.push_str(type_name_text(arg))
     }
     out = "${out}(${ab.to_s()})"
   }
@@ -86,8 +86,7 @@ pub fn (checker_self: Checker) wrap_entry(fnn: Function, t: TypeName) {
   shown = type_name_text(t)
   void_at = -1
   int_at = -1
-  for i in 0..t.members.size {
-    m = t.members[i]
+  for i, m in t.members {
     if m.args.size == 0 && m.mod_name.size == 0 && !m.nilable {
       if m.name == "Void" {
         void_at = i

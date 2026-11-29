@@ -31,16 +31,13 @@ pub fn mir_hex(v: UInt64, upper: Bool, width: Int): String {
 
 pub fn mir_escape(s: String): String {
   buf = Buf.new()
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for i, c in s.bytes {
     if c < 32 || c > 126 || c == 34 || c == 92 {
       buf.push_str("\\")
       buf.push_str(mir_hex(c.to_u64(), true, 2))
     } else {
       buf.push_str(s[i..i + 1])
     }
-    i += 1
   }
   buf.to_s()
 }
@@ -101,13 +98,11 @@ pub fn mir_operand_text(ts: MTypes, o: MOperand): String {
 
 fn mir_ops_text(ts: MTypes, ops: Array(MOperand)): String {
   buf = Buf.new()
-  i = 0
-  while i < ops.size {
+  for i, op in ops {
     if i > 0 {
       buf.push_str(", ")
     }
-    buf.push_str(mir_operand_text(ts, ops[i]))
-    i += 1
+    buf.push_str(mir_operand_text(ts, op))
   }
   buf.to_s()
 }
@@ -222,13 +217,13 @@ pub fn mir_stmt_text(m: MModule, st: MStmt): String {
   if k == msk_gc_roots {
     buf = Buf.new()
     buf.push_str("gc.roots")
-    for i in 0..st.locals.size {
+    for i, local in st.locals {
       if i == 0 {
         buf.push_str(" ")
       } else {
         buf.push_str(", ")
       }
-      buf.push_str("_${st.locals[i]}")
+      buf.push_str("_${local}")
     }
     return buf.to_s()
   }
@@ -254,11 +249,11 @@ pub fn mir_term_text(ts: MTypes, t: MTerm): String {
     if c = t.cond {
       ty = c.ty
     }
-    for i in 0..t.values.size {
+    for i, value in t.values {
       if i > 0 {
         buf.push_str(", ")
       }
-      buf.push_str("${mir_int_text(ty, t.values[i])}: bb${t.targets[i]}")
+      buf.push_str("${mir_int_text(ty, value)}: bb${t.targets[i]}")
     }
     buf.push_str("] else bb${t.targets[t.targets.size - 1]}")
     return buf.to_s()
@@ -286,7 +281,7 @@ pub fn mir_file_name(m: MModule, file: Int): String {
 pub fn mir_layout_text(ts: MTypes, l: MLayout): String {
   buf = Buf.new()
   buf.push_str("layout %${l.name} = ${mlk_name(l.kind)} {")
-  for i in 0..l.fields.size {
+  for i, field in l.fields {
     if i > 0 {
       buf.push_str(",")
     }
@@ -294,7 +289,7 @@ pub fn mir_layout_text(ts: MTypes, l: MLayout): String {
     if l.names[i].size > 0 {
       buf.push_str(" ${l.names[i]}")
     }
-    buf.push_str(": ${ts.text(l.fields[i])}")
+    buf.push_str(": ${ts.text(field)}")
   }
   buf.push_str(" }  size ${l.size} align ${l.align}")
   if l.type_id != 0 {
@@ -374,11 +369,11 @@ pub fn mir_func_header(m: MModule, f: MFunc, with_locs: Bool): String {
   s = ts.sigs[f.sig]
   buf = Buf.new()
   buf.push_str("fn ${f.symbol}(")
-  for i in 0..s.params.size {
+  for i, param in s.params {
     if i > 0 {
       buf.push_str(", ")
     }
-    buf.push_str("_${i + 1}: ${ts.text(s.params[i])}")
+    buf.push_str("_${i + 1}: ${ts.text(param)}")
   }
   buf.push_str(") -> ${ts.text(s.ret)}")
   if f.kind == mfk_frame {
@@ -401,9 +396,9 @@ pub fn mir_print_func(m: MModule, f: MFunc, with_locs: Bool, buf: Buf) {
   buf.push_str(mir_func_header(m, f, with_locs))
   buf.push_str("\n")
   any = false
-  for i in 0..f.locals.size {
+  for i, local in f.locals {
     if f.valid_local(i) {
-      l = f.locals[i]
+      l = local
       buf.push_str("  let _${i}")
       if l.name.size > 0 {
         buf.push_str(" (${l.name})")
@@ -416,12 +411,10 @@ pub fn mir_print_func(m: MModule, f: MFunc, with_locs: Bool, buf: Buf) {
       any = true
     }
   }
-  b = 0
-  while b < f.blocks.size {
+  for b, blk in f.blocks {
     if any || b > 0 {
       buf.push_str("\n")
     }
-    blk = f.blocks[b]
     buf.push_str("bb${b}:\n")
     for st in blk.stmts {
       buf.push_str("  ${mir_stmt_text(m, st)}")
@@ -437,7 +430,6 @@ pub fn mir_print_func(m: MModule, f: MFunc, with_locs: Bool, buf: Buf) {
       }
       buf.push_str("\n")
     }
-    b += 1
   }
   buf.push_str("}\n")
 }
@@ -450,10 +442,8 @@ pub fn mir_print(m: MModule, with_locs: Bool): String {
     buf.push_str(" shared")
   }
   buf.push_str("\n")
-  i = 0
-  while i < m.files.size {
-    buf.push_str("file ${i} \"${mir_escape(m.files[i])}\"\n")
-    i += 1
+  for i, file in m.files {
+    buf.push_str("file ${i} \"${mir_escape(file)}\"\n")
   }
   if ts.layouts.size > 0 {
     buf.push_str("\n")
@@ -463,8 +453,8 @@ pub fn mir_print(m: MModule, with_locs: Bool): String {
   }
   if m.strs.size > 0 {
     buf.push_str("\n")
-    for ix in 0..m.strs.size {
-      buf.push_str("const str.${ix} = \"${mir_escape(m.strs[ix])}\"\n")
+    for ix, str in m.strs {
+      buf.push_str("const str.${ix} = \"${mir_escape(str)}\"\n")
     }
   }
   if m.globals.size > 0 {
@@ -474,25 +464,20 @@ pub fn mir_print(m: MModule, with_locs: Bool): String {
     }
   }
   buf.push_str("\n")
-  i = 0
-  while i < m.maps.size {
-    tm = m.maps[i]
+  for tm in m.maps {
     name = tm.name
     if tm.layout >= 0 {
       name = ts.layouts[tm.layout].name
     }
     chunks = mir_map_chunks(ts, tm)
     buf.push_str("typemap ${tm.id} %${name} stride ${mir_map_stride(ts, tm)} bits [")
-    c = 0
-    while c < chunks.size {
+    for c, chunk in chunks {
       if c > 0 {
         buf.push_str(", ")
       }
-      buf.push_str("0x${mir_hex(chunks[c], false, 1)}")
-      c += 1
+      buf.push_str("0x${mir_hex(chunk, false, 1)}")
     }
     buf.push_str("]\n")
-    i += 1
   }
   ext = mir_sorted_externs(m)
   if ext.size > 0 {

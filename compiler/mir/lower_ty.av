@@ -200,11 +200,11 @@ fn mir_mty_made(t: Ty): String {
     if t.origin.size > 0 && t.ty_args.size > 0 {
       buf0 = Buf.new()
       buf0.push_str("${mir_module_part(t.mod_name)}.${t.origin}(")
-      for j in 0..t.ty_args.size {
+      for j, ty_arg in t.ty_args {
         if j > 0 {
           buf0.push_str(",")
         }
-        buf0.push_str(mir_mty(t.ty_args[j]))
+        buf0.push_str(mir_mty(ty_arg))
       }
       buf0.push_str(")")
       return buf0.to_s()
@@ -252,13 +252,11 @@ fn mir_mty_made(t: Ty): String {
   if t.is_union() {
     buf = Buf.new()
     buf.push_str("(")
-    i = 0
-    while i < t.members.size {
+    for i, member in t.members {
       if i > 0 {
         buf.push_str("|")
       }
-      buf.push_str(mir_mty(t.members[i]))
-      i += 1
+      buf.push_str(mir_mty(member))
     }
     buf.push_str(")")
     return buf.to_s()
@@ -267,13 +265,11 @@ fn mir_mty_made(t: Ty): String {
   if t.is_fn() {
     buf2 = Buf.new()
     buf2.push_str("fn(")
-    fk = 0
-    while fk < t.members.size {
+    for fk, member in t.members {
       if fk > 0 {
         buf2.push_str(",")
       }
-      buf2.push_str(mir_mty(t.members[fk]))
-      fk += 1
+      buf2.push_str(mir_mty(member))
     }
     buf2.push_str("):")
     if fr = t.inner {
@@ -334,15 +330,12 @@ pub fn mir_module_part(name: String): String {
     return "main"
   }
   buf = Buf.new()
-  i = 0
-  while i < name.size {
-    c = name[i]
+  for c in name.bytes {
     if mir_module_byte(c) {
       buf.push_byte(c)
     } else {
       buf.push_byte(95)
     }
-    i += 1
   }
   buf.to_s()
 }

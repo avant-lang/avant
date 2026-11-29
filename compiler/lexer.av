@@ -401,9 +401,9 @@ pub class Lexer {
       return raw
     }
     b = Buf.new()
-    for i in 0..raw.size {
-      if raw[i] != '_' {
-        b.push_byte(raw[i])
+    for c in raw.bytes {
+      if c != '_' {
+        b.push_byte(c)
       }
     }
     b.to_s()
@@ -491,8 +491,8 @@ pub class Lexer {
       }
       rest = digits[i..]
       octal = true
-      for j in 0..rest.size {
-        if rest[j] > '7' {
+      for c in rest.bytes {
+        if c > '7' {
           octal = false
         }
       }
@@ -892,10 +892,8 @@ pub class Lexer {
       rest = self.lex_interpolation()
       self.interp_depth -= 1
       first = Token.new(tk_interp_open, loc, intern_str(first_frag))
-      i = 0
-      while i < rest.size {
-        queue_push(rest[i])
-        i += 1
+      for tok in rest {
+        queue_push(tok)
       }
       return first
     }
@@ -1320,10 +1318,8 @@ pub class Lexer {
       if self.has_err() {
         return Token.new(tk_eof, loc, "")
       }
-      i = 0
-      while i < rest.size {
-        queue_push(rest[i])
-        i += 1
+      for tok in rest {
+        queue_push(tok)
       }
       return Token.new(tk_interp_open, loc, raw_open)
     }

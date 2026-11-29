@@ -43,16 +43,14 @@ pub fn diag_code(phase: Int, message: String): String {
 pub fn diag_line_text(text: String, want_line: Int): String {
   line = 1
   start = 0
-  i = 0
-  while i < text.size {
-    if text[i] == 10 {
+  for i, c in text.bytes {
+    if c == 10 {
       if line == want_line {
         return text[start..i]
       }
       line += 1
       start = i + 1
     }
-    i += 1
   }
   if line == want_line {
     return text[start..]
@@ -188,21 +186,17 @@ pub class DiagBag {
   }
 
   pub fn extend(other: DiagBag) {
-    i = 0
-    while i < other.items.size {
-      push(other.items[i])
-      i += 1
+    for item in other.items {
+      push(item)
     }
     note(other.suppressed, true)
   }
 
   pub fn render_all: String {
     buf = Buf.new()
-    i = 0
-    while i < self.items.size {
-      buf.push_str(self.items[i].render())
+    for item in self.items {
+      buf.push_str(item.render())
       buf.push_str("\n")
-      i += 1
     }
     if self.items.size > 1 {
       buf.push_str("error: aborting due to ${self.items.size} previous errors\n")

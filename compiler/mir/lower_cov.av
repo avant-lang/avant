@@ -105,10 +105,10 @@ pub fn (lw: MirLower) cov_finish {
     }
   }
   order: Array(Int) = []
-  for i in 0..starts.size {
+  for i, start in starts {
     j = order.size
     order.push(i)
-    while j > 0 && c.ranks[starts[order[j - 1]]] > c.ranks[starts[i]] {
+    while j > 0 && c.ranks[starts[order[j - 1]]] > c.ranks[start] {
       order[j] = order[j - 1]
       j -= 1
     }
@@ -143,11 +143,11 @@ pub fn (lw: MirLower) cov_finish {
   buf.push_str("avant-cov 1\n")
   line_slot = Hash(String, Int).new()
   n = 0
-  for r in 0..order.size {
-    s0 = starts[order[r]]
+  for o in order {
+    s0 = starts[o]
     s1 = c.kinds.size
-    if order[r] + 1 < starts.size {
-      s1 = starts[order[r] + 1]
+    if o + 1 < starts.size {
+      s1 = starts[o + 1]
     }
     for k in s0..s1 {
       if !present.has(k) && lib_paths.has(c.paths[k]) {

@@ -156,11 +156,9 @@ pub class TypeResolver {
   pub fn set_tparams(names: Array(String)) {
     tp = Hash(String, Int).new()
     copy: Array(String) = []
-    i = 0
-    while i < names.size {
-      tp[names[i]] = 1
-      copy.push(names[i])
-      i += 1
+    for name in names {
+      tp[name] = 1
+      copy.push(name)
     }
     self.tparams = tp
     self.tparam_names = copy
@@ -247,8 +245,7 @@ pub class TypeResolver {
   // (rank + 1).
   pub fn offer_types(sg: Suggest, rank: Int) {
     sg.offer_list(builtin_type_names(), rank)
-    for i in 0..self.type_names.size {
-      t = self.type_names[i]
+    for i, t in self.type_names {
       m = self.type_name_mods[i]
       if sg.could(t) && (self.scope_mod.size == 0 || m.size == 0 || m == self.scope_mod || type_seen_from(m, t, self.scope_mod)) {
         sg.offer(t, rank + 1)
@@ -327,7 +324,7 @@ pub class TypeResolver {
   pub fn owners_clash_text(name: String, owners: Array(String)): String {
     what = Buf.new()
     spell = Buf.new()
-    for i in 0..owners.size {
+    for i, owner in owners {
       if i > 0 {
         if i == owners.size - 1 {
           what.push_str(" and ")
@@ -337,8 +334,8 @@ pub class TypeResolver {
           spell.push_str(", ")
         }
       }
-      what.push_str(owners[i])
-      spell.push_str("${owners[i]}.${name}")
+      what.push_str(owner)
+      spell.push_str("${owner}.${name}")
     }
     both = "both "
     if owners.size > 2 {
@@ -582,10 +579,8 @@ pub class TypeResolver {
   pub fn resolve_core(tn: TypeName): Ty {
     if tn.fn_type {
       params: Array(Ty) = []
-      i = 0
-      while i < tn.args.size {
-        params.push(no_hasher(resolve_value_uninline(tn.args[i]), tn.args[i], "a function type"))
-        i += 1
+      for arg in tn.args {
+        params.push(no_hasher(resolve_value_uninline(arg), arg, "a function type"))
       }
       ret = self.t_void
       if r = tn.ret {
@@ -595,10 +590,8 @@ pub class TypeResolver {
     }
     if tn.members.size > 0 {
       parts: Array(Ty) = []
-      i = 0
-      while i < tn.members.size {
-        parts.push(no_hasher(resolve(tn.members[i]), tn.members[i], "a union"))
-        i += 1
+      for member in tn.members {
+        parts.push(no_hasher(resolve(member), member, "a union"))
       }
       u = ty_union_build(parts)
       if u.is_union() && u.includes_void() {
@@ -905,13 +898,11 @@ pub class TypeResolver {
     buf = Buf.new()
     buf.push_str(origin)
     buf.push_str("(")
-    i = 0
-    while i < args.size {
+    for i, arg in args {
       if i > 0 {
         buf.push_str(", ")
       }
-      buf.push_str(args[i].show_bare())
-      i += 1
+      buf.push_str(arg.show_bare())
     }
     buf.push_str(")")
     buf.to_s()
@@ -1088,13 +1079,11 @@ pub class TypeResolver {
     }
     arg_tys: Array(Ty) = []
     mark0 = self.err_count()
-    i = 0
-    while i < tn.args.size {
-      arg_tys.push(resolve(tn.args[i]))
+    for arg in tn.args {
+      arg_tys.push(resolve(arg))
       if new_err_since(mark0) {
         return self.t_int
       }
-      i += 1
     }
     label = format_app(idef.name, arg_tys)
     fail(tn.loc, "${label} is not a value type")
@@ -1489,13 +1478,11 @@ pub class TypeResolver {
     }
     arg_tys: Array(Ty) = []
     mark0 = self.err_count()
-    i = 0
-    while i < tn.args.size {
-      arg_tys.push(resolve(tn.args[i]))
+    for arg in tn.args {
+      arg_tys.push(resolve(arg))
       if new_err_since(mark0) {
         return self.t_int
       }
-      i += 1
     }
     if ty_args_have_var(arg_tys) {
       // A pattern (`Cell(T)` in a generic signature) names its template's
@@ -1561,14 +1548,11 @@ pub class TypeResolver {
       }
       fields: Array(Field) = []
       methods: Array(Function) = []
-      i = 0
-      while i < src_fields.size {
-        fields.push(clone_subst_field(src_fields[i], params, pargs))
-        i += 1
+      for src_field in src_fields {
+        fields.push(clone_subst_field(src_field, params, pargs))
       }
-      i = 0
-      while i < src_methods.size {
-        m = clone_function(src_methods[i])
+      for src_method in src_methods {
+        m = clone_function(src_method)
         subst_function_types(m, params, pargs)
         m.owner = key
         m.generic = false
@@ -1576,7 +1560,6 @@ pub class TypeResolver {
         m.type_params = fresh
         m.emit_name = m.name
         methods.push(m)
-        i += 1
       }
       opted: Array(TypeName) = []
       src_opt: Array(TypeName) = []
@@ -1644,10 +1627,8 @@ pub fn note_ptr_opaque_skip(tn: TypeName, resolver: TypeResolver, skip: Set(Stri
   for arg in tn.args {
     note_ptr_opaque_skip(arg, resolver, skip, mod_name, in_lib)
   }
-  i = 0
-  while i < tn.members.size {
-    note_ptr_opaque_skip(tn.members[i], resolver, skip, mod_name, in_lib)
-    i += 1
+  for member in tn.members {
+    note_ptr_opaque_skip(member, resolver, skip, mod_name, in_lib)
   }
   for bound in tn.bounds {
     note_ptr_opaque_skip(bound, resolver, skip, mod_name, in_lib)
@@ -1692,25 +1673,19 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
       }
     }
     for lay in lib_def.layouts {
-      k = 0
-      while k < lay.fields.size {
-        note_type_name(lay.fields[k].type, resolver, lib_def.mod_name, true)
-        k += 1
+      for field in lay.fields {
+        note_type_name(field.type, resolver, lib_def.mod_name, true)
       }
     }
   }
   for sdef in program.structs {
-    j = 0
-    while j < sdef.fields.size {
-      note_type_name(sdef.fields[j].type, resolver, sdef.mod_name, false)
-      j += 1
+    for field in sdef.fields {
+      note_type_name(field.type, resolver, sdef.mod_name, false)
     }
   }
   for cdef in program.classes {
-    j = 0
-    while j < cdef.fields.size {
-      note_type_name(cdef.fields[j].type, resolver, cdef.mod_name, false)
-      j += 1
+    for field in cdef.fields {
+      note_type_name(field.type, resolver, cdef.mod_name, false)
     }
   }
   fns = program_all_functions(program)
@@ -1804,9 +1779,7 @@ pub fn clayout_count(resolver: TypeResolver, cx: Expr, mod_name: String): Int {
 pub fn fill_clayout_fields(resolver: TypeResolver, layout: CLayout, ready: Hash(String, Int)) {
   resolved: Array(TyField) = []
   seen = Hash(String, Int).new()
-  i = 0
-  while i < layout.fields.size {
-    field = layout.fields[i]
+  for field in layout.fields {
     if prev = seen.get(field.name) {
       resolver.fail(field.loc, "duplicate field ${field.name}")
       return
@@ -1843,7 +1816,6 @@ pub fn fill_clayout_fields(resolver: TypeResolver, layout: CLayout, ready: Hash(
       return
     }
     resolved.push(TyField.new(field.name, ty))
-    i += 1
   }
   if ty = resolver.get_named_in(layout.mod_name, layout.name) {
     ty.fields = resolved
@@ -2015,10 +1987,8 @@ pub fn load_types(program: Program): TypeResolver {
   }
   ready = Hash(String, Int).new()
   for lib_def in program.libs {
-    j = 0
-    while j < lib_def.layouts.size {
-      fill_clayout_fields(resolver, lib_def.layouts[j], ready)
-      j += 1
+    for layout in lib_def.layouts {
+      fill_clayout_fields(resolver, layout, ready)
     }
   }
   seal_type_emits(program, resolver)

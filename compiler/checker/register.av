@@ -39,10 +39,8 @@ pub fn (checker_self: Checker) symbol_table: SymbolTable {
       table.add_method(sig)
     }
   }
-  i = 0
-  while i < checker_self.cfuns.size {
-    table.add_cfun(checker_self.cfuns[i])
-    i += 1
+  for cfun in checker_self.cfuns {
+    table.add_cfun(cfun)
   }
   table
 }
@@ -355,12 +353,10 @@ pub fn (checker_self: Checker) check: Program {
       checker_self.check_function(fnn)
     }
   }
-  i = 0
-  while i < checker_self.pending.size {
+  for f in checker_self.pending {
     mark = checker_self.errors.items.size
-    checker_self.check_function(checker_self.pending[i])
-    checker_self.move_instance_errors(checker_self.pending[i], mark)
-    i += 1
+    checker_self.check_function(f)
+    checker_self.move_instance_errors(f, mark)
   }
   // Generic class instances made while checking the bodies get their
   // cloned field defaults typed by their fields too (the first pass ran
@@ -604,12 +600,10 @@ pub fn c_sigs_same(ap: Array(Ty), ar: Ty, bp: Array(Ty), br: Ty): Bool {
   if ap.size != bp.size || !ar.same_as(br) {
     return false
   }
-  i = 0
-  while i < ap.size {
-    if !ap[i].same_as(bp[i]) {
+  for i, a in ap {
+    if !a.same_as(bp[i]) {
       return false
     }
-    i += 1
   }
   true
 }
@@ -631,13 +625,11 @@ pub fn (checker_self: Checker) arg_is_text(got: Ty, want: Ty): String {
 // its module: `(Int, Int): Ptr(ma.Pair)`.
 pub fn c_sig_text_mod(params: Array(Ty), ret: Ty): String {
   out = "("
-  i = 0
-  while i < params.size {
+  for i, param in params {
     if i > 0 {
       out = out + ", "
     }
-    out = out + c_ty_text_mod(params[i])
-    i += 1
+    out = out + c_ty_text_mod(param)
   }
   out = out + ")"
   if !ret.is_void() {
@@ -661,13 +653,11 @@ pub fn c_ty_text_mod(t: Ty): String {
 // A binding's signature as written: `(Int32, String): Int`.
 pub fn c_sig_text(params: Array(Ty), ret: Ty): String {
   out = "("
-  i = 0
-  while i < params.size {
+  for i, param in params {
     if i > 0 {
       out = out + ", "
     }
-    out = out + params[i].show()
-    i += 1
+    out = out + param.show()
   }
   out = out + ")"
   if !ret.is_void() {
@@ -765,11 +755,9 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
   checker_self.current_module = fnn.mod_name
   checker_self.resolver.set_tparams(tparams)
   params: Array(Ty) = []
-  i = 0
-  while i < fnn.params.size {
-    params.push(checker_self.resolve_value_in_module(fnn.params[i].type))
+  for param in fnn.params {
+    params.push(checker_self.resolve_value_in_module(param.type))
     checker_self.pull_resolve()
-    i += 1
   }
   ret = checker_self.t_void()
   if t = fnn.return_type {
@@ -1035,11 +1023,9 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     return
   }
   params: Array(Ty) = []
-  i = 0
-  while i < fnn.params.size {
-    params.push(checker_self.resolve_value_in_module(fnn.params[i].type))
+  for param in fnn.params {
+    params.push(checker_self.resolve_value_in_module(param.type))
     checker_self.pull_resolve()
-    i += 1
   }
   ret = checker_self.t_void()
   if t = fnn.return_type {
@@ -1150,17 +1136,15 @@ pub fn (checker_self: Checker) methods_meet(a: Function, b: Function): Bool {
 }
 
 pub fn (checker_self: Checker) adopt_one_struct(sdef: StructDef) {
-  j = 0
-  while j < sdef.methods.size {
+  for method in sdef.methods {
     if sdef.type_params.size > 0 {
-      sdef.methods[j].generic = true
+      method.generic = true
     } else {
-      checker_self.register_method(sdef.methods[j])
+      checker_self.register_method(method)
       if checker_self.has_err() {
         return
       }
     }
-    j += 1
   }
   if sdef.type_params.size > 0 {
     return
@@ -1169,17 +1153,15 @@ pub fn (checker_self: Checker) adopt_one_struct(sdef: StructDef) {
 }
 
 pub fn (checker_self: Checker) adopt_one_class(cdef: ClassDef) {
-  j = 0
-  while j < cdef.methods.size {
+  for method in cdef.methods {
     if cdef.type_params.size > 0 {
-      cdef.methods[j].generic = true
+      method.generic = true
     } else {
-      checker_self.register_method(cdef.methods[j])
+      checker_self.register_method(method)
       if checker_self.has_err() {
         return
       }
     }
-    j += 1
   }
   if cdef.type_params.size > 0 {
     return
@@ -1338,14 +1320,11 @@ pub fn (checker_self: Checker) check_field_defaults {
     // both classes' defaults untyped (L0001).
     if ty = checker_self.resolver.get_named_for(defn.mod_name, defn.name) {
       checker_self.default_owner = ty
-      j = 0
-      while j < defn.fields.size {
-        field = defn.fields[j]
+      for field in defn.fields {
         if default = field.default {
           if t = default.ty {
             // Typed by an earlier pass (this runs again after the
             // bodies, for the instances of generic classes made there).
-            j += 1
             continue
           }
           if want = ty.field_named(field.name) {
@@ -1357,7 +1336,6 @@ pub fn (checker_self: Checker) check_field_defaults {
             checker_self.pop_scope()
           }
         }
-        j += 1
       }
     }
   }

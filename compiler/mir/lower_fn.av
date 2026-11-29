@@ -43,10 +43,8 @@ pub fn (lw: MirLower) fn_layout(t: Ty, loc: Location): Int {
   }
   ps: Array(Int) = []
   ps.push(mt_ref)
-  i = 0
-  while i < t.members.size {
-    ps.push(lw.ty_at(t.members[i], loc, "an fn parameter"))
-    i += 1
+  for member in t.members {
+    ps.push(lw.ty_at(member, loc, "an fn parameter"))
   }
   ret = mt_void
   if r = t.inner {
@@ -99,8 +97,8 @@ pub fn (lw: MirLower) env_layout(e: Expr, sym: String): Int {
   }
   fields: Array(Int) = []
   names: Array(String) = []
-  for i in 0..e.cap_names.size {
-    if e.cap_names[i] == "self" {
+  for i, cap_name in e.cap_names {
+    if cap_name == "self" {
       // The receiver, by value: a class's reference, a struct's
       // copy.
       vt = lw.field_mty(e.cap_tys[i], e.loc)
@@ -116,7 +114,7 @@ pub fn (lw: MirLower) env_layout(e: Expr, sym: String): Int {
       return -1
     }
     fields.push(lw.lw_m.types.ref_to(bl))
-    names.push(e.cap_names[i])
+    names.push(cap_name)
   }
   lw.lw_b.note_layout(name, mlk_record, fields, names)
 }
@@ -182,10 +180,8 @@ pub fn (lw: MirLower) prewalk_opt(e: Expr?, encl: String) {
 }
 
 pub fn (lw: MirLower) prewalk_list(es: Array(Expr), encl: String) {
-  i = 0
-  while i < es.size {
-    lw.prewalk_expr(es[i], encl)
-    i += 1
+  for expr in es {
+    lw.prewalk_expr(expr, encl)
   }
 }
 
@@ -278,11 +274,11 @@ pub fn (lw: MirLower) prewalk_lambda(e: Expr, encl: String) {
   sym = lw.lambda_symbol(encl)
   e.resolved = sym
   lw.lw_cov.lam_index[sym] = lw.lw_cov.lam_index.size
-  for i in 0..e.cap_names.size {
-    if e.cap_names[i] == "self" {
+  for i, cap_name in e.cap_names {
+    if cap_name == "self" {
       continue
     }
-    key = "${encl}|${e.cap_names[i]}"
+    key = "${encl}|${cap_name}"
     if !lw.lw_cl.cap_at.has(key) {
       lw.lw_cl.cap_at[key] = lw.lw_cl.cap_tys.size
       lw.lw_cl.cap_tys.push(e.cap_tys[i])

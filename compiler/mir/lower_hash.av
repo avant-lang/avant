@@ -66,13 +66,11 @@ pub fn (lw: MirLower) key_leaves(ty: Int, base: Int, path: Array(Int), out: Arra
   ts = lw.lw_m.types
   if ts.kind(ty) == mk_agg {
     l = ts.layouts[ts.layout_of(ty)]
-    i = 0
-    while i < l.fields.size {
+    for i, field in l.fields {
       p: Array(Int) = []
       p.concat(path)
       p.push(i)
-      lw.key_leaves(l.fields[i], base + l.offsets[i], p, out)
-      i += 1
+      lw.key_leaves(field, base + l.offsets[i], p, out)
     }
     return
   }
@@ -1214,8 +1212,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
   zero = b.c_i32(0)
   vals: Array(MOperand) = []
   kinds: Array(Int) = []
-  for i in 0..arg.parts.size {
-    part = arg.parts[i]
+  for i, part in arg.parts {
     if text = part.text, text.size > 0 {
       vals.push(lw.text_value(text))
       kinds.push(0)
@@ -1257,7 +1254,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
   }
   lw.at(e.loc)
   h = lw.hold(r, lw.ety(recv))
-  for i in 0..vals.size {
+  for i, val in vals {
     f = "avant_buf_push_str"
     if kinds[i] == 1 {
       f = "avant_buf_push_fmt_i"
@@ -1266,7 +1263,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
     }
     ops: Array(MOperand) = []
     ops.push(b.copy_local(h))
-    ops.push(vals[i])
+    ops.push(val)
     b.call(-1, f, ops)
   }
   zero

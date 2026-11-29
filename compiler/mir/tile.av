@@ -1199,8 +1199,8 @@ fn tl_emit_distinct(f: MFunc, nm: TlNames, loc: MLoc, blk0: MBlock, stores: Arra
       }
       for x2 in 0..n2 {
         rd = -1
-        for s in 0..stores.size {
-          if stores[s].ty == ld.ty {
+        for s, store in stores {
+          if store.ty == ld.ty {
             if rd < 0 {
               out: Array(Int) = [0]
               blk = tl_data(f, loc, blk, tl_name(f, nm, ld.arr, x2, 0, false), ld.ty, fail, out)
@@ -2072,8 +2072,8 @@ pub fn mir_tile_func(f: MFunc, recs: Array(TlRec), headers: Array(Int), bodies: 
   n0 = f.blocks.size
   cold = mir_bools(n0, false)
   for r in recs {
-    for li in 0..headers.size {
-      if headers[li] == r.slow {
+    for li, header in headers {
+      if header == r.slow {
         bd = bodies[li]
         for b in 0..n0 {
           if bd[b] {
@@ -2089,8 +2089,7 @@ pub fn mir_tile_func(f: MFunc, recs: Array(TlRec), headers: Array(Int), bodies: 
   // a check left at its own level refuses the nest).
   cands: Array(TlRec) = []
   sizes: Array(Int) = []
-  for li in 0..headers.size {
-    h = headers[li]
+  for li, h in headers {
     if h < n0 && !cold[h] {
       slow = false
       for r in recs {
@@ -2129,8 +2128,8 @@ pub fn mir_tile_func(f: MFunc, recs: Array(TlRec), headers: Array(Int), bodies: 
       if nest = tl_nest(f, r, recs, vm) {
         if tl_try(f, nest, shape[0], shape[1], pure, vm) {
           made = true
-          for li in 0..headers.size {
-            if headers[li] == r.fast {
+          for li, header in headers {
+            if header == r.fast {
               bd = bodies[li]
               for b in 0..n0 {
                 if bd[b] {

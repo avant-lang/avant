@@ -42,27 +42,19 @@ fn mir_v15(v: MVerifier) {
   if f.kind != mfk_leaf {
     return
   }
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
-    j = 0
-    while j < blk.stmts.size {
-      st = blk.stmts[j]
+  for b, blk in f.blocks {
+    for j, st in blk.stmts {
       if st.kind == msk_call && (st.collects || mir_is_indirect(st)) {
         v.err(15, b, j, st.loc, "a leaf makes a collecting or indirect call")
       } else if mir_is_gc_stmt(st) {
         v.err(15, b, j, st.loc, "a leaf has a frame statement")
       }
-      j += 1
     }
-    b += 1
   }
-  k = 0
-  while k < f.locals.size {
-    if f.locals[k].slot {
+  for k, local in f.locals {
+    if local.slot {
       v.ferr(15, "a leaf has the slot _${k}")
     }
-    k += 1
   }
 }
 
@@ -85,15 +77,13 @@ fn mir_v16(v: MVerifier) {
     return
   }
   slots: Array(Int) = []
-  k = 0
-  while k < f.locals.size {
-    if f.valid_local(k) && f.locals[k].slot {
+  for k, local in f.locals {
+    if f.valid_local(k) && local.slot {
       slots.push(k)
-      if !v.ts.traced(f.locals[k].ty) {
+      if !v.ts.traced(local.ty) {
         v.ferr(16, "the slot _${k} has no root words")
       }
     }
-    k += 1
   }
   if !mir_has_gc_stmt(f) {
     if slots.size > 0 {
@@ -120,18 +110,12 @@ fn mir_v16(v: MVerifier) {
     v.ferr(16, "bb0 does not begin with the zeroed non-parameter slots, gc.enter, and gc.roots of every slot in local order")
     return
   }
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
-    j = 0
-    while j < blk.stmts.size {
-      st = blk.stmts[j]
+  for b, blk in f.blocks {
+    for j, st in blk.stmts {
       if (st.kind == msk_gc_enter || st.kind == msk_gc_roots) && !(b == 0 && (j == idx || j == idx + 1)) {
         v.err(16, b, j, st.loc, "gc.enter or gc.roots outside the prologue")
       }
-      j += 1
     }
-    b += 1
   }
 }
 
@@ -162,8 +146,8 @@ fn mir_same_ints(a: Array(Int), b: Array(Int)): Bool {
   if a.size != b.size {
     return false
   }
-  for i in 0..a.size {
-    if a[i] != b[i] {
+  for i, x in a {
+    if x != b[i] {
       return false
     }
   }
@@ -182,9 +166,7 @@ fn mir_v17(v: MVerifier) {
   if !mir_has_gc_stmt(f) {
     return
   }
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
+  for b, blk in f.blocks {
     is_ret = false
     if t = blk.term {
       is_ret = t.kind == mtk_return
@@ -193,14 +175,11 @@ fn mir_v17(v: MVerifier) {
         v.err(17, b, -1, t.loc, "a return of a frame function without gc.leave before it")
       }
     }
-    j = 0
-    while j < blk.stmts.size {
-      if blk.stmts[j].kind == msk_gc_leave && !(is_ret && j == blk.stmts.size - 1) {
-        v.err(17, b, j, blk.stmts[j].loc, "gc.leave not immediately before a return")
+    for j, stmt in blk.stmts {
+      if stmt.kind == msk_gc_leave && !(is_ret && j == blk.stmts.size - 1) {
+        v.err(17, b, j, stmt.loc, "gc.leave not immediately before a return")
       }
-      j += 1
     }
-    b += 1
   }
 }
 
@@ -209,12 +188,10 @@ fn mir_v19(v: MVerifier) {
   if !v.m.shared || f.kind != mfk_leaf {
     return
   }
-  k = 0
-  while k < f.locals.size {
-    if f.valid_local(k) && v.ts.traced(f.locals[k].ty) {
-      v.ferr(19, "a leaf of a shared module holds root words in _${k} (${v.tx(f.locals[k].ty)})")
+  for k, local in f.locals {
+    if f.valid_local(k) && v.ts.traced(local.ty) {
+      v.ferr(19, "a leaf of a shared module holds root words in _${k} (${v.tx(local.ty)})")
     }
-    k += 1
   }
 }
 
@@ -225,13 +202,9 @@ fn mir_v9(v: MVerifier) {
   ins = mir_defined_in(f)
   cur = mir_zero_words(nw)
   reads: Array(Int) = []
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
+  for b, blk in f.blocks {
     mir_words_load(cur, ins, b * nw, nw)
-    j = 0
-    while j < blk.stmts.size {
-      st = blk.stmts[j]
+    for j, st in blk.stmts {
       reads.clear()
       mir_stmt_reads(st, reads)
       mir_v9_check(v, cur, reads, b, j, st.loc)
@@ -239,14 +212,12 @@ fn mir_v9(v: MVerifier) {
       if d >= 0 && d < n {
         mir_bit_on(cur, 0, d)
       }
-      j += 1
     }
     if t = blk.term {
       reads.clear()
       mir_term_reads(f, t, reads)
       mir_v9_check(v, cur, reads, b, -1, t.loc)
     }
-    b += 1
   }
 }
 
@@ -300,15 +271,12 @@ fn mir_v11_v12(v: MVerifier) {
 // statements down).
 fn mir_v11_addr_only(v: MVerifier) {
   f = v.func
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
+  for b, blk in f.blocks {
     j = blk.stmts.size - 1
     while j >= 0 {
       mir_v11_addr(v, b, j, blk.stmts[j])
       j -= 1
     }
-    b += 1
   }
 }
 
@@ -347,9 +315,7 @@ fn mir_v11_walk(v: MVerifier, lv: MLive, check: Bool): Bool {
   gen = mir_zero_words(nw)
   kill = mir_zero_words(nw)
   reads: Array(Int) = []
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
+  for b, blk in f.blocks {
     at = b * nw
     mir_words_load(live, lv.outs, at, nw)
     if check {
@@ -404,7 +370,6 @@ fn mir_v11_walk(v: MVerifier, lv: MLive, check: Bool): Bool {
         }
       }
     }
-    b += 1
   }
   true
 }
@@ -455,17 +420,15 @@ fn mir_v11_report(v: MVerifier, b: Int, j: Int, st: MStmt, w: Int, x: UInt64) {
 fn mir_v14(v: MVerifier) {
   f = v.func
   any = f.fresh_self
-  b = 0
-  while b < f.blocks.size {
+  for block in f.blocks {
     j = 0
-    while j < f.blocks[b].stmts.size {
-      st = f.blocks[b].stmts[j]
+    while j < block.stmts.size {
+      st = block.stmts[j]
       if st.fresh || mir_v14_init_call(v, st) {
         any = true
       }
       j += 1
     }
-    b += 1
   }
   if !any {
     return
@@ -584,9 +547,7 @@ fn mir_v14_op_step(v: MVerifier, blk: MBlock, j: Int, op: Array(UInt64)) {
 fn mir_v14_block(v: MVerifier, b: Int, op: Array(UInt64), report: Bool) {
   f = v.func
   blk = f.blocks[b]
-  j = 0
-  while j < blk.stmts.size {
-    st = blk.stmts[j]
+  for j, st in blk.stmts {
     if report && v.stage == mst_final && mir_v14_init_call(v, st) {
       h = -1
       if st.args.size > 0 {
@@ -606,6 +567,5 @@ fn mir_v14_block(v: MVerifier, b: Int, op: Array(UInt64), report: Bool) {
       }
     }
     mir_v14_op_step(v, blk, j, op)
-    j += 1
   }
 }
