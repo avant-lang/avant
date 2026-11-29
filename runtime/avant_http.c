@@ -5007,9 +5007,17 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                        &srv->loops[i]) == 0) {
       srv->loops[i].spawned = 1;
     } else {
-      /* A loop that could not start still has its listen socket
-       * closed by close/teardown; serving continues on fewer loops. */
+      /* A loop whose thread the system refused serves nothing, but its
+       * listening socket, bound with the others through SO_REUSEPORT,
+       * still took its share of the connections, which nobody ever
+       * accepted: a client's request waited for good. It is closed now
+       * (the loop never runs, so teardown frees it with the loop), and
+       * serving continues on fewer loops. */
       srv->loops[i].spawned = 0;
+      if (srv->loops[i].listen) {
+        us_listen_socket_close(0, srv->loops[i].listen);
+        srv->loops[i].listen = NULL;
+      }
     }
   }
   loop_run_native(srv->loops[0].loop);
