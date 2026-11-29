@@ -2,6 +2,13 @@
 # (tools/gate.sh): PATH ENV SECONDS REASON. ENV is the pass's environment,
 # its words joined by `,` (`plain` for none). The pass's limit is the larger
 # of SECONDS and the default (900 s); every other pass keeps the default.
+# The limit is avant test's --file-limit: the CPU time a test process's
+# tree may use (its compile, its run, everything they start), so a file
+# that runs its own work on several CPUs needs more CPU-seconds than it
+# takes on the clock; a line keeps about twice the most a file was seen
+# to use, since CPU time grows too when two hardware threads share a core.
 tests/cases/test_fixed_point_verify.av AVANT_YOUNG_MB=1 1500 dumps the compiler under the verifier with a 1 MiB young generation, the pass's longest file: 206 s alone on the 32-thread server, 641 s while the verifier's checks fell back to whole ones (the pass then crossed 900 s under a final's load); its collections grow with the compiler
 tests/cases/test_const_values.av AVANT_GC_STRESS=1 1800 the stress mode's longest file (a table built by one constructor, collected at every allocation): 317 s alone, 348 s in the final's pass beside another, past 900 s on a machine loaded to 70 or more runnable processes, where the old pass limit failed the whole pass
 tests/cases/test_element_freeze.av AVANT_GC_STRESS=1 1800 the stress mode's second longest file: 313 s in the final's pass, the same load-driven spread as test_const_values
+tests/cases/test_tools.av plain 1800 runs the tools' own tests, many at once: 610 to 624 CPU-seconds in a final's plain and B passes (231 to 235 s on the clock), the plain pass's largest; the default 900 left it less than half again
+tests/cases/test_probe_matrix.av AVANT_GC_STRESS=1 2400 compiles and runs every checker rule's program pair under every wrapper, many at once: 897 CPU-seconds in a final's stress pass (416 s on the clock) and 1,083 in the young-keeping stress pass (283 s), the stress passes' largest

@@ -313,7 +313,18 @@ static int walk_dir(WalkList *w, const char *root, const char *rel) {
       err = ENAMETOOLONG;
       break;
     }
-    if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+    /* An entry that cannot be looked at fails the walk: passing over it
+     * would leave out a directory's names with no error. One removed
+     * since the listing (ENOENT) holds nothing to walk; an interrupted
+     * look is made again. */
+    int r;
+    while ((r = lstat(full, &st)) != 0 && errno == EINTR) {
+    }
+    if (r != 0) {
+      if (errno != ENOENT) {
+        err = errno;
+      }
+    } else if (S_ISDIR(st.st_mode)) {
       err = walk_dir(w, root, sub);
     }
   }

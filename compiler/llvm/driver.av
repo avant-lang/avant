@@ -373,8 +373,9 @@ pub fn llvm_runtime_sanitize: String {
 // counters and comparison hooks with AddressSanitizer), added to LLVM's
 // pipeline by runtime/avant_llvm.c. An internal variable of the suite's
 // tools, as AVANT_RUNTIME_SANITIZE is, which it needs set to the same
-// mode: the instrumented code calls that runtime's sanitizer. "" when it
-// is not set.
+// mode, or to the chaos build of that mode (chaos-thread: the task
+// runtime's random yields under the same sanitizer): the instrumented
+// code calls that runtime's sanitizer. "" when it is not set.
 pub fn llvm_code_sanitize: String {
   if v = process.env("AVANT_CODE_SANITIZE") {
     return v
@@ -389,8 +390,9 @@ fn llvm_code_sanitize_error: String? {
   if !llvm_set_sanitize(san) {
     return "AVANT_CODE_SANITIZE=${san}: the modes are address, thread and fuzzer"
   }
-  if san.size > 0 && llvm_runtime_sanitize() != san {
-    return "AVANT_CODE_SANITIZE=${san} needs AVANT_RUNTIME_SANITIZE=${san}: the instrumented code calls that runtime's sanitizer"
+  rt = llvm_runtime_sanitize()
+  if san.size > 0 && rt != san && rt != "chaos-${san}" {
+    return "AVANT_CODE_SANITIZE=${san} needs AVANT_RUNTIME_SANITIZE=${san} or chaos-${san}: the instrumented code calls that runtime's sanitizer"
   }
   nil
 }

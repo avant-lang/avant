@@ -17,7 +17,11 @@
  *          (nanosleep); loop (epoll_create1, epoll_create,
  *          timerfd_create, eventfd: the descriptors an event loop and its
  *          timers are made of; MATCH `epoll`, `timerfd` or `eventfd` names
- *          which). The fortified forms a program built with
+ *          which); thread (pthread_create); unlink (unlink,
+ *          unlinkat, remove, rmdir); stat (stat, lstat); opendir;
+ *          random (getrandom, getentropy); tmpdir (mkdtemp); mmap (mmap,
+ *          an anonymous or file mapping; `mib>=N` as its MATCH, mappings
+ *          of N MiB or more only). The fortified forms a program built with
  *          _FORTIFY_SOURCE calls (__read_chk, __open_2, ...) count as
  *          their plain calls
  *   KIND   an errno's name (EAGAIN, EINTR, ENOSPC, ...): the call does
@@ -38,7 +42,7 @@
  *          (read, write, close, accept, poll), `fd=N` that descriptor
  *          only, `fd>=N` those from N up, `sock` sockets only (not an
  *          event loop's eventfd, whose 8-byte writes cannot fail so);
- *          for clock, `mono` or `real`
+ *          for clock, `mono` or `real`; for mmap, `mib>=N`
  *
  * AVANT_FAULT_LOG names a file that gets one line per fault made
  * ("CALL KIND #N"), so a test knows the fault was reached. Both variables
@@ -54,8 +58,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -66,8 +73,8 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { C_FORK, C_EXEC, C_WAIT, C_READ, C_WRITE, C_CLOSE, C_OPEN, C_MKDIR, C_RENAME, C_PIPE, C_ACCEPT, C_LISTEN, C_POLL, C_CLOCK, C_SLEEP, C_LOOP, C_N };
-static const char *const call_names[C_N] = {"fork", "exec", "wait", "read", "write", "close", "open", "mkdir", "rename", "pipe", "accept", "listen", "poll", "clock", "sleep", "loop"};
+enum { C_FORK, C_EXEC, C_WAIT, C_READ, C_WRITE, C_CLOSE, C_OPEN, C_MKDIR, C_RENAME, C_PIPE, C_ACCEPT, C_LISTEN, C_POLL, C_CLOCK, C_SLEEP, C_LOOP, C_THREAD, C_UNLINK, C_STAT, C_OPENDIR, C_RANDOM, C_TMPDIR, C_MMAP, C_N };
+static const char *const call_names[C_N] = {"fork", "exec", "wait", "read", "write", "close", "open", "mkdir", "rename", "pipe", "accept", "listen", "poll", "clock", "sleep", "loop", "thread", "unlink", "stat", "opendir", "random", "tmpdir", "mmap"};
 
 enum { K_ERRNO, K_PARTIAL, K_DELAY, K_JUMP };
 enum { W_ALL, W_ONLY, W_FROM, W_EVERY };
@@ -81,6 +88,7 @@ typedef struct {
   long n;
   char match[128];
   int fd_eq, fd_ge, sock;
+  long mib_ge;
   long count;
   char kind_text[32];
 } Rule;
@@ -126,6 +134,7 @@ static void parse_rule(char *r) {
   u->call = -1;
   u->fd_eq = -1;
   u->fd_ge = -1;
+  u->mib_ge = -1;
   for (i = 0; i < C_N; i++) {
     if (strcmp(f[0], call_names[i]) == 0) {
       u->call = i;
@@ -175,6 +184,8 @@ static void parse_rule(char *r) {
   if (nf > 3 && f[3][0]) {
     if (strcmp(f[3], "sock") == 0) {
       u->sock = 1;
+    } else if (strncmp(f[3], "mib>=", 5) == 0) {
+      u->mib_ge = atol(f[3] + 5);
     } else if (strncmp(f[3], "fd>=", 4) == 0) {
       u->fd_ge = atoi(f[3] + 4);
     } else if (strncmp(f[3], "fd=", 3) == 0) {
@@ -239,6 +250,9 @@ static void note(const Rule *u, long nth) {
   }
 }
 
+/* The size of the mapping mmap asks for, in MiB, while it picks. */
+static __thread long cur_mib = -1;
+
 /* The rule that applies to this call, or NULL; counts the call. */
 static Rule *pick(int call, const char *path, int fd) {
   int i;
@@ -256,6 +270,9 @@ static Rule *pick(int call, const char *path, int fd) {
       continue;
     }
     if (u->fd_ge >= 0 && fd < u->fd_ge) {
+      continue;
+    }
+    if (u->mib_ge >= 0 && cur_mib < u->mib_ge) {
       continue;
     }
     if (u->sock) {
@@ -866,4 +883,122 @@ int nanosleep(const struct timespec *req, struct timespec *rem) {
     nap(u->arg);
   }
   return (int)syscall(SYS_nanosleep, req, rem);
+}
+
+/* ---- threads, files and directories, entropy, mappings */
+
+int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *arg) {
+  REAL(int, "pthread_create", pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)
+  Rule *u = pick(C_THREAD, NULL, -1);
+  if (u && u->kind == K_ERRNO) {
+    return u->err;
+  }
+  if (u && u->kind == K_DELAY) {
+    nap(u->arg);
+  }
+  return real_fn(t, a, f, arg);
+}
+
+static int path_fault(int call, const char *path) {
+  Rule *u = pick(call, path, -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return 1;
+  }
+  if (u && u->kind == K_DELAY) {
+    nap(u->arg);
+  }
+  return 0;
+}
+
+int unlink(const char *path) {
+  if (path_fault(C_UNLINK, path)) {
+    return -1;
+  }
+  return (int)syscall(SYS_unlinkat, AT_FDCWD, path, 0);
+}
+
+int unlinkat(int dir, const char *path, int flags) {
+  if (path_fault(C_UNLINK, path)) {
+    return -1;
+  }
+  return (int)syscall(SYS_unlinkat, dir, path, flags);
+}
+
+int rmdir(const char *path) {
+  if (path_fault(C_UNLINK, path)) {
+    return -1;
+  }
+  return (int)syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+int remove(const char *path) {
+  REAL(int, "remove", const char *)
+  if (path_fault(C_UNLINK, path)) {
+    return -1;
+  }
+  return real_fn(path);
+}
+
+int stat(const char *path, struct stat *st) {
+  if (path_fault(C_STAT, path)) {
+    return -1;
+  }
+  return (int)syscall(SYS_newfstatat, AT_FDCWD, path, st, 0);
+}
+
+int lstat(const char *path, struct stat *st) {
+  if (path_fault(C_STAT, path)) {
+    return -1;
+  }
+  return (int)syscall(SYS_newfstatat, AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
+}
+
+DIR *opendir(const char *path) {
+  REAL(DIR *, "opendir", const char *)
+  if (path_fault(C_OPENDIR, path)) {
+    return NULL;
+  }
+  return real_fn(path);
+}
+
+char *mkdtemp(char *tmpl) {
+  REAL(char *, "mkdtemp", char *)
+  if (path_fault(C_TMPDIR, tmpl)) {
+    return NULL;
+  }
+  return real_fn(tmpl);
+}
+
+ssize_t getrandom(void *p, size_t n, unsigned int flags) {
+  Rule *u = pick(C_RANDOM, NULL, -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return -1;
+  }
+  if (u && u->kind == K_PARTIAL && n > 1) {
+    n = 1;
+  }
+  return (ssize_t)syscall(SYS_getrandom, p, n, flags);
+}
+
+int getentropy(void *p, size_t n) {
+  Rule *u = pick(C_RANDOM, NULL, -1);
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return -1;
+  }
+  return syscall(SYS_getrandom, p, n, 0) == (long)n ? 0 : -1;
+}
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+  Rule *u;
+  cur_mib = (long)(len >> 20);
+  u = pick(C_MMAP, NULL, fd);
+  cur_mib = -1;
+  if (u && u->kind == K_ERRNO) {
+    errno = u->err;
+    return MAP_FAILED;
+  }
+  return (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
 }

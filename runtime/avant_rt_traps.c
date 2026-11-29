@@ -75,7 +75,20 @@ __attribute__((format(printf, 1, 2))) static void trap_out(const char *fmt, ...)
  * collector's checks at exit, the private directory's removal) neither
  * meets a second exit, which would write the program's output twice and
  * remove the directory twice, nor waits for it at a safepoint (two exits
- * at once hung the program under AVANT_GC_VERIFY=1). */
+ * at once hung the program under AVANT_GC_VERIFY=1).
+ *
+ * The fault handlers call it too (avant_stack.c), so the waiting thread
+ * may be in a signal handler, where avant_gc_native_begin's wake of a
+ * waiting collection (the handshake's mutex and a broadcast) is not
+ * async-signal-safe. What that can cost is a wait: the thread's state is
+ * stored native before the mutex is taken, so no collection waits for
+ * it; if the fault came while this thread held the mutex, or a lock
+ * inside the broadcast, the thread stays there instead of in pause(),
+ * which it would never leave either, and the process ends by the first
+ * thread's exit, unless that exit needs the handshake's mutex itself (a
+ * collection at exit): two faults at once, one of them inside the
+ * handshake. The wake itself is needed: a collection waiting for the
+ * thread to stop sleeps until a thread's state changes. */
 void avant_exit_claim(void) {
   if (__atomic_exchange_n(&g_trap_exiting, 1, __ATOMIC_ACQ_REL)) {
     avant_gc_native_begin();
