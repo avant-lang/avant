@@ -6,7 +6,8 @@ import std.process
 // under test runs tests/gen/gendiff.av, which generates gen_count programs
 // with tests/gen/gen.av, compiles each --debug, --release and bare, runs
 // each binary plain and under AVANT_GC_STRESS=1, AVANT_YOUNG_MB=1,
-// AVANT_GC_VERIFY=1 and AVANT_NURSERY=0, and compares the sides (stdout,
+// AVANT_GC_VERIFY=1, AVANT_NURSERY=0 and AVANT_GC_STRESS=1 with
+// AVANT_GC_STRESS_AGE=16, and compares the sides (stdout,
 // status, the trap line, and the stage where a side failed). One check
 // per program: it agrees on every side. A program that disagrees is
 // reproduced by `avant run tests/gen/gendiff.av -- gen SEED FILE` and
@@ -57,7 +58,7 @@ fn test_gen_diff(c: Checks) {
           verdict = f[1]
         }
       }
-      c.eq_int(named, 15, "${st[0]}.av: every side")
+      c.eq_int(named, 18, "${st[0]}.av: every side")
       c.eq_str(verdict, st[2], "${st[0]}.av: the verdict")
     }
     // A binary that exits 0 and prints nothing did not run its program (an
@@ -82,7 +83,7 @@ fn test_gen_diff(c: Checks) {
           verdict = f[1]
         }
       }
-      c.eq_str(stages, "xxxxxxxxxxxxxxx", "the ${stub[0]} stub: every side reads ${stub[2]}")
+      c.eq_str(stages, "xxxxxxxxxxxxxxxxxx", "the ${stub[0]} stub: every side reads ${stub[2]}")
       c.eq_str(verdict, stub[3], "the ${stub[0]} stub: the verdict")
     }
     out = "${dir}/out"
