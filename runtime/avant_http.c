@@ -16,7 +16,11 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -693,6 +697,14 @@ typedef struct Conn {
    * wait in the buffer, answers stay in order) and its idle timeout is
    * off; the answer comes from a task through reply_deliver. */
   struct HttpReply *reply;
+  /* The idle clock after an answer (conn_read_arm, conn_idle_reading):
+   * kread is 1 while the clock ticks once a uSockets tick (4 s) to read
+   * the kernel's count of the bytes the client has acknowledged (kacked,
+   * TCP_INFO), and kticks counts the ticks since the arm or since the
+   * last reading that saw the count move. */
+  uint8_t kread;
+  uint32_t kticks;
+  uint64_t kacked;
 } Conn;
 
 /* One event loop per loop thread, all binding the same port through
@@ -884,6 +896,30 @@ static void idle_arm(struct us_socket_t *s, uint32_t secs, uint32_t mins) {
   } else {
     us_socket_timeout(0, s, secs);
   }
+}
+
+/* An HTTP connection's idle clock after the server handed the kernel
+ * answer bytes (the answer written, or its queued tail moving): the
+ * kernel may hold them (up to its send buffer, 8 MiB here) for a client
+ * that takes them slowly, so the client is idle only once it has taken
+ * none for the idle timeout. The clock ticks at every uSockets tick
+ * (4 s), each tick a reading of the bytes the client has acknowledged
+ * (conn_idle_reading), so the reading that decides at the timeout was
+ * taken a tick before it. The request path pays two stores and the
+ * arm. */
+static void conn_read_arm(Conn *conn, struct us_socket_t *s) {
+  AvantHttpServer *srv = conn->srv;
+  if (__builtin_expect(srv->idle_secs == 0, 0)) {
+    if (srv->idle_mins == 0) {
+      conn->kread = 0;
+      us_socket_timeout(0, s, 0);
+      return;
+    }
+    us_socket_long_timeout(0, s, 0);
+  }
+  conn->kread = 1;
+  conn->kticks = 0;
+  us_socket_timeout(0, s, 4);
 }
 
 /* A write hands the socket at most 1 GiB at a time (the server's
@@ -3770,7 +3806,7 @@ static void conn_flush(Conn *conn, struct us_socket_t *s) {
                                conn->srv->ws_write_chunk);
     if (conn->out_off > before) {
       /* The client took queued bytes: it is not stalled. */
-      idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+      conn_read_arm(conn, s);
     }
     if (!done) {
       /* us_socket_write polls for readable again; this connection is
@@ -3857,7 +3893,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
   if (us_socket_is_closed(0, s)) {
     return;
   }
-  idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+  conn_read_arm(conn, s);
   if (!keep) {
     if (conn->peer_ended && !conn_out_pending(conn)) {
       us_socket_shutdown(0, s);
@@ -3952,6 +3988,7 @@ static int http_too_slow(size_t got, int64_t ms, uint32_t rate) {
 static void conn_request_timeout(Conn *conn, struct us_socket_t *s) {
   send_error(conn, s, 408);
   if (!us_socket_is_closed(0, s)) {
+    conn->kread = 0;
     us_socket_timeout(0, s, 1);
   }
 }
@@ -4172,6 +4209,7 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
   }
   if (!conn->ws) {
     /* Request bytes arrived: the idle timeout starts again. */
+    conn->kread = 0;
     idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
   } else {
     /* The peer is alive: its idle timeout starts again, a ping sent is
@@ -4312,7 +4350,60 @@ static struct us_socket_t *srv_on_end(struct us_socket_t *s) {
   return us_socket_close(0, s, 0, NULL);
 }
 
-/* An HTTP connection's idle timeout closes it. A WebSocket connection
+/* One tick of the idle clock after an answer (conn_read_arm): 1 when
+ * the connection stays, 0 when its idle timeout has passed. The idle
+ * timeout is `ticks` uSockets ticks (idle_limit's count, the one the
+ * plain clock closes at). Each tick reads the kernel's count of the
+ * bytes the client has acknowledged (TCP_INFO's bytes_acked, which only
+ * grows) and whether the kernel still holds answer bytes (SIOCOUTQ);
+ * the first tick's reading is the baseline. A reading that sees the
+ * count moved starts the count of ticks again at 1 (the client took
+ * bytes since the last reading, so at most a tick ago); a connection is
+ * closed when the count reaches `ticks`, so it has taken nothing for at
+ * least ticks - 1 ticks, which is the idle timeout: a client that stopped
+ * reading is closed at its timeout, the tick the plain clock would close
+ * it, and one still taking its answer is kept. Once the kernel and the
+ * server hold nothing for it, the plain clock runs what is left of the
+ * timeout, so a client that took its last byte is idle from then on, not
+ * from the last reading. A socket whose count cannot be read (not TCP)
+ * is read as not moving. */
+static __attribute__((noinline, cold)) int conn_idle_reading(Conn *conn, struct us_socket_t *s) {
+  AvantHttpServer *srv = conn->srv;
+  uint32_t ticks = srv->idle_secs ? srv->idle_secs / 4 : srv->idle_mins * 15;
+  int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  int queued = 0;
+  int moved = 0;
+  struct tcp_info ti;
+  socklen_t len = (socklen_t)sizeof(ti);
+  if (ioctl(fd, SIOCOUTQ, &queued) != 0) {
+    queued = 0;
+  }
+  memset(&ti, 0, sizeof(ti));
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) == 0 &&
+      (size_t)len >= offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
+    moved = conn->kticks > 0 && ti.tcpi_bytes_acked != conn->kacked;
+    conn->kacked = ti.tcpi_bytes_acked;
+  }
+  conn->kticks = moved ? 1 : conn->kticks + 1;
+  if (conn->kticks >= ticks) {
+    conn->kread = 0;
+    return 0;
+  }
+  if (queued > 0 || conn_out_pending(conn)) {
+    us_socket_timeout(0, s, 4);
+    return 1;
+  }
+  conn->kread = 0;
+  if (srv->idle_mins) {
+    us_socket_long_timeout(0, s, (ticks - conn->kticks + 14) / 15);
+  } else {
+    us_socket_timeout(0, s, (ticks - conn->kticks) * 4);
+  }
+  return 1;
+}
+
+/* An HTTP connection's idle timeout closes it (after an answer, the
+ * clock's ticks decide: conn_idle_reading). A WebSocket connection
  * that has received nothing for its idle timeout is pinged first (a
  * pong, or anything else that arrives, starts the timeout again); when
  * it passes again with nothing received, or the connection is closing,
@@ -4326,6 +4417,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && node->conn.kread && conn_idle_reading(&node->conn, s)) {
     return s;
   }
   return us_socket_close(0, s, 0, NULL);

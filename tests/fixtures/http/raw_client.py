@@ -165,6 +165,82 @@ def slow_big():
     return "whole,then pong" if after == [(200, b"pong")] else "whole,then %r" % after[:1]
 
 
+def drain(pause=0):
+    # The 8 MiB answer to a client that takes it at about 600 KB/s through
+    # a 64 KiB receive buffer, then asks again on the same connection: the
+    # server's kernel takes most of the answer at once (its send buffer
+    # grows to 8 MiB here) and holds it, so the server's queue empties
+    # seconds before the client has read it, and the idle timeout (4 to
+    # 8 s) passed while the kernel still sent. The close came after the
+    # last byte (a close sends what the kernel holds first), so the answer
+    # was whole and the next request found the connection closed. A
+    # client still taking its answer is not idle.
+    s = small_rcvbuf()
+    s.settimeout(guard(30))
+    s.sendall(get("/big"))
+    data = b""
+    start = time.time()
+    want = None
+    while True:
+        try:
+            chunk = s.recv(60000)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data += chunk
+        if want is None and b"\r\n\r\n" in data:
+            head = data.split(b"\r\n\r\n", 1)[0]
+            want = len(head) + 4 + BIG
+        if want is not None and len(data) >= want:
+            break
+        # About 600 KB/s: 60,000 bytes every 0.1 s.
+        time.sleep(0.1)
+    took = time.time() - start
+    if want is None or len(data) < want or not data.endswith(big_body()[-1000:]):
+        s.close()
+        return "cut at %d of %s after %.0f s" % (len(data), want, took)
+    # With a pause, the client asks again a while after its last byte, less
+    # than the idle timeout: the idle clock counts from the last byte the
+    # client took, not from the server's last reading of the kernel.
+    time.sleep(pause)
+    try:
+        s.sendall(get("/ping"))
+        after = read_answers(s, 1)
+    except OSError:
+        after = []
+    s.close()
+    return "whole,then pong" if after == [(200, b"pong")] else "whole after %.0f s,then %r" % (took, after[:1])
+
+
+def drain_stop():
+    # A 4 MiB answer, which the server's kernel takes whole, to a client
+    # that reads 120 KB of it and then stops: the server holds nothing,
+    # the kernel holds the rest, and the client takes none of it. The idle
+    # timeout must still close it, at its timeout counted from the last
+    # byte the client took (4 to 12 s): within 20 s.
+    s = small_rcvbuf()
+    s.sendall(get("/half"))
+    got = 0
+    s.settimeout(guard(10))
+    while got < 120000:
+        chunk = s.recv(60000)
+        if not chunk:
+            return "closed early"
+        got += len(chunk)
+    time.sleep(20)
+    s.settimeout(2)
+    try:
+        while True:
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                return "closed"
+    except socket.timeout:
+        return "still open after 20 s"
+    except OSError:
+        return "closed"
+
+
 def pile():
     # 64 pipelined requests for 64 KiB answers, each filled with
     # its own digit, and a last small one; nothing is read for a while.
@@ -1170,6 +1246,12 @@ try:
         result = flood()
     elif mode == "idle":
         result = idle()
+    elif mode == "drain":
+        result = drain()
+    elif mode == "drain_pause":
+        result = drain(2)
+    elif mode == "drain_stop":
+        result = drain_stop()
     elif mode == "lengths":
         result = lengths()
     elif mode == "hosts":
