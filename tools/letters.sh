@@ -54,8 +54,9 @@
 #
 # The compilers link with mold when it is installed (LETTERS_MOLD, else
 # `mold` on PATH; LETTERS_MOLD=none for GNU ld) and the compiler it linked
-# starts (`OUT version`); a compiler that does not start is linked again
-# with GNU ld, cc's default, which every later step then uses. The first
+# starts (`OUT version`, bounded by CPU time and tried up to three times,
+# each failure written to the log); a compiler that does not start is
+# linked again with GNU ld, cc's default, which every later step then uses. The first
 # step says which linker. mold reads the 115 MB LLVM object in a fifth of
 # GNU ld's time. The compilers keep linking user
 # programs with cc's default. LETTERS_MOLD_CHECK=fail makes the start
@@ -235,10 +236,38 @@ bounded() {
   wait "$b_pid"
 }
 
-# starts OUT: the compiler just built runs.
+# starts OUT: the compiler just built runs: `OUT version`, bounded as a
+# build is (60 s of its tree's CPU time, or LETTERS_STALL of nothing
+# moving), never by the clock. A probe that fails is tried again, twice,
+# 5 s apart, and each failure's status and the start of its error output
+# go to the step's log: a start that fails once on a loaded machine does
+# not change the linker (a compiler relinked with GNU ld differs from one
+# linked with mold, and the gate's C' = D' compares their bytes); only a
+# compiler that fails all three probes is linked again.
+# LETTERS_MOLD_CHECK=once fails the first probe only (to test the retry).
 starts() {
   [ "${LETTERS_MOLD_CHECK:-}" = fail ] && return 1
-  bounded 60 env -u AVANT_ROOT "$1" version > /dev/null 2>&1
+  s_err="$1.start-err"
+  s_try=1
+  while :; do
+    if [ "${LETTERS_MOLD_CHECK:-}" = once ] && [ "$s_try" -eq 1 ]; then
+      echo "the first probe failed on purpose (LETTERS_MOLD_CHECK=once)" > "$s_err"; s_rc=1
+    else
+      bounded 60 env -u AVANT_ROOT "$1" version > /dev/null 2> "$s_err"; s_rc=$?
+    fi
+    if [ "$s_rc" -eq 0 ]; then
+      rm -f "$s_err"
+      [ "$s_try" -gt 1 ] && echo "letters: $1 started at probe $s_try of 3"
+      return 0
+    fi
+    echo "letters: $1 did not start at probe $s_try of 3 (status $s_rc): $(head -c 300 "$s_err" | tr '\n' ' ')"
+    if [ "$s_try" -ge 3 ]; then
+      rm -f "$s_err"
+      return 1
+    fi
+    s_try=$((s_try + 1))
+    sleep 5
+  done
 }
 
 # b_env: extra VAR=value words for one build's environment, b_timeout: its
