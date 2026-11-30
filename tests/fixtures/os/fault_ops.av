@@ -204,35 +204,20 @@ fn op(name: String, dir: String): String {
       // A server on four event loops and eight requests, each on a
       // connection of its own, so the kernel spreads them over the
       // loops' listening sockets. A loop whose thread the system refuses
-      // must not keep its socket: its share of the connections waited
-      // for good. The requests start once the server serves (its timer's
-      // first run, on the first loop, which runs after every refused
-      // loop's socket was handed over and closed): a connection that
-      // reaches a refused loop's socket while it is closed is reset, so
-      // a request made before then could fail by the timing alone. The
-      // task looks for that run 1000 times, 10 ms apart, and then asks
-      // anyway: a server whose timer could not be armed (no descriptor
-      // left for it) serves without it.
+      // must not keep its socket unserved (its share of the connections
+      // waited for good), nor close it (a connection reaching it while
+      // it closes is reset): the first loop takes it over. The requests
+      // start at once, while serve is starting the loops' threads, so a
+      // connection lost in that hand-over fails a request here.
       switch http.listen(0, "127.0.0.1", 1048576, 4) {
         case e: http.HttpError { "error ${e}" }
         case server: http.Server {
           server.get("/ping", (req) {
             http.Response.text("pong")
           })
-          serving = sync.Mutex(Bool).new(false)
-          server.every(1, () {
-            serving.with((v) {
-              v = true
-            })
-          })
           port = server.port()
           closer = server.closer()
           client = spawn {
-            looks = 0
-            while looks < 1000 && !serving.with((v) { v }) {
-              time.sleep_ms(10)
-              looks += 1
-            }
             got = ""
             for i in 0..8 {
               switch http.get("http://127.0.0.1:${port}/ping", true, 2000) {

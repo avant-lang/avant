@@ -733,6 +733,10 @@ struct HttpLoop {
   struct us_loop_t *loop;
   struct us_socket_context_t *ctx;
   struct us_listen_socket_t *listen;
+  /* The first loop only: the listening sockets of the loops whose thread
+   * the system refused, moved here (loop_adopt_listen); nmore of them. */
+  struct us_listen_socket_t **more;
+  int nmore;
   struct ConnNode *conns_head;
   struct ConnNode *watch; /* the connections with a deadline running */
   struct us_timer_t *sweep;
@@ -743,6 +747,20 @@ struct HttpLoop {
   pthread_t thread;
   int spawned;
 };
+
+/* Closes a loop's listening sockets, the ones moved to it too: the kernel
+ * routes the port's new connections to them no more. */
+static void loop_listens_close(HttpLoop *hl) {
+  int k;
+  if (hl->listen) {
+    us_listen_socket_close(0, hl->listen);
+    hl->listen = NULL;
+  }
+  for (k = 0; k < hl->nmore; k++) {
+    us_listen_socket_close(0, hl->more[k]);
+  }
+  hl->nmore = 0;
+}
 
 struct AvantHttpServer {
   HttpLoop *loops;
@@ -4173,9 +4191,13 @@ static void loop_sweep(struct us_internal_callback_t *cb) {
   if (hl->accept_paused) {
     /* A connection could not be accepted for want of descriptors: try
      * again now, at most once a sweep. */
+    int k;
     hl->accept_paused = 0;
     if (hl->listen) {
       us_poll_change(&hl->listen->s.p, hl->loop, LIBUS_SOCKET_READABLE);
+    }
+    for (k = 0; k < hl->nmore; k++) {
+      us_poll_change(&hl->more[k]->s.p, hl->loop, LIBUS_SOCKET_READABLE);
     }
   }
   if (srv->mem_ceiling > 0 && hl == &srv->loops[0]) {
@@ -4651,10 +4673,7 @@ static void srv_on_wakeup(struct us_internal_callback_t *cb) {
     }
     return;
   }
-  if (hl->listen) {
-    us_listen_socket_close(0, hl->listen);
-    hl->listen = NULL;
-  }
+  loop_listens_close(hl);
   if (hl == &hl->srv->loops[0]) {
     /* The program's timers stop with the server: disarmed here and
      * closed at teardown, after the loop has ended. Closing one inside
@@ -4844,10 +4863,9 @@ static void loop_teardown(HttpLoop *hl) {
     us_timer_close(hl->sweep);
     hl->sweep = NULL;
   }
-  if (hl->listen) {
-    us_listen_socket_close(0, hl->listen);
-    hl->listen = NULL;
-  }
+  loop_listens_close(hl);
+  free(hl->more);
+  hl->more = NULL;
   if (hl->loop) {
     /* A closed listening socket waits on the loop's close list for the
      * end of the loop's turn (uSockets frees it there: it may be inside
@@ -5116,6 +5134,7 @@ avant_int avant_http_port(void *srvp) {
  * unregister after the loop has drained (no Avant frame is active
  * then). */
 static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead);
+static int loop_adopt_listen(AvantHttpServer *srv, HttpLoop *dead);
 
 static void *loop_thread_main(void *arg) {
   HttpLoop *hl = (HttpLoop *)arg;
@@ -5197,16 +5216,17 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                        &srv->loops[i]) == 0) {
       srv->loops[i].spawned = 1;
     } else {
-      /* The system refused this loop's thread: its listening socket goes,
-       * which takes it out of the port's SO_REUSEPORT group (left open
-       * until teardown, the kernel kept handing it its share of new
-       * connections, which no loop accepted or read); what its backlog
-       * already holds is handed to the first loop (loop_hand_over), and
-       * serving continues on fewer loops. Nothing else touches the loop:
-       * its thread never ran, so its closed socket is freed now. */
+      /* The system refused this loop's thread: its listening socket is
+       * moved to the first loop (loop_adopt_listen), which accepts what
+       * the kernel gives it, its backlog included, and serving continues
+       * on fewer threads. The socket stays open in the port's
+       * SO_REUSEPORT group throughout, so no connection reaching it is
+       * refused or reset. Only when the first loop cannot take it is it
+       * handed over and closed (loop_hand_over). Nothing else touches the
+       * loop: its thread never ran, so a closed socket is freed now. */
       HttpLoop *hl = &srv->loops[i];
       srv->loops[i].spawned = 0;
-      if (hl->listen) {
+      if (hl->listen && loop_adopt_listen(srv, hl) != 0) {
         loop_hand_over(srv, hl);
         us_internal_free_closed_sockets(hl->loop);
       }
@@ -5228,6 +5248,51 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   return 0;
 }
 
+
+/* A loop whose thread the system refused: its listening socket, bound
+ * with the others through SO_REUSEPORT and given its share of the port's
+ * connections, is moved to the first loop, on the serving thread before
+ * that loop runs: out of the refused loop's poll set and context, into the
+ * first loop's, where its connections (those already in its backlog too)
+ * are accepted and served as the first loop's own. The socket is never
+ * closed, so the kernel keeps routing to it and no connection is lost.
+ * Returns 1, with the socket where it was, when the first loop cannot take
+ * it (no memory for its list, or the poll set refused it). */
+static int loop_adopt_listen(AvantHttpServer *srv, HttpLoop *dead) {
+  HttpLoop *first = &srv->loops[0];
+  struct us_listen_socket_t *ls = dead->listen;
+  struct us_poll_t *p = (struct us_poll_t *)ls;
+  if (!first->more) {
+    first->more = (struct us_listen_socket_t **)calloc((size_t)srv->nloops, sizeof(*first->more));
+    if (!first->more) {
+      return 1;
+    }
+  }
+  us_poll_stop(p, dead->loop);
+  us_internal_socket_context_unlink_listen_socket(dead->ctx, ls);
+  dead->loop->num_polls--;
+  us_poll_start(p, first->loop, LIBUS_SOCKET_READABLE);
+#ifdef LIBUS_USE_EPOLL
+  {
+    /* us_poll_start does not say whether the poll set took the socket: a
+     * change of its events fails when it did not. */
+    struct epoll_event ev;
+    ev.events = LIBUS_SOCKET_READABLE;
+    ev.data.ptr = p;
+    if (epoll_ctl(first->loop->fd, EPOLL_CTL_MOD, us_poll_fd(p), &ev) != 0) {
+      us_poll_start(p, dead->loop, LIBUS_SOCKET_READABLE);
+      us_internal_socket_context_link_listen_socket(dead->ctx, ls);
+      dead->loop->num_polls++;
+      return 1;
+    }
+  }
+#endif
+  us_internal_socket_context_link_listen_socket(first->ctx, ls);
+  first->loop->num_polls++;
+  first->more[first->nmore++] = ls;
+  dead->listen = NULL;
+  return 0;
+}
 
 /* A loop whose thread the system refused serves nothing, but its
  * listening socket, bound with the others through SO_REUSEPORT, took its
