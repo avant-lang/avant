@@ -135,7 +135,9 @@ case "$part" in
   fuzz-frontend)
     s=${scale:-1800}
     timeout -k 10 $(( s + 1200 )) sh tools/fuzz.sh frontend "$s" "$out/frontend" < /dev/null > "$out/frontend.log" 2>&1
-    say "frontend: $s s, status $?; $(grep -i 'mutants' "$out/frontend.log" | tail -n 1 | cut -c1-200)"
+    frc=$?
+    say "frontend: $s s, status $frc; $(grep -i 'mutants' "$out/frontend.log" | tail -n 1 | cut -c1-200)"
+    [ $frc -ne 2 ] || { say "frontend: the fuzzer could not run (frontend.log)"; exit 1; }
     for f in "$out"/frontend/findings/*; do
       [ -e "$f" ] || continue
       nm=frontend-$(basename "$f" | tr -c 'A-Za-z0-9._\n-' '_' | cut -c1-60)
@@ -198,6 +200,7 @@ case "$part" in
     seed=$(( $(date -u +%s) / 86400 * 100000 ))
     timeout -k 10 18000 sh tools/gen-diff.sh "$n" "$seed" "$out/gen" < /dev/null > "$out/gen.log" 2>&1
     say "gen: $n programs from seed $seed, status $?; $(grep -E '^(agree|refused|compile-failed|disagree) ' "$out/gen/summary.txt" 2> /dev/null | tr '\n' ' ')"
+    [ -s "$out/gen/results.tsv" ] || { say "gen: no results: the run could not be made (gen.log)"; exit 1; }
     awk -F'\t' '!/^#/ && $3 != "agree" { print $2 "\t" $3 "\t" $7 }' "$out/gen/results.tsv" 2> /dev/null | while IFS='	' read -r sd v det; do
       { echo "The generated program of seed $sd does not agree across its sides: \`$v\`."; echo; echo "$det" | head -c 2000; echo
         echo; echo "Reproduce: \`avant run tests/gen/gendiff.av -- gen $sd FILE\`, then \`avant run tests/gen/gendiff.av -- sides FILE OUT\`; its reduced form is in the job's artifact (gen/reduced/$sd/)."; } |
@@ -205,8 +208,16 @@ case "$part" in
     done ;;
   chaos)
     r=${scale:-10}
-    timeout -k 10 18000 sh tools/chaos.sh "$out/chaos" "$r" < /dev/null > "$out/chaos.log" 2>&1
-    say "chaos: $r rounds, status $?; $(tail -n 2 "$out/chaos/summary.txt" 2> /dev/null | tr '\n' ' ' | cut -c1-200)"
+    # tools/chaos.sh keeps its OUT outside the checkout: RUNNER_TEMP on CI,
+    # else TMPDIR; its summary, runs and failed runs' output copied back.
+    cw=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/avant-chaos-XXXXXX") || exit 1
+    timeout -k 10 18000 sh tools/chaos.sh "$cw/chaos" "$r" < /dev/null > "$out/chaos.log" 2>&1
+    crc=$?
+    mkdir -p "$out/chaos"; cp "$cw"/chaos/summary.txt "$cw"/chaos/runs.tsv "$out/chaos/" 2> /dev/null
+    [ -d "$cw/chaos/fail" ] && cp -r "$cw/chaos/fail" "$out/chaos/"
+    rm -rf "$cw"
+    say "chaos: $r rounds, status $crc; $(tail -n 2 "$out/chaos/summary.txt" 2> /dev/null | tr '\n' ' ' | cut -c1-200)"
+    [ -s "$out/chaos/summary.txt" ] || { say "chaos: no summary: the run could not be made (chaos.log)"; exit 1; }
     awk 'NR > 1 && NF >= 7 && ($5 > 0 || $6 > 0) { print }' "$out/chaos/summary.txt" 2> /dev/null | while read -r prog mode build runs fails hangs rest; do
       { echo "Under the chaos build, \`$prog\` ($mode, $build): $fails of $runs runs failed, $hangs ran past the bound."; echo; echo "Seeds and settings: \`$rest\` (\`tools/chaos.sh\`'s header shows how to replay a seed; the failed runs' output is in the job's artifact, chaos/fail/)."; } |
         finding "chaos-$(printf '%s' "$prog-$mode-$build" | tr '/.' '--')" "chaos: $prog $mode $build: $fails failures, $hangs past the bound"
@@ -216,9 +227,9 @@ case "$part" in
     [ -f tools/soak.sh ] || { say "no tools/soak.sh at this commit"; exit 1; }
     for k in http ws spawn pipeline; do
       timeout -k 30 $(awk -v h="$h" 'BEGIN { printf "%d", h * 3600 + 1800 }') sh tools/soak.sh "$k" "$h" "$out/soak-$k" < /dev/null > "$out/soak-$k.log" 2>&1
-      v=$(grep -h -E '^(verdict|soak).*(PASS|FAIL)' "$out/soak-$k"/*.txt "$out/soak-$k.log" 2> /dev/null | tail -n 1)
+      v=$(head -n 1 "$out/soak-$k/verdict.txt" 2> /dev/null)
       say "soak $k: $h h, ${v:-no verdict line (soak-$k.log)}"
-      case "$v" in *PASS*) ;; *)
+      case "$v" in PASS*) ;; *)
         { echo "The $k soak of $h hours did not end in PASS: \`${v:-no verdict}\`."; echo; echo "Its samples and table are in the job's artifact (soak-$k/); \`tools/soak.sh $k $h OUT\` runs it again."; } |
           finding "soak-$k" "soak: $k did not pass" ;;
       esac
