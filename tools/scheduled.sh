@@ -33,6 +33,8 @@
 #                  SCALE hours [0.25]; each soak whose verdict is not PASS a
 #                  finding
 #
+# OUT/upload/ holds what the job uploads: the summary, the findings, every
+# step's log and each campaign's small result files (not the work trees).
 # OUT/findings/NAME.md is one finding each: its first line the issue's
 # title, the rest its body (the seed, the replay's output, the command that
 # reproduces it); an input it names is beside it (NAME.input), small enough
@@ -86,8 +88,12 @@ case "$part" in
   fuzz-std)
     s=${scale:-1200}
     items=$(sh tools/fuzz.sh --list)
-    # The fuzzer's runtime copy built once, before the targets start together.
-    sh runtime/build.sh --sanitize=fuzzer > "$out/rt-build.log" 2>&1 || { say "the fuzzer runtime did not build (rt-build.log)"; exit 1; }
+    # The fuzzer's runtime copy built once, by one second of the first target
+    # (tools/fuzz.sh keys the copy by runtime/'s sources), before the targets
+    # start together: each would build it again at once otherwise.
+    first=$(echo "$items" | head -n 1)
+    sh tools/fuzz.sh "$first" 1 "$out/fuzz-warm" < /dev/null > "$out/fuzz-warm.log" 2>&1
+    [ -f runtime/build/san/fuzzer/.fuzz-key ] || { say "the fuzzer runtime did not build (fuzz-warm.log)"; exit 1; }
     mkdir -p "$out/fuzz"
     at_once "$cpus" fz_std
     for t in $items; do
@@ -195,4 +201,14 @@ case "$part" in
   *) echo "scheduled.sh: no part $part" >&2; exit 2 ;;
 esac
 say "scheduled $part: $(ls "$out"/findings/*.md 2> /dev/null | wc -l) findings"
+# What the job uploads.
+mkdir -p "$out/upload"
+cp -r "$out/summary.txt" "$out/findings" "$out/upload/" 2> /dev/null
+for f in "$out"/*.log "$out"/gen/summary.txt "$out"/gen/results.tsv "$out"/chaos/summary.txt "$out"/chaos/runs.tsv "$out"/m/results.tsv "$out"/report.txt \
+  "$out"/campaign/results.tsv "$out"/atomic/results.tsv "$out"/fuzz/*/summary.tsv "$out"/soak-*/*.txt "$out"/soak-*/*.tsv; do
+  [ -f "$f" ] || continue
+  d=$out/upload/$(dirname "${f#$out/}"); mkdir -p "$d"; cp "$f" "$d/"
+done
+[ -d "$out/gen/reduced" ] && cp -r "$out/gen/reduced" "$out/upload/gen/"
+[ -d "$out/chaos/fail" ] && cp -r "$out/chaos/fail" "$out/upload/chaos/"
 exit 0
