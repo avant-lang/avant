@@ -221,7 +221,7 @@ case "$part" in
     rm -rf "$cw"
     say "chaos: $r rounds, status $crc; $(tail -n 2 "$out/chaos/summary.txt" 2> /dev/null | tr '\n' ' ' | cut -c1-200)"
     [ -s "$out/chaos/summary.txt" ] || { say "chaos: no summary: the run could not be made (chaos.log)"; exit 1; }
-    awk 'NR > 1 && NF >= 7 && ($5 > 0 || $6 > 0) { print }' "$out/chaos/summary.txt" 2> /dev/null | while read -r prog mode build runs fails hangs rest; do
+    awk '$1 ~ /^tests\// && NF >= 7 && ($5 + 0 > 0 || $6 + 0 > 0) { print }' "$out/chaos/summary.txt" 2> /dev/null | while read -r prog mode build runs fails hangs rest; do
       { echo "Under the chaos build, \`$prog\` ($mode, $build): $fails of $runs runs failed, $hangs ran past the bound."; echo; echo "Seeds and settings: \`$rest\` (\`tools/chaos.sh\`'s header shows how to replay a seed; the failed runs' output is in the job's artifact, chaos/fail/)."; } |
         finding "chaos-$(printf '%s' "$prog-$mode-$build" | tr '/.' '--')" "chaos: $prog $mode $build: $fails failures, $hangs past the bound"
     done ;;
