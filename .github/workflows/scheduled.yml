@@ -1,0 +1,743 @@
+# The third tier of instruments: the long campaigns, on a schedule, on the
+# development branch refactor/language (a scheduled workflow runs from the
+# default branch's copy of this file; each job checks out that branch).
+# Each job runs one part of tools/scheduled.sh: the std, HTTP and front-end
+# fuzzing, the checker's whole mutation campaign with its test map, the
+# planted-defect campaign of every kind, the generated programs'
+# differential from a seed of the day, the chaos build of the task runtime
+# and short soaks. Each finding becomes an issue (.github/file-findings.sh,
+# its seed or input in it and in the job's artifact); a job fails only when
+# its part could not run. CI judges correctness, never speed.
+#
+# workflow_dispatch runs it by hand, each part's size given (the rehearsal
+# runs every job once at its smallest size the same way).
+
+name: scheduled
+
+env:
+  AVANT_VERIFY: "1"
+  AVANT_SEED_VERSION: v0.52.0
+  AVANT_SEED_SHA256: 5842c8ec691bf18bd4a229f2f58773e53b5812cafd05876536bff5bdcfc8126b
+
+"on":
+  schedule:
+    # Mondays and Thursdays, 03:17 UTC.
+    - cron: "17 3 * * 1,4"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: the branch or commit the campaigns run on
+        default: refactor/language
+      fuzz_seconds:
+        description: seconds each std and HTTP fuzz target runs
+        default: "1200"
+      frontend_seconds:
+        description: seconds of the front-end fuzzer
+        default: "1800"
+      mutants:
+        description: full (the test map) or quick (the refusal tests, 40 sites)
+        default: full
+      plants:
+        description: the planted-defect kinds (all, or a comma list)
+        default: all
+      gen_programs:
+        description: generated programs through the differential
+        default: "4000"
+      chaos_rounds:
+        description: rounds of the chaos build
+        default: "10"
+      soak_hours:
+        description: hours of each soak
+        default: "0.25"
+
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it); tests/tools/ci-local.sh checks every `uses:` has both.
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: scheduled-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  # One job a part, each on its own runner (the same steps; PART names it).
+  fuzz-std:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: fuzz-std
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-fuzz-std
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  fuzz-http:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: fuzz-http
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-fuzz-http
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  fuzz-frontend:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: fuzz-frontend
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-fuzz-frontend
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  mutants:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: mutants
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-mutants
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  plants:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: plants
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-plants
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  gen:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: gen
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-gen
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  chaos:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: chaos
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-chaos
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
+
+  soak:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      PART: soak
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1200' }}
+      FRONTEND_SECONDS: ${{ github.event.inputs.frontend_seconds || '1800' }}
+      MUTANTS: ${{ github.event.inputs.mutants || 'full' }}
+      PLANTS: ${{ github.event.inputs.plants || 'all' }}
+      GEN_PROGRAMS: ${{ github.event.inputs.gen_programs || '4000' }}
+      CHAOS_ROUNDS: ${{ github.event.inputs.chaos_rounds || '10' }}
+      SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || 'refactor/language' }}
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+          # the soaks pin their process to a NUMA node and run their HTTP
+          # load in a network namespace of their own
+          sudo apt-get install -y --no-install-recommends numactl iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The campaign
+        run: |
+          set -eu
+          case "$PART" in
+            fuzz-std|fuzz-http) scale=$FUZZ_SECONDS ;;
+            fuzz-frontend) scale=$FRONTEND_SECONDS ;;
+            mutants) scale=$MUTANTS ;;
+            plants) scale=$PLANTS ;;
+            gen) scale=$GEN_PROGRAMS ;;
+            chaos) scale=$CHAOS_ROUNDS ;;
+            soak) scale=$SOAK_HOURS ;;
+          esac
+          sh tools/scheduled.sh "$PART" ci-out "$scale"
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: File the findings as issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/file-findings.sh ci-out/findings
+
+      - name: Upload the findings and the campaign's output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduled-soak
+          path: |
+            ci-out/summary.txt
+            ci-out/findings
+            ci-out/*.log
+            ci-out/gen/summary.txt
+            ci-out/gen/reduced
+            ci-out/chaos/summary.txt
+            ci-out/chaos/fail
+            ci-out/m/results.tsv
+            ci-out/campaign/results.tsv
+            ci-out/atomic/results.tsv
+          if-no-files-found: ignore
