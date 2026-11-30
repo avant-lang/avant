@@ -4,6 +4,7 @@
 # the exit criteria against their bars.
 #
 #   sh tools/release-check.sh TREE OUT [EVIDENCE]
+#   sh tools/release-check.sh --reads INSTRUMENT [KEY]
 #
 # TREE is the release's commit (or any commit or tree id); OUT a directory
 # for the report (created); EVIDENCE a list of the runs (default
@@ -17,6 +18,21 @@
 # the two trees are the same, or they differ only in CHANGELOG.md and in
 # avant.toml's `version` and `[test] first` lines (the release's version
 # and the suite's start order, which no build or test result reads).
+#
+# A long campaign's run (fuzz, fuzz-frontend, http-diff, gen, heap-matrix,
+# plant, soak) made on other code is carried, its numbers counted and
+# printed as carried, when none of the files it reads changed between
+# COMMIT and TREE (each instrument declares them, by fuzz target, plant
+# kind and soak kind; `sh tools/release-check.sh --reads INSTRUMENT [KEY]`
+# prints them), or when the list names a confirmation run on TREE's code:
+#
+#   confirm  COMMIT  PATH  of=INSTRUMENT [key=TARGET|KIND] [run=LABEL]
+#
+# read as the instrument's own output and green for that part (a fuzz
+# target run with no crash, a plant kind killed at 95% or more, a soak
+# that passed, generated programs that all agree, ...); run= names the
+# carried run by its path's last two parts when more than one could be
+# meant. Every other instrument runs on TREE's code.
 # Where an instrument's output names the commit it ran on, that name must
 # be COMMIT. An instrument listed more than once is read from its last
 # line (the last run); `plant`, `fuzz` and `soak` add their runs up by kind,
@@ -49,9 +65,10 @@
 #   fuzz            a tools/fuzz.sh OUT (summary.tsv), or a directory of the
 #                   libFuzzer logs tools/http-seam.sh fuzz runs leave
 #                   (TARGET-rN.log); added up by target: its CPU-hours,
-#                   crashes and plateau (the last run's time since new
-#                   coverage, and each earlier run's while the run after
-#                   it found no new edge or feature)
+#                   crashes and plateau by edges (the time since the run
+#                   that last raised the most edges found its last new
+#                   coverage; the features of a parser written in Avant
+#                   are not in the summary)
 #   fuzz-frontend   a tools/fuzz.sh frontend OUT (summary.txt), one line a
 #                   step
 #   http-diff       tools/http-seam.sh diff's output
@@ -73,23 +90,28 @@
 #
 # OUT gets instruments.md (one row an instrument: its run, its commit,
 # whether the code is TREE's, its verdict and the line it was read from)
-# and criteria.md (each exit criterion's number against its bar); both are
-# printed. The status is 0 when every instrument is present and green and
+# and criteria.md (each exit criterion's number against its bar, carried
+# numbers marked so); both are printed. The status is 0 when every instrument is present and green and
 # every criterion met, 1 otherwise, 2 on a usage error.
 set -eu
-[ $# -ge 2 ] || { sed -n '2,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
-tree=$1
-out=$2
-mkdir -p "$out"
-evidence=${3:-$out/evidence.txt}
-[ -f "$evidence" ] || { echo "release-check: no evidence list $evidence" >&2; exit 2; }
+usage() { sed -n '2,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd)
-git -C "$root" rev-parse -q --verify "$tree^{tree}" > /dev/null || { echo "release-check: $tree is not a commit or tree here" >&2; exit 2; }
-exec python3 -I - "$root" "$tree" "$out" "$evidence" <<'PY'
+if [ "${1:-}" = --reads ]; then
+  [ $# -ge 2 ] || usage
+  set -- reads HEAD "" "" "$2" "${3:-}"
+else
+  [ $# -ge 2 ] || usage
+  mkdir -p "$2"
+  evidence=${3:-$2/evidence.txt}
+  [ -f "$evidence" ] || { echo "release-check: no evidence list $evidence" >&2; exit 2; }
+  git -C "$root" rev-parse -q --verify "$1^{tree}" > /dev/null || { echo "release-check: $1 is not a commit or tree here" >&2; exit 2; }
+  set -- check "$1" "$2" "$evidence" "" ""
+fi
+exec python3 -I - "$root" "$@" <<'PY'
 import glob, os, re, subprocess, sys
 import xml.etree.ElementTree as ET
 
-root, tree, out, evidence = sys.argv[1:5]
+root, mode, tree, out, evidence, reads_inst, reads_key = sys.argv[1:8]
 edir = os.path.dirname(os.path.abspath(evidence))
 
 def git(*a):
@@ -129,6 +151,78 @@ def read(path, limit=50_000_000):
 def lines_of(path):
     t = read(path)
     return [] if t is None else t.splitlines()
+
+# --- what each campaign reads ---------------------------------------------
+# A long campaign's run counts for a release whose code differs from the
+# run's when none of the files the campaign reads changed between the two
+# (git pathspecs, read at the release); otherwise the evidence must list a
+# confirmation run on the release's code. The instruments of a final (the
+# sanitizer passes, coverage, the checked mode, the suite's rounds, ...)
+# are not carried: they run on the release's code.
+HTTP_SERVER = ["runtime/avant_http.c", "runtime/third_party/picohttpparser", "runtime/third_party/uSockets"]
+FUZZ_C = {
+    "json": ["runtime/avant_json.c", "runtime/third_party/yyjson"],
+    "json_decode": ["runtime/avant_json.c", "runtime/third_party/yyjson", "compiler/checker/json_codec.av"],
+    "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
+    "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
+    "base64": ["runtime/avant_base64.c", "runtime/third_party/base64"],
+    "zlib": ["runtime/avant_zlib.c", "runtime/third_party/zlib", "runtime/third_party/crc32-chromium"],
+    "utf8": ["runtime/avant_str.c"],
+}
+HTTP_TARGETS = ("request", "stream", "ws", "response")
+PLANT_COMMON = ["tools/plant.sh", "tools/plant.py", "tests/fixtures/heap/"]
+SOAK_COMMON = ["tools/soak.sh", "tools/soak/", "runtime/avant_gc_*", "runtime/avant_task.c"]
+
+def fuzz_reads(target):
+    """The target's parser: its harness, the std modules it imports and the
+    functions it extracts, and the C it reaches (the target's program is
+    compiled by the release's compiler; a compiler change alone does not
+    make a campaign stale)."""
+    if target in HTTP_TARGETS:
+        return HTTP_SERVER + ["tests/fuzz/http/", "tests/third_party/llhttp", "tools/http-seam.sh"]
+    paths = ["tests/fuzz/%s/" % target, "tests/fuzz/kit.av", "tests/fuzz/kit.c", "tests/fuzz/kit_engine.c", "tools/fuzz.sh"]
+    src = git("show", "%s:tests/fuzz/%s/target.av" % (tree_id, target)).stdout
+    paths += ["lib/std/%s.av" % m for m in re.findall(r"^import std\.(\w+)", src, re.M)]
+    paths += re.findall(r"^// extract: (\S+)", src, re.M)
+    paths += FUZZ_C.get(target, [])
+    return sorted(set(paths))
+
+def reads_of(inst, key):
+    """The paths a campaign reads, or None when the instrument is not carried."""
+    if inst == "fuzz":
+        return fuzz_reads(key)
+    if inst == "fuzz-frontend":
+        return ["compiler/", ":(exclude)compiler/llvm/", "lib/std/", "tests/fuzz/frontend/", "tools/fuzz.sh"]
+    if inst == "http-diff":
+        return HTTP_SERVER + ["tests/fuzz/http/", "tests/third_party/llhttp", "tools/http-seam.sh"]
+    if inst == "gen":
+        return ["compiler/", "runtime/", "lib/", "tests/gen/", "tools/gen-diff.sh"]
+    if inst in ("heap-matrix", "heap-matrix-release"):
+        return ["runtime/", "compiler/llvm/", "tools/heap-matrix.sh", "tools/heap-matrix.py", "tests/fixtures/heap/"]
+    if inst == "plant":
+        return {"card": ["runtime/avant_gc_remset.c", "runtime/avant_gc_sticky.c", "runtime/avant_gc_internal.h"],
+                "emitter": ["compiler/llvm/"],
+                "atomic": ["runtime/avant_gc_*", "compiler/llvm/emit_gc.av"]}.get(key, ["runtime/"]) + PLANT_COMMON
+    if inst == "soak":
+        return {"http": HTTP_SERVER + ["lib/std/http.av"], "ws": HTTP_SERVER + ["lib/std/ws.av", "lib/std/http.av"],
+                "spawn": ["lib/std/sync.av"], "pipeline": ["lib/std/sync.av"],
+                "selfbuild": ["compiler/", "runtime/", "lib/"]}.get(key, ["runtime/", "lib/"]) + SOAK_COMMON
+    return None
+
+if mode == "reads":
+    paths = reads_of(reads_inst, reads_key)
+    if paths is None:
+        print("release-check: %s is not carried: it runs on the release's code" % reads_inst, file=sys.stderr)
+        sys.exit(1)
+    print("\n".join(paths))
+    sys.exit(0)
+
+def changed_reads(commit, paths):
+    """The files of PATHS that differ between COMMIT and the release."""
+    t = git("rev-parse", "-q", "--verify", commit + "^{tree}").stdout.strip()
+    if not t:
+        return ["(unknown commit)"]
+    return git("diff", "--name-only", t, tree_id, "--", *paths).stdout.split()
 
 # --- the evidence list -----------------------------------------------------
 runs = []
@@ -465,19 +559,94 @@ REQUIRED = ["final", "san-address", "san-undefined", "san-thread", "rt-cov", "mu
             "heap-matrix-release", "checked", "checked-suite", "gen", "fuzz", "fuzz-frontend", "http-diff", "chaos",
             "soak", "ci", "canon", "archive-same", "v4", "ci-trend", "e13", "released"]
 
+def run_keys(r):
+    """The parts a run is carried by: a fuzz run's targets, a plant
+    campaign's kinds, a soak's kind; one part otherwise."""
+    if r["inst"] == "fuzz":
+        return sorted(set(x.get("target", "?") for x in r["facts"].get("rows", [])))
+    if r["inst"] == "plant":
+        return sorted(r["facts"].get("kinds", {}))
+    if r["inst"] == "soak":
+        return [r["notes"].get("kind") or r["facts"].get("kind") or "?"]
+    return [None]
+
+def confirms_key(c, key):
+    """Whether confirmation run C, green on the release's code, covers KEY."""
+    of = c["notes"].get("of")
+    f = c["facts"]
+    if of == "fuzz":
+        rows = [x for x in f.get("rows", []) if x.get("target") == key]
+        return bool(rows) and all(float(x.get("crashes", "0") or 0) == 0 for x in rows)
+    if of == "plant":
+        v = f.get("kinds", {}).get(key)
+        if not v:
+            return False
+        n = v["killed"] + len(v["survived"])
+        return n > 0 and v["killed"] >= 0.95 * n
+    if of == "soak":
+        return (c["notes"].get("kind") or f.get("kind")) == key
+    if of == "gen":
+        return f.get("disagree", 1) == 0 and f.get("refused", 1) == 0 and f.get("compile-failed", 1) == 0
+    return True
+
+def label(r):
+    """A run's name in the table: its path's last two parts."""
+    p = r["path"].rstrip("/")
+    return os.path.basename(os.path.dirname(p)) + "/" + os.path.basename(p)
+
 for r in runs:
-    if r["inst"] not in READERS:
-        print("release-check: %s:%d: unknown instrument %s" % (evidence, r["line"], r["inst"]), file=sys.stderr)
+    inst = r["inst"]
+    if inst == "confirm":
+        of = r["notes"].get("of")
+        if of not in READERS or reads_of(of, r["notes"].get("key")) is None:
+            print("release-check: %s:%d: a confirm line needs of=INSTRUMENT, a carried one (fuzz, fuzz-frontend, http-diff, gen, heap-matrix, plant, soak)" % (evidence, r["line"]), file=sys.stderr)
+            sys.exit(2)
+        reader = READERS[of]
+    elif inst not in READERS:
+        print("release-check: %s:%d: unknown instrument %s" % (evidence, r["line"], inst), file=sys.stderr)
         sys.exit(2)
+    else:
+        reader = READERS[inst]
     eq, why = code_equal(r["commit"])
     r["eq"], r["eq_why"] = eq, why
     if not os.path.exists(r["path"]):
         r["green"], r["read"], r["facts"] = False, "missing: " + r["path"], {}
     else:
-        r["green"], r["read"], r["facts"] = READERS[r["inst"]](r)
+        r["green"], r["read"], r["facts"] = reader(r)
     named = r["facts"].get("named")
     r["named_ok"] = named is None or r["commit"].startswith(named) or named.startswith(r["commit"])
-    r["ok"] = bool(r["green"] and r["eq"] and r["named_ok"])
+
+confirms = [c for c in runs if c["inst"] == "confirm" and c["green"] and c["eq"] and c["named_ok"]]
+for r in runs:
+    # keys: part -> (counts, how): on this code, carried with its files
+    # unchanged, carried with a confirmation run, or needing one.
+    r["keys"] = {}
+    for key in run_keys(r):
+        if r["eq"]:
+            r["keys"][key] = (True, "")
+            continue
+        paths = None if r["inst"] == "confirm" else reads_of(r["inst"], key)
+        if paths is None:
+            r["keys"][key] = (False, "")
+            continue
+        changed = changed_reads(r["commit"], paths)
+        if not changed:
+            r["keys"][key] = (True, "carried from %s: the files it reads unchanged" % r["commit"][:8])
+            continue
+        cs = [c for c in confirms if c["notes"].get("of") == r["inst"] and c["notes"].get("key") in (None, key)
+              and c["notes"].get("run", label(r)) == label(r) and confirms_key(c, key)]
+        if cs:
+            r["keys"][key] = (True, "carried from %s, confirmed by %s" % (r["commit"][:8], label(cs[-1])))
+        else:
+            shown = ", ".join(changed[:3]) + (" ..." if len(changed) > 3 else "")
+            r["keys"][key] = (False, "needs a confirmation run (%d of the files it reads changed: %s)" % (len(changed), shown))
+    r["ok"] = bool(r["green"] and r["named_ok"] and all(v[0] for v in r["keys"].values()))
+    r["carried"] = not r["eq"] and r["ok"]
+
+def good_key(r, key):
+    """Whether run R's part KEY counts for the release (and how)."""
+    v = r["keys"].get(key, (False, ""))
+    return bool(r["green"] and r["named_ok"] and v[0]), v[1]
 
 def last(inst):
     rs = [r for r in runs if r["inst"] == inst]
@@ -490,11 +659,6 @@ def last_by(inst, key):
             res[key(r)] = r
     return res
 
-def label(r):
-    """A run's name in the table: its path's last two parts."""
-    p = r["path"].rstrip("/")
-    return os.path.basename(os.path.dirname(p)) + "/" + os.path.basename(p)
-
 # --- instruments.md --------------------------------------------------------
 rows = ["| Instrument | Commit | Code is the tree's | Verdict | Read |", "| --- | --- | --- | --- | --- |"]
 all_ok = True
@@ -504,9 +668,24 @@ def row(name, r):
         rows.append("| %s | — | — | **missing** | no run listed |" % name)
         all_ok = False
         return
-    v = "green" if r["ok"] else ("**red**" if r["eq"] else "**not this tree**")
-    if r["green"] and r["eq"] and not r["named_ok"]:
+    if not r["green"]:
+        v = "**red**"
+    elif not r["named_ok"]:
         v = "**ran on %s**" % r["facts"].get("named")
+    elif r["eq"]:
+        v = "green"
+    elif r["inst"] == "confirm" or reads_of(r["inst"], run_keys(r)[0]) is None:
+        v = "**not this tree**"
+    else:
+        # One phrase a part, the parts with the same phrase together.
+        by = {}
+        for key, (ok, how) in sorted(r["keys"].items(), key=lambda kv: str(kv[0])):
+            by.setdefault(how, []).append(key)
+        bits = []
+        for how, keys in by.items():
+            named = ", ".join(k for k in keys if k)
+            bits.append((named + ": " if named and len(r["keys"]) > 1 else "") + how)
+        v = ("green (%s)" if r["ok"] else "**%s**") % "; ".join(bits)
     rows.append("| %s | %s | %s | %s | %s |" % (name, r["commit"][:12], {True: "yes", False: "no", None: "unknown"}[r["eq"]] + " (" + r["eq_why"] + ")", v, r["read"].replace("|", "/")))
     if not r["ok"]:
         all_ok = False
@@ -524,6 +703,11 @@ for name in REQUIRED:
 for r in runs:
     if r["inst"] == "gen-seed":
         row("gen-seed (%s)" % r["notes"].get("seed", "?"), r)
+for r in runs:
+    if r["inst"] == "confirm":
+        row("confirm (of %s%s)" % (r["notes"].get("of"), " " + r["notes"]["key"] if r["notes"].get("key") else ""), r)
+        if not r["ok"]:
+            all_ok = False
 
 # --- the criteria ----------------------------------------------------------
 crit = ["| # | Bar | Number | Met |", "| --- | --- | --- | --- |"]
@@ -543,11 +727,15 @@ t, rt = okrun("san-thread")
 criterion("E2", "0 unannotated ThreadSanitizer reports", rt["read"] if rt else "missing", t)
 
 # E3: fuzzing by target, the front end, the replay, the HTTP differential.
-targets = {}
+targets, carried_t = {}, set()
 for r in runs:
-    if r["inst"] == "fuzz" and r["ok"]:
-        for rec in r["facts"]["rows"]:
-            targets.setdefault(rec.get("target", "?"), []).append(rec)
+    if r["inst"] == "fuzz":
+        for rec in r["facts"].get("rows", []):
+            ok, how = good_key(r, rec.get("target", "?"))
+            if ok:
+                targets.setdefault(rec.get("target", "?"), []).append(rec)
+                if how:
+                    carried_t.add(rec.get("target", "?"))
 e3, parts = True, []
 def num(rec, k):
     try:
@@ -557,19 +745,22 @@ def num(rec, k):
 for tg, recs in sorted(targets.items()):
     cpu_h = sum(num(x, "seconds") for x in recs) / 3600
     crashes = sum(num(x, "crashes") for x in recs)
-    # The plateau: the last run's time since its last new coverage, and
-    # every earlier run's while the run after it found no new edge or
-    # feature.
-    plateau = num(recs[-1], "plateau_s")
-    j = len(recs) - 1
-    while j > 0 and num(recs[j], "edges") <= num(recs[j - 1], "edges") and num(recs[j], "features") <= num(recs[j - 1], "features"):
-        plateau += num(recs[j - 1], "plateau_s")
-        j -= 1
+    # The plateau, by edges: the time since the run that last raised the
+    # campaign's most edges found its last new coverage (each run starts
+    # from the checked-in corpus, so a later run that only finds the same
+    # edges again adds its whole time).
+    best, k = -1, 0
+    for i, x in enumerate(recs):
+        if num(x, "edges") > best:
+            best, k = num(x, "edges"), i
+    plateau = num(recs[k], "seconds") - num(recs[k], "last_new_s") + sum(num(x, "seconds") for x in recs[k + 1:])
+    if k == len(recs) - 1:
+        plateau = num(recs[k], "plateau_s")
     http = tg in ("request", "stream", "ws", "response")
     need = 4.0 if http else 2.0
     ok = cpu_h >= need and crashes == 0 and (http or plateau >= 1800)
     e3 = e3 and ok
-    parts.append("%s %.2f h%s%s" % (tg, cpu_h, "" if http else ", plateau %d s" % plateau, ", %d crashes" % crashes if crashes else ""))
+    parts.append("%s %.2f h%s%s%s" % (tg, cpu_h, "" if http else ", plateau %d s" % plateau, ", %d crashes" % crashes if crashes else "", " (carried)" if tg in carried_t else ""))
 if not targets:
     e3 = False
     parts.append("no fuzz campaign")
@@ -577,7 +768,7 @@ fe = [r for r in runs if r["inst"] == "fuzz-frontend" and r["ok"]]
 fe_h = sum(r["facts"]["cpu_s"] for r in fe) / 3600
 fe_m = sum(r["facts"]["mutants"] for r in fe)
 e3 = e3 and fe_h >= 10
-parts.append("front end %.1f CPU-hours, %d mutants" % (fe_h, fe_m))
+parts.append("front end %.1f CPU-hours, %d mutants%s" % (fe_h, fe_m, " (carried)" if any(r["carried"] for r in fe) else ""))
 fin = last("final")
 junit = fin["facts"].get("junit", {}) if fin and fin["ok"] else {}
 rep = junit.get("tests/cases/test_fuzz_corpus.av")
@@ -585,38 +776,46 @@ e3 = e3 and rep is not None and rep[0] == 0 and rep[1] <= 30
 parts.append("replay %s" % ("%.1f s" % rep[1] if rep else "not in the final"))
 hd = last("http-diff")
 e3 = e3 and hd is not None and hd["ok"] and hd["facts"].get("requests", 0) >= 1_000_000
-parts.append(hd["read"] if hd else "no HTTP differential")
+parts.append((hd["read"] + (" (carried)" if hd["carried"] else "")) if hd else "no HTTP differential")
 criterion("E3", "each std target ≥ 2 CPU-hours with a 30-minute plateau; HTTP ≥ 4; front end ≥ 10 CPU-hours; replay ≤ 30 s; 0 end-of-request disagreements on 1 M", "; ".join(parts), e3)
 
 g = last("gen")
 closed = set(r["notes"].get("seed") for r in runs if r["inst"] == "gen-seed" and r["ok"])
-if g and g["green"] and g["eq"]:
+if g and g["ok"]:
     f = g["facts"]
     open_n = f["disagree"] + f["refused"] + f["compile-failed"] - len([s for s in f["open_seeds"] if s in closed])
     e4 = f["programs"] >= 50000 and open_n <= 0 and f["tasks"] >= 10000
-    criterion("E4", "50,000 programs, 0 open disagreements and refusals, ≥ 10,000 with tasks", g["read"] + "; open %d (closed by a later run: %s)" % (max(open_n, 0), ", ".join(sorted(closed)) or "none"), e4)
+    criterion("E4", "50,000 programs, 0 open disagreements and refusals, ≥ 10,000 with tasks", g["read"] + (" (carried)" if g["carried"] else "") + "; open %d (closed by a later run: %s)" % (max(open_n, 0), ", ".join(sorted(closed)) or "none"), e4)
 else:
     criterion("E4", "50,000 programs, 0 open disagreements and refusals, ≥ 10,000 with tasks", g["read"] if g else "missing", False)
 
 m1, r1 = okrun("heap-matrix"); m2, r2 = okrun("heap-matrix-release")
-criterion("E5", "every cell green in every mode, bare and --release", "bare: %s; --release: %s" % (r1["read"] if r1 else "missing", r2["read"] if r2 else "missing"), m1 and m2)
+def shown(r):
+    return "missing" if r is None else r["read"] + (" (carried)" if r["carried"] else "")
+criterion("E5", "every cell green in every mode, bare and --release", "bare: %s; --release: %s" % (shown(r1), shown(r2)), m1 and m2)
 
-kinds = {}
-for k, r in last_by("plant", label).items():
-    if r["ok"]:
-        for kind, v in r["facts"]["kinds"].items():
-            kinds[kind] = v
+kinds, carried_k = {}, set()
+for r in runs:
+    if r["inst"] == "plant":
+        for kind, v in r["facts"].get("kinds", {}).items():
+            ok, how = good_key(r, kind)
+            if ok:
+                kinds[kind] = v
+                if how:
+                    carried_k.add(kind)
+                else:
+                    carried_k.discard(kind)
 # Every kind tools/plant.sh plants; a kind without a run on this tree's
 # code is not met.
 PLANT_KINDS = ["atomic", "barrier", "card", "emitter", "moved", "overwrite", "root", "scope"]
 e6 = bool(kinds)
-ps = ["%s: no run on this code" % k for k in PLANT_KINDS if k not in kinds]
+ps = ["%s: no run that counts" % k for k in PLANT_KINDS if k not in kinds]
 e6 = e6 and not ps
 for kind, v in sorted(kinds.items()):
     n = v["killed"] + len(v["survived"])
     score = 100.0 * v["killed"] / n if n else 100.0
     e6 = e6 and score >= 95
-    ps.append("%s %d/%d (%.1f%%)" % (kind, v["killed"], n, score))
+    ps.append("%s %d/%d (%.1f%%)%s" % (kind, v["killed"], n, score, " (carried)" if kind in carried_k else ""))
 criterion("E6", "≥ 95% of every kind of planted defect killed, equivalents out", "; ".join(ps) or "missing", e6)
 
 mu, rm = okrun("mutants")
@@ -641,7 +840,7 @@ for kind in ("http", "ws", "spawn", "pipeline", "selfbuild"):
     r = soaks.get(kind)
     ok = r is not None and r["ok"] and (kind == "selfbuild" or r["facts"].get("hours", 0) >= 8)
     e11 = e11 and ok
-    ss.append("%s %s" % (kind, r["read"].split("; ")[-1] + " (%.2f h)" % r["facts"].get("hours", 0) if r and r["facts"] else "missing"))
+    ss.append("%s %s" % (kind, r["read"].split("; ")[-1] + " (%.2f h)" % r["facts"].get("hours", 0) + (" (carried)" if r["carried"] else "") if r and r["facts"] else "missing"))
 criterion("E11", "each soak (HTTP, WebSocket, spawn, channel pipeline 8 hours; the compiler's self-build) PASS", "; ".join(ss), e11)
 e12, cs = True, []
 for inst in ("ci", "canon", "archive-same", "v4", "ci-trend"):
