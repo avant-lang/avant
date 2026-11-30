@@ -63,7 +63,9 @@
 #   gen             a directory of tools/gen-diff.sh runs (every
 #                   summary.txt below it, added up)
 #   gen-seed        a tools/gen-diff.sh run of one seed the corpus left
-#                   open, NOTE `seed=N`: it closes that seed when it agrees
+#                   open (a disagreement, a refusal or a program that did
+#                   not compile, as its summary's not-agreeing rows name
+#                   it), NOTE `seed=N`: it closes that seed when it agrees
 #   fuzz            a tools/fuzz.sh OUT (summary.tsv), or a directory of the
 #                   libFuzzer logs tools/http-seam.sh fuzz runs leave
 #                   (TARGET-rN.log); added up by target: its CPU-hours,
@@ -78,7 +80,9 @@
 #                   and fixed. Slow units (summary.tsv's slow column) are
 #                   printed beside and never count as crashes; a summary
 #                   without that column is read by kind from the files of
-#                   OUT/TARGET/crashes/ where they are there
+#                   OUT/TARGET/crashes/ where they are there. Every target
+#                   the release has (tests/fuzz/'s and the HTTP server's)
+#                   is read: one with no run that counts is not met
 #   fuzz-frontend   a tools/fuzz.sh frontend OUT (summary.txt), one line a
 #                   step
 #   http-diff       tools/http-seam.sh diff's output
@@ -407,10 +411,13 @@ def r_gen(run):
             tot[k] += int(mm.group(1)) if mm else 0
         mm = re.search(r"^(\d+)\ttasks$", s, re.M)
         tot["tasks"] += int(mm.group(1)) if mm else 0
+        # A seed left open: a disagreement's report line, or a row of the
+        # summary's "not agreeing" list (refused, not compiled, disagree).
         open_seeds += re.findall(r"NOT AGREE (\d+)", s)
+        open_seeds += re.findall(r"^(\d+)\t(?:refused|compile-failed|disagree)\t", s, re.M)
     if not tot["programs"]:
         return False, "no gen-diff summary below it", {}
-    tot["open_seeds"] = open_seeds
+    tot["open_seeds"] = sorted(set(open_seeds))
     line = "%(programs)d programs: %(agree)d agree, %(disagree)d disagree, %(refused)d refused, %(compile-failed)d not compiled; %(tasks)d with tasks" % tot
     return True, line, tot
 
@@ -815,7 +822,13 @@ for r in runs:
             if r["notes"].get("key") in (None, tg) and confirm_here(r, tg):
                 tally(tg)["open"] += num(rec, "crashes")
                 tally(tg)["slow"] += num(rec, "slow")
-known = set()
+# Every target the release has (tests/fuzz/'s and the HTTP server's): one
+# with no run that counts is not met, not left out.
+known = set(HTTP_TARGETS)
+for n in git("ls-tree", "-r", "--name-only", tree_id, "tests/fuzz").stdout.split():
+    m = re.match(r"tests/fuzz/(.+)/target\.av$", n)
+    if m:
+        known.add(m.group(1))
 e3, parts = True, []
 def crash_words(tg):
     t = found.get(tg, {"open": 0, "fixed": 0, "slow": 0})

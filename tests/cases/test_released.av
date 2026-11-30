@@ -180,12 +180,29 @@ fn test_release_check_fuzz(c: Checks, root: String, dir: String) {
   c.expect(out.contains("json 2.00 h, plateau 7100 s, 1 found and fixed (not again on this code) (carried)"), "release-check: a carried crash its confirmation does not have again is found and fixed")
   c.expect(out.contains("regex 2.00 h, plateau 7100 s, 3 slow units (carried)"), "release-check: slow units are printed beside, not counted as crashes")
   c.expect(out.contains("base64 2.00 h, plateau 7100 s, 1 crash; "), "release-check: a crash on this code is open")
+  c.expect(out.contains("zlib: no run that counts") && out.contains("request: no run that counts"), "release-check: a fuzz target with no run that counts reads not met, it does not drop out")
+}
+
+// The generator's corpus: one refused program (the summary's not-agreeing
+// row) and a run of that seed on this code that agrees, which closes it.
+fn test_release_check_gen(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  ev = "${dir}/rcg"
+  put("${ev}/corpus/s1/summary.txt", "programs 3 (seeds 75..77), 2 jobs, 10 ms\nagree 2\nrefused 1\ncompile-failed 0\ndisagree 0\n2\ttasks\n-- not agreeing\n77\trefused\terror[E4001]: unknown name new\n")
+  put("${ev}/seed77/summary.txt", "programs 1 (seeds 77..77), 1 jobs, 10 ms\nagree 1\nrefused 0\ncompile-failed 0\ndisagree 0\n")
+  out = rc_run(c, root, ev, head, "gen ${head} corpus\ngen-seed ${head} seed77 seed=77\n")
+  c.expect(out.contains("; open 0 (closed by a later run: 77)"), "release-check: a gen-seed run that agrees closes a refused seed")
 }
 
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_released.av")
   test_release_check(c, avant_test_root(), scratch_dir())
   test_release_check_fuzz(c, avant_test_root(), scratch_dir())
+  test_release_check_gen(c, avant_test_root(), scratch_dir())
   if compiler = process.env("AVANT_COMPILER") {
     test_released(c, compiler, avant_test_root(), scratch_dir())
   } else {
