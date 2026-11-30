@@ -5,9 +5,10 @@
 #
 #   sh tests/tools/ci-local.sh WORK
 #
-#   real-plan: the real seed, release and native workflows convert with
-#     nothing the rehearsal cannot do, every job of each but release's
-#     publish, each after the jobs it needs;
+#   real-plan: the real seed, release, native, diff and scheduled
+#     workflows convert with nothing the rehearsal cannot do, every job of
+#     each but release's publish, each after the jobs it needs (cflite's
+#     actions run Docker themselves: it is not rehearsed here);
 #   expr-env: ${{ env.X }}, ${{ github.workspace }} and A || B are replaced,
 #     in the job's environment and in a step's script;
 #   expr-hash: ${{ hashFiles('PATH') }} is the file's sha256;
@@ -52,15 +53,16 @@ if ! python3 -I -c 'import yaml' 2> /dev/null; then
 fi
 
 # real-plan
-CI_LOCAL_DRY=1 sh "$root/tools/ci-local.sh" "$w/dry" seed release native > "$w/dry.out" 2>&1
+CI_LOCAL_DRY=1 sh "$root/tools/ci-local.sh" "$w/dry" seed release native diff scheduled > "$w/dry.out" 2>&1
 rc=$?
-want="seed:seed seed:install-check release:binary release:install-check native:native"
-got=$(sed -n 's/^\([a-z-]*:[a-z-]*\): green (dry.*/\1/p' "$w/dry/summary.txt" | tr '\n' ' ' | sed 's/ $//')
+want="seed:seed seed:address seed:undefined seed:thread seed:checked seed:stress-age-1 seed:stress-age-2 seed:stress-age-3 seed:v4 seed:install-check release:binary release:install-check native:native diff:diff"
+want="$want scheduled:fuzz-std scheduled:fuzz-http scheduled:fuzz-frontend scheduled:mutants scheduled:plants scheduled:gen scheduled:chaos scheduled:soak"
+got=$(sed -n 's/^\([a-z0-9-]*:[a-z0-9-]*\): green (dry.*/\1/p' "$w/dry/summary.txt" | tr '\n' ' ' | sed 's/ $//')
 [ $rc -eq 0 ] && [ "$got" = "$want" ]; say real-plan $? "status $rc, jobs '$got' ($(tail -3 "$w/dry.out" | tr '\n' ' '))"
 
 # actions-pinned: every `uses:` of the real workflows names a commit and its tag
 uses=$(grep -h -E '^ *(- )?uses:' "$root"/.github/workflows/*.yml)
-bad=$(printf '%s\n' "$uses" | grep -v -E 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # v[0-9][0-9.]*$')
+bad=$(printf '%s\n' "$uses" | grep -v -E 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9][0-9.]*$')
 [ -n "$uses" ] && [ -z "$bad" ]; say actions-pinned $? "not pinned by a commit with its tag: $(echo "$bad" | tr '\n' ';')"
 
 # a fake checkout with one workflow

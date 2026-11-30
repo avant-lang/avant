@@ -1,0 +1,75 @@
+# ClusterFuzzLite on the libFuzzer targets of the HTTP and WebSocket parsing
+# (.clusterfuzzlite/: the image, its build of tests/fuzz/http/'s drivers):
+# a pull request that touches that code fuzzes it for ten minutes in the
+# action's code-change mode (a crash fails the run and names its input);
+# twice a week the batch mode fuzzes every target for an hour (the default
+# branch's head). The std library's targets are Avant programs, fuzzed
+# by the scheduled workflow (tools/scheduled.sh fuzz-std). The actions run
+# Docker themselves, so tools/ci-local.sh cannot rehearse this workflow:
+# its image is built and its build.sh run here the way the action does
+# (docker build, then the image's `compile`), and each target run briefly.
+
+name: cflite
+
+# Run by hand only for now: OSS-Fuzz's newest build image is Ubuntu 24.04,
+# whose C library's struct tcp_info has no tcpi_bytes_acked, which
+# runtime/avant_http.c reads, so .clusterfuzzlite/build.sh stops at the
+# runtime's build there. Once the runtime builds against that C library, the
+# triggers are these:
+#
+#   pull_request: paths runtime/avant_http.c, runtime/third_party/picohttpparser/**,
+#     tests/fuzz/http/**, .clusterfuzzlite/**
+#   schedule: cron "41 4 * * 2,5" (Tuesdays and Fridays, 04:41 UTC)
+"on":
+  workflow_dispatch:
+
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it); tests/tools/ci-local.sh checks every `uses:` has both.
+permissions:
+  contents: read
+
+concurrency:
+  group: cflite-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-change:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Build the fuzzers
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          sanitizer: address
+
+      - name: Run the fuzzers on the change
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 600
+          mode: code-change
+          sanitizer: address
+
+  batch:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Build the fuzzers
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          sanitizer: address
+          upload-build: true
+
+      - name: Run the fuzzers
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 3600
+          mode: batch
+          sanitizer: address

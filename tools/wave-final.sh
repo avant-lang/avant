@@ -42,7 +42,7 @@
 # call's wall and wait; the steps' own walls then have no wait beside them.
 #
 # WAVE_ONLY=stats,la (any of cases, gate, goldens, stats, smoke, neutral,
-# dstress, la; unset: every step): run only those steps, after the head's provenance,
+# dstress, instruments, la; unset: every step): run only those steps, after the head's provenance,
 # the letters' hashes and the nm check. A run without the gate builds C' first
 # (tools/letters.sh runtime b c-llvm, one shared run `final: build`;
 # WAVE_BUILD=0 when bin/ is current). Its last line reads `WAVE PARTIAL GREEN`
@@ -124,6 +124,19 @@
 #      pass runs (step 2), again under its variant: OUT/dstress,
 #      OUT/dstress-age, dstress.log; red when a D' differs or a build fails.
 #      One thread each, beside the gate with WAVE_BESIDE
+#   5e. the instruments the change calls for (tools/instruments.sh: the
+#      per-final parts of the AddressSanitizer, UndefinedBehaviorSanitizer
+#      and ThreadSanitizer passes, the checked verdicts over the suite and
+#      tools/la-modes.sh, the v4 pass under Intel SDE, the runtime's coverage
+#      with its floors hard), chosen by the files changed since WAVE_BASE's
+#      merge base (tools/instruments.sh --select, whose header names the
+#      paths of each); every one without WAVE_BASE; WAVE_INSTRUMENTS=all,
+#      none or a comma list decides instead. They start once C' is built
+#      (beside the gate, in the beside run's copy, with WAVE_BESIDE) and run
+#      at once, each step through WAVE_RUNNER with its own CPUs: OUT/instruments
+#      (or OUT/beside/instruments), one `instruments:` line per instrument,
+#      red when one is (a sanitizer report, a failed or verdict-trapped
+#      check, a v4 difference, a coverage floor missed)
 #   5c. only with WAVE_BASE (a revision, such as the branch the wave starts
 #      from): the neutrality, tools/neutral.sh with the base cache's entry
 #      of the base (tools/base-cache.sh, built when missing) as the base,
@@ -546,7 +559,7 @@ esac
 # beside_steps: the steps the beside run (WAVE_BESIDE, below) takes once it is
 # started (beside_used set; beside_pid is its process until it is waited for):
 # this instance neither runs nor reports them itself.
-beside_steps=goldens,stats,smoke,neutral,dstress
+beside_steps=goldens,stats,smoke,neutral,dstress,instruments
 want() {
   [ -n "$beside_used" ] && case ",$beside_steps," in *",$1,"*) return 1 ;; esac
   [ -z "${WAVE_ONLY:-}" ] && return 0; case ",$WAVE_ONLY," in *",$1,"*) return 0 ;; esac; return 1
@@ -557,7 +570,7 @@ partial=""
 if [ -n "${WAVE_ONLY:-}" ]; then
   partial=1
   for w_x in $(echo "$WAVE_ONLY" | tr ',' ' '); do
-    case "$w_x" in cases|gate|goldens|stats|smoke|neutral|dstress|la) ;; *) echo "wave-final: WAVE_ONLY names '$w_x': one of cases, gate, goldens, stats, smoke, neutral, dstress, la" >&2; exit 2 ;; esac
+    case "$w_x" in cases|gate|goldens|stats|smoke|neutral|dstress|instruments|la) ;; *) echo "wave-final: WAVE_ONLY names '$w_x': one of cases, gate, goldens, stats, smoke, neutral, dstress, instruments, la" >&2; exit 2 ;; esac
   done
 fi
 # The sixth collector pass (step 2) and the d-stress under it (5d): in a
@@ -576,6 +589,26 @@ case "${WAVE_SIXTH:-}" in
        else sixth=0; sixth_why="no file under runtime/ or compiler/ changed since $(git rev-parse --short=8 "$s_base" 2> /dev/null)"; fi
      fi ;;
 esac
+# The instruments (step 5e): the ones the files changed since WAVE_BASE's
+# merge base call for (tools/instruments.sh --select), every one without
+# WAVE_BASE; WAVE_INSTRUMENTS (all, none, or a comma list) decides instead
+# (the beside run is given this run's list).
+inst_all="address undefined thread checked v4 coverage"
+case "${WAVE_INSTRUMENTS:-}" in
+  "") if [ -z "${WAVE_BASE:-}" ]; then inst_list=$inst_all; inst_why="WAVE_BASE unset: every one"
+      elif inst_sel=$(sh tools/instruments.sh --select "$WAVE_BASE" HEAD 2> /dev/null < /dev/null); then
+        inst_list=$(printf '%s\n' "$inst_sel" | sed -n 's/^\([a-z0-9]*\): run .*/\1/p' | tr '\n' ' ' | sed 's/ $//')
+        inst_why="by the paths changed since $WAVE_BASE's merge base: $(printf '%s\n' "$inst_sel" | tr '\n' ';' | sed 's/;$//')"
+      else inst_list=$inst_all; inst_why="tools/instruments.sh --select $WAVE_BASE failed: every one"; fi ;;
+  all) inst_list=$inst_all; inst_why="WAVE_INSTRUMENTS=all" ;;
+  none) inst_list=""; inst_why="WAVE_INSTRUMENTS=none" ;;
+  *) inst_list=$(printf '%s' "$WAVE_INSTRUMENTS" | tr ',' ' '); inst_why="WAVE_INSTRUMENTS=$WAVE_INSTRUMENTS" ;;
+esac
+# (the beside run says why its caller chose the list)
+[ -n "${WAVE_INSTRUMENTS_WHY:-}" ] && inst_why=$WAVE_INSTRUMENTS_WHY
+for i_x in $inst_list; do
+  case " $inst_all " in *" $i_x "*) ;; *) echo "wave-final: WAVE_INSTRUMENTS names '$i_x': one of $inst_all, all or none" >&2; exit 2 ;; esac
+done
 # The steps on the shared side, 1b to 5c: run step by step, each through
 # the runner, or (WAVE_GROUP=1, with WAVE_RUNNER) by the script itself
 # called again (WAVE_PART=shared) under one runner call.
@@ -600,15 +633,15 @@ else skipped cases cases; fi
 # while the gate runs here. They are the same checks; what they prove is the
 # copy's C', which step 3's sha256 check against the gate's own C' makes the
 # one the gate proved. The wall drops by the goldens' stress pass and the rest.
-if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || want smoke || want neutral || want dstress; }; then
-  bo=""; for b_x in goldens stats smoke neutral dstress; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
+if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || want smoke || want neutral || want dstress || want instruments; }; then
+  bo=""; for b_x in goldens stats smoke neutral dstress instruments; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
   beside_tree=$out/beside-tree
   if mkdir -p "$beside_tree" && git worktree add -q --detach "$beside_tree/avant" HEAD < /dev/null > "$out/beside-setup.log" 2>&1 \
      && mkdir -p "$beside_tree/avant/bin" && cp -a bin/re2c "$beside_tree/avant/bin/re2c" && { for b_s in bin/v*; do [ -e "$b_s" ] && cp -a "$b_s" "$beside_tree/avant/bin/"; done; true; } \
      && { [ ! -d langarena ] || cp -a langarena "$beside_tree/avant/langarena"; } \
      && ln -s "$(realpath "$root/../LangArena" 2>/dev/null || echo /nonexistent)" "$beside_tree/LangArena"; then
     rm -rf "$beside_tree/avant/langarena/tmp"
-    (cd "$beside_tree/avant" && exec env WAVE_FINAL_RUN="$run_mark" WAVE_ONLY="$bo" WAVE_SIXTH="$sixth" WAVE_BESIDE=0 WAVE_GROUP=0 WAVE_PART= WAVE_LA=0 ${WAVE_BESIDE_STRESS_LIMIT:+GOLDEN_RUN_LIMIT_STRESS=$WAVE_BESIDE_STRESS_LIMIT} sh tools/wave-final.sh "$out/beside" ${base:+"$base"} < /dev/null > "$out/beside.log" 2>&1) &
+    (cd "$beside_tree/avant" && exec env WAVE_FINAL_RUN="$run_mark" WAVE_ONLY="$bo" WAVE_SIXTH="$sixth" WAVE_INSTRUMENTS="$(echo "${inst_list:-none}" | tr ' ' ',')" WAVE_INSTRUMENTS_WHY="$inst_why" WAVE_BESIDE=0 WAVE_GROUP=0 WAVE_PART= WAVE_LA=0 ${WAVE_BESIDE_STRESS_LIMIT:+GOLDEN_RUN_LIMIT_STRESS=$WAVE_BESIDE_STRESS_LIMIT} sh tools/wave-final.sh "$out/beside" ${base:+"$base"} < /dev/null > "$out/beside.log" 2>&1) &
     beside_pid=$!; beside_used=1
     echo "wave-final: $bo run beside the gate in $beside_tree/avant (WAVE_BESIDE=1, the default; WAVE_BESIDE=0 runs them after it), pid $beside_pid"
   else
@@ -636,11 +669,26 @@ else
   # The steps that remain run C' (and the statistics' fixtures, the smoke
   # test's archive), which the gate builds: build it here, once
   # (WAVE_BUILD=0: the checkout's bin/ is current).
-  if [ "${WAVE_BUILD:-1}" != 0 ] && { want gate || want goldens || want stats || want smoke || want neutral || want la; }; then
+  if [ "${WAVE_BUILD:-1}" != 0 ] && { want gate || want goldens || want stats || want smoke || want neutral || want instruments || want la; }; then
     t0=$(now); curname=build
     lk shared/2 build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1
     rc=$?; t1=$(now)
     if [ $rc -eq 0 ] && [ -x bin/avant-c-llvm ]; then step "build: C' built by the letters (runtime, b, c-llvm), $(own "$t0" "$t1")"; else step "build: red (rc=$rc: build.log)"; fi
+  fi
+fi
+
+# 5e (started). The instruments, once C' is built: in the background, each
+# step through the runner on its own, so they run beside the steps below
+# (and, in the beside run, beside the gate); their lines come at 5e.
+inst_pid=""
+if want instruments; then
+  if [ -n "$inst_list" ] && [ -x bin/avant-c-llvm ]; then
+    # shellcheck disable=SC2086 # one word per instrument
+    # (each step on the shared side, with this run's kind; the runner's own
+    # `--cpus @CPUS@` is kept for the tools to fill in)
+    env INSTRUMENTS_RUNNER="${runner:+$runner --shared --kind ${WAVE_RUN_KIND:-new}}" WAVE_FINAL_RUN="$run_mark" \
+      timeout -k 10 7200 sh tools/instruments.sh "$out/instruments" $inst_list < /dev/null > "$out/instruments.log" 2>&1 &
+    inst_pid=$!
   fi
 fi
 
@@ -656,7 +704,7 @@ if [ -n "$beside_pid" ]; then
   curname=beside
   wait "$beside_pid"; brc=$?; beside_pid=""
   # Its steps' lines (not its provenance, the skipped steps, nor its final line).
-  grep '^\(build\|goldens\|gcstats\|archive\|smoke\|neutral\|d-stress\):' "$out/beside/SUMMARY.txt" 2>/dev/null | grep -v ': skipped (WAVE_ONLY' > "$out/beside-lines.txt"
+  grep '^\(build\|goldens\|gcstats\|archive\|smoke\|neutral\|d-stress\|instruments\):' "$out/beside/SUMMARY.txt" 2>/dev/null | grep -v ': skipped (WAVE_ONLY' > "$out/beside-lines.txt"
   while IFS= read -r b_l; do step "$b_l"; done < "$out/beside-lines.txt"
   # The copy's C' is the gate's: the same bytes (a tree built in another directory gives them).
   b_bad=""
@@ -809,6 +857,22 @@ if want dstress; then
   done
   if [ -z "$ds_red" ]; then step "d-stress: green ($ds_line)"; else step "d-stress: red ($ds_line)"; fi
 else skipped dstress d-stress; fi
+
+# 5e. the instruments' verdicts (started after the build, above).
+if want instruments; then
+  curname=instruments
+  if [ -z "$inst_list" ]; then step "instruments: none run ($inst_why)"
+  elif [ -z "$inst_pid" ]; then step "instruments: red (not started: no C' at bin/avant-c-llvm)"
+  else
+    t0=$(now); wait "$inst_pid"; irc=$?; inst_pid=""
+    step "instruments: $(echo "$inst_list" | tr ' ' ',') ($inst_why)"
+    if [ -s "$out/instruments/summary.txt" ]; then
+      grep -E '^[a-z0-9]+: ' "$out/instruments/summary.txt" | grep -v '^instruments: ' | while IFS= read -r i_l; do echo "instruments: $i_l"; done > "$out/instruments-lines.txt"
+      while IFS= read -r i_l; do step "$i_l"; done < "$out/instruments-lines.txt"
+      [ $irc -eq 0 ] || grep -q ': red' "$out/instruments-lines.txt" || step "instruments: red (status $irc: instruments.log)"
+    else step "instruments: red (status $irc, no summary: instruments.log)"; fi
+  fi
+else skipped instruments instruments; fi
 }
 
 if [ "${WAVE_PART:-}" = shared ]; then shared_steps; exit 0; fi

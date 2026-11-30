@@ -36,7 +36,16 @@
 #              OUT/compiler.lcov (written by OUT/compiler/avant-cov); and
 #              OUT/summary.txt: the runtime's own files, the collector's
 #              production files (avant_gc_*.c but the verifier and the
-#              statistics), each own file under 60% of its lines named
+#              statistics), each own file under 60% of its lines named,
+#              and the floors' line (below)
+#
+# The floors (hard: a report under one is red, status 1): the runtime's own
+# files together at 85% of their lines and 74% of their branches, the
+# collector's production files at 91% of their lines, and every own
+# runtime file at 60% of its lines and 50% of its branches, the levels the
+# suite reached when they were set; OUT/summary.txt's `floors:` line names
+# each one missed with its number. RT_COV_FLOORS=0 reports them without
+# making the run red (a measurement of a tree that is not a candidate).
 #
 # A step's suite verdict is kept (OUT/STEP.log) but does not stop the
 # others: the counts are what is measured. LLVM_PROFDATA and LLVM_COV name
@@ -46,7 +55,12 @@
 # runtime: their compressed names).
 #
 # Environment:
-#   RT_COV_RUNNER   the runner's command words for each step
+#   RT_COV_RUNNER   the runner's command words for each step; its word
+#                   `@CPUS@` becomes the CPUs the step uses (`--cpus
+#                   @CPUS@`): RT_COV_JOBS times the factor tools/suite-modes.sh
+#                   gives the same mode (plain 100%, young 35%, verify 55%,
+#                   nursery 80%, stress1 150%, stress2 and stress3 90%), 1 for
+#                   the files that run alone and the report, 3 for the build
 #   RT_COV_JOBS     test processes at once (default: half the CPUs)
 #   RT_COV_STEPS    the steps (default: all, in the order above)
 # Status 0 when every step ran and the report was written, 1 otherwise, 2
@@ -205,6 +219,28 @@ lib = {p: r for p, r in cc.items() if "/compiler/" not in "/" + p}
 if cc:
     print(row("compiler (compiler/*.av)", list(comp.values())))
     print(row("library the compiler runs (lib/)", list(lib.values())))
+# The floors: a report under one is red (the tool's header).
+def ratio(rows, h, f):
+    t_h = sum(r[h] for r in rows); t_f = sum(r[f] for r in rows)
+    return (100.0 * t_h / t_f) if t_f else 100.0
+missed = []
+for what, rows, h, f, bar in (("runtime own lines", list(own.values()), "lh", "lf", 85.0),
+                              ("runtime own branches", list(own.values()), "brh", "brf", 74.0),
+                              ("collector lines", list(gc.values()), "lh", "lf", 91.0)):
+    v = ratio(rows, h, f)
+    if v < bar:
+        missed.append("%s %.1f%% < %.0f%%" % (what, v, bar))
+for p, r in sorted(own.items()):
+    name = p.rsplit("runtime/", 1)[-1]
+    for h, f, bar, what in (("lh", "lf", 60.0, "lines"), ("brh", "brf", 50.0, "branches")):
+        if r[f] and 100.0 * r[h] / r[f] < bar:
+            missed.append("%s %s %.1f%% < %.0f%%" % (name, what, 100.0 * r[h] / r[f], bar))
+if not own:
+    missed.append("no runtime file in the report")
+if missed:
+    print("floors: red: " + "; ".join(missed))
+else:
+    print("floors: met (runtime own files 85% of lines, 74% of branches; collector 91% of lines; every own file 60% of lines, 50% of branches)")
 print("")
 print("own runtime files, by lines:")
 for p, r in sorted(own.items(), key=lambda kv: (kv[1]["lh"] / kv[1]["lf"]) if kv[1]["lf"] else 1):
@@ -223,8 +259,18 @@ mkdir -p "$out" || exit 2
 bad=0
 for n in $steps; do
   if [ -n "$runner" ]; then
+    case "$n" in
+      build) c=3 ;;
+      plain) c=$jobs ;;
+      young) c=$(( (jobs * 35 + 99) / 100 )) ;;
+      verify) c=$(( (jobs * 55 + 99) / 100 )) ;;
+      nursery) c=$(( (jobs * 80 + 99) / 100 )) ;;
+      stress1) c=$(( (jobs * 150 + 99) / 100 )) ;;
+      stress2|stress3) c=$(( (jobs * 90 + 99) / 100 )) ;;
+      *) c=1 ;;
+    esac
     # shellcheck disable=SC2086
-    $runner sh "$0" --step "$n" "$out" < /dev/null
+    $(printf '%s' "$runner" | sed "s/@CPUS@/$c/g") sh "$0" --step "$n" "$out" < /dev/null
   else sh "$0" --step "$n" "$out" < /dev/null; fi || case "$n" in build|report) bad=$((bad + 1)) ;; esac
 done
 {
@@ -240,5 +286,9 @@ cat "$out/summary.txt"
 # The suites' own verdicts are kept in the steps' logs; the instrument is
 # red only when a step could not run or the report is missing.
 [ -s "$out/runtime.txt" ] || bad=$((bad + 1))
+if grep -q '^floors: red' "$out/groups.txt" 2> /dev/null; then
+  if [ "${RT_COV_FLOORS:-1}" = 0 ]; then echo "rt-cov: a floor is missed (RT_COV_FLOORS=0: reported, not red)"
+  else bad=$((bad + 1)); echo "rt-cov: a floor is missed"; fi
+fi
 [ "$bad" -eq 0 ] && { echo "rt-cov: report written"; exit 0; }
 echo "rt-cov: red"; exit 1

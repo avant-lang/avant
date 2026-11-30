@@ -6,7 +6,8 @@
 # libraries), the clang runtime/build.sh compiles the runtime with
 # (clang, its compiler headers) and what an instrumented runtime needs
 # (runtime/build.sh --sanitize: clang's sanitizer and profile runtime
-# libraries; llvm-profdata and llvm-cov, which read its coverage). The release workflows and a local machine install the same
+# libraries; llvm-profdata and llvm-cov, which read its coverage; llvm-symbolizer, which names a sanitizer report's
+# frames and so lets its suppressions match). The release workflows and a local machine install the same
 # bytes, so the compiler CI ships is the one measured locally.
 #
 #   sh tools/install-llvm.sh [DEST]    (default /opt/llvm-22.1.8; absent or empty)
@@ -51,7 +52,8 @@ mkdir -p "$work/x"
 tar -C "$work/x" -xJf "$work/$name.tar.xz" --wildcards \
   "$name/bin/llvm-config" "$name/include/llvm/*" "$name/include/llvm-c/*" "$name/lib/libLLVM*.a" \
   "$name/bin/clang" "$name/bin/clang-${version%%.*}" "$name/lib/clang/${version%%.*}/include/*" \
-  "$name/lib/clang/${version%%.*}/lib/*" "$name/bin/llvm-profdata" "$name/bin/llvm-cov"
+  "$name/lib/clang/${version%%.*}/lib/*" "$name/bin/llvm-profdata" "$name/bin/llvm-cov" \
+  "$name/bin/llvm-symbolizer"
 mkdir -p "$dest"
 cp -a "$work/x/$name/." "$dest/"
 got=$("$dest/bin/llvm-config" --version)

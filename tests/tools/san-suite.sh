@@ -46,6 +46,10 @@ cat > "$r/runtime/build.sh" <<'STUB'
 #!/bin/sh
 exit 0
 STUB
+# a symbolizer for the stub runs (a machine without llvm-symbolizer, such as a
+# CI container, has none to find)
+printf '#!/bin/sh\nexit 0\n' > "$r/bin/llvm-symbolizer"; chmod +x "$r/bin/llvm-symbolizer"
+export SAN_SYMBOLIZER="$r/bin/llvm-symbolizer"
 cat > "$r/tools/run-goldens.sh" <<'STUB'
 #!/bin/sh
 echo "goldens vmem=${GEN_RUN_VMEM_KB-unset} jobs=${GOLDEN_JOBS-unset}" >> "$CALLS"
