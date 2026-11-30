@@ -2,8 +2,8 @@
 # (.clusterfuzzlite/: the image, its build of tests/fuzz/http/'s drivers):
 # a pull request that touches that code fuzzes it for ten minutes in the
 # action's code-change mode (a crash fails the run and names its input);
-# twice a week the batch mode fuzzes every target for an hour on
-# refactor/language. The std library's targets are Avant programs, fuzzed
+# twice a week the batch mode fuzzes every target for an hour (the default
+# branch's head). The std library's targets are Avant programs, fuzzed
 # by the scheduled workflow (tools/scheduled.sh fuzz-std). The actions run
 # Docker themselves, so tools/ci-local.sh cannot rehearse this workflow:
 # its image is built and its build.sh run here the way the action does
@@ -11,16 +11,16 @@
 
 name: cflite
 
+# Run by hand only for now: OSS-Fuzz's newest build image is Ubuntu 24.04,
+# whose C library's struct tcp_info has no tcpi_bytes_acked, which
+# runtime/avant_http.c reads, so .clusterfuzzlite/build.sh stops at the
+# runtime's build there. Once the runtime builds against that C library, the
+# triggers are these:
+#
+#   pull_request: paths runtime/avant_http.c, runtime/third_party/picohttpparser/**,
+#     tests/fuzz/http/**, .clusterfuzzlite/**
+#   schedule: cron "41 4 * * 2,5" (Tuesdays and Fridays, 04:41 UTC)
 "on":
-  pull_request:
-    paths:
-      - runtime/avant_http.c
-      - runtime/third_party/picohttpparser/**
-      - tests/fuzz/http/**
-      - .clusterfuzzlite/**
-  schedule:
-    # Tuesdays and Fridays, 04:41 UTC.
-    - cron: "41 4 * * 2,5"
   workflow_dispatch:
 
 # Every action is pinned by the commit its release tag named (the tag in the
