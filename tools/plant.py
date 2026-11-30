@@ -1174,18 +1174,192 @@ def set_mode(env, var):
         env[k] = v
 
 
-def plant_limit(lim):
-    """A file's limit under a plant: the suite's, cut to PLANT_FILE_LIMIT
-    (default 300 s, about three times the slowest collector file on the
-    loaded base). A planted defect often makes a program spin, and a
-    spinning file would hold the plant for the whole suite limit; a file
-    past the cut fails, which is a kill like any other red."""
-    cut = os.environ.get("PLANT_FILE_LIMIT", "300")
-    return str(min(int(lim), int(cut))) if cut != "0" else lim
+def suite_lim(var):
+    """The suite's own file limit for a mode (tools/suite-limit.sh)."""
+    return subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + var.split()[:1], cwd=WT,
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
 
 
 def jobs():
     return os.environ.get("PLANT_JOBS") or os.environ.get("LEDGER_CPUS") or "2"
+
+
+# A file's cut. The harness stops a test process whose tree used the cut's
+# CPU seconds, that used no CPU and started or ended no process for its
+# stall time (300 s, or the cut when less), or that ran four times the cut
+# on the clock. A planted defect often makes a program spin, and a
+# spinning file would hold the plant for the whole suite limit, so a
+# plant's files are cut far below it; but a file slow by the machine's load
+# alone meets such a cut too (the collector's slowest files under the
+# stress mode take more than 300 CPU seconds at a load of 100), and a stop
+# the load made is no verdict on the plant. So a stop is a kill only where
+# it shows the plant made the file spin:
+#   - the cut is the base's own: PLANT_CUT_TIMES (3) times the CPU seconds
+#     the unplanted base's run of the same file in the same mode used in
+#     this campaign (OUT/base/*-each.tsv, written by `run base OUT`; the
+#     campaign runs it first), never below PLANT_CUT_FLOOR (60 s, so a file
+#     of a few seconds is not cut by its compile's swing); a file stopped
+#     for its CPU at that cut used three times what it uses without the
+#     plant: a kill (`spun`).
+#   - where that multiple is above the suite's own limit for the pass, the
+#     cut is that limit; with no such measure (no base run in OUT, or the
+#     base's file failed or was itself stopped) it is PLANT_FILE_LIMIT
+#     (default 300 s; 0: the suite's limit). A stop by either is no verdict
+#     (`cut`): the plant and the load cannot be told apart.
+#   - a stop by the stall rule (`stall`) or by the clock (`wall`), and a
+#     file whose run ended with no verdict line (`bound`: the tool's own
+#     bound, the cut's four times and two minutes, stopped it), are no
+#     verdict at any cut: no CPU used says the file waited, not spun, and
+#     the clock is the load's.
+# A file that failed a check (`red`) is a kill as before. A detector with a
+# kill is red; one with none but a file without verdict is `timeout` (no
+# verdict: the next run of the plant runs it again); green otherwise. Each
+# file's row goes to OUT/ID/gc-files-each.tsv (own-tests: own-files-each.tsv):
+# mode, file, outcome (ok, red, spun, cut, stall, wall, bound), wall
+# seconds, CPU seconds (the file's processes, from the harness's usage
+# line), the cut, the cut's rule (`base` or `fixed`), the harness's reason.
+NO_VERDICT = ("cut", "stall", "wall", "bound")
+
+
+def cut_times():
+    return float(os.environ.get("PLANT_CUT_TIMES", "3"))
+
+
+def cut_floor():
+    return float(os.environ.get("PLANT_CUT_FLOOR", "60"))
+
+
+def base_measures(out):
+    """{(mode, file): CPU seconds} of the base's files that ended ok in
+    the campaign of OUT (the plant's directory OUT/ID: its parent's base/),
+    the last row of each."""
+    got = {}
+    bd = os.path.join(os.path.dirname(os.path.abspath(out)), "base")
+    if os.path.abspath(out) == bd:
+        return got
+    for name in ("gc-files-each.tsv", "own-files-each.tsv"):
+        p = os.path.join(bd, name)
+        if not os.path.exists(p):
+            continue
+        for ln in open(p, errors="replace"):
+            w = ln.rstrip("\n").split("\t")
+            if len(w) >= 5 and w[2] == "ok" and w[4] not in ("", "-"):
+                got[(w[0], w[1])] = float(w[4])
+    return got
+
+
+def file_cut(mode, f, lim, base):
+    """(cut seconds, rule) for file F in MODE under the suite's limit LIM."""
+    lim = int(lim)
+    if (mode, f) in base:
+        c = int(max(cut_floor(), cut_times() * base[(mode, f)]) + 0.999)
+        if lim == 0 or c <= lim:
+            return c, "base"
+        # the multiple is past the suite's own limit: that limit, never
+        # below what the base used, and a stop by it is no verdict
+        return lim, "fixed"
+    fixed = int(os.environ.get("PLANT_FILE_LIMIT", "300"))
+    if fixed == 0 or (lim and fixed > lim):
+        return lim, "fixed"
+    return fixed, "fixed"
+
+
+def file_outcome(status_line, rule):
+    """A file's outcome from its harness verdict line (`ok tests/...` or
+    `FAIL tests/...: why`; empty when none was written) and its cut's rule."""
+    if not status_line:
+        return "bound"
+    if status_line.startswith("ok "):
+        return "ok"
+    why = status_line.split(": ", 1)[1] if ": " in status_line else ""
+    if "(--file-limit)" in why or "times --file-limit" in why:
+        if "of CPU time" in why:
+            return "spun" if rule == "base" else "cut"
+        if "did not move" in why:
+            return "stall"
+        return "wall"
+    return "red"
+
+
+def files_verdict(rows):
+    """A detector's verdict from its files' rows (file, outcome, cut,
+    rule, base CPU or None, reason): (verdict, note)."""
+    kills, none = [], []
+    for f, oc, cut, rule, bcpu, why in rows:
+        b = os.path.basename(f)
+        if oc == "red":
+            kills.append(b)
+        elif oc == "spun":
+            kills.append("%s (spun: past %d CPU s, %g times the base's %.0f s)" % (b, cut, cut_times(), bcpu or 0))
+        elif oc in NO_VERDICT:
+            none.append("%s (%s: %s)" % (b, oc, why or "no verdict line within the bound"))
+    if kills:
+        return "red", " ".join(kills)
+    if none:
+        return "timeout", "no verdict: %s; %d files ok; run again" % ("; ".join(none), sum(1 for r in rows if r[1] == "ok"))
+    return "green", ""
+
+
+def run_files(compiler, files, mode, var, out, tag, j, root, eachname):
+    """FILES (paths relative to the base) run from the base under the
+    mode's variables VAR, J at a time, each by its own `COMPILER test` with
+    its own cut; their logs one after another in OUT/TAG.log, their rows in
+    OUT/EACHNAME. Returns (rows, wall, cpu) for files_verdict."""
+    import concurrent.futures
+    P = plant_dir()
+    cwd = os.path.join(P, "base")
+    lim = suite_lim(var)
+    base = base_measures(out)
+    if os.path.basename(os.path.abspath(out)) == "base":
+        # the base measures every file: the suite's own limit, never a cut
+        cuts = {f: (int(lim), "fixed") for f in files}
+    else:
+        cuts = {f: file_cut(mode, f, lim, base) for f in files}
+    log = os.path.join(out, tag + ".log")
+    tmp = os.path.join(out, "tmp-" + tag)
+    parts = os.path.join(out, tag + ".parts")
+    shutil.rmtree(parts, ignore_errors=True)
+    os.makedirs(parts)
+
+    def one(k, f):
+        env = det_env(root, compiler, os.path.join(tmp, str(k)))
+        set_mode(env, var)
+        cut, rule = cuts[f]
+        flog = os.path.join(parts, "%03d.log" % k)
+        # the harness ends a file by four times its cut at the latest; this
+        # bound is only against the harness itself hanging
+        bound = 4 * cut + 120 if cut else 4 * 900 + 120
+        t0 = time.time()
+        sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", "1", "--file-limit", str(cut),
+            "--junit", os.path.join(tmp, "%d.xml" % k), f], flog, cwd=cwd, env=env, timeout=bound)
+        wall = time.time() - t0
+        status, why, cpu = "", "", None
+        for ln in open(flog, errors="replace"):
+            if ln.startswith(("ok tests/", "FAIL tests/")):
+                status = ln.rstrip("\n")
+                if ln.startswith("FAIL") and ": " in status:
+                    why = status.split(": ", 1)[1]
+            m = re.match(r"cpu: .*?; user ([\d.]+) s, sys ([\d.]+) s", ln)
+            if m:
+                cpu = float(m.group(1)) + float(m.group(2))
+        return (f, file_outcome(status, rule), cut, rule, base.get((mode, f)), why, wall, cpu)
+
+    t0 = time.time()
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(j))) as ex:
+        res = list(ex.map(lambda kf: one(*kf), enumerate(files)))
+    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    with open(log, "ab") as lf:
+        for k in range(len(files)):
+            with open(os.path.join(parts, "%03d.log" % k), "rb") as pf:
+                shutil.copyfileobj(pf, lf)
+    shutil.rmtree(parts, ignore_errors=True)
+    clean_tmp(tmp)
+    with open(os.path.join(out, eachname), "a") as fo:
+        for f, oc, cut, rule, bcpu, why, wall, cpu in res:
+            fo.write("%s\t%s\t%s\t%.1f\t%s\t%d\t%s\t%s\n" % (mode, f, oc, wall, "-" if cpu is None else "%.1f" % cpu, cut, rule, why))
+    rows = [r[:6] for r in res]
+    return rows, time.time() - t0, (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
 
 
 def det_env(root, compiler, tmp):
@@ -1272,29 +1446,6 @@ def clean_tmp(t):
     shutil.rmtree(t, ignore_errors=True)
 
 
-# A detector's run of several test files is bounded as a whole only
-# against a hang: each file has its own limit (--file-limit, the cut that
-# kills a spinning plant), and the files run JOBS at a time, so the whole
-# run's bound is the files' limit times the rounds of JOBS it takes, and
-# two minutes. A run that passes it with no file failed has no verdict (a
-# loaded machine, not the plant): its row reads `timeout` and the next run
-# of the plant runs that detector again; it is never a kill.
-def files_bound(lim, nfiles, j):
-    rounds = max(1, -(-nfiles // max(1, int(j))))
-    return int(lim) * rounds + 120
-
-
-def files_verdict(rc, log, fails, bound):
-    if fails:
-        return "red", " ".join(fails)
-    if rc == 124 or rc == 137:
-        oks = sum(1 for ln in open(log, errors="replace") if ln.startswith("ok tests/"))
-        return "timeout", "the run's bound of %d s passed with no file failed (%d files ok); no verdict: run again" % (bound, oks)
-    if rc != 0:
-        return "red", "status %d" % rc
-    return "green", ""
-
-
 def gc_mode(name):
     """The detector of one mode's pass over the collector's test files
     (gc-verify, gc-stress, gc-plain, gc-young, gc-nursery): a red pass
@@ -1302,37 +1453,13 @@ def gc_mode(name):
     var = MODES_ALL[name]
 
     def det(root, compiler, out):
-        P = plant_dir()
-        cwd = os.path.join(P, "base")
-        env = det_env(root, compiler, os.path.join(out, "tmp-" + name))
-        set_mode(env, var)
-        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + var.split()[:1], cwd=WT,
-                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
-        lim = plant_limit(lim)
-        log = os.path.join(out, "gc-%s.log" % name)
         # Only the files the base has: a base prepared before a file was
         # added would fail the run on the missing path, a red that is no
         # kill.
+        cwd = os.path.join(plant_dir(), "base")
         files = [f for f in GC_FILES if os.path.exists(os.path.join(cwd, f))]
-        bound = files_bound(lim, len(files), jobs())
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", jobs(), "--file-limit", lim] + files,
-                           log, cwd=cwd, env=env, timeout=bound)
-        clean_tmp(os.path.join(out, "tmp-" + name))
-        fails = []
-        # Each file's verdict and own time (its last "Time:" line before
-        # its verdict line).
-        last = ""
-        with open(os.path.join(out, "gc-files-each.tsv"), "a") as f:
-            for ln in open(log, errors="replace"):
-                if ln.startswith("Time:"):
-                    last = ln.split()[1]
-                elif ln.startswith(("ok tests/", "FAIL tests/")):
-                    w = ln.split()
-                    f.write("%s\t%s\t%s\t%s\n" % (name, w[1].rstrip(":"), w[0], last))
-                    if w[0] == "FAIL":
-                        fails.append(os.path.basename(w[1].rstrip(":")))
-                    last = ""
-        v, note = files_verdict(rc, log, fails, bound)
+        rows, wall, cpu = run_files(compiler, files, name, var, out, "gc-" + name, jobs(), root, "gc-files-each.tsv")
+        v, note = files_verdict(rows)
         return v, note, wall, cpu
     return det
 
@@ -1456,26 +1583,14 @@ def detector_own(root, compiler, out):
     files = own_files(unit)
     if not files:
         return "skipped", "no own test files for %s" % unit, 0, 0
-    P = plant_dir()
     tw = tc = 0.0
     for name in OWN_MODES:
-        var = MODES_ALL[name]
-        env = det_env(root, compiler, os.path.join(out, "tmp-own-" + name))
-        set_mode(env, var)
-        lim = subprocess.run(["sh", os.path.join(WT, "tools", "suite-limit.sh")] + var.split()[:1], cwd=WT,
-                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip() or "900"
-        lim = plant_limit(lim)
-        log = os.path.join(out, "own-%s.log" % name)
         j = "1" if unit.endswith("avant_http.c") else jobs()
-        bound = files_bound(lim, len(files), j)
-        rc, wall, cpu = sh(["timeout", "-k", "10", str(bound), compiler, "test", "--jobs", j, "--file-limit", lim] + files,
-                           log, cwd=os.path.join(P, "base"), env=env, timeout=bound)
-        clean_tmp(os.path.join(out, "tmp-own-" + name))
+        rows, wall, cpu = run_files(compiler, files, name, MODES_ALL[name], out, "own-" + name, j, root, "own-files-each.tsv")
         tw += wall
         tc += cpu
-        if rc != 0:
-            fails = [os.path.basename(ln.split()[1].rstrip(":")) for ln in open(log, errors="replace") if ln.startswith("FAIL tests/")]
-            v, note = files_verdict(rc, log, fails, bound)
+        v, note = files_verdict(rows)
+        if v != "green":
             return v, "%s: %s" % (name, note), tw, tc
     return "green", "", tw, tc
 
@@ -1644,6 +1759,15 @@ def campaign(out, kinds):
             words = [w.replace("{id}", sid).replace("{step}", st[0] if len(st) < 4 else st[3]) for w in runner]
             with open(lg, "a") as f:
                 subprocess.run(words + me + st, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+    # The base's measures first: each pass over the collector's files in the
+    # list run once on the unplanted base in this OUT, each a runner call;
+    # its files' CPU seconds set the plants' cuts (run_files).
+    have = {r[0] for r in verdicts_of(os.path.join(out, "base"))}
+    for x in full_dets():
+        if x.startswith("gc-") and x not in have and todo:
+            words = [w.replace("{id}", "base").replace("{step}", x) for w in runner]
+            with open(lg, "a") as f:
+                subprocess.run(words + me + ["run", "base", out, x], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     import threading
     sem = threading.Semaphore(par)
     threads = []
@@ -1705,11 +1829,61 @@ def totals(out):
         c.get("survived", 0), touts))
 
 
+def reread(d):
+    """The passes over test files of plant directory D (OUT/ID: its
+    gc-MODE.log and own-MODE.log) read again by files_verdict's rule,
+    against OUT/base's measures; D is only read. A stop's cut is read from
+    its harness line: a CPU stop is the plant's (`spun`) only at the cut
+    the base's measure gives. A file another gc pass of the plant read and
+    this one has no verdict line for was ended by the run's bound: no
+    verdict."""
+    d = os.path.abspath(d)
+    base = base_measures(d)
+    old = {}
+    for r in verdicts_of(d):
+        old[r[0]] = r[1]
+    names = sorted(n for n in os.listdir(d) if re.match(r"(gc|own)-\w+\.log$", n))
+    gc_seen = set()
+    for n in names:
+        if n.startswith("gc-"):
+            gc_seen |= {ln.split()[1].rstrip(":") for ln in open(os.path.join(d, n), errors="replace") if ln.startswith(("ok tests/", "FAIL tests/"))}
+    for n in names:
+        tag = n[:-4]
+        mode = tag.split("-", 1)[1]
+        if mode not in MODES_ALL:
+            continue
+        lim = suite_lim(MODES_ALL[mode])
+        rows = []
+        for ln in open(os.path.join(d, n), errors="replace"):
+            if not ln.startswith(("ok tests/", "FAIL tests/")):
+                continue
+            line = ln.rstrip("\n")
+            f = line.split()[1].rstrip(":")
+            why = line.split(": ", 1)[1] if line.startswith("FAIL") and ": " in line else ""
+            m = re.search(r"used (\d+) s of CPU time", why)
+            cut, rule = (int(m.group(1)), "fixed") if m else (0, "fixed")
+            bc, br = file_cut(mode, f, lim, base)
+            if m and br == "base" and bc == cut:
+                rule = "base"
+            rows.append((f, file_outcome(line, rule), cut, rule, base.get((mode, f)), why))
+        if tag.startswith("gc-"):
+            # a file another pass of this plant ran and this one has no
+            # verdict line for: the run's bound ended it (`bound`)
+            seen = {r[0] for r in rows}
+            for f in sorted(gc_seen - seen):
+                rows.append((f, "bound", 0, "fixed", base.get((mode, f)), ""))
+        v, note = files_verdict(rows)
+        det = ("gc-" + mode) if tag.startswith("gc-") else "own-tests (%s)" % mode
+        was = old.get("gc-" + mode) if tag.startswith("gc-") else old.get("own-tests")
+        print("%s %s: %s%s (%d files read; base measures: %d; recorded: %s)" % (
+            os.path.basename(d), det, v, (": " + note) if note else "", len(rows), len(base), was or "-"))
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv):
     if not argv:
-        raise SystemExit("usage: sh tools/plant.sh list|prepare|build ID|run ID OUT [DETECTORS]|campaign OUT [KIND...]")
+        raise SystemExit("usage: sh tools/plant.sh list|prepare|build ID|run ID OUT [DETECTORS]|campaign OUT [KIND...]|reread OUT/ID...")
     cmd = argv[0]
     if cmd == "list":
         sites = all_sites()
@@ -1746,10 +1920,13 @@ def main(argv):
                     build(sid)
             except Exception as e:  # one plant's failure is its own line, not the batch's
                 print("plant: %s: %s" % (sid, e))
+    elif cmd == "reread" and len(argv) >= 2:
+        for d in argv[1:]:
+            reread(d)
     elif cmd == "totals" and len(argv) == 2:
         totals(argv[1])
     else:
-        raise SystemExit("usage: sh tools/plant.sh list|prepare|build ID|run ID OUT [DETECTORS]|campaign OUT [KIND...]")
+        raise SystemExit("usage: sh tools/plant.sh list|prepare|build ID|run ID OUT [DETECTORS]|campaign OUT [KIND...]|reread OUT/ID...")
 
 
 if __name__ == "__main__":
