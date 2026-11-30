@@ -918,19 +918,37 @@ static void idle_arm(struct us_socket_t *s, uint32_t secs, uint32_t mins) {
   }
 }
 
+/* The kernel's struct tcp_info from its start to tcpi_bytes_acked, as the
+ * kernel lays it out (eight one-byte fields, twenty-four 32-bit ones, the
+ * two pacing rates, then bytes_acked at offset 120; the layout is the
+ * kernel's interface and only grows at its end). The C library's struct
+ * tcp_info declares bytes_acked only from glibc 2.40, so a runtime that
+ * named that field did not build against an older one (Ubuntu 24.04, the
+ * fuzzing images); this prefix of the runtime's own reads it on any. */
+struct conn_tcp_info {
+  uint8_t head[8];
+  uint32_t words[24];
+  uint64_t pacing_rate;
+  uint64_t max_pacing_rate;
+  uint64_t bytes_acked;
+};
+_Static_assert(offsetof(struct conn_tcp_info, bytes_acked) == 120,
+               "tcp_info's bytes_acked is at offset 120 in the kernel's layout");
+
 /* The kernel's count of the bytes the peer has acknowledged on S
  * (TCP_INFO's bytes_acked, which only grows): 1 and *out, or 0 when it
- * cannot be read (not a TCP socket, an older kernel). */
+ * cannot be read (not a TCP socket, or a kernel whose tcp_info ends
+ * before the field: the length it returns says how much it filled). */
 static int conn_acked(struct us_socket_t *s, uint64_t *out) {
   int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
-  struct tcp_info ti;
+  struct conn_tcp_info ti;
   socklen_t len = (socklen_t)sizeof(ti);
   memset(&ti, 0, sizeof(ti));
   if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0 ||
-      (size_t)len < offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(ti.tcpi_bytes_acked)) {
+      (size_t)len < offsetof(struct conn_tcp_info, bytes_acked) + sizeof(ti.bytes_acked)) {
     return 0;
   }
-  *out = ti.tcpi_bytes_acked;
+  *out = ti.bytes_acked;
   return 1;
 }
 

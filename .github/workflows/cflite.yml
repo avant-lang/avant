@@ -11,16 +11,18 @@
 
 name: cflite
 
-# Run by hand only for now: OSS-Fuzz's newest build image is Ubuntu 24.04,
-# whose C library's struct tcp_info has no tcpi_bytes_acked, which
-# runtime/avant_http.c reads, so .clusterfuzzlite/build.sh stops at the
-# runtime's build there. Once the runtime builds against that C library, the
-# triggers are these:
-#
-#   pull_request: paths runtime/avant_http.c, runtime/third_party/picohttpparser/**,
-#     tests/fuzz/http/**, .clusterfuzzlite/**
-#   schedule: cron "41 4 * * 2,5" (Tuesdays and Fridays, 04:41 UTC)
+# A pull request that touches the parsing or the targets, twice a week
+# (Tuesdays and Fridays, 04:41 UTC), and by hand.
 "on":
+  pull_request:
+    paths:
+      - runtime/avant_http.c
+      - runtime/third_party/picohttpparser/**
+      - tests/fuzz/http/**
+      - .clusterfuzzlite/**
+      - .github/workflows/cflite.yml
+  schedule:
+    - cron: "41 4 * * 2,5"
   workflow_dispatch:
 
 # Every action is pinned by the commit its release tag named (the tag in the
