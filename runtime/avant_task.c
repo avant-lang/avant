@@ -293,7 +293,29 @@ typedef struct Job {
 static long pool_retire_ms = -1;
 
 static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t queue_cv = PTHREAD_COND_INITIALIZER;
+/* The workers waiting for a job, the latest to go idle first (under
+ * pool_mu), each on its own condition: a job wakes the worker that went
+ * idle last, so under a steady load the same few workers take the jobs
+ * and the others stay idle long enough to retire. With one condition
+ * for all, the C library's wake order went round every idle worker, each
+ * found a job within the retire time, and a pool grown by a burst kept
+ * every thread for as long as the load went on. */
+typedef struct PoolIdler {
+  pthread_cond_t cv;
+  struct PoolIdler *next;
+  struct PoolIdler *prev;
+  int listed;
+  int woken;
+} PoolIdler;
+static PoolIdler *idle_top;
+/* Under pool_mu: the jobs on the queue, and the idle workers woken for
+ * one that have not looked yet. A job wakes one worker only when the
+ * workers already woken do not cover the queue (nor the runs free):
+ * several kicks for one job woke as many workers, each down the idle
+ * list, so every idle worker kept finding a job, or a wake, within the
+ * retire time. */
+static long queue_len;
+static long pool_waking;
 /* Tasks back from a gate wait, waiting for a run. */
 static pthread_cond_t resume_cv = PTHREAD_COND_INITIALIZER;
 static Job *queue_head;
@@ -593,6 +615,23 @@ static void gate_dead(uint64_t id);
 
 static void *worker_main(void *p);
 
+/* Takes W off the idle workers' list (pool_mu held). */
+static void idle_unlist(PoolIdler *w) {
+  if (!w->listed) {
+    return;
+  }
+  if (w->prev) {
+    w->prev->next = w->next;
+  } else {
+    idle_top = w->next;
+  }
+  if (w->next) {
+    w->next->prev = w->prev;
+  }
+  w->next = w->prev = NULL;
+  w->listed = 0;
+}
+
 /* A run is free and a task is queued: an idle worker takes it, else a
  * new worker starts, up to the limit (pool_mu held). Tasks back from a
  * gate wait go first. */
@@ -609,9 +648,18 @@ static void pool_kick(void) {
     return;
   }
   if (pool_idle > 0) {
-    AVANT_CHAOS_POINT(10);
-    pthread_cond_signal(&queue_cv);
-    AVANT_CHAOS_POINT(11);
+    /* The worker that went idle last takes it (idle_top); one already
+     * woken and on its way counts in pool_idle and takes it when it
+     * looks, as a worker starting does. */
+    PoolIdler *w = idle_top;
+    if (w && pool_waking < queue_len && pool_running + pool_waking < pool_bound) {
+      idle_unlist(w);
+      w->woken = 1;
+      pool_waking++;
+      AVANT_CHAOS_POINT(10);
+      pthread_cond_signal(&w->cv);
+      AVANT_CHAOS_POINT(11);
+    }
     return;
   }
   if (pool_starting > 0) {
@@ -678,6 +726,7 @@ static void enqueue_one(Job *job) {
     queue_head = job;
   }
   queue_tail = job;
+  queue_len++;
   AVANT_CHAOS_POINT(15);
 }
 
@@ -702,6 +751,7 @@ static void unlink_job(Job *job) {
   }
   job->next = job->prev = NULL;
   job->queued = 0;
+  queue_len--;
   if (job->kind == 1) {
     job->task->job = NULL;
   }
@@ -1705,6 +1755,7 @@ static void worker_wait(pthread_cond_t *cv, int (*done)(void *), void *what) {
 
 /* gc-lint: holds nothing (the jobs are C memory). */
 static void *worker_main(void *p) {
+  PoolIdler me;
   (void)p;
   on_worker = 1;
   avant_gc_register_thread();
@@ -1723,6 +1774,10 @@ static void *worker_main(void *p) {
   pthread_mutex_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
   pool_starting--;
+  pthread_cond_init(&me.cv, NULL);
+  me.next = me.prev = NULL;
+  me.listed = 0;
+  me.woken = 0;
   for (;;) {
     Job *job;
     struct timespec retire_at;
@@ -1732,6 +1787,14 @@ static void *worker_main(void *p) {
     while (!queue_head || pool_running >= pool_bound || pool_resuming > 0) {
       int timed_out = 0;
       pool_idle++;
+      /* On top of the idle list: the next job is this worker's. */
+      me.next = idle_top;
+      me.prev = NULL;
+      if (idle_top) {
+        idle_top->prev = &me;
+      }
+      idle_top = &me;
+      me.listed = 1;
       AVANT_CHAOS_POINT(8);
       if (pool_threads > pool_bound) {
         /* Beyond the pool's size: the wait ends at the retire time,
@@ -1750,23 +1813,35 @@ static void *worker_main(void *p) {
           }
           retire_set = 1;
         }
-        timed_out = pthread_cond_timedwait(&queue_cv, &pool_mu, &retire_at) == ETIMEDOUT;
+        timed_out = pthread_cond_timedwait(&me.cv, &pool_mu, &retire_at) == ETIMEDOUT;
       } else {
-        pthread_cond_wait(&queue_cv, &pool_mu);
+        pthread_cond_wait(&me.cv, &pool_mu);
       }
       AVANT_CHAOS_POINT(9);
+      /* Woken by a job (pool_kick took it off the list), by its time,
+       * or spuriously: off the list either way, and back on top if it
+       * waits again. */
+      idle_unlist(&me);
+      if (me.woken) {
+        me.woken = 0;
+        pool_waking--;
+      }
       pool_idle--;
       if (timed_out && pool_threads > pool_bound &&
-          (!queue_head || pool_running >= pool_bound || pool_resuming > 0)) {
-        /* No job for it all that time, and still none it may start (a
-         * job a signal meant for it, consumed by the time-out, is taken
-         * below instead): it leaves the pool. A task queued from now on
-         * finds the count without it and starts a thread if it needs
-         * one (pool_kick). */
+          (!queue_head || pool_running >= pool_bound || pool_resuming > 0 || idle_top)) {
+        /* No job for it all that time: it leaves the pool. A job it
+         * could start now goes to the worker that went idle last (a
+         * worker that times out under a steady load would otherwise
+         * take it, and never be idle for the whole time); with no other
+         * idle worker it takes the job itself (below), as when a signal
+         * meant for it was consumed by the time-out. A task queued from
+         * now on finds the count without it and starts a thread if it
+         * needs one (pool_kick). */
         AVANT_CHAOS_POINT(14);
         pool_threads--;
         pool_moves++;
         AVANT_CHAOS_POINT(15);
+        pool_kick();
         AVANT_CHAOS_POINT(2);
         pthread_mutex_unlock(&pool_mu);
         AVANT_CHAOS_POINT(2);
@@ -1779,6 +1854,7 @@ static void *worker_main(void *p) {
         free(g_bpins);
         g_bpins = NULL;
         g_bpin_cap = 0;
+        pthread_cond_destroy(&me.cv);
         return NULL;
       }
     }
@@ -1795,7 +1871,14 @@ static void *worker_main(void *p) {
     pthread_mutex_lock(&pool_mu);
     AVANT_CHAOS_POINT(1);
     pool_running--;
-    pool_kick();
+    /* A task back from a gate wait takes the run first; a queued job
+     * this worker takes itself (the loop above), so no idle worker is
+     * woken for it: one woken for the job this worker then took found
+     * nothing, and a third worker kept being woken under a load two
+     * could carry, and never retired. */
+    if (pool_resuming > 0) {
+      pool_kick();
+    }
   }
   return NULL;
 }

@@ -5,8 +5,10 @@
 // here, before the pool starts) and exit, and the process's threads go
 // back to what they were before the burst. A second burst grows the pool
 // again: a retired worker leaves nothing behind that stops a new one.
-// The waits are bounded by events (every task parked, the count back),
-// polled every 10 ms for up to 60 s; the output is the same at any load.
+// A third burst is followed by a light steady load, under which the
+// extra workers must retire too. The waits are bounded by events (every
+// task parked, the count back), polled every 10 ms for up to 60 s (the
+// load's rounds up to 60,000); the output is the same at any load.
 import std.fs
 import std.process
 import std.sync
@@ -73,4 +75,34 @@ fn main {
   puts("back to the threads before it: ${wait_threads(base, false)}")
   puts("second burst grew the pool: ${burst(ch)}")
   puts("back again: ${wait_threads(base, false)}")
+  // A third burst, then a light steady load (four small tasks a round,
+  // joined): the burst's workers retire while the load goes on, as the
+  // load needs no more than the pool's two. The next job goes to the
+  // worker that went idle last, so the others stay idle long enough.
+  puts("third burst grew the pool: ${burst(ch)}")
+  puts("back under a light load: ${back_under_load(base)}")
+}
+
+// Rounds of four joined tasks until the threads are back to n (checked
+// every 50 rounds), at most 60,000 rounds of at least 1 ms each.
+fn back_under_load(n: Int): Bool {
+  round = 0
+  while round < 60000 {
+    ts: Array(JoinHandle(Int)) = []
+    k = 0
+    while k < 4 {
+      q = k
+      ts.push(spawn { q * 2 })
+      k += 1
+    }
+    for t in ts {
+      _ = t.join()
+    }
+    time.sleep_ms(1)
+    round += 1
+    if round % 50 == 0 && threads() <= n {
+      return true
+    }
+  }
+  false
 }
