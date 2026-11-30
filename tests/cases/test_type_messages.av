@@ -191,6 +191,13 @@ fn cases: Array(TCase) {
   xs.push(first("audit-spawn-arguments", "fn main {\n  h = spawn(1)\n  puts(1)\n}\n", "spawn takes a block, not arguments: spawn { ... }", "2:12"))
   xs.push(only("audit-keyword-field-pub", "class C {\n  pub release: String = \"\"\n}\n\nfn main {\n  puts(C.new().release)\n}\n", "release is a keyword, not a name: give the field another name", "2:7"))
   xs.push(only("audit-keyword-field", "class C {\n  release: String = \"\"\n}\n\nfn main {\n  puts(1)\n}\n", "release is a keyword, not a name: give the field another name", "2:3"))
+  // A pub alias of another module's private type publishes what it names:
+  // a pub signature may take it alone or inside a generic.
+  xs.push(with_mods(accepted("pub-alias-alone", "import mid\nimport other\n\nfn main {\n  puts(mid.f(other.mk()))\n}\n", "1\n"), ["mid", "import other\n\npub fn f(x: other.Hx): Int {\n  1\n}\n", "other", "struct Hidden {\n  x: Int\n}\n\npub type Hx = Hidden\n\npub type HA = Array(Hidden)\n\npub fn mk: Hx {\n  Hidden { x: 1 }\n}\n\npub fn mks: HA {\n  [Hidden { x: 2 }]\n}\n"]))
+  xs.push(with_mods(accepted("pub-alias-inside-array", "import mid\nimport other\n\nfn main {\n  puts(mid.f(other.mks()))\n}\n", "1\n"), ["mid", "import other\n\npub fn f(x: other.HA): Int {\n  x.size\n}\n", "other", "struct Hidden {\n  x: Int\n}\n\npub type Hx = Hidden\n\npub type HA = Array(Hidden)\n\npub fn mk: Hx {\n  Hidden { x: 1 }\n}\n\npub fn mks: HA {\n  [Hidden { x: 2 }]\n}\n"]))
+  xs.push(with_mods(accepted("pub-alias-as-element", "import mid\nimport other\n\nfn main {\n  puts(mid.f([other.mk()]))\n}\n", "1\n"), ["mid", "import other\n\npub fn f(x: Array(other.Hx)): Int {\n  x.size\n}\n", "other", "struct Hidden {\n  x: Int\n}\n\npub type Hx = Hidden\n\npub type HA = Array(Hidden)\n\npub fn mk: Hx {\n  Hidden { x: 1 }\n}\n\npub fn mks: HA {\n  [Hidden { x: 2 }]\n}\n"]))
+  xs.push(with_mods(accepted("pub-alias-through-own-alias", "import mid\nimport other\n\nfn main {\n  puts(mid.f(other.mks()))\n}\n", "1\n"), ["mid", "import other\n\ntype L = other.HA\n\npub fn f(x: L): Int {\n  x.size\n}\n", "other", "struct Hidden {\n  x: Int\n}\n\npub type Hx = Hidden\n\npub type HA = Array(Hidden)\n\npub fn mk: Hx {\n  Hidden { x: 1 }\n}\n\npub fn mks: HA {\n  [Hidden { x: 2 }]\n}\n"]))
+  xs.push(with_mods(accepted("pub-alias-of-layout", "import mid\n\nfn main {\n  puts(2)\n}\n", "2\n"), ["mid", "import other\n\npub fn f(x: Ptr(other.L)): Int {\n  1\n}\n", "other", "lib c {\n  struct Pair {\n    a: Int32\n    b: Int32\n  }\n}\n\npub type L = Pair\n"]))
   xs
 }
 
