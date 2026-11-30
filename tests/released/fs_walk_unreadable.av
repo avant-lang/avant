@@ -1,0 +1,36 @@
+// fs.walk must fail when it cannot look at an entry. A directory that
+// can be listed but not searched (mode 644: read, no search) gives its
+// names, but each of them fails lstat with EACCES. Released versions
+// passed over such entries without an error: the walk returned the
+// other paths, with the names below that directory's subdirectory left
+// out. The fixed compiler returns an IoError (permission denied).
+//
+// The tree is made in the current directory and its mode restored
+// before the program ends. Run as a user that permissions apply to
+// (root reads every directory).
+
+import std.fs
+import std.process
+
+fn sh(cmd: String): Int {
+  process.run("/bin/sh", ["-c", cmd]) ?? -1
+}
+
+fn main {
+  _ = sh("chmod -R u+rwx walk_tree 2>/dev/null; rm -rf walk_tree")
+  if sh("mkdir -p walk_tree/locked/sub && : > walk_tree/top && : > walk_tree/locked/file && : > walk_tree/locked/sub/deep && chmod 644 walk_tree/locked") != 0 {
+    puts("setup failed")
+    return
+  }
+  r = fs.walk("walk_tree")
+  _ = sh("chmod 755 walk_tree/locked")
+  if ps = r {
+    puts("walk returned ${ps.size} paths, no error:")
+    for p in ps {
+      puts("  ${p}")
+    }
+  } else e {
+    puts("walk failed: ${e.message()}")
+  }
+  _ = sh("rm -rf walk_tree")
+}

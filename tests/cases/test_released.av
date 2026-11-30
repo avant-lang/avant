@@ -1,0 +1,88 @@
+import harness
+import std.fs
+import std.process
+
+// The released defects: each program of tests/released/ reproduces a
+// defect a published release has (a silent wrong result or a safety
+// defect), and must give its fixed result here, under every collector
+// mode the suite runs. tests/released/run.sh builds and runs them, four
+// at once, and prints one line per program; the same script run with a
+// published release's compiler says which releases a defect affects.
+
+fn test_released(c: Checks, compiler: String, root: String, dir: String) {
+  log = "${dir}/released.log"
+  args: Array(String) = []
+  args.push("${root}/tests/released/run.sh")
+  args.push(compiler)
+  args.push("${dir}/work")
+  status = run_out("/bin/sh", args, log) ?? -1
+  text = fs.read(log) ?? ""
+  n = 0
+  for line in text.split("\n") {
+    if line.size == 0 {
+      continue
+    }
+    n += 1
+    parts = line.split(": ")
+    if parts.size == 2 {
+      c.eq_str(parts[1], "fixed", "${parts[0]}: its fixed result (${dir}/work/${parts[0]}.got)")
+    } else {
+      c.expect(false, "run.sh printed: ${line}")
+    }
+  }
+  c.expect(n >= 1, "run.sh ran the programs")
+  c.eq_int(status, 0, "run.sh: every program fixed")
+}
+
+// The release check's reading, on runs made up here: a green address
+// pass, an undefined pass with a red step and one with a report, a thread
+// pass on other code, and nothing else, so the check fails and says which
+// is which. Run where the tree is a git checkout (the check reads commits).
+fn test_release_check(c: Checks, root: String, dir: String) {
+  head_log = "${dir}/rc-head.log"
+  if (run_out("/usr/bin/git", ["-C", root, "rev-parse", "HEAD"], head_log) ?? -1) != 0 {
+    return
+  }
+  head = (fs.read(head_log) ?? "").strip()
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-list", "--max-parents=0", "HEAD"], "${dir}/rc-first.log")
+  first = (fs.read("${dir}/rc-first.log") ?? "").strip().split("\n")[0]
+  ev = "${dir}/rc"
+  _ = fs.make_dir("${ev}/addr")
+  _ = fs.make_dir("${ev}/ub")
+  _ = fs.make_dir("${ev}/tsan")
+  steps = "build: rc=0 1s\nsuite: rc=0 1s\ngoldens: rc=0 1s\ngoldens-verify: rc=0 1s\ngoldens-stress: rc=0 1s\nla: rc=0 1s\nself: rc=0 1s\n"
+  short = head.slice(0, 8)
+  _ = fs.write("${ev}/addr/summary.txt", "san-suite: address at ${short}, jobs 4\n${steps}reports: 0 at 0 sites in 3 files\n")
+  _ = fs.write("${ev}/ub/summary.txt", "san-suite: undefined at ${short}, jobs 4\n${steps.replace("la: rc=0", "la: rc=1")}reports: 2 at 1 sites in 3 files\n")
+  _ = fs.write("${ev}/tsan/summary.txt", "san-suite: thread at ${first.slice(0, 8)}, jobs 4\nbuild: rc=0 1s\nsuite: rc=0 1s\ngoldens: rc=0 1s\ngoldens-verify: rc=0 1s\ngoldens-stress: rc=0 1s\nreports: 0 at 0 sites in 3 files\n")
+  _ = fs.write("${ev}/evidence.txt", "# made up by the test\nsan-address ${head} addr\nsan-undefined ${head} ub\nsan-thread ${first} tsan\n")
+  status = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log") ?? -1
+  c.eq_int(status, 1, "release-check: red when instruments are missing or red (${fs.read("${ev}/check.log") ?? "no log"})")
+  table = fs.read("${ev}/out/instruments.md") ?? ""
+  c.expect(table.contains("| san-address | ${head.slice(0, 12)} | yes (same tree) | green | 7 steps green; reports: 0 at 0 sites |"), "release-check: the address pass green")
+  c.expect(table.contains("| san-undefined | ${head.slice(0, 12)} | yes (same tree) | **red** | steps red: la |"), "release-check: the undefined pass red by its step")
+  c.expect(first == head || table.contains("| san-thread | ${first.slice(0, 12)} | no ("), "release-check: the thread pass on other code")
+  c.expect(table.contains("| final | — | — | **missing** | no run listed |"), "release-check: no final listed")
+  crit = fs.read("${ev}/out/criteria.md") ?? ""
+  c.expect(crit.contains("| E1 |") && crit.contains("**not met**"), "release-check: E1 not met")
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_released.av")
+  test_release_check(c, avant_test_root(), scratch_dir())
+  if compiler = process.env("AVANT_COMPILER") {
+    test_released(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

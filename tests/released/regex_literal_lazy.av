@@ -1,0 +1,33 @@
+// A regex pattern written as a literal is compiled into the program as a
+// scanner. A lazy `.*?` before two different bytes must stop at their
+// first occurrence, as the same pattern built at run time does. Released
+// versions' scanners forbade the text before the end to end in its
+// first byte, so `a.*?bc` found nothing in "abbc" and missed the second
+// match of "axbc abbc". The fixed compiler finds them.
+
+import std.regex
+
+fn show(r: regex.Regex, s: String): String {
+  b = Buf.new()
+  b.push_str("\"${s}\":")
+  it = r.matches(s)
+  n = 0
+  while m = it.next() {
+    b.push_str(" ${m.start}..${m.end}")
+    n += 1
+  }
+  if n == 0 {
+    b.push_str(" none")
+  }
+  b.to_s()
+}
+
+fn main {
+  if r = regex.Regex.compile("a.*?bc") {
+    puts(show(r, "abbc"))
+    puts(show(r, "abbbc"))
+    puts(show(r, "axbc abbc"))
+    puts(show(r, "abc"))
+    r.close()
+  }
+}

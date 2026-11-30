@@ -1,0 +1,18 @@
+// A clear of a Hash of 65536 keys during a walk of it. A walk traps when
+// a key other than the visited one is deleted, by comparing a count of
+// changes; released versions counted each of the 65536 deletions, which
+// wrapped that count back to the value the walk had read, so the walk
+// ended with no trap. The fixed runtime counts a clear as at most two
+// deletions for a walk, so it traps as a clear of two keys does.
+fn main {
+  h = Hash(Int, Int).new()
+  for i in 0..65536 {
+    h[i] = i
+  }
+  n = 0
+  for k, v in h {
+    n += 1
+    h.clear()
+  }
+  puts("no trap: walked ${n}, size ${h.size}")
+}

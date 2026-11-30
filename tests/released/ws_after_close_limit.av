@@ -1,0 +1,37 @@
+// released-driver: ws_after_close_limit.py
+//
+// A WebSocket frame past the server's max_message fails the connection
+// with a close frame of code 1009. Released versions' HTTP server then
+// kept reading the connection and kept every byte the peer sent after
+// it, with no limit: a peer that ignored the close grew the server by
+// what it sent. The fixed server drops what arrives after the failure
+// and closes the socket once its close frame is sent.
+//
+// The server: a WebSocket route /ws on a server whose max_message is
+// 64 KiB. With an argument (a path) it writes its port there and serves
+// until it is killed; the driver (ws_after_close_limit.py) is the peer
+// and measures the server's resident memory.
+
+import std.http
+import std.fs
+import std.process
+
+fn main: Int {
+  a = process.args()
+  if a.size < 2 {
+    puts("ws_after_close_limit: a port file")
+    return 0
+  }
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1, 65536) {
+    server = opened
+    server.websocket("/ws", (conn, msg) {
+      _ = conn.send_text("echo")
+    })
+    if wrote = fs.write(a[1], "${server.port()}\n") {
+    }
+    server.serve()
+    return 0
+  }
+  puts("listen failed")
+  1
+}
