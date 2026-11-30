@@ -56,7 +56,16 @@
 # other, with the release's tables when CI_LOCAL_CANON_SUMS=FILE is given, the
 # seed archive against another build of the commit).
 #
-# Environment: CI_LOCAL_REF, CI_LOCAL_CPUS, CI_LOCAL_AT_ONCE, CI_LOCAL_CACHE, CI_LOCAL_TAG
+# With CI_LOCAL_BASE=REV the rehearsal is of a pull request into REV: the clone
+# holds REV's commit too (fetched with depth 1, as a job fetches its base),
+# and the jobs see it as github.event.pull_request.base.sha, the
+# diff-aware jobs' base.
+#
+# CI_LOCAL_CONTEXT="NAME=VALUE ..." sets more of GitHub's context for every job, such
+# as a manual run's inputs (github.event.inputs.NAME=VALUE): a scheduled workflow's
+# jobs are rehearsed so, once each, at their smallest sizes.
+#
+# Environment: CI_LOCAL_REF, CI_LOCAL_BASE, CI_LOCAL_CONTEXT, CI_LOCAL_CPUS, CI_LOCAL_AT_ONCE, CI_LOCAL_CACHE, CI_LOCAL_TAG
 # (release: the tag, default v and avant.toml's version), CI_LOCAL_TIMEOUT
 # (seconds a job may take, default 5400), DOCKER, CI_LOCAL_FROM (an earlier
 # rehearsal's OUT of the same commit: its green jobs and artifacts reused), CI_LOCAL_DRY=1 (write every
@@ -95,6 +104,14 @@ echo "ci-local: commit $commit (tree $(git rev-parse "$commit^{tree}")), $ncpu C
 { mkdir -p "$out/commit" && git -C "$out/commit" init -q && \
   git -C "$out/commit" fetch -q --depth 1 "file://$root" "$commit" && git -C "$out/commit" checkout -q --detach FETCH_HEAD; } \
   > "$out/checkout.log" 2>&1 || { echo "ci-local.sh: the checkout of $commit failed ($out/checkout.log)" >&2; exit 2; }
+# CI_LOCAL_BASE: the pull request's base commit, in the clone beside it (HEAD stays the commit).
+pr=""
+if [ -n "${CI_LOCAL_BASE:-}" ]; then
+  basec=$(git rev-parse --verify "${CI_LOCAL_BASE}^{commit}" 2> /dev/null) || { echo "ci-local.sh: no commit $CI_LOCAL_BASE" >&2; exit 2; }
+  git -C "$out/commit" fetch -q --depth 1 "file://$root" "$basec" >> "$out/checkout.log" 2>&1 || { echo "ci-local.sh: the base $basec could not be fetched ($out/checkout.log)" >&2; exit 2; }
+  pr="github.event.pull_request.base.sha=$basec"
+  echo "ci-local: a pull request into $basec (CI_LOCAL_BASE=$CI_LOCAL_BASE)" >> "$out/summary.txt"
+fi
 
 # The CPU sets: the CPUs this process may use, in order, cut into sets of $ncpu (a last, smaller one is left out).
 allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status)
@@ -165,7 +182,7 @@ trap 'stop_all; exit 129' HUP
 # job WF JOB CPUSET: one job in its container; its line in the summary
 job() {
   wf=$1; j=$2; cpus=$3; jd="$out/jobs/$wf-$j"; mkdir -p "$jd" "$out/out-$wf-$j"
-  meta=$(python3 -I tools/ci-local.py "$out/commit/.github/workflows/$wf.yml" "$j" "$jd" "github.ref=refs/tags/$tag" "github.ref_name=$tag") \
+  meta=$(python3 -I tools/ci-local.py "$out/commit/.github/workflows/$wf.yml" "$j" "$jd" "github.ref=refs/tags/$tag" "github.ref_name=$tag" ${pr:+"$pr"} ${CI_LOCAL_CONTEXT:-}) \
     || { echo "$wf:$j: cannot rehearse (see above)" >> "$out/summary.txt"; return 1; }
   for n in $(printf '%s\n' "$meta" | sed -n 's/^needs //p'); do
     grep -q "^$wf:$n: green" "$out/summary.txt" || { echo "$wf:$j: skipped: it needs $n, which is not green" >> "$out/summary.txt"; return 1; }
@@ -221,7 +238,7 @@ chain() {
 if [ "${CI_LOCAL_DRY:-0}" != 1 ]; then
   for wj in $plan; do
     wf=${wj%%:*}; j=${wj#*:}; jd="$out/jobs/$wf-$j"; mkdir -p "$jd"
-    python3 -I tools/ci-local.py "$out/commit/.github/workflows/$wf.yml" "$j" "$jd" "github.ref=refs/tags/$tag" "github.ref_name=$tag" 2> /dev/null | sed -n 's/^runs-on //p'
+    python3 -I tools/ci-local.py "$out/commit/.github/workflows/$wf.yml" "$j" "$jd" "github.ref=refs/tags/$tag" "github.ref_name=$tag" ${pr:+"$pr"} ${CI_LOCAL_CONTEXT:-} 2> /dev/null | sed -n 's/^runs-on //p'
   done | awk '!seen[$0]++' | while IFS= read -r label; do image "$label" > /dev/null || true; done
 fi
 
