@@ -58,7 +58,7 @@
 # and each target's own directory under tests/fuzz/.
 #
 #   OUT/changed.txt      the change's files; OUT/lines.txt its new lines
-#   OUT/fuzz/, OUT/mutants/, OUT/plants/   each part's own output
+#   OUT/fuzz/, OUT/mutants.tsv, OUT/plants/   each part's own output
 #   OUT/failures/        each reproducible failure's input, for upload
 #   OUT/summary.txt      one line per part and per finding, the last line
 #                        `diff-checks: green` or `diff-checks: red (...)`
@@ -184,7 +184,11 @@ for part in $parts; do
       if [ "$ns" -eq 0 ]; then say "mutants: no refusal site on the change's lines"; continue; fi
       share 50
       [ "$(left)" -ge 300 ] || { say "mutants: $ns sites on the change's lines not run (the budget is spent)"; continue; }
-      m=$out/mutants
+      # The mutant compiler's copy of the checkout lies outside it (OUT may be
+      # inside, and the copy would hold itself): RUNNER_TEMP on CI, else
+      # TMPDIR; removed at the end, its results kept in OUT/mutants.tsv.
+      m=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/avant-mutants-XXXXXX") || { say "mutants: red (no temporary directory)"; red="$red${red:+ }mutants"; continue; }
+      trap 'rm -rf "$m"' EXIT
       if ! timeout -k 10 1800 python3 -I tools/checker-mutants.py build "$m" < /dev/null > "$out/mutants-build.log" 2>&1; then
         say "mutants: red (the mutant compiler did not build: mutants-build.log)"; red="$red${red:+ }mutants"; continue
       fi
@@ -203,6 +207,7 @@ for part in $parts; do
         [ "$(left)" -ge 60 ] || { say "mutants: site $sid not run (the budget is spent)"; continue; }
         timeout -k 10 "$(left)" python3 -I tools/checker-mutants.py run "$m" "$map" --jobs 1 --sites "$sid-$sid" < /dev/null >> "$out/mutants-run.log" 2>&1
       done
+      cp "$m/results.tsv" "$out/mutants.tsv" 2> /dev/null
       killed=$(awk -F'\t' '$0 ~ /killed/' "$m/results.tsv" 2> /dev/null | wc -l)
       surv=$(awk -F'\t' '$0 ~ /survived/ { print $1 }' "$m/results.tsv" 2> /dev/null | tr '\n' ' ')
       say "mutants: $ns sites on the change's lines, $killed killed by the refusal tests and the change's own$([ -n "$surv" ] && echo "; survived: $surv(reported: the scheduled campaign, with the test map, decides them)")"

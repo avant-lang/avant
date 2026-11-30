@@ -34,7 +34,9 @@
 #                  finding
 #
 # OUT/upload/ holds what the job uploads: the summary, the findings, every
-# step's log and each campaign's small result files (not the work trees).
+# step's log and each campaign's small result files (not the work trees),
+# gathered at every exit. The mutants' copy of the checkout is made outside
+# it (RUNNER_TEMP, else TMPDIR) and removed at the end.
 # OUT/findings/NAME.md is one finding each: its first line the issue's
 # title, the rest its body (the seed, the replay's output, the command that
 # reproduces it); an input it names is beside it (NAME.input), small enough
@@ -54,6 +56,25 @@ mkdir -p "$out/findings" || exit 2
 cpus=$(nproc 2> /dev/null || echo 2)
 sha=$(git rev-parse --short=12 HEAD 2> /dev/null)
 say() { echo "$1" >> "$out/summary.txt"; echo "scheduled: $1"; }
+# gather: what the job uploads, into OUT/upload, at every exit (a part that
+# could not run keeps its logs too).
+gather() {
+  mkdir -p "$out/upload"
+  cp -r "$out/summary.txt" "$out/findings" "$out/upload/" 2> /dev/null
+  mw=$(cat "$out/mutants-work.txt" 2> /dev/null)
+  for f in "$out"/*.log "$out"/gen/summary.txt "$out"/gen/results.tsv "$out"/chaos/summary.txt "$out"/chaos/runs.tsv "$out"/report.txt \
+    "$out"/campaign/results.tsv "$out"/atomic/results.tsv "$out"/fuzz/*/summary.tsv "$out"/soak-*/*.txt "$out"/soak-*/*.tsv; do
+    [ -f "$f" ] || continue
+    d=$out/upload/$(dirname "${f#"$out"/}"); mkdir -p "$d"; cp "$f" "$d/"
+  done
+  [ -n "$mw" ] && [ -f "$mw/results.tsv" ] && { mkdir -p "$out/upload/m"; cp "$mw/results.tsv" "$out/upload/m/"; }
+  [ -d "$out/gen/reduced" ] && cp -r "$out/gen/reduced" "$out/upload/gen/"
+  [ -d "$out/chaos/fail" ] && cp -r "$out/chaos/fail" "$out/upload/chaos/"
+  # the mutant compiler's copy is large and outside OUT: removed
+  [ -n "$mw" ] && rm -rf "$mw"
+  return 0
+}
+trap gather EXIT
 # finding NAME TITLE: the body from stdin.
 finding() { { echo "$2"; echo; echo "At commit \`$sha\` (scheduled campaign \`$part\`)."; echo; cat; } > "$out/findings/$1.md"; }
 # at_once N FUNC: FUNC runs for each word of $items, N at a time.
@@ -123,7 +144,11 @@ case "$part" in
         finding "$nm" "fuzz: the front end, $(basename "$f")"
     done ;;
   mutants)
-    m=$out/m; form=${scale:-full}
+    # The mutant compiler's copy of the checkout lies outside it (OUT may be
+    # inside, and the copy would hold itself): RUNNER_TEMP on CI, else TMPDIR.
+    m=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/avant-mutants-XXXXXX") || exit 1
+    echo "$m" > "$out/mutants-work.txt"
+    form=${scale:-full}
     if [ "$form" = quick ]; then
       map=$out/map; mkdir -p "$map/hits"; echo "tree: $(git rev-parse HEAD^{tree})" > "$map/MANIFEST"
       for tf in tests/cases/test_refusals.av tests/cases/test_errors.av tests/cases/test_type_messages.av tests/cases/test_diagnostics.av; do
@@ -201,14 +226,4 @@ case "$part" in
   *) echo "scheduled.sh: no part $part" >&2; exit 2 ;;
 esac
 say "scheduled $part: $(ls "$out"/findings/*.md 2> /dev/null | wc -l) findings"
-# What the job uploads.
-mkdir -p "$out/upload"
-cp -r "$out/summary.txt" "$out/findings" "$out/upload/" 2> /dev/null
-for f in "$out"/*.log "$out"/gen/summary.txt "$out"/gen/results.tsv "$out"/chaos/summary.txt "$out"/chaos/runs.tsv "$out"/m/results.tsv "$out"/report.txt \
-  "$out"/campaign/results.tsv "$out"/atomic/results.tsv "$out"/fuzz/*/summary.tsv "$out"/soak-*/*.txt "$out"/soak-*/*.tsv; do
-  [ -f "$f" ] || continue
-  d=$out/upload/$(dirname "${f#$out/}"); mkdir -p "$d"; cp "$f" "$d/"
-done
-[ -d "$out/gen/reduced" ] && cp -r "$out/gen/reduced" "$out/upload/gen/"
-[ -d "$out/chaos/fail" ] && cp -r "$out/chaos/fail" "$out/upload/chaos/"
 exit 0
