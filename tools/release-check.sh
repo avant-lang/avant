@@ -53,7 +53,10 @@
 #   plant           a tools/plant.sh campaign's OUT (results.tsv), one line
 #                   a campaign; NOTE `equivalent=P,Q` names plants whose
 #                   survival is written up as equivalent (left out of the
-#                   score)
+#                   score). A kind's numbers are its plants' over every
+#                   listed campaign that counts, each plant once as its
+#                   last listed run read it; the unplanted base row is not
+#                   a kind
 #   heap-matrix, heap-matrix-release
 #                   tools/heap-matrix.sh's OUT (summary.txt), bare and
 #                   --release
@@ -84,7 +87,9 @@
 #                   the release has (tests/fuzz/'s and the HTTP server's)
 #                   is read: one with no run that counts is not met
 #   fuzz-frontend   a tools/fuzz.sh frontend OUT (summary.txt), one line a
-#                   step
+#                   step; green when its findings are none (a step with
+#                   findings of several kinds, `findings hang=27 trap=7;`,
+#                   is read and red)
 #   http-diff       tools/http-seam.sh diff's output
 #   chaos           tools/chaos.sh's OUT (summary.txt)
 #   soak            a tools/soak.sh OUT (verdict.txt), NOTE `kind=K` for
@@ -354,15 +359,19 @@ def r_plant(run):
     kinds = {}
     for r in rows:
         w = r.split("\t")
-        if len(w) < 4:
+        # The campaign's unplanted base (`base base`) is not a plant.
+        if len(w) < 4 or not w[1] or w[1] == "base":
             continue
-        k = kinds.setdefault(w[1], {"killed": 0, "survived": [], "equivalent": 0})
+        k = kinds.setdefault(w[1], {"killed": 0, "survived": [], "equivalent": 0, "plants": {}})
         if w[0] in eq:
             k["equivalent"] += 1
+            k["plants"][w[0]] = "equivalent"
         elif w[3].startswith("killed-by"):
             k["killed"] += 1
+            k["plants"][w[0]] = "killed"
         else:
             k["survived"].append(w[0])
+            k["plants"][w[0]] = "survived"
     if not kinds:
         return False, "no results.tsv rows", {}
     shown = ", ".join("%s %d/%d" % (k, v["killed"], v["killed"] + len(v["survived"])) for k, v in sorted(kinds.items()))
@@ -483,7 +492,7 @@ def r_fuzz(run):
 
 def r_frontend(run):
     s = read(os.path.join(run["path"], "summary.txt")) or ""
-    m = re.search(r"jobs (\d+) seconds (\d+): (\d+) mutants.*findings (\S+?);", s)
+    m = re.search(r"jobs (\d+) seconds (\d+): (\d+) mutants.*findings ([^;]+);", s)
     if not m:
         return False, "no front-end summary", {}
     return m.group(4) == "none", m.group(0), {"cpu_s": int(m.group(1)) * int(m.group(2)), "mutants": int(m.group(3))}
@@ -897,17 +906,22 @@ def shown(r):
     return "missing" if r is None else r["read"] + (" (carried)" if r["carried"] else "")
 criterion("E5", "every cell green in every mode, bare and --release", "bare: %s; --release: %s" % (shown(r1), shown(r2)), m1 and m2)
 
-kinds, carried_k = {}, set()
+# A kind's numbers are its plants' over every listed campaign that counts,
+# each plant once, as its last listed run read it.
+plants = {}
 for r in runs:
     if r["inst"] == "plant":
         for kind, v in r["facts"].get("kinds", {}).items():
             ok, how = good_key(r, kind)
             if ok:
-                kinds[kind] = v
-                if how:
-                    carried_k.add(kind)
-                else:
-                    carried_k.discard(kind)
+                for pid, state in v["plants"].items():
+                    plants.setdefault(kind, {})[pid] = (state, bool(how))
+kinds, carried_k = {}, set()
+for kind, ps_ in plants.items():
+    states = [st for st, _ in ps_.values()]
+    kinds[kind] = {"killed": states.count("killed"), "survived": [pid for pid, (st, _) in ps_.items() if st == "survived"]}
+    if any(c for _, c in ps_.values()):
+        carried_k.add(kind)
 # Every kind tools/plant.sh plants; a kind without a run on this tree's
 # code is not met.
 PLANT_KINDS = ["atomic", "barrier", "card", "emitter", "moved", "overwrite", "root", "scope"]

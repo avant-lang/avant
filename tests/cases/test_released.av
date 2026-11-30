@@ -198,11 +198,35 @@ fn test_release_check_gen(c: Checks, root: String, dir: String) {
   c.expect(out.contains("; open 0 (closed by a later run: 77)"), "release-check: a gen-seed run that agrees closes a refused seed")
 }
 
+// The planted-defect campaigns and the front-end fuzzer: two campaigns on
+// this code, each with its unplanted base row; the first kills barrier.a
+// and not barrier.b, the second kills barrier.b and barrier.c. The kind
+// is the three plants (3 of 3: barrier.b as the later run read it), and
+// base is no kind. A front-end step with findings of two kinds is read
+// (red), not left unread.
+fn test_release_check_plant(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  ev = "${dir}/rcp"
+  base = "base\tbase\t-:0\tsurvived\t1\tquick=green(1s)\n"
+  put("${ev}/p1/results.tsv", "${base}barrier.a\tbarrier\truntime/a.c:1\tkilled-by=quick\t1\tquick=red(1s)\nbarrier.b\tbarrier\truntime/a.c:2\tsurvived\t1\tquick=green(1s)\n")
+  put("${ev}/p2/results.tsv", "${base}barrier.b\tbarrier\truntime/a.c:2\tkilled-by=matrix\t1\tmatrix=red(1s)\nbarrier.c\tbarrier\truntime/a.c:3\tkilled-by=quick\t1\tquick=red(1s)\n")
+  put("${ev}/fe/summary.txt", "seed 1 jobs 2 seconds 570: 100 mutants, 120 runs, 1.0 mutants/s, corpus 3 files; findings hang=2 trap=1; unique 2\n")
+  out = rc_run(c, root, ev, head, "plant ${head} p1\nplant ${head} p2\nfuzz-frontend ${head} fe\n")
+  c.expect(out.contains("barrier 3/3 (100.0%)"), "release-check: a plant kind's numbers are every campaign's plants, each once")
+  c.expect(!out.contains("base 0/1") && !out.contains("base 1/1"), "release-check: the unplanted base row is not a kind")
+  c.expect(out.contains("| **red** | jobs 2 seconds 570: 100 mutants, 120 runs, 1.0 mutants/s, corpus 3 files; findings hang=2 trap=1; |"), "release-check: a front-end step with two kinds of finding is read")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_released.av")
   test_release_check(c, avant_test_root(), scratch_dir())
   test_release_check_fuzz(c, avant_test_root(), scratch_dir())
   test_release_check_gen(c, avant_test_root(), scratch_dir())
+  test_release_check_plant(c, avant_test_root(), scratch_dir())
   if compiler = process.env("AVANT_COMPILER") {
     test_released(c, compiler, avant_test_root(), scratch_dir())
   } else {
