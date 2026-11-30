@@ -9,6 +9,9 @@
 #   sh tools/plant.sh run ID OUT [DETECTORS]  the plant built and checked
 #   sh tools/plant.sh campaign OUT [KIND...]  every plant of the kinds, and the totals
 #   sh tools/plant.sh totals OUT              the totals of OUT/results.tsv again
+#   sh tools/plant.sh reread OUT/ID...        a plant's passes over test files
+#                                             read again by the cut's rule
+#                                             below, its files only read
 #
 # A plant is one edit of one line of the runtime or the compiler, made in a
 # copy (the checkout is never touched): a barrier call removed, a root
@@ -142,21 +145,53 @@
 #              --modes PLANT_MATRIX_CF_MODES (default stress,verify,plain).
 #   gc-MODE    the collector's test files (PLANT_GC_FILES, default every
 #              tests/cases/test_gc*.av, test_heap, test_heap_waits, test_safepoints,
-#              test_hash_keyed and test_tasks) run by `COMPILER test --jobs J`
-#              from base/ under one mode, with tools/suite-limit.sh's limit cut to
-#              PLANT_FILE_LIMIT (default 300 s; 0: no cut; a plant that makes a
-#              file spin is killed at the cut):
+#              test_hash_keyed and test_tasks) run from base/ under one
+#              mode, each file by its own `COMPILER test --jobs 1
+#              --file-limit CUT FILE`, J at a time, with its own cut:
 #              gc-verify (AVANT_GC_VERIFY=1), gc-stress (AVANT_GC_STRESS=1),
 #              gc-plain, gc-young (AVANT_YOUNG_MB=1), gc-nursery
 #              (AVANT_NURSERY=0); a failing file kills. gc-files is the
 #              modes of PLANT_MODES (default verify,stress,plain,young,nursery)
-#              in that order. Each file's verdict and time go to
-#              OUT/ID/gc-files-each.tsv. The run as a whole is bounded
-#              only against a hang (the cut times the rounds of J files it
-#              takes, and two minutes): a run past that bound with no file
-#              failed is no verdict (`timeout` in verdicts.tsv: a loaded
-#              machine, not the plant), run again by the next run of the
-#              plant, never a kill; own-tests the same.
+#              in that order. Each file's row goes to
+#              OUT/ID/gc-files-each.tsv: the mode, the file, its outcome,
+#              its wall and CPU seconds, its cut and the cut's rule.
+#              A file's cut: a planted defect can make a program spin, so
+#              a plant's files are cut far below the suite's limit, by CPU
+#              time; but a file slow by the machine's load alone meets a
+#              fixed cut too (the collector's slowest files under the
+#              stress mode used more than 300 CPU seconds at a load of 100
+#              to 125), and a stop the load made says nothing of the plant.
+#              So the cut is the base's own: PLANT_CUT_TIMES (3) times the
+#              CPU seconds the unplanted base's run of the same file in the
+#              same mode used in this campaign (OUT/base, which `campaign`
+#              runs first for each gc-MODE of its list, at the suite's own
+#              limit), never below PLANT_CUT_FLOOR (60 s); a file stopped
+#              for its CPU at that cut used three times the base's and is a
+#              kill (`spun`). Why three: CPU time moves with the load far
+#              less than wall time, the base is measured on the same
+#              machine in the same campaign, and a spinning program passes
+#              any multiple, so a wide margin costs a spin only minutes;
+#              the floor keeps a file of seconds from being cut by its
+#              compile's swing. With no such measure (no base in OUT,
+#              the base's file failed or was stopped itself: a cut on
+#              both) the cut is
+#              PLANT_FILE_LIMIT (default 300 s; 0: the suite's limit), and
+#              where the multiple is past the suite's limit the cut is that
+#              limit; a stop by either is no verdict (`cut`). A stop by
+#              the harness's stall rule (no CPU used and no process started
+#              or ended for 300 s, or the cut if less: `stall`), by the
+#              clock (four times the cut: `wall`) or by the tool's own
+#              bound on the file's run (`bound`) is no verdict at any cut:
+#              a file that waits did not spin, and the clock is the load's
+#              (so a plant that only deadlocks a file reads no verdict
+#              there, never survived).
+#              A failed check is a kill. A pass with a kill is red; with
+#              none but a file with no verdict it is no verdict (`timeout`
+#              in verdicts.tsv), run again by the next run of the plant,
+#              never a kill; own-tests the same (its rows in
+#              own-files-each.tsv, its cuts from the base's rows of the
+#              same file and mode in either file: a base run with
+#              PLANT_BASE_UNIT measures them).
 #   gen        sh tools/gen-diff.sh 100 5000 OUT/ID/gen (PLANT_GEN_N,
 #              PLANT_GEN_SEED) with GEN_COMPILER, GEN_REDUCE=0 and GEN_JOBS;
 #              a disagreement kills; with PLANT_GEN_KINDS (a comma list of kinds) it
@@ -173,7 +208,8 @@
 #              hash files, ...; a collector unit or an emitter plant
 #              test_gc, test_safepoints, test_closures) under
 #              AVANT_GC_STRESS=1, then AVANT_GC_VERIFY=1, then plain
-#              (PLANT_OWN_MODES); the first red pass kills. With the default
+#              (PLANT_OWN_MODES), each file cut as gc-MODE's are; the first
+#              red pass kills. With the default
 #              list it is the second check of every plant; alone it confirms a
 #              survivor (run ID OUT own-tests; on the base, ID base with
 #              PLANT_BASE_UNIT=runtime/avant_x.c). A plant only it kills is a
@@ -182,7 +218,9 @@
 # The test harness runs a file's own programs beside it, so a detector
 # uses about twice J's CPUs.
 #
-# campaign OUT [KIND...] runs every site of the kinds (default all) that
+# campaign OUT [KIND...] first runs the base's pass of each gc-MODE in its
+# list that OUT/base has no verdict of (each a runner call: the cuts'
+# measures), then every site of the kinds (default all) that
 # OUT/results.tsv has no line for yet (so a stopped campaign resumes),
 # PLANT_PAR plants at a time (default 2); PLANT_IDS (a space list) keeps only
 # those sites, in its order; after PLANT_DEADLINE (HH:MM) no plant starts. Each plant's build and each of its
@@ -210,8 +248,9 @@
 # gc-verify 161 s, gc-stress 378 s, gc-plain 126 s, gc-young 109 s,
 # gc-nursery 35 s, gen 169 s. A plant killed by quick-matrix,
 # own-tests or gen took a median 28 s, a survivor 62 s. A planted defect
-# can make a program spin: PLANT_FILE_LIMIT and the matrix's 900 s limit
-# stop it, and the stop counts as a kill. Every run's output is capped at
+# can make a program spin: a file's cut (above) and the matrix's 900 s
+# limit stop it; the matrix's stop counts as a kill, a file's only at the
+# base's multiple. Every run's output is capped at
 # 20 MB a log. Stdin is /dev/null for every command the tool starts.
 set -eu
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
