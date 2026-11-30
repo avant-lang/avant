@@ -53,7 +53,10 @@
 #   plant           a tools/plant.sh campaign's OUT (results.tsv), one line
 #                   a campaign; NOTE `equivalent=P,Q` names plants whose
 #                   survival is written up as equivalent (left out of the
-#                   score)
+#                   score). A kind's numbers are its plants' over every
+#                   listed campaign that counts, each plant once as its
+#                   last listed run read it; the unplanted base row is not
+#                   a kind
 #   heap-matrix, heap-matrix-release
 #                   tools/heap-matrix.sh's OUT (summary.txt), bare and
 #                   --release
@@ -63,16 +66,30 @@
 #   gen             a directory of tools/gen-diff.sh runs (every
 #                   summary.txt below it, added up)
 #   gen-seed        a tools/gen-diff.sh run of one seed the corpus left
-#                   open, NOTE `seed=N`: it closes that seed when it agrees
+#                   open (a disagreement, a refusal or a program that did
+#                   not compile, as its summary's not-agreeing rows name
+#                   it), NOTE `seed=N`: it closes that seed when it agrees
 #   fuzz            a tools/fuzz.sh OUT (summary.tsv), or a directory of the
 #                   libFuzzer logs tools/http-seam.sh fuzz runs leave
 #                   (TARGET-rN.log); added up by target: its CPU-hours,
 #                   crashes and plateau by edges (the time since the run
 #                   that last raised the most edges found its last new
 #                   coverage; the features of a parser written in Avant
-#                   are not in the summary)
+#                   are not in the summary). A crash is open when a run on
+#                   the release's code has it (made on it, carried with its
+#                   files unchanged, or a confirmation run); a carried
+#                   run's crash that the target's confirmation on the
+#                   release's code does not have again is printed as found
+#                   and fixed. Slow units (summary.tsv's slow column) are
+#                   printed beside and never count as crashes; a summary
+#                   without that column is read by kind from the files of
+#                   OUT/TARGET/crashes/ where they are there. Every target
+#                   the release has (tests/fuzz/'s and the HTTP server's)
+#                   is read: one with no run that counts is not met
 #   fuzz-frontend   a tools/fuzz.sh frontend OUT (summary.txt), one line a
-#                   step
+#                   step; green when its findings are none (a step with
+#                   findings of several kinds, `findings hang=27 trap=7;`,
+#                   is read and red)
 #   http-diff       tools/http-seam.sh diff's output
 #   chaos           tools/chaos.sh's OUT (summary.txt)
 #   soak            a tools/soak.sh OUT (verdict.txt), NOTE `kind=K` for
@@ -342,15 +359,19 @@ def r_plant(run):
     kinds = {}
     for r in rows:
         w = r.split("\t")
-        if len(w) < 4:
+        # The campaign's unplanted base (`base base`) is not a plant.
+        if len(w) < 4 or not w[1] or w[1] == "base":
             continue
-        k = kinds.setdefault(w[1], {"killed": 0, "survived": [], "equivalent": 0})
+        k = kinds.setdefault(w[1], {"killed": 0, "survived": [], "equivalent": 0, "plants": {}})
         if w[0] in eq:
             k["equivalent"] += 1
+            k["plants"][w[0]] = "equivalent"
         elif w[3].startswith("killed-by"):
             k["killed"] += 1
+            k["plants"][w[0]] = "killed"
         else:
             k["survived"].append(w[0])
+            k["plants"][w[0]] = "survived"
     if not kinds:
         return False, "no results.tsv rows", {}
     shown = ", ".join("%s %d/%d" % (k, v["killed"], v["killed"] + len(v["survived"])) for k, v in sorted(kinds.items()))
@@ -399,10 +420,13 @@ def r_gen(run):
             tot[k] += int(mm.group(1)) if mm else 0
         mm = re.search(r"^(\d+)\ttasks$", s, re.M)
         tot["tasks"] += int(mm.group(1)) if mm else 0
+        # A seed left open: a disagreement's report line, or a row of the
+        # summary's "not agreeing" list (refused, not compiled, disagree).
         open_seeds += re.findall(r"NOT AGREE (\d+)", s)
+        open_seeds += re.findall(r"^(\d+)\t(?:refused|compile-failed|disagree)\t", s, re.M)
     if not tot["programs"]:
         return False, "no gen-diff summary below it", {}
-    tot["open_seeds"] = open_seeds
+    tot["open_seeds"] = sorted(set(open_seeds))
     line = "%(programs)d programs: %(agree)d agree, %(disagree)d disagree, %(refused)d refused, %(compile-failed)d not compiled; %(tasks)d with tasks" % tot
     return True, line, tot
 
@@ -424,12 +448,19 @@ def libfuzzer_logs(p):
         s = read(f) or ""
         done = re.findall(r"#(\d+)\s+DONE\s+cov: (\d+) ft: (\d+).*?exec/s: (\d+)", s)
         crashes = len(re.findall(r"==\d+==ERROR|deadly signal|SUMMARY: \w+Sanitizer", s))
+        slow = len(re.findall(r"Test unit written to \S*slow-unit-", s))
         if not done:
             continue
         execs, cov, ft, rate = (int(x) for x in done[-1])
         recs.append({"target": os.path.basename(f).rsplit("-r", 1)[0], "seconds": str(execs / rate if rate else 0),
-                     "edges": str(cov), "features": str(ft), "crashes": str(crashes), "plateau_s": "0"})
+                     "edges": str(cov), "features": str(ft), "crashes": str(crashes), "slow": str(slow), "plateau_s": "0"})
     return recs
+
+def crash_files(d):
+    """(crashes, slow units) among the inputs libFuzzer wrote into D."""
+    names = [n for n in os.listdir(d) if not n.endswith(".log")]
+    slow = len([n for n in names if n.startswith("slow-unit-")])
+    return len(names) - slow, slow
 
 def r_fuzz(run):
     p = run["path"]
@@ -441,11 +472,27 @@ def r_fuzz(run):
         return False, "no summary.tsv rows", {}
     head = rows[0].split("\t")
     recs = [dict(zip(head, r.split("\t"))) for r in rows[1:] if r.strip()]
+    if "slow" not in head:
+        # A summary written before slow units were counted apart: each row's
+        # crashes are every file of OUT/TARGET/crashes/ at its end, slow
+        # units among them and an earlier run's again. Where that directory
+        # is there, its files give the target's counts by kind, on its last
+        # row; the summary's own counts otherwise.
+        base = p if os.path.isdir(p) else os.path.dirname(p)
+        for tg in sorted(set(x.get("target", "?") for x in recs)):
+            d = os.path.join(base, tg, "crashes")
+            if not os.path.isdir(d):
+                continue
+            trs = [x for x in recs if x.get("target") == tg]
+            for x in trs:
+                x["crashes"], x["slow"] = "0", "0"
+            c, sl = crash_files(d)
+            trs[-1]["crashes"], trs[-1]["slow"] = str(c), str(sl)
     return True, "%d runs" % len(recs), {"rows": recs}
 
 def r_frontend(run):
     s = read(os.path.join(run["path"], "summary.txt")) or ""
-    m = re.search(r"jobs (\d+) seconds (\d+): (\d+) mutants.*findings (\S+?);", s)
+    m = re.search(r"jobs (\d+) seconds (\d+): (\d+) mutants.*findings ([^;]+);", s)
     if not m:
         return False, "no front-end summary", {}
     return m.group(4) == "none", m.group(0), {"cpu_s": int(m.group(1)) * int(m.group(2)), "mutants": int(m.group(3))}
@@ -659,6 +706,7 @@ for r in runs:
               and c["notes"].get("run", label(r)) == label(r) and confirms_key(c, key) and confirm_here(c, key)]
         if cs:
             r["keys"][key] = (True, "carried from %s, confirmed by %s" % (r["commit"][:8], label(cs[-1])))
+            r.setdefault("confirmed", set()).add(key)
         else:
             shown = ", ".join(changed[:3]) + (" ..." if len(changed) > 3 else "")
             r["keys"][key] = (False, "needs a confirmation run (%d of the files it reads changed: %s)" % (len(changed), shown))
@@ -751,24 +799,64 @@ t, rt = okrun("san-thread")
 criterion("E2", "0 unannotated ThreadSanitizer reports", rt["read"] if rt else "missing", t)
 
 # E3: fuzzing by target, the front end, the replay, the HTTP differential.
-targets, carried_t = {}, set()
+# A crash is open when a run on the release's code has it: a run made on
+# it, a carried run whose files are unchanged, a confirmation run. A
+# carried run's crash that its target's confirmation on the release's
+# code does not have again was found and fixed: printed, not counted
+# against the bar. Slow units (an input slower than libFuzzer's
+# -report_slow_units that did not fail) are printed beside, never counted.
+def num(rec, k):
+    try:
+        return float(rec.get(k, "0") or 0)
+    except ValueError:
+        return 0.0
+targets, carried_t, found = {}, set(), {}
+def tally(tg):
+    return found.setdefault(tg, {"open": 0, "fixed": 0, "slow": 0})
 for r in runs:
     if r["inst"] == "fuzz":
         for rec in r["facts"].get("rows", []):
-            ok, how = good_key(r, rec.get("target", "?"))
+            tg = rec.get("target", "?")
+            ok, how = good_key(r, tg)
             if ok:
-                targets.setdefault(rec.get("target", "?"), []).append(rec)
+                targets.setdefault(tg, []).append(rec)
                 if how:
-                    carried_t.add(rec.get("target", "?"))
+                    carried_t.add(tg)
+                t = tally(tg)
+                t["fixed" if tg in r.get("confirmed", ()) else "open"] += num(rec, "crashes")
+                t["slow"] += num(rec, "slow")
+    elif r["inst"] == "confirm" and r["notes"].get("of") == "fuzz" and r["green"] and r["named_ok"]:
+        for rec in r["facts"].get("rows", []):
+            tg = rec.get("target", "?")
+            if r["notes"].get("key") in (None, tg) and confirm_here(r, tg):
+                tally(tg)["open"] += num(rec, "crashes")
+                tally(tg)["slow"] += num(rec, "slow")
+# Every target the release has (tests/fuzz/'s and the HTTP server's): one
+# with no run that counts is not met, not left out.
+known = set(HTTP_TARGETS)
+for n in git("ls-tree", "-r", "--name-only", tree_id, "tests/fuzz").stdout.split():
+    m = re.match(r"tests/fuzz/(.+)/target\.av$", n)
+    if m:
+        known.add(m.group(1))
 e3, parts = True, []
-def num(rec, k):
-    try:
-        return float(rec.get(k, "0"))
-    except ValueError:
-        return 0.0
-for tg, recs in sorted(targets.items()):
+def crash_words(tg):
+    t = found.get(tg, {"open": 0, "fixed": 0, "slow": 0})
+    w = ""
+    if t["open"]:
+        w += ", %d crash%s" % (t["open"], "" if t["open"] == 1 else "es")
+    if t["fixed"]:
+        w += ", %d found and fixed (not again on this code)" % t["fixed"]
+    if t["slow"]:
+        w += ", %d slow unit%s" % (t["slow"], "" if t["slow"] == 1 else "s")
+    return w, t["open"]
+for tg in sorted(known | set(targets)):
+    recs = targets.get(tg)
+    if not recs:
+        e3 = False
+        parts.append("%s: no run that counts%s" % (tg, crash_words(tg)[0]))
+        continue
     cpu_h = sum(num(x, "seconds") for x in recs) / 3600
-    crashes = sum(num(x, "crashes") for x in recs)
+    words, crashes = crash_words(tg)
     # The plateau, by edges: the time since the run that last raised the
     # campaign's most edges found its last new coverage (each run starts
     # from the checked-in corpus, so a later run that only finds the same
@@ -784,8 +872,8 @@ for tg, recs in sorted(targets.items()):
     need = 4.0 if http else 2.0
     ok = cpu_h >= need and crashes == 0 and (http or plateau >= 1800)
     e3 = e3 and ok
-    parts.append("%s %.2f h%s%s%s" % (tg, cpu_h, "" if http else ", plateau %d s" % plateau, ", %d crashes" % crashes if crashes else "", " (carried)" if tg in carried_t else ""))
-if not targets:
+    parts.append("%s %.2f h%s%s%s" % (tg, cpu_h, "" if http else ", plateau %d s" % plateau, words, " (carried)" if tg in carried_t else ""))
+if not targets and not known:
     e3 = False
     parts.append("no fuzz campaign")
 fe = [r for r in runs if r["inst"] == "fuzz-frontend" and r["ok"]]
@@ -818,17 +906,22 @@ def shown(r):
     return "missing" if r is None else r["read"] + (" (carried)" if r["carried"] else "")
 criterion("E5", "every cell green in every mode, bare and --release", "bare: %s; --release: %s" % (shown(r1), shown(r2)), m1 and m2)
 
-kinds, carried_k = {}, set()
+# A kind's numbers are its plants' over every listed campaign that counts,
+# each plant once, as its last listed run read it.
+plants = {}
 for r in runs:
     if r["inst"] == "plant":
         for kind, v in r["facts"].get("kinds", {}).items():
             ok, how = good_key(r, kind)
             if ok:
-                kinds[kind] = v
-                if how:
-                    carried_k.add(kind)
-                else:
-                    carried_k.discard(kind)
+                for pid, state in v["plants"].items():
+                    plants.setdefault(kind, {})[pid] = (state, bool(how))
+kinds, carried_k = {}, set()
+for kind, ps_ in plants.items():
+    states = [st for st, _ in ps_.values()]
+    kinds[kind] = {"killed": states.count("killed"), "survived": [pid for pid, (st, _) in ps_.items() if st == "survived"]}
+    if any(c for _, c in ps_.values()):
+        carried_k.add(kind)
 # Every kind tools/plant.sh plants; a kind without a run on this tree's
 # code is not met.
 PLANT_KINDS = ["atomic", "barrier", "card", "emitter", "moved", "overwrite", "root", "scope"]

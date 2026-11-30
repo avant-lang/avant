@@ -119,7 +119,7 @@ case "$part" in
     mkdir -p "$out/fuzz"
     at_once "$cpus" fz_std
     for t in $items; do
-      row=$(tail -n 1 "$out/fuzz/$t/summary.tsv" 2> /dev/null | cut -f 3-12 | tr '\t' ' ')
+      row=$(tail -n 1 "$out/fuzz/$t/summary.tsv" 2> /dev/null | cut -f 3-13 | tr '\t' ' ')
       say "$t: $s s; ${row:-no summary row (fuzz-$t.log)}"
       # shellcheck disable=SC2046
       replay "$t" "$out/fuzz/$t/$t/target" $(ls "$out/fuzz/$t/$t/crashes/"* 2> /dev/null)

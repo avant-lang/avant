@@ -120,9 +120,113 @@ fn test_release_check(c: Checks, root: String, dir: String) {
   }
 }
 
+// The commits the release check's cases use: this checkout's head and its
+// first commit (a run made there reads files that changed since); none
+// when the tree is not a git checkout or has one commit.
+fn rc_commits(root: String, dir: String): Array(String) {
+  if (run_out("/usr/bin/git", ["-C", root, "rev-parse", "HEAD"], "${dir}/rcc-head.log") ?? -1) != 0 {
+    return []
+  }
+  head = (fs.read("${dir}/rcc-head.log") ?? "").strip()
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-list", "--max-parents=0", "HEAD"], "${dir}/rcc-first.log")
+  first = (fs.read("${dir}/rcc-first.log") ?? "").strip().split("\n")[0]
+  if first.size == 0 || first == head {
+    return []
+  }
+  [head, first]
+}
+
+// A file of the made-up evidence, its directory made first.
+fn put(path: String, text: String) {
+  cut = path.last_index_of("/") ?? 0
+  _ = fs.make_dir(path[..cut])
+  _ = fs.write(path, text)
+}
+
+// The release check runs EVIDENCE's lines (written into DIR) for this
+// checkout's head; its criteria.md and instruments.md, joined.
+fn rc_run(c: Checks, root: String, ev: String, head: String, lines: String): String {
+  put("${ev}/evidence.txt", "# made up by the test\n${lines}")
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log") ?? -1
+  crit = fs.read("${ev}/out/criteria.md") ?? ""
+  c.expect(crit.size > 0, "release-check ran (${ev}/check.log: ${fs.read("${ev}/check.log") ?? "no log"})")
+  crit + (fs.read("${ev}/out/instruments.md") ?? "")
+}
+
+// Fuzz crashes and slow units: a campaign made on other code (its summary
+// from before slow units were counted apart, its crashes/ directory beside
+// it) with a crash in json and two slow units in regex, each target
+// confirmed on this code (json without a crash, regex with one slow unit),
+// and a run on this code with a crash in base64. The json crash was found
+// and fixed, the slow units are printed beside, the base64 crash is open.
+fn test_release_check_fuzz(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  first = cs[1]
+  ev = "${dir}/rcf"
+  old_head = "target\tmode\tseconds\tinputs\tper_s\tedges\tfeatures\tcorpus\tcrashes\tlast_new_s\tplateau_s\trss_mb\tstatus\n"
+  new_head = "target\tmode\tseconds\tinputs\tper_s\tedges\tfeatures\tcorpus\tcrashes\tslow\tlast_new_s\tplateau_s\trss_mb\tstatus\n"
+  put("${ev}/fzold/summary.tsv", "${old_head}json\tplain\t7200\t1000\t1\t50\t60\t5\t1\t100\t7100\t100\tcrash\nregex\tplain\t7200\t1000\t1\t50\t60\t5\t2\t100\t7100\t100\tcrash\n")
+  put("${ev}/fzold/json/crashes/crash-1", "x")
+  put("${ev}/fzold/regex/crashes/slow-unit-1", "x")
+  put("${ev}/fzold/regex/crashes/slow-unit-2", "y")
+  put("${ev}/fznew/summary.tsv", "${new_head}base64\tplain\t7200\t1000\t1\t50\t60\t5\t1\t0\t100\t7100\t100\tcrash\n")
+  put("${ev}/cjson/summary.tsv", "${new_head}json\tplain\t600\t100\t1\t50\t60\t5\t0\t0\t10\t590\t100\tok\n")
+  put("${ev}/cregex/summary.tsv", "${new_head}regex\tplain\t600\t100\t1\t50\t60\t5\t0\t1\t10\t590\t100\tslow\n")
+  out = rc_run(c, root, ev, head, "fuzz ${first} fzold\nfuzz ${head} fznew\nconfirm ${head} cjson of=fuzz key=json\nconfirm ${head} cregex of=fuzz key=regex\n")
+  c.expect(out.contains("json 2.00 h, plateau 7100 s, 1 found and fixed (not again on this code) (carried)"), "release-check: a carried crash its confirmation does not have again is found and fixed")
+  c.expect(out.contains("regex 2.00 h, plateau 7100 s, 3 slow units (carried)"), "release-check: slow units are printed beside, not counted as crashes")
+  c.expect(out.contains("base64 2.00 h, plateau 7100 s, 1 crash; "), "release-check: a crash on this code is open")
+  c.expect(out.contains("zlib: no run that counts") && out.contains("request: no run that counts"), "release-check: a fuzz target with no run that counts reads not met, it does not drop out")
+}
+
+// The generator's corpus: one refused program (the summary's not-agreeing
+// row) and a run of that seed on this code that agrees, which closes it.
+fn test_release_check_gen(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  ev = "${dir}/rcg"
+  put("${ev}/corpus/s1/summary.txt", "programs 3 (seeds 75..77), 2 jobs, 10 ms\nagree 2\nrefused 1\ncompile-failed 0\ndisagree 0\n2\ttasks\n-- not agreeing\n77\trefused\terror[E4001]: unknown name new\n")
+  put("${ev}/seed77/summary.txt", "programs 1 (seeds 77..77), 1 jobs, 10 ms\nagree 1\nrefused 0\ncompile-failed 0\ndisagree 0\n")
+  out = rc_run(c, root, ev, head, "gen ${head} corpus\ngen-seed ${head} seed77 seed=77\n")
+  c.expect(out.contains("; open 0 (closed by a later run: 77)"), "release-check: a gen-seed run that agrees closes a refused seed")
+}
+
+// The planted-defect campaigns and the front-end fuzzer: two campaigns on
+// this code, each with its unplanted base row; the first kills barrier.a
+// and not barrier.b, the second kills barrier.b and barrier.c. The kind
+// is the three plants (3 of 3: barrier.b as the later run read it), and
+// base is no kind. A front-end step with findings of two kinds is read
+// (red), not left unread.
+fn test_release_check_plant(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  ev = "${dir}/rcp"
+  base = "base\tbase\t-:0\tsurvived\t1\tquick=green(1s)\n"
+  put("${ev}/p1/results.tsv", "${base}barrier.a\tbarrier\truntime/a.c:1\tkilled-by=quick\t1\tquick=red(1s)\nbarrier.b\tbarrier\truntime/a.c:2\tsurvived\t1\tquick=green(1s)\n")
+  put("${ev}/p2/results.tsv", "${base}barrier.b\tbarrier\truntime/a.c:2\tkilled-by=matrix\t1\tmatrix=red(1s)\nbarrier.c\tbarrier\truntime/a.c:3\tkilled-by=quick\t1\tquick=red(1s)\n")
+  put("${ev}/fe/summary.txt", "seed 1 jobs 2 seconds 570: 100 mutants, 120 runs, 1.0 mutants/s, corpus 3 files; findings hang=2 trap=1; unique 2\n")
+  out = rc_run(c, root, ev, head, "plant ${head} p1\nplant ${head} p2\nfuzz-frontend ${head} fe\n")
+  c.expect(out.contains("barrier 3/3 (100.0%)"), "release-check: a plant kind's numbers are every campaign's plants, each once")
+  c.expect(!out.contains("base 0/1") && !out.contains("base 1/1"), "release-check: the unplanted base row is not a kind")
+  c.expect(out.contains("| **red** | jobs 2 seconds 570: 100 mutants, 120 runs, 1.0 mutants/s, corpus 3 files; findings hang=2 trap=1; |"), "release-check: a front-end step with two kinds of finding is read")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_released.av")
   test_release_check(c, avant_test_root(), scratch_dir())
+  test_release_check_fuzz(c, avant_test_root(), scratch_dir())
+  test_release_check_gen(c, avant_test_root(), scratch_dir())
+  test_release_check_plant(c, avant_test_root(), scratch_dir())
   if compiler = process.env("AVANT_COMPILER") {
     test_released(c, compiler, avant_test_root(), scratch_dir())
   } else {

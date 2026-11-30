@@ -29,19 +29,28 @@
 #                             ran (it is reused while runtime/ is unchanged)
 #   OUT/TARGET/target         the fuzzing binary
 #   OUT/TARGET/corpus/        the inputs libFuzzer kept (new coverage)
-#   OUT/TARGET/crashes/       crash-*, timeout-*, oom-*: each input that
-#                             failed, replayable by `target FILE`
+#   OUT/TARGET/crashes/       crash-*, timeout-*, oom-*, leak-*: each
+#                             input that failed; slow-unit-*: each input
+#                             slower than libFuzzer's -report_slow_units
+#                             (10 s by default) that did not fail; each
+#                             replayable by `target FILE`
 #   OUT/TARGET/log-MODE.txt   libFuzzer's output, each line prefixed by the
 #                             seconds since the start
 #   OUT/summary.tsv           one row per run: target, mode, seconds,
 #                             inputs run, inputs a second, edges (cov),
-#                             features (ft), corpus files, crashes, the
-#                             second of the last new edge, plateau seconds
-#                             (no new edge since), peak RSS MB, status
+#                             features (ft), corpus files, crashes, slow
+#                             units, the second of the last new edge,
+#                             plateau seconds (no new edge since), peak RSS
+#                             MB, status (ok, slow or crash)
 #
 # A property that fails, a trap, an AddressSanitizer report, an input
 # slower than FUZZ_TIMEOUT seconds or a process over FUZZ_RSS_MB is a
-# crash; the status is 1 when OUT/TARGET/crashes/ is not empty.
+# crash. An input libFuzzer writes as a slow unit ran to its end without
+# failing: it is counted apart and does not fail the run. A row counts the
+# files this run wrote into OUT/TARGET/crashes/ (a later run into the same
+# OUT does not count an earlier one's again); the status is 1 when this
+# run wrote a crash, timeout, oom or leak input or libFuzzer reported an
+# error.
 #
 # --minimize runs libFuzzer's merge over OUT/TARGET/corpus and the
 # checked-in corpus into a fresh directory that replaces
@@ -216,6 +225,9 @@ EOF
 fi
 
 log=$w/log-$mode.txt
+# The files crashes/ held before this run: the row counts only the new ones.
+before=$w/crashes-before.txt
+ls "$w/crashes" > "$before"
 # shellcheck disable=SC2086
 (cd "$w" && env $mode_env ./target -max_total_time="$secs" -timeout="${FUZZ_TIMEOUT:-10}" \
   -rss_limit_mb="${FUZZ_RSS_MB:-2048}" -max_len="${FUZZ_MAX_LEN:-4096}" -print_final_stats=1 \
@@ -227,9 +239,9 @@ for line in sys.stdin.buffer:
     sys.stdout.buffer.write(b"%.1f " % (time.monotonic() - t0) + line[:4000])
 ' > "$log"
 rc=$(sed -n 's/^.* ==[0-9]*== ERROR: libFuzzer: .*$/1/p' "$log" | head -1)
-python3 -I - "$log" "$target" "$mode" "$secs" "$w/corpus" "$w/crashes" "$out/summary.tsv" <<'EOF'
+python3 -I - "$log" "$target" "$mode" "$secs" "$w/corpus" "$w/crashes" "$out/summary.tsv" "$before" <<'EOF'
 import os, re, sys
-log, target, mode, secs, corpus, crashes, summary = sys.argv[1:]
+log, target, mode, secs, corpus, crashes, summary, before = sys.argv[1:]
 last_new = 0.0
 cov = ft = 0
 execs = rate = rss = 0
@@ -259,16 +271,23 @@ for line in open(log, errors="replace"):
     if m:
         rss = int(m.group(1))
 ncorpus = len(os.listdir(corpus))
-ncrash = len(os.listdir(crashes))
-status = "crash" if ncrash else "ok"
+old = set(open(before).read().split())
+fresh = [n for n in os.listdir(crashes) if n not in old]
+nslow = len([n for n in fresh if n.startswith("slow-unit-")])
+ncrash = len(fresh) - nslow
+status = "crash" if ncrash else "slow" if nslow else "ok"
 new = not os.path.exists(summary)
 with open(summary, "a") as f:
     if new:
-        f.write("target\tmode\tseconds\tinputs\tper_s\tedges\tfeatures\tcorpus\tcrashes\tlast_new_s\tplateau_s\trss_mb\tstatus\n")
-    f.write("%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.0f\t%.0f\t%d\t%s\n" % (target, mode, secs, execs, rate, cov, ft, ncorpus, ncrash, last_new, end - last_new, rss, status))
-print("%s %s: %d inputs (%d/s), %d edges, %d features, corpus %d, crashes %d, last new edge at %.0f s (plateau %.0f s), peak %d MB" % (target, mode, execs, rate, cov, ft, ncorpus, ncrash, last_new, end - last_new, rss))
+        f.write("target\tmode\tseconds\tinputs\tper_s\tedges\tfeatures\tcorpus\tcrashes\tslow\tlast_new_s\tplateau_s\trss_mb\tstatus\n")
+    f.write("%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.0f\t%.0f\t%d\t%s\n" % (target, mode, secs, execs, rate, cov, ft, ncorpus, ncrash, nslow, last_new, end - last_new, rss, status))
+print("%s %s: %d inputs (%d/s), %d edges, %d features, corpus %d, crashes %d, slow units %d, last new edge at %.0f s (plateau %.0f s), peak %d MB" % (target, mode, execs, rate, cov, ft, ncorpus, ncrash, nslow, last_new, end - last_new, rss))
+sys.exit(3 if ncrash else 0)
 EOF
-if [ -n "$(ls "$w/crashes")" ]; then
+crashed=$?
+rm -f "$before"
+[ "$crashed" -eq 0 ] || [ "$crashed" -eq 3 ] || exit 2
+if [ "$crashed" -eq 3 ]; then
   echo "fuzz.sh: $target: crashes in $w/crashes (replay one: $w/target FILE)" >&2
   exit 1
 fi
