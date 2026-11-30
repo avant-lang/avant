@@ -8,11 +8,15 @@
 #
 # The change is `git diff` from BASE (its merge base with HEAD when the
 # history has one, BASE itself in a shallow clone) to HEAD (default HEAD).
-# The parts, in order, each within what is left of DIFF_CHECKS_BUDGET
-# seconds (default 2700) and started only while at least a minute is left:
+# The parts, in order, each within its share of DIFF_CHECKS_BUDGET seconds
+# (default 2700): the fuzzing at most half of it, the mutants at most half of
+# what is left then, the plants the rest; a step starts only while at least
+# a minute of its part is left. So a change that reaches many targets still
+# leaves the mutants and the plants their time:
 #
 #   fuzz     each fuzz target whose code changed (the paths below) for
-#            DIFF_FUZZ_SECONDS (default 300) on one CPU, from its checked-in
+#            DIFF_FUZZ_SECONDS (default 300; less, at least 60, when the
+#            targets would pass the fuzzing's half) on one CPU, from its checked-in
 #            corpus: the std targets by tools/fuzz.sh, the HTTP and
 #            WebSocket ones by tools/http-seam.sh fuzz, the front end by
 #            tools/fuzz.sh frontend. Every input that failed is replayed
@@ -80,7 +84,11 @@ fsecs=${DIFF_FUZZ_SECONDS:-300}
 parts=${DIFF_CHECKS_PARTS:-fuzz mutants plants}
 jobs=${DIFF_CHECKS_JOBS:-$(nproc 2> /dev/null || echo 2)}
 t_start=$(date +%s)
-left() { echo $(( budget - ($(date +%s) - t_start) )); }
+# The part's deadline (part_end, set as each part starts): what is left of it.
+part_end=$(( t_start + budget ))
+left() { echo $(( part_end - $(date +%s) )); }
+# share PCT: a part's deadline, PCT% of what the whole budget has left.
+share() { n=$(( t_start + budget - $(date +%s) )); part_end=$(( $(date +%s) + n * $1 / 100 )); }
 red=""
 say() { echo "$1" >> "$out/summary.txt"; echo "diff-checks: $1"; }
 from=$(git merge-base "$base" "$head" 2> /dev/null) || from=$base
@@ -121,7 +129,12 @@ for part in $parts; do
       mkdir -p "$out/fuzz"
       ts=$(targets | tr '\n' ' ')
       if [ -z "$ts" ]; then say "fuzz: no target's code changed"; continue; fi
-      say "fuzz: $(echo "$ts" | wc -w) targets reached: $ts"
+      share 50
+      nt=$(echo "$ts" | wc -w)
+      # each target's seconds: DIFF_FUZZ_SECONDS, or the part's share over
+      # the targets (with each one's build) when that is less, at least 60
+      per=$(( $(left) / nt - 60 )); [ "$per" -lt "$fsecs" ] && fsecs=$per; [ "$fsecs" -lt 60 ] && fsecs=60
+      say "fuzz: $nt targets reached, $fsecs s each: $ts"
       for t in $ts; do
         [ "$(left)" -ge 60 ] || { say "fuzz: $t not run (the budget is spent)"; continue; }
         s=$fsecs; [ "$s" -gt "$(left)" ] && s=$(( $(left) - 30 ))
@@ -169,6 +182,7 @@ for part in $parts; do
         { for (i = 1; i <= k; i++) if ($2 == f[i] && $3 >= s[i] && $3 < s[i] + n[i]) { print $1; break } }' "$out/lines.txt" "$out/sites.tsv" > "$out/mutant-sites.txt"
       ns=$(wc -l < "$out/mutant-sites.txt")
       if [ "$ns" -eq 0 ]; then say "mutants: no refusal site on the change's lines"; continue; fi
+      share 50
       [ "$(left)" -ge 300 ] || { say "mutants: $ns sites on the change's lines not run (the budget is spent)"; continue; }
       m=$out/mutants
       if ! timeout -k 10 1800 python3 -I tools/checker-mutants.py build "$m" < /dev/null > "$out/mutants-build.log" 2>&1; then
@@ -198,6 +212,7 @@ for part in $parts; do
       awk 'FILENAME == ARGV[1] { c[$0] = 1; next } $2 != "atomic" { split($3, a, ":"); if (a[1] in c) print $1 }' "$out/changed.txt" "$out/plant-list.txt" > "$out/plant-ids.txt"
       np=$(wc -l < "$out/plant-ids.txt")
       if [ "$np" -eq 0 ]; then say "plants: no plant site in the changed files"; continue; fi
+      share 100
       [ "$(left)" -ge 300 ] || { say "plants: $np plants in the changed files not run (the budget is spent)"; continue; }
       p=$out/plants; mkdir -p "$p"
       if ! env PLANT_DIR="$p/dir" timeout -k 10 1800 sh tools/plant.sh prepare < /dev/null > "$out/plants-prepare.log" 2>&1; then
