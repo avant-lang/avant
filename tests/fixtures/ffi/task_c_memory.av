@@ -3,12 +3,17 @@
 // joined, so the outer task's join returns once every one of them has
 // ended (a task completes when every task it spawned has); then 96 tasks
 // trap, each joined twice (the second join gives the same TaskError) and
-// dropped, and 96 more trap and are never joined, each trap phase twice.
-// The C library's count of allocated bytes (mallinfo2, through ffi.c) is
-// read before and after each phase: once a never-joined task's C record
-// lived until the process ended (about 200 bytes a task) and a trap's
-// record and text stayed in C memory with its handle. Prints three lines
-// "... freed: true", and the trap lines on standard error.
+// dropped, and 96 more trap and are never joined. The C library's count
+// of allocated bytes (mallinfo2, through ffi.c) is read before and after
+// each phase: once a never-joined task's C record lived until the process
+// ended (about 200 bytes a task) and a trap's record and text stayed in C
+// memory with its handle, about 19 KB a trap phase of 96 tasks. A trap
+// phase is read over eight runs of it in a row: what the allocator keeps
+// free or hands back between two readings swings by up to about 13 KB
+// whatever the number of phases between them, while a leak grows with
+// that number (eight phases, 150 KB or more), so the bound of 40,000 bytes
+// for the eight lies between the two. Prints three lines "... freed:
+// true", and the trap lines on standard error.
 
 lib ffi {
   fun ffi_malloc_in_use: Int
@@ -100,12 +105,17 @@ fn main {
   puts("never-joined tasks freed: ${grew < 200000}")
   _ = joined_traps()
   before = in_use()
-  same = joined_traps()
+  same = 0
+  for r in 0..8 {
+    same += joined_traps()
+  }
   grew = in_use() - before
-  puts("joined traps freed: ${grew < 6000 && same == 96}")
+  puts("joined traps freed: ${grew < 40000 && same == 768}")
   unjoined_traps()
   before = in_use()
-  unjoined_traps()
+  for r in 0..8 {
+    unjoined_traps()
+  }
   grew = in_use() - before
-  puts("never-joined traps freed: ${grew < 6000}")
+  puts("never-joined traps freed: ${grew < 40000}")
 }
