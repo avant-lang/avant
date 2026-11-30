@@ -1,0 +1,212 @@
+import std.fs
+import std.process
+import std.sync
+import std.time
+
+// The program of tools/soak.sh's `spawn` soak: rounds of tasks for hours
+// in one process, each round checking its own results.
+//
+//   spawn PAUSE [POOL]
+//
+// POOL is the task pool's size (4 by default). A round spawns 256 tasks
+// that are never joined (each counts itself done in a mutex), 256 joined
+// tasks, 4 tasks that trap (2 joined, whose
+// TaskError is read, 2 never joined), a task that spawns 8 tasks and
+// joins them, a .parallel over 32 elements and a task that traps inside a
+// mutex's `with` (the mutex heals by its recover function); then it waits
+// until every unjoined task has counted itself. Each round ends with one
+// line on standard error:
+//
+//   soak: round US ops=N err=N traps=N
+//
+// US the round's microseconds, ops the tasks it ran, err the results that
+// were wrong (0 in a correct runtime), traps the traps it caused on
+// purpose (each prints its own line, which tools/soak/stderr.py counts).
+// The line is written by one eprint with its newline in the string: an
+// eputs writes the newline apart, and a task's trap line written between
+// the two would join this line.
+// While the file PAUSE exists the program waits between rounds (the soak
+// gives it load only inside its pieces); it says `soak: pause 0 paused=1`
+// once each time it starts waiting.
+
+fn work(k: Int): Int {
+  parts: Array(String) = []
+  i = 0
+  while i < 20 + k % 7 {
+    parts.push("p${k}-${i}")
+    i += 1
+  }
+  total = 0
+  for p in parts {
+    total += p.size
+  }
+  total
+}
+
+fn expect_work(k: Int): Int {
+  total = 0
+  i = 0
+  digits = "${k}".size
+  while i < 20 + k % 7 {
+    total += 2 + digits + "${i}".size
+    i += 1
+  }
+  total
+}
+
+fn main {
+  args = process.args()
+  if args.size < 2 {
+    eputs("usage: spawn PAUSE")
+    exit(2)
+  }
+  pause = args[1]
+  if args.size > 2 {
+    sync.set_pool_size(args[2].to_i() ?? 4)
+  } else {
+    sync.set_pool_size(4)
+  }
+  done = sync.Mutex(Int).new(0)
+  healed = sync.Mutex(Int).new(0, recover: () { 1000 })
+  expected_done = 0
+  round = 0
+  while true {
+    if fs.exists(pause) {
+      eprint("soak: pause 0 paused=1\n")
+      while fs.exists(pause) {
+        time.sleep_ms(200)
+      }
+    }
+    t0 = now_us()
+    ops = 0
+    errs = 0
+    traps = 0
+
+    i = 0
+    while i < 256 {
+      k = round * 256 + i
+      _ = spawn {
+        bump = 1000000000
+        if work(k) == expect_work(k) {
+          bump = 1
+        }
+        done.with (c) { c += bump }
+      }
+      i += 1
+    }
+    expected_done += 256
+    ops += 256
+
+    handles: Array(JoinHandle(Int)) = []
+    i = 0
+    while i < 256 {
+      k = i
+      handles.push(spawn { work(k) })
+      i += 1
+    }
+    i = 0
+    for h in handles {
+      v = h.join() ?? -1
+      if v != expect_work(i) {
+        errs += 1
+      }
+      i += 1
+    }
+    ops += 256
+
+    i = 0
+    while i < 4 {
+      idx = 3 + i
+      th = spawn {
+        xs = [1, 2, 3]
+        xs[idx]
+      }
+      if i < 2 {
+        if v = th.join() {
+          errs += 1 + v * 0
+        } else e {
+          if !e.what.contains("out of bounds") {
+            errs += 1
+          }
+        }
+      }
+      traps += 1
+      i += 1
+    }
+    ops += 4
+
+    nested = spawn {
+      inner: Array(JoinHandle(Int)) = []
+      j = 0
+      while j < 8 {
+        q = j
+        inner.push(spawn { work(q) })
+        j += 1
+      }
+      s = 0
+      for h in inner {
+        s += h.join() ?? -1000000
+      }
+      s
+    }
+    want = 0
+    i = 0
+    while i < 8 {
+      want += expect_work(i)
+      i += 1
+    }
+    if (nested.join() ?? -1) != want {
+      errs += 1
+    }
+    ops += 9
+
+    items: Array(Int) = []
+    i = 0
+    while i < 32 {
+      items.push(i)
+      i += 1
+    }
+    out = items.parallel (n) { work(n) }
+    i = 0
+    while i < 32 {
+      if out[i] != expect_work(i) {
+        errs += 1
+      }
+      i += 1
+    }
+    ops += 32
+
+    bad = 7
+    poisoner = spawn {
+      healed.with (c) {
+        c += 1
+        xs = [1, 2, 3]
+        c += xs[bad]
+      }
+    }
+    _ = poisoner.join()
+    traps += 1
+    after = healed.with (c) {
+      c += 1
+      c
+    }
+    if after != 1001 {
+      errs += 1
+    }
+    healed.with (c) { c = 0 }
+    ops += 1
+
+    waited = 0
+    while done.with((c) { c }) < expected_done && waited < 30000 {
+      time.sleep_ms(1)
+      waited += 1
+    }
+    if done.with((c) { c }) != expected_done {
+      errs += 1
+      expected_done = done.with((c) { c })
+    }
+
+    round += 1
+    eprint("soak: round ${now_us() - t0} ops=${ops} err=${errs} traps=${traps}\n")
+  }
+}

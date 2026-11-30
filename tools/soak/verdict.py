@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""The table and the verdict of one soak (tools/soak.sh).
+
+  verdict.py OUT
+
+Reads OUT/soak.json, OUT/samples.tsv, OUT/quiet.tsv (or OUT/builds.tsv
+for `selfbuild`), OUT/totals.json, the stderr state and OUT/events.log;
+writes OUT/table.md (an hour a row, then the verdict) and OUT/verdict.txt.
+Exit status 0 when the soak passes the bar, 1 when it fails it, 2 when
+it has not run its hours yet.
+
+The bar, after the first hour of load (the first quarter of a soak
+shorter than four hours): the resident memory grows by less than 1 MB an
+hour (the least-squares slope of the rows at rest and of the rows under
+load, each), the descriptors and the threads at rest are flat (equal at
+every rest row, or at least no higher in the last third than in the
+first), and no request, message, round or build failed unexpectedly over
+the whole soak (the load's own checks, an unexpected line on standard
+error, a trap the load asked for that did not come or one it did not ask
+for, the process gone). For `selfbuild` the rows are the builds: each
+build's peak memory is its row, and every output must be the first one's
+byte for byte with nothing left in the build's temporary directory.
+"""
+
+import json
+import os
+import sys
+
+MB = 1024.0
+
+
+def rows(path):
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        lines = f.read().splitlines()
+    head = lines[0].split("\t")
+    return [dict(zip(head, ln.split("\t"))) for ln in lines[1:]]
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def slope(points):
+    """Least squares: units of y per unit of x."""
+    if len(points) < 3:
+        return None
+    n = len(points)
+    mx = sum(x for x, _ in points) / n
+    my = sum(y for _, y in points) / n
+    sxx = sum((x - mx) ** 2 for x, _ in points)
+    if sxx == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in points) / sxx
+
+
+def flat(values):
+    """(verdict word, passes)."""
+    if not values:
+        return "no rows", False
+    if max(values) == min(values):
+        return "flat at %d" % values[0], True
+    third = max(1, len(values) // 3)
+    first, last = values[:third], values[-third:]
+    if max(last) <= max(first):
+        return "%d to %d, no rise (first third max %d, last third max %d)" % (min(values), max(values), max(first), max(last)), True
+    return "rises: first third max %d, last third max %d (range %d to %d)" % (max(first), max(last), min(values), max(values)), False
+
+
+def fnum(x, f="%.2f"):
+    return "-" if x is None else f % x
+
+
+def main():
+    out = sys.argv[1]
+    cfg = load(os.path.join(out, "soak.json"), {})
+    kind = cfg.get("kind", "?")
+    hours = cfg.get("hours", 0)
+    lines = []
+    ok = True
+    if kind == "selfbuild":
+        bs = rows(os.path.join(out, "builds.tsv"))
+        load_min = float(bs[-1]["minute"]) if bs else 0.0
+        complete = len(bs) >= cfg.get("builds", 100) or load_min >= hours * 60
+        warm = 60.0 if load_min >= 240 else load_min / 4
+        after = [b for b in bs if float(b["minute"]) > warm]
+        sl = slope([(float(b["minute"]) / 60.0, int(b["peak_kb"]) / MB) for b in after])
+        first = cfg.get("reference") or (bs[0]["sha256"] if bs else "")
+        bad_status = [b["build"] for b in bs if b["status"] != "0"]
+        bad_sha = [b["build"] for b in bs if b["sha256"] != first]
+        litter = [b["build"] for b in bs if b["tmp_left"] != "0"]
+        peaks = [int(b["peak_kb"]) for b in bs]
+        walls = [float(b["wall_s"]) for b in bs]
+        tbl = ["| builds | load minutes | wall s (min / median / max) | peak MB (min / max) | outputs equal | status 0 | temporary files left |",
+               "| ---: | ---: | --- | --- | --- | --- | --- |"]
+        if bs:
+            sw = sorted(walls)
+            tbl.append("| %d | %.1f | %.1f / %.1f / %.1f | %.1f / %.1f | %s | %s | %s |" % (
+                len(bs), load_min, sw[0], sw[len(sw) // 2], sw[-1], min(peaks) / MB, max(peaks) / MB,
+                "yes" if not bad_sha else "no: builds " + ",".join(bad_sha),
+                "yes" if not bad_status else "no: builds " + ",".join(bad_status),
+                "none" if not litter else "builds " + ",".join(litter)))
+        mem_ok = sl is None or sl < 1.0
+        ok = complete and mem_ok and not bad_status and not bad_sha and not litter
+        lines.append("peak memory after the first %.0f minutes: %s MB an hour (%d builds; bar < 1)" % (warm, fnum(sl, "%+.3f"), len(after)))
+        lines.append("failures: %d builds with a nonzero status, %d outputs that differ from %s, %d builds that left temporary files" % (
+            len(bad_status), len(bad_sha), "the soaked compiler itself (%s…)" % first[:16] if cfg.get("reference") else "the first", len(litter)))
+        verdict = ("PASS" if ok else ("INCOMPLETE" if not complete and mem_ok and not bad_status and not bad_sha and not litter else "FAIL"))
+        return finish(out, kind, hours, load_min, tbl, lines, verdict, complete)
+
+    ss = rows(os.path.join(out, "samples.tsv"))
+    qs = rows(os.path.join(out, "quiet.tsv"))
+    totals = load(os.path.join(out, "totals.json"), {"counters": {}}).get("counters", {})
+    est = load(cfg.get("stderr_state", ""), {"counters": {}}).get("counters", {})
+    load_min = len(ss)
+    complete = load_min >= hours * 60
+    warm = 60.0 if load_min >= 240 else load_min / 4.0
+    # The table: one row an hour of load.
+    tbl = ["| hour | minutes | RSS under load MB (min / max / last) | at rest MB (last) | fds at rest | threads at rest | ops | failed | unexpected stderr | p99 ms (median / max of the minutes) |",
+           "| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: | --- |"]
+    for h in range(0, (load_min + 59) // 60):
+        part = [r for r in ss if h * 60 < int(r["minute"]) <= (h + 1) * 60]
+        qpart = [q for q in qs if h * 60 < int(q["minute"]) <= (h + 1) * 60]
+        if not part:
+            continue
+        rss = [int(r["rss_kb"]) / MB for r in part]
+        p99 = sorted(float(r["p99_ms"]) for r in part if r["p99_ms"])
+        tbl.append("| %d | %d | %.1f / %.1f / %.1f | %s | %s | %s | %d | %d | %d | %s |" % (
+            h + 1, len(part), min(rss), max(rss), rss[-1],
+            "%.1f" % (int(qpart[-1]["rss_kb"]) / MB) if qpart else "-",
+            ",".join(sorted({q["fds"] for q in qpart}, key=int)) or "-",
+            ",".join(sorted({q["threads"] for q in qpart}, key=int)) or "-",
+            sum(int(r["ops"]) for r in part), sum(int(r["fails"]) for r in part),
+            sum(int(r["unexpected"]) for r in part),
+            "%.2f / %.2f" % (p99[len(p99) // 2], p99[-1]) if p99 else "-"))
+    after = [r for r in ss if int(r["minute"]) > warm]
+    qafter = [q for q in qs if int(q["minute"]) > warm]
+    s_load = slope([(int(r["minute"]) / 60.0, int(r["rss_kb"]) / MB) for r in after])
+    s_rest = slope([(int(q["minute"]) / 60.0, int(q["rss_kb"]) / MB) for q in qafter])
+    fd_word, fd_ok = flat([int(q["fds"]) for q in qafter])
+    th_word, th_ok = flat([int(q["threads"]) for q in qafter])
+    if kind in ("http", "ws"):
+        failed = totals.get("fail", 0)
+        done_ops = totals.get("ok", 0)
+    else:
+        failed = est.get("err", 0)
+        done_ops = est.get("ops", 0)
+    unexpected = est.get("unexpected", 0)
+    bad_rest = [q["piece"] + ": " + q["check"] for q in qs if q["check"] != "ok"]
+    events = []
+    if os.path.exists(os.path.join(out, "events.log")):
+        with open(os.path.join(out, "events.log")) as f:
+            events = [ln.strip() for ln in f if ln.strip()]
+    fail_total = failed + unexpected + len(bad_rest) + len(events)
+    mem_ok = all(s is None or s < 1.0 for s in (s_load, s_rest))
+    lines.append("RSS after the first %.0f minutes: %s MB an hour under load (%d rows), %s MB an hour at rest (%d rows); bar < 1" % (
+        warm, fnum(s_load, "%+.3f"), len(after), fnum(s_rest, "%+.3f"), len(qafter)))
+    lines.append("descriptors at rest: %s" % fd_word)
+    lines.append("threads at rest: %s" % th_word)
+    lines.append("operations checked: %d; failed: %d; unexpected stderr lines: %d; rest rows not ok: %d%s; events: %d%s" % (
+        done_ops, failed, unexpected, len(bad_rest), (" (" + "; ".join(bad_rest[:5]) + ")") if bad_rest else "",
+        len(events), (" (" + "; ".join(events[:3]) + ")") if events else ""))
+    if kind in ("http", "ws"):
+        per = sorted((k[5:], v) for k, v in totals.items() if k.startswith("fail."))
+        if per:
+            lines.append("failed by scenario: " + ", ".join("%s %d" % kv for kv in per))
+        lines.append("checked by scenario: " + ", ".join("%s %d" % (k[3:], v) for k, v in sorted(totals.items()) if k.startswith("ok.")))
+    ok = mem_ok and fd_ok and th_ok and fail_total == 0
+    verdict = "PASS" if ok and complete else ("INCOMPLETE" if ok else "FAIL")
+    return finish(out, kind, hours, load_min / 1.0, tbl, lines, verdict, complete)
+
+
+def finish(out, kind, hours, load_min, tbl, lines, verdict, complete):
+    head = "soak %s: %.2f of %.2f load hours; verdict %s" % (kind, load_min / 60.0, hours, verdict)
+    with open(os.path.join(out, "table.md"), "w") as f:
+        f.write("# Soak `%s`\n\n" % kind)
+        f.write("\n".join(tbl) + "\n\n")
+        f.write("\n".join("- " + ln for ln in lines) + "\n\n**" + head + "**\n")
+    with open(os.path.join(out, "verdict.txt"), "w") as f:
+        f.write(head + "\n" + "\n".join(lines) + "\n")
+    print(head)
+    for ln in lines:
+        print("  " + ln)
+    return 0 if verdict == "PASS" else (2 if verdict == "INCOMPLETE" else 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
