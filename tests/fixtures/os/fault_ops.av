@@ -205,16 +205,32 @@ fn op(name: String, dir: String): String {
       // connection of its own, so the kernel spreads them over the
       // loops' listening sockets. A loop whose thread the system refuses
       // must not keep its socket: its share of the connections waited
-      // for good.
+      // for good. The requests start once the server serves (its timer's
+      // first run, on the first loop, which runs after every refused
+      // loop's socket was handed over and closed): a connection that
+      // reaches a refused loop's socket while it is closed is reset, so
+      // a request made before then could fail by the timing alone.
       switch http.listen(0, "127.0.0.1", 1048576, 4) {
         case e: http.HttpError { "error ${e}" }
         case server: http.Server {
           server.get("/ping", (req) {
             http.Response.text("pong")
           })
+          serving = sync.Channel(Bool).new(1)
+          ticks = sync.Mutex(Int).new(0)
+          server.every(1, () {
+            n = ticks.with((v) {
+              v += 1
+              v
+            })
+            if n == 1 {
+              _ = serving.send(true)
+            }
+          })
           port = server.port()
           closer = server.closer()
           client = spawn {
+            _ = serving.recv()
             got = ""
             for i in 0..8 {
               switch http.get("http://127.0.0.1:${port}/ping", true, 2000) {
