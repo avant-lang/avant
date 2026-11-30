@@ -1,0 +1,34 @@
+// released-env: AVANT_HEAP_MAX_MB=64
+//
+// zlib.uncompress reads a stream whose first four bytes claim the length
+// it makes. Released versions allocated that claimed length before
+// reading the stream: five bytes claiming 1 GiB made a 1 GiB object
+// before zlib found the stream cut, so a server decompressing a request
+// body could be made to take a gigabyte or more per request (the pages
+// are reserved at once and resident as soon as they are reused). The
+// fixed compiler finds that no stream of that size can make the claim
+// (deflate makes at most 1,032 bytes of a byte): invalid data at once.
+// The run's heap is limited to 64 MiB, so the released allocation stops
+// the program at the heap limit instead of taking the memory.
+
+import std.zlib
+
+// A stream with its first four bytes (the length it claims) replaced.
+fn with_claim(stream: Bytes, claim: Int): Bytes {
+  b = Buf.new(stream.size)
+  b.push_byte((claim >> 24) & 255)
+  b.push_byte((claim >> 16) & 255)
+  b.push_byte((claim >> 8) & 255)
+  b.push_byte(claim & 255)
+  b.push_bytes(stream.slice(4, stream.size))
+  b.to_bytes()
+}
+
+fn main {
+  five = with_claim("hello".bytes.compress().slice(0, 5), 1073741824)
+  puts("${five.size} bytes claiming 1 GiB")
+  switch five.uncompress() {
+    case e: zlib.ZlibError { puts("uncompress: ${e.message()}") }
+    else { puts("uncompress: decompressed") }
+  }
+}

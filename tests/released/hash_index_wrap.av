@@ -1,0 +1,19 @@
+// A Hash(Int, V) key written i + 1, at i = Int.max. Released compilers
+// dropped the overflow check of the sum (as if a bounds check would catch
+// a wrapped index, which a Hash has not), so h[i + 1] read the key
+// Int.min and printed 42. The fixed compiler traps at the sum, as every
+// Int sum that overflows does. (i is built by a loop, 2^63 - 1, so that
+// no constant is folded and no library is needed.)
+fn main {
+  i = 0
+  r = 0
+  while r < 63 {
+    i = i * 2 + 1
+    r += 1
+  }
+  h: Hash(Int, Int) = Hash(Int, Int).new()
+  h[-i - 1] = 42
+  puts(h[i - 1] ?? 0)
+  puts(h[i + 1] ?? 0)
+  puts("not reached")
+}

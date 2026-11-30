@@ -1,0 +1,37 @@
+// released-driver: http_connect_length.py
+//
+// A CONNECT request has no content (RFC 9110 9.3.6): a proxy in front of
+// the server, and other HTTP parsers, take the bytes after its head as
+// the tunnel's or as the next request. Released versions' HTTP server
+// read a CONNECT's Content-Length as a body, so it found the next request
+// at different bytes than the proxy did: a request hidden behind the
+// "body" was answered (request smuggling behind a pipelining proxy).
+// The fixed server answers such a request 400 and closes the connection.
+//
+// The server: GET /hidden answers "hidden", anything else 404. With an
+// argument (a path) it writes its port there and serves until it is
+// killed; the driver (http_connect_length.py) plays the client.
+
+import std.http
+import std.fs
+import std.process
+
+fn main: Int {
+  a = process.args()
+  if a.size < 2 {
+    puts("http_connect_length: a port file")
+    return 0
+  }
+  if opened = http.listen(0, "127.0.0.1") {
+    server = opened
+    server.get("/hidden", (req) {
+      http.Response.text("hidden")
+    })
+    if wrote = fs.write(a[1], "${server.port()}\n") {
+    }
+    server.serve()
+    return 0
+  }
+  puts("listen failed")
+  1
+}

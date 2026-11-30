@@ -1,0 +1,44 @@
+// A Hash walk that stores into a key already present while the table is
+// full. Released versions grew or compacted the table before looking the
+// key up, which renumbers the entries the walk keeps: a walk that had
+// deleted its visited key then skipped a key, and delete_if deleted a key
+// its predicate never saw. The fixed runtime finds the present key first
+// and makes no room: the walk visits all six keys, and delete_if visits
+// all six and deletes only the two its predicate chose.
+fn main {
+  h = Hash(String, Int).new()
+  for i in 0..6 {
+    h["k${i}"] = i
+  }
+  seen = 0
+  line = ""
+  for k, v in h {
+    seen += 1
+    line = "${line}${k} "
+    if k == "k0" {
+      _ = h.delete(k)
+    } else {
+      h[k] = v + 100
+    }
+  }
+  puts("walk: ${seen}: ${line}")
+  d = Hash(String, Int).new()
+  for i in 0..6 {
+    d["k${i}"] = i
+  }
+  g = d
+  visited = ""
+  d.delete_if((k, v) {
+    visited = "${visited}${k} "
+    if k == "k2" {
+      g["k1"] = 100
+    }
+    k == "k0" || k == "k2"
+  })
+  left = ""
+  for k, v in d {
+    left = "${left}${k} "
+  }
+  puts("visited: ${visited}")
+  puts("left: ${left}")
+}

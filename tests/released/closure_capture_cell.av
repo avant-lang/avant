@@ -1,0 +1,36 @@
+// Two sibling branches that each declare a name a closure captures.
+// Released compilers made one shared cell for both, where the first
+// branch was lowered: when both branches ran in one frame the first
+// closure read the second one's value, and when only the second branch
+// ran it stored through a cell never made. The fixed compiler gives each
+// declaration its own cell: the closures read 10 and 20, and 22.
+fn both: String {
+  fs: Array(fn(): Int) = []
+  for mode in [1, 2] {
+    if mode == 1 {
+      v = 10
+      fs.push(() { v })
+    } else {
+      v = 20
+      fs.push(() { v })
+    }
+  }
+  "${fs[0]()} ${fs[1]()}"
+}
+
+fn pick(mode: Int): Int {
+  f = () { 0 }
+  if mode == 1 {
+    v = 10
+    f = () { v + 1 }
+  } else if mode == 2 {
+    v = 20
+    f = () { v + 2 }
+  }
+  f()
+}
+
+fn main {
+  puts(both())
+  puts(pick(2))
+}
