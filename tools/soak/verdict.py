@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """The table and the verdict of one soak (tools/soak.sh).
 
-  verdict.py OUT
+  verdict.py OUT [--read]
 
 Reads OUT/soak.json, OUT/samples.tsv, OUT/quiet.tsv (or OUT/builds.tsv
 for `selfbuild`), OUT/totals.json, the stderr state and OUT/events.log;
-writes OUT/table.md (an hour a row, then the verdict) and OUT/verdict.txt.
-Exit status 0 when the soak passes the bar, 1 when it fails it, 2 when
+writes OUT/table.md (an hour a row, then the verdict) and OUT/verdict.txt,
+and prints the verdict; with --read it only prints it (a finished soak's
+files, or a running one's, read again with nothing written). Exit status 0 when the soak passes the bar, 1 when it fails it, 2 when
 it has not run its hours yet.
 
 The bar, after the first hour of load (the first quarter of a soak
 shorter than four hours): the resident memory grows by less than 1 MB an
-hour (the least-squares slope of the rows at rest and of the rows under
-load, each), the descriptors and the threads at rest are flat (equal at
+hour at rest and under load, the descriptors and the threads at rest are flat (equal at
 every rest row, or at least no higher in the last third than in the
 first), and no request, message, round or build failed unexpectedly over
 the whole soak (the load's own checks, an unexpected line on standard
@@ -20,6 +20,26 @@ error, a trap the load asked for that did not come or one it did not ask
 for, the process gone). For `selfbuild` the rows are the builds: each
 build's peak memory is its row, and every output must be the first one's
 byte for byte with nothing left in the build's temporary directory.
+
+At rest the slope is read on the rest rows' lower envelope: the rows
+after the first hour (quarter) fall into windows of 15 minutes of load
+counted from its end, each window with a rest row gives its lowest
+resident memory (at that row's minute), and the slope is the least-squares
+line through those minima. A collecting server's heap swings by several
+MB between two rest rows with the phase of its collector's cycle (the
+WebSocket server's by 4 to 8 MB), so a plain fit through a few rest rows
+reads the phase, not a growth; what a leak raises is the memory the
+collector cannot give back, the floor the cycle returns to. A window with
+no rest row is skipped; with fewer than three windows the envelope reads
+no slope and the memory bar is unread: the verdict is INCOMPLETE, never
+PASS, whatever the hours. The plain fit through every rest row is printed
+beside it, for information only.
+
+Under load the slope stays the plain least-squares fit through every
+row: those are a row a minute, so a fit through them averages the cycle
+out (on two-hour slices of an eight-hour WebSocket soak with no growth it
+stayed under the bar in every slice), where the minima of a window's
+fifteen rows follow the floor's own slow wander and read it as growth.
 """
 
 import json
@@ -59,6 +79,25 @@ def slope(points):
     return sum((x - mx) * (y - my) for x, y in points) / sxx
 
 
+WINDOW_MIN = 15
+
+
+def envelope(rows, warm):
+    """(slope in MB an hour, windows): the least-squares slope through
+    each 15-minute window's lowest RSS among ROWS (dicts with minute and
+    rss_kb) after minute WARM; slope None with fewer than three windows."""
+    low = {}
+    for r in rows:
+        m = int(r["minute"])
+        if m <= warm:
+            continue
+        k = int((m - warm) // WINDOW_MIN)
+        v = int(r["rss_kb"]) / MB
+        if k not in low or v < low[k][1]:
+            low[k] = (m / 60.0, v)
+    return slope(sorted(low.values())), len(low)
+
+
 def flat(values):
     """(verdict word, passes)."""
     if not values:
@@ -78,6 +117,7 @@ def fnum(x, f="%.2f"):
 
 def main():
     out = sys.argv[1]
+    write = "--read" not in sys.argv[2:]
     cfg = load(os.path.join(out, "soak.json"), {})
     kind = cfg.get("kind", "?")
     hours = cfg.get("hours", 0)
@@ -111,7 +151,7 @@ def main():
         lines.append("failures: %d builds with a nonzero status, %d outputs that differ from %s, %d builds that left temporary files" % (
             len(bad_status), len(bad_sha), "the soaked compiler itself (%s…)" % first[:16] if cfg.get("reference") else "the first", len(litter)))
         verdict = ("PASS" if ok else ("INCOMPLETE" if not complete and mem_ok and not bad_status and not bad_sha and not litter else "FAIL"))
-        return finish(out, kind, hours, load_min, tbl, lines, verdict, complete)
+        return finish(out, kind, hours, load_min, tbl, lines, verdict, complete, write)
 
     ss = rows(os.path.join(out, "samples.tsv"))
     qs = rows(os.path.join(out, "quiet.tsv"))
@@ -141,7 +181,8 @@ def main():
     after = [r for r in ss if int(r["minute"]) > warm]
     qafter = [q for q in qs if int(q["minute"]) > warm]
     s_load = slope([(int(r["minute"]) / 60.0, int(r["rss_kb"]) / MB) for r in after])
-    s_rest = slope([(int(q["minute"]) / 60.0, int(q["rss_kb"]) / MB) for q in qafter])
+    s_plain = slope([(int(q["minute"]) / 60.0, int(q["rss_kb"]) / MB) for q in qafter])
+    s_rest, wins = envelope(qs, warm)
     fd_word, fd_ok = flat([int(q["fds"]) for q in qafter])
     th_word, th_ok = flat([int(q["threads"]) for q in qafter])
     if kind in ("http", "ws"):
@@ -158,8 +199,11 @@ def main():
             events = [ln.strip() for ln in f if ln.strip()]
     fail_total = failed + unexpected + len(bad_rest) + len(events)
     mem_ok = all(s is None or s < 1.0 for s in (s_load, s_rest))
-    lines.append("RSS after the first %.0f minutes: %s MB an hour under load (%d rows), %s MB an hour at rest (%d rows); bar < 1" % (
-        warm, fnum(s_load, "%+.3f"), len(after), fnum(s_rest, "%+.3f"), len(qafter)))
+    mem_read = s_rest is not None
+    lines.append("RSS after the first %.0f minutes: %s MB an hour under load (%d rows); at rest %s MB an hour on the lower envelope (%d windows of %d minutes, %d rest rows)%s; bar < 1" % (
+        warm, fnum(s_load, "%+.3f"), len(after), fnum(s_rest, "%+.3f"), wins, WINDOW_MIN, len(qafter),
+        "" if mem_read else ": fewer than 3 windows, no slope, the memory bar unread"))
+    lines.append("RSS at rest, the plain fit through every rest row (information only): %s MB an hour (%d rows)" % (fnum(s_plain, "%+.3f"), len(qafter)))
     lines.append("descriptors at rest: %s" % fd_word)
     lines.append("threads at rest: %s" % th_word)
     lines.append("operations checked: %d; failed: %d; unexpected stderr lines: %d; rest rows not ok: %d%s; events: %d%s" % (
@@ -171,18 +215,19 @@ def main():
             lines.append("failed by scenario: " + ", ".join("%s %d" % kv for kv in per))
         lines.append("checked by scenario: " + ", ".join("%s %d" % (k[3:], v) for k, v in sorted(totals.items()) if k.startswith("ok.")))
     ok = mem_ok and fd_ok and th_ok and fail_total == 0
-    verdict = "PASS" if ok and complete else ("INCOMPLETE" if ok else "FAIL")
-    return finish(out, kind, hours, load_min / 1.0, tbl, lines, verdict, complete)
+    verdict = "PASS" if ok and complete and mem_read else ("INCOMPLETE" if ok else "FAIL")
+    return finish(out, kind, hours, load_min / 1.0, tbl, lines, verdict, complete, write)
 
 
-def finish(out, kind, hours, load_min, tbl, lines, verdict, complete):
+def finish(out, kind, hours, load_min, tbl, lines, verdict, complete, write=True):
     head = "soak %s: %.2f of %.2f load hours; verdict %s" % (kind, load_min / 60.0, hours, verdict)
-    with open(os.path.join(out, "table.md"), "w") as f:
-        f.write("# Soak `%s`\n\n" % kind)
-        f.write("\n".join(tbl) + "\n\n")
-        f.write("\n".join("- " + ln for ln in lines) + "\n\n**" + head + "**\n")
-    with open(os.path.join(out, "verdict.txt"), "w") as f:
-        f.write(head + "\n" + "\n".join(lines) + "\n")
+    if write:
+        with open(os.path.join(out, "table.md"), "w") as f:
+            f.write("# Soak `%s`\n\n" % kind)
+            f.write("\n".join(tbl) + "\n\n")
+            f.write("\n".join("- " + ln for ln in lines) + "\n\n**" + head + "**\n")
+        with open(os.path.join(out, "verdict.txt"), "w") as f:
+            f.write(head + "\n" + "\n".join(lines) + "\n")
     print(head)
     for ln in lines:
         print("  " + ln)

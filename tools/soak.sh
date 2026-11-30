@@ -3,6 +3,9 @@
 # minute, with a table and a verdict against the soak bar.
 #
 #   sh tools/soak.sh KIND HOURS OUT
+#   sh tools/soak.sh read OUT...     each soak's verdict read again from its
+#                                    files, nothing written (a finished
+#                                    soak's, or a running one's)
 #
 # KIND is one of:
 #   http       tools/soak/server.av under tools/soak/client.py's HTTP load:
@@ -76,8 +79,25 @@
 # first hour (the first quarter of a soak under four hours), the resident
 # memory grows by less than 1 MB an hour, at rest and under load, the
 # descriptors and threads at rest are flat, and nothing failed over the
-# whole soak; INCOMPLETE while the hours are not done; FAIL otherwise.
+# whole soak; INCOMPLETE while the hours are not done, or while the memory
+# at rest has no slope to read (below); FAIL otherwise.
 # The exit status is the verdict's: 0 PASS, 1 FAIL, 2 INCOMPLETE.
+#
+# The slope at rest is read on the rest rows' lower envelope: the rows
+# after the first hour (quarter) in windows of 15 minutes of load, each
+# window's lowest RSS, and the least-squares slope through those minima.
+# A collecting process's heap swings by several MB between rest rows with
+# its collector's cycle (the WebSocket server's by 4 to 8 MB: four rest rows
+# of a half-hour soak read +11.6 MB an hour with nothing growing), and a
+# leak raises the floor the cycle returns to, which the minima follow. A
+# window with no rest row is skipped; with fewer than three windows there
+# is no slope and the verdict is INCOMPLETE, never PASS: a soak of the kinds
+# that sample at rest needs about an hour and a half of load for its bar,
+# and a confirmation soak runs two hours. The plain fit through every rest
+# row is printed beside it, for information only. Under load the slope is
+# the plain fit through every row (a row a minute averages the cycle out;
+# the window minima of those rows would read the floor's slow wander as
+# growth). selfbuild's rows are its builds' peaks, read by the plain fit.
 #
 # Run again with the same OUT while its process lives, the soak goes on
 # from where it stopped. A file OUT/stop stops the pieces after the current
@@ -99,6 +119,15 @@
 # (their pool of 4), selfbuild about 1 (a build in about 23 s).
 
 set -u
+if [ "${1:-}" = read ]; then
+  shift
+  [ $# -ge 1 ] || { echo "usage: sh tools/soak.sh read OUT..." >&2; exit 2; }
+  rr=0
+  for o in "$@"; do
+    python3 -I "$(dirname "$0")/soak/verdict.py" "$o" --read || rr=$?
+  done
+  exit "$rr"
+fi
 kind=${1:-}
 hours=${2:-}
 out=${3:-}
