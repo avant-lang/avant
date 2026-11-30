@@ -18,7 +18,8 @@
 #                  test files that reach it, its backups' pairs, the report;
 #                  SCALE is `full` [full], or `quick`: every site against the
 #                  refusal tests alone and the first 40 sites, the form a
-#                  rehearsal runs; each survivor a finding
+#                  rehearsal runs, whose survivors are counted, not filed;
+#                  each survivor of the full form a finding
 #   plants         the planted-defect campaign (tools/plant.sh campaign) of
 #                  every kind; then the atomic kind under ThreadSanitizer
 #                  (PLANT_DETECTORS=tsan); SCALE a kind list [all]; each
@@ -169,7 +170,9 @@ case "$part" in
     python3 -I tools/checker-mutants.py pairs "$m" < /dev/null > "$out/pairs.log" 2>&1
     python3 -I tools/checker-mutants.py report "$m" < /dev/null > "$out/report.txt" 2>&1
     say "mutants ($form): $(head -n 3 "$out/report.txt" | tr '\n' ' ' | cut -c1-300)"
-    awk -F'\t' '$4 == "survived" { print $1 "\t" $2 "\t" $3 }' "$m/results.tsv" 2> /dev/null | while IFS='	' read -r n f l; do
+    # (the quick form's survivors are of the refusal tests alone, which reach
+    # few sites: counted, never filed)
+    [ "$form" = quick ] || awk -F'\t' '$4 == "survived" { print $1 "\t" $2 "\t" $3 }' "$m/results.tsv" 2> /dev/null | while IFS='	' read -r n f l; do
       txt=$(awk -F'\t' -v n="$n" '$1 == n { print $5 }' "$m/sites.tsv" 2> /dev/null | cut -c1-80)
       { echo "Skipping this refusal site (\`AVANT_CHECKER_SKIP=$n\`, the campaign's numbering at this commit) fails no test that reaches its line: \`$f:$l\`."
         echo; echo '```'; echo "$txt"; echo '```'; echo; echo "A test that needs the refusal, or a reason written beside the site (an internal or defensive stop)."; } |
