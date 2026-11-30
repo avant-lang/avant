@@ -24,7 +24,9 @@
 # printed as carried, when none of the files it reads changed between
 # COMMIT and TREE (each instrument declares them, by fuzz target, plant
 # kind and soak kind; `sh tools/release-check.sh --reads INSTRUMENT [KEY]`
-# prints them), or when the list names a confirmation run on TREE's code:
+# prints them; a soak's are its driver, programs and load, not its reader:
+# every soak is re-read from its rows by the current reader), or when the
+# list names a confirmation run on TREE's code:
 #
 #   confirm  COMMIT  PATH  of=INSTRUMENT [key=TARGET|KIND] [run=LABEL]
 #
@@ -92,8 +94,10 @@
 #                   is read and red)
 #   http-diff       tools/http-seam.sh diff's output
 #   chaos           tools/chaos.sh's OUT (summary.txt)
-#   soak            a tools/soak.sh OUT (verdict.txt), NOTE `kind=K` for
-#                   http, ws, spawn, pipeline or selfbuild
+#   soak            a tools/soak.sh OUT, NOTE `kind=K` for http, ws, spawn,
+#                   pipeline or selfbuild: its stored rows re-read by this
+#                   checkout's tools/soak/verdict.py (its verdict.txt only
+#                   where OUT has no soak.json)
 #   ci              tools/ci-local.sh's OUT: every job green, its archive
 #                   checks N of N
 #   canon           tools/canon-check.sh's output (its last line): the
@@ -190,7 +194,12 @@ FUZZ_C = {
 }
 HTTP_TARGETS = ("request", "stream", "ws", "response")
 PLANT_COMMON = ["tools/plant.sh", "tools/plant.py", "tests/fixtures/heap/"]
-SOAK_COMMON = ["tools/soak.sh", "tools/soak/", "runtime/avant_gc_*", "runtime/avant_task.c"]
+# A soak's run is its driver, its programs and its load (tools/soak.sh and
+# tools/soak/ but the reader); the reader (tools/soak/verdict.py) is not
+# part of the run: a carried or confirmation soak is read again from its
+# stored rows by this checkout's reader (r_soak), so a change to the reader
+# alone leaves every soak carried and re-judged, never stale.
+SOAK_COMMON = ["tools/soak.sh", "tools/soak/", ":(exclude)tools/soak/verdict.py", "runtime/avant_gc_*", "runtime/avant_task.c"]
 
 def fuzz_reads(target):
     """The target's parser: its harness, the std modules it imports and the
@@ -523,12 +532,23 @@ def r_chaos(run):
     return m.group(2) == "0" and m.group(3) == "0", m.group(0), {}
 
 def r_soak(run):
+    """A soak's verdict as this checkout's reader gives it from the run's
+    stored rows (tools/soak/verdict.py OUT --read: nothing written), not
+    the verdict.txt the run's own reader wrote; a directory with no
+    soak.json (no rows to read) gives its stored verdict.txt, said so."""
     p = run["path"]
-    s = read(os.path.join(p, "verdict.txt") if os.path.isdir(p) else p) or ""
+    d = p if os.path.isdir(p) else os.path.dirname(p)
+    if os.path.exists(os.path.join(d, "soak.json")):
+        s = subprocess.run([sys.executable, "-I", os.path.join(root, "tools", "soak", "verdict.py"), d, "--read"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+        how = "re-read by the current reader: "
+    else:
+        s = read(os.path.join(p, "verdict.txt") if os.path.isdir(p) else p) or ""
+        how = "its stored verdict.txt (no soak.json to re-read): "
     m = re.search(r"soak (\w+): ([\d.]+) of ([\d.]+) load hours; verdict (\w+)", s)
     if not m:
-        return False, "no verdict line", {}
-    return m.group(4) == "PASS", m.group(0), {"kind": m.group(1), "hours": float(m.group(2))}
+        return False, how + "no verdict line", {}
+    return m.group(4) == "PASS", how + m.group(0), {"kind": m.group(1), "hours": float(m.group(2))}
 
 def r_ci(run):
     s = read(os.path.join(run["path"], "summary.txt")) or ""

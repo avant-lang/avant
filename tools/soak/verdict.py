@@ -156,7 +156,12 @@ def main():
     ss = rows(os.path.join(out, "samples.tsv"))
     qs = rows(os.path.join(out, "quiet.tsv"))
     totals = load(os.path.join(out, "totals.json"), {"counters": {}}).get("counters", {})
-    est = load(cfg.get("stderr_state", ""), {"counters": {}}).get("counters", {})
+    # the stderr state where the soak wrote it, else beside the rows (a
+    # soak's directory copied elsewhere and read again)
+    st = cfg.get("stderr_state", "")
+    if not os.path.exists(st):
+        st = os.path.join(out, "stderr.json")
+    est = load(st, {"counters": {}}).get("counters", {})
     load_min = len(ss)
     complete = load_min >= hours * 60
     warm = 60.0 if load_min >= 240 else load_min / 4.0
