@@ -1,0 +1,77 @@
+// eputs writes a line whole while other threads write to stderr. The
+// program runs itself as a child ("child"), which eputs a report line a
+// round while four tasks a round trap (each trap writes its own line to
+// stderr from its worker); the parent reads the child's stderr and counts
+// the lines that are neither a whole report line nor a whole trap line.
+// When eputs wrote the text and the newline as two writes, a trap line
+// could land between them: the report line then carried the trap's text
+// and its newline came alone (hundreds of lines in 5,000 rounds).
+import std.process
+import std.sync
+
+fn child {
+  sync.set_pool_size(4)
+  round = 0
+  while round < 5000 {
+    hs: Array(JoinHandle(Int)) = []
+    i = 0
+    while i < 4 {
+      idx = 3 + i
+      hs.push(spawn {
+        xs = [1, 2, 3]
+        xs[idx]
+      })
+      i += 1
+    }
+    eputs("report line ${round} with some text after it")
+    for h in hs {
+      _ = h.join()
+    }
+    round += 1
+  }
+}
+
+fn whole(line: String): Bool {
+  if line.starts_with("report line ") {
+    return line.ends_with(" with some text after it")
+  }
+  line.starts_with("avant runtime: index ") && line.ends_with(")") && !line.contains("report line")
+}
+
+fn main {
+  args = process.args()
+  if args.size > 1 && args[1] == "child" {
+    child()
+    return
+  }
+  switch process.output("/proc/self/exe", ["child"]) {
+    case o: process.Output {
+      reports = 0
+      traps = 0
+      broken = 0
+      lines = o.stderr.split("\n")
+      n = 0
+      for line in lines {
+        n += 1
+        if n == lines.size && line.size == 0 {
+          // What follows the last newline.
+          continue
+        }
+        if !whole(line) {
+          broken += 1
+        } else if line.starts_with("report line ") {
+          reports += 1
+        } else {
+          traps += 1
+        }
+      }
+      puts("child status ${o.status}")
+      puts("report lines ${reports}")
+      puts("trap lines ${traps}")
+      puts("lines not whole ${broken}")
+    }
+    case e: ProcessError {
+      puts("error ${e}")
+    }
+  }
+}

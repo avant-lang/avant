@@ -1,0 +1,146 @@
+import std.fs
+import std.process
+import std.sync
+import std.time
+
+// The program of tools/soak.sh's `pipeline` soak: rounds of a channel
+// pipeline for hours in one process, each round checking its own result.
+//
+//   pipeline PAUSE [POOL]
+//
+// POOL is the task pool's size (4 by default). A round makes its channels
+// anew: a producer sends 4,000 numbers into a buffered channel; a stage
+// turns each into a String; four workers read the strings from one
+// rendezvous channel, parse them back and send their squares to a
+// collector, which sums them; then 200 requests each carry their own reply
+// channel to a server task, and a channel closed early wakes its waiting
+// receiver. Every task is joined. Each round ends with one line on
+// standard error:
+//
+//   soak: round US ops=N err=N
+//
+// US the round's microseconds, ops the values that crossed a channel, err
+// the results that were wrong (0 in a correct runtime); the line is one
+// eprint with its newline in the string, so no other line can come
+// between the text and its newline. While the file
+// PAUSE exists the program waits between rounds; it says
+// `soak: pause 0 paused=1` once each time it starts waiting.
+
+struct Ask {
+  n: Int
+  reply: sync.Channel(Int)
+}
+
+fn main {
+  args = process.args()
+  if args.size < 2 {
+    eputs("usage: pipeline PAUSE [POOL]")
+    exit(2)
+  }
+  pause = args[1]
+  if args.size > 2 {
+    sync.set_pool_size(args[2].to_i() ?? 4)
+  } else {
+    sync.set_pool_size(4)
+  }
+  count = 4000
+  want = 0
+  i = 0
+  while i < count {
+    want += i * i
+    i += 1
+  }
+  while true {
+    if fs.exists(pause) {
+      eprint("soak: pause 0 paused=1\n")
+      while fs.exists(pause) {
+        time.sleep_ms(200)
+      }
+    }
+    t0 = now_us()
+    errs = 0
+    ops = 0
+
+    nums = sync.Channel(Int).new(64)
+    texts = sync.Channel(String).new()
+    squares = sync.Channel(Int).new(16)
+    producer = spawn {
+      j = 0
+      while j < count {
+        nums.send(j)
+        j += 1
+      }
+      nums.close()
+    }
+    stage = spawn {
+      for n in nums {
+        texts.send("n=${n}")
+      }
+      texts.close()
+    }
+    workers: Array(JoinHandle(Int)) = []
+    w = 0
+    while w < 4 {
+      workers.push(spawn {
+        seen = 0
+        for t in texts {
+          v = t[2..].to_i() ?? -1
+          squares.send(v * v)
+          seen += 1
+        }
+        seen
+      })
+      w += 1
+    }
+    collector = spawn {
+      s = 0
+      for q in squares {
+        s += q
+      }
+      s
+    }
+    _ = producer.join()
+    _ = stage.join()
+    seen = 0
+    for h in workers {
+      seen += h.join() ?? 0
+    }
+    squares.close()
+    if (collector.join() ?? -1) != want || seen != count {
+      errs += 1
+    }
+    ops += count * 3
+
+    asks = sync.Channel(Ask).new(8)
+    server = spawn {
+      for a in asks {
+        a.reply.send(a.n + 1)
+      }
+    }
+    k = 0
+    while k < 200 {
+      r = sync.Channel(Int).new(1)
+      asks.send(Ask { n: k, reply: r })
+      if (r.recv() ?? -1) != k + 1 {
+        errs += 1
+      }
+      k += 1
+    }
+    asks.close()
+    _ = server.join()
+    ops += 400
+
+    early = sync.Channel(Int).new()
+    waiter = spawn {
+      early.recv() ?? -7
+    }
+    time.sleep_ms(1)
+    early.close()
+    if (waiter.join() ?? 0) != -7 {
+      errs += 1
+    }
+    ops += 1
+
+    eprint("soak: round ${now_us() - t0} ops=${ops} err=${errs}\n")
+  }
+}

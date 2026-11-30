@@ -463,12 +463,27 @@ static void out_check(int at_exit);
 static void out_bytes(const char *p, size_t n, int32_t how) {
   if (how & 2) {
     fflush(stdout);
-    if (n) {
-      fwrite(p, 1, n, stderr);
+    /* The text and its newline under one hold of stderr's lock, so a line
+     * another thread writes (a task's trap line) never lands between
+     * them; a line that fits the buffer below goes as one write of the
+     * unbuffered stream, so a process sharing the descriptor cannot cut
+     * it either. Two calls, each taking the lock, once let another
+     * thread's line join this one and its newline follow alone. */
+    flockfile(stderr);
+    if ((how & 1) && n < 1024) {
+      char line[1024];
+      memcpy(line, p, n);
+      line[n] = '\n';
+      fwrite_unlocked(line, 1, n + 1, stderr);
+    } else {
+      if (n) {
+        fwrite_unlocked(p, 1, n, stderr);
+      }
+      if (how & 1) {
+        putc_unlocked('\n', stderr);
+      }
     }
-    if (how & 1) {
-      putc('\n', stderr);
-    }
+    funlockfile(stderr);
   } else {
     avant_out_whole(p, n, how & 1);
   }

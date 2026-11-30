@@ -134,27 +134,28 @@ def order():
     # stream: every frame must arrive whole, none inside another. The
     # socket is handed 4 KiB of an answer at a time (the suite's internal
     # variable), so every answer's rest is queued behind its first piece.
+    # N answers, asked one at a time as the last one arrives; each ask
+    # tells the server's task to send 2,000 one-byte texts by id while the
+    # loop thread begins the answer. An answer that meets texts already
+    # queued is refused for the queue's bound: the server says so (the
+    # text "r") and the peer asks again. The round is that work and ends
+    # when every frame of it has come (N answers, 2,000 texts an ask),
+    # however long the machine's load makes it; only a stream that stops
+    # for 60 s, a frame that is not whole, or 20 N asks end it early. The
+    # server's idle pings (nothing is sent while an answer comes) are
+    # answered.
     env["AVANT_HTTP_WS_WRITE_CHUNK"] = "4096"
     srv, port = start_server(["--avant-threads=4"])
     s, buf = ws_connect(port)
     expect = bytes(97 + i % 26 for i in range(4194304))
     s.sendall(frame(1, b"start"))
-    stop = [False]
-
-    def asker():
-        while not stop[0]:
-            try:
-                s.sendall(frame(1, b"big"))
-            except OSError:
-                return
-            time.sleep(0.02)
-
-    threading.Thread(target=asker, daemon=True).start()
+    burst = 2000
     bigs = 0
     texts = 0
+    asks = 1
+    refused = 0
     bad = None
-    deadline = time.time() + n
-    s.settimeout(30)
+    s.settimeout(60)
     # The bytes read and the offset of the next frame in them: read at an
     # offset (slicing the rest away at every small frame copied the
     # buffer each time, and a client that slow made the server close the
@@ -179,7 +180,8 @@ def order():
             data += d
         return True
 
-    while time.time() < deadline and bigs < 12:
+    s.sendall(frame(1, b"big"))
+    while bigs < n or texts < burst * asks:
         if not need(2):
             bad = why[0]
             break
@@ -199,7 +201,7 @@ def order():
                 break
             ln = int.from_bytes(data[pos + 2:pos + 10], "big")
             hl = 10
-        if (b0 & 0x70) or (b1 & 0x80) or op not in (1, 2) or ln > 8 << 20:
+        if (b0 & 0x70) or (b1 & 0x80) or op not in (1, 2, 9) or ln > 8 << 20 or op == 9 and (ln > 125 or not b0 & 0x80):
             bad = f"a frame head {b0:#x} {b1:#x} of {ln} bytes"
             break
         if not need(hl + ln):
@@ -207,20 +209,41 @@ def order():
             break
         start = pos + hl
         pos = start + ln
-        if op == 1:
-            if ln != 1 or data[start] != 0x74:
+        if op == 9:
+            # The server pings a connection that sent nothing for its idle
+            # timeout (a slow round under load): a whole control frame
+            # between two others, answered.
+            s.sendall(frame(10, bytes(data[start:pos])))
+        elif op == 1:
+            if ln != 1 or data[start] not in (0x72, 0x74):
                 bad = f"a text frame of {ln} bytes"
                 break
+            if data[start] == 0x72:
+                refused += 1
+                if asks >= 20 * n:
+                    bad = f"{refused} answers refused in {asks} asks"
+                    break
+                asks += 1
+                s.sendall(frame(1, b"big"))
+                continue
             texts += 1
+            if texts > burst * asks:
+                bad = f"{texts} texts for {asks} asks"
+                break
         elif data[start:pos] != expect:
             bad = "a binary frame that is not the 4 MiB answer"
             break
         else:
             bigs += 1
-    stop[0] = True
+            if bigs < n:
+                asks += 1
+                s.sendall(frame(1, b"big"))
+            elif bigs > n:
+                bad = f"{bigs} answers for {n} asked"
+                break
     stop_server(srv)
-    if bad is None and (bigs < 2 or texts < 10):
-        bad = f"too few frames ({bigs} answers, {texts} texts)"
+    if bad is None and (bigs != n or texts != burst * asks):
+        bad = f"{bigs} of {n} answers, {texts} of {burst * asks} texts"
     print(f"order={bad or 'every frame whole'}")
 
 

@@ -44,12 +44,20 @@
 #                     thread is not)
 #   CHAOS_COMPILER    the compiler (default bin/avant-c-llvm)
 #   CHAOS_JOBS        runs at once (default 4)
-#   CHAOS_LIMIT       seconds a run may take (default 180; 600 under
-#                     stress); past it the run is a hang
+#   CHAOS_LIMIT       seconds of CPU time a run's process tree may use
+#                     (default 180; 600 under stress); a run that uses
+#                     them, or whose tree does not move (no CPU time used,
+#                     no process started or ended) for that long or 300 s,
+#                     whichever is less, or that runs four times that long
+#                     on the clock, is a hang, as the test runner bounds a
+#                     test file. CPU time, not the wall clock: on a
+#                     machine loaded to several processes a CPU a run takes
+#                     that many times longer, and a wall bound read slow
+#                     runs as hangs.
 #   CHAOS_SEED        mixed into every run's seed (default 0)
 #   CHAOS_TEST_JOBS   --jobs of each `avant test` of the tests step
-#                     (default 2); CHAOS_TEST_LIMIT its time limit
-#                     (default 900 s)
+#                     (default 2); CHAOS_TEST_LIMIT its bound, as
+#                     CHAOS_LIMIT's (default 900 s of CPU time)
 #   CHAOS_YIELD, CHAOS_SLEEP, CHAOS_SLEEP_US
 #                     passed as AVANT_CHAOS_YIELD, ... (the runtime's
 #                     defaults when unset)
@@ -78,6 +86,85 @@ now() { date +%s.%N; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", b - a }'; }
 seed_of() { printf '%s' "$*" | cksum | cut -d' ' -f1; }
 
+# The CPU time of PID's process tree in clock ticks (each process's own,
+# and its children's that it has waited for) and the tree's members, as
+# "TICKS PID,PID,...". A process gone meanwhile counts nothing.
+tree_cpu() {
+  bw_t=0 bw_mark="" bw_todo=$1
+  while :; do
+    # shellcheck disable=SC2086 # the pids are words
+    set -- $bw_todo
+    [ $# -gt 0 ] || break
+    bw_p=$1
+    shift
+    bw_todo=$*
+    bw_st=$(cat "/proc/$bw_p/stat" 2> /dev/null) || continue
+    # The fields after the command's name (which may hold spaces).
+    bw_st=${bw_st##*) }
+    # shellcheck disable=SC2086 # the fields are words
+    set -- $bw_st
+    [ $# -ge 15 ] || continue
+    shift 11
+    bw_t=$((bw_t + $1 + $2 + $3 + $4))
+    bw_mark="$bw_mark,$bw_p"
+    bw_kids=$(cat /proc/"$bw_p"/task/*/children 2> /dev/null)
+    bw_todo="$bw_todo $bw_kids"
+  done
+  echo "$bw_t $bw_mark"
+}
+
+# Stops PID's process tree: TERM, then KILL what is left after 5 s.
+tree_stop() {
+  bw_spid=$1
+  bw_pids=$(tree_cpu "$bw_spid" | cut -d' ' -f2 | tr ',' ' ')
+  # shellcheck disable=SC2086 # pids are words
+  [ -n "$bw_pids" ] && kill -TERM $bw_pids 2> /dev/null
+  bw_k=0
+  while [ $bw_k -lt 50 ] && kill -0 "$bw_spid" 2> /dev/null; do
+    sleep 0.1
+    bw_k=$((bw_k + 1))
+  done
+  # shellcheck disable=SC2086 # pids are words
+  [ -n "$bw_pids" ] && kill -KILL $bw_pids 2> /dev/null
+}
+
+# Waits for the run PID (a child of this shell) under a bound of LIMIT
+# seconds (CHAOS_LIMIT's rule, above); its status is the run's, and
+# bound_why says why the run was stopped ("" when it ended by itself).
+bound_wait() {
+  bw_pid=$1
+  bw_lim=$2
+  bw_stall=$bw_lim
+  [ "$bw_stall" -gt 300 ] && bw_stall=300
+  bw_hz=$(getconf CLK_TCK 2> /dev/null || echo 100)
+  bound_why=""
+  bw_start=$(date +%s)
+  bw_moved=$bw_start
+  bw_last=""
+  bw_nap=0.02
+  while kill -0 "$bw_pid" 2> /dev/null; do
+    sleep "$bw_nap"
+    case "$bw_nap" in 0.02) bw_nap=0.05 ;; 0.05) bw_nap=0.1 ;; 0.1) bw_nap=0.25 ;; 0.25) bw_nap=0.5 ;; *) bw_nap=1 ;; esac
+    [ "$bw_nap" = 1 ] || continue
+    bw_now_s=$(date +%s)
+    bw_cur=$(tree_cpu "$bw_pid")
+    [ "$bw_cur" = "$bw_last" ] || { bw_last=$bw_cur; bw_moved=$bw_now_s; }
+    bw_ticks=${bw_cur%% *}
+    if [ "$bw_ticks" -ge $((bw_lim * bw_hz)) ]; then
+      bound_why="used ${bw_lim}s of CPU time"
+    elif [ $((bw_now_s - bw_moved)) -ge "$bw_stall" ]; then
+      bound_why="did not move for ${bw_stall}s"
+    elif [ $((bw_now_s - bw_start)) -ge $((4 * bw_lim)) ]; then
+      bound_why="no end in $((4 * bw_lim))s, four times the limit"
+    fi
+    if [ -n "$bound_why" ]; then
+      tree_stop "$bw_pid"
+      break
+    fi
+  done
+  wait "$bw_pid"
+}
+
 # One run: --one OUT PROGRAM MODE BUILD ROUND (xargs calls it).
 if [ "${1:-}" = --one ]; then
   out=$2 p=$3 m=$4 b=$5 i=$6
@@ -100,15 +187,16 @@ if [ "${1:-}" = --one ]; then
   (cd "$d/run" && exec env -u AVANT_CHAOS_VERBOSE TMPDIR="$d/tmp" AVANT_CHAOS_SEED="$seed" \
     ${CHAOS_YIELD:+AVANT_CHAOS_YIELD=$CHAOS_YIELD} ${CHAOS_SLEEP:+AVANT_CHAOS_SLEEP=$CHAOS_SLEEP} \
     ${CHAOS_SLEEP_US:+AVANT_CHAOS_SLEEP_US=$CHAOS_SLEEP_US} $envw $tsan \
-    timeout -k 5 "$limit" "$bin" > "$d/out" 2> "$d/err" < /dev/null)
+    "$bin" > "$d/out" 2> "$d/err" < /dev/null) &
+  bound_wait $! "$limit"
   rc=$?
   t1=$(now)
   want=$(awk -v p="$p" '$1 == p { print $2 }' "$G/status.txt")
   why=""
   verdict=ok
-  if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+  if [ -n "$bound_why" ]; then
     verdict=hang
-    why="no end in ${limit}s"
+    why=$bound_why
   else
     [ "$rc" = "$want" ] || why="status $rc, golden $want"
     cmp -s "$d/out" "$G/$k.out" || why="$why${why:+, }stdout"
@@ -150,13 +238,14 @@ if [ "${1:-}" = --one-test ]; then
   comp=$(realpath -m "${CHAOS_COMPILER:-$root/bin/avant-c-llvm}")
   t0=$(now)
   (cd "$root" && exec env -u AVANT_CHAOS_VERBOSE TMPDIR="$d/tmp" AVANT_RUNTIME_SANITIZE="$rt" AVANT_CHAOS_SEED="$seed" \
-    AVANT_COMPILER="$comp" timeout -k 5 "${CHAOS_TEST_LIMIT:-900}" "$comp" test --jobs "${CHAOS_TEST_JOBS:-2}" "$f" > "$d/log" 2>&1 < /dev/null)
+    AVANT_COMPILER="$comp" "$comp" test --jobs "${CHAOS_TEST_JOBS:-2}" "$f" > "$d/log" 2>&1 < /dev/null) &
+  bound_wait $! "${CHAOS_TEST_LIMIT:-900}"
   rc=$?
   t1=$(now)
   verdict=ok
   why=""
-  if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
-    verdict=hang; why="no end in ${CHAOS_TEST_LIMIT:-900}s"
+  if [ -n "$bound_why" ]; then
+    verdict=hang; why=$bound_why
   elif [ $rc -ne 0 ]; then
     verdict=fail; why="avant test exited $rc"
   fi

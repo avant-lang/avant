@@ -33,9 +33,16 @@ under a time limit (four times its time in the map, at least 120 s), until
 one fails: the mutant is `killed` by that file (a status other than 0, a
 time-out included). When none fails it `survived`; when no test file runs
 the line it is `unreached`. J mutants run at once (default 2); --until S
-starts no new mutant after S seconds (a step of a campaign: the results
-are appended to OUT/results.tsv and a later run takes the sites not yet in
-it); --sites A-B limits the run to those numbers; --also TEST adds a test
+bounds the run to S seconds from its start (a step of a campaign: the
+results are appended to OUT/results.tsv and a later run takes the sites not
+yet in it). Within the bound a test file starts only when its expected
+time (the baseline's, else the map's) ends before it, and a file still
+running at the bound (the machine's load made it slower) is stopped then;
+a site whose files are not all run is not a result yet: the files it
+passed are kept in OUT/progress.tsv and the next run goes on from its next
+file. A file stopped at the bound is run whole by the next run, first,
+whatever its time, so a file longer than the bound still ends; the baseline
+keeps the same bound. --sites A-B limits the run to those numbers; --also TEST adds a test
 file to every site's list (a new test written for survivors). Before the
 first mutant every listed test file runs once with no site skipped, and a
 file that fails there is left out of every list (named in OUT/baseline.tsv).
@@ -300,7 +307,12 @@ def tests_for(hits, f, mline, span):
     return out
 
 
-def run_test(work, test, site, limit, logdir):
+STOPPED = -1000
+
+
+def run_test(work, test, site, limit, logdir, stop_at=None):
+    """One test file with site N skipped: its status and time. STOPPED
+    when it was still running at stop_at (time.time()), stopped then."""
     env = dict(os.environ)
     env["AVANT_CHECKER_SKIP"] = str(site)
     env["AVANT_COMPILER"] = "./bin/avant-c-llvm"
@@ -312,14 +324,28 @@ def run_test(work, test, site, limit, logdir):
     t0 = time.time()
     with open(log, "wb") as lg:
         try:
-            r = subprocess.run(["timeout", "-k", "10", str(int(limit)), "./bin/avant-c-llvm", "test", "--jobs", "2", test],
-                               cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=lg, stderr=subprocess.STDOUT)
-            rc = r.returncode
+            pr = subprocess.Popen(["timeout", "-k", "10", str(int(limit)), "./bin/avant-c-llvm", "test", "--jobs", "2", test],
+                                  cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=lg, stderr=subprocess.STDOUT)
+            rc = None
+            while rc is None:
+                try:
+                    rc = pr.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    if stop_at is not None and time.time() >= stop_at:
+                        # TERM to timeout, which passes it on: the runner
+                        # stops its own jobs.
+                        pr.terminate()
+                        try:
+                            pr.wait(timeout=30)
+                        except subprocess.TimeoutExpired:
+                            pr.kill()
+                            pr.wait()
+                        rc = STOPPED
         except OSError:
             rc = 255
     shutil.rmtree(tmp, ignore_errors=True)
     dt = time.time() - t0
-    if rc == 0:
+    if rc == 0 or rc == STOPPED:
         os.remove(log)
     else:
         # Keep the end of a killing run's log only.
@@ -344,6 +370,8 @@ def cmd_run(out, mp, args):
             also.append(args[i + 1]); i += 2
         else:
             sys.stderr.write("checker-mutants: unknown option %s\n" % args[i]); return 2
+    begun = time.time()
+    deadline = None if until is None else begun + until
     work = os.path.join(out, "work")
     sites = read_sites(out)
     hits, times, tree = load_map(mp)
@@ -362,6 +390,23 @@ def cmd_run(out, mp, args):
         with open(resf) as h:
             for ln in h:
                 done.add(int(ln.split("\t", 1)[0]))
+    # A site's files already run by an earlier step (passed: rc 0), and
+    # those stopped at an earlier step's bound (rc STOPPED: run whole now).
+    progf = os.path.join(out, "progress.tsv")
+    passed, whole = {}, set()
+    if os.path.exists(progf):
+        with open(progf) as h:
+            for ln in h:
+                n, t, rc, dt = ln.rstrip("\n").split("\t")
+                if int(rc) == 0:
+                    passed.setdefault(int(n), {})[t] = float(dt)
+                else:
+                    whole.add((int(n), t))
+
+    def fits(t):
+        # A file starts within the bound only when it is expected to end
+        # before it.
+        return deadline is None or time.time() + times.get(t, 60.0) <= deadline
     # The baseline: every test file any site lists, once, nothing skipped.
     basef = os.path.join(out, "baseline.tsv")
     bad = set()
@@ -387,10 +432,12 @@ def cmd_run(out, mp, args):
         def base_one():
             while True:
                 with lock:
-                    if not todo:
+                    if not todo or not fits(todo[0]):
                         return
                     t = todo.pop(0)
-                rc, dt = run_test(work, t, 0, max(240, 4 * times.get(t, 60.0)), logdir)
+                rc, dt = run_test(work, t, 0, max(240, 4 * times.get(t, 60.0)), logdir, deadline)
+                if rc == STOPPED:
+                    continue
                 with lock:
                     based[t] = (rc, dt)
                     with open(basef, "a") as h:
@@ -400,32 +447,61 @@ def cmd_run(out, mp, args):
             x.start()
         for x in th:
             x.join()
+        if todo or len(based) < len(listed):
+            left = sorted(t for t in listed if t not in based)
+            print("checker-mutants: the bound came in the baseline; %d test files left for the next run: %s" % (len(left), " ".join(left)))
+            return 0
     for t, (rc, dt) in based.items():
         if rc != 0:
             bad.add(t)
         else:
             times[t] = dt
-    start = time.time()
     queue = [p for p in plan if p[0] not in done]
+    # A site with a file stopped at the last bound goes first, so that
+    # file runs whole at the start of this run.
+    queue.sort(key=lambda p: 0 if any((p[0], t) in whole for t in p[3]) else 1)
     lock = threading.Lock()
+    held = []
+
+    def note(n, t, rc, dt):
+        with lock:
+            with open(progf, "a") as h:
+                h.write("%d\t%s\t%d\t%.1f\n" % (n, t, rc, dt))
 
     def one():
         while True:
             with lock:
-                if not queue or (until is not None and time.time() - start > until):
+                if not queue or deadline is not None and time.time() >= deadline:
                     return
                 n, f, line, ts = queue.pop(0)
             ts = sorted([t for t in ts if t not in bad], key=lambda t: (times.get(t, 60.0), t))
+            ts.sort(key=lambda t: 0 if (n, t) in whole else 1)
             verdict, by, ran = "unreached", "", 0.0
+            finished = True
             if ts:
                 verdict = "survived"
                 for t in ts:
-                    rc, dt = run_test(work, t, n, max(120, 4 * times.get(t, 60.0)), logdir)
+                    if t in passed.get(n, {}):
+                        ran += passed[n][t]
+                        continue
+                    run_whole = (n, t) in whole
+                    if not run_whole and not fits(t):
+                        finished = False
+                        break
+                    rc, dt = run_test(work, t, n, max(120, 4 * times.get(t, 60.0)), logdir, None if run_whole else deadline)
+                    if rc == STOPPED:
+                        note(n, t, rc, dt)
+                        finished = False
+                        break
                     ran += dt
                     if rc != 0:
                         verdict, by = "killed", "%s (status %d)" % (t, rc)
                         break
+                    note(n, t, rc, dt)
             with lock:
+                if not finished:
+                    held.append(n)
+                    continue
                 with open(resf, "a") as h:
                     h.write("%d\t%s\t%d\t%s\t%s\t%d\t%.1f\n" % (n, f, line, verdict, by, len(ts), ran))
     th = [threading.Thread(target=one) for _ in range(jobs)]
@@ -433,7 +509,7 @@ def cmd_run(out, mp, args):
         x.start()
     for x in th:
         x.join()
-    print("checker-mutants: %d sites in this run's range, %d left" % (len(plan), len(queue)))
+    print("checker-mutants: %d sites in this run's range, %d left (%d of them begun, to go on from their next file), %.0f s" % (len(plan), len(queue) + len(held), len(held), time.time() - begun))
     return 0
 
 

@@ -1,0 +1,115 @@
+import std.http
+import std.process
+import std.sync
+
+// The server of tools/soak.sh's `http` and `ws` soaks: one process kept
+// up for the whole soak while tools/soak/client.py loads it with a mixed
+// load, every answer checkable by the client.
+//
+//   server PORT LOOPS
+//
+// HTTP routes:
+//   GET  /hello           "hello"
+//   POST /echo            the body, as it came
+//   GET  /big?n=K         K * 1024 bytes of a fixed pattern (K up to 1024)
+//   GET  /work?n=N        builds a hash and an array of N entries, answers
+//                         the sum of i * i for i below N (allocation per
+//                         request for the collector)
+//   GET  /later?n=N       the same sum, computed by a task spawned for the
+//                         request and never joined, sent through the
+//                         request's reply
+//   GET  /trap            the handler traps (an index out of bounds): the
+//                         server answers 500 and goes on
+//   GET  /wsopen          the WebSocket connections open now
+// WebSocket route /ws: every message echoed as it came (text or binary).
+// Once listening it says `soak: listening 0 listening=1 port=PORT` on
+// standard error (tools/soak/stderr.py's form; stdout is buffered).
+
+fn sum_squares(n: Int): Int {
+  keys: Hash(String, Int) = [:]
+  parts: Array(Int) = []
+  i = 0
+  while i < n {
+    keys["k${i}"] = i
+    parts.push(i * i)
+    i += 1
+  }
+  total = 0
+  for p in parts {
+    total += p
+  }
+  if keys.size != n {
+    return -1
+  }
+  total
+}
+
+fn pattern(kib: Int): String {
+  b = Buf.new()
+  i = 0
+  while i < kib * 1024 {
+    b.push_byte(97 + i % 26)
+    i += 1
+  }
+  b.to_s()
+}
+
+fn main {
+  args = process.args()
+  if args.size < 3 {
+    puts("usage: server PORT LOOPS")
+    return
+  }
+  port = args[1].to_i() ?? 0
+  loops = args[2].to_i() ?? 1
+  big = pattern(1024)
+  open = sync.Mutex(Int).new(0)
+  if server = http.listen(port, max_body: 1048576, loops: loops) {
+    server.get("/hello", (req) {
+      http.Response.text("hello")
+    })
+    server.post("/echo", (req) {
+      http.Response.bytes(req.body())
+    })
+    server.get("/big", (req) {
+      k = (req.param("n") ?? "1").to_i() ?? 1
+      if k < 1 || k > 1024 {
+        return http.Response.text("bad n", 400)
+      }
+      http.Response.text(big[0..k * 1024])
+    })
+    server.get("/work", (req) {
+      n = (req.param("n") ?? "10").to_i() ?? 10
+      http.Response.text("${sum_squares(n)}")
+    })
+    server.get("/later", (req) {
+      n = (req.param("n") ?? "10").to_i() ?? 10
+      reply = req.reply()
+      _ = spawn {
+        _ = reply.send(http.Response.text("${sum_squares(n)}"))
+      }
+      http.Response.later()
+    })
+    server.get("/trap", (req) {
+      xs = [1, 2, 3]
+      i = req.path.size
+      http.Response.text("${xs[i]}")
+    })
+    server.get("/wsopen", (req) {
+      http.Response.text("${open.with (c) { c }}")
+    })
+    server.websocket_open("/ws", (conn, req) {
+      open.with (c) { c += 1 }
+    })
+    server.websocket_close("/ws", (conn, code, reason) {
+      open.with (c) { c -= 1 }
+    })
+    server.websocket("/ws", (conn, msg) {
+      _ = conn.send_message(msg)
+    })
+    eprint("soak: listening 0 listening=1 port=${server.port()}\n")
+    server.serve()
+  } else e {
+    puts("listen failed: ${e}")
+  }
+}
