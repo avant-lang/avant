@@ -10,18 +10,21 @@ import std.process
 // task block in a FIFO's open (for writing, then for reading) while the
 // main thread allocates through many collections and only then opens
 // the FIFOs itself; it is compiled (--debug) and run in the suite's
-// environment with a bound of 60 s, and must end with both sides' texts.
+// environment with a bound of 300 s, and must end with both sides' texts.
 // A thread that blocked while running would stop the main thread at its
-// first collection, and the run would reach the bound.
+// first collection, and the run would reach the bound. The bound is the
+// test runner's stall bound, not a time the run should take: under the
+// stress modes it takes about 12 s of CPU time, which a machine loaded
+// several times over its CPUs stretched past 60 s of wall time.
 //
-// Its cost: one compile and one run, about 2 s.
+// Its cost: one compile and one run, about 2 s (12 s under the stress modes).
 
 fn test_file_native(c: Checks, compiler: String, root: String, dir: String) {
   src = "${root}/tests/fixtures/native_files/fifo.av"
   jobs = [compile_job_flags("", compiler, src, "${dir}/fifo", "${dir}/fifo.log", [])]
   run_waves(jobs)
   c.eq_int(jobs[0].code, 0, "fifo.av: compiles")
-  sh = "cd ${dir} && rm -f to_main to_task && mkfifo to_main to_task && exec timeout -k 5 60 ./fifo ${dir} > fifo.out 2> fifo.err < /dev/null"
+  sh = "cd ${dir} && rm -f to_main to_task && mkfifo to_main to_task && exec timeout -k 5 300 ./fifo ${dir} > fifo.out 2> fifo.err < /dev/null"
   runs = [HJob.new("/bin/sh", ["-c", sh], "${dir}/fifo.sh.log")]
   run_waves(runs)
   c.eq_int(runs[0].code, 0, "fifo: exit 0 within the bound (124: a thread blocked in a file call held the collection)")
