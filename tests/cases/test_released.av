@@ -73,11 +73,28 @@ fn test_release_check(c: Checks, root: String, dir: String) {
   _ = fs.make_dir("${ev}/http")
   _ = fs.make_dir("${ev}/ws")
   _ = fs.make_dir("${ev}/confws")
+  // A pipeline soak made at the first commit and confirmed by a run made
+  // at the last commit that changed a file the pipeline soak reads: the
+  // confirmation is on other code with those files unchanged, so it counts.
+  preads_log = "${dir}/rc-preads.log"
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", "--reads", "soak", "pipeline"], preads_log)
+  preads = (fs.read(preads_log) ?? "").strip().split("\n")
+  plog_args = ["-C", root, "log", "-1", "--format=%H", "--"]
+  plog_args.concat(preads)
+  _ = run_out("/usr/bin/git", plog_args, "${dir}/rc-plast.log")
+  plast = (fs.read("${dir}/rc-plast.log") ?? "").strip()
+  pdiff_args = ["-C", root, "diff", "--quiet", plast, head, "--"]
+  pdiff_args.concat(preads)
+  psame = plast.size > 0 && plast != head && plast != first && (run_out("/usr/bin/git", pdiff_args, "${dir}/rc-pdiff.log") ?? -1) == 0
+  _ = fs.make_dir("${ev}/pipe")
+  _ = fs.make_dir("${ev}/confpipe")
+  _ = fs.write("${ev}/pipe/verdict.txt", "soak pipeline: 8.00 of 8.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/confpipe/verdict.txt", "soak pipeline: 0.50 of 0.50 load hours; verdict PASS\n")
   _ = fs.write("${ev}/spawn/verdict.txt", "soak spawn: 8.00 of 8.00 load hours; verdict PASS\n")
   _ = fs.write("${ev}/http/verdict.txt", "soak http: 8.00 of 8.00 load hours; verdict PASS\n")
   _ = fs.write("${ev}/ws/verdict.txt", "soak ws: 8.00 of 8.00 load hours; verdict PASS\n")
   _ = fs.write("${ev}/confws/verdict.txt", "soak ws: 0.50 of 0.50 load hours; verdict PASS\n")
-  soaks = "soak ${last} spawn kind=spawn\nsoak ${first} http kind=http\nsoak ${first} ws kind=ws\nconfirm ${head} confws of=soak key=ws run=rc/ws\n"
+  soaks = "soak ${last} spawn kind=spawn\nsoak ${first} http kind=http\nsoak ${first} ws kind=ws\nconfirm ${head} confws of=soak key=ws run=rc/ws\nsoak ${first} pipe kind=pipeline\nconfirm ${plast} confpipe of=soak key=pipeline run=rc/pipe\n"
   _ = fs.write("${ev}/evidence.txt", "# made up by the test\nsan-address ${head} addr\nsan-undefined ${head} ub\nsan-thread ${first} tsan\n${soaks}")
   status = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log") ?? -1
   c.eq_int(status, 1, "release-check: red when instruments are missing or red (${fs.read("${ev}/check.log") ?? "no log"})")
@@ -96,6 +113,10 @@ fn test_release_check(c: Checks, root: String, dir: String) {
     c.expect(table.contains("| green (carried from ${first.slice(0, 8)}, confirmed by rc/confws) |"), "release-check: a confirmation run carries it")
     c.expect(table.contains("| confirm (of soak ws) | ${head.slice(0, 12)} | yes (same tree) | green |"), "release-check: the confirmation run listed")
     c.expect(crit.contains("ws verdict PASS (8.00 h) (carried)"), "release-check: the carried soak's numbers marked carried")
+  }
+  if psame {
+    c.expect(table.contains("| confirm (of soak pipeline) | ${plast.slice(0, 12)} | no (") && table.contains("| green (made on ${plast.slice(0, 8)}: the files it reads unchanged) |"), "release-check: a confirmation made on other code with its files unchanged counts")
+    c.expect(table.contains("| green (carried from ${first.slice(0, 8)}, confirmed by rc/confpipe) |"), "release-check: that confirmation carries the soak")
   }
 }
 

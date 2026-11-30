@@ -30,7 +30,9 @@
 #
 # read as the instrument's own output and green for that part (a fuzz
 # target run with no crash, a plant kind killed at 95% or more, a soak
-# that passed, generated programs that all agree, ...); run= names the
+# that passed, generated programs that all agree, ...); a confirmation
+# made on other code counts too when the files its instrument reads for
+# that part are unchanged between its commit and TREE; run= names the
 # carried run by its path's last two parts when more than one could be
 # meant. Every other instrument runs on TREE's code.
 # Where an instrument's output names the commit it ran on, that name must
@@ -616,16 +618,36 @@ for r in runs:
     named = r["facts"].get("named")
     r["named_ok"] = named is None or r["commit"].startswith(named) or named.startswith(r["commit"])
 
-confirms = [c for c in runs if c["inst"] == "confirm" and c["green"] and c["eq"] and c["named_ok"]]
+def confirm_here(c, key):
+    """Whether confirmation run C counts for the release's code: made on
+    it, or on code where the files its instrument reads for KEY are the
+    release's (the carry rule, applied to the confirmation itself)."""
+    if c["eq"]:
+        return True
+    paths = reads_of(c["notes"].get("of"), key)
+    return paths is not None and not changed_reads(c["commit"], paths)
+
+confirms = [c for c in runs if c["inst"] == "confirm" and c["green"] and c["named_ok"]]
 for r in runs:
     # keys: part -> (counts, how): on this code, carried with its files
     # unchanged, carried with a confirmation run, or needing one.
     r["keys"] = {}
+    if r["inst"] == "confirm":
+        key = r["notes"].get("key")
+        if r["eq"]:
+            r["keys"][key] = (True, "")
+        elif confirm_here(r, key):
+            r["keys"][key] = (True, "made on %s: the files it reads unchanged" % r["commit"][:8])
+        else:
+            r["keys"][key] = (False, "")
+        r["ok"] = bool(r["green"] and r["named_ok"] and all(v[0] for v in r["keys"].values()))
+        r["carried"] = not r["eq"] and r["ok"]
+        continue
     for key in run_keys(r):
         if r["eq"]:
             r["keys"][key] = (True, "")
             continue
-        paths = None if r["inst"] == "confirm" else reads_of(r["inst"], key)
+        paths = reads_of(r["inst"], key)
         if paths is None:
             r["keys"][key] = (False, "")
             continue
@@ -634,7 +656,7 @@ for r in runs:
             r["keys"][key] = (True, "carried from %s: the files it reads unchanged" % r["commit"][:8])
             continue
         cs = [c for c in confirms if c["notes"].get("of") == r["inst"] and c["notes"].get("key") in (None, key)
-              and c["notes"].get("run", label(r)) == label(r) and confirms_key(c, key)]
+              and c["notes"].get("run", label(r)) == label(r) and confirms_key(c, key) and confirm_here(c, key)]
         if cs:
             r["keys"][key] = (True, "carried from %s, confirmed by %s" % (r["commit"][:8], label(cs[-1])))
         else:
@@ -674,7 +696,9 @@ def row(name, r):
         v = "**ran on %s**" % r["facts"].get("named")
     elif r["eq"]:
         v = "green"
-    elif r["inst"] == "confirm" or reads_of(r["inst"], run_keys(r)[0]) is None:
+    elif r["inst"] == "confirm":
+        v = ("green (%s)" % next(iter(r["keys"].values()))[1]) if r["ok"] else "**not this tree**"
+    elif reads_of(r["inst"], run_keys(r)[0]) is None:
         v = "**not this tree**"
     else:
         # One phrase a part, the parts with the same phrase together.
