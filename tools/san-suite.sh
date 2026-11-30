@@ -109,7 +109,7 @@ supp=$root/tests/san
 # 256 MiB per process times the suite's processes fills the machine).
 san_env() {
   rep=$1
-  sig="handle_segv=0:handle_sigbus=0:handle_sigfpe=0:handle_sigill=0:handle_abort=0"
+  sig="handle_segv=0:handle_sigbus=0:handle_sigfpe=0:handle_sigill=0:handle_abort=0${sym:+:external_symbolizer_path=$sym}"
   case "$mode" in
     address)
       echo "ASAN_OPTIONS=log_path=$rep/asan:$sig:allocator_may_return_null=1:detect_stack_use_after_return=0:quarantine_size_mb=16:malloc_context_size=12:detect_leaks=1"
@@ -120,6 +120,15 @@ san_env() {
       echo "TSAN_OPTIONS=log_path=$rep/tsan:$sig:allocator_may_return_null=1:exitcode=0:second_deadlock_stack=1:suppressions=$supp/tsan.supp:print_suppressions=1" ;;
   esac
 }
+
+# The symbolizer that names a report's frames: llvm-symbolizer beside the
+# runtime's clang, else on the PATH. A sanitizer without one falls back on
+# addr2line, whose warnings about LLVM's line tables land on the program's
+# own standard error (a test that reads its child's error lines then
+# fails), and a report with no names matches no suppression: the build
+# step is red without one.
+sym=$(dirname "$(sh runtime/build.sh --cc 2> /dev/null)")/llvm-symbolizer
+[ -x "$sym" ] || sym=$(command -v llvm-symbolizer 2> /dev/null) || sym=""
 
 # The CPUs a step uses (the comment on SAN_SUITE_RUNNER has the measures).
 step_cpus() {
@@ -150,7 +159,8 @@ do_step() {
   start=$(date +%s)
   case "$n" in
     build)
-      sh runtime/build.sh --sanitize="$mode" > "$log" 2>&1 ;;
+      if [ -z "$sym" ]; then echo "san-suite.sh: no llvm-symbolizer beside $(sh runtime/build.sh --cc 2> /dev/null) or on the PATH: a report would name no function, and match no suppression (tools/install-llvm.sh installs one)" > "$log"; ( exit 1 )
+      else echo "symbolizer: $sym" > "$log"; sh runtime/build.sh --sanitize="$mode" >> "$log" 2>&1; fi ;;
     suite)
       files=""
       [ "$mode" = thread ] && files=$thread_tests
