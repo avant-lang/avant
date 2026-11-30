@@ -30,8 +30,8 @@
 #                  each program, mode and build with a failure or a run past
 #                  its bound a finding with its seeds
 #   soak           each soak (tools/soak.sh http, ws, spawn, pipeline) for
-#                  SCALE hours [0.25]; each soak whose verdict is not PASS a
-#                  finding
+#                  SCALE hours [0.25]; each soak whose verdict is FAIL (or
+#                  that gave none) a finding
 #
 # OUT/upload/ holds what the job uploads: the summary, the findings, every
 # step's log and each campaign's small result files (not the work trees),
@@ -229,7 +229,9 @@ case "$part" in
       timeout -k 30 $(awk -v h="$h" 'BEGIN { printf "%d", h * 3600 + 1800 }') sh tools/soak.sh "$k" "$h" "$out/soak-$k" < /dev/null > "$out/soak-$k.log" 2>&1
       v=$(head -n 1 "$out/soak-$k/verdict.txt" 2> /dev/null)
       say "soak $k: $h h, ${v:-no verdict line (soak-$k.log)}"
-      case "$v" in PASS*) ;; *)
+      # (its first line: `soak KIND: H of H load hours; verdict PASS|FAIL|INCOMPLETE`;
+      # INCOMPLETE, a soak too short for the bar's rows, is reported, not filed)
+      case "$v" in *"verdict PASS"*|*"verdict INCOMPLETE"*) ;; *)
         { echo "The $k soak of $h hours did not end in PASS: \`${v:-no verdict}\`."; echo; echo "Its samples and table are in the job's artifact (soak-$k/); \`tools/soak.sh $k $h OUT\` runs it again."; } |
           finding "soak-$k" "soak: $k did not pass" ;;
       esac
