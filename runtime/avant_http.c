@@ -4763,12 +4763,26 @@ avant_int avant_http_timer_index(void *evp) {
 }
 
 /* Server.every: a timer of `ms` milliseconds (1 or more, checked by
- * std.http), started when serve starts; its index. */
-avant_int avant_http_add_timer(void *srvp, avant_int ms) {
+ * std.http) on the first loop, made now and started when serve starts.
+ * The timer needs a descriptor (a timer file): when none can be had the
+ * program's call fails here, naming the reason, rather than a server
+ * whose `every` handler never runs; the text of its trap is returned
+ * (this thread's buffer, read at once) and std.http raises it. NULL when
+ * the timer was added. */
+const char *avant_http_add_timer(void *srvp, avant_int ms) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   HttpTimer *next;
+  struct us_timer_t *t;
   if (!srv) {
-    return -1;
+    return NULL;
+  }
+  t = us_create_timer(srv->loops[0].loop, 1, (unsigned int)sizeof(HttpTimer *));
+  if (!t) {
+    static _Thread_local char msg[200];
+    int err = errno;
+    snprintf(msg, sizeof msg, "http.Server.every(%lld): cannot make its timer: %s", (long long)ms,
+             err ? strerror(err) : "out of memory");
+    return msg;
   }
   next = (HttpTimer *)realloc(srv->timers, sizeof(HttpTimer) * (size_t)(srv->ntimers + 1));
   if (!next) {
@@ -4778,8 +4792,9 @@ avant_int avant_http_add_timer(void *srvp, avant_int ms) {
   next[srv->ntimers].srv = srv;
   next[srv->ntimers].ms = ms > INT32_MAX ? INT32_MAX : (uint32_t)ms;
   next[srv->ntimers].index = srv->ntimers;
-  next[srv->ntimers].t = NULL;
-  return srv->ntimers++;
+  next[srv->ntimers].t = t;
+  srv->ntimers++;
+  return NULL;
 }
 
 static void srv_pre(struct us_loop_t *loop) {
@@ -5177,11 +5192,10 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   srv->running = 1;
   for (i = 0; i < srv->ntimers; i++) {
     HttpTimer *ht = &srv->timers[i];
-    ht->t = us_create_timer(srv->loops[0].loop, 1, (unsigned int)sizeof(HttpTimer *));
-    if (ht->t) {
-      *(HttpTimer **)us_timer_ext(ht->t) = ht;
-      us_timer_set(ht->t, US_TIMER_CB(timer_fire), (int)ht->ms, (int)ht->ms);
-    }
+    /* Made by Server.every (avant_http_add_timer), which failed when it
+     * could not be; its record's address is final now. */
+    *(HttpTimer **)us_timer_ext(ht->t) = ht;
+    us_timer_set(ht->t, US_TIMER_CB(timer_fire), (int)ht->ms, (int)ht->ms);
   }
   if (srv->mem_ceiling < 0) {
     int64_t limit = http_container_memory();

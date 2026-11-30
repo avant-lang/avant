@@ -233,6 +233,48 @@ fn op(name: String, dir: String): String {
         }
       }
     }
+    case "http-every" {
+      // A server's timer (Server.every) needs a descriptor: when none is
+      // left, `every` traps, naming the reason. A server whose timer was
+      // made runs it: the task asks once it has run, looking for that
+      // run 500 times, 10 ms apart, so a timer that never runs ends the
+      // case with its own line rather than a wait.
+      switch http.listen(0, "127.0.0.1", 1048576, 1) {
+        case e: http.HttpError { "error ${e}" }
+        case server: http.Server {
+          server.get("/ping", (req) {
+            http.Response.text("pong")
+          })
+          ran = sync.Mutex(Bool).new(false)
+          server.every(1, () {
+            ran.with((v) {
+              v = true
+            })
+          })
+          port = server.port()
+          closer = server.closer()
+          client = spawn {
+            looks = 0
+            while looks < 500 && !ran.with((v) { v }) {
+              time.sleep_ms(10)
+              looks += 1
+            }
+            got = "timer never ran"
+            if ran.with((v) { v }) {
+              got = "timer ran"
+            }
+            switch http.get("http://127.0.0.1:${port}/ping", true, 2000) {
+              case r: http.Response { got = "${got} ${r.status}" }
+              case e2: http.HttpError { got = "${got} [${e2}]" }
+            }
+            closer.close()
+            got
+          }
+          server.serve()
+          "ok ${client.join() ?? "trapped"}"
+        }
+      }
+    }
     case "tasks" {
       // Eight tasks at once: the pool's threads are started for them.
       ts: Array(JoinHandle(Int)) = []

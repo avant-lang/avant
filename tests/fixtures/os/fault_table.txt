@@ -29,6 +29,9 @@
 # it, so an operation that keeps less than about 200 MiB goes on, and
 # alloc, which keeps 200 MiB alive in that 256 MiB range, fills it and ends
 # with the reservation's trap.
+# http-every: a one-loop server's first two timer files are its loop's,
+# the third its `every` timer, which traps when it cannot be made; the
+# fourth is the client's, whose request fails as an error value.
 run	fork:EAGAIN	= run: error cannot run /bin/true: Resource temporarily unavailable
 run	fork:ENOMEM	= run: error cannot run /bin/true: Cannot allocate memory
 run	fork:delay=300	= run: ok exit 0
@@ -491,4 +494,8 @@ wait-all	thread:EAGAIN:3	= wait-all: ok 100
 wait-all	thread:EAGAIN:4	= wait-all: ok 100
 http-loops	thread:EAGAIN:2+	= http-loops: ok served: 200 200 200 200 200 200 200 200
 http-loops	thread:EAGAIN:3	= http-loops: ok served: 200 200 200 200 200 200 200 200
+http-every	loop:EMFILE:3:timerfd	trap avant runtime: http.Server.every(1): cannot make its timer: Too many open files
+http-every	loop:ENFILE:3:timerfd	trap avant runtime: http.Server.every(1): cannot make its timer: Too many open files in system
+http-every	loop:EMFILE:4:timerfd	~ ok
+http-every	real:nofile=24	= http-every: ok timer ran 200
 wait-all-limit	real:nofile=64	trap avant runtime: the task pool has reached its limit of 2 threads, and every one of them has waited for 1000 ms

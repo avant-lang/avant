@@ -909,7 +909,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body, av
 avant_int avant_http_port(void *srv);
 avant_int avant_http_serve(void *srv, void *state, void *cb, void *ws_cb,
                            void *timer_cb);
-avant_int avant_http_add_timer(void *srv, avant_int ms);
+const char *avant_http_add_timer(void *srv, avant_int ms);
 avant_int avant_http_timer_index(void *ev);
 avant_int avant_http_close(void *srv);
 avant_int avant_http_req_is_ws(void *req);

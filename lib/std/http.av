@@ -28,7 +28,7 @@ lib httpc {
   fun avant_http_listen(host: String, port: Int, max_body: Int, loops: Int, max_message: Int): Ptr(Void)
   fun avant_http_port(srv: Ptr(Void)): Int
   fun avant_http_serve(srv: Ptr(Void), state: HttpState, cb: fn(HttpState, Ptr(Void)), ws_cb: fn(HttpState, Ptr(Void)), timer_cb: fn(HttpState, Ptr(Void))): Int
-  fun avant_http_add_timer(srv: Ptr(Void), ms: Int): Int
+  fun avant_http_add_timer(srv: Ptr(Void), ms: Int): String?
   fun avant_http_timer_index(ev: Ptr(Void)): Int
   fun avant_http_close(srv: Ptr(Void)): Int
   fun avant_http_closer_id(srv: Ptr(Void)): Int
@@ -983,14 +983,20 @@ pub struct Server {
   // thread: like a handler it must not block, what it captures is
   // checked as a handler's, and a trap in it is printed and the server
   // goes on. Registered before `serve`, like a route; `ms` is 1 or more.
+  // The timer is made here and needs a descriptor: when the process has
+  // none left, `every` traps, naming the reason.
   pub fn every(ms: Int, handler: fn()): Server {
     if ms < 1 {
       panic("http.Server.every(${ms}): a period is 1 ms or more")
     }
-    self.state.add_timer(handler)
-    if !self.state.closed {
-      _ = httpc.avant_http_add_timer(self.handle, ms)
+    // The C timer first (it needs a descriptor and fails without one), so
+    // a handler is kept only with its timer; while serving add_timer traps.
+    if !self.state.closed && !self.state.serving {
+      if why = httpc.avant_http_add_timer(self.handle, ms) {
+        panic(why)
+      }
     }
+    self.state.add_timer(handler)
     self
   }
 
