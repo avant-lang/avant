@@ -1,0 +1,76 @@
+// The pool's workers beyond its size retire once idle. Tasks that wait on
+// a channel give their run back, so a queued task starts on a new worker:
+// twelve waiting tasks in a pool of two take a thread each. Once they have
+// ended, the extra workers find no job for the retire time (set short
+// here, before the pool starts) and exit, and the process's threads go
+// back to what they were before the burst. A second burst grows the pool
+// again: a retired worker leaves nothing behind that stops a new one.
+// The waits are bounded by events (every task parked, the count back),
+// polled every 10 ms for up to 60 s; the output is the same at any load.
+import std.fs
+import std.process
+import std.sync
+import std.time
+
+fn threads: Int {
+  if text = fs.read("/proc/self/status") {
+    for line in text.split("\n") {
+      if line.starts_with("Threads:") {
+        return line[8..].strip().to_i() ?? -1
+      }
+    }
+  }
+  -1
+}
+
+// Polls until the threads are at least (grow) or at most (shrink) the
+// given count; true when it got there within the bound.
+fn wait_threads(n: Int, grow: Bool): Bool {
+  waited = 0
+  while waited < 6000 {
+    t = threads()
+    if grow && t >= n || !grow && t <= n {
+      return true
+    }
+    time.sleep_ms(10)
+    waited += 1
+  }
+  false
+}
+
+fn burst(ch: sync.Channel(Int)): Bool {
+  start = threads()
+  hs: Array(JoinHandle(Int)) = []
+  i = 0
+  while i < 12 {
+    hs.push(spawn { ch.recv() ?? 0 })
+    i += 1
+  }
+  // Each waiting task holds its worker: the threads rise by at least the
+  // ten tasks beyond the pool's two (no idle worker is left from before).
+  grew = wait_threads(start + 10, true)
+  i = 0
+  while i < 12 {
+    _ = ch.send(i)
+    i += 1
+  }
+  sum = 0
+  for h in hs {
+    sum += h.join() ?? 0
+  }
+  puts("sum ${sum}")
+  grew
+}
+
+fn main {
+  process.env_set("AVANT_POOL_RETIRE_MS", "200")
+  sync.set_pool_size(2)
+  warm = spawn { 1 }
+  _ = warm.join()
+  base = threads()
+  ch = sync.Channel(Int).new(0)
+  puts("first burst grew the pool: ${burst(ch)}")
+  puts("back to the threads before it: ${wait_threads(base, false)}")
+  puts("second burst grew the pool: ${burst(ch)}")
+  puts("back again: ${wait_threads(base, false)}")
+}

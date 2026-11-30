@@ -187,6 +187,16 @@ void avant_chaos_point(int where) {
  * waits for a run (pool_resume) before it goes on, so the bound holds.
  * Before, as many waiting tasks as the pool had threads kept a queued
  * task from ever starting, and the program hung with no message.
+ *
+ * A worker beyond the pool's size retires when it has found no job for
+ * the retire time (POOL_RETIRE_MS, a minute) since it last ran one: a
+ * burst of waiting tasks gets its extra workers, and once it has passed
+ * the threads go back to the pool's size (worker_main). The time is long
+ * against a steady program's gaps, so a program that waits on a Mutex
+ * all the time keeps its workers rather than starting and ending threads.
+ * Before, no worker ever exited, and a long-running program kept every
+ * thread its worst moment of contention had needed (a pool of 4 grew to
+ * 86 threads over hours of rounds that lock one Mutex from many tasks).
  */
 
 /* A spawned block returns an Avant Int (avant_int). */
@@ -274,6 +284,13 @@ typedef struct Job {
  * many when the bound is smaller, so that tasks waiting on gates may
  * hold threads while queued tasks start. */
 #define POOL_THREAD_LIMIT 1024
+
+/* How long a worker beyond the pool's size waits idle before it exits,
+ * in ms: as Java's ForkJoinPool keeps a spare worker; AVANT_POOL_RETIRE_MS
+ * (10 to 86400000) sets it for the runtime's own tests, which cannot wait
+ * a minute; not a user knob. */
+#define POOL_RETIRE_MS 60000
+static long pool_retire_ms = -1;
 
 static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t queue_cv = PTHREAD_COND_INITIALIZER;
@@ -741,6 +758,25 @@ static void pool_resume(void) {
   AVANT_CHAOS_POINT(2);
   pthread_mutex_unlock(&pool_mu);
   AVANT_CHAOS_POINT(2);
+}
+
+/* The retire time (POOL_RETIRE_MS, or AVANT_POOL_RETIRE_MS from 10 to
+ * 86400000). Read once. */
+static long pool_retire_limit(void) {
+  long ms = __atomic_load_n(&pool_retire_ms, __ATOMIC_RELAXED);
+  if (ms < 0) {
+    const char *v = getenv("AVANT_POOL_RETIRE_MS");
+    ms = POOL_RETIRE_MS;
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && x >= 10 && x <= 86400000) {
+        ms = x;
+      }
+    }
+    __atomic_store_n(&pool_retire_ms, ms, __ATOMIC_RELAXED);
+  }
+  return ms;
 }
 
 /* The watchdog's time: AVANT_POOL_WATCHDOG_MS, milliseconds from 100
@@ -1689,14 +1725,62 @@ static void *worker_main(void *p) {
   pool_starting--;
   for (;;) {
     Job *job;
+    struct timespec retire_at;
+    int retire_set = 0;
     /* A job starts only within the bound, after the tasks back from a
      * gate wait (pool_kick). */
     while (!queue_head || pool_running >= pool_bound || pool_resuming > 0) {
+      int timed_out = 0;
       pool_idle++;
       AVANT_CHAOS_POINT(8);
-      pthread_cond_wait(&queue_cv, &pool_mu);
+      if (pool_threads > pool_bound) {
+        /* Beyond the pool's size: the wait ends at the retire time,
+         * counted from when this worker went idle (a wake that finds
+         * the job taken by another worker does not restart it). A step
+         * of the clock only moves the retirement: a thread is started
+         * again whenever a queued task needs one. */
+        if (!retire_set) {
+          long ms = pool_retire_limit();
+          clock_gettime(CLOCK_REALTIME, &retire_at);
+          retire_at.tv_sec += ms / 1000;
+          retire_at.tv_nsec += (ms % 1000) * 1000000L;
+          if (retire_at.tv_nsec >= 1000000000L) {
+            retire_at.tv_sec++;
+            retire_at.tv_nsec -= 1000000000L;
+          }
+          retire_set = 1;
+        }
+        timed_out = pthread_cond_timedwait(&queue_cv, &pool_mu, &retire_at) == ETIMEDOUT;
+      } else {
+        pthread_cond_wait(&queue_cv, &pool_mu);
+      }
       AVANT_CHAOS_POINT(9);
       pool_idle--;
+      if (timed_out && pool_threads > pool_bound &&
+          (!queue_head || pool_running >= pool_bound || pool_resuming > 0)) {
+        /* No job for it all that time, and still none it may start (a
+         * job a signal meant for it, consumed by the time-out, is taken
+         * below instead): it leaves the pool. A task queued from now on
+         * finds the count without it and starts a thread if it needs
+         * one (pool_kick). */
+        AVANT_CHAOS_POINT(14);
+        pool_threads--;
+        pool_moves++;
+        AVANT_CHAOS_POINT(15);
+        AVANT_CHAOS_POINT(2);
+        pthread_mutex_unlock(&pool_mu);
+        AVANT_CHAOS_POINT(2);
+        /* Its own C buffers (no gate held, no blocking call open); the
+         * thread's exit unregisters it from the collector (it is native
+         * here) and frees its signal stack. */
+        free(g_held_far);
+        g_held_far = NULL;
+        g_held_far_cap = 0;
+        free(g_bpins);
+        g_bpins = NULL;
+        g_bpin_cap = 0;
+        return NULL;
+      }
     }
     job = queue_head;
     unlink_job(job);
