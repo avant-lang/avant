@@ -120,9 +120,85 @@ fn test_release_check(c: Checks, root: String, dir: String) {
   }
 }
 
+// A soak directory with rows (soak.json, samples.tsv, quiet.tsv): two load
+// hours of KIND, flat, which the reader passes; its stored verdict.txt says
+// FAIL, so a check that trusts it instead of reading the rows shows.
+fn soak_rows(dir: String, kind: String, log: String) {
+  _ = fs.make_dir(dir)
+  py = "import json, sys\nd, k = sys.argv[1], sys.argv[2]\njson.dump({'kind': k, 'hours': 2, 'pid': 0, 'name': ''}, open(d + '/soak.json', 'w'))\njson.dump({'counters': {'ok': 1000, 'fail': 0}}, open(d + '/totals.json', 'w'))\njson.dump({'counters': {'ops': 1000}}, open(d + '/stderr.json', 'w'))\nwith open(d + '/samples.tsv', 'w') as f:\n    f.write('minute\\trss_kb\\tfds\\tthreads\\tops\\tfails\\tunexpected\\tp50_ms\\tp99_ms\\n')\n    for m in range(1, 121):\n        f.write('%d\\t20480\\t23\\t4\\t100\\t0\\t0\\t0.1\\t0.5\\n' % m)\nwith open(d + '/quiet.tsv', 'w') as f:\n    f.write('piece\\tminute\\ttime\\trss_kb\\tfds\\tthreads\\twsopen\\ttraps_asked\\ttraps_seen\\tcheck\\n')\n    for i, m in enumerate(range(8, 121, 8)):\n        f.write('%d\\t%d\\t-\\t15360\\t23\\t4\\t0\\t0\\t0\\tok\\n' % (i + 1, m))\nopen(d + '/verdict.txt', 'w').write('soak %s: 2.00 of 2.00 load hours; verdict FAIL\\n' % k)\n"
+  _ = fs.write("${dir}.py", py)
+  _ = run_out("/usr/bin/env", ["python3", "-I", "${dir}.py", dir, kind], log)
+}
+
+// The first commit that changed one of PATHS (a pathspec list), or "".
+fn last_change(root: String, paths: Array(String), log: String): String {
+  args = ["-C", root, "log", "-1", "--format=%H", "--"]
+  args.concat(paths)
+  _ = run_out("/usr/bin/git", args, log)
+  (fs.read(log) ?? "").strip()
+}
+
+// The soak's reader is no part of its run: a soak's stored rows are read
+// again by the current reader (its own verdict.txt not trusted), a change
+// to the reader alone leaves a soak carried, and a change to its driver
+// needs a confirmation run.
+fn test_release_check_soak_reader(c: Checks, root: String, dir: String) {
+  head_log = "${dir}/rs-head.log"
+  if (run_out("/usr/bin/git", ["-C", root, "rev-parse", "HEAD"], head_log) ?? -1) != 0 {
+    return
+  }
+  head = (fs.read(head_log) ?? "").strip()
+  ev = "${dir}/rs"
+  _ = fs.make_dir(ev)
+  reads_log = "${dir}/rs-reads.log"
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", "--reads", "soak", "spawn"], reads_log)
+  rtext = "\n${(fs.read(reads_log) ?? "").strip()}\n"
+  reads = rtext.strip().split("\n")
+  c.expect(rtext.contains("\ntools/soak.sh\n") && rtext.contains("\ntools/soak/\n") && rtext.contains("\n:(exclude)tools/soak/verdict.py\n"), "release-check: a soak reads its driver and programs, not its reader (${reads_log})")
+  // The run made just before the reader's last change: carried when
+  // nothing else the soak reads changed since.
+  rlast = last_change(root, ["tools/soak/verdict.py"], "${dir}/rs-rlast.log")
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-parse", "-q", "--verify", "${rlast}^"], "${dir}/rs-rprev.log")
+  rprev = (fs.read("${dir}/rs-rprev.log") ?? "").strip()
+  diff_args = ["-C", root, "diff", "--quiet", rprev, head, "--"]
+  diff_args.concat(reads)
+  reader_only = rlast.size > 0 && rprev.size > 0 && (run_out("/usr/bin/git", diff_args, "${dir}/rs-rdiff.log") ?? -1) == 0
+  // The run made just before the driver's last change.
+  dlast = last_change(root, ["tools/soak.sh"], "${dir}/rs-dlast.log")
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-parse", "-q", "--verify", "${dlast}^"], "${dir}/rs-dprev.log")
+  dprev = (fs.read("${dir}/rs-dprev.log") ?? "").strip()
+  soak_rows("${ev}/rows", "ws", "${dir}/rs-rows.log")
+  soak_rows("${ev}/rspawn", "spawn", "${dir}/rs-rspawn.log")
+  soak_rows("${ev}/dpipe", "pipeline", "${dir}/rs-dpipe.log")
+  lines = "soak ${head} rows kind=ws\n"
+  if reader_only {
+    lines = "${lines}soak ${rprev} rspawn kind=spawn\n"
+  }
+  if dprev.size > 0 {
+    lines = "${lines}soak ${dprev} dpipe kind=pipeline\n"
+  }
+  _ = fs.write("${ev}/evidence.txt", lines)
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log")
+  table = fs.read("${ev}/out/instruments.md") ?? ""
+  c.expect(table.contains("| soak (ws) | ${head.slice(0, 12)} | yes (same tree) | green | re-read by the current reader: soak ws: 2.00 of 2.00 load hours; verdict PASS |"), "release-check: a soak's rows re-read by the current reader, not its stored verdict (${ev}/out/instruments.md)")
+  if reader_only {
+    c.expect(table.contains("| soak (spawn) | ${rprev.slice(0, 12)} |") && table.contains("| green (carried from ${rprev.slice(0, 8)}: the files it reads unchanged) | re-read by the current reader: soak spawn: 2.00 of 2.00 load hours; verdict PASS |"), "release-check: a soak whose reader alone changed since is carried and re-read")
+  }
+  if dprev.size > 0 {
+    found = false
+    for line in table.split("\n") {
+      if line.starts_with("| soak (pipeline) | ${dprev.slice(0, 12)} |") && line.contains("| **needs a confirmation run (") && line.contains("tools/soak.sh") {
+        found = true
+      }
+    }
+    c.expect(found, "release-check: a soak whose driver changed since needs a confirmation run")
+  }
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_released.av")
   test_release_check(c, avant_test_root(), scratch_dir())
+  test_release_check_soak_reader(c, avant_test_root(), scratch_dir())
   if compiler = process.env("AVANT_COMPILER") {
     test_released(c, compiler, avant_test_root(), scratch_dir())
   } else {
