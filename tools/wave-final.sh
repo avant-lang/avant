@@ -136,7 +136,23 @@
 #      at once, each step through WAVE_RUNNER with its own CPUs: OUT/instruments
 #      (or OUT/beside/instruments), one `instruments:` line per instrument,
 #      red when one is (a sanitizer report, a failed or verdict-trapped
-#      check, a v4 difference, a coverage floor missed)
+#      check, a v4 difference, a coverage floor missed). The step is bounded
+#      by the instruments' work, not the wall (tools/cpu-bound.py): red when
+#      their process tree uses more CPU time than the sum of each one's
+#      budget, or when nothing of it moves (no CPU time, no process started
+#      or ended) for WAVE_INSTRUMENTS_STALL seconds (default 600, twice the
+#      test runner's own stall bound, so a stuck test file is named by the
+#      runner first). A step waiting in the lock runner's queue (for the
+#      CPU budget, or behind a whole-machine request) is neither: under a
+#      timing hold or a load of 150 the steps' waits took longer than the
+#      instruments' work, and a wall bound of two hours stopped them with
+#      every instrument green so far. Each budget is about three times the
+#      CPU time (user and system) the instrument's runner steps used in six
+#      finals at loads of 35 to 160, rounded up: address 13,000 s (4,230
+#      measured), undefined 11,000 (3,430), thread 2,000 (305), checked
+#      8,000 (the suite's 2,270 and la-modes' 300), v4 3,000 (980),
+#      coverage 52,000 (17,130); WAVE_INSTRUMENTS_CPU gives the whole
+#      budget instead. A stop names its cause in the `instruments:` line
 #   5c. only with WAVE_BASE (a revision, such as the branch the wave starts
 #      from): the neutrality, tools/neutral.sh with the base cache's entry
 #      of the base (tools/base-cache.sh, built when missing) as the base,
@@ -191,7 +207,8 @@
 # The timed step (LangArena) assumes nothing else runs and the governor is
 # `performance` (governor.txt records it; the script does not stop on it).
 # The gate's wall time is recorded, and compared only when it ran alone.
-# Every child runs under timeout with stdin from /dev/null.
+# Every child runs under timeout (the instruments under tools/cpu-bound.py, 5e)
+# with stdin from /dev/null.
 #
 # Stopping it: a TERM, INT or HUP (the outer
 # `timeout -k 10 N` firing, or a signal by hand) stops the running step and
@@ -686,8 +703,18 @@ if want instruments; then
     # shellcheck disable=SC2086 # one word per instrument
     # (each step on the shared side, with this run's kind; the runner's own
     # `--cpus @CPUS@` is kept for the tools to fill in)
+    # bounded by the instruments' CPU time and a stall, not the wall (see 5e in the header)
+    inst_cpu=${WAVE_INSTRUMENTS_CPU:-0}
+    if [ "$inst_cpu" -le 0 ] 2> /dev/null; then
+      inst_cpu=0
+      for i_x in $inst_list; do
+        case $i_x in address) inst_cpu=$((inst_cpu + 13000)) ;; undefined) inst_cpu=$((inst_cpu + 11000)) ;; thread) inst_cpu=$((inst_cpu + 2000)) ;;
+          checked) inst_cpu=$((inst_cpu + 8000)) ;; v4) inst_cpu=$((inst_cpu + 3000)) ;; coverage) inst_cpu=$((inst_cpu + 52000)) ;; esac
+      done
+    fi
     env INSTRUMENTS_RUNNER="${runner:+$runner --shared --kind ${WAVE_RUN_KIND:-new}}" WAVE_FINAL_RUN="$run_mark" \
-      timeout -k 10 7200 sh tools/instruments.sh "$out/instruments" $inst_list < /dev/null > "$out/instruments.log" 2>&1 &
+      python3 -I tools/cpu-bound.py --stall "${WAVE_INSTRUMENTS_STALL:-600}" "$inst_cpu" -- \
+      sh tools/instruments.sh "$out/instruments" $inst_list < /dev/null > "$out/instruments.log" 2>&1 &
     inst_pid=$!
   fi
 fi
@@ -870,7 +897,7 @@ if want instruments; then
       grep -E '^[a-z0-9]+: ' "$out/instruments/summary.txt" | grep -v '^instruments: ' | while IFS= read -r i_l; do echo "instruments: $i_l"; done > "$out/instruments-lines.txt"
       while IFS= read -r i_l; do step "$i_l"; done < "$out/instruments-lines.txt"
       [ $irc -eq 0 ] || grep -q ': red' "$out/instruments-lines.txt" || step "instruments: red (status $irc: instruments.log)"
-    else step "instruments: red (status $irc, no summary: instruments.log)"; fi
+    else step "instruments: red (status $irc, no summary$(sed -n 's/^cpu-bound: stopped: \([^:]*\):.*/: \1/p' "$out/instruments.log" | head -n 1): instruments.log)"; fi
   fi
 else skipped instruments instruments; fi
 }

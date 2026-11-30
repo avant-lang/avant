@@ -70,6 +70,10 @@
 #     named steps (the others read `skipped`), builds C' first only when the
 #     gate is not among them, ends `WAVE PARTIAL GREEN` and never `WAVE FINAL`,
 #     and refuses a name that is no step;
+#   instruments-queued, instruments-stall: the instruments step is bounded
+#     by their CPU time and a stall (tools/cpu-bound.py), not the wall: a
+#     stub whose lock runner waits past the stall bound is green, a stub
+#     that hangs is red with the cause named;
 #   beside-merged, beside-differs: by default (WAVE_BESIDE unset) the
 #     goldens and the statistics run in a copy beside the gate and their
 #     lines (and a build of C') join the summary, the copy removed; when the
@@ -553,6 +557,30 @@ done
 final "$f" "$w/only3.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=stats,nonsense
 has 'WAVE_ONLY names .nonsense.' "$w/only3.out.log" && [ ! -e "$w/only3.out/SUMMARY.txt" ]
 say only-unknown $? "$(head -n 2 "$w/only3.out.log" 2>/dev/null | tr '\n' ';')"
+# The instruments step is bounded by their CPU time and a stall, not the
+# wall: a stub instruments.sh whose lock runner (a stub `ledger run`, no
+# child and no CPU) waits 8 s, past a stall bound of 3 s, then reports green,
+# is green; one that hangs is stopped, red, the cause named.
+cp "$root/tools/cpu-bound.py" "$f/tools/cpu-bound.py"
+cat > "$f/tools/ledger" <<'STUB'
+import subprocess, sys, time
+a = sys.argv[1:]
+time.sleep(float(a[a.index("--wait") + 1]))
+sys.exit(subprocess.call(a[a.index("--") + 1:]))
+STUB
+cat > "$f/tools/instruments.sh" <<'STUB'
+#!/bin/sh
+o=$1
+if [ "${WF_INST:-}" = hang ]; then sleep 1000; exit 0; fi
+python3 -I tools/ledger run --wait 8 -- true || exit 1
+mkdir -p "$o"; printf 'instruments: stub\nthread: green; stub\ninstruments: green\n' > "$o/summary.txt"
+STUB
+final "$f" "$w/inst-q.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=instruments WAVE_INSTRUMENTS=thread WAVE_INSTRUMENTS_STALL=3
+has '^instruments: thread: green; stub$' "$w/inst-q.out/SUMMARY.txt" && ! has '^instruments: red' "$w/inst-q.out/SUMMARY.txt"
+say instruments-queued $? "$(grep '^instruments' "$w/inst-q.out/SUMMARY.txt" 2>/dev/null | tr '\n' ';')"
+final "$f" "$w/inst-h.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=instruments WAVE_INSTRUMENTS=thread WAVE_INSTRUMENTS_STALL=3 WF_INST=hang
+has '^instruments: red (status 124, no summary: nothing of its tree moved for 3 s .*: instruments.log)$' "$w/inst-h.out/SUMMARY.txt"
+say instruments-stall $? "$(grep '^instruments' "$w/inst-h.out/SUMMARY.txt" 2>/dev/null | tr '\n' ';')"
 
 # 15. The neutral line counts what moved outside the change, by kind, and
 # names the first five.
