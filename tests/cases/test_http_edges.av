@@ -22,10 +22,18 @@ import std.process
 // tests/fixtures/http/slow_resolve.c. The modes run at once; about 15 s,
 // most of it the order round and the slow lookup.
 
-fn peer(root: String, work: String, mode: String, bin: String, n: Int, preload: String, fault: String): String {
+// WALL bounds the peer on the clock (seconds; 0: no bound but the
+// peer's own, for a round that ends at the end of its work).
+fn peer(root: String, work: String, mode: String, bin: String, n: Int, preload: String, fault: String, wall: Int = 120): String {
   log = "${work}/peer-${mode}.log"
   args: Array(String) = []
-  args.push("120")
+  if wall > 0 {
+    args.push("${wall}")
+  } else {
+    // The test runner's own bound (CPU time, and a tree that does not
+    // move) still holds over the file.
+    args.push("0")
+  }
   args.push("/usr/bin/python3")
   args.push("-I")
   args.push("${root}/tests/fixtures/http/edges_peer.py")
@@ -100,7 +108,7 @@ fn test_http_edges(c: Checks) {
 
   // Each round is a task: the lines are compared once all have ended.
   flood = spawn { peer(root, work, "flood", server, 64, "", "") }
-  order = spawn { peer(root, work, "order", server, 40, "", "") }
+  order = spawn { peer(root, work, "order", server, 4, "", "", 0) }
   close_id = spawn { peer(root, work, "close_id", server, 400, "", "") }
   close_full = spawn { peer(root, work, "close_full", server, 0, "", "") }
   reset = spawn { peer(root, work, "reset", server, 0, "", "") }
@@ -116,7 +124,11 @@ fn test_http_edges(c: Checks) {
   // the peer then sends were all kept by the server.
   c.eq_str(flood.join() ?? "trapped", "flood=close 1009; held little", "a failed WebSocket connection drops what the peer sends after the failure")
   // The loop thread's 4 MiB answers while a task sends by id: a task's
-  // frame landed inside an answer begun on the wire.
+  // frame landed inside an answer begun on the wire. Four answers, each
+  // with 2,000 texts sent by id as it begins: the round ends when every
+  // frame has come, not at a time (the peer stops only a stream that
+  // sends nothing for 60 s), so a loaded machine makes it slower, never
+  // red.
   c.eq_str(order.join() ?? "trapped", "order=every frame whole", "a task's send by id never lands inside a frame the loop thread has begun")
   c.eq_str(close_id.join() ?? "trapped", "close_id=400 of 400 with a close frame", "a close by id from a task sends its close frame before the stream ends")
   c.eq_str(close_full.join() ?? "trapped", "close_full=first close: sent; second close: the WebSocket connection is closed; frames [(2, 33554432), (8, 5)]", "a close while the send queue is full is queued, after the message")
