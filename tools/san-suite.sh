@@ -69,6 +69,9 @@
 #                     programs' (default: half the CPUs)
 #   SAN_SUITE_STEPS   the steps (default: those of MODE, above)
 #   SAN_THREAD_TESTS  the thread mode's test files
+#   SAN_SYMBOLIZER    the llvm-symbolizer the sanitizers name frames with
+#                     (default: the one beside the runtime's clang, else on
+#                     the PATH; the build step is red without one)
 #   SAN_SUITE_CODE=1  the programs' own code instrumented too
 #                     (AVANT_CODE_SANITIZE=MODE; address and thread)
 # Set for the steps of address and thread (the caller's value is replaced):
@@ -127,7 +130,8 @@ san_env() {
 # own standard error (a test that reads its child's error lines then
 # fails), and a report with no names matches no suppression: the build
 # step is red without one.
-sym=$(dirname "$(sh runtime/build.sh --cc 2> /dev/null)")/llvm-symbolizer
+# SAN_SYMBOLIZER names another.
+sym=${SAN_SYMBOLIZER:-$(dirname "$(sh runtime/build.sh --cc 2> /dev/null)")/llvm-symbolizer}
 [ -x "$sym" ] || sym=$(command -v llvm-symbolizer 2> /dev/null) || sym=""
 
 # The CPUs a step uses (the comment on SAN_SUITE_RUNNER has the measures).
