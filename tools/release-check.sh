@@ -70,7 +70,15 @@
 #                   crashes and plateau by edges (the time since the run
 #                   that last raised the most edges found its last new
 #                   coverage; the features of a parser written in Avant
-#                   are not in the summary)
+#                   are not in the summary). A crash is open when a run on
+#                   the release's code has it (made on it, carried with its
+#                   files unchanged, or a confirmation run); a carried
+#                   run's crash that the target's confirmation on the
+#                   release's code does not have again is printed as found
+#                   and fixed. Slow units (summary.tsv's slow column) are
+#                   printed beside and never count as crashes; a summary
+#                   without that column is read by kind from the files of
+#                   OUT/TARGET/crashes/ where they are there
 #   fuzz-frontend   a tools/fuzz.sh frontend OUT (summary.txt), one line a
 #                   step
 #   http-diff       tools/http-seam.sh diff's output
@@ -424,12 +432,19 @@ def libfuzzer_logs(p):
         s = read(f) or ""
         done = re.findall(r"#(\d+)\s+DONE\s+cov: (\d+) ft: (\d+).*?exec/s: (\d+)", s)
         crashes = len(re.findall(r"==\d+==ERROR|deadly signal|SUMMARY: \w+Sanitizer", s))
+        slow = len(re.findall(r"Test unit written to \S*slow-unit-", s))
         if not done:
             continue
         execs, cov, ft, rate = (int(x) for x in done[-1])
         recs.append({"target": os.path.basename(f).rsplit("-r", 1)[0], "seconds": str(execs / rate if rate else 0),
-                     "edges": str(cov), "features": str(ft), "crashes": str(crashes), "plateau_s": "0"})
+                     "edges": str(cov), "features": str(ft), "crashes": str(crashes), "slow": str(slow), "plateau_s": "0"})
     return recs
+
+def crash_files(d):
+    """(crashes, slow units) among the inputs libFuzzer wrote into D."""
+    names = [n for n in os.listdir(d) if not n.endswith(".log")]
+    slow = len([n for n in names if n.startswith("slow-unit-")])
+    return len(names) - slow, slow
 
 def r_fuzz(run):
     p = run["path"]
@@ -441,6 +456,22 @@ def r_fuzz(run):
         return False, "no summary.tsv rows", {}
     head = rows[0].split("\t")
     recs = [dict(zip(head, r.split("\t"))) for r in rows[1:] if r.strip()]
+    if "slow" not in head:
+        # A summary written before slow units were counted apart: each row's
+        # crashes are every file of OUT/TARGET/crashes/ at its end, slow
+        # units among them and an earlier run's again. Where that directory
+        # is there, its files give the target's counts by kind, on its last
+        # row; the summary's own counts otherwise.
+        base = p if os.path.isdir(p) else os.path.dirname(p)
+        for tg in sorted(set(x.get("target", "?") for x in recs)):
+            d = os.path.join(base, tg, "crashes")
+            if not os.path.isdir(d):
+                continue
+            trs = [x for x in recs if x.get("target") == tg]
+            for x in trs:
+                x["crashes"], x["slow"] = "0", "0"
+            c, sl = crash_files(d)
+            trs[-1]["crashes"], trs[-1]["slow"] = str(c), str(sl)
     return True, "%d runs" % len(recs), {"rows": recs}
 
 def r_frontend(run):
@@ -659,6 +690,7 @@ for r in runs:
               and c["notes"].get("run", label(r)) == label(r) and confirms_key(c, key) and confirm_here(c, key)]
         if cs:
             r["keys"][key] = (True, "carried from %s, confirmed by %s" % (r["commit"][:8], label(cs[-1])))
+            r.setdefault("confirmed", set()).add(key)
         else:
             shown = ", ".join(changed[:3]) + (" ..." if len(changed) > 3 else "")
             r["keys"][key] = (False, "needs a confirmation run (%d of the files it reads changed: %s)" % (len(changed), shown))
@@ -751,24 +783,58 @@ t, rt = okrun("san-thread")
 criterion("E2", "0 unannotated ThreadSanitizer reports", rt["read"] if rt else "missing", t)
 
 # E3: fuzzing by target, the front end, the replay, the HTTP differential.
-targets, carried_t = {}, set()
+# A crash is open when a run on the release's code has it: a run made on
+# it, a carried run whose files are unchanged, a confirmation run. A
+# carried run's crash that its target's confirmation on the release's
+# code does not have again was found and fixed: printed, not counted
+# against the bar. Slow units (an input slower than libFuzzer's
+# -report_slow_units that did not fail) are printed beside, never counted.
+def num(rec, k):
+    try:
+        return float(rec.get(k, "0") or 0)
+    except ValueError:
+        return 0.0
+targets, carried_t, found = {}, set(), {}
+def tally(tg):
+    return found.setdefault(tg, {"open": 0, "fixed": 0, "slow": 0})
 for r in runs:
     if r["inst"] == "fuzz":
         for rec in r["facts"].get("rows", []):
-            ok, how = good_key(r, rec.get("target", "?"))
+            tg = rec.get("target", "?")
+            ok, how = good_key(r, tg)
             if ok:
-                targets.setdefault(rec.get("target", "?"), []).append(rec)
+                targets.setdefault(tg, []).append(rec)
                 if how:
-                    carried_t.add(rec.get("target", "?"))
+                    carried_t.add(tg)
+                t = tally(tg)
+                t["fixed" if tg in r.get("confirmed", ()) else "open"] += num(rec, "crashes")
+                t["slow"] += num(rec, "slow")
+    elif r["inst"] == "confirm" and r["notes"].get("of") == "fuzz" and r["green"] and r["named_ok"]:
+        for rec in r["facts"].get("rows", []):
+            tg = rec.get("target", "?")
+            if r["notes"].get("key") in (None, tg) and confirm_here(r, tg):
+                tally(tg)["open"] += num(rec, "crashes")
+                tally(tg)["slow"] += num(rec, "slow")
+known = set()
 e3, parts = True, []
-def num(rec, k):
-    try:
-        return float(rec.get(k, "0"))
-    except ValueError:
-        return 0.0
-for tg, recs in sorted(targets.items()):
+def crash_words(tg):
+    t = found.get(tg, {"open": 0, "fixed": 0, "slow": 0})
+    w = ""
+    if t["open"]:
+        w += ", %d crash%s" % (t["open"], "" if t["open"] == 1 else "es")
+    if t["fixed"]:
+        w += ", %d found and fixed (not again on this code)" % t["fixed"]
+    if t["slow"]:
+        w += ", %d slow unit%s" % (t["slow"], "" if t["slow"] == 1 else "s")
+    return w, t["open"]
+for tg in sorted(known | set(targets)):
+    recs = targets.get(tg)
+    if not recs:
+        e3 = False
+        parts.append("%s: no run that counts%s" % (tg, crash_words(tg)[0]))
+        continue
     cpu_h = sum(num(x, "seconds") for x in recs) / 3600
-    crashes = sum(num(x, "crashes") for x in recs)
+    words, crashes = crash_words(tg)
     # The plateau, by edges: the time since the run that last raised the
     # campaign's most edges found its last new coverage (each run starts
     # from the checked-in corpus, so a later run that only finds the same
@@ -784,8 +850,8 @@ for tg, recs in sorted(targets.items()):
     need = 4.0 if http else 2.0
     ok = cpu_h >= need and crashes == 0 and (http or plateau >= 1800)
     e3 = e3 and ok
-    parts.append("%s %.2f h%s%s%s" % (tg, cpu_h, "" if http else ", plateau %d s" % plateau, ", %d crashes" % crashes if crashes else "", " (carried)" if tg in carried_t else ""))
-if not targets:
+    parts.append("%s %.2f h%s%s%s" % (tg, cpu_h, "" if http else ", plateau %d s" % plateau, words, " (carried)" if tg in carried_t else ""))
+if not targets and not known:
     e3 = False
     parts.append("no fuzz campaign")
 fe = [r for r in runs if r["inst"] == "fuzz-frontend" and r["ok"]]
