@@ -1,0 +1,92 @@
+# The pull request's second tier of instruments: what its change reaches,
+# time-boxed (tools/diff-checks.sh). A short fuzz of every target whose
+# code the change touches (about five minutes each), the checker's mutants
+# on the refusal sites of its changed lines, and the planted defects of the
+# changed runtime and code generator files. It fails only on a failure that
+# reproduces (a fuzz input that fails again when replayed, a front-end
+# finding the compiler confirms alone), and uploads each such input; a
+# surviving mutant or plant and a fuzz input that failed once are reported
+# as warnings, for the scheduled tier's whole campaigns to decide. CI judges
+# correctness, never speed: no time here is a measurement.
+#
+# The base is the pull request's (the merge commit's first parent, fetched
+# with it); the build is the seed job's (.github/ci-build.sh).
+
+name: diff
+
+env:
+  AVANT_VERIFY: "1"
+  AVANT_SEED_VERSION: v0.52.0
+  AVANT_SEED_SHA256: 5842c8ec691bf18bd4a229f2f58773e53b5812cafd05876536bff5bdcfc8126b
+
+"on":
+  pull_request:
+
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it); tests/tools/ci-local.sh checks every `uses:` has both.
+permissions:
+  contents: read
+
+concurrency:
+  group: diff-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diff:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+      DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      # The merge commit and its parents: the first is the base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      # 45 minutes of checks at most; each part takes what is left.
+      - name: The instruments the change reaches
+        env:
+          DIFF_CHECKS_BUDGET: "2700"
+          DIFF_FUZZ_SECONDS: "300"
+        run: |
+          set -eu
+          base=${DIFF_BASE:-}
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2> /dev/null; then base=$(git rev-parse HEAD^1); fi
+          echo "base: $base"
+          rc=0; sh tools/diff-checks.sh ci-out "$base" HEAD || rc=$?
+          cat ci-out/summary.txt >> "$GITHUB_STEP_SUMMARY" || true
+          exit $rc
+
+      - name: Upload the failures' inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diff-failures
+          path: |
+            ci-out/summary.txt
+            ci-out/failures
+          if-no-files-found: ignore
