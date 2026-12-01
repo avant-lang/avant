@@ -12,10 +12,16 @@ import std.process
 // interrupted call, a short count, a slow call), or under a real limit
 // (descriptors, processes, a full device). Each row must end in an error
 // value, in the operation going on past the fault, or in a documented
-// trap: never a hang (a time limit of 20 s), a death by a signal, or a
-// descriptor left open, and the fault must have been made (the shim's
-// log), so a row cannot pass by not reaching its call. About 330 rows,
-// a dozen at once: about 15 s here.
+// trap: never a hang, a death by a signal, or a descriptor left open, and the fault must have been made (the shim's
+// log), so a row cannot pass by not reaching its call. A hang is read
+// by tools/cpu-bound.py, as the test runner bounds a file: a row whose
+// processes use more than 60 s of CPU, or in which nothing moves (no CPU
+// used, no process started or ended) for 20 s, is stopped. A wall-clock
+// limit read a slow machine as a hang: the partial-write row of
+// output-big (200,000 bytes written a few at a time through the shim)
+// takes 5 to 7 s of wall on a loaded host and passed 20 s in a
+// four-CPU container beside other jobs, with its work going on. About
+// 330 rows, a dozen at once: about 15 s here.
 //
 // Then the job table and the handler that stops the jobs at the
 // program's end (tests/fixtures/os/job_crash.av): a signal handled on a
@@ -41,7 +47,7 @@ fn shq(s: String): String {
 // What a row gave, in the table's terms.
 fn verdict(code: Int, err: String, fired: Bool, real: Bool, want: String): String {
   if code == 124 {
-    return "hang (the time limit)"
+    return "hang (its CPU or stall bound)"
   }
   if code > 128 {
     return "ended by signal ${code - 128}"
@@ -145,7 +151,9 @@ fn test_main(c: Checks) {
       pre = "env"
       out = "/dev/full"
     }
-    a = ["-c", "cd ${dir}/r${i} && exec env AVANT_POOL_WATCHDOG_MS=1000 timeout -s KILL 20 ${pre} ${bin} ${ops[i]} ${w} > ${out} 2> ${dir}/r${i}/err < /dev/null"]
+    // The bound's path made absolute before the row's directory is entered
+    // (the test root may be relative).
+    a = ["-c", "cb=$(cd ${shq(root)} && pwd)/tools/cpu-bound.py && cd ${dir}/r${i} && exec env AVANT_POOL_WATCHDOG_MS=1000 python3 -I \"$cb\" --stall 20 60 -- ${pre} ${bin} ${ops[i]} ${w} > ${out} 2> ${dir}/r${i}/err < /dev/null"]
     jobs.push(HJob.new("/bin/sh", a, "${dir}/r${i}/sh.log"))
   }
   i = 0
