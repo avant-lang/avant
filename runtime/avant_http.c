@@ -24,6 +24,9 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#ifdef LIBUS_USE_EPOLL
+#include <sys/timerfd.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -4739,8 +4742,11 @@ static int64_t timers_now_ns(void) {
 static void timers_fire(struct us_internal_callback_t *cb);
 
 /* Arms the server's program timer, one-shot, to the earliest deadline
- * (at least a millisecond from now: a due timer runs at the loop's next
- * turn). Never early: the delay is rounded up to the millisecond. */
+ * (a due timer runs at the loop's next turn). To the nanosecond through
+ * the timer's own descriptor: uSockets' us_timer_set counts whole
+ * milliseconds, and a delay rounded up to one at every firing made a
+ * timer late by a little more each period until it skipped one (a 1 ms
+ * timer lost about one run in ten). */
 static void timers_arm(AvantHttpServer *srv, int64_t now) {
   int64_t first = INT64_MAX;
   int64_t wait;
@@ -4753,6 +4759,16 @@ static void timers_arm(AvantHttpServer *srv, int64_t now) {
       first = srv->timers[i].next_ns;
     }
   }
+#ifdef LIBUS_USE_EPOLL
+  {
+    struct itimerspec ts;
+    wait = first > now ? first - now : 1000;
+    memset(&ts, 0, sizeof ts);
+    ts.it_value.tv_sec = (time_t)(wait / 1000000000);
+    ts.it_value.tv_nsec = (long)(wait % 1000000000);
+    timerfd_settime(us_poll_fd((struct us_poll_t *)srv->ptimer), 0, &ts, NULL);
+  }
+#else
   wait = first > now ? (first - now + 999999) / 1000000 : 1;
   if (wait < 1) {
     wait = 1;
@@ -4761,6 +4777,7 @@ static void timers_arm(AvantHttpServer *srv, int64_t now) {
     wait = INT32_MAX;
   }
   us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), (int)wait, 0);
+#endif
 }
 
 /* The server's program timer fired: every program timer whose deadline
@@ -5259,10 +5276,15 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   srv->timer_dispatch = (AvantHttpDispatch)timer_cb;
   srv->running = 1;
   {
-    /* Each program timer's first deadline is its period from now. */
+    /* Each program timer's first deadline is its period from now. The
+     * timer's callback is set and its descriptor polled once here,
+     * disarmed; timers_arm arms it. */
     int64_t now = timers_now_ns();
     for (i = 0; i < srv->ntimers; i++) {
       srv->timers[i].next_ns = now + (int64_t)srv->timers[i].ms * 1000000;
+    }
+    if (srv->ptimer && srv->ntimers > 0) {
+      us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), 0, 0);
     }
     timers_arm(srv, now);
   }
