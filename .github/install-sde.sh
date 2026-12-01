@@ -16,7 +16,7 @@ sum=94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
 if [ -x "$dir/sde64" ]; then echo "sde: $dir/sde64 (cached)"; exit 0; fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sde-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL -o "$tmp/sde.tar.xz" "$url"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$tmp/sde.tar.xz" "$url"
 echo "$sum  $tmp/sde.tar.xz" | sha256sum -c -
 mkdir -p "$dir"
 tar -C "$dir" --strip-components=1 -xJf "$tmp/sde.tar.xz"

@@ -32,7 +32,7 @@ sh .github/runner-speed.sh bin/re2c
 end
 
 part "Download the $AVANT_SEED_VERSION compiler"
-curl -fsSL -o /tmp/avant-seed.tar.gz \
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o /tmp/avant-seed.tar.gz \
   "https://github.com/avant-lang/avant/releases/download/${AVANT_SEED_VERSION}/avant-linux-x86_64.tar.gz"
 echo "${AVANT_SEED_SHA256}  /tmp/avant-seed.tar.gz" | sha256sum -c -
 # Unpacked inside the checkout, as a developer's bin/vX: a seed started from

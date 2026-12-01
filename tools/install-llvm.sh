@@ -33,13 +33,13 @@ if [ -e "$dest" ] && [ -n "$(ls -A "$dest")" ]; then
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/install-llvm.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
-curl -fsSL --retry 3 -o "$work/$name.tar.xz" "$url"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$work/$name.tar.xz" "$url"
 echo "$sha256  $work/$name.tar.xz" | sha256sum -c - > /dev/null || {
   echo "tools/install-llvm.sh: $name.tar.xz does not have the pinned sha256" >&2
   exit 1
 }
-curl -fsSL --retry 3 -o "$work/$name.tar.xz.sig" "$url.sig"
-curl -fsSL --retry 3 -o "$work/keys.asc" "$keys_url"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$work/$name.tar.xz.sig" "$url.sig"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$work/keys.asc" "$keys_url"
 mkdir -m 700 "$work/gnupg"
 GNUPGHOME="$work/gnupg" gpg --batch --quiet --import "$work/keys.asc" 2> /dev/null
 GNUPGHOME="$work/gnupg" gpg --batch --status-fd 1 --verify "$work/$name.tar.xz.sig" "$work/$name.tar.xz" 2> /dev/null |

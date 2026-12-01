@@ -7,7 +7,9 @@
 #   sh tools/build-re2c.sh OUT_FILE
 #
 # Needs curl, xz, a C++ compiler, make, and the static libstdc++ and libc
-# archives (Ubuntu: build-essential). Downloads and builds in a temporary
+# archives (Ubuntu: build-essential). Downloads (up to five retries with a
+# growing wait, any error retried: a hosting site's transient status read as a
+# failed build otherwise) and builds in a temporary
 # directory, removed at the end. The build is reproducible: the temporary
 # directory's random name would reach the binary (its source-file strings,
 # and through them its build ID), so the compiles map it to /re2c
@@ -36,7 +38,7 @@ now() { date +%s.%N; }
 lap() { [ -z "${RE2C_TIMES:-}" ] || awk -v n="$1" -v a="$2" -v b="$(now)" 'BEGIN { printf "%s %.2f\n", n, b - a }' >> "$RE2C_TIMES"; }
 [ -z "${RE2C_TIMES:-}" ] || : > "$RE2C_TIMES"
 t=$(now)
-curl -fsSL -o "$work/re2c.tar.xz" "$RE2C_URL"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$work/re2c.tar.xz" "$RE2C_URL"
 lap download "$t"
 echo "$RE2C_SHA256  $work/re2c.tar.xz" | sha256sum -c - > /dev/null || {
   echo "build-re2c: sha256 mismatch for $RE2C_URL" >&2
