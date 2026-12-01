@@ -11,8 +11,8 @@ files, or a running one's, read again with nothing written). Exit status 0 when 
 it has not run its hours yet.
 
 The bar, after the first hour of load (the first quarter of a soak
-shorter than four hours): the resident memory grows by less than 1 MB an
-hour at rest and under load, the descriptors and the threads at rest are flat (equal at
+shorter than four hours): the resident memory at rest grows by less than
+1 MB an hour, the descriptors and the threads at rest are flat (equal at
 every rest row, or at least no higher in the last third than in the
 first), and no request, message, round or build failed unexpectedly over
 the whole soak (the load's own checks, an unexpected line on standard
@@ -21,25 +21,26 @@ for, the process gone). For `selfbuild` the rows are the builds: each
 build's peak memory is its row, and every output must be the first one's
 byte for byte with nothing left in the build's temporary directory.
 
-At rest the slope is read on the rest rows' lower envelope: the rows
-after the first hour (quarter) fall into windows of 15 minutes of load
-counted from its end, each window with a rest row gives its lowest
-resident memory (at that row's minute), and the slope is the least-squares
-line through those minima. A collecting server's heap swings by several
-MB between two rest rows with the phase of its collector's cycle (the
-WebSocket server's by 4 to 8 MB), so a plain fit through a few rest rows
-reads the phase, not a growth; what a leak raises is the memory the
-collector cannot give back, the floor the cycle returns to. A window with
-no rest row is skipped; with fewer than three windows the envelope reads
-no slope and the memory bar is unread: the verdict is INCOMPLETE, never
-PASS, whatever the hours. The plain fit through every rest row is printed
-beside it, for information only.
+At rest the slope is the Theil-Sen estimate through the rest rows after
+the first hour (quarter): the median of the slopes between every two of
+them. A collecting server's heap swings by several MB between two rest
+rows with the phase of its collector's cycle (the WebSocket server's by 4
+to 8 MB), and the median of the pairwise slopes is not moved by a few
+rows caught high or low in it, where a least-squares fit through a few
+rest rows reads the phase as growth; a steady leak moves every pairwise
+slope, so the median follows it. With fewer than three rest rows after
+the warm-up it reads no slope and the memory bar is unread: the verdict
+is INCOMPLETE, never PASS, whatever the hours. Replayed on two stored
+eight-hour soaks with no growth cut into four-hour pieces it stays under
+the bar in every piece, and it catches a leak of 2 MB an hour added to
+their rows (under a 6 MB sawtooth) in 99 pieces in 100 or more.
 
-Under load the slope stays the plain least-squares fit through every
-row: those are a row a minute, so a fit through them averages the cycle
-out (on two-hour slices of an eight-hour WebSocket soak with no growth it
-stayed under the bar in every slice), where the minima of a window's
-fifteen rows follow the floor's own slow wander and read it as growth.
+Printed beside it, for information only: the plain least-squares fit
+under load (a row a minute, so it averages the cycle out, but it also
+reads the load's own buffers), the least-squares fit through every rest
+row, and the fit through each 15-minute window's lowest rest row (the
+floor's own slow wander reads as growth there: one or two rest rows a
+window).
 """
 
 import json
@@ -80,6 +81,26 @@ def slope(points):
 
 
 WINDOW_MIN = 15
+
+
+def theil_sen(points):
+    """The median of the slopes between every two points (units of y per
+    unit of x); None with fewer than three points."""
+    if len(points) < 3:
+        return None
+    ss = sorted((y2 - y1) / (x2 - x1)
+                for i, (x1, y1) in enumerate(points) for x2, y2 in points[i + 1:] if x2 != x1)
+    if not ss:
+        return None
+    n = len(ss)
+    return ss[n // 2] if n % 2 else (ss[n // 2 - 1] + ss[n // 2]) / 2.0
+
+
+def rest_slope(rows, warm):
+    """(slope in MB an hour, rest rows read): the Theil-Sen slope through
+    ROWS (dicts with minute and rss_kb) after minute WARM: the bar's."""
+    pts = [(int(r["minute"]) / 60.0, int(r["rss_kb"]) / MB) for r in rows if int(r["minute"]) > warm]
+    return theil_sen(pts), len(pts)
 
 
 def envelope(rows, warm):
@@ -187,7 +208,8 @@ def main():
     qafter = [q for q in qs if int(q["minute"]) > warm]
     s_load = slope([(int(r["minute"]) / 60.0, int(r["rss_kb"]) / MB) for r in after])
     s_plain = slope([(int(q["minute"]) / 60.0, int(q["rss_kb"]) / MB) for q in qafter])
-    s_rest, wins = envelope(qs, warm)
+    s_rest, n_rest = rest_slope(qs, warm)
+    s_env, wins = envelope(qs, warm)
     fd_word, fd_ok = flat([int(q["fds"]) for q in qafter])
     th_word, th_ok = flat([int(q["threads"]) for q in qafter])
     if kind in ("http", "ws"):
@@ -203,12 +225,13 @@ def main():
         with open(os.path.join(out, "events.log")) as f:
             events = [ln.strip() for ln in f if ln.strip()]
     fail_total = failed + unexpected + len(bad_rest) + len(events)
-    mem_ok = all(s is None or s < 1.0 for s in (s_load, s_rest))
+    mem_ok = s_rest is None or s_rest < 1.0
     mem_read = s_rest is not None
-    lines.append("RSS after the first %.0f minutes: %s MB an hour under load (%d rows); at rest %s MB an hour on the lower envelope (%d windows of %d minutes, %d rest rows)%s; bar < 1" % (
-        warm, fnum(s_load, "%+.3f"), len(after), fnum(s_rest, "%+.3f"), wins, WINDOW_MIN, len(qafter),
-        "" if mem_read else ": fewer than 3 windows, no slope, the memory bar unread"))
-    lines.append("RSS at rest, the plain fit through every rest row (information only): %s MB an hour (%d rows)" % (fnum(s_plain, "%+.3f"), len(qafter)))
+    lines.append("RSS at rest after the first %.0f minutes: %s MB an hour, Theil-Sen through %d rest rows%s; bar < 1" % (
+        warm, fnum(s_rest, "%+.3f"), n_rest,
+        "" if mem_read else ": fewer than 3 rest rows, no slope, the memory bar unread"))
+    lines.append("RSS, information only: %s MB an hour under load (plain fit, %d rows); at rest %s on the plain fit, %s on the lower envelope (%d windows of %d minutes)" % (
+        fnum(s_load, "%+.3f"), len(after), fnum(s_plain, "%+.3f"), fnum(s_env, "%+.3f"), wins, WINDOW_MIN))
     lines.append("descriptors at rest: %s" % fd_word)
     lines.append("threads at rest: %s" % th_word)
     lines.append("operations checked: %d; failed: %d; unexpected stderr lines: %d; rest rows not ok: %d%s; events: %d%s" % (

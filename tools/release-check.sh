@@ -32,7 +32,8 @@
 #
 # read as the instrument's own output and green for that part (a fuzz
 # target run with no crash, a plant kind killed at 95% or more, a soak
-# that passed, generated programs that all agree, ...); a confirmation
+# that passed over 4 load hours or more, generated programs that all
+# agree, ...); a confirmation
 # made on other code counts too when the files its instrument reads for
 # that part are unchanged between its commit and TREE; run= names the
 # carried run by its path's last two parts when more than one could be
@@ -199,6 +200,7 @@ PLANT_COMMON = ["tools/plant.sh", "tools/plant.py", "tests/fixtures/heap/"]
 # part of the run: a carried or confirmation soak is read again from its
 # stored rows by this checkout's reader (r_soak), so a change to the reader
 # alone leaves every soak carried and re-judged, never stale.
+SOAK_CONFIRM_HOURS = 4
 SOAK_COMMON = ["tools/soak.sh", "tools/soak/", ":(exclude)tools/soak/verdict.py", "runtime/avant_gc_*", "runtime/avant_task.c"]
 
 def fuzz_reads(target):
@@ -653,7 +655,10 @@ def confirms_key(c, key):
         n = v["killed"] + len(v["survived"])
         return n > 0 and v["killed"] >= 0.95 * n
     if of == "soak":
-        return (c["notes"].get("kind") or f.get("kind")) == key
+        # A soak's confirmation runs 4 load hours, its first hour warm-up
+        # as an eight-hour soak's: a server's heap settles over about an
+        # hour, and a shorter soak reads the settling as growth.
+        return (c["notes"].get("kind") or f.get("kind")) == key and f.get("hours", 0) >= SOAK_CONFIRM_HOURS
     if of == "gen":
         return f.get("disagree", 1) == 0 and f.get("refused", 1) == 0 and f.get("compile-failed", 1) == 0
     return True
@@ -729,7 +734,11 @@ for r in runs:
             r.setdefault("confirmed", set()).add(key)
         else:
             shown = ", ".join(changed[:3]) + (" ..." if len(changed) > 3 else "")
-            r["keys"][key] = (False, "needs a confirmation run (%d of the files it reads changed: %s)" % (len(changed), shown))
+            short = [label(c) for c in confirms if r["inst"] == "soak" and c["notes"].get("of") == "soak"
+                     and c["notes"].get("key") in (None, key) and (c["notes"].get("kind") or c["facts"].get("kind")) == key
+                     and c["facts"].get("hours", 0) < SOAK_CONFIRM_HOURS]
+            r["keys"][key] = (False, "needs a confirmation run (%d of the files it reads changed: %s)%s" % (
+                len(changed), shown, "; shorter than %d load hours, not counted: %s" % (SOAK_CONFIRM_HOURS, ", ".join(short)) if short else ""))
     r["ok"] = bool(r["green"] and r["named_ok"] and all(v[0] for v in r["keys"].values()))
     r["carried"] = not r["eq"] and r["ok"]
 
