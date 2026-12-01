@@ -10,6 +10,10 @@
 #   soak-read-flat: rest rows that do not rise pass;
 #   soak-read-load-info: a rise under load alone (rest rows flat) passes:
 #     the fit under load is information, not the bar;
+#   soak-read-thread-wobble: a thread count at rest that moves between 7
+#     and 9 from row to row (a pool's idle worker retiring or woken near the
+#     row) does not rise, though its first 9 comes in the last third;
+#   soak-read-thread-leak: one more thread an hour over four hours rises;
 #   soak-read-short: a soak with fewer than three rest rows after its
 #     warm-up is INCOMPLETE with its hours done (the memory bar unread),
 #     never PASS;
@@ -25,18 +29,20 @@ root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 w=$(realpath -m "$1")
 rm -rf "$w"
 mkdir -p "$w"
-# mk OUT HOURS REST [LOAD]: a ws soak of HOURS load hours, a row under load
+# mk OUT HOURS REST [LOAD [THREADS]]: a ws soak of HOURS load hours, a row under load
 # a minute and a rest row every 8 minutes; REST is the rest rows' shape:
 # flat (15 MB), leak (14 MB, +2 MB an hour, plus a sawtooth of 6 MB over 22
 # minutes); LOAD the load rows': flat (20 MB, the default) or rise (20 MB,
-# +3 MB an hour).
+# +3 MB an hour); THREADS the rest rows' threads: flat (4, the default),
+# wobble (7 and 8 by turns, 9 at the last row but one: its only 9, in the
+# last third) or leak (4, one more an hour).
 mk() {
   mkdir -p "$1"
   echo "{\"kind\": \"ws\", \"hours\": $2, \"pid\": 0, \"name\": \"\"}" > "$1/soak.json"
   echo '{"counters": {"ok": 1000, "fail": 0}}' > "$1/totals.json"
-  python3 -I - "$1" "$2" "$3" "${4:-flat}" <<'PY'
+  python3 -I - "$1" "$2" "$3" "${4:-flat}" "${5:-flat}" <<'PY'
 import sys
-out, hours, shape, lshape = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+out, hours, shape, lshape, tshape = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 mins = int(hours * 60)
 with open(out + "/samples.tsv", "w") as f:
     f.write("minute\trss_kb\tfds\tthreads\tops\tfails\tunexpected\tp50_ms\tp99_ms\n")
@@ -50,7 +56,8 @@ with open(out + "/quiet.tsv", "w") as f:
         rest.append(mins)
     for k, m in enumerate(rest):
         mb = 15.0 if shape == "flat" else 14.0 + 2.0 * m / 60.0 + 6.0 * (m % 22) / 22.0
-        f.write("%d\t%d\t-\t%d\t23\t4\t0\t0\t0\tok\n" % (k + 1, m, mb * 1024))
+        th = 4 if tshape == "flat" else ((9 if k == len(rest) - 2 else 7 + k % 2) if tshape == "wobble" else 4 + m // 60)
+        f.write("%d\t%d\t-\t%d\t23\t%d\t0\t0\t0\tok\n" % (k + 1, m, mb * 1024, th))
 PY
 }
 say() { if [ "$2" = "$3" ]; then echo "ok: $1"; else echo "FAIL: $1: got $2, want $3"; fi; }
@@ -63,7 +70,11 @@ mk "$w/flat" 4 flat
 say soak-read-flat "$(rd "$w/flat") $(head1 "$w/flat")" "0 PASS"
 mk "$w/loadrise" 4 flat rise
 say soak-read-load-info "$(rd "$w/loadrise") $(head1 "$w/loadrise")" "0 PASS"
+mk "$w/wobble" 4 flat flat wobble
+say soak-read-thread-wobble "$(rd "$w/wobble") $(head1 "$w/wobble")" "0 PASS"
+mk "$w/tleak" 4 flat flat leak
+say soak-read-thread-leak "$(rd "$w/tleak") $(head1 "$w/tleak") $(grep -c 'threads at rest: rises' "$w/tleak.out")" "1 FAIL 1"
 mk "$w/short" 0.25 flat
 say soak-read-short "$(rd "$w/short") $(head1 "$w/short") $(grep -c 'fewer than 3 rest rows, no slope, the memory bar unread' "$w/short.out")" "2 INCOMPLETE 1"
-say soak-read-writes-nothing "$(ls "$w/leak" "$w/flat" "$w/loadrise" "$w/short" | grep -c 'verdict.txt\|table.md')" 0
+say soak-read-writes-nothing "$(ls "$w/leak" "$w/flat" "$w/loadrise" "$w/wobble" "$w/tleak" "$w/short" | grep -c 'verdict.txt\|table.md')" 0
 echo done

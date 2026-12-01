@@ -12,9 +12,11 @@ it has not run its hours yet.
 
 The bar, after the first hour of load (the first quarter of a soak
 shorter than four hours): the resident memory at rest grows by less than
-1 MB an hour, the descriptors and the threads at rest are flat (equal at
-every rest row, or at least no higher in the last third than in the
-first), and no request, message, round or build failed unexpectedly over
+1 MB an hour, the descriptors and the threads at rest do not rise (the
+Theil-Sen slope of their count through the rest rows after the warm-up,
+times the hours those rows span, is at most one: a pool's idle worker
+retiring or woken near a rest row moves the count by one either way,
+a leak moves it on and on), and no request, message, round or build failed unexpectedly over
 the whole soak (the load's own checks, an unexpected line on standard
 error, a trap the load asked for that did not come or one it did not ask
 for, the process gone). For `selfbuild` the rows are the builds: each
@@ -119,17 +121,32 @@ def envelope(rows, warm):
     return slope(sorted(low.values())), len(low)
 
 
-def flat(values):
-    """(verdict word, passes)."""
+def thirds(values):
+    """The earlier rule, printed for information: the last third's maximum
+    against the first third's."""
+    third = max(1, len(values) // 3)
+    first, last = values[:third], values[-third:]
+    return "first third max %d, last third max %d" % (max(first), max(last))
+
+
+def flat(rows, key, warm):
+    """(verdict word, passes) for the count KEY of the rest rows after
+    minute WARM: it rises when the Theil-Sen slope through them times the
+    hours they span is more than one."""
+    pts = [(int(r["minute"]) / 60.0, int(r[key])) for r in rows if int(r["minute"]) > warm]
+    values = [v for _, v in pts]
     if not values:
         return "no rows", False
     if max(values) == min(values):
         return "flat at %d" % values[0], True
-    third = max(1, len(values) // 3)
-    first, last = values[:third], values[-third:]
-    if max(last) <= max(first):
-        return "%d to %d, no rise (first third max %d, last third max %d)" % (min(values), max(values), max(first), max(last)), True
-    return "rises: first third max %d, last third max %d (range %d to %d)" % (max(first), max(last), min(values), max(values)), False
+    s = theil_sen(pts)
+    span = pts[-1][0] - pts[0][0]
+    rise = (s or 0.0) * span
+    word = "%d to %d, Theil-Sen %+.3f an hour over %.2f h: %+.2f (information only: %s)" % (
+        min(values), max(values), s or 0.0, span, rise, thirds(values))
+    if rise <= 1.0:
+        return word + ", no rise", True
+    return "rises: " + word, False
 
 
 def fnum(x, f="%.2f"):
@@ -210,8 +227,8 @@ def main():
     s_plain = slope([(int(q["minute"]) / 60.0, int(q["rss_kb"]) / MB) for q in qafter])
     s_rest, n_rest = rest_slope(qs, warm)
     s_env, wins = envelope(qs, warm)
-    fd_word, fd_ok = flat([int(q["fds"]) for q in qafter])
-    th_word, th_ok = flat([int(q["threads"]) for q in qafter])
+    fd_word, fd_ok = flat(qs, "fds", warm)
+    th_word, th_ok = flat(qs, "threads", warm)
     if kind in ("http", "ws"):
         failed = totals.get("fail", 0)
         done_ops = totals.get("ok", 0)
