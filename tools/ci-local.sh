@@ -18,6 +18,19 @@
 # after the jobs they `needs:` and pass artifacts on as on GitHub. The
 # `publish` job of `release` never runs (it writes to GitHub).
 #
+# Each container has a hosted runner's stack limit, CI_LOCAL_STACK KiB (default
+# 16384, soft; the hard limit unlimited): GitHub's ubuntu-26.04 images since
+# ubuntu26/20261122.9 run jobs under a 16 MiB stack limit, where the images
+# before them, Docker's default and most Linux hosts have 8 MiB, and the
+# stack limit is what a program's main thread, pool workers and C threads
+# get (a stack overflow's message names it, and a deep recursion's depth
+# follows it); a rehearsal under 8 MiB passed where the pull request's jobs
+# read 16. Every job's first step (step 0, not in the workflow) prints the
+# container's environment as .github/runner-env.sh reads it (the kernel, the
+# CPUs, the memory, the cgroup's limits, ulimit -a soft and hard), as the
+# hosted jobs print it in their runner speed step, so the next difference
+# between a runner and a container shows in the two logs.
+#
 # Each container gets CI_LOCAL_CPUS CPUs (default 4, a hosted runner's) of
 # those this process may use, and the host network (apt, LLVM's release, the
 # seed's download). The jobs run as on GitHub: every job named, of every
@@ -78,7 +91,7 @@
 # as a manual run's inputs (github.event.inputs.NAME=VALUE): a scheduled workflow's
 # jobs are rehearsed so, once each, at their smallest sizes.
 #
-# Environment: CI_LOCAL_REF, CI_LOCAL_BASE, CI_LOCAL_CONTEXT, CI_LOCAL_CPUS, CI_LOCAL_RUNNER, CI_LOCAL_AT_ONCE, CI_LOCAL_CACHE, CI_LOCAL_TAG
+# Environment: CI_LOCAL_REF, CI_LOCAL_BASE, CI_LOCAL_CONTEXT, CI_LOCAL_CPUS, CI_LOCAL_STACK, CI_LOCAL_RUNNER, CI_LOCAL_AT_ONCE, CI_LOCAL_CACHE, CI_LOCAL_TAG
 # (release: the tag, default v and avant.toml's version), CI_LOCAL_TIMEOUT
 # (seconds a job may take, default 5400), DOCKER, CI_LOCAL_FROM (an earlier
 # rehearsal's OUT of the same commit: its green jobs and artifacts reused), CI_LOCAL_DRY=1 (write every
@@ -95,6 +108,8 @@ out=$(realpath -m "$1"); shift
 docker=${DOCKER:-docker}
 ref=${CI_LOCAL_REF:-HEAD}
 ncpu=${CI_LOCAL_CPUS:-4}
+stack_kib=${CI_LOCAL_STACK:-16384}
+case $stack_kib in ''|*[!0-9]*) echo "ci-local.sh: CI_LOCAL_STACK must be KiB, a number" >&2; exit 2 ;; esac
 cache=${CI_LOCAL_CACHE:-$HOME/.cache/avant-ci-local}
 limit=${CI_LOCAL_TIMEOUT:-5400}
 commit=$(git rev-parse --verify "$ref^{commit}" 2> /dev/null) || { echo "ci-local.sh: no commit $ref" >&2; exit 2; }
@@ -255,7 +270,7 @@ job() {
   : > "$out/running/$name"
   # shellcheck disable=SC2086 # DOCKER may be two words
   via_exec "ci-local: $wf:$j" "$ncpu" sh -c 'date +%s > "$1"; shift; exec "$@"' t "$jd/start" \
-    timeout -k 30 "$limit" $docker run --rm --name "$name" --network host --cpuset-cpus "$cpus" --security-opt seccomp=unconfined \
+    timeout -k 30 "$limit" $docker run --rm --name "$name" --network host --cpuset-cpus "$cpus" --ulimit "stack=$((stack_kib * 1024)):-1" --security-opt seccomp=unconfined \
     -v "$jd:/ci/job:ro" -v "$out/artifacts:/ci/artifacts" -v "$cache:/ci/cache" -v "$out/out-$wf-$j:/ci/out" \
     -v "$src:/home/runner/work/avant/avant" -w /home/runner/work/avant/avant "$img" bash /ci/job/job.sh \
     > "$out/$wf-$j.log" 2>&1 < /dev/null &

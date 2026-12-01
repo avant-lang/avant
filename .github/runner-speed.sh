@@ -13,6 +13,9 @@ set -eu
 [ "$#" -eq 1 ] || { echo "usage: sh .github/runner-speed.sh OUT_FILE" >&2; exit 2; }
 times=$(mktemp "${TMPDIR:-/tmp}/runner-speed-XXXXXX")
 trap 'rm -f "$times"' EXIT
+# The machine's environment first (.github/runner-env.sh), as a rehearsal's
+# container prints it in its first step, so the two logs can be compared.
+sh .github/runner-env.sh
 RE2C_TIMES=$times sh tools/build-re2c.sh "$1"
 cpu=$(sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo | head -n 1)
 n=$(nproc)

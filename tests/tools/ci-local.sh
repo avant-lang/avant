@@ -22,6 +22,9 @@
 #   job-runs: the job script, run on this machine with /ci/ paths moved
 #     under WORK, runs the steps, says each one's status and exits 1 when
 #     one failed;
+#   env-step: its first step, step 0 (not the workflow's), prints the
+#     machine's environment (runner-env: lines: the CPUs, ulimit -a) before
+#     the workflow's first step;
 #   actions-pinned: every action the workflows use is pinned by a commit,
 #     its release tag in a comment;
 #   plan-order: the dry run's plan starts each job in a later round than
@@ -37,7 +40,10 @@
 #     of CI_LOCAL_RUNNER declaring its CPUs and named for it; a TERM during
 #     a job kills its container by name and ends the rehearsal at once,
 #     status 143; a container of more CPUs than the process may use is
-#     refused, status 2.
+#     refused, status 2;
+#   container-stack: every container runs with a hosted runner's stack
+#     limit, 16 MiB soft and the hard limit unlimited (docker's --ulimit),
+#     and CI_LOCAL_STACK sets another.
 # Prints one line per check, `ok: NAME`, `skip: NAME: why` (no PyYAML) or
 # `FAIL: NAME: why`, then `done`.
 set -u
@@ -54,7 +60,7 @@ lf=$(awk -v n="$(nproc 2> /dev/null || echo 1)" '{ f = 1 + int($1 / n); if (f > 
 [ -n "$lf" ] || lf=1
 # PyYAML reads the workflows; a machine without it (python3-yaml) skips every check, said
 if ! python3 -I -c 'import yaml' 2> /dev/null; then
-  for n in real-plan plan-order expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs actions-pinned at-once jobs-at-once stop-kills refuse-few; do
+  for n in real-plan plan-order expr-env expr-hash step-order if-output if-always refuse-action refuse-if job-runs env-step actions-pinned at-once jobs-at-once stop-kills refuse-few container-stack; do
     echo "skip: $n: python3 has no PyYAML here (python3-yaml)"
   done
   echo done; exit 0
@@ -162,7 +168,9 @@ for s in "$w/one"/step-*.sh; do sed -i "s#/ci/out#$run/out#g" "$s"; done
 bash "$run/job.sh" > "$run/log" 2>&1 < /dev/null
 rc=$?
 order=$(sed -n 's/^ci-local: step \([0-9]*\) \([a-zA-Z]*\) .*/\1 \2/p' "$run/log" | tr '\n' ',')
-[ $rc -eq 1 ] && [ "$order" = "1 ok,2 ok,3 ok,4 ok,5 FAILED,6 skipped,7 ok," ]; say job-runs $? "status $rc, steps '$order'"
+[ $rc -eq 1 ] && [ "$order" = "0 ok,1 ok,2 ok,3 ok,4 ok,5 FAILED,6 skipped,7 ok," ]; say job-runs $? "status $rc, steps '$order'"
+awk '/^runner-env: cpus:/ { c = NR } /ulimit|stack\(kbytes\)|stack size/ && !u { u = NR } /^ci-local: step 1 / { s = NR } END { exit !(c && u && s && c < s && u < s) }' "$run/log"
+say env-step $? "$(sed -n '1,/^ci-local: step 1 /p' "$run/log" | head -20 | tr '\n' ';')"
 trace=$(tr '\n' '|' < "$run/out/trace")
 [ "$trace" = "first top-value $run/ws/sub v9.9.9 own-value top-value|miss|always k-$sum|" ]; say step-order $? "trace '$trace'"
 grep -q 'ci-local: step 7 ok' "$run/log" && ! grep -q '^not$' "$run/out/trace"; say if-always $? "$(grep 'step [67]' "$run/log")"
@@ -215,9 +223,10 @@ case "$1" in
   image) exit 0 ;;
   kill) echo "kill $2" >> "$d/calls"; [ -s "$d/$2.pid" ] && kill "$(cat "$d/$2.pid")" 2> /dev/null; exit 0 ;;
   run)
-    shift; name=""; cpus=""
-    while [ $# -gt 0 ]; do case "$1" in --name) name=$2; shift ;; --cpuset-cpus) cpus=$2; shift ;; esac; shift; done
+    shift; name=""; cpus=""; ul=""
+    while [ $# -gt 0 ]; do case "$1" in --name) name=$2; shift ;; --cpuset-cpus) cpus=$2; shift ;; --ulimit) ul="$ul $2"; shift ;; esac; shift; done
     echo "start $name $cpus $(date +%s.%N)" >> "$d/calls"
+    echo "ulimit $name$ul" >> "$d/ulimits"
     sleep "${STUB_SLEEP:-2}" & echo $! > "$d/$name.pid"; wait $!
     echo "end $name $(date +%s.%N)" >> "$d/calls"
     exit 0 ;;
@@ -241,6 +250,15 @@ if [ "$ncpus" -ge 2 ]; then
 else
   echo "skip: at-once: this process may use one CPU"
 fi
+
+# container-stack: a container has the 16 MiB stack, the hard limit unlimited; CI_LOCAL_STACK=8192 gives 8 MiB
+mkdir -p "$w/s5" "$w/s6"
+(cd "$fr" && STUB_DIR="$w/s5" STUB_SLEEP=0 DOCKER="$w/docker" CI_LOCAL_CPUS=1 CI_LOCAL_CACHE="$w/cache" \
+  sh tools/ci-local.sh "$w/r5" one > "$w/r5.out" 2>&1 < /dev/null)
+(cd "$fr" && STUB_DIR="$w/s6" STUB_SLEEP=0 DOCKER="$w/docker" CI_LOCAL_CPUS=1 CI_LOCAL_STACK=8192 CI_LOCAL_CACHE="$w/cache" \
+  sh tools/ci-local.sh "$w/r6" one > "$w/r6.out" 2>&1 < /dev/null)
+grep -q ' stack=16777216:-1$' "$w/s5/ulimits" 2> /dev/null && grep -q ' stack=8388608:-1$' "$w/s6/ulimits" 2> /dev/null
+say container-stack $? "default: $(tr '\n' ';' < "$w/s5/ulimits" 2> /dev/null); CI_LOCAL_STACK=8192: $(tr '\n' ';' < "$w/s6/ulimits" 2> /dev/null)"
 
 # jobs-at-once: the three jobs of one workflow through a stub runner (which logs its words and runs the command): a and b
 # at once on sets of their own, c after a has ended; each job one runner call declaring its CPUs and named for its job
