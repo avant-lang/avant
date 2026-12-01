@@ -300,6 +300,64 @@ fn test_release_check_soak_reader(c: Checks, root: String, dir: String) {
   }
 }
 
+// A tree made from this checkout's head with FILES (space-separated
+// paths) replaced by one line, written into the repository's objects
+// through an index of its own (the checkout's index and files untouched);
+// "" when git cannot.
+fn tree_with(root: String, dir: String, name: String, files: String): String {
+  idx = "${dir}/${name}.index"
+  script = "cd \"$1\" && b=$(printf 'changed by the release check test\\n' | git hash-object -w --stdin) && GIT_INDEX_FILE=\"$2\" git read-tree HEAD && for f in $3; do GIT_INDEX_FILE=\"$2\" git update-index --cacheinfo 100644,$b,$f || exit 1; done && GIT_INDEX_FILE=\"$2\" git write-tree"
+  if (run_out("/bin/sh", ["-c", script, "sh", root, idx, files], "${dir}/${name}.tree") ?? -1) != 0 {
+    return ""
+  }
+  (fs.read("${dir}/${name}.tree") ?? "").strip()
+}
+
+// The documents a release commits after its measurement (README.md,
+// BENCHMARKS.md: tools/wave-final.sh's WAVE_REUSE accepts them) do not make
+// a run on the head "not this tree" when a green final on the release's
+// tree itself is listed; without that final they do, and a file beyond
+// them (CONTRIBUTING.md) does either way.
+fn test_release_check_docs(c: Checks, root: String, dir: String) {
+  // The san-address row of the check's output.
+  row = (out: String) {
+    got = "(no san-address row)"
+    for line in out.split("\n") {
+      if line.starts_with("| san-address |") {
+        got = line
+      }
+    }
+    got
+  }
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  docs = tree_with(root, dir, "rc-docs-tree", "README.md BENCHMARKS.md")
+  more = tree_with(root, dir, "rc-more-tree", "README.md CONTRIBUTING.md")
+  c.expect(docs.size == 40 && more.size == 40, "release-check: the test's trees made (${docs} ${more})")
+  if docs.size != 40 || more.size != 40 {
+    return
+  }
+  steps = "build: rc=0 1s\nsuite: rc=0 1s\ngoldens: rc=0 1s\ngoldens-verify: rc=0 1s\ngoldens-stress: rc=0 1s\nla: rc=0 1s\nself: rc=0 1s\n"
+  addr = "san-suite: address at ${head.slice(0, 8)}, jobs 4\n${steps}reports: 0 at 0 sites in 3 files\n"
+  for name in ["docs-final", "docs-alone", "more-final"] {
+    ev = "${dir}/rc-${name}"
+    put("${ev}/addr/summary.txt", addr)
+  }
+  put("${dir}/rc-docs-final/fin/SUMMARY.txt", "WAVE FINAL GREEN (carried over from the test)\n")
+  put("${dir}/rc-docs-final/fin/head.txt", "${docs}\n")
+  put("${dir}/rc-more-final/fin/SUMMARY.txt", "WAVE FINAL GREEN (carried over from the test)\n")
+  put("${dir}/rc-more-final/fin/head.txt", "${more}\n")
+  out = rc_run(c, root, "${dir}/rc-docs-final", docs, "final ${docs} fin\nsan-address ${head} addr\n")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | yes (differs only in BENCHMARKS.md, README.md (the documents checked by the final on this tree, rc-docs-final/fin)) | green |"), "release-check: a run differing only in README.md and BENCHMARKS.md counts beside a green final on the tree (${row(out)})")
+  out = rc_run(c, root, "${dir}/rc-docs-alone", docs, "san-address ${head} addr\n")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (BENCHMARKS.md, README.md)) |"), "release-check: without a final on the tree the documents still make it other code (${row(out)})")
+  out = rc_run(c, root, "${dir}/rc-more-final", more, "final ${more} fin\nsan-address ${head} addr\n")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (CONTRIBUTING.md"), "release-check: a file beyond the documents makes it other code even beside the final (${row(out)})")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_released.av")
   test_release_check(c, avant_test_root(), scratch_dir())
@@ -307,6 +365,7 @@ fn test_main(c: Checks) {
   test_release_check_gen(c, avant_test_root(), scratch_dir())
   test_release_check_plant(c, avant_test_root(), scratch_dir())
   test_release_check_soak_reader(c, avant_test_root(), scratch_dir())
+  test_release_check_docs(c, avant_test_root(), scratch_dir())
   if compiler = process.env("AVANT_COMPILER") {
     test_released(c, compiler, avant_test_root(), scratch_dir())
   } else {

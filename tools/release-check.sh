@@ -17,7 +17,12 @@
 # `#` starts a comment. A run counts for TREE when COMMIT's code is TREE's:
 # the two trees are the same, or they differ only in CHANGELOG.md and in
 # avant.toml's `version` and `[test] first` lines (the release's version
-# and the suite's start order, which no build or test result reads).
+# and the suite's start order, which no build or test result reads), and,
+# when the list names a green final made on TREE itself, also in README.md
+# and BENCHMARKS.md: the documents a release's final carried over
+# (tools/wave-final.sh's WAVE_REUSE) accepts, whose checks and the test
+# files that read them that final ran on TREE (a release commits its
+# measured tables to them after its measurement).
 #
 # A long campaign's run (fuzz, fuzz-frontend, http-diff, gen, heap-matrix,
 # plant, soak) made on other code is carried, its numbers counted and
@@ -143,6 +148,13 @@ def git(*a):
 
 tree_id = git("rev-parse", tree + "^{tree}").stdout.strip()
 
+# The documents a run may differ in from TREE, beside CHANGELOG.md and
+# avant.toml's version, when a green final on TREE itself is listed (its
+# document checks and the test files naming them ran there): the files
+# tools/wave-final.sh's WAVE_REUSE accepts.
+DOCS = ("README.md", "BENCHMARKS.md")
+docs_final = None  # the label of that final, set once the list is read
+
 def code_equal(commit):
     """(True|False|None, why): None when the commit is unknown here."""
     r = git("rev-parse", "-q", "--verify", commit + "^{tree}")
@@ -153,6 +165,8 @@ def code_equal(commit):
         return True, "same tree"
     names = git("diff", "--name-only", t, tree_id).stdout.split()
     other = [n for n in names if n not in ("CHANGELOG.md", "avant.toml")]
+    if docs_final:
+        other = [n for n in other if n not in DOCS]
     if other:
         shown = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
         return False, "%d files differ (%s)" % (len(names), shown)
@@ -163,6 +177,9 @@ def code_equal(commit):
                 body = line[1:].strip()
                 if not (body.startswith("version =") or body.startswith("first =")):
                     return False, "avant.toml differs beyond version and the start order"
+    docs = [n for n in names if n in DOCS]
+    if docs:
+        return True, "differs only in %s (the documents checked by the final on this tree, %s)" % (", ".join(names), docs_final)
     return True, "differs only in " + ", ".join(names)
 
 def read(path, limit=50_000_000):
@@ -667,6 +684,16 @@ def label(r):
     """A run's name in the table: its path's last two parts."""
     p = r["path"].rstrip("/")
     return os.path.basename(os.path.dirname(p)) + "/" + os.path.basename(p)
+
+# A green final made on TREE itself, which lets runs differ from it in the
+# documents (DOCS) as well.
+for r in runs:
+    if r["inst"] == "final" and os.path.exists(r["path"]):
+        t = git("rev-parse", "-q", "--verify", r["commit"] + "^{tree}").stdout.strip()
+        green, _, facts = r_final(r)
+        named = facts.get("named")
+        if t == tree_id and green and (named is None or r["commit"].startswith(named) or named.startswith(r["commit"])):
+            docs_final = label(r)
 
 for r in runs:
     inst = r["inst"]
