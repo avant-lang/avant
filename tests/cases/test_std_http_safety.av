@@ -2074,6 +2074,16 @@ fn main: Int {
   }
   c = Checks.new()
   c.started = now_ms()
+  // The pool's size is set, not the host's CPUs: up to five tasks of this
+  // file wait at once inside a process or a client call (the liveness and
+  // drain rounds below, a round's client task, the client-deadline task,
+  // a task answering later), and such a wait keeps its run (only a
+  // Channel's or a Mutex's wait and a blocking call give it back). On a
+  // 4-CPU host, a pool of 4, the later answer's task of the queue round
+  // waited for a run past the server's 30 s reply timeout whenever the
+  // other rounds were slow (a 503 on a hosted runner); with a pool of 3
+  // locally it never ran in time, and with 2 the file never ended.
+  sync.set_pool_size(8)
   root = avant_test_root()
   // The WebSocket liveness round waits most of its 20 s: it runs beside
   // the others, and is checked at the end.
