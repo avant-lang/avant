@@ -5258,6 +5258,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                            void *timer_cb) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   int i;
+  int served_given;
   if (!srv || !srv->loops || srv->nloops < 1) {
     set_status(1);
     return 1;
@@ -5338,6 +5339,10 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
       }
     }
   }
+  /* A task serving gives its pool run back for the whole serve, as a
+   * blocking call does: the handlers this thread runs meanwhile run
+   * outside the pool's count, as every other loop's do. */
+  served_given = avant_task_serve_begin();
   loop_run_native(srv->loops[0].loop);
   cork_release();
   avant_gc_native_begin();
@@ -5348,6 +5353,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     }
   }
   avant_gc_native_end();
+  avant_task_serve_end(served_given);
   srv->running = 0;
   srv_teardown(srv);
   avant_unpin(state);

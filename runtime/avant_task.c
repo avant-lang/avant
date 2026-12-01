@@ -1018,6 +1018,31 @@ void avant_task_run_take(void) {
   pool_resume();
 }
 
+/* A task's HTTP serve (std.http's Server.serve, called in a task): its
+ * run is given back for the whole serve, which waits for its loops as a
+ * blocking call waits for C, and the handlers the serving thread runs
+ * meanwhile run outside the pool's count (g_pool_off, as a callback
+ * inside a blocking call): their gate waits, joins and native waits
+ * neither give nor take a run. Before, a task serving kept its run, and
+ * in a pool of 2 two tasks serving kept their own clients' tasks from
+ * starting, for good. Returns whether it gave the run; end takes it again. */
+int avant_task_serve_begin(void) {
+  if (!on_worker || pool_blocked || g_pool_off) {
+    return 0;
+  }
+  pool_block_as(1);
+  g_pool_off++;
+  return 1;
+}
+
+void avant_task_serve_end(int given) {
+  if (!given) {
+    return;
+  }
+  g_pool_off--;
+  pool_resume();
+}
+
 /* A call of a `fun blocking` (compiler/mir/lower_ffi.av): the generated
  * code pins the call's heap arguments, then calls avant_blocking_begin,
  * the C function, avant_blocking_end, and unpins. Between begin and end

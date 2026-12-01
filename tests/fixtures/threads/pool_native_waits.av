@@ -5,8 +5,11 @@
 // wait kept its run: the fourth task could not start until two children
 // gave up (`timeout 10`, status 124), and the quick task ended after the
 // sleepers; now the children see the file (status 0) and the quick task
-// ends first.
+// ends first. Then two tasks each serve an HTTP server and two more ask
+// them: before, the two serving tasks kept both runs and their clients
+// never started; now each client is answered and stops its server.
 import std.sync
+import std.http
 import std.process
 import std.fs
 import std.time
@@ -51,4 +54,49 @@ fn main {
   }
   _ = quick.join()
   puts("first: ${order.recv() ?? "none"}")
+  ports = sync.Channel(Int).new(2)
+  servers: Array(JoinHandle(Int)) = []
+  for k in 0..2 {
+    servers.push(spawn {
+      ended = 1
+      if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+        server = opened
+        server.get("/", (req) {
+          http.Response.text("served")
+        })
+        server.get("/__stop", (req) {
+          server.close()
+          http.Response.text("bye")
+        })
+        ports.send(server.port())
+        server.serve()
+        ended = 0
+      } else {
+        ports.send(0)
+      }
+      ended
+    })
+  }
+  answers = sync.Channel(String).new(2)
+  clients: Array(JoinHandle(Int)) = []
+  for m in 0..2 {
+    clients.push(spawn {
+      port = ports.recv() ?? 0
+      got = "none"
+      if resp = http.get("http://127.0.0.1:${port}/") {
+        got = resp.body_text() ?? "?"
+      }
+      _ = http.get("http://127.0.0.1:${port}/__stop")
+      answers.send(got)
+      0
+    })
+  }
+  for c in clients {
+    _ = c.join()
+  }
+  served = 0
+  for sv in servers {
+    served += sv.join() ?? 2
+  }
+  puts("clients: ${answers.recv() ?? "none"} ${answers.recv() ?? "none"}, servers ended ${served}")
 }

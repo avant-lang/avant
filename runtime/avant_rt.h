@@ -785,6 +785,10 @@ __attribute__((visibility("hidden"))) void avant_task_wait_end(void);
  * (running again, nothing of the wait held) (avant_task.c). */
 __attribute__((visibility("hidden"))) void avant_task_run_give(void);
 __attribute__((visibility("hidden"))) void avant_task_run_take(void);
+/* A task's HTTP serve gives its run back for the whole serve, its
+ * handlers outside the pool's count; end takes what begin returned. */
+__attribute__((visibility("hidden"))) int avant_task_serve_begin(void);
+__attribute__((visibility("hidden"))) void avant_task_serve_end(int given);
 /* A call of a `fun blocking` (avant_task.c): native between begin and
  * end, its heap arguments pinned for the call (with_buf: an Array's or a
  * Buf's elements too) and given back by release to the mark taken before
