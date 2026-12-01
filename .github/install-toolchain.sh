@@ -19,6 +19,16 @@
 # python3 (re2c's configure), xz-utils and gnupg (tools/install-llvm.sh)
 # and GNU time (the suite) are installed too, though runners have them.
 #
+# binutils is pinned whole: every package built from its source
+# (`apt-cache depends binutils binutils-x86-64-linux-gnu`: binutils-common,
+# libbinutils, libctf0, libctf-nobfd0, libsframe3, libgprofng0) at the one
+# version, since each depends on the others at exactly that version. With
+# only binutils and binutils-x86-64-linux-gnu pinned, an image that already
+# holds a newer build of the family (runner image ubuntu26/20261129.15
+# carries 2.46-3ubuntu2.1 from -updates) left apt unable to downgrade the
+# libraries the two pins need, and the install failed; --allow-downgrades
+# takes every package of the family back to the pin.
+#
 # The plain amd64 packages, never an architecture variant: GitHub's
 # ubuntu-26.04 image sets apt to Ubuntu's amd64v3 variant, whose gcc emits
 # x86-64-v3 code (AVX2, BMI) by default and whose static libraries
@@ -62,6 +72,12 @@ readonly PACKAGES=(
   libstdc++-15-dev=15.2.0-16ubuntu1
   binutils=2.46-3ubuntu2
   binutils-x86-64-linux-gnu=2.46-3ubuntu2
+  binutils-common=2.46-3ubuntu2
+  libbinutils=2.46-3ubuntu2
+  libctf0=2.46-3ubuntu2
+  libctf-nobfd0=2.46-3ubuntu2
+  libsframe3=2.46-3ubuntu2
+  libgprofng0=2.46-3ubuntu2
   mold=2.40.4+dfsg-2.1ubuntu1
   llvm-20=1:20.1.8-2ubuntu8
   libllvm20=1:20.1.8-2ubuntu8
