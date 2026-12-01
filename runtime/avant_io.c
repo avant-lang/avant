@@ -302,6 +302,7 @@ char *avant_sys_read(const char *path) {
     g_sys_errno = ENOMEM;
     return NULL;
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   FILE *f = open_read(cpath);
   if (f) {
@@ -309,6 +310,7 @@ char *avant_sys_read(const char *path) {
   }
   g_sys_errno = raw ? 0 : errno;
   avant_gc_native_end();
+  avant_task_run_take();
   free(cpath);
   if (!raw) {
     return NULL;
@@ -345,6 +347,7 @@ avant_int avant_sys_write(const char *path, const char *body) {
     return -1;
   }
   avant_pin((void *)body);
+  avant_task_run_give();
   avant_gc_native_begin();
   f = open_file(cpath, "wb");
   if (!f) {
@@ -364,6 +367,7 @@ avant_int avant_sys_write(const char *path, const char *body) {
     }
   }
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin((void *)body);
   free(cpath);
   return rc ? -1 : (int32_t)n;
@@ -989,17 +993,20 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   if (envs) {
     free_argv(envs);
   }
-  /* The process wait is native (rule 2). */
+  /* The process wait is native (rule 2), its run given back. */
+  avant_task_run_give();
   avant_gc_native_begin();
   while (waitpid(pid, &st, 0) < 0) {
     if (errno != EINTR) {
       wait_end();
       avant_gc_native_end();
+      avant_task_run_take();
       return 1;
     }
   }
   avant_gc_native_end();
   wait_end();
+  avant_task_run_take();
   return exit_code_of(st);
 }
 
@@ -1066,7 +1073,8 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   close(fds[1]);
   free_argv(argv);
   /* The pipe read and the process wait are native (a native wait
-   * touches C memory only). */
+   * touches C memory only), the task's run given back. */
+  avant_task_run_give();
   avant_gc_native_begin();
   for (;;) {
     got = read(fds[0], msg, sizeof msg);
@@ -1080,11 +1088,13 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
       wait_end();
       g_sys_errno = errno;
       avant_gc_native_end();
+      avant_task_run_take();
       return -1;
     }
   }
   avant_gc_native_end();
   wait_end();
+  avant_task_run_take();
   if (got == (ssize_t)sizeof msg) {
     /* msg[0] is the stage the child failed in, which no caller reads. */
     g_sys_errno = msg[1];
@@ -1190,10 +1200,12 @@ avant_int avant_job_wait(void) {
       return -1;
     }
     struct rusage ru;
-    /* The process wait is native (rule 2). */
+    /* The process wait is native (rule 2), its run given back. */
+    avant_task_run_give();
     avant_gc_native_begin();
     pid = wait4(-1, &st, 0, &ru);
     avant_gc_native_end();
+    avant_task_run_take();
     if (pid < 0) {
       if (errno == EINTR) {
         continue;
@@ -1255,9 +1267,11 @@ avant_int avant_job_wait_for(avant_int ms) {
       return 0;
     }
     /* The process wait is native (rule 2): the sleep is too. */
+    avant_task_run_give();
     avant_gc_native_begin();
     nanosleep(&pause, NULL);
     avant_gc_native_end();
+    avant_task_run_take();
     if (pause.tv_nsec < 20 * 1000 * 1000) {
       pause.tv_nsec *= 2;
     }
@@ -1607,6 +1621,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
    * read again after it, from a handle (a collection may move it). */
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &dst);
+  avant_task_run_give();
   avant_gc_native_begin();
   while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
     if (fwrite(buf, 1, n, out) != n) {
@@ -1622,6 +1637,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
     bad = 1;
   }
   avant_gc_native_end();
+  avant_task_run_take();
   if (bad || chmod(tmp, st.st_mode & 07777) != 0 || rename(tmp, dst) != 0) {
     unlink(tmp);
     return 1;

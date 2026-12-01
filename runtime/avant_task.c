@@ -983,6 +983,41 @@ void avant_task_wait_end(void) {
   pool_resume();
 }
 
+/* The runtime's own native waits a task can reach through the standard
+ * library (a child process's wait, a file or a pipe's read and write, a
+ * directory walk, a sleep, the HTTP and WebSocket clients' connect, loop
+ * and waits): the task gives its run back while it waits, as a gate's
+ * wait and a `fun blocking` call do, so a queued task starts on a free
+ * run (a new thread when every thread waits), and takes a run again
+ * after; before, such a wait kept its run, and as many tasks waiting on
+ * processes or servers as the pool had runs kept every queued task from
+ * starting until one of them returned, for good when the queued task was
+ * what they waited for. avant_task_run_give goes before the wait, with
+ * the thread still running (it takes pool_mu); avant_task_run_take after
+ * it, with the thread running again and nothing of the wait held (a
+ * child's wait slot released first): it waits for a run, natively. Off a
+ * pool worker, and inside a blocking call's callback or another wait
+ * that gave the run already, they do nothing. A wait in the watchdog's
+ * terms is outside the pool's own (pool_block_as(1)): a worker in one is
+ * never read as stuck. The flag is per thread: such waits never nest. */
+static __thread int g_run_given;
+
+void avant_task_run_give(void) {
+  if (!on_worker || pool_blocked || g_pool_off) {
+    return;
+  }
+  pool_block_as(1);
+  g_run_given = 1;
+}
+
+void avant_task_run_take(void) {
+  if (!g_run_given) {
+    return;
+  }
+  g_run_given = 0;
+  pool_resume();
+}
+
 /* A call of a `fun blocking` (compiler/mir/lower_ffi.av): the generated
  * code pins the call's heap arguments, then calls avant_blocking_begin,
  * the C function, avant_blocking_end, and unpins. Between begin and end

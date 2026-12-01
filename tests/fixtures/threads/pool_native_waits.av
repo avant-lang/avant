@@ -1,0 +1,54 @@
+// Tasks waiting inside the runtime's own native waits give their pool run
+// back. In a pool of 2, three tasks each wait for a child process that
+// waits for a file a fourth task writes, and three more tasks sleep while
+// a seventh, queued behind them, must finish first. Before, each such
+// wait kept its run: the fourth task could not start until two children
+// gave up (`timeout 10`, status 124), and the quick task ended after the
+// sleepers; now the children see the file (status 0) and the quick task
+// ends first.
+import std.sync
+import std.process
+import std.fs
+import std.time
+
+fn main {
+  sync.set_pool_size(2)
+  dir = process.env("TMPDIR") ?? "/tmp"
+  flag = "${dir}/pool-native-waits.flag"
+  waiters: Array(JoinHandle(Int)) = []
+  for i in 0..3 {
+    waiters.push(spawn {
+      args = ["10", "sh", "-c", "while [ ! -f '${flag}' ]; do sleep 0.02; done"]
+      process.run("timeout", args) ?? -1
+    })
+  }
+  writer = spawn {
+    _ = fs.write(flag, "go")
+    0
+  }
+  codes = ""
+  for w in waiters {
+    codes = "${codes} ${w.join() ?? -2}"
+  }
+  _ = writer.join()
+  _ = fs.delete(flag)
+  puts("children:${codes}")
+  order = sync.Channel(String).new(8)
+  sleepers: Array(JoinHandle(Int)) = []
+  for j in 0..3 {
+    sleepers.push(spawn {
+      time.sleep_ms(1500)
+      order.send("slept")
+      0
+    })
+  }
+  quick = spawn {
+    order.send("quick")
+    0
+  }
+  for s in sleepers {
+    _ = s.join()
+  }
+  _ = quick.join()
+  puts("first: ${order.recv() ?? "none"}")
+}

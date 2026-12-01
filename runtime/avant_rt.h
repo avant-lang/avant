@@ -780,6 +780,11 @@ __attribute__((visibility("hidden"), noreturn)) void avant_trap_text(const char 
  * it stops counting as running in the pool meanwhile (avant_task.c). */
 __attribute__((visibility("hidden"))) void avant_task_wait_begin(void);
 __attribute__((visibility("hidden"))) void avant_task_wait_end(void);
+/* The runtime's native waits a task reaches through the standard library
+ * give the task's run back: give before the wait (running), take after it
+ * (running again, nothing of the wait held) (avant_task.c). */
+__attribute__((visibility("hidden"))) void avant_task_run_give(void);
+__attribute__((visibility("hidden"))) void avant_task_run_take(void);
 /* A call of a `fun blocking` (avant_task.c): native between begin and
  * end, its heap arguments pinned for the call (with_buf: an Array's or a
  * Buf's elements too) and given back by release to the mark taken before

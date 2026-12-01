@@ -81,11 +81,13 @@ char *avant_sys_read_line(avant_int handle) {
       fflush(stdout);
     }
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   errno = 0;
   n = getline(&g_line, &g_line_cap, f);
   e = n < 0 && ferror(f) ? (errno ? errno : EIO) : 0;
   avant_gc_native_end();
+  avant_task_run_take();
   if (n < 0) {
     g_sys_errno = e;
     return NULL;
@@ -107,9 +109,24 @@ char *avant_sys_read_line(avant_int handle) {
 /* file_open: the reader of a file (a directory is EISDIR), or 0 with
  * avant_sys_more_errno() telling why. */
 avant_int avant_sys_open(const char *path) {
-  FILE *f = avant_io_open_read(path ? path : "");
+  /* The open is native, the task's run given back (a FIFO's open waits
+   * for its writer): the path is copied into C memory first. */
+  char *cpath = strdup(path ? path : "");
+  FILE *f;
+  int e;
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return 0;
+  }
+  avant_task_run_give();
+  avant_gc_native_begin();
+  f = avant_io_open_read(cpath);
+  e = errno;
+  avant_gc_native_end();
+  avant_task_run_take();
+  free(cpath);
   if (!f) {
-    g_sys_errno = errno;
+    g_sys_errno = e;
     return 0;
   }
   g_sys_errno = 0;
@@ -223,20 +240,44 @@ avant_int avant_sys_append(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = avant_io_open_file(path ? path : "", "ab");
-  if (!f) {
-    g_sys_errno = errno;
-    return -1;
-  }
-  errno = 0;
-  if (avant_io_write_all(f, body, n) != 0) {
-    g_sys_errno = errno;
-    fclose(f);
-    return -1;
-  }
-  if (fclose(f) != 0) {
-    g_sys_errno = errno;
-    return -1;
+  /* The open, the writes and the close are native, the task's run given
+   * back (a FIFO's open waits for its reader, a full pipe's write for it
+   * to read): the path is copied and the body pinned first, as
+   * avant_sys_write does. */
+  {
+    char *cpath = strdup(path ? path : "");
+    int e = 0;
+    int bad = 0;
+    if (!cpath) {
+      g_sys_errno = ENOMEM;
+      return -1;
+    }
+    avant_pin((void *)body);
+    avant_task_run_give();
+    avant_gc_native_begin();
+    f = avant_io_open_file(cpath, "ab");
+    if (!f) {
+      bad = 1;
+      e = errno;
+    } else {
+      errno = 0;
+      if (avant_io_write_all(f, body, n) != 0) {
+        bad = 1;
+        e = errno;
+        fclose(f);
+      } else if (fclose(f) != 0) {
+        bad = 1;
+        e = errno;
+      }
+    }
+    avant_gc_native_end();
+    avant_task_run_take();
+    avant_unpin((void *)body);
+    free(cpath);
+    if (bad) {
+      g_sys_errno = e;
+      return -1;
+    }
   }
   g_sys_errno = 0;
   return (avant_int)n;
@@ -350,9 +391,11 @@ void *avant_sys_walk(const char *path) {
     g_sys_errno = ENOMEM;
     return NULL;
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   err = walk_dir(&w, root, "");
   avant_gc_native_end();
+  avant_task_run_take();
   free(root);
   g_sys_errno = err;
   if (err) {
@@ -552,7 +595,9 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   sigpending(&pending);
   had_pipe = sigismember(&pending, SIGPIPE);
   pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
-  /* The pipes and the process wait are native: C memory only. */
+  /* The pipes and the process wait are native: C memory only, the
+   * task's run given back. */
+  avant_task_run_give();
   avant_gc_native_begin();
   for (;;) {
     got = read(fds[0], msg, sizeof msg);
@@ -647,6 +692,7 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   }
   avant_gc_native_end();
   avant_io_wait_child(0);
+  avant_task_run_take();
   if (!had_pipe) {
     struct timespec zero = {0, 0};
     sigpending(&pending);

@@ -73,8 +73,10 @@ void avant_os_sleep_ms(avant_int ms) {
   struct timespec ts;
   ts.tv_sec = (time_t)(ms / 1000);
   ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+  avant_task_run_give();
   avant_gc_native_begin();
   while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
   }
   avant_gc_native_end();
+  avant_task_run_take();
 }

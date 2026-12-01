@@ -6241,9 +6241,11 @@ static struct us_socket_t *http_connect_native(struct us_socket_context_t *ctx,
     return NULL;
   }
   memcpy(copy, host, n + 1);
+  avant_task_run_give();
   avant_gc_native_begin();
   sock = us_socket_context_connect(0, ctx, copy, (int)port, NULL, 0, 0);
   avant_gc_native_end();
+  avant_task_run_take();
   free(copy);
   return sock;
 }
@@ -6348,8 +6350,9 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     deadline.tv_sec++;
     deadline.tv_nsec -= 1000000000L;
   }
-  /* The handshake wait is native (rule 2); host, target
-   * and the key are not read after it. */
+  /* The handshake wait is native (rule 2), the task's run given back;
+   * host, target and the key are not read after it. */
+  avant_task_run_give();
   avant_gc_lock(&c->mu);
   while (!c->handshake_done && !c->failed && !c->closed) {
     if (avant_gc_cond_timedwait(&c->cond, &c->mu, &deadline) != 0) {
@@ -6361,11 +6364,14 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     int failed = c->failed;
     int answered = c->handshake_done;
     pthread_mutex_unlock(&c->mu);
+    avant_task_run_take();
     if (!ok) {
       ws_client_stop(c);
+      avant_task_run_give();
       avant_gc_native_begin();
       pthread_join(c->thread, NULL);
       avant_gc_native_end();
+      avant_task_run_take();
       ws_client_free(c);
       /* A refused handshake is 3 (std.ws: "handshake failed"); it was
        * reported as a failure to connect. */
@@ -6376,9 +6382,11 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   id = ws_client_register(c);
   if (id == 0) {
     ws_client_stop(c);
+    avant_task_run_give();
     avant_gc_native_begin();
     pthread_join(c->thread, NULL);
     avant_gc_native_end();
+    avant_task_run_take();
     ws_client_free(c);
     set_status(4);
     return 0;
@@ -6547,8 +6555,9 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
     set_status(1);
     return avant_str_empty();
   }
-  /* The receive wait is native (rule 2): the message is
-   * C memory. */
+  /* The receive wait is native (rule 2), the task's run given back:
+   * the message is C memory. */
+  avant_task_run_give();
   avant_gc_lock(&c->mu);
   if (timeout_ms < 0) {
     while (!c->in_head && !c->closed) {
@@ -6576,6 +6585,7 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
   }
   closed = c->closed;
   pthread_mutex_unlock(&c->mu);
+  avant_task_run_take();
   /* The client is not read after this: a close on another thread may
    * free it from here on (and the allocation below may collect). */
   ws_client_release(c);
@@ -6660,6 +6670,7 @@ avant_int avant_ws_client_close(avant_int id) {
   }
   /* A recv waiting on another thread sees the close and returns. */
   ws_client_stop(c);
+  avant_task_run_give();
   avant_gc_native_begin();
   pthread_join(c->thread, NULL);
   /* Operations that found the client before it left the registry
@@ -6670,6 +6681,7 @@ avant_int avant_ws_client_close(avant_int id) {
   }
   pthread_mutex_unlock(&g_ws_client_mu);
   avant_gc_native_end();
+  avant_task_run_take();
   ws_client_free(c);
   return 1;
 }
@@ -7073,9 +7085,11 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   /* The loop runs native (rule 3); its callbacks read the request, which
    * is pinned for the loop (a collection on another thread may run
    * meanwhile and must not move or free it). */
+  avant_task_run_give();
   avant_gc_native_begin();
   us_loop_run(loop);
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin((void *)request);
   us_timer_close(deadline);
   if (idle) {
