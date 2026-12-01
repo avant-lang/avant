@@ -1,5 +1,37 @@
 # Avant Language changelog
 
+## 0.53.0 - 2026-12-01
+
+### Fixed: wrong results and safety
+
+Each with the releases it affects (the first named is the oldest that can build its reproduction in `tests/released/`; the defect may be older).
+
+* A `sort`, `reverse` or other reorder of an array through another name (an alias, a function given it) during a `for` walk of it read some elements twice and missed others (v0.37.0 or older to v0.52.0); the walk now traps at the reorder, naming the walk.
+* A sort of an `Array(String)` inside a loop that reads an element at a fixed index left that read with the element from before the sort (v0.50.0 to v0.52.0).
+* Tasks making their first `String`-keyed hash tables at the same moment could keep one key twice and miss keys a table held (v0.48.0 to v0.52.0).
+* `std.regex`: a literal pattern's group that took no part read as set, a lazy `a.*?bc`-style pattern missed matches, and `count` counted an empty match twice (v0.48.0 to v0.52.0).
+* `h[i + 1]` on a `Hash(Int, V)` read the wrapped key instead of trapping on the overflow (v0.41.0 to v0.52.0); a `UInt64` subtraction below zero did not trap where the compiler knew the left operand was not negative (v0.37.0 or older to v0.52.0).
+* Two branches that each declare a name a closure captures shared one cell: a closure read the other one's value, or crashed (v0.47.0 to v0.52.0).
+* A `Hash` walk that stores into a key already there at a full table skipped a key, and `delete_if` could delete one its predicate never saw; a `clear` of 65,536 keys during a walk did not trap (v0.48.0 to v0.52.0).
+* `fs.walk` left out the entries of a directory it could not look into and returned no error (v0.48.0 to v0.52.0).
+* After a trap recovered inside a task's large allocation, later large arrays on that thread could start with old memory instead of zeros (v0.49.0 to v0.52.0).
+* Security (v0.48.0 to v0.52.0): the WebSocket server kept every byte a peer sent after failing its connection for a message past `max_message`, so a peer could grow it without bound; the HTTP server answered a request hidden behind a `CONNECT` request's `Content-Length` (request smuggling behind a pipelining proxy); `zlib.uncompress` reserved the length its input claimed before reading it (5 bytes could reserve 1 GiB).
+
+### Changed
+
+* `fun blocking NAME(...)`, or a `blocking { }` group in a `lib`, declares a C function that may block: while it runs, other threads collect without waiting for it and its task gives its pool thread back.
+* The WebSocket client checks the server's handshake and frames and takes `max_message` (`ws.connect`, 1 MiB by default); `WsClosed.failed` is the close code the client ended the connection with (0 when it did not).
+* A task pool that cannot start a thread, or whose threads all wait for good on tasks only a new thread could run, ends the program with a trap naming the cause (after a minute, `AVANT_POOL_WATCHDOG_MS`), instead of an abort or a wait for good.
+* The heap limit (`AVANT_HEAP_MAX_MB`), a full heap reservation and memory the system refuses end the program like a trap, with a line naming the limit and status 1, not by `abort()`.
+* Every runtime trap's message and place is listed in `tests/traps/table.txt` and checked; compile errors say what is wrong where it is and what to write.
+* `Server.every` can no longer fail: a server's timers share one system timer, each period counted from the last deadline (no drift), missed periods skipped; an HTTP server under a thread limit no longer refuses or resets its first clients.
+* Task-pool workers started beyond the pool's size retire after a minute idle; `eputs` and `eprint` write each line whole.
+* The runtime builds on older C libraries (Ubuntu 24.04's glibc 2.39).
+* Many smaller fixes in the HTTP client and server, the WebSocket client, file and process calls, the type checker and its messages.
+* For contributors: sanitizer and coverage builds of the runtime, fuzzing (`tools/fuzz.sh`), a program generator for differential tests (`tools/gen-diff.sh`), and `tools/release-check.sh`.
+* The README's and `BENCHMARKS.md`'s tables are this release's measurements.
+* The compiler is built from v0.52.0.
+
 ## 0.52.0 - 2026-11-26
 
 ### Changed
