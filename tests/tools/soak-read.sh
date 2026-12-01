@@ -12,7 +12,8 @@
 #     the fit under load is information, not the bar;
 #   soak-read-thread-wobble: a thread count at rest that moves between 7
 #     and 9 from row to row (a pool's idle worker retiring or woken near the
-#     row) does not rise, though its first 9 comes in the last third;
+#     row) does not rise, though its late rows of 10, 12 and 13 tilt a fit
+#     through them and raise the last third's maximum;
 #   soak-read-thread-leak: one more thread an hour over four hours rises;
 #   soak-read-short: a soak with fewer than three rest rows after its
 #     warm-up is INCOMPLETE with its hours done (the memory bar unread),
@@ -34,8 +35,8 @@ mkdir -p "$w"
 # flat (15 MB), leak (14 MB, +2 MB an hour, plus a sawtooth of 6 MB over 22
 # minutes); LOAD the load rows': flat (20 MB, the default) or rise (20 MB,
 # +3 MB an hour); THREADS the rest rows' threads: flat (4, the default),
-# wobble (7 and 8 by turns, 9 at the last row but one: its only 9, in the
-# last third) or leak (4, one more an hour).
+# wobble (6 to 13 row to row, the higher ones late, as a spawn soak's pool
+# reads) or leak (4, one more an hour).
 mk() {
   mkdir -p "$1"
   echo "{\"kind\": \"ws\", \"hours\": $2, \"pid\": 0, \"name\": \"\"}" > "$1/soak.json"
@@ -56,7 +57,7 @@ with open(out + "/quiet.tsv", "w") as f:
         rest.append(mins)
     for k, m in enumerate(rest):
         mb = 15.0 if shape == "flat" else 14.0 + 2.0 * m / 60.0 + 6.0 * (m % 22) / 22.0
-        th = 4 if tshape == "flat" else ((9 if k == len(rest) - 2 else 7 + k % 2) if tshape == "wobble" else 4 + m // 60)
+        th = 4 if tshape == "flat" else ([6, 7, 7, 9, 8, 7, 8, 8, 8, 9, 8, 8, 9, 8, 7, 8, 8, 9, 7, 8, 9, 12, 8, 10, 8, 9, 7, 10, 7, 13][k % 30] if tshape == "wobble" else 4 + m // 60)
         f.write("%d\t%d\t-\t%d\t23\t%d\t0\t0\t0\tok\n" % (k + 1, m, mb * 1024, th))
 PY
 }

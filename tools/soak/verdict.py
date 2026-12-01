@@ -12,11 +12,13 @@ it has not run its hours yet.
 
 The bar, after the first hour of load (the first quarter of a soak
 shorter than four hours): the resident memory at rest grows by less than
-1 MB an hour, the descriptors and the threads at rest do not rise (the
-Theil-Sen slope of their count through the rest rows after the warm-up,
-times the hours those rows span, is at most one: a pool's idle worker
-retiring or woken near a rest row moves the count by one either way,
-a leak moves it on and on), and no request, message, round or build failed unexpectedly over
+1 MB an hour, the descriptors and the threads at rest do not rise (of
+their count in the rest rows after the warm-up, the last third's median
+is at most one above the first third's: the task pool's idle workers
+retire after a minute, and a rest row read inside that minute catches
+some of them, so the count at rest spreads over several threads from row
+to row and a fit or a maximum reads where its last few rows fell; a leak
+moves the median on and on), and no request, message, round or build failed unexpectedly over
 the whole soak (the load's own checks, an unexpected line on standard
 error, a trap the load asked for that did not come or one it did not ask
 for, the process gone). For `selfbuild` the rows are the builds: each
@@ -121,30 +123,25 @@ def envelope(rows, warm):
     return slope(sorted(low.values())), len(low)
 
 
-def thirds(values):
-    """The earlier rule, printed for information: the last third's maximum
-    against the first third's."""
-    third = max(1, len(values) // 3)
-    first, last = values[:third], values[-third:]
-    return "first third max %d, last third max %d" % (max(first), max(last))
-
-
 def flat(rows, key, warm):
     """(verdict word, passes) for the count KEY of the rest rows after
-    minute WARM: it rises when the Theil-Sen slope through them times the
-    hours they span is more than one."""
+    minute WARM: it rises when the last third's median is above the first
+    third's by more than one. The Theil-Sen slope and the thirds' maxima
+    are printed beside it, for information."""
     pts = [(int(r["minute"]) / 60.0, int(r[key])) for r in rows if int(r["minute"]) > warm]
     values = [v for _, v in pts]
     if not values:
         return "no rows", False
     if max(values) == min(values):
         return "flat at %d" % values[0], True
+    third = max(1, len(values) // 3)
+    first, last = sorted(values[:third]), sorted(values[-third:])
+    med = lambda xs: xs[len(xs) // 2] if len(xs) % 2 else (xs[len(xs) // 2 - 1] + xs[len(xs) // 2]) / 2.0
+    m1, m3 = med(first), med(last)
     s = theil_sen(pts)
-    span = pts[-1][0] - pts[0][0]
-    rise = (s or 0.0) * span
-    word = "%d to %d, Theil-Sen %+.3f an hour over %.2f h: %+.2f (information only: %s)" % (
-        min(values), max(values), s or 0.0, span, rise, thirds(values))
-    if rise <= 1.0:
+    word = "%d to %d, median %g in the first third and %g in the last (information only: Theil-Sen %+.3f an hour over %.2f h; maxima %d and %d)" % (
+        min(values), max(values), m1, m3, s or 0.0, pts[-1][0] - pts[0][0], max(first), max(last))
+    if m3 - m1 <= 1:
         return word + ", no rise", True
     return "rises: " + word, False
 
