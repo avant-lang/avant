@@ -566,14 +566,16 @@ typedef int32_t (*AvantHttpDispatch)(void *state, void *req);
 typedef struct AvantHttpServer AvantHttpServer;
 typedef struct HttpLoop HttpLoop;
 
-/* A program's timer on the server's first loop (Server.every): its
- * period, its index among the program's timers, and its uSockets timer
- * while serving. */
+/* A program's timer (Server.every): its period, its index among the
+ * program's timers and, while serving, its next deadline on the
+ * monotonic clock. Every program timer of a server runs on the one
+ * uSockets timer the server made with its first loop (srv->ptimer), so
+ * adding one needs no descriptor. */
 typedef struct HttpTimer {
-  AvantHttpServer *srv;
   uint32_t ms;
   avant_int index;
-  struct us_timer_t *t;
+  int64_t next_ns;
+  int ran; /* in timers_fire: its handler ran at this firing */
 } HttpTimer;
 
 /* One queued outbound frame remainder or cross-thread frame. Allocated
@@ -816,10 +818,13 @@ struct AvantHttpServer {
   int64_t conns;
   AvantWsConn *ws_all;
   /* The program's timers (Server.every), run on loops[0] while serving
-   * through timer_dispatch. */
+   * through timer_dispatch: their list, and the one timer of the first
+   * loop they share (made with the loop, armed one-shot to the earliest
+   * deadline: timers_fire). */
   AvantHttpDispatch timer_dispatch;
   HttpTimer *timers;
   int ntimers;
+  struct us_timer_t *ptimer;
   /* The server's number for Server.closer (never given twice) and its
    * link in the list of live servers, both under g_srv_mu. */
   int64_t closer_id;
@@ -4724,37 +4729,103 @@ static void srv_on_wakeup(struct us_internal_callback_t *cb) {
   }
 }
 
-/* A program's timer fired (Server.every): its handler runs as a
- * handler does, in a recovery point (a trap is printed and the server
- * goes on), unless the server is closing. */
-static void timer_fire(struct us_internal_callback_t *cb) {
+/* The program timers' clock: monotonic, in nanoseconds. */
+static int64_t timers_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void timers_fire(struct us_internal_callback_t *cb);
+
+/* Arms the server's program timer, one-shot, to the earliest deadline
+ * (at least a millisecond from now: a due timer runs at the loop's next
+ * turn). Never early: the delay is rounded up to the millisecond. */
+static void timers_arm(AvantHttpServer *srv, int64_t now) {
+  int64_t first = INT64_MAX;
+  int64_t wait;
+  int i;
+  if (!srv->ptimer || srv->ntimers == 0) {
+    return;
+  }
+  for (i = 0; i < srv->ntimers; i++) {
+    if (srv->timers[i].next_ns < first) {
+      first = srv->timers[i].next_ns;
+    }
+  }
+  wait = first > now ? (first - now + 999999) / 1000000 : 1;
+  if (wait < 1) {
+    wait = 1;
+  }
+  if (wait > INT32_MAX) {
+    wait = INT32_MAX;
+  }
+  us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), (int)wait, 0);
+}
+
+/* The server's program timer fired: every program timer whose deadline
+ * has come runs its handler, in their index order (Server.every's
+ * order), each as a handler runs, in a recovery point (a trap is printed
+ * and the server goes on), unless the server is closing. Then each one
+ * that ran moves its deadline on from its previous one by whole periods
+ * to the first past now: the period does not drift with the loop's
+ * lateness or the handlers' time, and periods missed meanwhile are
+ * skipped, not run in a burst. The timer is armed again to the earliest
+ * deadline. Nothing is allocated. */
+static void timers_fire(struct us_internal_callback_t *cb) {
   struct us_timer_t *t = (struct us_timer_t *)cb;
-  HttpTimer *ht = *(HttpTimer **)us_timer_ext(t);
-  AvantHttpServer *srv = ht->srv;
+  AvantHttpServer *srv = *(AvantHttpServer **)us_timer_ext(t);
+  int64_t now;
+  int i;
   if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED) || !srv->timer_dispatch || !srv->state) {
     return;
   }
-  enter_avant();
-  (void)avant_task_recover_call(srv->timer_dispatch, srv->state, ht);
-  leave_avant();
+  now = timers_now_ns();
+  for (i = 0; i < srv->ntimers; i++) {
+    HttpTimer *ht = &srv->timers[i];
+    if (ht->next_ns > now) {
+      continue;
+    }
+    if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
+      /* A handler closed the server: no other runs, and the timer is
+       * not armed again. */
+      return;
+    }
+    ht->ran = 1;
+    enter_avant();
+    (void)avant_task_recover_call(srv->timer_dispatch, srv->state, ht);
+    leave_avant();
+  }
+  now = timers_now_ns();
+  for (i = 0; i < srv->ntimers; i++) {
+    HttpTimer *ht = &srv->timers[i];
+    if (ht->ran) {
+      int64_t at = ht->next_ns;
+      int64_t period = (int64_t)ht->ms * 1000000;
+      ht->ran = 0;
+      at += period;
+      if (at <= now) {
+        at += ((now - at) / period + 1) * period;
+      }
+      ht->next_ns = at;
+    }
+  }
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
+    return;
+  }
+  timers_arm(srv, now);
 }
 
 static void timers_stop(AvantHttpServer *srv) {
-  int i;
-  for (i = 0; i < srv->ntimers; i++) {
-    if (srv->timers[i].t) {
-      us_timer_set(srv->timers[i].t, US_TIMER_CB(timer_fire), 0, 0);
-    }
+  if (srv->ptimer) {
+    us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), 0, 0);
   }
 }
 
 static void timers_close(AvantHttpServer *srv) {
-  int i;
-  for (i = 0; i < srv->ntimers; i++) {
-    if (srv->timers[i].t) {
-      us_timer_close(srv->timers[i].t);
-      srv->timers[i].t = NULL;
-    }
+  if (srv->ptimer) {
+    us_timer_close(srv->ptimer);
+    srv->ptimer = NULL;
   }
 }
 
@@ -4763,38 +4834,25 @@ avant_int avant_http_timer_index(void *evp) {
 }
 
 /* Server.every: a timer of `ms` milliseconds (1 or more, checked by
- * std.http) on the first loop, made now and started when serve starts.
- * The timer needs a descriptor (a timer file): when none can be had the
- * program's call fails here, naming the reason, rather than a server
- * whose `every` handler never runs; the text of its trap is returned
- * (this thread's buffer, read at once) and std.http raises it. NULL when
- * the timer was added. */
-const char *avant_http_add_timer(void *srvp, avant_int ms) {
+ * std.http), started when serve starts. It is a record in the server's
+ * list, run by the server's one program timer (timers_fire), so it needs
+ * no descriptor and cannot fail but for memory, which traps. */
+void avant_http_add_timer(void *srvp, avant_int ms) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   HttpTimer *next;
-  struct us_timer_t *t;
   if (!srv) {
-    return NULL;
-  }
-  t = us_create_timer(srv->loops[0].loop, 1, (unsigned int)sizeof(HttpTimer *));
-  if (!t) {
-    static _Thread_local char msg[200];
-    int err = errno;
-    snprintf(msg, sizeof msg, "http.Server.every(%lld): cannot make its timer: %s", (long long)ms,
-             err ? strerror(err) : "out of memory");
-    return msg;
+    return;
   }
   next = (HttpTimer *)realloc(srv->timers, sizeof(HttpTimer) * (size_t)(srv->ntimers + 1));
   if (!next) {
     avant_trap_text("out of memory adding a timer to the server");
   }
   srv->timers = next;
-  next[srv->ntimers].srv = srv;
   next[srv->ntimers].ms = ms > INT32_MAX ? INT32_MAX : (uint32_t)ms;
   next[srv->ntimers].index = srv->ntimers;
-  next[srv->ntimers].t = t;
+  next[srv->ntimers].next_ns = 0;
+  next[srv->ntimers].ran = 0;
   srv->ntimers++;
-  return NULL;
 }
 
 static void srv_pre(struct us_loop_t *loop) {
@@ -4977,6 +5035,16 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
     return 1;
   }
   *(HttpLoop **)us_timer_ext(hl->sweep) = hl;
+  if (hl == &srv->loops[0]) {
+    /* The program's timers' one timer (Server.every), made with the
+     * first loop like its sweep, so `every` needs no descriptor of its
+     * own; it does not keep the loop running either. */
+    srv->ptimer = us_create_timer(hl->loop, 1, (unsigned int)sizeof(AvantHttpServer *));
+    if (!srv->ptimer) {
+      return 1;
+    }
+    *(AvantHttpServer **)us_timer_ext(srv->ptimer) = srv;
+  }
   return 0;
 }
 
@@ -5190,12 +5258,13 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   srv->ws_dispatch = (AvantHttpDispatch)ws_cb;
   srv->timer_dispatch = (AvantHttpDispatch)timer_cb;
   srv->running = 1;
-  for (i = 0; i < srv->ntimers; i++) {
-    HttpTimer *ht = &srv->timers[i];
-    /* Made by Server.every (avant_http_add_timer), which failed when it
-     * could not be; its record's address is final now. */
-    *(HttpTimer **)us_timer_ext(ht->t) = ht;
-    us_timer_set(ht->t, US_TIMER_CB(timer_fire), (int)ht->ms, (int)ht->ms);
+  {
+    /* Each program timer's first deadline is its period from now. */
+    int64_t now = timers_now_ns();
+    for (i = 0; i < srv->ntimers; i++) {
+      srv->timers[i].next_ns = now + (int64_t)srv->timers[i].ms * 1000000;
+    }
+    timers_arm(srv, now);
   }
   if (srv->mem_ceiling < 0) {
     int64_t limit = http_container_memory();
@@ -5205,8 +5274,9 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     /* The connection limit is capped by the file-descriptor limit: past
      * it accept fails and uSockets polls the listening socket again at
      * once, a busy loop, instead of the limit's eviction. The loops keep
-     * a few descriptors each (epoll, the wakeup, two timers, the listen
-     * socket), and the program keeps 64 for its files and clients. */
+     * a few descriptors each (epoll, the wakeup, two timers and the first
+     * loop's program timer, the listen socket), and the program keeps 64
+     * for its files and clients. */
     struct rlimit rl;
     if (srv->max_conns && getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
         rl.rlim_cur != RLIM_INFINITY) {

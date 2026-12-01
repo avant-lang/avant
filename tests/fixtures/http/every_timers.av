@@ -1,0 +1,203 @@
+import std.http
+import std.sync
+import std.time
+
+// Server.every's timers, all run by the one system timer the server made
+// when it was opened (the fault table's http-every case runs hundreds of
+// them under a low descriptor limit). (many) Three hundred timers of fifty
+// periods all run. (order) Timers whose deadlines come together
+// run in the order `every` was called. (slow) A period is counted from
+// the last deadline, never from when the handler ran: a handler that
+// sleeps through three periods makes the timer skip them, with no burst
+// after it, and the timer's runs stay on its period's grid (the stated
+// tolerance: the median run within a quarter period of the grid, no two
+// runs two apart closer than a period). (close) No run after serve
+// returned. Each part prints one line, the same on every run; the run
+// goldens run it as it is.
+
+fn count_timer(server: http.Server, counts: sync.Mutex(Array(Int)), k: Int) {
+  server.every(1 + k % 50, () {
+    counts.with((v) {
+      v[k] += 1
+    })
+  })
+}
+
+fn many: String {
+  n = 300
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+    server = opened
+    zeros: Array(Int) = []
+    for i in 0..n {
+      zeros.push(0)
+    }
+    counts = sync.Mutex(Array(Int)).new(zeros)
+    for k in 0..n {
+      count_timer(server, counts, k)
+    }
+    looks = sync.Mutex(Int).new(0)
+    server.every(100, () {
+      short = counts.with((v) {
+        s = 0
+        for x in v {
+          if x < 2 {
+            s += 1
+          }
+        }
+        s
+      })
+      seen = looks.with((v) {
+        v += 1
+        v
+      })
+      if short == 0 || seen >= 100 {
+        server.close()
+      }
+    })
+    server.serve()
+    short = counts.with((v) {
+      s = 0
+      for x in v {
+        if x < 2 {
+          s += 1
+        }
+      }
+      s
+    })
+    if short > 0 {
+      return "many: FAIL ${short} of ${n} timers ran less than twice"
+    }
+    return "many: ${n} timers of 50 periods, every one ran"
+  }
+  "many: FAIL could not listen"
+}
+
+fn order_timer(server: http.Server, log: sync.Mutex(Array(Int)), k: Int, last: Int) {
+  server.every(30, () {
+    size = log.with((v) {
+      v.push(k)
+      v.size
+    })
+    if k == last && size >= 50 {
+      server.close()
+    }
+  })
+}
+
+fn order: String {
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+    server = opened
+    empty: Array(Int) = []
+    log = sync.Mutex(Array(Int)).new(empty)
+    for k in 0..5 {
+      order_timer(server, log, k, 4)
+    }
+    server.serve()
+    bad = log.with((v) {
+      b = -1
+      for i in 0..v.size {
+        if b < 0 && v[i] != i % 5 {
+          b = i
+        }
+      }
+      b
+    })
+    size = log.with((v) { v.size })
+    if bad >= 0 || size < 50 {
+      return "order: FAIL out of order at ${bad} of ${size}"
+    }
+    return "order: 10 rounds, each in the order every was called"
+  }
+  "order: FAIL could not listen"
+}
+
+fn median(xs: Array(Int)): Int {
+  ys = xs.sorted()
+  ys[ys.size / 2]
+}
+
+fn slow: String {
+  p = 100
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+    server = opened
+    empty: Array(Int) = []
+    at = sync.Mutex(Array(Int)).new(empty)
+    twentieth = sync.Channel(Bool).new(1)
+    server.every(p, () {
+      k = at.with((v) {
+        v.push(now_us())
+        v.size
+      })
+      if k == 5 {
+        time.sleep_ms(350)
+      }
+      if k == 20 {
+        _ = twentieth.send(true)
+      }
+    })
+    closer = server.closer()
+    stopper = spawn {
+      _ = twentieth.recv()
+      closer.close()
+    }
+    server.serve()
+    _ = stopper.join()
+    m: Array(Int) = []
+    at.with((v) {
+      v.each((x) { m.push(x) })
+    })
+    ran = m.size
+    time.sleep_ms(3 * p)
+    after = at.with((v) { v.size })
+    if after != ran {
+      return "slow: FAIL ${after - ran} runs after serve returned"
+    }
+    pu = p * 1000
+    for i in 0..m.size - 2 {
+      if m[i + 2] - m[i] <= pu - 1000 {
+        return "slow: FAIL a burst: runs ${i} and ${i + 2} ${m[i + 2] - m[i]} us apart"
+      }
+    }
+    if m[5] - m[4] < 350000 {
+      return "slow: FAIL the run after the slow one came ${m[5] - m[4]} us after it"
+    }
+    // Each run's place on the grid: its distance past the earliest place.
+    phases: Array(Int) = []
+    for x in m {
+      phases.push((x - m[0]) % pu)
+    }
+    // The grid's start is the earliest phase, taken around the circle:
+    // a run just before m[0]'s phase reads as almost a whole period late.
+    late: Array(Int) = []
+    for ph in phases {
+      d = ph
+      if d > pu - pu / 4 {
+        d = d - pu
+      }
+      late.push(d)
+    }
+    lo = late[0]
+    for d in late {
+      if d < lo {
+        lo = d
+      }
+    }
+    lateness: Array(Int) = []
+    for d in late {
+      lateness.push(d - lo)
+    }
+    med = median(lateness)
+    if med > pu / 4 {
+      return "slow: FAIL off its period's grid: the median run ${med} us past it"
+    }
+    return "slow: no burst, the missed periods skipped, on its period's grid; close: no run after serve returned"
+  }
+  "slow: FAIL could not listen"
+}
+
+fn main: Int {
+  puts(many())
+  puts(order())
+  puts(slow())
+  0
+}

@@ -26,6 +26,15 @@ fn fds: Int {
   -1
 }
 
+// A Server.every timer that marks its run in `ran` at index k.
+fn every_mark(server: http.Server, ran: sync.Mutex(Array(Int)), k: Int) {
+  server.every(1 + k % 20, () {
+    ran.with((v) {
+      v[k] = 1
+    })
+  })
+}
+
 fn show_run(r: Int | ProcessError): String {
   switch r {
     case n: Int { "ok exit ${n}" }
@@ -234,35 +243,45 @@ fn op(name: String, dir: String): String {
       }
     }
     case "http-every" {
-      // A server's timer (Server.every) needs a descriptor: when none is
-      // left, `every` traps, naming the reason. A server whose timer was
-      // made runs it: the task asks once it has run, looking for that
-      // run 500 times, 10 ms apart, so a timer that never runs ends the
-      // case with its own line rather than a wait.
+      // Server.every's timers share the one timer the server made when
+      // it was opened, so three hundred of them need no descriptor and
+      // all run under a low descriptor limit. The task looks for every
+      // one's run 500 times, 10 ms apart, so a timer that never runs ends
+      // the case with its own line rather than a wait.
       switch http.listen(0, "127.0.0.1", 1048576, 1) {
         case e: http.HttpError { "error ${e}" }
         case server: http.Server {
           server.get("/ping", (req) {
             http.Response.text("pong")
           })
-          ran = sync.Mutex(Bool).new(false)
-          server.every(1, () {
-            ran.with((v) {
-              v = true
-            })
-          })
+          n = 300
+          zeros: Array(Int) = []
+          for i in 0..n {
+            zeros.push(0)
+          }
+          ran = sync.Mutex(Array(Int)).new(zeros)
+          for k in 0..n {
+            every_mark(server, ran, k)
+          }
           port = server.port()
           closer = server.closer()
           client = spawn {
             looks = 0
-            while looks < 500 && !ran.with((v) { v }) {
+            missing = n
+            while looks < 500 && missing > 0 {
               time.sleep_ms(10)
               looks += 1
+              missing = ran.with((v) {
+                m = 0
+                for x in v {
+                  if x == 0 {
+                    m += 1
+                  }
+                }
+                m
+              })
             }
-            got = "timer never ran"
-            if ran.with((v) { v }) {
-              got = "timer ran"
-            }
+            got = "${n - missing} timers ran"
             switch http.get("http://127.0.0.1:${port}/ping", true, 2000) {
               case r: http.Response { got = "${got} ${r.status}" }
               case e2: http.HttpError { got = "${got} [${e2}]" }
