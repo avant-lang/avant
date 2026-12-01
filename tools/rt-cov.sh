@@ -117,7 +117,7 @@ do_step() {
     plain)
       env -u AVANT_BACKEND -u AVANT_COVERAGE TMPDIR="$t" "$prof" AVANT_RUNTIME_SANITIZE=coverage AVANT_COMPILER="$out/compiler/avant-cov" \
         AVANT_COVERAGE_LCOV=0 AVANT_COVERAGE_REPORT=0 \
-        "$out/compiler/avant-cov" test --jobs "$jobs" --junit "$out/junit-$n.xml" > "$log" 2>&1 ;;
+        "$out/compiler/avant-cov" test --jobs "$jobs" --file-limit "$(sh tools/suite-limit.sh)" --junit "$out/junit-$n.xml" > "$log" 2>&1 ;;
     young|verify|nursery|stress1|stress2|stress3|stressx)
       case "$n" in
         young) e=AVANT_YOUNG_MB=1; a="" ;;
@@ -126,9 +126,13 @@ do_step() {
         stressx) e=AVANT_GC_STRESS=1; a="--only-exclusive" ;;
         *) e=AVANT_GC_STRESS=1; a="--shard ${n#stress}/3 --skip-exclusive" ;;
       esac
+      # Each mode's file limit is the suite's for that mode (tools/suite-limit.sh, tests/limits.txt), as the gate and
+      # tools/suite-modes.sh give it: the test runner's default alone stopped the stress mode's largest file, which
+      # the suite gives a limit of its own, at its edge under the coverage runtime.
+      lim=$(sh tools/suite-limit.sh $e) || exit 2
       # shellcheck disable=SC2086
       env -u AVANT_BACKEND -u AVANT_COMPILER -u AVANT_COVERAGE TMPDIR="$t" "$prof" AVANT_RUNTIME_SANITIZE=coverage $e \
-        ./bin/avant-c-llvm test --jobs "$jobs" $a --junit "$out/junit-$n.xml" > "$log" 2>&1 ;;
+        ./bin/avant-c-llvm test --jobs "$jobs" $a --file-limit "$lim" --junit "$out/junit-$n.xml" > "$log" 2>&1 ;;
     report)
       report > "$log" 2>&1 ;;
     *) echo "rt-cov.sh: no step $n" >&2; exit 2 ;;
