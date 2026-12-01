@@ -11,9 +11,8 @@
 # file_read trusted the size and failed, and the suite ran serially (the
 # PR 48 seed log shows exclusive files interleaved in walk order).
 # This job runs the suite on an instrumented B on
-# pushes to any branch: Codecov compares the pull
-# request report with the master report, and branch pushes give feature
-# branches their own coverage and test-analytics data. An instrumented B makes every
+# pushes to master and on pull requests: Codecov compares the pull
+# request's report with master's. An instrumented B makes every
 # child compile pay for coverage (suite 365s against 159-183s
 # uninstrumented on the same runner image).
 #
@@ -41,10 +40,12 @@
 # Hit counters are one shared map.
 # The suite sets AVANT_COVERAGE_LCOV=0. A later step writes
 # coverage/compiler.lcov once, after those processes have exited.
-# Push runs on every branch so branch uploads reach Codecov. There is
-# no pull_request trigger: a same-repo PR is covered by the push of its
-# head branch, seed is the pull-request correctness gate, and one run
-# per commit is enough for Codecov (tags never hit this workflow).
+# It runs on master's pushes (Codecov's base) and on pull requests (the
+# report Codecov compares with it); seed is the pull-request correctness
+# gate, and tags never run this workflow. After the three reports, one
+# step prints their summary (tools/cov-summary.py: lines and branches of
+# the compiler, lib/std and the runtime, codecov.yml's ignored paths left
+# out) to the log and the job's summary page; soft, as the uploads are.
 
 name: native
 
@@ -220,6 +221,13 @@ jobs:
           shift
           "$llvm/llvm-cov" export -format=lcov -instr-profile=coverage/runtime.profdata "$@" > coverage/runtime.lcov
           "$llvm/llvm-cov" report -instr-profile=coverage/runtime.profdata "$@" | tail -n 1
+
+      # The three reports in one summary, in the log and on the job's
+      # summary page (tools/cov-summary.py); information, never a gate.
+      - name: Coverage summary (soft)
+        if: always()
+        continue-on-error: true
+        run: python3 -I tools/cov-summary.py compiler=coverage/compiler.lcov lib/std=coverage/lcov.info runtime=coverage/runtime.lcov
 
       - name: Upload LCOV and JUnit
         if: always()
