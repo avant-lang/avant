@@ -3734,7 +3734,7 @@ Structs live inline in their holder and optional references are plain pointers (
 
 Allocation-heavy code is where Avant is weakest:
 
-- **Many small objects.** A class instance is allocated inline (a compare, a store, the header, the zeroing) and a young collection touches only survivors, but many small live objects cost more time and memory than C's arena: `Binarytrees::Arena` is at 1.12× the best time and 1.12× the best memory.
+- **Many small objects.** A class instance is allocated inline (a compare, a store, the header, the zeroing) and a young collection touches only survivors, but many small live objects cost more time and memory than C's arena: `Binarytrees::Arena` is at 1.09× the best time and 1.13× the best memory.
 - **A large structure that all stays alive** (a big tree, a long list, a graph built once). With one thread, after two young collections in a row that keep nearly everything, the collector promotes each full young budget where it lies, without tracing or copying it; with several threads it still traces it (dense young blocks are aged in place, not copied). Either way it takes more memory than a hinted build ([Collection hints](#collection-hints)).
 - **A large live heap.** A full collection traces everything alive: its cost grows with the live data, not the garbage.
 
@@ -5537,7 +5537,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.52.0 `--release --cpu=v3` on 2026-11-26 (the other languages' LangArena runs 2026-11-14); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.53.0 `--release --cpu=v3` on 2026-12-01 (the other languages' LangArena runs 2026-11-14); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -5545,49 +5545,49 @@ How each number was taken, the per-task tables, where Avant loses and every note
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.560** | 26.7 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.61× | 0.86× | 1.68× |
-| C (GCC) | 143.231 | 23.0 MB | 1.67× | 0.86× | 1.75× |
-| Rust | 137.709 | 29.3 MB | 1.61× | 1.10× | 1.70× |
-| Crystal | 194.527 | 65.2 MB | 2.27× | 2.44× | 2.58× |
-| Go | 311.401 | 62.8 MB | 3.64× | 2.35× | 3.14× |
+| Avant | **85.107** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.62× | 0.86× | 1.69× |
+| C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.86× | 1.76× |
+| Rust | 137.709 | 29.3 MB | 1.62× | 1.10× | 1.72× |
+| Crystal | 194.527 | 65.2 MB | 2.29× | 2.44× | 2.60× |
+| Go | 311.401 | 62.8 MB | 3.66× | 2.35× | 3.17× |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 349,322 | 3.8 MB | **4,146,750** | 4.1 MB |
-| C (h2o) | 342,333 | 9.6 MB | 1,613,897 | 10.6 MB |
-| Rust (std, thread per connection) | 343,102 | 6.7 MB | 1,760,869 | 19.7 MB |
-| Rust (hyper) | **350,926** | 13.3 MB | 3,943,840 | 28.5 MB |
-| Go (`net/http`) | 185,580 | 30.0 MB | 433,562 | 85.6 MB |
-| Go (fasthttp) | 342,326 | 18.2 MB | 3,443,280 | 28.5 MB |
-| Crystal (`HTTP::Server`) | 162,479 | 33.6 MB | 304,384 | 101.1 MB |
-| Valk (`http.serve_fast`) | 321,096 | 22.9 MB | 3,743,528 | 83.2 MB |
+| Avant (`std.http`) | 352,041 | 3.9 MB | **4,175,997** | 4.2 MB |
+| C (h2o) | 340,304 | 9.5 MB | 1,598,348 | 10.5 MB |
+| Rust (std, thread per connection) | 342,027 | 6.5 MB | 1,745,331 | 19.8 MB |
+| Rust (hyper) | **352,558** | 12.6 MB | 3,937,712 | 28.1 MB |
+| Go (`net/http`) | 184,571 | 30.0 MB | 426,289 | 84.4 MB |
+| Go (fasthttp) | 342,718 | 17.7 MB | 3,439,121 | 28.4 MB |
+| Crystal (`HTTP::Server`) | 163,578 | 34.8 MB | 309,055 | 105.6 MB |
+| Valk (`http.serve_fast`) | 320,604 | 23.0 MB | 3,775,350 | 83.1 MB |
 
 ### WebSocket servers
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 82,193 | 4.6 MB |
-| C (h2o) | 79,087 | 9.1 MB |
-| Rust (std, thread per connection) | **90,969** | 2.6 MB |
-| Go (`net/http`) | 53,648 | 11.4 MB |
-| Crystal (`HTTP::Server`) | 63,764 | 11.3 MB |
+| Avant (`std.http`) | 82,098 | 4.7 MB |
+| C (h2o) | 78,634 | 9.1 MB |
+| Rust (std, thread per connection) | **89,494** | 2.6 MB |
+| Go (`net/http`) | 53,767 | 11.3 MB |
+| Crystal (`HTTP::Server`) | 64,170 | 11.3 MB |
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine, 2026-11-26.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine, 2026-12-01.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.8** | 5.12 | 182 | **0.449** | **16.9** | 34.4 | 156 | **0.513** | 85.8 |
-| Valk | 40.8 | **0.898** | **173** | 84.0 | 21.1 | **19.8** | **117** | 0.545 | 81.1 |
-| Go | 369 | 16804 | 269 | 18.2 | **16.9** | 325 | 809 | 18.960 | **43.5** |
-| D | 454 | 5165 | 462 | 28.3 | 23.7 | 303 | 793 | 7.419 | 161.0 |
-| C# | 226 | 9359 | 592 | 74.4 | 32.7 | 124 | 409 | 11.069 | 156.5 |
-| Crystal | 335 | 3755 | 331 | 6.75 | 26.3 | 108 | 284 | 5.028 | 185.6 |
-| Java | 148 | 15932 | 421 | 20.7 | 25.7 | 124 | 226 | 17.275 | 254.4 |
+| Avant | **38.5** | 5.12 | 186 | **0.460** | **16.9** | 34.5 | 154 | **0.518** | 85.8 |
+| Valk | 40.9 | **0.815** | **174** | 84.9 | 21.1 | **19.8** | **129** | 0.556 | 81.1 |
+| Go | 373 | 16868 | 277 | 16.4 | **16.9** | 318 | 813 | 19.004 | **44.2** |
+| D | 452 | 5158 | 459 | 28.6 | 24.1 | 303 | 793 | 7.405 | 161.0 |
+| C# | 226 | 9411 | 591 | 74.5 | 32.7 | 125 | 413 | 11.136 | 156.7 |
+| Crystal | 335 | 3759 | 330 | 6.54 | 26.2 | 107 | 285 | 5.080 | 185.7 |
+| Java | 150 | 16030 | 446 | 20.5 | 25.6 | 123 | 228 | 17.384 | 254.0 |
 
 ## Goals
 
@@ -5606,8 +5606,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-11-26, release 0.52.0, five code addresses with the runtime's code moved too and innermost loops aligned to 16 bytes within a line): the median task 0.98× the best's time, 1.24× its memory (1.21× by the exact peak); beyond 1.5×, no task in time and 8 in memory (7 by the exact peak); 8 behind Crystal or Go ([Where Avant loses](BENCHMARKS.md#where-avant-loses)); allocation-heavy code is the weakest ([What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-11-26): the most pipelined requests a second of the eight servers, at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo 0.90× Rust's thread-per-connection server and 1.04× h2o's ([HTTP and WebSocket servers](#http-servers)).
+- **LangArena** (2026-12-01, release 0.53.0, five code addresses with the runtime's code moved too and innermost loops aligned to 16 bytes within a line): the median task 0.97× the best's time, 1.25× its memory (1.22× by the exact peak); beyond 1.5×, no task in time and 8 in memory (8 by the exact peak); 8 behind Crystal or Go ([Where Avant loses](BENCHMARKS.md#where-avant-loses)); allocation-heavy code is the weakest ([What allocation costs today](#what-allocation-costs-today)).
+- **HTTP** (2026-12-01): the most pipelined requests a second of the eight servers, at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo 0.92× Rust's thread-per-connection server and 1.04× h2o's ([HTTP and WebSocket servers](#http-servers)).
 - **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.
