@@ -123,7 +123,7 @@ fn crash_record(c: Checks, dir: String) {
   for m in ["--debug", "--release"] {
     w = "${cs}/${m}"
     mkdir_p(w)
-    _ = run_out("/bin/sh", ["-c", "ulimit -s 8192 && exec env -u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY AVANT_CRASH_STACK=${w} ${dir}/so-print${m}.bin > ${cs}/out${m} 2> ${cs}/err${m}; echo $? > ${cs}/status${m}"], "${cs}/sh${m}.log")
+    _ = run_out("/bin/sh", ["-c", "(ulimit -s 8192 && exec env -u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY AVANT_CRASH_STACK=${w} ${dir}/so-print${m}.bin > ${cs}/out${m} 2> ${cs}/err${m}); echo $? > ${cs}/status${m}"], "${cs}/sh${m}.log")
     c.eq_str(log_text("${cs}/status${m}").strip(), "1", "${m}: with AVANT_CRASH_STACK the overflow still ends it with status 1")
     names = fs.list(w) ?? []
     c.eq_int(names.size, 1, "${m}: AVANT_CRASH_STACK: one record")
