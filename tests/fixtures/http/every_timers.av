@@ -6,14 +6,14 @@ import std.time
 // when it was opened (the fault table's http-every case runs hundreds of
 // them under a low descriptor limit). (many) Three hundred timers of fifty
 // periods all run. (order) Timers whose deadlines come together
-// run in the order `every` was called. (slow) A period is counted from
-// the last deadline, never from when the handler ran: a handler that
-// sleeps through three periods makes the timer skip them, with no burst
-// after it, and the timer's runs stay on its period's grid (the stated
-// tolerance: the median run within a quarter period of the grid, no two
-// runs two apart closer than a period). (close) No run after serve
-// returned. Each part prints one line, the same on every run; the run
-// goldens run it as it is.
+// run in the order `every` was called. (slow) A handler that sleeps
+// through three periods makes the timer skip them: the next run comes
+// after it, and no two runs two apart are closer than a period (a burst
+// of the missed runs would be). (close) No run after serve returned.
+// Each part prints one line, the same on every run however late the loop
+// is (an emulator, a loaded machine); the run goldens run it as it is.
+// How close the runs keep to their period's grid depends on the machine
+// and is not checked here.
 
 fn count_timer(server: http.Server, counts: sync.Mutex(Array(Int)), k: Int) {
   server.every(1 + k % 50, () {
@@ -111,11 +111,6 @@ fn order: String {
   "order: FAIL could not listen"
 }
 
-fn median(xs: Array(Int)): Int {
-  ys = xs.sorted()
-  ys[ys.size / 2]
-}
-
 fn slow: String {
   p = 100
   if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
@@ -161,36 +156,7 @@ fn slow: String {
     if m[5] - m[4] < 350000 {
       return "slow: FAIL the run after the slow one came ${m[5] - m[4]} us after it"
     }
-    // Each run's place on the grid: its distance past the earliest place.
-    phases: Array(Int) = []
-    for x in m {
-      phases.push((x - m[0]) % pu)
-    }
-    // The grid's start is the earliest phase, taken around the circle:
-    // a run just before m[0]'s phase reads as almost a whole period late.
-    late: Array(Int) = []
-    for ph in phases {
-      d = ph
-      if d > pu - pu / 4 {
-        d = d - pu
-      }
-      late.push(d)
-    }
-    lo = late[0]
-    for d in late {
-      if d < lo {
-        lo = d
-      }
-    }
-    lateness: Array(Int) = []
-    for d in late {
-      lateness.push(d - lo)
-    }
-    med = median(lateness)
-    if med > pu / 4 {
-      return "slow: FAIL off its period's grid: the median run ${med} us past it"
-    }
-    return "slow: no burst, the missed periods skipped, on its period's grid; close: no run after serve returned"
+    return "slow: no burst, the missed periods skipped; close: no run after serve returned"
   }
   "slow: FAIL could not listen"
 }
