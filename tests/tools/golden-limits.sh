@@ -8,6 +8,13 @@
 #   limit-other-mode: a line for the plain mode does not raise the stress
 #     mode's limit;
 #   limit-summary: the summary counts the programs with their own limit.
+# With a stub whose programs print their stack limit (ulimit -s), run under
+# a caller's limit of 16 MiB (or the hard limit, when that is lower):
+#   stack-own: a program whose output names its stack's size
+#     (tests/fixtures/heap/stack_overflow.av) runs under 8192 KiB;
+#   stack-caller: any other program keeps the caller's limit;
+#   stack-unnamed: a golden that names a stack's size for a program
+#     without its own stack limit is a difference that says so.
 # Run by tests/cases/test_tools.av; by hand:
 #
 #   sh tests/tools/golden-limits.sh WORK
@@ -45,4 +52,26 @@ grep -q '^same tests/fixtures/heap/own.av' "$r"; say limit-own $? "$(grep own.av
 grep -q '^different tests/fixtures/heap/mode.av' "$r"; say limit-mode $? "$(grep mode.av "$r")"
 grep -q '^different tests/fixtures/heap/other.av' "$r"; say limit-other-mode $? "$(grep other.av "$r")"
 grep -q 'run limit 1 s, 1 with their own)' "$w/out/summary.txt"; say limit-summary $? "$(cat "$w/out/summary.txt")"
+cat > "$f/bin/stub-stack" <<'EOF'
+#!/bin/sh
+# compile SRC OUT FLAGS...
+printf '#!/bin/sh\nulimit -s\n' > "$3"; chmod +x "$3"
+EOF
+chmod +x "$f/bin/stub-stack"
+outer=16384
+(ulimit -s $outer) 2> /dev/null || outer=$(ulimit -H -s)
+for p in stack_overflow plain named; do
+  printf 'fn main {\n}\n' > "$f/tests/fixtures/heap/$p.av"
+  echo "tests/fixtures/heap/$p.av 0" >> "$f/tests/goldens/runs/status.txt"
+done
+echo 8192 > "$f/tests/goldens/runs/fixtures/heap/stack_overflow.out"
+echo "$outer" > "$f/tests/goldens/runs/fixtures/heap/plain.out"
+echo "$outer" > "$f/tests/goldens/runs/fixtures/heap/named.out"
+echo "avant runtime: stack overflow in depth on the main thread: the calls nest too deep for its 8 MiB stack" > "$f/tests/goldens/runs/fixtures/heap/named.err"
+(cd "$f" && ulimit -s "$outer" && env GOLDEN_COMPILER="$f/bin/stub-stack" GOLDEN_OUT="$w/out-stack" \
+  timeout -k 10 120 sh tools/run-goldens.sh tests/fixtures/heap/stack_overflow.av tests/fixtures/heap/plain.av tests/fixtures/heap/named.av < /dev/null > "$w/run-stack.log" 2>&1)
+r=$w/out-stack/results.txt
+grep -q '^same tests/fixtures/heap/stack_overflow.av' "$r"; say stack-own $? "$(grep stack_overflow.av "$r") $(cat "$w"/out-stack/diff/*stack_overflow* 2> /dev/null)"
+grep -q '^same tests/fixtures/heap/plain.av' "$r"; say stack-caller $? "$(grep plain.av "$r") (the caller's limit $outer)"
+grep -q '^different tests/fixtures/heap/named.av its golden names a stack' "$r"; say stack-unnamed $? "$(grep named.av "$r")"
 echo done

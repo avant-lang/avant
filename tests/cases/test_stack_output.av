@@ -93,7 +93,10 @@ fn test_main(c: Checks) {
     run_waves(jobs)
     runs: Array(HJob) = []
     for m2 in modes {
-      runs.push(run_job_env(dir, "so-print${m2}.bin", "so-print${m2}", "-u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY"))
+      // Under an 8 MiB stack limit: the overflow needs a limit (under
+      // none the main thread's stack grows into the rest of memory).
+      a1: Array(String) = ["-c", "cd ${dir} && ulimit -s 8192 && exec env -u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY ./so-print${m2}.bin > so-print${m2}.out 2> so-print${m2}.err < /dev/null"]
+      runs.push(HJob.new("/bin/sh", a1, "${dir}/so-print${m2}.sh.log"))
     }
     run_waves(runs)
     for i in 0..modes.size {

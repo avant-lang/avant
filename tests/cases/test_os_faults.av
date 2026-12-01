@@ -224,12 +224,14 @@ fn blocked_cases(c: Checks, compiler: String, root: String, dir: String) {
     mkdir_p(w)
     // The reader opens the pipe and sleeps; the program is ended by
     // SIGTERM a second after it starts in the print case; the time limit
-    // (KILL after 10 s) is the hang.
+    // (KILL after 10 s) is the hang. The program runs under an 8 MiB
+    // stack limit: its overflow needs a limit (under none the main
+    // thread's stack grows into the rest of memory before it faults).
     term = ""
     if m == "print" {
       term = "sleep 1; kill -TERM $p; "
     }
-    a = ["-c", "cd ${w} && mkfifo ff && { sleep 15 < ff & r=$!; }; timeout -s KILL 10 ${bin} ${m} > ff 2> err < /dev/null & p=$!; ${term}wait $p; echo $? > status; kill $r 2> /dev/null"]
+    a = ["-c", "cd ${w} && mkfifo ff && { sleep 15 < ff & r=$!; }; (ulimit -s 8192 && exec timeout -s KILL 10 ${bin} ${m} > ff 2> err < /dev/null) & p=$!; ${term}wait $p; echo $? > status; kill $r 2> /dev/null"]
     _ = run_out("/bin/sh", a, "${w}/sh.log")
     code = log_text("${w}/status").strip().to_i() ?? -1
     if m == "overflow" {

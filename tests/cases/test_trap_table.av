@@ -13,6 +13,15 @@ import std.process
 // program reaches it: a fault in C code, a compiler defect, a refused
 // allocation) is kept in the table for its text and says where it is
 // checked; here it only has to be well formed.
+//
+// A stack overflow's message names the stack's size, which is the
+// process's stack limit (a pool worker's and a C thread's stacks take
+// their size from it too): the rows whose message names a size run their
+// fixture under that size as an explicit stack limit (ulimit -s), so they
+// read the same on any host (8 MiB on most Linux hosts, 16 MiB on
+// GitHub's hosted runners). Each such row runs again under twice its
+// limit and must then name twice the size: the message reads the real
+// limit, on the main thread, a pool worker and a C thread alike.
 
 class TRow {
   pub kind: String = ""
@@ -71,6 +80,43 @@ fn last_trap_line(err: String): String {
   got
 }
 
+// The stack size in MiB a row's message names (`for its 8 MiB stack`,
+// `a pool worker's 8 MiB stack`), or 0 when it names none.
+fn stack_mib(r: TRow): Int {
+  words = r.message.split(" ")
+  i = 1
+  while i + 1 < words.size {
+    if words[i] == "MiB" && words[i + 1] == "stack" {
+      return words[i - 1].to_i() ?? 0
+    }
+    i += 1
+  }
+  0
+}
+
+// The row's message with its stack's size doubled.
+fn doubled(r: TRow): TRow {
+  m = stack_mib(r)
+  d = TRow.new()
+  d.kind = r.kind
+  d.fixture = r.fixture
+  d.status = r.status
+  d.message = r.message.replace(" ${m} MiB stack", " ${m * 2} MiB stack")
+  d.dbg_pos = r.dbg_pos
+  d.rel_pos = r.rel_pos
+  d
+}
+
+// The run of row r's binary: under its stack's size times `times` as the
+// stack limit when its message names one.
+fn row_run(r: TRow, dir: String, bin: String, key: String, times: Int): HJob {
+  m = stack_mib(r)
+  if m > 0 {
+    return run_job_stack(dir, bin, key, m * 1024 * times)
+  }
+  run_job(dir, bin, key)
+}
+
 // The compile flags a fixture needs: the C half of the ffi fixtures (as
 // tools/run-goldens.sh gives it).
 fn fixture_flags(root: String, rel: String): Array(String) {
@@ -127,9 +173,21 @@ fn check_rows(c: Checks, compiler: String, root: String, dir: String, rows: Arra
   runs: Array(HJob) = []
   for i, r in runnable {
     for m in 0..2 {
-      runs.push(run_job(dir, "t${i}m${m}.bin", "t${i}m${m}.run"))
+      runs.push(row_run(r, dir, "t${i}m${m}.bin", "t${i}m${m}.run", 1))
     }
   }
+  // The rows naming a stack's size, again under twice their limit.
+  twice: Array(HJob) = []
+  twice_rows: Array(Int) = []
+  for i, r in runnable {
+    if stack_mib(r) > 0 {
+      for m in 0..2 {
+        twice.push(row_run(r, dir, "t${i}m${m}.bin", "t${i}m${m}.twice", 2))
+      }
+      twice_rows.push(i)
+    }
+  }
+  runs.concat(twice)
   run_waves_of(runs, 4)
   for i, r in runnable {
     for m, mode in modes {
@@ -146,6 +204,24 @@ fn check_rows(c: Checks, compiler: String, root: String, dir: String, rows: Arra
       c.eq_int(runs[k].code, r.status.to_i() ?? -1, "${tag}: exit status")
       err = log_text("${dir}/t${i}m${m}.run.err")
       c.eq_str(last_trap_line(err), want_line(r, pos), "${tag}: the message and its position")
+    }
+  }
+  c.expect(twice_rows.size >= 4, "the rows naming a stack's size: the main thread's, a method's, a pool worker's and a C thread's (${twice_rows.size})")
+  for t, i in twice_rows {
+    r = runnable[i]
+    d = doubled(r)
+    for m, mode in modes {
+      if jobs[i * 2 + m].code != 0 {
+        continue
+      }
+      pos = r.dbg_pos
+      if m == 1 {
+        pos = r.rel_pos
+      }
+      tag = "${r.kind} ${mode} under a ${stack_mib(r) * 2} MiB stack limit"
+      c.eq_int(twice[t * 2 + m].code, r.status.to_i() ?? -1, "${tag}: exit status")
+      err = log_text("${dir}/t${i}m${m}.twice.err")
+      c.eq_str(last_trap_line(err), want_line(d, pos), "${tag}: the message names the real limit")
     }
   }
 }

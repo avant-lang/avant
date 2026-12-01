@@ -76,6 +76,20 @@ pub fn run_job(dir: String, bin: String, key: String): HJob {
   HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
 }
 
+// run_job under a stack limit of kib KiB (ulimit -s), for a program whose
+// output names its stack's size: a stack overflow's message reads the
+// main thread's stack, the process's stack limit, and a pool worker's and
+// a C thread's stacks take their size from it too, so the host's limit
+// (8 MiB on most Linux hosts, 16 MiB on GitHub's hosted runners) would
+// show in the output. A limit the shell cannot set fails the job (status
+// 2, before the program runs).
+pub fn run_job_stack(dir: String, bin: String, key: String, kib: Int): HJob {
+  a: Array(String) = []
+  a.push("-c")
+  a.push("cd ${dir} && ulimit -s ${kib} && exec ./${bin} > ${key}.out 2> ${key}.err < /dev/null")
+  HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
+}
+
 // The same with environment words (`VAR=value ...`) for the program.
 // Under an outer AVANT_GC_STRESS (harness.gc_stress_outer) a run whose
 // words set AVANT_GC_VERIFY runs without the stress mode: the
