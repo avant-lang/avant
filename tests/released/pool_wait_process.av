@@ -1,0 +1,30 @@
+// released-cpus: 2
+// Two tasks each wait for a child process that waits for a file a third
+// task writes, on two CPUs (a task pool of 2). Released compilers kept a
+// task's pool run while it waited in process.run, so the writer never
+// started and each child gave up after 5 s (status 124, v0.44.0 to
+// v0.52.0); the fixed runtime gives the run back while the task waits:
+// both children see the file (status 0).
+import std.process
+import std.fs
+
+fn main {
+  dir = process.env("TMPDIR") ?? "/tmp"
+  flag = "${dir}/pool-wait-process.flag"
+  _ = fs.delete(flag)
+  a = spawn {
+    process.run("timeout", ["5", "sh", "-c", "while [ ! -f '${flag}' ]; do sleep 0.02; done"]) ?? -1
+  }
+  b = spawn {
+    process.run("timeout", ["5", "sh", "-c", "while [ ! -f '${flag}' ]; do sleep 0.02; done"]) ?? -1
+  }
+  w = spawn {
+    _ = fs.write(flag, "go")
+    0
+  }
+  ca = a.join() ?? -2
+  cb = b.join() ?? -2
+  _ = w.join()
+  _ = fs.delete(flag)
+  puts("children: ${ca} ${cb}")
+}

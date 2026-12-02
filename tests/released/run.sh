@@ -22,6 +22,9 @@
 # A program's header comment may hold, each on a line of its own:
 #   // released-flags: FLAGS   compile flags (default --debug)
 #   // released-env: VAR=v ... environment words for the run
+#   // released-cpus: N        the run on the first N CPUs this process may
+#                              use (taskset): a task pool's size is the
+#                              CPUs it may use, in every release
 #   // released-driver: FILE   a Python driver here, run as
 #                              `python3 -I FILE BIN WORK` instead of the
 #                              program (a server's peer); its stdout and
@@ -52,6 +55,12 @@ one_case() {
   [ -n "$flags" ] || flags=--debug
   envw=$(hdr env)
   driver=$(hdr driver)
+  cpus=$(hdr cpus)
+  pin=""
+  if [ -n "$cpus" ]; then
+    list=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status | tr ',' '\n' | awk -F- '{ if ($2 == "") print $1; else for (i = $1; i <= $2; i++) print i }' | head -n "$cpus" | tr '\n' ',' | sed 's/,$//')
+    pin="taskset -c $list"
+  fi
   bin=$work/$name
   rm -f "$bin" "$work/$name.got" "$work/$name.out" "$work/$name.err" "$work/$name.verdict"
   # From WORK: an older release links a runtime found from the current
@@ -66,7 +75,7 @@ one_case() {
     (cd "$work" && exec env $envw timeout 120 python3 -I "$here/$driver" "$bin" "$work" > "$work/$name.out" 2> "$work/$name.err" < /dev/null)
   else
     # shellcheck disable=SC2086
-    (cd "$work" && exec env $envw timeout 120 "$bin" > "$work/$name.out" 2> "$work/$name.err" < /dev/null)
+    (cd "$work" && exec env $envw timeout 120 $pin "$bin" > "$work/$name.out" 2> "$work/$name.err" < /dev/null)
   fi
   status=$?
   { echo "status $status"; awk '{ print "out " $0 }' "$work/$name.out"; } > "$work/$name.got"
