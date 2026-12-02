@@ -3,6 +3,13 @@ import std.process
 import std.sync
 import std.time
 
+// The rest reading (tools/soak/census.c, linked by tools/soak.sh): a full
+// collection that returns the free pages, then the live heap's bytes.
+lib soak_c {
+  fun soak_census: Int
+  fun soak_c_bytes: Int
+}
+
 // The program of tools/soak.sh's `pipeline` soak: rounds of a channel
 // pipeline for hours in one process, each round checking its own result.
 //
@@ -53,6 +60,18 @@ fn main {
   while true {
     if fs.exists(pause) {
       eprint("soak: pause 0 paused=1\n")
+      // The rest reading, once the task pool's idle workers beyond its
+      // size have retired (a minute idle): a full collection that returns
+      // the free pages, and the live heap's kB.
+      waited = 0
+      while fs.exists(pause) && waited < 65000 {
+        time.sleep_ms(200)
+        waited += 200
+      }
+      if fs.exists(pause) {
+        live = soak_c.soak_census()
+        eprint("soak: rest 0 rests=1 live_b=${live} c_b=${soak_c.soak_c_bytes()}\n")
+      }
       while fs.exists(pause) {
         time.sleep_ms(200)
       }

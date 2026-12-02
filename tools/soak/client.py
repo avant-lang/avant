@@ -32,6 +32,7 @@ import time
 
 HOST = "127.0.0.1"
 DEADLINE = 30.0          # seconds an ordinary operation may take
+REST_WAIT = 65.0         # seconds before the rest reading: past the task pool's 60 s retire window
 BIG = bytes(97 + i % 26 for i in range(1024 * 1024))
 MAX_BODY = 1048576
 MAX_MESSAGE = 1048576
@@ -595,6 +596,22 @@ async def main():
     st.extra["wsopen_quiet"] = n
     if n != 0:
         st.fail("wsopen", "the server still holds %d WebSocket connections at rest" % n)
+    # The rest reading: once the task pool's idle workers beyond its size
+    # have retired (a minute idle), the server's full collection that
+    # returns the free pages, and its live heap's bytes (GET /__rest).
+    await asyncio.sleep(REST_WAIT)
+    live, cb = -1, -1
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(HOST, port), DEADLINE)
+        w.write(req("GET", "/__rest", close=True))
+        await w.drain()
+        s, _, b = await asyncio.wait_for(read_response(r), 120)
+        w.close()
+        live, cb = (int(x) for x in b.split()) if s == 200 else (-1, -1)
+    except (OSError, asyncio.TimeoutError, Bad, asyncio.IncompleteReadError, ValueError) as e:
+        st.fail("rest", repr(e))
+    st.extra["live_quiet"] = live
+    st.extra["c_quiet"] = cb
     st.write(done=True)
 
 

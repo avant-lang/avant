@@ -18,7 +18,15 @@
 #   soak-read-short: a soak with fewer than three rest rows after its
 #     warm-up is INCOMPLETE with its hours done (the memory bar unread),
 #     never PASS;
-#   soak-read-writes-nothing: `read` writes no file in OUT.
+#   soak-read-writes-nothing: `read` writes no file in OUT;
+#   soak-read-exact-flat: with the exact rest reading (live_kb, c_kb: the
+#     live heap after a full collection and C's in-use bytes) flat, RSS at
+#     rest wandering upward under the guard (the C library's arenas): the
+#     soak passes;
+#   soak-read-exact-leak: the exact memory rising 2 MB an hour fails, RSS
+#     flat;
+#   soak-read-rss-guard: RSS at rest rising 5 MB an hour fails beside a flat
+#     exact reading (memory held outside the heap and C's allocator).
 # Run by tests/cases/test_tools.av; by hand:
 #
 #   sh tests/tools/soak-read.sh WORK
@@ -36,14 +44,16 @@ mkdir -p "$w"
 # minutes); LOAD the load rows': flat (20 MB, the default) or rise (20 MB,
 # +3 MB an hour); THREADS the rest rows' threads: flat (4, the default),
 # wobble (6 to 13 row to row, the higher ones late, as a spawn soak's pool
-# reads) or leak (4, one more an hour).
+# reads) or leak (4, one more an hour); HELD the exact rest reading's: none
+# (no live_kb and c_kb columns, a soak before it), flat (1 MB live, 2 MB of
+# C) or leak (+2 MB an hour of C).
 mk() {
   mkdir -p "$1"
   echo "{\"kind\": \"ws\", \"hours\": $2, \"pid\": 0, \"name\": \"\"}" > "$1/soak.json"
   echo '{"counters": {"ok": 1000, "fail": 0}}' > "$1/totals.json"
-  python3 -I - "$1" "$2" "$3" "${4:-flat}" "${5:-flat}" <<'PY'
+  python3 -I - "$1" "$2" "$3" "${4:-flat}" "${5:-flat}" "${6:-none}" <<'PY'
 import sys
-out, hours, shape, lshape, tshape = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+out, hours, shape, lshape, tshape, hshape = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 mins = int(hours * 60)
 with open(out + "/samples.tsv", "w") as f:
     f.write("minute\trss_kb\tfds\tthreads\tops\tfails\tunexpected\tp50_ms\tp99_ms\n")
@@ -51,14 +61,15 @@ with open(out + "/samples.tsv", "w") as f:
         mb = 20.0 if lshape == "flat" else 20.0 + 3.0 * m / 60.0
         f.write("%d\t%d\t23\t4\t100\t0\t0\t0.1\t0.5\n" % (m, mb * 1024))
 with open(out + "/quiet.tsv", "w") as f:
-    f.write("piece\tminute\ttime\trss_kb\tfds\tthreads\twsopen\ttraps_asked\ttraps_seen\tcheck\n")
+    f.write("piece\tminute\ttime\trss_kb\tfds\tthreads\twsopen\ttraps_asked\ttraps_seen\tcheck" + ("" if hshape == "none" else "\tlive_kb\tc_kb") + "\n")
     rest = list(range(8, mins + 1, 8))
     if rest[-1] != mins:
         rest.append(mins)
     for k, m in enumerate(rest):
-        mb = 15.0 if shape == "flat" else 14.0 + 2.0 * m / 60.0 + 6.0 * (m % 22) / 22.0
+        mb = 15.0 if shape == "flat" else (15.0 + 5.0 * m / 60.0 if shape == "rise5" else 14.0 + 2.0 * m / 60.0 + 6.0 * (m % 22) / 22.0)
         th = 4 if tshape == "flat" else ([6, 7, 7, 9, 8, 7, 8, 8, 8, 9, 8, 8, 9, 8, 7, 8, 8, 9, 7, 8, 9, 12, 8, 10, 8, 9, 7, 10, 7, 13][k % 30] if tshape == "wobble" else 4 + m // 60)
-        f.write("%d\t%d\t-\t%d\t23\t%d\t0\t0\t0\tok\n" % (k + 1, m, mb * 1024, th))
+        held = "" if hshape == "none" else "\t1025.1\t%.1f" % (2048.0 + (2048.0 * m / 60.0 if hshape == "leak" else 0.0))
+        f.write("%d\t%d\t-\t%d\t23\t%d\t0\t0\t0\tok%s\n" % (k + 1, m, mb * 1024, th, held))
 PY
 }
 say() { if [ "$2" = "$3" ]; then echo "ok: $1"; else echo "FAIL: $1: got $2, want $3"; fi; }
@@ -78,4 +89,10 @@ say soak-read-thread-leak "$(rd "$w/tleak") $(head1 "$w/tleak") $(grep -c 'threa
 mk "$w/short" 0.25 flat
 say soak-read-short "$(rd "$w/short") $(head1 "$w/short") $(grep -c 'fewer than 3 rest rows, no slope, the memory bar unread' "$w/short.out")" "2 INCOMPLETE 1"
 say soak-read-writes-nothing "$(ls "$w/leak" "$w/flat" "$w/loadrise" "$w/wobble" "$w/tleak" "$w/short" | grep -c 'verdict.txt\|table.md')" 0
+mk "$w/xflat" 4 leak flat flat flat
+say soak-read-exact-flat "$(rd "$w/xflat") $(head1 "$w/xflat") $(grep -c 'memory held at rest .*: [+-]0\.[0-9]* MB an hour, Theil-Sen through [0-9]* rest readings; bar < 1' "$w/xflat.out") $(grep -c 'RSS at rest: +[0-9.]* MB an hour, Theil-Sen through [0-9]* rest rows; guard < 3' "$w/xflat.out")" "0 PASS 1 1"
+mk "$w/xleak" 4 flat flat flat leak
+say soak-read-exact-leak "$(rd "$w/xleak") $(head1 "$w/xleak")" "1 FAIL"
+mk "$w/xrss" 4 rise5 flat flat flat
+say soak-read-rss-guard "$(rd "$w/xrss") $(head1 "$w/xrss") $(grep -c 'RSS at rest: +[0-9.]* MB an hour, Theil-Sen through [0-9]* rest rows; guard < 3' "$w/xrss.out")" "1 FAIL 1"
 echo done

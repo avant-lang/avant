@@ -11,8 +11,14 @@ files, or a running one's, read again with nothing written). Exit status 0 when 
 it has not run its hours yet.
 
 The bar, after the first hour of load (the first quarter of a soak
-shorter than four hours): the resident memory at rest grows by less than
-1 MB an hour, the descriptors and the threads at rest do not rise (of
+shorter than four hours): the memory the program holds at rest grows by
+less than 1 MB an hour and the resident memory at rest by less than
+RSS_GUARD (3 MB an hour: the arenas' wander stays under it, memory held
+outside the heap and C's allocator does not) (the exact rest reading, tools/soak.sh: 65 s after
+the load, past the task pool's retire window, the program collects fully,
+returns its free pages and says its live heap and the bytes C holds in
+use, live_kb and c_kb; a soak whose rows have none, one run before that
+reading, is read by its resident memory at rest instead, as below), the descriptors and the threads at rest do not rise (of
 their count in the rest rows after the warm-up, the last third's median
 is at most one above the first third's: the task pool's idle workers
 retire after a minute, and a rest row read inside that minute catches
@@ -24,6 +30,11 @@ error, a trap the load asked for that did not come or one it did not ask
 for, the process gone). For `selfbuild` the rows are the builds: each
 build's peak memory is its row, and every output must be the first one's
 byte for byte with nothing left in the build's temporary directory.
+
+The exact reading has no collector's cycle in it: the WebSocket server's
+live heap read so was 1,049,744 bytes (its 1 MiB pattern) at every rest
+row of an hour, where its resident memory after the same collection still
+moved by 1 to 7 MB with the C library's arenas (printed, for information).
 
 At rest the slope is the Theil-Sen estimate through the rest rows after
 the first hour (quarter): the median of the slopes between every two of
@@ -52,6 +63,14 @@ import os
 import sys
 
 MB = 1024.0
+# The guard on RSS at rest beside the exact reading's bar: memory outside
+# the live heap and C's allocator (mappings of its own, the collector's
+# reserved pages, kernel buffers) still fails a soak when RSS at rest rises
+# by this much an hour. Set from the stored soaks' rest rows cut into
+# four-hour slices: their largest Theil-Sen slope with nothing growing was
+# +1.98 MB an hour (the C library's arenas), and with +5 MB an hour added
+# every slice read 4.09 or more.
+RSS_GUARD = 3.0
 
 
 def rows(path):
@@ -104,6 +123,28 @@ def rest_slope(rows, warm):
     """(slope in MB an hour, rest rows read): the Theil-Sen slope through
     ROWS (dicts with minute and rss_kb) after minute WARM: the bar's."""
     pts = [(int(r["minute"]) / 60.0, int(r["rss_kb"]) / MB) for r in rows if int(r["minute"]) > warm]
+    return theil_sen(pts), len(pts)
+
+
+def held(r):
+    """A rest row's exact memory in MB: the live heap after a full
+    collection and the bytes C holds in use (live_kb + c_kb), or None for a
+    row read before the exact rest reading."""
+    try:
+        return (float(r["live_kb"]) + float(r["c_kb"])) / MB
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def live_slope(rows, warm):
+    """(slope in MB an hour, rows read) of the memory the program holds at
+    rest: the Theil-Sen slope through the rest rows' exact memory (held)
+    after minute WARM; (None, 0) for a soak whose rows have none (one run
+    before the exact rest reading), whose bar is then RSS's."""
+    pts = [(int(r["minute"]) / 60.0, held(r)) for r in rows
+           if int(r["minute"]) > warm and held(r) is not None]
+    if not pts:
+        return None, 0
     return theil_sen(pts), len(pts)
 
 
@@ -224,6 +265,7 @@ def main():
     s_plain = slope([(int(q["minute"]) / 60.0, int(q["rss_kb"]) / MB) for q in qafter])
     s_rest, n_rest = rest_slope(qs, warm)
     s_env, wins = envelope(qs, warm)
+    s_live, n_live = live_slope(qs, warm)
     fd_word, fd_ok = flat(qs, "fds", warm)
     th_word, th_ok = flat(qs, "threads", warm)
     if kind in ("http", "ws"):
@@ -239,11 +281,26 @@ def main():
         with open(os.path.join(out, "events.log")) as f:
             events = [ln.strip() for ln in f if ln.strip()]
     fail_total = failed + unexpected + len(bad_rest) + len(events)
-    mem_ok = s_rest is None or s_rest < 1.0
-    mem_read = s_rest is not None
-    lines.append("RSS at rest after the first %.0f minutes: %s MB an hour, Theil-Sen through %d rest rows%s; bar < 1" % (
-        warm, fnum(s_rest, "%+.3f"), n_rest,
-        "" if mem_read else ": fewer than 3 rest rows, no slope, the memory bar unread"))
+    if n_live:
+        # The exact reading's bar: the memory the program holds at rest
+        # (the live heap and C's in-use bytes, after a full collection
+        # past the pool's retire window); RSS at rest is information (the
+        # C library's arenas keep freed pages resident as they fall).
+        mem_ok = (s_live is None or s_live < 1.0) and (s_rest is None or s_rest < RSS_GUARD)
+        mem_read = s_live is not None
+    else:
+        mem_ok = s_rest is None or s_rest < 1.0
+        mem_read = s_rest is not None
+    if n_live:
+        lines.append("memory held at rest (the live heap after a full collection and C's in-use bytes) after the first %.0f minutes: %s MB an hour, Theil-Sen through %d rest readings%s; bar < 1" % (
+            warm, fnum(s_live, "%+.3f"), n_live,
+            "" if mem_read else ": fewer than 3 readings, no slope, the memory bar unread"))
+        lines.append("RSS at rest: %s MB an hour, Theil-Sen through %d rest rows; guard < %.0f (memory outside the heap and C's allocator)" % (
+            fnum(s_rest, "%+.3f"), n_rest, RSS_GUARD))
+    else:
+        lines.append("RSS at rest after the first %.0f minutes: %s MB an hour, Theil-Sen through %d rest rows%s; bar < 1" % (
+            warm, fnum(s_rest, "%+.3f"), n_rest,
+            "" if mem_read else ": fewer than 3 rest rows, no slope, the memory bar unread"))
     lines.append("RSS, information only: %s MB an hour under load (plain fit, %d rows); at rest %s on the plain fit, %s on the lower envelope (%d windows of %d minutes)" % (
         fnum(s_load, "%+.3f"), len(after), fnum(s_plain, "%+.3f"), fnum(s_env, "%+.3f"), wins, WINDOW_MIN))
     lines.append("descriptors at rest: %s" % fd_word)

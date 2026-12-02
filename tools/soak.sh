@@ -67,7 +67,16 @@
 # goes away, the descriptors settle, and a row at rest goes to
 # OUT/quiet.tsv (with the WebSocket connections the server still holds,
 # which must be 0, and the traps the load asked for against those that
-# came). The process's standard error passes through tools/soak/stderr.py
+# came). The rest row is exact: 65 s after the load (past the task pool's
+# 60 s retire window, so no idle worker of the load's burst is still
+# counted) the program makes a full collection that returns its free pages
+# and says its live heap (tools/soak/census.c, linked into the soak
+# programs only: the server answers GET /__rest, the spawn and pipeline
+# programs say `soak: rest 0 rests=1 live_b=BYTES` in their pause); the row's
+# resident memory, descriptors and threads are read after it, beside the
+# live heap (live_kb). Before, the row caught the collector's cycle at
+# whatever phase the load left it in (the WebSocket server's rest rows
+# wandered over 10 MB with nothing growing). The process's standard error passes through tools/soak/stderr.py
 # (counts, the expected traps, and the first MiB of unexpected lines in
 # OUT/unexpected.log); the client's failures go to OUT/failures.log.
 # selfbuild writes a row a build to OUT/builds.tsv instead (wall, peak
@@ -75,29 +84,12 @@
 # and deletes the others.
 #
 # After each piece and at the end, tools/soak/verdict.py writes
-# OUT/table.md (an hour a row) and OUT/verdict.txt: PASS when, after the
-# first hour (the first quarter of a soak under four hours), the resident
-# memory grows by less than 1 MB an hour, at rest and under load, the
-# descriptors and threads at rest are flat, and nothing failed over the
-# whole soak; INCOMPLETE while the hours are not done, or while the memory
-# at rest has no slope to read (below); FAIL otherwise.
-# The exit status is the verdict's: 0 PASS, 1 FAIL, 2 INCOMPLETE.
-#
-# The slope at rest is read on the rest rows' lower envelope: the rows
-# after the first hour (quarter) in windows of 15 minutes of load, each
-# window's lowest RSS, and the least-squares slope through those minima.
-# A collecting process's heap swings by several MB between rest rows with
-# its collector's cycle (the WebSocket server's by 4 to 8 MB: four rest rows
-# of a half-hour soak read +11.6 MB an hour with nothing growing), and a
-# leak raises the floor the cycle returns to, which the minima follow. A
-# window with no rest row is skipped; with fewer than three windows there
-# is no slope and the verdict is INCOMPLETE, never PASS: a soak of the kinds
-# that sample at rest needs about an hour and a half of load for its bar,
-# and a confirmation soak runs two hours. The plain fit through every rest
-# row is printed beside it, for information only. Under load the slope is
-# the plain fit through every row (a row a minute averages the cycle out;
-# the window minima of those rows would read the floor's slow wander as
-# growth). selfbuild's rows are its builds' peaks, read by the plain fit.
+# OUT/table.md (an hour a row) and OUT/verdict.txt: PASS, FAIL or
+# INCOMPLETE against the soak bar, which verdict.py's header states (the
+# memory at rest and the live heap by their Theil-Sen slopes after the
+# warm-up, the descriptors and threads at rest, every failure over the
+# whole soak). The exit status is the verdict's: 0 PASS, 1 FAIL, 2
+# INCOMPLETE.
 #
 # Run again with the same OUT while its process lives, the soak goes on
 # from where it stopped. A file OUT/stop stops the pieces after the current
@@ -228,7 +220,7 @@ EOF
       *) prog=$kind; src=tools/soak/$kind.av ;;
     esac
     say "building $src"
-    if ! via build 1 "$compiler" compile "$root/$src" "$out/$prog" > "$out/build.log" 2>&1 < /dev/null; then
+    if ! via build 1 "$compiler" compile "$root/$src" "$out/$prog" --cc "$root/tools/soak/census.c" > "$out/build.log" 2>&1 < /dev/null; then
       echo "soak.sh: the build of $src failed (see $out/build.log)" >&2
       exit 2
     fi

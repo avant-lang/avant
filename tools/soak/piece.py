@@ -22,7 +22,7 @@ import sys
 import time
 
 SAMPLE_COLS = ["piece", "minute", "time", "rss_kb", "fds", "threads", "cpus", "ops", "fails", "unexpected", "p50_ms", "p99_ms"]
-QUIET_COLS = ["piece", "minute", "time", "rss_kb", "fds", "threads", "wsopen", "traps_asked", "traps_seen", "check"]
+QUIET_COLS = ["piece", "minute", "time", "rss_kb", "fds", "threads", "wsopen", "traps_asked", "traps_seen", "check", "live_kb", "c_kb"]
 BUILD_COLS = ["build", "minute", "time", "wall_s", "peak_kb", "status", "sha256", "tmp_left"]
 
 
@@ -182,6 +182,8 @@ def main():
         prev_p, prev_c, prev_e = p, c, e
     # The load goes away.
     check = []
+    live_kb = ""
+    c_kb = ""
     if client:
         try:
             client.wait(timeout=180)
@@ -200,6 +202,21 @@ def main():
             time.sleep(0.5)
         if counter(state(errst), "paused") <= p0:
             check.append("no pause within 180 s")
+        else:
+            # The rest reading: 65 s into the pause (past the task pool's
+            # retire window) the program collects fully, returns the free
+            # pages and says its live heap and the bytes C holds in use
+            # (`soak: rest 0 rests=1 live_b=BYTES c_b=BYTES`).
+            r0, l0, c0 = counter(st0, "rests"), counter(st0, "live_b"), counter(st0, "c_b")
+            deadline = time.monotonic() + 240
+            while counter(state(errst), "rests") <= r0 and time.monotonic() < deadline and alive(pid, cfg["name"]):
+                time.sleep(0.5)
+            e1 = state(errst)
+            if counter(e1, "rests") <= r0:
+                check.append("no rest reading within 240 s")
+            else:
+                live_kb = "%.1f" % ((counter(e1, "live_b") - l0) / 1024.0)
+                c_kb = "%.1f" % ((counter(e1, "c_b") - c0) / 1024.0)
     if gone or not alive(pid, cfg["name"]):
         check.append("process gone")
     # At rest: the descriptors settle (closing connections), then one row.
@@ -222,6 +239,12 @@ def main():
         for k, v in c.get("counters", {}).items():
             tc[k] = tc.get(k, 0) + v
         wsopen = c.get("wsopen_quiet", "")
+        lq = c.get("live_quiet", -1)
+        live_kb = "%.1f" % (lq / 1024.0) if isinstance(lq, int) and lq >= 0 else ""
+        cq = c.get("c_quiet", -1)
+        c_kb = "%.1f" % (cq / 1024.0) if isinstance(cq, int) and cq >= 0 else ""
+        if live_kb == "":
+            check.append("no rest reading")
         if not c.get("done"):
             check.append("client did not finish")
         asked = tc.get("expected.trap", 0)
@@ -237,7 +260,7 @@ def main():
     append(quiet, QUIET_COLS, {
         "piece": piece, "minute": len(rows(samples)), "time": now_iso(),
         "rss_kb": q["rss_kb"], "fds": q["fds"], "threads": q["threads"], "wsopen": wsopen,
-        "traps_asked": asked, "traps_seen": seen, "check": "; ".join(check) or "ok"})
+        "traps_asked": asked, "traps_seen": seen, "check": "; ".join(check) or "ok", "live_kb": live_kb, "c_kb": c_kb})
     print("piece %d: %d minutes of load, at rest rss %d kB, %d fds, %d threads, %s" % (
         piece, minutes, q["rss_kb"], q["fds"], q["threads"], "; ".join(check) or "ok"))
     return 3 if "process gone" in check else 0

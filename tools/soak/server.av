@@ -2,6 +2,13 @@ import std.http
 import std.process
 import std.sync
 
+// The rest reading (tools/soak/census.c, linked by tools/soak.sh): a full
+// collection that returns the free pages, then the live heap's bytes.
+lib soak_c {
+  fun soak_census: Int
+  fun soak_c_bytes: Int
+}
+
 // The server of tools/soak.sh's `http` and `ws` soaks: one process kept
 // up for the whole soak while tools/soak/client.py loads it with a mixed
 // load, every answer checkable by the client.
@@ -21,6 +28,10 @@ import std.sync
 //   GET  /trap            the handler traps (an index out of bounds): the
 //                         server answers 500 and goes on
 //   GET  /wsopen          the WebSocket connections open now
+//   GET  /__rest          the rest reading: a full collection that returns
+//                         the free pages, answered with the live heap's
+//                         bytes and the bytes C holds in use (tools/soak/client.py asks it after each
+//                         piece, past the task pool's retire window)
 // WebSocket route /ws: every message echoed as it came (text or binary).
 // Once listening it says `soak: listening 0 listening=1 port=PORT` on
 // standard error (tools/soak/stderr.py's form; stdout is buffered).
@@ -94,6 +105,10 @@ fn main {
       xs = [1, 2, 3]
       i = req.path.size
       http.Response.text("${xs[i]}")
+    })
+    server.get("/__rest", (req) {
+      live = soak_c.soak_census()
+      http.Response.text("${live} ${soak_c.soak_c_bytes()}")
     })
     server.get("/wsopen", (req) {
       http.Response.text("${open.with (c) { c }}")
