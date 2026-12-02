@@ -10,11 +10,14 @@ and prints the verdict; with --read it only prints it (a finished soak's
 files, or a running one's, read again with nothing written). Exit status 0 when the soak passes the bar, 1 when it fails it, 2 when
 it has not run its hours yet.
 
-The bar, after the first hour of load (the first quarter of a soak
-shorter than four hours): the memory the program holds at rest grows by
-less than 1 MB an hour and the resident memory at rest by less than
-RSS_GUARD (3 MB an hour: the arenas' wander stays under it, memory held
-outside the heap and C's allocator does not) (the exact rest reading, tools/soak.sh: 65 s after
+The bar, after the warm-up (a quarter hour of load for a soak read by the
+exact rest reading, WARM_EXACT; else the first hour, or the first quarter of
+a soak shorter than four hours): the memory the program holds at rest grows
+by less than EXACT_BAR, 0.5 MB an hour (a soak read by its resident memory:
+1 MB an hour), and the resident memory at rest by less than its
+guard (RSS_GUARD, 3 MB an hour, over three hours of rows or more;
+RSS_GUARD_HOUR, 11, over fewer: the arenas' wander stays under it, memory
+held outside the heap and C's allocator does not) (the exact rest reading, tools/soak.sh: 65 s after
 the load, past the task pool's retire window, the program collects fully,
 returns its free pages and says its live heap and the bytes C holds in
 use, live_kb and c_kb; a soak whose rows have none, one run before that
@@ -66,11 +69,31 @@ MB = 1024.0
 # The guard on RSS at rest beside the exact reading's bar: memory outside
 # the live heap and C's allocator (mappings of its own, the collector's
 # reserved pages, kernel buffers) still fails a soak when RSS at rest rises
-# by this much an hour. Set from the stored soaks' rest rows cut into
-# four-hour slices: their largest Theil-Sen slope with nothing growing was
-# +1.98 MB an hour (the C library's arenas), and with +5 MB an hour added
-# every slice read 4.09 or more.
+# by this much an hour. Set from the stored soaks' rest rows in slices of
+# the read's length: in four-hour slices their largest Theil-Sen slope with
+# nothing growing was +1.98 MB an hour (the C library's arenas), and with
+# +5 MB an hour added every slice read 4.09 or more (RSS_GUARD, for a read
+# of three hours or more); in slices of a quarter hour's warm-up and an
+# hour, the largest was +9.20 (RSS_GUARD_HOUR, for a shorter read: it
+# catches growth outside the heap and C's allocator from about 15 MB an
+# hour within the hour, +15 in 444 of 456 slices, +20 in 455).
 RSS_GUARD = 3.0
+RSS_GUARD_HOUR = 11.0
+# The warm-up of a soak read by the exact rest reading, in minutes of load:
+# its held memory reaches its steady value within the first piece (the
+# exact runs: at their first rest row, minute 8, within 0.5 MB of their
+# median and within a few kB of it from then on), so the bar reads the rows after
+# the first quarter hour, whatever the soak's length; a soak read by its
+# resident memory keeps the first hour (the first quarter of a shorter one).
+WARM_EXACT = 15.0
+# The exact reading's bar in MB an hour: half the resident memory's. Its
+# rows move by a few kB (the residuals of four 80-minute confirmations
+# around their own lines: -6 to +4 kB), so an hour after the warm-up a
+# bootstrap of them reads at most +0.011 MB an hour with nothing growing
+# and every series with +1 MB an hour added at 0.989 or more: at 0.5 a
+# leak of 1 MB an hour is caught in 4,000 series of 4,000, at 1.0 only half
+# of them (a leak at the bar reads above it half the time).
+EXACT_BAR = 0.5
 
 
 def rows(path):
@@ -196,7 +219,10 @@ def main():
     write = "--read" not in sys.argv[2:]
     cfg = load(os.path.join(out, "soak.json"), {})
     kind = cfg.get("kind", "?")
-    hours = cfg.get("hours", 0)
+    # A soak cut short of its hours on purpose (a confirmation stopped at its
+    # length: tools/soak.sh's OUT/stop, then this field written beside the
+    # requested hours) is read as a soak of the hours it was cut to.
+    hours = cfg.get("cut_hours", cfg.get("hours", 0))
     lines = []
     ok = True
     if kind == "selfbuild":
@@ -240,7 +266,8 @@ def main():
     est = load(st, {"counters": {}}).get("counters", {})
     load_min = len(ss)
     complete = load_min >= hours * 60
-    warm = 60.0 if load_min >= 240 else load_min / 4.0
+    exact = any(held(q) is not None for q in qs)
+    warm = WARM_EXACT if exact else (60.0 if load_min >= 240 else load_min / 4.0)
     # The table: one row an hour of load.
     tbl = ["| hour | minutes | RSS under load MB (min / max / last) | at rest MB (last) | fds at rest | threads at rest | ops | failed | unexpected stderr | p99 ms (median / max of the minutes) |",
            "| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: | --- |"]
@@ -286,7 +313,8 @@ def main():
         # (the live heap and C's in-use bytes, after a full collection
         # past the pool's retire window); RSS at rest is information (the
         # C library's arenas keep freed pages resident as they fall).
-        mem_ok = (s_live is None or s_live < 1.0) and (s_rest is None or s_rest < RSS_GUARD)
+        guard = RSS_GUARD if load_min - warm >= 180 else RSS_GUARD_HOUR
+        mem_ok = (s_live is None or s_live < EXACT_BAR) and (s_rest is None or s_rest < guard)
         mem_read = s_live is not None
     else:
         mem_ok = s_rest is None or s_rest < 1.0
@@ -295,8 +323,9 @@ def main():
         lines.append("memory held at rest (the live heap after a full collection and C's in-use bytes) after the first %.0f minutes: %s MB an hour, Theil-Sen through %d rest readings%s; bar < 1" % (
             warm, fnum(s_live, "%+.3f"), n_live,
             "" if mem_read else ": fewer than 3 readings, no slope, the memory bar unread"))
+        lines[-1] = lines[-1].replace("; bar < 1", "; bar < %.1f" % EXACT_BAR)
         lines.append("RSS at rest: %s MB an hour, Theil-Sen through %d rest rows; guard < %.0f (memory outside the heap and C's allocator)" % (
-            fnum(s_rest, "%+.3f"), n_rest, RSS_GUARD))
+            fnum(s_rest, "%+.3f"), n_rest, guard))
     else:
         lines.append("RSS at rest after the first %.0f minutes: %s MB an hour, Theil-Sen through %d rest rows%s; bar < 1" % (
             warm, fnum(s_rest, "%+.3f"), n_rest,

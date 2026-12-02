@@ -26,7 +26,15 @@
 #   soak-read-exact-leak: the exact memory rising 2 MB an hour fails, RSS
 #     flat;
 #   soak-read-rss-guard: RSS at rest rising 5 MB an hour fails beside a flat
-#     exact reading (memory held outside the heap and C's allocator).
+#     exact reading (memory held outside the heap and C's allocator);
+#   soak-read-exact-hour: a confirmation of 1.25 load hours read by the
+#     exact rest reading passes after its quarter hour's warm-up, and the same
+#     rows with a leak of 2 MB an hour fail;
+#   soak-read-uncut: a 4-hour soak stopped at 1.25 load hours is
+#     INCOMPLETE;
+#   soak-read-cut: the same soak with cut_hours 1.25 in its soak.json (cut
+#     at its confirmation's length on purpose) reads as a complete soak of
+#     1.25 hours.
 # Run by tests/cases/test_tools.av; by hand:
 #
 #   sh tests/tools/soak-read.sh WORK
@@ -49,7 +57,7 @@ mkdir -p "$w"
 # C) or leak (+2 MB an hour of C).
 mk() {
   mkdir -p "$1"
-  echo "{\"kind\": \"ws\", \"hours\": $2, \"pid\": 0, \"name\": \"\"}" > "$1/soak.json"
+  echo "{\"kind\": \"ws\", \"hours\": $2, \"pid\": 0, \"name\": \"\"${CUT:+, \"cut_hours\": $CUT}}" > "$1/soak.json"
   echo '{"counters": {"ok": 1000, "fail": 0}}' > "$1/totals.json"
   python3 -I - "$1" "$2" "$3" "${4:-flat}" "${5:-flat}" "${6:-none}" <<'PY'
 import sys
@@ -90,9 +98,24 @@ mk "$w/short" 0.25 flat
 say soak-read-short "$(rd "$w/short") $(head1 "$w/short") $(grep -c 'fewer than 3 rest rows, no slope, the memory bar unread' "$w/short.out")" "2 INCOMPLETE 1"
 say soak-read-writes-nothing "$(ls "$w/leak" "$w/flat" "$w/loadrise" "$w/wobble" "$w/tleak" "$w/short" | grep -c 'verdict.txt\|table.md')" 0
 mk "$w/xflat" 4 leak flat flat flat
-say soak-read-exact-flat "$(rd "$w/xflat") $(head1 "$w/xflat") $(grep -c 'memory held at rest .*: [+-]0\.[0-9]* MB an hour, Theil-Sen through [0-9]* rest readings; bar < 1' "$w/xflat.out") $(grep -c 'RSS at rest: +[0-9.]* MB an hour, Theil-Sen through [0-9]* rest rows; guard < 3' "$w/xflat.out")" "0 PASS 1 1"
+say soak-read-exact-flat "$(rd "$w/xflat") $(head1 "$w/xflat") $(grep -c 'memory held at rest .*: [+-]0\.[0-9]* MB an hour, Theil-Sen through [0-9]* rest readings; bar < 0.5' "$w/xflat.out") $(grep -c 'RSS at rest: +[0-9.]* MB an hour, Theil-Sen through [0-9]* rest rows; guard < 3' "$w/xflat.out")" "0 PASS 1 1"
 mk "$w/xleak" 4 flat flat flat leak
 say soak-read-exact-leak "$(rd "$w/xleak") $(head1 "$w/xleak")" "1 FAIL"
 mk "$w/xrss" 4 rise5 flat flat flat
 say soak-read-rss-guard "$(rd "$w/xrss") $(head1 "$w/xrss") $(grep -c 'RSS at rest: +[0-9.]* MB an hour, Theil-Sen through [0-9]* rest rows; guard < 3' "$w/xrss.out")" "1 FAIL 1"
+mk "$w/hflat" 1.25 flat flat flat flat
+mk "$w/hleak" 1.25 flat flat flat leak
+say soak-read-exact-hour "$(rd "$w/hflat") $(head1 "$w/hflat") $(grep -c 'after the first 15 minutes' "$w/hflat.out") $(rd "$w/hleak") $(head1 "$w/hleak")" "0 PASS 1 1 FAIL"
+mk "$w/cutfull" 4 flat flat flat flat
+python3 -I - "$w/cutfull" <<'PY'
+import sys
+d = sys.argv[1]
+for name in ("samples.tsv", "quiet.tsv"):
+    lines = open(d + "/" + name).read().splitlines()
+    keep = [lines[0]] + [l for l in lines[1:] if int(l.split("\t")[1 if name == "quiet.tsv" else 0]) <= 75]
+    open(d + "/" + name, "w").write("\n".join(keep) + "\n")
+PY
+say soak-read-uncut "$(rd "$w/cutfull") $(head1 "$w/cutfull")" "2 INCOMPLETE"
+sed -i 's/"hours": 4,/"hours": 4, "cut_hours": 1.25,/' "$w/cutfull/soak.json"
+say soak-read-cut "$(rd "$w/cutfull") $(sed -n 's/^soak ws: \([0-9.]*\) of \([0-9.]*\) load hours; verdict \([A-Z]*\)$/\1 \2 \3/p' "$w/cutfull.out")" "0 1.25 1.25 PASS"
 echo done

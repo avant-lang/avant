@@ -58,8 +58,8 @@ fn test_release_check(c: Checks, root: String, dir: String) {
   // Carried campaigns: a spawn soak made at the last commit that changed
   // a file the soak reads (its files unchanged since: carried), an HTTP
   // soak and a WebSocket soak made at the first commit (their files
-  // changed: the first needs a confirmation run, its confirmation of two
-  // load hours too short to count, the second has one of four).
+  // changed: the first needs a confirmation run, its confirmation of one
+  // load hour too short to count, the second has one of four).
   reads_log = "${dir}/rc-reads.log"
   _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", "--reads", "soak", "spawn"], reads_log)
   reads = (fs.read(reads_log) ?? "").strip().split("\n")
@@ -96,7 +96,7 @@ fn test_release_check(c: Checks, root: String, dir: String) {
   _ = fs.write("${ev}/http/verdict.txt", "soak http: 8.00 of 8.00 load hours; verdict PASS\n")
   _ = fs.write("${ev}/ws/verdict.txt", "soak ws: 8.00 of 8.00 load hours; verdict PASS\n")
   _ = fs.write("${ev}/confws/verdict.txt", "soak ws: 4.00 of 4.00 load hours; verdict PASS\n")
-  _ = fs.write("${ev}/confhttp/verdict.txt", "soak http: 2.00 of 2.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/confhttp/verdict.txt", "soak http: 1.00 of 1.00 load hours; verdict PASS\n")
   soaks = "soak ${last} spawn kind=spawn\nsoak ${first} http kind=http\nsoak ${first} ws kind=ws\nconfirm ${head} confws of=soak key=ws run=rc/ws\nconfirm ${head} confhttp of=soak key=http run=rc/http\nsoak ${first} pipe kind=pipeline\nconfirm ${plast} confpipe of=soak key=pipeline run=rc/pipe\n"
   _ = fs.write("${ev}/evidence.txt", "# made up by the test\nsan-address ${head} addr\nsan-undefined ${head} ub\nsan-thread ${first} tsan\n${soaks}")
   status = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log") ?? -1
@@ -113,7 +113,7 @@ fn test_release_check(c: Checks, root: String, dir: String) {
   }
   if first != head {
     c.expect(table.contains("| soak (http) | ${first.slice(0, 12)} |") && table.contains("| **needs a confirmation run ("), "release-check: a soak whose files changed needs a confirmation run")
-    c.expect(table.contains("; shorter than 4 load hours, not counted: rc/confhttp**"), "release-check: a soak's confirmation of fewer than four load hours does not count")
+    c.expect(table.contains("; shorter than 1.25 load hours, not counted: rc/confhttp**"), "release-check: a soak's confirmation of fewer than 1.25 load hours does not count")
     c.expect(table.contains("| green (carried from ${first.slice(0, 8)}, confirmed by rc/confws) |"), "release-check: a confirmation run carries it")
     c.expect(table.contains("| confirm (of soak ws) | ${head.slice(0, 12)} | yes (same tree) | green |"), "release-check: the confirmation run listed")
     c.expect(crit.contains("ws verdict PASS (8.00 h) (carried)"), "release-check: the carried soak's numbers marked carried")
