@@ -1,6 +1,6 @@
 # Avant Language changelog
 
-## 0.53.0 - 2026-12-01
+## 0.53.0 - 2026-12-02
 
 ### Fixed: wrong results and safety
 
@@ -15,6 +15,7 @@ Each with the releases it affects (the first named is the oldest that can build 
 * A `Hash` walk that stores into a key already there at a full table skipped a key, and `delete_if` could delete one its predicate never saw; a `clear` of 65,536 keys during a walk did not trap (v0.48.0 to v0.52.0).
 * `fs.walk` left out the entries of a directory it could not look into and returned no error (v0.48.0 to v0.52.0).
 * After a trap recovered inside a task's large allocation, later large arrays on that thread could start with old memory instead of zeros (v0.49.0 to v0.52.0).
+* A task waiting for a child process (`process.run`, `process.output`), a pipe or FIFO, `time.sleep_ms` or an HTTP or WebSocket client call (its name lookup included), or serving an HTTP server, kept its pool thread while it waited: as many such tasks as the pool had threads kept every other task from starting, for good when they waited on one of those tasks (a child waiting for a file a queued task writes, a client of a server another task serves) (v0.44.0 to v0.52.0). Such waits now give their thread back.
 * Security (v0.48.0 to v0.52.0): the WebSocket server kept every byte a peer sent after failing its connection for a message past `max_message`, so a peer could grow it without bound; the HTTP server answered a request hidden behind a `CONNECT` request's `Content-Length` (request smuggling behind a pipelining proxy); `zlib.uncompress` reserved the length its input claimed before reading it (5 bytes could reserve 1 GiB).
 
 ### Changed
