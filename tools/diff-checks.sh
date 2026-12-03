@@ -129,15 +129,17 @@ for part in $parts; do
       mkdir -p "$out/fuzz"
       ts=$(targets | tr '\n' ' ')
       if [ -z "$ts" ]; then say "fuzz: no target's code changed"; continue; fi
-      share 50
+      case " $parts " in *" mutants "*|*" plants "*) share 50 ;; *) share 100 ;; esac
       nt=$(echo "$ts" | wc -w)
-      # each target's seconds: DIFF_FUZZ_SECONDS, or the part's share over
-      # the targets (with each one's build) when that is less, at least 60
-      per=$(( $(left) / nt - 60 )); [ "$per" -lt "$fsecs" ] && fsecs=$per; [ "$fsecs" -lt 60 ] && fsecs=60
-      say "fuzz: $nt targets reached, $fsecs s each: $ts"
-      for t in $ts; do
-        [ "$(left)" -ge 60 ] || { say "fuzz: $t not run (the budget is spent)"; continue; }
-        s=$fsecs; [ "$s" -gt "$(left)" ] && s=$(( $(left) - 30 ))
+      fjobs=$jobs; [ "$fjobs" -lt 1 ] && fjobs=1; [ "$fjobs" -gt "$nt" ] && fjobs=$nt
+      # each target's seconds: DIFF_FUZZ_SECONDS, or the part's parallel share
+      # over the targets (with each one's build) when that is less, at least 60
+      per=$(( $(left) * fjobs / nt - 60 )); [ "$per" -lt "$fsecs" ] && fsecs=$per; [ "$fsecs" -lt 60 ] && fsecs=60
+      say "fuzz: $nt targets reached ($fjobs at once), $fsecs s each: $ts"
+      run_fuzz_one() {
+        idx=$1; t=$2; s=$3
+        rf="$out/fuzz/res-$idx.sum"; ef="$out/fuzz/res-$idx.red"; af="$out/fuzz/res-$idx.ann"
+        : > "$rf"; : > "$ef"; : > "$af"
         case "$t" in
           http/*)
             n=${t#http/}; d=$out/fuzz/http-$n
@@ -151,18 +153,18 @@ for part in $parts; do
             k=$(ls "$d/findings" 2> /dev/null | wc -l)
             if [ "$k" -gt 0 ]; then
               cp -r "$d/findings" "$out/failures/frontend"
-              say "fuzz: frontend: red: $k findings, each confirmed by the compiler alone (failures/frontend)"; red="$red${red:+ }frontend"
-              echo "::error::the front-end fuzzer found $k kinds of failure (the job's artifact, failures/frontend)"
-            else say "fuzz: frontend: green, $(grep -E 'mutants' "$d.log" | tail -n 1 | cut -c1-160) (rc=$frc)"; fi
-            continue ;;
+              echo "fuzz: frontend: red: $k findings, each confirmed by the compiler alone (failures/frontend)" >> "$rf"
+              echo "frontend" >> "$ef"
+              echo "::error::the front-end fuzzer found $k kinds of failure (the job's artifact, failures/frontend)" >> "$af"
+            else echo "fuzz: frontend: green, $(grep -E 'mutants' "$d.log" | tail -n 1 | cut -c1-160) (rc=$frc)" >> "$rf"; fi
+            return 0 ;;
           *)
-            d=$out/fuzz
-            timeout -k 10 $(( s + 900 )) sh tools/fuzz.sh "$t" "$s" "$d" < /dev/null > "$d/$t.log" 2> "$d/$t.err" || true
+            d=$out/fuzz/run-$t; mkdir -p "$d"
+            timeout -k 10 $(( s + 900 )) sh tools/fuzz.sh "$t" "$s" "$d" < /dev/null > "$out/fuzz/$t.log" 2> "$out/fuzz/$t.err" || true
             crashes=$(ls "$d/$t/crashes" 2> /dev/null | sed "s#^#$d/$t/crashes/#"); bin=$d/$t/target ;;
         esac
-        row=$(grep "^$t	" "$out/fuzz/summary.tsv" 2> /dev/null | tail -n 1 | cut -f 3-8 | tr '\t' ' ')
-        if [ -z "$crashes" ]; then say "fuzz: $t: green, $s s, no failure${row:+ (seconds inputs rate edges features corpus: $row)}"; continue; fi
-        # Each failure replayed once by the target's own binary.
+        row=$(grep "^$t	" "$out/fuzz/run-$t/summary.tsv" 2> /dev/null | tail -n 1 | cut -f 3-8 | tr '\t' ' ')
+        if [ -z "$crashes" ]; then echo "fuzz: $t: green, $s s, no failure${row:+ (seconds inputs rate edges features corpus: $row)}" >> "$rf"; return 0; fi
         rep=0; once=0
         for c in $crashes; do
           [ -f "$c" ] || continue
@@ -170,10 +172,38 @@ for part in $parts; do
           else rep=$((rep + 1)); mkdir -p "$out/failures/$t"; cp "$c" "$c.replay.log" "$out/failures/$t/"; fi
         done
         if [ $rep -gt 0 ]; then
-          say "fuzz: $t: red: $rep inputs fail again on replay (failures/$t), $once did not"; red="$red${red:+ }$t"
-          echo "::error::fuzz target $t: $rep inputs fail again on replay (the job's artifact, failures/$t)"
-        else say "fuzz: $t: green: $once inputs failed once and not on replay (reported: $(echo "$crashes" | tr '\n' ' ' | cut -c1-200))"
-          echo "::warning::fuzz target $t: $once inputs failed once and passed on replay"; fi
+          echo "fuzz: $t: red: $rep inputs fail again on replay (failures/$t), $once did not" >> "$rf"
+          echo "$t" >> "$ef"
+          echo "::error::fuzz target $t: $rep inputs fail again on replay (the job's artifact, failures/$t)" >> "$af"
+        else echo "fuzz: $t: green: $once inputs failed once and not on replay (reported: $(echo "$crashes" | tr '\n' ' ' | cut -c1-200))" >> "$rf"
+          echo "::warning::fuzz target $t: $once inputs failed once and passed on replay" >> "$af"; fi
+      }
+      idx=0; active=""
+      for t in $ts; do
+        while [ "$(echo "$active" | wc -w)" -ge "$fjobs" ]; do
+          next=""
+          for p in $active; do
+            if kill -0 "$p" 2> /dev/null; then next="$next $p"; else wait "$p" 2> /dev/null || true; fi
+          done
+          active=$next
+          [ "$(echo "$active" | wc -w)" -ge "$fjobs" ] && sleep 1
+        done
+        idx=$((idx + 1))
+        if [ "$(left)" -lt 60 ]; then
+          echo "fuzz: $t not run (the budget is spent)" > "$out/fuzz/res-$idx.sum"
+          continue
+        fi
+        s=$fsecs; [ "$s" -gt "$(left)" ] && s=$(( $(left) - 30 ))
+        run_fuzz_one "$idx" "$t" "$s" &
+        active="$active $!"
+      done
+      for p in $active; do wait "$p" 2> /dev/null || true; done
+      i=1
+      while [ "$i" -le "$idx" ]; do
+        [ -f "$out/fuzz/res-$i.sum" ] && while IFS= read -r ln; do say "$ln"; done < "$out/fuzz/res-$i.sum"
+        [ -s "$out/fuzz/res-$i.red" ] && red="$red${red:+ }$(tr '\n' ' ' < "$out/fuzz/res-$i.red" | sed 's/ $//')"
+        [ -s "$out/fuzz/res-$i.ann" ] && cat "$out/fuzz/res-$i.ann"
+        i=$((i + 1))
       done ;;
     mutants)
       python3 -I tools/checker-mutants.py sites . > "$out/sites.tsv" 2> "$out/sites.err" || { say "mutants: red (the sites could not be listed: sites.err)"; red="$red${red:+ }mutants"; continue; }
@@ -182,7 +212,7 @@ for part in $parts; do
         { for (i = 1; i <= k; i++) if ($2 == f[i] && $3 >= s[i] && $3 < s[i] + n[i]) { print $1; break } }' "$out/lines.txt" "$out/sites.tsv" > "$out/mutant-sites.txt"
       ns=$(wc -l < "$out/mutant-sites.txt")
       if [ "$ns" -eq 0 ]; then say "mutants: no refusal site on the change's lines"; continue; fi
-      share 50
+      case " $parts " in *" plants "*) share 50 ;; *) share 100 ;; esac
       [ "$(left)" -ge 300 ] || { say "mutants: $ns sites on the change's lines not run (the budget is spent)"; continue; }
       # The mutant compiler's copy of the checkout lies outside it (OUT may be
       # inside, and the copy would hold itself): RUNNER_TEMP on CI, else
@@ -203,10 +233,11 @@ for part in $parts; do
         tl="$tl $tf"
         { for cf in compiler/checker.av compiler/checker/*.av; do printf '%s\t1-%s\n' "$cf" "$(wc -l < "$cf")"; done; } > "$map/hits/$(basename "$tf" .av).tsv"
       done
-      for sid in $(cat "$out/mutant-sites.txt"); do
-        [ "$(left)" -ge 60 ] || { say "mutants: site $sid not run (the budget is spent)"; continue; }
-        timeout -k 10 "$(left)" python3 -I tools/checker-mutants.py run "$m" "$map" --jobs 1 --sites "$sid-$sid" < /dev/null >> "$out/mutants-run.log" 2>&1
-      done
+      mjobs=2; [ "$jobs" -lt 2 ] && mjobs=1
+      slist=$(tr '\n' ',' < "$out/mutant-sites.txt" | sed 's/,$//')
+      if [ "$(left)" -ge 60 ]; then
+        timeout -k 10 "$(left)" python3 -I tools/checker-mutants.py run "$m" "$map" --jobs "$mjobs" --until "$(left)" --sites "$slist" < /dev/null >> "$out/mutants-run.log" 2>&1 || true
+      fi
       cp "$m/results.tsv" "$out/mutants.tsv" 2> /dev/null
       killed=$(awk -F'\t' '$0 ~ /killed/' "$m/results.tsv" 2> /dev/null | wc -l)
       surv=$(awk -F'\t' '$0 ~ /survived/ { print $1 }' "$m/results.tsv" 2> /dev/null | tr '\n' ' ')

@@ -28,7 +28,12 @@ sh runtime/build.sh
 end
 
 part "Build the bundled re2c"
-sh .github/runner-speed.sh bin/re2c
+if [ -x bin/re2c ]; then
+  sh .github/runner-env.sh
+  echo "re2c: restored from cache (bin/re2c)"
+else
+  sh .github/runner-speed.sh bin/re2c
+fi
 end
 
 part "Download the $AVANT_SEED_VERSION compiler"

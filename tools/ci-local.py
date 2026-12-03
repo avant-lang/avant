@@ -56,6 +56,8 @@ def lookup(name, ctx, env):
         return env.get(name[4:], "")
     if name.startswith("secrets.") or name == "github.token":
         return ""
+    if name == "runner.temp":
+        return "/home/runner/work/_temp"
     if name in ctx:
         return ctx[name]
     if name.startswith("github."):
@@ -173,6 +175,15 @@ def main(argv):
                     path = with_["path"]
                     var = "ci_out_%s_cache_hit" % sid if sid else "ci_cache_unused"
                     body = "ci_cache_step %s %s %s" % (shlex.quote(path), key, var)
+                elif act == "actions/cache/restore":
+                    key = hashlib.sha256(with_["key"].encode()).hexdigest()[:16]
+                    path = with_["path"]
+                    var = "ci_out_%s_cache_hit" % sid if sid else "ci_cache_unused"
+                    body = "ci_cache_restore %s %s %s" % (shlex.quote(path), key, var)
+                elif act == "actions/cache/save":
+                    key = hashlib.sha256(with_["key"].encode()).hexdigest()[:16]
+                    path = with_["path"]
+                    body = "ci_cache_save %s %s" % (shlex.quote(path), key)
                 elif act == "actions/upload-artifact":
                     paths = " ".join(shlex.quote(p) for p in str(with_.get("path", "")).split() if p)
                     body = "ci_upload %s %s" % (shlex.quote(with_["name"]), paths)
@@ -193,10 +204,16 @@ def main(argv):
         sys.stderr.write("ci-local.py: %s: job %s: cannot rehearse %s\n" % (wf_path, job_name, e))
         return 2
     helpers = [
-        '# actions/cache: restore PATH from /ci/cache/KEY, and save it there when the job ends green',
-        'ci_cache_step() { local p=$1 k=$2 v=$3; if [ -d "/ci/cache/$k" ] && [ -n "$(ls -A "/ci/cache/$k" 2> /dev/null)" ]; then',
+        '# actions/cache: restore PATH (dir or file) from /ci/cache/KEY, and save it there',
+        'ci_cache_restore() { local p=$1 k=$2 v=$3; if [ -f "/ci/cache/$k.file" ]; then',
+        '  mkdir -p "$(dirname "$p")" && cp -a "/ci/cache/$k.file" "$p" && eval "$v=true" && echo "ci-local: cache $k restored file to $p";',
+        '  elif [ -d "/ci/cache/$k" ] && [ -n "$(ls -A "/ci/cache/$k" 2> /dev/null)" ]; then',
         '  sudo mkdir -p "$p" && sudo chown "$(id -u):$(id -g)" "$p" && cp -a "/ci/cache/$k/." "$p/" && eval "$v=true" && echo "ci-local: cache $k restored to $p";',
-        '  else eval "$v=false"; echo "ci-local: cache $k missed"; ci_saves+=("[ \\"\\$ci_failed\\" = 0 ] && mkdir -p /ci/cache/$k && cp -a $p/. /ci/cache/$k/ && echo ci-local: cache $k saved"); fi; }',
+        '  else eval "$v=false"; echo "ci-local: cache $k missed"; fi; }',
+        'ci_cache_save() { local p=$1 k=$2; if [ -f "$p" ]; then cp -a "$p" "/ci/cache/$k.file" && echo "ci-local: cache $k saved file";',
+        '  elif [ -d "$p" ]; then mkdir -p "/ci/cache/$k" && cp -a "$p/." "/ci/cache/$k/" && echo "ci-local: cache $k saved"; fi; }',
+        'ci_cache_step() { local p=$1 k=$2 v=$3; ci_cache_restore "$p" "$k" "$v"; if [ "$(eval echo \\$$v)" != "true" ]; then',
+        '  ci_saves+=("[ \\"\\$ci_failed\\" = 0 ] && ci_cache_save $p $k"); fi; }',
         'ci_upload() { local n=$1 p; shift; mkdir -p "/ci/artifacts/$n"; for p in "$@"; do [ -e "$p" ] || { echo "ci-local: no $p to upload" >&2; return 1; }; cp -a --parents "$p" "/ci/artifacts/$n/"; done; }',
         'ci_download() { local n=$1 p=$2 f; [ -d "/ci/artifacts/$n" ] || { echo "ci-local: no artifact $n" >&2; return 1; }; mkdir -p "$p";',
         '  find "/ci/artifacts/$n" -type f | while IFS= read -r f; do cp -a "$f" "$p/"; done; }',

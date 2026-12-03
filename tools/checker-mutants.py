@@ -357,7 +357,7 @@ def run_test(work, test, site, limit, logdir, stop_at=None):
 
 
 def cmd_run(out, mp, args):
-    jobs, until, rng, also = 2, None, None, []
+    jobs, until, want_sites, also = 2, None, None, []
     i = 0
     while i < len(args):
         if args[i] == "--jobs":
@@ -365,7 +365,15 @@ def cmd_run(out, mp, args):
         elif args[i] == "--until":
             until = float(args[i + 1]); i += 2
         elif args[i] == "--sites":
-            a, _, b = args[i + 1].partition("-"); rng = (int(a), int(b or a)); i += 2
+            want_sites = set()
+            for part in args[i + 1].split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                a, _, b = part.partition("-")
+                for k in range(int(a), int(b or a) + 1):
+                    want_sites.add(k)
+            i += 2
         elif args[i] == "--also":
             also.append(args[i + 1]); i += 2
         else:
@@ -412,7 +420,7 @@ def cmd_run(out, mp, args):
     bad = set()
     plan = []
     for n, f, line, form, text in sites:
-        if rng and not (rng[0] <= n <= rng[1]):
+        if want_sites is not None and n not in want_sites:
             continue
         ml, span = carriers[f](line)
         ts = tests_for(hits, f, ml, span) + [t for t in also]

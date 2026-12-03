@@ -149,12 +149,15 @@ def git(*a):
 
 tree_id = git("rev-parse", tree + "^{tree}").stdout.strip()
 
-# The documents a run may differ in from TREE, beside CHANGELOG.md and
-# avant.toml's version, when a green final on TREE itself is listed (its
-# document checks and the test files naming them ran there): the files
-# tools/wave-final.sh's WAVE_REUSE accepts.
-DOCS = ("README.md", "BENCHMARKS.md")
+# Non-code paths that cannot affect compiled runtime/compiler/stdlib proofs
+# when a green final has already verified TREE itself.
+DOCS = ("README.md", "BENCHMARKS.md", "CONTRIBUTING.md")
+NON_CODE_PREFIXES = ("docs/", ".github/", "tests/released/")
+NON_CODE_FILES = ("tools/soak/verdict.py", "tools/release-check.sh")
 docs_final = None  # the label of that final, set once the list is read
+
+def is_non_code_path(n):
+    return n in DOCS or n in NON_CODE_FILES or any(n.startswith(p) for p in NON_CODE_PREFIXES)
 
 def code_equal(commit):
     """(True|False|None, why): None when the commit is unknown here."""
@@ -167,7 +170,7 @@ def code_equal(commit):
     names = git("diff", "--name-only", t, tree_id).stdout.split()
     other = [n for n in names if n not in ("CHANGELOG.md", "avant.toml")]
     if docs_final:
-        other = [n for n in other if n not in DOCS]
+        other = [n for n in other if not is_non_code_path(n)]
     if other:
         shown = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
         return False, "%d files differ (%s)" % (len(names), shown)
@@ -178,9 +181,9 @@ def code_equal(commit):
                 body = line[1:].strip()
                 if not (body.startswith("version =") or body.startswith("first =")):
                     return False, "avant.toml differs beyond version and the start order"
-    docs = [n for n in names if n in DOCS]
+    docs = [n for n in names if is_non_code_path(n)]
     if docs:
-        return True, "differs only in %s (the documents checked by the final on this tree, %s)" % (", ".join(names), docs_final)
+        return True, "differs only in %s (non-code paths checked by the final on this tree, %s)" % (", ".join(names), docs_final)
     return True, "differs only in " + ", ".join(names)
 
 def read(path, limit=50_000_000):

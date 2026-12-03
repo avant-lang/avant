@@ -1164,19 +1164,15 @@ fn usage_props(f: FileRun): String {
 // first <testsuite> (unchanged when it has none, or only an empty one).
 fn with_props(text: String, props: String): String {
   key = "<testsuite "
-  i = 0
-  while i + key.size <= text.size {
-    if text[i..i + key.size] == key {
-      j = i + key.size
-      while j < text.size && text[j] != 62 {
-        j += 1
-      }
-      if j >= text.size || text[j - 1] == 47 {
-        return text
-      }
-      return "${text[..j + 1]}${props}${text[j + 1..]}"
+  if at = text.index_of(key, 0) {
+    j = at + key.size
+    while j < text.size && text[j] != 62 {
+      j += 1
     }
-    i += 1
+    if j >= text.size || text[j - 1] == 47 {
+      return text
+    }
+    return "${text[..j + 1]}${props}${text[j + 1..]}"
   }
   text
 }
@@ -1230,11 +1226,15 @@ fn write_junit(path: String, files: Array(FileRun)) {
       }
       continue
     }
-    fragtext = ""
+    frag_buf = Buf.new()
     for frag in f.frags {
-      fragtext = append_text(fragtext, read_text(frag))
+      t = read_text(frag)
+      if t.size > 0 {
+        frag_buf.push_str(t)
+      }
       rm_file(frag)
     }
+    fragtext = frag_buf.to_s()
     frag_bad = 0
     if fragtext.size > 0 {
       if f.procs > 0 {
@@ -1596,6 +1596,9 @@ pub fn driver_test(args: Array(String)) {
         pool.push(file)
       }
     }
+    // Order heaviest files ([test] first) before dealing across shards
+    // so expensive files are spread evenly instead of clustering in one slice.
+    pool = order_first(pool, first_abs)
     picked: Array(FileRun) = []
     for fx in 0..pool.size {
       if fx % cnt == idx - 1 {

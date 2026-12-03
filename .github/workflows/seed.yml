@@ -68,8 +68,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors
         run: bash .github/setup-apt-mirrors.sh
@@ -91,9 +98,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -101,6 +108,13 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
       - name: Toolchain versions
         run: |
@@ -198,8 +212,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -209,9 +230,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -219,6 +240,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -245,8 +279,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -256,9 +297,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -266,6 +307,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -294,8 +348,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -305,9 +366,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -315,6 +376,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -346,8 +420,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -357,9 +438,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -367,6 +448,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -396,8 +490,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -407,9 +508,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -417,6 +518,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -440,8 +554,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -451,9 +572,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -461,6 +582,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -484,8 +618,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -495,9 +636,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -505,6 +646,19 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
 
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
@@ -531,8 +685,15 @@ jobs:
     env:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
+      AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -542,9 +703,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -552,6 +713,13 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
       - name: Cache Intel SDE 10.13.1
         id: sde
@@ -566,12 +734,20 @@ jobs:
           sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/intel-sde-10.13.1
           bash .github/install-sde.sh /opt/intel-sde-10.13.1
 
+      - name: Cache bundled re2c
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin/re2c
+          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
+
       - name: The runtime, re2c, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: The v4 code under Intel SDE
         env:
           V4_SDE: /opt/intel-sde-10.13.1/sde64
+        env:
+          INSTRUMENTS_JOBS: "4"
         run: sh tools/instruments.sh ci-out v4
 
       - name: Upload the output
