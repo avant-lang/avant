@@ -122,7 +122,16 @@ pub class Channel(T) {
   }
 
   pub fn try_send(value: T): Bool {
-    self.send(value, 0)
+    avant_gate_lock(gate)
+    ok = false
+    if cap > 0 && count < cap && !closed {
+      slots[(head + count) % cap] = value
+      self.count = count + 1
+      avant_gate_broadcast(gate)
+      ok = true
+    }
+    avant_gate_unlock(gate)
+    ok
   }
 
   pub fn recv(timeout_ms: Int = -1): T? {

@@ -405,7 +405,7 @@ fn cases: Array(JCase) {
   xs.push(refused("no-type", pre + "fn main {\n  if p = json.decode(\"{}\") {\n    puts(1)\n  }\n}\n", "json.decode takes the text and the type to read: json.decode(text, Point)", "3:14"))
   xs.push(refused("named", pre + "struct P {\n  pub a: Int\n}\nfn main {\n  if p = json.decode(\"{}\", P, strict: true) {\n    puts(p.a)\n  }\n}\n", "json.decode has no parameter named strict", "6:39"))
   xs.push(refused("int-keys", pre + "fn main {\n  if h = json.decode(\"{}\", Hash(Int, String)) {\n    puts(h.size)\n  }\n}\n", "has Int keys; a JSON object's names are Strings", "3:28"))
-  xs.push(refused("union", pre + "struct U {\n  pub u: Int | String\n}\nfn main {\n  if v = json.decode(\"{}\", U) {\n    puts(1)\n  }\n}\n", "json.decode cannot read U.u: Int | String is a union", "6:28"))
+  xs.push(refused("union", pre + "struct U {\n  pub u: Array(Int) | Array(String)\n}\nfn main {\n  if v = json.decode(\"{}\", U) {\n    puts(1)\n  }\n}\n", "json.decode cannot read U.u: Array(Int) | Array(String) is a union with two members of the same JSON kind", "6:28"))
   xs.push(refused("encode-fn", pre + "struct F {\n  pub f: fn(Int): Int\n}\nfn main {\n  g = F { f: (x) { x } }\n  puts(json.encode(g))\n}\n", "json.encode cannot write F.f:", "7:20"))
   xs.push(refused("builder-read", pre + "struct B {\n  pub b: json.JsonBuilder\n}\nfn main {\n  if v = json.decode(\"{}\", B) {\n    puts(1)\n  }\n}\n", "a json.JsonBuilder writes JSON; it is not read from it", "6:28"))
   xs.push(refused("encode-args", pre + "fn main {\n  puts(json.encode(1, 2))\n}\n", "json.encode takes one value: json.encode(value)", "3:12"))
