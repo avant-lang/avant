@@ -5,7 +5,7 @@ dir="$root/bench/sqlite"
 out="${SQLITE_BENCH_OUT:-/tmp/avant-bench-sqlite}"
 mkdir -p "$out"
 avant="${AVANT_COMPILER:-$root/bin/avant-c-release}"
-sq_obj="$root/runtime/build/sqlite3_amalg.o"
+sq_obj="$root/runtime/build/sqlite_cache/sqlite3_amalg.o"
 sq_inc="$root/runtime/third_party/sqlite"
 
 ar rcs "$out/libsqlite3.a" "$sq_obj"

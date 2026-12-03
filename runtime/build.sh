@@ -266,7 +266,10 @@ rm -rf "$zl_out" "$out/avant_zlib_own.o"
 # compiled with SQLITE_THREADSAFE=1 and SQLITE_OMIT_LOAD_EXTENSION=1,
 # folded into avant_sqlite.o with only avant_* symbols global.
 sq="$root/third_party/sqlite"
-sq_obj="$out/sqlite3_amalg.o"
+sq_dir="$out/sqlite_cache"
+mkdir -p "$sq_dir"
+sq_obj="$sq_dir/sqlite3_amalg.o"
+rm -f "$out/sqlite3_amalg.o"
 if [ ! -f "$sq_obj" ] || [ "$sq/sqlite3.c" -nt "$sq_obj" ]; then
   "$cc" -c -O2 -pthread -fno-omit-frame-pointer $harden \
     -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
