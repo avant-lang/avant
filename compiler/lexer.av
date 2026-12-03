@@ -849,9 +849,226 @@ pub class Lexer {
     tokens
   }
 
+  pub fn read_multiline_body {
+    buf = Buf.new()
+    while true {
+      if self.at_end() {
+        fail_tok(self.here(), "unterminated string")
+        self.str_frag = ""
+        self.str_kind = 2
+        return
+      }
+      c = self.peek()
+      if c == '"' && self.peek_at(1) == '"' && self.peek_at(2) == '"' {
+        self.bump()
+        self.bump()
+        self.bump()
+        self.str_frag = intern_str(buf.to_s())
+        self.str_kind = 0
+        return
+      }
+      if c == 13 && self.peek_next() == 10 {
+        self.bump()
+        self.bump()
+        buf.push_byte(10)
+        continue
+      }
+      if c == 92 {
+        self.bump()
+        mark = self.err_count()
+        e = self.read_escape(34)
+        if new_err_since(mark) {
+          self.str_frag = ""
+          self.str_kind = 2
+          return
+        }
+        if self.esc_code {
+          push_utf8(buf, e)
+        } else {
+          buf.push_byte(e)
+        }
+        continue
+      }
+      if c == '$' {
+        if self.peek_next() == '{' {
+          self.bump()
+          self.bump()
+          self.str_frag = intern_str(buf.to_s())
+          self.str_kind = 1
+          return
+        }
+        self.bump()
+        buf.push_byte(c)
+        continue
+      }
+      self.bump()
+      buf.push_byte(c)
+    }
+  }
+
+  pub fn dedent_fragment(s: String, dedent: Int, start_of_line: Bool): String {
+    if dedent <= 0 || s.size == 0 {
+      return s
+    }
+    buf = Buf.new()
+    at_line = start_of_line
+    i = 0
+    while i < s.size {
+      if at_line {
+        skipped = 0
+        while i < s.size && skipped < dedent && (s[i] == ' ' || s[i] == 9) {
+          i += 1
+          skipped += 1
+        }
+        at_line = false
+      }
+      if i < s.size {
+        c = s[i]
+        buf.push_byte(c)
+        if c == 10 {
+          at_line = true
+        }
+        i += 1
+      }
+    }
+    intern_str(buf.to_s())
+  }
+
+  pub fn closing_indent_of(s: String, allow_whole_line: Bool): Int {
+    i = s.size - 1
+    while i >= 0 && (s[i] == ' ' || s[i] == 9) {
+      i -= 1
+    }
+    if i >= 0 && s[i] == 10 {
+      return s.size - 1 - i
+    }
+    if i < 0 && allow_whole_line {
+      return s.size
+    }
+    -1
+  }
+
+  pub fn trim_closing_line(s: String, allow_whole_line: Bool): String {
+    i = s.size - 1
+    while i >= 0 && (s[i] == ' ' || s[i] == 9) {
+      i -= 1
+    }
+    if i >= 0 && s[i] == 10 {
+      return intern_str(s[..i])
+    }
+    if i < 0 && allow_whole_line {
+      return intern_str("")
+    }
+    s
+  }
+
+  pub fn lex_multiline_interpolation: Array(Token) {
+    tokens: Array(Token) = []
+    mark0 = self.err_count()
+    while true {
+      if new_err_since(mark0) {
+        return tokens
+      }
+      expr = self.lex_interp_expr()
+      if new_err_since(mark0) {
+        return tokens
+      }
+      self.read_multiline_body()
+      if new_err_since(mark0) {
+        return tokens
+      }
+      if self.str_kind == 0 {
+        tokens.concat(expr)
+        tokens.push(Token.new(tk_interp_close, self.here(), self.str_frag))
+        return tokens
+      }
+      if self.str_kind == 1 {
+        tokens.concat(expr)
+        tokens.push(Token.new(tk_interp_mid, self.here(), self.str_frag))
+      }
+    }
+    tokens
+  }
+
+  pub fn read_multiline_string_token(loc: Location): Token {
+    self.bump()
+    self.bump()
+    self.bump()
+    had_open_nl = false
+    if self.peek() == 13 && self.peek_next() == 10 {
+      self.bump()
+      self.bump()
+      had_open_nl = true
+    } else if self.peek() == 10 {
+      self.bump()
+      had_open_nl = true
+    }
+    mark = self.err_count()
+    self.read_multiline_body()
+    if new_err_since(mark) {
+      return Token.new(tk_eof, loc, "")
+    }
+    if self.str_kind == 0 {
+      raw = self.str_frag
+      dedent = closing_indent_of(raw, had_open_nl)
+      if dedent >= 0 {
+        trimmed = trim_closing_line(raw, had_open_nl)
+        return Token.new(tk_string, loc, dedent_fragment(trimmed, dedent, had_open_nl))
+      }
+      return Token.new(tk_string, loc, intern_str(raw))
+    }
+    if self.str_kind == 1 {
+      if self.interp_depth >= interp_limit() {
+        return self.interp_too_deep(loc)
+      }
+      first_frag = self.str_frag
+      self.interp_depth += 1
+      rest = self.lex_multiline_interpolation()
+      self.interp_depth -= 1
+      if new_err_since(mark) {
+        return Token.new(tk_eof, loc, "")
+      }
+      dedent = -1
+      if rest.size > 0 {
+        last = rest[rest.size - 1]
+        if last.kind == tk_interp_close {
+          dedent = closing_indent_of(last.value, false)
+        }
+      }
+      if dedent >= 0 {
+        first_frag = dedent_fragment(first_frag, dedent, had_open_nl)
+        nesting = 0
+        for i in 0..rest.size {
+          tk = rest[i]
+          if tk.kind == tk_interp_open {
+            nesting += 1
+          } else if tk.kind == tk_interp_close {
+            if nesting == 0 {
+              trimmed = trim_closing_line(tk.value, false)
+              rest[i] = Token.new(tk_interp_close, tk.loc, dedent_fragment(trimmed, dedent, false))
+            } else {
+              nesting -= 1
+            }
+          } else if tk.kind == tk_interp_mid && nesting == 0 {
+            rest[i] = Token.new(tk_interp_mid, tk.loc, dedent_fragment(tk.value, dedent, false))
+          }
+        }
+      }
+      first = Token.new(tk_interp_open, loc, intern_str(first_frag))
+      for tok in rest {
+        queue_push(tok)
+      }
+      return first
+    }
+    fail_tok(loc, "unterminated string")
+  }
+
   pub fn read_string_token(loc: Location): Token {
     if self.keep_comments {
       return read_string_token_format(loc)
+    }
+    if self.peek() == '"' && self.peek_at(1) == '"' && self.peek_at(2) == '"' {
+      return read_multiline_string_token(loc)
     }
     self.bump()
     mark = self.err_count()
@@ -1275,7 +1492,72 @@ pub class Lexer {
     Token.new(tk_comment, loc, raw)
   }
 
+  pub fn read_multiline_string_token_format(loc: Location): Token {
+    open_pos = self.pos
+    self.bump()
+    self.bump()
+    self.bump()
+    self.read_multiline_body()
+    if self.has_err() {
+      return Token.new(tk_eof, loc, "")
+    }
+    if self.str_kind == 0 {
+      raw = self.source.text[open_pos..self.pos]
+      return Token.new(tk_string, loc, raw)
+    }
+    if self.str_kind == 1 {
+      if self.interp_depth >= interp_limit() {
+        return self.interp_too_deep(loc)
+      }
+      raw_open = self.source.text[open_pos..self.pos]
+      self.interp_depth += 1
+      rest = self.lex_multiline_interpolation_format()
+      self.interp_depth -= 1
+      if self.has_err() {
+        return Token.new(tk_eof, loc, "")
+      }
+      for tok in rest {
+        queue_push(tok)
+      }
+      return Token.new(tk_interp_open, loc, raw_open)
+    }
+    fail_tok(loc, "unterminated string")
+  }
+
+  pub fn lex_multiline_interpolation_format: Array(Token) {
+    tokens: Array(Token) = []
+    while true {
+      if self.has_err() {
+        return tokens
+      }
+      expr = self.lex_interp_expr_format()
+      if self.has_err() {
+        return tokens
+      }
+      body_start = self.pos
+      self.read_multiline_body()
+      if self.has_err() {
+        return tokens
+      }
+      raw = self.source.text[body_start..self.pos]
+      tokens.concat(expr)
+      if self.str_kind == 0 {
+        tokens.push(Token.new(tk_interp_close, self.here(), raw))
+        return tokens
+      }
+      if self.str_kind == 1 {
+        tokens.push(Token.new(tk_interp_mid, self.here(), raw))
+      } else {
+        return tokens
+      }
+    }
+    tokens
+  }
+
   pub fn read_string_token_format(loc: Location): Token {
+    if self.peek() == '"' && self.peek_at(1) == '"' && self.peek_at(2) == '"' {
+      return read_multiline_string_token_format(loc)
+    }
     open_pos = self.pos
     self.bump()
     self.read_string_body()

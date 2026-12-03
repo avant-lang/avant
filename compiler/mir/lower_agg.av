@@ -522,6 +522,29 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     lw.lower_c_field_assign(st, t, ck)
     return
   }
+  if fty = lw.c_field_fn(t) {
+    // A C layout's function-pointer field stores a C callback thunk pointer
+    // or NULL (for nil).
+    if v = st.value {
+      p0 = lw.place_of(t)
+      if lw.failed() {
+        return
+      }
+      lw.at(st.loc)
+      b = lw.lw_b
+      if v.kind == ex_nil {
+        lw.store_place(p0, mt_ptr, b.c_null(mt_ptr))
+      } else {
+        cb = lw.cb_pointer(v, fty)
+        if lw.failed() {
+          return
+        }
+        lw.at(st.loc)
+        lw.store_place(p0, mt_ptr, cb)
+      }
+    }
+    return
+  }
   if et = lw.c_field_enum(t) {
     // A C layout's enum field is C's int.
     if v = st.value {
@@ -763,27 +786,34 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
   if lw.failed() {
     return b.c_i32(0)
   }
-  if e.callee == "send" && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && args.size == 1 {
+  if (e.callee == "send" || e.callee == "try_send") && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && (args.size == 1 || args.size == 2) {
     // What a send carries is the receiver's own: an Array is copied
-    // here, at every level of an array of arrays.
-    if at = args[0].ty, at.is_array() {
-      lw.at(args[0].loc)
-      ops[0] = lw.send_copy(ops[0], lw.ety(args[0]), at)
+    // here, at every level of an array of arrays; a const class or struct
+    // holding collections freezes them before crossing.
+    if at = args[0].ty {
+      if at.is_array() {
+        lw.at(args[0].loc)
+        ops[0] = lw.send_copy(ops[0], lw.ety(args[0]), at)
+      } else if mir_shareable_holds_collection(at) {
+        lw.at(args[0].loc)
+        sh = lw.hold(ops[0], lw.ety(args[0]))
+        lw.freeze_shareable(b.copy_local(sh), at, args[0].loc)
+        ops[0] = b.copy_local(sh)
+      }
     }
   }
   if rt.is_struct() && mir_is_http_server(rt) && mir_handler_method(e.callee) {
     // A handler runs on each of the server's loop threads at once: an
-    // Array it captures is frozen from its registration on, so a change
-    // through any path traps (the checker refuses one through the
-    // captured name).
+    // Array, Hash, or const class holding one that it captures is frozen
+    // from its registration on, so a change through any path traps.
     for a in args {
       if a.kind == ex_lambda {
         ci = 0
         while ci < a.cap_names.size && !lw.failed() {
           ct = a.cap_tys[ci]
-          if ct.is_array() || ct.is_hash() {
+          if mir_shareable_holds_collection(ct) {
             v = lw.capture_value(a.cap_names[ci], ct, a.loc)
-            lw.freeze_array(v, ct, a.loc)
+            lw.freeze_shareable(v, ct, a.loc)
           }
           ci += 1
         }
@@ -1214,7 +1244,7 @@ pub fn mir_handler_freezes(e: Expr): Bool {
     for a in e.args {
       if a.kind == ex_lambda {
         for ct in a.cap_tys {
-          if ct.is_array() || ct.is_hash() {
+          if mir_shareable_holds_collection(ct) {
             return true
           }
         }

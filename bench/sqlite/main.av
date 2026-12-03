@@ -1,0 +1,145 @@
+import std.sqlite
+import std.fs
+import std.process
+
+fn run_bench(wal_path: String): sqlite.SqliteError? {
+  t_total = now_us()
+
+  // 1. bulk_insert: 100,000 rows in a single transaction
+  db = sqlite.open(":memory:")?
+  if e = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, name TEXT, score REAL, data BLOB, note TEXT)") {
+    return e
+  }
+  t0 = now_us()
+  ins = db.prepare("INSERT INTO items (id, cat, name, score, data, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+  payload = "blob-payload-0123456789".bytes
+  if e = db.exec("BEGIN") {
+    return e
+  }
+  for i in 1..100001 {
+    _ = ins.bind_int(1, i)
+    _ = ins.bind_int(2, i % 17)
+    _ = ins.bind_text(3, "item-${i}")
+    _ = ins.bind_float(4, i.to_f() * 0.25)
+    _ = ins.bind_blob(5, payload)
+    if i % 3 == 0 {
+      _ = ins.bind_null(6)
+    } else {
+      _ = ins.bind_text(6, "note-${i % 100}")
+    }
+    _ = ins.step()?
+    _ = ins.reset()
+  }
+  if e = db.exec("COMMIT") {
+    return e
+  }
+  _ = ins.close()
+  t_bulk = now_us() - t0
+
+  // 2. point_lookup: 50,000 indexed PK lookups
+  t0 = now_us()
+  sel = db.prepare("SELECT id, cat, name, score, data, note FROM items WHERE id = ?1")?
+  checksum = 0
+  for i in 0..50000 {
+    key = ((i * 2654435761) & 0x7fffffff) % 100000 + 1
+    _ = sel.bind_int(1, key)
+    if sel.step()? {
+      checksum = checksum &+ sel.col_int(0) &+ sel.col_int(1) &+ sel.col_text(2).size &+ sel.col_float(3).to_i() &+ sel.col_blob(4).size
+      if !sel.is_null(5) {
+        checksum = checksum &+ sel.col_text(5).size
+      }
+    }
+    _ = sel.reset()
+  }
+  _ = sel.close()
+  t_lookup = now_us() - t0
+
+  // 3. full_scan: 100,000-row sequential scan reading all columns
+  t0 = now_us()
+  scan = db.prepare("SELECT id, cat, name, score, data, note FROM items")?
+  rows = 0
+  while scan.step()? {
+    rows += 1
+    checksum = checksum &+ scan.col_int(0) &+ scan.col_int(1) &+ scan.col_text(2).size &+ scan.col_float(3).to_i() &+ scan.col_blob(4).size
+    if !scan.is_null(5) {
+      checksum = checksum &+ scan.col_text(5).size
+    }
+  }
+  _ = scan.close()
+  t_scan = now_us() - t0
+
+  // 4. update_tx: 20,000 updates + constraint rollback
+  t0 = now_us()
+  upd = db.prepare("UPDATE items SET score = ?1 WHERE id = ?2")?
+  if e = db.exec("BEGIN") {
+    return e
+  }
+  for i in 1..20001 {
+    _ = upd.bind_float(1, i.to_f() * 0.5)
+    _ = upd.bind_int(2, i)
+    _ = upd.step()?
+    _ = upd.reset()
+  }
+  if e = db.exec("COMMIT") {
+    return e
+  }
+  _ = upd.close()
+  rb_err = db.transaction(() {
+    if e = db.exec("INSERT INTO items (id, cat, name, score, data, note) VALUES (200001, 1, 'tmp', 1.0, X'01', NULL)") {
+      return e
+    }
+    db.exec("INSERT INTO items (id, cat, name, score, data, note) VALUES (1, 1, 'dup', 1.0, X'01', NULL)")
+  })
+  if _ = rb_err {
+    checksum = checksum &+ 1
+  }
+  cnt = db.prepare("SELECT COUNT(*) FROM items")?
+  if cnt.step()? {
+    checksum = checksum &+ cnt.col_int(0)
+  }
+  _ = cnt.close()
+  _ = db.close()
+  t_upd = now_us() - t0
+
+  // 5. wal_file: file-backed WAL DB, 10,000 inserts + scan
+  t0 = now_us()
+  wdb = sqlite.open(wal_path)?
+  _ = wdb.busy_timeout(2000)
+  _ = wdb.exec("PRAGMA journal_mode=WAL")
+  _ = wdb.exec("PRAGMA synchronous=NORMAL")
+  _ = wdb.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT, val INTEGER)")
+  wins = wdb.prepare("INSERT INTO logs (id, msg, val) VALUES (?1, ?2, ?3)")?
+  _ = wdb.exec("BEGIN")
+  for i in 1..10001 {
+    _ = wins.bind_int(1, i)
+    _ = wins.bind_text(2, "log-entry-${i}")
+    _ = wins.bind_int(3, i * 3)
+    _ = wins.step()?
+    _ = wins.reset()
+  }
+  _ = wdb.exec("COMMIT")
+  _ = wins.close()
+  wscan = wdb.prepare("SELECT id, msg, val FROM logs")?
+  while wscan.step()? {
+    checksum = checksum &+ wscan.col_int(0) &+ wscan.col_text(1).size &+ wscan.col_int(2)
+  }
+  _ = wscan.close()
+  _ = wdb.close()
+  t_wal = now_us() - t0
+
+  total = now_us() - t_total
+  puts("checksum=${checksum} rows=${rows} bulk_ms=${t_bulk / 1000} lookup_ms=${t_lookup / 1000} scan_ms=${t_scan / 1000} upd_ms=${t_upd / 1000} wal_ms=${t_wal / 1000} total_ms=${total / 1000}")
+  nil
+}
+
+fn main: Int {
+  args = process.args()
+  path = if args.size > 1 { args[1] } else { "/tmp/bench_sqlite_avant.db" }
+  _ = fs.delete(path)
+  if e = run_bench(path) {
+    eputs("sqlite bench error: ${e.message()}")
+    return 1
+  }
+  _ = fs.delete(path)
+  0
+}

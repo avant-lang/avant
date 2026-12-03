@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O2 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -261,6 +261,32 @@ par_wait
 ld -r -o "$out/avant_zlib.o" "$out/avant_zlib_own.o" "$zl_out"/*.o
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_zlib.o"
 rm -rf "$zl_out" "$out/avant_zlib_own.o"
+
+# SQLite amalgamation, vendored at the pin in third_party/sqlite/PIN:
+# compiled with SQLITE_THREADSAFE=1 and SQLITE_OMIT_LOAD_EXTENSION=1,
+# folded into avant_sqlite.o with only avant_* symbols global.
+sq="$root/third_party/sqlite"
+sq_dir="$out/sqlite_cache"
+mkdir -p "$sq_dir"
+sq_obj="$sq_dir/sqlite3_amalg.o"
+rm -f "$out/sqlite3_amalg.o"
+if [ ! -f "$sq_obj" ] || [ "$sq/sqlite3.c" -nt "$sq_obj" ]; then
+  "$cc" -c -O2 -pthread -fno-omit-frame-pointer $harden \
+    -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
+    -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+    -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare \
+    -I"$sq" -o "$sq_obj" "$sq/sqlite3.c"
+fi
+"$cc" -c $cflags -I"$sq" -o "$out/avant_sqlite_own.o" "$root/avant_sqlite.c"
+ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
+rm -f "$out/avant_sqlite_own.o"
+
+# OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
+# when a program imports std.tls.
+if [ -f /usr/include/openssl/ssl.h ]; then
+  "$cc" -c $cflags -o "$out/avant_ssl.o" "$root/avant_ssl.c"
+fi
 
 # PCRE2, vendored at the pin in third_party/pcre2/PIN: the 8-bit
 # library with JIT, configured as the system library std.regex linked

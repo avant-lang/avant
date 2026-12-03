@@ -259,6 +259,13 @@ pub class Checker {
   pub handle_tys: Array(Ty) = []
   pub handle_at: Array(Location) = []
   pub handle_what: Array(String) = []
+  // fn types that crossed a thread boundary (directly or inside a const
+  // class / struct / collection): every escaping lambda of such a type is
+  // verified to capture only shareable, non-reassigned values
+  // (checker/spawn.av check_shared_fns).
+  pub shared_fn_tys: Array(Ty) = []
+  pub shared_fn_at: Array(Location) = []
+  pub shared_fn_what: Array(String) = []
   pub lam_exprs: Array(Expr) = []
   pub lam_scopes: Array(Int) = []
   pub lambda_infer: Bool = false
@@ -1975,9 +1982,38 @@ pub class Checker {
       if reject_clayout_value(place, target.loc) {
         return
       }
-      got = check_expr_as(value, place)
-      if !ty_assignable(got, place) {
-        fail(value.loc, "cannot assign ${show_beside(got, place)} to ${show_beside(place, got)}")
+      c_fn_field = false
+      want_place = place
+      if target.kind == ex_field {
+        if tobj = target.object, tot = tobj.ty {
+          tlay = tot
+          if tot.is_ptr() {
+            if tin = tot.inner {
+              tlay = tin
+            }
+          }
+          if tlay.is_clayout() {
+            if place.is_fn() {
+              c_fn_field = true
+              want_place = ty_cb_view(place)
+            } else if place.is_nilable() && ty_without_nil(place).is_fn() {
+              c_fn_field = true
+              want_place = ty_nilable(ty_cb_view(ty_without_nil(place)))
+            }
+          }
+        }
+      }
+      got = check_expr_as(value, want_place)
+      if !ty_assignable(got, want_place) {
+        fail(value.loc, "cannot assign ${show_beside(got, want_place)} to ${show_beside(want_place, got)}")
+      } else if c_fn_field && value.kind != ex_nil {
+        if value.kind == ex_lambda {
+          if value.cap_names.size > 0 {
+            fail(value.loc, "C callback cannot capture ${value.cap_names[0]}")
+          }
+        } else if !value.fn_ref {
+          fail(value.loc, "C callback must be a function name or a lambda that captures nothing")
+        }
       }
       return
     }
@@ -3525,8 +3561,7 @@ pub class Checker {
         return ty_c_view(inner)
       }
       if inner.is_clayout() {
-        fail(expr.loc, "cannot index ${container.show()}: p[i] reads C scalars and pointers; a layout's fields are read through the pointer (p.x)")
-        return t_int()
+        return inner
       }
       fail(expr.loc, "cannot index ${container.show()}: it points to no elements Avant knows; give it a type first (p.as(UInt8))")
       return t_int()
@@ -3738,23 +3773,67 @@ pub class Checker {
     ty_array(elem)
   }
 
+  pub fn union_array_member(want: Ty): Ty? {
+    if want.is_array() {
+      return want
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      n = 0
+      for m in want.members {
+        if m.is_array() {
+          found = m
+          n += 1
+        }
+      }
+      if n == 1 {
+        return found
+      }
+    }
+    nil
+  }
+
+  pub fn union_hash_member(want: Ty): Ty? {
+    if want.is_hash() {
+      return want
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      n = 0
+      for m in want.members {
+        if m.is_hash() && !m.is_set() {
+          found = m
+          n += 1
+        }
+      }
+      if n == 1 {
+        return found
+      }
+    }
+    nil
+  }
+
   pub fn check_array_literal(expr: Expr, has_want: Bool, want: Ty): Ty {
     if has_want && want.is_set() && !type.ty_has_var(want) {
       return check_set_literal(expr, want)
     }
     if expr.elems.size == 0 {
-      if has_want && want.is_array() {
-        return want
+      if has_want {
+        if aw = union_array_member(want) {
+          return aw
+        }
       }
       fail(expr.loc, "empty array needs a type, e.g. xs: Array(Int) = []")
       return t_int()
     }
     elem_ty = t_int()
     forced = false
-    if has_want && want.is_array() {
-      if e = want.inner, !type.ty_has_var(e) {
-        elem_ty = e
-        forced = true
+    if has_want {
+      if aw = union_array_member(want) {
+        if e = aw.inner, !type.ty_has_var(e) {
+          elem_ty = e
+          forced = true
+        }
       }
     }
     // Without a declared element type the first element gives it, and is
@@ -3790,11 +3869,13 @@ pub class Checker {
         fail(expr.loc, empty_hash_for_set_text(want))
         return want
       }
-      if has_want && want.is_hash() {
-        if wk0 = want.key {
-          key_fns(wk0, expr.loc)
+      if has_want {
+        if hw = union_hash_member(want) {
+          if wk0 = hw.key {
+            key_fns(wk0, expr.loc)
+          }
+          return hw
         }
-        return want
       }
       fail(expr.loc, "an empty hash literal needs a type, e.g. h: Hash(String, Int) = [:]")
       return t_int()
@@ -3802,11 +3883,13 @@ pub class Checker {
     key = t_int()
     val = t_int()
     forced = false
-    if has_want && want.is_hash() {
-      if wk = want.key, wv = want.val, !type.ty_has_var(wk) && !type.ty_has_var(wv) {
-        key = wk
-        val = wv
-        forced = true
+    if has_want {
+      if hw = union_hash_member(want) {
+        if wk = hw.key, wv = hw.val, !type.ty_has_var(wk) && !type.ty_has_var(wv) {
+          key = wk
+          val = wv
+          forced = true
+        }
       }
     }
     if !forced {
@@ -5248,9 +5331,9 @@ pub class Checker {
         fail(expr.loc, nil_compare_text(r, right))
         return t_bool()
       }
-      // Two arrays, hashes, sets or optionals of one type
+      // Two arrays, hashes, sets, optionals or unions of one type
       // (checker/equality.av).
-      if left.same_as(right) && (left.is_array() || left.is_nilable() || left.is_hash() || left.is_set()) {
+      if left.same_as(right) && (left.is_array() || left.is_union() || left.is_hash() || left.is_set()) {
         seen: Array(String) = []
         missing = eq_missing(left, seen)
         if missing.size > 0 {
@@ -5411,7 +5494,7 @@ pub class Checker {
         }
         return true
       }
-      return c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "with" || c == "try_with" || c == "sort_by"
+      return c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "map" || c == "select" || c == "reject" || c == "reduce" || c == "flat_map" || c == "with" || c == "try_with" || c == "sort_by"
     }
     c == "spawn" || c == "Array.new"
   }
@@ -5696,7 +5779,7 @@ pub class Checker {
       return check_call(expr, has_want, want)
     }
     if recv.kind == ex_name {
-      if cdef = find_class_template(recv.ident, recv.mod_name), recv.mod_name.size > 0 || cdef.mod_name == self.current_module || !cdef.mod_name.starts_with("std.") {
+      if cdef = find_class_template(recv.ident, recv.mod_name), recv.mod_name.size > 0 || cdef.mod_name == self.current_module || !cdef.mod_name.starts_with("std.") || self.selected_from(self.current_module, cdef.mod_name, recv.ident) {
         if recv.type_args.size > 0 {
           tn = TypeName.new(recv.loc, recv.ident)
           tn.mod_name = recv.mod_name
@@ -5856,6 +5939,9 @@ pub class Checker {
         // (checker/guard.av).
         check_mutex_new(expr, ty)
       }
+      if is_sync_ty(ty, "Callback") {
+        check_callback_new(expr)
+      }
       return ty
     }
     shown = ty.show()
@@ -5925,7 +6011,12 @@ pub class Checker {
     if what == "Bytes" {
       res = t_bytes()
     }
-    if expr.args.size != 2 {
+    if what == "String" {
+      if expr.args.size != 1 && expr.args.size != 2 {
+        fail(expr.loc, "String.from_c takes a Ptr or a Ptr and a length: String.from_c(p) or String.from_c(p, n)")
+        return res
+      }
+    } else if expr.args.size != 2 {
       fail(expr.loc, "${what}.from_c takes a Ptr and a length: ${what}.from_c(p, n)")
       return res
     }
@@ -5937,9 +6028,11 @@ pub class Checker {
     if !ok {
       fail(expr.args[0].loc, "${what}.from_c reads C memory through a Ptr, got ${pt.show()}")
     }
-    nt = check_expr_as(expr.args[1], t_int())
-    if !nt.is_int() {
-      fail(expr.args[1].loc, "${what}.from_c's length must be Int, got ${nt.show()}")
+    if expr.args.size == 2 {
+      nt = check_expr_as(expr.args[1], t_int())
+      if !nt.is_int() {
+        fail(expr.args[1].loc, "${what}.from_c's length must be Int, got ${nt.show()}")
+      }
     }
     res
   }
@@ -6238,7 +6331,7 @@ pub class Checker {
     if recv.kind == ex_name && recv.type_args.size > 0 {
       if is_generic_template_in(recv.ident, recv.mod_name) {
         take_type_app(recv)
-        if expr.callee == "new" {
+        if expr.callee == "new" || (expr.callee == "from_ptr" && recv.ident == "Callback") {
         } else {
           fail(recv.loc, "${recv.ident} is a type")
           return t_int()
@@ -6310,6 +6403,26 @@ pub class Checker {
     }
     if expr.callee == "new" {
       return check_constructor(expr, recv, has_want, want)
+    }
+    if expr.callee == "from_ptr" && recv.kind == ex_name && recv.ident == "Callback" && recv.type_args.size == 1 {
+      tn = TypeName.new(recv.loc, recv.ident)
+      tn.mod_name = recv.mod_name
+      tn.args.concat(recv.type_args)
+      cb_ty = resolve_in_module(tn)
+      self.pull_resolve()
+      if is_sync_ty(cb_ty, "Callback") && cb_ty.ty_args.size == 1 {
+        recv.ty = cb_ty
+        if expr.args.size != 1 {
+          fail(expr.loc, "sync.Callback.from_ptr takes one Ptr(Void)")
+          return cb_ty.ty_args[0]
+        }
+        got = check_expr(expr.args[0])
+        if !got.is_ptr() {
+          fail(expr.args[0].loc, "sync.Callback.from_ptr expects a Ptr, got ${got.show()}")
+        }
+        expr.resolved = "sync.Callback.from_ptr"
+        return cb_ty.ty_args[0]
+      }
     }
     if recv.kind == ex_name && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
       if found = lookup(recv.ident) {
@@ -6506,7 +6619,7 @@ pub class Checker {
       return dispatch_method(expr, object, expected)
     }
     if object.is_agg() {
-      if expr.callee == "send" && is_sync_ty(object, "Channel") {
+      if (expr.callee == "send" || expr.callee == "try_send") && is_sync_ty(object, "Channel") {
         // What a send carries crosses a task (checker/guard.av).
         sent = dispatch_method(expr, object, expected)
         check_send(expr)
@@ -7395,6 +7508,11 @@ pub class Checker {
     if expr.callee == "avant_gate_wait" {
       is_gate = true
     }
+    if expr.callee == "avant_gate_wait_timeout" {
+      _ = check_expr_as(expr.args[0], t_uint64())
+      _ = check_expr_as(expr.args[1], t_int())
+      return t_bool()
+    }
     if expr.callee == "avant_gate_signal" {
       is_gate = true
     }
@@ -7406,6 +7524,14 @@ pub class Checker {
     }
     if expr.callee == "avant_gate_clear_poison" {
       is_gate = true
+    }
+    if expr.callee == "avant_callback_pin" || expr.callee == "avant_callback_unpin" {
+      _ = check_expr(expr.args[0])
+      return t_void()
+    }
+    if expr.callee == "avant_callback_ptr" {
+      _ = check_expr(expr.args[0])
+      return ty_ptr(t_void())
     }
     if is_gate {
       // The gate is a word in its object: std.sync passes the field,
@@ -7420,7 +7546,7 @@ pub class Checker {
   }
 
   pub fn is_gate_name(name: String): Bool {
-    name == "avant_gate_new" || name == "avant_gate_lock" || name == "avant_gate_unlock" || name == "avant_gate_wait" || name == "avant_gate_signal" || name == "avant_gate_broadcast" || name == "avant_gate_poisoned" || name == "avant_gate_clear_poison"
+    name == "avant_gate_new" || name == "avant_gate_lock" || name == "avant_gate_unlock" || name == "avant_gate_wait" || name == "avant_gate_wait_timeout" || name == "avant_gate_signal" || name == "avant_gate_broadcast" || name == "avant_gate_poisoned" || name == "avant_gate_clear_poison" || name == "avant_callback_pin" || name == "avant_callback_unpin" || name == "avant_callback_ptr"
   }
 
   pub fn check_join(expr: Expr, handle: Ty): Ty {

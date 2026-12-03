@@ -335,6 +335,7 @@ void *avant_bytes_code_points(const char *s);
 char *avant_str_from_code_point(avant_int cp);
 /* String.from_c(p, n), Bytes.from_c(p, n): N bytes of C memory copied. */
 char *avant_str_from_c(const void *p, avant_int n);
+char *avant_str_from_c_nul(const void *p);
 void *avant_bytes_to_buf(const char *s);
 
 void *avant_buf_new(avant_int cap);
@@ -815,10 +816,13 @@ uint64_t avant_gate_new(void);
 void avant_gate_lock(void *obj, uint64_t off);
 void avant_gate_unlock(void *obj, uint64_t off);
 void avant_gate_wait(void *obj, uint64_t off);
+int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms);
 void avant_gate_signal(void *obj, uint64_t off);
 void avant_gate_broadcast(void *obj, uint64_t off);
 int64_t avant_clock_ms(void);
 int64_t avant_clock_us(void);
+void *avant_callback_ptr(void *obj);
+void *avant_callback_from_ptr(void *p);
 
 void avant_io_init_argv(int32_t argc, void *argv);
 void *avant_argv(void);
@@ -915,6 +919,13 @@ char *avant_http_param_at(const char *data, const char *name, avant_int index);
 void avant_http_req_respond(void *req, avant_int status, const char *ctype,
                             const char *head, const char *body);
 void *avant_http_listen(const char *host, avant_int port, avant_int max_body, avant_int loops, avant_int max_message);
+void *avant_http_listen_unix(const char *path, avant_int max_body, avant_int max_message);
+void avant_http_prefork_arm_signals(void);
+avant_int avant_http_prefork_stopped(void);
+avant_int avant_http_fork_worker(void);
+avant_int avant_http_wait_any(int32_t *out_status);
+avant_int avant_http_kill_worker(avant_int pid, avant_int sig);
+void avant_http_exit_worker(avant_int code);
 avant_int avant_http_port(void *srv);
 avant_int avant_http_serve(void *srv, void *state, void *cb, void *ws_cb,
                            void *timer_cb);

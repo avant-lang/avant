@@ -49,6 +49,8 @@ pub class LlEmit {
   pub frame_align: Int = 8
   pub frame_desc: String = ""
   pub frame_maps: Array(String) = []
+  pub lazy_frame: Bool = false
+  pub addr_taken: Set(String) = Set(String).new()
   // Whether the function being emitted names each slot local's address
   // once, in its entry block (%sl<n>, an optimized build), instead of a
   // GEP at each use (local_addr).
@@ -510,10 +512,15 @@ pub class LlEmit {
           ty = mt.pointee
         }
       } else if pr.kind == mpk_field {
-        t = self.tmp()
-        line("${t} = getelementptr inbounds ${llt(ty)}, ptr ${ptr}, i32 0, i32 ${pr.field}")
-        ptr = t
-        off = self.ts.layouts[mt.layout].offsets[pr.field]
+        off = if self.ts.layouts[mt.layout].kind == mlk_cunion {
+          // C union: every member sits at offset 0.
+          0
+        } else {
+          t = self.tmp()
+          line("${t} = getelementptr inbounds ${llt(ty)}, ptr ${ptr}, i32 0, i32 ${pr.field}")
+          ptr = t
+          self.ts.layouts[mt.layout].offsets[pr.field]
+        }
         ty = self.ts.layouts[mt.layout].fields[pr.field]
         if pend == 2 {
           region = 2 + pr.field

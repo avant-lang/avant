@@ -590,7 +590,12 @@ pub class Parser {
       } else if k == tk_enum {
         program.structs.push(parse_enum(vis))
       } else if k == tk_const {
-        if c = parse_const(vis) {
+        if self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_class {
+          self.bump()
+          cdef = parse_class(vis)
+          cdef.is_const = true
+          program.classes.push(cdef)
+        } else if c = parse_const(vis) {
           program.consts.push(c)
         }
       } else if k == tk_class {
@@ -691,8 +696,37 @@ pub class Parser {
       buf.push_str(".")
       buf.push_str(next.value)
     }
-    self.import_names.push(buf.to_s())
-    ImportDecl.new(loc, buf.to_s())
+    mod_name = buf.to_s()
+    self.import_names.push(mod_name)
+    decl = ImportDecl.new(loc, mod_name)
+    if self.current().kind == tk_l_brace {
+      self.bump()
+      self.skip_newlines()
+      if self.current().kind == tk_r_brace {
+        fail(self.current().loc, "selective import needs at least one name")
+        self.bump()
+        return decl
+      }
+      while true {
+        item = expect(tk_ident)
+        if item.value.size > 0 {
+          decl.items.push(item.value)
+          decl.item_locs.push(item.loc)
+        }
+        self.skip_newlines()
+        if self.current().kind == tk_comma {
+          self.bump()
+          self.skip_newlines()
+          if self.current().kind == tk_r_brace {
+            break
+          }
+          continue
+        }
+        break
+      }
+      expect(tk_r_brace)
+    }
+    decl
   }
 
   // A type's qualifier as the whole module name: `time` in `time.Time`
@@ -1493,8 +1527,14 @@ pub class Parser {
         }
         expect(tk_r_brace)
         self.skip_newlines()
+      } else if self.current().kind == tk_ident && self.current().value == "union" && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
+        defn.layouts.push(self.parse_clayout_kind(vis, true))
+        if new_err_since(mark0) {
+          break
+        }
+        self.skip_newlines()
       } else if self.current().kind != tk_fun {
-        fail(self.current().loc, "inside lib, write fun, struct or enum")
+        fail(self.current().loc, "inside lib, write fun, struct, union or enum")
         break
       } else {
         defn.funs.push(self.parse_fun_decl())
@@ -1510,16 +1550,22 @@ pub class Parser {
   }
 
   pub fn parse_clayout(vis: Bool): CLayout {
-    loc = expect(tk_struct).loc
+    self.parse_clayout_kind(vis, false)
+  }
+
+  pub fn parse_clayout_kind(vis: Bool, is_union: Bool): CLayout {
+    loc = if is_union { expect(tk_ident).loc } else { expect(tk_struct).loc }
     name = expect(tk_ident).value
     if self.current().kind == tk_l_paren {
-      fail(self.current().loc, "lib structs take no type parameters")
+      what = if is_union { "lib unions" } else { "lib structs" }
+      fail(self.current().loc, "${what} take no type parameters")
     }
     self.skip_newlines()
     expect(tk_l_brace)
     self.skip_newlines()
     layout = CLayout.new(loc, name)
     layout.vis = vis
+    layout.is_union = is_union
     mark0 = self.err_count()
     while true {
       if self.current().kind == tk_r_brace {
@@ -2971,7 +3017,7 @@ pub class Parser {
   // Reported with the parentheses that fix it, and parsed as the
   // literal, so the block after it is read as written.
   pub fn misplaced_literal_ahead(name: String): Bool {
-    if self.allow_struct_lit || name.size == 0 || name[0] < 65 || name[0] > 90 || !self.struct_literal_ahead() {
+    if self.allow_struct_lit || name.size == 0 || name[0] < 65 || name[0] > 90 || !self.struct_literal_ahead(name) {
       return false
     }
     i = self.index + 1
@@ -3268,7 +3314,7 @@ pub class Parser {
               call.bare_name = field.loc
               cur = call
             } else if self.allow_struct_lit {
-              if self.struct_literal_ahead() {
+              if self.struct_literal_ahead(field.value) {
                 cur = parse_struct_literal(field, qual_of(cur))
               } else {
                 fa = Expr.new(ex_field, at)
@@ -3537,7 +3583,7 @@ pub class Parser {
     false
   }
 
-  pub fn struct_literal_ahead: Bool {
+  pub fn struct_literal_ahead(type_name: String): Bool {
     if self.current().kind != tk_l_brace {
       return false
     }
@@ -3567,7 +3613,16 @@ pub class Parser {
     if i >= self.tokens.size {
       return false
     }
-    self.tokens[i].kind == tk_colon
+    k = self.tokens[i].kind
+    if k == tk_colon {
+      return true
+    }
+    // Field punning (`Point { x, y }` or `Point { x }`): only after an
+    // uppercase type name so `foo { x }` remains a trailing block.
+    if (k == tk_comma || k == tk_r_brace) && type_name.size > 0 && type_name[0] >= 65 && type_name[0] <= 90 {
+      return true
+    }
+    false
   }
 
   pub fn parse_maybe_type_app(tok: Token, qual: String): Expr? {
@@ -3635,7 +3690,7 @@ pub class Parser {
     }
     if ahead.kind == tk_l_brace && self.allow_struct_lit {
       self.skip_newlines()
-      if self.struct_literal_ahead() {
+      if self.struct_literal_ahead(tok.value) {
         e = parse_struct_literal(tok, qual)
         e.type_args = args
         return e
@@ -3672,7 +3727,7 @@ pub class Parser {
       }
       return parse_call(tok)
     }
-    if self.allow_struct_lit && self.struct_literal_ahead() {
+    if self.allow_struct_lit && self.struct_literal_ahead(tok.value) {
       return parse_struct_literal(tok, "")
     }
     if misplaced_literal_ahead(tok.value) {
@@ -3976,9 +4031,14 @@ pub class Parser {
         break
       }
       field = expect(tk_ident)
-      expect(tk_colon)
-      self.skip_newlines()
-      value = self.parse_expr()
+      value = if match_tok(tk_colon) {
+        self.skip_newlines()
+        self.parse_expr()
+      } else {
+        id = Expr.new(ex_name, field.loc)
+        id.ident = field.value
+        id
+      }
       e.field_names.push(field.value)
       e.field_exprs.push(value)
       self.skip_newlines()

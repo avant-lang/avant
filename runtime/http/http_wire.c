@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <netinet/tcp.h>
 #include <linux/sockios.h>
 #include <stddef.h>
@@ -24,6 +25,7 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #ifdef LIBUS_USE_EPOLL
 #include <sys/timerfd.h>
 #endif

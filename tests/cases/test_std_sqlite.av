@@ -1,0 +1,229 @@
+import std.testing
+import std.sqlite
+
+fn is_ok(e: sqlite.SqliteError?): Bool {
+  if _ = e {
+    return false
+  }
+  true
+}
+
+fn check_crud(t: testing.Test): sqlite.SqliteError? {
+  db = sqlite.open(":memory:")?
+  t.check(is_ok(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, note TEXT)")), "create table")
+
+  ins = db.prepare("INSERT INTO items (name, score, raw, note) VALUES (?1, ?2, ?3, ?4)")?
+  t.check(is_ok(ins.bind_text(1, "alpha")), "bind text")
+  t.check(is_ok(ins.bind_float(2, 9.5)), "bind float")
+  t.check(is_ok(ins.bind_blob(3, "xyz".bytes)), "bind blob")
+  t.check(is_ok(ins.bind_null(4)), "bind null")
+  r1 = ins.step()?
+  t.check(!r1, "insert step returns false (done)")
+  t.check_eq(db.changes(), 1, "changes == 1")
+  t.check_eq(db.last_insert_rowid(), 1, "last_insert_rowid == 1")
+
+  t.check(is_ok(ins.reset()), "reset stmt")
+  t.check(is_ok(ins.bind_text(1, "beta")), "bind text 2")
+  t.check(is_ok(ins.bind_float(2, 4.25)), "bind float 2")
+  t.check(is_ok(ins.bind_blob(3, "bin\x00data".bytes)), "bind blob with nul")
+  t.check(is_ok(ins.bind_text(4, "has note")), "bind note 2")
+  _ = ins.step()?
+  t.check_eq(db.last_insert_rowid(), 2, "last_insert_rowid == 2")
+  t.check(is_ok(ins.close()), "close insert stmt")
+
+  sel = db.prepare("SELECT id, name, score, raw, note FROM items ORDER BY id")?
+  t.check_eq(sel.column_count(), 5, "column_count")
+  t.check_eq(sel.column_name(1), "name", "column_name(1)")
+
+  t.check(sel.step()?, "has row 1")
+  t.check_eq(sel.col_int(0), 1, "row 1 id")
+  t.check_eq(sel.col_text(1), "alpha", "row 1 name")
+  t.check_eq(sel.col_float(2), 9.5, "row 1 score")
+  t.check_eq(sel.col_blob(3).size, 3, "row 1 blob size")
+  t.check(sel.is_null(4), "row 1 note is null")
+
+  t.check(sel.step()?, "has row 2")
+  t.check_eq(sel.col_int(0), 2, "row 2 id")
+  t.check_eq(sel.col_text(1), "beta", "row 2 name")
+  t.check_eq(sel.col_float(2), 4.25, "row 2 score")
+  b2 = sel.col_blob(3)
+  t.check_eq(b2.size, 8, "row 2 blob preserves embedded NUL")
+  t.check(!sel.is_null(4), "row 2 note not null")
+  t.check_eq(sel.col_text(4), "has note", "row 2 note")
+
+  t.check(!sel.step()?, "no row 3")
+  t.check(is_ok(sel.close()), "close select stmt")
+  t.check(is_ok(sel.close()), "close stmt idempotent")
+  t.check(is_ok(db.close()), "close db")
+  t.check(is_ok(db.close()), "close db idempotent")
+  nil
+}
+
+fn check_tx(t: testing.Test): sqlite.SqliteError? {
+  db = sqlite.open(":memory:")?
+  _ = db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)")
+
+  err1 = db.transaction(() {
+    if e = db.exec("INSERT INTO kv VALUES ('a', 1)") {
+      return e
+    }
+    db.exec("INSERT INTO kv VALUES ('b', 2)")
+  })
+  t.check(is_ok(err1), "commit tx succeeds")
+
+  err2 = db.transaction(() {
+    if e = db.exec("INSERT INTO kv VALUES ('c', 3)") {
+      return e
+    }
+    // Trigger UNIQUE constraint violation to force rollback
+    db.exec("INSERT INTO kv VALUES ('a', 99)")
+  })
+  t.check(!is_ok(err2), "failing tx returns error")
+
+  q = db.prepare("SELECT COUNT(*) FROM kv")?
+  _ = q.step()?
+  t.check_eq(q.col_int(0), 2, "rollback preserved 2 rows only")
+  _ = q.close()
+  _ = db.close()
+  nil
+}
+
+fn worker_insert(path: String, worker_id: Int): Int {
+  if d = sqlite.open(path) {
+    _ = d.busy_timeout(2000)
+    if s = d.prepare("INSERT INTO logs (worker) VALUES (?1)") {
+      for i in 0..20 {
+        _ = s.bind_int(1, worker_id)
+        _ = s.step()
+        _ = s.reset()
+      }
+      _ = s.close()
+    }
+    _ = d.close()
+    return 20
+  }
+  0
+}
+
+fn check_wal_concurrent(t: testing.Test): sqlite.SqliteError? {
+  dir = t.temp_dir()
+  path = "${dir}/test.sqlite"
+  db = sqlite.open(path)?
+  _ = db.busy_timeout(2000)
+  _ = db.exec("PRAGMA journal_mode=WAL")
+  _ = db.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, worker INT)")
+  _ = db.close()
+
+  h1 = spawn { worker_insert(path, 1) }
+  h2 = spawn { worker_insert(path, 2) }
+  t.check_eq((h1.join() ?? 0) + (h2.join() ?? 0), 40, "both workers finished")
+
+  chk = sqlite.open(path)?
+  q = chk.prepare("SELECT COUNT(*) FROM logs")?
+  _ = q.step()?
+  t.check_eq(q.col_int(0), 40, "all 40 concurrent inserts persisted")
+  _ = q.close()
+  _ = chk.close()
+  nil
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("memory db CRUD, prepared statements, all types", () {
+    t.check(is_ok(check_crud(t)), "crud ok")
+    nil
+  })
+
+  t.test("transactions commit and rollback", () {
+    t.check(is_ok(check_tx(t)), "tx ok")
+    nil
+  })
+
+  t.test("file-backed WAL db with concurrent spawn tasks", () {
+    t.check(is_ok(check_wal_concurrent(t)), "wal concurrent ok")
+    nil
+  })
+
+  t.test("error paths, empty vs NULL, and closed-handle safety", () {
+    // Opening a path in a non-existent directory fails cleanly
+    bad_open = sqlite.open("/no_such_dir_avant_sqlite/sub/db.sqlite")
+    if _ = bad_open {
+      t.check(false, "open in missing dir should fail")
+    } else e {
+      t.check(e.code != 0 && e.message().size > 0, "open error has code and message")
+    }
+
+    if db = sqlite.open(":memory:") {
+      // Syntax error in exec & prepare
+      t.check(!is_ok(db.exec("NOT VALID SQL")), "bad exec returns error")
+      if _ = db.prepare("SELECT * FROM no_such_table") {
+        t.check(false, "bad prepare should fail")
+      } else e {
+        t.check(e.message().contains("no such table"), "prepare error message")
+      }
+
+      _ = db.exec("CREATE TABLE t (a TEXT, b BLOB)")
+      if st = db.prepare("INSERT INTO t (a, b) VALUES (?1, ?2)") {
+        // Out-of-range bind index returns error
+        t.check(!is_ok(st.bind_int(99, 1)), "out-of-range bind_int")
+        t.check(!is_ok(st.bind_float(99, 1.0)), "out-of-range bind_float")
+        t.check(!is_ok(st.bind_text(99, "x")), "out-of-range bind_text")
+        t.check(!is_ok(st.bind_blob(99, "x".bytes)), "out-of-range bind_blob")
+        t.check(!is_ok(st.bind_null(99)), "out-of-range bind_null")
+
+        // Empty string and empty blob are NOT NULL
+        t.check(is_ok(st.bind_text(1, "")), "bind empty text")
+        t.check(is_ok(st.bind_blob(2, "".bytes)), "bind empty blob")
+        _ = st.step()
+        _ = st.close()
+
+        // Closed statement returns clean errors / safe defaults
+        t.check(!is_ok(st.bind_null(1)), "closed stmt bind_null")
+        t.check(!is_ok(st.bind_int(1, 1)), "closed stmt bind_int")
+        t.check(!is_ok(st.bind_float(1, 1.0)), "closed stmt bind_float")
+        t.check(!is_ok(st.bind_text(1, "x")), "closed stmt bind_text")
+        t.check(!is_ok(st.bind_blob(1, "x".bytes)), "closed stmt bind_blob")
+        t.check(!is_ok(st.reset()), "closed stmt reset")
+        if _ = st.step() {
+          t.check(false, "closed stmt step should fail")
+        } else e {
+          t.check(e.code == 21, "closed stmt step error code")
+        }
+        t.check_eq(st.column_count(), 0, "closed stmt column_count")
+        t.check_eq(st.column_name(0), "", "closed stmt column_name")
+        t.check(st.is_null(0), "closed stmt is_null")
+        t.check_eq(st.col_int(0), 0, "closed stmt col_int")
+        t.check_eq(st.col_float(0), 0.0, "closed stmt col_float")
+        t.check_eq(st.col_text(0), "", "closed stmt col_text")
+        t.check_eq(st.col_blob(0).size, 0, "closed stmt col_blob")
+      }
+
+      if q = db.prepare("SELECT a, b FROM t") {
+        if has = q.step(), has {
+          t.check(!q.is_null(0), "empty string is not null")
+          t.check_eq(q.col_text(0), "", "empty string reads back empty")
+          t.check(!q.is_null(1), "empty blob is not null")
+          t.check_eq(q.col_blob(1).size, 0, "empty blob reads back size 0")
+        }
+        _ = q.close()
+      }
+
+      _ = db.close()
+      // Closed db returns clean errors / safe defaults
+      t.check(!is_ok(db.exec("SELECT 1")), "closed db exec")
+      t.check(!is_ok(db.busy_timeout(100)), "closed db busy_timeout")
+      t.check(!is_ok(db.transaction(() { nil })), "closed db transaction")
+      if _ = db.prepare("SELECT 1") {
+        t.check(false, "closed db prepare should fail")
+      } else e {
+        t.check(e.code == 21, "closed db prepare error code")
+      }
+      t.check_eq(db.changes(), 0, "closed db changes")
+      t.check_eq(db.last_insert_rowid(), 0, "closed db last_insert_rowid")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -56,6 +56,7 @@ pub const mlk_buf = 10
 // A C array inside a C layout (`T[N]`): N fields of its element type,
 // laid out as C's `T name[N]`, indexed by element.
 pub const mlk_carray = 11
+pub const mlk_cunion = 12
 
 pub fn mlk_name(k: Int): String {
   names = ["?", "struct", "class", "union", "fnval", "clayout", "record", "array", "elems", "hash", "buf", "carray"]
@@ -323,6 +324,29 @@ pub class MTypes {
     l.root_words = []
     off = 0
     al = 1
+    if l.kind == mlk_cunion {
+      max_sz = 0
+      for i, field in fields {
+        fa = align_of(field)
+        fsz = size_of(field)
+        l.fields.push(field)
+        if i < names.size {
+          l.names.push(names[i])
+        } else {
+          l.names.push("")
+        }
+        l.offsets.push(0)
+        if fa > al {
+          al = fa
+        }
+        if fsz > max_sz {
+          max_sz = fsz
+        }
+      }
+      l.align = al
+      l.size = mir_align_up(max_sz, al)
+      return
+    }
     for i, field in fields {
       fa = align_of(field)
       off = mir_align_up(off, fa)

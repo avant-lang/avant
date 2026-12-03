@@ -320,16 +320,32 @@ AvantHeader *gc_large_next(LargeIter *it) {
   return NULL;
 }
 
-void gc_los_spare_drop(void) {
-  size_t bytes;
-  if (!gc_heap.los_spare) {
-    return;
+static int gc_is_los_spare(const AvantHeader *h) {
+  int i;
+  for (i = 0; i < gc_heap.los_spare_n; i++) {
+    if (gc_heap.los_spares[i] == h) {
+      return 1;
+    }
   }
-  bytes = gc_large_bytes(gc_heap.los_spare);
-  give_run(gc_heap.los_spare);
-  gc_heap.los_spare = NULL;
-  gc_heap.heap_bytes -= bytes;
-  gc_heap.ctr.los.spare_dropped++;
+  return 0;
+}
+
+uint64_t gc_los_spare_total_bytes(void) {
+  return gc_heap.los_spare_bytes;
+}
+
+void gc_los_spare_drop(void) {
+  int i;
+  for (i = 0; i < gc_heap.los_spare_n; i++) {
+    AvantHeader *s = gc_heap.los_spares[i];
+    size_t bytes = gc_large_bytes(s);
+    give_run(s);
+    gc_heap.heap_bytes -= bytes;
+    gc_heap.ctr.los.spare_dropped++;
+    gc_heap.los_spares[i] = NULL;
+  }
+  gc_heap.los_spare_n = 0;
+  gc_heap.los_spare_bytes = 0;
 }
 
 /* keep_bytes leaves the allocation charged, for the spare slot. */
@@ -370,14 +386,17 @@ void gc_release_large(AvantHeader *h) {
    * zeroed again (take_run's dirty pages, the
    * spare's memset). */
   gc_poison(payload_of(h), (size_t)h->size);
+  size_t rbytes = gc_large_bytes(h);
   int cache = (h->flags & AVANT_FLAG_YOUNG) &&
-              h->type_id == AVANT_TYPE_BYTES &&
               (h->flags & AVANT_FLAG_PINNED) == 0 &&
-              gc_heap.los_spare == NULL && !gc_heap.set.verify;
+              gc_heap.los_spare_n < LOS_SPARE_MAX &&
+              gc_heap.los_spare_bytes + rbytes <= LOS_SPARE_BUDGET &&
+              !gc_heap.set.verify;
   account_large_gone(h, cache);
   if (cache) {
     start_bit_set(h, 0);
-    gc_heap.los_spare = h;
+    gc_heap.los_spares[gc_heap.los_spare_n++] = h;
+    gc_heap.los_spare_bytes += rbytes;
     gc_heap.ctr.los.spare_cached++;
   } else {
     free_run(h);
@@ -506,11 +525,24 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
    * scalar ones were), except a mature-allocating
    * thread's and with the nursery off. */
   int young = !gc_heap.set.nursery_off && !gc_thread.alloc_mature;
-  AvantHeader *h;
-  if (gc_heap.los_spare && gc_heap.los_spare->size != (uint32_t)payload) {
-    gc_los_spare_drop();
+  AvantHeader *h = NULL;
+  uint64_t want_pages = run_pages(payload);
+  int hit_idx = -1;
+  {
+    int si;
+    for (si = 0; si < gc_heap.los_spare_n; si++) {
+      if (run_pages((size_t)gc_heap.los_spares[si]->size) == want_pages) {
+        hit_idx = si;
+        break;
+      }
+    }
   }
-  if (gc_heap.set.heap_max && !gc_heap.los_spare && gc_heap.heap_bytes + bytes > gc_heap.set.heap_max) {
+  if (gc_heap.set.heap_max && hit_idx < 0 && gc_heap.heap_bytes + bytes > gc_heap.set.heap_max) {
+    if (gc_heap.los_spare_n > 0) {
+      gc_los_spare_drop();
+    }
+  }
+  if (gc_heap.set.heap_max && hit_idx < 0 && gc_heap.heap_bytes + bytes > gc_heap.set.heap_max) {
     if (gc_thread.nogc || gc_thread.hold) {
       /* Inside a no-GC region the allocation proceeds past the
        * limit and the collection runs after the region, unless the
@@ -547,10 +579,15 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
       gc_heap.ctr.los.mature_bytes += (uint64_t)bytes;
     }
   }
-  if (gc_heap.los_spare && gc_heap.los_spare->size == (uint32_t)payload) {
-    h = gc_heap.los_spare;
-    gc_heap.los_spare = NULL;
-    if (!gc_thread.los_nozero) {
+  if (hit_idx >= 0) {
+    h = gc_heap.los_spares[hit_idx];
+    gc_heap.los_spare_bytes -= gc_large_bytes(h);
+    gc_heap.los_spare_n--;
+    if (hit_idx < gc_heap.los_spare_n) {
+      gc_heap.los_spares[hit_idx] = gc_heap.los_spares[gc_heap.los_spare_n];
+    }
+    gc_heap.los_spares[gc_heap.los_spare_n] = NULL;
+    if (!gc_thread.los_nozero || type_id != AVANT_TYPE_BYTES) {
       memset(payload_of(h), 0, payload);
     }
     gc_heap.ctr.los.spare_hits++;
@@ -677,7 +714,7 @@ __attribute__((visibility("hidden"))) int avant_gc_large_trim(void *payload, uin
   }
   h = (AvantHeader *)payload - 1;
   if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) == (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE) &&
-      h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size && h != gc_heap.los_spare) {
+      h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size && !gc_is_los_spare(h)) {
     if (!(h->flags & AVANT_FLAG_YOUNG)) {
       gc_verify_rebase = 1;
     }
@@ -823,7 +860,7 @@ __attribute__((visibility("hidden"))) int avant_gc_large_extend(void *payload, u
    * after it, into the old storage, which a growth by copy leaves behind;
    * grown in place it would land in the live one, and the result would
    * hang on where the pages lie. */
-  if (atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0 && h != gc_heap.los_spare &&
+  if (atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0 && !gc_is_los_spare(h) &&
       !thread_roots_name((const uint8_t *)payload, (const uint8_t *)payload + h->size)) {
     done = extend_run(h, (size_t)new_size, nozero);
   }
@@ -917,7 +954,7 @@ __attribute__((visibility("hidden"))) int avant_gc_large_drop(void *payload, int
   }
   if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) == (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE) &&
       ((h->flags & AVANT_FLAG_YOUNG) || h->type_id == AVANT_TYPE_BYTES) &&
-      !(h->flags & (AVANT_FLAG_REM | AVANT_FLAG_REMC)) && h != gc_heap.los_spare &&
+      !(h->flags & (AVANT_FLAG_REM | AVANT_FLAG_REMC)) && !gc_is_los_spare(h) &&
       !thread_roots_name((const uint8_t *)payload, (const uint8_t *)payload + h->size)) {
     uint64_t bytes = (uint64_t)gc_large_bytes(h);
     if (!(h->flags & AVANT_FLAG_YOUNG)) {

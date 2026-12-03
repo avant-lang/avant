@@ -304,3 +304,130 @@ char *avant_digest_sha256_hex(const char *s) {
   avant_str_tag(out);
   return out;
 }
+
+static void crypto_wipe(void *ptr, size_t n) {
+  volatile uint8_t *p = (volatile uint8_t *)ptr;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    p[i] = 0;
+  }
+}
+
+/* SHA-256 of an optional 64-byte prefix block followed by p[0..n]. */
+static void sha256_of_parts(const uint8_t *prefix64, const uint8_t *p, size_t n, uint8_t out[32]) {
+  int paths = digest_cpu();
+  uint32_t st[8] = {
+      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+  };
+  uint8_t block[128];
+  size_t whole = n & ~(size_t)63;
+  size_t rest = n - whole;
+  size_t tail;
+  uint64_t total = (uint64_t)n + (prefix64 ? 64u : 0u);
+  uint64_t bits = total * 8u;
+  int i;
+  if (prefix64) {
+    sha256_blocks(paths, st, prefix64, 64);
+  }
+  if (whole > 0) {
+    sha256_blocks(paths, st, p, whole);
+  }
+  memset(block, 0, sizeof(block));
+  if (rest > 0) {
+    memcpy(block, p + whole, rest);
+  }
+  block[rest] = 0x80;
+  tail = rest < 56 ? 64 : 128;
+  for (i = 0; i < 8; i++) {
+    block[tail - 1 - i] = (uint8_t)(bits >> (8 * i));
+  }
+  sha256_blocks(paths, st, block, tail);
+  for (i = 0; i < 8; i++) {
+    out[4 * i] = (uint8_t)(st[i] >> 24);
+    out[4 * i + 1] = (uint8_t)(st[i] >> 16);
+    out[4 * i + 2] = (uint8_t)(st[i] >> 8);
+    out[4 * i + 3] = (uint8_t)st[i];
+  }
+}
+
+/* RFC 2104 HMAC-SHA256 of data under key, 32 bytes into out. */
+static void hmac_sha256_of(const char *key, const char *data, uint8_t out[32]) {
+  uint8_t kblock[64];
+  uint8_t ipad[64];
+  uint8_t opad[64];
+  uint8_t inner[32];
+  size_t kn = 0;
+  size_t dn = 0;
+  const uint8_t *kp = (const uint8_t *)avant_str_bytes(key, &kn);
+  const uint8_t *dp = (const uint8_t *)avant_str_bytes(data, &dn);
+  int i;
+  memset(kblock, 0, sizeof(kblock));
+  if (kn > 64) {
+    sha256_of_parts(NULL, kp, kn, kblock);
+  } else if (kn > 0) {
+    memcpy(kblock, kp, kn);
+  }
+  for (i = 0; i < 64; i++) {
+    ipad[i] = kblock[i] ^ 0x36u;
+    opad[i] = kblock[i] ^ 0x5cu;
+  }
+  sha256_of_parts(ipad, dp, dn, inner);
+  sha256_of_parts(opad, inner, 32, out);
+  crypto_wipe(kblock, sizeof(kblock));
+  crypto_wipe(ipad, sizeof(ipad));
+  crypto_wipe(opad, sizeof(opad));
+  crypto_wipe(inner, sizeof(inner));
+}
+
+/* crypto.hmac_sha256(key, data): 32-byte MAC. */
+char *avant_crypto_hmac_sha256(const char *key, const char *data) {
+  uint8_t d[32];
+  char *out;
+  hmac_sha256_of(key, data, d);
+  /* gc-lint: holds nothing (MAC is in a C local; inputs are not read
+   * after the allocation). */
+  out = avant_str_alloc(32);
+  memcpy(out, d, 32);
+  out[32] = 0;
+  avant_str_tag(out);
+  crypto_wipe(d, sizeof(d));
+  return out;
+}
+
+/* crypto.hmac_sha256_hex(key, data): 64 lower-case hex digits. */
+char *avant_crypto_hmac_sha256_hex(const char *key, const char *data) {
+  static const char HEX[] = "0123456789abcdef";
+  uint8_t d[32];
+  char *out;
+  int i;
+  hmac_sha256_of(key, data, d);
+  /* gc-lint: holds nothing (as above). */
+  out = avant_str_alloc(64);
+  for (i = 0; i < 32; i++) {
+    out[2 * i] = HEX[d[i] >> 4];
+    out[2 * i + 1] = HEX[d[i] & 15];
+  }
+  out[64] = 0;
+  avant_str_tag(out);
+  crypto_wipe(d, sizeof(d));
+  return out;
+}
+
+/* crypto.constant_time_eq(a, b): 1 when equal, 0 otherwise; compares
+ * every byte without early exit when lengths match. */
+uint8_t avant_crypto_constant_time_eq(const char *a, const char *b) {
+  size_t na = 0;
+  size_t nb = 0;
+  const uint8_t *pa = (const uint8_t *)avant_str_bytes(a, &na);
+  const uint8_t *pb = (const uint8_t *)avant_str_bytes(b, &nb);
+  volatile uint8_t diff = 0;
+  size_t i;
+  if (na != nb) {
+    return 0;
+  }
+  for (i = 0; i < na; i++) {
+    diff = (uint8_t)(diff | (uint8_t)(pa[i] ^ pb[i]));
+  }
+  return diff == 0 ? 1 : 0;
+}

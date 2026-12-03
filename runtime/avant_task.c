@@ -2855,6 +2855,55 @@ void avant_gate_wait(void *obj, uint64_t off) {
   }
 }
 
+int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms) {
+  uint64_t *w;
+  uint64_t v;
+  uint64_t id;
+  GateBucket *b;
+  GateEnt *e;
+  struct timespec ts;
+  int rc;
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &obj);
+  if (ms <= 0) {
+    return 0;
+  }
+  w = gate_word(obj, off);
+  v = __atomic_load_n(w, __ATOMIC_RELAXED);
+  id = v & ~GATE_BITS;
+  b = gate_bucket(id);
+  pthread_mutex_lock(&b->mu);
+  if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & GATE_LOCKED)) {
+    die_task("gate wait without its lock");
+  }
+  e = gate_entry(b, id);
+  __atomic_fetch_or(w, GATE_CWAIT, __ATOMIC_RELAXED);
+  e->cond_waiters++;
+  __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
+  if (e->lock_waiters > 0) {
+    pthread_cond_signal(&e->lock_cv);
+  }
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += (time_t)(ms / 1000);
+  ts.tv_nsec += (long)((ms % 1000) * 1000000L);
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec += 1;
+    ts.tv_nsec -= 1000000000L;
+  }
+  pool_block_as(1);
+  avant_gc_native_begin();
+  rc = pthread_cond_timedwait(&e->cond_cv, &b->mu, &ts);
+  avant_gc_native_end();
+  e->cond_waiters--;
+  gate_settle(b, e, gate_word(obj, off));
+  pthread_mutex_unlock(&b->mu);
+  pool_resume();
+  if (!gate_try(gate_word(obj, off))) {
+    (void)gate_lock_park(&obj, off);
+  }
+  return rc == ETIMEDOUT ? 0 : 1;
+}
+
 /* Parked waiters exist only while GATE_CWAIT is set; the caller holds
  * the gate's lock, so a waiter counted itself and set the bit before this
  * call (it held the lock while it did). A thread that signals has changed
@@ -2906,4 +2955,15 @@ int64_t avant_clock_us(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+void *avant_callback_ptr(void *obj) {
+  return obj;
+}
+
+void *avant_callback_from_ptr(void *p) {
+  if (!p) {
+    avant_trap_c_null_at("sync.Callback.from_ptr", 0);
+  }
+  return p;
 }

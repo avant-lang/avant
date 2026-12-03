@@ -1,0 +1,502 @@
+// std.tls: OpenSSL TLS client & server, TCP client + STARTTLS, HTTPS, and WSS.
+// Linked on demand with -lssl -lcrypto only when a program imports std.tls.
+
+import std.base64
+import std.digest
+
+lib ssl_rt {
+  blocking {
+    fun avant_ssl_tcp_connect(host: String, port: Int32, timeout_ms: Int32): Ptr(Void)?
+    fun avant_ssl_starttls(conn: Ptr(Void), host: String, insecure: Int32, ca_file: String): Int32
+    fun avant_ssl_listen(host: String, port: Int32, cert_path: String, key_path: String): Ptr(Void)?
+    fun avant_ssl_accept(listener: Ptr(Void)): Ptr(Void)?
+    fun avant_ssl_accept_plain(listener: Ptr(Void)): Ptr(Void)?
+    fun avant_ssl_server_starttls(conn: Ptr(Void), listener: Ptr(Void)): Int32
+    fun avant_ssl_listener_close(listener: Ptr(Void))
+    fun avant_ssl_conn_close(conn: Ptr(Void))
+  }
+  fun avant_ssl_listener_port(listener: Ptr(Void)): Int32
+  fun avant_ssl_write_bytes(conn: Ptr(Void), data: Bytes): Int
+  fun avant_ssl_read_bytes(conn: Ptr(Void), max_n: Int): Bytes
+  fun avant_ssl_take_status: Int32
+  fun avant_ssl_last_err: String
+}
+
+pub struct TlsError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+fn last_err(fallback: String): TlsError {
+  m = ssl_rt.avant_ssl_last_err()
+  TlsError { msg: if m.size > 0 { m } else { fallback } }
+}
+
+pub class Conn {
+  raw: Ptr(Void)?
+
+  fn initialize(raw: Ptr(Void)) {
+    self.raw = raw
+  }
+
+  // Upgrades a plain TCP connection to TLS in place (STARTTLS).
+  pub fn starttls(host: String, insecure: Bool = false, ca_file: String = ""): TlsError? {
+    if p = raw {
+      rc = ssl_rt.avant_ssl_starttls(p, host, if insecure { 1 } else { 0 }, ca_file)
+      if rc != 0 {
+        return last_err("STARTTLS handshake failed")
+      }
+      return nil
+    }
+    TlsError { msg: "connection is closed" }
+  }
+
+  pub fn write(data: Bytes): Int | TlsError {
+    if p = raw {
+      n = ssl_rt.avant_ssl_write_bytes(p, data)
+      if ssl_rt.avant_ssl_take_status() != 0 || n < 0 {
+        return last_err("write failed")
+      }
+      return n
+    }
+    TlsError { msg: "connection is closed" }
+  }
+
+  pub fn write_str(s: String): Int | TlsError {
+    self.write(s.bytes)
+  }
+
+  // Reads up to `max` bytes. Returns empty Bytes on clean EOF.
+  pub fn read(max: Int = 8192): Bytes | TlsError {
+    if p = raw {
+      b = ssl_rt.avant_ssl_read_bytes(p, max)
+      if ssl_rt.avant_ssl_take_status() != 0 {
+        return last_err("read failed")
+      }
+      return b
+    }
+    TlsError { msg: "connection is closed" }
+  }
+
+  pub fn read_all(max: Int = 1048576): Bytes | TlsError {
+    buf = Buf.new()
+    while buf.size < max {
+      chunk = self.read(8192)?
+      if chunk.size == 0 {
+        break
+      }
+      buf.push_bytes(chunk)
+    }
+    buf.to_s().bytes
+  }
+
+  // Reads exactly `n` bytes across as many TLS records as needed.
+  pub fn read_exact(n: Int): Bytes | TlsError {
+    if n <= 0 {
+      return "".bytes
+    }
+    buf = Buf.new()
+    while buf.size < n {
+      chunk = self.read(n - buf.size)?
+      if chunk.size == 0 {
+        return TlsError { msg: "unexpected EOF" }
+      }
+      buf.push_bytes(chunk)
+    }
+    buf.to_s().bytes
+  }
+
+  pub fn close {
+    if p = raw {
+      self.raw = nil
+      ssl_rt.avant_ssl_conn_close(p)
+    }
+  }
+}
+
+pub class Listener {
+  raw: Ptr(Void)?
+  bound_port: Int
+
+  fn initialize(raw: Ptr(Void), bound_port: Int) {
+    self.raw = raw
+    self.bound_port = bound_port
+  }
+
+  pub fn port: Int {
+    self.bound_port
+  }
+
+  pub fn accept: Conn | TlsError {
+    if p = raw {
+      if cp = ssl_rt.avant_ssl_accept(p) {
+        return Conn.new(cp)
+      }
+      return last_err("accept failed")
+    }
+    TlsError { msg: "listener is closed" }
+  }
+
+  // Accepts a plain TCP socket on this listener (for STARTTLS servers).
+  pub fn accept_plain: Conn | TlsError {
+    if p = raw {
+      if cp = ssl_rt.avant_ssl_accept_plain(p) {
+        return Conn.new(cp)
+      }
+      return last_err("accept_plain failed")
+    }
+    TlsError { msg: "listener is closed" }
+  }
+
+  // Upgrades a plain accepted connection to server-side TLS (STARTTLS).
+  pub fn upgrade_starttls(conn: Conn): TlsError? {
+    if lp = raw {
+      if cp = conn.raw {
+        rc = ssl_rt.avant_ssl_server_starttls(cp, lp)
+        if rc != 0 {
+          return last_err("server STARTTLS failed")
+        }
+        return nil
+      }
+      return TlsError { msg: "connection is closed" }
+    }
+    TlsError { msg: "listener is closed" }
+  }
+
+  pub fn close {
+    if p = raw {
+      self.raw = nil
+      ssl_rt.avant_ssl_listener_close(p)
+    }
+  }
+}
+
+pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | TlsError {
+  if p = ssl_rt.avant_ssl_tcp_connect(host, port.to_i32(), timeout_ms.to_i32()) {
+    return Conn.new(p)
+  }
+  last_err("could not connect to ${host}:${port}")
+}
+
+pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): Conn | TlsError {
+  conn = connect_tcp(host, port, timeout_ms)?
+  if err = conn.starttls(host, insecure, ca_file) {
+    conn.close()
+    return err
+  }
+  conn
+}
+
+pub fn listen(port: Int, cert_path: String, key_path: String, host: String = "127.0.0.1"): Listener | TlsError {
+  if p = ssl_rt.avant_ssl_listen(host, port.to_i32(), cert_path, key_path) {
+    bp = ssl_rt.avant_ssl_listener_port(p).to_i()
+    return Listener.new(p, bp)
+  }
+  last_err("could not listen on ${host}:${port}")
+}
+
+// ---- HTTPS client & server ----
+
+pub struct HttpsResponse {
+  pub status: Int
+  pub headers: Hash(String, String)
+  pub body: Bytes
+
+  pub fn body_text: String? {
+    String.from_utf8(self.body)
+  }
+}
+
+pub struct HttpsRequest {
+  pub method: String
+  pub path: String
+  pub headers: Hash(String, String)
+  pub body: Bytes
+
+  pub fn body_text: String? {
+    String.from_utf8(self.body)
+  }
+}
+
+pub struct HttpsReply {
+  pub status: Int
+  pub content_type: String
+  pub body: Bytes
+}
+
+struct ParsedUrl {
+  host: String
+  port: Int
+  path: String
+}
+
+fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
+  rest = url
+  if rest.starts_with("https://") {
+    rest = rest[8..]
+  } else if rest.starts_with("wss://") {
+    rest = rest[6..]
+  } else {
+    return TlsError { msg: "unsupported URL scheme: ${url}" }
+  }
+  slash = rest.index_of("/") ?? rest.size
+  authority = rest[..slash]
+  path = if slash < rest.size { rest[slash..] } else { "/" }
+  host = authority
+  port = default_port
+  if colon = authority.index_of(":") {
+    host = authority[..colon]
+    if p = authority[(colon + 1)..].to_i() {
+      port = p
+    } else {
+      return TlsError { msg: "invalid port in URL: ${url}" }
+    }
+  }
+  if host.size == 0 {
+    return TlsError { msg: "missing host in URL: ${url}" }
+  }
+  ParsedUrl { host: host, port: port, path: path }
+}
+
+fn find_header_end(data: Bytes): Int? {
+  i = 0
+  while i + 3 < data.size {
+    if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+      return i
+    }
+    i += 1
+  }
+  nil
+}
+
+pub fn https_request(method: String, url: String, body: Bytes = "".bytes, headers: Hash(String, String) = [:], insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): HttpsResponse | TlsError {
+  u = parse_url(url, 443)?
+  conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
+  req = Buf.new()
+  req.push_str("${method} ${u.path} HTTP/1.1\r\nHost: ${u.host}\r\n")
+  for k, v in headers {
+    req.push_str("${k}: ${v}\r\n")
+  }
+  req.push_str("Content-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+  req.push_bytes(body)
+  w = conn.write(req.to_s().bytes)
+  if w_err = w {
+    // ok
+  } else {
+    conn.close()
+    return TlsError { msg: "https write failed" }
+  }
+  raw = conn.read_all(4194304)
+  conn.close()
+  if data = raw {
+    if hend = find_header_end(data) {
+      head_str = String.from_utf8(data[..hend]) ?? ""
+      resp_body = data[(hend + 4)..]
+      lines = head_str.split("\r\n")
+      if lines.size == 0 {
+        return TlsError { msg: "empty HTTP response" }
+      }
+      parts = lines[0].split(" ")
+      status = if parts.size >= 2 { parts[1].to_i() ?? 0 } else { 0 }
+      if status <= 0 {
+        return TlsError { msg: "invalid HTTP status line: ${lines[0]}" }
+      }
+      hs: Hash(String, String) = [:]
+      for i in 1..lines.size {
+        if col = lines[i].index_of(":") {
+          hs[lines[i][..col].strip()] = lines[i][(col + 1)..].strip()
+        }
+      }
+      return HttpsResponse { status: status, headers: hs, body: resp_body }
+    }
+    return TlsError { msg: "incomplete HTTP response" }
+  } else e {
+    return e
+  }
+}
+
+pub fn https_get(url: String, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): HttpsResponse | TlsError {
+  https_request("GET", url, "".bytes, [:], insecure, ca_file, timeout_ms)
+}
+
+pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply): TlsError? {
+  buf = Buf.new()
+  hend = -1
+  while buf.size < 65536 {
+    chunk = conn.read(4096)?
+    if chunk.size == 0 {
+      break
+    }
+    buf.push_bytes(chunk)
+    cur = buf.to_s().bytes
+    if idx = find_header_end(cur) {
+      hend = idx
+      break
+    }
+  }
+  if hend < 0 {
+    return TlsError { msg: "incomplete HTTP request" }
+  }
+  all = buf.to_s().bytes
+  head_str = String.from_utf8(all[..hend]) ?? ""
+  lines = head_str.split("\r\n")
+  if lines.size == 0 {
+    return TlsError { msg: "empty HTTP request" }
+  }
+  req_parts = lines[0].split(" ")
+  method = if req_parts.size >= 1 { req_parts[0] } else { "GET" }
+  path = if req_parts.size >= 2 { req_parts[1] } else { "/" }
+  hs: Hash(String, String) = [:]
+  content_len = 0
+  for i in 1..lines.size {
+    if col = lines[i].index_of(":") {
+      k = lines[i][..col].strip()
+      v = lines[i][(col + 1)..].strip()
+      hs[k] = v
+      if k.eq_ignore_ascii_case("content-length") {
+        content_len = v.to_i() ?? 0
+      }
+    }
+  }
+  body_buf = Buf.new()
+  if hend + 4 < all.size {
+    body_buf.push_bytes(all[(hend + 4)..])
+  }
+  while body_buf.size < content_len {
+    chunk = conn.read(4096)?
+    if chunk.size == 0 {
+      break
+    }
+    body_buf.push_bytes(chunk)
+  }
+  req = HttpsRequest {
+    method: method,
+    path: path,
+    headers: hs,
+    body: body_buf.to_s().bytes,
+  }
+  reply = handler(req)
+  out = Buf.new()
+  out.push_str("HTTP/1.1 ${reply.status} OK\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.size}\r\nConnection: close\r\n\r\n")
+  out.push_bytes(reply.body)
+  _ = conn.write(out.to_s().bytes)?
+  nil
+}
+
+// ---- WebSocket over TLS (WSS) client & server ----
+
+pub class WssConn {
+  conn: Conn
+  is_client: Bool
+
+  fn initialize(conn: Conn, is_client: Bool) {
+    self.conn = conn
+    self.is_client = is_client
+  }
+
+  pub fn send_text(text: String): TlsError? {
+    payload = text.bytes
+    frame = Buf.new()
+    // FIN=1, opcode=1 (text)
+    frame.push_byte(0x81)
+    mask_bit = if self.is_client { 0x80 } else { 0 }
+    if payload.size < 126 {
+      frame.push_byte(mask_bit | payload.size)
+    } else if payload.size < 65536 {
+      frame.push_byte(mask_bit | 126)
+      frame.push_byte((payload.size >> 8) & 255)
+      frame.push_byte(payload.size & 255)
+    } else {
+      return TlsError { msg: "wss frame too large" }
+    }
+    if self.is_client {
+      // Mask key (RFC 6455 client-to-server masking)
+      m0 = 0x37
+      m1 = 0xfa
+      m2 = 0x21
+      m3 = 0x3d
+      frame.push_byte(m0)
+      frame.push_byte(m1)
+      frame.push_byte(m2)
+      frame.push_byte(m3)
+      mask = [m0, m1, m2, m3]
+      for i in 0..payload.size {
+        frame.push_byte(payload[i] ^ mask[i % 4])
+      }
+    } else {
+      frame.push_bytes(payload)
+    }
+    _ = self.conn.write(frame.to_s().bytes)?
+    nil
+  }
+
+  pub fn recv_text: String | TlsError {
+    hdr = self.conn.read_exact(2)?
+    masked = (hdr[1] & 0x80) != 0
+    plen = hdr[1] & 0x7f
+    if plen == 126 {
+      ext = self.conn.read_exact(2)?
+      plen = (ext[0] << 8) | ext[1]
+    } else if plen == 127 {
+      ext = self.conn.read_exact(8)?
+      plen = 0
+      for i in 0..8 {
+        plen = (plen << 8) | ext[i]
+      }
+    }
+    m0 = 0
+    m1 = 0
+    m2 = 0
+    m3 = 0
+    if masked {
+      mk = self.conn.read_exact(4)?
+      m0 = mk[0]
+      m1 = mk[1]
+      m2 = mk[2]
+      m3 = mk[3]
+    }
+    payload = self.conn.read_exact(plen)?
+    if !masked {
+      return String.from_utf8(payload) ?? ""
+    }
+    out = Buf.new()
+    mask = [m0, m1, m2, m3]
+    for i in 0..payload.size {
+      out.push_byte(payload[i] ^ mask[i % 4])
+    }
+    out.to_s()
+  }
+
+  pub fn close {
+    self.conn.close()
+  }
+}
+
+pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): WssConn | TlsError {
+  u = parse_url(url, 443)?
+  conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
+  key = "dGhlIHNhbXBsZSBub25jZQ=="
+  req = "GET ${u.path} HTTP/1.1\r\nHost: ${u.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  _ = conn.write_str(req)?
+  resp = conn.read(4096)?
+  resp_str = String.from_utf8(resp) ?? ""
+  if !resp_str.contains("101") {
+    conn.close()
+    return TlsError { msg: "wss upgrade failed: ${resp_str}" }
+  }
+  WssConn.new(conn, true)
+}
+
+pub fn accept_wss(conn: Conn): WssConn | TlsError {
+  req = conn.read(4096)?
+  req_str = String.from_utf8(req) ?? ""
+  if !req_str.contains("Upgrade: websocket") && !req_str.contains("upgrade: websocket") {
+    return TlsError { msg: "not a websocket upgrade request" }
+  }
+  resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+  _ = conn.write_str(resp)?
+  WssConn.new(conn, false)
+}

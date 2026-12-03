@@ -317,7 +317,7 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   char *out;
   int deadline_ms;
   set_status(0);
-  if (port < 0 || port > 65535) {
+  if (port < -1 || port > 65535) {
     set_status(1);
     return avant_str_empty();
   }
@@ -369,7 +369,13 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
    * object (the request was read through a stale address after it, and
    * the server answered 400 to the bytes found there). */
   avant_pin((void *)request);
-  sock = http_connect_native(ctx, host, port);
+  if (port == -1) {
+    avant_gc_native_begin();
+    sock = us_socket_context_connect_unix(0, ctx, host, 0, 0);
+    avant_gc_native_end();
+  } else {
+    sock = http_connect_native(ctx, host, port);
+  }
   if (!sock) {
     avant_unpin((void *)request);
     us_timer_close(deadline);

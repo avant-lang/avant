@@ -167,7 +167,7 @@ fn test_alloc_shape(c: Checks, compiler: String, root: String, dir: String) {
   ninit = ll_fn(text, "av.alloc_shape/Named.initialize")
   c.eq_int(ninit.count("call void @avant_barrier(ptr"), 1, "fresh stores: Named.initialize keeps one barrier test, the store after its collecting call")
   pbody = ll_fn(text, "av.alloc_shape/pair")
-  c.expect(pbody.contains("load ptr, ptr @avant_gc_bump") && pbody.contains("call void @\"av.alloc_shape/Tree.initialize\"(") && !pbody.contains("@\"av.alloc_shape/Tree.new\""), "fresh stores: pair allocates inline and calls Tree.initialize, not Tree.new")
+  c.expect(pbody.contains("load ptr, ptr @avant_gc_bump") && (pbody.contains("call void @\"av.alloc_shape/Tree.initialize\"(") || pbody.contains("call fastcc void @\"av.alloc_shape/Tree.initialize\"(")) && !pbody.contains("@\"av.alloc_shape/Tree.new\""), "fresh stores: pair allocates inline and calls Tree.initialize, not Tree.new")
   c.eq_int(pbody.count("call void @avant_barrier(ptr"), 1, "fresh stores: pair barriers the allocation's slow-path result once (the birth barrier)")
 
   // One masked compare.

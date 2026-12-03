@@ -259,6 +259,25 @@ fn test_package_c(c: Checks, compiler: String, base: String) {
   c.eq_str(fs.read(rlog) ?? "", "21\n", "--lib PATH links the library file")
   c.eq_int(run_av_cmd_flags(compiler, "${base}/half.av", rlog, ["--lib", "${base}/nope.a"]), 1, "--lib PATH of no file")
   c.expect((fs.read(rlog) ?? "").contains("--lib ${base}/nope.a: no such library file"), "--lib PATH of no file is named")
+
+  // [c] pkg = [...] resolves --cflags and --libs via pkg-config.
+  pcdir = "${base}/pc"
+  pcpkg = "${base}/pcpkg"
+  mkdir_p(pcdir)
+  mkdir_p("${pcpkg}/c")
+  _ = fs.write("${pcdir}/halfpkg.pc", "Name: halfpkg\nDescription: test\nVersion: 1.0\nCflags: -DHALF_BIAS=100\nLibs: -L${base} -lhalf\n")
+  _ = fs.write("${pcpkg}/c/wrap.c", "extern int half_of(int x);\nint half_biased(int x) { return half_of(x) + HALF_BIAS; }\n")
+  _ = fs.write("${pcpkg}/avant.toml", "[package]\nname = \"pcpkg\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/wrap.c\"]\npkg = [\"halfpkg\"]\n")
+  _ = fs.write("${pcpkg}/main.av", "lib wrap {\n  fun half_biased(x: Int32): Int32\n}\n\nfn main {\n  puts(wrap.half_biased(42))\n}\n")
+  pc_env = ["AVANT_CACHE_DIR=${cache}", "PKG_CONFIG_PATH=${pcdir}"]
+  c.eq_int(pkg_env_run(pc_env, compiler, ["run", "${pcpkg}/main.av"], rlog), 0, "[c] pkg resolves cflags and libs")
+  c.eq_str(fs.read(rlog) ?? "", "121\n", "[c] pkg compiles with cflags and links with libs")
+  _ = fs.write("${pcpkg}/avant.toml", "[package]\nname = \"pcpkg\"\nversion = \"0.1.0\"\n\n[c]\npkg = [\"-bad\"]\n")
+  c.eq_int(pkg_env_run(pc_env, compiler, ["run", "${pcpkg}/main.av"], rlog), 1, "[c] pkg refuses leading dash")
+  c.expect((fs.read(rlog) ?? "").contains("c pkg -bad must be a pkg-config package name"), "[c] pkg bad name message")
+  _ = fs.write("${pcpkg}/avant.toml", "[package]\nname = \"pcpkg\"\nversion = \"0.1.0\"\n\n[c]\npkg = [\"no_such_pkg_avant\"]\n")
+  c.eq_int(pkg_env_run(pc_env, compiler, ["run", "${pcpkg}/main.av"], rlog), 1, "[c] pkg missing package fails")
+  c.expect((fs.read(rlog) ?? "").contains("pkg-config --libs failed"), "[c] pkg missing package message")
 }
 
 fn test_packages(c: Checks) {

@@ -2,6 +2,9 @@
 #define _DEFAULT_SOURCE
 
 #include "avant_gc_internal.h"
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -843,6 +846,9 @@ static void gc_collect_full_phase(GcWhy why, int allow_move) {
       gc_heap.cycle_peak > gc_heap.heap_bytes ? gc_heap.cycle_peak - gc_heap.heap_bytes : 0;
   gc_heap.cycle_peak = gc_heap.heap_bytes;
   gc_heap_return(gc_heap.live);
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
   if (why == GC_WHY_LIMIT && gc_heap.set.heap_max) {
     limit_progress_check();
   }
@@ -894,7 +900,7 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
             (unsigned long long)gc_heap.young_large, (unsigned long long)avant_nursery_held,
             (unsigned long long)gc_heap.free_resident, (unsigned long long)gc_heap.free_resident_other,
             (unsigned long long)gc_heap.return_clock, rss * 4096ull,
-            (unsigned long long)(gc_heap.los_spare ? gc_heap.los_spare->size : 0));
+            (unsigned long long)gc_los_spare_total_bytes());
   }
 #endif
   if (full || complete) {

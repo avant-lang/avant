@@ -33,13 +33,14 @@ pub class PkgManifest {
   pub c_flags: Array(String) = []
   pub c_libs: Array(String) = []
   pub c_system: Array(String) = []
+  pub c_pkg: Array(String) = []
   // [link]: the root project's choice for each dependency that has C,
   // "source" or "system"; read from the root manifest only.
   pub link_names: Array(String) = []
   pub link_modes: Array(String) = []
 
   pub fn has_c: Bool {
-    self.c_sources.size > 0 || self.c_libs.size > 0 || self.c_system.size > 0
+    self.c_sources.size > 0 || self.c_libs.size > 0 || self.c_system.size > 0 || self.c_pkg.size > 0
   }
 
   pub fn link_mode(name: String): String {
@@ -496,8 +497,8 @@ pub fn pkg_c_flag(f: String): Bool {
 
 pub fn pkg_apply_c(m: PkgManifest, key: String, val: String, path: String, line_no: Int): Bool {
   k = key.strip()
-  if !(k == "sources" || k == "include" || k == "flags" || k == "libs" || k == "system") {
-    m.err = "${path}:${line_no}: unknown c key ${k} (want sources, include, flags, libs, or system)"
+  if !(k == "sources" || k == "include" || k == "flags" || k == "libs" || k == "system" || k == "pkg") {
+    m.err = "${path}:${line_no}: unknown c key ${k} (want sources, include, flags, libs, system, or pkg)"
     return false
   }
   list = pkg_string_list(val)
@@ -513,6 +514,8 @@ pub fn pkg_apply_c(m: PkgManifest, key: String, val: String, path: String, line_
     m.c_libs
   } else if k == "system" {
     m.c_system
+  } else if k == "pkg" {
+    m.c_pkg
   } else {
     m.c_sources
   }
@@ -534,6 +537,11 @@ pub fn pkg_apply_c(m: PkgManifest, key: String, val: String, path: String, line_
     } else if k == "flags" {
       if !pkg_c_flag(item) {
         m.err = "${path}:${line_no}: c flag ${item} is not allowed (want -D, -U, -W, -f, -O or -std= flags)"
+        return false
+      }
+    } else if k == "pkg" {
+      if !pkg_lib_name(item) {
+        m.err = "${path}:${line_no}: c pkg ${item} must be a pkg-config package name"
         return false
       }
     } else if !pkg_lib_name(item) {

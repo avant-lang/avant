@@ -1,0 +1,287 @@
+// std.sqlite: embedded SQLite database (vendored amalgamation, linked on demand).
+//
+// Disk- and lock-touching calls (open, close, exec, prepare, step, reset,
+// finalize, busy_timeout) run in blocking mode so they never stall GC
+// safepoints or concurrent tasks / HTTP loops.
+
+lib sqlite_rt {
+  blocking {
+    fun avant_sqlite_open(path: String, out_rc: Ptr(Int32)): Ptr(Void)?
+    fun avant_sqlite_close(db: Ptr(Void)): Int32
+    fun avant_sqlite_exec(db: Ptr(Void), sql: String): Int32
+    fun avant_sqlite_prepare(db: Ptr(Void), sql: String, out_rc: Ptr(Int32)): Ptr(Void)?
+    fun avant_sqlite_finalize(stmt: Ptr(Void)): Int32
+    fun avant_sqlite_reset(stmt: Ptr(Void)): Int32
+    fun avant_sqlite_step(stmt: Ptr(Void)): Int32
+    fun avant_sqlite_busy_timeout(db: Ptr(Void), ms: Int32): Int32
+  }
+  fun avant_sqlite_bind_null(stmt: Ptr(Void), idx: Int32): Int32
+  fun avant_sqlite_bind_int(stmt: Ptr(Void), idx: Int32, val: Int): Int32
+  fun avant_sqlite_bind_float(stmt: Ptr(Void), idx: Int32, val: Float64): Int32
+  fun avant_sqlite_bind_text(stmt: Ptr(Void), idx: Int32, val: String): Int32
+  fun avant_sqlite_bind_blob(stmt: Ptr(Void), idx: Int32, val: Bytes): Int32
+  fun avant_sqlite_column_count(stmt: Ptr(Void)): Int32
+  fun avant_sqlite_column_type(stmt: Ptr(Void), col: Int32): Int32
+  fun avant_sqlite_column_name(stmt: Ptr(Void), col: Int32): String
+  fun avant_sqlite_column_int(stmt: Ptr(Void), col: Int32): Int
+  fun avant_sqlite_column_float(stmt: Ptr(Void), col: Int32): Float64
+  fun avant_sqlite_column_text(stmt: Ptr(Void), col: Int32): String
+  fun avant_sqlite_column_blob(stmt: Ptr(Void), col: Int32): Bytes
+  fun avant_sqlite_changes(db: Ptr(Void)): Int
+  fun avant_sqlite_last_insert_rowid(db: Ptr(Void)): Int
+  fun avant_sqlite_last_err: String
+}
+
+pub struct SqliteError: Error {
+  pub code: Int
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+fn make_err(code: Int32): SqliteError {
+  m = sqlite_rt.avant_sqlite_last_err()
+  SqliteError {
+    code: code.to_i(),
+    msg: if m.size > 0 { m } else { "sqlite error ${code.to_i()}" },
+  }
+}
+
+pub class Stmt {
+  raw: Ptr(Void)?
+
+  fn initialize(raw: Ptr(Void)) {
+    self.raw = raw
+  }
+
+  pub fn bind_null(idx: Int): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_bind_null(p, idx.to_i32())
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn bind_int(idx: Int, val: Int): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_bind_int(p, idx.to_i32(), val)
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn bind_float(idx: Int, val: Float64): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_bind_float(p, idx.to_i32(), val)
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn bind_text(idx: Int, val: String): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_bind_text(p, idx.to_i32(), val)
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn bind_blob(idx: Int, val: Bytes): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_bind_blob(p, idx.to_i32(), val)
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn step: Bool | SqliteError {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_step(p)
+      if rc == 1 {
+        return true
+      }
+      if rc == 0 {
+        return false
+      }
+      return make_err(-rc)
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn reset: SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_reset(p)
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn column_count: Int {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_count(p).to_i()
+    }
+    0
+  }
+
+  pub fn column_name(col: Int): String {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_name(p, col.to_i32())
+    }
+    ""
+  }
+
+  pub fn is_null(col: Int): Bool {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_type(p, col.to_i32()) == 5
+    }
+    true
+  }
+
+  pub fn col_int(col: Int): Int {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_int(p, col.to_i32())
+    }
+    0
+  }
+
+  pub fn col_float(col: Int): Float64 {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_float(p, col.to_i32())
+    }
+    0.0
+  }
+
+  pub fn col_text(col: Int): String {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_text(p, col.to_i32())
+    }
+    ""
+  }
+
+  pub fn col_blob(col: Int): Bytes {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_column_blob(p, col.to_i32())
+    }
+    "".bytes
+  }
+
+  pub fn close: SqliteError? {
+    if p = raw {
+      self.raw = nil
+      rc = sqlite_rt.avant_sqlite_finalize(p)
+      if rc != 0 {
+        return make_err(rc)
+      }
+    }
+    nil
+  }
+}
+
+pub class Db {
+  raw: Ptr(Void)?
+
+  fn initialize(raw: Ptr(Void)) {
+    self.raw = raw
+  }
+
+  pub fn exec(sql: String): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_exec(p, sql)
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "database is closed" }
+  }
+
+  pub fn prepare(sql: String): Stmt | SqliteError {
+    if p = raw {
+      rc: Int32 = 0
+      if sp = sqlite_rt.avant_sqlite_prepare(p, sql, &rc) {
+        return Stmt.new(sp)
+      }
+      return make_err(rc)
+    }
+    SqliteError { code: 21, msg: "database is closed" }
+  }
+
+  pub fn changes: Int {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_changes(p)
+    }
+    0
+  }
+
+  pub fn last_insert_rowid: Int {
+    if p = raw {
+      return sqlite_rt.avant_sqlite_last_insert_rowid(p)
+    }
+    0
+  }
+
+  pub fn busy_timeout(ms: Int): SqliteError? {
+    if p = raw {
+      rc = sqlite_rt.avant_sqlite_busy_timeout(p, ms.to_i32())
+      if rc != 0 {
+        return make_err(rc)
+      }
+      return nil
+    }
+    SqliteError { code: 21, msg: "database is closed" }
+  }
+
+  pub fn transaction(body: fn(): SqliteError?): SqliteError? {
+    if err = self.exec("BEGIN") {
+      return err
+    }
+    if err = body() {
+      _ = self.exec("ROLLBACK")
+      return err
+    }
+    if err = self.exec("COMMIT") {
+      _ = self.exec("ROLLBACK")
+      return err
+    }
+    nil
+  }
+
+  pub fn close: SqliteError? {
+    if p = raw {
+      self.raw = nil
+      rc = sqlite_rt.avant_sqlite_close(p)
+      if rc != 0 {
+        return make_err(rc)
+      }
+    }
+    nil
+  }
+}
+
+pub fn open(path: String): Db | SqliteError {
+  rc: Int32 = 0
+  if p = sqlite_rt.avant_sqlite_open(path, &rc) {
+    return Db.new(p)
+  }
+  make_err(rc)
+}

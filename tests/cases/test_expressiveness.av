@@ -1,0 +1,238 @@
+import std.testing
+import std.json { Json }
+import std.sync { Mutex }
+import std.bits { rotate_left, len }
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+struct Solo {
+  value: Int
+}
+
+struct Box(T) {
+  item: T
+  label: String
+}
+
+fn make_point(x: Int, y: Int): Point {
+  Point { x, y }
+}
+
+fn double_it(x: Int): Int {
+  x * 2
+}
+
+fn add_pair(a: Int, b: Int): Int {
+  a + b
+}
+
+fn parse_num(src: String): Int {
+  j: Json = Json.parse(src) else e { return -1 }
+  j.int() ?? -2
+}
+
+fn read_mutex(m: Mutex(Int)): Int {
+  m.with (v) { v }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("struct literal field punning", () {
+    x = 10
+    y = 20
+    p = Point { x, y }
+    t.check_eq(p.x, 10, "p.x")
+    t.check_eq(p.y, 20, "p.y")
+
+    p2 = make_point(3, 4)
+    t.check_eq(p2.x, 3, "p2.x")
+    t.check_eq(p2.y, 4, "p2.y")
+
+    // Single-field punning
+    value = 42
+    s = Solo { value }
+    t.check_eq(s.value, 42, "solo value")
+
+    // Mixed punning and explicit fields + trailing comma
+    p3 = Point { x, y: 99, }
+    t.check_eq(p3.x, 10, "p3.x")
+    t.check_eq(p3.y, 99, "p3.y")
+
+    p4 = Point { x: 7, y }
+    t.check_eq(p4.x, 7, "p4.x")
+    t.check_eq(p4.y, 20, "p4.y")
+
+    // Generic struct literal with punning
+    item = 123
+    label = "ok"
+    b = Box(Int) { item, label }
+    t.check_eq(b.item, 123, "box item")
+    t.check_eq(b.label, "ok", "box label")
+
+    // Parenthesized in condition
+    t.check(p == (Point { x, y }), "eq punned")
+  })
+
+  t.test("multi-line triple-quoted strings", () {
+    // Basic dedented multi-line string
+    s = """
+      hello
+      world
+      """
+    t.check_eq(s, "hello\nworld", "basic dedent")
+
+    // Extra relative indentation preserved
+    s2 = """
+      line1
+        indented
+      line3
+      """
+    t.check_eq(s2, "line1\n  indented\nline3", "relative indent")
+
+    // Blank line inside multi-line string
+    s3 = """
+      top
+
+      bottom
+      """
+    t.check_eq(s3, "top\n\nbottom", "blank line")
+
+    // Trailing newline via blank line before closing delimiter
+    s4 = """
+      hello
+
+      """
+    t.check_eq(s4, "hello\n", "trailing newline")
+
+    // Embedded single and double quotes without escaping
+    s5 = """
+      say "hi" and ""yo""
+      """
+    t.check_eq(s5, "say \"hi\" and \"\"yo\"\"", "embedded quotes")
+
+    // Interpolation with dedent
+    name = "Avant"
+    ver = 32
+    s6 = """
+      Hello ${name}!
+      Version: ${ver}
+      """
+    t.check_eq(s6, "Hello Avant!\nVersion: 32", "interpolation dedent")
+
+    // Interpolation at start of line and nested interpolation
+    s7 = """
+      ${name}
+        ${"nested ${ver}"}
+      """
+    t.check_eq(s7, "Avant\n  nested 32", "nested interpolation")
+
+    // Single-line triple-quoted string
+    s8 = """hello "world" """
+    t.check_eq(s8, "hello \"world\" ", "single line triple quote")
+
+    // Empty multi-line string
+    s9 = """
+      """
+    t.check_eq(s9, "", "empty multiline")
+
+    // Closing delimiter at column 0 preserves indentation
+    s10 = """
+      keep
+    """
+    t.check_eq(s10, "  keep", "closing indent less than body")
+  })
+
+  t.test("array transforms: map, select, reject, reduce, flat_map", () {
+    xs = [1, 2, 3, 4, 5]
+
+    // map: trailing block, lambda arg, and function name
+    doubled = xs.map (x) { x * 2 }
+    t.check(doubled == [2, 4, 6, 8, 10], "map trailing block")
+    doubled2 = xs.map((x) { x * 2 })
+    t.check(doubled2 == [2, 4, 6, 8, 10], "map lambda arg")
+    doubled3 = xs.map(double_it)
+    t.check(doubled3 == [2, 4, 6, 8, 10], "map fn name")
+
+    // map changing element type (Int -> String, Int -> Point)
+    strs = xs.map (x) { "v${x}" }
+    t.check(strs == ["v1", "v2", "v3", "v4", "v5"], "map to String")
+    pts = [1, 2].map (x) { Point { x, y: x * 10 } }
+    t.check_eq(pts.size, 2, "map to struct size")
+    t.check_eq(pts[1].x, 2, "map to struct x")
+    t.check_eq(pts[1].y, 20, "map to struct y")
+
+    // select and reject
+    evens = xs.select (x) { x % 2 == 0 }
+    t.check(evens == [2, 4], "select evens")
+    odds = xs.reject (x) { x % 2 == 0 }
+    t.check(odds == [1, 3, 5], "reject evens")
+
+    // select on strings (reference elements)
+    words = ["ant", "bear", "cat", "dolphin"]
+    long_words = words.select (w) { w.size > 3 }
+    t.check(long_words == ["bear", "dolphin"], "select strings")
+    short_words = words.reject (w) { w.size > 3 }
+    t.check(short_words == ["ant", "cat"], "reject strings")
+
+    // reduce: lambda arg, function name, String accumulator
+    sum1 = xs.reduce(0, (acc, x) { acc + x })
+    t.check_eq(sum1, 15, "reduce lambda")
+    sum2 = xs.reduce(10, (acc, x) { acc + x })
+    t.check_eq(sum2, 25, "reduce with nonzero init")
+    sum3 = xs.reduce(0, add_pair)
+    t.check_eq(sum3, 15, "reduce fn name")
+    joined = words.reduce("", (acc, w) {
+      if acc.size == 0 {
+        return w
+      }
+      "${acc}-${w}"
+    })
+    t.check_eq(joined, "ant-bear-cat-dolphin", "reduce string with early return")
+
+    // flat_map
+    pairs = [1, 2, 3].flat_map (x) { [x, x * 10] }
+    t.check(pairs == [1, 10, 2, 20, 3, 30], "flat_map ints")
+    fl_strs = ["a", "b"].flat_map (s) { [s, "${s}!"] }
+    t.check(fl_strs == ["a", "a!", "b", "b!"], "flat_map strings")
+
+    // Chained pipeline
+    total = [1, 2, 3, 4, 5, 6]
+    .select((x) { x % 2 == 0 })
+    .map((x) { x * x })
+    .reduce(0, (acc, x) { acc + x })
+    t.check_eq(total, 56, "chained select.map.reduce")
+
+    // Empty arrays
+    empty: Array(Int) = []
+    t.check_eq(empty.map((x) { x + 1 }).size, 0, "empty map")
+    t.check_eq(empty.select((x) { x > 0 }).size, 0, "empty select")
+    t.check_eq(empty.reject((x) { x > 0 }).size, 0, "empty reject")
+    t.check_eq(empty.reduce(99, (acc, x) { acc + x }), 99, "empty reduce")
+    t.check_eq(empty.flat_map((x) { [x, x] }).size, 0, "empty flat_map")
+  })
+
+  t.test("selective imports", () {
+    // Bare std struct type + static method call + type annotation
+    t.check_eq(parse_num("42"), 42, "selective std.json Json")
+    // Qualified access still works alongside selective import
+    j2 = json.Json.parse("7") else e {
+      t.check(false, "qualified json.Json parse")
+      return nil
+    }
+    t.check_eq(j2.int() ?? 0, 7, "qualified json.Json still works")
+
+    // Bare std generic class type + constructor
+    m = Mutex(Int).new(99)
+    t.check_eq(read_mutex(m), 99, "selective std.sync Mutex(Int)")
+
+    // Bare std functions
+    t.check_eq(len(0x80u64), 8, "selective std.bits len")
+    t.check_eq(rotate_left(1u64, 4), 16u64, "selective std.bits rotate_left")
+  })
+
+  t.finish()
+}

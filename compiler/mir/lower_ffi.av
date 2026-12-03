@@ -84,12 +84,15 @@ pub fn (lw: MirLower) clayout_layout(t: Ty, loc: Location): Int {
   lw.lw_busy[name] = 1
   none: Array(Int) = []
   nonames: Array(String) = []
-  id = lw.lw_b.note_layout(name, mlk_clayout, none, nonames)
+  lkind = if t.c_union { mlk_cunion } else { mlk_clayout }
+  id = lw.lw_b.note_layout(name, lkind, none, nonames)
   fields: Array(Int) = []
   names: Array(String) = []
   for field in t.fields {
     ft = if field.ty.is_carray() {
       lw.carray_mty(field.ty, loc)
+    } else if field.ty.is_fn() || (field.ty.is_nilable() && ty_without_nil(field.ty).is_fn()) {
+      mt_ptr
     } else {
       lw.field_mty(field.ty, loc)
     }
@@ -1001,6 +1004,33 @@ pub fn (lw: MirLower) c_field_enum(e: Expr): Ty? {
   none
 }
 
+// The fn type of a C layout's function-pointer field that e names
+// (directly or through a Ptr), else nil.
+pub fn (lw: MirLower) c_field_fn(e: Expr): Ty? {
+  none: Ty? = nil
+  if e.kind == ex_field && !e.method_call {
+    if obj = e.object, ot = obj.ty {
+      lay = ot
+      if ot.is_ptr() {
+        if inner = ot.inner {
+          lay = inner
+        }
+      }
+      if lay.is_clayout() {
+        if ft = lay.field_named(e.ident) {
+          if ft.is_fn() {
+            return ft
+          }
+          if ft.is_nilable() && ty_without_nil(ft).is_fn() {
+            return ty_without_nil(ft)
+          }
+        }
+      }
+    }
+  }
+  none
+}
+
 // The C layout and its field that e names (directly or through a Ptr),
 // when the field is declared a plain `String` (not `String?`), else nil.
 pub fn (lw: MirLower) c_field_string(e: Expr): String? {
@@ -1179,6 +1209,14 @@ pub fn (lw: MirLower) lower_from_c(e: Expr, what: String): MOperand {
     po = lw.tmp(mt_ptr, b.rv_cast(po, mt_ptr))
   }
   p = lw.hold(po, mt_ptr)
+  if e.args.size == 1 {
+    isnull0 = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(p), b.c_null(mt_ptr)))
+    ok0 = lw.trap_open(isnull0, true)
+    targs0: Array(MOperand) = []
+    targs0.push(b.str_const("${what}.from_c needs a pointer that is not NULL"))
+    lw.trap_close(ok0, "avant_trap_expect", targs0, e.loc)
+    return lw.call_to(mt_str, "avant_str_from_c_nul", [b.copy_local(p)])
+  }
   no = lw.lower_expr(e.args[1])
   if lw.failed() {
     return b.c_i32(0)

@@ -1639,10 +1639,14 @@ typedef struct GcHeap {
   /* Set while a no-GC region takes a block past the heap limit. */
   int over_limit;
 
-  /* avant_gc_los.c. One dead scalar large buffer, kept for the next
-   * same-sized alloc: its pages stay allocated, its start bit is clear
-   * (no lookup finds it). */
-  AvantHeader *los_spare;
+  /* avant_gc_los.c. Up to 4 dead young large buffers (capped at 4 MiB total),
+   * matched by page-run count on reuse: their pages stay allocated, start bits
+   * clear (no lookup finds them). */
+#define LOS_SPARE_MAX 4
+#define LOS_SPARE_BUDGET (4u * 1024u * 1024u)
+  AvantHeader *los_spares[LOS_SPARE_MAX];
+  int los_spare_n;
+  uint64_t los_spare_bytes;
   /* The page-run bytes of every large object (the spare excluded): the
    * peak decomposition's pk_large and the stats line's los_now_bytes. */
   uint64_t large_bytes;
@@ -2050,6 +2054,7 @@ typedef struct GcHeap {
   /* (defer, the process-wide no-GC depth, is gone: each
    * thread's own, GcThread.nogc, is the region.) */
   PinEnt *pins;
+  PinEnt *pin_free;
   /* The task roots (avant_gc_task_root_add): spawned
    * tasks' capture records, under the world lock. */
   AvantGcTaskRoot *task_roots;
@@ -2341,6 +2346,7 @@ size_t gc_large_bytes(const AvantHeader *h);
 void gc_large_chunk_gone(uint64_t c);
 AvantHeader *gc_large_next(LargeIter *it);
 void gc_los_spare_drop(void);
+uint64_t gc_los_spare_total_bytes(void);
 void gc_release_large(AvantHeader *h);
 void gc_reclaim_young_large(void);
 void gc_sweep_large(void);

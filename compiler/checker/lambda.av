@@ -1697,7 +1697,7 @@ pub fn (checker_self: Checker) absorb_lambda_arg(expr: Expr, object: Ty) {
   }
   c = expr.callee
   takes = if object.is_array() {
-    c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if"
+    c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "map" || c == "select" || c == "reject" || c == "reduce" || c == "flat_map"
   } else if object.is_hash() || object.is_set() {
     c == "each" || c == "delete_if"
   } else {
@@ -1732,7 +1732,8 @@ pub fn (checker_self: Checker) absorb_lambda_arg(expr: Expr, object: Ty) {
 // The parameters are hidden names of their own, so the lambda reuses
 // no name of the function around it.
 pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Block? {
-  if expr.args.size != 1 {
+  want_args = if c == "reduce" { 2 } else { 1 }
+  if expr.args.size != want_args {
     return nil
   }
   if t = checker_self.lookup(f.ident) {
@@ -1742,7 +1743,7 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
   } else if checker_self.fn_indices_named(f.ident).size == 0 {
     return nil
   }
-  n = if c == "sort" || c == "sorted" { 2 } else { 1 }
+  n = if c == "sort" || c == "sorted" || c == "reduce" { 2 } else { 1 }
   b = Block.new(f.loc)
   b.paren = true
   call = Expr.new(ex_call, f.loc)

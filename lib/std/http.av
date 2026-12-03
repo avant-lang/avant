@@ -26,6 +26,13 @@ lib httpc {
   fun avant_http_req_later(req: Ptr(Void))
   fun avant_http_reply_send(id: Int, status: Int, ctype: String, head: String, body: Bytes): Int
   fun avant_http_listen(host: String, port: Int, max_body: Int, loops: Int, max_message: Int): Ptr(Void)
+  fun avant_http_listen_unix(path: String, max_body: Int, max_message: Int): Ptr(Void)
+  fun avant_http_prefork_arm_signals
+  fun avant_http_prefork_stopped: Int
+  fun avant_http_fork_worker: Int
+  fun avant_http_wait_any(out_status: Ptr(Int32)): Int
+  fun avant_http_kill_worker(pid: Int, sig: Int): Int
+  fun avant_http_exit_worker(code: Int)
   fun avant_http_port(srv: Ptr(Void)): Int
   fun avant_http_serve(srv: Ptr(Void), state: HttpState, cb: fn(HttpState, Ptr(Void)), ws_cb: fn(HttpState, Ptr(Void)), timer_cb: fn(HttpState, Ptr(Void))): Int
   fun avant_http_add_timer(srv: Ptr(Void), ms: Int)
@@ -1594,6 +1601,137 @@ pub fn listen(port: Int, host: String = "127.0.0.1", max_body: Int = 1048576, lo
   state = HttpState.new()
   state.bound_port = httpc.avant_http_port(handle)
   Server { handle: handle, state: state }
+}
+
+// Binds an HTTP/WebSocket server on a Unix domain socket at `path`.
+pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 1048576): Server | HttpError {
+  handle = httpc.avant_http_listen_unix(path, max_body, max_message)
+  if httpc.avant_http_take_status() != 0 {
+    return HttpError.new("could not listen on unix:${path}")
+  }
+  state = HttpState.new()
+  state.bound_port = 0
+  Server { handle: handle, state: state }
+}
+
+// Sends an HTTP/1.1 request over a Unix domain socket.
+pub fn request_unix(socket_path: String, method: String, path: String, body: String | Bytes = "".bytes, headers: Hash(String, String) = [:], timeout_ms: Int = 10000, idle_ms: Int = 0): Response | HttpError {
+  b = body_bytes(body)
+  buf = Buf.new()
+  buf.push_str("${method} ${path} HTTP/1.1\r\nHost: localhost\r\n")
+  for k, v in headers {
+    buf.push_str("${k}: ${v}\r\n")
+  }
+  buf.push_str("Content-Length: ${b.size}\r\nConnection: close\r\n\r\n")
+  buf.push_bytes(b)
+  limit = if timeout_ms <= 0 { 10000 } else { timeout_ms }
+  raw = httpc.avant_http_fetch(socket_path, -1, buf.to_s(), limit, idle_ms)
+  code = httpc.avant_http_take_status()
+  if code == 1 {
+    return HttpError.new("could not connect to unix:${socket_path}")
+  }
+  if code == 2 {
+    return HttpError.new("request to unix:${socket_path} timed out")
+  }
+  if code != 0 {
+    return HttpError.new("request to unix:${socket_path} failed (${code})")
+  }
+  status = httpc.avant_http_resp_status(raw)
+  if httpc.avant_http_take_status() != 0 {
+    return HttpError.new("invalid HTTP response from unix:${socket_path}")
+  }
+  resp_body = "".bytes
+  if method != "HEAD" {
+    resp_body = httpc.avant_http_resp_body(raw)
+    if httpc.avant_http_take_status() != 0 {
+      return HttpError.new("invalid HTTP response body from unix:${socket_path}")
+    }
+  }
+  resp_headers = httpc.avant_http_resp_headers(raw)
+  Response {
+    status: status,
+    hs: Headers { data: resp_headers },
+    ctype: "",
+    head: "",
+    body: resp_body,
+    deferred: false
+  }
+}
+
+pub fn get_unix(socket_path: String, path: String, timeout_ms: Int = 10000, headers: Hash(String, String) = [:]): Response | HttpError {
+  request_unix(socket_path, "GET", path, "".bytes, headers, timeout_ms, 0)
+}
+
+// Pre-forked worker supervisor: forks `workers` child processes (call
+// before starting threads or event loops). Each child invokes
+// `worker(worker_id)` (typically binding `http.listen(port, loops: 1)`
+// with SO_REUSEPORT) and exits. The supervisor respawns any worker that
+// exits unexpectedly (up to `max_restarts`, or indefinitely when < 0),
+// and forwards SIGTERM to all workers on SIGTERM/SIGINT.
+pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1): Int {
+  n = if workers < 1 { 1 } else { workers }
+  httpc.avant_http_prefork_arm_signals()
+  pids: Array(Int) = []
+  for i in 0..n {
+    pid = httpc.avant_http_fork_worker()
+    if pid == 0 {
+      worker(i)
+      httpc.avant_http_exit_worker(0)
+    }
+    if pid > 0 {
+      pids.push(pid)
+    }
+  }
+  restarts = 0
+  while pids.size > 0 {
+    if httpc.avant_http_prefork_stopped() != 0 {
+      for p in pids {
+        _ = httpc.avant_http_kill_worker(p, 15)
+      }
+      st: Int32 = 0
+      while httpc.avant_http_wait_any(&st) > 0 {
+      }
+      return restarts
+    }
+    st: Int32 = 0
+    dead = httpc.avant_http_wait_any(&st)
+    if dead <= 0 {
+      continue
+    }
+    slot = -1
+    for i, p in pids {
+      if p == dead {
+        slot = i
+        break
+      }
+    }
+    if slot < 0 {
+      continue
+    }
+    if httpc.avant_http_prefork_stopped() != 0 {
+      pids[slot] = pids[pids.size - 1]
+      _ = pids.pop()
+      continue
+    }
+    if st != 0 && (max_restarts < 0 || restarts < max_restarts) {
+      restarts += 1
+      npid = httpc.avant_http_fork_worker()
+      if npid == 0 {
+        worker(slot)
+        httpc.avant_http_exit_worker(0)
+      }
+      if npid > 0 {
+        pids[slot] = npid
+      } else {
+        pids[slot] = pids[pids.size - 1]
+        _ = pids.pop()
+      }
+    } else {
+      pids[slot] = pids[pids.size - 1]
+      _ = pids.pop()
+    }
+  }
+  restarts
 }
 
 // A URL component percent-decoded, as a router decodes a path segment

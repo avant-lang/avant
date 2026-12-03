@@ -1,0 +1,139 @@
+import std.testing
+import std.sync
+
+const class SortDir {
+  pub desc: Bool
+
+  fn initialize(self.desc) {
+  }
+}
+
+lib ffi3_c {
+  struct Pair {
+    a: Int32
+    b: Int32
+  }
+
+  union Val {
+    i: Int32
+    l: Int
+    d: Float64
+  }
+
+  struct Tagged {
+    tag: Int32
+    val: Val
+  }
+
+  struct Hook {
+    cb: (fn(Int32): Int32)?
+    tag: Int32
+  }
+
+  fun malloc(n: Int): Ptr(Void)
+  fun calloc(nmemb: Int, size: Int): Ptr(Void)
+  fun free(p: Ptr(Void))
+  fun memcpy(dst: Ptr(Void), src: String, n: Int): Ptr(Void)
+  fun qsort_r(base: Ptr(Void), nmemb: Int, size: Int, cmp: fn(Ptr(Void), Ptr(Void), Ptr(Void)): Int32, arg: Ptr(Void))
+}
+
+fn triple(x: Int32): Int32 {
+  x * 3
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("Ptr(Layout)[i] indexing", () {
+    raw = ffi3_c.calloc(3, Pair.size)
+    p = raw.as(Pair)
+    p[0].a = 10
+    p[0].b = 20
+    p[1].a = 30
+    p[1].b = 40
+    p[2].a = 50
+    p[2].b = 60
+    t.check_eq(p[0].a.to_i(), 10, "p[0].a")
+    t.check_eq(p[1].b.to_i(), 40, "p[1].b")
+    t.check_eq((p[2].a + p[2].b).to_i(), 110, "p[2] sum")
+    ffi3_c.free(raw)
+    nil
+  })
+
+  t.test("String.from_c(p) NUL-terminated", () {
+    raw = ffi3_c.calloc(16, 1)
+    _ = ffi3_c.memcpy(raw, "avant-ffi3", 10)
+    s = String.from_c(raw)
+    t.check_eq(s, "avant-ffi3", "String.from_c(p) reads up to NUL")
+    t.check_eq(String.from_c(raw, 5), "avant", "String.from_c(p, n) still works")
+    ffi3_c.free(raw)
+    nil
+  })
+
+  t.test("lib union size, alignment, and offset-0 overlay", () {
+    t.check_eq(Val.size, 8, "Val union size is 8")
+    t.check_eq(Tagged.size, 16, "Tagged struct with union size is 16")
+    raw = ffi3_c.calloc(1, Tagged.size)
+    tp = raw.as(Tagged)
+    tp.tag = 1
+    tp.val.l = 0x000000010000002a
+    // Little-endian x86-64: low 32 bits of l overlay i at offset 0
+    t.check_eq(tp.val.i.to_i(), 42, "union member i overlays l at offset 0")
+    tp.val.d = 3.5
+    t.check_eq(tp.val.d, 3.5, "union member d read back")
+    ffi3_c.free(raw)
+    nil
+  })
+
+  t.test("C layout function-pointer fields", () {
+    t.check_eq(Hook.size, 16, "Hook size with fn ptr + Int32 is 16")
+    raw = ffi3_c.calloc(1, Hook.size)
+    hp = raw.as(Hook)
+    hp.tag = 7
+    hp.cb = triple
+    hp.cb = (x: Int32) { x + 1 }
+    hp.cb = nil
+    t.check_eq(hp.tag.to_i(), 7, "Hook.tag intact")
+    ffi3_c.free(raw)
+    nil
+  })
+
+  t.test("sync.Callback with void* context via qsort_r", () {
+    dir = SortDir.new(true)
+    calls = sync.Mutex(Int).new(0)
+    cmp_fn = (a: Int32, b: Int32) {
+      calls.with (n) { n = n + 1 }
+      if dir.desc {
+        b - a
+      } else {
+        a - b
+      }
+    }
+    cb = sync.Callback(fn(Int32, Int32): Int32).new(cmp_fn)
+    raw = ffi3_c.calloc(4, 4)
+    arr = raw.as(Int32)
+    arr[0] = 3
+    arr[1] = 1
+    arr[2] = 4
+    arr[3] = 2
+    ffi3_c.qsort_r(raw, 4, 4, (pa: Ptr(Void), pb: Ptr(Void), ud: Ptr(Void)) {
+      f = sync.Callback(fn(Int32, Int32): Int32).from_ptr(ud)
+      va = pa.as(Int32)[0]
+      vb = pb.as(Int32)[0]
+      f(va, vb)
+    }, cb.ptr())
+    t.check_eq(arr[0].to_i(), 4, "qsort_r desc [0]")
+    t.check_eq(arr[1].to_i(), 3, "qsort_r desc [1]")
+    t.check_eq(arr[2].to_i(), 2, "qsort_r desc [2]")
+    t.check_eq(arr[3].to_i(), 1, "qsort_r desc [3]")
+    n_calls = calls.with (n) { n }
+    t.check(n_calls > 0, "qsort_r invoked Avant closure via Callback")
+    cb.close()
+    // Closing twice is idempotent
+    cb.close()
+    ffi3_c.free(raw)
+    nil
+  })
+
+  t.finish()
+}

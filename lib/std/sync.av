@@ -51,36 +51,66 @@ pub class Channel(T) {
     self.slots = Array(T?).new(n)
   }
 
-  pub fn send(value: T): Bool {
+  pub fn send(value: T, timeout_ms: Int = -1): Bool {
     avant_gate_lock(gate)
     ok = false
+    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
     if cap == 0 {
-      while has && !closed {
-        avant_gate_wait(gate)
-      }
-      if !closed {
-        self.cell = value
-        self.has = true
-        self.sent = sent + 1
-        mine = sent
-        avant_gate_broadcast(gate)
-        while taken < mine && !closed {
-          avant_gate_wait(gate)
+      if timeout_ms == 0 {
+        // Non-blocking rendezvous send has no buffer slot to place into.
+      } else {
+        timed_out = false
+        while has && !closed && !timed_out {
+          if timeout_ms < 0 {
+            avant_gate_wait(gate)
+          } else {
+            rem = deadline - now_ms()
+            if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+              timed_out = true
+            }
+          }
         }
-        if taken >= mine {
-          ok = true
-        } else {
-          // Closed before a receiver took it: the value goes back.
-          self.cell = nil
-          self.has = false
+        if !closed && !has && !timed_out {
+          self.cell = value
+          self.has = true
+          self.sent = sent + 1
+          mine = sent
           avant_gate_broadcast(gate)
+          while taken < mine && !closed && !timed_out {
+            if timeout_ms < 0 {
+              avant_gate_wait(gate)
+            } else {
+              rem = deadline - now_ms()
+              if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+                timed_out = true
+              }
+            }
+          }
+          if taken >= mine {
+            ok = true
+          } else {
+            // Closed or timed out before a receiver took it: the value goes back.
+            self.cell = nil
+            self.has = false
+            avant_gate_broadcast(gate)
+          }
         }
       }
     } else {
-      while count == cap && !closed {
-        avant_gate_wait(gate)
+      timed_out = false
+      while count == cap && !closed && !timed_out {
+        if timeout_ms < 0 {
+          avant_gate_wait(gate)
+        } else if timeout_ms == 0 {
+          timed_out = true
+        } else {
+          rem = deadline - now_ms()
+          if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+            timed_out = true
+          }
+        }
       }
-      if !closed {
+      if !closed && count < cap && !timed_out {
         slots[(head + count) % cap] = value
         self.count = count + 1
         avant_gate_broadcast(gate)
@@ -91,12 +121,36 @@ pub class Channel(T) {
     ok
   }
 
-  pub fn recv: T? {
+  pub fn try_send(value: T): Bool {
+    avant_gate_lock(gate)
+    ok = false
+    if cap > 0 && count < cap && !closed {
+      slots[(head + count) % cap] = value
+      self.count = count + 1
+      avant_gate_broadcast(gate)
+      ok = true
+    }
+    avant_gate_unlock(gate)
+    ok
+  }
+
+  pub fn recv(timeout_ms: Int = -1): T? {
     avant_gate_lock(gate)
     got: T? = nil
+    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
     if cap == 0 {
-      while !has && !closed {
-        avant_gate_wait(gate)
+      timed_out = false
+      while !has && !closed && !timed_out {
+        if timeout_ms < 0 {
+          avant_gate_wait(gate)
+        } else if timeout_ms == 0 {
+          timed_out = true
+        } else {
+          rem = deadline - now_ms()
+          if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+            timed_out = true
+          }
+        }
       }
       if has {
         got = cell
@@ -106,8 +160,18 @@ pub class Channel(T) {
         avant_gate_broadcast(gate)
       }
     } else {
-      while count == 0 && !closed {
-        avant_gate_wait(gate)
+      timed_out = false
+      while count == 0 && !closed && !timed_out {
+        if timeout_ms < 0 {
+          avant_gate_wait(gate)
+        } else if timeout_ms == 0 {
+          timed_out = true
+        } else {
+          rem = deadline - now_ms()
+          if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+            timed_out = true
+          }
+        }
       }
       if count > 0 {
         got = slots[head]
@@ -119,6 +183,10 @@ pub class Channel(T) {
     }
     avant_gate_unlock(gate)
     got
+  }
+
+  pub fn try_recv: T? {
+    self.recv(0)
   }
 
   pub fn close {
@@ -233,5 +301,57 @@ pub fn set_pool_size(n: Int) {
   }
   if pool_rt.avant_set_pool_size(n) != 0 {
     panic("sync.set_pool_size(${n}) after the thread pool's size was fixed: it is fixed when the pool starts (the first spawn or .parallel) or when http.listen without loops: takes its loop count from it")
+  }
+}
+
+// Callback(T) pins a shareable value (such as a shareable fn closure,
+// Channel, Mutex, or const class) at a stable address so C APIs with a
+// `void *` context parameter can receive cb.ptr() and recover the value
+// inside a C callback with Callback(T).from_ptr(p). Call cb.close()
+// once C will no longer invoke the callback to release the GC pin.
+pub class Callback(T) {
+  value: T?
+  closed: Bool
+  gate: UInt64
+
+  fn initialize(v: T) {
+    self.value = v
+    self.closed = false
+    self.gate = avant_gate_new()
+    avant_callback_pin(self)
+  }
+
+  pub fn ptr: Ptr(Void) {
+    avant_gate_lock(gate)
+    if closed {
+      avant_gate_unlock(gate)
+      panic("sync.Callback has been closed")
+    }
+    p = avant_callback_ptr(self)
+    avant_gate_unlock(gate)
+    p
+  }
+
+  pub fn get: T {
+    avant_gate_lock(gate)
+    if v = value {
+      avant_gate_unlock(gate)
+      return v
+    }
+    avant_gate_unlock(gate)
+    panic("sync.Callback has been closed")
+    self.value.expect("sync.Callback has been closed")
+  }
+
+  pub fn close {
+    avant_gate_lock(gate)
+    if !closed {
+      self.closed = true
+      self.value = nil
+      avant_gate_unlock(gate)
+      avant_callback_unpin(self)
+      return
+    }
+    avant_gate_unlock(gate)
   }
 }

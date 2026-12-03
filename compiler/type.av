@@ -101,11 +101,18 @@ pub class Ty {
   // only in a `fun` signature and a C layout's field, where the back end passes
   // and stores the C width and converts at the boundary.
   pub c_scalar: Int = 0
+  // C union declared inside a `lib` block (`union Name { ... }`): every
+  // field sits at offset 0 with C union size and alignment.
+  pub c_union: Bool = false
   // Marked `Error`: a class or struct declared `class E: Error`; in a
   // union it is a failure (ty_failures below). Set on the type's one Ty
   // when the resolver binds its declaration (resolve.av load_types,
   // instantiate_template), so every check sees it.
   pub error_mark: Bool = false
+  // Declared `const class`: fields are set only in initialize and every
+  // field is thread-shareable, so instances cross tasks and handlers as
+  // shared references without copying or locking.
+  pub is_const: Bool = false
   // An enum's members (tyk_enum), nil for every other type.
   pub members_of: TyEnum? = nil
   // A C array's length (tyk_carray), 0 for every other type.
@@ -1509,6 +1516,21 @@ pub fn ptr_elem_ok(t: Ty): Bool {
 // the same rule (mir/types.av set_fields).
 pub fn c_size_of(t: Ty): Int {
   if t.is_clayout() {
+    if t.c_union {
+      sz = 0
+      al = 1
+      for f in t.fields {
+        fs = c_size_of(f.ty)
+        fa = c_align_of(f.ty)
+        if fs > sz {
+          sz = fs
+        }
+        if fa > al {
+          al = fa
+        }
+      }
+      return ((sz + al - 1) / al) * al
+    }
     off = 0
     al = 1
     for f in t.fields {

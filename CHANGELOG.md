@@ -1,5 +1,25 @@
 # Avant Language changelog
 
+## 0.55.0 - 2026-12-03
+
+### Added
+
+* Language expressiveness: struct literal field punning (`Point { x, y }`), multi-line triple-quoted strings (`"""..."""`) with automatic dedent and `${expr}` interpolation, selective imports (`import std.json { Json }`, `import mod { Name, ... }`), and inlined `Array` collection helpers (`map`, `select`, `reject`, `reduce`, `flat_map`).
+* Shareable immutable classes (`const class`) and shareable `fn` closures across `spawn`, `.parallel`, `Channel`, HTTP handlers, and timers, with capture snapshotting and type-directed collection freezing.
+* Recursive and union data ergonomics: nested union literal inference (`a: AnyData = ["x": 1, "y": [true, "s"]]`), `==` on unions, recursive aliases, and nilable-value `Hash`, and `json.decode`/`json.encode` for recursive aliases and JSON-kind unions.
+* FFI improvements: `Ptr(Layout)[i]` indexing, 1-argument NUL-terminated `String.from_c(p)`, function-pointer fields in C layouts, `union` declarations inside `lib` blocks, `pkg = [...]` (`pkg-config`) in `[c]` manifests, and `sync.Callback(T)` for pinning shareable values and closures behind a stable `Ptr(Void)` for C `void *` callback contexts.
+* `std.crypto`: `hmac_sha256`, `hmac_sha256_hex`, and `constant_time_eq`.
+* `std.sync`: non-blocking and timed channel operations (`try_recv()`, `try_send(v)`, `recv(timeout_ms)`, `send(v, timeout_ms)`).
+* `std.sqlite`: embedded SQLite 3.54.1 database (vendored public-domain amalgamation, linked on demand) with prepared statements, typed bind/column getters, transactions, and blocking I/O.
+* `std.http`: Unix-socket server & client (`http.listen_unix`, `http.get_unix`, `http.request_unix`) and pre-forked worker supervisor (`http.serve_workers` with automatic crash respawn and signal forwarding).
+* `std.tls`: OpenSSL TLS module (linked on demand with `-lssl -lcrypto`) providing TCP client + STARTTLS upgrade, TLS client & server with strict CA/hostname verification, HTTPS client & server, and WSS client & server (with multi-record frame reassembly).
+* Cross-language benchmarks for the new stdlib modules (`bench/sqlite/` and `bench/tls/` in Avant, C, Rust, Go, and Crystal).
+
+### Changed
+
+* Performance improvements: 4-slot page-matched dead-LOS spare cache (`runtime/avant_gc_los.c`), `PinEnt` freelist and uncontended single-thread pin fast-path (`runtime/avant_gc_roots.c`), `malloc_trim(0)` on full GC (`runtime/avant_gc_collect.c`), lazy GC frame linking (`compiler/llvm/emit_gc.av`), `fastcc` for non-address-taken internal Avant functions in `--release` (`compiler/llvm/emit.av`), and `-O3` runtime builds (`runtime/build.sh`). On this machine vs. v0.53.0: Valk GC whole process 0.514 s → 0.499 s (`tree churn` 154 ms → 139 ms, -9.7%), HTTP Method B 4.11M → 4.19M req/s (peak 4.20M), and LangArena 50/50 at 85.17 s.
+* The compiler is built from v0.54.0.
+
 ## 0.54.0 - 2026-12-03
 
 ### Fixed

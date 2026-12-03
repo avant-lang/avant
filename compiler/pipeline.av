@@ -576,6 +576,7 @@ pub fn fill_std_link(program: Program, box: IrBox) {
     }
   }
   os = false
+  dig = false
   for mod in program.mods {
     if (mod.name == "std.random" || mod.name == "std.time") && !os {
       // The system's entropy, wall clock and sleep (one object for both).
@@ -586,8 +587,18 @@ pub fn fill_std_link(program: Program, box: IrBox) {
       // zlib is vendored inside avant_zlib.o: no -lz.
       box.std_objects.push("${root}/runtime/build/avant_zlib.o")
     }
-    if mod.name == "std.digest" {
-      // CRC-32 and SHA-256 with the vendored fast paths inside.
+    if mod.name == "std.sqlite" {
+      // SQLite amalgamation is vendored inside avant_sqlite.o.
+      box.std_objects.push("${root}/runtime/build/avant_sqlite.o")
+    }
+    if mod.name == "std.tls" {
+      box.std_objects.push("${root}/runtime/build/avant_ssl.o")
+      box.std_flags.push("-lssl")
+      box.std_flags.push("-lcrypto")
+    }
+    if (mod.name == "std.digest" || mod.name == "std.crypto") && !dig {
+      // CRC-32, SHA-256, HMAC-SHA256 and constant-time compare.
+      dig = true
       box.std_objects.push("${root}/runtime/build/avant_digest.o")
     }
     if mod.name == "std.base64" {
@@ -638,6 +649,7 @@ pub class PkgCUnit {
   pub include: Array(String) = []
   pub flags: Array(String) = []
   pub libs: Array(String) = []
+  pub pkg: Array(String) = []
 
   fn initialize(self.name, self.dir) {
   }
@@ -675,6 +687,12 @@ pub fn pkg_c_what(man: PkgManifest): String {
     }
     b.push_str("the system's ${pkg_c_list(man.c_system)} instead of its sources")
   }
+  if man.c_pkg.size > 0 {
+    if b.size > 0 {
+      b.push_str("; ")
+    }
+    b.push_str("pkg-config packages ${pkg_c_list(man.c_pkg)}")
+  }
   b.to_s()
 }
 
@@ -706,6 +724,7 @@ pub fn plan_pkg_c(loader: Loader, box: IrBox): Bool {
       unit.include.concat(root.c_include)
       unit.flags.concat(root.c_flags)
       unit.libs.concat(root.c_libs)
+      unit.pkg.concat(root.c_pkg)
       box.pkg_c.push(unit)
     }
     for p in ds.pkgs {
@@ -722,7 +741,7 @@ pub fn plan_pkg_c(loader: Loader, box: IrBox): Bool {
         diag_puts("${man_path}: [link] ${p.name} = \"source\", but ${p.name} carries no C sources (${pkg_c_what(man)}): write ${p.name} = \"system\"")
         return false
       }
-      if mode == "system" && man.c_sources.size > 0 && man.c_system.size == 0 {
+      if mode == "system" && man.c_sources.size > 0 && man.c_system.size == 0 && man.c_pkg.size == 0 {
         diag_puts("${man_path}: [link] ${p.name} = \"system\", but ${p.name} names no system library to link instead of its C sources: write ${p.name} = \"source\"")
         return false
       }
@@ -735,6 +754,7 @@ pub fn plan_pkg_c(loader: Loader, box: IrBox): Bool {
         unit.libs.concat(man.c_system)
       }
       unit.libs.concat(man.c_libs)
+      unit.pkg.concat(man.c_pkg)
       box.pkg_c.push(unit)
     }
   }
@@ -814,16 +834,74 @@ pub fn pkg_c_headers(unit: PkgCUnit): String {
   b.to_s()
 }
 
+// Split ASCII-whitespace-separated tokens from pkg-config output.
+pub fn pkg_config_split(text: String): Array(String) {
+  out: Array(String) = []
+  cur = Buf.new()
+  for b in text.bytes {
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      if cur.size > 0 {
+        out.push(cur.to_s())
+        cur = Buf.new()
+      }
+    } else {
+      cur.push_byte(b)
+    }
+  }
+  if cur.size > 0 {
+    out.push(cur.to_s())
+  }
+  out
+}
+
+pub fn run_pkg_config(pkgs: Array(String), mode_flag: String, unit_name: String): Array(String)? {
+  args: Array(String) = ["pkg-config", mode_flag]
+  args.concat(pkgs)
+  dir = tmp_new_dir()
+  out = "${dir}/pkg-config.out"
+  err = "${dir}/pkg-config.err"
+  rc = tool_run_split("/usr/bin/env", args, out, err)
+  if rc != 0 {
+    emsg = (fs.read(err) ?? "").strip()
+    if emsg.size > 0 {
+      diag_puts("package ${unit_name}: pkg-config ${mode_flag} failed for ${pkg_c_list(pkgs)}: ${emsg}")
+    } else {
+      diag_puts("package ${unit_name}: pkg-config ${mode_flag} failed for ${pkg_c_list(pkgs)}")
+    }
+    return nil
+  }
+  pkg_config_split(fs.read(out) ?? "")
+}
+
 // Compiles a package's C sources (or takes them from the cache, keyed by
 // the C compiler, the flags and the contents of the sources and their
 // headers, so a new version or another compiler is compiled again) and
 // adds them and its libraries to the link.
 pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
+  pkg_cflags: Array(String) = []
+  pkg_libs: Array(String) = []
+  if unit.pkg.size > 0 {
+    if unit.sources.size > 0 {
+      if cf = run_pkg_config(unit.pkg, "--cflags", unit.name) {
+        pkg_cflags.concat(cf)
+      } else {
+        return false
+      }
+    }
+    if lf = run_pkg_config(unit.pkg, "--libs", unit.name) {
+      pkg_libs.concat(lf)
+    } else {
+      return false
+    }
+  }
   if unit.sources.size > 0 {
     key_text = Buf.new()
     key_text.push_str("package C 1\n${cc_identity()}\n")
     for f in unit.flags {
       key_text.push_str("flag ${f}\n")
+    }
+    for f in pkg_cflags {
+      key_text.push_str("pkg-cflag ${f}\n")
     }
     for inc in unit.include {
       key_text.push_str("include ${inc}\n")
@@ -881,6 +959,7 @@ pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
         args.push(join_dir(unit.dir, inc))
       }
       args.concat(unit.flags)
+      args.concat(pkg_cflags)
       args.push("-o")
       args.push(obj)
       args.push(join_dir(unit.dir, src))
@@ -897,6 +976,9 @@ pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
   }
   for lname in unit.libs {
     job.flags.push("-l${lname}")
+  }
+  for lflag in pkg_libs {
+    job.flags.push(lflag)
   }
   true
 }

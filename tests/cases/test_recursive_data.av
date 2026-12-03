@@ -1,0 +1,85 @@
+import std.testing
+import std.json
+
+type AnyData = Nil | Bool | Int | Float64 | String | Array(AnyData) | Hash(String, AnyData)
+
+struct Envelope {
+  pub name: String
+  pub data: AnyData
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("nested union literal inference and equality", () {
+    a: AnyData = ["x": 1, "y": [true, "s", nil, 3.5], "empty_arr": [], "empty_obj": [:]]
+    b: AnyData = ["y": [true, "s", nil, 3.5], "empty_obj": [:], "x": 1, "empty_arr": []]
+    c: AnyData = ["x": 2, "y": [true, "s", nil, 3.5], "empty_arr": [], "empty_obj": [:]]
+
+    t.check(a == b, "AnyData deep equality regardless of hash key order")
+    t.check(a != c, "AnyData inequality on changed value")
+
+    u1: Int | String = 42
+    u2: Int | String = 42
+    u3: Int | String = "42"
+    t.check(u1 == u2, "union == same member")
+    t.check(u1 != u3, "union != different member")
+
+    // Array.has on union elements
+    items: Array(AnyData) = [1, "two", [3, 4]]
+    t.check(items.has("two"), "Array(AnyData).has string")
+    t.check(items.has([3, 4]), "Array(AnyData).has nested array")
+    t.check(!items.has(99), "Array(AnyData).has missing")
+    nil
+  })
+
+  t.test("json.decode and json.encode on recursive AnyData", () {
+    raw = """{"name":"alumna","active":true,"count":7,"pi":3.5,"none":null,"tags":["a",1,false],"meta":{"k":"v","nested":[1,2]}}"""
+    decoded = json.decode(raw, Hash(String, AnyData)) else e {
+      t.check(false, "decode Hash(String, AnyData): ${e.message}")
+      return nil
+    }
+    want: Hash(String, AnyData) = [
+      "name": "alumna",
+      "active": true,
+      "count": 7,
+      "pi": 3.5,
+      "none": nil,
+      "tags": ["a", 1, false],
+      "meta": ["k": "v", "nested": [1, 2]],
+    ]
+    t.check(decoded == want, "decoded Hash(String, AnyData) equals literal")
+
+    encoded = json.encode(decoded)
+    decoded2 = json.decode(encoded, Hash(String, AnyData)) else e {
+      t.check(false, "roundtrip decode: ${e.message}")
+      return nil
+    }
+    t.check(decoded2 == want, "json.encode -> json.decode roundtrip")
+
+    // Top-level AnyData decode/encode
+    top: AnyData = nil
+    if v = json.decode("[1,\"x\",true,null,{\"a\":2}]", AnyData) {
+      top = v
+    } else {
+      t.check(false, "decode top-level AnyData failed")
+      return nil
+    }
+    want_top: AnyData = [1, "x", true, nil, ["a": 2]]
+    t.check(top == want_top, "top-level AnyData decode")
+    t.check_eq(json.encode(top), "[1,\"x\",true,null,{\"a\":2}]", "top-level AnyData encode")
+
+    // Struct with AnyData field
+    env_raw = """{"name":"req","data":{"ok":true,"ids":[10,20]}}"""
+    env = json.decode(env_raw, Envelope) else e {
+      t.check(false, "decode Envelope: ${e.message}")
+      return nil
+    }
+    t.check_eq(env.name, "req", "Envelope.name")
+    want_data: AnyData = ["ok": true, "ids": [10, 20]]
+    t.check(env.data == want_data, "Envelope.data")
+    nil
+  })
+
+  t.finish()
+}
