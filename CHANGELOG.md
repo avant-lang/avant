@@ -1,5 +1,24 @@
 # Avant Language changelog
 
+## 0.54.0 - 2026-12-03
+
+### Fixed
+
+* A delayed HTTP response (`Response.later`) now disarms uSockets' long idle timeout (`us_socket_long_timeout`) alongside the short timeout so connections with idle timeouts above 952 s are not closed while a reply is pending.
+* Task stack overflows under ThreadSanitizer with generated-code instrumentation now use a 256 KiB alternate signal stack, preventing bare `SIGSEGV` crashes when TSan's signal wrapper runs on the alternate stack.
+* `std.fs`: `fs.exists` and `fs.is_dir` now both query `stat()` consistently (no longer contradicting each other on `stat` errors).
+
+### Added
+
+* `std.fs`: `fs.try_exists(path): Bool | IoError` and `fs.try_is_dir(path): Bool | IoError` to distinguish permission/I/O/symlink-loop errors from a missing path.
+* `docs/gc-invariants.md` and `docs/benchmarking.md`: collector/runtime contracts and measurement rules documented beside the code.
+
+### Changed
+
+* Structural refactors: split the 7,298-line `runtime/avant_http.c` monolith into seven focused modules under `runtime/http/`; extracted `ExprCtx` and `WalkState` from `Checker` (`compiler/checker.av`); split `gc_collect` (`runtime/avant_gc_collect.c`) into six phase helpers.
+* Test runner and CI speedups: replaced quadratic and cubic coverage merging/LCOV writing in `compiler/cov_report.av` with hash-indexed linear lookups and switched JUnit fragment concatenation to `Buf`; ordered `[test] first` heavy files before `--shard` dealing; split `.github/workflows/diff.yml` into three parallel jobs (`fuzz`, `mutants`, `plants`) with parallel fuzz/mutant execution; enabled apt, `re2c`, and split LLVM caches across CI workflows; set 4 jobs on `v4`; made `tools/ci-local.sh` clean `src-*` build trees after green jobs and made `tools/release-check.sh` path-aware for non-code edits beside a green final.
+* The compiler is built from v0.53.0.
+
 ## 0.53.0 - 2026-12-02
 
 ### Fixed: wrong results and safety
