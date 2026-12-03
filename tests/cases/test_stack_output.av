@@ -93,7 +93,10 @@ fn test_main(c: Checks) {
     run_waves(jobs)
     runs: Array(HJob) = []
     for m2 in modes {
-      runs.push(run_job_env(dir, "so-print${m2}.bin", "so-print${m2}", "-u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY"))
+      // Under an 8 MiB stack limit: the overflow needs a limit (under
+      // none the main thread's stack grows into the rest of memory).
+      a1: Array(String) = ["-c", "cd ${dir} && ulimit -s 8192 && exec env -u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY ./so-print${m2}.bin > so-print${m2}.out 2> so-print${m2}.err < /dev/null"]
+      runs.push(HJob.new("/bin/sh", a1, "${dir}/so-print${m2}.sh.log"))
     }
     run_waves(runs)
     for i in 0..modes.size {
@@ -104,8 +107,34 @@ fn test_main(c: Checks) {
       c.eq_str(lines_whole(log_text("${dir}/so-print${m3}.out")), "", "${m3}: stdout keeps every line, whole")
     }
     long_lines(c, compiler, dir)
+    crash_record(c, dir)
   } else {
     c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+// AVANT_CRASH_STACK=DIR: the overflow also writes its record to a file
+// there, the stderr line first, then the program's functions on the
+// stack, a recursion's run of one name written once with its count.
+// Under an 8 MiB stack limit, as the runs above.
+fn crash_record(c: Checks, dir: String) {
+  cs = "${dir}/crash-stack"
+  mkdir_p(cs)
+  for m in ["--debug", "--release"] {
+    w = "${cs}/${m}"
+    mkdir_p(w)
+    _ = run_out("/bin/sh", ["-c", "(ulimit -s 8192 && exec env -u AVANT_GC_STRESS -u AVANT_GC_VERIFY -u AVANT_YOUNG_MB -u AVANT_NURSERY AVANT_CRASH_STACK=${w} ${dir}/so-print${m}.bin > ${cs}/out${m} 2> ${cs}/err${m}); echo $? > ${cs}/status${m}"], "${cs}/sh${m}.log")
+    c.eq_str(log_text("${cs}/status${m}").strip(), "1", "${m}: with AVANT_CRASH_STACK the overflow still ends it with status 1")
+    names = fs.list(w) ?? []
+    c.eq_int(names.size, 1, "${m}: AVANT_CRASH_STACK: one record")
+    if names.size == 1 {
+      rec = log_text("${w}/${names[0]}")
+      err = log_text("${cs}/err${m}")
+      c.expect(names[0].starts_with("crash-") && names[0].ends_with(".txt"), "${m}: the record is crash-PID-TID.txt: ${names[0]}")
+      c.expect(err.size > 0 && rec.starts_with(err), "${m}: the record starts with the stderr line")
+      c.expect(rec.contains("the program's functions on the stack, innermost first:\n  deep ("), "${m}: the record names the recursion's function first")
+      c.expect(rec.contains("\n  main\n") || rec.contains("\n  main ("), "${m}: the record reaches main")
+    }
   }
 }
 

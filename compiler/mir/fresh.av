@@ -96,9 +96,7 @@ fn mir_fresh_block(m: MModule, f: MFunc, b: Int, open: Array(UInt64), edit: Bool
   blk = f.blocks[b]
   n = f.locals.size
   out: Array(MStmt) = []
-  j = 0
-  while j < blk.stmts.size {
-    st = blk.stmts[j]
+  for j, st in blk.stmts {
     h = mir_fresh_holder(st)
     keep = true
     if h >= 0 && h < n {
@@ -156,7 +154,6 @@ fn mir_fresh_block(m: MModule, f: MFunc, b: Int, open: Array(UInt64), edit: Bool
     if keep && edit {
       out.push(st)
     }
-    j += 1
   }
   if edit && out.size != blk.stmts.size {
     blk.stmts = out
@@ -329,6 +326,6 @@ pub fn mir_fresh_pass(m: MModule) {
   }
   for f in m.funcs {
     mir_fresh_init_barriers(m, f)
-    dummy = mir_fresh_func(m, f, true)
+    mir_fresh_func(m, f, true)
   }
 }

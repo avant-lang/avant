@@ -102,10 +102,9 @@ pub fn (checker_self: Checker) annotate_vstep(prev: Stmt, stmt: Stmt) {
 
 pub fn (checker_self: Checker) body_vstep(body: Array(Stmt), ivar: String): Int {
   step = -1
-  i = 0
-  while i < body.size {
-    got = checker_self.stmt_vstep(body[i], ivar)
-    if got == 0 - 2 {
+  for stmt in body {
+    got = checker_self.stmt_vstep(stmt, ivar)
+    if got == -2 {
       return -1
     }
     if got > 0 {
@@ -115,7 +114,6 @@ pub fn (checker_self: Checker) body_vstep(body: Array(Stmt), ivar: String): Int 
         return -1
       }
     }
-    i += 1
   }
   step
 }
@@ -127,7 +125,7 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
         if v = s.value, v.kind == ex_int && v.int_bits >= 1 && v.int_bits <= 1000000 {
           return v.int_bits.to_i()
         }
-        return 0 - 2
+        return -2
       }
       if s.op == tk_eq {
         if v = s.value, v.kind == ex_binary && v.op == tk_plus, l = v.left, r = v.right {
@@ -138,15 +136,15 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
             return l.int_bits.to_i()
           }
         }
-        return 0 - 2
+        return -2
       }
-      return 0 - 2
+      return -2
     }
   }
   for st in s.then_body {
     got = checker_self.stmt_vstep(st, ivar)
-    if got == 0 - 2 {
-      return 0 - 2
+    if got == -2 {
+      return -2
     }
     if got > 0 {
       return got
@@ -154,8 +152,8 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
   }
   for st in s.else_body {
     got = checker_self.stmt_vstep(st, ivar)
-    if got == 0 - 2 {
-      return 0 - 2
+    if got == -2 {
+      return -2
     }
     if got > 0 {
       return got
@@ -163,8 +161,8 @@ pub fn (checker_self: Checker) stmt_vstep(s: Stmt, ivar: String): Int {
   }
   for st in s.body {
     got = checker_self.stmt_vstep(st, ivar)
-    if got == 0 - 2 {
-      return 0 - 2
+    if got == -2 {
+      return -2
     }
     if got > 0 {
       return got
@@ -178,8 +176,8 @@ pub fn (checker_self: Checker) sv_put(v: String, cont: String, st: Int) {
     checker_self.sv_remove_var(v)
     return
   }
-  for i in 0..checker_self.facts.sv_var.size {
-    if checker_self.facts.sv_var[i] == v {
+  for i, name in checker_self.facts.sv_var {
+    if name == v {
       checker_self.facts.sv_cont[i] = cont
       checker_self.facts.sv_stamp[i] = st
       return
@@ -191,8 +189,8 @@ pub fn (checker_self: Checker) sv_put(v: String, cont: String, st: Int) {
 }
 
 pub fn (checker_self: Checker) sv_get(v: String): String {
-  for i in 0..checker_self.facts.sv_var.size {
-    if checker_self.facts.sv_var[i] == v {
+  for i, name in checker_self.facts.sv_var {
+    if name == v {
       return checker_self.facts.sv_cont[i]
     }
   }
@@ -206,9 +204,9 @@ pub fn (checker_self: Checker) sv_remove_var(v: String) {
   kept_v: Array(String) = []
   kept_c: Array(String) = []
   kept_s: Array(Int) = []
-  for i in 0..checker_self.facts.sv_var.size {
-    if checker_self.facts.sv_var[i] != v {
-      kept_v.push(checker_self.facts.sv_var[i])
+  for i, name in checker_self.facts.sv_var {
+    if name != v {
+      kept_v.push(name)
       kept_c.push(checker_self.facts.sv_cont[i])
       kept_s.push(checker_self.facts.sv_stamp[i])
     }
@@ -222,8 +220,8 @@ pub fn (checker_self: Checker) sv_remove_var(v: String) {
 pub fn (checker_self: Checker) fact_best(v: String, cont: String): Int {
   best = -1
   at = -1
-  for i in 0..checker_self.facts.fact_var.size {
-    if checker_self.facts.fact_live[i] == 1 && checker_self.facts.fact_var[i] == v && checker_self.facts.fact_cont[i] == cont && checker_self.facts.fact_slack[i] > best {
+  for i, name in checker_self.facts.fact_var {
+    if checker_self.facts.fact_live[i] == 1 && name == v && checker_self.facts.fact_cont[i] == cont && checker_self.facts.fact_slack[i] > best {
       best = checker_self.facts.fact_slack[i]
       at = i
     }
@@ -242,8 +240,8 @@ pub fn (checker_self: Checker) log_use(fi: Int, e: Expr) {
 
 pub fn (checker_self: Checker) fact_slack_of(v: String, cont: String): Int {
   best = -1
-  for i in 0..checker_self.facts.fact_var.size {
-    if checker_self.facts.fact_live[i] == 1 && checker_self.facts.fact_var[i] == v && checker_self.facts.fact_cont[i] == cont && checker_self.facts.fact_slack[i] > best {
+  for i, name in checker_self.facts.fact_var {
+    if checker_self.facts.fact_live[i] == 1 && name == v && checker_self.facts.fact_cont[i] == cont && checker_self.facts.fact_slack[i] > best {
       best = checker_self.facts.fact_slack[i]
     }
   }
@@ -255,8 +253,8 @@ pub fn (checker_self: Checker) fact_slack_of(v: String, cont: String): Int {
 // still bounds i by the size it was read with.
 pub fn (checker_self: Checker) fact_any_slack(v: String): Int {
   best = -1
-  for i in 0..checker_self.facts.fact_var.size {
-    if checker_self.facts.fact_live[i] >= 1 && checker_self.facts.fact_var[i] == v && checker_self.facts.fact_slack[i] > best {
+  for i, name in checker_self.facts.fact_var {
+    if checker_self.facts.fact_live[i] >= 1 && name == v && checker_self.facts.fact_slack[i] > best {
       best = checker_self.facts.fact_slack[i]
     }
   }
@@ -264,8 +262,8 @@ pub fn (checker_self: Checker) fact_any_slack(v: String): Int {
 }
 
 pub fn (checker_self: Checker) kill_facts_for(v: String) {
-  for i in 0..checker_self.facts.fact_var.size {
-    if checker_self.facts.fact_var[i] == v {
+  for i, name in checker_self.facts.fact_var {
+    if name == v {
       checker_self.facts.fact_live[i] = 0
     }
     if checker_self.facts.fact_cont[i] == v {
@@ -285,8 +283,8 @@ pub fn (checker_self: Checker) bv_put(v: String, cont: String, delta: Int, st: I
     checker_self.bv_remove_var(v)
     return
   }
-  for i in 0..checker_self.facts.bv_var.size {
-    if checker_self.facts.bv_var[i] == v {
+  for i, name in checker_self.facts.bv_var {
+    if name == v {
       checker_self.facts.bv_cont[i] = cont
       checker_self.facts.bv_delta[i] = delta
       checker_self.facts.bv_stamp[i] = st
@@ -300,8 +298,8 @@ pub fn (checker_self: Checker) bv_put(v: String, cont: String, delta: Int, st: I
 }
 
 pub fn (checker_self: Checker) bv_get(v: String): String {
-  for i in 0..checker_self.facts.bv_var.size {
-    if checker_self.facts.bv_var[i] == v {
+  for i, name in checker_self.facts.bv_var {
+    if name == v {
       return checker_self.facts.bv_cont[i]
     }
   }
@@ -309,8 +307,8 @@ pub fn (checker_self: Checker) bv_get(v: String): String {
 }
 
 pub fn (checker_self: Checker) bv_delta_of(v: String): Int {
-  for i in 0..checker_self.facts.bv_var.size {
-    if checker_self.facts.bv_var[i] == v {
+  for i, name in checker_self.facts.bv_var {
+    if name == v {
       return checker_self.facts.bv_delta[i]
     }
   }
@@ -325,9 +323,9 @@ pub fn (checker_self: Checker) bv_remove_var(v: String) {
   kept_c: Array(String) = []
   kept_d: Array(Int) = []
   kept_s: Array(Int) = []
-  for i in 0..checker_self.facts.bv_var.size {
-    if checker_self.facts.bv_var[i] != v {
-      kept_v.push(checker_self.facts.bv_var[i])
+  for i, name in checker_self.facts.bv_var {
+    if name != v {
+      kept_v.push(name)
       kept_c.push(checker_self.facts.bv_cont[i])
       kept_d.push(checker_self.facts.bv_delta[i])
       kept_s.push(checker_self.facts.bv_stamp[i])
@@ -343,8 +341,8 @@ pub fn (checker_self: Checker) cs_put(cont: String, v: String, delta: Int, st: I
   if checker_self.lw_has(v) {
     return
   }
-  for i in 0..checker_self.facts.cs_cont.size {
-    if checker_self.facts.cs_cont[i] == cont {
+  for i, c in checker_self.facts.cs_cont {
+    if c == cont {
       checker_self.facts.cs_var[i] = v
       checker_self.facts.cs_delta[i] = delta
       checker_self.facts.cs_stamp[i] = st
@@ -358,8 +356,8 @@ pub fn (checker_self: Checker) cs_put(cont: String, v: String, delta: Int, st: I
 }
 
 pub fn (checker_self: Checker) cs_cont_of_var(v: String): String {
-  for i in 0..checker_self.facts.cs_var.size {
-    if checker_self.facts.cs_var[i] == v {
+  for i, name in checker_self.facts.cs_var {
+    if name == v {
       return checker_self.facts.cs_cont[i]
     }
   }
@@ -367,8 +365,8 @@ pub fn (checker_self: Checker) cs_cont_of_var(v: String): String {
 }
 
 pub fn (checker_self: Checker) cs_delta_of_var(v: String): Int {
-  for i in 0..checker_self.facts.cs_var.size {
-    if checker_self.facts.cs_var[i] == v {
+  for i, name in checker_self.facts.cs_var {
+    if name == v {
       return checker_self.facts.cs_delta[i]
     }
   }
@@ -397,8 +395,8 @@ pub fn (checker_self: Checker) next_stamp: Int {
 }
 
 pub fn (checker_self: Checker) sv_stamp_of(v: String): Int {
-  for i in 0..checker_self.facts.sv_var.size {
-    if checker_self.facts.sv_var[i] == v {
+  for i, name in checker_self.facts.sv_var {
+    if name == v {
       return checker_self.facts.sv_stamp[i]
     }
   }
@@ -406,8 +404,8 @@ pub fn (checker_self: Checker) sv_stamp_of(v: String): Int {
 }
 
 pub fn (checker_self: Checker) bv_stamp_of(v: String): Int {
-  for i in 0..checker_self.facts.bv_var.size {
-    if checker_self.facts.bv_var[i] == v {
+  for i, name in checker_self.facts.bv_var {
+    if name == v {
       return checker_self.facts.bv_stamp[i]
     }
   }
@@ -415,8 +413,8 @@ pub fn (checker_self: Checker) bv_stamp_of(v: String): Int {
 }
 
 pub fn (checker_self: Checker) cs_stamp_of_var(v: String): Int {
-  for i in 0..checker_self.facts.cs_var.size {
-    if checker_self.facts.cs_var[i] == v {
+  for i, name in checker_self.facts.cs_var {
+    if name == v {
       return checker_self.facts.cs_stamp[i]
     }
   }
@@ -433,10 +431,10 @@ pub fn (checker_self: Checker) cs_remove_var(v: String) {
   kept_v: Array(String) = []
   kept_d: Array(Int) = []
   kept_s: Array(Int) = []
-  for i in 0..checker_self.facts.cs_var.size {
-    if checker_self.facts.cs_var[i] != v {
+  for i, name in checker_self.facts.cs_var {
+    if name != v {
       kept_c.push(checker_self.facts.cs_cont[i])
-      kept_v.push(checker_self.facts.cs_var[i])
+      kept_v.push(name)
       kept_d.push(checker_self.facts.cs_delta[i])
       kept_s.push(checker_self.facts.cs_stamp[i])
     }
@@ -457,9 +455,9 @@ pub fn (checker_self: Checker) remove_relations_of(cont: String) {
   sv_v: Array(String) = []
   sv_c: Array(String) = []
   sv_s: Array(Int) = []
-  for i in 0..checker_self.facts.sv_var.size {
+  for i, name in checker_self.facts.sv_var {
     if checker_self.facts.sv_cont[i] != cont {
-      sv_v.push(checker_self.facts.sv_var[i])
+      sv_v.push(name)
       sv_c.push(checker_self.facts.sv_cont[i])
       sv_s.push(checker_self.facts.sv_stamp[i])
     }
@@ -471,9 +469,9 @@ pub fn (checker_self: Checker) remove_relations_of(cont: String) {
   bv_c: Array(String) = []
   bv_d: Array(Int) = []
   bv_s: Array(Int) = []
-  for i in 0..checker_self.facts.bv_var.size {
+  for i, name in checker_self.facts.bv_var {
     if checker_self.facts.bv_cont[i] != cont {
-      bv_v.push(checker_self.facts.bv_var[i])
+      bv_v.push(name)
       bv_c.push(checker_self.facts.bv_cont[i])
       bv_d.push(checker_self.facts.bv_delta[i])
       bv_s.push(checker_self.facts.bv_stamp[i])
@@ -487,9 +485,9 @@ pub fn (checker_self: Checker) remove_relations_of(cont: String) {
   cs_v: Array(String) = []
   cs_d: Array(Int) = []
   cs_s: Array(Int) = []
-  for i in 0..checker_self.facts.cs_cont.size {
-    if checker_self.facts.cs_cont[i] != cont {
-      cs_c.push(checker_self.facts.cs_cont[i])
+  for i, c in checker_self.facts.cs_cont {
+    if c != cont {
+      cs_c.push(c)
       cs_v.push(checker_self.facts.cs_var[i])
       cs_d.push(checker_self.facts.cs_delta[i])
       cs_s.push(checker_self.facts.cs_stamp[i])
@@ -572,7 +570,7 @@ pub fn (checker_self: Checker) bound_delta_of(e: Expr): Int {
     }
     cc = checker_self.cs_cont_of_var(e.ident)
     if cc.size > 0 {
-      return 0 - checker_self.cs_delta_of_var(e.ident)
+      return -checker_self.cs_delta_of_var(e.ident)
     }
     return 0
   }
@@ -718,7 +716,7 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
                   if sl2.kind == ex_name && checker_self.lit_small(sr2) {
                     d = sr2.int_bits.to_i()
                     if sz.op == tk_minus {
-                      d = 0 - d
+                      d = -d
                     }
                     checker_self.cs_put(v, sl2.ident, d, checker_self.next_stamp())
                   }
@@ -996,23 +994,19 @@ pub fn (checker_self: Checker) deep_ivar_ok_expr(e: Expr, ivar: String): Bool {
 }
 
 pub fn (checker_self: Checker) body_ivar_ok(body: Array(Stmt), ivar: String): Bool {
-  i = 0
-  while i < body.size {
-    if !checker_self.deep_ivar_ok_stmt(body[i], ivar) {
+  for stmt in body {
+    if !checker_self.deep_ivar_ok_stmt(stmt, ivar) {
       return false
     }
-    i += 1
   }
   true
 }
 
 pub fn (checker_self: Checker) body_shrinks(body: Array(Stmt), cont: String): Bool {
-  i = 0
-  while i < body.size {
-    if checker_self.deep_shrinks_stmt(body[i], cont) {
+  for stmt in body {
+    if checker_self.deep_shrinks_stmt(stmt, cont) {
       return true
     }
-    i += 1
   }
   false
 }
@@ -1058,38 +1052,44 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
   bound: Expr? = nil
   slack = 0
   is_le = false
-  if e.op == tk_less {
-    if l = e.left, l.kind == ex_name {
-      ivar = l.ident
-      if r = e.right {
-        bound = r
+  switch e.op {
+    case tk_less {
+      if l = e.left, l.kind == ex_name {
+        ivar = l.ident
+        if r = e.right {
+          bound = r
+        }
       }
     }
-  } else if e.op == tk_less_eq {
-    is_le = true
-    if l = e.left, l.kind == ex_name {
-      ivar = l.ident
-      if r = e.right {
-        bound = r
+    case tk_less_eq {
+      is_le = true
+      if l = e.left, l.kind == ex_name {
+        ivar = l.ident
+        if r = e.right {
+          bound = r
+        }
       }
     }
-  } else if e.op == 47 {
-    if r = e.right, r.kind == ex_name {
-      ivar = r.ident
-      if l = e.left {
-        bound = l
+    case 47 {
+      if r = e.right, r.kind == ex_name {
+        ivar = r.ident
+        if l = e.left {
+          bound = l
+        }
       }
     }
-  } else if e.op == 48 {
-    is_le = true
-    if r = e.right, r.kind == ex_name {
-      ivar = r.ident
-      if l = e.left {
-        bound = l
+    case 48 {
+      is_le = true
+      if r = e.right, r.kind == ex_name {
+        ivar = r.ident
+        if l = e.left {
+          bound = l
+        }
       }
     }
-  } else {
-    return
+    else {
+      return
+    }
   }
   if ivar.size == 0 || checker_self.lw_has(ivar) {
     return
@@ -1122,9 +1122,9 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
     }
     delta = checker_self.bound_delta_of(b)
     if is_le {
-      slack = (0 - delta) - 1
+      slack = (-delta) - 1
     } else {
-      slack = 0 - delta
+      slack = -delta
     }
     if slack < 0 {
       return
@@ -1199,7 +1199,7 @@ pub fn (checker_self: Checker) cap_get(name: String): Int {
       return checker_self.facts.cap_val[i]
     }
   }
-  0 - 1
+  -1
 }
 
 pub fn (checker_self: Checker) cap_remove(name: String) {
@@ -1216,17 +1216,14 @@ pub fn (checker_self: Checker) cap_remove(name: String) {
 }
 
 pub fn (checker_self: Checker) gcap_put(name: String, val: Int) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gcap_var.push(name)
   checker_self.facts.gcap_val.push(val)
   checker_self.facts.gcap_live.push(live)
 }
 
 pub fn (checker_self: Checker) gcap_get(name: String): Int {
-  best = 0 - 1
+  best = -1
   for i in 0..checker_self.facts.gcap_var.size {
     if checker_self.facts.gcap_live[i] == 1 && checker_self.facts.gcap_var[i] == name && (best < 0 || checker_self.facts.gcap_val[i] < best) {
       best = checker_self.facts.gcap_val[i]
@@ -1251,28 +1248,19 @@ pub fn (checker_self: Checker) cap_of(name: String): Int {
 }
 
 pub fn (checker_self: Checker) gnn_put(name: String) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gnn_var.push(name)
   checker_self.facts.gnn_live.push(live)
 }
 
 pub fn (checker_self: Checker) gpos_put(name: String) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gpos_var.push(name)
   checker_self.facts.gpos_live.push(live)
 }
 
 pub fn (checker_self: Checker) gne_put(name: String) {
-  live = 1
-  if checker_self.lw_has(name) {
-    live = 0
-  }
+  live = if checker_self.lw_has(name) { 0 } else { 1 }
   checker_self.facts.gne_var.push(name)
   checker_self.facts.gne_live.push(live)
 }
@@ -1436,7 +1424,7 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     if e.int_bits <= 4611686018427387904 {
       return e.int_bits.to_i()
     }
-    return 0 - 1
+    return -1
   }
   if e.kind == ex_name {
     return checker_self.cap_of(e.ident)
@@ -1449,34 +1437,34 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     if e.ident == "size" {
       return 2147483647
     }
-    return 0 - 1
+    return -1
   }
   if e.kind == ex_binary {
     if l = e.left, r = e.right {
       cl = checker_self.cap_of_expr(l)
       if cl < 0 {
-        return 0 - 1
+        return -1
       }
       if e.op == tk_plus {
         cr = checker_self.cap_of_expr(r)
         if cr < 0 {
-          return 0 - 1
+          return -1
         }
         if cl > 2305843009213693952 - cr {
-          return 0 - 1
+          return -1
         }
         return cl + cr
       }
       if e.op == tk_star {
         cr = checker_self.cap_of_expr(r)
         if cr < 0 {
-          return 0 - 1
+          return -1
         }
         if cl == 0 || cr == 0 {
           return 0
         }
         if cl > 9223372036854775807 / cr {
-          return 0 - 1
+          return -1
         }
         return cl * cr
       }
@@ -1484,11 +1472,11 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
         if checker_self.expr_nonneg(r) {
           return cl
         }
-        return 0 - 1
+        return -1
       }
     }
   }
-  0 - 1
+  -1
 }
 
 pub fn (checker_self: Checker) flip_cmp(op: Int): Int {
@@ -1544,10 +1532,7 @@ pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
     if op == tk_less || op == tk_less_eq {
       cb = checker_self.cap_of_expr(b)
       if cb >= 0 {
-        cap = cb
-        if op == tk_less {
-          cap = cb - 1
-        }
+        cap = if op == tk_less { cb - 1 } else { cb }
         if cap >= 0 {
           checker_self.gcap_put(v, cap)
         }
@@ -1780,47 +1765,33 @@ pub fn (checker_self: Checker) cap_collect_assigned_stmt(s: Stmt, into: Array(St
   if v = s.value {
     checker_self.cap_collect_assigned_expr(v, into)
   }
-  i = 0
-  while i < s.then_body.size {
-    checker_self.cap_collect_assigned_stmt(s.then_body[i], into)
-    i += 1
+  for stmt in s.then_body {
+    checker_self.cap_collect_assigned_stmt(stmt, into)
   }
-  i = 0
-  while i < s.else_body.size {
-    checker_self.cap_collect_assigned_stmt(s.else_body[i], into)
-    i += 1
+  for stmt in s.else_body {
+    checker_self.cap_collect_assigned_stmt(stmt, into)
   }
-  i = 0
-  while i < s.body.size {
-    checker_self.cap_collect_assigned_stmt(s.body[i], into)
-    i += 1
+  for stmt in s.body {
+    checker_self.cap_collect_assigned_stmt(stmt, into)
   }
-  i = 0
-  while i < s.pre.size {
-    checker_self.cap_collect_assigned_stmt(s.pre[i], into)
-    i += 1
+  for stmt in s.pre {
+    checker_self.cap_collect_assigned_stmt(stmt, into)
   }
 }
 
 pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(String)) {
   if b = e.block {
-    j = 0
-    while j < b.body.size {
-      checker_self.cap_collect_assigned_stmt(b.body[j], into)
-      j += 1
+    for stmt in b.body {
+      checker_self.cap_collect_assigned_stmt(stmt, into)
     }
   }
   for cs in e.cases {
-    j = 0
-    while j < cs.body.size {
-      checker_self.cap_collect_assigned_stmt(cs.body[j], into)
-      j += 1
+    for stmt in cs.body {
+      checker_self.cap_collect_assigned_stmt(stmt, into)
     }
   }
-  i = 0
-  while i < e.else_body.size {
-    checker_self.cap_collect_assigned_stmt(e.else_body[i], into)
-    i += 1
+  for stmt in e.else_body {
+    checker_self.cap_collect_assigned_stmt(stmt, into)
   }
   if inner = e.inner {
     checker_self.cap_collect_assigned_expr(inner, into)
@@ -1837,20 +1808,14 @@ pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(St
   if recv = e.receiver {
     checker_self.cap_collect_assigned_expr(recv, into)
   }
-  i = 0
-  while i < e.args.size {
-    checker_self.cap_collect_assigned_expr(e.args[i], into)
-    i += 1
+  for arg in e.args {
+    checker_self.cap_collect_assigned_expr(arg, into)
   }
-  i = 0
-  while i < e.elems.size {
-    checker_self.cap_collect_assigned_expr(e.elems[i], into)
-    i += 1
+  for elem in e.elems {
+    checker_self.cap_collect_assigned_expr(elem, into)
   }
-  i = 0
-  while i < e.field_exprs.size {
-    checker_self.cap_collect_assigned_expr(e.field_exprs[i], into)
-    i += 1
+  for field_expr in e.field_exprs {
+    checker_self.cap_collect_assigned_expr(field_expr, into)
   }
   if sz = e.size_expr {
     checker_self.cap_collect_assigned_expr(sz, into)
@@ -1862,15 +1827,11 @@ pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(St
 
 pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
   names: Array(String) = []
-  i = 0
-  while i < body.size {
-    checker_self.cap_collect_assigned_stmt(body[i], names)
-    i += 1
+  for stmt in body {
+    checker_self.cap_collect_assigned_stmt(stmt, names)
   }
-  i = 0
-  while i < names.size {
-    checker_self.cap_remove(names[i])
-    i += 1
+  for name in names {
+    checker_self.cap_remove(name)
   }
 }
 
@@ -2310,8 +2271,7 @@ pub fn (checker_self: Checker) shrinks_after_stmt(s: Stmt, mark: Int) {
       checker_self.add_cand(names, tys, c, cty)
     }
   }
-  for ni in 0..names.size {
-    c = names[ni]
+  for ni, c in names {
     if checker_self.stmt_own_shrinks(s, c, tys[ni]) {
       calls: Array(Expr) = []
       only_calls = checker_self.stmt_shrink_calls(s, c, tys[ni], calls)

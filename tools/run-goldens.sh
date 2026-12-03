@@ -72,7 +72,13 @@
 # tests/goldens/runs/limits.txt (`PATH stress|plain SECONDS reason`): its
 # limit in that mode is the larger of SECONDS and the mode's, so one slow
 # fixture does not raise every program's limit. The summary states the
-# limit and how many programs have their own. A program that
+# limit and how many programs have their own. A program whose output names
+# its stack's size (a stack overflow's message: the main thread's stack is
+# the process's stack limit, and a pool worker's and a C thread's take
+# their size from it too) runs under an explicit 8 MiB stack limit
+# (stack_of), so its golden reads the same on any host: the limit is 8 MiB
+# on most Linux hosts and 16 MiB on GitHub's hosted runners; a golden that
+# names a stack's size without one is a difference. A program that
 # fails to compile is a difference. Every child runs with TMPDIR inside the
 # work directory, so nothing is written to /tmp; the LangArena harness, as in
 # its prod runs, writes its stitched sources and binaries to langarena/tmp/
@@ -184,7 +190,11 @@ skip_reason() { # PATH -> prints a reason when the program is excluded
     examples/http.av) echo "opens a loopback listener and connects to it (no network ports here)" ;;
     tests/fixtures/format/*) echo "formatter input, not a program" ;;
     tests/fixtures/ffi/ceiling.av) echo "size-ceiling probes, run per mode by tests/cases/test_ceiling.av (every mode traps)" ;;
+    tests/fixtures/threads/parallel_trap_order.av) echo "its bodies' trap lines come in the order they trapped in time; the .parallel's own line is checked per pool size by tests/cases/test_task_results.av" ;;
     tests/fixtures/ffi/full_poison.av) echo "a stale read whose output names the mode, run per mode by tests/cases/test_gc_checks.av" ;;
+    tests/fixtures/ffi/poison_held.av) echo "stops under the verifier by design and needs its own C half, run per mode by tests/cases/test_gc_checks.av" ;;
+    tests/fixtures/os/c_free_string.av) echo "hands C's free a pointer C never allocated, so how it ends is the C library's or the sanitizer's; checked per runtime by tests/cases/test_os_faults.av" ;;
+    tests/fixtures/native_files/fifo.av) echo "blocks in two FIFOs its test makes for it, run by tests/cases/test_file_native.av" ;;
     tests/fixtures/llvm/tiles.av) echo "prints how many NaN outputs differ in sign or payload, which depends on the build mode and CPU level; run per level and mode by tests/cases/test_loop_tiles.av" ;;
   esac
 }
@@ -202,6 +212,13 @@ flags_of() { # PATH -> the extra compile flags the suite uses
     examples/zlib.av) echo "--lib z" ;;
     tests/fixtures/ffi/drop_wait.av) echo "--cc $root/tests/fixtures/ffi/drop_wait.c" ;;
     tests/fixtures/ffi/*) echo "--cc $root/tests/fixtures/ffi/ffi.c" ;;
+    tests/fixtures/os/callback_loop.av) echo "--cc $root/tests/fixtures/os/callback_loop.c" ;;
+    tests/fixtures/os/held_deep.av) echo "--cc $root/tests/fixtures/os/held_deep.c" ;;
+    tests/fixtures/os/callback_run.av) echo "--cc $root/tests/fixtures/os/callback_run.c" ;;
+    tests/fixtures/os/region_trap.av) echo "--cc $root/tests/fixtures/os/region_trap.c" ;;
+    tests/fixtures/os/exit_fault.av) echo "--cc $root/tests/fixtures/os/exit_fault.c" ;;
+    tests/fixtures/blocking/blocking.av) echo "--cc $root/tests/fixtures/blocking/blocking.c" ;;
+    tests/fixtures/blocking/slots.av) echo "--cc $root/tests/fixtures/blocking/slots.c" ;;
   esac
 }
 scalar_programs() {
@@ -229,6 +246,15 @@ type_programs() {
 closure_programs() { mains tests/fixtures/closures/*.av; echo examples/collect.av; }
 ffi_programs() { mains tests/fixtures/ffi/*.av; for x in add digest json layout sqrt zlib; do echo "examples/$x.av"; done; }
 thread_programs() { mains tests/fixtures/threads/*.av tests/fixtures/coverage/*.av; echo examples/spawn.av; echo examples/matmul.av; }
+# The stack limit in KiB a program runs under when its output depends on
+# it (above); empty for every other program, which runs under the caller's.
+stack_of() {
+  case "$1" in
+    tests/fixtures/heap/stack_overflow.av | tests/fixtures/heap/stack_overflow_clone.av | \
+      tests/fixtures/threads/stack_overflow_task.av | tests/fixtures/ffi/stack_overflow_thread.av | \
+      tests/fixtures/ffi/stack_overflow_thread_leaf.av | tests/fixtures/ffi/stack_overflow_thread_spawn.av) echo 8192 ;;
+  esac
+}
 view() { # PATH FILE -> the compared view of a stdout file
   case "$1" in
     examples/matmul.av) head -n 2 "$2" ;;
@@ -287,8 +313,14 @@ prog_job() {
   fi
   mkdir "$d/run"
   mv "$b" "$d/run/prog"
+  stk=$(stack_of "$p")
+  if [ -n "$stk" ] && ! (ulimit -s "$stk") 2> /dev/null; then
+    [ -n "$lock" ] && rmdir "$lock"
+    note different "$p" "cannot set its stack limit to $stk KiB (the hard limit is $(ulimit -H -s))"
+    return
+  fi
   # shellcheck disable=SC2086
-  (cd "$d/run" && exec env -u AVANT_BACKEND TMPDIR="$d/tmp" $ENVW timeout -k 10 "$(limit_of "$p")" ./prog > "$d/out" 2> "$d/err" < /dev/null)
+  (cd "$d/run" && { [ -z "$stk" ] || ulimit -s "$stk"; } && exec env -u AVANT_BACKEND TMPDIR="$d/tmp" $ENVW timeout -k 10 "$(limit_of "$p")" ./prog > "$d/out" 2> "$d/err" < /dev/null)
   rrc=$?
   r1=$(now)
   [ -n "$lock" ] && rmdir "$lock"
@@ -303,6 +335,10 @@ prog_job() {
   want=$(status_of "$p")
   if [ -z "$want" ] || [ ! -f "$G/$k.out" ]; then note different "$p" "no golden"; return; fi
   if [ -f "$G/$k.err" ]; then cp "$G/$k.err" "$d/want-err"; else : > "$d/want-err"; fi
+  if [ -z "$stk" ] && grep -qE '[0-9]+ [KM]iB stack' "$d/want-err"; then
+    note different "$p" "its golden names a stack's size but it runs under the host's stack limit (give it one in stack_of)"
+    return
+  fi
   why=""
   [ "$rrc" = "$want" ] || why="exit $rrc, golden $want"
   cmp -s "$d/view" "$G/$k.out" || why="$why${why:+, }stdout"

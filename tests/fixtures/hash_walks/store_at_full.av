@@ -1,0 +1,54 @@
+// A walk of a full table that deletes its visited key, then stores into
+// keys already there (tests/cases/test_hash_walk_tables.av runs it): a
+// store into a present key never grows or compacts the table, whose entry
+// numbers the walk keeps, so every key is visited once. It prints each
+// walk's count.
+fn main {
+  h = Hash(String, Int).new()
+  for i in 0..6 {
+    h["k${i}"] = i
+  }
+  seen = 0
+  line = ""
+  for k, v in h {
+    seen += 1
+    line = "${line}${k} "
+    if k == "k0" {
+      _ = h.delete(k)
+    } else {
+      h[k] = v + 100
+    }
+  }
+  puts("string: ${seen}: ${line}")
+  g = Hash(Int, Int).new()
+  for i in 0..6 {
+    g[i] = i
+  }
+  seen = 0
+  line = ""
+  for k, v in g {
+    seen += 1
+    line = "${line}${k} "
+    if k == 0 {
+      _ = g.delete(k)
+    } else {
+      g[k] = v + 100
+    }
+  }
+  puts("int: ${seen}: ${line}")
+  // A larger table: 12 of 16, one deleted: a doubling growth drops it.
+  f = Hash(String, Int).new()
+  for i in 0..12 {
+    f["k${i}"] = i
+  }
+  seen = 0
+  for k, v in f {
+    seen += 1
+    if k == "k0" {
+      _ = f.delete(k)
+    } else {
+      f[k] = v + 100
+    }
+  }
+  puts("string16: ${seen}")
+}

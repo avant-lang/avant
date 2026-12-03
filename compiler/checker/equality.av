@@ -228,10 +228,6 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
     checker_self.fail(expr.loc, "a Hasher has one method, add(v): it takes each value the type's equality compares")
     return checker_self.t_void()
   }
-  if bl = expr.block {
-    checker_self.fail(expr.loc, "Hasher.add does not take a block")
-    return checker_self.t_void()
-  }
   v = checker_self.check_expr(expr.args[0])
   if checker_self.has_err() {
     return checker_self.t_void()
@@ -329,9 +325,10 @@ pub fn (checker_self: Checker) spell_method(fnn: Function) {
   if fnn.lazy || fnn.shown_name.size > 0 {
     return
   }
-  pt = "T"
-  if fnn.params.size == 1 && fnn.params[0].type.name.size > 0 {
-    pt = fnn.params[0].type.name
+  pt = if fnn.params.size == 1 && fnn.params[0].type.name.size > 0 {
+    fnn.params[0].type.name
+  } else {
+    "T"
   }
   if fnn.name == "==" {
     checker_self.fail(fnn.loc, "fn == is spelled equals: write fn equals(other: ${pt}): Bool: == calls it")
@@ -801,12 +798,16 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
     return checker_self.t_bool()
   }
   if checker_self.resolve_compare(expr, left, right, "<") {
-    if op == tk_greater {
-      expr.op_form = op_swap
-    } else if op == tk_less_eq {
-      expr.op_form = op_swap + op_not
-    } else if op == tk_greater_eq {
-      expr.op_form = op_not
+    switch op {
+      case tk_greater {
+        expr.op_form = op_swap
+      }
+      case tk_less_eq {
+        expr.op_form = op_swap + op_not
+      }
+      case tk_greater_eq {
+        expr.op_form = op_not
+      }
     }
   }
   checker_self.t_bool()
@@ -820,7 +821,11 @@ pub fn (checker_self: Checker) resolve_compare(expr: Expr, left: Ty, right: Ty, 
   none: Ty? = nil
   if sig = checker_self.match_method(left.name, name, arg_tys, none, expr.loc, left.name, left.mod_name, checker_self.no_int_literals()) {
     if !sig.ret.is_bool() {
-      checker_self.fail(expr.loc, "${left.show()}.${name} returns ${sig.ret.show()}; a comparison derived from it needs Bool")
+      shown = name
+      if sig.node.shown_name.size > 0 {
+        shown = sig.node.shown_name
+      }
+      checker_self.fail(expr.loc, "${left.show()}.${shown} returns ${sig.ret.show()}; a comparison derived from it needs Bool")
       return false
     }
     expr.resolved = sig.node.emit_name

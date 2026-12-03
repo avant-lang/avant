@@ -119,11 +119,14 @@ fn read_all(path: String): String {
 }
 
 // One case's run, in the background of the script: the program in an
-// empty TMPDIR of its own (no core file: ulimit), its status, then
+// empty TMPDIR of its own (no core file: ulimit), under an 8 MiB stack
+// limit (a stack overflow needs a stack limit: under none the main
+// thread's stack grows into the rest of memory, gigabytes before it
+// faults, and the case would read the host's limit), its status, then
 // whether the child it waited on is gone and what TMPDIR still holds.
 fn case_lines(work: String, bin: String, name: String, mode: String): String {
   d = "${work}/${name}"
-  "(mkdir -p '${d}.base' && cd '${d}.base' && ulimit -c 0 && env AVANT_KEEP_TMP= TMPDIR='${d}.base' CRASH_MODE=${mode} CRASH_OUT='${d}' '${bin}' > '${d}.out' 2> '${d}.err'; echo $? > '${d}.rc'; for f in pid pid2; do p=$(cat \"${d}.$f\" 2>/dev/null); s=x; i=0; while [ -n \"$p\" ] && [ $i -lt 100 ]; do s=$(ps -o stat= -p \"$p\" 2>/dev/null); case \"$s\" in ''|Z*) break ;; esac; i=$((i+1)); sleep 0.1; done; case \"$s\" in ''|Z*) echo gone ;; *) echo \"alive $p\"; [ -n \"$p\" ] && kill \"$p\" ;; esac; done > '${d}.child'; ls -A '${d}.base' > '${d}.left') &\n"
+  "(mkdir -p '${d}.base' && cd '${d}.base' && ulimit -c 0 && ulimit -s 8192 && env AVANT_KEEP_TMP= TMPDIR='${d}.base' CRASH_MODE=${mode} CRASH_OUT='${d}' '${bin}' > '${d}.out' 2> '${d}.err'; echo $? > '${d}.rc'; for f in pid pid2; do p=$(cat \"${d}.$f\" 2>/dev/null); s=x; i=0; while [ -n \"$p\" ] && [ $i -lt 100 ]; do s=$(ps -o stat= -p \"$p\" 2>/dev/null); case \"$s\" in ''|Z*) break ;; esac; i=$((i+1)); sleep 0.1; done; case \"$s\" in ''|Z*) echo gone ;; *) echo \"alive $p\"; [ -n \"$p\" ] && kill \"$p\" ;; esac; done > '${d}.child'; ls -A '${d}.base' > '${d}.left') &\n"
 }
 
 // A program that made no private directory, ended by SIGTERM or SIGINT

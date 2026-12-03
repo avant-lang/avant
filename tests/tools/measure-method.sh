@@ -16,12 +16,23 @@
 #   verdict-faster: one below at three layouts by 2% gains by it;
 #   verdict-sessions: a task timed one layout a session reads the runs of
 #     all its sessions;
+#   repeat-not-repeated: a row flagged by the per-layout rule alone at equal
+#     instructions whose repeat session does not flag it reads within, the
+#     table naming its repeat; a pooled verdict is not touched;
+#   repeat-repeated: one its repeat flags again keeps its flag, named;
+#   repeat-unequal-stands: a flag at unequal instructions stands without a
+#     repeat; one at equal instructions without a repeat keeps its flag,
+#     named as needing a repeat, also on standard output;
+#   repeat-plan: --repeat-plan writes one hold.py chunk that times the rows
+#     needing a repeat as their session did (rounds, RUN_JS, sides, layouts);
 #   loop-no-warm-up: a fake task counts its runs: N rounds run it N times
 #     a side, and session.txt says there is no warm-up;
 #   loop-warm-up: --warm-up runs it once more;
 #   stop-settled: a task whose runs meet on both sides (each run is fast
-#     or slow in turn, the base slow first and the head fast first) leaves the rotation after round 2 of 4, and is
-#     named; a task whose head is far slower runs every round;
+#     or slow in turn, the base slow first and the head fast first) leaves the rotation at the first round
+#     where the walls it recorded meet (round 2 of 4 on an idle machine), and is named; a task whose head is
+#     far slower runs every round; the round is read from the recorded walls, so a loaded machine, which adds
+#     to each wall what it likes, moves neither the expectation nor the verdict;
 #   stop-exempt: --stop-exempt keeps the meeting task every round;
 #   stop-needs-two: --stop-settled with one side is refused;
 #   hold-longest-first: tools/hold.py on two nodes, unpinned, takes the
@@ -95,6 +106,40 @@ $R verdict --layouts 0,16,32,48 --out "$w/sout" "$w/s0" "$w/s16" "$w/s32" "$w/s4
 [ $rc -eq 0 ] && grep -q '^| B::Layout .*| 3 / 0 | .* | loses by the per-layout rule |$' "$w/sout/layouts.md"
 say verdict-sessions $? "rc=$rc $(grep 'B::Layout' "$w/sout/layouts.md")"
 
+# 1b. A second session decides a per-layout flag at equal instructions.
+printf 'rounds: 12 (no warm-up)\nrun_js: %s/run.js\nside base: %s/lay/base\nside head: %s/lay/head\n' "$w" "$w" "$w" > "$w/v1/session.txt"
+# The repeat: B::Layout's head now meets the base everywhere; D::Faster faster again at three layouts.
+mkdir -p "$w/rep"; printf 'short\t0.2\nsides\tbase head\nlayouts\t0 16 32 48\n' > "$w/rep/params.tsv"
+k=0
+for L in 0 16 32 48; do
+  for i in 1 2 3; do
+    k=$((k + 1))
+    run rep $k base B::Layout $L $((1000000000 + L * 10000000 + i * 1000000)); run rep $k head B::Layout $L $((1001000000 + L * 10000000 + i * 1000000))
+    if [ $L = 48 ]; then run rep $k base D::Faster $L $((1000000000 + i * 1000000)); run rep $k head D::Faster $L $((1001000000 + i * 1000000))
+    else run rep $k base D::Faster $L $((1000000000 + L * 10000000 + i * 1000000)); run rep $k head D::Faster $L $((980000000 + L * 10000000 + i * 1000000)); fi
+  done
+done
+# Counts: every row equal but D::Faster's, 2% fewer instructions in a second set.
+printf 'a_pooled\t100\nb_layout\t100\nc_small\t100\nd_faster\t100\n' > "$w/ins-base.tsv"; cp "$w/ins-base.tsv" "$w/ins-head.tsv"
+sed 's/^d_faster\t100$/d_faster\t98/' "$w/ins-base.tsv" > "$w/ins-head2.tsv"
+$R verdict --out "$w/r1" --counts "$w/ins-base.tsv" "$w/ins-head.tsv" --repeat "$w/rep" "$w/v1" < /dev/null > "$w/r1.log" 2>&1; rc=$?
+rrow() { grep "^| $2 " "$w/$1/layouts.md" | awk -F'|' '{ print $(NF-1) }' | sed 's/^ *//; s/ *$//'; }
+rnote() { grep "^| $2 " "$w/$1/layouts.md" | awk -F'|' '{ print $(NF-2) }' | sed 's/^ *//; s/ *$//'; }
+case "$(rnote r1 B::Layout)" in "loses by the per-layout rule (repeat "*"; not repeated)") ok=0 ;; *) ok=1 ;; esac
+[ $rc -eq 0 ] && [ $ok = 0 ] && [ "$(rrow r1 B::Layout)" = "within spread" ] && [ "$(rrow r1 A::Pooled)" = "loses beyond spread" ]
+say repeat-not-repeated $? "rc=$rc '$(rnote r1 B::Layout)' '$(rrow r1 B::Layout)' $(cat "$w/r1.log")"
+case "$(rnote r1 D::Faster)" in "repeated (repeat "*"gains by the per-layout rule)") ok=0 ;; *) ok=1 ;; esac
+[ $ok = 0 ] && [ "$(rrow r1 D::Faster)" = "gains by the per-layout rule" ]
+say repeat-repeated $? "'$(rnote r1 D::Faster)' '$(rrow r1 D::Faster)'"
+$R verdict --out "$w/r2" --counts "$w/ins-base.tsv" "$w/ins-head2.tsv" --repeat-plan "$w/plan" --repeat-out "$w/again" "$w/v1" < /dev/null > "$w/r2.log" 2>&1; rc=$?
+[ $rc -eq 0 ] && [ "$(rrow r2 D::Faster)" = "gains by the per-layout rule" ] && [ -z "$(rnote r2 D::Faster)" ] \
+  && [ "$(rrow r2 B::Layout)" = "loses by the per-layout rule" ] && [ "$(rnote r2 B::Layout)" = "needs a repeat" ] \
+  && grep -qx 'needs a repeat: B::Layout' "$w/r2.log"
+say repeat-unequal-stands $? "rc=$rc '$(rrow r2 D::Faster)' '$(rnote r2 B::Layout)' $(cat "$w/r2.log")"
+grep -q "^chunk repeat -- python3 -I .*/tools/rounds.py langarena --rounds 12 --timeout 300 --run-js '$w/run.js' --side 'base=$w/lay/base' --side 'head=$w/lay/head' --out '$w/again/1' --layouts 0,16,32,48 'B::Layout'\$" "$w/plan" \
+  && [ "$(grep -c '^chunk ' "$w/plan")" = 1 ]
+say repeat-plan $? "$(cat "$w/plan" 2>/dev/null)"
+
 # 2. The loop. Each fake task appends a line to its side's count file at every run.
 lp=$w/loop
 mkdir -p "$lp/base/0" "$lp/head/0"
@@ -110,10 +155,14 @@ for sd in base head; do
 done
 chmod +x "$lp"/*/0/fake_*
 printf '[\n  {\n    "name": "Fake::Meets",\n    "checksum": 111,\n  },\n  {\n    "name": "Fake::Apart",\n    "checksum": 222,\n  },\n]\n' > "$lp/run.js"
+# --retries 0: a run is never run again, whatever the machine's load (the outside
+# CPU time the rule reads spans the spawner's own start, so a program of a few
+# milliseconds on a loaded machine can read above even the loosened limit, and a
+# run again is one more run in the counts below).
 loop() { # OUT ROUNDS FLAGS...
   o=$1; n=$2; shift 2; rm -f "$lp"/*.meets "$lp"/*.apart
   $R langarena --rounds "$n" --run-js "$lp/run.js" --out "$lp/$o" --side base="$lp/base" --side head="$lp/head" --layouts 0 --allow-governor \
-    --cpu-tolerance 1 --max-involuntary 100000 --max-outside 100 "$@" < /dev/null > "$lp/$o.log" 2>&1
+    --cpu-tolerance 1 --max-involuntary 100000 --max-outside 100 --retries 0 "$@" < /dev/null > "$lp/$o.log" 2>&1
 }
 loop nowarm 2 Fake::Apart; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.apart")" = 2 ] && [ "$(wc -l < "$lp/head.apart")" = 2 ] && grep -qx 'rounds: 2 (no warm-up)' "$lp/nowarm/session.txt"
@@ -121,14 +170,42 @@ say loop-no-warm-up $? "rc=$rc runs $(cat "$lp/base.apart" 2>/dev/null | wc -l);
 loop warm 2 --warm-up Fake::Apart; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.apart")" = 3 ] && grep -qx 'rounds: 2 (after one unmeasured warm-up of every row)' "$lp/warm/session.txt"
 say loop-warm-up $? "rc=$rc runs $(cat "$lp/base.apart" 2>/dev/null | wc -l)"
+# The round after which a fake task's rows leave the rotation, read from the walls the runs recorded: the first
+# round whose runs so far, on each side, have ranges that meet (the rule of tools/rounds.py's settled, one layout);
+# 0 when none of the first N - 1 rounds does (the last round is never followed by a decision). The fakes sleep
+# for fixed times, but the wall a run records is the sleep plus whatever the machine's load adds, so the case
+# does not expect a round: it expects the loop to leave at the round the recorded walls allow, whatever the
+# load made of them (on an idle machine that is round 2 for Fake::Meets and none for Fake::Apart).
+leave_round() { # DIR SLUG N
+  r=1; blo=; bhi=; hlo=; hhi=
+  while [ $r -lt "$3" ]; do
+    bw=$(awk -F'\t' '$1 == "wall_ns" { print $2 }' "$1/raw/round-$r/base--$2.run" 2>/dev/null)
+    hw=$(awk -F'\t' '$1 == "wall_ns" { print $2 }' "$1/raw/round-$r/head--$2.run" 2>/dev/null)
+    [ -n "$bw" ] && [ -n "$hw" ] || break
+    { [ -z "$blo" ] || [ "$bw" -lt "$blo" ]; } && blo=$bw
+    { [ -z "$bhi" ] || [ "$bw" -gt "$bhi" ]; } && bhi=$bw
+    { [ -z "$hlo" ] || [ "$hw" -lt "$hlo" ]; } && hlo=$hw
+    { [ -z "$hhi" ] || [ "$hw" -gt "$hhi" ]; } && hhi=$hw
+    if [ "$hlo" -le "$bhi" ] && [ "$hhi" -ge "$blo" ]; then echo "$r"; return; fi
+    r=$((r + 1))
+  done
+  echo 0
+}
+# stop_case SLUG COUNTFILE: the loop ran the task's rows up to the round it left at (all 4 when the walls never
+# met) and said so, and no round after it.
+stop_case() {
+  lr=$(leave_round "$lp/stop" "$1" 4); e=$lr; [ "$lr" = 0 ] && e=4
+  [ "$(wc -l < "$lp/$2" 2>/dev/null)" = "$e" ] && [ -e "$lp/stop/raw/round-$e/head--$1.run" ] \
+    && { [ "$e" = 4 ] || [ ! -e "$lp/stop/raw/round-$((e + 1))/head--$1.run" ]; } \
+    && { [ "$lr" = 0 ] || grep "^round $lr: settled, leaving the rotation: " "$lp/stop/session.txt" | grep -Eq "base--$1( .*)? head--$1( |\$)"; } \
+    && { [ "$lr" != 0 ] || ! grep -q "settled, leaving the rotation: .*$1" "$lp/stop/session.txt"; }
+}
 loop stop 4 --stop-settled; rc=$?
-[ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.meets")" = 2 ] && [ "$(wc -l < "$lp/head.apart")" = 4 ] \
-  && grep -q 'round 2: settled, leaving the rotation: base--fake_meets head--fake_meets' "$lp/stop/session.txt" \
-  && [ -e "$lp/stop/raw/round-2/head--fake_meets.run" ] && [ ! -e "$lp/stop/raw/round-3/head--fake_meets.run" ] && [ -e "$lp/stop/raw/round-4/head--fake_apart.run" ] \
+[ $rc -eq 0 ] && stop_case fake_meets base.meets && stop_case fake_apart head.apart \
   && grep -q '^stop: a row whose verdict is settled' "$lp/stop/session.txt"
-say stop-settled $? "rc=$rc meets $(cat "$lp/base.meets" 2>/dev/null | wc -l) apart $(cat "$lp/head.apart" 2>/dev/null | wc -l); $(grep settled "$lp/stop/session.txt" 2>/dev/null)"
+say stop-settled $? "rc=$rc meets left at $(leave_round "$lp/stop" fake_meets 4) ran $(cat "$lp/base.meets" 2>/dev/null | wc -l), apart left at $(leave_round "$lp/stop" fake_apart 4) ran $(cat "$lp/head.apart" 2>/dev/null | wc -l); $(grep settled "$lp/stop/session.txt" 2>/dev/null)"
 loop exempt 4 --stop-settled --stop-exempt Fake::Meets; rc=$?
-[ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.meets")" = 4 ] && ! grep -q 'leaving the rotation' "$lp/exempt/session.txt"
+[ $rc -eq 0 ] && [ "$(wc -l < "$lp/base.meets")" = 4 ] && ! grep -q 'leaving the rotation: .*fake_meets' "$lp/exempt/session.txt"
 say stop-exempt $? "rc=$rc meets $(cat "$lp/base.meets" 2>/dev/null | wc -l)"
 $R langarena --rounds 2 --run-js "$lp/run.js" --out "$lp/one" --side base="$lp/base" --layouts 0 --allow-governor --stop-settled < /dev/null > "$lp/one.log" 2>&1; rc=$?
 [ $rc -ne 0 ] && grep -q 'stop-settled needs two sides' "$lp/one.log"

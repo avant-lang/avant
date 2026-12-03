@@ -23,6 +23,7 @@ const str.2 = "hey"
 const str.3 = "a"
 const str.4 = "bb"
 const str.5 = "void fn value"
+const str.6 = "values.av:54:5"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -36,6 +37,8 @@ extern avant_alloc(u64, u32) -> ref collects alloc
 extern avant_array_push_i64(ref, i64) -> void collects
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
 extern avant_array_push_slot(ref, u64, u32) -> addr collects
+extern avant_array_walk_begin(ptr, ref str) -> void never
+extern avant_array_walk_end(ptr) -> void never
 extern avant_io_init_argv(i32, ptr) -> void collects
 extern avant_puts_i64(i64) -> void never
 extern avant_puts_str(ref str) -> void never
@@ -572,46 +575,56 @@ fn av.values/map[Int,Int](_1: ref %Array(Int), _2: %fn(Int):Int) -> ref %Array(I
   let _3: ref %Array(Int)
   let _4 (ys): ref %Array(Int) slot
   let _5: ref %Array(Int) slot
-  let _6: i32
-  let _7: i32
-  let _8: bool
-  let _9: ref %elems(Int)
-  let _10: i64
-  let _11 (x): i64
-  let _12: %fn(Int):Int
-  let _13: i64
+  let _6: ref %Array(Int) slot
+  let _7: ptr ref %Array(Int)
+  let _8: i32
+  let _9: i32
+  let _10: bool
+  let _11: ref %elems(Int)
+  let _12: i64
+  let _13 (x): i64
+  let _14: %fn(Int):Int
+  let _15: i64
+  let _16: ptr ref %Array(Int)
 
 bb0:
   _4 = zero   @52:1
   _5 = zero   @52:1
+  _6 = zero   @52:1
   gc.enter   @52:1
-  gc.roots _1, _2, _4, _5   @52:1
+  gc.roots _1, _2, _4, _5, _6   @52:1
   _3 = call avant_alloc(const u64 16, const u32 1022) collects   @53:18
   _4 = copy _3   @53:3
   _5 = copy _1   @54:3
   _1 = zero   @54:3
-  _6 = const i32 0   @54:5
+  _6 = copy _5   @54:5
+  _7 = addr.raw _6   @54:5
+  call avant_array_walk_begin(copy _7, const str.6) nocollect   @54:5
+  _8 = const i32 0   @54:5
   goto bb1   @54:5
 
 bb1:
-  _7 = copy (*_5).1   @54:5
-  _8 = lt copy _6, copy _7   @54:5
-  branch copy _8, bb2, bb4   @54:5
+  _9 = copy (*_5).1   @54:5
+  _10 = lt copy _8, copy _9   @54:5
+  branch copy _10, bb2, bb4   @54:5
 
 bb2:
-  _9 = copy (*_5).0   @54:5
-  _10 = copy (*_9)[copy _6]   @54:5
-  _11 = copy _10   @54:11
-  _12 = copy _2   @55:13
-  _13 = call indirect copy _12(copy _11) collects   @55:13
-  call avant_array_push_i64(copy _4, copy _13) collects   @55:7
+  _11 = copy (*_5).0   @54:5
+  _12 = copy (*_11)[copy _8]   @54:5
+  _13 = copy _12   @54:11
+  _14 = copy _2   @55:13
+  _15 = call indirect copy _14(copy _13) collects   @55:13
+  call avant_array_push_i64(copy _4, copy _15) collects   @55:7
   goto bb3   @54:5
 
 bb3:
-  _6 = add copy _6, const i32 1   @54:5
+  _8 = add copy _8, const i32 1   @54:5
   goto bb1   @54:5
 
 bb4:
+  _16 = addr.raw _6   @54:5
+  call avant_array_walk_end(copy _16) nocollect   @54:5
+  _6 = zero   @54:5
   _0 = copy _4   @57:3
   gc.leave   @57:3
   return   @57:3
@@ -624,48 +637,58 @@ fn av.values/map[String,String](_1: ref %Array(String), _2: %fn(String):String) 
   let _3: ref %Array(String)
   let _4 (ys): ref %Array(String) slot
   let _5: ref %Array(String) slot
-  let _6: i32
-  let _7: i32
-  let _8: bool
-  let _9: ref %elems(String)
-  let _10: ref str
-  let _11 (x): ref str
-  let _12: %fn(String):String
-  let _13: ref str slot
+  let _6: ref %Array(String) slot
+  let _7: ptr ref %Array(String)
+  let _8: i32
+  let _9: i32
+  let _10: bool
+  let _11: ref %elems(String)
+  let _12: ref str
+  let _13 (x): ref str
+  let _14: %fn(String):String
+  let _15: ref str slot
+  let _16: ptr ref %Array(String)
 
 bb0:
   _4 = zero   @52:1
   _5 = zero   @52:1
-  _13 = zero   @52:1
+  _6 = zero   @52:1
+  _15 = zero   @52:1
   gc.enter   @52:1
-  gc.roots _1, _2, _4, _5, _13   @52:1
+  gc.roots _1, _2, _4, _5, _6, _15   @52:1
   _3 = call avant_alloc(const u64 16, const u32 1022) collects   @53:18
   _4 = copy _3   @53:3
   _5 = copy _1   @54:3
   _1 = zero   @54:3
-  _6 = const i32 0   @54:5
+  _6 = copy _5   @54:5
+  _7 = addr.raw _6   @54:5
+  call avant_array_walk_begin(copy _7, const str.6) nocollect   @54:5
+  _8 = const i32 0   @54:5
   goto bb1   @54:5
 
 bb1:
-  _7 = copy (*_5).1   @54:5
-  _8 = lt copy _6, copy _7   @54:5
-  branch copy _8, bb2, bb4   @54:5
+  _9 = copy (*_5).1   @54:5
+  _10 = lt copy _8, copy _9   @54:5
+  branch copy _10, bb2, bb4   @54:5
 
 bb2:
-  _9 = copy (*_5).0   @54:5
-  _10 = copy (*_9)[copy _6]   @54:5
-  _11 = copy _10   @54:11
-  _12 = copy _2   @55:13
-  _13 = call indirect copy _12(copy _11) collects   @55:13
-  call avant_array_push_ptr(copy _4, copy _13, const u32 65535) collects   @55:7
-  _13 = zero   @55:7
+  _11 = copy (*_5).0   @54:5
+  _12 = copy (*_11)[copy _8]   @54:5
+  _13 = copy _12   @54:11
+  _14 = copy _2   @55:13
+  _15 = call indirect copy _14(copy _13) collects   @55:13
+  call avant_array_push_ptr(copy _4, copy _15, const u32 65535) collects   @55:7
+  _15 = zero   @55:7
   goto bb3   @54:5
 
 bb3:
-  _6 = add copy _6, const i32 1   @54:5
+  _8 = add copy _8, const i32 1   @54:5
   goto bb1   @54:5
 
 bb4:
+  _16 = addr.raw _6   @54:5
+  call avant_array_walk_end(copy _16) nocollect   @54:5
+  _6 = zero   @54:5
   _0 = copy _4   @57:3
   gc.leave   @57:3
   return   @57:3

@@ -1,0 +1,82 @@
+import std.base64
+
+// The check modes' hole poison against a program's own data. Under
+// AVANT_GC_VERIFY=1 and AVANT_GC_STRESS=1 a hole is filled with a poison
+// word before anything is allocated in it, and each object the inline
+// path allocated is read when it is counted: a payload word that still
+// holds the poison is a word the allocation sequence did not zero. With a
+// fixed pattern (eight 0xdb bytes) a correct program's own data stopped
+// the program: a string made of 0xdb bytes, the unwritten output of a
+// refused decode (the runtime's inline strings are not zeroed: their
+// caller writes them), and a field whose 64 bits are the pattern.
+// tests/cases/test_gc_checks.av runs this in both modes and wants it to
+// end as it does without them.
+
+class Cell {
+  v: Int
+  w: Int
+}
+
+fn bytes_part: Int {
+  b = Buf.new()
+  for i in 0..32 {
+    b.push_byte(0xdb)
+  }
+  s = b.to_s()
+  t = "${s}x"
+  xs: Array(String) = []
+  n = 0
+  for i in 0..20000 {
+    xs.push(t[1..30])
+    n += xs[xs.size - 1].size
+    if xs.size > 100 {
+      xs = []
+    }
+  }
+  n
+}
+
+fn decode_part: Int {
+  refused = 0
+  for k in 0..200 {
+    b = Buf.new()
+    for i in 0..(270 + k) {
+      b.push_str("s")
+    }
+    b.push_str("....")
+    data = b.to_bytes()
+    if d = data.from_base64() {
+      refused -= 1000000
+    } else e {
+      refused += 1
+    }
+    t = Buf.new()
+    t.push_str("x")
+    refused += t.to_s().size - 1
+  }
+  refused
+}
+
+fn field_part: Int {
+  // 0xdbdbdbdbdbdbdbdb as a signed Int.
+  pat = -2604246222170760229
+  keep: Array(Cell) = []
+  sum = 0
+  for i in 0..50000 {
+    c = Cell.new()
+    c.v = pat
+    c.w = pat
+    keep.push(c)
+    if keep.size > 64 {
+      keep = []
+    }
+    if c.v == pat && c.w == pat {
+      sum += 1
+    }
+  }
+  sum
+}
+
+fn main {
+  puts("poison_data: bytes ${bytes_part()} refused ${decode_part()} fields ${field_part()}")
+}

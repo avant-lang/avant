@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -154,10 +155,8 @@ void *avant_argv(void) {
 }
 
 /* The error of the last failed prelude file or process call on this
- * thread: errno, the stage a process failed in
- * (1 its output file, 2 its program), and the signal that killed one. */
+ * thread: errno, and the signal that killed a process. */
 static _Thread_local int32_t g_sys_errno;
-static _Thread_local int32_t g_sys_stage;
 static _Thread_local int32_t g_sys_signal;
 
 /* The size a file reports is only a first buffer size: /proc files report
@@ -167,9 +166,41 @@ static _Thread_local int32_t g_sys_signal;
  * reports 4096. stdio only. read_all returns the
  * bytes in C memory (*n of them, NUL-terminated), or NULL with errno set;
  * open_read makes a directory EISDIR. */
+/* fopen, again when a signal interrupted it (EINTR: a handler a C
+ * library installed without SA_RESTART, on a slow file system), as the
+ * reads and writes below go on after one. */
+static FILE *open_file(const char *path, const char *mode) {
+  FILE *f;
+  do {
+    f = fopen(path, mode);
+  } while (!f && errno == EINTR);
+  return f;
+}
+
+/* fwrite of all n bytes, going on after an interrupted write; 0, or -1
+ * with errno set (EIO when the stream gave none). */
+static int write_all(FILE *f, const char *p, size_t n) {
+  while (n) {
+    size_t k = fwrite(p, 1, n, f);
+    p += k;
+    n -= k;
+    if (n) {
+      if (ferror(f) && errno == EINTR) {
+        clearerr(f);
+        continue;
+      }
+      if (!errno) {
+        errno = EIO;
+      }
+      return -1;
+    }
+  }
+  return 0;
+}
+
 static FILE *open_read(const char *path) {
   struct stat st;
-  FILE *f = fopen(path, "rb");
+  FILE *f = open_file(path, "rb");
   if (!f) {
     return NULL;
   }
@@ -231,6 +262,10 @@ static char *read_all(FILE *f, size_t *np) {
     size_t got = fread(raw + n, 1, cap - n, f);
     n += got;
     if (got == 0) {
+      if (ferror(f) && errno == EINTR) {
+        clearerr(f);
+        continue;
+      }
       if (ferror(f)) {
         int e = errno ? errno : EIO;
         free(raw);
@@ -254,20 +289,29 @@ static char *read_all(FILE *f, size_t *np) {
 }
 
 /* The prelude's file_read: the text, or NULL
- * with avant_sys_errno() telling why. */
-/* gc-lint: holds nothing (the text read is C memory; the path is not read after dup_bytes). */
+ * with avant_sys_errno() telling why. The open runs native too, on a C
+ * copy of the path: an open can block for as long as a read (a FIFO no
+ * writer has opened, a hung network file system), and a thread blocked
+ * while running holds every other thread's collection. */
+/* gc-lint: holds nothing (the path is copied to C memory before anything collects; the text read is C memory). */
 char *avant_sys_read(const char *path) {
   size_t n = 0;
-  char *raw;
-  FILE *f = open_read(path ? path : "");
-  if (!f) {
-    g_sys_errno = errno;
+  char *raw = NULL;
+  char *cpath = strdup(path ? path : "");
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
     return NULL;
   }
+  avant_task_run_give();
   avant_gc_native_begin();
-  raw = read_all(f, &n);
+  FILE *f = open_read(cpath);
+  if (f) {
+    raw = read_all(f, &n);
+  }
   g_sys_errno = raw ? 0 : errno;
   avant_gc_native_end();
+  avant_task_run_take();
+  free(cpath);
   if (!raw) {
     return NULL;
   }
@@ -277,10 +321,16 @@ char *avant_sys_read(const char *path) {
 }
 
 /* The prelude's file_write: the bytes written, or -1 with
- * avant_sys_errno() telling why (opening, writing or closing). */
+ * avant_sys_errno() telling why (opening, writing or closing). The open,
+ * the writes and the close run native (each can block: a FIFO no reader
+ * has opened, a full pipe, a hung network file system), on a C copy of
+ * the path and with the body pinned, so another thread's collection
+ * neither waits for this one nor moves the bytes it writes. */
+/* gc-lint: holds nothing (the body is pinned and the path copied before the native region; nothing here collects). */
 avant_int avant_sys_write(const char *path, const char *body) {
   FILE *f;
   size_t n;
+  int rc = 0;
   if (!body) {
     body = "";
   }
@@ -291,22 +341,36 @@ avant_int avant_sys_write(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = fopen(path ? path : "", "wb");
+  char *cpath = strdup(path ? path : "");
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return -1;
+  }
+  avant_pin((void *)body);
+  avant_task_run_give();
+  avant_gc_native_begin();
+  f = open_file(cpath, "wb");
   if (!f) {
+    rc = -1;
     g_sys_errno = errno;
-    return -1;
+  } else {
+    errno = 0;
+    if (write_all(f, body, n) != 0) {
+      rc = -1;
+      g_sys_errno = errno;
+      fclose(f);
+    } else if (fclose(f) != 0) {
+      rc = -1;
+      g_sys_errno = errno;
+    } else {
+      g_sys_errno = 0;
+    }
   }
-  if (n && fwrite(body, 1, n, f) != n) {
-    g_sys_errno = errno ? errno : EIO;
-    fclose(f);
-    return -1;
-  }
-  if (fclose(f) != 0) {
-    g_sys_errno = errno;
-    return -1;
-  }
-  g_sys_errno = 0;
-  return (int32_t)n;
+  avant_gc_native_end();
+  avant_task_run_take();
+  avant_unpin((void *)body);
+  free(cpath);
+  return rc ? -1 : (int32_t)n;
 }
 
 /* An entry point's failure: `fn main: Void |
@@ -403,12 +467,27 @@ static void out_check(int at_exit);
 static void out_bytes(const char *p, size_t n, int32_t how) {
   if (how & 2) {
     fflush(stdout);
-    if (n) {
-      fwrite(p, 1, n, stderr);
+    /* The text and its newline under one hold of stderr's lock, so a line
+     * another thread writes (a task's trap line) never lands between
+     * them; a line that fits the buffer below goes as one write of the
+     * unbuffered stream, so a process sharing the descriptor cannot cut
+     * it either. Two calls, each taking the lock, once let another
+     * thread's line join this one and its newline follow alone. */
+    flockfile(stderr);
+    if ((how & 1) && n < 1024) {
+      char line[1024];
+      memcpy(line, p, n);
+      line[n] = '\n';
+      fwrite_unlocked(line, 1, n + 1, stderr);
+    } else {
+      if (n) {
+        fwrite_unlocked(p, 1, n, stderr);
+      }
+      if (how & 1) {
+        putc_unlocked('\n', stderr);
+      }
     }
-    if (how & 1) {
-      putc('\n', stderr);
-    }
+    funlockfile(stderr);
   } else {
     avant_out_whole(p, n, how & 1);
   }
@@ -470,10 +549,6 @@ void avant_exit(int32_t status) {
 
 avant_int avant_sys_errno(void) {
   return g_sys_errno;
-}
-
-avant_int avant_sys_stage(void) {
-  return g_sys_stage;
 }
 
 avant_int avant_sys_signal(void) {
@@ -593,7 +668,8 @@ static void child_stdin_null(void) {
  * compiler runs: myc-llvm reads all of a non-terminal stdin before
  * its arguments, so an inherited pipe or socket made it hang or take the
  * input as a source file. */
-static void child_exec(const char *path, char **argv, const char *out_path, const char *err_path, int job, int no_stdin, int errfd) {
+static void child_exec(const char *path, char **argv, char **envp, const char *out_path, const char *err_path, int job, int no_stdin,
+                       int errfd) {
   if (job) {
     setpgid(0, 0);
     signal(SIGINT, SIG_DFL);
@@ -614,7 +690,13 @@ static void child_exec(const char *path, char **argv, const char *out_path, cons
   /* The prelude's process_run looks a name without '/' up on PATH; the
    * runtime's internal runs name their programs. */
   if (errfd >= 0) {
-    execvp(path, argv);
+    if (envp) {
+      execvpe(path, argv, envp);
+    } else {
+      execvp(path, argv);
+    }
+  } else if (envp) {
+    execve(path, argv, envp);
   } else {
     execv(path, argv);
   }
@@ -738,19 +820,41 @@ static void wait_end(void) {
     t_wait_slot = -1;
   }
 }
+/* The started jobs: each entry a job's pid, WAIT_STARTING while its
+ * process starts, or 0 when free. g_jobs_hi is one past the highest entry
+ * ever taken; a job takes the lowest free entry, and its end frees its
+ * entry where it is: no entry moves, so the crash handler, which reads
+ * g_jobs_hi once and then the entries below it while the runner's thread
+ * may start or end jobs, sees every job that was running when it read the
+ * bound (tmp_stop_children). g_njobs counts the running jobs. */
 static volatile pid_t g_jobs[JOB_MAX];
+static volatile int32_t g_jobs_hi;
 static volatile int32_t g_njobs;
 static int32_t g_job_status;
 static int32_t g_job_signal;
+/* The resources of the job avant_job_wait or avant_job_wait_for last
+ * returned, from wait4: its user and system CPU time in microseconds and
+ * its largest resident set in kilobytes, each its own and that of the
+ * descendants it waited for. The test runner adds them per test file. */
+static int64_t g_job_user_us;
+static int64_t g_job_sys_us;
+static int64_t g_job_maxrss_kb;
+
+static void job_usage(const struct rusage *ru) {
+  g_job_user_us = (int64_t)ru->ru_utime.tv_sec * 1000000 + ru->ru_utime.tv_usec;
+  g_job_sys_us = (int64_t)ru->ru_stime.tv_sec * 1000000 + ru->ru_stime.tv_usec;
+  g_job_maxrss_kb = ru->ru_maxrss;
+}
 
 /* The environment changes of a child, from an Avant Array(String) (NULL or
  * empty: none), made before the fork (no allocation in the child): an entry
- * NAME=VALUE sets NAME, an entry without '=' unsets it. The program is then
+ * NAME=VALUE sets NAME, an entry without '=' unsets it (compose_env makes
+ * the child's whole environment of them). The program is then
  * started directly, never through env(1): env reads any word with '=' before
  * the program as an assignment, so a program whose path holds '=' (a
  * TMPDIR such as .../AVANT_NURSERY=0/...) would not run and env would print
  * the environment instead, with status 0. */
-static char **build_envs(void *env) {
+static char **env_changes(void *env) {
   AvantArray *e = (AvantArray *)env;
   if (!e || e->size <= 0) {
     return NULL;
@@ -758,18 +862,90 @@ static char **build_envs(void *env) {
   return build_argv("", env);
 }
 
-static void child_envs(char **envs) {
-  int32_t i;
-  if (!envs) {
-    return;
+pthread_mutex_t avant_env_mu = PTHREAD_MUTEX_INITIALIZER;
+
+extern char **environ;
+
+/* Whether ENTRY (NAME=VALUE) names the variable an environment change
+ * CH (NAME=VALUE or NAME) names. */
+static int env_same_name(const char *entry, const char *ch) {
+  size_t k = strcspn(ch, "=");
+  return strncmp(entry, ch, k) == 0 && entry[k] == '=';
+}
+
+/* The whole environment of a child with changes of its own (ENVS, from
+ * build_envs: entry 0 unused), made before the fork: this process's
+ * environment, copied under avant_env_mu, less every variable a change
+ * names, then each change that sets one (the last of a name wins). The
+ * child is started with it (execve), so it never calls putenv or
+ * unsetenv between fork and exec: another thread may hold the C
+ * library's environment lock at the fork (a task's process.env_set), and
+ * the child, whose only thread is the forking one, then waited for that
+ * lock forever. NULL when the copy fails (ENOMEM). */
+static char **compose_env(char **envs) {
+  size_t n = 0;
+  size_t m = 0;
+  size_t i;
+  size_t j;
+  size_t o = 0;
+  char **out;
+  avant_gc_lock(&avant_env_mu);
+  while (environ && environ[n]) {
+    n++;
   }
-  for (i = 1; envs[i]; i++) {
-    if (strchr(envs[i], '=')) {
-      putenv(envs[i]);
-    } else {
-      unsetenv(envs[i]);
+  while (envs[m + 1]) {
+    m++;
+  }
+  out = (char **)calloc(n + m + 1, sizeof(char *));
+  if (!out) {
+    pthread_mutex_unlock(&avant_env_mu);
+    return NULL;
+  }
+  for (i = 0; i < n; i++) {
+    int named = 0;
+    for (j = 1; j <= m && !named; j++) {
+      named = env_same_name(environ[i], envs[j]);
+    }
+    if (!named) {
+      if (!(out[o++] = strdup(environ[i]))) {
+        pthread_mutex_unlock(&avant_env_mu);
+        free_argv(out);
+        return NULL;
+      }
     }
   }
+  pthread_mutex_unlock(&avant_env_mu);
+  for (j = 1; j <= m; j++) {
+    int later = 0;
+    size_t q;
+    if (!strchr(envs[j], '=')) {
+      continue;
+    }
+    for (q = j + 1; q <= m && !later; q++) {
+      later = strncmp(envs[q], envs[j], strcspn(envs[j], "=")) == 0 &&
+              (envs[q][strcspn(envs[j], "=")] == '=' || envs[q][strcspn(envs[j], "=")] == 0);
+    }
+    if (!later && !(out[o++] = strdup(envs[j]))) {
+      free_argv(out);
+      return NULL;
+    }
+  }
+  return out;
+}
+
+/* The environment a child is started with when ENV (an Avant
+ * Array(String)) holds changes: NULL when it holds none (the child takes
+ * this process's), and NULL too when the copy fails, which the callers
+ * tell apart by ENV's size. */
+static char **build_envs(void *env) {
+  char **ch = env_changes(env);
+  char **out;
+  if (!ch) {
+    return NULL;
+  }
+  out = compose_env(ch);
+  free_argv(ch);
+  return out;
 }
 
 static int32_t run_child_env(const char *path, void *args, void *env, const char *out_path, const char *err_path, int no_stdin) {
@@ -801,8 +977,7 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
     pid = fork();
     if (pid == 0) {
       start_child(&mask);
-      child_envs(envs);
-      child_exec(path, argv, out_path, err_path, 0, no_stdin, -1);
+      child_exec(path, argv, envs, out_path, err_path, 0, no_stdin, -1);
     }
     wait_begin(pid);
     start_end(&mask);
@@ -818,17 +993,20 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   if (envs) {
     free_argv(envs);
   }
-  /* The process wait is native (rule 2). */
+  /* The process wait is native (rule 2), its run given back. */
+  avant_task_run_give();
   avant_gc_native_begin();
   while (waitpid(pid, &st, 0) < 0) {
     if (errno != EINTR) {
       wait_end();
       avant_gc_native_end();
+      avant_task_run_take();
       return 1;
     }
   }
   avant_gc_native_end();
   wait_end();
+  avant_task_run_take();
   return exit_code_of(st);
 }
 
@@ -840,8 +1018,7 @@ static int32_t run_child(const char *path, void *args, const char *out_path, con
  * looked up on PATH; stdout and
  * stderr go to out_path when it is not empty. The exit status of a
  * process that exited (0..255); -1 when it could not start
- * (avant_sys_stage(): 1 its output file, 2 its program; avant_sys_errno()
- * why); -2 when a signal killed it (avant_sys_signal()). The child
+ * (avant_sys_errno() why); -2 when a signal killed it (avant_sys_signal()). The child
  * reports a failed start on a close-on-exec pipe, so "could not start"
  * is never confused with a program that exits 127. */
 avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
@@ -854,17 +1031,14 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   sigset_t mask;
   int e;
   g_sys_errno = 0;
-  g_sys_stage = 0;
   g_sys_signal = 0;
   argv = build_argv(path ? path : "", args);
   if (!argv) {
     g_sys_errno = ENOMEM;
-    g_sys_stage = 2;
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0) {
     g_sys_errno = errno;
-    g_sys_stage = 2;
     free_argv(argv);
     return -1;
   }
@@ -882,7 +1056,7 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     if (pid == 0) {
       start_child(&mask);
       close(fds[0]);
-      child_exec(argv[0], argv, out_path, NULL, 0, 0, fds[1]);
+      child_exec(argv[0], argv, NULL, out_path, NULL, 0, 0, fds[1]);
     }
     e = errno;
     wait_begin(pid);
@@ -891,7 +1065,6 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   }
   if (pid < 0) {
     g_sys_errno = errno;
-    g_sys_stage = 2;
     close(fds[0]);
     close(fds[1]);
     free_argv(argv);
@@ -900,7 +1073,8 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   close(fds[1]);
   free_argv(argv);
   /* The pipe read and the process wait are native (a native wait
-   * touches C memory only). */
+   * touches C memory only), the task's run given back. */
+  avant_task_run_give();
   avant_gc_native_begin();
   for (;;) {
     got = read(fds[0], msg, sizeof msg);
@@ -913,15 +1087,16 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     if (errno != EINTR) {
       wait_end();
       g_sys_errno = errno;
-      g_sys_stage = 2;
       avant_gc_native_end();
+      avant_task_run_take();
       return -1;
     }
   }
   avant_gc_native_end();
   wait_end();
+  avant_task_run_take();
   if (got == (ssize_t)sizeof msg) {
-    g_sys_stage = msg[0];
+    /* msg[0] is the stage the child failed in, which no caller reads. */
     g_sys_errno = msg[1];
     return -1;
   }
@@ -974,23 +1149,26 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
    * one thread, so only the handler reads the entry meanwhile. */
   pid = -1;
   if (start_begin(&mask)) {
-    n = g_njobs;
+    for (n = 0; n < g_jobs_hi && g_jobs[n] != 0; n++) {
+    }
     __atomic_store_n(&g_jobs[n], WAIT_STARTING, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_njobs, n + 1, __ATOMIC_SEQ_CST);
+    if (n == g_jobs_hi) {
+      __atomic_store_n(&g_jobs_hi, n + 1, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&g_njobs, g_njobs + 1, __ATOMIC_SEQ_CST);
     t_job_starting = 1;
     if (!__atomic_load_n(&g_stopping, __ATOMIC_SEQ_CST)) {
       pid = fork();
       if (pid == 0) {
         start_child(&mask);
-        child_envs(envs);
-        child_exec(path, argv, out_path, NULL, 1, 1, -1);
+        child_exec(path, argv, envs, out_path, NULL, 1, 1, -1);
       }
     }
     if (pid > 0) {
       setpgid(pid, pid);
       __atomic_store_n(&g_jobs[n], pid, __ATOMIC_SEQ_CST);
     } else {
-      __atomic_store_n(&g_njobs, n, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&g_njobs, g_njobs - 1, __ATOMIC_SEQ_CST);
       __atomic_store_n(&g_jobs[n], 0, __ATOMIC_SEQ_CST);
     }
     t_job_starting = 0;
@@ -1001,6 +1179,12 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
     free_argv(envs);
   }
   return pid > 0 ? (int32_t)pid : -1;
+}
+
+/* A job's end frees its entry where it is (g_jobs). */
+static void job_free(int32_t i) {
+  __atomic_store_n(&g_jobs[i], 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&g_njobs, g_njobs - 1, __ATOMIC_SEQ_CST);
 }
 
 /* Waits for any started job to finish. Returns its pid, or -1 when no job
@@ -1015,22 +1199,25 @@ avant_int avant_job_wait(void) {
     if (g_njobs == 0) {
       return -1;
     }
-    /* The process wait is native (rule 2). */
+    struct rusage ru;
+    /* The process wait is native (rule 2), its run given back. */
+    avant_task_run_give();
     avant_gc_native_begin();
-    pid = waitpid(-1, &st, 0);
+    pid = wait4(-1, &st, 0, &ru);
     avant_gc_native_end();
+    avant_task_run_take();
     if (pid < 0) {
       if (errno == EINTR) {
         continue;
       }
       return -1;
     }
-    for (i = 0; i < g_njobs; i++) {
+    for (i = 0; i < g_jobs_hi; i++) {
       if (g_jobs[i] == pid) {
-        g_jobs[i] = g_jobs[g_njobs - 1];
-        g_njobs = g_njobs - 1;
+        job_free(i);
         g_job_status = exit_code_of(st);
         g_job_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+        job_usage(&ru);
         return (int32_t)pid;
       }
     }
@@ -1052,10 +1239,11 @@ avant_int avant_job_wait_for(avant_int ms) {
     int32_t i;
     pid_t pid;
     struct timespec t1;
+    struct rusage ru;
     if (g_njobs == 0) {
       return -1;
     }
-    pid = waitpid(-1, &st, WNOHANG);
+    pid = wait4(-1, &st, WNOHANG, &ru);
     if (pid < 0) {
       if (errno == EINTR) {
         continue;
@@ -1063,12 +1251,12 @@ avant_int avant_job_wait_for(avant_int ms) {
       return -1;
     }
     if (pid > 0) {
-      for (i = 0; i < g_njobs; i++) {
+      for (i = 0; i < g_jobs_hi; i++) {
         if (g_jobs[i] == pid) {
-          g_jobs[i] = g_jobs[g_njobs - 1];
-          g_njobs = g_njobs - 1;
+          job_free(i);
           g_job_status = exit_code_of(st);
           g_job_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+          job_usage(&ru);
           return (int32_t)pid;
         }
       }
@@ -1079,9 +1267,11 @@ avant_int avant_job_wait_for(avant_int ms) {
       return 0;
     }
     /* The process wait is native (rule 2): the sleep is too. */
+    avant_task_run_give();
     avant_gc_native_begin();
     nanosleep(&pause, NULL);
     avant_gc_native_end();
+    avant_task_run_take();
     if (pause.tv_nsec < 20 * 1000 * 1000) {
       pause.tv_nsec *= 2;
     }
@@ -1093,12 +1283,205 @@ avant_int avant_job_wait_for(avant_int ms) {
  * -1 when pid is not a running job. */
 avant_int avant_job_stop(avant_int pid, avant_int sig) {
   int32_t i;
-  for (i = 0; i < g_njobs; i++) {
+  for (i = 0; i < g_jobs_hi; i++) {
     if (g_jobs[i] == (pid_t)pid) {
       return kill(-(pid_t)pid, (int)sig) == 0 ? 0 : -1;
     }
   }
   return -1;
+}
+
+/* The process trees of the running jobs, for the runner's limits
+ * (compiler/test_cmd.av), which bound a test process by the CPU time its
+ * tree uses and by how long nothing of it moved, not by the wall clock: a
+ * loaded machine slows a test, it does not make it hang.
+ * avant_job_tree_scan reads every process's parent and CPU time from /proc
+ * once; avant_job_tree_cpu_ms(pid) then sums the CPU time of pid and of
+ * every process below it (user and system, each one's own and that of the
+ * children it waited for, so a child that ended is still counted once,
+ * in its parent), and avant_job_tree_mark(pid) gives a number that changes
+ * when that CPU time or the set of the tree's processes does. Both are -1
+ * when the last scan failed or pid was not in it. A process that left the
+ * tree (a daemon re-parented to init) is not counted. */
+typedef struct {
+  pid_t pid;
+  pid_t ppid;
+  int64_t ticks;
+  int in;
+} TreeProc;
+
+static TreeProc *g_tree;
+static size_t g_tree_n;
+static size_t g_tree_cap;
+static int g_tree_ok;
+
+/* One process's parent and CPU ticks from /proc/PID/stat (the fields after
+ * the command's closing parenthesis, which the command may itself hold). */
+static int tree_read(const char *name, TreeProc *t) {
+  char path[64];
+  char buf[1024];
+  int fd;
+  ssize_t n;
+  char *q;
+  long long f[15];
+  int k;
+  snprintf(path, sizeof path, "/proc/%s/stat", name);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return 0;
+  }
+  n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) {
+    return 0;
+  }
+  buf[n] = 0;
+  q = strrchr(buf, ')');
+  if (!q) {
+    return 0;
+  }
+  q++;
+  /* state, ppid, pgrp, session, tty, tpgid, flags, minflt, cminflt,
+   * majflt, cmajflt, utime, stime, cutime, cstime */
+  while (*q == ' ') {
+    q++;
+  }
+  if (*q) {
+    q++;
+  }
+  for (k = 0; k < 14; k++) {
+    char *e;
+    f[k] = strtoll(q, &e, 10);
+    if (e == q) {
+      return 0;
+    }
+    q = e;
+  }
+  t->pid = (pid_t)atoi(name);
+  t->ppid = (pid_t)f[0];
+  t->ticks = f[10] + f[11] + f[12] + f[13];
+  t->in = 0;
+  return 1;
+}
+
+static int tree_by_pid(const void *a, const void *b) {
+  pid_t x = ((const TreeProc *)a)->pid, y = ((const TreeProc *)b)->pid;
+  return x < y ? -1 : x > y;
+}
+
+/* The scan's entry of pid (sorted by pid), or NULL. */
+static TreeProc *tree_find(pid_t pid) {
+  size_t lo = 0, hi = g_tree_n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (g_tree[mid].pid < pid) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < g_tree_n && g_tree[lo].pid == pid ? &g_tree[lo] : NULL;
+}
+
+avant_int avant_job_tree_scan(void) {
+  DIR *d;
+  struct dirent *e;
+  avant_gc_native_begin();
+  g_tree_n = 0;
+  g_tree_ok = 0;
+  d = opendir("/proc");
+  if (d) {
+    while ((e = readdir(d)) != NULL) {
+      if (e->d_name[0] < '1' || e->d_name[0] > '9') {
+        continue;
+      }
+      if (g_tree_n == g_tree_cap) {
+        size_t cap = g_tree_cap ? g_tree_cap * 2 : 1024;
+        TreeProc *m = realloc(g_tree, cap * sizeof *m);
+        if (!m) {
+          break;
+        }
+        g_tree = m;
+        g_tree_cap = cap;
+      }
+      if (tree_read(e->d_name, &g_tree[g_tree_n])) {
+        g_tree_n++;
+      }
+    }
+    closedir(d);
+    g_tree_ok = g_tree_n > 0;
+    qsort(g_tree, g_tree_n, sizeof *g_tree, tree_by_pid);
+  }
+  avant_gc_native_end();
+  return g_tree_ok ? 0 : -1;
+}
+
+/* Marks pid's tree in the last scan: the number of its processes, 0 when
+ * pid is not there. */
+static size_t tree_mark(pid_t pid) {
+  size_t i, n = 0;
+  int more = 1;
+  if (!g_tree_ok) {
+    return 0;
+  }
+  for (i = 0; i < g_tree_n; i++) {
+    g_tree[i].in = g_tree[i].pid == pid;
+    n += (size_t)g_tree[i].in;
+  }
+  if (n == 0) {
+    return 0;
+  }
+  /* A pass adds every process whose parent is in; as many passes as the
+   * tree is deep. */
+  while (more) {
+    more = 0;
+    for (i = 0; i < g_tree_n; i++) {
+      if (!g_tree[i].in && g_tree[i].ppid > 0) {
+        TreeProc *p = tree_find(g_tree[i].ppid);
+        if (p && p->in) {
+          g_tree[i].in = 1;
+          n++;
+          more = 1;
+        }
+      }
+    }
+  }
+  return n;
+}
+
+avant_int avant_job_tree_cpu_ms(avant_int pid) {
+  static long tck;
+  size_t i;
+  int64_t t = 0;
+  if (!tree_mark((pid_t)pid)) {
+    return -1;
+  }
+  if (tck <= 0) {
+    tck = sysconf(_SC_CLK_TCK);
+    if (tck <= 0) {
+      tck = 100;
+    }
+  }
+  for (i = 0; i < g_tree_n; i++) {
+    if (g_tree[i].in) {
+      t += g_tree[i].ticks;
+    }
+  }
+  return (avant_int)(t * 1000 / tck);
+}
+
+avant_int avant_job_tree_mark(avant_int pid) {
+  size_t i;
+  uint64_t h = 1469598103934665603ull;
+  if (!tree_mark((pid_t)pid)) {
+    return -1;
+  }
+  for (i = 0; i < g_tree_n; i++) {
+    if (g_tree[i].in) {
+      h += ((uint64_t)(uint32_t)g_tree[i].pid * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)g_tree[i].ticks << 20);
+    }
+  }
+  return (avant_int)(h & 0x7fffffffffffffffull);
 }
 
 avant_int avant_job_status(void) {
@@ -1107,6 +1490,18 @@ avant_int avant_job_status(void) {
 
 avant_int avant_job_signal(void) {
   return g_job_signal;
+}
+
+avant_int avant_job_user_us(void) {
+  return g_job_user_us;
+}
+
+avant_int avant_job_sys_us(void) {
+  return g_job_sys_us;
+}
+
+avant_int avant_job_maxrss_kb(void) {
+  return g_job_maxrss_kb;
 }
 
 /* A blocking run of a tool the compiler starts (myc-llvm, cc, re2c, the
@@ -1226,6 +1621,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
    * read again after it, from a handle (a collection may move it). */
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &dst);
+  avant_task_run_give();
   avant_gc_native_begin();
   while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
     if (fwrite(buf, 1, n, out) != n) {
@@ -1241,6 +1637,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
     bad = 1;
   }
   avant_gc_native_end();
+  avant_task_run_take();
   if (bad || chmod(tmp, st.st_mode & 07777) != 0 || rename(tmp, dst) != 0) {
     unlink(tmp);
     return 1;
@@ -1269,7 +1666,9 @@ char *avant_file_identity(const char *path) {
  * starts. Internal plumbing (the probe cache), no prelude name. */
 void avant_env_set(const char *name, const char *value) {
   if (name && name[0] && value) {
+    avant_gc_lock(&avant_env_mu);
     setenv(name, value, 1);
+    pthread_mutex_unlock(&avant_env_mu);
   }
 }
 
@@ -1296,12 +1695,21 @@ char *avant_env_get(const char *name, int32_t *ok) {
   }
   /* A terminated name (avant_file_exists). */
   name = avant_str_flat(name);
+  /* The value is copied to C memory under the environment's lock: a
+   * setenv on another thread may grow the variables' array meanwhile. */
+  char *c = NULL;
+  avant_gc_lock(&avant_env_mu);
   const char *s = getenv(name);
-  if (!s) {
+  if (s) {
+    c = strdup(s);
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (!c) {
     return NULL;
   }
-  size_t n = strlen(s);
-  char *heap = dup_bytes(s, n);
+  size_t n = strlen(c);
+  char *heap = dup_bytes(c, n);
+  free(c);
   if (ok) {
     *ok = 1;
   }
@@ -1471,11 +1879,31 @@ static int tmp_is_dot(const char *n) {
   return n[0] == '.' && (n[1] == 0 || (n[1] == '.' && n[2] == 0));
 }
 
+/* The listing buffer of a directory below the top one: room for one
+ * entry of the longest name (a 255-byte name takes 280 bytes), so that
+ * the walk's 64 levels fit the 64 KiB signal stack the crash handler runs
+ * on (2 KiB a level overflowed it: a deep private tree faulted the
+ * cleanup again, in a task, and on the main thread overwrote what lies
+ * below the static signal stack). The top level keeps a larger one. */
+#define TMP_DENTS_TOP 2048
+#define TMP_DENTS_SUB 320
+
+static void tmp_empty_with(int fd, int depth, char *buf, long size);
+
+static void tmp_empty_sub(int fd, int depth) {
+  char buf[TMP_DENTS_SUB];
+  tmp_empty_with(fd, depth, buf, (long)sizeof buf);
+}
+
 /* Empties the directory open at fd, depth-first. Deleting while reading
  * can skip entries, so each level re-reads from the start until a pass
  * finds nothing left to delete. */
 static void tmp_empty_dir(int fd, int depth) {
-  char buf[2048];
+  char buf[TMP_DENTS_TOP];
+  tmp_empty_with(fd, depth, buf, (long)sizeof buf);
+}
+
+static void tmp_empty_with(int fd, int depth, char *buf, long size) {
   int again = 1;
   int passes = 0;
   if (depth > 64) {
@@ -1486,7 +1914,7 @@ static void tmp_empty_dir(int fd, int depth) {
     passes++;
     lseek(fd, 0, SEEK_SET);
     for (;;) {
-      long n = syscall(SYS_getdents64, fd, buf, sizeof buf);
+      long n = syscall(SYS_getdents64, fd, buf, size);
       long off = 0;
       if (n <= 0) {
         break;
@@ -1504,7 +1932,7 @@ static void tmp_empty_dir(int fd, int depth) {
         if (errno == EISDIR || errno == EPERM) {
           int sub = openat(fd, d->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
           if (sub >= 0) {
-            tmp_empty_dir(sub, depth + 1);
+            tmp_empty_sub(sub, depth + 1);
             close(sub);
           }
           unlinkat(fd, d->d_name, AT_REMOVEDIR);
@@ -1634,7 +2062,7 @@ static void tmp_stop_children(void) {
       kids[nk++] = p;
     }
   }
-  nj = __atomic_load_n(&g_njobs, __ATOMIC_SEQ_CST);
+  nj = __atomic_load_n(&g_jobs_hi, __ATOMIC_SEQ_CST);
   for (i = 0; i < nj && i < JOB_MAX; i++) {
     pid_t p = t_job_starting ? __atomic_load_n(&g_jobs[i], __ATOMIC_SEQ_CST) : start_settled(&g_jobs[i], &settle);
     if (p > 0) {
@@ -2137,6 +2565,14 @@ __attribute__((constructor)) static void test_status_init(void) {
 
 char *avant_io_dup(const char *s, size_t n) {
   return dup_bytes(s, n);
+}
+
+FILE *avant_io_open_file(const char *path, const char *mode) {
+  return open_file(path, mode);
+}
+
+int avant_io_write_all(FILE *f, const char *p, size_t n) {
+  return write_all(f, p, n);
 }
 
 FILE *avant_io_open_read(const char *path) {

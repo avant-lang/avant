@@ -1,0 +1,16 @@
+// refused: a method call takes parentheses: write clear()
+// at: 12:8
+// shadow: compiler/checker.av: "a method call takes parentheses: write ${name}()"
+// backup: compiler/checker/spawn.av#3: checker_self.fail(expr.loc, checker_self.frozen_mutate_msg(node, root))
+// backup refuses: spawn cannot mutate captured Array xs; it is read-only until join
+// A spawn block names the array mutator clear on a captured array
+// without parentheses. The call's form is refused first; the walk of
+// the task's body refuses the mutation of the frozen array as well.
+fn main {
+  xs = [1, 2]
+  h = spawn {
+    xs.clear
+    1
+  }
+  puts(h.join() ?? -1)
+}

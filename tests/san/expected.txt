@@ -1,0 +1,49 @@
+# The checks tools/san-suite.sh expects to fail with an instrumented
+# runtime, by construction of the check: MODE FILE TEXT, where TEXT is
+# held by the failed check's name. Each line's reason is in words above
+# it. A check listed here that starts to pass is harmless; one that fails
+# for another reason fails the step unless its name matches.
+
+# The test puts a malloc that fails in front of the C library's
+# (LD_PRELOAD); the sanitizer's allocator replaces malloc before it, so
+# the allocation never fails and the program does not stop.
+address tests/cases/test_std_zlib.av zlib out of memory
+thread tests/cases/test_std_zlib.av zlib out of memory
+address tests/cases/test_std_http_safety.av a frame whose rest cannot be queued
+# The same zlib test, run again by the back end's file.
+address tests/cases/test_ffi_llvm.av tests/cases/test_std_zlib.av built by the llvm back end
+thread tests/cases/test_ffi_llvm.av tests/cases/test_std_zlib.av built by the llvm back end
+
+# The program measures how much its resident set grew while 64 threads
+# came and went; the sanitizer keeps freed memory in its quarantine and
+# its shadow grows with the heap, so the set grows past the bound.
+address tests/cases/test_ffi_llvm.av the frames are freed
+
+# The test links a copy of the runtime's thread-local object made wrong on
+# purpose; an instrumented link takes the instrumented runtime's own copy
+# of that object in its place, so the program links right and runs.
+address tests/cases/test_tls_place.av tls refusal
+undefined tests/cases/test_tls_place.av tls refusal
+thread tests/cases/test_tls_place.av tls refusal
+
+# The run golden of the program whose frames check is listed above (its
+# resident set grows past the bound under the sanitizer).
+address tests/fixtures/ffi/exit_inside.av stdout
+
+# Programs that keep a pointer into a Buf across its growth, on purpose,
+# for the verifier to report: their golden is the plain run's, and under
+# AVANT_GC_VERIFY=1 they print the report they exist for, with any
+# runtime (`*`: every mode).
+* tests/fixtures/ffi/buf_stale.av stderr
+* tests/fixtures/ffi/held_caps.av stderr
+* tests/fixtures/ffi/release_reuse.av stderr
+
+# The program ends while a task's C code faults holding the collector's
+# world lock: under AVANT_GC_VERIFY=1 the exit's check is skipped, and the
+# line saying so is on stderr, where its golden (the plain run's) has none.
+* tests/fixtures/os/exit_fault.av stderr
+
+# The program checks that its resident set grew by less than 8 MiB while
+# it ran; ThreadSanitizer's shadow of the heap grows it past that.
+thread tests/fixtures/threads/many_gates.av stdout
+

@@ -159,7 +159,7 @@ void avant_gc_unregister_thread(void) {
  * (Brainfuck) and numeric methods spent the call on that pair. Frames
  * are kept on a thread-local freelist; the slot array is reused too. */
 void avant_gc_enter(void) {
-  gc_heap.ctr.root.enters++;
+  gc_ctr_add(&gc_thread.root_ctr.enters, 1);
   gc_init();
   if (!gc_thread.reg.head) {
     register_thread(1);
@@ -177,7 +177,7 @@ void avant_gc_enter(void) {
   } else {
     CFrame *cf = calloc(1, sizeof(CFrame));
     if (!cf) {
-      gc_die("out of memory");
+      gc_stop("out of memory");
     }
     cf->all = gc_thread.frame_all;
     gc_thread.frame_all = cf;
@@ -238,8 +238,8 @@ void avant_gc_leave(void) {
  * the inline forms a thread's outermost frame, in the call forms every
  * frame. */
 void avant_gc_frame_enter(Frame *f) {
-  gc_heap.ctr.root.enters++;
-  gc_heap.ctr.root.roots += gc_frame_slot_count(f);
+  gc_ctr_add(&gc_thread.root_ctr.enters, 1);
+  gc_ctr_add(&gc_thread.root_ctr.roots, gc_frame_slot_count(f));
   gc_init();
   if (!gc_thread.reg.head) {
     register_thread(1);
@@ -327,7 +327,7 @@ static void user_frame_check(Frame *f, const char *who) {
 }
 
 void avant_gc_root(void *slot) {
-  gc_heap.ctr.root.roots++;
+  gc_ctr_add(&gc_thread.root_ctr.roots, 1);
   if (gc_thread.quiet) {
     return;
   }
@@ -356,7 +356,7 @@ void avant_gc_root(void *slot) {
 }
 
 void *avant_gc_root_begin(uint32_t count) {
-  gc_heap.ctr.root.roots += count;
+  gc_ctr_add(&gc_thread.root_ctr.roots, count);
   if (!avant_gc_top) {
     gc_die("gc root begin without enter");
   }
@@ -376,7 +376,7 @@ void *avant_gc_root_begin(uint32_t count) {
 
 __attribute__((noinline))
 void *avant_gc_reload(void *slot) {
-  gc_heap.ctr.root.reloads++;
+  gc_ctr_add(&gc_thread.root_ctr.reloads, 1);
   /*
    * The old myc-llvm back end stored this return into the rooted alloca after
    * a collecting CALL. The load is opaque to LLVM isel, so a pre-call
@@ -394,7 +394,7 @@ static int pin_locked(void *payload) {
     return 0;
   }
   AvantHeader *h = avant_header(payload);
-  if (h->flags & AVANT_FLAG_PINNED) {
+  if (avant_hdr_flags(h) & AVANT_FLAG_PINNED) {
     for (PinEnt *p = gc_heap.pins; p; p = p->next) {
       if (p->payload == payload) {
         p->count += 1;
@@ -405,7 +405,7 @@ static int pin_locked(void *payload) {
   PinEnt *e = (PinEnt *)malloc(sizeof(PinEnt));
   if (!e) {
     pthread_mutex_unlock(&gc_heap.world);
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   gc_hdr_or(h, AVANT_FLAG_PINNED);
   e->payload = payload;
@@ -423,7 +423,7 @@ static void unpin_locked(void *payload) {
     return;
   }
   AvantHeader *h = avant_header(payload);
-  if ((h->flags & AVANT_FLAG_PINNED) == 0) {
+  if ((avant_hdr_flags(h) & AVANT_FLAG_PINNED) == 0) {
     return;
   }
   pp = &gc_heap.pins;
@@ -551,7 +551,7 @@ static void *field_alloc(size_t n) {
   void *p = calloc(1, n);
   if (!p) {
     pthread_mutex_unlock(&gc_heap.world);
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   return p;
 }
@@ -606,7 +606,7 @@ void avant_pin_field(void *field, void *payload) {
         FieldVal *nv = (FieldVal *)realloc(r->vals, cap * sizeof(FieldVal));
         if (!nv) {
           pthread_mutex_unlock(&gc_heap.world);
-          gc_die("out of memory");
+          gc_stop("out of memory");
         }
         r->vals = nv;
         r->cap = cap;
@@ -724,7 +724,7 @@ static void const_map_grow(ConstMap *m) {
   g.from = (void **)calloc(g.cap, sizeof(void *));
   g.to = (void **)calloc(g.cap, sizeof(void *));
   if (!g.from || !g.to) {
-    gc_die("out of memory");
+    gc_stop("out of memory");
   }
   for (i = 0; i < m->cap; i++) {
     if (m->from[i]) {
@@ -772,7 +772,7 @@ static void *const_region_take(size_t payload) {
     size_t chunk = need > (size_t)(1u << 16) ? need : (size_t)(1u << 16);
     g_const_cur = (uint8_t *)aligned_alloc(16, chunk);
     if (!g_const_cur) {
-      gc_die("out of memory");
+      gc_stop("out of memory");
     }
     g_const_left = chunk;
   }
@@ -1015,6 +1015,18 @@ void avant_gc_defer_leave(void) {
 __attribute__((visibility("hidden"))) void avant_gc_nogc_end(void) {
   if (gc_thread.nogc > 0) {
     gc_thread.nogc -= 1;
+  }
+}
+
+__attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void) {
+  return gc_thread.nogc;
+}
+
+/* A recovery point's depth set back: the regions opened below it are
+ * left, as their leaves would have (the end collects nothing). */
+__attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth) {
+  if (depth >= 0 && depth < gc_thread.nogc) {
+    gc_thread.nogc = depth;
   }
 }
 

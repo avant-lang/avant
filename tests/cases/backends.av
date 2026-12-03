@@ -17,15 +17,12 @@ pub fn log_text(path: String): String {
 
 pub fn key_of(rel: String): String {
   buf = Buf.new()
-  i = 0
-  while i < rel.size {
-    c = rel[i]
+  for c in rel.bytes {
     if c == 47 || c == 46 {
       buf.push_byte(95)
     } else {
       buf.push_byte(c)
     }
-    i += 1
   }
   buf.to_s()
 }
@@ -79,6 +76,20 @@ pub fn run_job(dir: String, bin: String, key: String): HJob {
   HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
 }
 
+// run_job under a stack limit of kib KiB (ulimit -s), for a program whose
+// output names its stack's size: a stack overflow's message reads the
+// main thread's stack, the process's stack limit, and a pool worker's and
+// a C thread's stacks take their size from it too, so the host's limit
+// (8 MiB on most Linux hosts, 16 MiB on GitHub's hosted runners) would
+// show in the output. A limit the shell cannot set fails the job (status
+// 2, before the program runs).
+pub fn run_job_stack(dir: String, bin: String, key: String, kib: Int): HJob {
+  a: Array(String) = []
+  a.push("-c")
+  a.push("cd ${dir} && ulimit -s ${kib} && exec ./${bin} > ${key}.out 2> ${key}.err < /dev/null")
+  HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
+}
+
 // The same with environment words (`VAR=value ...`) for the program.
 // Under an outer AVANT_GC_STRESS (harness.gc_stress_outer) a run whose
 // words set AVANT_GC_VERIFY runs without the stress mode: the
@@ -94,6 +105,16 @@ pub fn run_job_env(dir: String, bin: String, key: String, envs: String): HJob {
   a: Array(String) = []
   a.push("-c")
   a.push("cd ${dir} && exec env ${e} ./${bin} > ${key}.out 2> ${key}.err < /dev/null")
+  HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
+}
+
+// run_job_env that keeps an outer AVANT_GC_STRESS for a verifier run too:
+// for a file whose verifier runs fit the suite's time under both modes.
+// Each caller says beside its call what its file took with them.
+pub fn run_job_env_stress(dir: String, bin: String, key: String, envs: String): HJob {
+  a: Array(String) = []
+  a.push("-c")
+  a.push("cd ${dir} && exec env ${envs} ./${bin} > ${key}.out 2> ${key}.err < /dev/null")
   HJob.new("/bin/sh", a, "${dir}/${key}.sh.log")
 }
 
@@ -142,14 +163,14 @@ pub fn golden_view(rel: String, out: String): String {
   if rel == "examples/zlib.av" {
     lines = out.split("\n")
     res = ""
-    for i in 0..lines.size {
+    for i, line in lines {
       if i > 0 {
         res = res + "\n"
       }
-      if is_version(lines[i]) {
+      if is_version(line) {
         res = res + "<zlib version>"
       } else {
-        res = res + lines[i]
+        res = res + line
       }
     }
     return res
@@ -199,13 +220,11 @@ pub fn golden_err(root: String, rel: String): String {
 pub fn golden_status(root: String, rel: String): Int {
   if t = fs.read("${root}/tests/goldens/runs/status.txt") {
     lines = t.split("\n")
-    i = 0
-    while i < lines.size {
-      ws = lines[i].split(" ")
+    for line in lines {
+      ws = line.split(" ")
       if ws.size == 2 && ws[0] == rel {
         return ws[1].to_i() ?? -1
       }
-      i += 1
     }
   }
   -1

@@ -1,0 +1,877 @@
+// The differential over generated programs (tools/gen-diff.sh runs it):
+// each program of tests/gen/gen.av is compiled --debug, --release and
+// bare by the compiler under test (AVANT_COMPILER), each binary is run
+// plain and under five collector modes, and every side must give the same
+// result: the same stdout, the same exit status and the same trap line
+// (stderr's lines compared as a set, since two tasks' traps may be
+// written in either order). A side that fails names the stage where it
+// failed (the front end, the MIR verifier, the emitter, LLVM, the link,
+// the compiler itself, or, for a run, a trap, another status, a signal or
+// the time limit), so two sides failing at different stages disagree even
+// when their exit statuses are equal. A program the front end refuses
+// on every side is a refusal: a fault of the generator, counted and kept,
+// never run.
+//
+//   avant run tests/gen/gendiff.av -- gen SEED [FILE]
+//       one program (stdout, or FILE)
+//   avant run tests/gen/gendiff.av -- diff N SEED OUT [JOBS]
+//       programs SEED .. SEED+N-1 into OUT: OUT/summary.txt,
+//       OUT/results.tsv, and OUT/p<seed>/ kept for every program that is
+//       not an agreement (GEN_KEEP=1 keeps them all)
+//   avant run tests/gen/gendiff.av -- sides FILE OUT
+//       every side of FILE, its stage and status, and the verdict
+//   avant run tests/gen/gendiff.av -- reduce FILE OUT [SIDE:STAGE SIDE:STAGE]
+//       shrinks FILE, a program whose sides disagree, by its structure
+//       (whole statements and blocks, then blocks unwrapped) while the
+//       same two sides still disagree in the same stages (or, for a
+//       program that fails to compile on every side past the front end,
+//       while it still fails at that stage): OUT/reduced.av and
+//       OUT/reduce.txt; given the two sides the differential's verdict
+//       names (debug/plain:trap release/plain:timeout), it does not run
+//       FILE on every side first. When one of them ran past its time
+//       limit, the candidates run with four times the other side's time
+//       (5 s at least) instead of the whole limit, and the result is
+//       checked again at the full limits.
+//
+// The bare compile is --release's (compile's default); when its binary is
+// byte-identical to the --release one, its runs are the --release runs and
+// are counted apart, not run twice.
+
+import gen
+import std.fs
+import std.process
+
+const compile_names = ["debug", "release", "bare"]
+const compile_flags = ["--debug", "--release", ""]
+// stress16 keeps every object young, moved at each collection, through its
+// first 16 collections (AVANT_GC_STRESS_AGE=16 under the stress mode): an
+// argument a runtime call keeps in C without its handle is read stale
+// when it was made by any of the last 16 allocations, not only the last
+// two.
+const run_names = ["plain", "stress", "young1", "verify", "nursery0", "stress16"]
+const run_envs = ["", "AVANT_GC_STRESS=1", "AVANT_YOUNG_MB=1", "AVANT_GC_VERIFY=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16"]
+
+// The run sides in use: all six, or the first five with GEN_STRESS16=0
+// (the suite's fixed sample, whose cost the sixth side would raise by
+// half; the campaign runs all six).
+fn run_count: Int {
+  if v = process.env("GEN_STRESS16"), v == "0" {
+    return run_names.size - 1
+  }
+  run_names.size
+}
+
+// Every collector setting the runner's own environment may hold (the
+// suite's collector passes): unset before each compile and run, so a side
+// runs in exactly the mode it names.
+const gc_vars = "AVANT_YOUNG_MB AVANT_HEAP_MAX_MB AVANT_HEAP_RESERVE_GB AVANT_NURSERY AVANT_GC_DEFRAG AVANT_GC_VERIFY AVANT_GC_STATS AVANT_GC_STRESS AVANT_GC_STRESS_AGE AVANT_GC_STACK_REWRITE"
+
+// What one side gave.
+class Side {
+  pub name: String = ""
+  // ok, silent (exit 0, no output), trap, status, crash, timeout (a run);
+  // front, mir-verify, emit,
+  // llvm, link, compiler, compile (a compile that failed).
+  pub stage: String = ""
+  pub status: Int = 0
+  pub out: String = ""
+  pub err: String = ""
+  // What is compared.
+  pub key: String = ""
+}
+
+class Verdict {
+  pub seed: Int = 0
+  // agree, refused, compile-failed, disagree
+  pub kind: String = ""
+  pub detail: String = ""
+  pub runs: Int = 0
+  pub reused: Int = 0
+  pub compiles: Int = 0
+  pub features: Array(String) = []
+  pub trapped: Bool = false
+}
+
+fn sh_quote(s: String): String {
+  "'${s.replace("'", "'\\''")}'"
+}
+
+// Runs a shell script line with arguments; its exit status (a signal's
+// death is reported by sh as 128 + n).
+fn sh(script: String, args: Array(String)): Int {
+  a = ["-c", script, "sh"]
+  for x in args {
+    a.push(x)
+  }
+  process.run("/bin/sh", a) ?? -1
+}
+
+fn read_or(path: String): String {
+  fs.read(path) ?? ""
+}
+
+// The first line holding an error, or the first line.
+fn first_error(log: String): String {
+  for l in log.split("\n") {
+    if l.contains("error") {
+      return l
+    }
+  }
+  for l in log.split("\n") {
+    if l.size > 0 {
+      return l
+    }
+  }
+  ""
+}
+
+fn compile_stage(log: String, status: Int): String {
+  if status == 0 {
+    return "ok"
+  }
+  if log.contains("error[V") {
+    return "mir-verify"
+  }
+  if log.contains("error[") {
+    return "front"
+  }
+  if log.contains("internal LLVM error") {
+    return "llvm"
+  }
+  if log.contains("internal error:") {
+    if log.contains(".ll:") || log.contains("Broken module") || log.contains("does not dominate") {
+      return "emit"
+    }
+    return "llvm"
+  }
+  if log.contains("link failed") {
+    return "link"
+  }
+  if log.contains("avant runtime:") || status >= 128 {
+    return "compiler"
+  }
+  "compile"
+}
+
+// The trap lines of a run, sorted. A `.parallel` whose bodies trapped
+// names "the first" body's trap, the first in time, which the order the
+// bodies ran in decides: the line keeps its count and drops that name
+// (every body's own trap line is printed, and compared, already).
+fn sorted_lines(s: String): String {
+  ls: Array(String) = []
+  for l in s.split("\n") {
+    if l.size > 0 {
+      if l.contains(".parallel: ") {
+        if at = l.index_of("; the first: ") {
+          ls.push(l[..at])
+          continue
+        }
+      }
+      ls.push(l)
+    }
+  }
+  ls.sort()
+  ls.join("\n")
+}
+
+// Compiles src with one mode's flag into bin; the side's stage when it
+// failed, "ok" when it compiled.
+fn compile_one(compiler: String, src: String, bin: String, flag: String, log: String, s: Side): Bool {
+  script = "log=$1; shift; unset ${gc_vars}; ulimit -c 0; AVANT_VERIFY=1 timeout -k 5 300 \"$@\" > \"$log\" 2>&1"
+  args = [log, compiler, "compile", src, bin]
+  if flag.size > 0 {
+    args.push(flag)
+  }
+  st = sh(script, args)
+  text = read_or(log)
+  s.status = st
+  s.stage = compile_stage(text, st)
+  if st == 124 {
+    s.stage = "compile-timeout"
+  }
+  if s.stage == "ok" {
+    return true
+  }
+  s.err = first_error(text)
+  // A refusal compares its message; a later failure its stage, so the
+  // same fault reached by two modes agrees.
+  if s.stage == "front" {
+    s.key = "front|${s.err}"
+  } else {
+    s.key = s.stage
+  }
+  false
+}
+
+fn run_one(bin: String, env: String, dir: String, tag: String, s: Side) {
+  o = "${dir}/${tag}.out"
+  e = "${dir}/${tag}.err"
+  exports = ""
+  if env.size > 0 {
+    exports = "export ${env}; "
+  }
+  // The address space is capped at 8 GiB, so a program that grows without
+  // bound fails alone instead of taking the machine's memory (the heap's
+  // reservation shrinks to fit; no generated program comes near it).
+  // GEN_RUN_VMEM_KB sets another cap, 0 none: a runtime built with a
+  // sanitizer reserves terabytes of shadow address space at its start.
+  vmem = "ulimit -v ${vmem_kb()}; "
+  if vmem_kb() == 0 {
+    vmem = ""
+  }
+  // A stress run collects before every allocation: up to a few hundred
+  // times slower than a plain one, so its limit is longer. The reducer
+  // sets GEN_RUN_LIMIT (seconds) for a disagreement one side of which ran
+  // past its limit (cmd_reduce).
+  limit = 60
+  if env.contains("STRESS") {
+    limit = 300
+  }
+  if v = process.env("GEN_RUN_LIMIT"), v.size > 0 {
+    limit = v.to_i() ?? limit
+  }
+  // Each output file is capped at 32 MiB (ulimit -f, in 512-byte blocks):
+  // a generated program prints kilobytes, and one that a defect under test
+  // sends into an endless print loop is stopped by SIGXFSZ (a crash), not
+  // left to fill the disk with gigabytes per side.
+  script = "o=$1; e=$2; shift 2; unset ${gc_vars}; ${exports}ulimit -c 0; ulimit -f 65536; ${vmem}cd \"$(dirname \"$1\")\" && timeout -k 5 ${limit} \"$@\" > \"$o\" 2> \"$e\""
+  st = sh(script, [o, e, bin])
+  s.status = st
+  s.out = read_or(o)
+  s.err = sorted_lines(read_or(e))
+  if st == 0 && s.out.size == 0 {
+    // A program that exits 0 and prints nothing did not run its code:
+    // every generated program and every stage program ends in a line, so
+    // a binary that could not start (a sanitizer runtime that cannot
+    // reserve its shadow memory under the address-space cap, a loader
+    // failure behind a handler that exits 0) is not an "ok" run.
+    s.stage = "silent"
+  } else if st == 0 {
+    s.stage = "ok"
+  } else if st == 124 {
+    s.stage = "timeout"
+  } else if st >= 128 {
+    s.stage = "crash"
+  } else if st == 1 && s.err.contains("avant runtime: ") {
+    s.stage = "trap"
+  } else {
+    s.stage = "status"
+  }
+  s.key = "${s.stage}|${st}|${s.out}|${s.err}"
+}
+
+fn vmem_kb: Int {
+  if v = process.env("GEN_RUN_VMEM_KB") {
+    return v.to_i() ?? 8388608
+  }
+  8388608
+}
+
+fn same_file(a: String, b: String): Bool {
+  sh("cmp -s \"$1\" \"$2\"", [a, b]) == 0
+}
+
+// Every side of the program at src (in dir): the three compiles' sides
+// first, then each binary's runs. Sides that are not to run (a failed
+// compile) carry the compile's side.
+class Sides {
+  pub all: Array(Side) = []
+  pub compiles: Array(Side) = []
+  pub runs: Int = 0
+  pub reused: Int = 0
+}
+
+fn all_sides(compiler: String, src: String, dir: String, only: Array(String)): Sides {
+  r = Sides.new()
+  bins: Array(String) = []
+  for ci in 0..compile_names.size {
+    cs = Side.new()
+    cs.name = compile_names[ci]
+    bin = "${dir}/${compile_names[ci]}.bin"
+    bins.push(bin)
+    want = only.size == 0
+    for o in only {
+      if o.starts_with("${compile_names[ci]}/") {
+        want = true
+      }
+    }
+    if !want {
+      cs.stage = "skipped"
+      r.compiles.push(cs)
+      continue
+    }
+    _ = compile_one(compiler, src, bin, compile_flags[ci], "${dir}/${compile_names[ci]}.log", cs)
+    r.compiles.push(cs)
+  }
+  for ci in 0..compile_names.size {
+    cs = r.compiles[ci]
+    // The bare binary equal to --release's: its runs are those.
+    reuse = ci == 2 && cs.stage == "ok" && r.compiles[1].stage == "ok" && same_file(bins[1], bins[2])
+    for ri in 0..run_count() {
+      name = "${compile_names[ci]}/${run_names[ri]}"
+      if only.size > 0 && !only.has(name) {
+        continue
+      }
+      s = Side.new()
+      s.name = name
+      if cs.stage == "skipped" {
+        continue
+      }
+      if cs.stage != "ok" {
+        s.stage = cs.stage
+        s.status = cs.status
+        s.err = cs.err
+        s.key = cs.key
+      } else if reuse && only.size == 0 {
+        prev = r.all[run_count() + ri]
+        s.stage = prev.stage
+        s.status = prev.status
+        s.out = prev.out
+        s.err = prev.err
+        s.key = prev.key
+        r.reused += 1
+      } else {
+        run_one(bins[ci], run_envs[ri], dir, "${compile_names[ci]}-${run_names[ri]}", s)
+        r.runs += 1
+      }
+      r.all.push(s)
+    }
+  }
+  r
+}
+
+// The verdict of one program's sides.
+fn judge(sides: Sides, v: Verdict) {
+  ref = sides.all[0]
+  diffs: Array(String) = []
+  for s in sides.all {
+    if s.key != ref.key {
+      diffs.push("${s.name}:${s.stage}")
+    }
+  }
+  if diffs.size > 0 {
+    v.kind = "disagree"
+    v.detail = "${ref.name}:${ref.stage} vs ${diffs.join(",")}"
+    return
+  }
+  // Every side silent is no agreement: nothing ran (see run_one).
+  if ref.stage == "silent" {
+    v.kind = "disagree"
+    v.detail = "${ref.name}:silent on every side: exit 0 and no output where every program prints"
+    return
+  }
+  // A program that checks a value it knows (the generator's own oracle,
+  // for results every side would get wrong alike) and found it wrong, or
+  // one that dies by a signal on every side (no generated program
+  // does), is not an agreement either.
+  if ref.out.contains("gen-check failed") {
+    v.kind = "disagree"
+    v.detail = "self-check failed on every side (${ref.name}:${ref.stage})"
+    return
+  }
+  if ref.stage == "crash" {
+    v.kind = "disagree"
+    v.detail = "a signal on every side (${ref.name}:crash, status ${ref.status})"
+    return
+  }
+  if ref.stage == "front" {
+    v.kind = "refused"
+    v.detail = ref.err
+    return
+  }
+  c = sides.compiles[0]
+  if c.stage != "ok" {
+    v.kind = "compile-failed"
+    v.detail = "${c.stage}: ${c.err}"
+    return
+  }
+  v.kind = "agree"
+  v.detail = ref.stage
+  v.trapped = ref.stage == "trap"
+  if ref.stage == "trap" {
+    v.detail = "trap: ${trap_kind(ref.err)}"
+  }
+}
+
+// The kind of a trap: its line without numbers and positions.
+fn trap_kind(err: String): String {
+  l = err
+  if i = err.index_of("\n") {
+    l = err[..i]
+  }
+  b = Buf.new()
+  prev_digit = false
+  for ch in l.bytes {
+    if ch >= '0' && ch <= '9' {
+      if !prev_digit {
+        b.push_str("N")
+      }
+      prev_digit = true
+    } else {
+      prev_digit = false
+      b.push_byte(ch)
+    }
+  }
+  t = b.to_s()
+  if at = t.index_of(" in ") {
+    t = t[..at]
+  }
+  if at = t.index_of(" at ") {
+    t = t[..at]
+  }
+  t
+}
+
+fn one_program(compiler: String, seed: Int, out: String, keep: Bool): Verdict {
+  v = Verdict.new()
+  v.seed = seed
+  g = gen.generate(seed)
+  v.features = g.features
+  dir = "${out}/p${seed}"
+  _ = sh("mkdir -p \"$1\"", [dir])
+  src = "${dir}/g${seed}.av"
+  _ = fs.write(src, g.source)
+  sides = all_sides(compiler, src, dir, [])
+  v.runs = sides.runs
+  v.reused = sides.reused
+  v.compiles = 3
+  judge(sides, v)
+  if v.kind != "agree" {
+    rep = Buf.new()
+    for s in sides.all {
+      rep.push_str("== ${s.name}: ${s.stage} status ${s.status}\n")
+      rep.push_str("-- stderr\n${s.err}\n")
+      rep.push_str("-- stdout (${s.out.size} bytes)\n")
+    }
+    _ = fs.write("${dir}/sides.txt", rep.to_s())
+  }
+  if v.kind == "agree" && !keep {
+    _ = sh("rm -rf \"$1\"", [dir])
+  } else {
+    // Binaries are rebuilt from the source; keep the source and logs.
+    _ = sh("rm -f \"$1\"/*.bin", [dir])
+  }
+  v
+}
+
+fn worker(compiler: String, n: Int, seed: Int, out: String, jobs: Int, part: Int, keep: Bool): Array(String) {
+  rows: Array(String) = []
+  for i in 0..n {
+    if i % jobs == part {
+      v = one_program(compiler, seed + i, out, keep)
+      rows.push("${i}\t${v.seed}\t${v.kind}\t${v.runs}\t${v.reused}\t${v.features.join(",")}\t${v.detail.replace("\t", " ").replace("\n", " ")}")
+    }
+  }
+  rows
+}
+
+fn usage: Int {
+  puts("usage: gendiff gen SEED [FILE] | diff N SEED OUT [JOBS] | reduce FILE OUT | sides FILE OUT")
+  2
+}
+
+fn cmd_gen(av: Array(String)): Int {
+  if av.size < 3 {
+    return usage()
+  }
+  seed = av[2].to_i() ?? return usage()
+  g = gen.generate(seed)
+  if av.size > 3 {
+    _ = fs.write(av[3], g.source)
+  } else {
+    print(g.source)
+  }
+  0
+}
+
+fn compiler_of: String {
+  process.env("AVANT_COMPILER") ?? ""
+}
+
+fn cmd_diff(av: Array(String)): Int {
+  if av.size < 5 {
+    return usage()
+  }
+  n = av[2].to_i() ?? return usage()
+  seed = av[3].to_i() ?? return usage()
+  out = av[4]
+  jobs = 4
+  if av.size > 5 {
+    jobs = av[5].to_i() ?? 4
+  }
+  compiler = compiler_of()
+  if compiler.size == 0 {
+    puts("gendiff: AVANT_COMPILER is not set")
+    return 2
+  }
+  keep = (process.env("GEN_KEEP") ?? "") == "1"
+  _ = sh("mkdir -p \"$1\"", [out])
+  t0 = now_ms()
+  // The process's first String-keyed hash is made here, before the
+  // workers start: when several threads make their first one at once,
+  // the runtime draws its hashing secret in each, and a table made under
+  // one secret is then probed under another (a key it holds is missed
+  // and stored again).
+  first = Hash(String, Int).new()
+  first["workers"] = jobs
+  hs: Array(JoinHandle(Array(String))) = []
+  for k in 0..jobs {
+    part = k
+    hs.push(spawn { worker(compiler, n, seed, out, jobs, part, keep) })
+  }
+  rows: Array(String) = []
+  for h in hs {
+    if got = h.join() {
+      rows.concat(got)
+    } else e {
+      puts("gendiff: a worker trapped: ${e}")
+      return 1
+    }
+  }
+  // In program order.
+  rows.sort_by (r) { (r.split("\t")[0].to_i() ?? 0) }
+  ms = now_ms() - t0
+  counts = Hash(String, Int).new()
+  feats = Hash(String, Int).new()
+  traps = Hash(String, Int).new()
+  runs = 0
+  reused = 0
+  body = Buf.new()
+  body.push_str("# index\tseed\tverdict\truns\treused\tfeatures\tdetail\n")
+  for r in rows {
+    body.push_str(r)
+    body.push_str("\n")
+    f = r.split("\t")
+    counts.inc(f[2])
+    runs += f[3].to_i() ?? 0
+    reused += f[4].to_i() ?? 0
+    if f[5].size > 0 {
+      for x in f[5].split(",") {
+        feats.inc(x)
+      }
+    }
+    if f[2] == "agree" && f[6].starts_with("trap: ") {
+      traps.inc(f[6][6..])
+    }
+  }
+  _ = fs.write("${out}/results.tsv", body.to_s())
+  sum = Buf.new()
+  sum.push_str("programs ${rows.size} (seeds ${seed}..${seed + n - 1}), ${jobs} jobs, ${ms} ms\n")
+  sum.push_str("compiles ${rows.size * 3}, runs ${runs} (and ${reused} bare runs that are the --release binary's)\n")
+  for k in ["agree", "refused", "compile-failed", "disagree"] {
+    sum.push_str("${k} ${counts[k] ?? 0}\n")
+  }
+  trapped = 0
+  for k, v in traps {
+    trapped += v
+  }
+  sum.push_str("agreeing programs that trap ${trapped}\n")
+  sum.push_str("-- traps (agreeing programs, by kind)\n")
+  tk = traps.keys()
+  tk.sort()
+  for k in tk {
+    sum.push_str("${traps[k] ?? 0}\t${k}\n")
+  }
+  sum.push_str("-- features (programs using each)\n")
+  fk = feats.keys()
+  fk.sort()
+  for k in fk {
+    sum.push_str("${feats[k] ?? 0}\t${k}\n")
+  }
+  sum.push_str("-- not agreeing\n")
+  for r in rows {
+    f = r.split("\t")
+    if f[2] != "agree" {
+      sum.push_str("${f[1]}\t${f[2]}\t${f[6]}\n")
+    }
+  }
+  _ = fs.write("${out}/summary.txt", sum.to_s())
+  print(sum.to_s())
+  if (counts["disagree"] ?? 0) > 0 || (counts["refused"] ?? 0) > 0 || (counts["compile-failed"] ?? 0) > 0 {
+    return 1
+  }
+  0
+}
+
+// ---- the reducer ----
+
+// The brace depth a line adds (its braces are balanced inside strings,
+// since an interpolation closes what it opens).
+fn delta(l: String): Int {
+  d = 0
+  for ch in l.bytes {
+    if ch == '{' {
+      d += 1
+    } else if ch == '}' {
+      d -= 1
+    }
+  }
+  d
+}
+
+// The unit starting at line i: i itself, or through the line that closes
+// the block it opens; -1 when line i opens no unit (a closing line).
+fn unit_end(ls: Array(String), i: Int): Int {
+  d = delta(ls[i])
+  t = ls[i].strip()
+  if t.size == 0 {
+    return i
+  }
+  if d < 0 || t[0] == '}' {
+    return -1
+  }
+  if d == 0 {
+    return i
+  }
+  depth = d
+  j = i + 1
+  while j < ls.size {
+    depth += delta(ls[j])
+    if depth <= 0 {
+      return j
+    }
+    j += 1
+  }
+  -1
+}
+
+// The stage the reducer matches: a run that exits 0 and prints nothing is
+// "silent" to the verdict, and a smaller program that prints nothing is
+// still the run that ended well ("ok").
+fn reduced_stage(s: Side): String {
+  if s.stage == "silent" {
+    return "ok"
+  }
+  s.stage
+}
+
+class Reducer {
+  pub compiler: String = ""
+  pub dir: String = ""
+  pub a: String = ""
+  pub b: String = ""
+  pub a_stage: String = ""
+  pub b_stage: String = ""
+  pub tests: Int = 0
+
+  // Whether lines still show the disagreement: a and b in their stages,
+  // with different results.
+  fn holds(ls: Array(String)): Bool {
+    self.tests += 1
+    src = "${dir}/cand.av"
+    _ = fs.write(src, "${ls.join("\n")}\n")
+    if b.size == 0 {
+      // One side that fails to compile: it still fails at that stage.
+      one = all_sides(compiler, src, dir, [a])
+      return one.all.size == 1 && one.all[0].stage == a_stage
+    }
+    sides = all_sides(compiler, src, dir, [a, b])
+    if sides.all.size < 2 {
+      return false
+    }
+    sa = sides.all[0]
+    sb = sides.all[1]
+    if sa.name != a {
+      t = sa
+      sa = sb
+      sb = t
+    }
+    reduced_stage(sa) == a_stage && reduced_stage(sb) == b_stage && sa.key != sb.key && sa.stage != "front"
+  }
+}
+
+fn cmd_reduce(av: Array(String)): Int {
+  if av.size < 4 {
+    return usage()
+  }
+  file = av[2]
+  out = av[3]
+  compiler = compiler_of()
+  if compiler.size == 0 {
+    puts("gendiff: AVANT_COMPILER is not set")
+    return 2
+  }
+  _ = sh("mkdir -p \"$1\"", [out])
+  text = fs.read(file) ?? ""
+  src = "${out}/orig.av"
+  _ = fs.write(src, text)
+  r = Reducer.new()
+  r.compiler = compiler
+  r.dir = out
+  found = false
+  if av.size >= 6 {
+    // The two sides the differential saw disagree, as its verdict names
+    // them (SIDE:STAGE): the program is not run on every side again.
+    pa = av[4].split(":")
+    pb = av[5].split(":")
+    if pa.size != 2 || pb.size != 2 {
+      return usage()
+    }
+    r.a = pa[0]
+    r.a_stage = pa[1]
+    r.b = pb[0]
+    r.b_stage = pb[1]
+    if r.a_stage == "silent" {
+      r.a_stage = "ok"
+    }
+    if r.b_stage == "silent" {
+      r.b_stage = "ok"
+    }
+    found = true
+  } else {
+    sides = all_sides(compiler, src, out, [])
+    ref = sides.all[0]
+    other = ref
+    for s in sides.all {
+      if !found && s.key != ref.key {
+        other = s
+        found = true
+      }
+    }
+    compile_failed = ref.stage != "front" && sides.compiles[0].stage != "ok"
+    if !found && !compile_failed {
+      puts("gendiff reduce: every side agrees (${ref.stage}); nothing to reduce")
+      return 1
+    }
+    r.a = ref.name
+    r.a_stage = reduced_stage(ref)
+    if found {
+      r.b = other.name
+      r.b_stage = reduced_stage(other)
+    }
+  }
+  ls = text.split("\n")
+  while ls.size > 0 && ls[ls.size - 1].size == 0 {
+    _ = ls.pop()
+  }
+  // A side past its time limit would make every candidate that keeps the
+  // endless part wait that whole limit (60 s, 300 s under stress) on that
+  // side: the candidates' runs get instead four times what the other side
+  // takes on the whole program (5 s at least), and the reduced program is
+  // checked again at the full limits at the end.
+  short = ""
+  if found && (r.a_stage == "timeout" || r.b_stage == "timeout") {
+    quick = r.a
+    if r.a_stage == "timeout" {
+      quick = r.b
+    }
+    t0 = now_ms()
+    _ = all_sides(compiler, src, out, [quick])
+    secs = ((now_ms() - t0) * 4 + 999) / 1000
+    if secs < 5 {
+      secs = 5
+    }
+    short = "${secs}"
+    process.env_set("GEN_RUN_LIMIT", short)
+  }
+  if !r.holds(ls) {
+    puts("gendiff reduce: ${r.a} and ${r.b} do not disagree again; nothing to reduce")
+    return 1
+  }
+  changed = true
+  while changed {
+    changed = false
+    i = 0
+    while i < ls.size {
+      j = unit_end(ls, i)
+      if j < 0 {
+        i += 1
+        continue
+      }
+      cand = ls[..i] + ls[j + 1..]
+      if r.holds(cand) {
+        ls = cand
+        changed = true
+        continue
+      }
+      // A block: try its body alone (an if without its test, a loop's
+      // body once).
+      if j > i && delta(ls[i]) == 1 && ls[j].strip() == "}" {
+        inner = true
+        depth = 1
+        for k in i + 1..j {
+          depth += delta(ls[k])
+          if depth < 1 {
+            inner = false
+          }
+          if ls[k].strip().starts_with("}") && depth == 1 {
+            inner = false
+          }
+        }
+        if inner {
+          cand2 = ls[..i] + ls[i + 1..j] + ls[j + 1..]
+          if r.holds(cand2) {
+            ls = cand2
+            changed = true
+            continue
+          }
+        }
+      }
+      i += 1
+    }
+  }
+  final = "${ls.join("\n")}\n"
+  _ = fs.write("${out}/reduced.av", final)
+  what = "sides ${r.a} (${r.a_stage}) and ${r.b} (${r.b_stage})"
+  if r.b.size == 0 {
+    what = "every side failing to compile at ${r.a_stage}"
+  }
+  if short.size > 0 {
+    process.env_set("GEN_RUN_LIMIT", "")
+    again = "still holds"
+    if !r.holds(ls) {
+      again = "does not hold"
+    }
+    what = "${what}, the candidates run with a limit of ${short} s; the reduced program at the full limits ${again}"
+  }
+  rep = "${what}; ${text.split("\n").size} lines reduced to ${ls.size} in ${r.tests} tests\n"
+  _ = fs.write("${out}/reduce.txt", rep)
+  print(rep)
+  0
+}
+
+// Every side of one program, a line each: its name, the stage it ended
+// in and its status, then the verdict. The suite checks the stages with it
+// on programs made to fail at each stage it can reach.
+fn cmd_sides(av: Array(String)): Int {
+  if av.size < 4 {
+    return usage()
+  }
+  compiler = compiler_of()
+  if compiler.size == 0 {
+    puts("gendiff: AVANT_COMPILER is not set")
+    return 2
+  }
+  out = av[3]
+  _ = sh("mkdir -p \"$1\"", [out])
+  src = "${out}/prog.av"
+  _ = fs.write(src, fs.read(av[2]) ?? "")
+  sides = all_sides(compiler, src, out, [])
+  for s in sides.all {
+    puts("${s.name} ${s.stage} ${s.status}")
+  }
+  v = Verdict.new()
+  judge(sides, v)
+  puts("verdict ${v.kind}")
+  0
+}
+
+fn main: Int {
+  av = process.args()
+  if av.size < 2 {
+    return usage()
+  }
+  if av[1] == "gen" {
+    return cmd_gen(av)
+  }
+  if av[1] == "diff" {
+    return cmd_diff(av)
+  }
+  if av[1] == "reduce" {
+    return cmd_reduce(av)
+  }
+  if av[1] == "sides" {
+    return cmd_sides(av)
+  }
+  usage()
+}

@@ -19,6 +19,16 @@
 # python3 (re2c's configure), xz-utils and gnupg (tools/install-llvm.sh)
 # and GNU time (the suite) are installed too, though runners have them.
 #
+# binutils is pinned whole: every package built from its source
+# (`apt-cache depends binutils binutils-x86-64-linux-gnu`: binutils-common,
+# libbinutils, libctf0, libctf-nobfd0, libsframe3, libgprofng0) at the one
+# version, since each depends on the others at exactly that version. With
+# only binutils and binutils-x86-64-linux-gnu pinned, an image that already
+# holds a newer build of the family (runner image ubuntu26/20261129.15
+# carries 2.46-3ubuntu2.1 from -updates) left apt unable to downgrade the
+# libraries the two pins need, and the install failed; --allow-downgrades
+# takes every package of the family back to the pin.
+#
 # The plain amd64 packages, never an architecture variant: GitHub's
 # ubuntu-26.04 image sets apt to Ubuntu's amd64v3 variant, whose gcc emits
 # x86-64-v3 code (AVX2, BMI) by default and whose static libraries
@@ -32,6 +42,17 @@
 # like) are not used by the build and are listed as ignored
 # (tools/isa-check.sh checks the archive itself).
 # Prints every installed version, with its variant, at the end.
+#
+# AVANT_DEB_CACHE=DIR keeps the downloaded .deb files in DIR (apt's
+# Dir::Cache::Archives, kept after the install) and installs from the ones
+# already there, so a job that restores DIR needs the network for neither the
+# archive nor the snapshot service once the pinned versions are in it. A
+# workflow restores and saves it with actions/cache, keyed by
+# hashFiles('.github/install-toolchain.sh') (a changed pin list or snapshot is
+# a new key) and the path `DIR` with `!DIR/partial` and `!DIR/lock` left out
+# (apt's own root-owned entries); apt checks the signatures of the packages'
+# indexes either way, and a cached file that is not the pinned version is
+# downloaded again. Unset, the packages come from apt's default cache as before.
 set -Eeuo pipefail
 
 readonly SNAPSHOT=20261116T000000Z
@@ -51,6 +72,12 @@ readonly PACKAGES=(
   libstdc++-15-dev=15.2.0-16ubuntu1
   binutils=2.46-3ubuntu2
   binutils-x86-64-linux-gnu=2.46-3ubuntu2
+  binutils-common=2.46-3ubuntu2
+  libbinutils=2.46-3ubuntu2
+  libctf0=2.46-3ubuntu2
+  libctf-nobfd0=2.46-3ubuntu2
+  libsframe3=2.46-3ubuntu2
+  libgprofng0=2.46-3ubuntu2
   mold=2.40.4+dfsg-2.1ubuntu1
   llvm-20=1:20.1.8-2ubuntu8
   libllvm20=1:20.1.8-2ubuntu8
@@ -66,6 +93,13 @@ readonly PACKAGES=(
 )
 
 readonly NO_VARIANT=/etc/apt/apt.conf.d/99zz-avant-no-variant
+
+# apt's options for the install: the .deb cache of AVANT_DEB_CACHE, when set.
+apt_cache_opts=()
+if [[ -n "${AVANT_DEB_CACHE:-}" ]]; then
+  mkdir -p "$AVANT_DEB_CACHE"
+  apt_cache_opts=(-o "Dir::Cache::Archives=$AVANT_DEB_CACHE" -o APT::Keep-Downloaded-Packages=true)
+fi
 
 # The files Avant's build runs or takes into its output, asked of the
 # installed toolchain itself: the compiler driver and its passes, the
@@ -114,7 +148,7 @@ from_variant() {
 }
 
 install_pins() {
-  sudo apt-get install -y --no-install-recommends --allow-downgrades "${PACKAGES[@]}" || return 1
+  sudo apt-get install -y --no-install-recommends --allow-downgrades "${apt_cache_opts[@]}" "${PACKAGES[@]}" || return 1
   local used again
   mapfile -t used < <(build_packages)
   mapfile -t again < <(from_variant "${used[@]}")
@@ -122,7 +156,7 @@ install_pins() {
     echo "install-toolchain: installing again from amd64 (the build uses them; they came from an architecture variant): ${again[*]}"
     # Not fatal here: the check after the install decides, naming what is
     # left.
-    sudo apt-get install -y --no-install-recommends --allow-downgrades --reinstall "${again[@]}" ||
+    sudo apt-get install -y --no-install-recommends --allow-downgrades --reinstall "${apt_cache_opts[@]}" "${again[@]}" ||
       echo "install-toolchain: installing them again failed; the check below names what is left"
   fi
 }
@@ -167,6 +201,9 @@ if [[ "$march" != "x86-64" ]]; then
   exit 1
 fi
 
+if [[ -n "${AVANT_DEB_CACHE:-}" ]]; then
+  echo "install-toolchain: .deb cache $AVANT_DEB_CACHE: $(find "$AVANT_DEB_CACHE" -maxdepth 1 -name '*.deb' | wc -l) files"
+fi
 echo "toolchain:"
 dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\t${Architecture-Variant}\n' \
   gcc-15 gcc-15-x86-64-linux-gnu libgcc-15-dev libstdc++-15-dev binutils libclang-20-dev libzstd-dev libc6-dev linux-libc-dev zlib1g-dev |

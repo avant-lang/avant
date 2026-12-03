@@ -261,9 +261,19 @@ fn part_reuse(show: Bool): Int {
   head = line_chain(12288)
   promote()
   young_garbage()
+  // A short chain made last and live at the forced collection: under the
+  // stress mode's young-keeping variant (AVANT_GC_STRESS_AGE at least 200)
+  // it is still young there, a young generation above the old live
+  // bytes / 64, so the forced collection is the sticky one; under the
+  // stress mode alone it is old by then, as everything is two allocations
+  // after its birth. Elsewhere the garbage before it decides.
+  tail = line_chain(160)
   collect()
   junk = overwrite(12288)
   n = line_length(head)
+  if line_length(tail) != 160 {
+    n = -1
+  }
   kept = 0
   for x in keep {
     if x.v == x.f29 && x.v % 8 == 1 {

@@ -132,7 +132,11 @@ fn run_cases(c: Checks, compiler: String, dir: String, cases: Array(BCase)) {
       c.eq_str(log_text("${dir}/bf-${f3.tag}.run.out"), f3.want, "${f3.tag}: stdout")
       log = "${dir}/bf-${f3.tag}.dump"
       c.eq_int(dump_av(compiler, "${dir}/bf-${f3.tag}.av", log), 0, "${f3.tag}: dumps")
-      c.eq_int(checks_in_main(log_text(log)), 0, "${f3.tag}: no bounds check in main")
+      if checked_verdicts() {
+        c.expect(true, "${f3.tag}: the bounds checks not counted (the checked mode keeps them)")
+      } else {
+        c.eq_int(checks_in_main(log_text(log)), 0, "${f3.tag}: no bounds check in main")
+      }
     }
   }
 }

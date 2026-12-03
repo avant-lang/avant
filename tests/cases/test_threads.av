@@ -2,6 +2,45 @@ import harness
 import std.fs
 import std.process
 
+// The first `n` CPUs this process may use, from its own affinity mask
+// (`Cpus_allowed_list` in /proc/self/status), as a list `taskset -c` takes
+// ("5" or "4,5,6,7"); "" when the mask holds fewer than `n` CPUs or cannot
+// be read. A fixed number such as CPU 0 is not in every mask: a container's
+// cpuset or a run pinned to other CPUs excludes it, and `taskset` then
+// fails for that reason alone.
+fn th_allowed_cpus(n: Int): String {
+  out = ""
+  got = 0
+  if st = fs.read("/proc/self/status") {
+    for line in st.split("\n") {
+      if line.starts_with("Cpus_allowed_list:") {
+        list = line["Cpus_allowed_list:".size..line.size].strip()
+        for part in list.split(",") {
+          bounds = part.split("-")
+          lo = bounds[0].to_i() ?? -1
+          hi = lo
+          if bounds.size > 1 {
+            hi = bounds[1].to_i() ?? -1
+          }
+          k = lo
+          while lo >= 0 && k <= hi && got < n {
+            if got > 0 {
+              out = out + ","
+            }
+            out = out + "${k}"
+            got += 1
+            k += 1
+          }
+        }
+      }
+    }
+  }
+  if got < n {
+    return ""
+  }
+  out
+}
+
 fn threads_fixture: String {
   "lib task {\n  fun avant_chosen_threads: Int\n}\n\nfn main: Int {\n  args = process.args()\n  out = \"\"\n  i = 0\n  while i < args.size {\n    if i > 0 {\n      out = out + \",\"\n    }\n    out = out + args[i]\n    i = i + 1\n  }\n  puts(out)\n  puts(task.avant_chosen_threads())\n  0\n}\nimport std.process\n"
 }
@@ -233,38 +272,35 @@ fn test_threads(c: Checks) {
     }
 
     // Without --avant-threads the count is the CPUs the
-    // process may use, its affinity mask: under `taskset -c 0` one, under
-    // `taskset -c 0-3` four (on a machine with four CPUs or more); the flag
-    // still wins. Before, it was the online processors whatever the mask.
-    for spec in ["0", "0-3"] {
-      want = "1"
-      if spec == "0-3" {
-        want = "4"
-      }
-      enough = true
-      if want == "4" {
-        enough = (default_count.to_i() ?? 0) >= 4
-      }
-      if enough {
+    // process may use, its affinity mask: under `taskset` to one CPU one,
+    // to four CPUs four (when the mask allows four or more); the flag still
+    // wins. Before, it was the online processors whatever the mask. The
+    // CPUs are the first ones this process's own mask allows, never fixed
+    // numbers, so the check holds in a container or a pinned run.
+    for want in ["1", "4"] {
+      spec = th_allowed_cpus(want.to_i() ?? 1)
+      if spec.size > 0 {
         tl = "${scratch()}/threads-${stamp}.ts${want}"
         ta: Array(String) = []
         ta.push("-c")
         ta.push(spec)
         ta.push(bin)
         trc = run_args("/usr/bin/taskset", ta, tl)
-        c.eq_int(trc, 0, "taskset -c ${spec} run exits")
+        c.eq_int(trc, 0, "taskset to ${want} CPUs run exits")
         if tout = fs.read(tl) {
           tlines = tout.split("\n")
-          c.expect(tlines.size >= 2 && tlines[1] == want, "under taskset -c ${spec} the count is ${want}")
+          c.expect(tlines.size >= 2 && tlines[1] == want, "under taskset to ${want} CPUs the count is ${want}")
         } else {
-          c.expect(false, "read taskset -c ${spec} run")
+          c.expect(false, "read taskset to ${want} CPUs run")
         }
+      } else {
+        c.expect(want == "4", "the process's affinity mask names a CPU")
       }
     }
     tfl = "${scratch()}/threads-${stamp}.tsflag"
     tfa: Array(String) = []
     tfa.push("-c")
-    tfa.push("0")
+    tfa.push(th_allowed_cpus(1))
     tfa.push(bin)
     tfa.push("--avant-threads=3")
     tfrc = run_args("/usr/bin/taskset", tfa, tfl)

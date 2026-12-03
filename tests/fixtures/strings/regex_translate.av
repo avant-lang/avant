@@ -7,7 +7,12 @@ import std.regex
 // translation does not know (\x41, \A, \z, \h, \v, \e, \Q, a negated
 // escape inside a class) and the anchors ^ and $ keep the pattern on
 // PCRE2, and a pattern whose every match starts with one byte gives the
-// same answers when the scanner skips to that byte.
+// same answers when the scanner skips to that byte. A scanner takes the
+// longest match and PCRE2 its first choice: a pattern where a choice
+// (an alternation's branch, an optional group after a loop, a group
+// under a loop an iteration passes by) could make the two differ stays
+// on PCRE2, and the rest give PCRE2's matches and groups, a group that
+// took no part included, and a lazy `.*?` stops where PCRE2's does.
 
 fn answers(r: regex.Regex, s: String): String {
   b = Buf.new()
@@ -28,8 +33,12 @@ fn answers(r: regex.Regex, s: String): String {
   it = r.matches(s)
   while m = it.next() {
     b.push_str(" ${m.start}..${m.end}")
+    if sp = m.span(1) {
+      b.push_str("(${sp.lo}..${sp.hi})")
+    }
   }
   b.push_str(" count ${r.count(s)}")
+  b.push_str(" replace ${r.replace(s, "<$1>")}")
   b.to_s()
 }
 
@@ -78,6 +87,20 @@ fn texts: Array(String) {
   t.push("1.25 .5")
   t.push("xy xZ XY")
   t.push("abbbc")
+  t.push("abbc")
+  t.push("aXbbc")
+  t.push("aAbbc")
+  t.push("Abbc")
+  t.push("abBc")
+  t.push("c")
+  t.push("xc")
+  t.push("abcd")
+  t.push("abb")
+  t.push("crawler crawl craw")
+  t.push("x}}{{a}b}}}")
+  t.push("bbac")
+  t.push("cacc")
+  t.push("acaABbb")
   t.push("")
   t
 }
@@ -377,6 +400,158 @@ fn main {
   if lit = regex.Regex.compile("ab$") {
     if dyn = regex.Regex.compile(q34) {
       differ = compare(q34, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q35 = "a.*?bc"
+  q35 = q35 + ""
+  if lit = regex.Regex.compile("a.*?bc", true) {
+    if dyn = regex.Regex.compile(q35, true) {
+      differ = compare(q35, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q36 = "(a|b)*c"
+  q36 = q36 + ""
+  if lit = regex.Regex.compile("(a|b)*c") {
+    if dyn = regex.Regex.compile(q36) {
+      differ = compare(q36, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q37 = "a|ab"
+  q37 = q37 + ""
+  if lit = regex.Regex.compile("a|ab") {
+    if dyn = regex.Regex.compile(q37) {
+      differ = compare(q37, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q38 = "a?(?:ab)?"
+  q38 = q38 + ""
+  if lit = regex.Regex.compile("a?(?:ab)?") {
+    if dyn = regex.Regex.compile(q38) {
+      differ = compare(q38, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q39 = "(?:a|ab)(?:c|bcd)"
+  q39 = q39 + ""
+  if lit = regex.Regex.compile("(?:a|ab)(?:c|bcd)") {
+    if dyn = regex.Regex.compile(q39) {
+      differ = compare(q39, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q40 = "(?:(a)?b)*"
+  q40 = q40 + ""
+  if lit = regex.Regex.compile("(?:(a)?b)*") {
+    if dyn = regex.Regex.compile(q40) {
+      differ = compare(q40, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q41 = "(?:(a)|b)+c"
+  q41 = q41 + ""
+  if lit = regex.Regex.compile("(?:(a)|b)+c") {
+    if dyn = regex.Regex.compile(q41) {
+      differ = compare(q41, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q42 = "(?:(a)b)*c"
+  q42 = q42 + ""
+  if lit = regex.Regex.compile("(?:(a)b)*c") {
+    if dyn = regex.Regex.compile(q42) {
+      differ = compare(q42, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q43 = "(a.*?b)c"
+  q43 = q43 + ""
+  if lit = regex.Regex.compile("(a.*?b)c") {
+    if dyn = regex.Regex.compile(q43) {
+      differ = compare(q43, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q44 = "x?(a.*?bc)"
+  q44 = q44 + ""
+  if lit = regex.Regex.compile("x?(a.*?bc)") {
+    if dyn = regex.Regex.compile(q44) {
+      differ = compare(q44, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q45 = "crawler|crawl"
+  q45 = q45 + ""
+  if lit = regex.Regex.compile("crawler|crawl") {
+    if dyn = regex.Regex.compile(q45) {
+      differ = compare(q45, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q46 = "crawl|crawler"
+  q46 = q46 + ""
+  if lit = regex.Regex.compile("crawl|crawler") {
+    if dyn = regex.Regex.compile(q46) {
+      differ = compare(q46, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q47 = "(ab|a)c?"
+  q47 = q47 + ""
+  if lit = regex.Regex.compile("(ab|a)c?") {
+    if dyn = regex.Regex.compile(q47) {
+      differ = compare(q47, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q48 = "[ab]*ab"
+  q48 = q48 + ""
+  if lit = regex.Regex.compile("[ab]*ab") {
+    if dyn = regex.Regex.compile(q48) {
+      differ = compare(q48, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q49 = "a.*?bb"
+  q49 = q49 + ""
+  if lit = regex.Regex.compile("a.*?bb") {
+    if dyn = regex.Regex.compile(q49) {
+      differ = compare(q49, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q50 = "(.*?)}}"
+  q50 = q50 + ""
+  if lit = regex.Regex.compile("(.*?)}}") {
+    if dyn = regex.Regex.compile(q50) {
+      differ = compare(q50, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q51 = ".*?b\\Sc"
+  q51 = q51 + ""
+  if lit = regex.Regex.compile(".*?b\\Sc") {
+    if dyn = regex.Regex.compile(q51) {
+      differ = compare(q51, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q52 = ".*?c(?:c)"
+  q52 = q52 + ""
+  if lit = regex.Regex.compile(".*?c(?:c)") {
+    if dyn = regex.Regex.compile(q52) {
+      differ = compare(q52, lit, dyn, differ)
+      cases += texts().size
+    }
+  }
+  q53 = ".*?A(a.)"
+  q53 = q53 + ""
+  if lit = regex.Regex.compile(".*?A(a.)", true) {
+    if dyn = regex.Regex.compile(q53, true) {
+      differ = compare(q53, lit, dyn, differ)
       cases += texts().size
     }
   }

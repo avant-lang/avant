@@ -21,6 +21,7 @@
 #include "internal/internal.h"
 #include <stdlib.h>
 #include <errno.h>
+#include <sys/socket.h>
 
 /* Avant patch (runtime/third_party/NOTICE.md): accept failed because the
  * process or the system is out of descriptors or memory (EMFILE, ENFILE,
@@ -40,10 +41,20 @@ static void avant_accept_failed(struct us_listen_socket_t *ls, struct us_loop_t 
 }
 
 /* The loop has 2 fallthrough polls */
-void us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct us_loop_t *loop),
+/* Avant patch (runtime/third_party/NOTICE.md): returns 0, with what it made
+ * freed, when the sweep timer, the receive buffer or the wakeup cannot be
+ * had (a process out of descriptors or memory); the loop is not made. */
+int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct us_loop_t *loop),
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     loop->data.sweep_timer = us_create_timer(loop, 1, 0);
+    if (!loop->data.sweep_timer) {
+        return 0;
+    }
     loop->data.recv_buf = malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    if (!loop->data.recv_buf) {
+        us_timer_close(loop->data.sweep_timer);
+        return 0;
+    }
     loop->data.ssl_data = 0;
     loop->data.head = 0;
     loop->data.iterator = 0;
@@ -56,7 +67,13 @@ void us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct
     loop->data.iteration_nr = 0;
 
     loop->data.wakeup_async = us_internal_create_async(loop, 1, 0);
+    if (!loop->data.wakeup_async) {
+        free(loop->data.recv_buf);
+        us_timer_close(loop->data.sweep_timer);
+        return 0;
+    }
     us_internal_async_set(loop->data.wakeup_async, (void (*)(struct us_internal_async *)) wakeup_cb);
+    return 1;
 }
 
 void us_internal_loop_data_free(struct us_loop_t *loop) {
@@ -324,8 +341,15 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
 
             /* Such as epollerr epollhup */
             if (error) {
-                /* Todo: decide what code we give here */
-                s = us_socket_close(0, s, 0, NULL);
+                /* Avant patch (runtime/third_party/NOTICE.md): the socket's
+                 * pending error (a reset, a refused or timed-out connection)
+                 * is the close code, 0 when it has none, as the read path's. */
+                int err = 0;
+                socklen_t err_len = sizeof(err);
+                if (getsockopt(us_poll_fd(&s->p), SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
+                    err = 0;
+                }
+                s = us_socket_close(0, s, err, NULL);
                 return;
             }
 
@@ -400,9 +424,15 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
                         us_poll_change(&s->p, us_socket_context(0, s)->loop, us_poll_events(&s->p) & LIBUS_SOCKET_WRITABLE);
                         s = s->context->on_end(s);
                     }
-                } else if (length == LIBUS_SOCKET_ERROR && !bsd_would_block()) {
-                    /* Todo: decide also here what kind of reason we should give */
-                    s = us_socket_close(0, s, 0, NULL);
+                } else if (length == LIBUS_SOCKET_ERROR && !bsd_would_block() && errno != EINTR) {
+                    /* Avant patch (runtime/third_party/NOTICE.md): a receive a
+                     * signal interrupted (EINTR) is not an error of the
+                     * connection: the socket stays readable and the next
+                     * iteration reads it again (the poll is level-triggered). Any
+                     * other error closes it with its errno as the close code, so
+                     * that on_close can tell a reset from a clean close (0). */
+                    int err = errno;
+                    s = us_socket_close(0, s, err ? err : -1, NULL);
                 }
             }
         }

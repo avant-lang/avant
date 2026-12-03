@@ -180,7 +180,7 @@ void gc_note_peak(void) {
   if (gc_heap.heap_bytes <= avant_g_stats.peak_heap) {
     return;
   }
-  avant_g_stats.peak_heap = gc_heap.heap_bytes;
+  __atomic_store_n(&avant_g_stats.peak_heap, gc_heap.heap_bytes, __ATOMIC_RELAXED);
   gc_heap.ctr.pk.nursery = gc_heap.space[SPACE_NURSERY].bytes;
   gc_heap.ctr.pk.mature = gc_heap.space[SPACE_MATURE].bytes;
   gc_heap.ctr.pk.cache = (uint64_t)gc_heap.cache_n * BLOCK_SIZE;
@@ -341,11 +341,11 @@ static void *bump_take(size_t need) {
    * the line marks. */
   if (!b->young_hi) {
     if (!gc_heap.space[b->space].fresh) {
-      clear_starts(b, off, need);
+      clear_starts_mt(b, off, need);
     }
     mark_lines(b, off, need);
   }
-  set_start(b, off);
+  set_start_mt(b, off);
   void *h = avant_gc_bump;
   avant_gc_bump += need;
   b->bump = avant_gc_bump;
@@ -579,29 +579,79 @@ static size_t map_words_used(const TypeMap *m) {
  * its type's map and passes over a word past the size without a look;
  * and no payload word holds the hole's poison, which a sequence that
  * zeroed the payload short leaves there (young_note_hole). */
-static void inline_check(const AvantHeader *h) {
+/* The object an inline run's check stops at, named before the stop: its
+ * header's address and fields, and the payload word at issue (WORD, or
+ * -1 for none). */
+static __attribute__((cold, noinline)) void inline_describe(const AvantHeader *h, long word) {
+  fprintf(stderr, "avant gc verify:   the object at %p: type %u size %u flags %#x", (void *)payload_of((AvantHeader *)h),
+          (unsigned)h->type_id, (unsigned)h->size, (unsigned)h->flags);
+  if (word >= 0) {
+    fprintf(stderr, ", payload word %ld of %u", word, (unsigned)(h->size / sizeof(uint64_t)));
+  }
+  fprintf(stderr, "\n");
+}
+
+/* Not instrumented for a fuzzer's coverage (no_sanitize("coverage")):
+ * libFuzzer reads the operands of every comparison it can see and puts
+ * them into its inputs, so the compare with the hole poison below taught
+ * it the drawn word, and a fuzzed string of it stopped a correct program
+ * (the base64 target under the verifier, within a second). The
+ * attribute changes nothing in a build without the instrumentation. */
+static __attribute__((no_sanitize("coverage"))) void inline_check(const AvantHeader *h) {
   uint32_t id = h->type_id;
   size_t nw = (size_t)h->size / sizeof(uint64_t);
   const uint64_t *w = (const uint64_t *)payload_of((AvantHeader *)h);
+  const uint64_t poison = gc_heap.set.hole_poison;
   size_t i;
   if (id != AVANT_TYPE_BYTES && id != AVANT_TYPE_PTRS) {
     const TypeMap *m;
     if (id >= MAX_TYPES || !gc_heap.type_set[id]) {
+      inline_describe(h, -1);
       gc_die("avant gc verify: the inline allocation sequence left a header whose type id no module registered");
     }
     m = &gc_heap.types[id];
     if (!m->stride && map_words_used(m) > nw) {
+      inline_describe(h, -1);
       gc_die("avant gc verify: the inline allocation sequence left a header whose type has reference words past the object's size");
     }
   }
+  /* A string born tagged (AVANT_FLAG_STRMETA, the runtime's own inline
+   * allocation: avant_rt.h, avant_alloc_try_inline) is never zeroed: its
+   * caller writes its bytes, or leaves the object behind when it fails
+   * (a refused decode), so a poison word in it is no defect of any
+   * sequence (every object the inline sequence of generated code makes is
+   * born without the tag). It is one when the program still holds the
+   * string: its caller left that word unwritten, or wrote it from freed
+   * memory. So such a string is noted with its first poison word, and the
+   * next collection that knows whether it is reached decides
+   * (gc_verify_poison_strings): reached, the program stops; not, it was
+   * garbage, and is forgotten. */
+  if (id == AVANT_TYPE_BYTES && (h->flags & AVANT_FLAG_STRMETA)) {
+    for (i = 0; i < nw; i++) {
+      if (w[i] == poison) {
+        if (gc_heap.pstr_n == gc_heap.pstr_cap) {
+          gc_heap.pstr_cap = gc_heap.pstr_cap ? gc_heap.pstr_cap * 2 : 16;
+          gc_heap.pstr = gc_xrealloc(gc_heap.pstr, (size_t)gc_heap.pstr_cap * sizeof(*gc_heap.pstr));
+        }
+        gc_heap.pstr[gc_heap.pstr_n].obj = (void *)w;
+        gc_heap.pstr[gc_heap.pstr_n].word = (uint32_t)i;
+        gc_heap.pstr_n++;
+        break;
+      }
+    }
+    return;
+  }
   for (i = 0; i < nw; i++) {
-    if (w[i] == GC_POISON_WORD) {
+    if (w[i] == poison) {
+      inline_describe(h, (long)i);
       gc_die("avant gc verify: the inline allocation sequence left a payload word it did not zero");
     }
   }
 }
 
-static __attribute__((noinline)) void inline_walk(uint8_t *lo, uint8_t *hi) {
+/* Not instrumented for a fuzzer's coverage either: inline_check is
+ * inlined here, and its compare with the poison with it. */
+static __attribute__((noinline, no_sanitize("coverage"))) void inline_walk(uint8_t *lo, uint8_t *hi) {
   const int check = gc_heap.set.verify | gc_heap.set.stress;
   uint8_t *p = lo;
   uint64_t n = 0;
@@ -611,6 +661,7 @@ static __attribute__((noinline)) void inline_walk(uint8_t *lo, uint8_t *hi) {
      * (avant_rt.h, avant_alloc_try_inline). */
     uint16_t fl = h->type_id == AVANT_TYPE_BYTES ? (uint16_t)(h->flags & ~AVANT_FLAG_STRMETA) : h->flags;
     if (check && (fl != (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG) || h->size == 0)) {
+      inline_describe(h, -1);
       gc_die("avant gc verify: the inline allocation sequence left a header that is not a fresh young object's");
     }
     if (check) {
@@ -639,7 +690,7 @@ static __attribute__((noinline)) void inline_walk(uint8_t *lo, uint8_t *hi) {
 static void sync_thread(GcThread *t, uint8_t *cur) {
   uint8_t *m = t->mark;
   uint64_t used = (uint64_t)(cur - m);
-  avant_g_stats.allocated_bytes += used;
+  gc_ctr_add(&avant_g_stats.allocated_bytes, used);
   avant_since_gc += used;
   avant_nursery_held += used;
   if (t->fast_block) {
@@ -710,7 +761,7 @@ void gc_tl_settle(GcThread *t) {
     y->bump = b;
     uint64_t used = (uint64_t)(b - t->tl_start);
     uint64_t unused = (uint64_t)(t->tl_end - b);
-    avant_g_stats.allocated_bytes += used;
+    gc_ctr_add(&avant_g_stats.allocated_bytes, used);
     avant_since_gc += used;
     avant_nursery_held -= unused;
   }
@@ -755,7 +806,7 @@ static AvantHeader *tl_bump(size_t total) {
   if (gc_thread.fast_ok != 2 || !h || !b || h + total > avant_gc_limit_mt) {
     return NULL;
   }
-  set_start(b, (size_t)(h - b->base));
+  set_start_mt(b, (size_t)(h - b->base));
   avant_gc_bump = h + total;
   b->bump = avant_gc_bump;
   return (AvantHeader *)h;
@@ -1021,7 +1072,7 @@ static AvantHeader *young_overflow(size_t total) {
     gc_thread.overflow = o;
   }
   h = o->bump;
-  set_start(o, (size_t)(h - o->base));
+  set_start_mt(o, (size_t)(h - o->base));
   o->bump = h + total;
   gc_heap.ctr.sticky.overflow++;
   /* The cursor's own hole was not bumped: its limit (gc_fast_settle). */
@@ -1118,7 +1169,7 @@ static AvantHeader *place(size_t total, uint8_t space, int tried_gc) {
       gc_collect(GC_FULL, 1, GC_WHY_LIMIT);
       return place(total, space, 1);
     }
-    gc_die("heap limit");
+    gc_heap_limit_stop();
   }
   if (space == SPACE_NURSERY) {
     b->kept = SPLUS_FRESH;
@@ -1170,7 +1221,7 @@ static void init_object(AvantHeader *h, size_t payload, uint32_t type_id, int yo
 }
 
 static void account_alloc(size_t total, int nursery) {
-  avant_g_stats.allocated_bytes += total;
+  gc_ctr_add(&avant_g_stats.allocated_bytes, total);
   if (gc_thread.nogc) {
     gc_thread.region_bytes += total;
   }
@@ -1310,7 +1361,7 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
      * path's limit (gc_fast_settle). */
     gc_fast_settle();
     obj = gc_los_alloc(payload, type_id);
-    avant_g_stats.allocated_bytes += total;
+    gc_ctr_add(&avant_g_stats.allocated_bytes, total);
     if (gc_thread.nogc) {
       gc_thread.region_bytes += total;
     }
@@ -1464,7 +1515,7 @@ __attribute__((visibility("hidden"))) void *avant_gc_verify_paged(void *old, uin
   pthread_mutex_lock(&gc_heap.world);
   if (!gc_heap.set.heap_max || gc_heap.heap_bytes + total + PAGE_SIZE <= gc_heap.set.heap_max) {
     obj = gc_los_alloc((size_t)nbytes, AVANT_TYPE_BYTES);
-    avant_g_stats.allocated_bytes += total;
+    gc_ctr_add(&avant_g_stats.allocated_bytes, total);
     if (gc_thread.nogc) {
       gc_thread.region_bytes += total;
     }
@@ -1509,7 +1560,11 @@ __attribute__((visibility("hidden"))) void *avant_alloc_bytes_unzeroed(uint64_t 
  * storage past its size. */
 void *avant_alloc_unzeroed(uint64_t nbytes, uint32_t type_id) {
   void *obj;
-  if (type_id != AVANT_TYPE_BYTES) {
+  /* A size past one object's storage traps in avant_alloc; it gets there
+   * with the flag clear: a trap recovered in a task or a handler (a long
+   * jump) would leave the flag set, and every later large object of the
+   * thread, of any type, unzeroed, its stale words traced as references. */
+  if (type_id != AVANT_TYPE_BYTES || nbytes > UINT32_MAX) {
     return avant_alloc(nbytes, type_id);
   }
   gc_init();

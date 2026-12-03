@@ -75,10 +75,21 @@ __attribute__((format(printf, 1, 2))) static void trap_out(const char *fmt, ...)
  * collector's checks at exit, the private directory's removal) neither
  * meets a second exit, which would write the program's output twice and
  * remove the directory twice, nor waits for it at a safepoint (two exits
- * at once hung the program under AVANT_GC_VERIFY=1). */
+ * at once hung the program under AVANT_GC_VERIFY=1).
+ *
+ * The fault handlers call it too (avant_stack.c), so the waiting thread
+ * may be in a signal handler, where waiting for a lock is not safe: it
+ * stores its state native and wakes a waiting collection only when the
+ * handshake's mutex is free (avant_gc_native_begin_signal), never
+ * waiting for it; a collection's wait for the other threads reads their
+ * states at every tick of its own, so no wake is needed. A thread that
+ * faulted holding one of the collector's mutexes keeps it for good, so
+ * the first thread's exit-time check (AVANT_GC_VERIFY) waits a bounded
+ * time for them and is skipped without them: two faults at once, one
+ * inside the collector, hung that exit. */
 void avant_exit_claim(void) {
   if (__atomic_exchange_n(&g_trap_exiting, 1, __ATOMIC_ACQ_REL)) {
-    avant_gc_native_begin();
+    avant_gc_native_begin_signal();
     for (;;) {
       pause();
     }
@@ -167,7 +178,9 @@ void avant_trap_empty_at(int32_t what, int32_t site) {
 
 /* A key added to a Hash, or an element to a Set, during its own walk
  * (h.each, s.each): the walk visits the keys it started with, so the new
- * one would be missed. what: 0 a Hash, 1 a Set. */
+ * one would be missed. what: 0 a Hash, 1 a Set; 2 and 3 another key or
+ * element deleted; 4 an Array shrunk by its own sort's comparator
+ * (compiler/mir/lower_sort.av sort_cmp). */
 void avant_trap_walk_at(int32_t what, int32_t site) {
   g_trap_loc = site_text(site);
   trap_head();
@@ -177,6 +190,8 @@ void avant_trap_walk_at(int32_t what, int32_t site) {
     trap_out("a key other than the visited one was deleted from a Hash during its walk (or the Hash was cleared), which walks the entries in place: delete the visited key only, collect the keys and delete them after the walk, or use delete_if");
   } else if (what == 3) {
     trap_out("an element other than the visited one was deleted from a Set during its walk (or the Set was cleared), which walks the elements in place: delete the visited element only, collect the elements and delete them after the walk, or use delete_if");
+  } else if (what == 4) {
+    trap_out("an element was removed from an Array while a sort with a comparator of it ran (a pop or a clear through another name in the comparator), which would leave the sort reading emptied slots: a comparator only compares; sort a copy (sorted) or change the array after the sort");
   } else {
     trap_out("a key was added to a Hash during its walk, which would miss it: collect the new entries and add them after the walk");
   }
@@ -194,6 +209,13 @@ void avant_trap_walk_at(int32_t what, int32_t site) {
  * their other callers. */
 static const char *frozen_op(int32_t op) {
   static const char *names[] = {"push", "pop", "clear", "fill", "sort", "reverse", "reserve", "an element store", "delete_if", "insert", "delete_at", "concat", "shuffle"};
+  /* 13 is the receiver's store (AVANT_FROZEN_RECV, named by its own
+   * text); 14 is try_delete_at, which the compiler passes for itself so
+   * that the trap names the method the program called, not the delete_at
+   * it is made of. */
+  if (op == 14) {
+    return "try_delete_at";
+  }
   return op >= 0 && op <= 12 ? names[op] : "a change";
 }
 
@@ -246,6 +268,15 @@ void avant_trap_frozen_call(int32_t op, const char *name, const char *site) {
 void avant_trap_frozen_at(int32_t op, int32_t site) {
   g_trap_loc = site_text(site);
   avant_trap_frozen(op);
+}
+
+/* A reorder of an Array while a walk of it runs (avant_array.c, the
+ * walk's mark): the walk's site in the text, the reorder's as the trap's. */
+void avant_trap_walk_reorder(int32_t op, const char *walk, const char *site) {
+  g_trap_loc = site;
+  trap_head();
+  trap_out("%s of an array while a walk of it at %s runs: the walk reads the elements by their positions, so it would read some twice and miss others; reorder it before or after the walk, or walk a copy (dup())", frozen_op(op), walk ? walk : "?");
+  trap_tail();
 }
 
 void avant_trap_frozen_hash(int32_t op) {

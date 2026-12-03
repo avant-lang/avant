@@ -1,0 +1,66 @@
+// json.decode of any bytes into nested types (records, arrays, a hash,
+// optionals, an enum, defaults). Properties: what decodes encodes, and
+// what encode writes decodes again to the same encoding; a document that
+// does not decode is an error, never a trap.
+import kit
+import std.json
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+enum Color {
+  red
+  green
+  blue
+}
+
+struct Item {
+  pub name: String
+  pub qty: Int
+  pub price: Float64
+  pub tags: Array(String)
+  pub color: Color
+  pub note: String?
+  pub rank: Int = 5
+}
+
+class Order {
+  pub id: Int
+  pub items: Array(Item) = []
+  pub meta: Hash(String, Int) = Hash(String, Int).new()
+  pub paid: Bool = false
+  pub next: Order? = nil
+
+  fn initialize(self.id) {
+  }
+}
+
+fn one(data: Bytes) {
+  s = data.to_s()
+  if o = json.decode(s, Order) {
+    t = json.encode(o)
+    again = json.decode(t, Order) else e {
+      kit.fail("what encode wrote does not decode: ${e.message}")
+      return
+    }
+    kit.check(json.encode(again) == t, "decode . encode changed the encoding")
+    j = json.Json.parse(t, 256) else e {
+      kit.fail("what encode wrote does not parse: ${e.message}")
+      return
+    }
+    kit.check(j.is_obj(), "an Order's encoding is not an object")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

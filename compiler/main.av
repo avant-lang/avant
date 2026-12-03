@@ -65,7 +65,7 @@ pub fn show_usage {
   puts("")
   puts("  avant run [RUN-OPTIONS] FILE.av [-- PROGRAM-ARGS...]")
   puts("  avant test [TEST-OPTIONS] [PATH...]")
-  puts("  avant dump FILE.av")
+  puts("  avant dump FILE.av [--cpu=LEVEL]")
   puts("  avant compile FILE.av [OUT] [--debug|--release] [--cpu=LEVEL] [--lib NAME] [--cc FILE.c]")
   puts("  avant format PATH... [--check|--write]")
   puts("  avant bind [--lib NAME] HEADER.h")
@@ -122,10 +122,7 @@ fn spawns_children(command: String): Bool {
 // followed (a link to a file is formatted as the file).
 fn format_walk(dir: String, into: Array(String)) {
   names = fs.list(dir) ?? []
-  i = 0
-  while i < names.size {
-    name = names[i]
-    i += 1
+  for name in names {
     if name.size == 0 || name[0] == 46 || name == "deps" {
       continue
     }
@@ -170,10 +167,7 @@ pub fn driver_format(args: Array(String)) {
   check = false
   write = false
   inputs: Array(String) = []
-  i = 0
-  while i < args.size {
-    a = args[i]
-    i += 1
+  for a in args {
     if a == "--check" {
       check = true
     } else if a == "--write" {
@@ -192,10 +186,7 @@ pub fn driver_format(args: Array(String)) {
   }
   paths: Array(String) = []
   dirs = false
-  i = 0
-  while i < inputs.size {
-    p = inputs[i]
-    i += 1
+  for p in inputs {
     if p.ends_with(".av") {
       paths.push(p)
     } else if fs.exists("${p}/.") {
@@ -213,10 +204,7 @@ pub fn driver_format(args: Array(String)) {
   }
   failed = false
   changed = 0
-  i = 0
-  while i < paths.size {
-    path = paths[i]
-    i += 1
+  for path in paths {
     if text = fs.read(path) {
       got = format_source(path, text)
       if !got.ok {
@@ -232,9 +220,10 @@ pub fn driver_format(args: Array(String)) {
         }
       } else if write {
         if !same {
-          if e = write_failure(fs.write(path, got.text)) {
+          _ = fs.write(path, got.text) else e {
             diag_puts(e.message())
             failed = true
+            continue
           }
         }
       } else {
@@ -328,6 +317,31 @@ fn driver_dump_checked(path: String) {
   diag_exit(1)
 }
 
+// The x86-64 level of `dump` and `__emit-ll` (the tile's shape depends on
+// it): the one option they take, --cpu=LEVEL or --cpu LEVEL, as `compile`
+// reads it. Without it the level is 0, the default shape every digest of the
+// default build holds.
+fn cpu_option(rest: Array(String), verb: String): Int {
+  if rest.size == 0 {
+    return 0
+  }
+  v = ""
+  if rest.size == 2 && rest[0] == "--cpu" {
+    v = rest[1]
+  } else if rest.size == 1 && rest[0].starts_with("--cpu=") {
+    v = rest[0][6..]
+  } else {
+    diag_puts("unknown ${verb} argument ${rest[0]}")
+    show_usage()
+    diag_exit(1)
+  }
+  if llvm_cpu_parse(v) == 0 {
+    diag_puts("unknown CPU level ${v} (--cpu=baseline, v2, v3, v4 or native)")
+    diag_exit(1)
+  }
+  code_level(v)
+}
+
 pub fn driver_dump(args: Array(String)) {
   if args.size > 0 && dump_layer_mode(args[0]) {
     if args.size != 2 {
@@ -348,12 +362,8 @@ pub fn driver_dump(args: Array(String)) {
     show_usage()
     diag_exit(1)
   }
-  if split.rest.size > 0 {
-    diag_puts("unknown dump argument ${split.rest[0]}")
-    show_usage()
-    diag_exit(1)
-  }
-  box = compile_av_paths(split.paths)
+  cpu = cpu_option(split.rest, "dump")
+  box = compile_av_paths(split.paths, "", cpu)
   if box.ok {
     if m = box.mir {
       // The final-stage MIR; a module the verifier rejects is
@@ -716,11 +726,12 @@ fn driver_version(args: Array(String)) {
     diag_exit(1)
   }
   exe = self_exe_path()
-  text = ""
-  if t = fs.read("${exe}.versions.txt") {
-    text = t
+  text = if t = fs.read("${exe}.versions.txt") {
+    t
   } else if t = fs.read("${path_dirname(exe)}/versions.txt") {
-    text = t
+    t
+  } else {
+    ""
   }
   if text.size == 0 {
     puts("avant (version unknown: no versions.txt beside ${exe})")
@@ -744,14 +755,8 @@ fn driver_version(args: Array(String)) {
   if version.size == 0 {
     version = tag
   }
-  head = "avant (version unknown)"
-  if version.size > 0 {
-    head = "avant ${version}"
-  }
-  built = "commit unknown"
-  if commit.size > 0 && commit != "unknown" {
-    built = "commit ${commit}"
-  }
+  head = if version.size > 0 { "avant ${version}" } else { "avant (version unknown)" }
+  built = if commit.size > 0 && commit != "unknown" { "commit ${commit}" } else { "commit unknown" }
   if dirty {
     built = "${built}, with uncommitted changes"
   }
@@ -759,13 +764,14 @@ fn driver_version(args: Array(String)) {
 }
 
 fn driver_emit_ll(args: Array(String)) {
-  if args.size != 2 || !args[0].ends_with(".av") {
-    diag_puts("usage: avant __emit-ll SRC.av OUT.ll")
+  if args.size < 2 || !args[0].ends_with(".av") {
+    diag_puts("usage: avant __emit-ll SRC.av OUT.ll [--cpu=LEVEL]")
     diag_exit(1)
   }
   paths: Array(String) = []
   paths.push(args[0])
-  box = compile_av_paths(paths)
+  cpu = cpu_option(args[2..], "__emit-ll")
+  box = compile_av_paths(paths, "", cpu)
   if box.ok {
     if _ = box.mir {
       err = llvm_emit_ll(box, llvm_inline_fast(), args[1])

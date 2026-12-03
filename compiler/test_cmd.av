@@ -20,22 +20,25 @@ pub class FileRun {
   exclusive: Bool = false
   reported: Bool = false
   map: String = ""
-  frags: Array(String)
+  frags: Array(String) = []
   pending: Int = 0
   why: String = ""
   unmatched: Bool = false
+  // What the file's processes used (its compile, its serial run, each
+  // parallel test), from wait4: user and system CPU in microseconds, the
+  // compile's share of both, the largest resident set of any one of them
+  // in kilobytes, how many there were, and the clock from the first one's
+  // start to the last one's end. A file whose CPU grows shows here even
+  // when the suite's wall falls.
+  user_us: Int = 0
+  sys_us: Int = 0
+  compile_us: Int = 0
+  rss_kb: Int = 0
+  procs: Int = 0
+  first_ms: Int = 0
+  last_ms: Int = 0
 
-  fn initialize(abs: String, rel: String, bin: String) {
-    self.abs = abs
-    self.rel = rel
-    self.bin = bin
-    self.ok = true
-    self.compiled = false
-    self.exclusive = false
-    self.reported = false
-    self.map = ""
-    self.frags = []
-    self.pending = 0
+  fn initialize(self.abs, self.rel, self.bin) {
   }
 }
 
@@ -46,10 +49,24 @@ lib job_rt {
   fun avant_job_wait_for(ms: Int): Int
   // Signal sig to a running job's process group (0 when sent).
   fun avant_job_stop(pid: Int, sig: Int): Int
+  // Every process's parent and CPU time read once (0, or -1 when /proc
+  // could not be read); then the CPU time in milliseconds of a job's
+  // process tree (its own and every descendant's, the ones they waited
+  // for included), and a number that changes when that time or the tree's
+  // processes do: -1 when the job was not in the scan.
+  fun avant_job_tree_scan: Int
+  fun avant_job_tree_cpu_ms(pid: Int): Int
+  fun avant_job_tree_mark(pid: Int): Int
   fun avant_job_status: Int
   fun avant_job_signal: Int
   // The CPUs the process may use (its affinity mask).
   fun avant_usable_cpus: Int
+  // The job the last wait returned: its user and system CPU in
+  // microseconds and its largest resident set in kilobytes (wait4's
+  // rusage, the descendants it waited for included).
+  fun avant_job_user_us: Int
+  fun avant_job_sys_us: Int
+  fun avant_job_maxrss_kb: Int
 }
 
 // One test job: the program prog with args, its environment changed by env
@@ -82,20 +99,26 @@ pub class JobCmd {
   rel: String = ""
   // The clock (milliseconds) when the job started, the limit it started
   // under (0: none), when it was sent TERM for passing it (0: not yet), and
-  // whether it was sent KILL after that.
+  // whether it was sent KILL after that; why it was stopped (the FAIL
+  // line's words).
   started_ms: Int = 0
   limit_ms: Int = 0
   term_ms: Int = 0
   killed: Bool = false
   timed_out: Bool = false
+  stop_why: String = ""
+  // Its process tree at the last look: the CPU time (milliseconds), the
+  // scan's mark of the tree, and the clock when either last moved.
+  tree_cpu_ms: Int = 0
+  tree_mark: Int = -1
+  moved_ms: Int = 0
+  // What it used (wait4) and the clock when it ended.
+  user_us: Int = 0
+  sys_us: Int = 0
+  rss_kb: Int = 0
+  ended_ms: Int = 0
 
-  fn initialize(env: Array(String), prog: String, args: Array(String), log: String, kind: Int, file: Int) {
-    self.env = env
-    self.prog = prog
-    self.args = args
-    self.log = log
-    self.kind = kind
-    self.file = file
+  fn initialize(self.env, self.prog, self.args, self.log, self.kind, self.file) {
   }
 }
 
@@ -107,9 +130,21 @@ pub class JobSched {
   jobs: Array(JobCmd) = []
   limit: Int = 1
   running: Int = 0
-  // The time one job may run, in milliseconds (0: no bound): a job past it
-  // is sent TERM, and KILL five seconds later when it is still there.
+  // The bound of one job, in milliseconds (0: none): a job whose process
+  // tree has used that much CPU time (a test that spins), or whose tree has
+  // not moved (no CPU time used, no process started or ended) for
+  // stall_ms or the limit, whichever is less (a test that waits for
+  // ever), or that has run four times the limit on the clock (a test that
+  // wakes now and then for ever), is sent TERM, and KILL five seconds
+  // later when it is still there. CPU time, not the wall clock: on a
+  // machine loaded to several processes a CPU a test takes that many
+  // times longer, and a wall limit failed files that were only slow.
   time_limit_ms: Int = 0
+  stall_ms: Int = 300000
+  // When the trees were last read (every two seconds), and whether a read
+  // failed (no /proc): then the limit is the clock's, once the limit.
+  tree_at_ms: Int = 0
+  tree_failed: Bool = false
   // How often the jobs running past a minute are named on standard error
   // (milliseconds), and when that was last done.
   report_ms: Int = 60000
@@ -120,7 +155,6 @@ pub class JobSched {
     if self.limit < 1 {
       self.limit = 1
     }
-    self.running = 0
     self.said_ms = now_ms()
   }
 
@@ -134,10 +168,7 @@ pub class JobSched {
       if cmd.started && !cmd.finished && cmd.pid > 0 && now - cmd.started_ms >= self.report_ms {
         n += 1
         if n <= 6 {
-          sep = ", "
-          if n == 1 {
-            sep = ""
-          }
+          sep = if n == 1 { "" } else { ", " }
           secs = (now - cmd.started_ms) / 1000
           names = "${names}${sep}${cmd.rel} (${cmd.what}, ${secs} s)"
         }
@@ -159,12 +190,49 @@ pub class JobSched {
   fn look {
     now = now_ms()
     if self.time_limit_ms > 0 {
+      scanned = false
+      if now - self.tree_at_ms >= 2000 && !self.tree_failed {
+        self.tree_at_ms = now
+        scanned = job_rt.avant_job_tree_scan() == 0
+        self.tree_failed = !scanned
+      }
+      stall = self.stall_ms
       for cmd in self.jobs {
-        if cmd.started && !cmd.finished && cmd.pid > 0 && now - cmd.started_ms >= cmd.limit_ms && cmd.limit_ms > 0 {
+        if cmd.started && !cmd.finished && cmd.pid > 0 && cmd.limit_ms > 0 {
           if cmd.term_ms == 0 {
-            cmd.timed_out = true
-            cmd.term_ms = now
-            _ = job_rt.avant_job_stop(cmd.pid, 15)
+            if scanned {
+              cpu = job_rt.avant_job_tree_cpu_ms(cmd.pid)
+              mark = job_rt.avant_job_tree_mark(cmd.pid)
+              // A job that is not in the scan has just ended: moved.
+              if cpu < 0 || cpu != cmd.tree_cpu_ms || mark != cmd.tree_mark {
+                if cpu >= 0 {
+                  cmd.tree_cpu_ms = cpu
+                }
+                cmd.tree_mark = mark
+                cmd.moved_ms = now
+              }
+            }
+            lim_s = cmd.limit_ms / 1000
+            cmd_stall = stall
+            if cmd.limit_ms < cmd_stall {
+              cmd_stall = cmd.limit_ms
+            }
+            if self.tree_failed {
+              if now - cmd.started_ms >= cmd.limit_ms {
+                cmd.stop_why = "timed out after ${lim_s} s (--file-limit)"
+              }
+            } else if cmd.tree_cpu_ms >= cmd.limit_ms {
+              cmd.stop_why = "used ${lim_s} s of CPU time (--file-limit)"
+            } else if now - cmd.moved_ms >= cmd_stall {
+              cmd.stop_why = "did not move for ${cmd_stall / 1000} s (--file-limit)"
+            } else if now - cmd.started_ms >= 4 * cmd.limit_ms {
+              cmd.stop_why = "timed out after ${4 * lim_s} s, four times --file-limit"
+            }
+            if cmd.stop_why.size > 0 {
+              cmd.timed_out = true
+              cmd.term_ms = now
+              _ = job_rt.avant_job_stop(cmd.pid, 15)
+            }
           } else if !cmd.killed && now - cmd.term_ms >= 5000 {
             cmd.killed = true
             _ = job_rt.avant_job_stop(cmd.pid, 9)
@@ -209,9 +277,7 @@ pub class JobSched {
 
   fn pick: Int {
     best = -1
-    i = 0
-    while i < self.jobs.size {
-      cmd = self.jobs[i]
+    for i, cmd in self.jobs {
       if !cmd.started {
         if best < 0 {
           best = i
@@ -219,7 +285,6 @@ pub class JobSched {
           best = i
         }
       }
-      i += 1
     }
     best
   }
@@ -243,6 +308,7 @@ pub class JobSched {
       }
       cmd.pid = pid
       cmd.started_ms = now_ms()
+      cmd.moved_ms = cmd.started_ms
       cmd.limit_ms = self.time_limit_ms
       self.running += 1
     }
@@ -260,6 +326,10 @@ pub class JobSched {
       if cmd.started && cmd.pid == got && !cmd.finished {
         cmd.code = job_rt.avant_job_status()
         cmd.signal = job_rt.avant_job_signal()
+        cmd.user_us = job_rt.avant_job_user_us()
+        cmd.sys_us = job_rt.avant_job_sys_us()
+        cmd.rss_kb = job_rt.avant_job_maxrss_kb()
+        cmd.ended_ms = now_ms()
         cmd.finished = true
         return i
       }
@@ -293,8 +363,7 @@ pub class TestHost {
   bad: Int = 0
   cov: CovReport
 
-  fn initialize(compiler: String, jobs: Int) {
-    self.compiler = compiler
+  fn initialize(self.compiler, self.jobs) {
     // The compile jobs start this runner's own executable directly (no
     // PATH lookup through env): /proc/self/exe, else the path it was
     // started by.
@@ -308,7 +377,6 @@ pub class TestHost {
         self.tests_compiler = absolute_tool(given)
       }
     }
-    self.jobs = jobs
     self.cov = CovReport.new("")
   }
 
@@ -323,14 +391,11 @@ fn parse_u(s: String): Int {
     return -1
   }
   n = 0
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     if c < 48 || c > 57 {
       return -1
     }
     n = n * 10 + (c - 48)
-    i += 1
   }
   n
 }
@@ -352,8 +417,8 @@ fn absolute_tool(path: String): String {
 
 // Whether path names a directory part (a bare name is looked up on PATH).
 fn has_slash(path: String): Bool {
-  for i in 0..path.size {
-    if path[i] == 47 {
+  for c in path.bytes {
+    if c == 47 {
       return true
     }
   }
@@ -498,6 +563,10 @@ fn env_plain(compiler: String, coverage: Bool, map: String): Array(String) {
 fn env_run(compiler: String, names: String, only: String, coverage: Bool, frag: String, filter: String, matches: String, results: String): Array(String) {
   a = env_base(compiler, names, only, frag, filter, matches)
   a.push("AVANT_TEST_RESULTS=${results}")
+  // The level and the wrap are this run's: a test that runs `avant test`
+  // itself runs its own files the usual way.
+  a.push("AVANT_TEST_CPU")
+  a.push("AVANT_TEST_WRAP")
   if coverage {
     a.push("AVANT_COVERAGE=")
     a.push("AVANT_COVERAGE_LCOV=0")
@@ -579,13 +648,55 @@ fn job_failed(f: FileRun, cmd: JobCmd) {
   if cmd.unstarted {
     f.why = "${cmd.what} could not start"
   } else if cmd.timed_out {
-    f.why = "${cmd.what} timed out after ${cmd.limit_ms / 1000} s (--file-limit)"
+    f.why = "${cmd.what} ${cmd.stop_why}"
   } else if cmd.signal > 0 {
     // process_run's wording: "WHAT killed by signal N (NAME)".
     f.why = ProcessError.new(cmd.what, 0, cmd.signal, "").message()
   } else {
     f.why = "${cmd.what} exited with status ${cmd.code}"
   }
+}
+
+// The level the test programs compile at: the machine's highest, or the
+// internal variable AVANT_TEST_CPU's value (v4, say), for a pass that runs
+// them under an emulator of a newer CPU (tools/v4-pass.sh).
+fn test_cpu: String {
+  if v = process.env("AVANT_TEST_CPU") {
+    if v.size > 0 {
+      return v
+    }
+  }
+  llvm_cpu_name(llvm_host_level())
+}
+
+// The words every test process starts under (the internal variable
+// AVANT_TEST_WRAP, split at spaces; none by default): an emulator's command,
+// `sde64 -spr --` for one. The compiles never do.
+fn test_wrap: Array(String) {
+  out: Array(String) = []
+  if v = process.env("AVANT_TEST_WRAP") {
+    for w in v.split(" ") {
+      if w.size > 0 {
+        out.push(w)
+      }
+    }
+  }
+  out
+}
+
+// A test process's job: the binary, or the wrap's first word with the rest
+// and the binary as its arguments.
+fn test_job(env: Array(String), bin: String, log: String, kind: Int, at: Int): JobCmd {
+  wrap = test_wrap()
+  if wrap.size == 0 {
+    return JobCmd.new(env, bin, empty_args(), log, kind, at)
+  }
+  args: Array(String) = []
+  for k in 1..wrap.size {
+    args.push(wrap[k])
+  }
+  args.push(bin)
+  JobCmd.new(env, wrap[0], args, log, kind, at)
 }
 
 fn empty_args: Array(String) {
@@ -616,13 +727,10 @@ fn queue_run(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
     frag = "${base}.junit"
     f.frags.push(frag)
   }
-  matches = ""
-  if host.filter.size > 0 {
-    matches = "${base}.matches"
-  }
+  matches = if host.filter.size > 0 { "${base}.matches" } else { "" }
   results = "${base}.results"
   env = env_run(host.tests_compiler, names, "", host.coverage, frag, host.filter, matches, results)
-  run = JobCmd.new(env, f.bin, empty_args(), "${base}.log", 1, at)
+  run = test_job(env, f.bin, "${base}.log", 1, at)
   run.rel = f.rel
   run.names = names
   run.matches = matches
@@ -640,7 +748,7 @@ fn queue_parallels(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
     }
     results = "${host.fresh()}.results"
     env = env_run(host.tests_compiler, "", name, host.coverage, frag, "", "", results)
-    cmd = JobCmd.new(env, f.bin, empty_args(), "${host.fresh()}.log", 2, at)
+    cmd = test_job(env, f.bin, "${host.fresh()}.log", 2, at)
     cmd.rel = f.rel
     cmd.results = results
     cmd.what = "the parallel test \"${name}\""
@@ -648,6 +756,28 @@ fn queue_parallels(host: TestHost, sched: JobSched, f: FileRun, at: Int) {
     f.par_logs.push(cmd.log)
     f.pending += 1
   }
+}
+
+// Adds what a finished job used to its file's totals.
+fn add_usage(f: FileRun, cmd: JobCmd) {
+  if cmd.unstarted {
+    return
+  }
+  f.user_us += cmd.user_us
+  f.sys_us += cmd.sys_us
+  if cmd.kind == 0 {
+    f.compile_us += cmd.user_us + cmd.sys_us
+  }
+  if cmd.rss_kb > f.rss_kb {
+    f.rss_kb = cmd.rss_kb
+  }
+  if f.procs == 0 || cmd.started_ms < f.first_ms {
+    f.first_ms = cmd.started_ms
+  }
+  if cmd.ended_ms > f.last_ms {
+    f.last_ms = cmd.ended_ms
+  }
+  f.procs += 1
 }
 
 fn take_par_logs(f: FileRun) {
@@ -665,23 +795,16 @@ fn order_first(files: Array(FileRun), first_abs: Array(String)): Array(FileRun) 
     return files
   }
   out: Array(FileRun) = []
-  taken: Array(Int) = []
-  f = 0
-  while f < files.size {
-    taken.push(0)
-    f += 1
-  }
-  e = 0
-  while e < first_abs.size {
+  taken: Array(Int) = Array(Int).new(files.size, 0)
+  for path in first_abs {
     f = 0
     while f < files.size {
-      if taken[f] == 0 && files[f].abs == first_abs[e] {
+      if taken[f] == 0 && files[f].abs == path {
         taken[f] = 1
         out.push(files[f])
       }
       f += 1
     }
-    e += 1
   }
   f = 0
   while f < files.size {
@@ -715,8 +838,8 @@ fn run_many(host: TestHost, files: Array(FileRun)) {
     args.push(f.abs)
     args.push(f.bin)
     args.push("--debug")
-    // The tests are local runs: the machine's highest level.
-    args.push("--cpu=${llvm_cpu_name(llvm_host_level())}")
+    // The tests are local runs: the machine's highest level (test_cpu).
+    args.push("--cpu=${test_cpu()}")
     cjob = JobCmd.new(env, host.self_path, args, "${host.fresh()}.log", 0, i)
     cjob.what = "the compile"
     cjob.rel = f.rel
@@ -730,6 +853,7 @@ fn run_many(host: TestHost, files: Array(FileRun)) {
     }
     cmd = sched.jobs[k]
     f = files[cmd.file]
+    add_usage(f, cmd)
     if cmd.kind == 0 {
       if cmd.code != 0 {
         f.ok = false
@@ -906,21 +1030,24 @@ fn xml_chars(s: String): String {
 fn xml_escape(text: String): String {
   s = xml_chars(text)
   b = Buf.new()
-  i = 0
-  while i < s.size {
-    c = s[i]
-    if c == 38 {
-      b.push_str("&amp;")
-    } else if c == 60 {
-      b.push_str("&lt;")
-    } else if c == 62 {
-      b.push_str("&gt;")
-    } else if c == 34 {
-      b.push_str("&quot;")
-    } else {
-      b.push_byte(c)
+  for c in s.bytes {
+    switch c {
+      case 38 {
+        b.push_str("&amp;")
+      }
+      case 60 {
+        b.push_str("&lt;")
+      }
+      case 62 {
+        b.push_str("&gt;")
+      }
+      case 34 {
+        b.push_str("&quot;")
+      }
+      else {
+        b.push_byte(c)
+      }
     }
-    i += 1
   }
   b.to_s()
 }
@@ -1013,6 +1140,81 @@ fn secs_str(ms: Int): String {
   "${whole}.${fs}"
 }
 
+fn usage_secs(us: Int): String {
+  secs_str(us / 1000)
+}
+
+// A file's usage as JUnit properties (the fragments' suites are all named
+// std.testing, so the file is a property too).
+fn usage_props(f: FileRun): String {
+  b = Buf.new()
+  b.push_str("\n    <properties>\n")
+  b.push_str("      <property name=\"avant.file\" value=\"${xml_escape(f.rel)}\"/>\n")
+  b.push_str("      <property name=\"avant.wall_s\" value=\"${secs_str(f.last_ms - f.first_ms)}\"/>\n")
+  b.push_str("      <property name=\"avant.cpu_user_s\" value=\"${usage_secs(f.user_us)}\"/>\n")
+  b.push_str("      <property name=\"avant.cpu_sys_s\" value=\"${usage_secs(f.sys_us)}\"/>\n")
+  b.push_str("      <property name=\"avant.compile_cpu_s\" value=\"${usage_secs(f.compile_us)}\"/>\n")
+  b.push_str("      <property name=\"avant.max_rss_kb\" value=\"${f.rss_kb}\"/>\n")
+  b.push_str("      <property name=\"avant.processes\" value=\"${f.procs}\"/>\n")
+  b.push_str("    </properties>")
+  b.to_s()
+}
+
+// The fragment text with the file's properties as the first child of its
+// first <testsuite> (unchanged when it has none, or only an empty one).
+fn with_props(text: String, props: String): String {
+  key = "<testsuite "
+  i = 0
+  while i + key.size <= text.size {
+    if text[i..i + key.size] == key {
+      j = i + key.size
+      while j < text.size && text[j] != 62 {
+        j += 1
+      }
+      if j >= text.size || text[j - 1] == 47 {
+        return text
+      }
+      return "${text[..j + 1]}${props}${text[j + 1..]}"
+    }
+    i += 1
+  }
+  text
+}
+
+// One line for the run's report: the CPU of every file's processes, and
+// the three files that used most, each with its wall from its first
+// process's start to its last one's end.
+fn usage_line(files: Array(FileRun), cpu: String): String {
+  user = 0
+  sys = 0
+  top: Array(FileRun) = []
+  for f in files {
+    if f.procs == 0 {
+      continue
+    }
+    user += f.user_us
+    sys += f.sys_us
+    k = 0
+    while k < top.size && top[k].user_us + top[k].sys_us >= f.user_us + f.sys_us {
+      k += 1
+    }
+    if k < 3 {
+      top.insert(k, f)
+      if top.size > 3 {
+        _ = top.pop()
+      }
+    }
+  }
+  b = Buf.new()
+  b.push_str("cpu: the test programs at --cpu=${cpu}; user ${usage_secs(user)} s, sys ${usage_secs(sys)} s; most:")
+  sep = " "
+  for f in top {
+    b.push_str("${sep}${f.rel} ${usage_secs(f.user_us + f.sys_us)} s (wall ${secs_str(f.last_ms - f.first_ms)} s)")
+    sep = ", "
+  }
+  b.to_s()
+}
+
 fn write_junit(path: String, files: Array(FileRun)) {
   tests = 0
   bad = 0
@@ -1035,6 +1237,9 @@ fn write_junit(path: String, files: Array(FileRun)) {
     }
     frag_bad = 0
     if fragtext.size > 0 {
+      if f.procs > 0 {
+        fragtext = with_props(fragtext, usage_props(f))
+      }
       body.push_str(fragtext)
       if fragtext[fragtext.size - 1] != 10 {
         body.push_str("\n")
@@ -1061,10 +1266,7 @@ fn write_junit(path: String, files: Array(FileRun)) {
       } else {
         fb_bad += 1
         bad += 1
-        why = "failed"
-        if f.why.size > 0 {
-          why = f.why
-        }
+        why = if f.why.size > 0 { f.why } else { "failed" }
         fb.push_str(">\n      <failure message=\"")
         fb.push_str(xml_escape(why))
         fb.push_str("\"><![CDATA[")
@@ -1076,6 +1278,10 @@ fn write_junit(path: String, files: Array(FileRun)) {
   b = Buf.new()
   b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
   b.push_str("<testsuites tests=\"${tests}\" failures=\"${bad}\" time=\"${secs_str(total_ms)}\">\n")
+  // The level every test program was compiled at (the machine's highest):
+  // a report says which code it tested (no double hyphen: XML comments
+  // cannot hold one).
+  b.push_str("  <!-- avant test: the test programs compiled for cpu=${test_cpu()} -->\n")
   b.push_str(body.to_s())
   if fb_tests > 0 {
     b.push_str("  <testsuite name=\"avant test\" tests=\"${fb_tests}\" failures=\"${fb_bad}\" time=\"0.000\">\n")
@@ -1083,16 +1289,17 @@ fn write_junit(path: String, files: Array(FileRun)) {
     b.push_str("  </testsuite>\n")
   }
   b.push_str("</testsuites>\n")
-  if e = write_failure(fs.write(path, b.to_s())) {
+  _ = fs.write(path, b.to_s()) else e {
     diag_puts(e.message())
     diag_exit(1)
+    return
   }
 }
 
 fn shard_index(spec: String, want_index: Bool): Int {
   slash = -1
-  for i in 0..spec.size {
-    if spec[i] == 47 {
+  for i, c in spec.bytes {
+    if c == 47 {
       slash = i
     }
   }
@@ -1227,7 +1434,7 @@ pub fn driver_test(args: Array(String)) {
       diag_puts("--jobs N   test processes at once (default: the CPUs the process may use)")
       diag_puts("--jobs 1   one file at a time")
       diag_puts("--shard I/N   slice I of N, 1-based, round-robin")
-      diag_puts("--file-limit SECONDS   stop a test process (a file's compile, its serial run, one of its parallel tests) that runs longer and fail the file; default 900, 0 no limit (AVANT_TEST_FILE_LIMIT)")
+      diag_puts("--file-limit SECONDS   stop a test process (a file's compile, its serial run, one of its parallel tests) whose process tree uses that much CPU time, does not move for 300 s (or SECONDS if less) or runs four times SECONDS, and fail the file; default 900, 0 no limit (AVANT_TEST_FILE_LIMIT)")
       diag_puts("--junit PATH   write a JUnit report: one case per check std.testing records, one per file that records none, and one for a failed file whose checks all passed")
       diag_puts("--name PATTERN   run only the checks, t.test bodies and t.parallel bodies whose names contain PATTERN")
       diag_puts("--skip-exclusive   omit [test] exclusive files")
@@ -1281,16 +1488,13 @@ pub fn driver_test(args: Array(String)) {
       cov_exclude.concat(m.cov_exclude)
     }
   }
-  anchor = cwd
-  if man_dir.size > 0 {
-    anchor = man_dir
-  }
+  anchor = if man_dir.size > 0 { man_dir } else { cwd }
   if coverage {
-    for k in 0..cov_include.size {
-      require_cov_dir(anchor, cov_include[k], "include")
+    for dir in cov_include {
+      require_cov_dir(anchor, dir, "include")
     }
-    for k in 0..cov_exclude.size {
-      require_cov_dir(anchor, cov_exclude[k], "exclude")
+    for dir in cov_exclude {
+      require_cov_dir(anchor, dir, "exclude")
     }
   }
   files: Array(FileRun) = []
@@ -1321,10 +1525,7 @@ pub fn driver_test(args: Array(String)) {
       if !fs.exists(arg) {
         test_fail("test path does not exist: ${arg}")
       }
-      abs = arg
-      if arg.size == 0 || arg[0] != 47 {
-        abs = abs_join(cwd, arg)
-      }
+      abs = if arg.size == 0 || arg[0] != 47 { abs_join(cwd, arg) } else { arg }
       if arg.ends_with(".av") {
         seq += 1
         files.push(FileRun.new(abs, rel_of(cwd, abs), tmp_path("bin-${seq}")))
@@ -1336,10 +1537,8 @@ pub fn driver_test(args: Array(String)) {
   }
   sort_files(files)
   ex_abs: Array(String) = []
-  e = 0
-  while e < exclusive.size {
-    ex_abs.push(abs_join(anchor, exclusive[e]))
-    e += 1
+  for rel in exclusive {
+    ex_abs.push(abs_join(anchor, rel))
   }
   if paths.size == 0 {
     for ex in 0..ex_abs.size {
@@ -1355,10 +1554,8 @@ pub fn driver_test(args: Array(String)) {
     }
   }
   first_abs: Array(String) = []
-  e = 0
-  while e < first.size {
-    first_abs.push(abs_join(anchor, first[e]))
-    e += 1
+  for rel in first {
+    first_abs.push(abs_join(anchor, rel))
   }
   if paths.size == 0 {
     for e2 in 0..first_abs.size {
@@ -1373,12 +1570,10 @@ pub fn driver_test(args: Array(String)) {
       }
     }
   }
-  f = 0
-  while f < files.size {
-    if listed(ex_abs, files[f].abs) {
-      files[f].exclusive = true
+  for file in files {
+    if listed(ex_abs, file.abs) {
+      file.exclusive = true
     }
-    f += 1
   }
   if shard.size > 0 {
     idx = shard_index(shard, true)
@@ -1396,12 +1591,10 @@ pub fn driver_test(args: Array(String)) {
       test_fail("--shard cannot include an exclusive file (pass --skip-exclusive)")
     }
     pool: Array(FileRun) = []
-    f = 0
-    while f < files.size {
-      if !(skip_ex && files[f].exclusive) {
-        pool.push(files[f])
+    for file in files {
+      if !(skip_ex && file.exclusive) {
+        pool.push(file)
       }
-      f += 1
     }
     picked: Array(FileRun) = []
     for fx in 0..pool.size {
@@ -1412,12 +1605,10 @@ pub fn driver_test(args: Array(String)) {
     files = picked
   } else if skip_ex {
     kept: Array(FileRun) = []
-    f = 0
-    while f < files.size {
-      if !files[f].exclusive {
-        kept.push(files[f])
+    for file in files {
+      if !file.exclusive {
+        kept.push(file)
       }
-      f += 1
     }
     files = kept
   }
@@ -1426,12 +1617,10 @@ pub fn driver_test(args: Array(String)) {
       test_fail("--only-exclusive cannot be combined with --skip-exclusive or --shard")
     }
     kept_ex: Array(FileRun) = []
-    f = 0
-    while f < files.size {
-      if files[f].exclusive {
-        kept_ex.push(files[f])
+    for file in files {
+      if file.exclusive {
+        kept_ex.push(file)
       }
-      f += 1
     }
     files = kept_ex
   }
@@ -1484,6 +1673,9 @@ pub fn driver_test(args: Array(String)) {
   }
   bad = host.bad
   good = host.good
+  if junit.size > 0 && bad + good > 0 {
+    puts(usage_line(files, test_cpu()))
+  }
   // `--name` that no file matched is an error naming the pattern and
   // the files.
   if name_pat.size > 0 && bad + good == 0 {
@@ -1499,8 +1691,8 @@ pub fn driver_test(args: Array(String)) {
   puts("${bad} failed, ${good} passed")
   lost = false
   if coverage {
-    for k in 0..cov_include.size {
-      host.cov.add_tree(abs_join(anchor, cov_include[k]), cov_exclude)
+    for dir in cov_include {
+      host.cov.add_tree(abs_join(anchor, dir), cov_exclude)
     }
     if host.cov.has_rows() {
       fs_mkdir_p("coverage")

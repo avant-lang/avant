@@ -1,0 +1,204 @@
+import harness
+import std.base64
+import std.digest
+import std.fs
+import std.process
+
+// std.base64's codecs, each on the same inputs. The vendored library picks
+// a codec by CPUID (AVX2, AVX, SSE4.2, SSE4.1, SSSE3 or plain), so a machine
+// runs only its best one and the others only on machines that pick them.
+// Here every codec this CPU can run is forced in a child of this program
+// (the runtime's internal variable AVANT_BASE64_CODEC), each child encodes
+// and decodes the same inputs (every length 0..300 at four offsets, both
+// alphabets, the returning and the into forms, and invalid inputs) and
+// prints their digest, and every child's digest must be plain's. The codec
+// the runtime reports for the library's own choice must be the best one
+// /proc/cpuinfo names.
+
+lib b64paths {
+  fun avant_base64_codec: Int
+}
+
+fn codec_names: Array(String) {
+  ["plain", "ssse3", "sse41", "sse42", "avx", "avx2"]
+}
+
+// The /proc/cpuinfo flag each codec needs ("" for plain).
+fn codec_flag(name: String): String {
+  if name == "ssse3" {
+    return "ssse3"
+  }
+  if name == "sse41" {
+    return "sse4_1"
+  }
+  if name == "sse42" {
+    return "sse4_2"
+  }
+  if name == "avx" {
+    return "avx"
+  }
+  if name == "avx2" {
+    return "avx2"
+  }
+  ""
+}
+
+fn cpu_flags: Array(String) {
+  out: Array(String) = []
+  if text = fs.read("/proc/cpuinfo") {
+    for line in text.split("\n") {
+      if line.starts_with("flags") {
+        parts = line.split(":")
+        if parts.size >= 2 {
+          for f in parts[1].strip().split(" ") {
+            out.push(f)
+          }
+        }
+        return out
+      }
+    }
+  }
+  out
+}
+
+fn has_flag(flags: Array(String), f: String): Bool {
+  if f.size == 0 {
+    return true
+  }
+  for x in flags {
+    if x == f {
+      return true
+    }
+  }
+  false
+}
+
+// The inputs' encodings and decodings, one digest: what a child prints.
+fn work_digest: String {
+  all = Buf.new(1 << 20)
+  src = Buf.new(400)
+  for i in 0..400 {
+    src.push_byte(((i * 167 + (i >> 2) * 29) ^ (i >> 4)) & 255)
+  }
+  data = src.to_bytes()
+  for off in [0, 1, 7, 33] {
+    for n in 0..301 {
+      piece = data.slice(off, off + n)
+      e = piece.to_base64()
+      u = piece.to_base64_url()
+      all.push_str(e)
+      all.push_str("|")
+      all.push_str(u)
+      all.push_str("|")
+      into = Buf.new(8)
+      into.push_str("x")
+      if err = piece.to_base64_into(into) {
+        all.push_str("into-error")
+      }
+      all.push_str(into.to_s())
+      if back = e.bytes.from_base64() {
+        all.push_str(digest.sha256_hex(back))
+      } else {
+        all.push_str("decode-error")
+      }
+      if back = u.bytes.from_base64_url() {
+        all.push_str(digest.sha256_hex(back))
+      } else {
+        all.push_str("url-decode-error")
+      }
+      dec = Buf.new(8)
+      if err = e.bytes.from_base64_into(dec) {
+        all.push_str("decode-into-error")
+      } else {
+        all.push_str(digest.sha256_hex(dec.to_bytes()))
+      }
+      all.push_str("\n")
+    }
+  }
+  for bad in ["YQ", "Y===", "not base64!", "YWJj\n", "YW Jj", "YWJj====", "-_-_", "+/+/"] {
+    if back = bad.bytes.from_base64() {
+      all.push_str("ok ${digest.sha256_hex(back)}")
+    } else {
+      all.push_str("err")
+    }
+    if back = bad.bytes.from_base64_url() {
+      all.push_str("ok ${digest.sha256_hex(back)}")
+    } else {
+      all.push_str("err")
+    }
+    all.push_str("\n")
+  }
+  digest.sha256_hex(all.to_bytes())
+}
+
+fn test_base64_paths(c: Checks) {
+  c.suite("tests/cases/test_base64_paths.av")
+  names = codec_names()
+  flags = cpu_flags()
+  c.expect(flags.size > 0, "/proc/cpuinfo lists the CPU's flags")
+  // The library's own choice: the best codec the CPU has.
+  best = 0
+  for k, name in names {
+    if has_flag(flags, codec_flag(name)) {
+      best = k
+    }
+  }
+  chosen = b64paths.avant_base64_codec()
+  c.eq_int(chosen, best, "the codec the library picks here is the best one the CPU has (${names[best]})")
+  me = process.args()[0]
+  base_args = ["-u", "AVANT_TEST_NAMES", "-u", "AVANT_TEST_ONLY", "-u", "AVANT_TEST_LIST", "-u", "AVANT_JUNIT_FRAGMENT", "-u", "AVANT_TEST_RESULTS"]
+  plain = ""
+  for k, name in names {
+    if !has_flag(flags, codec_flag(name)) {
+      c.skip("codec ${name}", "this CPU lacks ${codec_flag(name)}")
+      continue
+    }
+    out = "${scratch_dir()}/base64-${name}.log"
+    args: Array(String) = []
+    args.concat(base_args)
+    args.push("AVANT_BASE64_CODEC=${name}")
+    args.push(me)
+    args.push("--child")
+    st = run_out("/usr/bin/env", args, out) ?? -1
+    c.eq_int(st, 0, "codec ${name}: the child runs")
+    text = (fs.read(out) ?? "").strip()
+    lines = text.split("\n")
+    c.expect(lines.size == 2 && lines[0] == "codec ${k}", "codec ${name}: the runtime reports it forced (${lines[0]})")
+    got = ""
+    if lines.size == 2 {
+      got = lines[1]
+    }
+    if k == 0 {
+      plain = got
+      c.expect(plain.size == 64, "codec plain: the digest of its work (${plain.size} hex digits)")
+    } else {
+      c.expect(got.size == 64 && got == plain, "codec ${name}: the same encodings and decodings as plain")
+    }
+  }
+  // A name the runtime does not build stops the program, named.
+  bad = "${scratch_dir()}/base64-bad.log"
+  bargs: Array(String) = []
+  bargs.concat(base_args)
+  bargs.push("AVANT_BASE64_CODEC=avx512")
+  bargs.push(me)
+  bargs.push("--child")
+  bst = run_out("/usr/bin/env", bargs, bad) ?? -1
+  btext = fs.read(bad) ?? ""
+  c.expect(bst == 2 && btext.contains("AVANT_BASE64_CODEC=avx512 names no codec this runtime builds"), "an unknown codec name stops the program: status ${bst}, ${btext}")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  args = process.args()
+  if args.size >= 2 && args[1] == "--child" {
+    puts("codec ${b64paths.avant_base64_codec()}")
+    puts(work_digest())
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_base64_paths(c)
+  c.finish()
+}

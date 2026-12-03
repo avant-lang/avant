@@ -167,7 +167,29 @@ pub fn (lw: MirLower) block_head(stmts: Array(Stmt), cont: Int, exit: Int) {
 // A value block (emit_pred_block, emit_cmp_block): every statement but
 // the last, then the last one's expression (a trailing `return e` yields
 // e there, as in the old back end).
+// A value block's statements before its last, the one whose expression
+// is the value: every path that lowers such a block (a block's, a
+// lambda's, an array verb's, Array(T).new's builder) runs these as its
+// head, its deferred blocks waiting until the value is held.
+pub fn stmts_but_last(body: Array(Stmt)): Array(Stmt) {
+  head: Array(Stmt) = []
+  i = 0
+  while i < body.size - 1 {
+    head.push(body[i])
+    i += 1
+  }
+  head
+}
+
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
+  ready = lw.box_ready_copy()
+  r = lw.block_value_scoped(bl, cont, exit)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) block_value_scoped(bl: Block, cont: Int, exit: Int): MOperand {
   b = lw.lw_b
   if bl.paren && bl.returns {
     if v = lw.lam_value(bl, ty_bool(), mt_bool, cont, exit) {
@@ -179,12 +201,7 @@ pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
     lw.refuse(bl.loc, "an empty value block")
     return b.c_bool(false)
   }
-  head: Array(Stmt) = []
-  i = 0
-  while i < bl.body.size - 1 {
-    head.push(bl.body[i])
-    i += 1
-  }
+  head = stmts_but_last(bl.body)
   mark = lw.lw_ffi.pins.size
   lw.block_head(head, cont, exit)
   if lw.failed() {
@@ -219,7 +236,15 @@ pub fn (lw: MirLower) block_value(bl: Block, cont: Int, exit: Int): MOperand {
 // reference. A reference-carrying element is stored behind the buffer's
 // barrier, as an array literal's and as block_store's (the fresh pass
 // removes the barrier while the buffer is still open).
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) arr_build(e: Expr, bl: Block): MOperand {
+  ready = lw.box_ready_copy()
+  r = lw.arr_build_scoped(e, bl)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   b = lw.lw_b
   zero = b.c_i32(0)
   aty = lw.ety(e)
@@ -235,14 +260,14 @@ pub fn (lw: MirLower) arr_build(e: Expr, bl: Block): MOperand {
   b.assign(b.pl(k), b.rv_use(nv))
   neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
   ok = lw.trap_open(neg, true)
-  lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(0)), e.loc)
+  lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(0)], e.loc)
   big = lw.tmp(mt_bool, b.rv_cmp(mop_gt, b.copy_local(k), b.c_i64(2147483647)))
   ok2 = lw.trap_open(big, true)
-  lw.trap_close(ok2, "avant_trap_size", lw.one(b.c_i32(2)), e.loc)
+  lw.trap_close(ok2, "avant_trap_size", [b.c_i32(2)], e.loc)
   n64 = lw.tmp(mt_u64, b.rv_cast(b.copy_local(k), mt_u64))
   bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(aty)))
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
-  b.call(d, "avant_alloc", lw.two(bytes, lw.buf_tid(aty)))
+  b.call(d, "avant_alloc", [bytes, lw.buf_tid(aty)])
   et = lw.elem_of(aty)
   want = lw.elem_ty_of(e)
   rc = b.types.ref_carrying(et)
@@ -284,12 +309,7 @@ pub fn (lw: MirLower) arr_build(e: Expr, bl: Block): MOperand {
     lw.at(e.loc)
     return lw.array_header(aty, d, lw.tmp(mt_i32, b.rv_cast(b.copy_local(k), mt_i32)))
   }
-  first: Array(Stmt) = []
-  j = 0
-  while j < bl.body.size - 1 {
-    first.push(bl.body[j])
-    j += 1
-  }
+  first = stmts_but_last(bl.body)
   mark = lw.lw_ffi.pins.size
   lw.block_head(first, step, exit)
   if lw.failed() {
@@ -340,6 +360,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
   head = b.block()
@@ -357,6 +378,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   zero
 }
 
@@ -375,6 +397,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   res = b.temp(mt_bool)
   b.assign(b.pl(res), b.rv_use(b.c_bool(!is_any)))
   i = b.temp(mt_i32)
@@ -407,6 +430,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   b.copy_local(res)
 }
 
@@ -474,10 +498,7 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
   lw.goto_if_open(step, e.loc)
   b.at(step)
   lw.at(e.loc)
-  what = 0
-  if bl.params.size == 1 {
-    what = 1
-  }
+  what = if bl.params.size == 1 { 1 } else { 0 }
   lw.walk_changed_check(h, c0, ent, what, e.loc)
   b.goto(head)
   b.at(exit)
@@ -550,10 +571,7 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
     lw.at(e.loc)
     b.branch(p, del, keep)
   }
-  what = 0
-  if bl.params.size == 1 {
-    what = 1
-  }
+  what = if bl.params.size == 1 { 1 } else { 0 }
   b.at(del)
   lw.at(e.loc)
   lw.walk_changed_check(h, c0, ent, what, e.loc)
@@ -606,7 +624,7 @@ pub fn (lw: MirLower) walk_changed_check(h: Int, c0: Int, ent: Int, what: Int, l
   bad = lw.tmp(mt_bool, b.rv_cmp(mop_ne, r, b.c_i32(1)))
   ok = lw.trap_open(bad, true)
   w = lw.tmp(mt_i32, b.rv_bin(mop_add, r, b.c_i32(what)))
-  lw.trap_close(ok, "avant_trap_walk", lw.one(w), loc)
+  lw.trap_close(ok, "avant_trap_walk", [w], loc)
   b.assign(b.pl(c0), b.rv_use(b.copy_local(c)))
   b.goto(join)
   b.at(join)
@@ -689,23 +707,22 @@ pub fn (lw: MirLower) walk_body(bl: Block, cont: Int, exit: Int) {
 // lambda of `Array(T).new`, `with`, `parallel`): every statement, the
 // last one's value into a slot as each `return`'s, then the slot where
 // the runs join; nil for a body without a value (want Void).
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) lam_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
+  ready = lw.box_ready_copy()
+  r = lw.lam_value_scoped(bl, want, mty, cont, exit)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
   b = lw.lw_b
-  slot = -1
-  if !want.is_void() {
-    slot = b.temp(mty)
-  }
+  slot = if !want.is_void() { b.temp(mty) } else { -1 }
   end = b.block()
   lw.lam_open(end, slot, want)
   mark = lw.lw_ffi.pins.size
   if bl.body.size > 0 {
-    head: Array(Stmt) = []
-    j = 0
-    while j < bl.body.size - 1 {
-      head.push(bl.body[j])
-      j += 1
-    }
-    lw.lam_head(head, cont, exit)
+    lw.lam_head(stmts_but_last(bl.body), cont, exit)
     if !lw.failed() && lw.open_now() {
       last = bl.body[bl.body.size - 1]
       if x = last.expr, last.kind == st_expr && slot >= 0 {
@@ -756,7 +773,15 @@ pub fn (lw: MirLower) lam_head(stmts: Array(Stmt), cont: Int, exit: Int) {
 // The value of a lambda an array verb inlines (find, index_of, min_by,
 // max_by, delete_if), of type want: the lambda's own result slot when a
 // `return` in it ends its run, else its last expression.
+// A value block is a scope for its variables' boxes (box_ready_copy).
 pub fn (lw: MirLower) verb_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand {
+  ready = lw.box_ready_copy()
+  r = lw.verb_value_scoped(bl, want, mty, cont, exit)
+  lw.lw_cl.box_ready = ready
+  r
+}
+
+pub fn (lw: MirLower) verb_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand {
   b = lw.lw_b
   if bl.returns {
     if v = lw.lam_value(bl, want, mty, cont, exit) {
@@ -764,12 +789,7 @@ pub fn (lw: MirLower) verb_value(bl: Block, want: Ty, mty: Int, cont: Int, exit:
     }
     return b.c_i32(0)
   }
-  head: Array(Stmt) = []
-  i = 0
-  while i < bl.body.size - 1 {
-    head.push(bl.body[i])
-    i += 1
-  }
+  head = stmts_but_last(bl.body)
   mark = lw.lw_ffi.pins.size
   lw.block_head(head, cont, exit)
   if lw.failed() || !lw.open_now() || bl.body.size == 0 {
@@ -824,6 +844,7 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
   i = b.temp(mt_i32)
@@ -859,6 +880,7 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   b.copy_local(d)
 }
 
@@ -894,6 +916,7 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
     return zero
   }
   lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   // The best element so far, as the result (nil until the first).
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
@@ -960,6 +983,7 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   b.copy_local(d)
 }
 
@@ -979,6 +1003,8 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   }
   lw.at(e.loc)
   lw.frozen_check(h, mir_frozen_delete_if(), e.loc)
+  lw.walk_reorder_check(h, mir_frozen_delete_if(), e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
   w = b.temp(mt_i32)
   b.assign(b.pl(w), b.rv_use(b.c_i32(0)))
   i = b.temp(mt_i32)
@@ -1011,12 +1037,13 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.at(e.loc)
   lw.block_step(i, head)
   b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
   et = lw.elem_of(aty)
   if b.types.ref_carrying(et) {
     n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))
     lo = lw.tmp(mt_int, b.rv_cast(b.copy_local(w), mt_int))
     hi = lw.tmp(mt_int, b.rv_cast(n, mt_int))
-    four = lw.two(b.copy_local(h), lo)
+    four = [b.copy_local(h), lo]
     four.push(hi)
     four.push(lw.elem_size(aty))
     b.call(-1, "avant_array_zero_range", four)

@@ -377,10 +377,61 @@ pub fn (checker_self: Checker) method_hint_owner(owner: String, owner_mod: Strin
 // How a use of an optional is told to open it: the forms of the README's
 // "Opening an optional", with the name written (`x` when the value is
 // not a name).
-pub fn (checker_self: Checker) open_text(e: Expr): String {
-  n = "x"
+// The expression as a message shows it: a name, a field path or a call
+// as written (`a.b`, `f(...).c`, `Box.new(...).n`); "" for another form.
+pub fn expr_shown(e: Expr): String {
   if e.kind == ex_name {
-    n = e.ident
+    if e.mod_name.size > 0 {
+      if e.mod_name.starts_with("std.") {
+        return "${std_last_name(e.mod_name)}.${e.ident}"
+      }
+      return "${e.mod_name}.${e.ident}"
+    }
+    if e.ident.starts_with("std.") {
+      // A std module as the program names it (json, not std.json).
+      return std_last_name(e.ident)
+    }
+    return e.ident
+  }
+  if e.kind == ex_field {
+    if o = e.object {
+      inner = expr_shown(o)
+      if inner.size > 0 {
+        return "${inner}.${e.ident}"
+      }
+    }
+    return ""
+  }
+  if e.kind == ex_index {
+    if l = e.left {
+      inner = expr_shown(l)
+      if inner.size > 0 {
+        return "${inner}[...]"
+      }
+    }
+    return ""
+  }
+  if e.kind == ex_call && !e.indirect {
+    args = "()"
+    if e.args.size > 0 {
+      args = "(...)"
+    }
+    if r = e.receiver {
+      inner = expr_shown(r)
+      if inner.size > 0 {
+        return "${inner}.${e.callee}${args}"
+      }
+      return ""
+    }
+    return "${e.callee}${args}"
+  }
+  ""
+}
+
+pub fn (checker_self: Checker) open_text(e: Expr): String {
+  n = expr_shown(e)
+  if n.size == 0 {
+    return "open it with if-assign (`if v = ...`), `?? fallback` or a postfix `?`"
   }
   "open it with `if v = ${n}`, `${n} ?? fallback` or `${n}?`"
 }
@@ -405,9 +456,13 @@ pub fn (checker_self: Checker) open_hint(e: Expr, ty: Ty): String {
 
 // `x == nil` or `x != nil` with x an optional: never compared, tested.
 pub fn (checker_self: Checker) nil_compare_text(e: Expr, ty: Ty): String {
-  n = "x"
-  if e.kind == ex_name {
-    n = e.ident
+  n = expr_shown(e)
+  if n.size == 0 || e.kind != ex_name {
+    what = "this value"
+    if n.size > 0 {
+      what = n
+    }
+    return "${what} is ${ty.show()} and an optional is never compared with nil: test it with if-assign (`if _ = ... { ... } else { ... }`), or open it with `?? fallback` or a postfix `?`"
   }
   "${n} is ${ty.show()} and an optional is never compared with nil: test it with `if _ = ${n} { ... } else { ... }`, or ${checker_self.open_text(e)}"
 }
@@ -458,22 +513,17 @@ pub fn (checker_self: Checker) int_float_hint(l: Expr, left: Ty, r: Expr, right:
     it = right
     fe = l
   }
-  iname = "n"
-  if ie.kind == ex_name {
-    iname = ie.ident
-  }
-  fname = "x"
-  if fe.kind == ex_name {
-    fname = fe.ident
-  }
+  iname = if ie.kind == ex_name { ie.ident } else { "n" }
+  fname = if fe.kind == ex_name { fe.ident } else { "x" }
   // A Float64 converts to an Int; another width goes on from there.
-  conv = "to_i"
-  if it.show() == "Int32" {
-    conv = "to_i.to_i32"
+  conv = if it.show() == "Int32" {
+    "to_i.to_i32"
   } else if it.show() == "UInt32" {
-    conv = "to_i.to_u32"
+    "to_i.to_u32"
   } else if it.show() == "UInt64" {
-    conv = "to_i.to_u64"
+    "to_i.to_u64"
+  } else {
+    "to_i"
   }
   "convert one side: ${iname}.to_f, or ${fname}.${conv} (which truncates)"
 }

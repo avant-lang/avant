@@ -173,8 +173,19 @@
  *   code's allocations too, the inline path being
  *   off under it) that moves
  *   every young object S+ can move and fills freed memory with 0xdb
- *   (the stress mode, avant_gc_collect.c), so a function that breaks
- *   RC1 or RC2 reads poison or an old copy at once; AVANT_GC_VERIFY=1's
+ *   (the stress mode, avant_gc_collect.c). An object is young only
+ *   through two collections (an aged copy at the first, the promoting
+ *   copy at the second), so a function that breaks RC1 or RC2 reads
+ *   poison or an old copy at once only when the object it keeps was made
+ *   by one of the last two allocations; AVANT_GC_STRESS_AGE=N keeps every
+ *   object young, moved at each collection, through its first N
+ *   collections, so an argument made by any of the last N allocations
+ *   meets the move (the young-keeping variant). The stress mode also
+ *   collects once in the world lock's wait of avant_gc_large_trim, a
+ *   call that does not collect itself but whose wait lets another thread
+ *   collect: one thread never waits there, so a handle that matters
+ *   only then (the Buf of avant_buf_take_str, the parse's pool) is
+ *   checked too; AVANT_GC_VERIFY=1's
  *   remembered-set check catches RC3; tools/gc-lint.sh fails the gate
  *   when an allocating call stands in a function with neither a scope,
  *   a region nor the comment.
@@ -205,7 +216,7 @@
  *     avant_argv, avant_sys_list                   C (array filled in
  *                                                  place)
  *     io dup_bytes, avant_llvm.c avant_string      N (C memory)
- *     avant_spawn (avant_task.c)                   C (the record is a
+ *     avant_spawn_h (avant_task.c)                 C (the record is a
  *                                                  task root, added
  *                                                  before the first
  *                                                  collecting call, read
@@ -270,10 +281,14 @@
  *                          adaptive budget (4 MiB to start, within 4 to
  *                          32 MiB)
  *   AVANT_HEAP_MAX_MB      number, 0..2^30, default 0: the heap limit in
- *                          MiB ("heap limit" past it); 0 is no limit
- *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64: the heap's
- *                          address reservation in GiB, halved on refusal
- *                          down to 1
+ *                          MiB ("heap limit" past it, a stop with status
+ *                          1); 0 is no limit
+ *   AVANT_HEAP_RESERVE_GB  number, 1..2^20, default 64 (under an
+ *                          address-space limit, a quarter of it): the
+ *                          heap's address reservation in GiB, halved on
+ *                          refusal down to 256 MiB; refused there, a trap
+ *                          (status 1) before main; a heap that fills it,
+ *                          a trap too ("heap reservation exhausted")
  *   AVANT_NURSERY          switch, default 1: the young generation; 0
  *                          is full, non-moving collections only
  *   AVANT_GC_DEFRAG        switch, default 1: mature evacuation in full
@@ -300,6 +315,13 @@
  *                          (mixed blocks too), and freed memory (free
  *                          young lines, evacuated blocks, freed large
  *                          runs) is filled with 0xdb
+ *   AVANT_GC_STRESS_AGE    number, 2 to 255, default 2, read only under
+ *                          AVANT_GC_STRESS=1 (testing): the young
+ *                          collections an object lives through before
+ *                          the stress mode promotes it; each one before
+ *                          the last copies it, still young, so it moves
+ *                          at every one of its first N collections (2:
+ *                          the stress mode's own aging, one aged copy)
  *
  * Retired (setting one is reported and has no effect):
  * AVANT_NURSERY_DISCARD, AVANT_GC_REM_FRONTIER, AVANT_GC_YOUNG_SIZING,
@@ -334,6 +356,10 @@ void avant_gc_heap_goal_collect(void);
 void avant_gc_add_root(void **slot);
 extern atomic_int avant_gc_requested;
 void avant_gc_poll(void);
+/* A native region (avant_rt.h has the rule): between these the thread
+ * touches no heap object it has not pinned and no slot of its own frame
+ * records or handle scopes, which another thread's collection reads and
+ * writes back meanwhile. */
 void avant_gc_native_begin(void);
 void avant_gc_native_end(void);
 /* Runtime-internal: a blocking lock or condition wait at
@@ -347,6 +373,13 @@ void avant_gc_native_end(void);
  * and reads no heap object while waiting. A wait inside a no-GC region
  * stays running. timedwait returns pthread_cond_timedwait's result. */
 __attribute__((visibility("hidden"))) void avant_gc_lock(pthread_mutex_t *m);
+/* Runtime-internal: the lock of the process's environment
+ * (avant_io.c). Every runtime setenv and unsetenv holds it, and so does
+ * the copy of the environment a child with changes of its own is given
+ * (made before the fork: the child never changes its environment, whose
+ * C library lock another thread may have held at the fork). Taken with
+ * avant_gc_lock. */
+__attribute__((visibility("hidden"))) extern pthread_mutex_t avant_env_mu;
 __attribute__((visibility("hidden"))) void avant_gc_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m);
 __attribute__((visibility("hidden"))) int avant_gc_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *m,
                                                                  const struct timespec *deadline);
@@ -357,6 +390,15 @@ extern atomic_int g_avant_shared;
  * avant_gc_defer_enter/leave, which open and close the same region. */
 __attribute__((visibility("hidden"))) void avant_gc_nogc_begin(void);
 __attribute__((visibility("hidden"))) void avant_gc_nogc_end(void);
+/* The calling thread's region depth, and the depth set back to one read
+ * before (the task runtime's recovery point: a trap inside a region C
+ * opened skips its leave). Hidden. */
+__attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void);
+/* avant_gc_native_begin from a fault handler: the state stored, a waiting
+ * collection woken only when the handshake's mutex is free; never waits
+ * (the exit claim's loser, avant_rt_traps.c). Hidden. */
+__attribute__((visibility("hidden"))) void avant_gc_native_begin_signal(void);
+__attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth);
 /* A helper about to replace a young large object it allocated before
  * (avant_json_parse's pool) runs the due young collection first when the
  * new one alone fills the young budget (avant_gc_alloc.c).
@@ -419,8 +461,55 @@ __attribute__((visibility("hidden"))) int avant_gc_large_drop(void *payload, int
  * store into a remembered small buffer took two calls a store
  * (avant_barrier_slot, then avant_barrier to find the bit): a binary
  * heap's sift through avant_array_set_ptr spent 15% of its time there. */
+/* A header's flag bits as a mutator reads them in a shared program:
+ * a relaxed atomic load (on x86-64 the same 16-bit load as a plain
+ * read). Other threads change a mutator-visible header's bits only by
+ * atomic read-modify-writes (the barrier's REM, REMC and CARD_ALL, a
+ * pin's PINNED: gc_hdr_or and gc_hdr_and), so a plain read of the same
+ * 16 bits beside them is a data race by C's rules even though the value
+ * it may read is one of the values written. What a stale value may do:
+ * the barriers read REM or REMC clear when another thread has just set
+ * it, and make their call, which tests the bit again atomically and
+ * returns; they read one set, and skip a call whose effect another
+ * thread's barrier has already made (the object is in that thread's
+ * buffer, merged at the next collection's pause). The bits a mutator
+ * reads for a decision of its own (HEAP, YOUNG, LARGE, the type's) are
+ * set at the object's birth or by a collection, both ordered before any
+ * other thread holds the object, and no other thread changes them while
+ * the program runs. In a collection every other thread is stopped, and
+ * the collector reads the bits plainly. */
+static inline uint16_t avant_hdr_flags(const AvantHeader *h) {
+  return __atomic_load_n(&h->flags, __ATOMIC_RELAXED);
+}
+
+/* Whether any bit of MASK (of the flags' low byte) is set in H's flags:
+ * the relaxed load above and its test, written on x86-64 as the one test
+ * of memory a plain read compiled to (clang folds no atomic load into a
+ * test: the `movzwl` and `test` cost the runtime's element stores, whose
+ * barrier test this is, one instruction each). An aligned byte load is
+ * single-copy atomic on x86-64, and an assembly operand is no access of
+ * C's, so this is no data race either. Under ThreadSanitizer it is the
+ * atomic load itself, which the tool sees. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define AVANT_HDR_TEST_ATOMIC 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__) || !defined(__x86_64__)
+#define AVANT_HDR_TEST_ATOMIC 1
+#endif
+static inline int avant_hdr_low_any(const AvantHeader *h, uint8_t mask) {
+#ifdef AVANT_HDR_TEST_ATOMIC
+  return (avant_hdr_flags(h) & mask) != 0;
+#else
+  int r;
+  __asm__("testb %2, %1" : "=@ccnz"(r) : "m"(*(const uint8_t *)&h->flags), "i"(mask));
+  return r;
+#endif
+}
+
 static inline void avant_barrier_slot_young(void *obj, void *slot) {
-  if (!(avant_header(obj)->flags & 0x30u)) {
+  if (!avant_hdr_low_any(avant_header(obj), 0x30u)) {
     avant_barrier_slot(obj, slot);
   }
 }
@@ -441,6 +530,9 @@ __attribute__((visibility("hidden"))) void avant_gc_overwrite_slow(void *obj);
 static inline void avant_gc_overwrite(void *obj) {
   if (__builtin_expect(avant_gc_proof_logging, 0) && obj &&
       (avant_header(obj)->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG)) == AVANT_FLAG_HEAP) {
+    /* A plain read: the byte is set only while one thread runs (a
+     * second thread breaks the proof and clears it before it runs, under
+     * the handshake), so no other thread changes the flags meanwhile. */
     avant_gc_overwrite_slow(obj);
   }
 }
@@ -466,7 +558,7 @@ __attribute__((visibility("hidden"))) void avant_gc_moved(void *obj);
 __attribute__((visibility("hidden"))) void *avant_gc_verify_paged(void *old, uint64_t nbytes, int move);
 
 /* Task roots: a spawned task's capture record
- * is rooted by the task, from avant_spawn until the task's function has
+ * is rooted by the task, from avant_spawn_h until the task's function has
  * returned, instead of pinned by the generated code until the join. A
  * root is a node in the task's own C memory (O(1) to add and drop, no
  * pin entry); every collection traces OBJ from it and rewrites the root

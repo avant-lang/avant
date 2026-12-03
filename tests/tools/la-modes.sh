@@ -26,6 +26,8 @@
 #   modes-slugs: named programs only;
 #   modes-runner: with LA_MODES_RUNNER every piece of work (stitch, compile,
 #     each mode) is one call of the runner, in order;
+#   modes-runner-cpus: a runner with `--cpus @CPUS@` is given the CPUs of each
+#     piece of work (stitch 4, compile half the jobs, each mode 40% of them);
 #   modes-size: LA_MODES_SIZE picks the harness's pass (probe, or test);
 #   modes-usage: no argument, an existing OUT, a size or a mode list that
 #     is not accepted: status 2.
@@ -161,6 +163,14 @@ unset LA_MODES_RUNNER LA_MODES
 [ $rc -eq 0 ] && [ "$(sed 's/^call: sh [^ ]*la-modes.sh --step \([^ ]*\) .*/\1/' "$w/runner.log" | tr '\n' ' ')" = "stitch compile mode:plain mode:AVANT_NURSERY=0 " ] \
   && [ "$(wc -l < "$w/runner/runs.txt")" = 6 ]
 say modes-runner $? "rc=$rc $(cat "$w/runner.log" 2>/dev/null | cut -c1-120 | tr '\n' ';')"
+
+# 8b. A runner that asks for the CPUs (`--cpus @CPUS@`): the stitching 4, the compile half the jobs, a mode 40% of them.
+printf '#!/bin/sh\necho "call: $*" >> "%s/runner-cpus.log"\nif [ "$1" = --cpus ]; then shift 2; fi\nexec "$@"\n' "$w" > "$w/cpus-runner"
+LA_MODES_RUNNER="sh $w/cpus-runner --cpus @CPUS@" LA_MODES="plain AVANT_NURSERY=0" LA_MODES_JOBS=10; export LA_MODES_RUNNER LA_MODES LA_MODES_JOBS
+runm runner-cpus
+unset LA_MODES_RUNNER LA_MODES LA_MODES_JOBS
+[ $rc -eq 0 ] && [ "$(sed 's/^call: --cpus \([0-9]*\) sh [^ ]*la-modes.sh --step \([^ ]*\) .*/\2=\1/' "$w/runner-cpus.log" | tr '\n' ' ')" = "stitch=4 compile=5 mode:plain=4 mode:AVANT_NURSERY=0=4 " ]
+say modes-runner-cpus $? "rc=$rc $(cat "$w/runner-cpus.log" 2>/dev/null | cut -c1-120 | tr '\n' ';')"
 
 # 9. The harness's pass.
 LA_MODES_SIZE=test LA_MODES=plain; export LA_MODES_SIZE LA_MODES

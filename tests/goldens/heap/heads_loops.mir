@@ -18,7 +18,9 @@ layout %Array(String) = array { 0 data: ref %elems(String), 1 size: i32, 2 cap: 
 layout %elems(Array(Int)) = elems { 0: ref %Array(Int) }  size 8 align 8 id 65535
 layout %Array(Array(Int)) = array { 0 data: ref %elems(Array(Int)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 
-const str.0 = "-"
+const str.0 = "heads_loops.av:64:3"
+const str.1 = "heads_loops.av:84:9"
+const str.2 = "-"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -37,6 +39,9 @@ extern avant_array_push_i64(ref, i64) -> void collects
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
 extern avant_array_reserve(ref, i64, u64, u32) -> void collects
 extern avant_array_set_ptr(ref, i64, ref) -> void never
+extern avant_array_walk_begin(ptr, ref str) -> void never
+extern avant_array_walk_check(ref, i32, ref str) -> void never
+extern avant_array_walk_end(ptr) -> void never
 extern avant_io_init_argv(i32, ptr) -> void collects
 extern avant_puts_i64(i64) -> void never
 extern avant_str_concat(ref str, ref str) -> ref str collects
@@ -496,30 +501,34 @@ fn av.heads_loops/grow_through_value() -> i64 frame @heads_loops.av:60:1 {
   let _8: ref %Array(Int)
   let _9 (__for3_xs): ref %Array(Int) slot
   let _10 (__for3_i): i64
-  let _11: i32
-  let _12: i64
-  let _13: bool
-  let _14: ref %elems(Int)
-  let _15: i64
-  let _16 (x): i64
-  let _17: ref %Array(Int)
-  let _18: i32
-  let _19: i64
-  let _20: bool
-  let _21: %fn(Int):Void
-  let _22: i64
-  let _23: i64
+  let _11: ref %Array(Int) slot
+  let _12: ptr ref %Array(Int)
+  let _13: i32
+  let _14: i64
+  let _15: bool
+  let _16: ref %elems(Int)
+  let _17: i64
+  let _18 (x): i64
+  let _19: ref %Array(Int)
+  let _20: i32
+  let _21: i64
+  let _22: bool
+  let _23: %fn(Int):Void
   let _24: i64
-  let _25: i32
-  let _26: ref %elems(Int)
+  let _25: i64
+  let _26: i64
+  let _27: ptr ref %Array(Int)
+  let _28: i32
+  let _29: ref %elems(Int)
 
 bb0:
   _1 = zero   @60:1
   _2 = zero   @60:1
   _6 = zero   @60:1
   _9 = zero   @60:1
+  _11 = zero   @60:1
   gc.enter   @60:1
-  gc.roots _1, _2, _6, _9   @60:1
+  gc.roots _1, _2, _6, _9, _11   @60:1
   _1 = zero   @60:1
   _1 = zero   @60:1
   _1 = call avant_alloc(const u64 8, const u32 1) collects   @61:3
@@ -540,47 +549,53 @@ bb0:
   _8 = copy (*_1).0   @64:12
   _9 = copy _8   @64:3
   _10 = const i64 0   @64:3
+  _11 = copy _9   @64:3
+  _12 = addr.raw _11   @64:3
+  call avant_array_walk_begin(copy _12, const str.0) nocollect   @64:3
   goto bb6   @64:3
 
 bb1:
-  _11 = copy _25   @64:3
-  _12 = cast copy _11 to i64   @64:3
-  _13 = lt copy _10, copy _12   @64:3
-  branch copy _13, bb2, bb3   @64:3
+  _13 = copy _28   @64:3
+  _14 = cast copy _13 to i64   @64:3
+  _15 = lt copy _10, copy _14   @64:3
+  branch copy _15, bb2, bb3   @64:3
 
 bb2:
-  _14 = copy _26   @64:3
-  _15 = copy (*_14)[copy _10]   @64:3
-  _16 = copy _15   @64:3
-  _17 = copy (*_1).0   @65:8
-  _18 = copy (*_17).1   @65:10
-  _19 = cast copy _18 to i64   @65:10
-  _20 = lt copy _19, const i64 25   @65:16
-  branch copy _20, bb4, bb5   @65:5
+  _16 = copy _29   @64:3
+  _17 = copy (*_16)[copy _10]   @64:3
+  _18 = copy _17   @64:3
+  _19 = copy (*_1).0   @65:8
+  _20 = copy (*_19).1   @65:10
+  _21 = cast copy _20 to i64   @65:10
+  _22 = lt copy _21, const i64 25   @65:16
+  branch copy _22, bb4, bb5   @65:5
 
 bb3:
+  _27 = addr.raw _11   @64:3
+  call avant_array_walk_end(copy _27) nocollect   @64:3
+  _11 = zero   @64:3
   _0 = copy _7   @70:3
   gc.leave   @70:3
   return   @70:3
 
 bb4:
-  _21 = copy _6   @66:7
-  _22 = add.chk copy _16, const i64 3   @66:11
-  call indirect copy _21(copy _22) collects   @66:7
-  _25 = copy (*_9).1   @65:5
-  _26 = copy (*_9).0   @65:5
+  _23 = copy _6   @66:7
+  _24 = add.chk copy _18, const i64 3   @66:11
+  call indirect copy _23(copy _24) collects   @66:7
+  _28 = copy (*_9).1   @65:5
+  _29 = copy (*_9).0   @65:5
   goto bb5   @65:5
 
 bb5:
-  _23 = add.chk copy _7, copy _16   @68:7
-  _7 = copy _23   @68:7
-  _24 = add copy _10, const i64 1   @64:3
-  _10 = copy _24   @64:3
+  _25 = add.chk copy _7, copy _18   @68:7
+  _7 = copy _25   @68:7
+  _26 = add copy _10, const i64 1   @64:3
+  _10 = copy _26   @64:3
   goto bb1   @64:3
 
 bb6:
-  _25 = copy (*_9).1   @64:3
-  _26 = copy (*_9).0   @64:3
+  _28 = copy (*_9).1   @64:3
+  _29 = copy (*_9).0   @64:3
   goto bb1   @64:3
 }
 
@@ -786,6 +801,7 @@ bb15:
   _33 = copy _70   @84:22
   _34 = copy (*_33)[copy _3]   @84:22
   _35 = add.chk copy _34, const i64 100   @84:26
+  call avant_array_walk_check(copy _2, const i32 9, const str.1) nocollect   @84:9
   _36 = call avant_array_insert_slot(copy _2, const i64 0, const u64 8, const u32 0) collects   @84:9
   (*_36) = copy _35   @84:9
   _37 = add copy _3, const i64 1   @85:9
@@ -967,7 +983,7 @@ bb8:
   _22 = copy _21   @106:5
   _23 = call avant_str_from_int(copy _22) collects   @109:20
   _24 = call avant_str_from_int(copy _2) collects   @109:25
-  _25 = call avant_str_concat(copy _23, const str.0) collects   @109:17
+  _25 = call avant_str_concat(copy _23, const str.2) collects   @109:17
   _23 = zero   @109:17
   _26 = call avant_str_concat(copy _25, copy _24) collects   @109:17
   _25 = zero   @109:17

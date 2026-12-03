@@ -172,13 +172,13 @@ fn test_gc_checks(c: Checks, compiler: String, root: String, dir: String) {
     e += 1
   }
   lr = runs[progs.size + 1 + senvs.size]
-  c.expect(lr.code != 0, "limit_region.av under AVANT_HEAP_MAX_MB=4: fails")
+  c.eq_int(lr.code, 1, "limit_region.av under AVANT_HEAP_MAX_MB=4: fails as a trap, status 1")
   c.expect(log_text("${dir}/limit_region.l.err").contains("avant runtime: heap limit in a no-GC region (in main)\n"), "limit_region.av under AVANT_HEAP_MAX_MB=4: heap limit in a no-GC region, named by its function")
   e = 0
   while e < tenvs.size {
     tr = runs[progs.size + 2 + senvs.size + e]
-    c.expect(tr.code != 0, "limit_defer.av under ${tenvs[e]}: fails")
-    c.eq_str(log_text("${dir}/limit_defer.t${e}.err"), "avant runtime: heap limit\n", "limit_defer.av under ${tenvs[e]}: heap limit")
+    c.eq_int(tr.code, 1, "limit_defer.av under ${tenvs[e]}: fails as a trap, status 1")
+    c.eq_str(log_text("${dir}/limit_defer.t${e}.err"), "avant runtime: heap limit: the live heap needs more than AVANT_HEAP_MAX_MB=8 MiB\n", "limit_defer.av under ${tenvs[e]}: heap limit")
     e += 1
   }
 }
@@ -436,8 +436,10 @@ fn test_rem_invariant(c: Checks, compiler: String, root: String, dir: String) {
     runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.g${e}", envs[e]))
   }
   for e in 0..brks.size {
-    // An outer AVANT_NURSERY=0 pass would leave nothing young to report.
-    runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.b${e}", "-u AVANT_NURSERY REM_INVARIANT_BREAK=1 ${brks[e]}"))
+    // An outer AVANT_NURSERY=0 pass would leave nothing young to report,
+    // and an outer AVANT_GC_STRESS_AGE would keep the Cell young past its
+    // second collection, so the store would not be an old holder's.
+    runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.b${e}", "-u AVANT_NURSERY -u AVANT_GC_STRESS_AGE REM_INVARIANT_BREAK=1 ${brks[e]}"))
   }
   runs.push(run_job_env(dir, "rem_invariant", "rem_invariant.n0", "REM_INVARIANT_BREAK=1 AVANT_GC_VERIFY=1 AVANT_NURSERY=0"))
   // The store after the verifier's
@@ -657,6 +659,174 @@ fn test_stress_held(c: Checks, compiler: String, root: String, dir: String) {
   c.expect(stat_value(err, "handshakes_held") > 0, "threads/parallel.av under the stress mode: stress collections with no other thread running keep the world lock (handshakes_held ${stat_value(err, "handshakes_held")} of ${stat_value(err, "collections")} collections)")
 }
 
+// heap/poison_data.av: a correct program's own data never stops it under
+// the check modes. A hole's poison is drawn at random per process, and the
+// runtime's inline strings (born tagged, written by their caller, not
+// zeroed) are not read for it: with a fixed pattern of 0xdb bytes, a
+// string of those bytes, the unwritten output of a refused base64 decode
+// and a record whose fields hold that pattern each stopped the program
+// with "the inline allocation sequence left a payload word it did not
+// zero". The check of a short zeroing itself is test_stress_inline's.
+fn test_poison_data(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job("", compiler, "${root}/tests/fixtures/heap/poison_data.av", "${dir}/poison_data", "${dir}/poison_data.log"))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "poison_data.av: compiles")
+  envs = ["-u AVANT_GC_VERIFY -u AVANT_GC_STRESS", "-u AVANT_GC_STRESS AVANT_GC_VERIFY=1", "-u AVANT_GC_VERIFY AVANT_GC_STRESS=1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "poison_data", "poison_data.e${e}", envs[e]))
+  }
+  run_waves(runs)
+  for e in 0..envs.size {
+    c.eq_int(runs[e].code, 0, "poison_data.av under '${envs[e]}': exit 0")
+    c.eq_str(log_text("${dir}/poison_data.e${e}.out"), "poison_data: bytes 580000 refused 200 fields 50000\n", "poison_data.av under '${envs[e]}': the known stdout")
+    c.eq_str(log_text("${dir}/poison_data.e${e}.err"), "", "poison_data.av under '${envs[e]}': no stderr (the check modes do not take the program's 0xdb bytes, a refused decode's output or a field of that pattern for an unzeroed word)")
+  }
+}
+
+// ffi/poison_held.av (its C half in ffi/poison_held.c): a string the
+// runtime's inline path made, with bytes nobody wrote, stops the program
+// under AVANT_GC_VERIFY=1 when the program still holds it at the next
+// collection ("a string the runtime made holds a word it did not write"),
+// and not when it dropped it (the refused decode's case: garbage). Plain,
+// both modes run; under the stress mode the inline path is never open, so
+// C gets no such string.
+fn test_poison_held(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/poison_held.av", "${dir}/poison_held", "${dir}/poison_held.log", ["--cc", "${root}/tests/fixtures/ffi/poison_held.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "poison_held.av: compiles")
+  // The inline path is open only with a young generation and no fixed
+  // budget: the outer pass's collector variables are cleared.
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_HEAP_MAX_MB"
+  plain = "${clean} -u AVANT_GC_VERIFY -u AVANT_GC_STRESS"
+  verify = "${clean} -u AVANT_GC_STRESS AVANT_GC_VERIFY=1"
+  stress = "${clean} -u AVANT_GC_VERIFY AVANT_GC_STRESS=1"
+  runs: Array(HJob) = []
+  runs.push(run_job_env(dir, "poison_held held", "poison_held.ph", plain))
+  runs.push(run_job_env(dir, "poison_held dropped", "poison_held.pd", plain))
+  runs.push(run_job_env(dir, "poison_held held", "poison_held.vh", verify))
+  runs.push(run_job_env(dir, "poison_held dropped", "poison_held.vd", verify))
+  runs.push(run_job_env(dir, "poison_held held", "poison_held.sh", stress))
+  run_waves(runs)
+  c.eq_int(runs[0].code, 0, "poison_held.av held: exit 0")
+  c.eq_str(log_text("${dir}/poison_held.ph.out"), "poison_held: held 4\n", "poison_held.av held: the four strings kept")
+  c.eq_int(runs[1].code, 0, "poison_held.av dropped: exit 0")
+  c.expect(runs[2].code != 0, "poison_held.av held under AVANT_GC_VERIFY=1: stops")
+  c.expect(log_text("${dir}/poison_held.vh.err").contains("avant gc verify: a string the runtime made holds a word it did not write, and the program still holds it"), "poison_held.av held under AVANT_GC_VERIFY=1: names the held string with a word nobody wrote")
+  c.eq_int(runs[3].code, 0, "poison_held.av dropped under AVANT_GC_VERIFY=1: exit 0 (a dropped string is garbage)")
+  c.eq_str(log_text("${dir}/poison_held.vd.out"), "poison_held: dropped 0\n", "poison_held.av dropped under AVANT_GC_VERIFY=1: the known stdout")
+  c.eq_str(log_text("${dir}/poison_held.vd.err"), "", "poison_held.av dropped under AVANT_GC_VERIFY=1: no stderr")
+  c.eq_int(runs[4].code, 0, "poison_held.av held under AVANT_GC_STRESS=1: exit 0 (the inline path is never open)")
+}
+
+// ffi/stress_age.av (its C half ffi/stress_age.c): the stress mode's
+// young-keeping variant. Under AVANT_GC_STRESS=1 an object moves at the
+// collection after its birth and the next (an aged copy, then the copy that
+// promotes it), then stays put: a runtime call that keeps an argument in C
+// without its handle reads a stale copy only when the argument was made by
+// one of the last two allocations. AVANT_GC_STRESS_AGE=N keeps it young
+// through its first N - 1 survivals, so it moves at its first N
+// collections. The fixture reads a fresh String's address at each of 300
+// allocations after its first collection and prints how many found it
+// moved (N - 1) and at which one it was old; then it runs a join, a
+// concatenation, hash keys and a Buf with arguments made a few allocations
+// earlier, every value checked. Outside the stress mode the variable has no
+// effect, and a value out of its range is reported and the default applies.
+// The variant's proof on a planted defect (the separator's handle of
+// avant_str_join removed: caught by the variant at N of 12 and more, missed
+// by the stress mode alone) is the change's record; a plant cannot be
+// part of the suite.
+fn test_stress_age(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/stress_age.av", "${dir}/stress_age", "${dir}/stress_age.log", ["--cc", "${root}/tests/fixtures/ffi/stress_age.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "stress_age.av: compiles")
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_HEAP_MAX_MB -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE"
+  envs = ["AVANT_GC_STRESS=1", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=2", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=3", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=8", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=255", "AVANT_GC_STRESS=1 AVANT_GC_VERIFY=1 AVANT_GC_STRESS_AGE=16", "AVANT_GC_STRESS_AGE=8", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=1"]
+  wants = ["moved 1 old at 1", "moved 1 old at 1", "moved 2 old at 2", "moved 7 old at 7", "moved 254 old at 254", "moved 15 old at 15", "moved 0 old at -1", "moved 1 old at 1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "stress_age", "stress_age.e${e}", "${clean} ${envs[e]}"))
+  }
+  run_waves(runs)
+  for e in 0..envs.size {
+    what = "stress_age.av under ${envs[e]}"
+    c.eq_int(runs[e].code, 0, "${what}: exit 0")
+    c.eq_str(log_text("${dir}/stress_age.e${e}.out"), "stress_age: ${wants[e]}\nstress_age: 0 bad\n", "${what}: the known stdout")
+  }
+  for e in 0..envs.size - 1 {
+    c.eq_str(log_text("${dir}/stress_age.e${e}.err"), "", "stress_age.av under ${envs[e]}: no stderr")
+  }
+  c.eq_str(log_text("${dir}/stress_age.e${envs.size - 1}.err"), "avant runtime: warning: AVANT_GC_STRESS_AGE=1 is not a number from 2 to 255; the default applies\n", "stress_age.av under AVANT_GC_STRESS_AGE=1: the value is reported once")
+}
+
+// ffi/held_read.av (its C half ffi/held_read.c): a read through a
+// reference kept outside the roots after the young collection that freed
+// its object. Under AVANT_GC_VERIFY=1 a block whose freed lines the young
+// sweep poisoned is held until the next collection, and each of its pages
+// that holds only freed lines is not readable meanwhile: C's read of a
+// word through every kept address stops the program at once. Before, the
+// read found the poison and went on (only a write was found, at the next
+// collection). Without the read the program prints `held_read: ok 80 0
+// bad` in every collector mode.
+fn test_held_read(c: Checks, compiler: String, root: String, dir: String) {
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/ffi/held_read.av", "${dir}/held_read", "${dir}/held_read.log", ["--cc", "${root}/tests/fixtures/ffi/held_read.c"]))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "held_read.av: compiles")
+  envs = ["", "AVANT_GC_VERIFY=1", "AVANT_YOUNG_MB=1", "AVANT_NURSERY=0", "AVANT_GC_STRESS=1"]
+  runs: Array(HJob) = []
+  for e in 0..envs.size {
+    runs.push(run_job_env(dir, "held_read", "held_read.e${e}", "HELD_READ=0 ${envs[e]}"))
+  }
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE"
+  runs.push(run_job_env(dir, "held_read", "held_read.read", "${clean} HELD_READ=1 AVANT_GC_VERIFY=1"))
+  run_waves(runs)
+  for e in 0..envs.size {
+    what = "held_read.av"
+    if envs[e].size > 0 {
+      what = "held_read.av under ${envs[e]}"
+    }
+    c.eq_int(runs[e].code, 0, "${what}: exit 0")
+    c.eq_str(log_text("${dir}/held_read.e${e}.out"), "held_read: ok 80 0 bad\n", "${what}: the known stdout")
+  }
+  c.expect(runs[envs.size].code != 0, "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: stops")
+  c.expect(log_text("${dir}/held_read.read.err").contains("is protected"), "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: at a page the verifier holds")
+  c.eq_str(log_text("${dir}/held_read.read.out"), "", "held_read.av, a read through kept addresses after their young collection, under AVANT_GC_VERIFY=1: before it prints")
+}
+
+// heap/reserve_limit.av under an address-space limit (prlimit --as):
+// the heap's default reservation is a quarter of the limit, so 512 MiB
+// runs it; 256 MiB leaves too little for the smallest reservation (256
+// MiB and its side tables), a trap: status 1 and the line, before main.
+// Each run clears the collector's variables (a check mode's own mappings
+// are no part of what this checks). Not under an instrumented runtime,
+// whose shadow needs terabytes of address space.
+fn test_reserve_limit(c: Checks, compiler: String, root: String, dir: String) {
+  if (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0 {
+    c.skip("heap/reserve_limit.av under an address-space limit", "an instrumented runtime's shadow needs terabytes of address space")
+    return
+  }
+  jobs: Array(HJob) = []
+  jobs.push(compile_job_flags("", compiler, "${root}/tests/fixtures/heap/reserve_limit.av", "${dir}/reserve_limit", "${dir}/reserve_limit.log", []))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "reserve_limit.av: compiles")
+  clean = "-u AVANT_NURSERY -u AVANT_YOUNG_MB -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE -u AVANT_HEAP_RESERVE_GB -u AVANT_HEAP_MAX_MB"
+  limits = [536870912, 268435456]
+  runs: Array(HJob) = []
+  for k in 0..limits.size {
+    runs.push(HJob.new("/bin/sh", ["-c", "cd ${dir} && exec env ${clean} prlimit --as=${limits[k]}:${limits[k]} -- ./reserve_limit > reserve_limit.l${k}.out 2> reserve_limit.l${k}.err < /dev/null"], "${dir}/reserve_limit.l${k}.sh.log"))
+  }
+  run_waves(runs)
+  c.eq_int(runs[0].code, 0, "reserve_limit.av under a 512 MiB address-space limit: exit 0")
+  c.eq_str(log_text("${dir}/reserve_limit.l0.out"), "reserve_limit: ok 100000\n", "reserve_limit.av under a 512 MiB address-space limit: the known stdout")
+  c.eq_int(runs[1].code, 1, "reserve_limit.av under a 256 MiB address-space limit: a trap, status 1")
+  c.expect(log_text("${dir}/reserve_limit.l1.err").starts_with("avant runtime: cannot reserve the heap's address range: the system refused 256 MiB"), "reserve_limit.av under a 256 MiB address-space limit: the trap's line")
+  c.eq_str(log_text("${dir}/reserve_limit.l1.out"), "", "reserve_limit.av under a 256 MiB address-space limit: before main")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_gc_checks.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -673,6 +843,11 @@ fn test_main(c: Checks) {
     test_full_poison(c, compiler, avant_test_root(), scratch_dir())
     test_stall_clock(c, compiler, avant_test_root(), scratch_dir())
     test_stress_held(c, compiler, avant_test_root(), scratch_dir())
+    test_poison_data(c, compiler, avant_test_root(), scratch_dir())
+    test_poison_held(c, compiler, avant_test_root(), scratch_dir())
+    test_stress_age(c, compiler, avant_test_root(), scratch_dir())
+    test_held_read(c, compiler, avant_test_root(), scratch_dir())
+    test_reserve_limit(c, compiler, avant_test_root(), scratch_dir())
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

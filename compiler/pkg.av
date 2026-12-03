@@ -125,15 +125,13 @@ pub fn pkg_git_source(git: String, manifest_dir: String): String {
   if git.contains("://") || git.size == 0 || git[0] == 47 {
     return git
   }
-  i = 0
-  while i < git.size {
-    if git[i] == 47 {
+  for c in git.bytes {
+    if c == 47 {
       break
     }
-    if git[i] == 58 {
+    if c == 58 {
       return git
     }
-    i += 1
   }
   base = pkg_abs_dir(manifest_dir)
   rel = git
@@ -166,11 +164,7 @@ pub class PkgFetched {
   pub sha: String = ""
   pub man: PkgManifest
 
-  fn initialize(name: String, source: String, sha: String, man: PkgManifest) {
-    self.name = name
-    self.source = source
-    self.sha = sha
-    self.man = man
+  fn initialize(self.name, self.source, self.sha, self.man) {
   }
 }
 
@@ -183,11 +177,8 @@ pub class PkgFetched {
 // wanted is already in the checkout.
 pub fn pkg_fetch(dir: String, update: Bool): Bool {
   manifest_path = pkg_join(dir, "avant.toml")
-  text = ""
-  if t = fs.read(manifest_path) {
-    text = t
-  } else {
-    diag_puts("avant fetch: cannot read ${manifest_path}")
+  text = fs.read(manifest_path) else e {
+    diag_puts("avant fetch: ${e.message()}")
     return false
   }
   m = pkg_parse_manifest(text, manifest_path)
@@ -256,9 +247,10 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
     }
     // The commit the lockfile already chose, while git and rev are the
     // ones it was fetched with.
-    locked_sha = ""
-    if ent = lock.find(dep.name), ent.git == dep.git && (ent.rev.size == 0 || ent.rev == dep.rev) {
-      locked_sha = ent.sha
+    locked_sha = if ent = lock.find(dep.name), ent.git == dep.git && (ent.rev.size == 0 || ent.rev == dep.rev) {
+      ent.sha
+    } else {
+      ""
     }
     if fs.exists(dest) && !fs.is_dir(pkg_join(dest, ".git")) {
       diag_puts("avant fetch: ${dest} exists and is not a git checkout; move it away, then fetch again")
@@ -302,10 +294,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
       }
     }
     if sha.size == 0 {
-      what = rev
-      if wanted.size > 0 {
-        what = wanted
-      }
+      what = if wanted.size > 0 { wanted } else { rev }
       diag_puts("avant fetch: ${dep.name} has no commit ${what} in ${source}")
       return false
     }
@@ -341,7 +330,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
     }
   }
   lock_path2 = pkg_join(dir, "avant.lock")
-  if e = write_failure(fs.write(lock_path2, pkg_lock_render(resolved))) {
+  _ = fs.write(lock_path2, pkg_lock_render(resolved)) else e {
     diag_puts("avant fetch: ${e.message()}")
     return false
   }
@@ -399,12 +388,9 @@ pub fn pkg_prune(deps_dir: String, fetched: Array(PkgFetched)): Bool {
       puts("note: kept ${path}: no dependency names it and it is not a git checkout; the compiler does not read it")
       continue
     }
-    if text = pkg_status(path, "prune-${e}") {
-      if text.size > 0 {
-        puts("note: kept ${path}: no dependency names it any more, but it has changes git does not have; the compiler does not read it")
-        continue
-      }
-    } else {
+    text = pkg_status(path, "prune-${e}") ?? continue
+    if text.size > 0 {
+      puts("note: kept ${path}: no dependency names it any more, but it has changes git does not have; the compiler does not read it")
       continue
     }
     if fs_remove_tree(path) != 0 {

@@ -257,10 +257,7 @@ pub fn (checker_self: Checker) type_is_visible(name: String, from_mod: String, q
 }
 
 pub fn (checker_self: Checker) lib_is_visible(name: String, from_mod: String): Bool {
-  owner = from_mod
-  if o = checker_self.lib_mod.get(name) {
-    owner = o
-  }
+  owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
   if owner == from_mod {
     return true
   }
@@ -268,6 +265,19 @@ pub fn (checker_self: Checker) lib_is_visible(name: String, from_mod: String): B
     return checker_self.imported_by(from_mod, owner)
   }
   false
+}
+
+// Why a lib block declared in another module is not seen here: not pub,
+// or its module not imported by this one.
+pub fn (checker_self: Checker) lib_hidden_text(name: String): String {
+  owner = ""
+  if o = checker_self.lib_mod.get(name) {
+    owner = o
+  }
+  if v = checker_self.lib_vis.get(name), v == 1 {
+    return "lib ${name} is declared in module ${owner}, which this module does not import; import ${owner}"
+  }
+  "lib ${name} is private to module ${owner}; mark it pub"
 }
 
 pub fn (checker_self: Checker) fn_is_visible(fnn: Function, from_mod: String): Bool {
@@ -479,10 +489,7 @@ pub fn left_prelude_text(name: String): String {
   }
   spelled = moved_io_name(name)
   if spelled.size > 0 {
-    mod = "std.fs"
-    if spelled.starts_with("process.") {
-      mod = "std.process"
-    }
+    mod = if spelled.starts_with("process.") { "std.process" } else { "std.fs" }
     return "${name} is now ${spelled}: import ${mod}"
   }
   ""
@@ -564,10 +571,7 @@ pub fn (checker_self: Checker) fail_ambiguous_call(loc: Location, name: String, 
     defs.push_str("${mods[k]}.${name}")
     calls.push_str("${mods[k]}.${name}()")
   }
-  both = "both"
-  if mods.size > 2 {
-    both = "all"
-  }
+  both = if mods.size > 2 { "all" } else { "both" }
   checker_self.fail(loc, "${plain}: ${defs.to_s()} ${both} match; write ${calls.to_s()}")
 }
 
@@ -575,7 +579,7 @@ pub fn (checker_self: Checker) fail_ambiguous_call(loc: Location, name: String, 
 // a call's candidates, under the name the call wrote.
 pub fn (checker_self: Checker) sigs_text(shown: String, cands: Array(FuncSig)): String {
   b = Buf.new()
-  for k in 0..cands.size {
+  for k, cand in cands {
     if k > 0 {
       if k == cands.size - 1 {
         b.push_str(" and ")
@@ -583,7 +587,7 @@ pub fn (checker_self: Checker) sigs_text(shown: String, cands: Array(FuncSig)): 
         b.push_str(", ")
       }
     }
-    b.push_str(checker_self.sig_text(shown, cands[k]))
+    b.push_str(checker_self.sig_text(shown, cand))
   }
   b.to_s()
 }
@@ -614,7 +618,7 @@ pub fn (checker_self: Checker) fail_ambiguous_method(loc: Location, shown: Strin
   if mods.size > 1 {
     mods.sort (a, b) { str_lt(a, b) }
     defs = Buf.new()
-    for k in 0..mods.size {
+    for k, mod in mods {
       if k > 0 {
         if k == mods.size - 1 {
           defs.push_str(" and ")
@@ -622,7 +626,7 @@ pub fn (checker_self: Checker) fail_ambiguous_method(loc: Location, shown: Strin
           defs.push_str(", ")
         }
       }
-      defs.push_str(mods[k])
+      defs.push_str(mod)
     }
     checker_self.fail(loc, "ambiguous call to ${shown}: the methods of modules ${defs.to_s()} ${checker_self.both_word(mods.size)} match, and a method call cannot name its module; call it from a module that imports only one of them")
     return
@@ -723,10 +727,7 @@ pub fn (checker_self: Checker) clash_message(name: String, from_mod: String): St
     }
   }
   if id = checker_self.lib_names.get(name), checker_self.lib_is_visible(name, from_mod) {
-    owner = from_mod
-    if o = checker_self.lib_mod.get(name) {
-      owner = o
-    }
+    owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
     kinds.push("a lib")
     mods.push(owner)
   }
@@ -788,10 +789,7 @@ pub fn (checker_self: Checker) clash_unqualified(name: String, from_mod: String)
     ti += 1
   }
   if id = checker_self.lib_names.get(name), checker_self.lib_is_visible(name, from_mod) {
-    owner = from_mod
-    if o = checker_self.lib_mod.get(name) {
-      owner = o
-    }
+    owner = if o = checker_self.lib_mod.get(name) { o } else { from_mod }
     origins.push("lib:${owner}")
   }
   fn_mods = Hash(String, Int).new()
@@ -897,7 +895,7 @@ pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
         return false
       }
       if owners.size > 0 && !checker_self.type_is_visible(tn.name, checker_self.current_module, tn.mod_name) {
-        checker_self.fail(tn.loc, "unknown type ${tn.mod_name}.${tn.name}")
+        checker_self.fail(tn.loc, checker_self.qualified_type_text(tn.mod_name, tn.name))
         return false
       }
     } else if owners.size > 0 {
@@ -940,7 +938,7 @@ pub fn (checker_self: Checker) resolve_in_module_core(tn: TypeName): Ty {
     }
     owners = checker_self.mods_of_type(tn.name)
     if owners.size > 0 && !checker_self.type_is_visible(tn.name, checker_self.current_module, tn.mod_name) {
-      checker_self.fail(tn.loc, "unknown type ${tn.mod_name}.${tn.name}")
+      checker_self.fail(tn.loc, checker_self.qualified_type_text(tn.mod_name, tn.name))
       return checker_self.t_int()
     }
   } else {
@@ -985,7 +983,97 @@ pub fn (checker_self: Checker) resolve_value_in_module(tn: TypeName): Ty {
   checker_self.resolver.value_only(ty, tn)
 }
 
-pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Function) {
+// A pub signature's type as written (tn) and resolved (ty): another
+// module's private type may stand in it only through a pub alias of its
+// own module (`pub type HA = Array(Hidden)`, `pub type Hx = Hidden`),
+// which publishes what it names; written by its own name it is refused.
+pub fn (checker_self: Checker) ensure_pub_sig(tn: TypeName?, ty: Ty, loc: Location, fnn: Function) {
+  via: Array(Ty) = []
+  if t = tn {
+    seen: Array(String) = []
+    checker_self.pub_aliases_in(t, fnn, via, seen)
+  }
+  checker_self.ensure_pub_sig_ty(ty, loc, fnn, via)
+}
+
+// The types the pub aliases written in tn name, each resolved in the
+// alias's own module.
+pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: Array(Ty), seen: Array(String)) {
+  saved = checker_self.resolver.scope_mod
+  checker_self.resolver.scope_mod = fnn.mod_name
+  found = checker_self.resolver.find_alias(tn)
+  checker_self.resolver.scope_mod = saved
+  if al = found, al.vis && al.mod_name != fnn.mod_name && tn.args.size == 0 {
+    if g = checker_self.resolver.generic_alias_target(tn) {
+      // A generic alias is resolved with its arguments where it is
+      // used; its arguments are walked below.
+    } else {
+      via.push(checker_self.resolver.resolve_alias(al, tn))
+      checker_self.pull_resolve()
+      return
+    }
+  }
+  if al2 = found, al2.mod_name == fnn.mod_name && tn.args.size == 0 {
+    // The function's own module's alias: what it names, as written there,
+    // each alias once (a recursive one names itself).
+    if seen.has(al2.name) {
+      return
+    }
+    seen.push(al2.name)
+    checker_self.pub_aliases_in(al2.target, fnn, via, seen)
+    return
+  }
+  for a in tn.args {
+    checker_self.pub_aliases_in(a, fnn, via, seen)
+  }
+  for m in tn.members {
+    checker_self.pub_aliases_in(m, fnn, via, seen)
+  }
+  if r = tn.ret {
+    checker_self.pub_aliases_in(r, fnn, via, seen)
+  }
+}
+
+// Whether t appears in one of the types in via (at any depth).
+pub fn ty_named_via(t: Ty, via: Array(Ty)): Bool {
+  for v in via {
+    if ty_mentions(v, t, 0) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn ty_mentions(hay: Ty, t: Ty, depth: Int): Bool {
+  if depth > 32 {
+    return false
+  }
+  if hay.same_as(t) {
+    return true
+  }
+  for m in hay.members {
+    if ty_mentions(m, t, depth + 1) {
+      return true
+    }
+  }
+  for a in hay.ty_args {
+    if ty_mentions(a, t, depth + 1) {
+      return true
+    }
+  }
+  if i = hay.inner, ty_mentions(i, t, depth + 1) {
+    return true
+  }
+  if k = hay.key, ty_mentions(k, t, depth + 1) {
+    return true
+  }
+  if v = hay.val, ty_mentions(v, t, depth + 1) {
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Function, via: Array(Ty)) {
   if !fnn.vis {
     return
   }
@@ -993,7 +1081,7 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
     // A recursive alias is its members, each checked once.
     if ty_walk_enter(ty, wk_pub) {
       for m in ty.members {
-        checker_self.ensure_pub_sig_ty(m, loc, fnn)
+        checker_self.ensure_pub_sig_ty(m, loc, fnn, via)
       }
       ty_walk_leave(ty, wk_pub)
     }
@@ -1016,7 +1104,7 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
     if ty.origin.size > 0 {
       named = ty.origin
       for arg in ty.ty_args {
-        checker_self.ensure_pub_sig_ty(arg, loc, fnn)
+        checker_self.ensure_pub_sig_ty(arg, loc, fnn, via)
       }
     }
     if owner != fnn.mod_name {
@@ -1028,7 +1116,10 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
           vis = flag2
         }
       }
-      if vis != 1 {
+      if vis != 1 && !ty_named_via(ty, via) {
+        // Another module's private type can reach a signature only by a
+        // name of its own module (a pub alias, allowed above); kept as
+        // the stop for a way not seen yet.
         checker_self.fail(loc, "pub signature cannot use private type ${ty.show()}")
       }
     }
@@ -1036,22 +1127,22 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
   }
   if ty.is_array() {
     if elem = ty.inner {
-      checker_self.ensure_pub_sig_ty(elem, loc, fnn)
+      checker_self.ensure_pub_sig_ty(elem, loc, fnn, via)
     }
     return
   }
   if ty.is_hash() {
     if hk = ty.key {
-      checker_self.ensure_pub_sig_ty(hk, loc, fnn)
+      checker_self.ensure_pub_sig_ty(hk, loc, fnn, via)
     }
     if hv = ty.val {
-      checker_self.ensure_pub_sig_ty(hv, loc, fnn)
+      checker_self.ensure_pub_sig_ty(hv, loc, fnn, via)
     }
     return
   }
   if ty.is_ptr() {
     if inner = ty.inner {
-      checker_self.ensure_pub_sig_ty(inner, loc, fnn)
+      checker_self.ensure_pub_sig_ty(inner, loc, fnn, via)
     }
     return
   }
@@ -1073,7 +1164,10 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
           vis = flag2
         }
       }
-      if vis != 1 {
+      if vis != 1 && !ty_named_via(ty, via) {
+        // Another module's private type can reach a signature only by a
+        // name of its own module (a pub alias, allowed above); kept as
+        // the stop for a way not seen yet.
         checker_self.fail(loc, "pub signature cannot use private type ${ty.name}")
       }
     }
@@ -1081,22 +1175,22 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
   }
   if ty.is_join() {
     if jin = ty.inner {
-      checker_self.ensure_pub_sig_ty(jin, loc, fnn)
+      checker_self.ensure_pub_sig_ty(jin, loc, fnn, via)
     }
     return
   }
   if ty.is_union() {
     for mem in ty.members {
-      checker_self.ensure_pub_sig_ty(mem, loc, fnn)
+      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via)
     }
     return
   }
   if ty.is_fn() {
     for mem in ty.members {
-      checker_self.ensure_pub_sig_ty(mem, loc, fnn)
+      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via)
     }
     if r = ty.inner {
-      checker_self.ensure_pub_sig_ty(r, loc, fnn)
+      checker_self.ensure_pub_sig_ty(r, loc, fnn, via)
     }
   }
 }
@@ -1105,8 +1199,20 @@ pub fn (checker_self: Checker) lookup_module_type(mod: String, name: String, loc
   if ty = checker_self.resolver.get_named_in(mod, name), checker_self.type_is_visible(name, checker_self.current_module, mod) {
     return ty
   }
-  checker_self.fail(loc, "unknown type ${mod}.${name}")
+  checker_self.fail(loc, checker_self.qualified_type_text(mod, name))
   nil
+}
+
+// `other.Hidden` that this module cannot see: private to that module, or
+// no type of it.
+pub fn (checker_self: Checker) qualified_type_text(mod: String, name: String): String {
+  for owner in checker_self.mods_of_type(name) {
+    vis = checker_self.type_vis.get(type_slot(owner, name)) ?? 0
+    if (owner == mod || std_last_name(owner) == mod) && vis != 1 {
+      return "type ${name} is private to module ${owner}; mark it pub, or name it through a pub alias of that module (pub type ...)"
+    }
+  }
+  "unknown type ${mod}.${name}"
 }
 
 pub fn (checker_self: Checker) type_from_recv(recv: Expr, loc: Location): Ty? {
@@ -1142,10 +1248,8 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
   }
   saved = checker_self.current_module
   arg_tys: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
-    arg_tys.push(checker_self.check_call_arg(expr.args[i]))
-    i += 1
+  for arg in expr.args {
+    arg_tys.push(checker_self.check_call_arg(arg))
   }
   checker_self.call_mod = mod
   matched = checker_self.match_func(expr.callee, arg_tys, none, expr.loc, checker_self.int_literal_flags(expr.args))
@@ -1212,8 +1316,6 @@ pub fn (checker_self: Checker) check_gc_call(expr: Expr): Ty {
   if expr.callee == "collect" {
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "gc.collect takes no arguments")
-    } else if b = expr.block {
-      checker_self.fail(b.loc, "gc.collect takes no block")
     }
     expr.receiver = nil
     expr.callee = "#gc.collect"
@@ -1286,18 +1388,12 @@ pub fn module_last_name(m: String): String {
 pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
   root = expr
   if root.kind == ex_call {
-    if r = root.receiver {
-      root = r
-    } else {
-      return
-    }
+    r = root.receiver ?? return
+    root = r
   }
   while root.kind == ex_field {
-    if o = root.object {
-      root = o
-    } else {
-      return
-    }
+    o = root.object ?? return
+    root = o
   }
   if root.kind != ex_name || root.type_args.size > 0 || root.ident.size == 0 {
     return
@@ -1329,8 +1425,8 @@ pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
 pub fn moved_io_name(name: String): String {
   olds = ["file_read", "file_write", "dir_list", "file_exists", "dir_exists", "dir_walk", "process_run", "argv", "env_get"]
   news = ["fs.read(path)", "fs.write(path, body)", "fs.list(path)", "fs.exists(path)", "fs.is_dir(path)", "fs.walk(path)", "process.run(program, args)", "process.args()", "process.env(name)"]
-  for i in 0..olds.size {
-    if olds[i] == name {
+  for i, old in olds {
+    if old == name {
       return news[i]
     }
   }

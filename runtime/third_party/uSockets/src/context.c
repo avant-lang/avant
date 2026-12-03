@@ -213,6 +213,11 @@ struct us_socket_context_t *us_create_socket_context(int ssl, struct us_loop_t *
      * context_ext_size will however be modified larger in case of SSL, to hold SSL extensions */
 
     struct us_socket_context_t *context = malloc(sizeof(struct us_socket_context_t) + context_ext_size);
+    /* Avant patch (runtime/third_party/NOTICE.md): NULL when the memory
+     * cannot be had. */
+    if (!context) {
+        return 0;
+    }
     context->loop = loop;
     context->head_sockets = 0;
     context->head_listen_sockets = 0;
@@ -326,6 +331,13 @@ struct us_socket_t *us_socket_context_connect(int ssl, struct us_socket_context_
 
     /* Connect sockets are semi-sockets just like listen sockets */
     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
+    /* Avant patch (runtime/third_party/NOTICE.md): NULL, the descriptor
+     * closed and the poll uncounted, when the memory cannot be had. */
+    if (!p) {
+        context->loop->num_polls--;
+        bsd_close_socket(connect_socket_fd);
+        return 0;
+    }
     us_poll_init(p, connect_socket_fd, POLL_TYPE_SEMI_SOCKET);
     us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE);
 
@@ -355,6 +367,13 @@ struct us_socket_t *us_socket_context_connect_unix(int ssl, struct us_socket_con
 
     /* Connect sockets are semi-sockets just like listen sockets */
     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
+    /* Avant patch (runtime/third_party/NOTICE.md): NULL, the descriptor
+     * closed and the poll uncounted, when the memory cannot be had. */
+    if (!p) {
+        context->loop->num_polls--;
+        bsd_close_socket(connect_socket_fd);
+        return 0;
+    }
     us_poll_init(p, connect_socket_fd, POLL_TYPE_SEMI_SOCKET);
     us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE);
 

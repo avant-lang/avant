@@ -105,8 +105,12 @@ fn (lw: MirLower) sort_scratch_set(s: Int, rc: Bool, ix: Int, v: MOperand) {
 // The comparator on xv and yv (is xv before yv?) into a new Bool local,
 // the code going on after it; -1 when the lowering failed. A `break` or
 // `next` of a block in pipes answers false. In place, the array's freeze
-// is checked after it, before the stores it leads to.
-fn (lw: MirLower) sort_cmp(bl: Block, want: Ty, et: Int, xv: MOperand, yv: MOperand, loc: Location, arr: Int, in_place: Bool): Int {
+// is checked after it, before the stores it leads to, and so is its size
+// (n, read once before the sort; -1 when the checker proved the
+// comparator cannot shrink the array): a comparator that removed elements
+// through another name (a pop, a clear) would leave the sort reading the
+// emptied slots, a null reference among them, so the sort traps there.
+fn (lw: MirLower) sort_cmp(bl: Block, want: Ty, et: Int, xv: MOperand, yv: MOperand, loc: Location, arr: Int, in_place: Bool, n: Int, vck: Bool): Int {
   b = lw.lw_b
   r = b.temp(mt_bool)
   no = b.block()
@@ -131,6 +135,18 @@ fn (lw: MirLower) sort_cmp(bl: Block, want: Ty, et: Int, xv: MOperand, yv: MOper
   if in_place {
     lw.frozen_check(arr, mir_frozen_sort(), loc)
   }
+  if in_place && n >= 0 {
+    cur = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(arr)), 1))))
+    shrunk = lw.tmp(mt_bool, b.rv_cmp(mop_lt, cur, b.copy_local(n)))
+    if vck {
+      if sl = shrunk.place {
+        b.verdict_false(sl.local, "an array a sort's comparator was proven unable to shrink shrank", "the walk proof (compiler/checker/places.av)")
+      }
+      return r
+    }
+    ok = lw.trap_open(shrunk, true)
+    lw.trap_close(ok, "avant_trap_walk", [b.c_i32(4)], loc)
+  }
   r
 }
 
@@ -148,8 +164,10 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   lw.at(e.loc)
   if do_copy {
     c = b.temp(aty)
-    b.call(c, "avant_array_copy", lw.three(b.copy_local(arr), lw.elem_size(aty), lw.buf_tid(aty)))
+    b.call(c, "avant_array_copy", [b.copy_local(arr), lw.elem_size(aty), lw.buf_tid(aty)])
     arr = c
+  } else {
+    lw.walk_reorder_check(arr, mir_frozen_sort(), e.loc)
   }
   in_place = !do_copy
   et = lw.elem_of(aty)
@@ -167,6 +185,19 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
 
   // The state, every index an i32 (an array's size is).
   n = lw.sort_int(b.rv_use(b.copy(b.field(b.deref(b.pl(arr)), 1))))
+  // The size test after each comparison, unless the checker proved the
+  // comparator cannot shrink the array (checker/places.av
+  // note_sort_proof): -1 for none.
+  nck = n
+  vck = false
+  if e.walk_proven {
+    nck = -1
+    if lw.lw_m.verdicts {
+      // The checked mode: the test stays, as a verdict check.
+      nck = n
+      vck = true
+    }
+  }
   nxt = lw.sort_int(b.rv_use(b.c_i32(0)))
   rs = lw.sort_int(b.rv_use(b.c_i32(0)))
   k = lw.sort_int(b.rv_use(b.c_i32(0)))
@@ -293,7 +324,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   // In order while element k is not before element k - 1.
   b.at(asc_head)
   km = lw.sort_int(b.rv_bin(mop_sub, b.copy_local(k), b.c_i32(1)))
-  ra = lw.sort_cmp(bl, want, et, lw.block_elem(arr, aty, k), lw.block_elem(arr, aty, km), e.loc, arr, in_place)
+  ra = lw.sort_cmp(bl, want, et, lw.block_elem(arr, aty, k), lw.block_elem(arr, aty, km), e.loc, arr, in_place, nck, vck)
   if ra < 0 {
     return zero
   }
@@ -311,7 +342,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   lw.sort_if(mop_lt, b.copy_local(k), b.copy_local(n), desc_head, desc_end)
   b.at(desc_head)
   kd = lw.sort_int(b.rv_bin(mop_sub, b.copy_local(k), b.c_i32(1)))
-  rd = lw.sort_cmp(bl, want, et, lw.block_elem(arr, aty, k), lw.block_elem(arr, aty, kd), e.loc, arr, in_place)
+  rd = lw.sort_cmp(bl, want, et, lw.block_elem(arr, aty, k), lw.block_elem(arr, aty, kd), e.loc, arr, in_place, nck, vck)
   if rd < 0 {
     return zero
   }
@@ -364,7 +395,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   b.at(ins_cmp)
   jm = lw.sort_int(b.rv_bin(mop_sub, b.copy_local(j), b.c_i32(1)))
   b.assign(b.pl(y), b.rv_use(lw.block_elem(arr, aty, jm)))
-  ri = lw.sort_cmp(bl, want, et, b.copy_local(v), b.copy_local(y), e.loc, arr, in_place)
+  ri = lw.sort_cmp(bl, want, et, b.copy_local(v), b.copy_local(y), e.loc, arr, in_place, nck, vck)
   if ri < 0 {
     return zero
   }
@@ -468,7 +499,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   // elements at the boundary are in order.
   b.at(merge)
   bm = lw.sort_int(b.rv_bin(mop_sub, b.copy_local(m_mid), b.c_i32(1)))
-  rp = lw.sort_cmp(bl, want, et, lw.block_elem(arr, aty, m_mid), lw.block_elem(arr, aty, bm), e.loc, arr, in_place)
+  rp = lw.sort_cmp(bl, want, et, lw.block_elem(arr, aty, m_mid), lw.block_elem(arr, aty, bm), e.loc, arr, in_place, nck, vck)
   if rp < 0 {
     return zero
   }
@@ -482,7 +513,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   half = lw.sort_int(b.rv_bin(mop_div, b.copy_local(n), b.c_i32(2)))
   sn = lw.tmp(mt_u64, b.rv_cast(b.copy_local(half), mt_u64))
   bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, sn, lw.elem_size(aty)))
-  b.call(s, "avant_alloc", lw.two(bytes, lw.buf_tid(aty)))
+  b.call(s, "avant_alloc", [bytes, lw.buf_tid(aty)])
   b.assign(b.pl(has_s), b.rv_use(b.c_bool(true)))
   b.goto(copy_in)
   // The shorter run into the scratch: the left one merges up from the
@@ -512,7 +543,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   b.at(mloop)
   b.assign(b.pl(x), b.rv_use(lw.block_elem(arr, aty, mj)))
   b.assign(b.pl(y), b.rv_use(lw.sort_scratch_get(s, et, mi)))
-  rm = lw.sort_cmp(bl, want, et, b.copy_local(x), b.copy_local(y), e.loc, arr, in_place)
+  rm = lw.sort_cmp(bl, want, et, b.copy_local(x), b.copy_local(y), e.loc, arr, in_place, nck, vck)
   if rm < 0 {
     return zero
   }
@@ -561,7 +592,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   b.at(dn_loop)
   b.assign(b.pl(x), b.rv_use(lw.block_elem(arr, aty, mj)))
   b.assign(b.pl(y), b.rv_use(lw.sort_scratch_get(s, et, mi)))
-  rn = lw.sort_cmp(bl, want, et, b.copy_local(y), b.copy_local(x), e.loc, arr, in_place)
+  rn = lw.sort_cmp(bl, want, et, b.copy_local(y), b.copy_local(x), e.loc, arr, in_place, nck, vck)
   if rn < 0 {
     return zero
   }

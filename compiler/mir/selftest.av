@@ -130,14 +130,11 @@ fn st_diamond(b: MirBuilder, both: Bool) {
 }
 
 fn st_case(out: Buf, name: String, stage: Int, m: MModule) {
-  sname = "lowered"
-  if stage == mst_final {
-    sname = "final"
-  }
+  sname = if stage == mst_final { "final" } else { "lowered" }
   out.push_str("case ${name} ${sname} ${mir_verify_rules(m, stage)}\n")
   errs = mir_verify(m, stage)
-  for i in 0..errs.size {
-    out.push_str("  ${errs[i]}\n")
+  for err in errs {
+    out.push_str("  ${err}\n")
   }
 }
 
@@ -435,6 +432,37 @@ fn st_rejecting(out: Buf) {
   b.call(0, "avant_alloc", st_two(b.c_u64(6), b.c_u32(0)))
   b.ret()
   st_case(out, "v21_partial_element", lo, b.module)
+
+  // V22: a slot live across a collecting call, then a blocking window:
+  // passed to C through a plain copy made before begin, it verifies; read
+  // inside the window, or with a window that does not close, it does not.
+  for form in 0..3 {
+    b = st_base(false)
+    st_fn(b, "f", st_tys(-1, -1), vd, mfk_frame)
+    l1 = b.local(mt_str, "")
+    b.set_slot(l1)
+    b.assign(b.pl(l1), b.rv_zero())
+    b.gc_enter()
+    b.gc_roots(st_ints(l1, -1))
+    b.call(l1, "av.t/mk", st_none())
+    b.call(-1, "av.t/churn", st_none())
+    l2 = b.local(mt_str, "")
+    b.assign(b.pl(l2), b.rv_use(b.copy_local(l1)))
+    b.call(-1, "avant_blocking_begin", st_none())
+    arg = b.copy_local(l2)
+    if form == 1 {
+      arg = b.copy_local(l1)
+    }
+    b.call(-1, "printf", st_two(b.str_const("%s\n"), arg))
+    if form != 2 {
+      b.call(-1, "avant_blocking_end", st_none())
+    }
+    b.call(-1, "av.t/use", st_one(b.copy_local(l1)))
+    b.gc_leave()
+    b.ret()
+    names = ["ok_blocking_window", "v22_slot_in_window", "v22_window_open"]
+    st_case(out, names[form], fi, b.module)
+  }
 }
 
 // The accepting cases that verify at both stages, by name (also what
@@ -545,13 +573,10 @@ fn st_pass_report(out: Buf, name: String, m: MModule, first: Int) {
   mir_gc_passes(m)
   for i in first..m.funcs.size {
     f = m.funcs[i]
-    kind = "frame"
-    if f.kind == mfk_leaf {
-      kind = "leaf"
-    }
+    kind = if f.kind == mfk_leaf { "leaf" } else { "frame" }
     sl = Buf.new()
-    for k in 0..f.locals.size {
-      if f.valid_local(k) && f.locals[k].slot {
+    for k, local in f.locals {
+      if f.valid_local(k) && local.slot {
         sl.push_str(" _${k}")
       }
     }
@@ -622,10 +647,7 @@ fn st_passes(out: Buf) {
     st_fn(b, "d", st_tys(-1, -1), vd, un)
     b.call(-1, "av.t/churn", st_none())
     b.ret()
-    name = "pass_leaves"
-    if sh == 1 {
-      name = "pass_leaves_shared"
-    }
+    name = if sh == 1 { "pass_leaves_shared" } else { "pass_leaves" }
     st_pass_report(out, name, b.module, first)
   }
 }
@@ -648,13 +670,11 @@ fn st_fill(b: MirBuilder, n: Int, ty: Int) {
 // blk.stmts with st inserted before index at.
 fn st_insert(blk: MBlock, at: Int, st: MStmt) {
   xs: Array(MStmt) = []
-  i = 0
-  while i < blk.stmts.size {
+  for i, stmt in blk.stmts {
     if i == at {
       xs.push(st)
     }
-    xs.push(blk.stmts[i])
-    i += 1
+    xs.push(stmt)
   }
   if at >= blk.stmts.size {
     xs.push(st)
@@ -664,8 +684,8 @@ fn st_insert(blk: MBlock, at: Int, st: MStmt) {
 
 // The index of the first call to callee in blk, or -1.
 fn st_find_call(blk: MBlock, callee: String): Int {
-  for i in 0..blk.stmts.size {
-    if blk.stmts[i].kind == msk_call && blk.stmts[i].callee == callee {
+  for i, stmt in blk.stmts {
+    if stmt.kind == msk_call && stmt.callee == callee {
       return i
     }
   }
@@ -898,10 +918,9 @@ fn st_wide(out: Buf) {
   f = m.funcs[first]
   f.locals[1].slot = false
   blk = f.blocks[0]
-  for i in 0..blk.stmts.size {
-    if blk.stmts[i].kind == msk_gc_roots {
-      none: Array(Int) = []
-      blk.stmts[i].locals = none
+  for stmt in blk.stmts {
+    if stmt.kind == msk_gc_roots {
+      stmt.locals = []
     }
   }
   st_case(out, "slot_dropped_after_passes", fi, m)

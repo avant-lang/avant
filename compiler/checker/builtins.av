@@ -32,10 +32,6 @@ pub fn (checker_self: Checker) expect_no_args(expr: Expr, ret: Ty, message: Stri
 }
 
 pub fn (checker_self: Checker) check_float_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "Float64.${expr.callee} does not take a block")
-    return checker_self.t_float()
-  }
   if float_math_unary(expr.callee).size > 0 {
     return checker_self.expect_no_args(expr, checker_self.t_float(), "Float64.${expr.callee} takes no arguments")
   }
@@ -65,10 +61,6 @@ pub fn (checker_self: Checker) check_float_method(expr: Expr): Ty {
 }
 
 pub fn (checker_self: Checker) check_int_method(expr: Expr, object: Ty): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${object.show()}.${expr.callee} does not take a block")
-    return object
-  }
   if expr.callee == "to_f" {
     return checker_self.expect_no_args(expr, checker_self.t_float(), "${object.show()}.to_f takes no arguments")
   }
@@ -98,10 +90,6 @@ pub fn (checker_self: Checker) check_int_method(expr: Expr, object: Ty): Ty {
 }
 
 pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "Bytes.${expr.callee} does not take a block")
-    return checker_self.t_bytes()
-  }
   if expr.callee == "get" {
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "get takes one Int")
@@ -109,7 +97,7 @@ pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
     }
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !got.is_int() {
-      checker_self.fail(expr.args[0].loc, "get index must be Int")
+      checker_self.fail(expr.args[0].loc, "the index of get must be Int, got ${got.show()}")
     }
     return ty_nilable(checker_self.t_int())
   }
@@ -152,10 +140,6 @@ pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
 }
 
 pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "String.${expr.callee} does not take a block")
-    return checker_self.t_string()
-  }
   if expr.callee == "split" {
     if expr.args.size != 1 && expr.args.size != 2 {
       checker_self.fail(expr.loc, "split takes a String separator and an optional limit, split(sep, limit)")
@@ -286,7 +270,7 @@ pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
     }
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !got.is_int() {
-      checker_self.fail(expr.args[0].loc, "get index must be Int")
+      checker_self.fail(expr.args[0].loc, "the index of get must be Int, got ${got.show()}")
     }
     return ty_nilable(checker_self.t_int())
   }
@@ -295,10 +279,6 @@ pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
 }
 
 pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "Buf.${expr.callee} does not take a block")
-    return checker_self.t_void()
-  }
   if expr.callee == "push_bytes" {
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "push_bytes takes one Bytes")
@@ -320,7 +300,7 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
     }
     bty = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !bty.is_int() {
-      checker_self.fail(expr.args[0].loc, "byte must be Int")
+      checker_self.fail(expr.args[0].loc, "push_byte expects an Int byte, got ${bty.show()}")
     }
     return checker_self.t_void()
   }
@@ -337,21 +317,19 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
   }
   if expr.callee == "push_slice" {
     if expr.args.size != 3 {
-      checker_self.fail(expr.loc, "push_slice takes string, start, stop")
+      checker_self.fail(expr.loc, "push_slice takes a String, a start and a stop: push_slice(s, start, stop)")
       return checker_self.t_void()
     }
     s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
     if !ty_assignable(s, checker_self.t_string()) {
-      checker_self.fail(expr.args[0].loc, "push_slice expects String")
+      checker_self.fail(expr.args[0].loc, "push_slice expects a String, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     stop = checker_self.check_expr_as(expr.args[2], checker_self.t_int())
-    if start.is_int() {
-      if !stop.is_int() {
-        checker_self.fail(expr.loc, "start and stop must be Int")
-      }
-    } else {
-      checker_self.fail(expr.loc, "start and stop must be Int")
+    if !start.is_int() {
+      checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")
+    } else if !stop.is_int() {
+      checker_self.fail(expr.args[2].loc, "the stop of ${expr.callee} must be Int, got ${stop.show()}")
     }
     return checker_self.t_void()
   }
@@ -362,14 +340,14 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
     }
     v = checker_self.check_expr(expr.args[0])
     if !v.is_numeric() {
-      checker_self.fail(expr.args[0].loc, "push_fmt_f expects Float64")
+      checker_self.fail(expr.args[0].loc, "push_fmt_f expects a number, got ${v.show()}")
     }
     if !v.is_float() {
       expr.args[0].ty = checker_self.t_float()
     }
     prec = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     if !prec.is_int() {
-      checker_self.fail(expr.args[1].loc, "precision must be Int")
+      checker_self.fail(expr.args[1].loc, "the precision of ${expr.callee} must be Int, got ${prec.show()}")
     }
     return checker_self.t_void()
   }
@@ -377,17 +355,6 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
     // The interpolation into a Buf is the same single call.
     checker_self.fail(expr.loc, "push_fmt_i is gone: write b.push_str(\"\${n}\")")
     return checker_self.t_void()
-  }
-  if expr.callee == "starts_with" {
-    if expr.args.size != 1 {
-      checker_self.fail(expr.loc, "starts_with takes one String")
-      return checker_self.t_bool()
-    }
-    s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
-    if !ty_assignable(s, checker_self.t_string()) {
-      checker_self.fail(expr.args[0].loc, "starts_with expects String")
-    }
-    return checker_self.t_bool()
   }
   if expr.callee == "to_s" {
     return checker_self.expect_no_args(expr, checker_self.t_string(), "to_s takes no arguments")
@@ -402,7 +369,7 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
     }
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !got.is_int() {
-      checker_self.fail(expr.args[0].loc, "get index must be Int")
+      checker_self.fail(expr.args[0].loc, "the index of get must be Int, got ${got.show()}")
     }
     return ty_nilable(checker_self.t_int())
   }
@@ -419,10 +386,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ordered
   }
   if expr.callee == "push" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "push does not take a block")
-      return checker_self.t_void()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "push takes one argument")
       return checker_self.t_void()
@@ -436,13 +399,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_void()
   }
   if expr.callee == "pop" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "pop does not take a block")
-      if e = array.inner {
-        return e
-      }
-      return checker_self.t_int()
-    }
     if expr.args.size == 0 {
       // The last element, removed, or nil when the array is empty.
       if e = array.inner {
@@ -474,6 +430,9 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.push_scope()
         checker_self.bind_walk_param(expr, b, array, e)
         checker_self.check_walk_body(b, "each")
+        if !checker_self.has_err() {
+          checker_self.note_block_walk_proof(expr, b, array, e)
+        }
         checker_self.pop_scope()
         checker_self.loop_depth -= 1
         checker_self.end_places(saved_places)
@@ -506,6 +465,9 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.loop_depth += 1
         bt = checker_self.check_walk_value(b, "sort", checker_self.t_bool())
         checker_self.loop_depth -= 1
+        if !checker_self.has_err() {
+          checker_self.note_sort_proof(expr, b, array)
+        }
         checker_self.pop_scope()
         checker_self.end_for_vars(saved_for)
         if !bt.is_bool() {
@@ -564,19 +526,11 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_array(checker_self.t_int())
   }
   if expr.callee == "reverse" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "reverse does not take a block")
-      return checker_self.t_void()
-    }
     return checker_self.expect_no_args(expr, checker_self.t_void(), "reverse takes no arguments")
   }
   // `has` is the membership test of every collection.
   if expr.callee == "has" {
     member = expr.callee
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${member} does not take a block")
-      return checker_self.t_bool()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "${member} takes one argument")
       return checker_self.t_bool()
@@ -584,7 +538,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     if e = array.inner {
       got = checker_self.check_expr_as(expr.args[0], e)
       if !ty_assignable(got, e) {
-        checker_self.fail(expr.args[0].loc, "${member} expects ${e.show()}")
+        checker_self.fail(expr.args[0].loc, "${member} expects ${e.show()}, got ${got.show()}")
         return checker_self.t_bool()
       }
       checker_self.search_by_eq(expr, e)
@@ -611,6 +565,9 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.loop_depth += 1
         bt = checker_self.check_walk_value(b, pred_name, checker_self.t_bool())
         checker_self.loop_depth -= 1
+        if !checker_self.has_err() {
+          checker_self.note_block_walk_proof(expr, b, array, e)
+        }
         checker_self.pop_scope()
         checker_self.end_places(saved_places)
         checker_self.end_plain_walks(saved_walks)
@@ -636,7 +593,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     if e = array.inner {
       got = checker_self.check_expr_as(expr.args[0], e)
       if !ty_assignable(got, e) {
-        checker_self.fail(expr.args[0].loc, "index_of expects ${e.show()}")
+        checker_self.fail(expr.args[0].loc, "index_of expects ${e.show()}, got ${got.show()}")
         return ty_nilable(checker_self.t_int())
       }
       if expr.args.size == 2 {
@@ -653,10 +610,6 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "last_index_of" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "last_index_of does not take a block")
-      return ty_nilable(checker_self.t_int())
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "last_index_of takes one value")
       return ty_nilable(checker_self.t_int())
@@ -664,7 +617,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     if e = array.inner {
       got = checker_self.check_expr_as(expr.args[0], e)
       if !ty_assignable(got, e) {
-        checker_self.fail(expr.args[0].loc, "last_index_of expects ${e.show()}")
+        checker_self.fail(expr.args[0].loc, "last_index_of expects ${e.show()}, got ${got.show()}")
         return ty_nilable(checker_self.t_int())
       }
       checker_self.search_array_from(expr, e)
@@ -672,59 +625,26 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "min" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "min does not take a block")
-      if e = array.inner {
-        return ty_nilable(e)
-      }
-      return ty_nilable(checker_self.t_int())
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "min takes no arguments")
     }
     if e = array.inner {
-      if checker_self.is_ordered_ty(e) {
-        if e.is_bool() {
-          checker_self.fail(expr.loc, "Array.min needs an ordered element type")
-        }
-      } else {
-        checker_self.fail(expr.loc, "Array.min needs an ordered element type")
-      }
+      checker_self.check_min_max_elem(expr.loc, "min", e)
       return ty_nilable(e)
     }
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "max" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "max does not take a block")
-      if e = array.inner {
-        return ty_nilable(e)
-      }
-      return ty_nilable(checker_self.t_int())
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "max takes no arguments")
     }
     if e = array.inner {
-      if checker_self.is_ordered_ty(e) {
-        if e.is_bool() {
-          checker_self.fail(expr.loc, "Array.max needs an ordered element type")
-        }
-      } else {
-        checker_self.fail(expr.loc, "Array.max needs an ordered element type")
-      }
+      checker_self.check_min_max_elem(expr.loc, "max", e)
       return ty_nilable(e)
     }
     return ty_nilable(checker_self.t_int())
   }
   if expr.callee == "sum" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "sum does not take a block")
-      if e = array.inner {
-        return e
-      }
-      return checker_self.t_int()
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "sum takes no arguments")
     }
@@ -738,17 +658,9 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_int()
   }
   if expr.callee == "clear" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "clear does not take a block")
-      return checker_self.t_void()
-    }
     return checker_self.expect_no_args(expr, checker_self.t_void(), "clear takes no arguments")
   }
   if expr.callee == "fill" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "fill does not take a block")
-      return checker_self.t_void()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "fill takes one argument")
       return checker_self.t_void()
@@ -774,28 +686,17 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     return checker_self.t_void()
   }
   if expr.callee == "reserve" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "reserve does not take a block")
-      return checker_self.t_void()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "reserve takes one Int")
       return checker_self.t_void()
     }
     n = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !n.is_int() {
-      checker_self.fail(expr.args[0].loc, "reserve expects Int")
+      checker_self.fail(expr.args[0].loc, "reserve expects Int, got ${n.show()}")
     }
     return checker_self.t_void()
   }
   if expr.callee == "get" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "get does not take a block")
-      if e = array.inner {
-        return ty_nilable(e)
-      }
-      return checker_self.t_int()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "get takes one Int")
       if e = array.inner {
@@ -805,7 +706,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     }
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !got.is_int() {
-      checker_self.fail(expr.args[0].loc, "get index must be Int")
+      checker_self.fail(expr.args[0].loc, "the index of get must be Int, got ${got.show()}")
     }
     if e = array.inner {
       return ty_nilable(e)
@@ -845,74 +746,71 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
       checker_self.fail(b.loc, "parallel takes a lambda of one parameter: xs.parallel (x) { ... }")
       return ty_array(checker_self.t_int())
     }
-    if e = array.inner {
-      // Each body gets its element, so an element type that cannot cross
-      // to another task (a class, a Hash, a fn, an Array of those) would
-      // put one mutable object in two bodies when the array holds it
-      // twice, or two elements reach it: the
-      // receiver obeys spawn's and send's rule for what crosses.
-      if !checker_self.copyable_for_spawn(e) {
-        checker_self.fail(expr.loc, ".parallel cannot run over an ${array.show()}: its elements (${e.show()}) cannot cross to another task, and two bodies would share one object when the array holds it twice; a mutable object reaches another task only inside a Mutex")
-        return ty_array(checker_self.t_int())
-      }
-      saved_for = checker_self.for_names.size
-      checker_self.refuse_block_param_outer(b, "parallel")
-      checker_self.push_scope()
-      checker_self.bind(b.params[0], e)
-      checker_self.note_for_var(b.params[0], 9)
-      checker_self.in_task += 1
-      saved_loops = checker_self.loop_depth
-      checker_self.loop_depth = 0
-      saved_try = checker_self.try_in
-      checker_self.try_in = "a parallel block"
-      saved_fails = checker_self.spawn_fails
-      checker_self.spawn_fails = []
-      saved_ph = checker_self.pending_handles
-      saved_pa = checker_self.pending_arrays
-      checker_self.pending_handles = []
-      checker_self.pending_arrays = []
-      result = checker_self.t_int()
-      if b.paren {
-        s = checker_self.inline_enter(b, "parallel", checker_self.inline_result(b))
-        want = checker_self.return_type
-        result = checker_self.check_block_value(b)
-        checker_self.inline_leave(s)
-        if !want.is_var() && !checker_self.has_err() {
-          if !ty_assignable(result, want) {
-            checker_self.fail(b.body[b.body.size - 1].loc, "the lambda's result is ${want.show()}, its last expression ${result.show()}")
-          }
-          result = want
-        }
-      } else {
-        result = checker_self.check_block_value(b)
-      }
-      checker_self.pending_handles = saved_ph
-      checker_self.pending_arrays = saved_pa
-      fails = checker_self.spawn_fails
-      checker_self.spawn_fails = saved_fails
-      checker_self.try_in = saved_try
-      if fails.size > 0 && !checker_self.has_err() {
-        // A `?` in the body: that element is the failure.
-        parts: Array(Ty) = []
-        parts.push(result)
-        parts.concat(fails)
-        result = ty_union_build(parts)
-      }
-      checker_self.loop_depth = saved_loops
-      checker_self.in_task -= 1
-      checker_self.pop_scope()
-      checker_self.end_for_vars(saved_for)
-      saved_pp = checker_self.par_param
-      saved_pt = checker_self.par_param_ty
-      checker_self.par_param = b.params[0]
-      checker_self.par_param_ty = e
-      checker_self.collect_spawn_captures(expr, b.body)
-      checker_self.par_param = saved_pp
-      checker_self.par_param_ty = saved_pt
-      return ty_array(result)
+    e = array.inner ?? checker_self.t_int()
+    // Each body gets its element, so an element type that cannot cross
+    // to another task (a class, a Hash, a fn, an Array of those) would
+    // put one mutable object in two bodies when the array holds it
+    // twice, or two elements reach it: the
+    // receiver obeys spawn's and send's rule for what crosses.
+    if !checker_self.copyable_for_spawn(e) {
+      checker_self.fail(expr.loc, ".parallel cannot run over an ${array.show()}: its elements (${e.show()}) cannot cross to another task, and two bodies would share one object when the array holds it twice; a mutable object reaches another task only inside a Mutex")
+      return ty_array(checker_self.t_int())
     }
-    checker_self.fail(expr.loc, "parallel needs an element type")
-    return ty_array(checker_self.t_int())
+    saved_for = checker_self.for_names.size
+    checker_self.refuse_block_param_outer(b, "parallel")
+    checker_self.push_scope()
+    checker_self.bind(b.params[0], e)
+    checker_self.note_for_var(b.params[0], 9)
+    checker_self.in_task += 1
+    saved_loops = checker_self.loop_depth
+    checker_self.loop_depth = 0
+    saved_try = checker_self.try_in
+    checker_self.try_in = "a parallel block"
+    saved_fails = checker_self.spawn_fails
+    checker_self.spawn_fails = []
+    saved_ph = checker_self.pending_handles
+    saved_pa = checker_self.pending_arrays
+    checker_self.pending_handles = []
+    checker_self.pending_arrays = []
+    result = checker_self.t_int()
+    if b.paren {
+      s = checker_self.inline_enter(b, "parallel", checker_self.inline_result(b))
+      want = checker_self.return_type
+      result = checker_self.check_block_value(b)
+      checker_self.inline_leave(s)
+      if !want.is_var() && !checker_self.has_err() {
+        if !ty_assignable(result, want) {
+          checker_self.fail(b.body[b.body.size - 1].loc, "the lambda's result is ${want.show()}, its last expression ${result.show()}")
+        }
+        result = want
+      }
+    } else {
+      result = checker_self.check_block_value(b)
+    }
+    checker_self.pending_handles = saved_ph
+    checker_self.pending_arrays = saved_pa
+    fails = checker_self.spawn_fails
+    checker_self.spawn_fails = saved_fails
+    checker_self.try_in = saved_try
+    if fails.size > 0 && !checker_self.has_err() {
+      // A `?` in the body: that element is the failure.
+      parts: Array(Ty) = []
+      parts.push(result)
+      parts.concat(fails)
+      result = ty_union_build(parts)
+    }
+    checker_self.loop_depth = saved_loops
+    checker_self.in_task -= 1
+    checker_self.pop_scope()
+    checker_self.end_for_vars(saved_for)
+    saved_pp = checker_self.par_param
+    saved_pt = checker_self.par_param_ty
+    checker_self.par_param = b.params[0]
+    checker_self.par_param_ty = e
+    checker_self.collect_spawn_captures(expr, b.body)
+    checker_self.par_param = saved_pp
+    checker_self.par_param_ty = saved_pt
+    return ty_array(result)
   }
   checker_self.fail(expr.loc, "parallel needs a block")
   ty_array(checker_self.t_int())
@@ -933,10 +831,6 @@ pub fn (checker_self: Checker) check_set_method(expr: Expr, set: Ty): Ty {
       checker_self.fail(expr.loc, "${c} takes one element")
       return checker_self.t_bool()
     }
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${c} takes one element")
-      return checker_self.t_bool()
-    }
     got = checker_self.check_expr_as(expr.args[0], elem)
     if !ty_assignable(got, elem) {
       checker_self.fail(expr.args[0].loc, "the element must be ${elem.show()}, got ${got.show()}")
@@ -945,8 +839,6 @@ pub fn (checker_self: Checker) check_set_method(expr: Expr, set: Ty): Ty {
   }
   if c == "values" || c == "clear" {
     if expr.args.size != 0 {
-      checker_self.fail(expr.loc, "${c} takes no arguments")
-    } else if b = expr.block {
       checker_self.fail(expr.loc, "${c} takes no arguments")
     }
     if c == "clear" {
@@ -1000,9 +892,6 @@ pub fn (checker_self: Checker) check_set_method(expr: Expr, set: Ty): Ty {
 pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   if expr.callee == "keys" {
     if expr.args.size == 0 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "keys takes no arguments")
-      }
       if k = hash.key {
         return ty_array(k)
       }
@@ -1016,9 +905,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   }
   if expr.callee == "values" {
     if expr.args.size == 0 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "values takes no arguments")
-      }
       if v = hash.val {
         return ty_array(v)
       }
@@ -1033,10 +919,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   // `has`, the one membership test of every collection.
   if expr.callee == "has" {
     if expr.args.size == 1 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "${expr.callee} takes one key")
-        return checker_self.t_bool()
-      }
     } else {
       checker_self.fail(expr.loc, "${expr.callee} takes one key")
       return checker_self.t_bool()
@@ -1054,7 +936,7 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
     // probe (the lookup's found flag chooses the value or d).
     checker_self.fail(expr.loc, "Hash has no get_or: write h[k] ?? default, the value or default when the key is missing")
     for a in expr.args {
-      dummy = checker_self.check_expr(a)
+      checker_self.check_expr(a)
     }
     if v = hash.val {
       return v
@@ -1063,10 +945,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   }
   if expr.callee == "inc" {
     if expr.args.size == 1 || expr.args.size == 2 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "inc takes key and optional amount")
-        return checker_self.t_int()
-      }
     } else {
       checker_self.fail(expr.loc, "inc takes key and optional amount")
       return checker_self.t_int()
@@ -1129,10 +1007,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   }
   if expr.callee == "clear" {
     if expr.args.size == 0 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "clear takes no arguments")
-        return checker_self.t_void()
-      }
       return checker_self.t_void()
     }
     checker_self.fail(expr.loc, "clear takes no arguments")
@@ -1140,10 +1014,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   }
   if expr.callee == "get" {
     if expr.args.size == 1 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "get takes one key")
-        return checker_self.t_int()
-      }
     } else {
       checker_self.fail(expr.loc, "get takes one key")
       return checker_self.t_int()
@@ -1166,10 +1036,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
       gone = ty_nilable(v)
     }
     if expr.args.size == 1 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "delete takes one key")
-        return gone
-      }
     } else {
       checker_self.fail(expr.loc, "delete takes one key")
       return gone
@@ -1184,12 +1050,8 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   }
   if expr.callee == "get_slice" {
     if expr.args.size == 3 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "get_slice takes string, start, stop")
-        return checker_self.t_int()
-      }
     } else {
-      checker_self.fail(expr.loc, "get_slice takes string, start, stop")
+      checker_self.fail(expr.loc, "get_slice takes a String, a start and a stop: get_slice(s, start, stop)")
       return checker_self.t_int()
     }
     ok = false
@@ -1201,16 +1063,14 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
     }
     s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
     if !ty_assignable(s, checker_self.t_string()) {
-      checker_self.fail(expr.args[0].loc, "get_slice expects String")
+      checker_self.fail(expr.args[0].loc, "get_slice expects a String, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     stop = checker_self.check_expr_as(expr.args[2], checker_self.t_int())
-    if start.is_int() {
-      if !stop.is_int() {
-        checker_self.fail(expr.loc, "start and stop must be Int")
-      }
-    } else {
-      checker_self.fail(expr.loc, "start and stop must be Int")
+    if !start.is_int() {
+      checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")
+    } else if !stop.is_int() {
+      checker_self.fail(expr.args[2].loc, "the stop of ${expr.callee} must be Int, got ${stop.show()}")
     }
     if v = hash.val {
       return ty_nilable(v)
@@ -1219,10 +1079,6 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   }
   if expr.callee == "get_concat" {
     if expr.args.size == 2 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "get_concat takes two Strings")
-        return ty_nilable(checker_self.t_int())
-      }
     } else {
       checker_self.fail(expr.loc, "get_concat takes two Strings")
       return ty_nilable(checker_self.t_int())
@@ -1236,12 +1092,10 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
     }
     a = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
     bstr = checker_self.check_expr_as(expr.args[1], checker_self.t_string())
-    if ty_assignable(a, checker_self.t_string()) {
-      if !ty_assignable(bstr, checker_self.t_string()) {
-        checker_self.fail(expr.loc, "get_concat expects String keys")
-      }
-    } else {
-      checker_self.fail(expr.loc, "get_concat expects String keys")
+    if !ty_assignable(a, checker_self.t_string()) {
+      checker_self.fail(expr.args[0].loc, "get_concat expects two Strings, the halves of a key, got ${a.show()}")
+    } else if !ty_assignable(bstr, checker_self.t_string()) {
+      checker_self.fail(expr.args[1].loc, "get_concat expects two Strings, the halves of a key, got ${bstr.show()}")
     }
     return ty_nilable(checker_self.t_int())
   }
@@ -1257,34 +1111,9 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
   checker_self.t_int()
 }
 
-pub fn (checker_self: Checker) check_buf_string(expr: Expr): Ty {
-  if expr.args.size == 2 {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${expr.callee} takes Buf and String")
-      return checker_self.t_void()
-    }
-  } else {
-    checker_self.fail(expr.loc, "${expr.callee} takes Buf and String")
-    return checker_self.t_void()
-  }
-  buf = checker_self.check_expr(expr.args[0])
-  if !buf.is_buf() {
-    checker_self.fail(expr.args[0].loc, "${expr.callee} expects Buf")
-  }
-  s = checker_self.check_expr_as(expr.args[1], checker_self.t_string())
-  if !ty_assignable(s, checker_self.t_string()) {
-    checker_self.fail(expr.args[1].loc, "${expr.callee} expects String")
-  }
-  checker_self.t_void()
-}
-
 pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
   if expr.callee == "now_us" {
     if expr.args.size == 0 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "now_us takes no arguments")
-        return checker_self.t_int()
-      }
       return checker_self.t_int()
     }
     checker_self.fail(expr.loc, "now_us takes no arguments")
@@ -1292,10 +1121,6 @@ pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
   }
   if expr.callee == "repeat_byte" {
     if expr.args.size == 2 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "repeat_byte takes a byte and a count")
-        return checker_self.t_string()
-      }
     } else {
       checker_self.fail(expr.loc, "repeat_byte takes a byte and a count")
       return checker_self.t_string()
@@ -1316,74 +1141,42 @@ pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
   }
   if expr.callee == "fmt_float" {
     if expr.args.size == 2 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "fmt_float takes Float64 and Int")
-        return checker_self.t_string()
-      }
     } else {
       checker_self.fail(expr.loc, "fmt_float takes Float64 and Int")
       return checker_self.t_string()
     }
     got = checker_self.check_expr(expr.args[0])
     if !got.is_numeric() {
-      checker_self.fail(expr.args[0].loc, "fmt_float expects Float64")
+      checker_self.fail(expr.args[0].loc, "fmt_float expects a number, got ${got.show()}")
     }
     if !got.is_float() {
       expr.args[0].ty = checker_self.t_float()
     }
     prec = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     if !prec.is_int() {
-      checker_self.fail(expr.args[1].loc, "precision must be Int")
+      checker_self.fail(expr.args[1].loc, "the precision of ${expr.callee} must be Int, got ${prec.show()}")
     }
     return checker_self.t_string()
   }
   if expr.callee == "str_to_f_slice" {
     if expr.args.size == 3 {
-      if b = expr.block {
-        checker_self.fail(expr.loc, "str_to_f_slice takes String, start, stop")
-        return ty_nilable(checker_self.t_float())
-      }
     } else {
       checker_self.fail(expr.loc, "str_to_f_slice takes String, start, stop")
       return ty_nilable(checker_self.t_float())
     }
     s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
     if !ty_assignable(s, checker_self.t_string()) {
-      checker_self.fail(expr.args[0].loc, "str_to_f_slice expects String")
+      checker_self.fail(expr.args[0].loc, "str_to_f_slice expects a String, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     stop = checker_self.check_expr_as(expr.args[2], checker_self.t_int())
-    if start.is_int() {
-      if !stop.is_int() {
-        checker_self.fail(expr.loc, "start and stop must be Int")
-      }
-    } else {
-      checker_self.fail(expr.loc, "start and stop must be Int")
+    if !start.is_int() {
+      checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")
+    } else if !stop.is_int() {
+      checker_self.fail(expr.args[2].loc, "the stop of ${expr.callee} must be Int, got ${stop.show()}")
     }
     return ty_nilable(checker_self.t_float())
   }
   nil
 }
 
-pub fn (checker_self: Checker) check_i32_bytes_to_str(expr: Expr): Ty {
-  if expr.args.size == 1 {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "bytes_to_str takes Array(Int)")
-      return checker_self.t_string()
-    }
-  } else {
-    checker_self.fail(expr.loc, "bytes_to_str takes Array(Int)")
-    return checker_self.t_string()
-  }
-  got = checker_self.check_expr(expr.args[0])
-  ok = false
-  if got.is_array() {
-    if e = got.inner, e.is_int() {
-      ok = true
-    }
-  }
-  if !ok {
-    checker_self.fail(expr.args[0].loc, "bytes_to_str expects Array(Int)")
-  }
-  checker_self.t_string()
-}

@@ -18,8 +18,8 @@ pub fn (checker_self: Checker) fn_compatible(got: Ty, want: Ty): Bool {
     if want.members.size != got.members.size {
       return false
     }
-    for i in 0..want.members.size {
-      if !want.members[i].is_var() && !want.members[i].same_as(got.members[i]) {
+    for i, member in want.members {
+      if !member.is_var() && !member.same_as(got.members[i]) {
         return false
       }
     }
@@ -67,56 +67,16 @@ pub fn (checker_self: Checker) ann_present(ann: TypeName): Bool {
   ann.name.size > 0
 }
 
-pub fn (checker_self: Checker) ty_has_var(ty: Ty): Bool {
-  if ty.is_var() {
-    return true
-  }
-  for ty_arg in ty.ty_args {
-    if checker_self.ty_has_var(ty_arg) {
-      return true
-    }
-  }
-  if ty.is_array() {
-    if e = ty.inner {
-      return checker_self.ty_has_var(e)
-    }
-  }
-  if ty.is_ptr() {
-    if e = ty.inner {
-      return checker_self.ty_has_var(e)
-    }
-  }
-  if ty.is_hash() {
-    if k = ty.key, checker_self.ty_has_var(k) {
-      return true
-    }
-    if v = ty.val {
-      return checker_self.ty_has_var(v)
-    }
-  }
-  if ty.is_fn() {
-    for mem in ty.members {
-      if checker_self.ty_has_var(mem) {
-        return true
-      }
-    }
-    if r = ty.inner {
-      return checker_self.ty_has_var(r)
-    }
-  }
-  false
-}
-
 pub fn (checker_self: Checker) fn_param_needs_type(ty: Ty): Bool {
   if ty.is_fn() {
     for mem in ty.members {
-      if checker_self.ty_has_var(mem) {
+      if type.ty_has_var(mem) {
         return true
       }
     }
     return false
   }
-  checker_self.ty_has_var(ty)
+  type.ty_has_var(ty)
 }
 
 pub fn (checker_self: Checker) subst_ty(ty: Ty, keys: Array(String), vals: Array(Ty)): Ty {
@@ -149,12 +109,19 @@ pub fn (checker_self: Checker) subst_ty(ty: Ty, keys: Array(String), vals: Array
       return ty_join(checker_self.subst_ty(e, keys, vals))
     }
   }
+  if ty.is_union() && !ty.rec {
+    // `T?` and `T | E`: each member (a recursive alias names no type
+    // parameter).
+    ms: Array(Ty) = []
+    for m in ty.members {
+      ms.push(checker_self.subst_ty(m, keys, vals))
+    }
+    return ty_union_build(ms)
+  }
   if ty.is_fn() {
     ps: Array(Ty) = []
-    i = 0
-    while i < ty.members.size {
-      ps.push(checker_self.subst_ty(ty.members[i], keys, vals))
-      i += 1
+    for member in ty.members {
+      ps.push(checker_self.subst_ty(member, keys, vals))
     }
     ret = checker_self.t_void()
     if r = ty.inner {
@@ -164,10 +131,8 @@ pub fn (checker_self: Checker) subst_ty(ty: Ty, keys: Array(String), vals: Array
   }
   if ty.origin.size > 0 && ty.ty_args.size > 0 {
     args: Array(Ty) = []
-    i = 0
-    while i < ty.ty_args.size {
-      args.push(checker_self.subst_ty(ty.ty_args[i], keys, vals))
-      i += 1
+    for ty_arg in ty.ty_args {
+      args.push(checker_self.subst_ty(ty_arg, keys, vals))
     }
     return ty_app(ty.kind, ty.origin, ty.origin, checker_self.resolver.format_app(ty.origin, args), args)
   }
@@ -187,11 +152,11 @@ pub fn (checker_self: Checker) fn_matches_want(sig: FuncSig, want: Ty): Bool {
   if want.members.size != sig.params.size {
     return false
   }
-  for i in 0..want.members.size {
-    if want.members[i].is_var() {
+  for i, member in want.members {
+    if member.is_var() {
       return false
     }
-    if !want.members[i].same_as(sig.params[i]) {
+    if !member.same_as(sig.params[i]) {
       return false
     }
   }
@@ -224,8 +189,8 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
 }
 
 pub fn (checker_self: Checker) deferred_slots_are_fn(sig: FuncSig, deferred: Array(Int)): Bool {
-  for i in 0..deferred.size {
-    if deferred[i] == 1 {
+  for i, d in deferred {
+    if d == 1 {
       if i < sig.params.size {
         if !sig.params[i].is_fn() {
           return false
@@ -242,12 +207,10 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
   keys: Array(String) = []
   vals: Array(Ty) = []
   if sig.node.generic {
-    i = 0
-    while i < deferred.size {
-      if deferred[i] == 0 && i < sig.params.size && !checker_self.early_arg_unifies(args[i], ctypes[i], sig.params[i], keys, vals) {
+    for i, d in deferred {
+      if d == 0 && i < sig.params.size && !checker_self.early_arg_unifies(args[i], ctypes[i], sig.params[i], keys, vals) {
         return false
       }
-      i += 1
     }
     i = 0
     while i < deferred.size {
@@ -265,8 +228,8 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     }
     return true
   }
-  for i in 0..deferred.size {
-    if deferred[i] == 0 {
+  for i, d in deferred {
+    if d == 0 {
       if i < sig.params.size && !checker_self.early_arg_fits(args[i], ctypes[i], sig.params[i]) {
         return false
       }
@@ -369,14 +332,12 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
     return nil
   }
   ctypes: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
+  for i, arg in expr.args {
     if deferred[i] == 1 {
       ctypes.push(checker_self.t_int())
     } else {
-      ctypes.push(checker_self.check_call_arg(expr.args[i]))
+      ctypes.push(checker_self.check_call_arg(arg))
     }
-    i += 1
   }
   if checker_self.has_err() {
     return checker_self.t_int()
@@ -434,12 +395,12 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
           list.push_str(checker_self.sig_text(shown, f))
         }
         given = Buf.new()
-        for k in 0..expr.args.size {
+        for k, arg in expr.args {
           if k > 0 {
             given.push_str(", ")
           }
-          if deferred[k] == 1 && expr.args[k].kind == ex_name {
-            given.push_str(expr.args[k].ident)
+          if deferred[k] == 1 && arg.kind == ex_name {
+            given.push_str(arg.ident)
           } else if deferred[k] == 1 {
             given.push_str("a lambda")
           } else {
@@ -465,25 +426,24 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
   if sig.node.generic {
     i = 0
     while i < deferred.size {
-      if deferred[i] == 0 && i < sig.params.size && !checker_self.early_arg_unifies(expr.args[i], ctypes[i], sig.params[i], keys, vals) {
-        checker_self.fail(expr.loc, "cannot infer type argument")
-        return checker_self.t_int()
+      // The candidate was kept because these arguments unify
+      // (deferred_unifies): this binds keys and vals for the chosen one.
+      if deferred[i] == 0 && i < sig.params.size {
+        _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], sig.params[i], keys, vals)
       }
       i += 1
     }
   }
   // `[]` and the literals take their parameters' types now that the
   // function is chosen.
-  i = 0
-  while i < deferred.size {
-    if deferred[i] == 0 && i < sig.params.size {
+  for i, d in deferred {
+    if d == 0 && i < sig.params.size {
       fpty = sig.params[i]
       if sig.node.generic {
         fpty = checker_self.subst_ty(sig.params[i], keys, vals)
       }
       ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], fpty)
     }
-    i += 1
   }
   i = 0
   while i < expr.args.size {
@@ -492,11 +452,10 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       if sig.node.generic {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
       }
+      // A lambda or function name that does not fit was refused by
+      // check_fn_arg itself; what it returns binds the parameters.
       got = checker_self.check_fn_arg(expr.args[i], pty)
-      if !checker_self.unify_ty(pty, got, keys, vals) && !ty_assignable(got, pty) && !checker_self.fn_compatible(got, pty) {
-        n = i + 1
-        checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, pty)}")
-      }
+      _ = checker_self.unify_ty(pty, got, keys, vals)
     }
     i += 1
   }
@@ -516,11 +475,8 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
         return checker_self.t_int()
       }
     }
-    if inst = checker_self.instantiate_function(sig, subst, expr.loc) {
-      sig = inst
-    } else {
-      return checker_self.t_int()
-    }
+    inst = checker_self.instantiate_function(sig, subst, expr.loc) ?? return checker_self.t_int()
+    sig = inst
   }
   // The parameters the call leaves out take their defaults, and the named
   // arguments their places, as in every other call (before, a call whose
@@ -705,10 +661,6 @@ pub fn (checker_self: Checker) check_indirect_call(expr: Expr, callee: Ty): Ty {
   if r = callee.inner {
     ret = r
   }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "function value does not take a block")
-    return ret
-  }
   if expr.args.size != callee.members.size {
     checker_self.fail(expr.loc, "${callee.show()} takes ${checker_self.args_word(callee.members.size)}, given ${expr.args.size}")
     return ret
@@ -758,16 +710,12 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
     params: Array(Ty) = []
     i = 0
     while i < b.params.size {
-      if i < b.param_types.size {
-        ann = b.param_types[i]
-        if checker_self.ann_present(ann) {
-          pty = checker_self.resolve_in_module(ann)
-          checker_self.pull_resolve()
-          params.push(pty)
-        } else {
-          checker_self.fail(expr.loc, "lambda parameter needs a type")
-          return checker_self.t_int()
-        }
+      // The parser gives every lambda parameter its entry.
+      ann = b.param_types[i]
+      if checker_self.ann_present(ann) {
+        pty = checker_self.resolve_in_module(ann)
+        checker_self.pull_resolve()
+        params.push(pty)
       } else {
         checker_self.fail(expr.loc, "lambda parameter needs a type")
         return checker_self.t_int()
@@ -782,7 +730,7 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
     want = ty_fn(params, ret)
     return checker_self.check_lambda_against(expr, want)
   }
-  checker_self.fail(expr.loc, "lambda parameter needs a type")
+  // Every lambda has its block.
   checker_self.t_int()
 }
 
@@ -859,24 +807,19 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       return checker_self.t_int()
     }
     for mem in want.members {
-      if checker_self.ty_has_var(mem) {
+      if type.ty_has_var(mem) {
         checker_self.fail(expr.loc, "lambda parameter needs a type")
         return checker_self.t_int()
       }
     }
-    fresh: Array(String) = []
-    expr.cap_names = fresh
-    ft: Array(Ty) = []
-    expr.cap_tys = ft
+    expr.cap_names = []
+    expr.cap_tys = []
     checker_self.push_lambda(expr)
     // A lambda body is a function of its own: a loop around the lambda is
     // not one its `break` or `continue` can leave.
     saved_loops = checker_self.loop_depth
     checker_self.loop_depth = 0
-    saved_build = checker_self.in_build
-    checker_self.in_build = 0
-    i = 0
-    while i < b.params.size {
+    for i, param in b.params {
       pty = want.members[i]
       if i < b.param_types.size {
         ann = b.param_types[i]
@@ -889,8 +832,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
           pty = got
         }
       }
-      checker_self.bind(b.params[i], pty)
-      i += 1
+      checker_self.bind(param, pty)
     }
     ret = checker_self.t_void()
     if r = want.inner {
@@ -956,10 +898,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       // A result given by `return` while the end gives none: the end
       // would leave the lambda without its value.
       if !checker_self.has_err() && !result_ret.is_void() && !checker_self.inferred_tail && checker_self.fallthrough(b.body) {
-        last_loc = b.loc
-        if b.body.size > 0 {
-          last_loc = b.body[b.body.size - 1].loc
-        }
+        last_loc = if b.body.size > 0 { b.body[b.body.size - 1].loc } else { b.loc }
         checker_self.fail(last_loc, "this lambda ends without a value and ${checker_self.inferred_at}: every return and its end give one result; end it with a value or write the result type")
       }
       checker_self.inferred_ret = saved_ty
@@ -990,9 +929,11 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     checker_self.try_in = saved_try
     checker_self.try_body = saved_body
     checker_self.loop_depth = saved_loops
-    checker_self.in_build = saved_build
     checker_self.pop_lambda()
     if !result_ret.is_void() && result_ret.is_var() {
+      // A defensive stop: every tail tried gives a lambda a concrete
+      // result or an error first; a result left a type variable here
+      // would reach the lowering as one.
       checker_self.fail(expr.loc, "cannot infer type argument")
       result_ret = checker_self.t_void()
     }
@@ -1002,12 +943,20 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     expr.ty = out
     return out
   }
-  checker_self.fail(expr.loc, "lambda parameter needs a type")
+  // Every lambda has its block.
   checker_self.t_int()
 }
 
 pub fn (checker_self: Checker) attach_bounds(fnn: Function) {
   for param in fnn.params {
+    tn = param.type
+    if fnn.owner.size > 0 && tn.bounds.size > 0 && tn.members.size == 0 && !tn.fn_type && !tn.nilable && !fnn.type_params.has(tn.name) {
+      // A method's parameter of its class's type parameter: in an
+      // instance the name is the type argument already, so the place is
+      // the parameter's own, never the call that made the instance.
+      checker_self.fail(param.loc, "a method's bound is only allowed on its own type parameters: a class's type parameter takes its bound where the class declares it (class Top(T: Ranked))")
+      return
+    }
     checker_self.collect_bounds(fnn, param.type)
     if checker_self.has_err() {
       return
@@ -1045,10 +994,8 @@ pub fn (checker_self: Checker) collect_bounds(fnn: Function, tn: TypeName) {
       ok = true
     }
     if ok {
-      i = 0
-      while i < tn.bounds.size {
-        fnn.bounds.push(TypeBound.new(tn.name, tn.bounds[i]))
-        i += 1
+      for bound in tn.bounds {
+        fnn.bounds.push(TypeBound.new(tn.name, bound))
       }
     } else {
       checker_self.fail(tn.loc, "bounds are only allowed on a type parameter")
@@ -1089,20 +1036,15 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
     return true
   }
   arg_tns: Array(TypeName) = []
-  k = 0
-  while k < subst.size {
-    arg_tns.push(ty_to_type_name(subst[k], loc))
-    k += 1
+  for ty in subst {
+    arg_tns.push(ty_to_type_name(ty, loc))
   }
-  i = 0
-  while i < fnn.bounds.size {
-    b = fnn.bounds[i]
+  for b in fnn.bounds {
+    // attach_bounds keeps a bound only on a type parameter.
     idx = fnn.type_params.index_of(b.param) ?? -1
-    if idx < 0 {
-      checker_self.fail(loc, "bounds are only allowed on a type parameter")
-      return false
-    }
     if idx >= subst.size {
+      // A defensive stop: every caller builds one entry of subst for each
+      // type parameter, so a bound's parameter is always inside it.
       checker_self.fail(loc, "cannot infer type argument")
       return false
     }
@@ -1110,7 +1052,6 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
     if !checker_self.use_impl(subst[idx], applied, loc) {
       return false
     }
-    i += 1
   }
   true
 }
@@ -1119,37 +1060,26 @@ pub fn (checker_self: Checker) check_interface_sigs {
   for idef in checker_self.program.interfaces {
     saved = checker_self.current_module
     checker_self.current_module = idef.mod_name
-    j = 0
-    while j < idef.methods.size {
-      method = idef.methods[j]
-      if method.body.size > 0 {
-        checker_self.fail(method.loc, "interface methods have no body")
-        checker_self.current_module = saved
-        return
-      }
+    for method in idef.methods {
       raw = collect_fn_type_params(method, checker_self.resolver.named)
       vars: Array(String) = []
-      n = 0
-      while n < raw.size {
-        if !idef.type_params.has(raw[n]) {
-          vars.push(raw[n])
+      for name in raw {
+        if !idef.type_params.has(name) {
+          vars.push(name)
         }
-        n += 1
       }
       both: Array(String) = []
       both.concat(idef.type_params)
       both.concat(vars)
       checker_self.resolver.set_tparams(both)
-      p = 0
-      while p < method.params.size {
-        checker_self.resolve_value_in_module(method.params[p].type)
+      for param in method.params {
+        checker_self.resolve_value_in_module(param.type)
         checker_self.pull_resolve()
         if checker_self.has_err() {
           checker_self.resolver.clear_tparams()
           checker_self.current_module = saved
           return
         }
-        p += 1
       }
       if t = method.return_type {
         checker_self.resolve_in_module(t)
@@ -1161,7 +1091,6 @@ pub fn (checker_self: Checker) check_interface_sigs {
         }
       }
       checker_self.resolver.clear_tparams()
-      j += 1
     }
     checker_self.current_module = saved
   }
@@ -1185,23 +1114,20 @@ pub fn (checker_self: Checker) check_decl_opts(type_name: String, opt_ins: Array
   if concrete = ty {
     saved = checker_self.current_module
     checker_self.current_module = mod_name
-    i = 0
-    while i < opt_ins.size {
-      if opt_ins[i].name == "Error" {
-        checker_self.mark_error(concrete, opt_ins[i], type_name, mod_name)
+    for opt_in in opt_ins {
+      if opt_in.name == "Error" {
+        checker_self.mark_error(concrete, opt_in, type_name, mod_name)
         if checker_self.has_err() {
           checker_self.current_module = saved
           return
         }
-        i += 1
         continue
       }
-      checker_self.record_impl(concrete, opt_ins[i], loc, mod_name, true)
+      checker_self.record_impl(concrete, opt_in, loc, mod_name, true)
       if checker_self.has_err() {
         checker_self.current_module = saved
         return
       }
-      i += 1
     }
     checker_self.current_module = saved
   }
@@ -1219,10 +1145,6 @@ pub fn (checker_self: Checker) check_decl_opts(type_name: String, opt_ins: Array
 pub fn (checker_self: Checker) mark_error(ty: Ty, tn: TypeName, type_name: String, mod_name: String) {
   if tn.args.size > 0 {
     checker_self.fail(tn.loc, "Error does not take type arguments")
-    return
-  }
-  if !(ty.is_class() || ty.is_struct() || ty.is_enum()) {
-    checker_self.fail(tn.loc, "${ty.show()} cannot be marked Error; only a class, a struct or an enum can")
     return
   }
   found = false
@@ -1291,9 +1213,7 @@ pub fn (checker_self: Checker) error_methods(type_name: String, mod_name: String
 }
 
 pub fn (checker_self: Checker) apply_late_opt_ins {
-  i = 0
-  while i < checker_self.program.opt_ins.size {
-    opt = checker_self.program.opt_ins[i]
+  for opt in checker_self.program.opt_ins {
     saved = checker_self.current_module
     checker_self.current_module = opt.mod_name
     ty = checker_self.resolve_in_module(opt.target)
@@ -1321,7 +1241,6 @@ pub fn (checker_self: Checker) apply_late_opt_ins {
       return
     }
     checker_self.current_module = saved
-    i += 1
   }
 }
 
@@ -1361,18 +1280,12 @@ pub fn (checker_self: Checker) iface_args_of(idef: InterfaceDef, tn: TypeName): 
     return nil
   }
   args: Array(Ty) = []
-  i = 0
-  while i < tn.args.size {
-    args.push(checker_self.resolve_value_in_module(tn.args[i]))
+  for arg in tn.args {
+    args.push(checker_self.resolve_value_in_module(arg))
     checker_self.pull_resolve()
     if checker_self.has_err() {
       return nil
     }
-    if type.ty_has_var(args[args.size - 1]) {
-      checker_self.fail(tn.loc, "${idef.name} needs type arguments")
-      return nil
-    }
-    i += 1
   }
   args
 }
@@ -1393,13 +1306,10 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
       return
     }
     if args = got {
-      label = defn.name
-      if args.size > 0 {
-        label = checker_self.resolver.format_app(defn.name, args)
-      }
-      if !checker_self.opt_target_ok(concrete) {
-        checker_self.fail(loc, "${concrete.show()} cannot opt into an interface")
-        return
+      label = if args.size > 0 {
+        checker_self.resolver.format_app(defn.name, args)
+      } else {
+        defn.name
       }
       key = iface_key_of(defn.name, args)
       tkey = impl_type_key(concrete)
@@ -1446,9 +1356,10 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
       return false
     }
     if args = got {
-      label = defn.name
-      if args.size > 0 {
-        label = checker_self.resolver.format_app(defn.name, args)
+      label = if args.size > 0 {
+        checker_self.resolver.format_app(defn.name, args)
+      } else {
+        defn.name
       }
       key = iface_key_of(defn.name, args)
       tkey = impl_type_key(concrete)
@@ -1499,21 +1410,17 @@ pub fn (checker_self: Checker) find_impl(type_key: String, iface_key: String): I
 
 pub fn (checker_self: Checker) load_iface_method(idef: InterfaceDef, method: Function, arg_tys: Array(Ty)): Bool {
   arg_tns: Array(TypeName) = []
-  i = 0
-  while i < arg_tys.size {
-    arg_tns.push(ty_to_type_name(arg_tys[i], method.loc))
-    i += 1
+  for arg_ty in arg_tys {
+    arg_tns.push(ty_to_type_name(arg_ty, method.loc))
   }
   cloned = clone_function(method)
   subst_function_types(cloned, idef.type_params, arg_tns)
   raw = collect_fn_type_params(cloned, checker_self.resolver.named)
   vars: Array(String) = []
-  i = 0
-  while i < raw.size {
-    if !idef.type_params.has(raw[i]) {
-      vars.push(raw[i])
+  for name in raw {
+    if !idef.type_params.has(name) {
+      vars.push(name)
     }
-    i += 1
   }
   both: Array(String) = []
   both.concat(vars)
@@ -1521,16 +1428,14 @@ pub fn (checker_self: Checker) load_iface_method(idef: InterfaceDef, method: Fun
   saved_scope = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = idef.mod_name
   params: Array(Ty) = []
-  i = 0
-  while i < cloned.params.size {
-    params.push(checker_self.resolver.resolve_value(cloned.params[i].type))
+  for param in cloned.params {
+    params.push(checker_self.resolver.resolve_value(param.type))
     checker_self.pull_resolve()
     if checker_self.has_err() {
       checker_self.resolver.clear_tparams()
       checker_self.resolver.scope_mod = saved_scope
       return false
     }
-    i += 1
   }
   ret = checker_self.t_void()
   if t = cloned.return_type {
@@ -1555,9 +1460,7 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
     checker_self.witness_note = ""
     return 1
   }
-  mi = 0
-  while mi < idef.methods.size {
-    method = idef.methods[mi]
+  for method in idef.methods {
     if !checker_self.load_iface_method(idef, method, arg_tys) {
       checker_self.witness_note = "${concrete.show()} does not implement ${label}"
       return 0
@@ -1572,9 +1475,7 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
     }
     method_hits = 0
     method_note = ""
-    j = 0
-    while j < checker_self.methods.size {
-      sig = checker_self.methods[j]
+    for sig in checker_self.methods {
       if sig.name == method.name && checker_self.method_is_visible(sig.node, from_mod) && checker_self.witness_fits(sig, concrete) && checker_self.wit_params.size == checker_self.sig_params.size {
         if checker_self.sigs_match() {
           method_hits += 1
@@ -1584,7 +1485,6 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
           }
         }
       }
-      j += 1
     }
     if method_hits == 0 {
       if method_note.size > 0 {
@@ -1598,15 +1498,14 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
       checker_self.witness_note = "ambiguous call to ${concrete.show()}.${method.name}"
       return 2
     }
-    mi += 1
   }
   checker_self.witness_note = ""
   1
 }
 
 pub fn (checker_self: Checker) sigs_match: Bool {
-  for i in 0..checker_self.sig_params.size {
-    if !ty_eq_sig(checker_self.sig_params[i], checker_self.wit_params[i], checker_self.sig_vars, checker_self.wit_vars) {
+  for i, sig_param in checker_self.sig_params {
+    if !ty_eq_sig(sig_param, checker_self.wit_params[i], checker_self.sig_vars, checker_self.wit_vars) {
       return false
     }
   }
@@ -1637,8 +1536,8 @@ pub fn (checker_self: Checker) witness_fits(sig: FuncSig, concrete: Ty): Bool {
       if pat.origin == concrete.origin && pat.ty_args.size == concrete.ty_args.size {
         keys: Array(String) = []
         vals: Array(Ty) = []
-        for i in 0..pat.ty_args.size {
-          if !checker_self.unify_ty(pat.ty_args[i], concrete.ty_args[i], keys, vals) {
+        for i, ty_arg in pat.ty_args {
+          if !checker_self.unify_ty(ty_arg, concrete.ty_args[i], keys, vals) {
             return false
           }
         }
@@ -1727,7 +1626,6 @@ pub fn (checker_self: Checker) check_bound_uses {
 pub class InlineSave {
   pub ret: Ty
   pub loops: Int = 0
-  pub build: Int = 0
   pub try_in: String = ""
   pub try_body: String = ""
   pub entry_void: Bool = false
@@ -1735,8 +1633,7 @@ pub class InlineSave {
   pub what: String = ""
   pub target: Block? = nil
 
-  fn initialize(ret: Ty) {
-    self.ret = ret
+  fn initialize(self.ret) {
   }
 }
 
@@ -1752,7 +1649,6 @@ pub class InlineSave {
 pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): InlineSave {
   s = InlineSave.new(checker_self.return_type)
   s.loops = checker_self.loop_depth
-  s.build = checker_self.in_build
   s.try_in = checker_self.try_in
   s.try_body = checker_self.try_body
   s.entry_void = checker_self.entry_void
@@ -1761,7 +1657,6 @@ pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): In
   s.target = checker_self.inline_target
   checker_self.return_type = res
   checker_self.loop_depth = 0
-  checker_self.in_build = 0
   checker_self.try_in = "a lambda given to ${what}"
   checker_self.try_body = "the lambda"
   checker_self.entry_void = false
@@ -1774,7 +1669,6 @@ pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): In
 pub fn (checker_self: Checker) inline_leave(s: InlineSave) {
   checker_self.return_type = s.ret
   checker_self.loop_depth = s.loops
-  checker_self.in_build = s.build
   checker_self.try_in = s.try_in
   checker_self.try_body = s.try_body
   checker_self.entry_void = s.entry_void
@@ -1802,13 +1696,12 @@ pub fn (checker_self: Checker) absorb_lambda_arg(expr: Expr, object: Ty) {
     return
   }
   c = expr.callee
-  takes = false
-  if object.is_array() {
-    takes = c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if"
+  takes = if object.is_array() {
+    c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if"
   } else if object.is_hash() || object.is_set() {
-    takes = c == "each" || c == "delete_if"
+    c == "each" || c == "delete_if"
   } else {
-    takes = c == "with" || c == "try_with"
+    c == "with" || c == "try_with"
   }
   if !takes {
     return
@@ -1849,10 +1742,7 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
   } else if checker_self.fn_indices_named(f.ident).size == 0 {
     return nil
   }
-  n = 1
-  if c == "sort" || c == "sorted" {
-    n = 2
-  }
+  n = if c == "sort" || c == "sorted" { 2 } else { 1 }
   b = Block.new(f.loc)
   b.paren = true
   call = Expr.new(ex_call, f.loc)
@@ -1872,25 +1762,31 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
 // pipes, checked as the code around it (its `return` leaves the
 // function); a lambda of its own in parentheses (inline_enter).
 pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
+  pending_before = checker_self.pending_arrays.size
   if b.paren {
     s = checker_self.inline_enter(b, what, checker_self.t_void())
     checker_self.check_body(b.body, checker_self.t_void(), false)
     checker_self.inline_leave(s)
-    return
+  } else {
+    checker_self.check_body(b.body, checker_self.return_type, false)
   }
-  checker_self.check_body(b.body, checker_self.return_type, false)
+  checker_self.rescan_round(b.body, pending_before)
 }
 
 // The value of an inlined block (`any`, `all`, the comparators): for a
 // lambda in parentheses, a `return` in it gives that value, res.
 pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty): Ty {
+  pending_before = checker_self.pending_arrays.size
+  bt = checker_self.t_void()
   if b.paren {
     s = checker_self.inline_enter(b, what, res)
     bt = checker_self.check_block_value(b)
     checker_self.inline_leave(s)
-    return bt
+  } else {
+    bt = checker_self.check_block_value(b)
   }
-  checker_self.check_block_value(b)
+  checker_self.rescan_round(b.body, pending_before)
+  bt
 }
 
 // The result a lambda in parentheses inlined by a builtin whose value is

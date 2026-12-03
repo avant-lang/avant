@@ -272,7 +272,22 @@ fn test_sticky_reuse(c: Checks, compiler: String, root: String, dir: String) {
     }
     runs.push(run_job_env(dir, "sticky_reuse", "sticky_reuse.${parts[p]}.show", "${clean} STICKY_PART=${parts[p]}"))
   }
+  // The reuse part under the stress mode's young-keeping variant: the
+  // stress mode alone keeps the young generation at a forced collection
+  // to an object or two, so the forced collection is the trace that leaves
+  // the young generation young (it clears every mark) and a sticky one
+  // never follows the evacuation; with every object young through 200
+  // collections the short chain made last is young at the forced
+  // collection, a young generation above the old live bytes / 64, and the
+  // forced collection is the sticky one (2.3 s; a stale side mark of an
+  // evacuated block then frees the chain's lines under it, and the chain
+  // reads wrong).
+  runs.push(run_job_env(dir, "sticky_reuse", "sticky_reuse.reuse.age", "${clean} AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=200 STICKY_PART=reuse"))
   run_waves(runs)
+  age = "${dir}/sticky_reuse.reuse.age"
+  c.eq_int(runs[runs.size - 1].code, 0, "sticky_reuse.av reuse under AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=200: exit 0")
+  c.eq_str(log_text("${age}.out"), "reuse: whole 1\n", "sticky_reuse.av reuse under AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=200: the known stdout")
+  c.expect(stat_value(log_text("${age}.err"), "full_sticky") >= 1, "sticky_reuse.av reuse under AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=200: a sticky collection followed the evacuation (full_sticky ${stat_value(log_text("${age}.err"), "full_sticky")})")
   for p in 0..parts.size {
     for e in 0..envs.size {
       what = "${parts[p]} plain"

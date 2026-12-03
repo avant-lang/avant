@@ -516,7 +516,15 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_listen_socket(const char *host, int port, int
         return LIBUS_SOCKET_ERROR;
     }
 
-    if (port != 0) {
+    /* Avant patch (runtime/third_party/NOTICE.md): for port 0 too, so that
+     * a server of several loops binds its first loop to port 0 (the kernel
+     * picks a free port, never one another socket holds, and never hands
+     * it to another bind of port 0) and its other loops join that port.
+     * The port was chosen by binding and closing a probe socket first: in
+     * the window before the loops bound it, a connection's local port or
+     * another process's probe could take the same port, and the listen
+     * failed or two servers shared it. */
+    {
         /* Otherwise, always enable SO_REUSEPORT and SO_REUSEADDR _unless_ options specify otherwise */
 #ifdef _WIN32
         if (options & LIBUS_LISTEN_EXCLUSIVE_PORT) {

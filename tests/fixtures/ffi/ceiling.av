@@ -10,6 +10,26 @@ lib ceil {
   fun ceil_sparse(path: String, n: Int): Int
 }
 
+// 128 bytes.
+struct Wide {
+  a: Int
+  b: Int
+  c: Int
+  d: Int
+  e: Int
+  f: Int
+  g: Int
+  h: Int
+  i: Int
+  j: Int
+  k: Int
+  l: Int
+  m: Int
+  n: Int
+  o: Int
+  p: Int
+}
+
 fn main {
   args = process.args()
   mode = args[1]
@@ -33,6 +53,13 @@ fn main {
     // elements: under the 32-bit count, so the allocation refuses it.
     xs = Array(Int).new(536870910 + args.size)
     puts(xs.size)
+  } else if mode == "wide" {
+    // One element past what one object's storage holds of 128-byte
+    // elements: the growth stops at the exact ceiling and traps there,
+    // before anything is allocated.
+    ws: Array(Wide) = []
+    ws.reserve(33554431 + args.size - 1)
+    puts(ws.size)
   } else if n = mode.to_i() {
     _ = ceil.ceil_probe(n)
   }

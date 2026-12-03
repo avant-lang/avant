@@ -41,10 +41,8 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   if m.globals.size > 0 {
     ll_const_facts(e)
   }
-  i = 0
-  while i < m.funcs.size {
-    ll_function(e, m.funcs[i])
-    i += 1
+  for func in m.funcs {
+    ll_function(e, func)
   }
   body = e.out.to_s()
   e.out = Buf.new()
@@ -64,8 +62,7 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   out.push_str("\n")
   ll_layouts(e, out)
   if m.strs.size > 0 {
-    for i2 in 0..m.strs.size {
-      s = m.strs[i2]
+    for i2, s in m.strs {
       // A literal is a static string object: the runtime's header (its
       // size the bytes and the terminator, the string tag, no heap flag)
       // and then the bytes, so its length is a header read like every
@@ -104,8 +101,7 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   if e.tlocs.size > 0 {
     // The trap sites: their texts, and the table the runtime reads through
     // its weak reference, indexed by a trap's last argument.
-    for ix in 0..e.tlocs.size {
-      t = e.tlocs[ix]
+    for ix, t in e.tlocs {
       out.push_str("@tl.${ix} = private unnamed_addr constant [${t.size + 1} x i8] c\"${mir_escape(t)}\\00\", align 1\n")
     }
     out.push_str("@__avant_trap_sites = constant [${e.tlocs.size} x ptr] [")
@@ -170,11 +166,11 @@ fn ll_layouts(e: LlEmit, out: Buf) {
     if l.kind == mlk_carray {
     } else if l.kind != mlk_elems {
       out.push_str("${ll_type_name(l.name)} = type {")
-      for j in 0..l.fields.size {
+      for j, field in l.fields {
         if j > 0 {
           out.push_str(",")
         }
-        out.push_str(" ${e.llt(l.fields[j])}")
+        out.push_str(" ${e.llt(field)}")
       }
       if l.fields.size > 0 {
         out.push_str(" ")
@@ -220,14 +216,14 @@ fn ll_declarations(e: LlEmit, out: Buf) {
   for intrinsic in e.intrinsics {
     ll_insert_sorted(intr, intrinsic)
   }
-  for i in 0..intr.size {
-    out.push_str("${intr[i]}\n")
+  for decl in intr {
+    out.push_str("${decl}\n")
   }
 }
 
 fn ll_insert_sorted(xs: Array(String), s: String) {
-  for i in 0..xs.size {
-    if xs[i] == s {
+  for x in xs {
+    if x == s {
       return
     }
   }
@@ -247,11 +243,11 @@ fn ll_declare(ts: MTypes, name: String, sig: Int, noreturn: Bool, attrs: String)
   s = ts.sigs[sig]
   buf = Buf.new()
   buf.push_str("declare ${ll_c_type(ts, s.ret)} ${ll_sym(name)}(")
-  for i in 0..s.params.size {
+  for i, param in s.params {
     if i > 0 {
       buf.push_str(", ")
     }
-    buf.push_str(ll_c_param(ts, s.params[i]))
+    buf.push_str(ll_c_param(ts, param))
   }
   if s.varargs {
     if s.params.size > 0 {
@@ -316,9 +312,9 @@ fn ll_type_maps(e: LlEmit) {
       e.line("call void @avant_type_map(i32 ${tm.id}, i64 ${chunks[0].wrap_i()})")
     } else {
       e.need("avant_type_map_at")
-      for c in 0..chunks.size {
-        if c == 0 || chunks[c] != 0 {
-          e.line("call void @avant_type_map_at(i32 ${tm.id}, i32 ${stride}, i32 ${64 * c}, i64 ${chunks[c].wrap_i()})")
+      for c, chunk in chunks {
+        if c == 0 || chunk != 0 {
+          e.line("call void @avant_type_map_at(i32 ${tm.id}, i32 ${stride}, i32 ${64 * c}, i64 ${chunk.wrap_i()})")
         }
       }
     }
@@ -410,9 +406,10 @@ fn ll_const_facts(e: LlEmit) {
             for a in st2.args {
               at = a.ty
               if p = a.place {
-                at = mt_ref
-                if p.proj.size == 0 && p.local < f2.locals.size {
-                  at = f2.locals[p.local].ty
+                at = if p.proj.size == 0 && p.local < f2.locals.size {
+                  f2.locals[p.local].ty
+                } else {
+                  mt_ref
                 }
               }
               if e.ts.is_refkind(at) && at != mt_str {
@@ -511,10 +508,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
   e.trap_bounds = false
   e.arith_reset()
   s = e.ts.sigs[f.sig]
-  linkage = "internal "
-  if f.external {
-    linkage = ""
-  }
+  linkage = if f.external { "" } else { "internal " }
   // A C callback thunk (`#cb`) has the C boundary's types (`zeroext`
   // on Bool).
   c_abi = f.symbol.ends_with("#cb")
@@ -526,15 +520,15 @@ fn ll_function(e: LlEmit, f: MFunc) {
   // collection while it runs (ll_param_facts).
   ll_gc_frame_layout(e, f)
   e.out.push_str("define ${linkage}${rtext} ${ll_sym(f.symbol)}(")
-  for i in 0..s.params.size {
+  for i, param in s.params {
     if i > 0 {
       e.out.push_str(", ")
     }
-    ptext = e.llt(s.params[i])
+    ptext = e.llt(param)
     if c_abi {
-      ptext = ll_c_param(e.ts, s.params[i])
+      ptext = ll_c_param(e.ts, param)
     } else {
-      ptext = ptext + ll_param_facts(e, f, i + 1, s.params[i])
+      ptext = ptext + ll_param_facts(e, f, i + 1, param)
     }
     e.out.push_str("${ptext} %a${i + 1}")
   }
@@ -571,9 +565,9 @@ fn ll_function(e: LlEmit, f: MFunc) {
       e.slot_named = true
     }
   }
-  for i in 0..f.locals.size {
+  for i, local in f.locals {
     if f.valid_local(i) {
-      ty = f.locals[i].ty
+      ty = local.ty
       // A slot local has no alloca: its address is its place in the
       // record, computed where it is used (local_addr).
       if (e.frame_words < 0 || e.frame_at[i] < 0) && !e.ssa(i) {
@@ -588,25 +582,20 @@ fn ll_function(e: LlEmit, f: MFunc) {
     i += 1
   }
   e.line("br label %bb0")
-  b = 0
-  while b < f.blocks.size {
-    blk = f.blocks[b]
+  for b, blk in f.blocks {
     e.bk = b
     e.block("bb${b}")
     if e.sh_nw > 0 {
       ll_sh_after(e, f, b)
     }
-    j = 0
-    while j < blk.stmts.size {
+    for j, stmt in blk.stmts {
       e.si = j
-      ll_stmt(e, blk.stmts[j])
-      j += 1
+      ll_stmt(e, stmt)
     }
     e.si = blk.stmts.size
     if t = blk.term {
       ll_term(e, t)
     }
-    b += 1
   }
   ll_arith_block(e)
   e.out.push_str("}\n\n")
@@ -618,49 +607,57 @@ fn ll_function(e: LlEmit, f: MFunc) {
 fn ll_stmt(e: LlEmit, st: MStmt) {
   e.site(st.loc)
   k = st.kind
-  if k == msk_assign {
-    if p = st.place, rv = st.rv {
-      pt = e.place_type(p)
-      val = ll_rvalue(e, rv, pt)
-      if p.proj.size == 0 && e.ssa(p.local) {
-        e.ssa_val[p.local] = val
-        return
-      }
-      ptr = e.place_ptr(p)
-      e.store_tagged(pt, val, ptr, e.pa_vol, e.pa_tbaa)
-      if p.proj.size == 0 && e.shadowed(p.local) {
-        // The copy was stored; the slot the collector reads too.
-        e.store_tagged(pt, val, e.local_addr(p.local), false, e.pa_tbaa)
+  switch k {
+    case msk_assign {
+      if p = st.place, rv = st.rv {
+        pt = e.place_type(p)
+        val = ll_rvalue(e, rv, pt)
+        if p.proj.size == 0 && e.ssa(p.local) {
+          e.ssa_val[p.local] = val
+          return
+        }
+        ptr = e.place_ptr(p)
+        e.store_tagged(pt, val, ptr, e.pa_vol, e.pa_tbaa)
+        if p.proj.size == 0 && e.shadowed(p.local) {
+          // The copy was stored; the slot the collector reads too.
+          e.store_tagged(pt, val, e.local_addr(p.local), false, e.pa_tbaa)
+        }
       }
     }
-  } else if k == msk_call {
-    e.resync_pending = true
-    e.sh_inner = true
-    ll_call(e, st)
-    e.sh_inner = false
-    if !e.resync_pending && e.sh_nw > 0 && ll_sh_kills(e, st) {
-      // Expanded in line where the plan took the call for one that reads
-      // every live copy again after it (ll_sh_inline's answer was
-      // wrong): its fast path kept copies the plan let go stale, so the
-      // live ones are read again here.
+    case msk_call {
       e.resync_pending = true
-    }
-    e.resync()
-  } else if k == msk_barrier {
-    ll_barrier(e, st.args[0])
-  } else if k == msk_barrier_at {
-    ll_barrier_at(e, st.args[0])
-  } else if k == msk_check_bounds {
-    ll_bounds(e, st)
-  } else if k == msk_gc_enter {
-    ll_gc_frame_enter(e)
-    if e.f.first_frame() || !e.inline_fast {
-      // The runtime's entry may set the heap up.
-      e.resync_pending = true
+      e.sh_inner = true
+      ll_call(e, st)
+      e.sh_inner = false
+      if !e.resync_pending && e.sh_nw > 0 && ll_sh_kills(e, st) {
+        // Expanded in line where the plan took the call for one that reads
+        // every live copy again after it (ll_sh_inline's answer was
+        // wrong): its fast path kept copies the plan let go stale, so the
+        // live ones are read again here.
+        e.resync_pending = true
+      }
       e.resync()
     }
-  } else if k == msk_gc_leave {
-    ll_gc_frame_leave(e)
+    case msk_barrier {
+      ll_barrier(e, st.args[0])
+    }
+    case msk_barrier_at {
+      ll_barrier_at(e, st.args[0])
+    }
+    case msk_check_bounds {
+      ll_bounds(e, st)
+    }
+    case msk_gc_enter {
+      ll_gc_frame_enter(e)
+      if e.f.first_frame() || !e.inline_fast {
+        // The runtime's entry may set the heap up.
+        e.resync_pending = true
+        e.resync()
+      }
+    }
+    case msk_gc_leave {
+      ll_gc_frame_leave(e)
+    }
   }
 }
 
@@ -700,10 +697,8 @@ pub fn ll_ssa_plan(e: LlEmit, f: MFunc) {
   // block's statement count; a read before or at its local's definition
   // (or with no definition yet seen in its block) is bad
   reads: Array(Int) = []
-  for b in 0..f.blocks.size {
-    blk = f.blocks[b]
-    for j in 0..blk.stmts.size {
-      st = blk.stmts[j]
+  for b, blk in f.blocks {
+    for j, st in blk.stmts {
       reads.clear()
       for l in st.locals {
         ll_ssa_bad(bad, l)
@@ -829,6 +824,11 @@ fn ll_bounds(e: LlEmit, st: MStmt) {
   n = e.value(st.args[1])
   c = e.tmp()
   e.line("${c} = icmp uge ${e.llt(ity)} ${i}, ${n}")
+  if st.args.size == 3 {
+    // A verdict check (mir/ir.av mir_verdict_check): its own trap.
+    ll_verdict_trap(e, c, st.args[2])
+    return
+  }
   oob = e.part("oob")
   ok = e.part("ok")
   e.line("br i1 ${c}, label %${oob}, label %${ok}")
@@ -877,10 +877,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       ll_gc_poll(e)
       return
     }
-    sig = x.sig
-    if st.sig >= 0 {
-      sig = st.sig
-    }
+    sig = if st.sig >= 0 { st.sig } else { x.sig }
     s = e.ts.sigs[sig]
     ret = s.ret
     if ll_cabi_needed(e.ts, sig) || ll_cabi_needed(e.ts, x.sig) {
@@ -890,10 +887,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       return
     }
     intr = ll_math_intrinsic(e.ts, x)
-    bits = ""
-    if intr.size == 0 {
-      bits = ll_bits_op(e, x.name, st.args)
-    }
+    bits = if intr.size == 0 { ll_bits_op(e, x.name, st.args) } else { "" }
     if intr.size > 0 {
       // The libm row as its LLVM intrinsic (no errno, so LLVM may
       // vectorize and fold it; a NaN where libm gives one).
@@ -1013,10 +1007,7 @@ fn ll_bits_op(e: LlEmit, name: String, args: Array(MOperand)): String {
     e.line("${t2} = bitcast i64 ${x} to double")
     return t2
   }
-  w = "i64"
-  if name.ends_with("_i32") {
-    w = "i32"
-  }
+  w = if name.ends_with("_i32") { "i32" } else { "i64" }
   op = ""
   for o in ["ctpop", "ctlz", "cttz"] {
     if name.starts_with("avant_bits_${o}_") {
@@ -1062,10 +1053,7 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     return r
   }
   if (name == "avant_bits_carry_u64" || name == "avant_bits_borrow_u64") && xs.size == 3 {
-    op = "uadd"
-    if name == "avant_bits_borrow_u64" {
-      op = "usub"
-    }
+    op = if name == "avant_bits_borrow_u64" { "usub" } else { "uadd" }
     e.need_intrinsic("declare { i64, i1 } @llvm.${op}.with.overflow.i64(i64, i64)")
     s1 = e.tmp()
     e.line("${s1} = call { i64, i1 } @llvm.${op}.with.overflow.i64(i64 ${xs[0]}, i64 ${xs[1]})")
@@ -1093,10 +1081,7 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     // same operands, become one.
     qr = e.tmp()
     e.line("${qr} = call { i64, i64 } asm \"divq $4\", \"={rax},={rdx},0,1,r,~{dirflag},~{fpsr},~{flags}\"(i64 ${xs[1]}, i64 ${xs[0]}, i64 ${xs[2]}) nounwind willreturn memory(none)")
-    k = 0
-    if name == "avant_bits_divr_u64" {
-      k = 1
-    }
+    k = if name == "avant_bits_divr_u64" { 1 } else { 0 }
     r3 = e.tmp()
     e.line("${r3} = extractvalue { i64, i64 } ${qr}, ${k}")
     return r3
@@ -1108,10 +1093,7 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     return r4
   }
   if (name == "avant_bits_bitrev_u64" || name == "avant_bits_bswap_u64") && xs.size == 1 {
-    f = "bitreverse"
-    if name == "avant_bits_bswap_u64" {
-      f = "bswap"
-    }
+    f = if name == "avant_bits_bswap_u64" { "bswap" } else { "bitreverse" }
     e.need_intrinsic("declare i64 @llvm.${f}.i64(i64)")
     r5 = e.tmp()
     e.line("${r5} = call i64 @llvm.${f}.i64(i64 ${xs[0]})")
@@ -1145,11 +1127,11 @@ fn ll_emit_call(e: LlEmit, is_void: Bool, ret: String, callee: String, args: Str
 fn ll_fn_type(e: LlEmit, s: MSig): String {
   buf = Buf.new()
   buf.push_str("(")
-  for i in 0..s.params.size {
+  for i, param in s.params {
     if i > 0 {
       buf.push_str(", ")
     }
-    buf.push_str(e.llt(s.params[i]))
+    buf.push_str(e.llt(param))
   }
   if s.varargs {
     if s.params.size > 0 {
@@ -1166,13 +1148,9 @@ fn ll_fn_type(e: LlEmit, s: MSig): String {
 // argument its own type.
 fn ll_args(e: LlEmit, ops: Array(MOperand), params: Array(Int), c_boundary: Bool): String {
   buf = Buf.new()
-  i = 0
-  while i < ops.size {
-    x = e.value(ops[i])
-    ty = e.ov_ty
-    if i < params.size {
-      ty = params[i]
-    }
+  for i, op in ops {
+    x = e.value(op)
+    ty = if i < params.size { params[i] } else { e.ov_ty }
     if i > 0 {
       buf.push_str(", ")
     }
@@ -1183,7 +1161,6 @@ fn ll_args(e: LlEmit, ops: Array(MOperand), params: Array(Int), c_boundary: Bool
     } else {
       buf.push_str("${e.llt(ty)} ${x}")
     }
-    i += 1
   }
   buf.to_s()
 }
@@ -1261,36 +1238,39 @@ fn ll_loop_md(e: LlEmit, out: Buf) {
 fn ll_term(e: LlEmit, t: MTerm) {
   e.site(t.loc)
   k = t.kind
-  if k == mtk_goto {
-    e.line("br label %bb${t.targets[0]}${ll_cold_md(e, t)}")
-  } else if k == mtk_branch {
-    c = "false"
-    if o = t.cond {
-      c = e.value(o)
+  switch k {
+    case mtk_goto {
+      e.line("br label %bb${t.targets[0]}${ll_cold_md(e, t)}")
     }
-    e.line("br i1 ${c}, label %bb${t.targets[0]}, label %bb${t.targets[1]}${ll_cold_md(e, t)}")
-  } else if k == mtk_switch {
-    if o = t.cond {
-      c = e.value(o)
-      ty = e.ov_ty
-      buf = Buf.new()
-      buf.push_str("switch ${e.llt(ty)} ${c}, label %bb${t.targets[t.targets.size - 1]} [")
-      for i in 0..t.values.size {
-        buf.push_str(" ${e.llt(ty)} ${e.int_text(ty, t.values[i])}, label %bb${t.targets[i]}")
+    case mtk_branch {
+      c = if o = t.cond { e.value(o) } else { "false" }
+      e.line("br i1 ${c}, label %bb${t.targets[0]}, label %bb${t.targets[1]}${ll_cold_md(e, t)}")
+    }
+    case mtk_switch {
+      if o = t.cond {
+        c = e.value(o)
+        ty = e.ov_ty
+        buf = Buf.new()
+        buf.push_str("switch ${e.llt(ty)} ${c}, label %bb${t.targets[t.targets.size - 1]} [")
+        for i, value in t.values {
+          buf.push_str(" ${e.llt(ty)} ${e.int_text(ty, value)}, label %bb${t.targets[i]}")
+        }
+        buf.push_str(" ]")
+        e.line(buf.to_s())
       }
-      buf.push_str(" ]")
-      e.line(buf.to_s())
     }
-  } else if k == mtk_return {
-    if e.f.has_ret() {
-      ty = e.f.locals[0].ty
-      x = e.load(ty, e.read_addr(0), e.slot_vol(0))
-      e.line("ret ${e.llt(ty)} ${x}")
-    } else {
-      e.line("ret void")
+    case mtk_return {
+      if e.f.has_ret() {
+        ty = e.f.locals[0].ty
+        x = e.load(ty, e.read_addr(0), e.slot_vol(0))
+        e.line("ret ${e.llt(ty)} ${x}")
+      } else {
+        e.line("ret void")
+      }
     }
-  } else {
-    e.line("unreachable")
+    else {
+      e.line("unreachable")
+    }
   }
 }
 
@@ -1318,6 +1298,9 @@ fn ll_rvalue(e: LlEmit, r: MRvalue, pt: Int): String {
         return ll_cmp(e, r.op, ty, x, y)
       }
       if k == mrk_checked {
+        if mir_rv_verdict(r) {
+          return ll_checked_verdict(e, r.op, ty, x, y, r.ops[0])
+        }
         return ll_checked(e, r.op, ty, x, y)
       }
       return ll_binary(e, r.op, ty, x, y)
@@ -1336,13 +1319,13 @@ fn ll_rvalue(e: LlEmit, r: MRvalue, pt: Int): String {
   if k == mrk_struct {
     vals: Array(String) = []
     tys: Array(Int) = []
-    for i in 0..r.ops.size {
-      vals.push(e.value(r.ops[i]))
+    for op in r.ops {
+      vals.push(e.value(op))
       tys.push(e.ov_ty)
     }
     agg = "zeroinitializer"
-    for i in 0..vals.size {
-      agg = ll_insert(e, r.ty, agg, tys[i], vals[i], i)
+    for i, val in vals {
+      agg = ll_insert(e, r.ty, agg, tys[i], val, i)
     }
     return agg
   }
@@ -1403,27 +1386,28 @@ fn ll_binary(e: LlEmit, op: Int, ty: Int, x: String, y: String): String {
   lt = e.llt(ty)
   signed = e.ts.is_signed_int(ty)
   f = ty == mt_f64
-  name = "add"
-  if op == mop_add {
-    name = ll_pick(f, "fadd", "add")
+  name = if op == mop_add {
+    ll_pick(f, "fadd", "add")
   } else if op == mop_sub {
-    name = ll_pick(f, "fsub", "sub")
+    ll_pick(f, "fsub", "sub")
   } else if op == mop_mul {
-    name = ll_pick(f, "fmul", "mul")
+    ll_pick(f, "fmul", "mul")
   } else if op == mop_div {
-    name = ll_pick(f, "fdiv", ll_pick(signed, "sdiv", "udiv"))
+    ll_pick(f, "fdiv", ll_pick(signed, "sdiv", "udiv"))
   } else if op == mop_rem {
-    name = ll_pick(f, "frem", ll_pick(signed, "srem", "urem"))
+    ll_pick(f, "frem", ll_pick(signed, "srem", "urem"))
   } else if op == mop_and {
-    name = "and"
+    "and"
   } else if op == mop_or {
-    name = "or"
+    "or"
   } else if op == mop_xor {
-    name = "xor"
+    "xor"
   } else if op == mop_shl {
-    name = "shl"
+    "shl"
   } else if op == mop_shr {
-    name = ll_pick(signed, "ashr", "lshr")
+    ll_pick(signed, "ashr", "lshr")
+  } else {
+    "add"
   }
   t = e.tmp()
   e.line("${t} = ${name} ${lt} ${x}, ${y}")
@@ -1485,10 +1469,7 @@ fn ll_overflow(e: LlEmit, name: String, ty: Int, x: String, y: String): String {
     e.line("${v} = extractvalue ${pair} ${r}, 0")
     return v
   }
-  flag = "nsw"
-  if name.starts_with("u") {
-    flag = "nuw"
-  }
+  flag = if name.starts_with("u") { "nuw" } else { "nsw" }
   v = e.tmp()
   e.line("${v} = ${name[1..]} ${flag} ${lt} ${x}, ${y}")
   v
@@ -1519,10 +1500,7 @@ fn ll_arith_trap(e: LlEmit, c: String, div_zero: Bool) {
 // traps that name their function: arithmetic (the check's line, and its
 // column when the line has one check's), bounds (the function's start).
 fn ll_fn_site_at(e: LlEmit, file: Int, line: Int, col: Int): String {
-  path = "?"
-  if file >= 0 && file < e.m.files.size {
-    path = e.m.files[file]
-  }
+  path = if file >= 0 && file < e.m.files.size { e.m.files[file] } else { "?" }
   fname = e.f.source_name
   if fname.size == 0 {
     fname = e.f.symbol
@@ -1549,16 +1527,14 @@ fn ll_arith_block(e: LlEmit) {
   sufs = ["#to", "#td"]
   for k, kind in kinds {
     incoming: Array(String) = []
-    i = 0
-    while i < e.arith_keys.size {
-      parts = e.arith_keys[i].split(" ")
+    for i, arith_key in e.arith_keys {
+      parts = arith_key.split(" ")
       if parts[0] == kind {
         site = ll_fn_site_at(e, parts[1].to_i() ?? -1, parts[2].to_i() ?? 0, e.arith_cols[i])
         e.block("trap.${kind}.${i}")
         e.line("br label %trap.${kind}")
         incoming.push("[ ${site}, %trap.${kind}.${i} ]")
       }
-      i += 1
     }
     if incoming.size > 0 {
       e.block("trap.${kind}")
@@ -1600,6 +1576,72 @@ fn ll_trap_stubs(e: LlEmit) {
     o.push_str("define internal void ${ll_stub(e, "#td")}(i32 %s) #1 {\n")
     o.push_str("  call void @avant_trap_div_zero_in(i32 %s)\n  unreachable\n}\n\n")
   }
+}
+
+// A verdict check's trap (mir/ir.av, verdict checks): when c holds, the
+// runtime's trap with the check's text and the statement's site, from a
+// block of its own. Only the checked mode emits one, so its cost stays
+// out of every other build.
+fn ll_verdict_trap(e: LlEmit, c: String, text: MOperand) {
+  fail = e.part("verdict")
+  ok = e.part("verdict.ok")
+  e.line("br i1 ${c}, label %${fail}, label %${ok}")
+  e.block(fail)
+  keep = e.ov_ty
+  t = e.value(text)
+  e.ov_ty = keep
+  e.need("avant_trap_const_at")
+  e.line("call void @avant_trap_const_at(ptr ${t}, i32 ${e.site_ref()})")
+  e.line("unreachable")
+  e.block(ok)
+}
+
+// An overflow-checked operation kept as a verdict check: the plain
+// operation's value, and the verdict trap when it overflows, divides by
+// zero, or divides the least value by -1 (a % that the checker proved
+// safe is plain `srem` in the base build, where that pair is undefined).
+fn ll_checked_verdict(e: LlEmit, op: Int, ty: Int, x: String, y: String, text: MOperand): String {
+  lt = e.llt(ty)
+  signed = e.ts.is_signed_int(ty)
+  s = ll_pick(signed, "s", "u")
+  if op == mop_add || op == mop_sub || op == mop_mul {
+    name = if op == mop_sub { "sub" } else if op == mop_mul { "mul" } else { "add" }
+    pair = "{ ${lt}, i1 }"
+    e.need_intrinsic("declare ${pair} @llvm.${s}${name}.with.overflow.${lt}(${lt}, ${lt})")
+    r = e.tmp()
+    e.line("${r} = call ${pair} @llvm.${s}${name}.with.overflow.${lt}(${lt} ${x}, ${lt} ${y})")
+    o = e.tmp()
+    e.line("${o} = extractvalue ${pair} ${r}, 1")
+    ll_verdict_trap(e, o, text)
+    v = e.tmp()
+    e.line("${v} = extractvalue ${pair} ${r}, 0")
+    return v
+  }
+  z = e.tmp()
+  e.line("${z} = icmp eq ${lt} ${y}, 0")
+  if signed {
+    min = "-2147483648"
+    mt = e.ts.get(ty)
+    if mt.bits == 64 {
+      min = "-9223372036854775808"
+    } else if mt.bits == 8 {
+      min = "-128"
+    }
+    m1 = e.tmp()
+    e.line("${m1} = icmp eq ${lt} ${x}, ${min}")
+    m2 = e.tmp()
+    e.line("${m2} = icmp eq ${lt} ${y}, -1")
+    mm = e.tmp()
+    e.line("${mm} = and i1 ${m1}, ${m2}")
+    zz = e.tmp()
+    e.line("${zz} = or i1 ${z}, ${mm}")
+    z = zz
+  }
+  ll_verdict_trap(e, z, text)
+  name = ll_pick(op == mop_div, ll_pick(signed, "sdiv", "udiv"), ll_pick(signed, "srem", "urem"))
+  t = e.tmp()
+  e.line("${t} = ${name} ${lt} ${x}, ${y}")
+  t
 }
 
 fn ll_checked(e: LlEmit, op: Int, ty: Int, x: String, y: String): String {

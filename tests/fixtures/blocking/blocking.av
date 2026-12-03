@@ -1,0 +1,165 @@
+// C functions that block, declared `fun blocking` (tests/fixtures/blocking/
+// blocking.c): while one runs, its thread is native, so other threads'
+// collections go on without it; its heap arguments stay where they are;
+// in a task it gives its pool run back. Every wait in the C half is
+// bounded and answers -1 when it runs out, so each line below would show
+// a call that held the collection or the pool instead of hanging.
+//
+//   collect  a task waits in C until main sets a flag, after main has
+//            allocated and collected: main's collections cannot wait for
+//            the task
+//   pool     with a pool of 2, two tasks wait in C until a third task
+//            sets their flag: the third can start only if the waiting
+//            tasks gave their runs back
+//   thread   a C function starts a thread that calls an allocating Avant
+//            callback many times and waits for it (a synchronous driver
+//            call delivering on its own thread): the callback's
+//            registration and collections cannot wait for the caller
+//   here     a C function calls an allocating callback on the caller's
+//            own thread while a task allocates and collects: the
+//            callback rejoins the collector first
+//   pinned   a young String, an Array(Int) and a struct holding a String
+//            are passed to C, which reads them after a task's
+//            collections: they did not move
+//   answer   C answers through `&p` and returns a String, after a task's
+//            collections
+import std.sync
+
+struct Pair {
+  name: String
+  n: Int
+}
+
+lib bk {
+  blocking {
+    fun bk_wait(i: Int32): Int32
+    fun bk_thread_calls(f: fn(Int32): Int32, n: Int32): Int
+    fun bk_here_calls(f: fn(Int32): Int32, n: Int32): Int
+  }
+  fun blocking bk_hold_str(s: String, i: Int32): Int
+  fun blocking bk_hold_arr(xs: Array(Int), n: Int32, i: Int32): Int
+  fun blocking bk_hold_pair(p: Pair, i: Int32): Int
+  fun blocking bk_answer(out: Ptr(Ptr(Void)?), i: Int32): String
+  fun bk_set(i: Int32)
+  fun bk_reset(i: Int32)
+  fun bk_len(p: Ptr(Void)?): Int
+  fun avant_gc_collect
+}
+
+fn churn(n: Int): Int {
+  total = 0
+  for i in 0..n {
+    s = "item-${i}"
+    total += s.size
+  }
+  total
+}
+
+// Allocates, collects, then sets flag i.
+fn churn_then_set(i: Int): Int {
+  t = 0
+  for r in 0..4 {
+    t += churn(20000)
+    bk.avant_gc_collect()
+  }
+  bk.bk_set(i.to_i32())
+  t
+}
+
+fn on_call(k: Int32): Int32 {
+  s = "cb-${k}-${k * 3}"
+  parts = [s, "x${k}"]
+  if k % 64 == 0 {
+    bk.avant_gc_collect()
+  }
+  (parts[0].size + parts[1].size).to_i32()
+}
+
+fn expect_calls(n: Int): Int {
+  t = 0
+  for k in 0..n {
+    t += "cb-${k}-${k * 3}".size + "x${k}".size
+  }
+  t
+}
+
+fn text_hash(s: String): Int {
+  h = 0
+  for i in 0..s.size {
+    h = (h * 31 + s[i]) % 1000000007
+  }
+  h
+}
+
+fn main {
+  sync.set_pool_size(2)
+
+  // collect
+  h0 = spawn {
+    bk.bk_wait(0).to_i()
+  }
+  work = churn(20000)
+  bk.avant_gc_collect()
+  bk.bk_set(0)
+  puts("collect: ${h0.join() ?? 0} ${work > 0}")
+
+  // pool
+  h1 = spawn {
+    bk.bk_wait(1).to_i()
+  }
+  h2 = spawn {
+    bk.bk_wait(1).to_i()
+  }
+  h3 = spawn {
+    bk.bk_set(1)
+    7
+  }
+  puts("pool: ${h1.join() ?? 0} ${h2.join() ?? 0} ${h3.join() ?? 0}")
+
+  // thread
+  got = bk.bk_thread_calls(on_call, 3000)
+  puts("thread: ${got == expect_calls(3000)}")
+
+  // here
+  h4 = spawn {
+    churn_then_set(5)
+  }
+  got2 = bk.bk_here_calls(on_call, 3000)
+  _ = h4.join()
+  puts("here: ${got2 == expect_calls(3000)}")
+
+  // pinned
+  name = "pinned-${work}-${got}-and-some-more-text"
+  want = text_hash(name)
+  h5 = spawn {
+    churn_then_set(2)
+  }
+  r1 = bk.bk_hold_str(name, 2)
+  _ = h5.join()
+  xs: Array(Int) = []
+  for i in 0..100 {
+    xs.push(i * 7)
+  }
+  h6 = spawn {
+    churn_then_set(3)
+  }
+  r2 = bk.bk_hold_arr(xs, 100, 3)
+  _ = h6.join()
+  p = Pair { name: "pair-${work}", n: 5 }
+  wantp = text_hash(p.name) + 5
+  h7 = spawn {
+    churn_then_set(4)
+  }
+  r3 = bk.bk_hold_pair(p, 4)
+  _ = h7.join()
+  puts("pinned: ${r1 == want} ${r2 == 34650} ${r3 == wantp}")
+
+  // answer
+  out: Ptr(Void)? = nil
+  h8 = spawn {
+    churn_then_set(6)
+  }
+  a = bk.bk_answer(&out, 6)
+  _ = h8.join()
+  puts("answer: ${a} ${bk.bk_len(out)}")
+}

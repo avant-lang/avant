@@ -1,0 +1,197 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// A reorder of an Array while a walk of it runs, through another name than
+// the walked one. The walk reads each element by its position, so a sort,
+// a reverse, a shuffle, an insert, a delete_at or a delete_if of the walked
+// Array during the walk would make it read some elements twice and miss
+// others (and make a place name another element); through the walked name
+// it is a compile error (test_walks.av), through another name it traps,
+// naming the walk and the reorder. Each program is compiled in parallel
+// and its pre-optimization .ll emitted; an accepted one must print what it
+// should, one that traps must compile, end with a failure and say why.
+//   - the paths to another name: an alias, a function given the Array, a
+//     class field holding it, a lambda capturing an alias, a method of
+//     self called without `self.`, a task's own walk (the join's error);
+//   - the walks: `for`, `for i, x`, nested walks of one Array (the
+//     innermost walk is named; after an inner walk the outer one's mark
+//     stays), `each`, `any`, `find`, `min_by`, `delete_if`, a `for` and an
+//     `each` over structs (a place);
+//   - the reorders: `sort` (numbers, floats, strings), `sort` with a
+//     comparator (numbers, classes, structs), `sort_by`, `reverse`,
+//     `shuffle`, `insert`, `delete_at`, `try_delete_at`, `delete_if`;
+//   - every way out of a walk ends its mark: a break, a return, a `?`, a
+//     lambda's return (its turn only), a trap that ends a task (later tasks
+//     on the same pool threads sort freely); a continue keeps it;
+//   - a push, a pop or a clear through another name keeps its meaning (an
+//     element pushed is visited, a pop or a clear ends the walk sooner),
+//     and another Array of the walked type may be sorted;
+//   - the checker's proof: where nothing the body runs can reorder an
+//     Array of the walked type (no reorder of a receiver of a type that
+//     may lead to it, no call of a function value, and calls given such
+//     values only of functions that reorder no Array of that type, deep),
+//     the .ll has no mark; where something may, the .ll marks the walk.
+//     The count of marks is read from the emitted .ll
+//     (`avant_array_walk_begin` calls).
+//   - a sort moves the elements: a string read at a fixed index in a
+//     loop is read again after a sort of its array in the loop.
+
+class PCase {
+  pub tag: String = ""
+  pub src: String = ""
+  pub want: String = ""
+  // 1 accepted, 3 compiles and traps.
+  pub kind: Int = 0
+  // 0: no walk of the program is marked; 1: some walk is; -1: not read.
+  pub marks: Int = -1
+}
+
+fn accepted(tag: String, src: String, out: String, marks: Int): PCase {
+  f = PCase.new()
+  f.tag = tag
+  f.src = src
+  f.want = out
+  f.kind = 1
+  f.marks = marks
+  f
+}
+
+fn traps(tag: String, src: String, needle: String, marks: Int): PCase {
+  f = PCase.new()
+  f.tag = tag
+  f.src = src
+  f.want = needle
+  f.kind = 3
+  f.marks = marks
+  f
+}
+
+fn cases: Array(PCase) {
+  xs: Array(PCase) = []
+  xs.push(traps("alias-sort", "fn main {\n  xs = [5, 4, 3, 2, 1]\n  ys = xs\n  for x in xs {\n    ys.sort()\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-alias-sort.av:4:3 runs", 1))
+  xs.push(traps("call-reverse", "fn flip(a: Array(Int)) {\n  a.reverse()\n}\n\nfn main {\n  xs = [1, 2, 3, 4]\n  for x in xs {\n    flip(xs)\n    puts(x)\n  }\n}\n", "reverse of an array while a walk of it at wk-call-reverse.av:7:3 runs", 1))
+  xs.push(traps("holder-field", "class Holder {\n  pub items: Array(Int) = []\n}\n\nfn main {\n  xs = [3, 1, 2]\n  h = Holder.new()\n  h.items = xs\n  for x in xs {\n    h.items.sort()\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-holder-field.av:9:3 runs", 1))
+  xs.push(traps("closure-capture", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  f = () { ys.reverse() }\n  for x in xs {\n    f()\n    puts(x)\n  }\n}\n", "reverse of an array while a walk of it at wk-closure-capture.av:5:3 runs", 1))
+  xs.push(traps("implicit-self-method", "class Bag {\n  items: Array(Int)\n\n  fn initialize {\n    self.items = [3, 1, 2]\n  }\n\n  fn shake {\n    self.items.sort()\n  }\n\n  fn walk {\n    for x in self.items {\n      shake()\n      puts(x)\n    }\n  }\n}\n\nfn main {\n  Bag.new().walk()\n}\n", "sort of an array while a walk of it at wk-implicit-self-method.av:13:5 runs", 1))
+  xs.push(traps("nested-inner", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    for y in xs {\n      ys.sort()\n      n += y\n    }\n  }\n  puts(n)\n}\n", "sort of an array while a walk of it at wk-nested-inner.av:6:5 runs", 1))
+  xs.push(traps("nested-after-inner", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    for y in xs {\n      n += y\n    }\n    ys.sort()\n  }\n  puts(n)\n}\n", "sort of an array while a walk of it at wk-nested-after-inner.av:5:3 runs", 1))
+  xs.push(traps("each-alias", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  xs.each (x) {\n    ys.sort()\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-each-alias.av:4:5 runs", 1))
+  xs.push(traps("indexed-for", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for i, x in xs {\n    ys.reverse()\n    puts(i + x)\n  }\n}\n", "reverse of an array while a walk of it at wk-indexed-for.av:4:3 runs", 1))
+  xs.push(traps("any-alias", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  hit = xs.any (x) {\n    ys.sort()\n    x == 9\n  }\n  puts(hit)\n}\n", "sort of an array while a walk of it at wk-any-alias.av:4:11 runs", 1))
+  xs.push(traps("find-alias", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  got = xs.find (x) {\n    ys.reverse()\n    x == 9\n  }\n  puts(got ?? 0)\n}\n", "reverse of an array while a walk of it at wk-find-alias.av:4:11 runs", 1))
+  xs.push(traps("min-by-alias", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  got = xs.min_by (x) {\n    ys.sort()\n    x\n  }\n  puts(got ?? 0)\n}\n", "sort of an array while a walk of it at wk-min-by-alias.av:4:11 runs", 1))
+  xs.push(traps("delete-if-walk", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  xs.delete_if (x) {\n    ys.sort()\n    x == 1\n  }\n  puts(xs.size)\n}\n", "sort of an array while a walk of it at wk-delete-if-walk.av:4:5 runs", 1))
+  xs.push(traps("struct-place", "struct P {\n  x: Int\n}\n\nfn main {\n  ps = [P { x: 1 }, P { x: 2 }, P { x: 3 }]\n  qs = ps\n  for p in ps {\n    qs.reverse()\n    puts(p.x)\n  }\n}\n", "reverse of an array while a walk of it at wk-struct-place.av:8:3 runs", 1))
+  xs.push(traps("struct-each-place", "struct P {\n  x: Int\n}\n\nfn main {\n  ps = [P { x: 1 }, P { x: 2 }]\n  qs = ps\n  ps.each (p) {\n    qs.sort (a, b) { a.x > b.x }\n    p.x += 10\n  }\n  puts(ps[0].x)\n}\n", "sort of an array while a walk of it at wk-struct-each-place.av:8:5 runs", 1))
+  xs.push(traps("sort-comparator", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for x in xs {\n    ys.sort (a, b) { a > b }\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-sort-comparator.av:4:3 runs", 1))
+  xs.push(traps("sort-by", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for x in xs {\n    ys.sort_by (y) { -y }\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-sort-by.av:4:3 runs", 1))
+  xs.push(traps("shuffle", "import std.random\n\nfn main {\n  rng = random.Random.new(7)\n  xs = [1, 2, 3, 4, 5, 6]\n  ys = xs\n  for x in xs {\n    ys.shuffle(rng)\n    puts(x)\n  }\n}\n", "shuffle of an array while a walk of it at wk-shuffle.av:7:3 runs", 1))
+  xs.push(traps("insert", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for x in xs {\n    ys.insert(0, 9)\n    puts(x)\n  }\n}\n", "insert of an array while a walk of it at wk-insert.av:4:3 runs", 1))
+  xs.push(traps("delete-at", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for x in xs {\n    _ = ys.delete_at(0)\n    puts(x)\n  }\n}\n", "delete_at of an array while a walk of it at wk-delete-at.av:4:3 runs", 1))
+  xs.push(traps("try-delete-at", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for x in xs {\n    _ = ys.try_delete_at(0)\n    puts(x)\n  }\n}\n", "try_delete_at of an array while a walk of it at wk-try-delete-at.av:4:3 runs", 1))
+  xs.push(traps("delete-if-other", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  for x in xs {\n    ys.delete_if (y) { y == 1 }\n    puts(x)\n  }\n}\n", "delete_if of an array while a walk of it at wk-delete-if-other.av:4:3 runs", 1))
+  xs.push(traps("string-sort", "fn main {\n  xs = [\"pear\", \"fig\", \"apple\"]\n  ys = xs\n  for x in xs {\n    ys.sort()\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-string-sort.av:4:3 runs", 1))
+  xs.push(traps("float-reverse-call", "fn shake(a: Array(Float64)) {\n  a.sort()\n}\n\nfn main {\n  xs = [3.5, 1.5, 2.5]\n  xs.each (x) {\n    shake(xs)\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-float-reverse-call.av:7:5 runs", 1))
+  xs.push(traps("class-array-sort", "class C {\n  pub n: Int = 0\n}\n\nfn main {\n  cs = [C.new(), C.new()]\n  cs[0].n = 2\n  ds = cs\n  for c in cs {\n    ds.sort (a, b) { a.n < b.n }\n    puts(c.n)\n  }\n}\n", "sort of an array while a walk of it at wk-class-array-sort.av:9:3 runs", 1))
+  xs.push(accepted("in-task", "fn main {\n  h = spawn {\n    xs = [3, 1, 2]\n    ys = xs\n    n = 0\n    for x in xs {\n      ys.sort()\n      n += x\n    }\n    n\n  }\n  v = h.join() else e {\n    puts(e.what.contains(\"sort of an array while a walk of it at\"))\n    return\n  }\n  puts(v)\n}\n", "true\n", 1))
+  xs.push(accepted("task-recovers", "fn walk_sort: Int {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    ys.sort()\n    n += x\n  }\n  n\n}\n\nfn main {\n  bad = 0\n  for i in 0..8 {\n    h = spawn { walk_sort() }\n    if _ = h.join() {\n    } else {\n      bad += 1\n    }\n  }\n  ok = 0\n  for i in 0..8 {\n    h = spawn {\n      zs = [5, 4, 3]\n      zs.sort()\n      zs[0]\n    }\n    ok += h.join() ?? 0\n  }\n  ws = [2, 1]\n  vs = ws\n  vs.sort()\n  puts(\"\${bad} \${ok} \${ws[0]}\")\n}\n", "8 24 1\n", 1))
+  xs.push(accepted("break-ends-mark", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    if x == 1 {\n      break\n    }\n    n += count(ys)\n  }\n  ys.sort()\n  puts(\"\${n} \${xs[0]}\")\n}\n", "3 1\n", 1))
+  xs.push(accepted("return-ends-mark", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn first_big(xs: Array(Int), ys: Array(Int)): Int {\n  for x in xs {\n    if x > 1 {\n      return x\n    }\n    ys.push(count(ys))\n  }\n  0\n}\n\nfn main {\n  xs = [3, 1, 2]\n  puts(first_big(xs, xs))\n  xs.sort()\n  puts(xs[0])\n}\n", "3\n1\n", 1))
+  xs.push(accepted("try-ends-mark", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nclass Bad: Error {\n  pub message: String = \"bad\"\n}\n\nfn check(x: Int): Int | Bad {\n  if x == 1 {\n    return Bad.new()\n  }\n  x\n}\n\nfn sum(xs: Array(Int), ys: Array(Int)): Int | Bad {\n  n = 0\n  for x in xs {\n    n += check(x)?\n    ys.push(count(ys))\n  }\n  n\n}\n\nfn main {\n  xs = [3, 1, 2]\n  if v = sum(xs, xs) {\n    puts(v)\n  } else e {\n    puts(e.message)\n  }\n  xs.sort()\n  puts(xs[0])\n}\n", "bad\n1\n", 1))
+  xs.push(accepted("lambda-return-ends-turn", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  xs.each (x) {\n    if x == 1 {\n      return\n    }\n    n += x + count(ys)\n  }\n  ys.sort()\n  puts(\"\${n} \${xs[0]}\")\n}\n", "11 1\n", 1))
+  xs.push(accepted("continue-keeps-mark", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    if x == 1 {\n      continue\n    }\n    n += x + count(ys)\n  }\n  ys.reverse()\n  puts(\"\${n} \${xs[0]}\")\n}\n", "11 2\n", 1))
+  xs.push(traps("continue-then-reorder", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [3, 1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    if x == 3 {\n      continue\n    }\n    n += count(ys)\n    ys.reverse()\n  }\n  puts(n)\n}\n", "reverse of an array while a walk of it at wk-continue-then-reorder.av:12:3 runs", 1))
+  xs.push(accepted("string-row-after-sort", "fn main {\n  names = [\"c\", \"b\", \"a\"]\n  i = 0\n  while i < 2 {\n    names.sort()\n    puts(names[0])\n    i += 1\n  }\n}\n", "a\na\n", -1))
+  xs.push(accepted("alias-push-visited", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [1, 2]\n  ys = xs\n  n = 0\n  for x in xs {\n    if x < 4 {\n      ys.push(x + 2)\n    }\n    n += 1 + count(ys) - count(ys)\n  }\n  puts(\"\${n} \${xs.size}\")\n}\n", "5 5\n", 1))
+  xs.push(accepted("alias-pop-ends", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [1, 2, 3, 4]\n  ys = xs\n  n = 0\n  for x in xs {\n    _ = ys.pop()\n    n += 1 + count(ys) - count(ys)\n  }\n  puts(\"\${n} \${xs.size}\")\n}\n", "2 2\n", 1))
+  xs.push(accepted("alias-clear-ends", "fn count(a: Array(Int)): Int {\n  if a.size < 0 {\n    a.sort()\n  }\n  a.size\n}\n\nfn main {\n  xs = [1, 2, 3]\n  ys = xs\n  n = 0\n  xs.each (x) {\n    ys.clear()\n    n += 1 + count(ys) - count(ys)\n  }\n  puts(\"\${n} \${xs.size}\")\n}\n", "1 0\n", 1))
+  xs.push(accepted("other-array-sorted", "fn main {\n  xs = [3, 1, 2]\n  ys = [9, 8]\n  for x in xs {\n    ys.sort()\n    puts(x + ys[0])\n  }\n}\n", "11\n9\n10\n", 1))
+  xs.push(accepted("proof-param-sum", "fn total(xs: Array(Int)): Int {\n  s = 0\n  for x in xs {\n    s += x\n  }\n  xs.each (x) { s += x * 2 }\n  if xs.any((x) { x > 2 }) {\n    s += 1\n  }\n  s\n}\n\nfn main {\n  puts(total([3, 1, 2]))\n}\n", "19\n", 0))
+  xs.push(accepted("proof-field-chain", "class Acc {\n  items: Array(Int)\n  total: Int\n\n  fn initialize {\n    self.items = [1, 2, 3]\n    self.total = 0\n  }\n\n  fn sum {\n    for v in self.items {\n      self.total += v\n    }\n  }\n}\n\nfn main {\n  a = Acc.new()\n  a.sum()\n  puts(a.total)\n}\n", "6\n", 0))
+  xs.push(accepted("proof-own-push", "fn main {\n  xs = [3, 1, 2]\n  for x in xs {\n    if x == 3 {\n      xs.push(1)\n    }\n    puts(x)\n  }\n}\n", "3\n1\n2\n1\n", 0))
+  xs.push(accepted("proof-nested-same", "fn main {\n  xs = [1, 2, 3]\n  n = 0\n  for x in xs {\n    for y in xs {\n      n += x * y\n    }\n  }\n  puts(n)\n}\n", "36\n", 0))
+  xs.push(accepted("proof-other-type-sorted", "fn main {\n  xs = [3, 1, 2]\n  names = [\"b\", \"a\"]\n  for x in xs {\n    names.sort()\n    puts(\"\${x}\${names[0]}\")\n  }\n}\n", "3a\n1a\n2a\n", 0))
+  xs.push(accepted("proof-struct-place", "struct P {\n  x: Int\n  y: Int\n\n  fn bump {\n    self.x += 1\n  }\n}\n\nfn main {\n  ps = [P { x: 1, y: 2 }, P { x: 5, y: 1 }]\n  for p in ps {\n    p.x += p.y\n    p.bump()\n  }\n  puts(\"\${ps[0].x} \${ps[1].x}\")\n}\n", "4 7\n", 0))
+  xs.push(accepted("proof-calls-plain", "fn twice(n: Int): Int {\n  n * 2\n}\n\nfn main {\n  xs = [3, 1, 2]\n  s = 0\n  for x in xs {\n    s += twice(x)\n    puts(\"\${x}\")\n  }\n  puts(s)\n}\n", "3\n1\n2\n12\n", 0))
+  xs.push(accepted("proof-push-plain", "fn main {\n  args = [\"a\", \"b\"]\n  out: Array(String) = []\n  seen = Hash(String, Int).new()\n  for a in args {\n    out.push(a)\n    seen[a] = out.size\n  }\n  puts(\"\${out.size} \${seen.size}\")\n}\n", "2 2\n", 0))
+  xs.push(accepted("proof-push-alias-class", "class C {\n  pub n: Int = 0\n}\n\nfn main {\n  cs = [C.new(), C.new()]\n  ds = cs\n  k = 0\n  for c in cs {\n    ds.push(C.new())\n    k += 1\n    if k > 3 {\n      break\n    }\n  }\n  puts(cs.size)\n}\n", "6\n", 0))
+  xs.push(accepted("proof-callee-summary", "class Node {\n  pub kids: Array(Node) = []\n  pub n: Int = 0\n}\n\nfn total(xs: Array(Node)): Int {\n  t = 0\n  for x in xs {\n    t += x.n + total(x.kids)\n  }\n  t\n}\n\nfn main {\n  a = Node.new()\n  a.n = 1\n  b = Node.new()\n  b.n = 2\n  a.kids.push(b)\n  puts(total([a, b]))\n}\n", "5\n", 0))
+  xs.push(traps("callee-reorders-deep", "fn deep(a: Array(Int)) {\n  deeper(a)\n}\n\nfn deeper(a: Array(Int)) {\n  a.sort()\n}\n\nfn main {\n  xs = [3, 1, 2]\n  for x in xs {\n    deep(xs)\n    puts(x)\n  }\n}\n", "sort of an array while a walk of it at wk-callee-reorders-deep.av:11:3 runs", 1))
+  xs.push(traps("sort-comparator-pops", "class C {\n  pub n: Int = 0\n}\n\nfn main {\n  cs = [C.new(), C.new(), C.new(), C.new()]\n  for i in 0..4 {\n    cs[i].n = 4 - i\n  }\n  ds = cs\n  k = 0\n  cs.sort (a, b) {\n    if k == 0 {\n      _ = ds.pop()\n      _ = ds.pop()\n    }\n    k += 1\n    a.n < b.n\n  }\n  puts(cs.size)\n}\n", "an element was removed from an Array while a sort with a comparator of it ran", -1))
+  xs.push(accepted("sort-comparator-pushes", "fn main {\n  xs = [3, 1, 2]\n  ys = xs\n  k = 0\n  xs.sort (a, b) {\n    if k == 0 {\n      ys.push(0)\n    }\n    k += 1\n    a < b\n  }\n  puts(\"\${xs[0]} \${xs[1]} \${xs[2]} \${xs.size}\")\n}\n", "1 2 3 4\n", -1))
+  xs
+}
+
+// The calls of the walk's mark in an emitted .ll.
+fn mark_calls(ll: String): Int {
+  n = 0
+  for line in ll.split("\n") {
+    if line.contains("call ") && line.contains("@avant_array_walk_begin(") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn run_cases(c: Checks, compiler: String, dir: String, cases: Array(PCase)) {
+  jobs: Array(HJob) = []
+  for f in cases {
+    src = "${dir}/wk-${f.tag}.av"
+    _ = fs.write(src, f.src)
+    jobs.push(compile_job("", compiler, src, "${dir}/wk-${f.tag}.bin", "${dir}/wk-${f.tag}.log"))
+    args: Array(String) = []
+    args.push("__emit-ll")
+    args.push(src)
+    args.push("${dir}/wk-${f.tag}.ll")
+    jobs.push(HJob.new(compiler, args, "${dir}/wk-${f.tag}.ll.log"))
+  }
+  run_waves(jobs)
+  runs: Array(HJob) = []
+  for f2 in cases {
+    runs.push(run_job(dir, "wk-${f2.tag}.bin", "wk-${f2.tag}.run"))
+  }
+  run_waves(runs)
+  for i in 0..cases.size {
+    f3 = cases[i]
+    c.eq_int(jobs[2 * i].code, 0, "${f3.tag}: compiles")
+    if f3.kind == 1 {
+      c.eq_int(runs[i].code, 0, "${f3.tag}: exit 0")
+      c.eq_str(log_text("${dir}/wk-${f3.tag}.run.out"), f3.want, "${f3.tag}: stdout")
+    } else {
+      c.expect(runs[i].code != 0, "${f3.tag}: fails")
+      c.expect(log_text("${dir}/wk-${f3.tag}.run.err").contains(f3.want), "${f3.tag}: says ${f3.want}")
+    }
+    if f3.marks >= 0 {
+      c.eq_int(jobs[2 * i + 1].code, 0, "${f3.tag}: .ll emitted")
+      got = mark_calls(log_text("${dir}/wk-${f3.tag}.ll"))
+      if f3.marks == 0 && checked_verdicts() {
+        c.expect(true, "${f3.tag}: the marks not counted (the checked mode marks every walk)")
+      } else if f3.marks == 0 {
+        c.eq_int(got, 0, "${f3.tag}: no walk marked")
+      } else {
+        c.expect(got > 0, "${f3.tag}: a walk marked")
+      }
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_walk_reorder.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    run_cases(c, compiler, scratch_dir(), cases())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

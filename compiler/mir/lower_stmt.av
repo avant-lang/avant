@@ -26,12 +26,10 @@ pub fn (lw: MirLower) lower_body(body: Array(Stmt)) {
 }
 
 pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
-  i = 0
-  while i < body.size {
+  for i, st in body {
     if lw.failed() || !lw.open_now() {
       return
     }
-    st = body[i]
     if i == body.size - 1 && st.kind == st_if && st.tail_value && lw.lw_ret != mt_void {
       lw.cov_stmt(st)
       lw.lower_if_general(st, 2, -1, nil)
@@ -65,13 +63,22 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
       }
     }
     lw.lower_stmt(st)
-    i += 1
   }
 }
 
 // A block's statements: the deferred blocks its `defer` statements
 // leave run at its end, the latest first, when the end is reached.
+// A block is a scope for the boxes its variables are made in
+// (box_ready_copy).
 pub fn (lw: MirLower) lower_stmts(body: Array(Stmt)) {
+  ready = lw.box_ready_copy()
+  lw.lower_stmts_open(body)
+  lw.lw_cl.box_ready = ready
+}
+
+// The same, its variables staying in the enclosing scope (a loop's
+// statements before its head: its counter and bound).
+pub fn (lw: MirLower) lower_stmts_open(body: Array(Stmt)) {
   mark = lw.lw_ffi.pins.size
   lw.lower_stmts_in(body)
   lw.scope_end(mark)
@@ -80,13 +87,11 @@ pub fn (lw: MirLower) lower_stmts(body: Array(Stmt)) {
 // A block's statements, its deferred blocks left waiting (the caller
 // runs them with scope_end once the block's value is computed).
 pub fn (lw: MirLower) lower_stmts_in(body: Array(Stmt)) {
-  i = 0
-  while i < body.size {
+  for stmt in body {
     if lw.failed() || !lw.open_now() {
       return
     }
-    lw.lower_stmt(body[i])
-    i += 1
+    lw.lower_stmt(stmt)
   }
 }
 
@@ -279,7 +284,7 @@ pub fn (lw: MirLower) exit_status(v: MOperand, loc: Location): MOperand {
   u = lw.tmp(mt_u64, b.rv_cast(b.copy_local(x), mt_u64))
   inside = lw.tmp(mt_bool, b.rv_cmp(mop_le, u, b.c_u64(255)))
   ok = lw.trap_open(inside, false)
-  lw.trap_close(ok, "avant_trap_exit_status", lw.one(b.copy_local(x)), loc)
+  lw.trap_close(ok, "avant_trap_exit_status", [b.copy_local(x)], loc)
   lw.tmp(mt_i32, b.rv_cast(b.copy_local(x), mt_i32))
 }
 
@@ -339,7 +344,7 @@ pub fn (lw: MirLower) scope_end(mark: Int) {
     h = lw.lw_ffi.pins[top]
     lw.lw_ffi.pins.pop()
     lw.lw_ffi.pin_depth.pop()
-    if h <= mir_defer_base() {
+    if h <= mir_defer_base() && !mir_is_walk_entry(h) {
       st = lw.lw_ffi.defers[mir_defer_base() - h]
       lw.lw_ffi.defers.pop()
       if !lw.failed() && lw.open_now() {
@@ -365,12 +370,7 @@ pub fn (lw: MirLower) scope_value(v: MOperand, ty: Int, mark: Int): MOperand {
 // made in each copy (a copy on another way out does not pass through
 // this one).
 pub fn (lw: MirLower) run_defer(st: Stmt) {
-  ready = Set(String).new()
-  for key in lw.lw_cl.box_ready {
-    ready.add(key)
-  }
   lw.lower_stmts(st.body)
-  lw.lw_cl.box_ready = ready
 }
 
 pub fn (lw: MirLower) lower_if(st: Stmt) {
@@ -389,10 +389,7 @@ pub fn (lw: MirLower) lower_if(st: Stmt) {
     }
     bt = lw.lw_b.block()
     bf = lw.lw_b.block()
-    join = bf
-    if st.else_body.size > 0 || lw.lw_cov.on {
-      join = lw.lw_b.block()
-    }
+    join = if st.else_body.size > 0 || lw.lw_cov.on { lw.lw_b.block() } else { bf }
     lw.at(st.loc)
     lw.lw_b.branch(cv, bt, bf)
     lw.lw_b.at(bt)
@@ -418,9 +415,26 @@ pub fn (lw: MirLower) goto_if_open(bb: Int, loc: Location) {
 }
 
 pub fn (lw: MirLower) lower_while(st: Stmt) {
-  lw.lower_stmts(st.pre)
+  lw.lower_stmts_open(st.pre)
   if lw.failed() || !lw.open_now() {
     return
+  }
+  mk = -1
+  if mir_stmt_walk_marked(st, lw.lw_m.verdicts) {
+    // The walk's mark (lower_arr.av), on the hidden local holding the
+    // walked Array.
+    if pt = st.pre[0].target, v = st.pre[0].value {
+      aty = lw.ety(v)
+      if lw.failed() {
+        return
+      }
+      h = lw.var_find(pt.ident, aty)
+      if h < 0 {
+        lw.refuse(st.loc, "a walk without its array's local")
+        return
+      }
+      mk = lw.walk_mark_begin(true, h, st.loc, st.walk_proven)
+    }
   }
   head = lw.lw_b.block()
   lw.at(st.loc)
@@ -440,6 +454,7 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   }
   if st.latch > 0 && (st.for_kind == 1 || st.for_kind == 2) {
     lw.lower_latched(st, head, body, exit)
+    lw.walk_mark_end(mk, st.loc)
     return
   }
   lw.lw_heads.push(head)
@@ -451,6 +466,7 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   lw.lw_heads.pop()
   lw.lw_exits.pop()
   lw.lw_b.at(exit)
+  lw.walk_mark_end(mk, st.loc)
 }
 
 // The body of a `for` whose body holds a `defer` (parser parse_for): the
@@ -461,14 +477,12 @@ pub fn (lw: MirLower) lower_latched(st: Stmt, head: Int, body: Int, exit: Int) {
   latch = lw.lw_b.block()
   own: Array(Stmt) = []
   step: Array(Stmt) = []
-  i = 0
-  while i < st.body.size {
+  for i, stmt in st.body {
     if i < st.body.size - st.latch {
-      own.push(st.body[i])
+      own.push(stmt)
     } else {
-      step.push(st.body[i])
+      step.push(stmt)
     }
-    i += 1
   }
   lw.lw_heads.push(latch)
   lw.lw_exits.push(exit)
@@ -489,10 +503,7 @@ pub fn (lw: MirLower) lower_latched(st: Stmt, head: Int, body: Int, exit: Int) {
 // temporary, zeroed first (an arm without a value, or no match without
 // else, leaves the zero).
 pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
-  rty = mt_void
-  if t = e.ty {
-    rty = lw.ty_at(t, e.loc, "a switch value")
-  }
+  rty = if t = e.ty { lw.ty_at(t, e.loc, "a switch value") } else { mt_void }
   if lw.failed() {
     return lw.lw_b.c_i32(0)
   }
@@ -552,9 +563,10 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
     // (enum_switch_on), numbered before the arms: an edge to a block
     // numbered lower than its source is a back edge, and a back edge
     // polls (mir/gc.av).
-    pre = -1
-    if et0 = enum_ty, !lw.lw_cov.on && e.cases.size > 1 && enum_labels_dense(e) {
-      pre = lw.lw_b.block()
+    pre = if et0 = enum_ty, !lw.lw_cov.on && e.cases.size > 1 && enum_labels_dense(e) {
+      lw.lw_b.block()
+    } else {
+      -1
     }
     // A range label is two compares before the switch, in a block
     // numbered before the arms (no back edge, no poll): chosen by time,
@@ -627,14 +639,8 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
         j += 1
       }
     }
-    other = -1
-    if e.has_else || lw.lw_cov.on {
-      other = lw.lw_b.block()
-    }
-    trap = -1
-    if et = enum_ty {
-      trap = lw.lw_b.block()
-    }
+    other = if e.has_else || lw.lw_cov.on { lw.lw_b.block() } else { -1 }
+    trap = if et = enum_ty { lw.lw_b.block() } else { -1 }
     join = lw.lw_b.block()
     if other < 0 {
       other = join
@@ -654,8 +660,8 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
     } else if on_bool {
       t_true = other
       t_false = other
-      for bi in 0..values.size {
-        if values[bi] != 0 {
+      for bi, value in values {
+        if value != 0 {
           t_true = targets[bi]
         } else {
           t_false = targets[bi]
@@ -666,9 +672,9 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
       lw.lw_b.switch_on(cv, values, targets, other)
     }
     for i in 0..e.cases.size {
-      for q2 in 0..entries.size {
+      for q2, entry in entries {
         if entry_arm[q2] == i {
-          lw.lw_b.at(entries[q2])
+          lw.lw_b.at(entry)
           lw.cov_branch(e.cases[i].loc)
           lw.at(e.cases[i].loc)
           lw.lw_b.goto(arms[i])
@@ -744,15 +750,15 @@ pub fn (lw: MirLower) enum_switch_on(cv: MOperand, et: Ty?, e: Expr, values: Arr
   last = e.cases.size - 1
   vals2: Array(Int) = []
   tg2: Array(Int) = []
-  for i in 0..values.size {
+  for i, value in values {
     inlast = false
     for l in e.cases[last].labels {
-      if l.int_val == values[i] {
+      if l.int_val == value {
         inlast = true
       }
     }
     if !inlast {
-      vals2.push(values[i])
+      vals2.push(value)
       tg2.push(targets[i])
     }
   }
@@ -804,12 +810,10 @@ pub fn (lw: MirLower) lower_arm(body: Array(Stmt), dest: Int, sw: Expr) {
 }
 
 pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
-  i = 0
-  while i < body.size {
+  for i, st in body {
     if lw.failed() || !lw.open_now() {
       return
     }
-    st = body[i]
     if i == body.size - 1 && st.kind == st_expr && !ast_stmt_exits(st) {
       if e = st.expr {
         v = lw.lower_expr(e)
@@ -825,7 +829,6 @@ pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
       }
     }
     lw.lower_stmt(st)
-    i += 1
   }
 }
 
@@ -862,8 +865,8 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
   // compare's next block and, under coverage, its entry.
   sizes: Array(Int) = []
   size_blocks: Array(Int) = []
-  for i2 in 0..e.cases.size {
-    for label in e.cases[i2].labels {
+  for c in e.cases {
+    for label in c.labels {
       seen = false
       for z in sizes {
         if z == label.text.size {
@@ -882,37 +885,25 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
   lab_size: Array(Int) = []
   lab_text: Array(String) = []
   lab_loc: Array(Location) = []
-  for k0 in 0..sizes.size {
-    for i5 in 0..e.cases.size {
-      for label3 in e.cases[i5].labels {
-        if label3.text.size != sizes[k0] {
+  for k0, size in sizes {
+    for i5, c in e.cases {
+      for label3 in c.labels {
+        if label3.text.size != size {
           continue
         }
         lab_arm.push(i5)
         lab_size.push(k0)
         lab_text.push(label3.text)
         lab_loc.push(label3.loc)
-        nx = -1
-        if sizes[k0] != 0 {
-          nx = b.block()
-        }
+        nx = if size != 0 { b.block() } else { -1 }
         lab_next.push(nx)
-        en = -1
-        if lw.lw_cov.on {
-          en = b.block()
-        }
+        en = if lw.lw_cov.on { b.block() } else { -1 }
         lab_entry.push(en)
       }
     }
   }
-  arms: Array(Int) = []
-  for i in 0..e.cases.size {
-    arms.push(b.block())
-  }
-  other = -1
-  if e.has_else || lw.lw_cov.on {
-    other = b.block()
-  }
+  arms: Array(Int) = Array(Int).new(e.cases.size, (i) { b.block() })
+  other = if e.has_else || lw.lw_cov.on { b.block() } else { -1 }
   join = b.block()
   if other < 0 {
     other = join
@@ -922,7 +913,7 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
   args0.push(b.copy_local(s))
   n = lw.call_to(mt_i64, "avant_str_size", args0)
   b.switch_on(n, sizes, size_blocks, other)
-  for k in 0..sizes.size {
+  for k, size in sizes {
     b.at(size_blocks[k])
     open = true
     for q in 0..lab_arm.size {
@@ -934,7 +925,7 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
         // Each label enters through its own block, which counts it.
         target = lab_entry[q]
       }
-      if sizes[k] == 0 {
+      if size == 0 {
         b.goto(target)
         open = false
       } else {
@@ -943,7 +934,7 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
         margs: Array(MOperand) = []
         margs.push(b.copy_local(sd))
         margs.push(b.str_const(lab_text[q]))
-        margs.push(b.c_i64(sizes[k]))
+        margs.push(b.c_i64(size))
         qv = lw.call_to(mt_i32, "memcmp", margs)
         eq = lw.tmp(mt_bool, b.rv_cmp(mop_eq, qv, b.c_i32(0)))
         b.branch(eq, target, lab_next[q])
@@ -958,18 +949,18 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
       b.goto(other)
     }
   }
-  for q2 in 0..lab_arm.size {
+  for q2, q in lab_arm {
     if lab_entry[q2] >= 0 {
       b.at(lab_entry[q2])
       lw.cov_branch(lab_loc[q2])
       lw.at(e.loc)
-      b.goto(arms[lab_arm[q2]])
+      b.goto(arms[q])
     }
   }
-  for i4 in 0..e.cases.size {
+  for i4, c in e.cases {
     b.at(arms[i4])
-    lw.lower_arm(e.cases[i4].body, dest, e)
-    lw.goto_if_open(join, e.cases[i4].loc)
+    lw.lower_arm(c.body, dest, e)
+    lw.goto_if_open(join, c.loc)
   }
   if e.has_else || lw.lw_cov.on {
     b.at(other)

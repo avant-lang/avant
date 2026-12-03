@@ -59,16 +59,22 @@ pub fn json_quote(s: String): String {
   b = Buf.new()
   b.push_str("\"")
   for c in s.bytes {
-    if c == 92 {
-      b.push_str("\\\\")
-    } else if c == 34 {
-      b.push_str("\\\"")
-    } else if c == 36 {
-      b.push_str("\\$")
-    } else if c == 10 {
-      b.push_str("\\n")
-    } else {
-      b.push_byte(c)
+    switch c {
+      case 92 {
+        b.push_str("\\\\")
+      }
+      case 34 {
+        b.push_str("\\\"")
+      }
+      case 36 {
+        b.push_str("\\$")
+      }
+      case 10 {
+        b.push_str("\\n")
+      }
+      else {
+        b.push_byte(c)
+      }
     }
   }
   b.push_str("\"")
@@ -202,17 +208,10 @@ pub fn json_unsupported(ty: Ty, where: String): String {
 // `json.encode_into(buf, value)`: the call becomes a call of the
 // function written for its type.
 pub fn (checker_self: Checker) check_json_call(expr: Expr): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "json.${expr.callee} takes no block")
-    return checker_self.t_int()
-  }
   if expr.callee == "decode" {
     return checker_self.check_json_decode(expr)
   }
-  want = 1
-  if expr.callee == "encode_into" {
-    want = 2
-  }
+  want = if expr.callee == "encode_into" { 2 } else { 1 }
   if expr.args.size != want || expr.field_exprs.size > 0 {
     for a in expr.args {
       checker_self.check_expr(a)
@@ -281,8 +280,7 @@ pub fn (checker_self: Checker) check_json_decode(expr: Expr): Ty {
     return checker_self.t_int()
   }
   sig = checker_self.json_decode_root(ty, expr.loc) ?? return checker_self.t_int()
-  for k in 0..expr.field_names.size {
-    named = expr.field_names[k]
+  for k, named in expr.field_names {
     known = false
     for prm in sig.node.params {
       if prm.name == named && prm.name != "text" {
@@ -295,9 +293,9 @@ pub fn (checker_self: Checker) check_json_decode(expr: Expr): Ty {
     }
   }
   args: Array(Expr) = []
-  for i in 0..expr.args.size {
+  for i, arg in expr.args {
     if i != 1 {
-      args.push(expr.args[i])
+      args.push(arg)
     }
   }
   expr.args = args
@@ -385,13 +383,22 @@ pub fn (checker_self: Checker) json_call_to(expr: Expr, sig: FuncSig, arg_tys: A
     }
     got = checker_self.fit_call_arg(expr.args[i], got, sig.params[i])
     if !ty_assignable(got, sig.params[i]) {
+      // The number as written: decode's type, its second argument, is
+      // no longer among the arguments.
       n = i + 1
+      if expr.callee == "decode" && i > 0 {
+        n = i + 2
+      }
       checker_self.fail(expr.args[i].loc, "argument ${n} of json.${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}")
     }
     i += 1
   }
   if expr.args.size > sig.params.size {
-    checker_self.fail(expr.loc, "json.${expr.callee} takes at most ${sig.params.size + 1} arguments")
+    most = sig.params.size
+    if expr.callee == "decode" {
+      most += 1
+    }
+    checker_self.fail(expr.loc, "json.${expr.callee} takes at most ${most} arguments")
   }
   expr.resolved = sig.node.emit_name
   expr.receiver = nil
@@ -419,8 +426,11 @@ pub fn (checker_self: Checker) json_register(name: String, text: String, gen: Js
   tokens = lex.tokenize()
   ps = Parser.new(src, tokens)
   p = ps.parse()
+  // No program's source reaches this parse: a failure is a compiler
+  // bug, and refusing here keeps the callers from writing a call to a
+  // function that was never registered.
   if p.functions.size != 1 || ps.has_err() {
-    checker_self.fail(loc, "internal error: the code written for std.json does not parse:\n${text}")
+    checker_self.fail(loc, "internal: the code written for std.json does not parse:\n${text}")
     return nil
   }
   fnn = p.functions[0]
@@ -482,8 +492,8 @@ pub fn json_mark_stmts(body: Array(Stmt), from: Array(String), to: Array(TypeNam
 
 pub fn json_mark_expr(e: Expr, from: Array(String), to: Array(TypeName)) {
   if e.kind == ex_struct || e.kind == ex_name {
-    for i in 0..from.size {
-      if (e.kind == ex_struct && e.type_name == from[i]) || (e.kind == ex_name && e.ident == from[i]) {
+    for i, name in from {
+      if (e.kind == ex_struct && e.type_name == name) || (e.kind == ex_name && e.ident == name) {
         e.derived = true
         e.elem_type = clone_type_name(to[i])
       }
@@ -590,10 +600,7 @@ pub fn json_dec_call(ty: Ty, j: String, deps: Array(Ty)): String {
 // (a struct or a class, or an Array or a Hash holding one), which moves
 // the cursor.
 pub fn json_nests(ty: Ty): Bool {
-  t = ty
-  if ty.is_nilable() && ty.members.size == 2 {
-    t = ty_without_nil(ty)
-  }
+  t = if ty.is_nilable() && ty.members.size == 2 { ty_without_nil(ty) } else { ty }
   if t.is_int() || t.is_float() || t.is_string() || t.is_bool() || t.is_enum() || json_std_type(t, "Json") || json_std_type(t, "JsonValue") {
     return false
   }
@@ -762,8 +769,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   b.push_str("  }\n")
   b.push_str("  found = 0\n")
   names: Array(String) = []
-  for i in 0..ty.fields.size {
-    f = ty.fields[i]
+  for i, f in ty.fields {
     key = json_quote(f.name)
     names.push(key)
     tf = gen.ph(f.ty)
@@ -776,10 +782,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
     if opt && f.defaulted {
       b.push_str("  s${i} = false\n")
     }
-    inner = f.ty
-    if opt {
-      inner = ty_without_nil(f.ty)
-    }
+    inner = if opt { ty_without_nil(f.ty) } else { f.ty }
     reader = json_scalar_reader(inner)
     if reader.size > 0 {
       // A scalar is read by name in one runtime call, as `doc.f64(name)`
@@ -860,8 +863,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   lit = Buf.new()
   lit.push_str("${t0} {")
   first = true
-  for i in 0..ty.fields.size {
-    f = ty.fields[i]
+  for i, f in ty.fields {
     if !f.defaulted {
       if !f.ty.is_nilable() {
         b.push_str("  g${i} = f${i} ?? return codec_missing(${json_quote(f.name)})\n")
@@ -879,8 +881,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   }
   lit.push_str(" }")
   b.push_str("  out = ${lit.to_s()}\n")
-  for i in 0..ty.fields.size {
-    f = ty.fields[i]
+  for i, f in ty.fields {
     if f.defaulted {
       if f.ty.is_nilable() {
         b.push_str("  if s${i} {\n")

@@ -418,6 +418,22 @@ fn test_std_regex(c: Checks) {
   c.eq_int(counted.count("aa ba"), 2, "count")
   c.eq_int(counted.count("zz"), 0, "count none")
   counted.close()
+  // count is the number of matches `matches` walks, an empty match found
+  // ahead of where the search started included (it was counted twice:
+  // `$` on "ab" counted 2).
+  for pat in ["$", "(?i)$", "x*$", "\\b"] {
+    er = must_compile(c, pat, false, "count of ${pat}")
+    for t in ["ab", "x\n", "\x00\x03", "a b", ""] {
+      walked = 0
+      it = er.matches(t)
+      while m = it.next() {
+        walked += 1
+      }
+      c.eq_int(er.count(t), walked, "count of ${pat} on a text of ${t.size} bytes is the matches walked")
+      c.eq_str(count_of(er.try_count(t)), "count ${walked}", "try_count of ${pat} on a text of ${t.size} bytes is the matches walked")
+    }
+    er.close()
+  }
 
   back = "(a)\\1"
   bref = must_compile(c, back, false, "backref")
@@ -671,7 +687,23 @@ fn test_std_regex(c: Checks) {
     // to that byte, gives PCRE2's answers (a NUL byte in the text included).
     tr_src = fs.read("tests/fixtures/strings/regex_translate.av") ?? ""
     c.expect(tr_src.size > 0, "regex_translate.av read")
-    regex_child(c, compiler, stamp, "regex-translate", tr_src, "re2c: pattern stays on PCRE2 (anchor): ^ab", "", "1050 cases, 0 differ\n")
+    regex_child(c, compiler, stamp, "regex-translate", tr_src, "re2c: pattern stays on PCRE2 (anchor): ^ab", "", "2376 cases, 0 differ\n")
+    // A scanner takes the longest match, PCRE2 its first choice: the
+    // patterns where a choice could make them differ stay on PCRE2, each
+    // with the choice named, and the others stay on re2c.
+    if tl = fs.read("${scratch()}/regex-${stamp}-regex-translate.log") {
+      c.expect(tl.contains("(an alternation whose shorter branch comes first): a|ab"), "regex-translate: a|ab stays on PCRE2")
+      c.expect(tl.contains("(an alternation whose shorter branch comes first): crawl|crawler"), "regex-translate: crawl|crawler stays on PCRE2")
+      c.expect(tl.contains("(a loop over a byte that can also follow it): a?(?:ab)?"), "regex-translate: a?(?:ab)? stays on PCRE2")
+      c.expect(tl.contains("(a group inside a loop that an iteration can pass by): (?:(a)?b)*"), "regex-translate: (?:(a)?b)* stays on PCRE2")
+      c.expect(tl.contains("(a lazy loop inside a group or loop): (a.*?b)c"), "regex-translate: (a.*?b)c stays on PCRE2")
+      c.expect(tl.contains("(non-greedy): .*?c(?:c)"), "regex-translate: a lazy end followed by more stays on PCRE2")
+      for kept in ["): a.*?bc", "): (a|b)*c", "): (?:(a)b)*c", "): x?(a.*?bc)", "): crawler|crawl", "): [ab]*ab", "): a.*?bb", "): (.*?)}}"] {
+        c.expect(!tl.contains(kept), "regex-translate: the pattern of '${kept}' stays on re2c")
+      }
+    } else {
+      c.expect(false, "regex-translate compile log")
+    }
 
     // The scanner generator runs with its warnings: a pattern whose scanner
     // re2c warns about stays on PCRE2 with re2c's message on stderr, and

@@ -13,8 +13,8 @@ import checker.names
 import checker
 
 pub fn (checker_self: Checker) subst_get(keys: Array(String), vals: Array(Ty), name: String): Ty? {
-  for i in 0..keys.size {
-    if keys[i] == name {
+  for i, key in keys {
+    if key == name {
       return vals[i]
     }
   }
@@ -93,12 +93,10 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
   }
   if pattern.origin.size > 0 {
     if pattern.origin == actual.origin && pattern.ty_args.size == actual.ty_args.size {
-      i = 0
-      while i < pattern.ty_args.size {
-        if !checker_self.unify_ty(pattern.ty_args[i], actual.ty_args[i], keys, vals) {
+      for i, ty_arg in pattern.ty_args {
+        if !checker_self.unify_ty(ty_arg, actual.ty_args[i], keys, vals) {
           return false
         }
-        i += 1
       }
       return true
     }
@@ -244,26 +242,25 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
   vals: Array(Ty) = []
   later: Array(Int) = []
   checker_self.infer_note = ""
-  i = 0
-  while i < params.size {
+  for i, param in params {
     if i < arg_tys.size {
-      if checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(params[i]) {
+      if checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(param) {
         // `[]` says nothing of a type parameter.
+        checker_self.infer_note = empty_array_note(i)
         return nil
       }
-      if params[i].is_union() {
-        u = checker_self.unify_union(params[i], arg_tys[i], keys, vals)
+      if param.is_union() {
+        u = checker_self.unify_union(param, arg_tys[i], keys, vals)
         if u == 0 {
           return nil
         }
         if u == 2 {
           later.push(i)
         }
-      } else if !checker_self.unify_ty(params[i], arg_tys[i], keys, vals) {
+      } else if !checker_self.unify_ty(param, arg_tys[i], keys, vals) {
         return nil
       }
     }
-    i += 1
   }
   for name in tparams {
     if got = checker_self.subst_get(keys, vals, name) {
@@ -282,20 +279,21 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
     }
   }
   out: Array(Ty) = []
-  i = 0
-  while i < tparams.size {
-    if got = checker_self.subst_get(keys, vals, tparams[i]) {
-      out.push(got)
-    } else {
-      return nil
-    }
-    i += 1
+  for tparam in tparams {
+    got = checker_self.subst_get(keys, vals, tparam) ?? return nil
+    out.push(got)
   }
   out
 }
 
+// Why a call cannot infer a type parameter from its argument i, a `[]`.
+pub fn empty_array_note(i: Int): String {
+  ": argument ${i + 1} is [], which says nothing of the element type; give it one (xs: Array(Int) = [] before the call)"
+}
+
 pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
   checker_self.infer_err_params = []
+  checker_self.infer_note = ""
   keys: Array(String) = []
   vals: Array(Ty) = []
   if pat.origin.size == 0 && act.origin.size == 0 {
@@ -305,8 +303,8 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
     }
   } else if pat.origin == act.origin {
     if pat.ty_args.size == act.ty_args.size {
-      for i in 0..pat.ty_args.size {
-        if !checker_self.unify_ty(pat.ty_args[i], act.ty_args[i], keys, vals) {
+      for i, ty_arg in pat.ty_args {
+        if !checker_self.unify_ty(ty_arg, act.ty_args[i], keys, vals) {
           return nil
         }
       }
@@ -316,12 +314,15 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
   } else {
     return nil
   }
-  i = 0
-  while i < params.size {
-    if i < arg_tys.size && !checker_self.unify_ty(params[i], arg_tys[i], keys, vals) {
+  for i, param in params {
+    if i < arg_tys.size && checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(checker_self.subst_ty(param, keys, vals)) {
+      // `[]` says nothing of a type parameter the receiver leaves open.
+      checker_self.infer_note = empty_array_note(i)
       return nil
     }
-    i += 1
+    if i < arg_tys.size && !checker_self.unify_ty(param, arg_tys[i], keys, vals) {
+      return nil
+    }
   }
   for name in tparams {
     if got = checker_self.subst_get(keys, vals, name) {
@@ -332,14 +333,9 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
     }
   }
   out: Array(Ty) = []
-  i = 0
-  while i < tparams.size {
-    if got = checker_self.subst_get(keys, vals, tparams[i]) {
-      out.push(got)
-    } else {
-      return nil
-    }
-    i += 1
+  for tparam in tparams {
+    got = checker_self.subst_get(keys, vals, tparam) ?? return nil
+    out.push(got)
   }
   out
 }
@@ -359,8 +355,8 @@ pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: 
       if !pat.same_as(recv) {
         return nil
       }
-      for k in 0..arg_tys.size {
-        if !ty_assignable(arg_tys[k], sig.params[k]) && !(checker_self.is_empty_array_ty(arg_tys[k]) && checker_self.empty_fits(arg_tys[k], sig.params[k])) && !checker_self.lit_set_fits(arg_tys[k], sig.params[k]) {
+      for k, arg_ty in arg_tys {
+        if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
           return nil
         }
       }
@@ -442,7 +438,13 @@ pub fn (checker_self: Checker) fill_defaults(expr: Expr, fnn: Function) {
       spliced.is_default = true
       expr.args.push(spliced)
     } else {
-      checker_self.fail(expr.loc, "${fnn.name} ${arity_text(fnn)}, given ${expr.args.size}")
+      // Reached only past a default that is not trailing (refused at
+      // the declaration): the count fits, this parameter is left out.
+      shown = fnn.name
+      if fnn.name == "initialize" && fnn.owner.size > 0 {
+        shown = "${fnn.owner}.new"
+      }
+      checker_self.fail(expr.loc, "${fnn.params[i].name} of ${shown} has no default and no argument")
       return
     }
   }
@@ -472,8 +474,7 @@ pub fn (checker_self: Checker) check_default_arg(expr: Expr, i: Int, params: Arr
   saved_self = checker_self.self_ty
   saved_name = checker_self.self_name
   saved_floors = checker_self.lam_scopes
-  fresh: Array(Scope) = []
-  checker_self.scopes = fresh
+  checker_self.scopes = []
   checker_self.push_scope()
   if expr.int_bits != 0 {
     for j in 0..i {
@@ -486,6 +487,12 @@ pub fn (checker_self: Checker) check_default_arg(expr: Expr, i: Int, params: Arr
   for f in saved_floors {
     floors.push(0)
   }
+  if !fnn.generic && fnn.inst_args.size == 0 && checker_self.err_at(expr.args[i].loc) {
+    // Refused where it is written (below); checking it again here would
+    // say it a second time.
+    checker_self.scopes = saved_scopes
+    return params[i]
+  }
   checker_self.lam_scopes = floors
   checker_self.current_module = fnn.mod_name
   checker_self.self_ty = nil
@@ -497,6 +504,17 @@ pub fn (checker_self: Checker) check_default_arg(expr: Expr, i: Int, params: Arr
   checker_self.lam_scopes = saved_floors
   checker_self.scopes = saved_scopes
   got
+}
+
+// Whether an error was reported at loc already.
+pub fn (checker_self: Checker) err_at(loc: Location): Bool {
+  at = "${loc.show()}: "
+  for e in checker_self.errors.items {
+    if e.show().starts_with(at) {
+      return true
+    }
+  }
+  false
 }
 
 pub fn (checker_self: Checker) drop_spliced_defaults(expr: Expr) {
@@ -527,15 +545,11 @@ pub fn (checker_self: Checker) split_named_args(expr: Expr) {
   pos: Array(Expr) = []
   names: Array(String) = []
   vals: Array(Expr) = []
-  for i in 0..expr.args.size {
-    a = expr.args[i]
+  for i, a in expr.args {
     if a.is_default {
       continue
     }
-    name = ""
-    if i < expr.field_names.size {
-      name = expr.field_names[i]
-    }
+    name = if i < expr.field_names.size { expr.field_names[i] } else { "" }
     if name.size > 0 {
       names.push(name)
       vals.push(a)
@@ -567,17 +581,15 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
   }
   npos = expr.args.size
   for i in 0..fnn.params.size {
-    none: Array(Expr) = []
-    given.push(none)
+    given.push([])
   }
   written: Array(Int) = []
   ok = true
-  for k in 0..expr.field_exprs.size {
+  for k, v in expr.field_exprs {
     name = expr.field_names[k]
-    v = expr.field_exprs[k]
     p = -1
-    for j in 0..fnn.params.size {
-      if fnn.params[j].name == name {
+    for j, param in fnn.params {
+      if param.name == name {
         p = j
       }
     }
@@ -603,10 +615,7 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
     }
   }
   expr.field_exprs = []
-  names: Array(String) = []
-  for i in 0..npos {
-    names.push("")
-  }
+  names: Array(String) = Array(String).new(npos, "")
   for i in npos..fnn.params.size {
     if given[i].size > 0 {
       names.push(fnn.params[i].name)
@@ -627,10 +636,7 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
       return given
     }
   }
-  order: Array(Int) = []
-  for i in 0..npos {
-    order.push(i)
-  }
+  order: Array(Int) = Array(Int).new(npos, (i) { i })
   order.concat(written)
   for i in npos..fnn.params.size {
     if given[i].size == 0 {
@@ -638,8 +644,8 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
     }
   }
   same = true
-  for i in 0..order.size {
-    if order[i] != i {
+  for i, o in order {
+    if o != i {
       same = false
     }
   }
@@ -728,12 +734,7 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
     return nil
   }
   from = sig.node.type_params
-  to: Array(TypeName) = []
-  i = 0
-  while i < from.size {
-    to.push(ty_to_type_name(subst[i], loc))
-    i += 1
-  }
+  to: Array(TypeName) = Array(TypeName).new(from.size, (i) { ty_to_type_name(subst[i], loc) })
   emit = sig_mangle(sig.node.name, subst)
   if existing = checker_self.find_instance(emit) {
     return checker_self.find_sig_by_node(existing)
@@ -741,8 +742,7 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
   inst = clone_function(sig.node)
   subst_function_types(inst, from, to)
   inst.generic = false
-  tp: Array(String) = []
-  inst.type_params = tp
+  inst.type_params = []
   inst.emit_name = emit
   ia: Array(Ty) = []
   ia.concat(subst)
@@ -755,11 +755,9 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
   saved_scope = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = inst.mod_name
   params: Array(Ty) = []
-  i = 0
-  while i < inst.params.size {
-    params.push(checker_self.resolver.resolve_value(inst.params[i].type))
+  for param in inst.params {
+    params.push(checker_self.resolver.resolve_value(param.type))
     checker_self.pull_resolve()
-    i += 1
   }
   ret = checker_self.t_void()
   if t = inst.return_type {
@@ -806,8 +804,7 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   inst = clone_function(sig.node)
   subst_function_types(inst, from, to)
   inst.generic = false
-  tp: Array(String) = []
-  inst.type_params = tp
+  inst.type_params = []
   inst.emit_name = emit
   ia: Array(Ty) = []
   ia.concat(subst)
@@ -821,11 +818,9 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   saved_scope = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = inst.mod_name
   params: Array(Ty) = []
-  i = 0
-  while i < inst.params.size {
-    params.push(checker_self.resolver.resolve_value(inst.params[i].type))
+  for param in inst.params {
+    params.push(checker_self.resolver.resolve_value(param.type))
     checker_self.pull_resolve()
-    i += 1
   }
   ret = checker_self.t_void()
   if t = inst.return_type {
@@ -880,9 +875,8 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
   cands: Array(FuncSig) = []
   saw_generic = false
   named = checker_self.fn_indices_named(name)
-  x = 0
-  while x < named.size {
-    sig = checker_self.functions[named[x]]
+  for idx in named {
+    sig = checker_self.functions[idx]
     if sig.name == name {
       is_inst = false
       for instance in checker_self.instances {
@@ -898,8 +892,8 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
           }
         } else {
           ok = true
-          for k in 0..arg_tys.size {
-            if !ty_assignable(arg_tys[k], sig.params[k]) && !(checker_self.is_empty_array_ty(arg_tys[k]) && checker_self.empty_fits(arg_tys[k], sig.params[k])) && !checker_self.lit_set_fits(arg_tys[k], sig.params[k]) {
+          for k, arg_ty in arg_tys {
+            if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
               ok = false
             }
           }
@@ -909,7 +903,6 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
         }
       }
     }
-    x += 1
   }
   if cands.size == 0 {
     if saw_generic {
@@ -919,8 +912,8 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
     }
     only: FuncSig? = nil
     n = 0
-    for xx in 0..named.size {
-      sig = checker_self.functions[named[xx]]
+    for idx in named {
+      sig = checker_self.functions[idx]
       if sig.name == name && checker_self.fn_candidate(sig.node) && !checker_self.sig_is_instance(sig) && !sig.node.generic && arity_ok(sig.node, arg_tys.size) {
         only = sig
         n += 1
@@ -936,8 +929,8 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
       shown = "${checker_self.call_mod}.${name}"
     }
     all: Array(FuncSig) = []
-    for x2 in 0..named.size {
-      sig2 = checker_self.functions[named[x2]]
+    for idx in named {
+      sig2 = checker_self.functions[idx]
       if sig2.name == name && checker_self.fn_candidate(sig2.node) && !checker_self.sig_is_instance(sig2) {
         all.push(sig2)
       }
@@ -947,9 +940,9 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
     } else if all.size > 0 {
       checker_self.fail_no_fit(loc, shown, all, arg_tys)
     } else if checker_self.call_mod.size > 0 {
+      // A bare call reaches match_func only when a function of its name
+      // is visible (check_call), so only a qualified one can name none.
       checker_self.fail_hint(loc, "unknown function ${shown}", checker_self.module_name_hint(checker_self.call_mod, name))
-    } else if !checker_self.refuse_std_bare(loc, name) {
-      checker_self.fail_hint(loc, "unknown function ${shown}", checker_self.fn_hint(name))
     }
     return nil
   }
@@ -960,10 +953,11 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
   }
   chosen = cands[0]
   if chosen.node.generic {
+    // A generic candidate's substitution was found above with these
+    // same arguments.
     if subst = checker_self.infer_subst(chosen.node, chosen.params, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), chosen.ret, expected) {
       return checker_self.instantiate_function(chosen, subst, loc)
     }
-    checker_self.fail(loc, "cannot infer type argument")
     return nil
   }
   chosen
@@ -971,8 +965,8 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
 
 pub fn (checker_self: Checker) has_private_fn(mod: String, name: String): Bool {
   named = checker_self.fn_indices_named(name)
-  for x in 0..named.size {
-    sig = checker_self.functions[named[x]]
+  for idx in named {
+    sig = checker_self.functions[idx]
     if sig.name == name && sig.node.mod_name == mod && !sig.node.vis {
       return true
     }
@@ -1005,11 +999,9 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   cands: Array(FuncSig) = []
   saw_generic = false
   named = checker_self.method_indices_named(name)
-  x = 0
-  while x < named.size {
-    sig = checker_self.methods[named[x]]
+  for idx in named {
+    sig = checker_self.methods[idx]
     if sig.node.type_method {
-      x += 1
       continue
     }
     if sig.owner == owner {
@@ -1020,8 +1012,8 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
       if mod_ok {
         if sig.name == name {
           is_inst = false
-          for j in 0..checker_self.instances.size {
-            if checker_self.instances[j].ol_index == sig.node.ol_index {
+          for instance in checker_self.instances {
+            if instance.ol_index == sig.node.ol_index {
               is_inst = true
             }
           }
@@ -1038,8 +1030,8 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
               }
             } else {
               ok = true
-              for k in 0..arg_tys.size {
-                if !ty_assignable(arg_tys[k], sig.params[k]) && !(checker_self.is_empty_array_ty(arg_tys[k]) && checker_self.empty_fits(arg_tys[k], sig.params[k])) && !checker_self.lit_set_fits(arg_tys[k], sig.params[k]) {
+              for k, arg_ty in arg_tys {
+                if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
                   ok = false
                 }
               }
@@ -1051,12 +1043,10 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
         }
       }
     }
-    x += 1
   }
   if act = checker_self.resolver.get_named(owner), act.origin.size > 0 {
-    x = 0
-    while x < named.size {
-      sig = checker_self.methods[named[x]]
+    for idx in named {
+      sig = checker_self.methods[idx]
       if sig.owner != owner && sig.node.generic && sig.name == name && (sig.node.owner_mod.size == 0 || act.mod_name.size == 0 || sig.node.owner_mod == act.mod_name) {
         if recv = sig.node.receiver, checker_self.method_is_visible(sig.node, checker_self.current_module) && arity_ok(sig.node, arg_tys.size) {
           is_inst = false
@@ -1073,7 +1063,6 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
           }
         }
       }
-      x += 1
     }
   }
   // (A container's methods took the literals' fit in container_subst.)
@@ -1082,23 +1071,22 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     by_recv = true
   }
   if cands.size == 0 && !saw_generic && lits.size > 0 && !by_recv {
-    x = 0
-    while x < named.size {
-      sig = checker_self.methods[named[x]]
+    for idx in named {
+      sig = checker_self.methods[idx]
       if sig.owner == owner && sig.name == name && !sig.node.generic && arity_ok(sig.node, arg_tys.size) && checker_self.method_is_visible(sig.node, checker_self.current_module) {
         mod_ok = true
         if owner_mod.size > 0 && sig.node.owner_mod.size > 0 && sig.node.owner_mod != owner_mod {
           mod_ok = false
         }
         is_inst = false
-        for j in 0..checker_self.instances.size {
-          if checker_self.instances[j].ol_index == sig.node.ol_index {
+        for instance in checker_self.instances {
+          if instance.ol_index == sig.node.ol_index {
             is_inst = true
           }
         }
         ok = mod_ok && !is_inst
-        for k in 0..arg_tys.size {
-          if !ty_assignable(arg_tys[k], sig.params[k]) {
+        for k, arg_ty in arg_tys {
+          if !ty_assignable(arg_ty, sig.params[k]) {
             if !(k < lits.size && lits[k] && sig.params[k].is_integer()) {
               ok = false
             }
@@ -1108,7 +1096,6 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
           cands.push(sig)
         }
       }
-      x += 1
     }
     cands = checker_self.prefer_array_literals(cands, arg_tys)
     if cands.size > 1 {
@@ -1118,11 +1105,12 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   }
   if cands.size == 0 {
     if saw_generic {
-      checker_self.fail(loc, "cannot infer type argument")
+      checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
+      checker_self.infer_note = ""
     } else {
       all: Array(FuncSig) = []
-      for x2 in 0..named.size {
-        sig2 = checker_self.methods[named[x2]]
+      for idx in named {
+        sig2 = checker_self.methods[idx]
         if !sig2.node.type_method && sig2.owner == owner && sig2.name == name && checker_self.method_is_visible(sig2.node, checker_self.current_module) && !checker_self.sig_is_instance(sig2) {
           if owner_mod.size == 0 || sig2.node.owner_mod.size == 0 || sig2.node.owner_mod == owner_mod {
             all.push(sig2)
@@ -1174,14 +1162,20 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
       return checker_self.instantiate_method(chosen, subst_c2, loc)
     }
-    checker_self.fail(loc, "cannot infer type argument")
+    // A defensive stop: the candidate was chosen by the same
+    // container_subst with these arguments, so it gives an answer here
+    // unless the receiver changed between the two (the stale receiver
+    // once did).
+    checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
+    checker_self.infer_note = ""
     return nil
   }
   if chosen.node.generic {
+    // Found above with these same arguments (infer_subst or
+    // subst_for_method, which is the same call).
     if subst = checker_self.subst_for_method(chosen, owner, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
       return checker_self.instantiate_method(chosen, subst, loc)
     }
-    checker_self.fail(loc, "cannot infer type argument")
     return nil
   }
   chosen
@@ -1291,11 +1285,8 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   // first name before building it.
   root = recv
   while root.kind == ex_field {
-    if o = root.object {
-      root = o
-    } else {
-      return ""
-    }
+    o = root.object ?? return ""
+    root = o
   }
   if root.kind != ex_name {
     return ""
@@ -1373,10 +1364,7 @@ pub fn (checker_self: Checker) fail_no_type_fn(loc: Location, recv: Expr, tn: St
       }
     }
   }
-  hint = ""
-  if t2 = ty_seen {
-    hint = checker_self.type_fn_hint(t2, callee)
-  }
+  hint = if t2 = ty_seen { checker_self.type_fn_hint(t2, callee) } else { "" }
   checker_self.fail_hint(loc, "${tn} has no type-level function ${callee}", hint)
 }
 
@@ -1463,18 +1451,11 @@ pub fn (checker_self: Checker) layout_size_form(expr: Expr): Bool {
 }
 
 pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${ty.show()}.${expr.callee} does not take a block")
-    return checker_self.t_int()
-  }
   arg_tys: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
-    arg_tys.push(checker_self.check_call_arg(expr.args[i]))
-    i += 1
+  for arg in expr.args {
+    arg_tys.push(checker_self.check_call_arg(arg))
   }
   cands: Array(FuncSig) = []
-  saw_instance = false
   saw_private = false
   for sig in checker_self.methods {
     if sig.owner == ty.name {
@@ -1488,8 +1469,8 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
             saw_private = true
           } else if arity_ok(sig.node, arg_tys.size) {
             ok = true
-            for k in 0..arg_tys.size {
-              if !ty_assignable(arg_tys[k], sig.params[k]) && !(checker_self.is_lit_expr(expr.args[k]) && arg_tys[k].is_numeric() && sig.params[k].is_numeric()) && !(checker_self.is_empty_array_ty(arg_tys[k]) && checker_self.empty_fits(arg_tys[k], sig.params[k])) && !checker_self.lit_set_fits(arg_tys[k], sig.params[k]) {
+            for k, arg_ty in arg_tys {
+              if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_lit_expr(expr.args[k]) && arg_ty.is_numeric() && sig.params[k].is_numeric()) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
                 ok = false
               }
             }
@@ -1497,8 +1478,6 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
               cands.push(sig)
             }
           }
-        } else {
-          saw_instance = true
         }
       }
     }
@@ -1513,13 +1492,9 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
           all.push(sig)
         }
       }
-      if all.size > 0 {
-        checker_self.fail_no_fit(expr.loc, "${ty.show()}.${expr.callee}", all, arg_tys)
-      } else if saw_instance {
-        checker_self.fail(expr.loc, "${ty.show()}.${expr.callee} is an instance method; call it on a value")
-      } else {
-        checker_self.fail_hint(expr.loc, "${ty.show()} has no type-level function ${expr.callee}", checker_self.type_fn_hint(ty, expr.callee))
-      }
+      // type_call_target found a type-level function of this name on
+      // ty, so all is never empty.
+      checker_self.fail_no_fit(expr.loc, "${ty.show()}.${expr.callee}", all, arg_tys)
     }
     return checker_self.t_int()
   }
@@ -1530,7 +1505,7 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
   }
   sig = cands[0]
   if sig.node.generic {
-    checker_self.fail(expr.loc, "type-level functions on generic types are not supported yet")
+    checker_self.fail(expr.loc, "${ty.show()}.${expr.callee} has type parameters of its own, which a type-level function cannot have yet: write it as a plain function")
     return checker_self.t_int()
   }
   given = expr.args.size
@@ -1565,19 +1540,25 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
   if got = checker_self.dispatch_deferred(expr, expected) {
     return got
   }
-  arg_tys: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
-    arg_tys.push(checker_self.check_call_arg(expr.args[i]))
-    i += 1
-  }
   visible = false
   named = checker_self.fn_indices_named(expr.callee)
-  for x in 0..named.size {
-    sig = checker_self.functions[named[x]]
+  for idx in named {
+    sig = checker_self.functions[idx]
     if sig.name == expr.callee && checker_self.fn_is_visible(sig.node, checker_self.current_module) {
       visible = true
     }
+  }
+  arg_tys: Array(Ty) = []
+  i = 0
+  while i < expr.args.size {
+    if !visible && expr.args[i].kind == ex_lambda {
+      // A lambda takes its parameters' types from the function it is
+      // passed to; with no such function only the unknown name is said.
+      arg_tys.push(checker_self.t_int())
+    } else {
+      arg_tys.push(checker_self.check_call_arg(expr.args[i]))
+    }
+    i += 1
   }
   if !visible {
     if !checker_self.refuse_std_bare(expr.loc, expr.callee) {
@@ -1667,12 +1648,10 @@ pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, owner: String, ke
       return false
     }
     if pat.origin == act.origin && pat.ty_args.size == act.ty_args.size {
-      i = 0
-      while i < pat.ty_args.size {
-        if !checker_self.unify_ty(pat.ty_args[i], act.ty_args[i], keys, vals) {
+      for i, ty_arg in pat.ty_args {
+        if !checker_self.unify_ty(ty_arg, act.ty_args[i], keys, vals) {
           return false
         }
-        i += 1
       }
       return true
     }
@@ -1695,15 +1674,13 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, owner: String, d
   if !checker_self.seed_method_subst(sig, owner, keys, vals) {
     return false
   }
-  i = 0
-  while i < deferred.size {
-    if deferred[i] == 0 && i < sig.params.size {
+  for i, d in deferred {
+    if d == 0 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
       if !checker_self.early_arg_unifies(args[i], ctypes[i], pty, keys, vals) {
         return false
       }
     }
-    i += 1
   }
   i = 0
   while i < deferred.size {
@@ -1724,17 +1701,13 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, owner: String, d
 
 pub fn (checker_self: Checker) collect_method_deferred(expr: Expr, owner: String, deferred: Array(Int), ctypes: Array(Ty)): Array(FuncSig) {
   cands: Array(FuncSig) = []
-  i = 0
-  while i < checker_self.methods.size {
-    sig = checker_self.methods[i]
+  for sig in checker_self.methods {
     if sig.node.type_method {
-      i += 1
       continue
     }
     if sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_deferred_ok(sig, owner, deferred, ctypes, expr.args) {
       cands.push(sig)
     }
-    i += 1
   }
   cands
 }
@@ -1743,24 +1716,17 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
   sig = chosen
   keys: Array(String) = []
   vals: Array(Ty) = []
-  if !checker_self.seed_method_subst(sig, owner, keys, vals) {
-    checker_self.fail(expr.loc, "cannot infer type argument")
-    return checker_self.t_int()
-  }
-  i = 0
-  while i < deferred.size {
-    if deferred[i] == 0 && i < sig.params.size {
+  // The candidate passed these same steps in method_deferred_ok; they
+  // are taken again for the substitution they build.
+  _ = checker_self.seed_method_subst(sig, owner, keys, vals)
+  for i, d in deferred {
+    if d == 0 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
-      if !checker_self.early_arg_unifies(expr.args[i], ctypes[i], pty, keys, vals) {
-        n = i + 1
-        checker_self.fail(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} is ${ctypes[i].show()}, expected ${pty.show()}")
-        return checker_self.t_int()
-      }
+      _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], pty, keys, vals)
       // `[]` and the literals take their parameters' types now that the
       // method is chosen.
       ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], checker_self.subst_ty(sig.params[i], keys, vals))
     }
-    i += 1
   }
   i = 0
   while i < expr.args.size {
@@ -1769,12 +1735,10 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
       if i < sig.params.size {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
       }
+      // A lambda or function name that does not fit was refused by
+      // check_fn_arg itself; what it returns binds the parameters.
       got = checker_self.check_fn_arg(expr.args[i], pty)
-      if !checker_self.unify_ty(pty, got, keys, vals) && !ty_assignable(got, pty) && !checker_self.fn_compatible(got, pty) {
-        n = i + 1
-        checker_self.fail(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} ${checker_self.arg_is_text(got, pty)}")
-        return checker_self.t_int()
-      }
+      _ = checker_self.unify_ty(pty, got, keys, vals)
     }
     i += 1
   }
@@ -1798,11 +1762,8 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
         return checker_self.t_int()
       }
     }
-    if inst = checker_self.instantiate_method(sig, subst, expr.loc) {
-      sig = inst
-    } else {
-      return checker_self.t_int()
-    }
+    inst = checker_self.instantiate_method(sig, subst, expr.loc) ?? return checker_self.t_int()
+    sig = inst
   }
   base = deferred.size
   given = expr.args.size
@@ -1847,19 +1808,11 @@ pub fn (checker_self: Checker) field_fn_call(expr: Expr, object: Ty, field_ty: T
 }
 
 pub fn (checker_self: Checker) dispatch_method(expr: Expr, object: Ty, expected: Ty?): Ty {
-  owner = object.name
-  if builtin_receiver_ok(object) {
-    owner = object.show()
-  }
-  saved_recv = checker_self.match_recv
-  checker_self.match_recv = nil
+  owner = if builtin_receiver_ok(object) { object.show() } else { object.name }
   if container_owner(object).size > 0 {
     owner = container_owner(object)
-    checker_self.match_recv = object
   }
-  got = checker_self.dispatch_method_of(expr, object, expected, owner)
-  checker_self.match_recv = saved_recv
-  got
+  checker_self.dispatch_method_of(expr, object, expected, owner)
 }
 
 pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expected: Ty?, owner: String): Ty {
@@ -1886,16 +1839,14 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
   if checker_self.expr_has_deferred(expr) {
     deferred: Array(Int) = []
     ctypes: Array(Ty) = []
-    i = 0
-    while i < expr.args.size {
-      if checker_self.arg_is_deferred(expr.args[i]) {
+    for arg in expr.args {
+      if checker_self.arg_is_deferred(arg) {
         deferred.push(1)
         ctypes.push(checker_self.t_int())
       } else {
         deferred.push(0)
-        ctypes.push(checker_self.check_call_arg(expr.args[i]))
+        ctypes.push(checker_self.check_call_arg(arg))
       }
-      i += 1
     }
     if checker_self.has_err() {
       return checker_self.t_int()
@@ -1911,12 +1862,20 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     }
   }
   arg_tys: Array(Ty) = []
-  i = 0
-  while i < expr.args.size {
-    arg_tys.push(checker_self.check_call_arg(expr.args[i]))
-    i += 1
+  for arg in expr.args {
+    arg_tys.push(checker_self.check_call_arg(arg))
   }
-  if sig = checker_self.match_method(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args)) {
+  // A container receiver is matched by its type (match_recv), set only
+  // for this match: its arguments are checked already, and a call among
+  // them (`xs.add(Box.new(2))`) matches its own receiver.
+  saved_recv = checker_self.match_recv
+  checker_self.match_recv = nil
+  if container_owner(object).size > 0 {
+    checker_self.match_recv = object
+  }
+  found = checker_self.match_method(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args))
+  checker_self.match_recv = saved_recv
+  if sig = found {
     checker_self.fill_defaults(expr, sig.node)
     i = 0
     while i < expr.args.size {
@@ -1962,7 +1921,7 @@ pub fn (checker_self: Checker) sig_text(shown: String, sig: FuncSig): String {
   b = Buf.new()
   b.push_str(shown)
   b.push_str("(")
-  for i in 0..sig.params.size {
+  for i, param in sig.params {
     if i > 0 {
       b.push_str(", ")
     }
@@ -1970,7 +1929,7 @@ pub fn (checker_self: Checker) sig_text(shown: String, sig: FuncSig): String {
       b.push_str(sig.node.params[i].name)
       b.push_str(": ")
     }
-    b.push_str(sig.params[i].show())
+    b.push_str(param.show())
     if i < sig.node.params.size {
       if d = sig.node.params[i].default {
         b.push_str(" = ...")
@@ -2008,11 +1967,11 @@ pub fn arity_text(fnn: Function): String {
 pub fn (checker_self: Checker) arg_types_text(arg_tys: Array(Ty)): String {
   b = Buf.new()
   b.push_str("(")
-  for i in 0..arg_tys.size {
+  for i, arg_ty in arg_tys {
     if i > 0 {
       b.push_str(", ")
     }
-    b.push_str(checker_self.arg_shown(i, arg_tys[i]))
+    b.push_str(checker_self.arg_shown(i, arg_ty))
   }
   b.push_str(")")
   b.to_s()
@@ -2074,7 +2033,8 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
         return
       }
     }
-    checker_self.fail(loc, "${shown} does not take ${checker_self.arg_types_text(arg_tys)}: ${checker_self.sig_text(shown, sig)}")
+    // Not reached: one signature is refused by its caller's candidate
+    // test only for its count or an argument's type.
     return
   }
   any_count = false
@@ -2099,10 +2059,7 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
     list.push_str(" and ${more} more")
   }
   if !any_count {
-    word = "arguments"
-    if argc == 1 {
-      word = "argument"
-    }
+    word = if argc == 1 { "argument" } else { "arguments" }
     checker_self.fail(loc, "no overload of ${shown} takes ${argc} ${word}: ${list.to_s()}")
     return
   }
@@ -2119,8 +2076,8 @@ pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_
   plain: Array(FuncSig) = []
   for sig in cands {
     adopts = false
-    for k in 0..arg_tys.size {
-      if k < sig.params.size && arg_tys[k].lit_arr && sig.params[k].is_set() {
+    for k, arg_ty in arg_tys {
+      if k < sig.params.size && arg_ty.lit_arr && sig.params[k].is_set() {
         adopts = true
       }
     }

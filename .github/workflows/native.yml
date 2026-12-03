@@ -11,9 +11,8 @@
 # file_read trusted the size and failed, and the suite ran serially (the
 # PR 48 seed log shows exclusive files interleaved in walk order).
 # This job runs the suite on an instrumented B on
-# pushes to any branch: Codecov compares the pull
-# request report with the master report, and branch pushes give feature
-# branches their own coverage and test-analytics data. An instrumented B makes every
+# pushes to master and on pull requests: Codecov compares the pull
+# request's report with master's. An instrumented B makes every
 # child compile pay for coverage (suite 365s against 159-183s
 # uninstrumented on the same runner image).
 #
@@ -32,17 +31,21 @@
 #
 # Tag pushes are `release.yml` (the same seed builds B there, and B the
 # shipped compiler on the new back end).
-# `native` also writes junit.xml and coverage/lcov.info (soft Codecov; not the
-# merge gate). Suite sets AVANT_COVERAGE_REPORT=0; the compiler CLI is
+# `native` also writes junit.xml and three coverage reports, the compiler's
+# (coverage/compiler.lcov), the standard library's (coverage/lcov.info) and
+# the runtime's (coverage/runtime.lcov) (soft Codecov, one flag each; not
+# the merge gate). Suite sets AVANT_COVERAGE_REPORT=0; the compiler CLI is
 # quiet anyway so `run FILE.av` stdout stays the program.
 # `AVANT_COVERAGE_REPORT=0` also hides the table of a covered program.
 # Hit counters are one shared map.
-# The suite sets AVANT_COVERAGE_LCOV=0. A later step writes coverage/lcov.info
-# once, after those processes have exited.
-# Push runs on every branch so branch uploads reach Codecov. There is
-# no pull_request trigger: a same-repo PR is covered by the push of its
-# head branch, seed is the pull-request correctness gate, and one run
-# per commit is enough for Codecov (tags never hit this workflow).
+# The suite sets AVANT_COVERAGE_LCOV=0. A later step writes
+# coverage/compiler.lcov once, after those processes have exited.
+# It runs on master's pushes (Codecov's base) and on pull requests (the
+# report Codecov compares with it); seed is the pull-request correctness
+# gate, and tags never run this workflow. After the three reports, one
+# step prints their summary (tools/cov-summary.py: lines and branches of
+# the compiler, lib/std and the runtime, codecov.yml's ignored paths left
+# out) to the log and the job's summary page; soft, as the uploads are.
 
 name: native
 
@@ -50,8 +53,8 @@ env:
   # The verify mode (the MIR verifier at stage final and LLVM's
   # verifier) for every compile CI makes.
   AVANT_VERIFY: "1"
-  AVANT_SEED_VERSION: v0.51.0
-  AVANT_SEED_SHA256: bb8133e44b4d829c55495359232d2fee26f94476e9dfe7b0b71f3dd694397791
+  AVANT_SEED_VERSION: v0.52.0
+  AVANT_SEED_SHA256: 5842c8ec691bf18bd4a229f2f58773e53b5812cafd05876536bff5bdcfc8126b
 
 "on":
   push:
@@ -59,6 +62,10 @@ env:
       - master
   pull_request:
 
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it): a tag moved upstream runs no new code in these jobs, one
+# of which builds the release asset. An update changes the two together
+# (tests/tools/ci-local.sh checks every `uses:` has both).
 permissions:
   contents: read
 
@@ -74,7 +81,7 @@ jobs:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Prefer non-Azure Ubuntu mirrors
         run: bash .github/setup-apt-mirrors.sh
@@ -98,7 +105,7 @@ jobs:
 
       - name: Cache LLVM 22.1.8
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -117,6 +124,14 @@ jobs:
       - name: Build runtime objects
         run: sh runtime/build.sh
 
+      # The runtime's coverage: its objects built again with clang's
+      # source coverage into runtime/build/san/coverage, which every
+      # program the suite builds links (AVANT_RUNTIME_SANITIZE on the
+      # suite's step), each process writing its counts into a file of its
+      # own in coverage/prof/. runtime/build/ itself is unchanged.
+      - name: Build the runtime with source coverage
+        run: sh runtime/build.sh --sanitize=coverage
+
       - name: Build the bundled re2c
         # The static re2c a release ships (tools/build-re2c.sh), beside
         # bin/avant-b so the suite uses it.
@@ -128,19 +143,22 @@ jobs:
       - name: Download ${{ env.AVANT_SEED_VERSION }} compiler
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/avant-seed.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o /tmp/avant-seed.tar.gz \
             "https://github.com/avant-lang/avant/releases/download/${AVANT_SEED_VERSION}/avant-linux-x86_64.tar.gz"
           echo "${AVANT_SEED_SHA256}  /tmp/avant-seed.tar.gz" | sha256sum -c -
           tar -C /tmp -xzf /tmp/avant-seed.tar.gz
           test -x /tmp/avant-linux-x86_64/avant
 
+      # The seed links the runtime's thread-locals object
+      # (runtime/build/avant_tls.o) itself, last, as tools/letters.sh's B
+      # build relies on; naming it again defines its symbols twice.
       - name: Seed → B
         env:
           AVANT_COVERAGE: "1"
           AVANT_COVERAGE_MAP: ${{ github.workspace }}/coverage.map
         run: |
           set -euo pipefail
-          /tmp/avant-linux-x86_64/avant compile compiler/main.av bin/avant-b --debug runtime/build/avant_llvm.o runtime/build/avant_tls.o
+          /tmp/avant-linux-x86_64/avant compile compiler/main.av bin/avant-b --debug runtime/build/avant_llvm.o
 
       # Do not inherit AVANT_COVERAGE here. B would compile hello with
       # coverage and overwrite coverage.map, and the suite would then
@@ -148,51 +166,120 @@ jobs:
       - name: Smoke hello
         run: ./bin/avant-b run examples/hello.av
 
+      # Which code this runner's suite tests: the level the test programs
+      # compile at and each vendored library's CPU path (hosted runners
+      # differ, some with AVX-512, some without).
+      - name: CPU paths
+        run: sh .github/cpu-paths.sh bin/avant-b
+
+      # Three reports from the one suite run: the compiler's (B's own
+      # hits, written below), the standard library's (`--coverage`: each
+      # test program compiled with coverage, its lib/ and tests/ lines in
+      # coverage/lcov.info) and the runtime's (the instrumented runtime's
+      # counts in coverage/prof/).
       - name: Native suite on B
         env:
           AVANT_COMPILER: ./bin/avant-b
           AVANT_COVERAGE_LCOV: "0"
           AVANT_COVERAGE_REPORT: "0"
+          AVANT_RUNTIME_SANITIZE: coverage
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/coverage/prof/%p.profraw
         run: |
           set -euo pipefail
-          ./bin/avant-b test --junit junit.xml
+          ./bin/avant-b test --coverage --junit junit.xml
 
       # One writer. The suite left the hit file complete and did not open
       # coverage/lcov.info. This process reads that file and writes the report.
       - name: Write coverage report
         if: always()
         env:
-          AVANT_COVERAGE_LCOV: coverage/lcov.info
+          AVANT_COVERAGE_LCOV: coverage/compiler.lcov
           AVANT_COVERAGE_REPORT: "0"
         run: |
           if [ -x ./bin/avant-b ]; then
             ./bin/avant-b help
           fi
 
+      # The runtime's counts merged, and its report per file of the
+      # instrumented objects (the source paths are runtime/..., as
+      # runtime/build.sh writes them).
+      - name: Write the runtime's coverage report
+        if: always()
+        run: |
+          set -eu
+          llvm=/opt/llvm-22.1.8/bin
+          # One count file per process: a file several processes share
+          # (LLVM's %Nm pool) is lost whole when one of them is stopped
+          # while it writes (a test's ulimit -f, a killed child); such a
+          # process's own file is read past.
+          find coverage/prof -name '*.profraw' > coverage/prof.list
+          [ -s coverage/prof.list ] || { echo "no runtime counts: the suite did not run"; exit 1; }
+          echo "count files: $(wc -l < coverage/prof.list)"
+          "$llvm/llvm-profdata" merge -sparse --failure-mode=all -f coverage/prof.list -o coverage/runtime.profdata
+          set --
+          for o in runtime/build/san/coverage/*.o; do set -- "$@" -object "$o"; done
+          shift
+          "$llvm/llvm-cov" export -format=lcov -instr-profile=coverage/runtime.profdata "$@" > coverage/runtime.lcov
+          "$llvm/llvm-cov" report -instr-profile=coverage/runtime.profdata "$@" | tail -n 1
+
+      # The three reports in one summary, in the log and on the job's
+      # summary page (tools/cov-summary.py); information, never a gate.
+      - name: Coverage summary (soft)
+        if: always()
+        continue-on-error: true
+        run: python3 -I tools/cov-summary.py compiler=coverage/compiler.lcov lib/std=coverage/lcov.info runtime=coverage/runtime.lcov
+
       - name: Upload LCOV and JUnit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-reports
           path: |
             junit.xml
             coverage/lcov.info
+            coverage/compiler.lcov
+            coverage/runtime.lcov
           if-no-files-found: warn
 
-      - name: Codecov coverage (soft)
+      # One upload per part, each with its flag, so Codecov shows the
+      # compiler, the standard library and the runtime apart.
+      - name: Codecov coverage, the compiler (soft)
         if: always()
         continue-on-error: true
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/compiler.lcov
+          flags: compiler
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Codecov coverage, the standard library (soft)
+        if: always()
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/lcov.info
+          flags: lib
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Codecov coverage, the runtime (soft)
+        if: always()
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/runtime.lcov
+          flags: runtime
           fail_ci_if_error: false
           disable_search: true
 
       - name: Codecov test analytics (soft)
         if: always()
         continue-on-error: true
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: junit.xml

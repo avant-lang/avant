@@ -1,0 +1,67 @@
+// A large array the program asks for zeroed must read zeros. An array of
+// numbers given a fill value (`Array(Int).new(n, v)`) is allocated
+// unzeroed, under a flag of the thread, since the fill writes every
+// element. Released versions set that flag before testing the size: an
+// array past one object's storage trapped with the flag set, and when
+// the trap was recovered (a task joined with its error) the flag stayed
+// set, so later large objects of that thread were handed out unzeroed
+// (until its next filled array cleared it). Here a task on the pool's one
+// thread traps so; a later task on the same thread fills large arrays
+// with 7s element by element, drops them, collects, and makes
+// `Array(Int).new(n)`: released versions give it the old 7s. The fixed
+// compiler tests the size before setting the flag: zeros.
+
+import std.gc
+import std.sync
+
+fn too_big: Int {
+  xs = Array(Int).new(600000000, 7)
+  xs.size
+}
+
+// A large array written with 7s one element at a time (never a filled
+// `new`, which would clear the flag), dropped on return.
+fn dirty(n: Int): Int {
+  old = Array(Int).new(n)
+  for i in 0..n {
+    old[i] = 7
+  }
+  old[1]
+}
+
+fn nonzero(n: Int): Int {
+  zs = Array(Int).new(n)
+  bad = 0
+  for z in zs {
+    if z != 0 {
+      bad += 1
+    }
+  }
+  bad
+}
+
+fn rounds: Int {
+  bad = 0
+  for n in [100000, 300000, 100000, 300000] {
+    _ = dirty(n)
+    gc.collect()
+    bad += nonzero(n)
+  }
+  bad
+}
+
+fn main {
+  sync.set_pool_size(1)
+  a = spawn { rounds() }
+  before = a.join() ?? -1
+  puts("before the trap: fresh arrays read non-zero: ${before != 0}")
+  h = spawn { too_big() }
+  if n = h.join() {
+    puts("the huge array was made: ${n}")
+  } else e {
+    puts("the huge array's task trapped")
+  }
+  b = spawn { rounds() }
+  after = b.join() ?? -1
+  puts("after the trap: fresh arrays read non-zero: ${after != 0}")
+}

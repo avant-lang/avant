@@ -51,6 +51,17 @@ fn test_std_time(c: Checks) {
   c.eq_str(iso_of("2026-11-18T09:30:00Zx"), "nil", "parse: text after the zone")
   c.eq_str(iso_of("2026-1-18T09:30:00Z"), "nil", "parse: a one-digit month")
   c.eq_str(iso_of(""), "nil", "parse: empty")
+  // RFC 3339 has a year of four digits: a time the offset takes before
+  // year 0 or past year 9999 in UTC is refused, and every time
+  // parse_iso gives, iso() writes and parse_iso reads back.
+  c.eq_str(iso_of("0000-01-01T00:00:00+23:59"), "nil", "parse: an offset that takes the time before year 0")
+  c.eq_str(iso_of("0000-01-01T00:00:00+00:01"), "nil", "parse: a minute before year 0")
+  c.eq_str(iso_of("0000-01-01T00:00:00Z"), "0000-01-01T00:00:00Z", "parse: the first second of year 0")
+  c.eq_str(iso_of("0000-01-01T00:59:00+00:59"), "0000-01-01T00:00:00Z", "parse: an offset that ends at year 0's first second")
+  c.eq_str(iso_of("9999-12-31T23:59:59-00:01"), "nil", "parse: an offset that takes the time past year 9999")
+  c.eq_str(iso_of("9999-12-31T23:59:59.999999999Z"), "9999-12-31T23:59:59.999999999Z", "parse: the last nanosecond of year 9999")
+  c.eq_str(iso_of("9999-12-31T23:00:00-00:59"), "9999-12-31T23:59:00Z", "parse: a negative offset within year 9999")
+  c.eq_str(Time { sec: -62167219201, nsec: 0 }.iso(), "-0001-12-31T23:59:59Z", "iso: a time before year 0 keeps its year as it is")
   for s in [0, 1, -1, 86399, 86400, -86401, 1700000000, -2208988800, 4102444800] {
     t = Time { sec: s, nsec: 123 }
     if back = Time.parse_iso(t.iso()) {

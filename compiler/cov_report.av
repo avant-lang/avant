@@ -16,13 +16,7 @@ pub class CovSlot {
   hits: Int = 0
   bare: Bool = false
 
-  fn initialize(kind: String, path: String, line: Int, name: String, hits: Int, bare: Bool) {
-    self.kind = kind
-    self.path = path
-    self.line = line
-    self.name = name
-    self.hits = hits
-    self.bare = bare
+  fn initialize(self.kind, self.path, self.line, self.name, self.hits, self.bare) {
   }
 }
 
@@ -31,8 +25,7 @@ pub class CovReport {
   slots: Array(CovSlot) = []
   excludes: Array(String) = []
 
-  fn initialize(anchor: String) {
-    self.anchor = anchor
+  fn initialize(self.anchor) {
   }
 
   pub fn use_excludes(dirs: Array(String)) {
@@ -41,10 +34,7 @@ pub class CovReport {
 
   pub fn merge_map(map_path: String) {
     if text = fs.read(map_path) {
-      hits = ""
-      if raw = fs.read("${map_path}.hits") {
-        hits = raw
-      }
+      hits = if raw = fs.read("${map_path}.hits") { raw } else { "" }
       lines = cov_lines(text)
       if lines.size == 0 {
         return
@@ -61,10 +51,7 @@ pub class CovReport {
           kind = parts[0]
           path = cov_rel(self.anchor, parts[1])
           line = cov_parse_u(parts[2])
-          name = ""
-          if parts.size >= 4 {
-            name = parts[3]
-          }
+          name = if parts.size >= 4 { parts[3] } else { "" }
           if line >= 0 && kind.size == 1 {
             hit = cov_read_hit(hits, i - 1)
             add_slot(kind, path, line, name, hit, false)
@@ -101,7 +88,7 @@ pub class CovReport {
       }
       b.push_str("end_of_record\n")
     }
-    if e = write_failure(fs.write(path, b.to_s())) {
+    _ = fs.write(path, b.to_s()) else e {
       diag_puts(e.message())
       return false
     }
@@ -170,10 +157,7 @@ pub class CovReport {
 
   fn walk_tree(dir_abs: String, excludes: Array(String)) {
     names = fs.list(dir_abs) ?? []
-    i = 0
-    while i < names.size {
-      name = names[i]
-      i += 1
+    for name in names {
       if name.size == 0 {
         continue
       }
@@ -203,10 +187,8 @@ pub class CovReport {
   fn add_bare(rel: String, abs: String) {
     if text = fs.read(abs) {
       lines = cov_code_lines(text)
-      i = 0
-      while i < lines.size {
-        add_slot("L", rel, lines[i], "", 0, true)
-        i += 1
+      for line in lines {
+        add_slot("L", rel, line, "", 0, true)
       }
       if lines.size == 0 {
         add_slot("L", rel, 0, "", 0, true)
@@ -353,11 +335,11 @@ pub class CovReport {
       }
     }
     out = Buf.new()
-    for i in 0..nums.size {
+    for i, num in nums {
       if i > 0 {
         out.push_str(",")
       }
-      out.push_str("${nums[i]}")
+      out.push_str("${num}")
       if out.to_s().size > 40 {
         out.push_str("...")
         break
@@ -420,8 +402,8 @@ pub class CovReport {
     for s in self.slots {
       if s.path == path && s.kind == "L" && s.line > 0 {
         have = false
-        for j in 0..seen.size {
-          if seen[j] == s.line {
+        for n in seen {
+          if n == s.line {
             have = true
           }
         }
@@ -483,14 +465,11 @@ fn cov_parse_u(s: String): Int {
     return -1
   }
   n = 0
-  i = 0
-  while i < s.size {
-    c = s[i]
+  for c in s.bytes {
     if c < 48 || c > 57 {
       return -1
     }
     n = n * 10 + (c - 48)
-    i += 1
   }
   n
 }
@@ -527,10 +506,7 @@ pub fn cov_excluded(path: String, dirs: Array(String)): Bool {
     if path == d {
       return true
     }
-    pre = d
-    if d.size == 0 || d[d.size - 1] != 47 {
-      pre = "${d}/"
-    }
+    pre = if d.size == 0 || d[d.size - 1] != 47 { "${d}/" } else { d }
     if path.starts_with(pre) {
       return true
     }

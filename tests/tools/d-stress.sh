@@ -13,10 +13,15 @@
 #   stress-env-plain: the plain letters' D' did not set the stress mode;
 #   stress-removed: bin/avant-d-stress is removed after the comparison;
 #   stress-kept: and kept with D_STRESS_KEEP=1;
-#   stress-differ: a D' that differs gives status 1, named;
+#   stress-differ: a D' that differs gives status 1, named, and is kept in
+#     OUT with its first difference (cmp.txt);
 #   stress-build-fails: a failed build gives status 2;
-#   stress-timeout: a build past LETTERS_STRESS_TIMEOUT gives status 2, with
-#     the limit's status (124) in the line;
+#   stress-timeout: a build whose tree used more than LETTERS_STRESS_TIMEOUT
+#     seconds of CPU time gives status 2, with the limit's status (124) in the
+#     line;
+#   stress-stall: a build that burns no CPU and starts nothing for
+#     LETTERS_STALL seconds is stopped the same way;
+#   stress-ps-fails: a failing process listing is not taken for a stall;
 #   stress-no-c: no C' gives status 2.
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
@@ -52,7 +57,9 @@ fake() { # NAME
 [ "$1" = version ] && exit 0
 [ "$1" = compile ] || exit 2
 [ -e fail-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && { echo "stub: failed under stress" >&2; exit 1; }
-[ -e slow-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 30
+[ -e slow-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && timeout 60 sh -c 'while :; do :; done'
+[ -e stall-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 60
+[ -e nap-stress ] && [ "${AVANT_GC_STRESS:-}" = 1 ] && sleep 8
 out=$3
 echo "stress=${AVANT_GC_STRESS:-unset} verify=${AVANT_VERIFY:-unset}" >> calls.txt
 cp "$0" "$out"
@@ -88,7 +95,7 @@ say stress-env-plain $? "$(tr '\n' ';' < "$f/calls.txt" 2>/dev/null)"
 
 f=$(fake differ); : > "$f/drift"
 ds "$f" "$w/differ.out"
-[ $rc = 1 ] && grep -q "^d-stress: red at .* (D' built under AVANT_GC_STRESS=1 differs from C'" "$w/differ.out/d-stress.txt"
+[ $rc = 1 ] && grep -q "^d-stress: red at .* (D' built under AVANT_GC_STRESS=1 differs from C'" "$w/differ.out/d-stress.txt" && [ -x "$w/differ.out/avant-d-stress" ] && grep -q '^bytes that differ: ' "$w/differ.out/cmp.txt"
 say stress-differ $? "status $rc; $(head -n 1 "$w/differ.out.log")"
 
 f=$(fake build); : > "$f/fail-stress"
@@ -100,6 +107,22 @@ f=$(fake slow); : > "$f/slow-stress"
 ds "$f" "$w/slow.out" LETTERS_STRESS_TIMEOUT=1
 [ $rc = 2 ] && grep -q "^d-stress: red at .* (the build failed with status 124 after " "$w/slow.out/d-stress.txt"
 say stress-timeout $? "status $rc; $(head -n 1 "$w/slow.out.log")"
+# A build that burns no CPU and starts nothing is stopped as hung too, by the
+# clock of its stall, not by a wall limit on the build.
+f=$(fake stall); : > "$f/stall-stress"
+ds "$f" "$w/stall.out" LETTERS_STALL=4
+[ $rc = 2 ] && grep -q "^d-stress: red at .* (the build failed with status 124 after " "$w/stall.out/d-stress.txt" && grep -q "nothing of its tree moved for 4 s" "$w/stall.out/letters.log"
+say stress-stall $? "status $rc; $(head -n 1 "$w/stall.out.log")"
+
+# A listing of processes that fails (an overloaded machine's ps may) says nothing
+# about the build: it is not taken for a stall, so a build that only sleeps for
+# longer than the stall limit still ends green.
+mkdir -p "$w/failing-ps"
+printf '#!/bin/sh\nexit 1\n' > "$w/failing-ps/ps"; chmod +x "$w/failing-ps/ps"
+f=$(fake nap); : > "$f/nap-stress"
+ds "$f" "$w/nap.out" LETTERS_STALL=3 PATH="$w/failing-ps:$PATH"
+[ $rc = 0 ] && grep -q "^d-stress: D' built under AVANT_GC_STRESS=1 is C' byte for byte at " "$w/nap.out/d-stress.txt"
+say stress-ps-fails $? "status $rc; $(head -n 1 "$w/nap.out.log")"
 
 f=$(fake noc); rm -f "$f/bin/avant-c-llvm"
 ds "$f" "$w/noc.out"

@@ -39,8 +39,8 @@ env:
   # The verify mode (the MIR verifier at stage final and LLVM's
   # verifier) for every compile CI makes.
   AVANT_VERIFY: "1"
-  AVANT_SEED_VERSION: v0.51.0
-  AVANT_SEED_SHA256: bb8133e44b4d829c55495359232d2fee26f94476e9dfe7b0b71f3dd694397791
+  AVANT_SEED_VERSION: v0.52.0
+  AVANT_SEED_SHA256: 5842c8ec691bf18bd4a229f2f58773e53b5812cafd05876536bff5bdcfc8126b
 
 "on":
   push:
@@ -53,6 +53,10 @@ env:
         required: true
         type: string
 
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it): a tag moved upstream runs no new code in these jobs, one
+# of which builds the release asset. An update changes the two together
+# (tests/tools/ci-local.sh checks every `uses:` has both).
 permissions:
   contents: write
 
@@ -69,7 +73,7 @@ jobs:
       AVANT_ROOT: ${{ github.workspace }}
       TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
@@ -109,7 +113,7 @@ jobs:
 
       - name: Cache LLVM 22.1.8
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -139,7 +143,7 @@ jobs:
       - name: Download ${{ env.AVANT_SEED_VERSION }} compiler
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/avant-seed.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o /tmp/avant-seed.tar.gz \
             "https://github.com/avant-lang/avant/releases/download/${AVANT_SEED_VERSION}/avant-linux-x86_64.tar.gz"
           echo "${AVANT_SEED_SHA256}  /tmp/avant-seed.tar.gz" | sha256sum -c -
           # Unpacked inside the checkout, as a developer's bin/vX: a seed
@@ -159,6 +163,12 @@ jobs:
           set -euo pipefail
           LETTERS_SEED="bin/${AVANT_SEED_VERSION}" sh tools/letters.sh b c-release
           ./bin/avant-c-release run examples/hello.av
+
+      # Which code this runner's suite tests: the level the test programs
+      # compile at and each vendored library's CPU path (hosted runners
+      # differ, some with AVX-512, some without).
+      - name: CPU paths
+        run: sh .github/cpu-paths.sh bin/avant-c-release
 
       - name: Native suite on the shipped compiler
         env:
@@ -221,7 +231,7 @@ jobs:
           QEMU_LD_PREFIX="$RUNNER_TEMP/baseline-root" sh tools/isa-check.sh --run dist/avant-linux-x86_64
 
       - name: Upload the release files
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-archive
           path: |
@@ -232,18 +242,19 @@ jobs:
 
   # The archive installed on a real ubuntu-24.04 runner (glibc 2.39, the
   # oldest supported runner): install.sh from the built archive, then the
-  # out-of-checkout smoke test on the installed compiler.
+  # out-of-checkout smoke test on the installed compiler, the packaged
+  # avant-bind included (with libclang 20 installed as a user would).
   install-check:
     needs: binary
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Download the archive
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release-archive
           path: dist
@@ -255,7 +266,11 @@ jobs:
           echo "runner: $(. /etc/os-release && echo "$PRETTY_NAME"), $(getconf GNU_LIBC_VERSION)"
           SHELL=/bin/bash AVANT_INTERNAL_DOWNLOAD_BASE="file://$PWD/dist" bash install.sh < /dev/null
           grep -q '^# avant$' ~/.bashrc
-          sh tools/smoke.sh ~/.avant
+          # libclang 20, what the bundled avant-bind loads (the installer's
+          # own hint), so the packaged helper binds a header here: a helper
+          # that cannot load it fails the smoke test, never skips.
+          sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libclang1-20
+          SMOKE_REQUIRE_BIND=1 sh tools/smoke.sh ~/.avant
 
   # Attached only once the archive installed and passed its smoke test on
   # ubuntu-24.04.
@@ -266,12 +281,12 @@ jobs:
     env:
       TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Download the release files
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release-archive
           path: dist

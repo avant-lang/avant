@@ -62,15 +62,13 @@ pub fn (lw: MirLower) note_classes {
     if t = lw.class_ty(cdef) {
       fields: Array(Int) = []
       names: Array(String) = []
-      j = 0
-      while j < t.fields.size {
-        ft = lw.field_mty(t.fields[j].ty, cdef.loc)
+      for field in t.fields {
+        ft = lw.field_mty(field.ty, cdef.loc)
         if lw.failed() {
           return
         }
         fields.push(ft)
-        names.push(t.fields[j].name)
-        j += 1
+        names.push(field.name)
       }
       lw.lw_m.types.set_fields(lw.lw_m.types.layout_named(mir_mty(t)), fields, names)
     }
@@ -80,8 +78,8 @@ pub fn (lw: MirLower) note_classes {
 // The MIR type of a value of struct or class type t (a local, a
 // parameter, a result): `%S` or `ref %C`; -1 after refusing.
 pub fn (lw: MirLower) value_agg_ty(t: Ty, loc: Location): Int {
-  // A JoinHandle is the runtime's pinned task object (avant_task.c
-  // avant_spawn), a heap reference like a class.
+  // A JoinHandle is a heap record the spawn makes (lower_task.av
+  // handle_layout), a reference like a class.
   if t.is_join() {
     return mt_ref
   }
@@ -168,15 +166,13 @@ pub fn (lw: MirLower) struct_layout(t: Ty, loc: Location): Int {
   lw.lw_busy[name] = 1
   fields: Array(Int) = []
   names: Array(String) = []
-  j = 0
-  while j < t.fields.size {
-    ft = lw.field_mty(t.fields[j].ty, loc)
+  for field in t.fields {
+    ft = lw.field_mty(field.ty, loc)
     if lw.failed() {
       return -1
     }
     fields.push(ft)
-    names.push(t.fields[j].name)
-    j += 1
+    names.push(field.name)
   }
   lw.lw_busy[name] = 0
   ahead = lw.lw_m.types.layout_named(name)
@@ -232,9 +228,7 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
   }
   payloads: Array(Int) = []
   nil_tag = -1
-  i = 0
-  while i < t.members.size {
-    m = t.members[i]
+  for i, m in t.members {
     if m.no_payload() {
       nil_tag = i
     } else {
@@ -244,7 +238,6 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
       }
       payloads.push(pt)
     }
-    i += 1
   }
   if t.rec {
     lw.lw_busy[name] = 0
@@ -254,8 +247,8 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
       un: Array(String) = []
       uf.push(mt_i32)
       un.push("tag")
-      for j in 0..payloads.size {
-        uf.push(payloads[j])
+      for j, payload in payloads {
+        uf.push(payload)
         un.push("m${j}")
       }
       lw.lw_m.types.set_fields(ahead, uf, un)
@@ -324,9 +317,7 @@ pub fn (lw: MirLower) owner_text(ot: Ty, mod_name: String): String {
 // named by the checker's resolved name (`ty_owned_symbol(ty, "new")`).
 pub fn (lw: MirLower) note_ctor_symbols {
   p = lw.lw_prog
-  i = 0
-  while i < p.classes.size {
-    cls = p.classes[i]
+  for i, cls in p.classes {
     if cls.type_params.size == 0 {
       if t = lw.class_ty(cls) {
         owner = lw.owner_text(t, t.mod_name)
@@ -334,7 +325,6 @@ pub fn (lw: MirLower) note_ctor_symbols {
         lw.lw_ctor_cls[ty_owned_symbol(t, "new")] = i
       }
     }
-    i += 1
   }
 }
 
@@ -609,7 +599,7 @@ pub fn (lw: MirLower) recv_store_check(p: MPlace, loc: Location) {
     return
   }
   b = lw.lw_b
-  b.call(-1, "avant_array_recv_store", lw.two(b.copy_local(lw.lw_self), b.str_const(lw.site_text(loc))))
+  b.call(-1, "avant_array_recv_store", [b.copy_local(lw.lw_self), b.str_const(lw.site_text(loc))])
 }
 
 // FILE:LINE:COL as every trap names its site (the file relative to the
@@ -684,8 +674,8 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
       slots.push(b.c_i32(0))
       have.push(false)
     }
-    for i in 0..e.field_names.size {
-      k = lw.field_of(t, e.field_names[i], e.loc)
+    for i, field_name in e.field_names {
+      k = lw.field_of(t, field_name, e.loc)
       if lw.failed() {
         return b.c_i32(0)
       }
@@ -852,12 +842,12 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   b = lw.lw_b
   aty = b.func.locals[h].ty
   slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))
-  name = e.callee
-  if e.kind == ex_field {
-    name = e.ident
-  }
+  name = if e.kind == ex_field { e.ident } else { e.callee }
   if rt = recv.ty {
     name = "${rt.show_bare()}.${name}"
+  }
+  if lw.lw_hold_verdicts.has("${lw.site_text(e.loc)} ${e.callee} ${e.ident}") {
+    name = "${name} (a proven check failed: the types said this call cannot reach the array that holds its receiver, compiler/mir/lower_fn.av prewalk_hold; a defect of the compiler, not of the program)"
   }
   hargs: Array(MOperand) = []
   hargs.push(slot)
@@ -870,12 +860,9 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   all.concat(ops)
   lw.at(e.loc)
   v = lw.call_to(ret, sym, all)
-  k = -1
-  if ret != mt_void {
-    k = lw.hold(v, ret)
-  }
+  k = if ret != mt_void { lw.hold(v, ret) } else { -1 }
   lw.at(e.loc)
-  b.call(-1, "avant_array_unhold", lw.one(lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))))
+  b.call(-1, "avant_array_unhold", [lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))])
   if k >= 0 {
     return b.copy_local(k)
   }
@@ -907,7 +894,7 @@ pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty): MOperand {
   b = lw.lw_b
   h = lw.hold(o, aty)
   c = b.temp(aty)
-  b.call(c, "avant_array_copy", lw.three(b.copy_local(h), lw.elem_size(aty), lw.buf_tid(aty)))
+  b.call(c, "avant_array_copy", [b.copy_local(h), lw.elem_size(aty), lw.buf_tid(aty)])
   if inner = t.inner, inner.is_array() {
     ity = lw.elem_of(aty)
     n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), 1))))
@@ -983,10 +970,7 @@ pub fn (lw: MirLower) lower_ctors {
 // the object.
 pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   b = lw.lw_b
-  sym = ""
-  if got = lw.lw_fn_syms.get(ty_owned_symbol(t, "new")) {
-    sym = got
-  }
+  sym = if got = lw.lw_fn_syms.get(ty_owned_symbol(t, "new")) { got } else { "" }
   lw.lw_vars = Hash(String, Int).new()
   lw.reset_closures()
   lw.lw_self = 0
@@ -1022,9 +1006,9 @@ pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   nf = b.begin_fn(sym, b.sig(params, cty, false), lw.mloc(cdef.loc), "new")
   nf.in_lib = mir_lib_source(cdef.mod_name, cdef.loc.path)
   if f2 = init {
-    for i in 0..f2.params.size {
-      b.name_param(i + 1, f2.params[i].name)
-      lw.lw_vars[lw.var_key(f2.params[i].name, params[i])] = i + 1
+    for i, param in f2.params {
+      b.name_param(i + 1, param.name)
+      lw.lw_vars[lw.var_key(param.name, params[i])] = i + 1
     }
   }
   lw.at(cdef.loc)
@@ -1099,7 +1083,7 @@ pub fn (lw: MirLower) lower_ctor_inline(e: Expr, ci: Int): MOperand? {
     iargs: Array(MOperand) = []
     iargs.push(b.copy_local(o))
     iargs.concat(args)
-    dummy = b.call(-1, init_sym, iargs)
+    b.call(-1, init_sym, iargs)
     return b.copy_local(o)
   }
   nil
@@ -1181,7 +1165,7 @@ pub fn (lw: MirLower) ctor_fill(cdef: ClassDef, t: Ty, o: Int, layout: Int, init
     for i in 0..nparams {
       args.push(b.copy_local(i + 1))
     }
-    dummy3 = b.call(-1, init_sym, args)
+    b.call(-1, init_sym, args)
   }
 }
 
@@ -1195,8 +1179,8 @@ pub fn (lw: MirLower) zero_strings(p: MPlace, t: Ty, mt: Int) {
   }
   if t.is_struct() {
     l = b.types.layout_of(mt)
-    for i in 0..t.fields.size {
-      ft = t.fields[i].ty
+    for i, field in t.fields {
+      ft = field.ty
       if ft.is_string() || ft.is_struct() {
         lw.zero_strings(b.field(p, i), ft, b.types.layouts[l].fields[i])
       }

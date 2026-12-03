@@ -55,10 +55,7 @@ pub class MirKeyLeaf {
   pub ty: Int
   pub path: Array(Int)
 
-  fn initialize(off: Int, ty: Int, path: Array(Int)) {
-    self.off = off
-    self.ty = ty
-    self.path = path
+  fn initialize(self.off, self.ty, self.path) {
   }
 }
 
@@ -66,13 +63,11 @@ pub fn (lw: MirLower) key_leaves(ty: Int, base: Int, path: Array(Int), out: Arra
   ts = lw.lw_m.types
   if ts.kind(ty) == mk_agg {
     l = ts.layouts[ts.layout_of(ty)]
-    i = 0
-    while i < l.fields.size {
+    for i, field in l.fields {
       p: Array(Int) = []
       p.concat(path)
       p.push(i)
-      lw.key_leaves(l.fields[i], base + l.offsets[i], p, out)
-      i += 1
+      lw.key_leaves(field, base + l.offsets[i], p, out)
     }
     return
   }
@@ -232,16 +227,21 @@ pub fn (lw: MirLower) hash_desc(ht: Ty, loc: Location): Int {
   }
   d = 0
   kc = lw.hash_key_class(ht, loc)
-  if kc == 1 {
-    d = 8 + 32
-  } else if kc == 2 || kc == 4 {
-    d = 64
-  } else if kc == 3 {
-    d = ts.size_of(kty)
-  } else {
-    d = ts.size_of(kty)
-    if ts.is_signed_int(kty) {
-      d += 16
+  switch kc {
+    case 1 {
+      d = 8 + 32
+    }
+    case 2, 4 {
+      d = 64
+    }
+    case 3 {
+      d = ts.size_of(kty)
+    }
+    else {
+      d = ts.size_of(kty)
+      if ts.is_signed_int(kty) {
+        d += 16
+      }
     }
   }
   if ts.is_refkind(vty) {
@@ -327,12 +327,16 @@ pub fn (lw: MirLower) hash_key_arg(ht: Ty, k: MOperand, loc: Location): MOperand
       u = mt_u64
       if leaf.ty != mt_bool {
         n = b.types.size_of(leaf.ty)
-        if n == 1 {
-          u = mt_u8
-        } else if n == 2 {
-          u = mt_u16
-        } else if n == 4 {
-          u = mt_u32
+        switch n {
+          case 1 {
+            u = mt_u8
+          }
+          case 2 {
+            u = mt_u16
+          }
+          case 4 {
+            u = mt_u32
+          }
         }
         v = lw.tmp(u, b.rv_cast(v, u))
       }
@@ -397,10 +401,7 @@ pub class MirKeyPart {
   pub buf: Bool
   pub args: Array(Expr)
 
-  fn initialize(src: Expr, buf: Bool, args: Array(Expr)) {
-    self.src = src
-    self.buf = buf
-    self.args = args
+  fn initialize(self.src, self.buf, self.args) {
   }
 }
 
@@ -474,10 +475,7 @@ pub fn (lw: MirLower) key_part_ops(kp: MirKeyPart): Array(MOperand) {
   if lw.failed() {
     return out
   }
-  sty = mt_str
-  if kp.buf {
-    sty = lw.ety(kp.src)
-  }
+  sty = if kp.buf { lw.ety(kp.src) } else { mt_str }
   hs = lw.hold(s, sty)
   out.push(b.copy_local(hs))
   if ops.size == 0 {
@@ -528,10 +526,7 @@ pub fn (lw: MirLower) part_set(kp: MirKeyPart, ht: Ty, h: MOperand, kops: Array(
   b = lw.lw_b
   is_ref = lw.hash_val_ref(ht, loc)
   if is_ref || lw.hash_val_agg(ht, loc) {
-    flag = 1
-    if is_ref {
-      flag = 0
-    }
+    flag = if is_ref { 0 } else { 1 }
     s = b.temp(b.types.addr_of(vty))
     ops: Array(MOperand) = []
     ops.push(h)
@@ -590,18 +585,15 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
     b.assign(b.pl(k), b.rv_use(nv))
     neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
     ok = lw.trap_open(neg, true)
-    lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(4)), e.loc)
+    lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(4)], e.loc)
     e.size_expr = nil
     h = lw.lower_hash_new(e)
     e.size_expr = x
     hk = lw.hold(h, ty)
-    b.call(-1, "avant_hash_reserve", lw.two(b.copy_local(hk), b.copy_local(k)))
+    b.call(-1, "avant_hash_reserve", [b.copy_local(hk), b.copy_local(k)])
     return b.copy_local(hk)
   }
-  d = 0
-  if t = e.ty {
-    d = lw.hash_desc(t, e.loc)
-  }
+  d = if t = e.ty { lw.hash_desc(t, e.loc) } else { 0 }
   if lw.failed() {
     return b.c_i32(0)
   }
@@ -609,7 +601,7 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
   if t = e.ty, lw.hash_typed(t, e.loc) {
     return lw.hash_create_typed(e, t, ty, d)
   }
-  lw.call_to(ty, "avant_hash_create", lw.one(b.c_u32(d)))
+  lw.call_to(ty, "avant_hash_create", [b.c_u32(d)])
 }
 
 // Whether the hash is made by avant_hash_create_typed: a struct key
@@ -822,16 +814,16 @@ pub fn (lw: MirLower) hash_set(ht: Ty, h: MOperand, key: MOperand, val: MOperand
   b = lw.lw_b
   k = lw.hash_key_arg(ht, key, loc)
   if lw.hash_val_ref(ht, loc) {
-    dummy = b.call(-1, lw.hash_op(ht, "set_ref", loc), lw.three(h, k, val))
+    b.call(-1, lw.hash_op(ht, "set_ref", loc), [h, k, val])
     return
   }
   if lw.hash_val_agg(ht, loc) {
     s = b.temp(b.types.addr_of(vty))
-    b.call(s, lw.hash_op(ht, "slot", loc), lw.two(h, k))
+    b.call(s, lw.hash_op(ht, "slot", loc), [h, k])
     b.assign(b.deref(b.pl(s)), b.rv_use(val))
     return
   }
-  p = lw.call_to(mt_ptr, lw.hash_op(ht, "put", loc), lw.two(h, k))
+  p = lw.call_to(mt_ptr, lw.hash_op(ht, "put", loc), [h, k])
   q = lw.hash_slot(p, vty)
   b.assign(b.deref(b.pl(q)), b.rv_use(val))
 }
@@ -945,7 +937,7 @@ pub fn (lw: MirLower) lower_set_lit(e: Expr, st: Ty): MOperand {
     up.push(h)
     up.push(lw.hash_key_arg(st, v, el.loc))
     up.push(b.c_null(mt_ptr))
-    dummy = lw.call_to(mt_ptr, lw.hash_op(st, "upsert", el.loc), up)
+    lw.call_to(mt_ptr, lw.hash_op(st, "upsert", el.loc), up)
   }
   h
 }
@@ -979,13 +971,14 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
     lw.at(e.loc)
     return lw.call_to(ty, "avant_hash_keys", ops0)
   }
-  op = ""
-  if name == "add" {
-    op = "upsert"
+  op = if name == "add" {
+    "upsert"
   } else if name == "has" {
-    op = "find"
+    "find"
   } else if name == "delete" {
-    op = "take"
+    "take"
+  } else {
+    ""
   }
   if op.size == 0 || args.size != 1 {
     lw.refuse(e.loc, "the member .${name} of ${ht.show()}")
@@ -1000,7 +993,7 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
       }
       lw.at(e.loc)
       fl1 = lw.found_local()
-      dummy1 = lw.part_call(kp, op, h1, kops, lw.found_ptr(fl1))
+      lw.part_call(kp, op, h1, kops, lw.found_ptr(fl1))
       if name == "add" {
         return lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(fl1), b.c_i32(0)))
       }
@@ -1017,7 +1010,7 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
   fops.push(ops[0])
   fops.push(lw.hash_key_arg(ht, ops[1], e.loc))
   fops.push(lw.found_ptr(fl))
-  dummy = lw.call_to(mt_ptr, lw.hash_op(ht, op, e.loc), fops)
+  lw.call_to(mt_ptr, lw.hash_op(ht, op, e.loc), fops)
   if name == "add" {
     return lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(fl), b.c_i32(0)))
   }
@@ -1046,20 +1039,27 @@ pub fn (lw: MirLower) hash_member(e: Expr, recv: Expr, ht: Ty, name: String, arg
   }
   f = ""
   n = 0
-  if name == "size" {
-    f = "avant_hash_size"
-  } else if name == "clear" {
-    f = "avant_hash_clear"
-  } else if name == "keys" {
-    f = "avant_hash_keys"
-  } else if name == "values" {
-    f = "avant_hash_values"
-  } else if name == "has" {
-    f = lw.hash_op(ht, "find", e.loc)
-    n = 1
-  } else if name == "inc" {
-    f = lw.hash_op(ht, "upsert", e.loc)
-    n = -1
+  switch name {
+    case "size" {
+      f = "avant_hash_size"
+    }
+    case "clear" {
+      f = "avant_hash_clear"
+    }
+    case "keys" {
+      f = "avant_hash_keys"
+    }
+    case "values" {
+      f = "avant_hash_values"
+    }
+    case "has" {
+      f = lw.hash_op(ht, "find", e.loc)
+      n = 1
+    }
+    case "inc" {
+      f = lw.hash_op(ht, "upsert", e.loc)
+      n = -1
+    }
   }
   if f.size == 0 || (n >= 0 && args.size != n) || (n < 0 && (args.size < 1 || args.size > 2)) {
     lw.refuse(e.loc, "the member .${name} of ${ht.show()}")
@@ -1081,7 +1081,7 @@ pub fn (lw: MirLower) hash_member(e: Expr, recv: Expr, ht: Ty, name: String, arg
     fops.push(ops[0])
     fops.push(lw.hash_key_arg(ht, ops[1], e.loc))
     fops.push(lw.found_ptr(fl))
-    dummy = lw.call_to(mt_ptr, f, fops)
+    lw.call_to(mt_ptr, f, fops)
     return lw.found_is(fl)
   }
   if name == "inc" {
@@ -1108,7 +1108,7 @@ pub fn (lw: MirLower) hash_part_member(e: Expr, recv: Expr, name: String, args: 
   lw.at(e.loc)
   if name == "has" {
     fl = lw.found_local()
-    dummy = lw.part_call(kp, "find", h, kops, lw.found_ptr(fl))
+    lw.part_call(kp, "find", h, kops, lw.found_ptr(fl))
     return lw.found_is(fl)
   }
   p = lw.part_call(kp, "upsert", h, kops, b.c_null(mt_ptr))
@@ -1149,33 +1149,42 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
 
   f = ""
   n = 0
-  if name == "size" {
-    f = "avant_buf_size"
-  } else if name == "to_s" || name == "to_bytes" {
-    f = "avant_buf_to_str"
-  } else if name == "clear" {
-    f = "avant_buf_clear"
-  } else if name == "push_byte" {
-    f = "avant_buf_push_byte"
-    n = 1
-  } else if name == "push_str" || name == "push_bytes" {
-    f = "avant_buf_push_str"
-    if args.size == 1 {
-      if at = args[0].ty, at.is_buf() {
-        // Another Buf's bytes, read in place.
-        f = "avant_buf_push_buf"
-      }
+  switch name {
+    case "size" {
+      f = "avant_buf_size"
     }
-    n = 1
-  } else if name == "push_slice" {
-    f = "avant_buf_push_slice"
-    n = 3
-  } else if name == "push_fmt_f" {
-    f = "avant_buf_push_fmt_f"
-    n = 2
-  } else if name == "starts_with" {
-    f = "avant_buf_starts"
-    n = 1
+    case "to_s", "to_bytes" {
+      f = "avant_buf_to_str"
+    }
+    case "clear" {
+      f = "avant_buf_clear"
+    }
+    case "push_byte" {
+      f = "avant_buf_push_byte"
+      n = 1
+    }
+    case "push_str", "push_bytes" {
+      f = "avant_buf_push_str"
+      if args.size == 1 {
+        if at = args[0].ty, at.is_buf() {
+          // Another Buf's bytes, read in place.
+          f = "avant_buf_push_buf"
+        }
+      }
+      n = 1
+    }
+    case "push_slice" {
+      f = "avant_buf_push_slice"
+      n = 3
+    }
+    case "push_fmt_f" {
+      f = "avant_buf_push_fmt_f"
+      n = 2
+    }
+    case "starts_with" {
+      f = "avant_buf_starts"
+      n = 1
+    }
   }
   if f.size == 0 || args.size != n {
     lw.refuse(e.loc, "the member .${name} of Buf")
@@ -1214,8 +1223,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
   zero = b.c_i32(0)
   vals: Array(MOperand) = []
   kinds: Array(Int) = []
-  for i in 0..arg.parts.size {
-    part = arg.parts[i]
+  for i, part in arg.parts {
     if text = part.text, text.size > 0 {
       vals.push(lw.text_value(text))
       kinds.push(0)
@@ -1257,16 +1265,17 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
   }
   lw.at(e.loc)
   h = lw.hold(r, lw.ety(recv))
-  for i in 0..vals.size {
-    f = "avant_buf_push_str"
-    if kinds[i] == 1 {
-      f = "avant_buf_push_fmt_i"
+  for i, val in vals {
+    f = if kinds[i] == 1 {
+      "avant_buf_push_fmt_i"
     } else if kinds[i] == 2 {
-      f = "avant_buf_push_float"
+      "avant_buf_push_float"
+    } else {
+      "avant_buf_push_str"
     }
     ops: Array(MOperand) = []
     ops.push(b.copy_local(h))
-    ops.push(vals[i])
+    ops.push(val)
     b.call(-1, f, ops)
   }
   zero
@@ -1294,15 +1303,9 @@ pub fn (lw: MirLower) str_heap_member(e: Expr, recv: Expr, rt: Ty, name: String,
   } else if rt.is_string() && name == "lines" {
     f = "avant_str_lines"
   } else if name == "chars" {
-    f = "avant_str_chars"
-    if rt.is_bytes() {
-      f = "avant_bytes_chars"
-    }
+    f = if rt.is_bytes() { "avant_bytes_chars" } else { "avant_str_chars" }
   } else if name == "code_points" {
-    f = "avant_str_code_points"
-    if rt.is_bytes() {
-      f = "avant_bytes_code_points"
-    }
+    f = if rt.is_bytes() { "avant_bytes_code_points" } else { "avant_str_code_points" }
   } else if rt.is_bytes() && name == "to_buf" {
     f = "avant_bytes_to_buf"
   }
@@ -1363,7 +1366,7 @@ pub fn (lw: MirLower) buf_new_filled(e: Expr): MOperand {
   b.assign(b.pl(k), b.rv_use(ops[0]))
   neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
   ok = lw.trap_open(neg, true)
-  lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(3)), e.loc)
+  lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(3)], e.loc)
   v = lw.byte_checked(ops[1], e.loc)
-  lw.call_to(ty, "avant_buf_new_filled", lw.two(b.copy_local(k), v))
+  lw.call_to(ty, "avant_buf_new_filled", [b.copy_local(k), v])
 }

@@ -1,0 +1,141 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The checked mode of the analyses that leave out a check on a proof
+// (AVANT_CHECK_VERDICTS=1, an internal variable: DESIGN.md, "The analyses
+// that leave out a check"). For each analysis, a program it acts on is
+// compiled both ways: the two builds run and print the same; the checked
+// build's .ll keeps the checks the analysis left out, each a call of the
+// verdict trap whose text names the analysis, and the default build's
+// .ll holds no such text. A wrong proof then traps in the checked build
+// ("a proven check failed") where the default build would read or write
+// the wrong memory or value.
+
+class VCase {
+  pub tag: String = ""
+  pub src: String = ""
+  pub want: String = ""
+  // A piece of the trap's text that names the analysis.
+  pub by: String = ""
+}
+
+fn vcase(tag: String, src: String, want: String, by: String): VCase {
+  v = VCase.new()
+  v.tag = tag
+  v.src = src
+  v.want = want
+  v.by = by
+  v
+}
+
+fn cases: Array(VCase) {
+  xs: Array(VCase) = []
+  xs.push(vcase("bounds-facts", "fn sum(xs: Array(Int)): Int {\n  s = 0\n  i = 0\n  while i < xs.size {\n    s = s &+ xs[i]\n    i += 1\n  }\n  s\n}\n\nfn main {\n  puts(sum([1, 2, 3, 4]))\n}\n", "10\n", "an index proven in range is out of bounds, which the checker's facts"))
+  xs.push(vcase("range-facts", "fn main {\n  xs = [7, 8, 9]\n  t = 0\n  for i in 0..xs.size {\n    t = t &+ (i + 1)\n  }\n  puts(t)\n}\n", "6\n", "an operation proven not to overflow or divide by zero did, which the checker's facts"))
+  xs.push(vcase("loop-versioning", "fn total(xs: Array(Int), n: Int): Int {\n  s = 0\n  for i in 0..n {\n    s = s &+ xs[i]\n  }\n  s\n}\n\nfn main {\n  puts(total([1, 2, 3, 4, 5], 5))\n}\n", "15\n", "which loop versioning"))
+  xs.push(vcase("check-runs", "fn put4(dst: Array(Int), di: Int) {\n  dst[di] = 1\n  dst[di + 1] = 2\n  dst[di + 2] = 3\n  dst[di + 3] = 4\n}\n\nfn main {\n  xs = [0, 0, 0, 0, 0, 0]\n  put4(xs, 1)\n  puts(xs[4])\n}\n", "4\n", "which the runs of bounds checks"))
+  xs.push(vcase("rows", "fn note(v: Int): Int {\n  v + 1\n}\n\nfn main {\n  g: Array(Array(Int)) = []\n  for y in 0..4 {\n    r: Array(Int) = []\n    for x in 0..50 {\n      r.push(x * y)\n    }\n    g.push(r)\n  }\n  total = 0\n  for y in 0..4 {\n    for x in 0..50 {\n      total += note(g[y][x])\n    }\n  }\n  puts(total)\n}\n", "7550\n", "which rows out of loops"))
+  xs.push(vcase("header-words", "fn main {\n  adj: Array(Array(Int)) = []\n  for v in 0..40 {\n    row: Array(Int) = []\n    row.push((v + 1) % 40)\n    row.push((v + 7) % 40)\n    adj.push(row)\n  }\n  visited = Array(Bool).new(40)\n  queue: Array(Int) = [0]\n  visited[0] = true\n  head = 0\n  while head < queue.size {\n    v = queue[head]\n    head += 1\n    for u in adj[v] {\n      if !visited[u] {\n        visited[u] = true\n        queue.push(u)\n      }\n    }\n  }\n  puts(queue.size)\n}\n", "40\n", "which header words out of loops"))
+  xs.push(vcase("string-reads", "fn count(s: String, c: Int): Int {\n  n = 0\n  for i in 0..s.size {\n    if s[i] == c {\n      n += 1\n    }\n  }\n  n\n}\n\nfn main {\n  puts(count(\"the quick brown fox jumps over the lazy dog\", 111))\n}\n", "4\n", "which string sizes and addresses read once"))
+  xs.push(vcase("walk-proof", "fn main {\n  xs = [5, 3, 9, 1]\n  s = 0\n  for x in xs {\n    s += x\n  }\n  xs.sort((a, b) { a > b })\n  puts(\"\${s} \${xs[0]}\")\n}\n", "18 9\n", "which the walk proof"))
+  xs.push(vcase("walk-mark", "fn main {\n  xs = [5, 3, 9, 1]\n  s = 0\n  for x in xs {\n    s += x\n  }\n  puts(s)\n}\n", "18\n", "the walk proof, compiler/checker/places.av, proved that this walk"))
+  // The Buf hand-off's checked form empties the Buf after the take.
+  xs.push(vcase("buf-hand-off", "fn build(n: Int): String {\n  b = Buf.new()\n  for i in 0..n {\n    b.push_str(\"line \${i}\\n\")\n  }\n  b.to_s()\n}\n\nfn main {\n  puts(build(2000).size)\n}\n", "18890\n", ""))
+  xs.push(vcase("element-hold", "struct P {\n  x: Int = 0\n\n  fn bump(k: Int) {\n    self.x += k\n  }\n}\n\nfn main {\n  ps: Array(P) = []\n  for i in 0..3 {\n    ps.push(P { x: i })\n  }\n  ps[1].bump(10)\n  puts(ps[1].x)\n}\n", "11\n", "the types said this call cannot reach the array"))
+  xs.push(vcase("freeze-facts", "fn main {\n  xs = Array(Int).new(10)\n  for i in 0..10 {\n    xs[i] = i * i\n  }\n  puts(xs[9])\n}\n", "81\n", "which the pre-walk's program facts"))
+  xs
+}
+
+// The numbers of the string constants of an .ll (`@str.N = ...`) whose
+// text holds needle.
+fn str_ids(ll: String, needle: String): Array(String) {
+  ids: Array(String) = []
+  for line in ll.split("\n") {
+    if line.starts_with("@str.") && line.contains(needle) {
+      sp = line.index_of(" ") ?? 0
+      ids.push(line[5..sp])
+    }
+  }
+  ids
+}
+
+// How many lines of the .ll pass one of those constants: a verdict
+// trap's call, or the walk's or the hold's call that takes the text as
+// its site or its name.
+fn verdict_uses(ll: String, ids: Array(String)): Int {
+  n = 0
+  for line in ll.split("\n") {
+    if !line.starts_with("@str.") {
+      for id in ids {
+        if line.contains("@str.${id},") {
+          n += 1
+        }
+      }
+    }
+  }
+  n
+}
+
+fn run_cases(c: Checks, compiler: String, dir: String, cs: Array(VCase)) {
+  jobs: Array(HJob) = []
+  for v in cs {
+    src = "${dir}/v-${v.tag}.av"
+    _ = fs.write(src, v.src)
+    jobs.push(compile_job("-u AVANT_CHECK_VERDICTS", compiler, src, "${dir}/v-${v.tag}.bin", "${dir}/v-${v.tag}.log"))
+    jobs.push(compile_job("AVANT_CHECK_VERDICTS=1", compiler, src, "${dir}/v-${v.tag}.vbin", "${dir}/v-${v.tag}.vlog"))
+    a: Array(String) = ["__emit-ll", src, "${dir}/v-${v.tag}.ll"]
+    jobs.push(env_job("-u AVANT_CHECK_VERDICTS", compiler, a, "${dir}/v-${v.tag}.ll.log"))
+    b: Array(String) = ["__emit-ll", src, "${dir}/v-${v.tag}.v.ll"]
+    jobs.push(env_job("AVANT_CHECK_VERDICTS=1", compiler, b, "${dir}/v-${v.tag}.v.ll.log"))
+  }
+  run_waves(jobs)
+  runs: Array(HJob) = []
+  for v2 in cs {
+    runs.push(run_job(dir, "v-${v2.tag}.bin", "v-${v2.tag}.run"))
+    runs.push(run_job(dir, "v-${v2.tag}.vbin", "v-${v2.tag}.vrun"))
+  }
+  run_waves(runs)
+  for i in 0..cs.size {
+    v3 = cs[i]
+    t = v3.tag
+    for k in 0..4 {
+      c.eq_int(jobs[4 * i + k].code, 0, "${t}: compile ${k} (default, checked, default .ll, checked .ll)")
+    }
+    c.eq_int(runs[2 * i].code, 0, "${t}: the default build exits 0")
+    c.eq_int(runs[2 * i + 1].code, 0, "${t}: the checked build exits 0")
+    c.eq_str(log_text("${dir}/v-${t}.run.out"), v3.want, "${t}: the default build's stdout")
+    c.eq_str(log_text("${dir}/v-${t}.vrun.out"), v3.want, "${t}: the checked build's stdout")
+    plain = log_text("${dir}/v-${t}.ll")
+    checked = log_text("${dir}/v-${t}.v.ll")
+    c.expect(!plain.contains("a proven check failed"), "${t}: the default build keeps no verdict check")
+    if v3.by.size == 0 {
+      c.expect(plain.contains("@avant_buf_take_str(") && checked.contains("@avant_buf_take_str("), "${t}: both builds take the Buf's storage")
+      c.expect(!plain.contains("call void @avant_buf_clear(") && checked.contains("call void @avant_buf_clear("), "${t}: only the checked build empties the Buf after the take")
+    } else {
+      ids = str_ids(checked, v3.by)
+      c.expect(ids.size > 0, "${t}: the checked build names the analysis (${v3.by})")
+      c.expect(verdict_uses(checked, ids) > 0, "${t}: the checked build keeps a verdict check of it")
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_verdicts.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    run_cases(c, compiler, scratch_dir(), cases())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

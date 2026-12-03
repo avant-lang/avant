@@ -7,8 +7,14 @@
 #   sh tools/build-re2c.sh OUT_FILE
 #
 # Needs curl, xz, a C++ compiler, make, and the static libstdc++ and libc
-# archives (Ubuntu: build-essential). Downloads and builds in a temporary
-# directory, removed at the end. With RE2C_TIMES=FILE, writes the seconds of
+# archives (Ubuntu: build-essential). Downloads (up to five retries with a
+# growing wait, any error retried: a hosting site's transient status read as a
+# failed build otherwise) and builds in a temporary
+# directory, removed at the end. The build is reproducible: the temporary
+# directory's random name would reach the binary (its source-file strings,
+# and through them its build ID), so the compiles map it to /re2c
+# (-ffile-prefix-map), and the same compiler on the same sources gives the
+# same bytes wherever it builds. With RE2C_TIMES=FILE, writes the seconds of
 # the download, the configure and the make to FILE (`download S`,
 # `configure S`, `make S`): the make, the same pinned sources and compiler
 # every time, is CI's reference timing of a runner's speed
@@ -32,7 +38,7 @@ now() { date +%s.%N; }
 lap() { [ -z "${RE2C_TIMES:-}" ] || awk -v n="$1" -v a="$2" -v b="$(now)" 'BEGIN { printf "%s %.2f\n", n, b - a }' >> "$RE2C_TIMES"; }
 [ -z "${RE2C_TIMES:-}" ] || : > "$RE2C_TIMES"
 t=$(now)
-curl -fsSL -o "$work/re2c.tar.xz" "$RE2C_URL"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$work/re2c.tar.xz" "$RE2C_URL"
 lap download "$t"
 echo "$RE2C_SHA256  $work/re2c.tar.xz" | sha256sum -c - > /dev/null || {
   echo "build-re2c: sha256 mismatch for $RE2C_URL" >&2
@@ -43,13 +49,26 @@ tar -C "$work/src" -xJf "$work/re2c.tar.xz"
 (
   cd "$work/build"
   t=$(now)
+  # `RM` is a variable configure and libtool read as the command that removes
+  # files: a caller's `RM` (a directory, a path that is not rm) makes configure
+  # print `Is a directory` and still exit 0 without a Makefile, and the build
+  # then stops at make's `No targets specified`, a message that names nothing
+  # of the cause. The build never takes the caller's.
+  unset RM
   # Only re2c (C) is built; the other language front ends are on by default.
   "$work/src/re2c-$RE2C_VERSION/configure" --quiet --disable-dependency-tracking \
     --disable-dlang --disable-golang --disable-haskell --disable-java --disable-js \
     --disable-ocaml --disable-python --disable-rust --disable-swift --disable-vlang \
     --disable-zig \
-    CXXFLAGS="-O2" > "$work/configure.log" 2>&1 || {
-    cat "$work/configure.log" >&2
+    CFLAGS="-O2 -ffile-prefix-map=$work=/re2c" CXXFLAGS="-O2 -ffile-prefix-map=$work=/re2c" > "$work/configure.log" 2>&1 || {
+    echo "build-re2c: configure failed; the end of its log:" >&2
+    tail -40 "$work/configure.log" >&2
+    exit 1
+  }
+  # A configure that exits 0 and leaves no Makefile failed all the same.
+  [ -f Makefile ] || {
+    echo "build-re2c: configure left no Makefile; the end of its log:" >&2
+    tail -40 "$work/configure.log" >&2
     exit 1
   }
   lap configure "$t"; t=$(now)

@@ -248,7 +248,13 @@ void avant_gc_unregister_thread(void);
  * without touching the Avant heap, a thread is native:
  * avant_gc_native_begin before it, avant_gc_native_end after (they nest;
  * the end waits while a collection is in progress). Between them the
- * thread must not read or write a heap object it has not pinned. A C call
+ * thread must not read or write a heap object it has not pinned, nor a
+ * slot of its own frame records or handle scopes: another thread's young
+ * collection reads every slot of a native thread and writes each back,
+ * moved or not, so a store into one in between is lost and a load may
+ * read it before the collection has rewritten it. A value the native
+ * code needs is read out of its slot before avant_gc_native_begin, and a
+ * result stored into one after avant_gc_native_end. A C call
  * that blocks without them holds every thread's collection until it
  * returns (and deadlocks if it waits for another Avant thread); under
  * AVANT_GC_VERIFY=1 a collection that has waited AVANT_GC_VERIFY_STALL_MS
@@ -380,6 +386,7 @@ avant_int avant_base64url_encode_into(const char *s, void *buf);
 avant_int avant_base64url_decode_into(const char *s, void *buf);
 avant_int avant_base64_decode_into(const char *s, void *buf);
 avant_int avant_base64_take_status(void);
+avant_int avant_base64_codec(void);
 char *avant_zlib_compress(const char *s);
 char *avant_zlib_uncompress(const char *s);
 avant_int avant_zlib_compress_into(const char *s, void *buf);
@@ -513,6 +520,12 @@ void avant_array_frozen_at(void *arr, int32_t op, int32_t site);
  * program with such calls that spawns: traps when p is an element of an
  * array this thread's call holds and a task reads too. */
 void avant_array_recv_store(void *p, const char *site);
+/* A walk's mark (avant_array.c): slot is a slot holding the walked
+ * array; check traps when a walk of this thread holds arr, for a reorder
+ * (op, AVANT_FROZEN_*) at site. */
+void avant_array_walk_begin(void **slot, const char *site);
+void avant_array_walk_end(void **slot);
+void avant_array_walk_check(void *arr, int32_t op, const char *site);
 /* What a frozen array refuses: the operation avant_trap_frozen names. */
 #define AVANT_FROZEN_PUSH 0
 #define AVANT_FROZEN_POP 1
@@ -612,6 +625,9 @@ __attribute__((noreturn, cold)) void avant_trap_frozen(int32_t op);
 __attribute__((noreturn, cold)) void avant_trap_frozen_at(int32_t op, int32_t site);
 __attribute__((noreturn, cold)) void avant_trap_frozen_call(int32_t op, const char *name, const char *site);
 __attribute__((noreturn, cold)) void avant_trap_frozen_hash(int32_t op);
+/* A reorder (op, AVANT_FROZEN_*) at site of an Array a walk of this
+ * thread holds, the walk at walk (avant_array.c, the walk's mark). */
+__attribute__((noreturn, cold)) void avant_trap_walk_reorder(int32_t op, const char *walk, const char *site);
 /* `with` on a poisoned mutex. */
 __attribute__((noreturn, cold)) void avant_trap_poisoned(void);
 __attribute__((noreturn, cold)) void avant_trap_poisoned_at(int32_t site);
@@ -705,20 +721,19 @@ void avant_set_flag_threads(long n);
 avant_int avant_set_pool_size(avant_int n);
 avant_int avant_pool_size_fix(void);
 avant_int avant_tile_fit(avant_int bytes, avant_int level, avant_int unit);
-void *avant_spawn(void *fn, void *arg);
-/* A spawn whose block may trap without ending the program: fail, when not null, is the block's end on a trap (the
- * captures' thaw and the captured channels' close), called with the
- * record on the worker after the trap returned to the task's entry. */
-void *avant_spawn_f(void *fn, void *arg, void *fail);
-/* A spawn whose block's value is not an Int: handle is the generated
- * code's (the task word, then the value's slot), returned once queued;
- * the block stores its value into avant_task_handle(). */
+/* A spawn: handle is the generated code's (the task word, the trap's
+ * text and site, then the value's slot), returned once queued; fail,
+ * when not null, is the block's end on a trap (the captures' thaw and
+ * the captured channels' close), called with the record on the worker
+ * after the trap returned to the task's entry. The block stores its
+ * value into avant_task_handle(). */
 void *avant_spawn_h(void *fn, void *arg, void *fail, void *handle);
 void *avant_task_handle(void);
+/* Waits until the task is done; returns 0. */
 avant_int avant_join(void *handle);
 /* After avant_join: the trap that ended the task (its text, without the
  * site), or null when the block returned; and the trap's site, "" when
- * none. Static C strings, valid for the run (an Avant String). */
+ * none. Heap Strings the handle holds. */
 char *avant_join_what(void *handle);
 char *avant_join_site(void *handle);
 /* A C callback's thunk in a program that spawns brackets its call:
@@ -765,6 +780,27 @@ __attribute__((visibility("hidden"), noreturn)) void avant_trap_text(const char 
  * it stops counting as running in the pool meanwhile (avant_task.c). */
 __attribute__((visibility("hidden"))) void avant_task_wait_begin(void);
 __attribute__((visibility("hidden"))) void avant_task_wait_end(void);
+/* The runtime's native waits a task reaches through the standard library
+ * give the task's run back: give before the wait (running), take after it
+ * (running again, nothing of the wait held) (avant_task.c). */
+__attribute__((visibility("hidden"))) void avant_task_run_give(void);
+__attribute__((visibility("hidden"))) void avant_task_run_take(void);
+/* A task's HTTP serve gives its run back for the whole serve, its
+ * handlers outside the pool's count; end takes what begin returned. */
+__attribute__((visibility("hidden"))) int avant_task_serve_begin(void);
+__attribute__((visibility("hidden"))) void avant_task_serve_end(int given);
+/* A call of a `fun blocking` (avant_task.c): native between begin and
+ * end, its heap arguments pinned for the call (with_buf: an Array's or a
+ * Buf's elements too) and given back by release to the mark taken before
+ * them; a C callback inside it rejoins the collector (cb_enter returns
+ * what cb_leave takes). */
+void avant_blocking_begin(void);
+void avant_blocking_end(void);
+int32_t avant_blocking_mark(void);
+void avant_blocking_pin(void *obj, int32_t with_buf);
+void avant_blocking_release(int32_t mark);
+int32_t avant_blocking_cb_enter(void);
+void avant_blocking_cb_leave(int32_t was);
 /* A recovery point around one call of an Avant function from C
  * (std.http's handlers): 0 when fn returned, 1 when it trapped. */
 int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b);
@@ -792,7 +828,6 @@ void *avant_sys_list(const char *path);
 avant_int avant_sys_run(const char *path, void *args, const char *out_path);
 avant_int avant_sys_errno(void);
 avant_int avant_main_fail(const char *text);
-avant_int avant_sys_stage(void);
 avant_int avant_sys_signal(void);
 char *avant_sys_strerror(avant_int code);
 char *avant_sys_strsignal(avant_int sig);
@@ -822,8 +857,14 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
 avant_int avant_job_wait(void);
 avant_int avant_job_wait_for(avant_int ms);
 avant_int avant_job_stop(avant_int pid, avant_int sig);
+avant_int avant_job_tree_scan(void);
+avant_int avant_job_tree_cpu_ms(avant_int pid);
+avant_int avant_job_tree_mark(avant_int pid);
 avant_int avant_job_status(void);
 avant_int avant_job_signal(void);
+avant_int avant_job_user_us(void);
+avant_int avant_job_sys_us(void);
+avant_int avant_job_maxrss_kb(void);
 
 void avant_cov_init(const char *map_path);
 void avant_cov_hit(int32_t slot);
@@ -857,6 +898,8 @@ avant_int avant_http_take_status(void);
 avant_int avant_http_header_count(const char *data);
 avant_int avant_http_header_has(const char *data, const char *name);
 char *avant_http_header_at(const char *data, const char *name, avant_int index);
+avant_int avant_http_header_next(const char *data, const char *name, avant_int from);
+avant_int avant_http_param_next(const char *data, const char *name, avant_int from);
 char *avant_http_header_name_at(const char *data, avant_int index);
 char *avant_http_header_value_at(const char *data, avant_int index);
 char *avant_http_req_method(void *req);
@@ -875,7 +918,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body, av
 avant_int avant_http_port(void *srv);
 avant_int avant_http_serve(void *srv, void *state, void *cb, void *ws_cb,
                            void *timer_cb);
-avant_int avant_http_add_timer(void *srv, avant_int ms);
+void avant_http_add_timer(void *srv, avant_int ms);
 avant_int avant_http_timer_index(void *ev);
 avant_int avant_http_close(void *srv);
 avant_int avant_http_req_is_ws(void *req);
@@ -900,10 +943,11 @@ avant_int avant_ws_send_text_by_id(avant_int id, const char *data);
 avant_int avant_ws_send_text_bytes_by_id(avant_int id, const char *data);
 avant_int avant_ws_send_bytes_by_id(avant_int id, const char *data);
 avant_int avant_ws_close_by_id(avant_int id, avant_int code, const char *reason);
-avant_int avant_ws_client_connect(const char *host, avant_int port, const char *target, const char *key_b64, avant_int timeout_ms);
+avant_int avant_ws_client_connect(const char *host, avant_int port, const char *target, const char *key_b64, avant_int timeout_ms, avant_int max_message);
 char *avant_ws_client_recv(avant_int id, avant_int timeout_ms);
 avant_int avant_ws_client_last_is_text(void);
 avant_int avant_ws_client_close_code(avant_int id);
+avant_int avant_ws_client_fail_code(avant_int id);
 avant_int avant_ws_client_send_text(avant_int id, const char *data);
 avant_int avant_ws_client_send_text_bytes(avant_int id, const char *data);
 avant_int avant_ws_client_send_bytes(avant_int id, const char *data);

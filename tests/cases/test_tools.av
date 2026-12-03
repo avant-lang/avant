@@ -42,6 +42,22 @@ fn tools_checks(c: Checks, what: String, code: Int, log: String, names: Array(St
   }
 }
 
+// A script run where a tool it needs is missing: every check must still
+// print its line, `ok` or `skip` (the skip it declares), and none fails.
+fn tools_declared(c: Checks, what: String, code: Int, log: String, names: Array(String)) {
+  text = fs.read(log) ?? ""
+  c.eq_int(code, 0, "${what}: the script ran to its end")
+  c.expect(text.contains("\ndone\n") || (text.size >= 5 && text[..5] == "done\n"), "${what}: the script printed every check")
+  missing = ""
+  for n in names {
+    got = tools_line(text, n)
+    if got != "ok" && !got.starts_with("skip: ${n}: ") {
+      missing = "${missing} ${n} (${got})"
+    }
+  }
+  c.expect(missing.size == 0, "${what}: every check printed ok or its skip:${missing}")
+}
+
 fn test_tools(c: Checks) {
   c.suite("tests/cases/test_tools.av")
   outer = gc_env_outer("")
@@ -86,7 +102,7 @@ fn test_tools(c: Checks) {
   wf = "${scratch_dir()}/wave-final"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/wave-final-stop.sh", wf], "${wf}.log"))
   whats.push("wave-final.sh")
-  names.push(["run-ends", "step-status", "term-leaves-nothing", "term-status", "term-within-kill-after", "term-summary", "expire-leaves-nothing", "expire-status", "expire-summary", "runner-term-leaves-nothing", "runner-term-summary", "group-term-leaves-nothing", "group-term-summary", "escape-leaves-nothing", "escape-summary", "psfail-leaves-nothing", "psfail-summary", "slow-leaves-nothing", "slow-summary", "slow-rounds-by-clock"])
+  names.push(["run-ends", "step-status", "term-leaves-nothing", "term-status", "term-within-kill-after", "term-summary", "expire-leaves-nothing", "expire-status", "expire-summary", "runner-term-leaves-nothing", "runner-term-summary", "group-term-leaves-nothing", "group-term-summary", "escape-leaves-nothing", "escape-summary", "psfail-leaves-nothing", "psfail-summary", "slow-leaves-nothing", "slow-summary", "slow-rounds-by-clock", "bystander-survives"])
   // The suite's start order from a run's times.
   tow = "${scratch_dir()}/test-order"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/test-order.sh", tow], "${tow}.log"))
@@ -102,28 +118,62 @@ fn test_tools(c: Checks) {
   cis = "${scratch_dir()}/ci-steps"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/ci-steps.sh", cis], "${cis}.log"))
   whats.push("ci-steps.py")
-  names.push(["ci-units-equal", "ci-ref-given", "ci-ref-step"])
+  names.push(["ci-units-equal", "ci-ref-given", "ci-ref-step", "trend-rising", "trend-doubled", "trend-log", "trend-names"])
+  // A command bounded by its tree's CPU time and a stall, a lock runner's wait not counted.
+  cbw = "${scratch_dir()}/cpu-bound"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/cpu-bound.sh", cbw], "${cbw}.log"))
+  whats.push("cpu-bound.py")
+  names.push(["status", "queued-not-stuck", "spin-stopped", "hang-stopped", "stuck-in-runner", "orphan-counted", "signal-stops"])
   // The CI rehearsal's plan and job scripts, without a container.
   clw = "${scratch_dir()}/ci-local"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/ci-local.sh", clw], "${clw}.log"))
   whats.push("ci-local.sh and ci-local.py")
-  names.push(["real-plan", "expr-env", "expr-hash", "step-order", "if-output", "if-always", "refuse-action", "refuse-if", "job-runs"])
+  names.push(["real-plan", "plan-order", "expr-env", "expr-hash", "step-order", "if-output", "if-always", "refuse-action", "refuse-if", "job-runs", "env-step", "actions-pinned", "at-once", "jobs-at-once", "stop-kills", "refuse-few", "container-stack"])
+  // The archive checks a rehearsal runs: the canonical binaries of an
+  // archive, and two archives of one tree compared.
+  acw = "${scratch_dir()}/archive-checks"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/archive-checks.sh", acw], "${acw}.log"))
+  whats.push("canon-check.sh and archive-same.sh")
+  names.push(["canon-equal", "canon-differ", "canon-sha256", "canon-got-as-sums", "canon-record", "ci-cross-green", "ci-cross-red", "ci-tables", "ci-compare", "ci-nothing", "same-bytes", "same-files", "differ-file", "differ-version", "no-litter"])
   // The run goldens' per-program run limits.
   glw = "${scratch_dir()}/golden-limits"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/golden-limits.sh", glw], "${glw}.log"))
   whats.push("run-goldens.sh limits")
-  names.push(["limit-own", "limit-mode", "limit-other-mode", "limit-summary"])
+  names.push(["limit-own", "limit-mode", "limit-other-mode", "limit-summary", "stack-own", "stack-caller", "stack-unnamed"])
   // The suite passes' limits: a test file's own limit in one environment.
   slw = "${scratch_dir()}/suite-limits"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/suite-limits.sh", slw], "${slw}.log"))
   whats.push("suite-limit.sh")
   names.push(["suite-limit-plain", "suite-limit-own", "suite-limit-other-env", "suite-limit-words", "suite-limit-shard", "suite-limit-shard-plain", "suite-limit-default", "suite-limit-bad-seconds", "suite-limit-not-a-test", "suite-limit-repo"])
+  // The planted-defect detectors' cut of a test file: three times what the
+  // unplanted base's run used, a stop there a kill, a stop the base met too
+  // or a stall no verdict; with a stub compiler in a fake checkout.
+  pcw = "${scratch_dir()}/plant-cut"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/plant-cut.sh", pcw], "${pcw}.log"))
+  whats.push("plant.py cut")
+  names.push(["cut-base-pass", "cut-base-measures", "cut-base-cut", "cut-spin-kills", "cut-spin-row", "cut-base-multiple", "cut-floor", "cut-both-no-verdict", "cut-stall-no-verdict", "cut-fail-kills", "cut-no-base", "cut-reread"])
+  // The soak's verdict read again from made-up files: the memory at rest
+  // by the Theil-Sen slope through the rest rows, a rise under a
+  // collector's cycle failed, a rise under load alone information only,
+  // a thread count's wobble passed and a thread an hour failed, too few
+  // rest rows unread.
+  srw = "${scratch_dir()}/soak-read"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/soak-read.sh", srw], "${srw}.log"))
+  whats.push("soak.sh read")
+  names.push(["soak-read-leak", "soak-read-info-beside", "soak-read-flat", "soak-read-load-info", "soak-read-thread-wobble", "soak-read-thread-leak", "soak-read-short", "soak-read-writes-nothing", "soak-read-exact-flat", "soak-read-exact-leak", "soak-read-rss-guard", "soak-read-exact-hour", "soak-read-uncut", "soak-read-cut"])
   // The whole suite under every collector mode, in steps of a shared run's
   // size (the stress pass in slices), on a fake checkout with a stub C'.
   smw = "${scratch_dir()}/suite-modes"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/suite-modes.sh", smw], "${smw}.log"))
   whats.push("suite-modes.sh")
-  names.push(["modes-green", "modes-slices", "modes-one-slice", "modes-red", "modes-litter", "modes-depth", "modes-runner", "modes-limit", "modes-usage"])
+  names.push(["modes-green", "modes-slices", "modes-one-slice", "modes-red", "modes-litter", "modes-depth", "modes-runner", "modes-cpus", "modes-order-current", "modes-order-stale", "modes-limit", "modes-usage"])
+  // The sanitizer passes' settings: the generated programs' address-space
+  // cap lifted, each step's CPUs, the seam tool's OUT, on fake checkouts
+  // with stub programs.
+  ssw = "${scratch_dir()}/san-suite"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/san-suite.sh", ssw], "${ssw}.log"))
+  whats.push("san-suite.sh and http-seam.sh settings")
+  names.push(["san-vmem-address", "san-vmem-thread", "san-vmem-undefined", "san-cpus-address", "san-cpus-thread", "san-runner-plain", "san-goldens-jobs", "report-tsan-suppressed", "seam-out-tracked", "seam-out-root", "seam-out-untracked", "seam-out-outside", "seam-out-no-git"])
   // The gate's sharded GC passes: SHARDS=N in a mode's entry.
   gsw = "${scratch_dir()}/gate-shards"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/gate-shards.sh", gsw], "${gsw}.log"))
@@ -139,12 +189,12 @@ fn test_tools(c: Checks) {
   ds = "${scratch_dir()}/d-stress"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/d-stress.sh", ds], "${ds}.log"))
   whats.push("d-stress.sh")
-  names.push(["stress-same", "stress-env", "stress-removed", "stress-kept", "stress-env-plain", "stress-differ", "stress-build-fails", "stress-timeout", "stress-no-c"])
+  names.push(["stress-same", "stress-env", "stress-removed", "stress-kept", "stress-env-plain", "stress-differ", "stress-build-fails", "stress-timeout", "stress-stall", "stress-ps-fails", "stress-no-c"])
   // The final evidence's provenance, litter and LR reference checks.
   wc = "${scratch_dir()}/wave-final-checks"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/wave-final-checks.sh", wc], "${wc}.log"))
   whats.push("wave-final.sh checks")
-  names.push(["head-not-git", "head-clean", "tmp-gone-green", "tmp-new-red", "ref-other-machine", "ref-no-machine", "ref-cpu-parens", "ref-default", "ref-none", "la-red-skipped", "runner-sides", "runner-lock-line", "runner-none", "runner-wall", "base-merge-base", "tmp-locale", "private-tmp", "private-tmp-paths", "cases-green", "cases-red", "cases-stdout", "cases-stop", "lock-old-form", "lock-old-form-runner", "lock-new-form-quiet", "lock-other-file", "group-one-call", "group-lines", "layout-marked", "layout-beyond", "layout-two-bases", "layout-same-built", "layout-built-differs", "twins-at-once", "twins-in-the-passes", "only-stats", "only-gate-no-build", "only-unknown", "beside-merged", "beside-differs", "beside-off", "neutral-count", "reuse-green", "reuse-refused-path", "reuse-refused-toml", "reuse-refused-binary", "stats-base-yes", "stats-base-fixtures", "stats-base-programs", "stats-base-old"])
+  names.push(["head-not-git", "head-clean", "tmp-gone-green", "tmp-new-red", "ref-other-machine", "ref-no-machine", "ref-cpu-parens", "ref-default", "ref-none", "la-red-skipped", "runner-sides", "runner-lock-line", "runner-none", "runner-wall", "base-merge-base", "tmp-locale", "private-tmp", "private-tmp-paths", "cases-green", "cases-red", "cases-stdout", "cases-stop", "lock-old-form", "lock-old-form-runner", "lock-new-form-quiet", "lock-other-file", "group-one-call", "group-lines", "layout-marked", "layout-beyond", "layout-two-bases", "layout-same-built", "layout-built-differs", "twins-at-once", "twins-in-the-passes", "only-stats", "only-gate-no-build", "only-unknown", "instruments-queued", "instruments-stall", "beside-merged", "beside-differs", "beside-off", "neutral-count", "reuse-green", "reuse-refused-path", "reuse-refused-toml", "reuse-refused-binary", "base-stats-own", "base-stats-beside", "stats-base-yes", "stats-base-beside", "stats-base-fixtures", "stats-base-programs", "stats-base-old"])
   // The timing tools' undisturbed rule: the judge, the rounds' retries and
   // tables, the LR re-measure's counters.
   mt = "${scratch_dir()}/measure-rule"
@@ -163,6 +213,33 @@ fn test_tools(c: Checks) {
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/gate-docs.sh", gd], "${gd}.log"))
   whats.push("gate.sh's document checks")
   names.push(["gate-links-readme", "gate-links-contributing", "gate-links-design", "gate-links-benchmarks", "design-links-pass", "design-renamed-heading-fails", "benchmarks-links-pass", "benchmarks-renamed-heading-fails"])
+  // The static re2c's build on a stub download: a caller's RM, a configure
+  // that fails or leaves no Makefile.
+  r2 = "${scratch_dir()}/build-re2c"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/build-re2c.sh", r2], "${r2}.log"))
+  whats.push("build-re2c.sh")
+  names.push(["re2c-rm", "re2c-configure-failed", "re2c-no-makefile"])
+  // The runtime object's globals against the exports list, counted.
+  ec = "${scratch_dir()}/exports-count"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/exports-count.sh", ec], "${ec}.log"))
+  whats.push("exports-count.sh")
+  names.push(["exports-ok", "exports-real", "exports-missing", "exports-extra", "exports-visibility", "exports-usage"])
+  // The oldest seed the documents name builds B, on a stub letters.
+  sf = "${scratch_dir()}/seed-floor"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/seed-floor.sh", sf], "${sf}.log"))
+  whats.push("seed-floor.sh")
+  names.push(["seed-floor-builds", "seed-floor-red", "seed-floor-wrong-output", "seed-floor-beside", "seed-floor-missing", "seed-floor-disagree", "seed-floor-docs"])
+  // The native job's coverage summary of its three reports.
+  csw = "${scratch_dir()}/cov-summary"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/cov-summary.sh", csw], "${csw}.log"))
+  whats.push("cov-summary.py")
+  names.push(["cov-parts", "cov-ignore", "cov-partial", "cov-suffix", "cov-summary-md", "cov-soft"])
+  // The CI toolchain installer on stub apt: the archive first, the snapshot
+  // when a pin is gone, the .deb cache.
+  itc = "${scratch_dir()}/install-toolchain"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/install-toolchain.sh", itc], "${itc}.log"))
+  whats.push("install-toolchain.sh")
+  names.push(["toolchain-archive-first", "toolchain-snapshot-when-gone", "toolchain-deb-cache", "toolchain-deb-cache-snapshot"])
   // The base cache, the digests, the neutrality from a cache entry and
   // the per-commit check, on a fake repository with a stub compiler. It
   // runs with a runner, a map and a base harness that do not exist set,
@@ -172,7 +249,20 @@ fn test_tools(c: Checks) {
   cc = "${scratch_dir()}/change-check"
   jobs.push(HJob.new("/usr/bin/env", ["CC_RUNNER=${cc}-no-runner", "TEST_MAP=${cc}-no-map", "CC_BASE_LANGARENA=${cc}-no-harness", "CC_SEEDS=0", "LA_SEEDS=12", "/bin/sh", "${root}/tests/tools/change-check.sh", cc], "${cc}.log"))
   whats.push("base-cache.sh and change-check.sh")
-  names.push(["cache-build", "cache-reuse", "cache-partial", "cache-concurrent", "digests-normalized", "prune-dry-run", "prune-removes-unread", "prune-keeps-read", "prune-keeps-in-use", "prune-after-reader", "prune-days-checked", "cache-read-stamp", "map-pick-carried", "map-pick-widened", "map-pick-unmapped", "map-pick-common", "cache-la", "neutral-cache", "neutral-default-la", "check-first-kept", "check-kept", "check-rebuilt", "check-runtime", "check-failed", "check-worktree", "cache-la-base-refuses", "neutral-base-refuses", "check-base-refuses", "check-base-harness", "check-map", "check-goldens-example", "check-goldens-golden", "check-map-none", "check-map-auto", "check-runner", "la-count-seeds", "la-count-fixed-path", "check-hash-seeds", "check-hash-seeds-scope", "check-hash-seeds-forced", "check-static-ok", "check-static-red", "check-runtime-skipped", "check-reuse", "check-reuse-off", "check-reuse-then-new"])
+  names.push(["cache-build", "cache-reuse", "cache-partial", "cache-concurrent", "digests-normalized", "digests-la-placeless", "prune-dry-run", "prune-removes-unread", "prune-keeps-read", "prune-keeps-in-use", "prune-after-reader", "prune-days-checked", "cache-read-stamp", "map-pick-carried", "map-pick-widened", "map-pick-unmapped", "map-pick-common", "cache-la", "neutral-cache", "neutral-default-la", "check-first-kept", "check-kept", "check-rebuilt", "check-runtime", "check-failed", "check-worktree", "cache-la-base-refuses", "neutral-base-refuses", "check-base-refuses", "check-base-harness", "check-map", "check-goldens-example", "check-goldens-golden", "check-map-none", "check-map-auto", "check-runner", "la-count-seeds", "la-count-fixed-path", "check-hash-seeds", "check-hash-seeds-scope", "check-hash-seeds-forced", "check-static-ok", "check-static-red", "check-runtime-skipped", "check-reuse", "check-reuse-off", "check-reuse-then-new", "check-build-failed-continues", "check-build-failed-worktree", "check-build-merged", "check-build-merged-runtime", "check-build-merged-fails", "check-build-merged-runner", "check-goldens-run", "digests-cpu", "cache-la-cpu", "neutral-cpu-la", "check-la-cpu"])
+  // The same script where perf cannot count (a hosted runner has no
+  // counters): a `perf` that fails, first on PATH. Every check of the list
+  // above must still print its line (a skip), so a check that needs perf
+  // and is not declared so fails here, on this machine, not first on CI.
+  ccn = "${scratch_dir()}/change-check-noperf"
+  mkdir_p("${ccn}-bin")
+  c.wrote(fs.write("${ccn}-bin/perf", "#!/bin/sh\necho 'perf: a stub that cannot count' >&2\nexit 1\n"), "change-check without perf: write the failing perf")
+  chmod_x("${ccn}-bin/perf")
+  path = process.env("PATH") ?? "/usr/bin:/bin"
+  noperf = jobs.size
+  jobs.push(HJob.new("/usr/bin/env", ["PATH=${ccn}-bin:${path}", "CC_RUNNER=${cc}-no-runner", "TEST_MAP=${cc}-no-map", "CC_BASE_LANGARENA=${cc}-no-harness", "CC_SEEDS=0", "LA_SEEDS=12", "/bin/sh", "${root}/tests/tools/change-check.sh", ccn], "${ccn}.log"))
+  whats.push("base-cache.sh and change-check.sh without perf")
+  names.push(names[names.size - 1])
   // The runtime's link check: a hidden function another object calls and
   // the exports file does not list fails the build, named.
   rl = "${scratch_dir()}/runtime-link"
@@ -195,7 +285,7 @@ fn test_tools(c: Checks) {
   mm = "${scratch_dir()}/measure-method"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/measure-method.sh", mm], "${mm}.log"))
   whats.push("rounds.py verdict, rounds.py --warm-up and --stop-settled, hold.py, base-cache.sh --stitched-of")
-  names.push(["verdict-pooled", "verdict-layout", "verdict-gap", "verdict-faster", "verdict-sessions", "loop-no-warm-up", "loop-warm-up", "stop-settled", "stop-exempt", "stop-needs-two", "hold-longest-first", "hold-after", "hold-walls", "hold-fail", "hold-usage", "stitched-same", "stitched-other", "stitched-refused"])
+  names.push(["verdict-pooled", "verdict-layout", "verdict-gap", "verdict-faster", "verdict-sessions", "repeat-not-repeated", "repeat-repeated", "repeat-unequal-stands", "repeat-plan", "loop-no-warm-up", "loop-warm-up", "stop-settled", "stop-exempt", "stop-needs-two", "hold-longest-first", "hold-after", "hold-walls", "hold-fail", "hold-usage", "stitched-same", "stitched-other", "stitched-refused"])
   // Every LangArena program under every collector mode: a fake checkout
   // with a stub harness and a stub C'.
   lm = "${scratch_dir()}/la-modes"
@@ -207,7 +297,7 @@ fn test_tools(c: Checks) {
   hbw = "${scratch_dir()}/http-bench"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/http-bench.sh", hbw], "${hbw}.log"))
   whats.push("bench/http/run.sh")
-  names.push(["http-no-build", "http-build-named", "http-crystal-flags", "http-versus-cells", "http-versus-order", "http-versus-ratio", "http-versus-usage"])
+  names.push(["http-no-build", "http-build-named", "http-build-ws-load", "http-crystal-flags", "http-versus-cells", "http-versus-order", "http-versus-ratio", "http-versus-usage"])
   // The LangArena spelling check: two fake harnesses through a stub C'.
   ls = "${scratch_dir()}/la-spelling"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/la-spelling.sh", ls], "${ls}.log"))
@@ -231,11 +321,20 @@ fn test_tools(c: Checks) {
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/gate-private-tmp.sh", gt], "${gt}.log"))
   whats.push("gate.sh")
   names.push(["gone-pass-started", "gone-green", "gone-summary", "gone-private-line", "litter-red", "litter-named", "litter-entry", "litter-stays-private", "fallback-green", "fallback-summary", "fallback-mode-line", "fallback-litter-red", "fallback-litter-named", "fallback-litter-entry", "fallback-gone-started", "fallback-gone-red", "fallback-gone-named", "require-refuses", "bind-missing"])
+  // A command run at a sweep of path lengths names the lengths it fails at.
+  psw = "${scratch_dir()}/path-sweep"
+  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/path-sweep.sh", psw], "${psw}.log"))
+  whats.push("path-sweep.sh")
+  names.push(["sweep-lengths", "sweep-dir", "sweep-green", "sweep-status", "sweep-usage"])
   // The scripts at once: neither reads a clock the other could disturb
   // beyond wave-final-stop.sh's 10 s bound on a stop.
   run_jobs(jobs)
   for k in 0..jobs.size {
-    tools_checks(c, whats[k], jobs[k].code, jobs[k].log, names[k])
+    if k == noperf {
+      tools_declared(c, whats[k], jobs[k].code, jobs[k].log, names[k])
+    } else {
+      tools_checks(c, whats[k], jobs[k].code, jobs[k].log, names[k])
+    }
   }
 }
 

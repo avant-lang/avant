@@ -168,13 +168,18 @@ fn rw_helper_keeps(name: String): Bool {
   if name == "avant_array_set_ptr" || name == "avant_array_copy" || name == "avant_array_reverse" {
     return false
   }
+  if name.starts_with("avant_array_sort_") {
+    // A sort keeps the sizes (loops.av's list) but moves the elements:
+    // an Array(String)'s row at a fixed index is another string after it.
+    return false
+  }
   if mir_lv_keeps_sizes(name) {
     return true
   }
   if name.starts_with("avant_buf_") {
     return true
   }
-  keep = ["avant_array_push_i32", "avant_array_push_i64", "avant_array_reserve", "avant_array_freeze", "avant_array_thaw", "avant_array_hold", "avant_array_unhold", "avant_array_frozen_at"]
+  keep = ["avant_array_push_i32", "avant_array_push_i64", "avant_array_reserve", "avant_array_freeze", "avant_array_thaw", "avant_array_hold", "avant_array_unhold", "avant_array_frozen_at", "avant_array_walk_begin", "avant_array_walk_end", "avant_array_walk_check"]
   for k in keep {
     if name == k {
       return true
@@ -231,9 +236,9 @@ fn rw_summary(m: MModule): Array(Bool) {
   changed = true
   while changed {
     changed = false
-    for i in 0..m.funcs.size {
+    for i, func in m.funcs {
       if keep[i] {
-        f = m.funcs[i]
+        f = func
         ok = true
         for blk in f.blocks {
           for st in blk.stmts {
@@ -370,15 +375,11 @@ class RwLoop {
   hdr: Int = 0
   def_in: Array(Bool)
   addr: Array(Bool)
-  defs: Array(Int)
+  defs: Array(Int) = []
 
-  fn initialize(f: MFunc, body: Array(Bool), hdr: Int) {
-    self.f = f
-    self.body = body
-    self.hdr = hdr
+  fn initialize(self.f, self.body, self.hdr) {
     self.def_in = mir_bools(f.locals.size, false)
     self.addr = rw_addr_taken(f)
-    self.defs = []
     for i in 0..f.locals.size {
       self.defs.push(0)
     }
@@ -388,8 +389,8 @@ class RwLoop {
 // Whether the loop keeps row objects of type rt held by arrays of type gt.
 fn rw_loop_keeps(m: MModule, lp: RwLoop, rt: Int, gt: Int, keep: Array(Bool)): Bool {
   f = lp.f
-  for b in 0..lp.body.size {
-    if lp.body[b] {
+  for b, member in lp.body {
+    if member {
       for st in f.blocks[b].stmts {
         if st.kind == msk_assign {
           if p = st.place, rw_store_changes(m.types, f, p, rt, gt, false) {
@@ -417,7 +418,7 @@ fn rw_match(m: MModule, lp: RwLoop, blk: MBlock, j: Int, out: Array(Int)): Bool 
     return false
   }
   r = mir_stmt_def(st)
-  if r < 0 || lp.defs[r] != 1 || lp.addr[r] || !rw_row_type(ts, f.locals[r].ty) {
+  if r < 0 || lp.defs[r] != 1 || lp.addr[r] || !rw_row_type(ts, f.locals[r].ty) || mir_is_verdict_local(f, r) {
     return false
   }
   rv = st.rv ?? MRvalue.new(0)
@@ -434,17 +435,14 @@ fn rw_match(m: MModule, lp: RwLoop, blk: MBlock, j: Int, out: Array(Int)): Bool 
   }
   bl = p.local
   y = -1
-  if io = p.proj[1].index {
-    if io.kind == mok_int {
-      y = -1
-    } else {
-      y = rw_local_of(io)
-      if y < 0 || lp.def_in[y] || lp.addr[y] || !ts.is_int(f.locals[y].ty) {
-        return false
-      }
-    }
+  io = p.proj[1].index ?? return false
+  if io.kind == mok_int {
+    y = -1
   } else {
-    return false
+    y = rw_local_of(io)
+    if y < 0 || lp.def_in[y] || lp.addr[y] || !ts.is_int(f.locals[y].ty) {
+      return false
+    }
   }
   // _b's definition, earlier in the block, unchanged since.
   k = j - 1
@@ -502,10 +500,7 @@ fn rw_build(f: MFunc, loc: MLoc, cur: MBlock, g: Int, yo: MOperand, bt: Int, nr:
   s64 = rw_new_local(f, mt_i64)
   b2.stmts.push(rw_assign(loc, s64, rw_cast(rw_copy_local(s32), mt_i64)))
   y64 = rw_new_local(f, mt_i64)
-  yty = yo.ty
-  if yl = yo.place {
-    yty = f.locals[yl.local].ty
-  }
+  yty = if yl = yo.place { f.locals[yl.local].ty } else { yo.ty }
   if yty == mt_i64 {
     b2.stmts.push(rw_assign(loc, y64, rw_use(yo)))
   } else {
@@ -596,10 +591,7 @@ fn rw_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
   }
   n0 = f.blocks.size
   lp.def_in = rw_defs_in(f, body, n0)
-  loc = f.loc
-  if t0 = f.blocks[hdr].term {
-    loc = t0.loc
-  }
+  loc = if t0 = f.blocks[hdr].term { t0.loc } else { f.loc }
   // The preheader: a chain of blocks, one guarded load a row, made at
   // the first row found.
   first = MBlock.new(-1)
@@ -653,12 +645,26 @@ fn rw_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
             // The loop's load becomes a copy of _R, and its reads of _r
             // read _R.
             blk.stmts[j] = rw_assign(st.loc, r, rw_use(rw_copy_local(nr)))
+            if m.verdicts {
+              // The checked mode: the load stays, into a local of its
+              // own, and is compared with _R before the copy.
+              t = mir_verdict_local(f, f.locals[r].ty)
+              vs: Array(MStmt) = [rw_assign(st.loc, t, st.rv ?? rw_use(rw_copy_local(nr)))]
+              vs.concat(mir_verdict_same(m, f, st.loc, t, nr, "a row proven the same object on every iteration of a loop changed", mir_by_rows()))
+              ns: Array(MStmt) = Array(MStmt).new(j, (q) { blk.stmts[q] })
+              ns.concat(vs)
+              for q in j..blk.stmts.size {
+                ns.push(blk.stmts[q])
+              }
+              blk.stmts = ns
+              j += vs.size
+            }
             for by in 0..n0 {
               if body[by] {
                 bk = f.blocks[by]
-                for q in 0..bk.stmts.size {
+                for q, stmt in bk.stmts {
                   if !(by == bx && q == j) {
-                    rw_stmt(bk.stmts[q], r, nr)
+                    rw_stmt(stmt, r, nr)
                   }
                 }
                 if t = bk.term {

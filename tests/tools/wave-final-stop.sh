@@ -14,7 +14,8 @@
 # stopped by its outer `timeout` firing. A stopped run must leave no
 # process: neither a recorded PID nor any process whose working directory
 # is the fake checkout, at the moment the outer `timeout` returns (when
-# `ledger run` would release the machine lock). A fourth run goes through
+# `ledger run` would release the machine lock; the third, which waits for its
+# timeout, runs beside the others in a fake checkout of its own). A fourth run goes through
 # WAVE_RUNNER, a stub runner that runs its command in its place (as a
 # runner that does not stop its own tree): stopped by a TERM to its outer
 # `timeout`, it must leave nothing either; a fifth the same with
@@ -26,7 +27,9 @@
 # ten times slower than asked (as on a machine so loaded that each wait of
 # the stop takes several times its nominal time): the stop's waits are
 # measured in elapsed time, so it still ends within the bound and makes fewer
-# than 25 of the slow waits (slow-rounds-by-clock). Prints one
+# than 25 of the slow waits (slow-rounds-by-clock). Two bystanders, one in
+# this script's process group and one in a session of its own, must survive all
+# of them (bystander-survives). Prints one
 # line per check,
 # `ok: NAME` or `FAIL: NAME: why`; test_tools.av expects each NAME.
 set -u
@@ -56,35 +59,54 @@ while [ ! -s "$d/session.pid" ] || [ ! -s "$d/child.pid" ]; do sleep 0.05; done
 echo started > "$d/started"
 wait
 EOF
+# Run 3 waits for its outer timeout (30 s) and runs beside the others, in a
+# fake checkout of its own: what a run left is read by working directory, so
+# two runs at once in one checkout would see each other's processes.
+fake3=$w/side3/avant
+mkdir -p "$w/side3"; cp -a "$w/side/." "$w/side3/"
 
-ka=60
+# How many times longer than on an idle machine a bound may run: one plus the
+# one-minute load per CPU (at most 20). A stop's waits are by the clock, but a
+# machine with a run queue of several per CPU starts each process late, and the
+# bounds below (the KILL that must not be needed, the outer timeout that must
+# fire during the step and not before it, the wait for the step to start) are
+# about the stop, not about how late the machine is.
+# The load average counts the whole machine's run queue, so it is divided by
+# every CPU the machine has (nproc --all), not by the ones this process may
+# use: in a container given 4 of 32 CPUs, nproc alone made a load of 80 read
+# as 20 times slower.
+lf=$(awk -v n="$(nproc --all 2> /dev/null || nproc 2> /dev/null || echo 1)" '{ f = 1 + int($1 / n); if (f > 20) f = 20; print f }' /proc/loadavg 2> /dev/null || echo 1)
+[ -n "$lf" ] || lf=1
+ka=$((60 * lf))
 say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || return 1; case "$s" in Z*|"") return 1 ;; esac; return 0; }
-# The processes whose working directory is the fake checkout (or below it).
-in_fake() {
+# The processes whose working directory is the fake checkout FAKE (or below
+# it).
+in_fake() { # FAKE
   for p in /proc/[0-9]*; do
     c=$(readlink "$p/cwd" 2>/dev/null) || continue
-    case "$c/" in "$fake"/*) echo "${p#/proc/}" ;; esac
+    case "$c/" in "$1"/*) echo "${p#/proc/}" ;; esac
   done
 }
-# What a run left: the recorded PIDs still alive, then any process in the
-# fake checkout.
-left() { # STUBDIR
+# What a run left: the recorded PIDs still alive, then any process in its
+# fake checkout (FAKE, default the shared one).
+left() { # STUBDIR [FAKE]
   for f in "$1"/*.pid; do
     [ -s "$f" ] || continue
     p=$(cat "$f"); alive "$p" && echo "$(basename "$f" .pid)=$p"
   done
-  for p in $(in_fake); do alive "$p" && echo "cwd=$p"; done
+  for p in $(in_fake "${2:-$fake}"); do alive "$p" && echo "cwd=$p"; done
 }
 # Cleanup after a failed check: only processes this script started, found
 # by their PID files and by their working directory in the fake checkout.
-reap() { # STUBDIR
+reap() { # STUBDIR [FAKE]
+  f0=${2:-$fake}
   for f in "$1"/*.pid; do
     [ -s "$f" ] || continue
     p=$(cat "$f")
-    case "$(readlink "/proc/$p/cwd" 2>/dev/null)/" in "$fake"/*) kill -KILL "$p" 2>/dev/null ;; esac
+    case "$(readlink "/proc/$p/cwd" 2>/dev/null)/" in "$f0"/*) kill -KILL "$p" 2>/dev/null ;; esac
   done
-  for p in $(in_fake); do [ "$p" != $$ ] && kill -KILL "$p" 2>/dev/null; done
+  for p in $(in_fake "$f0"); do [ "$p" != $$ ] && kill -KILL "$p" 2>/dev/null; done
 }
 # The run snapshots the real /tmp (WAVE_PRIVATE_TMP=0): the stub step's
 # PID files, under WORK, may be under /tmp (inside the gate's private
@@ -97,17 +119,33 @@ reap() { # STUBDIR
 # WAVE_LA_SIDE and GATE_* would otherwise reach the fake run, whose
 # LangArena step would then run in the real checkout. The steps run in
 # turn (WAVE_BESIDE=0): the fake checkout is no git checkout to copy.
-start() { # NAME LIMIT [VAR=VALUE...]
+start() { # NAME LIMIT [VAR=VALUE...]   (in the checkout $sfake, default the shared one)
   n=$1; l=$2; shift 2
   mkdir -p "$w/$n.stub"
-  env -i PATH="$PATH" HOME="$HOME" WAVE_BESIDE=0 "$@" WF_STUB="$w/$n.stub" WAVE_PRIVATE_TMP=0 timeout -k $ka "$l" sh "$fake/tools/wave-final.sh" "$w/$n.out" < /dev/null > "$w/$n.log" 2>&1 &
+  env -i PATH="$PATH" HOME="$HOME" WAVE_BESIDE=0 "$@" WF_STUB="$w/$n.stub" WAVE_PRIVATE_TMP=0 timeout -k $ka "$l" sh "${sfake:-$fake}/tools/wave-final.sh" "$w/$n.out" < /dev/null > "$w/$n.log" 2>&1 &
   tp=$!
 }
-started() { # NAME: wait up to 60 s for the stub step to start
+started() { # NAME: wait up to 60 s (more on a loaded machine) for the stub step to start
   i=0
-  while [ ! -e "$w/$1.stub/started" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+  while [ ! -e "$w/$1.stub/started" ] && [ $i -lt $((600 * lf)) ]; do sleep 0.1; i=$((i + 1)); done
   [ -e "$w/$1.stub/started" ]
 }
+
+# Two bystanders that no stop may touch: a process in this script's own process
+# group (what a signal sent to a group would reach) and one in a session of its
+# own. Every check below signals only what it recorded; a stop that signalled a
+# group or a process it did not start would end a bystander (and, on a shared
+# machine, another run's builds).
+sleep 900 & by_group=$!
+setsid sleep 900 & by_session=$!
+
+# 3 starts first, in its own checkout; its checks come after the others'.
+# Its limit stays under 300 s whatever the load: once the other runs are done,
+# nothing of this script moves while it waits (a sleeping step), and avant
+# test stops a test whose processes neither run nor start or end for 300 s.
+el=$((30 * lf)); [ $el -gt 240 ] && el=240
+sfake=$fake3; start expire $el; sfake=
+tp3=$tp
 
 # 1. A run left to end: the steps' statuses reach SUMMARY.txt as before.
 start ends 300 WF_STUB_QUICK=1
@@ -135,19 +173,6 @@ else
   say term-leaves-nothing 1 "the stub step did not start"
 fi
 reap "$w/term.stub"
-
-# 3. The outer timeout fires during the goldens step: its limit (30 s) is far
-# longer than the script needs to reach that step, also on a machine so loaded
-# that a start of 4 s ended before the step began.
-start expire 30
-started expire; st=$?
-wait $tp; rc=$?
-l=$(left "$w/expire.stub" | tr '\n' ' ')
-[ $st -eq 0 ] && [ -z "$l" ]; say expire-leaves-nothing $? "started=$st; left: $l"
-[ $rc -eq 124 ]; say expire-status $? "status $rc"
-grep -q '^stopped: SIGTERM during goldens debug' "$w/expire.out/SUMMARY.txt"
-say expire-summary $? "$(tail -1 "$w/expire.out/SUMMARY.txt" 2>/dev/null)"
-reap "$w/expire.stub"
 
 # 4. Through a runner, a TERM to the outer timeout during the goldens step.
 printf '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' > "$w/runner"
@@ -251,4 +276,21 @@ else
   say slow-leaves-nothing 1 "the stub step did not start"
 fi
 reap "$w/slow.stub"
+# 3. The outer timeout fires during the goldens step: its limit (30 s, times lf, at most 240 s) is far
+# longer than the script needs to reach that step, also on a machine so loaded
+# that a start of 4 s ended before the step began.
+started expire; st=$?
+wait $tp3; rc=$?
+l=$(left "$w/expire.stub" "$fake3" | tr '\n' ' ')
+[ $st -eq 0 ] && [ -z "$l" ]; say expire-leaves-nothing $? "started=$st; left: $l"
+[ $rc -eq 124 ]; say expire-status $? "status $rc"
+grep -q '^stopped: SIGTERM during goldens debug' "$w/expire.out/SUMMARY.txt"
+say expire-summary $? "$(tail -1 "$w/expire.out/SUMMARY.txt" 2>/dev/null)"
+reap "$w/expire.stub" "$fake3"
+# The bystanders are alive: nothing above signalled a group or a stranger.
+gone=""
+alive "$by_group" || gone="$gone group=$by_group"
+alive "$by_session" || gone="$gone session=$by_session"
+kill "$by_group" "$by_session" 2>/dev/null
+[ -z "$gone" ]; say bystander-survives $? "ended:$gone"
 echo done

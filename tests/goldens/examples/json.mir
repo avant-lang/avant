@@ -1,0 +1,603 @@
+module json
+file 0 "lib/std/json.av"
+file 1 "json.av"
+
+layout %std.json.JsonError = class { 0 message: ref str, 1 offset: %(Nil|Int) }  size 24 align 8 id 1
+layout %std.json.JsonValue = class { 0 kind: u8, 1 int_val: i64, 2 f64_val: f64, 3 str_val: ref str, 4 bool_val: bool, 5 arr: ref %Array(std.json.JsonValue), 6 members: ref %Hash }  size 56 align 8 id 2
+layout %std.json.JsonIter = class { 0 arr: ptr, 1 cur: ptr, 2 idx: i64, 3 max: i64, 4 pool: ref str }  size 40 align 8 id 3
+layout %std.json.JsonMembers = class { 0 cur: ptr, 1 left: i64, 2 pool: ref str }  size 24 align 8 id 4
+layout %std.json.JsonBuilder = class { 0 buf: ref %Buf, 1 stack: ref %Array(Int), 2 counts: ref %Array(Int), 3 pending: bool, 4 root_done: bool }  size 32 align 8 id 5
+layout %(Nil|Int) = union { 0 tag: i32, 1 m0: i64 }  size 16 align 8
+layout %elems(std.json.JsonValue) = elems { 0: ref %std.json.JsonValue }  size 8 align 8 id 65535
+layout %Array(std.json.JsonValue) = array { 0 data: ref %elems(std.json.JsonValue), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %Hash = hash { 0 keys: ref, 1 vals: ref, 2 meta: ref, 3 size: i32, 4 cap: i32, 5 desc: i32, 6 seed: i32, 7 used: i32, 8 widths: i32, 9 changes: u32 }  size 56 align 8 id 1023
+layout %elems(u8) = elems { 0: u8 }  size 1 align 1
+layout %Buf = buf { 0 data: ref %elems(u8), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1021
+layout %elems(Int) = elems { 0: i64 }  size 8 align 8
+layout %Array(Int) = array { 0 data: ref %elems(Int), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %std.json.Json = struct { 0 node: ptr, 1 pool: ref str }  size 16 align 8
+layout %(std.json.Json|std.json.JsonError) = union { 0 tag: i32, 1 m0: %std.json.Json, 2 m1: ref %std.json.JsonError }  size 32 align 8
+layout %(Nil|std.json.JsonKind) = union { 0 tag: i32, 1 m0: u8 }  size 8 align 4
+layout %(Nil|std.json.Json) = union { 0 tag: i32, 1 m0: %std.json.Json }  size 24 align 8
+layout %(Nil|Float64) = union { 0 tag: i32, 1 m0: f64 }  size 16 align 8
+layout %(Nil|Bool) = union { 0 tag: i32, 1 m0: bool }  size 8 align 4
+layout %std.json.JsonMember = struct { 0 name: ref str, 1 value: %std.json.Json }  size 24 align 8
+layout %(Nil|std.json.JsonMember) = union { 0 tag: i32, 1 m0: %std.json.JsonMember }  size 32 align 8
+
+const str.0 = "invalid JSON at byte "
+const str.1 = ": "
+const str.2 = "jsonc.avant_json_error_text"
+const str.3 = "json.Json.parse: "
+const str.4 = " "
+const str.5 = " is below 1"
+const str.6 = "JSON nested deeper than max_depth "
+const str.7 = " at byte "
+const str.8 = "JSON document of "
+const str.9 = " values is over max_entries "
+const str.10 = "JSON text of "
+const str.11 = " bytes is over max_bytes "
+const str.12 = "JSON parse ran out of memory"
+const str.13 = "{\22n\22: 7, \22name\22: \22ada\22}"
+const str.14 = "n"
+const str.15 = "name"
+const str.16 = "max_depth"
+const str.17 = "max_bytes"
+const str.18 = "max_entries"
+const str.19 = "jsonc.avant_json_text"
+const str.20 = ""
+const str.21 = "jsonc.avant_json_name"
+const str.22 = ","
+const str.23 = "{"
+const str.24 = "["
+const str.25 = "json.JsonBuilder.end: nothing open"
+const str.26 = "}"
+const str.27 = "]"
+const str.28 = "json.JsonBuilder.key: not inside an object"
+const str.29 = ":"
+const str.30 = "json.JsonBuilder.to_s: "
+const str.31 = " containers still open"
+
+typemap 1022 %Array(*) stride 0 bits [0x1]
+typemap 1021 %Buf stride 0 bits [0x1]
+typemap 1023 %Hash stride 0 bits [0x7]
+typemap 1020 %String view stride 0 bits [0x1]
+typemap 1 %std.json.JsonError stride 0 bits [0x1]
+typemap 2 %std.json.JsonValue stride 0 bits [0x68]
+typemap 3 %std.json.JsonIter stride 0 bits [0x10]
+typemap 4 %std.json.JsonMembers stride 0 bits [0x4]
+typemap 5 %std.json.JsonBuilder stride 0 bits [0x7]
+
+extern __avant_type_maps() -> void never
+extern avant_alloc(u64, u32) -> ref collects alloc
+extern avant_array_pop_slot(ref, u64) -> addr collects
+extern avant_array_push_i64(ref, i64) -> void collects
+extern avant_array_push_ptr(ref, ref, u32) -> void collects
+extern avant_buf_new(i64) -> ref collects
+extern avant_buf_push_str(ref, ref str) -> void collects
+extern avant_buf_to_str(ref) -> ref str collects
+extern avant_hash_create(u32) -> ref collects
+extern avant_hash_find_sk(ref, ref str, ptr) -> ptr never
+extern avant_hash_set_ref_sk(ref, ref str, ref) -> void collects
+extern avant_io_init_argv(i32, ptr) -> void collects
+extern avant_json_as_bool(ptr) -> i64 collects
+extern avant_json_as_f64(ptr) -> f64 collects
+extern avant_json_as_int(ptr) -> i64 collects
+extern avant_json_as_str(ptr) -> ref str collects
+extern avant_json_at(ptr, i64) -> ptr collects
+extern avant_json_error_count() -> i64 collects
+extern avant_json_error_limit() -> i64 collects
+extern avant_json_error_offset() -> i64 collects
+extern avant_json_error_text() -> ref str collects
+extern avant_json_first(ptr) -> ptr collects
+extern avant_json_first_key(ptr) -> ptr collects
+extern avant_json_get(ptr, ref str) -> ptr collects
+extern avant_json_key_at(ptr, i64) -> ref str collects
+extern avant_json_kind(ptr) -> i64 collects
+extern avant_json_len(ptr) -> i64 collects
+extern avant_json_name(ptr) -> ref str collects
+extern avant_json_next(ptr) -> ptr collects
+extern avant_json_obj_bool(ptr, ref str) -> i64 collects
+extern avant_json_obj_f64(ptr, ref str) -> f64 collects
+extern avant_json_obj_int(ptr, ref str) -> i64 collects
+extern avant_json_obj_size(ptr) -> i64 collects
+extern avant_json_obj_str(ptr, ref str) -> ref str collects
+extern avant_json_parse(ref str, i64, i64, i64) -> ptr collects
+extern avant_json_root(ptr) -> ptr collects
+extern avant_json_take_pool() -> ref str collects
+extern avant_json_take_status() -> i64 collects
+extern avant_json_text(ptr) -> ref str collects
+extern avant_json_write_str(ref %Buf, ref str) -> void collects
+extern avant_puts_i64(i64) -> void never
+extern avant_puts_str(ref str) -> void never
+extern avant_str_concat(ref str, ref str) -> ref str collects
+extern avant_str_flat(ref str) -> ref str collects
+extern avant_str_from_int(i64) -> ref str collects
+extern avant_trap_c_null(ref str) -> void never noreturn
+extern avant_trap_expect(ref str) -> void never noreturn
+
+fn av.std.json/json_error(_1: i64) -> ref %std.json.JsonError frame @lib/std/json.av:68:1 {
+  let _0: ref %std.json.JsonError
+  let _1 (code): i64
+  let _2: bool
+  let _3: i64
+  let _4 (off): i64
+  let _5: ref str slot
+  let _6: ref str slot
+  let _7: bool
+  let _8: ref str slot
+  let _9: ref str slot
+  let _10: ref str
+  let _11: %(Nil|Int)
+  let _12: ref %std.json.JsonError
+  let _13: ref %std.json.JsonError
+
+bb0:
+  _5 = zero   @68:1
+  _6 = zero   @68:1
+  _8 = zero   @68:1
+  _9 = zero   @68:1
+  gc.enter   @68:1
+  gc.roots _5, _6, _8, _9   @68:1
+  _2 = eq copy _1, const i64 1   @69:11
+  branch copy _2, bb1, bb2   @69:3
+
+bb1:
+  _3 = call avant_json_error_offset() collects   @70:16
+  _4 = copy _3   @70:9
+  _5 = call avant_str_from_int(copy _4) collects   @71:50
+  _6 = call avant_json_error_text() collects   @71:63
+  _7 = eq copy _6, const ref str null   @71:63
+  branch copy _7, bb3, bb4   @71:63
+
+bb2:
+  _13 = call av.std.json/limit_error(copy _1) collects   @73:3
+  _0 = copy _13   @73:3
+  gc.leave   @73:3
+  return   @73:3
+
+bb3:
+  call avant_trap_c_null(const str.2) nocollect   @71:63
+  unreachable   @71:63
+
+bb4:
+  _8 = call avant_str_concat(const str.0, copy _5) collects   @71:26
+  _5 = zero   @71:26
+  _9 = call avant_str_concat(copy _8, const str.1) collects   @71:26
+  _8 = zero   @71:26
+  _10 = call avant_str_concat(copy _9, copy _6) collects   @71:26
+  _9 = zero   @71:26
+  _6 = zero   @71:26
+  _11 = union %(Nil|Int) tag 1 (copy _4)   @71:91
+  _12 = call av.std.json/JsonError.new(copy _10, copy _11) collects   @71:21
+  _0 = copy _12   @71:5
+  gc.leave   @71:5
+  return   @71:5
+}
+
+fn av.std.json/parse_limit(_1: ref str, _2: i64) -> i64 frame @lib/std/json.av:539:1 {
+  let _0: i64
+  let _1 (name): ref str slot
+  let _2 (n): i64
+  let _3: bool
+  let _4: ref str slot
+  let _5: ref str slot
+  let _6: ref str slot
+  let _7: ref str slot
+  let _8: ref str
+
+bb0:
+  _4 = zero   @539:1
+  _5 = zero   @539:1
+  _6 = zero   @539:1
+  _7 = zero   @539:1
+  gc.enter   @539:1
+  gc.roots _1, _4, _5, _6, _7   @539:1
+  _3 = lt copy _2, const i64 1   @540:8
+  branch copy _3, bb1, bb2   @540:3
+
+bb1:
+  _4 = call avant_str_from_int(copy _2) collects   @541:39
+  _5 = call avant_str_concat(const str.3, copy _1) collects   @541:11
+  _1 = zero   @541:11
+  _6 = call avant_str_concat(copy _5, const str.4) collects   @541:11
+  _5 = zero   @541:11
+  _7 = call avant_str_concat(copy _6, copy _4) collects   @541:11
+  _6 = zero   @541:11
+  _4 = zero   @541:11
+  _8 = call avant_str_concat(copy _7, const str.5) collects   @541:11
+  call avant_trap_expect(copy _8) nocollect   @541:5
+  unreachable   @541:5
+
+bb2:
+  _0 = copy _2   @543:3
+  gc.leave   @543:3
+  return   @543:3
+}
+
+fn av.std.json/parse_limit_or_none(_1: ref str, _2: %(Nil|Int)) -> i64 frame @lib/std/json.av:547:1 {
+  let _0: i64
+  let _1 (name): ref str
+  let _2 (n): %(Nil|Int)
+  let _3: i32
+  let _4: bool
+  let _5: i64
+  let _6 (v): i64
+  let _7: i64
+
+bb0:
+  _3 = copy _2.0   @548:3
+  _4 = ne copy _3, const i32 0   @548:3
+  branch copy _4, bb1, bb2   @548:3
+
+bb1:
+  _5 = copy _2.1   @548:3
+  _6 = copy _5   @548:3
+  _7 = call av.std.json/parse_limit(copy _1, copy _6) collects   @549:12
+  _0 = copy _7   @549:5
+  return   @549:5
+
+bb2:
+  _0 = const i64 -1   @551:3
+  return   @551:3
+}
+
+fn av.std.json/limit_error(_1: i64) -> ref %std.json.JsonError frame @lib/std/json.av:556:1 {
+  let _0: ref %std.json.JsonError
+  let _1 (code): i64
+  let _2: i64
+  let _3 (limit): i64
+  let _4: bool
+  let _5: i64
+  let _6 (off): i64
+  let _7: ref str slot
+  let _8: ref str slot
+  let _9: ref str slot
+  let _10: ref str slot
+  let _11: ref str
+  let _12: %(Nil|Int)
+  let _13: ref %std.json.JsonError
+  let _14: bool
+  let _15: i64
+  let _16: ref str slot
+  let _17: ref str slot
+  let _18: ref str slot
+  let _19: ref str slot
+  let _20: ref str
+  let _21: %(Nil|Int)
+  let _22: ref %std.json.JsonError
+  let _23: bool
+  let _24: i64
+  let _25: ref str slot
+  let _26: ref str slot
+  let _27: ref str slot
+  let _28: ref str slot
+  let _29: ref str
+  let _30: %(Nil|Int)
+  let _31: ref %std.json.JsonError
+  let _32: %(Nil|Int)
+  let _33: ref %std.json.JsonError
+
+bb0:
+  _7 = zero   @556:1
+  _8 = zero   @556:1
+  _9 = zero   @556:1
+  _10 = zero   @556:1
+  _16 = zero   @556:1
+  _17 = zero   @556:1
+  _18 = zero   @556:1
+  _19 = zero   @556:1
+  _25 = zero   @556:1
+  _26 = zero   @556:1
+  _27 = zero   @556:1
+  _28 = zero   @556:1
+  gc.enter   @556:1
+  gc.roots _7, _8, _9, _10, _16, _17, _18, _19, _25, _26, _27, _28   @556:1
+  _2 = call avant_json_error_limit() collects   @557:16
+  _3 = copy _2   @557:9
+  _4 = eq copy _1, const i64 3   @558:11
+  branch copy _4, bb1, bb2   @558:3
+
+bb1:
+  _5 = call avant_json_error_offset() collects   @559:16
+  _6 = copy _5   @559:9
+  _7 = call avant_str_from_int(copy _3) collects   @560:63
+  _8 = call avant_str_from_int(copy _6) collects   @560:80
+  _9 = call avant_str_concat(const str.6, copy _7) collects   @560:26
+  _7 = zero   @560:26
+  _10 = call avant_str_concat(copy _9, const str.7) collects   @560:26
+  _9 = zero   @560:26
+  _11 = call avant_str_concat(copy _10, copy _8) collects   @560:26
+  _10 = zero   @560:26
+  _8 = zero   @560:26
+  _12 = union %(Nil|Int) tag 1 (copy _6)   @560:87
+  _13 = call av.std.json/JsonError.new(copy _11, copy _12) collects   @560:21
+  _0 = copy _13   @560:5
+  gc.leave   @560:5
+  return   @560:5
+
+bb2:
+  _14 = eq copy _1, const i64 4   @562:11
+  branch copy _14, bb3, bb4   @562:3
+
+bb3:
+  _15 = call avant_json_error_count() collects   @563:51
+  _16 = call avant_str_from_int(copy _15) collects   @563:51
+  _17 = call avant_str_from_int(copy _3) collects   @563:107
+  _18 = call avant_str_concat(const str.8, copy _16) collects   @563:26
+  _16 = zero   @563:26
+  _19 = call avant_str_concat(copy _18, const str.9) collects   @563:26
+  _18 = zero   @563:26
+  _20 = call avant_str_concat(copy _19, copy _17) collects   @563:26
+  _19 = zero   @563:26
+  _17 = zero   @563:26
+  _21 = union %(Nil|Int) tag 0   @62:49
+  _22 = call av.std.json/JsonError.new(copy _20, copy _21) collects   @563:21
+  _0 = copy _22   @563:5
+  gc.leave   @563:5
+  return   @563:5
+
+bb4:
+  _23 = eq copy _1, const i64 5   @565:11
+  branch copy _23, bb5, bb6   @565:3
+
+bb5:
+  _24 = call avant_json_error_count() collects   @566:47
+  _25 = call avant_str_from_int(copy _24) collects   @566:47
+  _26 = call avant_str_from_int(copy _3) collects   @566:100
+  _27 = call avant_str_concat(const str.10, copy _25) collects   @566:26
+  _25 = zero   @566:26
+  _28 = call avant_str_concat(copy _27, const str.11) collects   @566:26
+  _27 = zero   @566:26
+  _29 = call avant_str_concat(copy _28, copy _26) collects   @566:26
+  _28 = zero   @566:26
+  _26 = zero   @566:26
+  _30 = union %(Nil|Int) tag 0   @62:49
+  _31 = call av.std.json/JsonError.new(copy _29, copy _30) collects   @566:21
+  _0 = copy _31   @566:5
+  gc.leave   @566:5
+  return   @566:5
+
+bb6:
+  _32 = union %(Nil|Int) tag 0   @62:49
+  _33 = call av.std.json/JsonError.new(const str.12, copy _32) collects   @568:12
+  _0 = copy _33   @568:12
+  gc.leave   @568:12
+  return   @568:12
+}
+
+fn main(_1: i32, _2: ptr) -> i32 frame extern @json.av:3:1 {
+  let _0: i32
+  let _1 (argc): i32
+  let _2 (argv): ptr slot
+  let _3: %(Nil|Int)
+  let _4: %(Nil|Int)
+  let _5: %(std.json.Json|std.json.JsonError)
+  let _6: i32
+  let _7: bool
+  let _8: %std.json.Json
+  let _9 (doc): %std.json.Json slot
+  let _10: addr %std.json.Json
+  let _11: %(Nil|Int)
+  let _12: i32
+  let _13: bool
+  let _14: i64
+  let _15 (n): i64
+  let _16: addr %std.json.Json
+  let _17: ref str
+  let _18: bool
+  let _19 (name): ref str
+
+bb0:
+  _9 = zero   @3:1
+  gc.enter   @3:1
+  gc.roots _2, _9   @3:1
+  call __avant_type_maps() nocollect   @3:1
+  call avant_io_init_argv(copy _1, copy _2) collects   @3:1
+  _2 = zero   @3:1
+  _3 = union %(Nil|Int) tag 0   @lib/std/json.av:98:75
+  _4 = union %(Nil|Int) tag 0   @lib/std/json.av:98:100
+  _5 = call av.std.json/Json.parse(const str.13, const i64 256, copy _3, copy _4) collects   @4:21
+  _6 = copy _5.0   @4:3
+  _7 = ne copy _6, const i32 1   @4:3
+  branch copy _7, bb1, bb2   @4:3
+
+bb1:
+  _8 = copy _5.1   @4:3
+  _9 = copy _8   @4:3
+  _10 = addr _9   @5:15
+  _11 = call av.std.json/Json.int(String)(copy _10, const str.14) collects   @5:15
+  _12 = copy _11.0   @5:5
+  _13 = ne copy _12, const i32 0   @5:5
+  branch copy _13, bb3, bb4   @5:5
+
+bb2:
+  _0 = const i32 0   @3:1
+  gc.leave   @3:1
+  return   @3:1
+
+bb3:
+  _14 = copy _11.1   @5:5
+  _15 = copy _14   @5:5
+  call avant_puts_i64(copy _15) nocollect   @6:7
+  goto bb4   @5:5
+
+bb4:
+  _16 = addr _9   @8:18
+  _17 = call av.std.json/Json.str(String)(copy _16, const str.15) collects   @8:18
+  _18 = ne copy _17, const ref str null   @8:5
+  branch copy _18, bb5, bb6   @8:5
+
+bb5:
+  _19 = copy _17   @8:5
+  call avant_puts_str(copy _19) nocollect   @9:7
+  goto bb6   @8:5
+
+bb6:
+  goto bb2   @4:3
+}
+
+fn av.std.json/Json.parse(_1: ref str, _2: i64, _3: %(Nil|Int), _4: %(Nil|Int)) -> %(std.json.Json|std.json.JsonError) frame @lib/std/json.av:98:7 {
+  let _0: %(std.json.Json|std.json.JsonError)
+  let _1 (text): ref str slot
+  let _2 (max_depth): i64
+  let _3 (max_bytes): %(Nil|Int)
+  let _4 (max_entries): %(Nil|Int)
+  let _5: ref str slot
+  let _6: i64
+  let _7: i64
+  let _8: i64
+  let _9: ptr
+  let _10 (doc): ptr slot
+  let _11: i64
+  let _12 (code): i64
+  let _13: bool
+  let _14: ref %std.json.JsonError
+  let _15: %(std.json.Json|std.json.JsonError)
+  let _16: ref str
+  let _17 (pool): ref str slot
+  let _18: ptr
+  let _19: %std.json.Json
+  let _20: %(std.json.Json|std.json.JsonError)
+
+bb0:
+  _5 = zero   @98:7
+  _10 = zero   @98:7
+  _17 = zero   @98:7
+  gc.enter   @98:7
+  gc.roots _1, _5, _10, _17   @98:7
+  _5 = call avant_str_flat(copy _1) collects   @98:7
+  _1 = zero   @98:7
+  _6 = call av.std.json/parse_limit(const str.16, copy _2) collects   @99:40
+  _7 = call av.std.json/parse_limit_or_none(const str.17, copy _3) collects   @99:77
+  _8 = call av.std.json/parse_limit_or_none(const str.18, copy _4) collects   @99:122
+  _9 = call avant_json_parse(copy _5, copy _6, copy _7, copy _8) collects   @99:16
+  _5 = zero   @99:16
+  _10 = copy _9   @99:9
+  _11 = call avant_json_take_status() collects   @100:17
+  _12 = copy _11   @100:10
+  _13 = ne copy _12, const i64 0   @101:13
+  branch copy _13, bb1, bb2   @101:5
+
+bb1:
+  _10 = zero   @102:14
+  _14 = call av.std.json/json_error(copy _12) collects   @102:14
+  _15 = union %(std.json.Json|std.json.JsonError) tag 1 (copy _14)   @102:14
+  _0 = copy _15   @102:7
+  gc.leave   @102:7
+  return   @102:7
+
+bb2:
+  _16 = call avant_json_take_pool() collects   @104:17
+  _17 = copy _16   @104:10
+  _18 = call avant_json_root(copy _10) collects   @105:23
+  _19 = struct %std.json.Json (copy _18, copy _17)   @105:5
+  _20 = union %(std.json.Json|std.json.JsonError) tag 0 (copy _19)   @105:5
+  _0 = copy _20   @105:5
+  gc.leave   @105:5
+  return   @105:5
+}
+
+fn av.std.json/Json.int(String)(_1: addr %std.json.Json, _2: ref str) -> %(Nil|Int) frame @lib/std/json.av:242:7 {
+  let _0: %(Nil|Int)
+  let _1 (self): addr %std.json.Json
+  let _2 (key): ref str slot
+  let _3: ptr slot
+  let _4: ref str slot
+  let _5: i64
+  let _6 (v): i64
+  let _7: bool
+  let _8: bool
+  let _9: i64
+  let _10: bool
+  let _11: %(Nil|Int)
+  let _12: %(Nil|Int)
+
+bb0:
+  _3 = zero   @242:7
+  _4 = zero   @242:7
+  gc.enter   @242:7
+  gc.roots _2, _3, _4   @242:7
+  _3 = copy (*_1).0   @243:38
+  _4 = call avant_str_flat(copy _2) collects   @243:38
+  _2 = zero   @243:38
+  _5 = call avant_json_obj_int(copy _3, copy _4) collects   @243:14
+  _3 = zero   @243:14
+  _4 = zero   @243:14
+  _6 = copy _5   @243:7
+  _7 = eq copy _6, const i64 -9223372036854775808   @244:10
+  _8 = copy _7   @244:21
+  branch copy _8, bb1, bb2   @244:21
+
+bb1:
+  _9 = call avant_json_take_status() collects   @244:29
+  _10 = ne copy _9, const i64 0   @244:55
+  _8 = copy _10   @244:21
+  goto bb2   @244:21
+
+bb2:
+  branch copy _8, bb3, bb4   @244:5
+
+bb3:
+  _11 = union %(Nil|Int) tag 0   @245:14
+  _0 = copy _11   @245:7
+  gc.leave   @245:7
+  return   @245:7
+
+bb4:
+  _12 = union %(Nil|Int) tag 1 (copy _6)   @247:5
+  _0 = copy _12   @247:5
+  gc.leave   @247:5
+  return   @247:5
+}
+
+fn av.std.json/Json.str(String)(_1: addr %std.json.Json, _2: ref str) -> ref str frame @lib/std/json.av:273:7 {
+  let _0: ref str
+  let _1 (self): addr %std.json.Json
+  let _2 (key): ref str slot
+  let _3: ptr slot
+  let _4: ref str slot
+  let _5: ref str
+
+bb0:
+  _3 = zero   @273:7
+  _4 = zero   @273:7
+  gc.enter   @273:7
+  gc.roots _2, _3, _4   @273:7
+  _3 = copy (*_1).0   @274:34
+  _4 = call avant_str_flat(copy _2) collects   @274:34
+  _2 = zero   @274:34
+  _5 = call avant_json_obj_str(copy _3, copy _4) collects   @274:10
+  _0 = copy _5   @274:10
+  gc.leave   @274:10
+  return   @274:10
+}
+
+fn av.std.json/JsonError.initialize(_1: ref %std.json.JsonError, _2: ref str, _3: %(Nil|Int)) -> void leaf @lib/std/json.av:62:3 {
+  let _1 (self): ref %std.json.JsonError
+  let _2 (message): ref str
+  let _3 (offset): %(Nil|Int)
+
+bb0:
+  (*_1).0 = copy _2 fresh   @63:18
+  (*_1).1 = copy _3   @64:17
+  return   @62:3
+}
+
+fn av.std.json/JsonError.new(_1: ref str, _2: %(Nil|Int)) -> ref %std.json.JsonError frame @lib/std/json.av:58:5 {
+  let _0: ref %std.json.JsonError
+  let _1 (message): ref str slot
+  let _2 (offset): %(Nil|Int)
+  let _3: ref %std.json.JsonError
+  let _4: %(Nil|Int)
+
+bb0:
+  gc.enter   @58:5
+  gc.roots _1   @58:5
+  _3 = call avant_alloc(const u64 24, const u32 1) collects fresh   @58:5
+  _4 = union %(Nil|Int) tag 0   @60:22
+  (*_3).1 = copy _4   @60:7
+  call av.std.json/JsonError.initialize(copy _3, copy _1, copy _2) nocollect   @58:5
+  _0 = copy _3   @58:5
+  gc.leave   @58:5
+  return   @58:5
+}

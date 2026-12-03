@@ -2,6 +2,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -176,14 +177,16 @@ static inline AvantHashX *hx(const AvantHash *h) {
 
 /* The process's seed (above): drawn once, at the first hash made, from
  * the system's entropy; AVANT_HASH_SEED (a decimal number) fixes it, for
- * a measurement that must repeat its probes exactly. Every hash takes
- * it at its creation, so a race between two threads' first hashes only
- * gives each its own seed. With it, the secret String keys are hashed
- * under (hash_bytes): four 64-bit words, drawn from the system's entropy
- * as well, or derived from the fixed seed (AVANT_HASH_SEED=0 gives the
- * same secret in every run). The secret is written before the seed is
- * marked set, so a hash that read the seed reads the secret it goes
- * with. */
+ * a measurement that must repeat its probes exactly. With it, the
+ * secret String keys are hashed under (hash_bytes): four 64-bit words,
+ * drawn from the system's entropy as well, or derived from the fixed
+ * seed (AVANT_HASH_SEED=0 gives the same secret in every run). The draw
+ * happens once in the process, whichever threads make their first hash
+ * at the same moment: the first runs it and the others wait for it
+ * (pthread_once), since every hashing reads the one secret, and a table
+ * whose keys were placed under one secret would be probed under another
+ * and miss them. The secret is written before the seed is marked set,
+ * so a hash that read the seed reads the secret it goes with. */
 static uint32_t g_hash_seed;
 static int g_hash_seed_set;
 static uint64_t g_hash_secret[4];
@@ -195,7 +198,12 @@ static uint64_t splitmix64(uint64_t *x) {
   return z ^ (z >> 31);
 }
 
-static __attribute__((noinline, cold)) uint32_t hash_seed_draw(void) {
+static pthread_once_t g_hash_seed_once = PTHREAD_ONCE_INIT;
+
+/* Cold, as the draw's call is: it runs once a process, and out of the
+ * hot section it leaves the code every program links after it where it
+ * was before the draw moved here. */
+static __attribute__((noinline, cold)) void hash_seed_draw_once(void) {
   uint32_t v = 0;
   uint64_t k[4];
   int i;
@@ -234,7 +242,11 @@ static __attribute__((noinline, cold)) uint32_t hash_seed_draw(void) {
   }
   __atomic_store_n(&g_hash_seed, v, __ATOMIC_RELAXED);
   __atomic_store_n(&g_hash_seed_set, 1, __ATOMIC_RELEASE);
-  return v;
+}
+
+static __attribute__((noinline, cold)) uint32_t hash_seed_draw(void) {
+  pthread_once(&g_hash_seed_once, hash_seed_draw_once);
+  return __atomic_load_n(&g_hash_seed, __ATOMIC_RELAXED);
 }
 
 static inline uint32_t hash_seed(void) {
@@ -573,19 +585,48 @@ static inline __attribute__((always_inline)) void zero_val(const AvantHash *h, v
   zero_w(d, h->vw);
 }
 
-/* A thread's buffer of at least N bytes, kept in *P (of size *PN) and
- * grown by malloc. */
-static void *thread_buf(void **p, size_t *pn, size_t n) {
-  if (*pn < n) {
-    void *q = malloc(n);
-    if (!q) {
-      avant_trap_text("out of memory for a Hash value");
-    }
-    free(*p);
-    *p = q;
-    *pn = n;
+/* The thread's buffer for a wider value a deletion took is its C memory,
+ * freed when the thread ends (a pool worker, an HTTP server's loop thread,
+ * a C thread that called back) by the key's destructor, set at the
+ * buffer's first allocation on the thread. */
+static pthread_once_t wide_taken_once = PTHREAD_ONCE_INIT;
+static pthread_key_t wide_taken_key;
+static int wide_taken_keyed;
+
+static void wide_taken_exit(void *p) {
+  (void)p;
+  free(g_hash_wide_taken);
+  g_hash_wide_taken = NULL;
+  g_hash_wide_taken_n = 0;
+}
+
+static void wide_taken_key_make(void) {
+  wide_taken_keyed = pthread_key_create(&wide_taken_key, wide_taken_exit) == 0;
+}
+
+static __attribute__((noinline, cold)) void wide_taken_grow(size_t n) {
+  void *q = malloc(n);
+  if (!q) {
+    avant_trap_text("out of memory for a Hash value");
   }
-  return *p;
+  if (!g_hash_wide_taken) {
+    (void)pthread_once(&wide_taken_once, wide_taken_key_make);
+    if (wide_taken_keyed) {
+      (void)pthread_setspecific(wide_taken_key, q);
+    }
+  }
+  free(g_hash_wide_taken);
+  g_hash_wide_taken = q;
+  g_hash_wide_taken_n = n;
+}
+
+/* The thread's buffer for a wider value a deletion took, at least n
+ * bytes. */
+static void *wide_taken_buf(size_t n) {
+  if (g_hash_wide_taken_n < n) {
+    wide_taken_grow(n);
+  }
+  return g_hash_wide_taken;
 }
 
 /* Bit 0x80 of an entry's state: the key is a heap string whose length is
@@ -1192,11 +1233,13 @@ static int open_compact_in_place(AvantHash *h) {
   return 1;
 }
 
-static void grow_to(AvantHash *h, int32_t ncap);
+static void grow_to(AvantHash *h, int64_t want);
 
 /* gc-lint: holds nothing (the growth is its last statement; grow_to roots the hash). */
 static void grow(AvantHash *h) {
-  int32_t ncap = h->cap ? h->cap * 2 : 8;
+  /* Doubled in 64 bits: past the ceiling it is a number grow_to refuses,
+   * never a wrapped one. */
+  int64_t ncap = h->cap ? (int64_t)h->cap * 2 : 8;
   /* A table whose live entries are at most three quarters of the entries
    * it takes (a quarter or more deleted): the live ones are compacted at
    * the same size, a compact table's where it is. A table that deletes
@@ -1220,12 +1263,14 @@ static void grow(AvantHash *h) {
 
 /* The table rebuilt at NCAP positions (a power of two), every live entry
  * moved into it. */
-static void grow_to(AvantHash *h, int32_t ncap) {
+static void grow_to(AvantHash *h, int64_t want) {
+  int32_t ncap;
   /* The slot ceiling, before anything is allocated: cap is a power of
    * two, so the next one would not fit. */
-  if (ncap > AVANT_HASH_SLOTS_MAX || ncap <= 0) {
+  if (want > AVANT_HASH_SLOTS_MAX || want <= 0) {
     avant_trap_size(AVANT_SIZE_HASH);
   }
+  ncap = (int32_t)want;
   void *nkeys = NULL;
   void *nmeta = NULL;
   void *nvals = NULL;
@@ -1537,7 +1582,11 @@ void avant_hash_clear(void *hp) {
     memset(h->vals, 0, (size_t)end << h->vshift);
   }
   memset(h->meta, 0, (size_t)meta_bytes(h, h->cap));
-  h->changes += HASH_DELETED * (uint32_t)h->size;
+  /* A walk reads a clear of one key as that key's deletion, and of more
+   * as a deletion of another key (it traps); the step is capped at two
+   * deletions, since the count wraps: a clear of 65536 keys, counted
+   * whole, left it as it was (no trap), and of 65537 as one deletion. */
+  h->changes += HASH_DELETED * (uint32_t)(h->size < 2 ? h->size : 2);
   h->size = 0;
   h->used = 0;
 }
@@ -1577,9 +1626,21 @@ static int needs_grow(const AvantHash *h) {
   return h->used >= fill_max(h->cap);
 }
 
+/* A set into a full table at the slot ceiling, whose growth would not
+ * compact it, traps before its lookup, as it did when a set made room
+ * first: the table can take no other entry (a store into a key already
+ * there is refused with it at that one size, two to the thirtieth). */
+static inline void put_ceiling(const AvantHash *h) {
+  if (__builtin_expect(h->cap >= AVANT_HASH_SLOTS_MAX, 0) && needs_grow(h) &&
+      h->size > fill_max(h->cap) - fill_max(h->cap) / 4) {
+    avant_trap_size(AVANT_SIZE_HASH);
+  }
+}
+
 /* The value of KEY, inserted holding zero when absent (*found 0, else 1;
- * found may be NULL). GROW_FIRST: room is made before the lookup, as a
- * set always did; else only when the key is absent. A growth may
+ * found may be NULL). GROW_FIRST: the call is a set (a String key it
+ * finds is replaced by the one given). Room is made only when the key is
+ * absent, after the lookup, for a set too. A growth may
  * collect; the address stays valid until the caller's next call that may
  * collect. Scalar values only: the caller's store needs no barrier. When
  * no growth is due, the key is found or inserted with no handle scope
@@ -1622,24 +1683,28 @@ static void *put_ik(AvantHash *h, avant_int key, int32_t *found, int grow_first)
     return g_hash_scratch;
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = hash_int(key, h->seed);
-  int grow = needs_grow(h);
-  if (!(grow_first && grow)) {
-    if (find_int(h, key, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      return val_at(h, h->vals, e);
+  /* The key is looked up before any growth, a set's too: a store into a
+   * key already there never grows or compacts the table, whose entry
+   * numbers a walk in progress keeps (a growth renumbers them, and a
+   * walk that had deleted its visited key then skipped the next one). */
+  if (find_int(h, key, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
-    if (!grow) {
-      if (found) {
-        *found = 0;
-      }
-      e = claim(h, pos, 1, hv);
-      ikey_put(h, h->keys, e, key);
-      zero_val(h, val_at(h, h->vals, e));
-      return val_at(h, h->vals, e);
+    return val_at(h, h->vals, e);
+  }
+  if (!needs_grow(h)) {
+    if (found) {
+      *found = 0;
     }
+    e = claim(h, pos, 1, hv);
+    ikey_put(h, h->keys, e, key);
+    zero_val(h, val_at(h, h->vals, e));
+    return val_at(h, h->vals, e);
   }
   return put_ik_slow(h, key, hv, found, grow_first);
 }
@@ -1693,29 +1758,30 @@ static void *put_sk(AvantHash *h, const char *key, int32_t *found, int grow_firs
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   size_t n = avant_str_n(key);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = hash_bytes(key, n, h->seed);
-  int grow = needs_grow(h);
-  if (!(grow_first && grow)) {
-    if (find_bytes(h, key, n, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      /* A set keeps the key it was given, as the table always did. */
-      if (grow_first && skey_at(h->keys, e) != key) {
-        store_str_key(h, e, key, hv);
-        states_of(h)[e] = occ_mark(key, n);
-      }
-      return val_at(h, h->vals, e);
+  /* Looked up before any growth, as put_ik. */
+  if (find_bytes(h, key, n, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
-    if (!grow) {
-      if (found) {
-        *found = 0;
-      }
-      e = claim(h, pos, occ_mark(key, n), hv);
+    /* A set keeps the key it was given, as the table always did. */
+    if (grow_first && skey_at(h->keys, e) != key) {
       store_str_key(h, e, key, hv);
-      zero_val(h, val_at(h, h->vals, e));
-      return val_at(h, h->vals, e);
+      states_of(h)[e] = occ_mark(key, n);
     }
+    return val_at(h, h->vals, e);
+  }
+  if (!needs_grow(h)) {
+    if (found) {
+      *found = 0;
+    }
+    e = claim(h, pos, occ_mark(key, n), hv);
+    store_str_key(h, e, key, hv);
+    zero_val(h, val_at(h, h->vals, e));
+    return val_at(h, h->vals, e);
   }
   return put_sk_slow(h, key, n, hv, found, grow_first);
 }
@@ -1874,14 +1940,16 @@ static void *put_xk(AvantHash *h, const char *k, int32_t *found, int grow_first)
     avant_trap_text("a Hash with a struct key was used before it was created");
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = xkey_hash(h, k);
-  if (!(grow_first && needs_grow(h))) {
-    if (find_struct(h, k, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      return val_at(h, h->vals, e);
+  /* Looked up before any growth, as put_ik. */
+  if (find_struct(h, k, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
+    return val_at(h, h->vals, e);
   }
   if (needs_grow(h)) {
     {
@@ -2056,7 +2124,7 @@ void avant_hash_set_ref_sk(void *hp, const char *key, void *val) {
 static void *take_at(AvantHash *h, int32_t e, int32_t *found) {
   void *into = g_hash_taken;
   if (__builtin_expect(h->vshift > 4, 0)) {
-    into = thread_buf(&g_hash_wide_taken, &g_hash_wide_taken_n, (size_t)1 << h->vshift);
+    into = wide_taken_buf((size_t)1 << h->vshift);
   }
   cp_val(h, into, val_at(h, h->vals, e));
   erase(h, e);
@@ -2316,14 +2384,16 @@ static void *put_uk(AvantHash *h, const char *k, int32_t *found, int grow_first)
   probe_guard(h, AVANT_FROZEN_HASH_STORE);
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &h);
+  if (grow_first) {
+    put_ceiling(h);
+  }
   uint32_t hv = ukey_hash(&h, k);
-  if (!(grow_first && needs_grow(h))) {
-    if (find_user(&h, k, hv, &e, &pos)) {
-      if (found) {
-        *found = 1;
-      }
-      return val_at(h, h->vals, e);
+  /* Looked up before any growth, as put_ik. */
+  if (find_user(&h, k, hv, &e, &pos)) {
+    if (found) {
+      *found = 1;
     }
+    return val_at(h, h->vals, e);
   }
   if (needs_grow(h)) {
     grow(h);

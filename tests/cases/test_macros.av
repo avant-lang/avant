@@ -14,6 +14,21 @@ quote {
   }
 }
 
+// A splice in a parameter's default is filled, and a default that names
+// an earlier parameter is renamed with it (a quoted function's parameters
+// are hygienic).
+quote {
+  fn bumped(n: Int, by: Int = #(5)): Int {
+    n + by
+  }
+}
+
+quote {
+  fn spanned(a: Int, b: Int = a): Int {
+    a + b
+  }
+}
+
 struct Box {
   n: Int
   quote {
@@ -35,6 +50,30 @@ fn test_macros(c: Checks) {
   c.eq_int(tmp, 1, "outer local")
   b = Box { n: 3 }
   c.eq_int(b.doubled(), 6, "quoted method")
+  c.eq_int(bumped(1), 6, "a spliced default")
+  c.eq_int(bumped(1, 2), 3, "a spliced default, given")
+  c.eq_int(spanned(4), 8, "a quoted default naming an earlier parameter")
+  // A quote inside a call's block and inside a lambda is pasted there,
+  // its own names hygienic as anywhere.
+  out: Array(Int) = []
+  xs = [1, 2, 3]
+  xs.each (x) {
+    quote {
+      y = x * 10
+      out.push(y)
+    }
+  }
+  add_one = (n: Int): Int {
+    quote {
+      y = n + 1
+      out.push(y)
+    }
+    n
+  }
+  c.eq_int(add_one(4), 4, "a quote in a lambda: the lambda's value")
+  c.eq_int(out.size, 4, "a quote in a call's block and in a lambda: four values")
+  c.eq_int(out[0] + out[1] + out[2], 60, "a quote in a call's block")
+  c.eq_int(out[3], 5, "a quote in a lambda")
 
   if compiler = process.env("AVANT_COMPILER") {
     stamp = now_ms()

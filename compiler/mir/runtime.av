@@ -43,11 +43,7 @@ pub class MRtRow {
   varargs: Bool = false
   pub attrs: String = ""
 
-  fn initialize(name: String, params: String, ret: String, cls: Int) {
-    self.name = name
-    self.params = params
-    self.ret = ret
-    self.cls = cls
+  fn initialize(self.name, self.params, self.ret, self.cls) {
   }
 }
 
@@ -65,16 +61,22 @@ pub class MRtTable {
     r = MRtRow.new(name, params, ret, cls)
     words = flags.split(" ")
     for w in words {
-      if w == "alloc" {
-        r.alloc = true
-      } else if w == "slot" {
-        r.slot = true
-      } else if w == "peek" {
-        r.peek = true
-      } else if w == "noreturn" {
-        r.noreturn = true
-      } else if w == "varargs" {
-        r.varargs = true
+      switch w {
+        case "alloc" {
+          r.alloc = true
+        }
+        case "slot" {
+          r.slot = true
+        }
+        case "peek" {
+          r.peek = true
+        }
+        case "noreturn" {
+          r.noreturn = true
+        }
+        case "varargs" {
+          r.varargs = true
+        }
       }
     }
     self.index[name] = self.rows.size
@@ -117,14 +119,12 @@ pub class MRtTable {
     ps: Array(Int) = []
     if r.params.size > 0 {
       parts = r.params.split(", ")
-      i = 0
-      while i < parts.size {
-        t = ts.parse_text(parts[i])
+      for part in parts {
+        t = ts.parse_text(part)
         if t < 0 {
           return -1
         }
         ps.push(t)
-        i += 1
       }
     }
     rt = ts.parse_text(r.ret)
@@ -185,6 +185,12 @@ fn mir_rt_fill(t: MRtTable) {
   // with such calls (lower_arr.av frozen_check).
   t.row("avant_array_hold", "ptr, u64, ref str, ref str", "void", n, "")
   t.row("avant_array_unhold", "ptr", "void", n, "")
+  // A walk's mark (lower_arr.av walk_mark_begin): the slot of a local
+  // holding the walked Array and the walk's site, its end, and a
+  // reorder's question (the Array, the operation, the site).
+  t.row("avant_array_walk_begin", "ptr, ref str", "void", n, "")
+  t.row("avant_array_walk_end", "ptr", "void", n, "")
+  t.row("avant_array_walk_check", "ref, i32, ref str", "void", n, "")
   t.row("avant_array_frozen", "ref, i32", "void", n, "")
   // Its sited form, which the emitter calls (the change's site last).
   t.row("avant_array_frozen_at", "ref, i32, i32", "void", n, "")
@@ -548,22 +554,18 @@ fn mir_rt_fill(t: MRtTable) {
   t.row("avant_env_get", "ref str, ptr", "ref str", c, "")
   t.row("avant_str_from_utf8", "ref str, ptr", "ref str", c, "")
   // The task pool and the gates (avant_task.c), collecting as in the
-  // old back end (none is on its --gc-leaf list): avant_spawn
-  // allocates the task under defer; join, parallel_for, and the gate
-  // waits block while other threads collect.
-  t.row("avant_spawn", "ptr, ref", "ref", c, "")
+  // old back end (none is on its --gc-leaf list): join, parallel_for,
+  // and the gate waits block while other threads collect.
   t.row("avant_join", "ref", "i64", c, "")
   t.row("avant_parallel_for", "i64, ptr, ref", "i32", c, "")
   t.row("avant_gate_new", "", "u64", c, "")
-  // A trap ends its task: a spawn with its end on a
-  // trap; the trap a join found (static C strings: no collection); a C
-  // callback's bracket in a program that spawns; `with`'s lock, which
-  // says whether the mutex is poisoned.
-  t.row("avant_spawn_f", "ptr, ref, ptr", "ref", c, "")
-  // A spawn whose value is not an Int: the handle the generated code
-  // made, rooted until the task is done; the handle of the task the
+  // A spawn: the handle the generated code made, rooted until the task
+  // is done, and the block's end on a trap; the handle of the task the
   // thread runs (where its block stores its value); a .parallel whose
-  // bodies trapped, trapping in its caller.
+  // bodies trapped, trapping in its caller; the trap a join found (the
+  // handle's Strings: no collection); a C callback's bracket in a
+  // program that spawns; `with`'s lock, which says whether the mutex is
+  // poisoned.
   t.row("avant_spawn_h", "ptr, ref, ptr, ref", "ref", c, "")
   t.row("avant_task_handle", "", "ref", n, "")
   t.row("avant_parallel_trap", "", "void", n, "")
@@ -572,6 +574,26 @@ fn mir_rt_fill(t: MRtTable) {
   t.row("avant_task_cb_enter", "", "void", n, "")
   t.row("avant_stack_ensure", "", "void", n, "")
   t.row("avant_task_cb_leave", "", "void", n, "")
+  // A call of a `fun blocking` (lower_ffi.av): the mark of the pins,
+  // the heap arguments pinned (the collector's pins: no collection),
+  // the thread native from begin to end, and the pins given back to the
+  // mark. Begin and end are never: between them the thread is native and
+  // nothing may read or write a root slot, so no local may be one for
+  // them; what is live across begin is either an argument of the C call
+  // (pinned, so it does not move and is kept alive) or live across the
+  // release too. End waits while a collection runs and returns with the
+  // thread running; the release after it is the collecting row, so every
+  // slot is read again after it (a collection during the call, or in a
+  // callback it made, may have rewritten them). A C callback's rejoin
+  // inside such a call (before the thunk's frame: its arguments come
+  // from C) and its return to native after it.
+  t.row("avant_blocking_mark", "", "i32", n, "")
+  t.row("avant_blocking_pin", "ref, i32", "void", n, "")
+  t.row("avant_blocking_begin", "", "void", n, "")
+  t.row("avant_blocking_end", "", "void", n, "")
+  t.row("avant_blocking_release", "i32", "void", c, "")
+  t.row("avant_blocking_cb_enter", "", "i32", n, "")
+  t.row("avant_blocking_cb_leave", "i32", "void", n, "")
   t.row("avant_gate_lock_with", "ref, u64", "i32", c, "")
   t.row("avant_gate_poisoned", "ref, u64", "i32", n, "")
   // The gate functions take the object that holds the gate word and the

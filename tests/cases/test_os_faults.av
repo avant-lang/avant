@@ -1,0 +1,351 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The operating-system boundary under faults: every row of
+// tests/fixtures/os/fault_table.txt runs one operation of
+// tests/fixtures/os/fault_ops.av (a process run, a capture, files,
+// directories, stdout, sleeps, an HTTP server and its client) under the
+// LD_PRELOAD shim tests/fixtures/os/fault_shim.c, which makes one of the
+// system calls the operation makes fail as the kernel can (an errno, an
+// interrupted call, a short count, a slow call), or under a real limit
+// (descriptors, processes, a full device). Each row must end in an error
+// value, in the operation going on past the fault, or in a documented
+// trap: never a hang, a death by a signal, or a descriptor left open, and the fault must have been made (the shim's
+// log), so a row cannot pass by not reaching its call. A hang is read
+// by tools/cpu-bound.py, as the test runner bounds a file: a row whose
+// processes use more than 60 s of CPU, or in which nothing moves (no CPU
+// used, no process started or ended) for 20 s, is stopped. A wall-clock
+// limit read a slow machine as a hang: the partial-write row of
+// output-big (200,000 bytes written a few at a time through the shim)
+// takes 5 to 7 s of wall on a loaded host and passed 20 s in a
+// four-CPU container beside other jobs, with its work going on. About
+// 330 rows, a dozen at once: about 15 s here.
+//
+// Then the job table and the handler that stops the jobs at the
+// program's end (tests/fixtures/os/job_crash.av): a signal handled on a
+// task's thread while the main thread's fourth job is held in its fork
+// by the shim for 1.5 s (`fork:delay=1500:4`), so the handler finds
+// that job's entry still being filled and must wait for its pid; every
+// job, the held one included, must be gone with the program, under
+// SIGTERM (the scratch handler) and SIGSEGV (the crash handler), each in
+// both build modes. (Held past the handler's two-second bound, the job
+// outlives the program: the bound is the documented limit.)
+//
+// Last, a stdout that a reader never drains
+// (tests/fixtures/os/stdout_blocked.av): a stack overflow, and a SIGTERM,
+// must still end the program within a few seconds. And the runtime's
+// checked arithmetic entry points, which code built by an older compiler
+// calls (tests/fixtures/os/checked_ops.av): each result, and each
+// overflow and division by zero a trap.
+
+fn shq(s: String): String {
+  "'${s}'"
+}
+
+// What a row gave, in the table's terms.
+fn verdict(code: Int, err: String, fired: Bool, real: Bool, want: String): String {
+  if code == 124 {
+    return "hang (its CPU or stall bound)"
+  }
+  if code > 128 {
+    return "ended by signal ${code - 128}"
+  }
+  ls = err.split("\n")
+  line = ""
+  for l in ls {
+    // A runtime built for coverage writes its counts at the exit, through
+    // the very calls the shim makes fail; its complaint is not the
+    // program's line.
+    if l.size > 0 && !l.starts_with("LLVM Profile Error") {
+      line = l
+    }
+  }
+  if line.contains("; fds +") {
+    return "descriptors left open: ${line}"
+  }
+  if !fired && !real {
+    return "the fault was not made"
+  }
+  if want.starts_with("trap ") {
+    if code == 1 && err.contains(want[5..]) {
+      return want
+    }
+    return "status ${code}: ${line}"
+  }
+  if code != 0 {
+    return "status ${code}: ${line}"
+  }
+  if want.starts_with("~ ") {
+    k = want[2..]
+    cls = "other"
+    if line.contains(": error ") {
+      cls = "error"
+    } else if line.contains(": ok") || line.contains(": [") {
+      cls = "ok"
+    }
+    if k == "any" || k == "mixed" || k == cls {
+      return want
+    }
+    return "${cls}: ${line}"
+  }
+  "= ${line}"
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_os_faults.av")
+  compiler = process.env("AVANT_COMPILER") ?? ""
+  if compiler.size == 0 {
+    c.expect(false, "AVANT_COMPILER is set")
+    return
+  }
+  root = avant_test_root()
+  dir = scratch_dir()
+  so = "${dir}/fault_shim.so"
+  bin = "${dir}/fault_ops"
+  cargs = ["-shared", "-fPIC", "-O1", "-o", so, "${root}/tests/fixtures/os/fault_shim.c", "-ldl"]
+  c.eq_int(run_out("cc", cargs, "${dir}/shim.log") ?? -1, 0, "the fault shim builds")
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/fault_ops.av", bin, "${dir}/ops.log"), 0, "the operations' program compiles")
+  text = fs.read("${root}/tests/fixtures/os/fault_table.txt") ?? ""
+  ops: Array(String) = []
+  rules: Array(String) = []
+  wants: Array(String) = []
+  // An instrumented runtime maps its sanitizer's shadow, terabytes of
+  // address space: the address-space limit's rows are for the plain one.
+  // So is the process limit's: the sanitizer's own leak check needs a
+  // thread at the exit, and under one process it ends the program its
+  // own way (status 0 after the trap's line, under the address runtime).
+  sanitized = (process.env("AVANT_RUNTIME_SANITIZE") ?? "").size > 0
+  // ThreadSanitizer's runtime starts a thread of its own before the
+  // program's first: the shim's count of thread creations is one off, so
+  // the thread rules are for the other runtimes.
+  tsan = (process.env("AVANT_RUNTIME_SANITIZE") ?? "") == "thread"
+  for l in text.split("\n") {
+    if l.size == 0 || l[0] == 35 {
+      continue
+    }
+    f = l.split("\t")
+    if f.size == 3 && !(sanitized && (f[1].starts_with("real:as=") || f[1] == "real:nproc=1")) && !(tsan && f[1].starts_with("thread:")) {
+      ops.push(f[0])
+      rules.push(f[1])
+      wants.push(f[2])
+    }
+  }
+  c.expect(ops.size > 300, "the table has its rows (${ops.size})")
+  jobs: Array(HJob) = []
+  for i in 0..ops.size {
+    w = "${dir}/r${i}/w"
+    mkdir_p(w)
+    rule = rules[i]
+    pre = "env LD_PRELOAD=${shq(so)} AVANT_FAULT=${shq(rule)} AVANT_FAULT_LOG=${dir}/r${i}/faults.log"
+    out = "${dir}/r${i}/out"
+    if rule.starts_with("real:nofile=") {
+      n = rule[12..]
+      pre = "prlimit --nofile=${n}:${n} --"
+    } else if rule.starts_with("real:as=") {
+      pre = "prlimit --as=${rule[8..]} --"
+    } else if rule == "real:nproc=1" {
+      pre = "prlimit --nproc=1:1 --"
+    } else if rule == "real:stdout=/dev/full" {
+      pre = "env"
+      out = "/dev/full"
+    }
+    // The bound's path made absolute before the row's directory is entered
+    // (the test root may be relative).
+    a = ["-c", "cb=$(cd ${shq(root)} && pwd)/tools/cpu-bound.py && cd ${dir}/r${i} && exec env AVANT_POOL_WATCHDOG_MS=1000 python3 -I \"$cb\" --stall 20 60 -- ${pre} ${bin} ${ops[i]} ${w} > ${out} 2> ${dir}/r${i}/err < /dev/null"]
+    jobs.push(HJob.new("/bin/sh", a, "${dir}/r${i}/sh.log"))
+  }
+  i = 0
+  while i < jobs.size {
+    wave: Array(HJob) = []
+    while i < jobs.size && wave.size < 12 {
+      wave.push(jobs[i])
+      i += 1
+    }
+    run_jobs(wave)
+  }
+  job_cases(c, compiler, root, dir, so)
+  blocked_cases(c, compiler, root, dir)
+  checked_cases(c, compiler, root, dir)
+  c_free_cases(c, compiler, root, dir)
+  pool_cases(c, compiler, root, dir)
+  stop_cases(c, compiler, root, dir)
+  for k in 0..jobs.size {
+    err = log_text("${dir}/r${k}/err")
+    fired = fs.exists("${dir}/r${k}/faults.log")
+    code = jobs[k].code
+    if code == 137 {
+      code = 124
+    }
+    want = wants[k].replace("DIR", "${dir}/r${k}/w")
+    got = verdict(code, err, fired, rules[k].starts_with("real:"), want)
+    c.eq_str(got, want, "${ops[k]} under ${rules[k]}")
+  }
+}
+
+fn job_cases(c: Checks, compiler: String, root: String, dir: String, so: String) {
+  modes = ["--debug", "--release"]
+  sigs = [15, 11]
+  for m in modes {
+    bin = "${dir}/job_crash${m}"
+    c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/job_crash.av", bin, "${dir}/job_crash${m}.log", [m]), 0, "${m}: the job table's program compiles")
+    for sig in sigs {
+      w = "${dir}/jobs${m}-${sig}"
+      mkdir_p(w)
+      // The shell keeps the program's status (a death by a signal is
+      // 128 + n) in a file: the program ends by the signal on purpose.
+      a = ["-c", "cd ${w} && timeout -s KILL 20 env LD_PRELOAD=${shq(so)} AVANT_FAULT=fork:delay=1500:4 AVANT_FAULT_LOG=${w}/faults.log ${bin} ${w} ${sig} > ${w}/out 2> ${w}/err < /dev/null; echo $? > ${w}/status"]
+      _ = run_out("/bin/sh", a, "${w}/sh.log")
+      code = log_text("${w}/status").strip().to_i() ?? -1
+      c.eq_int(code, 128 + sig, "${m} signal ${sig}: the program ends by the signal")
+      c.eq_str(log_text("${w}/out"), "started true true true; ended true\n", "${m} signal ${sig}: three jobs started, the second ended")
+      c.expect(log_text("${w}/faults.log").contains("fork delay=1500 #4"), "${m} signal ${sig}: the fourth job's fork was held")
+      for j in ["j1", "j3", "j4"] {
+        pid = (log_text("${w}/${j}.pid").strip().to_i() ?? 0)
+        c.expect(pid > 0, "${m} signal ${sig}: ${j} wrote its pid")
+        if pid > 0 {
+          alive = run_out("/bin/sh", ["-c", "kill -0 ${pid} 2> /dev/null"], "${w}/${j}.kill.log") ?? -1
+          if alive == 0 {
+            _ = run_out("/bin/sh", ["-c", "kill -9 -- -${pid} ${pid} 2> /dev/null"], "${w}/${j}.kill9.log")
+          }
+          c.expect(alive != 0, "${m} signal ${sig}: ${j} is stopped with the program")
+        }
+      }
+    }
+  }
+}
+
+fn blocked_cases(c: Checks, compiler: String, root: String, dir: String) {
+  bin = "${dir}/stdout_blocked"
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/stdout_blocked.av", bin, "${dir}/stdout_blocked.log"), 0, "the blocked-stdout program compiles")
+  for m in ["overflow", "print"] {
+    w = "${dir}/blocked-${m}"
+    mkdir_p(w)
+    // The reader opens the pipe and sleeps; the program is ended by
+    // SIGTERM a second after it starts in the print case; the time limit
+    // (KILL after 10 s) is the hang. The program runs under an 8 MiB
+    // stack limit: its overflow needs a limit (under none the main
+    // thread's stack grows into the rest of memory before it faults).
+    term = ""
+    if m == "print" {
+      term = "sleep 1; kill -TERM $p; "
+    }
+    a = ["-c", "cd ${w} && mkfifo ff && { sleep 15 < ff & r=$!; }; (ulimit -s 8192 && exec timeout -s KILL 10 ${bin} ${m} > ff 2> err < /dev/null) & p=$!; ${term}wait $p; echo $? > status; kill $r 2> /dev/null"]
+    _ = run_out("/bin/sh", a, "${w}/sh.log")
+    code = log_text("${w}/status").strip().to_i() ?? -1
+    if m == "overflow" {
+      c.eq_int(code, 1, "a stack overflow beside a blocked stdout ends the program, status 1")
+      c.expect(log_text("${w}/err").contains("avant runtime: stack overflow in deep on the main thread"), "a stack overflow beside a blocked stdout is told")
+    } else {
+      c.eq_int(code, 143, "SIGTERM ends a program whose stdout is blocked")
+    }
+  }
+}
+
+// A String a C function returned, handed back to C's free: the program's
+// copy, which C never allocated. Today the C library ends the program
+// with its own message (SIGABRT); under the address runtime its free
+// writes below the block and the fault handler names a segmentation
+// fault. What the program printed before is kept either way (under the
+// thread runtime its allocator stops the program first, stdout unwritten).
+fn c_free_cases(c: Checks, compiler: String, root: String, dir: String) {
+  bin = "${dir}/c_free_string"
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/c_free_string.av", bin, "${dir}/c_free_string.log"), 0, "the C free program compiles")
+  w = "${dir}/cfree"
+  mkdir_p(w)
+  _ = run_out("/bin/sh", ["-c", "${bin} > ${w}/out 2> ${w}/err; echo $? > ${w}/status"], "${w}/sh.log")
+  code = log_text("${w}/status").strip().to_i() ?? -1
+  err = log_text("${w}/err")
+  san = process.env("AVANT_RUNTIME_SANITIZE") ?? ""
+  // ThreadSanitizer's allocator stops the process on a check of its own
+  // (its status the suite's exitcode setting), before stdout is written.
+  if san != "thread" {
+    c.eq_str(log_text("${w}/out"), "copied: handed back\n", "a String handed back to C's free: the output before it is kept")
+  }
+  if san == "address" {
+    c.expect(code == 139 && err.contains("avant runtime: segmentation fault in main on the main thread"), "a String handed back to C's free: the address runtime's free faults: status ${code}: ${err}")
+  } else if san == "thread" {
+    // Its line goes to the sanitizer's log (log_path), not to stderr.
+    c.expect(!log_text("${w}/out").contains("not reached"), "a String handed back to C's free: the thread runtime's allocator stops the program")
+  } else {
+    c.expect(code == 134 && err.contains("free(): invalid pointer"), "a String handed back to C's free: the C library ends the program: status ${code}: ${err}")
+  }
+}
+
+// The task pool's own bookkeeping at the C boundary: a trap under 33
+// nested Mutex blocks gives up the gates it held, every one
+// (tests/fixtures/os/held_deep.av), and a callback inside a blocking
+// call that waits keeps no pool run for the rest of the call
+// (tests/fixtures/os/callback_run.av, a pool of one), and a trap inside
+// a no-GC region C opened leaves the region with the task
+// (tests/fixtures/os/region_trap.av).
+fn pool_cases(c: Checks, compiler: String, root: String, dir: String) {
+  wants = ["held_deep", "callback_run", "region_trap"]
+  outs = ["task trapped: true\nfirst poisoned: true\nfirst lockable: true\n33rd entered by a second holder while held: false\n33rd poisoned: false\n",
+    "round 0 contend false: waiter 1 (1: the setter ran), setter 7\nround 1 contend true: waiter 1 (1: the setter ran), setter 7\nround 2 contend false: waiter 1 (1: the setter ran), setter 7\n",
+    "task trapped\nworker got 15\n"]
+  for i in 0..wants.size {
+    n = wants[i]
+    bin = "${dir}/${n}"
+    c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/${n}.av", bin, "${dir}/${n}.log", ["--cc", "${root}/tests/fixtures/os/${n}.c"]), 0, "${n} compiles")
+    w = "${dir}/${n}-run"
+    mkdir_p(w)
+    _ = run_out("/bin/sh", ["-c", "timeout -s KILL 60 ${bin} > ${w}/out 2> ${w}/err < /dev/null; echo $? > ${w}/status"], "${w}/sh.log")
+    c.eq_int(log_text("${w}/status").strip().to_i() ?? -1, 0, "${n} ends, status 0: ${log_text("${w}/err")}")
+    c.eq_str(log_text("${w}/out"), outs[i], "${n}'s output")
+  }
+}
+
+// The collector's stops for a setting: past AVANT_HEAP_MAX_MB, on the
+// main thread and in a task, the program ends with status 1 and the heap
+// limit's line after its output, never as the task's trap
+// (tests/fixtures/os/heap_stops.av). And two endings at once: the main
+// thread's exit under AVANT_GC_VERIFY=1 beside a task that faulted
+// holding the collector's world lock ends, its check skipped
+// (tests/fixtures/os/exit_fault.av).
+fn stop_cases(c: Checks, compiler: String, root: String, dir: String) {
+  ebin = "${dir}/exit_fault"
+  c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/exit_fault.av", ebin, "${dir}/exit_fault.log", ["--cc", "${root}/tests/fixtures/os/exit_fault.c"]), 0, "exit_fault compiles")
+  ed = "${dir}/exit-fault"
+  mkdir_p(ed)
+  _ = run_out("/bin/sh", ["-c", "AVANT_GC_VERIFY=1 timeout -s KILL 30 ${ebin} > ${ed}/out 2> ${ed}/err < /dev/null; echo $? > ${ed}/status"], "${ed}/sh.log")
+  c.eq_int(log_text("${ed}/status").strip().to_i() ?? -1, 0, "an exit beside a thread that faulted holding the collector's lock ends, status 0 (${log_text("${ed}/err")})")
+  c.eq_str(log_text("${ed}/out"), "start\nheld\n", "an exit beside a thread that faulted holding the collector's lock: its output")
+  bin = "${dir}/heap_stops"
+  c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/heap_stops.av", bin, "${dir}/heap_stops.log"), 0, "heap_stops compiles")
+  for w in ["main", "task"] {
+    d = "${dir}/stops-${w}"
+    mkdir_p(d)
+    _ = run_out("/bin/sh", ["-c", "AVANT_HEAP_MAX_MB=16 timeout -s KILL 60 ${bin} ${w} 64 > ${d}/out 2> ${d}/err < /dev/null; echo $? > ${d}/status"], "${d}/sh.log")
+    c.eq_int(log_text("${d}/status").strip().to_i() ?? -1, 1, "the heap limit in ${w}: status 1")
+    c.eq_str(log_text("${d}/out"), "before\n", "the heap limit in ${w}: the output before it, and no line after")
+    c.expect(log_text("${d}/err").contains("avant runtime: heap limit: the live heap needs more than AVANT_HEAP_MAX_MB=16 MiB"), "the heap limit in ${w}: its line (${log_text("${d}/err")})")
+  }
+}
+
+fn checked_cases(c: Checks, compiler: String, root: String, dir: String) {
+  bin = "${dir}/checked_ops"
+  c.eq_int(compile_av_flags(compiler, "${root}/tests/fixtures/os/checked_ops.av", bin, "${dir}/checked_ops.log", ["--cc", "${root}/tests/fixtures/os/checked_ops.c"]), 0, "the checked arithmetic's program compiles")
+  w = "${dir}/checked"
+  mkdir_p(w)
+  _ = run_out("/bin/sh", ["-c", "${bin} ok > ${w}/ok.out 2> ${w}/ok.err; echo $? > ${w}/ok.status"], "${w}/ok.sh.log")
+  c.eq_str(log_text("${w}/ok.out"), "42\n38\n-42\n3\n1\n4\n-3\n-1\n0\n7\n1\n", "the checked entry points' results")
+  texts = ["integer overflow", "integer overflow", "integer overflow", "integer overflow", "integer overflow", "integer overflow", "division by zero", "integer overflow", "division by zero", "division by zero", "division by zero"]
+  for i in 0..texts.size {
+    k = 12 + i
+    _ = run_out("/bin/sh", ["-c", "${bin} ${k} > ${w}/${k}.out 2> ${w}/${k}.err; echo $? > ${w}/${k}.status"], "${w}/${k}.sh.log")
+    c.eq_int(log_text("${w}/${k}.status").strip().to_i() ?? -1, 1, "checked call ${k} traps, status 1")
+    c.eq_str(log_text("${w}/${k}.err"), "avant runtime: ${texts[i]}\n", "checked call ${k}: ${texts[i]}")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

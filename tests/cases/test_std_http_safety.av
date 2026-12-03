@@ -104,6 +104,7 @@ fn close_unread_round(port: Int, out: sync.Channel(String), root: String, stamp:
   out.send(raw_client(port, root, stamp, "close_unread", "2000"))
   out.send(raw_client(port, root, stamp, "lengths", ""))
   out.send(raw_client(port, root, stamp, "hosts", ""))
+  out.send(raw_client(port, root, stamp, "lines", ""))
   stop(port)
   0
 }
@@ -139,23 +140,32 @@ fn idle_round(big_bytes: Bytes, out: sync.Channel(String), root: String, stamp: 
   1
 }
 
-fn queue_round(port: Int, out: sync.Channel(String), root: String, stamp: Int): Int {
+fn queue_round(port: Int, out: sync.Channel(String), root: String, stamp: Int, later: sync.Mutex(String)): Int {
   out.send(raw_client(port, root, stamp, "slow_big", ""))
   out.send(raw_client(port, root, stamp, "pile", ""))
   out.send(raw_client(port, root, stamp, "close_big", ""))
   out.send(raw_client(port, root, stamp, "half_close", ""))
   out.send(raw_client(port, root, stamp, "end_queued", ""))
-  out.send(raw_client(port, root, stamp, "end_later", ""))
+  // What the later answer's task did and when, said on standard error
+  // when the round reads another answer than its own (a 503 there is the
+  // server's reply timeout: the task's answer did not come in 30 s).
+  t0 = now_ms()
+  r = raw_client(port, root, stamp, "end_later", "")
+  if r != "end_later=200 big|200 pong,then eof" {
+    eputs("end_later: ${r} after ${now_ms() - t0} ms; the client started at ${t0}; the later answer's task:${later.with (l) { l }}")
+  }
+  out.send(r)
   out.send(raw_client(port, root, stamp, "flood", ""))
   0
 }
 
 // "timed out in time" when the call failed as a timeout no earlier than
-// its limit and within 1.5 s after it (the slack is for a loaded
-// machine and the collector's check modes; alone it is a few ms).
+// its limit and within 1.5 s after it (alone it is a few ms; the slack grows
+// with the machine's load per CPU, see load_factor, and the collector's check
+// modes need some).
 fn timed(what: String, started: Int, limit: Int, message: String): String {
   took = now_ms() - started
-  if message.contains("timed out") && took >= limit && took < limit + 1500 {
+  if message.contains("timed out") && took >= limit && took < limit + 1500 * load_factor() {
     return "${what}=timed out in time"
   }
   "${what}=${message} after ${took} ms, limit ${limit}"
@@ -639,16 +649,19 @@ fn client_framing_cases(c: Checks, root: String) {
   }
   port = wait_port(port_file)
   c.expect(port > 0, "the keep-open server is listening")
-  paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close"]
-  wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close"]
+  // A reset before the answer is whole, or a close before a byte of it,
+  // is named as such (both were "invalid HTTP response").
+  paths = ["/cl", "/cl-late", "/chunked", "/chunked-late", "/both", "/204", "/304", "/head", "/redirect", "/close", "/reset", "/reset-first", "/nothing"]
+  wants = ["200 hello", "200 hello", "200 hello", "200 hello", "200 hello", "204 ", "304 ", "200 ", "200 hello", "200 until close", "the connection to 127.0.0.1:${port} was reset", "the connection to 127.0.0.1:${port} was reset", "127.0.0.1:${port} closed the connection without answering"]
   hs: Array(Header) = []
+  factor = load_factor()
   for i in 0..paths.size {
     method = "GET"
     if paths[i] == "/head" {
       method = "HEAD"
     }
     t0 = now_ms()
-    r = http.request(method, "http://127.0.0.1:${port}${paths[i]}", "".bytes, hs, true, 4000)
+    r = http.request(method, "http://127.0.0.1:${port}${paths[i]}", "".bytes, hs, true, 4000 * factor)
     took = now_ms() - t0
     got = ""
     switch r {
@@ -656,7 +669,7 @@ fn client_framing_cases(c: Checks, root: String) {
       case resp: Response { got = "${resp.status} ${resp.body_text() ?? "?"}" }
     }
     c.eq_str(got, wants[i], "${method} ${paths[i]} from a server that keeps the connection open")
-    c.expect(took < 2000, "${method} ${paths[i]} returns when the response is complete, not at the deadline (${took} ms)")
+    c.expect(took < 2000 * factor, "${method} ${paths[i]} returns when the response is complete, not at the deadline (${took} ms)")
   }
   if resp = http.get("http://127.0.0.1:${port}/__stop", true, 4000) {
   }
@@ -789,11 +802,12 @@ fn client_request_cases(c: Checks, root: String) {
   // cuts an exchange that sees no byte for that long: a body arriving a
   // byte every 0.25 s completes under an idle limit of 1000 ms, one that
   // stops is cut at about 500 ms, long before its 8 s deadline.
-  c.eq_str(outcome(http.get("${base}/drip", false, 8000, 1000)), "200 0123456789", "a slow transfer that moves goes on under the idle limit")
+  factor = load_factor()
+  c.eq_str(outcome(http.get("${base}/drip", false, 8000 * factor, 1000 * factor)), "200 0123456789", "a slow transfer that moves goes on under the idle limit")
   stall_t0 = now_ms()
-  c.eq_str(outcome(http.get("${base}/stall", false, 8000, 500)), "request to 127.0.0.1:${port} stalled: nothing arrived or left for 500 ms", "a stalled transfer is cut by the idle limit")
+  c.eq_str(outcome(http.get("${base}/stall", false, 8000 * factor, 500)), "request to 127.0.0.1:${port} stalled: nothing arrived or left for 500 ms", "a stalled transfer is cut by the idle limit")
   stall_ms = now_ms() - stall_t0
-  c.expect(stall_ms >= 500 && stall_ms < 1500, "the idle limit cuts within a quarter of itself (${stall_ms} ms)")
+  c.expect(stall_ms >= 500 && stall_ms < 1500 * factor, "the idle limit cuts within a quarter of itself, long before its deadline (${stall_ms} ms)")
   other_file = "${scratch()}/http-request-${stamp}-other.port"
   other_log = "${scratch()}/http-request-${stamp}-other.log"
   other = spawn {
@@ -853,6 +867,51 @@ fn client_length_cases(c: Checks, root: String) {
   paths = ["/cl-differ", "/cl-differ-reversed", "/cl-same", "/cl-list", "/cl-folded", "/cl-bad", "/cl"]
   wants = [invalid, invalid, invalid, invalid, invalid, invalid, "200 hello"]
   client_response_round(c, root, "a response with more than one Content-Length is refused", paths, wants)
+}
+
+// The client read a response as chunked when "chunked" appeared anywhere
+// in its first Transfer-Encoding line, so "xchunked" and "chunked, gzip"
+// ended where a peer that reads the list by its tokens does not. RFC 9112
+// 6.3: chunked counts only as the last coding of the list, which runs
+// over every Transfer-Encoding line and its folds; otherwise the body
+// runs to the close (these answers close after the bytes shown).
+fn client_coding_cases(c: Checks, root: String) {
+  raw = "200 2\r\nok\r\n0\r\n\r\n"
+  paths = ["/te-xchunked", "/te-chunked-gzip", "/te-gzip-chunked", "/te-two-lines", "/te-folded"]
+  wants = [raw, raw, "200 ok", "200 ok", "200 ok"]
+  client_response_round(c, root, "chunked is read as the last coding only", paths, wants)
+}
+
+// A folded response line (obs-fold) was given to the program as a
+// header named "" holding the continuation (its name's offset taken
+// from a NULL pointer). RFC 9112 5.2: the fold is replaced with spaces
+// and the continuation joins the field's value.
+fn client_fold_cases(c: Checks, root: String) {
+  stamp = now_ms()
+  port_file = "${scratch()}/http-fold-${stamp}.port"
+  log = "${scratch()}/http-fold-${stamp}.log"
+  server = spawn {
+    args: Array(String) = []
+    args.push("${root}/tests/fixtures/http/keep_server.py")
+    args.push(port_file)
+    args.push("0")
+    run_out("/usr/bin/python3", args, log) ?? -1
+  }
+  port = wait_port(port_file)
+  c.expect(port > 0, "the folding server is listening")
+  got = "ERR"
+  if resp = http.get("http://127.0.0.1:${port}/folded", false, 4000) {
+    hs = resp.headers()
+    names = ""
+    for name, value in hs {
+      names = "${names}[${name}]"
+    }
+    got = "${resp.status} ${hs.count()} ${names} [${hs.get("X-A") ?? "-"}] [${hs.get("X-Empty") ?? "-"}] [${hs.get("X-B") ?? "-"}] ${resp.body_text() ?? "?"}"
+  }
+  c.eq_str(got, "200 4 [X-A][X-Empty][X-B][Content-Length] [a   b   c] [d] [e] hello", "a folded response line joins the field it continues")
+  if resp = http.get("http://127.0.0.1:${port}/__stop", true, 4000) {
+  }
+  c.eq_int(server.join() ?? -1, 0, "the folding server ends")
 }
 
 // An interim answer (100 Continue, 102, 103
@@ -1039,6 +1098,88 @@ fn ws_target_round(root: String, n: Int, out: sync.Channel(String)) {
   _ = server.join()
 }
 
+// ws.connect (its message limit 1000 bytes) to `port`, the target
+// naming the mode of tests/fixtures/http/ws_bad_server.py: what the
+// connection gave.
+fn ws_bad_client(port: Int, mode: String): String {
+  r = ws.connect("ws://127.0.0.1:${port}/${mode}", 5000, 1000)
+  switch r {
+    case e: HttpError { e.message.replace("127.0.0.1:${port}", "HOST") }
+    case conn: WsConnection {
+      msgs = ""
+      ended = "open"
+      k = 0
+      while k < 4 {
+        switch conn.recv(5000) {
+          case m: http.WsMessage { msgs = "${msgs}${m.body.size}," }
+          case w: ws.WsClosed {
+            ended = "closed ${w.code} ${w.reason} ${w.clean} failed ${w.failed}"
+            k = 4
+          }
+          else { k = 4 }
+        }
+        k += 1
+      }
+      conn.close()
+      "[${msgs}] ${ended}"
+    }
+  }
+}
+
+// The WebSocket client checked its handshake answer by searching the
+// whole head for " 101 " and for the accept value, and read a server's
+// frames with none of the server's checks: a message in fragments grew
+// without bound, reserved bits and unknown opcodes were skipped, a text
+// message was not checked as UTF-8, and a server's close was never
+// answered (the client counted itself closed before it queued the
+// answer). RFC 6455 4.1, 5.2, 5.5, 8.1: the status line's 101, Upgrade,
+// Connection and Sec-WebSocket-Accept are read as fields (a folded one
+// joined), an extension it did not ask for refused; the client fails the
+// connection with 1002 (protocol), 1007 (not UTF-8) or 1009 (past its
+// max_message), and answers a close with a close. One server answers
+// every mode (one connection each, the target naming it), and the
+// connections are made one after another from this thread: a task per
+// mode, each waiting for a server task of its own, could hold every
+// worker of a small pool while the servers' tasks waited for one.
+fn ws_bad_cases(c: Checks, root: String) {
+  modes = ["status-elsewhere", "accept-elsewhere", "accept-wrong", "no-upgrade", "extension", "accept-folded", "rsv", "opcode", "masked", "control-long", "control-cut", "continuation", "utf8", "close-bad", "fragments-over", "single-over", "fragments-ok", "close"]
+  failed = "websocket handshake with HOST failed; server answered"
+  // A connection the client fails ends without the server's close frame
+  // (1006), and WsClosed.failed names the code the client sent (it read
+  // as a lost connection).
+  shut = "[] closed 1006  false failed"
+  wants = [failed, failed, failed, failed, failed, "[] closed 1000  true failed 0; server close 1000", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1002; server close 1002", "${shut} 1007; server close 1007", "${shut} 1002; server close 1002", "${shut} 1009; server close 1009", "${shut} 1009; server close 1009", "[900,] closed 1000 bye true failed 0; server pong,close 1000", "[] closed 1000 bye true failed 0; server close 1000"]
+  too_big = ws.WsClosed { code: 1006, reason: "", clean: false, failed: 1009 }
+  c.eq_str("${too_big}", "the WebSocket connection was ended with 1009: a message was larger than max_message", "a connection the client failed says why")
+  stamp = now_ms()
+  port_file = "${scratch()}/ws-bad-${stamp}.port"
+  log = "${scratch()}/ws-bad-${stamp}.log"
+  count = modes.size
+  server = spawn {
+    args: Array(String) = []
+    args.push("${root}/tests/fixtures/http/ws_bad_server.py")
+    args.push(port_file)
+    args.push("${count}")
+    run_out("/usr/bin/python3", args, log) ?? -1
+  }
+  port = wait_port(port_file)
+  c.expect(port > 0, "the refusing WebSocket server is listening")
+  gots: Array(String) = []
+  for mode in modes {
+    gots.push(ws_bad_client(port, mode))
+  }
+  c.eq_int(server.join() ?? -1, 0, "the refusing WebSocket server ends")
+  said = Hash(String, String).new()
+  for line in (fs.read(log) ?? "").split("\n") {
+    if colon = line.index_of(": ") {
+      said[line[..colon]] = line[colon + 2..]
+    }
+  }
+  for i in 0..modes.size {
+    c.eq_str("${gots[i]}; server ${said[modes[i]] ?? "-"}", wants[i], "the WebSocket client refuses what a server must not send: ${modes[i]}")
+  }
+}
+
 // The WebSocket client's handshake: it was formatted
 // into 2048 bytes and copied by the length it would have had, so a
 // target of a few thousand bytes overran the buffers and glibc stopped
@@ -1164,6 +1305,43 @@ fn emfile_cases(c: Checks, root: String) {
   }
 }
 
+// A socket whose writes fail for good (the peer reset it: EPIPE,
+// ECONNRESET) was polled for writable and written again each time, a
+// busy loop of about 100,000 writes a second until the client gave up;
+// such a socket is now shut down for writing and closed by the peer's
+// close. The fault shim of tests/fixtures/os makes every socket write
+// fail; the count of writes it failed (its log has a line each) must
+// stay small, and every request must end, named as the close it met.
+// And a receive a signal interrupted (EINTR) ended the connection, read
+// by the client as an invalid response: it is read again.
+fn write_fail_cases(c: Checks, root: String) {
+  if compiler = process.env("AVANT_COMPILER") {
+    stamp = now_ms()
+    dir = "${scratch()}/write-fail-${stamp}"
+    mkdir_p(dir)
+    so = "${dir}/fault_shim.so"
+    bin = "${dir}/fault_ops"
+    cargs = ["-shared", "-fPIC", "-O1", "-o", so, "${root}/tests/fixtures/os/fault_shim.c", "-ldl"]
+    c.eq_int(run_out("cc", cargs, "${dir}/shim.log") ?? -1, 0, "the fault shim builds")
+    c.eq_int(compile_av(compiler, "${root}/tests/fixtures/os/fault_ops.av", bin, "${dir}/ops.log"), 0, "the operations' program compiles")
+    rules = ["write:EPIPE:*:sock", "write:ECONNRESET:*:sock", "read:EINTR:%2:sock"]
+    wants = ["closed the connection without answering", "closed the connection without answering", "ok served: 200 200 200"]
+    for i in 0..rules.size {
+      w = "${dir}/r${i}"
+      mkdir_p(w)
+      a = ["-c", "cd ${w} && exec timeout -s KILL 30 env LD_PRELOAD=${so} AVANT_FAULT='${rules[i]}' AVANT_FAULT_LOG=${w}/faults.log ${bin} http ${w} > ${w}/out 2> ${w}/err < /dev/null"]
+      code = run_out("/bin/sh", a, "${w}/sh.log") ?? -1
+      err = fs.read("${w}/err") ?? ""
+      faults = (fs.read("${w}/faults.log") ?? "").split("\n").size - 1
+      c.eq_int(code, 0, "the server and its client end under ${rules[i]}")
+      c.expect(err.contains(wants[i]), "under ${rules[i]} each request ends as: ${wants[i]} (${err.strip()})")
+      c.expect(faults > 0 && faults < 100, "under ${rules[i]} the failing calls are not retried in a loop (${faults} made)")
+    }
+  } else {
+    c.expect(false, "AVANT_COMPILER is set for the write failure test")
+  }
+}
+
 // A WebSocket connection had no deadline at
 // all: the upgrade cleared the idle timeout, and the head timeout and the
 // minimum rate covered HTTP only. A peer gone without a FIN (one that
@@ -1221,6 +1399,66 @@ fn ws_live_run(root: String): String {
     server.serve()
     joined = task.join() ?? -1
     return "${joined}|${out.recv() ?? "no line"}|${refused.with((v) { v })}"
+  }
+  "listen failed"
+}
+
+// An answer the server has handed whole to its kernel, which holds most
+// of it (the send buffer grows to 8 MiB here) for a client that takes it
+// slowly: the server's idle clock started when its own queue emptied, and
+// the timeout (4 to 8 s) passed while the kernel was still sending, so
+// the connection was closed under a client that was reading (after the
+// last byte; its next request found it closed). The idle clock now
+// reads, at each 4-second tick after an answer, whether the client took
+// bytes from the kernel since the last tick: a client still taking its
+// answer is kept, one asked again 2 s after its last byte too, and one
+// whose client stopped taking it is closed at its timeout. The round
+// takes about 50 s (two slow reads, then a stopped one): it runs beside
+// the others (main), as the liveness round does.
+fn drain_run(root: String): String {
+  if opened = http.listen(0, "127.0.0.1", 1048576, 1) {
+    // The minimum rate's window shortened to 2 s: the answer's tail in
+    // the server's queue moves only when the kernel has room, seconds
+    // apart for a slow reader, so its rate is read from the bytes the
+    // client took from the kernel too (a window of the queue alone read
+    // as stalled cut the answer).
+    server = opened.idle_timeout(4000).min_rate(240, 2000)
+    big = Buf.new()
+    for i in 0..8388608 {
+      big.push_byte(97 + i % 26)
+    }
+    big_bytes = big.to_s().bytes
+    server.get("/big", (req) {
+      Response.bytes(big_bytes)
+    })
+    hb = Buf.new()
+    for i in 0..4194304 {
+      hb.push_byte(97 + i % 26)
+    }
+    half = hb.to_s().bytes
+    server.get("/half", (req) {
+      Response.bytes(half)
+    })
+    server.get("/ping", (req) {
+      Response.text("pong")
+    })
+    server.get("/__stop", (req) {
+      server.close()
+      Response.text("bye")
+    })
+    port = server.port()
+    stamp = now_ms()
+    out = sync.Channel(String).new(3)
+    task = spawn {
+      out.send(raw_client(port, root, stamp, "drain", ""))
+      out.send(raw_client(port, root, stamp, "drain_pause", ""))
+      out.send(raw_client(port, root, stamp, "drain_stop", ""))
+      stop(port)
+      0
+    }
+    server.serve()
+    joined = task.join() ?? -1
+    return "${joined}|${out.recv() ?? "no line"}|${out.recv() ?? "no line"}|${out.recv() ?? "no line"}"
   }
   "listen failed"
 }
@@ -1561,7 +1799,7 @@ fn limit_cases(c: Checks, root: String) {
     c.eq_int(stopper.join() ?? -1, 0, "shutdown stopper task")
     c.eq_int(silent.join() ?? -1, 0, "shutdown client task")
     took = returned - t_ask
-    c.expect(took >= 400 && took < 3000, "serve returns at the shutdown deadline with a WebSocket client that never closes (${took} ms)")
+    c.expect(took >= 400 && took < 3000 * load_factor(), "serve returns at the shutdown deadline with a WebSocket client that never closes (${took} ms)")
     line = out.recv() ?? ""
     c.eq_str(line, "ws_silent=the server ended its side", "the silent client was sent the server's end")
   } else {
@@ -1673,6 +1911,20 @@ fn test_std_http_safety(c: Checks, root: String) {
     hwant: Array(String) = []
     hwant.push("hosts=none:400,two:400,same:400,case:400,folded:400,ws-none:400,1.0-two:400,1.0-none:200,empty:200,bad-space:400,bad-at:400,bad-path:400,bad-query:400,bad-colons:400,bad-port-alpha:400,bad-pct-bad:400,bad-pct-hex:400,bad-v6-open:400,bad-v6-empty:400,bad-v6-tail:400,bad-v6-space:400,bad-quote:400,bad-high:400,ok-name:200,ok-port:200,ok-v4:200,ok-v6:200,ok-v6-bare:200,ok-pct:200,ok-subdelims:200,ok-port-empty:200,one:200")
     expect_lines(c, out, hwant, "a request without Host, or with two, is refused:")
+    // A folded line on any header reached the handler as a line without
+    // a name, a head over the limit was taken when it came in one read,
+    // and the Connection list was searched for words in its first line
+    // only, and a CONNECT's Content-Length was read as a body. RFC 9112
+    // 5.2: obs-fold is 400; the head limit holds however the head
+    // arrives; Connection is a list of tokens, from every line; a CONNECT
+    // has no content (RFC 9110 9.3.6), so one with a length is 400. A
+    // Content-Length past 2^31-1 was 400 as if invalid (413 now), an
+    // HTTP/1.2 request was closed after its answer as 1.0's (read as 1.1
+    // now, RFC 9110 2.5), and the authority form was routed for any method
+    // (400 now outside CONNECT).
+    iwant: Array(String) = []
+    iwant.push("lines=fold:400,head-at-limit:200,head-over-limit:400,connect-length:400,second-close:200,closed-is-not-close:200,length-past-2^31:413,version-12-keeps:200,authority-form:400,asterisk-get:400")
+    expect_lines(c, out, iwant, "folded lines, the head limit and the Connection list:")
   } else {
     c.expect(false, "listen for the close-unread test")
   }
@@ -1716,6 +1968,7 @@ fn test_std_http_safety(c: Checks, root: String) {
       digits.push(b.to_s().bytes)
     }
     flood_hits = sync.Mutex(Int).new(0)
+    later_log = sync.Mutex(String).new("")
     server.get("/big", (req) {
       Response.bytes(big_bytes)
     })
@@ -1723,9 +1976,12 @@ fn test_std_http_safety(c: Checks, root: String) {
     // sending side (raw_client.py, mode end_later).
     server.get("/later_big", (req) {
       reply = req.reply()
+      later_log.with (l) { l = "${l} spawned at ${now_ms()}," }
       _ = spawn {
+        later_log.with (l) { l = "${l} ran at ${now_ms()}," }
         sleep_ms(300)
-        _ = reply.send(Response.bytes(big_bytes))
+        went = went_reply(reply.send(Response.bytes(big_bytes)))
+        later_log.with (l) { l = "${l} sent at ${now_ms()} (${went})" }
         0
       }
       Response.later()
@@ -1765,7 +2021,7 @@ fn test_std_http_safety(c: Checks, root: String) {
     }
     before_kb = peak_rss_kb()
     queue_task = spawn {
-      r = queue_round(port, out, root, stamp)
+      r = queue_round(port, out, root, stamp, later_log)
       done.send(1)
       r
     }
@@ -1824,6 +2080,9 @@ fn main: Int {
   live = spawn {
     ws_live_run(root)
   }
+  drain = spawn {
+    drain_run(root)
+  }
   test_std_http_safety(c, avant_test_root())
   client_cases(c)
   ws_route_cases(c)
@@ -1836,15 +2095,20 @@ fn main: Int {
   client_request_cases(c, avant_test_root())
   client_length_cases(c, avant_test_root())
   client_interim_cases(c, avant_test_root())
+  client_coding_cases(c, avant_test_root())
+  client_fold_cases(c, avant_test_root())
   ws_big_cases(c, avant_test_root())
   write_piece_cases(c)
   deadline_cases(c, avant_test_root())
   limit_cases(c, avant_test_root())
   ws_handshake_cases(c, avant_test_root())
+  ws_bad_cases(c, avant_test_root())
   ws_deadline_cases(c, avant_test_root())
   ws_cut_cases(c, avant_test_root())
   emfile_cases(c, avant_test_root())
+  write_fail_cases(c, avant_test_root())
   later_cases(c, avant_test_root())
   ws_live_cases(c, live.join() ?? "the liveness task trapped")
+  c.eq_str(drain.join() ?? "the drain task trapped", "0|drain=whole,then pong|drain_pause=whole,then pong|drain_stop=closed", "a connection whose answer the kernel is still sending to a slow reader is not idle, nor is one asked again 2 s after its last byte; one whose reader stopped is closed")
   c.finish()
 }

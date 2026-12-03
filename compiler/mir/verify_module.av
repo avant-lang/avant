@@ -14,10 +14,9 @@ import mir.verify_core
 
 pub fn mir_verify_module(v: MVerifier) {
   ts = v.ts
-  for k in 0..ts.layouts.size {
-    l = ts.layouts[k]
-    for x in 0..l.fields.size {
-      if ts.is_addr(l.fields[x]) {
+  for k, l in ts.layouts {
+    for x, field in l.fields {
+      if ts.is_addr(field) {
         v.merr(10, "field ${x} of %${l.name} is a derived address")
       }
     }
@@ -35,8 +34,7 @@ pub fn mir_verify_module(v: MVerifier) {
     }
   }
   seen = Hash(String, Int).new()
-  for k in 0..v.m.funcs.size {
-    g = v.m.funcs[k]
+  for k, g in v.m.funcs {
     if seen.has(g.symbol) {
       v.merr(20, "symbol ${g.symbol} is defined twice")
     }
@@ -48,9 +46,7 @@ pub fn mir_verify_module(v: MVerifier) {
     }
   }
   ids = Hash(String, Int).new()
-  k = 0
-  while k < v.m.maps.size {
-    tm = v.m.maps[k]
+  for k, tm in v.m.maps {
     key = "${tm.id}"
     if ids.has(key) {
       v.merr(20, "type id ${tm.id} is registered twice")
@@ -65,7 +61,6 @@ pub fn mir_verify_module(v: MVerifier) {
     } else if ts.layouts[tm.layout].type_id != tm.id {
       v.merr(20, "map ${tm.id} names %${ts.layouts[tm.layout].name}, whose id is ${ts.layouts[tm.layout].type_id}")
     }
-    k += 1
   }
 }
 
@@ -75,13 +70,14 @@ fn mir_layout_id_rule(v: MVerifier, k: Int, l: MLayout) {
   if id == 0 {
     return
   }
-  fixed = 0
-  if l.kind == mlk_array {
-    fixed = 1022
+  fixed = if l.kind == mlk_array {
+    1022
   } else if l.kind == mlk_buf {
-    fixed = 1021
+    1021
   } else if l.kind == mlk_hash {
-    fixed = 1023
+    1023
+  } else {
+    0
   }
   if fixed > 0 || id == 1020 || id == 1021 || id == 1022 || id == 1023 {
     if id != fixed {

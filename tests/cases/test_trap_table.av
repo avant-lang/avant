@@ -1,0 +1,248 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The runtime's trap table (tests/traps/table.txt): every kind of
+// message a program can stop with, the program that raises it, its exit
+// status, its text and its position under --debug and under --release.
+// Each row with a fixture is compiled both ways (in waves of a few
+// compiles, so the file does not take the whole machine) and run with no
+// arguments; its status and the last `avant runtime: ` line of its
+// stderr must be the row's. A row without a fixture (no deterministic
+// program reaches it: a fault in C code, a compiler defect, a refused
+// allocation) is kept in the table for its text and says where it is
+// checked; here it only has to be well formed.
+//
+// A stack overflow's message names the stack's size, which is the
+// process's stack limit (a pool worker's and a C thread's stacks take
+// their size from it too): the rows whose message names a size run their
+// fixture under that size as an explicit stack limit (ulimit -s), so they
+// read the same on any host (8 MiB on most Linux hosts, 16 MiB on
+// GitHub's hosted runners). Each such row runs again under twice its
+// limit and must then name twice the size: the message reads the real
+// limit, on the main thread, a pool worker and a C thread alike.
+
+class TRow {
+  pub kind: String = ""
+  pub fixture: String = ""
+  pub status: String = ""
+  pub message: String = ""
+  pub dbg_pos: String = ""
+  pub rel_pos: String = ""
+}
+
+fn read_rows(c: Checks, path: String): Array(TRow) {
+  rows: Array(TRow) = []
+  text = fs.read(path) ?? ""
+  c.expect(text.size > 0, "the table ${path} reads")
+  for line in text.split("\n") {
+    if line.size == 0 || line.starts_with("#") {
+      continue
+    }
+    cols = line.split(" | ")
+    if cols.size < 6 {
+      c.expect(false, "a row has at least six columns: ${line}")
+      continue
+    }
+    r = TRow.new()
+    r.kind = cols[0]
+    r.fixture = cols[1]
+    r.status = cols[2]
+    r.message = cols[3]
+    r.dbg_pos = cols[4]
+    r.rel_pos = cols[5]
+    rows.push(r)
+  }
+  rows
+}
+
+// The line the row expects: the message with its position, inside it at
+// the @ or after it as ` at POSITION`, or alone when it has none.
+fn want_line(r: TRow, pos: String): String {
+  if pos == "none" {
+    return "avant runtime: ${r.message}"
+  }
+  if r.message.contains("@") {
+    return "avant runtime: ${r.message.replace("@", pos)}"
+  }
+  "avant runtime: ${r.message} at ${pos}"
+}
+
+// The last line of err that starts with `avant runtime: `, or "".
+fn last_trap_line(err: String): String {
+  got = ""
+  for line in err.split("\n") {
+    if line.starts_with("avant runtime: ") {
+      got = line
+    }
+  }
+  got
+}
+
+// The stack size in MiB a row's message names (`for its 8 MiB stack`,
+// `a pool worker's 8 MiB stack`), or 0 when it names none.
+fn stack_mib(r: TRow): Int {
+  words = r.message.split(" ")
+  i = 1
+  while i + 1 < words.size {
+    if words[i] == "MiB" && words[i + 1] == "stack" {
+      return words[i - 1].to_i() ?? 0
+    }
+    i += 1
+  }
+  0
+}
+
+// The row's message with its stack's size doubled.
+fn doubled(r: TRow): TRow {
+  m = stack_mib(r)
+  d = TRow.new()
+  d.kind = r.kind
+  d.fixture = r.fixture
+  d.status = r.status
+  d.message = r.message.replace(" ${m} MiB stack", " ${m * 2} MiB stack")
+  d.dbg_pos = r.dbg_pos
+  d.rel_pos = r.rel_pos
+  d
+}
+
+// The run of row r's binary: under its stack's size times `times` as the
+// stack limit when its message names one.
+fn row_run(r: TRow, dir: String, bin: String, key: String, times: Int): HJob {
+  m = stack_mib(r)
+  if m > 0 {
+    return run_job_stack(dir, bin, key, m * 1024 * times)
+  }
+  run_job(dir, bin, key)
+}
+
+// The compile flags a fixture needs: the C half of the ffi fixtures (as
+// tools/run-goldens.sh gives it).
+fn fixture_flags(root: String, rel: String): Array(String) {
+  flags: Array(String) = []
+  if rel.starts_with("tests/fixtures/ffi/") {
+    flags.push("--cc")
+    flags.push("${root}/tests/fixtures/ffi/ffi.c")
+  }
+  flags
+}
+
+// Jobs in waves of at most n.
+fn run_waves_of(jobs: Array(HJob), n: Int) {
+  i = 0
+  while i < jobs.size {
+    wave: Array(HJob) = []
+    while i < jobs.size && wave.size < n {
+      wave.push(jobs[i])
+      i += 1
+    }
+    run_jobs(wave)
+  }
+}
+
+fn check_rows(c: Checks, compiler: String, root: String, dir: String, rows: Array(TRow)) {
+  modes = ["--debug", "--release"]
+  seen: Hash(String, Bool) = Hash(String, Bool).new()
+  runnable: Array(TRow) = []
+  for r in rows {
+    c.expect(!seen.has(r.kind), "${r.kind}: one row a kind")
+    seen[r.kind] = true
+    c.expect(r.message.size > 0, "${r.kind}: has a message")
+    if r.fixture == "-" {
+      c.expect(r.status == "-", "${r.kind}: a row without a fixture has no status")
+      continue
+    }
+    c.expect(fs.exists("${root}/${r.fixture}"), "${r.kind}: the fixture ${r.fixture} exists")
+    c.expect(!r.message.contains("@") || (r.dbg_pos != "none" && r.rel_pos != "none"), "${r.kind}: an @ only with a position")
+    runnable.push(r)
+  }
+  jobs: Array(HJob) = []
+  for i, r in runnable {
+    for m, mode in modes {
+      a: Array(String) = []
+      a.push("compile")
+      a.push("${root}/${r.fixture}")
+      a.push("${dir}/t${i}m${m}.bin")
+      a.push(mode)
+      a.concat(fixture_flags(root, r.fixture))
+      jobs.push(env_job("", compiler, a, "${dir}/t${i}m${m}.log"))
+    }
+  }
+  run_waves_of(jobs, 4)
+  runs: Array(HJob) = []
+  for i, r in runnable {
+    for m in 0..2 {
+      runs.push(row_run(r, dir, "t${i}m${m}.bin", "t${i}m${m}.run", 1))
+    }
+  }
+  // The rows naming a stack's size, again under twice their limit.
+  twice: Array(HJob) = []
+  twice_rows: Array(Int) = []
+  for i, r in runnable {
+    if stack_mib(r) > 0 {
+      for m in 0..2 {
+        twice.push(row_run(r, dir, "t${i}m${m}.bin", "t${i}m${m}.twice", 2))
+      }
+      twice_rows.push(i)
+    }
+  }
+  runs.concat(twice)
+  run_waves_of(runs, 4)
+  for i, r in runnable {
+    for m, mode in modes {
+      k = i * 2 + m
+      tag = "${r.kind} ${mode}"
+      if jobs[k].code != 0 {
+        c.expect(false, "${tag}: ${r.fixture} compiles (${log_text("${dir}/t${i}m${m}.log")})")
+        continue
+      }
+      pos = r.dbg_pos
+      if m == 1 {
+        pos = r.rel_pos
+      }
+      c.eq_int(runs[k].code, r.status.to_i() ?? -1, "${tag}: exit status")
+      err = log_text("${dir}/t${i}m${m}.run.err")
+      c.eq_str(last_trap_line(err), want_line(r, pos), "${tag}: the message and its position")
+    }
+  }
+  c.expect(twice_rows.size >= 4, "the rows naming a stack's size: the main thread's, a method's, a pool worker's and a C thread's (${twice_rows.size})")
+  for t, i in twice_rows {
+    r = runnable[i]
+    d = doubled(r)
+    for m, mode in modes {
+      if jobs[i * 2 + m].code != 0 {
+        continue
+      }
+      pos = r.dbg_pos
+      if m == 1 {
+        pos = r.rel_pos
+      }
+      tag = "${r.kind} ${mode} under a ${stack_mib(r) * 2} MiB stack limit"
+      c.eq_int(twice[t * 2 + m].code, r.status.to_i() ?? -1, "${tag}: exit status")
+      err = log_text("${dir}/t${i}m${m}.twice.err")
+      c.eq_str(last_trap_line(err), want_line(d, pos), "${tag}: the message names the real limit")
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_trap_table.av")
+  root = avant_test_root()
+  rows = read_rows(c, "${root}/tests/traps/table.txt")
+  if compiler = process.env("AVANT_COMPILER") {
+    check_rows(c, compiler, root, scratch_dir(), rows)
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

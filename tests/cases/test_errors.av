@@ -27,7 +27,8 @@ fn expect_err_bounded(c: Checks, compiler: String, stamp: Int, tag: String, body
   log = "${scratch()}/errors-${stamp}-${tag}.log"
   _ = fs.write(src, body)
   args: Array(String) = []
-  args.push("20")
+  factor = load_factor()
+  args.push("${20 * factor}")
   args.push(compiler)
   args.push("compile")
   args.push(src)
@@ -37,7 +38,7 @@ fn expect_err_bounded(c: Checks, compiler: String, stamp: Int, tag: String, body
   code = run_out("/usr/bin/timeout", args, log) ?? -1
   c.expect(code != 124, "${tag} finishes")
   c.expect(code != 0 && code != -1, "${tag} exits non-zero")
-  c.expect(now_ms() - started < 10000, "${tag} finishes in time")
+  c.expect(now_ms() - started < 10000 * factor, "${tag} finishes in time")
   c.expect(!fs.exists(bin), "${tag} bin absent")
   if err = fs.read(log) {
     c.expect(err.contains(needle), tag)
@@ -120,7 +121,7 @@ fn test_errors(c: Checks) {
     expect_err(c, compiler, stamp, "try-int", "fn opt(s: String): Int? {\n  if s.size > 0 {\n    return s.size\n  }\n  nil\n}\nfn plain(s: String): Int {\n  n = opt(s)?\n  n + 1\n}\nfn main {\n  puts(plain(\"\"))\n}\n", "postfix ? would return nil, but the function returns Int; declare the result Int?, or handle the nil with if-assign or ??")
     expect_err(c, compiler, stamp, "try-string", "fn opt(s: String): Int? {\n  if s.size > 0 {\n    return s.size\n  }\n  nil\n}\nfn s(x: String): String {\n  n = opt(x)?\n  \"y\"\n}\nfn main {\n  puts(s(\"\"))\n}\n", "but the function returns String; declare the result String?")
     expect_err(c, compiler, stamp, "try-void", "fn opt(s: String): Int? {\n  if s.size > 0 {\n    return s.size\n  }\n  nil\n}\nfn v(x: String) {\n  n = opt(x)?\n  puts(n)\n}\nfn main {\n  v(\"\")\n}\n", "postfix ? would return nil, but the function returns nothing")
-    expect_err(c, compiler, stamp, "try-union-int", "class E: Error {\n  message: String = \"e\"\n}\nfn p(x: Int): Int | E {\n  if x > 0 {\n    return x\n  }\n  E.new()\n}\nfn q(x: Int): Int {\n  n = p(x)?\n  n\n}\nfn main {\n  puts(q(1))\n}\n", "postfix ? on E | Int would return E, but the function returns Int; give it a result that includes E")
+    expect_err(c, compiler, stamp, "try-union-int", "class E: Error {\n  message: String = \"e\"\n}\nfn p(x: Int): Int | E {\n  if x > 0 {\n    return x\n  }\n  E.new()\n}\nfn q(x: Int): Int {\n  n = p(x)?\n  n\n}\nfn main {\n  puts(q(1))\n}\n", "postfix ? on Int | E would return E, but the function returns Int; give it a result that includes E")
     expect_err(c, compiler, stamp, "try-lambda", "fn opt(s: String): Int? {\n  if s.size > 0 {\n    return s.size\n  }\n  nil\n}\nfn main {\n  g: fn(String): Int = (x) { opt(x)? + 1 }\n  puts(g(\"a\"))\n}\n", "postfix ? would return nil, but the lambda returns Int")
     expect_err(c, compiler, stamp, "try-spawn", "fn main {\n  h = spawn { 3? }\n  puts(h.join() ?? -1)\n}\n", "postfix ?")
     expect_err(c, compiler, stamp, "lead-minus-unused", "fn main {\n  a = 1\n  b = 2\n  t = a\n  - b\n  puts(t)\n}\n", "begins a new statement whose value nobody uses")
@@ -507,6 +508,15 @@ fn test_errors(c: Checks) {
     } else {
       c.expect(false, "iface-opt-vis")
     }
+    // A `.` with no name before a call with a trailing block is a syntax
+    // error, never a trap in the parser.
+    expect_err(c, compiler, stamp, "dot-no-name-block", "fn main {\n  x.() {}\n}\n", "expected a name, found `(`")
+    expect_err(c, compiler, stamp, "dot-no-name-call", "fn main {\n  h = 1\n  x.(h)\n}\n", "expected a name, found `(`")
+    // A type parameter no argument gives, inside an optional parameter of
+    // a lambda's type: the call cannot infer it (the type parameter's
+    // name never reaches the message as an unknown type).
+    expect_err(c, compiler, stamp, "lambda-opt-uninferred", "fn apply(f: fn(T?): Int): Int {\n  f(nil)\n}\n\nfn main {\n  puts(apply((x) { 1 }))\n}\n", "6:8")
+    expect_err(c, compiler, stamp, "lambda-opt-uninferred-msg", "fn apply(f: fn(T | Nil): Int): Int {\n  f(nil)\n}\n\nfn main {\n  puts(apply((x) { 1 }))\n}\n", "error[E4003]: cannot infer type argument")
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

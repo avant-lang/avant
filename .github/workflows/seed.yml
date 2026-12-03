@@ -18,6 +18,19 @@
 # PR 48 seed log shows exclusive files interleaved in walk order).
 # The seed is pinned by its sha256. This job does not install Crystal.
 #
+# Beside the seed job, the pull request's first tier of instruments, each a
+# job of its own on its own runner, required and deterministic like the
+# suite (CI judges correctness, never speed): the per-final parts of the
+# AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer passes
+# (tools/san-suite.sh through tools/instruments.sh), the checked verdicts
+# over the suite, the stress pass that keeps every object young through
+# its first 16 collections in three slices (tools/suite-modes.sh's age
+# steps), and the x86-64-v4 code under Intel SDE (tools/v4-pass.sh). Each
+# builds its own C' as the seed job does (.github/ci-build.sh) and uploads
+# its output when it fails. The LangArena programs' steps of the sanitizer
+# and checked passes need the harness only a developer's checkout holds:
+# a final runs them (tools/wave-final.sh), these jobs say they did not.
+#
 # Runtime objects come from runtime/build.sh. `re2c` (the pinned static
 # build a release ships, tools/build-re2c.sh, in bin/re2c) compiles a string
 # literal at `re_compile`; computed patterns use the vendored PCRE2.
@@ -28,8 +41,8 @@ env:
   # The verify mode (the MIR verifier at stage final and LLVM's
   # verifier) for every compile CI makes.
   AVANT_VERIFY: "1"
-  AVANT_SEED_VERSION: v0.51.0
-  AVANT_SEED_SHA256: bb8133e44b4d829c55495359232d2fee26f94476e9dfe7b0b71f3dd694397791
+  AVANT_SEED_VERSION: v0.52.0
+  AVANT_SEED_SHA256: 5842c8ec691bf18bd4a229f2f58773e53b5812cafd05876536bff5bdcfc8126b
 
 "on":
   push:
@@ -37,6 +50,10 @@ env:
       - master
   pull_request:
 
+# Every action is pinned by the commit its release tag named (the tag in the
+# comment beside it): a tag moved upstream runs no new code in these jobs, one
+# of which builds the release asset. An update changes the two together
+# (tests/tools/ci-local.sh checks every `uses:` has both).
 permissions:
   contents: read
 
@@ -52,7 +69,7 @@ jobs:
       LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
       AVANT_ROOT: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Prefer non-Azure Ubuntu mirrors
         run: bash .github/setup-apt-mirrors.sh
@@ -76,7 +93,7 @@ jobs:
 
       - name: Cache LLVM 22.1.8
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -106,7 +123,7 @@ jobs:
       - name: Download ${{ env.AVANT_SEED_VERSION }} compiler
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/avant-seed.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o /tmp/avant-seed.tar.gz \
             "https://github.com/avant-lang/avant/releases/download/${AVANT_SEED_VERSION}/avant-linux-x86_64.tar.gz"
           echo "${AVANT_SEED_SHA256}  /tmp/avant-seed.tar.gz" | sha256sum -c -
           # Unpacked inside the checkout, as a developer's bin/vX: a seed
@@ -126,6 +143,12 @@ jobs:
           set -euo pipefail
           LETTERS_SEED="bin/${AVANT_SEED_VERSION}" sh tools/letters.sh b c-llvm
           ./bin/avant-c-llvm run examples/hello.av
+
+      # Which code this runner's suite tests: the level the test programs
+      # compile at and each vendored library's CPU path (hosted runners
+      # differ, some with AVX-512, some without).
+      - name: CPU paths
+        run: sh .github/cpu-paths.sh bin/avant-c-llvm
 
       - name: Native suite on C'
         env:
@@ -159,25 +182,419 @@ jobs:
           QEMU_LD_PREFIX="$RUNNER_TEMP/baseline-root" sh tools/isa-check.sh --run dist/avant-linux-x86_64
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: seed-archive
           path: |
             dist/avant-linux-x86_64.tar.gz
             dist/avant-linux-x86_64.tar.gz.sha256
 
+  # AddressSanitizer and LeakSanitizer: the runtime built instrumented, every test program linked
+  # against it (the suite, the run goldens' examples and fixtures), each
+  # report by site, the suppressions and expected failures of tests/san/.
+  address:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: AddressSanitizer and LeakSanitizer, the per-final steps
+        env:
+          INSTRUMENTS_JOBS: "4"
+        run: sh tools/instruments.sh ci-out address
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: address-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  # UndefinedBehaviorSanitizer: the runtime built instrumented, every test program linked
+  # against it (the suite, the run goldens' examples and fixtures), each
+  # report by site, the suppressions and expected failures of tests/san/.
+  undefined:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: UndefinedBehaviorSanitizer, the per-final steps
+        env:
+          INSTRUMENTS_JOBS: "4"
+        run: sh tools/instruments.sh ci-out undefined
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: undefined-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  # ThreadSanitizer over the test files that run tasks, the pool, the HTTP
+  # server's loops and the heap's threaded cells. Its runtime maps its
+  # shadow at fixed addresses, which a kernel's full mmap randomization
+  # (vm.mmap_rnd_bits 32 on the hosted images) can collide with: lowered
+  # first, as ThreadSanitizer's own notes ask.
+  thread:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: Lower the mmap randomization for ThreadSanitizer
+        run: |
+          if sudo sysctl -w vm.mmap_rnd_bits=28; then :
+          else echo "vm.mmap_rnd_bits stays $(cat /proc/sys/vm/mmap_rnd_bits 2> /dev/null || echo unreadable) (no sysctl here; the sanitizer re-runs itself without randomization when it must)"; fi
+
+      - name: ThreadSanitizer, the per-final steps
+        env:
+          INSTRUMENTS_JOBS: "4"
+        run: sh tools/instruments.sh ci-out thread
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thread-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  # The checked verdicts: every check an analysis leaves out made anyway
+  # (AVANT_CHECK_VERDICTS=1), the whole suite on C'; a test that fails or a
+  # program stopped by a verdict check is red.
+  checked:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The suite with the verdicts checked
+        env:
+          INSTRUMENTS_JOBS: "4"
+        run: sh tools/instruments.sh ci-out checked
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  # The stress pass that keeps every object young, and moved, through its
+  # first 16 collections (AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16): a
+  # runtime call that keeps an argument made several allocations before it
+  # without a handle reads a stale copy. The suite in three slices, one a
+  # job (tools/suite-modes.sh's age steps; the first job also runs the
+  # files that run alone).
+  stress-age-1:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The young-keeping stress pass, slice 1 of 3 and the files that run alone
+        env:
+          SUITE_MODES_STEPS: agex age1
+        run: sh tools/suite-modes.sh ci-out
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-age-1-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  stress-age-2:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The young-keeping stress pass, slice 2 of 3
+        env:
+          SUITE_MODES_STEPS: age2
+        run: sh tools/suite-modes.sh ci-out
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-age-2-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  stress-age-3:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The young-keeping stress pass, slice 3 of 3
+        env:
+          SUITE_MODES_STEPS: age3
+        run: sh tools/suite-modes.sh ci-out
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-age-3-output
+          path: ci-out
+          if-no-files-found: ignore
+
+  # The x86-64-v4 (AVX-512) code on a runner that may have none: the run
+  # goldens and the std tests compiled for --cpu=v4 and run under Intel SDE
+  # emulating a Sapphire Rapids CPU (tools/v4-pass.sh).
+  v4:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      LLVM_CONFIG: /opt/llvm-22.1.8/bin/llvm-config
+      AVANT_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
+        run: |
+          bash .github/setup-apt-mirrors.sh
+          bash .github/install-toolchain.sh
+
+      - name: Prepare the LLVM directory
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
+
+      - name: Cache LLVM 22.1.8
+        id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
+
+      - name: Install LLVM 22.1.8
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Cache Intel SDE 10.13.1
+        id: sde
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/intel-sde-10.13.1
+          key: sde-10.13.1-linux-x64-${{ hashFiles('.github/install-sde.sh') }}
+
+      - name: Install Intel SDE 10.13.1
+        if: steps.sde.outputs.cache-hit != 'true'
+        run: |
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/intel-sde-10.13.1
+          bash .github/install-sde.sh /opt/intel-sde-10.13.1
+
+      - name: The runtime, re2c, the seed, B and C'
+        run: bash .github/ci-build.sh
+
+      - name: The v4 code under Intel SDE
+        env:
+          V4_SDE: /opt/intel-sde-10.13.1/sde64
+        run: sh tools/instruments.sh ci-out v4
+
+      - name: Upload the output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v4-output
+          path: ci-out
+          if-no-files-found: ignore
+
   # The archive installed on a real ubuntu-24.04 runner (glibc 2.39, the
   # oldest supported runner): install.sh from the built archive, then the
-  # out-of-checkout smoke test on the installed compiler.
+  # out-of-checkout smoke test on the installed compiler, the packaged
+  # avant-bind included (with libclang 20 installed as a user would).
   install-check:
     needs: seed
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download the archive
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: seed-archive
           path: dist
@@ -189,4 +606,8 @@ jobs:
           echo "runner: $(. /etc/os-release && echo "$PRETTY_NAME"), $(getconf GNU_LIBC_VERSION)"
           SHELL=/bin/bash AVANT_INTERNAL_DOWNLOAD_BASE="file://$PWD/dist" bash install.sh < /dev/null
           grep -q '^# avant$' ~/.bashrc
-          sh tools/smoke.sh ~/.avant
+          # libclang 20, what the bundled avant-bind loads (the installer's
+          # own hint), so the packaged helper binds a header here: a helper
+          # that cannot load it fails the smoke test, never skips.
+          sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libclang1-20
+          SMOKE_REQUIRE_BIND=1 sh tools/smoke.sh ~/.avant

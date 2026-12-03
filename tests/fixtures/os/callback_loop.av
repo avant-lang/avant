@@ -1,0 +1,213 @@
+// A C library's own threads calling back into Avant, as nats.c's and
+// libvalkey's async delivery threads do (tests/fixtures/os/callback_loop.c):
+// each loop is a C thread Avant never started that waits in C between
+// callbacks (a short sleep, a condition wait, a poll on a pipe) and is
+// native there, then calls an allocating Avant callback with the context
+// it was given, many times, while the main thread allocates and collects.
+//
+//   loop 0  started before the program's first allocation: its context is
+//           C memory (there is no Avant value yet); it sleeps between
+//           callbacks
+//   loop 1  started after collections ran, with an Avant object as its
+//           context (pinned while C holds it): its callback stores into a
+//           Mutex the main thread reads, and every eighth one sends on a
+//           Channel a task drains; it waits on a condition variable
+//   loop 2  the same, waiting in poll(2) on a pipe the main thread writes
+//           to
+//   loop 3  six times over, beside loops 1 and 2: a thread that runs its
+//           callbacks, waits until a collection is requested, and exits
+//           while it is, without unregistering
+//
+// The main thread then stops every loop and joins it natively, and prints
+// what the callbacks built: the counts are fixed by the rounds, so the
+// output is the same on every run and in every collector mode.
+import std.sync
+
+lib fc {
+  struct ClTally {
+    calls: Int
+    sum: Int
+  }
+  fun cl_tally(id: Int32): Ptr(ClTally)
+  fun cl_start_c(f: fn(Ptr(ClTally), Int32): Int32, ctx: Ptr(ClTally), id: Int32, rounds: Int32, wait: Int32): Int32
+  fun cl_start_obj(f: fn(Shared, Int32): Int32, ctx: Shared, id: Int32, rounds: Int32, wait: Int32, exit_in_gc: Bool): Int32
+  fun cl_kick(id: Int32)
+  fun cl_done(id: Int32): Int32
+  fun cl_exited(id: Int32): Int32
+  fun cl_stop(id: Int32): Int
+  fun cl_saw_request(id: Int32): Int32
+  fun avant_gc_collect
+}
+
+const recent_n = 32
+
+class Book {
+  count: Int
+  bytes: Int
+  bad: Int
+  recent: Array(String)
+
+  fn initialize {
+    r: Array(String) = []
+    for i in 0..recent_n {
+      r.push("ev-init")
+    }
+    self.recent = r
+  }
+}
+
+class Shared {
+  book: sync.Mutex(Book)
+  ch: sync.Channel(String)
+
+  fn initialize {
+    self.book = sync.Mutex(Book).new(Book.new())
+    self.ch = sync.Channel(String).new(4)
+  }
+}
+
+// What an event's text is: its key and a tail of key % 7 letters.
+fn event_text(k: Int): String {
+  tail = "abcdefg"
+  "ev-${k}-" + tail[..k % 7]
+}
+
+// Loop 0's callback: C memory as its context.
+fn count_cb(t: Ptr(ClTally), k: Int32): Int32 {
+  s = "c-${k}"
+  a: Array(String) = []
+  a.push(s)
+  a.push(s + "-tail")
+  if a[1].size != s.size + 5 {
+    return -1000000
+  }
+  t.calls = t.calls + 1
+  t.sum = t.sum + s.size
+  s.size.to_i32()
+}
+
+// The callback of loops 1 to 3: an Avant object as its context.
+fn on_event(sh: Shared, k32: Int32): Int32 {
+  k = k32.to_i()
+  msg = event_text(k)
+  parts = msg.split("-")
+  ok = parts.size == 3 && parts[1] == "${k}"
+  sh.book.with((b) {
+    b.count = b.count + 1
+    b.bytes = b.bytes + msg.size
+    if !ok {
+      b.bad = b.bad + 1
+    }
+    b.recent[b.count % recent_n] = msg
+  })
+  if k % 8 == 0 {
+    if !sh.ch.send(msg) {
+      return -1000000
+    }
+  }
+  msg.size.to_i32()
+}
+
+// The main thread's own allocation: strings replaced in a kept array.
+fn churn(mine: Array(String), from: Int, n: Int): Int {
+  bad = 0
+  for r in from..from + n {
+    at = r % mine.size
+    if mine[at].size < 6 {
+      bad += 1
+    }
+    mine[at] = "main-${r}"
+  }
+  bad
+}
+
+// What the callbacks stored, read under the lock: every recent entry is
+// an event's text.
+fn read_book(sh: Shared): Int {
+  sh.book.with((b) {
+    bad = 0
+    for e in b.recent {
+      if e != "ev-init" {
+        ps = e.split("-")
+        if ps.size != 3 || e != event_text(ps[1].to_i() ?? -1) {
+          bad += 1
+        }
+      }
+    }
+    bad
+  })
+}
+
+fn main {
+  // Before the program's first allocation.
+  t = fc.cl_tally(0)
+  started = fc.cl_start_c(count_cb, t, 0, 3000, 0)
+  mine: Array(String) = []
+  for j in 0..2000 {
+    mine.push("main-init")
+  }
+  bad = churn(mine, 0, 20000)
+  for c in 0..3 {
+    fc.avant_gc_collect()
+    bad += churn(mine, c * 1000, 1000)
+  }
+  sh = Shared.new()
+  ch = sh.ch
+  drain = spawn {
+    n = 0
+    bytes = 0
+    while v = ch.recv() {
+      n += 1
+      bytes += v.size
+    }
+    "${n} messages, ${bytes} bytes"
+  }
+  book_bad = 0
+  sum1 = 0
+  sum2 = 0
+  sum3 = 0
+  saw = 0
+  pin(sh) {
+    // After collections ran.
+    started += fc.cl_start_obj(on_event, sh, 1, 2000, 1, false)
+    started += fc.cl_start_obj(on_event, sh, 2, 1000, 2, false)
+    r = 0
+    waves = 0
+    while fc.cl_done(0) == 0 || fc.cl_done(1) == 0 || fc.cl_done(2) == 0 || waves < 6 {
+      bad += churn(mine, r, 100)
+      r += 100
+      fc.cl_kick(1)
+      fc.cl_kick(2)
+      if r % 2000 == 0 {
+        fc.avant_gc_collect()
+        book_bad += read_book(sh)
+      }
+      if waves < 6 && r % 3000 == 0 {
+        // A thread that exits while a collection is requested: collect
+        // until it has.
+        started += fc.cl_start_obj(on_event, sh, 3, 100, 0, true)
+        while fc.cl_exited(3) == 0 {
+          bad += churn(mine, r, 50)
+          fc.avant_gc_collect()
+        }
+        sum3 += fc.cl_stop(3)
+        saw += fc.cl_saw_request(3).to_i()
+        waves += 1
+      }
+    }
+    sum1 = fc.cl_stop(1)
+    sum2 = fc.cl_stop(2)
+  }
+  sum0 = fc.cl_stop(0)
+  sh.ch.close()
+  drained = drain.join() ?? "the drain trapped"
+  book_bad += read_book(sh)
+  totals = sh.book.with((b) { "${b.count} events, ${b.bytes} bytes, ${b.bad} bad" })
+  puts("started: ${started == 0}")
+  puts("main bad: ${bad}")
+  puts("loop 0 (C context): ${t.calls} calls, sum ${t.sum}, returned ${sum0}")
+  puts("loops 1 and 2: returned ${sum1} and ${sum2}")
+  puts("loop 3: returned ${sum3}; exited while a collection was requested: ${saw} of 6")
+  puts("book: ${totals}; read bad ${book_bad}")
+  puts("channel: ${drained}")
+}

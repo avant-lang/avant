@@ -28,6 +28,8 @@
 /* avant_io.c's, for this object. */
 char *avant_io_dup(const char *s, size_t n);
 FILE *avant_io_open_read(const char *path);
+FILE *avant_io_open_file(const char *path, const char *mode);
+int avant_io_write_all(FILE *f, const char *p, size_t n);
 int avant_io_list_names(const char *path, char ***out, int32_t *np);
 void *avant_io_names_array(char **names, int32_t n);
 char **avant_io_build_argv(const char *path, void *args);
@@ -79,11 +81,13 @@ char *avant_sys_read_line(avant_int handle) {
       fflush(stdout);
     }
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   errno = 0;
   n = getline(&g_line, &g_line_cap, f);
   e = n < 0 && ferror(f) ? (errno ? errno : EIO) : 0;
   avant_gc_native_end();
+  avant_task_run_take();
   if (n < 0) {
     g_sys_errno = e;
     return NULL;
@@ -105,9 +109,24 @@ char *avant_sys_read_line(avant_int handle) {
 /* file_open: the reader of a file (a directory is EISDIR), or 0 with
  * avant_sys_more_errno() telling why. */
 avant_int avant_sys_open(const char *path) {
-  FILE *f = avant_io_open_read(path ? path : "");
+  /* The open is native, the task's run given back (a FIFO's open waits
+   * for its writer): the path is copied into C memory first. */
+  char *cpath = strdup(path ? path : "");
+  FILE *f;
+  int e;
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return 0;
+  }
+  avant_task_run_give();
+  avant_gc_native_begin();
+  f = avant_io_open_read(cpath);
+  e = errno;
+  avant_gc_native_end();
+  avant_task_run_take();
+  free(cpath);
   if (!f) {
-    g_sys_errno = errno;
+    g_sys_errno = e;
     return 0;
   }
   g_sys_errno = 0;
@@ -186,8 +205,12 @@ avant_int avant_sys_env_set(const char *name, const char *value) {
     g_sys_errno = EINVAL;
     return -1;
   }
-  if (setenv(name, value ? value : "", 1) != 0) {
-    g_sys_errno = errno;
+  avant_gc_lock(&avant_env_mu);
+  int rc = setenv(name, value ? value : "", 1);
+  int e = errno;
+  pthread_mutex_unlock(&avant_env_mu);
+  if (rc != 0) {
+    g_sys_errno = e;
     return -1;
   }
   g_sys_errno = 0;
@@ -217,19 +240,44 @@ avant_int avant_sys_append(const char *path, const char *body) {
     g_sys_errno = EFBIG;
     return -1;
   }
-  f = fopen(path ? path : "", "ab");
-  if (!f) {
-    g_sys_errno = errno;
-    return -1;
-  }
-  if (n && fwrite(body, 1, n, f) != n) {
-    g_sys_errno = errno ? errno : EIO;
-    fclose(f);
-    return -1;
-  }
-  if (fclose(f) != 0) {
-    g_sys_errno = errno;
-    return -1;
+  /* The open, the writes and the close are native, the task's run given
+   * back (a FIFO's open waits for its reader, a full pipe's write for it
+   * to read): the path is copied and the body pinned first, as
+   * avant_sys_write does. */
+  {
+    char *cpath = strdup(path ? path : "");
+    int e = 0;
+    int bad = 0;
+    if (!cpath) {
+      g_sys_errno = ENOMEM;
+      return -1;
+    }
+    avant_pin((void *)body);
+    avant_task_run_give();
+    avant_gc_native_begin();
+    f = avant_io_open_file(cpath, "ab");
+    if (!f) {
+      bad = 1;
+      e = errno;
+    } else {
+      errno = 0;
+      if (avant_io_write_all(f, body, n) != 0) {
+        bad = 1;
+        e = errno;
+        fclose(f);
+      } else if (fclose(f) != 0) {
+        bad = 1;
+        e = errno;
+      }
+    }
+    avant_gc_native_end();
+    avant_task_run_take();
+    avant_unpin((void *)body);
+    free(cpath);
+    if (bad) {
+      g_sys_errno = e;
+      return -1;
+    }
   }
   g_sys_errno = 0;
   return (avant_int)n;
@@ -310,7 +358,18 @@ static int walk_dir(WalkList *w, const char *root, const char *rel) {
       err = ENAMETOOLONG;
       break;
     }
-    if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+    /* An entry that cannot be looked at fails the walk: passing over it
+     * would leave out a directory's names with no error. One removed
+     * since the listing (ENOENT) holds nothing to walk; an interrupted
+     * look is made again. */
+    int r;
+    while ((r = lstat(full, &st)) != 0 && errno == EINTR) {
+    }
+    if (r != 0) {
+      if (errno != ENOENT) {
+        err = errno;
+      }
+    } else if (S_ISDIR(st.st_mode)) {
       err = walk_dir(w, root, sub);
     }
   }
@@ -332,9 +391,11 @@ void *avant_sys_walk(const char *path) {
     g_sys_errno = ENOMEM;
     return NULL;
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   err = walk_dir(&w, root, "");
   avant_gc_native_end();
+  avant_task_run_take();
   free(root);
   g_sys_errno = err;
   if (err) {
@@ -387,13 +448,21 @@ typedef struct {
   size_t n;
   size_t cap;
   int big;
+  int err;
 } CapBuf;
 
+/* One read of the child's output: 1 to go on, 0 at its end; a read that
+ * fails (but for an interrupted or empty one) ends it too, its errno in
+ * b->err, so the capture is an error and never a shorter output. */
 static int cap_read(int fd, CapBuf *b) {
   char chunk[65536];
   ssize_t got = read(fd, chunk, sizeof chunk);
   if (got < 0) {
-    return errno == EINTR || errno == EAGAIN ? 1 : 0;
+    if (errno == EINTR || errno == EAGAIN) {
+      return 1;
+    }
+    b->err = errno;
+    return 0;
   }
   if (got == 0) {
     return 0;
@@ -440,8 +509,10 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   sigset_t pending;
   sigset_t start_mask;
   int had_pipe;
+  int poll_err = 0;
   int i;
   memset(bufs, 0, sizeof bufs);
+  fds[0] = fds[1] = in_p[0] = in_p[1] = out_p[0] = out_p[1] = err_p[0] = err_p[1] = -1;
   cap_free();
   g_sys_errno = 0;
   g_sys_signal = 0;
@@ -460,9 +531,18 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0 || pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0) {
-    /* The descriptors opened so far stay with the process: rare enough
-     * (EMFILE) that the leak of up to six descriptors is accepted. */
-    g_sys_errno = errno;
+    /* The pipes made before the one that failed (out of descriptors:
+     * EMFILE, ENFILE) are closed, so a program that tries again does not
+     * run out for good. */
+    int e = errno;
+    int *all[4] = {fds, in_p, out_p, err_p};
+    for (i = 0; i < 4; i++) {
+      if (all[i][0] >= 0) {
+        close(all[i][0]);
+        close(all[i][1]);
+      }
+    }
+    g_sys_errno = e;
     avant_io_free_argv(argv);
     free(in_c);
     return -1;
@@ -515,7 +595,9 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   sigpending(&pending);
   had_pipe = sigismember(&pending, SIGPIPE);
   pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
-  /* The pipes and the process wait are native: C memory only. */
+  /* The pipes and the process wait are native: C memory only, the
+   * task's run given back. */
+  avant_task_run_give();
   avant_gc_native_begin();
   for (;;) {
     got = read(fds[0], msg, sizeof msg);
@@ -563,6 +645,10 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
         if (errno == EINTR) {
           continue;
         }
+        /* The output cannot be read (the kernel's memory for the poll):
+         * the capture fails with that reason, not with the child's end
+         * that closing its pipes brings (a SIGPIPE). */
+        poll_err = errno;
         break;
       }
       if (at_out >= 0 && pf[at_out].revents) {
@@ -606,6 +692,7 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   }
   avant_gc_native_end();
   avant_io_wait_child(0);
+  avant_task_run_take();
   if (!had_pipe) {
     struct timespec zero = {0, 0};
     sigpending(&pending);
@@ -628,6 +715,11 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   if (st == -1) {
     cap_free();
     g_sys_errno = ECHILD;
+    return -1;
+  }
+  if (poll_err || bufs[0].err || bufs[1].err) {
+    cap_free();
+    g_sys_errno = poll_err ? poll_err : bufs[0].err ? bufs[0].err : bufs[1].err;
     return -1;
   }
   if (bufs[0].big || bufs[1].big) {

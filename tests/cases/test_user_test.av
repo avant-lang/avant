@@ -2,6 +2,45 @@ import harness
 import std.fs
 import std.process
 
+// The first `n` CPUs this process may use, from its own affinity mask
+// (`Cpus_allowed_list` in /proc/self/status), as a list `taskset -c` takes
+// ("5" or "4,5,6,7"); "" when the mask holds fewer than `n` CPUs or cannot
+// be read. A fixed number such as CPU 0 is not in every mask: a container's
+// cpuset or a run pinned to other CPUs excludes it, and `taskset` then
+// fails for that reason alone.
+fn ut_allowed_cpus(n: Int): String {
+  out = ""
+  got = 0
+  if st = fs.read("/proc/self/status") {
+    for line in st.split("\n") {
+      if line.starts_with("Cpus_allowed_list:") {
+        list = line["Cpus_allowed_list:".size..line.size].strip()
+        for part in list.split(",") {
+          bounds = part.split("-")
+          lo = bounds[0].to_i() ?? -1
+          hi = lo
+          if bounds.size > 1 {
+            hi = bounds[1].to_i() ?? -1
+          }
+          k = lo
+          while lo >= 0 && k <= hi && got < n {
+            if got > 0 {
+              out = out + ","
+            }
+            out = out + "${k}"
+            got += 1
+            k += 1
+          }
+        }
+      }
+    }
+  }
+  if got < n {
+    return ""
+  }
+  out
+}
+
 fn ut_quote(s: String): String {
   b = Buf.new()
   b.push_str("'")
@@ -89,11 +128,11 @@ fn listed_line(lines: Array(String), want: String): Bool {
 fn ut_fill(template: String, dir: String): String {
   parts = template.split("DIR")
   b = Buf.new()
-  for i in 0..parts.size {
+  for i, part in parts {
     if i > 0 {
       b.push_str(dir)
     }
-    b.push_str(parts[i])
+    b.push_str(part)
   }
   b.to_s()
 }
@@ -207,9 +246,7 @@ fn test_user_test(c: Checks) {
     _ = fs.write("${root}/failcheck/tests/test_pass.av", "import std.testing\n\nfn main {\n  t = testing.Test.new()\n  t.check(true, \"true holds\")\n  puts(\"done\")\n}\n")
     failcheck_names = ["void", "zero", "task"]
     failcheck_fails = ["one is two", "one is two", "fails on a task"]
-    i = 0
-    while i < failcheck_names.size {
-      nm = failcheck_names[i]
+    for i, nm in failcheck_names {
       d_rc = "${root}/failcheck-${nm}.rc"
       d_log = "${root}/failcheck-${nm}.log"
       d_sh = "#!/bin/sh\ncd ${ut_quote(root)}/failcheck && ${ut_quote(compiler)} test tests/test_${nm}.av --junit ${ut_quote(root)}/failcheck-${nm}.xml > ${ut_quote(d_log)} 2>&1; echo $? > ${ut_quote(d_rc)}\n"
@@ -225,7 +262,6 @@ fn test_user_test(c: Checks) {
         d_xml = t
       }
       c.expect(ut_has(d_xml, "failures=\"1\""), "failed check: the JUnit report counts tests/test_${nm}.av as a failure")
-      i += 1
     }
     // The test walk does not follow a symbolic link to a directory: one
     // leading out of the tree (its test would fail) and one back into it
@@ -420,12 +456,49 @@ fn test_user_test(c: Checks) {
     c.expect(ut_has(ctlchar_got, ctlchar_text.to_s()), "control characters: the failure's text is the file's output, each byte XML cannot carry as \\xNN")
     c.expect(ut_has(ctlchar_got, "case named \\x1b[1m bold\n"), "control characters: a check's name with a control character is written with \\xNN")
 
+    // What each file's processes used (wait4) is in the JUnit report, as
+    // properties of the file's first suite, and in one line of the run's
+    // report: a file whose CPU grows shows even when the suite's wall
+    // falls. The fixture's test process waits for a shell that spins for a
+    // while, so its CPU counts what its children used.
+    mkdir_p("${root}/usage/tests")
+    _ = fs.write("${root}/usage/avant.toml", "[package]\nname = \"usage\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/usage/tests/test_spin.av", "import std.testing\nimport std.process\n\nfn main: Int {\n  t = testing.Test.new()\n  args: Array(String) = []\n  args.push(\"-c\")\n  args.push(\"i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done\")\n  t.check((process.run(\"/bin/sh\", args) ?? -1) == 0, \"spun\")\n  t.finish()\n}\n")
+    usage_rc = "${root}/usage.rc"
+    usage_sh = "#!/bin/sh\ncd ${ut_quote(root)}/usage && ${ut_quote(compiler)} test --junit ${ut_quote(root)}/usage.xml > ${ut_quote(root)}/usage.log 2>&1; echo $? > ${ut_quote(usage_rc)}\n"
+    c.eq_int(ut_sh(usage_sh, usage_rc), 0, "usage: the run passes")
+    usage_py = "import sys, xml.etree.ElementTree as E\np = {}\nfor q in E.parse(sys.argv[1]).iter('property'):\n  p[q.get('name')] = q.get('value')\nok = p.get('avant.file') == 'tests/test_spin.av' and float(p.get('avant.cpu_user_s', 0)) + float(p.get('avant.cpu_sys_s', 0)) >= 0.1 and p.get('avant.processes') == '2' and float(p.get('avant.wall_s', 0)) > 0 and int(p.get('avant.max_rss_kb', 0)) > 0 and 0 < float(p.get('avant.compile_cpu_s', 0)) < float(p.get('avant.cpu_user_s', 0)) + float(p.get('avant.cpu_sys_s', 0))\nsys.stdout.write(('ok ' if ok else 'bad ') + repr(sorted(p.items())))\n"
+    _ = fs.write("${root}/usage.py", usage_py)
+    usage_prc = "${root}/usage-parse.rc"
+    usage_psh = "#!/bin/sh\npython3 -I ${ut_quote(root)}/usage.py ${ut_quote(root)}/usage.xml > ${ut_quote(root)}/usage-parse.out 2>&1; echo $? > ${ut_quote(usage_prc)}\n"
+    c.eq_int(ut_sh(usage_psh, usage_prc), 0, "usage: the report parses")
+    usage_got = fs.read("${root}/usage-parse.out") ?? ""
+    c.expect(usage_got.starts_with("ok "), "usage: the file's properties name it, its CPU (its children's included, the compile's part), its largest resident set, its two processes and its wall: ${usage_got}")
+    usage_log = fs.read("${root}/usage.log") ?? ""
+    c.expect(ut_has(usage_log, "\ncpu: the test programs at --cpu=") && ut_has(usage_log, "; user ") && ut_has(usage_log, "; most: tests/test_spin.av "), "usage: the run's report says the level the test programs compiled at, the CPU and the file that used most: ${usage_log}")
+    c.expect(ut_has(fs.read("${root}/usage.xml") ?? "", "<!-- avant test: the test programs compiled for cpu="), "usage: the JUnit report says the level the test programs compiled at")
+
+    // The internal variables of a pass under an emulator: AVANT_TEST_CPU
+    // sets the level the test programs compile at, AVANT_TEST_WRAP the words
+    // every test process starts under; neither reaches the test process.
+    mkdir_p("${root}/wrap/tests")
+    _ = fs.write("${root}/wrap/avant.toml", "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/wrap/tests/test_wrapped.av", "import std.testing\nimport std.process\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check((process.env(\"WRAPPED_BY\") ?? \"\") == \"env\", \"started under the wrap\")\n  t.check((process.env(\"AVANT_TEST_WRAP\") ?? \"unset\") == \"unset\" && (process.env(\"AVANT_TEST_CPU\") ?? \"unset\") == \"unset\", \"the variables stay the runner's\")\n  t.finish()\n}\n")
+    wrap_rc = "${root}/wrap.rc"
+    wrap_sh = "#!/bin/sh\ncd ${ut_quote(root)}/wrap && AVANT_TEST_CPU=baseline AVANT_TEST_WRAP='/usr/bin/env WRAPPED_BY=env' ${ut_quote(compiler)} test --junit ${ut_quote(root)}/wrap.xml > ${ut_quote(root)}/wrap.log 2>&1; echo $? > ${ut_quote(wrap_rc)}\n"
+    c.eq_int(ut_sh(wrap_sh, wrap_rc), 0, "wrap: the test process ran under the wrap, without the variables")
+    wrap_log = fs.read("${root}/wrap.log") ?? ""
+    c.expect(ut_has(wrap_log, "\ncpu: the test programs at --cpu=baseline;"), "wrap: AVANT_TEST_CPU sets the level the test programs compile at: ${wrap_log}")
+    c.expect(ut_has(fs.read("${root}/wrap.xml") ?? "", "compiled for cpu=baseline"), "wrap: the JUnit report says that level")
+
     // A test file that hangs held the run until the job's own limit with
     // no line naming it. --file-limit (or AVANT_TEST_FILE_LIMIT) stops a
-    // test process that runs past it (TERM to its group, KILL five seconds
-    // later), fails its file with the limit in the FAIL line and the JUnit
-    // failure, and the runner names the processes running past the report
-    // interval meanwhile; a file that ends in time is not touched.
+    // test process whose tree has not moved for the limit (here, less than
+    // the stall time) or has used it in CPU time (TERM to its group, KILL
+    // five seconds later), fails its file with the reason in the FAIL line
+    // and the JUnit failure, and the runner names the processes running
+    // past the report interval meanwhile; a file that ends in time is not
+    // touched. The hung file sleeps: nothing of it moves.
     mkdir_p("${root}/hung/tests")
     _ = fs.write("${root}/hung/avant.toml", "[package]\nname = \"hung\"\nversion = \"0.1.0\"\n")
     _ = fs.write("${root}/hung/tests/test_hang.av", "import std.time\n\nfn main: Int {\n  time.sleep_ms(600000)\n  0\n}\n")
@@ -439,17 +512,32 @@ fn test_user_test(c: Checks) {
     c.eq_int(ut_sh(hang_sh, hang_rc), 0, "file limit: the runs end")
     hung_text = fs.read("${root}/hung.log") ?? ""
     c.eq_str((fs.read("${root}/hung-flag.rc") ?? "").strip(), "1", "file limit: a hung file fails the run")
-    c.expect(ut_has(hung_text, "FAIL tests/test_hang.av: ") && ut_has(hung_text, " timed out after 12 s (--file-limit)\n"), "file limit: the FAIL line names the file and the limit")
+    c.expect(ut_has(hung_text, "FAIL tests/test_hang.av: ") && ut_has(hung_text, " did not move for 12 s (--file-limit)\n"), "file limit: the FAIL line names the file and the limit")
     c.expect(ut_has(hung_text, "ok tests/test_quick.av\n"), "file limit: the file that ends in time passes")
     c.expect(ut_has(hung_text, "1 failed, 1 passed"), "file limit: the total counts the hung file once")
     c.expect(ut_has(hung_text, "avant test: still running, ") && ut_has(hung_text, "tests/test_hang.av ("), "file limit: the runner names the process still running")
     c.expect(ut_read_ms("${root}/hung-flag.secs") >= 0 && ut_read_ms("${root}/hung-flag.secs") < 120, "file limit: the run ends within the limit and the grace, not at the file's own end")
     hung_xml = fs.read("${root}/hung.xml") ?? ""
-    c.expect(ut_has(hung_xml, " timed out after 12 s (--file-limit)\">"), "file limit: the JUnit failure says how the file ended")
+    c.expect(ut_has(hung_xml, " did not move for 12 s (--file-limit)\">"), "file limit: the JUnit failure says how the file ended")
     c.eq_str((fs.read("${root}/hung-env.rc") ?? "").strip(), "1", "file limit: AVANT_TEST_FILE_LIMIT stops a hung file too")
-    c.expect(ut_has(fs.read("${root}/hung-env.log") ?? "", "FAIL tests/test_hang.av: ") && ut_has(fs.read("${root}/hung-env.log") ?? "", " timed out after 10 s (--file-limit)\n"), "file limit: the environment's limit is the one named")
+    c.expect(ut_has(fs.read("${root}/hung-env.log") ?? "", "FAIL tests/test_hang.av: ") && ut_has(fs.read("${root}/hung-env.log") ?? "", " did not move for 10 s (--file-limit)\n"), "file limit: the environment's limit is the one named")
     c.eq_str((fs.read("${root}/hung-bad.rc") ?? "").strip(), "1", "file limit: a limit that is not a number is an error")
     c.expect(ut_has(fs.read("${root}/hung-bad.log") ?? "", "--file-limit needs a number of seconds"), "file limit: the error says what it needs")
+
+    // A test whose child spins: the limit counts the CPU time of the test
+    // process's whole tree, so the child's is counted, and the file stops
+    // once the tree has used the limit; on a machine so loaded that the
+    // tree gets less than a quarter of a CPU, the clock's bound (four times
+    // the limit) stops it first, with its own words.
+    mkdir_p("${root}/spin/tests")
+    _ = fs.write("${root}/spin/avant.toml", "[package]\nname = \"spin\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${root}/spin/tests/test_spin.av", "import std.process\n\nfn main: Int {\n  _ = process.run(\"sh\", [\"-c\", \"while :; do :; done\"])\n  0\n}\n")
+    spin_rc = "${root}/spin.rc"
+    spin_sh = "#!/bin/sh\ncd ${ut_quote(root)}/spin || exit 9\n${clear_gc} ${ut_quote(compiler)} test --file-limit 6 > ${ut_quote(root)}/spin.log 2>&1; echo $? > ${ut_quote(root)}/spin-flag.rc\necho 0 > ${ut_quote(spin_rc)}\n"
+    c.eq_int(ut_sh(spin_sh, spin_rc), 0, "file limit: the spinning run ends")
+    spin_text = fs.read("${root}/spin.log") ?? ""
+    c.eq_str((fs.read("${root}/spin-flag.rc") ?? "").strip(), "1", "file limit: a spinning file fails the run")
+    c.expect(ut_has(spin_text, "FAIL tests/test_spin.av: the test process used 6 s of CPU time (--file-limit)\n") || ut_has(spin_text, "FAIL tests/test_spin.av: the test process timed out after 24 s, four times --file-limit\n"), "file limit: a spinning child's CPU time stops its test")
 
     // The slices of a run with --shard I/N --skip-exclusive and the run of
     // --only-exclusive together are every file once (the gate splits its
@@ -466,22 +554,22 @@ fn test_user_test(c: Checks) {
     part_rc = ["0", "0", "0", "0", "1", "1"]
     part_sh = Buf.new()
     part_sh.push_str("#!/bin/sh\ncd ${ut_quote(root)}/parts || exit 9\n")
-    for k in 0..part_flags.size {
-      part_sh.push_str("${ut_quote(compiler)} test ${part_flags[k]} > ${ut_quote(root)}/parts-${k}.log 2>&1; echo $? > ${ut_quote(root)}/parts-${k}.rc\n")
+    for k, part_flag in part_flags {
+      part_sh.push_str("${ut_quote(compiler)} test ${part_flag} > ${ut_quote(root)}/parts-${k}.log 2>&1; echo $? > ${ut_quote(root)}/parts-${k}.rc\n")
     }
     part_sh.push_str("echo 0 > ${ut_quote(root)}/parts.rc\n")
     c.eq_int(ut_sh(part_sh.to_s(), "${root}/parts.rc"), 0, "slices: the runs end")
-    for k in 0..part_flags.size {
+    for k, part_flag in part_flags {
       got: Array(String) = []
       for line in (fs.read("${root}/parts-${k}.log") ?? "").split("\n") {
         if line.size > 3 && line[..3] == "ok " {
           got.push(line)
         }
       }
-      c.eq_str((fs.read("${root}/parts-${k}.rc") ?? "").strip(), part_rc[k], "slices: ${part_flags[k]}: status ${part_rc[k]}")
-      c.eq_int(got.size, part_want[k].size, "slices: ${part_flags[k]}: how many files ran")
+      c.eq_str((fs.read("${root}/parts-${k}.rc") ?? "").strip(), part_rc[k], "slices: ${part_flag}: status ${part_rc[k]}")
+      c.eq_int(got.size, part_want[k].size, "slices: ${part_flag}: how many files ran")
       for wn in part_want[k] {
-        c.expect(listed_line(got, "ok tests/test_${wn}.av"), "slices: ${part_flags[k]}: tests/test_${wn}.av ran")
+        c.expect(listed_line(got, "ok tests/test_${wn}.av"), "slices: ${part_flag}: tests/test_${wn}.av ran")
       }
     }
 
@@ -624,12 +712,12 @@ fn test_user_test(c: Checks) {
     nm_want = ["alpha check", "inside gamma", "inside epsilon", "alpha check beta check"]
     nm_what = ["one check", "one t.test body", "one t.parallel body", "every name that contains the pattern"]
     all_names = ["alpha check", "beta check", "inside gamma", "inside delta", "inside epsilon", "inside zeta"]
-    for k in 0..nm_pats.size {
+    for k, nm_pat in nm_pats {
       nm_rc = "${nm_dir}/run-${k}.rc"
       nm_log = "${nm_dir}/run-${k}.log"
       nm_xml = "${nm_dir}/run-${k}.xml"
-      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} test tests/test_pick.av --name ${ut_quote(nm_pats[k])} --junit ${ut_quote(nm_xml)} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
-      c.eq_int(ut_sh(nm_sh, nm_rc), 0, "--name: --name ${nm_pats[k]} (${nm_what[k]}) passes")
+      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} test tests/test_pick.av --name ${ut_quote(nm_pat)} --junit ${ut_quote(nm_xml)} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
+      c.eq_int(ut_sh(nm_sh, nm_rc), 0, "--name: --name ${nm_pat} (${nm_what[k]}) passes")
       nm_text = fs.read(nm_log) ?? ""
       nm_report = fs.read(nm_xml) ?? ""
       wants = " ${nm_want[k]} "
@@ -646,9 +734,9 @@ fn test_user_test(c: Checks) {
           unlisted_ok = unlisted_ok && !ut_has(nm_report, "<testcase name=\"${nm}\"")
         }
       }
-      c.expect(shown && hidden, "--name: --name ${nm_pats[k]} runs ${nm_what[k]} and nothing else")
-      c.expect(listed_ok && unlisted_ok, "--name: --name ${nm_pats[k]}: the JUnit report lists only what ran")
-      c.expect(ut_has(nm_text, "ok tests/test_pick.av\n") && ut_has(nm_text, "0 failed, 1 passed\n"), "--name: --name ${nm_pats[k]}: the file is reported")
+      c.expect(shown && hidden, "--name: --name ${nm_pat} runs ${nm_what[k]} and nothing else")
+      c.expect(listed_ok && unlisted_ok, "--name: --name ${nm_pat}: the JUnit report lists only what ran")
+      c.expect(ut_has(nm_text, "ok tests/test_pick.av\n") && ut_has(nm_text, "0 failed, 1 passed\n"), "--name: --name ${nm_pat}: the file is reported")
     }
     // Several files: the one where nothing matches is not reported.
     nm_rc = "${nm_dir}/two.rc"
@@ -661,10 +749,10 @@ fn test_user_test(c: Checks) {
     nm_errs = ["test tests/test_pick.av --name nothing", "test --name nothing", "test tests/test_pick.av --name", "test tests/test_pick.av --name=", "test tests/test_pick.av --name alpha --name beta"]
     nm_err_want = ["--name nothing matches no check, test or parallel test in tests/test_pick.av\n", "--name nothing matches no check, test or parallel test in the 2 files: tests/test_other.av, tests/test_pick.av\n", "--name needs a pattern\n", "--name needs a pattern that is not empty\n", "--name is given twice\n"]
     nm_err_what = ["no match in the file", "no match in a walk", "--name without a pattern", "an empty pattern", "two --name flags"]
-    for k in 0..nm_errs.size {
+    for k, nm_err in nm_errs {
       nm_rc = "${nm_dir}/err-${k}.rc"
       nm_log = "${nm_dir}/err-${k}.log"
-      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} ${nm_errs[k]} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
+      nm_sh = "#!/bin/sh\ncd ${ut_quote(nm_dir)} && ${ut_quote(compiler)} ${nm_err} > ${ut_quote(nm_log)} 2>&1; echo $? > ${ut_quote(nm_rc)}\n"
       c.eq_int(ut_sh(nm_sh, nm_rc), 1, "--name: ${nm_err_what[k]} is an error")
       c.expect(ut_has(fs.read(nm_log) ?? "", nm_err_want[k]), "--name: ${nm_err_what[k]} says ${nm_err_want[k].strip()}")
     }
@@ -739,7 +827,7 @@ fn test_user_test(c: Checks) {
     c.expect(ms >= left_hi && ms >= right_hi, "exclusive file does not overlap other files")
 
     // --jobs defaults to the CPUs the process may
-    // use. Under `taskset -c 0` it is one, so the two files of a pair that
+    // use. Under `taskset` to one CPU (the first the mask allows) it is one, so the two files of a pair that
     // wait up to a second for each other run one after the other: the first
     // never sees the second start. (Before, it was the online processors,
     // and the two ran at once.)
@@ -750,10 +838,12 @@ fn test_user_test(c: Checks) {
     _ = fs.write("${one}/tests/test_a.av", ut_sub(ut_fill_name(ut_fill(pair, one), "a"), "OTHER", "b"))
     _ = fs.write("${one}/tests/test_b.av", ut_sub(ut_fill_name(ut_fill(pair, one), "b"), "OTHER", "a"))
     one_rc = "${root}/onecpu.rc"
-    one_sh = "#!/bin/sh\ncd ${ut_quote(one)} && /usr/bin/taskset -c 0 ${ut_quote(compiler)} test > ${ut_quote(root)}/onecpu.log 2>&1; echo $? > ${ut_quote(one_rc)}\n"
-    c.eq_int(ut_sh(one_sh, one_rc), 0, "the pair under taskset -c 0 exits 0")
+    one_cpu = ut_allowed_cpus(1)
+    c.expect(one_cpu.size > 0, "the process's affinity mask names a CPU")
+    one_sh = "#!/bin/sh\ncd ${ut_quote(one)} && /usr/bin/taskset -c ${one_cpu} ${ut_quote(compiler)} test > ${ut_quote(root)}/onecpu.log 2>&1; echo $? > ${ut_quote(one_rc)}\n"
+    c.eq_int(ut_sh(one_sh, one_rc), 0, "the pair under taskset to one CPU exits 0")
     c.expect(fs.exists("${one}/a.start") && fs.exists("${one}/b.start"), "both files of the pair ran")
-    c.expect(!(fs.exists("${one}/a.met") && fs.exists("${one}/b.met")), "under taskset -c 0 the default --jobs is 1: the pair ran one after the other")
+    c.expect(!(fs.exists("${one}/a.met") && fs.exists("${one}/b.met")), "under taskset to one CPU the default --jobs is 1: the pair ran one after the other")
 
     // [test] first: with one job, the listed file compiles and runs
     // before the next file compiles (no phase barrier), so its ok line
@@ -810,11 +900,11 @@ fn test_user_test(c: Checks) {
 fn ut_sub(template: String, key: String, val: String): String {
   parts = template.split(key)
   b = Buf.new()
-  for i in 0..parts.size {
+  for i, part in parts {
     if i > 0 {
       b.push_str(val)
     }
-    b.push_str(parts[i])
+    b.push_str(part)
   }
   b.to_s()
 }
@@ -822,11 +912,11 @@ fn ut_sub(template: String, key: String, val: String): String {
 fn ut_fill_name(template: String, name: String): String {
   parts = template.split("NAME")
   b = Buf.new()
-  for i in 0..parts.size {
+  for i, part in parts {
     if i > 0 {
       b.push_str(name)
     }
-    b.push_str(parts[i])
+    b.push_str(part)
   }
   b.to_s()
 }

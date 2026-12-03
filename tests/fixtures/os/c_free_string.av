@@ -1,0 +1,19 @@
+// A String a C function returns is the program's own copy (the C
+// boundary copies it on the way in), so handing it back to C's free
+// frees memory C never allocated: the C library ends the program
+// (SIGABRT, "free(): invalid pointer" or the like), and the address
+// runtime names the bad free. Memory C hands over to be freed is bound
+// as a Ptr, never a String; nothing refuses the String form yet. Run by
+// tests/cases/test_os_faults.av, which checks how the program ends.
+
+lib libc {
+  fun strdup(s: String): String
+  fun free(s: String)
+}
+
+fn main {
+  s = libc.strdup("handed back")
+  puts("copied: ${s}")
+  libc.free(s)
+  puts("not reached")
+}

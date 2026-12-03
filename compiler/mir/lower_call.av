@@ -37,16 +37,14 @@ pub fn mir_other_builtin(name: String): Bool {
 // switch.
 pub fn (lw: MirLower) lower_args(args: Array(Expr)): Array(MOperand) {
   out: Array(MOperand) = []
-  i = 0
-  while i < args.size {
-    o = lw.lower_expr(args[i])
+  for i, arg in args {
+    o = lw.lower_expr(arg)
     j = i + 1
     while j < args.size {
       o = lw.snap(o, args[j])
       j += 1
     }
     out.push(o)
-    i += 1
   }
   out
 }
@@ -244,12 +242,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     return lw.lower_out_str(lw.lw_b.str_const(""), c == "puts", 3)
   }
   if (c == "print" || c == "eputs" || c == "eprint") && e.args.size == 1 {
-    how = 0
-    if c == "eputs" {
-      how = 3
-    } else if c == "eprint" {
-      how = 2
-    }
+    how = if c == "eputs" { 3 } else if c == "eprint" { 2 } else { 0 }
     return lw.lower_out(e.args[0], how, e.loc)
   }
   if c == "exit" && e.args.size == 1 && !e.indirect {
@@ -262,10 +255,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
   if c == "now_ms" || c == "now_us" {
     lw.at(e.loc)
     none: Array(MOperand) = []
-    unit = "ms"
-    if c == "now_us" {
-      unit = "us"
-    }
+    unit = if c == "now_us" { "us" } else { "ms" }
     return lw.call_to(mt_i64, "avant_clock_${unit}", none)
   }
   if mir_str_builtin_arity(c) == e.args.size {
@@ -316,16 +306,16 @@ pub fn (lw: MirLower) lower_puts(arg: Expr, unsigned: Bool, loc: Location): MOpe
   }
   lw.at(loc)
   if !unsigned && ty == mt_f64 {
-    b.call(-1, "avant_puts_f64", lw.one(v))
+    b.call(-1, "avant_puts_f64", [v])
     return b.c_i32(0)
   }
   if !unsigned && ty == mt_str {
-    b.call(-1, "avant_puts_str", lw.one(v))
+    b.call(-1, "avant_puts_str", [v])
     return b.c_i32(0)
   }
   if !unsigned && ty == mt_bool {
     w = lw.tmp(mt_i32, b.rv_cast(v, mt_i32))
-    b.call(-1, "avant_puts_bool", lw.one(w))
+    b.call(-1, "avant_puts_bool", [w])
     return b.c_i32(0)
   }
   if unsigned || ty == mt_u32 || ty == mt_u64 {
@@ -336,13 +326,13 @@ pub fn (lw: MirLower) lower_puts(arg: Expr, unsigned: Bool, loc: Location): MOpe
     if ty != mt_u64 {
       v = lw.tmp(mt_u64, b.rv_cast(v, mt_u64))
     }
-    b.call(-1, "avant_puts_u64", lw.one(v))
+    b.call(-1, "avant_puts_u64", [v])
     return b.c_i32(0)
   }
   if ty != mt_i64 {
     v = lw.tmp(mt_i64, b.rv_cast(v, mt_i64))
   }
-  b.call(-1, "avant_puts_i64", lw.one(v))
+  b.call(-1, "avant_puts_i64", [v])
   b.c_i32(0)
 }
 
@@ -386,7 +376,7 @@ pub fn (lw: MirLower) lower_out(arg: Expr, how: Int, loc: Location): MOperand {
 pub fn (lw: MirLower) lower_out_str(v: MOperand, puts: Bool, how: Int): MOperand {
   b = lw.lw_b
   if puts {
-    b.call(-1, "avant_puts_str", lw.one(v))
+    b.call(-1, "avant_puts_str", [v])
     return b.c_i32(0)
   }
   args: Array(MOperand) = []
@@ -409,7 +399,7 @@ pub fn (lw: MirLower) lower_exit(e: Expr): MOperand {
     v = lw.tmp(mt_int, b.rv_cast(v, mt_int))
   }
   st = lw.exit_status(v, e.loc)
-  b.call(-1, "avant_exit", lw.one(st))
+  b.call(-1, "avant_exit", [st])
   b.unreachable()
   b.c_i32(0)
 }
@@ -423,7 +413,7 @@ pub fn (lw: MirLower) lower_panic(e: Expr): MOperand {
     return b.c_i32(0)
   }
   lw.at(e.loc)
-  b.call(-1, "avant_trap_expect", lw.one(v))
+  b.call(-1, "avant_trap_expect", [v])
   b.unreachable()
   b.c_i32(0)
 }
@@ -573,20 +563,11 @@ pub fn (lw: MirLower) member(obj: Expr, ot: Ty, name: String, e: Expr): MOperand
     if op.size > 0 {
       // One LLVM operation on the value's bits (64 or 32 of them); the
       // count as an Int.
-      w = mt_i64
-      if from == mt_i32 || from == mt_u32 {
-        w = mt_i32
-      }
-      x = v
-      if from != w {
-        x = lw.tmp(w, b.rv_cast(v, w))
-      }
+      w = if from == mt_i32 || from == mt_u32 { mt_i32 } else { mt_i64 }
+      x = if from != w { lw.tmp(w, b.rv_cast(v, w)) } else { v }
       args: Array(MOperand) = []
       args.push(x)
-      wn = "i64"
-      if w == mt_i32 {
-        wn = "i32"
-      }
+      wn = if w == mt_i32 { "i32" } else { "i64" }
       r = lw.call_to(w, "avant_bits_${op}_${wn}", args)
       if w == mt_i64 {
         return r
@@ -609,9 +590,9 @@ pub fn (lw: MirLower) int_abs(ty: Int, v: MOperand, loc: Location): MOperand {
   join = b.block()
   b.branch(c, neg, join)
   b.at(neg)
-  min = lw.int_const(ty, 0 - 2147483647 - 1)
+  min = lw.int_const(ty, -2147483647 - 1)
   if ty == mt_i64 {
-    min = lw.int_const(ty, 0 - 9223372036854775807 - 1)
+    min = lw.int_const(ty, -9223372036854775807 - 1)
   }
   is_min = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(d), min))
   ok = lw.trap_open(is_min, true)
@@ -662,7 +643,7 @@ pub fn (lw: MirLower) int_convert(v: MOperand, from: Int, to: Int, loc: Location
   if mir_int_signed(from) {
     c0 = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), lw.int_const(from, 0)))
     if to == mt_i32 {
-      lo = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), b.c_i64(0 - 2147483648)))
+      lo = lw.tmp(mt_bool, b.rv_cmp(mop_ge, b.copy_local(x), b.c_i64(-2147483648)))
       hi = lw.tmp(mt_bool, b.rv_cmp(mop_le, b.copy_local(x), b.c_i64(2147483647)))
       inside = lw.tmp(mt_bool, b.rv_bin(mop_and, lo, hi))
     } else if to == mt_u32 && from == mt_i64 {
@@ -684,7 +665,7 @@ pub fn (lw: MirLower) int_convert(v: MOperand, from: Int, to: Int, loc: Location
     wide = lw.tmp(mt_i64, b.rv_cast(b.copy_local(x), mt_i64))
   }
   kind = 16 + mir_convert_code(from) * 4 + mir_convert_code(to)
-  lw.trap_close(ok, "avant_trap_convert", lw.two(wide, b.c_i32(kind)), loc)
+  lw.trap_close(ok, "avant_trap_convert", [wide, b.c_i32(kind)], loc)
   lw.tmp(to, b.rv_cast(b.copy_local(x), to))
 }
 
@@ -702,7 +683,7 @@ pub fn (lw: MirLower) f64_to_i32(v: MOperand, loc: Location): MOperand {
   c2 = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(x), hi))
   inside = lw.tmp(mt_bool, b.rv_bin(mop_and, c1, c2))
   ok = lw.trap_open(inside, false)
-  lw.trap_close(ok, "avant_trap_to_i", lw.one(b.copy_local(x)), loc)
+  lw.trap_close(ok, "avant_trap_to_i", [b.copy_local(x)], loc)
   lw.tmp(mt_int, b.rv_cast(b.copy_local(x), mt_int))
 }
 
@@ -710,10 +691,7 @@ pub fn (lw: MirLower) f64_to_i32(v: MOperand, loc: Location): MOperand {
 // enum's width.
 pub fn (lw: MirLower) enum_const(t: Ty, member: String): MOperand {
   idx = t.enum_index(member)
-  v = 0
-  if idx >= 0 {
-    v = t.enum_vals()[idx]
-  }
+  v = if idx >= 0 { t.enum_vals()[idx] } else { 0 }
   lw.lw_b.c_int(mir_enum_ty(t), v)
 }
 

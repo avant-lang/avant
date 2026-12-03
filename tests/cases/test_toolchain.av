@@ -173,16 +173,18 @@ fn test_toolchain(c: Checks) {
     open_sh = "${base}-open.sh"
     open_bin = "${base}-open.bin"
     // The pipe's writer stays open until the compile is done (a flag
-    // file), capped at 10 s so a regression cannot hang the suite: a
-    // compile that waits for its stdin takes the whole cap.
+    // file), capped at 10 s (more on a loaded machine: see load_factor) so a
+    // regression cannot hang the suite: a compile that waits for its stdin
+    // takes the whole cap.
+    factor = load_factor()
     open_flag = "${base}-open.done"
-    _ = fs.write(open_sh, "i=0; while [ ! -f '${open_flag}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done | { '${compiler}' compile '${src}' '${open_bin}' > /dev/null 2>&1; : > '${open_flag}'; }\n")
+    _ = fs.write(open_sh, "i=0; while [ ! -f '${open_flag}' ] && [ $i -lt ${100 * factor} ]; do sleep 0.1; i=$((i+1)); done | { '${compiler}' compile '${src}' '${open_bin}' > /dev/null 2>&1; : > '${open_flag}'; }\n")
     open_args: Array(String) = []
     open_args.push(open_sh)
     started = now_ms()
     _ = process.run("/bin/sh", open_args)
     c.expect(fs.exists(open_bin), "a compile with an open pipe as stdin finishes")
-    c.expect(now_ms() - started < 8000, "a compile does not wait for its stdin to close")
+    c.expect(now_ms() - started < 8000 * factor, "a compile does not wait for its stdin to close")
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

@@ -27,7 +27,7 @@
 #
 # Environment:
 #   GATE_SEED       seed directory holding avant (default: tools/letters.sh's,
-#                   bin/v0.51.0; `sh tools/letters.sh --print-seed`)
+#                   bin/v0.52.0; `sh tools/letters.sh --print-seed`)
 #   GATE_OUT        output directory (default results/gate-YYYYmmdd-HHMMSS);
 #                   keep it under results/ or outside the repository, since the
 #                   repository snapshot excludes only .git/ and results/
@@ -37,6 +37,16 @@
 #                   whether the two are byte-identical (a difference fails).
 #   GATE_SUITE_ENV  extra VAR=value words passed to both suites only (e.g.
 #                   a GC environment).
+#   GATE_CRASH_STACK  1 (default): every suite pass runs with
+#                   AVANT_CRASH_STACK=OUT/crash-L, so a program that a fault
+#                   or a stack overflow ends writes its record there (the
+#                   faulting address, its thread's stack, the functions on
+#                   it); a green pass's records are the suite's deliberate
+#                   crashes and are removed with it, a red pass keeps them
+#                   beside its log (a crash a gate meets once and a rerun
+#                   does not repeat is then still readable). The summary's
+#                   suite lines give each pass's count (crash-records=N).
+#                   0: not set.
 #   GATE_GC_ENV     unset (default): nothing more. VAR=value words of one GC
 #                   environment (e.g. AVANT_GC_VERIFY=1, AVANT_YOUNG_MB=1,
 #                   AVANT_NURSERY=0): one extra suite pass on C' under it,
@@ -146,7 +156,7 @@
 #
 # Output files in GATE_OUT (L is b and c-llvm, and c-llvm-gc, or one
 # c-llvm-gc-SLUG per environment of a list, under GATE_GC_ENV):
-# build-runtime.log,
+# build-runtime.log, exports.txt (tools/exports-count.sh's line),
 # build-L.log and time-build-L.txt; suite-L.log, junit-L.xml, time-L.txt;
 # {before,after}-L.{tmp,repo} snapshots and the new-/gone- differences;
 # readme-check.log, readme-links.log, contributing-check.log,
@@ -274,6 +284,13 @@ letters runtime > "$out/build-runtime.log" 2>&1 || { fail "runtime build failed 
 # libclang is missing, so the gate stops here with that reason rather
 # than in the suite.
 [ -x runtime/build/avant-bind ] || { fail "avant-bind was not built: $(grep 'skipped avant-bind' "$out/build-runtime.log" | tail -n 1 | sed 's/^runtime\/build.sh: //') (build-runtime.log)"; finish; }
+# The runtime object's global symbols against runtime/avant_rt.exports,
+# counted (tools/exports-count.sh): the build already stops on a difference,
+# and this puts what it checked in the summary.
+if [ -f runtime/build/avant_rt.o ] && [ -f runtime/avant_rt.exports ] && [ -f tools/exports-count.sh ]; then
+  if sh tools/exports-count.sh > "$out/exports.txt" 2>&1 < /dev/null; then echo "gate: $(tail -n 1 "$out/exports.txt")" | tee -a "$out/summary.txt"
+  else fail "avant_rt.o's globals differ from avant_rt.exports (exports.txt)"; finish; fi
+fi
 letters b > "$out/build-b.log" 2>&1 || { fail "B build failed (rc=$?)"; finish; }
 
 build_c() {
@@ -301,17 +318,36 @@ shard_split() {
 # suite_pass L COMPILER ENV: the suite on bin/avant-COMPILER with the
 # VAR=value words ENV, logged as L (suite-L.log, junit-L.xml, time-L.txt),
 # with the /tmp and repository snapshots around it (no litter).
+# crash_begin L: the pass's crash-record directory (GATE_CRASH_STACK), its
+# word for the pass's environment in $crash_env; crash_end L RC counts the
+# records and removes them from a green pass.
+crash_begin() {
+  crash_env=""
+  [ "${GATE_CRASH_STACK:-1}" = 1 ] || return 0
+  rm -rf "$out/crash-$1"; mkdir -p "$out/crash-$1" && crash_env="AVANT_CRASH_STACK=$out/crash-$1"
+}
+crash_end() {
+  [ -d "$out/crash-$1" ] || return 0
+  find "$out/crash-$1" -type f | wc -l | tr -d ' ' > "$out/crash-count-$1.txt"
+  [ "$2" -eq 0 ] && rm -rf "$out/crash-$1"
+  return 0
+}
 suite_pass() {
   rm -f "$out/junit-$1.xml" "$out/time-$1.txt"
   shard_split "$3"
+  crash_begin "$1"
   # shellcheck disable=SC2086 # pass_env holds VAR=value words
   lim=$(sh tools/suite-limit.sh $pass_env 2> "$out/limit-$1.txt") || { fail "suite limit for $1: $(cat "$out/limit-$1.txt")"; return; }
   echo "$lim" > "$out/limit-$1.txt"
   snap "$out/before-$1"
+  # The pass's own wall bound stays behind the runner's: avant test stops a
+  # file by its process tree's CPU time, by a stall, and at the latest at
+  # four times --file-limit on the clock, so a loaded machine finishes.
   # shellcheck disable=SC2086 # pass_env holds VAR=value words, pass_shard flags or nothing
-  env -u AVANT_BACKEND -u AVANT_COMPILER $pass_env timeout -k 10 "$((lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$2 test $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
+  env -u AVANT_BACKEND -u AVANT_COMPILER $pass_env $crash_env timeout -k 10 "$((4 * lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$2 test $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
   rc=$?
   echo "rc=$rc" >> "$out/suite-$1.log"
+  crash_end "$1" "$rc"
   [ $rc -eq 0 ] || fail "suite on $1 failed (rc=$rc)"
   snap "$out/after-$1"
   LC_ALL=C comm -13 "$out/before-$1.tmp" "$out/after-$1.tmp" > "$out/new-$1.tmp"
@@ -442,14 +478,19 @@ gc_pass() {
   rm -f "$out/junit-$1.xml" "$out/time-$1.txt"
   : > "$out/fails-$1.txt"
   shard_split "$2"
+  crash_begin "$1"
   # shellcheck disable=SC2086 # pass_env holds VAR=value words
   lim=$(sh tools/suite-limit.sh $pass_env 2> "$out/limit-$1.txt") || { echo "suite limit for $1: $(cat "$out/limit-$1.txt")" >> "$out/fails-$1.txt"; return; }
   echo "$lim" > "$out/limit-$1.txt"
   find . -path ./.git -prune -o -path ./results -prune -o -print | LC_ALL=C sort > "$out/before-$1.repo"
+  # The pass's own wall bound stays behind the runner's: avant test stops a
+  # file by its process tree's CPU time, by a stall, and at the latest at
+  # four times --file-limit on the clock, so a loaded machine finishes.
   # shellcheck disable=SC2086 # pass_env holds VAR=value words, pass_shard flags or nothing
-  env -u AVANT_BACKEND -u AVANT_COMPILER TMPDIR="$t" $pass_env timeout -k 10 "$((lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$C test --jobs "$3" $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
+  env -u AVANT_BACKEND -u AVANT_COMPILER TMPDIR="$t" $pass_env $crash_env timeout -k 10 "$((4 * lim + 120))" /usr/bin/time -p -o "$out/time-$1.txt" ./bin/avant-$C test --jobs "$3" $pass_shard --file-limit "$lim" --junit "$out/junit-$1.xml" > "$out/suite-$1.log" 2>&1 < /dev/null
   rc=$?
   echo "rc=$rc" >> "$out/suite-$1.log"
+  crash_end "$1" "$rc"
   [ $rc -eq 0 ] || echo "suite on $1 failed (rc=$rc)" >> "$out/fails-$1.txt"
   find "$t" -mindepth 1 | LC_ALL=C sort > "$out/new-$1.tmp"
   : > "$out/gone-$1.tmp"
@@ -559,7 +600,7 @@ ptimes() { [ -f "$1" ] && grep -E '^(real|user|sys) ' "$1" | tr '\n' ' '; }
     jf=$(grep -o 'failures="[0-9]*"' "$out/junit-$L.xml" 2>/dev/null | head -1)
     tag=$L
     case "$L" in "$C"-gc*) tag="$L ($(gc_env_of "$L"))" ;; esac
-    echo "suite $tag: $(grep -E 'failed, .* passed' "$out/suite-$L.log" | tail -1) $checks $jf $(ptimes "$out/time-$L.txt")$(grep -E '^rc=' "$out/suite-$L.log") new-tmp=$(wc -l < "$out/new-$L.tmp") gone-tmp=$(wc -l < "$out/gone-$L.tmp") new-repo=$(wc -l < "$out/new-$L.repo") gone-repo=$(wc -l < "$out/gone-$L.repo") limit=$(cat "$out/limit-$L.txt" 2>/dev/null)"
+    echo "suite $tag: $(grep -E 'failed, .* passed' "$out/suite-$L.log" | tail -1) $checks $jf $(ptimes "$out/time-$L.txt")$(grep -E '^rc=' "$out/suite-$L.log") new-tmp=$(wc -l < "$out/new-$L.tmp") gone-tmp=$(wc -l < "$out/gone-$L.tmp") new-repo=$(wc -l < "$out/new-$L.repo") gone-repo=$(wc -l < "$out/gone-$L.repo") limit=$(cat "$out/limit-$L.txt" 2>/dev/null)$([ -f "$out/crash-count-$L.txt" ] && echo " crash-records=$(cat "$out/crash-count-$L.txt")")"
   done
   # The longest suite pass by its own wall time: with the GC passes
   # overlapped, the one that bounds their wall (a pass's CPU time can be

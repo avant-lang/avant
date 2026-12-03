@@ -147,13 +147,20 @@ int64_t avant_llvm_init(void) {
      * with it, at every code layout (Brainfuck::Array 63 to 87 million
      * mispredictions down to 6 to 9 million, 27% faster), where the
      * chain placement's misses changed by a third with the loop's
-     * address. */
+     * address. The model's search grows faster than the square of a
+     * function's blocks, so a function of more than 4096 blocks keeps the
+     * chain placement: an array literal nested 990 levels deep (about
+     * 6,000 blocks in one function) took 13 s to compile with the model
+     * and 5 s without it. Below the limit nothing changes: the LangArena
+     * programs, the suite's programs and the compiler built --release
+     * have the same code with and without it (a limit of 2048 moved
+     * functions of the --release compiler). */
     {
-      static const char *const argv[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=5", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
-      static const char *const argv16[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=4", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
-      static const char *const argv64[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=6", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement"};
+      static const char *const argv[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=5", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=4096"};
+      static const char *const argv16[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=4", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=4096"};
+      static const char *const argv64[] = {"avant", "-x86-experimental-pref-innermost-loop-alignment=6", "-min-jump-table-entries=9", "-enable-ext-tsp-block-placement", "-ext-tsp-block-placement-max-blocks=4096"};
       int a = loop_align();
-      LLVMParseCommandLineOptions(4, a == 16 ? argv16 : a == 64 ? argv64 : argv, "avant");
+      LLVMParseCommandLineOptions(5, a == 16 ? argv16 : a == 64 ? argv64 : argv, "avant");
     }
     g_initialized = 1;
   }
@@ -199,6 +206,60 @@ int64_t avant_llvm_set_cpu(int64_t level) {
   }
   g_cpu = level;
   return 0;
+}
+
+/* The instrumentation of the code generated, for checking a program and
+ * the runtime together, never for shipping: set by
+ * avant_llvm_set_sanitize before a compile (the compiler's internal
+ * variable AVANT_CODE_SANITIZE, compiler/llvm/driver.av), read by
+ * finish_module. 0 none; 1 AddressSanitizer; 2 ThreadSanitizer; 3
+ * libFuzzer's feedback: SanitizerCoverage's inline 8-bit counters, its
+ * table of their functions and the comparison hooks, with
+ * AddressSanitizer. Every function the module defines gets the
+ * sanitizer's attribute (its pass instruments only those), and the
+ * sanitizer's passes run after the mode's pipeline, where clang runs
+ * them. The module text the emitter writes never sees it. */
+static int32_t g_sanitize = 0;
+
+/* The mode of the next compiles: "" none, "address", "thread" or
+ * "fuzzer". 0 ok, 1 an unknown mode. */
+int64_t avant_llvm_set_sanitize(const char *mode) {
+  static int coverage_options;
+  int32_t m;
+  if (!mode || !mode[0]) {
+    m = 0;
+  } else if (strcmp(mode, "address") == 0) {
+    m = 1;
+  } else if (strcmp(mode, "thread") == 0) {
+    m = 2;
+  } else if (strcmp(mode, "fuzzer") == 0) {
+    m = 3;
+  } else {
+    return 1;
+  }
+  if (m == 3 && !coverage_options) {
+    /* SanitizerCoverage reads its kind from LLVM's options, as clang's
+     * -fsanitize=fuzzer-no-link sets them. */
+    const char *argv[] = {"avant", "-sanitizer-coverage-level=3", "-sanitizer-coverage-inline-8bit-counters",
+                          "-sanitizer-coverage-pc-table", "-sanitizer-coverage-trace-compares"};
+    LLVMParseCommandLineOptions(5, argv, NULL);
+    coverage_options = 1;
+  }
+  g_sanitize = m;
+  return 0;
+}
+
+/* The sanitizer's attribute on every function the module defines. */
+static void sanitize_functions(LLVMModuleRef mod) {
+  const char *name = g_sanitize == 2 ? "sanitize_thread" : "sanitize_address";
+  unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMValueRef f;
+  for (f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
+    if (!LLVMIsDeclaration(f)) {
+      LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(ctx, kind, 0));
+    }
+  }
 }
 
 /* Every program records the level its code needs (a module that defines
@@ -353,6 +414,20 @@ static int32_t finish_module(LLVMModuleRef mod, const char *passes, int32_t leve
     LLVMDisposeTargetData(td);
   }
 
+  char *san_passes = NULL;
+  if (g_sanitize) {
+    static const char *after[] = {"", "asan", "tsan-module,function(tsan)", "sancov-module,asan"};
+    size_t n = (passes ? strlen(passes) : 0) + strlen(after[g_sanitize]) + 2;
+    san_passes = (char *)malloc(n);
+    if (!san_passes) {
+      set_error("", "out of memory");
+      LLVMDisposeTargetMachine(tm);
+      return AVANT_LLVM_PASSES;
+    }
+    snprintf(san_passes, n, "%s%s%s", passes ? passes : "", passes && passes[0] ? "," : "", after[g_sanitize]);
+    sanitize_functions(mod);
+    passes = san_passes;
+  }
   if (passes && passes[0]) {
     LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
     LLVMErrorRef err = LLVMRunPasses(mod, passes, tm, opts);
@@ -364,6 +439,7 @@ static int32_t finish_module(LLVMModuleRef mod, const char *passes, int32_t leve
       status = AVANT_LLVM_PASSES;
     }
   }
+  free(san_passes);
 
   if (status == AVANT_LLVM_OK) {
     place_functions(mod);

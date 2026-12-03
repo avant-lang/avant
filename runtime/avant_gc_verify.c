@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <execinfo.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -110,6 +111,138 @@ static inline void vb_clear(uint64_t *bits, void *start, uint16_t flag) {
   }
 }
 
+/* The verifier's lookups, with their common case in line. Every word the
+ * checks examine is classified by the general lookup (gc_is_heap_payload,
+ * gc_object_payload, avant_gc_heap.c): that judgement is what the checks
+ * rest on, and it is kept for every word. Nearly every word is the exact
+ * start of an object in a small-object block in use, and for such a word
+ * the general lookup's answer comes from its first tests alone, in this
+ * order: the word is 8-aligned, the header right before it lies inside
+ * the committed range, the header's granule has its start bit, the chunk
+ * is a small-object chunk and the block is in use. v_small_start makes
+ * those same tests on the same tables and nothing else; when all pass,
+ * gc_is_heap_payload would return 1 with that block (and no large header)
+ * and gc_object_payload would return the word itself, which is what the
+ * forms below return. The other common word, null or an address outside
+ * the heap (a static object), fails both of the general lookup's range
+ * tests, the header's and the address's, and it finds nothing: so do the
+ * forms below. When any other test fails the general function runs and
+ * answers, from its first test on (a clear start bit, a large or huge
+ * chunk, an address inside an object: all go there). So every word gets
+ * the general lookup's verdict, the same object, block and large header.
+ *
+ * The start bits read here are the ones the general lookup reads at the
+ * same moment: during the verifier's passes before and after a young
+ * collection's trace, the young blocks' words with the eager bits or-ed
+ * in (gc_verify_starts_eager), so an object the inline path allocated has
+ * its bit in both. The in-line form answers only when the bit is set; the
+ * general lookup's one effect (late_start: a sync, and a block's late bits
+ * built) comes only when the bit is clear, and then the general function
+ * runs and makes it. The checks that use these forms run inside a
+ * collection, every other thread stopped, so the plain loads here read
+ * what the general function's relaxed and acquire loads read. */
+static inline __attribute__((always_inline)) int v_small_start(const void *p, Block **ob) {
+  uintptr_t d = (uintptr_t)p - (uintptr_t)gc_heap.base;
+  uintptr_t off = d - sizeof(AvantHeader);
+  uint64_t g;
+  Block *b;
+  if (off >= gc_heap.committed) {
+    /* Null, a static or foreign address: neither the header's offset nor
+     * the address itself lies in the committed range, so the general
+     * lookup finds nothing (gc_is_heap_payload's range test, then
+     * gc_object_payload's). An address in the heap's first granule goes
+     * to the general lookup. */
+    return d >= gc_heap.committed ? 0 : -1;
+  }
+  if ((uintptr_t)p & (ALIGN - 1)) {
+    return -1;
+  }
+  g = off >> 3;
+  if (!((gc_heap.starts[g >> 6] >> (g & 63)) & 1ULL) || gc_heap.chunks[off >> CHUNK_SHIFT].kind != CHUNK_SMALL) {
+    return -1;
+  }
+  b = &gc_heap.blocks[off >> BLOCK_SHIFT];
+  if (!b->in_use) {
+    return -1;
+  }
+  *ob = b;
+  return 1;
+}
+
+/* gc_object_payload (P, NULL, NULL). */
+static inline __attribute__((always_inline)) void *v_object(void *p) {
+  Block *b;
+  int k = v_small_start(p, &b);
+  if (k >= 0) {
+    return k ? p : NULL;
+  }
+  return gc_object_payload(p, NULL, NULL);
+}
+
+/* gc_object_payload (P, OB, OL). */
+static inline __attribute__((always_inline)) void *v_object_at(void *p, Block **ob, AvantHeader **ol) {
+  Block *b;
+  int k = v_small_start(p, &b);
+  if (k > 0) {
+    *ob = b;
+    *ol = NULL;
+    return p;
+  }
+  if (k == 0) {
+    return NULL;
+  }
+  return gc_object_payload(p, ob, ol);
+}
+
+/* gc_is_heap_payload (P, OB, OL). */
+static inline __attribute__((always_inline)) int v_heap_payload(void *p, Block **ob, AvantHeader **ol) {
+  Block *b;
+  int k = v_small_start(p, &b);
+  if (k > 0) {
+    if (ob) {
+      *ob = b;
+    }
+    if (ol) {
+      *ol = NULL;
+    }
+    return 1;
+  }
+  if (k == 0) {
+    return 0;
+  }
+  return gc_is_heap_payload(p, ob, ol);
+}
+
+/* gc_work_push in line: the same list, growth and high-water mark. */
+static inline __attribute__((always_inline)) void v_work_push(void *p) {
+  if (__builtin_expect(gc_heap.work_n == gc_heap.work_cap, 0)) {
+    gc_work_push(p);
+    return;
+  }
+  gc_heap.work[gc_heap.work_n++] = p;
+  if (gc_heap.work_n > gc_heap.work_hw) {
+    gc_heap.work_hw = gc_heap.work_n;
+  }
+}
+
+/* The lists of objects a check walks after its trace (the noted and the
+ * named objects) touch each object's bit, in the side bitmap or in its
+ * header, in the list's order, which is the trace's and not the heap's:
+ * each one a likely cache miss. The walk asks for the word V_AHEAD items
+ * ahead before it needs it. A prefetch reads nothing the program can see
+ * and changes no answer (it never faults, on any address). */
+#define V_AHEAD 8u
+
+static inline void v_prefetch_bit(const uint64_t *bits, void *start) {
+  uintptr_t off;
+  const AvantHeader *h = avant_header(start);
+  if (vb_side && heap_offset(h, &off)) {
+    __builtin_prefetch(&bits[(off >> 3) >> 6], 1);
+  } else {
+    __builtin_prefetch(h, 1);
+  }
+}
+
 /* START (an object's start, after any forward) is traced: flagged, noted
  * and pushed, unless this check traced it already. */
 static inline __attribute__((always_inline)) void verify_visit(void *start) {
@@ -121,7 +254,7 @@ static inline __attribute__((always_inline)) void verify_visit(void *start) {
     gc_heap.vnoted = gc_xrealloc(gc_heap.vnoted, gc_heap.vnoted_cap * sizeof(void *));
   }
   gc_heap.vnoted[gc_heap.vnoted_n++] = start;
-  gc_work_push(start);
+  v_work_push(start);
 }
 
 /* The trace of one reference P (one object lookup
@@ -130,7 +263,7 @@ static inline __attribute__((always_inline)) void verify_visit(void *start) {
  * Returns the object P names (its start, before following a forward), or
  * NULL when P names no object. */
 static inline __attribute__((always_inline)) void *verify_trace_r(void *p) {
-  void *found = gc_object_payload(p, NULL, NULL);
+  void *found = v_object(p);
   void *start = found;
   if (!start) {
     return NULL;
@@ -171,6 +304,9 @@ static void vr_record(int fresh) {
     vr_valid = 1;
   }
   for (i = 0; vr_valid && i < gc_heap.vnoted_n; i++) {
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      v_prefetch_bit(vb_reach, gc_heap.vnoted[i + V_AHEAD]);
+    }
     (void)vb_set(vb_reach, gc_heap.vnoted[i], 0);
   }
 }
@@ -178,6 +314,9 @@ static void vr_record(int fresh) {
 static void verify_clear_traced(void) {
   size_t i;
   for (i = 0; i < gc_heap.vnoted_n; i++) {
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      v_prefetch_bit(vb_seen, gc_heap.vnoted[i + V_AHEAD]);
+    }
     vb_clear(vb_seen, gc_heap.vnoted[i], AVANT_FLAG_VSEEN);
   }
   gc_heap.vnoted_n = 0;
@@ -265,7 +404,7 @@ static uint64_t verify_stale_start(void *start, const char *where, void *holder)
 }
 
 static uint64_t verify_stale(void *p, const char *where, void *holder) {
-  return verify_stale_start(gc_object_payload(p, NULL, NULL), where, holder);
+  return verify_stale_start(v_object(p), where, holder);
 }
 
 static uint64_t verify_stale_found(void *start, void *holder) {
@@ -281,7 +420,7 @@ static const char *sticky_why(void *v) {
   AvantHeader *h = avant_header(v);
   Block *b = NULL;
   AvantHeader *ol = NULL;
-  if (!gc_is_heap_payload(v, &b, &ol)) {
+  if (!v_heap_payload(v, &b, &ol)) {
     return NULL;
   }
   if (ol) {
@@ -333,7 +472,11 @@ static void verify_sticky_whole(void) {
   for (i = 0; i < gc_heap.vnoted_n; i++) {
     void *v = gc_heap.vnoted[i];
     AvantHeader *h = avant_header(v);
-    const char *why = sticky_why(v);
+    const char *why;
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      __builtin_prefetch(avant_header(gc_heap.vnoted[i + V_AHEAD]));
+    }
+    why = sticky_why(v);
     if (why) {
       if (bad++ < 32) {
         fprintf(stderr, "avant gc verify: %s: %p flags=0x%x type=%u size=%u coll=%llu\n", why, v,
@@ -469,7 +612,7 @@ static int verify_young_at(void *start, Block *b, AvantHeader *ol) {
 static int verify_names_young(void *p, void **out) {
   Block *b = NULL;
   AvantHeader *ol = NULL;
-  void *start = gc_object_payload(p, &b, &ol);
+  void *start = v_object_at(p, &b, &ol);
   *out = start;
   return start && verify_young_at(start, b, ol);
 }
@@ -493,7 +636,7 @@ static void rem_named_found(void *start) {
  * collection traces it whether or not the roots reach its holder, so the
  * field rule and the lost-reference check are asked of it here too. */
 static void rem_named_field(void *holder, void **slot) {
-  void *st = gc_object_payload(*slot, NULL, NULL);
+  void *st = v_object(*slot);
   verify_lost_found(*slot, st, "field of remembered", holder);
   verify_field_rule(*slot, st, slot, holder);
   rem_named_found(st);
@@ -641,7 +784,7 @@ static void verify_remembered_whole(void) {
     uint32_t ri;
     for (ri = 0; ri < gc_heap.rem_n; ri++) {
       void *obj = gc_heap.remset[ri];
-      if (gc_is_heap_payload(obj, NULL, NULL)) {
+      if (v_heap_payload(obj, NULL, NULL)) {
         if (rem_by_cards(avant_header(obj))) {
           EACH_CARD_SLOT(obj, slot, { rem_named_field(obj, slot); });
         } else {
@@ -657,6 +800,9 @@ static void verify_remembered_whole(void) {
   }
   gc_heap.missing_barriers += found;
   for (i = 0; i < gc_heap.rnamed_n; i++) {
+    if (i + V_AHEAD < gc_heap.rnamed_n) {
+      v_prefetch_bit(vb_named, gc_heap.rnamed[i + V_AHEAD]);
+    }
     vb_clear(vb_named, gc_heap.rnamed[i], AVANT_FLAG_MARKED);
   }
   gc_heap.rnamed_n = 0;
@@ -774,6 +920,145 @@ static int sd_read(const void *addr, size_t n, uint64_t *out) {
   return 1;
 }
 
+/* The written pages by the pagemap file's PAGEMAP_SCAN ioctl (newer
+ * kernels), the same record the file's entries hold: a read of the file
+ * gives every page an 8-byte entry the kernel builds from the page (its
+ * frame, its kind, whether it is mapped once: a lookup of the page for
+ * each present one, most of the kernel's time in a verification), the
+ * ioctl only the ranges of pages whose soft-dirty bit is set, from the
+ * page table's bit and the mapping's as the file's entry reads them. Used
+ * only when the probe found both answering alike (sd_scan_probe); a failed
+ * call reads the file instead, then and for the rest of the run. */
+#if defined(__linux__) && defined(_IOWR)
+/* The ioctl's argument and result, as <linux/fs.h> declares them (that
+ * header is not included: its BLOCK_SIZE would replace the collector's). */
+struct sd_page_region {
+  uint64_t start;
+  uint64_t end;
+  uint64_t categories;
+};
+struct sd_scan_arg {
+  uint64_t size;
+  uint64_t flags;
+  uint64_t start;
+  uint64_t end;
+  uint64_t walk_end;
+  uint64_t vec;
+  uint64_t vec_len;
+  uint64_t max_pages;
+  uint64_t category_inverted;
+  uint64_t category_mask;
+  uint64_t category_anyof_mask;
+  uint64_t return_mask;
+};
+#define SD_PAGEMAP_SCAN _IOWR('f', 16, struct sd_scan_arg)
+#define SD_PAGE_IS_SOFT_DIRTY (1ULL << 7)
+static int sd_scan;
+static struct sd_page_region sd_vec[512];
+
+static int sd_scan_dirty(const void *addr, size_t n, uint64_t *out) {
+  uint64_t lo = (uint64_t)(uintptr_t)addr;
+  uint64_t end = lo + (uint64_t)n * PAGE_SIZE;
+  uint64_t at = lo;
+  memset(out, 0, n * sizeof(uint64_t));
+  while (at < end) {
+    struct sd_scan_arg a;
+    long k;
+    long j;
+    memset(&a, 0, sizeof a);
+    a.size = sizeof a;
+    a.start = at;
+    a.end = end;
+    a.vec = (uint64_t)(uintptr_t)sd_vec;
+    a.vec_len = sizeof sd_vec / sizeof sd_vec[0];
+    a.category_mask = SD_PAGE_IS_SOFT_DIRTY;
+    a.return_mask = SD_PAGE_IS_SOFT_DIRTY;
+    k = ioctl(sd_pagemap, SD_PAGEMAP_SCAN, &a);
+    if (k < 0) {
+      return 0;
+    }
+    for (j = 0; j < k; j++) {
+      uint64_t p;
+      if (sd_vec[j].start < at || sd_vec[j].end > end || sd_vec[j].start > sd_vec[j].end) {
+        return 0;
+      }
+      for (p = (sd_vec[j].start - lo) / PAGE_SIZE; p < (sd_vec[j].end - lo) / PAGE_SIZE; p++) {
+        out[p] = SD_BIT;
+      }
+    }
+    if (a.walk_end >= end) {
+      break;
+    }
+    if (a.walk_end <= at) {
+      return 0;
+    }
+    at = a.walk_end;
+  }
+  return 1;
+}
+
+/* Do the file and the ioctl say the same of pages written before and after
+ * a clear, and of a mapping made after it and never written (the kernel
+ * counts every page of a new mapping written, and of a mapping a new one
+ * was merged into: so the written pattern is asked before the new one is
+ * made, and agreement after)? */
+static int sd_scan_agree(const volatile uint8_t *a, size_t n, uint64_t *f, uint64_t *s) {
+  size_t i;
+  if (!sd_read((const void *)a, n, f) || !sd_scan_dirty((const void *)a, n, s)) {
+    return 0;
+  }
+  for (i = 0; i < n; i++) {
+    if ((f[i] & SD_BIT) != s[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int sd_scan_probe(void) {
+  uint64_t f[4];
+  uint64_t s[4];
+  int ok = 0;
+  int i;
+  volatile uint8_t *pg = mmap(NULL, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  volatile uint8_t *fresh;
+  if (pg == MAP_FAILED) {
+    return 0;
+  }
+  for (i = 0; i < 4; i++) {
+    pg[(size_t)i * PAGE_SIZE] = 1;
+  }
+  if (sd_clear_all()) {
+    pg[PAGE_SIZE] = 2;
+    pg[3 * PAGE_SIZE] = 2;
+    ok = sd_scan_agree(pg, 4, f, s) && !s[0] && s[1] && !s[2] && s[3];
+    fresh = ok ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+    if (fresh != MAP_FAILED) {
+      ok = sd_scan_agree(fresh, 1, f, s) && sd_scan_agree(pg, 4, f, s);
+      munmap((void *)fresh, PAGE_SIZE);
+    } else {
+      ok = 0;
+    }
+  }
+  munmap((void *)pg, 4 * PAGE_SIZE);
+  return ok;
+}
+#endif
+
+/* The soft-dirty bits of N pages from ADDR into OUT (SD_BIT where set;
+ * the other bits of a pagemap entry may be set too); 1 when all read. */
+static int sd_read_dirty(const void *addr, size_t n, uint64_t *out) {
+#ifdef SD_PAGEMAP_SCAN
+  if (sd_scan) {
+    if (sd_scan_dirty(addr, n, out)) {
+      return 1;
+    }
+    sd_scan = 0;
+  }
+#endif
+  return sd_read(addr, n, out);
+}
+
 static void sd_off(void) {
   gc_heap.sd_mode = 0;
   sd_based = 0;
@@ -801,6 +1086,9 @@ static int sd_probe(void) {
     ok = sd_read((const void *)pg, 1, &e) && (e & SD_BIT);
   }
   munmap((void *)pg, PAGE_SIZE);
+#ifdef SD_PAGEMAP_SCAN
+  sd_scan = ok && sd_scan_probe();
+#endif
   return ok;
 }
 
@@ -865,7 +1153,7 @@ static int verify_no_stale_marks_incr(void) {
     sd_map_cap = pages;
     sd_map = gc_xrealloc(sd_map, sd_map_cap * sizeof(uint64_t));
   }
-  if (!sd_read(gc_heap.base, pages, sd_map)) {
+  if (!sd_read_dirty(gc_heap.base, pages, sd_map)) {
     return 0;
   }
   {
@@ -1034,6 +1322,21 @@ static uint64_t v_report_count(void) {
  * no check has reported. After the warm-up the bits are kept cleared for
  * the next verification, so every later write, the collection's own
  * included, is seen by it. */
+/* gc_verify_marks_old's incremental form (its comment): sd_map holds,
+ * at this verification, the pages written since the last one (the
+ * stale-mark check read it, incremental); and the last verification ran
+ * the side-mark check whole or incrementally and found nothing, with no
+ * full collection since (only a full collection sets side marks). */
+static int vmo_sd_fresh;
+static int vmo_valid;
+/* The marks whose headers it did not read (the statistics line's
+ * verify_marks_clean). */
+static uint64_t vmo_clean;
+
+uint64_t gc_verify_marks_clean(void) {
+  return vmo_clean;
+}
+
 void gc_verify_begin(int full) {
   int incr = 0;
   if (!sd_probed && gc_heap.v_whole + gc_heap.v_incr + 1 >= SD_WARM) {
@@ -1045,9 +1348,14 @@ void gc_verify_begin(int full) {
   if (v_report_count()) {
     v_reported = 1;
   }
+  vmo_sd_fresh = 0;
+  if (full) {
+    vmo_valid = 0;
+  }
   if (gc_heap.sd_mode && !full && sd_based && verify_no_stale_marks_incr()) {
     gc_heap.v_incr++;
     incr = 1;
+    vmo_sd_fresh = 1;
   } else {
     gc_verify_no_stale_marks();
     gc_heap.v_whole++;
@@ -1164,7 +1472,7 @@ static inline int vi_has_refs(const AvantHeader *h) {
 
 /* Does the trace go into START: a young object, one outside the heap, or
  * one with a slot on a hot page? */
-static int vi_wants(void *start) {
+static inline int vi_wants(void *start) {
   AvantHeader *h = avant_header(start);
   uintptr_t off;
   size_t p0;
@@ -1192,8 +1500,8 @@ static int vi_wants(void *start) {
 
 /* verify_trace_r for an incremental check: the object P names (its start
  * before a forward), traced when vi_wants it. */
-static void *vi_trace(void *p) {
-  void *found = gc_object_payload(p, NULL, NULL);
+static inline __attribute__((always_inline)) void *vi_trace(void *p) {
+  void *found = v_object(p);
   void *start = found;
   if (!start) {
     return NULL;
@@ -1320,7 +1628,7 @@ static uint64_t yholders_check_hot(void) {
  * every check fell back to the whole one again, and the compiler's dump
  * under a 1 MiB young generation made a third of its checks whole until
  * a full collection freed the buffer. */
-static int vr_unreached(void *start) {
+static inline int vr_unreached(void *start) {
   AvantHeader *h = avant_header(start);
   uintptr_t off;
   uint64_t g;
@@ -1414,29 +1722,42 @@ static void vi_sources(size_t pages, void (*examine)(void *)) {
 }
 
 /* M's examination of one slot of P (PY: P is young). */
-static inline void vi_m_slot(void **slot, int py, int *ny) {
-  void *st = vi_trace(*slot);
-  vi_cand += (uint64_t)vi_lost(*slot, st);
-  /* The field rule (verify_field_rule: the whole check reports it). */
-  vi_cand += (uint64_t)field_rule_broken(*slot, st);
-  /* An object the last whole T proved unreached is named again. */
-  vi_cand += (uint64_t)(st && vr_unreached(st));
-  vi_note(slot, st);
-  if (st) {
-    if (py) {
-      if (vi_from_roots) {
-        rem_named_found(st);
-      }
-    } else if (avant_header(st)->flags & AVANT_FLAG_YOUNG) {
-      *ny = 1;
+/* The word's examination reads the slot and the object's flags once:
+ * nothing the examination writes (the verifier's own lists and bits, and
+ * outside the heap's side bits the header's VSEEN) is a slot or one of the
+ * flags it tests. */
+static inline __attribute__((always_inline)) void vi_m_slot(void **slot, int py, int *ny) {
+  void *w = *slot;
+  void *st = vi_trace(w);
+  uint16_t fl;
+  if (!st) {
+    /* vi_lost, then vi_note with nothing found. */
+    if (vi_lost(w, st)) {
+      vi_cand++;
+      vi_note(slot, st);
     }
+    return;
+  }
+  fl = avant_header(st)->flags;
+  /* The field rule (verify_field_rule: the whole check reports it), and
+   * an object the last whole T proved unreached named again. */
+  vi_cand += (uint64_t)field_rule_broken(w, st) + (uint64_t)vr_unreached(st);
+  if (fl & (AVANT_FLAG_YOUNG | AVANT_FLAG_FORWARDED)) {
+    vi_note(slot, st);
+  }
+  if (py) {
+    if (vi_from_roots) {
+      rem_named_found(st);
+    }
+  } else if (fl & AVANT_FLAG_YOUNG) {
+    *ny = 1;
   }
 }
 
 /* rem_named_field in an incremental check: a broken or lost field is a
  * candidate. */
 static void vi_rem_named_field(void **slot) {
-  void *st = gc_object_payload(*slot, NULL, NULL);
+  void *st = v_object(*slot);
   vi_cand += (uint64_t)vi_lost(*slot, st);
   vi_cand += (uint64_t)field_rule_broken(*slot, st);
   rem_named_found(st);
@@ -1461,6 +1782,9 @@ static void vi_m_root(void **slot) {
 static void vi_m_end(void) {
   size_t i;
   for (i = 0; i < gc_heap.rnamed_n; i++) {
+    if (i + V_AHEAD < gc_heap.rnamed_n) {
+      v_prefetch_bit(vb_named, gc_heap.rnamed[i + V_AHEAD]);
+    }
     vb_clear(vb_named, gc_heap.rnamed[i], AVANT_FLAG_MARKED);
   }
   gc_heap.rnamed_n = 0;
@@ -1490,7 +1814,7 @@ static int vi_remembered(void) {
     uint32_t ri;
     for (ri = 0; ri < gc_heap.rem_n; ri++) {
       void *obj = gc_heap.remset[ri];
-      if (gc_is_heap_payload(obj, NULL, NULL)) {
+      if (v_heap_payload(obj, NULL, NULL)) {
         if (rem_by_cards(avant_header(obj))) {
           EACH_CARD_SLOT(obj, slot, {
             if (vi_hot(slot)) {
@@ -1519,12 +1843,21 @@ static int vi_remembered(void) {
 }
 
 /* T's examination of one slot, and of one object. */
-static inline void vi_t_slot(void **slot) {
-  void *st = vi_trace(*slot);
-  if (st && (avant_header(st)->flags & AVANT_FLAG_FORWARDED)) {
+static inline __attribute__((always_inline)) void vi_t_slot(void **slot) {
+  void *w = *slot;
+  void *st = vi_trace(w);
+  if (!st) {
+    if (vi_lost(w, st)) {
+      vi_note(slot, st);
+    }
+    return;
+  }
+  if (avant_header(st)->flags & AVANT_FLAG_FORWARDED) {
     vi_cand++;
   }
-  vi_note(slot, st);
+  if (avant_header(st)->flags & (AVANT_FLAG_YOUNG | AVANT_FLAG_FORWARDED)) {
+    vi_note(slot, st);
+  }
 }
 
 static void vi_t_object(void *p) {
@@ -1536,7 +1869,7 @@ static void vi_t_root(void **slot) {
 }
 
 static inline int vi_stale(void *p) {
-  void *st = gc_object_payload(p, NULL, NULL);
+  void *st = v_object(p);
   return st && (avant_header(st)->flags & AVANT_FLAG_FORWARDED);
 }
 
@@ -1581,7 +1914,7 @@ static int vi_sticky(void) {
   }
   /* The pages written since the clear (or, without one at this
    * collection, since the last): this collection's own writes. */
-  if (!sd_read(gc_heap.base, pages, sd_map)) {
+  if (!sd_read_dirty(gc_heap.base, pages, sd_map)) {
     return 0;
   }
   pg_build_hot(pg_recm, pages);
@@ -1599,6 +1932,9 @@ static int vi_sticky(void) {
   }
   gc_each_runtime_root(vi_stale_root);
   for (i = 0; i < gc_heap.vnoted_n; i++) {
+    if (i + V_AHEAD < gc_heap.vnoted_n) {
+      __builtin_prefetch(avant_header(gc_heap.vnoted[i + V_AHEAD]));
+    }
     vi_cand += sticky_why(gc_heap.vnoted[i]) != NULL;
   }
   for (i = 0; i < gc_heap.young_blocks_n; i++) {
@@ -1662,7 +1998,49 @@ void gc_verify_remembered(void) {
   }
 }
 
+/* The noted strings (GcHeap.pstr, inline_check) against the collection
+ * that runs now, after its trace (FULL: a full collection's mark; else a
+ * young collection's trace and copy, called first by gc_verify_sticky),
+ * before anything is freed: a string the trace reached (copied, promoted
+ * or aged where it lies) holds a word nobody wrote, and the program stops; one
+ * it did not reach is garbage and is forgotten; one that became old
+ * without a trace (a retired budget promotes every young object where it
+ * lies) waits for the next full collection. */
+void gc_verify_poison_strings(int full) {
+  uint32_t i;
+  uint32_t k = 0;
+  for (i = 0; i < gc_heap.pstr_n; i++) {
+    void *p = gc_heap.pstr[i].obj;
+    AvantHeader *h = avant_header(p);
+    int reached;
+    int decided = 1;
+    if (full) {
+      reached = full_marked(h);
+    } else if (h->flags & AVANT_FLAG_FORWARDED) {
+      reached = 1;
+    } else if (h->flags & AVANT_FLAG_YOUNG) {
+      /* Young after the trace: aged where it lies (SURVIVED, set by this
+       * collection: a noted string is a new one, born without it), or
+       * not reached. */
+      reached = (h->flags & AVANT_FLAG_SURVIVED) != 0;
+    } else {
+      reached = (h->flags & AVANT_FLAG_MARKED) != 0;
+      decided = reached;
+    }
+    if (reached) {
+      fprintf(stderr, "avant gc verify:   the string at %p: size %u, payload word %u of %u holds the hole's poison\n", p,
+              (unsigned)h->size, (unsigned)gc_heap.pstr[i].word, (unsigned)(h->size / sizeof(uint64_t)));
+      gc_die("avant gc verify: a string the runtime made holds a word it did not write, and the program still holds it");
+    }
+    if (!decided) {
+      gc_heap.pstr[k++] = gc_heap.pstr[i];
+    }
+  }
+  gc_heap.pstr_n = k;
+}
+
 void gc_verify_sticky(void) {
+  gc_verify_poison_strings(0);
   if (v_incr_now && vi_sticky()) {
     gc_heap.v_tincr++;
   } else {
@@ -2020,13 +2398,81 @@ void gc_quarantine_seal(void) {
  * object that died at that collection, through a reference kept where
  * no collection saw it (a C local, a register, a frame slot left out of
  * its record). A freed block is held PROT_NONE and faults at such a
- * write; a freed line in a block with live lines cannot be, so it is
- * read here. Stops the program at the first such line. */
+ * write, and so does a page of freed lines alone (gc_verify_hold_pages,
+ * opened here first); a freed line on a page with a live line cannot be,
+ * so it is read here. Stops the program at the first such line. */
+/* The pages of each held block that hold only lines the sweep freed
+ * (gc_verify_hold_pages): one bit a page, by the block's place in
+ * gc_heap.verify_holes. */
+static uint8_t *held_pages;
+static uint32_t held_pages_cap;
+#define LINES_PER_PAGE (PAGE_SIZE / LINE_SIZE)
+
+/* AVANT_GC_VERIFY=1, at the young sweep that holds block B back (its
+ * place I in gc_heap.verify_holes; LO to HI the lines it swept): every
+ * page whose lines all lie in that range and are all free is made
+ * PROT_NONE until the block is released (gc_verify_held_check), so a
+ * read through a reference to an object that died there faults at once,
+ * where the poison check sees only a write, and that only at the next
+ * collection. A page that keeps a live line stays open: its freed lines
+ * are checked for writes as before. */
+/* mprotect each run of the pages BITS names in block B; returns the pages
+ * whose run the call took. */
+static uint8_t held_pages_protect(const Block *b, uint8_t bits, int prot) {
+  uint8_t done = 0;
+  int pg = 0;
+  while (pg < LINES_PER_BLOCK / LINES_PER_PAGE) {
+    int end;
+    if (!(bits & (1u << pg))) {
+      pg++;
+      continue;
+    }
+    for (end = pg; end < LINES_PER_BLOCK / LINES_PER_PAGE && (bits & (1u << end)); end++) {
+    }
+    if (mprotect(b->base + (size_t)pg * PAGE_SIZE, (size_t)(end - pg) * PAGE_SIZE, prot) == 0) {
+      done = (uint8_t)(done | (((1u << end) - 1u) & ~((1u << pg) - 1u)));
+    }
+    pg = end;
+  }
+  return done;
+}
+
+void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi) {
+  int pg;
+  uint8_t bits = 0;
+  if (i >= held_pages_cap) {
+    uint32_t n = held_pages_cap ? held_pages_cap * 2 : 64;
+    while (n <= i) {
+      n *= 2;
+    }
+    held_pages = gc_xrealloc(held_pages, (size_t)n);
+    held_pages_cap = n;
+  }
+  for (pg = 0; pg < LINES_PER_BLOCK / LINES_PER_PAGE; pg++) {
+    int l0 = pg * LINES_PER_PAGE;
+    int l;
+    if (l0 < lo || l0 + LINES_PER_PAGE > hi) {
+      continue;
+    }
+    for (l = l0; l < l0 + LINES_PER_PAGE && !line_live(b, l); l++) {
+    }
+    if (l == l0 + LINES_PER_PAGE) {
+      bits = (uint8_t)(bits | (1u << pg));
+    }
+  }
+  /* One call for each run of such pages. */
+  held_pages[i] = held_pages_protect(b, bits, PROT_NONE);
+}
+
 static void gc_verify_held_check(void) {
   uint32_t i;
   for (i = 0; i < gc_heap.verify_holes_n; i++) {
     const Block *b = gc_heap.verify_holes[i];
     int l;
+    if (i < held_pages_cap && held_pages[i]) {
+      (void)held_pages_protect(b, held_pages[i], PROT_READ | PROT_WRITE);
+      held_pages[i] = 0;
+    }
     for (l = gc_heap.verify_holes_range[i][0]; l < gc_heap.verify_holes_range[i][1]; l++) {
       const uint64_t *w = (const uint64_t *)(b->base + (size_t)l * LINE_SIZE);
       size_t k;
@@ -2416,7 +2862,7 @@ void gc_verify_proof_rebase(void) {
   vp_shadow_len = (size_t)gc_heap.committed;
   vp_shadow = mmap(NULL, vp_shadow_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (vp_shadow == MAP_FAILED) {
-    gc_die("avant gc verify: proof: no memory for the copy of the old objects");
+    gc_stop("avant gc verify: proof: no memory for the copy of the old objects");
   }
   EACH_MATURE_BLOCK(mb, { gc_foreach_block_object(mb, vp_rebase_one); });
   gc_large_iter_init(&it);
@@ -2641,7 +3087,15 @@ void gc_verify_proof(int full, int holds) {
 void gc_verify_marks_old(void) {
   uint64_t n = gc_heap.committed >> CHUNK_SHIFT;
   uint64_t c;
+  /* The headers are read only on the pages written since the last
+   * verification, when that one checked every mark: a header is young only
+   * if a write to its page made it so (an allocation over a freed line, an
+   * aged copy), and every other header was read there and found old. The
+   * block's state and its start bits, outside the heap, are read for every
+   * mark. */
+  const int clean_ok = vmo_valid && vmo_sd_fresh;
   if (!gc_heap.proof.lines_saved || gc_heap.proof.no_sticky) {
+    vmo_valid = 0;
     return;
   }
   for (c = 0; c < n; c++) {
@@ -2652,9 +3106,22 @@ void gc_verify_marks_old(void) {
     for (k = c * BLOCKS_PER_CHUNK; k < (c + 1) * BLOCKS_PER_CHUNK; k++) {
       const Block *b = &gc_heap.blocks[k];
       const uint64_t *m = &gc_heap.marks[k * START_WORDS];
+      const size_t p0 = (size_t)(b->base - gc_heap.base) / PAGE_SIZE;
       int w;
       for (w = 0; w < START_WORDS; w++) {
         uint64_t bits = m[w];
+        if (!bits) {
+          continue;
+        }
+        if (b->in_use && !(bits & ~b->start[w]) && clean_ok) {
+          /* Every mark of the word is at an object's start: its headers
+           * are read only if their page was written. */
+          size_t pi = p0 + ((size_t)w * 64 * 8) / PAGE_SIZE;
+          if (pi < sd_map_cap && !(sd_map[pi] & SD_BIT)) {
+            vmo_clean += (uint64_t)__builtin_popcountll(bits);
+            continue;
+          }
+        }
         while (bits) {
           int bit = __builtin_ctzll(bits);
           const uint8_t *at = b->base + ((size_t)w * 64 + (size_t)bit) * 8;
@@ -2677,6 +3144,7 @@ void gc_verify_marks_old(void) {
       }
     }
   }
+  vmo_valid = 1;
 }
 
 /* The sticky full collection's mark is done (gc_collect, after the late

@@ -13,6 +13,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/random.h>
 
 /* The collection driver and its policy (moved from
  * avant_rt.c): initialization from the environment (the settings,
@@ -157,14 +158,30 @@ static const char *const retired_knobs[] = {
 static void gc_tune_read(void);
 #endif
 
+/* The check modes' hole poison (gc_poison_checked): 64 random bits, from
+ * the kernel's generator (or, failing it, the clock and an address mixed),
+ * never zero, which is what a zeroed word holds. */
+static uint64_t hole_poison_draw(void) {
+  uint64_t v = 0;
+  if (getrandom(&v, sizeof v, GRND_NONBLOCK) != (ssize_t)sizeof v) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    v = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)(uintptr_t)&v;
+    v *= 0x9e3779b97f4a7c15ULL;
+    v ^= v >> 29;
+  }
+  return v ? v : 0x9e3779b97f4a7c15ULL;
+}
+
 static void gc_settings_read(GcSettings *s) {
   size_t i;
   /* Sizes in MiB stay below 2^44 so the byte count fits (1 << 20 GiB). */
   uint64_t mb_max = 1ull << 30;
   s->young_fixed = env_u64("AVANT_YOUNG_MB", 0, 0, mb_max) * 1024ull * 1024ull;
   s->heap_max = env_u64("AVANT_HEAP_MAX_MB", 0, 0, mb_max) * 1024ull * 1024ull;
-  s->reserve_gb = env_u64("AVANT_HEAP_RESERVE_GB", HEAP_RESERVE_GB_DEFAULT, HEAP_RESERVE_GB_MIN,
-                          1ull << 20);
+  /* 0 when unset: gc_heap_reserve sizes it (64 GiB, or a quarter of an
+   * address-space limit). */
+  s->reserve_gb = env_u64("AVANT_HEAP_RESERVE_GB", 0, HEAP_RESERVE_GB_MIN, 1ull << 20);
   s->nursery_off = !env_bool("AVANT_NURSERY", 1);
   s->defrag = env_bool("AVANT_GC_DEFRAG", 1);
   s->proof = env_bool("AVANT_GC_PROOF", 1);
@@ -172,6 +189,14 @@ static void gc_settings_read(GcSettings *s) {
   s->stats = env_bool("AVANT_GC_STATS", 0);
   s->stress = env_bool("AVANT_GC_STRESS", 0);
   s->walk = s->stats | s->verify | s->stress;
+  if (s->verify | s->stress) {
+    s->hole_poison = hole_poison_draw();
+  }
+  if (s->stress) {
+    /* 2 is the stress mode's own aging (one aged copy), so it is off. */
+    uint64_t age = env_u64("AVANT_GC_STRESS_AGE", 2, 2, 255);
+    gc_stress_age = age > YOUNG_AGE ? (uint8_t)age : 0;
+  }
   s->stall_ms = env_u64("AVANT_GC_VERIFY_STALL_MS", 10000, 0, 1ull << 40);
 #ifdef AVANT_GC_TUNE
   gc_tune_read();
@@ -560,7 +585,7 @@ static void limit_progress_check(void) {
     return;
   }
   if (++gc_heap.limit_strikes >= 2) {
-    gc_die("heap limit");
+    gc_heap_limit_stop();
   }
 }
 
@@ -936,6 +961,7 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
      * anything is swept or moved. */
     gc_lazy_build_live();
     if (gc_heap.set.verify) {
+      gc_verify_poison_strings(1);
       gc_verify_starts_end();
       if (gc_heap.sticky) {
         gc_verify_sticky_mark();
@@ -1229,19 +1255,46 @@ void gc_init_slow(void) {
  * same handshake (every other thread stopped at a safepoint or native).
  * Not inside a collection or a no-GC region, where the heap is not in a
  * state a collection could start from. */
+/* The exit-time check waits at most this long for each of the
+ * collector's mutexes: at exit another thread may hold one for good (it
+ * faulted holding it and lost the exit to this one, waiting in its fault
+ * handler), and the check is then skipped, said on stderr, so the exit
+ * ends. */
+#define VERIFY_EXIT_LOCK_MS 2000
+
+static void verify_exit_skipped(void) {
+  static const char m[] =
+      "avant gc verify: the check at exit is skipped: another thread holds the collector's lock and will not give it "
+      "back (it faulted holding it)\n";
+  (void)!write(2, m, sizeof m - 1);
+}
+
 void gc_verify_exit_run(void (*check)(void)) {
   int resume = 0;
   if (gc_thread.collecting || gc_thread.nogc) {
     return;
   }
   gc_alloc_sync();
-  gc_lock(&gc_heap.world);
+  if (!gc_lock_bounded(&gc_heap.world, VERIFY_EXIT_LOCK_MS)) {
+    verify_exit_skipped();
+    return;
+  }
   if (!gc_thread.collector) {
     for (;;) {
       int mine;
       pthread_mutex_unlock(&gc_heap.world);
-      mine = gc_stop_world();
-      pthread_mutex_lock(&gc_heap.world);
+      mine = gc_stop_world_bounded(VERIFY_EXIT_LOCK_MS);
+      if (mine < 0) {
+        verify_exit_skipped();
+        return;
+      }
+      if (!gc_lock_bounded(&gc_heap.world, VERIFY_EXIT_LOCK_MS)) {
+        if (mine) {
+          gc_resume_world();
+        }
+        verify_exit_skipped();
+        return;
+      }
       if (mine) {
         break;
       }
@@ -1352,7 +1405,7 @@ static __attribute__((noreturn)) void region_die_at(const char *what, void *site
   } else {
     snprintf(msg, sizeof msg, "%s (called from %p)", what, site);
   }
-  gc_die(msg);
+  gc_stop(msg);
 }
 
 static __attribute__((noreturn)) void region_die(const char *what) {
@@ -1370,7 +1423,7 @@ void gc_region_limit_check(uint64_t bytes) {
   /* A hold (std.gc): the same rule over the hold's own
    * allocations (its inline ones included: the count since its entry). */
   if (gc_heap.set.heap_max && gc_thread.hold &&
-      avant_g_stats.allocated_bytes - gc_thread.hold_base + bytes > gc_heap.set.heap_max) {
+      gc_ctr_get(&avant_g_stats.allocated_bytes) - gc_thread.hold_base + bytes > gc_heap.set.heap_max) {
     region_die_at("heap limit in a gc.hold block: its own allocations passed AVANT_HEAP_MAX_MB", gc_thread.hold_site);
   }
 }
@@ -1503,7 +1556,7 @@ void avant_gc_hold_begin(void) {
   if (gc_thread.hold++ == 0) {
     avant_gc_hold_open = 1;
     gc_alloc_sync();
-    gc_thread.hold_base = avant_g_stats.allocated_bytes;
+    gc_thread.hold_base = gc_ctr_get(&avant_g_stats.allocated_bytes);
     gc_thread.hold_site = __builtin_return_address(0);
     gc_thread.hold_young = 0;
   }

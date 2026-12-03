@@ -1,0 +1,105 @@
+// A threaded cell in Avant alone: two or more tasks meet one word of the
+// collector's mutator paths, with no C of the program's own and no call of
+// a runtime entry by name (tests/cases/test_heap_tasks.av runs it, under
+// ThreadSanitizer too, where a plain access to such a word beside another
+// thread's is a race the tool reports).
+//
+// Here the bodies of a .parallel store their results into one buffer from
+// several threads at once, while some of the bodies collect (gc.collect(),
+// a complete collection, which leaves the buffer old and its remembered
+// bits and cards cleared) and every body makes garbage (young collections
+// at the budget): after each collection the threads storing next meet the
+// buffer's header (the remembered bit set by one atomic or and tested by
+// the others' loads, the carded bit), the cards of a large buffer (several
+// threads marking cards of one buffer, two of them often the same card),
+// and the safepoint poll's flag (a collection's request read by the
+// others' polls). The buffers are small (one barrier on the whole buffer)
+// and large (a carded pointer buffer of Strings, and an element buffer of
+// structs holding a reference, whose element stores mark a span of
+// cards). Run with no arguments it prints "ok" (its values checked).
+// Under AVANT_GC_STRESS=1, where every allocation collects, the rounds and
+// the garbage are smaller (the same shapes, a few seconds).
+import std.gc
+import std.process
+
+class Node {
+  next: Node?
+}
+
+struct Entry {
+  name: String
+  n: Int
+}
+
+fn junk(n: Int): Int {
+  t = 0
+  for i in 0..n {
+    x = Node.new()
+    if _ = x.next {
+      t += 2
+    } else {
+      t += 1
+    }
+  }
+  t
+}
+
+fn idx(n: Int): Array(Int) {
+  xs: Array(Int) = []
+  for i in 0..n {
+    xs.push(i)
+  }
+  xs
+}
+
+fn main {
+  bad = 0
+  stress = (process.env("AVANT_GC_STRESS") ?? "").size > 0
+  rounds = 4
+  large = 2400
+  g = 24
+  if stress {
+    rounds = 1
+    large = 1100
+    g = 2
+  }
+  for round in 0..rounds {
+    for n in [64, large] {
+      is = idx(n)
+      // A small buffer collects often, so that it is old (and its
+      // remembered bit cleared again) while most of its stores come.
+      every = 61 + round * 7
+      if n == 64 {
+        every = 4
+      }
+      es = is.parallel((i) {
+        if junk(g) == 0 {
+          puts("never")
+        }
+        if i % every == 5 % every {
+          gc.collect()
+        }
+        Entry { name: "e${i}", n: i }
+      })
+      ss = is.parallel((i) {
+        if junk(g) == 0 {
+          puts("never")
+        }
+        if i % every == 7 % every {
+          gc.collect()
+        }
+        "s${i}"
+      })
+      for i in 0..n {
+        if es[i].n != i || es[i].name != "e${i}" || ss[i] != "s${i}" {
+          bad += 1
+        }
+      }
+    }
+  }
+  if bad == 0 {
+    puts("ok")
+  } else {
+    puts("bad ${bad}")
+  }
+}

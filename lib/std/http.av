@@ -3,6 +3,7 @@ lib httpc {
   fun avant_http_header_count(data: Bytes): Int
   fun avant_http_header_has(data: Bytes, name: String): Int
   fun avant_http_header_at(data: Bytes, name: String, index: Int): String
+  fun avant_http_header_next(data: Bytes, name: String, from: Int): Int
   fun avant_http_header_name_at(data: Bytes, index: Int): String
   fun avant_http_header_value_at(data: Bytes, index: Int): String
   fun avant_http_req_method(req: Ptr(Void)): String
@@ -18,6 +19,7 @@ lib httpc {
   fun avant_http_decode_component(text: String): String
   fun avant_http_param_has(data: Bytes, name: String): Int
   fun avant_http_param_at(data: Bytes, name: String, index: Int): String
+  fun avant_http_param_next(data: Bytes, name: String, from: Int): Int
   fun avant_http_req_respond(req: Ptr(Void), status: Int, ctype: String, head: String, body: Bytes)
   fun avant_http_req_seq(req: Ptr(Void)): Int
   fun avant_http_req_reply(seq: Int): Int
@@ -26,7 +28,7 @@ lib httpc {
   fun avant_http_listen(host: String, port: Int, max_body: Int, loops: Int, max_message: Int): Ptr(Void)
   fun avant_http_port(srv: Ptr(Void)): Int
   fun avant_http_serve(srv: Ptr(Void), state: HttpState, cb: fn(HttpState, Ptr(Void)), ws_cb: fn(HttpState, Ptr(Void)), timer_cb: fn(HttpState, Ptr(Void))): Int
-  fun avant_http_add_timer(srv: Ptr(Void), ms: Int): Int
+  fun avant_http_add_timer(srv: Ptr(Void), ms: Int)
   fun avant_http_timer_index(ev: Ptr(Void)): Int
   fun avant_http_close(srv: Ptr(Void)): Int
   fun avant_http_closer_id(srv: Ptr(Void)): Int
@@ -101,16 +103,15 @@ pub struct Headers {
     v
   }
 
+  // One pass over the set: each value is found from the one before it
+  // (the i-th was looked for from the first header, which took time in
+  // the square of the count).
   pub fn get_all(name: String): Array(String) {
     out: Array(String) = []
-    i = 0
-    while true {
-      v = httpc.avant_http_header_at(self.data, name, i)
-      if httpc.avant_http_take_status() != 0 {
-        return out
-      }
-      out.push(v)
-      i += 1
+    i = httpc.avant_http_header_next(self.data, name, 0)
+    while i >= 0 {
+      out.push(httpc.avant_http_header_value_at(self.data, i))
+      i = httpc.avant_http_header_next(self.data, name, i + 1)
     }
     out
   }
@@ -164,16 +165,16 @@ pub struct Params {
     v
   }
 
+  // One pass over the parameters, as Headers.get_all: the i-th value was
+  // looked for from the first parameter, so a name repeated n times took
+  // time in n squared (32,000 repeats 2.4 s, a 1 MB form about two
+  // minutes).
   pub fn get_all(name: String): Array(String) {
     out: Array(String) = []
-    i = 0
-    while true {
-      v = httpc.avant_http_param_at(self.data, name, i)
-      if httpc.avant_http_take_status() != 0 {
-        return out
-      }
-      out.push(v)
-      i += 1
+    i = httpc.avant_http_param_next(self.data, name, 0)
+    while i >= 0 {
+      out.push(httpc.avant_http_header_value_at(self.data, i))
+      i = httpc.avant_http_param_next(self.data, name, i + 1)
     }
     out
   }
@@ -683,12 +684,10 @@ class HttpState {
 
   // The index of the first message route on path, -1 when it has none.
   fn first_ws_route(path: String): Int {
-    i = 0
-    while i < self.ws_routes.size {
-      if self.ws_routes[i].path == path {
+    for i, ws_route in self.ws_routes {
+      if ws_route.path == path {
         return i
       }
-      i += 1
     }
     -1
   }
@@ -708,26 +707,20 @@ class HttpState {
   }
 
   fn has_ws_route(path: String): Bool {
-    i = 0
-    while i < self.ws_routes.size {
-      if self.ws_routes[i].path == path {
+    for ws_route in self.ws_routes {
+      if ws_route.path == path {
         return true
       }
-      i += 1
     }
-    i = 0
-    while i < self.ws_open_routes.size {
-      if self.ws_open_routes[i].path == path {
+    for ws_open_route in self.ws_open_routes {
+      if ws_open_route.path == path {
         return true
       }
-      i += 1
     }
-    i = 0
-    while i < self.ws_close_routes.size {
-      if self.ws_close_routes[i].path == path {
+    for ws_close_route in self.ws_close_routes {
+      if ws_close_route.path == path {
         return true
       }
-      i += 1
     }
     false
   }
@@ -990,13 +983,21 @@ pub struct Server {
   // thread: like a handler it must not block, what it captures is
   // checked as a handler's, and a trap in it is printed and the server
   // goes on. Registered before `serve`, like a route; `ms` is 1 or more.
+  // Each period is counted from the last deadline, not from when the
+  // handler ran, so the timer does not drift; a period missed while the
+  // loop was busy is skipped, not run late in a burst. Timers whose
+  // deadlines come together run in the order `every` was called. Every
+  // timer of a server shares the one system timer the server made when
+  // it was opened, so `every` needs no descriptor and cannot fail.
   pub fn every(ms: Int, handler: fn()): Server {
     if ms < 1 {
       panic("http.Server.every(${ms}): a period is 1 ms or more")
     }
+    // The handler first: while serving add_timer traps, and the C record
+    // is added only when the handler was.
     self.state.add_timer(handler)
     if !self.state.closed {
-      _ = httpc.avant_http_add_timer(self.handle, ms)
+      httpc.avant_http_add_timer(self.handle, ms)
     }
     self
   }
@@ -1205,8 +1206,7 @@ fn parse_port(text: String): Int? {
   if text.size == 0 {
     return nil
   }
-  for i in 0..text.size {
-    c = text[i]
+  for c in text.bytes {
     if c < 48 || c > 57 {
       return nil
     }
@@ -1285,12 +1285,11 @@ fn http_parse_url(url: String): UrlParts? {
   if host.size == 0 {
     return nil
   }
+  // The fragment is cut first, then the "/" default applies: cut after
+  // it, a fragment right after the authority (http://host#top) left an
+  // empty target, a request line "GET  HTTP/1.1". std.ws's split_url
+  // reads the same.
   target = tail
-  if target.size == 0 {
-    target = "/"
-  } else if target.starts_with("?") {
-    target = "/${target}"
-  }
   hash = 0
   while hash < target.size {
     if target[hash] == 35 {
@@ -1299,6 +1298,11 @@ fn http_parse_url(url: String): UrlParts? {
     } else {
       hash += 1
     }
+  }
+  if target.size == 0 {
+    target = "/"
+  } else if target.starts_with("?") {
+    target = "/${target}"
   }
   UrlParts { host: host, port: port, authority: authority, target: target }
 }
@@ -1527,6 +1531,15 @@ fn http_fetch_once(method: String, url: String, body: Bytes, headers: Array(Head
     }
     if code == 3 {
       return HttpError.new("request to ${p.authority} stalled: nothing arrived or left for ${idle_ms} ms")
+    }
+    if code == 5 {
+      return HttpError.new("the connection to ${p.authority} was reset")
+    }
+    if code == 6 {
+      return HttpError.new("${p.authority} closed the connection without answering")
+    }
+    if code == 7 {
+      return HttpError.new("the response head from ${p.authority} is larger than 16384 bytes")
     }
     if code != 0 {
       return HttpError.new("request to ${p.authority} failed")

@@ -141,6 +141,9 @@ def main(argv):
                  '  echo "::endgroup::"; if [ $rc -eq 0 ]; then echo "ci-local: step $n ok $((t1 - t0)) $name"; else ci_failed=1; echo "ci-local: step $n FAILED $((t1 - t0)) $name (status $rc)"; fi; }']
         for k, v in env.items():
             lines.append("export %s=%s" % (k, shlex.quote(v)))
+        # step 0, not in the workflow: the container's environment (.github/runner-env.sh, as the hosted jobs print
+        # it in their runner speed step), so a difference between a runner and a container shows in the logs
+        lines.append("ci_step 0 'Runner environment (the rehearsal)' sh -c '[ -f .github/runner-env.sh ] && sh .github/runner-env.sh || { echo runner-env: kernel: $(uname -srm); echo runner-env: cpus: nproc $(nproc); ulimit -S -a; ulimit -H -a; }; true'")
         steps = job.get("steps") or []
         for n, st in enumerate(steps, 1):
             name = st.get("name") or st.get("uses") or "step %d" % n

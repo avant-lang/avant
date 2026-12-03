@@ -7,11 +7,12 @@ import std.http
 
 lib wsc {
   fun avant_ws_client_take_status: Int
-  fun avant_ws_client_connect(host: String, port: Int, target: String, key: String, timeout_ms: Int): Int
+  fun avant_ws_client_connect(host: String, port: Int, target: String, key: String, timeout_ms: Int, max_message: Int): Int
   fun avant_ws_client_recv(id: Int, timeout_ms: Int): Bytes
   fun avant_ws_client_last_is_text: Int
   fun avant_ws_client_close_code(id: Int): Int
   fun avant_ws_client_close_clean(id: Int): Int
+  fun avant_ws_client_fail_code(id: Int): Int
   fun avant_ws_client_close_reason(id: Int): String
   fun avant_ws_client_send_text(id: Int, data: String): Int
   fun avant_ws_client_send_bytes(id: Int, data: Bytes): Int
@@ -27,13 +28,29 @@ type WsSendError = http.WsSendError
 // The end of a connection, as `recv` reports it: `code` is the peer's
 // close code (1005 when its close frame named none, 1006 when the
 // connection ended without one or this side closed it), `reason` its
-// reason, `clean` whether a close frame arrived.
+// reason, `clean` whether a close frame arrived, and `failed` the close
+// code this side ended the connection with because the server broke a
+// rule (1002 the protocol, 1007 text that is not UTF-8, 1009 a message
+// past `max_message`, 1011 out of memory), 0 when it did not.
 pub struct WsClosed: Error {
   pub code: Int
   pub reason: String
   pub clean: Bool
+  pub failed: Int
 
   fn message: String {
+    if self.failed == 1009 {
+      return "the WebSocket connection was ended with 1009: a message was larger than max_message"
+    }
+    if self.failed == 1007 {
+      return "the WebSocket connection was ended with 1007: a text message or a close reason was not UTF-8"
+    }
+    if self.failed == 1002 {
+      return "the WebSocket connection was ended with 1002: the server broke the protocol"
+    }
+    if self.failed != 0 {
+      return "the WebSocket connection was ended with ${self.failed}"
+    }
     if !self.clean {
       return "the WebSocket connection ended without a close frame"
     }
@@ -83,7 +100,7 @@ pub struct WsConnection {
       return nil
     }
     if code != 0 {
-      return WsClosed { code: wsc.avant_ws_client_close_code(self.id), reason: wsc.avant_ws_client_close_reason(self.id), clean: wsc.avant_ws_client_close_clean(self.id) != 0 }
+      return WsClosed { code: wsc.avant_ws_client_close_code(self.id), reason: wsc.avant_ws_client_close_reason(self.id), clean: wsc.avant_ws_client_close_clean(self.id) != 0, failed: wsc.avant_ws_client_fail_code(self.id) }
     }
     is_text = wsc.avant_ws_client_last_is_text() != 0
     WsMessage { is_text: is_text, body: data }
@@ -126,8 +143,7 @@ struct Target {
 // well-formed URL with a host. The same reading as std.http's client.
 fn split_url(rest: String): Target? {
   auth_end = rest.size
-  for i in 0..rest.size {
-    c = rest[i]
+  for i, c in rest.bytes {
     if c == 47 || c == 63 || c == 35 {
       auth_end = i
       break
@@ -181,8 +197,7 @@ fn port_of(text: String): Int? {
     return nil
   }
   n = 0
-  for i in 0..text.size {
-    c = text[i]
+  for c in text.bytes {
     if c < 48 || c > 57 {
       return nil
     }
@@ -200,7 +215,13 @@ fn port_of(text: String): Int? {
 // Connects and completes the handshake within timeout_ms milliseconds.
 // A URL with a space or a control character is refused without
 // connecting: the handshake's request line and Host are the URL's.
-pub fn connect(url: String, timeout_ms: Int = 10000): WsConnection | HttpError {
+// `max_message` is the largest message the connection takes, as the
+// server's limit of the same name: a longer one (whole or in fragments)
+// ends the connection with close code 1009, and `recv` then returns a
+// WsClosed. A frame that breaks the protocol (a reserved bit, an unknown
+// opcode, a masked or a fragmented control frame) ends it with 1002, a
+// text message that is not UTF-8 with 1007.
+pub fn connect(url: String, timeout_ms: Int = 10000, max_message: Int = 1048576): WsConnection | HttpError {
   if url.starts_with("wss://") {
     return HttpError.new("wss is not supported yet: std.ws speaks plain ws:// only")
   }
@@ -213,7 +234,7 @@ pub fn connect(url: String, timeout_ms: Int = 10000): WsConnection | HttpError {
     }
   }
   t = split_url(url[5..]) ?? return HttpError.new("invalid URL: ${url}")
-  id = wsc.avant_ws_client_connect(t.host, t.port, t.path, wsc.avant_ws_client_key(), timeout_ms)
+  id = wsc.avant_ws_client_connect(t.host, t.port, t.path, wsc.avant_ws_client_key(), timeout_ms, max_message)
   code = wsc.avant_ws_client_take_status()
   if code == 1 {
     return HttpError.new("could not connect to ${t.authority}")

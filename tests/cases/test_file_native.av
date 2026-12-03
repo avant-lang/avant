@@ -1,0 +1,52 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// A file's open, read, write and close can block for as long as the
+// other side of the file wants (a FIFO, a full pipe, a hung network file
+// system), so they run native: another thread's collection does not wait
+// for a thread blocked in one. tests/fixtures/native_files/fifo.av has a
+// task block in a FIFO's open (for writing, then for reading) while the
+// main thread allocates through many collections and only then opens
+// the FIFOs itself; it is compiled (--debug) and run in the suite's
+// environment with a bound of 300 s, and must end with both sides' texts.
+// A thread that blocked while running would stop the main thread at its
+// first collection, and the run would reach the bound. The bound is the
+// test runner's stall bound, not a time the run should take: under the
+// stress modes it takes about 12 s of CPU time, which a machine loaded
+// several times over its CPUs stretched past 60 s of wall time.
+//
+// Its cost: one compile and one run, about 2 s (12 s under the stress modes).
+
+fn test_file_native(c: Checks, compiler: String, root: String, dir: String) {
+  src = "${root}/tests/fixtures/native_files/fifo.av"
+  jobs = [compile_job_flags("", compiler, src, "${dir}/fifo", "${dir}/fifo.log", [])]
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "fifo.av: compiles")
+  sh = "cd ${dir} && rm -f to_main to_task && mkfifo to_main to_task && exec timeout -k 5 300 ./fifo ${dir} > fifo.out 2> fifo.err < /dev/null"
+  runs = [HJob.new("/bin/sh", ["-c", sh], "${dir}/fifo.sh.log")]
+  run_waves(runs)
+  c.eq_int(runs[0].code, 0, "fifo: exit 0 within the bound (124: a thread blocked in a file call held the collection)")
+  c.eq_str(fs.read("${dir}/fifo.out") ?? "", "main: from task 9 14888890\ntask: 9 from main\n", "fifo: both sides' texts")
+  c.eq_str(fs.read("${dir}/fifo.err") ?? "", "", "fifo: no stderr")
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_file_native.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_file_native(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

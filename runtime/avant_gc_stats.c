@@ -56,18 +56,49 @@ static unsigned long long u(uint64_t v) {
  * sm_left, E's C-stack pass; cpy_peak, pk_from, pk_to, srv_reserve and
  * the keep family, E's spaces and kept objects; prom_pinned;
  * sp_calls, sp_collections, the named safepoints.) */
+/* This thread's root counts join the global part (gc_ctr_add's comment),
+ * under the thread list's lock, as the thread leaves the list. */
+void gc_root_ctr_leave(void) {
+  GcRootCounters *t = &gc_thread.root_ctr;
+  gc_heap.ctr.root.roots += gc_ctr_get(&t->roots);
+  gc_heap.ctr.root.reloads += gc_ctr_get(&t->reloads);
+  gc_heap.ctr.root.enters += gc_ctr_get(&t->enters);
+  __atomic_store_n(&t->roots, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&t->reloads, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&t->enters, 0, __ATOMIC_RELAXED);
+}
+
+/* The root counts of the whole program: the threads that left, and every
+ * registered thread's own (read while they may still count). */
+GcRootCounters gc_root_ctr_sum(void) {
+  GcRootCounters r;
+  ThreadReg *t;
+  pthread_mutex_lock(&gc_heap.threads_mu);
+  r = gc_heap.ctr.root;
+  for (t = gc_heap.threads; t; t = t->next) {
+    if (t->owner) {
+      r.roots += gc_ctr_get(&t->owner->root_ctr.roots);
+      r.reloads += gc_ctr_get(&t->owner->root_ctr.reloads);
+      r.enters += gc_ctr_get(&t->owner->root_ctr.enters);
+    }
+  }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
+  return r;
+}
+
 static void print_heap(StatsLine *l) {
   const GcCounters *c = &gc_heap.ctr;
+  GcRootCounters root = gc_root_ctr_sum();
   line_add(l,
            "avant gc: collections=%llu young=%llu full=%llu "
            "alloc=%llu copied=%llu live=%llu peak_live=%llu peak_heap=%llu interiors=%llu "
            "sticky=%llu young_mb=%llu held=%llu mature_since=%llu roots=%llu reloads=%llu enters=%llu inline_allocs=%llu ",
            u(avant_g_stats.collections), u(avant_g_stats.young_collections),
-           u(avant_g_stats.full_collections), u(avant_g_stats.allocated_bytes),
+           u(avant_g_stats.full_collections), u(gc_ctr_get(&avant_g_stats.allocated_bytes)),
            u(avant_g_stats.copied_bytes), u(avant_g_stats.live_bytes), u(c->peak_live),
-           u(avant_g_stats.peak_heap), u(c->root.interiors),
+           u(gc_ctr_get(&avant_g_stats.peak_heap)), u(c->root.interiors),
            u(c->yng.sticky), u(avant_young_bytes / (1024ull * 1024ull)), u(avant_nursery_held),
-           u(gc_heap.mature_since_full), u(c->root.roots), u(c->root.reloads), u(c->root.enters),
+           u(gc_heap.mature_since_full), u(root.roots), u(root.reloads), u(root.enters),
            u(avant_inline_allocs));
 }
 
@@ -88,6 +119,9 @@ static void print_def(StatsLine *l) {
            u(c->blocks), u(c->live_lines), u(c->wasted), u(c->hist[0]), u(c->hist[1]),
            u(c->hist[2]), u(c->hist[3]), u(c->hist[4]), u(c->hist[5]), u(c->evac_blocks),
            u(c->evac_bytes), u(c->freed_blocks), u(c->skipped));
+  if (c->stop_lines) {
+    line_add(l, "def_stop_lines=%llu ", u(c->stop_lines));
+  }
 }
 
 static void print_srv(StatsLine *l) {
@@ -260,11 +294,12 @@ static void print_verify(StatsLine *l) {
     return;
   }
   line_add(l, " verify=%s verify_whole=%llu verify_incr=%llu verify_pages=%llu verify_pages_skipped=%llu"
-              " verify_trace_incr=%llu verify_fallback=%llu verify_held_max=%llu/%llu verify_unprotected=%llu",
+              " verify_trace_incr=%llu verify_fallback=%llu verify_held_max=%llu/%llu verify_unprotected=%llu"
+              " verify_marks_clean=%llu",
            gc_heap.sd_mode ? "incremental" : "whole", u(gc_heap.v_whole), u(gc_heap.v_incr),
            u(gc_heap.v_pages_checked), u(gc_heap.v_pages_skipped), u(gc_heap.v_tincr),
            u(gc_heap.v_fallback), u(gc_heap.v_held_blocks_max), u(gc_heap.v_held_runs_max),
-           u(gc_heap.v_unprotected));
+           u(gc_heap.v_unprotected), u(gc_verify_marks_clean()));
 }
 
 void gc_print_stats(void) {
@@ -293,6 +328,15 @@ void gc_print_stats(void) {
 void avant_gc_stats(AvantGcStats *out) {
   gc_alloc_sync();
   if (out) {
-    *out = avant_g_stats;
+    /* The collections' counts change only in a collection, which does not
+     * run while this thread does; the allocated bytes and the peak are
+     * written by other threads' allocation (gc_ctr_add's comment). */
+    out->collections = avant_g_stats.collections;
+    out->young_collections = avant_g_stats.young_collections;
+    out->full_collections = avant_g_stats.full_collections;
+    out->allocated_bytes = gc_ctr_get(&avant_g_stats.allocated_bytes);
+    out->copied_bytes = avant_g_stats.copied_bytes;
+    out->live_bytes = avant_g_stats.live_bytes;
+    out->peak_heap = gc_ctr_get(&avant_g_stats.peak_heap);
   }
 }

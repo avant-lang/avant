@@ -7,11 +7,14 @@
 # and repeated lengths: /echo answers with the
 # request's head as it arrived, the lines joined by "|"; /to?URL answers
 # 302 with Location: URL; /drip sends its body a byte every 0.25 s and
-# /stall two bytes of it, then nothing for 5 s.
+# /stall two bytes of it, then nothing for 5 s; /reset sends half a head
+# and resets the connection (SO_LINGER 0), /reset-first resets it before
+# a byte of its answer, /nothing closes it cleanly before a byte.
 # Usage: keep_server.py PORT_FILE KEEP. Writes its port to PORT_FILE and
 # serves until GET /__stop, which it answers and then exits.
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -47,6 +50,15 @@ ANSWERS = {
     "/cl-list": [b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello"],
     "/cl-folded": [b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n 2\r\n\r\nhello"],
     "/cl-bad": [b"HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\nhello"],
+    # Folded header lines (obs-fold), which the client joins to the field
+    # they continue.
+    "/folded": [b"HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\n\tc\r\nX-Empty:\r\n  d\r\nX-B: e\r\nContent-Length: 5\r\n\r\nhello"],
+    # Transfer-Encoding lists: chunked counts only as the last coding.
+    "/te-xchunked": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-chunked-gzip": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-gzip-chunked": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-two-lines": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
+    "/te-folded": [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\r\n chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"],
 }
 
 
@@ -70,6 +82,13 @@ def serve(c):
             # Two bytes of a body of 10, then nothing for 5 s.
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
             time.sleep(5)
+            return
+        if path in ("/reset", "/reset-first", "/nothing"):
+            if path == "/reset":
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-")
+                time.sleep(0.1)
+            if path != "/nothing":
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             return
         if path.startswith("/to?"):
             # A redirect to the URL after "?", as given.

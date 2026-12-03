@@ -155,20 +155,18 @@ fn test_scratch(c: Checks) {
     want.push(143)
     want.push(130)
     want.push(129)
-    k = 0
-    while k < sigs.size {
-      out = "${work}/sig-${sigs[k]}.path"
-      sig_code = run_signalled(sigs[k], bin, out, "${work}/sig-${sigs[k]}.log")
+    for k, sig in sigs {
+      out = "${work}/sig-${sig}.path"
+      sig_code = run_signalled(sig, bin, out, "${work}/sig-${sig}.log")
       sig_dir = read_all(out)
-      c.eq_int(sig_code, want[k], "SIG${sigs[k]} status kept")
-      c.expect(sig_dir.size > 0 && !fs.exists(sig_dir), "removed on SIG${sigs[k]}")
+      c.eq_int(sig_code, want[k], "SIG${sig} status kept")
+      c.expect(sig_dir.size > 0 && !fs.exists(sig_dir), "removed on SIG${sig}")
       child_pid = read_all("${out}.pid")
       gone_args: Array(String) = []
       gone_args.push("-c")
       gone_args.push("s=$(ps -o stat= -p ${child_pid} 2>/dev/null); case \"$s\" in ''|Z*) exit 0 ;; *) exit 1 ;; esac")
-      c.expect(child_pid.size > 0, "SIG${sigs[k]} child recorded its pid")
-      c.eq_int((process.run("/bin/sh", gone_args) ?? -1), 0, "SIG${sigs[k]} reaches the blocking child")
-      k += 1
+      c.expect(child_pid.size > 0, "SIG${sig} child recorded its pid")
+      c.eq_int((process.run("/bin/sh", gone_args) ?? -1), 0, "SIG${sig} reaches the blocking child")
     }
 
     keep_env: Array(String) = []
@@ -268,18 +266,16 @@ fn test_scratch(c: Checks) {
     crashes = ["11", "7", "8", "abort"]
     crash_names = ["SIGSEGV", "SIGBUS", "SIGFPE", "SIGABRT"]
     crash_codes = [139, 135, 136, 134]
-    q = 0
-    while q < crashes.size {
+    for q, crash in crashes {
       cbase = "${work}/crash-base-${q}"
       mkdir_p(cbase)
       crc = "${work}/crash-${q}.rc"
       csh = "${work}/crash-${q}.sh"
-      _ = fs.write(csh, "#!/bin/sh\nAVANT_KEEP_TMP= TMPDIR='${cbase}' CRASH_SIG=${crashes[q]} '${crash_bin}' > '${work}/crash-${q}.log' 2>&1\necho $? > '${crc}'\n")
+      _ = fs.write(csh, "#!/bin/sh\nAVANT_KEEP_TMP= TMPDIR='${cbase}' CRASH_SIG=${crash} '${crash_bin}' > '${work}/crash-${q}.log' 2>&1\necho $? > '${crc}'\n")
       _ = process.run("/usr/bin/timeout", bounded_sh(csh, "60"))
       c.eq_int(nth_line(read_all(crc), 0).to_i() ?? -1, crash_codes[q], "a program killed by ${crash_names[q]} still dies by it")
       cleft = fs.list(cbase) ?? empty_strs()
       c.eq_int(cleft.size, 0, "${crash_names[q]} leaves nothing in TMPDIR")
-      q += 1
     }
 
     // A program whose standard output is a pipe
@@ -298,18 +294,16 @@ fn test_scratch(c: Checks) {
     // hanging the suite.
     pipe_modes = ["", "trap '' PIPE\n"]
     pipe_names = ["", " (SIGPIPE ignored by the parent)"]
-    pm = 0
-    while pm < pipe_modes.size {
+    for pm, pipe_mode in pipe_modes {
       pbase = "${work}/pipe-base-${pm}"
       mkdir_p(pbase)
       prc = "${work}/pipe-${pm}.rc"
       psh = "${work}/pipe-${pm}.sh"
-      _ = fs.write(psh, "#!/bin/sh\n${pipe_modes[pm]}(AVANT_KEEP_TMP= TMPDIR='${pbase}' CRASH_SIG=pipe '${crash_bin}' 2> '${work}/pipe-${pm}.log'; echo $? > '${prc}') | head -c 1 > /dev/null\n")
+      _ = fs.write(psh, "#!/bin/sh\n${pipe_mode}(AVANT_KEEP_TMP= TMPDIR='${pbase}' CRASH_SIG=pipe '${crash_bin}' 2> '${work}/pipe-${pm}.log'; echo $? > '${prc}') | head -c 1 > /dev/null\n")
       _ = process.run("/usr/bin/timeout", bounded_sh(psh, "60"))
       c.eq_int(nth_line(read_all(prc), 0).to_i() ?? -1, 141, "a program cut by a closed pipe still dies by SIGPIPE${pipe_names[pm]}")
       pleft = fs.list(pbase) ?? empty_strs()
       c.eq_int(pleft.size, 0, "SIGPIPE leaves nothing in TMPDIR${pipe_names[pm]}")
-      pm += 1
     }
     loud = scratch_dir()
     mkdir_p("${loud}/tests")
@@ -340,20 +334,18 @@ fn test_scratch(c: Checks) {
     full_bin = "${work}/full.bin"
     c.eq_int(compile_av(compiler, full_src, full_bin, "${work}/full.clog"), 0, "the /dev/full program compiles")
     fulls = ["loop", "float", "bool", "int", "str"]
-    fq = 0
-    while fq < fulls.size {
+    for fq, full in fulls {
       fbase = "${work}/full-base-${fq}"
       mkdir_p(fbase)
       frc = "${work}/full-${fq}.rc"
       fsh = "${work}/full-${fq}.sh"
       flog = "${work}/full-${fq}.log"
-      _ = fs.write(fsh, "#!/bin/sh\nAVANT_KEEP_TMP= TMPDIR='${fbase}' FULL=${fulls[fq]} '${full_bin}' > /dev/full 2> '${flog}'\necho $? > '${frc}'\n")
+      _ = fs.write(fsh, "#!/bin/sh\nAVANT_KEEP_TMP= TMPDIR='${fbase}' FULL=${full} '${full_bin}' > /dev/full 2> '${flog}'\necho $? > '${frc}'\n")
       _ = process.run("/usr/bin/timeout", bounded_sh(fsh, "60"))
-      c.eq_int(nth_line(read_all(frc), 0).to_i() ?? -1, 1, "a failed write to stdout (${fulls[fq]}) exits 1")
-      c.expect(read_all(flog).contains("avant runtime: cannot write to standard output: No space left on device"), "a failed write to stdout (${fulls[fq]}) names the stream and the reason")
+      c.eq_int(nth_line(read_all(frc), 0).to_i() ?? -1, 1, "a failed write to stdout (${full}) exits 1")
+      c.expect(read_all(flog).contains("avant runtime: cannot write to standard output: No space left on device"), "a failed write to stdout (${full}) names the stream and the reason")
       fleft = fs.list(fbase) ?? empty_strs()
-      c.eq_int(fleft.size, 0, "a failed write to stdout (${fulls[fq]}) leaves nothing in TMPDIR")
-      fq += 1
+      c.eq_int(fleft.size, 0, "a failed write to stdout (${full}) leaves nothing in TMPDIR")
     }
     c.expect(unset_dir.contains("/tmp/avant-"), "no TMPDIR falls back to /tmp")
     c.expect(!fs.exists(unset_dir), "fallback directory removed")

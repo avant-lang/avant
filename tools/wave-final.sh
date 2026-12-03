@@ -23,6 +23,15 @@
 # whole machine for every step whatever WAVE_RUNNER says: the `lock:` line
 # and the script's first line on stdout say so.
 #
+# The CPUs a step declares: a word of the runner that is `@CPUS@` becomes the
+# CPUs the step uses (`--cpus @CPUS@`: the runner's own queue counts each
+# shared run's declared CPUs against its budget, so a step that declares 1 and
+# uses 12 lets the budget hold far more than it says). Each step names its
+# own, the CPUs it used on average in the finals of the last rounds (the gate
+# 11 to 18, the goldens' passes 3 to 11, the neutrality 1 to 4, the cases'
+# check 13, a build 1 to 2, the stress pass of d-stress 1 to 2, the
+# LangArena counts 3). A runner without `@CPUS@` declares nothing, as before.
+#
 # WAVE_GROUP=1 (with WAVE_RUNNER): the shared steps from 1b to 5c run in one
 # runner call, `final: shared steps` (the script calling itself with
 # WAVE_PART=shared), instead of one call each: the lock is taken once, so
@@ -33,7 +42,7 @@
 # call's wall and wait; the steps' own walls then have no wait beside them.
 #
 # WAVE_ONLY=stats,la (any of cases, gate, goldens, stats, smoke, neutral,
-# la; unset: every step): run only those steps, after the head's provenance,
+# dstress, instruments, la; unset: every step): run only those steps, after the head's provenance,
 # the letters' hashes and the nm check. A run without the gate builds C' first
 # (tools/letters.sh runtime b c-llvm, one shared run `final: build`;
 # WAVE_BUILD=0 when bin/ is current). Its last line reads `WAVE PARTIAL GREEN`
@@ -73,7 +82,18 @@
 #      once on stdout too; with WAVE_CASES_STOP=1 a red one ends the run
 #      there (the gate's suites would only say it again, later)
 #   2. the gate (tools/gate.sh) with the standard GC list (overlapping
-#      two at a time, the gate's default): OUT/gate, gate.out, gate-wall.txt
+#      two at a time, the gate's default): OUT/gate, gate.out, gate-wall.txt.
+#      The list is the stress mode, the young generation of 1 MiB, the
+#      verifier and the nursery off, and, in a final that touches the
+#      collector, the runtime or the compiler, the sixth pass: the stress
+#      mode with every object kept young, and moved, through its first 16
+#      collections (AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16), which finds a
+#      runtime call that keeps an argument made several allocations before
+#      it without a handle where the stress mode alone cannot. "Touches":
+#      a file under runtime/ or compiler/ differs from WAVE_BASE's merge
+#      base; without WAVE_BASE every final runs it. WAVE_SIXTH=1 runs it
+#      whatever the files, WAVE_SIXTH=0 never (WAVE_STRESS_AGE: another age);
+#      SUMMARY.txt's `sixth:` line says which and why
 #   3. letters.txt: sha256 of B, C', D' and avant_rt.o; nm.txt: the global
 #      symbols of avant_rt.o against runtime/avant_rt.exports
 #   4. the run goldens with C' in --debug, bare and --release, and once
@@ -86,7 +106,8 @@
 #      in three modes, under the default environment, AVANT_NURSERY=0,
 #      AVANT_GC_VERIFY=1 and AVANT_YOUNG_MB=1, AVANT_GC_STATS=1: 36 .out
 #      and 36 .err files): OUT/gcstats; with BASE_STATS (an earlier run's
-#      OUT/gcstats), else the base cache's set when WAVE_BASE is given
+#      OUT/gcstats, or that run's own OUT, whose gcstats/ or beside/gcstats/
+#      is read), else the base cache's set when WAVE_BASE is given
 #      (of the merge base, as 5c),
 #      stats.txt compares every file with the pause_*_ns fields removed
 #   5b. the smoke test: tools/package.sh packs C' (bin/avant-c-llvm, with
@@ -98,6 +119,40 @@
 #      x86-64), and install.sh from the tarball into a private HOME with
 #      the smoke cases on the installed compiler: archive.txt,
 #      isa-check.log, install-check.log; red when either fails
+#   5d. d-stress: the compiler built by itself under the full stress mode
+#      (tools/d-stress.sh: D' must be C' byte for byte), and, when the sixth
+#      pass runs (step 2), again under its variant: OUT/dstress,
+#      OUT/dstress-age, dstress.log; red when a D' differs or a build fails.
+#      One thread each, beside the gate with WAVE_BESIDE
+#   5e. the instruments the change calls for (tools/instruments.sh: the
+#      per-final parts of the AddressSanitizer, UndefinedBehaviorSanitizer
+#      and ThreadSanitizer passes, the checked verdicts over the suite and
+#      tools/la-modes.sh, the v4 pass under Intel SDE, the runtime's coverage
+#      with its floors hard), chosen by the files changed since WAVE_BASE's
+#      merge base (tools/instruments.sh --select, whose header names the
+#      paths of each); every one without WAVE_BASE; WAVE_INSTRUMENTS=all,
+#      none or a comma list decides instead. They start once C' is built
+#      (beside the gate, in the beside run's copy, with WAVE_BESIDE) and run
+#      at once, each step through WAVE_RUNNER with its own CPUs: OUT/instruments
+#      (or OUT/beside/instruments), one `instruments:` line per instrument,
+#      red when one is (a sanitizer report, a failed or verdict-trapped
+#      check, a v4 difference, a coverage floor missed). The step is bounded
+#      by the instruments' work, not the wall (tools/cpu-bound.py): red when
+#      their process tree uses more CPU time than the sum of each one's
+#      budget, or when nothing of it moves (no CPU time, no process started
+#      or ended) for WAVE_INSTRUMENTS_STALL seconds (default 600, twice the
+#      test runner's own stall bound, so a stuck test file is named by the
+#      runner first). A step waiting in the lock runner's queue (for the
+#      CPU budget, or behind a whole-machine request) is neither: under a
+#      timing hold or a load of 150 the steps' waits took longer than the
+#      instruments' work, and a wall bound of two hours stopped them with
+#      every instrument green so far. Each budget is about three times the
+#      CPU time (user and system) the instrument's runner steps used in six
+#      finals at loads of 35 to 160, rounded up: address 13,000 s (4,230
+#      measured), undefined 11,000 (3,430), thread 2,000 (305), checked
+#      8,000 (the suite's 2,270 and la-modes' 300), v4 3,000 (980),
+#      coverage 52,000 (17,130); WAVE_INSTRUMENTS_CPU gives the whole
+#      budget instead. A stop names its cause in the `instruments:` line
 #   5c. only with WAVE_BASE (a revision, such as the branch the wave starts
 #      from): the neutrality, tools/neutral.sh with the base cache's entry
 #      of the base (tools/base-cache.sh, built when missing) as the base,
@@ -152,7 +207,8 @@
 # The timed step (LangArena) assumes nothing else runs and the governor is
 # `performance` (governor.txt records it; the script does not stop on it).
 # The gate's wall time is recorded, and compared only when it ran alone.
-# Every child runs under timeout with stdin from /dev/null.
+# Every child runs under timeout (the instruments under tools/cpu-bound.py, 5e)
+# with stdin from /dev/null.
 #
 # Stopping it: a TERM, INT or HUP (the outer
 # `timeout -k 10 N` firing, or a signal by hand) stops the running step and
@@ -194,7 +250,8 @@ if [ "${1:-}" = --stats-base ]; then
   root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd); cd "$root" || exit 2
   sp=$(realpath -m "$2"); srev=${3:-HEAD}
   sno() { echo "stats base: no ($1)"; exit 1; }
-  [ -d "$sp/gcstats" ] && [ -s "$sp/la/table.md" ] || sno "$sp has no gcstats/ or la/table.md"
+  # (a final that ran its statistics beside the gate keeps them in beside/gcstats)
+  { [ -d "$sp/gcstats" ] || [ -d "$sp/beside/gcstats" ]; } && [ -s "$sp/la/table.md" ] || sno "$sp has no gcstats/ (or beside/gcstats/) or la/table.md"
   tail -n 1 "$sp/SUMMARY.txt" 2> /dev/null | grep -q '^WAVE \(FINAL\|PARTIAL\) GREEN' || sno "$sp did not end green"
   sptree=$(sed -n '2p' "$sp/head.txt" 2> /dev/null)
   srtree=$(git rev-parse -q --verify "$srev^{tree}") || sno "no commit $srev"
@@ -214,6 +271,14 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 out=$(realpath -m "$1")
 base=${2:+$(realpath -m "$2")}
+# BASE_STATS is an earlier run's gcstats directory, or the run's own
+# directory (its gcstats/, or beside/gcstats/ when its statistics ran beside
+# the gate). `base_final` is the directory of that run: its la/ is there.
+if [ -n "$base" ]; then
+  if [ -d "$base/gcstats" ]; then base=$base/gcstats
+  elif [ -d "$base/beside/gcstats" ]; then base=$base/beside/gcstats; fi
+fi
+base_final() { bf=$(dirname "$base"); if [ "$(basename "$bf")" = beside ] && [ ! -d "$bf/la" ]; then bf=$(dirname "$bf"); fi; echo "$bf"; }
 # (OUT is made before the private /tmp, to be bound into it: the run inside
 # finds it made.)
 [ "${WAVE_IN_PRIVATE_TMP:-}" != 1 ] && [ -e "$out" ] && { echo "wave-final: $out exists" >&2; exit 2; }
@@ -287,19 +352,25 @@ fi
 [ -n "$run_start" ] || run_start=$(date +%s%N)
 run_mark=${WAVE_FINAL_RUN:+$WAVE_FINAL_RUN/}$$-$run_start
 run() { env --default-signal=INT,QUIT WAVE_FINAL_RUN="$run_mark" "$@" & cur=$!; wait "$cur"; rc_run=$?; cur=""; return $rc_run; }
-# lk shared|timed STEP CMD...: run CMD through WAVE_RUNNER on that side of
+# lk shared[/CPUS]|timed STEP CMD...: run CMD through WAVE_RUNNER on that side of
 # the machine lock, as `final: STEP`; without WAVE_RUNNER, run it as it is.
+# CPUS (shared only) is what the step uses: it replaces a word `@CPUS@` of the
+# runner; a step that names none, or a timed one (it holds the whole machine),
+# runs without `--cpus @CPUS@`, whatever the runner's own default is.
 runner=${WAVE_RUNNER:-}
 via=""
 lk() {
-  l_side=$1 l_step=$2; shift 2
+  l_side=${1%%/*} l_cpus=""; case "$1" in */*) l_cpus=${1#*/} ;; esac
+  l_step=$2; shift 2
   lk_start=""; rm -f "$out/.lk-start.$$"
   if [ -n "$runner" ]; then
     via=1
+    if [ -n "$l_cpus" ] && [ "$l_side" = shared ]; then l_runner=$(printf '%s' "$runner" | sed "s/@CPUS@/$l_cpus/g")
+    else l_runner=$(printf '%s' "$runner" | sed 's/ *--cpus @CPUS@//'); fi
     # The command's own start, the lock granted, in OUT/.lk-start: a step's
     # wall leaves the lock's wait out (lk_wait).
     # shellcheck disable=SC2086,SC2016
-    run $runner --"$l_side" --step "final: $l_step" --kind "${WAVE_RUN_KIND:-new}" -- sh -c 'date +%s.%N > "$0"; exec "$@"' "$out/.lk-start.$$" "$@"
+    run $l_runner --"$l_side" --step "final: $l_step" --kind "${WAVE_RUN_KIND:-new}" -- sh -c 'date +%s.%N > "$0"; exec "$@"' "$out/.lk-start.$$" "$@"
   else run "$@"; fi
   l_rc=$?; via=""
   [ -s "$out/.lk-start.$$" ] && lk_start=$(cat "$out/.lk-start.$$"); rm -f "$out/.lk-start.$$"
@@ -501,11 +572,11 @@ case "$held_mode" in
 esac
 [ "${WAVE_PART:-}" = shared ] || echo "wave-final: $lock_line"
 # want STEP: whether WAVE_ONLY (a comma-separated list of cases, gate,
-# goldens, stats, smoke, neutral, la; unset: all) names the step.
+# goldens, stats, smoke, neutral, dstress, la; unset: all) names the step.
 # beside_steps: the steps the beside run (WAVE_BESIDE, below) takes once it is
 # started (beside_used set; beside_pid is its process until it is waited for):
 # this instance neither runs nor reports them itself.
-beside_steps=goldens,stats,smoke,neutral
+beside_steps=goldens,stats,smoke,neutral,dstress,instruments
 want() {
   [ -n "$beside_used" ] && case ",$beside_steps," in *",$1,"*) return 1 ;; esac
   [ -z "${WAVE_ONLY:-}" ] && return 0; case ",$WAVE_ONLY," in *",$1,"*) return 0 ;; esac; return 1
@@ -516,9 +587,45 @@ partial=""
 if [ -n "${WAVE_ONLY:-}" ]; then
   partial=1
   for w_x in $(echo "$WAVE_ONLY" | tr ',' ' '); do
-    case "$w_x" in cases|gate|goldens|stats|smoke|neutral|la) ;; *) echo "wave-final: WAVE_ONLY names '$w_x': one of cases, gate, goldens, stats, smoke, neutral, la" >&2; exit 2 ;; esac
+    case "$w_x" in cases|gate|goldens|stats|smoke|neutral|dstress|instruments|la) ;; *) echo "wave-final: WAVE_ONLY names '$w_x': one of cases, gate, goldens, stats, smoke, neutral, dstress, instruments, la" >&2; exit 2 ;; esac
   done
 fi
+# The sixth collector pass (step 2) and the d-stress under it (5d): in a
+# final that touches runtime/ or compiler/ since WAVE_BASE's merge base, in
+# every final without WAVE_BASE; WAVE_SIXTH=1 or 0 decides it instead (the
+# beside run is given this run's choice).
+stress_age=${WAVE_STRESS_AGE:-16}
+case "${WAVE_SIXTH:-}" in
+  1) sixth=1; sixth_why="WAVE_SIXTH=1" ;;
+  0) sixth=0; sixth_why="WAVE_SIXTH=0" ;;
+  *) if [ -z "${WAVE_BASE:-}" ]; then sixth=1; sixth_why="WAVE_BASE unset"
+     else
+       s_base=$(git merge-base "$WAVE_BASE" HEAD 2> /dev/null) || s_base=$WAVE_BASE
+       s_n=$(git diff --name-only "$s_base" HEAD -- runtime compiler 2> /dev/null | wc -l)
+       if [ "$s_n" -gt 0 ]; then sixth=1; sixth_why="$s_n files under runtime/ or compiler/ changed since $(git rev-parse --short=8 "$s_base" 2> /dev/null)"
+       else sixth=0; sixth_why="no file under runtime/ or compiler/ changed since $(git rev-parse --short=8 "$s_base" 2> /dev/null)"; fi
+     fi ;;
+esac
+# The instruments (step 5e): the ones the files changed since WAVE_BASE's
+# merge base call for (tools/instruments.sh --select), every one without
+# WAVE_BASE; WAVE_INSTRUMENTS (all, none, or a comma list) decides instead
+# (the beside run is given this run's list).
+inst_all="address undefined thread checked v4 coverage"
+case "${WAVE_INSTRUMENTS:-}" in
+  "") if [ -z "${WAVE_BASE:-}" ]; then inst_list=$inst_all; inst_why="WAVE_BASE unset: every one"
+      elif inst_sel=$(sh tools/instruments.sh --select "$WAVE_BASE" HEAD 2> /dev/null < /dev/null); then
+        inst_list=$(printf '%s\n' "$inst_sel" | sed -n 's/^\([a-z0-9]*\): run .*/\1/p' | tr '\n' ' ' | sed 's/ $//')
+        inst_why="by the paths changed since $WAVE_BASE's merge base: $(printf '%s\n' "$inst_sel" | tr '\n' ';' | sed 's/;$//')"
+      else inst_list=$inst_all; inst_why="tools/instruments.sh --select $WAVE_BASE failed: every one"; fi ;;
+  all) inst_list=$inst_all; inst_why="WAVE_INSTRUMENTS=all" ;;
+  none) inst_list=""; inst_why="WAVE_INSTRUMENTS=none" ;;
+  *) inst_list=$(printf '%s' "$WAVE_INSTRUMENTS" | tr ',' ' '); inst_why="WAVE_INSTRUMENTS=$WAVE_INSTRUMENTS" ;;
+esac
+# (the beside run says why its caller chose the list)
+[ -n "${WAVE_INSTRUMENTS_WHY:-}" ] && inst_why=$WAVE_INSTRUMENTS_WHY
+for i_x in $inst_list; do
+  case " $inst_all " in *" $i_x "*) ;; *) echo "wave-final: WAVE_INSTRUMENTS names '$i_x': one of $inst_all, all or none" >&2; exit 2 ;; esac
+done
 # The steps on the shared side, 1b to 5c: run step by step, each through
 # the runner, or (WAVE_GROUP=1, with WAVE_RUNNER) by the script itself
 # called again (WAVE_PART=shared) under one runner call.
@@ -526,7 +633,7 @@ shared_steps() {
 # 1b. the test files compile: a minute's check before the gate's suites.
 if want cases; then
 curname=cases
-lk shared cases timeout -k 10 900 sh tools/cases-check.sh "$out/cases" < /dev/null > "$out/cases.log" 2>&1
+lk shared/13 cases timeout -k 10 900 sh tools/cases-check.sh "$out/cases" < /dev/null > "$out/cases.log" 2>&1
 crc=$?
 if [ -f "$out/cases/summary.txt" ]; then cases_line=$(head -n 1 "$out/cases/summary.txt")
 else cases_line="cases: red (rc=$crc, no summary: cases.log)"; fi
@@ -543,15 +650,15 @@ else skipped cases cases; fi
 # while the gate runs here. They are the same checks; what they prove is the
 # copy's C', which step 3's sha256 check against the gate's own C' makes the
 # one the gate proved. The wall drops by the goldens' stress pass and the rest.
-if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || want smoke || want neutral; }; then
-  bo=""; for b_x in goldens stats smoke neutral; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
+if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || want smoke || want neutral || want dstress || want instruments; }; then
+  bo=""; for b_x in goldens stats smoke neutral dstress instruments; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
   beside_tree=$out/beside-tree
   if mkdir -p "$beside_tree" && git worktree add -q --detach "$beside_tree/avant" HEAD < /dev/null > "$out/beside-setup.log" 2>&1 \
      && mkdir -p "$beside_tree/avant/bin" && cp -a bin/re2c "$beside_tree/avant/bin/re2c" && { for b_s in bin/v*; do [ -e "$b_s" ] && cp -a "$b_s" "$beside_tree/avant/bin/"; done; true; } \
      && { [ ! -d langarena ] || cp -a langarena "$beside_tree/avant/langarena"; } \
      && ln -s "$(realpath "$root/../LangArena" 2>/dev/null || echo /nonexistent)" "$beside_tree/LangArena"; then
     rm -rf "$beside_tree/avant/langarena/tmp"
-    (cd "$beside_tree/avant" && exec env WAVE_FINAL_RUN="$run_mark" WAVE_ONLY="$bo" WAVE_BESIDE=0 WAVE_GROUP=0 WAVE_PART= WAVE_LA=0 ${WAVE_BESIDE_STRESS_LIMIT:+GOLDEN_RUN_LIMIT_STRESS=$WAVE_BESIDE_STRESS_LIMIT} sh tools/wave-final.sh "$out/beside" ${base:+"$base"} < /dev/null > "$out/beside.log" 2>&1) &
+    (cd "$beside_tree/avant" && exec env WAVE_FINAL_RUN="$run_mark" WAVE_ONLY="$bo" WAVE_SIXTH="$sixth" WAVE_INSTRUMENTS="$(echo "${inst_list:-none}" | tr ' ' ',')" WAVE_INSTRUMENTS_WHY="$inst_why" WAVE_BESIDE=0 WAVE_GROUP=0 WAVE_PART= WAVE_LA=0 ${WAVE_BESIDE_STRESS_LIMIT:+GOLDEN_RUN_LIMIT_STRESS=$WAVE_BESIDE_STRESS_LIMIT} sh tools/wave-final.sh "$out/beside" ${base:+"$base"} < /dev/null > "$out/beside.log" 2>&1) &
     beside_pid=$!; beside_used=1
     echo "wave-final: $bo run beside the gate in $beside_tree/avant (WAVE_BESIDE=1, the default; WAVE_BESIDE=0 runs them after it), pid $beside_pid"
   else
@@ -561,9 +668,12 @@ if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || w
 fi
 
 # 2. the gate
+if want gate || want dstress; then step "sixth: $([ "$sixth" = 1 ] && echo "the stress pass that keeps objects young (AVANT_GC_STRESS_AGE=$stress_age) runs" || echo "not run") ($sixth_why)"; fi
 if want gate; then
 t0=$(now); curname=gate
-lk shared gate env GATE_OUT="$out/gate" GATE_GC_ENV='AVANT_GC_STRESS=1;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0' \
+gc_list='AVANT_GC_STRESS=1;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0'
+[ "$sixth" = 1 ] && gc_list="AVANT_GC_STRESS=1;AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=$stress_age;AVANT_YOUNG_MB=1;AVANT_GC_VERIFY=1;AVANT_NURSERY=0"
+lk shared/16 gate env GATE_OUT="$out/gate" GATE_GC_ENV="$gc_list" \
   timeout -k 10 3600 sh tools/gate.sh < /dev/null > "$out/gate.out" 2>&1
 rc=$?; t1=$(now); echo "wall $(own "$t0" "$t1")" > "$out/gate-wall.txt"
 if [ $rc -eq 0 ] && grep -q '^GATE PASS' "$out/gate.out"; then step "gate: pass, $(cat "$out/gate-wall.txt")"; else step "gate: red (rc=$rc; $(tail -1 "$out/gate.out"))"; fi
@@ -576,11 +686,36 @@ else
   # The steps that remain run C' (and the statistics' fixtures, the smoke
   # test's archive), which the gate builds: build it here, once
   # (WAVE_BUILD=0: the checkout's bin/ is current).
-  if [ "${WAVE_BUILD:-1}" != 0 ] && { want gate || want goldens || want stats || want smoke || want neutral || want la; }; then
+  if [ "${WAVE_BUILD:-1}" != 0 ] && { want gate || want goldens || want stats || want smoke || want neutral || want instruments || want la; }; then
     t0=$(now); curname=build
-    lk shared build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1
+    lk shared/2 build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1
     rc=$?; t1=$(now)
     if [ $rc -eq 0 ] && [ -x bin/avant-c-llvm ]; then step "build: C' built by the letters (runtime, b, c-llvm), $(own "$t0" "$t1")"; else step "build: red (rc=$rc: build.log)"; fi
+  fi
+fi
+
+# 5e (started). The instruments, once C' is built: in the background, each
+# step through the runner on its own, so they run beside the steps below
+# (and, in the beside run, beside the gate); their lines come at 5e.
+inst_pid=""
+if want instruments; then
+  if [ -n "$inst_list" ] && [ -x bin/avant-c-llvm ]; then
+    # shellcheck disable=SC2086 # one word per instrument
+    # (each step on the shared side, with this run's kind; the runner's own
+    # `--cpus @CPUS@` is kept for the tools to fill in)
+    # bounded by the instruments' CPU time and a stall, not the wall (see 5e in the header)
+    inst_cpu=${WAVE_INSTRUMENTS_CPU:-0}
+    if [ "$inst_cpu" -le 0 ] 2> /dev/null; then
+      inst_cpu=0
+      for i_x in $inst_list; do
+        case $i_x in address) inst_cpu=$((inst_cpu + 13000)) ;; undefined) inst_cpu=$((inst_cpu + 11000)) ;; thread) inst_cpu=$((inst_cpu + 2000)) ;;
+          checked) inst_cpu=$((inst_cpu + 8000)) ;; v4) inst_cpu=$((inst_cpu + 3000)) ;; coverage) inst_cpu=$((inst_cpu + 52000)) ;; esac
+      done
+    fi
+    env INSTRUMENTS_RUNNER="${runner:+$runner --shared --kind ${WAVE_RUN_KIND:-new}}" WAVE_FINAL_RUN="$run_mark" \
+      python3 -I tools/cpu-bound.py --stall "${WAVE_INSTRUMENTS_STALL:-600}" "$inst_cpu" -- \
+      sh tools/instruments.sh "$out/instruments" $inst_list < /dev/null > "$out/instruments.log" 2>&1 &
+    inst_pid=$!
   fi
 fi
 
@@ -596,7 +731,7 @@ if [ -n "$beside_pid" ]; then
   curname=beside
   wait "$beside_pid"; brc=$?; beside_pid=""
   # Its steps' lines (not its provenance, the skipped steps, nor its final line).
-  grep '^\(build\|goldens\|gcstats\|archive\|smoke\|neutral\):' "$out/beside/SUMMARY.txt" 2>/dev/null | grep -v ': skipped (WAVE_ONLY' > "$out/beside-lines.txt"
+  grep '^\(build\|goldens\|gcstats\|archive\|smoke\|neutral\|d-stress\|instruments\):' "$out/beside/SUMMARY.txt" 2>/dev/null | grep -v ': skipped (WAVE_ONLY' > "$out/beside-lines.txt"
   while IFS= read -r b_l; do step "$b_l"; done < "$out/beside-lines.txt"
   # The copy's C' is the gate's: the same bytes (a tree built in another directory gives them).
   b_bad=""
@@ -611,9 +746,11 @@ fi
 
 # 4. the run goldens
 if want goldens; then
+# golden_cpus NAME: the CPUs a goldens pass uses (the finals' averages: debug 3 to 5, bare 7 to 10, release 7 to 11, stress 4 to 10).
+golden_cpus() { case "$1" in debug) echo 5 ;; bare) echo 8 ;; release) echo 11 ;; stress) echo 6 ;; *) echo 4 ;; esac; }
 golden() { # NAME MODE ENV
   t0=$(now); curname="goldens $1"
-  lk shared "goldens $1" env GOLDEN_COMPILER=bin/avant-c-llvm GOLDEN_ENV="$3" GOLDEN_MODE="$2" GOLDEN_OUT="$out/goldens-$1" \
+  lk shared/$(golden_cpus "$1") "goldens $1" env GOLDEN_COMPILER=bin/avant-c-llvm GOLDEN_ENV="$3" GOLDEN_MODE="$2" GOLDEN_OUT="$out/goldens-$1" \
     timeout -k 10 3600 sh tools/run-goldens.sh < /dev/null > "$out/goldens-$1.log" 2>&1
   rc=$?; t1=$(now)
   line=$(grep -iE 'same|different|skipped' "$out/goldens-$1.log" | tail -1)
@@ -644,7 +781,7 @@ entry=""; entry_why=""
 if [ -n "${WAVE_BASE:-}" ] && { want stats || want neutral || want la; }; then
   wbase=$(git merge-base "$WAVE_BASE" HEAD 2>/dev/null) || wbase=$WAVE_BASE
   curname="base cache"
-  if lk shared "base cache" sh -c 'sh tools/base-cache.sh "$1" > "$2/base-cache.txt" 2> "$2/base-cache.log" < /dev/null' base-cache "$wbase" "$out"; then
+  if lk shared/2 "base cache" sh -c 'sh tools/base-cache.sh "$1" > "$2/base-cache.txt" 2> "$2/base-cache.log" < /dev/null' base-cache "$wbase" "$out"; then
     entry=$(cat "$out/base-cache.txt")
     # Held shared while the steps read it: tools/base-cache.sh --prune
     # removes no entry a run holds.
@@ -654,7 +791,7 @@ if [ -n "${WAVE_BASE:-}" ] && { want stats || want neutral || want la; }; then
 fi
 [ -z "$base" ] && [ -n "$entry" ] && base=$entry/gcstats
 if want stats; then
-lk shared gcstats timeout -k 10 1800 sh tools/gcstats.sh . "$g" < /dev/null > "$out/gcstats.log" 2>&1
+lk shared/1 gcstats timeout -k 10 1800 sh tools/gcstats.sh . "$g" < /dev/null > "$out/gcstats.log" 2>&1
 cfail=$?
 files=$(ls "$g"/*.out "$g"/*.err 2>/dev/null | wc -l)
 if [ $cfail -ne 0 ]; then step "gcstats: red (a fixture did not compile; logs in gcstats/bin)"
@@ -674,7 +811,7 @@ else skipped stats gcstats; fi
 if want smoke; then
 curname=smoke
 # shellcheck disable=SC2016
-lk shared smoke sh -c 'sh tools/package.sh "$1/smoke" bin/avant-c-llvm bin/re2c < /dev/null > "$1/package.log" 2>&1 || exit 3
+lk shared/1 smoke sh -c 'sh tools/package.sh "$1/smoke" bin/avant-c-llvm bin/re2c < /dev/null > "$1/package.log" 2>&1 || exit 3
   t=$(sed -n "s/^package: \(.*\.tar\.gz\)\$/\1/p" "$1/package.log" | tail -n 1)
   [ -n "$t" ] || exit 4
   timeout -k 10 1200 sh tools/smoke.sh "$t" < /dev/null > "$1/smoke.log" 2>&1; r=$?
@@ -714,7 +851,7 @@ elif [ -n "${WAVE_BASE:-}" ]; then
   else
     curname=neutral
     git diff --name-only "$wbase" HEAD > "$out/changed.txt" 2>/dev/null
-    lk shared neutral env NEUTRAL_CHANGED="$out/changed.txt" timeout -k 10 1800 sh tools/neutral.sh "$entry" . "$out/neutral" < /dev/null > "$out/neutral.log" 2>&1
+    lk shared/4 neutral env NEUTRAL_CHANGED="$out/changed.txt" timeout -k 10 1800 sh tools/neutral.sh "$entry" . "$out/neutral" < /dev/null > "$out/neutral.log" 2>&1
     nrc=$?
     if [ ! -f "$out/neutral/summary.txt" ]; then step "neutral: red (rc=$nrc, no summary: neutral.log)"
     else
@@ -728,6 +865,41 @@ elif [ -n "${WAVE_BASE:-}" ]; then
     fi
   fi
 else step "neutral: skipped (WAVE_BASE unset)"; fi
+
+# 5d. d-stress: D' built under the full stress mode, and under the sixth
+# pass's variant when that pass runs, each C' byte for byte.
+if want dstress; then
+  curname=d-stress; ds_line=""; ds_red=""
+  for ds_m in plain age; do
+    [ "$ds_m" = age ] && [ "$sixth" != 1 ] && continue
+    ds_out=$out/dstress; ds_env=""
+    [ "$ds_m" = age ] && { ds_out=$out/dstress-age; ds_env="AVANT_GC_STRESS_AGE=$stress_age"; }
+    t0=$(now)
+    # shellcheck disable=SC2086
+    lk shared/$([ "$ds_m" = age ] && echo 2 || echo 1) "d-stress $ds_m" env -u AVANT_GC_STRESS_AGE $ds_env timeout -k 10 3600 sh tools/d-stress.sh "$ds_out" < /dev/null >> "$out/dstress.log" 2>&1
+    ds_rc=$?; t1=$(now)
+    ds_l=$(tail -n 1 "$ds_out/d-stress.txt" 2> /dev/null)
+    [ $ds_rc -eq 0 ] || ds_red=1
+    ds_line="$ds_line${ds_line:+; }${ds_l:-no line (rc=$ds_rc: dstress.log)}, $(own "$t0" "$t1")"
+  done
+  if [ -z "$ds_red" ]; then step "d-stress: green ($ds_line)"; else step "d-stress: red ($ds_line)"; fi
+else skipped dstress d-stress; fi
+
+# 5e. the instruments' verdicts (started after the build, above).
+if want instruments; then
+  curname=instruments
+  if [ -z "$inst_list" ]; then step "instruments: none run ($inst_why)"
+  elif [ -z "$inst_pid" ]; then step "instruments: red (not started: no C' at bin/avant-c-llvm)"
+  else
+    t0=$(now); wait "$inst_pid"; irc=$?; inst_pid=""
+    step "instruments: $(echo "$inst_list" | tr ' ' ',') ($inst_why)"
+    if [ -s "$out/instruments/summary.txt" ]; then
+      grep -E '^[a-z0-9]+: ' "$out/instruments/summary.txt" | grep -v '^instruments: ' | while IFS= read -r i_l; do echo "instruments: $i_l"; done > "$out/instruments-lines.txt"
+      while IFS= read -r i_l; do step "$i_l"; done < "$out/instruments-lines.txt"
+      [ $irc -eq 0 ] || grep -q ': red' "$out/instruments-lines.txt" || step "instruments: red (status $irc: instruments.log)"
+    else step "instruments: red (status $irc, no summary$(sed -n 's/^cpu-bound: stopped: \([^:]*\):.*/: \1/p' "$out/instruments.log" | head -n 1): instruments.log)"; fi
+  fi
+else skipped instruments instruments; fi
 }
 
 if [ "${WAVE_PART:-}" = shared ]; then shared_steps; exit 0; fi
@@ -779,7 +951,7 @@ if [ -n "${WAVE_REUSE:-}" ] && [ "${WAVE_PART:-}" != shared ]; then
   fi
   if [ -z "$rwhy" ]; then
     t0=$(now)
-    if lk shared build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1; then
+    if lk shared/2 build timeout -k 10 1800 sh tools/letters.sh runtime b c-llvm < /dev/null > "$out/build.log" 2>&1; then
       step "build: C' built by the letters (runtime, b, c-llvm), $(own "$t0" "$(now)")"
       sha256sum bin/avant-b bin/avant-c-llvm runtime/build/avant_rt.o > "$out/letters.txt" 2>&1
       for r_f in bin/avant-b bin/avant-c-llvm runtime/build/avant_rt.o; do
@@ -795,7 +967,7 @@ if [ -n "${WAVE_REUSE:-}" ] && [ "${WAVE_PART:-}" != shared ]; then
     # The documents' checks, as the gate runs them, on C'.
     curname=documents
     # shellcheck disable=SC2016
-    lk shared documents sh -c 'cc=$1/bin/avant-c-llvm; d=$2; bad=""; mkdir -p "$d"
+    lk shared/1 documents sh -c 'cc=$1/bin/avant-c-llvm; d=$2; bad=""; mkdir -p "$d"
       for m in README.md CONTRIBUTING.md DESIGN.md; do
         [ "$m" = DESIGN.md ] && ! grep -q "^\`\`\`" DESIGN.md && continue
         env -u AVANT_BACKEND AVANT_COMPILER="$cc" timeout -k 10 900 sh tools/readme-check.sh "$m" > "$d/check-$m.log" 2>&1 < /dev/null || bad="$bad check:$m"
@@ -814,7 +986,7 @@ if [ -n "${WAVE_REUSE:-}" ] && [ "${WAVE_PART:-}" != shared ]; then
     git grep -l -E 'README|CHANGELOG|BENCHMARKS|avant\.toml' -- 'tests/cases/test_*.av' > "$out/reuse-tests.txt" 2>/dev/null
     curname="document tests"
     # shellcheck disable=SC2046
-    lk shared "document tests" env -u AVANT_BACKEND -u AVANT_COMPILER timeout -k 10 1800 ./bin/avant-c-llvm test --junit "$out/reuse-tests.xml" $(cat "$out/reuse-tests.txt") < /dev/null > "$out/reuse-tests.log" 2>&1
+    lk shared/8 "document tests" env -u AVANT_BACKEND -u AVANT_COMPILER timeout -k 10 1800 ./bin/avant-c-llvm test --junit "$out/reuse-tests.xml" $(cat "$out/reuse-tests.txt") < /dev/null > "$out/reuse-tests.log" 2>&1
     trc=$?
     if [ $trc -eq 0 ]; then step "document tests: $(grep -E 'failed, .* passed' "$out/reuse-tests.log" | tail -n 1) ($(wc -l < "$out/reuse-tests.txt") files naming the documents or avant.toml: reuse-tests.txt)"
     else step "document tests: red (rc=$trc; $(grep -E 'failed, .* passed' "$out/reuse-tests.log" | tail -n 1): reuse-tests.log)"; fi
@@ -831,7 +1003,7 @@ if [ -n "$runner" ] && [ "${WAVE_GROUP:-0}" = 1 ]; then
   # itself runs them (WAVE_PART=shared), in this private /tmp; its lines go
   # to SUMMARY.txt as the steps end.
   t0=$(now); curname="shared steps"
-  lk shared "shared steps" env WAVE_PART=shared WAVE_RUNNER= WAVE_IN_PRIVATE_TMP=1 WAVE_PRIVATE_TMP_MODE="$pt_mode" \
+  lk shared/24 "shared steps" env WAVE_PART=shared WAVE_RUNNER= WAVE_IN_PRIVATE_TMP=1 WAVE_PRIVATE_TMP_MODE="$pt_mode" \
     sh "$root/tools/wave-final.sh" "$out" ${base:+"$base"} < /dev/null
   grc=$?; t1=$(now)
   # What the steps left for the later ones: the verdicts, the base cache's entry.
@@ -894,14 +1066,14 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     # The harness binary of that checkout, built once (tools/la-harness.sh):
     # a build, on the shared side.
     # shellcheck disable=SC2016
-    lk shared "langarena harness" sh -c 'cd "$1" && h=$(sh tools/la-harness.sh 2> "$2/harness-build.log" < /dev/null) && echo "$h" > "$2/harness.txt"' la-harness "$side/avant" "$la"
+    lk shared/2 "langarena harness" sh -c 'cd "$1" && h=$(sh tools/la-harness.sh 2> "$2/harness-build.log" < /dev/null) && echo "$h" > "$2/harness.txt"' la-harness "$side/avant" "$la"
     # The twins at once on the NUMA nodes (tools/la-twins.py), where the
     # machine has two or more and numactl: the estimates that order them
     # are the base's twin times when BASE_STATS's final has them.
     twins_at_once=0
     if [ "${WAVE_LA_TWINS_AT_ONCE:-1}" != 0 ] && command -v numactl > /dev/null 2>&1 \
       && [ "$(ls -d /sys/devices/system/node/node[0-9]* 2>/dev/null | wc -l)" -ge 2 ]; then twins_at_once=1; fi
-    est=""; [ -n "$base" ] && [ -f "$(dirname "$base")/la/lr-avant-pure.tsv" ] && est=$(dirname "$base")/la/lr-avant-pure.tsv
+    est=""; [ -n "$base" ] && [ -f "$(base_final)/la/lr-avant-pure.tsv" ] && est=$(base_final)/la/lr-avant-pure.tsv
     # The timing alone holds the whole machine: the prod pass, then the LR
     # re-measure of its binaries (the tasks; with the twins at once, then
     # the twins on the nodes and the harness's reports again). Its own
@@ -944,7 +1116,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     if [ "$rc" = 0 ] && [ $lrc -eq 0 ]; then step "langarena: prod rc=0 wall=$pw s$twl; LR table la/table.md against $ref$ref_from$(la_disturbed); $held_what ${held:-?} s"; else step "langarena: red (prod rc=$rc, LR table rc=$lrc)"; fi
     # The floor: tools/floor.py on la/table.md, beside the base's.
     fbase=${WAVE_FLOOR_BASE:-}
-    [ -z "$fbase" ] && [ -n "$base" ] && [ -f "$(dirname "$base")/la/table.md" ] && fbase=$(dirname "$base")/la/table.md
+    [ -z "$fbase" ] && [ -n "$base" ] && [ -f "$(base_final)/la/table.md" ] && fbase=$(base_final)/la/table.md
     if [ $lrc -eq 0 ]; then
       {
         echo "# The floor: tasks where Avant is behind Crystal or Go, in time or memory"
@@ -986,7 +1158,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
     elif [ "$btree" != "$(basename "$entry")" ] && ! same_built "$btree" "$(basename "$entry")"; then step "layout: skipped (the floor's base table is of tree ${btree:-unknown}, the base cache's entry of $(basename "$entry"), which differ in what the programs are built from (compiler/, runtime/, lib/, tests/fixtures/, langarena/, or the stitched programs, la/stitched.txt): times and counts of two bases; a statistics base of that tree: check out $WAVE_BASE (tree $(basename "$entry")), run WAVE_ONLY=stats,la WAVE_LA=1 sh tools/wave-final.sh there, and name its OUT as BASE_STATS)"
     else
       # shellcheck disable=SC2016
-      lk shared "langarena counts" sh -c 'lap=$(BASE_CACHE=$(dirname "$1") sh tools/base-cache.sh --la "$(basename "$1")" 2> "$2/ins-head.log" < /dev/null) || exit 3
+      lk shared/3 "langarena counts" sh -c 'lap=$(BASE_CACHE=$(dirname "$1") sh tools/base-cache.sh --la "$(basename "$1")" 2> "$2/ins-head.log" < /dev/null) || exit 3
         echo "$lap" > "$2/la-part.txt"
         sh tools/la-count.sh . "$lap" "$2/ins-head.tsv" < /dev/null >> "$2/ins-head.log" 2>&1; exit 0' la-counts "$entry" "$la"
       if [ -s "$la/ins-head.tsv" ] && [ -s "$la/la-part.txt" ]; then
@@ -998,7 +1170,7 @@ elif [ "${WAVE_LA:-0}" = 1 ]; then
         spread=""
         if [ -n "$ll" ] && [ "$(wc -l < "$la/layout.tsv")" -gt 1 ]; then
           # shellcheck disable=SC2046
-          lk shared "layout check build" sh tools/layout-check.sh build "$(cat "$la/la-part.txt")" "$la/layout-check" $(awk -F'\t' 'NR > 1 { print $2 }' "$la/layout.tsv") < /dev/null > "$la/layout-check.log" 2>&1 \
+          lk shared/3 "layout check build" sh tools/layout-check.sh build "$(cat "$la/la-part.txt")" "$la/layout-check" $(awk -F'\t' 'NR > 1 { print $2 }' "$la/layout.tsv") < /dev/null > "$la/layout-check.log" 2>&1 \
             && lk timed "layout check" sh tools/layout-check.sh time "$la/layout-check" "$side/LangArena/run.js" < /dev/null >> "$la/layout-check.log" 2>&1 \
             && spread=$(python3 -I tools/layout-flag.py --spread "$la/layout.tsv" "$la/layout-check/rounds" 2>> "$la/layout.err")
           [ -n "$spread" ] && ll=$spread || ll="$ll; the check across layouts failed (la/layout-check.log), so every one stays layout?"

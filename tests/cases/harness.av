@@ -66,12 +66,7 @@ pub class HJob {
   pid: Int = 0
   pub code: Int = 127
 
-  fn initialize(path: String, args: Array(String), log: String) {
-    self.path = path
-    self.args = args
-    self.log = log
-    self.pid = 0
-    self.code = 127
+  fn initialize(self.path, self.args, self.log) {
   }
 }
 
@@ -94,9 +89,9 @@ pub fn run_jobs(jobs: Array(HJob)) {
       break
     }
     st = harness_rt.avant_job_status()
-    for k in 0..jobs.size {
-      if jobs[k].pid == got {
-        jobs[k].code = st
+    for job in jobs {
+      if job.pid == got {
+        job.code = st
       }
     }
     running -= 1
@@ -111,16 +106,13 @@ pub fn run_jobs(jobs: Array(HJob)) {
 // program name, looked up on PATH, still goes through env.
 // NAME=VALUE: a name of letters, digits and '_' before the first '='.
 fn is_assignment(a: String): Bool {
-  i = 0
-  while i < a.size {
-    c = a[i]
+  for i, c in a.bytes {
     if c == 61 {
       return i > 0
     }
     if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
       return false
     }
-    i += 1
   }
   false
 }
@@ -198,11 +190,50 @@ pub fn gc_env_names: Array(String) {
 // long (backends.av's run_job_env, test_gc_typemaps.av,
 // test_gc_behavior.av, test_gc_checks.av's limit_defer.av); the
 // gate builds and checks the compiler outside the GC environment.
+// The checked mode of the compiler's analyses (AVANT_CHECK_VERDICTS=1,
+// CONTRIBUTING.md "Checked verdicts") changes the generated code: a
+// test that compares a dump, an .ll or a count of checks with a golden
+// skips that one comparison under it (it says so), and checks the rest.
+pub fn checked_verdicts: Bool {
+  if v = process.env("AVANT_CHECK_VERDICTS") {
+    return v == "1"
+  }
+  false
+}
+
 pub fn gc_stress_outer: Bool {
   if v = process.env("AVANT_GC_STRESS") {
     return v.size > 0
   }
   false
+}
+
+// How many times longer than on an idle machine a wait that must not be cut
+// short may take: one plus the one-minute load per CPU, at most 20. A program
+// behind a long run queue finishes late, not never; an upper bound on a time
+// (a compile that must not hang, a deadline that must come) is scaled by it, a
+// lower bound (not before a deadline) is not.
+pub fn load_factor: Int {
+  cpus = 0
+  if text = fs.read("/proc/cpuinfo") {
+    for line in text.split("\n") {
+      if line.starts_with("processor") {
+        cpus += 1
+      }
+    }
+  }
+  if cpus < 1 {
+    cpus = 1
+  }
+  load = 0
+  if text = fs.read("/proc/loadavg") {
+    load = text.split(" ")[0].split(".")[0].to_i() ?? 0
+  }
+  f = 1 + load / cpus
+  if f > 20 {
+    f = 20
+  }
+  f
 }
 
 // The names of the collector's environment variables set (non-empty) in
@@ -352,10 +383,8 @@ pub class Checks {
       puts(" FAIL  ${self.suite_name}")
       self.suites_bad += 1
     }
-    i = 0
-    while i < self.lines.size {
-      puts(self.lines[i])
-      i += 1
+    for line in self.lines {
+      puts(line)
     }
     self.lines = []
     self.suite_name = ""

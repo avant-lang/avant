@@ -25,12 +25,11 @@ pub class MirBuilder {
   // The file table's index of each path (its first entry), and how many
   // of module.files it has seen: entries added by another builder of the
   // same module are taken in before a lookup.
-  file_at: Hash(String, Int)
+  file_at: Hash(String, Int) = Hash(String, Int).new()
   file_seen: Int = 0
 
   fn initialize(m: MModule) {
     self.module = m
-    self.file_at = Hash(String, Int).new()
     self.types = m.types
     self.cur_loc = mir_loc(0, 0, 0)
     self.func = MFunc.new("", 0, self.cur_loc)
@@ -89,11 +88,9 @@ pub class MirBuilder {
     names: Array(String) = []
     fields.push(mt_i32)
     names.push("tag")
-    i = 0
-    while i < payloads.size {
-      fields.push(payloads[i])
+    for i, payload in payloads {
+      fields.push(payload)
       names.push("m${i}")
-      i += 1
     }
     l = self.types.note_layout(name, mlk_union, fields, names)
     self.types.layouts[l].nil_tag = nil_tag
@@ -477,6 +474,25 @@ pub class MirBuilder {
     st = stmt1(msk_check_bounds, i)
     st.args.push(n)
     st
+  }
+
+  // The verdict check of a bounds check an analysis proved (ir.av).
+  pub fn verdict_bounds(i: MOperand, n: MOperand, by: String): MStmt {
+    push(mir_verdict_check(self.module, self.cur_loc, i, n, by))
+  }
+
+  // The verdict that the Bool local c is false (ir.av mir_verdict_false).
+  pub fn verdict_false(c: Int, what: String, by: String) {
+    for st in mir_verdict_false(self.module, self.func, self.cur_loc, c, what, by) {
+      push(st)
+    }
+  }
+
+  // An overflow-checked operation kept as a verdict check (ir.av).
+  pub fn rv_chk_verdict(op: Int, a: MOperand, b: MOperand, by: String): MRvalue {
+    r = rv2(mrk_checked, op, a, b)
+    r.ops.push(mir_verdict_text(self.module, "an operation proven not to overflow or divide by zero did", by))
+    r
   }
 
   // The frame statements: the frame pass inserts them; the tests

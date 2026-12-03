@@ -1,0 +1,27 @@
+// A regex pattern written as a literal is compiled into the program as a
+// scanner. A group that took no part in a match must be reported unset,
+// as it is for the same pattern built at run time. Released versions'
+// scanners reported such a group as set, with the whole match's span:
+// `(a|b)*c` on "c" gave group 1 as 0..1. The fixed compiler reports it
+// unset.
+
+import std.regex
+
+fn show(r: regex.Regex, s: String): String {
+  if m = r.find(s) {
+    if sp = m.span(1) {
+      return "\"${s}\": match ${m.start}..${m.end}, group 1 ${sp.lo}..${sp.hi}"
+    }
+    return "\"${s}\": match ${m.start}..${m.end}, group 1 unset"
+  }
+  "\"${s}\": no match"
+}
+
+fn main {
+  if r = regex.Regex.compile("(a|b)*c") {
+    puts(show(r, "c"))
+    puts(show(r, "xc"))
+    puts(show(r, "abc"))
+    r.close()
+  }
+}

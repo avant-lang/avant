@@ -25,6 +25,9 @@
 #   runner-sides: with WAVE_RUNNER (a stub that logs its arguments and runs
 #     the command), only the LangArena timing goes through it `--timed`,
 #     every other step `--shared`, each named `final: STEP`;
+#   runner-cpus: a runner with the word `@CPUS@` (`--cpus @CPUS@`) gets, for
+#     each shared step, the CPUs that step uses (the gate 16, the goldens'
+#     passes 5, 8, 11 and 6), and none for the timed step;
 #   runner-lock-line: SUMMARY.txt says so; runner-none: without
 #     WAVE_RUNNER its `lock:` line says the caller holds the lock;
 #   runner-wall: through the runner, the gate's wall is its own, the lock's
@@ -67,6 +70,10 @@
 #     named steps (the others read `skipped`), builds C' first only when the
 #     gate is not among them, ends `WAVE PARTIAL GREEN` and never `WAVE FINAL`,
 #     and refuses a name that is no step;
+#   instruments-queued, instruments-stall: the instruments step is bounded
+#     by their CPU time and a stall (tools/cpu-bound.py), not the wall: a
+#     stub whose lock runner waits past the stall bound is green, a stub
+#     that hangs is red with the cause named;
 #   beside-merged, beside-differs: by default (WAVE_BESIDE unset) the
 #     goldens and the statistics run in a copy beside the gate and their
 #     lines (and a build of C') join the summary, the copy removed; when the
@@ -80,6 +87,10 @@
 #     no gate, and ends `WAVE FINAL GREEN (carried over ...)`; a changed
 #     compiler file, another avant.toml line or a C' whose sha256 is not the
 #     final's is refused, named, and the whole final runs;
+#   base-stats-own, base-stats-beside: BASE_STATS may name an earlier final's
+#     own directory, whose gcstats/ or beside/gcstats/ the statistics are
+#     compared with;
+#   stats-base-beside: --stats-base reads an earlier final's beside/gcstats/;
 #   stats-base-yes, stats-base-fixtures, stats-base-programs, stats-base-old:
 #     --stats-base takes an earlier final as a commit's statistics base when
 #     the commit differs from its head only outside compiler/, runtime/, lib/
@@ -87,7 +98,13 @@
 #     cache's part stitches (the harness's paths aside); a changed fixture,
 #     a changed program or a final with no la/stitched.txt is refused, named;
 #   neutral-count: the neutral line counts the programs that moved outside
-#     the change (by kind) and names the first five.
+#     the change (by kind) and names the first five;
+#   sixth-on, sixth-off: a head that changes runtime/ since WAVE_BASE runs
+#     the gate with the sixth collector pass (AVANT_GC_STRESS_AGE=16 in its
+#     list) and d-stress twice, plain and under the variant, each line in
+#     the d-stress line; a head that changes neither runtime/ nor compiler/
+#     runs neither (the `sixth:` line says why), and WAVE_SIXTH=1 forces
+#     them.
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
 [ $# -eq 1 ] || { echo "usage: sh tests/tools/wave-final-checks.sh WORK" >&2; exit 2; }
@@ -207,12 +224,15 @@ say la-red-skipped $? "$(line langarena: "$s"); $(line WAVE "$s")"
 # step, then runs the command after `--`.
 cat > "$w/runner" <<'EOF'
 #!/bin/sh
+cpus=-
+if [ "$1" = --cpus ]; then cpus=$2; shift 2; fi
 echo "$1 $3" >> "$WF_RUNLOG"
+echo "$1 $3 cpus=$cpus" >> "$WF_RUNLOG.cpus"
 while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 EOF
-final "$f" "$w/runner.out" WAVE_TMP="$w/tmp1" WAVE_LA=1 WAVE_LA_SIDE="$side" WAVE_LR_DEFAULT="$w/default" WAVE_RUNNER="sh $w/runner" WF_RUNLOG="$w/runner.log"
+final "$f" "$w/runner.out" WAVE_TMP="$w/tmp1" WAVE_LA=1 WAVE_LA_SIDE="$side" WAVE_LR_DEFAULT="$w/default" WAVE_RUNNER="sh $w/runner --cpus @CPUS@" WF_RUNLOG="$w/runner.log"
 r=$w/runner.log
 sides() {
   [ "$(grep -c '^--timed ' "$r" 2>/dev/null)" = 1 ] && grep -q '^--timed final: langarena$' "$r" || return 1
@@ -222,8 +242,20 @@ sides() {
   done
 }
 sides; say runner-sides $? "$(tr '\n' ';' < "$r" 2>/dev/null)"
+# Each shared step declares the CPUs it uses (the word @CPUS@ of the runner), a number from 1 up that
+# the step's own table gives (the gate 16, the goldens' passes 5, 8, 11 and 6); the timed step none.
+cpus_ok() {
+  c=$r.cpus
+  [ "$(grep -c -v '^--\(timed\|shared\) final: ' "$c")" = 0 ] || return 1
+  [ "$(grep -c '^--shared .* cpus=[1-9][0-9]*$' "$c")" = "$(grep -c '^--shared ' "$c")" ] || return 1
+  grep -q '^--timed final: langarena cpus=-$' "$c" || return 1
+  for e in 'gate cpus=16' 'goldens debug cpus=5' 'goldens bare cpus=8' 'goldens release cpus=11' 'goldens stress cpus=6'; do
+    grep -q "^--shared final: $e\$" "$c" || return 1
+  done
+}
+cpus_ok; say runner-cpus $? "$(tr '\n' ';' < "$r.cpus" 2>/dev/null)"
 s=$w/runner.out/SUMMARY.txt
-has '^lock: through WAVE_RUNNER (sh .*runner): shared for every step but the LangArena timing, the whole machine for that$' "$s"
+has '^lock: through WAVE_RUNNER (sh .*runner.*): shared for every step but the LangArena timing, the whole machine for that$' "$s"
 say runner-lock-line $? "$(line lock: "$s")"
 s=$w/ref-default.out/SUMMARY.txt
 has "^lock: the caller's (WAVE_RUNNER unset" "$s"; say runner-none $? "$(line lock: "$s")"
@@ -311,7 +343,7 @@ has "^lock: the caller's (WAVE_RUNNER unset: every step runs under the lock the 
   && head -n 1 "$w/oldform.out.log" | grep -q '^wave-final: lock: .*the old form; start wave-final.sh outside ledger run, with WAVE_RUNNER'
 say lock-old-form $? "$(line lock: "$s"); stdout: $(head -n 1 "$w/oldform.out.log")"
 final "$f" "$w/oldform-runner.out" WAVE_TMP="$w/tmp1" LEDGER_LOCK_HELD="exclusive:$w/machine.lock" WAVE_RUNNER="sh $w/runner" WF_RUNLOG="$w/runner-old.log"
-has '^lock: through WAVE_RUNNER (sh .*runner): shared for every step but the LangArena timing, the whole machine for that; but the whole run is inside an exclusive' "$w/oldform-runner.out/SUMMARY.txt"
+has '^lock: through WAVE_RUNNER (sh .*runner.*): shared for every step but the LangArena timing, the whole machine for that; but the whole run is inside an exclusive' "$w/oldform-runner.out/SUMMARY.txt"
 say lock-old-form-runner $? "$(line lock: "$w/oldform-runner.out/SUMMARY.txt")"
 ! has 'the old form' "$w/runner.out/SUMMARY.txt" && ! grep -q 'old form' "$w/runner.out.log"
 say lock-new-form-quiet $? "$(line lock: "$w/runner.out/SUMMARY.txt")"
@@ -513,9 +545,42 @@ final "$f" "$w/only2.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=cases,gate
 s=$w/only2.out/SUMMARY.txt
 has '^cases: 2 files compile' "$s" && has '^gate: pass' "$s" && has '^gcstats: skipped' "$s" && [ ! -e "$f/letters.log" ] && has '^WAVE PARTIAL GREEN (only: cases,gate; not a final)$' "$s"
 say only-gate-no-build $? "$(tr '\n' ';' < "$s" 2>/dev/null)"
+# BASE_STATS may be an earlier final's own directory: its gcstats/, or its
+# beside/gcstats/ when its statistics ran beside the gate.
+for bs in own beside; do
+  b=$w/base-$bs; mkdir -p "$b"
+  if [ $bs = own ]; then cp -R "$w/only.out/gcstats" "$b/gcstats"; else mkdir -p "$b/beside"; cp -R "$w/only.out/gcstats" "$b/beside/gcstats"; fi
+  (cd "$f" && env -i PATH="$PATH" HOME="$w/home" WAVE_BESIDE=0 WAVE_LA_ON_RED=1 WAVE_TMP="$w/tmp1" WAVE_ONLY=stats timeout -k 10 300 sh tools/wave-final.sh "$w/bs-$bs.out" "$b" < /dev/null > "$w/bs-$bs.out.log" 2>&1)
+  has "^gcstats: 2 files; against $b/.*gcstats: same=2 differ=0" "$w/bs-$bs.out/SUMMARY.txt"
+  say base-stats-$bs $? "$(line gcstats: "$w/bs-$bs.out/SUMMARY.txt")"
+done
 final "$f" "$w/only3.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=stats,nonsense
 has 'WAVE_ONLY names .nonsense.' "$w/only3.out.log" && [ ! -e "$w/only3.out/SUMMARY.txt" ]
 say only-unknown $? "$(head -n 2 "$w/only3.out.log" 2>/dev/null | tr '\n' ';')"
+# The instruments step is bounded by their CPU time and a stall, not the
+# wall: a stub instruments.sh whose lock runner (a stub `ledger run`, no
+# child and no CPU) waits 8 s, past a stall bound of 3 s, then reports green,
+# is green; one that hangs is stopped, red, the cause named.
+cp "$root/tools/cpu-bound.py" "$f/tools/cpu-bound.py"
+cat > "$f/tools/ledger" <<'STUB'
+import subprocess, sys, time
+a = sys.argv[1:]
+time.sleep(float(a[a.index("--wait") + 1]))
+sys.exit(subprocess.call(a[a.index("--") + 1:]))
+STUB
+cat > "$f/tools/instruments.sh" <<'STUB'
+#!/bin/sh
+o=$1
+if [ "${WF_INST:-}" = hang ]; then sleep 1000; exit 0; fi
+python3 -I tools/ledger run --wait 8 -- true || exit 1
+mkdir -p "$o"; printf 'instruments: stub\nthread: green; stub\ninstruments: green\n' > "$o/summary.txt"
+STUB
+final "$f" "$w/inst-q.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=instruments WAVE_INSTRUMENTS=thread WAVE_INSTRUMENTS_STALL=3
+has '^instruments: thread: green; stub$' "$w/inst-q.out/SUMMARY.txt" && ! has '^instruments: red' "$w/inst-q.out/SUMMARY.txt"
+say instruments-queued $? "$(grep '^instruments' "$w/inst-q.out/SUMMARY.txt" 2>/dev/null | tr '\n' ';')"
+final "$f" "$w/inst-h.out" WAVE_TMP="$w/tmp1" WAVE_ONLY=instruments WAVE_INSTRUMENTS=thread WAVE_INSTRUMENTS_STALL=3 WF_INST=hang
+has '^instruments: red (status 124, no summary: nothing of its tree moved for 3 s .*: instruments.log)$' "$w/inst-h.out/SUMMARY.txt"
+say instruments-stall $? "$(grep '^instruments' "$w/inst-h.out/SUMMARY.txt" 2>/dev/null | tr '\n' ';')"
 
 # 15. The neutral line counts what moved outside the change, by kind, and
 # names the first five.
@@ -534,6 +599,33 @@ STUB
 final "$f" "$w/ncount.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=neutral
 has 'outside the change: 6 moved (4 sources, 2 LangArena), the first five: a/one.av a/two.av a/three.av a/five.av six ' "$w/ncount.out/SUMMARY.txt"
 say neutral-count $? "$(line neutral: "$w/ncount.out/SUMMARY.txt")"
+# 15b. The sixth collector pass and the d-stress under it: a final that
+# touches runtime/ or compiler/ runs both.
+f=$(fake sixth)
+printf '#!/bin/sh\necho "$GATE_GC_ENV" > "$(dirname "$0")/../gate-env.txt"\necho "GATE PASS (stub)"\n' > "$f/tools/gate.sh"
+cat > "$f/tools/d-stress.sh" <<'STUB'
+#!/bin/sh
+mkdir -p "$1"; echo "d-stress: D' built under AVANT_GC_STRESS=1${AVANT_GC_STRESS_AGE:+ AVANT_GC_STRESS_AGE=$AVANT_GC_STRESS_AGE} is C' byte for byte at stub (1 s)" > "$1/d-stress.txt"
+STUB
+mkdir -p "$f/runtime"; echo a > "$f/runtime/x.c"; printf '/gate-env.txt\n' > "$f/.gitignore"
+(cd "$f" && git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -q -m t && git branch -q base && echo b > runtime/x.c && git -c user.name=t -c user.email=t@t commit -q -am t2) > /dev/null 2>&1
+final "$f" "$w/sixth.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=gate,dstress
+s=$w/sixth.out/SUMMARY.txt
+grep -q 'AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16;' "$f/gate-env.txt" 2>/dev/null && has '^sixth: the stress pass that keeps objects young (AVANT_GC_STRESS_AGE=16) runs (1 files under runtime/ or compiler/ changed since ' "$s" \
+  && has "^d-stress: green (d-stress: D' built under AVANT_GC_STRESS=1 is C' byte for byte at stub (1 s), .*; d-stress: D' built under AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16 is C' byte for byte" "$s"
+say sixth-on $? "$(cat "$f/gate-env.txt" 2>/dev/null); $(line sixth: "$s"); $(line d-stress: "$s")"
+(cd "$f" && echo doc > notes.txt && git add notes.txt && git -c user.name=t -c user.email=t@t commit -q -m t3 && git branch -q -f base) > /dev/null 2>&1
+(cd "$f" && echo doc2 > notes.txt && git -c user.name=t -c user.email=t@t commit -q -am t4) > /dev/null 2>&1
+final "$f" "$w/sixth2.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=gate,dstress
+s=$w/sixth2.out/SUMMARY.txt
+! grep -q 'STRESS_AGE' "$f/gate-env.txt" 2>/dev/null && has '^sixth: not run (no file under runtime/ or compiler/ changed since ' "$s" \
+  && has "^d-stress: green (d-stress: D' built under AVANT_GC_STRESS=1 is C' byte for byte at stub (1 s), [^;]*)$" "$s"
+r1=$?
+final "$f" "$w/sixth3.out" WAVE_TMP="$w/tmp1" WAVE_BASE=base WAVE_ONLY=gate WAVE_SIXTH=1
+grep -q 'AVANT_GC_STRESS_AGE=16' "$f/gate-env.txt" 2>/dev/null && has '^sixth: the stress pass .* runs (WAVE_SIXTH=1)$' "$w/sixth3.out/SUMMARY.txt"
+r2=$?
+[ $r1 = 0 ] && [ $r2 = 0 ]
+say sixth-off $? "$r1 $r2 $(line sixth: "$s"); $(line d-stress: "$s"); $(line sixth: "$w/sixth3.out/SUMMARY.txt")"
 # 16. WAVE_BESIDE (default 1): the goldens and the statistics run in a copy (a detached
 # worktree of HEAD with its own build of C') while the gate runs; their lines
 # join the summary, and the copy's C' must be the gate's byte for byte.
@@ -645,6 +737,10 @@ printf '%s  a.av\n' "$(sed 's#^// file: .*/langarena/#// file: langarena/#' "$w/
 sbase() { (cd "$f" && sh tools/wave-final.sh --stats-base "$p" HEAD < /dev/null 2>&1); }
 o=$(sbase); r1=$?
 [ $r1 -eq 0 ] && echo "$o" | grep -q '^stats base: yes'; say stats-base-yes $? "rc=$r1 $o"
+mkdir -p "$p/beside"; mv "$p/gcstats" "$p/beside/gcstats"
+o=$(sbase); r1=$?
+[ $r1 -eq 0 ] && echo "$o" | grep -q '^stats base: yes'; say stats-base-beside $? "rc=$r1 $o"
+mv "$p/beside/gcstats" "$p/gcstats"; rmdir "$p/beside"
 echo 'fx2' > "$f/tests/fixtures/a.av"; rcommit "$f" fixture
 o=$(sbase); [ $? -eq 1 ] && echo "$o" | grep -q '^stats base: no (tests/fixtures/ differs'; say stats-base-fixtures $? "$o"
 echo 'fx' > "$f/tests/fixtures/a.av"; rcommit "$f" fixture-back

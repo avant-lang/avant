@@ -3,6 +3,7 @@
 # requests in one write, a close with answers unread, a reader that
 # stalls, repeated headers). Usage: raw_client.py PORT MODE [ARG]
 # Prints one line, MODE=RESULT; the test compares it.
+import os
 import select
 import socket
 import sys
@@ -13,8 +14,23 @@ mode = sys.argv[2]
 arg = sys.argv[3] if len(sys.argv) > 3 else ""
 
 
+def guard(seconds):
+    """A wait that only guards against a hang (the server never answers, never
+    closes): `seconds` on an idle machine, longer as the machine's one-minute
+    load per CPU rises (one plus the load per CPU, at most 20 times). A server
+    behind a long run queue answers late, not never, and a wait cut short reads
+    as the server's fault: a connection that never got its answer, an
+    "open" that was a closing not yet seen. A lower bound on a time (not before
+    a deadline) is never scaled."""
+    try:
+        f = 1 + int(os.getloadavg()[0] / (os.cpu_count() or 1))
+    except OSError:
+        f = 1
+    return seconds * min(f, 20)
+
+
 def connect():
-    return socket.create_connection(("127.0.0.1", port), timeout=10)
+    return socket.create_connection(("127.0.0.1", port), timeout=guard(10))
 
 
 def get(path, extra=""):
@@ -86,7 +102,7 @@ def pipeline_mix():
     # written by the upgrade itself), and a request with Connection:
     # close must end the connection after its answer.
     s = connect()
-    s.settimeout(5)
+    s.settimeout(guard(5))
     batch = get("/ping") * 3 + get("/echo-size?70000") + get("/ping") * 12
     up = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     s.sendall(batch + up)
@@ -108,7 +124,7 @@ def pipeline_mix():
     if payload != b"hi":
         return "echo %r" % payload
     t = connect()
-    t.settimeout(5)
+    t.settimeout(guard(5))
     t.sendall(get("/ping") * 2 + get("/ping", "Connection: close\r\n") + get("/ping"))
     got = read_answers(t, 3)
     closed = wait_closed(t, 2)
@@ -129,7 +145,7 @@ def small_rcvbuf():
     # comes back short and its output queue is what is tested.
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-    s.settimeout(20)
+    s.settimeout(guard(20))
     s.connect(("127.0.0.1", port))
     return s
 
@@ -147,6 +163,82 @@ def slow_big():
     after = read_answers(s, 1)
     s.close()
     return "whole,then pong" if after == [(200, b"pong")] else "whole,then %r" % after[:1]
+
+
+def drain(pause=0):
+    # The 8 MiB answer to a client that takes it at about 600 KB/s through
+    # a 64 KiB receive buffer, then asks again on the same connection: the
+    # server's kernel takes most of the answer at once (its send buffer
+    # grows to 8 MiB here) and holds it, so the server's queue empties
+    # seconds before the client has read it, and the idle timeout (4 to
+    # 8 s) passed while the kernel still sent. The close came after the
+    # last byte (a close sends what the kernel holds first), so the answer
+    # was whole and the next request found the connection closed. A
+    # client still taking its answer is not idle.
+    s = small_rcvbuf()
+    s.settimeout(guard(30))
+    s.sendall(get("/big"))
+    data = b""
+    start = time.time()
+    want = None
+    while True:
+        try:
+            chunk = s.recv(60000)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data += chunk
+        if want is None and b"\r\n\r\n" in data:
+            head = data.split(b"\r\n\r\n", 1)[0]
+            want = len(head) + 4 + BIG
+        if want is not None and len(data) >= want:
+            break
+        # About 600 KB/s: 60,000 bytes every 0.1 s.
+        time.sleep(0.1)
+    took = time.time() - start
+    if want is None or len(data) < want or not data.endswith(big_body()[-1000:]):
+        s.close()
+        return "cut at %d of %s after %.0f s" % (len(data), want, took)
+    # With a pause, the client asks again a while after its last byte, less
+    # than the idle timeout: the idle clock counts from the last byte the
+    # client took, not from the server's last reading of the kernel.
+    time.sleep(pause)
+    try:
+        s.sendall(get("/ping"))
+        after = read_answers(s, 1)
+    except OSError:
+        after = []
+    s.close()
+    return "whole,then pong" if after == [(200, b"pong")] else "whole after %.0f s,then %r" % (took, after[:1])
+
+
+def drain_stop():
+    # A 4 MiB answer, which the server's kernel takes whole, to a client
+    # that reads 120 KB of it and then stops: the server holds nothing,
+    # the kernel holds the rest, and the client takes none of it. The idle
+    # timeout must still close it, at its timeout counted from the last
+    # byte the client took (4 to 12 s): within 20 s.
+    s = small_rcvbuf()
+    s.sendall(get("/half"))
+    got = 0
+    s.settimeout(guard(10))
+    while got < 120000:
+        chunk = s.recv(60000)
+        if not chunk:
+            return "closed early"
+        got += len(chunk)
+    time.sleep(20)
+    s.settimeout(2)
+    try:
+        while True:
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                return "closed"
+    except socket.timeout:
+        return "still open after 20 s"
+    except OSError:
+        return "closed"
 
 
 def pile():
@@ -266,15 +358,24 @@ def flood():
     return "held back" if sent < limit // 2 else "the server took %d bytes of requests" % sent
 
 
-def wait_closed(s, limit):
+def wait_closed(s, limit, from_last=False):
     """True when the server closes the connection (end or reset) within
-    `limit` seconds; what arrives before that is thrown away."""
+    `limit` seconds; what arrives before that is thrown away. With
+    from_last the window counts from the last byte read (at most 60 s in
+    all): a connection the server closed with megabytes still queued for
+    a client that reads slowly is closed when they are read, however
+    slowly the client drains them."""
     s.settimeout(0.25)
-    end = time.time() + limit
+    limit = guard(limit)
+    start = time.time()
+    end = start + limit
     while time.time() < end:
         try:
-            if s.recv(65536) == b"":
+            got = s.recv(65536)
+            if got == b"":
                 return True
+            if from_last:
+                end = min(time.time() + limit, start + guard(60))
         except socket.timeout:
             continue
         except OSError:
@@ -303,7 +404,7 @@ def idle():
     quiet.settimeout(0.4)
     start = time.time()
     closed = False
-    while time.time() - start < 12:
+    while time.time() - start < guard(12):
         busy.sendall(get("/ping"))
         if read_answers(busy, 1) != [(200, b"pong")]:
             return "busy closed after %.0f s" % (time.time() - start)
@@ -332,7 +433,7 @@ def idle():
     # was accepted: the same sweep or the next one (4 s later) closes them.
     if not wait_closed(once, 6):
         return "once still open"
-    if not wait_closed(stalled, 6):
+    if not wait_closed(stalled, 6, True):
         return "stalled still open"
     busy.close()
     return "idle closed,busy alive"
@@ -344,7 +445,7 @@ def exchange(raw):
     passes, whether the server closed)."""
     s = connect()
     s.sendall(raw)
-    s.settimeout(1)
+    s.settimeout(guard(1))
     data = b""
     closed = False
     try:
@@ -437,13 +538,58 @@ def hosts():
     return ",".join(out)
 
 
+def lines():
+    # The head's lines beyond Content-Length and Host: a line continued
+    # on the next (obs-fold) is 400 and close on any header (RFC 9112
+    # 5.2), as is a head over the 16 KiB limit that arrives in one read;
+    # the Connection list is read by its tokens, from every line; a
+    # CONNECT with a Content-Length is 400 (it has no content, RFC 9110
+    # 9.3.6, so a proxy finds the next request where its body was read).
+    hidden = get("/hidden")
+    out = []
+
+    def case(name, raw, want_status, want_closed):
+        status, data, closed = exchange(raw)
+        ok = status == want_status and closed == want_closed and b"smuggled" not in data
+        out.append("%s:%s" % (name, status if ok else "BAD(%d,%s,%r)" % (status, closed, data[-40:])))
+
+    case("fold", b"GET /ping HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n" + hidden, 400, True)
+    big = b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX: "
+    # The whole head is the limit at most: line, Host, Connection, X and
+    # the blank line.
+    room = 16384 - len(big) - 4
+    case("head-at-limit", big + b"a" * room + b"\r\n\r\n", 200, True)
+    case("head-over-limit", big + b"a" * (room + 1) + b"\r\n\r\n" + hidden, 400, True)
+    case("connect-length", b"CONNECT x:80 HTTP/1.1\r\nHost: x:80\r\nContent-Length: 5\r\n\r\n" + hidden, 400, True)
+    case("second-close", b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n" + hidden, 200, True)
+    s = connect()
+    s.sendall(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: closed\r\n\r\n" + get("/ping"))
+    got = read_answers(s, 2)
+    s.close()
+    out.append("closed-is-not-close:%s" % (200 if got == [(200, b"pong"), (200, b"pong")] else "BAD(%r)" % got))
+    # The protocol's defaults: a Content-Length past 2^31-1 is a length
+    # too large (413), not an invalid one; HTTP/1.2 to 1.9 are read as
+    # 1.1, so the connection stays open and the next request is answered;
+    # the authority form is CONNECT's only (RFC 9112 3.2.3).
+    case("length-past-2^31", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4294967301\r\n\r\n" + hidden, 413, True)
+    s = connect()
+    s.sendall(b"GET /ping HTTP/1.2\r\nHost: x\r\n\r\n" + get("/ping"))
+    got = read_answers(s, 2)
+    s.close()
+    out.append("version-12-keeps:%s" % (200 if got == [(200, b"pong"), (200, b"pong")] else "BAD(%r)" % got))
+    case("authority-form", b"GET x:80 HTTP/1.1\r\nHost: x\r\n\r\n" + hidden, 400, True)
+    # The asterisk form is OPTIONS's only (RFC 9112 3.2.4).
+    case("asterisk-get", b"GET * HTTP/1.1\r\nHost: x\r\n\r\n" + hidden, 400, True)
+    return ",".join(out)
+
+
 def header_split(port_file):
     # tests/fixtures/http/header_split.av writes its port to
     # port_file and answers GET /h with a header its handler sets. What
     # reaches the wire: "nothing" when the server sent no byte, else the
     # answers' count, the first one's status and its header lines.
     global port
-    deadline = time.time() + 20
+    deadline = time.time() + guard(20)
     while time.time() < deadline:
         try:
             text = open(port_file).read()
@@ -457,7 +603,7 @@ def header_split(port_file):
         return "no port"
     s = connect()
     s.sendall(b"GET /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-    s.settimeout(5)
+    s.settimeout(guard(5))
     data = b""
     try:
         while True:
@@ -593,11 +739,11 @@ def ws_silent():
     # shutdown deadline. It reads until the server's end, then holds the
     # socket 3 s more.
     s, buf = ws_open("/ws")
-    s.settimeout(10)
+    s.settimeout(guard(10))
     start = time.time()
     ended = False
     try:
-        while not ended and time.time() - start < 10:
+        while not ended and time.time() - start < guard(10):
             ended = not s.recv(4096)
     except OSError:
         ended = True
@@ -620,7 +766,7 @@ def ws_silent_probe(port_file):
 def wait_port(port_file):
     """Reads the port a fixture server wrote to port_file (20 s at most)."""
     global port
-    deadline = time.time() + 20
+    deadline = time.time() + guard(20)
     while time.time() < deadline:
         try:
             text = open(port_file).read()
@@ -661,7 +807,7 @@ def handler_trap(port_file):
         return "no port"
     out = []
     s = connect()
-    s.settimeout(5)
+    s.settimeout(guard(5))
 
     def ask(path):
         s.sendall(get(path))
@@ -686,7 +832,7 @@ def handler_trap(port_file):
             status = int(data.split(b" ", 2)[1])
         out.append("%s:%d %s" % (name, status, "closed" if closed else "open"))
     w, buf = ws_open("/ws")
-    w.settimeout(5)
+    w.settimeout(guard(5))
     ws_frame(w, 1, b"hi")
     op, payload, buf = ws_read_frame(w, buf)
     out.append("ws:%d %s" % (op, payload.decode("latin1")))
@@ -696,14 +842,14 @@ def handler_trap(port_file):
     out.append("ws-trap:%d %d" % (op, code))
     w.close()
     w, buf = ws_open("/ws")
-    w.settimeout(5)
+    w.settimeout(guard(5))
     ws_frame(w, 1, b"panic")
     op, payload, buf = ws_read_frame(w, buf)
     code = (payload[0] << 8 | payload[1]) if op == 8 and len(payload) >= 2 else -1
     out.append("ws-panic:%d %d" % (op, code))
     w.close()
     w, buf = ws_open("/ws")
-    w.settimeout(5)
+    w.settimeout(guard(5))
     ws_frame(w, 1, b"again")
     op, payload, buf = ws_read_frame(w, buf)
     out.append("ws-after:%d %s" % (op, payload.decode("latin1")))
@@ -721,7 +867,7 @@ def later():
     # without a reply is the handler's trap (500); a request that closes
     # is answered later and closed. The connection goes on after each.
     s = connect()
-    s.settimeout(5)
+    s.settimeout(guard(5))
     s.sendall(get("/slow?who=a") + get("/fast") + get("/slow?who=b") + get("/inline"))
     got = read_answers(s, 4)
     out = ["%d %s" % (st, body.decode("latin1")) for st, body in got]
@@ -729,7 +875,7 @@ def later():
     s.sendall(get("/expire"))
     got = read_answers(s, 1)
     waited = time.time() - t0
-    out += ["%d %s %s" % (st, body.decode("latin1"), "in time" if 0.25 <= waited < 2.5 else "after %.2f s" % waited) for st, body in got]
+    out += ["%d %s %s" % (st, body.decode("latin1"), "in time" if 0.25 <= waited < 2.5 * guard(1) else "after %.2f s" % waited) for st, body in got]
     s.sendall(get("/bare-later") + get("/fast"))
     out += ["%d %s" % (st, body.decode("latin1")) for st, body in read_answers(s, 2)]
     s.close()
@@ -802,7 +948,7 @@ def ws_cut(port_file):
     buf = buf.split(b"\r\n\r\n", 1)[1]
     ws_frame(s, 1, b"big 8388608")
     time.sleep(0.3)
-    s.settimeout(3)
+    s.settimeout(guard(3))
     try:
         op, payload, buf = ws_read_frame(s, buf)
         first = "a whole frame of %d bytes" % len(payload)
@@ -831,7 +977,7 @@ def emfile(port_file):
     s.sendall(get("/ping"))
     data = b""
     try:
-        while not data.endswith(b"pong") and time.time() - start < 8:
+        while not data.endswith(b"pong") and time.time() - start < guard(8):
             chunk = s.recv(65536)
             if not chunk:
                 break
@@ -864,6 +1010,7 @@ def ws_live():
         start = time.time()
         buf = b""
         pings = 0
+        limit = guard(limit)
         while time.time() - start < limit:
             try:
                 chunk = s.recv(65536)
@@ -886,14 +1033,14 @@ def ws_live():
     def quiet():
         s, _ = ws_open("/ws")
         took, pings = ended(s, 20)
-        out["quiet"] = "closed" if took is not None and 7 < took < 17 and pings == 1 else "took %s, %d pings" % (took, pings)
+        out["quiet"] = "closed" if took is not None and 7 < took < 17 * guard(1) and pings == 1 else "took %s, %d pings" % (took, pings)
 
     def ponger():
         s, buf = ws_open("/ws")
         s.settimeout(0.1)
         start = time.time()
         pings = 0
-        while time.time() - start < 18:
+        while time.time() - start < guard(18):
             try:
                 chunk = s.recv(65536)
             except socket.timeout:
@@ -923,17 +1070,17 @@ def ws_live():
             except OSError:
                 break
             time.sleep(0.2)
-            if time.time() - start > 15:
+            if time.time() - start > guard(15):
                 break
         took = time.time() - start
-        s.settimeout(1)
+        s.settimeout(guard(1))
         try:
             closed = s.recv(1) == b""
         except socket.timeout:
             closed = False
         except OSError:
             closed = True
-        out["trickle"] = "closed" if closed and took < 6 else "took %.0f s, closed %s" % (took, closed)
+        out["trickle"] = "closed" if closed and took < 6 * guard(1) else "took %.0f s, closed %s" % (took, closed)
 
     def stuck():
         # Asks for more than its queue holds and never reads; the
@@ -947,7 +1094,7 @@ def ws_live():
         ws_frame(s, 1, b"flood")
         start = time.time()
         said = b""
-        while time.time() - start < 20:
+        while time.time() - start < guard(20):
             time.sleep(0.5)
             status, said, _ = exchange(get("/stuck", "Connection: close\r\n"))
             if said.endswith(b"closed"):
@@ -967,6 +1114,7 @@ def until_closed(s, limit):
     """Reads until the server ends the connection; returns what came and
     the seconds that took (None when it was still open after `limit`)."""
     s.settimeout(0.05)
+    limit = guard(limit)
     start = time.time()
     data = b""
     while time.time() - start < limit:
@@ -992,6 +1140,7 @@ def trickle_head():
     s.settimeout(0.1)
     start = time.time()
     data = b""
+    answered_at = None  # the byte of the head the client was at when the answer came
     for i in range(len(head)):
         try:
             s.send(head[i:i + 1])
@@ -1003,6 +1152,7 @@ def trickle_head():
         if not chunk:
             break
         data += chunk
+        answered_at = i
         break
     rest, _ = until_closed(s, 5)
     took = time.time() - start
@@ -1010,7 +1160,14 @@ def trickle_head():
     s.close()
     if not data.startswith(b"HTTP/1.1 408 "):
         return "no 408 after %.1f s: %r" % (took, data[:40])
-    return "408 in time" if 0.9 <= took < 3.0 else "408 after %.1f s" % took
+    # In time: not before the head's second, and within 3 s of it (scaled by the
+    # machine's load per CPU, see guard: a loaded machine delays the answer,
+    # never brings it early). And while the head was still being trickled (a byte
+    # every 0.1 s, 20 s of head): a timeout that started again at every byte would
+    # answer only after the head's last byte.
+    if answered_at is None or answered_at >= len(head) - 1:
+        return "408 after the whole head was sent (%.1f s)" % took
+    return "408 in time" if 0.9 <= took < 3.0 * guard(1) else "408 after %.1f s" % took
 
 
 def body_at(rate_per_tenth, total):
@@ -1033,22 +1190,25 @@ def body_at(rate_per_tenth, total):
     got = read_answers(s, 1)
     took = time.time() - start
     s.close()
-    return (got[0][0] if got else 0), took, (got[0][1] if got else b"")
+    return (got[0][0] if got else 0), took, (got[0][1] if got else b""), sent
 
 
 def slow_body():
     # A body sent at 200 bytes a second: the test's server wants 1000
     # a second once 0.5 s has passed, so it is answered 408 soon after.
-    status, took, _ = body_at(20, 100000)
+    status, took, _, sent = body_at(20, 100000)
     if status != 408:
         return "answered %d after %.1f s" % (status, took)
-    return "408 in time" if took < 3.0 else "408 after %.1f s" % took
+    # Answered within 3 s (scaled by the machine's load per CPU, see guard) and
+    # while the body was far from complete (it would take 500 s at this rate):
+    # the server cut a body under its rate, not at the end of it.
+    return "408 in time" if took < 3.0 * guard(1) and sent < 100000 else "408 after %.1f s" % took
 
 
 def fast_body():
     # A body at 40000 bytes a second takes a second, past the grace,
     # and is answered whole.
-    status, took, body = body_at(4000, 40000)
+    status, took, body, _ = body_at(4000, 40000)
     return "answered %d: %s" % (status, body.decode("latin1"))
 
 
@@ -1086,10 +1246,18 @@ try:
         result = flood()
     elif mode == "idle":
         result = idle()
+    elif mode == "drain":
+        result = drain()
+    elif mode == "drain_pause":
+        result = drain(2)
+    elif mode == "drain_stop":
+        result = drain_stop()
     elif mode == "lengths":
         result = lengths()
     elif mode == "hosts":
         result = hosts()
+    elif mode == "lines":
+        result = lines()
     elif mode == "header_split":
         result = header_split(arg)
     elif mode == "trickle_head":

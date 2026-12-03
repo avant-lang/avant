@@ -261,10 +261,14 @@ pub struct Regex {
   ngroups: Int
   state: RegexState
 
-  // Compiles `pattern` on PCRE2 with JIT. A pattern written as a string
-  // literal may instead be compiled by re2c into a scanner; that path
-  // exposes group 0 and group 1 only and has no named groups, so a
-  // literal with named groups or more than one group stays on PCRE2.
+  // Compiles `pattern` on PCRE2 with JIT; a pattern whose compiled form
+  // passes 4 KiB, or that holds a lookaround assertion under a repeat, is
+  // matched by PCRE2's interpreter instead (the same answers), since the
+  // JIT's compile time grows faster than such patterns. A pattern
+  // written as a string literal may instead be compiled by re2c into a
+  // scanner; that path exposes group 0 and group 1 only and has no named
+  // groups, so a literal with named groups or more than one group stays
+  // on PCRE2.
   // PCRE2 backtracking can be catastrophic on adversarial patterns and
   // texts; the limits bound what one match may take: match_limit the
   // backtracking steps, depth_limit the interpreter's backtracking depth,
@@ -617,9 +621,7 @@ pub class MatchIter {
   at: Int = 0
   done: Bool = false
 
-  fn initialize(re: Regex, text: String) {
-    self.re = re
-    self.text = text
+  fn initialize(self.re, self.text) {
   }
 
   pub fn next: Match? {
@@ -651,9 +653,7 @@ pub class TryMatchIter {
   at: Int = 0
   done: Bool = false
 
-  fn initialize(re: Regex, text: String) {
-    self.re = re
-    self.text = text
+  fn initialize(self.re, self.text) {
   }
 
   pub fn next: Match? | RegexError {

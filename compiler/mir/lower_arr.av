@@ -166,7 +166,7 @@ pub fn (lw: MirLower) lower_pop(e: Expr, h2: Int, aty: Int, et: Int, want: Ty): 
       return b.c_i32(0)
     }
     if b.types.is_refkind(et) && mir_is_opt_word(t) {
-      v0 = lw.call_to(et, "avant_array_pop_ptr", lw.one(b.copy_local(h2)))
+      v0 = lw.call_to(et, "avant_array_pop_ptr", [b.copy_local(h2)])
       d0 = b.temp(wty)
       b.assign(b.pl(d0), b.rv_use(v0))
       return b.copy_local(d0)
@@ -181,16 +181,16 @@ pub fn (lw: MirLower) lower_pop(e: Expr, h2: Int, aty: Int, et: Int, want: Ty): 
     b.at(bt)
     v = b.c_i32(0)
     if b.types.is_refkind(et) {
-      v = lw.call_to(et, "avant_array_pop_ptr", lw.one(b.copy_local(h2)))
+      v = lw.call_to(et, "avant_array_pop_ptr", [b.copy_local(h2)])
     } else {
       s = b.temp(b.types.addr_of(et))
-      b.call(s, "avant_array_pop_slot", lw.two(b.copy_local(h2), lw.elem_size(aty)))
+      b.call(s, "avant_array_pop_slot", [b.copy_local(h2), lw.elem_size(aty)])
       v = lw.tmp(et, b.rv_use(b.copy(b.deref(b.pl(s)))))
       if b.types.ref_carrying(et) {
         m = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h2)), 1))))
         lo = lw.tmp(mt_int, b.rv_cast(m, mt_int))
         hi = lw.tmp(mt_int, b.rv_bin(mop_add, b.copy_local(mir_bare_copy(lo)), b.c_i64(1)))
-        four = lw.two(b.copy_local(h2), b.copy_local(mir_bare_copy(lo)))
+        four = [b.copy_local(h2), b.copy_local(mir_bare_copy(lo))]
         four.push(hi)
         four.push(lw.elem_size(aty))
         b.call(-1, "avant_array_zero_range", four)
@@ -212,24 +212,6 @@ pub fn (lw: MirLower) lower_pop(e: Expr, h2: Int, aty: Int, et: Int, want: Ty): 
   b.c_i32(0)
 }
 
-pub fn (lw: MirLower) one(o: MOperand): Array(MOperand) {
-  a: Array(MOperand) = []
-  a.push(o)
-  a
-}
-
-pub fn (lw: MirLower) two(o: MOperand, p: MOperand): Array(MOperand) {
-  a = lw.one(o)
-  a.push(p)
-  a
-}
-
-pub fn (lw: MirLower) three(o: MOperand, p: MOperand, q: MOperand): Array(MOperand) {
-  a = lw.two(o, p)
-  a.push(q)
-  a
-}
-
 // ---- literals and Array(T).new
 
 // The header of a new array whose buffer is _d (the old back end,
@@ -241,7 +223,7 @@ pub fn (lw: MirLower) array_header(aty: Int, d: Int, n: MOperand): MOperand {
   b = lw.lw_b
   l = b.types.layout_of(aty)
   a = b.temp(aty)
-  b.call(a, "avant_alloc", lw.two(b.c_u64(b.types.layouts[l].size.to_i()), b.c_u32(1022)))
+  b.call(a, "avant_alloc", [b.c_u64(b.types.layouts[l].size.to_i()), b.c_u32(1022)])
   b.barrier(a)
   b.assign(b.field(b.deref(b.pl(a)), 0), b.rv_use(b.copy_local(d)))
   b.assign(b.field(b.deref(b.pl(a)), 1), b.rv_use(lw.dup(n)))
@@ -261,7 +243,7 @@ pub fn (lw: MirLower) array_header_empty(aty: Int): MOperand {
   b = lw.lw_b
   l = b.types.layout_of(aty)
   a = b.temp(aty)
-  b.call(a, "avant_alloc", lw.two(b.c_u64(b.types.layouts[l].size.to_i()), b.c_u32(1022)))
+  b.call(a, "avant_alloc", [b.c_u64(b.types.layouts[l].size.to_i()), b.c_u32(1022)])
   b.copy_local(a)
 }
 
@@ -277,6 +259,20 @@ pub fn (lw: MirLower) array_header_empty(aty: Int): MOperand {
 // references in a mature buffer that was not remembered until that
 // barrier, so the collector's invariant could not be asked of buffers,
 // avant_gc_verify.c. The verifier no longer accepts that form.)
+//
+// A first element that is itself a literal (`[[...], ...]`) is made
+// before the buffer: otherwise every level of a nested literal holds its
+// own buffer live while the levels inside it are made, so a literal n
+// levels deep keeps n roots, every allocation's slow path reloads all of
+// them, and the code grows with the square of n (LLVM's passes then took
+// seconds at 100 levels and minutes at 400). Made first, each level
+// holds one value, the one it is about to store, and its buffer is still
+// fresh when that value goes in. The same for a literal after elements
+// whose making nothing can observe (constants, nil, empty literals:
+// `[[], [[], [...]]]`, which a typed variable can be given): that
+// literal is made first, then the buffer, then the others in order, so
+// no level holds its empty literal or its buffer while the levels inside
+// it are made; the order of what a program can see is the same.
 pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
   b = lw.lw_b
   if t = e.ty, t.is_set() {
@@ -293,11 +289,33 @@ pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
   if n == 0 {
     return lw.array_header_empty(aty)
   }
+  first = -1
+  fi = lit_made_first(e)
+  if fi >= 0 {
+    v0 = lw.lower_coerced(e.elems[fi], et, want)
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    first = lw.hold(v0, et)
+    lw.at(e.loc)
+  }
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
   size = b.types.size_of(et) * n
-  b.call(d, "avant_alloc", lw.two(b.c_u64(size.to_i()), lw.buf_tid(aty)))
+  b.call(d, "avant_alloc", [b.c_u64(size.to_i()), lw.buf_tid(aty)])
   rc = b.types.ref_carrying(et)
+  // The value made first goes in first, while the buffer is fresh.
+  if first >= 0 {
+    lw.at(e.elems[fi].loc)
+    p0 = b.index(b.deref(b.pl(d)), b.c_i64(fi.to_i()))
+    if rc {
+      b.barrier(d)
+    }
+    b.assign(p0, b.rv_use(b.copy_local(first)))
+  }
   for i in 0..n {
+    if i == fi && first >= 0 {
+      continue
+    }
     v = lw.lower_coerced(e.elems[i], et, want)
     if lw.failed() {
       return b.c_i32(0)
@@ -311,6 +329,31 @@ pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
   }
   lw.at(e.loc)
   lw.array_header(aty, d, b.c_i32(n))
+}
+
+// The element of a literal made before its buffer (lower_array_lit), or
+// -1: the first literal after the leading elements whose making nothing
+// can observe, when there are such; else the first element when it is a
+// literal.
+fn lit_made_first(e: Expr): Int {
+  i = 0
+  while i < e.elems.size && lit_unseen(e.elems[i]) {
+    i += 1
+  }
+  if i > 0 && i < e.elems.size && e.elems[i].kind == ex_array {
+    return i
+  }
+  if e.elems[0].kind == ex_array {
+    return 0
+  }
+  -1
+}
+
+// Whether making x can be moved after a later element: a constant, nil
+// or an empty array literal has no effect a program can see.
+fn lit_unseen(x: Expr): Bool {
+  k = x.kind
+  k == ex_int || k == ex_float || k == ex_bool || k == ex_string || k == ex_nil || (k == ex_array && x.elems.size == 0)
 }
 
 // The element type (Ty) of an array-typed expression.
@@ -355,13 +398,13 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
   b.assign(b.pl(k), b.rv_use(nv))
   neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(k), b.c_i64(0)))
   ok = lw.trap_open(neg, true)
-  lw.trap_close(ok, "avant_trap_negative", lw.two(b.copy_local(k), b.c_i32(0)), e.loc)
+  lw.trap_close(ok, "avant_trap_negative", [b.copy_local(k), b.c_i32(0)], e.loc)
   // The ceiling: the header keeps a 32-bit size. An element count
   // under it whose bytes pass one object's storage is refused by the
   // allocation, so no second compare runs here.
   big = lw.tmp(mt_bool, b.rv_cmp(mop_gt, b.copy_local(k), b.c_i64(2147483647)))
   ok2 = lw.trap_open(big, true)
-  lw.trap_close(ok2, "avant_trap_size", lw.one(b.c_i32(2)), e.loc)
+  lw.trap_close(ok2, "avant_trap_size", [b.c_i32(2)], e.loc)
   n64 = lw.tmp(mt_u64, b.rv_cast(b.copy_local(k), mt_u64))
   bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(aty)))
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
@@ -383,11 +426,12 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
   // A buffer of scalars the fill below writes whole is not zeroed first
   // (a large one: avant_alloc_unzeroed); one that holds references is,
   // since the collector reads its words before the fill reaches them.
-  alloc = "avant_alloc"
-  if e.elems.size == 1 && !zero_member && !rc {
-    alloc = "avant_alloc_unzeroed"
+  alloc = if e.elems.size == 1 && !zero_member && !rc {
+    "avant_alloc_unzeroed"
+  } else {
+    "avant_alloc"
   }
-  b.call(d, alloc, lw.two(bytes, lw.buf_tid(aty)))
+  b.call(d, alloc, [bytes, lw.buf_tid(aty)])
   if zero_member {
   } else if e.elems.size == 1 {
     v = lw.lower_coerced(e.elems[0], et, want)
@@ -445,8 +489,8 @@ pub fn (lw: MirLower) fresh_zero_strings(p: MPlace, t: Ty, mt: Int) {
   }
   if t.is_struct() {
     l = b.types.layout_of(mt)
-    for i in 0..t.fields.size {
-      ft = t.fields[i].ty
+    for i, field in t.fields {
+      ft = field.ty
       if ft.is_string() || ft.is_struct() {
         lw.fresh_zero_strings(b.field(p, i), ft, b.types.layouts[l].fields[i])
       }
@@ -455,6 +499,22 @@ pub fn (lw: MirLower) fresh_zero_strings(p: MPlace, t: Ty, mt: Int) {
 }
 
 // ---- indexing
+
+// Before lowering ix, the index of an Array, a Buf, a string or a C
+// array: the checker marks `i + k` and `i - k` (k a literal) proven
+// because the bounds check after it catches a wrapped sum, not because
+// the sum cannot overflow, so the checked mode keeps no verdict check on
+// that operation (MirLower.lw_index_sum).
+pub fn (lw: MirLower) lower_index(ix: Expr): MOperand {
+  if lw.lw_m.verdicts && ix.kind == ex_binary && (ix.op == tk_plus || ix.op == tk_minus) {
+    if l = ix.left, r = ix.right, l.kind == ex_int || r.kind == ex_int {
+      lw.lw_index_sum = true
+    }
+  }
+  i = lw.lower_expr(ix)
+  lw.lw_index_sum = false
+  i
+}
 
 // Whether e indexes an Array or a Buf (a hash index read is a union).
 pub fn mir_is_seq_index(e: Expr): Bool {
@@ -468,12 +528,16 @@ pub fn mir_is_seq_index(e: Expr): Bool {
 }
 
 // The bounds check of i against the size of the array or Buf in _h
-// (loops.av:4432-4448), unless the checker proved the index.
+// (loops.av:4432-4448), unless the checker proved the index (then, in
+// the checked mode, its verdict check).
 pub fn (lw: MirLower) seq_bounds(h: Int, i: MOperand, proven: Bool) {
+  b = lw.lw_b
   if proven {
+    if lw.lw_m.verdicts {
+      b.verdict_bounds(lw.dup(i), lw.seq_size(h), mir_by_facts())
+    }
     return
   }
-  b = lw.lw_b
   b.check_bounds(lw.dup(i), lw.seq_size(h))
 }
 
@@ -488,8 +552,13 @@ pub fn (lw: MirLower) seq_size(h: Int): MOperand {
 // The element place of an Array or Buf held in _h at index i: the bounds
 // check, then the buffer loaded into a local (the place's holder, V13).
 pub fn (lw: MirLower) seq_place(h: Int, aty: Int, i: MOperand, proven: Bool): MPlace {
-  b = lw.lw_b
   lw.seq_bounds(h, i, proven)
+  lw.seq_elem(h, aty, i)
+}
+
+// The element place of seq_place without its check (the caller made it).
+pub fn (lw: MirLower) seq_elem(h: Int, aty: Int, i: MOperand): MPlace {
+  b = lw.lw_b
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
   b.assign(b.pl(d), b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 0))))
   b.index(b.deref(b.pl(d)), i)
@@ -582,21 +651,31 @@ pub fn mir_frozen_store: Int {
 // calls did (they freeze the size and the order, not the elements).
 pub fn (lw: MirLower) frozen_check(h: Int, op: Int, loc: Location) {
   holds = lw.lw_m.elem_holds
+  b = lw.lw_b
   if !lw.lw_m.shared && !lw.lw_m.const_arrays && (!holds || op == mir_frozen_store()) {
+    if !holds && lw.lw_m.verdicts {
+      // The checked mode: nothing in this program can freeze an array
+      // (it spawns nothing, uses no .parallel, holds no constant array
+      // and no element method holds one), so the test is a verdict check.
+      w0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
+      fz = lw.tmp(mt_bool, b.rv_cmp(mop_lt, w0, b.c_i32(0)))
+      if fp = fz.place {
+        b.verdict_false(fp.local, "an array proven never frozen in this program is frozen", "the pre-walk's program facts (compiler/mir/lower_fn.av, lower_task.av)")
+      }
+    }
     return
   }
-  b = lw.lw_b
   w = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
   frozen = lw.tmp(mt_bool, b.rv_cmp(mop_lt, w, b.c_i32(0)))
   ok = lw.trap_open(frozen, true)
   if holds {
-    b.call(-1, "avant_array_frozen", lw.two(b.copy_local(h), b.c_i32(op)))
+    b.call(-1, "avant_array_frozen", [b.copy_local(h), b.c_i32(op)])
     b.goto(ok)
     b.at(ok)
     lw.at(loc)
     return
   }
-  lw.trap_close(ok, "avant_trap_frozen", lw.one(b.c_i32(op)), loc)
+  lw.trap_close(ok, "avant_trap_frozen", [b.c_i32(op)], loc)
 }
 
 // A call of a runtime mutator on the array held in h: in a program that
@@ -611,13 +690,111 @@ pub fn (lw: MirLower) mutator_frozen_check(h: Int, op: Int, loc: Location) {
   }
 }
 
+// ---- the walk's mark
+//
+// A walk over an Array whose body the checker could not prove unable to
+// reach the Array through another name (checker/places.av, the walk's
+// proof; Stmt.walk_proven, Expr.walk_proven) marks it for the walk: an
+// entry on the thread's stack of holds (runtime/avant_array.c
+// avant_array_walk_begin) naming a local that holds the Array (its
+// address: a collection that moves the Array rewrites it) and the walk's
+// site. The mark freezes nothing: a push, a pop or a clear keeps the
+// meaning the walk gives it. Every reorder (sort, sort_by, reverse,
+// shuffle, insert, delete_at, try_delete_at, delete_if) asks first
+// whether a walk of this thread holds its Array
+// (avant_array_walk_check), and traps if so, naming the walk. The mark
+// is an entry of the pin stack, so it ends on every way out of the walk,
+// as a pin is unpinned: at the loop's exit (a break goes there), before
+// a return or a `?` that returns, before a lambda's return when the walk
+// is inside an inlined lambda; a trap that ends a task or a handler drops
+// it with the holds (avant_array_hold_drop). Only a program with a marked
+// walk (MModule.walk_marks, set by the pre-walk) asks at its reorders.
+
+// The mark of the walk over the Array in local h, before its first step:
+// its entry, or -1 when the walk needs none. proven: the checker proved
+// the body cannot reach the Array through another name, and the walk
+// is marked only in the checked mode, its site's text saying so, so a
+// reorder it meets is a defect of that proof.
+pub fn (lw: MirLower) walk_mark_begin(marked: Bool, h: Int, loc: Location, proven: Bool): Int {
+  if !marked || lw.failed() || !lw.open_now() {
+    return -1
+  }
+  if !lw.lw_m.walk_marks {
+    lw.refuse(loc, "a walk the pre-walk did not see")
+    return -1
+  }
+  b = lw.lw_b
+  aty = b.func.locals[h].ty
+  lw.at(loc)
+  k = b.temp(aty)
+  b.assign(b.pl(k), b.rv_use(b.copy_local(h)))
+  slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
+  site = lw.site_text(loc)
+  if proven {
+    site = "${site} (a proven check failed: the walk proof, compiler/checker/places.av, proved that this walk's body cannot reach the array through another name; a defect of the compiler, not of the program)"
+  }
+  b.call(-1, "avant_array_walk_begin", [slot, b.str_const(site)])
+  lw.lw_ffi.pins.push(mir_walk_base() - k)
+  lw.lw_ffi.pin_depth.push(lw.lw_heads.size)
+  k
+}
+
+// The end of the mark k (walk_mark_begin) at the walk's exit.
+pub fn (lw: MirLower) walk_mark_end(k: Int, loc: Location) {
+  if k < 0 || lw.failed() {
+    return
+  }
+  top = lw.lw_ffi.pins.size - 1
+  if top < 0 || lw.lw_ffi.pins[top] != mir_walk_base() - k {
+    lw.refuse(loc, "a walk's mark that is not the innermost entry")
+    return
+  }
+  lw.lw_ffi.pins.pop()
+  lw.lw_ffi.pin_depth.pop()
+  if lw.open_now() {
+    lw.at(loc)
+    lw.walk_unmark(mir_walk_base() - k)
+  }
+}
+
+// The runtime's end of the mark of pin entry h, then the mark's local
+// emptied: its address was taken, so the frame pass never clears its
+// slot, and it would keep the walked Array alive to the function's end.
+pub fn (lw: MirLower) walk_unmark(h: Int) {
+  b = lw.lw_b
+  k = mir_walk_base() - h
+  aty = b.func.locals[k].ty
+  slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(k)))
+  b.call(-1, "avant_array_walk_end", [slot])
+  b.assign(b.pl(k), b.rv_zero())
+}
+
+// A reorder (op, AVANT_FROZEN_*) of the Array in local h: in a program
+// with a marked walk, the question whether a walk of this thread holds
+// it, with the reorder's site for the trap.
+pub fn (lw: MirLower) walk_reorder_check(h: Int, op: Int, loc: Location) {
+  if !lw.lw_m.walk_marks || lw.failed() || !lw.open_now() {
+    return
+  }
+  b = lw.lw_b
+  lw.at(loc)
+  b.call(-1, "avant_array_walk_check", [b.copy_local(h), b.c_i32(op), b.str_const(lw.site_text(loc))])
+}
+
 // An array verb written as a generic function of the program
 // (checker/verbs.av) changes its array (the first argument) by element
 // stores, which a running element method's freeze lets through: the
 // change is tested against the array's freeze here, at the call, under
 // the verb's own name (frozen_check, above).
 pub fn mir_verb_frozen_op(callee: String): Int {
-  array_verb_frozen_op(array_verb_of_template(callee))
+  verb = array_verb_of_template(callee)
+  if verb == "try_delete_at" {
+    // The runtime's own name for it (frozen_op 14), so that a trap names
+    // the method the program called rather than the delete_at it shares
+    // its effects with.
+    return 14
+  }
+  array_verb_frozen_op(verb)
 }
 
 pub fn (lw: MirLower) verb_frozen_check(e: Expr, args: Array(MOperand)) {
@@ -631,6 +808,9 @@ pub fn (lw: MirLower) verb_frozen_check(e: Expr, args: Array(MOperand)) {
   }
   h = lw.hold(args[0], aty)
   lw.frozen_check(h, op, e.loc)
+  if array_verb_has(array_verb_of_template(e.callee), av_reorders) {
+    lw.walk_reorder_check(h, op, e.loc)
+  }
   args[0] = lw.lw_b.copy_local(h)
 }
 
@@ -642,11 +822,8 @@ pub fn mir_array_depth(t: Ty): Int {
   x = t
   while x.is_array() {
     d += 1
-    if e = x.inner {
-      x = e
-    } else {
-      break
-    }
+    e = x.inner ?? break
+    x = e
   }
   d
 }
@@ -680,11 +857,8 @@ pub fn mir_freeze_levels(t: Ty): Array(Ty) {
     } else {
       nx = x.val
     }
-    if n = nx {
-      x = n
-    } else {
-      break
-    }
+    n = nx ?? break
+    x = n
   }
   out
 }
@@ -714,10 +888,10 @@ pub fn (lw: MirLower) freeze_array(v: MOperand, t: Ty, loc: Location) {
   hashes = mir_freeze_hashes(t)
   if hashes != 0 {
     depth = mir_freeze_levels(t).size
-    b.call(-1, "avant_value_freeze", lw.three(v, b.c_i32(depth), b.c_u32(hashes)))
+    b.call(-1, "avant_value_freeze", [v, b.c_i32(depth), b.c_u32(hashes)])
     return
   }
-  b.call(-1, "avant_array_freeze", lw.two(v, b.c_i32(mir_array_depth(t))))
+  b.call(-1, "avant_array_freeze", [v, b.c_i32(mir_array_depth(t))])
 }
 
 // `avant_array_thaw(a, depth, elem_size)` of the Array value v of type t,
@@ -739,7 +913,7 @@ pub fn (lw: MirLower) thaw_array(v: MOperand, t: Ty, loc: Location) {
       es = lw.elem_size(aty)
     }
     lw.at(loc)
-    ops = lw.three(v, b.c_i32(levels.size), b.c_u32(hashes))
+    ops = [v, b.c_i32(levels.size), b.c_u32(hashes)]
     ops.push(es)
     b.call(-1, "avant_value_thaw", ops)
     return
@@ -749,7 +923,7 @@ pub fn (lw: MirLower) thaw_array(v: MOperand, t: Ty, loc: Location) {
     return
   }
   lw.at(loc)
-  b.call(-1, "avant_array_thaw", lw.three(v, b.c_i32(mir_array_depth(t)), lw.elem_size(inner)))
+  b.call(-1, "avant_array_thaw", [v, b.c_i32(mir_array_depth(t)), lw.elem_size(inner)])
 }
 
 // `xs[i]` and `b[i]` as a place (loops.av:4584-4739, emit_index_lvalue):
@@ -764,7 +938,7 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
   lw.lw_task.hold_req = false
   if arr = e.left, ix = e.right {
     aty = lw.ety(arr)
-    i = lw.snap(lw.lower_expr(ix), arr)
+    i = lw.snap(lw.lower_index(ix), arr)
     a = lw.lower_expr(arr)
     if lw.failed() {
       return b.pl(0)
@@ -776,11 +950,13 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
         lw.lw_task.hold_arr = h
       }
     }
-    if store && lw.lw_m.shared {
+    // (The checked mode tests the freeze where nothing can freeze, too:
+    // frozen_check's verdict check.)
+    if store && (lw.lw_m.shared || lw.lw_m.verdicts) {
       if at = arr.ty, at.is_array() {
         lw.seq_bounds(h, i, e.proven)
         lw.frozen_check(h, mir_frozen_store(), e.loc)
-        return lw.seq_place(h, aty, i, true)
+        return lw.seq_elem(h, aty, i)
       }
     }
     return lw.seq_place(h, aty, i, e.proven)
@@ -840,7 +1016,7 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
           val = lw.snap(lw.lower_coerced(v, et, want), arr)
           val = lw.snap(val, ix)
           a = lw.snap(lw.lower_expr(arr), ix)
-          i = lw.lower_expr(ix)
+          i = lw.lower_index(ix)
           if lw.failed() {
             return
           }
@@ -848,7 +1024,7 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
           h = lw.hold(a, aty)
           lw.seq_bounds(h, i, t.proven)
           lw.frozen_check(h, mir_frozen_store(), st.loc)
-          b.call(-1, "avant_array_set_ptr", lw.three(b.copy_local(h), lw.dup(i), val))
+          b.call(-1, "avant_array_set_ptr", [b.copy_local(h), lw.dup(i), val])
           return
         }
         val2 = lw.lower_coerced(v, et, want)
@@ -921,7 +1097,7 @@ pub fn (lw: MirLower) byte_checked(v: MOperand, loc: Location): MOperand {
   u = lw.tmp(mt_u64, b.rv_cast(b.copy_local(x), mt_u64))
   inside = lw.tmp(mt_bool, b.rv_cmp(mop_le, u, b.c_u64(255)))
   ok = lw.trap_open(inside, false)
-  lw.trap_close(ok, "avant_trap_byte", lw.one(b.copy_local(x)), loc)
+  lw.trap_close(ok, "avant_trap_byte", [b.copy_local(x)], loc)
   b.copy_local(x)
 }
 
@@ -1027,20 +1203,17 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
         }
       }
       lw.mutator_frozen_check(h, mir_frozen_fill(), e.loc)
-      b.call(-1, f, lw.two(b.copy_local(h), v))
+      b.call(-1, f, [b.copy_local(h), v])
       return zero
     }
     // An Array(UInt32) is searched by its bits, as Int32's.
-    cet = et
-    if et == mt_u32 {
-      cet = mt_i32
-    }
+    cet = if et == mt_u32 { mt_i32 } else { et }
     cf = lw.kind_fn("avant_array_contains", cet, true)
     if cf.size == 0 {
       lw.refuse(e.loc, "Array.${name} on ${want.show()}")
       return zero
     }
-    r = lw.call_to(mt_i32, cf, lw.two(b.copy_local(h), v))
+    r = lw.call_to(mt_i32, cf, [b.copy_local(h), v])
     return lw.tmp(mt_bool, b.rv_cmp(mop_eq, r, b.c_i32(1)))
   }
   if name == "insert" && args.size == 2 {
@@ -1056,7 +1229,8 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     lw.at(e.loc)
     hi = lw.hold(a, aty)
     lw.mutator_frozen_check(hi, mir_frozen_insert(), e.loc)
-    four = lw.two(b.copy_local(hi), ip)
+    lw.walk_reorder_check(hi, mir_frozen_insert(), e.loc)
+    four = [b.copy_local(hi), ip]
     four.push(lw.elem_size(aty))
     four.push(lw.buf_tid(aty))
     s = b.temp(b.types.addr_of(et))
@@ -1076,9 +1250,10 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     hd = lw.hold(a, aty)
     k = lw.hold(ip, mt_int)
     lw.frozen_check(hd, mir_frozen_delete_at(), e.loc)
+    lw.walk_reorder_check(hd, mir_frozen_delete_at(), e.loc)
     pl = lw.seq_place(hd, aty, b.copy_local(k), false)
     got = lw.tmp(et, b.rv_use(b.copy(pl)))
-    four = lw.two(b.copy_local(hd), b.copy_local(k))
+    four = [b.copy_local(hd), b.copy_local(k)]
     four.push(lw.elem_size(aty))
     four.push(lw.buf_tid(aty))
     b.call(-1, "avant_array_delete_at", four)
@@ -1094,7 +1269,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     lw.at(e.loc)
     hc = lw.hold(a, aty)
     lw.mutator_frozen_check(hc, mir_frozen_concat(), e.loc)
-    four = lw.two(b.copy_local(hc), o)
+    four = [b.copy_local(hc), o]
     four.push(lw.elem_size(aty))
     four.push(lw.buf_tid(aty))
     b.call(-1, "avant_array_concat", four)
@@ -1144,7 +1319,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     }
     lw.at(e.loc)
     lw.mutator_frozen_check(h2, mir_frozen_reserve(), e.loc)
-    four = lw.two(b.copy_local(h2), n)
+    four = [b.copy_local(h2), n]
     four.push(lw.elem_size(aty))
     four.push(lw.buf_tid(aty))
     b.call(-1, "avant_array_reserve", four)
@@ -1161,7 +1336,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
       // every word of the buffer, also past the size).
       n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h2)), 1))))
       hi = lw.tmp(mt_int, b.rv_cast(n, mt_int))
-      four = lw.two(b.copy_local(h2), b.c_i64(0))
+      four = [b.copy_local(h2), b.c_i64(0)]
       four.push(hi)
       four.push(lw.elem_size(aty))
       b.call(-1, "avant_array_zero_range", four)
@@ -1171,7 +1346,8 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   }
   if name == "reverse" {
     lw.mutator_frozen_check(h2, mir_frozen_reverse(), e.loc)
-    b.call(-1, "avant_array_reverse", lw.two(b.copy_local(h2), lw.elem_size(aty)))
+    lw.walk_reorder_check(h2, mir_frozen_reverse(), e.loc)
+    b.call(-1, "avant_array_reverse", [b.copy_local(h2), lw.elem_size(aty)])
     return zero
   }
   if name == "clone" || name == "dup" || name == "reversed" {
@@ -1180,9 +1356,9 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // copy (the checker made any other clone a call); a new buffer of the
     // same bytes, the routine sorted copies with.
     c = b.temp(aty)
-    b.call(c, "avant_array_copy", lw.three(b.copy_local(h2), lw.elem_size(aty), lw.buf_tid(aty)))
+    b.call(c, "avant_array_copy", [b.copy_local(h2), lw.elem_size(aty), lw.buf_tid(aty)])
     if name == "reversed" {
-      b.call(-1, "avant_array_reverse", lw.two(b.copy_local(c), lw.elem_size(aty)))
+      b.call(-1, "avant_array_reverse", [b.copy_local(c), lw.elem_size(aty)])
     }
     return b.copy_local(c)
   }
@@ -1194,12 +1370,13 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     }
     if name == "sort" {
       lw.mutator_frozen_check(h2, mir_frozen_sort(), e.loc)
-      b.call(-1, sf, lw.one(b.copy_local(h2)))
+      lw.walk_reorder_check(h2, mir_frozen_sort(), e.loc)
+      b.call(-1, sf, [b.copy_local(h2)])
       return zero
     }
     c = b.temp(aty)
-    b.call(c, "avant_array_copy", lw.three(b.copy_local(h2), lw.elem_size(aty), lw.buf_tid(aty)))
-    b.call(-1, sf, lw.one(b.copy_local(c)))
+    b.call(c, "avant_array_copy", [b.copy_local(h2), lw.elem_size(aty), lw.buf_tid(aty)])
+    b.call(-1, sf, [b.copy_local(c)])
     return b.copy_local(c)
   }
   if name == "sum" {
@@ -1208,7 +1385,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
       lw.refuse(e.loc, "Array.sum on ${want.show()}")
       return zero
     }
-    return lw.call_to(et, sm, lw.one(b.copy_local(h2)))
+    return lw.call_to(et, sm, [b.copy_local(h2)])
   }
   lw.refuse(e.loc, "the member .${name} of ${rt.show()}")
   zero
@@ -1221,18 +1398,18 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
 pub fn (lw: MirLower) arr_push(h: Int, aty: Int, et: Int, v: MOperand) {
   b = lw.lw_b
   if et == mt_i32 {
-    b.call(-1, "avant_array_push_i32", lw.two(b.copy_local(h), v))
+    b.call(-1, "avant_array_push_i32", [b.copy_local(h), v])
     return
   }
   if et == mt_i64 {
-    b.call(-1, "avant_array_push_i64", lw.two(b.copy_local(h), v))
+    b.call(-1, "avant_array_push_i64", [b.copy_local(h), v])
     return
   }
   if b.types.is_refkind(et) {
-    b.call(-1, "avant_array_push_ptr", lw.three(b.copy_local(h), v, lw.buf_tid(aty)))
+    b.call(-1, "avant_array_push_ptr", [b.copy_local(h), v, lw.buf_tid(aty)])
     return
   }
   s = b.temp(b.types.addr_of(et))
-  b.call(s, "avant_array_push_slot", lw.three(b.copy_local(h), lw.elem_size(aty), lw.buf_tid(aty)))
+  b.call(s, "avant_array_push_slot", [b.copy_local(h), lw.elem_size(aty), lw.buf_tid(aty)])
   b.assign(b.deref(b.pl(s)), b.rv_use(v))
 }

@@ -100,8 +100,7 @@ class TkFunc {
   escapes: Array(Bool)
   keeps: Array(Bool)
 
-  fn initialize(f: MFunc) {
-    self.f = f
+  fn initialize(self.f) {
     self.derived = mir_bools(f.locals.size, false)
     self.bufc = mir_bools(f.locals.size, false)
     self.owned = mir_bools(f.locals.size, true)
@@ -147,8 +146,7 @@ class TkPass {
   infos: Array(TkFunc) = []
   index: Hash(String, Int) = Hash(String, Int).new()
 
-  fn initialize(m: MModule) {
-    self.m = m
+  fn initialize(self.m) {
   }
 
   // Whether argument k of a call to the Avant function `sym` may be kept.
@@ -185,12 +183,10 @@ fn tk_classes(m: MModule, t: TkFunc) {
       }
     }
   }
-  i = 0
-  while i < f.locals.size {
-    if tk_is_buf(m, f.locals[i].ty) {
+  for i, local in f.locals {
+    if tk_is_buf(m, local.ty) {
       t.bufc[t.find(i)] = true
     }
-    i += 1
   }
   // Ownership: every definition of a member is fresh, zero, or a copy
   // within the class; a parameter is defined elsewhere.
@@ -259,13 +255,8 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
       }
       return
     }
-    avant = false
-    if g = pass.m.func(st.callee) {
-      avant = g.blocks.size > 0
-    }
-    k = 0
-    while k < st.args.size {
-      a = st.args[k]
+    avant = if g = pass.m.func(st.callee) { g.blocks.size > 0 } else { false }
+    for k, a in st.args {
       x = tk_local(a)
       if x >= 0 && t.member(x) {
         kept = true
@@ -282,7 +273,6 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
       } else {
         tk_keeping(t, a)
       }
-      k += 1
     }
     return
   }
@@ -299,10 +289,7 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
         tk_addr(t, p)
       }
     }
-    whole_local = false
-    if p = st.place {
-      whole_local = p.proj.size == 0 && p.local != 0
-    }
+    whole_local = if p = st.place { p.proj.size == 0 && p.local != 0 } else { false }
     if r.kind == mrk_use && whole_local {
       // A copy into a whole local stays in the class (joined above).
       return
@@ -313,10 +300,8 @@ fn tk_stmt_escapes(pass: TkPass, t: TkFunc, st: MStmt) {
     if b = r.b {
       tk_keeping(t, b)
     }
-    i = 0
-    while i < r.ops.size {
-      tk_keeping(t, r.ops[i])
-      i += 1
+    for op in r.ops {
+      tk_keeping(t, op)
     }
   }
 }
@@ -327,10 +312,8 @@ fn tk_escapes(pass: TkPass, t: TkFunc) {
     t.escapes[i] = false
   }
   for blk in f.blocks {
-    j = 0
-    while j < blk.stmts.size {
-      tk_stmt_escapes(pass, t, blk.stmts[j])
-      j += 1
+    for stmt in blk.stmts {
+      tk_stmt_escapes(pass, t, stmt)
     }
     if tm = blk.term, c = tm.cond {
       tk_keeping(t, c)
@@ -367,7 +350,13 @@ fn tk_dead_after(t: TkFunc, outs: Array(Array(Bool)), b: Int, j: Int, x: Int): B
 }
 
 fn tk_declare(m: MModule) {
-  name = "avant_buf_take_str"
+  tk_declare_one(m, "avant_buf_take_str")
+  if m.verdicts {
+    tk_declare_one(m, "avant_buf_clear")
+  }
+}
+
+fn tk_declare_one(m: MModule, name: String) {
   if got = m.extern_index.get(name) {
     return
   }
@@ -383,7 +372,7 @@ fn tk_declare(m: MModule) {
 }
 
 // The take sites of one function; returns how many calls it rewrote.
-fn tk_rewrite(t: TkFunc): Int {
+fn tk_rewrite(m: MModule, t: TkFunc): Int {
   f = t.f
   n = 0
   outs: Array(Array(Bool)) = []
@@ -406,6 +395,28 @@ fn tk_rewrite(t: TkFunc): Int {
             if tk_dead_after(t, outs, b, j, x) {
               st.callee = "avant_buf_take_str"
               n += 1
+              if m.verdicts {
+                // The checked mode: the Buf is emptied right after,
+                // whatever its size (the runtime's take empties only a
+                // large one), so a use the proof missed reads an empty
+                // Buf in every program the checked corpus runs, and the
+                // program's output, compared with the base build's,
+                // shows it.
+                c = MStmt.new(msk_call, st.loc)
+                c.callee = "avant_buf_clear"
+                c.args.push(st.args[0])
+                c.collects = false
+                ns: Array(MStmt) = []
+                for q in 0..j + 1 {
+                  ns.push(blk.stmts[q])
+                }
+                ns.push(c)
+                for q in j + 1..blk.stmts.size {
+                  ns.push(blk.stmts[q])
+                }
+                blk.stmts = ns
+                j += 1
+              }
             }
           }
         }
@@ -453,7 +464,7 @@ pub fn mir_take_pass(m: MModule) {
   }
   n = 0
   for info in pass.infos {
-    n += tk_rewrite(info)
+    n += tk_rewrite(m, info)
   }
   if n > 0 {
     tk_declare(m)

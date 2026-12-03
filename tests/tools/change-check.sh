@@ -24,7 +24,9 @@
 #     holds the stitched programs, their compile arguments, digests and
 #     counts;
 #   digests-normalized: the same programs in two checkouts read the same
-#     digests (each checkout's path written as @ROOT@);
+#     digests (each checkout's path written as @ROOT@); digests-la-placeless:
+#     stitched programs naming their helper's full path read the same in two
+#     places (the checkout of a langarena/tmp written as @ROOT@ too);
 #   neutral-cache: tools/neutral.sh with a cache entry as its base reads
 #     the programs the same, and the change's own file apart
 #     (NEUTRAL_CHANGED), status 0; neutral-default-la: with two checkouts
@@ -68,6 +70,8 @@
 #     dump goldens' row names (tests/goldens/list.txt) and test_examples.av
 #     (its tests/expected/STEM.out exists); check-goldens-golden: a changed
 #     golden selects its row's test file;
+#   check-goldens-moved: a compiler change that moves a program a goldens row
+#     names as its SOURCE selects the row's test file;
 #   check-map-auto: a range changing compiler/ with no map builds the
 #     base's (a stub test-map.sh) and runs the test file it picks;
 #     check-map-none: TEST_MAP=none builds none and says so;
@@ -168,7 +172,9 @@ __emit-ll)
   me=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
   # a spelling only a checkout with lib/spell knows (an older tree refuses it)
   if grep -q NEWSPELL "$1" && [ ! -f "$me/lib/spell" ]; then echo "error: unknown spelling NEWSPELL in $(pwd -P)/$1"; exit 1; fi
-  { echo "; compiler $V"; echo "; source $(pwd -P)/$1"; sed "s#^// file: $me/#// file: #" "$1"; } > "$2" ;;
+  { echo "; compiler $V"; echo "; source $(pwd -P)/$1"; sed "s#^// file: $me/#// file: #" "$1"; } > "$2"
+  # a level named after the output (`--cpu=LEVEL`) shapes the .ll
+  if [ -n "${3:-}" ]; then echo "; level $3" >> "$2"; fi ;;
 compile)
   me=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
   if grep -q NEWSPELL "$1" && [ ! -f "$me/lib/spell" ]; then echo "error: unknown spelling NEWSPELL in $(pwd -P)/$1"; exit 1; fi
@@ -260,6 +266,18 @@ sh "$r/tools/ll-digests.sh" "$e2/avant" "$w/list.txt" "$w/d1.tsv" < /dev/null
 sh "$r/tools/ll-digests.sh" "$r" "$w/list.txt" "$w/d2.tsv" < /dev/null
 cmp -s "$w/d1.tsv" "$w/d2.tsv" && [ "$(wc -l < "$w/d1.tsv")" = 6 ] && ! grep -q "$r" "$w/d2.tsv"
 say digests-normalized $? "$(diff "$w/d1.tsv" "$w/d2.tsv" | head -n 4 | tr '\n' ';')"
+# digests-la-placeless: stitched programs that name their helper by its full
+# path, in two places, read the same (a stub compiler whose .ll is its source)
+for x in one two-longer; do
+  mkdir -p "$w/pl-$x/avant/langarena/tmp" "$w/pl-root/bin"
+  printf '// file: %s\nfn main {}\n' "$w/pl-$x/avant/langarena/helper.av" > "$w/pl-$x/avant/langarena/tmp/p.av"
+done
+printf '#!/bin/sh\n[ "$1" = __emit-ll ] && cat "$2" > "$3"\n' > "$w/pl-root/bin/avant-c-llvm"; chmod +x "$w/pl-root/bin/avant-c-llvm"
+echo p.av > "$w/pl-list.txt"
+sh "$r/tools/ll-digests.sh" "$w/pl-root" "$w/pl-list.txt" "$w/pl-1.tsv" "$w/pl-one/avant/langarena/tmp" < /dev/null
+sh "$r/tools/ll-digests.sh" "$w/pl-root" "$w/pl-list.txt" "$w/pl-2.tsv" "$w/pl-two-longer/avant/langarena/tmp" < /dev/null
+cmp -s "$w/pl-1.tsv" "$w/pl-2.tsv" && [ "$(cut -f3 "$w/pl-1.tsv")" != - ]
+say digests-la-placeless $? "$(cat "$w/pl-1.tsv" "$w/pl-2.tsv" | tr '\n' ';')"
 
 # 3b. --prune: a stub cache of four entries, by their last read.
 pc=$w/pcache
@@ -325,13 +343,19 @@ o=$(cd "$r" && TMPDIR=$w sh tools/test-map.sh --pick "$w/pickmap3" "$p1" "$p2" c
 [ -z "$o" ] && grep -q '^test-map.sh: compiler/x.av: 1 of 1 changed lines run by more than 50% of the test files' "$w/pick3.err"
 say map-pick-common $? "picked: $(echo "$o" | tr '\n' ' '); $(cat "$w/pick3.err")"
 
+# Every check from the line below to the end needs perf (the LangArena part
+# counts instructions, and change-check reads the counts): where perf cannot
+# count, each prints its skip line. The names are read from this script's own
+# `say NAME` lines below the line, never kept by hand, so a check added there
+# is skipped with the others and cannot be forgotten (tests/cases/test_tools.av
+# runs this script once with a perf that fails, which shows a check whose
+# name has no line).
+# NEEDS PERF FROM HERE
 perf_ok=0
 perf stat -x, -e instructions:u -o "$w/perf.txt" true > /dev/null 2>&1 && grep -q '^[0-9]' "$w/perf.txt" && perf_ok=1
-skip() { for n in "$@"; do echo "skip: $n: perf stat cannot count instructions here"; done; }
 if [ $perf_ok = 0 ]; then
-  skip check-map cache-la neutral-cache neutral-default-la check-first-kept check-kept check-rebuilt check-runtime check-failed check-worktree \
-    cache-la-base-refuses neutral-base-refuses check-base-refuses check-base-harness check-goldens-example check-goldens-golden check-map-none check-map-auto check-runner check-stem-prefix la-count-groups la-count-mem-parallel la-count-seeds check-hash-seeds check-hash-seeds-scope check-hash-seeds-forced la-count-fixed-path \
-    check-static-ok check-static-red check-runtime-skipped check-reuse check-reuse-off check-reuse-then-new
+  sed -n '/^# NEEDS PERF FROM HERE$/,$p' "$0" | grep -o 'say [a-z0-9-]* [$]' | sed 's/^say //; s/ [$]$//' | awk '!seen[$0]++' \
+    | while IFS= read -r n; do echo "skip: $n: perf stat cannot count instructions here"; done
   echo done; exit 0
 fi
 
@@ -363,10 +387,41 @@ TMPDIR="$w/tmp" sh "$r/tools/neutral.sh" "$e2/avant" "$r" "$w/neutral2" < /dev/n
 grep -q '^langarena: files 2 ll-same 2 LL-DIFF 0 ' "$w/neutral2/summary.txt" && [ -z "$(ls "$w/tmp")" ]
 say neutral-default-la $? "$(grep '^langarena' "$w/neutral2/summary.txt" 2>/dev/null); left in TMPDIR: $(ls "$w/tmp" | tr '\n' ' ')"
 
+# 5c. A level for the digests (LL_CPU of ll-digests.sh, LL_LA_CPU of the
+# tools that read the stitched LangArena programs): the stub compiler writes
+# the level it was given into the .ll, so a digest moves with it; unset, the
+# digests are those of every earlier run; the corpus stays at the default
+# level whatever LL_LA_CPU says.
+echo examples/e.av > "$w/cpulist.txt"
+mkdir -p "$w/cpukeep"
+(cd "$r" && sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu0.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v3 LL_KEEP="$w/cpukeep" sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu3.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v3 sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu3b.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v2 sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu2.tsv" < /dev/null)
+(cd "$r" && LL_CPU= sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpue.tsv" < /dev/null)
+(cd "$r" && LL_CPU=v9 sh tools/ll-digests.sh . "$w/cpulist.txt" "$w/cpu9.tsv" < /dev/null > /dev/null 2>&1); rc9=$?
+m0=$(cd "$r" && sh tools/ll-digests.sh --method); m3=$(cd "$r" && LL_CPU=v3 sh tools/ll-digests.sh --method)
+[ "$(cut -f3 "$w/cpu3.tsv")" != "$(cut -f3 "$w/cpu0.tsv")" ] && cmp -s "$w/cpu3.tsv" "$w/cpu3b.tsv" && ! cmp -s "$w/cpu2.tsv" "$w/cpu3.tsv" \
+  && cmp -s "$w/cpu0.tsv" "$w/cpue.tsv" && grep -qx '; level --cpu=v3' "$w/cpukeep/examples_e_av.ll" && [ "$rc9" = 2 ] \
+  && [ "$m3" = "$m0, at --cpu=v3" ] && ! grep -q 'level' "$w/cpu0.tsv"
+say digests-cpu $? "$(cat "$w/cpu0.tsv" "$w/cpu3.tsv" "$w/cpu2.tsv" | cut -c1-60 | tr '\n' ';') rc9=$rc9 [$m0] [$m3]"
+lap3=$(cd "$r" && LL_LA_CPU=v3 sh tools/base-cache.sh --la HEAD 2> "$w/la3.err" < /dev/null); rc=$?
+lap0=$(cd "$r" && sh tools/base-cache.sh --la HEAD 2> /dev/null < /dev/null)
+lape=$(cd "$r" && LL_LA_CPU= sh tools/base-cache.sh --la HEAD 2> /dev/null < /dev/null)
+[ $rc -eq 0 ] && [ -f "$lap3/COMPLETE" ] && [ "$lap3" != "$lap0" ] && [ "$lape" = "$lap0" ] && [ "$(cut -f1,2 "$lap3/ll.tsv")" = "$(cut -f1,2 "$lap0/ll.tsv")" ] \
+  && ! cmp -s "$lap3/ll.tsv" "$lap0/ll.tsv" && cmp -s "$lap3/tasks.tsv" "$lap0/tasks.tsv" \
+  && LL_CPU= sh "$r/tools/ll-digests.sh" "$(dirname "$lap3")/avant" "$(dirname "$lap3")/list.txt" "$w/cpu-corpus.tsv" < /dev/null && cmp -s "$w/cpu-corpus.tsv" "$(dirname "$lap3")/ll.tsv"
+say cache-la-cpu $? "rc=$rc $(basename "$lap3") $(basename "$lap0") $(tail -n 3 "$w/la3.err" | tr '\n' ';')"
+NEUTRAL_CHANGED="$w/changed.txt" LL_LA_CPU=v3 sh "$r/tools/neutral.sh" "$e2" "$r" "$w/neutral3c" < /dev/null > "$w/neutral3c.log" 2>&1; rc=$?
+grep -q '^langarena: files 2 ll-same 2 LL-DIFF 0 ' "$w/neutral3c/summary.txt" && grep -q '^sources: files 13 ll-same 11 ' "$w/neutral3c/summary.txt" && [ $rc -eq 0 ]
+say neutral-cpu-la $? "rc=$rc $(tr '\n' ';' < "$w/neutral3c/summary.txt" 2>/dev/null | cut -c1-300)"
+
 # Sections 16 to 22 need none of 6 to 15's commits: they run at once beside
-# them, in a copy of the fake repository as it stands here with a cache of its
-# own, their lines printed after these.
+# them, in two parts (16 to 19, and 20 to 22, which need none of 16 to 19's
+# commits either), each in a copy of the fake repository as it stands here
+# with a cache of its own, their lines printed after these.
 cp -a "$w/repo" "$w/repo-b" && mkdir -p "$w/cache-b"
+cp -a "$w/repo" "$w/repo-c" && mkdir -p "$w/cache-c"
 (
 r=$w/repo-b/avant
 BASE_CACHE="$w/cache-b" STUB_BUILDS="$w/builds-b"; export BASE_CACHE STUB_BUILDS
@@ -453,6 +508,12 @@ say check-hash-seeds-scope $? "$(grep 'hash seeds' "$w/cc19/cache.txt" | cut -c1
 (cd "$r" && CC_SEEDS=2 TEST_MAP=none sh tools/change-check.sh HEAD~2 HEAD "$w/cc19b" < /dev/null > "$w/cc19b.log" 2>&1)
 [ "$(awk -F'\t' '{ print split($6, c, ",") }' "$w/cc19b/01-"*/ins.seeds.tsv "$w/cc19b/02-"*/ins.seeds.tsv | sort -u)" = 2 ] && grep -q '^hash seeds: every commit under 2 seeds' "$w/cc19b/cache.txt"
 say check-hash-seeds-forced $? "$(grep 'hash seeds' "$w/cc19b/cache.txt" | cut -c1-120)"
+) > "$w/part-b.out" 2>&1 &
+part_b=$!
+(
+r=$w/repo-c/avant
+BASE_CACHE="$w/cache-c" STUB_BUILDS="$w/builds-c"; export BASE_CACHE STUB_BUILDS
+row() { grep -F "| $1 |" "$t" 2>/dev/null; }
 
 # 20. The static column: the gate's seconds-long checks with the commit's own
 # tools (here tools/no-ledger-refs.sh alone; the others are not in the fake).
@@ -498,8 +559,221 @@ third() { grep -F '| reuse: a third |' "$1" | cut -d'|' -f3-8; }
 [ $rd -eq 0 ] && [ "$(grep -c '| reused |$' "$w/cc22d/table.md")" = 2 ] && [ -n "$(third "$w/cc22d/table.md")" ] && [ "$(third "$w/cc22d/table.md")" = "$(third "$w/cc22e/table.md")" ] \
   && [ -e "$(ls -d "$w/cc22d/03-"*)/letters-previous.log" ]
 say check-reuse-then-new $? "rd=$rd $(third "$w/cc22d/table.md") / $(third "$w/cc22e/table.md")"
-) > "$w/part-b.out" 2>&1 &
-part_b=$!
+) > "$w/part-c.out" 2>&1 &
+part_c=$!
+
+# Sections 8 to 15 need none of 6 and 7's commits either: a third copy, at
+# once beside them.
+cp -a "$w/repo" "$w/repo-d" && mkdir -p "$w/cache-d"
+cp -a "$w/repo" "$w/repo-e" && mkdir -p "$w/cache-e"
+(
+r=$w/repo-d/avant
+BASE_CACHE="$w/cache-d" STUB_BUILDS="$w/builds-d"; export BASE_CACHE STUB_BUILDS
+row() { grep -F "| $1 |" "$t" 2>/dev/null; }
+# 8. change-check with a test map: the map's test file joins the ones by
+# name, and the cell says which came from the map.
+mkdir -p "$w/map2/hits"; printf 'tree: %s\n' "$(git -C "$r" rev-parse 'HEAD^{tree}')" > "$w/map2/MANIFEST"; : > "$w/map2/COMPLETE"
+printf 'compiler/main.av\t1\n' > "$w/map2/hits/test_other.tsv"; printf 'lib/std/m.av\t1\n' > "$w/map2/hits/test_m.tsv"
+printf 'compiler/main.av\nlib/std/m.av\n' > "$w/map2/files.txt"
+echo 'v3' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler again'
+(cd "$r" && TEST_MAP="$w/map2" sh tools/change-check.sh HEAD^ HEAD "$w/cc3" < /dev/null > "$w/cc3.log" 2>&1); rc=$?
+[ $rc -eq 0 ] && grep -F '| the compiler again |' "$w/cc3/table.md" | grep -q '| 0 failed, 1 passed: -; by the map, 1 (1 more): test_other |' \
+  && grep -q "^test map: $w/map2 " "$w/cc3/cache.txt"
+say check-map $? "rc=$rc $(grep -F '| the compiler again |' "$w/cc3/table.md" 2>/dev/null) $(tail -n 3 "$w/cc3.log" | tr '\n' ';')"
+
+# 9. The dump goldens' list and the examples: a changed example selects
+# its row's test file and test_examples.av, a changed golden its row's.
+mkdir -p "$r/tests/goldens/examples" "$r/tests/expected"
+printf '# TEST STEM SOURCE LAYERS\ntest_goldens  examples/e  examples/e.av  tok\n' > "$r/tests/goldens/list.txt"
+echo 'tok' > "$r/tests/goldens/examples/e.tok"; echo 'out' > "$r/tests/expected/e.out"
+echo 'goldens' > "$r/tests/cases/test_goldens.av"; echo 'examples' > "$r/tests/cases/test_examples.av"
+g add -A && g commit -q -m 'goldens and examples'
+echo 'example, changed' > "$r/examples/e.av"; g add -A && g commit -q -m 'an example changed'
+echo 'tok2' > "$r/tests/goldens/examples/e.tok"; g add -A && g commit -q -m 'a golden changed'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD~2 HEAD "$w/cc5" < /dev/null > "$w/cc5.log" 2>&1); rc=$?
+t=$w/cc5/table.md
+row 'an example changed' | grep -q '| 0 failed, 2 passed: test_examples test_goldens |'
+say check-goldens-example $? "rc=$rc $(row 'an example changed') $(tail -n 3 "$w/cc5.log" | tr '\n' ';')"
+row 'a golden changed' | grep -q '| 0 failed, 1 passed: test_goldens |'
+say check-goldens-golden $? "rc=$rc $(row 'a golden changed')"
+# A compiler change that moves a row's SOURCE selects the row's test file (the stub compiler writes its own
+# text into every program's .ll, so every program moves).
+echo 'compiler, changed' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler moves the example'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD^ HEAD "$w/cc5b" < /dev/null > "$w/cc5b.log" 2>&1); rc=$?
+grep -F '| the compiler moves the example |' "$w/cc5b/table.md" | grep -q '| 0 failed, 1 passed: test_goldens |'
+say check-goldens-moved $? "rc=$rc $(grep -F '| the compiler moves the example |' "$w/cc5b/table.md" 2>/dev/null)"
+git -C "$r" reset -q --hard HEAD^
+grep -qx 'test map: none (TEST_MAP=none)' "$w/cc5/cache.txt"
+say check-map-none $? "$(tr '\n' ';' < "$w/cc5/cache.txt" 2>/dev/null)"
+
+# 10. A range changing compiler/ with no map: the base's map is built (a
+# stub test-map.sh writes one by hand into the entry; --pick is the real
+# one) and its test file runs.
+cat > "$r/tools/test-map.sh" <<'STUB'
+#!/bin/sh
+# The stub map: REV's entry gets testmap/ where test_other's run hits
+# compiler/main.av's first line; --pick is the real script's.
+here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+[ "$1" = --pick ] && exec sh "$here/test-map-real.sh" "$@"
+e=$(sh "$here/base-cache.sh" "$1" < /dev/null) || exit 1
+echo built >> "$STUB_MAPS"
+# (the real script takes the lock itself, per piece of work, as TESTMAP_RUNNER says)
+[ -n "${TESTMAP_RUNNER:-}" ] && $TESTMAP_RUNNER --step "$TESTMAP_STEP build" --kind "$TESTMAP_KIND" -- true
+m=$e/testmap; mkdir -p "$m/hits"
+printf 'tree: %s\n' "$(basename "$e")" > "$m/MANIFEST"
+printf 'compiler/main.av\t1\n' > "$m/hits/test_other.tsv"; printf 'lib/std/m.av\t1\n' > "$m/hits/test_m.tsv"
+printf 'compiler/main.av\nlib/std/m.av\n' > "$m/files.txt"
+: > "$m/COMPLETE"; echo "$m"
+STUB
+g add -A && g commit -q -m 'the stub map'
+echo 'v4' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler once more'
+# The runner: logs its step and side, then runs the command after --.
+cat > "$w/runner" <<'STUB'
+#!/bin/sh
+step="" side=shared
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+  case $1 in --step) step=$2; shift ;; --timed) side=timed ;; esac
+  shift
+done
+shift
+echo "$side	$step" >> "$RUNNER_LOG"
+exec "$@"
+STUB
+chmod +x "$w/runner"
+: > "$w/maps"
+(cd "$r" && STUB_MAPS="$w/maps" RUNNER_LOG="$w/runner.log" CC_RUNNER="$w/runner" sh tools/change-check.sh HEAD^ HEAD "$w/cc6" < /dev/null > "$w/cc6.log" 2>&1); rc=$?
+t=$w/cc6/table.md
+[ $rc -eq 0 ] && [ "$(wc -l < "$w/maps")" = 1 ] && row 'the compiler once more' | grep -q '| 0 failed, 2 passed: test_goldens; by the map, 1 (1 more): test_other |' \
+  && grep -q '^test map: built for the base, the range changing compiler/ or lib/ ' "$w/cc6/cache.txt"
+say check-map-auto $? "rc=$rc maps=$(wc -l < "$w/maps") $(row 'the compiler once more') $(tr '\n' ';' < "$w/cc6/cache.txt" 2>/dev/null) $(tail -n 3 "$w/cc6.log" | tr '\n' ';')"
+s6=$(git -C "$r" rev-parse --short=8 HEAD)
+printf 'shared\tchange-check: base cache\nshared\tchange-check: base cache\nshared\tchange-check: test map build\nshared\tchange-check: %s build\nshared\tchange-check: %s corpus\nshared\tchange-check: %s langarena\nshared\tchange-check: %s counts\nshared\tchange-check: %s tests\nshared\tchange-check: %s static\n' \
+  "$s6" "$s6" "$s6" "$s6" "$s6" "$s6" > "$w/runner.want"
+cmp -s "$w/runner.want" "$w/runner.log"
+say check-runner $? "$(tr '\n' ';' < "$w/runner.log" 2>/dev/null)"
+
+# 15. A compiler pass named for what it handles: mir/lower_ffi.av selects
+# test_ffi.av and test_ffi_llvm.av (the name without lower_ or emit_), a file
+# outside compiler/ named lower_ffi selects neither.
+mkdir -p "$r/compiler/mir" "$r/lib/std"
+echo 'lower' > "$r/compiler/mir/lower_ffi.av"; echo 'lower' > "$r/lib/std/lower_ffi.av"
+echo 'ffi test' > "$r/tests/cases/test_ffi.av"; echo 'ffi llvm test' > "$r/tests/cases/test_ffi_llvm.av"
+g add -A && g commit -q -m 'the ffi tests'
+echo 'lower2' > "$r/compiler/mir/lower_ffi.av"; g add -A && g commit -q -m 'the ffi lowering'
+echo 'lower2' > "$r/lib/std/lower_ffi.av"; g add -A && g commit -q -m 'a library file of that name'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD~2 HEAD "$w/cc7" < /dev/null > "$w/cc7.log" 2>&1)
+t=$w/cc7/table.md
+row 'the ffi lowering' | grep -q '| 0 failed, 2 passed: test_ffi test_ffi_llvm |' && ! row 'a library file of that name' | grep -q 'test_ffi'
+say check-stem-prefix $? "$(row 'the ffi lowering'); $(row 'a library file of that name')"
+
+) > "$w/part-d.out" 2>&1 &
+part_d=$!
+
+# Sections 23 to 25: a commit that does not build, the merged tree's build,
+# and the run goldens of a changed program, on a fourth copy.
+(
+r=$w/repo-e/avant
+BASE_CACHE="$w/cache-e" STUB_BUILDS="$w/builds-e"; export BASE_CACHE STUB_BUILDS
+row() { grep -F "| $1 |" "$t" 2>/dev/null; }
+# The stub letters fail on a compiler/main.av holding BREAK, as a merge that
+# calls a name the other side removed does.
+sed 's#^default_seed=bin/seed$#&\n[ -f compiler/main.av ] \&\& grep -q BREAK compiler/main.av \&\& { echo "error: BREAK: unknown name"; exit 1; }#' "$r/tools/letters.sh" > "$r/tools/letters.new" && mv "$r/tools/letters.new" "$r/tools/letters.sh"
+g add -A && g commit -q -m 'the letters can fail'
+
+# 23. A commit that does not build does not end the run: the commits after
+# it are checked against the last one that built, and the first that builds
+# says which commits it was built over.
+b23=$(git -C "$r" rev-parse HEAD)
+echo 'BREAK 1' > "$r/compiler/main.av"; g add -A && g commit -q -m 'broken: the first'
+echo 'BREAK 2' > "$r/compiler/main.av"; g add -A && g commit -q -m 'broken: the second'
+echo 'v7' > "$r/compiler/main.av"; g add -A && g commit -q -m 'broken: repaired'
+echo 'other, once more' > "$r/tests/cases/test_other.av"; g add -A && g commit -q -m 'broken: a test after'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh "$b23" HEAD "$w/cc23" < /dev/null > "$w/cc23.log" 2>&1); rc=$?
+t=$w/cc23/table.md
+s1=$(git -C "$r" log --format=%h --abbrev=8 --grep='broken: the first' -n 1)
+s2=$(git -C "$r" log --format=%h --abbrev=8 --grep='broken: the second' -n 1)
+[ $rc -eq 1 ] && [ "$(grep -c '| build failed (0[12]-' "$t")" = 2 ] && [ "$(sed -n '3,$p' "$t" | wc -l)" = 4 ] \
+  && row 'broken: the first' | grep -q '| build failed (01-.*/letters.log) |' \
+  && row 'broken: repaired' | grep -q "| rebuilt, built over a broken $s1 $s2 (against $(git -C "$r" rev-parse --short=8 "$b23")) |" \
+  && row 'broken: repaired' | grep -q '| 10: ' \
+  && row 'broken: a test after' | grep -q '| kept | 0 failed, 1 passed: test_other |' \
+  && grep -q 'error: BREAK' "$(ls -d "$w/cc23/01-"*)/letters.log"
+say check-build-failed-continues $? "rc=$rc $(cut -d'|' -f2,5,6 "$t" | tr '\n' ';' | cut -c1-600)"
+[ ! -e "$w/cc23/work" ] && [ "$(git -C "$r" worktree list | wc -l)" = 1 ]
+say check-build-failed-worktree $? "$(git -C "$r" worktree list | tr '\n' ';')"
+
+# 24. The merged tree's build, before the merge is committed: the work tree
+# of the checkout, B and C' alone, or the runtime's objects too when
+# runtime/ differs from HEAD; a tree that does not build says so, status 1.
+: > "$w/steps24"
+echo 'v8' > "$r/compiler/main.av"
+o=$(cd "$r" && STUB_STEPS="$w/steps24" sh tools/change-check.sh --build < /dev/null 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$o" = 'ok: the merged tree builds (b c-llvm)' ] && [ "$(tail -n 1 "$w/steps24")" = 'b c-llvm' ]
+say check-build-merged $? "rc=$rc $o steps=$(tr '\n' ';' < "$w/steps24")"
+echo 'r8' > "$r/runtime/rt.txt"
+o=$(cd "$r" && STUB_STEPS="$w/steps24" sh tools/change-check.sh --build < /dev/null 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$o" = 'ok: the merged tree builds (runtime b c-llvm)' ] && [ "$(tail -n 1 "$w/steps24")" = 'runtime b c-llvm' ]
+say check-build-merged-runtime $? "rc=$rc $o steps=$(tr '\n' ';' < "$w/steps24")"
+echo 'BREAK 3' > "$r/compiler/main.av"
+o=$(cd "$r" && sh tools/change-check.sh --build < /dev/null 2>&1); rc=$?
+[ $rc -eq 1 ] && echo "$o" | grep -q '^build failed (rc=1, letters: runtime b c-llvm):$' && echo "$o" | grep -q 'error: BREAK: unknown name'
+say check-build-merged-fails $? "rc=$rc $(echo "$o" | tr '\n' ';')"
+: > "$w/runner24.log"
+printf '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do case $1 in --step) echo "$2" >> "$RUNNER_LOG" ;; esac; shift; done\nshift\nexec "$@"\n' > "$w/runner24"; chmod +x "$w/runner24"
+echo 'v9' > "$r/compiler/main.av"
+o=$(cd "$r" && RUNNER_LOG="$w/runner24.log" CC_RUNNER="$w/runner24" sh tools/change-check.sh --build < /dev/null 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$(cat "$w/runner24.log")" = 'change-check: merged build' ]
+say check-build-merged-runner $? "rc=$rc $o $(cat "$w/runner24.log")"
+(cd "$r" && git checkout -q -- . 2> /dev/null)
+
+# 25. The run goldens of a changed program: a changed fixture or example that
+# has a golden runs through tools/run-goldens.sh, on that program alone; a
+# changed golden does too; a program without a golden does not; a program
+# whose output no longer matches its golden makes the row red.
+cat > "$r/tools/run-goldens.sh" <<'STUB'
+#!/bin/sh
+# The stub run goldens: a program is the same when its golden exists and the
+# program holds no DIFFERS; the summary line is the real tool's.
+same=0 different=0
+for p in "$@"; do
+  k=${p#tests/}; k=${k%.av}
+  if [ -f "tests/goldens/runs/$k.out" ] && ! grep -q DIFFERS "$p"; then same=$((same + 1)); else different=$((different + 1)); echo "DIFFERENT $k"; fi
+done
+echo "$@" > "$GOLDEN_OUT.args"
+mkdir -p "$GOLDEN_OUT"
+echo "$same same, $different different, 0 skipped (wall 0 s; run limit 120 s, 0 with their own)" | tee "$GOLDEN_OUT/summary.txt"
+[ "$different" -eq 0 ]
+STUB
+mkdir -p "$r/tests/goldens/runs/fixtures/heap" "$r/tests/goldens/runs/examples"
+echo 'churn out' > "$r/tests/goldens/runs/fixtures/heap/churn.out"
+echo 'e out' > "$r/tests/goldens/runs/examples/e.out"
+g add -A && g commit -q -m 'goldens: the stub tool and two goldens'
+echo 'churn heap, changed' > "$r/tests/fixtures/heap/churn.av"; g add -A && g commit -q -m 'goldens: a fixture with a golden'
+echo 'churn closures, changed' > "$r/tests/fixtures/closures/churn.av"; g add -A && g commit -q -m 'goldens: a fixture without one'
+echo 'e out, blessed again' > "$r/tests/goldens/runs/examples/e.out"; g add -A && g commit -q -m 'goldens: a golden changed'
+echo 'DIFFERS' >> "$r/tests/fixtures/heap/churn.av"; g add -A && g commit -q -m 'goldens: the fixture drifts'
+(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD~4 HEAD "$w/cc25" < /dev/null > "$w/cc25.log" 2>&1); rc=$?
+t=$w/cc25/table.md
+[ $rc -eq 1 ] \
+  && row 'goldens: a fixture with a golden' | grep -q '| goldens: 1 same, 0 different: fixtures/heap/churn |' \
+  && row 'goldens: a fixture without one' | grep -q '| none matched |' \
+  && row 'goldens: a golden changed' | grep -q '| goldens: 1 same, 0 different: examples/e |' \
+  && row 'goldens: the fixture drifts' | grep -q '| goldens FAILED (rc=1): 0 same, 1 different: fixtures/heap/churn |' \
+  && [ "$(cat "$(ls -d "$w/cc25/01-"*)/goldens.args")" = tests/fixtures/heap/churn.av ] \
+  && [ "$(cat "$(ls -d "$w/cc25/03-"*)/goldens.args")" = examples/e.av ]
+say check-goldens-run $? "rc=$rc $(cut -d'|' -f2,6 "$t" | tr '\n' ';' | cut -c1-600) $(tail -n 3 "$w/cc25.log" | tr '\n' ';')"
+# 26. LL_LA_CPU=v3: the LangArena column takes the stitched programs at that
+# level (and the base's part at it), the corpus column stays at the default
+# level; the table moves the same programs, the stitched digests differ.
+echo 'v10' > "$r/compiler/main.av"; g add -A && g commit -q -m 'cpu: the compiler'
+(cd "$r" && CC_REUSE=0 TEST_MAP=none sh tools/change-check.sh HEAD^ HEAD "$w/cc26a" < /dev/null > "$w/cc26a.log" 2>&1); ra=$?
+(cd "$r" && CC_REUSE=0 TEST_MAP=none LL_LA_CPU=v3 sh tools/change-check.sh HEAD^ HEAD "$w/cc26b" < /dev/null > "$w/cc26b.log" 2>&1); rb=$?
+da=$(ls -d "$w/cc26a/01-"*); db=$(ls -d "$w/cc26b/01-"*)
+[ $ra -eq 0 ] && [ $rb -eq 0 ] && cmp -s "$da/corpus.tsv" "$db/corpus.tsv" && ! cmp -s "$da/la.tsv" "$db/la.tsv" \
+  && cmp -s "$da/la.txt" "$db/la.txt" && [ -s "$db/la.txt" ] && cut -d'|' -f8 "$w/cc26b/table.md" | grep -q 'a.av, b.av'
+say check-la-cpu $? "ra=$ra rb=$rb $(cut -d'|' -f8 "$w/cc26b/table.md" | tr '\n' ';') $(tail -n 3 "$w/cc26b.log" | tr '\n' ';')"
+) > "$w/part-e.out" 2>&1 &
+part_e=$!
 
 # 6. change-check over five commits after the third.
 b=$(git -C "$r" rev-parse HEAD)
@@ -552,95 +826,9 @@ rm -f "$r/langarena/tasks/c.av"
   && grep -q "^langarena: the base refuses 2 of this checkout's programs; the base's side read from its own harness $w/oldla " "$w/cc4/cache.txt"
 say check-base-harness $? "rc=$rc $(grep -F '| a new spelling |' "$w/cc4/table.md" 2>/dev/null) $(cat "$w/cc4/cache.txt" 2>/dev/null | tr '\n' ';') $(tail -n 3 "$w/cc4.log" | tr '\n' ';')"
 
-# 8. change-check with a test map: the map's test file joins the ones by
-# name, and the cell says which came from the map.
-mkdir -p "$w/map2/hits"; printf 'tree: %s\n' "$(git -C "$r" rev-parse 'HEAD^{tree}')" > "$w/map2/MANIFEST"; : > "$w/map2/COMPLETE"
-printf 'compiler/main.av\t1\n' > "$w/map2/hits/test_other.tsv"; printf 'lib/std/m.av\t1\n' > "$w/map2/hits/test_m.tsv"
-printf 'compiler/main.av\nlib/std/m.av\n' > "$w/map2/files.txt"
-echo 'v3' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler again'
-(cd "$r" && TEST_MAP="$w/map2" sh tools/change-check.sh HEAD^ HEAD "$w/cc3" < /dev/null > "$w/cc3.log" 2>&1); rc=$?
-[ $rc -eq 0 ] && grep -F '| the compiler again |' "$w/cc3/table.md" | grep -q '| 0 failed, 1 passed: -; by the map, 1 (1 more): test_other |' \
-  && grep -q "^test map: $w/map2 " "$w/cc3/cache.txt"
-say check-map $? "rc=$rc $(grep -F '| the compiler again |' "$w/cc3/table.md" 2>/dev/null) $(tail -n 3 "$w/cc3.log" | tr '\n' ';')"
-
-# 9. The dump goldens' list and the examples: a changed example selects
-# its row's test file and test_examples.av, a changed golden its row's.
-mkdir -p "$r/tests/goldens/examples" "$r/tests/expected"
-printf '# TEST STEM SOURCE LAYERS\ntest_goldens  examples/e  examples/e.av  tok\n' > "$r/tests/goldens/list.txt"
-echo 'tok' > "$r/tests/goldens/examples/e.tok"; echo 'out' > "$r/tests/expected/e.out"
-echo 'goldens' > "$r/tests/cases/test_goldens.av"; echo 'examples' > "$r/tests/cases/test_examples.av"
-g add -A && g commit -q -m 'goldens and examples'
-echo 'example, changed' > "$r/examples/e.av"; g add -A && g commit -q -m 'an example changed'
-echo 'tok2' > "$r/tests/goldens/examples/e.tok"; g add -A && g commit -q -m 'a golden changed'
-(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD~2 HEAD "$w/cc5" < /dev/null > "$w/cc5.log" 2>&1); rc=$?
-t=$w/cc5/table.md
-row 'an example changed' | grep -q '| 0 failed, 2 passed: test_examples test_goldens |'
-say check-goldens-example $? "rc=$rc $(row 'an example changed') $(tail -n 3 "$w/cc5.log" | tr '\n' ';')"
-row 'a golden changed' | grep -q '| 0 failed, 1 passed: test_goldens |'
-say check-goldens-golden $? "rc=$rc $(row 'a golden changed')"
-grep -qx 'test map: none (TEST_MAP=none)' "$w/cc5/cache.txt"
-say check-map-none $? "$(tr '\n' ';' < "$w/cc5/cache.txt" 2>/dev/null)"
-
-# 10. A range changing compiler/ with no map: the base's map is built (a
-# stub test-map.sh writes one by hand into the entry; --pick is the real
-# one) and its test file runs.
-cat > "$r/tools/test-map.sh" <<'STUB'
-#!/bin/sh
-# The stub map: REV's entry gets testmap/ where test_other's run hits
-# compiler/main.av's first line; --pick is the real script's.
-here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-[ "$1" = --pick ] && exec sh "$here/test-map-real.sh" "$@"
-e=$(sh "$here/base-cache.sh" "$1" < /dev/null) || exit 1
-echo built >> "$STUB_MAPS"
-# (the real script takes the lock itself, per piece of work, as TESTMAP_RUNNER says)
-[ -n "${TESTMAP_RUNNER:-}" ] && $TESTMAP_RUNNER --step "$TESTMAP_STEP build" --kind "$TESTMAP_KIND" -- true
-m=$e/testmap; mkdir -p "$m/hits"
-printf 'tree: %s\n' "$(basename "$e")" > "$m/MANIFEST"
-printf 'compiler/main.av\t1\n' > "$m/hits/test_other.tsv"; printf 'lib/std/m.av\t1\n' > "$m/hits/test_m.tsv"
-printf 'compiler/main.av\nlib/std/m.av\n' > "$m/files.txt"
-: > "$m/COMPLETE"; echo "$m"
-STUB
-g add -A && g commit -q -m 'the stub map'
-echo 'v4' > "$r/compiler/main.av"; g add -A && g commit -q -m 'the compiler once more'
-# The runner: logs its step and side, then runs the command after --.
-cat > "$w/runner" <<'STUB'
-#!/bin/sh
-step="" side=shared
-while [ $# -gt 0 ] && [ "$1" != -- ]; do
-  case $1 in --step) step=$2; shift ;; --timed) side=timed ;; esac
-  shift
-done
-shift
-echo "$side	$step" >> "$RUNNER_LOG"
-exec "$@"
-STUB
-chmod +x "$w/runner"
-: > "$w/maps"
-(cd "$r" && STUB_MAPS="$w/maps" RUNNER_LOG="$w/runner.log" CC_RUNNER="$w/runner" sh tools/change-check.sh HEAD^ HEAD "$w/cc6" < /dev/null > "$w/cc6.log" 2>&1); rc=$?
-t=$w/cc6/table.md
-[ $rc -eq 0 ] && [ "$(wc -l < "$w/maps")" = 1 ] && row 'the compiler once more' | grep -q '| 0 failed, 1 passed: -; by the map, 1 (1 more): test_other |' \
-  && grep -q '^test map: built for the base, the range changing compiler/ or lib/ ' "$w/cc6/cache.txt"
-say check-map-auto $? "rc=$rc maps=$(wc -l < "$w/maps") $(row 'the compiler once more') $(tr '\n' ';' < "$w/cc6/cache.txt" 2>/dev/null) $(tail -n 3 "$w/cc6.log" | tr '\n' ';')"
-s6=$(git -C "$r" rev-parse --short=8 HEAD)
-printf 'shared\tchange-check: base cache\nshared\tchange-check: base cache\nshared\tchange-check: test map build\nshared\tchange-check: %s build\nshared\tchange-check: %s corpus\nshared\tchange-check: %s langarena\nshared\tchange-check: %s counts\nshared\tchange-check: %s tests\nshared\tchange-check: %s static\n' \
-  "$s6" "$s6" "$s6" "$s6" "$s6" "$s6" > "$w/runner.want"
-cmp -s "$w/runner.want" "$w/runner.log"
-say check-runner $? "$(tr '\n' ';' < "$w/runner.log" 2>/dev/null)"
-
-# 15. A compiler pass named for what it handles: mir/lower_ffi.av selects
-# test_ffi.av and test_ffi_llvm.av (the name without lower_ or emit_), a file
-# outside compiler/ named lower_ffi selects neither.
-mkdir -p "$r/compiler/mir" "$r/lib/std"
-echo 'lower' > "$r/compiler/mir/lower_ffi.av"; echo 'lower' > "$r/lib/std/lower_ffi.av"
-echo 'ffi test' > "$r/tests/cases/test_ffi.av"; echo 'ffi llvm test' > "$r/tests/cases/test_ffi_llvm.av"
-g add -A && g commit -q -m 'the ffi tests'
-echo 'lower2' > "$r/compiler/mir/lower_ffi.av"; g add -A && g commit -q -m 'the ffi lowering'
-echo 'lower2' > "$r/lib/std/lower_ffi.av"; g add -A && g commit -q -m 'a library file of that name'
-(cd "$r" && TEST_MAP=none sh tools/change-check.sh HEAD~2 HEAD "$w/cc7" < /dev/null > "$w/cc7.log" 2>&1)
-t=$w/cc7/table.md
-row 'the ffi lowering' | grep -q '| 0 failed, 2 passed: test_ffi test_ffi_llvm |' && ! row 'a library file of that name' | grep -q 'test_ffi'
-say check-stem-prefix $? "$(row 'the ffi lowering'); $(row 'a library file of that name')"
-
 wait "$part_b"
-cat "$w/part-b.out"
+wait "$part_c"
+wait "$part_d"
+wait "$part_e"
+cat "$w/part-b.out" "$w/part-c.out" "$w/part-d.out" "$w/part-e.out"
 echo done

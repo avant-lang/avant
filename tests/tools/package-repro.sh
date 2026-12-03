@@ -21,9 +21,18 @@ sum() { cut -d' ' -f1 "$1/$tgz.sha256" 2>/dev/null; }
 # Every entry's mtime (UTC) and owner, one line each, deduplicated.
 stamps() { TZ=UTC tar --full-time --numeric-owner -tvzf "$1/$tgz" 2>/dev/null | awk '{print $2" "$4" "$5}' | sort -u; }
 
+# The checkout's HEAD may move while these checks run (a commit made in it by
+# someone else, a branch checked out): nothing below reads HEAD at a moment of
+# its own. The same-bytes checks fix the time with SOURCE_DATE_EPOCH, and the
+# commit-time check accepts the time of any commit HEAD could have been at
+# while the package ran: the one before it, the one after it, and every commit
+# between them.
+h0=$(git -C "$root" rev-parse HEAD 2>/dev/null) || h0=
+fixed=1700000000
+
 # Two packages of one compiler, one after the other: the same bytes.
-pkg "$w/one" -u SOURCE_DATE_EPOCH; r1=$?
-pkg "$w/two" -u SOURCE_DATE_EPOCH; r2=$?
+pkg "$w/one" SOURCE_DATE_EPOCH=$fixed; r1=$?
+pkg "$w/two" SOURCE_DATE_EPOCH=$fixed; r2=$?
 say packaged $((r1 + r2)) "status $r1 and $r2 (logs $w/one.log, $w/two.log)"
 s1=$(sum "$w/one"); s2=$(sum "$w/two")
 [ -n "$s1" ] && [ "$s1" = "$s2" ]; say same-sha256 $? "$s1 against $s2"
@@ -32,11 +41,25 @@ cmp -s "$w/one/$tgz" "$w/two/$tgz"; say same-bytes $? "the archives differ"
 
 # Every entry carries the commit's time (0 outside a git checkout) and
 # owner 0/0.
-t=$(git -C "$root" log -1 --format=%ct HEAD 2>/dev/null) || t=0
-[ -n "$t" ] || t=0
-want="0/0 $(TZ=UTC date -d "@$t" '+%Y-%m-%d %H:%M:%S')"
-got=$(stamps "$w/one")
-[ "$got" = "$want" ]; say commit-time $? "entries carry '$(echo "$got" | tr '\n' ';')', want '$want'"
+pkg "$w/commit" -u SOURCE_DATE_EPOCH; r5=$?
+h1=$(git -C "$root" rev-parse HEAD 2>/dev/null) || h1=
+if [ -n "$h0" ] && [ -n "$h1" ]; then
+  times=$( { git -C "$root" log -1 --format=%ct "$h0"; git -C "$root" log -1 --format=%ct "$h1"; git -C "$root" rev-list --format=%ct "$h0..$h1" 2>/dev/null | grep -v '^commit '; } | sort -u)
+else
+  times=0
+fi
+want=""
+for t in $times; do
+  want="$want
+0/0 $(TZ=UTC date -d "@$t" '+%Y-%m-%d %H:%M:%S')"
+done
+got=$(stamps "$w/commit")
+case "$want" in *"
+$got
+"*|*"
+$got") ok=0 ;; *) ok=1 ;; esac
+[ $r5 -eq 0 ] && [ -n "$got" ] && [ "$(echo "$got" | wc -l)" -eq 1 ] && [ $ok -eq 0 ]
+say commit-time $? "status $r5, entries carry '$(echo "$got" | tr '\n' ';')', want one of:$(echo "$want" | tr '\n' ';')"
 
 # SOURCE_DATE_EPOCH overrides the commit's time.
 pkg "$w/epoch" SOURCE_DATE_EPOCH=86400; r3=$?

@@ -11,26 +11,35 @@
 #include "picohttpparser.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#ifdef LIBUS_USE_EPOLL
+#include <sys/timerfd.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* The address conversions are called through their plain symbols. With
-   _FORTIFY_SOURCE, glibc 2.42's headers route inet_pton and inet_ntop to
-   __inet_pton_chk and __inet_ntop_chk, which exist only from glibc 2.42,
-   and the runtime is linked into every user program, which must run on
-   glibc 2.38. The fortified forms only check that the destination is as
-   large as the address family needs; both calls below pass destinations
-   sized by the family (struct in_addr, INET6_ADDRSTRLEN with its size). */
-extern int avant_inet_pton(int af, const char *restrict src, void *restrict dst) __asm__("inet_pton");
+/* The address conversion is called through its plain symbol. With
+   _FORTIFY_SOURCE, glibc 2.42's headers route inet_ntop to
+   __inet_ntop_chk, which exists only from glibc 2.42, and the runtime is
+   linked into every user program, which must run on glibc 2.38. The
+   fortified form only checks that the destination is as large as the
+   address family needs; the call below passes INET6_ADDRSTRLEN with its
+   size. */
 extern const char *avant_inet_ntop(int af, const void *restrict src, char *restrict dst,
                                    socklen_t size) __asm__("inet_ntop");
 
@@ -59,6 +68,17 @@ static void set_status(int32_t code) {
 
 #define HTTP_MAX_HEADERS 64
 #define HTTP_MAX_HEADER_BLOCK 16384
+
+/* uSockets calls a loop's wakeup and a timer's callback through a pointer
+ * of its own internal type, void (*)(struct us_internal_callback_t *),
+ * with the loop (a wakeup) or the timer as the argument: a function
+ * defined to take a struct us_loop_t * or a struct us_timer_t * and
+ * called so is undefined behaviour by C's rules (-fsanitize=function
+ * reports it, a control-flow-integrity build stops on it). Each such
+ * callback here takes the internal type and converts inside; these give
+ * it to the library under the type its setter names. */
+#define US_LOOP_CB(f) ((void (*)(struct us_loop_t *))(void (*)(struct us_internal_callback_t *))(f))
+#define US_TIMER_CB(f) ((void (*)(struct us_timer_t *))(void (*)(struct us_internal_callback_t *))(f))
 
 /* RC1: P (a C buffer, or an address inside a heap Bytes such as the
  * packed headers, which its slot relocates with its offset) is a handle
@@ -472,6 +492,46 @@ char *avant_http_param_at(const char *data, const char *name, avant_int index) {
   return avant_str_empty();
 }
 
+/* The index of the first header at or after `from` named `name` (without
+ * case), -1 when there is none: Headers.get_all walks the set once with
+ * it. */
+avant_int avant_http_header_next(const char *data, const char *name, avant_int from) {
+  size_t name_len = avant_str_n(name);
+  uint32_t count = packed_count(data, avant_str_n(data));
+  const uint32_t *words = (const uint32_t *)(const void *)data;
+  const char *raw;
+  uint32_t i;
+  if (!data || from < 0 || (uint64_t)from >= count) {
+    return -1;
+  }
+  raw = packed_raw(data, count);
+  for (i = (uint32_t)from; i < count; i++) {
+    if (ascii_ieq(raw + words[1 + i * 4], words[1 + i * 4 + 1], name, name_len)) {
+      return (avant_int)i;
+    }
+  }
+  return -1;
+}
+
+/* As avant_http_header_next, the name compared exactly (Params.get_all). */
+avant_int avant_http_param_next(const char *data, const char *name, avant_int from) {
+  size_t name_len = avant_str_n(name);
+  uint32_t count = packed_count(data, avant_str_n(data));
+  const uint32_t *words = (const uint32_t *)(const void *)data;
+  const char *raw;
+  uint32_t i;
+  if (!data || from < 0 || (uint64_t)from >= count) {
+    return -1;
+  }
+  raw = packed_raw(data, count);
+  for (i = (uint32_t)from; i < count; i++) {
+    if (words[1 + i * 4 + 1] == name_len && memcmp(raw + words[1 + i * 4], name, name_len) == 0) {
+      return (avant_int)i;
+    }
+  }
+  return -1;
+}
+
 char *avant_http_header_name_at(const char *data, avant_int index) {
   size_t n = avant_str_n(data);
   uint32_t count = packed_count(data, n);
@@ -509,14 +569,16 @@ typedef int32_t (*AvantHttpDispatch)(void *state, void *req);
 typedef struct AvantHttpServer AvantHttpServer;
 typedef struct HttpLoop HttpLoop;
 
-/* A program's timer on the server's first loop (Server.every): its
- * period, its index among the program's timers, and its uSockets timer
- * while serving. */
+/* A program's timer (Server.every): its period, its index among the
+ * program's timers and, while serving, its next deadline on the
+ * monotonic clock. Every program timer of a server runs on the one
+ * uSockets timer the server made with its first loop (srv->ptimer), so
+ * adding one needs no descriptor. */
 typedef struct HttpTimer {
-  AvantHttpServer *srv;
   uint32_t ms;
   avant_int index;
-  struct us_timer_t *t;
+  int64_t next_ns;
+  int ran; /* in timers_fire: its handler ran at this firing */
 } HttpTimer;
 
 /* One queued outbound frame remainder or cross-thread frame. Allocated
@@ -570,10 +632,22 @@ typedef struct AvantWsConn {
   int close_sent;
   int close_received;
   int received_code;
+  /* Written by the owner thread only, atomically (ws_set_dead); a task's
+   * send or close by id reads it under g_ws_mu (ws_is_dead). */
   int dead;
   int event_dispatched;
   int pending_close_code;
-  int shutdown_after_flush;
+  /* Under qmu: a close frame is queued or written (by the owner or by a
+   * task's close by id), or a write failed for good. Nothing is queued
+   * or written after it, and the socket is shut down once the queue has
+   * drained (ws_flush). Kept under the queue's lock, so the shutdown can
+   * never come between a close's decision and its frame: set apart from
+   * the frame, a loop flush in between shut the socket down with the
+   * close frame not yet queued. */
+  int close_queued;
+  /* Owner thread: bytes came after the record died and the socket's
+   * short timeout was armed to close it (srv_on_data). */
+  int drop_armed;
   /* A frame was begun on the wire and its rest could not be queued (no
    * memory): the stream is cut mid-frame, so the connection is closed
    * by its loop's next wakeup (ws_cut). */
@@ -625,6 +699,11 @@ typedef struct Conn {
   size_t body_from;
   int64_t out_at;
   size_t out_from;
+  /* The kernel's count of the bytes the client has acknowledged when the
+   * tail's window began (conn_acked; out_acked_ok 0: not read), so the
+   * rate counts what the client took from the kernel too. */
+  uint64_t out_acked;
+  int out_acked_ok;
   /* The bytes of the server's body budget this request's body holds
    * while it waits (its Content-Length), 0 when none. */
   int64_t budget;
@@ -640,6 +719,14 @@ typedef struct Conn {
    * wait in the buffer, answers stay in order) and its idle timeout is
    * off; the answer comes from a task through reply_deliver. */
   struct HttpReply *reply;
+  /* The idle clock after an answer (conn_read_arm, conn_idle_reading):
+   * kread is 1 while the clock ticks once a uSockets tick (4 s) to read
+   * the kernel's count of the bytes the client has acknowledged (kacked,
+   * TCP_INFO), and kticks counts the ticks since the arm or since the
+   * last reading that saw the count move. */
+  uint8_t kread;
+  uint32_t kticks;
+  uint64_t kacked;
 } Conn;
 
 /* One event loop per loop thread, all binding the same port through
@@ -651,6 +738,10 @@ struct HttpLoop {
   struct us_loop_t *loop;
   struct us_socket_context_t *ctx;
   struct us_listen_socket_t *listen;
+  /* The first loop only: the listening sockets of the loops whose thread
+   * the system refused, moved here (loop_adopt_listen); nmore of them. */
+  struct us_listen_socket_t **more;
+  int nmore;
   struct ConnNode *conns_head;
   struct ConnNode *watch; /* the connections with a deadline running */
   struct us_timer_t *sweep;
@@ -662,13 +753,30 @@ struct HttpLoop {
   int spawned;
 };
 
+/* Closes a loop's listening sockets, the ones moved to it too: the kernel
+ * routes the port's new connections to them no more. */
+static void loop_listens_close(HttpLoop *hl) {
+  int k;
+  if (hl->listen) {
+    us_listen_socket_close(0, hl->listen);
+    hl->listen = NULL;
+  }
+  for (k = 0; k < hl->nmore; k++) {
+    us_listen_socket_close(0, hl->more[k]);
+  }
+  hl->nmore = 0;
+}
+
 struct AvantHttpServer {
   HttpLoop *loops;
   int nloops;
   void *state;
   AvantHttpDispatch dispatch;
   AvantHttpDispatch ws_dispatch;
-  volatile int closing;
+  /* Set by a closer on any thread (avant_http_close_by_id, under
+   * g_srv_mu), read by the loops and serve: atomic accesses (relaxed: the
+   * loops' wakeup orders the rest). */
+  int closing;
   int running;
   int port;
   int32_t max_body;
@@ -713,10 +821,13 @@ struct AvantHttpServer {
   int64_t conns;
   AvantWsConn *ws_all;
   /* The program's timers (Server.every), run on loops[0] while serving
-   * through timer_dispatch. */
+   * through timer_dispatch: their list, and the one timer of the first
+   * loop they share (made with the loop, armed one-shot to the earliest
+   * deadline: timers_fire). */
   AvantHttpDispatch timer_dispatch;
   HttpTimer *timers;
   int ntimers;
+  struct us_timer_t *ptimer;
   /* The server's number for Server.closer (never given twice) and its
    * link in the list of live servers, both under g_srv_mu. */
   int64_t closer_id;
@@ -831,6 +942,64 @@ static void idle_arm(struct us_socket_t *s, uint32_t secs, uint32_t mins) {
   } else {
     us_socket_timeout(0, s, secs);
   }
+}
+
+/* The kernel's struct tcp_info from its start to tcpi_bytes_acked, as the
+ * kernel lays it out (eight one-byte fields, twenty-four 32-bit ones, the
+ * two pacing rates, then bytes_acked at offset 120; the layout is the
+ * kernel's interface and only grows at its end). The C library's struct
+ * tcp_info declares bytes_acked only from glibc 2.40, so a runtime that
+ * named that field did not build against an older one (Ubuntu 24.04, the
+ * fuzzing images); this prefix of the runtime's own reads it on any. */
+struct conn_tcp_info {
+  uint8_t head[8];
+  uint32_t words[24];
+  uint64_t pacing_rate;
+  uint64_t max_pacing_rate;
+  uint64_t bytes_acked;
+};
+_Static_assert(offsetof(struct conn_tcp_info, bytes_acked) == 120,
+               "tcp_info's bytes_acked is at offset 120 in the kernel's layout");
+
+/* The kernel's count of the bytes the peer has acknowledged on S
+ * (TCP_INFO's bytes_acked, which only grows): 1 and *out, or 0 when it
+ * cannot be read (not a TCP socket, or a kernel whose tcp_info ends
+ * before the field: the length it returns says how much it filled). */
+static int conn_acked(struct us_socket_t *s, uint64_t *out) {
+  int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  struct conn_tcp_info ti;
+  socklen_t len = (socklen_t)sizeof(ti);
+  memset(&ti, 0, sizeof(ti));
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0 ||
+      (size_t)len < offsetof(struct conn_tcp_info, bytes_acked) + sizeof(ti.bytes_acked)) {
+    return 0;
+  }
+  *out = ti.bytes_acked;
+  return 1;
+}
+
+/* An HTTP connection's idle clock after the server handed the kernel
+ * answer bytes (the answer written, or its queued tail moving): the
+ * kernel may hold them (up to its send buffer, 8 MiB here) for a client
+ * that takes them slowly, so the client is idle only once it has taken
+ * none for the idle timeout. The clock ticks at every uSockets tick
+ * (4 s), each tick a reading of the bytes the client has acknowledged
+ * (conn_idle_reading), so the reading that decides at the timeout was
+ * taken a tick before it. The request path pays two stores and the
+ * arm. */
+static void conn_read_arm(Conn *conn, struct us_socket_t *s) {
+  AvantHttpServer *srv = conn->srv;
+  if (__builtin_expect(srv->idle_secs == 0, 0)) {
+    if (srv->idle_mins == 0) {
+      conn->kread = 0;
+      us_socket_timeout(0, s, 0);
+      return;
+    }
+    us_socket_long_timeout(0, s, 0);
+  }
+  conn->kread = 1;
+  conn->kticks = 0;
+  us_socket_timeout(0, s, 4);
 }
 
 /* A write hands the socket at most 1 GiB at a time (the server's
@@ -1091,6 +1260,7 @@ conn_send_raw(Conn *conn, struct us_socket_t *s, const char *a, size_t an,
     /* The tail must leave at the minimum rate (loop_sweep). */
     conn->out_at = http_now_ms();
     conn->out_from = conn->out_off;
+    conn->out_acked_ok = conn_acked(s, &conn->out_acked);
     conn_watch(conn, s);
   }
   conn_poll(s, LIBUS_SOCKET_WRITABLE);
@@ -1593,7 +1763,10 @@ avant_int avant_http_req_reply(avant_int seq) {
   pthread_mutex_lock(&g_reply_mu);
   r->id = ++g_reply_next;
   r->next = g_replies;
-  g_replies = r;
+  /* Stored atomically: a loop's sweep reads the list's head with no lock
+   * (an atomic load, a hint that skips an empty list); a plain store
+   * beside it is a data race by C's rules. */
+  __atomic_store_n(&g_replies, r, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&g_reply_mu);
   req->reply = r;
   return r->id;
@@ -1614,7 +1787,7 @@ static void reply_free_locked(HttpReply *r) {
   HttpReply **link;
   for (link = &g_replies; *link; link = &(*link)->next) {
     if (*link == r) {
-      *link = r->next;
+      __atomic_store_n(link, r->next, __ATOMIC_RELAXED);
       break;
     }
   }
@@ -1690,39 +1863,14 @@ avant_int avant_http_reply_send(avant_int id, avant_int status, const char *ctyp
 
 static void reply_deliver(Conn *conn, struct us_socket_t *s);
 
-static int ascii_ieq_contains(const char *p, size_t n, const char *needle) {
-  size_t needle_len = strlen(needle);
-  size_t i;
-  if (needle_len == 0 || n < needle_len) {
-    return 0;
-  }
-  for (i = 0; i + needle_len <= n; i++) {
-    if (ascii_ieq(p + i, needle_len, needle, needle_len)) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static int find_header(struct phr_header *headers, size_t count,
-                       const char *name, const char **value,
-                       size_t *value_len) {
-  size_t name_len = strlen(name);
-  size_t i;
-  for (i = 0; i < count; i++) {
-    if (headers[i].name &&
-        ascii_ieq(headers[i].name, headers[i].name_len, name, name_len)) {
-      *value = headers[i].value;
-      *value_len = headers[i].value_len;
-      return 1;
-    }
-  }
-  return 0;
-}
-
+/* A Content-Length value: 1 with the length in *out, 0 when it is not a
+ * number (empty, or a byte other than a digit), 2 when it is a number
+ * past 2^31-1 (valid, larger than any body either side takes; *out not
+ * set). */
 static int parse_content_length(const char *p, size_t n, long *out) {
   long v = 0;
   size_t i;
+  int over = 0;
   if (n == 0) {
     return 0;
   }
@@ -1730,13 +1878,123 @@ static int parse_content_length(const char *p, size_t n, long *out) {
     if (p[i] < '0' || p[i] > '9') {
       return 0;
     }
-    v = v * 10 + (p[i] - '0');
-    if (v > 2147483647L) {
-      return 0;
+    if (!over) {
+      v = v * 10 + (p[i] - '0');
+      over = v > 2147483647L;
     }
+  }
+  if (over) {
+    return 2;
   }
   *out = v;
   return 1;
+}
+
+/* Whether a value byte is optional whitespace inside a field read from a
+ * response: a space or a tab, or the line end of a folded line that
+ * headers_unfold joined into the value (RFC 9112 5.2 reads it as spaces). */
+static int resp_ows(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* A response's folded lines joined to the field each continues (obs-fold:
+ * a line that begins with a space or a tab; picohttpparser gives it as a
+ * line with no name, its value with its leading whitespace). RFC 9112 5.2
+ * has a user agent replace each fold with spaces before it reads the
+ * value: the field's value now runs from its own first byte to the
+ * continuation's last, the line end between them read as spaces
+ * (resp_ows; packed_fold_spaces in the program's copy). The client
+ * packed a continuation as a header of its own, named "", with its name's
+ * offset taken from a NULL pointer. A continuation of only whitespace adds
+ * nothing. Returns whether any line was joined. */
+static int headers_unfold(struct phr_header *h, size_t *count) {
+  size_t i;
+  size_t out = 0;
+  int folded = 0;
+  for (i = 0; i < *count; i++) {
+    const char *v;
+    size_t vl;
+    struct phr_header *f;
+    if (h[i].name) {
+      h[out++] = h[i];
+      continue;
+    }
+    folded = 1;
+    if (out == 0) {
+      /* The parser never gives the first line without a name. */
+      continue;
+    }
+    v = h[i].value;
+    vl = h[i].value_len;
+    while (vl > 0 && (*v == ' ' || *v == '\t')) {
+      v++;
+      vl--;
+    }
+    if (vl == 0) {
+      continue;
+    }
+    f = &h[out - 1];
+    if (f->value_len == 0) {
+      f->value = v;
+      f->value_len = vl;
+    } else {
+      f->value_len = (size_t)(v + vl - f->value);
+    }
+  }
+  *count = out;
+  return folded;
+}
+
+/* Whether a response's Transfer-Encoding ends in chunked: 1 when its last
+ * coding is chunked, 0 when it has the field and the last coding is
+ * another (or there is none: an empty value), -1 when it has no such
+ * field. The codings are one list over every Transfer-Encoding line in
+ * order, their folded continuations included (RFC 9110 5.3, RFC 9112
+ * 5.2), each a token compared without case, its parameters after ';' not
+ * part of its name. RFC 9112 6.3: a response whose last coding is not
+ * chunked is read until the connection closes. The client looked for
+ * "chunked" anywhere in the first line, so "xchunked" and "chunked, gzip"
+ * read as a chunked body where a peer that reads the list by its tokens
+ * ends the body elsewhere. */
+static int resp_te_chunked(struct phr_header *headers, size_t count) {
+  size_t i;
+  int seen = 0;
+  int in_te = 0;
+  int last_chunked = 0;
+  for (i = 0; i < count; i++) {
+    const char *v = headers[i].value;
+    size_t vl = headers[i].value_len;
+    size_t k = 0;
+    if (headers[i].name) {
+      in_te = ascii_ieq(headers[i].name, headers[i].name_len, "Transfer-Encoding", 17);
+    }
+    if (!in_te) {
+      continue;
+    }
+    seen = 1;
+    while (k < vl) {
+      size_t start, end;
+      while (k < vl && (resp_ows(v[k]) || v[k] == ',')) {
+        k++;
+      }
+      if (k == vl) {
+        break;
+      }
+      start = k;
+      while (k < vl && v[k] != ',' && v[k] != ';') {
+        k++;
+      }
+      end = k;
+      while (end > start && resp_ows(v[end - 1])) {
+        end--;
+      }
+      last_chunked = ascii_ieq(v + start, end - start, "chunked", 7);
+      while (k < vl && v[k] != ',') {
+        k++;
+      }
+    }
+  }
+  return seen ? last_chunked : -1;
 }
 
 /* A received response's Content-Length: 0
@@ -1758,7 +2016,7 @@ static int resp_content_length(struct phr_header *headers, size_t count,
       continue;
     }
     if (seen || (i + 1 < count && !headers[i + 1].name) ||
-        !parse_content_length(headers[i].value, headers[i].value_len, &one)) {
+        parse_content_length(headers[i].value, headers[i].value_len, &one) != 1) {
       return -1;
     }
     *out = one;
@@ -1990,7 +2248,8 @@ static AvantWsConn *ws_record_take(void) {
   ws->dead = 0;
   ws->event_dispatched = 0;
   ws->pending_close_code = 0;
-  ws->shutdown_after_flush = 0;
+  ws->close_queued = 0;
+  ws->drop_armed = 0;
   ws->cut = 0;
   ws->ping_sent = 0;
   ws->recv_total = 0;
@@ -1998,6 +2257,14 @@ static AvantWsConn *ws_record_take(void) {
   ws->next_all = NULL;
   ws->next_global = NULL;
   return ws;
+}
+
+static inline int ws_is_dead(const AvantWsConn *ws) {
+  return __atomic_load_n(&ws->dead, __ATOMIC_RELAXED);
+}
+
+static inline void ws_set_dead(AvantWsConn *ws) {
+  __atomic_store_n(&ws->dead, 1, __ATOMIC_RELAXED);
 }
 
 /* The connection is over (or was never registered): its buffers and
@@ -2022,7 +2289,7 @@ static void ws_record_release(AvantWsConn *ws) {
   ws->frag_cap = 0;
   free(ws->path);
   ws->path = NULL;
-  ws->dead = 1;
+  ws_set_dead(ws);
   ws->sock = NULL;
   pthread_mutex_lock(&g_ws_mu);
   __atomic_store_n(&ws->id, 0, __ATOMIC_RELEASE);
@@ -2100,11 +2367,23 @@ static void ws_watch_out(AvantWsConn *ws, int queued) {
   }
 }
 
+/* A short write on a socket uSockets has shut down: the write failed for
+ * good (the peer reset the connection; us_socket_write shuts the socket
+ * down then and reports nothing taken). The socket is shut down by this
+ * side only after a close frame has drained, and nothing is written
+ * after that, so a shut-down socket met while writing is a failure. */
+static inline int ws_write_failed(AvantWsConn *ws) {
+  return us_socket_is_shut_down(0, ws->sock) || us_socket_is_closed(0, ws->sock);
+}
+
 /* Loop thread only. Writes as much of the queue as the kernel takes,
  * each piece at most the server's ws_write_chunk (a frame's rest may be
- * larger than an int). */
+ * larger than an int). A write that failed for good ends the queue: the
+ * record is dead, every later send answers closed, and the poll's error
+ * closes the socket. */
 static void ws_flush(AvantWsConn *ws) {
   size_t chunk = ws->srv->ws_write_chunk;
+  int failed = 0;
   pthread_mutex_lock(&ws->qmu);
   while (ws->out_head) {
     WsOut *node = ws->out_head;
@@ -2120,6 +2399,7 @@ static void ws_flush(AvantWsConn *ws) {
       ws->sent_total += (uint64_t)written;
       if (written < piece) {
         full = 1;
+        failed = ws_write_failed(ws);
         break;
       }
     }
@@ -2133,8 +2413,15 @@ static void ws_flush(AvantWsConn *ws) {
   }
   {
     int drained = ws->out_head == NULL;
-    int want_shutdown = ws->shutdown_after_flush && drained;
+    int want_shutdown = ws->close_queued && drained;
+    if (failed) {
+      ws->close_queued = 1;
+    }
     pthread_mutex_unlock(&ws->qmu);
+    if (failed) {
+      ws_set_dead(ws);
+      return;
+    }
     ws_watch_out(ws, !drained);
     if (want_shutdown && !us_socket_is_closed(0, ws->sock)) {
       us_socket_shutdown(0, ws->sock);
@@ -2142,25 +2429,25 @@ static void ws_flush(AvantWsConn *ws) {
   }
 }
 
-/* Enqueue one already-framed buffer (takes ownership). Caller holds no
- * locks; returns 0 when the byte bound would be exceeded. begun says
- * that the frame's first bytes are already on the wire and this is its
- * rest: it is queued whatever the bound. Refusing it
- * left half a frame on the wire, whose stated length then swallowed the
- * next frames as payload; the bound only decides whether a new frame
- * starts, so the queue holds at most one frame's rest past it. */
-static int ws_enqueue(AvantWsConn *ws, char *framed, size_t framed_len,
-                      int begun) {
+/* Queue one already-framed buffer (takes ownership), the caller holding
+ * qmu; returns 0 when the byte bound would be exceeded or no memory
+ * holds it. begun says that the frame's first bytes are already on the
+ * wire and this is its rest, or that it is a close frame: it is queued
+ * whatever the bound. Refusing a rest left half a frame on the wire,
+ * whose stated length then swallowed the next frames as payload; and a
+ * close refused for a full queue could not be retried once the queue
+ * drained. The bound only decides whether a new data or ping frame
+ * starts, so the queue holds at most one frame's rest and one close
+ * frame past it. */
+static int ws_enqueue_locked(AvantWsConn *ws, char *framed, size_t framed_len,
+                             int begun) {
   WsOut *node;
-  pthread_mutex_lock(&ws->qmu);
   if (!begun && ws->out_bytes + framed_len > WS_QUEUE_MAX_BYTES) {
-    pthread_mutex_unlock(&ws->qmu);
     free(framed);
     return 0;
   }
   node = (WsOut *)malloc(sizeof(WsOut));
   if (!node) {
-    pthread_mutex_unlock(&ws->qmu);
     free(framed);
     return 0;
   }
@@ -2171,7 +2458,6 @@ static int ws_enqueue(AvantWsConn *ws, char *framed, size_t framed_len,
   if (ws->out_tail) { ws->out_tail->next = node; } else { ws->out_head = node; }
   ws->out_tail = node;
   ws->out_bytes += framed_len;
-  pthread_mutex_unlock(&ws->qmu);
   return 1;
 }
 
@@ -2184,9 +2470,9 @@ static int ws_enqueue(AvantWsConn *ws, char *framed, size_t framed_len,
  * would call srv_on_close, which takes the lock and frees the buffer.
  * The record is marked dead (every later send answers false) and cut,
  * and the loop is woken: srv_on_wakeup closes it. Owner thread only (a
- * frame is begun only by a direct write). */
+ * frame is begun only by a direct write), with qmu not held. */
 static int ws_cut(AvantWsConn *ws) {
-  ws->dead = 1;
+  ws_set_dead(ws);
   ws->close_sent = 1;
   ws->cut = 1;
   if (ws->loop && ws->loop->loop) {
@@ -2195,19 +2481,30 @@ static int ws_cut(AvantWsConn *ws) {
   return 0;
 }
 
-/* Send one frame. On the loop thread with an empty queue the frame is
- * written vectored with no allocation; only the untaken remainder (or a
- * cross-thread frame, framed into one malloc) ever queues. */
-static int ws_send_frame(AvantWsConn *ws, int opcode, const char *payload,
-                         size_t len) {
+/* Send one frame: 1 written or queued, 0 refused whole (the queue's
+ * bound, or no memory to hold it; for a begun frame, the connection is
+ * cut), -1 closed (a close frame went before it, or a write failed for
+ * good). A close frame (opcode 8) is never refused for the bound, and
+ * once it is queued or written nothing more is (close_queued). On the
+ * loop thread with an empty queue the frame is written vectored with no
+ * allocation; only the untaken remainder (or a cross-thread frame,
+ * framed into one malloc) ever queues. The owner holds qmu from its
+ * look at the queue to the queueing of its frame's rest: let go between
+ * them, a task's send by id could queue a whole frame ahead of the rest
+ * of a frame already begun on the wire, and the peer read the task's
+ * frame as payload of the cut one. */
+static inline __attribute__((always_inline)) int
+ws_send_frame_as(AvantWsConn *ws, int opcode, const char *payload, size_t len,
+                 int close) {
   char header[10];
   size_t header_len = ws_frame_header(header, opcode, len);
   if (pthread_equal(pthread_self(), ws->owner_tid)) {
-    int queued;
     pthread_mutex_lock(&ws->qmu);
-    queued = ws->out_head != NULL;
-    pthread_mutex_unlock(&ws->qmu);
-    if (!queued) {
+    if (__builtin_expect(ws->close_queued, 0)) {
+      pthread_mutex_unlock(&ws->qmu);
+      return -1;
+    }
+    if (!ws->out_head) {
       /* Lengths stay size_t: the total was an
        * int, so a payload within 10 bytes of 2^31 made it negative, any
        * count the socket took passed for the whole frame, and send
@@ -2221,16 +2518,30 @@ static int ws_send_frame(AvantWsConn *ws, int opcode, const char *payload,
                                      payload, (int)first);
       if (written < 0) { written = 0; }
       if ((size_t)written >= total) {
+        if (close) { ws->close_queued = 1; }
+        pthread_mutex_unlock(&ws->qmu);
         return 1;
+      }
+      if (ws_write_failed(ws)) {
+        /* The peer reset the connection: nothing will reach it. */
+        ws->close_queued = 1;
+        pthread_mutex_unlock(&ws->qmu);
+        ws_set_dead(ws);
+        return -1;
       }
       if ((size_t)written < header_len) {
         size_t rem_h = header_len - (size_t)written;
         size_t framed_len = rem_h + len;
         char *framed = (char *)malloc(framed_len ? framed_len : 1);
-        if (!framed) { return written > 0 ? ws_cut(ws) : 0; }
-        memcpy(framed, header + written, rem_h);
-        if (len > 0) { memcpy(framed + rem_h, payload, len); }
-        if (!ws_enqueue(ws, framed, framed_len, written > 0)) {
+        int ok = framed != NULL;
+        if (ok) {
+          memcpy(framed, header + written, rem_h);
+          if (len > 0) { memcpy(framed + rem_h, payload, len); }
+          ok = ws_enqueue_locked(ws, framed, framed_len, written > 0 || close);
+        }
+        if (ok && close) { ws->close_queued = 1; }
+        pthread_mutex_unlock(&ws->qmu);
+        if (!ok) {
           return written > 0 ? ws_cut(ws) : 0;
         }
         ws_watch_out(ws, 1);
@@ -2240,9 +2551,14 @@ static int ws_send_frame(AvantWsConn *ws, int opcode, const char *payload,
         size_t rem = len - ((size_t)written - header_len);
         const char *src = payload + ((size_t)written - header_len);
         char *framed = (char *)malloc(rem ? rem : 1);
-        if (!framed) { return ws_cut(ws); }
-        if (rem > 0) { memcpy(framed, src, rem); }
-        if (!ws_enqueue(ws, framed, rem, 1)) {
+        int ok = framed != NULL;
+        if (ok) {
+          if (rem > 0) { memcpy(framed, src, rem); }
+          ok = ws_enqueue_locked(ws, framed, rem, 1);
+        }
+        if (ok && close) { ws->close_queued = 1; }
+        pthread_mutex_unlock(&ws->qmu);
+        if (!ok) {
           return ws_cut(ws);
         }
         if ((size_t)written == header_len + first) {
@@ -2257,26 +2573,50 @@ static int ws_send_frame(AvantWsConn *ws, int opcode, const char *payload,
         return 1;
       }
     }
+    pthread_mutex_unlock(&ws->qmu);
   }
   {
     size_t framed_len = header_len + len;
     char *framed = (char *)malloc(framed_len ? framed_len : 1);
+    int owner = pthread_equal(pthread_self(), ws->owner_tid);
+    int ok;
     if (!framed) { return 0; }
     memcpy(framed, header, header_len);
     if (len > 0) { memcpy(framed + header_len, payload, len); }
-    if (!pthread_equal(pthread_self(), ws->owner_tid)) {
-      int ok = ws_enqueue(ws, framed, framed_len, 0);
-      if (ok && ws->loop && ws->loop->loop) {
+    pthread_mutex_lock(&ws->qmu);
+    if (ws->close_queued) {
+      pthread_mutex_unlock(&ws->qmu);
+      free(framed);
+      return -1;
+    }
+    ok = ws_enqueue_locked(ws, framed, framed_len, close);
+    if (ok && close) { ws->close_queued = 1; }
+    pthread_mutex_unlock(&ws->qmu);
+    if (!ok) {
+      return 0;
+    }
+    if (!owner) {
+      if (ws->loop && ws->loop->loop) {
         us_wakeup_loop(ws->loop->loop);
       }
-      return ok;
-    }
-    if (!ws_enqueue(ws, framed, framed_len, 0)) {
-      return 0;
+      return 1;
     }
     ws_watch_out(ws, 1);
     return 1;
   }
+}
+
+/* A data, ping or pong frame (opcode 1, 2, 9, 10); a close frame goes
+ * through ws_send_close_frame. Two entries, so the send path of every
+ * message tests nothing about closes but close_queued. */
+static int ws_send_frame(AvantWsConn *ws, int opcode, const char *payload,
+                         size_t len) {
+  return ws_send_frame_as(ws, opcode, payload, len, 0);
+}
+
+static int ws_send_close_frame(AvantWsConn *ws, const char *payload,
+                               size_t len) {
+  return ws_send_frame_as(ws, 8, payload, len, 1);
 }
 
 /* An id is an Avant Int: one no connection has finds none. */
@@ -2412,15 +2752,17 @@ char *avant_ws_event_reason(void *evp) {
   return make_string(ev->reason, ev->reason_len);
 }
 
-/* What a send or a close through std.http answers (WsSendError): 1 sent
- * or queued, 0 the connection is closed (or was cut by this send: a frame
- * begun whose rest could not be held), 2 refused whole for a full queue
- * (the 1 MiB bound, or no memory to hold it). */
-static int32_t ws_send_sent(const AvantWsConn *ws, int ok) {
-  if (ok) {
+/* What a send or a close through std.http answers (WsSendError), from
+ * ws_send_frame's answer: 1 sent or queued, 0 the connection is closed
+ * (a close went before, a write failed for good, or this send cut it: a
+ * frame begun whose rest could not be held; a cut record is dead), 2
+ * refused whole for a full queue (the 1 MiB bound, or no memory to hold
+ * it). */
+static int32_t ws_send_sent(const AvantWsConn *ws, int sent) {
+  if (sent > 0) {
     return 1;
   }
-  return ws->dead || ws->cut ? 0 : 2;
+  return sent < 0 || ws_is_dead(ws) ? 0 : 2;
 }
 
 static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
@@ -2438,7 +2780,9 @@ static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
   len = avant_str_n(data);
   pthread_mutex_lock(&g_ws_mu);
   ws = srv ? ws_find(srv, id) : ws_find_global(id);
-  if (!ws || ws->dead || ws->close_sent) {
+  /* A close already sent is found under the queue's lock (close_queued):
+   * close_sent is the owner thread's own. */
+  if (!ws || ws_is_dead(ws)) {
     pthread_mutex_unlock(&g_ws_mu);
     return 0;
   }
@@ -2478,14 +2822,18 @@ int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
   payload_len = 2 + reason_len;
   pthread_mutex_lock(&g_ws_mu);
   ws = srv ? ws_find(srv, id) : ws_find_global(id);
-  if (!ws || ws->dead || ws->close_sent) {
+  if (!ws || ws_is_dead(ws)) {
     pthread_mutex_unlock(&g_ws_mu);
     return 0;
   }
-  ws->close_sent = 1;
-  ws->shutdown_after_flush = 1;
-  ok = ws_send_sent(ws, ws_send_frame(ws, 8, (const char *)payload, payload_len));
+  /* The frame and the shutdown after it are decided together, under the
+   * queue's lock (ws_send_frame sets close_queued with the frame queued);
+   * marking the shutdown due first let the owner's flush shut the socket
+   * down before the frame was queued. A close the queue cannot hold
+   * changes nothing and may be tried again. */
+  ok = ws_send_sent(ws, ws_send_close_frame(ws, (const char *)payload, payload_len));
   if (ok == 1 && pthread_equal(pthread_self(), ws->owner_tid)) {
+    ws->close_sent = 1;
     ws_flush(ws);
   }
   pthread_mutex_unlock(&g_ws_mu);
@@ -2561,25 +2909,41 @@ avant_int avant_ws_close_direct(void *handle, avant_int id, avant_int code,
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
   if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
-  ws->close_sent = 1;
-  ws->shutdown_after_flush = 1;
-  ok = ws_send_sent(ws, ws_send_frame(ws, 8, (const char *)payload, 2 + reason_len));
+  /* close_sent only once the frame is queued or written (or a close went
+   * before it): set first, a close refused for want of memory left the
+   * connection marked closed with no close frame ever sent. */
+  ok = ws_send_sent(ws, ws_send_close_frame(ws, (const char *)payload, 2 + reason_len));
+  if (ok != 2) {
+    ws->close_sent = 1;
+  }
   ws_flush(ws);
   return ok;
+}
+
+/* Owner thread: a close frame from this side (a failure, the answer to
+ * the peer's close, the server going away), then the shutdown once the
+ * queue has drained. A close frame is never refused for the queue's
+ * bound; with no memory to hold it the connection is cut (closed at the
+ * loop's wakeup) rather than left open with no close to come. */
+static void ws_close_from_owner(AvantWsConn *ws, const unsigned char *payload,
+                                size_t len) {
+  ws->close_sent = 1;
+  if (ws_send_close_frame(ws, (const char *)payload, len) == 0) {
+    (void)ws_cut(ws);
+    return;
+  }
+  ws_flush(ws);
 }
 
 static void ws_fail(AvantWsConn *ws, int code) {
   unsigned char payload[2];
   if (ws->dead) { return; }
-  ws->dead = 1;
+  ws_set_dead(ws);
   ws->pending_close_code = code;
   if (!ws->close_sent) {
-    ws->close_sent = 1;
-    ws->shutdown_after_flush = 1;
     payload[0] = (unsigned char)(code >> 8);
     payload[1] = (unsigned char)code;
-    ws_send_frame(ws, 8, (const char *)payload, 2);
-    ws_flush(ws);
+    ws_close_from_owner(ws, payload, 2);
   }
 }
 
@@ -2591,6 +2955,125 @@ static int ws_close_code_valid(int code) {
   if (code >= 1016 && code <= 1099) { return 0; }
   if (code >= 1000 && code <= 1014) { return 1; }
   if (code >= 3000) { return 1; }
+  return 0;
+}
+
+/* The seam between the bytes and a WebSocket connection: a frame's head
+ * read from the start of a buffer, with no connection and no socket (the
+ * server's and the client's loops call these on their buffers, and the
+ * parser's tests and fuzzers on theirs). */
+typedef struct WsFrame {
+  int fin;
+  int opcode;
+  size_t header_len;  /* the frame's head, its mask included */
+  size_t payload_len;
+} WsFrame;
+
+/* ws_frame_next's and ws_client_frame_next's answers besides a close
+ * code: the frame's end has not arrived, or it is whole. */
+#define WS_FRAME_PARTIAL 0
+#define WS_FRAME_WHOLE 1
+
+/* A frame's payload length and the length of its head before any mask,
+ * from its second byte on (len >= 2): 1 when read, 0 when the extended
+ * length has not all arrived, -1 for a 64-bit length past 2^62 (no
+ * peer sends one; refusing it keeps every sum of lengths far from
+ * overflow). */
+static inline __attribute__((always_inline)) int
+ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
+                size_t *header_len) {
+  *payload_len = buf[1] & 0x7f;
+  *header_len = 2;
+  if (*payload_len == 126) {
+    if (len < 4) { return 0; }
+    *payload_len = ((size_t)buf[2] << 8) | buf[3];
+    *header_len = 4;
+  } else if (*payload_len == 127) {
+    uint64_t v = 0;
+    int j;
+    if (len < 10) { return 0; }
+    for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
+    if (v > (uint64_t)1 << 62) { return -1; }
+    *payload_len = (size_t)v;
+    *header_len = 10;
+  }
+  return 1;
+}
+
+/* The next frame the peer sent, at the start of buf (len bytes):
+ * WS_FRAME_WHOLE when it has all arrived and may be read, *f filled;
+ * WS_FRAME_PARTIAL when its end has not arrived; otherwise the close
+ * code that fails the connection: 1002 for a protocol error (a reserved
+ * bit, an unknown opcode, a control frame fragmented or over 125 bytes,
+ * a continuation with no message begun or a new message inside one, a
+ * frame masked otherwise than its sender must: a client masks every
+ * frame and a server none, RFC 6455 5.1), 1009 for a message over
+ * max_message. from_client is 1 for the server's reading of a client's
+ * frames, 0 for the client's reading of a server's (each call passes a
+ * constant). frag_opcode and frag_len are the fragmented message in
+ * progress (-1 and 0 when none). The checks run in this order, each as
+ * soon as its bytes are there, so a frame is refused before its payload
+ * arrives (a client's buffer, like the server's, never holds more than
+ * one message's limit and a read). The client checked none of these
+ * (RFC 6455 5.2 and 5.5 hold at both ends): a server's continuations grew
+ * its buffer without bound and an unknown opcode was skipped. */
+static inline __attribute__((always_inline)) int
+ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
+              size_t frag_len, size_t max_message, int from_client,
+              WsFrame *f) {
+  int masked, got;
+  if (len < 2) { return WS_FRAME_PARTIAL; }
+  f->fin = (buf[0] & 0x80) != 0;
+  if (buf[0] & 0x70) { return 1002; }
+  f->opcode = buf[0] & 0x0f;
+  masked = (buf[1] & 0x80) != 0;
+  got = ws_frame_length(buf, len, &f->payload_len, &f->header_len);
+  if (got <= 0) { return got == 0 ? WS_FRAME_PARTIAL : 1002; }
+  if (masked) {
+    f->header_len += 4;
+  }
+  if (f->opcode >= 8) {
+    if (!f->fin || f->payload_len > 125) { return 1002; }
+    if (f->opcode != 8 && f->opcode != 9 && f->opcode != 10) {
+      return 1002;
+    }
+  } else {
+    if (f->opcode != 0 && f->opcode != 1 && f->opcode != 2) {
+      return 1002;
+    }
+    if (f->opcode == 0 && frag_opcode < 0) { return 1002; }
+    if (f->opcode != 0 && frag_opcode >= 0) { return 1002; }
+    {
+      size_t projected = frag_len + f->payload_len;
+      if (f->payload_len > max_message || projected > max_message) {
+        return 1009;
+      }
+    }
+  }
+  if (masked != from_client) { return 1002; }
+  if (len < f->header_len) { return WS_FRAME_PARTIAL; }
+  if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
+  return WS_FRAME_WHOLE;
+}
+
+/* A close frame's payload, unmasked (n bytes): 0 with its code and
+ * reason (1005 and "" when it has none), 1002 for a one-byte payload or
+ * a code no endpoint may send, 1007 for a reason that is not UTF-8. */
+static int ws_close_payload(const unsigned char *payload, size_t n, int *code,
+                            const char **reason, size_t *reason_len) {
+  *code = 1005;
+  *reason = "";
+  *reason_len = 0;
+  if (n == 1) { return 1002; }
+  if (n >= 2) {
+    *code = ((int)payload[0] << 8) | payload[1];
+    if (!ws_close_code_valid(*code)) { return 1002; }
+    *reason = (const char *)payload + 2;
+    *reason_len = n - 2;
+    if (!ws_utf8_valid((const unsigned char *)*reason, *reason_len)) {
+      return 1007;
+    }
+  }
   return 0;
 }
 
@@ -2606,60 +3089,21 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
   while (!ws->dead) {
     unsigned char *buf = (unsigned char *)conn->buf;
     size_t len = conn->len;
-    int fin, opcode;
+    int opcode, st;
     size_t payload_len, header_len, frame_len, i;
     unsigned char mask[4];
-    int masked;
     unsigned char *payload;
-    if (len < 2) { return; }
-    fin = (buf[0] & 0x80) != 0;
-    if (buf[0] & 0x70) { ws_fail(ws, 1002); return; }
-    opcode = buf[0] & 0x0f;
-    masked = (buf[1] & 0x80) != 0;
-    payload_len = buf[1] & 0x7f;
-    header_len = 2;
-    if (payload_len == 126) {
-      if (len < 4) { return; }
-      payload_len = ((size_t)buf[2] << 8) | buf[3];
-      header_len = 4;
-    } else if (payload_len == 127) {
-      uint64_t v = 0;
-      int j;
-      if (len < 10) { return; }
-      for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
-      if (v > (uint64_t)1 << 62) { ws_fail(ws, 1002); return; }
-      payload_len = (size_t)v;
-      header_len = 10;
+    WsFrame f;
+    st = ws_frame_next(buf, len, ws->frag_opcode, ws->frag_len,
+                       (size_t)srv->max_message, 1, &f);
+    if (st != WS_FRAME_WHOLE) {
+      if (st != WS_FRAME_PARTIAL) { ws_fail(ws, st); }
+      return;
     }
-    if (masked) {
-      header_len += 4;
-    }
-    if (opcode >= 8) {
-      if (!fin || payload_len > 125) { ws_fail(ws, 1002); return; }
-      if (opcode != 8 && opcode != 9 && opcode != 10) {
-        ws_fail(ws, 1002);
-        return;
-      }
-    } else {
-      if (opcode != 0 && opcode != 1 && opcode != 2) {
-        ws_fail(ws, 1002);
-        return;
-      }
-      if (opcode == 0 && ws->frag_opcode < 0) { ws_fail(ws, 1002); return; }
-      if (opcode != 0 && ws->frag_opcode >= 0) { ws_fail(ws, 1002); return; }
-      {
-        size_t projected = ws->frag_len + payload_len;
-        if (payload_len > (size_t)srv->max_message ||
-            projected > (size_t)srv->max_message) {
-          ws_fail(ws, 1009);
-          return;
-        }
-      }
-    }
-    if (!masked) { ws_fail(ws, 1002); return; }
-    if (len < header_len) { return; }
+    opcode = f.opcode;
+    payload_len = f.payload_len;
+    header_len = f.header_len;
     frame_len = header_len + payload_len;
-    if (len < frame_len) { return; }
     memcpy(mask, buf + header_len - 4, 4);
     payload = buf + header_len;
     for (i = 0; i < payload_len; i++) {
@@ -2671,39 +3115,27 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
     } else if (opcode == 10) {
       /* pong: no action */
     } else if (opcode == 8) {
-      int code = 1005;
-      const char *reason = "";
-      size_t reason_len = 0;
-      if (payload_len == 1) { ws_fail(ws, 1002); return; }
-      if (payload_len >= 2) {
-        code = ((int)payload[0] << 8) | payload[1];
-        if (!ws_close_code_valid(code)) { ws_fail(ws, 1002); return; }
-        reason = (const char *)payload + 2;
-        reason_len = payload_len - 2;
-        if (!ws_utf8_valid((const unsigned char *)reason, reason_len)) {
-          ws_fail(ws, 1007);
-          return;
-        }
-      }
+      int code;
+      const char *reason;
+      size_t reason_len;
+      st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
+      if (st) { ws_fail(ws, st); return; }
       ws->close_received = 1;
       ws->received_code = code;
-      ws->dead = 1;
+      ws_set_dead(ws);
       if (!ws->event_dispatched) {
         ws->event_dispatched = 1;
         ws_dispatch_event(ws, 2, 0, NULL, 0, code, reason, reason_len);
       }
       if (!ws->close_sent) {
-        ws->close_sent = 1;
-        ws->shutdown_after_flush = 1;
-        ws_send_frame(ws, 8, (const char *)payload, payload_len);
-        ws_flush(ws);
+        ws_close_from_owner(ws, payload, payload_len);
       }
       if (conn->len > frame_len) {
         memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
       }
       conn->len -= frame_len;
       return;
-    } else if (opcode == 0 || fin) {
+    } else if (opcode == 0 || f.fin) {
       const char *msg = (const char *)payload;
       size_t msg_len = payload_len;
       int msg_opcode = opcode;
@@ -2725,7 +3157,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
         msg_len = ws->frag_len;
         msg_opcode = ws->frag_opcode;
       }
-      if (!fin) {
+      if (!f.fin) {
         /* Non-final continuation: appended above, nothing to dispatch. */
       } else if (msg_opcode == 1 &&
                  !ws_utf8_valid((const unsigned char *)msg, msg_len)) {
@@ -2734,7 +3166,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       } else {
         ws_dispatch_event(ws, 1, msg_opcode == 1, msg, msg_len, 0, NULL, 0);
       }
-      if (opcode == 0 && fin) {
+      if (opcode == 0 && f.fin) {
         free(ws->frag);
         ws->frag = NULL;
         ws->frag_len = 0;
@@ -2924,7 +3356,299 @@ typedef struct HeadScan {
   int upgrade;
   int ws_key;
   int ws_version;
+  /* More than one Connection line: the list is read from every one. */
+  int connection_more;
 } HeadScan;
+
+/* The seam between the bytes and the server: a request head, the length
+ * of its body and the WebSocket handshake read from the start of a
+ * buffer, with no connection, no socket and no heap (the server's loop
+ * calls these on its buffer, and the parser's tests and fuzzers on
+ * theirs, so both read requests the same way). */
+typedef struct HttpHead {
+  int pret;          /* the head's length: where the body begins */
+  int minor_version; /* HTTP/1.minor_version */
+  long content_length;
+  int has_cl;        /* a Content-Length line was read */
+  HeadScan hs;
+} HttpHead;
+
+/* Whether a request target that does not begin with '/' (the origin
+ * form) is one its method may have: the asterisk form ("*") for OPTIONS
+ * only (RFC 9112 3.2.4; "GET *" was taken and routed), the absolute form
+ * (a scheme, then "://"), or for CONNECT any (its authority form, RFC 9112
+ * 3.2.3). The authority form was taken as any method's
+ * target ("GET h:80", routed and answered 404), where a proxy or a second
+ * parser refuses it. */
+static __attribute__((noinline, cold)) int
+http_target_other_valid(const AvantHttpReq *req) {
+  const char *t = req->target;
+  size_t n = req->target_len;
+  size_t i;
+  if (req->method_len == 7 && memcmp(req->method, "CONNECT", 7) == 0) {
+    return 1;
+  }
+  if (n == 1 && t[0] == '*') {
+    return req->method_len == 7 && memcmp(req->method, "OPTIONS", 7) == 0;
+  }
+  if (n == 0 || !((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= 'A' && t[0] <= 'Z'))) {
+    return 0;
+  }
+  for (i = 1; i < n; i++) {
+    char c = t[i];
+    if (c == ':') {
+      return i + 2 < n && t[i + 1] == '/' && t[i + 2] == '/';
+    }
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '+' || c == '-' || c == '.')) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/* The checks only a request with a Content-Length or with a target other
+ * than the origin form needs, out of line: the common request (no body,
+ * a target that begins with '/') pays one branch for both. A target the
+ * method may not have is 400 (http_target_other_valid). A CONNECT request
+ * has no content (RFC 9110 9.3.6): a proxy in front reads the bytes after
+ * its head as a tunnel's or as the next request, never as a body, while
+ * the Content-Length was read here, so the next request began elsewhere
+ * for each (request smuggling): 400. (The parser refuses a target of no
+ * bytes, so its first byte is always there.) */
+static __attribute__((noinline, cold)) int
+http_head_rare(const AvantHttpReq *req, const HttpHead *h) {
+  if (req->target[0] != '/' && !http_target_other_valid(req)) {
+    return 400;
+  }
+  if (h->has_cl && req->method_len == 7 && memcmp(req->method, "CONNECT", 7) == 0) {
+    return 400;
+  }
+  return 0;
+}
+
+/* http_head_parse's answer for a head not whole yet (and not past the
+ * head limit): wait for more bytes. */
+#define HTTP_HEAD_PARTIAL (-2)
+
+/* The request head at `at` (len bytes): 0 when it is whole and its
+ * framing is valid, *h and req's method, target and header lines filled;
+ * HTTP_HEAD_PARTIAL when its end has not arrived; otherwise the status
+ * that refuses it (400, or 411 for a Transfer-Encoding: request bodies
+ * are read by Content-Length only). The caller's limits come after it
+ * (the memory ceiling, the body limit's 413). */
+static inline __attribute__((always_inline)) int
+http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
+  size_t hi;
+  int hosts = 0;
+  h->minor_version = 0;
+  h->content_length = 0;
+  h->has_cl = 0;
+  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0};
+  req->num_headers = HTTP_MAX_HEADERS;
+  h->pret = phr_parse_request(at, len, &req->method, &req->method_len, &req->target,
+                              &req->target_len, &h->minor_version, req->headers,
+                              &req->num_headers, 0);
+  if (h->pret == -2) {
+    return len > HTTP_MAX_HEADER_BLOCK ? 400 : HTTP_HEAD_PARTIAL;
+  }
+  if (h->pret < 0 || h->pret > HTTP_MAX_HEADER_BLOCK) {
+    /* A head past the limit is refused whether it arrives in parts (above)
+     * or in one read: the loop's receive buffer is 512 KiB, so a whole
+     * head of up to that much used to be taken. */
+    return 400;
+  }
+  /* One pass over the header lines. Every Content-Length line is
+   * read, not the first only: lines that disagree, or one continued on
+   * a folded line, give two readings of where the body ends, and a
+   * proxy in front may take the other one (request smuggling). RFC
+   * 9112 6.3: 400 and close. Every repeat is refused too, identical or
+   * not (the owner's choice; nginx does the same): two lines "5" and
+   * one line "5, 5" are the same list (RFC 9110 5.3), and a list in one
+   * line is not a number here, so both spellings are 400. The same
+   * pass counts the Host lines: RFC 9112 3.2 has a server answer 400 to
+   * an HTTP/1.1 request without one and to any request with two
+   * (identical or not), and a Host continued on a folded line is an
+   * invalid value, as is one that is not uri-host [ ":" port ]; a
+   * request that names two hosts is read one way here and maybe the
+   * other way by a proxy or a virtual-host router in front. A line
+   * continued on the next (obs-fold, the parser's line without a name) is
+   * refused wherever it is: RFC 9112 5.2 has a server reject it with 400
+   * or replace it with spaces, and it used to reach the handler as a line
+   * without a name, the value cut where a proxy that unfolds reads it
+   * whole. */
+  for (hi = 0; hi < req->num_headers; hi++) {
+    const char *nm = req->headers[hi].name;
+    size_t nl = req->headers[hi].name_len;
+    if (!nm) {
+      return 400;
+    }
+    switch (nl) {
+      case 4:
+        if (ascii_ieq(nm, nl, "Host", 4)) {
+          if (++hosts > 1 || !http_host_valid(req->headers[hi].value, req->headers[hi].value_len)) {
+            return 400;
+          }
+        }
+        break;
+      case 6:
+        if (h->hs.expect < 0 && ascii_ieq(nm, nl, "Expect", 6)) {
+          h->hs.expect = (int)hi;
+        }
+        break;
+      case 7:
+        if (h->hs.upgrade < 0 && ascii_ieq(nm, nl, "Upgrade", 7)) {
+          h->hs.upgrade = (int)hi;
+        }
+        break;
+      case 10:
+        if (ascii_ieq(nm, nl, "Connection", 10)) {
+          if (h->hs.connection < 0) {
+            h->hs.connection = (int)hi;
+          } else {
+            h->hs.connection_more = 1;
+          }
+        }
+        break;
+      case 14:
+        if (ascii_ieq(nm, nl, "Content-Length", 14)) {
+          long one = 0;
+          int got = parse_content_length(req->headers[hi].value, req->headers[hi].value_len, &one);
+          if (!got || h->has_cl) {
+            return 400;
+          }
+          /* A length past 2^31-1 is a valid number larger than any body
+           * the server takes: 413 (RFC 9110 15.5.14) once the head's other
+           * checks have passed; it was refused as invalid (400). */
+          h->content_length = got == 1 ? one : LONG_MAX;
+          h->has_cl = 1;
+        }
+        break;
+      case 17:
+        if (h->hs.te < 0 && ascii_ieq(nm, nl, "Transfer-Encoding", 17)) {
+          h->hs.te = (int)hi;
+        } else if (h->hs.ws_key < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
+          h->hs.ws_key = (int)hi;
+        }
+        break;
+      case 21:
+        if (h->hs.ws_version < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
+          h->hs.ws_version = (int)hi;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (h->hs.te >= 0) {
+    return 411;
+  }
+  if (hosts == 0 && h->minor_version >= 1) {
+    return 400;
+  }
+  if (__builtin_expect(h->has_cl | (req->target[0] != '/'), 0)) {
+    return http_head_rare(req, h);
+  }
+  return 0;
+}
+
+/* Whether a Connection value (a comma-separated list, RFC 9110 7.6.1)
+ * holds the token tok, compared without case: "closed" is not "close". */
+static inline __attribute__((always_inline)) int
+token_list_has(const char *v, size_t vl, const char *tok, size_t tl) {
+  size_t i = 0;
+  while (i < vl) {
+    size_t start, end;
+    while (i < vl && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) {
+      i++;
+    }
+    start = i;
+    while (i < vl && v[i] != ',') {
+      i++;
+    }
+    end = i;
+    while (end > start && (v[end - 1] == ' ' || v[end - 1] == '\t')) {
+      end--;
+    }
+    if (end > start && ascii_ieq(v + start, end - start, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Whether the request's Connection list, from every Connection line,
+ * holds tok. */
+static int http_head_connection_has(const AvantHttpReq *req, const HttpHead *h,
+                                    const char *tok, size_t tl) {
+  size_t i;
+  if (h->hs.connection < 0) {
+    return 0;
+  }
+  if (token_list_has(req->headers[h->hs.connection].value,
+                     req->headers[h->hs.connection].value_len, tok, tl)) {
+    return 1;
+  }
+  if (!h->hs.connection_more) {
+    return 0;
+  }
+  for (i = (size_t)h->hs.connection + 1; i < req->num_headers; i++) {
+    if (ascii_ieq(req->headers[i].name, req->headers[i].name_len, "Connection", 10) &&
+        token_list_has(req->headers[i].value, req->headers[i].value_len, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Whether the connection stays open after the answer: HTTP/1.1's default
+ * or 1.0's, then the Connection list's close or keep-alive (close wins).
+ * A later minor version (HTTP/1.2 to 1.9) is read as 1.1, the highest
+ * this server knows (RFC 9110 2.5): it was read as 1.0, closed after the
+ * answer.
+ * The list is read by its tokens, from every Connection line: a value
+ * was searched for the words, so "Connection: closed" closed, and a
+ * second line was not read, so a close in it was missed. */
+static inline __attribute__((always_inline)) int
+http_head_keep_alive(const AvantHttpReq *req, const HttpHead *h) {
+  int keep_alive = h->minor_version >= 1;
+  if (h->hs.connection >= 0) {
+    if (http_head_connection_has(req, h, "close", 5)) {
+      keep_alive = 0;
+    } else if (http_head_connection_has(req, h, "keep-alive", 10)) {
+      keep_alive = 1;
+    }
+  }
+  return keep_alive;
+}
+
+/* WebSocket upgrade: a request whose Upgrade list names websocket must
+ * be a well-formed RFC 6455 handshake (GET, HTTP/1.1, upgrade in its
+ * Connection list, version 13, a valid key) or it is answered 400.
+ * 0: not an upgrade; 1: a well-formed handshake; -1: a malformed one. */
+static inline __attribute__((always_inline)) int
+http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
+  const HeadScan *hs = &h->hs;
+  int ok = 1;
+  if (hs->upgrade < 0 ||
+      !token_list_has(req->headers[hs->upgrade].value, req->headers[hs->upgrade].value_len, "websocket", 9)) {
+    return 0;
+  }
+  if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
+  if (h->minor_version < 1) { ok = 0; }
+  if (!http_head_connection_has(req, h, "upgrade", 7)) {
+    ok = 0;
+  }
+  if (hs->ws_version < 0 ||
+      !ascii_ieq(req->headers[hs->ws_version].value, req->headers[hs->ws_version].value_len, "13", 2)) {
+    ok = 0;
+  }
+  if (hs->ws_key < 0 ||
+      !ws_key_valid(req->headers[hs->ws_key].value, req->headers[hs->ws_key].value_len)) {
+    ok = 0;
+  }
+  return ok ? 1 : -1;
+}
 
 /* Appends n bytes to the connection's input buffer (grown from 8 KiB);
  * 0 when memory ran out. */
@@ -3012,28 +3736,20 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     }
     const char *at = in + off;
     size_t len = in_len - off;
-    int minor_version = 0;
-    int pret;
-    long content_length = 0;
-    int has_cl = 0;
+    int st;
     int keep_alive;
     int trapped;
     size_t total;
-    size_t hi;
-    int hosts = 0;
-    HeadScan hs = {-1, -1, -1, -1, -1, -1};
+    HttpHead head;
     AvantHttpReq req;
 
     if (len == 0) {
       break;
     }
-    req.num_headers = HTTP_MAX_HEADERS;
-    pret = phr_parse_request(at, len, &req.method, &req.method_len, &req.target,
-                             &req.target_len, &minor_version, req.headers,
-                             &req.num_headers, 0);
-    if (pret == -2) {
-      if (len > HTTP_MAX_HEADER_BLOCK) {
-        send_error(conn, s, 400);
+    st = http_head_parse(at, len, &req, &head);
+    if (st != 0) {
+      if (st != HTTP_HEAD_PARTIAL) {
+        send_error(conn, s, st);
       } else if (!conn->head_at) {
         /* A head in parts: it has the head timeout from now (the
          * idle timeout restarted at every byte, so a client sending a
@@ -3043,110 +3759,24 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       }
       break;
     }
-    if (pret < 0) {
-      send_error(conn, s, 400);
-      break;
-    }
-    /* One pass over the header lines. Every Content-Length line is
-     * read, not the first only: lines that disagree, or one continued on
-     * a folded line, give two readings of where the body ends, and a
-     * proxy in front may take the other one (request smuggling). RFC
-     * 9112 6.3: 400 and close. Every repeat is refused too, identical or
-     * not (the owner's choice; nginx does the same): two lines "5" and
-     * one line "5, 5" are the same list (RFC 9110 5.3), and a list in one
-     * line is not a number here, so both spellings are 400. The same
-     * pass counts the Host lines: RFC 9112 3.2 has a server answer 400 to
-     * an HTTP/1.1 request without one and to any request with two
-     * (identical or not), and a Host continued on a folded line is an
-     * invalid value, as is one that is not uri-host [ ":" port ]; a
-     * request that names two hosts is read one way here and maybe the
-     * other way by a proxy or a virtual-host router in front. */
-    for (hi = 0; hi < req.num_headers; hi++) {
-      const char *nm = req.headers[hi].name;
-      size_t nl = req.headers[hi].name_len;
-      if (!nm) {
-        continue;
-      }
-      switch (nl) {
-        case 4:
-          if (ascii_ieq(nm, nl, "Host", 4)) {
-            if (++hosts > 1 || (hi + 1 < req.num_headers && !req.headers[hi + 1].name) ||
-                !http_host_valid(req.headers[hi].value, req.headers[hi].value_len)) {
-              send_error(conn, s, 400);
-              goto done;
-            }
-          }
-          break;
-        case 6:
-          if (hs.expect < 0 && ascii_ieq(nm, nl, "Expect", 6)) {
-            hs.expect = (int)hi;
-          }
-          break;
-        case 7:
-          if (hs.upgrade < 0 && ascii_ieq(nm, nl, "Upgrade", 7)) {
-            hs.upgrade = (int)hi;
-          }
-          break;
-        case 10:
-          if (hs.connection < 0 && ascii_ieq(nm, nl, "Connection", 10)) {
-            hs.connection = (int)hi;
-          }
-          break;
-        case 14:
-          if (ascii_ieq(nm, nl, "Content-Length", 14)) {
-            long one = 0;
-            if ((hi + 1 < req.num_headers && !req.headers[hi + 1].name) ||
-                !parse_content_length(req.headers[hi].value, req.headers[hi].value_len, &one) ||
-                has_cl) {
-              send_error(conn, s, 400);
-              goto done;
-            }
-            content_length = one;
-            has_cl = 1;
-          }
-          break;
-        case 17:
-          if (hs.te < 0 && ascii_ieq(nm, nl, "Transfer-Encoding", 17)) {
-            hs.te = (int)hi;
-          } else if (hs.ws_key < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
-            hs.ws_key = (int)hi;
-          }
-          break;
-        case 21:
-          if (hs.ws_version < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
-            hs.ws_version = (int)hi;
-          }
-          break;
-        default:
-          break;
-      }
-    }
-    if (hs.te >= 0) {
-      send_error(conn, s, 411);
-      break;
-    }
-    if (hosts == 0 && minor_version >= 1) {
-      send_error(conn, s, 400);
-      break;
-    }
     if (__builtin_expect(__atomic_load_n(&srv->over_mem, __ATOMIC_RELAXED), 0)) {
       /* The process is past its memory ceiling: new requests are shed
        * until the sweep reads it under again. */
       send_error(conn, s, 503);
       break;
     }
-    if (has_cl && content_length > srv->max_body) {
+    if (head.has_cl && head.content_length > srv->max_body) {
       send_error(conn, s, 413);
       break;
     }
-    total = (size_t)pret + (size_t)(has_cl ? content_length : 0);
+    total = (size_t)head.pret + (size_t)(head.has_cl ? head.content_length : 0);
     if (len < total) {
       /* The head is complete; the body waits for bytes, which must
        * come at the minimum rate once its grace has passed. The requests
        * before it leave the buffer first, so the rate is measured on
        * this one's bytes. */
-      int wants_continue = hs.expect >= 0 &&
-                           ascii_ieq(req.headers[hs.expect].value, req.headers[hs.expect].value_len,
+      int wants_continue = head.hs.expect >= 0 &&
+                           ascii_ieq(req.headers[head.hs.expect].value, req.headers[head.hs.expect].value_len,
                                      "100-continue", 12);
       conn->head_at = 0;
       if (!conn_keep_rest(conn, s, in, in_len, off, ext)) {
@@ -3159,13 +3789,13 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
         /* The body takes its length from the server's budget while it
          * waits (a body that arrives with its head takes none). */
         if (srv->body_budget &&
-            __atomic_add_fetch(&srv->body_held, content_length, __ATOMIC_RELAXED) >
+            __atomic_add_fetch(&srv->body_held, head.content_length, __ATOMIC_RELAXED) >
                 srv->body_budget) {
-          __atomic_sub_fetch(&srv->body_held, content_length, __ATOMIC_RELAXED);
+          __atomic_sub_fetch(&srv->body_held, head.content_length, __ATOMIC_RELAXED);
           send_error(conn, s, 503);
           break;
         }
-        conn->budget = srv->body_budget ? content_length : 0;
+        conn->budget = srv->body_budget ? head.content_length : 0;
         conn->body_at = http_now_ms();
         conn->body_from = conn->len;
         conn_watch(conn, s);
@@ -3180,49 +3810,24 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     if (conn->head_at | conn->body_at) {
       conn_wait_end(conn, s);
     }
-    keep_alive = minor_version == 1;
-    if (hs.connection >= 0) {
-      const char *v = req.headers[hs.connection].value;
-      size_t vl = req.headers[hs.connection].value_len;
-      if (ascii_ieq_contains(v, vl, "close")) {
-        keep_alive = 0;
-      } else if (ascii_ieq_contains(v, vl, "keep-alive")) {
-        keep_alive = 1;
-      }
-    }
+    keep_alive = http_head_keep_alive(&req, &head);
     req.is_ws = 0;
-    /* WebSocket upgrade: a request carrying an Upgrade header
-     * must be a well-formed RFC 6455 handshake or it is answered 400
-     * here; a well-formed one is flagged for the Avant dispatch, which
-     * decides from its route table whether to upgrade. */
-    if (hs.upgrade >= 0 &&
-        ascii_ieq_contains(req.headers[hs.upgrade].value, req.headers[hs.upgrade].value_len, "websocket")) {
-      int ok = 1;
-      if (req.method_len != 3 || memcmp(req.method, "GET", 3) != 0) { ok = 0; }
-      if (minor_version != 1) { ok = 0; }
-      if (hs.connection < 0 ||
-          !ascii_ieq_contains(req.headers[hs.connection].value, req.headers[hs.connection].value_len, "upgrade")) {
-        ok = 0;
-      }
-      if (hs.ws_version < 0 ||
-          !ascii_ieq(req.headers[hs.ws_version].value, req.headers[hs.ws_version].value_len, "13", 2)) {
-        ok = 0;
-      }
-      if (hs.ws_key < 0 ||
-          !ws_key_valid(req.headers[hs.ws_key].value, req.headers[hs.ws_key].value_len)) {
-        ok = 0;
-      }
-      if (!ok) {
+    /* A well-formed WebSocket handshake is flagged for the Avant
+     * dispatch, which decides from its route table whether to
+     * upgrade; a malformed one is answered 400 here. */
+    st = http_head_upgrade(&req, &head);
+    if (st != 0) {
+      if (st < 0) {
         send_error(conn, s, 400);
         break;
       }
       {
         /* The key for the upgrade primitive. */
-        size_t kl = req.headers[hs.ws_key].value_len;
+        size_t kl = req.headers[head.hs.ws_key].value_len;
         if (kl > sizeof(req.ws_key) - 1) {
           kl = sizeof(req.ws_key) - 1;
         }
-        memcpy(req.ws_key, req.headers[hs.ws_key].value, kl);
+        memcpy(req.ws_key, req.headers[head.hs.ws_key].value, kl);
         req.ws_key[kl] = 0;
         req.is_ws = 1;
       }
@@ -3231,10 +3836,10 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     req.conn = conn;
     req.sock = s;
     req.base = at;
-    req.body = at + pret;
-    req.body_len = (size_t)(has_cl ? content_length : 0);
+    req.body = at + head.pret;
+    req.body_len = (size_t)(head.has_cl ? head.content_length : 0);
     req.keep_alive = keep_alive;
-    req.minor_version = minor_version;
+    req.minor_version = head.minor_version;
     req.upgraded = 0;
     req.responded = 0;
     req.ws_conn = NULL;
@@ -3329,7 +3934,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       write_response(conn, s, 500, NULL, 0, "Content-Type: text/plain\r\n",
                      "Internal Server Error", strlen("Internal Server Error"),
                      !keep_alive ? "close"
-                                 : minor_version == 0 ? "keep-alive" : NULL);
+                                 : head.minor_version == 0 ? "keep-alive" : NULL);
     }
     conn->corking = 0;
     if (req.upgraded) {
@@ -3339,7 +3944,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       if (in_avant) {
         leave_avant();
       }
-      if (!conn_keep_rest(conn, s, in, in_len, off + (size_t)pret, ext)) {
+      if (!conn_keep_rest(conn, s, in, in_len, off + (size_t)head.pret, ext)) {
         return;
       }
       if (conn->len > 0) {
@@ -3360,7 +3965,6 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     off += total;
     conn->sent_continue = 0;
   }
-done:
   if (in_avant) {
     leave_avant();
   }
@@ -3389,7 +3993,7 @@ static void conn_flush(Conn *conn, struct us_socket_t *s) {
                                conn->srv->ws_write_chunk);
     if (conn->out_off > before) {
       /* The client took queued bytes: it is not stalled. */
-      idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+      conn_read_arm(conn, s);
     }
     if (!done) {
       /* us_socket_write polls for readable again; this connection is
@@ -3454,14 +4058,14 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
     HttpReply **link;
     for (link = &g_replies; *link; link = &(*link)->next) {
       if (*link == r) {
-        *link = r->next;
+        __atomic_store_n(link, r->next, __ATOMIC_RELAXED);
         break;
       }
     }
   }
   pthread_mutex_unlock(&g_reply_mu);
   conn->reply = NULL;
-  keep = r->keep_alive && !conn->srv->closing && !conn->answered && (!conn->peer_ended || conn->len > 0);
+  keep = r->keep_alive && !__atomic_load_n(&conn->srv->closing, __ATOMIC_RELAXED) && !conn->answered && (!conn->peer_ended || conn->len > 0);
   if (!keep) {
     conn_header = "close";
   } else if (r->minor_version == 0) {
@@ -3476,7 +4080,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
   if (us_socket_is_closed(0, s)) {
     return;
   }
-  idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+  conn_read_arm(conn, s);
   if (!keep) {
     if (conn->peer_ended && !conn_out_pending(conn)) {
       us_socket_shutdown(0, s);
@@ -3571,6 +4175,7 @@ static int http_too_slow(size_t got, int64_t ms, uint32_t rate) {
 static void conn_request_timeout(Conn *conn, struct us_socket_t *s) {
   send_error(conn, s, 408);
   if (!us_socket_is_closed(0, s)) {
+    conn->kread = 0;
     us_socket_timeout(0, s, 1);
   }
 }
@@ -3585,7 +4190,8 @@ static void conn_request_timeout(Conn *conn, struct us_socket_t *s) {
  * since the start would not do: the kernel takes megabytes of an answer
  * at once, and that burst would cover a client that then reads nothing
  * for hours. */
-static void loop_sweep(struct us_timer_t *t) {
+static void loop_sweep(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   HttpLoop *hl = *(HttpLoop **)us_timer_ext(t);
   AvantHttpServer *srv = hl->srv;
   int64_t now = http_now_ms();
@@ -3593,9 +4199,13 @@ static void loop_sweep(struct us_timer_t *t) {
   if (hl->accept_paused) {
     /* A connection could not be accepted for want of descriptors: try
      * again now, at most once a sweep. */
+    int k;
     hl->accept_paused = 0;
     if (hl->listen) {
       us_poll_change(&hl->listen->s.p, hl->loop, LIBUS_SOCKET_READABLE);
+    }
+    for (k = 0; k < hl->nmore; k++) {
+      us_poll_change(&hl->more[k]->s.p, hl->loop, LIBUS_SOCKET_READABLE);
     }
   }
   if (srv->mem_ceiling > 0 && hl == &srv->loops[0]) {
@@ -3662,12 +4272,23 @@ static void loop_sweep(struct us_timer_t *t) {
       }
     } else if (conn->out_at && srv->rate &&
                now - conn->out_at >= (int64_t)srv->grace_ms) {
-      if (http_too_slow(conn->out_off - conn->out_from, now - conn->out_at,
-                        srv->rate)) {
+      /* What left in the window: the tail's bytes the socket took, or,
+       * when more, the bytes the client acknowledged, so a client taking
+       * megabytes the kernel holds is not read as stalled while the
+       * tail waits for room. */
+      size_t moved = conn->out_off - conn->out_from;
+      uint64_t acked = 0;
+      int ok = conn_acked(s, &acked);
+      if (ok && conn->out_acked_ok && acked > conn->out_acked && acked - conn->out_acked > (uint64_t)moved) {
+        moved = (size_t)(acked - conn->out_acked);
+      }
+      if (http_too_slow(moved, now - conn->out_at, srv->rate)) {
         us_socket_close(0, s, 0, NULL);
       } else {
         conn->out_at = now;
         conn->out_from = conn->out_off;
+        conn->out_acked = acked;
+        conn->out_acked_ok = ok;
       }
     }
     node = next;
@@ -3725,8 +4346,13 @@ static ConnNode *loop_longest_idle(HttpLoop *hl, ConnNode *except) {
   for (node = hl->conns_head; node; node = node->next) {
     Conn *c = &node->conn;
     unsigned left;
-    if (node == except || c->ws || c->answered || c->len || node->watched ||
-        conn_out_pending(c) || us_socket_is_closed(0, node->sock)) {
+    /* A connection whose request waits for a task's answer (reply) is
+     * not idle: its idle timeout is off, which read as "due now" and
+     * ranked it first, so the request in progress was dropped while idle
+     * keep-alive connections stayed. */
+    if (node == except || c->ws || c->answered || c->len || c->reply ||
+        node->watched || conn_out_pending(c) ||
+        us_socket_is_closed(0, node->sock)) {
       continue;
     }
     if (hl->srv->idle_mins) {
@@ -3790,7 +4416,25 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
   }
   if (!conn->ws) {
     /* Request bytes arrived: the idle timeout starts again. */
+    conn->kread = 0;
     idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+  } else if (__builtin_expect(conn->ws->dead, 0)) {
+    /* The connection has failed, or the peer's close frame has come:
+     * nothing after it is read (RFC 6455 5.5.1, 7.1.7). Every byte was
+     * kept in the connection's buffer, unread and with no bound (the
+     * message limit among the bypassed), and each read started the idle
+     * timeout again, so a peer that went on sending held the connection
+     * and grew the server's memory by all it sent. The bytes are dropped
+     * and the connection is closed at the next timeout tick (at most
+     * 4 s) unless the peer closes first: the close frame has its chance
+     * to leave, and a peer that neither reads nor closes holds nothing
+     * for long. */
+    if (!conn->ws->drop_armed) {
+      conn->ws->drop_armed = 1;
+      us_socket_long_timeout(0, s, 0);
+      us_socket_timeout(0, s, 1);
+    }
+    return s;
   } else {
     /* The peer is alive: its idle timeout starts again, a ping sent is
      * answered (by this or anything else). */
@@ -3847,7 +4491,7 @@ static struct us_socket_t *srv_on_close(struct us_socket_t *s, int code,
                        : ws->close_received  ? ws->received_code
                                              : 1006;
       ws->event_dispatched = 1;
-      ws->dead = 1;
+      ws_set_dead(ws);
       ws_dispatch_event(ws, 2, 0, NULL, 0, close_code, NULL, 0);
     }
     pthread_mutex_lock(&g_ws_mu);
@@ -3930,7 +4574,57 @@ static struct us_socket_t *srv_on_end(struct us_socket_t *s) {
   return us_socket_close(0, s, 0, NULL);
 }
 
-/* An HTTP connection's idle timeout closes it. A WebSocket connection
+/* One tick of the idle clock after an answer (conn_read_arm): 1 when
+ * the connection stays, 0 when its idle timeout has passed. The idle
+ * timeout is `ticks` uSockets ticks (idle_limit's count, the one the
+ * plain clock closes at). Each tick reads the kernel's count of the
+ * bytes the client has acknowledged (TCP_INFO's bytes_acked, which only
+ * grows) and whether the kernel still holds answer bytes (SIOCOUTQ);
+ * the first tick's reading is the baseline. A reading that sees the
+ * count moved starts the count of ticks again at 1 (the client took
+ * bytes since the last reading, so at most a tick ago); a connection is
+ * closed when the count reaches `ticks`, so it has taken nothing for at
+ * least ticks - 1 ticks, which is the idle timeout: a client that stopped
+ * reading is closed at its timeout, the tick the plain clock would close
+ * it, and one still taking its answer is kept. Once the kernel and the
+ * server hold nothing for it, the plain clock runs what is left of the
+ * timeout, so a client that took its last byte is idle from then on, not
+ * from the last reading. A socket whose count cannot be read (not TCP)
+ * is read as not moving. */
+static __attribute__((noinline, cold)) int conn_idle_reading(Conn *conn, struct us_socket_t *s) {
+  AvantHttpServer *srv = conn->srv;
+  uint32_t ticks = srv->idle_secs ? srv->idle_secs / 4 : srv->idle_mins * 15;
+  int fd = (int)(intptr_t)us_socket_get_native_handle(0, s);
+  int queued = 0;
+  int moved = 0;
+  uint64_t acked;
+  if (ioctl(fd, SIOCOUTQ, &queued) != 0) {
+    queued = 0;
+  }
+  if (conn_acked(s, &acked)) {
+    moved = conn->kticks > 0 && acked != conn->kacked;
+    conn->kacked = acked;
+  }
+  conn->kticks = moved ? 1 : conn->kticks + 1;
+  if (conn->kticks >= ticks) {
+    conn->kread = 0;
+    return 0;
+  }
+  if (queued > 0 || conn_out_pending(conn)) {
+    us_socket_timeout(0, s, 4);
+    return 1;
+  }
+  conn->kread = 0;
+  if (srv->idle_mins) {
+    us_socket_long_timeout(0, s, (ticks - conn->kticks + 14) / 15);
+  } else {
+    us_socket_timeout(0, s, (ticks - conn->kticks) * 4);
+  }
+  return 1;
+}
+
+/* An HTTP connection's idle timeout closes it (after an answer, the
+ * clock's ticks decide: conn_idle_reading). A WebSocket connection
  * that has received nothing for its idle timeout is pinged first (a
  * pong, or anything else that arrives, starts the timeout again); when
  * it passes again with nothing received, or the connection is closing,
@@ -3944,6 +4638,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && node->conn.kread && conn_idle_reading(&node->conn, s)) {
     return s;
   }
   return us_socket_close(0, s, 0, NULL);
@@ -3961,14 +4658,15 @@ static struct us_socket_t *srv_on_writable(struct us_socket_t *s) {
 
 static void timers_stop(AvantHttpServer *srv);
 
-static void srv_on_wakeup(struct us_loop_t *loop) {
+static void srv_on_wakeup(struct us_internal_callback_t *cb) {
+  struct us_loop_t *loop = (struct us_loop_t *)cb;
   HttpLoop *hl = *(HttpLoop **)us_loop_ext(loop);
   if (!hl) {
     return;
   }
   /* A task answered a reply of this loop's (HttpReply.send). */
   loop_replies(hl, 0);
-  if (!hl->srv->closing) {
+  if (!__atomic_load_n(&hl->srv->closing, __ATOMIC_RELAXED)) {
     /* A cross-thread WebSocket send queued frames and woke the loop, or
      * a frame was cut (ws_cut): that connection is closed. */
     ConnNode *node = hl->conns_head;
@@ -3983,10 +4681,7 @@ static void srv_on_wakeup(struct us_loop_t *loop) {
     }
     return;
   }
-  if (hl->listen) {
-    us_listen_socket_close(0, hl->listen);
-    hl->listen = NULL;
-  }
+  loop_listens_close(hl);
   if (hl == &hl->srv->loops[0]) {
     /* The program's timers stop with the server: disarmed here and
      * closed at teardown, after the loop has ended. Closing one inside
@@ -4011,12 +4706,9 @@ static void srv_on_wakeup(struct us_loop_t *loop) {
       ConnNode *next = node->next;
       if (node->conn.ws && !node->conn.ws->close_sent) {
         unsigned char payload[2];
-        node->conn.ws->close_sent = 1;
-        node->conn.ws->shutdown_after_flush = 1;
         payload[0] = (unsigned char)(1001 >> 8);
         payload[1] = (unsigned char)1001;
-        ws_send_frame(node->conn.ws, 8, (const char *)payload, 2);
-        ws_flush(node->conn.ws);
+        ws_close_from_owner(node->conn.ws, payload, 2);
         node->conn.answered = 1;
       } else if (node->conn.ws) {
         node->conn.answered = 1;
@@ -4040,36 +4732,117 @@ static void srv_on_wakeup(struct us_loop_t *loop) {
   }
 }
 
-/* A program's timer fired (Server.every): its handler runs as a
- * handler does, in a recovery point (a trap is printed and the server
- * goes on), unless the server is closing. */
-static void timer_fire(struct us_timer_t *t) {
-  HttpTimer *ht = *(HttpTimer **)us_timer_ext(t);
-  AvantHttpServer *srv = ht->srv;
-  if (srv->closing || !srv->timer_dispatch || !srv->state) {
+/* The program timers' clock: monotonic, in nanoseconds. */
+static int64_t timers_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void timers_fire(struct us_internal_callback_t *cb);
+
+/* Arms the server's program timer, one-shot, to the earliest deadline
+ * (a due timer runs at the loop's next turn). To the nanosecond through
+ * the timer's own descriptor: uSockets' us_timer_set counts whole
+ * milliseconds, and a delay rounded up to one at every firing made a
+ * timer late by a little more each period until it skipped one (a 1 ms
+ * timer lost about one run in ten). */
+static void timers_arm(AvantHttpServer *srv, int64_t now) {
+  int64_t first = INT64_MAX;
+  int64_t wait;
+  int i;
+  if (!srv->ptimer || srv->ntimers == 0) {
     return;
   }
-  enter_avant();
-  (void)avant_task_recover_call(srv->timer_dispatch, srv->state, ht);
-  leave_avant();
+  for (i = 0; i < srv->ntimers; i++) {
+    if (srv->timers[i].next_ns < first) {
+      first = srv->timers[i].next_ns;
+    }
+  }
+#ifdef LIBUS_USE_EPOLL
+  {
+    struct itimerspec ts;
+    wait = first > now ? first - now : 1000;
+    memset(&ts, 0, sizeof ts);
+    ts.it_value.tv_sec = (time_t)(wait / 1000000000);
+    ts.it_value.tv_nsec = (long)(wait % 1000000000);
+    timerfd_settime(us_poll_fd((struct us_poll_t *)srv->ptimer), 0, &ts, NULL);
+  }
+#else
+  wait = first > now ? (first - now + 999999) / 1000000 : 1;
+  if (wait < 1) {
+    wait = 1;
+  }
+  if (wait > INT32_MAX) {
+    wait = INT32_MAX;
+  }
+  us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), (int)wait, 0);
+#endif
+}
+
+/* The server's program timer fired: every program timer whose deadline
+ * has come runs its handler, in their index order (Server.every's
+ * order), each as a handler runs, in a recovery point (a trap is printed
+ * and the server goes on), unless the server is closing. Then each one
+ * that ran moves its deadline on from its previous one by whole periods
+ * to the first past now: the period does not drift with the loop's
+ * lateness or the handlers' time, and periods missed meanwhile are
+ * skipped, not run in a burst. The timer is armed again to the earliest
+ * deadline. Nothing is allocated. */
+static void timers_fire(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
+  AvantHttpServer *srv = *(AvantHttpServer **)us_timer_ext(t);
+  int64_t now;
+  int i;
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED) || !srv->timer_dispatch || !srv->state) {
+    return;
+  }
+  now = timers_now_ns();
+  for (i = 0; i < srv->ntimers; i++) {
+    HttpTimer *ht = &srv->timers[i];
+    if (ht->next_ns > now) {
+      continue;
+    }
+    if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
+      /* A handler closed the server: no other runs, and the timer is
+       * not armed again. */
+      return;
+    }
+    ht->ran = 1;
+    enter_avant();
+    (void)avant_task_recover_call(srv->timer_dispatch, srv->state, ht);
+    leave_avant();
+  }
+  now = timers_now_ns();
+  for (i = 0; i < srv->ntimers; i++) {
+    HttpTimer *ht = &srv->timers[i];
+    if (ht->ran) {
+      int64_t at = ht->next_ns;
+      int64_t period = (int64_t)ht->ms * 1000000;
+      ht->ran = 0;
+      at += period;
+      if (at <= now) {
+        at += ((now - at) / period + 1) * period;
+      }
+      ht->next_ns = at;
+    }
+  }
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
+    return;
+  }
+  timers_arm(srv, now);
 }
 
 static void timers_stop(AvantHttpServer *srv) {
-  int i;
-  for (i = 0; i < srv->ntimers; i++) {
-    if (srv->timers[i].t) {
-      us_timer_set(srv->timers[i].t, timer_fire, 0, 0);
-    }
+  if (srv->ptimer) {
+    us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), 0, 0);
   }
 }
 
 static void timers_close(AvantHttpServer *srv) {
-  int i;
-  for (i = 0; i < srv->ntimers; i++) {
-    if (srv->timers[i].t) {
-      us_timer_close(srv->timers[i].t);
-      srv->timers[i].t = NULL;
-    }
+  if (srv->ptimer) {
+    us_timer_close(srv->ptimer);
+    srv->ptimer = NULL;
   }
 }
 
@@ -4078,23 +4851,25 @@ avant_int avant_http_timer_index(void *evp) {
 }
 
 /* Server.every: a timer of `ms` milliseconds (1 or more, checked by
- * std.http), started when serve starts; its index. */
-avant_int avant_http_add_timer(void *srvp, avant_int ms) {
+ * std.http), started when serve starts. It is a record in the server's
+ * list, run by the server's one program timer (timers_fire), so it needs
+ * no descriptor and cannot fail but for memory, which traps. */
+void avant_http_add_timer(void *srvp, avant_int ms) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   HttpTimer *next;
   if (!srv) {
-    return -1;
+    return;
   }
   next = (HttpTimer *)realloc(srv->timers, sizeof(HttpTimer) * (size_t)(srv->ntimers + 1));
   if (!next) {
     avant_trap_text("out of memory adding a timer to the server");
   }
   srv->timers = next;
-  next[srv->ntimers].srv = srv;
   next[srv->ntimers].ms = ms > INT32_MAX ? INT32_MAX : (uint32_t)ms;
   next[srv->ntimers].index = srv->ntimers;
-  next[srv->ntimers].t = NULL;
-  return srv->ntimers++;
+  next[srv->ntimers].next_ns = 0;
+  next[srv->ntimers].ran = 0;
+  srv->ntimers++;
 }
 
 static void srv_pre(struct us_loop_t *loop) {
@@ -4178,9 +4953,16 @@ static void loop_teardown(HttpLoop *hl) {
     us_timer_close(hl->sweep);
     hl->sweep = NULL;
   }
-  if (hl->listen) {
-    us_listen_socket_close(0, hl->listen);
-    hl->listen = NULL;
+  loop_listens_close(hl);
+  free(hl->more);
+  hl->more = NULL;
+  if (hl->loop) {
+    /* A closed listening socket waits on the loop's close list for the
+     * end of the loop's turn (uSockets frees it there: it may be inside
+     * its accept loop); the loop has ended or never ran, so no turn
+     * comes, and each loop of a stopped server kept its socket. Freed
+     * here, before the context and the loop it names. */
+    us_internal_free_closed_sockets(hl->loop);
   }
   if (hl->ctx) {
     us_socket_context_free(0, hl->ctx);
@@ -4238,7 +5020,7 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
                        int32_t port) {
   struct us_socket_context_options_t options;
   hl->srv = srv;
-  hl->loop = us_create_loop(0, srv_on_wakeup, srv_pre, srv_post,
+  hl->loop = us_create_loop(0, US_LOOP_CB(srv_on_wakeup), srv_pre, srv_post,
                             (unsigned int)sizeof(HttpLoop *));
   if (!hl->loop) {
     return 1;
@@ -4270,39 +5052,17 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
     return 1;
   }
   *(HttpLoop **)us_timer_ext(hl->sweep) = hl;
-  return 0;
-}
-
-/* Picks a free loopback port for an ephemeral (0) request: the
- * vendored listen path enables SO_REUSEPORT only for a non-zero
- * port, so every loop must bind a concrete port for all of them to
- * share it. The probe socket is closed before the loops bind; the
- * race window is the usual one for port 0. */
-static int32_t pick_ephemeral_port(const char *host) {
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in addr;
-  socklen_t len = sizeof(addr);
-  int32_t port = 0;
-  if (fd < 0) {
-    return 0;
-  }
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = 0;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (strcmp(host, "127.0.0.1") != 0 && strcmp(host, "localhost") != 0) {
-    struct in_addr ia;
-    _Static_assert(sizeof ia == 4, "an IPv4 address is 4 bytes");
-    if (avant_inet_pton(AF_INET, host, &ia) == 1) {
-      addr.sin_addr = ia;
+  if (hl == &srv->loops[0]) {
+    /* The program's timers' one timer (Server.every), made with the
+     * first loop like its sweep, so `every` needs no descriptor of its
+     * own; it does not keep the loop running either. */
+    srv->ptimer = us_create_timer(hl->loop, 1, (unsigned int)sizeof(AvantHttpServer *));
+    if (!srv->ptimer) {
+      return 1;
     }
+    *(AvantHttpServer **)us_timer_ext(srv->ptimer) = srv;
   }
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-      getsockname(fd, (struct sockaddr *)&addr, &len) == 0) {
-    port = (int32_t)ntohs(addr.sin_port);
-  }
-  close(fd);
-  return port;
+  return 0;
 }
 
 /* The memory limit of the container the process runs in: the smallest
@@ -4378,13 +5138,6 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     set_status(1);
     return NULL;
   }
-  if (port == 0) {
-    port = pick_ephemeral_port(host);
-    if (port == 0) {
-      set_status(1);
-      return NULL;
-    }
-  }
   n = loops > 0 ? (int)loops : (int)avant_pool_size_fix();
   if (n < 1) {
     n = 1;
@@ -4414,7 +5167,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     return NULL;
   }
   srv->nloops = n;
-  if (listen_port_taken(host, (int32_t)port, srv)) {
+  if (port != 0 && listen_port_taken(host, (int32_t)port, srv)) {
     free(srv->loops);
     free(srv);
     set_status(1);
@@ -4459,7 +5212,7 @@ avant_int avant_http_close_by_id(avant_int id) {
     }
   }
   if (srv) {
-    srv->closing = 1;
+    __atomic_store_n(&srv->closing, 1, __ATOMIC_RELAXED);
     for (i = 0; i < srv->nloops; i++) {
       if (srv->loops[i].loop) {
         us_wakeup_loop(srv->loops[i].loop);
@@ -4480,6 +5233,9 @@ avant_int avant_http_port(void *srvp) {
  * young blocks while serving (the mature space before),
  * unregister after the loop has drained (no Avant frame is active
  * then). */
+static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead);
+static int loop_adopt_listen(AvantHttpServer *srv, HttpLoop *dead);
+
 static void *loop_thread_main(void *arg) {
   HttpLoop *hl = (HttpLoop *)arg;
   avant_gc_register_thread();
@@ -4502,11 +5258,12 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                            void *timer_cb) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   int i;
+  int served_given;
   if (!srv || !srv->loops || srv->nloops < 1) {
     set_status(1);
     return 1;
   }
-  if (srv->closing) {
+  if (__atomic_load_n(&srv->closing, __ATOMIC_RELAXED)) {
     /* A closer stopped it before it served: std.http releases it. */
     return 2;
   }
@@ -4519,13 +5276,18 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   srv->ws_dispatch = (AvantHttpDispatch)ws_cb;
   srv->timer_dispatch = (AvantHttpDispatch)timer_cb;
   srv->running = 1;
-  for (i = 0; i < srv->ntimers; i++) {
-    HttpTimer *ht = &srv->timers[i];
-    ht->t = us_create_timer(srv->loops[0].loop, 1, (unsigned int)sizeof(HttpTimer *));
-    if (ht->t) {
-      *(HttpTimer **)us_timer_ext(ht->t) = ht;
-      us_timer_set(ht->t, timer_fire, (int)ht->ms, (int)ht->ms);
+  {
+    /* Each program timer's first deadline is its period from now. The
+     * timer's callback is set and its descriptor polled once here,
+     * disarmed; timers_arm arms it. */
+    int64_t now = timers_now_ns();
+    for (i = 0; i < srv->ntimers; i++) {
+      srv->timers[i].next_ns = now + (int64_t)srv->timers[i].ms * 1000000;
     }
+    if (srv->ptimer && srv->ntimers > 0) {
+      us_timer_set(srv->ptimer, US_TIMER_CB(timers_fire), 0, 0);
+    }
+    timers_arm(srv, now);
   }
   if (srv->mem_ceiling < 0) {
     int64_t limit = http_container_memory();
@@ -4535,8 +5297,9 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     /* The connection limit is capped by the file-descriptor limit: past
      * it accept fails and uSockets polls the listening socket again at
      * once, a busy loop, instead of the limit's eviction. The loops keep
-     * a few descriptors each (epoll, the wakeup, two timers, the listen
-     * socket), and the program keeps 64 for its files and clients. */
+     * a few descriptors each (epoll, the wakeup, two timers and the first
+     * loop's program timer, the listen socket), and the program keeps 64
+     * for its files and clients. */
     struct rlimit rl;
     if (srv->max_conns && getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
         rl.rlim_cur != RLIM_INFINITY) {
@@ -4552,7 +5315,7 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
   {
     int iv = sweep_interval(srv);
     for (i = 0; i < srv->nloops; i++) {
-      us_timer_set(srv->loops[i].sweep, loop_sweep, iv, iv);
+      us_timer_set(srv->loops[i].sweep, US_TIMER_CB(loop_sweep), iv, iv);
     }
   }
   for (i = 1; i < srv->nloops; i++) {
@@ -4560,11 +5323,26 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
                        &srv->loops[i]) == 0) {
       srv->loops[i].spawned = 1;
     } else {
-      /* A loop that could not start still has its listen socket
-       * closed by close/teardown; serving continues on fewer loops. */
+      /* The system refused this loop's thread: its listening socket is
+       * moved to the first loop (loop_adopt_listen), which accepts what
+       * the kernel gives it, its backlog included, and serving continues
+       * on fewer threads. The socket stays open in the port's
+       * SO_REUSEPORT group throughout, so no connection reaching it is
+       * refused or reset. Only when the first loop cannot take it is it
+       * handed over and closed (loop_hand_over). Nothing else touches the
+       * loop: its thread never ran, so a closed socket is freed now. */
+      HttpLoop *hl = &srv->loops[i];
       srv->loops[i].spawned = 0;
+      if (hl->listen && loop_adopt_listen(srv, hl) != 0) {
+        loop_hand_over(srv, hl);
+        us_internal_free_closed_sockets(hl->loop);
+      }
     }
   }
+  /* A task serving gives its pool run back for the whole serve, as a
+   * blocking call does: the handlers this thread runs meanwhile run
+   * outside the pool's count, as every other loop's do. */
+  served_given = avant_task_serve_begin();
   loop_run_native(srv->loops[0].loop);
   cork_release();
   avant_gc_native_begin();
@@ -4575,12 +5353,80 @@ avant_int avant_http_serve(void *srvp, void *state, void *cb, void *ws_cb,
     }
   }
   avant_gc_native_end();
+  avant_task_serve_end(served_given);
   srv->running = 0;
   srv_teardown(srv);
   avant_unpin(state);
   return 0;
 }
 
+
+/* A loop whose thread the system refused: its listening socket, bound
+ * with the others through SO_REUSEPORT and given its share of the port's
+ * connections, is moved to the first loop, on the serving thread before
+ * that loop runs: out of the refused loop's poll set and context, into the
+ * first loop's, where its connections (those already in its backlog too)
+ * are accepted and served as the first loop's own. The socket is never
+ * closed, so the kernel keeps routing to it and no connection is lost.
+ * Returns 1, with the socket where it was, when the first loop cannot take
+ * it (no memory for its list, or the poll set refused it). */
+static int loop_adopt_listen(AvantHttpServer *srv, HttpLoop *dead) {
+  HttpLoop *first = &srv->loops[0];
+  struct us_listen_socket_t *ls = dead->listen;
+  struct us_poll_t *p = (struct us_poll_t *)ls;
+  if (!first->more) {
+    first->more = (struct us_listen_socket_t **)calloc((size_t)srv->nloops, sizeof(*first->more));
+    if (!first->more) {
+      return 1;
+    }
+  }
+  us_poll_stop(p, dead->loop);
+  us_internal_socket_context_unlink_listen_socket(dead->ctx, ls);
+  dead->loop->num_polls--;
+  us_poll_start(p, first->loop, LIBUS_SOCKET_READABLE);
+#ifdef LIBUS_USE_EPOLL
+  {
+    /* us_poll_start does not say whether the poll set took the socket: a
+     * change of its events fails when it did not. */
+    struct epoll_event ev;
+    ev.events = LIBUS_SOCKET_READABLE;
+    ev.data.ptr = p;
+    if (epoll_ctl(first->loop->fd, EPOLL_CTL_MOD, us_poll_fd(p), &ev) != 0) {
+      us_poll_start(p, dead->loop, LIBUS_SOCKET_READABLE);
+      us_internal_socket_context_link_listen_socket(dead->ctx, ls);
+      dead->loop->num_polls++;
+      return 1;
+    }
+  }
+#endif
+  us_internal_socket_context_link_listen_socket(first->ctx, ls);
+  first->loop->num_polls++;
+  first->more[first->nmore++] = ls;
+  dead->listen = NULL;
+  return 0;
+}
+
+/* A loop whose thread the system refused serves nothing, but its
+ * listening socket, bound with the others through SO_REUSEPORT, took its
+ * share of the connections, which nobody ever accepted: a client's
+ * request waited for good. On the serving thread, before the first loop
+ * runs: the connections already in the socket's backlog are accepted
+ * into the first loop (which serves them as its own), and the socket is
+ * closed, so the kernel routes no more to it (one arriving between the
+ * two is reset, which its client sees). The loop never runs; teardown
+ * frees the closed socket with it. */
+static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead) {
+  struct us_listen_socket_t *ls = dead->listen;
+  int fd = us_poll_fd((struct us_poll_t *)ls);
+  struct bsd_addr_t addr;
+  LIBUS_SOCKET_DESCRIPTOR client;
+  while ((client = bsd_accept_socket(fd, &addr)) != LIBUS_SOCKET_ERROR) {
+    us_adopt_accepted_socket(0, srv->loops[0].ctx, client, (unsigned int)ls->socket_ext_size,
+                             bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
+  }
+  us_listen_socket_close(0, ls);
+  dead->listen = NULL;
+}
 
 /* A limit of Server's setters (std.http), set before serve: which is
  * 1 head_timeout (a, ms), 2 min_rate (a bytes a second, b the grace in
@@ -4776,7 +5622,7 @@ avant_int avant_http_close(void *srvp) {
     return 0;
   }
   if (srv->running) {
-    srv->closing = 1;
+    __atomic_store_n(&srv->closing, 1, __ATOMIC_RELAXED);
     for (i = 0; i < srv->nloops; i++) {
       if (srv->loops[i].loop) {
         us_wakeup_loop(srv->loops[i].loop);
@@ -4816,12 +5662,19 @@ typedef struct WsClient {
   size_t frag_len;
   size_t frag_cap;
   int frag_opcode;
+  size_t max_message; /* the largest message taken (1009 past it) */
   char expected_accept[29];
   int handshake_done;
   int handshake_ok;
   int failed;
+  /* The close code this side failed the connection with (1002, 1007,
+   * 1009, 1011; std.ws's WsClosed.failed), 0 when it did not. */
+  int fail_code;
   int closed;
   int close_sent;
+  /* Loop thread: bytes came after the close or a failure and the
+   * socket's timeout was armed to close it (ws_client_take). */
+  int drop_armed;
   int close_code;
   /* The peer's close frame arrived (std.ws's WsClosed.clean), with its
    * reason's first bytes (a close frame's reason is at most 123). */
@@ -4891,12 +5744,28 @@ static void ws_client_flush(WsClient *c) {
   pthread_mutex_unlock(&c->mu);
 }
 
+/* The masks and the key from getrandom(2): one system call, no
+ * descriptor (each frame opened, read and closed /dev/urandom: three
+ * calls and a FILE). /dev/urandom stays the fallback where the call is
+ * missing, rand() the last. */
 static void ws_client_random(unsigned char *out, size_t n) {
-  FILE *f = fopen("/dev/urandom", "rb");
   size_t got = 0;
-  if (f) {
-    got = fread(out, 1, n, f);
-    fclose(f);
+  while (got < n) {
+    ssize_t r = getrandom(out + got, n - got, 0);
+    if (r > 0) {
+      got += (size_t)r;
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  if (got < n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+      got += fread(out + got, 1, n - got, f);
+      fclose(f);
+    }
   }
   while (got < n) {
     out[got] = (unsigned char)(rand() >> 7);
@@ -4961,114 +5830,222 @@ static WsClient *ws_client_of_socket(struct us_socket_t *s) {
   return *(WsClient **)us_loop_ext(loop);
 }
 
+static int parse_response_head(const char *raw, size_t n, int *status,
+                               struct phr_header *headers,
+                               size_t *num_headers, int *pret);
+
+/* The client's reading of the server's answer to its handshake, at the
+ * start of buf (len bytes): 0 while the head has not all arrived (and is
+ * not past the head limit), 1 when it is a valid acceptance, -1 when it
+ * is not; *head_len is where the frames begin. RFC 6455 4.1 has the
+ * client check the status line's code (101), the Upgrade field
+ * (websocket), the Connection field (upgrade), the Sec-WebSocket-Accept
+ * field (the value of the client's own key), and fail on an extension or
+ * a subprotocol it did not ask for (it asks for none). The client
+ * searched the whole head for " 101 " and for the accept value, so a
+ * head with either inside any line passed. */
+static int ws_client_handshake(const char *buf, size_t len,
+                               const char *expected_accept, size_t *head_len) {
+  int status = 0;
+  struct phr_header headers[HTTP_MAX_HEADERS];
+  size_t num_headers = 0;
+  int pret = 0;
+  size_t i;
+  int upgrade = 0, connection = 0, accepts = 0, accept_ok = 0;
+  size_t want = strlen(expected_accept);
+  if (!parse_response_head(buf, len, &status, headers, &num_headers, &pret)) {
+    if (pret == -2 && len <= HTTP_MAX_HEADER_BLOCK) {
+      return 0;
+    }
+    return -1;
+  }
+  *head_len = (size_t)pret;
+  if (status != 101 || (size_t)pret > HTTP_MAX_HEADER_BLOCK) {
+    return -1;
+  }
+  (void)headers_unfold(headers, &num_headers);
+  for (i = 0; i < num_headers; i++) {
+    const char *nm = headers[i].name;
+    size_t nl = headers[i].name_len;
+    const char *v = headers[i].value;
+    size_t vl = headers[i].value_len;
+    if (ascii_ieq(nm, nl, "Upgrade", 7)) {
+      upgrade |= token_list_has(v, vl, "websocket", 9);
+    } else if (ascii_ieq(nm, nl, "Connection", 10)) {
+      connection |= token_list_has(v, vl, "upgrade", 7);
+    } else if (ascii_ieq(nm, nl, "Sec-WebSocket-Accept", 20)) {
+      accepts++;
+      accept_ok = vl == want && memcmp(v, expected_accept, want) == 0;
+    } else if (ascii_ieq(nm, nl, "Sec-WebSocket-Extensions", 24) ||
+               ascii_ieq(nm, nl, "Sec-WebSocket-Protocol", 22)) {
+      size_t k;
+      for (k = 0; k < vl; k++) {
+        if (!resp_ows(v[k]) && v[k] != ',') {
+          return -1;
+        }
+      }
+    }
+  }
+  return upgrade && connection && accepts == 1 && accept_ok ? 1 : -1;
+}
+
+/* The client fails the connection (RFC 6455 7.1.7): a close frame with
+ * code goes out if none has, and the socket is closed after it; recv then
+ * reads the end (1006: no close frame came). Loop thread. */
+static void ws_client_fail(WsClient *c, int code) {
+  unsigned char payload[2];
+  int send;
+  payload[0] = (unsigned char)(code >> 8);
+  payload[1] = (unsigned char)code;
+  pthread_mutex_lock(&c->mu);
+  send = !c->close_sent;
+  c->close_sent = 1;
+  c->failed = 1;
+  if (!c->fail_code) {
+    c->fail_code = code;
+  }
+  pthread_mutex_unlock(&c->mu);
+  if (send) {
+    ws_client_send_frame(c, 8, (const char *)payload, 2);
+  }
+  if (c->sock && !us_socket_is_closed(0, c->sock)) {
+    ws_client_flush(c);
+    us_socket_close(0, c->sock, 0, NULL);
+  }
+}
+
+/* The client's reading of its buffer on the loop thread. The fields the
+ * caller's thread reads (the handshake's outcome, failed, closed, the
+ * close frame's code and reason, close_sent) are written under the
+ * client's mutex, as the caller reads them: they were written with no
+ * lock, so a reader holding the mutex could miss the change it waited
+ * for. */
 static void ws_client_process(WsClient *c) {
+  if (c->failed || c->close_clean) {
+    /* Nothing more is read once the connection has failed or the
+     * server's close frame has come (RFC 6455 5.5.1: nothing follows it);
+     * the frames after a close were read as messages, and a second
+     * close as another end. */
+    return;
+  }
   for (;;) {
     unsigned char *buf = (unsigned char *)c->buf;
     size_t len = c->len;
     if (!c->handshake_done) {
-      char *end = NULL;
-      size_t i;
-      for (i = 0; i + 3 < len; i++) {
-        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) { end = (char *)buf + i; break; }
-      }
-      if (!end) {
-        if (len > HTTP_MAX_HEADER_BLOCK) { c->failed = 1; }
+      size_t head_len = 0;
+      int hs = ws_client_handshake((const char *)buf, len, c->expected_accept,
+                                   &head_len);
+      if (hs == 0) {
         return;
       }
-      {
-        size_t head_len = (size_t)(end - (char *)buf) + 4;
-        char head[HTTP_MAX_HEADER_BLOCK + 1];
-        size_t hlen = head_len < sizeof(head) - 1 ? head_len : sizeof(head) - 1;
-        memcpy(head, buf, hlen);
-        head[hlen] = 0;
-        if (!strstr(head, " 101 ") && !strstr(head, " 101\r")) {
-          c->failed = 1;
-        } else if (!strstr(head, c->expected_accept)) {
-          c->failed = 1;
-        }
+      if (hs > 0) {
         if (c->len > head_len) {
           memmove(c->buf, c->buf + head_len, c->len - head_len);
         }
         c->len -= head_len;
-        c->handshake_done = 1;
-        c->handshake_ok = c->failed == 0;
-        pthread_mutex_lock(&c->mu);
-        pthread_cond_broadcast(&c->cond);
-        pthread_mutex_unlock(&c->mu);
-        if (c->failed) { return; }
-        continue;
       }
+      pthread_mutex_lock(&c->mu);
+      c->handshake_done = 1;
+      c->handshake_ok = hs > 0;
+      if (hs < 0) {
+        c->failed = 1;
+      }
+      pthread_cond_broadcast(&c->cond);
+      pthread_mutex_unlock(&c->mu);
+      if (hs < 0) { return; }
+      if (c->len == 0) { return; }
+      continue;
     }
-    if (len < 2) { return; }
     {
-      int fin = (buf[0] & 0x80) != 0;
-      int opcode = buf[0] & 0x0f;
-      size_t payload_len = buf[1] & 0x7f;
-      size_t header_len = 2;
+      WsFrame f;
+      int st = ws_frame_next(buf, len, c->frag_opcode, c->frag_len,
+                             c->max_message, 0, &f);
+      int fin = f.fin;
+      int opcode = f.opcode;
+      size_t payload_len = f.payload_len;
       size_t frame_len;
       unsigned char *payload;
-      if (buf[1] & 0x80) { c->failed = 1; c->closed = 1; return; }
-      if (payload_len == 126) {
-        if (len < 4) { return; }
-        payload_len = ((size_t)buf[2] << 8) | buf[3];
-        header_len = 4;
-      } else if (payload_len == 127) {
-        uint64_t v = 0;
-        int j;
-        if (len < 10) { return; }
-        for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
-        if (v > (uint64_t)1 << 62) { c->failed = 1; return; }
-        payload_len = (size_t)v;
-        header_len = 10;
+      if (st != WS_FRAME_WHOLE) {
+        if (st != WS_FRAME_PARTIAL) {
+          ws_client_fail(c, st);
+        }
+        return;
       }
-      frame_len = header_len + payload_len;
-      if (len < frame_len) { return; }
-      payload = buf + header_len;
+      frame_len = f.header_len + payload_len;
+      payload = buf + f.header_len;
       if (opcode == 9) {
         ws_client_send_frame(c, 10, (const char *)payload, payload_len);
+      } else if (opcode == 10) {
+        /* A pong: nothing to do. */
       } else if (opcode == 8) {
-        if (payload_len >= 2) {
-          size_t rl = payload_len - 2 > 123 ? 123 : payload_len - 2;
-          c->close_code = ((int)payload[0] << 8) | payload[1];
-          memcpy(c->close_reason, payload + 2, rl);
-          c->close_reason_len = rl;
-        } else {
-          /* No status in the frame: 1005 (RFC 6455 7.1.5). */
-          c->close_code = 1005;
+        int code;
+        const char *reason;
+        size_t reason_len;
+        int send;
+        st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
+        if (st) {
+          ws_client_fail(c, st);
+          return;
         }
+        pthread_mutex_lock(&c->mu);
+        c->close_code = code;
+        memcpy(c->close_reason, reason, reason_len);
+        c->close_reason_len = reason_len;
         c->close_clean = 1;
-        c->closed = 1;
-        if (!c->close_sent) {
-          c->close_sent = 1;
+        send = !c->close_sent;
+        c->close_sent = 1;
+        pthread_mutex_unlock(&c->mu);
+        /* The close is answered with one (RFC 6455 5.5.1), queued before
+         * the client counts as closed: once closed it queues nothing, and
+         * the answer was set closed first, so it never went out. */
+        if (send) {
           ws_client_send_frame(c, 8, (const char *)payload, payload_len);
         }
+        pthread_mutex_lock(&c->mu);
+        c->closed = 1;
+        pthread_mutex_unlock(&c->mu);
         ws_client_inbox_push(c, 0, 1, NULL, 0);
-      } else if (opcode == 1 || opcode == 2 || opcode == 0) {
-        if (opcode == 0 || !fin) {
-          if (c->frag_len + payload_len > c->frag_cap) {
-            size_t want = c->frag_cap ? c->frag_cap * 2 : 1024;
-            char *next;
-            while (want < c->frag_len + payload_len) { want *= 2; }
-            next = (char *)realloc(c->frag, want);
-            if (!next) { c->failed = 1; return; }
-            c->frag = next;
-            c->frag_cap = want;
-          }
-          if (opcode != 0) { c->frag_opcode = opcode; }
-          if (payload_len > 0) {
-            memcpy(c->frag + c->frag_len, payload, payload_len);
-          }
-          c->frag_len += payload_len;
-          if (fin) {
-            ws_client_inbox_push(c, c->frag_opcode == 1, 0, c->frag,
-                                 c->frag_len);
-            c->frag_len = 0;
-            c->frag_opcode = -1;
-          }
-        } else {
-          ws_client_inbox_push(c, opcode == 1, 0, (const char *)payload,
-                               payload_len);
+        if (c->len > frame_len) {
+          memmove(c->buf, c->buf + frame_len, c->len - frame_len);
         }
+        c->len -= frame_len;
+        return;
+      } else if (opcode == 0 || !fin) {
+        /* A fragment: ws_frame_next has checked that it begins a message
+         * or continues the one begun, and that the message stays within
+         * the limit. */
+        if (c->frag_len + payload_len > c->frag_cap) {
+          size_t want = c->frag_cap ? c->frag_cap * 2 : 1024;
+          char *next;
+          while (want < c->frag_len + payload_len) { want *= 2; }
+          next = (char *)realloc(c->frag, want);
+          if (!next) { ws_client_fail(c, 1011); return; }
+          c->frag = next;
+          c->frag_cap = want;
+        }
+        if (opcode != 0) { c->frag_opcode = opcode; }
+        if (payload_len > 0) {
+          memcpy(c->frag + c->frag_len, payload, payload_len);
+        }
+        c->frag_len += payload_len;
+        if (fin) {
+          if (c->frag_opcode == 1 &&
+              !ws_utf8_valid((const unsigned char *)c->frag, c->frag_len)) {
+            ws_client_fail(c, 1007);
+            return;
+          }
+          ws_client_inbox_push(c, c->frag_opcode == 1, 0, c->frag,
+                               c->frag_len);
+          c->frag_len = 0;
+          c->frag_opcode = -1;
+        }
+      } else {
+        if (opcode == 1 && !ws_utf8_valid(payload, payload_len)) {
+          ws_client_fail(c, 1007);
+          return;
+        }
+        ws_client_inbox_push(c, opcode == 1, 0, (const char *)payload,
+                             payload_len);
       }
       if (c->len > frame_len) {
         memmove(c->buf, c->buf + frame_len, c->len - frame_len);
@@ -5099,21 +6076,48 @@ static struct us_socket_t *ws_client_on_open(struct us_socket_t *s,
   return s;
 }
 
-static struct us_socket_t *ws_client_on_data(struct us_socket_t *s, char *data,
-                                             int length) {
-  WsClient *c = ws_client_of_socket(s);
-  if (c->len + (size_t)length > c->cap) {
+/* Bytes the server sent, appended to the client's buffer and read
+ * (ws_client_on_data; the parser's tests call it on a client with no
+ * socket). */
+static void ws_client_take(WsClient *c, const char *data, size_t length) {
+  if (__builtin_expect(c->failed || c->close_clean, 0)) {
+    /* Nothing after the server's close frame, or after this side failed
+     * the connection, is read (ws_client_process); it was still kept in
+     * the buffer, with no bound, until the program closed the
+     * connection, so a server that went on sending grew the client by
+     * all it sent. Dropped; a server that keeps sending is closed at the
+     * socket's next timeout tick (at most 4 s). */
+    if (c->sock && !c->drop_armed && !us_socket_is_closed(0, c->sock)) {
+      c->drop_armed = 1;
+      us_socket_timeout(0, c->sock, 1);
+    }
+    return;
+  }
+  if (c->len + length > c->cap) {
     size_t want = c->cap ? c->cap : 8192;
     char *next;
-    while (want < c->len + (size_t)length) { want *= 2; }
+    while (want < c->len + length) { want *= 2; }
     next = (char *)realloc(c->buf, want);
-    if (!next) { c->failed = 1; return s; }
+    if (!next) { ws_client_fail(c, 1011); return; }
     c->buf = next;
     c->cap = want;
   }
-  memcpy(c->buf + c->len, data, (size_t)length);
-  c->len += (size_t)length;
+  if (length > 0) {
+    memcpy(c->buf + c->len, data, length);
+  }
+  c->len += length;
   ws_client_process(c);
+  if (__builtin_expect(c->failed || c->close_clean, 0)) {
+    /* What follows the close frame or the failure in this read is
+     * dropped too, as a later read's is: the client ends in the same
+     * state however the bytes were cut into reads. */
+    c->len = 0;
+  }
+}
+
+static struct us_socket_t *ws_client_on_data(struct us_socket_t *s, char *data,
+                                             int length) {
+  ws_client_take(ws_client_of_socket(s), data, (size_t)length);
   return s;
 }
 
@@ -5122,7 +6126,9 @@ static struct us_socket_t *ws_client_on_close(struct us_socket_t *s, int code,
   WsClient *c = ws_client_of_socket(s);
   (void)code;
   (void)reason;
+  pthread_mutex_lock(&c->mu);
   c->closed = 1;
+  pthread_mutex_unlock(&c->mu);
   ws_client_inbox_push(c, 0, 1, NULL, 0);
   return s;
 }
@@ -5151,18 +6157,23 @@ static struct us_socket_t *ws_client_on_connect_error(struct us_socket_t *s,
                                                       int code) {
   WsClient *c = ws_client_of_socket(s);
   (void)code;
+  pthread_mutex_lock(&c->mu);
   c->failed = 1;
   c->closed = 1;
-  pthread_mutex_lock(&c->mu);
   pthread_cond_broadcast(&c->cond);
   pthread_mutex_unlock(&c->mu);
   return us_socket_close(0, s, 0, NULL);
 }
 
-static void ws_client_wakeup(struct us_loop_t *loop) {
+static void ws_client_wakeup(struct us_internal_callback_t *cb) {
+  struct us_loop_t *loop = (struct us_loop_t *)cb;
   WsClient *c = *(WsClient **)us_loop_ext(loop);
+  int want_close;
   if (!c) { return; }
-  if (c->want_close) {
+  pthread_mutex_lock(&c->mu);
+  want_close = c->want_close;
+  pthread_mutex_unlock(&c->mu);
+  if (want_close) {
     if (c->sock && !us_socket_is_closed(0, c->sock)) {
       ws_client_flush(c);
       us_socket_close(0, c->sock, 0, NULL);
@@ -5206,12 +6217,54 @@ static void ws_client_free(WsClient *c) {
 
 static avant_int ws_client_register(WsClient *c);
 
+/* Marks the client closed (a recv waiting on another thread returns) and
+ * has its loop close the socket and end (ws_client_wakeup). Caller's
+ * thread. */
+static void ws_client_stop(WsClient *c) {
+  pthread_mutex_lock(&c->mu);
+  c->closed = 1;
+  c->want_close = 1;
+  pthread_cond_broadcast(&c->cond);
+  pthread_mutex_unlock(&c->mu);
+  us_wakeup_loop(c->loop);
+}
+
+/* The clients' connect, its host lookup included, made with the thread
+ * native, as the loop that follows runs: getaddrinfo may wait seconds
+ * for a resolver, and a thread counted as running held every other
+ * thread's collection for as long (one slow lookup in a task stopped the
+ * whole program, an HTTP server's loops included). The host is a heap
+ * string: it is copied into C memory first, since a native thread reads
+ * no heap object (another thread's collection may move it). NULL when
+ * the connect cannot begin. */
+static struct us_socket_t *http_connect_native(struct us_socket_context_t *ctx,
+                                               const char *host,
+                                               avant_int port) {
+  struct us_socket_t *sock;
+  size_t n = strlen(host);
+  char *copy = (char *)malloc(n + 1);
+  if (!copy) {
+    return NULL;
+  }
+  memcpy(copy, host, n + 1);
+  avant_task_run_give();
+  avant_gc_native_begin();
+  sock = us_socket_context_connect(0, ctx, copy, (int)port, NULL, 0, 0);
+  avant_gc_native_end();
+  avant_task_run_take();
+  free(copy);
+  return sock;
+}
+
 /* The connection's id, never 0; 0 with a status through
  * avant_http_take_status: 1 connect failure, 2 timeout, 3 invalid
- * handshake, 4 out of memory. */
+ * handshake, 4 out of memory. max_message is the largest message the
+ * client takes, as the server's (0 or less: 1 MiB); a server's message
+ * past it fails the connection with 1009. */
 avant_int avant_ws_client_connect(const char *host, avant_int port,
                                   const char *target, const char *key_b64,
-                                  avant_int timeout_ms) {
+                                  avant_int timeout_ms,
+                                  avant_int max_message) {
   WsClient *c;
   avant_int id;
   struct us_socket_context_options_t options;
@@ -5229,6 +6282,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   }
   if (!c) { set_status(4); return 0; }
   c->frag_opcode = -1;
+  c->max_message = max_message > 0 ? (size_t)max_message : 1048576;
   c->close_code = 1006;
   pthread_mutex_init(&c->mu, NULL);
   /* The handshake's and recv's deadlines are kept on CLOCK_MONOTONIC: read
@@ -5244,7 +6298,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     pthread_condattr_destroy(&attr);
   }
   ws_accept_key(key_b64, strlen(key_b64), c->expected_accept);
-  c->loop = us_create_loop(0, ws_client_wakeup, srv_pre, srv_post,
+  c->loop = us_create_loop(0, US_LOOP_CB(ws_client_wakeup), srv_pre, srv_post,
                            (unsigned int)sizeof(WsClient *));
   if (!c->loop) { ws_client_free(c); set_status(1); return 0; }
   *(WsClient **)us_loop_ext(c->loop) = c;
@@ -5276,8 +6330,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
 #undef WS_CLIENT_HANDSHAKE
   c->request_len = (size_t)request_len;
   {
-    struct us_socket_t *sock = us_socket_context_connect(
-        0, c->ctx, host, (int)port, NULL, 0, 0);
+    struct us_socket_t *sock = http_connect_native(c->ctx, host, port);
     if (!sock) {
       ws_client_free(c);
       set_status(1);
@@ -5286,6 +6339,12 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     c->sock = sock;
   }
   if (pthread_create(&c->thread, NULL, ws_client_thread_main, c) != 0) {
+    /* The connecting socket is closed first: freeing the context and the
+     * loop does not close the sockets in them, and its descriptor was
+     * lost, one a failed call. */
+    us_socket_close(0, c->sock, 0, NULL);
+    us_internal_free_closed_sockets(c->loop);
+    c->sock = NULL;
     ws_client_free(c);
     set_status(1);
     return 0;
@@ -5297,8 +6356,9 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     deadline.tv_sec++;
     deadline.tv_nsec -= 1000000000L;
   }
-  /* The handshake wait is native (rule 2); host, target
-   * and the key are not read after it. */
+  /* The handshake wait is native (rule 2), the task's run given back;
+   * host, target and the key are not read after it. */
+  avant_task_run_give();
   avant_gc_lock(&c->mu);
   while (!c->handshake_done && !c->failed && !c->closed) {
     if (avant_gc_cond_timedwait(&c->cond, &c->mu, &deadline) != 0) {
@@ -5308,27 +6368,31 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   {
     int ok = c->handshake_ok;
     int failed = c->failed;
+    int answered = c->handshake_done;
     pthread_mutex_unlock(&c->mu);
+    avant_task_run_take();
     if (!ok) {
-      c->closed = 1;
-      c->want_close = 1;
-      us_wakeup_loop(c->loop);
+      ws_client_stop(c);
+      avant_task_run_give();
       avant_gc_native_begin();
       pthread_join(c->thread, NULL);
       avant_gc_native_end();
+      avant_task_run_take();
       ws_client_free(c);
-      set_status(failed ? 1 : 2);
+      /* A refused handshake is 3 (std.ws: "handshake failed"); it was
+       * reported as a failure to connect. */
+      set_status(!failed ? 2 : answered ? 3 : 1);
       return 0;
     }
   }
   id = ws_client_register(c);
   if (id == 0) {
-    c->closed = 1;
-    c->want_close = 1;
-    us_wakeup_loop(c->loop);
+    ws_client_stop(c);
+    avant_task_run_give();
     avant_gc_native_begin();
     pthread_join(c->thread, NULL);
     avant_gc_native_end();
+    avant_task_run_take();
     ws_client_free(c);
     set_status(4);
     return 0;
@@ -5433,7 +6497,9 @@ avant_int avant_ws_client_close_clean(avant_int id) {
   WsClient *c = ws_client_acquire(id);
   avant_int clean;
   if (!c) { return 0; }
+  pthread_mutex_lock(&c->mu);
   clean = c->close_clean;
+  pthread_mutex_unlock(&c->mu);
   ws_client_release(c);
   return clean;
 }
@@ -5443,8 +6509,10 @@ char *avant_ws_client_close_reason(avant_int id) {
   char reason[124];
   size_t n;
   if (!c) { return avant_str_empty(); }
+  pthread_mutex_lock(&c->mu);
   n = c->close_reason_len;
   memcpy(reason, c->close_reason, n);
+  pthread_mutex_unlock(&c->mu);
   /* Not read after this: the allocation below may collect. */
   ws_client_release(c);
   return make_string(reason, n);
@@ -5456,11 +6524,26 @@ avant_int avant_ws_client_take_status(void) {
   return avant_http_take_status();
 }
 
+/* The close code this side failed the connection with, 0 when it did
+ * not (or the connection is gone). */
+avant_int avant_ws_client_fail_code(avant_int id) {
+  WsClient *c = ws_client_acquire(id);
+  avant_int code;
+  if (!c) { return 0; }
+  pthread_mutex_lock(&c->mu);
+  code = c->fail_code;
+  pthread_mutex_unlock(&c->mu);
+  ws_client_release(c);
+  return code;
+}
+
 avant_int avant_ws_client_close_code(avant_int id) {
   WsClient *c = ws_client_acquire(id);
   avant_int code;
   if (!c) { return 1006; }
+  pthread_mutex_lock(&c->mu);
   code = c->close_code;
+  pthread_mutex_unlock(&c->mu);
   ws_client_release(c);
   return code;
 }
@@ -5478,8 +6561,9 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
     set_status(1);
     return avant_str_empty();
   }
-  /* The receive wait is native (rule 2): the message is
-   * C memory. */
+  /* The receive wait is native (rule 2), the task's run given back:
+   * the message is C memory. */
+  avant_task_run_give();
   avant_gc_lock(&c->mu);
   if (timeout_ms < 0) {
     while (!c->in_head && !c->closed) {
@@ -5507,6 +6591,7 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
   }
   closed = c->closed;
   pthread_mutex_unlock(&c->mu);
+  avant_task_run_take();
   /* The client is not read after this: a close on another thread may
    * free it from here on (and the allocation below may collect). */
   ws_client_release(c);
@@ -5580,18 +6665,18 @@ char *avant_ws_client_key(void) {
 avant_int avant_ws_client_close(avant_int id) {
   WsClient *c = ws_client_unregister(id);
   unsigned char payload[2] = {0x03, 0xe8};
+  int send;
   if (!c) { return 0; }
-  if (!c->close_sent) {
-    c->close_sent = 1;
+  pthread_mutex_lock(&c->mu);
+  send = !c->close_sent;
+  c->close_sent = 1;
+  pthread_mutex_unlock(&c->mu);
+  if (send) {
     ws_client_send_frame(c, 8, (const char *)payload, 2);
   }
   /* A recv waiting on another thread sees the close and returns. */
-  pthread_mutex_lock(&c->mu);
-  c->closed = 1;
-  pthread_cond_broadcast(&c->cond);
-  pthread_mutex_unlock(&c->mu);
-  c->want_close = 1;
-  us_wakeup_loop(c->loop);
+  ws_client_stop(c);
+  avant_task_run_give();
   avant_gc_native_begin();
   pthread_join(c->thread, NULL);
   /* Operations that found the client before it left the registry
@@ -5602,6 +6687,7 @@ avant_int avant_ws_client_close(avant_int id) {
   }
   pthread_mutex_unlock(&g_ws_client_mu);
   avant_gc_native_end();
+  avant_task_run_take();
   ws_client_free(c);
   return 1;
 }
@@ -5704,17 +6790,31 @@ static int fetch_complete(FetchState *st) {
     struct phr_header headers[HTTP_MAX_HEADERS];
     size_t num_headers = 0;
     int pret = 0;
-    const char *value = NULL;
-    size_t value_len = 0;
+    int te;
     long want = 0;
     for (;;) {
       if (!parse_response_head(st->buf + st->start, st->len - st->start,
                                &status, headers, &num_headers, &pret)) {
         if (pret == -2) {
+          if (st->len > HTTP_MAX_HEADER_BLOCK) {
+            /* The head, interim answers included, must end within the
+             * bound the server keeps for a request's head and the
+             * WebSocket client for its handshake's answer. With none, a
+             * head that never ended was kept whole and parsed again from
+             * its start at every read: the CPU grew with the square of
+             * what the server sent, and the call outlived its deadline,
+             * whose timer cannot fire while the loop parses. */
+            st->failed = 7;
+            return 1;
+          }
           return 0;
         }
         st->framing = FETCH_UNTIL_CLOSE;
         return 0;
+      }
+      if (st->start + (size_t)pret > HTTP_MAX_HEADER_BLOCK) {
+        st->failed = 7;
+        return 1;
       }
       /* An interim answer (100 Continue, 102, 103 Early Hints) is a head
        * with no body before the final answer (RFC 9110 15.2): the client
@@ -5736,11 +6836,8 @@ static int fetch_complete(FetchState *st) {
     } else if ((st->request_len >= 5 && memcmp(st->request, "HEAD ", 5) == 0) ||
                status == 204 || status == 304) {
       st->framing = FETCH_NO_BODY;
-    } else if (find_header(headers, num_headers, "Transfer-Encoding", &value,
-                           &value_len)) {
-      st->framing = ascii_ieq_contains(value, value_len, "chunked")
-                        ? FETCH_CHUNKED
-                        : FETCH_UNTIL_CLOSE;
+    } else if ((te = resp_te_chunked(headers, num_headers)) >= 0) {
+      st->framing = te ? FETCH_CHUNKED : FETCH_UNTIL_CLOSE;
       memset(&st->chunks, 0, sizeof(st->chunks));
       st->chunks.consume_trailer = 1;
     } else {
@@ -5816,11 +6913,20 @@ static struct us_socket_t *fetch_on_data(struct us_socket_t *s, char *data,
   return s;
 }
 
+/* code is the socket's error when the connection failed (a reset, a
+ * receive error), 0 when this side or the peer closed it cleanly. The
+ * exchange closes the socket itself with 0 once the response is whole,
+ * so an error here came before it was: a reset (5) or another failure
+ * of the connection (4), where the partial response was read as an
+ * invalid one. */
 static struct us_socket_t *fetch_on_close(struct us_socket_t *s, int code,
                                           void *reason) {
-  (void)code;
+  FetchState *st = fetch_of_socket(s);
   (void)reason;
-  fetch_of_socket(s)->sock = NULL;
+  if (code != 0 && !st->failed) {
+    st->failed = code == ECONNRESET || code == EPIPE ? 5 : 4;
+  }
+  st->sock = NULL;
   return s;
 }
 
@@ -5851,7 +6957,8 @@ static struct us_socket_t *fetch_on_timeout(struct us_socket_t *s) {
  * milliseconds), not the 4-second sweep uSockets counts socket
  * timeouts in, which made a 10 s connect timeout 12 s and a 1 s one
  * 4 s. */
-static void fetch_on_deadline(struct us_timer_t *t) {
+static void fetch_on_deadline(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   FetchState *st = *(FetchState **)us_timer_ext(t);
   if (st->sock) {
     st->failed = 2;
@@ -5864,7 +6971,8 @@ static void fetch_on_deadline(struct us_timer_t *t) {
  * left for idle_ms, the connect included. The deadline above bounds the
  * whole call; this one cuts a transfer that stopped, however long the
  * deadline, and lets a slow one that moves go on. */
-static void fetch_on_idle(struct us_timer_t *t) {
+static void fetch_on_idle(struct us_internal_callback_t *cb) {
+  struct us_timer_t *t = (struct us_timer_t *)cb;
   FetchState *st = *(FetchState **)us_timer_ext(t);
   if (st->sock && http_now_ms() - st->progress_at >= (int64_t)st->idle_ms) {
     st->failed = 3;
@@ -5885,11 +6993,12 @@ static struct us_socket_t *fetch_on_writable(struct us_socket_t *s) {
   return s;
 }
 
-static void fetch_wakeup(struct us_loop_t *loop) {
+static void fetch_wakeup(struct us_internal_callback_t *cb) {
+  struct us_loop_t *loop = (struct us_loop_t *)cb;
   (void)loop;
 }
 
-/* gc-lint: holds nothing (the fetched body is C memory; nothing heap is read after make_bytes). */
+/* gc-lint: holds nothing (the request is pinned before the connect's native window, whose end may collect; the fetched body is C memory; nothing heap is read after make_bytes). */
 char *avant_http_fetch(const char *host, avant_int port, const char *request,
                        avant_int timeout_ms, avant_int idle_ms) {
   struct us_loop_t *loop;
@@ -5913,11 +7022,13 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   }
   st->write_chunk = http_ws_write_chunk();
   st->idle_ms = idle_ms <= 0 ? 0 : idle_ms > INT32_MAX ? INT32_MAX : (uint32_t)idle_ms;
-  loop = us_create_loop(0, fetch_wakeup, srv_pre, srv_post,
+  /* A loop, a context or a timer that cannot be made (the process is out
+   * of descriptors or memory) fails the request (4), never the connect. */
+  loop = us_create_loop(0, US_LOOP_CB(fetch_wakeup), srv_pre, srv_post,
                         (unsigned int)sizeof(FetchState *));
   if (!loop) {
     free(st);
-    set_status(1);
+    set_status(4);
     return avant_str_empty();
   }
   *(FetchState **)us_loop_ext(loop) = st;
@@ -5926,7 +7037,7 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   if (!ctx) {
     us_loop_free(loop);
     free(st);
-    set_status(1);
+    set_status(4);
     return avant_str_empty();
   }
   us_socket_context_on_open(0, ctx, fetch_on_open);
@@ -5947,8 +7058,14 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     return avant_str_empty();
   }
   *(FetchState **)us_timer_ext(deadline) = st;
-  sock = us_socket_context_connect(0, ctx, host, (int)port, NULL, 0, 0);
+  /* The request is pinned from here: the connect's native window ends at
+   * a safepoint, where another thread's collection may move a young
+   * object (the request was read through a stale address after it, and
+   * the server answered 400 to the bytes found there). */
+  avant_pin((void *)request);
+  sock = http_connect_native(ctx, host, port);
   if (!sock) {
+    avant_unpin((void *)request);
     us_timer_close(deadline);
     us_socket_context_free(0, ctx);
     us_loop_free(loop);
@@ -5959,14 +7076,14 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   }
   st->sock = sock;
   deadline_ms = timeout_ms <= 0 ? 10000 : (timeout_ms > INT32_MAX ? INT32_MAX : (int)timeout_ms);
-  us_timer_set(deadline, fetch_on_deadline, deadline_ms, 0);
+  us_timer_set(deadline, US_TIMER_CB(fetch_on_deadline), deadline_ms, 0);
   if (st->idle_ms) {
     idle = us_create_timer(loop, 1, (unsigned int)sizeof(FetchState *));
     if (idle) {
       int period = (int)(st->idle_ms / 4 < 10 ? 10 : st->idle_ms / 4);
       *(FetchState **)us_timer_ext(idle) = st;
       st->progress_at = http_now_ms();
-      us_timer_set(idle, fetch_on_idle, period, period);
+      us_timer_set(idle, US_TIMER_CB(fetch_on_idle), period, period);
     }
   }
   st->request = request;
@@ -5974,10 +7091,11 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
   /* The loop runs native (rule 3); its callbacks read the request, which
    * is pinned for the loop (a collection on another thread may run
    * meanwhile and must not move or free it). */
-  avant_pin((void *)request);
+  avant_task_run_give();
   avant_gc_native_begin();
   us_loop_run(loop);
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin((void *)request);
   us_timer_close(deadline);
   if (idle) {
@@ -5997,8 +7115,16 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     free(st);
     return avant_str_empty();
   }
-  if (st->failed == 2) {
-    set_status(2);
+  if (st->failed == 2 || st->failed == 4 || st->failed == 5 || st->failed == 7) {
+    set_status(st->failed);
+    free(st->buf);
+    free(st);
+    return avant_str_empty();
+  }
+  if (st->len == 0) {
+    /* The server closed the connection before a byte of its answer (an
+     * interim answer alone is an invalid response, as before). */
+    set_status(6);
     free(st->buf);
     free(st);
     return avant_str_empty();
@@ -6037,81 +7163,135 @@ avant_int avant_http_resp_status(const char *raw) {
   return status;
 }
 
+/* Each fold inside a packed header set's values made spaces (RFC 9112
+ * 5.2: obs-fold, the whitespace around a line end, replaced by SP): the
+ * folds headers_unfold joined into the value they continue, the only
+ * line ends that lie inside a value. */
+static void packed_fold_spaces(char *out) {
+  uint32_t *words = (uint32_t *)(void *)out;
+  uint32_t count = words[0] & ~PACKED_PEER;
+  char *raw = out + 4 + (size_t)count * 16;
+  uint32_t i, k, j;
+  for (i = 0; i < count; i++) {
+    char *v = raw + words[1 + i * 4 + 2];
+    uint32_t vl = words[1 + i * 4 + 3];
+    for (k = 0; k < vl; k++) {
+      if (v[k] != '\r' && v[k] != '\n') {
+        continue;
+      }
+      for (j = k; j > 0 && v[j - 1] == '\t'; j--) {
+        v[j - 1] = ' ';
+      }
+      while (k < vl && resp_ows(v[k])) {
+        v[k++] = ' ';
+      }
+    }
+  }
+}
+
+/* gc-lint: holds nothing (build_packed_headers roots the response and
+ * takes the offsets before it allocates; packed_fold_spaces writes the
+ * new block only, with no allocation after it). */
 char *avant_http_resp_headers(const char *raw) {
   int status = 0;
   struct phr_header headers[HTTP_MAX_HEADERS];
   size_t num_headers = 0;
   int pret = 0;
+  int folded;
+  char *out;
   set_status(0);
   if (!parse_response_head(raw, avant_str_n(raw), &status, headers,
                            &num_headers, &pret)) {
     set_status(3);
     return make_bytes("", 0);
   }
-  return build_packed_headers(headers, num_headers, raw, (size_t)pret, NULL);
+  folded = headers_unfold(headers, &num_headers);
+  out = build_packed_headers(headers, num_headers, raw, (size_t)pret, NULL);
+  if (folded) {
+    packed_fold_spaces(out);
+  }
+  return out;
 }
 
-/* gc-lint: holds nothing (make_bytes roots its source (an interior address of the response or a malloc copy); nothing heap is read after it). */
-char *avant_http_resp_body(const char *raw) {
-  size_t n = avant_str_n(raw);
+/* The body of a whole response, raw[0..n) (the seam the response's
+ * tests and fuzzers call): 0 with the body in *body (*body_len bytes):
+ * inside raw, or in *work, a malloc'd copy the caller frees, when it was
+ * chunked (*work is NULL otherwise); 3 when the response is invalid (its
+ * head, its chunks, or a Content-Length that is repeated, not a number
+ * or longer than what is there); 4 when memory ran out. */
+static int resp_body_frame(const char *raw, size_t n, const char **body,
+                           size_t *body_len, char **work) {
   int status = 0;
   struct phr_header headers[HTTP_MAX_HEADERS];
   size_t num_headers = 0;
   int pret = 0;
-  const char *value = NULL;
-  size_t value_len = 0;
-  const char *body;
-  size_t body_len;
-  set_status(0);
+  *work = NULL;
+  *body = "";
+  *body_len = 0;
   if (!parse_response_head(raw, n, &status, headers, &num_headers, &pret)) {
-    set_status(3);
-    return make_bytes("", 0);
+    return 3;
   }
   /* A 204 or a 304 has no body whatever its head says (RFC 9112 6.3):
    * a 304's Content-Length is the length the full answer would have, so
    * reading it as this body's length made the response invalid. A HEAD's
    * answer is the caller's to know (http_fetch_once). */
   if (status == 204 || status == 304) {
-    return make_bytes("", 0);
+    return 0;
   }
-  body = raw + pret;
-  body_len = n - (size_t)pret;
-  if (find_header(headers, num_headers, "Transfer-Encoding", &value,
-                  &value_len) &&
-      ascii_ieq_contains(value, value_len, "chunked")) {
+  *body = raw + pret;
+  *body_len = n - (size_t)pret;
+  if (resp_te_chunked(headers, num_headers) == 1) {
     /* phr_decode_chunked rewrites the buffer in place; work on a copy. */
-    char *work = (char *)malloc(body_len ? body_len : 1);
+    size_t src_len = *body_len;
     struct phr_chunked_decoder decoder;
-    size_t src_len = body_len;
     ssize_t done;
-    if (!work) {
-      set_status(4);
-      return make_bytes("", 0);
+    char *copy = (char *)malloc(src_len ? src_len : 1);
+    *body = "";
+    *body_len = 0;
+    if (!copy) {
+      return 4;
     }
-    memcpy(work, body, body_len);
+    memcpy(copy, raw + pret, src_len);
     memset(&decoder, 0, sizeof(decoder));
-    done = phr_decode_chunked(&decoder, work, &src_len);
+    done = phr_decode_chunked(&decoder, copy, &src_len);
     if (done < 0) {
-      free(work);
-      set_status(3);
-      return make_bytes("", 0);
+      free(copy);
+      return 3;
     }
-    {
-      char *out = make_bytes(work, src_len);
-      free(work);
-      return out;
-    }
+    *work = copy;
+    *body = copy;
+    *body_len = src_len;
+    return 0;
   }
   {
     long want = 0;
     int cl = resp_content_length(headers, num_headers, &want);
-    if (cl < 0 || (cl > 0 && (size_t)want > body_len)) {
-      set_status(3);
-      return make_bytes("", 0);
+    if (cl < 0 || (cl > 0 && (size_t)want > *body_len)) {
+      *body = "";
+      *body_len = 0;
+      return 3;
     }
     if (cl > 0) {
-      return make_bytes(body, (size_t)want);
+      *body_len = (size_t)want;
     }
   }
-  return make_bytes(body, body_len);
+  return 0;
+}
+
+/* gc-lint: holds nothing (make_bytes roots its source (an interior address of the response or a malloc copy); nothing heap is read after it). */
+char *avant_http_resp_body(const char *raw) {
+  const char *body;
+  size_t body_len;
+  char *work;
+  char *out;
+  int st;
+  set_status(0);
+  st = resp_body_frame(raw, avant_str_n(raw), &body, &body_len, &work);
+  if (st) {
+    set_status(st);
+    return make_bytes("", 0);
+  }
+  out = make_bytes(body, body_len);
+  free(work);
+  return out;
 }

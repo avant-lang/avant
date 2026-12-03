@@ -5,8 +5,109 @@
 #include "libbase64.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
+/* The codec. By default the library picks one by CPUID on its first use
+ * (flags 0). The suite's internal variable AVANT_BASE64_CODEC names one to
+ * force instead (plain, ssse3, sse41, sse42, avx, avx2: the library's
+ * BASE64_FORCE_* flags), so the suite runs every codec this machine can
+ * run on the same inputs and compares them. avx512 is no name: the runtime
+ * builds the library without its AVX-512 codec (runtime/build.sh gives it
+ * no AVX-512 flags), whose forced form would then encode nothing. A name it
+ * does not know stops the program: a misspelt variable that silently meant
+ * the library's own choice would compare that choice with itself. Forcing a
+ * codec the CPU lacks ends in an illegal instruction; the suite forces only
+ * those the CPU has. */
+static const char *const b64_names[] = {"plain", "ssse3", "sse41", "sse42", "avx", "avx2"};
+static const int b64_force[] = {BASE64_FORCE_PLAIN, BASE64_FORCE_SSSE3, BASE64_FORCE_SSE41,
+                                BASE64_FORCE_SSE42, BASE64_FORCE_AVX, BASE64_FORCE_AVX2};
+/* -1 until read; then the forced codec's index, or 6 for the library's choice. */
+static int b64_forced = -1;
+
+static int b64_codec_forced(void) {
+  int k = __atomic_load_n(&b64_forced, __ATOMIC_ACQUIRE);
+  if (k >= 0) {
+    return k;
+  }
+  k = 6;
+  const char *v = getenv("AVANT_BASE64_CODEC");
+  if (v && v[0]) {
+    int i;
+    k = -1;
+    for (i = 0; i < 6; i++) {
+      if (strcmp(v, b64_names[i]) == 0) {
+        k = i;
+      }
+    }
+    if (k < 0) {
+      fprintf(stderr, "avant runtime: AVANT_BASE64_CODEC=%s names no codec this runtime builds (plain, ssse3, sse41, sse42, avx, avx2)\n", v);
+      exit(2);
+    }
+  }
+  __atomic_store_n(&b64_forced, k, __ATOMIC_RELEASE);
+  return k;
+}
+
+/* The flags every call passes: 0, or the forced codec's. */
+static int b64_flags(void) {
+  int k = b64_codec_forced();
+  return k < 6 ? b64_force[k] : 0;
+}
+
+/* The codec the calls use, as an index of b64_names: the forced one, else
+ * the one the library picks, by the same CPUID tests as its
+ * codec_choose_x86 for the codecs the runtime builds (AVX2, then AVX, each
+ * when the OS saves the YMM state, then SSE4.2, SSE4.1, SSSE3, else plain).
+ * Internal: CI prints it, and the suite reads it. */
+avant_int avant_base64_codec(void) {
+  int k = b64_codec_forced();
+  if (k < 6) {
+    return k;
+  }
+#if defined(__x86_64__)
+  {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    unsigned max = __get_cpuid_max(0, 0);
+    if (max >= 1) {
+      __cpuid_count(1, 0, a, b, c, d);
+      if (c & (1u << 27)) {
+        unsigned lo, hi;
+        __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        (void)hi;
+        if ((lo & 6) == 6) {
+          if (max >= 7) {
+            unsigned c1 = c;
+            __cpuid_count(7, 0, a, b, c, d);
+            if (b & (1u << 5)) {
+              return 5;
+            }
+            c = c1;
+          }
+          if (c & (1u << 28)) {
+            return 4;
+          }
+        }
+      }
+      __cpuid(1, a, b, c, d);
+      if (c & (1u << 20)) {
+        return 3;
+      }
+      if (c & (1u << 19)) {
+        return 2;
+      }
+      if (c & (1u << 9)) {
+        return 1;
+      }
+    }
+  }
+#endif
+  return 0;
+}
 
 /* 0 ok, 1 invalid base64, 2 any other failure. Thread-local so a
  * returning call can hand back the bytes and the status separately. */
@@ -51,7 +152,7 @@ static int decode_write(char *out, size_t cap, const unsigned char *p, size_t n,
   if (!out) {
     return 0;
   }
-  if (base64_decode((const char *)p, n, out, &o, 0) != 1 || o > cap) {
+  if (base64_decode((const char *)p, n, out, &o, b64_flags()) != 1 || o > cap) {
     return 0;
   }
   *wrote = o;
@@ -71,7 +172,7 @@ char *avant_base64_encode(const char *s) {
   AVANT_GC_ROOT(0, &s);
   out = avant_str_alloc((uint64_t)out_n);
   p = (const unsigned char *)(s ? s : "");
-  base64_encode((const char *)p, n, out, &wrote, 0);
+  base64_encode((const char *)p, n, out, &wrote, b64_flags());
   out[out_n] = 0;
   avant_str_tag(out);
   return out;
@@ -130,7 +231,7 @@ avant_int avant_base64_encode_into(const char *s, void *buf) {
     return 2;
   }
   if (dst) {
-    base64_encode((const char *)p, n, dst + at, &wrote, 0);
+    base64_encode((const char *)p, n, dst + at, &wrote, b64_flags());
   }
   if (wrote > out_n) {
     wrote = out_n;
@@ -189,12 +290,12 @@ static void url_encode_write(const unsigned char *p, size_t n, char *dst) {
   size_t i;
   size_t out_n = url_len(n);
   if (whole > 0) {
-    base64_encode((const char *)p, whole, dst, &wrote, 0);
+    base64_encode((const char *)p, whole, dst, &wrote, b64_flags());
   }
   if (n > whole) {
     char tail[8];
     size_t tw = 0;
-    base64_encode((const char *)p + whole, n - whole, tail, &tw, 0);
+    base64_encode((const char *)p + whole, n - whole, tail, &tw, b64_flags());
     memcpy(dst + (whole / 3) * 4, tail, n - whole + 1);
   }
   for (i = 0; i < out_n; i++) {

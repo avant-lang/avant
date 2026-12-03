@@ -1,0 +1,103 @@
+// How many collections move an object, under the stress mode and its
+// young-keeping variant. A fresh String is held by a Cell; then one
+// allocation at a time (each one a collection under AVANT_GC_STRESS=1) its
+// address is read through tests/fixtures/ffi/stress_age.c, with nothing
+// else allocated between the reads but the allocation itself. The program
+// prints how many of the 300 steps found it moved, and at which step it was
+// old (its header without the young flag): under AVANT_GC_STRESS=1 alone it
+// moves at its first two collections (an aged copy, then the promoting
+// copy); with AVANT_GC_STRESS_AGE=N at its first N. Then the same shape
+// through runtime calls whose arguments were made several allocations
+// earlier (a join, a concatenation, a hash key, a Buf), each value checked,
+// so the variant's moves of such arguments are run, not only counted.
+// Its entry is `fn run`, not `fn main`: its output names the collector
+// mode, so it is no run golden; tests/cases/test_gc_checks.av runs it per
+// mode.
+
+class Cell {
+  s: String
+
+  fn initialize(s: String) {
+    self.s = s
+  }
+}
+
+lib sa {
+  fun sa_addr(s: String): Int
+  fun sa_flags(s: String): Int
+}
+
+// The young flag of a header (avant_rt.h).
+fn young_flag: Int {
+  32
+}
+
+// ADDRS and FLAGS are made before the String, so that the reads that
+// fill them allocate nothing; each step allocates one Cell.
+fn moves_of(addrs: Array(Int), flags: Array(Int)): String {
+  cell = Cell.new("fresh-${addrs.size}-string-of-the-cell")
+  addrs[0] = sa.sa_addr(cell.s)
+  flags[0] = sa.sa_flags(cell.s)
+  i = 1
+  while i < addrs.size {
+    q = Cell.new(cell.s)
+    addrs[i] = sa.sa_addr(q.s)
+    flags[i] = sa.sa_flags(q.s)
+    i += 1
+  }
+  moved = 0
+  old_at = -1
+  for k in 1..addrs.size {
+    if addrs[k] != addrs[k - 1] {
+      moved += 1
+    }
+    if old_at < 0 && (flags[k] & young_flag()) == 0 {
+      old_at = k
+    }
+  }
+  "moved ${moved} old at ${old_at}"
+}
+
+// Arguments made a few allocations before the call that keeps them.
+fn calls_bad(rounds: Int): Int {
+  bad = 0
+  xs: Array(String) = []
+  xs.push("alpha-element-${xs.size}-long")
+  xs.push("beta-element-${xs.size}-long")
+  h = Hash(String, Int).new()
+  for k in 0..rounds {
+    sep = "--separator-number-${k}--"
+    key = "key-number-${k}-of-the-hash"
+    tail = "tail-number-${k}-of-the-text"
+    pad = "pad-${k}-xxxxxxxxxxxxxxxxxx"
+    if pad.size == 0 {
+      bad += 1
+    }
+    j = xs.join(sep)
+    if j != "alpha-element-0-long--separator-number-${k}--beta-element-1-long" {
+      bad += 1
+    }
+    h[key] = k
+    t = sep + tail
+    if t != "--separator-number-${k}--tail-number-${k}-of-the-text" {
+      bad += 1
+    }
+    b = Buf.new()
+    b.push_str(tail)
+    b.push_str(sep)
+    if b.to_s() != "tail-number-${k}-of-the-text--separator-number-${k}--" {
+      bad += 1
+    }
+  }
+  for k in 0..rounds {
+    if (h["key-number-${k}-of-the-hash"] ?? -1) != k {
+      bad += 1
+    }
+  }
+  bad
+}
+
+fn run {
+  print("stress_age: ${moves_of(Array(Int).new(301), Array(Int).new(301))}\n")
+  print("stress_age: ${calls_bad(60)} bad\n")
+}

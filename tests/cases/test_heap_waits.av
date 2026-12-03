@@ -1,0 +1,90 @@
+import harness
+import backends
+import std.fs
+import std.process
+
+// The heap-state matrix's lock-wait cells (tests/fixtures/heap/matrix/
+// waits_*.av, written by tools/heap-matrix.py, which says what each one
+// reaches): a runtime call that is not a collecting call but waits for the
+// world lock must keep everything but a large object through a handle
+// across the wait, since another thread may collect there; the stress mode
+// collects once in that wait itself, so one thread shows a missing handle.
+//
+// Here each program is compiled (--debug) and run, to exit 0, print exactly
+// "ok" and write nothing on stderr, under AVANT_GC_STRESS=1 alone, with
+// AVANT_GC_VERIFY=1 (whose held lines see a write through a header the
+// wait's collection moved) and with AVANT_GC_STRESS_AGE=16 (the object
+// still young, so moved, at the wait), each run setting its collector
+// environment itself. So a pass of the suite under another collector mode
+// runs the same six runs again: about 3 s (the JSON cell under the
+// stress mode with the verifier about 4 s), kept rather than skipped,
+// since the planted-defect tool's own-tests detector runs this file under
+// such a mode.
+
+fn programs(c: Checks, dir: String, root: String): Array(String) {
+  lst = "${dir}/waits.txt"
+  code = run_out("/usr/bin/env", ["python3", "-I", "${root}/tools/heap-matrix.py", "--waits"], lst) ?? -1
+  c.eq_int(code, 0, "tools/heap-matrix.py --waits")
+  xs: Array(String) = []
+  for l in (fs.read(lst) ?? "").split("\n") {
+    if l.size > 0 {
+      xs.push(l)
+    }
+  }
+  xs
+}
+
+fn test_heap_waits(c: Checks, compiler: String, root: String, dir: String) {
+  mdir = "${root}/tests/fixtures/heap/matrix"
+  progs = programs(c, dir, root)
+  c.expect(progs.size >= 2, "the lock-wait cells (${progs.size})")
+  jobs: Array(HJob) = []
+  for p in progs {
+    jobs.push(compile_job_flags("", compiler, "${mdir}/${p}.av", "${dir}/${p}", "${dir}/${p}.log", []))
+  }
+  run_waves(jobs)
+  for k in 0..progs.size {
+    c.eq_int(jobs[k].code, 0, "${progs[k]}.av: compiles")
+  }
+  modes = ["AVANT_GC_STRESS=1", "AVANT_GC_STRESS=1 AVANT_GC_VERIFY=1", "AVANT_GC_STRESS=1 AVANT_GC_STRESS_AGE=16"]
+  runs: Array(HJob) = []
+  keys: Array(String) = []
+  for p in progs {
+    for k in 0..modes.size {
+      key = "${p}.m${k}"
+      keys.push(key)
+      runs.push(HJob.new("/bin/sh", ["-c", "cd ${dir} && exec env -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STRESS_AGE -u AVANT_YOUNG_MB -u AVANT_NURSERY ${modes[k]} ./${p} > ${key}.out 2> ${key}.err < /dev/null"], "${dir}/${key}.sh.log"))
+    }
+  }
+  run_waves(runs)
+  i = 0
+  for p in progs {
+    for k in 0..modes.size {
+      key = keys[i]
+      what = "${p} under ${modes[k]}"
+      c.eq_int(runs[i].code, 0, "${what}: exit 0")
+      c.eq_str(fs.read("${dir}/${key}.out") ?? "", "ok\n", "${what}: ok")
+      c.eq_str(fs.read("${dir}/${key}.err") ?? "", "", "${what}: no stderr (no verifier report)")
+      i += 1
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_heap_waits.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_heap_waits(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

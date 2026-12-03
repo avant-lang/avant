@@ -222,6 +222,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [layouts and Ptr](#layouts-and-ptr)
   - [strings in C memory](#strings-in-c-memory)
   - [callbacks](#callbacks)
+  - [blocking calls](#blocking-calls)
   - [linking C code](#linking-c-code)
   - [avant bind](#avant-bind)
 - [Macros](#macros):
@@ -775,9 +776,26 @@ fn main {
 
 - **`..` excludes its end** (`for i in 1..n` never reaches `n`); **`..=` includes it** (`for i in 1..=n` ends with `n`, even the largest `Int`, without overflow).
 - The bounds are evaluated once. The loop variable is a new name, only inside the loop: a name that already exists there (a local, a parameter, an outer loop's variable) is a compile error, since the loop would otherwise assign it at every step and leave its last value behind; give the loop's variable a name of its own. Two loops one after the other may use the same name. `break`, `continue` and `return` work as in `while`.
-- **Over an array of structs the loop variable is the element itself**, in place: `p.x = 1`, `p.pos.x += 1` and a method that changes its receiver (`p.step()`) change the element in the array, as a *class* element's field changes its object. A copy is still a copy (`q = p`, an argument, `ys.push(p)`). While the loop runs, the array's size and order cannot change through its own name (`xs.push`, `pop`, `clear`, `reserve`, `sort` and `reverse` there are compile errors; collect the changes and apply them after the loop); a change through another name that removes the element stops the program at the variable's next use, as a bad index does. A method call on the variable (`p.step(b)`) that may reach the array freezes it for the call ([Structs](#structs)). `p = other` replaces the element in the array, as `xs[i] = other` does. The variable cannot be captured by a lambda or a task (copy it first: `q = p`). The parameter of `each`, `any` and `all` over an array of structs is the same place.
+- **Over an array of structs the loop variable is the element itself**, in place: `p.x = 1`, `p.pos.x += 1` and a method that changes its receiver (`p.step()`) change the element in the array, as a *class* element's field changes its object. A copy is still a copy (`q = p`, an argument, `ys.push(p)`). While the loop runs, the array's size and order cannot change through its own name (`xs.push`, `pop`, `clear`, `reserve`, `sort` and `reverse` there are compile errors; collect the changes and apply them after the loop); a change through another name that removes the element stops the program at the variable's next use, as a bad index does, and a reorder through another name stops it at the reorder, as for a walk over plain values (below). A method call on the variable (`p.step(b)`) that may reach the array freezes it for the call ([Structs](#structs)). `p = other` replaces the element in the array, as `xs[i] = other` does. The variable cannot be captured by a lambda or a task (copy it first: `q = p`). The parameter of `each`, `any` and `all` over an array of structs is the same place.
 - **Any other loop variable cannot be assigned** (it is a fresh copy at each step): `i = 5` and `x += 1` are compile errors. Store through an index (`xs[i] = v`), or use `while` for a range that skips or repeats steps.
-- A walk over an array of plain values (numbers, strings, classes; `for`, `each`, `any`, `all`) reads each element when it reaches it, and reads the size again at each step: an element pushed during the walk is visited, and a `pop` or `clear` ends the walk sooner. A `sort` or `reverse` of the walked array through its own name inside the walk is a compile error (the walk would read some elements twice and miss others); through another name (`ys = xs`, then `ys.sort()` in the walk of `xs`) it is not detected yet, with the same effect; sort before or after the loop.
+- A walk over an array of plain values (numbers, strings, classes; `for`, `each`, `any`, `all`) reads each element when it reaches it, and reads the size again at each step: an element pushed during the walk is visited, and a `pop` or `clear` ends the walk sooner. A reorder of the walked array (`sort`, `sort_by`, `reverse`, `shuffle`, `insert`, `delete_at`, `try_delete_at`, `delete_if`) through its own name inside the walk is a compile error (the walk would read some elements twice and miss others); through another name (`ys = xs`, then `ys.sort()` in the walk of `xs`, or a function given `xs` that sorts it) it stops the program at the reorder, naming the walk (`avant runtime: sort of an array while a walk of it at main.av:4:3 runs: …`); reorder before or after the loop, or walk a copy (`xs.dup()`). The same holds for `find`, `index_of`, `min_by`, `max_by` and `delete_if`, which walk too. Where the compiler can show that nothing the body runs can reorder an array of the walked type (it reorders no array that may be one, and hands values that may hold one only to functions that reorder none, at any depth), the walk costs nothing; elsewhere it costs two runtime calls per walk, not per element.
+
+<!-- check: trap -->
+```avant
+fn main {
+  xs = [3, 1, 2]
+  ys = xs
+  for x in xs {
+    ys.sort()
+    puts(x)
+  }
+}
+```
+
+<!-- check: stderr -->
+```text
+avant runtime: sort of an array while a walk of it at main.av:4:3 runs: the walk reads the elements by their positions, so it would read some twice and miss others; reorder it before or after the walk, or walk a copy (dup()) at main.av:5:7
+```
 
 ```avant
 struct Ball {
@@ -1731,11 +1749,11 @@ A slice traps unless `0 <= a <= b <= size` (`avant runtime: slice 2..5 out of ra
 | `xs.any (x) { ... }`, `xs.all (x) { ... }` | `Bool`, stopping at the first answer |
 | `xs.parallel (x) { ... }` | a new array, computed [in parallel](#parallel) |
 
-- The element order used by `sort`, `min` and `max` exists for integers, `Float64` (NaN after every number), `String` and `Bytes` (byte order) and `Bool`. Any other element type sorts with a comparator block. On floats, `min` is the smallest number (NaN only when every element is NaN) and `max` is NaN when any element is.
+- The element order used by `sort`, `min` and `max` exists for integers, `Float64` (NaN after every number), `String` and `Bytes` (byte order); `sort` also orders `Bool` (`false` first), which has no `<` and so no `min` or `max` (`all` and `any` say it). Any other element type sorts with a comparator block. On floats, `min` is the smallest number (NaN only when every element is NaN) and `max` is NaN when any element is.
 - `xs.join(sep)` joins an `Array(String)` ([String operations](#string-operations)).
 - No `map`, `select` or `reduce` is built in yet: write a loop, or a three-line generic function ([Lambdas](#lambdas)).
 - `sort` and `sorted` are stable: elements neither of which comes before the other keep their order (with a lambda, one that says whether `a` comes strictly first, `a.x < b.x`, never `<=`).
-- A sort with a lambda (and `sort_by`) is a merge sort that takes the runs already in order as they are, a strictly descending run reversed: at most about n log2 n comparisons, n - 1 on input already in order or strictly descending, and a scratch of half the array, allocated only when two runs merge. A lambda that is no order (`a <= b`, an answer at random) leaves the elements in some order and never loses one.
+- A sort with a lambda (and `sort_by`) is a merge sort that takes the runs already in order as they are, a strictly descending run reversed: at most about n log2 n comparisons, n - 1 on input already in order or strictly descending, and a scratch of half the array, allocated only when two runs merge. A lambda that is no order (`a <= b`, an answer at random) leaves the elements in some order and never loses one. A comparator that removes elements of the array it sorts in place, through another name (a `pop` or a `clear`), stops the program after that comparison (`avant runtime: an element was removed from an Array while a sort with a comparator of it ran …`): a comparator only compares.
 - Those builtins (but `parallel`) take a function too, by its name or as a variable holding one: `xs.each(show)`, `xs.any(is_big)`, `xs.sort(by_age)` run the same loop with one call of it per element; a lambda written there is inlined instead.
 - One spelling each: `delete_if` (no `retain`), `unique` (no in-place twin), `delete_at` (no `remove`).
 - The lambdas given to `each`, `any`, `all`, `find`, `index_of`, `min_by`, `max_by`, `delete_if`, `sort` and `parallel` are compiled as inlined loops; `return` in one ends that element's turn, and a `for` leaves early ([Lambdas given to builtins](#lambdas-given-to-builtins)).
@@ -3492,6 +3510,7 @@ fn main {
 - **A task completes when its block and every task it spawned have ended.** A task spawned inside a task, or inside a `.parallel` body, counts in it: the worker goes back to the pool when the block ends, and the join returns once the last of them has ended. So a join guarantees that every array the task captured, directly or through the tasks it spawned, is thawed; a value received through a channel does not.
 - A captured `Array` is shared for reading and frozen, for the block and the sender, from the `spawn` until the task ends, with the tasks it spawned (not the join: a dropped handle does not keep it frozen), at every level of an array of arrays; `.parallel`'s input and its block's captured arrays are frozen while its bodies run. A change through the captured name is a compile error; through another path (another name, a function it is passed to, a field holding it) it stops the program with status 1, naming the operation (`push`, `pop`, `clear`, `fill`, `sort`, `reverse`, `reserve`, `delete_if`, `insert`, `delete_at`, `concat`, `shuffle` or an element store) and its file and line: `avant runtime: push on an array a running task reads: … at main.av:12:5`. Cost: none without `spawn` or `.parallel`; otherwise one compare per element store, `clear` and call of a mutator that may change the size or order (`push`, `pop`, `fill`, `sort`, `reverse`, `reserve`, `insert`, `concat`).
 - A captured `Hash` (and a `Set`) follows the same rule: shared for reading and frozen until the task ends, at every level of a hash of arrays or an array of hashes. A store (`h[k] = v`), `delete`, `clear`, `inc` or a `Set`'s `add` through the captured name is a compile error; through another path it stops the program, naming the operation (`a store`, `delete` or `clear`): `avant runtime: a store on a hash a running task reads: …`. Cost: one test per runtime call that changes a hash, in every program; the count takes padding the hash already had, so a hash is no larger.
+- **A task that is never joined costs nothing once it ends.** The runtime frees its own record of the task when the task is done and no join is waiting; the handle, which holds the value and the trap for any later join, is collected like any value. A server that spawns a task per request without joining it keeps flat memory.
 - `.join` and `.parallel` work inside a task, written in the block or reached through a call: a joined task that no worker has taken yet runs on the joining worker, as do the `.parallel` bodies still queued, and the caller waits for the rest giving its place in the pool back, as a task waiting on a channel does ([The thread pool](#the-thread-pool)). So a recursive split (spawn one half, compute the other, join) needs no more threads than the pool's count. A task that joins a task waiting on a channel only it would send to still waits for good, as anywhere.
 
 ### When a task traps
@@ -3518,7 +3537,7 @@ What the task shared is left safe:
 - Each `Channel` the block captured is closed, which wakes a task waiting on it in `recv` or `send`.
 - Each `Array` and `Hash` the block captured is thawed, as at the task's normal end.
 
-A trap in a `.parallel` body ends that body (it is printed when it happens, and what the body held is given back as above); the other bodies run to their end, and then the `.parallel` traps in its caller, naming how many bodies trapped and the first one's trap: `avant runtime: .parallel: 2 of 8 bodies trapped; the first: index 9 out of bounds …`. In a task that ends the task, whose join gives it; on the main thread it ends the program.
+A trap in a `.parallel` body ends that body (it is printed when it happens, and what the body held is given back as above); the other bodies run to their end, and then the `.parallel` traps in its caller, naming how many bodies trapped and the trap of the first of them by element (the lowest index, whichever trapped first in time, so the message is the same at every run): `avant runtime: .parallel: 2 of 8 bodies trapped; the first: index 9 out of bounds …`. In a task that ends the task, whose join gives it; on the main thread it ends the program.
 
 These traps still end the program: inside a C callback, on the main thread outside an `std.http` handler (a handler's trap fails its request: [HTTP server](#http-server)), the runtime's own stops (the heap limit, the collector's checks), and a [stack overflow](#traps).
 
@@ -3697,7 +3716,9 @@ fn main {
 
 The size is fixed when the pool starts, at the first `spawn` or `.parallel`, or when `http.listen` without `loops:` takes it as its count of event loops ([HTTP server](#http-server)). A `sync.set_pool_size` after that, or with `n` outside 1 to 1,024, traps (`set_pool_size(3) after the thread pool's size was fixed: …`): a program never runs on a size it did not get. Call it at the start of `main`; it replaces a size given by `--avant-threads=N`.
 
-A task waiting in a channel's `recv` or `send`, or for a `Mutex`, stops counting as running, so a queued task may start, on a free pool thread or a new one, up to 1,024 threads (or `N`, if larger): two consumers waiting in `recv` with `--avant-threads=2` do not block a producer spawned after them. A task whose wait ends goes on once fewer than `N` tasks run. Past the thread limit, the runtime says so once on standard error (`avant runtime: tasks are queued while the pool's 1024 threads are all taken, …`) and queued tasks wait for a free thread.
+A task waiting in a channel's `recv` or `send`, or for a `Mutex`, stops counting as running, so a queued task may start, on a free pool thread or a new one, up to 1,024 threads (or `N`, if larger): two consumers waiting in `recv` with `--avant-threads=2` do not block a producer spawned after them. The standard library's waits do the same: a child process's (`process.run`, `process.output`, `output_into`, a signal's `recv`), a file's or a pipe's (`fs.read`, `fs.write`, `fs.append`, `fs.open`, `read_line`, `fs.walk`), `time.sleep_ms`, and the HTTP and WebSocket clients' (the connect and its host lookup, the request's round trip, `recv`, the handshake, `close`): with `--avant-threads=2`, three tasks each waiting for a child process that waits for a file a fourth task writes all end. A task serving an HTTP server gives its run back for the whole `serve`, and the handlers its thread runs meanwhile run outside the pool's count, as every other event loop's do. A task whose wait ends goes on once fewer than `N` tasks run. Past the thread limit, the runtime says so once on standard error (`avant runtime: tasks are queued while the pool's 1024 threads are all taken, …`) and queued tasks wait for a free thread.
+
+The system may refuse a thread (a process limit such as `ulimit -u`, a container's `pids.max`, no memory for its stack). If the pool cannot start its first thread, the program stops like a trap (`avant runtime: cannot start a thread for the task pool: Resource temporarily unavailable`, status 1; in an HTTP handler, its request fails). If it has threads already, it goes on with them: the runtime says so once (`avant runtime: the task pool cannot start another thread (…); it goes on with its 2 threads, …`), a queued task waits for a free thread as past the thread limit, and a new thread is tried again the next time one is needed. If every thread the pool has then waits on a task that only a new thread could run (tasks that each wait for all of them, more than the pool's threads), the program could wait for good: while new threads are refused, a watchdog looks at the pool, asks for the thread again, and when no task has ended and no thread has woken for a minute, every thread waiting in a channel, a `Mutex` or a join (none running, none in a `fun blocking` call) with a task queued, it stops the program like a trap (`avant runtime: the task pool cannot start another thread (Resource temporarily unavailable), and every one of its 2 threads has waited for 60000 ms with a task queued that only a new thread could run: …`, status 1). The same watchdog watches the pool at its thread limit, where the tasks wait for more tasks than the limit lets run (`avant runtime: the task pool has reached its limit of 1024 threads, and every one of them has waited for 60000 ms …`). `AVANT_POOL_WATCHDOG_MS` sets its time in milliseconds (100 to 86,400,000; `0` turns it off): a program whose tasks all wait, that long, for its main thread to give them work while the system refuses threads would be stopped by it.
 
 ## Memory
 
@@ -3713,7 +3734,7 @@ Structs live inline in their holder and optional references are plain pointers (
 
 Allocation-heavy code is where Avant is weakest:
 
-- **Many small objects.** A class instance is allocated inline (a compare, a store, the header, the zeroing) and a young collection touches only survivors, but many small live objects cost more time and memory than C's arena: `Binarytrees::Arena` is at 1.12× the best time and 1.12× the best memory.
+- **Many small objects.** A class instance is allocated inline (a compare, a store, the header, the zeroing) and a young collection touches only survivors, but many small live objects cost more time and memory than C's arena: `Binarytrees::Arena` is at 1.18× the best time and 1.12× the best memory.
 - **A large structure that all stays alive** (a big tree, a long list, a graph built once). With one thread, after two young collections in a row that keep nearly everything, the collector promotes each full young budget where it lies, without tracing or copying it; with several threads it still traces it (dense young blocks are aged in place, not copied). Either way it takes more memory than a hinted build ([Collection hints](#collection-hints)).
 - **A large live heap.** A full collection traces everything alive: its cost grows with the live data, not the garbage.
 
@@ -3782,12 +3803,12 @@ Each setting is an environment variable read once at start: a switch is `1` (on)
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `AVANT_HEAP_MAX_MB` | `0` (no limit) | the heap limit in MiB; a program that passes it stops with a "heap limit" message |
+| `AVANT_HEAP_MAX_MB` | `0` (no limit) | the heap limit in MiB; a program that passes it stops with status 1 and `heap limit: the live heap needs more than AVANT_HEAP_MAX_MB=N MiB`, as one stops when the system gives the collector no memory (`out of memory …`) |
 | `AVANT_YOUNG_MB` | `0` (adaptive, 4 to 32 MiB) | a fixed budget for the young generation, in MiB |
 | `AVANT_NURSERY` | `1` | `0` turns the young generation off: full, non-moving collections only |
 | `AVANT_GC_DEFRAG` | `1` | `0` turns off defragmentation of the mature space |
 | `AVANT_GC_PROOF` | `1` | `0` makes every complete collection (`gc.collect()`) a full one, even when the collector can prove that only young objects can have died |
-| `AVANT_HEAP_RESERVE_GB` | `64` | the address space reserved for the heap, in GiB (halved automatically if the OS refuses) |
+| `AVANT_HEAP_RESERVE_GB` | `64`, or a quarter of an address-space limit (`ulimit -v`) | the address space reserved for the heap, in GiB (halved automatically if the OS refuses, down to 256 MiB; refused there, the program stops before `main` with status 1: `cannot reserve the heap's address range`; a heap that fills the range stops the program with status 1: `heap reservation exhausted`) |
 | `AVANT_GC_STATS` | `0` | `1` prints one line of collector statistics on stderr at exit |
 | `AVANT_GC_VERIFY` | `0` | `1` runs the collector's self-checks (slow; for debugging the runtime) |
 | `AVANT_GC_STRESS` | `0` | `1` collects before every allocation (very slow; for testing) |
@@ -3822,6 +3843,7 @@ A `lib NAME { ... }` block holds `fun` declarations (`fun` for a C function, `fn
 - One C function may be bound in several `lib` blocks (a program's own beside a library module's, such as `std.sync`'s) when each declares the same signature; each call goes through its own binding. Another signature is a compile error naming the first binding (`C function avant_chosen_threads is already bound as pool_rt.avant_chosen_threads(): Int in std.sync; a second binding of it must declare the same signature, not (): Int32`).
 - The runtime's own C functions (`avant_c_str`, `avant_alloc_slow`, every entry the compiler calls) are reserved: a `fun` of that name is a compile error (`C function avant_c_str is reserved: ...`).
 - A C function that answers through a pointer (`int *out`, `natsMsg **msg`) takes `&x`, the address of a local: C writes it during the call, and afterwards `x` holds what C wrote (`msg: Ptr(Msg)? = nil`, then `nats.natsMsg_Create(&msg, ...)`). `x` is a local whose type is the parameter's pointee (`Int32` for `Ptr(Int32)`, `Ptr(Msg)?` for `Ptr(Ptr(Msg)?)`; a narrow pointee such as `Ptr(UInt8)` takes an `Int`, range-checked on the way in); `&x` is only a `fun` argument, never a field, an element or a value, so C never holds the address of anything the collector moves.
+- A C function that may wait (a driver's request, a read of a socket, a sleep) is declared `fun blocking NAME(...)`, or inside a `blocking { }` group of the `lib`: [Blocking calls](#blocking-calls).
 - C++ is reached only through `extern "C"` functions.
 
 ```avant
@@ -3997,7 +4019,7 @@ A plain `Ptr(T)` can still hold NULL when C gives one: a field read or written t
 
 The collector moves objects, so a heap value handed to C must stay put while C can see it.
 
-- **For a call**, nothing is needed: arguments stay put while the C function runs.
+- **For a call**, nothing is needed: arguments stay put while the C function runs (a [blocking call](#blocking-calls)'s are pinned for it).
 - **For a bounded span longer than a call**, `pin(value) { ... }` keeps it put for the block and unpins it on every way out; pins are counted, so nested pins compose.
 - **Stored into a C field** (`h.name = s`), a `String` stays pinned until `release` says C is done with that field; overwriting the field keeps the old value pinned too. A slice that shares its string's bytes is stored as a copy of its own.
 
@@ -4081,6 +4103,45 @@ fn main {
 ```
 
 A capturing lambda, a `fn` value held in a variable, and a C function returning a function pointer do not compile. A callback's type may use the five narrow names (`fn(UInt8, Float32): Int16`): the Avant function takes and returns their Avant types (`fn(Int, Float64): Int`), each argument converts exactly on the way in, and the result is checked on the way out (out of range traps; a `Float64` rounds to the nearest `Float32`), as for a `fun`'s own parameters.
+
+A callback may run on a thread the C library started (an event loop's, a delivery thread), and a binding written for such a library has four things to know:
+
+- The thread needs nothing from the binding: its first callback registers it with the collector, it is native between callbacks (it holds no collection up while it waits in C), and its exit unregisters it.
+- An Avant object C keeps for later callbacks (a context passed as `ctx`, `closure` or `privdata`) must stay put as long as C holds it: pin it (`pin(ctx) { ... }`) around the whole span in which C may call back with it, not only the call that hands it over.
+- The checker cannot see that C shares the context with another thread: a callback that writes the context's fields directly races the program's own threads, and nothing refuses it. Share through a `sync.Mutex` or a `sync.Channel` the context holds instead: a callback may lock the one and send on the other, so a library's thread can hand each message to a task.
+- A C function that waits for such a callback to run (a synchronous call that the library's own thread completes, a disconnect that joins its event loop) is declared [`fun blocking`](#blocking-calls). Without the mark the program hangs: the callback's registration, and any collection it needs, waits for the caller, which waits in C for the callback.
+
+### Blocking calls
+
+A C function that can wait (for the network, a disk, a lock, a timer or another thread) is declared `fun blocking`, or inside a `blocking { }` group of its `lib`:
+
+```avant
+lib c {
+  fun blocking usleep(us: UInt32): Int32
+  blocking {
+    fun sleep(seconds: UInt32): UInt32
+  }
+}
+
+fn main {
+  h = spawn {
+    _ = c.usleep(200000)    // 0.2 s in C; the other threads go on meanwhile
+    1
+  }
+  n = 0
+  for i in 0..100000 {
+    n += "item-${i}".size   // allocates, and collects, while the task waits
+  }
+  puts(n + (h.join() ?? 0))   // => 988891
+}
+```
+
+- **While a blocking call runs, its thread is native:** the other threads allocate and collect without waiting for it. An unmarked call that blocks holds every other thread's next collection until it returns, and one that waits for another Avant thread (a C library's thread calling back) never returns.
+- **In a task, the call gives its pool run back** while C blocks, so a queued task starts at once, and waits for a run again before the task goes on: two tasks in a driver's round trip no longer keep a pool of 2 from running a third.
+- **Its heap arguments stay pinned for the call:** a `String` or `Bytes`, an array, a hash, a `Buf` or a class object, and an array's or a `Buf`'s elements, which C may read in place; the strings of a struct passed by value too. The result, and what C wrote through `&x`, are read after the thread is back.
+- **What C may touch meanwhile** is C memory and the call's own arguments: not other Avant objects (what an argument's fields point to may move), and no runtime function except through a callback. A callback C makes during the call, on the caller's thread or its own, runs as any Avant code: the thread rejoins the collector for it and is native again after it.
+- **When to mark:** every call that may wait: a driver's request (`valkeyCommandArgv`, `mongoc_cursor_next`, `natsSubscription_NextMsg`, `sqlite3_step` on a busy database), a read of a socket or a pipe, a sleep, a lock, a join. A call that only computes (`strlen`, `crc32`) stays unmarked: an unmarked call compiles to the call alone, and a marked one adds a few runtime calls and its pins.
+- `avant bind` never adds the mark: whether a function waits is in its documentation, not in its header.
 
 ### Linking C code
 
@@ -4640,7 +4701,7 @@ Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engine
 
 **At a limit a match is never "no match"**: `find`, `count`, `replace`, `split` and `matches` trap with the operation and PCRE2's reason (`avant runtime: regex.Regex.replace: match limit exceeded (PCRE2 error -47)`), and their `try_` twins (`try_find`, `try_count`, `try_replace`, `try_replace_into`, `try_split`, `try_matches`) return a `RegexError`. Server code, and any code that matches a pattern or a text from outside, sets the limits and uses the `try_` forms: one request must not end the program.
 
-**Two engines.** re2c compiles a string-literal pattern with at most one capture group and no named groups to a native scanner. Any other pattern runs on PCRE2's JIT; a literal one (with a literal `caseless`, if given) gets a note on stderr, so `avant run`'s stdout stays the program's. Both ship inside the release. Without a `re2c` binary literal patterns run on PCRE2 too; `AVANT_RE2C` names another binary. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
+**Two engines.** re2c compiles a string-literal pattern with at most one capture group and no named groups to a native scanner. Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) gets a note on stderr, so `avant run`'s stdout stays the program's. Both ship inside the release. Without a `re2c` binary literal patterns run on PCRE2 too; `AVANT_RE2C` names another binary. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
 
 ### std.http
 
@@ -4698,7 +4759,7 @@ fn main {
 | `server.port()` | — | `Int`: the bound port | — | |
 | `get`, `post`, `put`, `delete`, `patch`, `route(method, path)` | `path: String` (and `method: String`), then the handler, a lambda | the `Server` | one registered from a handler while serving traps (`avant runtime: route GET /x registered while the server is serving: register every route before serve`; the handler's request fails, answered 500) | **routes** are exact paths; no pattern router, middleware or streaming: a framework routes from the fallback. Register every route, WebSocket ones too, the fallback, timers and hooks, before `serve` |
 | `fallback((req) { ... })` | the handler, a lambda | the `Server` | as a route | **the fallback**: every request no route names by its method and path goes to it (without one, the server answers 404), so a framework's router gets every request (`/messages/42`); a second call replaces the first |
-| `every(ms, () { ... })` | `ms: Int` (1 or more), a lambda | the `Server` | a period under 1 traps (`avant runtime: http.Server.every(0): a period is 1 ms or more`) | runs every `ms` while serving, the first time `ms` after `serve` starts, on the server's first loop thread; like a handler it must not block, and a trap in it is printed and the server goes on |
+| `every(ms, () { ... })` | `ms: Int` (1 or more), a lambda | the `Server` | a period under 1 traps (`avant runtime: http.Server.every(0): a period is 1 ms or more`); nothing else: every timer of a server shares the one system timer `http.listen` made, so `every` needs no descriptor and cannot fail | runs every `ms` while serving, the first time `ms` after `serve` starts, on the server's first loop thread; each period is counted from the last deadline, so the timer does not drift, and periods missed while the loop was busy (a slow handler) are skipped, not run in a burst; timers due together run in the order `every` was called; like a handler it must not block, and a trap in it is printed and the server goes on |
 | `on_close(() { ... })` | a lambda | the `Server` | as a route | runs once when the server stops, on the thread that called `serve`, after its loops stopped and before `serve` returns (in `close` for a server never served); hooks run in their order |
 | a handler, `(req) { ... }` | a `Request` | a `Response` | — | the fields `method` and `path`; `req.query()`, the raw query (`String?`, without the `?`); `req.header(name)`, a header's first value (`String?`, any case); `req.headers()`, all of them; `req.body()`, the body (`Bytes`), and `req.body_text()`, the body as text (`String?`, `nil` when it is not UTF-8); `req.peer()`, the peer's address (`"127.0.0.1"`, `"::1"`; an IPv4-mapped address as IPv4; no port). **A request's headers and peer are read while its handler runs**: they stay in the connection's buffer, and the first read builds the header set (a handler that reads none allocates nothing for them); once the handler has returned, that buffer holds the next requests, so a read then traps (`avant runtime: http.Request.header(name) after the request's handler returned: …`, naming the program's call). A request handed to a task takes them first (`hs = req.headers()`, `who = req.peer()` before the `spawn`); a request from `Request.build` keeps its own |
 | `http.Response.text(body, status = 200)`, `http.Response.bytes(body, status = 200)` | `body`: a `String`, `Bytes`; `status: Int` | a `Response` | a `status` outside 200 to 599 traps when written (`avant runtime: a response's status 99 is not 200 to 599: …`): a 1xx is an interim answer, never a handler's (the WebSocket upgrade's 101 is the server's) | the only ways to build one; the server sets `Content-Length` and `Connection` |
@@ -4883,8 +4944,8 @@ fn main {
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `ws.connect(url, timeout_ms = 10000)` | `url: String`, `timeout_ms: Int` | `WsConnection \| HttpError` | an `HttpError` without connecting for a URL with a space or a control character | `timeout_ms` covers the connection and its handshake |
-| `recv(timeout_ms = -1)` | `timeout_ms: Int` | `WsMessage? \| WsClosed` | a `WsClosed` once the connection has ended: `code` (the peer's, 1005 when its close frame named none, 1006 without one or after this side's `close`), `reason`, and `clean` (whether a close frame came) | `nil` only when the timeout passed on an open connection. Blocks: never call `recv` from a server handler |
+| `ws.connect(url, timeout_ms = 10000, max_message = 1048576)` | `url: String`, `timeout_ms: Int`, `max_message: Int` | `WsConnection \| HttpError` | an `HttpError` without connecting for a URL with a space or a control character; "handshake failed" for an answer that is not a valid acceptance (its status 101, `Upgrade`, `Connection` and `Sec-WebSocket-Accept` fields checked) | `timeout_ms` covers the connection and its handshake. A message from the server longer than `max_message` (the server's limit of the same name) ends the connection with 1009; a frame that breaks the protocol with 1002; a text message that is not UTF-8 with 1007 |
+| `recv(timeout_ms = -1)` | `timeout_ms: Int` | `WsMessage? \| WsClosed` | a `WsClosed` once the connection has ended: `code` (the peer's, 1005 when its close frame named none, 1006 without one or after this side's `close`), `reason`, `clean` (whether a close frame came), and `failed` (the close code this side ended the connection with when the server broke a rule: 1002 the protocol, 1007 text not UTF-8, 1009 a message past `max_message`, 1011 out of memory; 0 otherwise) | `nil` only when the timeout passed on an open connection. Blocks: never call `recv` from a server handler |
 | `close_code` | — | `Int` | — | 1006 until a close frame arrives |
 | `send_text`, `send_bytes`, `send_message` | a `String`, `Bytes`, a `WsMessage` (sent as it came, text or binary) | `Void \| WsSendError` | `WsSendError.closed` after `close`; `full` when no memory is left to queue it | |
 | `close` | — | — | — | after `close`, every copy of the connection answers as closed, whatever opens later: a send returns `WsSendError.closed`, `recv` a `WsClosed` (1006), `close_code` 1006, and another `close` does nothing |
@@ -5107,7 +5168,7 @@ With no path, `tests/` is relative to the nearest `avant.toml`, or to the curren
 | `--coverage` | instrument the tests, print a coverage table after the summary, write `coverage/lcov.info` |
 | `--skip-exclusive` | leave out the files listed in `[test] exclusive` (required when `--shard` would include one) |
 | `--only-exclusive` | run only the files listed in `[test] exclusive` (so the slices of a `--shard` run, each with `--skip-exclusive`, and this one together are every file once; not with `--shard` or `--skip-exclusive`) |
-| `--file-limit SECONDS` | stop a test process that runs longer and fail its file: a file's compile, its serial run and each of its parallel tests have the limit each (default 900; 0 for none; `AVANT_TEST_FILE_LIMIT` sets it too). The process's group gets `SIGTERM`, then `SIGKILL` five seconds later; the `FAIL` line says `the test process timed out after 900 s (--file-limit)`. Once a minute the runner names on standard error the processes running longer than that |
+| `--file-limit SECONDS` | stop a test process that hangs or spins and fail its file: a file's compile, its serial run and each of its parallel tests have the limit each (default 900; 0 for none; `AVANT_TEST_FILE_LIMIT` sets it too). The limit is the CPU time of the process and everything it started, not the wall clock, so a loaded machine slows a test without failing it: a process is stopped when its tree has used that much CPU time, when nothing of it has moved (no CPU time used, no process started or ended) for 300 s or the limit if that is less, or when it has run four times the limit on the clock. The process's group gets `SIGTERM`, then `SIGKILL` five seconds later; the `FAIL` line says which, as `the test process used 900 s of CPU time (--file-limit)`. Once a minute the runner names on standard error the processes running longer than that |
 | `-h`, `--help` | print the flags and exit 0 |
 
 `--jobs=N`, `--shard=I/N`, `--junit=PATH`, `--name=PATTERN` and `--file-limit=SECONDS` work too. An unknown flag, or a `--`, is an error: test programs get no arguments.
@@ -5476,7 +5537,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.52.0 `--release --cpu=v3` on 2026-11-26 (the other languages' LangArena runs 2026-11-14); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.53.0 `--release --cpu=v3` on 2026-12-02 (the other languages' LangArena runs 2026-11-14); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -5484,49 +5545,49 @@ How each number was taken, the per-task tables, where Avant loses and every note
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.560** | 26.7 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.61× | 0.86× | 1.68× |
-| C (GCC) | 143.231 | 23.0 MB | 1.67× | 0.86× | 1.75× |
-| Rust | 137.709 | 29.3 MB | 1.61× | 1.10× | 1.70× |
-| Crystal | 194.527 | 65.2 MB | 2.27× | 2.44× | 2.58× |
-| Go | 311.401 | 62.8 MB | 3.64× | 2.35× | 3.14× |
+| Avant | **85.243** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.62× | 0.86× | 1.69× |
+| C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.86× | 1.76× |
+| Rust | 137.709 | 29.3 MB | 1.62× | 1.10× | 1.72× |
+| Crystal | 194.527 | 65.2 MB | 2.28× | 2.44× | 2.60× |
+| Go | 311.401 | 62.8 MB | 3.65× | 2.35× | 3.16× |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 349,322 | 3.8 MB | **4,146,750** | 4.1 MB |
-| C (h2o) | 342,333 | 9.6 MB | 1,613,897 | 10.6 MB |
-| Rust (std, thread per connection) | 343,102 | 6.7 MB | 1,760,869 | 19.7 MB |
-| Rust (hyper) | **350,926** | 13.3 MB | 3,943,840 | 28.5 MB |
-| Go (`net/http`) | 185,580 | 30.0 MB | 433,562 | 85.6 MB |
-| Go (fasthttp) | 342,326 | 18.2 MB | 3,443,280 | 28.5 MB |
-| Crystal (`HTTP::Server`) | 162,479 | 33.6 MB | 304,384 | 101.1 MB |
-| Valk (`http.serve_fast`) | 321,096 | 22.9 MB | 3,743,528 | 83.2 MB |
+| Avant (`std.http`) | 352,118 | 3.9 MB | **4,111,515** | 4.2 MB |
+| C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
+| Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
+| Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
+| Go (`net/http`) | 184,273 | 30.0 MB | 426,660 | 80.9 MB |
+| Go (fasthttp) | 341,769 | 18.0 MB | 3,443,206 | 28.2 MB |
+| Crystal (`HTTP::Server`) | 162,739 | 34.8 MB | 298,873 | 105.9 MB |
+| Valk (`http.serve_fast`) | 320,905 | 23.0 MB | 3,800,142 | 83.2 MB |
 
 ### WebSocket servers
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 82,193 | 4.6 MB |
-| C (h2o) | 79,087 | 9.1 MB |
-| Rust (std, thread per connection) | **90,969** | 2.6 MB |
-| Go (`net/http`) | 53,648 | 11.4 MB |
-| Crystal (`HTTP::Server`) | 63,764 | 11.3 MB |
+| Avant (`std.http`) | 79,751 | 4.7 MB |
+| C (h2o) | 71,798 | 9.0 MB |
+| Rust (std, thread per connection) | **88,843** | 2.6 MB |
+| Go (`net/http`) | 53,492 | 11.4 MB |
+| Crystal (`HTTP::Server`) | 63,826 | 11.4 MB |
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine, 2026-11-26.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine, 2026-12-02.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.8** | 5.12 | 182 | **0.449** | **16.9** | 34.4 | 156 | **0.513** | 85.8 |
-| Valk | 40.8 | **0.898** | **173** | 84.0 | 21.1 | **19.8** | **117** | 0.545 | 81.1 |
-| Go | 369 | 16804 | 269 | 18.2 | **16.9** | 325 | 809 | 18.960 | **43.5** |
-| D | 454 | 5165 | 462 | 28.3 | 23.7 | 303 | 793 | 7.419 | 161.0 |
-| C# | 226 | 9359 | 592 | 74.4 | 32.7 | 124 | 409 | 11.069 | 156.5 |
-| Crystal | 335 | 3755 | 331 | 6.75 | 26.3 | 108 | 284 | 5.028 | 185.6 |
-| Java | 148 | 15932 | 421 | 20.7 | 25.7 | 124 | 226 | 17.275 | 254.4 |
+| Avant | **39.7** | 5.12 | 184 | **0.443** | **16.9** | 34.3 | 154 | **0.514** | 85.8 |
+| Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
+| Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
+| D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
+| C# | 226 | 9385 | 591 | 75.3 | 32.6 | 124 | 408 | 11.110 | 156.6 |
+| Crystal | 336 | 3753 | 326 | 6.59 | 26.6 | 108 | 284 | 5.015 | 185.7 |
+| Java | 147 | 16088 | 417 | 20.8 | 25.0 | 119 | 225 | 17.354 | 254.6 |
 
 ## Goals
 
@@ -5545,8 +5606,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-11-26, release 0.52.0, five code addresses with the runtime's code moved too and innermost loops aligned to 16 bytes within a line): the median task 0.98× the best's time, 1.24× its memory (1.21× by the exact peak); beyond 1.5×, no task in time and 8 in memory (7 by the exact peak); 8 behind Crystal or Go ([Where Avant loses](BENCHMARKS.md#where-avant-loses)); allocation-heavy code is the weakest ([What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-11-26): the most pipelined requests a second of the eight servers, at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo 0.90× Rust's thread-per-connection server and 1.04× h2o's ([HTTP and WebSocket servers](#http-servers)).
+- **LangArena** (2026-12-02, release 0.53.0, five code addresses with the runtime's code moved too and innermost loops aligned to 16 bytes within a line): the median task 0.97× the best's time, 1.25× its memory (1.22× by the exact peak); beyond 1.5×, no task in time and 8 in memory (8 by the exact peak); 8 behind Crystal or Go ([Where Avant loses](BENCHMARKS.md#where-avant-loses)); allocation-heavy code is the weakest ([What allocation costs today](#what-allocation-costs-today)).
+- **HTTP** (2026-12-02): the most pipelined requests a second of the eight servers, at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo 0.90× Rust's thread-per-connection server and 1.11× h2o's ([HTTP and WebSocket servers](#http-servers)).
 - **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.

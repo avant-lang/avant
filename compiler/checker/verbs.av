@@ -27,10 +27,6 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
   c = expr.callee
   seq = object.is_string() || object.is_bytes() || object.is_buf() || object.is_array()
   if c == "is_empty" && (seq || object.is_hash() || object.is_set()) {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "is_empty does not take a block")
-      return checker_self.t_bool()
-    }
     if expr.args.size != 0 {
       checker_self.fail(expr.loc, "is_empty takes no arguments")
       return checker_self.t_bool()
@@ -40,10 +36,6 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
   }
   if (c == "try_shl" || c == "try_shr") && object.is_integer() {
     res = ty_nilable(object)
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${c} does not take a block")
-      return res
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "${c} takes one Int, the shift amount")
       return res
@@ -65,14 +57,7 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
     return checker_self.check_search_verb(expr, object)
   }
   if (c == "slice" || c == "try_slice") && seq {
-    res = object
-    if c == "try_slice" {
-      res = ty_nilable(object)
-    }
-    if b = expr.block {
-      checker_self.fail(expr.loc, "${c} does not take a block")
-      return res
-    }
+    res = if c == "try_slice" { ty_nilable(object) } else { object }
     if expr.args.size != 1 && expr.args.size != 2 {
       checker_self.fail(expr.loc, "${c} takes start and stop, or start alone (to the end)")
       return res
@@ -85,10 +70,7 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
       }
     }
     if c == "try_slice" {
-      name = "__avant_try_slice"
-      if expr.args.size == 1 {
-        name = "__avant_try_slice_from"
-      }
+      name = if expr.args.size == 1 { "__avant_try_slice_from" } else { "__avant_try_slice" }
       checker_self.call_verb_template(expr, name, object)
     }
     return res
@@ -114,14 +96,7 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
   } else if c == "count" {
     res = checker_self.t_int()
   }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${c} does not take a block")
-    return res
-  }
-  most = 1
-  if c == "index_of" {
-    most = 2
-  }
+  most = if c == "index_of" { 2 } else { 1 }
   if expr.args.size < 1 || expr.args.size > most {
     shape = "one pattern: a String, Bytes, Buf or a byte"
     if c == "index_of" {
@@ -164,9 +139,10 @@ pub fn (checker_self: Checker) search_array_from(expr: Expr, e: Ty) {
       checker_self.derive_eq_method(e, expr.loc)
     }
   }
-  name = "__avant_index_of_from"
-  if expr.callee == "last_index_of" {
-    name = "__avant_last_index_of"
+  name = if expr.callee == "last_index_of" {
+    "__avant_last_index_of"
+  } else {
+    "__avant_index_of_from"
   }
   checker_self.call_verb_template(expr, name, e)
 }
@@ -192,10 +168,6 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
     return checker_self.t_void()
   }
   if c == "join" {
-    if b = expr.block {
-      checker_self.fail(expr.loc, "join does not take a block")
-      return checker_self.t_string()
-    }
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "join takes one String, the separator")
       return checker_self.t_string()
@@ -222,10 +194,6 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
   res = ty_array(e)
   if c == "first" || c == "last" {
     res = ty_nilable(e)
-  }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${c} does not take a block")
-    return res
   }
   if expr.args.size != 0 {
     checker_self.fail(expr.loc, "${c} takes no arguments")
@@ -260,20 +228,13 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
 // are equal when neither comes first.
 pub fn (checker_self: Checker) check_binary_search(expr: Expr, array: Ty, e: Ty): Ty {
   res = ty_nilable(checker_self.t_int())
-  if b = expr.block {
-    checker_self.fail(expr.loc, "binary_search takes one value, not a function")
-    return res
-  }
   if expr.args.size != 1 {
     checker_self.fail(expr.loc, "binary_search takes one value, the element to find")
     return res
   }
-  got = checker_self.check_expr_as(expr.args[0], e)
+  _ = checker_self.check_expr_as(expr.args[0], e)
+  // check_expr_as refuses an argument that is not an e.
   if checker_self.has_err() {
-    return res
-  }
-  if !ty_assignable(got, e) {
-    checker_self.fail(expr.args[0].loc, "binary_search expects ${e.show()}, got ${got.show()}")
     return res
   }
   if checker_self.is_ordered_ty(e) {
@@ -296,22 +257,9 @@ pub fn (checker_self: Checker) check_binary_search(expr: Expr, array: Ty, e: Ty)
 pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
   res = checker_self.t_void()
   key = Expr.new(ex_lambda, expr.loc)
-  if bl = expr.block {
-    if expr.args.size != 0 {
-      checker_self.fail(expr.loc, "sort_by takes one function, (x) { key }")
-      return res
-    }
-    if !bl.paren {
-      checker_self.fail(bl.loc, "sort_by takes a lambda: write sort_by((x) { key }) or sort_by (x) { key }")
-      return res
-    }
-    if bl.params.size != 1 {
-      checker_self.fail(bl.loc, "sort_by takes a function of one parameter, (x) { key }")
-      return res
-    }
-    key = Expr.new(ex_lambda, bl.loc)
-    key.block = bl
-  } else if expr.args.size == 1 {
+  // A lambda stays the argument: sort_by is not among the verbs whose
+  // lambda becomes the call's block (absorb_lambda_arg).
+  if expr.args.size == 1 {
     // A function by its name, or a variable holding one.
     key = expr.args[0]
   } else {
@@ -346,21 +294,18 @@ pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
 pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty): Ty {
   c = expr.callee
   res = checker_self.t_void()
-  if c == "delete_at" {
-    res = e
-  } else if c == "try_delete_at" {
-    res = ty_nilable(e)
-  } else if c == "shuffled" {
-    res = ty_array(e)
+  switch c {
+    case "delete_at" {
+      res = e
+    }
+    case "try_delete_at" {
+      res = ty_nilable(e)
+    }
+    case "shuffled" {
+      res = ty_array(e)
+    }
   }
-  if b = expr.block {
-    checker_self.fail(expr.loc, "${c} does not take a block")
-    return res
-  }
-  want = 1
-  if c == "insert" {
-    want = 2
-  }
+  want = if c == "insert" { 2 } else { 1 }
   if expr.args.size != want {
     shape = "one argument"
     if c == "insert" {
@@ -563,10 +508,7 @@ pub fn verb_template_source(name: String): String {
     return "fn __avant_shuffled(xs: Array(T), rng: R): Array(T) {\n  ys = xs.dup()\n  ys.shuffle(rng)\n  ys\n}\n"
   }
   if name == "__avant_try_shl" || name == "__avant_try_shr" {
-    op = "<<"
-    if name == "__avant_try_shr" {
-      op = ">>"
-    }
+    op = if name == "__avant_try_shr" { ">>" } else { "<<" }
     return "fn ${name}(x: T, n: Int, width: Int): T? {\n  if n < 0 || n >= width {\n    return nil\n  }\n  x ${op} n\n}\n"
   }
   ""
@@ -600,10 +542,6 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     checker_self.fail(expr.loc, "${c} takes one function, (x) { ... }")
     return res
   }
-  if !b.paren {
-    checker_self.fail(b.loc, "${c} takes a lambda: write ${c}((x) { ... }) or ${c} (x) { ... }")
-    return res
-  }
   if b.params.size != 1 {
     checker_self.fail(b.loc, "${c} takes a function of one parameter, (x) { ... }")
     return res
@@ -620,6 +558,9 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
   }
   bt = checker_self.check_walk_value(b, c, want)
   checker_self.loop_depth -= 1
+  if !checker_self.has_err() {
+    checker_self.note_block_walk_proof(expr, b, array, e)
+  }
   checker_self.pop_scope()
   checker_self.end_places(saved_places)
   checker_self.end_plain_walks(saved_walks)
@@ -661,12 +602,12 @@ pub fn (checker_self: Checker) check_hash_delete_if(expr: Expr, hash: Ty, is_set
     checker_self.fail(expr.loc, "delete_if takes one function, ${form}")
     return res
   }
-  if !b.paren {
-    checker_self.fail(b.loc, "delete_if takes a lambda: write delete_if(${form}) or delete_if ${form}")
-    return res
-  }
   if b.params.size != n {
-    checker_self.fail(b.loc, "delete_if on ${hash.show()} takes a function of ${n} parameters, ${form}")
+    what = "${n} parameters"
+    if n == 1 {
+      what = "1 parameter"
+    }
+    checker_self.fail(b.loc, "delete_if on ${hash.show()} takes a function of ${what}, ${form}")
     return res
   }
   if k = hash.key {

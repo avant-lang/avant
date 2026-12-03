@@ -1,0 +1,25 @@
+// Regex.count must count the matches that `matches` walks. An empty
+// match found ahead of where the search started (`$` on "ab": found at 2
+// from 0) was counted twice by released versions: the search restarted
+// at the match and found it again, so `$` on "ab" counted 2. The fixed
+// compiler steps one byte past an empty match: 1.
+
+import std.regex
+
+fn main {
+  pats = ["$", "x*$", "\\b"]
+  texts = ["ab", "a b", ""]
+  for p in pats {
+    if r = regex.Regex.compile(p) {
+      for t in texts {
+        walked = 0
+        it = r.matches(t)
+        while m = it.next() {
+          walked += 1
+        }
+        puts("${p} on \"${t}\": count ${r.count(t)}, matches ${walked}")
+      }
+      r.close()
+    }
+  }
+}

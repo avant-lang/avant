@@ -349,15 +349,20 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
       found = checker_self.find_const(e.ident, m, e.loc)
     } else if obj = e.object, obj.kind == ex_name {
       found = checker_self.find_qualified_const(obj.ident, e.ident, m)
+      if _ = found {
+      } else if hidden = checker_self.const_at(obj.ident, e.ident) {
+        if d = hidden.def, !d.vis {
+          checker_self.fail(e.loc, "constant ${e.ident} is private to module ${obj.ident}; mark it pub")
+        } else {
+          checker_self.fail(e.loc, "constant ${obj.ident}.${e.ident} is in a module this one does not import; import ${obj.ident}")
+        }
+        return nil
+      }
     }
     if cv = found {
       if checker_self.const_value(cv, e.loc) {
         return cv
       }
-      return nil
-    }
-    if k == ex_name {
-      checker_self.fail(e.loc, "a constant's value is computed when compiling, from literals, other constants and operators: ${e.ident} is not a constant")
       return nil
     }
   }
@@ -382,6 +387,9 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
       return nil
     }
   }
+  // A defensive stop: a constant whose value is not of these forms is
+  // computed before main (const_values.av) and never folded here; a
+  // qualified name another module hides is refused above.
   checker_self.fail(e.loc, "a constant holds a scalar (an integer, a Float64, a Bool or a character literal), computed from literals, other constants and operators")
   nil
 }
@@ -394,7 +402,7 @@ pub fn (checker_self: Checker) fold_unary(e: Expr, v: ConstVal): ConstVal? {
         checker_self.fail(e.loc, "the constant's value overflows Int")
         return nil
       }
-      return cv_of_int(0 - v.iv)
+      return cv_of_int(-v.iv)
     }
     if v.kind == cv_float {
       return cv_of_float(0.0 - v.fv)
@@ -471,14 +479,8 @@ pub fn (checker_self: Checker) fold_binary(e: Expr, a: ConstVal, b: ConstVal): C
       checker_self.fail(e.loc, "a negative literal does not fit in UInt64")
       return nil
     }
-    x2 = a.uv
-    if a.kind == cv_int {
-      x2 = a.iv.to_u64()
-    }
-    y2 = b.uv
-    if b.kind == cv_int {
-      y2 = b.iv.to_u64()
-    }
+    x2 = if a.kind == cv_int { a.iv.to_u64() } else { a.uv }
+    y2 = if b.kind == cv_int { b.iv.to_u64() } else { b.uv }
     return checker_self.fold_u64(e, op, x2, y2)
   }
   checker_self.fold_int(e, op, a.iv, b.iv)
@@ -720,10 +722,7 @@ pub fn (checker_self: Checker) check_const_label(label: CaseLabel, disc: Ty): Bo
 pub fn (checker_self: Checker) check_enum_consts {
   for sdef in checker_self.program.structs {
     if decl = sdef.enum_of, decl.first_named >= 0 {
-      next = 0
-      if decl.first_named > 0 {
-        next = decl.vals[decl.first_named - 1] + 1
-      }
+      next = if decl.first_named > 0 { decl.vals[decl.first_named - 1] + 1 } else { 0 }
       for i in decl.first_named..decl.names.size {
         value = next
         loc = decl.locs[i]

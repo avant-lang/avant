@@ -83,7 +83,12 @@
  * a task root, a pin, a frame slot's own location and the keep list may
  * name the inside of an object (generated code roots a field's or an
  * element's address; runtime C roots what it holds), and are resolved by
- * the start bits (gc_object_payload).
+ * the start bits (gc_object_payload). A frame slot of a Ptr or an
+ * address (compiler/mir/types.av, words: a root word, never a heap
+ * reference word) may hold any value C gave it, a small handle among
+ * them (std.regex keeps an re2c scanner's number in a Ptr(Void)): the
+ * lookups take every root word as an integer until the range test
+ * passes it.
  *
  * What relies on it. The traces classify a field's word by one compare
  * (gc_field_object below: the header's offset from gc_heap.base against
@@ -149,6 +154,34 @@
 #error "CARD_SHIFT above 10: a chunk's card slice would not be whole pages"
 #endif
 #define CARD_SIZE (1u << CARD_SHIFT)
+/* The heap's geometry above is the collector's own, and some of its names
+ * are common: <linux/fs.h> defines BLOCK_SIZE as 1024, other system
+ * headers PAGE_SIZE and PAGE_SHIFT. A system header included after this
+ * one would replace a value with no warning (none is given for a system
+ * header), and every unit that read it would see a wrong heap. So each
+ * name is final: with clang a later definition of one is an error, in a
+ * system header too. */
+#ifdef __clang__
+#pragma clang final(ALIGN)
+#pragma clang final(LINE_SHIFT)
+#pragma clang final(BLOCK_SHIFT)
+#pragma clang final(CHUNK_SHIFT)
+#pragma clang final(LINE_SIZE)
+#pragma clang final(LINES_PER_BLOCK)
+#pragma clang final(BLOCK_SIZE)
+#pragma clang final(CHUNK_SIZE)
+#pragma clang final(BLOCKS_PER_CHUNK)
+#pragma clang final(START_WORDS)
+#pragma clang final(PAGE_SHIFT)
+#pragma clang final(PAGE_SIZE)
+#pragma clang final(PAGES_PER_CHUNK)
+#pragma clang final(PAGE_WORDS)
+#pragma clang final(CHUNK_START_WORDS)
+#pragma clang final(LOS_LIMIT)
+#pragma clang final(CARD_SHIFT)
+#pragma clang final(CARD_SIZE)
+#pragma clang diagnostic error "-Wfinal-macro"
+#endif
 #define SCALAR_LOS_MIN 6144
 _Static_assert(SCALAR_LOS_MIN == AVANT_GC_BYTES_LARGE, "avant_gc.h's large Bytes size is SCALAR_LOS_MIN");
 /* The default young budget: 4 MiB, chosen among 4, 8 and 16 MiB on the
@@ -660,12 +693,15 @@ typedef AvantGcFrame Frame;
   } while (0)
 
 /* Whether a record holds its root words in place (generated code's), and
- * its desc. */
-static inline uintptr_t gc_frame_desc(const Frame *f) {
+ * its desc. These helpers and gc_thread_frames are always in line, so the
+ * stalled-handshake report, which reads a running thread's chain on
+ * purpose and is not instrumented by ThreadSanitizer, reads it with no
+ * instrumented call of its own. */
+static inline __attribute__((always_inline)) uintptr_t gc_frame_desc(const Frame *f) {
   return (uintptr_t)f->slots;
 }
 
-static inline int gc_frame_inplace(const Frame *f) {
+static inline __attribute__((always_inline)) int gc_frame_inplace(const Frame *f) {
   return (gc_frame_desc(f) & (AVANT_GC_FRAME_INPLACE | AVANT_GC_FRAME_MAPPED)) != 0;
 }
 
@@ -714,17 +750,17 @@ static inline void **gc_frame_words(const Frame *f) {
 /* A record's scope bits (AVANT_GC_SCOPE_OPEN, AVANT_GC_FRAME_C): none
  * for an in-place record, whose words after prev and desc are its
  * function's locals. */
-static inline uint32_t gc_frame_scope(const Frame *f) {
+static inline __attribute__((always_inline)) uint32_t gc_frame_scope(const Frame *f) {
   return gc_frame_inplace(f) ? 0u : f->scope;
 }
 
 /* A record generated code linked (not a runtime scope, not a user C
  * frame), and its slot count. */
-static inline int gc_frame_generated(const Frame *f) {
+static inline __attribute__((always_inline)) int gc_frame_generated(const Frame *f) {
   return (gc_frame_scope(f) & (AVANT_GC_SCOPE_OPEN | AVANT_GC_FRAME_C)) == 0;
 }
 
-static inline uint32_t gc_frame_slot_count(const Frame *f) {
+static inline __attribute__((always_inline)) uint32_t gc_frame_slot_count(const Frame *f) {
   uintptr_t d = gc_frame_desc(f);
   if (d & AVANT_GC_FRAME_INPLACE) {
     return (uint32_t)__builtin_popcountll((uint64_t)d >> 1);
@@ -753,7 +789,7 @@ typedef struct ThreadReg {
 } ThreadReg;
 
 /* A registered thread's frame chain, from its innermost record. */
-static inline Frame *gc_thread_frames(const ThreadReg *t) {
+static inline __attribute__((always_inline)) Frame *gc_thread_frames(const ThreadReg *t) {
   return t->head ? *t->head : NULL;
 }
 
@@ -959,6 +995,30 @@ typedef struct GcRootCounters {
   uint64_t enters;
 } GcRootCounters;
 
+/* A counter written while other threads run. Every thread counts the
+ * root calls it makes in its own GcThread (root_ctr; roots, reloads and
+ * enters, the calls of avant_gc_enter, avant_gc_frame_enter,
+ * avant_gc_root, avant_gc_root_begin and avant_gc_reload, which take no
+ * lock), so each count has one writer and is exact; a thread's counts
+ * join gc_heap.ctr.root when it unregisters (gc_root_ctr_leave), and
+ * the statistics read the sum of the global part and every registered
+ * thread's (gc_root_ctr_sum), under the thread list's lock. The other
+ * counters a mutator writes outside a collection (avant_g_stats's
+ * allocated bytes and peak heap) are written under the world lock and
+ * read by a thread that holds no lock (`gc.hold`'s base,
+ * avant_gc_stats). Both kinds are read and written by relaxed atomic
+ * accesses: one writer at a time, so a load and a store make an exact
+ * increment (clang folds them into the one add to memory a plain `+=`
+ * was), and a reader beside a writer reads a value the counter had,
+ * where a plain read would be a data race by C's rules. */
+static inline uint64_t gc_ctr_get(const uint64_t *c) {
+  return __atomic_load_n(c, __ATOMIC_RELAXED);
+}
+
+static inline void gc_ctr_add(uint64_t *c, uint64_t n) {
+  __atomic_store_n(c, __atomic_load_n(c, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
+}
+
 /* rem: remembered-set observability: scans counts
  * every remembered-set scan in gc_gen_young_copy (probe and real passes
  * alike), entries/fields sum the set size and field slots visited at each
@@ -979,7 +1039,9 @@ typedef struct GcRemCounters {
  * 0, 1-32, 33-64, 65-96, 97-127, 128. Wasted bytes count only partly
  * live blocks ((128 - live) * LINE_SIZE); empty blocks are freed whole
  * by the existing sweep and are not fragmentation waste. The evac_*,
- * freed_blocks and skipped fields count the evacuation.
+ * freed_blocks and skipped fields count the evacuation; stop_lines the
+ * lines of a block whose evacuation stopped that only moved objects held
+ * (freed then; printed only in a program that had one).
  * Counters are cumulative over full collections. */
 typedef struct GcDefCounters {
   uint64_t blocks;
@@ -990,6 +1052,7 @@ typedef struct GcDefCounters {
   uint64_t evac_bytes;
   uint64_t freed_blocks;
   uint64_t skipped;
+  uint64_t stop_lines;
 } GcDefCounters;
 
 /* srv, yng, pk: survival and peak-heap observability. srv: probes counts
@@ -1290,6 +1353,10 @@ typedef struct GcSettings {
    * handshake that has waited this long for a thread to reach a safepoint
    * reports it and keeps waiting; 10000 by default, 0 never. */
   uint64_t stall_ms;
+  /* verify or stress: the word a hole holds until something is allocated
+   * in it (gc_poison_checked), drawn at random when the settings are
+   * read. */
+  uint64_t hole_poison;
 } GcSettings;
 
 /* The proof that the old heap is unchanged (avant_gc_proof.c holds the
@@ -1992,6 +2059,19 @@ typedef struct GcHeap {
 
   /* avant_gc_stats.c. */
   GcCounters ctr;
+
+  /* The check modes (avant_gc_alloc.c, inline_check; avant_gc_verify.c,
+   * gc_verify_poison_strings): the strings the runtime's inline path
+   * made that held the hole's poison when their run was read, each with
+   * the first such word's index, waiting for a collection to say whether
+   * the program still holds them. Last in the struct, so no other
+   * field's offset depends on it. */
+  struct GcPoisonStr {
+    void *obj;
+    uint32_t word;
+  } *pstr;
+  uint32_t pstr_n;
+  uint32_t pstr_cap;
 } GcHeap;
 
 extern GcHeap gc_heap;
@@ -2153,6 +2233,8 @@ typedef struct GcThread {
   int hold_young;
   uint64_t hold_base;
   void *hold_site;
+  /* This thread's root calls (gc_ctr_add's comment). */
+  GcRootCounters root_ctr;
 } GcThread;
 
 extern __thread GcThread gc_thread;
@@ -2211,6 +2293,10 @@ void gc_mature_normalize(void);
 int gc_type_word_is_ref(const AvantHeader *h, size_t w);
 void gc_type_refs_update(uint32_t id);
 __attribute__((noreturn)) void gc_die(const char *msg);
+/* A stop for the program's environment or settings (the heap limit, no
+ * memory): status 1 as a trap, never a task's (avant_gc_heap.c). */
+__attribute__((noreturn)) void gc_stop(const char *msg);
+__attribute__((noreturn)) void gc_heap_limit_stop(void);
 void *gc_xrealloc(void *p, size_t n);
 void gc_work_push(void *p);
 int gc_block_live_lines(Block *b);
@@ -2470,6 +2556,13 @@ void gc_sticky_keep_drop(void);
 int gc_keep_young_or_live(Block *b);
 void gc_sticky_push(Block ***v, uint32_t *n, uint32_t *cap, Block *b);
 void gc_evac_map_ensure(void);
+/* AVANT_GC_STRESS_AGE (read only under AVANT_GC_STRESS=1, 3 to 255; 0
+ * when it is unset or the stress mode is off): the young collections a
+ * small object survives before the stress mode promotes it. Each survival
+ * before the last is an aged copy, still young, so the object moves at
+ * every one of them (avant_gc_sticky.c, stress_age_copy). It is not
+ * kept in gc_heap, whose layout the default build's code reads. */
+extern uint8_t gc_stress_age;
 
 /* avant_gc_mark.c */
 void gc_mark_roots(void);
@@ -2492,15 +2585,43 @@ static inline void gc_poison(void *p, size_t n) {
   }
 }
 /* Under either check mode (AVANT_GC_VERIFY=1 or AVANT_GC_STRESS=1): a
- * hole handed to the young cursor (young_note_hole) is filled with
- * GC_POISON before anything is allocated in it, so that a payload word
- * an allocation sequence failed to zero still holds the poison when
- * inline_walk reads the run; and under the verifier the lines a young
- * sweep frees in a block it keeps are filled too, and must still hold
- * it when they become allocatable again (gc_verify_held_lines). */
+ * hole handed to the young cursor (young_note_hole) is filled with the
+ * hole poison before anything is allocated in it, so that a payload word
+ * an allocation sequence failed to zero still holds it when inline_walk
+ * reads the run. The hole poison is a word drawn at random when the
+ * settings are read (gc_heap.set.hole_poison), not a fixed pattern: a
+ * program's own data may be any bytes (a string of 0xdb bytes, a field
+ * whose 64 bits are some constant), and a fixed pattern let such data
+ * stop a correct program, while no program can aim at a word it cannot
+ * know (one word of data matches it with odds of 2^-64). A missed
+ * zeroing leaves the drawn word, which the check finds as it found the
+ * fixed one. (Under the verifier the lines a young sweep frees in a
+ * block it keeps are filled with GC_POISON and must still hold it when
+ * they become allocatable again, gc_verify_held_lines: free lines, which
+ * no correct program writes.) N is a whole number of lines. */
 static inline void gc_poison_checked(void *p, size_t n) {
   if (gc_heap.set.verify | gc_heap.set.stress) {
-    memset(p, GC_POISON, n);
+    /* The first line by word stores, then the filled part copied after
+     * itself, doubling: a hole of a few lines costs a few stores, a whole
+     * block a few library copies (a loop of word stores over the whole
+     * hole cost the stress mode a fifth more instructions; copies of 8,
+     * 16, 32 ... bytes, a call each, cost the many small holes the stress
+     * mode hands out). */
+    uint64_t *w = (uint64_t *)p;
+    uint8_t *b = (uint8_t *)p;
+    uint64_t v = gc_heap.set.hole_poison;
+    size_t first = n < LINE_SIZE ? n : LINE_SIZE;
+    size_t done;
+    size_t i;
+    for (i = 0; i < first / sizeof(uint64_t); i++) {
+      w[i] = v;
+    }
+    done = first;
+    while (done < n) {
+      size_t k = done < n - done ? done : n - done;
+      memcpy(b + done, b, k);
+      done += k;
+    }
   }
 }
 
@@ -2509,6 +2630,7 @@ void gc_verify_no_stale_marks(void);
 void gc_verify_remembered(void);
 void gc_verify_defrag(void);
 void gc_verify_sticky(void);
+void gc_verify_poison_strings(int full);
 void gc_verify_lost(void);
 void gc_verify_init(void);
 void gc_verify_begin(int full);
@@ -2525,6 +2647,8 @@ extern int gc_verify_rebase;
 int gc_quarantine_block(Block *b);
 void gc_quarantine_release(void);
 void gc_verify_held_lines(void);
+void gc_verify_hold_pages(Block *b, uint32_t i, int lo, int hi);
+uint64_t gc_verify_marks_clean(void);
 void gc_quarantine_seal(void);
 int gc_quarantine_run(AvantHeader *h);
 void gc_quarantine_drop_seal(AvantHeader *h, int drop);
@@ -2599,6 +2723,8 @@ void gc_verify_exit_run(void (*check)(void));
 
 /* avant_gc_stats.c */
 void gc_print_stats(void);
+void gc_root_ctr_leave(void);
+GcRootCounters gc_root_ctr_sum(void);
 
 /* avant_gc_roots.c */
 extern atomic_int g_avant_shared;
@@ -2615,6 +2741,11 @@ extern atomic_int g_avant_shared;
  * (native while it waits, rule 2); gc_cond_wait waits natively. */
 extern atomic_int avant_gc_requested;
 int gc_stop_world(void);
+/* The exit-time check's forms: a lock and a stop that wait at most MS
+ * milliseconds for the collector's mutexes (gc_lock_bounded: 1 when held;
+ * gc_stop_world_bounded: -1 when the handshake's mutex was not had). */
+int gc_lock_bounded(pthread_mutex_t *m, int ms);
+int gc_stop_world_bounded(int ms);
 int gc_stop_world_held(void);
 void gc_resume_world(void);
 void gc_safepoint_slow(void);
@@ -2623,6 +2754,27 @@ void gc_thread_unregistering(void);
 void gc_thread_exiting(void);
 void gc_lock(pthread_mutex_t *m);
 void gc_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m);
+/* The chaos build (runtime/build.sh's chaos instrumentation, AVANT_CHAOS):
+ * GC_CHAOS(W) calls avant_chaos_point (the task runtime defines it in that
+ * build), which may yield or sleep, at each step of the safepoint
+ * handshake where another thread's timing matters, so the windows
+ * between the steps are widened at random. W names the place, in
+ * avant_gc_safepoint.c: the requester after it raises the flag (16), before
+ * each wait for a thread (17; 30 in the verifier's wait), after the held
+ * handshake raises it (18); the poll's slow path before it parks (19) and
+ * after it wakes (20), as a thread that met another's request in
+ * gc_stop_world (31); native_begin before and after its state store (21,
+ * 22); native_end before and after its store of running (23, 24) and after
+ * it wakes from a collection (25); registration before it takes the lock
+ * (26) and once it is in the list (27); unregistration before the lock
+ * (28) and once it has left the list (29). In every other build it is
+ * nothing. */
+#ifdef AVANT_CHAOS
+void avant_chaos_point(int where);
+#define GC_CHAOS(w) avant_chaos_point(w)
+#else
+#define GC_CHAOS(w) ((void)0)
+#endif
 static inline void gc_safepoint(void) {
   if (__builtin_expect(atomic_load_explicit(&avant_gc_requested, memory_order_acquire) != 0, 0)) {
     gc_safepoint_slow();
@@ -2656,9 +2808,32 @@ static inline size_t hash_ptr(void *p) {
  * address below the base wraps to a large offset); its chunk, block and
  * line are that offset shifted. block_of answers only for a block in
  * use, as the block hash it replaced did. */
+/* The committed size as code that may run beside another thread's
+ * allocation reads it. It only grows (commit_new_chunk, under the heap's
+ * lock, after the chunk's data and side slices are committed), stored
+ * with release order there and read here with acquire order: a thread
+ * that sees a bound sees every side table of the chunks below it
+ * committed, so a lookup that passes the compare reads committed memory.
+ * A stale (smaller) bound is harmless: an address in a chunk committed
+ * since reaches another thread only after its object was allocated,
+ * published through the runtime's synchronization (a spawn's captures, a
+ * channel, a mutex, a join), each an order that also carries the bound.
+ * On x86-64 the load is the plain load it was; a collection, which runs
+ * with every other thread stopped, may read the field plainly. */
+static inline uint64_t gc_committed(void) {
+  return __atomic_load_n(&gc_heap.committed, __ATOMIC_ACQUIRE);
+}
+
 static inline int heap_offset(const void *p, uintptr_t *off) {
   *off = (uintptr_t)p - (uintptr_t)gc_heap.base;
   return *off < gc_heap.committed;
+}
+
+/* heap_offset for code a mutator runs while other threads allocate (the
+ * lookups the barriers, pins and C's questions make). */
+static inline int heap_offset_mt(const void *p, uintptr_t *off) {
+  *off = (uintptr_t)p - (uintptr_t)gc_heap.base;
+  return *off < gc_committed();
 }
 
 static inline GcChunk *chunk_of(const void *p) {
@@ -2681,22 +2856,55 @@ static inline uint8_t *line_mark_of(const void *p) {
   return heap_offset(p, &off) ? &gc_heap.lines[off >> LINE_SHIFT] : NULL;
 }
 
+/* The start words beside running mutators. A barrier, a pin or a
+ * lookup of one thread reads a block's start word (gc_is_heap_payload,
+ * gc_object_payload) while the thread that allocates in that block sets
+ * the bits of its new objects in the same word: each read and each write
+ * a mutator can make while other threads run is a relaxed atomic access,
+ * the same instructions on x86-64 (clang folds the relaxed load, or and
+ * store into the one `or` to memory a plain `|=` was). A word has one
+ * writer at a time, so the load and the store need not be one atomic
+ * read-modify-write: a young block's bits are set by the thread whose
+ * cursor took its hole (no other thread's young allocation takes a young
+ * block, and the 64 words of a block are that block's alone), the
+ * mature cursor's block and a large-object chunk's words under the world
+ * lock, and every word by a collection while every other thread is
+ * stopped; a change of writer passes through the lock or the handshake,
+ * which orders the words' earlier values before it. A reader asks the
+ * bit of an object it holds, which was set before the object reached it
+ * (its allocation, then the synchronization that published it), and no
+ * writer clears a live object's bit outside a collection: whichever of
+ * the word's values it reads, that bit is set. A collection reads and
+ * writes the words plainly (set_start, start_bit_at, start_bit_set);
+ * the _mt forms are the mutators'. */
+static inline uint64_t start_word(const uint64_t *w) {
+  return __atomic_load_n(w, __ATOMIC_RELAXED);
+}
+
+static inline void start_word_put(uint64_t *w, uint64_t v) {
+  __atomic_store_n(w, v, __ATOMIC_RELAXED);
+}
+
+/* A collection's own (every other thread stopped). */
 static inline void set_start(Block *b, size_t off) {
   size_t bit = off / 8;
   b->start[bit / 64] |= 1ULL << (bit % 64);
 }
 
-static inline void clear_starts(Block *b, size_t off, size_t n) {
+/* An allocation's, beside other threads. */
+static inline void set_start_mt(Block *b, size_t off) {
+  size_t bit = off / 8;
+  uint64_t *w = &b->start[bit / 64];
+  start_word_put(w, start_word(w) | (1ULL << (bit % 64)));
+}
+
+static inline void clear_starts_mt(Block *b, size_t off, size_t n) {
   size_t i;
   for (i = 0; i < n; i += 8) {
     size_t bit = (off + i) / 8;
-    b->start[bit / 64] &= ~(1ULL << (bit % 64));
+    uint64_t *w = &b->start[bit / 64];
+    start_word_put(w, start_word(w) & ~(1ULL << (bit % 64)));
   }
-}
-
-static inline int has_start(Block *b, size_t off) {
-  size_t bit = off / 8;
-  return (int)((b->start[bit / 64] >> (bit % 64)) & 1ULL);
 }
 
 static inline int line_live(const Block *b, int i) {
@@ -2782,6 +2990,11 @@ static inline int start_bit_at(const void *p) {
   return (int)((gc_heap.starts[g >> 6] >> (g & 63)) & 1ULL);
 }
 
+static inline int start_bit_at_mt(const void *p) {
+  uint64_t g = granule_of(p);
+  return (int)((start_word(&gc_heap.starts[g >> 6]) >> (g & 63)) & 1ULL);
+}
+
 /* gc_object_payload with its common case in line: P is the exact start of an
  * object in a small-object block in
  * use, as nearly every traced field and root is. The tests are
@@ -2856,6 +3069,13 @@ static inline void start_bit_set(const void *p, int on) {
   }
 }
 
+/* start_bit_set for a large object's allocation, beside other threads. */
+static inline void start_bit_set_mt(const void *p) {
+  uint64_t g = granule_of(p);
+  uint64_t *w = &gc_heap.starts[g >> 6];
+  start_word_put(w, start_word(w) | (1ULL << (g & 63)));
+}
+
 static inline uint8_t *chunk_base(uint64_t c) {
   return gc_heap.base + (c << CHUNK_SHIFT);
 }
@@ -2871,6 +3091,17 @@ static inline int gc_carded(const AvantHeader *h) {
 
 static inline uint64_t gc_card_index(const void *a) {
   return (uint64_t)((uintptr_t)a - (uintptr_t)gc_heap.base) >> CARD_SHIFT;
+}
+
+/* A mutator's mark of card C: a relaxed atomic byte store. Threads mark
+ * cards of one buffer without a common lock (the bodies of a .parallel
+ * store their results into one large buffer, and two slots 256 bytes
+ * apart share a card), so a plain store beside another thread's is a
+ * data race by C's rules, though both write 1; the relaxed store is the
+ * same one-byte move on x86-64. Only a collection clears a card or reads
+ * one, with every other thread stopped, so no order is needed. */
+static inline void gc_card_mark(uint64_t c) {
+  __atomic_store_n(&gc_heap.cards[c], (uint8_t)1, __ATOMIC_RELAXED);
 }
 
 /* Visit the reference slots of carded payload P that lie in its marked

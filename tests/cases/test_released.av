@@ -1,0 +1,384 @@
+import harness
+import std.fs
+import std.process
+
+// The released defects: each program of tests/released/ reproduces a
+// defect a published release has (a silent wrong result or a safety
+// defect), and must give its fixed result here, under every collector
+// mode the suite runs. tests/released/run.sh builds and runs them, four
+// at once, and prints one line per program; the same script run with a
+// published release's compiler says which releases a defect affects.
+
+fn test_released(c: Checks, compiler: String, root: String, dir: String) {
+  log = "${dir}/released.log"
+  args: Array(String) = []
+  args.push("${root}/tests/released/run.sh")
+  args.push(compiler)
+  args.push("${dir}/work")
+  status = run_out("/bin/sh", args, log) ?? -1
+  text = fs.read(log) ?? ""
+  n = 0
+  for line in text.split("\n") {
+    if line.size == 0 {
+      continue
+    }
+    n += 1
+    parts = line.split(": ")
+    if parts.size == 2 {
+      c.eq_str(parts[1], "fixed", "${parts[0]}: its fixed result (${dir}/work/${parts[0]}.got)")
+    } else {
+      c.expect(false, "run.sh printed: ${line}")
+    }
+  }
+  c.expect(n >= 1, "run.sh ran the programs")
+  c.eq_int(status, 0, "run.sh: every program fixed")
+}
+
+// The release check's reading, on runs made up here: a green address
+// pass, an undefined pass with a red step and one with a report, a thread
+// pass on other code, and nothing else, so the check fails and says which
+// is which. Run where the tree is a git checkout (the check reads commits).
+fn test_release_check(c: Checks, root: String, dir: String) {
+  head_log = "${dir}/rc-head.log"
+  if (run_out("/usr/bin/git", ["-C", root, "rev-parse", "HEAD"], head_log) ?? -1) != 0 {
+    return
+  }
+  head = (fs.read(head_log) ?? "").strip()
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-list", "--max-parents=0", "HEAD"], "${dir}/rc-first.log")
+  first = (fs.read("${dir}/rc-first.log") ?? "").strip().split("\n")[0]
+  ev = "${dir}/rc"
+  _ = fs.make_dir("${ev}/addr")
+  _ = fs.make_dir("${ev}/ub")
+  _ = fs.make_dir("${ev}/tsan")
+  steps = "build: rc=0 1s\nsuite: rc=0 1s\ngoldens: rc=0 1s\ngoldens-verify: rc=0 1s\ngoldens-stress: rc=0 1s\nla: rc=0 1s\nself: rc=0 1s\n"
+  short = head.slice(0, 8)
+  _ = fs.write("${ev}/addr/summary.txt", "san-suite: address at ${short}, jobs 4\n${steps}reports: 0 at 0 sites in 3 files\n")
+  _ = fs.write("${ev}/ub/summary.txt", "san-suite: undefined at ${short}, jobs 4\n${steps.replace("la: rc=0", "la: rc=1")}reports: 2 at 1 sites in 3 files\n")
+  _ = fs.write("${ev}/tsan/summary.txt", "san-suite: thread at ${first.slice(0, 8)}, jobs 4\nbuild: rc=0 1s\nsuite: rc=0 1s\ngoldens: rc=0 1s\ngoldens-verify: rc=0 1s\ngoldens-stress: rc=0 1s\nreports: 0 at 0 sites in 3 files\n")
+  // Carried campaigns: a spawn soak made at the last commit that changed
+  // a file the soak reads (its files unchanged since: carried), an HTTP
+  // soak and a WebSocket soak made at the first commit (their files
+  // changed: the first needs a confirmation run, its confirmation of one
+  // load hour too short to count, the second has one of four).
+  reads_log = "${dir}/rc-reads.log"
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", "--reads", "soak", "spawn"], reads_log)
+  reads = (fs.read(reads_log) ?? "").strip().split("\n")
+  log_args = ["-C", root, "log", "-1", "--format=%H", "--"]
+  log_args.concat(reads)
+  _ = run_out("/usr/bin/git", log_args, "${dir}/rc-last.log")
+  last = (fs.read("${dir}/rc-last.log") ?? "").strip()
+  diff_args = ["-C", root, "diff", "--quiet", last, head, "--"]
+  diff_args.concat(reads)
+  same = last.size > 0 && last != head && (run_out("/usr/bin/git", diff_args, "${dir}/rc-diff.log") ?? -1) == 0
+  _ = fs.make_dir("${ev}/spawn")
+  _ = fs.make_dir("${ev}/http")
+  _ = fs.make_dir("${ev}/ws")
+  _ = fs.make_dir("${ev}/confws")
+  _ = fs.make_dir("${ev}/confhttp")
+  // A pipeline soak made at the first commit and confirmed by a run made
+  // at the last commit that changed a file the pipeline soak reads: the
+  // confirmation is on other code with those files unchanged, so it counts.
+  preads_log = "${dir}/rc-preads.log"
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", "--reads", "soak", "pipeline"], preads_log)
+  preads = (fs.read(preads_log) ?? "").strip().split("\n")
+  plog_args = ["-C", root, "log", "-1", "--format=%H", "--"]
+  plog_args.concat(preads)
+  _ = run_out("/usr/bin/git", plog_args, "${dir}/rc-plast.log")
+  plast = (fs.read("${dir}/rc-plast.log") ?? "").strip()
+  pdiff_args = ["-C", root, "diff", "--quiet", plast, head, "--"]
+  pdiff_args.concat(preads)
+  psame = plast.size > 0 && plast != head && plast != first && (run_out("/usr/bin/git", pdiff_args, "${dir}/rc-pdiff.log") ?? -1) == 0
+  _ = fs.make_dir("${ev}/pipe")
+  _ = fs.make_dir("${ev}/confpipe")
+  _ = fs.write("${ev}/pipe/verdict.txt", "soak pipeline: 8.00 of 8.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/confpipe/verdict.txt", "soak pipeline: 4.00 of 4.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/spawn/verdict.txt", "soak spawn: 8.00 of 8.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/http/verdict.txt", "soak http: 8.00 of 8.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/ws/verdict.txt", "soak ws: 8.00 of 8.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/confws/verdict.txt", "soak ws: 4.00 of 4.00 load hours; verdict PASS\n")
+  _ = fs.write("${ev}/confhttp/verdict.txt", "soak http: 1.00 of 1.00 load hours; verdict PASS\n")
+  soaks = "soak ${last} spawn kind=spawn\nsoak ${first} http kind=http\nsoak ${first} ws kind=ws\nconfirm ${head} confws of=soak key=ws run=rc/ws\nconfirm ${head} confhttp of=soak key=http run=rc/http\nsoak ${first} pipe kind=pipeline\nconfirm ${plast} confpipe of=soak key=pipeline run=rc/pipe\n"
+  _ = fs.write("${ev}/evidence.txt", "# made up by the test\nsan-address ${head} addr\nsan-undefined ${head} ub\nsan-thread ${first} tsan\n${soaks}")
+  status = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log") ?? -1
+  c.eq_int(status, 1, "release-check: red when instruments are missing or red (${fs.read("${ev}/check.log") ?? "no log"})")
+  table = fs.read("${ev}/out/instruments.md") ?? ""
+  c.expect(table.contains("| san-address | ${head.slice(0, 12)} | yes (same tree) | green | 7 steps green; reports: 0 at 0 sites |"), "release-check: the address pass green")
+  c.expect(table.contains("| san-undefined | ${head.slice(0, 12)} | yes (same tree) | **red** | steps red: la |"), "release-check: the undefined pass red by its step")
+  c.expect(first == head || table.contains("| san-thread | ${first.slice(0, 12)} | no ("), "release-check: the thread pass on other code")
+  c.expect(table.contains("| final | — | — | **missing** | no run listed |"), "release-check: no final listed")
+  crit = fs.read("${ev}/out/criteria.md") ?? ""
+  c.expect(crit.contains("| E1 |") && crit.contains("**not met**"), "release-check: E1 not met")
+  if same {
+    c.expect(table.contains("| soak (spawn) | ${last.slice(0, 12)} |") && table.contains("| green (carried from ${last.slice(0, 8)}: the files it reads unchanged) |"), "release-check: a soak whose files are unchanged is carried")
+  }
+  if first != head {
+    c.expect(table.contains("| soak (http) | ${first.slice(0, 12)} |") && table.contains("| **needs a confirmation run ("), "release-check: a soak whose files changed needs a confirmation run")
+    c.expect(table.contains("; shorter than 1.25 load hours, not counted: rc/confhttp**"), "release-check: a soak's confirmation of fewer than 1.25 load hours does not count")
+    c.expect(table.contains("| green (carried from ${first.slice(0, 8)}, confirmed by rc/confws) |"), "release-check: a confirmation run carries it")
+    c.expect(table.contains("| confirm (of soak ws) | ${head.slice(0, 12)} | yes (same tree) | green |"), "release-check: the confirmation run listed")
+    c.expect(crit.contains("ws verdict PASS (8.00 h) (carried)"), "release-check: the carried soak's numbers marked carried")
+  }
+  if psame {
+    c.expect(table.contains("| confirm (of soak pipeline) | ${plast.slice(0, 12)} | no (") && table.contains("| green (made on ${plast.slice(0, 8)}: the files it reads unchanged) |"), "release-check: a confirmation made on other code with its files unchanged counts")
+    c.expect(table.contains("| green (carried from ${first.slice(0, 8)}, confirmed by rc/confpipe) |"), "release-check: that confirmation carries the soak")
+  }
+}
+
+// The commits the release check's cases use: this checkout's head and its
+// first commit (a run made there reads files that changed since); none
+// when the tree is not a git checkout or has one commit.
+fn rc_commits(root: String, dir: String): Array(String) {
+  if (run_out("/usr/bin/git", ["-C", root, "rev-parse", "HEAD"], "${dir}/rcc-head.log") ?? -1) != 0 {
+    return []
+  }
+  head = (fs.read("${dir}/rcc-head.log") ?? "").strip()
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-list", "--max-parents=0", "HEAD"], "${dir}/rcc-first.log")
+  first = (fs.read("${dir}/rcc-first.log") ?? "").strip().split("\n")[0]
+  if first.size == 0 || first == head {
+    return []
+  }
+  [head, first]
+}
+
+// A file of the made-up evidence, its directory made first.
+fn put(path: String, text: String) {
+  cut = path.last_index_of("/") ?? 0
+  _ = fs.make_dir(path[..cut])
+  _ = fs.write(path, text)
+}
+
+// The release check runs EVIDENCE's lines (written into DIR) for this
+// checkout's head; its criteria.md and instruments.md, joined.
+fn rc_run(c: Checks, root: String, ev: String, head: String, lines: String): String {
+  put("${ev}/evidence.txt", "# made up by the test\n${lines}")
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log") ?? -1
+  crit = fs.read("${ev}/out/criteria.md") ?? ""
+  c.expect(crit.size > 0, "release-check ran (${ev}/check.log: ${fs.read("${ev}/check.log") ?? "no log"})")
+  crit + (fs.read("${ev}/out/instruments.md") ?? "")
+}
+
+// Fuzz crashes and slow units: a campaign made on other code (its summary
+// from before slow units were counted apart, its crashes/ directory beside
+// it) with a crash in json and two slow units in regex, each target
+// confirmed on this code (json without a crash, regex with one slow unit),
+// and a run on this code with a crash in base64. The json crash was found
+// and fixed, the slow units are printed beside, the base64 crash is open.
+fn test_release_check_fuzz(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  first = cs[1]
+  ev = "${dir}/rcf"
+  old_head = "target\tmode\tseconds\tinputs\tper_s\tedges\tfeatures\tcorpus\tcrashes\tlast_new_s\tplateau_s\trss_mb\tstatus\n"
+  new_head = "target\tmode\tseconds\tinputs\tper_s\tedges\tfeatures\tcorpus\tcrashes\tslow\tlast_new_s\tplateau_s\trss_mb\tstatus\n"
+  put("${ev}/fzold/summary.tsv", "${old_head}json\tplain\t7200\t1000\t1\t50\t60\t5\t1\t100\t7100\t100\tcrash\nregex\tplain\t7200\t1000\t1\t50\t60\t5\t2\t100\t7100\t100\tcrash\n")
+  put("${ev}/fzold/json/crashes/crash-1", "x")
+  put("${ev}/fzold/regex/crashes/slow-unit-1", "x")
+  put("${ev}/fzold/regex/crashes/slow-unit-2", "y")
+  put("${ev}/fznew/summary.tsv", "${new_head}base64\tplain\t7200\t1000\t1\t50\t60\t5\t1\t0\t100\t7100\t100\tcrash\n")
+  put("${ev}/cjson/summary.tsv", "${new_head}json\tplain\t600\t100\t1\t50\t60\t5\t0\t0\t10\t590\t100\tok\n")
+  put("${ev}/cregex/summary.tsv", "${new_head}regex\tplain\t600\t100\t1\t50\t60\t5\t0\t1\t10\t590\t100\tslow\n")
+  out = rc_run(c, root, ev, head, "fuzz ${first} fzold\nfuzz ${head} fznew\nconfirm ${head} cjson of=fuzz key=json\nconfirm ${head} cregex of=fuzz key=regex\n")
+  c.expect(out.contains("json 2.00 h, plateau 7100 s, 1 found and fixed (not again on this code) (carried)"), "release-check: a carried crash its confirmation does not have again is found and fixed")
+  c.expect(out.contains("regex 2.00 h, plateau 7100 s, 3 slow units (carried)"), "release-check: slow units are printed beside, not counted as crashes")
+  c.expect(out.contains("base64 2.00 h, plateau 7100 s, 1 crash; "), "release-check: a crash on this code is open")
+  c.expect(out.contains("zlib: no run that counts") && out.contains("request: no run that counts"), "release-check: a fuzz target with no run that counts reads not met, it does not drop out")
+}
+
+// The generator's corpus: one refused program (the summary's not-agreeing
+// row) and a run of that seed on this code that agrees, which closes it.
+fn test_release_check_gen(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  ev = "${dir}/rcg"
+  put("${ev}/corpus/s1/summary.txt", "programs 3 (seeds 75..77), 2 jobs, 10 ms\nagree 2\nrefused 1\ncompile-failed 0\ndisagree 0\n2\ttasks\n-- not agreeing\n77\trefused\terror[E4001]: unknown name new\n")
+  put("${ev}/seed77/summary.txt", "programs 1 (seeds 77..77), 1 jobs, 10 ms\nagree 1\nrefused 0\ncompile-failed 0\ndisagree 0\n")
+  out = rc_run(c, root, ev, head, "gen ${head} corpus\ngen-seed ${head} seed77 seed=77\n")
+  c.expect(out.contains("; open 0 (closed by a later run: 77)"), "release-check: a gen-seed run that agrees closes a refused seed")
+}
+
+// The planted-defect campaigns and the front-end fuzzer: two campaigns on
+// this code, each with its unplanted base row; the first kills barrier.a
+// and not barrier.b, the second kills barrier.b and barrier.c. The kind
+// is the three plants (3 of 3: barrier.b as the later run read it), and
+// base is no kind. A front-end step with findings of two kinds is read
+// (red), not left unread.
+fn test_release_check_plant(c: Checks, root: String, dir: String) {
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  ev = "${dir}/rcp"
+  base = "base\tbase\t-:0\tsurvived\t1\tquick=green(1s)\n"
+  put("${ev}/p1/results.tsv", "${base}barrier.a\tbarrier\truntime/a.c:1\tkilled-by=quick\t1\tquick=red(1s)\nbarrier.b\tbarrier\truntime/a.c:2\tsurvived\t1\tquick=green(1s)\n")
+  put("${ev}/p2/results.tsv", "${base}barrier.b\tbarrier\truntime/a.c:2\tkilled-by=matrix\t1\tmatrix=red(1s)\nbarrier.c\tbarrier\truntime/a.c:3\tkilled-by=quick\t1\tquick=red(1s)\n")
+  put("${ev}/fe/summary.txt", "seed 1 jobs 2 seconds 570: 100 mutants, 120 runs, 1.0 mutants/s, corpus 3 files; findings hang=2 trap=1; unique 2\n")
+  out = rc_run(c, root, ev, head, "plant ${head} p1\nplant ${head} p2\nfuzz-frontend ${head} fe\n")
+  c.expect(out.contains("barrier 3/3 (100.0%)"), "release-check: a plant kind's numbers are every campaign's plants, each once")
+  c.expect(!out.contains("base 0/1") && !out.contains("base 1/1"), "release-check: the unplanted base row is not a kind")
+  c.expect(out.contains("| **red** | jobs 2 seconds 570: 100 mutants, 120 runs, 1.0 mutants/s, corpus 3 files; findings hang=2 trap=1; |"), "release-check: a front-end step with two kinds of finding is read")
+}
+
+// A soak directory with rows (soak.json, samples.tsv, quiet.tsv): two load
+// hours of KIND, flat, which the reader passes; its stored verdict.txt says
+// FAIL, so a check that trusts it instead of reading the rows shows.
+fn soak_rows(dir: String, kind: String, log: String) {
+  _ = fs.make_dir(dir)
+  py = "import json, sys\nd, k = sys.argv[1], sys.argv[2]\njson.dump({'kind': k, 'hours': 2, 'pid': 0, 'name': ''}, open(d + '/soak.json', 'w'))\njson.dump({'counters': {'ok': 1000, 'fail': 0}}, open(d + '/totals.json', 'w'))\njson.dump({'counters': {'ops': 1000}}, open(d + '/stderr.json', 'w'))\nwith open(d + '/samples.tsv', 'w') as f:\n    f.write('minute\\trss_kb\\tfds\\tthreads\\tops\\tfails\\tunexpected\\tp50_ms\\tp99_ms\\n')\n    for m in range(1, 121):\n        f.write('%d\\t20480\\t23\\t4\\t100\\t0\\t0\\t0.1\\t0.5\\n' % m)\nwith open(d + '/quiet.tsv', 'w') as f:\n    f.write('piece\\tminute\\ttime\\trss_kb\\tfds\\tthreads\\twsopen\\ttraps_asked\\ttraps_seen\\tcheck\\n')\n    for i, m in enumerate(range(8, 121, 8)):\n        f.write('%d\\t%d\\t-\\t15360\\t23\\t4\\t0\\t0\\t0\\tok\\n' % (i + 1, m))\nopen(d + '/verdict.txt', 'w').write('soak %s: 2.00 of 2.00 load hours; verdict FAIL\\n' % k)\n"
+  _ = fs.write("${dir}.py", py)
+  _ = run_out("/usr/bin/env", ["python3", "-I", "${dir}.py", dir, kind], log)
+}
+
+// The first commit that changed one of PATHS (a pathspec list), or "".
+fn last_change(root: String, paths: Array(String), log: String): String {
+  args = ["-C", root, "log", "-1", "--format=%H", "--"]
+  args.concat(paths)
+  _ = run_out("/usr/bin/git", args, log)
+  (fs.read(log) ?? "").strip()
+}
+
+// The soak's reader is no part of its run: a soak's stored rows are read
+// again by the current reader (its own verdict.txt not trusted), a change
+// to the reader alone leaves a soak carried, and a change to its driver
+// needs a confirmation run.
+fn test_release_check_soak_reader(c: Checks, root: String, dir: String) {
+  head_log = "${dir}/rs-head.log"
+  if (run_out("/usr/bin/git", ["-C", root, "rev-parse", "HEAD"], head_log) ?? -1) != 0 {
+    return
+  }
+  head = (fs.read(head_log) ?? "").strip()
+  ev = "${dir}/rs"
+  _ = fs.make_dir(ev)
+  reads_log = "${dir}/rs-reads.log"
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", "--reads", "soak", "spawn"], reads_log)
+  rtext = "\n${(fs.read(reads_log) ?? "").strip()}\n"
+  reads = rtext.strip().split("\n")
+  c.expect(rtext.contains("\ntools/soak.sh\n") && rtext.contains("\ntools/soak/\n") && rtext.contains("\n:(exclude)tools/soak/verdict.py\n"), "release-check: a soak reads its driver and programs, not its reader (${reads_log})")
+  // The run made just before the reader's last change: carried when
+  // nothing else the soak reads changed since.
+  rlast = last_change(root, ["tools/soak/verdict.py"], "${dir}/rs-rlast.log")
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-parse", "-q", "--verify", "${rlast}^"], "${dir}/rs-rprev.log")
+  rprev = (fs.read("${dir}/rs-rprev.log") ?? "").strip()
+  diff_args = ["-C", root, "diff", "--quiet", rprev, head, "--"]
+  diff_args.concat(reads)
+  reader_only = rlast.size > 0 && rprev.size > 0 && (run_out("/usr/bin/git", diff_args, "${dir}/rs-rdiff.log") ?? -1) == 0
+  // The run made just before the driver's last change.
+  dlast = last_change(root, ["tools/soak.sh"], "${dir}/rs-dlast.log")
+  _ = run_out("/usr/bin/git", ["-C", root, "rev-parse", "-q", "--verify", "${dlast}^"], "${dir}/rs-dprev.log")
+  dprev = (fs.read("${dir}/rs-dprev.log") ?? "").strip()
+  soak_rows("${ev}/rows", "ws", "${dir}/rs-rows.log")
+  soak_rows("${ev}/rspawn", "spawn", "${dir}/rs-rspawn.log")
+  soak_rows("${ev}/dpipe", "pipeline", "${dir}/rs-dpipe.log")
+  lines = "soak ${head} rows kind=ws\n"
+  if reader_only {
+    lines = "${lines}soak ${rprev} rspawn kind=spawn\n"
+  }
+  if dprev.size > 0 {
+    lines = "${lines}soak ${dprev} dpipe kind=pipeline\n"
+  }
+  _ = fs.write("${ev}/evidence.txt", lines)
+  _ = run_out("/bin/sh", ["${root}/tools/release-check.sh", head, "${ev}/out", "${ev}/evidence.txt"], "${ev}/check.log")
+  table = fs.read("${ev}/out/instruments.md") ?? ""
+  c.expect(table.contains("| soak (ws) | ${head.slice(0, 12)} | yes (same tree) | green | re-read by the current reader: soak ws: 2.00 of 2.00 load hours; verdict PASS |"), "release-check: a soak's rows re-read by the current reader, not its stored verdict (${ev}/out/instruments.md)")
+  if reader_only {
+    c.expect(table.contains("| soak (spawn) | ${rprev.slice(0, 12)} |") && table.contains("| green (carried from ${rprev.slice(0, 8)}: the files it reads unchanged) | re-read by the current reader: soak spawn: 2.00 of 2.00 load hours; verdict PASS |"), "release-check: a soak whose reader alone changed since is carried and re-read")
+  }
+  if dprev.size > 0 {
+    found = false
+    for line in table.split("\n") {
+      if line.starts_with("| soak (pipeline) | ${dprev.slice(0, 12)} |") && line.contains("| **needs a confirmation run (") && line.contains("tools/soak.sh") {
+        found = true
+      }
+    }
+    c.expect(found, "release-check: a soak whose driver changed since needs a confirmation run")
+  }
+}
+
+// A tree made from this checkout's head with FILES (space-separated
+// paths) replaced by one line, written into the repository's objects
+// through an index of its own (the checkout's index and files untouched);
+// "" when git cannot.
+fn tree_with(root: String, dir: String, name: String, files: String): String {
+  idx = "${dir}/${name}.index"
+  script = "cd \"$1\" && b=$(printf 'changed by the release check test\\n' | git hash-object -w --stdin) && GIT_INDEX_FILE=\"$2\" git read-tree HEAD && for f in $3; do GIT_INDEX_FILE=\"$2\" git update-index --cacheinfo 100644,$b,$f || exit 1; done && GIT_INDEX_FILE=\"$2\" git write-tree"
+  if (run_out("/bin/sh", ["-c", script, "sh", root, idx, files], "${dir}/${name}.tree") ?? -1) != 0 {
+    return ""
+  }
+  (fs.read("${dir}/${name}.tree") ?? "").strip()
+}
+
+// The documents a release commits after its measurement (README.md,
+// BENCHMARKS.md: tools/wave-final.sh's WAVE_REUSE accepts them) do not make
+// a run on the head "not this tree" when a green final on the release's
+// tree itself is listed; without that final they do, and a file beyond
+// them (CONTRIBUTING.md) does either way.
+fn test_release_check_docs(c: Checks, root: String, dir: String) {
+  // The san-address row of the check's output.
+  row = (out: String) {
+    got = "(no san-address row)"
+    for line in out.split("\n") {
+      if line.starts_with("| san-address |") {
+        got = line
+      }
+    }
+    got
+  }
+  cs = rc_commits(root, dir)
+  if cs.size == 0 {
+    return
+  }
+  head = cs[0]
+  docs = tree_with(root, dir, "rc-docs-tree", "README.md BENCHMARKS.md")
+  more = tree_with(root, dir, "rc-more-tree", "README.md CONTRIBUTING.md")
+  c.expect(docs.size == 40 && more.size == 40, "release-check: the test's trees made (${docs} ${more})")
+  if docs.size != 40 || more.size != 40 {
+    return
+  }
+  steps = "build: rc=0 1s\nsuite: rc=0 1s\ngoldens: rc=0 1s\ngoldens-verify: rc=0 1s\ngoldens-stress: rc=0 1s\nla: rc=0 1s\nself: rc=0 1s\n"
+  addr = "san-suite: address at ${head.slice(0, 8)}, jobs 4\n${steps}reports: 0 at 0 sites in 3 files\n"
+  for name in ["docs-final", "docs-alone", "more-final"] {
+    ev = "${dir}/rc-${name}"
+    put("${ev}/addr/summary.txt", addr)
+  }
+  put("${dir}/rc-docs-final/fin/SUMMARY.txt", "WAVE FINAL GREEN (carried over from the test)\n")
+  put("${dir}/rc-docs-final/fin/head.txt", "${docs}\n")
+  put("${dir}/rc-more-final/fin/SUMMARY.txt", "WAVE FINAL GREEN (carried over from the test)\n")
+  put("${dir}/rc-more-final/fin/head.txt", "${more}\n")
+  out = rc_run(c, root, "${dir}/rc-docs-final", docs, "final ${docs} fin\nsan-address ${head} addr\n")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | yes (differs only in BENCHMARKS.md, README.md (the documents checked by the final on this tree, rc-docs-final/fin)) | green |"), "release-check: a run differing only in README.md and BENCHMARKS.md counts beside a green final on the tree (${row(out)})")
+  out = rc_run(c, root, "${dir}/rc-docs-alone", docs, "san-address ${head} addr\n")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (BENCHMARKS.md, README.md)) |"), "release-check: without a final on the tree the documents still make it other code (${row(out)})")
+  out = rc_run(c, root, "${dir}/rc-more-final", more, "final ${more} fin\nsan-address ${head} addr\n")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (CONTRIBUTING.md"), "release-check: a file beyond the documents makes it other code even beside the final (${row(out)})")
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_released.av")
+  test_release_check(c, avant_test_root(), scratch_dir())
+  test_release_check_fuzz(c, avant_test_root(), scratch_dir())
+  test_release_check_gen(c, avant_test_root(), scratch_dir())
+  test_release_check_plant(c, avant_test_root(), scratch_dir())
+  test_release_check_soak_reader(c, avant_test_root(), scratch_dir())
+  test_release_check_docs(c, avant_test_root(), scratch_dir())
+  if compiler = process.env("AVANT_COMPILER") {
+    test_released(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

@@ -35,6 +35,15 @@ fn shape(kind: String, n: Int): String {
   if kind == "index" {
     return "fn main {\n  a = [0]\n  puts(${rep("a[", n)}0${rep("]", n)})\n}\n"
   }
+  if kind == "array" {
+    return "fn main {\n  x = ${rep("[", n)}1${rep("]", n)}\n  puts(x.size)\n}\n"
+  }
+  if kind == "hash" {
+    return "fn main {\n  x = ${rep("[\"k\": ", n)}1${rep("]", n)}\n  puts(x.size)\n}\n"
+  }
+  if kind == "call" {
+    return "fn f(a: Int): Int {\n  a\n}\n\nfn main {\n  puts(${rep("f(", n)}1${rep(")", n)})\n}\n"
+  }
   if kind == "type" {
     return "fn f(a: ${rep("Array(", n)}Int${rep(")", n)}) {\n}\n\nfn main {\n  puts(1)\n}\n"
   }
@@ -45,7 +54,12 @@ fn test_nesting(c: Checks) {
   c.suite("tests/cases/test_nesting.av")
   if compiler = process.env("AVANT_COMPILER") {
     stamp = now_ms()
-    kinds = ["block", "paren", "chain", "index", "type", "unary"]
+    // A nested hash literal and nested calls once took time of a power
+    // of their depth to check (56 s and 1 s at 990 levels): each level
+    // checked its first entry twice, and read each call's arguments as
+    // type arguments again; at 990 levels each compiles in a fraction of
+    // a second, far inside the file's time limit.
+    kinds = ["block", "paren", "chain", "index", "type", "unary", "hash", "call", "array"]
     for kind in kinds {
       ok_src = "${scratch()}/nesting-${stamp}-${kind}-ok.av"
       ok_bin = "${scratch()}/nesting-${stamp}-${kind}-ok.bin"
@@ -67,6 +81,23 @@ fn test_nesting(c: Checks) {
         c.eq_int(err.count("error["), 1, "${kind}: ${n} levels: one error")
       }
     }
+    // A nested array literal, optimized: each level once held its own
+    // buffer while the levels inside it were made, so the code grew with
+    // the square of the depth and LLVM's passes with its cube (100 levels
+    // 2.4 s, 200 levels 20 s, 990 levels did not end in 9 minutes); each
+    // level now holds only the value it stores, and 990 levels take a few
+    // seconds. It prints 1, the outer array's size.
+    rel_src = "${scratch()}/nesting-${stamp}-array-ok.av"
+    rel_bin = "${scratch()}/nesting-${stamp}-array-release.bin"
+    rel_log = "${scratch()}/nesting-${stamp}-array-release.log"
+    rel_code = compile_nest_flags(compiler, rel_src, rel_bin, rel_log, "--release")
+    c.eq_int(rel_code, 0, "array: 990 levels compile with --release")
+    if rel_code == 0 {
+      out_log = "${scratch()}/nesting-${stamp}-array-release.out"
+      c.eq_int(run_out(rel_bin, [], out_log) ?? -1, 0, "array: 990 levels: the optimized program runs")
+      c.eq_str(read_text(out_log), "1\n", "array: 990 levels: the optimized program prints the outer size")
+    }
+    test_deep_loops_and_later_literals(c, compiler, stamp)
     // A string interpolation inside another one: two levels compile and
     // format; past the bound (1,000 levels), one error where the 1,001st
     // string opens, with no crash: the lexers (compile's and format's)
@@ -109,6 +140,66 @@ fn test_nesting(c: Checks) {
   }
 }
 
+// Loops nested deep, and a literal nested along a later element.
+//
+// The loop passes find each function's loops again in every round, and
+// a loop nested in n others was walked once by each of them, so finding
+// the loops of a nest took time of the square of its depth (and more
+// work per loop around it); each block is now walked once. Loops of each
+// form nested deep, compiled optimized (the loop passes run), the
+// innermost body run once: the program prints 1. (The `for` nest is
+// shallower: the checker's own time grows faster than its depth.)
+//
+// `[[], [[], [...]]]` (the empty literals typed by the variable) once
+// held, at every level, its buffer while the levels inside it were made,
+// so the code grew with the square of the depth (optimized, 100 levels
+// took 16 s of CPU, 200 levels 112 s, and 400 levels did not end in
+// 300 s); the inner literal is now made before the empty one and the
+// buffer, and each level costs the same.
+fn test_deep_loops_and_later_literals(c: Checks, compiler: String, stamp: Int) {
+  fors = Buf.new()
+  for k in 0..100 {
+    fors.push_str("for i${k} in 0..1 {\n")
+  }
+  srcs = [
+    "fn main {\n  c = 0\n  k = 1\n${rep("while c < k {\n", 300)}c += 1\nk = 0\n${rep("}\n", 300)}  puts(c)\n}\n",
+    "fn main {\n  c = 0\n${fors.to_s()}c += 1\n${rep("}\n", 100)}  puts(c)\n}\n",
+    "fn main {\n  c = 0\n${rep("while true {\n", 300)}c += 1\n${rep("break\n}\n", 300)}  puts(c)\n}\n",
+  ]
+  names = ["while", "for", "break"]
+  for i in 0..srcs.size {
+    src = "${scratch()}/nesting-${stamp}-loops-${names[i]}.av"
+    bin = "${scratch()}/nesting-${stamp}-loops-${names[i]}.bin"
+    log = "${scratch()}/nesting-${stamp}-loops-${names[i]}.log"
+    c.wrote(fs.write(src, srcs[i]), "write loops ${names[i]}")
+    code = compile_nest_flags(compiler, src, bin, log, "--release")
+    c.eq_int(code, 0, "loops ${names[i]}: the nest compiles with --release")
+    if code == 0 {
+      out = "${scratch()}/nesting-${stamp}-loops-${names[i]}.out"
+      c.eq_int(run_out(bin, [], out) ?? -1, 0, "loops ${names[i]}: the nest runs")
+      c.eq_str(read_text(out), "1\n", "loops ${names[i]}: the innermost body runs once")
+    }
+  }
+  for m in [990, 400] {
+    ty = "${rep("Array(", m)}Int${rep(")", m)}"
+    src = "${scratch()}/nesting-${stamp}-later-${m}.av"
+    c.wrote(fs.write(src, "fn main {\n  x: ${ty} = ${rep("[[], ", m - 1)}[1]${rep("]", m - 1)}\n  puts(x.size)\n  puts(x[1][1][0].size)\n}\n"), "write later ${m}")
+    flag = "--debug"
+    if m == 400 {
+      flag = "--release"
+    }
+    bin = "${scratch()}/nesting-${stamp}-later-${m}.bin"
+    log = "${scratch()}/nesting-${stamp}-later-${m}.log"
+    code = compile_nest_flags(compiler, src, bin, log, flag)
+    c.eq_int(code, 0, "later literal: ${m} levels compile with ${flag}")
+    if code == 0 {
+      out = "${scratch()}/nesting-${stamp}-later-${m}.out"
+      c.eq_int(run_out(bin, [], out) ?? -1, 0, "later literal: ${m} levels run")
+      c.eq_str(read_text(out), "2\n0\n", "later literal: ${m} levels: the outer size, then an empty level's")
+    }
+  }
+}
+
 // Every compile of this file. Under an outer AVANT_GC_STRESS
 // (harness.gc_stress_outer) the compiler runs without it: a
 // collection at every allocation over a 990-level tree did not end
@@ -122,6 +213,14 @@ fn compile_nest(compiler: String, src: String, bin: String, log: String): Int {
   }
   args = ["-u", "AVANT_GC_STRESS", compiler, "compile", src, bin, "--debug"]
   run_out("/usr/bin/env", args, log) ?? -1
+}
+
+// compile_nest with a code generation flag.
+fn compile_nest_flags(compiler: String, src: String, bin: String, log: String, flag: String): Int {
+  if !gc_stress_outer() {
+    return run_out(compiler, ["compile", src, bin, flag], log) ?? -1
+  }
+  run_out("/usr/bin/env", ["-u", "AVANT_GC_STRESS", compiler, "compile", src, bin, flag], log) ?? -1
 }
 
 fn read_text(path: String): String {

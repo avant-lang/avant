@@ -4,13 +4,15 @@ import std.ws
 // The deadlines of ws.connect and recv: each
 // waits 1000 ms for what never comes (a handshake from a listener that
 // is never served; a message from a route that never sends) and says
-// whether it ended in time (no earlier than 1000 ms, within 1.5 s
-// after). Run by tests/cases/test_std_http_safety.av under the
+// whether it ended in time: no earlier than 1000 ms, and within 30 s (a
+// deadline read from a clock an hour off ends at once or an hour late;
+// an emulator or a loaded machine makes the call itself take a second or
+// two more, which a tighter bound read as late). Run by tests/cases/test_std_http_safety.av under the
 // LD_PRELOAD shim tests/fixtures/http/clock_step.c, which steps the wall
 // clock back an hour: a deadline taken from the wall clock then ends at
 // once. Without the shim (the run goldens) both end in time.
 fn in_time(what: String, took: Int): String {
-  if took >= 1000 && took < 2500 {
+  if took >= 1000 && took < 30000 {
     return "${what}: in time"
   }
   "${what}: after ${took} ms"
