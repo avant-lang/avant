@@ -27,6 +27,7 @@ import mir.lower
 import mir.lower_expr
 import mir.lower_stmt
 import mir.lower_agg
+import mir.lower_arr
 import mir.lower_union
 import mir.lower_cov
 import receiver_writes
@@ -249,6 +250,9 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
       }
     }
     case ex_lambda {
+      if e.share_freeze {
+        lw.lw_m.shared = true
+      }
       lw.prewalk_lambda(e, encl)
     }
     case ex_switch {
@@ -629,9 +633,18 @@ pub fn (lw: MirLower) lower_lambda(e: Expr): MOperand {
     }
     p = lw.capture_box(name, e.cap_tys[i], e.loc)
     if e.copy_caps {
-      // A recover function's capture: a fresh cell holding the value
-      // now, so a later assignment to the name does not reach it.
+      // A recover function's or shareable closure's capture: a fresh cell
+      // holding the value now, so a later assignment to the name does not
+      // reach it.
       p = lw.box_copy(p, e.loc)
+    }
+    if e.share_freeze && mir_shareable_holds_collection(e.cap_tys[i]) {
+      bt = b.func.locals[p].ty
+      bl = b.types.layout_of(bt)
+      ft = b.types.layouts[bl].fields[0]
+      lw.at(e.loc)
+      cv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.deref(b.pl(p)), 0))))
+      lw.freeze_shareable(cv, e.cap_tys[i], e.loc)
     }
     lw.at(e.loc)
     b.barrier(env)

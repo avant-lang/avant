@@ -1,0 +1,259 @@
+import std.testing
+import std.sync { Mutex, Channel }
+import std.http
+import std.fs
+import std.process
+
+class Counter {
+  pub n: Int = 0
+}
+
+pub const class ServicePort {
+  pub format_msg: fn(String): String
+
+  fn initialize(self.format_msg) {
+  }
+}
+
+pub const class App {
+  pub name: String
+  pub port: ServicePort
+  pub rules: Array(fn(String): Bool)
+  pub config: Hash(String, String)
+  pub hits: Mutex(Counter)
+
+  fn initialize(self.name, self.port, self.rules, self.config, self.hits) {
+  }
+
+  pub fn allowed(role: String): Bool {
+    self.rules.any (r) { r(role) }
+  }
+}
+
+fn make_exact_rule(expected: String): fn(String): Bool {
+  (got) { got == expected }
+}
+
+fn make_list_rule(allowed: Array(String)): fn(String): Bool {
+  (got) { allowed.has(got) }
+}
+
+fn compiler_path: String {
+  if c = process.env("AVANT_COMPILER"), c.size > 0 {
+    return c
+  }
+  "./bin/avant-c-llvm"
+}
+
+fn expect_refused(t: testing.Test, dir: String, tag: String, src: String, want: String): Nil {
+  path = "${dir}/${tag}.av"
+  out = "${dir}/${tag}.bin"
+  _ = fs.write(path, src) else e {
+    t.check(false, "${tag}: write")
+    return nil
+  }
+  if r = process.output(compiler_path(), ["compile", path, out, "--debug"]) {
+    t.check(r.status != 0, "${tag}: refused")
+    t.check(r.stderr.contains(want), "${tag}: message contains '${want}'")
+  } else {
+    t.check(false, "${tag}: process.output failed")
+  }
+  nil
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  dir = t.temp_dir()
+
+  t.test("const class with closures across spawn, parallel, and channel", () {
+    prefix = "hello"
+    port = ServicePort.new((who: String) { "${prefix}, ${who}" })
+    // Reassigning prefix after creating the shareable closure must not affect it (copy_caps)
+    prefix = "changed"
+
+    roles = ["admin", "editor"]
+    rules: Array(fn(String): Bool) = []
+    for role in roles {
+      rules.push(make_exact_rule(role))
+    }
+    rules.push(make_list_rule(["viewer", "guest"]))
+
+    cfg = ["env": "prod", "region": "eu"]
+    hits = Mutex(Counter).new(Counter.new())
+    app = App.new("demo", port, rules, cfg, hits)
+
+    // Non-escaping local closure with same signature mutating a local variable stays allowed
+    local_count = 0
+    local_check: fn(String): Bool = (s) {
+      local_count += 1
+      s.size > 0
+    }
+    t.check(local_check("ok"), "local mutating closure allowed")
+    t.check_eq(local_count, 1, "local mutating closure ran")
+
+    // Share App across multiple concurrent spawn tasks
+    tasks: Array(JoinHandle(String)) = []
+    for i in 0..4 {
+      h = spawn {
+        _ = app.hits.with (c) {
+          c.n += 1
+          c.n
+        }
+        ok_admin = app.allowed("admin")
+        ok_guest = app.allowed("guest")
+        ok_none = app.allowed("root")
+        msg = app.port.format_msg("u${i}")
+        env = app.config["env"] ?? ""
+        "${app.name}:${env}:${msg}:${ok_admin}:${ok_guest}:${ok_none}"
+      }
+      tasks.push(h)
+    }
+    for i in 0..4 {
+      res = tasks[i].join() ?? ""
+      t.check_eq(res, "demo:prod:hello, u${i}:true:true:false", "spawn task ${i}")
+    }
+    t.check_eq(app.hits.with (c) { c.n }, 4, "mutex hits updated across tasks")
+
+    // Share App across Array.parallel
+    outs = ["a", "b", "c"].parallel (u) {
+      app.port.format_msg(u)
+    }
+    t.check(outs == ["hello, a", "hello, b", "hello, c"], "parallel with const class")
+
+    // Send const class over Channel
+    ch = Channel(App).new(1)
+    t.check(ch.send(app), "channel send const class")
+    if got = ch.recv() {
+      t.check_eq(got.name, "demo", "channel recv const class name")
+      t.check(got.allowed("editor"), "channel recv const class rule")
+    } else {
+      t.check(false, "channel recv got nil")
+    }
+    nil
+  })
+
+  t.test("const class shared across std.http handler, fallback, and answer-later spawn", () {
+    port = ServicePort.new((who: String) { "hi:${who}" })
+    rules = [make_exact_rule("admin"), make_list_rule(["staff"])]
+    cfg = ["mode": "http"]
+    hits = Mutex(Counter).new(Counter.new())
+    app = App.new("web", port, rules, cfg, hits)
+
+    if server = http.listen(0) {
+      server.get("/greet", (req) {
+        n = app.hits.with (c) {
+          c.n += 1
+          c.n
+        }
+        msg = app.port.format_msg("world")
+        http.Response.text("${msg}#${n}")
+      })
+      server.fallback((req) {
+        allowed = app.allowed("staff")
+        mode = app.config["mode"] ?? ""
+        http.Response.text("${app.name}:${mode}:${allowed}")
+      })
+      server.get("/later", (req) {
+        rep = req.reply()
+        _ = spawn {
+          reply = app.port.format_msg("async")
+          _ = rep.send(http.Response.text(reply))
+        }
+        http.Response.later()
+      })
+
+      p = server.port()
+      closer = server.closer()
+      results = Channel(String).new(3)
+      client = spawn {
+        if r1 = http.get("http://127.0.0.1:${p}/greet") {
+          _ = results.send("greet=${r1.status}:${r1.body_text() ?? ""}")
+        } else {
+          _ = results.send("greet=ERR")
+        }
+        if r2 = http.get("http://127.0.0.1:${p}/unknown") {
+          _ = results.send("fb=${r2.status}:${r2.body_text() ?? ""}")
+        } else {
+          _ = results.send("fb=ERR")
+        }
+        if r3 = http.get("http://127.0.0.1:${p}/later") {
+          _ = results.send("later=${r3.status}:${r3.body_text() ?? ""}")
+        } else {
+          _ = results.send("later=ERR")
+        }
+        closer.close()
+        0
+      }
+
+      server.serve()
+      _ = client.join()
+
+      t.check_eq(results.recv() ?? "", "greet=200:hi:world#1", "http /greet")
+      t.check_eq(results.recv() ?? "", "fb=200:web:http:true", "http fallback")
+      t.check_eq(results.recv() ?? "", "later=200:hi:async", "http /later")
+    } else {
+      t.check(false, "http.listen failed")
+    }
+    nil
+  })
+
+  t.test("const class and closure refusals", () {
+    expect_refused(t, dir, "assign_field", """
+      const class Cfg {
+        pub name: String
+        fn initialize(self.name) {}
+      }
+      fn main {
+        c = Cfg.new("a")
+        c.name = "b"
+      }
+      """, "cannot assign field name of const class Cfg")
+
+    expect_refused(t, dir, "mutable_field", """
+      class Box {
+        pub n: Int = 0
+      }
+      const class Bad {
+        pub b: Box
+        fn initialize(self.b) {}
+      }
+      fn main {
+        _ = Bad.new(Box.new())
+      }
+      """, "const class Bad cannot hold field b of type Box")
+
+    expect_refused(t, dir, "closure_captures_mutable", """
+      class Box {
+        pub n: Int = 0
+      }
+      const class App {
+        pub f: fn(): Int
+        fn initialize(self.f) {}
+      }
+      fn main {
+        b = Box.new()
+        app = App.new(() { b.n })
+        h = spawn { app.f() }
+        puts(h.join() ?? 0)
+      }
+      """, "closure captures b of type Box")
+
+    expect_refused(t, dir, "closure_assigns_capture", """
+      const class App {
+        pub f: fn(): Int
+        fn initialize(self.f) {}
+      }
+      fn main {
+        n = 0
+        app = App.new(() {
+          n += 1
+          n
+        })
+        h = spawn { app.f() }
+        puts(h.join() ?? 0)
+      }
+      """, "closure assigns captured variable n")
+  })
+
+  t.finish()
+}

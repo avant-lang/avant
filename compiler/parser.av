@@ -590,7 +590,12 @@ pub class Parser {
       } else if k == tk_enum {
         program.structs.push(parse_enum(vis))
       } else if k == tk_const {
-        if c = parse_const(vis) {
+        if self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_class {
+          self.bump()
+          cdef = parse_class(vis)
+          cdef.is_const = true
+          program.classes.push(cdef)
+        } else if c = parse_const(vis) {
           program.consts.push(c)
         }
       } else if k == tk_class {

@@ -880,6 +880,95 @@ pub fn mir_freezes(t: Ty): Bool {
   t.is_array() || t.is_hash()
 }
 
+// Freeze every Array and Hash reachable from a shareable value v of type t
+// (stopping at Mutex and Channel).
+pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
+  seen = Set(String).new()
+  lw.freeze_shareable_seen(v, t, loc, seen)
+}
+
+pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, seen: Set(String)) {
+  if mir_is_sync_handle(t) || lw.failed() {
+    return
+  }
+  b = lw.lw_b
+  if t.is_array() || t.is_hash() {
+    mt = lw.ty_at(t, loc, "a shared collection")
+    if lw.failed() {
+      return
+    }
+    h = lw.hold(v, mt)
+    lw.freeze_array(b.copy_local(h), t, loc)
+    if t.is_array() {
+      if e = t.inner, !e.is_array() && !e.is_hash() && mir_shareable_holds_collection_seen(e, seen) {
+        lw.at(loc)
+        i = b.temp(mt_i32)
+        b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+        head = b.block()
+        body = b.block()
+        exit = b.block()
+        b.goto(head)
+        b.at(head)
+        n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))
+        cond = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(i), n))
+        b.branch(cond, body, exit)
+        b.at(body)
+        d = b.temp(b.types.ref_to(lw.elems_of(mt)))
+        b.assign(b.pl(d), b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 0))))
+        ev = lw.tmp(lw.elem_of(mt), b.rv_use(b.copy(b.index(b.deref(b.pl(d)), b.copy_local(i)))))
+        lw.freeze_shareable_seen(ev, e, loc, seen)
+        b.assign(b.pl(i), b.rv_bin(mop_add, b.copy_local(i), b.c_i32(1)))
+        b.goto(head)
+        b.at(exit)
+      }
+    }
+    return
+  }
+  if t.is_class() && t.is_const {
+    key = "C:${t.mod_name}::${t.name}"
+    if seen.has(key) {
+      return
+    }
+    seen.add(key)
+    mt = lw.ty_at(t, loc, "a const class")
+    if lw.failed() {
+      return
+    }
+    h = lw.hold(v, mt)
+    l = b.types.layout_of(mt)
+    for fi, f in t.fields {
+      if mir_shareable_holds_collection(f.ty) {
+        lw.at(loc)
+        ft = b.types.layouts[l].fields[fi]
+        fv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), fi))))
+        lw.freeze_shareable_seen(fv, f.ty, loc, seen)
+      }
+    }
+    return
+  }
+  if t.is_struct() {
+    key = "S:${t.mod_name}::${t.name}"
+    if seen.has(key) {
+      return
+    }
+    seen.add(key)
+    mt = lw.ty_at(t, loc, "a shared struct")
+    if lw.failed() {
+      return
+    }
+    h = lw.hold(v, mt)
+    l = b.types.layout_of(mt)
+    for fi, f in t.fields {
+      if mir_shareable_holds_collection(f.ty) {
+        lw.at(loc)
+        ft = b.types.layouts[l].fields[fi]
+        fv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.pl(h), fi))))
+        lw.freeze_shareable_seen(fv, f.ty, loc, seen)
+      }
+    }
+  }
+}
+
 // `avant_array_freeze(a, depth)` of the Array value v of type t, or
 // `avant_value_freeze(v, depth, hashes)` when a level of t is a Hash.
 pub fn (lw: MirLower) freeze_array(v: MOperand, t: Ty, loc: Location) {

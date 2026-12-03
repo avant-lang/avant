@@ -226,6 +226,10 @@ pub fn (lw: MirLower) each_array_capture(e: Expr, c: Int, base: Int, freeze: Boo
       } else {
         lw.thaw_array(v, t, e.loc)
       }
+    } else if freeze && mir_shareable_holds_collection(t) {
+      lw.at(e.loc)
+      v = lw.tmp(ts.layouts[l].fields[base + i], b.rv_use(b.copy(b.field(b.deref(b.pl(c)), base + i))))
+      lw.freeze_shareable(v, t, e.loc)
     }
     i += 1
   }

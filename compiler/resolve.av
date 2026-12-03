@@ -1528,6 +1528,7 @@ pub class TypeResolver {
       }
       opted: Array(TypeName) = []
       src_opt: Array(TypeName) = []
+      src_const = false
       if is_struct {
         if sdef = find_struct_template(tn.name, tn.mod_name) {
           src_opt = sdef.opt_ins
@@ -1535,9 +1536,11 @@ pub class TypeResolver {
       } else {
         if cdef = find_class_template(tn.name, tn.mod_name) {
           src_opt = cdef.opt_ins
+          src_const = cdef.is_const
         }
       }
       shell.error_mark = error_opted(src_opt)
+      shell.is_const = src_const
       i = 0
       while i < src_opt.size {
         opted.push(subst_type_name(src_opt[i], params, pargs))
@@ -1561,6 +1564,7 @@ pub class TypeResolver {
           cinst.opt_ins = opted
           cinst.mod_name = mod_name
           cinst.vis = vis
+          cinst.is_const = src_const
           p.classes.push(cinst)
         }
       }
@@ -1887,6 +1891,7 @@ pub fn load_types(program: Program): TypeResolver {
     }
     cty = ty_named(tyk_class, cdef.name)
     cty.error_mark = error_opted(cdef.opt_ins)
+    cty.is_const = cdef.is_const
     if cdef.type_params.size > 0 {
       cty.template = true
     }

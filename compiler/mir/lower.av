@@ -159,6 +159,52 @@ pub fn mir_block_walk(c: String): Bool {
   c == "each" || c == "any" || c == "all" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "map" || c == "select" || c == "reject" || c == "reduce" || c == "flat_map"
 }
 
+pub fn mir_is_sync_handle(t: Ty): Bool {
+  t.is_class() && t.mod_name == "std.sync" && (t.origin == "Channel" || t.name == "Channel" || t.origin == "Mutex" || t.name == "Mutex")
+}
+
+// Whether a shareable value of type t holds an Array or Hash (outside
+// Mutex/Channel) that must be frozen when crossing to another thread.
+pub fn mir_shareable_holds_collection(t: Ty): Bool {
+  seen = Set(String).new()
+  mir_shareable_holds_collection_seen(t, seen)
+}
+
+pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
+  if mir_is_sync_handle(t) {
+    return false
+  }
+  if t.is_array() || t.is_hash() {
+    return true
+  }
+  if t.is_class() && t.is_const {
+    key = "C:${t.mod_name}::${t.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    for f in t.fields {
+      if mir_shareable_holds_collection_seen(f.ty, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if t.is_struct() {
+    key = "S:${t.mod_name}::${t.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    for f in t.fields {
+      if mir_shareable_holds_collection_seen(f.ty, seen) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 pub fn mir_call_walk_marked(e: Expr, checked: Bool): Bool {
   if e.kind != ex_call || (e.walk_proven && !checked) || !mir_block_walk(e.callee) {
     return false
