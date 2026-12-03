@@ -6007,26 +6007,26 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.53.0 `--release --cpu=v3` on 2026-12-02 (the other languages' LangArena runs 2026-11-14); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.55.0 `--release --cpu=v3` on 2026-12-03 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
-How each number was taken, the per-task tables, where Avant loses and every note: [BENCHMARKS.md](BENCHMARKS.md).
+How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
 ### LangArena
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.243** | 26.7 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.62× | 0.86× | 1.69× |
-| C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.86× | 1.76× |
-| Rust | 137.709 | 29.3 MB | 1.62× | 1.10× | 1.72× |
-| Crystal | 194.527 | 65.2 MB | 2.28× | 2.44× | 2.60× |
-| Go | 311.401 | 62.8 MB | 3.65× | 2.35× | 3.16× |
+| Avant | **85.315** | 27.3 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.62× | 0.84× | 1.69× |
+| C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.84× | 1.76× |
+| Rust | 137.709 | 29.3 MB | 1.61× | 1.07× | 1.72× |
+| Crystal | 194.527 | 65.2 MB | 2.28× | 2.39× | 2.60× |
+| Go | 311.401 | 62.8 MB | 3.65× | 2.30× | 3.17× |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 352,118 | 3.9 MB | **4,111,515** | 4.2 MB |
+| Avant (`std.http`) | 350,269 | 3.9 MB | **4,190,694** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6039,7 +6039,7 @@ How each number was taken, the per-task tables, where Avant loses and every note
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 79,751 | 4.7 MB |
+| Avant (`std.http`) | 84,150 | 4.7 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6047,11 +6047,11 @@ How each number was taken, the per-task tables, where Avant loses and every note
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine, 2026-12-02.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-03, release 0.55.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.7** | 5.12 | 184 | **0.443** | **16.9** | 34.3 | 154 | **0.514** | 85.8 |
+| Avant | **39.7** | 5.07 | 183 | **0.469** | **16.9** | 34.4 | 139 | **0.497** | 85.8 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
@@ -6076,8 +6076,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-12-02, release 0.53.0, five code addresses with the runtime's code moved too and innermost loops aligned to 16 bytes within a line): the median task 0.97× the best's time, 1.25× its memory (1.22× by the exact peak); beyond 1.5×, no task in time and 8 in memory (8 by the exact peak); 8 behind Crystal or Go ([Where Avant loses](BENCHMARKS.md#where-avant-loses)); allocation-heavy code is the weakest ([What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-12-02): the most pipelined requests a second of the eight servers, at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo 0.90× Rust's thread-per-connection server and 1.11× h2o's ([HTTP and WebSocket servers](#http-servers)).
+- **LangArena** (2026-12-03, release 0.55.0, median of 5 rounds): fastest on 31 of 50 tasks, the median task 0.92× the best's time, no task beyond 1.5× in time (max 1.41×); allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
+- **HTTP** (2026-12-03, release 0.55.0): the most pipelined requests a second of the eight servers (**4,190,694 req/s** at 4.2 MB), at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo **84,150 msg/s** (0.95× Rust's thread-per-connection server and 1.17× h2o's; [HTTP and WebSocket servers](#http-servers)).
 - **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.
