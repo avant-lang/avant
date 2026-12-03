@@ -1697,3 +1697,109 @@ char *avant_str_join(void *arr, const char *sep) {
   avant_str_tag(p);
   return p;
 }
+
+/* Sited wrappers for trappable string/bytes operations (HARD-1 / O1761). */
+char *avant_str_slice_at(const char *s, avant_int start, avant_int stop, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_slice(s, start, stop);
+  avant_trap_clear_site();
+  return r;
+}
+
+char *avant_str_repeat_byte_at(avant_int b, avant_int n, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_repeat_byte(b, n);
+  avant_trap_clear_site();
+  return r;
+}
+
+char *avant_str_repeat_at(const char *s, avant_int count, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_repeat(s, count);
+  avant_trap_clear_site();
+  return r;
+}
+
+char *avant_str_fmt_float_at(double v, avant_int prec, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_fmt_float(v, prec);
+  avant_trap_clear_site();
+  return r;
+}
+
+char *avant_str_from_code_point_at(avant_int cp, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_from_code_point(cp);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_bytes_code_points_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_bytes_code_points(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_str_code_points_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_code_points(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_str_chars_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_chars(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_bytes_chars_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_bytes_chars(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+int32_t avant_str_parse_i32_at(const char *s, avant_int base, int32_t *ok, int32_t site) {
+  avant_trap_set_site(site);
+  int32_t r = avant_str_parse_i32(s, base, ok);
+  avant_trap_clear_site();
+  return r;
+}
+
+int64_t avant_str_parse_i64_at(const char *s, avant_int base, int32_t *ok, int32_t site) {
+  avant_trap_set_site(site);
+  int64_t r = avant_str_parse_i64(s, base, ok);
+  avant_trap_clear_site();
+  return r;
+}
+
+uint64_t avant_str_parse_u64_at(const char *s, avant_int base, int32_t *ok, int32_t site) {
+  avant_trap_set_site(site);
+  uint64_t r = avant_str_parse_u64(s, base, ok);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_str_split_at(const char *s, const char *sep, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_split(s, sep);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_str_split_n_at(const char *s, const char *sep, avant_int limit, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_split_n(s, sep, limit);
+  avant_trap_clear_site();
+  return r;
+}
+
+char *avant_str_replace_at(const char *s, const char *from, const char *to, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_replace(s, from, to);
+  avant_trap_clear_site();
+  return r;
+}

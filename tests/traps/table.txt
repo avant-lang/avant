@@ -27,9 +27,9 @@ overflow-neg | tests/fixtures/scalars/trap_neg.av | 1 | integer overflow in neg 
 overflow-abs | tests/fixtures/traps/abs_overflow.av | 1 | integer overflow | abs_overflow.av:8:9 | abs_overflow.av:8:9 | abs's own check: the operation's position, not the function's form
 div-zero | tests/fixtures/scalars/trap_div.av | 1 | division by zero in div (@) | trap_div.av:5:5 | trap_div.av:5:5
 rem-zero | tests/fixtures/scalars/trap_rem.av | 1 | division by zero in rem (@) | trap_rem.av:6:5 | trap_rem.av:6:5
-bounds | tests/fixtures/heap/trap_index.av | 1 | index 3 out of bounds (size 3) in main (@) | trap_index.av:4:1 | trap_index.av:4:1 | where the function starts: a function's index checks share one exit
-bounds-string | tests/fixtures/strings/trap_index.av | 1 | index 5 out of bounds (size 3) in main (@) | trap_index.av:14:1 | trap_index.av:14:1 | where the function starts
-bounds-loop | tests/fixtures/heap/trap_loop_str.av | 1 | index -1 out of bounds (size 5) in main (@) | trap_loop_str.av:7:1 | trap_loop_str.av:7:1 | where the function starts
+bounds | tests/fixtures/heap/trap_index.av | 1 | index 3 out of bounds (size 3) in main (@) | trap_index.av:8:12 | trap_index.av:8:12 | the check's exact line and column (passed on the cold edge via phi)
+bounds-string | tests/fixtures/strings/trap_index.av | 1 | index 5 out of bounds (size 3) in main (@) | trap_index.av:17:9 | trap_index.av:17:9 | the check's exact line and column
+bounds-loop | tests/fixtures/heap/trap_loop_str.av | 1 | index -1 out of bounds (size 5) in main (@) | trap_loop_str.av:17:11 | trap_loop_str.av:17:11 | the check's exact line and column
 shift | tests/fixtures/scalars/trap_shl.av | 1 | shift amount 64 out of range for Int (0..63) | trap_shl.av:18:10 | trap_shl.av:18:10
 shift-i32 | tests/fixtures/scalars/trap_shl_i32.av | 1 | shift amount 32 out of range for Int32 (0..31) | trap_shl_i32.av:18:12 | trap_shl_i32.av:18:12
 shift-unsigned | tests/fixtures/scalars/trap_shr_u64.av | 1 | shift amount 18446744073709551615 out of range for UInt64 (0..63) | trap_shr_u64.av:18:14 | trap_shr_u64.av:18:14
@@ -50,7 +50,7 @@ panic | tests/fixtures/traps/panic.av | 1 | n must be at least 1, got 0 | panic.
 library-precondition | tests/fixtures/threads/sleep_negative.av | 1 | time.sleep_ms(ms) needs ms >= 0, got -1 | sleep_negative.av:7:7 | sleep_negative.av:7:7 | a library's panic names its caller's site
 library-precondition-regex | tests/fixtures/traps/regex_limit_arg.av | 1 | regex.Regex.compile: match_limit must be at least 1 (got 0) | regex_limit_arg.av:8:22 | regex_limit_arg.av:8:22
 const-failure | tests/fixtures/traps/const_failure.av | 1 | the constant port has no value: computed before main, its value is a failure (Nil) | const_failure.av:2:7 | const_failure.av:2:7
-const-trap | tests/fixtures/traps/const_trap.av | 1 | index 3 out of bounds (size 3) in pick (@), computing the constant third (const_trap.av:8:7) before main | const_trap.av:3:1 | const_trap.av:3:1 | a trap while a constant is computed names the constant after its own text
+const-trap | tests/fixtures/traps/const_trap.av | 1 | index 3 out of bounds (size 3) in pick (@), computing the constant third (const_trap.av:8:7) before main | const_trap.av:5:5 | const_trap.av:5:5 | a trap while a constant is computed names the constant after its own text
 frozen | tests/fixtures/threads/frozen_trap.av | 1 | push on an array a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the array | frozen_trap.av:88:7 | frozen_trap.av:88:7
 frozen-clear | tests/fixtures/threads/frozen_held_site.av | 1 | clear on an array a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the array | frozen_held_site.av:18:5 | frozen_held_site.av:18:5
 frozen-try-delete-at | tests/fixtures/traps/frozen_try_delete_at.av | 1 | try_delete_at on an array a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the array | frozen_try_delete_at.av:7:9 | frozen_try_delete_at.av:7:9
@@ -65,32 +65,33 @@ walk-hash-delete | tests/fixtures/traps/walk_hash_delete.av | 1 | a key other th
 walk-set-delete | tests/fixtures/traps/walk_set_delete.av | 1 | an element other than the visited one was deleted from a Set during its walk (or the Set was cleared), which walks the elements in place: delete the visited element only, collect the elements and delete them after the walk, or use delete_if | walk_set_delete.av:5:3 | walk_set_delete.av:5:3 | the walk's site
 walk-sort-shrink | tests/fixtures/traps/walk_sort_pop.av | 1 | an element was removed from an Array while a sort with a comparator of it ran (a pop or a clear through another name in the comparator), which would leave the sort reading emptied slots: a comparator only compares; sort a copy (sorted) or change the array after the sort | walk_sort_pop.av:15:5 | walk_sort_pop.av:15:5 | the sort's site
 poisoned | tests/fixtures/traps/poisoned.av | 1 | sync.Mutex.with on a poisoned mutex: a task or an HTTP handler trapped while it held this mutex, so its value may be half-changed | poisoned.av:27:8 | poisoned.av:27:8
-parallel | tests/fixtures/threads/parallel_traps.av | 1 | .parallel: 1 of 6 bodies trapped; the first: index 9 out of bounds (size 3) in at (@) | parallel_traps.av:9:1 | parallel_traps.av:9:1 | the first body's trap, its own position inside
+parallel | tests/fixtures/threads/parallel_traps.av | 1 | .parallel: 1 of 6 bodies trapped; the first: index 9 out of bounds (size 3) in at (@) | parallel_traps.av:10:5 | parallel_traps.av:10:5 | the first body's trap, its own position inside
 verdict-check | - | - | a proven check failed: WHAT, which ANALYSIS proved impossible (a defect of the compiler, not of the program) | FILE:LINE:COL | FILE:LINE:COL | only a build under AVANT_CHECK_VERDICTS=1 keeps these checks, and only a defect of the compiler fails one; tests/cases/test_verdicts.av checks that the checked build keeps them
 verdict-walk-proof | - | - | sort of an array while a walk of it at FILE:LINE:COL (a proven check failed: the walk proof, ...) runs: ... | FILE:LINE:COL | FILE:LINE:COL | the walk reorder's text with the proof named, kept only where the walk proof dropped the check; a defect of the compiler
 verdict-receiver-hold | - | - | push on an array while NAME (a proven check failed: the types said this call cannot reach the array that holds its receiver, ...), called on one of its elements, runs: ... | FILE:LINE:COL | FILE:LINE:COL | the method call freeze's text with the proof named; a defect of the compiler
 #
-# Inside a runtime function: the runtime is not given the site, so the
-# message names the operation and its values and no position.
-slice | tests/fixtures/heap/trap_slice.av | 1 | slice 2..5 out of range (size 3) | none | none
-slice-search-from | tests/fixtures/strings/trap_search_from.av | 1 | slice 4..3 out of range (size 3) | none | none | a search from past the end traps as the slice s[from..] would
-insert | tests/fixtures/heap/trap_insert.av | 1 | insert at 9 out of range (size 4) | none | none
-byte-runtime | tests/fixtures/traps/byte_runtime.av | 1 | byte 257 out of range (0..255) | none | none
-negative-repeat | tests/fixtures/traps/negative_repeat.av | 1 | repeat count -3 is negative | none | none
-negative-repeat-byte | tests/fixtures/traps/negative_repeat_byte.av | 1 | repeat_byte count -4 is negative | none | none
-precision | tests/fixtures/traps/precision.av | 1 | precision 65 out of range (0..64) | none | none
-sum | tests/fixtures/traps/sum_overflow.av | 1 | integer overflow in sum of an Array(Int) | none | none
-code-point | tests/fixtures/strings/code_point_bad.av | 1 | String.from_code_point: 55296 is not a code point | none | none
-code-points-utf8 | tests/fixtures/strings/code_points_bad.av | 1 | Bytes.code_points needs valid UTF-8 | none | none
-chars-utf8 | tests/fixtures/traps/chars_utf8.av | 1 | String.chars needs valid UTF-8 | none | none
-parse-base | tests/fixtures/traps/str_base.av | 1 | base 41 out of range (2..36) | none | none
-split-limit | tests/fixtures/traps/split_limit.av | 1 | split limit 0 is less than 1 | none | none
-split-empty | tests/fixtures/traps/split_empty.av | 1 | split separator is empty | none | none
-count-empty | tests/fixtures/traps/count_empty.av | 1 | count of an empty pattern | none | none
-replace-empty | tests/fixtures/traps/replace_empty.av | 1 | replace of an empty pattern | none | none
-regex-limit | tests/fixtures/traps/regex_limit.av | 1 | regex.Regex.find: match limit exceeded (PCRE2 error -47) | none | none
-frozen-hash | tests/fixtures/traps/frozen_hash.av | 1 | a store on a hash a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the hash | none | none | the store is the runtime's own
-frozen-hash-const | tests/fixtures/traps/frozen_hash_const.av | 1 | a store on a hash a constant holds: a constant's value never changes, at any depth; change a copy (clone()) | none | none | the store is the runtime's own
+# Inside a runtime function: sited `_at` wrappers pass the call's
+# source position (HARD-1 / O1761); un-sited internal guards and
+# out-of-memory traps remain without a position.
+slice | tests/fixtures/heap/trap_slice.av | 1 | slice 2..5 out of range (size 3) | trap_slice.av:6:10 | trap_slice.av:6:10
+slice-search-from | tests/fixtures/strings/trap_search_from.av | 1 | slice 4..3 out of range (size 3) | trap_search_from.av:7:9 | trap_search_from.av:7:9 | a search from past the end traps as the slice s[from..] would
+insert | tests/fixtures/heap/trap_insert.av | 1 | insert at 9 out of range (size 4) | trap_insert.av:7:5 | trap_insert.av:7:5
+byte-runtime | tests/fixtures/traps/byte_runtime.av | 1 | byte 257 out of range (0..255) | byte_runtime.av:7:8 | byte_runtime.av:7:8
+negative-repeat | tests/fixtures/traps/negative_repeat.av | 1 | repeat count -3 is negative | negative_repeat.av:8:12 | negative_repeat.av:8:12
+negative-repeat-byte | tests/fixtures/traps/negative_repeat_byte.av | 1 | repeat_byte count -4 is negative | negative_repeat_byte.av:8:8 | negative_repeat_byte.av:8:8
+precision | tests/fixtures/traps/precision.av | 1 | precision 65 out of range (0..64) | precision.av:7:8 | precision.av:7:8
+sum | tests/fixtures/traps/sum_overflow.av | 1 | integer overflow in sum of an Array(Int) | sum_overflow.av:7:10 | sum_overflow.av:7:10
+code-point | tests/fixtures/strings/code_point_bad.av | 1 | String.from_code_point: 55296 is not a code point | code_point_bad.av:6:14 | code_point_bad.av:6:14
+code-points-utf8 | tests/fixtures/strings/code_points_bad.av | 1 | Bytes.code_points needs valid UTF-8 | code_points_bad.av:6:9 | code_points_bad.av:6:9
+chars-utf8 | tests/fixtures/traps/chars_utf8.av | 1 | String.chars needs valid UTF-8 | chars_utf8.av:6:9 | chars_utf8.av:6:9
+parse-base | tests/fixtures/traps/str_base.av | 1 | base 41 out of range (2..36) | str_base.av:7:11 | str_base.av:7:11
+split-limit | tests/fixtures/traps/split_limit.av | 1 | split limit 0 is less than 1 | split_limit.av:7:13 | split_limit.av:7:13
+split-empty | tests/fixtures/traps/split_empty.av | 1 | split separator is empty | split_empty.av:7:13 | split_empty.av:7:13
+count-empty | tests/fixtures/traps/count_empty.av | 1 | count of an empty pattern | count_empty.av:7:13 | count_empty.av:7:13
+replace-empty | tests/fixtures/traps/replace_empty.av | 1 | replace of an empty pattern | replace_empty.av:7:13 | replace_empty.av:7:13
+regex-limit | tests/fixtures/traps/regex_limit.av | 1 | regex.Regex.find: match limit exceeded (PCRE2 error -47) | regex_limit.av:9:14 | regex_limit.av:9:14
+frozen-hash | tests/fixtures/traps/frozen_hash.av | 1 | a store on a hash a running task reads: a spawn or .parallel that captured it keeps it unchanged until the task ends, and an HTTP handler from its registration on; join the task, or the task that spawned it, before changing the hash | frozen_hash.av:7:8 | frozen_hash.av:7:8
+frozen-hash-const | tests/fixtures/traps/frozen_hash_const.av | 1 | a store on a hash a constant holds: a constant's value never changes, at any depth; change a copy (clone()) | frozen_hash_const.av:8:12 | frozen_hash_const.av:8:12
 size-ceiling | - | - | String would exceed 2147483647 bytes (also Buf, Array elements, Hash slots; an Array of large elements; an object of N bytes) | none | none | needs gigabytes: tests/cases/test_ceiling.av runs tests/fixtures/ffi/ceiling.av in every mode
 empty-pop | - | - | pop on an empty Array (or shift on an empty Array) | FILE:LINE:COL | FILE:LINE:COL | no program reaches it: pop gives an optional, and the compiler emits no call of this trap
 hash-before-created | - | - | a Hash was used before it was created (or a Hash with a struct key) | none | none | a guard for a C caller's null Hash; Avant code always creates its hashes

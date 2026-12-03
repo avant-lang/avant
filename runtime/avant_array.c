@@ -2047,3 +2047,46 @@ void avant_bwt_inverse(void *bwt_arr, void *next_arr, void *out_arr, avant_int s
     out[i] = bwt[idx];
   }
 }
+
+/* Sited wrappers for trappable array operations (HARD-1 / O1761). */
+void *avant_array_slice_at(void *arr, avant_int start, avant_int stop, uint64_t elem_size, uint32_t buf_type_id, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_array_slice(arr, start, stop, elem_size, buf_type_id);
+  avant_trap_clear_site();
+  return r;
+}
+
+void *avant_array_insert_slot_at(void *arr, avant_int i, uint64_t elem_size, uint32_t buf_type_id, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_array_insert_slot(arr, i, elem_size, buf_type_id);
+  avant_trap_clear_site();
+  return r;
+}
+
+int32_t avant_array_sum_i32_at(void *arr, int32_t site) {
+  avant_trap_set_site(site);
+  int32_t r = avant_array_sum_i32(arr);
+  avant_trap_clear_site();
+  return r;
+}
+
+uint32_t avant_array_sum_u32_at(void *arr, int32_t site) {
+  avant_trap_set_site(site);
+  uint32_t r = avant_array_sum_u32(arr);
+  avant_trap_clear_site();
+  return r;
+}
+
+int64_t avant_array_sum_i64_at(void *arr, int32_t site) {
+  avant_trap_set_site(site);
+  int64_t r = avant_array_sum_i64(arr);
+  avant_trap_clear_site();
+  return r;
+}
+
+uint64_t avant_array_sum_u64_at(void *arr, int32_t site) {
+  avant_trap_set_site(site);
+  uint64_t r = avant_array_sum_u64(arr);
+  avant_trap_clear_site();
+  return r;
+}

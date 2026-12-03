@@ -95,8 +95,43 @@ pub fn (lw: MirLower) note_startup_consts {
       if mir_const_holds_array(t, seen) {
         lw.lw_m.const_arrays = true
       }
+      seen_h = Set(String).new()
+      if mir_const_holds_hash(t, seen_h) {
+        lw.lw_m.const_hashes = true
+      }
     }
   }
+}
+
+pub fn mir_const_holds_hash(t: Ty, seen: Set(String)): Bool {
+  if t.is_hash() || t.is_set() {
+    return true
+  }
+  if t.is_array() {
+    if e = t.inner {
+      return mir_const_holds_hash(e, seen)
+    }
+    return false
+  }
+  if t.is_union() {
+    for m in t.members {
+      if mir_const_holds_hash(m, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if t.is_struct() || t.is_class() {
+    if !seen.add("${t.mod_name}.${t.show()}") {
+      return false
+    }
+    for f in t.fields {
+      if mir_const_holds_hash(f.ty, seen) {
+        return true
+      }
+    }
+  }
+  false
 }
 
 pub fn mir_const_holds_array(t: Ty, seen: Set(String)): Bool {

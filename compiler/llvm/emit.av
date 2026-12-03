@@ -550,6 +550,10 @@ fn ll_function(e: LlEmit, f: MFunc) {
   e.trap_ovf = false
   e.trap_div0 = false
   e.trap_bounds = false
+  e.bounds_blk.clear()
+  e.bounds_i.clear()
+  e.bounds_n.clear()
+  e.bounds_site.clear()
   e.arith_reset()
   s = e.ts.sigs[f.sig]
   linkage = if f.external { "" } else { "internal " }
@@ -647,6 +651,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
     }
   }
   ll_arith_block(e)
+  ll_bounds_block(e)
   e.out.push_str("}\n\n")
   ll_trap_stubs(e)
 }
@@ -896,8 +901,16 @@ fn ll_bounds(e: LlEmit, st: MStmt) {
     i = wi
     n = wn
   }
-  e.line("call void ${ll_stub(e, "#tb")}(i64 ${i}, i64 ${n})")
-  e.line("unreachable")
+  site = if e.cur_file >= 0 && e.cur_line > 0 {
+    ll_fn_site_at(e, e.cur_file, e.cur_line, e.cur_col)
+  } else {
+    ll_fn_site(e)
+  }
+  e.line("br label %trap.bounds")
+  e.bounds_blk.push(oob)
+  e.bounds_i.push(i)
+  e.bounds_n.push(n)
+  e.bounds_site.push(site)
   e.block(ok)
 }
 
@@ -983,18 +996,18 @@ fn ll_call(e: LlEmit, st: MStmt) {
     } else {
       args = ll_args(e, st.args, s.params, true)
       callee = ll_sym(x.name)
-      if (x.noreturn && x.name.starts_with("avant_trap_")) || x.name == "avant_array_frozen" {
-        // A trap the lowering raises, or the frozen array test that may
-        // trap: its sited form, with the site's text last.
+      if (x.noreturn && x.name.starts_with("avant_trap_")) || ll_sited_runtime(x.name) {
+        // A trap the lowering raises, or a trappable runtime function:
+        // its sited form, with the site's text index last.
         e.need("${x.name}_at")
         callee = ll_sym("${x.name}_at")
         if args.size > 0 {
           args = "${args}, "
         }
         site = ""
-        if x.name == "avant_trap_expect" {
-          // `panic` and `expect`: in a library function that names its
-          // caller's site, that site.
+        if x.name == "avant_trap_expect" || x.name == "avant_regex_failed" {
+          // `panic`, `expect`, and std.regex traps: in a library function
+          // that names its caller's site, that site.
           site = ll_caller_site(e)
         } else {
           site = e.site_ref()
@@ -1613,15 +1626,66 @@ fn ll_arith_block(e: LlEmit) {
   }
 }
 
+fn ll_bounds_block(e: LlEmit) {
+  if e.bounds_blk.size == 0 {
+    return
+  }
+  in_i: Array(String) = []
+  in_n: Array(String) = []
+  in_s: Array(String) = []
+  for k in 0..e.bounds_blk.size {
+    blk = e.bounds_blk[k]
+    in_i.push("[ ${e.bounds_i[k]}, %${blk} ]")
+    in_n.push("[ ${e.bounds_n[k]}, %${blk} ]")
+    in_s.push("[ ${e.bounds_site[k]}, %${blk} ]")
+  }
+  e.block("trap.bounds")
+  e.line("%trap.bounds.i = phi i64 ${in_i.join(", ")}")
+  e.line("%trap.bounds.n = phi i64 ${in_n.join(", ")}")
+  e.line("%trap.bounds.s = phi i32 ${in_s.join(", ")}")
+  e.line("call void ${ll_stub(e, "#tb")}(i64 %trap.bounds.i, i64 %trap.bounds.n, i32 %trap.bounds.s)")
+  e.line("unreachable")
+}
+
+fn ll_sited_runtime(name: String): Bool {
+  name == "avant_array_frozen" ||
+    name == "avant_hash_frozen" ||
+    name == "avant_array_slice" ||
+    name == "avant_array_insert_slot" ||
+    name == "avant_array_sum_i32" ||
+    name == "avant_array_sum_u32" ||
+    name == "avant_array_sum_i64" ||
+    name == "avant_array_sum_u64" ||
+    name == "avant_str_slice" ||
+    name == "avant_str_repeat_byte" ||
+    name == "avant_str_repeat" ||
+    name == "avant_str_fmt_float" ||
+    name == "avant_str_from_code_point" ||
+    name == "avant_bytes_code_points" ||
+    name == "avant_str_code_points" ||
+    name == "avant_str_chars" ||
+    name == "avant_bytes_chars" ||
+    name == "avant_str_parse_i32" ||
+    name == "avant_str_parse_i64" ||
+    name == "avant_str_parse_u64" ||
+    name == "avant_str_split" ||
+    name == "avant_str_split_n" ||
+    name == "avant_str_replace" ||
+    name == "avant_buf_slice" ||
+    name == "avant_buf_push_fmt_f" ||
+    name == "avant_seq_find" ||
+    name == "avant_seq_find_byte" ||
+    name == "avant_regex_failed"
+}
+
 // The LLVM name of the function's trap stub with suffix suf.
 fn ll_stub(e: LlEmit, suf: String): String {
   ll_sym(e.f.symbol + suf)
 }
 
 // The function's trap stubs: cold, never inlined, they call the
-// runtime's trap with a site: the bounds stub the function's own
-// (ll_fn_site), so its trap block keeps the plain trap's arguments; the
-// arithmetic stubs the site their line's block passes.
+// runtime's trap with a site: each passes the check's site from its
+// function-level phi block.
 fn ll_trap_stubs(e: LlEmit) {
   if !e.trap_ovf && !e.trap_div0 && !e.trap_bounds {
     return
@@ -1629,10 +1693,9 @@ fn ll_trap_stubs(e: LlEmit) {
   e.used_stubs = true
   o = e.out
   if e.trap_bounds {
-    fsite = ll_fn_site(e)
     e.need("avant_trap_bounds_in")
-    o.push_str("define internal void ${ll_stub(e, "#tb")}(i64 %i, i64 %n) #1 {\n")
-    o.push_str("  call void @avant_trap_bounds_in(i64 %i, i64 %n, i32 ${fsite})\n  unreachable\n}\n\n")
+    o.push_str("define internal void ${ll_stub(e, "#tb")}(i64 %i, i64 %n, i32 %s) #1 {\n")
+    o.push_str("  call void @avant_trap_bounds_in(i64 %i, i64 %n, i32 %s)\n  unreachable\n}\n\n")
   }
   if e.trap_ovf {
     e.need("avant_trap_overflow_in")

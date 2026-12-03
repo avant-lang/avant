@@ -37,6 +37,14 @@ static const char *site_or(int32_t site) {
   return t ? t : "?";
 }
 
+void avant_trap_set_site(int32_t site) {
+  g_trap_loc = site_text(site);
+}
+
+void avant_trap_clear_site(void) {
+  g_trap_loc = NULL;
+}
+
 /* The trap's text is formed in a buffer of the thread's own: a trap in a task that may end the task (the recovery
  * point of avant_task.c: a pool worker running a spawned block, not
  * inside a C callback) hands it to avant_task_trapped, which returns to
