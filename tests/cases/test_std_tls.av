@@ -1,0 +1,197 @@
+import std.testing
+import std.tls
+import std.process
+import std.sync
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  dir = t.temp_dir()
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  t.check(make_self_signed_cert(dir), "generated self-signed test cert")
+
+  t.test("TLS client & server with CA verification", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        // Untrusted self-signed cert must fail when insecure=false and no ca_file
+        bad = tls.connect("127.0.0.1", port, false, "")
+        if c = bad {
+          c.close()
+          _ = ch.send("UNEXPECTED_OK")
+        } else {
+          _ = ch.send("REJECTED_UNTRUSTED")
+        }
+        // Trusted with ca_file must succeed
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          _ = c.write_str("hello tls")
+          if got = c.read(128) {
+            _ = ch.send(String.from_utf8(got) ?? "")
+          }
+          c.close()
+        } else {
+          _ = ch.send("CONNECT_ERR")
+        }
+        0
+      }
+      // First connection fails handshake at server too
+      if c1 = lst.accept() {
+        c1.close()
+      }
+      if c2 = lst.accept() {
+        if msg = c2.read(128) {
+          _ = c2.write_str("echo:${String.from_utf8(msg) ?? ""}")
+        }
+        c2.close()
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "REJECTED_UNTRUSTED", "untrusted self-signed rejected")
+      t.check_eq(ch.recv() ?? "", "echo:hello tls", "trusted TLS echo")
+    } else {
+      t.check(false, "tls.listen failed")
+    }
+    nil
+  })
+
+  t.test("TCP client + STARTTLS upgrade", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if c = tls.connect_tcp("127.0.0.1", port) {
+          _ = c.write_str("STARTTLS\n")
+          if ack = c.read(64) {
+            _ = ch.send(String.from_utf8(ack) ?? "")
+          }
+          if err = c.starttls("127.0.0.1", false, cert) {
+            _ = ch.send("STARTTLS_ERR:${err.msg}")
+          } else {
+            _ = c.write_str("secret-after-upgrade")
+            if reply = c.read(128) {
+              _ = ch.send(String.from_utf8(reply) ?? "")
+            }
+          }
+          c.close()
+        }
+        0
+      }
+      if sc = lst.accept_plain() {
+        _ = sc.read(64)
+        _ = sc.write_str("OK\n")
+        if err = lst.upgrade_starttls(sc) {
+          // error
+        } else {
+          if msg = sc.read(128) {
+            _ = sc.write_str("tls:${String.from_utf8(msg) ?? ""}")
+          }
+        }
+        sc.close()
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "OK\n", "plaintext STARTTLS banner")
+      t.check_eq(ch.recv() ?? "", "tls:secret-after-upgrade", "encrypted traffic after STARTTLS")
+    } else {
+      t.check(false, "tls.listen for STARTTLS failed")
+    }
+    nil
+  })
+
+  t.test("HTTPS client & server", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if resp = tls.https_get("https://127.0.0.1:${port}/ping", false, cert) {
+          _ = ch.send("${resp.status}:${resp.body_text() ?? ""}")
+        } else e {
+          _ = ch.send("ERR:${e.msg}")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        _ = tls.serve_https_conn(sc, (req: tls.HttpsRequest) {
+          tls.HttpsReply {
+            status: 200,
+            content_type: "text/plain",
+            body: "pong:${req.path}".bytes,
+          }
+        })
+        sc.close()
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "200:pong:/ping", "HTTPS GET roundtrip")
+    } else {
+      t.check(false, "tls.listen for HTTPS failed")
+    }
+    nil
+  })
+
+  t.test("WSS client & server", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if ws = tls.wss_connect("wss://127.0.0.1:${port}/ws", false, cert) {
+          _ = ws.send_text("hello wss")
+          if got = ws.recv_text() {
+            _ = ch.send(got)
+          } else e {
+            _ = ch.send("RECV_ERR:${e.msg}")
+          }
+          ws.close()
+        } else e {
+          _ = ch.send("CONN_ERR:${e.msg}")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        if sws = tls.accept_wss(sc) {
+          if msg = sws.recv_text() {
+            _ = sws.send_text("wss-echo:${msg}")
+          }
+          sws.close()
+        } else {
+          sc.close()
+        }
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "wss-echo:hello wss", "WSS text frame roundtrip")
+    } else {
+      t.check(false, "tls.listen for WSS failed")
+    }
+    nil
+  })
+
+  t.finish()
+}

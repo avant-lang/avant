@@ -279,6 +279,12 @@ ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
 rm -f "$out/avant_sqlite_own.o"
 
+# OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
+# when a program imports std.tls.
+if [ -f /usr/include/openssl/ssl.h ]; then
+  "$cc" -c $cflags -o "$out/avant_ssl.o" "$root/avant_ssl.c"
+fi
+
 # PCRE2, vendored at the pin in third_party/pcre2/PIN: the 8-bit
 # library with JIT, configured as the system library std.regex linked
 # before (third_party/pcre2/src/config.h). It folds into avant_re.o, the one

@@ -1,0 +1,553 @@
+/* std.tls's runtime: OpenSSL TLS client, server, TCP connect, and STARTTLS.
+ * Built into avant_ssl.o and linked on demand with -lssl -lcrypto only when
+ * a program imports std.tls (pipeline.av fill_std_link). */
+#define _GNU_SOURCE
+#define _DEFAULT_SOURCE
+
+#include "avant_rt.h"
+#include "avant_gc.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+typedef struct AvantTlsConn {
+  int fd;
+  SSL *ssl;
+  SSL_CTX *ctx; /* non-NULL only when owned by this connection */
+  int is_tls;
+} AvantTlsConn;
+
+typedef struct AvantTlsListener {
+  int fd;
+  int port;
+  SSL_CTX *ctx;
+} AvantTlsListener;
+
+static __thread char g_ssl_err[512];
+static __thread int32_t g_ssl_status;
+
+static void set_err(const char *msg) {
+  if (!msg) {
+    g_ssl_err[0] = 0;
+    return;
+  }
+  size_t n = strlen(msg);
+  if (n >= sizeof(g_ssl_err)) {
+    n = sizeof(g_ssl_err) - 1;
+  }
+  memcpy(g_ssl_err, msg, n);
+  g_ssl_err[n] = 0;
+}
+
+static void set_err_openssl(const char *fallback) {
+  unsigned long e = ERR_get_error();
+  if (e != 0) {
+    ERR_error_string_n(e, g_ssl_err, sizeof(g_ssl_err));
+  } else {
+    set_err(fallback);
+  }
+}
+
+static void set_sock_timeout(int fd, int32_t timeout_ms) {
+  if (timeout_ms <= 0) {
+    return;
+  }
+  struct timeval tv;
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t len, int32_t timeout_ms) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return -1;
+  }
+  if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    return -1;
+  }
+  int rc = connect(fd, addr, len);
+  if (rc < 0 && errno != EINPROGRESS) {
+    return -1;
+  }
+  if (rc < 0) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 10000);
+    if (pr <= 0) {
+      errno = (pr == 0) ? ETIMEDOUT : errno;
+      return -1;
+    }
+    int so_err = 0;
+    socklen_t slen = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
+      errno = so_err ? so_err : ECONNREFUSED;
+      return -1;
+    }
+  }
+  (void)fcntl(fd, F_SETFL, flags);
+  return 0;
+}
+
+void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) {
+  struct addrinfo hints;
+  struct addrinfo *res = NULL;
+  struct addrinfo *p;
+  char port_buf[16];
+  int fd = -1;
+  g_ssl_err[0] = 0;
+  if (!host || !host[0] || port <= 0 || port > 65535) {
+    set_err("invalid host or port");
+    return NULL;
+  }
+  snprintf(port_buf, sizeof(port_buf), "%d", (int)port);
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  int gai = getaddrinfo(host, port_buf, &hints, &res);
+  if (gai != 0) {
+    set_err(gai_strerror(gai));
+    return NULL;
+  }
+  for (p = res; p != NULL; p = p->ai_next) {
+    fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
+    if (fd < 0) {
+      continue;
+    }
+    if (connect_with_timeout(fd, p->ai_addr, p->ai_addrlen, timeout_ms) == 0) {
+      break;
+    }
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) {
+    set_err(strerror(errno ? errno : ECONNREFUSED));
+    return NULL;
+  }
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  set_sock_timeout(fd, timeout_ms);
+  AvantTlsConn *c = (AvantTlsConn *)calloc(1, sizeof(AvantTlsConn));
+  if (!c) {
+    close(fd);
+    set_err("out of memory");
+    return NULL;
+  }
+  c->fd = fd;
+  c->is_tls = 0;
+  return (void *)c;
+}
+
+int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, const char *ca_file) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  g_ssl_err[0] = 0;
+  if (!c || c->fd < 0) {
+    set_err("connection is closed");
+    return -1;
+  }
+  if (c->is_tls) {
+    return 0;
+  }
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  if (!ctx) {
+    set_err_openssl("SSL_CTX_new failed");
+    return -1;
+  }
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  if (!insecure) {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (ca_file && ca_file[0]) {
+      if (SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {
+        set_err_openssl("failed to load CA file");
+        SSL_CTX_free(ctx);
+        return -1;
+      }
+    } else {
+      (void)SSL_CTX_set_default_verify_paths(ctx);
+    }
+  } else {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+  }
+  SSL *ssl = SSL_new(ctx);
+  if (!ssl) {
+    set_err_openssl("SSL_new failed");
+    SSL_CTX_free(ctx);
+    return -1;
+  }
+  if (host && host[0]) {
+    SSL_set_tlsext_host_name(ssl, host);
+    if (!insecure) {
+      if (SSL_set1_host(ssl, host) != 1) {
+        set_err_openssl("SSL_set1_host failed");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return -1;
+      }
+    }
+  }
+  SSL_set_fd(ssl, c->fd);
+  if (SSL_connect(ssl) != 1) {
+    set_err_openssl("TLS handshake failed");
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return -1;
+  }
+  c->ctx = ctx;
+  c->ssl = ssl;
+  c->is_tls = 1;
+  return 0;
+}
+
+void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, const char *key_path) {
+  g_ssl_err[0] = 0;
+  if (!cert_path || !cert_path[0] || !key_path || !key_path[0] || port < 0 || port > 65535) {
+    set_err("invalid listen arguments");
+    return NULL;
+  }
+  SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+  if (!ctx) {
+    set_err_openssl("SSL_CTX_new failed");
+    return NULL;
+  }
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
+    set_err_openssl("failed to load certificate");
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  if (SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1) {
+    set_err_openssl("failed to load private key");
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  if (SSL_CTX_check_private_key(ctx) != 1) {
+    set_err_openssl("certificate and private key do not match");
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    set_err(strerror(errno));
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  if (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) {
+    addr.sin_addr.s_addr = INADDR_ANY;
+  } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+    set_err("invalid bind host");
+    close(fd);
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    set_err(strerror(errno));
+    close(fd);
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  if (listen(fd, 128) < 0) {
+    set_err(strerror(errno));
+    close(fd);
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  struct sockaddr_in bound;
+  socklen_t blen = sizeof(bound);
+  int actual_port = port;
+  if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
+    actual_port = (int)ntohs(bound.sin_port);
+  }
+  AvantTlsListener *l = (AvantTlsListener *)calloc(1, sizeof(AvantTlsListener));
+  if (!l) {
+    close(fd);
+    SSL_CTX_free(ctx);
+    set_err("out of memory");
+    return NULL;
+  }
+  l->fd = fd;
+  l->port = actual_port;
+  l->ctx = ctx;
+  return (void *)l;
+}
+
+int32_t avant_ssl_listener_port(void *listener_ptr) {
+  AvantTlsListener *l = (AvantTlsListener *)listener_ptr;
+  return l ? (int32_t)l->port : 0;
+}
+
+void *avant_ssl_accept(void *listener_ptr) {
+  AvantTlsListener *l = (AvantTlsListener *)listener_ptr;
+  g_ssl_err[0] = 0;
+  if (!l || l->fd < 0) {
+    set_err("listener is closed");
+    return NULL;
+  }
+  int cfd = accept(l->fd, NULL, NULL);
+  if (cfd < 0) {
+    set_err(strerror(errno));
+    return NULL;
+  }
+  int one = 1;
+  setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  SSL *ssl = SSL_new(l->ctx);
+  if (!ssl) {
+    set_err_openssl("SSL_new failed");
+    close(cfd);
+    return NULL;
+  }
+  SSL_set_fd(ssl, cfd);
+  if (SSL_accept(ssl) != 1) {
+    set_err_openssl("TLS accept handshake failed");
+    SSL_free(ssl);
+    close(cfd);
+    return NULL;
+  }
+  AvantTlsConn *c = (AvantTlsConn *)calloc(1, sizeof(AvantTlsConn));
+  if (!c) {
+    SSL_free(ssl);
+    close(cfd);
+    set_err("out of memory");
+    return NULL;
+  }
+  c->fd = cfd;
+  c->ssl = ssl;
+  c->ctx = NULL; /* owned by listener */
+  c->is_tls = 1;
+  return (void *)c;
+}
+
+void avant_ssl_listener_close(void *listener_ptr) {
+  AvantTlsListener *l = (AvantTlsListener *)listener_ptr;
+  if (!l) {
+    return;
+  }
+  if (l->fd >= 0) {
+    shutdown(l->fd, SHUT_RDWR);
+    close(l->fd);
+    l->fd = -1;
+  }
+  if (l->ctx) {
+    SSL_CTX_free(l->ctx);
+    l->ctx = NULL;
+  }
+  free(l);
+}
+
+void avant_ssl_conn_close(void *conn_ptr) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  if (!c) {
+    return;
+  }
+  if (c->ssl) {
+    (void)SSL_shutdown(c->ssl);
+    SSL_free(c->ssl);
+    c->ssl = NULL;
+  }
+  if (c->ctx) {
+    SSL_CTX_free(c->ctx);
+    c->ctx = NULL;
+  }
+  if (c->fd >= 0) {
+    close(c->fd);
+    c->fd = -1;
+  }
+  free(c);
+}
+
+/* Accepts a plain TCP connection on a listener (for STARTTLS server testing). */
+void *avant_ssl_accept_plain(void *listener_ptr) {
+  AvantTlsListener *l = (AvantTlsListener *)listener_ptr;
+  g_ssl_err[0] = 0;
+  if (!l || l->fd < 0) {
+    set_err("listener is closed");
+    return NULL;
+  }
+  int cfd = accept(l->fd, NULL, NULL);
+  if (cfd < 0) {
+    set_err(strerror(errno));
+    return NULL;
+  }
+  int one = 1;
+  setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  AvantTlsConn *c = (AvantTlsConn *)calloc(1, sizeof(AvantTlsConn));
+  if (!c) {
+    close(cfd);
+    set_err("out of memory");
+    return NULL;
+  }
+  c->fd = cfd;
+  c->is_tls = 0;
+  return (void *)c;
+}
+
+int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  AvantTlsListener *l = (AvantTlsListener *)listener_ptr;
+  g_ssl_err[0] = 0;
+  if (!c || c->fd < 0 || !l || !l->ctx) {
+    set_err("invalid connection or listener");
+    return -1;
+  }
+  if (c->is_tls) {
+    return 0;
+  }
+  SSL *ssl = SSL_new(l->ctx);
+  if (!ssl) {
+    set_err_openssl("SSL_new failed");
+    return -1;
+  }
+  SSL_set_fd(ssl, c->fd);
+  if (SSL_accept(ssl) != 1) {
+    set_err_openssl("TLS server STARTTLS handshake failed");
+    SSL_free(ssl);
+    return -1;
+  }
+  c->ssl = ssl;
+  c->is_tls = 1;
+  return 0;
+}
+
+int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  g_ssl_err[0] = 0;
+  g_ssl_status = 0;
+  if (!c || c->fd < 0) {
+    set_err("connection is closed");
+    g_ssl_status = -1;
+    return -1;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(data, &n);
+  if (n == 0) {
+    return 0;
+  }
+  avant_pin((void *)data);
+  avant_gc_native_begin();
+  size_t sent = 0;
+  int failed = 0;
+  while (sent < n) {
+    ssize_t w;
+    if (c->is_tls) {
+      int chunk = (n - sent > 65536) ? 65536 : (int)(n - sent);
+      w = (ssize_t)SSL_write(c->ssl, p + sent, chunk);
+      if (w <= 0) {
+        set_err_openssl("TLS write failed");
+        failed = 1;
+        break;
+      }
+    } else {
+      w = send(c->fd, p + sent, n - sent, MSG_NOSIGNAL);
+      if (w < 0 && errno == EINTR) {
+        continue;
+      }
+      if (w <= 0) {
+        set_err(strerror(errno ? errno : EPIPE));
+        failed = 1;
+        break;
+      }
+    }
+    sent += (size_t)w;
+  }
+  avant_gc_native_end();
+  avant_unpin((void *)data);
+  if (failed) {
+    g_ssl_status = -1;
+    return -1;
+  }
+  return (int64_t)sent;
+}
+
+char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  g_ssl_err[0] = 0;
+  g_ssl_status = 0;
+  if (!c || c->fd < 0) {
+    set_err("connection is closed");
+    g_ssl_status = -1;
+    return avant_str_empty();
+  }
+  if (max_n <= 0) {
+    return avant_str_empty();
+  }
+  size_t want = (size_t)(max_n > 1048576 ? 1048576 : max_n);
+  char stack_buf[8192];
+  char *buf = (want <= sizeof(stack_buf)) ? stack_buf : (char *)malloc(want);
+  if (!buf) {
+    set_err("out of memory");
+    g_ssl_status = -1;
+    return avant_str_empty();
+  }
+  avant_gc_native_begin();
+  ssize_t got = 0;
+  if (c->is_tls) {
+    got = (ssize_t)SSL_read(c->ssl, buf, (int)want);
+    if (got < 0) {
+      int err = SSL_get_error(c->ssl, (int)got);
+      if (err == SSL_ERROR_ZERO_RETURN) {
+        got = 0;
+      } else {
+        set_err_openssl("TLS read failed");
+        g_ssl_status = -1;
+      }
+    }
+  } else {
+    do {
+      got = recv(c->fd, buf, want, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+      set_err(strerror(errno));
+      g_ssl_status = -1;
+    }
+  }
+  avant_gc_native_end();
+  if (g_ssl_status != 0 || got <= 0) {
+    if (buf != stack_buf) {
+      free(buf);
+    }
+    return avant_str_empty();
+  }
+  char *out = avant_str_alloc((size_t)got);
+  memcpy(out, buf, (size_t)got);
+  out[got] = 0;
+  avant_str_tag(out);
+  if (buf != stack_buf) {
+    free(buf);
+  }
+  return out;
+}
+
+int32_t avant_ssl_take_status(void) {
+  int32_t s = g_ssl_status;
+  g_ssl_status = 0;
+  return s;
+}
+
+char *avant_ssl_last_err(void) {
+  return avant_str_from_c_nul(g_ssl_err);
+}
