@@ -60,6 +60,18 @@ pub fn (lw: MirLower) lower_block_call(e: Expr): MOperand? {
       if c == "delete_if" && bl.params.size == 1 {
         return lw.arr_delete_if(e, recv, bl)
       }
+      if c == "map" && bl.params.size == 1 {
+        return lw.arr_map(e, recv, bl)
+      }
+      if (c == "select" || c == "reject") && bl.params.size == 1 {
+        return lw.arr_select(e, recv, bl, c == "reject")
+      }
+      if c == "flat_map" && bl.params.size == 1 {
+        return lw.arr_flat_map(e, recv, bl)
+      }
+    }
+    if rt.is_array() && c == "reduce" && e.args.size == 1 && bl.params.size == 2 {
+      return lw.arr_reduce(e, recv, bl)
     }
     if (rt.is_hash() || rt.is_set()) && c == "delete_if" && e.args.size == 0 {
       return lw.hash_delete_if(e, recv, rt, bl)
@@ -1050,4 +1062,229 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   }
   b.assign(b.field(b.deref(b.pl(h)), 1), b.rv_use(b.copy_local(w)))
   zero
+}
+
+// `xs.map (x) { ... }`: one inlined pass over xs, pushing each transformed
+// value into a fresh Array(U) with zero closure allocation.
+pub fn (lw: MirLower) arr_map(e: Expr, recv: Expr, bl: Block): MOperand {
+  b = lw.lw_b
+  zero = b.c_i32(0)
+  aty = lw.ety(recv)
+  out_aty = lw.ety(e)
+  if lw.failed() {
+    return zero
+  }
+  out_et = lw.elem_of(out_aty)
+  out_want = lw.elem_ty_of(e)
+  h = lw.block_recv(recv, aty)
+  if lw.failed() {
+    return zero
+  }
+  lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  out = lw.hold(lw.array_header_empty(out_aty), out_aty)
+  i = b.temp(mt_i32)
+  b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+  head = b.block()
+  body = b.block()
+  step = b.block()
+  exit = b.block()
+  b.goto(head)
+  b.at(head)
+  lw.block_test(h, i, body, exit)
+  b.at(body)
+  lw.block_param(bl, recv, h, aty, i)
+  v = lw.verb_value(bl, out_want, out_et, step, exit)
+  if lw.failed() {
+    return zero
+  }
+  if lw.open_now() {
+    lw.at(e.loc)
+    lw.arr_push(out, out_aty, out_et, v)
+    b.goto(step)
+  }
+  b.at(step)
+  lw.at(e.loc)
+  lw.block_step(i, head)
+  b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
+  b.copy_local(out)
+}
+
+// `xs.select (x) { p }` and `xs.reject (x) { p }`: one inlined pass over xs,
+// pushing elements whose predicate holds (select) or fails (reject) into a fresh Array(T).
+pub fn (lw: MirLower) arr_select(e: Expr, recv: Expr, bl: Block, invert: Bool): MOperand {
+  b = lw.lw_b
+  zero = b.c_i32(0)
+  aty = lw.ety(recv)
+  out_aty = lw.ety(e)
+  if lw.failed() {
+    return zero
+  }
+  et = lw.elem_of(out_aty)
+  h = lw.block_recv(recv, aty)
+  if lw.failed() {
+    return zero
+  }
+  lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  out = lw.hold(lw.array_header_empty(out_aty), out_aty)
+  i = b.temp(mt_i32)
+  b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+  head = b.block()
+  body = b.block()
+  keep = b.block()
+  step = b.block()
+  exit = b.block()
+  b.goto(head)
+  b.at(head)
+  lw.block_test(h, i, body, exit)
+  b.at(body)
+  lw.block_param(bl, recv, h, aty, i)
+  p = lw.verb_value(bl, ty_bool(), mt_bool, step, exit)
+  if lw.failed() {
+    return zero
+  }
+  if lw.open_now() {
+    lw.at(e.loc)
+    if invert {
+      b.branch(p, step, keep)
+    } else {
+      b.branch(p, keep, step)
+    }
+  }
+  b.at(keep)
+  lw.at(e.loc)
+  elem = lw.block_elem(h, aty, i)
+  lw.arr_push(out, out_aty, et, elem)
+  b.goto(step)
+  b.at(step)
+  lw.at(e.loc)
+  lw.block_step(i, head)
+  b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
+  b.copy_local(out)
+}
+
+// `xs.flat_map (x) { ... }`: one inlined pass over xs, appending each returned
+// Array(U)'s elements into a fresh Array(U).
+pub fn (lw: MirLower) arr_flat_map(e: Expr, recv: Expr, bl: Block): MOperand {
+  b = lw.lw_b
+  zero = b.c_i32(0)
+  out_ty = ty_int()
+  if et0 = e.ty {
+    out_ty = et0
+  } else {
+    lw.refuse(e.loc, "an untyped flat_map")
+    return zero
+  }
+  aty = lw.ety(recv)
+  out_aty = lw.ety(e)
+  if lw.failed() {
+    return zero
+  }
+  out_et = lw.elem_of(out_aty)
+  h = lw.block_recv(recv, aty)
+  if lw.failed() {
+    return zero
+  }
+  lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  out = lw.hold(lw.array_header_empty(out_aty), out_aty)
+  i = b.temp(mt_i32)
+  b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+  head = b.block()
+  body = b.block()
+  step = b.block()
+  exit = b.block()
+  b.goto(head)
+  b.at(head)
+  lw.block_test(h, i, body, exit)
+  b.at(body)
+  lw.block_param(bl, recv, h, aty, i)
+  sub = lw.verb_value(bl, out_ty, out_aty, step, exit)
+  if lw.failed() {
+    return zero
+  }
+  if lw.open_now() {
+    lw.at(e.loc)
+    sub_h = lw.hold(sub, out_aty)
+    j = b.temp(mt_i32)
+    b.assign(b.pl(j), b.rv_use(b.c_i32(0)))
+    in_head = b.block()
+    in_body = b.block()
+    b.goto(in_head)
+    b.at(in_head)
+    lw.block_test(sub_h, j, in_body, step)
+    b.at(in_body)
+    lw.at(e.loc)
+    elem = lw.block_elem(sub_h, out_aty, j)
+    lw.arr_push(out, out_aty, out_et, elem)
+    lw.block_step(j, in_head)
+  }
+  b.at(step)
+  lw.at(e.loc)
+  lw.block_step(i, head)
+  b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
+  b.copy_local(out)
+}
+
+// `xs.reduce(init, (acc, x) { ... })`: one inlined pass over xs, folding into
+// acc starting at init with zero closure allocation.
+pub fn (lw: MirLower) arr_reduce(e: Expr, recv: Expr, bl: Block): MOperand {
+  b = lw.lw_b
+  zero = b.c_i32(0)
+  acc_ty = ty_int()
+  if et0 = e.ty {
+    acc_ty = et0
+  } else {
+    lw.refuse(e.loc, "an untyped reduce")
+    return zero
+  }
+  acc_mty = lw.ty_at(acc_ty, e.loc, "a value")
+  aty = lw.ety(recv)
+  if lw.failed() {
+    return zero
+  }
+  h = lw.block_recv(recv, aty)
+  if lw.failed() {
+    return zero
+  }
+  init_v = lw.lower_coerced(e.args[0], acc_mty, acc_ty)
+  if lw.failed() {
+    return zero
+  }
+  lw.at(e.loc)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  acc = b.temp(acc_mty)
+  b.assign(b.pl(acc), b.rv_use(init_v))
+  i = b.temp(mt_i32)
+  b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+  head = b.block()
+  body = b.block()
+  step = b.block()
+  exit = b.block()
+  b.goto(head)
+  b.at(head)
+  lw.block_test(h, i, body, exit)
+  b.at(body)
+  lw.bind_name(bl.params[0], acc_ty, acc_mty, b.copy_local(acc), bl.loc, true)
+  elem = lw.block_elem(h, aty, i)
+  lw.bind_name(bl.params[1], lw.elem_ty_of(recv), lw.elem_of(aty), elem, bl.loc, true)
+  next_acc = lw.verb_value(bl, acc_ty, acc_mty, step, exit)
+  if lw.failed() {
+    return zero
+  }
+  if lw.open_now() {
+    lw.at(e.loc)
+    b.assign(b.pl(acc), b.rv_use(next_acc))
+    b.goto(step)
+  }
+  b.at(step)
+  lw.at(e.loc)
+  lw.block_step(i, head)
+  b.at(exit)
+  lw.walk_mark_end(mk, e.loc)
+  b.copy_local(acc)
 }

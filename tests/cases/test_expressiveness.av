@@ -18,6 +18,14 @@ fn make_point(x: Int, y: Int): Point {
   Point { x, y }
 }
 
+fn double_it(x: Int): Int {
+  x * 2
+}
+
+fn add_pair(a: Int, b: Int): Int {
+  a + b
+}
+
 fn main: Int {
   t = testing.Test.new()
 
@@ -124,6 +132,75 @@ fn main: Int {
       keep
     """
     t.check_eq(s10, "  keep", "closing indent less than body")
+  })
+
+  t.test("array transforms: map, select, reject, reduce, flat_map", () {
+    xs = [1, 2, 3, 4, 5]
+
+    // map: trailing block, lambda arg, and function name
+    doubled = xs.map (x) { x * 2 }
+    t.check(doubled == [2, 4, 6, 8, 10], "map trailing block")
+    doubled2 = xs.map((x) { x * 2 })
+    t.check(doubled2 == [2, 4, 6, 8, 10], "map lambda arg")
+    doubled3 = xs.map(double_it)
+    t.check(doubled3 == [2, 4, 6, 8, 10], "map fn name")
+
+    // map changing element type (Int -> String, Int -> Point)
+    strs = xs.map (x) { "v${x}" }
+    t.check(strs == ["v1", "v2", "v3", "v4", "v5"], "map to String")
+    pts = [1, 2].map (x) { Point { x, y: x * 10 } }
+    t.check_eq(pts.size, 2, "map to struct size")
+    t.check_eq(pts[1].x, 2, "map to struct x")
+    t.check_eq(pts[1].y, 20, "map to struct y")
+
+    // select and reject
+    evens = xs.select (x) { x % 2 == 0 }
+    t.check(evens == [2, 4], "select evens")
+    odds = xs.reject (x) { x % 2 == 0 }
+    t.check(odds == [1, 3, 5], "reject evens")
+
+    // select on strings (reference elements)
+    words = ["ant", "bear", "cat", "dolphin"]
+    long_words = words.select (w) { w.size > 3 }
+    t.check(long_words == ["bear", "dolphin"], "select strings")
+    short_words = words.reject (w) { w.size > 3 }
+    t.check(short_words == ["ant", "cat"], "reject strings")
+
+    // reduce: lambda arg, function name, String accumulator
+    sum1 = xs.reduce(0, (acc, x) { acc + x })
+    t.check_eq(sum1, 15, "reduce lambda")
+    sum2 = xs.reduce(10, (acc, x) { acc + x })
+    t.check_eq(sum2, 25, "reduce with nonzero init")
+    sum3 = xs.reduce(0, add_pair)
+    t.check_eq(sum3, 15, "reduce fn name")
+    joined = words.reduce("", (acc, w) {
+      if acc.size == 0 {
+        return w
+      }
+      "${acc}-${w}"
+    })
+    t.check_eq(joined, "ant-bear-cat-dolphin", "reduce string with early return")
+
+    // flat_map
+    pairs = [1, 2, 3].flat_map (x) { [x, x * 10] }
+    t.check(pairs == [1, 10, 2, 20, 3, 30], "flat_map ints")
+    fl_strs = ["a", "b"].flat_map (s) { [s, "${s}!"] }
+    t.check(fl_strs == ["a", "a!", "b", "b!"], "flat_map strings")
+
+    // Chained pipeline
+    total = [1, 2, 3, 4, 5, 6]
+    .select((x) { x % 2 == 0 })
+    .map((x) { x * x })
+    .reduce(0, (acc, x) { acc + x })
+    t.check_eq(total, 56, "chained select.map.reduce")
+
+    // Empty arrays
+    empty: Array(Int) = []
+    t.check_eq(empty.map((x) { x + 1 }).size, 0, "empty map")
+    t.check_eq(empty.select((x) { x > 0 }).size, 0, "empty select")
+    t.check_eq(empty.reject((x) { x > 0 }).size, 0, "empty reject")
+    t.check_eq(empty.reduce(99, (acc, x) { acc + x }), 99, "empty reduce")
+    t.check_eq(empty.flat_map((x) { [x, x] }).size, 0, "empty flat_map")
   })
 
   t.finish()

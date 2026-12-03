@@ -522,7 +522,41 @@ pub fn verb_template_source(name: String): String {
 // order). nil for another call.
 pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty): Ty? {
   c = expr.callee
-  if !(c == "find" || c == "min_by" || c == "max_by" || c == "delete_if" || (c == "index_of" && expr.args.size == 0)) {
+  if c == "reduce" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "reduce takes an initial value and a function: xs.reduce(init, (acc, x) { ... })")
+      return e
+    }
+    acc_ty = checker_self.check_expr(expr.args[0])
+    b = Block.new(expr.loc)
+    if bl = expr.block {
+      b = bl
+    } else {
+      checker_self.fail(expr.loc, "reduce takes an initial value and a function: xs.reduce(init, (acc, x) { ... })")
+      return acc_ty
+    }
+    if b.params.size != 2 {
+      checker_self.fail(b.loc, "reduce takes a function of two parameters: (acc, x) { ... }")
+      return acc_ty
+    }
+    saved_for = checker_self.walk.for_names.size
+    checker_self.refuse_block_param_outer(b, "reduce")
+    checker_self.push_scope()
+    checker_self.bind(b.params[0], acc_ty)
+    checker_self.bind(b.params[1], e)
+    checker_self.note_for_var(b.params[0], 8)
+    checker_self.note_for_var(b.params[1], 8)
+    checker_self.loop_depth += 1
+    bt = checker_self.check_walk_value(b, "reduce", acc_ty)
+    checker_self.loop_depth -= 1
+    checker_self.pop_scope()
+    checker_self.end_for_vars(saved_for)
+    if !checker_self.has_err() && !ty_assignable(bt, acc_ty) {
+      checker_self.fail(b.loc, "reduce block must return ${acc_ty.show()}, got ${bt.show()}")
+    }
+    return acc_ty
+  }
+  if !(c == "find" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "map" || c == "select" || c == "reject" || c == "flat_map" || (c == "index_of" && expr.args.size == 0)) {
     return nil
   }
   res = ty_nilable(e)
@@ -530,6 +564,8 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     res = ty_nilable(checker_self.t_int())
   } else if c == "delete_if" {
     res = checker_self.t_void()
+  } else if c == "select" || c == "reject" || c == "map" || c == "flat_map" {
+    res = ty_array(e)
   }
   if expr.args.size != 0 {
     checker_self.fail(expr.loc, "${c} takes one function, (x) { ... }")
@@ -553,7 +589,7 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
   checker_self.bind_walk_param(expr, b, array, e)
   checker_self.loop_depth += 1
   want = checker_self.t_bool()
-  if c == "min_by" || c == "max_by" {
+  if c == "min_by" || c == "max_by" || c == "map" || c == "flat_map" {
     want = checker_self.inline_result(b)
   }
   bt = checker_self.check_walk_value(b, c, want)
@@ -573,6 +609,18 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
       checker_self.fail(b.loc, "the key of ${c} must be a number, a String or Bytes, got ${bt.show()}")
     }
     b.key_ty = bt
+  } else if c == "map" {
+    if bt.is_void() {
+      checker_self.fail(b.loc, "map block must return a value")
+      return res
+    }
+    return ty_array(bt)
+  } else if c == "flat_map" {
+    if !bt.is_array() {
+      checker_self.fail(b.loc, "flat_map block must return an Array, got ${bt.show()}")
+      return res
+    }
+    return bt
   } else if !bt.is_bool() {
     checker_self.fail(b.loc, "the predicate of ${c} must give a Bool, got ${bt.show()}")
   }
