@@ -1,0 +1,1238 @@
+/* ---- WebSocket helpers (RFC 6455) ---- */
+
+/* SHA-1 for Sec-WebSocket-Accept only: handshake naming, not a security
+ * use. Written from the RFC 3174 specification; the RFC 6455 example
+ * key/accept pair is the test oracle. */
+typedef struct WsSha1 {
+  uint32_t h[5];
+  uint64_t total;
+  unsigned char block[64];
+  size_t used;
+} WsSha1;
+
+static uint32_t ws_rol(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
+
+static void ws_sha1_block(WsSha1 *s, const unsigned char *p) {
+  uint32_t w[80];
+  uint32_t a, b, c, d, e;
+  int i;
+  for (i = 0; i < 16; i++) {
+    w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+           ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+  }
+  for (i = 16; i < 80; i++) {
+    w[i] = ws_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+  }
+  a = s->h[0]; b = s->h[1]; c = s->h[2]; d = s->h[3]; e = s->h[4];
+  for (i = 0; i < 80; i++) {
+    uint32_t f, k, tmp;
+    if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5a827999u; }
+    else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1u; }
+    else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdcu; }
+    else { f = b ^ c ^ d; k = 0xca62c1d6u; }
+    tmp = ws_rol(a, 5) + f + e + k + w[i];
+    e = d; d = c; c = ws_rol(b, 30); b = a; a = tmp;
+  }
+  s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e;
+}
+
+static void ws_sha1(const unsigned char *data, size_t len, unsigned char out[20]) {
+  WsSha1 s;
+  size_t i;
+  s.h[0] = 0x67452301u; s.h[1] = 0xefcdab89u; s.h[2] = 0x98badcfeu;
+  s.h[3] = 0x10325476u; s.h[4] = 0xc3d2e1f0u;
+  s.total = len; s.used = 0;
+  while (len >= 64) { ws_sha1_block(&s, data); data += 64; len -= 64; }
+  for (i = 0; i < len; i++) { s.block[s.used++] = data[i]; }
+  s.block[s.used++] = 0x80;
+  if (s.used > 56) {
+    while (s.used < 64) { s.block[s.used++] = 0; }
+    ws_sha1_block(&s, s.block);
+    s.used = 0;
+  }
+  while (s.used < 56) { s.block[s.used++] = 0; }
+  for (i = 0; i < 8; i++) {
+    s.block[56 + i] = (unsigned char)((s.total * 8) >> (56 - i * 8));
+  }
+  ws_sha1_block(&s, s.block);
+  for (i = 0; i < 5; i++) {
+    out[i * 4] = (unsigned char)(s.h[i] >> 24);
+    out[i * 4 + 1] = (unsigned char)(s.h[i] >> 16);
+    out[i * 4 + 2] = (unsigned char)(s.h[i] >> 8);
+    out[i * 4 + 3] = (unsigned char)(s.h[i]);
+  }
+}
+
+static const char ws_b64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void ws_b64_encode20(const unsigned char in[20], char *out) {
+  int i, o = 0;
+  for (i = 0; i + 3 <= 20; i += 3) {
+    uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
+    out[o++] = ws_b64[(v >> 18) & 63];
+    out[o++] = ws_b64[(v >> 12) & 63];
+    out[o++] = ws_b64[(v >> 6) & 63];
+    out[o++] = ws_b64[v & 63];
+  }
+  {
+    uint32_t v = ((uint32_t)in[18] << 16) | ((uint32_t)in[19] << 8);
+    out[o++] = ws_b64[(v >> 18) & 63];
+    out[o++] = ws_b64[(v >> 12) & 63];
+    out[o++] = ws_b64[(v >> 6) & 63];
+    out[o++] = '=';
+  }
+  out[o] = 0;
+}
+
+static int ws_b64_val(char ch) {
+  if (ch >= 'A' && ch <= 'Z') { return ch - 'A'; }
+  if (ch >= 'a' && ch <= 'z') { return ch - 'a' + 26; }
+  if (ch >= '0' && ch <= '9') { return ch - '0' + 52; }
+  if (ch == '+') { return 62; }
+  if (ch == '/') { return 63; }
+  return -1;
+}
+
+/* A client key is valid only as base64 for exactly 16 bytes. */
+static int ws_key_valid(const char *p, size_t n) {
+  unsigned char out[20];
+  size_t o = 0;
+  size_t i;
+  int pad = 0;
+  if (n == 0 || (n % 4) != 0) { return 0; }
+  for (i = 0; i < n; i += 4) {
+    uint32_t v = 0;
+    int j;
+    for (j = 0; j < 4; j++) {
+      char ch = p[i + j];
+      if (ch == '=') {
+        pad++;
+        v <<= 6;
+      } else {
+        int d = ws_b64_val(ch);
+        if (d < 0 || pad > 0) { return 0; }
+        v = (v << 6) | (uint32_t)d;
+      }
+    }
+    if (pad > 2) { return 0; }
+    if (o < sizeof(out)) { out[o] = (unsigned char)(v >> 16); }
+    o++;
+    if (pad < 2) { if (o < sizeof(out)) { out[o] = (unsigned char)(v >> 8); } o++; }
+    if (pad < 1) { if (o < sizeof(out)) { out[o] = (unsigned char)v; } o++; }
+  }
+  return o == 16;
+}
+
+static void ws_accept_key(const char *key, size_t key_len, char out[29]) {
+  static const char guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  unsigned char digest[20];
+  unsigned char joined[256];
+  size_t n = 0;
+  size_t i;
+  if (key_len > 200) { key_len = 200; }
+  for (i = 0; i < key_len; i++) { joined[n++] = (unsigned char)key[i]; }
+  for (i = 0; guid[i]; i++) { joined[n++] = (unsigned char)guid[i]; }
+  ws_sha1(joined, n, digest);
+  ws_b64_encode20(digest, out);
+}
+
+/* Strict UTF-8: rejects overlong forms, surrogates, and > U+10FFFF. */
+static int ws_utf8_valid(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = p[i];
+    uint32_t cp;
+    size_t extra, j;
+    if (c < 0x80) { i++; continue; }
+    if (c >= 0xc2 && c <= 0xdf) { cp = c & 0x1f; extra = 1; }
+    else if (c >= 0xe0 && c <= 0xef) { cp = c & 0x0f; extra = 2; }
+    else if (c >= 0xf0 && c <= 0xf4) { cp = c & 0x07; extra = 3; }
+    else { return 0; }
+    if (i + 1 + extra > n) { return 0; }
+    for (j = 1; j <= extra; j++) {
+      if ((p[i + j] & 0xc0) != 0x80) { return 0; }
+      cp = (cp << 6) | (uint32_t)(p[i + j] & 0x3f);
+    }
+    if (extra == 2 && cp < 0x800) { return 0; }
+    if (extra == 3 && cp < 0x10000) { return 0; }
+    if (cp >= 0xd800 && cp <= 0xdfff) { return 0; }
+    if (cp > 0x10ffff) { return 0; }
+    i += 1 + extra;
+  }
+  return 1;
+}
+
+#define WS_QUEUE_MAX_BYTES 1048576
+
+/* Every live WebSocket connection in the process, so a sender that
+ * crossed a spawn boundary as a bare id can find its connection again.
+ * This one mutex serializes registry edits and sends; sends hold it
+ * only across a non-blocking write or a bounded enqueue. */
+static pthread_mutex_t g_ws_mu = PTHREAD_MUTEX_INITIALIZER;
+static AvantWsConn *g_ws_all;
+static int64_t g_next_ws_id;
+/* Records no connection uses, linked by next_all, under g_ws_mu. Its
+ * length is bounded by the largest number of connections open at once. */
+static AvantWsConn *g_ws_free;
+
+/* Is this record still the connection numbered id? The one check every
+ * operation through a WsConn value makes before it reads anything else
+ * of the record. */
+static int ws_record_is(const AvantWsConn *ws, avant_int id) {
+  return id != 0 && __atomic_load_n(&ws->id, __ATOMIC_ACQUIRE) == id;
+}
+
+static int ws_record_owned(const AvantWsConn *ws) {
+  return pthread_equal(pthread_self(),
+                       __atomic_load_n(&ws->owner_tid, __ATOMIC_RELAXED));
+}
+
+/* A record with every field but its lock cleared and id 0, from the
+ * free list or new; NULL when memory ran out. Every field of
+ * AvantWsConn other than id, owner_tid and qmu is reset here. */
+static AvantWsConn *ws_record_take(void) {
+  AvantWsConn *ws;
+  pthread_mutex_lock(&g_ws_mu);
+  ws = g_ws_free;
+  if (ws) { g_ws_free = ws->next_all; }
+  pthread_mutex_unlock(&g_ws_mu);
+  if (!ws) {
+    ws = (AvantWsConn *)calloc(1, sizeof(AvantWsConn));
+    if (!ws) { return NULL; }
+    pthread_mutex_init(&ws->qmu, NULL);
+  }
+  ws->srv = NULL;
+  ws->loop = NULL;
+  ws->sock = NULL;
+  ws->conn = NULL;
+  ws->path = NULL;
+  ws->route = -1;
+  ws->frag = NULL;
+  ws->frag_len = 0;
+  ws->frag_cap = 0;
+  ws->frag_opcode = -1;
+  ws->out_head = NULL;
+  ws->out_tail = NULL;
+  ws->out_bytes = 0;
+  ws->close_sent = 0;
+  ws->close_received = 0;
+  ws->received_code = 0;
+  ws->dead = 0;
+  ws->event_dispatched = 0;
+  ws->pending_close_code = 0;
+  ws->close_queued = 0;
+  ws->drop_armed = 0;
+  ws->cut = 0;
+  ws->ping_sent = 0;
+  ws->recv_total = 0;
+  ws->sent_total = 0;
+  ws->next_all = NULL;
+  ws->next_global = NULL;
+  return ws;
+}
+
+static inline int ws_is_dead(const AvantWsConn *ws) {
+  return __atomic_load_n(&ws->dead, __ATOMIC_RELAXED);
+}
+
+static inline void ws_set_dead(AvantWsConn *ws) {
+  __atomic_store_n(&ws->dead, 1, __ATOMIC_RELAXED);
+}
+
+/* The connection is over (or was never registered): its buffers and
+ * queue are freed and the record goes back to the free list with id 0.
+ * The caller has already taken it out of the server's and the global
+ * list, so no sender by id can reach it; its owner thread is the only
+ * other user of the queue and is the caller, or is gone. */
+static void ws_record_release(AvantWsConn *ws) {
+  WsOut *node = ws->out_head;
+  while (node) {
+    WsOut *next = node->next;
+    free(node->data);
+    free(node);
+    node = next;
+  }
+  ws->out_head = NULL;
+  ws->out_tail = NULL;
+  ws->out_bytes = 0;
+  free(ws->frag);
+  ws->frag = NULL;
+  ws->frag_len = 0;
+  ws->frag_cap = 0;
+  free(ws->path);
+  ws->path = NULL;
+  ws_set_dead(ws);
+  ws->sock = NULL;
+  pthread_mutex_lock(&g_ws_mu);
+  __atomic_store_n(&ws->id, 0, __ATOMIC_RELEASE);
+  ws->next_all = g_ws_free;
+  g_ws_free = ws;
+  pthread_mutex_unlock(&g_ws_mu);
+}
+
+static size_t ws_frame_header(char *dst, int opcode, size_t len) {
+  size_t n = 0;
+  dst[n++] = (char)(0x80 | (opcode & 0x0f));
+  if (len < 126) {
+    dst[n++] = (char)len;
+  } else if (len <= 65535) {
+    dst[n++] = 126;
+    dst[n++] = (char)(len >> 8);
+    dst[n++] = (char)len;
+  } else {
+    int i;
+    dst[n++] = 127;
+    for (i = 7; i >= 0; i--) {
+      dst[n++] = (char)(len >> (i * 8));
+    }
+  }
+  return n;
+}
+
+/* The minimum rate's clocks of a WebSocket connection (owner thread
+ * only; loop_sweep reads them). A message arriving in parts (a frame not
+ * complete in the buffer, or a fragmented message not finished) must
+ * come at the server's minimum rate, as a request body must: a client
+ * sending a frame a byte at a time held its connection for good. The
+ * clock is Conn's body_at, measured on recv_total. */
+static void ws_watch_in(Conn *conn, struct us_socket_t *s) {
+  AvantWsConn *ws = conn->ws;
+  if (!ws || !conn->srv->rate || us_socket_is_closed(0, s)) {
+    return;
+  }
+  if (!ws->dead && (conn->len > 0 || ws->frag_opcode >= 0)) {
+    if (!conn->body_at) {
+      conn->body_at = http_now_ms();
+      conn->body_from = (size_t)ws->recv_total;
+      conn_watch(conn, s);
+    }
+  } else if (conn->body_at) {
+    conn->body_at = 0;
+    if (!conn->out_at) {
+      conn_unwatch(conn, s);
+    }
+  }
+}
+
+/* Likewise for the send queue: while it holds bytes they must leave at
+ * the minimum rate, as an answer's queued tail must (a client that never
+ * read what was queued for it held its connection, the queue's bound
+ * limiting memory but not time). The clock is Conn's out_at, measured on
+ * sent_total. */
+static void ws_watch_out(AvantWsConn *ws, int queued) {
+  Conn *conn = ws->conn;
+  struct us_socket_t *s = ws->sock;
+  if (!conn || !s || !conn->srv->rate || us_socket_is_closed(0, s)) {
+    return;
+  }
+  if (queued) {
+    if (!conn->out_at) {
+      conn->out_at = http_now_ms();
+      conn->out_from = (size_t)ws->sent_total;
+      conn_watch(conn, s);
+    }
+  } else if (conn->out_at) {
+    conn->out_at = 0;
+    if (!conn->body_at) {
+      conn_unwatch(conn, s);
+    }
+  }
+}
+
+/* A short write on a socket uSockets has shut down: the write failed for
+ * good (the peer reset the connection; us_socket_write shuts the socket
+ * down then and reports nothing taken). The socket is shut down by this
+ * side only after a close frame has drained, and nothing is written
+ * after that, so a shut-down socket met while writing is a failure. */
+static inline int ws_write_failed(AvantWsConn *ws) {
+  return us_socket_is_shut_down(0, ws->sock) || us_socket_is_closed(0, ws->sock);
+}
+
+/* Loop thread only. Writes as much of the queue as the kernel takes,
+ * each piece at most the server's ws_write_chunk (a frame's rest may be
+ * larger than an int). A write that failed for good ends the queue: the
+ * record is dead, every later send answers closed, and the poll's error
+ * closes the socket. */
+static void ws_flush(AvantWsConn *ws) {
+  size_t chunk = ws->srv->ws_write_chunk;
+  int failed = 0;
+  pthread_mutex_lock(&ws->qmu);
+  while (ws->out_head) {
+    WsOut *node = ws->out_head;
+    int full = 0;
+    while (node->off < node->len) {
+      size_t remaining = node->len - node->off;
+      int piece = remaining > chunk ? (int)chunk : (int)remaining;
+      int written = us_socket_write(0, ws->sock, node->data + node->off,
+                                    piece, 0);
+      if (written < 0) { written = 0; }
+      node->off += (size_t)written;
+      ws->out_bytes -= (size_t)written;
+      ws->sent_total += (uint64_t)written;
+      if (written < piece) {
+        full = 1;
+        failed = ws_write_failed(ws);
+        break;
+      }
+    }
+    if (full) {
+      break;
+    }
+    ws->out_head = node->next;
+    if (!ws->out_head) { ws->out_tail = NULL; }
+    free(node->data);
+    free(node);
+  }
+  {
+    int drained = ws->out_head == NULL;
+    int want_shutdown = ws->close_queued && drained;
+    if (failed) {
+      ws->close_queued = 1;
+    }
+    pthread_mutex_unlock(&ws->qmu);
+    if (failed) {
+      ws_set_dead(ws);
+      return;
+    }
+    ws_watch_out(ws, !drained);
+    if (want_shutdown && !us_socket_is_closed(0, ws->sock)) {
+      us_socket_shutdown(0, ws->sock);
+    }
+  }
+}
+
+/* Queue one already-framed buffer (takes ownership), the caller holding
+ * qmu; returns 0 when the byte bound would be exceeded or no memory
+ * holds it. begun says that the frame's first bytes are already on the
+ * wire and this is its rest, or that it is a close frame: it is queued
+ * whatever the bound. Refusing a rest left half a frame on the wire,
+ * whose stated length then swallowed the next frames as payload; and a
+ * close refused for a full queue could not be retried once the queue
+ * drained. The bound only decides whether a new data or ping frame
+ * starts, so the queue holds at most one frame's rest and one close
+ * frame past it. */
+static int ws_enqueue_locked(AvantWsConn *ws, char *framed, size_t framed_len,
+                             int begun) {
+  WsOut *node;
+  if (!begun && ws->out_bytes + framed_len > WS_QUEUE_MAX_BYTES) {
+    free(framed);
+    return 0;
+  }
+  node = (WsOut *)malloc(sizeof(WsOut));
+  if (!node) {
+    free(framed);
+    return 0;
+  }
+  node->data = framed;
+  node->len = framed_len;
+  node->off = 0;
+  node->next = NULL;
+  if (ws->out_tail) { ws->out_tail->next = node; } else { ws->out_head = node; }
+  ws->out_tail = node;
+  ws->out_bytes += framed_len;
+  return 1;
+}
+
+/* A frame's first bytes are on the wire and its rest cannot be queued
+ * (out of memory). Returning false and leaving the connection open let
+ * the next frame's bytes be read as this one's payload; the connection
+ * is closed instead, as the HTTP server's conn_send closes one whose
+ * answer cannot be queued. Not here: a send may run under g_ws_mu, or
+ * inside ws_process's loop over the connection's buffer, and the close
+ * would call srv_on_close, which takes the lock and frees the buffer.
+ * The record is marked dead (every later send answers false) and cut,
+ * and the loop is woken: srv_on_wakeup closes it. Owner thread only (a
+ * frame is begun only by a direct write), with qmu not held. */
+static int ws_cut(AvantWsConn *ws) {
+  ws_set_dead(ws);
+  ws->close_sent = 1;
+  ws->cut = 1;
+  if (ws->loop && ws->loop->loop) {
+    us_wakeup_loop(ws->loop->loop);
+  }
+  return 0;
+}
+
+/* Send one frame: 1 written or queued, 0 refused whole (the queue's
+ * bound, or no memory to hold it; for a begun frame, the connection is
+ * cut), -1 closed (a close frame went before it, or a write failed for
+ * good). A close frame (opcode 8) is never refused for the bound, and
+ * once it is queued or written nothing more is (close_queued). On the
+ * loop thread with an empty queue the frame is written vectored with no
+ * allocation; only the untaken remainder (or a cross-thread frame,
+ * framed into one malloc) ever queues. The owner holds qmu from its
+ * look at the queue to the queueing of its frame's rest: let go between
+ * them, a task's send by id could queue a whole frame ahead of the rest
+ * of a frame already begun on the wire, and the peer read the task's
+ * frame as payload of the cut one. */
+static inline __attribute__((always_inline)) int
+ws_send_frame_as(AvantWsConn *ws, int opcode, const char *payload, size_t len,
+                 int close) {
+  char header[10];
+  size_t header_len = ws_frame_header(header, opcode, len);
+  if (pthread_equal(pthread_self(), ws->owner_tid)) {
+    pthread_mutex_lock(&ws->qmu);
+    if (__builtin_expect(ws->close_queued, 0)) {
+      pthread_mutex_unlock(&ws->qmu);
+      return -1;
+    }
+    if (!ws->out_head) {
+      /* Lengths stay size_t: the total was an
+       * int, so a payload within 10 bytes of 2^31 made it negative, any
+       * count the socket took passed for the whole frame, and send
+       * returned true with only that part on the wire. The socket is
+       * handed at most ws_write_chunk of the payload; the rest is queued
+       * like any rest. */
+      size_t total = header_len + len;
+      size_t chunk = ws->srv->ws_write_chunk;
+      size_t first = len > chunk ? chunk : len;
+      int written = us_socket_write2(0, ws->sock, header, (int)header_len,
+                                     payload, (int)first);
+      if (written < 0) { written = 0; }
+      if ((size_t)written >= total) {
+        if (close) { ws->close_queued = 1; }
+        pthread_mutex_unlock(&ws->qmu);
+        return 1;
+      }
+      if (ws_write_failed(ws)) {
+        /* The peer reset the connection: nothing will reach it. */
+        ws->close_queued = 1;
+        pthread_mutex_unlock(&ws->qmu);
+        ws_set_dead(ws);
+        return -1;
+      }
+      if ((size_t)written < header_len) {
+        size_t rem_h = header_len - (size_t)written;
+        size_t framed_len = rem_h + len;
+        char *framed = (char *)malloc(framed_len ? framed_len : 1);
+        int ok = framed != NULL;
+        if (ok) {
+          memcpy(framed, header + written, rem_h);
+          if (len > 0) { memcpy(framed + rem_h, payload, len); }
+          ok = ws_enqueue_locked(ws, framed, framed_len, written > 0 || close);
+        }
+        if (ok && close) { ws->close_queued = 1; }
+        pthread_mutex_unlock(&ws->qmu);
+        if (!ok) {
+          return written > 0 ? ws_cut(ws) : 0;
+        }
+        ws_watch_out(ws, 1);
+        return 1;
+      }
+      {
+        size_t rem = len - ((size_t)written - header_len);
+        const char *src = payload + ((size_t)written - header_len);
+        char *framed = (char *)malloc(rem ? rem : 1);
+        int ok = framed != NULL;
+        if (ok) {
+          if (rem > 0) { memcpy(framed, src, rem); }
+          ok = ws_enqueue_locked(ws, framed, rem, 1);
+        }
+        if (ok && close) { ws->close_queued = 1; }
+        pthread_mutex_unlock(&ws->qmu);
+        if (!ok) {
+          return ws_cut(ws);
+        }
+        if ((size_t)written == header_len + first) {
+          /* The socket took the whole piece: it has not asked for the
+           * writable event, so the rest is written now, a piece at a
+           * time, until the socket is full (ws_flush asks for the event
+           * then). */
+          ws_flush(ws);
+        } else {
+          ws_watch_out(ws, 1);
+        }
+        return 1;
+      }
+    }
+    pthread_mutex_unlock(&ws->qmu);
+  }
+  {
+    size_t framed_len = header_len + len;
+    char *framed = (char *)malloc(framed_len ? framed_len : 1);
+    int owner = pthread_equal(pthread_self(), ws->owner_tid);
+    int ok;
+    if (!framed) { return 0; }
+    memcpy(framed, header, header_len);
+    if (len > 0) { memcpy(framed + header_len, payload, len); }
+    pthread_mutex_lock(&ws->qmu);
+    if (ws->close_queued) {
+      pthread_mutex_unlock(&ws->qmu);
+      free(framed);
+      return -1;
+    }
+    ok = ws_enqueue_locked(ws, framed, framed_len, close);
+    if (ok && close) { ws->close_queued = 1; }
+    pthread_mutex_unlock(&ws->qmu);
+    if (!ok) {
+      return 0;
+    }
+    if (!owner) {
+      if (ws->loop && ws->loop->loop) {
+        us_wakeup_loop(ws->loop->loop);
+      }
+      return 1;
+    }
+    ws_watch_out(ws, 1);
+    return 1;
+  }
+}
+
+/* A data, ping or pong frame (opcode 1, 2, 9, 10); a close frame goes
+ * through ws_send_close_frame. Two entries, so the send path of every
+ * message tests nothing about closes but close_queued. */
+static int ws_send_frame(AvantWsConn *ws, int opcode, const char *payload,
+                         size_t len) {
+  return ws_send_frame_as(ws, opcode, payload, len, 0);
+}
+
+static int ws_send_close_frame(AvantWsConn *ws, const char *payload,
+                               size_t len) {
+  return ws_send_frame_as(ws, 8, payload, len, 1);
+}
+
+/* An id is an Avant Int: one no connection has finds none. */
+static AvantWsConn *ws_find_global(avant_int id) {
+  AvantWsConn *ws;
+  for (ws = g_ws_all; ws; ws = ws->next_global) {
+    if (ws->id == id) { return ws; }
+  }
+  return NULL;
+}
+
+static AvantWsConn *ws_find(AvantHttpServer *srv, avant_int id) {
+  AvantWsConn *ws;
+  if (!srv) { return NULL; }
+  for (ws = srv->ws_all; ws; ws = ws->next_all) {
+    if (ws->id == id) { return ws; }
+  }
+  return NULL;
+}
+
+/* kind: 0 open, 1 message, 2 close. Payload and reason borrow C memory;
+ * the Avant getters copy what the handler keeps. */
+typedef struct AvantWsEvent {
+  AvantHttpServer *srv;
+  AvantWsConn *ws;
+  int32_t kind;
+  int32_t is_text;
+  const char *data;
+  size_t len;
+  int32_t code;
+  const char *reason;
+  size_t reason_len;
+} AvantWsEvent;
+
+/* The handshake's rule 3 (avant_gc_safepoint.c): a thread runs the
+ * uSockets loop native (epoll_wait and the C callbacks touch no heap
+ * object), and each dispatch into Avant returns to running at its entry
+ * (a safepoint while a collection is in progress) and to native when it
+ * returns (enter_avant / leave_avant). g_loop_native is the depth of
+ * loop_run_native on this thread, so a dispatch reached while running
+ * (none today) makes no transition. */
+static __thread int g_loop_native;
+
+static void loop_run_native(struct us_loop_t *loop) {
+  g_loop_native++;
+  avant_gc_native_begin();
+  us_loop_run(loop);
+  avant_gc_native_end();
+  g_loop_native--;
+}
+
+static void enter_avant(void) {
+  if (g_loop_native) {
+    avant_gc_native_end();
+  }
+}
+
+static void leave_avant(void) {
+  if (g_loop_native) {
+    avant_gc_native_begin();
+  }
+}
+
+static void ws_fail(AvantWsConn *ws, int code);
+
+static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
+                              const char *data, size_t len, int32_t code,
+                              const char *reason, size_t reason_len) {
+  AvantWsEvent ev;
+  int trapped;
+  if (!ws->srv->ws_dispatch || !ws->srv->state) { return; }
+  memset(&ev, 0, sizeof(ev));
+  ev.srv = ws->srv;
+  ev.ws = ws;
+  ev.kind = kind;
+  ev.is_text = is_text;
+  ev.data = data;
+  ev.len = len;
+  ev.code = code;
+  ev.reason = reason;
+  ev.reason_len = reason_len;
+  /* A trap in a message handler closes the connection with 1011 (an
+   * unexpected condition, RFC 6455 7.4.1) and the server goes on; one in
+   * a close handler has nothing left to close. */
+  enter_avant();
+  trapped = avant_task_recover_call(ws->srv->ws_dispatch, ws->srv->state, &ev);
+  leave_avant();
+  if (trapped && kind == 1) {
+    ws_fail(ws, 1011);
+  }
+}
+
+avant_int avant_ws_event_kind(void *evp) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  /* First getter of every WS dispatch: the heap-goal boundary, in the
+   * avant_http_req_target position. This frame holds no Avant heap
+   * pointers yet, so the collection it may run strands nothing. */
+  avant_gc_heap_goal_collect();
+  return ev->kind;
+}
+
+avant_int avant_ws_event_conn_id(void *evp) {
+  return ((AvantWsEvent *)evp)->ws->id;
+}
+
+/* The connection's first message route, set at the upgrade. */
+avant_int avant_ws_event_route(void *evp) {
+  return ((AvantWsEvent *)evp)->ws->route;
+}
+
+char *avant_ws_event_path(void *evp) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  return make_string(ev->ws->path, strlen(ev->ws->path));
+}
+
+avant_int avant_ws_event_is_text(void *evp) {
+  return ((AvantWsEvent *)evp)->is_text;
+}
+
+char *avant_ws_event_data(void *evp) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  if (ev->len == 0) { return avant_str_empty(); }
+  return make_bytes(ev->data, ev->len);
+}
+
+avant_int avant_ws_event_code(void *evp) {
+  return ((AvantWsEvent *)evp)->code;
+}
+
+char *avant_ws_event_reason(void *evp) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  if (ev->reason_len == 0) { return avant_str_empty(); }
+  return make_string(ev->reason, ev->reason_len);
+}
+
+/* What a send or a close through std.http answers (WsSendError), from
+ * ws_send_frame's answer: 1 sent or queued, 0 the connection is closed
+ * (a close went before, a write failed for good, or this send cut it: a
+ * frame begun whose rest could not be held; a cut record is dead), 2
+ * refused whole for a full queue (the 1 MiB bound, or no memory to hold
+ * it). */
+static int32_t ws_send_sent(const AvantWsConn *ws, int sent) {
+  if (sent > 0) {
+    return 1;
+  }
+  return sent < 0 || ws_is_dead(ws) ? 0 : 2;
+}
+
+static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
+                              const char *data) {
+  AvantHttpServer *srv = (AvantHttpServer *)srvp;
+  AvantWsConn *ws;
+  size_t len;
+  int ok;
+  /* The data pointer names an Avant heap object held only in a C
+   * register; nothing here is a safepoint (no allocation, no native wait:
+   * g_ws_mu is a brief plain lock whose holders never stop), so no
+   * collection runs on any thread meanwhile (the safepoint handshake;
+   * before it this and the send and close entries below held a no-GC
+   * region). */
+  len = avant_str_n(data);
+  pthread_mutex_lock(&g_ws_mu);
+  ws = srv ? ws_find(srv, id) : ws_find_global(id);
+  /* A close already sent is found under the queue's lock (close_queued):
+   * close_sent is the owner thread's own. */
+  if (!ws || ws_is_dead(ws)) {
+    pthread_mutex_unlock(&g_ws_mu);
+    return 0;
+  }
+  ok = ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+  pthread_mutex_unlock(&g_ws_mu);
+  return ok;
+}
+
+avant_int avant_ws_send_text_by_id(avant_int id, const char *data) {
+  return ws_send_common(NULL, id, 1, data);
+}
+
+avant_int avant_ws_send_text_bytes_by_id(avant_int id, const char *data) {
+  return ws_send_common(NULL, id, 1, data);
+}
+
+avant_int avant_ws_send_bytes_by_id(avant_int id, const char *data) {
+  return ws_send_common(NULL, id, 0, data);
+}
+
+int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
+                            const char *reason);
+
+int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
+                            const char *reason) {
+  AvantHttpServer *srv = (AvantHttpServer *)srvp;
+  AvantWsConn *ws;
+  unsigned char payload[125];
+  size_t reason_len;
+  size_t payload_len;
+  int ok;
+  reason_len = avant_str_n(reason);
+  if (reason_len > 123) { reason_len = 123; }
+  payload[0] = (unsigned char)(code >> 8);
+  payload[1] = (unsigned char)code;
+  if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
+  payload_len = 2 + reason_len;
+  pthread_mutex_lock(&g_ws_mu);
+  ws = srv ? ws_find(srv, id) : ws_find_global(id);
+  if (!ws || ws_is_dead(ws)) {
+    pthread_mutex_unlock(&g_ws_mu);
+    return 0;
+  }
+  /* The frame and the shutdown after it are decided together, under the
+   * queue's lock (ws_send_frame sets close_queued with the frame queued);
+   * marking the shutdown due first let the owner's flush shut the socket
+   * down before the frame was queued. A close the queue cannot hold
+   * changes nothing and may be tried again. */
+  ok = ws_send_sent(ws, ws_send_close_frame(ws, (const char *)payload, payload_len));
+  if (ok == 1 && pthread_equal(pthread_self(), ws->owner_tid)) {
+    ws->close_sent = 1;
+    ws_flush(ws);
+  }
+  pthread_mutex_unlock(&g_ws_mu);
+  return ok;
+}
+
+avant_int avant_ws_close_by_id(avant_int id, avant_int code, const char *reason) {
+  return avant_ws_close_conn(NULL, id, code, reason);
+}
+
+void *avant_http_req_ws_conn(void *reqp) {
+  return ((AvantHttpReq *)reqp)->ws_conn;
+}
+
+void *avant_ws_event_conn(void *evp) {
+  return ((AvantWsEvent *)evp)->ws;
+}
+
+/* Loop-thread send through the connection's record itself: no registry
+ * lock, because the owner thread is the only socket writer and the
+ * only thread that releases the record. The value carries the record's
+ * address and the connection's id (it used to carry
+ * the address alone, and a WsConn kept after `serve` returned read a
+ * record the server's teardown had freed). The record is type-stable
+ * and the id is checked first: a value of a connection that has closed
+ * answers 0 here, whether its record is free or serves a later
+ * connection. On the owner thread a matching id cannot change under
+ * the call (only this thread releases the record); from any other
+ * thread the send goes by the value's id under the registry's lock. */
+static int32_t ws_send_direct(void *handle, avant_int id, int32_t is_text,
+                              const char *data) {
+  AvantWsConn *ws = (AvantWsConn *)handle;
+  size_t len;
+  int ok;
+  if (!ws || !ws_record_is(ws, id)) { return 0; }
+  if (!ws_record_owned(ws)) {
+    return ws_send_common(NULL, id, is_text, data);
+  }
+  if (ws->dead || ws->close_sent) { return 0; }
+  len = avant_str_n(data);
+  ok = ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+  return ok;
+}
+
+avant_int avant_ws_send_text_direct(void *handle, avant_int id,
+                                    const char *data) {
+  return ws_send_direct(handle, id, 1, data);
+}
+
+avant_int avant_ws_send_text_bytes_direct(void *handle, avant_int id,
+                                          const char *data) {
+  return ws_send_direct(handle, id, 1, data);
+}
+
+avant_int avant_ws_send_bytes_direct(void *handle, avant_int id,
+                                     const char *data) {
+  return ws_send_direct(handle, id, 0, data);
+}
+
+avant_int avant_ws_close_direct(void *handle, avant_int id, avant_int code,
+                                const char *reason) {
+  AvantWsConn *ws = (AvantWsConn *)handle;
+  unsigned char payload[125];
+  size_t reason_len;
+  int ok;
+  if (!ws || !ws_record_is(ws, id)) { return 0; }
+  if (!ws_record_owned(ws)) {
+    return avant_ws_close_conn(NULL, id, code, reason);
+  }
+  if (ws->dead || ws->close_sent) { return 0; }
+  reason_len = avant_str_n(reason);
+  if (reason_len > 123) { reason_len = 123; }
+  payload[0] = (unsigned char)(code >> 8);
+  payload[1] = (unsigned char)code;
+  if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
+  /* close_sent only once the frame is queued or written (or a close went
+   * before it): set first, a close refused for want of memory left the
+   * connection marked closed with no close frame ever sent. */
+  ok = ws_send_sent(ws, ws_send_close_frame(ws, (const char *)payload, 2 + reason_len));
+  if (ok != 2) {
+    ws->close_sent = 1;
+  }
+  ws_flush(ws);
+  return ok;
+}
+
+/* Owner thread: a close frame from this side (a failure, the answer to
+ * the peer's close, the server going away), then the shutdown once the
+ * queue has drained. A close frame is never refused for the queue's
+ * bound; with no memory to hold it the connection is cut (closed at the
+ * loop's wakeup) rather than left open with no close to come. */
+static void ws_close_from_owner(AvantWsConn *ws, const unsigned char *payload,
+                                size_t len) {
+  ws->close_sent = 1;
+  if (ws_send_close_frame(ws, (const char *)payload, len) == 0) {
+    (void)ws_cut(ws);
+    return;
+  }
+  ws_flush(ws);
+}
+
+static void ws_fail(AvantWsConn *ws, int code) {
+  unsigned char payload[2];
+  if (ws->dead) { return; }
+  ws_set_dead(ws);
+  ws->pending_close_code = code;
+  if (!ws->close_sent) {
+    payload[0] = (unsigned char)(code >> 8);
+    payload[1] = (unsigned char)code;
+    ws_close_from_owner(ws, payload, 2);
+  }
+}
+
+static int ws_close_code_valid(int code) {
+  if (code < 1000 || code >= 5000) { return 0; }
+  if (code == 1004 || code == 1005 || code == 1006 || code == 1015) {
+    return 0;
+  }
+  if (code >= 1016 && code <= 1099) { return 0; }
+  if (code >= 1000 && code <= 1014) { return 1; }
+  if (code >= 3000) { return 1; }
+  return 0;
+}
+
+/* The seam between the bytes and a WebSocket connection: a frame's head
+ * read from the start of a buffer, with no connection and no socket (the
+ * server's and the client's loops call these on their buffers, and the
+ * parser's tests and fuzzers on theirs). */
+typedef struct WsFrame {
+  int fin;
+  int opcode;
+  size_t header_len;  /* the frame's head, its mask included */
+  size_t payload_len;
+} WsFrame;
+
+/* ws_frame_next's and ws_client_frame_next's answers besides a close
+ * code: the frame's end has not arrived, or it is whole. */
+#define WS_FRAME_PARTIAL 0
+#define WS_FRAME_WHOLE 1
+
+/* A frame's payload length and the length of its head before any mask,
+ * from its second byte on (len >= 2): 1 when read, 0 when the extended
+ * length has not all arrived, -1 for a 64-bit length past 2^62 (no
+ * peer sends one; refusing it keeps every sum of lengths far from
+ * overflow). */
+static inline __attribute__((always_inline)) int
+ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
+                size_t *header_len) {
+  *payload_len = buf[1] & 0x7f;
+  *header_len = 2;
+  if (*payload_len == 126) {
+    if (len < 4) { return 0; }
+    *payload_len = ((size_t)buf[2] << 8) | buf[3];
+    *header_len = 4;
+  } else if (*payload_len == 127) {
+    uint64_t v = 0;
+    int j;
+    if (len < 10) { return 0; }
+    for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
+    if (v > (uint64_t)1 << 62) { return -1; }
+    *payload_len = (size_t)v;
+    *header_len = 10;
+  }
+  return 1;
+}
+
+/* The next frame the peer sent, at the start of buf (len bytes):
+ * WS_FRAME_WHOLE when it has all arrived and may be read, *f filled;
+ * WS_FRAME_PARTIAL when its end has not arrived; otherwise the close
+ * code that fails the connection: 1002 for a protocol error (a reserved
+ * bit, an unknown opcode, a control frame fragmented or over 125 bytes,
+ * a continuation with no message begun or a new message inside one, a
+ * frame masked otherwise than its sender must: a client masks every
+ * frame and a server none, RFC 6455 5.1), 1009 for a message over
+ * max_message. from_client is 1 for the server's reading of a client's
+ * frames, 0 for the client's reading of a server's (each call passes a
+ * constant). frag_opcode and frag_len are the fragmented message in
+ * progress (-1 and 0 when none). The checks run in this order, each as
+ * soon as its bytes are there, so a frame is refused before its payload
+ * arrives (a client's buffer, like the server's, never holds more than
+ * one message's limit and a read). The client checked none of these
+ * (RFC 6455 5.2 and 5.5 hold at both ends): a server's continuations grew
+ * its buffer without bound and an unknown opcode was skipped. */
+static inline __attribute__((always_inline)) int
+ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
+              size_t frag_len, size_t max_message, int from_client,
+              WsFrame *f) {
+  int masked, got;
+  if (len < 2) { return WS_FRAME_PARTIAL; }
+  f->fin = (buf[0] & 0x80) != 0;
+  if (buf[0] & 0x70) { return 1002; }
+  f->opcode = buf[0] & 0x0f;
+  masked = (buf[1] & 0x80) != 0;
+  got = ws_frame_length(buf, len, &f->payload_len, &f->header_len);
+  if (got <= 0) { return got == 0 ? WS_FRAME_PARTIAL : 1002; }
+  if (masked) {
+    f->header_len += 4;
+  }
+  if (f->opcode >= 8) {
+    if (!f->fin || f->payload_len > 125) { return 1002; }
+    if (f->opcode != 8 && f->opcode != 9 && f->opcode != 10) {
+      return 1002;
+    }
+  } else {
+    if (f->opcode != 0 && f->opcode != 1 && f->opcode != 2) {
+      return 1002;
+    }
+    if (f->opcode == 0 && frag_opcode < 0) { return 1002; }
+    if (f->opcode != 0 && frag_opcode >= 0) { return 1002; }
+    {
+      size_t projected = frag_len + f->payload_len;
+      if (f->payload_len > max_message || projected > max_message) {
+        return 1009;
+      }
+    }
+  }
+  if (masked != from_client) { return 1002; }
+  if (len < f->header_len) { return WS_FRAME_PARTIAL; }
+  if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
+  return WS_FRAME_WHOLE;
+}
+
+/* A close frame's payload, unmasked (n bytes): 0 with its code and
+ * reason (1005 and "" when it has none), 1002 for a one-byte payload or
+ * a code no endpoint may send, 1007 for a reason that is not UTF-8. */
+static int ws_close_payload(const unsigned char *payload, size_t n, int *code,
+                            const char **reason, size_t *reason_len) {
+  *code = 1005;
+  *reason = "";
+  *reason_len = 0;
+  if (n == 1) { return 1002; }
+  if (n >= 2) {
+    *code = ((int)payload[0] << 8) | payload[1];
+    if (!ws_close_code_valid(*code)) { return 1002; }
+    *reason = (const char *)payload + 2;
+    *reason_len = n - 2;
+    if (!ws_utf8_valid((const unsigned char *)*reason, *reason_len)) {
+      return 1007;
+    }
+  }
+  return 0;
+}
+
+/* Frame parser over the connection buffer. Unfragmented payloads are
+ * unmasked in place and dispatched borrowing the buffer, exactly as
+ * HTTP requests borrow it; only a fragmented message allocates (its
+ * reassembly buffer), and it is freed after its dispatch. */
+static void ws_process(Conn *conn, struct us_socket_t *s) {
+  AvantWsConn *ws = conn->ws;
+  AvantHttpServer *srv = conn->srv;
+  if (!ws) { return; }
+  (void)s;
+  while (!ws->dead) {
+    unsigned char *buf = (unsigned char *)conn->buf;
+    size_t len = conn->len;
+    int opcode, st;
+    size_t payload_len, header_len, frame_len, i;
+    unsigned char mask[4];
+    unsigned char *payload;
+    WsFrame f;
+    st = ws_frame_next(buf, len, ws->frag_opcode, ws->frag_len,
+                       (size_t)srv->max_message, 1, &f);
+    if (st != WS_FRAME_WHOLE) {
+      if (st != WS_FRAME_PARTIAL) { ws_fail(ws, st); }
+      return;
+    }
+    opcode = f.opcode;
+    payload_len = f.payload_len;
+    header_len = f.header_len;
+    frame_len = header_len + payload_len;
+    memcpy(mask, buf + header_len - 4, 4);
+    payload = buf + header_len;
+    for (i = 0; i < payload_len; i++) {
+      payload[i] = (unsigned char)(payload[i] ^ mask[i & 3]);
+    }
+    if (opcode == 9) {
+      ws_send_frame(ws, 10, (const char *)payload, payload_len);
+      ws_flush(ws);
+    } else if (opcode == 10) {
+      /* pong: no action */
+    } else if (opcode == 8) {
+      int code;
+      const char *reason;
+      size_t reason_len;
+      st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
+      if (st) { ws_fail(ws, st); return; }
+      ws->close_received = 1;
+      ws->received_code = code;
+      ws_set_dead(ws);
+      if (!ws->event_dispatched) {
+        ws->event_dispatched = 1;
+        ws_dispatch_event(ws, 2, 0, NULL, 0, code, reason, reason_len);
+      }
+      if (!ws->close_sent) {
+        ws_close_from_owner(ws, payload, payload_len);
+      }
+      if (conn->len > frame_len) {
+        memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
+      }
+      conn->len -= frame_len;
+      return;
+    } else if (opcode == 0 || f.fin) {
+      const char *msg = (const char *)payload;
+      size_t msg_len = payload_len;
+      int msg_opcode = opcode;
+      if (opcode == 0) {
+        if (ws->frag_len + payload_len > ws->frag_cap) {
+          size_t want = ws->frag_cap ? ws->frag_cap * 2 : 1024;
+          char *next;
+          while (want < ws->frag_len + payload_len) { want *= 2; }
+          next = (char *)realloc(ws->frag, want);
+          if (!next) { ws_fail(ws, 1009); return; }
+          ws->frag = next;
+          ws->frag_cap = want;
+        }
+        if (payload_len > 0) {
+          memcpy(ws->frag + ws->frag_len, payload, payload_len);
+        }
+        ws->frag_len += payload_len;
+        msg = ws->frag;
+        msg_len = ws->frag_len;
+        msg_opcode = ws->frag_opcode;
+      }
+      if (!f.fin) {
+        /* Non-final continuation: appended above, nothing to dispatch. */
+      } else if (msg_opcode == 1 &&
+                 !ws_utf8_valid((const unsigned char *)msg, msg_len)) {
+        ws_fail(ws, 1007);
+        return;
+      } else {
+        ws_dispatch_event(ws, 1, msg_opcode == 1, msg, msg_len, 0, NULL, 0);
+      }
+      if (opcode == 0 && f.fin) {
+        free(ws->frag);
+        ws->frag = NULL;
+        ws->frag_len = 0;
+        ws->frag_cap = 0;
+        ws->frag_opcode = -1;
+      }
+    } else {
+      /* First fragment of a fragmented message. */
+      if (payload_len > 0) {
+        if (payload_len > ws->frag_cap) {
+          char *next = (char *)malloc(payload_len);
+          if (!next) { ws_fail(ws, 1009); return; }
+          free(ws->frag);
+          ws->frag = next;
+          ws->frag_cap = payload_len;
+        }
+        memcpy(ws->frag, payload, payload_len);
+      }
+      ws->frag_len = payload_len;
+      ws->frag_opcode = opcode;
+    }
+    if (conn->len > frame_len) {
+      memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
+    }
+    conn->len -= frame_len;
+    if (conn->len == 0) { return; }
+  }
+}
+
+avant_int avant_http_req_is_ws(void *reqp) {
+  return ((AvantHttpReq *)reqp)->is_ws;
+}
+
+avant_int avant_http_req_ws_id(void *reqp) {
+  AvantHttpReq *req = (AvantHttpReq *)reqp;
+  return req->ws_conn ? req->ws_conn->id : 0;
+}
+
+avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
+  AvantHttpReq *req = (AvantHttpReq *)reqp;
+  AvantHttpServer *srv = req->srv;
+  AvantWsConn *ws;
+  char accept[29];
+  char response[256];
+  int response_len;
+  size_t path_len = 0;
+  if (!req->is_ws || req->upgraded) { return 0; }
+  ws = ws_record_take();
+  if (!ws) { return 0; }
+  while (path_len < req->target_len && req->target[path_len] != '?') {
+    path_len++;
+  }
+  ws->path = (char *)malloc(path_len + 1);
+  if (!ws->path) {
+    ws_record_release(ws);
+    return 0;
+  }
+  memcpy(ws->path, req->target, path_len);
+  ws->path[path_len] = 0;
+  ws_accept_key(req->ws_key, strlen(req->ws_key), accept);
+  response_len = snprintf(response, sizeof(response),
+                          "HTTP/1.1 101 Switching Protocols\r\n"
+                          "Upgrade: websocket\r\n"
+                          "Connection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: %s\r\n\r\n",
+                          accept);
+  if (response_len < 0 ||
+      us_socket_write(0, req->sock, response, response_len, 0) != response_len) {
+    ws_record_release(ws);
+    return 0;
+  }
+  ws->srv = srv;
+  ws->route = route;
+  ws->loop = loop_of_socket(req->sock);
+  ws->sock = req->sock;
+  ws->conn = req->conn;
+  __atomic_store_n(&ws->owner_tid, pthread_self(), __ATOMIC_RELAXED);
+  pthread_mutex_lock(&g_ws_mu);
+  __atomic_store_n(&ws->id, ++g_next_ws_id, __ATOMIC_RELEASE);
+  ws->next_all = srv->ws_all;
+  srv->ws_all = ws;
+  ws->next_global = g_ws_all;
+  g_ws_all = ws;
+  pthread_mutex_unlock(&g_ws_mu);
+  req->conn->ws = ws;
+  req->ws_conn = ws;
+  req->upgraded = 1;
+  /* The HTTP idle timeout ends; the WebSocket one starts (the
+   * connection had none: a peer gone without a FIN or a reset kept its
+   * connection until the process ended). */
+  us_socket_timeout(0, req->sock, 0);
+  us_socket_long_timeout(0, req->sock, 0);
+  idle_arm(req->sock, srv->ws_idle_secs, srv->ws_idle_mins);
+  return 1;
+}
+

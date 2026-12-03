@@ -69,7 +69,7 @@ fi
 # real-plan
 CI_LOCAL_DRY=1 sh "$root/tools/ci-local.sh" "$w/dry" seed release native diff scheduled > "$w/dry.out" 2>&1
 rc=$?
-want="seed:seed seed:address seed:undefined seed:thread seed:checked seed:stress-age-1 seed:stress-age-2 seed:stress-age-3 seed:v4 seed:install-check release:binary release:install-check native:native diff:diff"
+want="seed:seed seed:address seed:undefined seed:thread seed:checked seed:stress-age-1 seed:stress-age-2 seed:stress-age-3 seed:v4 seed:install-check release:binary release:install-check native:native diff:fuzz diff:mutants diff:plants"
 want="$want scheduled:fuzz-std scheduled:fuzz-http scheduled:fuzz-frontend scheduled:mutants scheduled:plants scheduled:gen scheduled:chaos scheduled:soak"
 got=$(sed -n 's/^\([a-z0-9-]*:[a-z0-9-]*\): green (dry.*/\1/p' "$w/dry/summary.txt" | sort | tr '\n' ' ' | sed 's/ $//')
 want=$(printf '%s\n' $want | sort | tr '\n' ' ' | sed 's/ $//')

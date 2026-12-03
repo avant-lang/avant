@@ -279,7 +279,11 @@ job() {
   rc=$?
   rm -f "$out/running/$name"
   t1=$(date +%s); t0=$(cat "$jd/start" 2> /dev/null); [ -n "$t0" ] || t0=$t1
-  if [ $rc -eq 0 ]; then echo "$wf:$j: green ($((t1 - t0)) s)" >> "$out/summary.txt"; return 0; fi
+  if [ $rc -eq 0 ]; then
+    echo "$wf:$j: green ($((t1 - t0)) s)" >> "$out/summary.txt"
+    if [ "${CI_LOCAL_KEEP_SRC:-0}" != 1 ]; then rm -rf "$src" 2> /dev/null || true; fi
+    return 0
+  fi
   echo "$wf:$j: RED, status $rc ($((t1 - t0)) s; $out/$wf-$j.log)" >> "$out/summary.txt"
   grep '^ci-local: step [0-9]* FAILED' "$out/$wf-$j.log" | sed 's/^/  /' >> "$out/summary.txt"
   return 1

@@ -241,12 +241,12 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
   keys: Array(String) = []
   vals: Array(Ty) = []
   later: Array(Int) = []
-  checker_self.infer_note = ""
+  checker_self.ctx.infer_note = ""
   for i, param in params {
     if i < arg_tys.size {
       if checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(param) {
         // `[]` says nothing of a type parameter.
-        checker_self.infer_note = empty_array_note(i)
+        checker_self.ctx.infer_note = empty_array_note(i)
         return nil
       }
       if param.is_union() {
@@ -274,7 +274,7 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
   // expected result have bound what they can (unify_union).
   for li in later {
     if checker_self.unify_union(params[li], arg_tys[li], keys, vals) != 1 {
-      checker_self.infer_note = ": the type parameters of ${params[li].show()} split ${arg_tys[li].show()} in more than one way; give the result a declared type, or pass an argument that fixes one of them"
+      checker_self.ctx.infer_note = ": the type parameters of ${params[li].show()} split ${arg_tys[li].show()} in more than one way; give the result a declared type, or pass an argument that fixes one of them"
       return nil
     }
   }
@@ -293,7 +293,7 @@ pub fn empty_array_note(i: Int): String {
 
 pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
   checker_self.infer_err_params = []
-  checker_self.infer_note = ""
+  checker_self.ctx.infer_note = ""
   keys: Array(String) = []
   vals: Array(Ty) = []
   if pat.origin.size == 0 && act.origin.size == 0 {
@@ -317,7 +317,7 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
   for i, param in params {
     if i < arg_tys.size && checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(checker_self.subst_ty(param, keys, vals)) {
       // `[]` says nothing of a type parameter the receiver leaves open.
-      checker_self.infer_note = empty_array_note(i)
+      checker_self.ctx.infer_note = empty_array_note(i)
       return nil
     }
     if i < arg_tys.size && !checker_self.unify_ty(param, arg_tys[i], keys, vals) {
@@ -906,8 +906,8 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
   }
   if cands.size == 0 {
     if saw_generic {
-      checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
-      checker_self.infer_note = ""
+      checker_self.fail(loc, "cannot infer type argument${checker_self.ctx.infer_note}")
+      checker_self.ctx.infer_note = ""
       return nil
     }
     only: FuncSig? = nil
@@ -1018,7 +1018,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
             }
           }
           if !is_inst && checker_self.method_is_visible(sig.node, checker_self.current_module) && arity_ok(sig.node, arg_tys.size) {
-            if recv_c = checker_self.match_recv {
+            if recv_c = checker_self.ctx.match_recv {
               saw_generic = saw_generic || sig.node.generic
               if subst_c = checker_self.container_subst(sig, recv_c, checker_self.lit_fit_tys(sig.params, arg_tys, lits), expected) {
                 cands.push(sig)
@@ -1067,7 +1067,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   }
   // (A container's methods took the literals' fit in container_subst.)
   by_recv = false
-  if recv_l = checker_self.match_recv {
+  if recv_l = checker_self.ctx.match_recv {
     by_recv = true
   }
   if cands.size == 0 && !saw_generic && lits.size > 0 && !by_recv {
@@ -1105,8 +1105,8 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   }
   if cands.size == 0 {
     if saw_generic {
-      checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
-      checker_self.infer_note = ""
+      checker_self.fail(loc, "cannot infer type argument${checker_self.ctx.infer_note}")
+      checker_self.ctx.infer_note = ""
     } else {
       all: Array(FuncSig) = []
       for idx in named {
@@ -1117,7 +1117,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
           }
         }
       }
-      if recv_m = checker_self.match_recv, all.size > 0 {
+      if recv_m = checker_self.ctx.match_recv, all.size > 0 {
         // A container's method declared on other receivers only.
         on = Buf.new()
         fits = false
@@ -1140,7 +1140,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
       }
       if all.size > 0 {
         called = "${shown}.${name}"
-        if checker_self.in_new && name == "initialize" {
+        if checker_self.ctx.in_new && name == "initialize" {
           called = "${shown}.new"
         }
         checker_self.fail_no_fit(loc, called, all, arg_tys)
@@ -1158,7 +1158,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     return nil
   }
   chosen = cands[0]
-  if recv_c2 = checker_self.match_recv, chosen.node.generic {
+  if recv_c2 = checker_self.ctx.match_recv, chosen.node.generic {
     if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
       return checker_self.instantiate_method(chosen, subst_c2, loc)
     }
@@ -1166,8 +1166,8 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
     // container_subst with these arguments, so it gives an answer here
     // unless the receiver changed between the two (the stale receiver
     // once did).
-    checker_self.fail(loc, "cannot infer type argument${checker_self.infer_note}")
-    checker_self.infer_note = ""
+    checker_self.fail(loc, "cannot infer type argument${checker_self.ctx.infer_note}")
+    checker_self.ctx.infer_note = ""
     return nil
   }
   if chosen.node.generic {
@@ -1868,13 +1868,13 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
   // A container receiver is matched by its type (match_recv), set only
   // for this match: its arguments are checked already, and a call among
   // them (`xs.add(Box.new(2))`) matches its own receiver.
-  saved_recv = checker_self.match_recv
-  checker_self.match_recv = nil
+  saved_recv = checker_self.ctx.match_recv
+  checker_self.ctx.match_recv = nil
   if container_owner(object).size > 0 {
-    checker_self.match_recv = object
+    checker_self.ctx.match_recv = object
   }
   found = checker_self.match_method(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args))
-  checker_self.match_recv = saved_recv
+  checker_self.ctx.match_recv = saved_recv
   if sig = found {
     checker_self.fill_defaults(expr, sig.node)
     i = 0

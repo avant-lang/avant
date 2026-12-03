@@ -1310,7 +1310,7 @@ pub fn (checker_self: Checker) check_field_defaults {
   saved_try = checker_self.try_in
   checker_self.self_ty = nil
   checker_self.self_name = ""
-  checker_self.in_default = true
+  checker_self.ctx.in_default = true
   checker_self.try_in = "a field default"
   for defn in checker_self.program.classes {
     if defn.type_params.size > 0 {
@@ -1321,7 +1321,7 @@ pub fn (checker_self: Checker) check_field_defaults {
     // name, and the bare name of a shared one finds no type, which left
     // both classes' defaults untyped (L0001).
     if ty = checker_self.resolver.get_named_for(defn.mod_name, defn.name) {
-      checker_self.default_owner = ty
+      checker_self.ctx.default_owner = ty
       for field in defn.fields {
         if default = field.default {
           if t = default.ty {
@@ -1350,7 +1350,7 @@ pub fn (checker_self: Checker) check_field_defaults {
     }
     checker_self.current_module = sdef.mod_name
     if sty = checker_self.resolver.get_named_for(sdef.mod_name, sdef.name) {
-      checker_self.default_owner = sty
+      checker_self.ctx.default_owner = sty
       for sfield in sdef.fields {
         if sd = sfield.default {
           if t = sd.ty {
@@ -1370,8 +1370,8 @@ pub fn (checker_self: Checker) check_field_defaults {
   }
   checker_self.self_ty = saved
   checker_self.self_name = saved_name
-  checker_self.in_default = false
-  checker_self.default_owner = nil
+  checker_self.ctx.in_default = false
+  checker_self.ctx.default_owner = nil
   checker_self.try_in = saved_try
 }
 

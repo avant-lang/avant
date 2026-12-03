@@ -75,7 +75,7 @@ set -eu
 stores=0
 if [ "${1:-}" = --stores ]; then stores=1; shift; fi
 root=${1:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}
-files=$(ls "$root"/runtime/avant_*.c | grep -v -e '/avant_gc_' -e '/avant_rt_traps\.c$')
+files=$(ls "$root"/runtime/avant_*.c "$root"/runtime/http/*.c | grep -v -e '/avant_gc_' -e '/avant_rt_traps\.c$')
 # The scope's completeness (above), first: it prints nothing but its
 # violations, or the number of scoped functions it read.
 # shellcheck disable=SC2086

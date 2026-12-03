@@ -23,6 +23,8 @@ pub class CovSlot {
 pub class CovReport {
   anchor: String = ""
   slots: Array(CovSlot) = []
+  slot_idx: Hash(String, Int) = Hash(String, Int).new()
+  by_path: Hash(String, Array(CovSlot)) = Hash(String, Array(CovSlot)).new()
   excludes: Array(String) = []
 
   fn initialize(self.anchor) {
@@ -131,28 +133,31 @@ pub class CovReport {
     if cov_excluded(path, self.excludes) {
       return
     }
-    if known(path) && bare {
+    if bare && self.by_path.has(path) {
       return
     }
-    for s in self.slots {
-      if s.kind == kind && s.path == path && s.line == line && s.name == name {
-        s.hits += hits
-        if !bare {
-          s.bare = false
-        }
-        return
+    key = "${kind}\t${path}\t${line}\t${name}"
+    if idx = self.slot_idx[key] {
+      s = self.slots[idx]
+      s.hits += hits
+      if !bare {
+        s.bare = false
       }
+      return
     }
-    self.slots.push(CovSlot.new(kind, path, line, name, hits, bare))
+    slot = CovSlot.new(kind, path, line, name, hits, bare)
+    self.slots.push(slot)
+    self.slot_idx[key] = self.slots.size - 1
+    if list = self.by_path[path] {
+      list.push(slot)
+    } else {
+      arr: Array(CovSlot) = [slot]
+      self.by_path[path] = arr
+    }
   }
 
   fn known(path: String): Bool {
-    for slot in self.slots {
-      if slot.path == path {
-        return true
-      }
-    }
-    false
+    self.by_path.has(path)
   }
 
   fn walk_tree(dir_abs: String, excludes: Array(String)) {
@@ -198,17 +203,8 @@ pub class CovReport {
 
   fn path_list: Array(String) {
     out: Array(String) = []
-    for slot in self.slots {
-      p = slot.path
-      found = false
-      for j in 0..out.size {
-        if out[j] == p {
-          found = true
-        }
-      }
-      if !found {
-        out.push(p)
-      }
+    for p, _ in self.by_path {
+      out.push(p)
     }
     for a in 1..out.size {
       b = a
@@ -227,25 +223,30 @@ pub class CovReport {
   }
 
   fn path_bare(path: String): Bool {
-    i = 0
-    seen = false
-    while i < self.slots.size {
-      s = self.slots[i]
-      if s.path == path {
+    if list = self.by_path[path] {
+      seen = false
+      for s in list {
         seen = true
         if !s.bare {
           return false
         }
       }
-      i += 1
+      return seen
     }
-    seen
+    false
   }
 
   fn count(path: String, kind: String, hit_only: Bool): Int {
     n = 0
-    for s in self.slots {
-      if s.kind == kind && (path.size == 0 || s.path == path) && !(s.line == 0 && s.bare) {
+    src = if path.size == 0 {
+      self.slots
+    } else if list = self.by_path[path] {
+      list
+    } else {
+      return 0
+    }
+    for s in src {
+      if s.kind == kind && !(s.line == 0 && s.bare) {
         if hit_only {
           if s.hits > 0 {
             n += 1
@@ -308,16 +309,14 @@ pub class CovReport {
 
   fn uncovered(path: String): String {
     nums: Array(Int) = []
-    for s in self.slots {
-      if s.path == path && s.kind == "L" && s.hits == 0 && s.line > 0 {
-        have = false
-        for num in nums {
-          if num == s.line {
-            have = true
+    seen = Hash(Int, Bool).new()
+    if list = self.by_path[path] {
+      for s in list {
+        if s.kind == "L" && s.hits == 0 && s.line > 0 {
+          if !seen.has(s.line) {
+            seen[s.line] = true
+            nums.push(s.line)
           }
-        }
-        if !have {
-          nums.push(s.line)
         }
       }
     }
@@ -351,25 +350,27 @@ pub class CovReport {
   fn write_funcs(b: Buf, path: String) {
     tot = 0
     hit = 0
-    for s in self.slots {
-      if s.path == path && s.kind == "F" {
-        name = s.name
-        if name.size == 0 {
-          name = "fn"
+    if list = self.by_path[path] {
+      for s in list {
+        if s.kind == "F" {
+          name = s.name
+          if name.size == 0 {
+            name = "fn"
+          }
+          b.push_str("FN:${s.line},${name}\n")
         }
-        b.push_str("FN:${s.line},${name}\n")
       }
-    }
-    for s in self.slots {
-      if s.path == path && s.kind == "F" {
-        name = s.name
-        if name.size == 0 {
-          name = "fn"
-        }
-        b.push_str("FNDA:${s.hits},${name}\n")
-        tot += 1
-        if s.hits > 0 {
-          hit += 1
+      for s in list {
+        if s.kind == "F" {
+          name = s.name
+          if name.size == 0 {
+            name = "fn"
+          }
+          b.push_str("FNDA:${s.hits},${name}\n")
+          tot += 1
+          if s.hits > 0 {
+            hit += 1
+          }
         }
       }
     }
@@ -380,15 +381,17 @@ pub class CovReport {
   fn write_branches(b: Buf, path: String) {
     tot = 0
     hit = 0
-    for s in self.slots {
-      if s.path == path && s.kind == "B" {
-        if s.hits > 0 {
-          b.push_str("BRDA:${s.line},0,${tot},${s.hits}\n")
-          hit += 1
-        } else {
-          b.push_str("BRDA:${s.line},0,${tot},-\n")
+    if list = self.by_path[path] {
+      for s in list {
+        if s.kind == "B" {
+          if s.hits > 0 {
+            b.push_str("BRDA:${s.line},0,${tot},${s.hits}\n")
+            hit += 1
+          } else {
+            b.push_str("BRDA:${s.line},0,${tot},-\n")
+          }
+          tot += 1
         }
-        tot += 1
       }
     }
     b.push_str("BRF:${tot}\n")
@@ -396,31 +399,28 @@ pub class CovReport {
   }
 
   fn write_lines(b: Buf, path: String) {
-    seen: Array(Int) = []
+    order: Array(Int) = []
+    sums = Hash(Int, Int).new()
+    if list = self.by_path[path] {
+      for s in list {
+        if s.kind == "L" && s.line > 0 {
+          if prev = sums[s.line] {
+            sums[s.line] = prev + s.hits
+          } else {
+            order.push(s.line)
+            sums[s.line] = s.hits
+          }
+        }
+      }
+    }
     tot = 0
     hit = 0
-    for s in self.slots {
-      if s.path == path && s.kind == "L" && s.line > 0 {
-        have = false
-        for n in seen {
-          if n == s.line {
-            have = true
-          }
-        }
-        if !have {
-          seen.push(s.line)
-          sum = 0
-          for t in self.slots {
-            if t.path == path && t.kind == "L" && t.line == s.line {
-              sum += t.hits
-            }
-          }
-          b.push_str("DA:${s.line},${sum}\n")
-          tot += 1
-          if sum > 0 {
-            hit += 1
-          }
-        }
+    for line in order {
+      sum = sums[line] ?? 0
+      b.push_str("DA:${line},${sum}\n")
+      tot += 1
+      if sum > 0 {
+        hit += 1
       }
     }
     b.push_str("LF:${tot}\n")

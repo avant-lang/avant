@@ -170,26 +170,26 @@ pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
 // block parameter) is not taken for the loop's.
 pub fn (checker_self: Checker) note_for_var(name: String, kind: Int) {
   at = checker_self.lookup_index(name)
-  for i, for_name in checker_self.for_names {
-    if checker_self.for_scopes[i] == at && for_name == name {
+  for i, for_name in checker_self.walk.for_names {
+    if checker_self.walk.for_scopes[i] == at && for_name == name {
       return
     }
   }
-  checker_self.for_names.push(name)
-  checker_self.for_scopes.push(at)
-  checker_self.for_kinds.push(kind)
+  checker_self.walk.for_names.push(name)
+  checker_self.walk.for_scopes.push(at)
+  checker_self.walk.for_kinds.push(kind)
 }
 
 // 3 or 4 when `name` is, here, a for variable; else 0.
 pub fn (checker_self: Checker) for_var_kind(name: String): Int {
-  if checker_self.for_names.size == 0 {
+  if checker_self.walk.for_names.size == 0 {
     return 0
   }
   at = checker_self.lookup_index(name)
-  i = checker_self.for_names.size - 1
+  i = checker_self.walk.for_names.size - 1
   while i >= 0 {
-    if checker_self.for_scopes[i] == at && checker_self.for_names[i] == name {
-      return checker_self.for_kinds[i]
+    if checker_self.walk.for_scopes[i] == at && checker_self.walk.for_names[i] == name {
+      return checker_self.walk.for_kinds[i]
     }
     i -= 1
   }
@@ -198,13 +198,13 @@ pub fn (checker_self: Checker) for_var_kind(name: String): Int {
 
 // The place `name` is, here, or -1.
 pub fn (checker_self: Checker) place_at(name: String): Int {
-  if checker_self.place_names.size == 0 {
+  if checker_self.walk.place_names.size == 0 {
     return -1
   }
   at = checker_self.lookup_index(name)
-  i = checker_self.place_names.size - 1
+  i = checker_self.walk.place_names.size - 1
   while i >= 0 {
-    if checker_self.place_scopes[i] == at && checker_self.place_names[i] == name {
+    if checker_self.walk.place_scopes[i] == at && checker_self.walk.place_names[i] == name {
       return i
     }
     i -= 1
@@ -250,7 +250,7 @@ pub fn (checker_self: Checker) field_path_text(e: Expr): String {
 // would change the loop's copy and be lost, or, on a range's counter,
 // change the iteration. Refused, with what works. True when it failed.
 pub fn (checker_self: Checker) refuse_for_assign(stmt: Stmt): Bool {
-  if checker_self.for_names.size == 0 {
+  if checker_self.walk.for_names.size == 0 {
     return false
   }
   if target = stmt.target, target.kind == ex_name {
@@ -287,7 +287,7 @@ pub fn (checker_self: Checker) refuse_for_assign(stmt: Stmt): Bool {
 // refused; neither is a path that passes through a reference (a class,
 // a pointer) or an index. True when it failed.
 pub fn (checker_self: Checker) refuse_for_field_write(target: Expr, loc: Location): Bool {
-  if checker_self.for_names.size == 0 || target.kind != ex_field {
+  if checker_self.walk.for_names.size == 0 || target.kind != ex_field {
     return false
   }
   cur = target

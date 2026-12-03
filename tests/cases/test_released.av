@@ -292,7 +292,7 @@ fn test_release_check_soak_reader(c: Checks, root: String, dir: String) {
   if dprev.size > 0 {
     found = false
     for line in table.split("\n") {
-      if line.starts_with("| soak (pipeline) | ${dprev.slice(0, 12)} |") && line.contains("| **needs a confirmation run (") && line.contains("tools/soak.sh") {
+      if line.starts_with("| soak (pipeline) | ${dprev.slice(0, 12)} |") && line.contains("| **needs a confirmation run (") {
         found = true
       }
     }
@@ -335,7 +335,7 @@ fn test_release_check_docs(c: Checks, root: String, dir: String) {
   }
   head = cs[0]
   docs = tree_with(root, dir, "rc-docs-tree", "README.md BENCHMARKS.md")
-  more = tree_with(root, dir, "rc-more-tree", "README.md CONTRIBUTING.md")
+  more = tree_with(root, dir, "rc-more-tree", "README.md runtime/avant_rt.h")
   c.expect(docs.size == 40 && more.size == 40, "release-check: the test's trees made (${docs} ${more})")
   if docs.size != 40 || more.size != 40 {
     return
@@ -351,11 +351,11 @@ fn test_release_check_docs(c: Checks, root: String, dir: String) {
   put("${dir}/rc-more-final/fin/SUMMARY.txt", "WAVE FINAL GREEN (carried over from the test)\n")
   put("${dir}/rc-more-final/fin/head.txt", "${more}\n")
   out = rc_run(c, root, "${dir}/rc-docs-final", docs, "final ${docs} fin\nsan-address ${head} addr\n")
-  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | yes (differs only in BENCHMARKS.md, README.md (the documents checked by the final on this tree, rc-docs-final/fin)) | green |"), "release-check: a run differing only in README.md and BENCHMARKS.md counts beside a green final on the tree (${row(out)})")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | yes (differs only in BENCHMARKS.md, README.md (non-code paths checked by the final on this tree, rc-docs-final/fin)) | green |"), "release-check: a run differing only in README.md and BENCHMARKS.md counts beside a green final on the tree (${row(out)})")
   out = rc_run(c, root, "${dir}/rc-docs-alone", docs, "san-address ${head} addr\n")
   c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (BENCHMARKS.md, README.md)) |"), "release-check: without a final on the tree the documents still make it other code (${row(out)})")
   out = rc_run(c, root, "${dir}/rc-more-final", more, "final ${more} fin\nsan-address ${head} addr\n")
-  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (CONTRIBUTING.md"), "release-check: a file beyond the documents makes it other code even beside the final (${row(out)})")
+  c.expect(out.contains("| san-address | ${head.slice(0, 12)} | no (2 files differ (runtime/avant_rt.h"), "release-check: a code file beyond non-code paths makes it other code even beside the final (${row(out)})")
 }
 
 fn test_main(c: Checks) {

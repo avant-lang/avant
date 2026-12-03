@@ -63,7 +63,22 @@
  * fault's record written to a file there (crash_dump). FUNCTION is read from the executable's own symbol table
  * at the fault; when none is found the message leaves it out. */
 
+/* ThreadSanitizer and AddressSanitizer wrap signal handlers and run their
+ * own frames on the alternate stack before on_fault; 64 KiB can overflow
+ * when generated code is also instrumented, so sanitizer builds use 256 KiB. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define AVANT_ALT_SAN 1
+#endif
+#endif
+#if !defined(AVANT_ALT_SAN) && (defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__))
+#define AVANT_ALT_SAN 1
+#endif
+#ifdef AVANT_ALT_SAN
+#define ALT_SIZE (256u * 1024u)
+#else
 #define ALT_SIZE (64u * 1024u)
+#endif
 #define NEAR_BELOW (1024u * 1024u + 64u * 1024u)
 #define NEAR_ABOVE (16u * 1024u)
 #define SCAN_WORDS 8192

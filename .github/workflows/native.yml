@@ -53,8 +53,8 @@ env:
   # The verify mode (the MIR verifier at stage final and LLVM's
   # verifier) for every compile CI makes.
   AVANT_VERIFY: "1"
-  AVANT_SEED_VERSION: v0.52.0
-  AVANT_SEED_SHA256: 5842c8ec691bf18bd4a229f2f58773e53b5812cafd05876536bff5bdcfc8126b
+  AVANT_SEED_VERSION: v0.53.0
+  AVANT_SEED_SHA256: 546f2b75e7da1bcfe5b6a247120e6009ad53f2fc6a114d2b2883f72b76b35224
 
 "on":
   push:
@@ -83,6 +83,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Cache toolchain packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avant-deb-cache
+          key: deb-26.04-${{ hashFiles('.github/install-toolchain.sh') }}
+
       - name: Prefer non-Azure Ubuntu mirrors
         run: bash .github/setup-apt-mirrors.sh
 
@@ -93,6 +99,8 @@ jobs:
       # snapshot.ubuntu.com date; zlib1g-dev is also for examples/zlib.av,
       # which binds the system zlib itself.
       - name: Install the toolchain
+        env:
+          AVANT_DEB_CACHE: ${{ runner.temp }}/avant-deb-cache
         run: bash .github/install-toolchain.sh
 
       # LLVM 22.1.8, the compiler's in-process LLVM, is LLVM's official
@@ -103,9 +111,9 @@ jobs:
       - name: Prepare the LLVM directory
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/llvm-22.1.8
 
-      - name: Cache LLVM 22.1.8
+      - name: Restore LLVM 22.1.8 cache
         id: llvm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
@@ -113,6 +121,13 @@ jobs:
       - name: Install LLVM 22.1.8
         if: steps.llvm.outputs.cache-hit != 'true'
         run: sh tools/install-llvm.sh /opt/llvm-22.1.8
+
+      - name: Save LLVM 22.1.8 cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/llvm-22.1.8
+          key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
       - name: Toolchain versions
         run: |

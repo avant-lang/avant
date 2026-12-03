@@ -607,46 +607,19 @@ static void alloc_full_restart(void) {
 
 static int region_refuses(void);
 
-void gc_collect(GcKind kind, int allow_move, GcWhy why) {
-  int full = kind == GC_FULL;
-  /* A full collection that runs as a young one: the proof holds. */
-  int complete = 0;
-  int resume = 0;
-  uint64_t t0;
-  GcProofWhy proof = PROOF_INTACT;
-  /* The inline path's allocations are counted before the policy's
-   * counters are read (gc_alloc_sync). */
-  gc_alloc_sync();
-  if (gc_thread.collecting) {
-    gc_die("GC reentered");
-  }
-  /* RC4: only the heap limit's last resort (place, avant_gc_alloc.c, when
-   * even an over-limit block cannot be had) reaches here inside a no-GC
-   * region; under AVANT_GC_VERIFY=1 that dies naming the region. */
-  if (gc_thread.nogc && gc_heap.set.verify) {
-    (void)region_refuses();
-  }
-  if (!full && !allow_move) {
-    gc_die("a young collection always moves");
-  }
-  /* The handshake (avant_gc_safepoint.c): the world
-   * lock is released (rule 1) while this thread raises the request and
-   * waits for every other registered thread to stop at a safepoint or be
-   * native, then taken again. When another thread held the request, this
-   * one stopped until that collection was done; a collection the policy
-   * asked for (the budget, the trigger, a stress point) is then
-   * reconsidered, an explicit or heap-limit one runs. */
+/* Stops other mutators for a collection, or returns 0 if another thread
+ * already satisfied a policy-triggered collection while we waited. */
+static int gc_acquire_world(GcWhy why, int *resume_out) {
   if (!gc_thread.collector &&
       (why == GC_WHY_STRESS || atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0) &&
       gc_stop_world_held()) {
     /* A stress collection with no other thread running, and any
      * collection of a program with one thread, keeps the world lock
-     * (gc_stop_world_held): there is no thread to wait for, so the lock's
-     * round trip buys nothing (about 70 instructions a young collection
-     * on a heap that does not change). A threaded program's collections
-     * outside the stress mode take the full handshake, as before. */
-    resume = 1;
-  } else if (!gc_thread.collector) {
+     * (gc_stop_world_held): there is no thread to wait for. */
+    *resume_out = 1;
+    return 1;
+  }
+  if (!gc_thread.collector) {
     for (;;) {
       int mine;
       pthread_mutex_unlock(&gc_heap.world);
@@ -658,385 +631,237 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
       if (why == GC_WHY_STRESS || (why == GC_WHY_BUDGET && avant_nursery_held < avant_young_bytes) ||
           (why == GC_WHY_TRIGGER && !gc_heap.set.nursery_off && gc_heap.mature_since_full < gc_heap.full_trigger) ||
           (why == GC_WHY_TRIGGER && gc_heap.set.nursery_off && avant_since_gc < gc_heap.full_trigger)) {
-        return;
+        return 0;
       }
     }
-    resume = 1;
+    *resume_out = 1;
   }
-  /* A collection the program asks for, or the heap limit's, ends the
-   * tenured phase, whether it then traces or not: the program says its
-   * work so far is dead (the collector benchmark's churn beside a live
-   * set: the phase of the set's build retired the churn's first budget,
-   * and two more full collections followed). */
-  if (gc_heap.tenure_on && (why == GC_WHY_EXPLICIT || why == GC_WHY_LIMIT)) {
-    gc_heap.tenure_on = 0;
-  }
-  t0 = now_ns();
-  gc_thread.collecting = 1;
-  avant_g_stats.collections++;
-  /* Every thread's remembered-set buffer joins the set
-   * before anything reads it. */
-  gc_rem_merge_all();
-  if (full && allow_move) {
-    /* The complete collection (avant_gc_proof.c): a full collection, forced or due, first asks
-     * whether any old object can have died since the last one. When none
-     * can (no reference to an old object left an old object or the roots,
-     * nothing became old), what is unreachable is young, a young
-     * collection frees exactly that, and this collection is one: it is
-     * complete all the same. Otherwise it traces, as before. (A due
-     * collection seldom holds: the trigger counts what was promoted or
-     * born old, which breaks the proof; the heap limit's can.) */
-    proof = gc_proof_check();
-    gc_heap.ctr.proof.asked++;
-    if (why == GC_WHY_EXPLICIT) {
-      gc_heap.ctr.proof.forced++;
-    }
-    if (proof == PROOF_INTACT && gc_heap.proof.grown != PROOF_INTACT) {
-      /* The old objects are all reachable, and some object became old
-       * since the last full collection: the sticky full collection marks
-       * what is not old (avant_gc_proof.c), when the last full
-       * collection's marks and line marks are only the old objects'. */
-      int keepable = why == GC_WHY_EXPLICIT && !gc_heap.set.young_fixed && avant_nursery_held &&
-                     avant_nursery_held * KEEP_YOUNG_DIV <= gc_heap.proof.old_live;
-      /* Except a collection the program asks for whose young generation
-       * the trace below would leave young: the sticky one promotes what it
-       * marks, and a program that stores a fresh object before each forced
-       * collection would make the next store remove the last reference to
-       * an old object (the collector benchmark's stable heap alone: the
-       * sticky collection, then a trace, for one trace). */
-      if (gc_heap.proof.lines_saved && !gc_heap.proof.no_sticky && !keepable) {
-        gc_heap.sticky = 1;
-      } else {
-        proof = (GcProofWhy)gc_heap.proof.grown;
-      }
-    } else if (proof == PROOF_INTACT && gc_heap.proof.lines_saved && !gc_heap.proof.no_sticky &&
-               avant_nursery_held * PROOF_STICKY_YOUNG_DIV > gc_heap.proof.old_live &&
-               avant_nursery_held <= PROOF_YOUNG_PER_OLD * gc_heap.proof.old_live) {
-      /* It holds, and the young generation is large beside the old heap:
-       * the sticky full collection marks each young survivor once and
-       * promotes it, where the young collection would copy it, and copy or
-       * promote it again at the next (PROOF_STICKY_YOUNG_DIV). */
-      gc_heap.sticky = 1;
-    }
-    if (gc_heap.sticky) {
-      /* (A trace: counted with the full collections, below.) */
-    } else if (proof != PROOF_INTACT) {
-      gc_heap.ctr.proof.fell[proof]++;
-      /* A trace the program asked for, when what broke the proof is
-       * undone by a full collection's end (not threads, no young
-       * generation or the proof off) and the young generation is small
-       * beside the old live bytes, leaves the young generation young:
-       * a young collection first (its survivors age into survivor
-       * blocks), then a mark through young objects that promotes none of
-       * them (avant_gc_mark.c, gc_mark_roots). So the next forced
-       * collection can hold again: the collector benchmark's stable heap
-       * stores a fresh object before each forced collection, and a trace
-       * that promoted it made the next store remove the last reference to
-       * an old object, every time. */
-      gc_heap.keep_young = (uint8_t)(why == GC_WHY_EXPLICIT && proof != PROOF_THREADS && proof != PROOF_NURSERY &&
-                                     proof != PROOF_OFF && !gc_heap.set.young_fixed &&
-                                     avant_nursery_held && avant_nursery_held * KEEP_YOUNG_DIV <= gc_heap.proof.old_live);
-      /* A full collection due by allocation leaves it young too, in a
-       * program of one thread: it runs where the program is, and what
-       * it would promote is what is live there (a run's working set,
-       * its buffers), which then dies old (ALLOC_FULL_PCT). Its mark
-       * goes on through a young object that names an old one
-       * (keep_full). */
-#ifdef AVANT_GC_TUNE
-      if (!gc_heap.keep_young &&
-          (((gc_tune.keep_full & 1) && why == GC_WHY_TRIGGER) || ((gc_tune.keep_full & 2) && why == GC_WHY_HEAP_GOAL)) &&
-#else
-      if (!gc_heap.keep_young && why == GC_WHY_HEAP_GOAL &&
-#endif
-          proof != PROOF_THREADS && proof != PROOF_NURSERY && proof != PROOF_OFF && !gc_heap.set.young_fixed &&
-          avant_nursery_held && atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0) {
-        gc_heap.keep_young = 1;
-        gc_heap.keep_full = 1;
-      }
-    } else if (avant_nursery_held > PROOF_YOUNG_PER_OLD * gc_heap.proof.old_live) {
-      /* It holds, and the trace is the cheaper complete collection
-       * (PROOF_YOUNG_PER_OLD's comment). */
-      gc_heap.ctr.proof.fell[PROOF_YOUNG_HEAVY]++;
-    } else {
-      gc_heap.ctr.proof.held++;
-      full = 0;
-      complete = 1;
-      if (!avant_nursery_held && !gc_heap.young_blocks_n && !gc_heap.young_large_n && !gc_heap.set.verify &&
-          !gc_heap.set.stress) {
-        /* It holds and nothing is young (no young block, no young large
-         * object, nothing allocated since the last collection): there is
-         * nothing to free, and a young collection would only walk the
-         * roots (Binarytrees::Obj asks for one right after the collection
-         * its hold's end made: 72 collections for 36). What a complete
-         * collection restarts it restarts; the rest is left as it is.
-         * The check modes run it all the same. */
-        gc_heap.ctr.proof.idle++;
-        gc_heap.mature_since_full = 0;
-        gc_heap.promoted_since_full = 0;
-        alloc_full_restart();
-        avant_g_stats.collections--;
-        gc_thread.collecting = 0;
-        if (resume) {
-          gc_resume_world();
-        }
-        return;
-      }
-    }
-  }
-  if (full) {
-    count_full_why(why);
-  }
-  if (gc_heap.set.verify) {
-    gc_quarantine_release();
-    /* The eager comparison of the late start bits, and the eager
-     * bits in place of the real ones while the checks below run: they
-     * read every object as they did when each allocation set its bit,
-     * and set none of the bits the collection itself must set. */
-    gc_alloc_sync();
-    gc_verify_starts_begin();
-    gc_verify_begin(full);
-    if (!full) {
-      gc_verify_remembered();
-    } else {
-      gc_verify_lost();
-    }
-    /* The proof's oracle (avant_gc_verify.c): the verdict is taken
-     * at every collection, the ordinary young ones too, and its
-     * conclusion checked wherever it holds: before a complete collection
-     * runs as a young one, the trace from the roots alone must reach
-     * every old object. */
-    if (!complete && !full) {
-      proof = gc_proof_check();
-    }
-    /* The sticky full collection's proof holds for the old objects
-     * (2: objects became old since, which the oracle then expects). */
-    gc_verify_proof(full || complete,
-                    proof != PROOF_INTACT ? 0 : gc_heap.proof.grown == PROOF_INTACT ? 1 : gc_heap.sticky ? 2 : 0);
-    /* The side marks the sticky full collection would keep are only the
-     * old objects' (avant_gc_verify.c). */
-    gc_verify_marks_old();
-    /* Every thread's outermost generated record entered through the
-     * runtime (avant_gc_verify.c). */
-    gc_verify_frames();
-    gc_verify_starts_resume();
-  }
-  if (full && !gc_heap.sticky) {
-    /* The log is emptied: this collection's end is what the next proof
-     * starts from. (The sticky full collection marks from the logged
-     * holders first, then empties it.) */
-    gc_proof_full_begin();
-  }
-  gc_heap.young_clock += avant_nursery_held > gc_heap.young_carried
-                              ? avant_nursery_held - gc_heap.young_carried
-                              : 0;
-  gc_heap.live = 0;
-  gc_heap.work_n = 0;
-  /* Every thread's allocation cursors and inline state (per thread; the
-   * young cursor was cleared when the collection ended
-   * before, which no allocation in between could tell apart). */
-  gc_alloc_stop_all();
+  return 1;
+}
 
-  if (!full) {
-    /* One young collection: no probe, no pause. Survival, for sizing,
-     * is what the collection copied and what it promoted in place
-     * (sticky.inplace): the work a survivor costs. Young large objects
-     * it reached are not counted: they neither move nor cost a copy
-     * (counted, the reached grids of Etc::GameOfLife doubled the budget
-     * to 32 MiB for no pause saved). A stress point and a fixed budget
-     * make no sizing decision, and a fixed budget tenures every survivor
-     * as before. */
-    uint64_t used = avant_nursery_held;
-    uint64_t copied0 = avant_g_stats.copied_bytes;
-    uint64_t inplace0 = gc_heap.ctr.sticky.inplace;
-    uint64_t here0 = gc_heap.ctr.sticky.here_bytes;
-    uint64_t prom0 = gc_heap.ctr.prom.copied;
-    uint64_t surv;
-    avant_g_stats.young_collections++;
-    if (complete) {
-      /* The full trigger starts again, as after a trace: nothing became
-       * old since the last one (the proof), so what it counted is not
-       * mature growth to trace for; left standing, a due collection that
-       * holds would fall due again at the next allocation. What this
-       * collection promotes counts from here. (Memory goes back to the
-       * OS by the young collection's own rule, not a full collection's:
-       * a program that asks for a collection after each piece of work
-       * would otherwise return and fault in again the memory the next
-       * piece takes, at every one.) */
+/* Complete-collection proof decision (avant_gc_proof.c): decides whether a
+ * full collection can downgrade to a young collection, run as a sticky full
+ * collection, leave young objects young, or exit immediately as idle.
+ * Returns 1 if nothing needs collecting (idle early exit), 0 otherwise. */
+static int gc_decide_proof(GcWhy why, int *full_io, int *complete_out, GcProofWhy *proof_out) {
+  GcProofWhy proof = gc_proof_check();
+  gc_heap.ctr.proof.asked++;
+  if (why == GC_WHY_EXPLICIT) {
+    gc_heap.ctr.proof.forced++;
+  }
+  if (proof == PROOF_INTACT && gc_heap.proof.grown != PROOF_INTACT) {
+    int keepable = why == GC_WHY_EXPLICIT && !gc_heap.set.young_fixed && avant_nursery_held &&
+                   avant_nursery_held * KEEP_YOUNG_DIV <= gc_heap.proof.old_live;
+    if (gc_heap.proof.lines_saved && !gc_heap.proof.no_sticky && !keepable) {
+      gc_heap.sticky = 1;
+    } else {
+      proof = (GcProofWhy)gc_heap.proof.grown;
+    }
+  } else if (proof == PROOF_INTACT && gc_heap.proof.lines_saved && !gc_heap.proof.no_sticky &&
+             avant_nursery_held * PROOF_STICKY_YOUNG_DIV > gc_heap.proof.old_live &&
+             avant_nursery_held <= PROOF_YOUNG_PER_OLD * gc_heap.proof.old_live) {
+    gc_heap.sticky = 1;
+  }
+  if (gc_heap.sticky) {
+    /* A trace: counted with the full collections below. */
+  } else if (proof != PROOF_INTACT) {
+    gc_heap.ctr.proof.fell[proof]++;
+    gc_heap.keep_young = (uint8_t)(why == GC_WHY_EXPLICIT && proof != PROOF_THREADS && proof != PROOF_NURSERY &&
+                                   proof != PROOF_OFF && !gc_heap.set.young_fixed &&
+                                   avant_nursery_held && avant_nursery_held * KEEP_YOUNG_DIV <= gc_heap.proof.old_live);
+#ifdef AVANT_GC_TUNE
+    if (!gc_heap.keep_young &&
+        (((gc_tune.keep_full & 1) && why == GC_WHY_TRIGGER) || ((gc_tune.keep_full & 2) && why == GC_WHY_HEAP_GOAL)) &&
+#else
+    if (!gc_heap.keep_young && why == GC_WHY_HEAP_GOAL &&
+#endif
+        proof != PROOF_THREADS && proof != PROOF_NURSERY && proof != PROOF_OFF && !gc_heap.set.young_fixed &&
+        avant_nursery_held && atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0) {
+      gc_heap.keep_young = 1;
+      gc_heap.keep_full = 1;
+    }
+  } else if (avant_nursery_held > PROOF_YOUNG_PER_OLD * gc_heap.proof.old_live) {
+    gc_heap.ctr.proof.fell[PROOF_YOUNG_HEAVY]++;
+  } else {
+    gc_heap.ctr.proof.held++;
+    *full_io = 0;
+    *complete_out = 1;
+    if (!avant_nursery_held && !gc_heap.young_blocks_n && !gc_heap.young_large_n && !gc_heap.set.verify &&
+        !gc_heap.set.stress) {
+      gc_heap.ctr.proof.idle++;
       gc_heap.mature_since_full = 0;
       gc_heap.promoted_since_full = 0;
+      alloc_full_restart();
+      *proof_out = proof;
+      return 1;
     }
-    gc_sticky_collect(gc_heap.set.young_fixed ? 1 : 0, complete);
-    surv = (avant_g_stats.copied_bytes - copied0) + (gc_heap.ctr.sticky.inplace - inplace0) +
-           (gc_heap.ctr.sticky.here_bytes - here0);
-    /* An object this collection promoted, in place or by its copy, is old
-     * from now on and no full collection marked it (a young large
-     * object's promotion says so itself, promote_young_large). An aged
-     * copy stays young. */
-    if (gc_heap.ctr.sticky.inplace != inplace0 || gc_heap.ctr.prom.copied != prom0) {
-      gc_proof_grow(PROOF_PROMOTED);
-    }
-    if (complete) {
-      /* What a complete collection found live: the old objects, all of
-       * them (the proof), and the young survivors. And the heap limit's
-       * progress rule, as for the trace it stands for. */
-      gc_heap.live += gc_heap.proof.old_live;
-      gc_heap.full_live = gc_heap.live;
-      if (why == GC_WHY_LIMIT && gc_heap.set.heap_max) {
-        limit_progress_check();
-      }
-    }
-    if (!gc_heap.set.young_fixed && !gc_heap.stress_now) {
-      young_size(used, surv, why == GC_WHY_BUDGET);
-    }
+  }
+  *proof_out = proof;
+  return 0;
+}
+
+/* Pre-collection verifier checks (AVANT_GC_VERIFY=1). */
+static void gc_verify_pre_collect(int full, int complete, GcProofWhy proof) {
+  gc_quarantine_release();
+  gc_alloc_sync();
+  gc_verify_starts_begin();
+  gc_verify_begin(full);
+  if (!full) {
+    gc_verify_remembered();
   } else {
-    uint64_t keep_held = 0;
-    if (gc_heap.keep_young) {
-      /* The young collection of a trace that leaves the young generation
-       * young: as a complete collection runs it (a sparse first survivor
-       * ages, also from a hole of a recycled block), so that every young
-       * object it leaves lies in a survivor block or is a young large
-       * object. It makes no sizing decision. */
-      avant_g_stats.young_collections++;
-      gc_sticky_collect(0, 1);
-      keep_held = avant_nursery_held;
-      gc_heap.live = 0;
-      gc_heap.work_n = 0;
-      gc_heap.keep_young_live = 0;
-      gc_heap.keep_yold = 0;
-      if (!keep_held) {
-        gc_heap.keep_young = 0;
-      }
-    }
-    avant_g_stats.full_collections++;
-    gc_heap.return_clock++;
-    /* A full collection walks the mature blocks in order (its sweep, its
-     * defragmentation, gc_sticky_full_end): the order in one list. */
-    gc_mature_normalize();
-    /* Non-moving for young objects: they are promoted where they lie
-     * (defragmentation may move mature blocks, below). */
-    gc_los_spare_drop();
-    gc_clear_alloc_cur(SPACE_MATURE);
-    gc_sticky_full_begin();
-    if (gc_heap.sticky) {
-      /* The sticky full collection (avant_gc_proof.c): the last full
-       * collection's side marks stay (the old objects'), its line marks
-       * come back, and the mark starts from the roots and the logged
-       * holders. The old objects are all live. */
-      gc_proof_lines_restore();
-      gc_mark_roots();
-      gc_heap.ctr.sticky.stickies++;
-      gc_heap.ctr.sticky.sticky_bytes += gc_heap.live;
-      gc_heap.live += gc_heap.proof.old_live;
-      gc_proof_full_begin();
-    } else {
-      /* The marks: one memset per chunk of the side bitmap; no header is
-       * touched (no young mark outlives its collection). */
-      gc_clear_side_marks();
-      /* The line marks: the epoch advances (no walk zeroing them). */
-      gc_line_epoch_advance();
-      /* A trace the growth trigger asked for leaves the young buffers
-       * young (FULL_KEEP_LARGE): it lands where the program is, and a
-       * run's working buffer it would promote dies old and stays to the
-       * next full collection. (One the program asks for makes what it
-       * marks old, as it always did.) */
-      gc_heap.keep_large = (uint8_t)(TUNE(keep_large, FULL_KEEP_LARGE) && why == GC_WHY_TRIGGER && !gc_heap.keep_young &&
-                                     !gc_heap.set.young_fixed && !gc_heap.set.nursery_off && gc_heap.young_large_n);
-      gc_heap.keep_large_k0 = gc_heap.keep_n;
-      gc_mark_roots();
-      if (gc_heap.keep_large) {
-        /* Their holders join the remembered set before anything moves
-         * (defragmentation rewrites the set's entries; the scrub then
-         * drops what names no young object). */
-        gc_rem_keep_large_holders();
-        if (gc_heap.keep_young_live) {
-          gc_heap.ctr.sticky.large_keeps++;
-          gc_heap.ctr.sticky.large_keep_bytes += gc_heap.keep_young_live;
-        }
-      }
-    }
-    /* Late start bits: when the mark's loop set none (gc_mark_roots), the
-     * runs of every block it left a live line in are built now
-     * (gc_lazy_build_live); either way every object the mark reached has
-     * its bit, and the inline runs of the cycle are forgotten before
-     * anything is swept or moved. */
-    gc_lazy_build_live();
-    if (gc_heap.set.verify) {
-      gc_verify_poison_strings(1);
-      gc_verify_starts_end();
-      if (gc_heap.sticky) {
-        gc_verify_sticky_mark();
-      }
-    }
-    gc_lazy_drop();
-    frag_note();
-    {
-      Block *db;
-      uint64_t live_lines_this = 0;
-      for (db = gc_heap.space[SPACE_MATURE].list; db; db = db->next) {
-        int live = gc_block_live_lines(db);
-        int bucket = live == 0 ? 0 : live <= 32 ? 1 : live <= 64 ? 2 : live <= 96 ? 3 : live < LINES_PER_BLOCK ? 4 : 5;
-        gc_heap.ctr.def.blocks++;
-        gc_heap.ctr.def.live_lines += (uint64_t)live;
-        live_lines_this += (uint64_t)live;
-        gc_heap.ctr.def.hist[bucket]++;
-        if (live > 0 && live < LINES_PER_BLOCK) {
-          gc_heap.ctr.def.wasted += (uint64_t)(LINES_PER_BLOCK - live) * LINE_SIZE;
-        }
-      }
-      if (allow_move && gc_heap.set.defrag && !gc_heap.sticky) {
-        gc_defrag_evacuate(live_lines_this);
-        gc_proof_anchors_forward();
-      }
-      if (gc_heap.set.verify && gc_heap.def_release.n) {
-        gc_verify_defrag();
-      }
-      gc_defrag_release();
-    }
-    /* Dead and clean remembered entries leave the set. */
-    gc_rem_full_scrub();
-    gc_sweep_large();
-    gc_filter_blocks(&gc_heap.space[SPACE_MATURE].list, gc_heap.keep_young ? gc_keep_young_or_live : gc_keep_if_live);
-    /* A full collection promotes every object it marks (the mark clears
-     * YOUNG) but the young buffers it leaves young (FULL_KEEP_LARGE,
-     * which the young budget does not count, as after a young
-     * collection), so no block object is young after it:
-     * gc_sticky_full_end empties the young budget (avant_nursery_held).
-     * (E's nursery survivors used to be summed here.) */
-    gc_sticky_full_end();
-    if (gc_heap.keep_young) {
-      avant_nursery_held = keep_held;
-      gc_heap.ctr.sticky.keeps++;
-      gc_heap.ctr.sticky.keep_bytes += gc_heap.keep_young_live;
-    }
-    young_cap_settle();
+    gc_verify_lost();
+  }
+  if (!complete && !full) {
+    proof = gc_proof_check();
+  }
+  gc_verify_proof(full || complete,
+                  proof != PROOF_INTACT ? 0 : gc_heap.proof.grown == PROOF_INTACT ? 1 : gc_heap.sticky ? 2 : 0);
+  gc_verify_marks_old();
+  gc_verify_frames();
+  gc_verify_starts_resume();
+}
+
+/* Young collection phase: evacuates/ages nursery, updates proof & budget. */
+static void gc_collect_young_phase(GcWhy why, int complete) {
+  uint64_t used = avant_nursery_held;
+  uint64_t copied0 = avant_g_stats.copied_bytes;
+  uint64_t inplace0 = gc_heap.ctr.sticky.inplace;
+  uint64_t here0 = gc_heap.ctr.sticky.here_bytes;
+  uint64_t prom0 = gc_heap.ctr.prom.copied;
+  uint64_t surv;
+  avant_g_stats.young_collections++;
+  if (complete) {
     gc_heap.mature_since_full = 0;
     gc_heap.promoted_since_full = 0;
-    /* What this cycle used beyond its live bytes joins the retention
-     * history (GcHeap.cycle_peak); the next cycle's peak starts here. */
-    gc_heap.retain_hist[gc_heap.retain_at++ % RETAIN_CYCLES] =
-        gc_heap.cycle_peak > gc_heap.heap_bytes ? gc_heap.cycle_peak - gc_heap.heap_bytes : 0;
-    gc_heap.cycle_peak = gc_heap.heap_bytes;
-    /* Free memory beyond the retention target goes back to the OS. */
-    gc_heap_return(gc_heap.live);
+  }
+  gc_sticky_collect(gc_heap.set.young_fixed ? 1 : 0, complete);
+  surv = (avant_g_stats.copied_bytes - copied0) + (gc_heap.ctr.sticky.inplace - inplace0) +
+         (gc_heap.ctr.sticky.here_bytes - here0);
+  if (gc_heap.ctr.sticky.inplace != inplace0 || gc_heap.ctr.prom.copied != prom0) {
+    gc_proof_grow(PROOF_PROMOTED);
+  }
+  if (complete) {
+    gc_heap.live += gc_heap.proof.old_live;
+    gc_heap.full_live = gc_heap.live;
     if (why == GC_WHY_LIMIT && gc_heap.set.heap_max) {
       limit_progress_check();
     }
-    /* What the next proof starts from: the roots as they are now,
-     * an empty log. After everything this collection moves or frees. */
-    gc_proof_full_end();
-    if (gc_heap.keep_full) {
-      gc_proof_break(PROOF_REF_LOST);
-      gc_heap.keep_full = 0;
-    }
-    gc_heap.sticky = 0;
-    gc_heap.keep_young = 0;
-    gc_heap.keep_young_live = 0;
-    gc_heap.keep_large = 0;
   }
+  if (!gc_heap.set.young_fixed && !gc_heap.stress_now) {
+    young_size(used, surv, why == GC_WHY_BUDGET);
+  }
+}
 
+/* Full collection phase: optional young keep, full/sticky mark, defrag,
+ * sweep, OS page return, and proof reset. */
+static void gc_collect_full_phase(GcWhy why, int allow_move) {
+  uint64_t keep_held = 0;
+  Block *db;
+  uint64_t live_lines_this = 0;
+  if (gc_heap.keep_young) {
+    avant_g_stats.young_collections++;
+    gc_sticky_collect(0, 1);
+    keep_held = avant_nursery_held;
+    gc_heap.live = 0;
+    gc_heap.work_n = 0;
+    gc_heap.keep_young_live = 0;
+    gc_heap.keep_yold = 0;
+    if (!keep_held) {
+      gc_heap.keep_young = 0;
+    }
+  }
+  avant_g_stats.full_collections++;
+  gc_heap.return_clock++;
+  gc_mature_normalize();
+  gc_los_spare_drop();
+  gc_clear_alloc_cur(SPACE_MATURE);
+  gc_sticky_full_begin();
+  if (gc_heap.sticky) {
+    gc_proof_lines_restore();
+    gc_mark_roots();
+    gc_heap.ctr.sticky.stickies++;
+    gc_heap.ctr.sticky.sticky_bytes += gc_heap.live;
+    gc_heap.live += gc_heap.proof.old_live;
+    gc_proof_full_begin();
+  } else {
+    gc_clear_side_marks();
+    gc_line_epoch_advance();
+    gc_heap.keep_large = (uint8_t)(TUNE(keep_large, FULL_KEEP_LARGE) && why == GC_WHY_TRIGGER && !gc_heap.keep_young &&
+                                   !gc_heap.set.young_fixed && !gc_heap.set.nursery_off && gc_heap.young_large_n);
+    gc_heap.keep_large_k0 = gc_heap.keep_n;
+    gc_mark_roots();
+    if (gc_heap.keep_large) {
+      gc_rem_keep_large_holders();
+      if (gc_heap.keep_young_live) {
+        gc_heap.ctr.sticky.large_keeps++;
+        gc_heap.ctr.sticky.large_keep_bytes += gc_heap.keep_young_live;
+      }
+    }
+  }
+  gc_lazy_build_live();
+  if (gc_heap.set.verify) {
+    gc_verify_poison_strings(1);
+    gc_verify_starts_end();
+    if (gc_heap.sticky) {
+      gc_verify_sticky_mark();
+    }
+  }
+  gc_lazy_drop();
+  frag_note();
+  for (db = gc_heap.space[SPACE_MATURE].list; db; db = db->next) {
+    int live = gc_block_live_lines(db);
+    int bucket = live == 0 ? 0 : live <= 32 ? 1 : live <= 64 ? 2 : live <= 96 ? 3 : live < LINES_PER_BLOCK ? 4 : 5;
+    gc_heap.ctr.def.blocks++;
+    gc_heap.ctr.def.live_lines += (uint64_t)live;
+    live_lines_this += (uint64_t)live;
+    gc_heap.ctr.def.hist[bucket]++;
+    if (live > 0 && live < LINES_PER_BLOCK) {
+      gc_heap.ctr.def.wasted += (uint64_t)(LINES_PER_BLOCK - live) * LINE_SIZE;
+    }
+  }
+  if (allow_move && gc_heap.set.defrag && !gc_heap.sticky) {
+    gc_defrag_evacuate(live_lines_this);
+    gc_proof_anchors_forward();
+  }
+  if (gc_heap.set.verify && gc_heap.def_release.n) {
+    gc_verify_defrag();
+  }
+  gc_defrag_release();
+  gc_rem_full_scrub();
+  gc_sweep_large();
+  gc_filter_blocks(&gc_heap.space[SPACE_MATURE].list, gc_heap.keep_young ? gc_keep_young_or_live : gc_keep_if_live);
+  gc_sticky_full_end();
+  if (gc_heap.keep_young) {
+    avant_nursery_held = keep_held;
+    gc_heap.ctr.sticky.keeps++;
+    gc_heap.ctr.sticky.keep_bytes += gc_heap.keep_young_live;
+  }
+  young_cap_settle();
+  gc_heap.mature_since_full = 0;
+  gc_heap.promoted_since_full = 0;
+  gc_heap.retain_hist[gc_heap.retain_at++ % RETAIN_CYCLES] =
+      gc_heap.cycle_peak > gc_heap.heap_bytes ? gc_heap.cycle_peak - gc_heap.heap_bytes : 0;
+  gc_heap.cycle_peak = gc_heap.heap_bytes;
+  gc_heap_return(gc_heap.live);
+  if (why == GC_WHY_LIMIT && gc_heap.set.heap_max) {
+    limit_progress_check();
+  }
+  gc_proof_full_end();
+  if (gc_heap.keep_full) {
+    gc_proof_break(PROOF_REF_LOST);
+    gc_heap.keep_full = 0;
+  }
+  gc_heap.sticky = 0;
+  gc_heap.keep_young = 0;
+  gc_heap.keep_young_live = 0;
+  gc_heap.keep_large = 0;
+}
+
+/* Post-collection bookkeeping: full trigger update, optional trace, stats,
+ * side-array trim, quarantine seal, and world resume. */
+static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, int resume) {
+  uint64_t dt;
   if (full) {
-    /* The full trigger: max(4 MiB, (F - 1) * scanned live + plain large
-     * live / PLAIN_LARGE_DIV), F = 2, uncapped (avant_gc_internal.h). */
     uint64_t plain = gc_heap.plain_large_live < gc_heap.live ? gc_heap.plain_large_live : gc_heap.live;
 #ifdef AVANT_GC_TUNE
     uint64_t next = gc_tune.full_pct * (gc_heap.live - plain) / 100 + plain / gc_tune.plain_div;
@@ -1047,24 +872,22 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
   }
 #ifdef AVANT_GC_TUNE
   if (gc_tune.trace) {
-    /* AVANT_GC_TUNE_TRACE=1: one line a collection on stderr. */
-    static uint64_t t0;
+    static uint64_t t0_trace;
     uint64_t t = now_ns();
-    if (!t0) {
-      t0 = t;
-    }
     unsigned long long vm = 0, rss = 0;
-    {
-      FILE *f = fopen("/proc/self/statm", "r");
-      if (f) {
-        if (fscanf(f, "%llu %llu", &vm, &rss) != 2) {
-          rss = 0;
-        }
-        fclose(f);
+    FILE *f;
+    if (!t0_trace) {
+      t0_trace = t;
+    }
+    f = fopen("/proc/self/statm", "r");
+    if (f) {
+      if (fscanf(f, "%llu %llu", &vm, &rss) != 2) {
+        rss = 0;
       }
+      fclose(f);
     }
     fprintf(stderr, "avant gc trace: ms=%llu %s why=%d budget=%llu mature_since=%llu trigger=%llu live=%llu mature=%llu large=%llu young_large=%llu held=%llu free_res=%llu free_other=%llu clock=%llu rss=%llu spare=%llu\n",
-            (unsigned long long)((t - t0) / 1000000), full ? "full" : "young", (int)why,
+            (unsigned long long)((t - t0_trace) / 1000000), full ? "full" : "young", (int)why,
             (unsigned long long)avant_young_bytes, (unsigned long long)gc_heap.mature_since_full,
             (unsigned long long)gc_heap.full_trigger, (unsigned long long)gc_heap.live,
             (unsigned long long)gc_heap.space[SPACE_MATURE].bytes, (unsigned long long)gc_heap.large_bytes,
@@ -1089,18 +912,15 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
   if (gc_heap.live > gc_heap.ctr.peak_live) {
     gc_heap.ctr.peak_live = gc_heap.live;
   }
-  {
-    uint64_t dt = now_ns() - t0;
-    if (full) {
-      gc_heap.ctr.pause.full_ns += dt;
-    } else {
-      gc_heap.ctr.pause.young_ns += dt;
-    }
-    if (dt > gc_heap.ctr.pause.max_ns) {
-      gc_heap.ctr.pause.max_ns = dt;
-    }
+  dt = now_ns() - t0;
+  if (full) {
+    gc_heap.ctr.pause.full_ns += dt;
+  } else {
+    gc_heap.ctr.pause.young_ns += dt;
   }
-  /* The side arrays give back the pages no recent collection used. */
+  if (dt > gc_heap.ctr.pause.max_ns) {
+    gc_heap.ctr.pause.max_ns = dt;
+  }
   gc_side_settle(full);
   if (gc_heap.quarantine) {
     gc_quarantine_seal();
@@ -1109,6 +929,63 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
   if (resume) {
     gc_resume_world();
   }
+}
+
+void gc_collect(GcKind kind, int allow_move, GcWhy why) {
+  int full = kind == GC_FULL;
+  int complete = 0;
+  int resume = 0;
+  uint64_t t0;
+  GcProofWhy proof = PROOF_INTACT;
+  gc_alloc_sync();
+  if (gc_thread.collecting) {
+    gc_die("GC reentered");
+  }
+  if (gc_thread.nogc && gc_heap.set.verify) {
+    (void)region_refuses();
+  }
+  if (!full && !allow_move) {
+    gc_die("a young collection always moves");
+  }
+  if (!gc_acquire_world(why, &resume)) {
+    return;
+  }
+  if (gc_heap.tenure_on && (why == GC_WHY_EXPLICIT || why == GC_WHY_LIMIT)) {
+    gc_heap.tenure_on = 0;
+  }
+  t0 = now_ns();
+  gc_thread.collecting = 1;
+  avant_g_stats.collections++;
+  gc_rem_merge_all();
+  if (full && allow_move && gc_decide_proof(why, &full, &complete, &proof)) {
+    avant_g_stats.collections--;
+    gc_thread.collecting = 0;
+    if (resume) {
+      gc_resume_world();
+    }
+    return;
+  }
+  if (full) {
+    count_full_why(why);
+  }
+  if (gc_heap.set.verify) {
+    gc_verify_pre_collect(full, complete, proof);
+  }
+  if (full && !gc_heap.sticky) {
+    gc_proof_full_begin();
+  }
+  gc_heap.young_clock += avant_nursery_held > gc_heap.young_carried
+                              ? avant_nursery_held - gc_heap.young_carried
+                              : 0;
+  gc_heap.live = 0;
+  gc_heap.work_n = 0;
+  gc_alloc_stop_all();
+  if (!full) {
+    gc_collect_young_phase(why, complete);
+  } else {
+    gc_collect_full_phase(why, allow_move);
+  }
+  gc_collect_finish(full, complete, why, t0, resume);
 }
 
 void gc_maybe_collect(void) {
