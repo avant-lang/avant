@@ -262,6 +262,23 @@ ld -r -o "$out/avant_zlib.o" "$out/avant_zlib_own.o" "$zl_out"/*.o
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_zlib.o"
 rm -rf "$zl_out" "$out/avant_zlib_own.o"
 
+# SQLite amalgamation, vendored at the pin in third_party/sqlite/PIN:
+# compiled with SQLITE_THREADSAFE=1 and SQLITE_OMIT_LOAD_EXTENSION=1,
+# folded into avant_sqlite.o with only avant_* symbols global.
+sq="$root/third_party/sqlite"
+sq_obj="$out/sqlite3_amalg.o"
+if [ ! -f "$sq_obj" ] || [ "$sq/sqlite3.c" -nt "$sq_obj" ]; then
+  "$cc" -c -O2 -pthread -fno-omit-frame-pointer $harden \
+    -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
+    -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+    -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare \
+    -I"$sq" -o "$sq_obj" "$sq/sqlite3.c"
+fi
+"$cc" -c $cflags -I"$sq" -o "$out/avant_sqlite_own.o" "$root/avant_sqlite.c"
+ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
+rm -f "$out/avant_sqlite_own.o"
+
 # PCRE2, vendored at the pin in third_party/pcre2/PIN: the 8-bit
 # library with JIT, configured as the system library std.regex linked
 # before (third_party/pcre2/src/config.h). It folds into avant_re.o, the one
