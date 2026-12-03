@@ -402,10 +402,15 @@ static int pin_locked(void *payload) {
       }
     }
   }
-  PinEnt *e = (PinEnt *)malloc(sizeof(PinEnt));
-  if (!e) {
-    pthread_mutex_unlock(&gc_heap.world);
-    gc_stop("out of memory");
+  PinEnt *e = gc_heap.pin_free;
+  if (e) {
+    gc_heap.pin_free = e->next;
+  } else {
+    e = (PinEnt *)malloc(sizeof(PinEnt));
+    if (!e) {
+      pthread_mutex_unlock(&gc_heap.world);
+      gc_stop("out of memory");
+    }
   }
   gc_hdr_or(h, AVANT_FLAG_PINNED);
   e->payload = payload;
@@ -435,7 +440,8 @@ static void unpin_locked(void *payload) {
       }
       PinEnt *dead = *pp;
       *pp = dead->next;
-      free(dead);
+      dead->next = gc_heap.pin_free;
+      gc_heap.pin_free = dead;
       break;
     }
     pp = &(*pp)->next;
@@ -453,6 +459,10 @@ void avant_pin(void *payload) {
     return;
   }
   gc_alloc_sync();
+  if (__builtin_expect(atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0, 1)) {
+    (void)pin_locked(payload);
+    return;
+  }
   pthread_mutex_lock(&gc_heap.world);
   (void)pin_locked(payload);
   pthread_mutex_unlock(&gc_heap.world);
@@ -470,6 +480,10 @@ avant_int avant_pin_count(void) {
 
 void avant_unpin(void *payload) {
   if (!payload) {
+    return;
+  }
+  if (__builtin_expect(atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0, 1)) {
+    unpin_locked(payload);
     return;
   }
   pthread_mutex_lock(&gc_heap.world);

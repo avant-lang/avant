@@ -151,7 +151,7 @@ static void print_los(StatsLine *l) {
   AvantHeader *h;
   uint64_t now = 0;
   uint64_t now_bytes = 0;
-  uint64_t spare_bytes = gc_heap.los_spare ? (uint64_t)gc_large_bytes(gc_heap.los_spare) : 0;
+  uint64_t spare_bytes = gc_los_spare_total_bytes();
   gc_large_iter_init(&it);
   while ((h = gc_large_next(&it))) {
     now++;

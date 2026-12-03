@@ -894,7 +894,7 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
             (unsigned long long)gc_heap.young_large, (unsigned long long)avant_nursery_held,
             (unsigned long long)gc_heap.free_resident, (unsigned long long)gc_heap.free_resident_other,
             (unsigned long long)gc_heap.return_clock, rss * 4096ull,
-            (unsigned long long)(gc_heap.los_spare ? gc_heap.los_spare->size : 0));
+            (unsigned long long)gc_los_spare_total_bytes());
   }
 #endif
   if (full || complete) {
