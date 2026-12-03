@@ -2971,7 +2971,7 @@ pub class Parser {
   // Reported with the parentheses that fix it, and parsed as the
   // literal, so the block after it is read as written.
   pub fn misplaced_literal_ahead(name: String): Bool {
-    if self.allow_struct_lit || name.size == 0 || name[0] < 65 || name[0] > 90 || !self.struct_literal_ahead() {
+    if self.allow_struct_lit || name.size == 0 || name[0] < 65 || name[0] > 90 || !self.struct_literal_ahead(name) {
       return false
     }
     i = self.index + 1
@@ -3268,7 +3268,7 @@ pub class Parser {
               call.bare_name = field.loc
               cur = call
             } else if self.allow_struct_lit {
-              if self.struct_literal_ahead() {
+              if self.struct_literal_ahead(field.value) {
                 cur = parse_struct_literal(field, qual_of(cur))
               } else {
                 fa = Expr.new(ex_field, at)
@@ -3537,7 +3537,7 @@ pub class Parser {
     false
   }
 
-  pub fn struct_literal_ahead: Bool {
+  pub fn struct_literal_ahead(type_name: String): Bool {
     if self.current().kind != tk_l_brace {
       return false
     }
@@ -3567,7 +3567,16 @@ pub class Parser {
     if i >= self.tokens.size {
       return false
     }
-    self.tokens[i].kind == tk_colon
+    k = self.tokens[i].kind
+    if k == tk_colon {
+      return true
+    }
+    // Field punning (`Point { x, y }` or `Point { x }`): only after an
+    // uppercase type name so `foo { x }` remains a trailing block.
+    if (k == tk_comma || k == tk_r_brace) && type_name.size > 0 && type_name[0] >= 65 && type_name[0] <= 90 {
+      return true
+    }
+    false
   }
 
   pub fn parse_maybe_type_app(tok: Token, qual: String): Expr? {
@@ -3635,7 +3644,7 @@ pub class Parser {
     }
     if ahead.kind == tk_l_brace && self.allow_struct_lit {
       self.skip_newlines()
-      if self.struct_literal_ahead() {
+      if self.struct_literal_ahead(tok.value) {
         e = parse_struct_literal(tok, qual)
         e.type_args = args
         return e
@@ -3672,7 +3681,7 @@ pub class Parser {
       }
       return parse_call(tok)
     }
-    if self.allow_struct_lit && self.struct_literal_ahead() {
+    if self.allow_struct_lit && self.struct_literal_ahead(tok.value) {
       return parse_struct_literal(tok, "")
     }
     if misplaced_literal_ahead(tok.value) {
@@ -3976,9 +3985,14 @@ pub class Parser {
         break
       }
       field = expect(tk_ident)
-      expect(tk_colon)
-      self.skip_newlines()
-      value = self.parse_expr()
+      value = if match_tok(tk_colon) {
+        self.skip_newlines()
+        self.parse_expr()
+      } else {
+        id = Expr.new(ex_name, field.loc)
+        id.ident = field.value
+        id
+      }
       e.field_names.push(field.value)
       e.field_exprs.push(value)
       self.skip_newlines()

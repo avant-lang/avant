@@ -1,0 +1,61 @@
+import std.testing
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+struct Solo {
+  value: Int
+}
+
+struct Box(T) {
+  item: T
+  label: String
+}
+
+fn make_point(x: Int, y: Int): Point {
+  Point { x, y }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("struct literal field punning", () {
+    x = 10
+    y = 20
+    p = Point { x, y }
+    t.check_eq(p.x, 10, "p.x")
+    t.check_eq(p.y, 20, "p.y")
+
+    p2 = make_point(3, 4)
+    t.check_eq(p2.x, 3, "p2.x")
+    t.check_eq(p2.y, 4, "p2.y")
+
+    // Single-field punning
+    value = 42
+    s = Solo { value }
+    t.check_eq(s.value, 42, "solo value")
+
+    // Mixed punning and explicit fields + trailing comma
+    p3 = Point { x, y: 99, }
+    t.check_eq(p3.x, 10, "p3.x")
+    t.check_eq(p3.y, 99, "p3.y")
+
+    p4 = Point { x: 7, y }
+    t.check_eq(p4.x, 7, "p4.x")
+    t.check_eq(p4.y, 20, "p4.y")
+
+    // Generic struct literal with punning
+    item = 123
+    label = "ok"
+    b = Box(Int) { item, label }
+    t.check_eq(b.item, 123, "box item")
+    t.check_eq(b.label, "ok", "box label")
+
+    // Parenthesized in condition
+    t.check(p == (Point { x, y }), "eq punned")
+  })
+
+  t.finish()
+}
