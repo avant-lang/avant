@@ -102,14 +102,35 @@ pub fn open(path: String): Reader | IoError {
   Reader.new(path, h)
 }
 
-// Whether a file or a directory is there.
+// Whether a file or a directory is there (false when missing or when stat fails;
+// use try_exists to distinguish permission/I/O errors from absence).
 pub fn exists(path: String): Bool {
-  file_exists(path)
+  fs_sys.avant_sys_is_dir(path) > 0
 }
 
-// Whether path names a directory.
+// Whether a file or a directory is there, or IoError when stat fails
+// (for example EACCES, ELOOP, ENAMETOOLONG, EIO).
+pub fn try_exists(path: String): Bool | IoError {
+  r = fs_sys.avant_sys_is_dir(path)
+  if r < 0 {
+    return IoError.new("stat", path, fs_sys.avant_sys_more_errno())
+  }
+  r > 0
+}
+
+// Whether path names a directory (false when missing, not a directory, or when
+// stat fails; use try_is_dir to surface stat errors).
 pub fn is_dir(path: String): Bool {
   fs_sys.avant_sys_is_dir(path) == 1
+}
+
+// Whether path names a directory, or IoError when stat fails.
+pub fn try_is_dir(path: String): Bool | IoError {
+  r = fs_sys.avant_sys_is_dir(path)
+  if r < 0 {
+    return IoError.new("stat", path, fs_sys.avant_sys_more_errno())
+  }
+  r == 1
 }
 
 // The size in bytes.

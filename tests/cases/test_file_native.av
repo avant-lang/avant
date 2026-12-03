@@ -32,10 +32,42 @@ fn test_file_native(c: Checks, compiler: String, root: String, dir: String) {
   c.eq_str(fs.read("${dir}/fifo.err") ?? "", "", "fifo: no stderr")
 }
 
+fn test_fs_try_stat(c: Checks, dir: String) {
+  fpath = "${dir}/stat_file.txt"
+  _ = fs.write(fpath, "ok")
+  c.expect((fs.try_exists(fpath) ?? false) == true, "try_exists: existing file is true")
+  c.expect((fs.try_is_dir(fpath) ?? true) == false, "try_is_dir: existing file is false")
+  c.expect((fs.try_exists(dir) ?? false) == true, "try_exists: existing dir is true")
+  c.expect((fs.try_is_dir(dir) ?? false) == true, "try_is_dir: existing dir is true")
+  missing = "${dir}/does_not_exist_12345"
+  c.expect((fs.try_exists(missing) ?? true) == false, "try_exists: missing path is false")
+  c.expect((fs.try_is_dir(missing) ?? true) == false, "try_is_dir: missing path is false")
+  // A component longer than NAME_MAX triggers ENAMETOOLONG (an IoError, not false).
+  seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  long_name = "${seg}${seg}${seg}${seg}${seg}${seg}${seg}${seg}${seg}"
+  too_long = "${dir}/${long_name}"
+  got_exists_err = false
+  if _ = fs.try_exists(too_long) {
+  } else _ {
+    got_exists_err = true
+  }
+  c.expect(got_exists_err, "try_exists: ENAMETOOLONG returns IoError")
+  got_dir_err = false
+  if _ = fs.try_is_dir(too_long) {
+  } else _ {
+    got_dir_err = true
+  }
+  c.expect(got_dir_err, "try_is_dir: ENAMETOOLONG returns IoError")
+  c.expect(!fs.exists(too_long), "exists: ENAMETOOLONG returns false")
+  c.expect(!fs.is_dir(too_long), "is_dir: ENAMETOOLONG returns false")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_file_native.av")
+  dir = scratch_dir()
+  test_fs_try_stat(c, dir)
   if compiler = process.env("AVANT_COMPILER") {
-    test_file_native(c, compiler, avant_test_root(), scratch_dir())
+    test_file_native(c, compiler, avant_test_root(), dir)
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

@@ -3891,6 +3891,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
         pthread_mutex_unlock(&g_reply_mu);
         conn->reply = req.reply;
         us_socket_timeout(0, s, 0);
+        us_socket_long_timeout(0, s, 0);
         off += total;
         conn->sent_continue = 0;
         conn->corking = 0;

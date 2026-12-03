@@ -142,9 +142,23 @@ void avant_sys_close(avant_int handle) {
 /* ---- File-system basics (dir_exists, dir_make, file_delete, file_size,
  * dir_walk). Each sets avant_sys_more_errno(). */
 
+/* 1: exists and is a directory; 2: exists and is not a directory;
+ * 0: does not exist (ENOENT/ENOTDIR); -1: stat failed (g_sys_errno set). */
 avant_int avant_sys_is_dir(const char *path) {
   struct stat st;
-  return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode) ? 1 : 0;
+  if (!path || path[0] == '\0') {
+    g_sys_errno = ENOENT;
+    return 0;
+  }
+  if (stat(path, &st) != 0) {
+    int e = errno;
+    if (e == ENOENT || e == ENOTDIR) {
+      return 0;
+    }
+    g_sys_errno = e;
+    return -1;
+  }
+  return S_ISDIR(st.st_mode) ? 1 : 2;
 }
 
 /* The directory and its missing parents, mode 0777 under the umask; a
