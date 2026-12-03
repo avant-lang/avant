@@ -375,6 +375,20 @@ char *avant_str_slice(const char *s, avant_int start, avant_int stop) {
   return str_part(s, i, len);
 }
 
+/* Sited hot-path slice: sets trap site only on the cold out-of-range branch. */
+/* gc-lint: holds nothing (str_part roots what it holds; nothing is read after it). */
+char *avant_str_slice_at(const char *s, avant_int start, avant_int stop, int32_t site) {
+  if (!s) {
+    s = AVANT_STR_EMPTY;
+  }
+  size_t n = avant_str_n(s);
+  if (__builtin_expect(start < 0 || stop < start || (size_t)stop > n, 0)) {
+    avant_trap_set_site(site);
+    avant_trap_slice(start, stop, (avant_int)n);
+  }
+  return str_part(s, (size_t)start, (size_t)(stop - start));
+}
+
 /* An integer's text, its digits two at a time (avant_fmt.h's
  * avant_fmt_u64), at the end of buf: printf's parsing of "%lld" cost more
  * than the digits. Returns the start; the text runs to end. */
@@ -1699,13 +1713,6 @@ char *avant_str_join(void *arr, const char *sep) {
 }
 
 /* Sited wrappers for trappable string/bytes operations. */
-char *avant_str_slice_at(const char *s, avant_int start, avant_int stop, int32_t site) {
-  avant_trap_set_site(site);
-  char *r = avant_str_slice(s, start, stop);
-  avant_trap_clear_site();
-  return r;
-}
-
 /* gc-lint: holds nothing (returns callee result directly). */
 char *avant_str_repeat_byte_at(avant_int b, avant_int n, int32_t site) {
   avant_trap_set_site(site);
