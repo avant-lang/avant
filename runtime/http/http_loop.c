@@ -170,6 +170,10 @@ static void srv_teardown(AvantHttpServer *srv) {
     loop_teardown(&srv->loops[i]);
   }
   free(srv->loops);
+  if (srv->unix_path) {
+    unlink(srv->unix_path);
+    free(srv->unix_path);
+  }
   free(srv);
 }
 
@@ -199,8 +203,13 @@ static int loop_create(AvantHttpServer *srv, HttpLoop *hl, const char *host,
   us_socket_context_on_timeout(0, hl->ctx, srv_on_timeout);
   us_socket_context_on_long_timeout(0, hl->ctx, srv_on_timeout);
   us_socket_context_on_end(0, hl->ctx, srv_on_end);
-  hl->listen = us_socket_context_listen(0, hl->ctx, host, (int)port, 0,
-                                        (int)sizeof(ConnNode));
+  if (port < 0) {
+    hl->listen = us_socket_context_listen_unix(0, hl->ctx, host, 0,
+                                               (int)sizeof(ConnNode));
+  } else {
+    hl->listen = us_socket_context_listen(0, hl->ctx, host, (int)port, 0,
+                                          (int)sizeof(ConnNode));
+  }
   if (!hl->listen) {
     return 1;
   }
@@ -348,6 +357,109 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
   listen_reg_add(host, srv->port, srv);
   srv_live_add(srv);
   return srv;
+}
+
+void *avant_http_listen_unix(const char *path, avant_int max_body,
+                             avant_int max_message) {
+  AvantHttpServer *srv;
+  set_status(0);
+  if (!path || !path[0] || max_body > INT32_MAX || max_message > INT32_MAX) {
+    set_status(1);
+    return NULL;
+  }
+  srv = (AvantHttpServer *)calloc(1, sizeof(AvantHttpServer));
+  if (!srv) {
+    set_status(4);
+    return NULL;
+  }
+  srv->max_body = (int32_t)max_body;
+  srv->max_message = max_message > 0 ? (int32_t)max_message : 1048576;
+  idle_limit(HTTP_IDLE_TIMEOUT_MS, &srv->idle_secs, &srv->idle_mins);
+  idle_limit(HTTP_IDLE_TIMEOUT_MS, &srv->ws_idle_secs, &srv->ws_idle_mins);
+  srv->ws_write_chunk = http_ws_write_chunk();
+  srv->head_ms = HTTP_HEAD_TIMEOUT_MS;
+  srv->rate = HTTP_MIN_RATE;
+  srv->grace_ms = HTTP_RATE_GRACE_MS;
+  srv->body_budget = HTTP_BODY_BUDGET;
+  srv->mem_ceiling = -1;
+  srv->max_conns = HTTP_MAX_CONNS;
+  srv->shutdown_ms = HTTP_SHUTDOWN_MS;
+  srv->reply_ms = HTTP_REPLY_MS;
+  srv->loops = (HttpLoop *)calloc(1, sizeof(HttpLoop));
+  if (!srv->loops) {
+    free(srv);
+    set_status(4);
+    return NULL;
+  }
+  srv->nloops = 1;
+  unlink(path);
+  if (loop_create(srv, &srv->loops[0], path, -1) != 0) {
+    srv_teardown(srv);
+    set_status(1);
+    return NULL;
+  }
+  srv->unix_path = strdup(path);
+  srv->port = 0;
+  srv_live_add(srv);
+  return srv;
+}
+
+static volatile sig_atomic_t g_prefork_stop = 0;
+
+static void prefork_sig_handler(int sig) {
+  (void)sig;
+  g_prefork_stop = 1;
+}
+
+void avant_http_prefork_arm_signals(void) {
+  struct sigaction sa;
+  g_prefork_stop = 0;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = prefork_sig_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; /* no SA_RESTART so waitpid wakes on SIGTERM/SIGINT */
+  sigaction(SIGTERM, &sa, NULL);
+  sigaction(SIGINT, &sa, NULL);
+}
+
+avant_int avant_http_prefork_stopped(void) {
+  return g_prefork_stop ? 1 : 0;
+}
+
+avant_int avant_http_fork_worker(void) {
+  fflush(stdout);
+  fflush(stderr);
+  return (avant_int)fork();
+}
+
+avant_int avant_http_wait_any(int32_t *out_status) {
+  int st = 0;
+  pid_t p = waitpid(-1, &st, 0);
+  if (out_status) {
+    if (p > 0) {
+      if (WIFEXITED(st)) {
+        *out_status = (int32_t)WEXITSTATUS(st);
+      } else if (WIFSIGNALED(st)) {
+        *out_status = -(int32_t)WTERMSIG(st);
+      } else {
+        *out_status = 1;
+      }
+    } else {
+      *out_status = 0;
+    }
+  }
+  return (avant_int)p;
+}
+
+avant_int avant_http_kill_worker(avant_int pid, avant_int sig) {
+  if (pid <= 0) {
+    return -1;
+  }
+  return (avant_int)kill((pid_t)pid, (int)sig);
+}
+
+void avant_http_exit_worker(avant_int code) {
+  _exit((int)code);
 }
 
 avant_int avant_http_closer_id(void *srvp) {

@@ -1,0 +1,64 @@
+import std.testing
+import std.http
+import std.fs
+import std.sync
+
+fn main: Int {
+  t = testing.Test.new()
+
+  // Pre-fork must run before any thread pool starts (POSIX fork rule).
+  t.test("http.serve_workers restarts crashed worker", () {
+    dir = t.temp_dir()
+    marker = "${dir}/crashed_once"
+    restarts = http.serve_workers(2, (wid: Int) {
+      if wid == 0 && !fs.exists(marker) {
+        _ = fs.write(marker, "1")
+        exit(1)
+      }
+      _ = fs.write("${dir}/ok_${wid}", "done")
+    }, max_restarts: 2)
+    t.check_eq(restarts, 1, "supervisor respawned crashed worker once")
+    t.check(fs.exists("${dir}/ok_0"), "respawned worker 0 completed")
+    t.check(fs.exists("${dir}/ok_1"), "worker 1 completed")
+    nil
+  })
+
+  t.test("http.listen_unix and get_unix / request_unix", () {
+    dir = t.temp_dir()
+    sock = "${dir}/app.sock"
+    if srv = http.listen_unix(sock) {
+      closer = srv.closer()
+      srv.get("/hello", (req) {
+        http.Response.text("hi from unix")
+      })
+      srv.post("/echo", (req) {
+        http.Response.text("echo:${req.body_text() ?? ""}")
+      })
+      ch = sync.Channel(String).new(4)
+      h = spawn {
+        if resp = http.get_unix(sock, "/hello") {
+          _ = ch.send("${resp.status}:${resp.body_text() ?? ""}")
+        } else {
+          _ = ch.send("ERR1")
+        }
+        if resp = http.request_unix(sock, "POST", "/echo", "payload") {
+          _ = ch.send("${resp.status}:${resp.body_text() ?? ""}")
+        } else {
+          _ = ch.send("ERR2")
+        }
+        closer.close()
+        0
+      }
+      srv.serve()
+      _ = h.join()
+      t.check_eq(ch.recv() ?? "", "200:hi from unix", "unix GET")
+      t.check_eq(ch.recv() ?? "", "200:echo:payload", "unix POST")
+      t.check(!fs.exists(sock), "unix socket unlinked on close")
+    } else {
+      t.check(false, "listen_unix failed")
+    }
+    nil
+  })
+
+  t.finish()
+}

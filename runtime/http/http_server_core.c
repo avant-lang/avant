@@ -274,6 +274,7 @@ struct AvantHttpServer {
   struct HttpRouteKey *routes;
   int nroutes;
   int routes_cap;
+  char *unix_path;
 };
 
 typedef struct HttpRouteKey {
