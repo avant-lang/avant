@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -195,10 +196,18 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     return -1;
   }
   if (host && host[0]) {
-    SSL_set_tlsext_host_name(ssl, host);
+    struct in_addr v4;
+    struct in6_addr v6;
+    int is_ip = (inet_pton(AF_INET, host, &v4) == 1) || (inet_pton(AF_INET6, host, &v6) == 1);
+    if (!is_ip) {
+      SSL_set_tlsext_host_name(ssl, host);
+    }
     if (!insecure) {
-      if (SSL_set1_host(ssl, host) != 1) {
-        set_err_openssl("SSL_set1_host failed");
+      int ok = is_ip
+        ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host)
+        : SSL_set1_host(ssl, host);
+      if (ok != 1) {
+        set_err_openssl(is_ip ? "X509_VERIFY_PARAM_set1_ip_asc failed" : "SSL_set1_host failed");
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         return -1;
@@ -206,6 +215,7 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     }
   }
   SSL_set_fd(ssl, c->fd);
+  ERR_clear_error();
   if (SSL_connect(ssl) != 1) {
     set_err_openssl("TLS handshake failed");
     SSL_free(ssl);
@@ -322,6 +332,7 @@ void *avant_ssl_accept(void *listener_ptr) {
     return NULL;
   }
   SSL_set_fd(ssl, cfd);
+  ERR_clear_error();
   if (SSL_accept(ssl) != 1) {
     set_err_openssl("TLS accept handshake failed");
     SSL_free(ssl);
@@ -423,6 +434,7 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
     return -1;
   }
   SSL_set_fd(ssl, c->fd);
+  ERR_clear_error();
   if (SSL_accept(ssl) != 1) {
     set_err_openssl("TLS server STARTTLS handshake failed");
     SSL_free(ssl);
@@ -455,6 +467,7 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
     ssize_t w;
     if (c->is_tls) {
       int chunk = (n - sent > 65536) ? 65536 : (int)(n - sent);
+      ERR_clear_error();
       w = (ssize_t)SSL_write(c->ssl, p + sent, chunk);
       if (w <= 0) {
         set_err_openssl("TLS write failed");
@@ -506,6 +519,7 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   avant_gc_native_begin();
   ssize_t got = 0;
   if (c->is_tls) {
+    ERR_clear_error();
     got = (ssize_t)SSL_read(c->ssl, buf, (int)want);
     if (got < 0) {
       int err = SSL_get_error(c->ssl, (int)got);
@@ -550,4 +564,64 @@ int32_t avant_ssl_take_status(void) {
 
 char *avant_ssl_last_err(void) {
   return avant_str_from_c_nul(g_ssl_err);
+}
+
+int32_t avant_ssl_set_timeouts(void *conn_ptr, int32_t read_ms, int32_t write_ms) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  g_ssl_err[0] = 0;
+  if (!c || c->fd < 0) {
+    set_err("connection is closed");
+    return -1;
+  }
+  if (read_ms >= 0) {
+    struct timeval tv;
+    tv.tv_sec = read_ms / 1000;
+    tv.tv_usec = (read_ms % 1000) * 1000;
+    if (setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+      set_err(strerror(errno));
+      return -1;
+    }
+  }
+  if (write_ms >= 0) {
+    struct timeval tv;
+    tv.tv_sec = write_ms / 1000;
+    tv.tv_usec = (write_ms % 1000) * 1000;
+    if (setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+      set_err(strerror(errno));
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* RFC 6455 Sec-WebSocket-Accept: base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")). */
+char *avant_ssl_ws_accept_key(const char *client_key) {
+  static const char guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  size_t klen = 0;
+  const char *kp = avant_str_bytes(client_key, &klen);
+  size_t total = klen + (sizeof(guid) - 1);
+  char stack_in[128];
+  char *in = (total <= sizeof(stack_in)) ? stack_in : (char *)malloc(total);
+  if (!in) {
+    return avant_str_empty();
+  }
+  if (klen > 0) {
+    memcpy(in, kp, klen);
+  }
+  memcpy(in + klen, guid, sizeof(guid) - 1);
+  unsigned char sha[20];
+  unsigned int shalen = 0;
+  int ok = EVP_Digest(in, total, sha, &shalen, EVP_sha1(), NULL);
+  if (in != stack_in) {
+    free(in);
+  }
+  if (ok != 1 || shalen != 20) {
+    return avant_str_empty();
+  }
+  unsigned char b64[32];
+  int blen = EVP_EncodeBlock(b64, sha, 20);
+  if (blen <= 0) {
+    return avant_str_empty();
+  }
+  return avant_str_from_c((const char *)b64, (avant_int)blen);
 }
