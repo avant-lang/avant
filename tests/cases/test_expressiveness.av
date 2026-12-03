@@ -57,5 +57,74 @@ fn main: Int {
     t.check(p == (Point { x, y }), "eq punned")
   })
 
+  t.test("multi-line triple-quoted strings", () {
+    // Basic dedented multi-line string
+    s = """
+      hello
+      world
+      """
+    t.check_eq(s, "hello\nworld", "basic dedent")
+
+    // Extra relative indentation preserved
+    s2 = """
+      line1
+        indented
+      line3
+      """
+    t.check_eq(s2, "line1\n  indented\nline3", "relative indent")
+
+    // Blank line inside multi-line string
+    s3 = """
+      top
+
+      bottom
+      """
+    t.check_eq(s3, "top\n\nbottom", "blank line")
+
+    // Trailing newline via blank line before closing delimiter
+    s4 = """
+      hello
+
+      """
+    t.check_eq(s4, "hello\n", "trailing newline")
+
+    // Embedded single and double quotes without escaping
+    s5 = """
+      say "hi" and ""yo""
+      """
+    t.check_eq(s5, "say \"hi\" and \"\"yo\"\"", "embedded quotes")
+
+    // Interpolation with dedent
+    name = "Avant"
+    ver = 32
+    s6 = """
+      Hello ${name}!
+      Version: ${ver}
+      """
+    t.check_eq(s6, "Hello Avant!\nVersion: 32", "interpolation dedent")
+
+    // Interpolation at start of line and nested interpolation
+    s7 = """
+      ${name}
+        ${"nested ${ver}"}
+      """
+    t.check_eq(s7, "Avant\n  nested 32", "nested interpolation")
+
+    // Single-line triple-quoted string
+    s8 = """hello "world" """
+    t.check_eq(s8, "hello \"world\" ", "single line triple quote")
+
+    // Empty multi-line string
+    s9 = """
+      """
+    t.check_eq(s9, "", "empty multiline")
+
+    // Closing delimiter at column 0 preserves indentation
+    s10 = """
+      keep
+    """
+    t.check_eq(s10, "  keep", "closing indent less than body")
+  })
+
   t.finish()
 }
