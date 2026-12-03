@@ -9,6 +9,7 @@ The full measurements behind the four tables of the README's [Benchmarks](README
 - [HTTP and WebSocket servers](#http-and-websocket-servers)
 - [Reading these numbers](#reading-these-numbers)
 - [Garbage collector](#garbage-collector)
+- [Standard library (SQLite and TLS)](#standard-library-sqlite-and-tls)
 
 Each table names its machine and day (all on a server, AMD EPYC 7351P, with boost off). Every language is an optimized build; losses are printed as plainly as wins. Read [Reading these numbers](#reading-these-numbers) before quoting any.
 
@@ -340,3 +341,37 @@ A verdict is `leads` when Avant's slowest run is faster than Valk's fastest, `tr
 | 8 reverse links (added) | 23.3 (23.2–23.4) | 7.7 (7.6–7.8) | 315 (315–315) | 7.7 (7.6–7.7) | 19.1 (18.9–21.6) | 4.6 (4.4–4.6) | 0.07 | 0.99 | leads | 1.22 | 1.66 | trails |
 
 Avant is the `--release` row. Memory is the peak RSS of the process that ran the scenario (scenario 4's also ran 3). The verdicts are Table 2's, on time.
+
+## Standard library (SQLite and TLS)
+
+Two cross-language micro-suites (`bench/sqlite/run.sh` and `bench/tls/run.sh`) measure Avant's `std.sqlite` and `std.tls` bindings against equivalent implementations in C, Rust, Go and Crystal on the same machine (AMD EPYC 7351P, 2.4 GHz, boost off), 2026-12-03, median (minimum–maximum) of 5 runs per language. Toolchains: Avant 0.55.0 (`--release --cpu=v3`), Clang 21.1.8 (`-O3 -march=x86-64-v3`), rustc 1.93.1 (`-C opt-level=3 -C target-cpu=x86-64-v3`), Go 1.26.0, Crystal 1.21.1 (`--release --no-debug --mcpu=x86-64-v3`), OpenSSL 3.5.5.
+
+As with the library-backed rows of LangArena ([Reading these numbers](#reading-these-numbers)), most of the CPU time in both suites is spent inside SQLite or OpenSSL (or Go's `crypto/tls`). These tables measure how much overhead each language's binding, FFI transitions, blocking-call safepoints, and string/byte wrappers add on top of the underlying engine.
+
+### std.sqlite
+
+Every language links the same vendored SQLite 3.54.1 amalgamation (`runtime/build/sqlite3_amalg.o`, compiled with `-O3`) and produces the exact same checksum (`9581478676`) over five phases: 100,000 parameterized inserts in one transaction (`bulk`), 50,000 indexed point lookups (`lookup`), a 50,000-row range scan reading text, float, and blob columns (`scan`), 10,000 updates plus a rolled-back transaction (`upd`), and 2,000 inserts into a file-backed WAL database (`wal`). Time in ms, peak memory from `/usr/bin/time` (`ru_maxrss`); lower is better.
+
+| Language | Total (ms) | Bulk (ms) | Lookup (ms) | Scan (ms) | Update (ms) | WAL (ms) | Peak RSS (MB) | × C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| C (Clang) | **315** (312–316) | 155 (153–156) | **75** (74–76) | **42** (42–43) | **26** (26–27) | **14** (14–14) | **10.2** (10.1–10.2) | 1.00× |
+| Rust | 335 (335–336) | **153** (152–153) | 85 (84–86) | 55 (55–55) | **26** (26–26) | **14** (14–14) | 10.5 (10.4–10.5) | 1.06× |
+| Avant (`std.sqlite`) | 350 (348–354) | 159 (158–161) | 89 (88–90) | 56 (54–57) | 30 (30–30) | 15 (14–15) | 11.7 (11.6–11.7) | 1.11× |
+| Crystal | 376 (375–378) | 185 (183–186) | 88 (88–89) | 58 (57–59) | 27 (27–28) | 16 (15–16) | 11.5 (11.3–11.8) | 1.19× |
+| Go (CGO) | 668 (666–676) | 280 (280–284) | 156 (156–158) | 162 (162–163) | 38 (38–41) | 28 (28–35) | 16.5 (16.0–16.5) | 2.12× |
+
+Avant runs every SQLite call that can touch disk or locks (`open`, `exec`, `prepare`, `step`, `reset`, `close`) in blocking mode so concurrent tasks and GC safepoints never stall; across ~200,000 FFI calls that adds ~35 ms over raw C (+11%, within 4% of Rust) and avoids CGO's per-call boundary cost (Go is 2.12× C).
+
+### std.tls
+
+Avant, C, Rust and Crystal link the system OpenSSL 3.5.5 (`-lssl -lcrypto`); Go uses its pure-Go `crypto/tls` standard library. Each binary runs a self-contained loopback server and client over three phases using a freshly generated 2048-bit RSA certificate: 128 MiB bulk streaming transfer (`bulk`), 200 sequential TLS handshakes (`hs`), and 5,000 × 64-byte request/response echo round-trips (`echo`). Time in ms, peak memory from `/usr/bin/time` (`ru_maxrss`); lower is better.
+
+| Language | Total (ms) | 128 MiB bulk (ms) | 200 handshakes (ms) | 5,000 × 64 B echo (ms) | Peak RSS (MB) | × C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Avant (`std.tls`) | **1055** (1021–1082) | 193 (162–195) | **632** (631–651) | 223 (220–240) | 10.2 (10.1–11.0) | 0.99× |
+| C (Clang) | 1071 (1061–1102) | 210 (209–235) | 633 (629–647) | 215 (213–230) | **8.2** (7.9–8.3) | 1.00× |
+| Rust | 1071 (1043–1108) | 211 (147–257) | **632** (630–674) | 215 (213–228) | 8.8 (8.5–8.9) | 1.00× |
+| Go (`crypto/tls`) | 1105 (1089–1122) | **181** (171–200) | 764 (760–767) | **154** (154–159) | 12.3 (11.7–12.6) | 1.03× |
+| Crystal | 3230 (3211–3245) | 270 (268–278) | 2738 (2721–2743) | 205 (203–206) | 22.3 (22.2–31.4) | 3.02× |
+
+Avant, C and Rust all sit within noise of one another (~1,055–1,071 ms total, 632–633 ms for 200 RSA-2048 handshakes); Avant's echo phase is ~8 ms (+3.7%) over C due to per-read GC `Bytes` allocation. Go's `crypto/tls` leads on bulk throughput (181 ms) and small-packet echo (154 ms, no C boundary) while trailing OpenSSL on RSA handshakes (764 ms vs 632 ms). Crystal's `OpenSSL::SSL::Socket` spends 2,738 ms in the 200-handshake phase (creating a fresh SSL context/socket wrapper per connection).

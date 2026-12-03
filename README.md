@@ -192,6 +192,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [bounds](#bounds)
 - [Modules](#modules):
   - [import paths](#import-paths)
+  - [selective imports](#selective-imports)
   - [visibility](#visibility)
   - [name clashes](#name-clashes)
 - [Packages](#packages):
@@ -241,9 +242,12 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [std.json](#stdjson)
   - [std.regex](#stdregex)
   - [std.http](#stdhttp)
+  - [std.tls](#stdtls)
+  - [std.sqlite](#stdsqlite)
   - [std.zlib](#stdzlib)
   - [std.base64](#stdbase64)
   - [std.digest](#stddigest)
+  - [std.crypto](#stdcrypto)
   - [std.bits](#stdbits)
   - [std.time](#stdtime)
   - [std.random](#stdrandom)
@@ -526,7 +530,8 @@ From loosest to tightest binding; operators on one row associate left to right.
 - A class compares by identity (the same object) unless it defines `fn equals`.
 - An array equals another when the sizes are equal and the elements are, in order.
 - An optional equals another when both are `nil` or both hold equal values; it is never compared with `nil`: open it ([Opening an optional](#opening-an-optional)).
-- A `Hash`, a function and a union of several types have no `==`; take a union apart with [`switch`](#unions).
+- A union or recursive type alias compares equal when both values hold the same member type and those values compare equal (provided every member type has `==`); a `Hash` compares equal when both have the same size and every key maps to an equal value (including `Hash(K, V?)`).
+- A function value has no `==`.
 - `!=` is always `!(a == b)`.
 
 `<`, `<=`, `>` and `>=` order numbers and `String`s (byte by byte, a prefix first). A struct or a class that defines `fn compare(other: T): Int` (negative, zero or positive) gets `<`, `<=`, `>` and `>=` from it, and `sort`, `sorted`, `min` and `max` of its arrays use it, so its orders cannot disagree. `a.equals(b)` and `a.compare(b)` can be called as written too.
@@ -1287,7 +1292,7 @@ fn main {
 ```
 
 - The alias names itself in its own body, inside an `Array`'s element or a `Hash`'s value; the body is a union, so a value can end. It is one type by its name: a message shows `Json`, and a `pub` alias is the same type in every module that imports it.
-- It is a union like any other: built from its members' values, taken apart with `switch`, with no `==` and no printing of its own (switch on it and print the members).
+- It is a union like any other: built from its members' values, taken apart with `switch`, and compared with `==` (comparing tag and inner value recursively). Nested array and hash literals infer their inner element or value types from the alias (`a: Json = ["x": 1, "y": [true, "s"]]`), and [`json.decode` / `json.encode`](#stdjson) read and write recursive JSON-shaped aliases directly.
 - A `Hash` value may hold `nil` ([Key and value types](#key-and-value-types)), so an alias that recurses through a `Hash` may have a `Nil` member, as a JSON document's `null` does (`type AnyData = Nil | Bool | Int | String | Array(AnyData) | Hash(String, AnyData)`).
 - Two aliases that reach each other (`type P = Int | Array(Q)`, `type Q = String | Array(P)`) are refused: write the members in one alias.
 
@@ -1462,7 +1467,50 @@ fn main {
 - `"${expr}"` interpolates integers, floats, `Bool`s, strings, enums, [errors](#declaring-an-error) and unions of them ([Printing](#printing)). A `$` that is not followed by `{` is a dollar sign: `"it costs $5"`. The expression may hold a string that interpolates in turn: `"total: ${"${n} items"}"`.
 - Escapes: `\n`, `\t`, `\r`, `\\`, `\"`, `\$`, `\0`, `\xNN` (one byte, two hex digits; may make a string that is not UTF-8) and `\u{N}` (a code point, one to six hex digits, stored as UTF-8: `"caf\u{e9}"`). Any other escape is a compile error (no `\e`: write `\x1b`).
 - A raw string `r"..."` has no escapes and no interpolation: `r"C:\tmp"`.
-- A literal is one line: no multi-line or backtick strings. A byte is a [character literal](#literals), `'A'`, or its number, `65`.
+- A multi-line string is written with triple quotes `"""..."""`. A newline immediately after the opening `"""` is skipped, and the indentation of the closing `"""` is stripped from every line automatically; `${expr}` interpolation and standard escapes work as in single-line strings.
+- A byte is a [character literal](#literals), `'A'`, or its number, `65`.
+
+#### Multi-line strings
+
+```avant
+fn main {
+  banner = """
+    line one
+    line two
+    """
+  puts(banner)
+}
+```
+
+<!-- check: output -->
+```text
+line one
+line two
+```
+
+#### Interpolation and indentation in multi-line strings
+
+```avant
+fn main {
+  table = "users"
+  limit = 10
+  sql = """
+    SELECT id, name
+    FROM ${table}
+      WHERE active = 1
+    LIMIT ${limit}
+    """
+  puts(sql)
+}
+```
+
+<!-- check: output -->
+```text
+SELECT id, name
+FROM users
+  WHERE active = 1
+LIMIT 10
+```
 
 ### Bytes, not characters
 
@@ -1747,11 +1795,15 @@ A slice traps unless `0 <= a <= b <= size` (`avant runtime: slice 2..5 out of ra
 | `xs.min()`, `xs.max()` | `T?`: `nil` for an empty array |
 | `xs.sum()` | the total (numeric arrays); traps on overflow |
 | `xs.any (x) { ... }`, `xs.all (x) { ... }` | `Bool`, stopping at the first answer |
+| `xs.map (x) { ... }` | a new array of each element transformed by the lambda |
+| `xs.select (x) { ... }`, `xs.reject (x) { ... }` | a new array of elements for which the lambda returns `true` (`select`) or `false` (`reject`) |
+| `xs.reduce(init, (acc, x) { ... })` | fold all elements into one value starting from `init` |
+| `xs.flat_map (x) { ... }` | map each element to an array and concatenate the results into one flat array |
 | `xs.parallel (x) { ... }` | a new array, computed [in parallel](#parallel) |
 
 - The element order used by `sort`, `min` and `max` exists for integers, `Float64` (NaN after every number), `String` and `Bytes` (byte order); `sort` also orders `Bool` (`false` first), which has no `<` and so no `min` or `max` (`all` and `any` say it). Any other element type sorts with a comparator block. On floats, `min` is the smallest number (NaN only when every element is NaN) and `max` is NaN when any element is.
 - `xs.join(sep)` joins an `Array(String)` ([String operations](#string-operations)).
-- No `map`, `select` or `reduce` is built in yet: write a loop, or a three-line generic function ([Lambdas](#lambdas)).
+- `map`, `select`, `reject`, `reduce` and `flat_map` compile as inlined loops (no closure allocation), and also accept a function by name or variable (`xs.map(double)`).
 - `sort` and `sorted` are stable: elements neither of which comes before the other keep their order (with a lambda, one that says whether `a` comes strictly first, `a.x < b.x`, never `<=`).
 - A sort with a lambda (and `sort_by`) is a merge sort that takes the runs already in order as they are, a strictly descending run reversed: at most about n log2 n comparisons, n - 1 on input already in order or strictly descending, and a scratch of half the array, allocated only when two runs merge. A lambda that is no order (`a <= b`, an answer at random) leaves the elements in some order and never loses one. A comparator that removes elements of the array it sorts in place, through another name (a `pop` or a `clear`), stops the program after that comparison (`avant runtime: an element was removed from an Array while a sort with a comparator of it ran …`): a comparator only compares.
 - Those builtins (but `parallel`) take a function too, by its name or as a variable holding one: `xs.each(show)`, `xs.any(is_big)`, `xs.sort(by_age)` run the same loop with one call of it per element; a lambda written there is inlined instead.
@@ -1767,6 +1819,10 @@ fn main {
   puts(words.index_of("fig") ?? -1)           // => 1
   puts(words.any (w) { w.size > 5 })          // => true
   puts(words.max() ?? "")                       // => pear
+  nums = [1, 2, 3, 4, 5]
+  evens = nums.select (n) { n % 2 == 0 }
+  doubled = evens.map (n) { n * 2 }
+  puts(doubled.reduce(0, (acc, n) { acc + n }))  // => 12
 }
 ```
 
@@ -2019,7 +2075,7 @@ When in doubt, use a struct: it allocates nothing, and no other holder can chang
 
 ### Structs
 
-A struct literal names every field without a default, in any order; a copy is independent of the original.
+A struct literal names every field without a default, in any order; a copy is independent of the original. When a local variable or parameter has the same name as a field, you can omit `: value` (**field punning**): `Point { x, y }` is `Point { x: x, y: y }`, and mixes freely with explicit fields (`Point { x, y: 10 }`).
 
 A method's change to its struct receiver is the caller's (no `mutating` mark); a struct argument is a copy, so a change through a parameter stays in the callee. A struct reached through an index or a field is changed where it is stored: `xs[i].x = v`, `xs[i].scale(4)`, `xs[i].pos.x = v`, `obj.pos.x = v` and `obj.pos.scale(4)` change the element or the field, and so does the variable of `for p in xs` and the parameter of `xs.each (p) { ... }` ([For](#for)); `q = xs[i]` copies it. While a method that changes its receiver runs on an array's element, and the call may reach that array (an argument, a lambda or the receiver's own fields may lead to it), the array is frozen: a change of its size or order through any path (`push`, even with room, `pop`, `clear`, `reserve`, `sort`, `reverse`, `delete_if`, `insert`, `delete_at`, `concat`, `shuffle`) stops the program, naming the method call (`avant runtime: push on an array while Pos.grow, called on one of its elements, runs: …`), since the method's receiver is the element's place in the buffer. Element stores and reads through other paths, and reassigning the field or the variable that holds the array, stay allowed (the old array keeps the write). To change the array inside such a method, copy the element, call the method on the copy and store it back (`p = b.ps[i]; p.grow(b); b.ps[i] = p`). If the method starts a task that reads the array (`spawn { xs.size }`), a store to its receiver while that task runs stops the program (`avant runtime: a store to the receiver of Pos.tally, an element of an array a running task reads: …`, at the store), since it would change an element the task reads; before the task starts and after its join the stores pass. Cost: none for a call that cannot reach the array; otherwise two atomic operations a call, and in a program that spawns and has such a call, one runtime call per store through a struct method's receiver. A Hash gives its value as an optional copy (`h[k]` is `nil` when the key is absent), so `h[k].x = v` is a compile error: open it, change it and store it back (`if v = h[k] { v.x = 1; h[k] = v }`); the parameters of `h.each (k, v) { ... }` are copies too, and writing one is a compile error.
 
@@ -2117,6 +2173,26 @@ fn main {
 ```
 
 `Type { fields }` builds a struct only; a class is always built with `.new()`.
+
+#### Immutable classes (`const class`)
+
+A `const class` is a class whose fields can only be set in `initialize` and must hold immutable or shareable values (numbers, `Bool`, `String`, `Bytes`, other `const class`es, structs of those, or `Channel`/`Mutex`). Because its state never mutates after construction, it can be freely shared across `spawn`, `.parallel`, channels, and HTTP handlers with no copy and no lock.
+
+```avant
+const class Config {
+  pub host: String
+  pub port: Int
+
+  fn initialize(self.host, self.port) {
+  }
+}
+
+fn main {
+  cfg = Config.new("127.0.0.1", 8080)
+  h = spawn { "${cfg.host}:${cfg.port}" }
+  puts(h.join() ?? "")    // => 127.0.0.1:8080
+}
+```
 
 ### Clone
 
@@ -3181,6 +3257,22 @@ The compiler looks for the file, in order:
 
 One file found twice is one file; two *different* files for one import, or an import cycle, are errors. The first segment `std` is reserved for the [standard library](#standard-library) (`import std.json`).
 
+### Selective imports
+
+Add `{ Name, ... }` after a module path to bring only specific public symbols into scope unqualified (the module's qualifier remains available for anything else):
+
+<!-- check: run project=mods -->
+```avant
+import vec { Vec2, origin }
+
+fn main {
+  v = Vec2 { x: 3, y: 4 }
+  puts(v.length2() + origin().x)   // => 25
+}
+```
+
+Naming a symbol that does not exist or is private is a compile error.
+
 ### Visibility
 
 Names are private to their module unless marked `pub`: functions, types, constants, **methods and fields** alike.
@@ -3423,6 +3515,7 @@ include = ["c/valkey/include"] # -I for those sources
 flags = ["-DNDEBUG"]           # -D, -U, -W, -f, -O and -std= flags only
 libs = []                      # system libraries linked either way (-lNAME)
 system = ["valkey"]            # linked instead of the sources for "system"
+pkg = []                       # pkg-config packages (resolved for flags and libs)
 ```
 
 ```toml
@@ -3438,6 +3531,7 @@ redis = "source"     # or "system": link the system's libvalkey instead
 - **`"source"`** compiles the package's `sources` with its `include` and `flags` (`-O2` and `-std=c11` unless the flags choose) and links them with its `libs`; **`"system"`** links its `system` libraries and its `libs` instead. A choice the package cannot serve (`"source"` with no sources, `"system"` with sources and no `system`) is an error that names the other.
 - **The compiled objects are cached** under `AVANT_CACHE_DIR`, else `$XDG_CACHE_HOME/avant`, else `~/.cache/avant`, keyed by the C compiler (its path and `--version`), the flags and the contents of the sources and of the headers in their directories and the include directories: another version or another compiler compiles again, the same one links the cached objects.
 - Paths are the package's own (relative, no `..`); a library is a name as `-l` takes it (`z` for zlib).
+- **`pkg = ["openssl", ...]`** asks `pkg-config --cflags --libs` for the named packages at build time, appending their include paths and linker flags automatically (requires `pkg-config` on `PATH` and the package's `.pc` file installed).
 - Your own project's `[c]` needs no `[link]`: its sources and libraries are compiled and linked into every program of the project, instead of `--cc` and `--lib` on each command.
 
 ### Package limits
@@ -3646,6 +3740,30 @@ fn main {
 - A sent value follows the `spawn` capture rule ([What may cross a task](#what-may-cross-a-task)), except that an `Array` is copied at every level, so each side owns its own. `T` may be any type: a channel can carry channels (a reply channel per request) or mutexes.
 - A `Channel` or `Mutex` holds no memory outside the object: make as many as you like.
 
+#### Channel timeouts and non-blocking operations
+
+When a task cannot block forever, `try_send` / `try_recv` return immediately without waiting, and `send(value, timeout_ms)` / `recv(timeout_ms)` wait at most `timeout_ms` milliseconds:
+
+```avant
+import std.sync
+
+fn main {
+  ch = sync.Channel(Int).new(1)
+  puts(ch.try_send(10))         // => true
+  puts(ch.try_send(20))         // => false
+  puts(ch.recv(50) ?? -1)       // => 10
+  puts(ch.try_recv() ?? -1)     // => -1
+  puts(ch.recv(10) ?? -1)       // => -1
+}
+```
+
+| Call | Result | Behavior |
+| --- | --- | --- |
+| `ch.try_send(v)` | `Bool` | sends immediately if there is buffer room or a waiting receiver; otherwise returns `false` |
+| `ch.try_recv()` | `T?` | receives immediately if a value is ready; otherwise returns `nil` |
+| `ch.send(v, timeout_ms)` | `Bool` | waits up to `timeout_ms` ms for space or a receiver; returns `false` on timeout or close |
+| `ch.recv(timeout_ms)` | `T?` | waits up to `timeout_ms` ms for a value; returns `nil` on timeout or when closed and empty |
+
 ### Choosing a tool
 
 | You have | Use | Why |
@@ -3668,10 +3786,12 @@ What a `spawn` or `.parallel` block captures is checked at compile time:
 | an `Array` whose elements may cross | shared for reading and frozen until the task ends ([Spawn](#spawn)); a `send` copies it |
 | a `Hash` or `Set` whose keys are plain values (the rows above but an `Array`) and whose values may cross | shared for reading and frozen until the task ends ([Spawn](#spawn)); a `send` refuses it, and an `Array` holding one (a send copies arrays only) |
 | a `Channel` or a `Mutex` (`std.sync`) | shared: that is their purpose |
+| a [`const class`](#immutable-classes-const-class) | shared without copy or lock: its fields never change after `initialize` |
+| a `fn` closure whose every captured value is itself shareable (immutable values, `const class`, `Channel`, `Mutex`) | shared: safe to pass to `spawn`, `.parallel`, channels, and HTTP handlers |
 | a class whose every field is a `Channel` or a `Mutex`, none assigned after `initialize` | shared, as the handles it holds are; a field assigned anywhere else refuses the crossing |
 | a class instance held by a local variable whose every value is new (a constructor call, a literal or a clone), captured by `spawn` | **moved** into the task: the reference is handed over, no copy; the sender cannot use the name afterwards (refused at compile time), nor capture it in another lambda, keep another reference to it, or spawn it in a loop it was declared outside of; its class's methods may not keep a reference from outside or hand out their own (the rule of [what a `Mutex` may guard](#channel-and-mutex)); a parameter, a field or a call's result is refused (capture its `clone()`) |
 | a `Ptr` to a C layout or an opaque C type, or a struct holding one | shared, only in the module whose `lib` block declares that type (a package's C handles among its own tasks; their thread-safety is the C library's); refused anywhere else, and a `Ptr(Void)` or a pointer to a C scalar never crosses |
-| a class instance otherwise, a `fn` value, a `JoinHandle`, a struct holding one, or an `Array` or `Hash` of those | **refused**: it is not copied, and sharing it would be a race (an `Array(Box)` shared for reading still hands each task the same `Box` objects); `.parallel` and an HTTP handler never take a class by move, since every body or request would share it |
+| a mutable class instance otherwise, a `fn` capturing mutable state, a `JoinHandle`, a struct holding one, or an `Array` or `Hash` of those | **refused**: it is not copied, and sharing it would be a race (an `Array(Box)` shared for reading still hands each task the same `Box` objects); `.parallel` and an HTTP handler never take a class by move, since every body or request would share it |
 
 A mutable object reaches another task only inside a `Mutex`, moved into the task that alone uses it, or as the results of `.parallel`. A module [constant](#constants) is not captured: any task reads it in place, without a lock, since its value never changes at any depth.
 
@@ -4015,6 +4135,41 @@ fn main {
 
 A plain `Ptr(T)` can still hold NULL when C gives one: a field read or written through it traps, naming the layout and the field, after the program's output is flushed (`avant runtime: the field a read or written through a NULL Ptr(Pair) (...) at app.av:7:8`); inside a task or an HTTP handler it fails that task or request alone. A `String?` field reads a NULL as `nil` and stores `nil` as NULL; a plain `String` field that holds NULL (C left it unset, or `release` made it null) traps when read, naming the field (`avant runtime: the C field Holder.name is NULL (declare it String? to read NULL as nil)`).
 
+#### Arrays of structs, C unions, and function-pointer fields
+
+- **Indexing `Ptr(Layout)[i]`** returns a pointer to the `i`-th element (`p[i].a = 10`), using the layout's `size` as stride.
+- **`union Name { ... }`** inside a `lib` block declares a C union where all members overlap at offset 0, with size rounded up to the maximum member alignment.
+- **Function-pointer fields** in a C `struct` (such as `cb: (fn(Int32): Int32)?`) accept a matching top-level function, a non-capturing lambda, or `nil` (NULL).
+
+```avant
+lib c {
+  struct Pair {
+    a: Int32
+    b: Int32
+  }
+  union Val {
+    i: Int32
+    l: Int
+  }
+  fun calloc(n: Int, size: Int): Ptr(Void)
+  fun free(p: Ptr(Void))
+}
+
+fn main {
+  raw = c.calloc(2, Pair.size)
+  p = raw.as(Pair)
+  p[0].a = 10
+  p[1].b = 32
+  puts(p[0].a + p[1].b)    // => 42
+  c.free(raw)
+
+  u = c.calloc(1, Val.size).as(Val)
+  u.l = 0x000000010000002a
+  puts(u.i)                // => 42
+  c.free(u)
+}
+```
+
 ### Strings in C memory
 
 The collector moves objects, so a heap value handed to C must stay put while C can see it.
@@ -4053,7 +4208,7 @@ fn main {
 - `release` is a statement taking a C-layout field that holds a `String` (directly or in a nested layout) or a `Ptr` to such a layout; anything else is a compile error.
 - **Forgetting a release costs memory, never correctness** (the value stays pinned until exit). **Releasing too early is a dangling C pointer**: the next collection may move or free the value under C. Neither the compiler nor `AVANT_GC_VERIFY=1` can see C's reads.
 
-A C buffer with a length (a `char *str` with its `size_t len`, a document's bytes, a message's payload) is copied out with `Bytes.from_c(p, n)`, or `String.from_c(p, n)`: `n` bytes at `p` (any `Ptr`, or a `Ptr(T)?`) into a new value, NUL bytes kept; a `String` result or field stops at its first NUL. A negative `n`, or a NULL `p` with `n` above 0, traps. As Go's `C.GoBytes` and `C.GoStringN`, it is a copy: C may free its buffer afterwards.
+A C buffer with a length (a `char *str` with its `size_t len`, a document's bytes, a message's payload) is copied out with `Bytes.from_c(p, n)`, or `String.from_c(p, n)`: `n` bytes at `p` (any `Ptr`, or a `Ptr(T)?`) into a new value, NUL bytes kept; a `String` result or field stops at its first NUL. For a NUL-terminated C string returned via `Ptr(Void)` or `Ptr(UInt8)`, `String.from_c(p)` copies up to the first NUL byte. A negative `n`, or a NULL `p` with `n` above 0, traps. As Go's `C.GoBytes` and `C.GoStringN`, it is a copy: C may free its buffer afterwards.
 
 ```avant
 lib c {
@@ -4110,6 +4265,41 @@ A callback may run on a thread the C library started (an event loop's, a deliver
 - An Avant object C keeps for later callbacks (a context passed as `ctx`, `closure` or `privdata`) must stay put as long as C holds it: pin it (`pin(ctx) { ... }`) around the whole span in which C may call back with it, not only the call that hands it over.
 - The checker cannot see that C shares the context with another thread: a callback that writes the context's fields directly races the program's own threads, and nothing refuses it. Share through a `sync.Mutex` or a `sync.Channel` the context holds instead: a callback may lock the one and send on the other, so a library's thread can hand each message to a task.
 - A C function that waits for such a callback to run (a synchronous call that the library's own thread completes, a disconnect that joins its event loop) is declared [`fun blocking`](#blocking-calls). Without the mark the program hangs: the callback's registration, and any collection it needs, waits for the caller, which waits in C for the callback.
+
+#### Stateful callbacks (`sync.Callback`)
+
+C APIs that accept a `void *userdata` alongside a function pointer (like `qsort_r` or event loops) can invoke a capturing Avant closure or pass a GC-managed object via `sync.Callback(T)` from `std.sync`. `Callback(T).new(value)` pins the value in the GC and returns a handle whose `.ptr()` is a stable `Ptr(Void)`; inside the C trampoline, `sync.Callback(T).from_ptr(ud)` recovers the value; `.close()` unpins it when C is done (and is idempotent).
+
+```avant
+import std.sync
+
+lib c {
+  fun calloc(n: Int, size: Int): Ptr(Void)
+  fun free(p: Ptr(Void))
+  fun qsort_r(base: Ptr(Void), n: Int, size: Int, cmp: fn(Ptr(Void), Ptr(Void), Ptr(Void)): Int32, arg: Ptr(Void))
+}
+
+fn main {
+  desc = true
+  cmp = (a: Int32, b: Int32) { if desc { b - a } else { a - b } }
+  cb = sync.Callback(fn(Int32, Int32): Int32).new(cmp)
+
+  raw = c.calloc(3, 4)
+  arr = raw.as(Int32)
+  arr[0] = 1
+  arr[1] = 3
+  arr[2] = 2
+
+  c.qsort_r(raw, 3, 4, (pa: Ptr(Void), pb: Ptr(Void), ud: Ptr(Void)) {
+    f = sync.Callback(fn(Int32, Int32): Int32).from_ptr(ud)
+    f(pa.as(Int32)[0], pb.as(Int32)[0])
+  }, cb.ptr())
+
+  puts("${arr[0]} ${arr[1]} ${arr[2]}")    // => 3 2 1
+  cb.close()
+  c.free(raw)
+}
+```
 
 ### Blocking calls
 
@@ -4512,17 +4702,20 @@ Each module is imported on its own and links only its own C library: a program t
 | --- | --- | --- |
 | [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | yyjson |
 | [`std.regex`](#stdregex) | `regex.Regex.compile`, `Match` values, replace and split | PCRE2, and re2c scanners for literal patterns |
-| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.get`), WebSocket server | uSockets and picohttpparser |
+| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | uSockets and picohttpparser |
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
+| [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
+| [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | [`std.digest`](#stddigest) | `digest.crc32(b)`, `digest.sha256(b)`, `digest.sha256_hex(b)` | Chromium's carry-less-multiply CRC-32 and the SHA-Intrinsics SHA-256, chosen by the CPU, with portable C beside them |
+| [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
 | [`std.time`](#stdtime) | `time.now()`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep_ms(ms)` | the system clock |
 | [`std.random`](#stdrandom) | `random.Random.new(seed)`, the generator `shuffle` takes; `random.bytes(n)`, the system's entropy | the kernel's `getrandom` |
 | [`std.fs`](#files-and-directories) | `fs.read`, `fs.write`, `fs.open`, `fs.walk` and the rest of the file system | the C library |
 | [`std.process`](#processes-and-environment) | `process.args()`, `process.env(name)`, `process.run`, `process.output` | the C library |
-| `std.sync` | `Channel`, `Mutex`, `pool_size`, `set_pool_size` | the runtime's tasks ([Concurrency](#concurrency)) |
+| `std.sync` | `Channel`, `Mutex`, `Callback`, `pool_size`, `set_pool_size` | the runtime's tasks ([Concurrency](#concurrency)) |
 | `std.gc` | `gc.hold { }`, `gc.collect()` | the collector ([Collection hints](#collection-hints)) |
 | `std.testing` | `Test`, the checks of a test file | — ([Testing](#testing)) |
 
@@ -4610,9 +4803,10 @@ fn main {
 | `Array(T)` | an array |
 | `Hash(String, V)` | an object, its members in the document's order (a name given twice: its first value) |
 | a struct or a class | an object with a member per field, named as the field; a field with a default may be left out |
+| a union or recursive alias whose members have distinct JSON kinds (e.g. `Nil \| Bool \| Int \| Float64 \| String \| Array(T) \| Hash(String, T)`) | dispatched by the JSON value's kind (`null`, boolean, integer/number, string, array, object) |
 | `json.Json`, `json.JsonValue` | any value: as it is in the document, or copied out of it ([Reading](#stdjson), below) |
 
-- Any other type (`Int32`, a union, a `fn`, a `Set`, `Bytes`, a `Hash` with other keys) is a compile error naming the field that holds it (`json.decode cannot read Bad.n: Int32 is not a JSON value std.json reads or writes`); `json.encode` also writes `nil` and a `JsonBuilder`'s text.
+- Any other type (`Int32`, an ambiguous union with two members of the same JSON kind, a `fn`, a `Set`, `Bytes`, a `Hash` with other keys) is a compile error naming the field that holds it (`json.decode cannot read Bad.n: Int32 is not a JSON value std.json reads or writes`); `json.encode` also writes `nil` and a `JsonBuilder`'s text.
 - The code sees a type's fields as a [field walk](#the-field-walk) from `std.json` does: its `pub` fields, a generic type's instance with its own field types. A decode builds the value from its fields, so a type with a field that is not `pub` is refused, as a literal outside its module is; a class is built without `initialize`, as a [clone](#clone) is. An encode writes the `pub` fields.
 - A type given as an argument is `json.decode`'s alone: `Array(Int)` anywhere else is refused as before (`Array(T) only supports .new`).
 - A class that holds itself is read and written one call deeper per level, as a recursive function would; a cycle of objects never ends.
@@ -4885,6 +5079,54 @@ fn main {
 - A call blocks its thread until the response is complete (from a server handler, `spawn` first): as the framing says (the `Content-Length`, a chunked body's last chunk, or the head alone for HEAD, 204 and 304), or, with neither length nor chunks, when the server closes. Interim answers (`100 Continue`, `103 Early Hints`) are skipped.
 - `timeout_ms` is one deadline, kept within a few milliseconds, for the whole call (connection, request, response, every redirect); a slow server does not extend it. Zero or less means the default, 10000. `idle_ms` (0, none, by default) is a second limit, kept to within a quarter of itself: an exchange that sees no byte arrive or leave for that long ends, however much of the deadline is left, so a long download can have a large deadline and still be cut soon when it stalls.
 
+#### Unix domain sockets
+
+`http.listen_unix(path)` binds an HTTP/WebSocket server on a Unix domain socket (removing any stale socket file at `path` first), and `http.get_unix` / `http.request_unix` send HTTP requests over a Unix socket (useful behind a local reverse proxy or for local IPC):
+
+<!-- check: compile -->
+```avant
+import std.http
+
+fn main {
+  if server = http.listen_unix("/tmp/app.sock") {
+    server.get("/ping", (req) { http.Response.text("pong") })
+    server.serve()
+  }
+}
+```
+
+<!-- check: compile -->
+```avant
+import std.http
+
+fn main {
+  if resp = http.get_unix("/tmp/app.sock", "/ping") {
+    puts(resp.body_text() ?? "")
+  }
+  if resp = http.request_unix("/tmp/app.sock", "POST", "/jobs", body: "payload") {
+    puts(resp.status)
+  }
+}
+```
+
+#### Pre-forked workers
+
+`http.serve_workers(workers, fn(id: Int), max_restarts = -1)` forks `workers` independent child processes, passes each child its `0..workers` index, and supervises them from the parent (restarting any worker that exits unexpectedly up to `max_restarts` times, or indefinitely when `-1`, and forwarding `SIGINT`/`SIGTERM` to all children). Each worker can call `http.listen(port)` directly to scale an HTTP server across CPU cores with isolated heaps per process:
+
+<!-- check: compile -->
+```avant
+import std.http
+
+fn main {
+  _ = http.serve_workers(4, (id: Int) {
+    if server = http.listen(8080) {
+      server.get("/", (req) { http.Response.text("worker ${id}") })
+      server.serve()
+    }
+  })
+}
+```
+
 #### WebSocket server
 
 WebSocket routes share the HTTP server and its port. A handler runs once per complete message.
@@ -4952,6 +5194,215 @@ fn main {
 
 Both timeouts use the monotonic clock. An unclosed connection keeps its thread until the process exits. A `spawn` block may capture a `WsConnection`, so one task can wait in `recv` while another sends; a `close` makes the waiting `recv` return a `WsClosed`.
 
+### std.tls
+
+`std.tls` provides OpenSSL-backed TLS client and server sockets, plain TCP with in-place STARTTLS upgrade, HTTPS client and server helpers, and WebSocket over TLS (WSS). OpenSSL (`-lssl -lcrypto`) is linked on demand only when a program imports `std.tls`; all socket and handshake operations run in blocking mode so they never stall GC safepoints or sibling tasks. Cross-language measurements are in [BENCHMARKS.md](BENCHMARKS.md#stdtls).
+
+#### TLS client and server
+
+Start with `tls.connect(host, port)` for a verified TLS client (uses the system CA bundle and SNI by default, or pass `ca_file:` for a custom CA / `insecure: true` for local testing) and `tls.listen(port, cert_path, key_path)` for a TLS server:
+
+<!-- check: compile -->
+```avant
+import std.tls
+
+fn main {
+  if conn = tls.connect("example.com", 443) {
+    _ = conn.write_str("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+    if data = conn.read_all() {
+      puts(data.size)
+    }
+    conn.close()
+  }
+}
+```
+
+<!-- check: compile -->
+```avant
+import std.tls
+
+fn main {
+  if srv = tls.listen(8443, "cert.pem", "key.pem") {
+    while true {
+      if conn = srv.accept() {
+        if req = conn.read(4096) {
+          _ = conn.write(req)
+        }
+        conn.close()
+      }
+    }
+  }
+}
+```
+
+#### TCP and STARTTLS
+
+For protocols that negotiate TLS after a plain-text greeting (such as SMTP, IMAP, or PostgreSQL), open a plain TCP socket with `tls.connect_tcp` and upgrade it in place with `conn.starttls(host)`. On the server side, accept plain TCP with `listener.accept_plain()` and upgrade with `listener.upgrade_starttls(conn)`:
+
+<!-- check: compile -->
+```avant
+import std.tls
+
+fn main {
+  if conn = tls.connect_tcp("127.0.0.1", 587) {
+    _ = conn.write_str("STARTTLS\r\n")
+    _ = conn.read(1024)
+    if err = conn.starttls("127.0.0.1", ca_file: "ca.pem") {
+      puts(err.message())
+    } else {
+      _ = conn.write_str("hello over TLS\r\n")
+    }
+    conn.close()
+  }
+}
+```
+
+#### HTTPS client and server
+
+`tls.https_get(url)` and `tls.https_request(method, url, body:, headers:)` perform one-shot HTTPS requests; `tls.serve_https_conn(conn, handler)` serves an HTTP/1.1 request over an accepted TLS `Conn`:
+
+<!-- check: compile -->
+```avant
+import std.tls
+
+fn main {
+  if resp = tls.https_get("https://example.com/") {
+    puts(resp.status)
+    puts(resp.body_text() ?? "")
+  }
+}
+```
+
+<!-- check: compile -->
+```avant
+import std.tls
+
+fn main {
+  if srv = tls.listen(8443, "cert.pem", "key.pem") {
+    if conn = srv.accept() {
+      _ = tls.serve_https_conn(conn, (req: tls.HttpsRequest) {
+        tls.HttpsReply { status: 200, content_type: "text/plain", body: "hello ${req.path}".bytes }
+      })
+      conn.close()
+    }
+    srv.close()
+  }
+}
+```
+
+#### WebSocket over TLS (WSS)
+
+`tls.wss_connect(url)` connects to a `wss://` endpoint and `tls.accept_wss(conn)` upgrades an accepted TLS `Conn`; both return a `WssConn` with `send_text` and `recv_text` (reassembling frames across multiple TLS records automatically):
+
+<!-- check: compile -->
+```avant
+import std.tls
+
+fn main {
+  if ws = tls.wss_connect("wss://127.0.0.1:8443/ws", ca_file: "ca.pem") {
+    _ = ws.send_text("ping")
+    if reply = ws.recv_text() {
+      puts(reply)
+    }
+    ws.close()
+  }
+}
+```
+
+### std.sqlite
+
+`std.sqlite` embeds SQLite (vendored public-domain amalgamation, linked on demand only when a program imports `std.sqlite`). Every disk- or lock-touching call (`open`, `close`, `exec`, `prepare`, `step`, `reset`, `busy_timeout`) runs in blocking mode so database I/O never stalls GC safepoints or concurrent tasks. Cross-language measurements are in [BENCHMARKS.md](BENCHMARKS.md#stdsqlite).
+
+#### Opening a database and running queries
+
+Pass `":memory:"` for an in-memory database or a file path for a persistent one. Use `db.exec` for DDL/statements without parameters, and `db.prepare` + `bind_*` + `step` for parameterized queries (bind indices are 1-based; column indices are 0-based):
+
+```avant
+import std.sqlite
+
+fn main {
+  if db = sqlite.open(":memory:") {
+    _ = db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL)")
+    if ins = db.prepare("INSERT INTO users (name, score) VALUES (?, ?)") {
+      _ = ins.bind_text(1, "Ada")
+      _ = ins.bind_float(2, 99.5)
+      _ = ins.step()
+      _ = ins.close()
+    }
+    if q = db.prepare("SELECT id, name, score FROM users WHERE name = ?") {
+      _ = q.bind_text(1, "Ada")
+      while true {
+        has_row = q.step() else e { break }
+        if !has_row { break }
+        puts("${q.col_int(0)} ${q.col_text(1)} ${q.col_float(2)}")   // => 1 Ada 99.5
+      }
+      _ = q.close()
+    }
+    _ = db.close()
+  }
+}
+```
+
+#### Prepared statements and types
+
+| Method | Parameters / Result | Note |
+| --- | --- | --- |
+| `stmt.bind_null(i)`, `bind_int(i, v)`, `bind_float(i, v)`, `bind_text(i, v)`, `bind_blob(i, v)` | 1-based parameter index `i`, value; returns `SqliteError?` | binds SQL `NULL`, 64-bit `INTEGER`, `REAL`, `TEXT`, or `BLOB` (`Bytes`) |
+| `stmt.step()` | `Bool \| SqliteError` | `true` when a row is ready, `false` when done |
+| `stmt.reset()` | `SqliteError?` | resets a prepared statement to re-bind and execute again in a loop |
+| `stmt.column_count()`, `column_name(c)`, `is_null(c)` | 0-based column index `c` | inspect result columns |
+| `stmt.col_int(c)`, `col_float(c)`, `col_text(c)`, `col_blob(c)` | 0-based column index `c` | read typed column values |
+| `db.changes()`, `db.last_insert_rowid()` | `Int` | rows affected and last inserted rowid |
+
+#### Transactions
+
+`db.transaction { ... }` wraps a block in `BEGIN` / `COMMIT` and automatically issues `ROLLBACK` if the block returns a `SqliteError`:
+
+```avant
+import std.sqlite
+
+fn main {
+  if db = sqlite.open(":memory:") {
+    _ = db.exec("CREATE TABLE items (n INTEGER)")
+    _ = db.transaction(() {
+      if st = db.prepare("INSERT INTO items (n) VALUES (?)") {
+        for i in 1..4 {
+          _ = st.bind_int(1, i)
+          _ = st.step()
+          _ = st.reset()
+        }
+        _ = st.close()
+      }
+      nil
+    })
+    if q = db.prepare("SELECT SUM(n) FROM items") {
+      if has = q.step() {
+        if has { puts(q.col_int(0)) }   // => 6
+      }
+      _ = q.close()
+    }
+    _ = db.close()
+  }
+}
+```
+
+#### File-backed WAL databases
+
+For concurrent readers and writers on disk, set `busy_timeout` and enable write-ahead logging (`PRAGMA journal_mode=WAL`) right after `sqlite.open`:
+
+<!-- check: compile -->
+```avant
+import std.sqlite
+
+fn main {
+  if db = sqlite.open("/tmp/app.db") {
+    _ = db.busy_timeout(5000)
+    _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+    _ = db.close()
+  }
+}
+```
+
 ### std.zlib
 
 ```avant
@@ -5018,6 +5469,29 @@ fn main {
 | `digest.sha256_hex(data)` | `data: Bytes` | `String`, 64 lower-case hex digits | — | |
 
 A `String`'s bytes are `s.bytes`, no copy. Each call takes the fastest code the CPU runs, chosen once: CRC-32 folds 64 bytes at a time with carry-less multiplies (PCLMULQDQ; about 0.25 cycles a byte), with eight-table slicing for the rest and on a CPU without it (about 2 cycles a byte); SHA-256 uses the SHA instructions (about 2 cycles a byte) or C (about 14). The vendored code and its licences are in `runtime/third_party/NOTICE.md`.
+
+### std.crypto
+
+`std.crypto` provides HMAC-SHA256 (RFC 2104), built on `std.digest`'s hardware-accelerated SHA-256, and constant-time byte equality for comparing MACs, tokens, and secrets without timing leaks.
+
+```avant
+import std.crypto
+
+fn main {
+  key = "secret".bytes
+  msg = "payload".bytes
+  mac = crypto.hmac_sha256(key, msg)
+  puts(mac.size)                                               // => 32
+  puts(crypto.hmac_sha256_hex(key, msg))                       // => b82fcb791acec57859b989b430a826488ce2e479fdf92326bd0a2e8375a42ba4
+  puts(crypto.constant_time_eq(mac, crypto.hmac_sha256(key, msg)))  // => true
+}
+```
+
+| Call | Parameters | Result | Note |
+| --- | --- | --- | --- |
+| `crypto.hmac_sha256(key, data)` | `key: Bytes`, `data: Bytes` | `Bytes` (32 bytes) | RFC 2104 HMAC-SHA256 |
+| `crypto.hmac_sha256_hex(key, data)` | `key: Bytes`, `data: Bytes` | `String` (64 lower-case hex digits) | hex-encoded HMAC-SHA256 |
+| `crypto.constant_time_eq(a, b)` | `a: Bytes`, `b: Bytes` | `Bool` | returns `false` if sizes differ; otherwise compares every byte without short-circuiting |
 
 ### std.bits
 
@@ -5526,11 +6000,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 | Missing | Status | Today |
 | --- | --- | --- |
-| `map`, `select`, `reduce` on arrays | planned | a loop, or [your own](#lambdas) |
-| The time of day; `sleep` | planned | intervals with `now_ms`; C's `usleep` through a `lib` block |
 | `parallel { }` as a statement, with no receiver | decided | `.parallel` on an array |
-| TLS for `std.http` (`https`, `wss`) | decided | a TLS-terminating proxy in front |
-| A pre-forked server mode | decided | a supervisor that restarts the process |
 | Positions in traps raised inside runtime functions | planned | the message names the operation and its values |
 | Platforms other than Linux x86-64 with glibc (musl, ARM, macOS, Windows) | not started | |
 | Editor tooling (a language server) | not started | `avant format`, and compile errors with positions |
