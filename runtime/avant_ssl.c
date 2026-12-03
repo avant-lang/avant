@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,7 +110,16 @@ static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t l
   return 0;
 }
 
+static void ignore_sigpipe(void) {
+  static int done = 0;
+  if (!__atomic_load_n(&done, __ATOMIC_RELAXED)) {
+    signal(SIGPIPE, SIG_IGN);
+    __atomic_store_n(&done, 1, __ATOMIC_RELAXED);
+  }
+}
+
 void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) {
+  ignore_sigpipe();
   struct addrinfo hints;
   struct addrinfo *res = NULL;
   struct addrinfo *p;
@@ -229,6 +239,7 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
 }
 
 void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, const char *key_path) {
+  ignore_sigpipe();
   g_ssl_err[0] = 0;
   if (!cert_path || !cert_path[0] || !key_path || !key_path[0] || port < 0 || port > 65535) {
     set_err("invalid listen arguments");

@@ -20,6 +20,7 @@ lib sqlite_rt {
   fun avant_sqlite_bind_float(stmt: Ptr(Void), idx: Int32, val: Float64): Int32
   fun avant_sqlite_bind_text(stmt: Ptr(Void), idx: Int32, val: String): Int32
   fun avant_sqlite_bind_blob(stmt: Ptr(Void), idx: Int32, val: Bytes): Int32
+  fun avant_sqlite_bind_parameter_index(stmt: Ptr(Void), name: String): Int32
   fun avant_sqlite_column_count(stmt: Ptr(Void)): Int32
   fun avant_sqlite_column_type(stmt: Ptr(Void), col: Int32): Int32
   fun avant_sqlite_column_name(stmt: Ptr(Void), col: Int32): String
@@ -134,6 +135,28 @@ pub class Stmt {
       return nil
     }
     SqliteError { code: 21, msg: "statement is closed" }
+  }
+
+  pub fn bind_param_index(name: String): Int? {
+    if p = raw {
+      idx = sqlite_rt.avant_sqlite_bind_parameter_index(p, name).to_i()
+      if idx > 0 {
+        return idx
+      }
+    }
+    nil
+  }
+
+  pub fn col_index(name: String): Int? {
+    if p = raw {
+      n = sqlite_rt.avant_sqlite_column_count(p).to_i()
+      for i in 0..n {
+        if sqlite_rt.avant_sqlite_column_name(p, i.to_i32()) == name {
+          return i
+        }
+      }
+    }
+    nil
   }
 
   pub fn column_count: Int {

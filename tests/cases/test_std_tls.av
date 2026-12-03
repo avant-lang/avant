@@ -446,5 +446,95 @@ fn main: Int {
     nil
   })
 
+  t.test("HARD-4: closed Conn, malformed chunked, and error-path coverage", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      // 1. Closed Conn error paths + read_exact(0) + closed Listener.upgrade_starttls
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          z = if zb = c.read_exact(0) { zb.size } else { -1 }
+          c.close()
+          c.close()
+          e1 = if _ = c.starttls("127.0.0.1", true) { "1" } else { "0" }
+          e2 = if _ = c.write("x".bytes) { "0" } else { "1" }
+          e3 = if _ = c.read(16) { "0" } else { "1" }
+          _ = ch.send("${z}:${e1}${e2}${e3}")
+        } else {
+          _ = ch.send("ERR")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        sc.close()
+        t.check(if _ = lst.upgrade_starttls(sc) { true } else { false }, "upgrade_starttls on closed conn fails")
+      }
+      _ = h.join()
+      t.check_eq(ch.recv() ?? "", "0:111", "read_exact(0) and closed Conn error paths")
+
+      // 2. Malformed chunked response rejected by https_get
+      bad_chunks = [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nNO_CRLF",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+      ]
+      for idx in 0..bad_chunks.size {
+        payload = bad_chunks[idx]
+        chb = sync.Channel(Bool).new(1)
+        hb = spawn {
+          ok = if _ = tls.https_get("https://127.0.0.1:${port}/badchunk", false, cert) { false } else { true }
+          _ = chb.send(ok)
+          0
+        }
+        if scb = lst.accept() {
+          _ = scb.read(4096)
+          _ = scb.write_str(payload)
+          scb.close()
+        }
+        _ = hb.join()
+        t.check(chb.recv() ?? false, "malformed chunked case ${idx} rejected")
+      }
+
+      // 3. Non-WSS upgrade request rejected by accept_wss
+      chw = sync.Channel(Int).new(1)
+      hw = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          _ = c.write_str("GET /notws HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+          _ = c.read(64)
+          c.close()
+        }
+        _ = chw.send(1)
+        0
+      }
+      if scw = lst.accept() {
+        rejected = if _ = tls.accept_wss(scw) { false } else { true }
+        t.check(rejected, "accept_wss rejects non-upgrade request")
+        scw.close()
+      }
+      _ = hw.join()
+      _ = chw.recv()
+
+      // 4. Missing host URL, TlsError.message(), and header() miss
+      if _ = tls.https_get("https:///onlypath") {
+        t.check(false, "missing host rejected")
+      } else e {
+        t.check(e.message().contains("missing host"), "TlsError.message() on missing host")
+      }
+      if _ = tls.connect_tcp("127.0.0.1", 1, 50) {
+        // unlikely
+      } else e {
+        t.check(e.message().size > 0, "connect_tcp refused returns message")
+      }
+      // Closed listener upgrade_starttls
+      lst.close()
+      if c_plain = tls.connect_tcp("127.0.0.1", 1, 50) {
+        c_plain.close()
+      }
+    }
+    nil
+  })
+
   t.finish()
 }

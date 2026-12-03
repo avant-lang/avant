@@ -225,5 +225,63 @@ fn main: Int {
     nil
   })
 
+  t.test("HARD-4: named parameter binding, col_index, and early-return handle safety", () {
+    if db = sqlite.open(":memory:") {
+      _ = db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, age INT)")
+      if ins = db.prepare("INSERT INTO users (email, age) VALUES (:email, @age)") {
+        p_email = ins.bind_param_index(":email") ?? -1
+        p_age = ins.bind_param_index("@age") ?? -1
+        t.check_eq(p_email, 1, "bind_param_index :email == 1")
+        t.check_eq(p_age, 2, "bind_param_index @age == 2")
+        t.check(if _ = ins.bind_param_index(":missing") { false } else { true }, "bind_param_index missing returns nil")
+        t.check(is_ok(ins.bind_text(p_email, "ada@example.com")), "bind named :email")
+        t.check(is_ok(ins.bind_int(p_age, 36)), "bind named @age")
+        if r = ins.step() {
+          t.check(!r, "named insert step done")
+        }
+        // Trigger UNIQUE constraint error on step()
+        _ = ins.reset()
+        _ = ins.bind_text(p_email, "ada@example.com")
+        _ = ins.bind_int(p_age, 37)
+        if _ = ins.step() {
+          t.check(false, "duplicate email step should fail")
+        } else e {
+          t.check(e.code != 0 && e.message().contains("UNIQUE"), "step constraint error surfaces code and message")
+        }
+        _ = ins.close()
+        t.check(if _ = ins.bind_param_index(":email") { false } else { true }, "closed stmt bind_param_index returns nil")
+      }
+
+      if sel = db.prepare("SELECT id, email, age FROM users") {
+        c_id = sel.col_index("id") ?? -1
+        c_email = sel.col_index("email") ?? -1
+        c_age = sel.col_index("age") ?? -1
+        t.check_eq(c_id, 0, "col_index id == 0")
+        t.check_eq(c_email, 1, "col_index email == 1")
+        t.check_eq(c_age, 2, "col_index age == 2")
+        t.check(if _ = sel.col_index("nope") { false } else { true }, "col_index missing returns nil")
+        if has = sel.step(), has {
+          t.check_eq(sel.col_int(c_id), 1, "col_index id value")
+          t.check_eq(sel.col_text(c_email), "ada@example.com", "col_index email value")
+          t.check_eq(sel.col_int(c_age), 36, "col_index age value")
+        }
+        _ = sel.close()
+        t.check(if _ = sel.col_index("id") { false } else { true }, "closed stmt col_index returns nil")
+      }
+
+      // Repeated prepare/close cycles under error paths do not leak or block db.close()
+      for i in 0..50 {
+        if st = db.prepare("INSERT INTO users (email, age) VALUES (?1, ?2)") {
+          _ = st.bind_text(1, "ada@example.com")
+          _ = st.bind_int(2, i)
+          _ = st.step()
+          _ = st.close()
+        }
+      }
+      t.check(is_ok(db.close()), "db.close succeeds cleanly after 50 failing statement cycles")
+    }
+    nil
+  })
+
   t.finish()
 }
