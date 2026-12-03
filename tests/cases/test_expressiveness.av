@@ -1,4 +1,7 @@
 import std.testing
+import std.json { Json }
+import std.sync { Mutex }
+import std.bits { rotate_left, len }
 
 struct Point {
   x: Int
@@ -24,6 +27,15 @@ fn double_it(x: Int): Int {
 
 fn add_pair(a: Int, b: Int): Int {
   a + b
+}
+
+fn parse_num(src: String): Int {
+  j: Json = Json.parse(src) else e { return -1 }
+  j.int() ?? -2
+}
+
+fn read_mutex(m: Mutex(Int)): Int {
+  m.with (v) { v }
 }
 
 fn main: Int {
@@ -201,6 +213,25 @@ fn main: Int {
     t.check_eq(empty.reject((x) { x > 0 }).size, 0, "empty reject")
     t.check_eq(empty.reduce(99, (acc, x) { acc + x }), 99, "empty reduce")
     t.check_eq(empty.flat_map((x) { [x, x] }).size, 0, "empty flat_map")
+  })
+
+  t.test("selective imports", () {
+    // Bare std struct type + static method call + type annotation
+    t.check_eq(parse_num("42"), 42, "selective std.json Json")
+    // Qualified access still works alongside selective import
+    j2 = json.Json.parse("7") else e {
+      t.check(false, "qualified json.Json parse")
+      return nil
+    }
+    t.check_eq(j2.int() ?? 0, 7, "qualified json.Json still works")
+
+    // Bare std generic class type + constructor
+    m = Mutex(Int).new(99)
+    t.check_eq(read_mutex(m), 99, "selective std.sync Mutex(Int)")
+
+    // Bare std functions
+    t.check_eq(len(0x80u64), 8, "selective std.bits len")
+    t.check_eq(rotate_left(1u64, 4), 16u64, "selective std.bits rotate_left")
   })
 
   t.finish()

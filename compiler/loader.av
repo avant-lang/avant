@@ -704,6 +704,7 @@ pub class Loader {
       seen = Hash(String, Int).new()
       seen_path = Hash(String, String).new()
       imports: Array(String) = []
+      selected: Array(SelectImport) = []
       for imp in program.imports {
         if prev = seen.get(imp.name) {
           fail(imp.loc, "already imported ${imp.name}")
@@ -720,10 +721,15 @@ pub class Loader {
         }
         seen_path[child] = imp.name
         load_file(child)
-        imports.push(module_label(child))
+        target = module_label(child)
+        imports.push(target)
+        for si in 0..imp.items.size {
+          selected.push(SelectImport.new(imp.item_locs[si], target, imp.items[si]))
+        }
       }
       info = ModInfo.new(name, path)
       info.imports = imports
+      info.selected = selected
       self.mods.push(info)
       self.order.push(path)
       self.stack.pop()

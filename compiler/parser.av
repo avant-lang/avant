@@ -691,8 +691,37 @@ pub class Parser {
       buf.push_str(".")
       buf.push_str(next.value)
     }
-    self.import_names.push(buf.to_s())
-    ImportDecl.new(loc, buf.to_s())
+    mod_name = buf.to_s()
+    self.import_names.push(mod_name)
+    decl = ImportDecl.new(loc, mod_name)
+    if self.current().kind == tk_l_brace {
+      self.bump()
+      self.skip_newlines()
+      if self.current().kind == tk_r_brace {
+        fail(self.current().loc, "selective import needs at least one name")
+        self.bump()
+        return decl
+      }
+      while true {
+        item = expect(tk_ident)
+        if item.value.size > 0 {
+          decl.items.push(item.value)
+          decl.item_locs.push(item.loc)
+        }
+        self.skip_newlines()
+        if self.current().kind == tk_comma {
+          self.bump()
+          self.skip_newlines()
+          if self.current().kind == tk_r_brace {
+            break
+          }
+          continue
+        }
+        break
+      }
+      expect(tk_r_brace)
+    }
+    decl
   }
 
   // A type's qualifier as the whole module name: `time` in `time.Time`

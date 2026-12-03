@@ -146,8 +146,87 @@ pub fn (checker_self: Checker) mods_of_type(name: String): Array(String) {
 // own, or an import's pub type, but never a std module's, whose types
 // are written with its name as its functions are (`fs.Reader`,
 // `sync.Mutex(Int)`), so a program's own type of that name is its own.
+pub fn (checker_self: Checker) selected_from(from_mod: String, target: String, name: String): Bool {
+  for info in checker_self.program.mods {
+    if info.name == from_mod {
+      for sel in info.selected {
+        if sel.mod_name == target && sel.name == name {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) check_selective_imports {
+  for info in checker_self.program.mods {
+    if info.selected.size == 0 {
+      continue
+    }
+    seen = Hash(String, String).new()
+    for sel in info.selected {
+      if prev = seen.get(sel.name) {
+        checker_self.fail(sel.loc, "${sel.name} is already imported from ${prev}")
+        continue
+      }
+      seen[sel.name] = sel.mod_name
+      found_pub = false
+      found_priv = false
+      slot = type_slot(sel.mod_name, sel.name)
+      if _ = checker_self.type_mod.get(slot) {
+        if v = checker_self.type_vis.get(slot), v == 1 {
+          found_pub = true
+        } else {
+          found_priv = true
+        }
+      }
+      if !found_pub {
+        for al in checker_self.program.aliases {
+          if al.mod_name == sel.mod_name && al.name == sel.name {
+            if al.vis {
+              found_pub = true
+            } else {
+              found_priv = true
+            }
+          }
+        }
+      }
+      if !found_pub {
+        for fnn in checker_self.program.functions {
+          if fnn.mod_name == sel.mod_name && fnn.name == sel.name && !fn_is_method(fnn) {
+            if fnn.vis {
+              found_pub = true
+            } else {
+              found_priv = true
+            }
+          }
+        }
+      }
+      if !found_pub {
+        for cd in checker_self.program.consts {
+          if cd.mod_name == sel.mod_name && cd.name == sel.name {
+            if cd.vis {
+              found_pub = true
+            } else {
+              found_priv = true
+            }
+          }
+        }
+      }
+      if !found_pub {
+        if found_priv {
+          checker_self.fail(sel.loc, "${sel.name} is private to module ${sel.mod_name}; mark it pub")
+        } else {
+          checker_self.fail(sel.loc, "module ${sel.mod_name} has no pub ${sel.name}")
+        }
+      }
+    }
+  }
+}
+
 pub fn (checker_self: Checker) type_slot_visible(name: String, mod_name: String, from_mod: String): Bool {
-  if mod_name != from_mod && std_needs_qualifier(mod_name) {
+  if mod_name != from_mod && std_needs_qualifier(mod_name) && !checker_self.selected_from(from_mod, mod_name, name) {
     return false
   }
   if mod_name == "prelude" && from_mod != mod_name {
@@ -304,7 +383,7 @@ pub fn (checker_self: Checker) fn_is_visible_q(fnn: Function, from_mod: String, 
     return true
   }
   if fnn.vis {
-    if std_needs_qualifier(fnn.mod_name) && qual != fnn.mod_name {
+    if std_needs_qualifier(fnn.mod_name) && qual != fnn.mod_name && !checker_self.selected_from(from_mod, fnn.mod_name, fnn.name) {
       return false
     }
     return checker_self.imported_by(from_mod, fnn.mod_name)
