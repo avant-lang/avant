@@ -145,5 +145,85 @@ fn main: Int {
     nil
   })
 
+  t.test("error paths, empty vs NULL, and closed-handle safety", () {
+    // Opening a path in a non-existent directory fails cleanly
+    bad_open = sqlite.open("/no_such_dir_avant_sqlite/sub/db.sqlite")
+    if _ = bad_open {
+      t.check(false, "open in missing dir should fail")
+    } else e {
+      t.check(e.code != 0 && e.message().size > 0, "open error has code and message")
+    }
+
+    if db = sqlite.open(":memory:") {
+      // Syntax error in exec & prepare
+      t.check(!is_ok(db.exec("NOT VALID SQL")), "bad exec returns error")
+      if _ = db.prepare("SELECT * FROM no_such_table") {
+        t.check(false, "bad prepare should fail")
+      } else e {
+        t.check(e.message().contains("no such table"), "prepare error message")
+      }
+
+      _ = db.exec("CREATE TABLE t (a TEXT, b BLOB)")
+      if st = db.prepare("INSERT INTO t (a, b) VALUES (?1, ?2)") {
+        // Out-of-range bind index returns error
+        t.check(!is_ok(st.bind_int(99, 1)), "out-of-range bind_int")
+        t.check(!is_ok(st.bind_float(99, 1.0)), "out-of-range bind_float")
+        t.check(!is_ok(st.bind_text(99, "x")), "out-of-range bind_text")
+        t.check(!is_ok(st.bind_blob(99, "x".bytes)), "out-of-range bind_blob")
+        t.check(!is_ok(st.bind_null(99)), "out-of-range bind_null")
+
+        // Empty string and empty blob are NOT NULL
+        t.check(is_ok(st.bind_text(1, "")), "bind empty text")
+        t.check(is_ok(st.bind_blob(2, "".bytes)), "bind empty blob")
+        _ = st.step()
+        _ = st.close()
+
+        // Closed statement returns clean errors / safe defaults
+        t.check(!is_ok(st.bind_null(1)), "closed stmt bind_null")
+        t.check(!is_ok(st.bind_int(1, 1)), "closed stmt bind_int")
+        t.check(!is_ok(st.bind_float(1, 1.0)), "closed stmt bind_float")
+        t.check(!is_ok(st.bind_text(1, "x")), "closed stmt bind_text")
+        t.check(!is_ok(st.bind_blob(1, "x".bytes)), "closed stmt bind_blob")
+        t.check(!is_ok(st.reset()), "closed stmt reset")
+        if _ = st.step() {
+          t.check(false, "closed stmt step should fail")
+        } else e {
+          t.check(e.code == 21, "closed stmt step error code")
+        }
+        t.check_eq(st.column_count(), 0, "closed stmt column_count")
+        t.check_eq(st.column_name(0), "", "closed stmt column_name")
+        t.check(st.is_null(0), "closed stmt is_null")
+        t.check_eq(st.col_int(0), 0, "closed stmt col_int")
+        t.check_eq(st.col_float(0), 0.0, "closed stmt col_float")
+        t.check_eq(st.col_text(0), "", "closed stmt col_text")
+        t.check_eq(st.col_blob(0).size, 0, "closed stmt col_blob")
+      }
+
+      if q = db.prepare("SELECT a, b FROM t") {
+        if has = q.step(), has {
+          t.check(!q.is_null(0), "empty string is not null")
+          t.check_eq(q.col_text(0), "", "empty string reads back empty")
+          t.check(!q.is_null(1), "empty blob is not null")
+          t.check_eq(q.col_blob(1).size, 0, "empty blob reads back size 0")
+        }
+        _ = q.close()
+      }
+
+      _ = db.close()
+      // Closed db returns clean errors / safe defaults
+      t.check(!is_ok(db.exec("SELECT 1")), "closed db exec")
+      t.check(!is_ok(db.busy_timeout(100)), "closed db busy_timeout")
+      t.check(!is_ok(db.transaction(() { nil })), "closed db transaction")
+      if _ = db.prepare("SELECT 1") {
+        t.check(false, "closed db prepare should fail")
+      } else e {
+        t.check(e.code == 21, "closed db prepare error code")
+      }
+      t.check_eq(db.changes(), 0, "closed db changes")
+      t.check_eq(db.last_insert_rowid(), 0, "closed db last_insert_rowid")
+    }
+    nil
+  })
+
   t.finish()
 }

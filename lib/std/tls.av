@@ -93,6 +93,22 @@ pub class Conn {
     buf.to_s().bytes
   }
 
+  // Reads exactly `n` bytes across as many TLS records as needed.
+  pub fn read_exact(n: Int): Bytes | TlsError {
+    if n <= 0 {
+      return "".bytes
+    }
+    buf = Buf.new()
+    while buf.size < n {
+      chunk = self.read(n - buf.size)?
+      if chunk.size == 0 {
+        return TlsError { msg: "unexpected EOF" }
+      }
+      buf.push_bytes(chunk)
+    }
+    buf.to_s().bytes
+  }
+
   pub fn close {
     if p = raw {
       self.raw = nil
@@ -418,44 +434,38 @@ pub class WssConn {
   }
 
   pub fn recv_text: String | TlsError {
-    raw = self.conn.read(65536)?
-    if raw.size < 2 {
-      return TlsError { msg: "wss connection closed" }
-    }
-    masked = (raw[1] & 0x80) != 0
-    plen = raw[1] & 0x7f
-    pos = 2
+    hdr = self.conn.read_exact(2)?
+    masked = (hdr[1] & 0x80) != 0
+    plen = hdr[1] & 0x7f
     if plen == 126 {
-      if raw.size < 4 {
-        return TlsError { msg: "truncated wss frame" }
+      ext = self.conn.read_exact(2)?
+      plen = (ext[0] << 8) | ext[1]
+    } else if plen == 127 {
+      ext = self.conn.read_exact(8)?
+      plen = 0
+      for i in 0..8 {
+        plen = (plen << 8) | ext[i]
       }
-      plen = (raw[2] << 8) | raw[3]
-      pos = 4
     }
     m0 = 0
     m1 = 0
     m2 = 0
     m3 = 0
     if masked {
-      if raw.size < pos + 4 {
-        return TlsError { msg: "truncated wss mask" }
-      }
-      m0 = raw[pos]
-      m1 = raw[pos + 1]
-      m2 = raw[pos + 2]
-      m3 = raw[pos + 3]
-      pos += 4
+      mk = self.conn.read_exact(4)?
+      m0 = mk[0]
+      m1 = mk[1]
+      m2 = mk[2]
+      m3 = mk[3]
+    }
+    payload = self.conn.read_exact(plen)?
+    if !masked {
+      return String.from_utf8(payload) ?? ""
     }
     out = Buf.new()
     mask = [m0, m1, m2, m3]
-    for i in 0..plen {
-      if pos + i < raw.size {
-        b = raw[pos + i]
-        if masked {
-          b = b ^ mask[i % 4]
-        }
-        out.push_byte(b)
-      }
+    for i in 0..payload.size {
+      out.push_byte(payload[i] ^ mask[i % 4])
     }
     out.to_s()
   }

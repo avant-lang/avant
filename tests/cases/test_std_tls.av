@@ -193,5 +193,99 @@ fn main: Int {
     nil
   })
 
+  t.test("WSS multi-record 32 KiB frame + HTTPS POST + error/closed paths", () {
+    // Multi-record 32 KiB WSS frame (exceeds 16 KiB TLS max record size)
+    big = repeat_byte(90, 32768)
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(Int).new(2)
+      h = spawn {
+        if ws = tls.wss_connect("wss://127.0.0.1:${port}/big", false, cert) {
+          _ = ws.send_text(big)
+          if got = ws.recv_text() {
+            _ = ch.send(got.size)
+          } else {
+            _ = ch.send(-1)
+          }
+          ws.close()
+        } else {
+          _ = ch.send(-2)
+        }
+        0
+      }
+      if sc = lst.accept() {
+        if sws = tls.accept_wss(sc) {
+          if msg = sws.recv_text() {
+            _ = sws.send_text(msg)
+          }
+          sws.close()
+        } else {
+          sc.close()
+        }
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? 0, 32768, "32 KiB WSS frame preserved across TLS records")
+    }
+
+    // HTTPS POST with request body & custom header
+    if lst2 = tls.listen(0, cert, key) {
+      port2 = lst2.port()
+      ch2 = sync.Channel(String).new(2)
+      h2 = spawn {
+        if resp = tls.https_request("POST", "https://127.0.0.1:${port2}/submit", "hello-body".bytes, ["X-Test": "ok"], false, cert) {
+          _ = ch2.send("${resp.status}:${resp.body_text() ?? ""}")
+        } else e {
+          _ = ch2.send("ERR:${e.message()}")
+        }
+        0
+      }
+      if sc2 = lst2.accept() {
+        _ = tls.serve_https_conn(sc2, (req: tls.HttpsRequest) {
+          hdr = req.headers.get("X-Test") ?? ""
+          tls.HttpsReply {
+            status: 201,
+            content_type: "text/plain",
+            body: "${req.method}:${hdr}:${req.body_text() ?? ""}".bytes,
+          }
+        })
+        sc2.close()
+      }
+      _ = h2.join()
+      // Closed listener errors cleanly
+      lst2.close()
+      lst2.close()
+      if _ = lst2.accept() {
+        t.check(false, "closed listener accept should fail")
+      } else {
+        t.check(true, "closed listener accept returns error")
+      }
+      if _ = lst2.accept_plain() {
+        t.check(false, "closed listener accept_plain should fail")
+      } else {
+        t.check(true, "closed listener accept_plain returns error")
+      }
+      t.check_eq(ch2.recv() ?? "", "201:POST:ok:hello-body", "HTTPS POST body and header")
+    }
+
+    // Invalid URLs and bad listen paths
+    if _ = tls.https_get("http://example.com/") {
+      t.check(false, "http:// rejected by https_get")
+    } else {
+      t.check(true, "unsupported scheme rejected")
+    }
+    if _ = tls.https_get("https://127.0.0.1:notaport/") {
+      t.check(false, "bad port rejected")
+    } else {
+      t.check(true, "invalid port rejected")
+    }
+    if _ = tls.listen(0, "/no/such/cert.pem", key) {
+      t.check(false, "missing cert rejected")
+    } else {
+      t.check(true, "missing cert returns error")
+    }
+    nil
+  })
+
   t.finish()
 }

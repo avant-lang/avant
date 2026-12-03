@@ -1,0 +1,134 @@
+import std.tls
+import std.process
+import std.sync
+
+fn run_bench(cert: String, key: String): tls.TlsError? {
+  t_total = now_us()
+
+  // 1. tls_bulk: 128 MiB in 16 KiB chunks (8,192 chunks)
+  lst = tls.listen(0, cert, key)?
+  port = lst.port()
+  chunk = repeat_byte(65, 16384).bytes
+  total_bytes = 128 * 1024 * 1024
+  t0 = now_us()
+  h = spawn {
+    got = 0
+    if c = tls.connect("127.0.0.1", port, false, cert) {
+      while got < total_bytes {
+        if b = c.read(65536) {
+          if b.size == 0 {
+            break
+          }
+          got += b.size
+        } else {
+          break
+        }
+      }
+      c.close()
+    }
+    got
+  }
+  sc = lst.accept()?
+  sent = 0
+  while sent < total_bytes {
+    w = sc.write(chunk)?
+    sent += w
+  }
+  sc.close()
+  got_bulk = h.join() ?? 0
+  t_bulk = now_us() - t0
+  lst.close()
+
+  // 2. tls_handshakes: 200 fresh TLS connections with CA verification
+  lst2 = tls.listen(0, cert, key)?
+  port2 = lst2.port()
+  t0 = now_us()
+  h2 = spawn {
+    ok = 0
+    for i in 0..200 {
+      if c = tls.connect("127.0.0.1", port2, false, cert) {
+        _ = c.write_str("ping")
+        if r = c.read(16) {
+          if r.size == 4 {
+            ok += 1
+          }
+        }
+        c.close()
+      }
+    }
+    ok
+  }
+  for i in 0..200 {
+    if c = lst2.accept() {
+      _ = c.read(16)
+      _ = c.write_str("pong")
+      c.close()
+    }
+  }
+  ok_hs = h2.join() ?? 0
+  t_hs = now_us() - t0
+  lst2.close()
+
+  // 3. tls_echo_small: 5,000 64-byte round-trips on one persistent TLS conn
+  lst3 = tls.listen(0, cert, key)?
+  port3 = lst3.port()
+  msg = repeat_byte(88, 64).bytes
+  t0 = now_us()
+  h3 = spawn {
+    ok = 0
+    if c = tls.connect("127.0.0.1", port3, false, cert) {
+      for i in 0..5000 {
+        _ = c.write(msg)
+        got = 0
+        while got < 64 {
+          if r = c.read(64 - got) {
+            if r.size == 0 {
+              break
+            }
+            got += r.size
+          } else {
+            break
+          }
+        }
+        if got == 64 {
+          ok += 1
+        }
+      }
+      c.close()
+    }
+    ok
+  }
+  sc3 = lst3.accept()?
+  for i in 0..5000 {
+    got = 0
+    while got < 64 {
+      r = sc3.read(64 - got)?
+      if r.size == 0 {
+        break
+      }
+      got += r.size
+    }
+    _ = sc3.write(msg)?
+  }
+  sc3.close()
+  ok_echo = h3.join() ?? 0
+  t_echo = now_us() - t0
+  lst3.close()
+
+  total = now_us() - t_total
+  puts("bulk_bytes=${got_bulk} hs_ok=${ok_hs} echo_ok=${ok_echo} bulk_ms=${t_bulk / 1000} hs_ms=${t_hs / 1000} echo_ms=${t_echo / 1000} total_ms=${total / 1000}")
+  nil
+}
+
+fn main: Int {
+  args = process.args()
+  if args.size < 3 {
+    eputs("usage: tls_avant CERT KEY")
+    return 1
+  }
+  if e = run_bench(args[1], args[2]) {
+    eputs("tls bench error: ${e.message()}")
+    return 1
+  }
+  0
+}
