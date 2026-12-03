@@ -2442,17 +2442,26 @@ pub class Parser {
   pub fn parse_defer: Stmt {
     loc = self.bump().loc
     self.skip_newlines()
-    if self.current().kind != tk_l_brace {
-      fail(loc, "defer takes a block, `defer { ... }`, run on every way out of the block around it; `defer` is a keyword and cannot be a name")
+    k = self.current().kind
+    if k == tk_l_brace {
+      body = self.parse_block()
+      self.defers_seen += 1
+      s = Stmt.new(st_defer, loc)
+      s.body = body
+      return s
+    }
+    if k == tk_eq || k == tk_colon || k == tk_newline || k == tk_eof || k == tk_r_brace {
+      fail(loc, "defer takes a block or expression, `defer { ... }` or `defer expr`, run on every way out of the block around it; `defer` is a keyword and cannot be a name")
       while self.current().kind != tk_newline && self.current().kind != tk_eof && self.current().kind != tk_r_brace {
         self.bump()
       }
       return stmt_expr(loc, Expr.new(ex_nil, loc))
     }
-    body = self.parse_block()
+    expr = self.parse_expr()
     self.defers_seen += 1
     s = Stmt.new(st_defer, loc)
-    s.body = body
+    s.body = [stmt_expr(expr.loc, expr)]
+    s.defer_expr = true
     s
   }
 

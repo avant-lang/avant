@@ -57,7 +57,7 @@ fn cases: Array(DCase) {
   xs.push(refused("break", "fn main {\n  for i in 0..3 {\n    defer { break }\n    puts(i)\n  }\n}\n", "break inside a deferred block: ${leave}", "3:13"))
   xs.push(refused("continue", "fn main {\n  i = 0\n  while i < 3 {\n    i += 1\n    defer {\n      if i == 2 {\n        continue\n      }\n    }\n    puts(i)\n  }\n}\n", "continue inside a deferred block: ${leave}", "7:9"))
   xs.push(refused("last", "fn main {\n  puts(1)\n  defer { puts(2) }\n}\n", "a defer as its block's last statement runs at once", "3:3"))
-  xs.push(refused("as-name", "fn main {\n  defer = 3\n  puts(1)\n}\n", "defer takes a block, `defer { ... }`, run on every way out of the block around it; `defer` is a keyword and cannot be a name", "2:3"))
+  xs.push(refused("as-name", "fn main {\n  defer = 3\n  puts(1)\n}\n", "defer takes a block or expression, `defer { ... }` or `defer expr`, run on every way out of the block around it; `defer` is a keyword and cannot be a name", "2:3"))
   xs.push(refused("as-param", "fn f(defer: Int) {\n  puts(defer)\n}\nfn main {\n  f(1)\n}\n", "expected a name, found `defer`", "1:6"))
   xs.push(accepted("loop-inside", "fn main {\n  defer {\n    for i in 0..5 {\n      if i == 2 {\n        break\n      }\n      puts(i)\n    }\n  }\n  puts(\"body\")\n}\n", "body\n0\n1\n"))
   xs.push(accepted("lambda-inside", "fn main {\n  defer {\n    first = (xs: Array(Int)): Int? {\n      for x in xs {\n        return x\n      }\n      nil\n    }\n    puts(first([4, 5]) ?? 0)\n  }\n  puts(\"body\")\n}\n", "body\n4\n"))
@@ -67,6 +67,10 @@ fn cases: Array(DCase) {
   // block runs: the index is checked there.
   xs.push(stops("no-stale-proof", "fn main {\n  xs = [1, 2, 3]\n  i = 2\n  if i < xs.size {\n    defer { puts(xs[i]) }\n    xs.clear()\n  }\n}\n", "index 2 out of bounds (size 0)", 1))
   xs.push(stops("not-on-exit", "fn main {\n  defer { puts(\"deferred\") }\n  exit(3)\n}\n", "", 3))
+  xs.push(accepted("expr-void", "fn main {\n  defer puts(\"second\")\n  defer puts(\"first\")\n  puts(\"body\")\n}\n", "body\nfirst\nsecond\n"))
+  xs.push(accepted("expr-discard-error", "struct CloseErr: Error {\n  msg: String\n  fn message: String { self.msg }\n}\nfn cleanup(tag: String): CloseErr? {\n  puts(\"close \${tag}\")\n  CloseErr { msg: \"ignored\" }\n}\nfn work(fail_early: Bool): CloseErr? {\n  defer cleanup(\"db\")\n  defer { puts(\"block\") }\n  if fail_early {\n    return CloseErr { msg: \"early\" }\n  }\n  puts(\"done\")\n  nil\n}\nfn main {\n  _ = work(false)\n  _ = work(true)\n}\n", "done\nblock\nclose db\nblock\nclose db\n"))
+  xs.push(accepted("expr-for-loop", "fn main {\n  for i in 0..3 {\n    defer puts(\"end \${i}\")\n    puts(i)\n  }\n}\n", "0\nend 0\n1\nend 1\n2\nend 2\n"))
+  xs.push(refused("expr-question", opt + "fn f: Int? {\n  defer puts(g()?)\n  2\n}\nfn main {\n  puts(f() ?? 0)\n}\n", "postfix ? inside a deferred block: ${leave}", "5:17"))
   xs
 }
 

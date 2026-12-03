@@ -972,7 +972,15 @@ pub class Checker {
     self.facts = inner
     self.try_in = defer_context()
     self.loop_depth = 0
-    check_block(stmt.body, t_void(), false)
+    if stmt.defer_expr && stmt.body.size == 1 {
+      self.push_scope()
+      if e = stmt.body[0].expr {
+        _ = check_expr(e)
+      }
+      self.pop_scope()
+    } else {
+      check_block(stmt.body, t_void(), false)
+    }
     self.try_in = saved_try
     self.loop_depth = saved_loops
     self.facts = outer
