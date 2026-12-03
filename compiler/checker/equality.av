@@ -497,7 +497,7 @@ pub fn (checker_self: Checker) user_op(ty: Ty, name: String): Bool {
 // structs being looked into, so a struct that holds an array of itself
 // ends.
 pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
-  if ty.is_integer() || ty.is_float() || ty.is_bool() || ty.is_string() || ty.is_bytes() || ty.is_enum() || ty.is_class() {
+  if ty.is_integer() || ty.is_float() || ty.is_bool() || ty.is_string() || ty.is_bytes() || ty.is_enum() || ty.is_class() || ty.is_nil() {
     return ""
   }
   if ty.is_struct() {
@@ -523,6 +523,20 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
   }
   if ty.is_nilable() {
     return checker_self.eq_missing(ty_without_nil(ty), seen)
+  }
+  if ty.is_union() {
+    key = ty_seen_key(ty)
+    if seen.has(key) {
+      return ""
+    }
+    seen.push(key)
+    for m in ty.members {
+      res = checker_self.eq_missing(m, seen)
+      if res.size > 0 {
+        return res
+      }
+    }
+    return ""
   }
   if ty.is_set() {
     // An element is a key: it has == by the key rule.
@@ -644,6 +658,9 @@ pub fn eq_template_source(name: String): String {
   if name == "__avant_eq_hash" {
     return "fn __avant_eq_hash(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if w = b[k] {\n      if v != w {\n        return false\n      }\n    } else {\n      return false\n    }\n  }\n  true\n}\n"
   }
+  if name == "__avant_eq_hash_nil" {
+    return "fn __avant_eq_hash_nil(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if !b.has(k) {\n      return false\n    }\n    w: V = b[k]\n    if v != w {\n      return false\n    }\n  }\n  true\n}\n"
+  }
   if name == "__avant_eq_set" {
     return "fn __avant_eq_set(a: Set(T), b: Set(T)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for v in a {\n    if !b.has(v) {\n      return false\n    }\n  }\n  true\n}\n"
   }
@@ -692,10 +709,101 @@ pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
   nil
 }
 
-// `a == b` of two arrays or two optionals of type ty: a call of the
-// template's instance for the element type, recorded on the expression
-// (op_fn); false when it cannot be made (an error was given).
+pub fn union_eq_key(ty: Ty): String {
+  raw = "${ty.mod_name}_${mangle_ty(ty)}"
+  b = Buf.new()
+  for c in raw.bytes {
+    if c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+      b.push_byte(c)
+    } else {
+      b.push_str("_")
+    }
+  }
+  b.to_s()
+}
+
+// Derived `a == b` for a multi-member union (including recursive aliases
+// like `type AnyData = Nil | Bool | Int | String | Array(AnyData) | Hash(String, AnyData)`):
+// registered once before its body is checked so recursive members call it.
+pub fn (checker_self: Checker) derive_union_eq(ty: Ty, loc: Location): String {
+  name = "__avant_eq_union__${union_eq_key(ty)}"
+  for sig in checker_self.functions {
+    if sig.name == name {
+      return name
+    }
+  }
+  from: Array(String) = ["T0"]
+  to_tys: Array(Ty) = [ty]
+  body = Buf.new()
+  body.push_str("fn ${name}(a: T0, b: T0): Bool {\n")
+  body.push_str("  switch a {\n")
+  for i, m in ty.members {
+    if m.is_nil() {
+      body.push_str("    case nil {\n")
+      body.push_str("      switch b {\n")
+      body.push_str("        case nil { true }\n")
+      body.push_str("        else { false }\n")
+      body.push_str("      }\n")
+      body.push_str("    }\n")
+    } else {
+      ph = "T${from.size}"
+      from.push(ph)
+      to_tys.push(m)
+      body.push_str("    case x${i}: ${ph} {\n")
+      body.push_str("      switch b {\n")
+      body.push_str("        case y${i}: ${ph} { x${i} == y${i} }\n")
+      body.push_str("        else { false }\n")
+      body.push_str("      }\n")
+      body.push_str("    }\n")
+    }
+  }
+  body.push_str("  }\n")
+  body.push_str("}\n")
+  text = body.to_s()
+  src = Source.new("<union eq>", text)
+  lex = Lexer.new(src)
+  tokens = lex.tokenize()
+  ps = Parser.new(src, tokens)
+  p = ps.parse()
+  if p.functions.size != 1 || ps.has_err() {
+    checker_self.fail(loc, "internal: generated union == did not parse:\n${text}")
+    return ""
+  }
+  fnn = p.functions[0]
+  fnn.mod_name = checker_self.root_module
+  fnn.loc = loc
+  to: Array(TypeName) = []
+  for t in to_tys {
+    to.push(ty_to_type_name(t, loc))
+  }
+  subst_function_types(fnn, from, to)
+  fnn.emit_name = name
+  checker_self.alloc_ol(fnn)
+  params: Array(Ty) = [ty, ty]
+  checker_self.program.functions.push(fnn)
+  sig = FuncSig.new(name, fnn, params, checker_self.t_bool())
+  checker_self.functions.push(sig)
+  checker_self.note_fn_named()
+  checker_self.pending.push(fnn)
+  name
+}
+
+// `a == b` of two arrays, hashes, sets, optionals, or unions of type ty:
+// a call of the template's instance or derived union function, recorded
+// on the expression (op_fn); false when it cannot be made.
 pub fn (checker_self: Checker) eq_by_function(expr: Expr, ty: Ty): Bool {
+  if ty.is_union() && !ty.is_nilable() {
+    uname = checker_self.derive_union_eq(ty, expr.loc)
+    if uname.size > 0 {
+      expr.resolved = uname
+      expr.op_form = op_fn
+      if expr.op == tk_not_eq {
+        expr.op_form = op_fn + op_not
+      }
+      return true
+    }
+    return false
+  }
   name = "__avant_eq_opt"
   arg = ty_without_nil(ty)
   subst: Array(Ty) = []
@@ -715,6 +823,9 @@ pub fn (checker_self: Checker) eq_by_function(expr: Expr, ty: Ty): Bool {
       arg = k
     }
     if v = ty.val {
+      if v.includes_nil() {
+        name = "__avant_eq_hash_nil"
+      }
       subst.push(arg)
       arg = v
     }
@@ -899,7 +1010,7 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
   }
   seen: Array(String) = []
   missing = checker_self.eq_missing(e, seen)
-  if missing.size > 0 || (e.is_union() && !e.is_nilable()) {
+  if missing.size > 0 {
     checker_self.fail(expr.loc, "${expr.callee} compares the elements with ==: ${checker_self.eq_refusal(e, missing)}")
     return
   }

@@ -71,7 +71,8 @@ fn cases: Array(RCase) {
   xs.push(accepted("optional-eq", "fn main {\n  a: Int? = 1\n  b: Int? = 1\n  n: Int? = nil\n  puts(\"\${a == b} \${a == n} \${n == n} \${n != a}\")\n}\n", "true false true true\n"))
   xs.push(refused("optional-with-value", "fn main {\n  a: Int? = 1\n  puts(a == 1)\n}\n", "cannot compare Int? with Int: == compares two values of one type; open it with", "3:10"))
   xs.push(refused("optional-with-nil", "fn main {\n  a: Int? = 1\n  puts(a == nil)\n}\n", "a is Int? and an optional is never compared with nil", "3:10"))
-  xs.push(refused("union-eq", "fn f(n: Int): Int | String {\n  if n > 0 {\n    return n\n  }\n  \"x\"\n}\nfn main {\n  puts(f(1) == f(2))\n}\n", "Int | String has no ==: take it apart with switch and compare its members", "8:13"))
+  xs.push(accepted("union-eq", "fn f(n: Int): Int | String {\n  if n > 0 {\n    return n\n  }\n  \"x\"\n}\nfn main {\n  puts(f(1) == f(1))\n  puts(f(1) == f(2))\n  puts(f(1) == f(0))\n  puts(f(0) == f(0))\n}\n", "true\nfalse\nfalse\ntrue\n"))
+  xs.push(refused("union-fn-no-eq", "fn f(n: Int): Int | fn(): Int {\n  if n > 0 {\n    return n\n  }\n  () { 1 }\n}\nfn main {\n  puts(f(1) == f(2))\n}\n", "has no ==", "8:13"))
   xs.push(accepted("hash-eq", "fn main {\n  h = Hash(String, Int).new()\n  puts(h == h)\n}\n", "true\n"))
   xs.push(refused("string-int", "fn main {\n  puts(\"a\" == 1)\n}\n", "cannot compare String with Int: == compares two values of one type", "2:12"))
   // An integer and a Float64 neither compare nor mix: the conversion is written

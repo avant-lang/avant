@@ -3745,23 +3745,67 @@ pub class Checker {
     ty_array(elem)
   }
 
+  pub fn union_array_member(want: Ty): Ty? {
+    if want.is_array() {
+      return want
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      n = 0
+      for m in want.members {
+        if m.is_array() {
+          found = m
+          n += 1
+        }
+      }
+      if n == 1 {
+        return found
+      }
+    }
+    nil
+  }
+
+  pub fn union_hash_member(want: Ty): Ty? {
+    if want.is_hash() {
+      return want
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      n = 0
+      for m in want.members {
+        if m.is_hash() && !m.is_set() {
+          found = m
+          n += 1
+        }
+      }
+      if n == 1 {
+        return found
+      }
+    }
+    nil
+  }
+
   pub fn check_array_literal(expr: Expr, has_want: Bool, want: Ty): Ty {
     if has_want && want.is_set() && !type.ty_has_var(want) {
       return check_set_literal(expr, want)
     }
     if expr.elems.size == 0 {
-      if has_want && want.is_array() {
-        return want
+      if has_want {
+        if aw = union_array_member(want) {
+          return aw
+        }
       }
       fail(expr.loc, "empty array needs a type, e.g. xs: Array(Int) = []")
       return t_int()
     }
     elem_ty = t_int()
     forced = false
-    if has_want && want.is_array() {
-      if e = want.inner, !type.ty_has_var(e) {
-        elem_ty = e
-        forced = true
+    if has_want {
+      if aw = union_array_member(want) {
+        if e = aw.inner, !type.ty_has_var(e) {
+          elem_ty = e
+          forced = true
+        }
       }
     }
     // Without a declared element type the first element gives it, and is
@@ -3797,11 +3841,13 @@ pub class Checker {
         fail(expr.loc, empty_hash_for_set_text(want))
         return want
       }
-      if has_want && want.is_hash() {
-        if wk0 = want.key {
-          key_fns(wk0, expr.loc)
+      if has_want {
+        if hw = union_hash_member(want) {
+          if wk0 = hw.key {
+            key_fns(wk0, expr.loc)
+          }
+          return hw
         }
-        return want
       }
       fail(expr.loc, "an empty hash literal needs a type, e.g. h: Hash(String, Int) = [:]")
       return t_int()
@@ -3809,11 +3855,13 @@ pub class Checker {
     key = t_int()
     val = t_int()
     forced = false
-    if has_want && want.is_hash() {
-      if wk = want.key, wv = want.val, !type.ty_has_var(wk) && !type.ty_has_var(wv) {
-        key = wk
-        val = wv
-        forced = true
+    if has_want {
+      if hw = union_hash_member(want) {
+        if wk = hw.key, wv = hw.val, !type.ty_has_var(wk) && !type.ty_has_var(wv) {
+          key = wk
+          val = wv
+          forced = true
+        }
       }
     }
     if !forced {
@@ -5255,9 +5303,9 @@ pub class Checker {
         fail(expr.loc, nil_compare_text(r, right))
         return t_bool()
       }
-      // Two arrays, hashes, sets or optionals of one type
+      // Two arrays, hashes, sets, optionals or unions of one type
       // (checker/equality.av).
-      if left.same_as(right) && (left.is_array() || left.is_nilable() || left.is_hash() || left.is_set()) {
+      if left.same_as(right) && (left.is_array() || left.is_union() || left.is_hash() || left.is_set()) {
         seen: Array(String) = []
         missing = eq_missing(left, seen)
         if missing.size > 0 {

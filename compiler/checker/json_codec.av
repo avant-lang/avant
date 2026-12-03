@@ -131,9 +131,36 @@ pub class JsonGen {
 
 // ---- what can be read and written
 
+// The JSON kind bucket of a union member (1=null, 2=bool, 3=int, 4=float,
+// 5=string, 6=array, 7=object), or 0 when not a JSON union member.
+pub fn json_union_kind(m: Ty): Int {
+  if m.is_nil() {
+    return 1
+  }
+  if m.is_bool() {
+    return 2
+  }
+  if m.is_int() && m.c_scalar == 0 {
+    return 3
+  }
+  if m.is_float() && m.c_scalar == 0 {
+    return 4
+  }
+  if m.is_string() {
+    return 5
+  }
+  if m.is_array() {
+    return 6
+  }
+  if m.is_hash() && !m.is_set() {
+    return 7
+  }
+  0
+}
+
 // Why a value of ty cannot be decoded (decode) or encoded, "" when it
-// can; where names it ("Point.when"). seen holds the structs and classes
-// already looked into.
+// can; where names it ("Point.when"). seen holds the structs, classes
+// and recursive union aliases already looked into.
 pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(String), where: String): String {
   if ty.is_int() || ty.is_float() || ty.is_string() || ty.is_bool() || ty.is_enum() {
     if ty.c_scalar > 0 {
@@ -160,7 +187,29 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     if ty.is_nilable() && ty.members.size == 2 {
       return checker_self.json_problem(ty_without_nil(ty), decode, seen, where)
     }
-    return "${where}: ${ty.show()} is a union; std.json reads and writes one type per value, or an optional"
+    key = mangle_ty(ty) + "@" + ty.mod_name
+    if seen.has(key) {
+      return ""
+    }
+    seen.push(key)
+    kinds: Array(Int) = []
+    for m in ty.members {
+      k = json_union_kind(m)
+      if k == 0 {
+        return "${where}: ${ty.show()} is a union; std.json reads and writes a union only when every member is a distinct JSON kind (Nil, Bool, Int, Float64, String, Array, Hash)"
+      }
+      if decode && kinds.has(k) {
+        return "${where}: ${ty.show()} is a union with two members of the same JSON kind; std.json cannot choose between them"
+      }
+      kinds.push(k)
+      if !m.is_nil() {
+        p = checker_self.json_problem(m, decode, seen, where)
+        if p.size > 0 {
+          return p
+        }
+      }
+    }
+    return ""
   }
   if ty.is_array() {
     if e = ty.inner {
@@ -556,7 +605,14 @@ pub fn (checker_self: Checker) json_decode_root(ty: Ty, loc: Location): FuncSig?
   b = Buf.new()
   b.push_str("fn ${name}(text: String, ignore_unknown: Bool = false, max_depth: Int = 256, max_bytes: Int? = nil, max_entries: Int? = nil): ${t0} | JsonError {\n")
   b.push_str("  doc = Json.parse(text, max_depth: max_depth, max_bytes: max_bytes, max_entries: max_entries)?\n")
-  b.push_str("  v = ${json_dec_call(ty, "doc", deps)} else e {\n")
+  top_inner = ty
+  if ty.includes_nil() {
+    top_inner = ty_without_nil(ty)
+    b.push_str("  if jsonc.avant_json_kind(doc.node) == 1 {\n")
+    b.push_str("    return nil\n")
+    b.push_str("  }\n")
+  }
+  b.push_str("  v = ${json_dec_call(top_inner, "doc", deps)} else e {\n")
   b.push_str("    return codec_done(e)\n")
   b.push_str("  }\n")
   b.push_str("  v\n")
@@ -681,7 +737,7 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
     b.push_str("  i = 0\n")
     b.push_str("  while node = cur {\n")
     inner = et
-    if et.is_nilable() {
+    if et.includes_nil() {
       inner = ty_without_nil(et)
       b.push_str("    if jsonc.avant_json_kind(node) == 1 {\n")
       b.push_str("      out.push(nil)\n")
@@ -692,7 +748,7 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
     b.push_str("${ind}  return codec_at_index(e, i)\n")
     b.push_str("${ind}}\n")
     b.push_str("${ind}out.push(v)\n")
-    if et.is_nilable() {
+    if et.includes_nil() {
       b.push_str("    }\n")
     }
     b.push_str("    i += 1\n")
@@ -718,7 +774,7 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
     b.push_str("    vn = jsonc.avant_json_next(kn) ?? return codec_wrong(j.node, \"an object\")\n")
     b.push_str("    if !out.has(k) {\n")
     inner = vt
-    if vt.is_nilable() {
+    if vt.includes_nil() {
       inner = ty_without_nil(vt)
       b.push_str("      if jsonc.avant_json_kind(vn) == 1 {\n")
       b.push_str("        out[k] = nil\n")
@@ -729,7 +785,7 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
     b.push_str("${ind}  return codec_at_key(e, k)\n")
     b.push_str("${ind}}\n")
     b.push_str("${ind}out[k] = v\n")
-    if vt.is_nilable() {
+    if vt.includes_nil() {
       b.push_str("      }\n")
     }
     b.push_str("    }\n")
@@ -740,6 +796,30 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
     b.push_str("    }\n")
     b.push_str("  }\n")
     b.push_str("  out\n")
+  } else if ty.is_union() {
+    has_int = false
+    has_float = false
+    for m in ty.members {
+      if m.is_int() {
+        has_int = true
+      } else if m.is_float() {
+        has_float = true
+      }
+    }
+    b.push_str("  k = jsonc.avant_json_kind(j.node)\n")
+    b.push_str("  switch k {\n")
+    for m in ty.members {
+      mk = json_union_kind(m)
+      if mk == 1 {
+        b.push_str("    case 1 {\n      return nil\n    }\n")
+      } else if mk == 4 && !has_int {
+        b.push_str("    case 3, 4 {\n      return ${json_dec_call(m, "j", deps)}?\n    }\n")
+      } else {
+        b.push_str("    case ${mk} {\n      return ${json_dec_call(m, "j", deps)}?\n    }\n")
+      }
+    }
+    b.push_str("    else {\n      return codec_wrong(j.node, ${json_quote(ty.show())})\n    }\n")
+    b.push_str("  }\n")
   } else {
     json_dec_object(b, ty, t0, gen, deps)
   }
@@ -773,7 +853,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
     key = json_quote(f.name)
     names.push(key)
     tf = gen.ph(f.ty)
-    opt = f.ty.is_nilable()
+    opt = f.ty.includes_nil()
     if opt {
       b.push_str("  f${i}: ${tf} = nil\n")
     } else {
@@ -865,14 +945,14 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   first = true
   for i, f in ty.fields {
     if !f.defaulted {
-      if !f.ty.is_nilable() {
+      if !f.ty.includes_nil() {
         b.push_str("  g${i} = f${i} ?? return codec_missing(${json_quote(f.name)})\n")
       }
       if !first {
         lit.push_str(",")
       }
       first = false
-      if f.ty.is_nilable() {
+      if f.ty.includes_nil() {
         lit.push_str(" ${f.name}: f${i}")
       } else {
         lit.push_str(" ${f.name}: g${i}")
@@ -883,7 +963,7 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   b.push_str("  out = ${lit.to_s()}\n")
   for i, f in ty.fields {
     if f.defaulted {
-      if f.ty.is_nilable() {
+      if f.ty.includes_nil() {
         b.push_str("  if s${i} {\n")
         b.push_str("    out.${f.name} = f${i}\n")
         b.push_str("  }\n")
@@ -961,6 +1041,21 @@ pub fn (checker_self: Checker) json_enc_fn(ty: Ty, loc: Location): String {
     json_enc_inline(body, "    ", vt, "m", gen, deps)
     body.push_str("  }\n")
     body.push_str("  b.push_str(\"}\")\n")
+  } else if ty.is_union() && !(ty.is_nilable() && ty.members.size == 2) {
+    body.push_str("  switch v {\n")
+    for i, m in ty.members {
+      if m.is_nil() {
+        body.push_str("    case nil {\n")
+        body.push_str("      b.push_str(\"null\")\n")
+        body.push_str("    }\n")
+      } else {
+        pm = gen.ph(m)
+        body.push_str("    case x${i}: ${pm} {\n")
+        json_enc_inline(body, "      ", m, "x${i}", gen, deps)
+        body.push_str("    }\n")
+      }
+    }
+    body.push_str("  }\n")
   } else if (ty.is_struct() || ty.is_class()) && !json_std_type(ty, "JsonValue") && !json_std_type(ty, "Json") && !json_std_type(ty, "JsonBuilder") {
     lead = "{"
     for f in ty.fields {
