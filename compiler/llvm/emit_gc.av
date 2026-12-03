@@ -42,6 +42,7 @@ pub fn ll_gc_frame_layout(e: LlEmit, f: MFunc) {
   e.frame_align = 8
   e.frame_desc = ""
   e.frame_at = []
+  e.lazy_frame = false
   if f.blocks.size == 0 {
     return
   }
@@ -107,6 +108,38 @@ pub fn ll_gc_frame_layout(e: LlEmit, f: MFunc) {
   }
   e.frame_maps.push(text + "] }, align 8")
   e.frame_desc = "ptr getelementptr (i8, ptr ${name}, i64 2)"
+}
+
+pub fn ll_gc_frame_check_lazy(e: LlEmit, f: MFunc) {
+  if !e.inline_fast || e.frame_words <= 0 || f.first_frame() || f.blocks.size <= 1 {
+    return
+  }
+  for blk in f.blocks {
+    for st in blk.stmts {
+      if st.kind == msk_call && (st.callee.contains("recover") || st.callee.contains("hold") || st.callee.contains("setjmp")) {
+        return
+      }
+    }
+  }
+  // If bb0 unconditionally executes a non-deferred collecting call before
+  // any branch, eager linking in entry is already optimal.
+  for st in f.blocks[0].stmts {
+    if st.kind == msk_call && st.collects {
+      deferred = false
+      if _ = st.indirect {
+      } else {
+        if x = e.m.ext(st.callee) {
+          if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
+            deferred = true
+          }
+        }
+      }
+      if !deferred {
+        return
+      }
+    }
+  }
+  e.lazy_frame = true
 }
 
 // The slot locals read through a copy, into e.shadow, each copy an
@@ -373,7 +406,35 @@ pub fn ll_gc_frame_type(e: LlEmit): String {
 // take the runtime entry for the thread's outermost frame. The runtime's
 // checked mode asks, at every collection, that a thread's outermost
 // record entered through the runtime (gc_verify_frames).
+pub fn ll_gc_frame_ensure(e: LlEmit) {
+  if !e.lazy_frame {
+    return
+  }
+  e.used_frame_global = true
+  e.need("avant_gc_frame_enter")
+  ln = e.tmp()
+  e.line("${ln} = load i1, ptr %gcf_linked, align 1")
+  do_link = e.part("gclink")
+  cont = e.part("gccont")
+  e.line("br i1 ${ln}, label %${cont}, label %${do_link}")
+  e.block(do_link)
+  fd = e.tmp()
+  e.line("${fd} = getelementptr inbounds i8, ptr %gcf, i64 8")
+  e.line("store ${e.frame_desc}, ptr ${fd}, align 8")
+  t = e.tmp()
+  e.line("${t} = load ptr, ptr @avant_gc_top, align 8")
+  e.line("store ptr ${t}, ptr %gcf, align 8")
+  e.line("store volatile ptr %gcf, ptr @avant_gc_top, align 8")
+  e.line("store i1 true, ptr %gcf_linked, align 1")
+  e.line("br label %${cont}")
+  e.block(cont)
+}
+
 pub fn ll_gc_frame_enter(e: LlEmit) {
+  if e.lazy_frame {
+    e.line("store i1 false, ptr %gcf_linked, align 1")
+    return
+  }
   fd = e.tmp()
   e.line("${fd} = getelementptr inbounds i8, ptr %gcf, i64 8")
   e.line("store ${e.frame_desc}, ptr ${fd}, align 8")
@@ -395,6 +456,22 @@ pub fn ll_gc_frame_enter(e: LlEmit) {
 }
 
 pub fn ll_gc_frame_leave(e: LlEmit) {
+  if e.lazy_frame {
+    e.used_frame_global = true
+    e.need("avant_gc_frame_leave")
+    ln = e.tmp()
+    e.line("${ln} = load i1, ptr %gcf_linked, align 1")
+    do_unlink = e.part("gcunlink")
+    cont = e.part("gcuncont")
+    e.line("br i1 ${ln}, label %${do_unlink}, label %${cont}")
+    e.block(do_unlink)
+    p = e.tmp()
+    e.line("${p} = load ptr, ptr %gcf, align 8")
+    e.line("store volatile ptr ${p}, ptr @avant_gc_top, align 8")
+    e.line("br label %${cont}")
+    e.block(cont)
+    return
+  }
   e.need("avant_gc_frame_leave")
   if !e.inline_fast {
     e.line("call void @avant_gc_frame_leave(ptr %gcf)")
@@ -739,6 +816,7 @@ pub fn ll_alloc(e: LlEmit, callee: String, args: Array(MOperand), birth: Bool): 
   e.line("br label %${cont}")
 
   e.block(slow)
+  ll_gc_frame_ensure(e)
   sc = ""
   if callee == "avant_alloc_unzeroed" {
     // Its own slow call, which leaves a large payload unzeroed; under the
@@ -752,11 +830,12 @@ pub fn ll_alloc(e: LlEmit, callee: String, args: Array(MOperand), birth: Bool): 
   }
   s = ll_alloc_birth(e, sc, birth)
   e.resync()
+  slow_end = e.label
   e.line("br label %${cont}")
 
   e.block(cont)
   r = e.tmp()
-  e.line("${r} = phi ptr [ ${obj}, %${fast} ], [ ${s}, %${slow} ]")
+  e.line("${r} = phi ptr [ ${obj}, %${fast} ], [ ${s}, %${slow_end} ]")
   r
 }
 
@@ -1377,6 +1456,7 @@ pub fn ll_gc_poll(e: LlEmit) {
   cont = e.part("polled")
   e.line("br i1 ${x}, label %${yes}, label %${cont}")
   e.block(yes)
+  ll_gc_frame_ensure(e)
   e.line("call void @avant_gc_poll()")
   e.resync()
   e.line("br label %${cont}")

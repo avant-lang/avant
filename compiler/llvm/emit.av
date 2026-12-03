@@ -524,6 +524,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
   // The frame record's layout first: a function without one reaches no
   // collection while it runs (ll_param_facts).
   ll_gc_frame_layout(e, f)
+  ll_gc_frame_check_lazy(e, f)
   e.out.push_str("define ${linkage}${rtext} ${ll_sym(f.symbol)}(")
   for i, param in s.params {
     if i > 0 {
@@ -558,6 +559,9 @@ fn ll_function(e: LlEmit, f: MFunc) {
   ll_ssa_plan(e, f)
   if e.frame_words >= 0 {
     e.line("%gcf = alloca ${ll_gc_frame_type(e)}, align ${e.frame_align}")
+    if e.lazy_frame {
+      e.line("%gcf_linked = alloca i1, align 1")
+    }
     // An optimized build names each slot's address once: the optimizer
     // would merge the GEPs of every use anyway, after it paid to parse and
     // fold them.
@@ -860,6 +864,20 @@ fn ll_bounds(e: LlEmit, st: MStmt) {
 // A call: arguments left to right, the call, then the destination (a
 // local) stored at once. Allocation rows may expand inline.
 fn ll_call(e: LlEmit, st: MStmt) {
+  if e.lazy_frame && st.collects {
+    deferred = false
+    if _ = st.indirect {
+    } else {
+      if x = e.m.ext(st.callee) {
+        if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
+          deferred = true
+        }
+      }
+    }
+    if !deferred {
+      ll_gc_frame_ensure(e)
+    }
+  }
   result = ""
   ret = mt_void
   if fo = st.indirect {
