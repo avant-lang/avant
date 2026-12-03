@@ -2763,7 +2763,7 @@ fn main {
 
 <!-- check: stderr -->
 ```text
-avant runtime: index 5 out of bounds (size 3) in main (main.av:1:1)
+avant runtime: index 5 out of bounds (size 3) in main (main.av:5:10)
 ```
 
 The line, written after stdout is flushed, is `avant runtime: WHAT` and where:
@@ -6001,7 +6001,6 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 | Missing | Status | Today |
 | --- | --- | --- |
 | `parallel { }` as a statement, with no receiver | decided | `.parallel` on an array |
-| Positions in traps raised inside runtime functions | planned | the message names the operation and its values |
 | Platforms other than Linux x86-64 with glibc (musl, ARM, macOS, Windows) | not started | |
 | Editor tooling (a language server) | not started | `avant format`, and compile errors with positions |
 
