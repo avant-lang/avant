@@ -1386,6 +1386,13 @@ char *avant_str_from_c(const void *p, avant_int n) {
   return s;
 }
 
+/* String.from_c(p): copy a NUL-terminated C string at non-NULL P. */
+/* gc-lint: holds nothing (P is C memory, outside the collected heap). */
+char *avant_str_from_c_nul(const void *p) {
+  size_t n = strlen((const char *)p);
+  return avant_str_from_c(p, (avant_int)n);
+}
+
 /* s.replace(from, to): every FROM in S, left to right and without
  * overlapping, replaced by TO; an empty FROM traps (as split's empty
  * separator does). No FROM: S itself. RC1: the three strings are handles

@@ -1982,9 +1982,38 @@ pub class Checker {
       if reject_clayout_value(place, target.loc) {
         return
       }
-      got = check_expr_as(value, place)
-      if !ty_assignable(got, place) {
-        fail(value.loc, "cannot assign ${show_beside(got, place)} to ${show_beside(place, got)}")
+      c_fn_field = false
+      want_place = place
+      if target.kind == ex_field {
+        if tobj = target.object, tot = tobj.ty {
+          tlay = tot
+          if tot.is_ptr() {
+            if tin = tot.inner {
+              tlay = tin
+            }
+          }
+          if tlay.is_clayout() {
+            if place.is_fn() {
+              c_fn_field = true
+              want_place = ty_cb_view(place)
+            } else if place.is_nilable() && ty_without_nil(place).is_fn() {
+              c_fn_field = true
+              want_place = ty_nilable(ty_cb_view(ty_without_nil(place)))
+            }
+          }
+        }
+      }
+      got = check_expr_as(value, want_place)
+      if !ty_assignable(got, want_place) {
+        fail(value.loc, "cannot assign ${show_beside(got, want_place)} to ${show_beside(want_place, got)}")
+      } else if c_fn_field && value.kind != ex_nil {
+        if value.kind == ex_lambda {
+          if value.cap_names.size > 0 {
+            fail(value.loc, "C callback cannot capture ${value.cap_names[0]}")
+          }
+        } else if !value.fn_ref {
+          fail(value.loc, "C callback must be a function name or a lambda that captures nothing")
+        }
       }
       return
     }
@@ -3532,8 +3561,7 @@ pub class Checker {
         return ty_c_view(inner)
       }
       if inner.is_clayout() {
-        fail(expr.loc, "cannot index ${container.show()}: p[i] reads C scalars and pointers; a layout's fields are read through the pointer (p.x)")
-        return t_int()
+        return inner
       }
       fail(expr.loc, "cannot index ${container.show()}: it points to no elements Avant knows; give it a type first (p.as(UInt8))")
       return t_int()
@@ -5980,7 +6008,12 @@ pub class Checker {
     if what == "Bytes" {
       res = t_bytes()
     }
-    if expr.args.size != 2 {
+    if what == "String" {
+      if expr.args.size != 1 && expr.args.size != 2 {
+        fail(expr.loc, "String.from_c takes a Ptr or a Ptr and a length: String.from_c(p) or String.from_c(p, n)")
+        return res
+      }
+    } else if expr.args.size != 2 {
       fail(expr.loc, "${what}.from_c takes a Ptr and a length: ${what}.from_c(p, n)")
       return res
     }
@@ -5992,9 +6025,11 @@ pub class Checker {
     if !ok {
       fail(expr.args[0].loc, "${what}.from_c reads C memory through a Ptr, got ${pt.show()}")
     }
-    nt = check_expr_as(expr.args[1], t_int())
-    if !nt.is_int() {
-      fail(expr.args[1].loc, "${what}.from_c's length must be Int, got ${nt.show()}")
+    if expr.args.size == 2 {
+      nt = check_expr_as(expr.args[1], t_int())
+      if !nt.is_int() {
+        fail(expr.args[1].loc, "${what}.from_c's length must be Int, got ${nt.show()}")
+      }
     }
     res
   }

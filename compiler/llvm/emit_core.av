@@ -510,10 +510,15 @@ pub class LlEmit {
           ty = mt.pointee
         }
       } else if pr.kind == mpk_field {
-        t = self.tmp()
-        line("${t} = getelementptr inbounds ${llt(ty)}, ptr ${ptr}, i32 0, i32 ${pr.field}")
-        ptr = t
-        off = self.ts.layouts[mt.layout].offsets[pr.field]
+        off = if self.ts.layouts[mt.layout].kind == mlk_cunion {
+          // C union: every member sits at offset 0.
+          0
+        } else {
+          t = self.tmp()
+          line("${t} = getelementptr inbounds ${llt(ty)}, ptr ${ptr}, i32 0, i32 ${pr.field}")
+          ptr = t
+          self.ts.layouts[mt.layout].offsets[pr.field]
+        }
         ty = self.ts.layouts[mt.layout].fields[pr.field]
         if pend == 2 {
           region = 2 + pr.field

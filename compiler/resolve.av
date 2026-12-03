@@ -1676,6 +1676,23 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
   }
 }
 
+pub fn c_fn_field_ok(ty: Ty): Bool {
+  if !ty.is_fn() {
+    return false
+  }
+  for p in ty.members {
+    if p.is_fn() || !c_field_ok(p) {
+      return false
+    }
+  }
+  if r = ty.inner {
+    if !r.is_void() && (r.is_fn() || !c_field_ok(r)) {
+      return false
+    }
+  }
+  true
+}
+
 pub fn c_field_ok(ty: Ty): Bool {
   if ty.is_integer() {
     return true
@@ -1709,6 +1726,12 @@ pub fn c_field_ok(ty: Ty): Bool {
   }
   if ty.is_ptr() {
     // Every Ptr the resolver gives points to C memory (ptr_pointee_ok).
+    return true
+  }
+  if c_fn_field_ok(ty) {
+    return true
+  }
+  if ty.is_nilable() && c_fn_field_ok(ty_without_nil(ty)) {
     return true
   }
   false
@@ -1921,7 +1944,9 @@ pub fn load_types(program: Program): TypeResolver {
         resolver.fail(lay.loc, "${lay.name} is already defined")
         continue
       }
-      resolver.bind_type(lib_def.mod_name, lay.name, ty_named(tyk_clayout, lay.name))
+      lty = ty_named(tyk_clayout, lay.name)
+      lty.c_union = lay.is_union
+      resolver.bind_type(lib_def.mod_name, lay.name, lty)
     }
   }
   for lib_def in program.libs {

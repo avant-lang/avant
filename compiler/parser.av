@@ -1527,8 +1527,14 @@ pub class Parser {
         }
         expect(tk_r_brace)
         self.skip_newlines()
+      } else if self.current().kind == tk_ident && self.current().value == "union" && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
+        defn.layouts.push(self.parse_clayout_kind(vis, true))
+        if new_err_since(mark0) {
+          break
+        }
+        self.skip_newlines()
       } else if self.current().kind != tk_fun {
-        fail(self.current().loc, "inside lib, write fun, struct or enum")
+        fail(self.current().loc, "inside lib, write fun, struct, union or enum")
         break
       } else {
         defn.funs.push(self.parse_fun_decl())
@@ -1544,16 +1550,22 @@ pub class Parser {
   }
 
   pub fn parse_clayout(vis: Bool): CLayout {
-    loc = expect(tk_struct).loc
+    self.parse_clayout_kind(vis, false)
+  }
+
+  pub fn parse_clayout_kind(vis: Bool, is_union: Bool): CLayout {
+    loc = if is_union { expect(tk_ident).loc } else { expect(tk_struct).loc }
     name = expect(tk_ident).value
     if self.current().kind == tk_l_paren {
-      fail(self.current().loc, "lib structs take no type parameters")
+      what = if is_union { "lib unions" } else { "lib structs" }
+      fail(self.current().loc, "${what} take no type parameters")
     }
     self.skip_newlines()
     expect(tk_l_brace)
     self.skip_newlines()
     layout = CLayout.new(loc, name)
     layout.vis = vis
+    layout.is_union = is_union
     mark0 = self.err_count()
     while true {
       if self.current().kind == tk_r_brace {

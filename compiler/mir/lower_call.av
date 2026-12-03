@@ -132,7 +132,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     if e.resolved == "carray.to_s" {
       return lw.lower_carray_to_s(e, recv)
     }
-    if recv.kind == ex_name && (recv.ident == "String" || recv.ident == "Bytes") && e.callee == "from_c" && e.args.size == 2 {
+    if recv.kind == ex_name && ((recv.ident == "String" && (e.args.size == 1 || e.args.size == 2)) || (recv.ident == "Bytes" && e.args.size == 2)) && e.callee == "from_c" {
       return lw.lower_from_c(e, recv.ident)
     }
     if recv.kind == ex_name && recv.ident == "String" && e.callee == "from_code_point" && e.args.size == 1 {

@@ -164,6 +164,11 @@ fn ll_layouts(e: LlEmit, out: Buf) {
   }
   for l in e.ts.layouts {
     if l.kind == mlk_carray {
+    } else if l.kind == mlk_cunion {
+      al = if l.align > 0 { l.align } else { 1 }
+      cnt = if l.size > 0 { l.size / al } else { 1 }
+      out.push_str("${ll_type_name(l.name)} = type { [${cnt} x i${al * 8}] }\n")
+      n += 1
     } else if l.kind != mlk_elems {
       out.push_str("${ll_type_name(l.name)} = type {")
       for j, field in l.fields {

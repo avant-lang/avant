@@ -522,6 +522,29 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     lw.lower_c_field_assign(st, t, ck)
     return
   }
+  if fty = lw.c_field_fn(t) {
+    // A C layout's function-pointer field stores a C callback thunk pointer
+    // or NULL (for nil).
+    if v = st.value {
+      p0 = lw.place_of(t)
+      if lw.failed() {
+        return
+      }
+      lw.at(st.loc)
+      b = lw.lw_b
+      if v.kind == ex_nil {
+        lw.store_place(p0, mt_ptr, b.c_null(mt_ptr))
+      } else {
+        cb = lw.cb_pointer(v, fty)
+        if lw.failed() {
+          return
+        }
+        lw.at(st.loc)
+        lw.store_place(p0, mt_ptr, cb)
+      }
+    }
+    return
+  }
   if et = lw.c_field_enum(t) {
     // A C layout's enum field is C's int.
     if v = st.value {
