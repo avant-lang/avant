@@ -1,0 +1,95 @@
+import harness
+import backends
+import std.process
+
+// HARD-3: Multi-threaded foreign C pthread stress test for sync.Callback(T)
+// under plain, AVANT_GC_VERIFY=1, AVANT_YOUNG_MB=1, AVANT_NURSERY=0, and
+// AVANT_GC_STRESS=1 in both --debug and --release.
+
+fn stress_envs: Array(String) {
+  [
+    "CB_STRESS_ITERS=400",
+    "CB_STRESS_ITERS=400 AVANT_GC_VERIFY=1",
+    "CB_STRESS_ITERS=400 AVANT_YOUNG_MB=1",
+    "CB_STRESS_ITERS=400 AVANT_NURSERY=0",
+    "CB_STRESS_ITERS=60 AVANT_GC_STRESS=1",
+  ]
+}
+
+fn want_for(iters: Int): String {
+  // 4 threads (wid 0..3), seq 0..iters-1
+  // logged = 4 * ((iters + 9) / 10)
+  // drain = sum_{w=0..3} sum_{s=0..iters-1} (w*10000 + s)
+  // cb_total = sum_{w=0..3} sum_{s=0..iters-1} (w + s + "w${w}:${s}".size)
+  logged = 4 * ((iters + 9) / 10)
+  drain = 0
+  cb_total = 0
+  for w in 0..4 {
+    for s in 0..iters {
+      drain += w * 10000 + s
+      cb_total += w + s + "w${w}:${s}".size
+    }
+  }
+  "threads=4 iters=${iters} logged=${logged} drain=${drain} cb_total=${cb_total} churn=3200 main=300\n"
+}
+
+fn compile_mode(compiler: String, root: String, out: String, log: String, mode: String): HJob {
+  a: Array(String) = []
+  a.push("compile")
+  a.push("${root}/tests/fixtures/ffi/callback_pthread_stress.av")
+  a.push(out)
+  a.push(mode)
+  a.push("--cc")
+  a.push("${root}/tests/fixtures/ffi/callback_pthread_stress.c")
+  env_job("", compiler, a, log)
+}
+
+fn test_ffi_callback_stress(c: Checks, compiler: String, root: String, dir: String) {
+  modes = ["--debug", "--release"]
+  names = ["cbs_debug", "cbs_release"]
+  bj: Array(HJob) = []
+  for m in 0..modes.size {
+    bj.push(compile_mode(compiler, root, "${dir}/${names[m]}", "${dir}/${names[m]}.log", modes[m]))
+  }
+  run_waves(bj)
+  for m in 0..modes.size {
+    c.eq_int(bj[m].code, 0, "callback_pthread_stress.av ${modes[m]}: compiles")
+  }
+  envs = stress_envs()
+  iters = [400, 400, 400, 400, 60]
+  runs: Array(HJob) = []
+  for m in 0..modes.size {
+    for e in 0..envs.size {
+      runs.push(run_job_env(dir, names[m], "${names[m]}.r${e}", envs[e]))
+    }
+  }
+  run_waves(runs)
+  for m in 0..modes.size {
+    for e in 0..envs.size {
+      at = m * envs.size + e
+      k = "${names[m]}.r${e}"
+      c.eq_int(runs[at].code, 0, "callback_pthread_stress ${modes[m]} under '${envs[e]}': exit 0")
+      c.eq_str(log_text("${dir}/${k}.out"), want_for(iters[e]), "callback_pthread_stress ${modes[m]} under '${envs[e]}': exact stdout")
+      c.eq_str(log_text("${dir}/${k}.err"), "", "callback_pthread_stress ${modes[m]} under '${envs[e]}': no stderr")
+    }
+  }
+}
+
+fn test_main(c: Checks) {
+  c.suite("tests/cases/test_ffi_callback_stress.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    test_ffi_callback_stress(c, compiler, avant_test_root(), scratch_dir())
+  } else {
+    c.expect(false, "AVANT_COMPILER")
+  }
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_main(c)
+  c.finish()
+}

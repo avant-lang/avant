@@ -1,0 +1,92 @@
+// HARD-3: Foreign C pthreads concurrently invoking pinned sync.Callback(T)
+// closures while Avant threads trigger heavy GC churn.
+import std.gc
+import std.process
+import std.sync
+
+lib stress_c {
+  fun cb_stress_start(cb: fn(Ptr(Void), Int32, Int32): Int, userdata: Ptr(Void), n_threads: Int32, iters: Int32): Ptr(Void)?
+  blocking {
+    fun cb_stress_join(handle: Ptr(Void)): Int
+  }
+}
+
+fn trampoline(ud: Ptr(Void), worker_id: Int32, seq: Int32): Int {
+  f = sync.Callback(fn(Int32, Int32): Int).from_ptr(ud)
+  f(worker_id, seq)
+}
+
+fn main {
+  iters = (process.env("CB_STRESS_ITERS") ?? "400").to_i() ?? 400
+  n_threads = 4
+  total_events = n_threads * iters
+
+  ch = sync.Channel(Int).new(64)
+  log_mu = sync.Mutex(Array(String)).new([])
+
+  handler: fn(Int32, Int32): Int = (wid: Int32, seq: Int32) {
+    // Allocate strings and arrays on foreign C threads to stress GC rooting & safepoints
+    w = wid.to_i()
+    s = seq.to_i()
+    tag = "w${w}:${s}"
+    if s % 10 == 0 {
+      log_mu.with((arr: Array(String)) {
+        arr.push(tag)
+      })
+    }
+    _ = ch.send(w * 10000 + s)
+    w + s + tag.size
+  }
+
+  cb = sync.Callback(fn(Int32, Int32): Int).new(handler)
+
+  // Spawn an Avant drainer task that also churns the GC
+  drainer = spawn {
+    got = 0
+    acc = 0
+    while got < total_events {
+      if v = ch.recv() {
+        acc += v
+        got += 1
+        if got % 50 == 0 {
+          tmp = ["a", "b", "c", "item:${got}"]
+          _ = tmp.join("-")
+        }
+      }
+    }
+    acc
+  }
+
+  // Spawn an Avant GC churner task
+  churner = spawn {
+    s = 0
+    for i in 0..200 {
+      xs: Array(String) = []
+      for j in 0..16 {
+        xs.push("churn:${i}:${j}")
+      }
+      s += xs.size
+      if i % 40 == 0 {
+        gc.collect()
+      }
+    }
+    s
+  }
+
+  if h = stress_c.cb_stress_start(trampoline, cb.ptr(), n_threads.to_i32(), iters.to_i32()) {
+    // Main thread also allocates while foreign pthreads run
+    main_alloc = 0
+    for i in 0..150 {
+      m = ["k${i}": i, "v${i}": i * 2]
+      main_alloc += m.size
+    }
+    cb_total = stress_c.cb_stress_join(h)
+    cb.close()
+    drain_sum = drainer.join() ?? -1
+    churn_sum = churner.join() ?? -1
+    logged = log_mu.with((arr: Array(String)) { arr.size })
+    puts("threads=${n_threads} iters=${iters} logged=${logged} drain=${drain_sum} cb_total=${cb_total} churn=${churn_sum} main=${main_alloc}")
+  } else {
+    puts("START_FAILED")
+  }
+}
