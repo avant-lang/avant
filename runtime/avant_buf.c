@@ -747,7 +747,8 @@ avant_int avant_seq_find_byte(void *hay, int32_t hay_kind, avant_int byte, avant
   return seq_search(h, hn, &c, 1, from, mode);
 }
 
-/* Sited wrappers for trappable buf/search operations (HARD-1 / O1761). */
+/* Sited wrappers for trappable buf/search operations. */
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_buf_slice_at(void *buf, avant_int start, avant_int stop, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_buf_slice(buf, start, stop);

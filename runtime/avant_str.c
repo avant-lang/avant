@@ -1698,7 +1698,7 @@ char *avant_str_join(void *arr, const char *sep) {
   return p;
 }
 
-/* Sited wrappers for trappable string/bytes operations (HARD-1 / O1761). */
+/* Sited wrappers for trappable string/bytes operations. */
 char *avant_str_slice_at(const char *s, avant_int start, avant_int stop, int32_t site) {
   avant_trap_set_site(site);
   char *r = avant_str_slice(s, start, stop);
@@ -1706,6 +1706,7 @@ char *avant_str_slice_at(const char *s, avant_int start, avant_int stop, int32_t
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 char *avant_str_repeat_byte_at(avant_int b, avant_int n, int32_t site) {
   avant_trap_set_site(site);
   char *r = avant_str_repeat_byte(b, n);
@@ -1713,6 +1714,7 @@ char *avant_str_repeat_byte_at(avant_int b, avant_int n, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 char *avant_str_repeat_at(const char *s, avant_int count, int32_t site) {
   avant_trap_set_site(site);
   char *r = avant_str_repeat(s, count);
@@ -1720,6 +1722,7 @@ char *avant_str_repeat_at(const char *s, avant_int count, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 char *avant_str_fmt_float_at(double v, avant_int prec, int32_t site) {
   avant_trap_set_site(site);
   char *r = avant_str_fmt_float(v, prec);
@@ -1727,6 +1730,7 @@ char *avant_str_fmt_float_at(double v, avant_int prec, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 char *avant_str_from_code_point_at(avant_int cp, int32_t site) {
   avant_trap_set_site(site);
   char *r = avant_str_from_code_point(cp);
@@ -1734,6 +1738,7 @@ char *avant_str_from_code_point_at(avant_int cp, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_bytes_code_points_at(const char *s, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_bytes_code_points(s);
@@ -1741,6 +1746,7 @@ void *avant_bytes_code_points_at(const char *s, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_str_code_points_at(const char *s, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_str_code_points(s);
@@ -1748,6 +1754,7 @@ void *avant_str_code_points_at(const char *s, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_str_chars_at(const char *s, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_str_chars(s);
@@ -1755,6 +1762,7 @@ void *avant_str_chars_at(const char *s, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_bytes_chars_at(const char *s, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_bytes_chars(s);
@@ -1783,6 +1791,7 @@ uint64_t avant_str_parse_u64_at(const char *s, avant_int base, int32_t *ok, int3
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_str_split_at(const char *s, const char *sep, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_str_split(s, sep);
@@ -1790,6 +1799,7 @@ void *avant_str_split_at(const char *s, const char *sep, int32_t site) {
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_str_split_n_at(const char *s, const char *sep, avant_int limit, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_str_split_n(s, sep, limit);
@@ -1797,6 +1807,7 @@ void *avant_str_split_n_at(const char *s, const char *sep, avant_int limit, int3
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 char *avant_str_replace_at(const char *s, const char *from, const char *to, int32_t site) {
   avant_trap_set_site(site);
   char *r = avant_str_replace(s, from, to);

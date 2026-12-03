@@ -2048,7 +2048,8 @@ void avant_bwt_inverse(void *bwt_arr, void *next_arr, void *out_arr, avant_int s
   }
 }
 
-/* Sited wrappers for trappable array operations (HARD-1 / O1761). */
+/* Sited wrappers for trappable array operations. */
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_array_slice_at(void *arr, avant_int start, avant_int stop, uint64_t elem_size, uint32_t buf_type_id, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_array_slice(arr, start, stop, elem_size, buf_type_id);
@@ -2056,6 +2057,7 @@ void *avant_array_slice_at(void *arr, avant_int start, avant_int stop, uint64_t 
   return r;
 }
 
+/* gc-lint: holds nothing (returns callee result directly). */
 void *avant_array_insert_slot_at(void *arr, avant_int i, uint64_t elem_size, uint32_t buf_type_id, int32_t site) {
   avant_trap_set_site(site);
   void *r = avant_array_insert_slot(arr, i, elem_size, buf_type_id);

@@ -507,6 +507,7 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
   return (int64_t)sent;
 }
 
+/* gc-lint: holds nothing (buf is C stack/heap memory; no heap ref held across alloc). */
 char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
   g_ssl_err[0] = 0;

@@ -276,6 +276,7 @@ char *avant_sqlite_column_text(void *stmt_ptr, int32_t col) {
   return avant_str_from_c(p, (avant_int)n);
 }
 
+/* gc-lint: holds nothing (p is SQLite C memory; no heap ref held across alloc). */
 char *avant_sqlite_column_blob(void *stmt_ptr, int32_t col) {
   if (!stmt_ptr) {
     return avant_str_from_c("", 0);
