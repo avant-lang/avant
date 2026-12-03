@@ -88,6 +88,54 @@ pub fn defer_exit_message(what: String): String {
   "${what} inside a deferred block: the block runs on the way out of the block around the defer and cannot leave it (return, ?, and a break or continue of a loop outside the deferred block are refused there); ${way}"
 }
 
+// Transient expression/statement checking context flags, separated from
+// Checker's persistent symbol tables so save/restore boundaries stay explicit.
+pub class ExprCtx {
+  pub in_new: Bool = false
+  pub target_expr: Expr? = nil
+  pub recv_name: Bool = false
+  pub carray_ok: Bool = false
+  pub recv_type: String = ""
+  pub in_default: Bool = false
+  pub default_owner: Ty? = nil
+  pub with_drop: String = ""
+  pub switch_stmt: Bool = false
+  pub switch_tail: Bool = false
+  pub switch_pre: Ty? = nil
+  pub infer_note: String = ""
+  pub match_recv: Ty? = nil
+  pub lit_arg: Bool = false
+  pub if_void_ok: Bool = false
+
+  fn initialize {
+  }
+}
+
+// Active loop, place-element, and copy-call walk tracking state.
+pub class WalkState {
+  pub for_names: Array(String) = []
+  pub for_scopes: Array(Int) = []
+  pub for_kinds: Array(Int) = []
+  pub place_names: Array(String) = []
+  pub place_scopes: Array(Int) = []
+  pub place_arrs: Array(String) = []
+  pub place_idxs: Array(String) = []
+  pub place_walked: Array(String) = []
+  pub place_lams: Array(Int) = []
+  pub place_tasks: Array(Int) = []
+  pub place_count: Int = 0
+  pub walk_texts: Array(String) = []
+  pub place_roots: Hash(String, String) = Hash(String, String).new()
+  pub copy_calls: Array(Expr) = []
+  pub copy_call_names: Array(String) = []
+  pub copy_call_kinds: Array(Int) = []
+  pub walk_pending: Array(WalkPending) = []
+  pub walk_reach: Hash(String, Bool) = Hash(String, Bool).new()
+
+  fn initialize {
+  }
+}
+
 pub class Checker {
   source: Source
   pub program: Program
@@ -139,22 +187,17 @@ pub class Checker {
   pub infer_err_params: Array(String) = []
   // Set while a constructor's arguments are matched against initialize:
   // its messages name the call as written, T.new.
-  pub in_new: Bool = false
   // The target of the assignment being checked: `x.name = v` with name a
   // method is refused as an assignment, not taken for a call.
-  pub target_expr: Expr? = nil
   pub return_type: Ty
   pub loop_depth: Int = 0
   pub self_ty: Ty? = nil
   // Set while the receiver of `x.f` or `x.f(...)` is checked, a bare
   // name: an unknown name there that names a type leaves the type's name
   // in recv_type for the caller's message.
-  pub recv_name: Bool = false
   // The C array field the next field read names (`r.vtype`, a `T[N]`) is
   // allowed: its reader is `r.vtype[i]`, `r.vtype.size` or
   // `r.vtype.to_s()`, which sets this for its own object only.
-  pub carray_ok: Bool = false
-  pub recv_type: String = ""
   pub self_name: String = ""
   pub pending: Array(Function) = []
   pub instances: Array(Function) = []
@@ -254,7 +297,6 @@ pub class Checker {
   pub spawn_fails: Array(Ty) = []
   // Checking a field default (evaluated before initialize, with no
   // receiver).
-  pub in_default: Bool = false
   // The names of the named arguments of the call being matched
   // (check_call), for fail_no_fit's message.
   pub named_now: Array(String) = []
@@ -263,42 +305,33 @@ pub class Checker {
   pub args_now: Array(Expr) = []
   // The class whose field defaults are being checked: a bare name of
   // one of its fields gets its own message.
-  pub default_owner: Ty? = nil
   // What a postfix `?` returns from, for its messages.
   pub try_body: String = "the function"
   // The position of a `with` call used as a statement (check_stmt): its
   // block's value is dropped, so the block ends however it likes.
-  pub with_drop: String = ""
   // Set by check_stmt for a switch used as a statement: its arms are
   // statements, as an `if`'s; check_switch reads and clears it.
-  pub switch_stmt: Bool = false
   // A function's last switch, checked against the result type: when
   // every arm gives one type, that type is the switch's, converted once
   // at the tail as before.
-  pub switch_tail: Bool = false
   // A switch's discriminant already typed (a union's text,
   // checker/printing.av union_text): check_switch takes it instead of
   // checking the discriminant again, and clears it.
-  pub switch_pre: Ty? = nil
   // Checking the body of a `fn main: Void | E` (checker/entry.av): a bare
   // return returns 0; a lambda's body clears it.
   pub entry_void: Bool = false
   // Why the last inference failed, when a union's type parameters split
   // the argument in more than one way (checker/match.av infer_subst):
   // added to "cannot infer type argument".
-  pub infer_note: String = ""
   // The receiver of the method call being matched when it is an Array,
   // a Hash or a Set (dispatch_method): a program's method on one of them
   // fits by its receiver's declared type, a pattern when it is generic.
-  pub match_recv: Ty? = nil
   // True while a call's bare integer literal argument is checked before
   // its parameter is known: a value above Int's range is then a UInt64,
   // and the parameter's type decides (fit_call_arg).
-  pub lit_arg: Bool = false
   // True while check_if_value checks the final if/else of a lambda whose
   // result type is inferred: branches that all give nothing make it a
   // statement (Void) rather than an error.
-  pub if_void_ok: Bool = false
   // The calls whose defaults name an earlier parameter, counted
   // (fill_defaults): each gets the next number as its argument frame.
   pub arg_frames: Int = 0
@@ -306,43 +339,25 @@ pub class Checker {
   // the scope that holds it, and 3 for a range's counter or 4 for an
   // array's element (the parser's for_kind of the loop's own store).
   // The program may not assign one.
-  pub for_names: Array(String) = []
-  pub for_scopes: Array(Int) = []
-  pub for_kinds: Array(Int) = []
   // The places being checked (checker/receiver.av): a `for` variable or
   // an inlined block's parameter over an Array of structs is the element
   // itself. Each one's name and scope, the hidden names of the walked
   // array and of the counter, the walked array's path as written ("" when
   // it is not a name or a field path), and the lambda and task depths
   // where it is bound.
-  pub place_names: Array(String) = []
-  pub place_scopes: Array(Int) = []
-  pub place_arrs: Array(String) = []
-  pub place_idxs: Array(String) = []
-  pub place_walked: Array(String) = []
-  pub place_lams: Array(Int) = []
-  pub place_tasks: Array(Int) = []
-  pub place_count: Int = 0
   // The arrays walked here whose element is not a place (a `for` or an
   // `each`, `any` or `all` over plain values), as written: a sort or a
   // reverse of one through its own name inside its walk is refused.
-  pub walk_texts: Array(String) = []
   // A walk's hidden array by name, and the name of the array it holds
   // (its root): the task rules read a write through the place as one
   // through that name.
-  pub place_roots: Hash(String, String) = Hash(String, String).new()
   // Calls of a struct method on a copy that would be lost (a comparator's
   // parameter, a Hash walk's value, a .parallel body's element), and what
   // each parameter is: refused once every method is checked when the
   // method changes its receiver.
-  pub copy_calls: Array(Expr) = []
-  pub copy_call_names: Array(String) = []
-  pub copy_call_kinds: Array(Int) = []
   // The walks whose proof waits for its callees' summaries
   // (checker/places.av check_walk_proofs).
-  pub walk_pending: Array(WalkPending) = []
   // ty_may_reach's answers for the walks' proofs, by the two types' texts.
-  pub walk_reach: Hash(String, Bool) = Hash(String, Bool).new()
   pub witness_note: String = ""
   pub impls: Array(ImplFact) = []
   pub sig_params: Array(Ty) = []
@@ -351,6 +366,9 @@ pub class Checker {
   pub wit_params: Array(Ty) = []
   pub wit_ret: Ty
   pub wit_vars: Array(String) = []
+
+  pub ctx: ExprCtx = ExprCtx.new()
+  pub walk: WalkState = WalkState.new()
 
   fn initialize(self.source, self.program) {
     fns: Array(FuncSig) = []
@@ -707,11 +725,11 @@ pub class Checker {
     }
     self.self_ty = nil
     self.self_name = ""
-    self.for_names = []
-    self.for_scopes = []
-    self.for_kinds = []
+    self.walk.for_names = []
+    self.walk.for_scopes = []
+    self.walk.for_kinds = []
     self.clear_places()
-    self.walk_texts = []
+    self.walk.walk_texts = []
     self.push_scope()
     if fn_is_method(fnn) && !fnn.type_method {
       got_owner = false
@@ -819,11 +837,11 @@ pub class Checker {
     self.entry_void = false
     self.self_ty = nil
     self.self_name = ""
-    self.for_names = []
-    self.for_scopes = []
-    self.for_kinds = []
+    self.walk.for_names = []
+    self.walk.for_scopes = []
+    self.walk.for_kinds = []
     self.clear_places()
-    self.walk_texts = []
+    self.walk.walk_texts = []
     self.push_scope()
     self.current_fn = fnn
     mark = self.err_count()
@@ -1054,7 +1072,7 @@ pub class Checker {
         // its value when its branches end in values, as in a function
         // with a declared result; branches that give nothing keep it a
         // statement.
-        self.if_void_ok = true
+        self.ctx.if_void_ok = true
         got = check_if_value(stmt, false, t_void())
         if t2 = got, !t2.is_void() {
           stmt.tail_value = true
@@ -1170,7 +1188,7 @@ pub class Checker {
         resolve_range_step(stmt)
       }
       has_pre = stmt.pre.size > 0
-      saved_for = self.for_names.size
+      saved_for = self.walk.for_names.size
       walk_problem = ""
       if has_pre {
         refuse_for_outer_name(stmt)
@@ -1211,8 +1229,8 @@ pub class Checker {
           note_for_position(stmt)
         }
       }
-      saved_places = self.place_names.size
-      saved_walks = self.walk_texts.size
+      saved_places = self.walk.place_names.size
+      saved_walks = self.walk.walk_texts.size
       if stmt.for_kind == 2 && !self.has_err() {
         begin_for_place(stmt)
         begin_plain_walk(stmt)
@@ -1256,10 +1274,10 @@ pub class Checker {
       if at_tail && !expected.is_void() {
         fail(stmt.loc, "missing return value")
       }
-      while self.for_names.size > saved_for {
-        self.for_names.pop()
-        self.for_scopes.pop()
-        self.for_kinds.pop()
+      while self.walk.for_names.size > saved_for {
+        self.walk.for_names.pop()
+        self.walk.for_scopes.pop()
+        self.walk.for_kinds.pop()
       }
       end_places(saved_places)
       end_plain_walks(saved_walks)
@@ -1322,10 +1340,10 @@ pub class Checker {
         if expr.kind == ex_call && expr.callee == "with" && (!at_tail || expected.is_void()) {
           // A `with` whose value nobody uses: its block ends
           // without a value (check_mutex_with).
-          self.with_drop = expr.loc.show()
+          self.ctx.with_drop = expr.loc.show()
         }
         if expr.kind == ex_switch && expr.op != tk_if && expr.op != tk_return && (!at_tail || expected.is_void()) {
-          self.switch_stmt = true
+          self.ctx.switch_stmt = true
         }
         tail_switch = at_tail && !expected.is_void() && expr.kind == ex_switch && expr.op != tk_return
         if at_tail && !expected.is_void() && is_int_literal(expr) {
@@ -1335,9 +1353,9 @@ pub class Checker {
         } else if tail_switch && !switch_arms_leave(expr) {
           // A last switch (or if used as a value) sees the result type,
           // so its arms may give different members of a union result.
-          self.switch_tail = true
+          self.ctx.switch_tail = true
           got = check_expr_as(expr, expected)
-          self.switch_tail = false
+          self.ctx.switch_tail = false
         } else {
           got = check_expr(expr)
         }
@@ -1791,7 +1809,7 @@ pub class Checker {
       }
       return
     }
-    if t2 = stmt.target, t2.kind == ex_name && self.place_names.size > 0 && place_at(t2.ident) >= 0 {
+    if t2 = stmt.target, t2.kind == ex_name && self.walk.place_names.size > 0 && place_at(t2.ident) >= 0 {
       // `p = other` on the element itself: a whole-element store, the
       // index of the walk taking the value (checker/places.av).
       mark = self.err_count()
@@ -1886,9 +1904,9 @@ pub class Checker {
       }
       if target.kind == ex_index {
         if arr = target.left, ix = target.right {
-          self.carray_ok = true
+          self.ctx.carray_ok = true
           container = check_expr(arr)
-          self.carray_ok = false
+          self.ctx.carray_ok = false
           if container.is_agg() {
             if user_op(container, "[]=") {
               // `c[i] = v` is the call `c.[]=(i, v)`.
@@ -1939,9 +1957,9 @@ pub class Checker {
         fail(stmt.loc, "cannot assign to this expression")
         return
       }
-      self.target_expr = target
+      self.ctx.target_expr = target
       place = check_expr(target)
-      self.target_expr = nil
+      self.ctx.target_expr = nil
       if (target.kind == ex_field && target.method_call) || target.kind == ex_call {
         fail(stmt.loc, "cannot assign to a method")
         return
@@ -2022,9 +2040,9 @@ pub class Checker {
         }
       }
       orig = clone_expr(target)
-      self.target_expr = target
+      self.ctx.target_expr = target
       place = check_expr(target)
-      self.target_expr = nil
+      self.ctx.target_expr = nil
       binop = compound_binop(stmt.op)
       if target.kind == ex_call && target.callee == "[]" && orig.kind == ex_index {
         // `c[i] op= v` on a type with [] and []=: `c[i] = c[i] op v`.
@@ -2155,8 +2173,8 @@ pub class Checker {
       qualify_last_name(expr)
     }
     // Only the expression a C array's reader names directly may be one.
-    carray_flag = self.carray_ok
-    self.carray_ok = false
+    carray_flag = self.ctx.carray_ok
+    self.ctx.carray_ok = false
     if k == ex_field && layout_size_form(expr) {
       return check_integer(expr, has_want, want)
     }
@@ -2218,7 +2236,7 @@ pub class Checker {
       }
       at = expr.bare_name
       written = expr.ident
-      self.carray_ok = carray_flag
+      self.ctx.carray_ok = carray_flag
       got_field = check_field(expr)
       if b0 = at, member_is_call(expr) {
         bare_call(expr, b0, written)
@@ -2843,7 +2861,7 @@ pub class Checker {
     if self.has_err() {
       return
     }
-    if t = self.target_expr, t.loc.line() == expr.loc.line() && t.loc.column() == expr.loc.column() && t.loc.path == expr.loc.path {
+    if t = self.ctx.target_expr, t.loc.line() == expr.loc.line() && t.loc.column() == expr.loc.column() && t.loc.path == expr.loc.path {
       return
     }
     fail(at, "a method call takes parentheses: write ${name}()")
@@ -2915,8 +2933,8 @@ pub class Checker {
   }
 
   pub fn check_field(expr: Expr): Ty {
-    carray_here = self.carray_ok
-    self.carray_ok = false
+    carray_here = self.ctx.carray_ok
+    self.ctx.carray_ok = false
     if obj = expr.object {
       // An enum's member (`Tok.eof`): a value of the enum, marked
       // type_call for the lowering.
@@ -2960,12 +2978,12 @@ pub class Checker {
         return t_int()
       }
       mark = err_count()
-      self.recv_name = obj.kind == ex_name
-      self.recv_type = ""
-      self.carray_ok = expr.ident == "size"
+      self.ctx.recv_name = obj.kind == ex_name
+      self.ctx.recv_type = ""
+      self.ctx.carray_ok = expr.ident == "size"
       object = check_expr(obj)
-      self.carray_ok = false
-      self.recv_name = false
+      self.ctx.carray_ok = false
+      self.ctx.recv_name = false
       if object.is_carray() {
         if expr.ident == "size" {
           // `r.vtype.size`: N, a constant.
@@ -2975,8 +2993,8 @@ pub class Checker {
           return t_int()
         }
       }
-      if self.recv_type.size > 0 {
-        fail_no_type_fn(expr.loc, obj, self.recv_type, expr.ident)
+      if self.ctx.recv_type.size > 0 {
+        fail_no_type_fn(expr.loc, obj, self.ctx.recv_type, expr.ident)
         return t_int()
       }
       if new_err_since(mark) && is_ident_chain(obj) {
@@ -3560,9 +3578,9 @@ pub class Checker {
           wrap_caught = true
         }
       }
-      self.carray_ok = true
+      self.ctx.carray_ok = true
       container = check_expr(arr)
-      self.carray_ok = false
+      self.ctx.carray_ok = false
       if container.is_carray() {
         if wrap_caught {
           ix.proven = true
@@ -4064,8 +4082,8 @@ pub class Checker {
       saved_self = self.self_ty
       saved_name = self.self_name
       saved_floors = self.lam_scopes
-      saved_in = self.in_default
-      saved_owner = self.default_owner
+      saved_in = self.ctx.in_default
+      saved_owner = self.ctx.default_owner
       self.scopes = []
       push_scope()
       floors: Array(Int) = []
@@ -4076,14 +4094,14 @@ pub class Checker {
       self.current_module = ty.mod_name
       self.self_ty = nil
       self.self_name = ""
-      self.in_default = true
-      self.default_owner = ty
+      self.ctx.in_default = true
+      self.ctx.default_owner = ty
       got = check_expr_as(v, f.ty)
       if !ty_assignable(got, f.ty) {
         fail(v.loc, "cannot assign ${show_beside(got, f.ty)} to ${show_beside(f.ty, got)}")
       }
-      self.in_default = saved_in
-      self.default_owner = saved_owner
+      self.ctx.in_default = saved_in
+      self.ctx.default_owner = saved_owner
       self.self_name = saved_name
       self.self_ty = saved_self
       self.current_module = saved_mod
@@ -4322,9 +4340,9 @@ pub class Checker {
   }
 
   pub fn check_name(expr: Expr, has_want: Bool, want: Ty): Ty {
-    as_recv = self.recv_name
-    self.recv_name = false
-    if self.place_names.size > 0 {
+    as_recv = self.ctx.recv_name
+    self.ctx.recv_name = false
+    if self.walk.place_names.size > 0 {
       if pt = place_use(expr, has_want, want) {
         return pt
       }
@@ -4339,7 +4357,7 @@ pub class Checker {
         if existing = lookup("self") {
           return existing
         }
-        if self.in_default {
+        if self.ctx.in_default {
           fail(expr.loc, "a field default cannot use self: defaults are evaluated before initialize; set the field in initialize instead")
           return t_int()
         }
@@ -4427,7 +4445,7 @@ pub class Checker {
       }
       tn = type_receiver(expr)
       if tn.size > 0 {
-        self.recv_type = tn
+        self.ctx.recv_type = tn
         return t_int()
       }
     }
@@ -4447,8 +4465,8 @@ pub class Checker {
       fail(expr.loc, "${expr.ident} needs type arguments")
       return t_int()
     }
-    if self.in_default {
-      if owner = self.default_owner, ft = owner.field_named(expr.ident) {
+    if self.ctx.in_default {
+      if owner = self.ctx.default_owner, ft = owner.field_named(expr.ident) {
         fail(expr.loc, "a field default cannot read another field (${expr.ident} of ${owner.show()}): defaults are evaluated before initialize, in declaration order; compute it in initialize instead")
         return t_int()
       }
@@ -4506,7 +4524,7 @@ pub class Checker {
     if expr.int_bits <= literal_int_max(ty) {
       return ty
     }
-    if !has_want && self.lit_arg && expr.value_str.size == 0 {
+    if !has_want && self.ctx.lit_arg && expr.value_str.size == 0 {
       return t_uint64()
     }
     if expr.value_str.size > 0 {
@@ -4730,10 +4748,10 @@ pub class Checker {
     if e.kind != ex_int {
       return check_expr(e)
     }
-    saved = self.lit_arg
-    self.lit_arg = true
+    saved = self.ctx.lit_arg
+    self.ctx.lit_arg = true
     got = check_expr(e)
-    self.lit_arg = saved
+    self.ctx.lit_arg = saved
     got
   }
 
@@ -5796,9 +5814,9 @@ pub class Checker {
           }
         }
         none: Ty? = nil
-        self.in_new = true
+        self.ctx.in_new = true
         found = match_method(ty.name, "initialize", arg_tys, none, expr.loc, shown, ty.mod_name, int_literal_flags(expr.args))
-        self.in_new = false
+        self.ctx.in_new = false
         if sig = found {
           fill_defaults(expr, sig.node)
           i = 0
@@ -6347,13 +6365,13 @@ pub class Checker {
     mark = err_count()
     object = t_int()
     if tn.size == 0 {
-      self.recv_name = recv.kind == ex_name
-      self.recv_type = ""
-      self.carray_ok = expr.callee == "to_s" && expr.args.size == 0
+      self.ctx.recv_name = recv.kind == ex_name
+      self.ctx.recv_type = ""
+      self.ctx.carray_ok = expr.callee == "to_s" && expr.args.size == 0
       object = check_expr(recv)
-      self.carray_ok = false
-      self.recv_name = false
-      tn = self.recv_type
+      self.ctx.carray_ok = false
+      self.ctx.recv_name = false
+      tn = self.ctx.recv_type
     }
     if tn.size > 0 {
       for a in expr.args {
@@ -6535,10 +6553,10 @@ pub class Checker {
   // An `each` block: its statements are checked as the code around it,
   // so a `return` leaves the function with the function's result type.
   pub fn check_switch(expr: Expr, has_want: Bool, want: Ty): Ty {
-    stmt_mode = self.switch_stmt
-    self.switch_stmt = false
-    tail_mode = self.switch_tail
-    self.switch_tail = false
+    stmt_mode = self.ctx.switch_stmt
+    self.ctx.switch_stmt = false
+    tail_mode = self.ctx.switch_tail
+    self.ctx.switch_tail = false
     if expr.op == tk_if && expr.else_body.size == 1 {
       if t = check_if_value(expr.else_body[0], has_want, want) {
         return t
@@ -6553,8 +6571,8 @@ pub class Checker {
     disc = t_int()
     if cond = expr.cond {
       ct = t_int()
-      if pre = self.switch_pre {
-        self.switch_pre = nil
+      if pre = self.ctx.switch_pre {
+        self.ctx.switch_pre = nil
         ct = pre
       } else {
         ct = check_expr(cond)
@@ -7294,8 +7312,8 @@ pub class Checker {
       }
       // std.sync's Mutex(T): one type argument, cell: T, gate: UInt64.
       t = object.ty_args[0]
-      dropped = self.with_drop == expr.loc.show()
-      self.with_drop = ""
+      dropped = self.ctx.with_drop == expr.loc.show()
+      self.ctx.with_drop = ""
       refuse_block_param_outer(b, expr.callee)
       self.push_scope()
       bind(b.params[0], t)
@@ -7494,8 +7512,8 @@ pub class Checker {
   // join as a value switch's do. nil when every branch leaves (return,
   // break, continue, exit, panic).
   pub fn check_if_value(stmt: Stmt, has_want: Bool, want: Ty): Ty? {
-    void_ok = self.if_void_ok
-    self.if_void_ok = false
+    void_ok = self.ctx.if_void_ok
+    self.ctx.if_void_ok = false
     self.push_scope()
     for el in stmt.pre {
       check_cond_element(el)

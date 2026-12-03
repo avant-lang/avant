@@ -49,14 +49,14 @@ import parser
 import checker.consts
 
 pub fn (checker_self: Checker) clear_places {
-  checker_self.place_roots = Hash(String, String).new()
-  checker_self.place_names = []
-  checker_self.place_scopes = []
-  checker_self.place_arrs = []
-  checker_self.place_idxs = []
-  checker_self.place_walked = []
-  checker_self.place_lams = []
-  checker_self.place_tasks = []
+  checker_self.walk.place_roots = Hash(String, String).new()
+  checker_self.walk.place_names = []
+  checker_self.walk.place_scopes = []
+  checker_self.walk.place_arrs = []
+  checker_self.walk.place_idxs = []
+  checker_self.walk.place_walked = []
+  checker_self.walk.place_lams = []
+  checker_self.walk.place_tasks = []
 }
 
 // The walked array as written, for the refusal of a change through its
@@ -81,24 +81,24 @@ pub fn (checker_self: Checker) walked_text(e: Expr): String {
 }
 
 pub fn (checker_self: Checker) add_place(name: String, arr: String, idx: String, walked: String) {
-  checker_self.place_names.push(name)
-  checker_self.place_scopes.push(checker_self.lookup_index(name))
-  checker_self.place_arrs.push(arr)
-  checker_self.place_idxs.push(idx)
-  checker_self.place_walked.push(walked)
-  checker_self.place_lams.push(checker_self.lam_exprs.size)
-  checker_self.place_tasks.push(checker_self.in_task)
+  checker_self.walk.place_names.push(name)
+  checker_self.walk.place_scopes.push(checker_self.lookup_index(name))
+  checker_self.walk.place_arrs.push(arr)
+  checker_self.walk.place_idxs.push(idx)
+  checker_self.walk.place_walked.push(walked)
+  checker_self.walk.place_lams.push(checker_self.lam_exprs.size)
+  checker_self.walk.place_tasks.push(checker_self.in_task)
 }
 
 pub fn (checker_self: Checker) end_places(saved: Int) {
-  while checker_self.place_names.size > saved {
-    checker_self.place_names.pop()
-    checker_self.place_scopes.pop()
-    checker_self.place_arrs.pop()
-    checker_self.place_idxs.pop()
-    checker_self.place_walked.pop()
-    checker_self.place_lams.pop()
-    checker_self.place_tasks.pop()
+  while checker_self.walk.place_names.size > saved {
+    checker_self.walk.place_names.pop()
+    checker_self.walk.place_scopes.pop()
+    checker_self.walk.place_arrs.pop()
+    checker_self.walk.place_idxs.pop()
+    checker_self.walk.place_walked.pop()
+    checker_self.walk.place_lams.pop()
+    checker_self.walk.place_tasks.pop()
   }
 }
 
@@ -315,7 +315,7 @@ pub fn (checker_self: Checker) begin_for_place(stmt: Stmt) {
 pub fn (checker_self: Checker) note_place_root(hidden: String, walked: Expr) {
   root = checker_self.expr_root_name(walked)
   if root.size > 0 {
-    checker_self.place_roots[hidden] = root
+    checker_self.walk.place_roots[hidden] = root
   }
 }
 
@@ -325,9 +325,9 @@ pub fn (checker_self: Checker) note_place_root(hidden: String, walked: Expr) {
 // the scope the caller pushed.
 pub fn (checker_self: Checker) begin_block_place(b: Block, recv: Expr, array: Ty, elem: Ty) {
   if b.place_arr.size == 0 {
-    checker_self.place_count += 1
-    b.place_arr = "__place${checker_self.place_count}_xs"
-    b.place_idx = "__place${checker_self.place_count}_i"
+    checker_self.walk.place_count += 1
+    b.place_arr = "__place${checker_self.walk.place_count}_xs"
+    b.place_idx = "__place${checker_self.walk.place_count}_i"
   }
   checker_self.bind(b.place_arr, array)
   checker_self.note_place_root(b.place_arr, recv)
@@ -351,7 +351,7 @@ pub fn (checker_self: Checker) bind_walk_param(expr: Expr, b: Block, array: Ty, 
   checker_self.bind(b.params[0], elem)
   checker_self.note_for_var(b.params[0], 6)
   if recv = expr.receiver {
-    checker_self.walk_texts.push(checker_self.walked_text(recv))
+    checker_self.walk.walk_texts.push(checker_self.walked_text(recv))
   }
 }
 
@@ -362,21 +362,21 @@ pub fn (checker_self: Checker) begin_plain_walk(stmt: Stmt) {
     return
   }
   if v = stmt.pre[0].value {
-    checker_self.walk_texts.push(checker_self.walked_text(v))
+    checker_self.walk.walk_texts.push(checker_self.walked_text(v))
   }
 }
 
 pub fn (checker_self: Checker) end_plain_walks(saved: Int) {
-  while checker_self.walk_texts.size > saved {
-    checker_self.walk_texts.pop()
+  while checker_self.walk.walk_texts.size > saved {
+    checker_self.walk.walk_texts.pop()
   }
 }
 
 pub fn (checker_self: Checker) end_for_vars(saved: Int) {
-  while checker_self.for_names.size > saved {
-    checker_self.for_names.pop()
-    checker_self.for_scopes.pop()
-    checker_self.for_kinds.pop()
+  while checker_self.walk.for_names.size > saved {
+    checker_self.walk.for_names.pop()
+    checker_self.walk.for_scopes.pop()
+    checker_self.walk.for_kinds.pop()
   }
 }
 
@@ -389,18 +389,18 @@ pub fn (checker_self: Checker) place_use(expr: Expr, has_want: Bool, want: Ty): 
     return nil
   }
   name = expr.ident
-  if checker_self.lam_exprs.size > checker_self.place_lams[i] {
+  if checker_self.lam_exprs.size > checker_self.walk.place_lams[i] {
     checker_self.fail(expr.loc, "a lambda cannot capture ${name}: ${name} is an element of the walked array, in place, and the lambda could outlive the step; copy it first (q = ${name}) and capture the copy")
     return checker_self.lookup(name)
   }
-  if checker_self.in_task > checker_self.place_tasks[i] {
+  if checker_self.in_task > checker_self.walk.place_tasks[i] {
     checker_self.fail(expr.loc, "a task cannot capture ${name}: ${name} is an element of the walked array, in place; copy it first (q = ${name}) and capture the copy")
     return checker_self.lookup(name)
   }
   arr = Expr.new(ex_name, expr.loc)
-  arr.ident = checker_self.place_arrs[i]
+  arr.ident = checker_self.walk.place_arrs[i]
   ix = Expr.new(ex_name, expr.loc)
-  ix.ident = checker_self.place_idxs[i]
+  ix.ident = checker_self.walk.place_idxs[i]
   expr.kind = ex_index
   expr.ident = ""
   expr.left = arr
@@ -415,7 +415,7 @@ pub fn (checker_self: Checker) place_use(expr: Expr, has_want: Bool, want: Ty): 
 // A change of the walked array's size or order through its own name,
 // inside the walk: refused. True when it failed.
 pub fn (checker_self: Checker) refuse_walk_change(expr: Expr, recv: Expr): Bool {
-  if checker_self.place_names.size == 0 && checker_self.walk_texts.size == 0 {
+  if checker_self.walk.place_names.size == 0 && checker_self.walk.walk_texts.size == 0 {
     return false
   }
   c = if expr.kind == ex_field { expr.ident } else { expr.callee }
@@ -433,17 +433,17 @@ pub fn (checker_self: Checker) refuse_walk_change(expr: Expr, recv: Expr): Bool 
   // to read (it reads the size again), but a sort or a reverse would
   // make it read some elements twice and miss others.
   if array_verb_has(c, av_reorders) {
-    for w in checker_self.walk_texts {
+    for w in checker_self.walk.walk_texts {
       if w == text {
         checker_self.fail(expr.loc, "cannot ${c} ${text} while walking it: the walk reads the elements by their positions, so it would read some twice and miss others; ${c} it before or after the loop")
         return true
       }
     }
   }
-  i = checker_self.place_names.size - 1
+  i = checker_self.walk.place_names.size - 1
   while i >= 0 {
-    if checker_self.place_walked[i] == text {
-      p = checker_self.place_names[i]
+    if checker_self.walk.place_walked[i] == text {
+      p = checker_self.walk.place_names[i]
       checker_self.fail(expr.loc, "cannot ${c} ${text} while walking it: ${p} is an element of ${text}, in place, and a change of its size or order would move it; collect the changes and apply them after the loop, or walk an index (i = 0, while i < ${text}.size)")
       return true
     }
@@ -456,7 +456,7 @@ pub fn (checker_self: Checker) refuse_walk_change(expr: Expr, recv: Expr): Bool 
 // the for variables): noted, refused once every method is checked when
 // it changes its receiver.
 pub fn (checker_self: Checker) note_copy_call(expr: Expr, recv: Expr) {
-  if checker_self.for_names.size == 0 || recv.kind != ex_name {
+  if checker_self.walk.for_names.size == 0 || recv.kind != ex_name {
     return
   }
   k = checker_self.for_var_kind(recv.ident)
@@ -464,14 +464,14 @@ pub fn (checker_self: Checker) note_copy_call(expr: Expr, recv: Expr) {
     return
   }
   if rt = recv.ty, rt.is_struct(), expr.resolved.size > 0 {
-    checker_self.copy_calls.push(expr)
-    checker_self.copy_call_names.push(recv.ident)
-    checker_self.copy_call_kinds.push(k)
+    checker_self.walk.copy_calls.push(expr)
+    checker_self.walk.copy_call_names.push(recv.ident)
+    checker_self.walk.copy_call_kinds.push(k)
   }
 }
 
 pub fn (checker_self: Checker) check_copy_calls {
-  if checker_self.copy_calls.size == 0 || checker_self.any_err() {
+  if checker_self.walk.copy_calls.size == 0 || checker_self.any_err() {
     return
   }
   rw = ReceiverWrites.new()
@@ -481,10 +481,10 @@ pub fn (checker_self: Checker) check_copy_calls {
   for f in checker_self.pending {
     rw.add(f)
   }
-  for i, e in checker_self.copy_calls {
+  for i, e in checker_self.walk.copy_calls {
     if rw.writes(e.resolved) {
       name = if e.kind == ex_field { e.ident } else { e.callee }
-      checker_self.fail(e.loc, "this call changes a copy: ${name} changes its receiver, and ${copy_param_what(checker_self.copy_call_names[i], checker_self.copy_call_kinds[i])}")
+      checker_self.fail(e.loc, "this call changes a copy: ${name} changes its receiver, and ${copy_param_what(checker_self.walk.copy_call_names[i], checker_self.walk.copy_call_kinds[i])}")
       return
     }
   }
@@ -691,10 +691,10 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
     recv.ident = pt.ident
     call.receiver = recv
     call.block = bl
-    walk = Stmt.new(st_expr, at)
-    walk.expr = call
+    walk_stmt = Stmt.new(st_expr, at)
+    walk_stmt.expr = call
     body: Array(Stmt) = []
-    body.push(walk)
+    body.push(walk_stmt)
     body.push(Stmt.new(st_break, at))
     stmt.body = body
     stmt.cond = nil
@@ -976,10 +976,10 @@ pub fn (checker_self: Checker) note_for_position(stmt: Stmt) {
     return
   }
   if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") {
-    i = checker_self.for_names.size - 1
+    i = checker_self.walk.for_names.size - 1
     while i >= 0 {
-      if checker_self.for_names[i] == pi.ident {
-        checker_self.for_kinds[i] = 10
+      if checker_self.walk.for_names[i] == pi.ident {
+        checker_self.walk.for_kinds[i] = 10
         return
       }
       i -= 1
@@ -1048,7 +1048,7 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
     } else if p.ok {
       w = WalkPending.new(at, p.callees)
       w.stmt = stmt
-      checker_self.walk_pending.push(w)
+      checker_self.walk.walk_pending.push(w)
     }
   }
 }
@@ -1064,7 +1064,7 @@ pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array
   } else if p.ok {
     w = WalkPending.new(array, p.callees)
     w.expr = expr
-    checker_self.walk_pending.push(w)
+    checker_self.walk.walk_pending.push(w)
   }
 }
 
@@ -1122,7 +1122,7 @@ pub class WalkProof {
 
 // The body's part of the proof of a walk over an Array of type arr.
 pub fn (checker_self: Checker) walk_proof(body: Array(Stmt), arr: Ty, verbs: Int): WalkProof {
-  p = WalkProof.new(arr, checker_self.walk_reach)
+  p = WalkProof.new(arr, checker_self.walk.walk_reach)
   p.verbs = verbs
   if type.ty_has_var(arr) {
     // A generic body's Array may be any instance's: proven per instance.
@@ -1675,7 +1675,7 @@ fn ws_hook(name: String): Bool {
 }
 
 pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
-  if checker_self.walk_pending.size == 0 || checker_self.any_err() {
+  if checker_self.walk.walk_pending.size == 0 || checker_self.any_err() {
     return
   }
   ws = WalkSummary.new()
@@ -1690,14 +1690,14 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
   }
   seeds: Array(Int) = []
   seeds.concat(ws.hook_fns)
-  for w0 in checker_self.walk_pending {
+  for w0 in checker_self.walk.walk_pending {
     for c0 in w0.callees {
       seeds.push(ws_find(ws, c0))
     }
   }
   ws_build(ws, seeds)
-  for w in checker_self.walk_pending {
-    may = ws_answers(ws, w.arr, checker_self.walk_reach)
+  for w in checker_self.walk.walk_pending {
+    may = ws_answers(ws, w.arr, checker_self.walk.walk_reach)
     key = mangle_ty(w.arr)
     ok = true
     if h = ws.hooks_ok.get(key) {
@@ -1729,5 +1729,5 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
       }
     }
   }
-  checker_self.walk_pending = []
+  checker_self.walk.walk_pending = []
 }
