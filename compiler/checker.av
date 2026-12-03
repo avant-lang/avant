@@ -1736,6 +1736,12 @@ pub class Checker {
     if cond = el.cond {
       got = check_expr(cond)
       if el.bind.size > 0 {
+        if el.opt_chain {
+          if !(got.is_union() && got.members.size == 2 && got.includes_nil()) {
+            fail(el.loc, "optional chaining `?.` requires an optional (T?), got ${got.show()}")
+            return
+          }
+        }
         success = if_assign_success(got, cond.loc)
         if el.loop_head && el.else_bind.size == 0 && !self.has_err() {
           loop_drops_error(got, cond.loc)
@@ -7655,6 +7661,12 @@ pub class Checker {
     check_cond_element(stmt)
     t1 = check_value_branch(stmt.then_body, has_want, want)
     self.pop_scope()
+    if stmt.opt_chain {
+      if a = t1, a.is_void() {
+        stmt.else_body = [stmt_expr(stmt.loc, Expr.new(ex_void, stmt.loc))]
+        return t_void()
+      }
+    }
     t2: Ty? = nil
     if stmt.else_bind.size > 0 {
       if fty = check_else_bind(stmt) {

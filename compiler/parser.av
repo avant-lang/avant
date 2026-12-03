@@ -90,6 +90,7 @@ pub class Parser {
   // The `defer` statements parsed so far: a `for` whose body holds one
   // has a latch (parse_for).
   defers_seen: Int = 0
+  opt_chain_n: Int = 0
   // The nesting bound: depth counts the blocks, expressions and type
   // names open on the parser's stack; peak is the deepest level the
   // expression being parsed reaches, which a chain built in a loop
@@ -428,7 +429,7 @@ pub class Parser {
       return
     }
     kind = self.look_ahead_non_nl().kind
-    if kind == tk_dot || kind == tk_question {
+    if kind == tk_dot || kind == tk_question || kind == tk_question_dot {
       self.skip_newlines()
     }
   }
@@ -3376,6 +3377,58 @@ pub class Parser {
           tr = Expr.new(ex_try, at)
           tr.inner = cur
           cur = tr
+        }
+        case tk_question_dot {
+          at = self.bump().loc
+          self.opt_chain_n += 1
+          tmp_name = "__opt_${self.opt_chain_n}"
+          recv_ref = Expr.new(ex_name, at)
+          recv_ref.ident = tmp_name
+          inner_expr = Expr.new(ex_nil, at)
+          if self.current().kind == tk_l_bracket {
+            bat = self.bump().loc
+            self.skip_newlines()
+            idxe = self.parse_expr()
+            self.skip_newlines()
+            ix = Expr.new(ex_index, bat)
+            while match_tok(tk_comma) {
+              self.skip_newlines()
+              ix.elems.push(self.parse_expr())
+              self.skip_newlines()
+            }
+            expect(tk_r_bracket)
+            ix.left = recv_ref
+            ix.right = idxe
+            inner_expr = ix
+          } else {
+            field = self.take_name_after_dot()
+            if self.current().kind == tk_l_paren {
+              args = self.parse_call_args(field.value)
+              call = Expr.new(ex_call, at)
+              call.callee = field.value
+              call.args = args
+              take_arg_names(call)
+              call.receiver = recv_ref
+              inner_expr = call
+            } else {
+              fa = Expr.new(ex_field, at)
+              fa.object = recv_ref
+              fa.ident = field.value
+              fa.bare_name = field.loc
+              inner_expr = fa
+            }
+          }
+          st = Stmt.new(st_if, at)
+          st.cond = cur
+          st.bind = tmp_name
+          st.opt_chain = true
+          st.then_body.push(stmt_expr(at, inner_expr))
+          st.else_body.push(stmt_expr(at, Expr.new(ex_nil, at)))
+          ife = Expr.new(ex_switch, at)
+          ife.op = tk_if
+          ife.has_else = true
+          ife.else_body.push(st)
+          cur = ife
         }
         case tk_l_paren {
           at = self.current().loc

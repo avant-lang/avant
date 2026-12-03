@@ -1,0 +1,101 @@
+import std.testing
+
+struct Profile {
+  email: String?
+  tags: Array(String)?
+
+  fn domain: String? {
+    if e = self.email {
+      if at = e.index_of("@") {
+        return e[(at + 1)..]
+      }
+    }
+    nil
+  }
+}
+
+class User {
+  pub name: String
+  pub profile: Profile?
+  pub hits: Int = 0
+
+  fn initialize(self.name, self.profile) {
+  }
+
+  pub fn bump {
+    self.hits += 1
+  }
+
+  pub fn label(prefix: String): String {
+    "${prefix}:${self.name}"
+  }
+}
+
+fn find_user(found: Bool, with_profile: Bool, with_email: Bool): User? {
+  if !found {
+    return nil
+  }
+  p: Profile? = if with_profile {
+    em: String? = if with_email { "ada@avant.dev" } else { nil }
+    Profile { email: em, tags: ["admin", "core"] }
+  } else {
+    nil
+  }
+  User.new("Ada", p)
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("optional field chaining and ?? fallback", () {
+    u1 = find_user(true, true, true)
+    u2 = find_user(true, true, false)
+    u3 = find_user(true, false, false)
+    u4 = find_user(false, false, false)
+
+    t.check_eq(u1?.profile?.email ?? "none", "ada@avant.dev", "full chain present")
+    t.check_eq(u2?.profile?.email ?? "none", "none", "leaf optional is nil")
+    t.check_eq(u3?.profile?.email ?? "none", "none", "middle optional is nil")
+    t.check_eq(u4?.profile?.email ?? "none", "none", "root optional is nil")
+    nil
+  })
+
+  t.test("optional method calls, flattening R?? -> R?, and void calls", () {
+    u1 = find_user(true, true, true)
+    u4 = find_user(false, false, false)
+
+    t.check_eq(u1?.profile?.domain() ?? "unknown", "avant.dev", "chained optional method returning T? flattens")
+    t.check_eq(u4?.profile?.domain() ?? "unknown", "unknown", "short-circuit on nil root")
+    t.check_eq(u1?.label("user") ?? "nobody", "user:Ada", "method with args")
+    t.check_eq(u4?.label("user") ?? "nobody", "nobody", "method with args on nil")
+
+    // Void-returning optional method call
+    u1?.bump()
+    u4?.bump()
+    t.check_eq(u1?.hits ?? -1, 1, "void optional method ran on non-nil")
+    nil
+  })
+
+  t.test("optional indexing ?.[]", () {
+    u1 = find_user(true, true, true)
+    u3 = find_user(true, false, false)
+    t.check_eq(u1?.profile?.tags?.[0] ?? "empty", "admin", "optional index 0")
+    t.check_eq(u1?.profile?.tags?.[1] ?? "empty", "core", "optional index 1")
+    t.check_eq(u3?.profile?.tags?.[0] ?? "empty", "empty", "optional index on nil chain")
+    nil
+  })
+
+  t.test("short-circuit evaluates receiver once", () {
+    calls = 0
+    get_nil = (): User? {
+      calls += 1
+      nil
+    }
+    res = get_nil()?.profile?.email ?? "fallback"
+    t.check_eq(res, "fallback", "fallback returned")
+    t.check_eq(calls, 1, "receiver evaluated exactly once")
+    nil
+  })
+
+  t.finish()
+}

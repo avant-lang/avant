@@ -507,7 +507,11 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
   if lw.failed() {
     return lw.lw_b.c_i32(0)
   }
-  if e.op == tk_if && e.else_body.size == 1 && rty != mt_void {
+  if e.op == tk_if && e.else_body.size == 1 {
+    if rty == mt_void {
+      lw.lower_if(e.else_body[0])
+      return lw.lw_b.c_i32(0)
+    }
     // An `if` used as a value: each branch writes the result
     // temporary.
     dest = lw.lw_b.temp(rty)
