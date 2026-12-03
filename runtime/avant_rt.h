@@ -821,6 +821,8 @@ void avant_gate_signal(void *obj, uint64_t off);
 void avant_gate_broadcast(void *obj, uint64_t off);
 int64_t avant_clock_ms(void);
 int64_t avant_clock_us(void);
+void *avant_callback_ptr(void *obj);
+void *avant_callback_from_ptr(void *p);
 
 void avant_io_init_argv(int32_t argc, void *argv);
 void *avant_argv(void);

@@ -2956,3 +2956,14 @@ int64_t avant_clock_us(void) {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
+
+void *avant_callback_ptr(void *obj) {
+  return obj;
+}
+
+void *avant_callback_from_ptr(void *p) {
+  if (!p) {
+    avant_trap_c_null_at("sync.Callback.from_ptr", 0);
+  }
+  return p;
+}

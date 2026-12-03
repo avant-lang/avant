@@ -1291,6 +1291,37 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   b = lw.lw_b
   c = e.callee
   if recv = e.receiver {
+    if e.resolved == "sync.Callback.from_ptr" && e.args.size == 1 {
+      if cb_ty = recv.ty, cb_ty.ty_args.size == 1 {
+        p_op = lw.lower_expr(e.args[0])
+        if lw.failed() {
+          return b.c_i32(0)
+        }
+        cb_mty = lw.ty_at(cb_ty, e.loc, "sync.Callback.from_ptr")
+        ret_mty = lw.ty_at(cb_ty.ty_args[0], e.loc, "sync.Callback.from_ptr result")
+        if lw.failed() {
+          return b.c_i32(0)
+        }
+        get_sym = ""
+        for ms in lw.lw_syms.methods {
+          if ms.name == "get" && ms.owner == cb_ty.name && ms.node.mod_name == "std.sync" {
+            if s = lw.lw_fn_syms.get(ms.node.emit_name) {
+              get_sym = s
+              break
+            }
+          }
+        }
+        if get_sym.size == 0 {
+          lw.refuse(e.loc, "sync.Callback.from_ptr without std.sync's Callback.get (internal)")
+          return b.c_i32(0)
+        }
+        lw.at(e.loc)
+        fp_args: Array(MOperand) = [p_op]
+        cb_ref = lw.call_to(cb_mty, "avant_callback_from_ptr", fp_args)
+        get_args: Array(MOperand) = [cb_ref]
+        return lw.call_to(ret_mty, get_sym, get_args)
+      }
+    }
     if rt = recv.ty {
       if rt.is_join() && c == "join" {
         return lw.lower_join(e, recv)
@@ -1311,6 +1342,35 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
       return lw.lower_spawn(e)
     }
     return nil
+  }
+  if c == "avant_callback_pin" && e.args.size == 1 {
+    o = lw.lower_expr(e.args[0])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    pargs: Array(MOperand) = [o]
+    b.call(-1, "avant_pin", pargs)
+    return b.c_i32(0)
+  }
+  if c == "avant_callback_unpin" && e.args.size == 1 {
+    o = lw.lower_expr(e.args[0])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    uargs: Array(MOperand) = [o]
+    b.call(-1, "avant_unpin", uargs)
+    return b.c_i32(0)
+  }
+  if c == "avant_callback_ptr" && e.args.size == 1 {
+    o = lw.lower_expr(e.args[0])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    cargs: Array(MOperand) = [o]
+    return lw.call_to(mt_ptr, "avant_callback_ptr", cargs)
   }
   if c == "avant_gate_new" && e.args.size == 0 {
     lw.at(e.loc)

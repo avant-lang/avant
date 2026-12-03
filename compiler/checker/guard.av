@@ -1202,6 +1202,20 @@ pub fn (checker_self: Checker) check_send(expr: Expr) {
   }
 }
 
+pub fn (checker_self: Checker) check_callback_new(expr: Expr) {
+  if checker_self.has_err() || expr.args.size != 1 {
+    return
+  }
+  arg = expr.args[0]
+  if t = arg.ty {
+    if !checker_self.send_crosses(t) {
+      checker_self.fail(arg.loc, "sync.Callback.new: a ${t.show()} cannot be shared with a C callback: pass a plain value, a const class, a sync.Channel, a sync.Mutex, or a shareable fn closure")
+      return
+    }
+    checker_self.note_handles(t, arg.loc, "sync.Callback.new cannot hold this ${t.show()}")
+  }
+}
+
 // ---- What a Mutex may guard (option 2).
 //
 // Inside `with` the rules above read the block's code, not the methods
