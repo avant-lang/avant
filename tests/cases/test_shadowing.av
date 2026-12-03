@@ -1,0 +1,73 @@
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("for range and array shadowing preserves outer local", () {
+    i = 100
+    sum = 0
+    for i in 0..4 {
+      sum += i
+    }
+    t.check_eq(sum, 6, "range sum")
+    t.check_eq(i, 100, "outer i preserved after range for")
+
+    x = "outer"
+    total = 0
+    for x in [10, 20, 30] {
+      total += x
+    }
+    t.check_eq(total, 60, "array sum with different-type shadow")
+    t.check_eq(x, "outer", "outer x preserved after array for")
+
+    // Nested same-name for loops
+    count = 0
+    for i in 0..3 {
+      for i in 0..2 {
+        count += 1
+      }
+    }
+    t.check_eq(count, 6, "nested same-name for loops")
+    t.check_eq(i, 100, "outer i still 100")
+
+    // Shadowing iterable's own name: `for xs in xs`
+    xs = [1, 2, 3]
+    s2 = 0
+    for xs in xs {
+      s2 += xs
+    }
+    t.check_eq(s2, 6, "for xs in xs sum")
+    t.check_eq(xs.size, 3, "outer xs untouched")
+    nil
+  })
+
+  t.test("inlined block / lambda parameter shadowing preserves outer local", () {
+    x = 999
+    doubled = [1, 2, 3].map((x) { x * 2 })
+    t.check_eq(doubled.sum(), 12, "map shadowed param")
+    t.check_eq(x, 999, "outer x untouched after map")
+
+    a = 42
+    arr = [3, 1, 2]
+    arr.sort (a, b) { a < b }
+    t.check_eq(arr[0], 1, "sort worked")
+    t.check_eq(a, 42, "outer a untouched after sort")
+
+    k = "keep"
+    h = ["a": 1, "b": 2]
+    hsum = 0
+    for k, v in h {
+      hsum += v
+    }
+    t.check_eq(hsum, 3, "hash walk sum")
+    t.check_eq(k, "keep", "outer k untouched after hash walk")
+
+    i = 77
+    built = Array(Int).new(3, (i) { i * 10 })
+    t.check_eq(built[2], 20, "Array.new shadowed i")
+    t.check_eq(i, 77, "outer i untouched after Array.new")
+    nil
+  })
+
+  t.finish()
+}

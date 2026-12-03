@@ -102,51 +102,274 @@ pub fn (checker_self: Checker) end_places(saved: Int) {
   }
 }
 
-// A `for` loop's variable is the loop's own: it exists from the loop's
-// first step to its end, and a name that already exists here (a local,
-// a parameter, an outer loop's variable) is refused. Reusing one would
-// make the loop assign that variable at each step and leave its last
-// value there (and an inner loop of the same name would move the outer
-// loop's counter); Avant has no shadowing for a loop to fall back on (a
-// declaration of an existing name is refused too). A field's name is
-// refused by the loop's store, which names `self.field`.
+fn shadow_map_drop(map: Hash(String, String), names: Array(String)): Hash(String, String) {
+  out = Hash(String, String).new()
+  for k, v in map {
+    skip = false
+    for n in names {
+      if n == k {
+        skip = true
+        break
+      }
+    }
+    if !skip {
+      out[k] = v
+    }
+  }
+  out
+}
+
+fn shadow_rename_block(b: Block, map: Hash(String, String)) {
+  if map.size == 0 {
+    return
+  }
+  sub = if b.params.size > 0 { shadow_map_drop(map, b.params) } else { map }
+  if sub.size > 0 {
+    shadow_rename_stmts(b.body, sub)
+  }
+}
+
+fn shadow_rename_expr(e: Expr, map: Hash(String, String)) {
+  if map.size == 0 {
+    return
+  }
+  if e.kind == ex_name {
+    if fresh = map.get(e.ident) {
+      e.ident = fresh
+    }
+    return
+  }
+  if l = e.left {
+    shadow_rename_expr(l, map)
+  }
+  if r = e.right {
+    shadow_rename_expr(r, map)
+  }
+  if o = e.object {
+    shadow_rename_expr(o, map)
+  }
+  if inn = e.inner {
+    shadow_rename_expr(inn, map)
+  }
+  if rec = e.receiver {
+    shadow_rename_expr(rec, map)
+  }
+  if c = e.cond {
+    shadow_rename_expr(c, map)
+  }
+  if s = e.size_expr {
+    shadow_rename_expr(s, map)
+  }
+  if sl = e.splice {
+    shadow_rename_expr(sl, map)
+  }
+  for a in e.args {
+    shadow_rename_expr(a, map)
+  }
+  for el in e.elems {
+    shadow_rename_expr(el, map)
+  }
+  for fe in e.field_exprs {
+    shadow_rename_expr(fe, map)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      shadow_rename_expr(pe, map)
+    }
+  }
+  for sw in e.cases {
+    sw_binds: Array(String) = []
+    for lb in sw.labels {
+      if lb.bind.size > 0 {
+        sw_binds.push(lb.bind)
+      }
+    }
+    sub = if sw_binds.size > 0 { shadow_map_drop(map, sw_binds) } else { map }
+    shadow_rename_stmts(sw.body, sub)
+  }
+  if e.else_body.size > 0 {
+    sub = if expr_is_else_guard(e) && e.ident.size > 0 { shadow_map_drop(map, [e.ident]) } else { map }
+    shadow_rename_stmts(e.else_body, sub)
+  }
+  if b = e.block {
+    shadow_rename_block(b, map)
+  }
+}
+
+fn shadow_rename_stmt(st: Stmt, map: Hash(String, String)) {
+  if map.size == 0 {
+    return
+  }
+  // An inner `for` loop introduces its own loop-bound variable(s). Its
+  // header expressions (iterable / range bounds) are evaluated in the
+  // outer scope and must be renamed with `map`, while its own bound
+  // variable(s) shadow `map` inside the inner loop's cond and body.
+  if st.kind == st_while && st.for_kind > 0 {
+    inner_binds: Array(String) = []
+    if st.for_kind == 1 || st.for_kind == range_kind_pending {
+      if st.pre.size > 0 {
+        if t = st.pre[0].target, t.ident.size > 0 && t.ident != "_" && !t.ident.starts_with("__") {
+          inner_binds.push(t.ident)
+        }
+      }
+    } else if st.for_kind == 2 {
+      if st.pre.size > 1 {
+        if pi = st.pre[1].target, pi.ident.size > 0 && pi.ident != "_" && !pi.ident.starts_with("__") {
+          inner_binds.push(pi.ident)
+        }
+      }
+      bi = 0
+      while bi < st.body.size && (st.body[bi].for_kind == 4 || st.body[bi].for_kind == 5) {
+        if bt = st.body[bi].target, bt.ident.size > 0 && bt.ident != "_" && !bt.ident.starts_with("__") {
+          inner_binds.push(bt.ident)
+        }
+        bi += 1
+      }
+    } else if st.for_kind == 9 && st.body.size > 4 {
+      if t9 = st.body[4].target, t9.ident.size > 0 && t9.ident != "_" && !t9.ident.starts_with("__") {
+        inner_binds.push(t9.ident)
+      }
+    }
+    for ps in st.pre {
+      if pv = ps.value {
+        shadow_rename_expr(pv, map)
+      }
+    }
+    sub = if inner_binds.size > 0 { shadow_map_drop(map, inner_binds) } else { map }
+    if c = st.cond {
+      shadow_rename_expr(c, sub)
+    }
+    shadow_rename_stmts(st.body, sub)
+    return
+  }
+  if e = st.expr {
+    shadow_rename_expr(e, map)
+  }
+  if v = st.value {
+    shadow_rename_expr(v, map)
+  }
+  if t = st.target {
+    shadow_rename_expr(t, map)
+  }
+  if c = st.cond {
+    shadow_rename_expr(c, map)
+  }
+  if st.pre.size > 0 {
+    shadow_rename_stmts(st.pre, map)
+  }
+  if st.then_body.size > 0 {
+    sub = if st.bind.size > 0 { shadow_map_drop(map, [st.bind]) } else { map }
+    shadow_rename_stmts(st.then_body, sub)
+  }
+  if st.else_body.size > 0 {
+    sub = if st.else_bind.size > 0 { shadow_map_drop(map, [st.else_bind]) } else { map }
+    shadow_rename_stmts(st.else_body, sub)
+  }
+  if st.body.size > 0 {
+    shadow_rename_stmts(st.body, map)
+  }
+}
+
+fn shadow_rename_stmts(stmts: Array(Stmt), map: Hash(String, String)) {
+  if map.size == 0 {
+    return
+  }
+  for st in stmts {
+    shadow_rename_stmt(st, map)
+  }
+}
+
+pub fn (checker_self: Checker) shadow_fresh(name: String): String {
+  checker_self.shadow_n += 1
+  "__sh_${checker_self.shadow_n}_${name}"
+}
+
+// A `for` loop's variable is the loop's own: when it matches a name
+// already in scope, alpha-rename the loop's binding and body references
+// to a fresh hidden name so the outer variable is untouched and safe
+// across closures, places, and MIR lowering.
 pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
-  name = ""
   if stmt.for_kind == 1 && stmt.pre.size > 0 {
     if t = stmt.pre[0].target {
       name = t.ident
-    }
-  }
-  if stmt.for_kind == 2 && stmt.body.size > 0 && (stmt.body[0].for_kind == 4 || stmt.body[0].for_kind == 5) {
-    if t = stmt.body[0].target {
-      name = t.ident
-    }
-    if stmt.pre.size > 1 {
-      // `for i, x in xs`: the position is the loop's own too.
-      if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") {
-        checker_self.refuse_for_name(stmt, pi.ident)
+      if name.size > 0 && name != "_" && !name.starts_with("__") {
+        if _ = checker_self.lookup(name) {
+          fresh = checker_self.shadow_fresh(name)
+          t.ident = fresh
+          map = [name: fresh]
+          if c = stmt.cond {
+            shadow_rename_expr(c, map)
+          }
+          shadow_rename_stmts(stmt.body, map)
+        }
       }
     }
-  }
-  if stmt.for_kind == 8 && stmt.body.size > 0 {
-    // A walk over next, checked again (a copy of the tree).
-    name = stmt.body[0].bind
-  }
-  if stmt.for_kind == 9 && stmt.body.size > 4 {
-    // A walk over fields, checked again.
-    if t9 = stmt.body[4].target {
-      name = t9.ident
-    }
-  }
-  if name.size == 0 {
     return
   }
-  checker_self.refuse_for_name(stmt, name)
-}
-
-pub fn (checker_self: Checker) refuse_for_name(stmt: Stmt, name: String) {
-  if old = checker_self.lookup(name) {
-    checker_self.fail(stmt.loc, "for ${name} in ...: ${name} already names a variable here; a loop's variable is the loop's own and ends with the loop (reusing ${name} would assign it at every step and leave the last value there): give the loop's variable a name of its own")
+  if stmt.for_kind == 2 && stmt.body.size > 0 && (stmt.body[0].for_kind == 4 || stmt.body[0].for_kind == 5) {
+    pos_map = Hash(String, String).new()
+    if stmt.pre.size > 1 {
+      if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") && pi.ident != "_" {
+        if _ = checker_self.lookup(pi.ident) {
+          fresh = checker_self.shadow_fresh(pi.ident)
+          pos_map[pi.ident] = fresh
+          pi.ident = fresh
+        }
+      }
+    }
+    if pos_map.size > 0 {
+      if c = stmt.cond {
+        shadow_rename_expr(c, pos_map)
+      }
+      shadow_rename_stmts(stmt.body, pos_map)
+    }
+    vmap = Hash(String, String).new()
+    bi = 0
+    while bi < stmt.body.size && (stmt.body[bi].for_kind == 4 || stmt.body[bi].for_kind == 5) {
+      if t = stmt.body[bi].target {
+        name = t.ident
+        if name.size > 0 && name != "_" && !name.starts_with("__") {
+          if _ = checker_self.lookup(name) {
+            fresh = checker_self.shadow_fresh(name)
+            t.ident = fresh
+            vmap[name] = fresh
+          }
+        }
+      }
+      bi += 1
+    }
+    if vmap.size > 0 {
+      for i in bi..stmt.body.size {
+        shadow_rename_stmt(stmt.body[i], vmap)
+      }
+    }
+    return
+  }
+  if stmt.for_kind == 8 && stmt.body.size > 0 {
+    name = stmt.body[0].bind
+    if name.size > 0 && name != "_" && !name.starts_with("__") {
+      if _ = checker_self.lookup(name) {
+        fresh = checker_self.shadow_fresh(name)
+        stmt.body[0].bind = fresh
+        shadow_rename_stmts(stmt.body[0].then_body, [name: fresh])
+      }
+    }
+    return
+  }
+  if stmt.for_kind == 9 && stmt.body.size > 4 {
+    if t9 = stmt.body[4].target {
+      name = t9.ident
+      if name.size > 0 && name != "_" && !name.starts_with("__") {
+        if _ = checker_self.lookup(name) {
+          fresh = checker_self.shadow_fresh(name)
+          t9.ident = fresh
+          vmap = [name: fresh]
+          for i in 5..stmt.body.size {
+            shadow_rename_stmt(stmt.body[i], vmap)
+          }
+        }
+      }
+    }
   }
 }
 
@@ -275,10 +498,18 @@ pub fn (checker_self: Checker) check_enum_lit(expr: Expr, has_want: Bool, want: 
 // would otherwise be that variable, assigned at every step and left with
 // the last value).
 pub fn (checker_self: Checker) refuse_block_param_outer(b: Block, what: String) {
-  for name in b.params {
-    if old = checker_self.lookup(name) {
-      checker_self.fail(b.loc, "|${name}|: ${name} already names a variable here; a parameter of ${what}'s block is the block's own and ends with it (reusing ${name} would assign it at every step and leave the last value there): give the parameter a name of its own")
+  map = Hash(String, String).new()
+  for i, name in b.params {
+    if name.size > 0 && name != "_" && !name.starts_with("__") {
+      if _ = checker_self.lookup(name) {
+        fresh = checker_self.shadow_fresh(name)
+        b.params[i] = fresh
+        map[name] = fresh
+      }
     }
+  }
+  if map.size > 0 {
+    shadow_rename_stmts(b.body, map)
   }
 }
 
