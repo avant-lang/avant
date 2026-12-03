@@ -568,6 +568,64 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   return out;
 }
 
+int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
+  AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
+  g_ssl_err[0] = 0;
+  g_ssl_status = 0;
+  if (!c || c->fd < 0) {
+    set_err("connection is closed");
+    g_ssl_status = -1;
+    return -1;
+  }
+  if (!buf_obj || max_n <= 0) {
+    return 0;
+  }
+  size_t want = (size_t)(max_n > 1048576 ? 1048576 : max_n);
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &buf_obj);
+  int64_t cur = avant_buf_size(buf_obj);
+  avant_buf_ensure(buf_obj, cur + (int64_t)want);
+  uint8_t *dst = avant_buf_bytes(buf_obj);
+  if (!dst) {
+    set_err("out of memory");
+    g_ssl_status = -1;
+    return -1;
+  }
+  avant_pin(dst);
+  avant_gc_native_begin();
+  ssize_t got = 0;
+  if (c->is_tls) {
+    ERR_clear_error();
+    got = (ssize_t)SSL_read(c->ssl, dst + cur, (int)want);
+    if (got < 0) {
+      int err = SSL_get_error(c->ssl, (int)got);
+      if (err == SSL_ERROR_ZERO_RETURN) {
+        got = 0;
+      } else {
+        set_err_openssl("TLS read failed");
+        g_ssl_status = -1;
+      }
+    }
+  } else {
+    do {
+      got = recv(c->fd, dst + cur, want, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+      set_err(strerror(errno));
+      g_ssl_status = -1;
+    }
+  }
+  avant_gc_native_end();
+  avant_unpin(dst);
+  if (g_ssl_status != 0) {
+    return -1;
+  }
+  if (got > 0) {
+    avant_buf_set_size(buf_obj, cur + (int64_t)got);
+  }
+  return (int64_t)got;
+}
+
 int32_t avant_ssl_take_status(void) {
   int32_t s = g_ssl_status;
   g_ssl_status = 0;

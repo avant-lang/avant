@@ -536,5 +536,41 @@ fn main: Int {
     nil
   })
 
+  t.test("Conn.read_into appends directly into Buf", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          buf = Buf.new()
+          buf.push_str("pre:")
+          while true {
+            if n = c.read_into(buf, 16) {
+              if n == 0 {
+                break
+              }
+            } else {
+              break
+            }
+          }
+          c.close()
+          closed_err = if _ = c.read_into(buf, 16) { "0" } else { "1" }
+          _ = ch.send("${buf.to_s()}|${closed_err}")
+        } else {
+          _ = ch.send("ERR")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        _ = sc.write_str("hello-read-into-world")
+        sc.close()
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "pre:hello-read-into-world|1", "read_into appends to Buf, hits EOF, and rejects closed conn")
+    }
+    nil
+  })
+
   t.finish()
 }

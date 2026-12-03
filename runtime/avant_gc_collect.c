@@ -840,6 +840,13 @@ static void gc_collect_full_phase(GcWhy why, int allow_move) {
     gc_heap.ctr.sticky.keep_bytes += gc_heap.keep_young_live;
   }
   young_cap_settle();
+  /* If a full collection ran while in the tenured-birth phase and
+   * reclaimed more than 1/8 of the cycle's peak heap, the workload is no
+   * longer keeping nearly everything: exit the phase immediately instead
+   * of retiring up to TENURE_GAP_MAX more budgets into mature. */
+  if (gc_heap.tenure_on && gc_heap.live * 8 < gc_heap.cycle_peak * 7) {
+    gc_heap.tenure_on = 0;
+  }
   gc_heap.mature_since_full = 0;
   gc_heap.promoted_since_full = 0;
   gc_heap.retain_hist[gc_heap.retain_at++ % RETAIN_CYCLES] =

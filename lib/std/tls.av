@@ -18,6 +18,7 @@ lib ssl_rt {
   fun avant_ssl_listener_port(listener: Ptr(Void)): Int32
   fun avant_ssl_write_bytes(conn: Ptr(Void), data: Bytes): Int
   fun avant_ssl_read_bytes(conn: Ptr(Void), max_n: Int): Bytes
+  fun avant_ssl_read_into(conn: Ptr(Void), buf: Buf, max_n: Int): Int
   fun avant_ssl_take_status: Int32
   fun avant_ssl_last_err: String
   fun avant_ssl_set_timeouts(conn: Ptr(Void), read_ms: Int32, write_ms: Int32): Int32
@@ -83,14 +84,30 @@ pub class Conn {
     TlsError { msg: "connection is closed" }
   }
 
+  // Reads up to `max` bytes and appends them directly into `buf` without
+  // allocating an intermediate Bytes object. Returns 0 on clean EOF.
+  pub fn read_into(buf: Buf, max: Int = 8192): Int | TlsError {
+    if p = raw {
+      n = ssl_rt.avant_ssl_read_into(p, buf, max)
+      if ssl_rt.avant_ssl_take_status() != 0 || n < 0 {
+        return last_err("read failed")
+      }
+      return n
+    }
+    TlsError { msg: "connection is closed" }
+  }
+
   pub fn read_all(max: Int = 1048576): Bytes | TlsError {
     buf = Buf.new()
     while buf.size < max {
-      chunk = self.read(8192)?
-      if chunk.size == 0 {
+      want = max - buf.size
+      if want > 8192 {
+        want = 8192
+      }
+      n = self.read_into(buf, want)?
+      if n == 0 {
         break
       }
-      buf.push_bytes(chunk)
     }
     buf.to_s().bytes
   }
@@ -100,13 +117,12 @@ pub class Conn {
     if n <= 0 {
       return "".bytes
     }
-    buf = Buf.new()
+    buf = Buf.new(n)
     while buf.size < n {
-      chunk = self.read(n - buf.size)?
-      if chunk.size == 0 {
+      got = self.read_into(buf, n - buf.size)?
+      if got == 0 {
         return TlsError { msg: "unexpected EOF" }
       }
-      buf.push_bytes(chunk)
     }
     buf.to_s().bytes
   }
