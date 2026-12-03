@@ -4,11 +4,16 @@
 # them. One line per function: the object that defines it, its name.
 #
 # How the list is chosen: every LangArena program (the 50 tasks and their
-# twins) is profiled (perf record, cycles, up to 8 s each), and a runtime
-# function is listed when it takes at least 2% of one program's cycles.
-# The list is by profile, not by name: a function falls off it, or comes
-# onto it, when a profile says so. A name the build no longer finds stops
-# the build, so the list cannot go stale silently.
+# twins) is profiled three times (perf record, cycles, up to 8 s each) and
+# each runtime function's share is taken as the median across the 3 runs.
+# Hysteresis prevents flip-flopping and placement churn across releases:
+#   - join threshold:  median >= 2.5% of any program's cycles
+#   - leave threshold: median <  1.5% across all programs
+#   - order: append-only (existing entries keep their order; newly joining
+#     functions are appended at the end so existing hot functions do not shift).
+# Use tools/hot-hysteresis.py to apply this rule to profile summaries.
+# A name the build no longer finds stops the build, so the list cannot go
+# stale silently.
 avant_array.o avant_array_fill_i32
 avant_array.o avant_bwt_inverse
 avant_array.o avant_bwt_transform
