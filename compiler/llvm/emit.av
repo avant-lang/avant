@@ -41,6 +41,7 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   if m.globals.size > 0 {
     ll_const_facts(e)
   }
+  ll_collect_addr_taken(e)
   for func in m.funcs {
     ll_function(e, func)
   }
@@ -501,6 +502,44 @@ fn ll_param_facts(e: LlEmit, f: MFunc, i: Int, ty: Int): String {
   " nonnull align 8 dereferenceable(${e.ts.layouts[l].size})"
 }
 
+fn ll_collect_addr_taken(e: LlEmit) {
+  for f in e.m.funcs {
+    for blk in f.blocks {
+      for st in blk.stmts {
+        if fo = st.indirect, fo.kind == mok_fn {
+          _ = e.addr_taken.add(fo.text)
+        }
+        for o in st.args {
+          if o.kind == mok_fn {
+            _ = e.addr_taken.add(o.text)
+          }
+        }
+        if r = st.rv {
+          for o2 in [r.a, r.b] {
+            if x = o2, x.kind == mok_fn {
+              _ = e.addr_taken.add(x.text)
+            }
+          }
+          for o3 in r.ops {
+            if o3.kind == mok_fn {
+              _ = e.addr_taken.add(o3.text)
+            }
+          }
+        }
+      }
+      if tm = blk.term {
+        if o = tm.cond, o.kind == mok_fn {
+          _ = e.addr_taken.add(o.text)
+        }
+      }
+    }
+  }
+}
+
+fn ll_use_fastcc(e: LlEmit, f: MFunc): Bool {
+  e.shadows_on && !f.external && !f.symbol.ends_with("#cb") && !f.first_frame() && !e.addr_taken.has(f.symbol)
+}
+
 fn ll_function(e: LlEmit, f: MFunc) {
   e.f = f
   e.v.func = f
@@ -525,7 +564,8 @@ fn ll_function(e: LlEmit, f: MFunc) {
   // collection while it runs (ll_param_facts).
   ll_gc_frame_layout(e, f)
   ll_gc_frame_check_lazy(e, f)
-  e.out.push_str("define ${linkage}${rtext} ${ll_sym(f.symbol)}(")
+  cc = if ll_use_fastcc(e, f) { "fastcc " } else { "" }
+  e.out.push_str("define ${linkage}${cc}${rtext} ${ll_sym(f.symbol)}(")
   for i, param in s.params {
     if i > 0 {
       e.out.push_str(", ")
@@ -893,7 +933,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       }
       args = "${args}i32 ${ll_caller_site(e)}"
     }
-    result = ll_emit_call(e, ret == mt_void, e.llt(ret), ll_sym(g.symbol), args)
+    result = ll_emit_call_cc(e, ret == mt_void, ll_use_fastcc(e, g), e.llt(ret), ll_sym(g.symbol), args)
   } else if x = e.m.ext(st.callee) {
     if x.name == "avant_gc_poll" {
       // The request flag's test, the call only when set.
@@ -1136,12 +1176,17 @@ fn ll_caller_site(e: LlEmit): String {
 }
 
 fn ll_emit_call(e: LlEmit, is_void: Bool, ret: String, callee: String, args: String): String {
+  ll_emit_call_cc(e, is_void, false, ret, callee, args)
+}
+
+fn ll_emit_call_cc(e: LlEmit, is_void: Bool, fast: Bool, ret: String, callee: String, args: String): String {
+  cc = if fast { "fastcc " } else { "" }
   if is_void {
-    e.line("call ${ret} ${callee}(${args})")
+    e.line("call ${cc}${ret} ${callee}(${args})")
     return ""
   }
   t = e.tmp()
-  e.line("${t} = call ${ret} ${callee}(${args})")
+  e.line("${t} = call ${cc}${ret} ${callee}(${args})")
   t
 }
 
