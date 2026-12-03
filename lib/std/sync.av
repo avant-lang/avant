@@ -51,36 +51,66 @@ pub class Channel(T) {
     self.slots = Array(T?).new(n)
   }
 
-  pub fn send(value: T): Bool {
+  pub fn send(value: T, timeout_ms: Int = -1): Bool {
     avant_gate_lock(gate)
     ok = false
+    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
     if cap == 0 {
-      while has && !closed {
-        avant_gate_wait(gate)
-      }
-      if !closed {
-        self.cell = value
-        self.has = true
-        self.sent = sent + 1
-        mine = sent
-        avant_gate_broadcast(gate)
-        while taken < mine && !closed {
-          avant_gate_wait(gate)
+      if timeout_ms == 0 {
+        // Non-blocking rendezvous send has no buffer slot to place into.
+      } else {
+        timed_out = false
+        while has && !closed && !timed_out {
+          if timeout_ms < 0 {
+            avant_gate_wait(gate)
+          } else {
+            rem = deadline - now_ms()
+            if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+              timed_out = true
+            }
+          }
         }
-        if taken >= mine {
-          ok = true
-        } else {
-          // Closed before a receiver took it: the value goes back.
-          self.cell = nil
-          self.has = false
+        if !closed && !has && !timed_out {
+          self.cell = value
+          self.has = true
+          self.sent = sent + 1
+          mine = sent
           avant_gate_broadcast(gate)
+          while taken < mine && !closed && !timed_out {
+            if timeout_ms < 0 {
+              avant_gate_wait(gate)
+            } else {
+              rem = deadline - now_ms()
+              if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+                timed_out = true
+              }
+            }
+          }
+          if taken >= mine {
+            ok = true
+          } else {
+            // Closed or timed out before a receiver took it: the value goes back.
+            self.cell = nil
+            self.has = false
+            avant_gate_broadcast(gate)
+          }
         }
       }
     } else {
-      while count == cap && !closed {
-        avant_gate_wait(gate)
+      timed_out = false
+      while count == cap && !closed && !timed_out {
+        if timeout_ms < 0 {
+          avant_gate_wait(gate)
+        } else if timeout_ms == 0 {
+          timed_out = true
+        } else {
+          rem = deadline - now_ms()
+          if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+            timed_out = true
+          }
+        }
       }
-      if !closed {
+      if !closed && count < cap && !timed_out {
         slots[(head + count) % cap] = value
         self.count = count + 1
         avant_gate_broadcast(gate)
@@ -91,12 +121,27 @@ pub class Channel(T) {
     ok
   }
 
-  pub fn recv: T? {
+  pub fn try_send(value: T): Bool {
+    self.send(value, 0)
+  }
+
+  pub fn recv(timeout_ms: Int = -1): T? {
     avant_gate_lock(gate)
     got: T? = nil
+    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
     if cap == 0 {
-      while !has && !closed {
-        avant_gate_wait(gate)
+      timed_out = false
+      while !has && !closed && !timed_out {
+        if timeout_ms < 0 {
+          avant_gate_wait(gate)
+        } else if timeout_ms == 0 {
+          timed_out = true
+        } else {
+          rem = deadline - now_ms()
+          if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+            timed_out = true
+          }
+        }
       }
       if has {
         got = cell
@@ -106,8 +151,18 @@ pub class Channel(T) {
         avant_gate_broadcast(gate)
       }
     } else {
-      while count == 0 && !closed {
-        avant_gate_wait(gate)
+      timed_out = false
+      while count == 0 && !closed && !timed_out {
+        if timeout_ms < 0 {
+          avant_gate_wait(gate)
+        } else if timeout_ms == 0 {
+          timed_out = true
+        } else {
+          rem = deadline - now_ms()
+          if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+            timed_out = true
+          }
+        }
       }
       if count > 0 {
         got = slots[head]
@@ -119,6 +174,10 @@ pub class Channel(T) {
     }
     avant_gate_unlock(gate)
     got
+  }
+
+  pub fn try_recv: T? {
+    self.recv(0)
   }
 
   pub fn close {

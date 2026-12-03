@@ -1332,6 +1332,23 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
     b.call(r, c, lw.gate_args(p0.local, p0.proj[1].field))
     return lw.tmp(mt_bool, b.rv_cmp(mop_ne, b.copy_local(r), b.c_i32(0)))
   }
+  if c == "avant_gate_wait_timeout" && e.args.size == 2 {
+    p1 = lw.place_of(e.args[0])
+    ms = lw.lower_expr(e.args[1])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    if p1.proj.size != 2 || p1.proj[0].kind != mpk_deref || p1.proj[1].kind != mpk_field {
+      lw.refuse(e.loc, "a gate that is not a field of its object")
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    gargs = lw.gate_args(p1.local, p1.proj[1].field)
+    gargs.push(ms)
+    r = b.temp(mt_i32)
+    b.call(r, c, gargs)
+    return lw.tmp(mt_bool, b.rv_cmp(mop_ne, b.copy_local(r), b.c_i32(0)))
+  }
   if mir_gate_builtin(c) && e.args.size == 1 {
     // The gate field's object and offset (the checker allows only a
     // field, whose place is its holder's local, a deref and the field).

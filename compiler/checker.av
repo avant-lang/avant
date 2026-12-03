@@ -6513,7 +6513,7 @@ pub class Checker {
       return dispatch_method(expr, object, expected)
     }
     if object.is_agg() {
-      if expr.callee == "send" && is_sync_ty(object, "Channel") {
+      if (expr.callee == "send" || expr.callee == "try_send") && is_sync_ty(object, "Channel") {
         // What a send carries crosses a task (checker/guard.av).
         sent = dispatch_method(expr, object, expected)
         check_send(expr)
@@ -7402,6 +7402,11 @@ pub class Checker {
     if expr.callee == "avant_gate_wait" {
       is_gate = true
     }
+    if expr.callee == "avant_gate_wait_timeout" {
+      _ = check_expr_as(expr.args[0], t_uint64())
+      _ = check_expr_as(expr.args[1], t_int())
+      return t_bool()
+    }
     if expr.callee == "avant_gate_signal" {
       is_gate = true
     }
@@ -7427,7 +7432,7 @@ pub class Checker {
   }
 
   pub fn is_gate_name(name: String): Bool {
-    name == "avant_gate_new" || name == "avant_gate_lock" || name == "avant_gate_unlock" || name == "avant_gate_wait" || name == "avant_gate_signal" || name == "avant_gate_broadcast" || name == "avant_gate_poisoned" || name == "avant_gate_clear_poison"
+    name == "avant_gate_new" || name == "avant_gate_lock" || name == "avant_gate_unlock" || name == "avant_gate_wait" || name == "avant_gate_wait_timeout" || name == "avant_gate_signal" || name == "avant_gate_broadcast" || name == "avant_gate_poisoned" || name == "avant_gate_clear_poison"
   }
 
   pub fn check_join(expr: Expr, handle: Ty): Ty {

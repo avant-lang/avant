@@ -815,6 +815,7 @@ uint64_t avant_gate_new(void);
 void avant_gate_lock(void *obj, uint64_t off);
 void avant_gate_unlock(void *obj, uint64_t off);
 void avant_gate_wait(void *obj, uint64_t off);
+int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms);
 void avant_gate_signal(void *obj, uint64_t off);
 void avant_gate_broadcast(void *obj, uint64_t off);
 int64_t avant_clock_ms(void);

@@ -763,7 +763,7 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
   if lw.failed() {
     return b.c_i32(0)
   }
-  if e.callee == "send" && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && args.size == 1 {
+  if (e.callee == "send" || e.callee == "try_send") && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && (args.size == 1 || args.size == 2) {
     // What a send carries is the receiver's own: an Array is copied
     // here, at every level of an array of arrays; a const class or struct
     // holding collections freezes them before crossing.
