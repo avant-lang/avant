@@ -1,0 +1,89 @@
+import std.testing
+import std.sync
+
+const origin = (10, 20)
+
+fn divmod(a: Int, b: Int): (Int, Int) {
+  (a / b, a % b)
+}
+
+fn swap(p: (T, U)): (U, T) {
+  (p.1, p.0)
+}
+
+fn maybe_pair(ok: Bool): (Int, String)? {
+  if ok {
+    return (42, "ok")
+  }
+  nil
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("literals, field indexing, and nested .0.1", () {
+    p = (1, "two", true)
+    t.check_eq(p.0, 1, "p.0")
+    t.check_eq(p.1, "two", "p.1")
+    t.check(p.2, "p.2")
+
+    nested = ((10, 20), "hi")
+    t.check_eq(nested.0.0, 10, "nested.0.0")
+    t.check_eq(nested.0.1, 20, "nested.0.1")
+    t.check_eq(nested.1, "hi", "nested.1")
+
+    t.check_eq(origin.0 + origin.1, 30, "const tuple")
+    nil
+  })
+
+  t.test("destructuring a, b = expr, (a, b) = expr, _, and for (a, b)", () {
+    q, r = divmod(17, 5)
+    t.check_eq(q, 3, "q == 3")
+    t.check_eq(r, 2, "r == 2")
+
+    (x, y) = swap((100, "abc"))
+    t.check_eq(x, "abc", "swapped .0")
+    t.check_eq(y, 100, "swapped .1")
+
+    _, only_second = divmod(23, 4)
+    t.check_eq(only_second, 3, "discard first with _")
+
+    pairs: Array((String, Int)) = [("a", 1), ("b", 2), ("c", 3)]
+    sum = 0
+    names = Buf.new()
+    for (k, v) in pairs {
+      names.push_str(k)
+      sum += v
+    }
+    t.check_eq(names.to_s(), "abc", "for (k, v) names")
+    t.check_eq(sum, 6, "for (k, v) sum")
+    nil
+  })
+
+  t.test("structural ==, Hash keys, optional chaining, and Channel", () {
+    t.check((1, "a") == (1, "a"), "tuple == true")
+    t.check((1, "a") != (1, "b"), "tuple != true")
+
+    h = Hash((Int, String), Int).new()
+    h[(1, "x")] = 10
+    h[(2, "y")] = 20
+    t.check_eq(h.get((1, "x")) ?? -1, 10, "tuple as Hash key 1")
+    t.check_eq(h.get((2, "y")) ?? -1, 20, "tuple as Hash key 2")
+
+    t.check_eq(maybe_pair(true)?.0 ?? -1, 42, "optional tuple ?.0 present")
+    t.check_eq(maybe_pair(false)?.0 ?? -1, -1, "optional tuple ?.0 nil")
+
+    ch = sync.Channel((Int, String)).new(2)
+    h_task = spawn {
+      _ = ch.send((7, "seven"))
+      0
+    }
+    _ = h_task.join()
+    got = ch.recv() ?? (0, "")
+    t.check_eq(got.0, 7, "tuple over Channel .0")
+    t.check_eq(got.1, "seven", "tuple over Channel .1")
+    nil
+  })
+
+  t.finish()
+}

@@ -91,6 +91,8 @@ pub class Parser {
   // has a latch (parse_for).
   defers_seen: Int = 0
   opt_chain_n: Int = 0
+  tuple_n: Int = 0
+  pub used_tuples: Bool = false
   // The nesting bound: depth counts the blocks, expressions and type
   // names open on the parser's stack; peak is the deepest level the
   // expression being parsed reaches, which a chain built in a loop
@@ -2017,12 +2019,30 @@ pub class Parser {
       return self.parse_fn_type()
     }
     if self.current().kind == tk_l_paren {
-      // Grouping parentheses: `(fn(Int): Int)?` is an optional function,
-      // where `fn(Int): Int?` returns an optional; `(A | B)?` is `A | B | Nil`.
-      self.bump()
+      // Grouping parentheses `(fn(Int): Int)?`, `(A | B)?`, or tuple type `(A, B)`.
+      tloc = self.bump().loc
       self.skip_newlines()
       grouped = self.parse_type_name()
       self.skip_newlines()
+      if self.current().kind == tk_comma {
+        args: Array(TypeName) = [grouped]
+        while match_tok(tk_comma) {
+          self.skip_newlines()
+          if self.current().kind == tk_r_paren {
+            break
+          }
+          args.push(self.parse_type_name())
+          self.skip_newlines()
+        }
+        expect(tk_r_paren)
+        if args.size > 8 {
+          fail(tloc, "tuple types support at most 8 elements, got ${args.size}")
+        }
+        self.used_tuples = true
+        tn = TypeName.new(tloc, "Tuple${args.size}")
+        tn.args = args
+        return tn
+      }
       expect(tk_r_paren)
       return grouped
     }
@@ -2092,7 +2112,11 @@ pub class Parser {
       }
       mark = self.err_count()
       start_idx = self.index
-      stmts.push(self.parse_lead_stmt())
+      if self.tuple_destructure_ahead() {
+        self.parse_tuple_destructure(stmts)
+      } else {
+        stmts.push(self.parse_lead_stmt())
+      }
       if new_err_since(mark) {
         self.sync_stmt()
         if self.index == start_idx && self.current().kind != tk_eof && self.current().kind != tk_r_brace {
@@ -2637,21 +2661,115 @@ pub class Parser {
     rb
   }
 
+  pub fn tuple_destructure_ahead: Bool {
+    i = self.index
+    if i >= self.tokens.size {
+      return false
+    }
+    parens = self.tokens[i].kind == tk_l_paren
+    if parens {
+      i += 1
+    }
+    count = 0
+    while true {
+      if i >= self.tokens.size || self.tokens[i].kind != tk_ident {
+        return false
+      }
+      count += 1
+      i += 1
+      if i < self.tokens.size && self.tokens[i].kind == tk_comma {
+        i += 1
+        if parens && i < self.tokens.size && self.tokens[i].kind == tk_r_paren {
+          break
+        }
+      } else {
+        break
+      }
+    }
+    if count < 2 {
+      return false
+    }
+    if parens {
+      if i >= self.tokens.size || self.tokens[i].kind != tk_r_paren {
+        return false
+      }
+      i += 1
+    }
+    i < self.tokens.size && self.tokens[i].kind == tk_eq
+  }
+
+  pub fn parse_tuple_destructure(into: Array(Stmt)) {
+    loc = self.current().loc
+    parens = match_tok(tk_l_paren)
+    names: Array(Token) = []
+    while true {
+      names.push(expect(tk_ident))
+      if match_tok(tk_comma) {
+        if parens && self.current().kind == tk_r_paren {
+          break
+        }
+      } else {
+        break
+      }
+    }
+    if parens {
+      expect(tk_r_paren)
+    }
+    expect(tk_eq)
+    self.skip_newlines()
+    rhs = maybe_trailing_block(self.parse_expr())
+    self.tuple_n += 1
+    tmp = "__tup_${self.tuple_n}"
+    into.push(for_assign(loc, tmp, rhs))
+    for i, tok in names {
+      if tok.value != "_" {
+        fa = Expr.new(ex_field, tok.loc)
+        fa.object = for_name_expr(tok.loc, tmp)
+        fa.ident = "_${i}"
+        fa.bare_name = tok.loc
+        into.push(for_assign(tok.loc, tok.value, fa))
+      }
+    }
+  }
+
   pub fn parse_for: Stmt {
     loc = expect(tk_for).loc
     self.skip_newlines()
-    var_tok = expect(tk_ident)
-    self.skip_newlines()
-    // `for i, x in xs`: the position, then the element.
+    tuple_binders: Array(Token) = []
+    var_tok = Token.new(tk_ident, loc, "")
     pos_name = ""
-    if self.current().kind == tk_comma {
+    if self.current().kind == tk_l_paren {
       self.bump()
       self.skip_newlines()
-      pos_name = var_tok.value
+      while true {
+        tuple_binders.push(expect(tk_ident))
+        self.skip_newlines()
+        if match_tok(tk_comma) {
+          self.skip_newlines()
+          if self.current().kind == tk_r_paren {
+            break
+          }
+        } else {
+          break
+        }
+      }
+      expect(tk_r_paren)
+      self.skip_newlines()
+      self.tuple_n += 1
+      var_tok = Token.new(tk_ident, loc, "__for_tup_${self.tuple_n}")
+    } else {
       var_tok = expect(tk_ident)
       self.skip_newlines()
-      if var_tok.value == pos_name {
-        fail(var_tok.loc, "for ${pos_name}, ${pos_name} in ...: the position and the element need two names")
+      // `for i, x in xs`: the position, then the element.
+      if self.current().kind == tk_comma {
+        self.bump()
+        self.skip_newlines()
+        pos_name = var_tok.value
+        var_tok = expect(tk_ident)
+        self.skip_newlines()
+        if var_tok.value == pos_name {
+          fail(var_tok.loc, "for ${pos_name}, ${pos_name} in ...: the position and the element need two names")
+        }
       }
     }
     expect(tk_in)
@@ -2747,6 +2865,17 @@ pub class Parser {
     elem_set = for_assign(loc, var_tok.value, elem_expr)
     elem_set.for_kind = 4
     s2.body.push(elem_set)
+    for ti, ttok in tuple_binders {
+      if ttok.value != "_" {
+        fa = Expr.new(ex_field, ttok.loc)
+        fa.object = for_name_expr(ttok.loc, var_tok.value)
+        fa.ident = "_${ti}"
+        fa.bare_name = ttok.loc
+        tset = for_assign(ttok.loc, ttok.value, fa)
+        tset.for_kind = 4
+        s2.body.push(tset)
+      }
+    }
     latched = self.defers_seen > seen_walk
     if latched {
       s2.body.concat(raw_body2)
@@ -3284,6 +3413,29 @@ pub class Parser {
               fa.bare_name = sp.loc
               cur = fa
             }
+          } else if self.current().kind == tk_integer {
+            itok = self.bump()
+            fa = Expr.new(ex_field, at)
+            fa.object = cur
+            fa.ident = "_${itok.value}"
+            fa.bare_name = itok.loc
+            cur = fa
+          } else if self.current().kind == tk_float {
+            ftok = self.bump()
+            fparts = ftok.value.split(".")
+            if fparts.size == 2 {
+              fa1 = Expr.new(ex_field, at)
+              fa1.object = cur
+              fa1.ident = "_${fparts[0]}"
+              fa1.bare_name = ftok.loc
+              fa2 = Expr.new(ex_field, at)
+              fa2.object = fa1
+              fa2.ident = "_${fparts[1]}"
+              fa2.bare_name = ftok.loc
+              cur = fa2
+            } else {
+              fail(ftok.loc, "invalid tuple index `.${ftok.value}`")
+            }
           } else {
             field = self.take_name_after_dot()
             if field.kind != tk_ident {
@@ -3400,6 +3552,13 @@ pub class Parser {
             ix.left = recv_ref
             ix.right = idxe
             inner_expr = ix
+          } else if self.current().kind == tk_integer {
+            itok = self.bump()
+            fa = Expr.new(ex_field, at)
+            fa.object = recv_ref
+            fa.ident = "_${itok.value}"
+            fa.bare_name = itok.loc
+            inner_expr = fa
           } else {
             field = self.take_name_after_dot()
             if self.current().kind == tk_l_paren {
@@ -3591,13 +3750,37 @@ pub class Parser {
       return self.parse_paren_lambda()
     }
     if k == tk_l_paren {
-      self.bump()
+      tloc = self.bump().loc
       self.skip_newlines()
       old = self.allow_struct_lit
       self.allow_struct_lit = true
       expr = maybe_trailing_block(self.parse_expr())
-      self.allow_struct_lit = old
       self.skip_newlines()
+      if self.current().kind == tk_comma {
+        elems: Array(Expr) = [expr]
+        while match_tok(tk_comma) {
+          self.skip_newlines()
+          if self.current().kind == tk_r_paren {
+            break
+          }
+          elems.push(maybe_trailing_block(self.parse_expr()))
+          self.skip_newlines()
+        }
+        self.allow_struct_lit = old
+        expect(tk_r_paren)
+        if elems.size > 8 {
+          fail(tloc, "tuple literals support at most 8 elements, got ${elems.size}")
+        }
+        self.used_tuples = true
+        st = Expr.new(ex_struct, tloc)
+        st.type_name = "Tuple${elems.size}"
+        for i, el in elems {
+          st.field_names.push("_${i}")
+          st.field_exprs.push(el)
+        }
+        return st
+      }
+      self.allow_struct_lit = old
       expect(tk_r_paren)
       return expr
     }
@@ -4487,7 +4670,11 @@ pub class Parser {
       }
       mark = self.err_count()
       start_idx = self.index
-      block.body.push(self.parse_lead_stmt())
+      if self.tuple_destructure_ahead() {
+        self.parse_tuple_destructure(block.body)
+      } else {
+        block.body.push(self.parse_lead_stmt())
+      }
       if new_err_since(mark) {
         self.sync_stmt()
         if self.index == start_idx && self.current().kind != tk_eof && self.current().kind != tk_r_brace {

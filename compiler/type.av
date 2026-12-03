@@ -511,6 +511,18 @@ pub class Ty {
   }
 
   pub fn show_as(q: Bool): String {
+    if q && self.mod_name == "prelude_tuples" && self.ty_args.size >= 2 {
+      buf = Buf.new()
+      buf.push_str("(")
+      for i, ty_arg in self.ty_args {
+        if i > 0 {
+          buf.push_str(", ")
+        }
+        buf.push_str(ty_arg.show_as(q))
+      }
+      buf.push_str(")")
+      return buf.to_s()
+    }
     if q && self.mod_name.starts_with("std.") {
       last = std_last_name(self.mod_name)
       if self.origin.size > 0 && self.ty_args.size > 0 {

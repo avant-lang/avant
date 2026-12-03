@@ -318,6 +318,7 @@ pub class Loader {
   wants_prelude: Bool = false
   wants_task: Bool = false
   wants_fmt: Bool = false
+  wants_tuples: Bool = false
   wants_prelude_more: Bool = false
   lib_read: Bool = false
   lib_rec: String = ""
@@ -641,6 +642,9 @@ pub class Loader {
       if self.wants_fmt {
         add_fmt_prelude(merged)
       }
+      if self.wants_tuples {
+        add_tuple_prelude(merged)
+      }
       return merged
     }
     nil
@@ -687,6 +691,9 @@ pub class Loader {
       }
       parser = Parser.new(file, tokens)
       program = parser.parse()
+      if parser.used_tuples {
+        self.wants_tuples = true
+      }
       if e2 = parser.err {
         self.stack.pop()
         absorb(parser.errors)
@@ -824,6 +831,20 @@ pub fn own_method(merged: Program, f: Function): Bool {
     }
   }
   false
+}
+
+pub fn add_tuple_prelude(merged: Program) {
+  src = Source.new(tuple_prelude_path(), tuple_prelude_source())
+  lex = Lexer.new(src)
+  tokens = lex.tokenize()
+  parser = Parser.new(src, tokens)
+  p = parser.parse()
+  tag_module(p, "prelude_tuples", tuple_prelude_path())
+  merge_decls(merged, p)
+  for info in merged.mods {
+    info.imports.push("prelude_tuples")
+  }
+  merged.mods.push(ModInfo.new("prelude_tuples", tuple_prelude_path()))
 }
 
 // The formatting part: as the prelude, named `prelude_fmt`.
