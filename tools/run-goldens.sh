@@ -211,6 +211,7 @@ flags_of() { # PATH -> the extra compile flags the suite uses
     examples/layout.av) echo "--cc $root/examples/c/layout.c" ;;
     examples/zlib.av) echo "--lib z" ;;
     tests/fixtures/ffi/drop_wait.av) echo "--cc $root/tests/fixtures/ffi/drop_wait.c" ;;
+    tests/fixtures/ffi/callback_pthread_stress.av) echo "--cc $root/tests/fixtures/ffi/callback_pthread_stress.c" ;;
     tests/fixtures/ffi/*) echo "--cc $root/tests/fixtures/ffi/ffi.c" ;;
     tests/fixtures/os/callback_loop.av) echo "--cc $root/tests/fixtures/os/callback_loop.c" ;;
     tests/fixtures/os/held_deep.av) echo "--cc $root/tests/fixtures/os/held_deep.c" ;;
