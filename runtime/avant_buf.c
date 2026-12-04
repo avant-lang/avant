@@ -775,3 +775,165 @@ avant_int avant_seq_find_byte_at(void *hay, int32_t hay_kind, avant_int byte, av
   avant_trap_clear_site();
   return r;
 }
+
+/* Binary endianness push primitives on Buf and read primitives on Bytes. */
+/* gc-lint: holds nothing (raw is C stack memory; buf_append_slow is tail). */
+static void buf_push_raw(void *buf, const uint8_t *raw, int64_t len) {
+  AvantBuf *b = (AvantBuf *)buf;
+  if (!b || len <= 0) {
+    return;
+  }
+  if (b->data && (int64_t)b->size + len <= b->cap) {
+    memcpy(b->data + b->size, raw, (size_t)len);
+    b->size += (int32_t)len;
+    return;
+  }
+  buf_append_slow(b, raw, len);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_u16_be(void *buf, avant_int v) {
+  if (v < 0 || v > 65535) {
+    avant_trap_text("push_u16_be value out of range (0..65535)");
+  }
+  uint8_t raw[2];
+  raw[0] = (uint8_t)((uint64_t)v >> 8);
+  raw[1] = (uint8_t)((uint64_t)v & 0xffu);
+  buf_push_raw(buf, raw, 2);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_u16_le(void *buf, avant_int v) {
+  if (v < 0 || v > 65535) {
+    avant_trap_text("push_u16_le value out of range (0..65535)");
+  }
+  uint8_t raw[2];
+  raw[0] = (uint8_t)((uint64_t)v & 0xffu);
+  raw[1] = (uint8_t)((uint64_t)v >> 8);
+  buf_push_raw(buf, raw, 2);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_i32_be(void *buf, avant_int v) {
+  if (v < -2147483648LL || v > 4294967295LL) {
+    avant_trap_text("push_i32_be value out of 32-bit range");
+  }
+  uint32_t u = (uint32_t)v;
+  uint8_t raw[4];
+  raw[0] = (uint8_t)(u >> 24);
+  raw[1] = (uint8_t)((u >> 16) & 0xffu);
+  raw[2] = (uint8_t)((u >> 8) & 0xffu);
+  raw[3] = (uint8_t)(u & 0xffu);
+  buf_push_raw(buf, raw, 4);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_i32_le(void *buf, avant_int v) {
+  if (v < -2147483648LL || v > 4294967295LL) {
+    avant_trap_text("push_i32_le value out of 32-bit range");
+  }
+  uint32_t u = (uint32_t)v;
+  uint8_t raw[4];
+  raw[0] = (uint8_t)(u & 0xffu);
+  raw[1] = (uint8_t)((u >> 8) & 0xffu);
+  raw[2] = (uint8_t)((u >> 16) & 0xffu);
+  raw[3] = (uint8_t)(u >> 24);
+  buf_push_raw(buf, raw, 4);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_i64_be(void *buf, avant_int v) {
+  uint64_t u = (uint64_t)v;
+  uint8_t raw[8];
+  for (int i = 0; i < 8; i++) {
+    raw[i] = (uint8_t)((u >> (56 - i * 8)) & 0xffu);
+  }
+  buf_push_raw(buf, raw, 8);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_i64_le(void *buf, avant_int v) {
+  uint64_t u = (uint64_t)v;
+  uint8_t raw[8];
+  for (int i = 0; i < 8; i++) {
+    raw[i] = (uint8_t)((u >> (i * 8)) & 0xffu);
+  }
+  buf_push_raw(buf, raw, 8);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_f64_be(void *buf, double v) {
+  uint64_t u = 0;
+  memcpy(&u, &v, 8);
+  avant_buf_push_i64_be(buf, (avant_int)u);
+}
+
+/* gc-lint: holds nothing (buf_push_raw is tail). */
+void avant_buf_push_f64_le(void *buf, double v) {
+  uint64_t u = 0;
+  memcpy(&u, &v, 8);
+  avant_buf_push_i64_le(buf, (avant_int)u);
+}
+
+static const uint8_t *bytes_read_check(const char *s, avant_int offset, size_t width) {
+  size_t n = 0;
+  const char *p = s ? avant_str_bytes(s, &n) : NULL;
+  if (offset < 0 || (uint64_t)offset > (uint64_t)n || (uint64_t)n - (uint64_t)offset < (uint64_t)width) {
+    avant_trap_slice(offset, offset + (avant_int)width, (avant_int)n);
+  }
+  return (const uint8_t *)(p + offset);
+}
+
+avant_int avant_bytes_read_u16_be(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 2);
+  return (avant_int)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
+}
+
+avant_int avant_bytes_read_u16_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 2);
+  return (avant_int)(((uint32_t)p[1] << 8) | (uint32_t)p[0]);
+}
+
+avant_int avant_bytes_read_i32_be(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 4);
+  uint32_t u = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+  return (avant_int)(int32_t)u;
+}
+
+avant_int avant_bytes_read_i32_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 4);
+  uint32_t u = ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
+  return (avant_int)(int32_t)u;
+}
+
+avant_int avant_bytes_read_i64_be(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 8);
+  uint64_t u = 0;
+  for (int i = 0; i < 8; i++) {
+    u = (u << 8) | (uint64_t)p[i];
+  }
+  return (avant_int)u;
+}
+
+avant_int avant_bytes_read_i64_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 8);
+  uint64_t u = 0;
+  for (int i = 7; i >= 0; i--) {
+    u = (u << 8) | (uint64_t)p[i];
+  }
+  return (avant_int)u;
+}
+
+double avant_bytes_read_f64_be(const char *s, avant_int offset) {
+  uint64_t u = (uint64_t)avant_bytes_read_i64_be(s, offset);
+  double v = 0.0;
+  memcpy(&v, &u, 8);
+  return v;
+}
+
+double avant_bytes_read_f64_le(const char *s, avant_int offset) {
+  uint64_t u = (uint64_t)avant_bytes_read_i64_le(s, offset);
+  double v = 0.0;
+  memcpy(&v, &u, 8);
+  return v;
+}

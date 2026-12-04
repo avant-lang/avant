@@ -18,19 +18,24 @@ fn claimed(data: Bytes): Int {
 }
 
 fn one(data: Bytes) {
-  packed = data.compress()
+  packed = data.compress() else e {
+    kit.fail("compress failed: ${e.message}")
+    return
+  }
   back = packed.uncompress() else e {
     kit.fail("compress's output does not uncompress: ${e.message}")
     return
   }
   kit.check(back.to_s() == data.to_s(), "uncompress . compress changed the bytes")
   dst = Buf.new()
-  if err = data.compress_into(dst) {
-    kit.fail("compress_into failed: ${err.message}")
+  switch data.compress_into(dst) {
+    case err: zlib.ZlibError { kit.fail("compress_into failed: ${err.message}") }
+    else { }
   }
   udst = Buf.new()
-  if err = dst.to_bytes().uncompress_into(udst) {
-    kit.fail("compress_into's output does not uncompress_into: ${err.message}")
+  switch dst.to_bytes().uncompress_into(udst) {
+    case err: zlib.ZlibError { kit.fail("compress_into's output does not uncompress_into: ${err.message}") }
+    else { }
   }
   kit.check(udst.to_s() == data.to_s(), "uncompress_into . compress_into changed the bytes")
   // Any claimed length: a claim past what the stream can make is invalid
@@ -38,21 +43,26 @@ fn one(data: Bytes) {
   // memory limit would stop a call that took 2 GiB for five bytes).
   if raw = data.uncompress() {
     kit.check(raw.size == claimed(data), "uncompress gave other than the length the input claims")
-    again = raw.compress().uncompress() else e {
+    again_packed = raw.compress() else e {
+      kit.fail("re-compress failed: ${e.message}")
+      return
+    }
+    again = again_packed.uncompress() else e {
       kit.fail("a decompressed input does not round-trip")
       return
     }
     kit.check(again.to_s() == raw.to_s(), "a decompressed input changed in its round trip")
     into = Buf.new()
-    if err = data.uncompress_into(into) {
-      kit.fail("uncompress_into refused what uncompress accepted: ${err.message}")
+    switch data.uncompress_into(into) {
+      case err: zlib.ZlibError { kit.fail("uncompress_into refused what uncompress accepted: ${err.message}") }
+      else { }
     }
     kit.check(into.to_s() == raw.to_s(), "uncompress_into gave other bytes")
   } else e {
     into = Buf.new()
-    if _ = data.uncompress_into(into) {
-    } else {
-      kit.fail("uncompress_into accepted what uncompress refused")
+    switch data.uncompress_into(into) {
+      case zlib.ZlibError { }
+      else { kit.fail("uncompress_into accepted what uncompress refused") }
     }
   }
 }

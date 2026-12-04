@@ -431,3 +431,86 @@ uint8_t avant_crypto_constant_time_eq(const char *a, const char *b) {
   }
   return diff == 0 ? 1 : 0;
 }
+
+/* RFC 2898 PBKDF2-HMAC-SHA256: derives dk_len bytes into a new Bytes object.
+ * Caller validates iterations >= 1 and 1 <= dk_len <= 1048576. */
+/* gc-lint: holds nothing (derived key is in C heap memory; no heap ref across alloc). */
+char *avant_crypto_pbkdf2_hmac_sha256(const char *password, const char *salt, avant_int iterations, avant_int dk_len) {
+  size_t pn = 0;
+  size_t sn = 0;
+  const uint8_t *pp = (const uint8_t *)avant_str_bytes(password, &pn);
+  const uint8_t *sp = (const uint8_t *)avant_str_bytes(salt, &sn);
+  if (iterations < 1 || dk_len < 1 || dk_len > 1048576) {
+    return avant_str_empty();
+  }
+  uint8_t kblock[64];
+  uint8_t ipad[64];
+  uint8_t opad[64];
+  memset(kblock, 0, sizeof(kblock));
+  if (pn > 64) {
+    sha256_of_parts(NULL, pp, pn, kblock);
+  } else if (pn > 0) {
+    memcpy(kblock, pp, pn);
+  }
+  for (int i = 0; i < 64; i++) {
+    ipad[i] = kblock[i] ^ 0x36u;
+    opad[i] = kblock[i] ^ 0x5cu;
+  }
+  uint8_t *salt_blk = (uint8_t *)malloc(sn + 4);
+  uint8_t *dk = (uint8_t *)malloc((size_t)dk_len);
+  if (!salt_blk || !dk) {
+    free(salt_blk);
+    free(dk);
+    crypto_wipe(kblock, sizeof(kblock));
+    crypto_wipe(ipad, sizeof(ipad));
+    crypto_wipe(opad, sizeof(opad));
+    return avant_str_empty();
+  }
+  if (sn > 0) {
+    memcpy(salt_blk, sp, sn);
+  }
+  avant_gc_native_begin();
+  uint32_t blocks = (uint32_t)(((size_t)dk_len + 31u) / 32u);
+  size_t pos = 0;
+  for (uint32_t b = 1; b <= blocks; b++) {
+    uint8_t u[32];
+    uint8_t t[32];
+    uint8_t inner[32];
+    salt_blk[sn + 0] = (uint8_t)(b >> 24);
+    salt_blk[sn + 1] = (uint8_t)((b >> 16) & 0xffu);
+    salt_blk[sn + 2] = (uint8_t)((b >> 8) & 0xffu);
+    salt_blk[sn + 3] = (uint8_t)(b & 0xffu);
+    sha256_of_parts(ipad, salt_blk, sn + 4, inner);
+    sha256_of_parts(opad, inner, 32, u);
+    memcpy(t, u, 32);
+    for (avant_int it = 1; it < iterations; it++) {
+      sha256_of_parts(ipad, u, 32, inner);
+      sha256_of_parts(opad, inner, 32, u);
+      for (int j = 0; j < 32; j++) {
+        t[j] ^= u[j];
+      }
+    }
+    size_t take = (size_t)dk_len - pos;
+    if (take > 32) {
+      take = 32;
+    }
+    memcpy(dk + pos, t, take);
+    pos += take;
+    crypto_wipe(u, sizeof(u));
+    crypto_wipe(t, sizeof(t));
+    crypto_wipe(inner, sizeof(inner));
+  }
+  avant_gc_native_end();
+  char *out = avant_str_alloc((size_t)dk_len);
+  memcpy(out, dk, (size_t)dk_len);
+  out[dk_len] = 0;
+  avant_str_tag(out);
+  crypto_wipe(salt_blk, sn + 4);
+  crypto_wipe(dk, (size_t)dk_len);
+  free(salt_blk);
+  free(dk);
+  crypto_wipe(kblock, sizeof(kblock));
+  crypto_wipe(ipad, sizeof(ipad));
+  crypto_wipe(opad, sizeof(opad));
+  return out;
+}

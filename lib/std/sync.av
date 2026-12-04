@@ -355,3 +355,106 @@ pub class Callback(T) {
     avant_gate_unlock(gate)
   }
 }
+
+// Thread-safe atomic 64-bit signed integer, shareable across spawn tasks and
+// HTTP handlers.
+pub class AtomicInt {
+  val: Int
+  gate: UInt64
+
+  fn initialize(initial: Int = 0) {
+    self.val = initial
+    self.gate = avant_gate_new()
+  }
+
+  pub fn load: Int {
+    avant_gate_lock(gate)
+    v = self.val
+    avant_gate_unlock(gate)
+    v
+  }
+
+  pub fn store(v: Int) {
+    avant_gate_lock(gate)
+    self.val = v
+    avant_gate_unlock(gate)
+  }
+
+  pub fn swap(v: Int): Int {
+    avant_gate_lock(gate)
+    old = self.val
+    self.val = v
+    avant_gate_unlock(gate)
+    old
+  }
+
+  pub fn fetch_add(delta: Int): Int {
+    avant_gate_lock(gate)
+    old = self.val
+    self.val = old &+ delta
+    avant_gate_unlock(gate)
+    old
+  }
+
+  pub fn fetch_sub(delta: Int): Int {
+    avant_gate_lock(gate)
+    old = self.val
+    self.val = old &- delta
+    avant_gate_unlock(gate)
+    old
+  }
+
+  pub fn compare_exchange(expected: Int, desired: Int): Bool {
+    avant_gate_lock(gate)
+    if self.val == expected {
+      self.val = desired
+      avant_gate_unlock(gate)
+      return true
+    }
+    avant_gate_unlock(gate)
+    false
+  }
+}
+
+// Thread-safe atomic boolean, shareable across spawn tasks and HTTP handlers.
+pub class AtomicBool {
+  val: Bool
+  gate: UInt64
+
+  fn initialize(initial: Bool = false) {
+    self.val = initial
+    self.gate = avant_gate_new()
+  }
+
+  pub fn load: Bool {
+    avant_gate_lock(gate)
+    v = self.val
+    avant_gate_unlock(gate)
+    v
+  }
+
+  pub fn store(v: Bool) {
+    avant_gate_lock(gate)
+    self.val = v
+    avant_gate_unlock(gate)
+  }
+
+  pub fn swap(v: Bool): Bool {
+    avant_gate_lock(gate)
+    old = self.val
+    self.val = v
+    avant_gate_unlock(gate)
+    old
+  }
+
+  pub fn compare_exchange(expected: Bool, desired: Bool): Bool {
+    avant_gate_lock(gate)
+    if self.val == expected {
+      self.val = desired
+      avant_gate_unlock(gate)
+      return true
+    }
+    avant_gate_unlock(gate)
+    false
+  }
+}

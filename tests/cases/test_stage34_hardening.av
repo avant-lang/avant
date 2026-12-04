@@ -75,16 +75,12 @@ fn main {
     defer db.close()
     _ = db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)")
     r = db.transaction(() {
-      if err = db.exec("INSERT INTO kv VALUES ('a', 1)") {
-        return err
-      }
-      nil
+      db.exec("INSERT INTO kv VALUES ('a', 1)")?
     }, immediate: true)
-    ok = false
-    if _ = r {
-      ok = false
-    } else {
-      ok = true
+    ok = true
+    switch r {
+      case sqlite.SqliteError { ok = false }
+      else { }
     }
     t.check(ok, "immediate transaction must succeed")
     s = db.prepare("SELECT v FROM kv WHERE k = 'a'") else e {
@@ -123,8 +119,9 @@ fn main {
     }
     t.check(step_failed, "duplicate primary key step must fail")
     reset_msg = ""
-    if err = s.reset() {
-      reset_msg = err.message()
+    switch s.reset() {
+      case err: sqlite.SqliteError { reset_msg = err.message() }
+      else { }
     }
     t.check(reset_msg.size > 0, "reset must return error message")
     t.check(!reset_msg.contains("not an error"), "reset must not clobber error message: ${reset_msg}")

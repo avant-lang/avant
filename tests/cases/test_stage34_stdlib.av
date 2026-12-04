@@ -1,0 +1,240 @@
+import std.testing
+import std.net
+import std.fs
+import std.path
+import std.crypto
+import std.zlib
+import std.time
+import std.process
+import std.random
+import std.sync
+import std.log
+
+fn main: Int {
+  t = testing.Test.new()
+  dir = t.temp_dir()
+
+  t.test("Buf and Bytes binary endianness primitives", () {
+    b = Buf.new()
+    b.push_u16_be(0x1234)
+    b.push_u16_le(0x1234)
+    b.push_i32_be(-123456)
+    b.push_i32_le(0x7f112233)
+    b.push_i64_be(-987654321012345)
+    b.push_i64_le(1234567890123456789)
+    b.push_f64_be(3.141592653589793)
+    b.push_f64_le(-2.718281828459045)
+
+    bs = b.to_bytes()
+    t.check(bs.size == 44, "total 44 bytes, got ${bs.size}")
+    t.check(bs[0] == 0x12 && bs[1] == 0x34, "u16_be byte order")
+    t.check(bs[2] == 0x34 && bs[3] == 0x12, "u16_le byte order")
+    t.check(bs.read_u16_be(0) == 0x1234, "read_u16_be")
+    t.check(bs.read_u16_le(2) == 0x1234, "read_u16_le")
+    t.check(bs.read_i32_be(4) == -123456, "read_i32_be")
+    t.check(bs.read_i32_le(8) == 0x7f112233, "read_i32_le")
+    t.check(bs.read_i64_be(12) == -987654321012345, "read_i64_be")
+    t.check(bs.read_i64_le(20) == 1234567890123456789, "read_i64_le")
+    t.check(bs.read_f64_be(28) == 3.141592653589793, "read_f64_be")
+    t.check(bs.read_f64_le(36) == -2.718281828459045, "read_f64_le")
+    nil
+  })
+
+  t.test("std.net TcpListener and TcpConn roundtrip", () {
+    port_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      res = "ok"
+      if ln = net.TcpListener.listen("127.0.0.1", 0) {
+        defer ln.close()
+        _ = port_ch.send(ln.port())
+        if conn = ln.accept() {
+          defer conn.close()
+          if got = conn.read(1024) {
+            _ = conn.write("echo:${got.to_s()}")
+          } else e {
+            res = "read_err:${e.message()}"
+          }
+        } else e {
+          res = "accept_err:${e.message()}"
+        }
+      } else e {
+        _ = port_ch.send(-1)
+        res = "listen_err:${e.message()}"
+      }
+      res
+    }
+
+    port = port_ch.recv() ?? -1
+    t.check(port > 0, "ephemeral port assigned")
+
+    cli = net.TcpConn.connect("127.0.0.1", port, timeout_ms: 5000) else e {
+      t.check(false, "connect failed: ${e.message()}")
+      return nil
+    }
+    defer cli.close()
+    _ = cli.set_read_timeout(5000)
+    _ = cli.set_write_timeout(5000)
+    nw = cli.write("hello-net") ?? -1
+    t.check(nw == 9, "wrote 9 bytes")
+    buf = Buf.new()
+    nr = cli.read_into(buf, 1024) ?? -1
+    t.check(nr == 14, "read_into 14 bytes, got ${nr}")
+    t.check(buf.to_s() == "echo:hello-net", "tcp echo payload: ${buf.to_s()}")
+    srv_res = srv.join() ?? "join_err"
+    t.check(srv_res == "ok", "server task ok: ${srv_res}")
+    nil
+  })
+
+  t.test("std.path manipulation", () {
+    t.check(path.is_abs("/a/b"), "is_abs true")
+    t.check(!path.is_abs("a/b"), "is_abs false")
+    t.check(path.join("/usr", "local") == "/usr/local", "join")
+    t.check(path.join("/usr/", "local") == "/usr/local", "join trailing slash")
+    t.check(path.join("/usr", "/etc") == "/etc", "join abs rhs")
+    t.check(path.join_all(["a", "b", "c.txt"]) == "a/b/c.txt", "join_all")
+    t.check(path.clean("/a/b/../c/./d//") == "/a/c/d", "clean abs")
+    t.check(path.clean("a/../../b") == "../b", "clean rel")
+    t.check(path.dirname("/a/b/c.txt") == "/a/b", "dirname")
+    t.check(path.dirname("c.txt") == ".", "dirname bare")
+    t.check(path.basename("/a/b/c.txt") == "c.txt", "basename")
+    t.check(path.ext("/a/b/file.tar.gz") == ".gz", "ext")
+    t.check(path.ext("/a/b/.hidden") == "", "ext dotfile")
+    nil
+  })
+
+  t.test("std.fs binary, remove_dir_all, and temp helpers", () {
+    sub = "${dir}/tree/a/b"
+    _ = fs.make_dir(sub)
+    fp = "${sub}/bin.dat"
+    raw = Buf.new()
+    raw.push_byte(0)
+    raw.push_byte(255)
+    raw.push_byte(42)
+    nw = fs.write_bytes(fp, raw.to_bytes()) ?? -1
+    t.check(nw == 3, "write_bytes 3")
+    na = fs.append_bytes(fp, "!".bytes) ?? -1
+    t.check(na == 1, "append_bytes 1")
+    got = fs.read_bytes(fp) ?? "".bytes
+    t.check(got.size == 4 && got[0] == 0 && got[1] == 255 && got[2] == 42 && got[3] == 33, "read_bytes preserves NUL and binary")
+
+    _ = fs.remove_dir_all("${dir}/tree")
+    t.check(!fs.exists("${dir}/tree"), "remove_dir_all removed tree")
+
+    t.check(fs.temp_dir().size > 0, "temp_dir non-empty")
+    tf = fs.temp_file("s34-") ?? ""
+    t.check(tf.size > 0 && fs.exists(tf), "temp_file created: ${tf}")
+    _ = fs.delete(tf)
+    nil
+  })
+
+  t.test("std.crypto.pbkdf2_hmac_sha256 RFC 6070 vector", () {
+    // RFC 6070 / OpenSSL PBKDF2-HMAC-SHA256("password", "salt", 1, 32)
+    // Expected: 120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+    dk = crypto.pbkdf2_hmac_sha256("password".bytes, "salt".bytes, 1, 32) else e {
+      t.check(false, "pbkdf2 failed: ${e.message()}")
+      return nil
+    }
+    hex = "0123456789abcdef"
+    out = Buf.new(64)
+    for i in 0..dk.size {
+      out.push_byte(hex[dk[i] >> 4])
+      out.push_byte(hex[dk[i] & 15])
+    }
+    t.check(out.to_s() == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b", "pbkdf2 vector 1: ${out.to_s()}")
+    bad_it = false
+    if _ = crypto.pbkdf2_hmac_sha256("p".bytes, "s".bytes, 0, 32) {
+      bad_it = false
+    } else {
+      bad_it = true
+    }
+    t.check(bad_it, "iterations=0 rejected")
+    nil
+  })
+
+  t.test("std.zlib gzip roundtrip and compress error type", () {
+    payload = "hello gzip world! repeated repeated repeated repeated".bytes
+    gz = payload.gzip_compress() else e {
+      t.check(false, "gzip_compress failed: ${e.message()}")
+      return nil
+    }
+    t.check(gz.size >= 10 && gz[0] == 0x1f && gz[1] == 0x8b, "gzip magic bytes")
+    back = gz.gzip_uncompress() else e {
+      t.check(false, "gzip_uncompress failed: ${e.message()}")
+      return nil
+    }
+    t.check(back.to_s() == payload.to_s(), "gzip roundtrip matches")
+
+    zl = payload.compress() else e {
+      t.check(false, "compress failed: ${e.message()}")
+      return nil
+    }
+    zback = zl.uncompress() ?? "".bytes
+    t.check(zback.to_s() == payload.to_s(), "zlib roundtrip matches")
+    nil
+  })
+
+  t.test("std.time, std.process, and std.random.uuid4", () {
+    t0 = time.from_unix(1700000000)
+    t.check(t0.unix_ms() == 1700000000000, "from_unix + unix_ms")
+    t1 = t0.add_ms(1500)
+    t.check(t1.diff_ms(t0) == 1500, "add_ms + diff_ms")
+    t2 = time.from_unix_ms(1700000001500)
+    t.check(t2.diff_ms(t1) == 0, "from_unix_ms")
+
+    c = process.cwd() ?? ""
+    t.check(c.size > 0 && c[0] == '/', "process.cwd(): ${c}")
+    t.check(process.pid() > 0, "process.pid() > 0")
+    process.env_set("AVANT_TEST_34D_ENV", "yes")
+    t.check((process.env("AVANT_TEST_34D_ENV") ?? "") == "yes", "env_set")
+    process.env_unset("AVANT_TEST_34D_ENV")
+    unset_ok = true
+    if _ = process.env("AVANT_TEST_34D_ENV") {
+      unset_ok = false
+    }
+    t.check(unset_ok, "env_unset")
+
+    u1 = random.uuid4()
+    u2 = random.uuid4()
+    t.check(u1.size == 36 && u1[8] == '-' && u1[13] == '-' && u1[14] == '4' && u1[18] == '-' && u1[23] == '-', "uuid4 format: ${u1}")
+    t.check(u1 != u2, "uuid4 unique")
+    nil
+  })
+
+  t.test("std.sync AtomicInt and AtomicBool across spawn", () {
+    counter = sync.AtomicInt.new(0)
+    flag = sync.AtomicBool.new(false)
+    tasks: Array(JoinHandle(Int)) = []
+    for ti in 0..4 {
+      h = spawn {
+        for k in 0..500 {
+          _ = counter.fetch_add(1)
+        }
+        _ = flag.compare_exchange(false, true)
+        1
+      }
+      tasks.push(h)
+    }
+    for h in tasks {
+      _ = h.join()
+    }
+    t.check(counter.load() == 2000, "AtomicInt fetch_add across 4 tasks == 2000, got ${counter.load()}")
+    t.check(flag.load(), "AtomicBool compare_exchange set true")
+    t.check(counter.compare_exchange(2000, 42), "AtomicInt CAS succeeds")
+    t.check(!counter.compare_exchange(2000, 99), "AtomicInt CAS fails on mismatch")
+    t.check(counter.load() == 42, "AtomicInt value is 42")
+    nil
+  })
+
+  t.test("std.log text and JSON line formatting", () {
+    tl = log.Logger.new(min_level: log.Level.info, json: false)
+    line1 = tl.format_line(log.Level.warn, "disk low", ["host": "web-1"])
+    t.check(line1.contains(" WARN disk low host=web-1"), "text log line: ${line1}")
+
+    jl = log.Logger.new(min_level: log.Level.debug, json: true)
+    line2 = jl.format_line(log.Level.error, "bad \"quote\"", ["req": "42"])
+    t.check(line2.contains("\"level\":\"ERROR\"") && line2.contains("\"msg\":\"bad \\\"quote\\\"\"") && line2.contains("\"req\":\"42\""), "json log line: ${line2}")
+    nil
+  })
+
+  t.finish()
+}

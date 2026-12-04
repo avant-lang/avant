@@ -1,0 +1,228 @@
+// std.net: minimal blocking TCP and Unix domain sockets with zero OpenSSL dependency.
+
+lib net_rt {
+  fun blocking avant_net_tcp_connect(host: String, port: Int, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_net_unix_connect(path: String, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_net_tcp_listen(host: String, port: Int): Ptr(Void)?
+  fun avant_net_listener_port(l: Ptr(Void)): Int
+  fun blocking avant_net_tcp_accept(l: Ptr(Void)): Ptr(Void)?
+  fun avant_net_listener_close(l: Ptr(Void))
+  fun blocking avant_net_write_bytes(c: Ptr(Void), data: Bytes): Int
+  fun blocking avant_net_read_bytes(c: Ptr(Void), max_n: Int): Bytes
+  fun blocking avant_net_read_into(c: Ptr(Void), dst: Buf, max_n: Int): Int
+  fun avant_net_set_read_timeout(c: Ptr(Void), ms: Int): Int
+  fun avant_net_set_write_timeout(c: Ptr(Void), ms: Int): Int
+  fun avant_net_conn_close(c: Ptr(Void))
+  fun avant_net_last_error: String
+  fun avant_net_last_status: Int
+}
+
+pub struct NetError: Error {
+  msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+fn net_err: NetError {
+  m = net_rt.avant_net_last_error()
+  if m.size == 0 {
+    return NetError { msg: "network error" }
+  }
+  NetError { msg: m }
+}
+
+pub class TcpConn {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn self.connect(host: String, port: Int, timeout_ms: Int = 10000): TcpConn | NetError {
+    if h = net_rt.avant_net_tcp_connect(host, port, timeout_ms) {
+      return TcpConn.new(h)
+    }
+    net_err()
+  }
+
+  pub fn read(max_bytes: Int = 65536): Bytes | NetError {
+    if h = self.handle {
+      b = net_rt.avant_net_read_bytes(h, max_bytes)
+      if net_rt.avant_net_last_status() != 0 {
+        return net_err()
+      }
+      return b
+    }
+    NetError { msg: "connection is closed" }
+  }
+
+  pub fn read_into(dst: Buf, max_bytes: Int = 65536): Int | NetError {
+    if h = self.handle {
+      n = net_rt.avant_net_read_into(h, dst, max_bytes)
+      if n < 0 {
+        return net_err()
+      }
+      return n
+    }
+    NetError { msg: "connection is closed" }
+  }
+
+  pub fn write(data: String | Bytes): Int | NetError {
+    if h = self.handle {
+      b = switch data {
+        case s: String { s.bytes }
+        case bs: Bytes { bs }
+      }
+      n = net_rt.avant_net_write_bytes(h, b)
+      if n < 0 {
+        return net_err()
+      }
+      return n
+    }
+    NetError { msg: "connection is closed" }
+  }
+
+  pub fn set_read_timeout(ms: Int): Void | NetError {
+    if h = self.handle {
+      if net_rt.avant_net_set_read_timeout(h, ms) < 0 {
+        return net_err()
+      }
+      return
+    }
+    return NetError { msg: "connection is closed" }
+  }
+
+  pub fn set_write_timeout(ms: Int): Void | NetError {
+    if h = self.handle {
+      if net_rt.avant_net_set_write_timeout(h, ms) < 0 {
+        return net_err()
+      }
+      return
+    }
+    return NetError { msg: "connection is closed" }
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      net_rt.avant_net_conn_close(h)
+    }
+  }
+}
+
+pub class TcpListener {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn self.listen(host: String, port: Int): TcpListener | NetError {
+    if h = net_rt.avant_net_tcp_listen(host, port) {
+      return TcpListener.new(h)
+    }
+    net_err()
+  }
+
+  pub fn port: Int {
+    if h = self.handle {
+      return net_rt.avant_net_listener_port(h)
+    }
+    0
+  }
+
+  pub fn accept: TcpConn | NetError {
+    if h = self.handle {
+      if c = net_rt.avant_net_tcp_accept(h) {
+        return TcpConn.new(c)
+      }
+      return net_err()
+    }
+    NetError { msg: "listener is closed" }
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      net_rt.avant_net_listener_close(h)
+    }
+  }
+}
+
+pub class UnixConn {
+  handle: Ptr(Void)?
+
+  fn initialize(self.handle) {
+  }
+
+  pub fn self.connect(path: String, timeout_ms: Int = 10000): UnixConn | NetError {
+    if h = net_rt.avant_net_unix_connect(path, timeout_ms) {
+      return UnixConn.new(h)
+    }
+    net_err()
+  }
+
+  pub fn read(max_bytes: Int = 65536): Bytes | NetError {
+    if h = self.handle {
+      b = net_rt.avant_net_read_bytes(h, max_bytes)
+      if net_rt.avant_net_last_status() != 0 {
+        return net_err()
+      }
+      return b
+    }
+    NetError { msg: "connection is closed" }
+  }
+
+  pub fn read_into(dst: Buf, max_bytes: Int = 65536): Int | NetError {
+    if h = self.handle {
+      n = net_rt.avant_net_read_into(h, dst, max_bytes)
+      if n < 0 {
+        return net_err()
+      }
+      return n
+    }
+    NetError { msg: "connection is closed" }
+  }
+
+  pub fn write(data: String | Bytes): Int | NetError {
+    if h = self.handle {
+      b = switch data {
+        case s: String { s.bytes }
+        case bs: Bytes { bs }
+      }
+      n = net_rt.avant_net_write_bytes(h, b)
+      if n < 0 {
+        return net_err()
+      }
+      return n
+    }
+    NetError { msg: "connection is closed" }
+  }
+
+  pub fn set_read_timeout(ms: Int): Void | NetError {
+    if h = self.handle {
+      if net_rt.avant_net_set_read_timeout(h, ms) < 0 {
+        return net_err()
+      }
+      return
+    }
+    return NetError { msg: "connection is closed" }
+  }
+
+  pub fn set_write_timeout(ms: Int): Void | NetError {
+    if h = self.handle {
+      if net_rt.avant_net_set_write_timeout(h, ms) < 0 {
+        return net_err()
+      }
+      return
+    }
+    return NetError { msg: "connection is closed" }
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      net_rt.avant_net_conn_close(h)
+    }
+  }
+}

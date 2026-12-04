@@ -18,6 +18,9 @@ lib process_sys {
   fun avant_sys_more_signal: Int
   fun avant_sys_signal_notify(mask: Int): Int
   fun avant_sys_signal_wait(slot: Int): Int
+  fun avant_sys_cwd: String?
+  fun avant_sys_pid: Int
+  fun avant_sys_env_unset(name: String): Int
 }
 
 // The program's name, then its arguments.
@@ -37,6 +40,26 @@ pub fn env_set(name: String, value: String) {
   if process_sys.avant_sys_env_set(name, value) != 0 {
     panic("process.env_set(name, value) needs a name without = or a zero byte, got \"${name}\"")
   }
+}
+
+// Removes the environment variable for this process.
+pub fn env_unset(name: String) {
+  if process_sys.avant_sys_env_unset(name) != 0 {
+    panic("process.env_unset(name) needs a name without = or a zero byte, got \"${name}\"")
+  }
+}
+
+// The current working directory of this process.
+pub fn cwd: String | IoError {
+  if d = process_sys.avant_sys_cwd() {
+    return d
+  }
+  IoError.new("cwd", ".", process_sys.avant_sys_more_errno())
+}
+
+// The operating system process ID of this process.
+pub fn pid: Int {
+  process_sys.avant_sys_pid()
 }
 
 // Runs the program and waits; the child shares this program's stdin,

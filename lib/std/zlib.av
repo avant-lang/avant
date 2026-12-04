@@ -3,6 +3,8 @@ lib zlibc {
   fun avant_zlib_uncompress(data: Bytes): Bytes
   fun avant_zlib_compress_into(data: Bytes, dst: Buf): Int
   fun avant_zlib_uncompress_into(data: Bytes, dst: Buf): Int
+  fun avant_zlib_gzip_compress(data: Bytes): Bytes
+  fun avant_zlib_gzip_uncompress(data: Bytes): Bytes
   fun avant_zlib_take_status: Int
 }
 
@@ -28,18 +30,20 @@ fn zlib_error(code: Int): ZlibError {
   ZlibError.too_large
 }
 
-pub fn (b: Bytes) compress: Bytes {
+pub fn (b: Bytes) compress: Bytes | ZlibError {
   out = zlibc.avant_zlib_compress(b)
-  zlibc.avant_zlib_take_status()
+  code = zlibc.avant_zlib_take_status()
+  if code != 0 {
+    return zlib_error(code)
+  }
   out
 }
 
-pub fn (b: Bytes) compress_into(dst: Buf): ZlibError? {
+pub fn (b: Bytes) compress_into(dst: Buf): Void | ZlibError {
   code = zlibc.avant_zlib_compress_into(b, dst)
   if code != 0 {
     return zlib_error(code)
   }
-  nil
 }
 
 pub fn (b: Bytes) uncompress: Bytes | ZlibError {
@@ -51,10 +55,27 @@ pub fn (b: Bytes) uncompress: Bytes | ZlibError {
   out
 }
 
-pub fn (b: Bytes) uncompress_into(dst: Buf): ZlibError? {
+pub fn (b: Bytes) uncompress_into(dst: Buf): Void | ZlibError {
   code = zlibc.avant_zlib_uncompress_into(b, dst)
   if code != 0 {
     return zlib_error(code)
   }
-  nil
+}
+
+pub fn (b: Bytes) gzip_compress: Bytes | ZlibError {
+  out = zlibc.avant_zlib_gzip_compress(b)
+  code = zlibc.avant_zlib_take_status()
+  if code != 0 {
+    return zlib_error(code)
+  }
+  out
+}
+
+pub fn (b: Bytes) gzip_uncompress: Bytes | ZlibError {
+  out = zlibc.avant_zlib_gzip_uncompress(b)
+  code = zlibc.avant_zlib_take_status()
+  if code != 0 {
+    return zlib_error(code)
+  }
+  out
 }

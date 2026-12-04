@@ -29,8 +29,9 @@ fn one(data: Bytes) {
   kit.check(same(uback, data), "from_base64_url . to_base64_url changed the bytes")
   dst = Buf.new()
   dst.push_str("x")
-  if err = data.to_base64_into(dst) {
-    kit.fail("to_base64_into failed: ${err.message}")
+  switch data.to_base64_into(dst) {
+    case err: base64.Base64Error { kit.fail("to_base64_into failed: ${err.message}") }
+    else { }
   }
   kit.check(dst.to_s() == "x${t}", "to_base64_into wrote another text")
   if d = data.from_base64() {
@@ -40,16 +41,17 @@ fn one(data: Bytes) {
     }
     kit.check(same(again, d), "a decoded input does not round-trip")
     into = Buf.new()
-    if err = data.from_base64_into(into) {
-      kit.fail("from_base64_into refused what from_base64 decoded")
+    switch data.from_base64_into(into) {
+      case base64.Base64Error { kit.fail("from_base64_into refused what from_base64 decoded") }
+      else { }
     }
     kit.check(into.to_s() == d.to_s(), "from_base64_into decoded other bytes")
   } else e {
     into = Buf.new()
     into.push_str("kept")
-    if _ = data.from_base64_into(into) {
-    } else {
-      kit.fail("from_base64_into decoded what from_base64 refused")
+    switch data.from_base64_into(into) {
+      case base64.Base64Error { }
+      else { kit.fail("from_base64_into decoded what from_base64 refused") }
     }
   }
   if d = data.from_base64_url() {

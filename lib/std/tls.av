@@ -46,15 +46,15 @@ pub class Conn {
   }
 
   // Upgrades a plain TCP connection to TLS in place (STARTTLS).
-  pub fn starttls(host: String, insecure: Bool = false, ca_file: String = ""): TlsError? {
+  pub fn starttls(host: String, insecure: Bool = false, ca_file: String = ""): Void | TlsError {
     if p = raw {
       rc = ssl_rt.avant_ssl_starttls(p, host, if insecure { 1 } else { 0 }, ca_file)
       if rc != 0 {
         return last_err("STARTTLS handshake failed")
       }
-      return nil
+      return
     }
-    TlsError { msg: "connection is closed" }
+    return TlsError { msg: "connection is closed" }
   }
 
   pub fn write(data: Bytes): Int | TlsError {
@@ -65,7 +65,7 @@ pub class Conn {
       }
       return n
     }
-    TlsError { msg: "connection is closed" }
+    return TlsError { msg: "connection is closed" }
   }
 
   pub fn write_str(s: String): Int | TlsError {
@@ -81,7 +81,7 @@ pub class Conn {
       }
       return b
     }
-    TlsError { msg: "connection is closed" }
+    return TlsError { msg: "connection is closed" }
   }
 
   // Reads up to `max` bytes and appends them directly into `buf` without
@@ -94,7 +94,7 @@ pub class Conn {
       }
       return n
     }
-    TlsError { msg: "connection is closed" }
+    return TlsError { msg: "connection is closed" }
   }
 
   pub fn read_all(max: Int = 1048576): Bytes | TlsError {
@@ -127,7 +127,7 @@ pub class Conn {
     buf.to_s().bytes
   }
 
-  pub fn set_read_timeout(ms: Int): TlsError? {
+  pub fn set_read_timeout(ms: Int): Void | TlsError {
     if p = raw {
       if ms < 0 {
         return TlsError { msg: "read timeout must be >= 0" }
@@ -135,12 +135,12 @@ pub class Conn {
       if ssl_rt.avant_ssl_set_timeouts(p, ms.to_i32(), -1) != 0 {
         return last_err("set_read_timeout failed")
       }
-      return nil
+      return
     }
-    TlsError { msg: "connection is closed" }
+    return TlsError { msg: "connection is closed" }
   }
 
-  pub fn set_write_timeout(ms: Int): TlsError? {
+  pub fn set_write_timeout(ms: Int): Void | TlsError {
     if p = raw {
       if ms < 0 {
         return TlsError { msg: "write timeout must be >= 0" }
@@ -148,9 +148,9 @@ pub class Conn {
       if ssl_rt.avant_ssl_set_timeouts(p, -1, ms.to_i32()) != 0 {
         return last_err("set_write_timeout failed")
       }
-      return nil
+      return
     }
-    TlsError { msg: "connection is closed" }
+    return TlsError { msg: "connection is closed" }
   }
 
   pub fn close {
@@ -181,7 +181,7 @@ pub class Listener {
       }
       return last_err("accept failed")
     }
-    TlsError { msg: "listener is closed" }
+    return TlsError { msg: "listener is closed" }
   }
 
   // Accepts a plain TCP socket on this listener (for STARTTLS servers).
@@ -192,22 +192,22 @@ pub class Listener {
       }
       return last_err("accept_plain failed")
     }
-    TlsError { msg: "listener is closed" }
+    return TlsError { msg: "listener is closed" }
   }
 
   // Upgrades a plain accepted connection to server-side TLS (STARTTLS).
-  pub fn upgrade_starttls(conn: Conn): TlsError? {
+  pub fn upgrade_starttls(conn: Conn): Void | TlsError {
     if lp = raw {
       if cp = conn.raw {
         rc = ssl_rt.avant_ssl_server_starttls(cp, lp)
         if rc != 0 {
           return last_err("server STARTTLS failed")
         }
-        return nil
+        return
       }
       return TlsError { msg: "connection is closed" }
     }
-    TlsError { msg: "listener is closed" }
+    return TlsError { msg: "listener is closed" }
   }
 
   pub fn close {
@@ -227,7 +227,7 @@ pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | Tls
 
 pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): Conn | TlsError {
   conn = connect_tcp(host, port, timeout_ms)?
-  if err = conn.starttls(host, insecure, ca_file) {
+  conn.starttls(host, insecure, ca_file) else err {
     conn.close()
     return err
   }
@@ -539,7 +539,7 @@ fn has_chunked_terminator(data: Bytes): Bool {
   false
 }
 
-pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_body: Int = 4194304): TlsError? {
+pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_body: Int = 4194304): Void | TlsError {
   buf = Buf.new()
   hend = -1
   while buf.size < 65536 {
@@ -635,7 +635,6 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   out.push_str("HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.size}\r\nConnection: close\r\n\r\n")
   out.push_bytes(reply.body)
   _ = conn.write(out.to_bytes())?
-  nil
 }
 
 // ---- WebSocket over TLS (WSS) client & server ----
@@ -683,7 +682,7 @@ pub class WssConn {
     buf.to_bytes()
   }
 
-  fn send_frame(opcode: Int, payload: Bytes): TlsError? {
+  fn send_frame(opcode: Int, payload: Bytes): Void | TlsError {
     frame = Buf.new()
     frame.push_byte(0x80 | (opcode & 0x0f))
     mask_bit = if self.is_client { 0x80 } else { 0 }
@@ -717,11 +716,10 @@ pub class WssConn {
       frame.push_bytes(payload)
     }
     _ = self.conn.write(frame.to_bytes())?
-    nil
   }
 
-  pub fn send_text(text: String): TlsError? {
-    self.send_frame(0x1, text.bytes)
+  pub fn send_text(text: String): Void | TlsError {
+    return self.send_frame(0x1, text.bytes)
   }
 
   pub fn recv_text(max_frame: Int = 16777216): String | TlsError {

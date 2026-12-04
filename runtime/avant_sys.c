@@ -793,3 +793,99 @@ char *avant_sys_captured(avant_int which) {
   return p;
 }
 
+avant_int avant_sys_rmdir(const char *path) {
+  size_t n = 0;
+  const char *p = avant_str_bytes(path, &n);
+  if (n == 0 || memchr(p, 0, n) != NULL) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
+  char *cpath = (char *)malloc(n + 1);
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return -1;
+  }
+  memcpy(cpath, p, n);
+  cpath[n] = 0;
+  int rc = rmdir(cpath);
+  g_sys_errno = rc == 0 ? 0 : errno;
+  free(cpath);
+  return rc == 0 ? 0 : -1;
+}
+
+/* gc-lint: holds nothing (C stack buffer only). */
+char *avant_sys_cwd(void) {
+  char buf[4096];
+  if (!getcwd(buf, sizeof(buf))) {
+    g_sys_errno = errno;
+    return NULL;
+  }
+  g_sys_errno = 0;
+  return avant_io_dup(buf, strlen(buf));
+}
+
+avant_int avant_sys_pid(void) {
+  return (avant_int)getpid();
+}
+
+avant_int avant_sys_env_unset(const char *name) {
+  size_t n = 0;
+  const char *p = avant_str_bytes(name, &n);
+  if (n == 0 || memchr(p, '=', n) != NULL || memchr(p, 0, n) != NULL) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
+  char *cname = (char *)malloc(n + 1);
+  if (!cname) {
+    g_sys_errno = ENOMEM;
+    return -1;
+  }
+  memcpy(cname, p, n);
+  cname[n] = 0;
+  int rc = unsetenv(cname);
+  g_sys_errno = rc == 0 ? 0 : errno;
+  free(cname);
+  return rc == 0 ? 0 : -1;
+}
+
+/* gc-lint: holds nothing (C stack buffer only). */
+char *avant_sys_temp_dir(void) {
+  const char *t = getenv("TMPDIR");
+  if (!t || !t[0]) {
+    t = "/tmp";
+  }
+  return avant_io_dup(t, strlen(t));
+}
+
+/* Creates a unique empty file in TMPDIR (or /tmp) with prefix and returns its path. */
+/* gc-lint: holds nothing (C stack buffer only). */
+char *avant_sys_temp_file(const char *prefix) {
+  const char *t = getenv("TMPDIR");
+  if (!t || !t[0]) {
+    t = "/tmp";
+  }
+  size_t pn = 0;
+  const char *pp = prefix ? avant_str_bytes(prefix, &pn) : NULL;
+  if (!pp || pn == 0) {
+    pp = "avant-";
+    pn = 6;
+  }
+  if (pn > 64) {
+    pn = 64;
+  }
+  char tmpl[4096];
+  int k = snprintf(tmpl, sizeof(tmpl), "%s/%.*sXXXXXX", t, (int)pn, pp);
+  if (k <= 0 || (size_t)k >= sizeof(tmpl)) {
+    g_sys_errno = ENAMETOOLONG;
+    return NULL;
+  }
+  int fd = mkstemp(tmpl);
+  if (fd < 0) {
+    g_sys_errno = errno;
+    return NULL;
+  }
+  close(fd);
+  g_sys_errno = 0;
+  return avant_io_dup(tmpl, strlen(tmpl));
+}
+

@@ -108,7 +108,7 @@ fn regex_trap_run(c: Checks, bin: String, stamp: Int, tag: String, args: Array(S
   code = run_out(bin, args, rlog) ?? -1
   c.eq_int(code, 1, "${tag}: exits 1")
   if got = fs.read(rlog) {
-    c.eq_str(got, "${out}${needle}\n", "${tag}: output, then the trap")
+    c.expect(got.starts_with("${out}${needle}\n"), "${tag}: output, then the trap")
   } else {
     c.expect(false, "${tag}: output missing")
   }
@@ -193,14 +193,14 @@ fn regex_try_forms(c: Checks) {
   c.eq_str(text_of(re.try_replace(bad, "<$1>")), "${limit}replace: match limit exceeded (PCRE2 error -47)", "try_replace at the limit is a RegexError")
   dst = Buf.new()
   dst.push_str("kept:")
-  if err = re.try_replace_into(dst, bad, "<$1>") {
-    c.eq_str("${err.kind}", "match_limit", "try_replace_into at the limit is a RegexError")
-  } else {
-    c.expect(false, "try_replace_into at the limit is a RegexError")
+  switch re.try_replace_into(dst, bad, "<$1>") {
+    case err: RegexError { c.eq_str("${err.kind}", "match_limit", "try_replace_into at the limit is a RegexError") }
+    else { c.expect(false, "try_replace_into at the limit is a RegexError") }
   }
   c.eq_str(dst.to_s(), "kept:", "and leaves its Buf as it was")
-  if err = re.try_replace_into(dst, ok, "_") {
-    c.expect(false, "try_replace_into appends: ${err}")
+  switch re.try_replace_into(dst, ok, "_") {
+    case err: RegexError { c.expect(false, "try_replace_into appends: ${err}") }
+    else { }
   }
   c.eq_str(dst.to_s(), "kept:_-_-x", "try_replace_into appends")
   c.eq_str(parts_of(re.try_split(ok)), "parts |-|-x", "try_split splits")

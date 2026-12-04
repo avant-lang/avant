@@ -362,3 +362,137 @@ avant_int avant_zlib_uncompress_into(const char *s, void *buf) {
   avant_buf_set_size(buf, at + (int32_t)orig);
   return 0;
 }
+
+/* Standard RFC 1952 gzip compression (windowBits = 15 + 16). */
+/* gc-lint: holds nothing (out_buf is C heap memory; no heap ref across alloc). */
+char *avant_zlib_gzip_compress(const char *s) {
+  size_t n = 0;
+  const uint8_t *p = (const uint8_t *)avant_str_bytes(s, &n);
+  set_status(0);
+  z_stream zs;
+  memset(&zs, 0, sizeof(zs));
+  int rc = deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY);
+  if (rc == Z_MEM_ERROR) {
+    zlib_out_of_memory("deflateInit2");
+  }
+  if (rc != Z_OK) {
+    set_status(2);
+    return avant_str_empty();
+  }
+  uLong bound = deflateBound(&zs, (uLong)n);
+  uint8_t *buf = (uint8_t *)malloc((size_t)bound + 16);
+  if (!buf) {
+    deflateEnd(&zs);
+    zlib_out_of_memory("gzip_compress");
+  }
+  zs.next_in = (Bytef *)(n ? p : (const uint8_t *)"");
+  zs.avail_in = (uInt)n;
+  zs.next_out = (Bytef *)buf;
+  zs.avail_out = (uInt)(bound + 16);
+  rc = deflate(&zs, Z_FINISH);
+  size_t made = (size_t)zs.total_out;
+  deflateEnd(&zs);
+  if (rc != Z_STREAM_END) {
+    free(buf);
+    set_status(2);
+    return avant_str_empty();
+  }
+  char *out = avant_str_alloc(made);
+  if (made > 0) {
+    memcpy(out, buf, made);
+  }
+  out[made] = 0;
+  avant_str_tag(out);
+  free(buf);
+  return out;
+}
+
+/* Standard RFC 1952 gzip decompression (windowBits = 15 + 16). */
+/* gc-lint: holds nothing (buf is C heap memory; no heap ref across alloc). */
+char *avant_zlib_gzip_uncompress(const char *s) {
+  size_t n = 0;
+  const uint8_t *p = (const uint8_t *)avant_str_bytes(s, &n);
+  set_status(0);
+  if (n < 10) {
+    set_status(1);
+    return avant_str_empty();
+  }
+  z_stream zs;
+  memset(&zs, 0, sizeof(zs));
+  int rc = inflateInit2(&zs, 15 + 16);
+  if (rc == Z_MEM_ERROR) {
+    zlib_out_of_memory("inflateInit2");
+  }
+  if (rc != Z_OK) {
+    set_status(1);
+    return avant_str_empty();
+  }
+  size_t cap = n * 4 + 256;
+  if (cap < 256) {
+    cap = 256;
+  }
+  size_t max_out = 268435456u; /* 256 MiB ceiling */
+  uint8_t *buf = (uint8_t *)malloc(cap);
+  if (!buf) {
+    inflateEnd(&zs);
+    zlib_out_of_memory("gzip_uncompress");
+  }
+  zs.next_in = (Bytef *)p;
+  zs.avail_in = (uInt)n;
+  size_t made = 0;
+  for (;;) {
+    if (made == cap) {
+      if (cap >= max_out) {
+        free(buf);
+        inflateEnd(&zs);
+        set_status(2);
+        return avant_str_empty();
+      }
+      size_t ncap = cap * 2;
+      if (ncap > max_out) {
+        ncap = max_out;
+      }
+      uint8_t *nbuf = (uint8_t *)realloc(buf, ncap);
+      if (!nbuf) {
+        free(buf);
+        inflateEnd(&zs);
+        zlib_out_of_memory("gzip_uncompress");
+      }
+      buf = nbuf;
+      cap = ncap;
+    }
+    zs.next_out = (Bytef *)(buf + made);
+    zs.avail_out = (uInt)(cap - made);
+    rc = inflate(&zs, Z_NO_FLUSH);
+    made = (size_t)zs.total_out;
+    if (rc == Z_STREAM_END) {
+      break;
+    }
+    if (rc == Z_MEM_ERROR) {
+      free(buf);
+      inflateEnd(&zs);
+      zlib_out_of_memory("inflate");
+    }
+    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+      free(buf);
+      inflateEnd(&zs);
+      set_status(1);
+      return avant_str_empty();
+    }
+    if (rc == Z_BUF_ERROR && zs.avail_in == 0 && zs.avail_out > 0) {
+      free(buf);
+      inflateEnd(&zs);
+      set_status(1);
+      return avant_str_empty();
+    }
+  }
+  inflateEnd(&zs);
+  char *out = avant_str_alloc(made);
+  if (made > 0) {
+    memcpy(out, buf, made);
+  }
+  out[made] = 0;
+  avant_str_tag(out);
+  free(buf);
+  return out;
+}

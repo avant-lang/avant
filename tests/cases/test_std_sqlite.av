@@ -1,14 +1,14 @@
 import std.testing
 import std.sqlite
 
-fn is_ok(e: sqlite.SqliteError?): Bool {
-  if _ = e {
-    return false
+fn is_ok(e: Void | sqlite.SqliteError): Bool {
+  switch e {
+    case sqlite.SqliteError { false }
+    else { true }
   }
-  true
 }
 
-fn check_crud(t: testing.Test): sqlite.SqliteError? {
+fn check_crud(t: testing.Test): Void | sqlite.SqliteError {
   db = sqlite.open(":memory:")?
   t.check(is_ok(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, note TEXT)")), "create table")
 
@@ -56,27 +56,22 @@ fn check_crud(t: testing.Test): sqlite.SqliteError? {
   t.check(is_ok(sel.close()), "close stmt idempotent")
   t.check(is_ok(db.close()), "close db")
   t.check(is_ok(db.close()), "close db idempotent")
-  nil
 }
 
-fn check_tx(t: testing.Test): sqlite.SqliteError? {
+fn check_tx(t: testing.Test): Void | sqlite.SqliteError {
   db = sqlite.open(":memory:")?
   _ = db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)")
 
   err1 = db.transaction(() {
-    if e = db.exec("INSERT INTO kv VALUES ('a', 1)") {
-      return e
-    }
-    db.exec("INSERT INTO kv VALUES ('b', 2)")
+    db.exec("INSERT INTO kv VALUES ('a', 1)")?
+    db.exec("INSERT INTO kv VALUES ('b', 2)")?
   })
   t.check(is_ok(err1), "commit tx succeeds")
 
   err2 = db.transaction(() {
-    if e = db.exec("INSERT INTO kv VALUES ('c', 3)") {
-      return e
-    }
+    db.exec("INSERT INTO kv VALUES ('c', 3)")?
     // Trigger UNIQUE constraint violation to force rollback
-    db.exec("INSERT INTO kv VALUES ('a', 99)")
+    db.exec("INSERT INTO kv VALUES ('a', 99)")?
   })
   t.check(!is_ok(err2), "failing tx returns error")
 
@@ -85,7 +80,6 @@ fn check_tx(t: testing.Test): sqlite.SqliteError? {
   t.check_eq(q.col_int(0), 2, "rollback preserved 2 rows only")
   _ = q.close()
   _ = db.close()
-  nil
 }
 
 fn worker_insert(path: String, worker_id: Int): Int {
@@ -105,7 +99,7 @@ fn worker_insert(path: String, worker_id: Int): Int {
   0
 }
 
-fn check_wal_concurrent(t: testing.Test): sqlite.SqliteError? {
+fn check_wal_concurrent(t: testing.Test): Void | sqlite.SqliteError {
   dir = t.temp_dir()
   path = "${dir}/test.sqlite"
   db = sqlite.open(path)?
@@ -124,7 +118,6 @@ fn check_wal_concurrent(t: testing.Test): sqlite.SqliteError? {
   t.check_eq(q.col_int(0), 40, "all 40 concurrent inserts persisted")
   _ = q.close()
   _ = chk.close()
-  nil
 }
 
 fn main: Int {
@@ -213,7 +206,7 @@ fn main: Int {
       // Closed db returns clean errors / safe defaults
       t.check(!is_ok(db.exec("SELECT 1")), "closed db exec")
       t.check(!is_ok(db.busy_timeout(100)), "closed db busy_timeout")
-      t.check(!is_ok(db.transaction(() { nil })), "closed db transaction")
+      t.check(!is_ok(db.transaction(() { })), "closed db transaction")
       if _ = db.prepare("SELECT 1") {
         t.check(false, "closed db prepare should fail")
       } else e {

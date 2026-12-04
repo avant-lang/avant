@@ -8,7 +8,8 @@ type ZlibError = zlib.ZlibError
 fn test_std_zlib(c: Checks) {
   c.suite("tests/cases/test_std_zlib.av")
   raw = "hello".bytes
-  if back = raw.compress().uncompress() {
+  packed = raw.compress() ?? "".bytes
+  if back = packed.uncompress() {
     text = String.from_utf8(back) ?? ""
     c.eq_str(text, "hello", "roundtrip")
   } else {
@@ -22,22 +23,24 @@ fn test_std_zlib(c: Checks) {
     c.eq_str("${e}", "invalid zlib data", "plain text is not zlib: the message")
   }
   dst = Buf.new(64)
-  if err = raw.compress_into(dst) {
-    c.expect(false, "compress_into ${err}")
-  } else {
-    if back2 = dst.to_bytes().uncompress() {
-      text2 = String.from_utf8(back2) ?? ""
-      c.eq_str(text2, "hello", "compress_into")
-    } else {
-      c.expect(false, "compress_into")
+  switch raw.compress_into(dst) {
+    case err: ZlibError { c.expect(false, "compress_into ${err}") }
+    else {
+      if back2 = dst.to_bytes().uncompress() {
+        text2 = String.from_utf8(back2) ?? ""
+        c.eq_str(text2, "hello", "compress_into")
+      } else {
+        c.expect(false, "compress_into")
+      }
     }
   }
   udst = Buf.new(64)
-  if err2 = raw.compress().uncompress_into(udst) {
-    c.expect(false, "uncompress_into ${err2}")
-  } else {
-    text3 = String.from_utf8(udst.to_bytes()) ?? ""
-    c.eq_str(text3, "hello", "uncompress_into")
+  switch packed.uncompress_into(udst) {
+    case err2: ZlibError { c.expect(false, "uncompress_into ${err2}") }
+    else {
+      text3 = String.from_utf8(udst.to_bytes()) ?? ""
+      c.eq_str(text3, "hello", "uncompress_into")
+    }
   }
 }
 
@@ -77,11 +80,11 @@ fn invalid(r: Bytes | ZlibError): Bool {
   }
 }
 
-fn invalid_into(r: ZlibError?): Bool {
-  if e = r {
-    return e == ZlibError.invalid_data
+fn invalid_into(r: Void | ZlibError): Bool {
+  switch r {
+    case e: ZlibError { e == ZlibError.invalid_data }
+    else { false }
   }
-  false
 }
 
 // The length a stream claims is not allocated before the stream is read:
@@ -91,7 +94,7 @@ fn invalid_into(r: ZlibError?): Bool {
 // a claim the stream does not make exactly is invalid data.
 fn claimed_length_cases(c: Checks) {
   before = peak_rss_kb()
-  five = with_claim("hello".bytes.compress().slice(0, 5), 2147483647)
+  five = with_claim(("hello".bytes.compress() ?? "".bytes).slice(0, 5), 2147483647)
   c.eq_int(five.size, 5, "five bytes")
   c.expect(invalid(five.uncompress()), "five bytes claiming 2 GiB: invalid data")
   c.expect(invalid_into(five.uncompress_into(Buf.new())), "five bytes claiming 2 GiB: invalid data (into)")
@@ -106,7 +109,7 @@ fn claimed_length_cases(c: Checks) {
     big.push_byte(97 + (i >> 20))
   }
   data = big.to_bytes()
-  z = data.compress()
+  z = data.compress() ?? "".bytes
   c.expect(z.size * 64 + (1 << 20) < data.size, "the stream is small against what it makes (${z.size} bytes)")
   if back = z.uncompress() {
     c.expect(back.size == data.size && back == data, "a stream inflated in steps gives its bytes")
@@ -115,10 +118,11 @@ fn claimed_length_cases(c: Checks) {
   }
   into = Buf.new(8)
   into.push_str("x")
-  if err = z.uncompress_into(into) {
-    c.expect(false, "a stream inflated in steps, into a Buf: ${err}")
-  } else {
-    c.expect(into.size == data.size + 1 && into.to_bytes().slice(1, into.size) == data, "a stream inflated in steps, into a Buf after its bytes")
+  switch z.uncompress_into(into) {
+    case err: ZlibError { c.expect(false, "a stream inflated in steps, into a Buf: ${err}") }
+    else {
+      c.expect(into.size == data.size + 1 && into.to_bytes().slice(1, into.size) == data, "a stream inflated in steps, into a Buf after its bytes")
+    }
   }
   c.expect(invalid(with_claim(z, data.size + 1).uncompress()), "a claim one byte past what the stream makes: invalid data")
   c.expect(invalid(with_claim(z, data.size - 1).uncompress()), "a claim one byte short of what the stream makes: invalid data")
@@ -137,7 +141,7 @@ fn out_of_memory_cases(c: Checks, root: String) {
   if compiler = process.env("AVANT_COMPILER") {
     stamp = now_ms()
     src = "${scratch()}/zlib-oom-${stamp}.av"
-    _ = fs.write(src, "import std.process\nimport std.zlib\n\nfn main {\n  raw = \"hello\".bytes\n  puts(raw.compress().size > 0)\n  process.env_set(\"AVANT_TEST_MALLOC_FAIL\", \"65536\")\n  switch raw.compress_into(Buf.new()) {\n    case e: zlib.ZlibError { puts(\"error \${e}\") }\n    case nil { puts(\"compressed\") }\n  }\n}\n")
+    _ = fs.write(src, "import std.process\nimport std.zlib\n\nfn main {\n  raw = \"hello\".bytes\n  puts((raw.compress() ?? \"\".bytes).size > 0)\n  process.env_set(\"AVANT_TEST_MALLOC_FAIL\", \"65536\")\n  switch raw.compress_into(Buf.new()) {\n    case e: zlib.ZlibError { puts(\"error \${e}\") }\n    else { puts(\"compressed\") }\n  }\n}\n")
     bin = "${scratch()}/zlib-oom-${stamp}.bin"
     so = "${scratch()}/zlib-oom-${stamp}.so"
     c.eq_int(compile_av(compiler, src, bin, "${scratch()}/zlib-oom-${stamp}.clog"), 0, "the out-of-memory program compiles")

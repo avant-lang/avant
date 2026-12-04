@@ -1,9 +1,19 @@
-// std.crypto: HMAC-SHA256 (RFC 2104) and constant-time byte comparison,
-// built on std.digest's hardware-accelerated SHA-256 (runtime/avant_digest.c).
+// std.crypto: HMAC-SHA256 (RFC 2104), PBKDF2-HMAC-SHA256 (RFC 2898), and
+// constant-time byte comparison, built on std.digest's hardware-accelerated
+// SHA-256 (runtime/avant_digest.c) with zero OpenSSL dependency.
 lib cryptoc {
   fun avant_crypto_hmac_sha256(key: Bytes, data: Bytes): Bytes
   fun avant_crypto_hmac_sha256_hex(key: Bytes, data: Bytes): String
   fun avant_crypto_constant_time_eq(a: Bytes, b: Bytes): Bool
+  fun avant_crypto_pbkdf2_hmac_sha256(password: Bytes, salt: Bytes, iterations: Int, dk_len: Int): Bytes
+}
+
+pub struct CryptoError: Error {
+  msg: String
+
+  pub fn message: String {
+    self.msg
+  }
 }
 
 // HMAC-SHA256 of data under key, 32 bytes.
@@ -20,4 +30,15 @@ pub fn hmac_sha256_hex(key: Bytes, data: Bytes): String {
 // sizes differ, otherwise compares every byte without short-circuiting.
 pub fn constant_time_eq(a: Bytes, b: Bytes): Bool {
   cryptoc.avant_crypto_constant_time_eq(a, b)
+}
+
+// RFC 2898 PBKDF2-HMAC-SHA256 key derivation.
+pub fn pbkdf2_hmac_sha256(password: Bytes, salt: Bytes, iterations: Int, length: Int): Bytes | CryptoError {
+  if iterations < 1 {
+    return CryptoError { msg: "pbkdf2_hmac_sha256: iterations must be >= 1" }
+  }
+  if length < 1 || length > 1048576 {
+    return CryptoError { msg: "pbkdf2_hmac_sha256: length must be in 1..1048576" }
+  }
+  cryptoc.avant_crypto_pbkdf2_hmac_sha256(password, salt, iterations, length)
 }
