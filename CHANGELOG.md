@@ -42,7 +42,7 @@
 ### Changed
 
 * GC: exit the tenured-birth phase immediately when a full collection reclaims more than 1/8 of the cycle's peak heap (`runtime/avant_gc_collect.c`).
-* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 85.459 s (32/50 wins, 27.3 MB avg peak RSS, 11.779 s total compile time, -7.0% vs. v0.55.0), HTTP Method A8 349,287 req/s, HTTP Method B (16-pipelined) 4,165,927 req/s, WebSocket echo 82,733 msg/s (4.7 MB peak RSS), Valk GC 0.522 s wall / 0.50 s elapsed (85.7 MB peak RSS, tree churn 139 ms), `std.sqlite` 354 ms (1.12× C), `std.tls` 1095 ms (1.02× C).
+* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 85.459 s (+0.17% vs. v0.55.0, 32/50 wins, 27.3 MB avg peak RSS, 11.779 s total compile time which is -7.0% compile time vs. v0.55.0), HTTP Method A8 349,287 req/s, HTTP Method B (16-pipelined) 4,165,927 req/s, WebSocket echo 82,733 msg/s (4.7 MB peak RSS), Valk GC 0.522 s wall / 0.50 s elapsed (85.7 MB peak RSS, tree churn 139 ms), `std.sqlite` 354 ms (1.12× C), `std.tls` 1095 ms (1.02× C).
 * The compiler is built from v0.55.0.
 
 ## 0.55.0 - 2026-12-03
