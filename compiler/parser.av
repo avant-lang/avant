@@ -2035,6 +2035,10 @@ pub class Parser {
           self.skip_newlines()
         }
         expect(tk_r_paren)
+        if args.size < 2 {
+          fail(tloc, "tuple types require at least 2 elements")
+          return grouped
+        }
         if args.size > 8 {
           fail(tloc, "tuple types support at most 8 elements, got ${args.size}")
         }
@@ -2719,15 +2723,26 @@ pub class Parser {
     self.skip_newlines()
     rhs = maybe_trailing_block(self.parse_expr())
     self.tuple_n += 1
-    tmp = "__tup_${self.tuple_n}"
-    into.push(for_assign(loc, tmp, rhs))
+    if names.size < 2 || names.size > 8 {
+      fail(loc, "tuple destructuring requires between 2 and 8 names, got ${names.size}")
+    }
+    tmp = "__tup${names.size}_${self.tuple_n}"
+    tmp_st = Stmt.new(st_assign, loc)
+    tmp_st.target = for_name_expr(loc, tmp)
+    tmp_st.value = rhs
+    tmp_st.op = tk_eq
+    into.push(tmp_st)
     for i, tok in names {
       if tok.value != "_" {
         fa = Expr.new(ex_field, tok.loc)
         fa.object = for_name_expr(tok.loc, tmp)
         fa.ident = "_${i}"
         fa.bare_name = tok.loc
-        into.push(for_assign(tok.loc, tok.value, fa))
+        dst_st = Stmt.new(st_assign, tok.loc)
+        dst_st.target = for_name_expr(tok.loc, tok.value)
+        dst_st.value = fa
+        dst_st.op = tk_eq
+        into.push(dst_st)
       }
     }
   }
@@ -2755,8 +2770,11 @@ pub class Parser {
       }
       expect(tk_r_paren)
       self.skip_newlines()
+      if tuple_binders.size < 2 || tuple_binders.size > 8 {
+        fail(loc, "for tuple destructuring requires between 2 and 8 names, got ${tuple_binders.size}")
+      }
       self.tuple_n += 1
-      var_tok = Token.new(tk_ident, loc, "__for_tup_${self.tuple_n}")
+      var_tok = Token.new(tk_ident, loc, "__tup${tuple_binders.size}_for_${self.tuple_n}")
     } else {
       var_tok = expect(tk_ident)
       self.skip_newlines()
@@ -2790,6 +2808,9 @@ pub class Parser {
       self.skip_newlines()
       end_expr = self.parse_for_operand()
       self.skip_newlines()
+      if tuple_binders.size > 0 {
+        fail(loc, "cannot destructure a tuple over a range: a range yields Int values")
+      }
       if pos_name.size > 0 {
         fail(loc, "for ${pos_name}, ${var_tok.value} in a range: a range's loop has one variable, its value (for ${var_tok.value} in ...)")
       }
@@ -3532,6 +3553,7 @@ pub class Parser {
         }
         case tk_question_dot {
           at = self.bump().loc
+          self.skip_newlines()
           self.opt_chain_n += 1
           tmp_name = "__opt_${self.opt_chain_n}"
           recv_ref = Expr.new(ex_name, at)
@@ -3559,6 +3581,22 @@ pub class Parser {
             fa.ident = "_${itok.value}"
             fa.bare_name = itok.loc
             inner_expr = fa
+          } else if self.current().kind == tk_float {
+            ftok = self.bump()
+            fparts = ftok.value.split(".")
+            if fparts.size == 2 {
+              fa1 = Expr.new(ex_field, at)
+              fa1.object = recv_ref
+              fa1.ident = "_${fparts[0]}"
+              fa1.bare_name = ftok.loc
+              fa2 = Expr.new(ex_field, ftok.loc)
+              fa2.object = fa1
+              fa2.ident = "_${fparts[1]}"
+              fa2.bare_name = ftok.loc
+              inner_expr = fa2
+            } else {
+              fail(ftok.loc, "expected field or tuple index after ?.")
+            }
           } else {
             field = self.take_name_after_dot()
             if self.current().kind == tk_l_paren {
@@ -3768,6 +3806,10 @@ pub class Parser {
         }
         self.allow_struct_lit = old
         expect(tk_r_paren)
+        if elems.size < 2 {
+          fail(tloc, "tuple literals require at least 2 elements")
+          return expr
+        }
         if elems.size > 8 {
           fail(tloc, "tuple literals support at most 8 elements, got ${elems.size}")
         }

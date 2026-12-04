@@ -540,16 +540,24 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
       return acc_ty
     }
     saved_for = checker_self.walk.for_names.size
+    saved_walks = checker_self.walk.walk_texts.size
     checker_self.refuse_block_param_outer(b, "reduce")
     checker_self.push_scope()
+    if recv = expr.receiver {
+      checker_self.walk.walk_texts.push(checker_self.walked_text(recv))
+    }
     checker_self.bind(b.params[0], acc_ty)
     checker_self.bind(b.params[1], e)
-    checker_self.note_for_var(b.params[0], 8)
-    checker_self.note_for_var(b.params[1], 8)
+    checker_self.note_for_var(b.params[0], 6)
+    checker_self.note_for_var(b.params[1], 6)
     checker_self.loop_depth += 1
     bt = checker_self.check_walk_value(b, "reduce", acc_ty)
     checker_self.loop_depth -= 1
+    if !checker_self.has_err() {
+      checker_self.note_block_walk_proof(expr, b, array, e)
+    }
     checker_self.pop_scope()
+    checker_self.end_plain_walks(saved_walks)
     checker_self.end_for_vars(saved_for)
     if !checker_self.has_err() && !ty_assignable(bt, acc_ty) {
       checker_self.fail(b.loc, "reduce block must return ${acc_ty.show()}, got ${bt.show()}")
@@ -610,12 +618,30 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     }
     b.key_ty = bt
   } else if c == "map" {
+    if !want.is_var() {
+      if !ty_assignable(bt, want) {
+        checker_self.fail(b.loc, "map block must return ${want.show()}, got ${bt.show()}")
+        return res
+      }
+      bt = want
+    }
     if bt.is_void() {
       checker_self.fail(b.loc, "map block must return a value")
       return res
     }
+    if bt.is_nil() {
+      checker_self.fail(b.loc, "map block cannot return Nil; add an explicit return type such as : T?")
+      return res
+    }
     return ty_array(bt)
   } else if c == "flat_map" {
+    if !want.is_var() {
+      if !ty_assignable(bt, want) {
+        checker_self.fail(b.loc, "flat_map block must return ${want.show()}, got ${bt.show()}")
+        return res
+      }
+      bt = want
+    }
     if !bt.is_array() {
       checker_self.fail(b.loc, "flat_map block must return an Array, got ${bt.show()}")
       return res
