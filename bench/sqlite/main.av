@@ -2,20 +2,16 @@ import std.sqlite
 import std.fs
 import std.process
 
-fn run_bench(wal_path: String): sqlite.SqliteError? {
+fn run_bench(wal_path: String): Void | sqlite.SqliteError {
   t_total = now_us()
 
   // 1. bulk_insert: 100,000 rows in a single transaction
   db = sqlite.open(":memory:")?
-  if e = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, name TEXT, score REAL, data BLOB, note TEXT)") {
-    return e
-  }
+  db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, name TEXT, score REAL, data BLOB, note TEXT)")?
   t0 = now_us()
   ins = db.prepare("INSERT INTO items (id, cat, name, score, data, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
   payload = "blob-payload-0123456789".bytes
-  if e = db.exec("BEGIN") {
-    return e
-  }
+  db.exec("BEGIN")?
   for i in 1..100001 {
     _ = ins.bind_int(1, i)
     _ = ins.bind_int(2, i % 17)
@@ -30,9 +26,7 @@ fn run_bench(wal_path: String): sqlite.SqliteError? {
     _ = ins.step()?
     _ = ins.reset()
   }
-  if e = db.exec("COMMIT") {
-    return e
-  }
+  db.exec("COMMIT")?
   _ = ins.close()
   t_bulk = now_us() - t0
 
@@ -71,27 +65,22 @@ fn run_bench(wal_path: String): sqlite.SqliteError? {
   // 4. update_tx: 20,000 updates + constraint rollback
   t0 = now_us()
   upd = db.prepare("UPDATE items SET score = ?1 WHERE id = ?2")?
-  if e = db.exec("BEGIN") {
-    return e
-  }
+  db.exec("BEGIN")?
   for i in 1..20001 {
     _ = upd.bind_float(1, i.to_f() * 0.5)
     _ = upd.bind_int(2, i)
     _ = upd.step()?
     _ = upd.reset()
   }
-  if e = db.exec("COMMIT") {
-    return e
-  }
+  db.exec("COMMIT")?
   _ = upd.close()
   rb_err = db.transaction(() {
-    if e = db.exec("INSERT INTO items (id, cat, name, score, data, note) VALUES (200001, 1, 'tmp', 1.0, X'01', NULL)") {
-      return e
-    }
-    db.exec("INSERT INTO items (id, cat, name, score, data, note) VALUES (1, 1, 'dup', 1.0, X'01', NULL)")
+    db.exec("INSERT INTO items (id, cat, name, score, data, note) VALUES (200001, 1, 'tmp', 1.0, X'01', NULL)")?
+    db.exec("INSERT INTO items (id, cat, name, score, data, note) VALUES (1, 1, 'dup', 1.0, X'01', NULL)")?
   })
-  if _ = rb_err {
-    checksum = checksum &+ 1
+  switch rb_err {
+    case sqlite.SqliteError { checksum = checksum &+ 1 }
+    else { }
   }
   cnt = db.prepare("SELECT COUNT(*) FROM items")?
   if cnt.step()? {
@@ -129,14 +118,13 @@ fn run_bench(wal_path: String): sqlite.SqliteError? {
 
   total = now_us() - t_total
   puts("checksum=${checksum} rows=${rows} bulk_ms=${t_bulk / 1000} lookup_ms=${t_lookup / 1000} scan_ms=${t_scan / 1000} upd_ms=${t_upd / 1000} wal_ms=${t_wal / 1000} total_ms=${total / 1000}")
-  nil
 }
 
 fn main: Int {
   args = process.args()
   path = if args.size > 1 { args[1] } else { "/tmp/bench_sqlite_avant.db" }
   _ = fs.delete(path)
-  if e = run_bench(path) {
+  run_bench(path) else e {
     eputs("sqlite bench error: ${e.message()}")
     return 1
   }
