@@ -1,5 +1,22 @@
 # Avant Language changelog
 
+## 0.58.0 - 2026-12-04
+
+### Added
+
+* Benchmark reporting and consistency guard: `tools/bench-report.py` computes 4 worst-case diagnostic tables (worst time multiplier, worst absolute time delta, worst memory multiplier, worst absolute memory delta), regenerates the 50-row LangArena per-task and worst-time tables in `BENCHMARKS.md`, and checks `BENCHMARKS.md`, `README.md`, and `CHANGELOG.md` against the release results directory (`--check`).
+
+### Changed
+
+* Runtime code placement (`runtime/build.sh`, `runtime/hot.txt`): `place_hot` now emits a 4-digit slot index from `hot.txt` line order (`.avant_hot.NNNN.NAME`), enforcing the documented append-only placement invariant so adding a new hot function never shifts existing hot functions.
+* Hash table runtime (`runtime/avant_hash.c`): refactored `find_bytes` to return `e >= 0` on hit or `~pos` on miss without `&e`/`&pos` stack out-parameters (removing `-fstack-protector-strong` stack canaries from String-keyed hash lookups and upserts) and added a bulk-copy fast path to `grow_to` for tombstone-free compact hashes (`Etc::Words` -15.6%, `Calculator::Interpreter` -8.3%).
+* Compiler MIR and LLVM optimizations (`compiler/mir/lower_arr.av`, `compiler/mir/loops.av`, `compiler/llvm/emit_gc.av`, `runtime/avant_array.c`): lowered 1-byte `Array(T).new(n, val)` (`Bool`, `UInt8`, `Int8`) to `memset`; added bounded `i64` loop counter overflow elimination inside versioned loops (`Etc::Sieve` 2.670 s → 1.714 s, -35.8%, beating C); added two-pointer `&&` loop versioning (`while v1 <=/< bnd1 && v2 <=/< bnd2`) to hoist bounds checks and bounded increments (`Sort::Merge` 3.321 s → 2.459 s, -26.0%); skipped GC write barriers on `avant_array_push_slot` when the element buffer carries no references (`buf_tid == AVANT_TYPE_BYTES`, speeding up `Binarytrees::Arena` 1.147 s → 1.095 s and cutting its RSS 35.4 MB → 30.4 MB).
+* Burrows-Wheeler and regex runtimes (`runtime/avant_array.c`, `runtime/avant_re.c`): replaced the double counting sort per prefix-doubling round in `avant_bwt_transform` with a single-pass 32-bit radix step bounded to `max_rank + 1` (`Compress::BWTEncode` 1.337 s → 0.996 s, -25.5%); added a compiled ASCII literal-alternation fast path (`ReLitAlt`) to `Regex.count` (`Etc::LogParser` 1.170 s → 0.946 s, -19.1%).
+* GC peak RSS reduction (`runtime/avant_gc_internal.h`, `runtime/avant_gc_collect.c`, `runtime/avant_gc_los.c`): tightened full-GC headroom from 2.0× to 1.5×, lowered `FULL_TRIGGER_MIN` from 4 MiB to 2 MiB, capped `los_spares` caching to objects `<= 1 MiB`, and tightened young start-phase growth from 16× to 8× survivors (`Json::ParseDom` RSS 14.1 MB → 8.1 MB, -42.6%; `Etc::CacheSimulation` RSS 6.6 MB → 5.4 MB, -18.2%; `Etc::Words` RSS 8.1 MB → 6.9 MB, -14.8%; `Matmul::T8` RSS 46.4 MB → 41.4 MB, -10.8%; `Compress::LZWEncode` RSS 10.8 MB → 9.9 MB, -8.3%).
+* WebSocket server & harness (`runtime/http/ws_server.c`, `bench/http/run.sh`): coalesced small WebSocket frames (`<= 256` bytes) into a single `send()` syscall instead of `sendmsg()` with 2 `iovec`s, and upgraded WebSocket benchmarking to a 5-round median with warm-up (`83,036 msg/s`, range `73,548..87,296`).
+* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 82.469 s (-3.24% vs v0.57.0, 26.71 MB avg peak RSS, 11.789 s total compile time, 33/50 wins, median 0.90× best non-Avant, max 1.41×), held-out 52-task second-half suite 53/53 OK (97.947 s total wall, 47.42 MB avg peak RSS), HTTP Method A8 349,134 req/s, HTTP Method B (16-pipelined) 4,245,428 req/s, WebSocket echo 83,036 msg/s (5r median, 4.9 MB peak RSS), Valk GC 0.552 s wall / 0.53 s elapsed (85.9 MB peak RSS, tree churn 139 ms), `std.sqlite` 358 ms (1.14× C), `std.tls` 1077 ms (1.01× C).
+* The compiler is built from v0.57.0.
+
 ## 0.57.0 - 2026-12-04
 
 ### Added
@@ -42,7 +59,7 @@
 ### Changed
 
 * GC: exit the tenured-birth phase immediately when a full collection reclaims more than 1/8 of the cycle's peak heap (`runtime/avant_gc_collect.c`).
-* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 85.459 s (32/50 wins, 27.3 MB avg peak RSS, 11.779 s total compile time, -7.0% vs. v0.55.0), HTTP Method A8 349,287 req/s, HTTP Method B (16-pipelined) 4,165,927 req/s, WebSocket echo 82,733 msg/s (4.7 MB peak RSS), Valk GC 0.522 s wall / 0.50 s elapsed (85.7 MB peak RSS, tree churn 139 ms), `std.sqlite` 354 ms (1.12× C), `std.tls` 1095 ms (1.02× C).
+* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 85.459 s (+0.17% vs. v0.55.0, 32/50 wins, 27.3 MB avg peak RSS, 11.779 s total compile time which is -7.0% compile time vs. v0.55.0), HTTP Method A8 349,287 req/s, HTTP Method B (16-pipelined) 4,165,927 req/s, WebSocket echo 82,733 msg/s (4.7 MB peak RSS), Valk GC 0.522 s wall / 0.50 s elapsed (85.7 MB peak RSS, tree churn 139 ms), `std.sqlite` 354 ms (1.12× C), `std.tls` 1095 ms (1.02× C).
 * The compiler is built from v0.55.0.
 
 ## 0.55.0 - 2026-12-03

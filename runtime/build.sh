@@ -383,17 +383,18 @@ par_wait
 # linker puts an unknown code section (mold: before .text, by name), on no
 # page boundary.
 place_hot() {
+  idx=0
   while read -r o f; do
     case "$o" in ''|'#'*) continue ;; esac
     [ -f "$out/$o" ] || { echo "runtime/build.sh: runtime/hot.txt names $o, which is not built" >&2; exit 1; }
-    k=5
-    [ "$o" = avant_rt.o ] && k=9
+    idx=$((idx + 1))
+    slot=$(printf '%04d' "$idx")
     # The function's section, or its clones' (gcc names a specialized
     # copy NAME.constprop.0, NAME.isra.0, ...).
     secs=$(readelf -SW "$out/$o" | awk -v f="$f" '{ for (i = 1; i <= NF; i++) if ($i == ".text." f || index($i, ".text." f ".") == 1) print $i }')
     [ -n "$secs" ] || { echo "runtime/build.sh: runtime/hot.txt names $f, which $o has no section for" >&2; exit 1; }
     for sec in $secs; do
-      objcopy --rename-section "$sec=.avant_hot.$k.${sec#.text.}" "$out/$o"
+      objcopy --rename-section "$sec=.avant_hot.$slot.${sec#.text.}" "$out/$o"
     done
   done < "$root/hot.txt"
   # The other functions' sections go back into one .text per object (and

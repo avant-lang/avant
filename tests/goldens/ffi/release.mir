@@ -1192,6 +1192,12 @@ fn av.release/bounded(_1: i64) -> void frame @release.av:152:1 {
   let _33: ref str slot
   let _34: ref str slot
   let _35: ref str
+  let _36: i64
+  let _37: bool
+  let _38: bool
+  let _39: i64
+  let _40: bool
+  let _41: bool
 
 bb0:
   _2 = zero   @152:1
@@ -1224,7 +1230,7 @@ bb3:
   _7 = copy _6   @157:5
   _8 = const i64 0   @158:6
   _9 = const i64 0   @159:5
-  goto bb4   @160:3
+  goto bb15   @160:3
 
 bb4:
   _10 = lt copy _9, const i64 400   @160:11
@@ -1305,7 +1311,83 @@ bb14:
   call avant_release_range(copy _27, const u64 8) nocollect   @168:5
   _28 = add copy _9, const i64 1   @169:11
   _9 = copy _28   @169:7
-  goto bb4   @160:3
+  goto bb4 cold   @160:3
+
+bb15:
+  _36 = cast copy _9 to i64   @160:11
+  _37 = ge copy _36, const i64 -2147483648   @160:11
+  branch copy _37, bb16, bb4   @160:11
+
+bb16:
+  _38 = le copy _36, const i64 2147483647   @160:11
+  branch copy _38, bb17, bb4   @160:11
+
+bb17:
+  _39 = cast copy _8 to i64   @160:11
+  _40 = ge copy _39, const i64 -2147483648   @160:11
+  branch copy _40, bb18, bb4   @160:11
+
+bb18:
+  _41 = le copy _39, const i64 2147483647   @160:11
+  branch copy _41, bb19, bb4   @160:11
+
+bb19:
+  goto bb20   @160:11
+
+bb20:
+  _10 = lt copy _9, const i64 400   @160:11
+  branch copy _10, bb21, bb6   @160:3
+
+bb21:
+  _11 = call avant_str_from_int(copy _9) collects   @161:12
+  _12 = call avant_str_concat(copy _11, const str.47) collects   @161:9
+  _11 = zero   @161:9
+  _13 = call avant_str_concat(copy _12, copy _2) collects   @161:17
+  _12 = zero   @161:17
+  _14 = copy _13   @161:7
+  _15 = eq copy _7, const ptr %release.Holder null   @162:6
+  branch copy _15, bb7, bb22   @162:6
+
+bb22:
+  _16 = copy _14   @162:12
+  _17 = call avant_str_view_test(copy _14) nocollect   @162:12
+  _18 = ne copy _17, const i32 0   @162:12
+  branch copy _18, bb23, bb24   @162:12
+
+bb23:
+  _19 = copy _14   @162:12
+  _16 = call avant_str_flat(copy _19) collects   @162:12
+  _19 = zero   @162:12
+  goto bb24   @162:12
+
+bb24:
+  _20 = addr (*_7).0   @162:12
+  call avant_pin_field(copy _20, copy _16) nocollect   @162:12
+  (*_7).0 = copy _16   @162:12
+  call rel_keep(copy _7) collects   @163:8
+  _21 = call rel_name_len(copy _7) collects   @164:12
+  _22 = cast copy _21 to i64   @164:27
+  _23 = call avant_str_size(copy _14) nocollect   @164:39
+  _14 = zero   @164:39
+  _24 = eq copy _22, copy _23   @164:35
+  branch copy _24, bb25, bb26   @164:5
+
+bb25:
+  _25 = add copy _8, const i64 1   @165:15
+  _8 = copy _25   @165:10
+  goto bb26   @164:5
+
+bb26:
+  call rel_forget() collects   @167:8
+  _26 = eq copy _7, const ptr %release.Holder null   @168:14
+  branch copy _26, bb13, bb27   @168:14
+
+bb27:
+  _27 = addr (*_7).0   @168:5
+  call avant_release_range(copy _27, const u64 8) nocollect   @168:5
+  _28 = add copy _9, const i64 1   @169:11
+  _9 = copy _28   @169:7
+  goto bb20   @160:3
 }
 
 fn main(_1: i32, _2: ptr) -> i32 frame extern @release.av:175:1 {

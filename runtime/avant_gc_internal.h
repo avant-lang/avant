@@ -283,8 +283,9 @@ _Static_assert(SCALAR_LOS_MIN == AVANT_GC_BYTES_LARGE, "avant_gc.h's large Bytes
 #ifndef PLAIN_LARGE_DIV
 #define PLAIN_LARGE_DIV 8
 #endif
-#define FULL_TRIGGER_MIN (4ull * 1024ull * 1024ull)
-#define HEAP_FACTOR 2
+#define FULL_TRIGGER_MIN (2ull * 1024ull * 1024ull)
+#define HEAP_FACTOR_NUM 3
+#define HEAP_FACTOR_DEN 2
 /* The full collection due by allocation (gc_maybe_collect): at a young
  * collection the budget asks for, once the bytes allocated since the last
  * full collection (or complete one) pass max(ALLOC_FULL_MIN,

@@ -158,7 +158,7 @@ pub fn mir_lv_keeps_sizes(name: String): Bool {
       return true
     }
   }
-  exact = ["avant_alloc", "avant_alloc_unzeroed", "avant_pin", "avant_unpin", "avant_pin_field", "avant_release_range", "avant_array_get_ptr", "avant_array_set_ptr", "avant_array_copy", "avant_array_reverse", "avant_buf_size", "avant_buf_starts", "avant_buf_to_str", "avant_buf_take_str", "avant_buf_new", "avant_buf_new_filled", "printf", "fabs", "floor", "sqrt", "exp", "ceil", "round", "trunc", "sin", "cos", "tan", "log", "log2", "log10", "pow", "atan2", "__avant_type_maps"]
+  exact = ["avant_alloc", "avant_alloc_unzeroed", "avant_pin", "avant_unpin", "avant_pin_field", "avant_release_range", "avant_array_get_ptr", "avant_array_set_ptr", "avant_array_copy", "avant_array_reverse", "avant_buf_size", "avant_buf_starts", "avant_buf_to_str", "avant_buf_take_str", "avant_buf_new", "avant_buf_new_filled", "memset", "memcpy", "printf", "fabs", "floor", "sqrt", "exp", "ceil", "round", "trunc", "sin", "cos", "tan", "log", "log2", "log10", "pow", "atan2", "__avant_type_maps"]
   for i in 0..exact.size {
     if name == exact[i] {
       return true
@@ -1545,7 +1545,137 @@ fn lv_freezes(lp: LvLoop, hs: Array(Int)): Array(Int) {
   out
 }
 
-fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
+fn lv_small_int(o: MOperand?): Bool {
+  if x = o, x.kind == mok_int {
+    k = x.ival.to_i()
+    return k >= -1024 && k <= 1024
+  }
+  false
+}
+
+fn lv_is_checked_step(st: MStmt, v: Int): Bool {
+  if st.kind != msk_assign {
+    return false
+  }
+  r = st.rv ?? return false
+  if r.kind != mrk_checked || mir_rv_verdict(r) || (r.op != mop_add && r.op != mop_sub) {
+    return false
+  }
+  if lv_opt_local(r.a) == v && lv_small_int(r.b) {
+    return true
+  }
+  if r.op == mop_add && lv_opt_local(r.b) == v && lv_small_int(r.a) {
+    return true
+  }
+  false
+}
+
+fn lv_in_inner_loop(f: MFunc, lp: LvLoop, start: Int): Bool {
+  n = lp.body.size
+  seen = mir_bools(n, false)
+  q: Array(Int) = []
+  if t = f.blocks[start].term {
+    for x in t.targets {
+      if x < n && lp.body[x] && x != lp.header && !seen[x] {
+        seen[x] = true
+        q.push(x)
+      }
+    }
+  }
+  qi = 0
+  while qi < q.size {
+    cur = q[qi]
+    qi += 1
+    if cur == start {
+      return true
+    }
+    if t = f.blocks[cur].term {
+      for x in t.targets {
+        if x < n && lp.body[x] && x != lp.header && !seen[x] {
+          seen[x] = true
+          q.push(x)
+        }
+      }
+    }
+  }
+  false
+}
+
+fn lv_bounded_counters(lp: LvLoop, c_locals: Array(Int), uncheck: Array(Array(Bool))) {
+  if lp.step < 1 {
+    return
+  }
+  if lp.bkind == 1 {
+    if lp.bval < -2147483647 - 1 || lp.bval > 2147483647 {
+      return
+    }
+  } else if lp.bkind != 2 && lp.bkind != 3 {
+    return
+  }
+  f = lp.f
+  nl = f.locals.size
+  n0 = lp.body.size
+  addr = mir_bools(nl, false)
+  for blk in f.blocks {
+    for st in blk.stmts {
+      if r = st.rv, r.kind == mrk_addr, p = r.place {
+        addr[p.local] = true
+      }
+    }
+  }
+  bad = mir_bools(nl, false)
+  writes: Array(Int) = Array(Int).new(nl, 0)
+  cand_b: Array(Array(Int)) = Array(Array(Int)).new(nl, (i) { Array(Int).new(0) })
+  cand_j: Array(Array(Int)) = Array(Array(Int)).new(nl, (i) { Array(Int).new(0) })
+  for b in 0..n0 {
+    if !lp.body[b] {
+      continue
+    }
+    inner = lv_in_inner_loop(f, lp, b)
+    stmts = f.blocks[b].stmts
+    j = 0
+    while j < stmts.size {
+      st = stmts[j]
+      v = mir_stmt_def(st)
+      if v >= 0 && f.locals[v].ty == mt_i64 && v != lp.ind && !addr[v] {
+        if inner {
+          bad[v] = true
+        } else if lv_is_checked_step(st, v) {
+          writes[v] = writes[v] + 1
+          cand_b[v].push(b)
+          cand_j[v].push(j)
+        } else if st.kind == msk_assign && j > 0 {
+          ok = false
+          if r = st.rv, r.kind == mrk_use {
+            t = lv_opt_local(r.a)
+            if t >= 0 && t != v && mir_stmt_def(stmts[j - 1]) == t && lv_is_checked_step(stmts[j - 1], v) {
+              ok = true
+              writes[v] = writes[v] + 1
+              cand_b[v].push(b)
+              cand_j[v].push(j - 1)
+            }
+          }
+          if !ok {
+            bad[v] = true
+          }
+        } else {
+          bad[v] = true
+        }
+      }
+      j += 1
+    }
+  }
+  for v in 0..nl {
+    if !bad[v] && writes[v] >= 1 && writes[v] <= 16 {
+      c_locals.push(v)
+      for k in 0..cand_b[v].size {
+        uncheck[cand_b[v][k]][cand_j[v][k]] = true
+      }
+    }
+  }
+}
+
+fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms, c_locals: Array(Int), uncheck: Array(Array(Bool))): Int {
   f = lp.f
   n0 = f.blocks.size
   hdr = lp.header
@@ -1663,6 +1793,18 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
   for b in fbs {
     fskip[b] = true
   }
+  if c_locals.size > 0 {
+    io: Array(Int) = [0]
+    blk = lv_widen_in(f, loc, blk, lp.ind, hdr, io)
+    if lp.bkind == 2 {
+      bo2: Array(Int) = [0]
+      blk = lv_widen_in(f, loc, blk, lp.bval, hdr, bo2)
+    }
+    for cv in c_locals {
+      co: Array(Int) = [0]
+      blk = lv_widen_in(f, loc, blk, cv, hdr, co)
+    }
+  }
   last = blk
   // The copy.
   map: Array(Int) = Array(Int).new(n0, -1)
@@ -1680,7 +1822,25 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms): Int {
       keep_to = if fskip[b] { src.stmts.size - 2 } else { src.stmts.size }
       while j < keep_to {
         if !lp.removed[b][j] {
-          dst.stmts.push(lv_stmt_copy(src.stmts[j]))
+          st = lv_stmt_copy(src.stmts[j])
+          if uncheck[b][j] {
+            if r = st.rv, r.kind == mrk_checked {
+              cr = MRvalue.new(if m.verdicts { mrk_checked } else { mrk_binary })
+              cr.op = r.op
+              cr.ty = r.ty
+              cr.a = r.a
+              cr.b = r.b
+              if m.verdicts {
+                if mir_rv_verdict(r) {
+                  cr.ops.push(r.ops[0])
+                } else {
+                  cr.ops.push(mir_verdict_text(m, "an operation proven not to overflow or divide by zero did", mir_by_versioning()))
+                }
+              }
+              st.rv = cr
+            }
+          }
+          dst.stmts.push(st)
         } else if m.verdicts {
           // The checked mode: a removed check stays as its verdict
           // check, and the size read it reads stays with it.
@@ -1799,13 +1959,600 @@ fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: 
   lv_freshness(lp)
   terms = LvTerms.new()
   lv_checks(m, lp, lps, terms, only)
-  if !lp.any_own {
+  c_locals: Array(Int) = []
+  uncheck: Array(Array(Bool)) = Array(Array(Bool)).new(f.blocks.size, (b) { mir_bools(f.blocks[b].stmts.size, false) })
+  lv_bounded_counters(lp, c_locals, uncheck)
+  if !lp.any_own && c_locals.size == 0 {
     return -1
   }
   g0 = f.blocks.size
-  copy = lv_version(m, lp, terms)
+  copy = lv_version(m, lp, terms, c_locals, uncheck)
   recs.push(TlRec.new(g0, copy, hdr))
   copy
+}
+
+// Two-pointer `&&` loop versioning: `while v1 <=/< bnd1 && v2 <=/< bnd2`
+// (such as merge_ints in merge sort). Recognizes the 3-block header diamond
+// `hdr -> (b2, bj)`, `b2 -> bj`, `bj -> (b_entry, b_exit)` where v1 and v2
+// are monotonically incremented by +1, every path from b_entry back to hdr
+// increments at least one of v1 or v2, and optional co-evolving index k
+// increments by +1 once per iteration before looping back to hdr.
+fn lv_is_inc1(stmts: Array(MStmt), j: Int, v: Int): Int {
+  st = stmts[j]
+  if st.kind != msk_assign {
+    return -1
+  }
+  r = st.rv ?? return -1
+  if (r.kind == mrk_binary || r.kind == mrk_checked) && r.op == mop_add {
+    if lv_opt_local(r.a) == v, b = r.b, b.kind == mok_int && b.ival.to_i() == 1 {
+      return j
+    }
+  }
+  if r.kind == mrk_use && j > 0 {
+    t = lv_opt_local(r.a)
+    if t >= 0 && t != v && mir_stmt_def(stmts[j - 1]) == t {
+      if pr = stmts[j - 1].rv, (pr.kind == mrk_binary || pr.kind == mrk_checked) && pr.op == mop_add {
+        if lv_opt_local(pr.a) == v, b = pr.b, b.kind == mok_int && b.ival.to_i() == 1 {
+          return j - 1
+        }
+      }
+    }
+  }
+  -1
+}
+
+fn lv_parse_cmp_hdr(f: MFunc, blk: MBlock, out_v: Array(Int), out_b: Array(Int), out_le: Array(Bool), out_flag: Array(Int)): Bool {
+  n = blk.stmts.size
+  if n < 1 {
+    return false
+  }
+  ci = n - 1
+  flag = -1
+  if n >= 2 {
+    last = blk.stmts[n - 1]
+    if last.kind == msk_assign, r = last.rv, r.kind == mrk_use {
+      d = mir_stmt_def(last)
+      src = lv_opt_local(r.a)
+      if d >= 0 && src >= 0 && mir_stmt_def(blk.stmts[n - 2]) == src {
+        flag = d
+        ci = n - 2
+      }
+    }
+  }
+  st = blk.stmts[ci]
+  if st.kind != msk_assign {
+    return false
+  }
+  r = st.rv ?? return false
+  if r.kind != mrk_cmp || (r.op != mop_lt && r.op != mop_le) {
+    return false
+  }
+  v = lv_opt_local(r.a)
+  bnd = lv_opt_local(r.b)
+  if v < 0 || bnd < 0 || v == bnd {
+    return false
+  }
+  if f.locals[v].ty != mt_i64 || f.locals[bnd].ty != mt_i64 {
+    return false
+  }
+  if flag < 0 {
+    flag = mir_stmt_def(st)
+  }
+  if flag < 0 {
+    return false
+  }
+  out_v[0] = v
+  out_b[0] = bnd
+  out_le[0] = r.op == mop_le
+  out_flag[0] = flag
+  true
+}
+
+fn lv_reaches_without_hdr(f: MFunc, body: Array(Bool), hdr: Int, start_set: Array(Bool), target_set: Array(Bool)): Bool {
+  n = body.size
+  seen = mir_bools(n, false)
+  q: Array(Int) = []
+  for b in 0..n {
+    if start_set[b] {
+      if t = f.blocks[b].term {
+        for x in t.targets {
+          if x < n && body[x] && x != hdr && !seen[x] {
+            seen[x] = true
+            q.push(x)
+          }
+        }
+      }
+    }
+  }
+  qi = 0
+  while qi < q.size {
+    cur = q[qi]
+    qi += 1
+    if target_set[cur] {
+      return true
+    }
+    if t = f.blocks[cur].term {
+      for x in t.targets {
+        if x < n && body[x] && x != hdr && !seen[x] {
+          seen[x] = true
+          q.push(x)
+        }
+      }
+    }
+  }
+  false
+}
+
+fn lv_try_two_ptr(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: Array(TlRec), addr: Array(Bool), only: Array(Bool)): Int {
+  body = lps.bodies[li]
+  hdr = lps.headers[li]
+  n0 = f.blocks.size
+  if hdr == 0 || body.size != n0 {
+    return -1
+  }
+  // Header diamond: hdr -> (b2, bj), b2 -> bj, bj -> (b_entry, b_exit).
+  ht = f.blocks[hdr].term ?? return -1
+  if ht.kind != mtk_branch || ht.targets.size != 2 {
+    return -1
+  }
+  b2 = ht.targets[0]
+  bj = ht.targets[1]
+  if b2 >= n0 || bj >= n0 || !body[b2] || !body[bj] || b2 == hdr || bj == hdr || b2 == bj {
+    return -1
+  }
+  t2 = f.blocks[b2].term ?? return -1
+  if t2.kind != mtk_goto || t2.targets.size != 1 || t2.targets[0] != bj {
+    return -1
+  }
+  tj = f.blocks[bj].term ?? return -1
+  if tj.kind != mtk_branch || tj.targets.size != 2 || f.blocks[bj].stmts.size != 0 {
+    return -1
+  }
+  b_entry = tj.targets[0]
+  b_exit = tj.targets[1]
+  if b_entry >= n0 || !body[b_entry] || (b_exit < n0 && body[b_exit]) {
+    return -1
+  }
+  ov1: Array(Int) = [0]
+  ob1: Array(Int) = [0]
+  ole1: Array(Bool) = [false]
+  ofl1: Array(Int) = [0]
+  if !lv_parse_cmp_hdr(f, f.blocks[hdr], ov1, ob1, ole1, ofl1) {
+    return -1
+  }
+  if lv_opt_local(ht.cond) != ofl1[0] {
+    return -1
+  }
+  ov2: Array(Int) = [0]
+  ob2: Array(Int) = [0]
+  ole2: Array(Bool) = [false]
+  ofl2: Array(Int) = [0]
+  if !lv_parse_cmp_hdr(f, f.blocks[b2], ov2, ob2, ole2, ofl2) {
+    return -1
+  }
+  if ofl2[0] != ofl1[0] || lv_opt_local(tj.cond) != ofl1[0] {
+    return -1
+  }
+  v1 = ov1[0]
+  bnd1 = ob1[0]
+  le1 = ole1[0]
+  v2 = ov2[0]
+  bnd2 = ob2[0]
+  le2 = ole2[0]
+  if v1 == v2 || addr[v1] || addr[v2] {
+    return -1
+  }
+  // No inner loops inside body; check predecessors of b2 and bj.
+  preds = mir_preds(f)
+  if preds[b2].size != 1 || preds[b2][0] != hdr || preds[bj].size != 2 {
+    return -1
+  }
+  lp = LvLoop.new(f, body, hdr)
+  lp.addr_taken = addr
+  lp.def_in = mir_bools(f.locals.size, false)
+  size = 0
+  for b in 0..n0 {
+    if body[b] {
+      if lv_in_inner_loop(f, lp, b) {
+        return -1
+      }
+      size += f.blocks[b].stmts.size
+      for st in f.blocks[b].stmts {
+        d = mir_stmt_def(st)
+        if d >= 0 {
+          lp.def_in[d] = true
+        }
+      }
+    }
+  }
+  if size > 4000 || lp.def_in[bnd1] || lp.def_in[bnd2] {
+    return -1
+  }
+  lp.sizes_ok = lv_loop_keeps(m, lp, keep)
+  if !lp.sizes_ok {
+    return -1
+  }
+  // Check that v1 and v2 are only incremented by +1 in body, and find
+  // optional co-evolving k (written once by k += 1 in body).
+  nl = f.locals.size
+  inc_v1 = mir_bools(n0, false)
+  inc_v2 = mir_bools(n0, false)
+  uncheck: Array(Array(Bool)) = Array(Array(Bool)).new(n0, (b) { mir_bools(f.blocks[b].stmts.size, false) })
+  k_bad = mir_bools(nl, false)
+  k_writes: Array(Int) = Array(Int).new(nl, 0)
+  k_blk: Array(Int) = Array(Int).new(nl, -1)
+  k_chk: Array(Int) = Array(Int).new(nl, -1)
+  for b in 0..n0 {
+    if !body[b] {
+      continue
+    }
+    stmts = f.blocks[b].stmts
+    j = 0
+    while j < stmts.size {
+      d = mir_stmt_def(stmts[j])
+      if d == v1 {
+        ci = lv_is_inc1(stmts, j, v1)
+        if ci < 0 {
+          return -1
+        }
+        inc_v1[b] = true
+        uncheck[b][ci] = true
+      } else if d == v2 {
+        ci = lv_is_inc1(stmts, j, v2)
+        if ci < 0 {
+          return -1
+        }
+        inc_v2[b] = true
+        uncheck[b][ci] = true
+      } else if d >= 0 && f.locals[d].ty == mt_i64 && !addr[d] {
+        ci = lv_is_inc1(stmts, j, d)
+        if ci >= 0 {
+          k_writes[d] = k_writes[d] + 1
+          k_blk[d] = b
+          k_chk[d] = ci
+        } else {
+          k_bad[d] = true
+        }
+      }
+      j += 1
+    }
+  }
+  // Progress check: every path from b_entry to hdr must visit inc_v1 or inc_v2.
+  pseen = mir_bools(n0, false)
+  pq: Array(Int) = []
+  if !inc_v1[b_entry] && !inc_v2[b_entry] {
+    pseen[b_entry] = true
+    pq.push(b_entry)
+  }
+  pqi = 0
+  while pqi < pq.size {
+    cur = pq[pqi]
+    pqi += 1
+    if t = f.blocks[cur].term {
+      for x in t.targets {
+        if x == hdr {
+          return -1
+        }
+        if x < n0 && body[x] && !inc_v1[x] && !inc_v2[x] && !pseen[x] {
+          pseen[x] = true
+          pq.push(x)
+        }
+      }
+    }
+  }
+  // Collect candidate check.bounds on v1, v2, or a valid co-evolving k.
+  use_v1 = mir_bools(n0, false)
+  use_v2 = mir_bools(n0, false)
+  use_k: Array(Array(Bool)) = Array(Array(Bool)).new(nl, (i) { Array(Bool).new(0) })
+  // Holder list and which index kinds (1=v1, 2=v2, 3=k_local) check each holder.
+  hs: Array(Int) = []
+  hks: Array(Int) = []
+  req_h: Array(Int) = []
+  req_kind: Array(Int) = []
+  req_k: Array(Int) = []
+  removed: Array(Array(Bool)) = Array(Array(Bool)).new(n0, (b) { mir_bools(f.blocks[b].stmts.size, false) })
+  any_rm = false
+  for b in 0..n0 {
+    if !body[b] || b == hdr || b == b2 || b == bj {
+      continue
+    }
+    stmts = f.blocks[b].stmts
+    j = 0
+    while j < stmts.size {
+      st = stmts[j]
+      if st.kind == msk_check_bounds && st.args.size == 2 {
+        ix = lv_local(st.args[0])
+        sz_v = lv_local(st.args[1])
+        kind = 0
+        if ix == v1 {
+          kind = 1
+        } else if ix == v2 {
+          kind = 2
+        } else if ix >= 0 && !k_bad[ix] && k_writes[ix] == 1 {
+          kind = 3
+        }
+        if kind > 0 && sz_v >= 0 {
+          sz_info = LvSize.new()
+          lv_size_at(lp, m.types, f.blocks[b], j, st.args[1], sz_info)
+          if sz_info.h >= 0 {
+            h = sz_info.h
+            hk = sz_info.hk
+            if lp.invariant(h) && hk > 0 {
+              // Ensure index is not modified earlier in this block.
+              ok_blk = true
+              p = 0
+              while p < j && ok_blk {
+                if mir_stmt_def(stmts[p]) == ix {
+                  ok_blk = false
+                }
+                p += 1
+              }
+              if ok_blk {
+                hi = -1
+                for q in 0..hs.size {
+                  if hs[q] == h {
+                    hi = q
+                  }
+                }
+                if hi < 0 {
+                  hi = hs.size
+                  hs.push(h)
+                  hks.push(hk)
+                }
+                removed[b][j] = true
+                any_rm = true
+                if kind == 1 {
+                  use_v1[b] = true
+                } else if kind == 2 {
+                  use_v2[b] = true
+                } else {
+                  if use_k[ix].size == 0 {
+                    use_k[ix] = mir_bools(n0, false)
+                  }
+                  use_k[ix][b] = true
+                }
+                dup = false
+                for q in 0..req_h.size {
+                  if req_h[q] == hi && req_kind[q] == kind && req_k[q] == ix {
+                    dup = true
+                  }
+                }
+                if !dup {
+                  req_h.push(hi)
+                  req_kind.push(kind)
+                  req_k.push(ix)
+                }
+              }
+            }
+          }
+        }
+      }
+      j += 1
+    }
+  }
+  if !any_rm {
+    return -1
+  }
+  // Ensure no check on v1/v2/k is reachable after its increment in the same iteration.
+  if lv_reaches_without_hdr(f, body, hdr, inc_v1, use_v1) {
+    return -1
+  }
+  if lv_reaches_without_hdr(f, body, hdr, inc_v2, use_v2) {
+    return -1
+  }
+  k_used: Array(Int) = []
+  for q in 0..req_kind.size {
+    if req_kind[q] == 3 {
+      kv = req_k[q]
+      if !lv_listed(k_used, kv) {
+        k_used.push(kv)
+        inc_k = mir_bools(n0, false)
+        inc_k[k_blk[kv]] = true
+        if lv_reaches_without_hdr(f, body, hdr, inc_k, use_k[kv]) {
+          return -1
+        }
+        uncheck[k_blk[kv]][k_chk[kv]] = true
+      }
+    }
+  }
+  // Build guard before hdr.
+  hb = f.blocks[hdr]
+  loc = hb.stmts[hb.stmts.size - 1].loc
+  g0 = lv_new_block(f)
+  blk = g0
+  sizes: Array(Int) = Array(Int).new(hs.size, (i) {
+    out: Array(Int) = [0]
+    blk = lv_holder_size(f, loc, blk, hs[i], hks[i], hdr, out)
+    out[0]
+  })
+  o1: Array(Int) = [0]
+  blk = lv_widen_in(f, loc, blk, v1, hdr, o1)
+  e1 = o1[0]
+  ob1w: Array(Int) = [0]
+  blk = lv_widen_in(f, loc, blk, bnd1, hdr, ob1w)
+  x1 = ob1w[0]
+  if !le1 {
+    t = lv_new_local(f, mt_i64)
+    blk.stmts.push(lv_assign(loc, t, lv_rv2(mrk_binary, mop_sub, lv_copy_local(x1), lv_c_i64(1))))
+    x1 = t
+  }
+  o2: Array(Int) = [0]
+  blk = lv_widen_in(f, loc, blk, v2, hdr, o2)
+  e2 = o2[0]
+  ob2w: Array(Int) = [0]
+  blk = lv_widen_in(f, loc, blk, bnd2, hdr, ob2w)
+  x2 = ob2w[0]
+  if !le2 {
+    t = lv_new_local(f, mt_i64)
+    blk.stmts.push(lv_assign(loc, t, lv_rv2(mrk_binary, mop_sub, lv_copy_local(x2), lv_c_i64(1))))
+    x2 = t
+  }
+  // Total max iterations before last body: (x1 - e1) + (x2 - e2).
+  span = -1
+  if k_used.size > 0 {
+    d1 = lv_new_local(f, mt_i64)
+    blk.stmts.push(lv_assign(loc, d1, lv_rv2(mrk_binary, mop_sub, lv_copy_local(x1), lv_copy_local(e1))))
+    d2 = lv_new_local(f, mt_i64)
+    blk.stmts.push(lv_assign(loc, d2, lv_rv2(mrk_binary, mop_sub, lv_copy_local(x2), lv_copy_local(e2))))
+    sp = lv_new_local(f, mt_i64)
+    blk.stmts.push(lv_assign(loc, sp, lv_rv2(mrk_binary, mop_add, lv_copy_local(d1), lv_copy_local(d2))))
+    span = sp
+  }
+  // Emit range guards for each required (holder, index).
+  for q in 0..req_h.size {
+    sz = sizes[req_h[q]]
+    rk = req_kind[q]
+    if rk == 1 {
+      g1 = lv_new_local(f, mt_bool)
+      blk.stmts.push(lv_assign(loc, g1, lv_rv2(mrk_cmp, mop_ge, lv_copy_local(e1), lv_c_i64(0))))
+      blk = lv_test(f, loc, blk, g1, hdr)
+      g2 = lv_new_local(f, mt_bool)
+      blk.stmts.push(lv_assign(loc, g2, lv_rv2(mrk_cmp, mop_lt, lv_copy_local(x1), lv_copy_local(sz))))
+      blk = lv_test(f, loc, blk, g2, hdr)
+    } else if rk == 2 {
+      g1 = lv_new_local(f, mt_bool)
+      blk.stmts.push(lv_assign(loc, g1, lv_rv2(mrk_cmp, mop_ge, lv_copy_local(e2), lv_c_i64(0))))
+      blk = lv_test(f, loc, blk, g1, hdr)
+      g2 = lv_new_local(f, mt_bool)
+      blk.stmts.push(lv_assign(loc, g2, lv_rv2(mrk_cmp, mop_lt, lv_copy_local(x2), lv_copy_local(sz))))
+      blk = lv_test(f, loc, blk, g2, hdr)
+    } else {
+      ko: Array(Int) = [0]
+      blk = lv_widen_in(f, loc, blk, req_k[q], hdr, ko)
+      ek = ko[0]
+      g1 = lv_new_local(f, mt_bool)
+      blk.stmts.push(lv_assign(loc, g1, lv_rv2(mrk_cmp, mop_ge, lv_copy_local(ek), lv_c_i64(0))))
+      blk = lv_test(f, loc, blk, g1, hdr)
+      mx = lv_new_local(f, mt_i64)
+      blk.stmts.push(lv_assign(loc, mx, lv_rv2(mrk_binary, mop_add, lv_copy_local(ek), lv_copy_local(span))))
+      g2 = lv_new_local(f, mt_bool)
+      blk.stmts.push(lv_assign(loc, g2, lv_rv2(mrk_cmp, mop_lt, lv_copy_local(mx), lv_copy_local(sz))))
+      blk = lv_test(f, loc, blk, g2, hdr)
+    }
+  }
+  // Hoist freeze tests if any.
+  fhs: Array(Int) = []
+  fbs = lv_freezes(lp, fhs)
+  for h in fhs {
+    nn = lv_new_local(f, mt_bool)
+    blk.stmts.push(lv_assign(loc, nn, lv_rv2(mrk_cmp, mop_ne, lv_copy_local(h), MOperand.new(mok_null, f.locals[h].ty))))
+    blk = lv_test(f, loc, blk, nn, hdr)
+    w = lv_new_local(f, mt_i32)
+    wp = MPlace.new(h)
+    wp.proj.push(MProj.new(mpk_deref, 0))
+    wp.proj.push(MProj.new(mpk_field, 2))
+    wo = MOperand.new(mok_copy, -1)
+    wo.place = wp
+    wr = MRvalue.new(mrk_use)
+    wr.a = wo
+    blk.stmts.push(lv_assign(loc, w, wr))
+    g = lv_new_local(f, mt_bool)
+    wz = MOperand.new(mok_int, mt_i32)
+    wz.ival = 0.to_i()
+    blk.stmts.push(lv_assign(loc, g, lv_rv2(mrk_cmp, mop_ge, lv_copy_local(w), wz)))
+    blk = lv_test(f, loc, blk, g, hdr)
+  }
+  fskip = mir_bools(n0, false)
+  for b in fbs {
+    fskip[b] = true
+  }
+  last = blk
+  // Clone body into fast copy.
+  map: Array(Int) = Array(Int).new(n0, -1)
+  for b in 0..n0 {
+    if body[b] {
+      nb = lv_new_block(f)
+      map[b] = nb.id
+    }
+  }
+  for b in 0..n0 {
+    if body[b] {
+      src = f.blocks[b]
+      dst = f.blocks[map[b]]
+      j = 0
+      keep_to = if fskip[b] { src.stmts.size - 2 } else { src.stmts.size }
+      while j < keep_to {
+        if !removed[b][j] {
+          st = lv_stmt_copy(src.stmts[j])
+          if uncheck[b][j] {
+            if r = st.rv, r.kind == mrk_checked {
+              cr = MRvalue.new(if m.verdicts { mrk_checked } else { mrk_binary })
+              cr.op = r.op
+              cr.ty = r.ty
+              cr.a = r.a
+              cr.b = r.b
+              if m.verdicts {
+                if mir_rv_verdict(r) {
+                  cr.ops.push(r.ops[0])
+                } else {
+                  cr.ops.push(mir_verdict_text(m, "an operation proven not to overflow or divide by zero did", mir_by_versioning()))
+                }
+              }
+              st.rv = cr
+            }
+          }
+          dst.stmts.push(st)
+        } else if m.verdicts {
+          st = src.stmts[j]
+          if st.kind == msk_check_bounds {
+            dst.stmts.push(mir_verdict_of(m, st, mir_by_versioning()))
+          } else {
+            dst.stmts.push(lv_stmt_copy(st))
+          }
+        }
+        j += 1
+      }
+      if fskip[b] {
+        if t = src.term {
+          if m.verdicts {
+            w_st = lv_stmt_copy(src.stmts[keep_to])
+            f_st = lv_stmt_copy(src.stmts[keep_to + 1])
+            dst.stmts.push(w_st)
+            dst.stmts.push(f_st)
+            dst.stmts.concat(mir_verdict_false(m, f, t.loc, mir_stmt_def(f_st), "an array proven not frozen is frozen", mir_by_versioning()))
+          }
+          dst.term = lv_goto(t.loc, map[t.targets[1]])
+        }
+      } else if t = src.term {
+        c = MTerm.new(t.kind, t.loc)
+        c.cond = t.cond
+        for x in t.targets {
+          tgt = if x < n0 && body[x] { map[x] } else { x }
+          c.targets.push(tgt)
+        }
+        c.values.concat(t.values)
+        dst.term = c
+      }
+    }
+  }
+  last.term = lv_goto(loc, map[hdr])
+  for b in 0..n0 {
+    if body[b] {
+      if t = f.blocks[b].term, t.kind == mtk_goto || t.kind == mtk_branch {
+        for target in t.targets {
+          if target == hdr {
+            t.cold = hdr + 1
+          }
+        }
+      }
+    }
+  }
+  k = 0
+  while k < preds[hdr].size {
+    p = preds[hdr][k]
+    if !body[p] {
+      if t = f.blocks[p].term {
+        for x in 0..t.targets.size {
+          if t.targets[x] == hdr {
+            t.targets[x] = g0.id
+          }
+        }
+      }
+    }
+    k += 1
+  }
+  recs.push(TlRec.new(g0.id, map[hdr], hdr))
+  map[hdr]
 }
 
 // recs receives each versioning (tile.av reads them).
@@ -1837,6 +2584,9 @@ fn lv_func(m: MModule, f: MFunc, keep: Array(Bool), recs: Array(TlRec)) {
         }
         if count < budget {
           copy = lv_try(m, f, lps, li, keep, recs, addr, only)
+          if copy < 0 {
+            copy = lv_try_two_ptr(m, f, lps, li, keep, recs, addr, only)
+          }
           if copy >= 0 {
             while done.size < f.blocks.size {
               done.push(false)

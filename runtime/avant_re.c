@@ -259,6 +259,171 @@ __attribute__((weak)) int32_t avant_re2c_find_into(void *re, const char *s,
 
 #define RE_CACHE_MAX 128
 
+/* Fast literal-alternation prefilter/matcher for pure ASCII literal
+ * alternations (lit0|lit1|...), both case-sensitive and PCRE2_CASELESS
+ * (std.regex compiles without PCRE2_UTF, so caseless is pure ASCII). */
+#define RE_LIT_MAX 16
+#define RE_LIT_LEN 32
+
+typedef struct {
+  uint16_t first_mask[256];
+  uint8_t lits[RE_LIT_MAX][RE_LIT_LEN];
+  uint8_t lens[RE_LIT_MAX];
+  int32_t n_lits;
+  int32_t caseless;
+  int32_t single_first; /* >= 0 when all literals share one exact first byte */
+} ReLitAlt;
+
+static inline uint8_t re_ascii_lower(uint8_t c) {
+  return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+}
+
+static ReLitAlt *re_lit_compile(const char *pat, int32_t flags) {
+  if (!pat || !pat[0]) {
+    return NULL;
+  }
+  int caseless = (flags & 1) != 0;
+  ReLitAlt tmp;
+  memset(&tmp, 0, sizeof(tmp));
+  tmp.caseless = caseless;
+  tmp.single_first = -1;
+  int n = 0;
+  int cur_len = 0;
+  const unsigned char *p = (const unsigned char *)pat;
+  while (1) {
+    unsigned char c = *p;
+    if (c == 0 || c == '|') {
+      if (cur_len == 0) {
+        return NULL; /* empty alternative */
+      }
+      tmp.lens[n] = (uint8_t)cur_len;
+      n++;
+      if (c == 0) {
+        break;
+      }
+      if (n >= RE_LIT_MAX) {
+        return NULL;
+      }
+      cur_len = 0;
+      p++;
+      continue;
+    }
+    if (c >= 0x80) {
+      return NULL;
+    }
+    if (c == '\\') {
+      p++;
+      c = *p;
+      if (!c || c >= 0x80) {
+        return NULL;
+      }
+      /* Only allow escaped regex punctuation metacharacters. */
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+        return NULL;
+      }
+    } else if (c == '.' || c == '[' || c == ']' || c == '(' || c == ')' ||
+               c == '?' || c == '*' || c == '+' || c == '{' || c == '}' ||
+               c == '^' || c == '$') {
+      return NULL;
+    }
+    if (cur_len >= RE_LIT_LEN) {
+      return NULL;
+    }
+    tmp.lits[n][cur_len++] = caseless ? re_ascii_lower(c) : c;
+    p++;
+  }
+  if (n <= 0) {
+    return NULL;
+  }
+  tmp.n_lits = n;
+  int unique_first = -1;
+  int multi_first = 0;
+  for (int i = 0; i < n; i++) {
+    uint8_t f = tmp.lits[i][0];
+    uint16_t bit = (uint16_t)(1u << i);
+    tmp.first_mask[f] |= bit;
+    if (caseless && f >= 'a' && f <= 'z') {
+      tmp.first_mask[f - 32] |= bit;
+      multi_first = 1;
+    } else {
+      if (unique_first < 0) {
+        unique_first = f;
+      } else if (unique_first != f) {
+        multi_first = 1;
+      }
+    }
+  }
+  if (!multi_first && unique_first >= 0) {
+    tmp.single_first = unique_first;
+  }
+  ReLitAlt *out = (ReLitAlt *)malloc(sizeof(ReLitAlt));
+  if (!out) {
+    return NULL;
+  }
+  *out = tmp;
+  return out;
+}
+
+static avant_int re_lit_count(const ReLitAlt *la, const char *s, size_t slen) {
+  const uint8_t *p = (const uint8_t *)s;
+  const uint8_t *end = p + slen;
+  const uint16_t *fm = la->first_mask;
+  avant_int total = 0;
+  int single = la->single_first;
+  int caseless = la->caseless;
+  while (p < end) {
+    if (single >= 0) {
+      const uint8_t *q = (const uint8_t *)memchr(p, single, (size_t)(end - p));
+      if (!q) {
+        break;
+      }
+      p = q;
+    } else {
+      while (p + 4 <= end && !(fm[p[0]] | fm[p[1]] | fm[p[2]] | fm[p[3]])) {
+        p += 4;
+      }
+      while (p < end && !fm[*p]) {
+        p++;
+      }
+      if (p >= end) {
+        break;
+      }
+    }
+    uint32_t mask = fm[*p];
+    size_t rem = (size_t)(end - p);
+    int matched = 0;
+    while (mask) {
+      int j = __builtin_ctz(mask);
+      mask &= mask - 1;
+      size_t len = la->lens[j];
+      if (len <= rem) {
+        const uint8_t *lit = la->lits[j];
+        int eq = 1;
+        if (caseless) {
+          for (size_t k = 1; k < len; k++) {
+            if (re_ascii_lower(p[k]) != lit[k]) {
+              eq = 0;
+              break;
+            }
+          }
+        } else if (len > 1 && memcmp(p + 1, lit + 1, len - 1) != 0) {
+          eq = 0;
+        }
+        if (eq) {
+          total++;
+          p += len;
+          matched = 1;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      p++;
+    }
+  }
+  return total;
+}
+
 typedef struct {
   char *pat;
   int32_t flags;
@@ -267,6 +432,7 @@ typedef struct {
   uint32_t heap_kib;
   pcre2_match_context *mctx;
   pcre2_code *code;
+  ReLitAlt *lit;
   int32_t ngroups;
   int32_t jit;
   int32_t refs;
@@ -560,6 +726,7 @@ static void entry_free(ReEntry *e) {
   if (e->mctx) {
     pcre2_match_context_free(e->mctx);
   }
+  free(e->lit);
   free(e->pat);
   free(e);
 }
@@ -711,6 +878,7 @@ void *avant_regex_compile(const char *pat, avant_int flags,
   e->heap_kib = lim.heap_kib;
   e->mctx = mctx;
   e->code = code;
+  e->lit = re_lit_compile(pat, fl);
   e->ngroups = ngroups;
   {
     size_t jit_size = 0;
@@ -1126,6 +1294,9 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
   md = md_for(e->code);
   if (!md) {
     return 0;
+  }
+  if (e->lit && !e->mctx) {
+    return re_lit_count(e->lit, s, slen);
   }
   n = re_count_from();
   /* pcre2_jit_match reaches the JIT code after a lighter entry than

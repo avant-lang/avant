@@ -329,7 +329,7 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
     return 0;
   }
   if (budget && surv * 8 > used) {
-    uint64_t want = surv * 16;
+    uint64_t want = surv * 8;
     if (want < avant_young_bytes * 2) {
       want = avant_young_bytes * 2;
     }
@@ -879,7 +879,7 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
 #ifdef AVANT_GC_TUNE
     uint64_t next = gc_tune.full_pct * (gc_heap.live - plain) / 100 + plain / gc_tune.plain_div;
 #else
-    uint64_t next = (uint64_t)(HEAP_FACTOR - 1) * (gc_heap.live - plain) + plain / PLAIN_LARGE_DIV;
+    uint64_t next = ((gc_heap.live - plain) * (HEAP_FACTOR_NUM - HEAP_FACTOR_DEN)) / HEAP_FACTOR_DEN + plain / PLAIN_LARGE_DIV;
 #endif
     gc_heap.full_trigger = next < FULL_TRIGGER_MIN ? FULL_TRIGGER_MIN : next;
   }

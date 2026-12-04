@@ -924,63 +924,35 @@ static int find_int(const AvantHash *h, int64_t key, uint32_t hv, int32_t *ent, 
   return 0;
 }
 
-/* A String key's probe of the open layout: a deleted position (POS gives
- * -2) is passed over. */
-#define FIND_BYTES_SKIP_AT(POS)                                                          \
-  do {                                                                            \
-    for (k = 0; k < cap; k++) {                                                   \
-      int32_t e = POS(i);                                                         \
-      if (e < 0) {                                                                \
-        if (e == -1) {                                                            \
-          *pos = i;                                                               \
-          return 0;                                                               \
-        }                                                                         \
-      } else if (hs[e] == hv) {                                                   \
-        const char *slot = skey_at(keys, e);                                      \
-        if (bytes_eq(slot, skey_n(slot, es[e]), s, n)) {                          \
-          *ent = e;                                                               \
-          return 1;                                                               \
-        }                                                                         \
-      }                                                                           \
-      i = (i + 1) & mask;                                                         \
-    }                                                                             \
-  } while (0)
-
-static int find_bytes(const AvantHash *h, const char *s, size_t n, uint32_t hv, int32_t *ent, int32_t *pos) {
+/* String keys always use the compact layout (avant_hash_create sets
+ * h->compact for AVANT_HASH_K_STR). Returns the matching entry >= 0,
+ * or ~pos (< 0) where pos is the first empty index slot (0 when empty). */
+/* String keys always use the compact layout (avant_hash_create sets
+ * h->compact for AVANT_HASH_K_STR). Returns the matching entry >= 0,
+ * or ~pos (< 0) where pos is the first empty index slot (0 when empty). */
+static int32_t find_bytes(const AvantHash *h, const char *s, size_t n, uint32_t hv) {
   int32_t cap = h->cap;
   if (!cap) {
-    *pos = 0;
-    return 0;
+    return ~0;
   }
   int32_t mask = cap - 1;
   int32_t i = (int32_t)(hv & (uint32_t)mask);
-  int32_t k;
-  const uint32_t *hs = hashes_of(h);
-  const uint8_t *es = states_of(h);
   const void *keys = h->keys;
-  if (is_compact(h)) {
-    const uint64_t *ix = index_of(h);
-    for (k = 0; k < cap; k++) {
-      uint64_t w = ix[i];
-      if (!w) {
-        *pos = i;
-        return 0;
-      }
-      if ((uint32_t)(w >> 32) == hv) {
-        int32_t e = ix_entry(w);
-        if (skey_eq(skey_at(keys, e), s, n)) {
-          *ent = e;
-          return 1;
-        }
-      }
-      i = (i + 1) & mask;
+  const uint64_t *ix = index_of(h);
+  for (int32_t k = 0; k < cap; k++) {
+    uint64_t w = ix[i];
+    if (!w) {
+      return ~i;
     }
-  } else {
-    const uint8_t *st = es;
-    FIND_BYTES_SKIP_AT(POS_OPEN);
+    if ((uint32_t)(w >> 32) == hv) {
+      int32_t e = ix_entry(w);
+      if (skey_eq(skey_at(keys, e), s, n)) {
+        return e;
+      }
+    }
+    i = (i + 1) & mask;
   }
-  *pos = 0;
-  return 0;
+  return ~0;
 }
 
 /* A new entry at position POS (from a failed lookup after ensure_cap),
@@ -1296,19 +1268,48 @@ static void grow_to(AvantHash *h, int64_t want) {
 
   int32_t end = walk_end(h);
   int32_t e;
-  /* Struct values with references are copied in bulk: the new buffer
-   * takes one barrier for all of them (RC3; a large buffer is not
-   * young). */
-  if (h->desc & AVANT_HASH_V_WORDS) {
-    avant_barrier(nvals);
-  }
-  for (e = 0; e < end; e++) {
-    int32_t x = walk_slot(h, e);
-    uint8_t st = ent_state(h, x);
-    if (!st_full(st)) {
-      continue;
+  if (is_compact(h) && h->size == end && end > 0 && key_hashed(h)) {
+    /* Compact table with no tombstones: entries 0..end-1 are already dense
+     * in insertion order, so bulk-copy keys, values, states, and hashes,
+     * and only rebuild the hash index. */
+    if (key_refs(h)) {
+      avant_barrier(nkeys);
     }
-    move_entry(&dst, h, okeys, ovals, st, ent_hash(h, x), x);
+    memcpy(nkeys, okeys, (size_t)end * key_bytes(h));
+    if (val_is_ref(h) || (h->desc & AVANT_HASH_V_WORDS)) {
+      avant_barrier(nvals);
+    }
+    memcpy(nvals, ovals, (size_t)end << h->vshift);
+    memcpy(states_of(&dst), states_of(h), (size_t)end);
+    const uint32_t *ohs = hashes_of(h);
+    memcpy(hashes_of(&dst), ohs, (size_t)end * sizeof(uint32_t));
+    uint64_t *nix = index_of(&dst);
+    int32_t mask = ncap - 1;
+    for (e = 0; e < end; e++) {
+      uint32_t hv = ohs[e];
+      int32_t i = (int32_t)(hv & (uint32_t)mask);
+      while (nix[i]) {
+        i = (i + 1) & mask;
+      }
+      nix[i] = ix_word(e, hv);
+    }
+    dst.size = end;
+    dst.used = end;
+  } else {
+    /* Struct values with references are copied in bulk: the new buffer
+     * takes one barrier for all of them (RC3; a large buffer is not
+     * young). */
+    if (h->desc & AVANT_HASH_V_WORDS) {
+      avant_barrier(nvals);
+    }
+    for (e = 0; e < end; e++) {
+      int32_t x = walk_slot(h, e);
+      uint8_t st = ent_state(h, x);
+      if (!st_full(st)) {
+        continue;
+      }
+      move_entry(&dst, h, okeys, ovals, st, ent_hash(h, x), x);
+    }
   }
 
   avant_barrier(h);
@@ -1606,14 +1607,17 @@ void *avant_hash_find_ik(void *hp, avant_int key, int32_t *found) {
 
 void *avant_hash_find_sk(void *hp, const char *key, int32_t *found) {
   AvantHash *h = (AvantHash *)hp;
-  int32_t e = 0;
-  int32_t pos = 0;
   size_t n;
   /* The key's bytes: a view's are its base's (a lookup only reads them;
    * a key the table keeps is always flat, the compiler's store calls see
    * to it). */
   key = avant_str_bytes(key, &n);
-  if (!h || !find_bytes(h, key, n, hash_bytes(key, n, h->seed), &e, &pos)) {
+  if (!h) {
+    *found = 0;
+    return (void *)g_hash_none;
+  }
+  int32_t e = find_bytes(h, key, n, hash_bytes(key, n, h->seed));
+  if (e < 0) {
     *found = 0;
     return (void *)g_hash_none;
   }
@@ -1715,39 +1719,37 @@ static void *put_ik(AvantHash *h, avant_int key, int32_t *found, int grow_first)
  * such hashes, 0.2% more instructions). */
 static inline __attribute__((always_inline)) void *put_sk_slow(AvantHash *h, const char *key, size_t n, uint32_t hv,
                                                                int32_t *found, int grow_first) {
-  int32_t e = 0;
-  int32_t pos = 0;
+  int32_t r;
   AVANT_GC_SCOPE(2);
   AVANT_GC_ROOT(0, &h);
   AVANT_GC_ROOT(1, &key);
   if (grow_first) {
     ensure_cap(h);
-    if (find_bytes(h, key, n, hv, &e, &pos)) {
+    r = find_bytes(h, key, n, hv);
+    if (r >= 0) {
       if (found) {
         *found = 1;
       }
-      if (skey_at(h->keys, e) != key) {
-        store_str_key(h, e, key, hv);
-        states_of(h)[e] = occ_mark(key, n);
+      if (skey_at(h->keys, r) != key) {
+        store_str_key(h, r, key, hv);
+        states_of(h)[r] = occ_mark(key, n);
       }
-      return val_at(h, h->vals, e);
+      return val_at(h, h->vals, r);
     }
   } else {
     ensure_cap(h);
-    (void)find_bytes(h, key, n, hv, &e, &pos);
+    r = find_bytes(h, key, n, hv);
   }
   if (found) {
     *found = 0;
   }
-  e = claim(h, pos, occ_mark(key, n), hv);
+  int32_t e = claim(h, ~r, occ_mark(key, n), hv);
   store_str_key(h, e, key, hv);
   zero_val(h, val_at(h, h->vals, e));
   return val_at(h, h->vals, e);
 }
 
 static void *put_sk(AvantHash *h, const char *key, int32_t *found, int grow_first) {
-  int32_t e = 0;
-  int32_t pos = 0;
   if (!h) {
     if (found) {
       *found = 0;
@@ -1763,22 +1765,23 @@ static void *put_sk(AvantHash *h, const char *key, int32_t *found, int grow_firs
   }
   uint32_t hv = hash_bytes(key, n, h->seed);
   /* Looked up before any growth, as put_ik. */
-  if (find_bytes(h, key, n, hv, &e, &pos)) {
+  int32_t r = find_bytes(h, key, n, hv);
+  if (r >= 0) {
     if (found) {
       *found = 1;
     }
     /* A set keeps the key it was given, as the table always did. */
-    if (grow_first && skey_at(h->keys, e) != key) {
-      store_str_key(h, e, key, hv);
-      states_of(h)[e] = occ_mark(key, n);
+    if (grow_first && skey_at(h->keys, r) != key) {
+      store_str_key(h, r, key, hv);
+      states_of(h)[r] = occ_mark(key, n);
     }
-    return val_at(h, h->vals, e);
+    return val_at(h, h->vals, r);
   }
   if (!needs_grow(h)) {
     if (found) {
       *found = 0;
     }
-    e = claim(h, pos, occ_mark(key, n), hv);
+    int32_t e = claim(h, ~r, occ_mark(key, n), hv);
     store_str_key(h, e, key, hv);
     zero_val(h, val_at(h, h->vals, e));
     return val_at(h, h->vals, e);
@@ -2148,14 +2151,17 @@ void *avant_hash_take_ik(void *hp, avant_int key, int32_t *found) {
 
 void *avant_hash_take_sk(void *hp, const char *key, int32_t *found) {
   AvantHash *h = (AvantHash *)hp;
-  int32_t e = 0;
-  int32_t pos = 0;
   if (h) {
     HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_DELETE);
   }
   size_t n;
   key = avant_str_bytes(key, &n);
-  if (!h || !find_bytes(h, key, n, hash_bytes(key, n, h->seed), &e, &pos)) {
+  if (!h) {
+    *found = 0;
+    return (void *)g_hash_none;
+  }
+  int32_t e = find_bytes(h, key, n, hash_bytes(key, n, h->seed));
+  if (e < 0) {
     *found = 0;
     return (void *)g_hash_none;
   }
@@ -2180,15 +2186,14 @@ void *avant_hash_take_xk(void *hp, const void *key, int32_t *found) {
  * erased, with no copy of its value and no found flag. */
 void avant_hash_del_sk(void *hp, const char *key) {
   AvantHash *h = (AvantHash *)hp;
-  int32_t e = 0;
-  int32_t pos = 0;
   size_t n;
   if (!h) {
     return;
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_DELETE);
   key = avant_str_bytes(key, &n);
-  if (find_bytes(h, key, n, hash_bytes(key, n, h->seed), &e, &pos)) {
+  int32_t e = find_bytes(h, key, n, hash_bytes(key, n, h->seed));
+  if (e >= 0) {
     erase(h, e);
   }
 }
@@ -2673,9 +2678,8 @@ const char *avant_hash_get_str_slice(void *hp, const char *s, avant_int start, a
   size_t n = 0;
   check_slice(s, start, stop, &p, &n);
   trim_slice(&p, &n);
-  int32_t e = 0;
-  int32_t pos = 0;
-  if (!find_bytes(h, p, n, hash_bytes(p, n, h->seed), &e, &pos)) {
+  int32_t e = find_bytes(h, p, n, hash_bytes(p, n, h->seed));
+  if (e < 0) {
     return AVANT_STR_EMPTY;
   }
   if (found) {
@@ -2840,9 +2844,12 @@ static inline __attribute__((always_inline)) const char *part_bytes(const void *
 static inline __attribute__((always_inline)) void *find_part(AvantHash *h, const void *src, int is_buf, avant_int start, avant_int stop, int32_t *found) {
   size_t n;
   const char *p = part_bytes(src, is_buf, start, stop, &n);
-  int32_t e = 0;
-  int32_t pos = 0;
-  if (!h || !find_bytes(h, p, n, hash_bytes(p, n, h->seed), &e, &pos)) {
+  if (!h) {
+    *found = 0;
+    return (void *)g_hash_none;
+  }
+  int32_t e = find_bytes(h, p, n, hash_bytes(p, n, h->seed));
+  if (e < 0) {
     *found = 0;
     return (void *)g_hash_none;
   }
@@ -2905,8 +2912,6 @@ static inline __attribute__((always_inline)) void *upsert_part(AvantHash *h, con
                          int how) {
   size_t n;
   const char *p = part_bytes(src, is_buf, start, stop, &n);
-  int32_t e = 0;
-  int32_t pos = 0;
   if (how == PART_SLOT) {
     slot_hash(h);
   }
@@ -2920,17 +2925,18 @@ static inline __attribute__((always_inline)) void *upsert_part(AvantHash *h, con
   }
   HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   uint32_t hv = hash_bytes(p, n, h->seed);
-  if (find_bytes(h, p, n, hv, &e, &pos)) {
+  int32_t r = find_bytes(h, p, n, hv);
+  if (r >= 0) {
     if (found) {
       *found = 1;
     }
-    void *v = val_at(h, h->vals, e);
+    void *v = val_at(h, h->vals, r);
     return how != PART_PLAIN ? slot_after(h, v) : v;
   }
   if (found) {
     *found = 0;
   }
-  return insert_part(h, src, is_buf, start, n, hv, pos, how);
+  return insert_part(h, src, is_buf, start, n, hv, ~r, how);
 }
 
 void *avant_hash_upsert_sk_part(void *hp, const char *s, avant_int start, avant_int stop, int32_t *found) {
