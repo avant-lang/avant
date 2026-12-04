@@ -487,8 +487,16 @@ ws_send_frame_as(AvantWsConn *ws, int opcode, const char *payload, size_t len,
       size_t total = header_len + len;
       size_t chunk = ws->srv->ws_write_chunk;
       size_t first = len > chunk ? chunk : len;
-      int written = us_socket_write2(0, ws->sock, header, (int)header_len,
-                                     payload, (int)first);
+      int written;
+      if (total <= 256) {
+        char small[256];
+        memcpy(small, header, header_len);
+        if (len > 0) { memcpy(small + header_len, payload, len); }
+        written = us_socket_write(0, ws->sock, small, (int)total, 0);
+      } else {
+        written = us_socket_write2(0, ws->sock, header, (int)header_len,
+                                   payload, (int)first);
+      }
       if (written < 0) { written = 0; }
       if ((size_t)written >= total) {
         if (close) { ws->close_queued = 1; }

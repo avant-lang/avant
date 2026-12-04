@@ -433,16 +433,35 @@ http_phase() {
 
 ws_phase() {
   name=$1; shift
+  ws_runs=${WS_BENCH_RUNS:-5}
+  ws_sec=${WS_BENCH_SEC:-5}
   : >"$BUILD/server.log"
   pid=$(start_server "$@")
   wait_port $WPORT
   sleep 0.5
-  total=$("$BUILD/ws_load" $WPORT 8 10 2>/dev/null)
+  # Short unmeasured warm-up before timed rounds.
+  "$BUILD/ws_load" $WPORT 8 1 >/dev/null 2>&1 || true
+  rates=""
+  r=1
+  while [ "$r" -le "$ws_runs" ]; do
+    total=$("$BUILD/ws_load" $WPORT 8 "$ws_sec" 2>/dev/null)
+    msgps=$(awk -v t="$total" -v s="$ws_sec" 'BEGIN {printf "%.0f", t / s}')
+    rates="${rates}${msgps}
+"
+    r=$((r + 1))
+  done
   peak_kb=$(vmhwm_kb "$pid")
   stop_server "$pid"
   peak_mb=$(awk -v k="$peak_kb" 'BEGIN {printf "%.1f", k / 1024}')
-  msgps=$(awk -v t="$total" 'BEGIN {printf "%.0f", t / 10}')
-  say "WS $name msg/s=$msgps peakRSS=${peak_mb}MB"
+  stats=$(printf '%s' "$rates" | sort -n | awk '
+    NF { a[++n] = $1 }
+    END {
+      if (n == 0) { print "0 0 0"; exit }
+      med = a[int((n + 1) / 2)]
+      printf "%s %s %s\n", med, a[1], a[n]
+    }')
+  set -- $stats
+  say "WS $name msg/s=$1 (range $2..$3, ${ws_runs}r x ${ws_sec}s) peakRSS=${peak_mb}MB"
 }
 
 # ---- the method mode -------------------------------------------------
