@@ -65,9 +65,10 @@ pub fn show_usage {
   puts("")
   puts("  avant run [RUN-OPTIONS] FILE.av [-- PROGRAM-ARGS...]")
   puts("  avant test [TEST-OPTIONS] [PATH...]")
+  puts("  avant check PATH...")
   puts("  avant dump FILE.av [--cpu=LEVEL]")
   puts("  avant compile FILE.av [OUT] [--debug|--release] [--cpu=LEVEL] [--lib NAME] [--cc FILE.c]")
-  puts("  avant format PATH... [--check|--write]")
+  puts("  avant format PATH... [--check|--write|--stdin]  (alias: fmt)")
   puts("  avant bind [--lib NAME] HEADER.h")
   puts("  avant fetch [DIR] [--update]")
   puts("  avant version")
@@ -78,8 +79,9 @@ pub fn show_usage {
   puts("--release (or --final) is the scored mode (full optimization). --debug is the fast mode.")
   puts("--cpu=baseline|v2|v3|v4|native: the x86-64 level of the code. compile defaults to v2; run and test use this machine's highest level.")
   puts("Run options may sit before or after FILE.av. Arguments after -- belong to the program.")
-  puts("format: PATH is a .av file or a directory of them; --check exits 1 if a file would change.")
-  puts("test walks tests/ for test_*.av. Flags: --jobs N, --shard I/N, --junit PATH, --skip-exclusive, --coverage.")
+  puts("check: typecheck one or more .av files (or directories) without codegen or linking.")
+  puts("format (alias fmt): PATH is a .av file or a directory of them; --check exits 1 if a file would change; --stdin reads source from standard input.")
+  puts("test walks tests/ for test_*.av. Flags: --jobs N, --shard I/N, --file-limit S, --junit PATH, --name PAT, --skip-exclusive, --only-exclusive, --coverage, --verbose, --fail-fast.")
   puts("--jobs defaults to the CPUs the process may use (its affinity). --jobs 1 runs one file at a time. Alias: t.")
   puts("--keep-tmp keeps the private temporary directory of compile, run, test, fetch, or bind and prints its path.")
 }
@@ -166,23 +168,55 @@ fn format_usage_error(message: String) {
 pub fn driver_format(args: Array(String)) {
   check = false
   write = false
+  use_stdin = false
   inputs: Array(String) = []
   for a in args {
     if a == "--check" {
       check = true
     } else if a == "--write" {
       write = true
+    } else if a == "--stdin" {
+      use_stdin = true
     } else if a.starts_with("-") {
       format_usage_error("unknown format argument ${a}")
     } else {
       inputs.push(a)
     }
   }
-  if inputs.size == 0 {
-    format_usage_error("format needs a .av file or a directory")
-  }
   if check && write {
     format_usage_error("format takes --check or --write, not both")
+  }
+  if use_stdin {
+    if write {
+      format_usage_error("format --stdin cannot be combined with --write")
+    }
+    if inputs.size > 0 {
+      format_usage_error("format --stdin takes no file or directory arguments")
+    }
+    text = fs.read("/dev/stdin") else e {
+      diag_puts("cannot read stdin: ${e.message()}")
+      diag_exit(1)
+      return
+    }
+    got = format_source("<stdin>", text)
+    if !got.ok {
+      diag_puts(got.err)
+      diag_exit(1)
+    }
+    if check {
+      if text == got.text {
+        puts("canonical")
+      } else {
+        puts("would change <stdin>")
+        diag_exit(1)
+      }
+    } else {
+      print_format(got.text)
+    }
+    return
+  }
+  if inputs.size == 0 {
+    format_usage_error("format needs a .av file, a directory, or --stdin")
   }
   paths: Array(String) = []
   dirs = false
@@ -503,6 +537,75 @@ pub fn driver_compile(args: Array(String)) {
   diag_exit(1)
 }
 
+// avant check PATH...: run the full frontend (load, expand, typecheck) on
+// one or more .av files or directories without codegen or linking.
+pub fn driver_check(args: Array(String)) {
+  inputs: Array(String) = []
+  for a in args {
+    if a.starts_with("-") {
+      diag_puts("unknown check argument ${a}")
+      show_usage()
+      diag_exit(1)
+    }
+    inputs.push(a)
+  }
+  if inputs.size == 0 {
+    diag_puts("check needs a .av file or a directory")
+    show_usage()
+    diag_exit(1)
+  }
+  paths: Array(String) = []
+  for p in inputs {
+    if p.ends_with(".av") {
+      paths.push(p)
+    } else if fs.exists("${p}/.") {
+      found: Array(String) = []
+      format_walk(p, found)
+      format_sort(found)
+      paths.concat(found)
+    } else {
+      diag_puts("check needs a .av file or a directory, not ${p}")
+      diag_exit(1)
+    }
+  }
+  if paths.size == 0 {
+    diag_puts("check found no .av files")
+    diag_exit(1)
+  }
+  failed = false
+  for path in paths {
+    loader = Loader.new()
+    if merged = loader.load_root(path) {
+      if _ = loader.err {
+        diag_bag(loader.errors)
+        failed = true
+        continue
+      }
+      src = Source.new(path, fs.read(path) ?? "")
+      expander = Expander.new(src, merged)
+      expander.expand()
+      if _ = expander.err {
+        diag_bag(expander.errors)
+        failed = true
+        continue
+      }
+      checker = Checker.new(src, merged)
+      checker.check()
+      if _ = checker.err {
+        diag_bag(checker.errors)
+        failed = true
+        continue
+      }
+    } else {
+      diag_bag(loader.errors)
+      failed = true
+    }
+  }
+  if failed {
+    diag_exit(1)
+  }
+}
+
 pub fn driver_bind(args: Array(String)) {
   lib_name = ""
   header = ""
@@ -511,9 +614,9 @@ pub fn driver_bind(args: Array(String)) {
     arg = args[i]
     if arg == "--lib" {
       if i + 1 >= args.size {
-        puts("--lib needs a name")
+        diag_puts("--lib needs a name")
         show_usage()
-        return
+        diag_exit(1)
       }
       lib_name = args[i + 1]
       i += 2
@@ -521,30 +624,30 @@ pub fn driver_bind(args: Array(String)) {
       lib_name = arg[6..]
       i += 1
     } else if arg.starts_with("-") {
-      puts("unknown bind argument ${arg}")
+      diag_puts("unknown bind argument ${arg}")
       show_usage()
-      return
+      diag_exit(1)
     } else {
       if header.size > 0 {
-        puts("bind takes one header")
+        diag_puts("bind takes one header")
         show_usage()
-        return
+        diag_exit(1)
       }
       header = arg
       i += 1
     }
   }
   if header.size == 0 {
-    puts("bind needs a C header")
+    diag_puts("bind needs a C header")
     show_usage()
-    return
+    diag_exit(1)
   }
   if lib_name.size == 0 {
     lib_name = bind_default_name(header)
   }
   if !fs.exists(header) {
-    puts("header is missing")
-    return
+    diag_puts("header is missing")
+    diag_exit(1)
   }
   got = bind_generate(lib_name, header)
   if got.ok {
@@ -849,11 +952,15 @@ fn main {
     driver_test(argv_drop_first(args))
     return
   }
+  if command == "check" {
+    driver_check(argv_drop_first(args))
+    return
+  }
   if command == "compile" {
     driver_compile(argv_drop_first(args))
     return
   }
-  if command == "format" {
+  if command == "format" || command == "fmt" {
     driver_format(argv_drop_first(args))
     return
   }

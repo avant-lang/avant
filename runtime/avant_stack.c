@@ -1082,3 +1082,51 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
   crash_counts(in_exe);
   crash_exit(1);
 }
+
+/* Prints a symbolized Avant call-stack backtrace on traps (unless
+ * AVANT_BACKTRACE=0). Walks the frame-pointer chain safely within the
+ * thread's mapped stack bounds and resolves return addresses via the
+ * executable's own ELF symbol table. */
+__attribute__((no_sanitize("address"))) void avant_stack_print_backtrace(void) {
+  const char *bt = getenv("AVANT_BACKTRACE");
+  Exe e;
+  uintptr_t fp;
+  int steps = 0;
+  int shown = 0;
+  if (bt && bt[0] == '0' && bt[1] == '\0') {
+    return;
+  }
+  if (!exe_open(&e)) {
+    return;
+  }
+  fp = (uintptr_t)__builtin_frame_address(0);
+  while (fp && steps < 64 && shown < 32) {
+    uintptr_t next;
+    uintptr_t ret;
+    char name[200];
+    if ((fp & 7u) != 0) {
+      break;
+    }
+    if (st_lo && st_hi && (fp < st_lo || fp + 16u > st_hi)) {
+      break;
+    }
+    if (!page_mapped(fp) || !page_mapped(fp + 8u)) {
+      break;
+    }
+    next = *(const uintptr_t *)fp;
+    ret = *(const uintptr_t *)(fp + 8u);
+    if (ret > 0 && exe_name(&e, ret - 1u, name, sizeof name)) {
+      if (shown == 0) {
+        fputs("  backtrace:\n", stderr);
+      }
+      fprintf(stderr, "    #%d  %s\n", shown, name);
+      shown++;
+    }
+    if (next <= fp || next - fp > (16u * 1024u * 1024u)) {
+      break;
+    }
+    fp = next;
+    steps++;
+  }
+  close(e.fd);
+}

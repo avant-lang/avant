@@ -770,6 +770,7 @@ __attribute__((visibility("hidden"))) int avant_task_can_recover(void);
 __attribute__((visibility("hidden"))) void avant_stack_thread_init(void *lo, void *hi, int foreign);
 __attribute__((visibility("hidden"))) void avant_stack_role(int role);
 __attribute__((visibility("hidden"))) void avant_stack_ensure(void);
+__attribute__((visibility("hidden"))) void avant_stack_print_backtrace(void);
 __attribute__((visibility("hidden"))) void avant_tmp_on_crash(void);
 __attribute__((visibility("hidden"))) void avant_stop_children(void);
 __attribute__((visibility("hidden"))) void avant_out_pending(void);
