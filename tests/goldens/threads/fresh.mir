@@ -3,23 +3,25 @@ file 0 "lib/std/sync.av"
 file 1 "fresh.av"
 file 2 "<task>"
 
-layout %fresh.Held = class { 0 n: i64, 1 log: ref str }  size 16 align 8 id 1
-layout %task.TaskError = class { 0 what: ref str, 1 site: ref str }  size 16 align 8 id 2
-layout %std.sync.Mutex(fresh.Held) = class { 0 cell: ref %fresh.Held, 1 gate: u64, 2 heal: ref %std.sync.MutexHeal(fresh.Held) }  size 24 align 8 id 3
-layout %std.sync.MutexHeal(fresh.Held) = class { 0 f: %fn():fresh.Held }  size 16 align 8 id 4
+layout %std.sync.AtomicInt = class { 0 val: i64, 1 gate: u64 }  size 16 align 8 id 1
+layout %std.sync.AtomicBool = class { 0 val: bool, 1 gate: u64 }  size 16 align 8 id 2
+layout %fresh.Held = class { 0 n: i64, 1 log: ref str }  size 16 align 8 id 3
+layout %task.TaskError = class { 0 what: ref str, 1 site: ref str }  size 16 align 8 id 4
+layout %std.sync.Mutex(fresh.Held) = class { 0 cell: ref %fresh.Held, 1 gate: u64, 2 heal: ref %std.sync.MutexHeal(fresh.Held) }  size 24 align 8 id 5
+layout %std.sync.MutexHeal(fresh.Held) = class { 0 f: %fn():fresh.Held }  size 16 align 8 id 6
 layout %fn():fresh.Held = fnval { 0 env: ref, 1 code: code(ref) -> ref %fresh.Held }  size 16 align 8
 layout %elems(Int) = elems { 0: i64 }  size 8 align 8
 layout %Array(Int) = array { 0 data: ref %elems(Int), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
-layout %par_cap(av.fresh/main#par1) = record { 0 in: ref %Array(Int), 1 out: ref %Array(Int), 2 base: i64 }  size 24 align 8 id 5
-layout %box(Int) = record { 0 v: i64 }  size 8 align 8 id 6
-layout %env(av.fresh/main#lam1) = record { 0 x: ref %box(Int), 1 base: ref %box(Int) }  size 16 align 8 id 7
+layout %par_cap(av.fresh/main#par1) = record { 0 in: ref %Array(Int), 1 out: ref %Array(Int), 2 base: i64 }  size 24 align 8 id 7
+layout %box(Int) = record { 0 v: i64 }  size 8 align 8 id 8
+layout %env(av.fresh/main#lam1) = record { 0 x: ref %box(Int), 1 base: ref %box(Int) }  size 16 align 8 id 9
 layout %elems(String) = elems { 0: ref str }  size 8 align 8 id 65535
 layout %Array(String) = array { 0 data: ref %elems(String), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
-layout %par_cap(av.fresh/main#par2) = record { 0 in: ref %Array(String), 1 out: ref %Array(String) }  size 16 align 8 id 8
-layout %box(String) = record { 0 v: ref str }  size 8 align 8 id 9
-layout %env(av.fresh/main#lam2) = record { 0 w: ref %box(String) }  size 8 align 8 id 10
-layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 11
-layout %spawn_cap(av.fresh/main#spawn1) = record { 0 held: ref %std.sync.Mutex(fresh.Held) }  size 8 align 8 id 12
+layout %par_cap(av.fresh/main#par2) = record { 0 in: ref %Array(String), 1 out: ref %Array(String) }  size 16 align 8 id 10
+layout %box(String) = record { 0 v: ref str }  size 8 align 8 id 11
+layout %env(av.fresh/main#lam2) = record { 0 w: ref %box(String) }  size 8 align 8 id 12
+layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 13
+layout %spawn_cap(av.fresh/main#spawn1) = record { 0 held: ref %std.sync.Mutex(fresh.Held) }  size 8 align 8 id 14
 layout %elems(JoinHandle(Int)) = elems { 0: ref }  size 8 align 8 id 65535
 layout %Array(JoinHandle(Int)) = array { 0 data: ref %elems(JoinHandle(Int)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %(Int|task.TaskError) = union { 0 tag: i32, 1 m0: i64, 2 m1: ref %task.TaskError }  size 24 align 8
@@ -43,18 +45,20 @@ typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
 typemap 1023 %Hash stride 0 bits [0x7]
 typemap 1020 %String view stride 0 bits [0x1]
-typemap 1 %fresh.Held stride 0 bits [0x2]
-typemap 2 %task.TaskError stride 0 bits [0x3]
-typemap 3 %std.sync.Mutex(fresh.Held) stride 0 bits [0x5]
-typemap 4 %std.sync.MutexHeal(fresh.Held) stride 0 bits [0x1]
-typemap 5 %par_cap(av.fresh/main#par1) stride 0 bits [0x3]
-typemap 6 %box(Int) stride 0 bits [0x0]
-typemap 7 %env(av.fresh/main#lam1) stride 0 bits [0x3]
-typemap 8 %par_cap(av.fresh/main#par2) stride 0 bits [0x3]
-typemap 9 %box(String) stride 0 bits [0x1]
-typemap 10 %env(av.fresh/main#lam2) stride 0 bits [0x1]
-typemap 11 %task_handle(Int) stride 0 bits [0x6]
-typemap 12 %spawn_cap(av.fresh/main#spawn1) stride 0 bits [0x1]
+typemap 1 %std.sync.AtomicInt stride 0 bits [0x0]
+typemap 2 %std.sync.AtomicBool stride 0 bits [0x0]
+typemap 3 %fresh.Held stride 0 bits [0x2]
+typemap 4 %task.TaskError stride 0 bits [0x3]
+typemap 5 %std.sync.Mutex(fresh.Held) stride 0 bits [0x5]
+typemap 6 %std.sync.MutexHeal(fresh.Held) stride 0 bits [0x1]
+typemap 7 %par_cap(av.fresh/main#par1) stride 0 bits [0x3]
+typemap 8 %box(Int) stride 0 bits [0x0]
+typemap 9 %env(av.fresh/main#lam1) stride 0 bits [0x3]
+typemap 10 %par_cap(av.fresh/main#par2) stride 0 bits [0x3]
+typemap 11 %box(String) stride 0 bits [0x1]
+typemap 12 %env(av.fresh/main#lam2) stride 0 bits [0x1]
+typemap 13 %task_handle(Int) stride 0 bits [0x6]
+typemap 14 %spawn_cap(av.fresh/main#spawn1) stride 0 bits [0x1]
 
 extern __avant_type_maps() -> void never
 extern avant_alloc(u64, u32) -> ref collects alloc
@@ -286,7 +290,7 @@ bb0:
   (*_7).2 = const i32 4   @26:8
   _6 = zero   @26:8
   _8 = copy _7   @26:6
-  _4 = call avant_alloc(const u64 8, const u32 6) collects   @27:3
+  _4 = call avant_alloc(const u64 8, const u32 8) collects   @27:3
   (*_4).0 = const i64 100   @27:8
   _9 = copy _8   @28:11
   _8 = zero   @28:11
@@ -300,7 +304,7 @@ bb0:
   (*_14).2 = copy _10   @28:11
   _13 = zero   @28:11
   _15 = copy _14   @28:11
-  _16 = call avant_alloc(const u64 24, const u32 5) collects fresh   @28:11
+  _16 = call avant_alloc(const u64 24, const u32 7) collects fresh   @28:11
   (*_16).0 = copy _9 fresh   @28:11
   (*_16).1 = copy _15 fresh   @28:11
   _17 = copy (*_4).0   @28:11
@@ -386,7 +390,7 @@ bb2:
   (*_58).2 = copy _54   @34:16
   _57 = zero   @34:16
   _59 = copy _58   @34:16
-  _60 = call avant_alloc(const u64 16, const u32 8) collects fresh   @34:16
+  _60 = call avant_alloc(const u64 16, const u32 10) collects fresh   @34:16
   (*_60).0 = copy _53 fresh   @34:16
   (*_60).1 = copy _59 fresh   @34:16
   call avant_array_freeze(copy _53, const i32 1) nocollect   @34:16
@@ -448,9 +452,9 @@ bb5:
   branch copy _90, bb6, bb7   @42:3
 
 bb6:
-  _91 = call avant_alloc(const u64 8, const u32 12) collects fresh   @43:13
+  _91 = call avant_alloc(const u64 8, const u32 14) collects fresh   @43:13
   (*_91).0 = copy _86 fresh   @43:13
-  _93 = call avant_alloc(const u64 32, const u32 11) collects   @43:13
+  _93 = call avant_alloc(const u64 32, const u32 13) collects   @43:13
   _92 = call avant_spawn_h(const fn av.fresh/main#spawn1, copy _91, const ptr null, copy _93) collects   @43:13
   _91 = zero   @43:13
   _93 = zero   @43:13
@@ -580,7 +584,7 @@ bb0:
   _3 = zero   @22:5
   gc.enter   @22:5
   gc.roots _1, _2, _3   @22:5
-  _3 = call avant_alloc(const u64 16, const u32 2) collects fresh   @23:12
+  _3 = call avant_alloc(const u64 16, const u32 4) collects fresh   @23:12
   call av.task/TaskError.initialize(copy _3, copy _1, copy _2) collects   @23:12
   _0 = copy _3   @23:12
   gc.leave   @23:12
@@ -632,7 +636,7 @@ bb0:
 bb1:
   _7 = copy _3   @211:5
   _3 = zero   @211:5
-  _8 = call avant_alloc(const u64 16, const u32 4) collects fresh   @212:31
+  _8 = call avant_alloc(const u64 16, const u32 6) collects fresh   @212:31
   call av.std.sync/MutexHeal(fresh.Held).initialize(copy _8, copy _7) collects   @212:31
   barrier copy _1   @212:17
   (*_1).2 = copy _8   @212:17
@@ -709,7 +713,7 @@ bb0:
   _2 = zero   @16:1
   gc.enter   @16:1
   gc.roots _2   @16:1
-  _2 = call avant_alloc(const u64 16, const u32 1) collects fresh   @16:1
+  _2 = call avant_alloc(const u64 16, const u32 3) collects fresh   @16:1
   (*_2).1 = const str.10 fresh   @18:3
   call av.fresh/Held.initialize(copy _2, copy _1) collects   @16:1
   _0 = copy _2   @16:1
@@ -727,7 +731,7 @@ bb0:
   _3 = zero   @200:5
   gc.enter   @200:5
   gc.roots _1, _2, _3   @200:5
-  _3 = call avant_alloc(const u64 24, const u32 3) collects fresh   @200:5
+  _3 = call avant_alloc(const u64 24, const u32 5) collects fresh   @200:5
   (*_3).2 = const ref %std.sync.MutexHeal(fresh.Held) null fresh   @206:3
   call av.std.sync/Mutex(fresh.Held).initialize(copy _3, copy _1, copy _2) collects   @200:5
   _0 = copy _3   @200:5
@@ -770,13 +774,13 @@ bb0:
   _7 = copy (*_5).1   @28:11
   _8 = copy (*_6).0   @28:11
   _9 = copy (*_8)[copy _1]   @28:11
-  _3 = call avant_alloc(const u64 8, const u32 6) collects   @28:21
+  _3 = call avant_alloc(const u64 8, const u32 8) collects   @28:21
   (*_3).0 = copy _9   @28:21
   _10 = copy (*_5).2   @28:11
   _5 = zero   @28:11
-  _4 = call avant_alloc(const u64 8, const u32 6) collects   @28:11
+  _4 = call avant_alloc(const u64 8, const u32 8) collects   @28:11
   (*_4).0 = copy _10   @28:11
-  _11 = call avant_alloc(const u64 16, const u32 7) collects fresh   @29:23
+  _11 = call avant_alloc(const u64 16, const u32 9) collects fresh   @29:23
   (*_11).0 = copy _3 fresh   @29:23
   (*_11).1 = copy _4 fresh   @29:23
   _4 = zero   @29:23
@@ -843,10 +847,10 @@ bb0:
   _5 = copy (*_4).0   @34:16
   _6 = copy (*_4).1   @34:16
   _7 = call avant_array_get_ptr(copy _5, copy _1) nocollect   @34:16
-  _3 = call avant_alloc(const u64 8, const u32 9) collects fresh   @34:26
+  _3 = call avant_alloc(const u64 8, const u32 11) collects fresh   @34:26
   (*_3).0 = copy _7 fresh   @34:26
   _7 = zero   @34:26
-  _8 = call avant_alloc(const u64 8, const u32 10) collects fresh   @35:23
+  _8 = call avant_alloc(const u64 8, const u32 12) collects fresh   @35:23
   (*_8).0 = copy _3 fresh   @35:23
   _3 = zero   @35:23
   _9 = fnval %fn():String (copy _8, const fn av.fresh/main#lam2)   @35:23
