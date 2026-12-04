@@ -876,26 +876,41 @@ static size_t http_value_end(const char *s, size_t n) {
  * (this thread's buffer, read at once) and std.http raises it at the
  * program's call (in a handler, a trap that fails its request: answered
  * 500); NULL when both are good. */
+/* gc-lint: holds nothing (msg is C stack memory; name/value not read after alloc). */
 const char *avant_http_header_check(const char *name, const char *value) {
   size_t nn = avant_str_n(name);
   size_t vn = avant_str_n(value);
   size_t i;
   char esc[300];
-  static _Thread_local char msg[600];
+  char msg[600];
   if (nn == 0 || http_token_end(name, nn) < nn) {
     escape_into(esc, name, nn);
-    snprintf(msg, sizeof msg,
-             "http.Response.header name \"%s\" is not a token: a header name is letters, digits and !#$%%&'*+-.^_`|~ (RFC 9110)",
-             esc);
-    return msg;
+    int k = snprintf(msg, sizeof msg,
+                     "http.Response.header name \"%s\" is not a token: a header name is letters, digits and !#$%%&'*+-.^_`|~ (RFC 9110)",
+                     esc);
+    size_t mn = (k > 0) ? ((size_t)k < sizeof msg ? (size_t)k : sizeof msg - 1) : 0;
+    char *out = avant_str_alloc(mn);
+    if (mn > 0) {
+      memcpy(out, msg, mn);
+    }
+    out[mn] = 0;
+    avant_str_tag(out);
+    return out;
   }
   i = http_value_end(value, vn);
   if (i < vn) {
     escape_into(esc, name, nn);
-    snprintf(msg, sizeof msg,
-             "http.Response.header value of %s holds a control character (byte %u at %zu): a header value holds no CR, LF or other control character but tab (RFC 9110)",
-             esc, (unsigned)(unsigned char)value[i], i);
-    return msg;
+    int k = snprintf(msg, sizeof msg,
+                     "http.Response.header value of %s holds a control character (byte %u at %zu): a header value holds no CR, LF or other control character but tab (RFC 9110)",
+                     esc, (unsigned)(unsigned char)value[i], i);
+    size_t mn = (k > 0) ? ((size_t)k < sizeof msg ? (size_t)k : sizeof msg - 1) : 0;
+    char *out = avant_str_alloc(mn);
+    if (mn > 0) {
+      memcpy(out, msg, mn);
+    }
+    out[mn] = 0;
+    avant_str_tag(out);
+    return out;
   }
   return NULL;
 }
