@@ -927,9 +927,6 @@ static int find_int(const AvantHash *h, int64_t key, uint32_t hv, int32_t *ent, 
 /* String keys always use the compact layout (avant_hash_create sets
  * h->compact for AVANT_HASH_K_STR). Returns the matching entry >= 0,
  * or ~pos (< 0) where pos is the first empty index slot (0 when empty). */
-/* String keys always use the compact layout (avant_hash_create sets
- * h->compact for AVANT_HASH_K_STR). Returns the matching entry >= 0,
- * or ~pos (< 0) where pos is the first empty index slot (0 when empty). */
 static int32_t find_bytes(const AvantHash *h, const char *s, size_t n, uint32_t hv) {
   int32_t cap = h->cap;
   if (!cap) {

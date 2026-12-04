@@ -375,9 +375,10 @@ par_wait
 # functions linked before it ended: a collector change moved the string
 # parser 0x180 to 0x240 bytes, and a task calling it from its loop ran 20%
 # slower at equal instructions (its loop and the parser met in the same
-# op-cache sets, which repeat every 2 KiB). K is 9 for the collector's
-# (avant_rt.o) and 5 for the others, so the code that changes most often
-# comes last and moves nothing else. A link without the script (one by
+# op-cache sets, which repeat every 2 KiB). Each entry receives a 4-digit
+# sequential slot number (.avant_hot.NNNN.NAME) from its line order in
+# runtime/hot.txt, enforcing append-only placement so newly added hot
+# functions never shift existing ones. A link without the script (one by
 # mold, as the compiler's own build is, or the seed's link of the
 # compiler) keeps each name as an output section of its own, where that
 # linker puts an unknown code section (mold: before .text, by name), on no

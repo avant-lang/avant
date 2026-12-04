@@ -488,7 +488,7 @@ ws_send_frame_as(AvantWsConn *ws, int opcode, const char *payload, size_t len,
       size_t chunk = ws->srv->ws_write_chunk;
       size_t first = len > chunk ? chunk : len;
       int written;
-      if (total <= 256) {
+      if (total <= 256 && len <= chunk) {
         char small[256];
         memcpy(small, header, header_len);
         if (len > 0) { memcpy(small + header_len, payload, len); }

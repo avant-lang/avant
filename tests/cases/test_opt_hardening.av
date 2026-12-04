@@ -1,0 +1,231 @@
+import std.testing
+import std.regex
+import std.fs
+import std.process
+
+type Regex = regex.Regex
+
+struct ScalarPair {
+  a: Int32
+  b: Int32
+}
+
+struct RefItem {
+  tag: Int32
+  label: String
+}
+
+fn merge_two_ptr(arr: Array(Int32), temp: Array(Int32), left: Int, mid: Int, right: Int) {
+  i = left
+  while i <= right {
+    temp[i] = arr[i]
+    i += 1
+  }
+  i = left
+  j = mid + 1
+  k = left
+  while i <= mid && j <= right {
+    if temp[i] <= temp[j] {
+      arr[k] = temp[i]
+      i += 1
+    } else {
+      arr[k] = temp[j]
+      j += 1
+    }
+    k += 1
+  }
+  while i <= mid {
+    arr[k] = temp[i]
+    i += 1
+    k += 1
+  }
+}
+
+fn run_release_prog(compiler: String, dir: String, tag: String, src: String): (Int, String, String) {
+  src_path = "${dir}/${tag}.av"
+  bin_path = "${dir}/${tag}"
+  _ = fs.write(src_path, src)
+  if c = process.output(compiler, ["compile", src_path, bin_path, "--release"]) {
+    if c.status != 0 {
+      return (-2, c.stdout, c.stderr)
+    }
+    if r = process.output(bin_path, []) {
+      return (r.status, r.stdout, r.stderr)
+    }
+  }
+  (-1, "", "process.output failed")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("1-byte Array.new(n, val) memset handles Bool including 0", () {
+    b0 = Array(Bool).new(0, true)
+    t.check(b0.size == 0, "b0 empty")
+    bt = Array(Bool).new(1025, true)
+    bf = Array(Bool).new(1025, false)
+    t.check(bt[0] && bt[512] && bt[1024], "bt all true")
+    t.check(!bf[0] && !bf[512] && !bf[1024], "bf all false")
+    nil
+  })
+
+  t.test("scalar Array(Struct).push and ref-carrying Array(Struct).push preserve data across GC", () {
+    sp: Array(ScalarPair) = []
+    for i in 0..30000 {
+      sp.push(ScalarPair { a: i.to_i32(), b: (i * 3).to_i32() })
+    }
+    t.check(sp.size == 30000, "sp size")
+    t.check(sp[0].a.to_i() == 0 && sp[29999].a.to_i() == 29999 && sp[29999].b.to_i() == 89997, "sp values")
+
+    ri: Array(RefItem) = []
+    for i in 0..15000 {
+      ri.push(RefItem { tag: i.to_i32(), label: "item-${i}" })
+    }
+    t.check(ri.size == 15000, "ri size")
+    t.check(ri[0].label == "item-0" && ri[7777].label == "item-7777" && ri[14999].label == "item-14999", "ri strings survive GC")
+    nil
+  })
+
+  t.test("compact Hash(String, V) grow_to bulk-copy and tombstone fallback stay GC-safe", () {
+    hm = Hash(String, Int).new()
+    for i in 0..8000 {
+      hm["key-${i}"] = i * 7
+    }
+    t.check(hm.size == 8000, "hm size")
+    t.check((hm["key-0"] ?? -1) == 0 && (hm["key-4321"] ?? -1) == 4321 * 7 && (hm["key-7999"] ?? -1) == 7999 * 7, "hm values")
+
+    hs = Hash(String, String).new()
+    for i in 0..4000 {
+      hs["k-${i}"] = "val-${i}"
+    }
+    for i in 0..1000 {
+      _ = hs.delete("k-${i * 2}")
+    }
+    for i in 4000..8000 {
+      hs["k-${i}"] = "val-${i}"
+    }
+    t.check(hs.size == 7000, "hs size after delete+grow")
+    t.check((hs["k-1"] ?? "") == "val-1" && (hs["k-2"] ?? "gone") == "gone" && (hs["k-7999"] ?? "") == "val-7999", "hs values survive GC")
+    nil
+  })
+
+  t.test("two-pointer && loop versioning handles normal and zero-iteration bounds", () {
+    a: Array(Int32) = [5.to_i32(), 9.to_i32(), 12.to_i32(), 1.to_i32(), 7.to_i32(), 10.to_i32()]
+    tmp = Array(Int32).new(a.size)
+    merge_two_ptr(a, tmp, 0, 2, 5)
+    t.check(a[0].to_i() == 1 && a[1].to_i() == 5 && a[2].to_i() == 7 && a[3].to_i() == 9 && a[4].to_i() == 10 && a[5].to_i() == 12, "merged sorted")
+
+    merge_two_ptr(a, tmp, 3, 2, 2)
+    t.check(a[0].to_i() == 1, "zero-iteration safe")
+    nil
+  })
+
+  t.test("bounded loop counter still traps on overflow when entry is near INT64_MAX", () {
+    src = """
+    fn main {
+      n = 10
+      a = Array(Bool).new(n, true)
+      c = 9223372036854775805
+      i = 0
+      while i < n {
+        if a[i] {
+          c += 1
+        }
+        i += 1
+      }
+      puts(c)
+    }
+    """
+    st, _, err = run_release_prog(compiler, dir, "bounded_ovf", src)
+    t.check(st != 0, "must trap on overflow")
+    t.check(err.contains("overflow"), "stderr mentions overflow")
+    nil
+  })
+
+  t.test("loop without guaranteed progress on ind still traps on counter overflow", () {
+    src = """
+    fn main {
+      i = 0
+      c = 9223372036854775000
+      while i < 10 {
+        if c < 0 {
+          i += 1
+        }
+        c += 1024
+      }
+      puts(c)
+    }
+    """
+    st, _, err = run_release_prog(compiler, dir, "no_progress_ovf", src)
+    t.check(st != 0, "must trap on overflow without guaranteed progress")
+    t.check(err.contains("overflow"), "stderr mentions overflow")
+    nil
+  })
+
+  t.test("two-pointer && loop preserves exact OOB semantics when right >= len", () {
+    src = """
+    fn bad(arr: Array(Int32), temp: Array(Int32), left: Int, mid: Int, right: Int) {
+      i = left
+      j = mid + 1
+      k = left
+      while i <= mid && j <= right {
+        if temp[i] <= temp[j] {
+          arr[k] = temp[i]
+          i += 1
+        } else {
+          arr[k] = temp[j]
+          j += 1
+        }
+        k += 1
+      }
+    }
+    fn main {
+      a = Array(Int32).new(4)
+      tmp = Array(Int32).new(4)
+      # j stays at 2 while i exhausts 0..1: must not spuriously trap
+      bad(a, tmp, 0, 1, 10)
+      # Now force j to advance past len(tmp) == 4: must trap out of bounds
+      tmp[0] = 10
+      tmp[1] = 10
+      bad(a, tmp, 0, 1, 10)
+    }
+    """
+    st, _, err = run_release_prog(compiler, dir, "two_ptr_oob", src)
+    t.check(st != 0, "must trap on out-of-bounds right")
+    t.check(err.contains("out of bounds"), "stderr mentions out of bounds")
+    nil
+  })
+
+  t.test("Regex.count literal-alternation fast path matches PCRE2 semantics", () {
+    if r1 = Regex.compile("a|ab") {
+      t.check(r1.count("abab") == 2, "a|ab leftmost-first")
+    } else e {
+      t.check(false, e.message)
+    }
+    if r2 = Regex.compile("aa") {
+      t.check(r2.count("aaaaa") == 2 && r2.count("") == 0, "non-overlapping aa")
+    } else e {
+      t.check(false, e.message)
+    }
+    if r3 = Regex.compile("etc/passwd|wp-admin|\\.\\./", true) {
+      t.check(r3.count("GET /ETC/PASSWD and ../ and WP-ADMIN") == 3, "caseless literal alternation")
+    } else e {
+      t.check(false, e.message)
+    }
+    if r4 = Regex.compile("a\\|b|c\\.d") {
+      t.check(r4.count("a|b x c.d y a|b") == 3, "escaped pipe and dot")
+    } else e {
+      t.check(false, e.message)
+    }
+    if r5 = Regex.compile("a1|a2|a3|a4|a5|a6|a7|a8|a9|b1|b2|b3|b4|b5|b6|b7|b8") {
+      t.check(r5.count("a1 b8 a9 zz") == 3, "17-alt fallback to PCRE2")
+    } else e {
+      t.check(false, e.message)
+    }
+    nil
+  })
+
+  t.finish()
+}

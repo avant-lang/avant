@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""LangArena 4-table performance diagnostic report & release benchmark verifier.
+"""Full-suite release benchmark reporter, BENCHMARKS.md updater, and cross-doc verifier.
 
-Reads a release benchmark directory (containing langarena/summary_5r.json),
-compares Avant against the reference languages (C, Rust, Crystal, Go) in both
-wall time and peak memory (ru_maxrss), and can:
+Reads a single release benchmark directory (`avant/results/<date>-release-<ver>/`),
+parses LangArena (`langarena/summary_5r.json`) plus every companion suite present
+(`http/{a8,b,ws}.log`, `vgc/tables.txt`, `sqlite/run.log`, `tls/run.log`), and can:
 
   --tables            Print the 4 worst-case tables (time multiplier, absolute
                       time delta, memory multiplier, absolute memory delta)
-                      plus summary metrics (total, wins, median multiplier).
-  --update-benchmarks Regenerate the 50-row LangArena per-task table and
-                      worst-time / worst-memory tables in BENCHMARKS.md.
-  --check             Verify that BENCHMARKS.md (headline + sum of 50 rows),
-                      README.md, and CHANGELOG.md all match summary_5r.json.
+                      plus summary metrics and (with --prev-results) the
+                      release-over-release regression table.
+  --update-benchmarks Regenerate EVERY measured section in BENCHMARKS.md from
+                      the release directory: LangArena headline + 50-row table,
+                      all 4 worst-case tables, HTTP/WebSocket, Valk GC, SQLite,
+                      and TLS.
+  --check             Verify that BENCHMARKS.md, README.md, and CHANGELOG.md
+                      match the release directory across LangArena AND every
+                      present companion suite (HTTP/WS, GC, SQLite, TLS, and
+                      all 4 worst-case tables).
 """
 
 import argparse
 import json
-import math
 import os
 import re
 import statistics
@@ -37,7 +41,7 @@ def parse_benchmarks_ref_times(path):
     text = open(path, encoding="utf-8").read()
     lines = text.splitlines()
     in_table = False
-    for idx, line in enumerate(lines):
+    for line in lines:
         if line.strip() == "| Task | Avant | C | Rust | Crystal | Go |":
             in_table = True
             continue
@@ -49,17 +53,18 @@ def parse_benchmarks_ref_times(path):
             cols = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cols) != 6:
                 continue
-            task_cell = cols[0]
-            m = re.match(r"`([^`]+)`(.*)", task_cell)
+            m = re.match(r"`([^`]+)`(.*)", cols[0])
             if not m:
                 continue
             name = m.group(1)
             suffix = m.group(2).strip()
+
             def parse_num(cell):
                 clean = cell.replace("**", "").strip()
                 bad = "‡" in clean
                 clean = clean.replace("‡", "").strip()
                 return float(clean), bad
+
             av, _ = parse_num(cols[1])
             c_val, c_bad = parse_num(cols[2])
             rs_val, _ = parse_num(cols[3])
@@ -114,6 +119,9 @@ def compute_metrics(summary, ref_rows, ref_rss):
     wins = 0
     mults_vs_best5 = []
     mults_vs_best_other = []
+    mem_mults = []
+    mem_at_or_below = 0
+    mem_over_15 = 0
 
     for r in ref_rows:
         name = r["name"]
@@ -145,6 +153,11 @@ def compute_metrics(summary, ref_rows, ref_rss):
             best_rss_lang, best_rss_mb = min(rss_map.items(), key=lambda x: x[1])
             mem_mult = m_av / best_rss_mb
             mem_delta = m_av - best_rss_mb
+            mem_mults.append(mem_mult)
+            if m_av <= best_rss_mb + 0.05:
+                mem_at_or_below += 1
+            if mem_mult > 1.5:
+                mem_over_15 += 1
         else:
             best_rss_lang, best_rss_mb, mem_mult, mem_delta = "?", 0.0, 0.0, 0.0
 
@@ -180,11 +193,88 @@ def compute_metrics(summary, ref_rows, ref_rss):
         "med_mult_best5": statistics.median(mults_vs_best5),
         "med_mult_other": statistics.median(mults_vs_best_other),
         "max_mult_best5": max(mults_vs_best5),
+        "mem_at_or_below": mem_at_or_below,
+        "mem_med_mult": statistics.median(mem_mults) if mem_mults else 0.0,
+        "mem_over_15": mem_over_15,
     }
     return entries, stats
 
 
-def print_four_tables(summary, entries, stats, top_n=10):
+def parse_http_results(results_dir):
+    """Parse http/a8.log, http/b.log, http/ws.log if present."""
+    http_dir = os.path.join(results_dir, "http")
+    out = {}
+    for key, fn, prefix in [("a8", "a8.log", "A8"), ("b", "b.log", "B")]:
+        p = os.path.join(http_dir, fn)
+        if os.path.isfile(p):
+            vals = [
+                float(m.group(1))
+                for m in re.finditer(rf"^{prefix}\s+r\d+\s+avant\s+status=ok\s+req/s=([0-9.]+)", open(p, encoding="utf-8").read(), re.M)
+            ]
+            if vals:
+                out[key] = {
+                    "med": round(statistics.median(vals)),
+                    "min": round(min(vals)),
+                    "max": round(max(vals)),
+                    "runs": len(vals),
+                }
+    ws_p = os.path.join(http_dir, "ws.log")
+    if os.path.isfile(ws_p):
+        txt = open(ws_p, encoding="utf-8").read()
+        m = re.search(r"WS avant msg/s=(\d+)(?:\s+\(range (\d+)\.\.(\d+),\s*(\d+)r x (\d+)s\))?\s+peakRSS=([0-9.]+)MB", txt)
+        if m:
+            out["ws"] = {
+                "med": int(m.group(1)),
+                "min": int(m.group(2)) if m.group(2) else int(m.group(1)),
+                "max": int(m.group(3)) if m.group(3) else int(m.group(1)),
+                "runs": int(m.group(4)) if m.group(4) else 1,
+                "sec": int(m.group(5)) if m.group(5) else 10,
+                "rss_mb": float(m.group(6)),
+            }
+    return out
+
+
+def parse_kv_suite(log_path):
+    """Parse sqlite/run.log or tls/run.log sections (=== avant ===, === c ===, ...)."""
+    if not os.path.isfile(log_path):
+        return {}
+    txt = open(log_path, encoding="utf-8").read()
+    res = {}
+    cur = None
+    for line in txt.splitlines():
+        m = re.match(r"^===\s+(\w+)\s+===$", line.strip())
+        if m:
+            cur = m.group(1)
+            res[cur] = {}
+            continue
+        if cur:
+            for k, v in re.findall(r"(\w+)=([0-9.]+)", line):
+                res[cur][k] = float(v) if "." in v else int(v)
+    return res
+
+
+def parse_vgc_tables(results_dir):
+    """Parse Avant's v2 and v3 rows from vgc/tables.txt (Tables 1, 3, 4, 5, 6)."""
+    p = os.path.join(results_dir, "vgc", "tables.txt")
+    if not os.path.isfile(p):
+        return {}
+    lines = open(p, encoding="utf-8").read().splitlines()
+    tables = {}
+    cur = None
+    for line in lines:
+        m = re.match(r"^(?:## |\*\*)Table (\d+)\.", line.strip())
+        if m:
+            cur = int(m.group(1))
+            tables[cur] = {}
+            continue
+        if cur is not None and line.startswith("| Avant `--release` (x86-64-v2"):
+            tables[cur]["v2"] = line
+        elif cur is not None and line.startswith("| Avant `--release --cpu=v3` |"):
+            tables[cur]["v3"] = line
+    return tables
+
+
+def print_four_tables(summary, entries, stats, top_n=10, prev_summary=None):
     print(f"# LangArena 4-Table Diagnostic Report — {summary['version']} ({summary['date']})")
     print()
     print(f"- **Total wall (50 tasks, 5r median):** {stats['total_wall_s']:.3f} s")
@@ -230,12 +320,95 @@ def print_four_tables(summary, entries, stats, top_n=10):
     for i, e in enumerate(t4[:top_n], 1):
         print(f"| {i} | `{e['name']}` | {e['m_av']:.1f} | {e['best_rss_mb']:.1f} ({e['best_rss_lang']}) | **{e['mem_delta']:+.1f}** | {e['mem_mult']:.2f}× |")
 
+    if prev_summary is not None:
+        prev_by = {t["name"]: t for t in prev_summary["tasks"]}
+        diffs = []
+        for e in entries:
+            p = prev_by.get(e["name"])
+            if not p:
+                continue
+            pw = float(p["med_wall_s"])
+            pm = float(p["med_rss_mb"])
+            dw = e["w_av"] - pw
+            pct = (dw / pw) * 100.0 if pw > 0 else 0.0
+            dm = e["m_av"] - pm
+            diffs.append((dw, pct, dm, e["name"], pw, e["w_av"], pm, e["m_av"], e["best5_lang"] == "Avant"))
+        diffs.sort(key=lambda x: x[0], reverse=True)
+        print()
+        print(f"## Release-over-Release Regressions ({prev_summary['version']} → {summary['version']}, sorted by worst +delta s)")
+        print()
+        print("| # | Task | Prev (s) | New (s) | Delta (s) | Delta (%) | RSS (MB) | Beats C/All? |")
+        print("| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+        for i, (dw, pct, dm, name, pw, nw, pm, nm, win) in enumerate(diffs[:top_n], 1):
+            tag = "win" if win else "loss"
+            print(f"| {i} | `{name}` | {pw:.3f} | {nw:.3f} | **{dw:+.3f}** | {pct:+.2f}% | {pm:.1f} → {nm:.1f} ({dm:+.1f}) | {tag} |")
 
-def update_benchmarks_md(entries, stats):
-    text = open(BENCHMARKS_MD, encoding="utf-8").read()
-    lines = text.splitlines(keepends=True)
 
-    # Replace the 50-row LangArena per-task table
+def build_four_worst_tables_md(entries, stats, top_n=8):
+    """Build the four worst-case tables for BENCHMARKS.md 'Where Avant loses'."""
+    t1 = sorted(entries, key=lambda e: e["time_mult_other"], reverse=True)[:top_n]
+    t2 = sorted(entries, key=lambda e: e["time_delta"], reverse=True)[:top_n]
+    t3 = sorted(entries, key=lambda e: e["mem_mult"], reverse=True)[:top_n]
+    t4 = sorted(entries, key=lambda e: e["mem_delta"], reverse=True)[:top_n]
+
+    out = []
+    out.append(
+        f"Avant is the fastest of these five on {stats['wins']} of 50 tasks "
+        f"(median task {stats['med_mult_best5']:.2f}× the best of the five, "
+        f"{stats['med_mult_other']:.2f}× the best non-Avant, no task more than "
+        f"{stats['max_mult_best5']:.2f}× behind). The worst by time multiplier (`Avant ÷ Best non-Avant`):\n\n"
+    )
+    out.append("| Task | Avant (s) | Best Ref (s) | Multiplier | Delta (s) |\n")
+    out.append("| --- | ---: | ---: | ---: | ---: |\n")
+    for e in t1:
+        out.append(f"| `{e['name']}` | {e['w_av']:.3f} | {e['best_other_w']:.3f} ({e['best_other_lang']}) | {e['time_mult_other']:.2f}× | {e['time_delta']:+.3f} |\n")
+
+    out.append("\nThe worst by absolute time delta (`Avant − Best non-Avant`):\n\n")
+    out.append("| Task | Avant (s) | Best Ref (s) | Delta (s) | Multiplier |\n")
+    out.append("| --- | ---: | ---: | ---: | ---: |\n")
+    for e in t2:
+        out.append(f"| `{e['name']}` | {e['w_av']:.3f} | {e['best_other_w']:.3f} ({e['best_other_lang']}) | {e['time_delta']:+.3f} | {e['time_mult_other']:.2f}× |\n")
+
+    out.append(
+        f"\nBy peak memory (`ru_maxrss`): at or below the best on {stats['mem_at_or_below']} tasks, "
+        f"the median task at {stats['mem_med_mult']:.2f}×, {stats['mem_over_15']} tasks more than 1.5× above. "
+        f"The worst by memory multiplier (`Avant RSS ÷ Best Ref RSS`):\n\n"
+    )
+    out.append("| Task | Avant (MB, `ru_maxrss`) | Best Ref (MB) | Multiplier | Delta (MB) |\n")
+    out.append("| --- | ---: | ---: | ---: | ---: |\n")
+    for e in t3:
+        out.append(f"| `{e['name']}` | {e['m_av']:.1f} | {e['best_rss_mb']:.1f} ({e['best_rss_lang']}) | {e['mem_mult']:.2f}× | {e['mem_delta']:+.1f} |\n")
+
+    out.append("\nThe worst by absolute memory delta (`Avant RSS − Best Ref RSS`):\n\n")
+    out.append("| Task | Avant (MB, `ru_maxrss`) | Best Ref (MB) | Delta (MB) | Multiplier |\n")
+    out.append("| --- | ---: | ---: | ---: | ---: |\n")
+    for e in t4:
+        out.append(f"| `{e['name']}` | {e['m_av']:.1f} | {e['best_rss_mb']:.1f} ({e['best_rss_lang']}) | {e['mem_delta']:+.1f} | {e['mem_mult']:.2f}× |\n")
+
+    return "".join(out)
+
+
+def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res, tls_res):
+    updated = open(BENCHMARKS_MD, encoding="utf-8").read()
+    ver = summary["version"].lstrip("v")
+    date = summary["date"]
+
+    # 1. LangArena header line (date, release, compile time) and Avant headline row
+    updated = re.sub(
+        r"Avant: \d{4}-\d{2}-\d{2}, release [0-9.]+, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` \(total compile time [0-9.]+ s across all 50 tasks\)",
+        f"Avant: {date}, release {ver}, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` (total compile time {stats['total_compile_s']:.3f} s across all 50 tasks)",
+        updated,
+        count=1,
+    )
+    updated = re.sub(
+        r"\| Avant \| \*\*[0-9.]+\*\* \| [0-9.]+ MB \|",
+        f"| Avant | **{stats['total_wall_s']:.3f}** | {stats['avg_rss_mb']:.1f} MB |",
+        updated,
+        count=1,
+    )
+
+    # 2. Replace the 50-row LangArena per-task table
+    lines = updated.splitlines(keepends=True)
     start = None
     end = None
     for i, line in enumerate(lines):
@@ -269,61 +442,205 @@ def update_benchmarks_md(entries, stats):
                 s = f"**{s}**"
             cells.append(s)
         new_rows.append(f"| {label} | " + " | ".join(cells) + " |\n")
-
     lines[start:end] = new_rows
     updated = "".join(lines)
 
-    # Update the "Where Avant loses" summary line and worst-time table
-    losers = sorted([e for e in entries if e["time_mult_best5"] > 1.0], key=lambda e: e["time_mult_best5"], reverse=True)
-    worst_time_lines = [
-        f"Avant is the fastest of these five on {stats['wins']} of 50 tasks (median task {stats['med_mult_best5']:.2f}× the best of the five, {stats['med_mult_other']:.2f}× the best non-Avant, no task more than {stats['max_mult_best5']:.2f}× behind). The worst by time:\n",
-        "\n",
-        "| Task | Avant (s) | Best (s) | Behind by |\n",
-        "| --- | ---: | ---: | ---: |\n",
-    ]
-    for e in losers[:8]:
-        worst_time_lines.append(f"| `{e['name']}` | {e['w_av']:.3f} | {e['best_other_w']:.3f} ({e['best_other_lang']}) | {e['time_mult_best5']:.2f}× |\n")
-
-    pat = re.compile(
-        r"Avant is the fastest of these five on .*?\n\n\| Task \| Avant \(s\) \| Best \(s\) \| Behind by \|\n\| --- \| ---: \| ---: \| ---: \|\n(?:\| `[^`]+` \|[^\n]*\n)+",
+    # 3. Replace the entire worst-time + worst-memory block in "Where Avant loses" with all 4 tables
+    four_tables_block = build_four_worst_tables_md(entries, stats, top_n=8)
+    pat_loses = re.compile(
+        r"Avant is the fastest of these five on .*?(?=\nMost of the small tasks allocate)",
         re.S,
     )
-    if not pat.search(updated):
-        raise SystemExit("bench-report: could not locate worst-time table in BENCHMARKS.md")
-    updated = pat.sub("".join(worst_time_lines), updated, count=1)
+    if not pat_loses.search(updated):
+        raise SystemExit("bench-report: could not locate 'Where Avant loses' block in BENCHMARKS.md")
+    updated = pat_loses.sub(four_tables_block.rstrip("\n"), updated, count=1)
+
+    # 4. Update HTTP and WebSocket section if http results exist
+    if "a8" in http_res and "b" in http_res:
+        a8 = http_res["a8"]
+        b = http_res["b"]
+        updated = re.sub(
+            r"Avant release [0-9.]+ was measured on \d{4}-\d{2}-\d{2} \(median of \d+ runs: Method A8 [0-9,]+–[0-9,]+ req/s, Method B [0-9,]+–[0-9,]+ req/s",
+            f"Avant release {ver} was measured on {date} (median of {b['runs']} runs: Method A8 {a8['min']:,}–{a8['max']:,} req/s, Method B {b['min']:,}–{b['max']:,} req/s",
+            updated,
+            count=1,
+        )
+        updated = re.sub(
+            r"\| Avant \(`std\.http`\) \| [0-9,]+ \| ([0-9.]+ MB) \| \*\*[0-9,]+\*\* \| ([0-9.]+ MB) \|",
+            lambda m: f"| Avant (`std.http`) | {a8['med']:,} | {m.group(1)} | **{b['med']:,}** | {m.group(2)} |",
+            updated,
+            count=1,
+        )
+    if "ws" in http_res:
+        ws = http_res["ws"]
+        updated = re.sub(
+            r"\(Avant [0-9.]+ on \d{4}-\d{2}-\d{2}; other servers on 2026-12-02, median of 3 runs\)",
+            f"(Avant {ver} on {date}, median of {ws['runs']}×{ws['sec']}s runs after warm-up; other servers on 2026-12-02, median of 3 runs)",
+            updated,
+            count=1,
+        )
+        updated = re.sub(
+            r"\(Avant [0-9.]+ on \d{4}-\d{2}-\d{2}, median of \d+×\d+s runs after warm-up; other servers on 2026-12-02, median of 3 runs\)",
+            f"(Avant {ver} on {date}, median of {ws['runs']}×{ws['sec']}s runs after warm-up; other servers on 2026-12-02, median of 3 runs)",
+            updated,
+            count=1,
+        )
+        updated = re.sub(
+            r"(\| Server \| Messages per second \| Peak memory \|\n\| --- \| ---: \| ---: \|\n)\| Avant \(`std\.http`\) \| [0-9,]+ \| [0-9.]+ MB \|",
+            lambda m: f"{m.group(1)}| Avant (`std.http`) | {ws['med']:,} | {ws['rss_mb']:.1f} MB |",
+            updated,
+            count=1,
+        )
+
+    # 5. Update Garbage Collector section if vgc results exist
+    if vgc_res:
+        updated = re.sub(
+            r"Avant release [0-9.]+ measured on \d{4}-\d{2}-\d{2} on the whole machine",
+            f"Avant release {ver} measured on {date} on the whole machine",
+            updated,
+            count=1,
+        )
+        updated = re.sub(
+            r"date: \d{4}-\d{2}-\d{2}[^\n]*\(Avant [0-9.]+\);",
+            f"date: {date} (Avant {ver});",
+            updated,
+            count=1,
+        )
+        updated = re.sub(
+            r"avant: release [0-9.]+ \([^\n]+\)",
+            f"avant: release {ver} (avant-c-release)",
+            updated,
+            count=1,
+        )
+        # Replace Avant v2 and v3 rows in Tables 1, 3, 4, 5, 6
+        bm_lines = updated.splitlines()
+        cur_table = None
+        for idx, line in enumerate(bm_lines):
+            tm = re.match(r"^\*\*Table (\d+)\.\*\*", line.strip())
+            if tm:
+                cur_table = int(tm.group(1))
+                continue
+            if cur_table in vgc_res:
+                if line.startswith("| Avant `--release` (x86-64-v2") and "v2" in vgc_res[cur_table]:
+                    bm_lines[idx] = vgc_res[cur_table]["v2"]
+                elif line.startswith("| Avant `--release --cpu=v3` |") and "v3" in vgc_res[cur_table]:
+                    bm_lines[idx] = vgc_res[cur_table]["v3"]
+        updated = "\n".join(bm_lines) + "\n"
+
+    # 6. Update Standard Library (SQLite & TLS) section if results exist
+    if sqlite_res or tls_res:
+        updated = re.sub(
+            r"Toolchains: Avant [0-9.]+ \(`--release --cpu=v3`, \d{4}-\d{2}-\d{2}\)",
+            f"Toolchains: Avant {ver} (`--release --cpu=v3`, {date})",
+            updated,
+            count=1,
+        )
+    if "avant" in sqlite_res and "c" in sqlite_res:
+        av = sqlite_res["avant"]
+        c_ms = sqlite_res["c"]["total_ms"]
+        ratio = av["total_ms"] / c_ms if c_ms else 1.0
+        rss_mb = av["rss_kb"] / 1024.0
+        new_sq = (
+            f"| Avant (`std.sqlite`) | {int(av['total_ms'])} | {int(av['bulk_ms'])} | "
+            f"{int(av['lookup_ms'])} | {int(av['scan_ms'])} | {int(av['upd_ms'])} | "
+            f"{int(av['wal_ms'])} | {rss_mb:.1f} | {ratio:.2f}× |"
+        )
+        updated = re.sub(r"\| Avant \(`std\.sqlite`\) \|[^\n]+", new_sq, updated, count=1)
+    if "avant" in tls_res and "c" in tls_res:
+        av = tls_res["avant"]
+        c_ms = tls_res["c"]["total_ms"]
+        ratio = av["total_ms"] / c_ms if c_ms else 1.0
+        rss_mb = av["rss_kb"] / 1024.0
+        new_tls = (
+            f"| Avant (`std.tls`) | {int(av['total_ms'])} | {int(av['bulk_ms'])} | "
+            f"{int(av['hs_ms'])} | {int(av['echo_ms'])} | {rss_mb:.1f} | {ratio:.2f}× |"
+        )
+        updated = re.sub(r"\| Avant \(`std\.tls`\) \|[^\n]+", new_tls, updated, count=1)
 
     with open(BENCHMARKS_MD, "w", encoding="utf-8") as f:
         f.write(updated)
-    print(f"Updated {BENCHMARKS_MD}: 50 per-task rows + worst-time table ({stats['total_wall_s']:.3f} s, {stats['wins']}/50 wins).")
+    print(f"Updated {BENCHMARKS_MD}: LangArena (50 rows + 4 worst-case tables), HTTP/WS, Valk GC, SQLite, TLS ({ver}, {stats['total_wall_s']:.3f} s, {stats['wins']}/50 wins).")
 
 
-def check_consistency(summary, ref_rows, stats):
+def check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqlite_res, tls_res):
     errors = []
     want_total = f"{stats['total_wall_s']:.3f}"
     want_compile = f"{stats['total_compile_s']:.3f}"
+    want_rss = f"{stats['avg_rss_mb']:.1f}"
     ver = summary["version"].lstrip("v")
 
-    # 1. Check BENCHMARKS.md headline vs 50-row sum vs summary_5r.json
     bm = open(BENCHMARKS_MD, encoding="utf-8").read()
+    rm = open(README_MD, encoding="utf-8").read()
+    cl = open(CHANGELOG_MD, encoding="utf-8").read()
+
+    # 1. LangArena headline, 50-row sum, compile time, RSS, and all 4 worst-case tables in BENCHMARKS.md
     doc_sum = round(sum(r["doc_avant"] for r in ref_rows), 3)
     if abs(doc_sum - stats["total_wall_s"]) > 0.005:
         errors.append(f"BENCHMARKS.md 50-row sum ({doc_sum:.3f} s) != summary_5r.json ({want_total} s)")
-    if f"| Avant | **{want_total}** |" not in bm:
-        errors.append(f"BENCHMARKS.md headline row does not contain '| Avant | **{want_total}** |'")
+    if f"| Avant | **{want_total}** | {want_rss} MB |" not in bm:
+        errors.append(f"BENCHMARKS.md headline row does not contain '| Avant | **{want_total}** | {want_rss} MB |'")
     if f"release {ver}" not in bm:
         errors.append(f"BENCHMARKS.md does not mention 'release {ver}'")
     if f"total compile time {want_compile} s" not in bm:
         errors.append(f"BENCHMARKS.md does not contain 'total compile time {want_compile} s'")
+    for marker in [
+        "The worst by time multiplier",
+        "The worst by absolute time delta",
+        "The worst by memory multiplier",
+        "The worst by absolute memory delta",
+    ]:
+        if marker not in bm:
+            errors.append(f"BENCHMARKS.md missing worst-case table section '{marker}'")
+    # Verify worst memory multiplier top task matches summary_5r.json
+    top_mem = max(entries, key=lambda e: e["mem_mult"])
+    if f"| `{top_mem['name']}` | {top_mem['m_av']:.1f} |" not in bm:
+        errors.append(f"BENCHMARKS.md worst-memory table does not match top task `{top_mem['name']}` ({top_mem['m_av']:.1f} MB)")
 
-    # 2. Check README.md headline
-    rm = open(README_MD, encoding="utf-8").read()
+    # 2. HTTP & WebSocket consistency (when present in results)
+    if "a8" in http_res and "b" in http_res:
+        a8_s = f"{http_res['a8']['med']:,}"
+        b_s = f"{http_res['b']['med']:,}"
+        if f"| Avant (`std.http`) | {a8_s} |" not in bm or f"| **{b_s}** |" not in bm:
+            errors.append(f"BENCHMARKS.md HTTP row does not match A8={a8_s} / B={b_s}")
+        if f"Avant release {ver} was measured" not in bm:
+            errors.append(f"BENCHMARKS.md HTTP section does not say 'Avant release {ver} was measured'")
+        if b_s not in rm:
+            errors.append(f"README.md does not contain HTTP Method B '{b_s}'")
+    if "ws" in http_res:
+        ws_s = f"{http_res['ws']['med']:,}"
+        ws_rss = f"{http_res['ws']['rss_mb']:.1f} MB"
+        if f"| Avant (`std.http`) | {ws_s} | {ws_rss} |" not in bm:
+            errors.append(f"BENCHMARKS.md WebSocket row does not match '{ws_s} | {ws_rss}'")
+        if ws_s not in rm:
+            errors.append(f"README.md does not contain WebSocket '{ws_s}'")
+
+    # 3. Valk GC consistency (when present in results)
+    if vgc_res:
+        if f"Avant release {ver} measured" not in bm:
+            errors.append(f"BENCHMARKS.md GC section does not say 'Avant release {ver} measured'")
+        if 1 in vgc_res and "v2" in vgc_res[1] and vgc_res[1]["v2"] not in bm:
+            errors.append("BENCHMARKS.md GC Table 1 Avant v2 row does not match vgc/tables.txt")
+
+    # 4. SQLite & TLS consistency (when present in results)
+    if "avant" in sqlite_res:
+        sq_ms = str(int(sqlite_res["avant"]["total_ms"]))
+        if f"| Avant (`std.sqlite`) | {sq_ms}" not in bm:
+            errors.append(f"BENCHMARKS.md std.sqlite row does not match total_ms={sq_ms}")
+    if "avant" in tls_res:
+        tls_ms = str(int(tls_res["avant"]["total_ms"]))
+        if f"| Avant (`std.tls`) | {tls_ms}" not in bm:
+            errors.append(f"BENCHMARKS.md std.tls row does not match total_ms={tls_ms}")
+    if sqlite_res or tls_res:
+        if f"Toolchains: Avant {ver} (" not in bm:
+            errors.append(f"BENCHMARKS.md stdlib section does not say 'Toolchains: Avant {ver} ('")
+
+    # 5. README.md headline
     if f"| Avant | **{want_total}** |" not in rm:
         errors.append(f"README.md headline row does not contain '| Avant | **{want_total}** |'")
     if f"Avant {ver}" not in rm:
         errors.append(f"README.md does not mention 'Avant {ver}'")
 
-    # 3. Check CHANGELOG.md latest release section
-    cl = open(CHANGELOG_MD, encoding="utf-8").read()
+    # 6. CHANGELOG.md latest release section
     m = re.search(rf"## {re.escape(ver)} - [^\n]+\n(.*?)(?=\n## |\Z)", cl, re.S)
     if not m:
         errors.append(f"CHANGELOG.md missing section '## {ver} - ...'")
@@ -339,33 +656,43 @@ def check_consistency(summary, ref_rows, stats):
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print(f"BENCHMARK CONSISTENCY CHECK PASS: {summary['version']} ({want_total} s, 50-row sum {doc_sum:.3f} s, compile {want_compile} s, {stats['wins']}/50 wins)")
+    print(f"BENCHMARK CONSISTENCY CHECK PASS: {summary['version']} ({want_total} s, 50-row sum {doc_sum:.3f} s, compile {want_compile} s, {stats['wins']}/50 wins, all companion suites verified)")
     return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--results", required=True, help="Release results directory (containing langarena/summary_5r.json)")
+    ap.add_argument("--prev-results", default=None, help="Optional previous release results directory for regression table")
     ap.add_argument("--ref-exact", default=DEFAULT_REF_EXACT, help="Directory with reference exact/*.tsv RSS files")
-    ap.add_argument("--tables", action="store_true", help="Print the 4 worst-case tables")
+    ap.add_argument("--tables", action="store_true", help="Print the 4 worst-case tables (and regression table if --prev-results)")
     ap.add_argument("--top", type=int, default=10, help="Rows per worst-case table (default 10)")
-    ap.add_argument("--update-benchmarks", action="store_true", help="Regenerate 50-row table and worst-time table in BENCHMARKS.md")
-    ap.add_argument("--check", action="store_true", help="Verify cross-document benchmark consistency")
+    ap.add_argument("--update-benchmarks", action="store_true", help="Regenerate every measured section in BENCHMARKS.md")
+    ap.add_argument("--check", action="store_true", help="Verify cross-document benchmark consistency across all suites")
     args = ap.parse_args()
 
     sum_path = os.path.join(args.results, "langarena", "summary_5r.json")
     summary = json.load(open(sum_path, encoding="utf-8"))
+    prev_summary = None
+    if args.prev_results:
+        prev_summary = json.load(open(os.path.join(args.prev_results, "langarena", "summary_5r.json"), encoding="utf-8"))
+
     ref_rows = parse_benchmarks_ref_times(BENCHMARKS_MD)
     ref_rss = load_ref_rss(args.ref_exact)
     entries, stats = compute_metrics(summary, ref_rows, ref_rss)
 
+    http_res = parse_http_results(args.results)
+    vgc_res = parse_vgc_tables(args.results)
+    sqlite_res = parse_kv_suite(os.path.join(args.results, "sqlite", "run.log"))
+    tls_res = parse_kv_suite(os.path.join(args.results, "tls", "run.log"))
+
     if args.tables:
-        print_four_tables(summary, entries, stats, top_n=args.top)
+        print_four_tables(summary, entries, stats, top_n=args.top, prev_summary=prev_summary)
     if args.update_benchmarks:
-        update_benchmarks_md(entries, stats)
+        update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res, tls_res)
         ref_rows = parse_benchmarks_ref_times(BENCHMARKS_MD)
     if args.check:
-        sys.exit(check_consistency(summary, ref_rows, stats))
+        sys.exit(check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqlite_res, tls_res))
 
 
 if __name__ == "__main__":

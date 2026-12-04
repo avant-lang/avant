@@ -1,5 +1,24 @@
 # Avant Language changelog
 
+## 0.59.0 - 2026-12-05
+
+### Fixed
+
+* Loop optimizer soundness (`compiler/mir/loops.av`): `lv_bounded_counters` now verifies via CFG reachability that every path from loop body entry back to the loop header advances the induction variable (preventing trip-count-bounded overflow-check elision on loops without guaranteed progress), uses `lp.addr_taken` (covering both `mrk_addr` and `mrk_addr_raw`) instead of a partial scan, and `lv_try_two_ptr` now requires `!lp.invariant(bnd1)` / `!lp.invariant(bnd2)` (checking address-taken invariance) and drops redundant size loads per body block via `lv_drop_sizes`.
+* GC tuning build (`runtime/avant_gc_collect.c`): fixed `-DAVANT_GC_TUNE` compilation after the rational `HEAP_FACTOR_NUM`/`HEAP_FACTOR_DEN` change.
+* Regex literal-alternation fast path (`runtime/avant_re.c`): `avant_re_count` now honors `AVANT_RE_NO_JIT=1` (enabling full differential testing against PCRE2) and `AVANT_RE_COUNT_FROM` on the `ReLitAlt` fast path.
+* WebSocket coalesced send (`runtime/http/ws_server.c`): explicitly bounded the `<= 256`-byte stack-buffer send fast path with `len <= chunk`.
+
+### Added
+
+* Optimization hardening test suite (`tests/cases/test_opt_hardening.av`, 24 checks): exercises 1-byte `Array(Bool).new(n, val)` `memset`, scalar vs. reference-carrying `Array(Struct).push` across GC, compact `Hash(String, V)` bulk-copy and tombstone `grow_to`, two-pointer `&&` loop normal/zero-iteration/exact-OOB semantics, bounded counter near-`INT64_MAX` overflow trapping, no-progress loop overflow trapping, and `Regex.count` `ReLitAlt` vs. PCRE2 semantics; verified under ASan, UBSan, TSan, `AVANT_VERDICTS=1`, `AVANT_GC_VERIFY=1`, and `AVANT_GC_STRESS=1`.
+
+### Changed
+
+* Full-suite benchmark reporter (`tools/bench-report.py`): `--update-benchmarks` now regenerates every measured section of `BENCHMARKS.md` from one release directory (LangArena headline + 50-row table, all 4 worst-case tables, HTTP/WebSocket, Valk GC, SQLite, and TLS), `--prev-results` prints a release-over-release regression table (including tasks that still beat C), and `--check` verifies all companion suites in addition to LangArena.
+* Release benchmarks on AMD EPYC 7351P (2026-12-05, `--release --cpu=v3`): LangArena 50/50 at 82.157 s (-0.38% vs v0.58.0, 26.72 MB avg peak RSS, 11.802 s total compile time, 34/50 wins, median 0.89× best non-Avant, max 1.40×), held-out 52-task second-half suite 53/53 OK (100.141 s total wall, 46.83 MB avg peak RSS), HTTP Method A8 348,311 req/s, HTTP Method B (16-pipelined) 4,197,081 req/s, WebSocket echo 78,320 msg/s (5r × 5s median with warm-up, 4.9 MB peak RSS), Valk GC 0.551 s wall / 0.53 s elapsed (85.9 MB peak RSS, tree churn 139 ms), `std.sqlite` 357 ms (1.13× C), `std.tls` 1093 ms (1.01× C).
+* The compiler is built from v0.58.0.
+
 ## 0.58.0 - 2026-12-04
 
 ### Added

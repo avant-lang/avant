@@ -1295,8 +1295,8 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
   if (!md) {
     return 0;
   }
-  if (e->lit && !e->mctx) {
-    return re_lit_count(e->lit, s, slen);
+  if (e->lit && !e->mctx && !re_no_jit()) {
+    return re_count_from() + re_lit_count(e->lit, s, slen);
   }
   n = re_count_from();
   /* pcre2_jit_match reaches the JIT code after a lighter entry than
