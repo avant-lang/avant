@@ -329,7 +329,7 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
     return 0;
   }
   if (budget && surv * 8 > used) {
-    uint64_t want = surv * 16;
+    uint64_t want = surv * 8;
     if (want < avant_young_bytes * 2) {
       want = avant_young_bytes * 2;
     }
