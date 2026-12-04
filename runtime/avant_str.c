@@ -375,6 +375,20 @@ char *avant_str_slice(const char *s, avant_int start, avant_int stop) {
   return str_part(s, i, len);
 }
 
+/* Sited hot-path slice: sets trap site only on the cold out-of-range branch. */
+/* gc-lint: holds nothing (str_part roots what it holds; nothing is read after it). */
+char *avant_str_slice_at(const char *s, avant_int start, avant_int stop, int32_t site) {
+  if (!s) {
+    s = AVANT_STR_EMPTY;
+  }
+  size_t n = avant_str_n(s);
+  if (__builtin_expect(start < 0 || stop < start || (size_t)stop > n, 0)) {
+    avant_trap_set_site(site);
+    avant_trap_slice(start, stop, (avant_int)n);
+  }
+  return str_part(s, (size_t)start, (size_t)(stop - start));
+}
+
 /* An integer's text, its digits two at a time (avant_fmt.h's
  * avant_fmt_u64), at the end of buf: printf's parsing of "%lld" cost more
  * than the digits. Returns the start; the text runs to end. */
@@ -1696,4 +1710,114 @@ char *avant_str_join(void *arr, const char *sep) {
   p[o] = 0;
   avant_str_tag(p);
   return p;
+}
+
+/* Sited wrappers for trappable string/bytes operations. */
+/* gc-lint: holds nothing (returns callee result directly). */
+char *avant_str_repeat_byte_at(avant_int b, avant_int n, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_repeat_byte(b, n);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+char *avant_str_repeat_at(const char *s, avant_int count, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_repeat(s, count);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+char *avant_str_fmt_float_at(double v, avant_int prec, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_fmt_float(v, prec);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+char *avant_str_from_code_point_at(avant_int cp, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_from_code_point(cp);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_bytes_code_points_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_bytes_code_points(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_str_code_points_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_code_points(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_str_chars_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_chars(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_bytes_chars_at(const char *s, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_bytes_chars(s);
+  avant_trap_clear_site();
+  return r;
+}
+
+int32_t avant_str_parse_i32_at(const char *s, avant_int base, int32_t *ok, int32_t site) {
+  avant_trap_set_site(site);
+  int32_t r = avant_str_parse_i32(s, base, ok);
+  avant_trap_clear_site();
+  return r;
+}
+
+int64_t avant_str_parse_i64_at(const char *s, avant_int base, int32_t *ok, int32_t site) {
+  avant_trap_set_site(site);
+  int64_t r = avant_str_parse_i64(s, base, ok);
+  avant_trap_clear_site();
+  return r;
+}
+
+uint64_t avant_str_parse_u64_at(const char *s, avant_int base, int32_t *ok, int32_t site) {
+  avant_trap_set_site(site);
+  uint64_t r = avant_str_parse_u64(s, base, ok);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_str_split_at(const char *s, const char *sep, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_split(s, sep);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_str_split_n_at(const char *s, const char *sep, avant_int limit, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_str_split_n(s, sep, limit);
+  avant_trap_clear_site();
+  return r;
+}
+
+/* gc-lint: holds nothing (returns callee result directly). */
+char *avant_str_replace_at(const char *s, const char *from, const char *to, int32_t site) {
+  avant_trap_set_site(site);
+  char *r = avant_str_replace(s, from, to);
+  avant_trap_clear_site();
+  return r;
 }

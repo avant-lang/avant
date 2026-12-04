@@ -777,6 +777,9 @@ __attribute__((visibility("hidden"))) void avant_out_whole(const char *p, size_t
 __attribute__((visibility("hidden"))) void (*avant_tmp_crash_handler(void))(int);
 __attribute__((visibility("hidden"), noreturn)) void avant_task_trapped(const char *what, const char *site);
 __attribute__((visibility("hidden"), noreturn)) void avant_trap_text(const char *what);
+__attribute__((visibility("hidden"))) void avant_trap_set_site(int32_t site);
+__attribute__((visibility("hidden"))) void avant_trap_clear_site(void);
+void avant_hash_frozen_at(void *h, int32_t op, int32_t site);
 /* A task's native wait outside a gate (std.process's signal reader):
  * it stops counting as running in the pool meanwhile (avant_task.c). */
 __attribute__((visibility("hidden"))) void avant_task_wait_begin(void);

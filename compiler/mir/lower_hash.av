@@ -812,6 +812,10 @@ pub fn (lw: MirLower) hash_val_lowered(v: Expr, vty: Int, ht: Ty): MOperand {
 // other value stored at the address put gives.
 pub fn (lw: MirLower) hash_set(ht: Ty, h: MOperand, key: MOperand, val: MOperand, vty: Int, loc: Location) {
   b = lw.lw_b
+  if lw.lw_m.shared || lw.lw_m.const_hashes {
+    lw.at(loc)
+    b.call(-1, "avant_hash_frozen", [h, b.c_i32(0)])
+  }
   k = lw.hash_key_arg(ht, key, loc)
   if lw.hash_val_ref(ht, loc) {
     b.call(-1, lw.hash_op(ht, "set_ref", loc), [h, k, val])

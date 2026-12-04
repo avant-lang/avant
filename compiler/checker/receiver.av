@@ -247,6 +247,16 @@ pub fn (checker_self: Checker) field_path_text(e: Expr): String {
 }
 
 // The program assigns a for variable (`x = ...`, `x += ...`): the write
+fn shadow_display_name(name: String): String {
+  if name.starts_with("__sh_") {
+    rest = name.slice(5, name.size)
+    if idx = rest.index_of("_") {
+      return rest.slice(idx + 1, rest.size)
+    }
+  }
+  name
+}
+
 // would change the loop's copy and be lost, or, on a range's counter,
 // change the iteration. Refused, with what works. True when it failed.
 pub fn (checker_self: Checker) refuse_for_assign(stmt: Stmt): Bool {
@@ -255,11 +265,11 @@ pub fn (checker_self: Checker) refuse_for_assign(stmt: Stmt): Bool {
   }
   if target = stmt.target, target.kind == ex_name {
     kind = checker_self.for_var_kind(target.ident)
+    n = shadow_display_name(target.ident)
     if kind == 3 {
-      checker_self.fail(stmt.loc, "cannot assign to ${target.ident}: a for variable is a copy of the range's counter, set again at each step; to skip or repeat steps, use a while loop with a counter of its own")
+      checker_self.fail(stmt.loc, "cannot assign to ${n}: a for variable is a copy of the range's counter, set again at each step; to skip or repeat steps, use a while loop with a counter of its own")
       return true
     }
-    n = target.ident
     if kind == 4 {
       checker_self.fail(stmt.loc, "cannot assign to ${n}: a for variable is a copy of the element, so the array would not change; store through an index (for i in 0..xs.size { xs[i] = ... })")
       return true

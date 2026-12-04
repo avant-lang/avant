@@ -276,6 +276,7 @@ char *avant_sqlite_column_text(void *stmt_ptr, int32_t col) {
   return avant_str_from_c(p, (avant_int)n);
 }
 
+/* gc-lint: holds nothing (p is SQLite C memory; no heap ref held across alloc). */
 char *avant_sqlite_column_blob(void *stmt_ptr, int32_t col) {
   if (!stmt_ptr) {
     return avant_str_from_c("", 0);
@@ -322,4 +323,11 @@ int32_t avant_sqlite_busy_timeout(void *db_ptr, int32_t ms) {
 
 char *avant_sqlite_last_err(void) {
   return avant_str_from_c_nul(g_sqlite_err);
+}
+
+int32_t avant_sqlite_bind_parameter_index(void *stmt_ptr, const char *name) {
+  if (!stmt_ptr || !name) {
+    return 0;
+  }
+  return (int32_t)sqlite3_bind_parameter_index((sqlite3_stmt *)stmt_ptr, name);
 }

@@ -2,7 +2,7 @@
 // Linked on demand with -lssl -lcrypto only when a program imports std.tls.
 
 import std.base64
-import std.digest
+import std.random
 
 lib ssl_rt {
   blocking {
@@ -18,8 +18,11 @@ lib ssl_rt {
   fun avant_ssl_listener_port(listener: Ptr(Void)): Int32
   fun avant_ssl_write_bytes(conn: Ptr(Void), data: Bytes): Int
   fun avant_ssl_read_bytes(conn: Ptr(Void), max_n: Int): Bytes
+  fun avant_ssl_read_into(conn: Ptr(Void), buf: Buf, max_n: Int): Int
   fun avant_ssl_take_status: Int32
   fun avant_ssl_last_err: String
+  fun avant_ssl_set_timeouts(conn: Ptr(Void), read_ms: Int32, write_ms: Int32): Int32
+  fun avant_ssl_ws_accept_key(client_key: String): String
 }
 
 pub struct TlsError: Error {
@@ -81,14 +84,30 @@ pub class Conn {
     TlsError { msg: "connection is closed" }
   }
 
+  // Reads up to `max` bytes and appends them directly into `buf` without
+  // allocating an intermediate Bytes object. Returns 0 on clean EOF.
+  pub fn read_into(buf: Buf, max: Int = 8192): Int | TlsError {
+    if p = raw {
+      n = ssl_rt.avant_ssl_read_into(p, buf, max)
+      if ssl_rt.avant_ssl_take_status() != 0 || n < 0 {
+        return last_err("read failed")
+      }
+      return n
+    }
+    TlsError { msg: "connection is closed" }
+  }
+
   pub fn read_all(max: Int = 1048576): Bytes | TlsError {
     buf = Buf.new()
     while buf.size < max {
-      chunk = self.read(8192)?
-      if chunk.size == 0 {
+      want = max - buf.size
+      if want > 8192 {
+        want = 8192
+      }
+      n = self.read_into(buf, want)?
+      if n == 0 {
         break
       }
-      buf.push_bytes(chunk)
     }
     buf.to_s().bytes
   }
@@ -98,15 +117,40 @@ pub class Conn {
     if n <= 0 {
       return "".bytes
     }
-    buf = Buf.new()
+    buf = Buf.new(n)
     while buf.size < n {
-      chunk = self.read(n - buf.size)?
-      if chunk.size == 0 {
+      got = self.read_into(buf, n - buf.size)?
+      if got == 0 {
         return TlsError { msg: "unexpected EOF" }
       }
-      buf.push_bytes(chunk)
     }
     buf.to_s().bytes
+  }
+
+  pub fn set_read_timeout(ms: Int): TlsError? {
+    if p = raw {
+      if ms < 0 {
+        return TlsError { msg: "read timeout must be >= 0" }
+      }
+      if ssl_rt.avant_ssl_set_timeouts(p, ms.to_i32(), -1) != 0 {
+        return last_err("set_read_timeout failed")
+      }
+      return nil
+    }
+    TlsError { msg: "connection is closed" }
+  }
+
+  pub fn set_write_timeout(ms: Int): TlsError? {
+    if p = raw {
+      if ms < 0 {
+        return TlsError { msg: "write timeout must be >= 0" }
+      }
+      if ssl_rt.avant_ssl_set_timeouts(p, -1, ms.to_i32()) != 0 {
+        return last_err("set_write_timeout failed")
+      }
+      return nil
+    }
+    TlsError { msg: "connection is closed" }
   }
 
   pub fn close {
@@ -200,6 +244,80 @@ pub fn listen(port: Int, cert_path: String, key_path: String, host: String = "12
 
 // ---- HTTPS client & server ----
 
+fn lookup_header(headers: Hash(String, String), name: String): String? {
+  for k, v in headers {
+    if k.eq_ignore_ascii_case(name) {
+      return v
+    }
+  }
+  nil
+}
+
+const http_reasons = [
+  200: "OK",
+  201: "Created",
+  204: "No Content",
+  301: "Moved Permanently",
+  302: "Found",
+  304: "Not Modified",
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  405: "Method Not Allowed",
+  409: "Conflict",
+  422: "Unprocessable Entity",
+  429: "Too Many Requests",
+  500: "Internal Server Error",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+]
+
+fn http_reason_phrase(status: Int): String {
+  http_reasons.get(status) ?? "OK"
+}
+
+fn decode_chunked(data: Bytes): Bytes | TlsError {
+  out = Buf.new()
+  pos = 0
+  while pos < data.size {
+    // Find CRLF ending chunk-size line
+    eol = -1
+    i = pos
+    while i + 1 < data.size {
+      if data[i] == 13 && data[i + 1] == 10 {
+        eol = i
+        break
+      }
+      i += 1
+    }
+    if eol < 0 {
+      return TlsError { msg: "malformed chunked encoding: missing size CRLF" }
+    }
+    size_line = (String.from_utf8(data[pos..eol]) ?? "").strip()
+    if semi = size_line.index_of(";") {
+      size_line = size_line[..semi].strip()
+    }
+    chunk_len = size_line.to_i(16) ?? -1
+    if chunk_len < 0 {
+      return TlsError { msg: "malformed chunked encoding: invalid chunk size '${size_line}'" }
+    }
+    pos = eol + 2
+    if chunk_len == 0 {
+      return out.to_s().bytes
+    }
+    if pos + chunk_len + 2 > data.size {
+      return TlsError { msg: "malformed chunked encoding: truncated chunk" }
+    }
+    out.push_bytes(data[pos..(pos + chunk_len)])
+    if data[pos + chunk_len] != 13 || data[pos + chunk_len + 1] != 10 {
+      return TlsError { msg: "malformed chunked encoding: missing chunk trailing CRLF" }
+    }
+    pos += chunk_len + 2
+  }
+  TlsError { msg: "malformed chunked encoding: missing terminating 0 chunk" }
+}
+
 pub struct HttpsResponse {
   pub status: Int
   pub headers: Hash(String, String)
@@ -207,6 +325,10 @@ pub struct HttpsResponse {
 
   pub fn body_text: String? {
     String.from_utf8(self.body)
+  }
+
+  pub fn header(name: String): String? {
+    lookup_header(self.headers, name)
   }
 }
 
@@ -218,6 +340,10 @@ pub struct HttpsRequest {
 
   pub fn body_text: String? {
     String.from_utf8(self.body)
+  }
+
+  pub fn header(name: String): String? {
+    lookup_header(self.headers, name)
   }
 }
 
@@ -305,12 +431,19 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
         return TlsError { msg: "invalid HTTP status line: ${lines[0]}" }
       }
       hs: Hash(String, String) = [:]
+      is_chunked = false
       for i in 1..lines.size {
         if col = lines[i].index_of(":") {
-          hs[lines[i][..col].strip()] = lines[i][(col + 1)..].strip()
+          k = lines[i][..col].strip()
+          v = lines[i][(col + 1)..].strip()
+          hs[k] = v
+          if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lower().contains("chunked") {
+            is_chunked = true
+          }
         }
       }
-      return HttpsResponse { status: status, headers: hs, body: resp_body }
+      final_body = if is_chunked { decode_chunked(resp_body)? } else { resp_body }
+      return HttpsResponse { status: status, headers: hs, body: final_body }
     }
     return TlsError { msg: "incomplete HTTP response" }
   } else e {
@@ -351,6 +484,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply): TlsE
   path = if req_parts.size >= 2 { req_parts[1] } else { "/" }
   hs: Hash(String, String) = [:]
   content_len = 0
+  is_chunked = false
   for i in 1..lines.size {
     if col = lines[i].index_of(":") {
       k = lines[i][..col].strip()
@@ -358,6 +492,8 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply): TlsE
       hs[k] = v
       if k.eq_ignore_ascii_case("content-length") {
         content_len = v.to_i() ?? 0
+      } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lower().contains("chunked") {
+        is_chunked = true
       }
     }
   }
@@ -365,22 +501,40 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply): TlsE
   if hend + 4 < all.size {
     body_buf.push_bytes(all[(hend + 4)..])
   }
-  while body_buf.size < content_len {
-    chunk = conn.read(4096)?
-    if chunk.size == 0 {
-      break
+  final_req_body = "".bytes
+  if is_chunked {
+    while body_buf.size < 4194304 {
+      cur_b = body_buf.to_s().bytes
+      if decoded = decode_chunked(cur_b) {
+        final_req_body = decoded
+        break
+      }
+      chunk = conn.read(4096)?
+      if chunk.size == 0 {
+        return TlsError { msg: "incomplete chunked HTTP request" }
+      }
+      body_buf.push_bytes(chunk)
     }
-    body_buf.push_bytes(chunk)
+  } else {
+    while body_buf.size < content_len {
+      chunk = conn.read(4096)?
+      if chunk.size == 0 {
+        break
+      }
+      body_buf.push_bytes(chunk)
+    }
+    final_req_body = body_buf.to_s().bytes
   }
   req = HttpsRequest {
     method: method,
     path: path,
     headers: hs,
-    body: body_buf.to_s().bytes,
+    body: final_req_body,
   }
   reply = handler(req)
   out = Buf.new()
-  out.push_str("HTTP/1.1 ${reply.status} OK\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.size}\r\nConnection: close\r\n\r\n")
+  reason = http_reason_phrase(reply.status)
+  out.push_str("HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.size}\r\nConnection: close\r\n\r\n")
   out.push_bytes(reply.body)
   _ = conn.write(out.to_s().bytes)?
   nil
@@ -413,11 +567,12 @@ pub class WssConn {
       return TlsError { msg: "wss frame too large" }
     }
     if self.is_client {
-      // Mask key (RFC 6455 client-to-server masking)
-      m0 = 0x37
-      m1 = 0xfa
-      m2 = 0x21
-      m3 = 0x3d
+      // Cryptographically random 4-byte mask key (RFC 6455 client-to-server masking)
+      mk = random.bytes(4)
+      m0 = mk[0]
+      m1 = mk[1]
+      m2 = mk[2]
+      m3 = mk[3]
       frame.push_byte(m0)
       frame.push_byte(m1)
       frame.push_byte(m2)
@@ -478,14 +633,29 @@ pub class WssConn {
 pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): WssConn | TlsError {
   u = parse_url(url, 443)?
   conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
-  key = "dGhlIHNhbXBsZSBub25jZQ=="
+  key = random.bytes(16).to_base64()
+  expected_accept = ssl_rt.avant_ssl_ws_accept_key(key)
   req = "GET ${u.path} HTTP/1.1\r\nHost: ${u.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
   _ = conn.write_str(req)?
   resp = conn.read(4096)?
   resp_str = String.from_utf8(resp) ?? ""
-  if !resp_str.contains("101") {
+  lines = resp_str.split("\r\n")
+  if lines.size == 0 || !lines[0].contains(" 101 ") {
     conn.close()
     return TlsError { msg: "wss upgrade failed: ${resp_str}" }
+  }
+  got_accept = ""
+  for i in 1..lines.size {
+    if col = lines[i].index_of(":") {
+      k = lines[i][..col].strip()
+      if k.eq_ignore_ascii_case("sec-websocket-accept") {
+        got_accept = lines[i][(col + 1)..].strip()
+      }
+    }
+  }
+  if got_accept != expected_accept {
+    conn.close()
+    return TlsError { msg: "wss invalid Sec-WebSocket-Accept: got '${got_accept}', expected '${expected_accept}'" }
   }
   WssConn.new(conn, true)
 }
@@ -493,10 +663,25 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
 pub fn accept_wss(conn: Conn): WssConn | TlsError {
   req = conn.read(4096)?
   req_str = String.from_utf8(req) ?? ""
-  if !req_str.contains("Upgrade: websocket") && !req_str.contains("upgrade: websocket") {
-    return TlsError { msg: "not a websocket upgrade request" }
+  lines = req_str.split("\r\n")
+  has_upgrade = false
+  client_key = ""
+  for i in 1..lines.size {
+    if col = lines[i].index_of(":") {
+      k = lines[i][..col].strip()
+      v = lines[i][(col + 1)..].strip()
+      if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+        has_upgrade = true
+      } else if k.eq_ignore_ascii_case("sec-websocket-key") {
+        client_key = v
+      }
+    }
   }
-  resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+  if !has_upgrade || client_key.size == 0 {
+    return TlsError { msg: "not a valid websocket upgrade request" }
+  }
+  accept = ssl_rt.avant_ssl_ws_accept_key(client_key)
+  resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
   _ = conn.write_str(resp)?
   WssConn.new(conn, false)
 }

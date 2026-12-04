@@ -1,0 +1,194 @@
+// Report-only intraprocedural escape analysis for MIR allocation sites.
+// Enabled only when AVANT_ESCAPE_REPORT=1 is set in the environment so
+// normal compilation does zero extra work.
+//
+// Each allocation local (_i assigned by an `alloc` external call) is
+// classified on a 3-point lattice:
+//   0 = no-escape     (never returned, never stored through a deref/global,
+//                      never passed to any call)
+//   1 = arg-escape    (passed to a direct call, not returned or stored out)
+//   2 = global-escape (returned via _0, stored through a deref/heap/global,
+//                      passed to an indirect call, or flows into any global-
+//                      escaping local)
+
+import std.process
+import mir.types
+import mir.ir
+import mir.runtime
+
+const esc_none = 0
+const esc_arg = 1
+const esc_global = 2
+
+fn esc_op_local(op: MOperand): Int {
+  if p = op.place {
+    if p.frame_local() {
+      return p.local
+    }
+  }
+  -1
+}
+
+fn esc_collect_rv_locals(rv: MRvalue, out: Array(Int)) {
+  if a = rv.a {
+    l = esc_op_local(a)
+    if l >= 0 {
+      out.push(l)
+    }
+  }
+  if b = rv.b {
+    l = esc_op_local(b)
+    if l >= 0 {
+      out.push(l)
+    }
+  }
+  if p = rv.place, p.frame_local() {
+    out.push(p.local)
+  }
+  for op in rv.ops {
+    l = esc_op_local(op)
+    if l >= 0 {
+      out.push(l)
+    }
+  }
+}
+
+fn esc_is_alloc(m: MModule, st: MStmt): Bool {
+  if st.kind == msk_call && st.dest >= 0 {
+    if _ = st.indirect {
+      return false
+    }
+    if x = m.ext(st.callee) {
+      return x.alloc
+    }
+    if st.callee.ends_with(".new") {
+      return true
+    }
+  }
+  false
+}
+
+fn esc_label(state: Int): String {
+  if state == esc_none {
+    return "no-escape"
+  }
+  if state == esc_arg {
+    return "arg-escape"
+  }
+  "global-escape"
+}
+
+fn esc_analyze_func(m: MModule, f: MFunc, counts: Array(Int)) {
+  n = f.locals.size
+  if n == 0 {
+    return
+  }
+  // Collect allocation sites in this function.
+  alloc_locals: Array(Int) = []
+  alloc_callees: Array(String) = []
+  for blk in f.blocks {
+    for st in blk.stmts {
+      if esc_is_alloc(m, st) {
+        alloc_locals.push(st.dest)
+        alloc_callees.push(st.callee)
+      }
+    }
+  }
+  if alloc_locals.size == 0 {
+    return
+  }
+
+  // state[i]: 0 = no-escape, 1 = arg-escape, 2 = global-escape.
+  // Local 0 is the function's return slot, so anything flowing into _0 escapes globally.
+  state = Array(Int).new(n, esc_none)
+  state[0] = esc_global
+
+  // Flow edges: src -> dst means src's escape state is at least dst's.
+  edge_src: Array(Int) = []
+  edge_dst: Array(Int) = []
+
+  for blk in f.blocks {
+    for st in blk.stmts {
+      if st.kind == msk_assign {
+        if p = st.place, rv = st.rv {
+          srcs: Array(Int) = []
+          esc_collect_rv_locals(rv, srcs)
+          if !p.frame_local() {
+            // Storing through a deref (into a heap object field or array buffer):
+            // the stored value escapes globally unless it is a pure scalar.
+            for s in srcs {
+              if state[s] < esc_global {
+                state[s] = esc_global
+              }
+            }
+          } else {
+            // Storing into a frame-local (or its field): propagate escape from dst to src.
+            dst = p.local
+            for s in srcs {
+              if s != dst {
+                edge_src.push(s)
+                edge_dst.push(dst)
+              }
+            }
+          }
+        }
+      } else if st.kind == msk_call {
+        is_indirect = if _ = st.indirect { true } else { false }
+        for arg in st.args {
+          l = esc_op_local(arg)
+          if l >= 0 {
+            if is_indirect {
+              if state[l] < esc_global {
+                state[l] = esc_global
+              }
+            } else {
+              if state[l] < esc_arg {
+                state[l] = esc_arg
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Propagate escape states to fixpoint along frame-local flow edges.
+  changed = true
+  while changed {
+    changed = false
+    for i in 0..edge_src.size {
+      s = edge_src[i]
+      d = edge_dst[i]
+      if state[s] < state[d] {
+        state[s] = state[d]
+        changed = true
+      }
+    }
+  }
+
+  for i in 0..alloc_locals.size {
+    loc_id = alloc_locals[i]
+    st_val = state[loc_id]
+    counts[0] += 1
+    if st_val == esc_none {
+      counts[1] += 1
+    } else if st_val == esc_arg {
+      counts[2] += 1
+    } else {
+      counts[3] += 1
+    }
+    eputs("escape: ${f.symbol} _${loc_id} ${alloc_callees[i]} ${esc_label(st_val)}")
+  }
+}
+
+pub fn mir_escape_report(m: MModule) {
+  if (process.env("AVANT_ESCAPE_REPORT") ?? "") != "1" {
+    return
+  }
+  // [total, no-escape, arg-escape, global-escape]
+  counts = [0, 0, 0, 0]
+  for f in m.funcs {
+    esc_analyze_func(m, f, counts)
+  }
+  eputs("escape summary: total=${counts[0]} no-escape=${counts[1]} arg-escape=${counts[2]} global-escape=${counts[3]}")
+}

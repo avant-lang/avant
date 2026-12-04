@@ -952,6 +952,11 @@ void avant_regex_failed(avant_int op) {
   re_trap(names[op >= 0 && op < 4 ? op : 0], g_re_match_err);
 }
 
+void avant_regex_failed_at(avant_int op, int32_t site) {
+  avant_trap_set_site(site);
+  avant_regex_failed(op);
+}
+
 /* Packed (lo, hi) of pair i of the match at or after `from`,
  * recomputed without allocating. This is the path for groups beyond
  * the ones a Match value carries inline. */

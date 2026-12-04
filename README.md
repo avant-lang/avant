@@ -158,6 +158,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [hash operations](#hash-operations)
   - [key and value types](#key-and-value-types)
 - [Sets](#sets)
+- [Tuples](#tuples)
 - [Structs and classes](#structs-and-classes):
   - [struct or class](#struct-or-class)
   - [structs](#structs)
@@ -826,6 +827,7 @@ fn main {
 
 - A range is only a `for` form: it is not a value you can store. There is no `...`: it is refused with a message naming `..` and `..=` (in Ruby and Crystal `...` excludes its end, so a port would otherwise be off by one).
 - `for k, v in h` walks a hash's keys with their values, `for k in h.keys()` its keys and `for v in h.values()` its values, in the order the keys were inserted, reading the table in place (no array is made); `for v in s` walks a `Set` the same way. What a walk allows the body to change is in [Hash operations](#hash-operations).
+- A `for` loop variable or block/lambda parameter is scoped to its own loop or block and may safely reuse a name already in scope (including nested `for i in ...` loops or `for x in x`): the outer variable keeps its value untouched after the loop or block ends.
 - Arrays and hashes also have `each` ([Array operations](#array-operations), [Hash operations](#hash-operations)).
 
 **More forms.** A position beside the element, a step, bytes, and any type with `next`:
@@ -995,7 +997,7 @@ fn main {
 
 ### Defer
 
-`defer { ... }` runs its block on every way out of the block that holds it: its end, `return`, `?`, `break` and `continue`. A release written once, beside what it releases, then holds on every path:
+`defer { ... }` and single-expression `defer expr` run on every way out of the block that holds them: its end, `return`, `?`, `break` and `continue`. Single-expression `defer expr` (such as `defer stmt.close()` or `defer conn.close()`) implicitly discards any returned value or error while still refusing escaping `?`, `return`, `break`, or `continue`. A release written once, beside what it releases, then holds on every path:
 
 ```avant
 fn total(name: String, xs: Array(Int)): Int {
@@ -1160,7 +1162,7 @@ fn main {
 
 - `x?` compiles only in a function whose result can carry the `nil` (here `Int?`); otherwise the error says what would be returned and where it cannot go.
 - `x.expect("why")` traps on `nil` (`avant runtime: why at main.av:7:12`, status 1; in a spawned block it ends the task: [When a task traps](#when-a-task-traps)), its message evaluated only then. It opens only an optional, not a result that can fail.
-- There is no `?.`, no `!` or `!!`, and no `x == nil`. To test absence without the value: `if _ = x { ... } else { ... }`.
+- **Optional chaining `?.`**: `a?.field`, `a?.method(args)`, `a?.[i]`, and `a?.0` work on `T?` only, short-circuiting to `nil` when the receiver is `nil` and flattening nested optionals (`(T?)?` becomes `T?`). Pair with `??` for defaults (`user?.name ?? "guest"`). There is no `!` or `!!`, and no `x == nil`; to test absence without the value, write `if _ = x { ... } else { ... }`.
 
 ### Unions
 
@@ -2023,6 +2025,37 @@ fn main {
 - An array literal passed to a `Set` parameter is that set (`count([1, 2, 2])` with `fn count(s: Set(Int))`); where an overload takes an `Array` in that place, the literal is the array.
 - Not built yet: union, intersection and difference (a loop over `for` does them).
 
+## Tuples
+
+Lightweight structural value tuples `(A, B)` through arity 8 pack multiple values without declaring a named `struct`:
+
+```avant
+fn divmod(a: Int, b: Int): (Int, Int) {
+  (a / b, a % b)
+}
+
+fn main {
+  q, r = divmod(17, 5)
+  puts("${q} ${r}")
+  pair = ("age", 42)
+  puts("${pair.0}=${pair.1}")
+  for (k, v) in [("x", 1), ("y", 2)] {
+    puts("${k}:${v}")
+  }
+}
+```
+
+<!-- check: output -->
+```text
+3 2
+age=42
+x:1
+y:2
+```
+
+- Tuples are value types (copied on assignment, structural `==`/`!=`, usable as `Hash` keys, `const`, and across `Channel` / `spawn` when their elements are shareable).
+- Index elements with `.0`, `.1`, … (and nested `.0.1`), optional-chain with `opt?.0`, or destructure with `a, b = expr`, `(a, b) = expr`, `_, b = expr`, and `for (a, b) in pairs`.
+
 ## Structs and classes
 
 A `struct` is a value, copied when assigned or passed; a `class` is a reference to one shared object.
@@ -2763,7 +2796,7 @@ fn main {
 
 <!-- check: stderr -->
 ```text
-avant runtime: index 5 out of bounds (size 3) in main (main.av:1:1)
+avant runtime: index 5 out of bounds (size 3) in main (main.av:5:10)
 ```
 
 The line, written after stdout is flushed, is `avant runtime: WHAT` and where:
@@ -5200,7 +5233,7 @@ Both timeouts use the monotonic clock. An unclosed connection keeps its thread u
 
 #### TLS client and server
 
-Start with `tls.connect(host, port)` for a verified TLS client (uses the system CA bundle and SNI by default, or pass `ca_file:` for a custom CA / `insecure: true` for local testing) and `tls.listen(port, cert_path, key_path)` for a TLS server:
+Start with `tls.connect(host, port)` for a verified TLS client (uses the system CA bundle, SNI, and DNS/IP SAN verification by default, or pass `ca_file:` for a custom CA / `insecure: true` for local testing) and `tls.listen(port, cert_path, key_path)` for a TLS server. Connections support `read(max)`, non-allocating `read_into(buf, max)`, `read_all()`, `read_exact(n)`, `write(bytes)`, `write_str(s)`, `set_read_timeout(ms)`, `set_write_timeout(ms)`, and `close()`; HTTPS helpers automatically decode `Transfer-Encoding: chunked` and provide case-insensitive `header(name)`, and WSS clients generate random keys/masks and verify `Sec-WebSocket-Accept`:
 
 <!-- check: compile -->
 ```avant
@@ -5348,6 +5381,7 @@ fn main {
 | Method | Parameters / Result | Note |
 | --- | --- | --- |
 | `stmt.bind_null(i)`, `bind_int(i, v)`, `bind_float(i, v)`, `bind_text(i, v)`, `bind_blob(i, v)` | 1-based parameter index `i`, value; returns `SqliteError?` | binds SQL `NULL`, 64-bit `INTEGER`, `REAL`, `TEXT`, or `BLOB` (`Bytes`) |
+| `stmt.bind_param_index(name)`, `stmt.col_index(name)` | `Int?` | look up 1-based named parameter index (e.g. `":id"`, `"@name"`) or 0-based result column index; `nil` if absent |
 | `stmt.step()` | `Bool \| SqliteError` | `true` when a row is ready, `false` when done |
 | `stmt.reset()` | `SqliteError?` | resets a prepared statement to re-bind and execute again in a loop |
 | `stmt.column_count()`, `column_name(c)`, `is_null(c)` | 0-based column index `c` | inspect result columns |
@@ -6001,13 +6035,12 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 | Missing | Status | Today |
 | --- | --- | --- |
 | `parallel { }` as a statement, with no receiver | decided | `.parallel` on an array |
-| Positions in traps raised inside runtime functions | planned | the message names the operation and its values |
 | Platforms other than Linux x86-64 with glibc (musl, ARM, macOS, Windows) | not started | |
 | Editor tooling (a language server) | not started | `avant format`, and compile errors with positions |
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.55.0 `--release --cpu=v3` on 2026-12-03 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.56.0 `--release --cpu=v3` on 2026-12-04 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6015,18 +6048,18 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.315** | 27.3 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.62× | 0.84× | 1.69× |
-| C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.84× | 1.76× |
-| Rust | 137.709 | 29.3 MB | 1.61× | 1.07× | 1.72× |
-| Crystal | 194.527 | 65.2 MB | 2.28× | 2.39× | 2.60× |
-| Go | 311.401 | 62.8 MB | 3.65× | 2.30× | 3.17× |
+| Avant | **85.459** | 27.3 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.61× | 0.84× | 1.69× |
+| C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.84× | 1.75× |
+| Rust | 137.709 | 29.3 MB | 1.61× | 1.07× | 1.71× |
+| Crystal | 194.527 | 65.2 MB | 2.28× | 2.39× | 2.59× |
+| Go | 311.401 | 62.8 MB | 3.64× | 2.30× | 3.16× |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 350,269 | 3.9 MB | **4,190,694** | 4.2 MB |
+| Avant (`std.http`) | 349,287 | 3.8 MB | **4,165,927** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6039,7 +6072,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 84,150 | 4.7 MB |
+| Avant (`std.http`) | 82,733 | 4.7 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6047,11 +6080,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-03, release 0.55.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-04, release 0.56.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.7** | 5.07 | 183 | **0.469** | **16.9** | 34.4 | 139 | **0.497** | 85.8 |
+| Avant | **39.8** | 5.06 | 206 | **0.459** | **16.9** | 34.5 | 139 | **0.522** | 85.7 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
@@ -6076,8 +6109,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-12-03, release 0.55.0, median of 5 rounds): fastest on 31 of 50 tasks, the median task 0.92× the best's time, no task beyond 1.5× in time (max 1.41×); allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-12-03, release 0.55.0): the most pipelined requests a second of the eight servers (**4,190,694 req/s** at 4.2 MB), at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo **84,150 msg/s** (0.95× Rust's thread-per-connection server and 1.17× h2o's; [HTTP and WebSocket servers](#http-servers)).
+- **LangArena** (2026-12-04, release 0.56.0, median of 5 rounds): fastest on 32 of 50 tasks, the median task 1.00× the best's time, no task beyond 1.5× in time (max 1.41×); allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
+- **HTTP** (2026-12-04, release 0.56.0): the most pipelined requests a second of the eight servers (**4,165,927 req/s** at 4.2 MB), at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo **82,733 msg/s** (0.93× Rust's thread-per-connection server and 1.15× h2o's; [HTTP and WebSocket servers](#http-servers)).
 - **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.

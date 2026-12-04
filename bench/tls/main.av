@@ -14,12 +14,14 @@ fn run_bench(cert: String, key: String): tls.TlsError? {
   h = spawn {
     got = 0
     if c = tls.connect("127.0.0.1", port, false, cert) {
+      rbuf = Buf.new(65536)
       while got < total_bytes {
-        if b = c.read(65536) {
-          if b.size == 0 {
+        rbuf.clear()
+        if n = c.read_into(rbuf, 65536) {
+          if n == 0 {
             break
           }
-          got += b.size
+          got += n
         } else {
           break
         }

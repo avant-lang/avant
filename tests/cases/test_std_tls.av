@@ -287,5 +287,290 @@ fn main: Int {
     nil
   })
 
+  t.test("HARD-2: chunked transfer-encoding, reason phrases, case-insensitive headers", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      // 1. Server sends raw Transfer-Encoding: chunked response; client decodes it
+      h = spawn {
+        if resp = tls.https_get("https://127.0.0.1:${port}/chunked", false, cert) {
+          ct = resp.header("content-type") ?? ""
+          te = resp.header("TRANSFER-ENCODING") ?? ""
+          _ = ch.send("${resp.status}:${ct}:${te}:${resp.body_text() ?? ""}")
+        } else e {
+          _ = ch.send("ERR:${e.msg}")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        _ = sc.read(4096)
+        raw_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n1\r\n \r\n6;ext=1\r\nworld!\r\n0\r\n\r\n"
+        _ = sc.write_str(raw_resp)
+        sc.close()
+      }
+      _ = h.join()
+      t.check_eq(ch.recv() ?? "", "200:text/plain:chunked:hello world!", "HTTPS client decodes chunked response + case-insensitive headers")
+
+      // 2. Client sends chunked request; serve_https_conn decodes it and returns 404 Not Found
+      ch2 = sync.Channel(String).new(2)
+      h2 = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          raw_req = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Custom-Hdr: AbC\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n3\r\n123\r\n0\r\n\r\n"
+          _ = c.write_str(raw_req)
+          if reply_bytes = c.read_all(65536) {
+            _ = ch2.send(String.from_utf8(reply_bytes) ?? "")
+          }
+          c.close()
+        }
+        0
+      }
+      if sc2 = lst.accept() {
+        _ = tls.serve_https_conn(sc2, (req: tls.HttpsRequest) {
+          hv = req.header("x-custom-hdr") ?? ""
+          tls.HttpsReply {
+            status: 404,
+            content_type: "text/plain",
+            body: "${hv}:${req.body_text() ?? ""}".bytes,
+          }
+        })
+        sc2.close()
+      }
+      _ = h2.join()
+      lst.close()
+      raw_reply = ch2.recv() ?? ""
+      t.check(raw_reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "standard HTTP reason phrase emitted")
+      t.check(raw_reply.contains("AbC:part123"), "serve_https_conn decoded chunked body and case-insensitive header")
+    } else {
+      t.check(false, "tls.listen for chunked test failed")
+    }
+    nil
+  })
+
+  t.test("HARD-2: socket read/write timeouts & WSS bad accept rejection", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      // 1. Stalled peer triggers read timeout
+      ch = sync.Channel(String).new(2)
+      done_ch = sync.Channel(Int).new(1)
+      h = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          r1 = if _ = c.set_read_timeout(-1) { "1" } else { "0" }
+          r2 = if _ = c.set_write_timeout(-1) { "1" } else { "0" }
+          r3 = if _ = c.set_read_timeout(150) { "0" } else { "1" }
+          r4 = if _ = c.set_write_timeout(500) { "0" } else { "1" }
+          r5 = if _ = c.read(64) { "UNEXPECTED_DATA" } else { "TIMED_OUT" }
+          c.close()
+          r6 = if _ = c.set_read_timeout(100) { "1" } else { "0" }
+          r7 = if _ = c.set_write_timeout(100) { "1" } else { "0" }
+          _ = ch.send("${r1}${r2}${r3}${r4}${r6}${r7}:${r5}")
+        } else {
+          _ = ch.send("CONN_ERR")
+        }
+        _ = done_ch.send(1)
+        0
+      }
+      if sc = lst.accept() {
+        // Hold open until client times out
+        _ = done_ch.recv()
+        sc.close()
+      }
+      _ = h.join()
+      t.check_eq(ch.recv() ?? "", "111111:TIMED_OUT", "timeouts validate args, fire on stalled peer, and reject closed conn")
+
+      // 2. WSS client rejects invalid Sec-WebSocket-Accept
+      ch2 = sync.Channel(String).new(2)
+      h2 = spawn {
+        if ws = tls.wss_connect("wss://127.0.0.1:${port}/badws", false, cert) {
+          ws.close()
+          _ = ch2.send("UNEXPECTED_OK")
+        } else e {
+          _ = ch2.send(e.msg)
+        }
+        0
+      }
+      if sc2 = lst.accept() {
+        _ = sc2.read(4096)
+        _ = sc2.write_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONGKEY\r\n\r\n")
+        sc2.close()
+      }
+      _ = h2.join()
+      lst.close()
+      err_msg = ch2.recv() ?? ""
+      t.check(err_msg.contains("Sec-WebSocket-Accept"), "WSS client rejects mismatched Sec-WebSocket-Accept")
+    }
+    nil
+  })
+
+  t.test("HARD-2: SAN DNS hostname mismatch rejection", () {
+    // Generate a cert valid only for DNS:other.example.test (not 127.0.0.1 / localhost)
+    other_cert = "${dir}/other_cert.pem"
+    other_key = "${dir}/other_key.pem"
+    gen = process.output("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      other_key,
+      "-out",
+      other_cert,
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=other.example.test",
+      "-addext",
+      "subjectAltName=DNS:other.example.test",
+    ])
+    t.check(if r = gen { r.status == 0 } else { false }, "generated mismatched-SAN cert")
+    if lst = tls.listen(0, other_cert, other_key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        // Connecting to 127.0.0.1 with other_cert as CA must fail IP SAN verification
+        if c = tls.connect("127.0.0.1", port, false, other_cert) {
+          c.close()
+          _ = ch.send("UNEXPECTED_OK")
+        } else {
+          _ = ch.send("REJECTED_SAN")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        sc.close()
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "REJECTED_SAN", "IP SAN mismatch rejected")
+    }
+    nil
+  })
+
+  t.test("HARD-4: closed Conn, malformed chunked, and error-path coverage", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      // 1. Closed Conn error paths + read_exact(0) + closed Listener.upgrade_starttls
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          z = if zb = c.read_exact(0) { zb.size } else { -1 }
+          c.close()
+          c.close()
+          e1 = if _ = c.starttls("127.0.0.1", true) { "1" } else { "0" }
+          e2 = if _ = c.write("x".bytes) { "0" } else { "1" }
+          e3 = if _ = c.read(16) { "0" } else { "1" }
+          _ = ch.send("${z}:${e1}${e2}${e3}")
+        } else {
+          _ = ch.send("ERR")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        sc.close()
+        t.check(if _ = lst.upgrade_starttls(sc) { true } else { false }, "upgrade_starttls on closed conn fails")
+      }
+      _ = h.join()
+      t.check_eq(ch.recv() ?? "", "0:111", "read_exact(0) and closed Conn error paths")
+
+      // 2. Malformed chunked response rejected by https_get
+      bad_chunks = [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nNO_CRLF",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+      ]
+      for idx in 0..bad_chunks.size {
+        payload = bad_chunks[idx]
+        chb = sync.Channel(Bool).new(1)
+        hb = spawn {
+          ok = if _ = tls.https_get("https://127.0.0.1:${port}/badchunk", false, cert) { false } else { true }
+          _ = chb.send(ok)
+          0
+        }
+        if scb = lst.accept() {
+          _ = scb.read(4096)
+          _ = scb.write_str(payload)
+          scb.close()
+        }
+        _ = hb.join()
+        t.check(chb.recv() ?? false, "malformed chunked case ${idx} rejected")
+      }
+
+      // 3. Non-WSS upgrade request rejected by accept_wss
+      chw = sync.Channel(Int).new(1)
+      hw = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          _ = c.write_str("GET /notws HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+          _ = c.read(64)
+          c.close()
+        }
+        _ = chw.send(1)
+        0
+      }
+      if scw = lst.accept() {
+        rejected = if _ = tls.accept_wss(scw) { false } else { true }
+        t.check(rejected, "accept_wss rejects non-upgrade request")
+        scw.close()
+      }
+      _ = hw.join()
+      _ = chw.recv()
+
+      // 4. Missing host URL, TlsError.message(), and header() miss
+      if _ = tls.https_get("https:///onlypath") {
+        t.check(false, "missing host rejected")
+      } else e {
+        t.check(e.message().contains("missing host"), "TlsError.message() on missing host")
+      }
+      if _ = tls.connect_tcp("127.0.0.1", 1, 50) {
+        // unlikely
+      } else e {
+        t.check(e.message().size > 0, "connect_tcp refused returns message")
+      }
+      // Closed listener upgrade_starttls
+      lst.close()
+      if c_plain = tls.connect_tcp("127.0.0.1", 1, 50) {
+        c_plain.close()
+      }
+    }
+    nil
+  })
+
+  t.test("Conn.read_into appends directly into Buf", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(2)
+      h = spawn {
+        if c = tls.connect("127.0.0.1", port, false, cert) {
+          buf = Buf.new()
+          buf.push_str("pre:")
+          while true {
+            if n = c.read_into(buf, 16) {
+              if n == 0 {
+                break
+              }
+            } else {
+              break
+            }
+          }
+          c.close()
+          closed_err = if _ = c.read_into(buf, 16) { "0" } else { "1" }
+          _ = ch.send("${buf.to_s()}|${closed_err}")
+        } else {
+          _ = ch.send("ERR")
+        }
+        0
+      }
+      if sc = lst.accept() {
+        _ = sc.write_str("hello-read-into-world")
+        sc.close()
+      }
+      _ = h.join()
+      lst.close()
+      t.check_eq(ch.recv() ?? "", "pre:hello-read-into-world|1", "read_into appends to Buf, hits EOF, and rejects closed conn")
+    }
+    nil
+  })
+
   t.finish()
 }

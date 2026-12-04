@@ -1,5 +1,22 @@
 # Avant Language changelog
 
+## 0.56.0 - 2026-12-04
+
+### Added
+
+* Language expressiveness: single-expression `defer expr` with implicit return/error discard (`defer stmt.close()`, `defer conn.close()`), optional chaining `?.` (`a?.field`, `a?.method(args)`, `a?.[i]`, `a?.0`, on `T?` only, with automatic optional flattening), lightweight structural value tuples `(A, B)` through arity 8 with `.0`/`.1` indexing, destructuring (`a, b = expr`, `(a, b) = expr`, `_, b = expr`, `for (k, v) in pairs`), `==`/`!=`, `Hash` keys, and `Channel` support, and safe variable shadowing in `for` loops and block/lambda parameters.
+* Diagnostics: exact per-site `FILE:LINE:COL` reporting on index bounds traps (via a single cold-edge `phi` per function) and sited `_at` wrappers across all 18 previously unsited runtime-function traps.
+* `std.tls`: non-allocating `Conn.read_into(buf: Buf, max: Int = 8192): Int | TlsError`, `Conn.set_read_timeout(ms)` / `Conn.set_write_timeout(ms)` (`SO_RCVTIMEO`/`SO_SNDTIMEO`), `Transfer-Encoding: chunked` decoding in HTTPS client and server, standard HTTP reason phrases, case-insensitive `header(name)` on `HttpsRequest`/`HttpsResponse`, random WSS client keys/masks with `Sec-WebSocket-Accept` verification, DNS vs. IP SAN verification, `ERR_clear_error()` hygiene, and `SIGPIPE` suppression.
+* `std.sqlite`: `Stmt.bind_param_index(name): Int?` and `Stmt.col_index(name): Int?` for named-parameter and column lookups.
+* `std.http`: `mode` permission parameter on `http.listen_unix` and `restart_backoff_ms` / `shutdown_timeout_ms` (with `SIGKILL` escalation) on `http.serve_workers`.
+* Tooling & diagnostics: report-only intraprocedural MIR escape analysis (`AVANT_ESCAPE_REPORT=1`), `runtime/hot.txt` hysteresis updater (`tools/hot-hysteresis.py`: join ≥ 2.5%, leave < 1.5%, median of 3 profiles, append-only order), and multi-thread `sync.Callback(T)` pthread + GC + ThreadSanitizer stress tests (`tests/cases/test_ffi_callback_stress.av`).
+
+### Changed
+
+* GC: exit the tenured-birth phase immediately when a full collection reclaims more than 1/8 of the cycle's peak heap (`runtime/avant_gc_collect.c`).
+* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 85.459 s (32/50 wins, 27.3 MB avg peak RSS, 11.779 s total compile time, -7.0% vs. v0.55.0), HTTP Method A8 349,287 req/s, HTTP Method B (16-pipelined) 4,165,927 req/s, WebSocket echo 82,733 msg/s (4.7 MB peak RSS), Valk GC 0.522 s wall / 0.50 s elapsed (85.7 MB peak RSS, tree churn 139 ms), `std.sqlite` 354 ms (1.12× C), `std.tls` 1095 ms (1.02× C).
+* The compiler is built from v0.55.0.
+
 ## 0.55.0 - 2026-12-03
 
 ### Added

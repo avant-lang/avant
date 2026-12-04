@@ -31,8 +31,11 @@ lib httpc {
   fun avant_http_prefork_stopped: Int
   fun avant_http_fork_worker: Int
   fun avant_http_wait_any(out_status: Ptr(Int32)): Int
+  fun avant_http_wait_any_nowait(out_status: Ptr(Int32)): Int
   fun avant_http_kill_worker(pid: Int, sig: Int): Int
   fun avant_http_exit_worker(code: Int)
+  fun avant_http_sleep_ms(ms: Int32)
+  fun avant_http_chmod_unix(path: String, mode: Int32): Int32
   fun avant_http_port(srv: Ptr(Void)): Int
   fun avant_http_serve(srv: Ptr(Void), state: HttpState, cb: fn(HttpState, Ptr(Void)), ws_cb: fn(HttpState, Ptr(Void)), timer_cb: fn(HttpState, Ptr(Void))): Int
   fun avant_http_add_timer(srv: Ptr(Void), ms: Int)
@@ -1604,10 +1607,14 @@ pub fn listen(port: Int, host: String = "127.0.0.1", max_body: Int = 1048576, lo
 }
 
 // Binds an HTTP/WebSocket server on a Unix domain socket at `path`.
-pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 1048576): Server | HttpError {
+// When `mode > 0` (e.g. `0o600`), sets the socket file permissions via chmod.
+pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 1048576, mode: Int = 0): Server | HttpError {
   handle = httpc.avant_http_listen_unix(path, max_body, max_message)
   if httpc.avant_http_take_status() != 0 {
     return HttpError.new("could not listen on unix:${path}")
+  }
+  if mode > 0 {
+    _ = httpc.avant_http_chmod_unix(path, mode.to_i32())
   }
   state = HttpState.new()
   state.bound_port = 0
@@ -1668,7 +1675,7 @@ pub fn get_unix(socket_path: String, path: String, timeout_ms: Int = 10000, head
 // with SO_REUSEPORT) and exits. The supervisor respawns any worker that
 // exits unexpectedly (up to `max_restarts`, or indefinitely when < 0),
 // and forwards SIGTERM to all workers on SIGTERM/SIGINT.
-pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1): Int {
+pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, restart_backoff_ms: Int = 50, shutdown_timeout_ms: Int = 5000): Int {
   n = if workers < 1 { 1 } else { workers }
   httpc.avant_http_prefork_arm_signals()
   pids: Array(Int) = []
@@ -1688,8 +1695,32 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1): Int
       for p in pids {
         _ = httpc.avant_http_kill_worker(p, 15)
       }
+      waited = 0
+      limit = if shutdown_timeout_ms > 0 { shutdown_timeout_ms } else { 5000 }
       st: Int32 = 0
-      while httpc.avant_http_wait_any(&st) > 0 {
+      while pids.size > 0 && waited < limit {
+        r = httpc.avant_http_wait_any_nowait(&st)
+        if r > 0 {
+          for i, p in pids {
+            if p == r {
+              pids[i] = pids[pids.size - 1]
+              _ = pids.pop()
+              break
+            }
+          }
+        } else if r < 0 {
+          break
+        } else {
+          httpc.avant_http_sleep_ms(10)
+          waited += 10
+        }
+      }
+      if pids.size > 0 {
+        for p in pids {
+          _ = httpc.avant_http_kill_worker(p, 9)
+        }
+        while httpc.avant_http_wait_any(&st) > 0 {
+        }
       }
       return restarts
     }
@@ -1715,6 +1746,13 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1): Int
     }
     if st != 0 && (max_restarts < 0 || restarts < max_restarts) {
       restarts += 1
+      if restart_backoff_ms > 0 {
+        delay = restart_backoff_ms * restarts
+        if delay > 1000 {
+          delay = 1000
+        }
+        httpc.avant_http_sleep_ms(delay.to_i32())
+      }
       npid = httpc.avant_http_fork_worker()
       if npid == 0 {
         worker(slot)

@@ -462,6 +462,44 @@ void avant_http_exit_worker(avant_int code) {
   _exit((int)code);
 }
 
+avant_int avant_http_wait_any_nowait(int32_t *out_status) {
+  int st = 0;
+  pid_t p = waitpid(-1, &st, WNOHANG);
+  if (out_status) {
+    if (p > 0) {
+      if (WIFEXITED(st)) {
+        *out_status = (int32_t)WEXITSTATUS(st);
+      } else if (WIFSIGNALED(st)) {
+        *out_status = -(int32_t)WTERMSIG(st);
+      } else {
+        *out_status = 1;
+      }
+    } else {
+      *out_status = 0;
+    }
+  }
+  return (avant_int)p;
+}
+
+void avant_http_sleep_ms(int32_t ms) {
+  if (ms <= 0) {
+    return;
+  }
+  struct timespec ts;
+  ts.tv_sec = ms / 1000;
+  ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+  nanosleep(&ts, NULL);
+}
+
+#include <sys/stat.h>
+
+int32_t avant_http_chmod_unix(const char *path, int32_t mode) {
+  if (!path || !path[0] || mode <= 0) {
+    return -1;
+  }
+  return chmod(path, (mode_t)mode) == 0 ? 0 : -1;
+}
+
 avant_int avant_http_closer_id(void *srvp) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   return srv ? srv->closer_id : 0;

@@ -3038,3 +3038,11 @@ void avant_value_thaw(void *v, int32_t depth, uint32_t hashes, uint64_t elem_siz
     avant_array_thaw(v, 1, depth > 1 ? sizeof(void *) : elem_size);
   }
 }
+
+/* Sited freeze test for Hash/Set mutations. */
+void avant_hash_frozen_at(void *h, int32_t op, int32_t site) {
+  if (h && __builtin_expect(hash_frozen((const AvantHash *)h) != 0, 0)) {
+    avant_trap_set_site(site);
+    avant_trap_frozen_hash(op);
+  }
+}

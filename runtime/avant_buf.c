@@ -746,3 +746,32 @@ avant_int avant_seq_find_byte(void *hay, int32_t hay_kind, avant_int byte, avant
   c = (char)(unsigned char)byte;
   return seq_search(h, hn, &c, 1, from, mode);
 }
+
+/* Sited wrappers for trappable buf/search operations. */
+/* gc-lint: holds nothing (returns callee result directly). */
+void *avant_buf_slice_at(void *buf, avant_int start, avant_int stop, int32_t site) {
+  avant_trap_set_site(site);
+  void *r = avant_buf_slice(buf, start, stop);
+  avant_trap_clear_site();
+  return r;
+}
+
+void avant_buf_push_fmt_f_at(void *buf, double v, avant_int prec, int32_t site) {
+  avant_trap_set_site(site);
+  avant_buf_push_fmt_f(buf, v, prec);
+  avant_trap_clear_site();
+}
+
+avant_int avant_seq_find_at(void *hay, int32_t hay_kind, void *needle, int32_t needle_kind, avant_int from, int32_t mode, int32_t site) {
+  avant_trap_set_site(site);
+  avant_int r = avant_seq_find(hay, hay_kind, needle, needle_kind, from, mode);
+  avant_trap_clear_site();
+  return r;
+}
+
+avant_int avant_seq_find_byte_at(void *hay, int32_t hay_kind, avant_int byte, avant_int from, int32_t mode, int32_t site) {
+  avant_trap_set_site(site);
+  avant_int r = avant_seq_find_byte(hay, hay_kind, byte, from, mode);
+  avant_trap_clear_site();
+  return r;
+}

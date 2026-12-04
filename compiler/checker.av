@@ -152,6 +152,7 @@ pub class Checker {
   pub fn_lists: Array(Array(Int)) = []
   pub method_lists: Array(Array(Int)) = []
   pub none_named: Array(Int) = []
+  pub shadow_n: Int = 0
   pub cfuns: Array(CFunSig) = []
   pub cfun_index: Hash(String, Int) = Hash(String, Int).new()
   pub lib_names: Hash(String, Int) = Hash(String, Int).new()
@@ -972,7 +973,15 @@ pub class Checker {
     self.facts = inner
     self.try_in = defer_context()
     self.loop_depth = 0
-    check_block(stmt.body, t_void(), false)
+    if stmt.defer_expr && stmt.body.size == 1 {
+      self.push_scope()
+      if e = stmt.body[0].expr {
+        _ = check_expr(e)
+      }
+      self.pop_scope()
+    } else {
+      check_block(stmt.body, t_void(), false)
+    }
     self.try_in = saved_try
     self.loop_depth = saved_loops
     self.facts = outer
@@ -1728,6 +1737,12 @@ pub class Checker {
     if cond = el.cond {
       got = check_expr(cond)
       if el.bind.size > 0 {
+        if el.opt_chain {
+          if !(got.is_union() && got.members.size == 2 && got.includes_nil()) {
+            fail(el.loc, "optional chaining `?.` requires an optional (T?), got ${got.show()}")
+            return
+          }
+        }
         success = if_assign_success(got, cond.loc)
         if el.loop_head && el.else_bind.size == 0 && !self.has_err() {
           loop_drops_error(got, cond.loc)
@@ -7647,6 +7662,12 @@ pub class Checker {
     check_cond_element(stmt)
     t1 = check_value_branch(stmt.then_body, has_want, want)
     self.pop_scope()
+    if stmt.opt_chain {
+      if a = t1, a.is_void() {
+        stmt.else_body = [stmt_expr(stmt.loc, Expr.new(ex_void, stmt.loc))]
+        return t_void()
+      }
+    }
     t2: Ty? = nil
     if stmt.else_bind.size > 0 {
       if fty = check_else_bind(stmt) {

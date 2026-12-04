@@ -1,0 +1,59 @@
+import std.testing
+import std.fs
+import std.process
+
+fn main {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-b"
+  dir = "/tmp/avant_test_escape_report"
+  _ = process.output("mkdir", ["-p", dir])
+  src = "${dir}/fixture.av"
+  out_bin = "${dir}/fixture"
+
+  fixture = "class Plain {\n" +
+  "  pub v: Int = 5\n" +
+  "}\n" +
+  "class Box {\n" +
+  "  pub v: Int = 0\n" +
+  "  fn initialize(self.v) {}\n" +
+  "}\n" +
+  "fn read_box(b: Box): Int {\n" +
+  "  b.v\n" +
+  "}\n" +
+  "fn pure_local: Int {\n" +
+  "  p = Plain.new()\n" +
+  "  p.v + 1\n" +
+  "}\n" +
+  "fn passed_to_call: Int {\n" +
+  "  b = Box.new(9)\n" +
+  "  read_box(b)\n" +
+  "}\n" +
+  "fn returned_box: Box {\n" +
+  "  Box.new(42)\n" +
+  "}\n" +
+  "fn main {\n" +
+  "  puts(pure_local() + passed_to_call() + returned_box().v)\n" +
+  "}\n"
+
+  _ = fs.write(src, fixture)
+  if r = process.output("sh", ["-c", "AVANT_ESCAPE_REPORT=1 \"${compiler}\" compile \"${src}\" \"${out_bin}\""]) {
+    t.check_eq(r.status, 0, "fixture compiles with AVANT_ESCAPE_REPORT=1")
+    t.check(r.stderr.contains("escape summary:"), "prints escape summary")
+    t.check(r.stderr.contains("pure_local") && r.stderr.contains("no-escape"), "classifies pure local Plain.new() as no-escape")
+    t.check(r.stderr.contains("passed_to_call") && r.stderr.contains("arg-escape"), "classifies call-passed box as arg-escape")
+    t.check(r.stderr.contains("returned_box") && r.stderr.contains("global-escape"), "classifies returned box as global-escape")
+  } else {
+    t.check(false, "process.output failed for escape report")
+  }
+
+  // Verify default build (without AVANT_ESCAPE_REPORT=1) prints no escape lines.
+  if r2 = process.output(compiler, ["compile", src, out_bin]) {
+    t.check_eq(r2.status, 0, "fixture compiles silently by default")
+    t.check(!r2.stderr.contains("escape summary:"), "no escape output when env var is unset")
+  } else {
+    t.check(false, "process.output failed for default compile")
+  }
+
+  _ = process.output("rm", ["-rf", dir])
+  t.finish()
+}
