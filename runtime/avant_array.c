@@ -505,7 +505,7 @@ void *avant_array_push_slot(void *arr, uint64_t elem_size, uint32_t buf_type_id)
   if (a->buf && a->size < arr_cap_word(a)) {
     slot = (uint8_t *)a->buf + (size_t)a->size * (size_t)elem_size;
     a->size += 1;
-    if (a->buf) {
+    if (buf_type_id != AVANT_TYPE_BYTES && a->buf) {
       avant_barrier_slot_young(a->buf, slot);
     }
     return slot;
@@ -521,7 +521,7 @@ void *avant_array_push_slot(void *arr, uint64_t elem_size, uint32_t buf_type_id)
     }
     slot = (uint8_t *)a->buf + (size_t)a->size * (size_t)elem_size;
     a->size += 1;
-    if (a->buf) {
+    if (buf_type_id != AVANT_TYPE_BYTES && a->buf) {
       avant_barrier_slot_young(a->buf, slot);
     }
   }
