@@ -6109,8 +6109,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-12-03, release 0.55.0, median of 5 rounds): fastest on 31 of 50 tasks, the median task 0.92× the best's time, no task beyond 1.5× in time (max 1.41×); allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-12-03, release 0.55.0): the most pipelined requests a second of the eight servers (**4,190,694 req/s** at 4.2 MB), at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo **84,150 msg/s** (0.95× Rust's thread-per-connection server and 1.17× h2o's; [HTTP and WebSocket servers](#http-servers)).
+- **LangArena** (2026-12-04, release 0.56.0, median of 5 rounds): fastest on 32 of 50 tasks, the median task 1.00× the best's time, no task beyond 1.5× in time (max 1.41×); allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
+- **HTTP** (2026-12-04, release 0.56.0): the most pipelined requests a second of the eight servers (**4,165,927 req/s** at 4.2 MB), at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo **82,733 msg/s** (0.93× Rust's thread-per-connection server and 1.15× h2o's; [HTTP and WebSocket servers](#http-servers)).
 - **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.
