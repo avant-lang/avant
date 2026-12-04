@@ -17,92 +17,92 @@ Each table names its machine and day (all on a server, AMD EPYC 7351P, with boos
 
 ## LangArena
 
-[LangArena](https://github.com/kostya/LangArena) runs the same tasks in many languages. Seconds, lower is better; **bold** is the best of the five. Each task is one process: wall-clock time and peak memory (`ru_maxrss`, and the exact peak beside it, below). The server: AMD EPYC 7351P (Zen 1, 16 cores, 32 threads), boost off at a fixed 2.4 GHz, governor `performance`. Avant: 2026-12-04, release 0.57.0, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` (total compile time 11.770 s across all 50 tasks), all 50 checksums correct; the others: 2026-11-14 (with their exact peaks measured on 2026-12-02).
+[LangArena](https://github.com/kostya/LangArena) runs the same tasks in many languages. Seconds, lower is better; **bold** is the best of the five. Each task is one process: wall-clock time and peak memory (`ru_maxrss`, and the exact peak beside it, below). The server: AMD EPYC 7351P (Zen 1, 16 cores, 32 threads), boost off at a fixed 2.4 GHz, governor `performance`. Avant: 2026-12-04, release 0.58.0, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` (total compile time 11.811 s across all 50 tasks), all 50 checksums correct; the others: 2026-11-14 (with their exact peaks measured on 2026-12-02).
 
 | Language | 50 tasks (s) | Average peak memory (`ru_maxrss`) | Average peak memory (exact) | time × Avant | peak memory × Avant (`ru_maxrss`) | peak memory × Avant (exact) | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.232** | 27.3 MB | 27.7 MB | 1.00× | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 23.2 MB | 1.61× | 0.84× | 0.84× | 1.69× |
-| C (GCC) | 143.231 | 23.0 MB | **23.1 MB** | 1.68× | 0.84× | 0.83× | 1.75× |
-| Rust | 137.709 | 29.3 MB | 29.6 MB | 1.61× | 1.07× | 1.07× | 1.71× |
-| Crystal | 194.527 | 65.2 MB | 65.5 MB | 2.28× | 2.39× | 2.36× | 2.59× |
-| Go | 311.401 | 62.8 MB | 65.1 MB | 3.64× | 2.30× | 2.35× | 3.16× |
+| Avant | **82.909** | 26.7 MB | 27.1 MB | 1.00× | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 23.2 MB | 1.66× | 0.86× | 0.86× | 2.11× |
+| C (GCC) | 143.231 | 23.0 MB | **23.1 MB** | 1.73× | 0.86× | 0.85× | 1.75× |
+| Rust | 137.709 | 29.3 MB | 29.6 MB | 1.66× | 1.10× | 1.09× | 1.70× |
+| Crystal | 194.527 | 65.2 MB | 65.5 MB | 2.35× | 2.44× | 2.42× | 3.27× |
+| Go | 311.401 | 62.8 MB | 65.1 MB | 3.76× | 2.35× | 2.40× | 3.76× |
 
 The geometric-mean column is the mean over the 50 tasks of each task's time over Avant's, so every task weighs alike; the total is dominated by the longest tasks.
 
-**Against release 0.56.0, on the same machine and by the same method:** total wall time improved slightly (85.459 s → 85.232 s, -0.27%) with average peak RSS unchanged at 27.3 MB (27.31 MB) and total compile time across all 50 tasks unchanged at 11.770 s, while delivering compiler soundness fixes, runtime/networking/SQLite/TLS hardening, default `%rbp` trap backtraces, `std.net`, `std.path`, `std.log`, `sync.AtomicInt`/`AtomicBool`, binary endianness primitives, PBKDF2-HMAC-SHA256, gzip, and uniform `Void | ErrType` error contracts.
+**Against release 0.57.0, on the same machine and by the same method:** total wall time dropped by **-2.323 s (-2.73%, 85.232 s → 82.909 s)** and average peak RSS dropped by **-0.58 MB (-2.12%, 27.31 MB → 26.73 MB)** with total compile time flat at 11.811 s, wins rose from 32 to **33 / 50**, and the median task improved to **0.90×** the best non-Avant language (1.00× the best of five, max 1.41×). Key per-task gains: `Etc::Sieve` 2.670 s → 1.712 s (-35.9%, beating C), `Sort::Merge` 3.321 s → 2.453 s (-26.1%), `Compress::BWTEncode` 1.337 s → 0.997 s (-25.4%), `Etc::Words` 1.592 s → 1.344 s (-15.6%), `Calculator::Interpreter` 1.613 s → 1.479 s (-8.3%), `Json::ParseDom` RSS 14.1 MB → 8.1 MB (-42.6%), `Matmul::T8` RSS 46.4 MB → 41.4 MB (-10.8%), and `Compress::LZWEncode` RSS 10.8 MB → 9.8 MB (-9.3%). All 52 held-out second-half tasks (plus pure twin, 53/53) also passed with exact checksums (98.537 s total wall, 47.51 MB avg peak RSS).
 
 **Read the total task by task**: ten rows call a library (†), C's two A* rows are not the references' algorithm (‡), and two rows carry collection hints ([Reading these numbers](#reading-these-numbers)).
 
 | Task | Avant | C | Rust | Crystal | Go |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Binarytrees::Obj` | **1.097** | 6.487 | 6.849 | 2.925 | 6.155 |
-| `Binarytrees::Arena` | 1.119 | 1.039 | **0.908** | 1.653 | 0.953 |
-| `Brainfuck::Array` | **2.147** | 3.455 | 4.066 | 7.098 | 3.837 |
-| `Brainfuck::Recursion` | **4.332** | 4.721 | 5.276 | 4.689 | 5.132 |
-| `Matmul::Single` | **2.094** | 11.101 | 11.558 | 11.829 | 12.492 |
-| `Matmul::T4` | **0.733** | 2.924 | 3.015 | 4.757 | 7.838 |
-| `Matmul::T8` | **0.551** | 1.587 | 1.644 | 4.544 | 4.070 |
-| `Matmul::T16` | **0.539** | 0.830 | 1.065 | 3.608 | 2.139 |
-| `Base64::Encode` † | **0.446** | 0.497 | 1.041 | 3.490 | 5.941 |
-| `Base64::Decode` † | **0.513** | 0.573 | 0.977 | 3.351 | 3.958 |
-| `Json::Generate` | 0.805 | 1.554 | **0.670** | 2.979 | 3.592 |
-| `Json::ParseDom` † | **0.269** | 0.292 | 4.273 | 1.710 | 5.128 |
+| `Binarytrees::Obj` | **1.088** | 6.487 | 6.849 | 2.925 | 6.155 |
+| `Binarytrees::Arena` | 1.147 | 1.039 | **0.908** | 1.653 | 0.953 |
+| `Brainfuck::Array` | **2.321** | 3.455 | 4.066 | 7.098 | 3.837 |
+| `Brainfuck::Recursion` | **4.326** | 4.721 | 5.276 | 4.689 | 5.132 |
+| `Matmul::Single` | **2.100** | 11.101 | 11.558 | 11.829 | 12.492 |
+| `Matmul::T4` | **0.730** | 2.924 | 3.015 | 4.757 | 7.838 |
+| `Matmul::T8` | **0.485** | 1.587 | 1.644 | 4.544 | 4.070 |
+| `Matmul::T16` | **0.536** | 0.830 | 1.065 | 3.608 | 2.139 |
+| `Base64::Encode` † | **0.445** | 0.497 | 1.041 | 3.490 | 5.941 |
+| `Base64::Decode` † | **0.514** | 0.573 | 0.977 | 3.351 | 3.958 |
+| `Json::Generate` | 0.799 | 1.554 | **0.670** | 2.979 | 3.592 |
+| `Json::ParseDom` † | **0.263** | 0.292 | 4.273 | 1.710 | 5.128 |
 | `Json::ParseMapping` † | **0.687** | 0.746 | 1.157 | 4.371 | 8.027 |
-| `CSV::Parse` | **1.620** | 6.257 | 2.789 | 9.475 | 8.802 |
-| `Etc::Sieve` | 2.670 | **1.893** | 1.916 | 4.490 | 3.792 |
-| `Etc::TextRaytracer` | **2.338** | 3.250 | 2.538 | 3.525 | 4.135 |
-| `Etc::NeuralNet` | 2.761 | **2.654** | 2.967 | 3.137 | 4.717 |
-| `Etc::CacheSimulation` | **1.251** | 2.243 | 2.077 | 4.198 | 5.057 |
+| `CSV::Parse` | **1.603** | 6.257 | 2.789 | 9.475 | 8.802 |
+| `Etc::Sieve` | **1.712** | 1.893 | 1.916 | 4.490 | 3.792 |
+| `Etc::TextRaytracer` | **2.343** | 3.250 | 2.538 | 3.525 | 4.135 |
+| `Etc::NeuralNet` | 2.763 | **2.654** | 2.967 | 3.137 | 4.717 |
+| `Etc::CacheSimulation` | **1.203** | 2.243 | 2.077 | 4.198 | 5.057 |
 | `Etc::GameOfLife` | **2.428** | 3.577 | 3.606 | 6.274 | 2.488 |
-| `Etc::Words` | **1.579** | 4.621 | 2.481 | 2.300 | 2.949 |
-| `Etc::LogParser` † | 1.170 | 1.345 | **0.864** | 2.942 | 79.266 |
-| `Template::Regex` † | **1.328** | 3.200 | 8.642 | 4.342 | 21.198 |
-| `Template::Parse` | **1.177** | 2.479 | 2.802 | 6.547 | 2.551 |
-| `Sort::Quick` | 2.740 | 2.651 | **2.640** | 3.635 | 2.915 |
-| `Sort::Merge` | 3.321 | **2.394** | 3.303 | 5.566 | 3.589 |
-| `Sort::Self` | **0.566** | 4.487 | 1.544 | 2.453 | 3.063 |
-| `Graph::BFS` | 3.340 | **2.425** | 2.895 | 4.292 | 5.223 |
-| `Graph::DFS` | 2.848 | **2.133** | 2.531 | 3.782 | 3.300 |
-| `Graph::AStar` | **2.933** | 5.225 ‡ | 5.525 | 4.678 | 10.289 |
+| `Etc::Words` | **1.344** | 4.621 | 2.481 | 2.300 | 2.949 |
+| `Etc::LogParser` † | 1.168 | 1.345 | **0.864** | 2.942 | 79.266 |
+| `Template::Regex` † | **1.327** | 3.200 | 8.642 | 4.342 | 21.198 |
+| `Template::Parse` | **1.160** | 2.479 | 2.802 | 6.547 | 2.551 |
+| `Sort::Quick` | 2.742 | 2.651 | **2.640** | 3.635 | 2.915 |
+| `Sort::Merge` | 2.453 | **2.394** | 3.303 | 5.566 | 3.589 |
+| `Sort::Self` | **0.574** | 4.487 | 1.544 | 2.453 | 3.063 |
+| `Graph::BFS` | 3.408 | **2.425** | 2.895 | 4.292 | 5.223 |
+| `Graph::DFS` | 2.938 | **2.133** | 2.531 | 3.782 | 3.300 |
+| `Graph::AStar` | **3.161** | 5.225 ‡ | 5.525 | 4.678 | 10.289 |
 | `Hash::SHA256` | **0.520** | 2.246 | 2.144 | 2.263 | 2.559 |
 | `Hash::CRC32` † | **0.033** | 1.943 | 1.950 | 1.940 | 9.272 |
-| `Calculator::Ast` | **0.695** | 2.739 | 1.639 | 1.333 | 2.132 |
-| `Calculator::Interpreter` | **1.583** | 2.830 | 2.167 | 2.102 | 1.799 |
-| `Maze::Generator` | **1.176** | 1.226 | 2.027 | 5.454 | 3.396 |
-| `Maze::BFS` | 1.443 | **1.317** | 2.117 | 6.553 | 4.350 |
+| `Calculator::Ast` | **0.706** | 2.739 | 1.639 | 1.333 | 2.132 |
+| `Calculator::Interpreter` | **1.479** | 2.830 | 2.167 | 2.102 | 1.799 |
+| `Maze::Generator` | **1.164** | 1.226 | 2.027 | 5.454 | 3.396 |
+| `Maze::BFS` | 1.455 | **1.317** | 2.117 | 6.553 | 4.350 |
 | `Maze::AStar` | **1.897** | 3.557 ‡ | 2.590 | 7.896 | 7.585 |
-| `CLBG::Fannkuchredux` | **2.077** | 2.680 | 2.398 | 2.455 | 2.598 |
+| `CLBG::Fannkuchredux` | **2.076** | 2.680 | 2.398 | 2.455 | 2.598 |
 | `CLBG::Mandelbrot` | 2.259 | 2.188 | 2.304 | 2.251 | **2.178** |
-| `CLBG::Nbody` | 3.516 | 3.516 | **3.280** | 3.566 | 4.008 |
-| `CLBG::Spectralnorm` | **1.990** | 2.724 | 2.729 | 2.874 | 2.712 |
-| `Compress::BWTEncode` † | 1.337 | 1.717 | **0.979** | 3.335 | 4.607 |
-| `Compress::BWTDecode` † | **3.597** | 3.691 | 4.109 | 4.159 | 6.540 |
-| `Compress::HuffEncode` | 1.930 | 1.943 | **1.605** | 2.468 | 2.520 |
-| `Compress::HuffDecode` | 1.266 | **1.037** | 1.576 | 2.481 | 3.471 |
-| `Compress::ArithEncode` | 2.822 | 2.679 | **2.633** | 3.306 | 2.871 |
-| `Compress::ArithDecode` | 2.374 | **2.330** | 3.327 | 2.574 | 2.554 |
-| `Compress::LZWEncode` | **1.469** | 3.278 | 1.616 | 2.475 | 3.937 |
-| `Compress::LZWDecode` † | **0.575** | 1.489 | 1.601 | 1.787 | 5.814 |
-| `Distance::Jaro` | 2.089 | **2.020** | 2.090 | 2.837 | 2.047 |
-| `Distance::NGram` | **1.185** | 4.216 | 1.210 | 1.779 | 1.856 |
+| `CLBG::Nbody` | 3.511 | 3.516 | **3.280** | 3.566 | 4.008 |
+| `CLBG::Spectralnorm` | **1.994** | 2.724 | 2.729 | 2.874 | 2.712 |
+| `Compress::BWTEncode` † | 0.997 | 1.717 | **0.979** | 3.335 | 4.607 |
+| `Compress::BWTDecode` † | **3.355** | 3.691 | 4.109 | 4.159 | 6.540 |
+| `Compress::HuffEncode` | 1.926 | 1.943 | **1.605** | 2.468 | 2.520 |
+| `Compress::HuffDecode` | 1.264 | **1.037** | 1.576 | 2.481 | 3.471 |
+| `Compress::ArithEncode` | 2.891 | 2.679 | **2.633** | 3.306 | 2.871 |
+| `Compress::ArithDecode` | 2.378 | **2.330** | 3.327 | 2.574 | 2.554 |
+| `Compress::LZWEncode` | **1.431** | 3.278 | 1.616 | 2.475 | 3.937 |
+| `Compress::LZWDecode` † | **0.577** | 1.489 | 1.601 | 1.787 | 5.814 |
+| `Distance::Jaro` | 2.061 | **2.020** | 2.090 | 2.837 | 2.047 |
+| `Distance::NGram` | **1.166** | 4.216 | 1.210 | 1.779 | 1.856 |
 
 † 10 of the 50 rows rely on a library or on the runtime's C, as an Avant program written for the task would: `Hash::CRC32` on [std.digest](README.md#stddigest) (Chromium's carry-less-multiply CRC-32, vendored C), `Base64::Encode` and `Decode` on [std.base64](README.md#stdbase64) (aklomp/base64, vendored C), `Json::ParseDom` and `ParseMapping` on [std.json](README.md#stdjson) (yyjson), `Template::Regex` and `Etc::LogParser` on [std.regex](README.md#stdregex) (PCRE2 and re2c), `Compress::BWTEncode` and `BWTDecode` on the runtime's C Burrows-Wheeler transform and inverse, `Compress::LZWDecode` on the runtime's C buffer copies.
 
 ## Where Avant loses
 
-Avant is the fastest of these five on 32 of 50 tasks (median task 1.00× the best of the five, 0.92× the best non-Avant, no task more than 1.41× behind). The worst by time:
+Avant is the fastest of these five on 33 of 50 tasks (median task 1.00× the best of the five, 0.90× the best non-Avant, no task more than 1.41× behind). The worst by time:
 
 | Task | Avant (s) | Best (s) | Behind by |
 | --- | ---: | ---: | ---: |
-| `Etc::Sieve` | 2.670 | 1.893 (C (Clang)) | 1.41× |
-| `Sort::Merge` | 3.321 | 2.394 (C (Clang)) | 1.39× |
-| `Graph::BFS` | 3.340 | 2.425 (C (Clang)) | 1.38× |
-| `Compress::BWTEncode` | 1.337 | 0.979 (Rust) | 1.37× |
-| `Etc::LogParser` | 1.170 | 0.864 (Rust) | 1.35× |
-| `Graph::DFS` | 2.848 | 2.133 (C (Clang)) | 1.33× |
-| `Binarytrees::Arena` | 1.119 | 0.908 (Rust) | 1.23× |
-| `Compress::HuffDecode` | 1.266 | 1.037 (C (Clang)) | 1.22× |
+| `Graph::BFS` | 3.408 | 2.425 (C (Clang)) | 1.41× |
+| `Graph::DFS` | 2.938 | 2.133 (C (Clang)) | 1.38× |
+| `Etc::LogParser` | 1.168 | 0.864 (Rust) | 1.35× |
+| `Binarytrees::Arena` | 1.147 | 0.908 (Rust) | 1.26× |
+| `Compress::HuffDecode` | 1.264 | 1.037 (C (Clang)) | 1.22× |
+| `Compress::HuffEncode` | 1.926 | 1.605 (Rust) | 1.20× |
+| `Json::Generate` | 0.799 | 0.670 (Rust) | 1.19× |
+| `Maze::BFS` | 1.455 | 1.317 (C (Clang)) | 1.10× |
 
 By peak memory (`ru_maxrss`): at or below the best on 13 tasks, the median task at 1.25×, 8 tasks more than 1.5× above; by the exact peak: at or below the best on 13, the median task at 1.22×, 8 more than 1.5× above. The worst:
 

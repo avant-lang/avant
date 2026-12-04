@@ -1,5 +1,21 @@
 # Avant Language changelog
 
+## 0.58.0 - 2026-12-04
+
+### Added
+
+* Benchmark reporting and consistency guard: `tools/bench-report.py` computes 4 worst-case diagnostic tables (worst time multiplier, worst absolute time delta, worst memory multiplier, worst absolute memory delta), regenerates the 50-row LangArena per-task and worst-time tables in `BENCHMARKS.md`, and checks `BENCHMARKS.md`, `README.md`, and `CHANGELOG.md` against the release results directory (`--check`).
+
+### Changed
+
+* Runtime code placement (`runtime/build.sh`, `runtime/hot.txt`): `place_hot` now emits a 4-digit slot index from `hot.txt` line order (`.avant_hot.NNNN.NAME`), enforcing the documented append-only placement invariant so adding a new hot function never shifts existing hot functions.
+* Hash table runtime (`runtime/avant_hash.c`): refactored `find_bytes` to return `e >= 0` on hit or `~pos` on miss without `&e`/`&pos` stack out-parameters (removing `-fstack-protector-strong` stack canaries from String-keyed hash lookups and upserts) and added a bulk-copy fast path to `grow_to` for tombstone-free compact hashes (`Etc::Words` -15.6%, `Calculator::Interpreter` -8.3%).
+* Compiler MIR optimizations (`compiler/mir/lower_arr.av`, `compiler/mir/loops.av`): lowered 1-byte `Array(T).new(n, val)` (`Bool`, `UInt8`, `Int8`) to `memset`; added bounded `i64` loop counter overflow elimination inside versioned loops (`Etc::Sieve` 2.670 s → 1.712 s, -35.9%, beating C); added two-pointer `&&` loop versioning (`while v1 <=/< bnd1 && v2 <=/< bnd2`) to hoist bounds checks and bounded increments (`Sort::Merge` 3.321 s → 2.453 s, -26.1%).
+* Burrows-Wheeler runtime (`runtime/avant_array.c`): replaced the double counting sort per prefix-doubling round in `avant_bwt_transform` with a single-pass radix step over 32-bit indices bounded to `max_rank + 1` (`Compress::BWTEncode` 1.337 s → 0.997 s, -25.4%).
+* GC peak RSS reduction (`runtime/avant_gc_internal.h`, `runtime/avant_gc_collect.c`, `runtime/avant_gc_los.c`): tightened full-GC headroom from 2.0× to 1.5×, lowered `FULL_TRIGGER_MIN` from 4 MiB to 2 MiB, and capped `los_spares` caching to objects `<= 1 MiB` (`Json::ParseDom` RSS 14.1 MB → 8.1 MB, -42.6%; `Matmul::T8` RSS 46.4 MB → 41.4 MB, -10.8%; `Compress::LZWEncode` RSS 10.8 MB → 9.8 MB, -9.3%).
+* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 82.909 s (-2.73% vs v0.57.0, 26.73 MB avg peak RSS, 11.811 s total compile time, 33/50 wins, median 0.90× best non-Avant, max 1.41×), held-out 52-task second-half suite 53/53 OK (98.537 s total wall, 47.51 MB avg peak RSS), HTTP Method A8 349,089 req/s, HTTP Method B (16-pipelined) 4,118,391 req/s, WebSocket echo 73,376 msg/s (4.7 MB peak RSS), Valk GC 0.550 s wall / 0.53 s elapsed (85.9 MB peak RSS, tree churn 140 ms), `std.sqlite` 354 ms (1.12× C), `std.tls` 1079 ms (1.01× C).
+* The compiler is built from v0.57.0.
+
 ## 0.57.0 - 2026-12-04
 
 ### Added
