@@ -5280,10 +5280,9 @@ fn main {
   if conn = tls.connect_tcp("127.0.0.1", 587) {
     _ = conn.write_str("STARTTLS\r\n")
     _ = conn.read(1024)
-    if err = conn.starttls("127.0.0.1", ca_file: "ca.pem") {
-      puts(err.message())
-    } else {
-      _ = conn.write_str("hello over TLS\r\n")
+    switch conn.starttls("127.0.0.1", ca_file: "ca.pem") {
+      case err: tls.TlsError { puts(err.message()) }
+      else { _ = conn.write_str("hello over TLS\r\n") }
     }
     conn.close()
   }
@@ -5407,7 +5406,6 @@ fn main {
         }
         _ = st.close()
       }
-      nil
     })
     if q = db.prepare("SELECT SUM(n) FROM items") {
       if has = q.step() {
@@ -5443,8 +5441,7 @@ fn main {
 import std.zlib
 
 fn main {
-  packed = "avant avant avant avant".bytes.compress()
-  if back = packed.uncompress(), text = String.from_utf8(back) {
+  if packed = "avant avant avant avant".bytes.compress(), back = packed.uncompress(), text = String.from_utf8(back) {
     puts(text)       // => avant avant avant avant
   }
 }

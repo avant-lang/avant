@@ -92,8 +92,9 @@ fn work_digest: String {
       all.push_str("|")
       into = Buf.new(8)
       into.push_str("x")
-      if err = piece.to_base64_into(into) {
-        all.push_str("into-error")
+      switch piece.to_base64_into(into) {
+        case base64.Base64Error { all.push_str("into-error") }
+        else { }
       }
       all.push_str(into.to_s())
       if back = e.bytes.from_base64() {
@@ -107,10 +108,9 @@ fn work_digest: String {
         all.push_str("url-decode-error")
       }
       dec = Buf.new(8)
-      if err = e.bytes.from_base64_into(dec) {
-        all.push_str("decode-into-error")
-      } else {
-        all.push_str(digest.sha256_hex(dec.to_bytes()))
+      switch e.bytes.from_base64_into(dec) {
+        case base64.Base64Error { all.push_str("decode-into-error") }
+        else { all.push_str(digest.sha256_hex(dec.to_bytes())) }
       }
       all.push_str("\n")
     }

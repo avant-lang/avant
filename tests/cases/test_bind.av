@@ -230,7 +230,7 @@ fn test_bind(c: Checks) {
     miss_flags: Array(String) = []
     miss_flags.push("${scratch()}/bind-${stamp}-missing.h")
     miss_code = invoke(compiler, "bind", miss_log, miss_flags)
-    c.eq_int(miss_code, 0, "missing header exits 0")
+    c.eq_int(miss_code, 1, "missing header exits 1")
     miss_txt = read_text(miss_log)
     c.expect(miss_txt.contains("header is missing"), "missing header diagnostic")
     c.expect(!has_lib(miss_txt), "missing header prints no lib")
@@ -240,14 +240,14 @@ fn test_bind(c: Checks) {
     flag_flags.push("--nope")
     flag_flags.push(add_h)
     flag_code = invoke(compiler, "bind", flag_log, flag_flags)
-    c.eq_int(flag_code, 0, "unknown flag exits 0")
+    c.eq_int(flag_code, 1, "unknown flag exits 1")
     flag_txt = read_text(flag_log)
     c.expect(flag_txt.contains("unknown bind argument --nope"), "unknown flag diagnostic")
     c.expect(!has_lib(flag_txt), "unknown flag prints no lib")
 
     none_log = "${scratch()}/bind-${stamp}-none.log"
     none_code = invoke(compiler, "bind", none_log, none)
-    c.eq_int(none_code, 0, "no header exits 0")
+    c.eq_int(none_code, 1, "no header exits 1")
     none_txt = read_text(none_log)
     c.expect(none_txt.contains("bind needs a C header"), "bind needs a header")
     c.expect(none_txt.contains("avant bind"), "usage lists bind")
@@ -256,7 +256,7 @@ fn test_bind(c: Checks) {
     need_flags: Array(String) = []
     need_flags.push("--lib")
     need_code = invoke(compiler, "b", need_log, need_flags)
-    c.eq_int(need_code, 0, "--lib without a name exits 0")
+    c.eq_int(need_code, 1, "--lib without a name exits 1")
     need_txt = read_text(need_log)
     c.expect(need_txt.contains("--lib needs a name"), "--lib needs a name")
 
@@ -265,7 +265,7 @@ fn test_bind(c: Checks) {
     many_flags.push(add_h)
     many_flags.push("${root}/examples/c/layout.h")
     many_code = invoke(compiler, "bind", many_log, many_flags)
-    c.eq_int(many_code, 0, "two headers exits 0")
+    c.eq_int(many_code, 1, "two headers exits 1")
     many_txt = read_text(many_log)
     c.expect(many_txt.contains("bind takes one header"), "one header")
     c.expect(!has_lib(many_txt), "two headers print no lib")

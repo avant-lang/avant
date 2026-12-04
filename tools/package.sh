@@ -165,7 +165,7 @@ fn main {
   if re2 = regex.Regex.compile(p + "+") {
     puts(re2.count("bb"))
   }
-  if back = "z".bytes.compress().uncompress() {
+  if p = "z".bytes.compress(), back = p.uncompress() {
     puts(back.size)
   }
   puts("a".bytes.to_base64())
