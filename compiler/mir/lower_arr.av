@@ -453,6 +453,13 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
 // strings when v is -1.
 pub fn (lw: MirLower) fill_loop(d: Int, n: Int, et: Int, want: Ty, v: Int) {
   b = lw.lw_b
+  if v >= 0 && (et == mt_bool || et == mt_u8 || et == mt_i8) {
+    ptr = lw.tmp(mt_ptr, b.rv_cast(b.copy_local(d), mt_ptr))
+    byte = lw.tmp(mt_i32, b.rv_cast(b.copy_local(v), mt_i32))
+    len = lw.tmp(mt_u64, b.rv_cast(b.copy_local(n), mt_u64))
+    b.call(-1, "memset", [ptr, byte, len])
+    return
+  }
   i = b.temp(mt_int)
   b.assign(b.pl(i), b.rv_use(b.c_i64(0)))
   head = b.block()

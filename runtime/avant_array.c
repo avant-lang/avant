@@ -1814,88 +1814,65 @@ static uint8_t *bwt_bytes(void *buf, int32_t need) {
   return b->data;
 }
 
-/* Stable counting sort of sa by rank[(sa[i] + add) % n]. */
-static int order_by_rank(avant_int *sa, const int32_t *rank, avant_int *tmp, int32_t *count,
-                         int32_t n, int32_t csz, int32_t add) {
+/* Single-pass radix step for prefix doubling: sa is already ordered by
+ * rank[x], so p = (sa[i] - add + n) % n is already ordered by the second
+ * key rank[(p + add) % n]. Scatter into sa by the first key rank[p] using
+ * only buckets = max_rank + 1 counts. */
+static __attribute__((noinline)) int order_by_rank(int32_t *sa, const int32_t *rank, int32_t *tmp,
+                                                   int32_t *count, int32_t n, int32_t csz,
+                                                   int32_t add, int32_t max_rank) {
   int32_t i;
   int32_t sum;
+  int32_t buckets = max_rank + 1;
   if (n <= 1) {
     return 1;
   }
-  if (csz <= 0) {
+  if (csz < buckets || buckets <= 0) {
     return 0;
   }
-  memset(count, 0, (size_t)csz * sizeof(int32_t));
-  if (add <= 0) {
-    for (i = 0; i < n; i++) {
-      int32_t key = rank[sa[i]];
-      if ((uint32_t)key >= (uint32_t)csz) {
-        return 0;
-      }
-      count[key]++;
+  memset(count, 0, (size_t)buckets * sizeof(int32_t));
+  for (i = 0; i < n; i++) {
+    int32_t p = sa[i] - add;
+    if (p < 0) {
+      p += n;
     }
-  } else {
-    for (i = 0; i < n; i++) {
-      int32_t idx = (int32_t)sa[i] + add;
-      if (idx >= n) {
-        idx -= n;
-      }
-      int32_t key = rank[idx];
-      if ((uint32_t)key >= (uint32_t)csz) {
-        return 0;
-      }
-      count[key]++;
-    }
+    tmp[i] = p;
+    count[rank[p]]++;
   }
   sum = 0;
-  for (i = 0; i < csz; i++) {
-    int32_t c = (int32_t)count[i];
+  for (i = 0; i < buckets; i++) {
+    int32_t c = count[i];
     count[i] = sum;
     sum += c;
   }
-  /* The counts are below n: read as unsigned, the slot is a plain 32-bit
-   * load (a sign-extending load of a just-stored count forwards slowly:
-   * Compress::BWTEncode 437 -> 320 ms, the same instructions). */
-  if (add <= 0) {
-    for (i = 0; i < n; i++) {
-      int32_t idx = (int32_t)sa[i];
-      tmp[(uint32_t)count[rank[idx]]++] = idx;
-    }
-  } else {
-    for (i = 0; i < n; i++) {
-      int32_t idx = (int32_t)sa[i];
-      int32_t j = idx + add;
-      if (j >= n) {
-        j -= n;
-      }
-      tmp[(uint32_t)count[rank[j]]++] = idx;
-    }
+  for (i = 0; i < n; i++) {
+    int32_t idx = tmp[i];
+    sa[(uint32_t)count[rank[idx]]++] = idx;
   }
-  memcpy(sa, tmp, (size_t)n * sizeof(avant_int));
   return 1;
 }
 
-/* 1 when the last ordered suffix got rank n - 1. */
-static int rerank(avant_int *sa, int32_t *rank, int32_t *neu, int32_t n, int32_t add) {
+/* Reassigns ranks after sorting by (rank[i], rank[(i + add) % n]).
+ * Returns the new max rank (n - 1 when every suffix is distinct). */
+static int32_t rerank(const int32_t *sa, int32_t *rank, int32_t *neu, int32_t n, int32_t add) {
   int32_t prev;
+  int32_t r = 0;
   int32_t i;
   if (n <= 0) {
-    return 1;
+    return 0;
   }
-  prev = (int32_t)sa[0];
+  prev = sa[0];
   neu[prev] = 0;
   for (i = 1; i < n; i++) {
-    int32_t curr = (int32_t)sa[i];
+    int32_t curr = sa[i];
     int32_t pk = prev + add;
     int32_t ck = curr + add;
-    int32_t r;
     if (pk >= n) {
       pk -= n;
     }
     if (ck >= n) {
       ck -= n;
     }
-    r = neu[prev];
     if (rank[prev] != rank[curr] || rank[pk] != rank[ck]) {
       r++;
     }
@@ -1903,7 +1880,7 @@ static int rerank(avant_int *sa, int32_t *rank, int32_t *neu, int32_t n, int32_t
     prev = curr;
   }
   memcpy(rank, neu, (size_t)n * sizeof(int32_t));
-  return neu[sa[n - 1]] == n - 1;
+  return r;
 }
 
 avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, void *tmp_arr,
@@ -1911,9 +1888,9 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
   BwtBuf *in_b = (BwtBuf *)input_arr;
   int32_t n;
   uint8_t *input;
-  avant_int *sa;
+  avant_int *sa_raw;
   int32_t *rank;
-  avant_int *tmp;
+  avant_int *tmp_raw;
   int32_t *count;
   uint8_t *out;
   int32_t csz;
@@ -1932,14 +1909,18 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
     csz = ((AvantArray *)count_arr)->size;
   }
   input = bwt_bytes(input_arr, n);
-  sa = bwt_ix(sa_arr, n);
+  sa_raw = bwt_ix(sa_arr, n);
   rank = bwt_i32(rank_arr, n);
-  tmp = bwt_ix(tmp_arr, n);
+  tmp_raw = bwt_ix(tmp_arr, n);
   count = bwt_i32(count_arr, csz > 0 ? csz : 1);
   out = bwt_bytes(out_arr, n);
-  if (!input || !sa || !rank || !tmp || !count || !out || n <= 0) {
+  if (!input || !sa_raw || !rank || !tmp_raw || !count || !out || n <= 0) {
     return 0;
   }
+  /* Work in 32-bit indices inside the caller's 64-bit sa/tmp scratch buffers
+   * (halving cache footprint during prefix doubling). */
+  int32_t *sa = (int32_t *)sa_raw;
+  int32_t *tmp = (int32_t *)tmp_raw;
   memset(counts, 0, sizeof(counts));
   for (i = 0; i < n; i++) {
     counts[input[i] & 255]++;
@@ -1961,7 +1942,7 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
     int32_t prev_char = (int32_t)(input[sa[0]] & 255);
     int32_t k;
     for (i = 0; i < n; i++) {
-      int32_t idx = (int32_t)sa[i];
+      int32_t idx = sa[i];
       int32_t ch = (int32_t)(input[idx] & 255);
       if (ch != prev_char) {
         current_rank++;
@@ -1970,18 +1951,16 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
       rank[idx] = current_rank;
     }
     k = 1;
-    while (k < n) {
-      if (!order_by_rank(sa, rank, tmp, count, n, csz, k)) {
-        break;
-      }
-      if (!order_by_rank(sa, rank, tmp, count, n, csz, 0)) {
+    while (k < n && current_rank < n - 1) {
+      if (!order_by_rank(sa, rank, tmp, count, n, csz, k, current_rank)) {
         break;
       }
       /* The new ranks go into count (n + 1 Int32 slots, free between
        * the sorts), as the reference's int new_rank (compress.c:125). */
-      if (csz < n || rerank(sa, rank, count, n, k)) {
+      if (csz < n) {
         break;
       }
+      current_rank = rerank(sa, rank, count, n, k);
       if (k > n / 2) {
         break;
       }
@@ -1990,7 +1969,7 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
   }
   original = 0;
   for (i = 0; i < n; i++) {
-    int32_t suffix = (int32_t)sa[i];
+    int32_t suffix = sa[i];
     if (suffix == 0) {
       out[i] = input[n - 1];
       original = i;
