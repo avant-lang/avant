@@ -1,5 +1,33 @@
 # Avant Language changelog
 
+## 0.57.0 - 2026-12-04
+
+### Added
+
+* Runtime diagnostics: traps now print a symbolized `%rbp` call-stack backtrace to stderr by default (bounded to 32 Avant frames, safe within mapped stack bounds via the executable's own ELF symbol table), suppressible with `AVANT_BACKTRACE=0`.
+* Binary wire primitives: endianness-aware `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le` and bounds-checked `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le`.
+* `std.net`: minimal blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`, `NetError`) with timeouts and `read_into(buf)` and zero OpenSSL dependency.
+* `std.path`: POSIX path helpers (`join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs`).
+* `std.log`: structured logger (`Level`, `Logger`) with level filtering, ISO-8601 UTC timestamps, key-value text lines, and JSON-lines formatting.
+* `std.sync`: shareable `AtomicInt` (`load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`) and `AtomicBool` (`load`, `store`, `swap`, `compare_exchange`), usable across `spawn`, HTTP handlers, and `const class` fields.
+* `std.fs`: `read_bytes`, `write_bytes`, `append_bytes`, `remove_dir`, `remove_dir_all`, `temp_dir`, and `temp_file`.
+* `std.crypto`: RFC 2898 `pbkdf2_hmac_sha256(password, salt, iterations, length): Bytes | CryptoError` (pure SHA-256, zero OpenSSL dependency).
+* `std.zlib`: RFC 1952 `Bytes.gzip_compress(): Bytes | ZlibError` and `Bytes.gzip_uncompress(): Bytes | ZlibError`.
+* `std.time`, `std.process`, `std.random`: `Time.unix_ms()`, `Time.add_ms(ms)`, `Time.diff_ms(other)`, `time.from_unix(sec)`, `time.from_unix_ms(ms)`; `process.cwd()`, `process.pid()`, `process.env_unset(name)`; `random.uuid4()`.
+* CLI & fuzzing: `avant check PATH...` (frontend typecheck without codegen/linking), `avant fmt` alias + `format --stdin`, `avant test --verbose` (`-v`) and `--fail-fast`, `AVANT_CODE_SANITIZE=fuzzer` in `tools/fuzz.sh`, new `sqlite` and `tls_http` fuzz targets, and v0.55–v0.56 tokens/seeds in the frontend fuzzer.
+
+### Fixed
+
+* Compiler soundness: validated generic `const class` fields and recursive `const class` spawn copyability; enforced `const class` immutability across nested struct field chains, mutating struct methods, lambdas/`spawn` inside `initialize`, and string interpolation; closed shareable `fn` closure gaps for struct field mutation, mutating struct methods, interpolation, and generic closure deduplication; fixed `Array.map`/`flat_map` explicit return types and `Array.reduce` walk-mutation refusal; fixed tuple destructuring reassignability, exact arity checks, range refusal, and 1-element tuple refusal; fixed `clone_stmt`/`expand.av` preservation of `opt_chain` and `defer_expr`, shadow renaming of receiver-less calls, nested/multiline `?.` and mutating struct method refusal on `Struct?`, and `format.av` spacing for `? .`.
+* Runtime, networking, SQLite & FFI hardening: added missing `leave_avant()` and `g_reply_mu` unlock on HTTP server OOM paths, `S_ISSOCK` guard before `unlink` in `listen_unix`, `SIG_DFL` reset in pre-forked worker children, 64 MiB HTTP client response cap, `gc_heap.world` unlock guard on single-threaded pin OOM, live-handle `avant_gc_is_pinned` UAF trap in `sync.Callback.from_ptr`, `sqlite3_db_mutex` locking and empty-SQL rejection + `reset` error-message preservation + `Db.transaction(immediate: true)`, OpenSSL `EINTR`/`SOCK_CLOEXEC`/30s accept handshake timeout/truncation detection, CRLF/header/IPv6/chunked-overflow/WSS preread & frame-limit hardening in `std.http` and `std.tls`.
+* CLI: `avant bind` now prints usage errors to stderr and exits 1 (instead of exiting 0).
+
+### Changed
+
+* Uniform stdlib error contracts: every `Error` type across `lib/std/` and prelude now exposes `pub fn message: String` (including `WsClosed`, `WsSendError`, and `ReplyError`), fallible void-returning methods across `std.sqlite`, `std.tls`, `std.base64`, `std.zlib`, and `std.regex` now return `Void | ErrType` (enabling `?` and `else e`), and `Bytes.compress()` now returns `Bytes | ZlibError` instead of discarding errors.
+* Release benchmarks on AMD EPYC 7351P (2026-12-04, `--release --cpu=v3`): LangArena 50/50 at 85.232 s (27.3 MB avg peak RSS, 11.770 s total compile time), HTTP Method A8 351,798 req/s, HTTP Method B (16-pipelined) 4,172,331 req/s, WebSocket echo 78,492 msg/s (4.7 MB peak RSS), Valk GC 0.527 s wall / 0.51 s elapsed (85.7 MB peak RSS, tree churn 140 ms), `std.sqlite` 348 ms (1.10× C), `std.tls` 1104 ms (1.03× C).
+* The compiler is built from v0.56.0.
+
 ## 0.56.0 - 2026-12-04
 
 ### Added

@@ -247,6 +247,9 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [std.sqlite](#stdsqlite)
   - [std.zlib](#stdzlib)
   - [std.base64](#stdbase64)
+  - [std.net](#stdnet)
+  - [std.path](#stdpath)
+  - [std.log](#stdlog)
   - [std.digest](#stddigest)
   - [std.crypto](#stdcrypto)
   - [std.bits](#stdbits)
@@ -4741,6 +4744,9 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
+| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn` | blocking TCP and Unix sockets, zero OpenSSL |
+| [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
+| [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
 | [`std.digest`](#stddigest) | `digest.crc32(b)`, `digest.sha256(b)`, `digest.sha256_hex(b)` | Chromium's carry-less-multiply CRC-32 and the SHA-Intrinsics SHA-256, chosen by the CPU, with portable C beside them |
 | [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
@@ -5449,9 +5455,11 @@ fn main {
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `bytes.compress` | — | `Bytes` | — | |
+| `bytes.compress` | — | `Bytes \| ZlibError` | `ZlibError` | |
+| `bytes.gzip_compress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
+| `bytes.gzip_uncompress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
 | `bytes.uncompress` | — | `Bytes \| ZlibError` | a `ZlibError` | |
-| `compress_into(buf)`, `uncompress_into(buf)` | `buf: Buf` | `ZlibError?` | a `ZlibError` | write into a `Buf` |
+| `compress_into(buf)`, `uncompress_into(buf)` | `buf: Buf` | `Void \| ZlibError` | a `ZlibError` | write into a `Buf` |
 
 `ZlibError` is `invalid_data` (not zlib's format, or a length that does not match) or `too_large` (the result would pass a `Buf`'s size limit). Memory running out inside zlib is no `ZlibError`: it stops the program, as any allocation does.
 
@@ -5475,8 +5483,58 @@ fn main {
 | --- | --- | --- | --- | --- |
 | `to_base64` | — | a `String` | — | encoding never fails |
 | `from_base64` | — | `Bytes \| Base64Error` | a `Base64Error` on malformed input | |
-| `to_base64_into(buf)`, `from_base64_into(buf)` | `buf: Buf` | `Base64Error?` | as above | the `Buf` twins |
+| `to_base64_into(buf)`, `from_base64_into(buf)` | `buf: Buf` | `Void \| Base64Error` | as above | the `Buf` twins |
 | `to_base64_url`, `from_base64_url`, and their `_into(buf)` twins | as above | as above | as above, and a `+` or `/` | the URL-safe alphabet without padding (`-` and `_` for `+` and `/`, no `=`), as JWT and URL tokens write it; the decoder takes the text with or without its padding |
+
+### std.net
+
+Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`) with `read`, `read_into(buf)`, `write`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le` and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
+
+<!-- check: compile -->
+```avant
+import std.net
+
+fn main {
+  if conn = net.TcpConn.connect("127.0.0.1", 6379, timeout_ms: 5000) {
+    defer conn.close()
+    _ = conn.set_read_timeout(5000)
+    _ = conn.write("PING\r\n")
+    if reply = conn.read(1024) {
+      puts(reply.to_s())
+    }
+  }
+}
+```
+
+### std.path
+
+POSIX path manipulation helpers (`join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs`):
+
+```avant
+import std.path
+
+fn main {
+  puts(path.join("/usr/local", "bin/avant"))     // => /usr/local/bin/avant
+  puts(path.clean("/a/b/../c/./d//"))            // => /a/c/d
+  puts(path.dirname("/a/b/file.tar.gz"))         // => /a/b
+  puts(path.basename("/a/b/file.tar.gz"))        // => file.tar.gz
+  puts(path.ext("/a/b/file.tar.gz"))             // => .gz
+}
+```
+
+### std.log
+
+Structured logging (`Level`, `Logger`) with level filtering, ISO-8601 UTC timestamps, key-value text lines, and JSON-lines formatting:
+
+```avant
+import std.log
+
+fn main {
+  logger = log.Logger.new(min_level: log.Level.info, json: true)
+  line = logger.format_line(log.Level.warn, "high latency", ["route": "/api"])
+  puts(line.contains("\"level\":\"WARN\"") && line.contains("\"route\":\"/api\"")) // => true
+}
+```
 
 ### std.digest
 
@@ -6037,7 +6095,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.56.0 `--release --cpu=v3` on 2026-12-04 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.57.0 `--release --cpu=v3` on 2026-12-04 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6045,18 +6103,18 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.459** | 27.3 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.61× | 0.84× | 1.69× |
+| Avant | **85.232** | 27.3 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.62× | 0.84× | 1.69× |
 | C (GCC) | 143.231 | 23.0 MB | 1.68× | 0.84× | 1.75× |
-| Rust | 137.709 | 29.3 MB | 1.61× | 1.07× | 1.71× |
+| Rust | 137.709 | 29.3 MB | 1.62× | 1.07× | 1.71× |
 | Crystal | 194.527 | 65.2 MB | 2.28× | 2.39× | 2.59× |
-| Go | 311.401 | 62.8 MB | 3.64× | 2.30× | 3.16× |
+| Go | 311.401 | 62.8 MB | 3.65× | 2.30× | 3.16× |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 349,287 | 3.8 MB | **4,165,927** | 4.2 MB |
+| Avant (`std.http`) | 351,798 | 3.8 MB | **4,172,331** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6069,7 +6127,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 82,733 | 4.7 MB |
+| Avant (`std.http`) | 78,492 | 4.7 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6077,11 +6135,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-04, release 0.56.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-04, release 0.57.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.8** | 5.06 | 206 | **0.459** | **16.9** | 34.5 | 139 | **0.522** | 85.7 |
+| Avant | **39.8** | 5.11 | 205 | **0.463** | **16.9** | 34.5 | 140 | **0.527** | 85.7 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
@@ -6106,8 +6164,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-12-04, release 0.56.0, median of 5 rounds): fastest on 32 of 50 tasks, the median task 1.00× the best's time, no task beyond 1.5× in time (max 1.41×); allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-12-04, release 0.56.0): the most pipelined requests a second of the eight servers (**4,165,927 req/s** at 4.2 MB), at the least memory; without pipelining the load generator is the limit for six of them, so the bar is not shown met there yet; the WebSocket echo **82,733 msg/s** (0.93× Rust's thread-per-connection server and 1.15× h2o's; [HTTP and WebSocket servers](#http-servers)).
+- **LangArena** (2026-12-04, release 0.57.0, median of 5 rounds): total 85.232 s (avg peak RSS 27.3 MB, total compile 11.770 s), the median task 1.00× the best's time, no task beyond 1.5× in time; allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
+- **HTTP** (2026-12-04, release 0.57.0): the most pipelined requests a second of the eight servers (**4,172,331 req/s** at 4.2 MB), at the least memory; without pipelining **351,798 req/s** at 3.8 MB (load-generator limited for six servers); the WebSocket echo **78,492 msg/s** (4.7 MB peak RSS; [HTTP and WebSocket servers](#http-servers)).
 - **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.
