@@ -192,6 +192,11 @@ static int fetch_complete(FetchState *st) {
 static struct us_socket_t *fetch_on_data(struct us_socket_t *s, char *data,
                                          int length) {
   FetchState *st = fetch_of_socket(s);
+  /* Cap single buffered HTTP client response at 64 MiB to prevent remote OOM DoS. */
+  if (length < 0 || st->len + (size_t)length > 64u * 1024u * 1024u) {
+    st->failed = 1;
+    return us_socket_close(0, s, 0, NULL);
+  }
   if (st->len + (size_t)length > st->cap) {
     size_t want = st->cap ? st->cap : 8192;
     char *next;

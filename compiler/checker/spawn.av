@@ -19,7 +19,7 @@ import receiver_writes
 // names is an ordinary class (before, any class named Channel or
 // Mutex crossed).
 pub fn (checker_self: Checker) is_share_ty(ty: Ty): Bool {
-  checker_self.is_sync_ty(ty, "Channel") || checker_self.is_sync_ty(ty, "Mutex") || checker_self.is_sync_ty(ty, "Callback")
+  checker_self.is_sync_ty(ty, "Channel") || checker_self.is_sync_ty(ty, "Mutex") || checker_self.is_sync_ty(ty, "Callback") || checker_self.is_sync_ty(ty, "AtomicInt") || checker_self.is_sync_ty(ty, "AtomicBool")
 }
 
 pub fn (checker_self: Checker) copyable_for_spawn(ty: Ty): Bool {
@@ -35,6 +35,16 @@ pub fn (checker_self: Checker) copyable_for_spawn_seen(ty: Ty, seen: Set(String)
     return true
   }
   if ty.is_class() && ty.is_const && !ty.template {
+    k = ty.show()
+    if seen.has(k) {
+      return true
+    }
+    seen.add(k)
+    for f in ty.fields {
+      if !checker_self.copyable_for_spawn_seen(f.ty, seen) {
+        return false
+      }
+    }
     return true
   }
   if ty.is_fn() {
@@ -219,6 +229,32 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
       }
     }
   }
+  // Also validate every instantiated generic const class.
+  checked_const_inst = Set(String).new()
+  for tid in 0..checker_self.resolver.interned.size {
+    cty = checker_self.resolver.interned[tid]
+    if !cty.is_class() || !cty.is_const || cty.template || cty.ty_args.size == 0 {
+      continue
+    }
+    ck = cty.show()
+    if checked_const_inst.has(ck) {
+      continue
+    }
+    checked_const_inst.add(ck)
+    has_const = true
+    for f in cty.fields {
+      if !checker_self.copyable_for_spawn(f.ty) {
+        loc = Location.new("", 0, 0, 0)
+        for cdef in checker_self.program.classes {
+          if cdef.is_const && cdef.mod_name == cty.mod_name && cdef.name == cty.name {
+            loc = cdef.loc
+            break
+          }
+        }
+        checker_self.fail(loc, "const class ${ck} cannot hold field ${f.name} of type ${f.ty.show()}: a const class holds only shareable values (plain values, const classes, Mutex, Channel, fn values, or Arrays and Hashes of those)")
+      }
+    }
+  }
   if !has_const || checker_self.any_err() {
     return
   }
@@ -229,6 +265,11 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     }
   }
   all.concat(checker_self.pending)
+  all.concat(checker_self.instances)
+  rw = ReceiverWrites.new()
+  for fnn in all {
+    rw.add(fnn)
+  }
   for fnn in all {
     in_init = ""
     if fnn.name == "initialize" && fnn.owner.size > 0 {
@@ -238,22 +279,39 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
       }
       in_init = "${om}.${fnn.owner}"
     }
-    checker_self.const_class_stores(fnn.body, in_init)
+    checker_self.const_class_stores(fnn.body, in_init, rw)
     if checker_self.has_err() {
       return
     }
   }
 }
 
-pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: String) {
+// Walks an ex_field chain (e.g. `cfg.pos.x`) and returns the first
+// ancestor expression whose type is a const class, or nil.
+fn const_class_owner(e: Expr): Expr? {
+  cur = e
+  while cur.kind == ex_field {
+    if obj = cur.object {
+      if ot = obj.ty, ot.is_class() && ot.is_const {
+        return obj
+      }
+      cur = obj
+    } else {
+      return nil
+    }
+  }
+  nil
+}
+
+pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: String, rw: ReceiverWrites) {
   for st in body {
     if checker_self.has_err() {
       return
     }
     if st.kind == st_assign {
       if t = st.target, t.kind == ex_field {
-        if obj = t.object, ot = obj.ty {
-          if ot.is_class() && ot.is_const && !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
+        if obj = const_class_owner(t), ot = obj.ty {
+          if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
             checker_self.fail(t.loc, "cannot assign field ${t.ident} of const class ${ot.show()}: a const class sets its fields only in initialize")
             return
           }
@@ -262,37 +320,58 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.const_class_stores_expr(x, in_init)
+        checker_self.const_class_stores_expr(x, in_init, rw)
       }
     }
-    checker_self.const_class_stores(st.pre, in_init)
-    checker_self.const_class_stores(st.then_body, in_init)
-    checker_self.const_class_stores(st.else_body, in_init)
-    checker_self.const_class_stores(st.body, in_init)
+    checker_self.const_class_stores(st.pre, in_init, rw)
+    checker_self.const_class_stores(st.then_body, in_init, rw)
+    checker_self.const_class_stores(st.else_body, in_init, rw)
+    checker_self.const_class_stores(st.body, in_init, rw)
   }
 }
 
-pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String) {
+pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String, rw: ReceiverWrites) {
+  if e.kind == ex_call && e.resolved.size > 0 {
+    if rec = e.receiver, rec.kind == ex_field {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        if obj = const_class_owner(rec), ot = obj.ty {
+          if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
+            checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rec.ident} of const class ${ot.show()}: a const class sets its fields only in initialize")
+            return
+          }
+        }
+      }
+    }
+  }
   if b = e.block {
-    checker_self.const_class_stores(b.body, in_init)
+    // A lambda or spawn block created inside initialize may run after
+    // initialize returns (including on another thread), so it does not
+    // inherit initialize's field-write privilege.
+    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
+    checker_self.const_class_stores(b.body, nested_init, rw)
   }
   for cs in e.cases {
-    checker_self.const_class_stores(cs.body, in_init)
+    checker_self.const_class_stores(cs.body, in_init, rw)
   }
-  checker_self.const_class_stores(e.else_body, in_init)
+  checker_self.const_class_stores(e.else_body, in_init, rw)
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
     if y = x {
-      checker_self.const_class_stores_expr(y, in_init)
+      checker_self.const_class_stores_expr(y, in_init, rw)
     }
   }
   for a in e.args {
-    checker_self.const_class_stores_expr(a, in_init)
+    checker_self.const_class_stores_expr(a, in_init, rw)
   }
   for a2 in e.elems {
-    checker_self.const_class_stores_expr(a2, in_init)
+    checker_self.const_class_stores_expr(a2, in_init, rw)
   }
   for a3 in e.field_exprs {
-    checker_self.const_class_stores_expr(a3, in_init)
+    checker_self.const_class_stores_expr(a3, in_init, rw)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.const_class_stores_expr(pe, in_init, rw)
+    }
   }
 }
 
@@ -353,56 +432,88 @@ pub fn (checker_self: Checker) ty_needs_share_freeze_seen(ty: Ty, seen: Set(Stri
   false
 }
 
-// Whether a lambda body assigns to the captured variable `name` (either
-// directly or inside nested blocks/expressions).
-pub fn lam_assigns_name(body: Array(Stmt), name: String): Bool {
+// Walks an ex_field chain to its root expression (`c.a.b` -> `c`).
+fn field_chain_root(e: Expr): Expr {
+  cur = e
+  while cur.kind == ex_field {
+    if obj = cur.object {
+      cur = obj
+    } else {
+      break
+    }
+  }
+  cur
+}
+
+// Whether a lambda body assigns to the captured variable `name` (directly,
+// through a nested struct field write `name.f = ...`, or via a mutating
+// struct method `name.bump()`).
+pub fn lam_assigns_name(body: Array(Stmt), name: String, rw: ReceiverWrites): Bool {
   for st in body {
     if st.kind == st_assign {
-      if t = st.target, t.kind == ex_name && t.ident == name {
-        return true
+      if t = st.target {
+        root = field_chain_root(t)
+        if root.kind == ex_name && root.ident == name {
+          return true
+        }
       }
     }
     for e in [st.expr, st.cond, st.target, st.value] {
-      if x = e, lam_assigns_name_expr(x, name) {
+      if x = e, lam_assigns_name_expr(x, name, rw) {
         return true
       }
     }
-    if lam_assigns_name(st.pre, name) || lam_assigns_name(st.then_body, name) || lam_assigns_name(st.else_body, name) || lam_assigns_name(st.body, name) {
+    if lam_assigns_name(st.pre, name, rw) || lam_assigns_name(st.then_body, name, rw) || lam_assigns_name(st.else_body, name, rw) || lam_assigns_name(st.body, name, rw) {
       return true
     }
   }
   false
 }
 
-pub fn lam_assigns_name_expr(e: Expr, name: String): Bool {
-  if b = e.block, lam_assigns_name(b.body, name) {
+pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
+  if e.kind == ex_call && e.resolved.size > 0 {
+    if rec = e.receiver {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        root = field_chain_root(rec)
+        if root.kind == ex_name && root.ident == name {
+          return true
+        }
+      }
+    }
+  }
+  if b = e.block, lam_assigns_name(b.body, name, rw) {
     return true
   }
   for cs in e.cases {
-    if lam_assigns_name(cs.body, name) {
+    if lam_assigns_name(cs.body, name, rw) {
       return true
     }
   }
-  if lam_assigns_name(e.else_body, name) {
+  if lam_assigns_name(e.else_body, name, rw) {
     return true
   }
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
-    if y = x, lam_assigns_name_expr(y, name) {
+    if y = x, lam_assigns_name_expr(y, name, rw) {
       return true
     }
   }
   for a in e.args {
-    if lam_assigns_name_expr(a, name) {
+    if lam_assigns_name_expr(a, name, rw) {
       return true
     }
   }
   for a2 in e.elems {
-    if lam_assigns_name_expr(a2, name) {
+    if lam_assigns_name_expr(a2, name, rw) {
       return true
     }
   }
   for a3 in e.field_exprs {
-    if lam_assigns_name_expr(a3, name) {
+    if lam_assigns_name_expr(a3, name, rw) {
+      return true
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, lam_assigns_name_expr(pe, name, rw) {
       return true
     }
   }
@@ -505,11 +616,16 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
     }
   }
   all.concat(checker_self.pending)
+  all.concat(checker_self.instances)
+  rw = ReceiverWrites.new()
+  for fnn in all {
+    rw.add(fnn)
+  }
   checked = Set(String).new()
   while true {
     before = checker_self.shared_fn_tys.size
     for fnn in all {
-      checker_self.shared_fn_stmts(fnn.body, fnn.body, checked)
+      checker_self.shared_fn_stmts(fnn.body, fnn.body, checked, rw)
       if checker_self.has_err() {
         return
       }
@@ -529,13 +645,16 @@ pub fn (checker_self: Checker) match_shared_fn(ty: Ty): Int {
   -1
 }
 
-pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, checked: Set(String)) {
+pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, checked: Set(String), rw: ReceiverWrites) {
   if lt = lam.ty, lt.is_fn() {
     idx = checker_self.match_shared_fn(lt)
     if idx < 0 {
       return
     }
-    key = "${lam.loc.show()}"
+    key = "${lam.loc.show()}|${lt.show()}"
+    for ct in lam.cap_tys {
+      key = "${key}|${ct.show()}"
+    }
     if checked.has(key) {
       return
     }
@@ -550,7 +669,7 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
         }
         return
       }
-      if b = lam.block, lam_assigns_name(b.body, cap_name) {
+      if b = lam.block, lam_assigns_name(b.body, cap_name, rw) {
         if escapes {
           checker_self.fail(lam.loc, "${what} (at ${at.show()}): closure assigns captured variable ${cap_name}, which cannot be shared across threads; keep changing state in a Mutex")
         }
@@ -573,7 +692,7 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
   }
 }
 
-pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array(Stmt), checked: Set(String)) {
+pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites) {
   for st in body {
     if checker_self.has_err() {
       return
@@ -582,9 +701,9 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
       if t = st.target, t.kind == ex_name {
         if v = st.value, v.kind == ex_lambda {
           esc = local_fn_escapes(fn_body, t.ident)
-          checker_self.verify_shared_lambda(v, esc, checked)
+          checker_self.verify_shared_lambda(v, esc, checked, rw)
           if b = v.block {
-            checker_self.shared_fn_stmts(b.body, b.body, checked)
+            checker_self.shared_fn_stmts(b.body, b.body, checked, rw)
           }
           continue
         }
@@ -592,47 +711,52 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.shared_fn_expr(x, fn_body, checked)
+        checker_self.shared_fn_expr(x, fn_body, checked, rw)
       }
     }
-    checker_self.shared_fn_stmts(st.pre, fn_body, checked)
-    checker_self.shared_fn_stmts(st.then_body, fn_body, checked)
-    checker_self.shared_fn_stmts(st.else_body, fn_body, checked)
-    checker_self.shared_fn_stmts(st.body, fn_body, checked)
+    checker_self.shared_fn_stmts(st.pre, fn_body, checked, rw)
+    checker_self.shared_fn_stmts(st.then_body, fn_body, checked, rw)
+    checker_self.shared_fn_stmts(st.else_body, fn_body, checked, rw)
+    checker_self.shared_fn_stmts(st.body, fn_body, checked, rw)
   }
 }
 
-pub fn (checker_self: Checker) shared_fn_expr(e: Expr, fn_body: Array(Stmt), checked: Set(String)) {
+pub fn (checker_self: Checker) shared_fn_expr(e: Expr, fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites) {
   if checker_self.has_err() {
     return
   }
   if e.kind == ex_lambda {
-    checker_self.verify_shared_lambda(e, true, checked)
+    checker_self.verify_shared_lambda(e, true, checked, rw)
     if b = e.block {
-      checker_self.shared_fn_stmts(b.body, b.body, checked)
+      checker_self.shared_fn_stmts(b.body, b.body, checked, rw)
     }
     return
   }
   if b = e.block {
-    checker_self.shared_fn_stmts(b.body, fn_body, checked)
+    checker_self.shared_fn_stmts(b.body, fn_body, checked, rw)
   }
   for cs in e.cases {
-    checker_self.shared_fn_stmts(cs.body, fn_body, checked)
+    checker_self.shared_fn_stmts(cs.body, fn_body, checked, rw)
   }
-  checker_self.shared_fn_stmts(e.else_body, fn_body, checked)
+  checker_self.shared_fn_stmts(e.else_body, fn_body, checked, rw)
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
     if y = x {
-      checker_self.shared_fn_expr(y, fn_body, checked)
+      checker_self.shared_fn_expr(y, fn_body, checked, rw)
     }
   }
   for a in e.args {
-    checker_self.shared_fn_expr(a, fn_body, checked)
+    checker_self.shared_fn_expr(a, fn_body, checked, rw)
   }
   for a2 in e.elems {
-    checker_self.shared_fn_expr(a2, fn_body, checked)
+    checker_self.shared_fn_expr(a2, fn_body, checked, rw)
   }
   for a3 in e.field_exprs {
-    checker_self.shared_fn_expr(a3, fn_body, checked)
+    checker_self.shared_fn_expr(a3, fn_body, checked, rw)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.shared_fn_expr(pe, fn_body, checked, rw)
+    }
   }
 }
 

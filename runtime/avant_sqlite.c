@@ -26,7 +26,14 @@ static void set_err_str(const char *msg) {
 
 static void set_err_db(sqlite3 *db, int rc) {
   if (db) {
+    sqlite3_mutex *mx = sqlite3_db_mutex(db);
+    if (mx) {
+      sqlite3_mutex_enter(mx);
+    }
     set_err_str(sqlite3_errmsg(db));
+    if (mx) {
+      sqlite3_mutex_leave(mx);
+    }
   } else {
     set_err_str(sqlite3_errstr(rc));
   }
@@ -106,6 +113,13 @@ void *avant_sqlite_prepare(void *db_ptr, const char *sql, int32_t *out_rc) {
     }
     return NULL;
   }
+  if (!stmt) {
+    set_err_str("empty SQL statement");
+    if (out_rc) {
+      *out_rc = SQLITE_MISUSE;
+    }
+    return NULL;
+  }
   g_sqlite_err[0] = 0;
   if (out_rc) {
     *out_rc = 0;
@@ -131,10 +145,10 @@ int32_t avant_sqlite_reset(void *stmt_ptr) {
   }
   sqlite3_stmt *stmt = (sqlite3_stmt *)stmt_ptr;
   int rc = sqlite3_reset(stmt);
-  (void)sqlite3_clear_bindings(stmt);
   if (rc != SQLITE_OK) {
     set_err_db(sqlite3_db_handle(stmt), rc);
   }
+  (void)sqlite3_clear_bindings(stmt);
   return (int32_t)rc;
 }
 

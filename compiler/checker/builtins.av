@@ -132,6 +132,28 @@ pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
     }
     return ty_array(checker_self.t_bytes())
   }
+  if expr.callee == "read_u16_be" || expr.callee == "read_u16_le" || expr.callee == "read_i32_be" || expr.callee == "read_i32_le" || expr.callee == "read_i64_be" || expr.callee == "read_i64_le" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "${expr.callee} takes one Int byte offset")
+      return checker_self.t_int()
+    }
+    off = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    if !off.is_int() {
+      checker_self.fail(expr.args[0].loc, "the offset of ${expr.callee} must be Int, got ${off.show()}")
+    }
+    return checker_self.t_int()
+  }
+  if expr.callee == "read_f64_be" || expr.callee == "read_f64_le" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "${expr.callee} takes one Int byte offset")
+      return checker_self.t_float()
+    }
+    off = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    if !off.is_int() {
+      checker_self.fail(expr.args[0].loc, "the offset of ${expr.callee} must be Int, got ${off.show()}")
+    }
+    return checker_self.t_float()
+  }
   if expr.callee == "strip" || expr.callee == "strip_left" || expr.callee == "strip_right" {
     return checker_self.expect_no_args(expr, checker_self.t_bytes(), "${expr.callee} takes no arguments")
   }
@@ -301,6 +323,28 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
     bty = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
     if !bty.is_int() {
       checker_self.fail(expr.args[0].loc, "push_byte expects an Int byte, got ${bty.show()}")
+    }
+    return checker_self.t_void()
+  }
+  if expr.callee == "push_u16_be" || expr.callee == "push_u16_le" || expr.callee == "push_i32_be" || expr.callee == "push_i32_le" || expr.callee == "push_i64_be" || expr.callee == "push_i64_le" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "${expr.callee} takes one Int")
+      return checker_self.t_void()
+    }
+    vty = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    if !vty.is_int() {
+      checker_self.fail(expr.args[0].loc, "${expr.callee} expects Int, got ${vty.show()}")
+    }
+    return checker_self.t_void()
+  }
+  if expr.callee == "push_f64_be" || expr.callee == "push_f64_le" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "${expr.callee} takes one Float64")
+      return checker_self.t_void()
+    }
+    vty = checker_self.check_expr_as(expr.args[0], checker_self.t_float())
+    if !vty.is_float() {
+      checker_self.fail(expr.args[0].loc, "${expr.callee} expects Float64, got ${vty.show()}")
     }
     return checker_self.t_void()
   }

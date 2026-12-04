@@ -1,0 +1,139 @@
+import std.testing
+import std.process
+import std.fs
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-b"
+  dir = t.temp_dir()
+
+  t.test("trap prints symbolized backtrace by default and suppresses with AVANT_BACKTRACE=0", () {
+    src = """
+fn leaf(x: Int): Int {
+  if x == 0 {
+    panic("boom")
+  }
+  x
+}
+
+fn middle(x: Int): Int {
+  leaf(x) + 1
+}
+
+fn main {
+  puts(middle(0))
+}
+"""
+    av = "${dir}/bt.av"
+    bin = "${dir}/bt"
+    _ = fs.write(av, src)
+    cr = process.output(compiler, ["compile", av, bin, "--debug"]) else e {
+      t.check(false, "compile failed to start")
+      return nil
+    }
+    t.check(cr.status == 0, "bt.av must compile: ${cr.stderr}")
+
+    r1 = process.output(bin, []) else e {
+      t.check(false, "run failed to start")
+      return nil
+    }
+    t.check(r1.status != 0, "bt must trap")
+    t.check(r1.stderr.contains("avant runtime: boom"), "trap message present: ${r1.stderr}")
+    t.check(r1.stderr.contains("backtrace:"), "default trap prints backtrace: ${r1.stderr}")
+    t.check(r1.stderr.contains("leaf"), "backtrace names leaf: ${r1.stderr}")
+    t.check(r1.stderr.contains("middle"), "backtrace names middle: ${r1.stderr}")
+
+    r2 = process.output("env", ["AVANT_BACKTRACE=0", bin]) else e {
+      t.check(false, "env run failed to start")
+      return nil
+    }
+    t.check(r2.status != 0, "bt with AVANT_BACKTRACE=0 must trap")
+    t.check(r2.stderr.contains("avant runtime: boom"), "trap message still present")
+    t.check(!r2.stderr.contains("backtrace:"), "AVANT_BACKTRACE=0 suppresses backtrace: ${r2.stderr}")
+    nil
+  })
+
+  t.test("avant check succeeds on valid file and fails on type error", () {
+    good = "${dir}/ok.av"
+    bad = "${dir}/bad.av"
+    _ = fs.write(good, "fn main {\n  puts(1 + 2)\n}\n")
+    _ = fs.write(bad, "fn main {\n  x: Int = \"oops\"\n  puts(x)\n}\n")
+
+    r_ok = process.output(compiler, ["check", good]) else e {
+      t.check(false, "check ok failed to start")
+      return nil
+    }
+    t.check(r_ok.status == 0, "avant check on valid file exits 0: ${r_ok.stderr}")
+
+    r_bad = process.output(compiler, ["check", bad]) else e {
+      t.check(false, "check bad failed to start")
+      return nil
+    }
+    t.check(r_bad.status != 0, "avant check on invalid file exits non-zero")
+    t.check(r_bad.stderr.contains("error["), "avant check reports type error: ${r_bad.stderr}")
+    nil
+  })
+
+  t.test("avant fmt alias and --stdin work", () {
+    r1 = process.output(compiler, ["fmt", "--stdin"], input: "fn main{puts(1)}\n") else e {
+      t.check(false, "fmt --stdin failed to start")
+      return nil
+    }
+    t.check(r1.status == 0, "fmt --stdin exits 0: ${r1.stderr}")
+    t.check(r1.stdout == "fn main { puts(1) }\n", "fmt --stdin formats source: ${r1.stdout}")
+
+    r2 = process.output(compiler, ["fmt", "--stdin", "--check"], input: "fn main{puts(1)}\n") else e {
+      t.check(false, "fmt --stdin --check failed to start")
+      return nil
+    }
+    t.check(r2.status != 0, "fmt --stdin --check exits 1 on unformatted input")
+
+    r3 = process.output(compiler, ["fmt", "--stdin", "--check"], input: "fn main {\n  puts(1)\n}\n") else e {
+      t.check(false, "fmt --stdin --check canonical failed to start")
+      return nil
+    }
+    t.check(r3.status == 0, "fmt --stdin --check exits 0 on canonical input")
+    nil
+  })
+
+  t.test("avant bind exits 1 on usage errors", () {
+    r1 = process.output(compiler, ["bind"]) else e {
+      t.check(false, "bind failed to start")
+      return nil
+    }
+    t.check(r1.status == 1, "bind with no header exits 1, got ${r1.status}")
+    t.check(r1.stderr.contains("bind needs a C header"), "bind error on stderr: ${r1.stderr}")
+
+    r2 = process.output(compiler, ["bind", "${dir}/missing.h"]) else e {
+      t.check(false, "bind missing failed to start")
+      return nil
+    }
+    t.check(r2.status == 1, "bind with missing header exits 1, got ${r2.status}")
+    t.check(r2.stderr.contains("header is missing"), "bind missing error on stderr: ${r2.stderr}")
+    nil
+  })
+
+  t.test("avant test --verbose and --fail-fast work", () {
+    t1 = "${dir}/test_a.av"
+    t2 = "${dir}/test_b.av"
+    _ = fs.write(t1, "import std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.check(false, \"boom\")\n  t.finish()\n}\n")
+    _ = fs.write(t2, "import std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.check(true, \"ok\")\n  t.finish()\n}\n")
+
+    rv = process.output(compiler, ["test", "--verbose", t2]) else e {
+      t.check(false, "test --verbose failed to start")
+      return nil
+    }
+    t.check(rv.status == 0, "test --verbose passes: ${rv.stdout}${rv.stderr}")
+    t.check(rv.stdout.contains("ms)"), "test --verbose prints timing: ${rv.stdout}")
+
+    rff = process.output(compiler, ["test", "--jobs", "1", "--fail-fast", t1, t2]) else e {
+      t.check(false, "test --fail-fast failed to start")
+      return nil
+    }
+    t.check(rff.status != 0, "test --fail-fast exits non-zero on failure")
+    t.check(rff.stdout.contains("1 failed, 0 passed"), "test --fail-fast stops after first failure: ${rff.stdout}")
+    nil
+  })
+
+  t.finish()
+}

@@ -1,0 +1,565 @@
+#define _GNU_SOURCE
+#include "avant_rt.h"
+#include "avant_gc.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+/* Minimal blocking TCP and Unix domain socket runtime for std.net.
+ * Zero OpenSSL dependency; safe across spawn tasks via avant_gc_native_begin/end. */
+
+typedef struct {
+  int fd;
+} AvantNetConn;
+
+typedef struct {
+  int fd;
+  int port;
+} AvantNetListener;
+
+static __thread char g_net_err[512];
+static __thread int64_t g_net_status = 0;
+
+static void net_set_err(const char *msg) {
+  if (!msg) {
+    g_net_err[0] = 0;
+    return;
+  }
+  snprintf(g_net_err, sizeof(g_net_err), "%s", msg);
+}
+
+static void net_set_errno(const char *op, int err) {
+  snprintf(g_net_err, sizeof(g_net_err), "%s: %s", op, strerror(err));
+}
+
+static int net_set_timeout_opt(int fd, int optname, int64_t ms) {
+  struct timeval tv;
+  if (ms <= 0) {
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+  } else {
+    tv.tv_sec = (time_t)(ms / 1000);
+    tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+  }
+  return setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+
+static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t salen, int64_t timeout_ms) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return -1;
+  }
+  if (timeout_ms > 0) {
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+      return -1;
+    }
+  }
+  int rc = connect(fd, sa, salen);
+  if (rc == 0) {
+    if (timeout_ms > 0) {
+      (void)fcntl(fd, F_SETFL, flags);
+    }
+    return 0;
+  }
+  if (timeout_ms <= 0 || errno != EINPROGRESS) {
+    int saved = errno;
+    if (timeout_ms > 0) {
+      (void)fcntl(fd, F_SETFL, flags);
+    }
+    errno = saved;
+    return -1;
+  }
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = POLLOUT;
+  pfd.revents = 0;
+  int prc;
+  do {
+    prc = poll(&pfd, 1, (int)(timeout_ms > 2147483647 ? 2147483647 : timeout_ms));
+  } while (prc < 0 && errno == EINTR);
+  if (prc <= 0) {
+    int saved = (prc == 0) ? ETIMEDOUT : errno;
+    (void)fcntl(fd, F_SETFL, flags);
+    errno = saved;
+    return -1;
+  }
+  int so_err = 0;
+  socklen_t len = sizeof(so_err);
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0) {
+    int saved = errno;
+    (void)fcntl(fd, F_SETFL, flags);
+    errno = saved;
+    return -1;
+  }
+  (void)fcntl(fd, F_SETFL, flags);
+  if (so_err != 0) {
+    errno = so_err;
+    return -1;
+  }
+  return 0;
+}
+
+/* gc-lint: holds nothing (allocates and returns directly). */
+char *avant_net_last_error(void) {
+  size_t n = strlen(g_net_err);
+  char *out = avant_str_alloc(n);
+  if (n > 0) {
+    memcpy(out, g_net_err, n);
+  }
+  out[n] = 0;
+  avant_str_tag(out);
+  return out;
+}
+
+int64_t avant_net_last_status(void) {
+  return g_net_status;
+}
+
+void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) {
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!host || port < 1 || port > 65535) {
+    net_set_err("invalid host or port");
+    g_net_status = -1;
+    return NULL;
+  }
+  size_t hlen = 0;
+  const char *hp = avant_str_bytes(host, &hlen);
+  if (hlen == 0 || hlen >= 256) {
+    net_set_err("invalid host");
+    g_net_status = -1;
+    return NULL;
+  }
+  char hbuf[256];
+  memcpy(hbuf, hp, hlen);
+  hbuf[hlen] = 0;
+  char pbuf[16];
+  snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
+
+  avant_gc_native_begin();
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *res = NULL;
+  int gai = getaddrinfo(hbuf, pbuf, &hints, &res);
+  if (gai != 0 || !res) {
+    snprintf(g_net_err, sizeof(g_net_err), "getaddrinfo(%s:%lld): %s", hbuf, (long long)port, gai_strerror(gai));
+    g_net_status = -1;
+    avant_gc_native_end();
+    return NULL;
+  }
+  int fd = -1;
+  int last_errno = ECONNREFUSED;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+    if (s < 0) {
+      last_errno = errno;
+      continue;
+    }
+    if (net_connect_fd_timeout(s, ai->ai_addr, ai->ai_addrlen, timeout_ms) == 0) {
+      int one = 1;
+      (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      fd = s;
+      break;
+    }
+    last_errno = errno;
+    close(s);
+  }
+  freeaddrinfo(res);
+  avant_gc_native_end();
+
+  if (fd < 0) {
+    net_set_errno("tcp connect", last_errno);
+    g_net_status = -1;
+    return NULL;
+  }
+  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  if (!c) {
+    close(fd);
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return NULL;
+  }
+  c->fd = fd;
+  return c;
+}
+
+void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  size_t plen = 0;
+  const char *pp = path ? avant_str_bytes(path, &plen) : NULL;
+  struct sockaddr_un addr;
+  if (!pp || plen == 0 || plen >= sizeof(addr.sun_path)) {
+    net_set_err("invalid unix socket path");
+    g_net_status = -1;
+    return NULL;
+  }
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, pp, plen);
+  addr.sun_path[plen] = 0;
+
+  avant_gc_native_begin();
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    net_set_errno("unix socket", errno);
+    g_net_status = -1;
+    avant_gc_native_end();
+    return NULL;
+  }
+  if (net_connect_fd_timeout(fd, (struct sockaddr *)&addr, sizeof(addr), timeout_ms) < 0) {
+    int saved = errno;
+    close(fd);
+    net_set_errno("unix connect", saved);
+    g_net_status = -1;
+    avant_gc_native_end();
+    return NULL;
+  }
+  avant_gc_native_end();
+
+  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  if (!c) {
+    close(fd);
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return NULL;
+  }
+  c->fd = fd;
+  return c;
+}
+
+void *avant_net_tcp_listen(const char *host, int64_t port) {
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!host || port < 0 || port > 65535) {
+    net_set_err("invalid host or port");
+    g_net_status = -1;
+    return NULL;
+  }
+  size_t hlen = 0;
+  const char *hp = avant_str_bytes(host, &hlen);
+  if (hlen >= 256) {
+    net_set_err("invalid host");
+    g_net_status = -1;
+    return NULL;
+  }
+  char hbuf[256];
+  if (hlen == 0) {
+    memcpy(hbuf, "127.0.0.1", 10);
+  } else {
+    memcpy(hbuf, hp, hlen);
+    hbuf[hlen] = 0;
+  }
+  char pbuf[16];
+  snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
+
+  avant_gc_native_begin();
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  struct addrinfo *res = NULL;
+  int gai = getaddrinfo(hbuf, pbuf, &hints, &res);
+  if (gai != 0 || !res) {
+    snprintf(g_net_err, sizeof(g_net_err), "getaddrinfo(%s:%lld): %s", hbuf, (long long)port, gai_strerror(gai));
+    g_net_status = -1;
+    avant_gc_native_end();
+    return NULL;
+  }
+  int fd = -1;
+  int bound_port = (int)port;
+  int last_errno = EADDRINUSE;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+    if (s < 0) {
+      last_errno = errno;
+      continue;
+    }
+    int one = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 && listen(s, 128) == 0) {
+      struct sockaddr_storage ss;
+      socklen_t slen = sizeof(ss);
+      if (getsockname(s, (struct sockaddr *)&ss, &slen) == 0) {
+        if (ss.ss_family == AF_INET) {
+          bound_port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+          bound_port = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+        }
+      }
+      fd = s;
+      break;
+    }
+    last_errno = errno;
+    close(s);
+  }
+  freeaddrinfo(res);
+  avant_gc_native_end();
+
+  if (fd < 0) {
+    net_set_errno("tcp listen", last_errno);
+    g_net_status = -1;
+    return NULL;
+  }
+  AvantNetListener *l = (AvantNetListener *)malloc(sizeof(AvantNetListener));
+  if (!l) {
+    close(fd);
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return NULL;
+  }
+  l->fd = fd;
+  l->port = bound_port;
+  return l;
+}
+
+int64_t avant_net_listener_port(void *l_ptr) {
+  AvantNetListener *l = (AvantNetListener *)l_ptr;
+  return l ? (int64_t)l->port : 0;
+}
+
+void *avant_net_tcp_accept(void *l_ptr) {
+  AvantNetListener *l = (AvantNetListener *)l_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!l || l->fd < 0) {
+    net_set_err("listener is closed");
+    g_net_status = -1;
+    return NULL;
+  }
+  avant_gc_native_begin();
+  int fd;
+  do {
+    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  int saved = errno;
+  avant_gc_native_end();
+
+  if (fd < 0) {
+    net_set_errno("tcp accept", saved);
+    g_net_status = -1;
+    return NULL;
+  }
+  int one = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  if (!c) {
+    close(fd);
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return NULL;
+  }
+  c->fd = fd;
+  return c;
+}
+
+void avant_net_listener_close(void *l_ptr) {
+  AvantNetListener *l = (AvantNetListener *)l_ptr;
+  if (!l) {
+    return;
+  }
+  if (l->fd >= 0) {
+    close(l->fd);
+    l->fd = -1;
+  }
+  free(l);
+}
+
+int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
+  AvantNetConn *c = (AvantNetConn *)conn_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!c || c->fd < 0) {
+    net_set_err("connection is closed");
+    g_net_status = -1;
+    return -1;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(data, &n);
+  if (n == 0) {
+    return 0;
+  }
+  avant_pin((void *)data);
+  avant_gc_native_begin();
+  size_t sent = 0;
+  int failed = 0;
+  int saved = 0;
+  while (sent < n) {
+    ssize_t w = send(c->fd, p + sent, n - sent, MSG_NOSIGNAL);
+    if (w < 0 && errno == EINTR) {
+      continue;
+    }
+    if (w <= 0) {
+      saved = errno ? errno : EPIPE;
+      failed = 1;
+      break;
+    }
+    sent += (size_t)w;
+  }
+  avant_gc_native_end();
+  avant_unpin((void *)data);
+  if (failed) {
+    net_set_errno("write", saved);
+    g_net_status = -1;
+    return -1;
+  }
+  return (int64_t)sent;
+}
+
+/* gc-lint: holds nothing (buf is C stack/heap memory; no heap ref held across alloc). */
+char *avant_net_read_bytes(void *conn_ptr, int64_t max_n) {
+  AvantNetConn *c = (AvantNetConn *)conn_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!c || c->fd < 0) {
+    net_set_err("connection is closed");
+    g_net_status = -1;
+    return avant_str_empty();
+  }
+  if (max_n <= 0) {
+    return avant_str_empty();
+  }
+  size_t want = (size_t)(max_n > 1048576 ? 1048576 : max_n);
+  char stack_buf[8192];
+  char *buf = (want <= sizeof(stack_buf)) ? stack_buf : (char *)malloc(want);
+  if (!buf) {
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return avant_str_empty();
+  }
+  avant_gc_native_begin();
+  ssize_t got;
+  do {
+    got = recv(c->fd, buf, want, 0);
+  } while (got < 0 && errno == EINTR);
+  int saved = errno;
+  avant_gc_native_end();
+  if (got < 0) {
+    if (buf != stack_buf) {
+      free(buf);
+    }
+    net_set_errno("read", saved);
+    g_net_status = -1;
+    return avant_str_empty();
+  }
+  if (got == 0) {
+    if (buf != stack_buf) {
+      free(buf);
+    }
+    return avant_str_empty();
+  }
+  char *out = avant_str_alloc((size_t)got);
+  memcpy(out, buf, (size_t)got);
+  out[got] = 0;
+  avant_str_tag(out);
+  if (buf != stack_buf) {
+    free(buf);
+  }
+  return out;
+}
+
+int64_t avant_net_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
+  AvantNetConn *c = (AvantNetConn *)conn_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!c || c->fd < 0) {
+    net_set_err("connection is closed");
+    g_net_status = -1;
+    return -1;
+  }
+  if (!buf_obj || max_n <= 0) {
+    return 0;
+  }
+  size_t want = (size_t)(max_n > 1048576 ? 1048576 : max_n);
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &buf_obj);
+  int64_t cur = avant_buf_size(buf_obj);
+  avant_buf_ensure(buf_obj, cur + (int64_t)want);
+  uint8_t *dst = avant_buf_bytes(buf_obj);
+  if (!dst) {
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return -1;
+  }
+  avant_pin(dst);
+  avant_gc_native_begin();
+  ssize_t got;
+  do {
+    got = recv(c->fd, dst + cur, want, 0);
+  } while (got < 0 && errno == EINTR);
+  int saved = errno;
+  avant_gc_native_end();
+  avant_unpin(dst);
+  if (got < 0) {
+    net_set_errno("read_into", saved);
+    g_net_status = -1;
+    return -1;
+  }
+  if (got > 0) {
+    avant_buf_set_size(buf_obj, cur + (int64_t)got);
+  }
+  return (int64_t)got;
+}
+
+int64_t avant_net_set_read_timeout(void *conn_ptr, int64_t ms) {
+  AvantNetConn *c = (AvantNetConn *)conn_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!c || c->fd < 0) {
+    net_set_err("connection is closed");
+    g_net_status = -1;
+    return -1;
+  }
+  if (net_set_timeout_opt(c->fd, SO_RCVTIMEO, ms) < 0) {
+    net_set_errno("set_read_timeout", errno);
+    g_net_status = -1;
+    return -1;
+  }
+  return 0;
+}
+
+int64_t avant_net_set_write_timeout(void *conn_ptr, int64_t ms) {
+  AvantNetConn *c = (AvantNetConn *)conn_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!c || c->fd < 0) {
+    net_set_err("connection is closed");
+    g_net_status = -1;
+    return -1;
+  }
+  if (net_set_timeout_opt(c->fd, SO_SNDTIMEO, ms) < 0) {
+    net_set_errno("set_write_timeout", errno);
+    g_net_status = -1;
+    return -1;
+  }
+  return 0;
+}
+
+void avant_net_conn_close(void *conn_ptr) {
+  AvantNetConn *c = (AvantNetConn *)conn_ptr;
+  if (!c) {
+    return;
+  }
+  if (c->fd >= 0) {
+    close(c->fd);
+    c->fd = -1;
+  }
+  free(c);
+}

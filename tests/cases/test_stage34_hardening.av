@@ -1,0 +1,186 @@
+import std.testing
+import std.process
+import std.fs
+import std.sqlite
+import std.http
+import std.tls
+import std.sync
+
+fn compile_and_run_trap(compiler: String, dir: String, name: String, src: String): (Int, String) {
+  av_path = "${dir}/${name}.av"
+  bin_path = "${dir}/${name}"
+  _ = fs.write(av_path, src)
+  if cr = process.output(compiler, ["compile", av_path, bin_path]) {
+    if cr.status != 0 {
+      return (-2, cr.stderr)
+    }
+    if rr = process.output(bin_path, []) {
+      return (rr.status, rr.stderr)
+    }
+  }
+  (-1, "process.output failed")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-b"
+  dir = t.temp_dir()
+
+  t.test("closed sync.Callback.from_ptr traps cleanly instead of UAF", () {
+    src = """
+import std.sync
+
+fn main {
+  cb = sync.Callback(Int).new(42)
+  raw = cb.ptr()
+  cb.close()
+  _ = sync.Callback(Int).from_ptr(raw)
+}
+"""
+    status, stderr = compile_and_run_trap(compiler, dir, "cb_uaf", src)
+    t.check(status != 0 && status != -2, "expected runtime trap, got status=${status} stderr=${stderr}")
+    t.check(stderr.contains("closed") || stderr.contains("invalid") || stderr.contains("Callback"), "expected Callback trap message, got: ${stderr}")
+    nil
+  })
+
+  t.test("sqlite rejects empty and comment-only SQL in prepare", () {
+    db = sqlite.open(":memory:") else e {
+      t.check(false, "open failed: ${e.message()}")
+      return nil
+    }
+    defer db.close()
+    empty_err = false
+    if _ = db.prepare("") {
+      empty_err = false
+    } else {
+      empty_err = true
+    }
+    t.check(empty_err, "empty SQL must fail prepare")
+
+    comment_err = false
+    if _ = db.prepare("   -- only a comment\n") {
+      comment_err = false
+    } else {
+      comment_err = true
+    }
+    t.check(comment_err, "comment-only SQL must fail prepare")
+    nil
+  })
+
+  t.test("sqlite transaction supports immediate: true", () {
+    db = sqlite.open(":memory:") else e {
+      t.check(false, "open failed: ${e.message()}")
+      return nil
+    }
+    defer db.close()
+    _ = db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)")
+    r = db.transaction(() {
+      db.exec("INSERT INTO kv VALUES ('a', 1)")?
+    }, immediate: true)
+    ok = true
+    switch r {
+      case sqlite.SqliteError { ok = false }
+      else { }
+    }
+    t.check(ok, "immediate transaction must succeed")
+    s = db.prepare("SELECT v FROM kv WHERE k = 'a'") else e {
+      t.check(false, "prepare failed: ${e.message()}")
+      return nil
+    }
+    defer s.close()
+    has = false
+    if stepped = s.step() {
+      has = stepped
+    }
+    t.check(has, "expected inserted row")
+    t.check(s.col_int(0) == 1, "expected inserted value 1")
+    nil
+  })
+
+  t.test("sqlite reset preserves error message after constraint failure", () {
+    db = sqlite.open(":memory:") else e {
+      t.check(false, "open failed: ${e.message()}")
+      return nil
+    }
+    defer db.close()
+    _ = db.exec("CREATE TABLE uniq (id INT PRIMARY KEY)")
+    _ = db.exec("INSERT INTO uniq VALUES (1)")
+    s = db.prepare("INSERT INTO uniq VALUES (?)") else e {
+      t.check(false, "prepare failed: ${e.message()}")
+      return nil
+    }
+    defer s.close()
+    _ = s.bind_int(1, 1)
+    step_failed = false
+    if _ = s.step() {
+      step_failed = false
+    } else {
+      step_failed = true
+    }
+    t.check(step_failed, "duplicate primary key step must fail")
+    reset_msg = ""
+    switch s.reset() {
+      case err: sqlite.SqliteError { reset_msg = err.message() }
+      else { }
+    }
+    t.check(reset_msg.size > 0, "reset must return error message")
+    t.check(!reset_msg.contains("not an error"), "reset must not clobber error message: ${reset_msg}")
+    nil
+  })
+
+  t.test("http.request_unix rejects CRLF injection in method, path, and headers", () {
+    bad_m = false
+    if _ = http.request_unix("/tmp/nonexistent.sock", "GET\r\nEvil: 1", "/") {
+      bad_m = false
+    } else {
+      bad_m = true
+    }
+    t.check(bad_m, "CRLF in method must be rejected")
+
+    bad_p = false
+    if _ = http.request_unix("/tmp/nonexistent.sock", "GET", "/\r\nX-Inject: 1") {
+      bad_p = false
+    } else {
+      bad_p = true
+    }
+    t.check(bad_p, "CRLF in path must be rejected")
+
+    bad_h = false
+    if _ = http.request_unix("/tmp/nonexistent.sock", "GET", "/", headers: ["X-Test": "ok\r\nEvil: 1"]) {
+      bad_h = false
+    } else {
+      bad_h = true
+    }
+    t.check(bad_h, "CRLF in header must be rejected")
+    nil
+  })
+
+  t.test("tls.https_request rejects CRLF in method, path, and headers", () {
+    bad_m = false
+    if _ = tls.https_request("GET\r\n", "https://127.0.0.1:1/") {
+      bad_m = false
+    } else {
+      bad_m = true
+    }
+    t.check(bad_m, "CRLF in https method must be rejected")
+
+    bad_p = false
+    if _ = tls.https_request("GET", "https://127.0.0.1:1/a\r\nb") {
+      bad_p = false
+    } else {
+      bad_p = true
+    }
+    t.check(bad_p, "CRLF in https path must be rejected")
+
+    bad_h = false
+    if _ = tls.https_request("GET", "https://127.0.0.1:1/", headers: ["X-A": "1\r\nX-B: 2"]) {
+      bad_h = false
+    } else {
+      bad_h = true
+    }
+    t.check(bad_h, "CRLF in https header must be rejected")
+    nil
+  })
+
+  t.finish()
+}

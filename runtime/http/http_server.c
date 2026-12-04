@@ -515,6 +515,10 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
                                      "100-continue", 12);
       conn->head_at = 0;
       if (!conn_keep_rest(conn, s, in, in_len, off, ext)) {
+        if (in_avant) {
+          leave_avant();
+          in_avant = 0;
+        }
         return;
       }
       off = 0;
@@ -632,6 +636,10 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
         conn->corking = 0;
         if (ready) {
           if (!conn_keep_rest(conn, s, in, in_len, off, ext)) {
+            if (in_avant) {
+              leave_avant();
+              in_avant = 0;
+            }
             return;
           }
           conn_uncork(conn, s);
@@ -857,11 +865,24 @@ static void loop_replies(HttpLoop *hl, int expire) {
       }
       if (!r->ready && expire && now >= r->deadline) {
         static const char unavailable[] = "Service Unavailable";
+        char *ct = (char *)malloc(11);
+        char *hd = (char *)malloc(1);
+        char *bd = (char *)malloc(sizeof unavailable);
+        if (!ct || !hd || !bd) {
+          free(ct);
+          free(hd);
+          free(bd);
+          pthread_mutex_unlock(&g_reply_mu);
+          avant_trap_text("out of memory");
+        }
+        memcpy(ct, "text/plain", 11);
+        hd[0] = 0;
+        memcpy(bd, unavailable, sizeof unavailable);
         r->status = 503;
-        r->ctype = reply_copy("text/plain", 10);
+        r->ctype = ct;
         r->ctype_len = 10;
-        r->head = reply_copy("", 0);
-        r->body = reply_copy(unavailable, sizeof unavailable - 1);
+        r->head = hd;
+        r->body = bd;
         r->body_len = sizeof unavailable - 1;
         r->ready = 1;
       }

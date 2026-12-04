@@ -91,12 +91,13 @@ fn main: Int {
           if ack = c.read(64) {
             _ = ch.send(String.from_utf8(ack) ?? "")
           }
-          if err = c.starttls("127.0.0.1", false, cert) {
-            _ = ch.send("STARTTLS_ERR:${err.msg}")
-          } else {
-            _ = c.write_str("secret-after-upgrade")
-            if reply = c.read(128) {
-              _ = ch.send(String.from_utf8(reply) ?? "")
+          switch c.starttls("127.0.0.1", false, cert) {
+            case err: tls.TlsError { _ = ch.send("STARTTLS_ERR:${err.msg}") }
+            else {
+              _ = c.write_str("secret-after-upgrade")
+              if reply = c.read(128) {
+                _ = ch.send(String.from_utf8(reply) ?? "")
+              }
             }
           }
           c.close()
@@ -106,11 +107,12 @@ fn main: Int {
       if sc = lst.accept_plain() {
         _ = sc.read(64)
         _ = sc.write_str("OK\n")
-        if err = lst.upgrade_starttls(sc) {
-          // error
-        } else {
-          if msg = sc.read(128) {
-            _ = sc.write_str("tls:${String.from_utf8(msg) ?? ""}")
+        switch lst.upgrade_starttls(sc) {
+          case tls.TlsError { }
+          else {
+            if msg = sc.read(128) {
+              _ = sc.write_str("tls:${String.from_utf8(msg) ?? ""}")
+            }
           }
         }
         sc.close()
@@ -354,14 +356,32 @@ fn main: Int {
       done_ch = sync.Channel(Int).new(1)
       h = spawn {
         if c = tls.connect("127.0.0.1", port, false, cert) {
-          r1 = if _ = c.set_read_timeout(-1) { "1" } else { "0" }
-          r2 = if _ = c.set_write_timeout(-1) { "1" } else { "0" }
-          r3 = if _ = c.set_read_timeout(150) { "0" } else { "1" }
-          r4 = if _ = c.set_write_timeout(500) { "0" } else { "1" }
+          r1 = switch c.set_read_timeout(-1) {
+            case tls.TlsError { "1" }
+            else { "0" }
+          }
+          r2 = switch c.set_write_timeout(-1) {
+            case tls.TlsError { "1" }
+            else { "0" }
+          }
+          r3 = switch c.set_read_timeout(150) {
+            case tls.TlsError { "0" }
+            else { "1" }
+          }
+          r4 = switch c.set_write_timeout(500) {
+            case tls.TlsError { "0" }
+            else { "1" }
+          }
           r5 = if _ = c.read(64) { "UNEXPECTED_DATA" } else { "TIMED_OUT" }
           c.close()
-          r6 = if _ = c.set_read_timeout(100) { "1" } else { "0" }
-          r7 = if _ = c.set_write_timeout(100) { "1" } else { "0" }
+          r6 = switch c.set_read_timeout(100) {
+            case tls.TlsError { "1" }
+            else { "0" }
+          }
+          r7 = switch c.set_write_timeout(100) {
+            case tls.TlsError { "1" }
+            else { "0" }
+          }
           _ = ch.send("${r1}${r2}${r3}${r4}${r6}${r7}:${r5}")
         } else {
           _ = ch.send("CONN_ERR")
@@ -456,7 +476,10 @@ fn main: Int {
           z = if zb = c.read_exact(0) { zb.size } else { -1 }
           c.close()
           c.close()
-          e1 = if _ = c.starttls("127.0.0.1", true) { "1" } else { "0" }
+          e1 = switch c.starttls("127.0.0.1", true) {
+            case tls.TlsError { "1" }
+            else { "0" }
+          }
           e2 = if _ = c.write("x".bytes) { "0" } else { "1" }
           e3 = if _ = c.read(16) { "0" } else { "1" }
           _ = ch.send("${z}:${e1}${e2}${e3}")
@@ -467,7 +490,10 @@ fn main: Int {
       }
       if sc = lst.accept() {
         sc.close()
-        t.check(if _ = lst.upgrade_starttls(sc) { true } else { false }, "upgrade_starttls on closed conn fails")
+        t.check(switch lst.upgrade_starttls(sc) {
+          case tls.TlsError { true }
+          else { false }
+        }, "upgrade_starttls on closed conn fails")
       }
       _ = h.join()
       t.check_eq(ch.recv() ?? "", "0:111", "read_exact(0) and closed Conn error paths")

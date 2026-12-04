@@ -17,11 +17,11 @@ Each table names its machine and day (all on a server, AMD EPYC 7351P, with boos
 
 ## LangArena
 
-[LangArena](https://github.com/kostya/LangArena) runs the same tasks in many languages. Seconds, lower is better; **bold** is the best of the five. Each task is one process: wall-clock time and peak memory (`ru_maxrss`, and the exact peak beside it, below). The server: AMD EPYC 7351P (Zen 1, 16 cores, 32 threads), boost off at a fixed 2.4 GHz, governor `performance`. Avant: 2026-12-04, release 0.56.0, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` (total compile time 11.779 s across all 50 tasks), all 50 checksums correct; the others: 2026-11-14 (with their exact peaks measured on 2026-12-02).
+[LangArena](https://github.com/kostya/LangArena) runs the same tasks in many languages. Seconds, lower is better; **bold** is the best of the five. Each task is one process: wall-clock time and peak memory (`ru_maxrss`, and the exact peak beside it, below). The server: AMD EPYC 7351P (Zen 1, 16 cores, 32 threads), boost off at a fixed 2.4 GHz, governor `performance`. Avant: 2026-12-04, release 0.57.0, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` (total compile time 11.770 s across all 50 tasks), all 50 checksums correct; the others: 2026-11-14 (with their exact peaks measured on 2026-12-02).
 
 | Language | 50 tasks (s) | Average peak memory (`ru_maxrss`) | Average peak memory (exact) | time × Avant | peak memory × Avant (`ru_maxrss`) | peak memory × Avant (exact) | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **85.459** | 27.3 MB | 27.7 MB | 1.00× | 1.00× | 1.00× | 1.00× |
+| Avant | **85.232** | 27.3 MB | 27.7 MB | 1.00× | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 23.2 MB | 1.61× | 0.84× | 0.84× | 1.69× |
 | C (GCC) | 143.231 | 23.0 MB | **23.1 MB** | 1.68× | 0.84× | 0.83× | 1.75× |
 | Rust | 137.709 | 29.3 MB | 29.6 MB | 1.61× | 1.07× | 1.07× | 1.71× |
@@ -30,7 +30,7 @@ Each table names its machine and day (all on a server, AMD EPYC 7351P, with boos
 
 The geometric-mean column is the mean over the 50 tasks of each task's time over Avant's, so every task weighs alike; the total is dominated by the longest tasks.
 
-**Against release 0.55.0, on the same machine and by the same method:** total wall time stays flat within run-to-run noise (85.315 s → 85.459 s, +0.17%) while adding exact per-site `FILE:LINE:COL` bounds and runtime trap diagnostics across all 18 runtime trap families, `defer expr`, optional chaining `?.`, lightweight value tuples `(A, B)`, and safe `for`/lambda shadowing. Average peak RSS is unchanged at 27.3 MB (27.27 MB), and total compile time across all 50 tasks dropped 7.0% (12.665 s → 11.779 s).
+**Against release 0.56.0, on the same machine and by the same method:** total wall time improved slightly (85.459 s → 85.232 s, -0.27%) with average peak RSS unchanged at 27.3 MB (27.31 MB) and total compile time across all 50 tasks unchanged at 11.770 s, while delivering compiler soundness fixes, runtime/networking/SQLite/TLS hardening, default `%rbp` trap backtraces, `std.net`, `std.path`, `std.log`, `sync.AtomicInt`/`AtomicBool`, binary endianness primitives, PBKDF2-HMAC-SHA256, gzip, and uniform `Void | ErrType` error contracts.
 
 **Read the total task by task**: ten rows call a library (†), C's two A* rows are not the references' algorithm (‡), and two rows carry collection hints ([Reading these numbers](#reading-these-numbers)).
 
@@ -138,11 +138,11 @@ The tables understate allocation-heavy code: the two rows that would be worse ar
 
 ## HTTP and WebSocket servers
 
-The most basic server in each language: `GET /` answered with `hello` over keep-alive connections, each an optimized build, on the LangArena server (AMD EPYC 7351P, boost off at 2.4 GHz). Avant release 0.56.0 was measured on 2026-12-04 (median of 5 runs: Method A8 339,442–352,976 req/s, Method B 4,140,645–4,197,116 req/s, 0.0 bytes allocated per request, 0 collections); the other seven servers were measured in one session on 2026-12-02 (median of 3 runs). Each run is a fresh server, one checked request, a 2-second warm-up and the measured load; every server passed the same correctness checks first (pipelined and split requests, a client that closes without reading). Sources and script: `bench/http/`.
+The most basic server in each language: `GET /` answered with `hello` over keep-alive connections, each an optimized build, on the LangArena server (AMD EPYC 7351P, boost off at 2.4 GHz). Avant release 0.57.0 was measured on 2026-12-04 (median of 5 runs: Method A8 347,774–352,988 req/s, Method B 4,141,845–4,227,166 req/s, 0.0 bytes allocated per request, 0 collections); the other seven servers were measured in one session on 2026-12-02 (median of 3 runs). Each run is a fresh server, one checked request, a 2-second warm-up and the measured load; every server passed the same correctness checks first (pipelined and split requests, a client that closes without reading). Sources and script: `bench/http/`.
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 349,287 | 3.8 MB | **4,165,927** | 4.2 MB |
+| Avant (`std.http`) | 351,798 | 3.8 MB | **4,172,331** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -155,11 +155,11 @@ The most basic server in each language: `GET /` answered with `hello` over keep-
 
 **The first column is not a ranking**: `wrk`'s eight threads use 7.5 to 8 of their 8 cores for every row from 320,000 requests a second up, so it shows that none of those six servers is the limit at 256 connections, and what each costs in memory. Pipelined, Avant answers the most requests at the least memory. hyper and fasthttp also send a `Date` header (121 and 139 bytes an answer against Avant's 84), Valk does not.
 
-The WebSocket echo: messages per second over 8 connections for 10 seconds (Avant 0.56.0 on 2026-12-04, median of 3 runs: 79,854–88,145 msg/s; other servers on 2026-12-02, median of 3 runs).
+The WebSocket echo: messages per second over 8 connections for 10 seconds (Avant 0.57.0 on 2026-12-04; other servers on 2026-12-02, median of 3 runs).
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 82,733 | 4.7 MB |
+| Avant (`std.http`) | 78,492 | 4.7 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -181,15 +181,15 @@ These notes are about [LangArena](#langarena).
 
 ## Garbage collector
 
-Valk's garbage-collector benchmark suite, from [Valk](https://github.com/valk-lang/valk) 0.8.5 (`examples/bench/gc`, where it exists for Valk, Go, D and C#), with Avant, Crystal and Java ports; the programs, the runner and the full method are in `bench/valk-gc/` (its README). Seven scenarios, each isolating one cost of a collector, run in one process in upstream's order; each program prints each scenario's own time (`time_us`), and peak memory is GNU `time`'s `%M` of the process. One unmeasured warm-up round, then seven rounds; in each round every row runs once as a fresh process, the order rotating; every run's verification values checked. Avant release 0.56.0 measured on 2026-12-04 on the whole machine (other runtimes measured on 2026-12-02 on the same machine):
+Valk's garbage-collector benchmark suite, from [Valk](https://github.com/valk-lang/valk) 0.8.5 (`examples/bench/gc`, where it exists for Valk, Go, D and C#), with Avant, Crystal and Java ports; the programs, the runner and the full method are in `bench/valk-gc/` (its README). Seven scenarios, each isolating one cost of a collector, run in one process in upstream's order; each program prints each scenario's own time (`time_us`), and peak memory is GNU `time`'s `%M` of the process. One unmeasured warm-up round, then seven rounds; in each round every row runs once as a fresh process, the order rotating; every run's verification values checked. Avant release 0.57.0 measured on 2026-12-04 on the whole machine (other runtimes measured on 2026-12-02 on the same machine):
 
 ```
-date: 2026-12-04T00:28:09Z (Avant 0.56.0); 2026-12-02T10:32:41Z (reference runtimes)
+date: 2026-12-04T15:16:59Z (Avant 0.57.0); 2026-12-02T10:32:41Z (reference runtimes)
 kernel: Linux 7.3.4-zabbly+
 cpu: AMD EPYC 7351P 16-Core Processor (32 threads)
 governor: performance x32
-memory: 128789 MB total, 125314 MB available
-avant: release 0.56.0 (avant-c-release, sha256 7aa2e18333cb2cbc)
+memory: 128789 MB total, 125711 MB available
+avant: release 0.57.0 (avant-c-release, sha256 f93174bd31b547bb)
 valk: valk-0.8.5
 go: go version go1.26.0 linux/amd64 GOAMD64=v1
 ldc2: LDC - the LLVM D compiler (1.41.0):   based on DMD v2.111.0 and LLVM 19.1.7 
@@ -218,7 +218,7 @@ sets: headline variants iso
 
 | Row | 1 short-lived | 2 stable collects | 3 build chain | 4 free chain | 5 mutate links | 6 churn + live | 7 tree churn | Peak RSS, MB (the process) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Avant `--release` (x86-64-v2, the compiler's default) | 39.8 (38.3–39.8) | 5.06 (5.04–5.09) | 206 (204–208) | 0.459 (0.448–0.472) | 16.9 (16.9–17.0) | 34.5 (34.4–34.6) | 139 (139–142) | 85.7 (85.7–86.0) |
+| Avant `--release` (x86-64-v2, the compiler's default) | 39.8 (38.0–41.6) | 5.11 (5.06–5.15) | 205 (200–233) | 0.463 (0.442–0.493) | 16.9 (16.9–17.0) | 34.5 (34.2–34.8) | 140 (139–148) | 85.7 (85.7–86.0) |
 | Avant `--release --cpu=v3` | 39.8 (38.3–39.8) | 5.08 (5.05–5.18) | 185 (183–185) | 0.476 (0.446–0.503) | 16.9 (16.9–17.0) | 34.6 (34.5–35.9) | 139 (139–140) | 85.8 (85.6–86.0) |
 | Valk 0.8.5 `--release` | 39.9 (39.6–41.0) | 0.865 (0.841–0.903) | 171 (168–174) | 85.5 (84.8–85.8) | 21.1 (21.0–21.2) | 19.7 (19.1–20.6) | 110 (109–132) | 81.1 (81.1–81.2) |
 | Go | 371 (367–373) | 16845 (16618–16972) | 272 (268–276) | 278 (13.8–329) | 16.9 (16.9–17.0) | 327 (318–331) | 801 (777–847) | 44.3 (43.0–44.8) |
@@ -254,7 +254,7 @@ A verdict is `leads` when Avant's slowest run is faster than Valk's fastest, `tr
 
 | Row | 1 short-lived | 2 stable collects | 3 build chain | 4 free chain | 5 mutate links | 6 churn + live | 7 tree churn | Peak RSS, MB (the process) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Avant `--release` (x86-64-v2, the compiler's default) | 39.8 (38.3–39.8) | 5.06 (5.04–5.09) | 206 (204–208) | 0.459 (0.448–0.472) | 16.9 (16.9–17.0) | 34.5 (34.4–34.6) | 139 (139–142) | 85.7 (85.7–86.0) |
+| Avant `--release` (x86-64-v2, the compiler's default) | 39.8 (38.0–41.6) | 5.11 (5.06–5.15) | 205 (200–233) | 0.463 (0.442–0.493) | 16.9 (16.9–17.0) | 34.5 (34.2–34.8) | 140 (139–148) | 85.7 (85.7–86.0) |
 | Avant `--release --cpu=baseline` | 38.5 (38.0–39.7) | 5.08 (5.05–5.18) | 182 (182–184) | 0.468 (0.456–0.643) | 16.9 (16.9–17.0) | 34.4 (34.2–34.7) | 138 (137–198) | 85.8 (85.8–86.0) |
 | Avant, young collections (not complete collections) | 39.6 (38.0–39.9) | 5.09 (5.07–5.95) | 184 (183–185) | 6.19 (6.10–6.80) | 16.9 (16.8–17.0) | 26.4 (26.2–26.6) | 143 (143–144) | 104.4 (104.3–104.6) |
 | Avant `--release --cpu=v3` | 39.8 (38.3–39.8) | 5.08 (5.05–5.18) | 185 (183–185) | 0.476 (0.446–0.503) | 16.9 (16.9–17.0) | 34.6 (34.5–35.9) | 139 (139–140) | 85.8 (85.6–86.0) |
@@ -342,7 +342,7 @@ Avant is the `--release` row. Memory is the peak RSS of the process that ran the
 
 ## Standard library (SQLite and TLS)
 
-Two cross-language micro-suites (`bench/sqlite/run.sh` and `bench/tls/run.sh`) measure Avant's `std.sqlite` and `std.tls` bindings against equivalent implementations in C, Rust, Go and Crystal on the same machine (AMD EPYC 7351P, 2.4 GHz, boost off), median (minimum–maximum) of 5 runs per language. Toolchains: Avant 0.56.0 (`--release --cpu=v3`, 2026-12-04), Clang 21.1.8 (`-O3 -march=x86-64-v3`), rustc 1.93.1 (`-C opt-level=3 -C target-cpu=x86-64-v3`), Go 1.26.0, Crystal 1.21.1 (`--release --no-debug --mcpu=x86-64-v3`), OpenSSL 3.5.5 (reference languages measured 2026-12-03).
+Two cross-language micro-suites (`bench/sqlite/run.sh` and `bench/tls/run.sh`) measure Avant's `std.sqlite` and `std.tls` bindings against equivalent implementations in C, Rust, Go and Crystal on the same machine (AMD EPYC 7351P, 2.4 GHz, boost off), median (minimum–maximum) of 5 runs per language. Toolchains: Avant 0.57.0 (`--release --cpu=v3`, 2026-12-04), Clang 21.1.8 (`-O3 -march=x86-64-v3`), rustc 1.93.1 (`-C opt-level=3 -C target-cpu=x86-64-v3`), Go 1.26.0, Crystal 1.21.1 (`--release --no-debug --mcpu=x86-64-v3`), OpenSSL 3.5.5 (reference languages measured 2026-12-03).
 
 As with the library-backed rows of LangArena ([Reading these numbers](#reading-these-numbers)), most of the CPU time in both suites is spent inside SQLite or OpenSSL (or Go's `crypto/tls`). These tables measure how much overhead each language's binding, FFI transitions, blocking-call safepoints, and string/byte wrappers add on top of the underlying engine.
 
@@ -354,7 +354,7 @@ Every language links the same vendored SQLite 3.54.1 amalgamation (`runtime/buil
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | C (Clang) | **315** (312–316) | 155 (153–156) | **75** (74–76) | **42** (42–43) | **26** (26–27) | **14** (14–14) | **10.2** (10.1–10.2) | 1.00× |
 | Rust | 335 (335–336) | **153** (152–153) | 85 (84–86) | 55 (55–55) | **26** (26–26) | **14** (14–14) | 10.5 (10.4–10.5) | 1.06× |
-| Avant (`std.sqlite`) | 354 (350–355) | 160 (158–160) | 89 (88–90) | 59 (57–59) | 30 (29–30) | 15 (15–15) | 11.7 (11.6–11.7) | 1.12× |
+| Avant (`std.sqlite`) | 348 (346–350) | 158 (157–159) | 89 (88–90) | 55 (53–55) | 30 (29–30) | 15 (14–15) | 12.0 (11.9–12.0) | 1.10× |
 | Crystal | 376 (375–378) | 185 (183–186) | 88 (88–89) | 58 (57–59) | 27 (27–28) | 16 (15–16) | 11.5 (11.3–11.8) | 1.19× |
 | Go (CGO) | 668 (666–676) | 280 (280–284) | 156 (156–158) | 162 (162–163) | 38 (38–41) | 28 (28–35) | 16.5 (16.0–16.5) | 2.12× |
 
@@ -366,7 +366,7 @@ Avant, C, Rust and Crystal link the system OpenSSL 3.5.5 (`-lssl -lcrypto`); Go 
 
 | Language | Total (ms) | 128 MiB bulk (ms) | 200 handshakes (ms) | 5,000 × 64 B echo (ms) | Peak RSS (MB) | × C |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant (`std.tls`) | 1095 (1088–1117) | 221 (170–246) | **631** (630–678) | 237 (229–242) | 10.2 (10.1–11.0) | 1.02× |
+| Avant (`std.tls`) | 1104 (1088–1125) | 222 (213–248) | **633** (630–640) | 230 (230–260) | 10.2 (9.9–10.4) | 1.03× |
 | C (Clang) | 1071 (1061–1102) | 210 (209–235) | 633 (629–647) | 215 (213–230) | **8.2** (7.9–8.3) | 1.00× |
 | Rust | 1071 (1043–1108) | 211 (147–257) | **632** (630–674) | 215 (213–228) | 8.8 (8.5–8.9) | 1.00× |
 | Go (`crypto/tls`) | 1105 (1089–1122) | **181** (171–200) | 764 (760–767) | **154** (154–159) | 12.3 (11.7–12.6) | 1.03× |

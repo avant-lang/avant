@@ -2963,7 +2963,10 @@ void *avant_callback_ptr(void *obj) {
 
 void *avant_callback_from_ptr(void *p) {
   if (!p) {
-    avant_trap_c_null_at("sync.Callback.from_ptr", 0);
+    avant_trap_c_null_at("sync.Callback.from_ptr", -1);
+  }
+  if (!avant_gc_is_pinned(p)) {
+    avant_trap_text("sync.Callback.from_ptr: callback has been closed or is invalid");
   }
   return p;
 }

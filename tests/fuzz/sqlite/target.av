@@ -1,0 +1,36 @@
+// std.sqlite on arbitrary SQL text: open an in-memory database and run
+// prepare/step/exec on any bytes. Must return a result or SqliteError,
+// never trap or corrupt memory.
+import kit
+import std.sqlite
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn one(data: Bytes) {
+  sql = data.to_s()
+  db = sqlite.open(":memory:") else e {
+    kit.fail("sqlite.open(:memory:) failed: ${e.message()}")
+    return
+  }
+  defer db.close()
+  if s = db.prepare(sql) {
+    defer s.close()
+    _ = s.step()
+    _ = s.reset()
+  }
+  _ = db.exec(sql)
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

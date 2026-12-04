@@ -1,3 +1,5 @@
+#include <sys/stat.h>
+
 static void timers_close(AvantHttpServer *srv) {
   if (srv->ptimer) {
     us_timer_close(srv->ptimer);
@@ -392,7 +394,12 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
     return NULL;
   }
   srv->nloops = 1;
-  unlink(path);
+  {
+    struct stat st_unix;
+    if (lstat(path, &st_unix) == 0 && S_ISSOCK(st_unix.st_mode)) {
+      unlink(path);
+    }
+  }
   if (loop_create(srv, &srv->loops[0], path, -1) != 0) {
     srv_teardown(srv);
     set_status(1);
@@ -429,7 +436,13 @@ avant_int avant_http_prefork_stopped(void) {
 avant_int avant_http_fork_worker(void) {
   fflush(stdout);
   fflush(stderr);
-  return (avant_int)fork();
+  pid_t p = fork();
+  if (p == 0) {
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    g_prefork_stop = 0;
+  }
+  return (avant_int)p;
 }
 
 avant_int avant_http_wait_any(int32_t *out_status) {
@@ -490,8 +503,6 @@ void avant_http_sleep_ms(int32_t ms) {
   ts.tv_nsec = (long)(ms % 1000) * 1000000L;
   nanosleep(&ts, NULL);
 }
-
-#include <sys/stat.h>
 
 int32_t avant_http_chmod_unix(const char *path, int32_t mode) {
   if (!path || !path[0] || mode <= 0) {
@@ -865,26 +876,41 @@ static size_t http_value_end(const char *s, size_t n) {
  * (this thread's buffer, read at once) and std.http raises it at the
  * program's call (in a handler, a trap that fails its request: answered
  * 500); NULL when both are good. */
+/* gc-lint: holds nothing (msg is C stack memory; name/value not read after alloc). */
 const char *avant_http_header_check(const char *name, const char *value) {
   size_t nn = avant_str_n(name);
   size_t vn = avant_str_n(value);
   size_t i;
   char esc[300];
-  static _Thread_local char msg[600];
+  char msg[600];
   if (nn == 0 || http_token_end(name, nn) < nn) {
     escape_into(esc, name, nn);
-    snprintf(msg, sizeof msg,
-             "http.Response.header name \"%s\" is not a token: a header name is letters, digits and !#$%%&'*+-.^_`|~ (RFC 9110)",
-             esc);
-    return msg;
+    int k = snprintf(msg, sizeof msg,
+                     "http.Response.header name \"%s\" is not a token: a header name is letters, digits and !#$%%&'*+-.^_`|~ (RFC 9110)",
+                     esc);
+    size_t mn = (k > 0) ? ((size_t)k < sizeof msg ? (size_t)k : sizeof msg - 1) : 0;
+    char *out = avant_str_alloc(mn);
+    if (mn > 0) {
+      memcpy(out, msg, mn);
+    }
+    out[mn] = 0;
+    avant_str_tag(out);
+    return out;
   }
   i = http_value_end(value, vn);
   if (i < vn) {
     escape_into(esc, name, nn);
-    snprintf(msg, sizeof msg,
-             "http.Response.header value of %s holds a control character (byte %u at %zu): a header value holds no CR, LF or other control character but tab (RFC 9110)",
-             esc, (unsigned)(unsigned char)value[i], i);
-    return msg;
+    int k = snprintf(msg, sizeof msg,
+                     "http.Response.header value of %s holds a control character (byte %u at %zu): a header value holds no CR, LF or other control character but tab (RFC 9110)",
+                     esc, (unsigned)(unsigned char)value[i], i);
+    size_t mn = (k > 0) ? ((size_t)k < sizeof msg ? (size_t)k : sizeof msg - 1) : 0;
+    char *out = avant_str_alloc(mn);
+    if (mn > 0) {
+      memcpy(out, msg, mn);
+    }
+    out[mn] = 0;
+    avant_str_tag(out);
+    return out;
   }
   return NULL;
 }

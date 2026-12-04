@@ -1749,6 +1749,9 @@ pub class Checker {
         }
         refuse_bind_outer_name(el, el.loc)
         bind(el.bind, success)
+        if el.opt_chain && success.is_struct() {
+          note_for_var(el.bind, 7)
+        }
       } else if !got.is_bool() {
         fail(cond.loc, "if condition must be Bool, got ${got.show()}")
       }
@@ -1759,6 +1762,7 @@ pub class Checker {
   // each binding in scope for the elements after it and the
   // then-block; the else-block sees none of them.
   pub fn check_if_chain(stmt: Stmt, expected: Ty, at_tail: Bool) {
+    saved_for = self.walk.for_names.size
     self.push_scope()
     for el in stmt.pre {
       check_cond_element(el)
@@ -1766,6 +1770,7 @@ pub class Checker {
     check_cond_element(stmt)
     check_body(stmt.then_body, expected, false)
     self.pop_scope()
+    self.end_for_vars(saved_for)
     if stmt.else_bind.size > 0 {
       check_else_bind(stmt)
       return
@@ -1919,6 +1924,13 @@ pub class Checker {
         }
         if reject_clayout_value(got, value.loc) {
           return
+        }
+        if target.ident.starts_with("__tup") && target.ident.size > 6 {
+          arity_s = target.ident.slice(5, 6)
+          if !(got.is_struct() && got.mod_name == "prelude_tuples" && "${got.ty_args.size}" == arity_s) {
+            fail(stmt.loc, "cannot destructure ${got.show()} into ${arity_s} variables: expected a ${arity_s}-element tuple")
+            return
+          }
         }
         bind(target.ident, got)
         target.ty = got

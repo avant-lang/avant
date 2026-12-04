@@ -1,0 +1,46 @@
+// Standalone fixture exercising v0.55-v0.56 language features for the
+// front-end fuzzer corpus: const class, defer, ?., tuples, triple-quoted
+// strings, wrapping arithmetic, and higher-order array methods.
+
+struct Vec2 {
+  pub x: Int = 0
+  pub y: Int = 0
+}
+
+const class Config {
+  pub name: String
+  pub limit: Int
+  pub origin: Vec2
+
+  fn initialize(self.name, self.limit, self.origin) {
+  }
+}
+
+class Holder {
+  pub label: String = ""
+  pub next: Holder? = nil
+
+  fn initialize(self.label) {
+  }
+}
+
+fn pair_sum(p: (Int, Int)): Int {
+  a, b = p
+  (a &+ b) &- (a &* 0)
+}
+
+fn main {
+  cfg = Config.new("demo", 10, Vec2 { x: 1, y: 2 })
+  doc = """
+    name: ${cfg.name}
+    limit: ${cfg.limit}
+  """
+  h = Holder.new("root")
+  h.next = Holder.new("leaf")
+  leaf = h.next?.label ?? "none"
+  xs = [1, 2, 3, 4]
+  ys = xs.map((x) { x * 2 }).select((x) { x > 2 })
+  total = ys.reduce(0, (acc, x) { acc + x })
+  defer puts("done:${leaf}:${total}:${pair_sum((cfg.origin.x, cfg.origin.y))}")
+  puts(doc.strip())
+}

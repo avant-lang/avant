@@ -306,7 +306,7 @@ src zlib.av <<'EOF'
 import std.zlib
 
 fn main {
-  if back = "hello zlib".bytes.compress().uncompress() {
+  if packed = "hello zlib".bytes.compress(), back = packed.uncompress() {
     puts(String.from_utf8(back) ?? "")
   }
 }

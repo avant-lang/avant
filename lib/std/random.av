@@ -106,6 +106,27 @@ pub fn bytes(n: Int): Bytes {
   random_os.avant_os_entropy_bytes(n)
 }
 
+// A random RFC 4122 version 4 UUID from system entropy, lower-case hyphenated.
+pub fn uuid4: String {
+  b = bytes(16)
+  hex = "0123456789abcdef"
+  out = Buf.new(36)
+  for i in 0..16 {
+    v = b[i]
+    if i == 6 {
+      v = (v & 15) | 64
+    } else if i == 8 {
+      v = (v & 63) | 128
+    }
+    if i == 4 || i == 6 || i == 8 || i == 10 {
+      out.push_byte('-')
+    }
+    out.push_byte(hex[v >> 4])
+    out.push_byte(hex[v & 15])
+  }
+  out.to_s()
+}
+
 fn mix(x: UInt64): UInt64 {
   z = (x ^ (x >> 30)) &* 13787848793156543929
   z = (z ^ (z >> 27)) &* 10723151780598845931

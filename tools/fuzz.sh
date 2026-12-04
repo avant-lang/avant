@@ -166,7 +166,7 @@ fi
 w=$out/$target
 mkdir -p "$w/corpus" "$w/crashes" "$w/src" || exit 2
 compose "$w/src" || exit 2
-if ! env AVANT_RUNTIME_SANITIZE=fuzzer AVANT_RE2C="$root/bin/re2c" "$compiler" compile "$w/src/target.av" "$w/target.part" --release --cc "$root/tests/fuzz/kit_engine.c" > "$w/compile.log" 2>&1 < /dev/null; then
+if ! env AVANT_RUNTIME_SANITIZE=fuzzer AVANT_CODE_SANITIZE=fuzzer AVANT_RE2C="$root/bin/re2c" "$compiler" compile "$w/src/target.av" "$w/target.part" --release --cc "$root/tests/fuzz/kit_engine.c" > "$w/compile.log" 2>&1 < /dev/null; then
   echo "fuzz.sh: $target did not compile:" >&2
   head -40 "$w/compile.log" >&2
   exit 2

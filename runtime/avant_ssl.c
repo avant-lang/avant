@@ -94,7 +94,10 @@ static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t l
     pfd.fd = fd;
     pfd.events = POLLOUT;
     pfd.revents = 0;
-    int pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 10000);
+    int pr;
+    do {
+      pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 10000);
+    } while (pr < 0 && errno == EINTR);
     if (pr <= 0) {
       errno = (pr == 0) ? ETIMEDOUT : errno;
       return -1;
@@ -139,20 +142,23 @@ void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) 
     set_err(gai_strerror(gai));
     return NULL;
   }
+  int last_errno = 0;
   for (p = res; p != NULL; p = p->ai_next) {
     fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
     if (fd < 0) {
+      last_errno = errno;
       continue;
     }
     if (connect_with_timeout(fd, p->ai_addr, p->ai_addrlen, timeout_ms) == 0) {
       break;
     }
+    last_errno = errno;
     close(fd);
     fd = -1;
   }
   freeaddrinfo(res);
   if (fd < 0) {
-    set_err(strerror(errno ? errno : ECONNREFUSED));
+    set_err(strerror(last_errno ? last_errno : ECONNREFUSED));
     return NULL;
   }
   int one = 1;
@@ -329,13 +335,15 @@ void *avant_ssl_accept(void *listener_ptr) {
     set_err("listener is closed");
     return NULL;
   }
-  int cfd = accept(l->fd, NULL, NULL);
+  int cfd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
   if (cfd < 0) {
     set_err(strerror(errno));
     return NULL;
   }
   int one = 1;
   setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  /* Guard the blocking TLS handshake against slowloris clients. */
+  set_sock_timeout(cfd, 30000);
   SSL *ssl = SSL_new(l->ctx);
   if (!ssl) {
     set_err_openssl("SSL_new failed");
@@ -350,6 +358,9 @@ void *avant_ssl_accept(void *listener_ptr) {
     close(cfd);
     return NULL;
   }
+  /* Clear handshake timeout so idle persistent connections behave as expected
+   * unless the caller configures set_read_timeout / set_write_timeout. */
+  set_sock_timeout(cfd, 0);
   AvantTlsConn *c = (AvantTlsConn *)calloc(1, sizeof(AvantTlsConn));
   if (!c) {
     SSL_free(ssl);
@@ -410,7 +421,7 @@ void *avant_ssl_accept_plain(void *listener_ptr) {
     set_err("listener is closed");
     return NULL;
   }
-  int cfd = accept(l->fd, NULL, NULL);
+  int cfd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
   if (cfd < 0) {
     set_err(strerror(errno));
     return NULL;
@@ -481,7 +492,16 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
       ERR_clear_error();
       w = (ssize_t)SSL_write(c->ssl, p + sent, chunk);
       if (w <= 0) {
-        set_err_openssl("TLS write failed");
+        int serr = SSL_get_error(c->ssl, (int)w);
+        if (serr == SSL_ERROR_SYSCALL && errno == EINTR) {
+          continue;
+        }
+        if ((serr == SSL_ERROR_SYSCALL || serr == SSL_ERROR_WANT_WRITE ||
+             serr == SSL_ERROR_WANT_READ) && errno != 0) {
+          set_err(strerror(errno));
+        } else {
+          set_err_openssl("TLS write failed");
+        }
         failed = 1;
         break;
       }
@@ -531,16 +551,27 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   avant_gc_native_begin();
   ssize_t got = 0;
   if (c->is_tls) {
-    ERR_clear_error();
-    got = (ssize_t)SSL_read(c->ssl, buf, (int)want);
-    if (got < 0) {
+    for (;;) {
+      ERR_clear_error();
+      got = (ssize_t)SSL_read(c->ssl, buf, (int)want);
+      if (got > 0) {
+        break;
+      }
       int err = SSL_get_error(c->ssl, (int)got);
+      if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
+        continue;
+      }
       if (err == SSL_ERROR_ZERO_RETURN) {
         got = 0;
+      } else if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
+                  err == SSL_ERROR_WANT_WRITE) && errno != 0) {
+        set_err(strerror(errno));
+        g_ssl_status = -1;
       } else {
-        set_err_openssl("TLS read failed");
+        set_err_openssl("TLS read failed (unexpected EOF or protocol error)");
         g_ssl_status = -1;
       }
+      break;
     }
   } else {
     do {
@@ -595,16 +626,27 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
   avant_gc_native_begin();
   ssize_t got = 0;
   if (c->is_tls) {
-    ERR_clear_error();
-    got = (ssize_t)SSL_read(c->ssl, dst + cur, (int)want);
-    if (got < 0) {
+    for (;;) {
+      ERR_clear_error();
+      got = (ssize_t)SSL_read(c->ssl, dst + cur, (int)want);
+      if (got > 0) {
+        break;
+      }
       int err = SSL_get_error(c->ssl, (int)got);
+      if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
+        continue;
+      }
       if (err == SSL_ERROR_ZERO_RETURN) {
         got = 0;
+      } else if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
+                  err == SSL_ERROR_WANT_WRITE) && errno != 0) {
+        set_err(strerror(errno));
+        g_ssl_status = -1;
       } else {
-        set_err_openssl("TLS read failed");
+        set_err_openssl("TLS read failed (unexpected EOF or protocol error)");
         g_ssl_status = -1;
       }
+      break;
     }
   } else {
     do {

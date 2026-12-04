@@ -103,6 +103,7 @@
 # (with --bless: `N blessed, M failed`). Exit 0 when M = 0, 1 when M > 0, 2
 # on a usage or tool error.
 set -u
+export AVANT_BACKTRACE=0
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
@@ -116,7 +117,8 @@ while [ $# -gt 0 ]; do
     --bless) bless=1; shift ;;
     --set) [ $# -ge 2 ] || { echo "run-goldens: --set needs a value" >&2; exit 2; }; sets=$2; shift 2 ;;
     --set=*) sets=${1#--set=}; shift ;;
-    -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -u
+export AVANT_BACKTRACE=0/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     --) shift; break ;;
     -*) echo "run-goldens: unknown option $1" >&2; exit 2 ;;
     *) explicit="$explicit $1"; shift ;;

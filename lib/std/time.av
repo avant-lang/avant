@@ -141,6 +141,42 @@ pub struct Time {
     }
     0
   }
+
+  // Milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+  pub fn unix_ms: Int {
+    self.sec * 1000 + self.nsec / 1000000
+  }
+
+  // A new Time offset by ms milliseconds (positive or negative).
+  pub fn add_ms(ms: Int): Time {
+    total_ns = self.nsec + (ms % 1000) * 1000000
+    s = self.sec + ms / 1000
+    if total_ns >= 1000000000 {
+      s += 1
+      total_ns -= 1000000000
+    } else if total_ns < 0 {
+      s -= 1
+      total_ns += 1000000000
+    }
+    Time { sec: s, nsec: total_ns }
+  }
+
+  // Elapsed milliseconds from other to self (self - other).
+  pub fn diff_ms(other: Time): Int {
+    (self.sec - other.sec) * 1000 + (self.nsec - other.nsec) / 1000000
+  }
+}
+
+// Constructs a Time from whole Unix seconds.
+pub fn from_unix(sec: Int): Time {
+  Time { sec: sec, nsec: 0 }
+}
+
+// Constructs a Time from Unix milliseconds.
+pub fn from_unix_ms(ms: Int): Time {
+  s = floor_div(ms, 1000)
+  rem = ms - s * 1000
+  Time { sec: s, nsec: rem * 1000000 }
 }
 
 // The wall clock, now.

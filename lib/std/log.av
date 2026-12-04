@@ -1,0 +1,111 @@
+// std.log: minimal structured logging with level filtering, ISO-8601 UTC
+// timestamps, and optional JSON-lines formatting.
+import std.time
+
+pub enum Level {
+  debug = 0,
+  info = 1,
+  warn = 2,
+  error = 3
+
+  pub fn label: String {
+    switch self {
+      case debug { "DEBUG" }
+      case info { "INFO" }
+      case warn { "WARN" }
+      case error { "ERROR" }
+    }
+  }
+}
+
+fn json_escape(s: String, out: Buf) {
+  out.push_byte('"')
+  for i in 0..s.size {
+    c = s[i]
+    if c == '"' {
+      out.push_str("\\\"")
+    } else if c == '\\' {
+      out.push_str("\\\\")
+    } else if c == 10 {
+      out.push_str("\\n")
+    } else if c == 13 {
+      out.push_str("\\r")
+    } else if c == 9 {
+      out.push_str("\\t")
+    } else if c < 32 {
+      out.push_str("\\u00")
+      hex = "0123456789abcdef"
+      out.push_byte(hex[c >> 4])
+      out.push_byte(hex[c & 15])
+    } else {
+      out.push_byte(c)
+    }
+  }
+  out.push_byte('"')
+}
+
+pub class Logger {
+  pub min_level: Level = Level.info
+  pub json: Bool = false
+
+  fn initialize(min_level: Level = Level.info, json: Bool = false) {
+    self.min_level = min_level
+    self.json = json
+  }
+
+  pub fn format_line(level: Level, msg: String, fields: Hash(String, String) = [:]): String {
+    ts = time.now().iso()
+    out = Buf.new(128)
+    if self.json {
+      out.push_str("{\"time\":")
+      json_escape(ts, out)
+      out.push_str(",\"level\":")
+      json_escape(level.label(), out)
+      out.push_str(",\"msg\":")
+      json_escape(msg, out)
+      for k, v in fields {
+        out.push_byte(',')
+        json_escape(k, out)
+        out.push_byte(':')
+        json_escape(v, out)
+      }
+      out.push_byte('}')
+    } else {
+      out.push_str(ts)
+      out.push_byte(' ')
+      out.push_str(level.label())
+      out.push_byte(' ')
+      out.push_str(msg)
+      for k, v in fields {
+        out.push_byte(' ')
+        out.push_str(k)
+        out.push_byte('=')
+        out.push_str(v)
+      }
+    }
+    out.to_s()
+  }
+
+  pub fn log(level: Level, msg: String, fields: Hash(String, String) = [:]) {
+    if level.to_i() < self.min_level.to_i() {
+      return
+    }
+    eputs(self.format_line(level, msg, fields))
+  }
+
+  pub fn debug(msg: String, fields: Hash(String, String) = [:]) {
+    self.log(Level.debug, msg, fields)
+  }
+
+  pub fn info(msg: String, fields: Hash(String, String) = [:]) {
+    self.log(Level.info, msg, fields)
+  }
+
+  pub fn warn(msg: String, fields: Hash(String, String) = [:]) {
+    self.log(Level.warn, msg, fields)
+  }
+
+  pub fn error(msg: String, fields: Hash(String, String) = [:]) {
+    self.log(Level.error, msg, fields)
+  }
+}

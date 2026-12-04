@@ -1,0 +1,248 @@
+import std.testing
+import std.process
+import std.fs
+
+fn compile_case(compiler: String, dir: String, name: String, src: String): (Int, String) {
+  src_path = "${dir}/${name}.av"
+  bin_path = "${dir}/${name}"
+  _ = fs.write(src_path, src)
+  if r = process.output(compiler, ["compile", src_path, bin_path]) {
+    return (r.status, r.stderr)
+  }
+  (-1, "process.output failed")
+}
+
+fn run_case(compiler: String, dir: String, name: String, src: String): (Int, String, String) {
+  src_path = "${dir}/${name}.av"
+  bin_path = "${dir}/${name}"
+  _ = fs.write(src_path, src)
+  if r = process.output(compiler, ["compile", src_path, bin_path]) {
+    if r.status != 0 {
+      return (r.status, "", r.stderr)
+    }
+    if rr = process.output(bin_path, []) {
+      return (rr.status, rr.stdout, rr.stderr)
+    }
+  }
+  (-1, "", "process.output failed")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-b"
+  dir = t.temp_dir()
+
+  t.test("generic const class rejects non-shareable field", () {
+    code, err = compile_case(compiler, dir, "gen_const_bad", """
+      class Counter { pub n: Int = 0 }
+      const class Box(T) {
+        pub item: T
+        fn initialize(self.item) {}
+      }
+      fn main {
+        b = Box(Counter).new(Counter.new())
+        puts(b.item.n)
+      }
+    """)
+    t.check(code != 0, "Box(Counter) const class must be refused")
+    t.check(err.contains("cannot hold field item"), "names bad field")
+    nil
+  })
+
+  t.test("const class rejects nested struct field write, mutating struct method, and lambda in initialize", () {
+    code1, err1 = compile_case(compiler, dir, "const_nested_field", """
+      struct Point { pub x: Int = 0 }
+      const class Cfg { pub pos: Point = Point { x: 0 } }
+      fn main {
+        c = Cfg.new()
+        c.pos.x = 42
+      }
+    """)
+    t.check(code1 != 0 && err1.contains("const class"), "nested struct field write refused")
+
+    code2, err2 = compile_case(compiler, dir, "const_mut_method", """
+      struct Point {
+        pub x: Int = 0
+        pub fn bump { self.x += 1 }
+      }
+      const class Cfg { pub pos: Point = Point { x: 0 } }
+      fn main {
+        c = Cfg.new()
+        c.pos.bump()
+      }
+    """)
+    t.check(code2 != 0 && err2.contains("mutating method bump"), "mutating struct method on const class field refused")
+
+    code3, err3 = compile_case(compiler, dir, "const_init_lam", """
+      const class Cfg {
+        pub x: Int = 0
+        pub f: (fn(): Void)? = nil
+        fn initialize {
+          self.f = () { self.x = 9 }
+        }
+      }
+      fn main {
+        c = Cfg.new()
+        if cb = c.f { cb() }
+      }
+    """)
+    t.check(code3 != 0 && err3.contains("const class"), "lambda in initialize mutating self refused: ${err3}")
+    nil
+  })
+
+  t.test("shareable fn closure rejects struct field mutation and generic non-shareable re-instantiation", () {
+    code1, err1 = compile_case(compiler, dir, "shared_lam_struct", """
+      struct Counter {
+        pub n: Int = 0
+        pub fn bump { self.n += 1 }
+      }
+      fn main {
+        c = Counter { n: 0 }
+        f = (): Int {
+          c.n += 1
+          c.n
+        }
+        h = spawn { f() }
+        puts(h.join() ?? 0)
+      }
+    """)
+    t.check(code1 != 0 && err1.contains("assigns captured variable c"), "shared closure mutating struct field refused")
+
+    code2, err2 = compile_case(compiler, dir, "shared_lam_gen", """
+      class Mut { pub n: Int = 0 }
+      fn make_cb(x: T): fn(): Int {
+        () {
+          _ = x
+          1
+        }
+      }
+      fn main {
+        f1 = make_cb(1)
+        f2 = make_cb(Mut.new())
+        h = spawn { f1() + f2() }
+        puts(h.join() ?? 0)
+      }
+    """)
+    t.check(code2 != 0 && err2.contains("cannot cross to another thread"), "generic closure re-instantiation with Mut refused")
+    nil
+  })
+
+  t.test("Array.map explicit return type and Array.reduce walk checks", () {
+    code, out, err = run_case(compiler, dir, "map_ret_opt", """
+      fn main {
+        xs = [1, 2, 3]
+        ys = xs.map (x): Int? {
+          if x == 2 { return nil }
+          x * 10
+        }
+        puts("\${ys[0] ?? -1} \${ys[1] ?? -1} \${ys[2] ?? -1}")
+      }
+    """)
+    t.check_eq(code, 0, "map with explicit : Int? compiles and runs: ${err}")
+    t.check_eq(out, "10 -1 30\n", "map : Int? output")
+
+    code2, err2 = compile_case(compiler, dir, "reduce_sort", """
+      fn main {
+        xs = [3, 1, 2]
+        _ = xs.reduce(0, (acc, x) {
+          xs.sort()
+          acc + x
+        })
+      }
+    """)
+    t.check(code2 != 0 && err2.contains("cannot sort xs while walking it"), "reduce walk mutation refused: ${err2}")
+    nil
+  })
+
+  t.test("tuple destructuring reassignable, arity checked, and no Tuple1", () {
+    code, out, err = run_case(compiler, dir, "tup_reassign", """
+      fn main {
+        a, b = (1, 2)
+        a = 10
+        b += 20
+        puts("\${a} \${b}")
+      }
+    """)
+    t.check_eq(code, 0, "destructured locals are reassignable: ${err}")
+    t.check_eq(out, "10 22\n", "reassigned destructured values")
+
+    code2, err2 = compile_case(compiler, dir, "tup_arity_bad", """
+      fn main {
+        a, b = (1, 2, 3)
+        puts(a + b)
+      }
+    """)
+    t.check(code2 != 0 && err2.contains("cannot destructure"), "mismatched tuple arity refused")
+
+    code3, err3 = compile_case(compiler, dir, "tup_single_bad", """
+      fn main {
+        x: (Int,) = (1,)
+        puts(x)
+      }
+    """)
+    t.check(code3 != 0 && err3.contains("at least 2 elements"), "1-element tuple refused")
+    nil
+  })
+
+  t.test("optional chaining and defer expr in generics, p?.0.1, and shadowed fn call", () {
+    code, out, err = run_case(compiler, dir, "gen_opt_defer", """
+      class Res {
+        pub closed: Bool = false
+        pub fn close: Int {
+          self.closed = true
+          0
+        }
+      }
+      fn maybe_clear(xs: Array(T)?) {
+        xs?.clear()
+      }
+      fn with_res(r: T) {
+        defer r.close()
+        _ = 1
+      }
+      fn main {
+        xs = [1, 2]
+        maybe_clear(xs)
+        r = Res.new()
+        with_res(r)
+        p: ((Int, Int), String)? = ((7, 8), "ok")
+        puts("\${xs.size} \${r.closed} \${p?.0.1 ?? -1}")
+        f = (n: Int): Int { n + 1 }
+        for f in [(n: Int): Int { n * 10 }] {
+          puts(f(5))
+        }
+        puts(f(5))
+      }
+    """)
+    t.check_eq(code, 0, "generics opt_chain/defer_expr + p?.0.1 + shadowed fn call: ${err}")
+    t.check_eq(out, "0 true 8\n50\n6\n", "all values exact")
+
+    code2, err2 = compile_case(compiler, dir, "opt_struct_mut", """
+      struct Counter {
+        pub n: Int = 0
+        pub fn inc { self.n += 1 }
+      }
+      fn main {
+        c: Counter? = Counter { n: 0 }
+        c?.inc()
+      }
+    """)
+    t.check(code2 != 0 && err2.contains("changes a copy"), "Struct?.mutating() refused")
+    nil
+  })
+
+  t.test("format preserves ? . separation", () {
+    src = "fn get(f: fn(): Int?): Int? {\n  f()? .to_i()\n}\n"
+    p = "${dir}/fmt_qdot.av"
+    _ = fs.write(p, src)
+    if r = process.output(compiler, ["format", p]) {
+      t.check_eq(r.status, 0, "format exits 0")
+      t.check(r.stdout.contains("? ."), "format keeps space between ? and .")
+    } else {
+      t.check(false, "format failed")
+    }
+    nil
+  })
+
+  t.finish()
+}

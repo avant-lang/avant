@@ -408,7 +408,9 @@ static int pin_locked(void *payload) {
   } else {
     e = (PinEnt *)malloc(sizeof(PinEnt));
     if (!e) {
-      pthread_mutex_unlock(&gc_heap.world);
+      if (atomic_load_explicit(&g_avant_shared, memory_order_acquire)) {
+        pthread_mutex_unlock(&gc_heap.world);
+      }
       gc_stop("out of memory");
     }
   }
@@ -418,6 +420,28 @@ static int pin_locked(void *payload) {
   e->next = gc_heap.pins;
   gc_heap.pins = e;
   return 1;
+}
+
+int avant_gc_is_pinned(void *payload) {
+  int found = 0;
+  int shared;
+  if (!payload) {
+    return 0;
+  }
+  shared = atomic_load_explicit(&g_avant_shared, memory_order_acquire);
+  if (shared) {
+    pthread_mutex_lock(&gc_heap.world);
+  }
+  for (PinEnt *p = gc_heap.pins; p; p = p->next) {
+    if (p->payload == payload) {
+      found = 1;
+      break;
+    }
+  }
+  if (shared) {
+    pthread_mutex_unlock(&gc_heap.world);
+  }
+  return found;
 }
 
 /* One pin of payload given back, under the world lock (taken by the

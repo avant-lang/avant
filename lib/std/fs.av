@@ -23,6 +23,9 @@ lib fs_sys {
   fun avant_sys_size(path: String): Int
   fun avant_sys_walk(path: String): Array(String)?
   fun avant_sys_more_errno: Int
+  fun avant_sys_rmdir(path: String): Int
+  fun avant_sys_temp_dir: String
+  fun avant_sys_temp_file(prefix: String): String?
 }
 
 // The whole file.
@@ -181,4 +184,70 @@ pub fn make_dir(path: String): Void | IoError {
   if fs_sys.avant_sys_make_dir(path) != 0 {
     return IoError.new("make", path, fs_sys.avant_sys_more_errno())
   }
+}
+
+// Reads the whole file as raw Bytes.
+pub fn read_bytes(path: String): Bytes | IoError {
+  if text = fs_sys.avant_sys_read(path) {
+    return text.bytes
+  }
+  IoError.new("read", path, fs_sys.avant_sys_errno())
+}
+
+// Creates or replaces the file with raw Bytes; returns bytes written.
+pub fn write_bytes(path: String, data: Bytes): Int | IoError {
+  n = fs_sys.avant_sys_write(path, data.to_s())
+  if n < 0 {
+    return IoError.new("write", path, fs_sys.avant_sys_errno())
+  }
+  n
+}
+
+// Appends raw Bytes to the end of the file, creating it if missing.
+pub fn append_bytes(path: String, data: Bytes): Int | IoError {
+  n = fs_sys.avant_sys_append(path, data.to_s())
+  if n < 0 {
+    return IoError.new("write", path, fs_sys.avant_sys_errno())
+  }
+  n
+}
+
+// Removes an empty directory.
+pub fn remove_dir(path: String): Void | IoError {
+  if fs_sys.avant_sys_rmdir(path) != 0 {
+    return IoError.new("delete", path, fs_sys.avant_sys_more_errno())
+  }
+}
+
+// Recursively removes a directory and all its contents (does not follow symlinks).
+pub fn remove_dir_all(path: String): Void | IoError {
+  if !is_dir(path) {
+    return delete(path)
+  }
+  entries = walk(path)?
+  // Remove deepest entries first.
+  i = entries.size - 1
+  while i >= 0 {
+    full = "${path}/${entries[i]}"
+    if is_dir(full) {
+      remove_dir(full)?
+    } else {
+      delete(full)?
+    }
+    i -= 1
+  }
+  return remove_dir(path)
+}
+
+// The system temporary directory ($TMPDIR or "/tmp").
+pub fn temp_dir: String {
+  fs_sys.avant_sys_temp_dir()
+}
+
+// Creates a unique empty file in temp_dir() and returns its path.
+pub fn temp_file(prefix: String = "avant-"): String | IoError {
+  if p = fs_sys.avant_sys_temp_file(prefix) {
+    return p
+  }
+  IoError.new("open", prefix, fs_sys.avant_sys_more_errno())
 }

@@ -358,6 +358,8 @@ pub class TestHost {
   progress_s: Int = 60
   coverage: Bool = false
   junit: Bool = false
+  verbose: Bool = false
+  fail_fast: Bool = false
   filter: String = ""
   good: Int = 0
   bad: Int = 0
@@ -626,10 +628,18 @@ fn emit_file(host: TestHost, f: FileRun) {
     out_puts(text)
   }
   if f.ok {
-    out_puts("ok ${f.rel}")
+    if host.verbose && f.last_ms >= f.first_ms && f.first_ms > 0 {
+      out_puts("ok ${f.rel} (${f.last_ms - f.first_ms} ms)")
+    } else {
+      out_puts("ok ${f.rel}")
+    }
     host.good += 1
   } else if f.why.size > 0 {
-    out_puts("FAIL ${f.rel}: ${f.why}")
+    if host.verbose && f.last_ms >= f.first_ms && f.first_ms > 0 {
+      out_puts("FAIL ${f.rel} (${f.last_ms - f.first_ms} ms): ${f.why}")
+    } else {
+      out_puts("FAIL ${f.rel}: ${f.why}")
+    }
     host.bad += 1
   } else {
     out_puts("FAIL ${f.rel}")
@@ -914,13 +924,23 @@ fn run_many(host: TestHost, files: Array(FileRun)) {
         emit_file(host, f)
       }
     }
+    if host.fail_fast && host.bad > 0 {
+      for job in sched.jobs {
+        if job.started && !job.finished && job.pid > 0 {
+          _ = job_rt.avant_job_stop(job.pid, 15)
+        }
+      }
+      break
+    }
   }
-  for f in files {
-    if f.compiled && !f.reported {
-      take_par_logs(f)
-      f.ok = false
-      f.output = append_text(f.output, "test jobs did not finish\n")
-      emit_file(host, f)
+  if !(host.fail_fast && host.bad > 0) {
+    for f in files {
+      if f.compiled && !f.reported {
+        take_par_logs(f)
+        f.ok = false
+        f.output = append_text(f.output, "test jobs did not finish\n")
+        emit_file(host, f)
+      }
     }
   }
   if host.coverage {
@@ -1347,6 +1367,8 @@ pub fn driver_test(args: Array(String)) {
   skip_ex = false
   only_ex = false
   coverage = false
+  verbose = false
+  fail_fast = false
   name_pat = ""
   paths: Array(String) = []
   i = 0
@@ -1429,6 +1451,12 @@ pub fn driver_test(args: Array(String)) {
     } else if arg == "--coverage" {
       coverage = true
       i += 1
+    } else if arg == "--verbose" || arg == "-v" {
+      verbose = true
+      i += 1
+    } else if arg == "--fail-fast" {
+      fail_fast = true
+      i += 1
     } else if arg == "-h" || arg == "--help" {
       diag_puts("avant test [TEST-OPTIONS] [PATH...]")
       diag_puts("--jobs N   test processes at once (default: the CPUs the process may use)")
@@ -1440,6 +1468,8 @@ pub fn driver_test(args: Array(String)) {
       diag_puts("--skip-exclusive   omit [test] exclusive files")
       diag_puts("--only-exclusive   run only the [test] exclusive files")
       diag_puts("--coverage   instrument tests and print one coverage table")
+      diag_puts("--verbose, -v   print per-file timing for each test file")
+      diag_puts("--fail-fast   stop running further test files after the first failure")
       diag_exit(0)
     } else if arg == "--" {
       test_fail("avant test does not take program arguments")
@@ -1645,6 +1675,8 @@ pub fn driver_test(args: Array(String)) {
   }
   host.coverage = coverage
   host.junit = junit.size > 0
+  host.verbose = verbose
+  host.fail_fast = fail_fast
   host.filter = name_pat
   if coverage {
     host.cov = CovReport.new(anchor)
@@ -1666,9 +1698,12 @@ pub fn driver_test(args: Array(String)) {
     }
     run_many(host, normals)
     for excl in excls {
-      alone: Array(FileRun) = []
-      alone.push(excl)
-      run_many(host, alone)
+      if host.fail_fast && host.bad > 0 {
+        break
+      }
+      alone_files: Array(FileRun) = []
+      alone_files.push(excl)
+      run_many(host, alone_files)
     }
   }
   if junit.size > 0 {
