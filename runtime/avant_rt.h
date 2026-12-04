@@ -826,6 +826,7 @@ int64_t avant_clock_ms(void);
 int64_t avant_clock_us(void);
 void *avant_callback_ptr(void *obj);
 void *avant_callback_from_ptr(void *p);
+__attribute__((visibility("hidden"))) int avant_gc_is_pinned(void *payload);
 
 void avant_io_init_argv(int32_t argc, void *argv);
 void *avant_argv(void);

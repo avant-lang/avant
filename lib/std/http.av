@@ -30,11 +30,13 @@ lib httpc {
   fun avant_http_prefork_arm_signals
   fun avant_http_prefork_stopped: Int
   fun avant_http_fork_worker: Int
-  fun avant_http_wait_any(out_status: Ptr(Int32)): Int
+  blocking {
+    fun avant_http_wait_any(out_status: Ptr(Int32)): Int
+    fun avant_http_sleep_ms(ms: Int32)
+  }
   fun avant_http_wait_any_nowait(out_status: Ptr(Int32)): Int
   fun avant_http_kill_worker(pid: Int, sig: Int): Int
   fun avant_http_exit_worker(code: Int)
-  fun avant_http_sleep_ms(ms: Int32)
   fun avant_http_chmod_unix(path: String, mode: Int32): Int32
   fun avant_http_port(srv: Ptr(Void)): Int
   fun avant_http_serve(srv: Ptr(Void), state: HttpState, cb: fn(HttpState, Ptr(Void)), ws_cb: fn(HttpState, Ptr(Void)), timer_cb: fn(HttpState, Ptr(Void))): Int
@@ -1614,7 +1616,10 @@ pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 104
     return HttpError.new("could not listen on unix:${path}")
   }
   if mode > 0 {
-    _ = httpc.avant_http_chmod_unix(path, mode.to_i32())
+    if httpc.avant_http_chmod_unix(path, mode.to_i32()) != 0 {
+      _ = httpc.avant_http_close(handle)
+      return HttpError.new("could not set permissions on unix:${path}")
+    }
   }
   state = HttpState.new()
   state.bound_port = 0
@@ -1623,13 +1628,44 @@ pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 104
 
 // Sends an HTTP/1.1 request over a Unix domain socket.
 pub fn request_unix(socket_path: String, method: String, path: String, body: String | Bytes = "".bytes, headers: Hash(String, String) = [:], timeout_ms: Int = 10000, idle_ms: Int = 0): Response | HttpError {
+  if method.size == 0 || httpc.avant_http_token_bad(method) >= 0 {
+    return HttpError.new("invalid HTTP method")
+  }
+  if path.size == 0 || path.contains("\r") || path.contains("\n") || path.contains(" ") {
+    return HttpError.new("invalid HTTP request path")
+  }
+  for k, v in headers {
+    if why = httpc.avant_http_header_check(k, v) {
+      return HttpError.new("invalid header ${k}: ${why}")
+    }
+  }
   b = body_bytes(body)
   buf = Buf.new()
-  buf.push_str("${method} ${path} HTTP/1.1\r\nHost: localhost\r\n")
+  buf.push_str("${method} ${path} HTTP/1.1\r\n")
+  has_host = false
+  has_cl = false
+  has_conn = false
   for k, v in headers {
+    kl = k.to_ascii_lower()
+    if kl == "host" {
+      has_host = true
+    } else if kl == "content-length" {
+      has_cl = true
+    } else if kl == "connection" {
+      has_conn = true
+    }
     buf.push_str("${k}: ${v}\r\n")
   }
-  buf.push_str("Content-Length: ${b.size}\r\nConnection: close\r\n\r\n")
+  if !has_host {
+    buf.push_str("Host: localhost\r\n")
+  }
+  if !has_cl {
+    buf.push_str("Content-Length: ${b.size}\r\n")
+  }
+  if !has_conn {
+    buf.push_str("Connection: close\r\n")
+  }
+  buf.push_str("\r\n")
   buf.push_bytes(b)
   limit = if timeout_ms <= 0 { 10000 } else { timeout_ms }
   raw = httpc.avant_http_fetch(socket_path, -1, buf.to_s(), limit, idle_ms)
@@ -1679,6 +1715,7 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
   n = if workers < 1 { 1 } else { workers }
   httpc.avant_http_prefork_arm_signals()
   pids: Array(Int) = []
+  ids: Array(Int) = []
   for i in 0..n {
     pid = httpc.avant_http_fork_worker()
     if pid == 0 {
@@ -1687,6 +1724,7 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
     }
     if pid > 0 {
       pids.push(pid)
+      ids.push(i)
     }
   }
   restarts = 0
@@ -1703,8 +1741,11 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
         if r > 0 {
           for i, p in pids {
             if p == r {
-              pids[i] = pids[pids.size - 1]
+              last = pids.size - 1
+              pids[i] = pids[last]
+              ids[i] = ids[last]
               _ = pids.pop()
+              _ = ids.pop()
               break
             }
           }
@@ -1740,8 +1781,11 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
       continue
     }
     if httpc.avant_http_prefork_stopped() != 0 {
-      pids[slot] = pids[pids.size - 1]
+      last = pids.size - 1
+      pids[slot] = pids[last]
+      ids[slot] = ids[last]
       _ = pids.pop()
+      _ = ids.pop()
       continue
     }
     if st != 0 && (max_restarts < 0 || restarts < max_restarts) {
@@ -1753,20 +1797,35 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
         }
         httpc.avant_http_sleep_ms(delay.to_i32())
       }
+      if httpc.avant_http_prefork_stopped() != 0 {
+        last = pids.size - 1
+        pids[slot] = pids[last]
+        ids[slot] = ids[last]
+        _ = pids.pop()
+        _ = ids.pop()
+        continue
+      }
+      wid = ids[slot]
       npid = httpc.avant_http_fork_worker()
       if npid == 0 {
-        worker(slot)
+        worker(wid)
         httpc.avant_http_exit_worker(0)
       }
       if npid > 0 {
         pids[slot] = npid
       } else {
-        pids[slot] = pids[pids.size - 1]
+        last = pids.size - 1
+        pids[slot] = pids[last]
+        ids[slot] = ids[last]
         _ = pids.pop()
+        _ = ids.pop()
       }
     } else {
-      pids[slot] = pids[pids.size - 1]
+      last = pids.size - 1
+      pids[slot] = pids[last]
+      ids[slot] = ids[last]
       _ = pids.pop()
+      _ = ids.pop()
     }
   }
   restarts

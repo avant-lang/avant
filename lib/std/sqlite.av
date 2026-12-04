@@ -274,8 +274,9 @@ pub class Db {
     SqliteError { code: 21, msg: "database is closed" }
   }
 
-  pub fn transaction(body: fn(): SqliteError?): SqliteError? {
-    if err = self.exec("BEGIN") {
+  pub fn transaction(body: fn(): SqliteError?, immediate: Bool = false): SqliteError? {
+    begin_sql = if immediate { "BEGIN IMMEDIATE" } else { "BEGIN" }
+    if err = self.exec(begin_sql) {
       return err
     }
     if err = body() {

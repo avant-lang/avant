@@ -1,3 +1,5 @@
+#include <sys/stat.h>
+
 static void timers_close(AvantHttpServer *srv) {
   if (srv->ptimer) {
     us_timer_close(srv->ptimer);
@@ -392,7 +394,12 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
     return NULL;
   }
   srv->nloops = 1;
-  unlink(path);
+  {
+    struct stat st_unix;
+    if (lstat(path, &st_unix) == 0 && S_ISSOCK(st_unix.st_mode)) {
+      unlink(path);
+    }
+  }
   if (loop_create(srv, &srv->loops[0], path, -1) != 0) {
     srv_teardown(srv);
     set_status(1);
@@ -429,7 +436,13 @@ avant_int avant_http_prefork_stopped(void) {
 avant_int avant_http_fork_worker(void) {
   fflush(stdout);
   fflush(stderr);
-  return (avant_int)fork();
+  pid_t p = fork();
+  if (p == 0) {
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    g_prefork_stop = 0;
+  }
+  return (avant_int)p;
 }
 
 avant_int avant_http_wait_any(int32_t *out_status) {
@@ -490,8 +503,6 @@ void avant_http_sleep_ms(int32_t ms) {
   ts.tv_nsec = (long)(ms % 1000) * 1000000L;
   nanosleep(&ts, NULL);
 }
-
-#include <sys/stat.h>
 
 int32_t avant_http_chmod_unix(const char *path, int32_t mode) {
   if (!path || !path[0] || mode <= 0) {
