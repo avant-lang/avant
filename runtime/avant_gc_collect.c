@@ -241,7 +241,7 @@ static void gc_tune_read(void) {
   gc_tune.ret = env_u64("AVANT_GC_TUNE_RETURN", 1, 0, 1);
   gc_tune.keep_full = env_u64("AVANT_GC_TUNE_KEEP_FULL", 2, 0, 3);
   gc_tune.plain_div = env_u64("AVANT_GC_TUNE_PLAIN_DIV", PLAIN_LARGE_DIV, 1, 1u << 20);
-  gc_tune.full_pct = env_u64("AVANT_GC_TUNE_FULL_PCT", (HEAP_FACTOR - 1) * 100, 1, 10000);
+  gc_tune.full_pct = env_u64("AVANT_GC_TUNE_FULL_PCT", ((HEAP_FACTOR_NUM - HEAP_FACTOR_DEN) * 100) / HEAP_FACTOR_DEN, 1, 10000);
   gc_tune.mixed_age = env_u64("AVANT_GC_TUNE_MIXED_AGE", 0, 0, LINES_PER_BLOCK);
   gc_tune.trace = env_u64("AVANT_GC_TUNE_TRACE", 0, 0, 1);
   gc_tune.retain_young = env_u64("AVANT_GC_TUNE_RETAIN_YOUNG", 1, 0, 1);

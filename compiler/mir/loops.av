@@ -1615,14 +1615,61 @@ fn lv_bounded_counters(lp: LvLoop, c_locals: Array(Int), uncheck: Array(Array(Bo
   f = lp.f
   nl = f.locals.size
   n0 = lp.body.size
-  addr = mir_bools(nl, false)
-  for blk in f.blocks {
-    for st in blk.stmts {
-      if r = st.rv, r.kind == mrk_addr, p = r.place {
-        addr[p.local] = true
+  // Verify loop progress: every path from the loop body entry back to
+  // lp.header must increment lp.ind (lv_header only guarantees monotonicity,
+  // not that lp.ind is written on every path).
+  ht = f.blocks[lp.header].term ?? return
+  if ht.kind != mtk_branch || ht.targets.size != 2 {
+    return
+  }
+  b_entry = if ht.targets[0] < n0 && lp.body[ht.targets[0]] {
+    ht.targets[0]
+  } else if ht.targets[1] < n0 && lp.body[ht.targets[1]] {
+    ht.targets[1]
+  } else {
+    -1
+  }
+  if b_entry < 0 {
+    return
+  }
+  inc_ind = mir_bools(n0, false)
+  any_inc = false
+  for b in 0..n0 {
+    if lp.body[b] {
+      for st in f.blocks[b].stmts {
+        if mir_stmt_def(st) == lp.ind {
+          inc_ind[b] = true
+          any_inc = true
+        }
       }
     }
   }
+  if !any_inc {
+    return
+  }
+  pseen = mir_bools(n0, false)
+  pq: Array(Int) = []
+  if !inc_ind[b_entry] {
+    pseen[b_entry] = true
+    pq.push(b_entry)
+  }
+  pqi = 0
+  while pqi < pq.size {
+    cur = pq[pqi]
+    pqi += 1
+    if t = f.blocks[cur].term {
+      for x in t.targets {
+        if x == lp.header {
+          return
+        }
+        if x < n0 && lp.body[x] && !inc_ind[x] && !pseen[x] {
+          pseen[x] = true
+          pq.push(x)
+        }
+      }
+    }
+  }
+  addr = lp.addr_taken
   bad = mir_bools(nl, false)
   writes: Array(Int) = Array(Int).new(nl, 0)
   cand_b: Array(Array(Int)) = Array(Array(Int)).new(nl, (i) { Array(Int).new(0) })
@@ -2165,7 +2212,7 @@ fn lv_try_two_ptr(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool)
       }
     }
   }
-  if size > 4000 || lp.def_in[bnd1] || lp.def_in[bnd2] {
+  if size > 4000 || !lp.invariant(bnd1) || !lp.invariant(bnd2) {
     return -1
   }
   lp.sizes_ok = lv_loop_keeps(m, lp, keep)
@@ -2332,6 +2379,11 @@ fn lv_try_two_ptr(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool)
   }
   if !any_rm {
     return -1
+  }
+  for b in 0..n0 {
+    if body[b] {
+      lv_drop_sizes(lp, m.types, f.blocks[b], removed[b], only)
+    }
   }
   // Ensure no check on v1/v2/k is reachable after its increment in the same iteration.
   if lv_reaches_without_hdr(f, body, hdr, inc_v1, use_v1) {
