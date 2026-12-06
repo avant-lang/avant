@@ -1,0 +1,201 @@
+import std.http
+import std.net
+import std.sync
+import std.testing
+import std.ws
+
+const class PortSocket {
+  pub tag: String
+  pub send_fn: fn(String): Int
+
+  pub fn initialize(self.tag, self.send_fn) {
+  }
+}
+
+class SocketTable {
+  pub by_id: Hash(Int, PortSocket)
+
+  pub fn initialize(self.by_id) {
+  }
+}
+
+fn read_all_tcp(conn: net.TcpConn): String {
+  buf = Buf.new()
+  while true {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        break
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_s()
+}
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("Mutex.with allows returning const class with shareable fn", () {
+    table = sync.Mutex(SocketTable).new(SocketTable.new(Hash(Int, PortSocket).new()))
+    ps = PortSocket.new("ws-1", (msg: String): Int { msg.size })
+    table.with (st) {
+      st.by_id[42] = ps
+    }
+    got = table.with (st) {
+      st.by_id.get(42)
+    }
+    if s = got {
+      t.check(s.tag == "ws-1", "const class tag preserved")
+      t.check((s.send_fn)("hello") == 5, "shareable fn callable outside lock")
+    } else {
+      t.check(false, "expected PortSocket from Mutex.with")
+    }
+    nil
+  })
+
+  t.test("Request.build peer parameter", () {
+    r1 = http.Request.build("GET", "/items")
+    t.check(r1.peer() == "", "default peer is empty")
+    r2 = http.Request.build("GET", "/items", peer: "10.0.0.5")
+    t.check(r2.peer() == "10.0.0.5", "custom peer preserved")
+    nil
+  })
+
+  t.test("HTTP 204/304 omit Content-Length and REST reason phrases", () {
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    handle = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        srv.get("/empty", (req) {
+          http.Response.text("ignored", 204).header("Content-Type", "")
+        })
+        srv.get("/unauth", (req) {
+          http.Response.text("no", 401)
+        })
+        srv.get("/unproc", (req) {
+          http.Response.text("bad", 422)
+        })
+        port_ch.send(srv.port())
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "http server bound")
+    if port > 0 {
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        _ = conn.write("GET /empty HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        txt = read_all_tcp(conn)
+        t.check(txt.contains("HTTP/1.1 204 No Content\r\n"), "204 status line")
+        t.check(!txt.contains("Content-Length"), "204 omits Content-Length")
+        conn.close()
+      } else _ {
+        t.check(false, "connect 204 failed")
+      }
+
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        _ = conn.write("GET /unauth HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        txt = read_all_tcp(conn)
+        t.check(txt.contains("HTTP/1.1 401 Unauthorized\r\n"), "401 Unauthorized phrase")
+        conn.close()
+      } else _ {
+        t.check(false, "connect 401 failed")
+      }
+
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        _ = conn.write("GET /unproc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        txt = read_all_tcp(conn)
+        t.check(txt.contains("HTTP/1.1 422 Unprocessable Content\r\n"), "422 Unprocessable Content phrase")
+        conn.close()
+      } else _ {
+        t.check(false, "connect 422 failed")
+      }
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = handle.join()
+    nil
+  })
+
+  t.test("WsConn.id, WsSender.id, websocket_fallback, and ws.connect custom headers", () {
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    closed_ch = sync.Channel(Int).new(4)
+    handle = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        seen = sync.Mutex(Hash(Int, String)).new(Hash(Int, String).new())
+        srv.websocket_open_fallback((conn, req) {
+          auth = req.header("Authorization") ?? ""
+          cookie = req.header("Cookie") ?? ""
+          cid = conn.id()
+          sid = conn.sender().id()
+          seen.with (m) {
+            m[cid] = "${req.path}|${auth}|${cookie}|${cid == sid}"
+          }
+        })
+        srv.websocket_fallback((conn, msg) {
+          cid = conn.id()
+          info = seen.with (m) { m.get(cid) ?? "" }
+          _ = conn.send_text("${info}|${msg.text() ?? ""}")
+        })
+        srv.websocket_close_fallback((conn, code, reason) {
+          cid = conn.id()
+          seen.with (m) { m.delete(cid) }
+          closed_ch.send(cid)
+        })
+        port_ch.send(srv.port())
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "ws server bound")
+    if port > 0 {
+      if _ = ws.connect("ws://127.0.0.1:${port}/any/ws", headers: [http.Header { name: "Bad\r\n", value: "x" }]) {
+        t.check(false, "invalid ws header must error")
+      } else e {
+        t.check(e.message.size > 0, "invalid ws header rejected")
+      }
+
+      if client = ws.connect(
+        "ws://127.0.0.1:${port}/custom/realtime",
+        headers: [
+          http.Header { name: "Authorization", value: "Bearer tok123" },
+          http.Header { name: "Cookie", value: "alumna.sid=xyz" },
+        ]
+      ) {
+        _ = client.send_text("ping")
+        if reply = client.recv(2000) {
+          txt = reply.text() ?? ""
+          t.check(txt == "/custom/realtime|Bearer tok123|alumna.sid=xyz|true|ping", "ws fallback + id + headers echo")
+        } else _ {
+          t.check(false, "ws recv failed")
+        }
+        client.close()
+        closed_id = closed_ch.recv(2000) ?? 0
+        t.check(closed_id > 0, "ws_close_fallback received matching conn.id")
+      } else e {
+        t.check(false, e.message)
+      }
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = handle.join()
+    nil
+  })
+
+  t.finish()
+}

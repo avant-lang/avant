@@ -975,7 +975,7 @@ avant_int avant_ws_send_text_by_id(avant_int id, const char *data);
 avant_int avant_ws_send_text_bytes_by_id(avant_int id, const char *data);
 avant_int avant_ws_send_bytes_by_id(avant_int id, const char *data);
 avant_int avant_ws_close_by_id(avant_int id, avant_int code, const char *reason);
-avant_int avant_ws_client_connect(const char *host, avant_int port, const char *target, const char *key_b64, avant_int timeout_ms, avant_int max_message);
+avant_int avant_ws_client_connect(const char *host, avant_int port, const char *target, const char *key_b64, const char *extra_headers, avant_int timeout_ms, avant_int max_message);
 char *avant_ws_client_recv(avant_int id, avant_int timeout_ms);
 avant_int avant_ws_client_last_is_text(void);
 avant_int avant_ws_client_close_code(avant_int id);

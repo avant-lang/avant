@@ -7502,6 +7502,9 @@ pub class Checker {
       if !self.has_err() && !result.is_void() && !leaves_mutex_with(result) && !with_value_leaves(b) {
         fail(b.body[b.body.size - 1].loc, "sync.Mutex.with's value cannot be ${result.show()}: it may be the guarded value or a part of it, which the lock no longer protects outside the block; end the block with a plain value (a number, a Bool, a String, Bytes, a struct or an optional of those, a Channel or a Mutex), a clone (x.clone()) or a new object built from those (a constructor call or a literal)")
       }
+      if !self.has_err() && !result.is_void() {
+        self.note_handles(result, b.body[b.body.size - 1].loc, "sync.Mutex.with")
+      }
       // Nor may a statement hand the guarded value out
       // (checker/guard.av).
       guard_with_block(b.params[0], b, !dropped)

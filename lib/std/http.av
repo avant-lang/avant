@@ -258,6 +258,7 @@ pub struct Request {
   hs: Headers
   data: Bytes
   seq: Int
+  built_peer: String = ""
 
   pub fn query: String? {
     self.raw_query
@@ -312,6 +313,9 @@ pub struct Request {
   // it as an IPv4-mapped IPv6 address) or an IPv6 address ("::1"). The
   // port is not kept.
   pub fn peer: String {
+    if self.seq == 0 {
+      return self.built_peer
+    }
     httpc.avant_http_headers_peer(self.header_set("peer()").data)
   }
 
@@ -337,7 +341,7 @@ pub struct Request {
   // each header is checked as Response.header checks one (a name that is
   // not a token, or a value with a control character but tab, traps).
   // Its peer is "".
-  pub fn self.build(method: String, target: String, headers: Array(Header) = [], body: Bytes = "".bytes): Request {
+  pub fn self.build(method: String, target: String, headers: Array(Header) = [], body: Bytes = "".bytes, peer: String = ""): Request {
     block = Buf.new()
     for h in headers {
       if why = httpc.avant_http_header_check(h.name, h.value) {
@@ -346,7 +350,7 @@ pub struct Request {
       block.push_str("${h.name}: ${h.value}\r\n")
     }
     parts = split_target(target)
-    Request { method: method, path: parts.path, raw_query: parts.query, hs: headers_of(block.to_s()), data: body, seq: 0 }
+    Request { method: method, path: parts.path, raw_query: parts.query, hs: headers_of(block.to_s()), data: body, seq: 0, built_peer: peer }
   }
 }
 
@@ -488,17 +492,21 @@ fn ws_failed(code: Int): WsSendError {
 // Sends through a sender find the connection by id in the runtime and
 // behave exactly as sends through the WsConn.
 pub struct WsSender {
-  id: Int
+  conn_id: Int
+
+  pub fn id: Int {
+    self.conn_id
+  }
 
   pub fn send_text(text: String): Void | WsSendError {
-    sent = httpc.avant_ws_send_text_by_id(self.id, text)
+    sent = httpc.avant_ws_send_text_by_id(self.conn_id, text)
     if sent != 1 {
       return ws_failed(sent)
     }
   }
 
   pub fn send_bytes(data: Bytes): Void | WsSendError {
-    sent = httpc.avant_ws_send_bytes_by_id(self.id, data)
+    sent = httpc.avant_ws_send_bytes_by_id(self.conn_id, data)
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -506,20 +514,20 @@ pub struct WsSender {
 
   pub fn send_message(msg: WsMessage): Void | WsSendError {
     if msg.is_text {
-      sent = httpc.avant_ws_send_text_bytes_by_id(self.id, msg.body)
+      sent = httpc.avant_ws_send_text_bytes_by_id(self.conn_id, msg.body)
       if sent != 1 {
         return ws_failed(sent)
       }
       return
     }
-    sent = httpc.avant_ws_send_bytes_by_id(self.id, msg.body)
+    sent = httpc.avant_ws_send_bytes_by_id(self.conn_id, msg.body)
     if sent != 1 {
       return ws_failed(sent)
     }
   }
 
   pub fn close(code: Int = 1000, reason: String = ""): Void | WsSendError {
-    sent = httpc.avant_ws_close_by_id(self.id, code, reason)
+    sent = httpc.avant_ws_close_by_id(self.conn_id, code, reason)
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -542,22 +550,26 @@ pub struct WsSender {
 // the close handshake is the runtime's, with the peer's code and
 // reason delivered to the `websocket_close` handler.
 pub struct WsConn {
-  id: Int
+  conn_id: Int
   handle: Ptr(Void)
 
+  pub fn id: Int {
+    self.conn_id
+  }
+
   pub fn sender: WsSender {
-    WsSender { id: self.id }
+    WsSender { conn_id: self.conn_id }
   }
 
   pub fn send_text(text: String): Void | WsSendError {
-    sent = httpc.avant_ws_send_text_direct(self.handle, self.id, text)
+    sent = httpc.avant_ws_send_text_direct(self.handle, self.conn_id, text)
     if sent != 1 {
       return ws_failed(sent)
     }
   }
 
   pub fn send_bytes(data: Bytes): Void | WsSendError {
-    sent = httpc.avant_ws_send_bytes_direct(self.handle, self.id, data)
+    sent = httpc.avant_ws_send_bytes_direct(self.handle, self.conn_id, data)
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -567,20 +579,20 @@ pub struct WsConn {
   // materializing a string for a text message.
   pub fn send_message(msg: WsMessage): Void | WsSendError {
     if msg.is_text {
-      sent = httpc.avant_ws_send_text_bytes_direct(self.handle, self.id, msg.body)
+      sent = httpc.avant_ws_send_text_bytes_direct(self.handle, self.conn_id, msg.body)
       if sent != 1 {
         return ws_failed(sent)
       }
       return
     }
-    sent = httpc.avant_ws_send_bytes_direct(self.handle, self.id, msg.body)
+    sent = httpc.avant_ws_send_bytes_direct(self.handle, self.conn_id, msg.body)
     if sent != 1 {
       return ws_failed(sent)
     }
   }
 
   pub fn close(code: Int = 1000, reason: String = ""): Void | WsSendError {
-    sent = httpc.avant_ws_close_direct(self.handle, self.id, code, reason)
+    sent = httpc.avant_ws_close_direct(self.handle, self.conn_id, code, reason)
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -684,7 +696,7 @@ class HttpState {
       panic("websocket route ${path} registered while the server is serving: register every route before serve")
     }
     k = self.ws_routes.size
-    i = self.first_ws_route(path)
+    i = self.first_ws_route_exact(path)
     if i >= 0 {
       while self.ws_routes[i].next >= 0 {
         i = self.ws_routes[i].next
@@ -694,12 +706,24 @@ class HttpState {
     self.ws_routes.push(WsRoute { path: path, handler: handler, next: -1 })
   }
 
-  // The index of the first message route on path, -1 when it has none.
-  fn first_ws_route(path: String): Int {
+  // The index of the first message route on path (falling back to the
+  // wildcard route stored under path "" when registered), -1 when none.
+  fn first_ws_route_exact(path: String): Int {
     for i, ws_route in self.ws_routes {
       if ws_route.path == path {
         return i
       }
+    }
+    -1
+  }
+
+  fn first_ws_route(path: String): Int {
+    i = self.first_ws_route_exact(path)
+    if i >= 0 {
+      return i
+    }
+    if path.size > 0 {
+      return self.first_ws_route_exact("")
     }
     -1
   }
@@ -720,17 +744,17 @@ class HttpState {
 
   fn has_ws_route(path: String): Bool {
     for ws_route in self.ws_routes {
-      if ws_route.path == path {
+      if ws_route.path == path || ws_route.path == "" {
         return true
       }
     }
     for ws_open_route in self.ws_open_routes {
-      if ws_open_route.path == path {
+      if ws_open_route.path == path || ws_open_route.path == "" {
         return true
       }
     }
     for ws_close_route in self.ws_close_routes {
-      if ws_close_route.path == path {
+      if ws_close_route.path == path || ws_close_route.path == "" {
         return true
       }
     }
@@ -739,7 +763,7 @@ class HttpState {
 
   fn has_ws_open_route(path: String): Bool {
     for r in self.ws_open_routes {
-      if r.path == path {
+      if r.path == path || r.path == "" {
         return true
       }
     }
@@ -747,9 +771,18 @@ class HttpState {
   }
 
   fn ws_open_dispatch(path: String, conn: WsConn, req: Request) {
+    matched = false
     for r in self.ws_open_routes {
       if r.path == path {
+        matched = true
         (r.handler)(conn, req)
+      }
+    }
+    if !matched {
+      for r in self.ws_open_routes {
+        if r.path == "" {
+          (r.handler)(conn, req)
+        }
       }
     }
   }
@@ -807,7 +840,7 @@ fn http_dispatch(state: HttpState, raw: Ptr(Void)) {
       if httpc.avant_http_req_ws_upgrade(raw, state.first_ws_route(path)) != 0 {
         wid = httpc.avant_http_req_ws_id(raw)
         whandle = httpc.avant_http_req_ws_conn(raw)
-        conn = WsConn { id: wid, handle: whandle }
+        conn = WsConn { conn_id: wid, handle: whandle }
         if state.has_ws_open_route(path) {
           state.ws_open_dispatch(path, conn, received_request(raw, path, query))
         }
@@ -857,7 +890,7 @@ fn ws_dispatch(state: HttpState, raw: Ptr(Void)) {
   kind = httpc.avant_ws_event_kind(raw)
   wid = httpc.avant_ws_event_conn_id(raw)
   whandle = httpc.avant_ws_event_conn(raw)
-  conn = WsConn { id: wid, handle: whandle }
+  conn = WsConn { conn_id: wid, handle: whandle }
   if kind == 1 {
     // The route walk is inlined here rather than called as an
     // HttpState method: each Avant call is a collector frame entry, and
@@ -881,9 +914,18 @@ fn ws_dispatch(state: HttpState, raw: Ptr(Void)) {
     path = httpc.avant_ws_event_path(raw)
     code = httpc.avant_ws_event_code(raw)
     reason = httpc.avant_ws_event_reason(raw)
+    matched = false
     for rc in state.ws_close_routes {
       if rc.path == path {
+        matched = true
         (rc.handler)(conn, code, reason)
+      }
+    }
+    if !matched {
+      for rc in state.ws_close_routes {
+        if rc.path == "" {
+          (rc.handler)(conn, code, reason)
+        }
       }
     }
   }
@@ -1046,6 +1088,23 @@ pub struct Server {
   // without a close frame). Runs once per connection.
   pub fn websocket_close(path: String, handler: fn(WsConn, Int, String)): Server {
     self.state.add_ws_close(path, handler)
+    self
+  }
+
+  // Fallback WebSocket handlers: invoked for any WebSocket upgrade path
+  // that has no exact `websocket` / `websocket_open` / `websocket_close` route.
+  pub fn websocket_fallback(handler: fn(WsConn, WsMessage)): Server {
+    self.state.add_ws("", handler)
+    self
+  }
+
+  pub fn websocket_open_fallback(handler: fn(WsConn, Request)): Server {
+    self.state.add_ws_open("", handler)
+    self
+  }
+
+  pub fn websocket_close_fallback(handler: fn(WsConn, Int, String)): Server {
+    self.state.add_ws_close("", handler)
     self
   }
 
