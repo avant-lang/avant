@@ -458,3 +458,128 @@ pub class AtomicBool {
     false
   }
 }
+
+// Counting semaphore, shareable across spawn tasks and HTTP handlers.
+pub class Semaphore {
+  permits: Int
+  gate: UInt64
+
+  fn initialize(permits: Int) {
+    if permits < 0 {
+      panic("sync.Semaphore permits must be >= 0")
+    }
+    self.permits = permits
+    self.gate = avant_gate_new()
+  }
+
+  pub fn available: Int {
+    avant_gate_lock(gate)
+    n = self.permits
+    avant_gate_unlock(gate)
+    n
+  }
+
+  pub fn acquire {
+    avant_gate_lock(gate)
+    while self.permits <= 0 {
+      avant_gate_wait(gate)
+    }
+    self.permits -= 1
+    avant_gate_unlock(gate)
+  }
+
+  pub fn try_acquire: Bool {
+    avant_gate_lock(gate)
+    if self.permits > 0 {
+      self.permits -= 1
+      avant_gate_unlock(gate)
+      return true
+    }
+    avant_gate_unlock(gate)
+    false
+  }
+
+  pub fn acquire_timeout(timeout_ms: Int): Bool {
+    if timeout_ms <= 0 {
+      return self.try_acquire()
+    }
+    deadline = now_ms() + timeout_ms
+    avant_gate_lock(gate)
+    while self.permits <= 0 {
+      rem = deadline - now_ms()
+      if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+        avant_gate_unlock(gate)
+        return false
+      }
+    }
+    self.permits -= 1
+    avant_gate_unlock(gate)
+    true
+  }
+
+  pub fn signal(count: Int = 1) {
+    if count <= 0 {
+      return
+    }
+    avant_gate_lock(gate)
+    self.permits += count
+    avant_gate_broadcast(gate)
+    avant_gate_unlock(gate)
+  }
+}
+
+// Countdown barrier for coordinating a group of spawned tasks.
+pub class WaitGroup {
+  count: Int
+  gate: UInt64
+
+  fn initialize {
+    self.count = 0
+    self.gate = avant_gate_new()
+  }
+
+  pub fn add(delta: Int = 1) {
+    avant_gate_lock(gate)
+    self.count += delta
+    if self.count < 0 {
+      avant_gate_unlock(gate)
+      panic("sync.WaitGroup negative counter")
+    }
+    if self.count == 0 {
+      avant_gate_broadcast(gate)
+    }
+    avant_gate_unlock(gate)
+  }
+
+  pub fn done {
+    self.add(-1)
+  }
+
+  pub fn wait {
+    avant_gate_lock(gate)
+    while self.count > 0 {
+      avant_gate_wait(gate)
+    }
+    avant_gate_unlock(gate)
+  }
+
+  pub fn wait_timeout(timeout_ms: Int): Bool {
+    if timeout_ms <= 0 {
+      avant_gate_lock(gate)
+      ok = self.count == 0
+      avant_gate_unlock(gate)
+      return ok
+    }
+    deadline = now_ms() + timeout_ms
+    avant_gate_lock(gate)
+    while self.count > 0 {
+      rem = deadline - now_ms()
+      if rem <= 0 || !avant_gate_wait_timeout(gate, rem) {
+        avant_gate_unlock(gate)
+        return false
+      }
+    }
+    avant_gate_unlock(gate)
+    true
+  }
+}

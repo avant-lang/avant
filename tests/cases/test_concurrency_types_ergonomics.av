@@ -1,0 +1,105 @@
+import harness
+import std.fs
+import std.process
+
+fn main: Int {
+  c = Checks.new()
+  c.suite("tests/cases/test_concurrency_types_ergonomics.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    stamp = now_ms()
+    dir = "${scratch()}/conc-types-${stamp}"
+    mkdir_p(dir)
+
+    src = "${dir}/feat.av"
+    prog = """
+import std.sync
+import std.testing
+import std.time
+
+enum Scope { read, write, admin }
+
+type AnyVal = Nil | Bool | Int | String | Array(AnyVal) | Hash(String, AnyVal)
+
+fn count_scopes(xs: Array(Scope)): Int {
+  xs.size
+}
+
+fn count_keys(rec: Hash(String, AnyVal)): Int {
+  rec.size
+}
+
+fn opt_keys(rec: Hash(String, AnyVal)? = nil): Int {
+  if r = rec {
+    return r.size
+  }
+  0
+}
+
+fn count_any(xs: Array(AnyVal)): Int {
+  xs.size
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  // 1. Inline :name enum array literal propagation
+  t.check_eq(count_scopes([:read, :write]), 2, "inline enum array literal")
+  t.check_eq(count_scopes([:admin]), 1, "inline single enum array literal")
+
+  // 2. Inline heterogeneous & homogeneous Hash(String, AnyVal) literal propagation
+  t.check_eq(count_keys(["text": "hello", "count": 1, "ok": true]), 3, "inline heterogeneous Record literal")
+  t.check_eq(count_keys(["count": 2]), 1, "inline homogeneous Hash(String, Int) into Record")
+  t.check_eq(count_keys(["nested": ["a": 1, "b": "x"], "tags": ["p", "q"]]), 2, "inline nested Record literal")
+  t.check_eq(opt_keys(["k": "v", "n": 9]), 2, "inline Record into optional Record?")
+  t.check_eq(count_any(["a", "b"]), 2, "inline Array(String) into Array(AnyVal)")
+
+  // 3. sync.Semaphore across spawn tasks
+  sem = sync.Semaphore.new(2)
+  t.check_eq(sem.available(), 2, "Semaphore initial permits")
+  t.check(sem.try_acquire(), "Semaphore try_acquire 1")
+  t.check(sem.try_acquire(), "Semaphore try_acquire 2")
+  t.check(!sem.try_acquire(), "Semaphore try_acquire exhausted")
+  t.check(!sem.acquire_timeout(20), "Semaphore acquire_timeout expires")
+
+  active = sync.AtomicInt.new(0)
+  peak = sync.AtomicInt.new(0)
+  sem.signal(2)
+  wg = sync.WaitGroup.new()
+  wg.add(6)
+  for i in 0..6 {
+    _ = spawn {
+      sem.acquire()
+      cur = active.fetch_add(1) + 1
+      if cur > peak.load() {
+        peak.store(cur)
+      }
+      time.sleep_ms(10)
+      _ = active.fetch_sub(1)
+      sem.signal()
+      wg.done()
+    }
+  }
+  t.check(wg.wait_timeout(5000), "WaitGroup wait_timeout succeeds")
+  t.check(peak.load() <= 2 && peak.load() >= 1, "Semaphore capped concurrency at 2")
+  t.check_eq(sem.available(), 2, "Semaphore permits restored")
+
+  // 4. WaitGroup timeout when pending
+  wg2 = sync.WaitGroup.new()
+  wg2.add(1)
+  t.check(!wg2.wait_timeout(20), "WaitGroup wait_timeout returns false while count > 0")
+  wg2.done()
+  wg2.wait()
+  t.check(wg2.wait_timeout(0), "WaitGroup wait_timeout(0) true when count == 0")
+
+  t.finish()
+}
+"""
+    c.wrote(fs.write(src, prog), "write feat.av")
+    log = "${dir}/feat.log"
+    code = run_out(compiler, ["run", src], log) ?? -1
+    c.eq_int(code, 0, "run feat.av exits 0")
+    out = fs.read(log) ?? ""
+    c.expect(out.contains("0 failed,"), "feat.av all checks pass")
+  }
+  c.finish()
+}

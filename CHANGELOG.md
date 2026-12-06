@@ -16,7 +16,9 @@
 * `std.fs` (`lib/std/fs.av`): added `fs.glob(pattern)` for single-directory `*`/`?` globbing returning sorted paths.
 * Return analysis (`compiler/checker.av`): `while true` loops with no reachable `break` are now recognized as diverging, removing the need for dead trailing fallback returns.
 * FFI (`runtime/avant_str.c`): guarded `avant_str_from_c` so `String.from_c(nil, 0)` and `Bytes.from_c(nil, 0)` safely return empty values without UB.
-* Regression test suites (`tests/cases/test_dx_stdlib_coverage.av`, `tests/cases/test_ffi_net_ergonomics.av`).
+* Inline literal type propagation (`compiler/checker.av`, `compiler/checker/lambda.av`): function and method calls now propagate expected parameter types (including optionals and recursive union aliases) into inline `:name` enum array literals (`allow([:read, :write])`), heterogeneous or nested hash literals (`post("/items", ["text": "hi", "count": 1])`), and homogeneous array/hash literals targeting union-element collections.
+* `std.sync` (`lib/std/sync.av`, `compiler/checker/spawn.av`): added shareable `sync.Semaphore` (`acquire`, `try_acquire`, `acquire_timeout`, `signal`, `available`) and `sync.WaitGroup` (`add`, `done`, `wait`, `wait_timeout`).
+* Regression test suites (`tests/cases/test_dx_stdlib_coverage.av`, `tests/cases/test_ffi_net_ergonomics.av`, `tests/cases/test_concurrency_types_ergonomics.av`).
 
 ### Fixed
 

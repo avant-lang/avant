@@ -5,19 +5,21 @@ file 2 "<task>"
 
 layout %std.sync.AtomicInt = class { 0 val: i64, 1 gate: u64 }  size 16 align 8 id 1
 layout %std.sync.AtomicBool = class { 0 val: bool, 1 gate: u64 }  size 16 align 8 id 2
-layout %task.TaskError = class { 0 what: ref str, 1 site: ref str }  size 16 align 8 id 3
-layout %std.sync.Channel(Int) = class { 0 slots: ref %Array((Nil|Int)), 1 cap: i64, 2 count: i64, 3 head: i64, 4 closed: bool, 5 has: bool, 6 sent: i64, 7 taken: i64, 8 gate: u64, 9 cell: %(Nil|Int) }  size 80 align 8 id 4
-layout %std.sync.Channel(String) = class { 0 slots: ref %Array((Nil|String)), 1 cap: i64, 2 count: i64, 3 head: i64, 4 closed: bool, 5 has: bool, 6 sent: i64, 7 taken: i64, 8 gate: u64, 9 cell: ref str }  size 72 align 8 id 5
+layout %std.sync.Semaphore = class { 0 permits: i64, 1 gate: u64 }  size 16 align 8 id 3
+layout %std.sync.WaitGroup = class { 0 count: i64, 1 gate: u64 }  size 16 align 8 id 4
+layout %task.TaskError = class { 0 what: ref str, 1 site: ref str }  size 16 align 8 id 5
+layout %std.sync.Channel(Int) = class { 0 slots: ref %Array((Nil|Int)), 1 cap: i64, 2 count: i64, 3 head: i64, 4 closed: bool, 5 has: bool, 6 sent: i64, 7 taken: i64, 8 gate: u64, 9 cell: %(Nil|Int) }  size 80 align 8 id 6
+layout %std.sync.Channel(String) = class { 0 slots: ref %Array((Nil|String)), 1 cap: i64, 2 count: i64, 3 head: i64, 4 closed: bool, 5 has: bool, 6 sent: i64, 7 taken: i64, 8 gate: u64, 9 cell: ref str }  size 72 align 8 id 7
 layout %(Nil|Int) = union { 0 tag: i32, 1 m0: i64 }  size 16 align 8
 layout %elems((Nil|Int)) = elems { 0: %(Nil|Int) }  size 16 align 8
 layout %Array((Nil|Int)) = array { 0 data: ref %elems((Nil|Int)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %elems((Nil|String)) = elems { 0: ref str }  size 8 align 8 id 65535
 layout %Array((Nil|String)) = array { 0 data: ref %elems((Nil|String)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
-layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 6
-layout %spawn_cap(av.channels/main#spawn1) = record { 0 nums: ref %std.sync.Channel(Int) }  size 8 align 8 id 7
-layout %spawn_cap(av.channels/main#spawn2) = record { 0 nums: ref %std.sync.Channel(Int) }  size 8 align 8 id 8
-layout %spawn_cap(av.channels/main#spawn3) = record { 0 texts: ref %std.sync.Channel(String), 1 prefix: ref str }  size 16 align 8 id 9
-layout %spawn_cap(av.channels/main#spawn4) = record { 0 replies: ref %std.sync.Channel(String), 1 id: i64 }  size 16 align 8 id 10
+layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 8
+layout %spawn_cap(av.channels/main#spawn1) = record { 0 nums: ref %std.sync.Channel(Int) }  size 8 align 8 id 9
+layout %spawn_cap(av.channels/main#spawn2) = record { 0 nums: ref %std.sync.Channel(Int) }  size 8 align 8 id 10
+layout %spawn_cap(av.channels/main#spawn3) = record { 0 texts: ref %std.sync.Channel(String), 1 prefix: ref str }  size 16 align 8 id 11
+layout %spawn_cap(av.channels/main#spawn4) = record { 0 replies: ref %std.sync.Channel(String), 1 id: i64 }  size 16 align 8 id 12
 layout %(Int|task.TaskError) = union { 0 tag: i32, 1 m0: i64, 2 m1: ref %task.TaskError }  size 24 align 8
 layout %elems(JoinHandle(Int)) = elems { 0: ref }  size 8 align 8 id 65535
 layout %Array(JoinHandle(Int)) = array { 0 data: ref %elems(JoinHandle(Int)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
@@ -31,10 +33,12 @@ const str.2 = ") after the thread pool's size was fixed: it is fixed when the po
 const str.3 = "msg"
 const str.4 = ""
 const str.5 = "the mutex is poisoned: a task or an HTTP handler trapped while it held it, so its value may be half-changed"
-const str.6 = "the task trapped: "
-const str.7 = " at "
-const str.8 = "-"
-const str.9 = "worker"
+const str.6 = "sync.Semaphore permits must be >= 0"
+const str.7 = "sync.WaitGroup negative counter"
+const str.8 = "the task trapped: "
+const str.9 = " at "
+const str.10 = "-"
+const str.11 = "worker"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -42,14 +46,16 @@ typemap 1023 %Hash stride 0 bits [0x7]
 typemap 1020 %String view stride 0 bits [0x1]
 typemap 1 %std.sync.AtomicInt stride 0 bits [0x0]
 typemap 2 %std.sync.AtomicBool stride 0 bits [0x0]
-typemap 3 %task.TaskError stride 0 bits [0x3]
-typemap 4 %std.sync.Channel(Int) stride 0 bits [0x1]
-typemap 5 %std.sync.Channel(String) stride 0 bits [0x101]
-typemap 6 %task_handle(Int) stride 0 bits [0x6]
-typemap 7 %spawn_cap(av.channels/main#spawn1) stride 0 bits [0x1]
-typemap 8 %spawn_cap(av.channels/main#spawn2) stride 0 bits [0x1]
-typemap 9 %spawn_cap(av.channels/main#spawn3) stride 0 bits [0x3]
-typemap 10 %spawn_cap(av.channels/main#spawn4) stride 0 bits [0x1]
+typemap 3 %std.sync.Semaphore stride 0 bits [0x0]
+typemap 4 %std.sync.WaitGroup stride 0 bits [0x0]
+typemap 5 %task.TaskError stride 0 bits [0x3]
+typemap 6 %std.sync.Channel(Int) stride 0 bits [0x1]
+typemap 7 %std.sync.Channel(String) stride 0 bits [0x101]
+typemap 8 %task_handle(Int) stride 0 bits [0x6]
+typemap 9 %spawn_cap(av.channels/main#spawn1) stride 0 bits [0x1]
+typemap 10 %spawn_cap(av.channels/main#spawn2) stride 0 bits [0x1]
+typemap 11 %spawn_cap(av.channels/main#spawn3) stride 0 bits [0x3]
+typemap 12 %spawn_cap(av.channels/main#spawn4) stride 0 bits [0x1]
 
 extern __avant_type_maps() -> void never
 extern avant_alloc(u64, u32) -> ref collects alloc
@@ -547,16 +553,16 @@ bb0:
   _2 = zero   @20:1
   _3 = call av.std.sync/Channel(Int).new(const i64 8) collects   @21:27
   _4 = copy _3   @21:8
-  _5 = call avant_alloc(const u64 8, const u32 7) collects fresh   @22:8
+  _5 = call avant_alloc(const u64 8, const u32 9) collects fresh   @22:8
   (*_5).0 = copy _4 fresh   @22:8
-  _7 = call avant_alloc(const u64 32, const u32 6) collects   @22:8
+  _7 = call avant_alloc(const u64 32, const u32 8) collects   @22:8
   _6 = call avant_spawn_h(const fn av.channels/main#spawn1, copy _5, const fn av.channels/main#spawn1#fail, copy _7) collects   @22:8
   _5 = zero   @22:8
   _7 = zero   @22:8
   _8 = copy _6   @22:6
-  _9 = call avant_alloc(const u64 8, const u32 8) collects fresh   @23:8
+  _9 = call avant_alloc(const u64 8, const u32 10) collects fresh   @23:8
   (*_9).0 = copy _4 fresh   @23:8
-  _11 = call avant_alloc(const u64 32, const u32 6) collects   @23:8
+  _11 = call avant_alloc(const u64 32, const u32 8) collects   @23:8
   _10 = call avant_spawn_h(const fn av.channels/main#spawn2, copy _9, const fn av.channels/main#spawn2#fail, copy _11) collects   @23:8
   _9 = zero   @23:8
   _11 = zero   @23:8
@@ -672,11 +678,11 @@ bb17:
   _51 = call av.std.sync/Channel(String).new(const i64 0) collects   @35:31
   _52 = copy _51   @35:9
   _53 = const str.3   @36:10
-  _54 = call avant_alloc(const u64 16, const u32 9) collects fresh   @37:8
+  _54 = call avant_alloc(const u64 16, const u32 11) collects fresh   @37:8
   (*_54).0 = copy _52 fresh   @37:8
   (*_54).1 = copy _53 fresh   @37:8
   _53 = zero   @37:8
-  _56 = call avant_alloc(const u64 32, const u32 6) collects   @37:8
+  _56 = call avant_alloc(const u64 32, const u32 8) collects   @37:8
   _55 = call avant_spawn_h(const fn av.channels/main#spawn3, copy _54, const fn av.channels/main#spawn3#fail, copy _56) collects   @37:8
   _54 = zero   @37:8
   _56 = zero   @37:8
@@ -771,10 +777,10 @@ bb30:
 
 bb31:
   _87 = copy _85   @62:8
-  _88 = call avant_alloc(const u64 16, const u32 10) collects fresh   @63:18
+  _88 = call avant_alloc(const u64 16, const u32 12) collects fresh   @63:18
   (*_88).0 = copy _82 fresh   @63:18
   (*_88).1 = copy _87   @63:18
-  _90 = call avant_alloc(const u64 32, const u32 6) collects   @63:18
+  _90 = call avant_alloc(const u64 32, const u32 8) collects   @63:18
   _89 = call avant_spawn_h(const fn av.channels/main#spawn4, copy _88, const fn av.channels/main#spawn4#fail, copy _90) collects   @63:18
   _88 = zero   @63:18
   _90 = zero   @63:18
@@ -1627,7 +1633,7 @@ bb0:
   _3 = zero   @22:5
   gc.enter   @22:5
   gc.roots _1, _2, _3   @22:5
-  _3 = call avant_alloc(const u64 16, const u32 3) collects fresh   @23:12
+  _3 = call avant_alloc(const u64 16, const u32 5) collects fresh   @23:12
   call av.task/TaskError.initialize(copy _3, copy _1, copy _2) collects   @23:12
   _0 = copy _3   @23:12
   gc.leave   @23:12
@@ -3321,7 +3327,7 @@ bb0:
   _2 = zero   @34:5
   gc.enter   @34:5
   gc.roots _2   @34:5
-  _2 = call avant_alloc(const u64 80, const u32 4) collects   @34:5
+  _2 = call avant_alloc(const u64 80, const u32 6) collects   @34:5
   call av.std.sync/Channel(Int).initialize(copy _2, copy _1) collects   @34:5
   _0 = copy _2   @34:5
   gc.leave   @34:5
@@ -3337,7 +3343,7 @@ bb0:
   _2 = zero   @34:5
   gc.enter   @34:5
   gc.roots _2   @34:5
-  _2 = call avant_alloc(const u64 72, const u32 5) collects   @34:5
+  _2 = call avant_alloc(const u64 72, const u32 7) collects   @34:5
   call av.std.sync/Channel(String).initialize(copy _2, copy _1) collects   @34:5
   _0 = copy _2   @34:5
   gc.leave   @34:5
@@ -3500,7 +3506,7 @@ bb1:
 
 bb2:
   _9 = call avant_str_from_int(copy _7) collects   @40:31
-  _10 = call avant_str_concat(copy _6, const str.8) collects   @40:18
+  _10 = call avant_str_concat(copy _6, const str.10) collects   @40:18
   _11 = call avant_str_concat(copy _10, copy _9) collects   @40:18
   _10 = zero   @40:18
   _9 = zero   @40:18
@@ -3579,7 +3585,7 @@ bb0:
   _4 = copy _3   @63:18
   _5 = copy (*_2).1   @63:18
   _6 = copy _5   @63:18
-  _7 = call avant_str_cat_int(const str.9, copy _6) collects   @64:20
+  _7 = call avant_str_cat_int(const str.11, copy _6) collects   @64:20
   _8 = call av.std.sync/Channel(String).send(copy _4, copy _7, const i64 -1) collects   @64:14
   _0 = copy _6   @63:18
   gc.leave   @63:18

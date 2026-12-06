@@ -1076,7 +1076,7 @@ Where the compiler already expects a specific enum type, you can write a member 
 
 `:name` is inferred in all of these positions:
 
-- Function and method arguments (`open(path, on: :write)`), including named optional parameters with defaults (`on: Mode = :read`).
+- Function and method arguments (`open(path, on: :write)`), including named optional parameters with defaults (`on: Mode = :read`) and inline array literals (`allow([:read, :write])`).
 - Struct and class fields, declared variables (`m: Mode = :read`), and array elements (`modes: Array(Mode) = [:read, :write]`).
 - Return values and `switch` arm values when the enclosing return or target type is an enum.
 - Comparisons with `==` and `!=` when the other side has an enum type (`t == :eof`), and the fallback side of `??`.
@@ -3789,6 +3789,7 @@ fn main {
 ```
 
 - `sync.Channel(T).new()` is a rendezvous channel (a send waits for its receive); `sync.Channel(T).new(n)` buffers `n` values. `send(value)` returns whether the value went in; `recv()` returns `T?`, `nil` once the channel is closed and empty, so `for v in ch { ... }` receives until then; `close` closes.
+- `sync.Semaphore.new(permits)` is a shareable counting semaphore (`acquire()`, `try_acquire()`, `acquire_timeout(timeout_ms)`, `signal(count = 1)`, `available()`) and `sync.WaitGroup.new()` is a shareable countdown barrier (`add(delta = 1)`, `done()`, `wait()`, `wait_timeout(timeout_ms)`), both built on Avant's runtime gates and safe to capture across `spawn` tasks and `std.http` handlers.
 - A `send` on a closed channel returns `false` at once, buffered or not, full or not; a waiting send returns `false` when the channel closes, its value not received. Values sent before the close stay to be drained. A program that closes only after its last send can ignore the result (`ch.send(v)` as a statement).
 - A sent value follows the `spawn` capture rule ([What may cross a task](#what-may-cross-a-task)), except that an `Array` is copied at every level, so each side owns its own. `T` may be any type: a channel can carry channels (a reply channel per request) or mutexes.
 - A `Channel` or `Mutex` holds no memory outside the object: make as many as you like.

@@ -290,6 +290,26 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
   if checker_self.is_empty_array_ty(got) {
     return checker_self.empty_fits(got, pty) && !type.ty_has_var(pty)
   }
+  if arg.kind == ex_hash_lit && got.is_hash() {
+    wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+    if wt.is_hash() && !type.ty_has_var(wt) {
+      if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
+        if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
+          return true
+        }
+      }
+    }
+  }
+  if arg.kind == ex_array && got.is_array() {
+    wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+    if wt.is_array() && !type.ty_has_var(wt) {
+      if ge = got.inner, we = wt.inner {
+        if ty_assignable(ge, we) {
+          return true
+        }
+      }
+    }
+  }
   arg.kind == ex_int && pty.is_integer()
 }
 
