@@ -1695,6 +1695,7 @@ fn main {
 | `buf.is_empty()` | `buf.size == 0` |
 | `contains(p)`, `index_of(p)`, `index_of(p, from)`, `last_index_of(p)`, `starts_with(p)`, `ends_with(p)`, `count(p)`, `eq_ignore_ascii_case(p)` | as for [`String`](#string-operations), `p` a `String`, `Bytes`, `Buf` or one byte (not for the comparison), read in place |
 | `clear` | empty it, keeping the storage |
+| `consume(n)` | drop the first `n` bytes in place, shifting any remaining unread bytes to the front (`n <= 0` is a no-op; `n >= buf.size` empties the buffer) |
 | `to_s`, `to_bytes` | a `String` or `Bytes` of the contents |
 
 A byte stored by `push_byte`, `buf[i] = n`, `chr` or `repeat_byte` must be in `0..255` (`avant runtime: byte 300 out of range (0..255)`); `n & 255` keeps the low byte on purpose. Many library calls have an `_into(buf)` twin writing into your buffer instead of allocating ([Standard library](#standard-library)).
@@ -4260,7 +4261,7 @@ fn main {
 - `release` is a statement taking a C-layout field that holds a `String` (directly or in a nested layout) or a `Ptr` to such a layout; anything else is a compile error.
 - **Forgetting a release costs memory, never correctness** (the value stays pinned until exit). **Releasing too early is a dangling C pointer**: the next collection may move or free the value under C. Neither the compiler nor `AVANT_GC_VERIFY=1` can see C's reads.
 
-A C buffer with a length (a `char *str` with its `size_t len`, a document's bytes, a message's payload) is copied out with `Bytes.from_c(p, n)`, or `String.from_c(p, n)`: `n` bytes at `p` (any `Ptr`, or a `Ptr(T)?`) into a new value, NUL bytes kept; a `String` result or field stops at its first NUL. For a NUL-terminated C string returned via `Ptr(Void)` or `Ptr(UInt8)`, `String.from_c(p)` copies up to the first NUL byte. A negative `n`, or a NULL `p` with `n` above 0, traps. As Go's `C.GoBytes` and `C.GoStringN`, it is a copy: C may free its buffer afterwards.
+A C buffer with a length (a `char *str` with its `size_t len`, a document's bytes, a message's payload) is copied out with `Bytes.from_c(p, n)`, or `String.from_c(p, n)`: `n` bytes at `p` (any `Ptr`, or a `Ptr(T)?`) into a new value, NUL bytes kept; a `String` result or field stops at its first NUL. For a NUL-terminated C string returned via `Ptr(Void)` or `Ptr(UInt8)`, `String.from_c(p)` copies up to the first NUL byte. When `n == 0`, even a `nil` pointer safely returns `""` or empty `Bytes`; a negative `n`, or a NULL `p` with `n` above 0, traps. In the other direction, `Bytes` may be passed directly as a `lib` `fun` parameter (`const uint8_t *`), preserving embedded NUL bytes and pinned across `blocking` calls. As Go's `C.GoBytes` and `C.GoStringN`, `from_c` is a copy: C may free its buffer afterwards.
 
 ```avant
 lib c {
@@ -4762,7 +4763,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
-| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn` | blocking TCP and Unix sockets, zero OpenSSL |
+| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
 | [`std.digest`](#stddigest) | `digest.crc32(b)`, `digest.sha256(b)`, `digest.sha256_hex(b)` | Chromium's carry-less-multiply CRC-32 and the SHA-Intrinsics SHA-256, chosen by the CPU, with portable C beside them |
@@ -5508,7 +5509,7 @@ fn main {
 
 ### std.net
 
-Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`) with `read`, `read_into(buf)`, `write`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le` and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
+Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`, `UnixListener`) with `read`, `read_into(buf)`, `read_exact(n)`, `write`, `accept(timeout_ms = -1)`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le`, `Buf.consume(n)`, and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
 
 <!-- check: compile -->
 ```avant

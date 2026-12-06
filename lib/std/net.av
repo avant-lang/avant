@@ -6,6 +6,9 @@ lib net_rt {
   fun blocking avant_net_tcp_listen(host: String, port: Int): Ptr(Void)?
   fun avant_net_listener_port(l: Ptr(Void)): Int
   fun blocking avant_net_tcp_accept(l: Ptr(Void)): Ptr(Void)?
+  fun blocking avant_net_tcp_accept_timeout(l: Ptr(Void), timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_net_unix_listen(path: String): Ptr(Void)?
+  fun blocking avant_net_unix_accept(l: Ptr(Void), timeout_ms: Int): Ptr(Void)?
   fun avant_net_listener_close(l: Ptr(Void))
   fun blocking avant_net_write_bytes(c: Ptr(Void), data: Bytes): Int
   fun blocking avant_net_read_bytes(c: Ptr(Void), max_n: Int): Bytes
@@ -93,6 +96,20 @@ pub class TcpConn {
     return NetError { msg: "connection is closed" }
   }
 
+  pub fn read_exact(n: Int): Bytes | NetError {
+    if n <= 0 {
+      return "".bytes
+    }
+    buf = Buf.new(n)
+    while buf.size < n {
+      got = self.read_into(buf, n - buf.size)?
+      if got == 0 {
+        return NetError { msg: "unexpected EOF" }
+      }
+    }
+    buf.to_bytes()
+  }
+
   pub fn set_write_timeout(ms: Int): Void | NetError {
     if h = self.handle {
       if net_rt.avant_net_set_write_timeout(h, ms) < 0 {
@@ -131,9 +148,9 @@ pub class TcpListener {
     0
   }
 
-  pub fn accept: TcpConn | NetError {
+  pub fn accept(timeout_ms: Int = -1): TcpConn | NetError {
     if h = self.handle {
-      if c = net_rt.avant_net_tcp_accept(h) {
+      if c = net_rt.avant_net_tcp_accept_timeout(h, timeout_ms) {
         return TcpConn.new(c)
       }
       return net_err()
@@ -209,6 +226,20 @@ pub class UnixConn {
     return NetError { msg: "connection is closed" }
   }
 
+  pub fn read_exact(n: Int): Bytes | NetError {
+    if n <= 0 {
+      return "".bytes
+    }
+    buf = Buf.new(n)
+    while buf.size < n {
+      got = self.read_into(buf, n - buf.size)?
+      if got == 0 {
+        return NetError { msg: "unexpected EOF" }
+      }
+    }
+    buf.to_bytes()
+  }
+
   pub fn set_write_timeout(ms: Int): Void | NetError {
     if h = self.handle {
       if net_rt.avant_net_set_write_timeout(h, ms) < 0 {
@@ -223,6 +254,42 @@ pub class UnixConn {
     if h = self.handle {
       self.handle = nil
       net_rt.avant_net_conn_close(h)
+    }
+  }
+}
+
+pub class UnixListener {
+  handle: Ptr(Void)?
+  sock_path: String
+
+  fn initialize(self.handle, self.sock_path) {
+  }
+
+  pub fn self.listen(path: String): UnixListener | NetError {
+    if h = net_rt.avant_net_unix_listen(path) {
+      return UnixListener.new(h, path)
+    }
+    net_err()
+  }
+
+  pub fn path: String {
+    self.sock_path
+  }
+
+  pub fn accept(timeout_ms: Int = -1): UnixConn | NetError {
+    if h = self.handle {
+      if c = net_rt.avant_net_unix_accept(h, timeout_ms) {
+        return UnixConn.new(c)
+      }
+      return net_err()
+    }
+    NetError { msg: "listener is closed" }
+  }
+
+  pub fn close {
+    if h = self.handle {
+      self.handle = nil
+      net_rt.avant_net_listener_close(h)
     }
   }
 }

@@ -11,7 +11,12 @@
 * `std.http` (`lib/std/http.av`): added `http.Response.empty(status = 204)` for body-less responses without a `Content-Type` header.
 * `std.testing` (`lib/std/testing.av`): added `Test.fail(name)`, `Test.check_nil(val, name)`, and `Test.check_some(val, name)` (returning `Nil`, matching `Test.check` and `Test.check_eq`).
 * Documentation (`README.md`): added a dedicated `Enum shorthand (symbols)` section and documented all `v0.60.0` and unreleased developer-facing APIs.
-* Regression test suite (`tests/cases/test_dx_stdlib_coverage.av`).
+* `Buf` front consumption (`runtime/avant_buf.c`, `compiler/checker/builtins.av`, `compiler/mir/lower_hash.av`): added `buf.consume(n)` to discard the first `n` bytes in place while keeping unread trailing bytes without reallocating.
+* `std.net` (`lib/std/net.av`, `runtime/avant_net.c`): added `net.UnixListener` (`listen`, `path`, `accept(timeout_ms = -1)`, `close`), optional `timeout_ms: Int = -1` parameter on `TcpListener.accept`, and `read_exact(n)` on both `TcpConn` and `UnixConn`.
+* `std.fs` (`lib/std/fs.av`): added `fs.glob(pattern)` for single-directory `*`/`?` globbing returning sorted paths.
+* Return analysis (`compiler/checker.av`): `while true` loops with no reachable `break` are now recognized as diverging, removing the need for dead trailing fallback returns.
+* FFI (`runtime/avant_str.c`): guarded `avant_str_from_c` so `String.from_c(nil, 0)` and `Bytes.from_c(nil, 0)` safely return empty values without UB.
+* Regression test suites (`tests/cases/test_dx_stdlib_coverage.av`, `tests/cases/test_ffi_net_ergonomics.av`).
 
 ### Fixed
 

@@ -409,6 +409,17 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
   if expr.callee == "clear" {
     return checker_self.expect_no_args(expr, checker_self.t_void(), "clear takes no arguments")
   }
+  if expr.callee == "consume" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "consume takes one Int")
+      return checker_self.t_void()
+    }
+    nty = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    if !nty.is_int() {
+      checker_self.fail(expr.args[0].loc, "consume expects Int, got ${nty.show()}")
+    }
+    return checker_self.t_void()
+  }
   if expr.callee == "get" {
     if expr.args.size != 1 {
       checker_self.fail(expr.loc, "get takes one Int")

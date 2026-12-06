@@ -1391,6 +1391,9 @@ char *avant_str_from_code_point(avant_int cp) {
  * negative N and on a NULL P with N above 0, so P is read only when N > 0. */
 /* gc-lint: holds nothing (P is C memory, outside the collected heap). */
 char *avant_str_from_c(const void *p, avant_int n) {
+  if (n <= 0 || !p) {
+    n = 0;
+  }
   char *s = avant_str_alloc((uint64_t)n);
   if (n > 0) {
     memcpy(s, p, (size_t)n);

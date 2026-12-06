@@ -335,7 +335,7 @@ int64_t avant_net_listener_port(void *l_ptr) {
   return l ? (int64_t)l->port : 0;
 }
 
-void *avant_net_tcp_accept(void *l_ptr) {
+void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
   AvantNetListener *l = (AvantNetListener *)l_ptr;
   g_net_err[0] = 0;
   g_net_status = 0;
@@ -345,6 +345,29 @@ void *avant_net_tcp_accept(void *l_ptr) {
     return NULL;
   }
   avant_gc_native_begin();
+  if (timeout_ms >= 0) {
+    struct pollfd pfd;
+    pfd.fd = l->fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr;
+    do {
+      pr = poll(&pfd, 1, (int)timeout_ms);
+    } while (pr < 0 && errno == EINTR);
+    if (pr == 0) {
+      avant_gc_native_end();
+      net_set_err("accept timed out");
+      g_net_status = -1;
+      return NULL;
+    }
+    if (pr < 0) {
+      int saved_p = errno;
+      avant_gc_native_end();
+      net_set_errno("tcp accept poll", saved_p);
+      g_net_status = -1;
+      return NULL;
+    }
+  }
   int fd;
   do {
     fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
@@ -359,6 +382,114 @@ void *avant_net_tcp_accept(void *l_ptr) {
   }
   int one = 1;
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  if (!c) {
+    close(fd);
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return NULL;
+  }
+  c->fd = fd;
+  return c;
+}
+
+void *avant_net_tcp_accept(void *l_ptr) {
+  return avant_net_tcp_accept_timeout(l_ptr, -1);
+}
+
+void *avant_net_unix_listen(const char *path) {
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!path || !path[0]) {
+    net_set_err("unix socket path is empty");
+    g_net_status = -1;
+    return NULL;
+  }
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  size_t plen = strlen(path);
+  if (plen >= sizeof(addr.sun_path)) {
+    net_set_err("unix socket path too long");
+    g_net_status = -1;
+    return NULL;
+  }
+  memcpy(addr.sun_path, path, plen + 1);
+  avant_gc_native_begin();
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int saved = 0;
+  if (fd >= 0) {
+    (void)unlink(path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
+      saved = errno;
+      close(fd);
+      fd = -1;
+    }
+  } else {
+    saved = errno;
+  }
+  avant_gc_native_end();
+  if (fd < 0) {
+    net_set_errno("unix listen", saved);
+    g_net_status = -1;
+    return NULL;
+  }
+  AvantNetListener *l = (AvantNetListener *)malloc(sizeof(AvantNetListener));
+  if (!l) {
+    close(fd);
+    net_set_err("out of memory");
+    g_net_status = -1;
+    return NULL;
+  }
+  l->fd = fd;
+  l->port = 0;
+  return l;
+}
+
+void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
+  AvantNetListener *l = (AvantNetListener *)l_ptr;
+  g_net_err[0] = 0;
+  g_net_status = 0;
+  if (!l || l->fd < 0) {
+    net_set_err("listener is closed");
+    g_net_status = -1;
+    return NULL;
+  }
+  avant_gc_native_begin();
+  if (timeout_ms >= 0) {
+    struct pollfd pfd;
+    pfd.fd = l->fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr;
+    do {
+      pr = poll(&pfd, 1, (int)timeout_ms);
+    } while (pr < 0 && errno == EINTR);
+    if (pr == 0) {
+      avant_gc_native_end();
+      net_set_err("accept timed out");
+      g_net_status = -1;
+      return NULL;
+    }
+    if (pr < 0) {
+      int saved_p = errno;
+      avant_gc_native_end();
+      net_set_errno("unix accept poll", saved_p);
+      g_net_status = -1;
+      return NULL;
+    }
+  }
+  int fd;
+  do {
+    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  int saved = errno;
+  avant_gc_native_end();
+  if (fd < 0) {
+    net_set_errno("unix accept", saved);
+    g_net_status = -1;
+    return NULL;
+  }
   AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
   if (!c) {
     close(fd);

@@ -368,6 +368,7 @@ char *avant_buf_to_str(void *buf);
 char *avant_buf_take_str(void *buf);
 avant_int avant_buf_size(void *buf);
 void avant_buf_clear(void *buf);
+void avant_buf_consume(void *buf, avant_int n);
 void avant_buf_ensure(void *buf, avant_int n);
 void avant_bytes_ensure(void *buf, avant_int n);
 void avant_buf_append(void *buf, const void *p, int32_t n);

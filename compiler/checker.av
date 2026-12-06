@@ -1021,7 +1021,32 @@ pub class Checker {
       }
       return false
     }
+    if last.kind == st_while {
+      if c = last.cond, c.kind == ex_bool, c.bool_val {
+        if !body_has_break(last.body) {
+          return false
+        }
+      }
+    }
     true
+  }
+
+  fn body_has_break(body: Array(Stmt)): Bool {
+    for st in body {
+      if st.kind == st_break {
+        return true
+      }
+      if st.kind == st_if {
+        if body_has_break(st.then_body) || body_has_break(st.else_body) {
+          return true
+        }
+      } else if st.kind == st_hold || st.kind == st_pin {
+        if body_has_break(st.body) {
+          return true
+        }
+      }
+    }
+    false
   }
 
   pub fn check_stmt(stmt: Stmt, expected: Ty, at_tail: Bool) {
@@ -1287,7 +1312,11 @@ pub class Checker {
       }
       pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
       pop_loop_facts(saved_facts)
-      if at_tail && !expected.is_void() {
+      diverges = false
+      if c = stmt.cond, c.kind == ex_bool, c.bool_val, !body_has_break(stmt.body) {
+        diverges = true
+      }
+      if at_tail && !expected.is_void() && !diverges {
         fail(stmt.loc, "missing return value")
       }
       while self.walk.for_names.size > saved_for {

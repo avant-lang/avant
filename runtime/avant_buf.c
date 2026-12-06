@@ -370,6 +370,20 @@ void avant_buf_clear(void *buf) {
   }
 }
 
+void avant_buf_consume(void *buf, avant_int n) {
+  AvantBuf *b = (AvantBuf *)buf;
+  if (!b || n <= 0) {
+    return;
+  }
+  if (n >= b->size) {
+    b->size = 0;
+    return;
+  }
+  int32_t rem = b->size - (int32_t)n;
+  memmove(b->data, b->data + n, (size_t)rem);
+  b->size = rem;
+}
+
 /* gc-lint: holds nothing (the growth is its only statement). */
 void avant_bytes_ensure(void *buf, avant_int n) {
   avant_buf_ensure(buf, n);
