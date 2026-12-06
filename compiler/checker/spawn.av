@@ -1042,15 +1042,33 @@ pub fn type_name_names(tn: TypeName, name: String): Bool {
 // `fn` or a pointer may be the guarded object or a part of it: outside
 // the block the lock no longer protects it.
 pub fn (checker_self: Checker) leaves_mutex_with(ty: Ty): Bool {
-  if checker_self.is_share_ty(ty) {
+  seen = Set(String).new()
+  checker_self.leaves_mutex_with_seen(ty, seen)
+}
+
+pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String)): Bool {
+  if checker_self.is_share_ty(ty) || checker_self.is_handle_class(ty) {
     return true
   }
-  if ty.is_nil() || ty.is_bytes() {
+  if ty.is_nil() || ty.is_bytes() || ty.is_fn() {
+    return true
+  }
+  if ty.is_class() && ty.is_const && !ty.template {
+    k = ty.show()
+    if seen.has(k) {
+      return true
+    }
+    seen.add(k)
+    for f in ty.fields {
+      if !checker_self.leaves_mutex_with_seen(f.ty, seen) {
+        return false
+      }
+    }
     return true
   }
   if ty.is_union() {
     for m in ty.members {
-      if !checker_self.leaves_mutex_with(m) {
+      if !checker_self.leaves_mutex_with_seen(m, seen) {
         return false
       }
     }
@@ -1058,7 +1076,7 @@ pub fn (checker_self: Checker) leaves_mutex_with(ty: Ty): Bool {
   }
   if ty.is_struct() {
     for field in ty.fields {
-      if !checker_self.leaves_mutex_with(field.ty) {
+      if !checker_self.leaves_mutex_with_seen(field.ty, seen) {
         return false
       }
     }

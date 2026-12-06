@@ -7,7 +7,8 @@ import std.http
 
 lib wsc {
   fun avant_ws_client_take_status: Int
-  fun avant_ws_client_connect(host: String, port: Int, target: String, key: String, timeout_ms: Int, max_message: Int): Int
+  fun avant_ws_client_connect(host: String, port: Int, target: String, key: String, extra_headers: String, timeout_ms: Int, max_message: Int): Int
+  fun avant_http_header_check(name: String, value: String): String?
   fun avant_ws_client_recv(id: Int, timeout_ms: Int): Bytes
   fun avant_ws_client_last_is_text: Int
   fun avant_ws_client_close_code(id: Int): Int
@@ -221,7 +222,7 @@ fn port_of(text: String): Int? {
 // WsClosed. A frame that breaks the protocol (a reserved bit, an unknown
 // opcode, a masked or a fragmented control frame) ends it with 1002, a
 // text message that is not UTF-8 with 1007.
-pub fn connect(url: String, timeout_ms: Int = 10000, max_message: Int = 1048576): WsConnection | HttpError {
+pub fn connect(url: String, timeout_ms: Int = 10000, max_message: Int = 1048576, headers: Array(http.Header) = []): WsConnection | HttpError {
   if url.starts_with("wss://") {
     return HttpError.new("wss is not supported yet: std.ws speaks plain ws:// only")
   }
@@ -233,8 +234,15 @@ pub fn connect(url: String, timeout_ms: Int = 10000, max_message: Int = 1048576)
       return HttpError.new("invalid URL (byte ${url[i]} at ${i}): a URL holds no space or control character (RFC 3986)")
     }
   }
+  extra = Buf.new()
+  for h in headers {
+    if why = wsc.avant_http_header_check(h.name, h.value) {
+      return HttpError.new(why)
+    }
+    extra.push_str("${h.name}: ${h.value}\r\n")
+  }
   t = split_url(url[5..]) ?? return HttpError.new("invalid URL: ${url}")
-  id = wsc.avant_ws_client_connect(t.host, t.port, t.path, wsc.avant_ws_client_key(), timeout_ms, max_message)
+  id = wsc.avant_ws_client_connect(t.host, t.port, t.path, wsc.avant_ws_client_key(), extra.to_s(), timeout_ms, max_message)
   code = wsc.avant_ws_client_take_status()
   if code == 1 {
     return HttpError.new("could not connect to ${t.authority}")

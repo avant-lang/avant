@@ -1,5 +1,23 @@
 # Avant Language changelog
 
+## 0.60.0 - 2026-12-06
+
+### Added
+
+* `std.http` WebSocket connection identity and fallback routing (`lib/std/http.av`): exposed `WsConn.id(): Int` and `WsSender.id(): Int` so servers can map connections across `websocket_open`, `websocket`, and `websocket_close` callbacks, and added `Server.websocket_fallback`, `Server.websocket_open_fallback`, and `Server.websocket_close_fallback` for arbitrary-path WebSocket upgrades when no exact route matches.
+* `std.http` in-memory request testing (`lib/std/http.av`): added optional `peer: String = ""` parameter to `Request.build(...)` so frameworks and tests can exercise reverse-proxy / CIDR trust logic in-process.
+* `std.ws` custom handshake headers (`lib/std/ws.av`, `runtime/http/ws_client.c`): added optional `headers: Array(http.Header) = []` parameter to `ws.connect(...)` with RFC 9110 header validation for authenticated WebSocket handshakes (`Authorization`, `Cookie`, etc.).
+* `sync.Mutex.with` shareable return values (`compiler/checker/spawn.av`, `compiler/checker.av`): aligned `leaves_mutex_with` with `copyable_for_spawn_seen` so immutable `const class` instances, handle classes, and shareable `fn` values (registered via `note_handles`) can safely leave a `Mutex.with` block.
+* Pre-application regression test suite (`tests/cases/test_stage27_prep.av`, 13 checks) covering `Mutex.with` `const class` + shareable `fn` returns, `Request.build` `peer`, HTTP `204`/`401`/`422` wire formatting, `WsConn.id`/`WsSender.id`, `websocket_fallback`, and `ws.connect` custom headers.
+
+### Fixed
+
+* `std.http` server response wire formatting (`runtime/http/http_server_core.c`): added standard REST reason phrases for `401 Unauthorized`, `403 Forbidden`, `409 Conflict`, `422 Unprocessable Content`, `426 Upgrade Required`, `429 Too Many Requests`, `502 Bad Gateway`, and `504 Gateway Timeout`, and omitted `Content-Length` (forcing empty body) on `204 No Content` and `304 Not Modified` per RFC 9110 §8.6.
+
+### Changed
+
+* The compiler is built from v0.59.0.
+
 ## 0.59.0 - 2026-12-05
 
 ### Fixed

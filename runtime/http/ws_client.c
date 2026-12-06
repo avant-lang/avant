@@ -627,6 +627,7 @@ static struct us_socket_t *http_connect_native(struct us_socket_context_t *ctx,
  * past it fails the connection with 1009. */
 avant_int avant_ws_client_connect(const char *host, avant_int port,
                                   const char *target, const char *key_b64,
+                                  const char *extra_headers,
                                   avant_int timeout_ms,
                                   avant_int max_message) {
   WsClient *c;
@@ -684,13 +685,14 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
 #define WS_CLIENT_HANDSHAKE "GET %s HTTP/1.1\r\nHost: %s:%d\r\n" \
                             "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
                             "Sec-WebSocket-Key: %s\r\n" \
-                            "Sec-WebSocket-Version: 13\r\n\r\n"
+                            "Sec-WebSocket-Version: 13\r\n%s\r\n"
+  const char *eh = extra_headers ? extra_headers : "";
   request_len = snprintf(NULL, 0, WS_CLIENT_HANDSHAKE, target, host,
-                         (int)port, key_b64);
+                         (int)port, key_b64, eh);
   c->request = request_len > 0 ? (char *)malloc((size_t)request_len + 1) : NULL;
   if (!c->request) { ws_client_free(c); set_status(4); return 0; }
   snprintf(c->request, (size_t)request_len + 1, WS_CLIENT_HANDSHAKE, target,
-           host, (int)port, key_b64);
+           host, (int)port, key_b64, eh);
 #undef WS_CLIENT_HANDSHAKE
   c->request_len = (size_t)request_len;
   {

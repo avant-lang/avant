@@ -530,14 +530,22 @@ static const char *reason_phrase(int32_t status) {
     case 307: return "Temporary Redirect";
     case 308: return "Permanent Redirect";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
+    case 409: return "Conflict";
     case 411: return "Length Required";
     case 413: return "Content Too Large";
+    case 422: return "Unprocessable Content";
+    case 426: return "Upgrade Required";
+    case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
     case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
     default: return "Status";
   }
 }
@@ -850,10 +858,17 @@ static void write_response(Conn *conn, struct us_socket_t *s, int32_t status,
       n += put_str(prefix + n, head, head_len);
     }
   }
+  int no_body = (status == 204 || status == 304);
+  if (no_body) {
+    body = NULL;
+    body_len = 0;
+  }
   if (n < sizeof(prefix)) {
-    n += put_str(prefix + n, "Content-Length: ", 16);
-    n += put_size(prefix + n, body_len);
-    n += put_str(prefix + n, "\r\n", 2);
+    if (!no_body) {
+      n += put_str(prefix + n, "Content-Length: ", 16);
+      n += put_size(prefix + n, body_len);
+      n += put_str(prefix + n, "\r\n", 2);
+    }
     if (conn_header) {
       n += put_str(prefix + n, "Connection: ", 12);
       n += put_str(prefix + n, conn_header, strlen(conn_header));
@@ -876,7 +891,13 @@ static void write_response(Conn *conn, struct us_socket_t *s, int32_t status,
       m = 0;
     }
     conn_send(conn, s, line, (size_t)m, head, head_len);
-    if (conn_header) {
+    if (no_body) {
+      if (conn_header) {
+        m = snprintf(line, sizeof(line), "Connection: %s\r\n\r\n", conn_header);
+      } else {
+        m = snprintf(line, sizeof(line), "\r\n");
+      }
+    } else if (conn_header) {
       m = snprintf(line, sizeof(line),
                    "Content-Length: %zu\r\nConnection: %s\r\n\r\n", body_len,
                    conn_header);
