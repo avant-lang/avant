@@ -1,0 +1,111 @@
+import harness
+import std.fs
+import std.process
+
+fn main: Int {
+  c = Checks.new()
+  c.suite("tests/cases/test_dx_stdlib_coverage.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    stamp = now_ms()
+    dir = "${scratch()}/dx-stdlib-${stamp}"
+    mkdir_p(dir)
+
+    // 1. Optional .is_nil()/.is_some(), Float64 predicates + copysign, std.io, std.hex, http.Response.empty
+    src = "${dir}/feat.av"
+    prog = """
+import std.hex
+import std.http
+import std.io
+import std.testing
+
+class Box {
+  pub n: Int
+  pub fn initialize(self.n) {}
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  t.test("optional predicates and float math", () {
+    a: Int? = 42
+    b: Int? = nil
+    t.check(a.is_some() && !a.is_nil(), "Int? some")
+    t.check(b.is_nil() && !b.is_some(), "Int? nil")
+    t.check_some(a, "check_some Int?")
+    t.check_nil(b, "check_nil Int?")
+
+    s1: String? = "hi"
+    s2: String? = nil
+    t.check(s1.is_some() && s2.is_nil(), "String? predicates")
+
+    bx1: Box? = Box.new(7)
+    bx2: Box? = nil
+    t.check(bx1.is_some() && bx2.is_nil(), "class? predicates")
+
+    nan = 0.0 / 0.0
+    inf = 1.0 / 0.0
+    ninf = -1.0 / 0.0
+    t.check(nan.is_nan() && !nan.is_finite() && !nan.is_infinite(), "NaN predicates")
+    t.check(inf.is_infinite() && !inf.is_finite() && !inf.is_nan(), "+Inf predicates")
+    t.check(ninf.is_infinite() && !ninf.is_finite() && !ninf.is_nan(), "-Inf predicates")
+    t.check(3.5.is_finite() && !3.5.is_nan() && !3.5.is_infinite(), "finite predicates")
+    t.check(3.5.copysign(-1.0) == -3.5, "copysign negative")
+    t.check((-3.5).copysign(1.0) == 3.5, "copysign positive")
+  })
+
+  t.test("std.io and std.hex and http.Response.empty", () {
+    io.flush_stdout()
+    io.flush_stderr()
+    b = "Hi!".bytes
+    t.check_eq(hex.encode(b), "486921", "hex.encode")
+    t.check_eq(hex.encode_upper("az".bytes), "617A", "hex.encode_upper")
+    if dec = hex.decode("486921") {
+      t.check_eq(dec.to_s(), "Hi!", "hex.decode valid")
+    } else _ {
+      t.fail("hex.decode valid failed")
+    }
+    if _ = hex.decode("abc") {
+      t.fail("hex.decode odd should fail")
+    } else e {
+      t.check(e.message.contains("even"), "hex.decode odd error")
+    }
+    if _ = hex.decode("zz") {
+      t.fail("hex.decode bad char should fail")
+    } else e {
+      t.check(e.message.contains("invalid"), "hex.decode bad char error")
+    }
+
+    r204 = http.Response.empty()
+    t.check_eq(r204.status, 204, "Response.empty default 204")
+    t.check_eq(r204.body.size, 0, "Response.empty empty body")
+    r304 = http.Response.empty(304)
+    t.check_eq(r304.status, 304, "Response.empty 304")
+  })
+  t.finish()
+}
+"""
+    c.wrote(fs.write(src, prog), "write feat.av")
+    log = "${dir}/feat.log"
+    code = run_out(compiler, ["run", src], log) ?? -1
+    c.eq_int(code, 0, "run feat.av exits 0")
+    out = fs.read(log) ?? ""
+    c.expect(out.contains("0 failed,"), "feat.av all checks pass")
+
+    // 2. avant test --coverage project scoping, path normalization, exclude, and __avant_error_text
+    proj = "${dir}/covproj"
+    mkdir_p("${proj}/tests")
+    c.wrote(fs.write("${proj}/avant.toml", "[package]\nname = \"covproj\"\n\n[coverage]\ninclude = [\".\"]\nexclude = [\"tests\"]\n"), "write avant.toml")
+    c.wrote(fs.write("${proj}/err.av", "pub struct MyErr: Error {\n  pub msg: String\n  pub fn message: String { self.msg }\n}\npub fn greet(x: Int?): String {\n  if x.is_nil() { return \"none\" }\n  \"some\"\n}\n"), "write err.av")
+    c.wrote(fs.write("${proj}/tests/test_err.av", "import err\nimport std.testing\npub fn main: Int {\n  t = testing.Test.new()\n  e = err.MyErr { msg: \"ok\" }\n  t.check_eq(e.message, \"ok\", \"err msg\")\n  t.check_eq(err.greet(nil), \"none\", \"greet nil\")\n  t.check_eq(err.greet(1), \"some\", \"greet some\")\n  t.finish()\n}\n"), "write test_err.av")
+    cov_log = "${dir}/cov.log"
+    comp_abs = if compiler.starts_with("/") { compiler } else { "${process.cwd() ?? "."}/${compiler}" }
+    cov_code = run_out("/bin/sh", ["-c", "cd \"${proj}\" && \"${comp_abs}\" test --coverage"], cov_log) ?? -1
+    c.eq_int(cov_code, 0, "avant test --coverage exits 0")
+    lcov = fs.read("${proj}/coverage/lcov.info") ?? ""
+    c.expect(lcov.contains("SF:err.av\n"), "lcov has normalized SF:err.av")
+    c.expect(!lcov.contains("SF:./err.av"), "lcov has no duplicate ./err.av")
+    c.expect(!lcov.contains("tests/test_err.av"), "lcov excludes tests/")
+    c.expect(!lcov.contains("/lib/std/"), "lcov excludes compiler stdlib")
+    c.expect(!lcov.contains("__avant_error_text"), "lcov omits synthetic __avant_error_text")
+  }
+  c.finish()
+}

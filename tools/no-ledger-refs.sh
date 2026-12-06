@@ -59,8 +59,10 @@ REF = re.compile(
     r"|\bW[0-9]+[A-Za-z0-9]*\b"
     r"|\bW-[A-Z][A-Za-z0-9]*"
     r"|\bVALK-[A-Za-z0-9]+"
+    r"|\bECO-[0-9]+\b"
     r"|\bWave\s+[A-Z0-9]"
     r"|\bStage\s+[0-9]+"
+    r"|\bSlice\s+[0-9]+"
     r"|\b(?:results|records)/[0-9]{4}-[0-9]{2}-[0-9]{2}"
     r"|\b(?:gc-design|mir|gc-audit|floor|operating|philosophy|decisions"
     r"|questions|roadmap|syntax|synthesis|triage|plan|gc|benchmarks)\.md\b"
@@ -97,7 +99,13 @@ files = [p for p in files if p and not p.startswith("results/") and p not in ("t
 reported = 0
 bad_files = 0
 scanned = 0
+PATH_REF = re.compile(r"(?:^|[/_-])(?:stage|wave|slice)[0-9]", re.I)
 for p in files:
+    if PATH_REF.search(p):
+        reported += 1
+        bad_files += 1
+        if not count:
+            print(f"{p}:0: filename contains internal planning nomenclature")
     try:
         with open(p, "rb") as f:
             data = f.read()

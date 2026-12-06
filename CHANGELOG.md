@@ -1,5 +1,26 @@
 # Avant Language changelog
 
+## Unreleased
+
+### Added
+
+* Optional presence predicates (`compiler/checker.av`, `compiler/mir/lower_call.av`): added `.is_nil()` and `.is_some()` on any optional `T?` for concise `Bool` checks without binding the value.
+* `Float64` classification and sign methods (`compiler/type.av`, `compiler/checker/builtins.av`, `compiler/mir/lower_call.av`, `compiler/llvm/emit.av`): added branchless IEEE-754 `is_nan()`, `is_infinite()`, `is_finite()`, and `copysign(y)` (`llvm.copysign.f64`).
+* `std.io` (`lib/std/io.av`, `runtime/avant_io.c`): added `io.flush_stdout()` and `io.flush_stderr()` for line-delimited and piped IPC programs.
+* `std.hex` (`lib/std/hex.av`): added pure-Avant hexadecimal codec (`hex.encode`, `hex.encode_upper`, `hex.decode` returning `Bytes | HexError`).
+* `std.http` (`lib/std/http.av`): added `http.Response.empty(status = 204)` for body-less responses without a `Content-Type` header.
+* `std.testing` (`lib/std/testing.av`): added `Test.fail(name)`, `Test.check_nil(val, name)`, and `Test.check_some(val, name)` (returning `Nil`, matching `Test.check` and `Test.check_eq`).
+* Documentation (`README.md`): added a dedicated `Enum shorthand (symbols)` section and documented all `v0.60.0` and unreleased developer-facing APIs.
+* Regression test suite (`tests/cases/test_dx_stdlib_coverage.av`).
+
+### Fixed
+
+* `avant test --coverage` (`compiler/cov_report.av`, `compiler/test_cmd.av`): normalized `./` path prefixes before deduplicating `SF:` records, honored `[coverage]` `include` and `exclude` filters consistently on both terminal output and `coverage/lcov.info`, excluded external compiler stdlib files and synthetic `<...>` sources from project coverage reports, and omitted compiler-synthesized `__avant_error_text` slots.
+
+### Changed
+
+* Renamed internal-numbered test files (`tests/cases/test_http_ws_mutex.av`, `test_cli_dx.av`, `test_runtime_hardening.av`, `test_compiler_soundness.av`, `test_stdlib_additions.av`) to descriptive feature-based names and extended `tools/no-ledger-refs.sh` to guard tracked filenames as well as file contents.
+
 ## 0.60.0 - 2026-12-06
 
 ### Added
@@ -8,7 +29,7 @@
 * `std.http` in-memory request testing (`lib/std/http.av`): added optional `peer: String = ""` parameter to `Request.build(...)` so frameworks and tests can exercise reverse-proxy / CIDR trust logic in-process.
 * `std.ws` custom handshake headers (`lib/std/ws.av`, `runtime/http/ws_client.c`): added optional `headers: Array(http.Header) = []` parameter to `ws.connect(...)` with RFC 9110 header validation for authenticated WebSocket handshakes (`Authorization`, `Cookie`, etc.).
 * `sync.Mutex.with` shareable return values (`compiler/checker/spawn.av`, `compiler/checker.av`): aligned `leaves_mutex_with` with `copyable_for_spawn_seen` so immutable `const class` instances, handle classes, and shareable `fn` values (registered via `note_handles`) can safely leave a `Mutex.with` block.
-* Pre-application regression test suite (`tests/cases/test_stage27_prep.av`, 13 checks) covering `Mutex.with` `const class` + shareable `fn` returns, `Request.build` `peer`, HTTP `204`/`401`/`422` wire formatting, `WsConn.id`/`WsSender.id`, `websocket_fallback`, and `ws.connect` custom headers.
+* Regression test suite (`tests/cases/test_http_ws_mutex.av`, 13 checks) covering `Mutex.with` `const class` + shareable `fn` returns, `Request.build` `peer`, HTTP `204`/`401`/`422` wire formatting, `WsConn.id`/`WsSender.id`, `websocket_fallback`, and `ws.connect` custom headers.
 
 ### Fixed
 

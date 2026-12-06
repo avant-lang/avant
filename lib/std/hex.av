@@ -1,0 +1,60 @@
+// Hexadecimal encoding and decoding for Bytes.
+
+pub struct HexError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+fn hex_nibble(b: Int): Int {
+  if b >= 48 && b <= 57 {
+    return b - 48
+  }
+  if b >= 97 && b <= 102 {
+    return b - 87
+  }
+  if b >= 65 && b <= 70 {
+    return b - 55
+  }
+  -1
+}
+
+fn encode_with(data: Bytes, alpha: String): String {
+  buf = Buf.new(data.size * 2)
+  for b in data {
+    buf.push_byte(alpha[(b >> 4) & 15])
+    buf.push_byte(alpha[b & 15])
+  }
+  buf.to_s()
+}
+
+// Encodes bytes as lowercase hexadecimal.
+pub fn encode(data: Bytes): String {
+  encode_with(data, "0123456789abcdef")
+}
+
+// Encodes bytes as uppercase hexadecimal.
+pub fn encode_upper(data: Bytes): String {
+  encode_with(data, "0123456789ABCDEF")
+}
+
+// Decodes a hexadecimal string (lowercase or uppercase) into Bytes.
+pub fn decode(s: String): Bytes | HexError {
+  if (s.size & 1) != 0 {
+    return HexError { msg: "hex string must have even length" }
+  }
+  buf = Buf.new(s.size / 2)
+  i = 0
+  while i < s.size {
+    hi = hex_nibble(s[i])
+    lo = hex_nibble(s[i + 1])
+    if hi < 0 || lo < 0 {
+      return HexError { msg: "invalid hex digit at offset ${i}" }
+    }
+    buf.push_byte((hi << 4) | lo)
+    i += 2
+  }
+  buf.to_bytes()
+}
