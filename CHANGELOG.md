@@ -1,6 +1,6 @@
 # Avant Language changelog
 
-## Unreleased
+## 0.61.0 - 2026-12-06
 
 ### Added
 
@@ -27,6 +27,8 @@
 ### Changed
 
 * Renamed internal-numbered test files (`tests/cases/test_http_ws_mutex.av`, `test_cli_dx.av`, `test_runtime_hardening.av`, `test_compiler_soundness.av`, `test_stdlib_additions.av`) to descriptive feature-based names and extended `tools/no-ledger-refs.sh` to guard tracked filenames as well as file contents.
+* Release benchmarks: LangArena 50/50 **82.250 s** (34/50 wins, 0.90× median vs. best non-Avant, 26.70 MB avg peak RSS, 11.798 s total compile time), HTTP Method B **4,118,036 req/s** (peak 4,139,958), HTTP Method A8 **346,623 req/s**, WebSocket **74,063 msg/s**, Valk GC whole process **0.548 s** (85.9 MB peak RSS), `std.sqlite` **349 ms**, `std.tls` **1,085 ms**, Second Half 52 tasks **100.427 s** — zero material regressions vs. `v0.59.0`.
+* The compiler is built from v0.60.0.
 
 ## 0.60.0 - 2026-12-06
 
