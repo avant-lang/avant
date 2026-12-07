@@ -168,10 +168,15 @@ if apt-config dump | grep -E '^APT::Architecture-Variants' | grep -vqE '^APT::Ar
   exit 1
 fi
 
-# The runner's own archive first (through the mirrors), which carries these
-# versions while they are current; the snapshot only when one is gone
-# (snapshot.ubuntu.com is slower and has answered 503 at times).
-sudo apt-get update
+# The runner's own archive first (through the single mirror selected by
+# setup-apt-mirrors.sh), which carries these versions while they are current;
+# the snapshot only when one is gone (snapshot.ubuntu.com is slower and has
+# answered 503 at times). If the selected mirror begins syncing mid-job,
+# re-run setup-apt-mirrors.sh to fail over cleanly to another mirror.
+if ! sudo apt-get update; then
+  echo "install-toolchain: apt-get update failed; failing over via setup-apt-mirrors.sh"
+  bash .github/setup-apt-mirrors.sh
+fi
 if ! install_pins; then
   echo "install-toolchain: a pinned version is not in the archive any more; adding the snapshot $SNAPSHOT"
   sudo tee "$SOURCE" > /dev/null <<SOURCES
