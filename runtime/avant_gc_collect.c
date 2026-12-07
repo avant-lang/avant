@@ -208,6 +208,11 @@ void avant_gc_finalizer_remove(void *obj) {
       GcFinalizer *dead = *pp;
       *pp = dead->next;
       pthread_mutex_unlock(&gc_fin_mu);
+      if (dead->env && avant_is_heap(dead->env)) {
+        gc_lock(&gc_heap.world);
+        gc_proof_break(PROOF_REF_LOST);
+        pthread_mutex_unlock(&gc_heap.world);
+      }
       free(dead);
       return;
     }
@@ -1126,7 +1131,12 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
   if (resume) {
     gc_resume_world();
   }
-  gc_finalizers_run_pending();
+  if (gc_fin_pending) {
+    pthread_mutex_unlock(&gc_heap.world);
+    gc_finalizers_run_pending();
+    gc_lock(&gc_heap.world);
+    gc_proof_break(PROOF_REF_LOST);
+  }
 }
 
 void gc_collect(GcKind kind, int allow_move, GcWhy why) {
