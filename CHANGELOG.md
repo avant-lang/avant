@@ -1,5 +1,21 @@
 # Avant Language changelog
 
+## 0.63.0 - 2026-12-07
+
+### Added
+
+* Payload-carrying `enum` ADTs (`compiler/ast.av`, `compiler/type.av`, `compiler/parser.av`, `compiler/resolve.av`, `compiler/checker.av`, `compiler/checker/match.av`, `compiler/checker/places.av`, `compiler/checker/register.av`, `compiler/checker/spawn.av`, `compiler/mir/`): `enum` variants may now carry one or more typed payload values (`simple(String)`, `click(Int, Int)`), mix unit and payload variants, hold recursive payloads wrapped in an `Array` or class (`array(Array(Reply))`), define methods on `self`, mark `: Error`, cross `spawn` and `sync.Mutex` when their payloads are shareable, and destructure exhaustively in `switch` (`case click(x, y)`, wildcard `_`, or tag-only `case move`).
+* Lambda `Void | Error` tail expressions (`compiler/checker/lambda.av`): lambdas returning `Void | E` may now end directly in a tail expression of type `E` or `Void | E` without requiring an explicit `return`, matching functions.
+* Manifest C flags alias (`compiler/manifest.av`): `[c]` now accepts `cflags` as an alias for `flags`.
+* Regression test suite (`tests/cases/test_enum_adt.av`, 29 checks) covering unit/single/multi-payload/recursive ADT enums, `:name` unit shorthand, exhaustive `switch` destructuring, ADT `Error` interpolation, lambda `Void | Error` tail expressions, `spawn` and `sync.Mutex` concurrency, and compile-time refusals.
+
+### Changed
+
+* Dogfooded `.is_nil()`, `.is_some()`, `!has()`, `Float64.is_nan()`, and `Float64.is_finite()` across 36 compiler and stdlib files (`compiler/`, `lib/std/json.av`).
+* Updated `README.md` with a dedicated `Payload-carrying enums (ADTs)` section, lambda `Void | E` tail expression docs, and `[c] cflags` documentation.
+* Release benchmarks: LangArena 50/50 **82.130 s** (34/50 wins, 0.89× median vs. best non-Avant, 26.73 MB avg peak RSS, 12.011 s total compile time), HTTP Method B **4,218,682 req/s** (peak 4,269,723), HTTP Method A8 **348,552 req/s**, WebSocket **77,113 msg/s**, Valk GC whole process **0.549 s** (86.1 MB peak RSS), `std.sqlite` **348 ms**, `std.tls` **1,051 ms**, Second Half 53 tasks **98.714 s** — zero material regressions vs. `v0.62.0`.
+* The compiler is built from v0.62.0.
+
 ## 0.62.0 - 2026-12-07
 
 ### Added

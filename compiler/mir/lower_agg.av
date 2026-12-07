@@ -137,6 +137,13 @@ pub fn (lw: MirLower) field_mty(t: Ty, loc: Location): Int {
     }
     return lw.lw_m.types.agg(l)
   }
+  if t.is_adt() {
+    l_adt = lw.adt_layout(t, loc)
+    if l_adt < 0 {
+      return -1
+    }
+    return lw.lw_m.types.agg(l_adt)
+  }
   m = mir_scalar_ty(t)
   if m >= 0 && m != mt_void {
     return m
@@ -258,6 +265,75 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
     }
   }
   lw.lw_b.note_union(name, payloads, nil_tag)
+}
+
+// A payload-carrying enum's (ADT) layout: `i32 tag`, then one payload slot
+// per variant (mt_i8 placeholder for unit variants, the payload type for
+// 1-field variants, or a value struct layout for multi-field variants).
+// nil_tag is -1 so tag k always maps to payload field 1 + k.
+pub fn (lw: MirLower) adt_tuple_layout(adt_name: String, vname: String, pts: Array(Ty), loc: Location): Int {
+  tname = "${adt_name}__${vname}"
+  existing = lw.lw_m.types.layout_named(tname)
+  if existing >= 0 {
+    return existing
+  }
+  fields: Array(Int) = []
+  names: Array(String) = []
+  for j, pt in pts {
+    ft = lw.field_mty(pt, loc)
+    if lw.failed() {
+      return -1
+    }
+    fields.push(ft)
+    names.push("_${j}")
+  }
+  lw.lw_b.note_layout(tname, mlk_struct, fields, names)
+}
+
+pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
+  name = mir_mty(t)
+  l = lw.lw_m.types.layout_named(name)
+  if l >= 0 {
+    return l
+  }
+  lw.lw_busy[name] = 1
+  payloads: Array(Int) = []
+  vnames = t.enum_names()
+  for i, vname in vnames {
+    ps = t.adt_payloads(i)
+    if ps.size == 0 {
+      payloads.push(mt_i8)
+    } else if ps.size == 1 {
+      pt = lw.field_mty(ps[0], loc)
+      if lw.failed() {
+        return -1
+      }
+      payloads.push(pt)
+    } else {
+      tl = lw.adt_tuple_layout(name, vname, ps, loc)
+      if tl < 0 {
+        return -1
+      }
+      payloads.push(lw.lw_m.types.agg(tl))
+    }
+  }
+  lw.lw_busy[name] = 0
+  ahead = lw.lw_m.types.layout_named(name)
+  if ahead >= 0 {
+    uf: Array(Int) = []
+    un: Array(String) = []
+    uf.push(mt_i32)
+    un.push("tag")
+    for j, payload in payloads {
+      uf.push(payload)
+      un.push("m${j}")
+    }
+    lw.lw_m.types.set_fields(ahead, uf, un)
+    lw.lw_m.types.layouts[ahead].nil_tag = -1
+    lw.fill_pending(name, ahead)
+    return ahead
+  }
+  lw.lw_b.note_union(name, payloads, -1)
 }
 
 // The layout of a recursive alias's union being laid out, for an array
@@ -1123,7 +1199,7 @@ pub fn (lw: MirLower) lower_ctor_inline(e: Expr, ci: Int): MOperand? {
 // a field default, or the "" of a String field initialize does not set.
 pub fn (lw: MirLower) ctor_field_code(cdef: ClassDef, t: Ty): Bool {
   for fd in cdef.fields {
-    if dv = fd.default {
+    if fd.default.is_some() {
       return true
     }
     if !fd.set_by_init {

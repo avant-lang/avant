@@ -174,13 +174,13 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
     return true
   }
   if arg.kind == ex_name {
-    if got = checker_self.lookup(arg.ident) {
+    if checker_self.lookup(arg.ident).is_some() {
       return false
     }
-    if field = checker_self.implicit_field(arg.ident) {
+    if checker_self.implicit_field(arg.ident).is_some() {
       return false
     }
-    if k = checker_self.known_mods.get(arg.ident) {
+    if checker_self.known_mods.get(arg.ident).is_some() {
       return false
     }
     return true
@@ -253,8 +253,7 @@ pub fn (checker_self: Checker) absorb_fn_block(expr: Expr) {
 }
 
 pub fn (checker_self: Checker) absorb_fn_block_q(expr: Expr, qual: String) {
-  if b = expr.block {
-  } else {
+  if expr.block.is_nil() {
     return
   }
   want_n = expr.args.size + 1
@@ -869,10 +868,12 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       }
       ret = got_ret
     }
-    // A `Void | E` result: the end of the body is the success, as in a
-    // function (checker.av check_function).
+    // A `Void | E` result: the end of the body is the success when it
+    // does not already end in an expression of type `Void | E` or `E`.
     if ret.is_union() && ret.includes_void() && checker_self.fallthrough(b.body) {
-      b.body.push(stmt_expr(b.loc, Expr.new(ex_void, b.loc)))
+      if b.body.size == 0 || b.body[b.body.size - 1].kind != st_expr {
+        b.body.push(stmt_expr(b.loc, Expr.new(ex_void, b.loc)))
+      }
     }
     if !ret.is_void() && !ret.is_var() && b.body.size == 0 {
       checker_self.fail(expr.loc, "missing return value")
@@ -928,6 +929,16 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     } else {
       checker_self.lambda_infer = false
       checker_self.check_body(b.body, ret, true)
+      if ret.is_union() && ret.includes_void() && !checker_self.has_err() && b.body.size > 0 {
+        last = b.body[b.body.size - 1]
+        if last.kind == st_expr {
+          if le = last.expr, lt = le.ty, !ty_assignable(lt, ret) {
+            ev = Expr.new(ex_void, b.loc)
+            _ = checker_self.check_expr_as(ev, ret)
+            b.body.push(stmt_expr(b.loc, ev))
+          }
+        }
+      }
     }
     checker_self.facts = outer_facts
     assigned: Array(String) = []
@@ -1571,8 +1582,7 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   checker_self.methods.push(sig)
   checker_self.note_method_named()
   key = "${owner_key}__${fnn.name}"
-  if taken = checker_self.method_index.get(key) {
-  } else {
+  if !checker_self.method_index.has(key) {
     checker_self.method_index[key] = checker_self.methods.size - 1
   }
   if !fnn.generic && checker_self.adopt_pending {
@@ -1664,8 +1674,7 @@ pub fn (checker_self: Checker) check_param_bounds_of(name: String, params: Array
     if b.iface.name == "Error" && b.iface.args.size == 0 {
       continue
     }
-    if idef = checker_self.resolver.find_interface(b.iface.name) {
-    } else {
+    if checker_self.resolver.find_interface(b.iface.name).is_nil() {
       checker_self.fail(b.iface.loc, "${b.iface.name} is not an interface: a bound names an interface or Error")
     }
   }

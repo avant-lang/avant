@@ -78,7 +78,7 @@ fn mir_call_blocks_leaf(m: MModule, st: MStmt, cand: Set(String)): Bool {
   if st.kind != msk_call {
     return false
   }
-  if fo = st.indirect {
+  if st.indirect.is_some() {
     return true
   }
   if f = m.func(st.callee) {
@@ -153,10 +153,10 @@ pub fn mir_leaf_pass(m: MModule) {
 
 // Whether st calls an external (not an Avant function, not indirect).
 fn mir_calls_external(m: MModule, st: MStmt): Bool {
-  if fo = st.indirect {
+  if st.indirect.is_some() {
     return false
   }
-  if f = m.func(st.callee) {
+  if m.func(st.callee).is_some() {
     return false
   }
   true
@@ -217,7 +217,7 @@ pub fn mir_slot_need(m: MModule, f: MFunc, lv: MLive): Array(Bool) {
 
 // The poll's call-table row, declared in the module on first use.
 fn mir_declare_poll(m: MModule): Bool {
-  if e = m.ext("avant_gc_poll") {
+  if m.ext("avant_gc_poll").is_some() {
     return true
   }
   if r = m.rt.find("avant_gc_poll") {

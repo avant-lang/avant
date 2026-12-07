@@ -1291,8 +1291,7 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   if root.kind != ex_name {
     return ""
   }
-  if k = checker_self.known_mods.get(root.ident) {
-  } else {
+  if !checker_self.known_mods.has(root.ident) {
     return ""
   }
   if found = checker_self.lookup(root.ident) {
@@ -1384,24 +1383,24 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
     if found = checker_self.lookup(segs[0]) {
       return none
     }
-    if t = checker_self.named_type_seen(segs[0]), t.is_enum() {
+    if t = checker_self.named_type_seen(segs[0]), t.is_enum() || t.is_adt() {
       return t
     }
     // An alias of an enum (`type Kind = json.JsonKind`) reaches its
     // members as the enum's own name does (`Kind.obj`).
     if a = checker_self.alias_value_target(segs[0], recv.loc), a.args.size == 0 {
       if a.mod_name.size > 0 {
-        if t = checker_self.resolver.get_named_in(a.mod_name, a.name), t.is_enum() {
+        if t = checker_self.resolver.get_named_in(a.mod_name, a.name), t.is_enum() || t.is_adt() {
           return t
         }
-      } else if t = checker_self.named_type_seen(a.name), t.is_enum() {
+      } else if t = checker_self.named_type_seen(a.name), t.is_enum() || t.is_adt() {
         return t
       }
     }
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
     if checker_self.qualifier_ok(mod, checker_self.current_module) {
-      if t = checker_self.resolver.get_named_in(mod, segs[segs.size - 1]), t.is_enum() {
+      if t = checker_self.resolver.get_named_in(mod, segs[segs.size - 1]), t.is_enum() || t.is_adt() {
         return t
       }
     }
@@ -1602,8 +1601,7 @@ pub fn (checker_self: Checker) method_targets_owner(sig: FuncSig, owner: String)
 }
 
 pub fn (checker_self: Checker) absorb_method_block(expr: Expr, owner: String) {
-  if b = expr.block {
-  } else {
+  if expr.block.is_nil() {
     return
   }
   want_n = expr.args.size + 1
@@ -2014,8 +2012,7 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
     for name in checker_self.named_now {
       for p in sig.node.params {
         if p.name == name {
-          if d = p.default {
-          } else {
+          if p.default.is_nil() {
             checker_self.fail(loc, "${name} of ${shown} has no default, so it is passed by position: a name is given only to a parameter with a default: ${checker_self.sig_text(shown, sig)}")
             return
           }

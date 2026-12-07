@@ -409,8 +409,7 @@ pub fn (checker_self: Checker) check: Program {
 // spelling. (An enum's name is refused by the parser already.)
 pub fn (checker_self: Checker) check_type_names {
   for sdef in checker_self.program.structs {
-    if _ = sdef.enum_of {
-    } else {
+    if sdef.enum_of.is_nil() {
       checker_self.check_type_name(sdef.name, sdef.loc, "struct")
     }
   }
@@ -851,8 +850,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
   sig = FuncSig.new(fnn.name, fnn, params, ret)
   checker_self.functions.push(sig)
   checker_self.note_fn_named()
-  if taken = checker_self.fn_index.get(fnn.name) {
-  } else {
+  if !checker_self.fn_index.has(fnn.name) {
     checker_self.fn_index[fnn.name] = checker_self.functions.size - 1
   }
 }
@@ -925,7 +923,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
         // (the method's instances, the receiver's match) finds that one.
         recv.type.mod_name = ty.mod_name
       }
-      if ty.is_agg() || ty.is_enum() {
+      if ty.is_agg() || ty.is_enum() || ty.is_adt() {
         fnn.owner = ty.name
         fnn.owner_mod = ty.mod_name
         owner_ty = ty
@@ -1121,8 +1119,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
   checker_self.methods.push(sig)
   checker_self.note_method_named()
   key = "${owner_key}__${fnn.name}"
-  if taken = checker_self.method_index.get(key) {
-  } else {
+  if !checker_self.method_index.has(key) {
     checker_self.method_index[key] = checker_self.methods.size - 1
   }
   if checker_self.adopt_pending && !fnn.generic {
@@ -1214,8 +1211,7 @@ pub fn (checker_self: Checker) adopt_new_types {
     grow = false
     for sdef in checker_self.program.structs {
       slot = "${sdef.mod_name}@@${sdef.name}"
-      if seen = checker_self.adopted.get(slot) {
-      } else {
+      if !checker_self.adopted.has(slot) {
         checker_self.adopted[slot] = 1
         checker_self.note_type_owner(sdef.name, sdef.mod_name, sdef.vis)
         checker_self.adopt_one_struct(sdef)
@@ -1225,8 +1221,7 @@ pub fn (checker_self: Checker) adopt_new_types {
     }
     for cdef in checker_self.program.classes {
       slot = "${cdef.mod_name}@@${cdef.name}"
-      if seen = checker_self.adopted.get(slot) {
-      } else {
+      if !checker_self.adopted.has(slot) {
         checker_self.adopted[slot] = 1
         checker_self.note_type_owner(cdef.name, cdef.mod_name, cdef.vis)
         checker_self.adopt_one_class(cdef)
@@ -1440,7 +1435,7 @@ pub fn (checker_self: Checker) fun_union_ok(ty: Ty, loc: Location): Bool {
   if !ty.is_union() {
     return true
   }
-  if m = ty_opt_ref(ty) {
+  if ty_opt_ref(ty).is_some() {
     return true
   }
   checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: C has one word there and this union is a tag and a payload in Avant; only an optional reference is one pointer with nil as NULL (String?, Bytes?, Ptr(T)?, an array, a hash, a Buf or a class with ?)")

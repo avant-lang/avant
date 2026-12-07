@@ -86,6 +86,23 @@ pub fn (checker_self: Checker) copyable_for_spawn_seen(ty: Ty, seen: Set(String)
     }
     return true
   }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return true
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if !checker_self.copyable_for_spawn_seen(pt, seen) {
+            return false
+          }
+        }
+      }
+    }
+    return true
+  }
   checker_self.copyable_bits(ty)
 }
 
@@ -429,6 +446,22 @@ pub fn (checker_self: Checker) ty_needs_share_freeze_seen(ty: Ty, seen: Set(Stri
       }
     }
   }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if checker_self.ty_needs_share_freeze_seen(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+  }
   false
 }
 
@@ -554,8 +587,7 @@ pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
     return true
   }
   if e.kind == ex_call && e.indirect && e.callee == name {
-    if _ = e.receiver {
-    } else {
+    if e.receiver.is_nil() {
       for a in e.args {
         if local_fn_escapes_expr(a, name) {
           return true
@@ -1074,6 +1106,23 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
     }
     return true
   }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return true
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if !checker_self.leaves_mutex_with_seen(pt, seen) {
+            return false
+          }
+        }
+      }
+    }
+    return true
+  }
   if ty.is_struct() {
     for field in ty.fields {
       if !checker_self.leaves_mutex_with_seen(field.ty, seen) {
@@ -1556,7 +1605,7 @@ pub fn (checker_self: Checker) field_mutates_array(expr: Expr): Bool {
     if !checker_self.array_mutator(expr.ident) {
       return false
     }
-    if at = checker_self.indexed_array_ty(obj) {
+    if checker_self.indexed_array_ty(obj).is_some() {
       return true
     }
   }

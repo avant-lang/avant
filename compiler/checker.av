@@ -601,7 +601,7 @@ pub class Checker {
       return false
     }
     if fs = self.scopes[i].failed {
-      if _ = fs.get(name) {
+      if fs.get(name).is_some() {
         return true
       }
     }
@@ -1690,8 +1690,7 @@ pub class Checker {
     if at_tail && self.lam_exprs.size == 0 && !got.is_void() && !got.is_nil() {
       // An entry point's result can only be an Int (or a failure).
       if cf = self.current_fn, !((cf.name == "main" || cf.name == "run") && cf.owner.size == 0 && !got.is_int()) {
-        if rt = cf.return_type {
-        } else {
+        if cf.return_type.is_nil() {
           fail(at, "this line computes ${a_type(got)} and drops it: ${cf.name} has no result type; to return it, declare fn ${cf.name}: ${got.show()}")
           return
         }
@@ -2395,7 +2394,7 @@ pub class Checker {
   // a success part (the error otherwise is failure_split's).
   pub fn can_coalesce(left: Ty): Bool {
     if left.is_union() && ty_failures(left).size > 0 {
-      if s = ty_success_part(left) {
+      if ty_success_part(left).is_some() {
         return true
       }
     }
@@ -2491,7 +2490,7 @@ pub class Checker {
           return block_leaves(e.else_body)
         }
         if c = e.cond, ct = c.ty {
-          return ct.is_enum() || ct.is_union() || ct.is_bool()
+          return ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool()
         }
       }
     }
@@ -2703,7 +2702,7 @@ pub class Checker {
     for part in expr.parts {
       if inner = part.expr {
         ty = check_expr(inner)
-        if (ty.is_agg() || ty.is_enum()) && !ty.error_mark && !self.has_err() && user_op(ty, "to_s") {
+        if (ty.is_agg() || ty.is_enum() || ty.is_adt()) && !ty.error_mark && !self.has_err() && user_op(ty, "to_s") {
           // A type that defines `fn to_s: String` prints its text.
           if call = own_text_call(inner, ty) {
             part.expr = call
@@ -2727,7 +2726,7 @@ pub class Checker {
           }
           continue
         }
-        if ty.is_enum() && !self.has_err() {
+        if (ty.is_enum() || ty.is_adt()) && !self.has_err() {
           // An enum prints its member's name.
           if call = enum_text_call(inner, ty) {
             part.expr = call
@@ -3061,7 +3060,16 @@ pub class Checker {
       // An enum's member (`Tok.eof`): a value of the enum, marked
       // type_call for the lowering.
       if et = enum_type_named(obj) {
-        if et.enum_index(expr.ident) >= 0 {
+        idx = et.enum_index(expr.ident)
+        if idx >= 0 {
+          if et.is_adt() {
+            ps = et.adt_payloads(idx)
+            if ps.size > 0 {
+              fail(expr.loc, "${et.show()}.${expr.ident} takes ${ps.size} payload argument(s); call it as ${et.show()}.${expr.ident}(...)")
+              return et
+            }
+            expr.int_bits = idx.to_u64()
+          }
           expr.type_call = true
           return et
         }
@@ -3122,7 +3130,7 @@ pub class Checker {
       if new_err_since(mark) && is_ident_chain(obj) {
         return t_int()
       }
-      if object.is_enum() {
+      if object.is_enum() || object.is_adt() {
         // `t.to_i`, `t.name` and the enum's methods, as calls.
         return paren_call_of(expr)
       }
@@ -4521,8 +4529,7 @@ pub class Checker {
         fail(expr.loc, "self is not available in a type-level function")
         return t_int()
       }
-      if st = self.self_ty {
-      } else {
+      if self.self_ty.is_nil() {
         if existing = lookup("self") {
           return existing
         }
@@ -4820,7 +4827,11 @@ pub class Checker {
     if t.is_enum() {
       // `:name`: a parameter whose enum has that member.
       if et = enum_lit_target(p) {
-        return et.enum_index(t.name.slice(1)) >= 0
+        idx = et.enum_index(t.name.slice(1))
+        if idx < 0 {
+          return false
+        }
+        return !et.is_adt() || et.adt_payloads(idx).size == 0
       }
       return false
     }
@@ -4845,13 +4856,13 @@ pub class Checker {
   // The enum a `:name` stands for where p is expected: p itself, or the
   // one enum among a union's members (an optional enum); nil otherwise.
   pub fn enum_lit_target(p: Ty): Ty? {
-    if p.is_enum() && !p.name.starts_with(":") {
+    if (p.is_enum() || p.is_adt()) && !p.name.starts_with(":") {
       return p
     }
     if p.is_union() {
       found: Array(Ty) = []
       for m in p.members {
-        if m.is_enum() {
+        if m.is_enum() || m.is_adt() {
           found.push(m)
         }
       }
@@ -5622,10 +5633,10 @@ pub class Checker {
         if r.kind != ex_name || r.ident != "gc" {
           return false
         }
-        if found = lookup("gc") {
+        if lookup("gc").is_some() {
           return false
         }
-        if f = implicit_field("gc") {
+        if implicit_field("gc").is_some() {
           return false
         }
         return true
@@ -6534,8 +6545,7 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name {
-      if found = lookup(recv.ident) {
-      } else {
+      if lookup(recv.ident).is_nil() {
         if !(recv.type_args.size > 0) {
           if recv.ident == "gc" && imported_by(self.current_module, "std.gc") {
             // A field named gc beside `import std.gc`: neither wins.
@@ -6576,6 +6586,30 @@ pub class Checker {
         return check_type_call(expr, ty)
       }
     }
+    if et = enum_type_named(recv), et.is_adt() {
+      idx = et.enum_index(expr.callee)
+      if idx >= 0 {
+        ps = et.adt_payloads(idx)
+        if ps.size == 0 {
+          fail(expr.loc, "${et.show()}.${expr.callee} takes no payload; write ${et.show()}.${expr.callee}")
+          return et
+        }
+        if expr.args.size != ps.size {
+          fail(expr.loc, "${et.show()}.${expr.callee} takes ${ps.size} argument(s), got ${expr.args.size}")
+          return et
+        }
+        for j, arg in expr.args {
+          got = check_expr_as(arg, ps[j])
+          if !self.has_err() && !ty_assignable(got, ps[j]) {
+            fail(arg.loc, "${et.show()}.${expr.callee} argument ${j + 1} is ${show_beside(got, ps[j])}, expected ${show_beside(ps[j], got)}")
+          }
+        }
+        expr.resolved = "#adt_ctor"
+        expr.int_bits = idx.to_u64()
+        expr.type_call = true
+        return et
+      }
+    }
     if expr.callee == "new" {
       return check_constructor(expr, recv, has_want, want)
     }
@@ -6600,14 +6634,12 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
-      if found = lookup(recv.ident) {
-      } else {
+      if lookup(recv.ident).is_nil() {
         return check_from_c(expr, recv.ident)
       }
     }
     if recv.kind == ex_name && recv.ident == "Float64" && expr.callee == "from_bits" {
-      if found = lookup(recv.ident) {
-      } else {
+      if lookup(recv.ident).is_nil() {
         // `Float64.from_bits(u)`: the float whose 64 bits are u.
         if expr.args.size != 1 {
           fail(expr.loc, "Float64.from_bits takes one UInt64")
@@ -6763,8 +6795,7 @@ pub class Checker {
       return check_hasher_method(expr)
     }
     if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class()) && !self.user_op(object, "equals") {
-      if bl = expr.block {
-      } else {
+      if expr.block.is_nil() {
         return check_equals_call(expr, object)
       }
     }
@@ -6788,12 +6819,14 @@ pub class Checker {
       // lowering; every other name is a method (the ones every enum
       // has, enums.av, and the enum's own).
       if expr.callee == "to_i" && expr.args.size == 0 {
-        if b = expr.block {
-        } else {
+        if expr.block.is_nil() {
           expr.method_call = true
           return t_int()
         }
       }
+      return dispatch_method(expr, object, expected)
+    }
+    if object.is_adt() {
       return dispatch_method(expr, object, expected)
     }
     if object.is_agg() {
@@ -6869,7 +6902,7 @@ pub class Checker {
         ct = check_expr(cond)
       }
       disc = ct
-      if ct.is_enum() || ct.is_union() || ct.is_bool() {
+      if ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool() {
         countable = true
       } else if !ct.is_integer() && !ct.is_bool() && !ct.is_string() {
         fail(cond.loc, "switch discriminant must be an integer (Int, Int32, UInt32, UInt64), Bool, String, an enum or a union, got ${ct.show()}")
@@ -6886,6 +6919,9 @@ pub class Checker {
         for bl in arm.labels {
           if bl.bind.size > 0 {
             fail(bl.loc, "a case that binds a value has one label: write `case ${bl.bind}: ...` as its own arm")
+          }
+          if bl.binds.size > 0 {
+            fail(bl.loc, "a case that binds payload values has one label")
           }
         }
       }
@@ -6947,7 +6983,7 @@ pub class Checker {
       // statements, as an `if`'s branches; a value an arm ends with is
       // dropped under the discard rule.
       for sarm in expr.cases {
-        check_switch_stmts(sarm.body, arm_binding(sarm), arm_binding_ty(sarm, disc))
+        check_switch_stmts_arm(sarm, disc)
       }
       if expr.has_else {
         check_switch_stmts(expr.else_body, "", t_void())
@@ -6957,7 +6993,7 @@ pub class Checker {
     branch_tys: Array(Ty) = []
     branch_locs: Array(Location) = []
     for c in expr.cases {
-      bt = check_switch_branch_bound(c.body, has_want, want, arm_binding(c), arm_binding_ty(c, disc))
+      bt = check_switch_branch_arm(c, disc, has_want, want)
       if !arm_leaves(c.body) {
         branch_tys.push(bt)
         branch_locs.push(arm_value_loc(c.body, expr.loc))
@@ -7034,6 +7070,32 @@ pub class Checker {
     if label.kind == lb_type || label.kind == lb_nil {
       fail(label.loc, "a member-type or nil label needs a union to switch over, got ${disc.show()}")
       return false
+    }
+    if disc.is_adt() {
+      if label.kind != lb_member {
+        fail(label.loc, "a case label of a switch over ${disc.show()} is one of its variants, written bare (case ${disc.enum_names()[0]})")
+        return false
+      }
+      if label.qual.size > 0 {
+        fail(label.loc, "write the variant without its type in a case label: `case ${label.text}`")
+        return false
+      }
+      idx = disc.enum_index(label.text)
+      if idx < 0 {
+        fail_hint(label.loc, "${disc.show()} has no variant ${label.text}", member_hint(disc, label.text, true))
+        return false
+      }
+      ps = disc.adt_payloads(idx)
+      if label.binds.size > 0 && label.binds.size != ps.size {
+        if ps.size == 0 {
+          fail(label.loc, "${disc.show()}.${label.text} has no payload; write `case ${label.text}`")
+        } else {
+          fail(label.loc, "${disc.show()}.${label.text} has ${ps.size} payload value(s), got ${label.binds.size} binding(s)")
+        }
+        return false
+      }
+      label.int_val = idx
+      return true
     }
     if disc.is_enum() {
       if label.kind != lb_member {
@@ -7344,6 +7406,71 @@ pub class Checker {
     self.pop_scope()
   }
 
+  pub fn bind_switch_arm(arm: SwitchCase, disc: Ty) {
+    if arm.labels.size != 1 {
+      return
+    }
+    l = arm.labels[0]
+    if l.kind == lb_type && l.bind != "_" && l.bind.size > 0 && disc.is_union() {
+      idx = l.int_val
+      if idx >= 0 && idx < disc.members.size {
+        bind(l.bind, disc.members[idx])
+      }
+      return
+    }
+    if l.kind == lb_member && l.binds.size > 0 && disc.is_adt() {
+      ps = disc.adt_payloads(l.int_val)
+      for j, bn in l.binds {
+        if bn != "_" && j < ps.size {
+          bind(bn, ps[j])
+        }
+      }
+    }
+  }
+
+  pub fn check_switch_stmts_arm(arm: SwitchCase, disc: Ty) {
+    self.push_scope()
+    bind_switch_arm(arm, disc)
+    for stmt in arm.body {
+      check_block_stmt(stmt, self.return_type, false)
+    }
+    self.pop_scope()
+  }
+
+  pub fn check_switch_branch_arm(arm: SwitchCase, disc: Ty, has_want: Bool, want: Ty): Ty {
+    self.push_scope()
+    bind_switch_arm(arm, disc)
+    body = arm.body
+    if body.size == 0 {
+      self.pop_scope()
+      return t_void()
+    }
+    for i, stmt in body {
+      if i == body.size - 1 {
+        if stmt.kind == st_expr && !ast_stmt_exits(stmt) {
+          if e = stmt.expr {
+            use_want = false
+            use_ty = t_int()
+            if has_want && !want.is_void() {
+              use_want = true
+              use_ty = want
+            }
+            scan_pending_expr(e)
+            ty = check_expr_flag(e, use_want, use_ty)
+            self.pop_scope()
+            return ty
+          }
+        }
+        check_block_stmt(stmt, self.return_type, false)
+        self.pop_scope()
+        return t_void()
+      }
+      check_block_stmt(stmt, self.return_type, false)
+    }
+    self.pop_scope()
+    t_void()
+  }
+
   // A String label as written in a message: quoted, its quote and
   // backslash escaped.
   pub fn quote_label(text: String): String {
@@ -7376,6 +7503,14 @@ pub class Checker {
       for ui in 0..disc.members.size {
         if !covered.has(ui) {
           missing.push(union_case_name(disc, ui))
+        }
+      }
+    }
+    if disc.is_adt() {
+      names = disc.enum_names()
+      for i, name in names {
+        if !covered.has(i) {
+          missing.push(name)
         }
       }
     }

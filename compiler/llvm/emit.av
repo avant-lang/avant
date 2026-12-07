@@ -407,8 +407,7 @@ fn ll_const_facts(e: LlEmit) {
     for blk2 in f2.blocks {
       for st2 in blk2.stmts {
         if st2.kind == msk_call && st2.callee.size > 0 && !st2.callee.starts_with("av.") {
-          if xr = e.m.rt.find(st2.callee) {
-          } else {
+          if e.m.rt.find(st2.callee).is_nil() {
             for a in st2.args {
               at = a.ty
               if p = a.place {
@@ -919,8 +918,7 @@ fn ll_bounds(e: LlEmit, st: MStmt) {
 fn ll_call(e: LlEmit, st: MStmt) {
   if e.lazy_frame && st.collects {
     deferred = false
-    if _ = st.indirect {
-    } else {
+    if st.indirect.is_nil() {
       if x = e.m.ext(st.callee) {
         if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
           deferred = true

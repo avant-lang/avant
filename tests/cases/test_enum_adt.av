@@ -1,0 +1,210 @@
+import std.testing
+import std.sync
+import std.fs
+
+enum Reply {
+  null
+  simple(String)
+  bulk(String)
+  integer(Int)
+  double(Float64)
+  boolean(Bool)
+  array(Array(Reply))
+
+  pub fn is_nil: Bool {
+    switch self {
+      case null { true }
+      else { false }
+    }
+  }
+
+  pub fn as_string: String? {
+    switch self {
+      case simple (s) { s }
+      case bulk (s) { s }
+      else { nil }
+    }
+  }
+
+  pub fn summary: String {
+    switch self {
+      case null { "nil" }
+      case simple (s) { "simple:${s}" }
+      case bulk (s) { "bulk:${s}" }
+      case integer (n) { "int:${n}" }
+      case double (f) { "dbl:${f}" }
+      case boolean (b) {
+        s = if b { "bool:true" } else { "bool:false" }
+        s
+      }
+      case array (xs) {
+        b = Buf.new()
+        b.push_str("[")
+        for i, item in xs {
+          if i > 0 {
+            b.push_str(",")
+          }
+          b.push_str(item.summary())
+        }
+        b.push_str("]")
+        b.to_s()
+      }
+    }
+  }
+}
+
+enum Event {
+  quit
+  click(Int, Int)
+  move(Int, Int, String)
+
+  pub fn to_s: String {
+    switch self {
+      case quit { "quit" }
+      case click (x, y) { "click(${x},${y})" }
+      case move (x, y, tag) { "move(${x},${y},${tag})" }
+    }
+  }
+}
+
+enum ApiError: Error {
+  not_found(String)
+  code(Int)
+
+  pub fn message: String {
+    switch self {
+      case not_found (path) { "not found: ${path}" }
+      case code (n) { "error ${n}" }
+    }
+  }
+}
+
+fn check_reply(r: Reply): Bool {
+  r.is_nil()
+}
+
+fn run_void_fn(f: fn(Int): Void | ApiError, n: Int): Void | ApiError {
+  f(n)
+}
+
+fn fail_if_neg(n: Int): Void | ApiError {
+  if n < 0 {
+    return ApiError.code(n)
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("adt-unit-and-single-payload", () {
+    r0 = Reply.null
+    t.check(r0.is_nil(), "Reply.null is_nil")
+    t.check(check_reply(:null), ":null unit shorthand")
+    t.check_eq(r0.name(), "null", "unit variant name()")
+    t.check_eq(r0.summary(), "nil", "unit variant summary")
+
+    r1 = Reply.simple("OK")
+    t.check(!r1.is_nil(), "Reply.simple not nil")
+    t.check_eq(r1.name(), "simple", "payload variant name()")
+    t.check_eq(r1.as_string() ?? "", "OK", "as_string on simple")
+    t.check_eq(r1.summary(), "simple:OK", "summary on simple")
+
+    r2 = Reply.integer(42)
+    t.check_nil(r2.as_string(), "as_string on integer is nil")
+    t.check_eq(r2.summary(), "int:42", "summary on integer")
+
+    r3 = Reply.boolean(true)
+    t.check_eq(r3.summary(), "bool:true", "summary on boolean")
+
+    // Multi-label arm without bindings
+    is_text = switch r1 {
+      case simple, bulk { true }
+      else { false }
+    }
+    t.check(is_text, "multi-label case on ADT")
+    nil
+  })
+
+  t.test("adt-recursive-array", () {
+    nested = Reply.array([
+      Reply.simple("PONG"),
+      Reply.integer(7),
+      Reply.null,
+      Reply.array([Reply.bulk("inner")]),
+    ])
+    t.check_eq(nested.summary(), "[simple:PONG,int:7,nil,[bulk:inner]]", "recursive ADT summary")
+    nil
+  })
+
+  t.test("adt-multi-payload-and-wildcards", () {
+    e1 = Event.click(10, 20)
+    e2 = Event.move(3, 4, "fast")
+    e3 = Event.quit
+    t.check_eq("${e1}", "click(10,20)", "multi-payload to_s interpolation")
+    t.check_eq("${e2}", "move(3,4,fast)", "3-payload to_s interpolation")
+    t.check_eq("${e3}", "quit", "unit to_s interpolation")
+
+    x_only = switch e1 {
+      case click (x, _) { x }
+      case move { -1 }
+      case quit { 0 }
+    }
+    t.check_eq(x_only, 10, "wildcard binding in multi-payload case")
+
+    // Statement-mode switch with bindings
+    acc = 0
+    switch e2 {
+      case quit { acc = -1 }
+      case click (x, y) { acc = x + y }
+      case move (x, y, _) { acc = x * 10 + y }
+    }
+    t.check_eq(acc, 34, "statement-mode ADT switch destructuring")
+    nil
+  })
+
+  t.test("adt-error-and-lambda-void-tail", () {
+    e = ApiError.not_found("/items/9")
+    t.check_eq("${e}", "not found: /items/9", "ADT Error interpolation")
+
+    // Lambda returning Void | ApiError ending in tail expression (no explicit return)
+    t.check_void_err(run_void_fn((n: Int): Void | ApiError { fail_if_neg(n) }, -5), "lambda Void | E tail call error")
+    t.check_void_ok(run_void_fn((n: Int): Void | ApiError { fail_if_neg(n) }, 5), "lambda Void | E tail call ok")
+    t.check_void_err(run_void_fn((n: Int): Void | ApiError { ApiError.code(n) }, 404), "lambda Void | E tail error value")
+    nil
+  })
+
+  t.test("adt-concurrency-spawn-and-mutex", () {
+    ev = Event.click(7, 8)
+    h = spawn {
+      "${ev}"
+    }
+    t.check_eq(h.join() ?? "", "click(7,8)", "shareable ADT crosses spawn")
+
+    mu = sync.Mutex(Event).new(Event.quit)
+    mu.with (cur) {
+      cur = Event.move(1, 2, "go")
+    }
+    got = mu.with (cur) { cur }
+    t.check_eq("${got}", "move(1,2,go)", "shareable ADT leaves Mutex.with")
+    nil
+  })
+
+  t.test("adt-refusals", () {
+    dir = t.temp_dir()
+    cases = [
+      ["missing.av", "enum E {\n  a\n  b(Int)\n}\nfn f(x: E): Int {\n  switch x {\n    case a { 1 }\n  }\n}\nfn main { puts(f(E.a)) }\n", "does not cover b"],
+      ["arity.av", "enum E {\n  a\n  b(Int, String)\n}\nfn main {\n  x = E.b(1)\n  puts(x.name())\n}\n", "takes 2 argument(s), got 1"],
+      ["binds.av", "enum E {\n  a\n  b(Int, String)\n}\nfn f(x: E): Int {\n  switch x {\n    case a { 0 }\n    case b(n) { n }\n  }\n}\nfn main { puts(f(E.a)) }\n", "has 2 payload value(s), got 1 binding(s)"],
+      ["inf.av", "enum Bad {\n  wrap(Bad)\n}\nfn main { puts(1) }\n", "infinite size"],
+      ["mix.av", "enum Mix {\n  a = 1\n  b(Int)\n}\nfn main { puts(1) }\n", "cannot assign explicit integer values"],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  t.finish()
+}

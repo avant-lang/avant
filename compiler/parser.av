@@ -1107,6 +1107,26 @@ pub class Parser {
       vkind = 0
       vname = ""
       vqual = ""
+      vpayloads: Array(TypeName) = []
+      if self.current().kind == tk_l_paren {
+        self.bump()
+        self.skip_newlines()
+        if self.current().kind == tk_r_paren {
+          fail(self.current().loc, "an enum variant's payload list cannot be empty; omit () for a unit variant")
+        } else {
+          while true {
+            vpayloads.push(self.parse_type_name())
+            self.skip_newlines()
+            if match_tok(tk_comma) {
+              self.skip_newlines()
+            } else {
+              break
+            }
+          }
+        }
+        expect(tk_r_paren)
+        decl.has_payloads = true
+      }
       if match_tok(tk_eq) {
         self.skip_newlines()
         neg = false
@@ -1168,6 +1188,7 @@ pub class Parser {
       decl.val_names.push(vname)
       decl.val_quals.push(vqual)
       decl.val_kinds.push(vkind)
+      decl.payloads.push(vpayloads)
       next = value + 1
       if self.current().kind == tk_comma {
         self.bump()
@@ -1183,15 +1204,24 @@ pub class Parser {
     if decl.names.size == 0 && !new_err_since(mark0) {
       fail(loc, "an enum needs a member")
     }
+    if decl.has_payloads {
+      for j, vk in decl.val_kinds {
+        if vk != 0 {
+          fail(decl.locs[j], "a payload-carrying enum cannot assign explicit integer values")
+        }
+      }
+    }
     defn = StructDef.new(loc, name)
     defn.enum_of = decl
     defn.methods = methods
     defn.opt_ins = opted
     defn.vis = vis
     defn.methods.push(enum_name_method(loc, name, decl))
-    defn.methods.push(enum_from_i_method(loc, name, decl))
-    defn.methods.push(enum_from_name_method(loc, name, decl))
-    defn.methods.push(enum_members_method(loc, name, decl))
+    if !decl.has_payloads {
+      defn.methods.push(enum_from_i_method(loc, name, decl))
+      defn.methods.push(enum_from_name_method(loc, name, decl))
+      defn.methods.push(enum_members_method(loc, name, decl))
+    }
     if error_opted(opted) {
       has_message = false
       for m in methods {
@@ -3086,6 +3116,25 @@ pub class Parser {
           label.qual = label.text
         }
         label.text = next.value
+      }
+      if self.current().kind == tk_l_paren {
+        self.bump()
+        self.skip_newlines()
+        if self.current().kind == tk_r_paren {
+          fail(self.current().loc, "empty payload pattern: omit () or bind the payload value")
+        } else {
+          while true {
+            bt = expect(tk_ident)
+            label.binds.push(bt.value)
+            self.skip_newlines()
+            if match_tok(tk_comma) {
+              self.skip_newlines()
+            } else {
+              break
+            }
+          }
+        }
+        expect(tk_r_paren)
       }
       return label
     }

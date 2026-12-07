@@ -71,6 +71,11 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
   b = lw.lw_b
   zero = b.c_i32(0)
   if e.type_call {
+    if e.resolved == "#adt_ctor" {
+      if t = e.ty, t.is_adt() {
+        return lw.lower_adt_ctor(e, t)
+      }
+    }
     if e.resolved == "Regex__compile" && e.args.size >= 2 {
       if got0 = lw.lower_re2c_compile(e) {
         return got0
@@ -430,9 +435,14 @@ pub fn (lw: MirLower) lower_panic(e: Expr): MOperand {
 
 pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
   if e.type_call {
-    // An enum's member: its value, a constant.
-    if t = e.ty, t.is_enum() {
-      return lw.enum_const(t, e.ident)
+    // An enum's member: its value, a constant (or unit ADT variant).
+    if t = e.ty {
+      if t.is_enum() {
+        return lw.enum_const(t, e.ident)
+      }
+      if t.is_adt() {
+        return lw.lower_adt_unit(t, e.int_bits.to_i(), e.loc)
+      }
     }
   }
   if obj = e.object, ot = obj.ty {

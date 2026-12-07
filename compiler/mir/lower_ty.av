@@ -99,7 +99,7 @@ pub fn mir_opt_ref(t: Ty): Ty? {
 }
 
 pub fn mir_is_opt_ref(t: Ty): Bool {
-  if r = mir_opt_ref(t) {
+  if mir_opt_ref(t).is_some() {
     return true
   }
   false
@@ -131,7 +131,7 @@ pub fn mir_opt_word(t: Ty): Ty? {
 }
 
 pub fn mir_is_opt_word(t: Ty): Bool {
-  if r = mir_opt_word(t) {
+  if mir_opt_word(t).is_some() {
     return true
   }
   false
@@ -180,7 +180,7 @@ fn mir_mty_made(t: Ty): String {
     // and Ptr(Int) stay two types.
     return c_scalar_name(t.c_scalar)
   }
-  if t.is_enum() {
+  if t.is_enum() || t.is_adt() {
     return "${mir_module_part(t.mod_name)}.${t.name}"
   }
   if t.rec {
@@ -345,7 +345,7 @@ pub fn mir_module_part(name: String): String {
 // subnormal exponent), and the 52 fraction bits from two exact 26-bit
 // halves.
 pub fn mir_f64_bits(v: Float64): Int {
-  if v != v {
+  if v.is_nan() {
     return 9221120237041090560
   }
   sign = 0

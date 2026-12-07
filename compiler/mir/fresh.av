@@ -47,7 +47,7 @@ fn mir_fresh_collects(st: MStmt): Bool {
   if st.kind != msk_call {
     return false
   }
-  if ind = st.indirect {
+  if st.indirect.is_some() {
     return true
   }
   st.collects
@@ -56,7 +56,7 @@ fn mir_fresh_collects(st: MStmt): Bool {
 // Whether st is a call of an allocation external.
 fn mir_fresh_is_alloc(m: MModule, st: MStmt): Bool {
   if st.kind == msk_call && st.dest >= 0 {
-    if fo = st.indirect {
+    if st.indirect.is_some() {
       return false
     }
     if x = m.ext(st.callee) {
@@ -165,7 +165,7 @@ fn mir_fresh_init_call(m: MModule, st: MStmt): Bool {
   if st.kind != msk_call {
     return false
   }
-  if fo = st.indirect {
+  if st.indirect.is_some() {
     return false
   }
   if g = m.func(st.callee) {
