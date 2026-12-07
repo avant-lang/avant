@@ -598,6 +598,11 @@ pub class Parser {
           cdef = parse_class(vis)
           cdef.is_const = true
           program.classes.push(cdef)
+        } else if self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_interface {
+          self.bump()
+          idef = parse_interface(vis)
+          idef.is_const = true
+          program.interfaces.push(idef)
         } else if c = parse_const(vis) {
           program.consts.push(c)
         }
@@ -1370,7 +1375,7 @@ pub class Parser {
     self.skip_newlines()
     refuse_field_params(fnn.params)
     if self.current().kind == tk_l_brace {
-      fail(self.current().loc, "interface methods have no body")
+      fnn.has_body = true
       fnn.body = self.parse_block()
     }
     fnn

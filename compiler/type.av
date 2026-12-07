@@ -1673,6 +1673,39 @@ pub fn ty_success_part(ty: Ty): Ty? {
   ty_union_build(kept)
 }
 
+// The Error-marked failure members of the union ty, excluding Nil.
+pub fn ty_error_failures(ty: Ty): Array(Ty) {
+  out: Array(Ty) = []
+  if !ty.is_union() {
+    return out
+  }
+  for m in ty.members {
+    if m.error_mark {
+      out.push(m)
+    }
+  }
+  out
+}
+
+// The union ty without its Error-marked members (keeping Nil and every
+// non-error member); nil when ty has no Error-marked member or nothing left.
+pub fn ty_without_error_failures(ty: Ty): Ty? {
+  errs = ty_error_failures(ty)
+  if errs.size == 0 {
+    return nil
+  }
+  kept: Array(Ty) = []
+  for m in ty.members {
+    if !m.error_mark {
+      kept.push(m)
+    }
+  }
+  if kept.size == 0 {
+    return nil
+  }
+  ty_union_build(kept)
+}
+
 // Whether want, a Ptr(Void) or a Ptr(Void)?, takes got: any Ptr passes as
 // C's `void *` (and a pointer that may be NULL as one that may be NULL).
 pub fn ptr_void_takes(want: Ty, got: Ty): Bool {

@@ -391,6 +391,59 @@ pub class Test {
     nil
   }
 
+  pub fn check_ok(val: T | E: Error, name: String): Nil {
+    if self.quiet() || !picked(name) {
+      return nil
+    }
+    if _ = val {
+      pass_line(name)
+    } else e {
+      fail_line(name)
+      testing_write("  err: ${e.message}")
+    }
+    nil
+  }
+
+  pub fn check_err(val: T | E: Error, name: String): Nil {
+    if self.quiet() || !picked(name) {
+      return nil
+    }
+    if _ = val {
+      fail_line(name)
+      testing_write("  expected error, got ok")
+    } else {
+      pass_line(name)
+    }
+    nil
+  }
+
+  pub fn check_void_ok(val: Void | E: Error, name: String): Nil {
+    if self.quiet() || !picked(name) {
+      return nil
+    }
+    val else e {
+      fail_line(name)
+      testing_write("  err: ${e.message}")
+      return nil
+    }
+    pass_line(name)
+    nil
+  }
+
+  pub fn check_void_err(val: Void | E: Error, name: String): Nil {
+    if self.quiet() || !picked(name) {
+      return nil
+    }
+    val else e {
+      _ = e
+      pass_line(name)
+      return nil
+    }
+    fail_line(name)
+    testing_write("  expected error, got ok")
+    nil
+  }
+
   pub fn test(name: String, body: fn(): Nil): Nil {
     if self.mode == 1 {
       return nil

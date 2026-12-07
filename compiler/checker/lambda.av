@@ -1337,6 +1337,10 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
         checker_self.fail(loc, "${concrete.show()} already implements ${label}")
         return
       }
+      if defn.is_const && !checker_self.copyable_for_spawn(concrete) {
+        checker_self.fail(loc, "${concrete.show()} cannot implement const interface ${label}: only const classes and value types whose fields are shareable can implement a const interface")
+        return
+      }
       n = checker_self.count_witnesses(concrete, defn, args, checker_self.current_module, label)
       if n == 1 {
         fact = ImplFact.new()
@@ -1506,6 +1510,10 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
         }
       }
     }
+    if method_hits == 0 && method_note.size == 0 && method.has_body {
+      checker_self.derive_iface_default(concrete, idef, method, arg_tys)
+      method_hits = 1
+    }
     if method_hits == 0 {
       if method_note.size > 0 {
         checker_self.witness_note = method_note
@@ -1521,6 +1529,56 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
   }
   checker_self.witness_note = ""
   1
+}
+
+// Synthesize an interface's default method onto an implementing type that
+// did not define an override of its own.
+pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: InterfaceDef, method: Function, arg_tys: Array(Ty)) {
+  arg_tns: Array(TypeName) = []
+  for arg_ty in arg_tys {
+    arg_tns.push(ty_to_type_name(arg_ty, method.loc))
+  }
+  fnn = clone_function(method)
+  if idef.type_params.size > 0 {
+    subst_function_types(fnn, idef.type_params, arg_tns)
+  }
+  fnn.mod_name = idef.mod_name
+  fnn.vis = true
+  owner_key = impl_type_key(concrete)
+  if concrete.is_class() || concrete.is_struct() {
+    fnn.owner = concrete.name
+    fnn.owner_mod = concrete.mod_name
+    owner_key = concrete.name
+  } else {
+    fnn.receiver = Param.new(method.loc, "self", ty_to_type_name(concrete, method.loc))
+    fnn.owner = owner_key
+  }
+  params: Array(Ty) = []
+  for p in checker_self.sig_params {
+    params.push(p)
+  }
+  if checker_self.sig_vars.size > 0 {
+    fnn.generic = true
+    fnn.type_params = []
+    for v in checker_self.sig_vars {
+      fnn.type_params.push(v)
+    }
+  }
+  checker_self.attach_method_fn(fnn)
+  sig = FuncSig.new(fnn.name, fnn, params, checker_self.sig_ret)
+  sig.owner = owner_key
+  checker_self.alloc_ol(fnn)
+  checker_self.methods.push(sig)
+  checker_self.note_method_named()
+  key = "${owner_key}__${fnn.name}"
+  if taken = checker_self.method_index.get(key) {
+  } else {
+    checker_self.method_index[key] = checker_self.methods.size - 1
+  }
+  if !fnn.generic && checker_self.adopt_pending {
+    checker_self.assign_one_method_emit(sig)
+    checker_self.pending.push(fnn)
+  }
 }
 
 pub fn (checker_self: Checker) sigs_match: Bool {
