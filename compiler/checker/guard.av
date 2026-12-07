@@ -309,8 +309,13 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
   if k == ex_name && !e.implicit_field && fresh.has(e.ident) {
     return true
   }
-  if k == ex_nil || k == ex_hash_new {
+  if k == ex_nil || k == ex_hash_new || k == ex_enum_lit {
     return true
+  }
+  if k == ex_field && e.type_call {
+    if t = e.ty, t.is_adt() {
+      return true
+    }
   }
   if k == ex_array || k == ex_hash_lit {
     for el in e.elems {
@@ -338,7 +343,7 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
   }
   if k == ex_call {
     ctor = false
-    if e.callee == "#buf_new" {
+    if e.callee == "#buf_new" || e.resolved == "#adt_ctor" {
       ctor = true
     }
     if e.callee == "new" {

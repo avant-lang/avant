@@ -5254,6 +5254,22 @@ pub class Checker {
         short = if l.kind == ex_enum_lit { l } else { r }
         kt = check_expr(known)
         st = check_expr_as(short, kt)
+        if kt.is_adt() && st.same_as(kt) {
+          expr.op_form = 0
+          if !user_op(kt, "==") {
+            seen_adt: Array(String) = []
+            missing_adt = eq_missing(kt, seen_adt)
+            if missing_adt.size > 0 {
+              fail(expr.loc, eq_refusal(kt, missing_adt))
+              return t_bool()
+            }
+            derive_eq_method(kt, expr.loc)
+          }
+          if resolve_compare(expr, kt, kt, "==") && op == tk_not_eq {
+            expr.op_form = op_not
+          }
+          return t_bool()
+        }
         if l.kind == ex_enum_lit {
           return binary_typed(expr, l, r, op, st, kt)
         }
@@ -5284,7 +5300,7 @@ pub class Checker {
       }
       opname = binary_op_method_name(op)
       expr.op_form = 0
-      if opname.size > 0 && left.is_agg() {
+      if opname.size > 0 && (left.is_agg() || left.is_adt()) {
         // The type's operator method, or a derived comparison
         // (checker/equality.av).
         if t = check_agg_compare(expr, r, op, opname, left) {

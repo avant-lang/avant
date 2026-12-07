@@ -394,9 +394,10 @@ def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res,
     date = summary["date"]
 
     # 1. LangArena header line (date, release, compile time) and Avant headline row
+    rounds = int(summary.get("rounds", 5))
     updated = re.sub(
-        r"Avant: \d{4}-\d{2}-\d{2}, release [0-9.]+, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` \(total compile time [0-9.]+ s across all 50 tasks\)",
-        f"Avant: {date}, release {ver}, `--release --cpu=v3`, the median of 5 rounds for wall time and `ru_maxrss` (total compile time {stats['total_compile_s']:.3f} s across all 50 tasks)",
+        r"Avant: \d{4}-\d{2}-\d{2}, release [0-9.]+, `--release --cpu=v3`, the median of \d+ rounds for wall time and `ru_maxrss` \(total compile time [0-9.]+ s across all 50 tasks\)",
+        f"Avant: {date}, release {ver}, `--release --cpu=v3`, the median of {rounds} rounds for wall time and `ru_maxrss` (total compile time {stats['total_compile_s']:.3f} s across all 50 tasks)",
         updated,
         count=1,
     )
