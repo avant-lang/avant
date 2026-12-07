@@ -1,5 +1,35 @@
 # Avant Language changelog
 
+## 0.61.0 - 2026-12-06
+
+### Added
+
+* Optional presence predicates (`compiler/checker.av`, `compiler/mir/lower_call.av`): added `.is_nil()` and `.is_some()` on any optional `T?` for concise `Bool` checks without binding the value.
+* `Float64` classification and sign methods (`compiler/type.av`, `compiler/checker/builtins.av`, `compiler/mir/lower_call.av`, `compiler/llvm/emit.av`): added branchless IEEE-754 `is_nan()`, `is_infinite()`, `is_finite()`, and `copysign(y)` (`llvm.copysign.f64`).
+* `std.io` (`lib/std/io.av`, `runtime/avant_io.c`): added `io.flush_stdout()` and `io.flush_stderr()` for line-delimited and piped IPC programs.
+* `std.hex` (`lib/std/hex.av`): added pure-Avant hexadecimal codec (`hex.encode`, `hex.encode_upper`, `hex.decode` returning `Bytes | HexError`).
+* `std.http` (`lib/std/http.av`): added `http.Response.empty(status = 204)` for body-less responses without a `Content-Type` header.
+* `std.testing` (`lib/std/testing.av`): added `Test.fail(name)`, `Test.check_nil(val, name)`, and `Test.check_some(val, name)` (returning `Nil`, matching `Test.check` and `Test.check_eq`).
+* Documentation (`README.md`): added a dedicated `Enum shorthand (symbols)` section and documented all `v0.60.0` and unreleased developer-facing APIs.
+* `Buf` front consumption (`runtime/avant_buf.c`, `compiler/checker/builtins.av`, `compiler/mir/lower_hash.av`): added `buf.consume(n)` to discard the first `n` bytes in place while keeping unread trailing bytes without reallocating.
+* `std.net` (`lib/std/net.av`, `runtime/avant_net.c`): added `net.UnixListener` (`listen`, `path`, `accept(timeout_ms = -1)`, `close`), optional `timeout_ms: Int = -1` parameter on `TcpListener.accept`, and `read_exact(n)` on both `TcpConn` and `UnixConn`.
+* `std.fs` (`lib/std/fs.av`): added `fs.glob(pattern)` for single-directory `*`/`?` globbing returning sorted paths.
+* Return analysis (`compiler/checker.av`): `while true` loops with no reachable `break` are now recognized as diverging, removing the need for dead trailing fallback returns.
+* FFI (`runtime/avant_str.c`): guarded `avant_str_from_c` so `String.from_c(nil, 0)` and `Bytes.from_c(nil, 0)` safely return empty values without UB.
+* Inline literal type propagation (`compiler/checker.av`, `compiler/checker/lambda.av`): function and method calls now propagate expected parameter types (including optionals and recursive union aliases) into inline `:name` enum array literals (`allow([:read, :write])`), heterogeneous or nested hash literals (`post("/items", ["text": "hi", "count": 1])`), and homogeneous array/hash literals targeting union-element collections.
+* `std.sync` (`lib/std/sync.av`, `compiler/checker/spawn.av`): added shareable `sync.Semaphore` (`acquire`, `try_acquire`, `acquire_timeout`, `signal`, `available`) and `sync.WaitGroup` (`add`, `done`, `wait`, `wait_timeout`).
+* Regression test suites (`tests/cases/test_dx_stdlib_coverage.av`, `tests/cases/test_ffi_net_ergonomics.av`, `tests/cases/test_concurrency_types_ergonomics.av`).
+
+### Fixed
+
+* `avant test --coverage` (`compiler/cov_report.av`, `compiler/test_cmd.av`): normalized `./` path prefixes before deduplicating `SF:` records, honored `[coverage]` `include` and `exclude` filters consistently on both terminal output and `coverage/lcov.info`, excluded external compiler stdlib files and synthetic `<...>` sources from project coverage reports, and omitted compiler-synthesized `__avant_error_text` slots.
+
+### Changed
+
+* Renamed internal-numbered test files (`tests/cases/test_http_ws_mutex.av`, `test_cli_dx.av`, `test_runtime_hardening.av`, `test_compiler_soundness.av`, `test_stdlib_additions.av`) to descriptive feature-based names and extended `tools/no-ledger-refs.sh` to guard tracked filenames as well as file contents.
+* Release benchmarks: LangArena 50/50 **82.250 s** (34/50 wins, 0.90× median vs. best non-Avant, 26.70 MB avg peak RSS, 11.798 s total compile time), HTTP Method B **4,118,036 req/s** (peak 4,139,958), HTTP Method A8 **346,623 req/s**, WebSocket **74,063 msg/s**, Valk GC whole process **0.548 s** (85.9 MB peak RSS), `std.sqlite` **349 ms**, `std.tls` **1,085 ms**, Second Half 52 tasks **100.427 s** — zero material regressions vs. `v0.59.0`.
+* The compiler is built from v0.60.0.
+
 ## 0.60.0 - 2026-12-06
 
 ### Added
@@ -8,7 +38,7 @@
 * `std.http` in-memory request testing (`lib/std/http.av`): added optional `peer: String = ""` parameter to `Request.build(...)` so frameworks and tests can exercise reverse-proxy / CIDR trust logic in-process.
 * `std.ws` custom handshake headers (`lib/std/ws.av`, `runtime/http/ws_client.c`): added optional `headers: Array(http.Header) = []` parameter to `ws.connect(...)` with RFC 9110 header validation for authenticated WebSocket handshakes (`Authorization`, `Cookie`, etc.).
 * `sync.Mutex.with` shareable return values (`compiler/checker/spawn.av`, `compiler/checker.av`): aligned `leaves_mutex_with` with `copyable_for_spawn_seen` so immutable `const class` instances, handle classes, and shareable `fn` values (registered via `note_handles`) can safely leave a `Mutex.with` block.
-* Pre-application regression test suite (`tests/cases/test_stage27_prep.av`, 13 checks) covering `Mutex.with` `const class` + shareable `fn` returns, `Request.build` `peer`, HTTP `204`/`401`/`422` wire formatting, `WsConn.id`/`WsSender.id`, `websocket_fallback`, and `ws.connect` custom headers.
+* Regression test suite (`tests/cases/test_http_ws_mutex.av`, 13 checks) covering `Mutex.with` `const class` + shareable `fn` returns, `Request.build` `peer`, HTTP `204`/`401`/`422` wire formatting, `WsConn.id`/`WsSender.id`, `websocket_fallback`, and `ws.connect` custom headers.
 
 ### Fixed
 

@@ -49,6 +49,9 @@ pub fn (checker_self: Checker) check_float_method(expr: Expr): Ty {
   if expr.callee == "to_bits" {
     return checker_self.expect_no_args(expr, checker_self.t_uint64(), "Float64.to_bits takes no arguments")
   }
+  if expr.callee == "is_nan" || expr.callee == "is_infinite" || expr.callee == "is_finite" {
+    return checker_self.expect_no_args(expr, checker_self.t_bool(), "Float64.${expr.callee} takes no arguments")
+  }
   if expr.callee == "to_i" {
     return checker_self.expect_no_args(expr, checker_self.t_int(), "Float64.to_i takes no arguments")
   }
@@ -405,6 +408,17 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
   }
   if expr.callee == "clear" {
     return checker_self.expect_no_args(expr, checker_self.t_void(), "clear takes no arguments")
+  }
+  if expr.callee == "consume" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "consume takes one Int")
+      return checker_self.t_void()
+    }
+    nty = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    if !nty.is_int() {
+      checker_self.fail(expr.args[0].loc, "consume expects Int, got ${nty.show()}")
+    }
+    return checker_self.t_void()
   }
   if expr.callee == "get" {
     if expr.args.size != 1 {

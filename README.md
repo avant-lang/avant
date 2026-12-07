@@ -130,7 +130,8 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [for](#for)
   - [switch](#switch)
   - [defer](#defer)
-- [Enums](#enums)
+- [Enums](#enums):
+  - [enum shorthand (symbols)](#enum-shorthand-symbols)
 - [Nil and unions](#nil-and-unions):
   - [opening an optional](#opening-an-optional)
   - [unions](#unions)
@@ -1066,9 +1067,22 @@ fn main {
 }
 ```
 
-- A member is written qualified, `Tok.eof`, or short, `:eof`, where an enum is expected (below); a [`case` label](#switch) names it bare (`case eof`). Members are separated by commas or line breaks (a trailing comma allowed) and named in lower-case snake_case; a capital first letter is refused.
+- A member is written qualified, `Tok.eof`, or short, `:eof`, where an enum is expected (see [Enum shorthand (symbols)](#enum-shorthand-symbols)); a [`case` label](#switch) names it bare (`case eof`). Members are separated by commas or line breaks (a trailing comma allowed) and named in lower-case snake_case; a capital first letter is refused.
 - An enum is its own type, not an `Int`: it has `==` and `!=`, no arithmetic and no `<`.
-- **`:name` is a member of the enum expected where it stands**: a parameter (`open(path, on: :write)`), a field, a declared variable, an array element (`[:read, :write]`), a returned value or a `switch` arm's value, a default (`on: Mode = :read`), the other side of `==` and `!=` (`t == :eof`), the fallback of `??`; the one enum of an optional or a union (`m: Mode? = :read`). A name the enum lacks is a compile error naming its members (`Mode has no member wrte; its members are read, write, append`). With no enum expected (`x = :read`, an `Int` place, a generic parameter, overloads on two enums that both have the name) it is a compile error: there is no free-standing symbol type, so a typo never waits for run time. The colon, not Swift's `.name`, since a line starting with `.` continues a method chain.
+
+### Enum shorthand (symbols)
+
+Where the compiler already expects a specific enum type, you can write a member with a leading colon — `:read`, `:write`, `:lax` — instead of repeating the enum's name. Avant has no untyped runtime symbol type: `:name` is strictly a shorthand for a member of the expected enum, verified at compile time.
+
+`:name` is inferred in all of these positions:
+
+- Function and method arguments (`open(path, on: :write)`), including named optional parameters with defaults (`on: Mode = :read`) and inline array literals (`allow([:read, :write])`).
+- Struct and class fields, declared variables (`m: Mode = :read`), and array elements (`modes: Array(Mode) = [:read, :write]`).
+- Return values and `switch` arm values when the enclosing return or target type is an enum.
+- Comparisons with `==` and `!=` when the other side has an enum type (`t == :eof`), and the fallback side of `??`.
+- Optionals and unions that contain a single enum type (`m: Mode? = :read`).
+
+A misspelled or missing member is a compile error that lists the enum's valid members (`Mode has no member wrte; its members are read, write, append`). Where no single enum type is expected (`x = :read`, an `Int` position, an unconstrained generic parameter, or an overloaded call where two enums share the same member name), the compiler rejects it rather than guessing. Avant uses `:name` rather than `.name` because a leading `.` continues a multi-line method chain.
 
 ```avant
 enum Mode { read, write, append }
@@ -1165,7 +1179,7 @@ fn main {
 
 - `x?` compiles only in a function whose result can carry the `nil` (here `Int?`); otherwise the error says what would be returned and where it cannot go.
 - `x.expect("why")` traps on `nil` (`avant runtime: why at main.av:7:12`, status 1; in a spawned block it ends the task: [When a task traps](#when-a-task-traps)), its message evaluated only then. It opens only an optional, not a result that can fail.
-- **Optional chaining `?.`**: `a?.field`, `a?.method(args)`, `a?.[i]`, and `a?.0` work on `T?` only, short-circuiting to `nil` when the receiver is `nil` and flattening nested optionals (`(T?)?` becomes `T?`). Pair with `??` for defaults (`user?.name ?? "guest"`). There is no `!` or `!!`, and no `x == nil`; to test absence without the value, write `if _ = x { ... } else { ... }`.
+- **Optional chaining `?.` and presence predicates**: `a?.field`, `a?.method(args)`, `a?.[i]`, and `a?.0` work on `T?` only, short-circuiting to `nil` when the receiver is `nil` and flattening nested optionals (`(T?)?` becomes `T?`). Pair with `??` for defaults (`user?.name ?? "guest"`). To test presence or absence as a `Bool` without binding the value, call `x.is_nil()` or `x.is_some()`. There is no `!` or `!!`, and no `x == nil`.
 
 ### Unions
 
@@ -1426,6 +1440,8 @@ Float arithmetic follows IEEE 754 and never traps: `1.0 / 0.0` is `inf`. Every o
 | `x.ln()`, `x.log2()`, `x.log10()` | the logarithm in base e, 2, 10 (`0.0.ln()` is `-inf`, a negative's is `nan`) |
 | `x.sin()`, `x.cos()`, `x.tan()` | in radians |
 | `y.atan2(x)` | the angle of the point (x, y), in −π..π |
+| `x.copysign(y)` | magnitude of `x` with the sign of `y` (`llvm.copysign.f64`) |
+| `x.is_nan()`, `x.is_infinite()`, `x.is_finite()` | `Bool` IEEE-754 classification predicates (branchless bit checks) |
 | `x.to_i()`, `x.to_bits()` | an `Int` toward zero ([Conversions](#conversions)), the 64 bits as a `UInt64` |
 
 `Float64.pi` and `Float64.e` are the constants. The math is methods only: `sqrt(x)` is not a function (a call says to write `x.sqrt()`). The rest of C's math library (`cbrt`, `hypot`, `asin`) is a `lib` block away, with no flag ([C interop](#c-interop)).
@@ -1679,6 +1695,7 @@ fn main {
 | `buf.is_empty()` | `buf.size == 0` |
 | `contains(p)`, `index_of(p)`, `index_of(p, from)`, `last_index_of(p)`, `starts_with(p)`, `ends_with(p)`, `count(p)`, `eq_ignore_ascii_case(p)` | as for [`String`](#string-operations), `p` a `String`, `Bytes`, `Buf` or one byte (not for the comparison), read in place |
 | `clear` | empty it, keeping the storage |
+| `consume(n)` | drop the first `n` bytes in place, shifting any remaining unread bytes to the front (`n <= 0` is a no-op; `n >= buf.size` empties the buffer) |
 | `to_s`, `to_bytes` | a `String` or `Bytes` of the contents |
 
 A byte stored by `push_byte`, `buf[i] = n`, `chr` or `repeat_byte` must be in `0..255` (`avant runtime: byte 300 out of range (0..255)`); `n & 255` keeps the low byte on purpose. Many library calls have an `_into(buf)` twin writing into your buffer instead of allocating ([Standard library](#standard-library)).
@@ -3740,7 +3757,7 @@ fn main {
 }
 ```
 
-- **Nothing the lock guards leaves the block.** The guarded value and every reference reached from it (a field, an element, a name bound to one) may be a receiver (`b.items.push(x)`, `b.n += 1`) or an operand with a plain result (`b.n`, `b.items.size`, `"${b}"`), never an argument, a stored value or a captured name. It may be stored only into the guarded value itself (`b.root = b.root.left`) or into a name the block declares (`node = b.head`, a `for` variable over `b.items`), which follows the same rule. A plain value (a number, `Bool`, `String`, `Bytes`, a struct or optional of those, a `Channel` or `Mutex`) is a copy and goes anywhere; the block's value, when used, must be one, a clone (`m.with((h) { h[id].clone() })`: a deep copy no reference from the guarded value reaches, `nil` when the key is absent) or another new object built from such values (`m.with((h) { Summary.new(h.size) })`, `[h.n, h.m]`). To take data out otherwise, push plain values into an array declared before the block (`b.items.each (it) { sizes.push(it.n) }`).
+- **Nothing the lock guards leaves the block.** The guarded value and every reference reached from it (a field, an element, a name bound to one) may be a receiver (`b.items.push(x)`, `b.n += 1`) or an operand with a plain result (`b.n`, `b.items.size`, `"${b}"`), never an argument, a stored value or a captured name. It may be stored only into the guarded value itself (`b.root = b.root.left`) or into a name the block declares (`node = b.head`, a `for` variable over `b.items`), which follows the same rule. A plain or shareable value (a number, `Bool`, `String`, `Bytes`, a `const class`, a shareable `fn`, a struct or optional of those, a `Channel` or `Mutex`) is safe to leave the lock and goes anywhere; the block's value, when used, must be one, a clone (`m.with((h) { h[id].clone() })`: a deep copy no reference from the guarded value reaches, `nil` when the key is absent) or another new object built from such values (`m.with((h) { Summary.new(h.size) })`, `[h.n, h.m]`). To take data out otherwise, push plain values into an array declared before the block (`b.items.each (it) { sizes.push(it.n) }`).
 - **What a `Mutex` may guard.** The block may call methods of the guarded class, or of any class it holds (`b.inner.add(c)`), with outside values, under the lock; so `sync.Mutex(T)` is accepted only when no method of `T`, or of any class or struct `T` holds through fields, elements and members, keeps an outside reference or hands out its own:
   - a parameter that can hold a reference is never stored (into a field, an element, a hash, an array by `push`, `insert`, `fill` or `concat`, or a new object), passed to a function or another type's method, or returned; reading it (`self.n == other.n`) and building new values is allowed;
   - `self` and what it reaches are stored only into the object itself (`self.root = self.root.left`, `self.head = Node.new(v, self.head)`) and passed only to those same classes' methods;
@@ -3772,6 +3789,7 @@ fn main {
 ```
 
 - `sync.Channel(T).new()` is a rendezvous channel (a send waits for its receive); `sync.Channel(T).new(n)` buffers `n` values. `send(value)` returns whether the value went in; `recv()` returns `T?`, `nil` once the channel is closed and empty, so `for v in ch { ... }` receives until then; `close` closes.
+- `sync.Semaphore.new(permits)` is a shareable counting semaphore (`acquire()`, `try_acquire()`, `acquire_timeout(timeout_ms)`, `signal(count = 1)`, `available()`) and `sync.WaitGroup.new()` is a shareable countdown barrier (`add(delta = 1)`, `done()`, `wait()`, `wait_timeout(timeout_ms)`), both built on Avant's runtime gates and safe to capture across `spawn` tasks and `std.http` handlers.
 - A `send` on a closed channel returns `false` at once, buffered or not, full or not; a waiting send returns `false` when the channel closes, its value not received. Values sent before the close stay to be drained. A program that closes only after its last send can ignore the result (`ch.send(v)` as a statement).
 - A sent value follows the `spawn` capture rule ([What may cross a task](#what-may-cross-a-task)), except that an `Array` is copied at every level, so each side owns its own. `T` may be any type: a channel can carry channels (a reply channel per request) or mutexes.
 - A `Channel` or `Mutex` holds no memory outside the object: make as many as you like.
@@ -4244,7 +4262,7 @@ fn main {
 - `release` is a statement taking a C-layout field that holds a `String` (directly or in a nested layout) or a `Ptr` to such a layout; anything else is a compile error.
 - **Forgetting a release costs memory, never correctness** (the value stays pinned until exit). **Releasing too early is a dangling C pointer**: the next collection may move or free the value under C. Neither the compiler nor `AVANT_GC_VERIFY=1` can see C's reads.
 
-A C buffer with a length (a `char *str` with its `size_t len`, a document's bytes, a message's payload) is copied out with `Bytes.from_c(p, n)`, or `String.from_c(p, n)`: `n` bytes at `p` (any `Ptr`, or a `Ptr(T)?`) into a new value, NUL bytes kept; a `String` result or field stops at its first NUL. For a NUL-terminated C string returned via `Ptr(Void)` or `Ptr(UInt8)`, `String.from_c(p)` copies up to the first NUL byte. A negative `n`, or a NULL `p` with `n` above 0, traps. As Go's `C.GoBytes` and `C.GoStringN`, it is a copy: C may free its buffer afterwards.
+A C buffer with a length (a `char *str` with its `size_t len`, a document's bytes, a message's payload) is copied out with `Bytes.from_c(p, n)`, or `String.from_c(p, n)`: `n` bytes at `p` (any `Ptr`, or a `Ptr(T)?`) into a new value, NUL bytes kept; a `String` result or field stops at its first NUL. For a NUL-terminated C string returned via `Ptr(Void)` or `Ptr(UInt8)`, `String.from_c(p)` copies up to the first NUL byte. When `n == 0`, even a `nil` pointer safely returns `""` or empty `Bytes`; a negative `n`, or a NULL `p` with `n` above 0, traps. In the other direction, `Bytes` may be passed directly as a `lib` `fun` parameter (`const uint8_t *`), preserving embedded NUL bytes and pinned across `blocking` calls. As Go's `C.GoBytes` and `C.GoStringN`, `from_c` is a copy: C may free its buffer afterwards.
 
 ```avant
 lib c {
@@ -4744,7 +4762,9 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
-| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn` | blocking TCP and Unix sockets, zero OpenSSL |
+| `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
+| `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
+| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
 | [`std.digest`](#stddigest) | `digest.crc32(b)`, `digest.sha256(b)`, `digest.sha256_hex(b)` | Chromium's carry-less-multiply CRC-32 and the SHA-Intrinsics SHA-256, chosen by the CPU, with portable C beside them |
@@ -4995,12 +5015,12 @@ fn main {
 | `every(ms, () { ... })` | `ms: Int` (1 or more), a lambda | the `Server` | a period under 1 traps (`avant runtime: http.Server.every(0): a period is 1 ms or more`); nothing else: every timer of a server shares the one system timer `http.listen` made, so `every` needs no descriptor and cannot fail | runs every `ms` while serving, the first time `ms` after `serve` starts, on the server's first loop thread; each period is counted from the last deadline, so the timer does not drift, and periods missed while the loop was busy (a slow handler) are skipped, not run in a burst; timers due together run in the order `every` was called; like a handler it must not block, and a trap in it is printed and the server goes on |
 | `on_close(() { ... })` | a lambda | the `Server` | as a route | runs once when the server stops, on the thread that called `serve`, after its loops stopped and before `serve` returns (in `close` for a server never served); hooks run in their order |
 | a handler, `(req) { ... }` | a `Request` | a `Response` | — | the fields `method` and `path`; `req.query()`, the raw query (`String?`, without the `?`); `req.header(name)`, a header's first value (`String?`, any case); `req.headers()`, all of them; `req.body()`, the body (`Bytes`), and `req.body_text()`, the body as text (`String?`, `nil` when it is not UTF-8); `req.peer()`, the peer's address (`"127.0.0.1"`, `"::1"`; an IPv4-mapped address as IPv4; no port). **A request's headers and peer are read while its handler runs**: they stay in the connection's buffer, and the first read builds the header set (a handler that reads none allocates nothing for them); once the handler has returned, that buffer holds the next requests, so a read then traps (`avant runtime: http.Request.header(name) after the request's handler returned: …`, naming the program's call). A request handed to a task takes them first (`hs = req.headers()`, `who = req.peer()` before the `spawn`); a request from `Request.build` keeps its own |
-| `http.Response.text(body, status = 200)`, `http.Response.bytes(body, status = 200)` | `body`: a `String`, `Bytes`; `status: Int` | a `Response` | a `status` outside 200 to 599 traps when written (`avant runtime: a response's status 99 is not 200 to 599: …`): a 1xx is an interim answer, never a handler's (the WebSocket upgrade's 101 is the server's) | the only ways to build one; the server sets `Content-Length` and `Connection` |
+| `http.Response.text(body, status = 200)`, `http.Response.bytes(body, status = 200)`, `http.Response.empty(status = 204)` | `body`: a `String`, `Bytes`; `status: Int` | a `Response` | a `status` outside 200 to 599 traps when written (`avant runtime: a response's status 99 is not 200 to 599: …`): a 1xx is an interim answer, never a handler's (the WebSocket upgrade's 101 is the server's) | `empty` builds a body-less response without a `Content-Type` header; the server sets `Content-Length` (omitted on `204` and `304` per RFC 9110), standard REST reason phrases (`201 Created`, `204 No Content`, `401 Unauthorized`, `422 Unprocessable Content`, `429 Too Many Requests`, etc.), and `Connection` |
 | `.header(name, value)` | `name`, `value: String` | the `Response` | a header name must be a token (letters, digits, RFC 9110's punctuation) and its value hold no control character but tab, or it traps (`avant runtime: http.Response.header value of X-A holds a control character (byte 13 at 1): …`) | check request text before putting it in a header. A `Content-Type` replaces the one `text` or `bytes` set (an empty value sends none): a response has one |
 | `get(name)`, `has(name)`, `get_all(name)`, `count`, `name_at(i)`, `value_at(i)` | `name: String`, `i: Int` | `String?`, `Bool`, `Array(String)`, `Int`, `String?`, `String?` | — | **headers**, on `req.headers()` and `resp.headers()`: a response's are those received, or for one built in code those it will send (its `Content-Type` first; `Content-Length` and `Connection` are the server's); `for name, value in req.headers() { ... }` walks a `Headers` value in wire order, duplicates included |
 | `req.param(name)`, `req.params()`, `http.Params.parse(text)` | `name`, `text: String` | `String?`, a `Params` | — | **query parameters**, decoded as a form is (`+` a space, `%XX` a byte, a `%` without two hex digits kept, bytes that are not UTF-8 read as U+FFFD, one for each maximal subpart of an invalid sequence, as the WHATWG decoder reads them); names exact, order and repeats kept. A `Params` has `get`, `has`, `get_all`, `count`, `name_at`, `value_at` as headers do; `http.Params.parse(req.body_text() ?? "")` reads a form body |
 | `http.decode_component(text)` | `text: String` | `String` | — | a path segment percent-decoded (`+` stays `+`), for a router |
-| `http.Request.build(method, target, headers = [], body = "".bytes)` | `method`, `target: String` (a path with an optional `?query`), `headers: Array(Header)`, `body: Bytes` | a `Request`, as a handler would get it, with no peer (`""`) | a header that `.header` would refuse traps | **a request in memory**, for tests that call a handler or a framework's router with it |
+| `http.Request.build(method, target, headers = [], body = "".bytes, peer = "")` | `method`, `target: String` (a path with an optional `?query`), `headers: Array(Header)`, `body: Bytes`, `peer: String` | a `Request`, as a handler would get it | a header that `.header` would refuse traps | **a request in memory**, for tests that call a handler or a framework's router with it (`peer` sets `req.peer()`) |
 | `serve` | — | — | — | runs until `close` |
 | `close` | — | — | — | stops the server and lets `serve` return, at the latest at the shutdown deadline (below). An unclosed server keeps its socket until the process exits (no finalizer) |
 | `server.closer()` | — | a `ServerCloser` | — | **stopping from a task**: a value that crosses to any task (a number, as a WebSocket sender is), whose `close()` stops the server as `close` does; `spawn { server.close() }` is refused, since a `Server` holds its routes' state. A closer used before `serve` makes `serve` return at once (its `on_close` hooks run); one used after it returned does nothing |
@@ -5191,6 +5211,8 @@ fn main {
 | --- | --- | --- | --- | --- |
 | `websocket(path, (conn, msg) { ... })` | `path: String`, a lambda | the `Server` | a message over `max_message` (1 MiB by default) closes the connection with code 1009 and never reaches the handler | runs once per complete message |
 | `websocket_open(path, (conn, req) { ... })`, `websocket_close(path, (conn, code, reason) { ... })` | `path: String`, a lambda | the `Server` | — | run once per connection: `req` is the handshake request (its headers, a cookie or an `Authorization`, its query, its peer), which the handler may check and `conn.close` on; `code` is 1006 when the connection dropped without a close frame |
+| `websocket_fallback((conn, msg) { ... })`, `websocket_open_fallback((conn, req) { ... })`, `websocket_close_fallback((conn, code, reason) { ... })` | a lambda | the `Server` | — | fallback WebSocket handlers matching any upgrade path that no exact `websocket(path, ...)` route claims, enabling framework-level routing over WebSockets |
+| `conn.id()`, `sender.id()` | — | `Int` | — | stable per-connection identifier for tracking sessions across open, message, and close handlers |
 | `msg.text()`, `msg.is_text` | — | `String?`: the text, `nil` for a binary message or bytes that are not valid UTF-8; `Bool` | — | a text message |
 | `msg.body`, `msg.is_binary` | — | `Bytes`; `Bool` | — | `msg.body` is always the payload |
 | `send_text`, `send_bytes`, `send_message`, `close(code = 1000, reason = "")` | the text, `Bytes` or message; `code: Int`, `reason: String` | `Void \| WsSendError` | `WsSendError.closed` when the connection is closed (or closing), `WsSendError.full` when its send queue is full | a message that cannot go out at once and would leave more than 1 MiB waiting is refused whole (`full`: a slow reader; `_ = conn.send_text(x)` where such a message may be dropped); one the socket has begun to take is always sent whole, or, when no memory is left to hold its rest, the connection is closed. The result cannot be dropped silently ([Errors cannot be dropped](#errors-cannot-be-dropped)) |
@@ -5225,7 +5247,7 @@ fn main {
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `ws.connect(url, timeout_ms = 10000, max_message = 1048576)` | `url: String`, `timeout_ms: Int`, `max_message: Int` | `WsConnection \| HttpError` | an `HttpError` without connecting for a URL with a space or a control character; "handshake failed" for an answer that is not a valid acceptance (its status 101, `Upgrade`, `Connection` and `Sec-WebSocket-Accept` fields checked) | `timeout_ms` covers the connection and its handshake. A message from the server longer than `max_message` (the server's limit of the same name) ends the connection with 1009; a frame that breaks the protocol with 1002; a text message that is not UTF-8 with 1007 |
+| `ws.connect(url, timeout_ms = 10000, max_message = 1048576, headers = [])` | `url: String`, `timeout_ms: Int`, `max_message: Int`, `headers: Array(http.Header)` | `WsConnection \| HttpError` | an `HttpError` without connecting for a URL with a space or a control character; "handshake failed" for an answer that is not a valid acceptance (its status 101, `Upgrade`, `Connection` and `Sec-WebSocket-Accept` fields checked) | `timeout_ms` covers the connection and its handshake; `headers` attaches custom handshake headers (such as `Authorization` or `Cookie`). A message from the server longer than `max_message` (the server's limit of the same name) ends the connection with 1009; a frame that breaks the protocol with 1002; a text message that is not UTF-8 with 1007 |
 | `recv(timeout_ms = -1)` | `timeout_ms: Int` | `WsMessage? \| WsClosed` | a `WsClosed` once the connection has ended: `code` (the peer's, 1005 when its close frame named none, 1006 without one or after this side's `close`), `reason`, `clean` (whether a close frame came), and `failed` (the close code this side ended the connection with when the server broke a rule: 1002 the protocol, 1007 text not UTF-8, 1009 a message past `max_message`, 1011 out of memory; 0 otherwise) | `nil` only when the timeout passed on an open connection. Blocks: never call `recv` from a server handler |
 | `close_code` | — | `Int` | — | 1006 until a close frame arrives |
 | `send_text`, `send_bytes`, `send_message` | a `String`, `Bytes`, a `WsMessage` (sent as it came, text or binary) | `Void \| WsSendError` | `WsSendError.closed` after `close`; `full` when no memory is left to queue it | |
@@ -5488,7 +5510,7 @@ fn main {
 
 ### std.net
 
-Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`) with `read`, `read_into(buf)`, `write`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le` and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
+Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`, `UnixListener`) with `read`, `read_into(buf)`, `read_exact(n)`, `write`, `accept(timeout_ms = -1)`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le`, `Buf.consume(n)`, and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
 
 <!-- check: compile -->
 ```avant
@@ -5746,6 +5768,8 @@ For each file the runner prints its output in source order, then `ok tests/test_
 | --- | --- |
 | `check(cond, name)` | `cond` is true |
 | `check_eq(got, want, name)` | `got == want`, for any type that has `==` and prints ([Equality and order](#equality-and-order), [Printing](#printing)); on failure it prints both under the `FAIL` line |
+| `check_nil(val, name)`, `check_some(val, name)` | `val.is_nil()` or `val.is_some()` on an optional `T?` |
+| `fail(name)` | always records a failure with `name` |
 | `golden(path, got)` | the bytes in the file `path` equal `got` ([Golden files](#golden-files)) |
 | `run_golden(program, want)` | the program compiles (with `--debug`), exits 0, and prints exactly the bytes in the file `want` |
 | `rejects(source, substring)` | compiling `source` fails, and the compiler's stderr contains `substring` |
@@ -6095,7 +6119,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.59.0 `--release --cpu=v3` on 2026-12-05 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.61.0 `--release --cpu=v3` on 2026-12-06 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6103,7 +6127,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **82.157** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| Avant | **82.250** | 26.7 MB | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 1.68× | 0.86× | 2.14× |
 | C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.77× |
 | Rust | 137.709 | 29.3 MB | 1.68× | 1.10× | 1.71× |
@@ -6114,7 +6138,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 348,311 | 3.8 MB | **4,197,081** | 4.2 MB |
+| Avant (`std.http`) | 346,623 | 3.8 MB | **4,118,036** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6127,7 +6151,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 78,320 | 4.9 MB |
+| Avant (`std.http`) | 74,063 | 5.0 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6135,11 +6159,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-05, release 0.59.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-06, release 0.61.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **38.4** | 5.07 | 239 | **0.322** | **16.9** | 34.1 | 139 | 0.551 | 85.9 |
+| Avant | **38.2** | 5.06 | 233 | **0.334** | 17.0 | 34.0 | 139 | 0.548 | 85.9 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |

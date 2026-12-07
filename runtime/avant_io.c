@@ -391,6 +391,14 @@ avant_int avant_main_fail(const char *text) {
   return 1;
 }
 
+void avant_flush_stdout(void) {
+  fflush(stdout);
+}
+
+void avant_flush_stderr(void) {
+  fflush(stderr);
+}
+
 /* One write of the program's to stdout, whole: N bytes from P, then a
  * newline when NL, under one hold of stdout's lock (another thread's
  * flush between the text and its newline would write the line without

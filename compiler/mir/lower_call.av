@@ -169,6 +169,16 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
           return lw.lower_method_call(e, recv, rt, sym0, e.args)
         }
       }
+      if rt.is_nilable() && (e.callee == "is_nil" || e.callee == "is_some") && e.args.size == 0 && e.resolved.size == 0 {
+        v = lw.lower_expr(recv)
+        if lw.failed() {
+          return zero
+        }
+        lw.at(e.loc)
+        uty_m = lw.ty_at(rt, e.loc, "an optional")
+        src = lw.hold(v, uty_m)
+        return lw.tag_is(src, rt, rt.tag_of(ty_nil()), e.callee == "is_nil")
+      }
       if rt.is_enum() && e.callee == "to_i" && e.args.size == 0 && e.resolved.size == 0 {
         // `t.to_i`: the value, extended to an Int.
         v = lw.lower_expr(recv)
@@ -545,6 +555,21 @@ pub fn (lw: MirLower) member(obj: Expr, ot: Ty, name: String, e: Expr): MOperand
       args: Array(MOperand) = []
       args.push(v)
       return lw.call_to(mt_u64, "avant_bits_f64_to_u64", args)
+    }
+    if name == "is_nan" || name == "is_infinite" || name == "is_finite" {
+      args: Array(MOperand) = []
+      args.push(v)
+      bits = lw.call_to(mt_u64, "avant_bits_f64_to_u64", args)
+      abs_bits = lw.tmp(mt_u64, b.rv_bin(mop_and, bits, b.c_u64(0x7fffffffffffffff)))
+      exp_mask = b.c_u64(0x7ff0000000000000)
+      op = if name == "is_nan" {
+        mop_gt
+      } else if name == "is_infinite" {
+        mop_eq
+      } else {
+        mop_lt
+      }
+      return lw.tmp(mt_bool, b.rv_cmp(op, abs_bits, exp_mask))
     }
   } else {
     if name == "to_i" || name == "to_u64" || name == "to_i32" || name == "to_u32" {

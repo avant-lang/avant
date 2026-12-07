@@ -1,0 +1,192 @@
+import harness
+import std.fs
+import std.process
+
+fn main: Int {
+  c = Checks.new()
+  c.suite("tests/cases/test_ffi_net_ergonomics.av")
+  if compiler = process.env("AVANT_COMPILER") {
+    stamp = now_ms()
+    dir = "${scratch()}/ffi-net-${stamp}"
+    mkdir_p(dir)
+
+    src = "${dir}/feat.av"
+    prog = """
+import std.fs
+import std.net
+import std.process
+import std.sync
+import std.testing
+
+lib mem_c {
+  fun memcmp(a: Bytes, b: Bytes, n: Int): Int32
+}
+
+fn find_first_gt(xs: Array(Int), target: Int): Int {
+  i = 0
+  while true {
+    if i >= xs.size {
+      return -1
+    }
+    if xs[i] > target {
+      return xs[i]
+    }
+    i += 1
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  // 1. Buf.consume(n)
+  b = Buf.new()
+  b.push_str("abcdef")
+  b.consume(2)
+  t.check_eq(b.to_s(), "cdef", "Buf.consume prefix")
+  b.consume(0)
+  t.check_eq(b.to_s(), "cdef", "Buf.consume 0 is no-op")
+  b.consume(100)
+  t.check_eq(b.size, 0, "Buf.consume past end empties buf")
+
+  // 2. Zero-copy Bytes with embedded NUL in C FFI + Int32 literal comparison
+  b1 = Buf.new()
+  b1.push_byte(65)
+  b1.push_byte(0)
+  b1.push_byte(66)
+  b2 = Buf.new()
+  b2.push_byte(65)
+  b2.push_byte(0)
+  b2.push_byte(66)
+  b3 = Buf.new()
+  b3.push_byte(65)
+  b3.push_byte(0)
+  b3.push_byte(67)
+  t.check(mem_c.memcmp(b1.to_bytes(), b2.to_bytes(), 3) == 0, "Bytes FFI with embedded NUL equal")
+  t.check(mem_c.memcmp(b1.to_bytes(), b3.to_bytes(), 3) != 0, "Bytes FFI with embedded NUL unequal")
+
+  // 3. String.from_c(nil, 0) and Bytes.from_c(nil, 0)
+  np: Ptr(UInt8)? = nil
+  t.check_eq(String.from_c(np, 0), "", "String.from_c(nil, 0) is empty")
+  t.check_eq(Bytes.from_c(np, 0).size, 0, "Bytes.from_c(nil, 0) is empty")
+
+  // 4. while true without break diverges cleanly
+  t.check_eq(find_first_gt([1, 5, 9], 4), 5, "while true diverging return found")
+  t.check_eq(find_first_gt([1, 2, 3], 9), -1, "while true diverging return miss")
+
+  // 5. TcpListener.accept(timeout_ms) + TcpConn.read_exact
+  if ln0 = net.TcpListener.listen("127.0.0.1", 0) {
+    if _ = ln0.accept(25) {
+      t.fail("TcpListener.accept timeout should fail")
+    } else e {
+      t.check(e.message.contains("timed out"), "TcpListener.accept(25) timed out")
+    }
+    ln0.close()
+  } else _ {
+    t.fail("TcpListener.listen timeout check failed")
+  }
+  port_ch = sync.Channel(Int).new(1)
+  srv = spawn {
+    if ln = net.TcpListener.listen("127.0.0.1", 0) {
+      port_ch.send(ln.port())
+      if conn = ln.accept(5000) {
+        if got = conn.read_exact(5) {
+          _ = conn.write(got)
+        }
+        conn.close()
+      }
+      ln.close()
+    } else _ {
+      port_ch.send(0)
+    }
+    0
+  }
+  port = port_ch.recv() ?? 0
+  if port > 0 {
+    if cli = net.TcpConn.connect("127.0.0.1", port) {
+      _ = cli.write("hello")
+      if echoed = cli.read_exact(5) {
+        t.check_eq(echoed.to_s(), "hello", "TcpConn.read_exact roundtrip")
+      } else _ {
+        t.fail("TcpConn.read_exact failed")
+      }
+      cli.close()
+    } else _ {
+      t.fail("TcpConn.connect failed")
+    }
+  } else {
+    t.fail("TcpListener.listen inside spawn failed")
+  }
+  _ = srv.join()
+
+  // 6. UnixListener + UnixConn.read_exact + accept timeout
+  // Keep socket path well under Linux's 108-byte sun_path limit regardless of TMPDIR depth.
+  sock_path = "/tmp/av-unix-\${process.pid()}.sock"
+  defer fs.delete(sock_path)
+  if uln0 = net.UnixListener.listen(sock_path) {
+    t.check_eq(uln0.path(), sock_path, "UnixListener.path")
+    if _ = uln0.accept(25) {
+      t.fail("UnixListener.accept timeout should fail")
+    } else e {
+      t.check(e.message.contains("timed out"), "UnixListener.accept(25) timed out")
+    }
+    uln0.close()
+  } else _ {
+    t.fail("UnixListener.listen timeout check failed")
+  }
+  uready = sync.Channel(Int).new(1)
+  usrv = spawn {
+    if uln = net.UnixListener.listen(sock_path) {
+      uready.send(1)
+      if uconn = uln.accept(5000) {
+        if got = uconn.read_exact(4) {
+          _ = uconn.write(got)
+        }
+        uconn.close()
+      }
+      uln.close()
+    } else _ {
+      uready.send(0)
+    }
+    0
+  }
+  if (uready.recv() ?? 0) == 1 {
+    if ucli = net.UnixConn.connect(sock_path) {
+      _ = ucli.write("ping")
+      if echoed = ucli.read_exact(4) {
+        t.check_eq(echoed.to_s(), "ping", "UnixListener + UnixConn.read_exact roundtrip")
+      } else _ {
+        t.fail("UnixConn.read_exact failed")
+      }
+      ucli.close()
+    } else _ {
+      t.fail("UnixConn.connect failed")
+    }
+  } else {
+    t.fail("UnixListener.listen inside spawn failed")
+  }
+  _ = usrv.join()
+
+  // 7. fs.glob
+  gdir = t.temp_dir()
+  _ = fs.write("\${gdir}/a.json", "{}")
+  _ = fs.write("\${gdir}/b.json", "{}")
+  _ = fs.write("\${gdir}/c.txt", "x")
+  if matched = fs.glob("\${gdir}/*.json") {
+    t.check_eq(matched.size, 2, "fs.glob *.json count")
+    t.check(matched[0].ends_with("/a.json") && matched[1].ends_with("/b.json"), "fs.glob sorted matches")
+  } else _ {
+    t.fail("fs.glob failed")
+  }
+
+  t.finish()
+}
+"""
+    c.wrote(fs.write(src, prog), "write feat.av")
+    log = "${dir}/feat.log"
+    code = run_out(compiler, ["run", src], log) ?? -1
+    c.eq_int(code, 0, "run feat.av exits 0")
+    out = fs.read(log) ?? ""
+    c.expect(out.contains("0 failed,"), "feat.av all checks pass")
+  }
+  c.finish()
+}

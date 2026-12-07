@@ -1021,7 +1021,32 @@ pub class Checker {
       }
       return false
     }
+    if last.kind == st_while {
+      if c = last.cond, c.kind == ex_bool, c.bool_val {
+        if !body_has_break(last.body) {
+          return false
+        }
+      }
+    }
     true
+  }
+
+  fn body_has_break(body: Array(Stmt)): Bool {
+    for st in body {
+      if st.kind == st_break {
+        return true
+      }
+      if st.kind == st_if {
+        if body_has_break(st.then_body) || body_has_break(st.else_body) {
+          return true
+        }
+      } else if st.kind == st_hold || st.kind == st_pin {
+        if body_has_break(st.body) {
+          return true
+        }
+      }
+    }
+    false
   }
 
   pub fn check_stmt(stmt: Stmt, expected: Ty, at_tail: Bool) {
@@ -1287,7 +1312,11 @@ pub class Checker {
       }
       pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
       pop_loop_facts(saved_facts)
-      if at_tail && !expected.is_void() {
+      diverges = false
+      if c = stmt.cond, c.kind == ex_bool, c.bool_val, !body_has_break(stmt.body) {
+        diverges = true
+      }
+      if at_tail && !expected.is_void() && !diverges {
         fail(stmt.loc, "missing return value")
       }
       while self.walk.for_names.size > saved_for {
@@ -4828,6 +4857,39 @@ pub class Checker {
 
   // A call's argument, checked before the call picks its function: a bare
   // integer literal may be above Int's range (the parameter decides).
+  fn array_has_enum_lit(e: Expr): Bool {
+    for el in e.elems {
+      if el.kind == ex_enum_lit {
+        return true
+      }
+      if el.kind == ex_array && array_has_enum_lit(el) {
+        return true
+      }
+    }
+    false
+  }
+
+  fn hash_needs_target_ty(e: Expr): Bool {
+    if e.elems.size == 0 {
+      return false
+    }
+    first_k = -1
+    i = 1
+    while i < e.elems.size {
+      v = e.elems[i]
+      if v.kind == ex_enum_lit || v.kind == ex_hash_lit || v.kind == ex_array || v.kind == ex_nil {
+        return true
+      }
+      if first_k < 0 {
+        first_k = v.kind
+      } else if v.kind != first_k {
+        return true
+      }
+      i += 2
+    }
+    false
+  }
+
   pub fn check_call_arg(e: Expr): Ty {
     if e.kind == ex_enum_lit {
       // `:name` takes its parameter's enum (fit_call_arg).
@@ -4841,6 +4903,23 @@ pub class Checker {
         return empty_hash_ty()
       }
       return empty_array_ty()
+    }
+    if e.kind == ex_array && e.elems.size > 0 && array_has_enum_lit(e) {
+      return empty_array_ty()
+    }
+    if e.kind == ex_hash_lit && e.elems.size > 0 && hash_needs_target_ty(e) {
+      return empty_hash_ty()
+    }
+    if e.kind == ex_hash_lit && e.elems.size > 0 {
+      got = check_expr(e)
+      if got.is_hash() {
+        if gk = got.key, gv = got.val {
+          t = ty_hash(gk, gv)
+          t.lit_arr = true
+          return t
+        }
+      }
+      return got
     }
     if e.kind == ex_array && e.elems.size > 0 {
       // `[1, 2]` may still become the Set its parameter asks for: its
@@ -5668,11 +5747,25 @@ pub class Checker {
   // Whether an array literal's argument type t (check_call_arg) fits the
   // Set parameter p: its elements fit p's element type.
   pub fn lit_set_fits(t: Ty, p: Ty): Bool {
-    if !t.lit_arr || !p.is_set() || type.ty_has_var(p) {
+    if !t.lit_arr || type.ty_has_var(p) {
       return false
     }
-    if e = t.inner, k = p.key {
-      return ty_assignable(e, k) || (e.is_integer() && k.is_integer())
+    if t.is_array() && p.is_set() {
+      if e = t.inner, k = p.key {
+        return ty_assignable(e, k) || (e.is_integer() && k.is_integer())
+      }
+      return false
+    }
+    wt = if p.is_nilable() { ty_without_nil(p) } else { p }
+    if t.is_array() && wt.is_array() {
+      if e = t.inner, we = wt.inner {
+        return ty_assignable(e, we)
+      }
+    }
+    if t.is_hash() && wt.is_hash() {
+      if gk = t.key, gv = t.val, wk = wt.key, wv = wt.val {
+        return ty_assignable(gk, wk) && ty_assignable(gv, wv)
+      }
     }
     false
   }
@@ -5705,15 +5798,20 @@ pub class Checker {
       return check_expr_as(expr, want)
     }
     if got.lit_arr && expr.kind == ex_array {
-      if lit_set_fits(got, want) {
+      if want.is_set() && lit_set_fits(got, want) {
         return adopt_set_literal(expr, want)
+      }
+      wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      if wt.is_array() && !ty_assignable(got, want) && lit_set_fits(got, want) {
+        return check_expr_as(expr, wt)
       }
       if t = expr.ty {
         return t
       }
     }
-    if is_empty_array(expr) && is_empty_array_ty(got) {
-      // `[]` takes the parameter's array type, `[:]` its hash type.
+    if (expr.kind == ex_array || expr.kind == ex_hash_lit) && is_empty_array_ty(got) {
+      // `[]`, `[:]`, or deferred literals (`[:a, :b]`, heterogeneous hashes)
+      // take the parameter's concrete array/hash/set type.
       if empty_fits(got, want) && !type.ty_has_var(want) && !is_empty_array_ty(want) {
         if want.is_nilable() {
           return check_expr_as(expr, ty_without_nil(want))
@@ -5738,6 +5836,26 @@ pub class Checker {
     }
     if ty_assignable(got, want) {
       return got
+    }
+    if expr.kind == ex_hash_lit && got.is_hash() {
+      wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      if wt.is_hash() && !type.ty_has_var(wt) {
+        if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
+          if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
+            return check_expr_as(expr, wt)
+          }
+        }
+      }
+    }
+    if expr.kind == ex_array && got.is_array() {
+      wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      if wt.is_array() && !type.ty_has_var(wt) {
+        if ge = got.inner, we = wt.inner {
+          if ty_assignable(ge, we) {
+            return check_expr_as(expr, wt)
+          }
+        }
+      }
     }
     if expr.kind == ex_int {
       widened = check_integer(expr, true, want)
@@ -6567,6 +6685,9 @@ pub class Checker {
     }
     if expr.callee == "expect" && object.is_union() {
       return check_expect(expr, object)
+    }
+    if (expr.callee == "is_nil" || expr.callee == "is_some") && object.is_nilable() {
+      return expect_no_args(expr, t_bool(), "${expr.callee} takes no arguments")
     }
     if expr.callee == "with" {
       if is_mutex_ty(object) {

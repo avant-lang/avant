@@ -1680,6 +1680,7 @@ pub fn driver_test(args: Array(String)) {
   host.filter = name_pat
   if coverage {
     host.cov = CovReport.new(anchor)
+    host.cov.use_includes(cov_include)
     host.cov.use_excludes(cov_exclude)
   }
   if jobs == 1 {
@@ -1730,7 +1731,8 @@ pub fn driver_test(args: Array(String)) {
   lost = false
   if coverage {
     for dir in cov_include {
-      host.cov.add_tree(abs_join(anchor, dir), cov_exclude)
+      tree_dir = if dir == "." || dir == "./" { anchor } else { abs_join(anchor, dir) }
+      host.cov.add_tree(tree_dir, cov_exclude)
     }
     if host.cov.has_rows() {
       fs_mkdir_p("coverage")

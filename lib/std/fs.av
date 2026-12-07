@@ -251,3 +251,57 @@ pub fn temp_file(prefix: String = "avant-"): String | IoError {
   }
   IoError.new("open", prefix, fs_sys.avant_sys_more_errno())
 }
+
+fn glob_match(pat: String, name: String): Bool {
+  pi = 0
+  ni = 0
+  star_p = -1
+  star_n = 0
+  while ni < name.size {
+    if pi < pat.size && (pat[pi] == 63 || pat[pi] == name[ni]) {
+      pi += 1
+      ni += 1
+    } else if pi < pat.size && pat[pi] == 42 {
+      star_p = pi
+      star_n = ni
+      pi += 1
+    } else if star_p >= 0 {
+      pi = star_p + 1
+      star_n += 1
+      ni = star_n
+    } else {
+      return false
+    }
+  }
+  while pi < pat.size && pat[pi] == 42 {
+    pi += 1
+  }
+  pi == pat.size
+}
+
+// Lists entries matching a single-directory glob pattern (`*` and `?`), e.g. `"tests/*.json"`.
+pub fn glob(pattern: String): Array(String) | IoError {
+  slash = pattern.last_index_of("/")
+  dir = "."
+  pat = pattern
+  has_dir = false
+  if idx = slash {
+    has_dir = true
+    dir = if idx == 0 { "/" } else { pattern[..idx] }
+    pat = pattern[idx + 1..]
+  }
+  entries = list(dir)?
+  out: Array(String) = []
+  for name in entries {
+    if glob_match(pat, name) {
+      if has_dir {
+        full = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+        out.push(full)
+      } else {
+        out.push(name)
+      }
+    }
+  }
+  out.sort()
+  out
+}
