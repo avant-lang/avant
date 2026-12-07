@@ -1369,6 +1369,11 @@ pub fn driver_test(args: Array(String)) {
   coverage = false
   verbose = false
   fail_fast = false
+  mutate = false
+  mutate_filter = ""
+  mutate_limit = 0
+  mutate_timeout = 10
+  mutate_min = 0
   name_pat = ""
   paths: Array(String) = []
   i = 0
@@ -1457,6 +1462,70 @@ pub fn driver_test(args: Array(String)) {
     } else if arg == "--fail-fast" {
       fail_fast = true
       i += 1
+    } else if arg == "--mutate" {
+      mutate = true
+      i += 1
+    } else if arg == "--mutate-filter" || arg.starts_with("--mutate-filter=") {
+      mf = ""
+      if arg == "--mutate-filter" {
+        if i + 1 >= args.size {
+          test_fail("--mutate-filter needs a path substring")
+        }
+        mf = args[i + 1]
+        i += 2
+      } else {
+        mf = arg[16..]
+        i += 1
+      }
+      mutate_filter = mf
+    } else if arg == "--mutate-limit" || arg.starts_with("--mutate-limit=") {
+      ml = ""
+      if arg == "--mutate-limit" {
+        if i + 1 >= args.size {
+          test_fail("--mutate-limit needs a non-negative integer")
+        }
+        ml = args[i + 1]
+        i += 2
+      } else {
+        ml = arg[15..]
+        i += 1
+      }
+      mutate_limit = parse_u(ml)
+      if mutate_limit < 0 {
+        test_fail("--mutate-limit needs a non-negative integer")
+      }
+    } else if arg == "--mutate-timeout" || arg.starts_with("--mutate-timeout=") {
+      mt = ""
+      if arg == "--mutate-timeout" {
+        if i + 1 >= args.size {
+          test_fail("--mutate-timeout needs a positive integer (seconds)")
+        }
+        mt = args[i + 1]
+        i += 2
+      } else {
+        mt = arg[17..]
+        i += 1
+      }
+      mutate_timeout = parse_u(mt)
+      if mutate_timeout < 1 {
+        test_fail("--mutate-timeout needs a positive integer (seconds)")
+      }
+    } else if arg == "--mutate-min" || arg.starts_with("--mutate-min=") {
+      mm = ""
+      if arg == "--mutate-min" {
+        if i + 1 >= args.size {
+          test_fail("--mutate-min needs a percentage (0..100)")
+        }
+        mm = args[i + 1]
+        i += 2
+      } else {
+        mm = arg[13..]
+        i += 1
+      }
+      mutate_min = parse_u(mm)
+      if mutate_min < 0 || mutate_min > 100 {
+        test_fail("--mutate-min needs a percentage (0..100)")
+      }
     } else if arg == "-h" || arg == "--help" {
       diag_puts("avant test [TEST-OPTIONS] [PATH...]")
       diag_puts("--jobs N   test processes at once (default: the CPUs the process may use)")
@@ -1470,6 +1539,11 @@ pub fn driver_test(args: Array(String)) {
       diag_puts("--coverage   instrument tests and print one coverage table")
       diag_puts("--verbose, -v   print per-file timing for each test file")
       diag_puts("--fail-fast   stop running further test files after the first failure")
+      diag_puts("--mutate   run MIR mutant-schemata mutation testing against the selected tests")
+      diag_puts("--mutate-filter PAT   only mutate source files whose path contains PAT (colon-separated)")
+      diag_puts("--mutate-limit N   cap mutants tested per test file (0: all)")
+      diag_puts("--mutate-timeout S   per-mutant timeout in seconds (default: 10)")
+      diag_puts("--mutate-min PCT   exit non-zero if mutation score is below PCT% (0..100)")
       diag_exit(0)
     } else if arg == "--" {
       test_fail("avant test does not take program arguments")
@@ -1666,6 +1740,10 @@ pub fn driver_test(args: Array(String)) {
   if args0.size > 0 {
     argv0 = args0[0]
   }
+  if mutate {
+    rc_mut = run_mutate_suite(argv0, run_order, cwd, mutate_filter, mutate_limit, mutate_timeout, mutate_min)
+    diag_exit(rc_mut)
+  }
   host = TestHost.new(argv0, jobs)
   host.file_limit_s = file_limit
   if given_progress = process.env("AVANT_TEST_PROGRESS_S") {
@@ -1744,4 +1822,101 @@ pub fn driver_test(args: Array(String)) {
     diag_exit(1)
   }
   diag_exit(0)
+}
+
+fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter: String, limit: Int, timeout_s: Int, min_pct: Int): Int {
+  total_mutants = 0
+  total_killed = 0
+  survived_lines: Array(String) = []
+  baseline_failed = false
+
+  for fr in files {
+    map_path = "${fr.bin}.mutants.tsv"
+    cargs: Array(String) = [
+      "AVANT_MUTATE_MAP=${map_path}",
+      "AVANT_MUTATE_FILTER=${filter}",
+      compiler,
+      "compile",
+      fr.abs,
+      fr.bin,
+      "--debug",
+    ]
+    comp = process.output("/usr/bin/env", cargs) else e {
+      diag_puts("FAIL ${fr.rel}: mutate compile failed: ${e.message()}")
+      baseline_failed = true
+      continue
+    }
+    if comp.status != 0 {
+      diag_puts("FAIL ${fr.rel}: mutate compile exited with status ${comp.status}")
+      if comp.stderr.size > 0 {
+        diag_puts(comp.stderr)
+      }
+      baseline_failed = true
+      continue
+    }
+    // Baseline run with AVANT_MUTANT_ID=0 must pass before testing mutants.
+    base = process.output("/usr/bin/env", ["AVANT_MUTANT_ID=0", "AVANT_COMPILER=${compiler}", "timeout", "${timeout_s}", fr.bin]) else e {
+      diag_puts("FAIL ${fr.rel}: baseline run failed: ${e.message()}")
+      baseline_failed = true
+      continue
+    }
+    if base.status != 0 {
+      diag_puts("FAIL ${fr.rel}: baseline exited with status ${base.status} before mutation testing")
+      baseline_failed = true
+      continue
+    }
+    raw_map = read_text(map_path)
+    f_total = 0
+    f_killed = 0
+    for line in raw_map.split("\n") {
+      if line.size == 0 {
+        continue
+      }
+      if limit > 0 && f_total >= limit {
+        break
+      }
+      cols = line.split("\t")
+      if cols.size < 6 {
+        continue
+      }
+      mid = cols[0]
+      mfile = rel_of(cwd, cols[1])
+      mline = cols[2]
+      mcol = cols[3]
+      mfn = cols[4]
+      mdesc = cols[5]
+      f_total += 1
+      total_mutants += 1
+      res = process.output("/usr/bin/env", ["AVANT_MUTANT_ID=${mid}", "AVANT_COMPILER=${compiler}", "timeout", "${timeout_s}", fr.bin]) else _ {
+        f_killed += 1
+        total_killed += 1
+        continue
+      }
+      if res.status != 0 {
+        f_killed += 1
+        total_killed += 1
+      } else {
+        survived_lines.push("  ${mfile}:${mline}:${mcol}  ${mfn}  ${mdesc}")
+      }
+    }
+    fpct = if f_total > 0 { (f_killed * 100) / f_total } else { 100 }
+    puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%)")
+  }
+
+  if baseline_failed {
+    return 1
+  }
+  pct = if total_mutants > 0 { (total_killed * 100) / total_mutants } else { 100 }
+  puts("Mutation score: ${total_killed}/${total_mutants} killed (${pct}%), ${survived_lines.size} survived")
+  if survived_lines.size > 0 {
+    puts("Survived mutants:")
+    for s in survived_lines {
+      puts(s)
+    }
+  }
+  if min_pct > 0 && pct < min_pct {
+    diag_puts("mutation score ${pct}% is below --mutate-min ${min_pct}%")
+    return 1
+  }
+  0
 }

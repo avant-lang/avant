@@ -119,11 +119,22 @@ static void scan_threads_flag(void) {
   }
 }
 
+static int32_t g_avant_mutant_id = 0;
+
 void avant_io_init_argv(int32_t argc, void *argv) {
+  const char *mid;
   g_argc = argc < 0 ? 0 : argc;
   g_argv = (char **)argv;
   g_argv_set = 1;
+  mid = getenv("AVANT_MUTANT_ID");
+  if (mid && *mid) {
+    g_avant_mutant_id = (int32_t)atoi(mid);
+  }
   scan_threads_flag();
+}
+
+int32_t avant_mutant_id(void) {
+  return g_avant_mutant_id;
 }
 
 void *avant_argv(void) {

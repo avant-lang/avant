@@ -1,0 +1,55 @@
+import std.testing
+import std.fs
+import std.process
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "bin/avant-b"
+
+  t.test("mutate-kills-all-on-strong-suite", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/calc.av", "pub fn add(a: Int, b: Int): Int {\n  a + b\n}\n\npub fn is_pos(n: Int): Bool {\n  n > 0\n}\n\npub fn eq_ten(n: Int): Bool {\n  n == 10\n}\n")
+    _ = fs.write("${dir}/test_strong.av", "import calc\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(calc.add(3, 4), 7, \"add\")\n  t.check(calc.is_pos(1), \"pos 1\")\n  t.check(!calc.is_pos(0), \"pos 0 boundary\")\n  t.check(!calc.is_pos(-2), \"pos neg\")\n  t.check(calc.eq_ten(10), \"eq 10\")\n  t.check(!calc.eq_ten(9), \"neq 9\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "calc.av", "--mutate-min", "100", "${dir}/test_strong.av"]) else e {
+      t.check(false, "mutate strong run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "strong suite exits 0 with --mutate-min 100: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 3/3 killed (100%), 0 survived"), "strong suite kills 3/3 mutants: ${out.stdout}")
+    nil
+  })
+
+  t.test("mutate-detects-surviving-boundary-mutant-and-enforces-min", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/calc.av", "pub fn is_pos(n: Int): Bool {\n  n > 0\n}\n\npub fn add(a: Int, b: Int): Int {\n  a + b\n}\n")
+    // Weak test: never tests n == 0, so `> -> >=` survives!
+    _ = fs.write("${dir}/test_weak.av", "import calc\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(calc.is_pos(5), \"pos 5\")\n  t.check(!calc.is_pos(-5), \"pos -5\")\n  t.check_eq(calc.add(2, 3), 5, \"add\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "calc.av", "${dir}/test_weak.av"]) else e {
+      t.check(false, "mutate weak run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "weak suite without --mutate-min exits 0")
+    t.check(out.stdout.contains("1/2 killed (50%), 1 survived"), "weak suite reports 1/2 killed: ${out.stdout}")
+    t.check(out.stdout.contains("> -> >="), "weak suite names surviving > -> >= mutant: ${out.stdout}")
+
+    // With --mutate-min 80, exits non-zero
+    out2 = process.output(compiler, ["test", "--mutate", "--mutate-filter", "calc.av", "--mutate-min", "80", "${dir}/test_weak.av"]) else e {
+      t.check(false, "mutate min run failed: ${e.message()}")
+      return nil
+    }
+    t.check(out2.status != 0, "--mutate-min 80 fails on 50% score")
+
+    // --mutate-limit 1 caps to 1 mutant
+    out3 = process.output(compiler, ["test", "--mutate", "--mutate-filter", "calc.av", "--mutate-limit", "1", "${dir}/test_weak.av"]) else e {
+      t.check(false, "mutate limit run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out3.status, 0, "--mutate-limit 1 exits 0")
+    t.check(out3.stdout.contains("/1 killed"), "--mutate-limit 1 tests exactly 1 mutant: ${out3.stdout}")
+    nil
+  })
+
+  t.finish()
+}

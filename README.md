@@ -5783,6 +5783,11 @@ With no path, `tests/` is relative to the nearest `avant.toml`, or to the curren
 | `--junit PATH` | write a JUnit report: one case per check `std.testing` records, one per file that records none, and one for a failed file whose checks all passed |
 | `--name PATTERN` | run only the checks, `t.test` bodies and `t.parallel` bodies whose names contain `PATTERN` ([Choosing by name](#choosing-by-name)) |
 | `--coverage` | instrument the tests, print a coverage table after the summary, write `coverage/lcov.info` |
+| `--mutate` | run MIR mutant-schemata mutation testing (one build per test file, runtime switch via `AVANT_MUTANT_ID`) and print the mutation score and any surviving mutants |
+| `--mutate-filter PAT` | with `--mutate`, restrict mutated source files to paths containing `PAT` (colon-separated) |
+| `--mutate-limit N` | with `--mutate`, cap the number of mutants tested per test file (`0` for all) |
+| `--mutate-timeout S` | with `--mutate`, per-mutant execution timeout in seconds (default `10`; timed-out mutants count as killed) |
+| `--mutate-min PCT` | with `--mutate`, exit non-zero if the mutation score is below `PCT`% (`0..100`) |
 | `--skip-exclusive` | leave out the files listed in `[test] exclusive` (required when `--shard` would include one) |
 | `--only-exclusive` | run only the files listed in `[test] exclusive` (so the slices of a `--shard` run, each with `--skip-exclusive`, and this one together are every file once; not with `--shard` or `--skip-exclusive`) |
 | `--file-limit SECONDS` | stop a test process that hangs or spins and fail its file: a file's compile, its serial run and each of its parallel tests have the limit each (default 900; 0 for none; `AVANT_TEST_FILE_LIMIT` sets it too). The limit is the CPU time of the process and everything it started, not the wall clock, so a loaded machine slows a test without failing it: a process is stopped when its tree has used that much CPU time, when nothing of it has moved (no CPU time used, no process started or ended) for 300 s or the limit if that is less, or when it has run four times the limit on the clock. The process's group gets `SIGTERM`, then `SIGKILL` five seconds later; the `FAIL` line says which, as `the test process used 900 s of CPU time (--file-limit)`. Once a minute the runner names on standard error the processes running longer than that |
@@ -5936,6 +5941,8 @@ first = ["tests/test_slow.av"]
 **JUnit** (`--junit PATH`, off unless asked): a file that uses `std.testing` gives one `<testcase>` per check, named by the check; any other file one case, named by its path. A file that failed without a failed case (a signal, or a failing status with no failed check) adds a case named by its path whose failure message says how the process ended; a failed case named by its path carries the file's output. A byte XML cannot hold, there or in a check's name (a control character such as a colour escape, or non-UTF-8), is written `\xNN` (`\x1b`), so the report always parses.
 
 **Coverage** (`--coverage`) compiles each selected file with counters, runs them, prints one table after the summary and writes `coverage/lcov.info` in the current directory (overwritten by each run). Without the flag nothing is instrumented or written.
+
+**Mutation testing** (`--mutate`) instruments comparison (`==`/`!=`, `<`/`<=`, `>`/`>=`) and arithmetic (`+`/`-`, `*`/`/`) operations in target source files with a MIR mutant schema so each test file compiles once and every mutant is evaluated by switching `AVANT_MUTANT_ID` at run time. Mutants that make the test exit non-zero or time out are counted as killed; surviving mutants are reported with their `file:line:col`, function, and operator change. Use `--mutate-filter PAT` to target specific files, `--mutate-limit N` to bound runs, `--mutate-timeout S` for per-mutant timeouts, and `--mutate-min PCT` to enforce a minimum score in CI.
 
 By default the report covers each test file and what it imports. An optional `[coverage]` section widens that to whole directories, so a file no test loaded is listed at 0%:
 
@@ -6153,7 +6160,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.65.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.66.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6161,7 +6168,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **82.429** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| Avant | **82.109** | 26.7 MB | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 1.68× | 0.86× | 2.14× |
 | C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.77× |
 | Rust | 137.709 | 29.3 MB | 1.68× | 1.10× | 1.71× |
@@ -6172,7 +6179,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 345,780 | 3.8 MB | **4,168,759** | 4.2 MB |
+| Avant (`std.http`) | 347,201 | 3.8 MB | **4,233,670** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6185,7 +6192,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 80,251 | 4.9 MB |
+| Avant (`std.http`) | 76,483 | 4.9 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6193,11 +6200,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.65.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 3 runs (7 for reference rows), the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.66.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 3 runs (7 for reference rows), the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **38.4** | 5.11 | 235 | **0.337** | 16.9 | 34.0 | 139 | 0.551 | 86.2 |
+| Avant | **39.7** | 5.09 | 239 | **0.331** | 17.0 | 34.3 | 141 | 0.552 | 85.9 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
