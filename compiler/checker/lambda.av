@@ -174,13 +174,13 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
     return true
   }
   if arg.kind == ex_name {
-    if got = checker_self.lookup(arg.ident) {
+    if checker_self.lookup(arg.ident).is_some() {
       return false
     }
-    if field = checker_self.implicit_field(arg.ident) {
+    if checker_self.implicit_field(arg.ident).is_some() {
       return false
     }
-    if k = checker_self.known_mods.get(arg.ident) {
+    if checker_self.known_mods.get(arg.ident).is_some() {
       return false
     }
     return true
@@ -253,8 +253,7 @@ pub fn (checker_self: Checker) absorb_fn_block(expr: Expr) {
 }
 
 pub fn (checker_self: Checker) absorb_fn_block_q(expr: Expr, qual: String) {
-  if b = expr.block {
-  } else {
+  if expr.block.is_nil() {
     return
   }
   want_n = expr.args.size + 1
@@ -1571,8 +1570,7 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   checker_self.methods.push(sig)
   checker_self.note_method_named()
   key = "${owner_key}__${fnn.name}"
-  if taken = checker_self.method_index.get(key) {
-  } else {
+  if !checker_self.method_index.has(key) {
     checker_self.method_index[key] = checker_self.methods.size - 1
   }
   if !fnn.generic && checker_self.adopt_pending {
@@ -1664,8 +1662,7 @@ pub fn (checker_self: Checker) check_param_bounds_of(name: String, params: Array
     if b.iface.name == "Error" && b.iface.args.size == 0 {
       continue
     }
-    if idef = checker_self.resolver.find_interface(b.iface.name) {
-    } else {
+    if checker_self.resolver.find_interface(b.iface.name).is_nil() {
       checker_self.fail(b.iface.loc, "${b.iface.name} is not an interface: a bound names an interface or Error")
     }
   }

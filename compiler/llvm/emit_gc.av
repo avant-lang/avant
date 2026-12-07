@@ -126,8 +126,7 @@ pub fn ll_gc_frame_check_lazy(e: LlEmit, f: MFunc) {
   for st in f.blocks[0].stmts {
     if st.kind == msk_call && st.collects {
       deferred = false
-      if _ = st.indirect {
-      } else {
+      if st.indirect.is_nil() {
         if x = e.m.ext(st.callee) {
           if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
             deferred = true
@@ -203,10 +202,10 @@ pub fn ll_shadow_slots(e: LlEmit, f: MFunc) {
 // reads the live ones again after it as well, so a wrong answer costs
 // loads, never a stale copy.
 pub fn ll_sh_inline(e: LlEmit, st: MStmt): Bool {
-  if fo = st.indirect {
+  if st.indirect.is_some() {
     return false
   }
-  if g = e.m.func(st.callee) {
+  if e.m.func(st.callee).is_some() {
     return false
   }
   if x = e.m.ext(st.callee) {

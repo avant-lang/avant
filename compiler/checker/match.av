@@ -1291,8 +1291,7 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   if root.kind != ex_name {
     return ""
   }
-  if k = checker_self.known_mods.get(root.ident) {
-  } else {
+  if !checker_self.known_mods.has(root.ident) {
     return ""
   }
   if found = checker_self.lookup(root.ident) {
@@ -1602,8 +1601,7 @@ pub fn (checker_self: Checker) method_targets_owner(sig: FuncSig, owner: String)
 }
 
 pub fn (checker_self: Checker) absorb_method_block(expr: Expr, owner: String) {
-  if b = expr.block {
-  } else {
+  if expr.block.is_nil() {
     return
   }
   want_n = expr.args.size + 1
@@ -2014,8 +2012,7 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
     for name in checker_self.named_now {
       for p in sig.node.params {
         if p.name == name {
-          if d = p.default {
-          } else {
+          if p.default.is_nil() {
             checker_self.fail(loc, "${name} of ${shown} has no default, so it is passed by position: a name is given only to a parameter with a default: ${checker_self.sig_text(shown, sig)}")
             return
           }

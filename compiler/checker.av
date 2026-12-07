@@ -601,7 +601,7 @@ pub class Checker {
       return false
     }
     if fs = self.scopes[i].failed {
-      if _ = fs.get(name) {
+      if fs.get(name).is_some() {
         return true
       }
     }
@@ -1690,8 +1690,7 @@ pub class Checker {
     if at_tail && self.lam_exprs.size == 0 && !got.is_void() && !got.is_nil() {
       // An entry point's result can only be an Int (or a failure).
       if cf = self.current_fn, !((cf.name == "main" || cf.name == "run") && cf.owner.size == 0 && !got.is_int()) {
-        if rt = cf.return_type {
-        } else {
+        if cf.return_type.is_nil() {
           fail(at, "this line computes ${a_type(got)} and drops it: ${cf.name} has no result type; to return it, declare fn ${cf.name}: ${got.show()}")
           return
         }
@@ -2395,7 +2394,7 @@ pub class Checker {
   // a success part (the error otherwise is failure_split's).
   pub fn can_coalesce(left: Ty): Bool {
     if left.is_union() && ty_failures(left).size > 0 {
-      if s = ty_success_part(left) {
+      if ty_success_part(left).is_some() {
         return true
       }
     }
@@ -4521,8 +4520,7 @@ pub class Checker {
         fail(expr.loc, "self is not available in a type-level function")
         return t_int()
       }
-      if st = self.self_ty {
-      } else {
+      if self.self_ty.is_nil() {
         if existing = lookup("self") {
           return existing
         }
@@ -5622,10 +5620,10 @@ pub class Checker {
         if r.kind != ex_name || r.ident != "gc" {
           return false
         }
-        if found = lookup("gc") {
+        if lookup("gc").is_some() {
           return false
         }
-        if f = implicit_field("gc") {
+        if implicit_field("gc").is_some() {
           return false
         }
         return true
@@ -6534,8 +6532,7 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name {
-      if found = lookup(recv.ident) {
-      } else {
+      if lookup(recv.ident).is_nil() {
         if !(recv.type_args.size > 0) {
           if recv.ident == "gc" && imported_by(self.current_module, "std.gc") {
             // A field named gc beside `import std.gc`: neither wins.
@@ -6600,14 +6597,12 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
-      if found = lookup(recv.ident) {
-      } else {
+      if lookup(recv.ident).is_nil() {
         return check_from_c(expr, recv.ident)
       }
     }
     if recv.kind == ex_name && recv.ident == "Float64" && expr.callee == "from_bits" {
-      if found = lookup(recv.ident) {
-      } else {
+      if lookup(recv.ident).is_nil() {
         // `Float64.from_bits(u)`: the float whose 64 bits are u.
         if expr.args.size != 1 {
           fail(expr.loc, "Float64.from_bits takes one UInt64")
@@ -6763,8 +6758,7 @@ pub class Checker {
       return check_hasher_method(expr)
     }
     if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class()) && !self.user_op(object, "equals") {
-      if bl = expr.block {
-      } else {
+      if expr.block.is_nil() {
         return check_equals_call(expr, object)
       }
     }
@@ -6788,8 +6782,7 @@ pub class Checker {
       // lowering; every other name is a method (the ones every enum
       // has, enums.av, and the enum's own).
       if expr.callee == "to_i" && expr.args.size == 0 {
-        if b = expr.block {
-        } else {
+        if expr.block.is_nil() {
           expr.method_call = true
           return t_int()
         }
