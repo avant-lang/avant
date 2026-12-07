@@ -1120,6 +1120,12 @@ pub fn (checker_self: Checker) check_consumes(body: Array(Stmt)) {
       }
       w.verb = "recover"
     }
+    if call.callee == "send" || call.callee == "try_send" {
+      if r = call.receiver, rt = r.ty {
+        w.ctor = rt.show()
+      }
+      w.verb = call.callee
+    }
     w.push()
     for st in body {
       checker_self.guard_stmt(w, st)
@@ -1247,7 +1253,27 @@ pub fn (checker_self: Checker) check_send(expr: Expr) {
       return
     }
     if !checker_self.send_crosses(t) {
-      checker_self.fail(arg.loc, "sync.Channel.send: a ${t.show()} cannot cross to another task: a mutable object reaches another task only inside a Mutex; send plain values, or a sync.Mutex(${t.show()}) shared by both tasks")
+      if t.is_class() {
+        if f = checker_self.current_fn {
+          if arg.kind == ex_name && !arg.implicit_field {
+            checker_self.consumes.push(expr)
+            checker_self.consume_names.push(arg.ident)
+            checker_self.consume_tys.push(t)
+            checker_self.consume_locs.push(arg.loc)
+            checker_self.guarded.push(t)
+            checker_self.guarded_at.push(arg.loc)
+            checker_self.guarded_by.push("Channel.send")
+            return
+          }
+          if checker_self.guard_fresh(arg) {
+            checker_self.guarded.push(t)
+            checker_self.guarded_at.push(arg.loc)
+            checker_self.guarded_by.push("Channel.send")
+            return
+          }
+        }
+      }
+      checker_self.fail(arg.loc, "sync.Channel.send: a ${t.show()} cannot cross to another task: a mutable object reaches another task only inside a Mutex; send plain values, a freshly constructed class instance (or consumed local), or a sync.Mutex(${t.show()}) shared by both tasks")
       return
     }
     checker_self.note_handles(t, arg.loc, "sync.Channel.send cannot send this ${t.show()}")

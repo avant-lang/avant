@@ -3639,7 +3639,7 @@ fn main {
 
 ### Spawn
 
-`spawn { ... }` runs the block as a task and returns a `JoinHandle(T)` at once, `T` the block's value: any type, `Void` for a block that ends with a statement or a call that gives nothing. `.join` waits and gives a `T | TaskError`: the block's value or the trap that ended the task ([When a task traps](#when-a-task-traps)), read like any failure (`??`, `?`, an if-assign, `else e`); a second join gives the same. Handles are ordinary values: an array of them waits for many.
+`spawn { ... }` runs the block as a task and returns a `JoinHandle(T)` (also spelled `sync.Task(T)` when `std.sync` is imported) at once, `T` the block's value: any type, `Void` for a block that ends with a statement or a call that gives nothing. `.join` waits and gives a `T | TaskError`: the block's value or the trap that ended the task ([When a task traps](#when-a-task-traps)), read like any failure (`??`, `?`, an if-assign, `else e`); a second join gives the same. Handles are ordinary values: an array of them waits for many.
 
 ```avant
 fn work(id: Int): Int {
@@ -3996,8 +3996,9 @@ fn main {
 
 - **`gc.hold { ... }`** is a statement: this thread starts no collection during the block; one that falls due inside runs when the block ends. A hold whose own allocations pass `AVANT_HEAP_MAX_MB` stops the program with `heap limit in a gc.hold block: its own allocations passed AVANT_HEAP_MAX_MB (in MODULE/FUNCTION)`. The hold ends on every way out (the block's end, `return`, `break`, `continue`, a `?` that returns); holds nest as one. Other threads still collect, so a hold never makes another thread wait.
 - **`gc.collect()`** is a complete collection: when it returns, every object nothing reaches is freed, however young or old. It is a young collection, cheap, when the collector can prove no old object died since its last full collection (no reference to an old object was removed from an object or a local, and nothing became old), otherwise a full one, tracing everything alive. Inside a hold it runs when the hold ends; with `AVANT_NURSERY=0` or more than one thread it is always full.
+- **`gc.finalize(obj, () { ... })`** and **`gc.unfinalize(obj)`** provide an opt-in leak-prevention safety net for C-backed handles: `gc.finalize` registers a `fn(): Void` cleanup closure on a class instance `obj` that runs outside the stop-the-world pause after `obj` becomes unreachable and is collected (capture only the raw C handle/ID, never `obj` itself); call `gc.unfinalize(obj)` in `.close()` so explicit cleanup never runs twice.
 - Put the end of a hold where the structure is dead, and `gc.collect()` where it dies.
-- `gc` names these two forms in a module that imports `std.gc`, unless a local or a field takes the name; without the import, `gc.hold` is an error. Under `AVANT_GC_STRESS=1` a hold is inactive, so a stress run checks the code inside it like any other.
+- `gc` names these forms in a module that imports `std.gc`, unless a local or a field takes the name; without the import, `gc.hold` is an error. Under `AVANT_GC_STRESS=1` a hold is inactive, so a stress run checks the code inside it like any other.
 
 ### Collector settings
 
@@ -4792,6 +4793,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
+| `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`) | GC-safe scoped `(argc, const char **, const size_t *)` C argv projection |
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
@@ -4802,8 +4804,8 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.random`](#stdrandom) | `random.Random.new(seed)`, the generator `shuffle` takes; `random.bytes(n)`, the system's entropy | the kernel's `getrandom` |
 | [`std.fs`](#files-and-directories) | `fs.read`, `fs.write`, `fs.open`, `fs.walk` and the rest of the file system | the C library |
 | [`std.process`](#processes-and-environment) | `process.args()`, `process.env(name)`, `process.run`, `process.output` | the C library |
-| `std.sync` | `Channel`, `Mutex`, `Callback`, `pool_size`, `set_pool_size` | the runtime's tasks ([Concurrency](#concurrency)) |
-| `std.gc` | `gc.hold { }`, `gc.collect()` | the collector ([Collection hints](#collection-hints)) |
+| `std.sync` | `Channel`, `Mutex`, `Semaphore`, `WaitGroup`, `Callback`, `Task(T)`, `pool_size`, `set_pool_size` | the runtime's tasks ([Concurrency](#concurrency)); `Channel.send` / `try_send` also support ownership-transferring moves of freshly constructed or consumed local class instances |
+| `std.gc` | `gc.hold { }`, `gc.collect()`, `gc.finalize(obj, fn)`, `gc.unfinalize(obj)` | the collector ([Collection hints](#collection-hints)) |
 | `std.testing` | `Test`, the checks of a test file | — ([Testing](#testing)) |
 
 The libraries are compiled into the runtime, nothing to install; their speed is theirs ([Reading these numbers](BENCHMARKS.md#reading-these-numbers)). A module's file is its import name: `std.regex` is `lib/std/regex.av`. A failure is an error value (`json.Json.parse` returns `Json | JsonError`); a call that allocates its result usually has an `_into(buf)` twin writing into your `Buf`.
@@ -6151,7 +6153,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.64.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.65.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6159,7 +6161,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **82.018** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| Avant | **82.429** | 26.7 MB | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 1.68× | 0.86× | 2.14× |
 | C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.77× |
 | Rust | 137.709 | 29.3 MB | 1.68× | 1.10× | 1.71× |
@@ -6170,7 +6172,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 349,626 | 3.8 MB | **4,170,741** | 4.2 MB |
+| Avant (`std.http`) | 345,780 | 3.8 MB | **4,168,759** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6183,7 +6185,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 79,365 | 5.0 MB |
+| Avant (`std.http`) | 80,251 | 4.9 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6191,11 +6193,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.64.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.65.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 3 runs (7 for reference rows), the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.8** | 5.08 | 237 | **0.325** | 17.0 | 34.5 | 139 | 0.551 | 85.9 |
+| Avant | **38.4** | 5.11 | 235 | **0.337** | 16.9 | 34.0 | 139 | 0.551 | 86.2 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |

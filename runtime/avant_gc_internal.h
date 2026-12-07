@@ -2260,6 +2260,11 @@ extern __thread GcThread gc_thread;
     }                                                                    \
   } while (0)
 
+/* Opt-in GC finalizers (runtime/avant_gc_collect.c). */
+void gc_finalizers_visit_roots(void (*fn)(void **slot));
+void gc_finalizers_young_sweep(void);
+int gc_finalizers_active(void);
+
 /* Every runtime-held reference slot of every registered thread (it
  * replaces the callback into avant_hash.c, avant_hash_walk_tls; every
  * thread's, since the safepoint handshake stops the others: before it,
@@ -2280,6 +2285,7 @@ static inline void gc_each_runtime_root(void (*fn)(void **slot)) {
       fn(gc_thread.roots[i]);
     }
   }
+  gc_finalizers_visit_roots(fn);
 }
 
 /* avant_gc_heap.c */

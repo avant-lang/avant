@@ -159,7 +159,18 @@ fn compile_stage(log: String, status: Int): String {
 // (every body's own trap line is printed, and compared, already).
 fn sorted_lines(s: String): String {
   ls: Array(String) = []
+  in_bt = false
   for l in s.split("\n") {
+    if l == "  backtrace:" {
+      in_bt = true
+      continue
+    }
+    if in_bt {
+      if l.starts_with("    #") {
+        continue
+      }
+      in_bt = false
+    }
     if l.size > 0 {
       if l.contains(".parallel: ") {
         if at = l.index_of("; the first: ") {

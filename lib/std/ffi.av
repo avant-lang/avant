@@ -1,0 +1,67 @@
+// Standard FFI helpers for safe C interop.
+//
+// `with_c_argv` projects an `Array(String)` into a single contiguous C buffer
+// carrying `argc`, `const char **argv` (each element NUL-terminated), and
+// `const size_t *lens` (for binary-safe C APIs such as `valkeyCommandArgv`).
+// Because the bytes live in C memory for the duration of the block, the
+// pointers remain valid across `blocking` FFI calls even while the GC runs.
+
+lib avant_ffi_rt {
+  fun avant_ffi_argv_new(count: Int, total_bytes: Int): Ptr(Void)?
+  fun avant_ffi_argv_set(handle: Ptr(Void), idx: Int, src: String, len: Int, offset: Int)
+  fun avant_ffi_argv_ptrs(handle: Ptr(Void)): Ptr(Ptr(UInt8))
+  fun avant_ffi_argv_lens(handle: Ptr(Void)): Ptr(Int)
+  fun avant_ffi_argv_free(handle: Ptr(Void))
+}
+
+pub class CArgv {
+  raw: Ptr(Void)?
+  pub count: Int
+
+  pub fn initialize(args: Array(String)) {
+    total = 0
+    for s in args {
+      total += s.size + 1
+    }
+    h = avant_ffi_rt.avant_ffi_argv_new(args.size, total)
+    self.raw = h
+    self.count = args.size
+    if p = h {
+      off = 0
+      for i, s in args {
+        avant_ffi_rt.avant_ffi_argv_set(p, i, s, s.size, off)
+        off += s.size + 1
+      }
+    }
+  }
+
+  pub fn ptrs: Ptr(Ptr(UInt8)) {
+    if p = self.raw {
+      return avant_ffi_rt.avant_ffi_argv_ptrs(p)
+    }
+    // Unreachable while alive; trap cleanly if used after free().
+    panic("std.ffi.CArgv.ptrs called after free()")
+  }
+
+  pub fn lens: Ptr(Int) {
+    if p = self.raw {
+      return avant_ffi_rt.avant_ffi_argv_lens(p)
+    }
+    panic("std.ffi.CArgv.lens called after free()")
+  }
+
+  pub fn free {
+    if p = self.raw {
+      self.raw = nil
+      avant_ffi_rt.avant_ffi_argv_free(p)
+    }
+  }
+}
+
+// Projects `args` into a scoped `CArgv` (argc, const char **, const size_t *)
+// and frees the backing C buffer automatically when `f` returns.
+pub fn with_c_argv(args: Array(String), f: fn(CArgv): T): T {
+  argv = CArgv.new(args)
+  defer argv.free()
+  f(argv)
+}

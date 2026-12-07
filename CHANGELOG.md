@@ -1,5 +1,20 @@
 # Avant Language changelog
 
+## 0.65.0 - 2026-12-07
+
+### Added
+
+* `std.ffi` (`lib/std/ffi.av`, `runtime/avant_io.c`): added `ffi.CArgv` and `ffi.with_c_argv(args, (argv) { ... })` to project an `Array(String)` into a single-allocation C arena carrying `(count, ptrs: Ptr(Ptr(UInt8)), lens: Ptr(Int))` with NUL-terminated copies immune to GC movement across `blocking` FFI calls and automatic `defer` cleanup.
+* Opt-in GC finalizers (`lib/std/gc.av`, `runtime/avant_gc_collect.c`, `runtime/avant_gc_sticky.c`, `runtime/avant_gc_internal.h`, `runtime/avant_rt.exports`, `compiler/checker/visibility.av`, `compiler/mir/lower_union.av`, `compiler/mir/runtime.av`): added `gc.finalize(obj, () { ... })` and `gc.unfinalize(obj)` as a zero-overhead-when-unused leak-prevention safety net for C-backed handles; closure environments are traced through `gc_each_runtime_root`, defrag-forwarded safely, and dead-object cleanups execute outside the stop-the-world pause after `gc_resume_world()`.
+* Ownership-transferring `Channel.send` / `try_send` and `sync.Task(T)` (`compiler/checker/guard.av`, `compiler/resolve.av`): `sync.Channel.send` and `try_send` now accept freshly constructed mutable class instances or consumed local class variables (including C-handle wrapper classes) while enforcing no use-after-send; added `sync.Task(T)` as an alias for `JoinHandle(T)`.
+* Regression test suite (`tests/cases/test_ffi_gc_concurrency.av`, 27 checks) covering `ffi.with_c_argv`, `gc.finalize` / `gc.unfinalize`, ownership-transferring `Channel.send` of C-handle classes, `sync.Task(T)` / `sync.Task(Void)`, and compile-time refusals.
+
+### Changed
+
+* Updated `README.md` to document `std.ffi`, `gc.finalize` / `gc.unfinalize`, ownership-transferring `Channel.send`, `sync.Task(T)`, and `v0.65.0` benchmarks.
+* Release benchmarks: LangArena 50/50 (3-round median) **82.429 s** (34/50 wins, 0.90× median vs. best non-Avant, 26.70 MB avg peak RSS, 12.015 s total compile time), HTTP Method B **4,168,759 req/s**, HTTP Method A8 **345,780 req/s**, WebSocket **80,251 msg/s**, Valk GC whole process **0.551 s** (86.2 MB peak RSS; `--cpu=v3` **0.549 s**), `std.sqlite` **351 ms**, `std.tls` **1,109 ms**, Second Half 53 tasks **100.097 s** — zero material regressions vs. `v0.64.0`.
+* The compiler is built from v0.64.0
+
 ## 0.64.0 - 2026-12-07
 
 ### Added

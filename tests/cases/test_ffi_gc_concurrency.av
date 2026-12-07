@@ -1,0 +1,183 @@
+import std.testing
+import std.ffi
+import std.gc
+import std.sync
+import std.fs
+
+lib libc_test {
+  fun malloc(n: Int): Ptr(Void)?
+  fun free(p: Ptr(Void))
+  fun strlen(s: Ptr(UInt8)): Int
+}
+
+class FinalizedBox {
+  pub id: Int
+  pub raw: Ptr(Void)?
+
+  pub fn initialize(id: Int, on_drop: fn(Int)) {
+    self.id = id
+    p = libc_test.malloc(16)
+    self.raw = p
+    saved_id = id
+    gc.finalize(self, () {
+      if ptr = p {
+        libc_test.free(ptr)
+      }
+      on_drop(saved_id)
+    })
+  }
+
+  pub fn close {
+    gc.unfinalize(self)
+    if ptr = self.raw {
+      self.raw = nil
+      libc_test.free(ptr)
+    }
+  }
+}
+
+class OwnedHandle {
+  pub label: String
+  pub value: Int
+  raw: Ptr(Void)?
+
+  pub fn initialize(self.label, self.value) {
+    self.raw = libc_test.malloc(8)
+  }
+
+  pub fn bump(delta: Int): Int {
+    self.value += delta
+    self.value
+  }
+
+  pub fn close {
+    if p = self.raw {
+      self.raw = nil
+      libc_test.free(p)
+    }
+  }
+}
+
+fn make_dropped_box(id: Int, on_drop: fn(Int)) {
+  b = FinalizedBox.new(id, on_drop)
+  // b becomes unreachable on return
+  _ = b.id
+}
+
+fn make_closed_box(id: Int, on_drop: fn(Int)) {
+  b = FinalizedBox.new(id, on_drop)
+  b.close()
+}
+
+fn spawn_task(x: Int): sync.Task(Int) {
+  spawn { x * 3 }
+}
+
+fn spawn_void_task(ch: sync.Channel(Int)): sync.Task(Void) {
+  spawn {
+    _ = ch.send(77)
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("ffi-with-c-argv", () {
+    args = ["SET", "my:key", "hello world", ""]
+    total = ffi.with_c_argv(args, (argv: ffi.CArgv): Int {
+      t.check_eq(argv.count, 4, "CArgv count")
+      ptrs = argv.ptrs()
+      lens = argv.lens()
+      t.check_eq(lens[0], 3, "argv lens[0]")
+      t.check_eq(lens[1], 6, "argv lens[1]")
+      t.check_eq(lens[2], 11, "argv lens[2]")
+      t.check_eq(lens[3], 0, "argv lens[3] empty string")
+      t.check_eq(libc_test.strlen(ptrs[0]), 3, "argv[0] NUL-terminated")
+      t.check_eq(libc_test.strlen(ptrs[2]), 11, "argv[2] NUL-terminated")
+      t.check_eq(String.from_c(ptrs[0], lens[0]), "SET", "argv[0] content")
+      t.check_eq(String.from_c(ptrs[1], lens[1]), "my:key", "argv[1] content")
+      t.check_eq(String.from_c(ptrs[2], lens[2]), "hello world", "argv[2] content")
+      t.check_eq(String.from_c(ptrs[3], lens[3]), "", "argv[3] empty content")
+      lens[0] + lens[1] + lens[2] + lens[3]
+    })
+    t.check_eq(total, 20, "with_c_argv return value")
+
+    // Empty array
+    empty: Array(String) = []
+    empty_n = ffi.with_c_argv(empty, (argv: ffi.CArgv): Int {
+      argv.count
+    })
+    t.check_eq(empty_n, 0, "with_c_argv empty array")
+    nil
+  })
+
+  t.test("gc-finalize-and-unfinalize", () {
+    dropped: Array(Int) = []
+    on_drop = (id: Int) { dropped.push(id) }
+
+    make_dropped_box(10, on_drop)
+    make_closed_box(20, on_drop)
+    kept = FinalizedBox.new(30, on_drop)
+
+    gc.collect()
+    gc.collect()
+
+    t.check(dropped.has(10), "unreachable object finalizer ran")
+    t.check(!dropped.has(20), "unfinalized (closed) object finalizer did not run")
+    t.check(!dropped.has(30), "live object finalizer did not run")
+    t.check_eq(kept.id, 30, "kept object still alive")
+    kept.close()
+    gc.collect()
+    t.check(!dropped.has(30), "closed kept object did not run finalizer")
+    nil
+  })
+
+  t.test("channel-move-owned-class-and-task-alias", () {
+    ch = sync.Channel(OwnedHandle).new(4)
+
+    // 1. Fresh constructor moved directly into Channel.send
+    t.check(ch.send(OwnedHandle.new("direct", 10)), "Channel.send fresh class")
+
+    // 2. Consumed local variable moved into Channel.send
+    h = OwnedHandle.new("moved", 20)
+    t.check(ch.send(h), "Channel.send consumed local class")
+    ch.close()
+
+    worker: sync.Task(Int) = spawn {
+      sum = 0
+      while item = ch.recv() {
+        sum += item.bump(5)
+        item.close()
+      }
+      sum
+    }
+    t.check_eq(worker.join() ?? 0, 40, "worker received and mutated moved handles")
+
+    // 3. sync.Task(T) and sync.Task(Void) helper functions
+    t1 = spawn_task(14)
+    t.check_eq(t1.join() ?? 0, 42, "sync.Task(Int) join")
+
+    ch2 = sync.Channel(Int).new(1)
+    tv = spawn_void_task(ch2)
+    t.check_void_ok(tv.join(), "sync.Task(Void) join ok")
+    t.check_eq(ch2.recv() ?? 0, 77, "sync.Task(Void) join")
+    nil
+  })
+
+  t.test("refusals-gc-and-channel-move", () {
+    dir = t.temp_dir()
+    cases = [
+      ["gc_non_class.av", "import std.gc\nfn main {\n  gc.finalize(42, () {})\n}\n", "must be a class instance"],
+      ["gc_bad_fn.av", "import std.gc\nclass A { pub x: Int = 0 }\nfn main {\n  a = A.new()\n  gc.finalize(a, 123)\n}\n", "expected fn(): Void"],
+      ["ch_use_after_send.av", "import std.sync\nclass Box { pub n: Int = 1 }\nfn main {\n  ch = sync.Channel(Box).new(2)\n  b = Box.new()\n  _ = ch.send(b)\n  puts(b.n)\n}\n", "was consumed by"],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  t.finish()
+}

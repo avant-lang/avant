@@ -34,6 +34,193 @@ uint64_t avant_young_bytes;
 
 uint64_t avant_nursery_held;
 
+/* Opt-in GC finalizers for C-backed handles (std.gc.finalize / unfinalize).
+ * Zero overhead when unused (single NULL check). Active entries watch `obj`
+ * weakly while rooting `env` through gc_each_runtime_root. Dead entries are
+ * queued during STW and executed AFTER gc_resume_world() so cleanup code can
+ * safely invoke C destructors or allocate without re-entering STW. */
+typedef struct GcFinalizer {
+  void *obj;
+  void *code;
+  void *env;
+  struct GcFinalizer *next;
+} GcFinalizer;
+
+static pthread_mutex_t gc_fin_mu = PTHREAD_MUTEX_INITIALIZER;
+static GcFinalizer *gc_fin_head = NULL;
+static GcFinalizer *gc_fin_pending = NULL;
+static GcFinalizer *gc_fin_running = NULL;
+
+int gc_finalizers_active(void) {
+  return gc_fin_head != NULL;
+}
+
+void gc_finalizers_visit_roots(void (*fn)(void **slot)) {
+  GcFinalizer *f;
+  if (!gc_fin_head && !gc_fin_pending && !gc_fin_running) {
+    return;
+  }
+  for (f = gc_fin_head; f; f = f->next) {
+    if (f->env) {
+      fn(&f->env);
+    }
+  }
+  for (f = gc_fin_pending; f; f = f->next) {
+    if (f->env) {
+      fn(&f->env);
+    }
+  }
+  for (f = gc_fin_running; f; f = f->next) {
+    if (f->env) {
+      fn(&f->env);
+    }
+  }
+}
+
+void gc_finalizers_young_sweep(void) {
+  GcFinalizer **pp;
+  if (!gc_fin_head) {
+    return;
+  }
+  pp = &gc_fin_head;
+  while (*pp) {
+    GcFinalizer *f = *pp;
+    if (avant_is_young(f->obj)) {
+      AvantHeader *h = avant_header(f->obj);
+      if (h->flags & AVANT_FLAG_FORWARDED) {
+        f->obj = gc_forward_of(h);
+        pp = &f->next;
+      } else if (h->flags & AVANT_FLAG_MARKED) {
+        pp = &f->next;
+      } else {
+        *pp = f->next;
+        f->obj = NULL;
+        f->next = gc_fin_pending;
+        gc_fin_pending = f;
+      }
+    } else {
+      pp = &f->next;
+    }
+  }
+}
+
+static void gc_finalizers_full_sweep(void) {
+  GcFinalizer **pp;
+  if (!gc_fin_head) {
+    return;
+  }
+  pp = &gc_fin_head;
+  while (*pp) {
+    GcFinalizer *f = *pp;
+    AvantHeader *h = avant_header(f->obj);
+    if (!full_marked(h)) {
+      *pp = f->next;
+      f->obj = NULL;
+      f->next = gc_fin_pending;
+      gc_fin_pending = f;
+    } else {
+      pp = &f->next;
+    }
+  }
+}
+
+static void gc_finalizers_forward(void) {
+  GcFinalizer *f;
+  if (!gc_fin_head) {
+    return;
+  }
+  for (f = gc_fin_head; f; f = f->next) {
+    AvantHeader *h = avant_header(f->obj);
+    if (h->flags & AVANT_FLAG_FORWARDED) {
+      f->obj = gc_forward_of(h);
+    }
+  }
+}
+
+static void gc_finalizers_run_pending(void) {
+  for (;;) {
+    GcFinalizer *f;
+    pthread_mutex_lock(&gc_fin_mu);
+    f = gc_fin_pending;
+    if (!f) {
+      pthread_mutex_unlock(&gc_fin_mu);
+      return;
+    }
+    gc_fin_pending = f->next;
+    f->next = gc_fin_running;
+    gc_fin_running = f;
+    pthread_mutex_unlock(&gc_fin_mu);
+
+    if (f->code) {
+      ((void (*)(void *))f->code)(f->env);
+    }
+
+    pthread_mutex_lock(&gc_fin_mu);
+    {
+      GcFinalizer **pp = &gc_fin_running;
+      while (*pp) {
+        if (*pp == f) {
+          *pp = f->next;
+          break;
+        }
+        pp = &(*pp)->next;
+      }
+    }
+    pthread_mutex_unlock(&gc_fin_mu);
+    free(f);
+  }
+}
+
+void avant_gc_finalizer_add(void *obj, void *code, void *env) {
+  GcFinalizer *f;
+  if (!obj || !code || !avant_is_heap(obj)) {
+    return;
+  }
+  pthread_mutex_lock(&gc_fin_mu);
+  for (f = gc_fin_head; f; f = f->next) {
+    if (f->obj == obj) {
+      f->code = code;
+      f->env = env;
+      pthread_mutex_unlock(&gc_fin_mu);
+      return;
+    }
+  }
+  f = (GcFinalizer *)malloc(sizeof(GcFinalizer));
+  if (f) {
+    f->obj = obj;
+    f->code = code;
+    f->env = env;
+    f->next = gc_fin_head;
+    gc_fin_head = f;
+  }
+  pthread_mutex_unlock(&gc_fin_mu);
+}
+
+void avant_gc_finalizer_remove(void *obj) {
+  GcFinalizer **pp;
+  if (!obj) {
+    return;
+  }
+  pthread_mutex_lock(&gc_fin_mu);
+  pp = &gc_fin_head;
+  while (*pp) {
+    if ((*pp)->obj == obj) {
+      GcFinalizer *dead = *pp;
+      *pp = dead->next;
+      pthread_mutex_unlock(&gc_fin_mu);
+      if (dead->env && avant_is_heap(dead->env)) {
+        gc_lock(&gc_heap.world);
+        gc_proof_break(PROOF_REF_LOST);
+        pthread_mutex_unlock(&gc_heap.world);
+      }
+      free(dead);
+      return;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_mutex_unlock(&gc_fin_mu);
+}
+
 /* Young sizing.
  * The young budget starts at YOUNG_BYTES_DEFAULT (4 MiB; 8 MiB once) and
  * adapts within [floor, YOUNG_BYTES_CAP]
@@ -802,6 +989,7 @@ static void gc_collect_full_phase(GcWhy why, int allow_move) {
     }
   }
   gc_lazy_build_live();
+  gc_finalizers_full_sweep();
   if (gc_heap.set.verify) {
     gc_verify_poison_strings(1);
     gc_verify_starts_end();
@@ -825,6 +1013,7 @@ static void gc_collect_full_phase(GcWhy why, int allow_move) {
   if (allow_move && gc_heap.set.defrag && !gc_heap.sticky) {
     gc_defrag_evacuate(live_lines_this);
     gc_proof_anchors_forward();
+    gc_finalizers_forward();
   }
   if (gc_heap.set.verify && gc_heap.def_release.n) {
     gc_verify_defrag();
@@ -942,6 +1131,12 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
   if (resume) {
     gc_resume_world();
   }
+  if (gc_fin_pending) {
+    pthread_mutex_unlock(&gc_heap.world);
+    gc_finalizers_run_pending();
+    gc_lock(&gc_heap.world);
+    gc_proof_break(PROOF_REF_LOST);
+  }
 }
 
 void gc_collect(GcKind kind, int allow_move, GcWhy why) {
@@ -970,7 +1165,8 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
   gc_thread.collecting = 1;
   avant_g_stats.collections++;
   gc_rem_merge_all();
-  if (full && allow_move && gc_decide_proof(why, &full, &complete, &proof)) {
+  if (full && allow_move && !(why == GC_WHY_EXPLICIT && gc_finalizers_active()) &&
+      gc_decide_proof(why, &full, &complete, &proof)) {
     avant_g_stats.collections--;
     gc_thread.collecting = 0;
     if (resume) {

@@ -201,7 +201,12 @@ if [ "${1:-}" = --one ]; then
     [ "$rc" = "$want" ] || why="status $rc, golden $want"
     cmp -s "$d/out" "$G/$k.out" || why="$why${why:+, }stdout"
     if [ -f "$G/$k.err" ]; then
-      cmp -s "$d/err" "$G/$k.err" || why="$why${why:+, }stderr"
+      awk '
+        /^  backtrace:$/ { in_bt = 1; next }
+        in_bt && /^    #/ { next }
+        { in_bt = 0; print }
+      ' "$d/err" > "$d/err.norm"
+      cmp -s "$d/err.norm" "$G/$k.err" || why="$why${why:+, }stderr"
     else
       [ -s "$d/err" ] && why="$why${why:+, }stderr"
     fi

@@ -1426,6 +1426,27 @@ pub fn (lw: MirLower) io_builtin(e: Expr, c: String): MOperand? {
   if c == "#env_get" && e.args.size == 1 {
     return lw.lower_opt_cstr(e, "avant_env_get")
   }
+  if c == "#gc.finalize" && e.args.size == 2 {
+    obj_op = lw.lower_expr(e.args[0])
+    fn_op = lw.lower_expr(e.args[1])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    fn_loc = b.temp(lw.ety(e.args[1]))
+    b.assign(b.pl(fn_loc), b.rv_use(fn_op))
+    env_op = lw.tmp(mt_ref, b.rv_use(b.copy(b.field(b.pl(fn_loc), 0))))
+    code_op = lw.tmp(mt_ptr, b.rv_use(b.copy(b.field(b.pl(fn_loc), 1))))
+    return lw.call_to(mt_void, "avant_gc_finalizer_add", [obj_op, code_op, env_op])
+  }
+  if c == "#gc.unfinalize" && e.args.size == 1 {
+    obj_op = lw.lower_expr(e.args[0])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    return lw.call_to(mt_void, "avant_gc_finalizer_remove", [obj_op])
+  }
   f = ""
   if c == "#gc.collect" && e.args.size == 0 {
     // std.gc's `gc.collect()` (checker/visibility.av check_gc_call): the
