@@ -1,0 +1,253 @@
+// MIR mutant schemata pass for `avant test --mutate`.
+//
+// When AVANT_MUTATE_MAP is set, instruments eligible comparison and arithmetic
+// operations in target functions with a runtime switch on `avant_mutant_id()`
+// (read once from AVANT_MUTANT_ID at startup). Each mutant executes only when
+// its ID is active (via a small conditional diamond), so inactive mutants never
+// trap or affect baseline execution, and one single compilation tests every
+// mutant in the file.
+
+import mir.ir
+import mir.types
+import std.fs
+
+class MutantSite {
+  pub id: Int
+  pub file: String
+  pub line: Int
+  pub col: Int
+  pub func_name: String
+  pub desc: String
+
+  fn initialize(self.id, self.file, self.line, self.col, self.func_name, self.desc) {
+  }
+}
+
+fn mutant_op_for(kind: Int, op: Int): Int {
+  if kind == mrk_cmp {
+    switch op {
+      case mop_eq { return mop_ne }
+      case mop_ne { return mop_eq }
+      case mop_lt { return mop_le }
+      case mop_le { return mop_lt }
+      case mop_gt { return mop_ge }
+      case mop_ge { return mop_gt }
+      else { return 0 }
+    }
+  }
+  if kind == mrk_binary || kind == mrk_checked {
+    switch op {
+      case mop_add { return mop_sub }
+      case mop_sub { return mop_add }
+      case mop_mul { return mop_div }
+      case mop_div { return mop_mul }
+      else { return 0 }
+    }
+  }
+  0
+}
+
+fn mutant_op_name(op: Int): String {
+  switch op {
+    case mop_eq { "==" }
+    case mop_ne { "!=" }
+    case mop_lt { "<" }
+    case mop_le { "<=" }
+    case mop_gt { ">" }
+    case mop_ge { ">=" }
+    case mop_add { "+" }
+    case mop_sub { "-" }
+    case mop_mul { "*" }
+    case mop_div { "/" }
+    else { "?" }
+  }
+}
+
+fn mutant_file_eligible(file: String, filter: String): Bool {
+  if file.size == 0 || file.starts_with("<") {
+    return false
+  }
+  if file.contains("/lib/std/testing.av") || file.ends_with("std/testing.av") {
+    return false
+  }
+  if filter.size > 0 {
+    for pat in filter.split(":") {
+      if pat.size > 0 && file.contains(pat) {
+        return true
+      }
+    }
+    return false
+  }
+  // By default, mutate project/library source files and skip test files.
+  if file.contains("/tests/") || file.starts_with("tests/") {
+    return false
+  }
+  true
+}
+
+fn clone_rvalue_with_op(rv: MRvalue, new_op: Int): MRvalue {
+  r = MRvalue.new(rv.kind)
+  r.op = new_op
+  r.ty = rv.ty
+  r.a = rv.a
+  r.b = rv.b
+  r.place = rv.place
+  for o in rv.ops {
+    r.ops.push(o)
+  }
+  r
+}
+
+fn op_copy_local(loc: Int): MOperand {
+  o = MOperand.new(mok_copy, 0)
+  o.place = MPlace.new(loc)
+  o
+}
+
+fn op_const_i32(v: Int): MOperand {
+  o = MOperand.new(mok_int, mt_i32)
+  o.ival = v
+  o
+}
+
+fn mutate_func(m: MModule, f: MFunc, filter: String, sites: Array(MutantSite)) {
+  if f.symbol == "main" || f.symbol.ends_with("/main") || f.symbol.starts_with("__avant_") || f.blocks.size == 0 {
+    return
+  }
+  fidx = f.loc.file()
+  file = if fidx >= 0 && fidx < m.files.size { m.files[fidx] } else { "" }
+  if !mutant_file_eligible(file, filter) {
+    return
+  }
+  // Snapshot initial block count; newly created b_join blocks are scanned too
+  // via the while loop, while b_mut/b_orig have 1 statement and are skipped.
+  skip: Hash(Int, Bool) = Hash(Int, Bool).new()
+  bi = 0
+  while bi < f.blocks.size {
+    if skip.has(bi) {
+      bi += 1
+      continue
+    }
+    bb = f.blocks[bi]
+    mut_at = -1
+    mut_op = 0
+    for si, st in bb.stmts {
+      if st.kind == msk_assign {
+        if rv = st.rv {
+          cand = mutant_op_for(rv.kind, rv.op)
+          if cand > 0 && st.loc.line() > 0 {
+            mut_at = si
+            mut_op = cand
+            break
+          }
+        }
+      }
+    }
+    if mut_at < 0 {
+      bi += 1
+      continue
+    }
+    orig_st = bb.stmts[mut_at]
+    orig_rv = orig_st.rv ?? break
+    id = sites.size + 1
+    sfidx = orig_st.loc.file()
+    sfile = if sfidx >= 0 && sfidx < m.files.size { m.files[sfidx] } else { file }
+    desc = "${mutant_op_name(orig_rv.op)} -> ${mutant_op_name(mut_op)}"
+    sites.push(MutantSite.new(id, sfile, orig_st.loc.line(), orig_st.loc.col(), f.symbol, desc))
+
+    // Allocate locals for `avant_mutant_id() == id`.
+    mid_loc = f.locals.size
+    f.locals.push(MLocal.new(mt_i32, "__mut_id_${id}"))
+
+    cond_loc = f.locals.size
+    f.locals.push(MLocal.new(mt_bool, "__mut_eq_${id}"))
+
+    // Create b_mut, b_orig, b_join.
+    b_mut_id = f.blocks.size
+    b_mut = MBlock.new(b_mut_id)
+    f.blocks.push(b_mut)
+    skip[b_mut_id] = true
+
+    b_orig_id = f.blocks.size
+    b_orig = MBlock.new(b_orig_id)
+    f.blocks.push(b_orig)
+    skip[b_orig_id] = true
+
+    b_join_id = f.blocks.size
+    b_join = MBlock.new(b_join_id)
+    f.blocks.push(b_join)
+
+    // Move statements after mut_at and original terminator to b_join.
+    j = mut_at + 1
+    while j < bb.stmts.size {
+      b_join.stmts.push(bb.stmts[j])
+      j += 1
+    }
+    b_join.term = bb.term
+
+    // Truncate bb to statements before mut_at.
+    prefix: Array(MStmt) = []
+    k = 0
+    while k < mut_at {
+      prefix.push(bb.stmts[k])
+      k += 1
+    }
+    bb.stmts = prefix
+
+    // Append `mid = avant_mutant_id()` and `cond = (mid == id)` to bb.
+    call_st = MStmt.new(msk_call, orig_st.loc)
+    call_st.dest = mid_loc
+    call_st.callee = "avant_mutant_id"
+    call_st.collects = false
+    bb.stmts.push(call_st)
+
+    cmp_rv = MRvalue.new(mrk_cmp)
+    cmp_rv.op = mop_eq
+    cmp_rv.a = op_copy_local(mid_loc)
+    cmp_rv.b = op_const_i32(id)
+    cmp_st = MStmt.new(msk_assign, orig_st.loc)
+    cmp_st.place = MPlace.new(cond_loc)
+    cmp_st.rv = cmp_rv
+    bb.stmts.push(cmp_st)
+
+    br = MTerm.new(mtk_branch, orig_st.loc)
+    br.cond = op_copy_local(cond_loc)
+    br.targets.push(b_mut_id)
+    br.targets.push(b_orig_id)
+    bb.term = br
+
+    // Populate b_orig with the original assignment -> goto b_join.
+    b_orig.stmts.push(orig_st)
+    g1 = MTerm.new(mtk_goto, orig_st.loc)
+    g1.targets.push(b_join_id)
+    b_orig.term = g1
+
+    // Populate b_mut with the mutated assignment -> goto b_join.
+    mut_st = MStmt.new(msk_assign, orig_st.loc)
+    mut_st.place = orig_st.place
+    mut_st.rv = clone_rvalue_with_op(orig_rv, mut_op)
+    mut_st.fresh = orig_st.fresh
+    b_mut.stmts.push(mut_st)
+    g2 = MTerm.new(mtk_goto, orig_st.loc)
+    g2.targets.push(b_join_id)
+    b_mut.term = g2
+
+    bi += 1
+  }
+}
+
+pub fn mir_mutate_pass(m: MModule, map_path: String, filter: String): Int {
+  if map_path.size == 0 {
+    return 0
+  }
+  sites: Array(MutantSite) = []
+  for f in m.funcs {
+    mutate_func(m, f, filter, sites)
+  }
+  out = Buf.new()
+  for s in sites {
+    out.push_str("${s.id}\t${s.file}\t${s.line}\t${s.col}\t${s.func_name}\t${s.desc}\n")
+  }
+  _ = fs.write(map_path, out.to_s())
+  sites.size
+}

@@ -34,6 +34,7 @@ import mir.loops
 import mir.rows
 import mir.runs
 import mir.heads
+import mir.mutate
 import mir.take
 import mir.upsert
 import mir.reach
@@ -951,6 +952,12 @@ pub fn mir_lower_program(program: Program, symbols: SymbolTable, root_path: Stri
   lw.lower_program()
   if lw.failed() {
     return MirLowered.new(lw.lw_m, lw.lw_err)
+  }
+  if mut_map = process.env("AVANT_MUTATE_MAP"), mut_map.size > 0 {
+    mut_filter = process.env("AVANT_MUTATE_FILTER") ?? ""
+    if mir_mutate_pass(lw.lw_m, mut_map, mut_filter) > 0 {
+      lw.lw_b.extern_rt("avant_mutant_id")
+    }
   }
   errs = mir_verify_errors(lw.lw_m, mst_lowered)
   if errs.size > 0 {

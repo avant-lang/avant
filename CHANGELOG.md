@@ -1,5 +1,18 @@
 # Avant Language changelog
 
+## 0.66.0 - 2026-12-07
+
+### Added
+
+* Official mutation testing CLI `avant test --mutate` (`compiler/mir/mutate.av`, `compiler/mir/lower.av`, `compiler/mir/runtime.av`, `compiler/test_cmd.av`, `compiler/main.av`, `runtime/avant_io.c`): instruments comparison (`==`/`!=`, `<`/`<=`, `>`/`>=`) and arithmetic (`+`/`-`, `*`/`/`) operations in target source files with a MIR mutant schema so each test file compiles once and every mutant is evaluated via `AVANT_MUTANT_ID` at run time without inactive mutants ever trapping. Supports `--mutate-filter PAT`, `--mutate-limit N`, `--mutate-timeout S`, and `--mutate-min PCT`.
+* Regression test suite (`tests/cases/test_mutate_cli.av`, 8 checks) covering 100% mutant kill on a strong test suite, surviving boundary mutant reporting (`> -> >=`), `--mutate-min` threshold enforcement, and `--mutate-limit`.
+
+### Changed
+
+* Updated `README.md` (`Testing` flags table, `Reports`, and `Benchmarks`).
+* Release benchmarks: LangArena 50/50 (3-round median) **82.109 s** (34/50 wins, 0.90× median vs. best non-Avant, 26.70 MB avg peak RSS, 12.036 s total compile time), HTTP Method B **4,233,670 req/s**, HTTP Method A8 **347,201 req/s**, WebSocket **76,483 msg/s**, Valk GC whole process **0.552 s** (85.9 MB peak RSS), `std.sqlite` **353 ms**, `std.tls` **1,054 ms** (1.00× vs. C), Second Half 53 tasks **98.660 s** — zero regressions vs. `v0.65.0`.
+* The compiler is built from v0.65.0.
+
 ## 0.65.0 - 2026-12-07
 
 ### Added
