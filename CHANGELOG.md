@@ -13,7 +13,7 @@
 
 * Updated `README.md` to document `std.ffi`, `gc.finalize` / `gc.unfinalize`, ownership-transferring `Channel.send`, `sync.Task(T)`, and `v0.65.0` benchmarks.
 * Release benchmarks: LangArena 50/50 (3-round median) **82.429 s** (34/50 wins, 0.90× median vs. best non-Avant, 26.70 MB avg peak RSS, 12.015 s total compile time), HTTP Method B **4,168,759 req/s**, HTTP Method A8 **345,780 req/s**, WebSocket **80,251 msg/s**, Valk GC whole process **0.551 s** (86.2 MB peak RSS; `--cpu=v3` **0.549 s**), `std.sqlite` **351 ms**, `std.tls` **1,109 ms**, Second Half 53 tasks **100.097 s** — zero material regressions vs. `v0.64.0`.
-* The compiler is built from v0.64.0.
+* The compiler is built from v0.64.0
 
 ## 0.64.0 - 2026-12-07
 
