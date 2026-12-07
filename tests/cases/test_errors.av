@@ -465,7 +465,7 @@ fn test_errors(c: Checks) {
     expect_err(c, compiler, stamp, "iface-array", "interface Show {\n  fn to_s: String\n}\nfn main {\n  xs: Array(Show) = []\n  puts(1)\n}\n", "is not a value type")
     expect_err(c, compiler, stamp, "iface-bare", "interface Enumerable(T) {\n  fn each(block: fn(T): Nil)\n}\nstruct Vec2: Enumerable {\n  x: Int\n}\nfn main {\n  puts(1)\n}\n", "needs type arguments")
     expect_err(c, compiler, stamp, "iface-free", "interface Eq(T) {\n  fn equals(other: T): Bool\n}\nstruct Vec2: Eq(T) {\n  x: Int\n}\nfn main {\n  puts(1)\n}\n", "unknown type T")
-    expect_err(c, compiler, stamp, "iface-body", "interface Show {\n  fn to_s: String {\n    \"x\"\n  }\n}\nfn main {\n  puts(1)\n}\n", "interface methods have no body")
+    expect_err(c, compiler, stamp, "const-iface-mutable", "const interface Shareable {\n  fn tag: String\n}\nclass MutBox: Shareable {\n  pub n: Int = 0\n  fn tag: String { \"m\" }\n}\nfn main {\n  puts(1)\n}\n", "cannot implement const interface Shareable")
     expect_err(c, compiler, stamp, "iface-dup", "interface Show {\n  fn to_s: String\n}\nstruct Vec2: Show {\n  fn to_s: String { \"v\" }\n}\nVec2: Show\nfn main {\n  puts(1)\n}\n", "already implements")
     expect_err(c, compiler, stamp, "iface-empty", "interface Show() {\n  fn to_s: String\n}\nfn main {\n  puts(1)\n}\n", "type parameter list is empty")
     expect_err(c, compiler, stamp, "iface-builtin", "interface Enumerable(T) {\n  fn each(block: fn(T): Nil)\n}\nArray(Int): Enumerable(Int)\nfn main {\n  puts(1)\n}\n", "cannot opt into")

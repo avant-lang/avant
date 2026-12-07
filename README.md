@@ -2559,7 +2559,7 @@ fn main {
 error[E4000]: postfix ? on Int | ParseError would return ParseError, but the function returns Int; give it a result that includes ParseError, or handle the failure with if-assign or ??
 ```
 
-- `?` returns from a lambda whose result type holds the failure (`(): Int | ParseError { ... }`); it is refused in a `spawn` block and in a lambda given to a builtin (`each`, `parallel`, `sync.Mutex.with`, ...), where it has nowhere to return the failure: a `for` loop's `?` returns from the function.
+- `?` returns from a lambda whose result type holds the failure (`(): Int | ParseError { ... }`); it is refused in a `spawn` block and in a lambda given to a builtin (`each`, `parallel`, `sync.Mutex.with`, ...), where it has nowhere to return the failure: a `for` loop's `?` returns from the function. When the operand holds both `Nil` and one or more `Error` types (such as `AnyData | CodecError` or `String? | CodecError`) and the enclosing result type accepts the `Error` members without `Nil`, `?` propagates only the `Error` members and keeps `Nil` in the success value.
 - These forms are compile errors on a union with no failure (`Int | String`) or only failures (`IoError | ParseError`).
 - An optional error (`ParseError?`) is a `T?`: if-assign and `??` give the error when not `nil`; `?` is refused.
 
@@ -2583,7 +2583,7 @@ fn parse_age(s: String): Int | ParseError {
 
 ### Nothing or a failure
 
-A function with no success value returns `Void | E`: the end of its body or a bare `return` succeeds, `return e` fails; `?` passes the failure up and `f() else e { ... }` reads it (a guard without an assignment).
+A function with no success value returns `Void | E`: the end of its body or a bare `return` succeeds, `return e` or a tail expression of type `E` (or `Void | E`) returns it directly; `?` passes the failure up and `f() else e { ... }` reads it (a guard without an assignment). Generic parameters bounded by `E: Error` also work in `Void | E`.
 
 <!-- check: run id=void_result -->
 ```avant
@@ -3174,7 +3174,7 @@ fn main {
 
 ## Interfaces
 
-An `interface` is a set of method signatures a type opts into by name and a generic function can require: a compile-time contract, not a value (no `Array(Show)`, no vtable).
+An `interface` is a set of method signatures (and optional default method bodies) a type opts into by name and a generic function can require: a compile-time contract, not a value (no `Array(Show)`, no vtable). Declaring `const interface` requires every implementing type to be shareable across tasks (such as a `const class` or a value `struct` of shareable fields).
 
 ```avant
 interface Show {
@@ -3214,7 +3214,7 @@ A struct, a class, or a `Ptr` to a C layout opts in by name, never by merely hav
 
 - On the declaration: `struct Vec2: Show`. Several interfaces join with `+`: `struct Vec2: Show + Eq(Vec2)`.
 - Later, as a top-level line: `Vec2: Show`, or `Box(Int): Show` for one instance of a generic type; `pub` on it makes importers see it.
-- Methods must match the signatures exactly: `Int` is not `Int?`, and a defaulted parameter does not make a shorter signature.
+- Methods must match the signatures exactly: `Int` is not `Int?`, and a defaulted parameter does not make a shorter signature. A method in an `interface` may carry a default body `{ ... }`; an implementing type inherits it unless it defines its own override, and a default body may call other methods on `self`.
 - Builtin types do not opt in (`Array` has no `Show` clause); `Ptr(Point)` can when `Point` is a [C layout](#layouts-and-ptr).
 
 ### Bounds
@@ -3757,7 +3757,7 @@ fn main {
 }
 ```
 
-- **Nothing the lock guards leaves the block.** The guarded value and every reference reached from it (a field, an element, a name bound to one) may be a receiver (`b.items.push(x)`, `b.n += 1`) or an operand with a plain result (`b.n`, `b.items.size`, `"${b}"`), never an argument, a stored value or a captured name. It may be stored only into the guarded value itself (`b.root = b.root.left`) or into a name the block declares (`node = b.head`, a `for` variable over `b.items`), which follows the same rule. A plain or shareable value (a number, `Bool`, `String`, `Bytes`, a `const class`, a shareable `fn`, a struct or optional of those, a `Channel` or `Mutex`) is safe to leave the lock and goes anywhere; the block's value, when used, must be one, a clone (`m.with((h) { h[id].clone() })`: a deep copy no reference from the guarded value reaches, `nil` when the key is absent) or another new object built from such values (`m.with((h) { Summary.new(h.size) })`, `[h.n, h.m]`). To take data out otherwise, push plain values into an array declared before the block (`b.items.each (it) { sizes.push(it.n) }`).
+- **Nothing the lock guards leaves the block.** The guarded value and every reference reached from it (a field, an element, a name bound to one) may be a receiver (`b.items.push(x)`, `b.n += 1`) or an operand with a plain result (`b.n`, `b.items.size`, `"${b}"`), never an argument, a stored value or a captured name. It may be stored only into the guarded value itself (`b.root = b.root.left`) or into a name the block declares (`node = b.head`, a `for` variable over `b.items`), which follows the same rule. A plain or shareable value (a number, `Bool`, `String`, `Bytes`, a `const class` including one with frozen `Array` or `Hash` fields, a shareable `fn`, a struct or optional of those, a `Channel` or `Mutex`) is safe to leave the lock and goes anywhere; the block's value, when used, must be one, a clone (`m.with((h) { h[id].clone() })`: a deep copy no reference from the guarded value reaches, `nil` when the key is absent), a freshly-built local container or object declared inside the block (`out: Array(String) = []; for k in b.keys { out.push(k) }; out`), or another new object built from such values (`m.with((h) { Summary.new(h.size) })`, `[h.n, h.m]`).
 - **What a `Mutex` may guard.** The block may call methods of the guarded class, or of any class it holds (`b.inner.add(c)`), with outside values, under the lock; so `sync.Mutex(T)` is accepted only when no method of `T`, or of any class or struct `T` holds through fields, elements and members, keeps an outside reference or hands out its own:
   - a parameter that can hold a reference is never stored (into a field, an element, a hash, an array by `push`, `insert`, `fill` or `concat`, or a new object), passed to a function or another type's method, or returned; reading it (`self.n == other.n`) and building new values is allowed;
   - `self` and what it reaches are stored only into the object itself (`self.root = self.root.left`, `self.head = Node.new(v, self.head)`) and passed only to those same classes' methods;
@@ -4909,6 +4909,8 @@ fn main {
 | `key(name)`, then `obj`, `arr` or `value(v)` | `name: String`, `v` (below) | the builder | `key` outside an object traps | a member that is itself a container or a value |
 | `end` | — | the builder | `end` with nothing open traps (`avant runtime: json.JsonBuilder.end: nothing open at main.av:4:5`, the program's call) | closes the innermost open object or array |
 | `to_s` | — | `String`: the text | `to_s` with containers open traps (`json.JsonBuilder.to_s: 2 containers still open`) | |
+| `json.write_escaped(buf, s)` | `buf: Buf`, `s: String` | — | — | writes `s` as a JSON-escaped, quoted string directly into `buf` |
+| `json.write_value(buf, v)`, `json.encode_value(v)` | `buf: Buf`, `v: JsonValue` | — / `String` | — | writes a `JsonValue` tree directly into `buf` or returns it as compact JSON text |
 
 `v` is any value `json.encode` writes, written as it writes it ([Typed decode and encode](#stdjson), above): an `Int`, `Float64`, `String` or `Bool`, `nil`, an optional, an `Array`, a `Hash(String, V)`, an enum, a struct or a class by its pub fields, a `Json`, a `JsonValue` (its object's members in their order) or another `JsonBuilder`. Floats use the language's float text (`1.5e-7`, `2.0`); NaN and the infinities have none in JSON, so writing one traps, naming it (`avant runtime: json.encode: nan is not a JSON number; write null or a string for it`). A builder used against its shape traps, saying how (the Errors column).
 
@@ -5769,6 +5771,8 @@ For each file the runner prints its output in source order, then `ok tests/test_
 | `check(cond, name)` | `cond` is true |
 | `check_eq(got, want, name)` | `got == want`, for any type that has `==` and prints ([Equality and order](#equality-and-order), [Printing](#printing)); on failure it prints both under the `FAIL` line |
 | `check_nil(val, name)`, `check_some(val, name)` | `val.is_nil()` or `val.is_some()` on an optional `T?` |
+| `check_ok(val, name)`, `check_err(val, name)` | `val` (`T \| E: Error`) holds its success value or its error |
+| `check_void_ok(val, name)`, `check_void_err(val, name)` | `val` (`Void \| E: Error`) holds `Void` or its error |
 | `fail(name)` | always records a failure with `name` |
 | `golden(path, got)` | the bytes in the file `path` equal `got` ([Golden files](#golden-files)) |
 | `run_golden(program, want)` | the program compiles (with `--debug`), exits 0, and prints exactly the bytes in the file `want` |
@@ -6119,7 +6123,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.61.0 `--release --cpu=v3` on 2026-12-06 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.62.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6127,7 +6131,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **82.250** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| Avant | **82.326** | 26.7 MB | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 1.68× | 0.86× | 2.14× |
 | C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.77× |
 | Rust | 137.709 | 29.3 MB | 1.68× | 1.10× | 1.71× |
@@ -6138,7 +6142,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 346,623 | 3.8 MB | **4,118,036** | 4.2 MB |
+| Avant (`std.http`) | 349,364 | 3.8 MB | **4,137,599** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6151,7 +6155,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 74,063 | 5.0 MB |
+| Avant (`std.http`) | 75,058 | 4.9 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6159,11 +6163,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-06, release 0.61.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.62.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **38.2** | 5.06 | 233 | **0.334** | 17.0 | 34.0 | 139 | 0.548 | 85.9 |
+| Avant | **38.6** | 5.08 | 236 | **0.332** | 17.0 | 34.5 | 139 | 0.552 | 85.9 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |

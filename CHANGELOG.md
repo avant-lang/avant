@@ -1,5 +1,23 @@
 # Avant Language changelog
 
+## 0.62.0 - 2026-12-07
+
+### Added
+
+* Error propagation (`compiler/type.av`, `compiler/checker.av`, `compiler/mir/lower_union.av`): postfix `?` on a union containing both `Nil` and one or more `Error` members (such as `AnyData | CodecError` or `String? | CodecError`) now propagates only the `Error` members and keeps `Nil` in the success value when the enclosing return type accepts the `Error` members without `Nil`.
+* Interfaces (`compiler/ast.av`, `compiler/parser.av`, `compiler/checker/lambda.av`): interface methods may now provide default bodies (`{ ... }`) inherited by implementing types unless overridden, including on generic interfaces and late opt-ins; added `const interface` declarations requiring every implementing type to be shareable across tasks.
+* `sync.Mutex.with` returns (`compiler/checker/spawn.av`, `compiler/checker/guard.av`): `const class` instances holding frozen `Array` or `Hash` fields and freshly-built local containers (`Array`, `Hash`, `Buf`, or newly constructed objects declared inside the `with` block) may now be returned directly from `Mutex.with`.
+* `Void | Error` ergonomics (`compiler/checker.av`, `compiler/resolve.av`): functions returning `Void | E` may now end directly in a tail expression of type `E` or `Void | E` without requiring explicit `return`, and generic parameters bounded by `E: Error` are accepted inside `Void | E`.
+* `std.testing` (`lib/std/testing.av`): added `Test.check_ok(val, name)`, `Test.check_err(val, name)` for `T | E: Error`, and `Test.check_void_ok(val, name)`, `Test.check_void_err(val, name)` for `Void | E: Error`.
+* `std.json` (`lib/std/json.av`): added `json.write_escaped(buf, s)`, `json.write_value(buf, v)`, and `json.encode_value(v)` for streaming JSON string escaping and `JsonValue` serialization.
+* Regression test suite (`tests/cases/test_interfaces_mutex_ergonomics.av`) covering `AnyData | Error` `?`, default interface methods, `const interface` in `spawn`, `Mutex.with` `const class` and fresh container returns, `Void | Error` tail expressions, `std.testing` result helpers, and `std.json` value/escape helpers.
+
+### Changed
+
+* Updated `README.md` to document `Nil`-preserving `?` on `AnyData | Error`, default interface methods and `const interface`, `Mutex.with` `const class` and fresh container returns, `Void | E` tail expressions, `std.testing` result checks, and `std.json` escape/value helpers.
+* Release benchmarks: LangArena 50/50 **82.326 s** (34/50 wins, 0.89× median vs. best non-Avant, 26.72 MB avg peak RSS, 11.953 s total compile time), HTTP Method B **4,137,599 req/s** (peak 4,173,195), HTTP Method A8 **349,364 req/s**, WebSocket **75,058 msg/s**, Valk GC whole process **0.552 s** (85.9 MB peak RSS), `std.sqlite` **349 ms**, `std.tls` **1,084 ms**, Second Half 53 tasks **100.348 s** — zero material regressions vs. `v0.61.0` (`Matmul::T8` +0.120 s multi-thread variance, still winning vs. C).
+* The compiler is built from v0.61.0.
+
 ## 0.61.0 - 2026-12-06
 
 ### Added

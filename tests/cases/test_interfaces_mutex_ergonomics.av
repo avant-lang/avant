@@ -1,0 +1,298 @@
+import std.testing
+import std.sync
+import std.json
+
+// 1. AnyData | Error + postfix ? preserving Nil in the success union.
+type AnyVal = Nil | Bool | Int | String | Array(AnyVal)
+
+class CodecError: Error {
+  pub message: String
+
+  fn initialize(message: String) {
+    self.message = message
+  }
+}
+
+fn decode_atom(tag: String): AnyVal | CodecError {
+  if tag == "null" {
+    return nil
+  }
+  if tag == "ok" {
+    return "hello"
+  }
+  if tag == "num" {
+    return 42
+  }
+  CodecError.new("bad tag: ${tag}")
+}
+
+fn decode_list(tags: Array(String)): Array(AnyVal) | CodecError {
+  out: Array(AnyVal) = []
+  for tag in tags {
+    v = decode_atom(tag)?
+    out.push(v)
+  }
+  out
+}
+
+fn describe_atom(tag: String): String | CodecError {
+  v = decode_atom(tag)?
+  switch v {
+    case nil { "is-nil" }
+    case s: String { "str:${s}" }
+    case n: Int { "int:${n}" }
+    else { "other" }
+  }
+}
+
+fn maybe_label(flag: Int): String? | CodecError {
+  if flag < 0 {
+    return CodecError.new("neg")
+  }
+  if flag == 0 {
+    return nil
+  }
+  "yes"
+}
+
+fn read_label_or_default(flag: Int): String | CodecError {
+  opt = maybe_label(flag)?
+  opt ?? "default"
+}
+
+// 2. Default methods on interface + const interface.
+interface Runner {
+  fn exec(cmd: String): String
+
+  fn ping: String {
+    self.exec("PING")
+  }
+
+  fn get(key: String): String {
+    self.exec("GET ${key}")
+  }
+
+  fn ping_twice: String {
+    "${self.ping()}+${self.ping()}"
+  }
+}
+
+class BasicRunner: Runner {
+  pub prefix: String = ""
+
+  fn initialize(prefix: String) {
+    self.prefix = prefix
+  }
+
+  pub fn exec(cmd: String): String {
+    "${self.prefix}:${cmd}"
+  }
+}
+
+class CustomRunner: Runner {
+  pub fn exec(cmd: String): String {
+    "raw:${cmd}"
+  }
+
+  pub fn ping: String {
+    "PONG"
+  }
+}
+
+interface Mapper(T) {
+  fn step(x: T): T
+
+  fn twice(x: T): T {
+    self.step(self.step(x))
+  }
+}
+
+struct Inc: Mapper(Int) {
+  delta: Int
+
+  pub fn step(x: Int): Int {
+    x + self.delta
+  }
+}
+
+const interface ShareTag {
+  fn label: String
+
+  fn tagged(msg: String): String {
+    "[${self.label()}] ${msg}"
+  }
+}
+
+const class Mail: ShareTag {
+  pub subject: String
+  pub to: Array(String)
+  pub headers: Hash(String, String) = Hash(String, String).new()
+
+  fn initialize(subject: String, to: Array(String)) {
+    self.subject = subject
+    self.to = to
+  }
+
+  pub fn label: String {
+    self.subject
+  }
+}
+
+fn run_tagged(x: T: ShareTag, msg: String): String {
+  h = spawn {
+    x.tagged(msg)
+  }
+  h.join() ?? ""
+}
+
+fn run_runner(r: T: Runner): String {
+  "${r.ping()}|${r.get("k")}|${r.ping_twice()}"
+}
+
+// 3. Mutex.with returning const class with frozen Array/Hash and fresh local containers.
+class MailboxState {
+  pub ids: Array(String) = []
+  pub sent: Array(Mail) = []
+}
+
+fn fallible_ok: Int | CodecError {
+  7
+}
+
+fn fallible_err: Int | CodecError {
+  CodecError.new("boom")
+}
+
+fn void_ok: Void | CodecError {
+}
+
+fn void_err: Void | CodecError {
+  CodecError.new("vboom")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("try-anydata-preserves-nil", () {
+    if xs = decode_list(["ok", "null", "num"]) {
+      t.check_eq(xs.size, 3, "decoded 3 elements including nil")
+      is_nil_1 = switch xs[1] {
+        case nil { true }
+        else { false }
+      }
+      t.check(is_nil_1, "middle element is Nil, not early return")
+    } else e {
+      t.fail("unexpected error: ${e.message}")
+    }
+    t.check_err(decode_list(["ok", "bad"]), "error propagates from decode_list")
+    t.check_eq(describe_atom("null") ?? "err", "is-nil", "describe_atom keeps Nil")
+    t.check_eq(describe_atom("ok") ?? "err", "str:hello", "describe_atom keeps String")
+    t.check_err(describe_atom("bad"), "describe_atom propagates CodecError")
+    t.check_eq(read_label_or_default(0) ?? "err", "default", "String? | Error keeps nil")
+    t.check_eq(read_label_or_default(1) ?? "err", "yes", "String? | Error keeps value")
+    t.check_err(read_label_or_default(-1), "String? | Error propagates CodecError")
+    nil
+  })
+
+  t.test("interface-default-methods-and-const", () {
+    b = BasicRunner.new("srv")
+    t.check_eq(b.ping(), "srv:PING", "inherited default ping")
+    t.check_eq(b.get("x"), "srv:GET x", "inherited default get")
+    t.check_eq(b.ping_twice(), "srv:PING+srv:PING", "default calling default")
+    t.check_eq(run_runner(b), "srv:PING|srv:GET k|srv:PING+srv:PING", "generic constraint with defaults")
+
+    c = CustomRunner.new()
+    t.check_eq(c.ping(), "PONG", "overridden default ping")
+    t.check_eq(c.ping_twice(), "PONG+PONG", "default calling overridden method")
+
+    inc = Inc { delta: 3 }
+    t.check_eq(inc.twice(10), 16, "generic interface default method")
+
+    mail = Mail.new("welcome", ["a@x.test", "b@x.test"])
+    t.check_eq(run_tagged(mail, "hi"), "[welcome] hi", "const interface in spawn with default method")
+    nil
+  })
+
+  t.test("mutex-with-const-class-and-fresh-containers", () {
+    st = MailboxState.new()
+    st.ids.push("c1")
+    st.ids.push("c2")
+    st.sent.push(Mail.new("hi", ["u1@x.test", "u2@x.test"]))
+    mu = sync.Mutex(MailboxState).new(st)
+
+    first_mail = mu.with (s) {
+      s.sent.get(0)
+    }
+    if m = first_mail {
+      t.check_eq(m.subject, "hi", "const class with Array field leaves Mutex.with")
+      t.check_eq(m.to.size, 2, "const class Array field intact")
+    } else {
+      t.fail("expected Mail from Mutex.with")
+    }
+
+    ids = mu.with (s) {
+      out: Array(String) = []
+      for id in s.ids {
+        out.push(id)
+      }
+      out
+    }
+    t.check_eq(ids.size, 2, "fresh local Array(String) leaves Mutex.with")
+    t.check_eq(ids[0], "c1", "first id matches")
+    t.check_eq(ids[1], "c2", "second id matches")
+
+    buf = mu.with (s) {
+      b = Buf.new()
+      for id in s.ids {
+        b.push_str(id)
+        b.push_str(",")
+      }
+      b
+    }
+    t.check_eq(buf.to_s(), "c1,c2,", "fresh local Buf leaves Mutex.with")
+
+    checked = mu.with((s): Array(String) | CodecError {
+      v = decode_atom("null")?
+      out: Array(String) = []
+      switch v {
+        case nil { out.push("nil-ok") }
+        else { out.push("other") }
+      }
+      out
+    })
+    if xs = checked {
+      t.check_eq(xs.size, 1, "Mutex.with paren lambda try + fresh Array")
+      t.check_eq(xs[0], "nil-ok", "Mutex.with paren lambda kept Nil")
+    } else e {
+      t.fail("unexpected error: ${e.message}")
+    }
+    nil
+  })
+
+  t.test("testing-result-helpers", () {
+    t.check_ok(fallible_ok(), "check_ok on ok")
+    t.check_err(fallible_err(), "check_err on err")
+    t.check_void_ok(void_ok(), "check_void_ok on ok")
+    t.check_void_err(void_err(), "check_void_err on err")
+    nil
+  })
+
+  t.test("json-write-escaped-and-encode-value", () {
+    b = Buf.new()
+    json.write_escaped(b, "hi \"world\"\nline2")
+    t.check_eq(b.to_s(), "\"hi \\\"world\\\"\\nline2\"", "json.write_escaped")
+
+    if doc = json.Json.parse("{\"a\":1,\"b\":[true,null,\"x\"]}") {
+      v = doc.to_value()
+      t.check_eq(json.encode_value(v), "{\"a\":1,\"b\":[true,null,\"x\"]}", "json.encode_value")
+      b2 = Buf.new()
+      json.write_value(b2, v)
+      t.check_eq(b2.to_s(), "{\"a\":1,\"b\":[true,null,\"x\"]}", "json.write_value")
+    } else e {
+      t.fail("parse failed: ${e.message}")
+    }
+    nil
+  })
+
+  t.finish()
+}

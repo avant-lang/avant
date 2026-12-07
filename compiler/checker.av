@@ -721,10 +721,12 @@ pub class Checker {
     if fnn.entry_void && fallthrough(fnn.body) {
       fnn.body.push(stmt_expr(fnn.loc, entry_zero(fnn.loc)))
     }
-    // A `Void | E` result: the end of the body is the success, as a bare
-    // `return` is (check_stmt).
+    // A `Void | E` result: the end of the body is the success when it
+    // does not already end in an expression of type `Void | E` or `E`.
     if !fnn.entry_void && ret.is_union() && ret.includes_void() && fallthrough(fnn.body) {
-      fnn.body.push(stmt_expr(fnn.loc, Expr.new(ex_void, fnn.loc)))
+      if fnn.body.size == 0 || fnn.body[fnn.body.size - 1].kind != st_expr {
+        fnn.body.push(stmt_expr(fnn.loc, Expr.new(ex_void, fnn.loc)))
+      }
     }
     if !ret.is_void() && fnn.body.size == 0 {
       fail(fnn.loc, "missing return value")
@@ -813,6 +815,16 @@ pub class Checker {
     self.consume_tys = []
     self.consume_locs = []
     check_body(fnn.body, ret, true)
+    if !fnn.entry_void && ret.is_union() && ret.includes_void() && !self.has_err() && fnn.body.size > 0 {
+      last = fnn.body[fnn.body.size - 1]
+      if last.kind == st_expr {
+        if le = last.expr, lt = le.ty, !ty_assignable(lt, ret) {
+          ev = Expr.new(ex_void, fnn.loc)
+          _ = check_expr_as(ev, ret)
+          fnn.body.push(stmt_expr(fnn.loc, ev))
+        }
+      }
+    }
     if self.consumes.size > 0 && !self.has_err() {
       check_consumes(fnn.body)
     }
@@ -1429,6 +1441,8 @@ pub class Checker {
             // none.
           } else if got.is_void() && ast_is_exit_call(expr) {
             // exit never returns: nothing follows it, so no value does.
+          } else if expected.is_union() && expected.includes_void() && !ty_assignable(got, expected) {
+            refuse_dropped_error(got, stmt.loc)
           } else {
             if !ty_assignable(got, expected) {
               fail(stmt.loc, "last expression is ${show_beside(got, expected)}, expected ${show_beside(expected, got)}")
@@ -2588,6 +2602,12 @@ pub class Checker {
           t.returns = true
         }
         if success = failure_split(got, loc, "postfix ?") {
+          fails = ty_failures(got)
+          if fails.size > 1 && got.includes_nil() && !ty_assignable(ty_nil(), self.return_type) {
+            if keep_nil = ty_without_error_failures(got) {
+              return keep_nil
+            }
+          }
           return success
         }
         return t_int()
@@ -2625,6 +2645,11 @@ pub class Checker {
       if missing.size == 0 {
         return success
       }
+      if missing.size == 1 && missing[0].is_nil() && fails.size > 1 {
+        if keep_nil = ty_without_error_failures(got) {
+          return keep_nil
+        }
+      }
       if fails.size == 1 && fails[0].is_nil() {
         if ret.is_void() {
           fail(loc, "postfix ? would return nil, but ${self.try_body} returns nothing; give it a result that includes nil, or handle the nil with if-assign or ??")
@@ -2661,12 +2686,17 @@ pub class Checker {
     if fails.size == 0 {
       return false
     }
+    missing = 0
+    missing_nil = false
     for f in fails {
       if !ty_assignable(f, ret) {
-        return false
+        missing += 1
+        if f.is_nil() {
+          missing_nil = true
+        }
       }
     }
-    true
+    missing == 0 || (missing == 1 && missing_nil && fails.size > 1)
   }
 
   pub fn check_interp(expr: Expr): Ty {

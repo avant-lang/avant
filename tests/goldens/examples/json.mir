@@ -56,6 +56,12 @@ const str.28 = "json.JsonBuilder.key: not inside an object"
 const str.29 = ":"
 const str.30 = "json.JsonBuilder.to_s: "
 const str.31 = " containers still open"
+const str.32 = "null"
+const str.33 = "JsonKind"
+const str.34 = "json.encode: "
+const str.35 = " is not a JSON number; write null or a string for it"
+const str.36 = "true"
+const str.37 = "false"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -73,11 +79,16 @@ extern avant_array_pop_slot(ref, u64) -> addr collects
 extern avant_array_push_i64(ref, i64) -> void collects
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
 extern avant_buf_new(i64) -> ref collects
+extern avant_buf_push_fmt_i(ref, i64) -> void collects
 extern avant_buf_push_str(ref, ref str) -> void collects
 extern avant_buf_to_str(ref) -> ref str collects
 extern avant_hash_create(u32) -> ref collects
 extern avant_hash_find_sk(ref, ref str, ptr) -> ptr never
 extern avant_hash_set_ref_sk(ref, ref str, ref) -> void collects
+extern avant_hash_walk(ref, i32) -> i32 never
+extern avant_hash_walk_key(ref, i32) -> ptr never
+extern avant_hash_walk_ok(ref, u32, i32) -> i32 never
+extern avant_hash_walk_val(ref, i32) -> ptr never
 extern avant_io_init_argv(i32, ptr) -> void collects
 extern avant_json_as_bool(ptr) -> i64 collects
 extern avant_json_as_f64(ptr) -> f64 collects
@@ -106,14 +117,18 @@ extern avant_json_root(ptr) -> ptr collects
 extern avant_json_take_pool() -> ref str collects
 extern avant_json_take_status() -> i64 collects
 extern avant_json_text(ptr) -> ref str collects
+extern avant_json_write_f64(ref %Buf, f64) -> i64 collects
 extern avant_json_write_str(ref %Buf, ref str) -> void collects
 extern avant_puts_i64(i64) -> void never
 extern avant_puts_str(ref str) -> void never
 extern avant_str_concat(ref str, ref str) -> ref str collects
 extern avant_str_flat(ref str) -> ref str collects
+extern avant_str_from_float(f64) -> ref str collects
 extern avant_str_from_int(i64) -> ref str collects
 extern avant_trap_c_null(ref str) -> void never noreturn
+extern avant_trap_enum(i64, ref str) -> void never noreturn
 extern avant_trap_expect(ref str) -> void never noreturn
+extern avant_trap_walk(i32) -> void never noreturn
 
 fn av.std.json/json_error(_1: i64) -> ref %std.json.JsonError frame @lib/std/json.av:68:1 {
   let _0: ref %std.json.JsonError

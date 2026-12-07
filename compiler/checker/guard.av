@@ -290,11 +290,14 @@ pub fn (checker_self: Checker) guard_inward(w: GuardWalk, value: Expr) {
 }
 
 // Whether e makes a value no other reference reaches: a plain value,
-// a constructor call, `Array(T).new`, `Hash(K, V).new`, `Buf.new`, or
-// an array or struct literal, whose arguments, elements and fields
-// are new or plain in turn (a reference given to a constructor may be
-// kept by the object it builds).
+// a constructor call, `Array(T).new`, `Hash(K, V).new`, `Buf.new`,
+// a local name built from those (in `fresh`), or an array or struct
+// literal whose arguments, elements and fields are new or plain in turn.
 pub fn (checker_self: Checker) guard_fresh(e: Expr): Bool {
+  checker_self.guard_fresh_with(e, Set(String).new())
+}
+
+pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bool {
   if checker_self.guard_plain(e) {
     return true
   }
@@ -303,12 +306,15 @@ pub fn (checker_self: Checker) guard_fresh(e: Expr): Bool {
     return true
   }
   k = e.kind
+  if k == ex_name && !e.implicit_field && fresh.has(e.ident) {
+    return true
+  }
   if k == ex_nil || k == ex_hash_new {
     return true
   }
   if k == ex_array || k == ex_hash_lit {
     for el in e.elems {
-      if !checker_self.guard_fresh(el) {
+      if !checker_self.guard_fresh_with(el, fresh) {
         return false
       }
     }
@@ -316,7 +322,7 @@ pub fn (checker_self: Checker) guard_fresh(e: Expr): Bool {
   }
   if k == ex_struct {
     for fv in e.field_exprs {
-      if !checker_self.guard_fresh(fv) {
+      if !checker_self.guard_fresh_with(fv, fresh) {
         return false
       }
     }
@@ -324,7 +330,7 @@ pub fn (checker_self: Checker) guard_fresh(e: Expr): Bool {
   }
   if k == ex_array_new {
     for el in e.elems {
-      if !checker_self.guard_fresh(el) {
+      if !checker_self.guard_fresh_with(el, fresh) {
         return false
       }
     }
@@ -348,7 +354,7 @@ pub fn (checker_self: Checker) guard_fresh(e: Expr): Bool {
             return false
           }
           if v = last.expr {
-            if !checker_self.guard_fresh(v) {
+            if !checker_self.guard_fresh_with(v, fresh) {
               return false
             }
           }
@@ -360,91 +366,132 @@ pub fn (checker_self: Checker) guard_fresh(e: Expr): Bool {
       return false
     }
     for a in e.args {
-      if !checker_self.guard_fresh(a) {
+      if !checker_self.guard_fresh_with(a, fresh) {
         return false
       }
     }
     return true
   }
   false
+}
+
+// Collect local names declared at top level of a `Mutex.with` body from
+// fresh expressions (and not reassigned to non-fresh values anywhere in
+// the body). `guard_with_block` independently guarantees no guarded
+// reference is ever stored into them and they are never stored into the
+// guarded value.
+fn (checker_self: Checker) collect_with_fresh(b: Block): Set(String) {
+  fresh = Set(String).new()
+  seen = Set(String).new()
+  place = if b.params.size > 0 { b.params[0] } else { "" }
+  for st in b.body {
+    if st.kind == st_assign {
+      if t = st.target, v = st.value, t.kind == ex_name && !t.implicit_field {
+        name = t.ident
+        if name != "_" && name != place && !seen.has(name) {
+          seen.add(name)
+          if checker_self.lookup(name).is_nil() && checker_self.implicit_field(name).is_nil() && checker_self.guard_fresh_with(v, fresh) {
+            fresh.add(name)
+          }
+        }
+      }
+    }
+  }
+  checker_self.prune_non_fresh(b.body, fresh)
+  fresh
+}
+
+fn (checker_self: Checker) prune_non_fresh(body: Array(Stmt), fresh: Set(String)) {
+  for st in body {
+    if st.kind == st_assign {
+      if t = st.target, v = st.value, t.kind == ex_name && fresh.has(t.ident) {
+        if !checker_self.guard_fresh_with(v, fresh) {
+          fresh.delete(t.ident)
+        }
+      }
+    }
+    checker_self.prune_non_fresh(st.pre, fresh)
+    checker_self.prune_non_fresh(st.then_body, fresh)
+    checker_self.prune_non_fresh(st.else_body, fresh)
+    checker_self.prune_non_fresh(st.body, fresh)
+  }
 }
 
 // What may leave a `Mutex.with` as its value when its type is not plain
 // (checker.av check_mutex_with): every way the value leaves (the last
 // expression, the arms of a switch there, and in a lambda with its
 // result type written each `return`) gives a plain value, a clone
-// (checker/clone.av is_clone_call) or another new object (guard_fresh). A failure that `?`
-// returns from such a lambda is checked where it is made (guard_expr):
-// one reached from the guarded value must be plain.
+// (checker/clone.av is_clone_call), a fresh local container, or another
+// new object (guard_fresh_with). A failure that `?` returns from such a
+// lambda is checked where it is made (guard_expr): one reached from the
+// guarded value must be plain.
 pub fn (checker_self: Checker) with_value_leaves(b: Block): Bool {
   if b.body.size == 0 {
     return true
   }
+  fresh = checker_self.collect_with_fresh(b)
   last = b.body[b.body.size - 1]
   if last.kind != st_expr {
     return false
   }
   if e = last.expr {
-    if !checker_self.with_exit_ok(e) {
+    if !checker_self.with_exit_ok(e, fresh) {
       return false
     }
   }
   if b.paren && b.returns {
-    return checker_self.with_returns_ok(b.body)
+    return checker_self.with_returns_ok(b.body, fresh)
   }
   true
 }
 
-pub fn (checker_self: Checker) with_exit_ok(e: Expr): Bool {
-  // A new object (guard_fresh: a constructor call, a literal, a clone,
-  // each built from new or plain values) is not reached from the
-  // guarded value, as a clone is not.
-  if checker_self.guard_fresh(e) {
+pub fn (checker_self: Checker) with_exit_ok(e: Expr, fresh: Set(String)): Bool {
+  if checker_self.guard_fresh_with(e, fresh) {
     return true
   }
   if e.kind == ex_switch && e.op != tk_return {
     for c in e.cases {
-      if !checker_self.with_tail_ok(c.body) {
+      if !checker_self.with_tail_ok(c.body, fresh) {
         return false
       }
     }
     if e.has_else {
-      return checker_self.with_tail_ok(e.else_body)
+      return checker_self.with_tail_ok(e.else_body, fresh)
     }
     return true
   }
   false
 }
 
-pub fn (checker_self: Checker) with_tail_ok(body: Array(Stmt)): Bool {
+pub fn (checker_self: Checker) with_tail_ok(body: Array(Stmt), fresh: Set(String)): Bool {
   if body.size == 0 {
     return true
   }
   st = body[body.size - 1]
   if st.kind == st_expr {
     if e = st.expr {
-      return checker_self.with_exit_ok(e)
+      return checker_self.with_exit_ok(e, fresh)
     }
     return true
   }
   if st.kind == st_if {
-    return checker_self.with_tail_ok(st.then_body) && checker_self.with_tail_ok(st.else_body)
+    return checker_self.with_tail_ok(st.then_body, fresh) && checker_self.with_tail_ok(st.else_body, fresh)
   }
-  checker_self.with_returns_ok(body)
+  checker_self.with_returns_ok(body, fresh)
 }
 
 // Every `return` of a lambda's body (not of a lambda or a spawn block
-// inside it) gives a plain value or a clone.
-pub fn (checker_self: Checker) with_returns_ok(body: Array(Stmt)): Bool {
+// inside it) gives a plain value, a clone, or a fresh object.
+pub fn (checker_self: Checker) with_returns_ok(body: Array(Stmt), fresh: Set(String)): Bool {
   for st in body {
     if st.kind == st_return {
       if e = st.expr {
-        if !checker_self.with_exit_ok(e) {
+        if !checker_self.with_exit_ok(e, fresh) {
           return false
         }
       }
     }
-    if !checker_self.with_returns_ok(st.pre) || !checker_self.with_returns_ok(st.then_body) || !checker_self.with_returns_ok(st.else_body) || !checker_self.with_returns_ok(st.body) {
+    if !checker_self.with_returns_ok(st.pre, fresh) || !checker_self.with_returns_ok(st.then_body, fresh) || !checker_self.with_returns_ok(st.else_body, fresh) || !checker_self.with_returns_ok(st.body, fresh) {
       return false
     }
   }
