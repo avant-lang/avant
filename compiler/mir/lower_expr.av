@@ -113,8 +113,13 @@ pub fn (lw: MirLower) lower_expr(e: Expr): MOperand {
   }
   if k == ex_enum_lit {
     // `:name`: the member of the enum the checker found, a constant.
-    if t = e.ty, t.is_enum() {
-      return lw.enum_const(t, e.ident)
+    if t = e.ty {
+      if t.is_enum() {
+        return lw.enum_const(t, e.ident)
+      }
+      if t.is_adt() {
+        return lw.lower_adt_unit(t, t.enum_index(e.ident), e.loc)
+      }
     }
   }
   if k == ex_switch {

@@ -132,6 +132,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [defer](#defer)
 - [Enums](#enums):
   - [enum shorthand (symbols)](#enum-shorthand-symbols)
+  - [payload-carrying enums (ADTs)](#payload-carrying-enums-adts)
 - [Nil and unions](#nil-and-unions):
   - [opening an optional](#opening-an-optional)
   - [unions](#unions)
@@ -1121,8 +1122,35 @@ fn main {
 }
 ```
 
-- An enum takes one byte when its values fit `0..255` or `-128..127`, two within `0..65535` or `-32768..32767`, else four; crossing to C it is C's `int`. The members' names are stored only in a program that prints an enum, reads `name` or calls `from_name`.
-- An enum marked `: Error` is a failure type ([An enum as an error](#an-enum-as-an-error)); one inside a `lib` block is a C enum ([avant bind](#avant-bind)). An enum has no payload: a member that carries data is a [union](#unions) member.
+- A unit-only enum takes one byte when its values fit `0..255` or `-128..127`, two within `0..65535` or `-32768..32767`, else four; crossing to C it is C's `int`. The members' names are stored only in a program that prints an enum, reads `name` or calls `from_name`.
+- An enum marked `: Error` is a failure type ([An enum as an error](#an-enum-as-an-error)); one inside a `lib` block is a C enum ([avant bind](#avant-bind)).
+
+### Payload-carrying enums (ADTs)
+
+An `enum` variant may carry one or more typed payload values (`simple(String)`, `click(Int, Int)`), mixed freely with unit variants (`null`, `quit`) and recursive payloads wrapped in an `Array` or class (`array(Array(Reply))`). Construct unit variants as `Reply.null` (or `:null` where `Reply` is expected) and payload variants as `Reply.simple("OK")` or `Event.click(10, 20)`. Destructure variants exhaustively in `switch` with `case click(x, y) { ... }` (use `_` to skip a field, or omit `(...)` to match the tag without binding); a missing variant is a compile error unless `else` is present.
+
+```avant
+enum Event {
+  quit
+  click(Int, Int)
+  key(String)
+
+  pub fn describe: String {
+    switch self {
+      case quit { "quit" }
+      case click(x, y) { "click ${x},${y}" }
+      case key(k) { "key ${k}" }
+    }
+  }
+}
+
+fn main {
+  puts(Event.click(10, 20).describe())   // => click 10,20
+  puts(Event.key("a").name())            // => key
+}
+```
+
+Payload-carrying enums also support `enum MyErr: Error` (with `fn message: String`), methods on `self`, and concurrency checking (`spawn` and `sync.Mutex` verify every variant's payload types). Direct infinite-size self-recursion (`enum Bad { wrap(Bad) }`) and explicit integer assignments (`= 1`) on payload enums are refused at compile time.
 
 ## Nil and unions
 
@@ -2583,7 +2611,7 @@ fn parse_age(s: String): Int | ParseError {
 
 ### Nothing or a failure
 
-A function with no success value returns `Void | E`: the end of its body or a bare `return` succeeds, `return e` or a tail expression of type `E` (or `Void | E`) returns it directly; `?` passes the failure up and `f() else e { ... }` reads it (a guard without an assignment). Generic parameters bounded by `E: Error` also work in `Void | E`.
+A function or lambda with no success value returns `Void | E`: the end of its body or a bare `return` succeeds, `return e` or a tail expression of type `E` (or `Void | E`) returns it directly; `?` passes the failure up and `f() else e { ... }` reads it (a guard without an assignment). Generic parameters bounded by `E: Error` also work in `Void | E`.
 
 <!-- check: run id=void_result -->
 ```avant
@@ -3581,7 +3609,7 @@ redis = "source"     # or "system": link the system's libvalkey instead
 ```
 
 - **Nothing links unasked.** A program that imports a module of a package with a `[c]` section and has no `[link]` choice for it does not compile: `the dependency redis links C code (2 C sources; the system's valkey instead of its sources), and nothing links unless this project opts in: add [link] with redis = "source" ... or redis = "system" ...`. `avant fetch` says it too (`note: redis links C code`). A dependency the program does not import needs no choice. `[link]` is read from the root project's manifest only, and applies to dependencies at any depth.
-- **`"source"`** compiles the package's `sources` with its `include` and `flags` (`-O2` and `-std=c11` unless the flags choose) and links them with its `libs`; **`"system"`** links its `system` libraries and its `libs` instead. A choice the package cannot serve (`"source"` with no sources, `"system"` with sources and no `system`) is an error that names the other.
+- **`"source"`** compiles the package's `sources` with its `include` and `flags` (also accepted as `cflags`; `-O2` and `-std=c11` unless the flags choose) and links them with its `libs`; **`"system"`** links its `system` libraries and its `libs` instead. A choice the package cannot serve (`"source"` with no sources, `"system"` with sources and no `system`) is an error that names the other.
 - **The compiled objects are cached** under `AVANT_CACHE_DIR`, else `$XDG_CACHE_HOME/avant`, else `~/.cache/avant`, keyed by the C compiler (its path and `--version`), the flags and the contents of the sources and of the headers in their directories and the include directories: another version or another compiler compiles again, the same one links the cached objects.
 - Paths are the package's own (relative, no `..`); a library is a name as `-l` takes it (`z` for zlib).
 - **`pkg = ["openssl", ...]`** asks `pkg-config --cflags --libs` for the named packages at build time, appending their include paths and linker flags automatically (requires `pkg-config` on `PATH` and the package's `.pc` file installed).
@@ -6123,7 +6151,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.62.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.63.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6131,7 +6159,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **82.326** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| Avant | **82.130** | 26.7 MB | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 1.68× | 0.86× | 2.14× |
 | C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.77× |
 | Rust | 137.709 | 29.3 MB | 1.68× | 1.10× | 1.71× |
@@ -6142,7 +6170,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 349,364 | 3.8 MB | **4,137,599** | 4.2 MB |
+| Avant (`std.http`) | 348,552 | 3.8 MB | **4,218,682** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6155,7 +6183,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 75,058 | 4.9 MB |
+| Avant (`std.http`) | 77,113 | 5.0 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6163,11 +6191,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.62.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.63.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **38.6** | 5.08 | 236 | **0.332** | 17.0 | 34.5 | 139 | 0.552 | 85.9 |
+| Avant | **39.8** | 5.08 | 233 | **0.313** | 17.0 | 34.6 | 140 | 0.549 | 86.1 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |

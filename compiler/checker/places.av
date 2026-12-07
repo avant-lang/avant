@@ -462,11 +462,11 @@ pub fn (checker_self: Checker) check_enum_lit(expr: Expr, has_want: Bool, want: 
   name = expr.ident
   found: Array(Ty) = []
   if has_want {
-    if want.is_enum() && !want.name.starts_with(":") {
+    if (want.is_enum() || want.is_adt()) && !want.name.starts_with(":") {
       found.push(want)
     } else if want.is_union() {
       for m in want.members {
-        if m.is_enum() {
+        if m.is_enum() || m.is_adt() {
           found.push(m)
         }
       }
@@ -489,8 +489,13 @@ pub fn (checker_self: Checker) check_enum_lit(expr: Expr, has_want: Bool, want: 
     return t_int()
   }
   et = found[0]
-  if et.enum_index(name) < 0 {
+  idx = et.enum_index(name)
+  if idx < 0 {
     checker_self.fail(expr.loc, "${et.show()} has no member ${name}; its members are ${et.enum_names().join(", ")}")
+    return et
+  }
+  if et.is_adt() && et.adt_payloads(idx).size > 0 {
+    checker_self.fail(expr.loc, ":${name} needs payload arguments: write ${et.show()}.${name}(...)")
     return et
   }
   expr.ty = et

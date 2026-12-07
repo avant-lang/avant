@@ -868,10 +868,12 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       }
       ret = got_ret
     }
-    // A `Void | E` result: the end of the body is the success, as in a
-    // function (checker.av check_function).
+    // A `Void | E` result: the end of the body is the success when it
+    // does not already end in an expression of type `Void | E` or `E`.
     if ret.is_union() && ret.includes_void() && checker_self.fallthrough(b.body) {
-      b.body.push(stmt_expr(b.loc, Expr.new(ex_void, b.loc)))
+      if b.body.size == 0 || b.body[b.body.size - 1].kind != st_expr {
+        b.body.push(stmt_expr(b.loc, Expr.new(ex_void, b.loc)))
+      }
     }
     if !ret.is_void() && !ret.is_var() && b.body.size == 0 {
       checker_self.fail(expr.loc, "missing return value")
@@ -927,6 +929,16 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     } else {
       checker_self.lambda_infer = false
       checker_self.check_body(b.body, ret, true)
+      if ret.is_union() && ret.includes_void() && !checker_self.has_err() && b.body.size > 0 {
+        last = b.body[b.body.size - 1]
+        if last.kind == st_expr {
+          if le = last.expr, lt = le.ty, !ty_assignable(lt, ret) {
+            ev = Expr.new(ex_void, b.loc)
+            _ = checker_self.check_expr_as(ev, ret)
+            b.body.push(stmt_expr(b.loc, ev))
+          }
+        }
+      }
     }
     checker_self.facts = outer_facts
     assigned: Array(String) = []

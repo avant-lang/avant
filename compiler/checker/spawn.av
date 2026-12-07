@@ -86,6 +86,23 @@ pub fn (checker_self: Checker) copyable_for_spawn_seen(ty: Ty, seen: Set(String)
     }
     return true
   }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return true
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if !checker_self.copyable_for_spawn_seen(pt, seen) {
+            return false
+          }
+        }
+      }
+    }
+    return true
+  }
   checker_self.copyable_bits(ty)
 }
 
@@ -426,6 +443,22 @@ pub fn (checker_self: Checker) ty_needs_share_freeze_seen(ty: Ty, seen: Set(Stri
     for m in ty.members {
       if checker_self.ty_needs_share_freeze_seen(m, seen) {
         return true
+      }
+    }
+  }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if checker_self.ty_needs_share_freeze_seen(pt, seen) {
+            return true
+          }
+        }
       }
     }
   }
@@ -1069,6 +1102,23 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
     for m in ty.members {
       if !checker_self.leaves_mutex_with_seen(m, seen) {
         return false
+      }
+    }
+    return true
+  }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return true
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if !checker_self.leaves_mutex_with_seen(pt, seen) {
+            return false
+          }
+        }
       }
     }
     return true

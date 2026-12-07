@@ -1193,7 +1193,7 @@ pub class TypeResolver {
       }
     }
     if found = get_named(tn.name) {
-      if found.is_struct() || found.is_class() || found.is_clayout() || (found.is_enum() && found.mod_name.size > 0) {
+      if found.is_struct() || found.is_class() || found.is_clayout() || found.is_adt() || (found.is_enum() && found.mod_name.size > 0) {
         tn.mod_name = found.mod_name
         tn.pinned = true
       }
@@ -1869,6 +1869,27 @@ pub fn fill_type_fields(resolver: TypeResolver, mod_name: String, name: String, 
   }
 }
 
+pub fn fill_adt_payloads(resolver: TypeResolver, mod_name: String, name: String, decl: EnumDecl) {
+  if ty = resolver.get_named_in(mod_name, name), info = ty.members_of {
+    out: Array(Array(Ty)) = []
+    for i, tns in decl.payloads {
+      row: Array(Ty) = []
+      for tn in tns {
+        resolver.qualify_seen(tn, mod_name)
+        resolver.scope_mod = mod_name
+        pt = resolver.no_hasher(resolver.resolve_value(tn), tn, "an enum variant payload")
+        resolver.scope_mod = ""
+        if pt.same_as(ty) {
+          resolver.fail(tn.loc, "enum ${name} variant ${decl.names[i]} holds ${name} directly (infinite size); wrap the recursive payload in an Array or class")
+        }
+        row.push(pt)
+      }
+      out.push(row)
+    }
+    info.payloads = out
+  }
+}
+
 pub fn load_types(program: Program): TypeResolver {
   resolver = TypeResolver.new()
   resolver.program = program
@@ -1886,8 +1907,9 @@ pub fn load_types(program: Program): TypeResolver {
     }
     sty = ty_named(tyk_struct, sdef.name)
     if decl = sdef.enum_of {
-      // An enum: its own type kind, with its members.
-      sty = ty_named(tyk_enum, sdef.name)
+      // An enum: its own type kind, with its members (tyk_adt when any
+      // variant carries a payload).
+      sty = ty_named(if decl.has_payloads { tyk_adt } else { tyk_enum }, sdef.name)
       info = TyEnum.new()
       info.names = decl.names
       info.vals = decl.vals
@@ -1972,7 +1994,11 @@ pub fn load_types(program: Program): TypeResolver {
   collect_opaques(program, resolver)
   for sdef2 in program.structs {
     if !(sdef2.type_params.size > 0) {
-      fill_type_fields(resolver, sdef2.mod_name, sdef2.name, sdef2.fields)
+      if decl2 = sdef2.enum_of, decl2.has_payloads {
+        fill_adt_payloads(resolver, sdef2.mod_name, sdef2.name, decl2)
+      } else {
+        fill_type_fields(resolver, sdef2.mod_name, sdef2.name, sdef2.fields)
+      }
     }
   }
   for cdef2 in program.classes {

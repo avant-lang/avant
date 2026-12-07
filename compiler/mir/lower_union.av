@@ -514,6 +514,176 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
   b.c_i32(0)
 }
 
+// ---- Payload-carrying enum (ADT) construction and switch destructuring
+
+pub fn (lw: MirLower) lower_adt_unit(t: Ty, tag: Int, loc: Location): MOperand {
+  b = lw.lw_b
+  mty = lw.ty_at(t, loc, "an enum value")
+  if lw.failed() {
+    return b.c_i32(0)
+  }
+  tl = b.types.layout_of(mty)
+  lw.at(loc)
+  lw.tmp(mty, b.rv_union(tl, tag, b.c_int(mt_i8, 0)))
+}
+
+pub fn (lw: MirLower) lower_adt_ctor(e: Expr, t: Ty): MOperand {
+  b = lw.lw_b
+  tag = e.int_bits.to_i()
+  mty = lw.ty_at(t, e.loc, "an enum value")
+  if lw.failed() {
+    return b.c_i32(0)
+  }
+  tl = b.types.layout_of(mty)
+  ps = t.adt_payloads(tag)
+  if ps.size == 1 {
+    pty_m = lw.field_mty(ps[0], e.loc)
+    v = lw.lower_coerced(e.args[0], pty_m, ps[0])
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    lw.at(e.loc)
+    return lw.tmp(mty, b.rv_union(tl, tag, v))
+  }
+  vname = t.enum_names()[tag]
+  tup_l = lw.adt_tuple_layout(mir_mty(t), vname, ps, e.loc)
+  if tup_l < 0 {
+    return b.c_i32(0)
+  }
+  tup_m = b.types.agg(tup_l)
+  vals: Array(MOperand) = []
+  for j, arg in e.args {
+    ft = lw.field_mty(ps[j], arg.loc)
+    vals.push(lw.lower_coerced(arg, ft, ps[j]))
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+  }
+  lw.at(e.loc)
+  tup = lw.tmp(tup_m, b.rv_struct(tup_l, vals))
+  lw.tmp(mty, b.rv_union(tl, tag, tup))
+}
+
+pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int): MOperand {
+  b = lw.lw_b
+  aty_m = lw.ty_at(aty, e.loc, "an enum")
+  if lw.failed() {
+    return b.c_i32(0)
+  }
+  lw.at(e.loc)
+  src = lw.hold(cv, aty_m)
+  dest = -1
+  if rty != mt_void {
+    dest = b.temp(rty)
+    b.assign(b.pl(dest), b.rv_zero())
+  }
+  nvars = aty.enum_names().size
+  entry_arm: Array(Int) = []
+  entry: Array(Int) = []
+  for vi in 0..nvars {
+    entry_arm.push(-1)
+    entry.push(-1)
+  }
+  cov_entries: Array(Int) = []
+  cov_arms: Array(Int) = []
+  cov_locs: Array(Location) = []
+  for i2, c in e.cases {
+    for label in c.labels {
+      k = label.int_val
+      if k < 0 || k >= entry_arm.size || entry_arm[k] >= 0 {
+        continue
+      }
+      entry_arm[k] = i2
+      if lw.lw_cov.on {
+        en = b.block()
+        cov_entries.push(en)
+        cov_arms.push(i2)
+        cov_locs.push(label.loc)
+        entry[k] = en
+      }
+    }
+  }
+  arms: Array(Int) = Array(Int).new(e.cases.size, (i) { b.block() })
+  for k4 in 0..entry.size {
+    if entry_arm[k4] >= 0 && entry[k4] < 0 {
+      entry[k4] = arms[entry_arm[k4]]
+    }
+  }
+  other = if e.has_else || lw.lw_cov.on { b.block() } else { -1 }
+  join = b.block()
+  dflt = other
+  dmember = -1
+  if !e.has_else && !lw.lw_cov.on {
+    last = e.cases[e.cases.size - 1].labels
+    if last.size > 0 {
+      dmember = last[last.size - 1].int_val
+      dflt = entry[dmember]
+    }
+  }
+  if dflt < 0 {
+    dflt = join
+  }
+  lw.at(e.loc)
+  tag = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(src), 0))))
+  values: Array(Int) = []
+  targets: Array(Int) = []
+  for k2 in 0..entry.size {
+    if entry[k2] >= 0 && k2 != dmember && entry[k2] != dflt {
+      values.push(k2)
+      targets.push(entry[k2])
+    }
+  }
+  b.switch_on(tag, values, targets, dflt)
+  for q, cov_entry in cov_entries {
+    b.at(cov_entry)
+    lw.cov_branch(cov_locs[q])
+    lw.at(e.loc)
+    b.goto(arms[cov_arms[q]])
+  }
+  for i3, arm in e.cases {
+    b.at(arms[i3])
+    if arm.labels.size == 1 && arm.labels[0].kind == lb_member && arm.labels[0].binds.size > 0 {
+      k3 = arm.labels[0].int_val
+      ps = aty.adt_payloads(k3)
+      lw.at(arm.labels[0].loc)
+      if ps.size == 1 {
+        bn = arm.labels[0].binds[0]
+        if bn != "_" {
+          pm = lw.ty_at(ps[0], arm.loc, "a binding")
+          v = lw.tmp(pm, b.rv_use(b.copy(b.field(b.pl(src), 1 + k3))))
+          lw.bind_name(bn, ps[0], pm, v, arm.loc, false)
+        }
+      } else if ps.size > 1 {
+        vname = aty.enum_names()[k3]
+        tup_l = lw.adt_tuple_layout(mir_mty(aty), vname, ps, arm.loc)
+        tup_m = b.types.agg(tup_l)
+        tup_v = lw.tmp(tup_m, b.rv_use(b.copy(b.field(b.pl(src), 1 + k3))))
+        tup_loc = lw.hold(tup_v, tup_m)
+        for j, bn in arm.labels[0].binds {
+          if bn != "_" && j < ps.size {
+            pm = lw.ty_at(ps[j], arm.loc, "a binding")
+            fv = lw.tmp(pm, b.rv_use(b.copy(b.field(b.pl(tup_loc), j))))
+            lw.bind_name(bn, ps[j], pm, fv, arm.loc, false)
+          }
+        }
+      }
+    }
+    lw.lower_arm(arm.body, dest, e)
+    lw.goto_if_open(join, arm.loc)
+  }
+  if e.has_else || lw.lw_cov.on {
+    b.at(other)
+    lw.cov_branch(e.loc)
+    lw.lower_arm(e.else_body, dest, e)
+    lw.goto_if_open(join, e.loc)
+  }
+  b.at(join)
+  if dest >= 0 {
+    return b.copy_local(dest)
+  }
+  b.c_i32(0)
+}
+
 // ---- `??`, `.or`, postfix `?`, `if x = ...`
 
 // `l ?? r` and `l.or(r)` (the old back end's emit_coalesce): the left once; when it

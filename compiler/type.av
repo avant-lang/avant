@@ -45,6 +45,9 @@ pub const tyk_hasher = 27
 // (checked against N), sized (`.size`) and, for Int8 and UInt8, read as
 // text (`.to_s()`).
 pub const tyk_carray = 28
+// A payload-carrying enum (ADT): tagged union of named variants, each with
+// zero or more payload types stored in `members_of.payloads`.
+pub const tyk_adt = 29
 
 // An enum's members: names and values in declaration order, the values
 // distinct (C's rule: one more than the previous member unless written).
@@ -53,6 +56,8 @@ pub class TyEnum {
   pub vals: Array(Int) = []
   // A C enum (declared in a lib block): stored as C's int.
   pub c_int: Bool = false
+  // Resolved payload types per variant for a payload-carrying enum (tyk_adt).
+  pub payloads: Array(Array(Ty)) = []
 
   fn initialize {
   }
@@ -188,8 +193,17 @@ pub class Ty {
   pub fn is_var: Bool { self.kind == tyk_var }
   pub fn is_module: Bool { self.kind == tyk_module }
   pub fn is_enum: Bool { self.kind == tyk_enum }
+  pub fn is_adt: Bool { self.kind == tyk_adt }
   pub fn is_hasher: Bool { self.kind == tyk_hasher }
   pub fn is_carray: Bool { self.kind == tyk_carray }
+
+  pub fn adt_payloads(idx: Int): Array(Ty) {
+    if m = self.members_of, idx >= 0 && idx < m.payloads.size {
+      return m.payloads[idx]
+    }
+    none: Array(Ty) = []
+    none
+  }
 
   // An enum's member names and values (empty for any other type).
   pub fn enum_names: Array(String) {
@@ -335,7 +349,7 @@ pub class Ty {
     if k == tyk_class {
       return same_agg(other)
     }
-    if k == tyk_enum {
+    if k == tyk_enum || k == tyk_adt {
       return same_agg(other)
     }
     if k == tyk_opaque {
