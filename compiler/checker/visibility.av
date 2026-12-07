@@ -1397,11 +1397,44 @@ pub fn (checker_self: Checker) check_gc_call(expr: Expr): Ty {
     expr.callee = "#gc.collect"
     return checker_self.t_void()
   }
+  if expr.callee == "finalize" {
+    if expr.args.size != 2 {
+      checker_self.fail(expr.loc, "gc.finalize takes 2 arguments: an object and a fn() cleanup closure")
+      return checker_self.t_void()
+    }
+    obj_ty = checker_self.check_expr(expr.args[0])
+    fn_want = ty_fn([], checker_self.t_void())
+    fn_ty = checker_self.check_expr_as(expr.args[1], fn_want)
+    if !checker_self.has_err() {
+      if !obj_ty.is_class() {
+        checker_self.fail(expr.args[0].loc, "gc.finalize first argument must be a class instance, got ${obj_ty.show()}")
+      }
+      if !ty_assignable(fn_ty, fn_want) {
+        checker_self.fail(expr.args[1].loc, "gc.finalize second argument must be fn(): Void, got ${fn_ty.show()}")
+      }
+    }
+    expr.receiver = nil
+    expr.callee = "#gc.finalize"
+    return checker_self.t_void()
+  }
+  if expr.callee == "unfinalize" {
+    if expr.args.size != 1 {
+      checker_self.fail(expr.loc, "gc.unfinalize takes 1 argument: the object to unregister")
+      return checker_self.t_void()
+    }
+    obj_ty = checker_self.check_expr(expr.args[0])
+    if !checker_self.has_err() && !obj_ty.is_class() {
+      checker_self.fail(expr.args[0].loc, "gc.unfinalize argument must be a class instance, got ${obj_ty.show()}")
+    }
+    expr.receiver = nil
+    expr.callee = "#gc.unfinalize"
+    return checker_self.t_void()
+  }
   if expr.callee == "hold" {
     checker_self.fail(expr.loc, "gc.hold is a statement: gc.hold { ... }")
     return checker_self.t_void()
   }
-  checker_self.fail(expr.loc, "unknown function gc.${expr.callee}; std.gc has gc.hold { } and gc.collect()")
+  checker_self.fail(expr.loc, "unknown function gc.${expr.callee}; std.gc has gc.hold { }, gc.collect(), gc.finalize(obj, fn) and gc.unfinalize(obj)")
   checker_self.t_void()
 }
 

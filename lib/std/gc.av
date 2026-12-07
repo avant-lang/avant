@@ -26,9 +26,20 @@
 //                    or changed. Inside a hold it runs at the hold's
 //                    end.
 //
-// Both are compiler forms (checker/visibility.av, mir/lower_ffi.av) on
-// the runtime's avant_gc_hold_begin/end and avant_gc_collect
-// (runtime/avant_gc_collect.c). Importing this module is what makes
-// `gc` name them; it declares nothing else. Under AVANT_GC_STRESS=1 a
-// hold is inactive, so stress runs check the code inside it as they
-// check any other.
+//   gc.finalize(obj, fn)
+//                    registers an opt-in cleanup closure `fn(): Void` that
+//                    runs after `obj` (a class instance) becomes unreachable
+//                    and is collected (outside the stop-the-world pause).
+//                    Capture only the raw C handle or ID — never `obj` itself,
+//                    or `obj` stays reachable. Intended as a leak-prevention
+//                    safety net for C-backed handles when `.close()` is missed.
+//   gc.unfinalize(obj)
+//                    cancels any finalizer registered on `obj` (call this in
+//                    `.close()` so explicit cleanup never runs twice).
+//
+// All four are compiler forms (checker/visibility.av, mir/lower_union.av) on
+// the runtime's avant_gc_hold_begin/end, avant_gc_collect, and
+// avant_gc_finalizer_add/remove (runtime/avant_gc_collect.c). Importing this
+// module is what makes `gc` name them; it declares nothing else. Under
+// AVANT_GC_STRESS=1 a hold is inactive, so stress runs check the code inside
+// it as they check any other.

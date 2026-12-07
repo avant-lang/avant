@@ -399,6 +399,71 @@ void avant_flush_stderr(void) {
   fflush(stderr);
 }
 
+/* Scoped C argv projection for FFI (std.ffi.CArgv / ffi.with_c_argv):
+ * one contiguous malloc arena holding char *ptrs[count+1], size_t lens[count+1],
+ * and NUL-terminated byte copies of each string. Immune to GC movement across
+ * blocking FFI calls; freed on scope exit via avant_ffi_argv_free. */
+typedef struct {
+  int64_t count;
+  int64_t total_bytes;
+  char **ptrs;
+  size_t *lens;
+  char *storage;
+} avant_ffi_argv_buf;
+
+void *avant_ffi_argv_new(int64_t count, int64_t total_bytes) {
+  if (count < 0 || total_bytes < 0) {
+    return NULL;
+  }
+  size_t slots = (size_t)count + 1u;
+  size_t hdr_sz = (sizeof(avant_ffi_argv_buf) + 7u) & ~(size_t)7u;
+  size_t ptrs_sz = slots * sizeof(char *);
+  size_t lens_sz = slots * sizeof(size_t);
+  size_t data_sz = (size_t)total_bytes + 1u;
+  char *mem = (char *)malloc(hdr_sz + ptrs_sz + lens_sz + data_sz);
+  if (!mem) {
+    return NULL;
+  }
+  avant_ffi_argv_buf *b = (avant_ffi_argv_buf *)mem;
+  b->count = count;
+  b->total_bytes = total_bytes;
+  b->ptrs = (char **)(mem + hdr_sz);
+  b->lens = (size_t *)(mem + hdr_sz + ptrs_sz);
+  b->storage = mem + hdr_sz + ptrs_sz + lens_sz;
+  b->ptrs[count] = NULL;
+  b->lens[count] = 0;
+  b->storage[0] = '\0';
+  return (void *)b;
+}
+
+void avant_ffi_argv_set(void *handle, int64_t idx, const char *src, int64_t len, int64_t offset) {
+  avant_ffi_argv_buf *b = (avant_ffi_argv_buf *)handle;
+  if (!b || idx < 0 || idx >= b->count || len < 0 || offset < 0 || offset + len + 1 > b->total_bytes + 1) {
+    return;
+  }
+  char *dst = b->storage + offset;
+  if (len > 0 && src) {
+    memcpy(dst, src, (size_t)len);
+  }
+  dst[len] = '\0';
+  b->ptrs[idx] = dst;
+  b->lens[idx] = (size_t)len;
+}
+
+void *avant_ffi_argv_ptrs(void *handle) {
+  avant_ffi_argv_buf *b = (avant_ffi_argv_buf *)handle;
+  return b ? (void *)b->ptrs : NULL;
+}
+
+void *avant_ffi_argv_lens(void *handle) {
+  avant_ffi_argv_buf *b = (avant_ffi_argv_buf *)handle;
+  return b ? (void *)b->lens : NULL;
+}
+
+void avant_ffi_argv_free(void *handle) {
+  free(handle);
+}
+
 /* One write of the program's to stdout, whole: N bytes from P, then a
  * newline when NL, under one hold of stdout's lock (another thread's
  * flush between the text and its newline would write the line without

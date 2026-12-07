@@ -1971,6 +1971,7 @@ void gc_sticky_collect(int tenure, int evac_mixed) {
     gc_heap.return_clock++;
     ticked = 1;
   }
+  gc_finalizers_young_sweep();
   gc_reclaim_young_large();
   gc_heap.force_tenure = 0;
   rem_empty();
