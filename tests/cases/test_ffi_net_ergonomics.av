@@ -14,6 +14,7 @@ fn main: Int {
     prog = """
 import std.fs
 import std.net
+import std.process
 import std.sync
 import std.testing
 
@@ -87,33 +88,40 @@ fn main: Int {
   srv = spawn {
     if ln = net.TcpListener.listen("127.0.0.1", 0) {
       port_ch.send(ln.port())
-      if conn = ln.accept(2000) {
+      if conn = ln.accept(5000) {
         if got = conn.read_exact(5) {
           _ = conn.write(got)
         }
         conn.close()
       }
       ln.close()
+    } else _ {
+      port_ch.send(0)
     }
     0
   }
   port = port_ch.recv() ?? 0
-  if cli = net.TcpConn.connect("127.0.0.1", port) {
-    _ = cli.write("hello")
-    if echoed = cli.read_exact(5) {
-      t.check_eq(echoed.to_s(), "hello", "TcpConn.read_exact roundtrip")
+  if port > 0 {
+    if cli = net.TcpConn.connect("127.0.0.1", port) {
+      _ = cli.write("hello")
+      if echoed = cli.read_exact(5) {
+        t.check_eq(echoed.to_s(), "hello", "TcpConn.read_exact roundtrip")
+      } else _ {
+        t.fail("TcpConn.read_exact failed")
+      }
+      cli.close()
     } else _ {
-      t.fail("TcpConn.read_exact failed")
+      t.fail("TcpConn.connect failed")
     }
-    cli.close()
-  } else _ {
-    t.fail("TcpConn.connect failed")
+  } else {
+    t.fail("TcpListener.listen inside spawn failed")
   }
   _ = srv.join()
 
   // 6. UnixListener + UnixConn.read_exact + accept timeout
-  sock_dir = t.temp_dir()
-  sock_path = "\${sock_dir}/test.sock"
+  // Keep socket path well under Linux's 108-byte sun_path limit regardless of TMPDIR depth.
+  sock_path = "/tmp/av-unix-\${process.pid()}.sock"
+  defer fs.delete(sock_path)
   if uln0 = net.UnixListener.listen(sock_path) {
     t.check_eq(uln0.path(), sock_path, "UnixListener.path")
     if _ = uln0.accept(25) {
@@ -129,27 +137,32 @@ fn main: Int {
   usrv = spawn {
     if uln = net.UnixListener.listen(sock_path) {
       uready.send(1)
-      if uconn = uln.accept(2000) {
+      if uconn = uln.accept(5000) {
         if got = uconn.read_exact(4) {
           _ = uconn.write(got)
         }
         uconn.close()
       }
       uln.close()
+    } else _ {
+      uready.send(0)
     }
     0
   }
-  _ = uready.recv()
-  if ucli = net.UnixConn.connect(sock_path) {
-    _ = ucli.write("ping")
-    if echoed = ucli.read_exact(4) {
-      t.check_eq(echoed.to_s(), "ping", "UnixListener + UnixConn.read_exact roundtrip")
+  if (uready.recv() ?? 0) == 1 {
+    if ucli = net.UnixConn.connect(sock_path) {
+      _ = ucli.write("ping")
+      if echoed = ucli.read_exact(4) {
+        t.check_eq(echoed.to_s(), "ping", "UnixListener + UnixConn.read_exact roundtrip")
+      } else _ {
+        t.fail("UnixConn.read_exact failed")
+      }
+      ucli.close()
     } else _ {
-      t.fail("UnixConn.read_exact failed")
+      t.fail("UnixConn.connect failed")
     }
-    ucli.close()
-  } else _ {
-    t.fail("UnixConn.connect failed")
+  } else {
+    t.fail("UnixListener.listen inside spawn failed")
   }
   _ = usrv.join()
 
