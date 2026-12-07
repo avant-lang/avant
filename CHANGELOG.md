@@ -1,5 +1,20 @@
 # Avant Language changelog
 
+## 0.64.0 - 2026-12-07
+
+### Added
+
+* Payload-carrying `enum` ADT container and protocol support (`compiler/type.av`, `compiler/checker.av`, `compiler/checker/equality.av`, `compiler/checker/clone.av`, `compiler/checker/guard.av`): payload-carrying `enum` ADTs can now be stored as `Hash(K, V)` values, compared structurally with derived `==` / `!=` (including unit variant shorthand `ev == :quit` and `:quit == ev`, recursive variants, `Array.has`, and `Hash ==`), deep-copied with derived `clone()`, and constructed directly as fresh values for `sync.Mutex.new` and `spawn` move checks.
+* Extended `tests/cases/test_enum_adt.av` to 56 checks covering `Hash(String, Reply)`, derived `==` / `!=` across unit/multi-payload/recursive variants and `:shorthand`, `Array(ADT).has`, `Hash(String, Reply) ==`, deep-copy `clone()` isolation, and `sync.Mutex(Reply)` with `.clone()`.
+
+### Changed
+
+* `avant format` (`compiler/format.av`): continuation lines starting with `.` or `?.` are now indented one level deeper than their enclosing statement so chained method pipelines stay visually grouped.
+* Manifest `[c] cflags` validation (`compiler/manifest.av`): fixed `cflags` alias entries to validate against C compiler flag rules rather than library name rules.
+* Updated `README.md` (`Payload-carrying enums (ADTs)` and `Benchmarks`).
+* Release benchmarks: LangArena 50/50 **82.018 s** (34/50 wins, 0.90× median vs. best non-Avant, 26.73 MB avg peak RSS, 12.034 s total compile time), HTTP Method B **4,170,741 req/s** (peak 4,215,627), HTTP Method A8 **349,626 req/s**, WebSocket **79,365 msg/s**, Valk GC whole process **0.551 s** (85.9 MB peak RSS), `std.sqlite` **353 ms**, `std.tls` **1,090 ms**, Second Half 53 tasks **100.360 s** — zero material regressions vs. `v0.63.0`.
+* The compiler is built from v0.63.0.
+
 ## 0.63.0 - 2026-12-07
 
 ### Added

@@ -884,8 +884,10 @@ pub fn closes_bracket(k: Int): Bool {
 // (`{`, `(` or `[`), so a block's statements and the elements, arguments
 // and fields of a bracket that spans lines sit one level in; a line that
 // starts with a closing bracket sits at the indent of the line that
-// opened it. Brackets opened on one line give the lines inside one level
-// together (`f(Box {` and its fields, closed by `})`).
+// opened it; a continuation line starting with `.` or `?.` sits one level
+// further in than its enclosing statement. Brackets opened on one line
+// give the lines inside one level together (`f(Box {` and its fields,
+// closed by `})`).
 pub fn reprint(tokens: Array(Token)): String {
   buf = Buf.new()
   // The indent of the line each open bracket was opened on, innermost
@@ -926,6 +928,9 @@ pub fn reprint(tokens: Array(Token)): String {
         if closes_bracket(k) {
           line_indent = opened[opened.size - 1]
         }
+      }
+      if k == tk_dot || k == tk_question_dot {
+        line_indent += 1
       }
       if k == tk_file_line {
         buf.push_str(t.value)

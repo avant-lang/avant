@@ -189,6 +189,85 @@ fn main: Int {
     nil
   })
 
+  t.test("adt-hash-values-and-equality", () {
+    h: Hash(String, Reply) = Hash(String, Reply).new()
+    h["ok"] = Reply.simple("PONG")
+    h["n"] = Reply.integer(42)
+    h["nil"] = Reply.null
+    h["arr"] = Reply.array([Reply.bulk("a"), Reply.integer(1)])
+    t.check_eq(h.size, 4, "Hash(String, Reply) size")
+    t.check_eq((h["ok"] ?? Reply.null).summary(), "simple:PONG", "Hash(String, Reply) simple lookup")
+    t.check_eq((h["n"] ?? Reply.null).summary(), "int:42", "Hash(String, Reply) int lookup")
+    t.check((h["nil"] ?? Reply.integer(0)).is_nil(), "Hash(String, Reply) null lookup")
+    t.check_eq((h["arr"] ?? Reply.null).summary(), "[bulk:a,int:1]", "Hash(String, Reply) recursive array lookup")
+
+    // Overwrite and iterate
+    h["n"] = Reply.integer(99)
+    t.check_eq((h["n"] ?? Reply.null).summary(), "int:99", "Hash(String, Reply) overwrite")
+    seen_keys = 0
+    for k, _ in h {
+      if k.size > 0 {
+        seen_keys += 1
+      }
+    }
+    t.check_eq(seen_keys, 4, "Hash(String, Reply) iteration")
+
+    // Derived structural == and != on unit, single, multi-payload, and recursive ADTs
+    t.check(Event.quit == Event.quit, "ADT unit ==")
+    t.check(Event.quit == :quit, "ADT unit == :shorthand")
+    t.check(:quit == Event.quit, "ADT :shorthand == unit")
+    t.check(:quit != Event.click(1, 2), "ADT :shorthand != payload")
+    t.check(Event.click(1, 2) == Event.click(1, 2), "ADT multi-payload ==")
+    t.check(Event.click(1, 2) != Event.click(1, 3), "ADT multi-payload !=")
+    t.check(Event.click(1, 2) != Event.quit, "ADT different variants !=")
+    t.check(Event.move(1, 2, "a") == Event.move(1, 2, "a"), "ADT 3-payload ==")
+    t.check(Event.move(1, 2, "a") != Event.move(1, 2, "b"), "ADT 3-payload !=")
+
+    a1 = Reply.array([Reply.simple("x"), Reply.array([Reply.integer(5), Reply.null])])
+    a2 = Reply.array([Reply.simple("x"), Reply.array([Reply.integer(5), Reply.null])])
+    a3 = Reply.array([Reply.simple("x"), Reply.array([Reply.integer(6), Reply.null])])
+    t.check(a1 == a2, "recursive ADT ==")
+    t.check(a1 != a3, "recursive ADT !=")
+
+    // Array(ADT).has and container ==
+    evs = [Event.quit, Event.click(3, 4)]
+    t.check(evs.has(Event.click(3, 4)), "Array(ADT).has present")
+    t.check(!evs.has(Event.click(3, 5)), "Array(ADT).has absent")
+
+    h2: Hash(String, Reply) = Hash(String, Reply).new()
+    h2["ok"] = Reply.simple("PONG")
+    h2["n"] = Reply.integer(99)
+    h2["nil"] = Reply.null
+    h2["arr"] = Reply.array([Reply.bulk("a"), Reply.integer(1)])
+    t.check(h == h2, "Hash(String, Reply) ==")
+    h2["n"] = Reply.integer(100)
+    t.check(h != h2, "Hash(String, Reply) !=")
+    nil
+  })
+
+  t.test("adt-clone-and-mutex", () {
+    // Shareable ADT clone
+    ev = Event.move(5, 6, "up")
+    ev2 = ev.clone()
+    t.check(ev == ev2, "shareable ADT clone equals original")
+
+    // Deep-copy isolation on recursive mutable-array ADT
+    inner = [Reply.simple("a"), Reply.integer(1)]
+    orig = Reply.array(inner)
+    copied = orig.clone()
+    t.check(orig == copied, "cloned recursive ADT equals original")
+    inner.push(Reply.simple("mutated"))
+    t.check(orig != copied, "mutating original array does not affect clone")
+    t.check_eq(copied.summary(), "[simple:a,int:1]", "clone kept original elements")
+
+    // Unshareable ADT inside Mutex leaving via clone()
+    init_r = Reply.array([Reply.bulk("locked")])
+    mu = sync.Mutex(Reply).new(init_r)
+    snap = mu.with (r) { r.clone() }
+    t.check_eq(snap.summary(), "[bulk:locked]", "unshareable ADT leaves Mutex via clone()")
+    nil
+  })
+
   t.test("adt-refusals", () {
     dir = t.temp_dir()
     cases = [

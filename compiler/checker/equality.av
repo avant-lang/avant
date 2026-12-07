@@ -522,6 +522,24 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
   if ty.is_nilable() {
     return checker_self.eq_missing(ty_without_nil(ty), seen)
   }
+  if ty.is_adt() {
+    key = ty_seen_key(ty)
+    if seen.has(key) {
+      return ""
+    }
+    seen.push(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          res = checker_self.eq_missing(pt, seen)
+          if res.size > 0 {
+            return res
+          }
+        }
+      }
+    }
+    return ""
+  }
   if ty.is_union() {
     key = ty_seen_key(ty)
     if seen.has(key) {
@@ -588,21 +606,82 @@ pub fn (checker_self: Checker) derive_eq_method(sty: Ty, loc: Location) {
   fnn.params.push(Param.new(sloc, "other", ty_to_type_name(sty, sloc)))
   body = Expr.new(ex_bool, sloc)
   body.bool_val = true
-  first = true
-  for f in sty.fields {
-    cmp = Expr.new(ex_binary, sloc)
-    cmp.op = tk_eq_eq
-    cmp.left = eq_field_of(sloc, "self", f.name)
-    cmp.right = eq_field_of(sloc, "other", f.name)
-    if first {
-      body = cmp
-      first = false
-    } else {
-      both = Expr.new(ex_binary, sloc)
-      both.op = tk_amp_amp
-      both.left = body
-      both.right = cmp
-      body = both
+  if sty.is_adt() {
+    sw = Expr.new(ex_switch, sloc)
+    self_ex = Expr.new(ex_name, sloc)
+    self_ex.ident = "self"
+    sw.cond = self_ex
+    vnames = sty.enum_names()
+    for vi, vname in vnames {
+      ps = sty.adt_payloads(vi)
+      outer_arm = SwitchCase.new(sloc)
+      ol = CaseLabel.new(lb_member, sloc)
+      ol.text = vname
+      for pj in 0..ps.size {
+        ol.binds.push("__avant_a${pj}")
+      }
+      outer_arm.labels.push(ol)
+      inner_sw = Expr.new(ex_switch, sloc)
+      other_ex = Expr.new(ex_name, sloc)
+      other_ex.ident = "other"
+      inner_sw.cond = other_ex
+      inner_arm = SwitchCase.new(sloc)
+      il = CaseLabel.new(lb_member, sloc)
+      il.text = vname
+      for pj2 in 0..ps.size {
+        il.binds.push("__avant_b${pj2}")
+      }
+      inner_arm.labels.push(il)
+      cmp_body = Expr.new(ex_bool, sloc)
+      cmp_body.bool_val = true
+      for pj3 in 0..ps.size {
+        ae = Expr.new(ex_name, sloc)
+        ae.ident = "__avant_a${pj3}"
+        be = Expr.new(ex_name, sloc)
+        be.ident = "__avant_b${pj3}"
+        eq_ex = Expr.new(ex_binary, sloc)
+        eq_ex.op = tk_eq_eq
+        eq_ex.left = ae
+        eq_ex.right = be
+        if pj3 == 0 {
+          cmp_body = eq_ex
+        } else {
+          both_ex = Expr.new(ex_binary, sloc)
+          both_ex.op = tk_amp_amp
+          both_ex.left = cmp_body
+          both_ex.right = eq_ex
+          cmp_body = both_ex
+        }
+      }
+      inner_arm.body.push(stmt_expr(sloc, cmp_body))
+      inner_sw.cases.push(inner_arm)
+      if vnames.size > 1 {
+        inner_sw.has_else = true
+        fls = Expr.new(ex_bool, sloc)
+        fls.bool_val = false
+        inner_sw.else_body.push(stmt_expr(sloc, fls))
+      }
+      outer_arm.body.push(stmt_expr(sloc, inner_sw))
+      sw.cases.push(outer_arm)
+    }
+    body = sw
+  } else {
+    first = true
+    for f in sty.fields {
+      cmp = Expr.new(ex_binary, sloc)
+      cmp.op = tk_eq_eq
+      cmp.left = eq_field_of(sloc, "self", f.name)
+      cmp.right = eq_field_of(sloc, "other", f.name)
+      if first {
+        body = cmp
+        first = false
+      } else {
+        both = Expr.new(ex_binary, sloc)
+        both.op = tk_amp_amp
+        both.left = body
+        both.right = cmp
+        body = both
+      }
     }
   }
   fnn.body.push(stmt_expr(sloc, body))
@@ -872,7 +951,7 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
   if !checker_self.eq_is_compare(op) {
     return nil
   }
-  right = checker_self.check_expr(r)
+  right = checker_self.check_expr_flag(r, left.is_adt(), left)
   if checker_self.has_err() {
     return checker_self.t_bool()
   }
@@ -1011,7 +1090,7 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
     checker_self.fail(expr.loc, "${expr.callee} compares the elements with ==: ${checker_self.eq_refusal(e, missing)}")
     return
   }
-  if e.is_struct() {
+  if e.is_struct() || e.is_adt() {
     checker_self.derive_eq_method(e, expr.loc)
   }
   name = "__avant_${expr.callee}"

@@ -58,6 +58,27 @@ pub fn (checker_self: Checker) clone_shares(ty: Ty): Bool {
     }
     return true
   }
+  if ty.is_adt() {
+    if !ty_walk_enter(ty, wk_clone) {
+      return true
+    }
+    ok = true
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if !checker_self.clone_shares(pt) {
+            ok = false
+            break
+          }
+        }
+        if !ok {
+          break
+        }
+      }
+    }
+    ty_walk_leave(ty, wk_clone)
+    return ok
+  }
   if ty.is_union() {
     for m in ty.members {
       if !checker_self.clone_shares(m) {
@@ -125,6 +146,27 @@ pub fn (checker_self: Checker) clone_problem(ty: Ty, seen: Array(String), path: 
     ty_walk_leave(ty, wk_clone)
     return found
   }
+  if ty.is_adt() {
+    key = "${ty.mod_name}.${ty.name}"
+    for s in seen {
+      if s == key {
+        return ""
+      }
+    }
+    seen.push(key)
+    if info = ty.members_of {
+      for vi, row in info.payloads {
+        vname = ty.enum_names()[vi]
+        for pt in row {
+          got = checker_self.clone_problem(pt, seen, "${path}.${vname}")
+          if got.size > 0 {
+            return got
+          }
+        }
+      }
+    }
+    return ""
+  }
   if ty.is_class() || ty.is_struct() {
     key = "${ty.mod_name}.${ty.name}"
     for s in seen {
@@ -167,7 +209,7 @@ pub fn (checker_self: Checker) check_clone_call(expr: Expr, object: Ty, expected
     checker_self.fail(expr.loc, "cannot clone ${object.show()}: ${problem}")
     return object
   }
-  if (object.is_class() || object.is_struct()) && !checker_self.clone_shares(object) {
+  if (object.is_class() || object.is_struct() || object.is_adt()) && !checker_self.clone_shares(object) {
     checker_self.derive_clone_method(object, expr.loc)
     return checker_self.dispatch_method(expr, object, expected)
   }
@@ -361,21 +403,66 @@ pub fn (checker_self: Checker) derive_clone_method(sty: Ty, loc: Location) {
   fnn.vis = true
   fnn.lazy = true
   fnn.return_type = ty_to_type_name(sty, sloc)
-  lit = Expr.new(ex_struct, sloc)
-  lit.type_name = sty.name
-  lit.derived = true
-  for f in sty.fields {
-    v = eq_field_of(sloc, "self", f.name)
-    if !checker_self.clone_shares(f.ty) {
-      call = Expr.new(ex_call, sloc)
-      call.callee = "clone"
-      call.receiver = v
-      v = call
+  if sty.is_adt() {
+    sw = Expr.new(ex_switch, sloc)
+    self_ex = Expr.new(ex_name, sloc)
+    self_ex.ident = "self"
+    sw.cond = self_ex
+    vnames = sty.enum_names()
+    for vi, vname in vnames {
+      ps = sty.adt_payloads(vi)
+      arm = SwitchCase.new(sloc)
+      lbl = CaseLabel.new(lb_member, sloc)
+      lbl.text = vname
+      for pj in 0..ps.size {
+        lbl.binds.push("__avant_c${pj}")
+      }
+      arm.labels.push(lbl)
+      type_ex = Expr.new(ex_name, sloc)
+      type_ex.ident = sty.name
+      if ps.size == 0 {
+        fe = Expr.new(ex_field, sloc)
+        fe.object = type_ex
+        fe.ident = vname
+        arm.body.push(stmt_expr(sloc, fe))
+      } else {
+        ctor = Expr.new(ex_call, sloc)
+        ctor.receiver = type_ex
+        ctor.callee = vname
+        for pj2, pt in ps {
+          ae = Expr.new(ex_name, sloc)
+          ae.ident = "__avant_c${pj2}"
+          if !checker_self.clone_shares(pt) {
+            cl = Expr.new(ex_call, sloc)
+            cl.callee = "clone"
+            cl.receiver = ae
+            ctor.args.push(cl)
+          } else {
+            ctor.args.push(ae)
+          }
+        }
+        arm.body.push(stmt_expr(sloc, ctor))
+      }
+      sw.cases.push(arm)
     }
-    lit.field_names.push(f.name)
-    lit.field_exprs.push(v)
+    fnn.body.push(stmt_expr(sloc, sw))
+  } else {
+    lit = Expr.new(ex_struct, sloc)
+    lit.type_name = sty.name
+    lit.derived = true
+    for f in sty.fields {
+      v = eq_field_of(sloc, "self", f.name)
+      if !checker_self.clone_shares(f.ty) {
+        call = Expr.new(ex_call, sloc)
+        call.callee = "clone"
+        call.receiver = v
+        v = call
+      }
+      lit.field_names.push(f.name)
+      lit.field_exprs.push(v)
+    }
+    fnn.body.push(stmt_expr(sloc, lit))
   }
-  fnn.body.push(stmt_expr(sloc, lit))
   checker_self.attach_method_fn(fnn)
   params: Array(Ty) = []
   sig = FuncSig.new(fnn.name, fnn, params, sty)

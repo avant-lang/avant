@@ -1150,7 +1150,7 @@ fn main {
 }
 ```
 
-Payload-carrying enums also support `enum MyErr: Error` (with `fn message: String`), methods on `self`, and concurrency checking (`spawn` and `sync.Mutex` verify every variant's payload types). Direct infinite-size self-recursion (`enum Bad { wrap(Bad) }`) and explicit integer assignments (`= 1`) on payload enums are refused at compile time.
+Payload-carrying enums also support `enum MyErr: Error` (with `fn message: String`), methods on `self`, `Hash(K, V)` values, derived structural `==` / `!=` (including unit shorthand `ev == :quit` and `Array.has`), derived deep `clone()`, and concurrency checking (`spawn` and `sync.Mutex` verify every variant's payload types, and freshly constructed variants or `.clone()` can enter or leave a `Mutex`). Direct infinite-size self-recursion (`enum Bad { wrap(Bad) }`) and explicit integer assignments (`= 1`) on payload enums are refused at compile time.
 
 ## Nil and unions
 
@@ -6151,7 +6151,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.63.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.64.0 `--release --cpu=v3` on 2026-12-07 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6159,7 +6159,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **82.130** | 26.7 MB | 1.00× | 1.00× | 1.00× |
+| Avant | **82.018** | 26.7 MB | 1.00× | 1.00× | 1.00× |
 | C (Clang) | 138.008 | **23.0 MB** | 1.68× | 0.86× | 2.14× |
 | C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.77× |
 | Rust | 137.709 | 29.3 MB | 1.68× | 1.10× | 1.71× |
@@ -6170,7 +6170,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 348,552 | 3.8 MB | **4,218,682** | 4.2 MB |
+| Avant (`std.http`) | 349,626 | 3.8 MB | **4,170,741** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6183,7 +6183,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 77,113 | 5.0 MB |
+| Avant (`std.http`) | 79,365 | 5.0 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6191,11 +6191,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.63.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-07, release 0.64.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 5 runs (7 for reference rows), the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **39.8** | 5.08 | 233 | **0.313** | 17.0 | 34.6 | 140 | 0.549 | 86.1 |
+| Avant | **39.8** | 5.08 | 237 | **0.325** | 17.0 | 34.5 | 139 | 0.551 | 85.9 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
