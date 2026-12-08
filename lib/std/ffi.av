@@ -12,9 +12,9 @@ lib avant_ffi_rt {
   fun avant_ffi_argv_ptrs(handle: Ptr(Void)): Ptr(Ptr(UInt8))
   fun avant_ffi_argv_lens(handle: Ptr(Void)): Ptr(Int)
   fun avant_ffi_argv_free(handle: Ptr(Void))
-  fun avant_blocking_mark: Int32
-  fun avant_blocking_pin(obj: Buf, with_buf: Int32)
-  fun avant_blocking_release(mark: Int32)
+  fun avant_ffi_buf_mark: Int32
+  fun avant_ffi_buf_pin(buf: Buf)
+  fun avant_ffi_buf_unpin(mark: Int32)
   fun avant_buf_data_ptr(buf: Buf): Ptr(UInt8)
 }
 
@@ -74,8 +74,8 @@ pub fn with_c_argv(args: Array(String), f: fn(CArgv): T): T {
 // copy for the duration of `f`. Pins `buf` and its backing byte array so the
 // pointer stays valid even across `blocking` FFI calls while the GC runs.
 pub fn with_buf_bytes(buf: Buf, f: fn(Ptr(UInt8), Int): T): T {
-  mark = avant_ffi_rt.avant_blocking_mark()
-  avant_ffi_rt.avant_blocking_pin(buf, 1.to_i32())
-  defer avant_ffi_rt.avant_blocking_release(mark)
+  mark = avant_ffi_rt.avant_ffi_buf_mark()
+  avant_ffi_rt.avant_ffi_buf_pin(buf)
+  defer avant_ffi_rt.avant_ffi_buf_unpin(mark)
   f(avant_ffi_rt.avant_buf_data_ptr(buf), buf.size)
 }

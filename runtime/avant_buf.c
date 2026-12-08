@@ -1010,12 +1010,25 @@ double avant_bytes_read_f64_le(const char *s, avant_int offset) {
   return v;
 }
 
-/* Raw byte pointer for zero-copy FFI (std.ffi.with_buf_bytes pins the Buf and
- * its backing buffer first). Never returns NULL. */
+/* Raw byte pointer and scoped pin helpers for zero-copy FFI
+ * (std.ffi.with_buf_bytes). Dedicated symbol names avoid colliding with the
+ * compiler's polymorphic internal avant_blocking_pin signature. */
 const uint8_t *avant_buf_data_ptr(void *buf) {
   AvantBuf *b = (AvantBuf *)buf;
   if (!b || !b->data) {
     return (const uint8_t *)"";
   }
   return (const uint8_t *)b->data;
+}
+
+int32_t avant_ffi_buf_mark(void) {
+  return avant_blocking_mark();
+}
+
+void avant_ffi_buf_pin(void *buf) {
+  avant_blocking_pin(buf, 1);
+}
+
+void avant_ffi_buf_unpin(int32_t mark) {
+  avant_blocking_release(mark);
 }
