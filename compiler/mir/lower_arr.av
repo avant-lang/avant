@@ -1394,7 +1394,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     b.call(r, "avant_array_slice", sargs)
     return b.copy_local(r)
   }
-  if args.size > 0 && name != "reserve" {
+  if args.size > 0 && name != "reserve" && name != "truncate" {
     lw.refuse(e.loc, "Array.${name} with arguments")
     return zero
   }
@@ -1438,6 +1438,38 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
       b.call(-1, "avant_array_zero_range", four)
     }
     b.assign(b.field(b.deref(b.pl(h2)), 1), b.rv_use(b.c_i32(0)))
+    return zero
+  }
+  if name == "truncate" && args.size == 1 {
+    new_n = lw.lower_expr(args[0])
+    if lw.failed() {
+      return zero
+    }
+    lw.at(e.loc)
+    lw.frozen_check(h2, mir_frozen_clear(), e.loc)
+    nv = lw.hold(new_n, mt_int)
+    // Trap if new_n < 0.
+    neg = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(nv), b.c_i64(0)))
+    b_neg = b.block()
+    b_ok = b.block()
+    b.branch(neg, b_neg, b_ok)
+    b.at(b_neg)
+    lw.trap_close(b_ok, "avant_trap_negative", [b.copy_local(nv), b.c_i32(0)], e.loc)
+    cur = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h2)), 1))))
+    cur_i = lw.tmp(mt_int, b.rv_cast(cur, mt_int))
+    shrink = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(nv), cur_i))
+    b_shrink = b.block()
+    b_done = b.block()
+    b.branch(shrink, b_shrink, b_done)
+    b.at(b_shrink)
+    if b.types.ref_carrying(et) {
+      four = [b.copy_local(h2), b.copy_local(nv), cur_i, lw.elem_size(aty)]
+      b.call(-1, "avant_array_zero_range", four)
+    }
+    nv32 = lw.tmp(mt_i32, b.rv_cast(b.copy_local(nv), mt_i32))
+    b.assign(b.field(b.deref(b.pl(h2)), 1), b.rv_use(nv32))
+    b.goto(b_done)
+    b.at(b_done)
     return zero
   }
   if name == "reverse" {

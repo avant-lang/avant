@@ -904,54 +904,88 @@ static const uint8_t *bytes_read_check(const char *s, avant_int offset, size_t w
 
 avant_int avant_bytes_read_u16_be(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 2);
-  return (avant_int)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
+  uint16_t u;
+  memcpy(&u, p, 2);
+  return (avant_int)__builtin_bswap16(u);
 }
 
 avant_int avant_bytes_read_u16_le(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 2);
-  return (avant_int)(((uint32_t)p[1] << 8) | (uint32_t)p[0]);
+  uint16_t u;
+  memcpy(&u, p, 2);
+  return (avant_int)u;
+}
+
+avant_int avant_bytes_read_u32_be(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 4);
+  uint32_t u;
+  memcpy(&u, p, 4);
+  return (avant_int)__builtin_bswap32(u);
+}
+
+avant_int avant_bytes_read_u32_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 4);
+  uint32_t u;
+  memcpy(&u, p, 4);
+  return (avant_int)u;
 }
 
 avant_int avant_bytes_read_i32_be(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 4);
-  uint32_t u = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-  return (avant_int)(int32_t)u;
+  uint32_t u;
+  memcpy(&u, p, 4);
+  return (avant_int)(int32_t)__builtin_bswap32(u);
 }
 
 avant_int avant_bytes_read_i32_le(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 4);
-  uint32_t u = ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
+  uint32_t u;
+  memcpy(&u, p, 4);
   return (avant_int)(int32_t)u;
 }
 
-avant_int avant_bytes_read_i64_be(const char *s, avant_int offset) {
+uint64_t avant_bytes_read_u64_be(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 8);
-  uint64_t u = 0;
-  for (int i = 0; i < 8; i++) {
-    u = (u << 8) | (uint64_t)p[i];
-  }
-  return (avant_int)u;
+  uint64_t u;
+  memcpy(&u, p, 8);
+  return __builtin_bswap64(u);
+}
+
+uint64_t avant_bytes_read_u64_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 8);
+  uint64_t u;
+  memcpy(&u, p, 8);
+  return u;
+}
+
+avant_int avant_bytes_read_i64_be(const char *s, avant_int offset) {
+  return (avant_int)avant_bytes_read_u64_be(s, offset);
 }
 
 avant_int avant_bytes_read_i64_le(const char *s, avant_int offset) {
-  const uint8_t *p = bytes_read_check(s, offset, 8);
-  uint64_t u = 0;
-  for (int i = 7; i >= 0; i--) {
-    u = (u << 8) | (uint64_t)p[i];
-  }
-  return (avant_int)u;
+  return (avant_int)avant_bytes_read_u64_le(s, offset);
 }
 
 double avant_bytes_read_f64_be(const char *s, avant_int offset) {
-  uint64_t u = (uint64_t)avant_bytes_read_i64_be(s, offset);
+  uint64_t u = avant_bytes_read_u64_be(s, offset);
   double v = 0.0;
   memcpy(&v, &u, 8);
   return v;
 }
 
 double avant_bytes_read_f64_le(const char *s, avant_int offset) {
-  uint64_t u = (uint64_t)avant_bytes_read_i64_le(s, offset);
+  uint64_t u = avant_bytes_read_u64_le(s, offset);
   double v = 0.0;
   memcpy(&v, &u, 8);
   return v;
+}
+
+/* Raw byte pointer for zero-copy FFI (std.ffi.with_buf_bytes pins the Buf and
+ * its backing buffer first). Never returns NULL. */
+const uint8_t *avant_buf_data_ptr(void *buf) {
+  AvantBuf *b = (AvantBuf *)buf;
+  if (!b || !b->data) {
+    return (const uint8_t *)"";
+  }
+  return (const uint8_t *)b->data;
 }
