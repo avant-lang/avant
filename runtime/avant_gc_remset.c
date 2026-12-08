@@ -385,13 +385,14 @@ static inline __attribute__((always_inline)) void barrier_carded_rem(void *obj, 
  * instructions). */
 static __attribute__((noinline)) void barrier_slot_span(void *obj, void *slot) {
   AvantHeader *h = avant_header(obj);
+  uint64_t desc = gc_heap.refs[h->type_id];
   uint8_t *end = (uint8_t *)obj + h->size;
-  if (!(gc_heap.refs[h->type_id] & TYPE_REFS_CARD)) {
+  if (!(desc & TYPE_REFS_CARD)) {
     avant_barrier(obj);
     return;
   }
   if ((uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < end) {
-    uint8_t *last = (uint8_t *)slot + (size_t)(gc_heap.refs[h->type_id] >> TYPE_REFS_SPAN_SHIFT) - 1;
+    uint8_t *last = (uint8_t *)slot + (size_t)(desc >> TYPE_REFS_SPAN_SHIFT) - 1;
     uint64_t c = gc_card_index(slot);
     uint64_t ce;
     if (last >= end) {
@@ -434,6 +435,10 @@ void avant_barrier_slot(void *obj, void *slot) {
     h = avant_header(obj);
     if ((avant_hdr_flags(h) & (AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_LARGE)) ==
         (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE)) {
+      uint16_t f2 = avant_hdr_flags(h);
+      if ((f2 & (AVANT_FLAG_REMC | AVANT_FLAG_CARD_ALL)) == (AVANT_FLAG_REMC | AVANT_FLAG_CARD_ALL)) {
+        return;
+      }
       /* A pointer buffer's slot is one word, in one card. */
       if (h->type_id == AVANT_TYPE_PTRS) {
         if ((uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < (uint8_t *)obj + h->size) {

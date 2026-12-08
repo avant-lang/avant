@@ -21,12 +21,12 @@ readonly MIRROR_FILE="/etc/apt/apt-mirrors.txt"
 readonly APT_CONFIG_FILE="/etc/apt/apt.conf.d/99-ci-apt-reliability"
 
 # Candidate full archives tried one at a time (whole-run failover).
-# kernel.org and xTom are fast US mirrors; archive.ubuntu.com is Canonical's
-# primary archive; Pilot Fiber is kept last as an additional fallback.
+# xTom and Canonical's primary archive are tried first; kernel.org (which
+# redirects to mirrors.edge.kernel.org) and Pilot Fiber are fallbacks.
 readonly MIRROR_CANDIDATES=(
-  "https://mirrors.kernel.org/ubuntu/"
   "https://mirrors.xtom.com/ubuntu/"
   "https://archive.ubuntu.com/ubuntu/"
+  "https://mirrors.kernel.org/ubuntu/"
   "https://mirror.pilotfiber.com/ubuntu/"
 )
 
@@ -114,6 +114,7 @@ trap cleanup EXIT
 
 cat >"$tmp_config" <<EOF
 // Managed by setup-apt-mirrors.sh.
+Acquire::ForceIPv4 "true";
 Acquire::Retries "${APT_RETRIES}";
 Acquire::Queue-Mode "host";
 Acquire::http::Timeout "${APT_TIMEOUT}";
@@ -182,7 +183,23 @@ select_mirror() {
   prev_direct_uri="$uri"
 }
 
+install_pkgs=()
+if [[ "${1:-}" == "--install" ]]; then
+  shift
+  install_pkgs=("$@")
+fi
+
 apt-config dump >/dev/null
+
+# In --install mode, try installing with the already-configured mirror first so
+# healthy runs avoid an unnecessary apt-get update; if that fails, fall through
+# to whole-run mirror failover below.
+if (( ${#install_pkgs[@]} > 0 )); then
+  if "${SUDO[@]}" apt-get install -y --no-install-recommends "${install_pkgs[@]}"; then
+    exit 0
+  fi
+  log "APT install failed on current mirror; failing over across Ubuntu mirrors"
+fi
 
 selected_uri=""
 for uri in "${MIRROR_CANDIDATES[@]}"; do
@@ -190,14 +207,22 @@ for uri in "${MIRROR_CANDIDATES[@]}"; do
   select_mirror "$uri"
   "${SUDO[@]}" rm -rf /var/lib/apt/lists/*
   if "${SUDO[@]}" apt-get update; then
-    selected_uri="$uri"
-    break
+    if (( ${#install_pkgs[@]} == 0 )) || "${SUDO[@]}" apt-get install -y --no-install-recommends "${install_pkgs[@]}"; then
+      selected_uri="$uri"
+      break
+    fi
+    log "APT install failed against ${uri}; trying next mirror"
+  else
+    log "APT update failed against ${uri}; trying next mirror"
   fi
-  log "APT update failed against ${uri}; trying next mirror"
 done
 
 if [[ -z "$selected_uri" ]]; then
-  error "All Ubuntu APT mirrors failed apt-get update"
+  if (( ${#install_pkgs[@]} > 0 )); then
+    error "All Ubuntu APT mirrors failed apt-get install ${install_pkgs[*]}"
+  else
+    error "All Ubuntu APT mirrors failed apt-get update"
+  fi
   exit 1
 fi
 

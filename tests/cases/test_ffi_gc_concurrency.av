@@ -132,6 +132,24 @@ fn main: Int {
     nil
   })
 
+  t.test("gc-finalize-live-survives-young-gc", () {
+    dropped: Array(Int) = []
+    on_drop = (id: Int) { dropped.push(id) }
+    kept = FinalizedBox.new(99, on_drop)
+    // Allocate enough short-lived objects to trigger multiple young GCs
+    // (including in-place aging and S+ evacuation) while `kept` stays live.
+    total = 0
+    for i in 0..80000 {
+      s = "young-churn-${i}-payload"
+      total += s.size
+    }
+    t.check(total > 0, "churn allocated")
+    t.check(!dropped.has(99), "live finalized object survived young GCs")
+    t.check_eq(kept.id, 99, "kept object intact after young GCs")
+    kept.close()
+    nil
+  })
+
   t.test("channel-move-owned-class-and-task-alias", () {
     ch = sync.Channel(OwnedHandle).new(4)
 

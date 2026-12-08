@@ -443,7 +443,16 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
       ncap = array_grow_last(ncap, min_cap, elem_size);
       break;
     }
-    ncap *= 2;
+    if ((uint64_t)ncap * elem_size >= 4194304ull) {
+      int32_t step = ncap >> 1;
+      if (ncap > INT32_MAX - step) {
+        ncap = array_grow_last(ncap, min_cap, elem_size);
+        break;
+      }
+      ncap += step;
+    } else {
+      ncap *= 2;
+    }
   }
   uint64_t bytes = (uint64_t)ncap * elem_size;
   /* RC1: the allocation may collect; a is a handle, a->buf is read after
@@ -1274,6 +1283,29 @@ void avant_array_reverse(void *arr, uint64_t elem_size) {
 void *avant_array_copy(void *arr, uint64_t elem_size, uint32_t buf_type_id) {
   AvantArray *a = (AvantArray *)arr;
   AvantArray *r = NULL;
+  if (a && a->buf && a->size > 0) {
+    uint64_t bytes = (uint64_t)a->size * elem_size;
+    if (bytes - 1u < AVANT_INLINE_MAX) {
+      uint8_t *b = avant_gc_bump;
+      uint8_t *lim = avant_gc_limit;
+      uint64_t tr = (sizeof(AvantHeader) + sizeof(AvantArray) + 7u) & ~(uint64_t)7u;
+      uint64_t tb = (sizeof(AvantHeader) + bytes + 7u) & ~(uint64_t)7u;
+      if (__builtin_expect(lim != NULL && tr + tb <= (uint64_t)(lim - b) &&
+                               (avant_nursery_held < avant_young_bytes || avant_gc_hold_open),
+                           1)) {
+        r = (AvantArray *)avant_alloc_try_inline(sizeof(AvantArray), AVANT_TYPE_ARRAY_OBJ, 0);
+        void *nbuf = avant_alloc_try_inline(bytes, buf_type_id, 0);
+        if (__builtin_expect(r != NULL && nbuf != NULL, 1)) {
+          memcpy(nbuf, a->buf, (size_t)bytes);
+          avant_barrier(r);
+          r->buf = nbuf;
+          r->size = a->size;
+          r->cap = a->size;
+          return r;
+        }
+      }
+    }
+  }
   AVANT_GC_SCOPE(2);
   AVANT_GC_ROOT(0, &a);
   AVANT_GC_ROOT(1, &r);
@@ -1303,6 +1335,30 @@ void *avant_array_slice(void *arr, avant_int start, avant_int stop, uint64_t ele
   avant_int n = a ? a->size : 0;
   if (start < 0 || stop < start || stop > n) {
     avant_trap_slice(start, stop, n);
+  }
+  if (stop > start) {
+    int32_t len = (int32_t)(stop - start);
+    uint64_t bytes = (uint64_t)len * elem_size;
+    if (bytes - 1u < AVANT_INLINE_MAX) {
+      uint8_t *b = avant_gc_bump;
+      uint8_t *lim = avant_gc_limit;
+      uint64_t tr = (sizeof(AvantHeader) + sizeof(AvantArray) + 7u) & ~(uint64_t)7u;
+      uint64_t tb = (sizeof(AvantHeader) + bytes + 7u) & ~(uint64_t)7u;
+      if (__builtin_expect(lim != NULL && tr + tb <= (uint64_t)(lim - b) &&
+                               (avant_nursery_held < avant_young_bytes || avant_gc_hold_open),
+                           1)) {
+        r = (AvantArray *)avant_alloc_try_inline(sizeof(AvantArray), AVANT_TYPE_ARRAY_OBJ, 0);
+        void *nbuf = avant_alloc_try_inline(bytes, buf_type_id, 0);
+        if (__builtin_expect(r != NULL && nbuf != NULL, 1)) {
+          memcpy(nbuf, (char *)a->buf + (size_t)start * (size_t)elem_size, (size_t)bytes);
+          avant_barrier(r);
+          r->buf = nbuf;
+          r->size = len;
+          r->cap = len;
+          return r;
+        }
+      }
+    }
   }
   AVANT_GC_SCOPE(2);
   AVANT_GC_ROOT(0, &a);

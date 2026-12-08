@@ -85,12 +85,12 @@ void gc_finalizers_young_sweep(void) {
   pp = &gc_fin_head;
   while (*pp) {
     GcFinalizer *f = *pp;
-    if (avant_is_young(f->obj)) {
-      AvantHeader *h = avant_header(f->obj);
-      if (h->flags & AVANT_FLAG_FORWARDED) {
-        f->obj = gc_forward_of(h);
-        pp = &f->next;
-      } else if (h->flags & AVANT_FLAG_MARKED) {
+    AvantHeader *h = avant_header(f->obj);
+    if (h->flags & AVANT_FLAG_FORWARDED) {
+      f->obj = gc_forward_of(h);
+      pp = &f->next;
+    } else if (avant_is_young(f->obj)) {
+      if (h->flags & AVANT_FLAG_MARKED) {
         pp = &f->next;
       } else {
         *pp = f->next;
@@ -124,7 +124,7 @@ static void gc_finalizers_full_sweep(void) {
   }
 }
 
-static void gc_finalizers_forward(void) {
+void gc_finalizers_forward(void) {
   GcFinalizer *f;
   if (!gc_fin_head) {
     return;

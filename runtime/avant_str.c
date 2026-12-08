@@ -303,6 +303,92 @@ char *avant_str_concat(const char *a, const char *b) {
   return p;
 }
 
+char *avant_str_concat3(const char *a, const char *b, const char *c) {
+  if (!a) {
+    a = AVANT_STR_EMPTY;
+  }
+  if (!b) {
+    b = AVANT_STR_EMPTY;
+  }
+  if (!c) {
+    c = AVANT_STR_EMPTY;
+  }
+  size_t na = avant_str_n(a);
+  size_t nb = avant_str_n(b);
+  size_t nc = avant_str_n(c);
+  uint64_t total = (uint64_t)na + (uint64_t)nb + (uint64_t)nc;
+  if (total == 0) {
+    return (char *)AVANT_STR_EMPTY;
+  }
+  char *p = avant_str_alloc_try(total);
+  if (!p) {
+    AVANT_GC_SCOPE(3);
+    AVANT_GC_ROOT(0, &a);
+    AVANT_GC_ROOT(1, &b);
+    AVANT_GC_ROOT(2, &c);
+    p = avant_str_alloc(total);
+  }
+  if (na) {
+    copy_short(p, avant_str_bytes(a, &na), na);
+  }
+  if (nb) {
+    copy_short(p + na, avant_str_bytes(b, &nb), nb);
+  }
+  if (nc) {
+    copy_short(p + na + nb, avant_str_bytes(c, &nc), nc);
+  }
+  p[total] = 0;
+  avant_str_tag(p);
+  return p;
+}
+
+char *avant_str_concat4(const char *a, const char *b, const char *c, const char *d) {
+  if (!a) {
+    a = AVANT_STR_EMPTY;
+  }
+  if (!b) {
+    b = AVANT_STR_EMPTY;
+  }
+  if (!c) {
+    c = AVANT_STR_EMPTY;
+  }
+  if (!d) {
+    d = AVANT_STR_EMPTY;
+  }
+  size_t na = avant_str_n(a);
+  size_t nb = avant_str_n(b);
+  size_t nc = avant_str_n(c);
+  size_t nd = avant_str_n(d);
+  uint64_t total = (uint64_t)na + (uint64_t)nb + (uint64_t)nc + (uint64_t)nd;
+  if (total == 0) {
+    return (char *)AVANT_STR_EMPTY;
+  }
+  char *p = avant_str_alloc_try(total);
+  if (!p) {
+    AVANT_GC_SCOPE(4);
+    AVANT_GC_ROOT(0, &a);
+    AVANT_GC_ROOT(1, &b);
+    AVANT_GC_ROOT(2, &c);
+    AVANT_GC_ROOT(3, &d);
+    p = avant_str_alloc(total);
+  }
+  if (na) {
+    copy_short(p, avant_str_bytes(a, &na), na);
+  }
+  if (nb) {
+    copy_short(p + na, avant_str_bytes(b, &nb), nb);
+  }
+  if (nc) {
+    copy_short(p + na + nb, avant_str_bytes(c, &nc), nc);
+  }
+  if (nd) {
+    copy_short(p + na + nb + nc, avant_str_bytes(d, &nd), nd);
+  }
+  p[total] = 0;
+  avant_str_tag(p);
+  return p;
+}
+
 /* bytes_to_str: the bytes are an Array(Int)'s elements (avant_int). */
 char *avant_str_from_int_bytes(void *arr) {
   AvantArray *a = (AvantArray *)arr;
@@ -893,6 +979,9 @@ char *avant_str_fmt_float(double v, avant_int prec) {
 }
 
 int32_t avant_str_eq(const char *a, const char *b) {
+  if (a == b) {
+    return 1;
+  }
   size_t na;
   size_t nb;
   a = avant_str_bytes(a, &na);
@@ -900,20 +989,89 @@ int32_t avant_str_eq(const char *a, const char *b) {
   if (na != nb) {
     return 0;
   }
+  if (na == 0) {
+    return 1;
+  }
+  if (a[0] != b[0]) {
+    return 0;
+  }
+  if (na <= 16) {
+    if (na >= 8) {
+      uint64_t a0, b0, a1, b1;
+      memcpy(&a0, a, 8);
+      memcpy(&b0, b, 8);
+      memcpy(&a1, a + na - 8, 8);
+      memcpy(&b1, b + na - 8, 8);
+      return ((a0 ^ b0) | (a1 ^ b1)) == 0 ? 1 : 0;
+    }
+    if (na >= 4) {
+      uint32_t a0, b0, a1, b1;
+      memcpy(&a0, a, 4);
+      memcpy(&b0, b, 4);
+      memcpy(&a1, a + na - 4, 4);
+      memcpy(&b1, b + na - 4, 4);
+      return ((a0 ^ b0) | (a1 ^ b1)) == 0 ? 1 : 0;
+    }
+    if (na == 1) {
+      return 1;
+    }
+    return a[1] == b[1] && (na == 2 || a[2] == b[2]) ? 1 : 0;
+  }
   return memcmp(a, b, na) == 0 ? 1 : 0;
 }
 
 /* String order: byte by byte, then the shorter
  * first, as sort orders Strings (avant_array.c str_cmp_raw); -1, 0 or 1. */
 int32_t avant_str_cmp(const char *a, const char *b) {
+  if (a == b) {
+    return 0;
+  }
   size_t na;
   size_t nb;
   a = avant_str_bytes(a, &na);
   b = avant_str_bytes(b, &nb);
   size_t n = na < nb ? na : nb;
-  int c = n ? memcmp(a, b, n) : 0;
-  if (c != 0) {
-    return c < 0 ? -1 : 1;
+  if (n > 0) {
+    unsigned char ca = (unsigned char)a[0];
+    unsigned char cb = (unsigned char)b[0];
+    if (ca != cb) {
+      return ca < cb ? -1 : 1;
+    }
+    if (n >= 8) {
+      uint64_t a0, b0;
+      memcpy(&a0, a, 8);
+      memcpy(&b0, b, 8);
+      if (a0 != b0) {
+        return __builtin_bswap64(a0) < __builtin_bswap64(b0) ? -1 : 1;
+      }
+      if (n > 8) {
+        int c = memcmp(a + 8, b + 8, n - 8);
+        if (c != 0) {
+          return c < 0 ? -1 : 1;
+        }
+      }
+    } else if (n >= 4) {
+      uint32_t a0, b0;
+      memcpy(&a0, a, 4);
+      memcpy(&b0, b, 4);
+      if (a0 != b0) {
+        return __builtin_bswap32(a0) < __builtin_bswap32(b0) ? -1 : 1;
+      }
+      if (n > 4) {
+        int c = memcmp(a + 4, b + 4, n - 4);
+        if (c != 0) {
+          return c < 0 ? -1 : 1;
+        }
+      }
+    } else if (n > 1) {
+      for (size_t i = 1; i < n; i++) {
+        unsigned char x = (unsigned char)a[i];
+        unsigned char y = (unsigned char)b[i];
+        if (x != y) {
+          return x < y ? -1 : 1;
+        }
+      }
+    }
   }
   return na < nb ? -1 : (na > nb ? 1 : 0);
 }

@@ -1,5 +1,18 @@
 # Avant Language changelog
 
+## 0.67.0 - 2026-12-08
+
+### Changed
+
+* Compiler & MIR optimizations (`compiler/mir/lower_str.av`, `compiler/mir/runs.av`, `compiler/mir/rows.av`, `compiler/mir/lower_call.av`, `compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`, `runtime/avant_str.c`): lowered 3- and 4-part string interpolations to single-allocation `avant_str_concat3` / `avant_str_concat4`; fixed `rn_str_reuse` on split runs and added `llvm.expect.i1` branch-weight hints on fast-path guards; hoisted loop-invariant class fields (`Array`, `Buf`, `String`, `Hash`, `class`) before loop-index passes; elided redundant range-conversion traps on zero-extended `u8` reads and masked values; extended `nonnull align 8 dereferenceable` parameter attributes to `Array`, `class`, and `Hash` in non-collecting functions; marked slow-path runtime helpers `cold`.
+* GC, memory, and runtime optimizations (`runtime/avant_gc_sticky.c`, `runtime/avant_gc_internal.h`, `runtime/avant_gc_remset.c`, `runtime/avant_array.c`, `runtime/avant_buf.c`, `runtime/avant_str.c`, `runtime/avant_task.c`, `lib/std/sync.av`, `runtime/http/ws_server.c`): skipped unremembered mature targets during young remembered-set card/field scanning (`from_mature = 1`), added conditional card marking and early-return in `avant_barrier_slot`; added inline-nursery fast paths to `avant_array_slice` and `avant_array_copy`; switched `Array` and `Buf` growth above 4 MB from 2× to 1.5×; added fast paths (`a == b`, first-byte, inline 16-byte, `bswap64`/`bswap32`) to `avant_str_eq` and `avant_str_cmp`; added exponential backoff in `gate_spin_lock` and single-atomic `gate_release` with branchless `Channel` wrap; bypassed global mutex and linear connection lookup on owner-thread WebSocket sends and upgraded incoming frame unmasking to 8-byte XOR.
+* Release benchmarks: LangArena 50/50 (3-round median) **82.339 s** (34/50 wins, 0.91× median vs. best non-Avant, **26.51 MB** avg peak RSS down from 26.70 MB, **11.779 s** total compile time down from 12.036 s), HTTP Method B **4,196,595 req/s** (peak 4,213,498), HTTP Method A8 **348,457 req/s**, WebSocket **75,086 msg/s** (peak round 86,855), Valk GC whole process **0.547 s** (85.9 MB peak RSS, down from 0.552 s), `std.sqlite` **352 ms**, `std.tls` **1,090 ms**.
+* The compiler is built from v0.66.0.
+
+### Fixed
+
+* Young GC finalizer sweep ordering (`runtime/avant_gc_sticky.c`, `runtime/avant_gc_collect.c`, `runtime/avant_gc_internal.h`, `tests/cases/test_ffi_gc_concurrency.av`): moved `gc_finalizers_young_sweep()` right after `trace_all()` and added `gc_finalizers_forward()` after `splus_evacuate()` so live finalized objects aged in place or evacuated by a young collection are never prematurely finalized.
+
 ## 0.66.0 - 2026-12-07
 
 ### Added

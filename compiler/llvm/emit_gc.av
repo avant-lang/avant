@@ -657,14 +657,14 @@ fn ll_barrier_store(e: LlEmit, o: MOperand): Int {
 // statement's position), or the holder alone when K < 0.
 fn ll_barrier_call(e: LlEmit, h: String, k: Int) {
   if k < 0 {
-    e.line("call void @avant_barrier(ptr ${h})")
+    e.line("call void @avant_barrier(ptr ${h}) #2")
     return
   }
   si = e.si
   e.si = k
   if p = e.f.blocks[e.bk].stmts[k].place {
     slot = e.place_ptr(p)
-    e.line("call void @avant_barrier_slot(ptr ${h}, ptr ${slot})")
+    e.line("call void @avant_barrier_slot(ptr ${h}, ptr ${slot}) #2")
   }
   e.si = si
 }
@@ -673,7 +673,7 @@ fn ll_barrier_call(e: LlEmit, h: String, k: Int) {
 pub fn ll_barrier_at(e: LlEmit, o: MOperand) {
   e.need("avant_barrier_at")
   a = e.value(o)
-  e.line("call void @avant_barrier_at(ptr ${a})")
+  e.line("call void @avant_barrier_at(ptr ${a}) #2")
 }
 
 // The allocation call form; returns the result value.
@@ -864,7 +864,7 @@ pub fn ll_alloc_slow_helper(e: LlEmit) {
   e.need("avant_alloc_slow")
   e.need_intrinsic("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
   e.out.push_str("define internal ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline #0 {\nentry:\n")
-  e.line("%s = call ptr @avant_alloc_slow(i64 %size, i32 %ty)")
+  e.line("%s = call ptr @avant_alloc_slow(i64 %size, i32 %ty) #2")
   e.line("%again = icmp eq ptr %s, null")
   e.line("br i1 %again, label %redo, label %got")
   e.block("got")
@@ -952,7 +952,7 @@ fn ll_alloc_start_bit(e: LlEmit, bump: String) {
 fn ll_alloc_birth(e: LlEmit, r: String, birth: Bool): String {
   if birth {
     e.need("avant_barrier")
-    e.line("call void @avant_barrier(ptr ${r})")
+    e.line("call void @avant_barrier(ptr ${r}) #2")
   }
   r
 }
@@ -1086,7 +1086,7 @@ pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.line("store i32 ${n}, ptr ${sp}, align 8, !tbaa !7")
   e.line("br label %${done}")
   e.block(slow)
-  e.line("call void @avant_buf_push_byte(ptr ${b}, i64 ${v})")
+  e.line("call void @avant_buf_push_byte(ptr ${b}, i64 ${v}) #2")
   e.resync()
   e.line("br label %${done}")
   e.block(done)
@@ -1182,7 +1182,7 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
     e.line("br i1 ${old}, label %${bar}, label %${put}")
     e.block(bar)
     e.need("avant_barrier_slot")
-    e.line("call void @avant_barrier_slot(ptr ${dp}, ptr ${ep})")
+    e.line("call void @avant_barrier_slot(ptr ${dp}, ptr ${ep}) #2")
     e.line("br label %${put}")
     e.block(put)
   }
@@ -1201,12 +1201,12 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
   if slot_form {
     t = e.value(args[2])
     r = e.tmp()
-    e.line("${r} = call ptr @${name}(ptr ${a}, i64 ${v}, i32 ${t})")
+    e.line("${r} = call ptr @${name}(ptr ${a}, i64 ${v}, i32 ${t}) #2")
   } else if name == "avant_array_push_ptr" {
     t = e.value(args[2])
-    e.line("call void @${name}(ptr ${a}, ptr ${v}, i32 ${t})")
+    e.line("call void @${name}(ptr ${a}, ptr ${v}, i32 ${t}) #2")
   } else {
-    e.line("call void @${name}(ptr ${a}, ${et} ${v})")
+    e.line("call void @${name}(ptr ${a}, ${et} ${v}) #2")
   }
   e.resync()
   e.line("br label %${done}")
@@ -1320,9 +1320,9 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
   e.block(slow)
   r = e.tmp()
   if ptr_form {
-    e.line("${r} = call ptr @${name}(ptr ${a})")
+    e.line("${r} = call ptr @${name}(ptr ${a}) #2")
   } else {
-    e.line("${r} = call ptr @${name}(ptr ${a}, i64 ${esz})")
+    e.line("${r} = call ptr @${name}(ptr ${a}, i64 ${esz}) #2")
   }
   e.resync()
   e.line("br label %${done}")
@@ -1367,7 +1367,7 @@ pub fn ll_str_unview(e: LlEmit, name: String, args: Array(MOperand)): String {
   e.line("br i1 ${isv}, label %${view}, label %${done}")
   e.block(view)
   r = e.tmp()
-  e.line("${r} = call ptr @${name}(ptr ${s})")
+  e.line("${r} = call ptr @${name}(ptr ${s}) #2")
   e.resync()
   e.line("br label %${done}")
   e.block(done)
@@ -1457,7 +1457,7 @@ pub fn ll_gc_poll(e: LlEmit) {
   e.line("br i1 ${x}, label %${yes}, label %${cont}")
   e.block(yes)
   ll_gc_frame_ensure(e)
-  e.line("call void @avant_gc_poll()")
+  e.line("call void @avant_gc_poll() #2")
   e.resync()
   e.line("br label %${cont}")
   e.block(cont)
