@@ -130,6 +130,9 @@ pub fn (lw: MirLower) field_mty(t: Ty, loc: Location): Int {
     // function value its pair (mir_opt_fn).
     return lw.field_mty(r, loc)
   }
+  if t.is_carray() {
+    return lw.carray_mty(t, loc)
+  }
   if t.is_union() {
     l = lw.union_layout(t, loc)
     if l < 0 {
@@ -790,8 +793,16 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
     }
     for i in 0..n {
       if !have[i] {
-        lw.refuse(e.loc, "a struct literal without field ${t.fields[i].name}")
-        return b.c_i32(0)
+        if t.fields[i].ty.is_carray() {
+          ft = b.types.layouts[l].fields[i]
+          z = b.temp(ft)
+          b.assign(b.pl(z), b.rv_zero())
+          slots[i] = b.copy_local(z)
+          have[i] = true
+        } else {
+          lw.refuse(e.loc, "a struct literal without field ${t.fields[i].name}")
+          return b.c_i32(0)
+        }
       }
     }
     lw.at(e.loc)
