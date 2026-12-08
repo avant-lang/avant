@@ -1011,6 +1011,112 @@ pub fn ll_str_size(e: LlEmit, args: Array(MOperand)): String {
   r
 }
 
+// Inline fast path for Bytes.read_{u16,u32,i32,u64,i64}_{le,be}: on a flat
+// Bytes object (the common case), check bounds with one unsigned range test
+// and emit a single unaligned load (plus llvm.bswap for big-endian); sliced
+// views and out-of-bounds offsets fall back to the cold runtime helper.
+pub fn ll_bytes_read_word(e: LlEmit, name: String, args: Array(MOperand)): String {
+  e.used_str_nil = true
+  e.used_tbaa = true
+  e.need(name)
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  width = 8
+  load_ty = "i64"
+  be = false
+  sext = false
+  if name == "avant_bytes_read_u16_le" {
+    width = 2
+    load_ty = "i16"
+  } else if name == "avant_bytes_read_u16_be" {
+    width = 2
+    load_ty = "i16"
+    be = true
+  } else if name == "avant_bytes_read_u32_le" {
+    width = 4
+    load_ty = "i32"
+  } else if name == "avant_bytes_read_u32_be" {
+    width = 4
+    load_ty = "i32"
+    be = true
+  } else if name == "avant_bytes_read_i32_le" {
+    width = 4
+    load_ty = "i32"
+    sext = true
+  } else if name == "avant_bytes_read_i32_be" {
+    width = 4
+    load_ty = "i32"
+    be = true
+    sext = true
+  } else if name == "avant_bytes_read_u64_be" || name == "avant_bytes_read_i64_be" {
+    width = 8
+    load_ty = "i64"
+    be = true
+  }
+  if be {
+    e.need_intrinsic("declare ${load_ty} @llvm.bswap.${load_ty}(${load_ty})")
+  }
+  s = e.value(args[0])
+  off = e.value(args[1])
+  isn = e.tmp()
+  e.line("${isn} = icmp eq ptr ${s}, null")
+  q = e.tmp()
+  e.line("${q} = select i1 ${isn}, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
+  isv = ll_str_is_view(e, q)
+  flat = e.part("brflat")
+  fast = e.part("brfast")
+  slow = e.part("brslow")
+  done = e.part("brdone")
+  e.line("br i1 ${isv}, label %${slow}, label %${flat}")
+  e.block(flat)
+  h = e.tmp()
+  e.line("${h} = getelementptr inbounds i8, ptr ${q}, i64 -8")
+  sz = e.tmp()
+  e.line("${sz} = load i32, ptr ${h}, align 8, !invariant.load !13, !range !14")
+  w = e.tmp()
+  e.line("${w} = zext i32 ${sz} to i64")
+  n = e.tmp()
+  e.line("${n} = sub nuw nsw i64 ${w}, 1")
+  ok1 = e.tmp()
+  e.line("${ok1} = icmp ule i64 ${width}, ${n}")
+  lim = e.tmp()
+  e.line("${lim} = sub i64 ${n}, ${width}")
+  ok2 = e.tmp()
+  e.line("${ok2} = icmp ule i64 ${off}, ${lim}")
+  ok = e.tmp()
+  e.line("${ok} = and i1 ${ok1}, ${ok2}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${fast}, label %${slow}")
+  e.block(fast)
+  ep = e.tmp()
+  e.line("${ep} = getelementptr inbounds i8, ptr ${q}, i64 ${off}")
+  v = e.tmp()
+  e.line("${v} = load ${load_ty}, ptr ${ep}, align 1, !invariant.load !13")
+  if be {
+    sw = e.tmp()
+    e.line("${sw} = call ${load_ty} @llvm.bswap.${load_ty}(${load_ty} ${v})")
+    v = sw
+  }
+  fv = v
+  if load_ty != "i64" {
+    fv = e.tmp()
+    if sext {
+      e.line("${fv} = sext ${load_ty} ${v} to i64")
+    } else {
+      e.line("${fv} = zext ${load_ty} ${v} to i64")
+    }
+  }
+  e.line("br label %${done}")
+  e.block(slow)
+  sv = e.tmp()
+  e.line("${sv} = call i64 @${name}(ptr ${s}, i64 ${off}) #2")
+  e.line("br label %${done}")
+  e.block(done)
+  r = e.tmp()
+  e.line("${r} = phi i64 [ ${fv}, %${fast} ], [ ${sv}, %${slow} ]")
+  r
+}
+
 // _d = call avant_buf_size(_b): a Buf's size read in place (its header's
 // second word), so a loop testing it keeps no call. A null Buf, which the
 // runtime reads as empty, reads the static zero header @buf.nil instead

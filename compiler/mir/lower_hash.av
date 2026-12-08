@@ -1245,9 +1245,9 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
   }
   lw.at(e.loc)
   if name == "push_byte" {
-    // A literal byte needs no check.
+    // A literal or statically known 0..255 byte expression needs no range check.
     c = ops[1]
-    if c.kind != mok_int || c.ival < 0 || c.ival > 255 {
+    if (c.kind != mok_int || c.ival < 0 || c.ival > 255) && !expr_known_u8(args[0]) {
       ops[1] = lw.byte_checked(c, e.loc)
     }
   }
@@ -1256,6 +1256,41 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
     return lw.tmp(mt_bool, b.rv_cmp(mop_eq, r, b.c_i32(1)))
   }
   lw.call_to(ty, f, ops)
+}
+
+fn expr_known_u8(e: Expr): Bool {
+  if e.kind == ex_int {
+    v = e.int_bits.wrap_i()
+    return v >= 0 && v <= 255
+  }
+  if e.kind == ex_binary {
+    if e.op == tk_amp {
+      if r = e.right, r.kind == ex_int {
+        m = r.int_bits.wrap_i()
+        return m >= 0 && m <= 255
+      }
+      if l = e.left, l.kind == ex_int {
+        m = l.int_bits.wrap_i()
+        return m >= 0 && m <= 255
+      }
+    }
+    if e.op == tk_pipe {
+      if l = e.left, r = e.right {
+        return expr_known_u8(l) && expr_known_u8(r)
+      }
+    }
+  }
+  if e.kind == ex_index {
+    if arr = e.left, at = arr.ty, at.is_bytes() || at.is_string() || at.is_buf() {
+      return true
+    }
+  }
+  if e.kind == ex_call && e.method_call && (e.callee == "to_i" || e.callee == "wrap_i") && e.args.size == 0 {
+    if obj = e.object {
+      return expr_known_u8(obj)
+    }
+  }
+  false
 }
 
 // `buf.push_str("text${x}...")`: the interpolation written straight into
