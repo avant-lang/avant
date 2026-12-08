@@ -663,10 +663,13 @@ static void leave_avant(void) {
 
 static void ws_fail(AvantWsConn *ws, int code);
 
+static __thread AvantWsConn *g_ws_active_conn = NULL;
+
 static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
                               const char *data, size_t len, int32_t code,
                               const char *reason, size_t reason_len) {
   AvantWsEvent ev;
+  AvantWsConn *prev_active;
   int trapped;
   if (!ws->srv->ws_dispatch || !ws->srv->state) { return; }
   memset(&ev, 0, sizeof(ev));
@@ -682,9 +685,12 @@ static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
   /* A trap in a message handler closes the connection with 1011 (an
    * unexpected condition, RFC 6455 7.4.1) and the server goes on; one in
    * a close handler has nothing left to close. */
+  prev_active = g_ws_active_conn;
+  g_ws_active_conn = ws;
   enter_avant();
   trapped = avant_task_recover_call(ws->srv->ws_dispatch, ws->srv->state, &ev);
   leave_avant();
+  g_ws_active_conn = prev_active;
   if (trapped && kind == 1) {
     ws_fail(ws, 1011);
   }
@@ -759,6 +765,13 @@ static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
    * before it this and the send and close entries below held a no-GC
    * region). */
   len = avant_str_n(data);
+  ws = g_ws_active_conn;
+  if (ws && ws->id == id && (!srv || ws->srv == srv)) {
+    if (ws_is_dead(ws)) {
+      return 0;
+    }
+    return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+  }
   pthread_mutex_lock(&g_ws_mu);
   ws = srv ? ws_find(srv, id) : ws_find_global(id);
   /* A close already sent is found under the queue's lock (close_queued):
@@ -1087,7 +1100,20 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
     frame_len = header_len + payload_len;
     memcpy(mask, buf + header_len - 4, 4);
     payload = buf + header_len;
-    for (i = 0; i < payload_len; i++) {
+    i = 0;
+    if (payload_len >= 8) {
+      uint32_t m32;
+      uint64_t m64;
+      memcpy(&m32, mask, 4);
+      m64 = ((uint64_t)m32 << 32) | (uint64_t)m32;
+      for (; i + 8 <= payload_len; i += 8) {
+        uint64_t v;
+        memcpy(&v, payload + i, 8);
+        v ^= m64;
+        memcpy(payload + i, &v, 8);
+      }
+    }
+    for (; i < payload_len; i++) {
       payload[i] = (unsigned char)(payload[i] ^ mask[i & 3]);
     }
     if (opcode == 9) {
