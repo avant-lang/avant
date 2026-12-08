@@ -475,6 +475,43 @@ void avant_ffi_argv_free(void *handle) {
   free(handle);
 }
 
+int64_t avant_ffi_c_str_len(const uint8_t *p) {
+  return p ? (int64_t)strlen((const char *)p) : 0;
+}
+
+int avant_ffi_c_str_eq(const uint8_t *p, const char *s, int64_t slen) {
+  if (!p || slen < 0) {
+    return 0;
+  }
+  size_t plen = strlen((const char *)p);
+  if (plen != (size_t)slen) {
+    return 0;
+  }
+  return plen == 0 || memcmp(p, s, plen) == 0;
+}
+
+int avant_ffi_c_str_eq_n(const uint8_t *p, int64_t plen, const char *s, int64_t slen) {
+  if (!p || plen < 0 || slen < 0 || plen != slen) {
+    return 0;
+  }
+  return plen == 0 || memcmp(p, s, (size_t)plen) == 0;
+}
+
+int avant_ffi_c_str_starts_with(const uint8_t *p, const char *prefix, int64_t plen) {
+  if (!p || plen < 0) {
+    return 0;
+  }
+  if (plen == 0) {
+    return 1;
+  }
+  for (int64_t i = 0; i < plen; i++) {
+    if (p[i] == 0 || p[i] != (uint8_t)prefix[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 /* One write of the program's to stdout, whole: N bytes from P, then a
  * newline when NL, under one hold of stdout's lock (another thread's
  * flush between the text and its newline would write the line without

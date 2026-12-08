@@ -4796,7 +4796,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
-| `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })` | GC-safe scoped C argv projection and zero-copy pinned `Buf` byte-pointer passing |
+| `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })`, `ffi.c_str_len`, `ffi.c_str_eq`, `ffi.c_str_eq_n`, `ffi.c_str_starts_with` | GC-safe scoped C argv projection, zero-copy pinned `Buf` byte-pointer passing, and zero-allocation C string views |
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |

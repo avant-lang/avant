@@ -16,6 +16,10 @@ lib avant_ffi_rt {
   fun avant_ffi_buf_pin(buf: Buf)
   fun avant_ffi_buf_unpin(mark: Int32)
   fun avant_buf_data_ptr(buf: Buf): Ptr(UInt8)
+  fun avant_ffi_c_str_len(p: Ptr(UInt8)?): Int
+  fun avant_ffi_c_str_eq(p: Ptr(UInt8)?, s: String, slen: Int): Int32
+  fun avant_ffi_c_str_eq_n(p: Ptr(UInt8)?, plen: Int, s: String, slen: Int): Int32
+  fun avant_ffi_c_str_starts_with(p: Ptr(UInt8)?, prefix: String, plen: Int): Int32
 }
 
 pub class CArgv {
@@ -78,4 +82,24 @@ pub fn with_buf_bytes(buf: Buf, f: fn(Ptr(UInt8), Int): T): T {
   avant_ffi_rt.avant_ffi_buf_pin(buf)
   defer avant_ffi_rt.avant_ffi_buf_unpin(mark)
   f(avant_ffi_rt.avant_buf_data_ptr(buf), buf.size)
+}
+
+// Returns the byte length of a NUL-terminated C string without allocating (0 for nil).
+pub fn c_str_len(p: Ptr(UInt8)?): Int {
+  avant_ffi_rt.avant_ffi_c_str_len(p)
+}
+
+// Compares a NUL-terminated C string against an Avant `String` with zero allocation.
+pub fn c_str_eq(p: Ptr(UInt8)?, s: String): Bool {
+  avant_ffi_rt.avant_ffi_c_str_eq(p, s, s.size) != 0
+}
+
+// Binary-safe comparison of a length-delimited C byte buffer `(p, len)` against `s` with zero allocation.
+pub fn c_str_eq_n(p: Ptr(UInt8)?, len: Int, s: String): Bool {
+  avant_ffi_rt.avant_ffi_c_str_eq_n(p, len, s, s.size) != 0
+}
+
+// Returns true if a NUL-terminated C string starts with `prefix`, with zero allocation.
+pub fn c_str_starts_with(p: Ptr(UInt8)?, prefix: String): Bool {
+  avant_ffi_rt.avant_ffi_c_str_starts_with(p, prefix, prefix.size) != 0
 }
