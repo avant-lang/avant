@@ -1,5 +1,19 @@
 # Avant Language changelog
 
+## 0.68.0 - 2026-12-08
+
+### Added
+
+* Inline fixed-size array fields `T[N]` on `class` and `struct` (`compiler/parser.av`, `compiler/resolve.av`, `compiler/type.av`, `compiler/checker.av`, `compiler/mir/lower_agg.av`, `compiler/mir/lower_ffi.av`, `tests/cases/test_inline_arrays.av`): zero-initializable element types (integers, floats, `Bool`, `Ptr`, and nilable references `X?`) can now be embedded directly inside `class` and `struct` payloads with automatic zero-initialization, compile-time `.size`, bounds-checked indexing, exact GC pointer-map tracing, and automatic write barriers.
+* Performance-oriented standard library primitives (`compiler/mir/lower_arr.av`, `lib/std/ffi.av`, `runtime/avant_buf.c`, `tests/cases/test_perf_primitives.av`): added `Array.truncate(n)` (inline MIR with reference-slot zeroing), `Buf.push_int(n)` and `Buf.push_float(f)` (direct formatting without temporary `String` allocation), `Bytes.read_u32_le/be(off): Int` and `Bytes.read_u64_le/be(off): UInt64`, and `std.ffi.with_buf_bytes(buf, (ptr, len) { ... })` for zero-copy pinned byte-buffer access across `blocking` FFI calls.
+
+### Changed
+
+* Compiler, LLVM codegen, and runtime optimizations (`compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`, `compiler/mir/lower_hash.av`, `runtime/avant_llvm.c`, `runtime/avant_array.c`, `runtime/avant_buf.c`, `runtime/avant_str.c`, `lib/std/sync.av`): inlined `Bytes.read_{u16,u32,i32,u64,i64}_{le,be}` as checked unaligned LLVM loads (`!invariant.load`, `llvm.bswap`); emitted `nonnull align 8` on reference parameters in collecting functions; deferred lazy GC frame linking into cold slow-path blocks for `Buf.push_byte`, `Array.push`, `Array.pop`, and string unview; added inline-nursery fast paths to `avant_buf_new`, `avant_buf_to_str`, `array_grow`, and `buf_grow` (with unused tail-byte zeroing); added flat-string fast paths (`str_fast_bytes`) to `avant_str_concat`, `avant_str_concat3`, and `avant_str_concat4`; added waiter-guarded wakeups (`send_waiters`/`recv_waiters`) and a direct `try_recv` fast path to `std.sync.Channel`; switched LLVM IR parsing to zero-copy `LLVMCreateMemoryBufferWithMemoryRange` with pre-sized emission buffers.
+* Updated `README.md` to document `Array.truncate`, `Buf.push_int` / `Buf.push_float`, `Bytes.read_u32/u64_{le,be}`, `std.ffi.with_buf_bytes`, and `v0.68.0` benchmarks.
+* Release benchmarks: LangArena 50/50 (3-round median) **82.290 s** (34/50 wins, 0.91× median vs. best non-Avant, max 1.39×, **26.50 MB** avg peak RSS down from 26.51 MB, **11.729 s** total compile time down from 11.779 s), HTTP Method B **4,177,194 req/s** (peak 4,233,336), HTTP Method A8 **350,999 req/s**, WebSocket **79,687 msg/s** (4.9 MB peak RSS, up from 75,086 msg/s), Valk GC whole process **0.547 s** (85.9 MB peak RSS), `std.sqlite` **355 ms**, `std.tls` **1,085 ms**. Intentional code-layout tradeoffs from deferred lazy GC frame linking and `nonnull` parameter attributes: `Graph::AStar` shifted `2.900 s → 3.198 s` (+0.298 s, still beats C) and `Compress::HuffEncode` shifted `1.908 s → 2.020 s` (+0.112 s), outweighed by global gains (`Graph::DFS` `3.086 s → 2.862 s` and `-3.1 s` across the broader 52-task suite).
+* The compiler is built from v0.67.0.
+
 ## 0.67.0 - 2026-12-08
 
 ### Changed

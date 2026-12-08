@@ -455,6 +455,22 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
     }
   }
   uint64_t bytes = (uint64_t)ncap * elem_size;
+  if (!a->buf || !(avant_header(a->buf)->flags & AVANT_FLAG_LARGE)) {
+    void *nbuf = avant_alloc_try_inline(bytes, buf_type_id, 0);
+    if (__builtin_expect(nbuf != NULL, 1)) {
+      size_t used = (a->buf && a->size > 0) ? (size_t)a->size * (size_t)elem_size : 0;
+      if (used) {
+        memcpy(nbuf, a->buf, used);
+      }
+      if (bytes > used) {
+        memset((uint8_t *)nbuf + used, 0, (size_t)(bytes - used));
+      }
+      avant_barrier(a);
+      a->buf = nbuf;
+      a->cap = ncap;
+      return;
+    }
+  }
   /* RC1: the allocation may collect; a is a handle, a->buf is read after
    * it (RC2). */
   AVANT_GC_SCOPE(1);
@@ -490,7 +506,7 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
   /* The array no longer names its old buffer: a large one goes back now
    * unless a root still names it, or it is mature with references
    * (avant_gc_large_drop), as a Buf's storage does. */
-  if (obuf) {
+  if (obuf && (avant_header(obuf)->flags & AVANT_FLAG_LARGE)) {
     (void)avant_gc_large_drop(obuf, 2);
   }
 }

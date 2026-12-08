@@ -499,7 +499,7 @@ int64_t avant_llvm_compile_file(const char *ll_path, const char *passes, int64_t
 int64_t avant_llvm_compile_text(const char *text, const char *name, const char *passes, int64_t level, const char *obj_path) {
   clear_error();
   avant_llvm_init();
-  LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRangeCopy(text, strlen(text), name);
+  LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange(text, strlen(text), name, 1);
   return compile_buffer(buf, passes, level, obj_path);
 }
 

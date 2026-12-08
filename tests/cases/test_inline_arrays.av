@@ -1,0 +1,85 @@
+import std.gc
+import std.testing
+
+class TreeNode {
+  pub tag: Int
+  pub keys: Int[16]
+  pub kids: TreeNode?[4]
+  pub labels: String?[4]
+
+  pub fn initialize(self.tag) {
+  }
+
+  pub fn sum_keys: Int {
+    s = 0
+    for i in 0..keys.size {
+      s += keys[i]
+    }
+    s
+  }
+}
+
+struct SmallBuf {
+  pub count: Int
+  pub vals: Int[4]
+}
+
+pub fn main {
+  t = testing.Test.new()
+
+  t.test("class-inline-value-and-ref-arrays", () {
+    root = TreeNode.new(1)
+    t.check_eq(root.keys.size, 16, "keys.size == 16")
+    t.check_eq(root.kids.size, 4, "kids.size == 4")
+    t.check_eq(root.labels.size, 4, "labels.size == 4")
+    t.check_eq(root.keys[0], 0, "zero-init int [0]")
+    t.check_eq(root.keys[15], 0, "zero-init int [15]")
+    t.check(root.kids[0].is_nil(), "zero-init ref [0]")
+    t.check(root.labels[3].is_nil(), "zero-init string? [3]")
+
+    for i in 0..16 {
+      root.keys[i] = (i + 1) * 10
+    }
+    t.check_eq(root.sum_keys(), 1360, "implicit field inline array sum")
+
+    // Promote root to mature, then store young children and strings into
+    // inline reference arrays to exercise GC write barriers and tracing!
+    gc.collect()
+    gc.collect()
+    for i in 0..4 {
+      ch = TreeNode.new(100 + i)
+      ch.keys[0] = 7 * (i + 1)
+      root.kids[i] = ch
+      root.labels[i] = "child-${i}-live"
+    }
+    // Trigger young & full GCs with churn
+    churn = 0
+    for j in 0..40000 {
+      s = "churn-${j}"
+      churn += s.size
+    }
+    gc.collect()
+    t.check(churn > 0, "churn ran")
+    total_child = 0
+    for i in 0..4 {
+      if c = root.kids[i] {
+        total_child += c.tag + c.keys[0]
+      }
+      t.check_eq(root.labels[i] ?? "", "child-${i}-live", "inline String? survived GC")
+    }
+    t.check_eq(total_child, 406 + 70, "inline TreeNode? survived GC")
+    nil
+  })
+
+  t.test("struct-inline-array", () {
+    sb = SmallBuf { count: 2 }
+    t.check_eq(sb.vals.size, 4, "struct inline array size")
+    t.check_eq(sb.vals[0], 0, "struct zero-init [0]")
+    sb.vals[0] = 11
+    sb.vals[1] = 22
+    t.check_eq(sb.vals[0] + sb.vals[1], 33, "struct inline array read/write")
+    nil
+  })
+
+  t.finish()
+}

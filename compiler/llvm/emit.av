@@ -42,11 +42,12 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
     ll_const_facts(e)
   }
   ll_collect_addr_taken(e)
+  e.out = Buf.new(m.funcs.size * 512 + 4096)
   for func in m.funcs {
     ll_function(e, func)
   }
   body = e.out.to_s()
-  e.out = Buf.new()
+  e.out = Buf.new(4096)
   ll_type_maps(e)
   if e.used_frame_helpers {
     ll_gc_frame_helpers(e)
@@ -56,7 +57,7 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   }
   maps = e.out.to_s()
 
-  out = Buf.new()
+  out = Buf.new(body.size + maps.size + 16384)
   out.push_str("source_filename = \"${m.name}\"\n")
   out.push_str("target datalayout = \"${ll_datalayout()}\"\n")
   out.push_str("target triple = \"${ll_triple()}\"\n")
@@ -492,7 +493,7 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
 // Array the same facts let LLVM reshape Sort::Merge's merge for 8% more
 // time, as measured.
 fn ll_param_facts(e: LlEmit, f: MFunc, i: Int, ty: Int): String {
-  if e.frame_words >= 0 || i >= f.nonnull.size || !f.nonnull[i] || e.ts.kind(ty) != mk_ref {
+  if i >= f.nonnull.size || !f.nonnull[i] || e.ts.kind(ty) != mk_ref {
     return ""
   }
   l = e.ts.get(ty).layout
@@ -502,6 +503,9 @@ fn ll_param_facts(e: LlEmit, f: MFunc, i: Int, ty: Int): String {
   k = e.ts.layouts[l].kind
   if k != mlk_buf && k != mlk_array && k != mlk_class && k != mlk_hash {
     return ""
+  }
+  if e.frame_words >= 0 {
+    return " nonnull align 8"
   }
   " nonnull align 8 dereferenceable(${e.ts.layouts[l].size})"
 }
@@ -927,6 +931,8 @@ fn ll_call(e: LlEmit, st: MStmt) {
       if x = e.m.ext(st.callee) {
         if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
           deferred = true
+        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
+          deferred = true
         }
       }
     }
@@ -984,6 +990,8 @@ fn ll_call(e: LlEmit, st: MStmt) {
       result = ll_str_size(e, st.args)
     } else if x.name == "avant_str_data" && e.inline_fast {
       result = ll_str_data(e, st.args)
+    } else if (x.name == "avant_bytes_read_u16_le" || x.name == "avant_bytes_read_u16_be" || x.name == "avant_bytes_read_u32_le" || x.name == "avant_bytes_read_u32_be" || x.name == "avant_bytes_read_i32_le" || x.name == "avant_bytes_read_i32_be" || x.name == "avant_bytes_read_u64_le" || x.name == "avant_bytes_read_u64_be" || x.name == "avant_bytes_read_i64_le" || x.name == "avant_bytes_read_i64_be") && e.inline_fast {
+      result = ll_bytes_read_word(e, x.name, st.args)
     } else if x.name == "avant_buf_size" && e.inline_fast {
       result = ll_buf_size(e, st.args)
     } else if x.name == "avant_buf_push_byte" && e.inline_fast {

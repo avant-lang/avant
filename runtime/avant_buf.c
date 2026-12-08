@@ -28,6 +28,22 @@ static void buf_grow(AvantBuf *b, int64_t need) {
       ncap *= 2;
     }
   }
+  if (!b->data || !(avant_header(b->data)->flags & AVANT_FLAG_LARGE)) {
+    uint8_t *ndata = (uint8_t *)avant_alloc_try_inline((uint64_t)ncap, AVANT_TYPE_BYTES, 0);
+    if (__builtin_expect(ndata != NULL, 1)) {
+      size_t used = (b->data && b->size > 0) ? (size_t)b->size : 0;
+      if (used) {
+        memcpy(ndata, b->data, used);
+      }
+      if ((size_t)ncap > used) {
+        memset(ndata + used, 0, (size_t)ncap - used);
+      }
+      avant_barrier(b);
+      b->data = ndata;
+      b->cap = ncap;
+      return;
+    }
+  }
   /* RC1: the allocation may collect; b is a handle, b->data is read
    * after it (RC2). */
   AVANT_GC_SCOPE(1);
@@ -78,13 +94,26 @@ static void buf_reserve(AvantBuf *b, int64_t extra) {
  * covers first (a push, `Buf.new(n, byte)`, a C writer that fills the
  * capacity and then calls avant_buf_set_size). */
 void *avant_buf_new(avant_int cap) {
-  AvantBuf *b = (AvantBuf *)avant_alloc(sizeof(AvantBuf), AVANT_TYPE_BUF);
+  AvantBuf *b = (AvantBuf *)avant_alloc_try_inline(sizeof(AvantBuf), AVANT_TYPE_BUF, 0);
+  if (__builtin_expect(b != NULL, 1)) {
+    memset(b, 0, sizeof(AvantBuf));
+  } else {
+    b = (AvantBuf *)avant_alloc(sizeof(AvantBuf), AVANT_TYPE_BUF);
+  }
   if (cap > 0) {
     avant_size_check((uint64_t)cap, AVANT_SIZE_BUF);
+    uint8_t *data = (uint8_t *)avant_alloc_try_inline((uint64_t)cap, AVANT_TYPE_BYTES, 0);
+    if (__builtin_expect(data != NULL, 1)) {
+      memset(data, 0, (size_t)cap);
+      avant_barrier(b);
+      b->data = data;
+      b->cap = (int32_t)cap;
+      return b;
+    }
     /* RC1: the fresh Buf is a handle across its data's allocation. */
     AVANT_GC_SCOPE(1);
     AVANT_GC_ROOT(0, &b);
-    uint8_t *data = (uint8_t *)avant_alloc_bytes_room((uint64_t)cap);
+    data = (uint8_t *)avant_alloc_bytes_room((uint64_t)cap);
     avant_barrier(b);
     b->data = data;
     b->cap = (int32_t)cap;
@@ -260,16 +289,20 @@ void avant_buf_push_fmt_i(void *buf, avant_int n) {
 char *avant_buf_to_str(void *buf) {
   AvantBuf *b = (AvantBuf *)buf;
   int32_t n = 0;
-  /* RC1/RC2: the Buf is a handle; its data is read after the allocation. */
-  AVANT_GC_SCOPE(1);
-  AVANT_GC_ROOT(0, &b);
   if (b && b->data && b->size > 0) {
     n = b->size;
   }
-  char *p = avant_str_alloc((uint64_t)n);
-  if (n) {
-    memcpy(p, b->data, (size_t)n);
+  if (n == 0) {
+    return (char *)AVANT_STR_EMPTY;
   }
+  char *p = avant_str_alloc_try((uint64_t)n);
+  if (__builtin_expect(!p, 0)) {
+    /* RC1/RC2: the Buf is a handle; its data is read after the allocation. */
+    AVANT_GC_SCOPE(1);
+    AVANT_GC_ROOT(0, &b);
+    p = avant_str_alloc((uint64_t)n);
+  }
+  memcpy(p, b->data, (size_t)n);
   p[n] = 0;
   avant_str_tag(p);
   return p;
@@ -904,54 +937,101 @@ static const uint8_t *bytes_read_check(const char *s, avant_int offset, size_t w
 
 avant_int avant_bytes_read_u16_be(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 2);
-  return (avant_int)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
+  uint16_t u;
+  memcpy(&u, p, 2);
+  return (avant_int)__builtin_bswap16(u);
 }
 
 avant_int avant_bytes_read_u16_le(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 2);
-  return (avant_int)(((uint32_t)p[1] << 8) | (uint32_t)p[0]);
+  uint16_t u;
+  memcpy(&u, p, 2);
+  return (avant_int)u;
+}
+
+avant_int avant_bytes_read_u32_be(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 4);
+  uint32_t u;
+  memcpy(&u, p, 4);
+  return (avant_int)__builtin_bswap32(u);
+}
+
+avant_int avant_bytes_read_u32_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 4);
+  uint32_t u;
+  memcpy(&u, p, 4);
+  return (avant_int)u;
 }
 
 avant_int avant_bytes_read_i32_be(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 4);
-  uint32_t u = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-  return (avant_int)(int32_t)u;
+  uint32_t u;
+  memcpy(&u, p, 4);
+  return (avant_int)(int32_t)__builtin_bswap32(u);
 }
 
 avant_int avant_bytes_read_i32_le(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 4);
-  uint32_t u = ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
+  uint32_t u;
+  memcpy(&u, p, 4);
   return (avant_int)(int32_t)u;
 }
 
-avant_int avant_bytes_read_i64_be(const char *s, avant_int offset) {
+uint64_t avant_bytes_read_u64_be(const char *s, avant_int offset) {
   const uint8_t *p = bytes_read_check(s, offset, 8);
-  uint64_t u = 0;
-  for (int i = 0; i < 8; i++) {
-    u = (u << 8) | (uint64_t)p[i];
-  }
-  return (avant_int)u;
+  uint64_t u;
+  memcpy(&u, p, 8);
+  return __builtin_bswap64(u);
+}
+
+uint64_t avant_bytes_read_u64_le(const char *s, avant_int offset) {
+  const uint8_t *p = bytes_read_check(s, offset, 8);
+  uint64_t u;
+  memcpy(&u, p, 8);
+  return u;
+}
+
+avant_int avant_bytes_read_i64_be(const char *s, avant_int offset) {
+  return (avant_int)avant_bytes_read_u64_be(s, offset);
 }
 
 avant_int avant_bytes_read_i64_le(const char *s, avant_int offset) {
-  const uint8_t *p = bytes_read_check(s, offset, 8);
-  uint64_t u = 0;
-  for (int i = 7; i >= 0; i--) {
-    u = (u << 8) | (uint64_t)p[i];
-  }
-  return (avant_int)u;
+  return (avant_int)avant_bytes_read_u64_le(s, offset);
 }
 
 double avant_bytes_read_f64_be(const char *s, avant_int offset) {
-  uint64_t u = (uint64_t)avant_bytes_read_i64_be(s, offset);
+  uint64_t u = avant_bytes_read_u64_be(s, offset);
   double v = 0.0;
   memcpy(&v, &u, 8);
   return v;
 }
 
 double avant_bytes_read_f64_le(const char *s, avant_int offset) {
-  uint64_t u = (uint64_t)avant_bytes_read_i64_le(s, offset);
+  uint64_t u = avant_bytes_read_u64_le(s, offset);
   double v = 0.0;
   memcpy(&v, &u, 8);
   return v;
+}
+
+/* Raw byte pointer and scoped pin helpers for zero-copy FFI
+ * (std.ffi.with_buf_bytes). Dedicated symbol names avoid colliding with the
+ * compiler's polymorphic internal avant_blocking_pin signature. */
+const uint8_t *avant_buf_data_ptr(void *buf) {
+  AvantBuf *b = (AvantBuf *)buf;
+  if (!b || !b->data) {
+    return (const uint8_t *)"";
+  }
+  return (const uint8_t *)b->data;
+}
+
+int32_t avant_ffi_buf_mark(void) {
+  return avant_blocking_mark();
+}
+
+void avant_ffi_buf_pin(void *buf) {
+  avant_blocking_pin(buf, 1);
+}
+
+void avant_ffi_buf_unpin(int32_t mark) {
+  avant_blocking_release(mark);
 }

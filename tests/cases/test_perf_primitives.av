@@ -1,0 +1,108 @@
+import std.ffi
+import std.gc
+import std.sync
+import std.testing
+
+lib CMem {
+  fun memcmp(a: Ptr(UInt8), b: String, n: Int): Int32
+}
+
+pub fn main {
+  t = testing.Test.new()
+
+  t.test("array-truncate-int-and-ref", () {
+    xs = [10, 20, 30, 40, 50]
+    xs.truncate(3)
+    t.check_eq(xs.size, 3, "truncate int size")
+    t.check_eq(xs[0], 10, "truncate int [0]")
+    t.check_eq(xs[2], 30, "truncate int [2]")
+    xs.truncate(10)
+    t.check_eq(xs.size, 3, "truncate >= size is no-op")
+    xs.truncate(0)
+    t.check_eq(xs.size, 0, "truncate to 0")
+
+    ss = ["alpha", "beta", "gamma", "delta"]
+    ss.truncate(2)
+    gc.collect()
+    t.check_eq(ss.size, 2, "truncate ref size")
+    t.check_eq(ss[0], "alpha", "truncate ref [0]")
+    t.check_eq(ss[1], "beta", "truncate ref [1]")
+    nil
+  })
+
+  t.test("buf-push-int-and-float", () {
+    b = Buf.new(64)
+    b.push_int(0)
+    b.push_str(",")
+    b.push_int(-42)
+    b.push_str(",")
+    b.push_int(9876543210)
+    b.push_str(",")
+    b.push_float(3.5)
+    t.check_eq(b.to_s(), "0,-42,9876543210,3.5", "buf push_int/push_float")
+    nil
+  })
+
+  t.test("bytes-word-reads-u32-u64", () {
+    b = Buf.new(16)
+    // 0x01020304 in LE -> 0x04, 0x03, 0x02, 0x01
+    b.push_byte(0x04)
+    b.push_byte(0x03)
+    b.push_byte(0x02)
+    b.push_byte(0x01)
+    // 0x80000001 in LE -> unsigned 2147483649
+    b.push_byte(0x01)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x80)
+    bs = b.to_bytes()
+    t.check_eq(bs.read_u32_le(0), 0x01020304, "read_u32_le")
+    t.check_eq(bs.read_u32_be(0), 0x04030201, "read_u32_be")
+    t.check_eq(bs.read_u32_le(4), 2147483649, "read_u32_le high bit unsigned")
+    t.check_eq(bs.read_i32_le(4), -2147483647, "read_i32_le high bit signed")
+    u_le = bs.read_u64_le(0)
+    t.check(u_le == (0x8000000101020304u64), "read_u64_le")
+    u_be = bs.read_u64_be(0)
+    t.check(u_be == (0x0403020101000080u64), "read_u64_be")
+    nil
+  })
+
+  t.test("ffi-with-buf-bytes", () {
+    b = Buf.new(32)
+    b.push_str("hello-zero-copy")
+    ok = ffi.with_buf_bytes(b, (ptr: Ptr(UInt8), len: Int): Bool {
+      len == 15 && CMem.memcmp(ptr, "hello-zero-copy", 15).to_i() == 0
+    })
+    t.check(ok, "with_buf_bytes zero-copy memcmp")
+    empty = Buf.new()
+    ok2 = ffi.with_buf_bytes(empty, (ptr: Ptr(UInt8), len: Int): Bool {
+      len == 0 && CMem.memcmp(ptr, "", 0).to_i() == 0
+    })
+    t.check(ok2, "with_buf_bytes empty buf")
+    nil
+  })
+
+  t.test("channel-pipeline-and-try-recv", () {
+    ch = sync.Channel(Int).new(16)
+    t.check(ch.try_recv().is_nil(), "try_recv empty")
+    t.check(ch.try_send(10), "try_send 10")
+    t.check(ch.try_send(20), "try_send 20")
+    t.check_eq(ch.try_recv() ?? 0, 10, "try_recv 10")
+    t.check_eq(ch.try_recv() ?? 0, 20, "try_recv 20")
+    prod = spawn {
+      for i in 1..2001 {
+        _ = ch.send(i)
+      }
+      ch.close()
+    }
+    sum = 0
+    while v = ch.recv() {
+      sum += v
+    }
+    _ = prod.join()
+    t.check_eq(sum, 2001000, "channel pipeline sum 1..2000")
+    nil
+  })
+
+  t.finish()
+}

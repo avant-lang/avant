@@ -1121,9 +1121,26 @@ pub class TypeResolver {
       self.scope_mod = ty.mod_name
       fty = no_hasher(resolve_value(field.type), field.type, "a field")
       self.scope_mod = saved_scope
+      if cx = field.count {
+        if d = field.default {
+          fail(field.loc, "inline array fields are zero-initialized and cannot have a default")
+          return
+        }
+        n = clayout_count(self, cx, ty.mod_name)
+        if n < 1 {
+          return
+        }
+        if !inline_array_elem_ok(fty) {
+          fail(field.loc, "inline array element type ${fty.show()} has no zero value; use ${fty.show()}?[${n}]")
+          return
+        }
+        fty = ty_carray(fty, n)
+      }
       tf = TyField.new(field.name, fty)
       tf.vis = field.vis
       if d = field.default {
+        tf.defaulted = true
+      } else if fty.is_carray() {
         tf.defaulted = true
       }
       resolved.push(tf)
@@ -1845,6 +1862,10 @@ pub fn type_is_pub(p: Program, m: String, name: String): Bool {
   false
 }
 
+fn inline_array_elem_ok(t: Ty): Bool {
+  t.is_integer() || t.is_float() || t.is_bool() || t.is_ptr() || t.is_nilable()
+}
+
 pub fn fill_type_fields(resolver: TypeResolver, mod_name: String, name: String, fields: Array(Field)) {
   resolved: Array(TyField) = []
   seen = Hash(String, Int).new()
@@ -1856,10 +1877,28 @@ pub fn fill_type_fields(resolver: TypeResolver, mod_name: String, name: String, 
     seen[field.name] = 1
     resolver.qualify_seen(field.type, mod_name)
     resolver.scope_mod = mod_name
-    tf = TyField.new(field.name, resolver.no_hasher(resolver.resolve_value(field.type), field.type, "a field"))
+    fty = resolver.no_hasher(resolver.resolve_value(field.type), field.type, "a field")
     resolver.scope_mod = ""
+    if cx = field.count {
+      if d = field.default {
+        resolver.fail(field.loc, "inline array fields are zero-initialized and cannot have a default")
+        return
+      }
+      n = clayout_count(resolver, cx, mod_name)
+      if n < 1 {
+        return
+      }
+      if !inline_array_elem_ok(fty) {
+        resolver.fail(field.loc, "inline array element type ${fty.show()} has no zero value; use ${fty.show()}?[${n}]")
+        return
+      }
+      fty = ty_carray(fty, n)
+    }
+    tf = TyField.new(field.name, fty)
     tf.vis = field.vis
     if d = field.default {
+      tf.defaulted = true
+    } else if fty.is_carray() {
       tf.defaulted = true
     }
     resolved.push(tf)
