@@ -92,9 +92,7 @@ static void buf_reserve(AvantBuf *b, int64_t extra) {
 void *avant_buf_new(avant_int cap) {
   AvantBuf *b = (AvantBuf *)avant_alloc_try_inline(sizeof(AvantBuf), AVANT_TYPE_BUF, 0);
   if (__builtin_expect(b != NULL, 1)) {
-    b->data = NULL;
-    b->size = 0;
-    b->cap = 0;
+    memset(b, 0, sizeof(AvantBuf));
   } else {
     b = (AvantBuf *)avant_alloc(sizeof(AvantBuf), AVANT_TYPE_BUF);
   }
