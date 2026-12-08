@@ -1939,13 +1939,14 @@ void gc_sticky_collect(int tenure, int evac_mixed) {
     }
   }
   trace_all();
+  gc_finalizers_young_sweep();
   if (gc_heap.splus_on) {
     splus_evacuate();
+    gc_finalizers_forward();
     if (__builtin_expect(gc_stress_age != 0, 0)) {
       stress_age_settle();
     }
   }
-  gc_finalizers_young_sweep();
   if (gc_heap.set.verify) {
     /* With the eager start bits in place of the real ones
      * (gc_verify_starts_eager): its lookups must not build what the

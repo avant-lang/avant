@@ -124,7 +124,7 @@ static void gc_finalizers_full_sweep(void) {
   }
 }
 
-static void gc_finalizers_forward(void) {
+void gc_finalizers_forward(void) {
   GcFinalizer *f;
   if (!gc_fin_head) {
     return;

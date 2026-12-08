@@ -2263,6 +2263,7 @@ extern __thread GcThread gc_thread;
 /* Opt-in GC finalizers (runtime/avant_gc_collect.c). */
 void gc_finalizers_visit_roots(void (*fn)(void **slot));
 void gc_finalizers_young_sweep(void);
+void gc_finalizers_forward(void);
 int gc_finalizers_active(void);
 
 /* Every runtime-held reference slot of every registered thread (it
