@@ -466,9 +466,9 @@ static inline __attribute__((always_inline)) int trace_field(YCtx *c, void **slo
     if (fl & AVANT_FLAG_MARKED) {
       return (fl & AVANT_FLAG_PROMOTED_NOW) ? TR_MOVABLE : 0;
     }
-    if (from_mature && (fl & (AVANT_FLAG_REM | AVANT_FLAG_REMC)) == 0) {
-      return 0;
-    }
+  }
+  if (from_mature && (fl & (AVANT_FLAG_YOUNG | AVANT_FLAG_MARKED | AVANT_FLAG_REM | AVANT_FLAG_REMC)) == 0) {
+    return 0;
   }
   y_close(c);
   r = trace_object(slot, p, (fl & AVANT_FLAG_LARGE) ? NULL : &c->blocks[off >> BLOCK_SHIFT],
@@ -677,12 +677,13 @@ static void trace_all(void) {
           }
         }
         /* A carded entry: the slots of its marked cards (R1'(c) for a
-         * carded object); every other entry: every field. */
+         * carded object); every other entry: every field. Every remembered
+         * entry is mature, so unremembered mature targets are skipped. */
         if (carded) {
-          gc_heap.ctr.rem.fields += scan_cards(obj, 0, &r);
+          gc_heap.ctr.rem.fields += scan_cards(obj, 1, &r);
         } else {
           gc_heap.ctr.rem.fields += field_count(obj);
-          r = scan_fields(obj, 0);
+          r = scan_fields(obj, 1);
         }
         if (r & TR_MOVABLE) {
           if (fresh) {

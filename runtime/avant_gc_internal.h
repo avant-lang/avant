@@ -3114,7 +3114,9 @@ static inline uint64_t gc_card_index(const void *a) {
  * same one-byte move on x86-64. Only a collection clears a card or reads
  * one, with every other thread stopped, so no order is needed. */
 static inline void gc_card_mark(uint64_t c) {
-  __atomic_store_n(&gc_heap.cards[c], (uint8_t)1, __ATOMIC_RELAXED);
+  if (__builtin_expect(__atomic_load_n(&gc_heap.cards[c], __ATOMIC_RELAXED) == 0, 0)) {
+    __atomic_store_n(&gc_heap.cards[c], (uint8_t)1, __ATOMIC_RELAXED);
+  }
 }
 
 /* Visit the reference slots of carded payload P that lie in its marked
