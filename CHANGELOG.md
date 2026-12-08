@@ -1,5 +1,18 @@
 # Avant Language changelog
 
+## 0.70.0 - 2026-12-08
+
+### Added
+
+* Borrowed C string views in `std.ffi` (`lib/std/ffi.av`, `runtime/avant_io.c`, `tests/cases/test_perf_primitives.av`, `README.md`): added `ffi.c_str_len(p)`, `ffi.c_str_eq(p, s)`, `ffi.c_str_eq_n(p, len, s)`, and `ffi.c_str_starts_with(p, prefix)` for zero-allocation inspection and comparison of NUL-terminated and length-delimited C strings before copying into an Avant `String`.
+
+### Changed
+
+* `std.sync.Channel` single-waiter wakeups (`lib/std/sync.av`): switched buffered `send`, `try_send`, `recv`, and `try_recv` to `avant_gate_signal` whenever only one side is waiting (falling back to `avant_gate_broadcast` only if both senders and receivers are simultaneously waiting), avoiding thundering-herd wakeups.
+* Compiler emission memory hygiene (`compiler/llvm/emit_core.av`, `compiler/llvm/emit_gc.av`): cached `"%t0".."%t511"` SSA temporary names in `LlEmit.tmp()` and hoisted `ll_shadow_plan` scratch arrays (`k` and `reads`, reused via `Array.truncate(0)`) out of per-block loops.
+* Release benchmarks: LangArena 50/50 (3-round median) **80.621 s** (35/50 wins, 0.91× median vs. best non-Avant, max **1.33×**; **25.62 MB** avg peak RSS down from 25.65 MB; **11.703 s** total compile time), HTTP Method B **4,130,928 req/s** (peak 4,239,067), HTTP Method A8 **350,349 req/s**, WebSocket **77,831 msg/s** (4.9 MB peak RSS, peak round 87,317), Valk GC whole process **0.553 s** (85.9 MB peak RSS), `std.sqlite` **348 ms** (down from 352 ms), `std.tls` **1,085 ms** (down from 1,108 ms). Generated LangArena code is unchanged from v0.69.0.
+* The compiler is built from v0.69.0.
+
 ## 0.69.0 - 2026-12-08
 
 ### Changed
