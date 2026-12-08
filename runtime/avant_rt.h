@@ -268,6 +268,8 @@ void avant_gc_native_end(void);
 size_t avant_str_n(const char *s);
 char *avant_str_empty(void);
 char *avant_str_concat(const char *a, const char *b);
+char *avant_str_concat3(const char *a, const char *b, const char *c);
+char *avant_str_concat4(const char *a, const char *b, const char *c, const char *d);
 /* A C function's `String` result, made safe to store in a field: an
  * address inside a heap object comes back as a fresh copy of the string
  * there; anything else unchanged. */

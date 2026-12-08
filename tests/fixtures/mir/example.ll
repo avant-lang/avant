@@ -44,7 +44,7 @@ bb0.s0.test:
   br i1 %t4, label %bb0.s0.cont, label %bb0.s0.call
 
 bb0.s0.call:
-  call void @avant_barrier(ptr %t0)
+  call void @avant_barrier(ptr %t0) #2
   br label %bb0.s0.cont
 
 bb0.s0.cont:
@@ -152,7 +152,7 @@ bb1.s1.test:
   br i1 %t18, label %bb1.s1.cont, label %bb1.s1.call
 
 bb1.s1.call:
-  call void @avant_barrier(ptr %t14)
+  call void @avant_barrier(ptr %t14) #2
   br label %bb1.s1.cont
 
 bb1.s1.cont:
@@ -290,7 +290,7 @@ leave:
 
 define internal ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline #0 {
 entry:
-  %s = call ptr @avant_alloc_slow(i64 %size, i32 %ty)
+  %s = call ptr @avant_alloc_slow(i64 %size, i32 %ty) #2
   %again = icmp eq ptr %s, null
   br i1 %again, label %redo, label %got
 
@@ -314,6 +314,7 @@ redo:
 }
 
 attributes #0 = { nounwind "frame-pointer"="all" "probe-stack"="inline-asm" }
+attributes #2 = { cold }
 
 !1 = !{!"avant alias"}
 !2 = !{!"element", !1, i64 0}

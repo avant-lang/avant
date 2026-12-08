@@ -146,6 +146,7 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   if e.used_stubs {
     out.push_str("attributes #1 = { cold noinline noreturn nounwind \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n")
   }
+  out.push_str("attributes #2 = { cold }\n")
   ll_loop_md(e, out)
   out.to_s()
 }
@@ -1323,6 +1324,13 @@ fn ll_term(e: LlEmit, t: MTerm) {
     }
     case mtk_branch {
       c = if o = t.cond { e.value(o) } else { "false" }
+      if t.likely != 0 {
+        e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+        w = e.tmp()
+        exp = if t.likely > 0 { "true" } else { "false" }
+        e.line("${w} = call i1 @llvm.expect.i1(i1 ${c}, i1 ${exp})")
+        c = w
+      }
       e.line("br i1 ${c}, label %bb${t.targets[0]}, label %bb${t.targets[1]}${ll_cold_md(e, t)}")
     }
     case mtk_switch {

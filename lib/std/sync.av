@@ -111,7 +111,11 @@ pub class Channel(T) {
         }
       }
       if !closed && count < cap && !timed_out {
-        slots[(head + count) % cap] = value
+        idx = head + count
+        if idx >= cap {
+          idx -= cap
+        }
+        slots[idx] = value
         self.count = count + 1
         avant_gate_broadcast(gate)
         ok = true
@@ -125,7 +129,11 @@ pub class Channel(T) {
     avant_gate_lock(gate)
     ok = false
     if cap > 0 && count < cap && !closed {
-      slots[(head + count) % cap] = value
+      idx = head + count
+      if idx >= cap {
+        idx -= cap
+      }
+      slots[idx] = value
       self.count = count + 1
       avant_gate_broadcast(gate)
       ok = true
@@ -176,7 +184,11 @@ pub class Channel(T) {
       if count > 0 {
         got = slots[head]
         slots[head] = nil
-        self.head = (head + 1) % cap
+        nh = head + 1
+        if nh >= cap {
+          nh = 0
+        }
+        self.head = nh
         self.count = count - 1
         avant_gate_broadcast(gate)
       }

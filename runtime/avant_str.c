@@ -303,6 +303,92 @@ char *avant_str_concat(const char *a, const char *b) {
   return p;
 }
 
+char *avant_str_concat3(const char *a, const char *b, const char *c) {
+  if (!a) {
+    a = AVANT_STR_EMPTY;
+  }
+  if (!b) {
+    b = AVANT_STR_EMPTY;
+  }
+  if (!c) {
+    c = AVANT_STR_EMPTY;
+  }
+  size_t na = avant_str_n(a);
+  size_t nb = avant_str_n(b);
+  size_t nc = avant_str_n(c);
+  uint64_t total = (uint64_t)na + (uint64_t)nb + (uint64_t)nc;
+  if (total == 0) {
+    return (char *)AVANT_STR_EMPTY;
+  }
+  char *p = avant_str_alloc_try(total);
+  if (!p) {
+    AVANT_GC_SCOPE(3);
+    AVANT_GC_ROOT(0, &a);
+    AVANT_GC_ROOT(1, &b);
+    AVANT_GC_ROOT(2, &c);
+    p = avant_str_alloc(total);
+  }
+  if (na) {
+    copy_short(p, avant_str_bytes(a, &na), na);
+  }
+  if (nb) {
+    copy_short(p + na, avant_str_bytes(b, &nb), nb);
+  }
+  if (nc) {
+    copy_short(p + na + nb, avant_str_bytes(c, &nc), nc);
+  }
+  p[total] = 0;
+  avant_str_tag(p);
+  return p;
+}
+
+char *avant_str_concat4(const char *a, const char *b, const char *c, const char *d) {
+  if (!a) {
+    a = AVANT_STR_EMPTY;
+  }
+  if (!b) {
+    b = AVANT_STR_EMPTY;
+  }
+  if (!c) {
+    c = AVANT_STR_EMPTY;
+  }
+  if (!d) {
+    d = AVANT_STR_EMPTY;
+  }
+  size_t na = avant_str_n(a);
+  size_t nb = avant_str_n(b);
+  size_t nc = avant_str_n(c);
+  size_t nd = avant_str_n(d);
+  uint64_t total = (uint64_t)na + (uint64_t)nb + (uint64_t)nc + (uint64_t)nd;
+  if (total == 0) {
+    return (char *)AVANT_STR_EMPTY;
+  }
+  char *p = avant_str_alloc_try(total);
+  if (!p) {
+    AVANT_GC_SCOPE(4);
+    AVANT_GC_ROOT(0, &a);
+    AVANT_GC_ROOT(1, &b);
+    AVANT_GC_ROOT(2, &c);
+    AVANT_GC_ROOT(3, &d);
+    p = avant_str_alloc(total);
+  }
+  if (na) {
+    copy_short(p, avant_str_bytes(a, &na), na);
+  }
+  if (nb) {
+    copy_short(p + na, avant_str_bytes(b, &nb), nb);
+  }
+  if (nc) {
+    copy_short(p + na + nb, avant_str_bytes(c, &nc), nc);
+  }
+  if (nd) {
+    copy_short(p + na + nb + nc, avant_str_bytes(d, &nd), nd);
+  }
+  p[total] = 0;
+  avant_str_tag(p);
+  return p;
+}
+
 /* bytes_to_str: the bytes are an Array(Int)'s elements (avant_int). */
 char *avant_str_from_int_bytes(void *arr) {
   AvantArray *a = (AvantArray *)arr;

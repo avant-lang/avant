@@ -561,6 +561,7 @@ fn rn_split(m: MModule, f: MFunc, chain: Array(Int), cb: Array(Int), cj: Array(I
   cur.stmts.push(rn_assign(loc, g4, rn_rv2(mrk_cmp, mop_lt, rn_copy_local(uhi), rn_copy_local(un))))
   t = MTerm.new(mtk_branch, loc)
   t.cond = rn_copy_local(g4)
+  t.likely = 1
   t.targets.push(fast[0].id)
   t.targets.push(slow.id)
   cur.term = t
@@ -578,6 +579,7 @@ fn rn_test(f: MFunc, loc: MLoc, blk: MBlock, g: Int, fail: Int): MBlock {
   nx = rn_new_block(f)
   t = MTerm.new(mtk_branch, loc)
   t.cond = rn_copy_local(g)
+  t.likely = 1
   t.targets.push(nx.id)
   t.targets.push(fail)
   blk.term = t
@@ -602,16 +604,7 @@ fn rn_str_key(st: MStmt): Int {
   -1
 }
 
-fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int))) {
-  defs: Array(Int) = Array(Int).new(f.locals.size, 0)
-  for blk in f.blocks {
-    for st in blk.stmts {
-      d = mir_stmt_def(st)
-      if d >= 0 && d < defs.size {
-        defs[d] += 1
-      }
-    }
-  }
+fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int)), skip_size: Bool) {
   seen = mir_bools(f.blocks.size, false)
   for b in 0..f.blocks.size {
     if !seen[b] {
@@ -629,7 +622,7 @@ fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int))) {
         for j in 0..blk.stmts.size {
           st = blk.stmts[j]
           k = rn_str_key(st)
-          if k >= 0 && defs[st.dest] == 1 && !mir_is_verdict_local(f, st.dest) {
+          if k >= 0 && (!skip_size || st.callee != "avant_str_size") && !mir_is_verdict_local(f, st.dest) {
             hit = -1
             for x, key in keys {
               if key == k && names[x] == st.callee && f.locals[vals[x]].ty == f.locals[st.dest].ty {
@@ -721,6 +714,9 @@ pub fn mir_runs_pass(m: MModule) {
       // The predecessors change only where a run is split, so they are
       // computed once and again after each split, not once per block.
       preds = mir_preds(f)
+      // Deduplicate view tests and data pointers before splitting runs so
+      // trailing join blocks after a split also reuse the first read.
+      rn_str_reuse(m, f, preds, true)
       while work.size > 0 && budget > 0 {
         b = work[work.size - 1]
         work.pop()
@@ -754,7 +750,7 @@ pub fn mir_runs_pass(m: MModule) {
           preds = mir_preds(f)
         }
       }
-      rn_str_reuse(m, f, preds)
+      rn_str_reuse(m, f, preds, false)
     }
   }
 }

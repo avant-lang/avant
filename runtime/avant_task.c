@@ -2423,7 +2423,8 @@ static void gate_settle(GateBucket *b, GateEnt *e, uint64_t *w) {
  * (the holder cannot run meanwhile). Where there is no time-stamp counter
  * the bound is a count of reads. */
 #if defined(__x86_64__) || defined(__i386__)
-#define GATE_SPIN_TICKS 8000u
+#define GATE_SPIN_TICKS 48000u
+#define GATE_WAIT_SPIN_TICKS 8000u
 static inline uint64_t gate_spin_now(void) {
   return __builtin_ia32_rdtsc();
 }
@@ -2431,7 +2432,8 @@ static inline void gate_spin_pause(void) {
   __builtin_ia32_pause();
 }
 #else
-#define GATE_SPIN_TICKS 2000u
+#define GATE_SPIN_TICKS 8000u
+#define GATE_WAIT_SPIN_TICKS 2000u
 static __thread uint64_t gate_spin_count;
 static inline uint64_t gate_spin_now(void) {
   return ++gate_spin_count;
@@ -2454,9 +2456,13 @@ static int gate_may_spin(void) {
   return s == 1;
 }
 
-static inline int gate_spin_over(uint64_t start) {
+static inline int gate_spin_over_ticks(uint64_t start, uint64_t ticks) {
   return atomic_load_explicit(&avant_gc_requested, memory_order_relaxed) ||
-         gate_spin_now() - start > GATE_SPIN_TICKS;
+         gate_spin_now() - start > ticks;
+}
+
+static inline int gate_spin_over(uint64_t start) {
+  return gate_spin_over_ticks(start, GATE_SPIN_TICKS);
 }
 
 /* The uncontended lock: one compare-and-swap on a word neither locked nor
@@ -2476,6 +2482,7 @@ static inline int gate_try(uint64_t *w) {
  * collection is requested, or the time is up). */
 static int gate_spin_lock(uint64_t *w) {
   uint64_t start;
+  unsigned backoff = 1;
   if (!gate_may_spin()) {
     return 0;
   }
@@ -2491,12 +2498,18 @@ static int gate_spin_lock(uint64_t *w) {
         AVANT_CHAOS_POINT(7);
         return 1;
       }
+      backoff = 1;
       continue;
     }
     if (gate_spin_over(start)) {
       return 0;
     }
-    gate_spin_pause();
+    for (unsigned k = 0; k < backoff; k++) {
+      gate_spin_pause();
+    }
+    if (backoff < 32) {
+      backoff <<= 1;
+    }
   }
 }
 
@@ -2698,20 +2711,15 @@ static void gate_dead(uint64_t id) {
 /* The unlock of a gate with a parked locker (the caller running and holding it): the
  * lock is freed, then one parked locker is woken (a spinner may take the
  * lock first: the woken one then looks again). */
-static __attribute__((noinline)) void gate_unlock_slow(uint64_t *w) {
-  uint64_t v;
+static __attribute__((noinline)) void gate_unlock_slow(uint64_t *w, uint64_t v) {
   uint64_t id;
   GateBucket *b;
   GateEnt *e;
-  AVANT_CHAOS_POINT(6);
-  v = __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
-  AVANT_CHAOS_POINT(7);
   id = v & ~GATE_BITS;
   if (!(v & GATE_LOCKED)) {
     die_task("gate unlocked without its lock");
   }
   if (!(v & GATE_LWAIT)) {
-    /* No locker parked (a compare-and-swap that failed spuriously). */
     return;
   }
   b = gate_bucket(id);
@@ -2733,14 +2741,14 @@ static __attribute__((noinline)) void gate_unlock_slow(uint64_t *w) {
 }
 
 static inline void gate_release(uint64_t *w) {
-  uint64_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+  uint64_t v;
   AVANT_CHAOS_POINT(6);
-  if ((v & (GATE_LOCKED | GATE_LWAIT)) == GATE_LOCKED &&
-      __atomic_compare_exchange_n(w, &v, v & ~GATE_LOCKED, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-    AVANT_CHAOS_POINT(7);
+  v = __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
+  AVANT_CHAOS_POINT(7);
+  if (__builtin_expect((v & (GATE_LOCKED | GATE_LWAIT)) == GATE_LOCKED, 1)) {
     return;
   }
-  gate_unlock_slow(w);
+  gate_unlock_slow(w, v);
 }
 
 /* The gate whose wait loop this thread spins in, and its spins so far
@@ -2788,7 +2796,7 @@ static int gate_wait_spin(void **objp, uint64_t off) {
     } else if (seen) {
       break;
     }
-    if (gate_spin_over(start)) {
+    if (gate_spin_over_ticks(start, GATE_WAIT_SPIN_TICKS)) {
       break;
     }
     gate_spin_pause();

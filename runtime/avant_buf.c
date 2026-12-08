@@ -22,7 +22,11 @@ static void buf_grow(AvantBuf *b, int64_t need) {
       ncap = (int32_t)need;
       break;
     }
-    ncap *= 2;
+    if (ncap >= 4194304) {
+      ncap += ncap >> 1;
+    } else {
+      ncap *= 2;
+    }
   }
   /* RC1: the allocation may collect; b is a handle, b->data is read
    * after it (RC2). */

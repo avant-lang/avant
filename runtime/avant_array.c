@@ -443,7 +443,16 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
       ncap = array_grow_last(ncap, min_cap, elem_size);
       break;
     }
-    ncap *= 2;
+    if ((uint64_t)ncap * elem_size >= 4194304ull) {
+      int32_t step = ncap >> 1;
+      if (ncap > INT32_MAX - step) {
+        ncap = array_grow_last(ncap, min_cap, elem_size);
+        break;
+      }
+      ncap += step;
+    } else {
+      ncap *= 2;
+    }
   }
   uint64_t bytes = (uint64_t)ncap * elem_size;
   /* RC1: the allocation may collect; a is a handle, a->buf is read after

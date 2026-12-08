@@ -202,11 +202,19 @@ pub fn (lw: MirLower) lower_interp(e: Expr): MOperand {
   }
   lw.at(e.loc)
   acc = pieces[0]
-  for i in 1..pieces.size {
-    args: Array(MOperand) = []
-    args.push(acc)
-    args.push(pieces[i])
-    acc = lw.str_call("avant_str_concat", args)
+  i = 1
+  while i < pieces.size {
+    rem = pieces.size - i
+    if rem >= 3 {
+      acc = lw.str_call("avant_str_concat4", [acc, pieces[i], pieces[i + 1], pieces[i + 2]])
+      i += 3
+    } else if rem == 2 {
+      acc = lw.str_call("avant_str_concat3", [acc, pieces[i], pieces[i + 1]])
+      i += 2
+    } else {
+      acc = lw.str_call("avant_str_concat", [acc, pieces[i]])
+      i += 1
+    }
   }
   acc
 }

@@ -664,12 +664,55 @@ pub fn mir_int_signed(ty: Int): Bool {
 // cannot fail (Int32 or UInt32 to Int, UInt32 to UInt64) is the plain
 // cast. wrap_i, wrap_i32, wrap_u64 and wrap_u32 are the plain casts
 // (two's-complement truncation, or extension by the source's sign).
+// Whether operand v (already lowered into the current block) is statically
+// known to lie in [0, 2^31 - 1]: a zero-extended u8 (String/Bytes/Buf byte
+// read) or a bitwise AND with a constant mask in [0, 2^31 - 1]. Such values
+// widen/narrow to any of Int, Int32, UInt64, UInt32 without trapping.
+fn (lw: MirLower) int_known_u31(v: MOperand): Bool {
+  if v.kind != mok_copy {
+    return false
+  }
+  p = v.place ?? return false
+  if p.proj.size != 0 {
+    return false
+  }
+  blk = lw.lw_b.func.blocks[lw.lw_b.cur_bb]
+  if blk.stmts.size == 0 {
+    return false
+  }
+  st = blk.stmts[blk.stmts.size - 1]
+  if st.kind != msk_assign {
+    return false
+  }
+  sp = st.place ?? return false
+  if sp.local != p.local || sp.proj.size != 0 {
+    return false
+  }
+  rv = st.rv ?? return false
+  if rv.kind == mrk_cast {
+    if a = rv.a, a.kind == mok_copy {
+      if ap = a.place, ap.proj.size == 0 && lw.lw_b.func.locals[ap.local].ty == mt_u8 {
+        return true
+      }
+    }
+  }
+  if rv.kind == mrk_binary && rv.op == mop_and {
+    if b = rv.b, b.kind == mok_int && b.ival >= 0 && b.ival <= 2147483647 {
+      return true
+    }
+    if a = rv.a, a.kind == mok_int && a.ival >= 0 && a.ival <= 2147483647 {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (lw: MirLower) int_convert(v: MOperand, from: Int, to: Int, loc: Location): MOperand {
   b = lw.lw_b
   if to == from {
     return v
   }
-  if (from == mt_i32 && to == mt_i64) || (from == mt_u32 && (to == mt_i64 || to == mt_u64)) {
+  if (from == mt_i32 && to == mt_i64) || (from == mt_u32 && (to == mt_i64 || to == mt_u64)) || lw.int_known_u31(v) {
     return lw.tmp(to, b.rv_cast(v, to))
   }
   x = b.temp(from)
