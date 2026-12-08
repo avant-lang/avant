@@ -95,9 +95,9 @@ fn test_alloc_shape(c: Checks, compiler: String, root: String, dir: String) {
   }
   c.eq_int(fnode.count(" = icmp "), 1, "inline path: Node.new's inline path has one compare, the cursor's new end against the limit")
   c.expect(fnode.contains(" = icmp ule i64 "), "inline path: the limit compare is unsigned at-or-below")
-  c.expect(fnode.contains("call ptr @__avant_alloc_slow(") && !fnode.contains("@avant_alloc("), "slow call: Node.new's slow call is the module's __avant_alloc_slow")
+  c.expect(fnode.contains("call nonnull align 8 ptr @__avant_alloc_slow(") && !fnode.contains("@avant_alloc("), "slow call: Node.new's slow call is the module's __avant_alloc_slow")
   c.expect(text.contains("%s = call ptr @avant_alloc_slow(i64 %size, i32 %ty)") && text.contains("%again = icmp eq ptr %s, null") && text.contains("%bump = load ptr, ptr @avant_gc_bump, align 8"), "slow call: __avant_alloc_slow calls the runtime's avant_alloc_slow and, on its null answer, reads the cursor again for the inline allocation")
-  c.expect(text.contains("define internal ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline "), "slow call: __avant_alloc_slow is one function of the module, never inlined")
+  c.expect(text.contains("define internal nonnull align 8 ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline "), "slow call: __avant_alloc_slow is one function of the module, never inlined")
   c.eq_int(fnode.count(" = and i1 "), 0, "inline path: Node.new's inline path joins no two conditions")
   c.eq_int(fnode.count("load ptr, ptr @"), 2, "inline path: Node.new's inline path loads two globals, the cursor and the limit")
   c.eq_int(fnode.count(", ptr @avant_gc_bump, align 8"), 2, "inline path: Node.new's inline path names the cursor twice, its load and its store")

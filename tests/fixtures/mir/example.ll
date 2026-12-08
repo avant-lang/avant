@@ -12,7 +12,7 @@ target triple = "x86_64-pc-linux-gnu"
 
 @avant_gc_top = external thread_local(localexec) global ptr
 
-declare ptr @avant_alloc(i64, i32)
+declare noalias nonnull align 8 ptr @avant_alloc(i64, i32)
 declare ptr @avant_alloc_slow(i64, i32)
 declare void @avant_barrier(ptr) nounwind willreturn nofree memory(read, inaccessiblemem: readwrite)
 declare void @avant_gc_frame_enter(ptr)
@@ -87,7 +87,7 @@ bb0.s3.fast:
   br label %bb0.s3.cont
 
 bb0.s3.slow:
-  %t12 = call ptr @__avant_alloc_slow(i64 8, i32 1)
+  %t12 = call nonnull align 8 ptr @__avant_alloc_slow(i64 8, i32 1)
   br label %bb0.s3.cont
 
 bb0.s3.cont:
@@ -288,7 +288,7 @@ leave:
   ret void
 }
 
-define internal ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline #0 {
+define internal nonnull align 8 ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline #0 {
 entry:
   %s = call ptr @avant_alloc_slow(i64 %size, i32 %ty) #2
   %again = icmp eq ptr %s, null
