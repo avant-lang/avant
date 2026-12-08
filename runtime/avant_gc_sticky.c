@@ -1945,6 +1945,7 @@ void gc_sticky_collect(int tenure, int evac_mixed) {
       stress_age_settle();
     }
   }
+  gc_finalizers_young_sweep();
   if (gc_heap.set.verify) {
     /* With the eager start bits in place of the real ones
      * (gc_verify_starts_eager): its lookups must not build what the
@@ -1972,7 +1973,6 @@ void gc_sticky_collect(int tenure, int evac_mixed) {
     gc_heap.return_clock++;
     ticked = 1;
   }
-  gc_finalizers_young_sweep();
   gc_reclaim_young_large();
   gc_heap.force_tenure = 0;
   rem_empty();
