@@ -78,13 +78,27 @@ static void buf_reserve(AvantBuf *b, int64_t extra) {
  * covers first (a push, `Buf.new(n, byte)`, a C writer that fills the
  * capacity and then calls avant_buf_set_size). */
 void *avant_buf_new(avant_int cap) {
-  AvantBuf *b = (AvantBuf *)avant_alloc(sizeof(AvantBuf), AVANT_TYPE_BUF);
+  AvantBuf *b = (AvantBuf *)avant_alloc_try_inline(sizeof(AvantBuf), AVANT_TYPE_BUF, 0);
+  if (__builtin_expect(b != NULL, 1)) {
+    b->data = NULL;
+    b->size = 0;
+    b->cap = 0;
+  } else {
+    b = (AvantBuf *)avant_alloc(sizeof(AvantBuf), AVANT_TYPE_BUF);
+  }
   if (cap > 0) {
     avant_size_check((uint64_t)cap, AVANT_SIZE_BUF);
+    uint8_t *data = (uint8_t *)avant_alloc_try_inline((uint64_t)cap, AVANT_TYPE_BYTES, 0);
+    if (__builtin_expect(data != NULL, 1)) {
+      avant_barrier(b);
+      b->data = data;
+      b->cap = (int32_t)cap;
+      return b;
+    }
     /* RC1: the fresh Buf is a handle across its data's allocation. */
     AVANT_GC_SCOPE(1);
     AVANT_GC_ROOT(0, &b);
-    uint8_t *data = (uint8_t *)avant_alloc_bytes_room((uint64_t)cap);
+    data = (uint8_t *)avant_alloc_bytes_room((uint64_t)cap);
     avant_barrier(b);
     b->data = data;
     b->cap = (int32_t)cap;
@@ -260,16 +274,20 @@ void avant_buf_push_fmt_i(void *buf, avant_int n) {
 char *avant_buf_to_str(void *buf) {
   AvantBuf *b = (AvantBuf *)buf;
   int32_t n = 0;
-  /* RC1/RC2: the Buf is a handle; its data is read after the allocation. */
-  AVANT_GC_SCOPE(1);
-  AVANT_GC_ROOT(0, &b);
   if (b && b->data && b->size > 0) {
     n = b->size;
   }
-  char *p = avant_str_alloc((uint64_t)n);
-  if (n) {
-    memcpy(p, b->data, (size_t)n);
+  if (n == 0) {
+    return (char *)AVANT_STR_EMPTY;
   }
+  char *p = avant_str_alloc_try((uint64_t)n);
+  if (__builtin_expect(!p, 0)) {
+    /* RC1/RC2: the Buf is a handle; its data is read after the allocation. */
+    AVANT_GC_SCOPE(1);
+    AVANT_GC_ROOT(0, &b);
+    p = avant_str_alloc((uint64_t)n);
+  }
+  memcpy(p, b->data, (size_t)n);
   p[n] = 0;
   avant_str_tag(p);
   return p;
