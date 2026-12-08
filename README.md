@@ -1716,6 +1716,8 @@ fn main {
 | `Buf.new()`, `Buf.new(capacity)` | an empty buffer |
 | `Buf.new(n, byte)` | `n` bytes, each `byte` (`Buf.new(n, 0)` is `n` zero bytes, writable by `buf[i] = x`; a negative `n` or a `byte` outside `0..255` traps) |
 | `push_str(s)`, `push_bytes(b)`, `push_byte(n)` | append a `String`, `Bytes` or another `Buf` (either name takes each), or one byte (`0..255`, else a trap) |
+| `push_int(n)`, `push_float(f)` | format an `Int` or `Float64` directly into the `Buf` without allocating an intermediate `String` |
+| `Bytes.read_u16_{le,be}(off)`, `read_u32_{le,be}(off)`, `read_i32_{le,be}(off)`, `read_u64_{le,be}(off)`, `read_i64_{le,be}(off)`, `read_f64_{le,be}(off)` | bounds-checked unaligned binary word reads at byte offset `off` (inlined in LLVM for flat `Bytes`) |
 | `push_slice(s, start, stop)` | append part of a string without building the substring |
 | `push_str("${n}")`, `push_fmt_f(x, digits)` | append an integer's text (an interpolation is written straight into the buffer), or a float with `digits` decimals |
 | `buf.size`, `buf[i]`, `buf.get(i)`, `buf[i] = n` | read and overwrite bytes |
@@ -1830,6 +1832,7 @@ A slice traps unless `0 <= a <= b <= size` (`avant runtime: slice 2..5 out of ra
 | `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs.slice(...)`, `xs.try_slice(...)`, `xs.dup()` | a new array: a [slice](#slices), or the whole array |
 | `xs.pop()` | remove and return the last element, as `T?`: `nil` on an empty array (`while v = stack.pop() { ... }`); `xs.pop().expect("why")` where the array cannot be empty. The emptied slot is cleared, so the array keeps nothing alive |
 | `xs.clear()` | remove every element |
+| `xs.truncate(n)` | shrink length to `n` (no-op if `n >= xs.size`, traps if `n < 0`, zeroes dropped reference slots) |
 | `xs.reserve(n)` | make room for `n` elements ahead of time |
 | `xs.fill(v)` | set every element to `v`; a `v` that is or holds a mutable object (a class, an `Array`, a `Hash`, a `Buf`) is refused, as for `Array(T).new(n, value)` |
 | `xs.each (x) { ... }`, `for x in xs` | walk the elements; over structs, `x` is the element in place ([For](#for)) |
@@ -4793,7 +4796,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
-| `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`) | GC-safe scoped `(argc, const char **, const size_t *)` C argv projection |
+| `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })` | GC-safe scoped C argv projection and zero-copy pinned `Buf` byte-pointer passing |
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
