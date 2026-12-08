@@ -303,6 +303,15 @@ char *avant_str_concat(const char *a, const char *b) {
   return p;
 }
 
+static inline const char *str_fast_bytes(const char *s, size_t *out_len) {
+  const AvantHeader *h = avant_header((void *)s);
+  if (__builtin_expect(h->type_id != AVANT_TYPE_STRVIEW, 1)) {
+    *out_len = (size_t)h->size - 1u;
+    return s;
+  }
+  return avant_str_bytes(s, out_len);
+}
+
 char *avant_str_concat3(const char *a, const char *b, const char *c) {
   if (!a) {
     a = AVANT_STR_EMPTY;
@@ -313,29 +322,33 @@ char *avant_str_concat3(const char *a, const char *b, const char *c) {
   if (!c) {
     c = AVANT_STR_EMPTY;
   }
-  size_t na = avant_str_n(a);
-  size_t nb = avant_str_n(b);
-  size_t nc = avant_str_n(c);
+  size_t na, nb, nc;
+  const char *pa = str_fast_bytes(a, &na);
+  const char *pb = str_fast_bytes(b, &nb);
+  const char *pc = str_fast_bytes(c, &nc);
   uint64_t total = (uint64_t)na + (uint64_t)nb + (uint64_t)nc;
   if (total == 0) {
     return (char *)AVANT_STR_EMPTY;
   }
   char *p = avant_str_alloc_try(total);
-  if (!p) {
+  if (__builtin_expect(!p, 0)) {
     AVANT_GC_SCOPE(3);
     AVANT_GC_ROOT(0, &a);
     AVANT_GC_ROOT(1, &b);
     AVANT_GC_ROOT(2, &c);
     p = avant_str_alloc(total);
+    pa = str_fast_bytes(a, &na);
+    pb = str_fast_bytes(b, &nb);
+    pc = str_fast_bytes(c, &nc);
   }
   if (na) {
-    copy_short(p, avant_str_bytes(a, &na), na);
+    copy_short(p, pa, na);
   }
   if (nb) {
-    copy_short(p + na, avant_str_bytes(b, &nb), nb);
+    copy_short(p + na, pb, nb);
   }
   if (nc) {
-    copy_short(p + na + nb, avant_str_bytes(c, &nc), nc);
+    copy_short(p + na + nb, pc, nc);
   }
   p[total] = 0;
   avant_str_tag(p);
@@ -355,34 +368,39 @@ char *avant_str_concat4(const char *a, const char *b, const char *c, const char 
   if (!d) {
     d = AVANT_STR_EMPTY;
   }
-  size_t na = avant_str_n(a);
-  size_t nb = avant_str_n(b);
-  size_t nc = avant_str_n(c);
-  size_t nd = avant_str_n(d);
+  size_t na, nb, nc, nd;
+  const char *pa = str_fast_bytes(a, &na);
+  const char *pb = str_fast_bytes(b, &nb);
+  const char *pc = str_fast_bytes(c, &nc);
+  const char *pd = str_fast_bytes(d, &nd);
   uint64_t total = (uint64_t)na + (uint64_t)nb + (uint64_t)nc + (uint64_t)nd;
   if (total == 0) {
     return (char *)AVANT_STR_EMPTY;
   }
   char *p = avant_str_alloc_try(total);
-  if (!p) {
+  if (__builtin_expect(!p, 0)) {
     AVANT_GC_SCOPE(4);
     AVANT_GC_ROOT(0, &a);
     AVANT_GC_ROOT(1, &b);
     AVANT_GC_ROOT(2, &c);
     AVANT_GC_ROOT(3, &d);
     p = avant_str_alloc(total);
+    pa = str_fast_bytes(a, &na);
+    pb = str_fast_bytes(b, &nb);
+    pc = str_fast_bytes(c, &nc);
+    pd = str_fast_bytes(d, &nd);
   }
   if (na) {
-    copy_short(p, avant_str_bytes(a, &na), na);
+    copy_short(p, pa, na);
   }
   if (nb) {
-    copy_short(p + na, avant_str_bytes(b, &nb), nb);
+    copy_short(p + na, pb, nb);
   }
   if (nc) {
-    copy_short(p + na + nb, avant_str_bytes(c, &nc), nc);
+    copy_short(p + na + nb, pc, nc);
   }
   if (nd) {
-    copy_short(p + na + nb + nc, avant_str_bytes(d, &nd), nd);
+    copy_short(p + na + nb + nc, pd, nd);
   }
   p[total] = 0;
   avant_str_tag(p);

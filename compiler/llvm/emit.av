@@ -492,7 +492,7 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
 // Array the same facts let LLVM reshape Sort::Merge's merge for 8% more
 // time, as measured.
 fn ll_param_facts(e: LlEmit, f: MFunc, i: Int, ty: Int): String {
-  if e.frame_words >= 0 || i >= f.nonnull.size || !f.nonnull[i] || e.ts.kind(ty) != mk_ref {
+  if i >= f.nonnull.size || !f.nonnull[i] || e.ts.kind(ty) != mk_ref {
     return ""
   }
   l = e.ts.get(ty).layout
@@ -502,6 +502,9 @@ fn ll_param_facts(e: LlEmit, f: MFunc, i: Int, ty: Int): String {
   k = e.ts.layouts[l].kind
   if k != mlk_buf && k != mlk_array && k != mlk_class && k != mlk_hash {
     return ""
+  }
+  if e.frame_words >= 0 {
+    return " nonnull align 8"
   }
   " nonnull align 8 dereferenceable(${e.ts.layouts[l].size})"
 }
