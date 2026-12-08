@@ -827,7 +827,7 @@ pub fn ll_alloc(e: LlEmit, callee: String, args: Array(MOperand), birth: Bool): 
   } else {
     e.used_alloc_slow = true
     sc = e.tmp()
-    e.line("${sc} = call ptr @__avant_alloc_slow(i64 ${size}, i32 ${ty})")
+    e.line("${sc} = call nonnull align 8 ptr @__avant_alloc_slow(i64 ${size}, i32 ${ty})")
   }
   s = ll_alloc_birth(e, sc, birth)
   e.resync()
@@ -865,7 +865,7 @@ pub fn ll_alloc(e: LlEmit, callee: String, args: Array(MOperand), birth: Bool): 
 pub fn ll_alloc_slow_helper(e: LlEmit) {
   e.need("avant_alloc_slow")
   e.need_intrinsic("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
-  e.out.push_str("define internal ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline #0 {\nentry:\n")
+  e.out.push_str("define internal nonnull align 8 ptr @__avant_alloc_slow(i64 %size, i32 %ty) noinline #0 {\nentry:\n")
   e.line("%s = call ptr @avant_alloc_slow(i64 %size, i32 %ty) #2")
   e.line("%again = icmp eq ptr %s, null")
   e.line("br i1 %again, label %redo, label %got")
@@ -1255,7 +1255,11 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
   cp = e.tmp()
   e.line("${cp} = getelementptr inbounds i8, ptr ${a}, i64 12")
   cap = e.tmp()
-  e.line("${cap} = load atomic i32, ptr ${cp} monotonic, align 4")
+  if e.m.shared {
+    e.line("${cap} = load atomic i32, ptr ${cp} monotonic, align 4")
+  } else {
+    e.line("${cap} = load i32, ptr ${cp}, align 4")
+  }
   hasd = e.tmp()
   e.line("${hasd} = icmp ne ptr ${dp}, null")
   room = e.tmp()
@@ -1368,7 +1372,11 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
   cp = e.tmp()
   e.line("${cp} = getelementptr inbounds i8, ptr ${a}, i64 12")
   cap = e.tmp()
-  e.line("${cap} = load atomic i32, ptr ${cp} monotonic, align 4")
+  if e.m.shared {
+    e.line("${cap} = load atomic i32, ptr ${cp} monotonic, align 4")
+  } else {
+    e.line("${cap} = load i32, ptr ${cp}, align 4")
+  }
   hasd = e.tmp()
   e.line("${hasd} = icmp ne ptr ${dp}, null")
   some = e.tmp()

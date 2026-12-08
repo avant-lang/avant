@@ -443,7 +443,8 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
       ncap = array_grow_last(ncap, min_cap, elem_size);
       break;
     }
-    if ((uint64_t)ncap * elem_size >= 4194304ull) {
+    uint64_t cur_bytes = (uint64_t)ncap * elem_size;
+    if ((cur_bytes >= 64ull && cur_bytes < 512ull) || cur_bytes >= 4194304ull) {
       int32_t step = ncap >> 1;
       if (ncap > INT32_MAX - step) {
         ncap = array_grow_last(ncap, min_cap, elem_size);
