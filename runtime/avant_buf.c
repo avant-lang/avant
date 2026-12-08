@@ -28,6 +28,18 @@ static void buf_grow(AvantBuf *b, int64_t need) {
       ncap *= 2;
     }
   }
+  if (!b->data || !(avant_header(b->data)->flags & AVANT_FLAG_LARGE)) {
+    uint8_t *ndata = (uint8_t *)avant_alloc_try_inline((uint64_t)ncap, AVANT_TYPE_BYTES, 0);
+    if (__builtin_expect(ndata != NULL, 1)) {
+      if (b->data && b->size > 0) {
+        memcpy(ndata, b->data, (size_t)b->size);
+      }
+      avant_barrier(b);
+      b->data = ndata;
+      b->cap = ncap;
+      return;
+    }
+  }
   /* RC1: the allocation may collect; b is a handle, b->data is read
    * after it (RC2). */
   AVANT_GC_SCOPE(1);

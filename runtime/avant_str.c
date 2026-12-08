@@ -273,36 +273,6 @@ char *avant_c_str(char *s) {
   return dup_bytes(s, n);
 }
 
-char *avant_str_concat(const char *a, const char *b) {
-  if (!a) {
-    a = AVANT_STR_EMPTY;
-  }
-  if (!b) {
-    b = AVANT_STR_EMPTY;
-  }
-  size_t na = avant_str_n(a);
-  size_t nb = avant_str_n(b);
-  if (na == 0) {
-    return (char *)b;
-  }
-  if (nb == 0) {
-    return (char *)a;
-  }
-  char *p = avant_str_alloc_try((uint64_t)na + (uint64_t)nb);
-  if (!p) {
-    AVANT_GC_SCOPE(2);
-    AVANT_GC_ROOT(0, &a);
-    AVANT_GC_ROOT(1, &b);
-    p = avant_str_alloc((uint64_t)na + (uint64_t)nb);
-  }
-  /* RC2: the bytes are formed after the allocation (a view's too). */
-  copy_short(p, avant_str_bytes(a, &na), na);
-  copy_short(p + na, avant_str_bytes(b, &nb), nb);
-  p[na + nb] = 0;
-  avant_str_tag(p);
-  return p;
-}
-
 static inline const char *str_fast_bytes(const char *s, size_t *out_len) {
   const AvantHeader *h = avant_header((void *)s);
   if (__builtin_expect(h->type_id != AVANT_TYPE_STRVIEW, 1)) {
@@ -310,6 +280,39 @@ static inline const char *str_fast_bytes(const char *s, size_t *out_len) {
     return s;
   }
   return avant_str_bytes(s, out_len);
+}
+
+char *avant_str_concat(const char *a, const char *b) {
+  if (!a) {
+    a = AVANT_STR_EMPTY;
+  }
+  if (!b) {
+    b = AVANT_STR_EMPTY;
+  }
+  size_t na, nb;
+  const char *pa = str_fast_bytes(a, &na);
+  const char *pb = str_fast_bytes(b, &nb);
+  if (na == 0) {
+    return (char *)b;
+  }
+  if (nb == 0) {
+    return (char *)a;
+  }
+  char *p = avant_str_alloc_try((uint64_t)na + (uint64_t)nb);
+  if (__builtin_expect(!p, 0)) {
+    AVANT_GC_SCOPE(2);
+    AVANT_GC_ROOT(0, &a);
+    AVANT_GC_ROOT(1, &b);
+    p = avant_str_alloc((uint64_t)na + (uint64_t)nb);
+    pa = str_fast_bytes(a, &na);
+    pb = str_fast_bytes(b, &nb);
+  }
+  /* RC2: the bytes are formed after the allocation (a view's too). */
+  copy_short(p, pa, na);
+  copy_short(p + na, pb, nb);
+  p[na + nb] = 0;
+  avant_str_tag(p);
+  return p;
 }
 
 char *avant_str_concat3(const char *a, const char *b, const char *c) {
