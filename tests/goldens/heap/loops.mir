@@ -2208,13 +2208,15 @@ fn main(_1: i32, _2: ptr) -> i32 frame extern @loops.av:225:1 {
   let _42 (bx): ref %loops.Box slot
   let _43: bool
   let _44: i64
-  let _45: ref %Array(Int) slot
+  let _45: ref %Array(Int)
   let _46: i64
   let _47: i64
   let _48: ref %Array(Int)
   let _49: i64
   let _50: ref %Array(Int)
   let _51: i64
+  let _52: ref %Array(Int) slot
+  let _53: bool
 
 bb0:
   _4 = zero   @225:1
@@ -2223,9 +2225,9 @@ bb0:
   _32 = zero   @225:1
   _34 = zero   @225:1
   _42 = zero   @225:1
-  _45 = zero   @225:1
+  _52 = zero   @225:1
   gc.enter   @225:1
-  gc.roots _2, _4, _12, _26, _32, _34, _42, _45   @225:1
+  gc.roots _2, _4, _12, _26, _32, _34, _42, _52   @225:1
   call __avant_type_maps() nocollect   @225:1
   call avant_io_init_argv(copy _1, copy _2) collects   @225:1
   _2 = zero   @225:1
@@ -2331,7 +2333,7 @@ bb12:
   _41 = call av.loops/Box.new(const i64 0) collects   @248:11
   _42 = copy _41   @248:6
   _13 = const i64 0   @249:5
-  goto bb13   @250:3
+  goto bb16   @250:3
 
 bb13:
   _43 = lt copy _13, const i64 10   @250:11
@@ -2339,14 +2341,14 @@ bb13:
 
 bb14:
   _44 = mul copy _13, const i64 2   @251:18
-  _45 = copy (*_42).0   @251:7
-  call avant_array_push_i64(copy _45, copy _44) collects   @251:10
-  _45 = zero   @251:10
+  _45 = copy _52   @251:7
+  call avant_array_push_i64(copy _52, copy _44) collects   @251:10
   _46 = add copy _13, const i64 1   @252:11
   _13 = copy _46   @252:7
   goto bb13   @250:3
 
 bb15:
+  _52 = zero   @254:8
   _47 = call av.loops/aliased(copy _42, const i64 10) collects   @254:8
   _42 = zero   @254:8
   call avant_puts_i64(copy _47) nocollect   @254:3
@@ -2359,6 +2361,18 @@ bb15:
   _0 = const i32 0   @225:1
   gc.leave   @225:1
   return   @225:1
+
+bb16:
+  _52 = const ref %Array(Int) null   @250:3
+  _53 = ne copy _42, const ref %loops.Box null   @250:3
+  branch copy _53, bb18, bb17   @250:3
+
+bb17:
+  goto bb13   @250:3
+
+bb18:
+  _52 = copy (*_42).0   @250:3
+  goto bb17   @250:3
 }
 
 fn av.loops/Box.initialize(_1: ref %loops.Box, _2: i64) -> void frame @loops.av:12:3 {
