@@ -31,8 +31,12 @@ static void buf_grow(AvantBuf *b, int64_t need) {
   if (!b->data || !(avant_header(b->data)->flags & AVANT_FLAG_LARGE)) {
     uint8_t *ndata = (uint8_t *)avant_alloc_try_inline((uint64_t)ncap, AVANT_TYPE_BYTES, 0);
     if (__builtin_expect(ndata != NULL, 1)) {
-      if (b->data && b->size > 0) {
-        memcpy(ndata, b->data, (size_t)b->size);
+      size_t used = (b->data && b->size > 0) ? (size_t)b->size : 0;
+      if (used) {
+        memcpy(ndata, b->data, used);
+      }
+      if ((size_t)ncap > used) {
+        memset(ndata + used, 0, (size_t)ncap - used);
       }
       avant_barrier(b);
       b->data = ndata;
@@ -100,6 +104,7 @@ void *avant_buf_new(avant_int cap) {
     avant_size_check((uint64_t)cap, AVANT_SIZE_BUF);
     uint8_t *data = (uint8_t *)avant_alloc_try_inline((uint64_t)cap, AVANT_TYPE_BYTES, 0);
     if (__builtin_expect(data != NULL, 1)) {
+      memset(data, 0, (size_t)cap);
       avant_barrier(b);
       b->data = data;
       b->cap = (int32_t)cap;

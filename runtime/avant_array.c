@@ -462,7 +462,7 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
       if (used) {
         memcpy(nbuf, a->buf, used);
       }
-      if (buf_type_id != AVANT_TYPE_BYTES && bytes > used) {
+      if (bytes > used) {
         memset((uint8_t *)nbuf + used, 0, (size_t)(bytes - used));
       }
       avant_barrier(a);
