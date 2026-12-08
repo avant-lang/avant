@@ -244,13 +244,22 @@ fn ll_insert_sorted(xs: Array(String), s: String) {
   xs[j] = s
 }
 
+fn ll_rt_ret_attrs(name: String): String {
+  switch name {
+    case "avant_alloc", "avant_alloc_unzeroed", "avant_buf_new", "avant_buf_new_filled", "avant_hash_new" {
+      return "noalias nonnull align 8 "
+    }
+  }
+  ""
+}
+
 // `declare <ret> @name(<params>)`: `zeroext` on a C boolean;
 // the traps are `noreturn nounwind cold`; a call-table row's
 // attributes follow (the pure readers, runtime.av mir_rt_attrs).
 fn ll_declare(ts: MTypes, name: String, sig: Int, noreturn: Bool, attrs: String): String {
   s = ts.sigs[sig]
   buf = Buf.new()
-  buf.push_str("declare ${ll_c_type(ts, s.ret)} ${ll_sym(name)}(")
+  buf.push_str("declare ${ll_rt_ret_attrs(name)}${ll_c_type(ts, s.ret)} ${ll_sym(name)}(")
   for i, param in s.params {
     if i > 0 {
       buf.push_str(", ")
