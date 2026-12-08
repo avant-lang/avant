@@ -1,5 +1,14 @@
 # Avant Language changelog
 
+## 0.69.0 - 2026-12-08
+
+### Changed
+
+* Compiler and LLVM codegen optimizations (`compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`): emitted `noalias nonnull align 8` return attributes on fresh-allocating runtime constructors (`avant_alloc`, `avant_alloc_unzeroed`, `avant_buf_new`, `avant_buf_new_filled`, `avant_hash_new`) and `nonnull align 8` on `@__avant_alloc_slow`, eliminating redundant null checks and header reloads in `Array.push`/`Array.pop` hot loops; emitted plain `load i32` instead of `load atomic i32 monotonic` for array capacity checks in single-threaded modules.
+* Runtime memory efficiency (`runtime/avant_array.c`): scoped `array_grow` to use 1.5× capacity growth in the `64 B–512 B` small-array band (in addition to `>= 4 MB`) while keeping 2× growth in `512 B–4 MB`, cutting peak RSS across adjacency-list and small-collection workloads (`Graph::BFS`/`DFS`/`AStar` `-8.5` to `-11.3 MB` each) without slowing medium-array growth.
+* Release benchmarks: LangArena 50/50 (3-round median) **80.497 s** (down from 82.290 s in v0.68.0, **-2.18%**; **35/50 wins**, **0.90×** median vs. best non-Avant, max **1.33×** down from 1.39×; **25.65 MB** avg peak RSS down from 26.50 MB; **11.703 s** total compile time down from 11.729 s), HTTP Method B **4,165,353 req/s** (peak 4,202,975), HTTP Method A8 **349,244 req/s**, WebSocket **79,246 msg/s** (4.9 MB peak RSS, peak round 86,526), Valk GC whole process **0.551 s** (85.9 MB peak RSS), `std.sqlite` **352 ms**, `std.tls` **1,108 ms**. Minor tradeoff from `64 B–512 B` 1.5× small-array growth: `Etc::Words` shifted `1.341 s → 1.383 s` (+0.042 s, still beats C), outweighed by `-42.5 MB` total RSS and `-1.793 s` total runtime across LangArena.
+* The compiler is built from v0.68.0.
+
 ## 0.68.0 - 2026-12-08
 
 ### Added
