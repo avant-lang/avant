@@ -42,11 +42,12 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
     ll_const_facts(e)
   }
   ll_collect_addr_taken(e)
+  e.out = Buf.new(m.funcs.size * 512 + 4096)
   for func in m.funcs {
     ll_function(e, func)
   }
   body = e.out.to_s()
-  e.out = Buf.new()
+  e.out = Buf.new(4096)
   ll_type_maps(e)
   if e.used_frame_helpers {
     ll_gc_frame_helpers(e)
@@ -56,7 +57,7 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
   }
   maps = e.out.to_s()
 
-  out = Buf.new()
+  out = Buf.new(body.size + maps.size + 16384)
   out.push_str("source_filename = \"${m.name}\"\n")
   out.push_str("target datalayout = \"${ll_datalayout()}\"\n")
   out.push_str("target triple = \"${ll_triple()}\"\n")
