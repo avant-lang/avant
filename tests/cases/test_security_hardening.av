@@ -547,6 +547,72 @@ fn test_round3_hardening(fails: Array(String)) {
   }
 }
 
+fn test_nul_and_net_hardening(fails: Array(String)) {
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+
+  // 1. Filesystem operations reject embedded NULs instead of truncating to prefix.
+  check(!fs.exists("/etc/passwd${nul}ignored"), "fs.exists rejects embedded NUL", fails)
+  if _ = fs.read("/etc/passwd${nul}ignored") {
+    fails.push("fs.read should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "fs.read embedded NUL returns error", fails)
+  }
+  if _ = fs.write("/tmp/avant_nul_test${nul}ignored", "x") {
+    fails.push("fs.write should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "fs.write embedded NUL returns error", fails)
+  }
+  if _ = fs.list("/tmp${nul}ignored") {
+    fails.push("fs.list should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "fs.list embedded NUL returns error", fails)
+  }
+  del_failed = false
+  switch fs.delete("/tmp/avant_nonexistent${nul}ignored") {
+    case e: IoError {
+      del_failed = e.message.size > 0
+    }
+    case Void {
+    }
+  }
+  check(del_failed, "fs.delete embedded NUL returns error", fails)
+
+  // 2. Environment lookup and process execution reject embedded NULs.
+  check(process.env("PATH${nul}ignored").is_nil(), "process.env rejects embedded NUL", fails)
+  if _ = process.output("/bin/true${nul}ignored", []) {
+    fails.push("process.output should reject embedded NUL in program")
+  } else e {
+    check(e.message.size > 0, "process.output NUL program returns error", fails)
+  }
+  if _ = process.output("/bin/true", ["ok${nul}bad"]) {
+    fails.push("process.output should reject embedded NUL in args")
+  } else e {
+    check(e.message.size > 0, "process.output NUL arg returns error", fails)
+  }
+
+  // 3. Network connect/listen reject embedded NULs.
+  if c = net.TcpConn.connect("127.0.0.1${nul}evil", 1, 50) {
+    c.close()
+    fails.push("TcpConn.connect should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "TcpConn.connect embedded NUL returns error", fails)
+  }
+  if c = net.UnixConn.connect("/tmp/avant_nul${nul}sock", 50) {
+    c.close()
+    fails.push("UnixConn.connect should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "UnixConn.connect embedded NUL returns error", fails)
+  }
+  if l = net.TcpListener.listen("127.0.0.1${nul}evil", 0) {
+    l.close()
+    fails.push("TcpListener.listen should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "TcpListener.listen embedded NUL returns error", fails)
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -558,6 +624,7 @@ fn main {
   test_finalizer_and_env_concurrency(fails)
   test_round2_hardening(fails)
   test_round3_hardening(fails)
+  test_nul_and_net_hardening(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")
