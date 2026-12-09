@@ -452,7 +452,7 @@ if command -v "$llvm_config" > /dev/null 2>&1 && [ -f "$bind_src" ]; then
   llvm_cflags=$("$llvm_config" --cflags)
   llvm_libdir=$("$llvm_config" --libdir)
   # shellcheck disable=SC2086
-  if "$cc" -O2 -std=c11 $llvm_cflags "$bind_src" -o "$bind_out.part" -L"$llvm_libdir" -lclang -Wl,-rpath,"$llvm_libdir"; then
+  if "$cc" $harden -O2 -std=c11 $llvm_cflags "$bind_src" -o "$bind_out.part" -L"$llvm_libdir" -lclang -Wl,-rpath,"$llvm_libdir" -Wl,-z,relro,-z,now; then
     mv "$bind_out.part" "$bind_out"
   else
     rm -f "$bind_out.part" "$bind_out"

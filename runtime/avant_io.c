@@ -1777,6 +1777,28 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   return 0;
 }
 
+/* Returns 1 iff realpath(path) is equal to or strictly inside realpath(root),
+ * preventing symlink escapes out of a package directory. */
+avant_int avant_fs_path_inside(const char *root, const char *path) {
+  char rbuf[4096];
+  char pbuf[4096];
+  size_t rlen;
+  if (!root || !path) {
+    return 0;
+  }
+  if (!realpath(root, rbuf) || !realpath(path, pbuf)) {
+    return 0;
+  }
+  rlen = strlen(rbuf);
+  if (rlen == 0) {
+    return 0;
+  }
+  if (rlen == 1 && rbuf[0] == '/') {
+    return pbuf[0] == '/';
+  }
+  return strncmp(pbuf, rbuf, rlen) == 0 && (pbuf[rlen] == '/' || pbuf[rlen] == '\0');
+}
+
 /* The identity of a file for the safepoint probe cache: device,
  * inode, size, and change time to the nanosecond, or "" when it cannot be
  * read. Replacing or rewriting the file changes it. */

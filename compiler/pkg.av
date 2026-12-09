@@ -35,7 +35,9 @@ pub fn pkg_git(args: Array(String), what: String, tag: String): Bool {
     return false
   }
   log = "${tmp_new_dir()}/git-${tag}.log"
-  code = tool_run_out(git, args, log)
+  full_args: Array(String) = ["-c", "core.hooksPath=/dev/null"]
+  full_args.concat(args)
+  code = tool_run_out(git, full_args, log)
   if code != 0 {
     diag_puts("avant fetch: git ${what} failed (${code})")
     if text = fs.read(log) {
@@ -56,7 +58,9 @@ pub fn pkg_git_out(args: Array(String), what: String, tag: String): String {
     return ""
   }
   log = "${tmp_new_dir()}/git-${tag}.log"
-  code = tool_run_out(git, args, log)
+  full_args: Array(String) = ["-c", "core.hooksPath=/dev/null"]
+  full_args.concat(args)
+  code = tool_run_out(git, full_args, log)
   if code != 0 {
     diag_puts("avant fetch: git ${what} failed (${code})")
     if text = fs.read(log) {
@@ -117,12 +121,38 @@ pub fn pkg_abs_dir(dir: String): String {
   "${cwd}/${dir}"
 }
 
+// Whether git is a remote URL (https://, http://, ssh://, git://, or
+// scp-like host:path) and never a local path or option flag.
+pub fn pkg_is_remote_git(git: String): Bool {
+  if git.size == 0 || git[0] == 45 || git[0] == 47 {
+    return false
+  }
+  if git.starts_with("https://") || git.starts_with("http://") || git.starts_with("ssh://") || git.starts_with("git://") {
+    return true
+  }
+  if git.contains("://") {
+    return false
+  }
+  for c in git.bytes {
+    if c == 47 {
+      return false
+    }
+    if c == 58 {
+      return true
+    }
+  }
+  false
+}
+
 // A git source as git clone reads it: a URL (`scheme://`), an scp-like
 // `host:path` (a colon before any slash) and an absolute path as written;
 // a relative path is read from the directory of the manifest that names
-// it, not from wherever fetch runs.
+// it, not from wherever fetch runs. Leading `-` is refused.
 pub fn pkg_git_source(git: String, manifest_dir: String): String {
-  if git.contains("://") || git.size == 0 || git[0] == 47 {
+  if git.size == 0 || git[0] == 45 {
+    return ""
+  }
+  if git.contains("://") || git[0] == 47 {
     return git
   }
   for c in git.bytes {
@@ -204,16 +234,27 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
   // The directory of the manifest that named each queued dependency: a
   // relative git path is read from there.
   queue_dirs: Array(String) = []
+  queue_remote: Array(Bool) = []
   for d in m.deps {
     queue.push(d)
     queue_dirs.push(dir)
+    queue_remote.push(false)
   }
   qi = 0
   while qi < queue.size {
     dep = queue[qi]
     from_dir = queue_dirs[qi]
+    from_remote = queue_remote[qi]
     qi += 1
     source = pkg_git_source(dep.git, from_dir)
+    if source.size == 0 {
+      diag_puts("avant fetch: dependency ${dep.name} has an invalid git source ${dep.git}")
+      return false
+    }
+    if from_remote && !pkg_is_remote_git(dep.git) {
+      diag_puts("avant fetch: remote dependency cannot fetch local git source for ${dep.name} (${dep.git})")
+      return false
+    }
     dest = pkg_join(deps_dir, dep.name)
     tag = dep.name
     rev = dep.rev
@@ -269,7 +310,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
       }
     }
     if !fs.is_dir(pkg_join(dest, ".git")) {
-      if !pkg_git(["clone", "-q", "--no-checkout", source, dest], "clone for ${dep.name}", "clone-${tag}") {
+      if !pkg_git(["clone", "-q", "--no-checkout", "--", source, dest], "clone for ${dep.name}", "clone-${tag}") {
         return false
       }
     } else if !pkg_clean(dest, tag) {
@@ -314,9 +355,11 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
         diag_puts("avant fetch: ${sub.err}")
         return false
       }
+      dep_is_remote = from_remote || pkg_is_remote_git(dep.git)
       for d in sub.deps {
         queue.push(d)
         queue_dirs.push(dest)
+        queue_remote.push(dep_is_remote)
       }
     }
     fetched.push(PkgFetched.new(dep.name, source, sha, sub))
