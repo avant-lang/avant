@@ -392,7 +392,7 @@ char *avant_zlib_gzip_compress(const char *s) {
   rc = deflate(&zs, Z_FINISH);
   size_t made = (size_t)zs.total_out;
   deflateEnd(&zs);
-  if (rc != Z_STREAM_END) {
+  if (rc != Z_STREAM_END || made > (size_t)AVANT_SIZE_MAX) {
     free(buf);
     set_status(2);
     return avant_str_empty();
@@ -427,11 +427,14 @@ char *avant_zlib_gzip_uncompress(const char *s) {
     set_status(1);
     return avant_str_empty();
   }
-  size_t cap = n * 4 + 256;
-  if (cap < 256) {
-    cap = 256;
-  }
   size_t max_out = 268435456u; /* 256 MiB ceiling */
+  size_t cap = (n > max_out / 4u) ? max_out : (n * 4u + 256u);
+  if (cap < 256u) {
+    cap = 256u;
+  }
+  if (cap > max_out) {
+    cap = max_out;
+  }
   uint8_t *buf = (uint8_t *)malloc(cap);
   if (!buf) {
     inflateEnd(&zs);
@@ -461,8 +464,9 @@ char *avant_zlib_gzip_uncompress(const char *s) {
       buf = nbuf;
       cap = ncap;
     }
+    size_t avail = cap - made;
     zs.next_out = (Bytef *)(buf + made);
-    zs.avail_out = (uInt)(cap - made);
+    zs.avail_out = avail > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)avail;
     rc = inflate(&zs, Z_NO_FLUSH);
     made = (size_t)zs.total_out;
     if (rc == Z_STREAM_END) {
