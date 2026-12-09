@@ -138,8 +138,9 @@ int32_t avant_mutant_id(void) {
 }
 
 void *avant_argv(void) {
-  if (g_argv_arr) {
-    return g_argv_arr;
+  AvantArray *cur = __atomic_load_n(&g_argv_arr, __ATOMIC_ACQUIRE);
+  if (cur) {
+    return cur;
   }
 
   int32_t n = g_argv_set ? g_argc : 0;
@@ -161,7 +162,11 @@ void *avant_argv(void) {
     }
   }
   avant_pin(a);
-  g_argv_arr = a;
+  void *expected = NULL;
+  if (!__atomic_compare_exchange_n(&g_argv_arr, &expected, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    avant_unpin(a);
+    return expected;
+  }
   return a;
 }
 
@@ -2510,7 +2515,7 @@ static void sig_on_notify(int sig) {
   int saved = errno;
   unsigned char b = (unsigned char)sig;
   int i;
-  int n = g_sig_nslots;
+  int n = __atomic_load_n(&g_sig_nslots, __ATOMIC_ACQUIRE);
   for (i = 0; i < n; i++) {
     if (g_sig_slots[i].mask & (1u << sig)) {
       ssize_t w = write(g_sig_slots[i].fd[1], &b, 1);
@@ -2540,12 +2545,10 @@ avant_int avant_sys_signal_notify(avant_int mask) {
   }
   pthread_mutex_lock(&g_sig_mu);
   slot = g_sig_nslots;
-  if (slot >= SIG_SLOTS || pipe(g_sig_slots[slot].fd) != 0) {
+  if (slot >= SIG_SLOTS || pipe2(g_sig_slots[slot].fd, O_CLOEXEC) != 0) {
     pthread_mutex_unlock(&g_sig_mu);
     return -2;
   }
-  fcntl(g_sig_slots[slot].fd[0], F_SETFD, FD_CLOEXEC);
-  fcntl(g_sig_slots[slot].fd[1], F_SETFD, FD_CLOEXEC);
   fcntl(g_sig_slots[slot].fd[1], F_SETFL, O_NONBLOCK);
   g_sig_slots[slot].mask = (uint32_t)mask;
   __atomic_store_n(&g_sig_nslots, slot + 1, __ATOMIC_RELEASE);
@@ -2592,13 +2595,27 @@ static void tmp_die(const char *what, const char *path) {
 }
 
 static void tmp_create(void) {
-  const char *base = getenv("TMPDIR");
+  char base_buf[TMP_PATH_MAX];
+  const char *base = "/tmp";
   char marker[TMP_PATH_MAX + 32];
   size_t n;
   int fd;
-  if (!base || !base[0]) {
-    base = "/tmp";
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *ev = getenv("TMPDIR");
+    if (ev && ev[0]) {
+      size_t elen = strlen(ev);
+      if (elen < sizeof base_buf) {
+        memcpy(base_buf, ev, elen + 1);
+        base = base_buf;
+      } else {
+        pthread_mutex_unlock(&avant_env_mu);
+        errno = ENAMETOOLONG;
+        tmp_die("use TMPDIR", ev);
+      }
+    }
   }
+  pthread_mutex_unlock(&avant_env_mu);
   n = strlen(base);
   while (n > 1 && base[n - 1] == '/') {
     n--;
@@ -2616,7 +2633,9 @@ static void tmp_create(void) {
     tmp_die("create a temporary directory under", base);
   }
   g_tmp_owner = getpid();
+  pthread_mutex_lock(&avant_env_mu);
   g_tmp_keep = tmp_env_on("AVANT_KEEP_TMP");
+  pthread_mutex_unlock(&avant_env_mu);
   g_tmp_ready = 1;
   atexit(tmp_finish);
   tmp_catch(SIGINT);
@@ -2645,7 +2664,9 @@ static void tmp_create(void) {
   if (fd >= 0) {
     close(fd);
   }
+  pthread_mutex_lock(&avant_env_mu);
   setenv("TMPDIR", g_tmp_dir, 1);
+  pthread_mutex_unlock(&avant_env_mu);
 }
 
 /* The process's scratch directory, created on first call. */
@@ -2684,7 +2705,9 @@ char *avant_tmp_new_dir(void) {
 void avant_tmp_keep(void) {
   pthread_mutex_lock(&g_tmp_lock);
   g_tmp_keep = 1;
+  pthread_mutex_lock(&avant_env_mu);
   setenv("AVANT_KEEP_TMP", "1", 1);
+  pthread_mutex_unlock(&avant_env_mu);
   pthread_mutex_unlock(&g_tmp_lock);
 }
 

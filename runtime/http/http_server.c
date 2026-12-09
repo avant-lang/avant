@@ -193,6 +193,13 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
      * head of up to that much used to be taken. */
     return 400;
   }
+  /* Reject bare LF (without preceding CR) anywhere in the request head to
+   * prevent HTTP/1.1 request smuggling across strict-CRLF reverse proxies. */
+  for (size_t li = 0; li < (size_t)h->pret; li++) {
+    if (at[li] == '\n' && (li == 0 || at[li - 1] != '\r')) {
+      return 400;
+    }
+  }
   /* One pass over the header lines. Every Content-Length line is
    * read, not the first only: lines that disagree, or one continued on
    * a folded line, give two readings of where the body ends, and a
@@ -370,6 +377,7 @@ http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
     return 0;
   }
   if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
+  if (h->has_cl && h->content_length > 0) { ok = 0; }
   if (h->minor_version < 1) { ok = 0; }
   if (!http_head_connection_has(req, h, "upgrade", 7)) {
     ok = 0;
@@ -675,10 +683,12 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       return;
     }
     if (trapped && !req.responded) {
+      int is_head = (req.method_len == 4 && memcmp(req.method, "HEAD", 4) == 0);
       write_response(conn, s, 500, NULL, 0, "Content-Type: text/plain\r\n",
                      "Internal Server Error", strlen("Internal Server Error"),
                      !keep_alive ? "close"
-                                 : head.minor_version == 0 ? "keep-alive" : NULL);
+                                 : head.minor_version == 0 ? "keep-alive" : NULL,
+                     is_head);
     }
     conn->corking = 0;
     if (req.upgraded) {
@@ -816,7 +826,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
     conn_header = "keep-alive";
   }
   write_response(conn, s, r->status, r->ctype, r->ctype_len, r->head, r->body, r->body_len,
-                 conn_header);
+                 conn_header, r->is_head);
   free(r->ctype);
   free(r->head);
   free(r->body);
@@ -1172,9 +1182,12 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
     return s;
   }
   if (!conn->ws) {
-    /* Request bytes arrived: the idle timeout starts again. */
-    conn->kread = 0;
-    idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+    /* Request bytes arrived: re-arm idle timeout unless a deferred reply
+     * (Response.later) is currently governing this connection. */
+    if (!conn->reply) {
+      conn->kread = 0;
+      idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+    }
   } else if (__builtin_expect(conn->ws->dead, 0)) {
     /* The connection has failed, or the peer's close frame has come:
      * nothing after it is read (RFC 6455 5.5.1, 7.1.7). Every byte was
@@ -1395,6 +1408,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && node->conn.reply) {
     return s;
   }
   if (!ws && node->conn.kread && conn_idle_reading(&node->conn, s)) {

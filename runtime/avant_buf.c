@@ -600,7 +600,7 @@ void avant_buf_copy_ranges(void *dst_buf, void *src_buf, void *dst_offs, void *s
     if (!dst->data || !src->data || need > dst->cap || s + len > src->cap) {
       return;
     }
-    memcpy(dst->data + d, src->data + s, (size_t)len);
+    memmove(dst->data + d, src->data + s, (size_t)len);
   }
 }
 

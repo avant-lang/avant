@@ -257,8 +257,12 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     }
   }
   SSL_set_fd(ssl, c->fd);
-  ERR_clear_error();
-  if (SSL_connect(ssl) != 1) {
+  int hs_rc;
+  do {
+    ERR_clear_error();
+    hs_rc = SSL_connect(ssl);
+  } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
+  if (hs_rc != 1) {
     set_err_openssl("TLS handshake failed");
     SSL_free(ssl);
     SSL_CTX_free(ctx);
@@ -364,7 +368,10 @@ void *avant_ssl_accept(void *listener_ptr) {
     set_err("listener is closed");
     return NULL;
   }
-  int cfd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+  int cfd;
+  do {
+    cfd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+  } while (cfd < 0 && errno == EINTR);
   if (cfd < 0) {
     set_err(strerror(errno));
     return NULL;
@@ -380,8 +387,12 @@ void *avant_ssl_accept(void *listener_ptr) {
     return NULL;
   }
   SSL_set_fd(ssl, cfd);
-  ERR_clear_error();
-  if (SSL_accept(ssl) != 1) {
+  int hs_rc;
+  do {
+    ERR_clear_error();
+    hs_rc = SSL_accept(ssl);
+  } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
+  if (hs_rc != 1) {
     set_err_openssl("TLS accept handshake failed");
     SSL_free(ssl);
     close(cfd);
@@ -450,7 +461,10 @@ void *avant_ssl_accept_plain(void *listener_ptr) {
     set_err("listener is closed");
     return NULL;
   }
-  int cfd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+  int cfd;
+  do {
+    cfd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+  } while (cfd < 0 && errno == EINTR);
   if (cfd < 0) {
     set_err(strerror(errno));
     return NULL;
@@ -495,8 +509,12 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
     armed_hs = 1;
   }
   SSL_set_fd(ssl, c->fd);
-  ERR_clear_error();
-  if (SSL_accept(ssl) != 1) {
+  int hs_rc;
+  do {
+    ERR_clear_error();
+    hs_rc = SSL_accept(ssl);
+  } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
+  if (hs_rc != 1) {
     set_err_openssl("TLS server STARTTLS handshake failed");
     if (armed_hs) {
       set_sock_timeout(c->fd, 0);

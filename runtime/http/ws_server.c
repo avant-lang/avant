@@ -797,8 +797,12 @@ avant_int avant_ws_send_bytes_by_id(avant_int id, const char *data) {
   return ws_send_common(NULL, id, 0, data);
 }
 
+static int ws_close_code_valid(int code);
+
 int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
                             const char *reason);
+
+static int ws_close_code_valid(int code);
 
 int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
                             const char *reason) {
@@ -809,7 +813,13 @@ int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
   size_t payload_len;
   int ok;
   reason = avant_str_bytes(reason, &reason_len);
-  if (reason_len > 123) { reason_len = 123; }
+  if (reason_len > 123) {
+    reason_len = 123;
+    while (reason_len > 0 && (((unsigned char)reason[reason_len] & 0xc0) == 0x80)) {
+      reason_len--;
+    }
+  }
+  if (!ws_close_code_valid((int)code)) { code = 1000; }
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
   if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
@@ -899,7 +909,13 @@ avant_int avant_ws_close_direct(void *handle, avant_int id, avant_int code,
   }
   if (ws->dead || ws->close_sent) { return 0; }
   reason = avant_str_bytes(reason, &reason_len);
-  if (reason_len > 123) { reason_len = 123; }
+  if (reason_len > 123) {
+    reason_len = 123;
+    while (reason_len > 0 && (((unsigned char)reason[reason_len] & 0xc0) == 0x80)) {
+      reason_len--;
+    }
+  }
+  if (!ws_close_code_valid((int)code)) { code = 1000; }
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
   if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
@@ -1199,7 +1215,14 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
     }
     conn->len -= frame_len;
-    if (conn->len == 0) { return; }
+    if (conn->len == 0) {
+      if (conn->cap > HTTP_BUF_KEEP) {
+        free(conn->buf);
+        conn->buf = NULL;
+        conn->cap = 0;
+      }
+      return;
+    }
   }
 }
 
@@ -1222,13 +1245,17 @@ avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   size_t path_len = 0;
   if (!req->is_ws || req->upgraded) { return 0; }
   ws = ws_record_take();
-  if (!ws) { return 0; }
+  if (!ws) {
+    us_socket_close(0, req->sock, 0, NULL);
+    return 0;
+  }
   while (path_len < req->target_len && req->target[path_len] != '?') {
     path_len++;
   }
   ws->path = (char *)malloc(path_len + 1);
   if (!ws->path) {
     ws_record_release(ws);
+    us_socket_close(0, req->sock, 0, NULL);
     return 0;
   }
   memcpy(ws->path, req->target, path_len);
@@ -1243,6 +1270,7 @@ avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   if (response_len < 0 ||
       us_socket_write(0, req->sock, response, response_len, 0) != response_len) {
     ws_record_release(ws);
+    us_socket_close(0, req->sock, 0, NULL);
     return 0;
   }
   ws->srv = srv;
