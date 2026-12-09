@@ -2392,19 +2392,23 @@ static void *put_uk(AvantHash *h, const char *k, int32_t *found, int grow_first)
   uint32_t hv = ukey_hash(&h, k);
   /* Looked up before any growth, as put_ik. */
   if (find_user(&h, k, hv, &e, &pos)) {
+    HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
     if (found) {
       *found = 1;
     }
     return val_at(h, h->vals, e);
   }
+  HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   if (needs_grow(h)) {
     grow(h);
     if (find_user(&h, k, hv, &e, &pos)) {
+      HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
       if (found) {
         *found = 1;
       }
       return val_at(h, h->vals, e);
     }
+    HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   }
   if (found) {
     *found = 0;
@@ -2477,6 +2481,7 @@ void *avant_hash_take_uk(void *hp, const void *key, int32_t *found) {
     *found = 0;
     return (void *)g_hash_none;
   }
+  HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_DELETE);
   return take_at(h, e, found);
 }
 

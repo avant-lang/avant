@@ -22,6 +22,7 @@
 #include "avant_rt.h"
 
 #include <stdint.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,7 +34,6 @@
 /* ---- CRC-32, slicing by 8 */
 
 static uint32_t crc_tables[8][256];
-static int crc_tables_ready;
 
 static void crc_tables_init(void) {
   uint32_t i;
@@ -52,7 +52,6 @@ static void crc_tables_init(void) {
       crc_tables[j][i] = c;
     }
   }
-  __atomic_store_n(&crc_tables_ready, 1, __ATOMIC_RELEASE);
 }
 
 /* The inner CRC (not inverted) over n bytes. */
@@ -95,13 +94,10 @@ typedef size_t z_size_t;
 
 /* 1 once chosen; bit 1 the PCLMULQDQ fold, bit 2 the SHA extensions. */
 static int digest_paths;
+static pthread_once_t digest_once = PTHREAD_ONCE_INIT;
 
-static int digest_cpu(void) {
-  int p = __atomic_load_n(&digest_paths, __ATOMIC_ACQUIRE);
-  if (p != 0) {
-    return p;
-  }
-  p = 1;
+static void digest_init_once(void) {
+  int p = 1;
 #if defined(DIGEST_X86)
   /* The suite's internal variable: the portable code alone, so the
    * suite checks it on a machine that has the fast paths. */
@@ -125,11 +121,17 @@ static int digest_cpu(void) {
     }
   }
 #endif
-  if (!__atomic_load_n(&crc_tables_ready, __ATOMIC_ACQUIRE)) {
-    crc_tables_init();
-  }
+  crc_tables_init();
   __atomic_store_n(&digest_paths, p, __ATOMIC_RELEASE);
-  return p;
+}
+
+static int digest_cpu(void) {
+  int p = __atomic_load_n(&digest_paths, __ATOMIC_ACQUIRE);
+  if (p != 0) {
+    return p;
+  }
+  pthread_once(&digest_once, digest_init_once);
+  return __atomic_load_n(&digest_paths, __ATOMIC_ACQUIRE);
 }
 
 /* The paths std.digest takes on this CPU, as digest_cpu chose them: bit 1

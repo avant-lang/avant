@@ -777,6 +777,11 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
           if label.bind.size > 0 {
             w.declare(label.bind, checker_self.guard_bad(w, c2))
           }
+          for bn in label.binds {
+            if bn.size > 0 && bn != "_" {
+              w.declare(bn, checker_self.guard_bad(w, c2))
+            }
+          }
         }
       }
       checker_self.guard_body(w, cs.body)
@@ -998,6 +1003,7 @@ pub fn (checker_self: Checker) check_mutex_value(expr: Expr, ty: Ty, verb: Strin
   if ty.ty_args.size != 1 || expr.args.size < 1 {
     return
   }
+  checker_self.note_handles(ty.ty_args[0], expr.args[0].loc, "${ty.show()}.${verb}")
   if checker_self.leaves_mutex_with(ty.ty_args[0]) {
     // A plain value is a copy: nothing to consume.
     return
@@ -1390,6 +1396,15 @@ pub fn (checker_self: Checker) guarded_reach(t: Ty, seen: Set(String), out: Arra
       checker_self.guarded_reach(f.ty, seen, out)
     }
   }
+  if t.is_adt() {
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          checker_self.guarded_reach(pt, seen, out)
+        }
+      }
+    }
+  }
   if e = t.inner {
     checker_self.guarded_reach(e, seen, out)
   }
@@ -1452,7 +1467,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         w.checked = checked
         i = 0
         while i < ms.node.params.size && i < ms.params.size {
-          if !checker_self.leaves_mutex_with(ms.params[i]) {
+          if !checker_self.leaves_mutex_with(ms.params[i]) || ms.params[i].is_fn() {
             w.params.add(ms.node.params[i].name)
             w.roots[ms.node.params[i].name] = 2
           }
@@ -1471,7 +1486,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         if checker_self.any_err() {
           return
         }
-        if !checker_self.leaves_mutex_with(ms.ret) && ms.node.body.size > 0 {
+        if (!checker_self.leaves_mutex_with(ms.ret) || ms.ret.is_fn()) && ms.node.body.size > 0 {
           last = ms.node.body[ms.node.body.size - 1]
           if (checker_self.cw_tail_root(w, ms.node.body) & 2) != 0 {
             checker_self.cw_fail(w, last.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
@@ -1485,12 +1500,19 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
 
 // Where e's value is rooted (ClassWalk.roots' bits); 0 for a plain value.
 pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
+  k = e.kind
+  if k == ex_lambda {
+    // A fn value holds what its body names.
+    if b = e.block {
+      return checker_self.cw_names_root(w, b.body)
+    }
+    return 0
+  }
   if t = e.ty {
-    if checker_self.leaves_mutex_with(t) {
+    if checker_self.leaves_mutex_with(t) && !t.is_fn() {
       return 0
     }
   }
-  k = e.kind
   if k == ex_name {
     if e.ident == "self" || e.implicit_field {
       return 1
@@ -1737,6 +1759,11 @@ pub fn (checker_self: Checker) cw_alias_expr(w: ClassWalk, e: Expr) {
         for label in cs.labels {
           if label.bind.size > 0 {
             w.add_root(label.bind, bits)
+          }
+          for bn in label.binds {
+            if bn.size > 0 && bn != "_" {
+              w.add_root(bn, bits)
+            }
           }
         }
         checker_self.cw_alias_body(w, cs.body)

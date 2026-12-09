@@ -490,6 +490,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
     b.goto(arms[cov_arms[q]])
   }
   for i3, arm in e.cases {
+    ready = lw.box_ready_copy()
     b.at(arms[i3])
     if arm.labels.size == 1 && arm.labels[0].kind == lb_type && arm.labels[0].bind.size > 0 {
       k3 = arm.labels[0].int_val
@@ -500,6 +501,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
     }
     lw.lower_arm(arm.body, dest, e)
     lw.goto_if_open(join, arm.loc)
+    lw.lw_cl.box_ready = ready
   }
   if e.has_else || lw.lw_cov.on {
     b.at(other)
@@ -647,6 +649,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
     b.goto(arms[cov_arms[q]])
   }
   for i3, arm in e.cases {
+    ready = lw.box_ready_copy()
     b.at(arms[i3])
     if arm.labels.size == 1 && arm.labels[0].kind == lb_member && arm.labels[0].binds.size > 0 {
       k3 = arm.labels[0].int_val
@@ -676,6 +679,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
     }
     lw.lower_arm(arm.body, dest, e)
     lw.goto_if_open(join, arm.loc)
+    lw.lw_cl.box_ready = ready
   }
   if e.has_else || lw.lw_cov.on {
     b.at(other)
@@ -948,6 +952,7 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
     } else {
       lw.branch_failure(src, uty, fails, bf, bt)
     }
+    ready = lw.box_ready_copy()
     b.at(bt)
     lw.cov_branch(st.loc)
     v = lw.unwrap(src, uty, success, st.loc)
@@ -956,6 +961,7 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
     lw.bind_name(st.bind, success, sty, v, st.loc, st.for_kind == 7)
     lw.lower_stmts(st.then_body)
     lw.goto_if_open(join, st.loc)
+    lw.lw_cl.box_ready = ready
     if st.else_body.size > 0 || lw.lw_cov.on {
       b.at(bf)
       lw.cov_branch(st.loc)
@@ -963,11 +969,13 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
         // `else e`: e holds the failure.
         lw.bind_failure(st.else_bind, src, uty, fails, st.loc)
         if lw.failed() {
+          lw.lw_cl.box_ready = ready
           return
         }
       }
       lw.lower_stmts(st.else_body)
       lw.goto_if_open(join, st.loc)
+      lw.lw_cl.box_ready = ready
     }
     b.at(join)
     return
@@ -1042,19 +1050,23 @@ pub fn (lw: MirLower) lower_if_general(st: Stmt, mode: Int, dest: Int, want: Ty?
   if has_else {
     join = b.block()
   }
+  ready = lw.box_ready_copy()
   for el in st.pre {
     _ = lw.lower_cond_element(el, belse)
     if lw.failed() {
+      lw.lw_cl.box_ready = ready
       return
     }
   }
   src = lw.lower_cond_element(st, belse)
   if lw.failed() {
+    lw.lw_cl.box_ready = ready
     return
   }
   lw.cov_branch(st.loc)
   lw.lower_branch(st.then_body, mode, dest, want)
   lw.goto_if_open(join, st.loc)
+  lw.lw_cl.box_ready = ready
   if has_else {
     b.at(belse)
     lw.cov_branch(st.loc)
@@ -1064,12 +1076,14 @@ pub fn (lw: MirLower) lower_if_general(st: Stmt, mode: Int, dest: Int, want: Ty?
       if c = st.cond, uty = c.ty {
         lw.bind_failure(st.else_bind, src, uty, ty_failures(uty), st.loc)
         if lw.failed() {
+          lw.lw_cl.box_ready = ready
           return
         }
       }
     }
     lw.lower_branch(st.else_body, mode, dest, want)
     lw.goto_if_open(join, st.loc)
+    lw.lw_cl.box_ready = ready
   }
   b.at(join)
 }

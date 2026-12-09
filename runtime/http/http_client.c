@@ -378,6 +378,16 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     /* Copy the GC-managed Unix socket path into C memory before entering
      * the native window so a concurrent moving GC cannot relocate `host`. */
     size_t hlen = avant_str_n(host);
+    if (hlen == 0 || memchr(host, 0, hlen) != NULL) {
+      avant_unpin((void *)request);
+      us_timer_close(deadline);
+      us_socket_context_free(0, ctx);
+      us_loop_free(loop);
+      free(st->buf);
+      free(st);
+      set_status(1);
+      return avant_str_empty();
+    }
     char *hcopy = (char *)malloc(hlen + 1);
     if (!hcopy) {
       avant_unpin((void *)request);

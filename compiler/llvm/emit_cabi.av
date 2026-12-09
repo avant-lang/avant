@@ -95,13 +95,17 @@ fn ll_cabi_split(ts: MTypes, ty: Int, v: CAbiVal) {
         sse = sse && fps[j]
       }
     }
+    bytes = size - 8 * i
+    if bytes > 8 {
+      bytes = 8
+    }
     if sse {
-      v.parts.push("double")
-    } else {
-      bytes = size - 8 * i
-      if bytes > 8 {
-        bytes = 8
+      if bytes <= 4 {
+        v.parts.push("float")
+      } else {
+        v.parts.push("double")
       }
+    } else {
       v.parts.push("i${bytes * 8}")
     }
     v.offs.push(8 * i)
@@ -111,7 +115,7 @@ fn ll_cabi_split(ts: MTypes, ty: Int, v: CAbiVal) {
 fn ll_cabi_count(v: CAbiVal, sse: Bool): Int {
   n = 0
   for pt in v.parts {
-    d = pt == "double"
+    d = pt == "double" || pt == "float"
     if d == sse {
       n += 1
     }

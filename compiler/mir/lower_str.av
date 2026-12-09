@@ -321,15 +321,16 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   if (rt.is_bytes() || rt.is_string()) && name == "slice" && args.size == 2 {
     // builtins.av:1820-1844: stop, start, then the receiver.
     ops = lw.lower_args_rev(args)
+    if lw.failed() {
+      return b.c_i32(0)
+    }
+    ops[0] = lw.snap(ops[0], recv)
+    ops[1] = lw.snap(ops[1], recv)
     s = lw.lower_expr(recv)
     if lw.failed() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
-    if mir_has_switch(recv) {
-      ops[0] = lw.tmp(mt_int, b.rv_use(ops[0]))
-      ops[1] = lw.tmp(mt_int, b.rv_use(ops[1]))
-    }
     cargs: Array(MOperand) = []
     cargs.push(s)
     cargs.push(ops[0])
@@ -419,7 +420,7 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
       }
     }
     if rf.size > 0 {
-      off = lw.lower_expr(args[0])
+      off = lw.snap(lw.lower_expr(args[0]), recv)
       s = lw.lower_expr(recv)
       if lw.failed() {
         return b.c_i32(0)

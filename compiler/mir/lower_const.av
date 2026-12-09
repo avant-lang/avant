@@ -121,6 +121,21 @@ pub fn mir_const_holds_hash(t: Ty, seen: Set(String)): Bool {
     }
     return false
   }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}.${t.show()}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if mir_const_holds_hash(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
   if t.is_struct() || t.is_class() {
     if !seen.add("${t.mod_name}.${t.show()}") {
       return false
@@ -148,6 +163,21 @@ pub fn mir_const_holds_array(t: Ty, seen: Set(String)): Bool {
     for m in t.members {
       if mir_const_holds_array(m, seen) {
         return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}.${t.show()}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if mir_const_holds_array(pt, seen) {
+            return true
+          }
+        }
       }
     }
     return false

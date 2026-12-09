@@ -279,6 +279,23 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
     }
     return ""
   }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}.${t.show()}") {
+      return ""
+    }
+    if info = t.members_of {
+      for i, row in info.payloads {
+        vname = if i < info.names.size { info.names[i] } else { "${i}" }
+        for pt in row {
+          why_adt = checker_self.const_type_problem(pt, "${path}.${vname}", seen)
+          if why_adt.size > 0 {
+            return why_adt
+          }
+        }
+      }
+    }
+    return ""
+  }
   if t.is_struct() || t.is_class() {
     if !seen.add("${t.mod_name}.${t.show()}") {
       return ""
@@ -316,6 +333,19 @@ pub fn const_classes(t: Ty, seen: Set(String), out: Array(Ty)) {
     }
     return
   }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}.${t.show()}") {
+      return
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          const_classes(pt, seen, out)
+        }
+      }
+    }
+    return
+  }
   if t.is_struct() || t.is_class() {
     if !seen.add("${t.mod_name}.${t.show()}") {
       return
@@ -339,6 +369,21 @@ pub fn const_holds_container(t: Ty, seen: Set(String)): Bool {
     for m in t.members {
       if const_holds_container(m, seen) {
         return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}.${t.show()}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if const_holds_container(pt, seen) {
+            return true
+          }
+        }
       }
     }
     return false

@@ -1496,6 +1496,7 @@ static void ensure_pool(void) {
       AVANT_CHAOS_POINT(1);
       pool_threads -= n - i;
       pool_starting -= n - i;
+      pool_kick();
       AVANT_CHAOS_POINT(2);
       pthread_mutex_unlock(&pool_mu);
       break;

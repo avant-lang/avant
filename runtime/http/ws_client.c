@@ -698,18 +698,24 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
    * snprintf would have written, so a target or a host longer than about
    * 1,900 bytes overran both buffers (glibc's fortified memcpy stopped
    * the program: "buffer overflow detected", SIGABRT). */
-#define WS_CLIENT_HANDSHAKE "GET %s HTTP/1.1\r\nHost: %s:%d\r\n" \
-                            "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
-                            "Sec-WebSocket-Key: %s\r\n" \
-                            "Sec-WebSocket-Version: 13\r\n%s\r\n"
+#define WS_CLIENT_HANDSHAKE_V4 "GET %s HTTP/1.1\r\nHost: %s:%d\r\n" \
+                               "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
+                               "Sec-WebSocket-Key: %s\r\n" \
+                               "Sec-WebSocket-Version: 13\r\n%s\r\n"
+#define WS_CLIENT_HANDSHAKE_V6 "GET %s HTTP/1.1\r\nHost: [%s]:%d\r\n" \
+                               "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
+                               "Sec-WebSocket-Key: %s\r\n" \
+                               "Sec-WebSocket-Version: 13\r\n%s\r\n"
   const char *eh = extra_headers ? extra_headers : "";
-  request_len = snprintf(NULL, 0, WS_CLIENT_HANDSHAKE, target, host,
+  const char *fmt = strchr(host, ':') ? WS_CLIENT_HANDSHAKE_V6 : WS_CLIENT_HANDSHAKE_V4;
+  request_len = snprintf(NULL, 0, fmt, target, host,
                          (int)port, key_b64, eh);
   c->request = request_len > 0 ? (char *)malloc((size_t)request_len + 1) : NULL;
   if (!c->request) { ws_client_free(c); set_status(4); return 0; }
-  snprintf(c->request, (size_t)request_len + 1, WS_CLIENT_HANDSHAKE, target,
+  snprintf(c->request, (size_t)request_len + 1, fmt, target,
            host, (int)port, key_b64, eh);
-#undef WS_CLIENT_HANDSHAKE
+#undef WS_CLIENT_HANDSHAKE_V4
+#undef WS_CLIENT_HANDSHAKE_V6
   c->request_len = (size_t)request_len;
   {
     struct us_socket_t *sock = http_connect_native(c->ctx, host, port);

@@ -301,7 +301,7 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
       i += 1
     }
     if eol < 0 {
-      return TlsError { msg: "malformed chunked encoding: missing size CRLF" }
+      return TlsError { msg: "incomplete chunked encoding: missing size CRLF" }
     }
     size_line = (String.from_utf8(data[pos..eol]) ?? "").strip()
     if semi = size_line.index_of(";") {
@@ -313,6 +313,25 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
     }
     pos = eol + 2
     if chunk_len == 0 {
+      if pos + 2 > data.size {
+        return TlsError { msg: "incomplete chunked encoding: missing final CRLF" }
+      }
+      if data[pos] == 13 && data[pos + 1] == 10 {
+        return out.to_bytes()
+      }
+      // Optional trailers terminated by CRLF CRLF.
+      tpos = pos
+      found_end = false
+      while tpos + 3 < data.size {
+        if data[tpos] == 13 && data[tpos + 1] == 10 && data[tpos + 2] == 13 && data[tpos + 3] == 10 {
+          found_end = true
+          break
+        }
+        tpos += 1
+      }
+      if !found_end {
+        return TlsError { msg: "incomplete chunked encoding: missing final CRLF" }
+      }
       return out.to_bytes()
     }
     // Overflow-safe bounds check against both remaining bytes and max_body.
@@ -328,7 +347,7 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
     }
     pos += chunk_len + 2
   }
-  TlsError { msg: "malformed chunked encoding: missing terminating 0 chunk" }
+  TlsError { msg: "incomplete chunked encoding: missing terminating 0 chunk" }
 }
 
 pub struct HttpsResponse {
@@ -523,7 +542,8 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
         }
       }
     }
-    final_body = if is_chunked { decode_chunked(resp_body, limit)? } else { resp_body }
+    no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304
+    final_body = if no_body { "".bytes } else if is_chunked { decode_chunked(resp_body, limit)? } else { resp_body }
     return HttpsResponse { status: status, headers: hs, body: final_body }
   }
   TlsError { msg: "incomplete HTTP response" }
@@ -599,6 +619,11 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   if lines.size == 0 {
     return TlsError { msg: "empty HTTP request" }
   }
+  for ln in lines {
+    if ln.contains("\n") || ln.contains("\r") {
+      return TlsError { msg: "bare CR/LF in HTTP header" }
+    }
+  }
   req_parts = lines[0].split(" ")
   if req_parts.size != 3 || !req_parts[2].starts_with("HTTP/1.") {
     return TlsError { msg: "malformed HTTP request line" }
@@ -615,7 +640,10 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   is_chunked = false
   for i in 1..lines.size {
     if col = lines[i].index_of(":") {
-      k = lines[i][..col].strip()
+      k = lines[i][..col]
+      if k.size == 0 || has_ctl_token(k) {
+        return TlsError { msg: "invalid HTTP header name" }
+      }
       v = lines[i][(col + 1)..].strip()
       hs[k] = v
       if k.eq_ignore_ascii_case("content-length") {
@@ -629,6 +657,9 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
         seen_cl = true
         content_len = cl
       } else if k.eq_ignore_ascii_case("transfer-encoding") {
+        if seen_te {
+          return TlsError { msg: "duplicate Transfer-Encoding header" }
+        }
         seen_te = true
         toks = v.to_ascii_lower().split(",")
         if toks.size == 1 && toks[0].strip() == "chunked" {
@@ -637,6 +668,8 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
           return TlsError { msg: "unsupported Transfer-Encoding: ${v}" }
         }
       }
+    } else if lines[i].size > 0 {
+      return TlsError { msg: "malformed HTTP header line" }
     }
   }
   if seen_cl && seen_te {

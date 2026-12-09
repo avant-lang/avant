@@ -201,7 +201,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       }
       if rt.is_float() && e.args.size == 1 && e.resolved.size == 0 && float_math_binary(e.callee).size > 0 {
         // `x.pow(y)`, `y.atan2(x)`: the C library's two-argument call.
-        x = lw.lower_expr(recv)
+        x = lw.snap(lw.lower_expr(recv), e.args[0])
         y = lw.lower_expr(e.args[0])
         if lw.failed() {
           return zero
@@ -778,8 +778,8 @@ pub fn (lw: MirLower) enum_const(t: Ty, member: String): MOperand {
 // as 0 or 1, an enum as its integer).
 pub fn (lw: MirLower) lower_hasher_add(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
-  h = lw.lower_expr(recv)
   arg = e.args[0]
+  h = lw.snap(lw.lower_expr(recv), arg)
   v = lw.lower_expr(arg)
   if lw.failed() {
     return b.c_i32(0)

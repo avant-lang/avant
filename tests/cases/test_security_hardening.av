@@ -11,6 +11,7 @@ import std.regex
 import std.base64
 import std.time
 import std.zlib
+import std.digest
 
 const const_nums = [1, 2, 3]
 
@@ -707,6 +708,100 @@ fn test_stdlib_and_sync_hardening(fails: Array(String)) {
   }
 }
 
+fn box_ready_switch(n: Int): Int {
+  f = switch n {
+    case 1 {
+      x = 10
+      (): Int { x }
+    }
+    else {
+      x = 20
+      (): Int { x }
+    }
+  }
+  f()
+}
+
+fn box_ready_if_bind(opt: Int?): Int {
+  if x = opt {
+    f = (): Int { x }
+    return f()
+  } else {
+    x = 42
+    g = (): Int { x }
+    return g()
+  }
+}
+
+fn test_codegen_and_runtime_hardening(fails: Array(String)) {
+  // 1. box_ready scoped across sibling value-switch and if-bind branches.
+  check(box_ready_switch(1) == 10, "box_ready value switch case 1", fails)
+  check(box_ready_switch(2) == 20, "box_ready value switch else arm", fails)
+  check(box_ready_if_bind(7) == 7, "box_ready if-bind some branch", fails)
+  check(box_ready_if_bind(nil) == 42, "box_ready if-bind nil branch", fails)
+
+  // 2. Operand snapshotting in slice and pow.
+  a = 1
+  b = 4
+  res = (if true {
+    a = 0
+    b = 2
+    "abcdef"
+  } else {
+    "abcdef"
+  }).slice(a, b)
+  check(res == "bcd", "String.slice snapshots args before recv", fails)
+  fx = 2.0
+  pr = fx.pow(if true {
+    fx = 10.0
+    3.0
+  } else {
+    3.0
+  })
+  check(pr == 8.0, "Float64.pow snapshots recv before arg", fails)
+
+  // 3. Concurrent digest.crc32 initialization (TSan clean via pthread_once).
+  dtasks: Array(JoinHandle(UInt32)) = []
+  for i in 0..4 {
+    dtasks.push(spawn { digest.crc32("hello world".bytes) })
+  }
+  for t in dtasks {
+    if crc = t.join() {
+      check(crc == 222957957, "concurrent digest.crc32 matches", fails)
+    } else {
+      fails.push("concurrent digest.crc32 trapped")
+    }
+  }
+
+  // 4. Regex named group rejects embedded NUL.
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+  if re = regex.Regex.compile("(?P<id>[0-9]+)") {
+    defer re.close()
+    if m = re.find("42") {
+      check((m.group("id") ?? "") == "42", "regex group valid", fails)
+      check(m.group("id${nul}extra").is_nil(), "regex group rejects embedded NUL", fails)
+    } else {
+      fails.push("regex find failed")
+    }
+  } else _ {
+    fails.push("regex compile failed")
+  }
+
+  // 5. tls.decode_chunked returns incomplete message on short inputs.
+  if _ = tls.decode_chunked("5".bytes) {
+    fails.push("decode_chunked accepted incomplete size line")
+  } else e {
+    check(e.message().contains("incomplete"), "decode_chunked short size line says incomplete", fails)
+  }
+  if _ = tls.decode_chunked("5\r\nhello\r\n".bytes) {
+    fails.push("decode_chunked accepted missing 0 chunk")
+  } else e {
+    check(e.message().contains("incomplete"), "decode_chunked missing 0 chunk says incomplete", fails)
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -720,6 +815,7 @@ fn main {
   test_round3_hardening(fails)
   test_nul_and_net_hardening(fails)
   test_stdlib_and_sync_hardening(fails)
+  test_codegen_and_runtime_hardening(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")

@@ -953,7 +953,13 @@ avant_int avant_regex_groups(void *handle) {
 avant_int avant_regex_group_index(void *handle, const char *name) {
   ReEntry *e;
   int rc;
+  size_t n = 0;
+  const char *p;
   if (!handle || !name || avant_re2c_owns(handle)) {
+    return -1;
+  }
+  p = avant_str_bytes(name, &n);
+  if (n > 0 && memchr(p, 0, n) != NULL) {
     return -1;
   }
   e = (ReEntry *)handle;

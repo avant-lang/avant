@@ -97,7 +97,7 @@ static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t l
     return -1;
   }
   int rc = connect(fd, addr, len);
-  if (rc < 0 && errno != EINPROGRESS) {
+  if (rc < 0 && errno != EINPROGRESS && errno != EINTR) {
     return -1;
   }
   if (rc < 0) {
