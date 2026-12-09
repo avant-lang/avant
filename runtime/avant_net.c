@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -406,21 +407,31 @@ void *avant_net_unix_listen(const char *path) {
     g_net_status = -1;
     return NULL;
   }
+  size_t plen = 0;
+  const char *pp = avant_str_bytes(path, &plen);
+  if (memchr(pp, 0, plen) != NULL) {
+    net_set_err("unix socket path contains NUL byte");
+    g_net_status = -1;
+    return NULL;
+  }
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
-  size_t plen = strlen(path);
   if (plen >= sizeof(addr.sun_path)) {
     net_set_err("unix socket path too long");
     g_net_status = -1;
     return NULL;
   }
-  memcpy(addr.sun_path, path, plen + 1);
+  memcpy(addr.sun_path, pp, plen);
+  addr.sun_path[plen] = '\0';
   avant_gc_native_begin();
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   int saved = 0;
   if (fd >= 0) {
-    (void)unlink(path);
+    struct stat st;
+    if (lstat(addr.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+      (void)unlink(addr.sun_path);
+    }
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
       saved = errno;
       close(fd);

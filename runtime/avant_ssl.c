@@ -57,6 +57,16 @@ static void set_err(const char *msg) {
   g_ssl_err[n] = 0;
 }
 
+static int ssl_has_nul(const char *s) {
+  size_t len = 0;
+  const char *p;
+  if (!s) {
+    return 0;
+  }
+  p = avant_str_bytes(s, &len);
+  return len > 0 && memchr(p, 0, len) != NULL;
+}
+
 static void set_err_openssl(const char *fallback) {
   unsigned long e = ERR_get_error();
   if (e != 0) {
@@ -64,10 +74,11 @@ static void set_err_openssl(const char *fallback) {
   } else {
     set_err(fallback);
   }
+  ERR_clear_error();
 }
 
 static void set_sock_timeout(int fd, int32_t timeout_ms) {
-  if (timeout_ms <= 0) {
+  if (timeout_ms < 0) {
     return;
   }
   struct timeval tv;
@@ -129,7 +140,7 @@ void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) 
   char port_buf[16];
   int fd = -1;
   g_ssl_err[0] = 0;
-  if (!host || !host[0] || port <= 0 || port > 65535) {
+  if (!host || !host[0] || ssl_has_nul(host) || port <= 0 || port > 65535) {
     set_err("invalid host or port");
     return NULL;
   }
@@ -185,6 +196,11 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
   if (c->is_tls) {
     return 0;
   }
+  if (ssl_has_nul(host) || ssl_has_nul(ca_file)) {
+    set_err("invalid NUL byte in TLS host or CA path");
+    return -1;
+  }
+  ERR_clear_error();
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
   if (!ctx) {
     set_err_openssl("SSL_CTX_new failed");
@@ -200,7 +216,11 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
         return -1;
       }
     } else {
-      (void)SSL_CTX_set_default_verify_paths(ctx);
+      if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        set_err_openssl("failed to load default CA paths");
+        SSL_CTX_free(ctx);
+        return -1;
+      }
     }
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
@@ -253,10 +273,13 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
 void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, const char *key_path) {
   ignore_sigpipe();
   g_ssl_err[0] = 0;
-  if (!cert_path || !cert_path[0] || !key_path || !key_path[0] || port < 0 || port > 65535) {
+  if (!cert_path || !cert_path[0] || !key_path || !key_path[0] ||
+      ssl_has_nul(host) || ssl_has_nul(cert_path) || ssl_has_nul(key_path) ||
+      port < 0 || port > 65535) {
     set_err("invalid listen arguments");
     return NULL;
   }
+  ERR_clear_error();
   SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
   if (!ctx) {
     set_err_openssl("SSL_CTX_new failed");
@@ -461,12 +484,28 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
     set_err_openssl("SSL_new failed");
     return -1;
   }
+  struct timeval old_rcv = {0, 0}, old_snd = {0, 0};
+  socklen_t rlen = sizeof(old_rcv), slen = sizeof(old_snd);
+  int had_rcv = (getsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &old_rcv, &rlen) == 0);
+  int had_snd = (getsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &old_snd, &slen) == 0);
+  int armed_hs = 0;
+  if ((!had_rcv || (old_rcv.tv_sec == 0 && old_rcv.tv_usec == 0)) &&
+      (!had_snd || (old_snd.tv_sec == 0 && old_snd.tv_usec == 0))) {
+    set_sock_timeout(c->fd, 30000);
+    armed_hs = 1;
+  }
   SSL_set_fd(ssl, c->fd);
   ERR_clear_error();
   if (SSL_accept(ssl) != 1) {
     set_err_openssl("TLS server STARTTLS handshake failed");
+    if (armed_hs) {
+      set_sock_timeout(c->fd, 0);
+    }
     SSL_free(ssl);
     return -1;
+  }
+  if (armed_hs) {
+    set_sock_timeout(c->fd, 0);
   }
   c->ssl = ssl;
   c->is_tls = 1;

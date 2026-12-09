@@ -557,28 +557,35 @@ static int resp_body_frame(const char *raw, size_t n, const char **body,
   }
   *body = raw + pret;
   *body_len = n - (size_t)pret;
-  if (resp_te_chunked(headers, num_headers) == 1) {
-    /* phr_decode_chunked rewrites the buffer in place; work on a copy. */
-    size_t src_len = *body_len;
-    struct phr_chunked_decoder decoder;
-    ssize_t done;
-    char *copy = (char *)malloc(src_len ? src_len : 1);
-    *body = "";
-    *body_len = 0;
-    if (!copy) {
-      return 4;
+  {
+    int te = resp_te_chunked(headers, num_headers);
+    if (te == 1) {
+      /* phr_decode_chunked rewrites the buffer in place; work on a copy. */
+      size_t src_len = *body_len;
+      struct phr_chunked_decoder decoder;
+      ssize_t done;
+      char *copy = (char *)malloc(src_len ? src_len : 1);
+      *body = "";
+      *body_len = 0;
+      if (!copy) {
+        return 4;
+      }
+      memcpy(copy, raw + pret, src_len);
+      memset(&decoder, 0, sizeof(decoder));
+      done = phr_decode_chunked(&decoder, copy, &src_len);
+      if (done < 0) {
+        free(copy);
+        return 3;
+      }
+      *work = copy;
+      *body = copy;
+      *body_len = src_len;
+      return 0;
     }
-    memcpy(copy, raw + pret, src_len);
-    memset(&decoder, 0, sizeof(decoder));
-    done = phr_decode_chunked(&decoder, copy, &src_len);
-    if (done < 0) {
-      free(copy);
-      return 3;
+    if (te == 0) {
+      /* Non-chunked Transfer-Encoding: framed until close per RFC 9112 §6.3, ignoring Content-Length. */
+      return 0;
     }
-    *work = copy;
-    *body = copy;
-    *body_len = src_len;
-    return 0;
   }
   {
     long want = 0;

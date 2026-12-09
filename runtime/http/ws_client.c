@@ -52,6 +52,7 @@ typedef struct WsClient {
   int want_close;
   WsClientMsg *in_head;
   WsClientMsg *in_tail;
+  size_t in_bytes;
   WsOut *out_head;
   WsOut *out_tail;
   pthread_mutex_t mu;
@@ -59,8 +60,18 @@ typedef struct WsClient {
   int users; /* operations in progress on it, under g_ws_client_mu */
 } WsClient;
 
+#define WS_CLIENT_INBOX_MAX (64u * 1024u * 1024u)
+
 static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
                                  const char *data, size_t len) {
+  pthread_mutex_lock(&c->mu);
+  if (!is_close && (len > WS_CLIENT_INBOX_MAX || c->in_bytes > WS_CLIENT_INBOX_MAX - len)) {
+    c->closed = 1;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->mu);
+    return;
+  }
+  pthread_mutex_unlock(&c->mu);
   WsClientMsg *m = (WsClientMsg *)calloc(1, sizeof(WsClientMsg));
   if (!m) { return; }
   m->is_text = is_text;
@@ -74,6 +85,7 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   pthread_mutex_lock(&c->mu);
   if (c->in_tail) { c->in_tail->next = m; } else { c->in_head = m; }
   c->in_tail = m;
+  c->in_bytes += len;
   pthread_cond_signal(&c->cond);
   pthread_mutex_unlock(&c->mu);
 }
@@ -125,15 +137,15 @@ static void ws_client_random(unsigned char *out, size_t n) {
     }
   }
   if (got < n) {
-    FILE *f = fopen("/dev/urandom", "rb");
+    FILE *f = fopen("/dev/urandom", "rbe");
     if (f) {
       got += fread(out + got, 1, n - got, f);
       fclose(f);
     }
   }
-  while (got < n) {
-    out[got] = (unsigned char)(rand() >> 7);
-    got++;
+  if (got < n) {
+    fprintf(stderr, "avant runtime: CSPRNG failure in ws_client_random\n");
+    abort();
   }
 }
 
@@ -954,6 +966,7 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
   if (m) {
     c->in_head = m->next;
     if (!c->in_head) { c->in_tail = NULL; }
+    if (c->in_bytes >= m->len) { c->in_bytes -= m->len; } else { c->in_bytes = 0; }
   }
   closed = c->closed;
   pthread_mutex_unlock(&c->mu);
