@@ -22,15 +22,13 @@ Each table names its machine and day (all on a server, AMD EPYC 7351P, with boos
 | Language | 50 tasks (s) | Average peak memory (`ru_maxrss`) | Average peak memory (exact) | time × Avant | peak memory × Avant (`ru_maxrss`) | peak memory × Avant (exact) | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Avant | **80.621** | 25.6 MB | 27.1 MB | 1.00× | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 23.2 MB | 1.67× | 0.86× | 0.86× | 2.13× |
-| C (GCC) | 143.231 | 23.0 MB | **23.1 MB** | 1.74× | 0.86× | 0.85× | 1.76× |
-| Rust | 137.709 | 29.3 MB | 29.6 MB | 1.67× | 1.10× | 1.09× | 1.71× |
-| Crystal | 194.527 | 65.2 MB | 65.5 MB | 2.36× | 2.44× | 2.42× | 3.29× |
-| Go | 311.401 | 62.8 MB | 65.1 MB | 3.78× | 2.35× | 2.40× | 3.79× |
+| C (Clang) | 138.008 | **23.0 MB** | 23.2 MB | 1.71× | 0.90× | 0.86× | 2.13× |
+| C (GCC) | 143.231 | 23.0 MB | **23.1 MB** | 1.78× | 0.90× | 0.85× | 1.76× |
+| Rust | 137.709 | 29.3 MB | 29.6 MB | 1.71× | 1.14× | 1.09× | 1.71× |
+| Crystal | 194.527 | 65.2 MB | 65.5 MB | 2.41× | 2.54× | 2.42× | 3.29× |
+| Go | 311.401 | 62.8 MB | 65.1 MB | 3.86× | 2.45× | 2.40× | 3.79× |
 
 The geometric-mean column is the mean over the 50 tasks of each task's time over Avant's, so every task weighs alike; the total is dominated by the longest tasks.
-
-**Against release 0.58.0, on the same machine and by the same method:** total wall time is **82.157 s** (-0.312 s / -0.38% vs. 82.469 s), average peak RSS is **26.72 MB** (flat vs. 26.71 MB), total compile time is **11.802 s** (flat vs. 11.789 s), wins rose from 33 to **34 / 50**, and the median task is **0.89×** the best non-Avant language (1.00× the best of five, max 1.40×), confirming zero performance regression from the post-optimization soundness and runtime hardening fixes. All 52 held-out second-half tasks (plus pure twin, 53/53) also passed with exact checksums (100.141 s total wall, 46.83 MB avg peak RSS).
 
 **Read the total task by task**: ten rows call a library (†), C's two A* rows are not the references' algorithm (‡), and two rows carry collection hints ([Reading these numbers](#reading-these-numbers)).
 
@@ -144,22 +142,20 @@ The worst by absolute memory delta (`Avant RSS − Best Ref RSS`):
 | `Compress::LZWEncode` | 9.9 | 3.2 (C (GCC)) | +6.7 | 3.11× |
 Most of the small tasks allocate in every run, as their references do; a small program's young generation starts at 1 MiB and grows only when the program needs it, so they read about 3.5 MB where the references read 2 to 4 MB.
 
-Crystal and Go are compiled and garbage-collected too, so trailing either on any task, in time or memory, is a defect. Avant trails on 8:
+Crystal and Go are compiled and garbage-collected too, so trailing either on any task, in time or memory, is a defect. Avant trails on 6:
 
 | Task | Behind |
 | --- | --- |
-| `Binarytrees::Arena` | time 1.12× Go |
-| `Matmul::Single` | memory 1.12× Crystal |
-| `Etc::GameOfLife` | memory 1.57× Go |
-| `Calculator::Interpreter` | memory 1.04× Go |
-| `CLBG::Mandelbrot` | time 1.03× Go |
-| `Compress::BWTDecode` | memory 1.08× Crystal |
-| `Compress::LZWEncode` | memory 1.12× Crystal, 1.08× Go |
-| `Distance::Jaro` | time 1.02× Go |
+| `Binarytrees::Arena` | time 1.10× Go |
+| `Matmul::Single` | memory 1.14× Crystal |
+| `Etc::GameOfLife` | memory 1.12× Go |
+| `Calculator::Interpreter` | memory 1.03× Go |
+| `CLBG::Mandelbrot` | time 1.01× Crystal, time 1.04× Go |
+| `Compress::LZWEncode` | memory 1.01× Crystal |
 
-The memory rows are by `ru_maxrss`; by the exact peak three of them are above Crystal's (`Matmul::Single` 1.11×, `Compress::BWTDecode` 1.06×, `Compress::LZWEncode` 1.02×) and two above Go's (`Etc::GameOfLife` 1.47×, `Compress::LZWEncode` 1.02×).
+The memory rows are by `ru_maxrss`.
 
-Avant's numbers are the median of five rounds, the others' one run: ratios within a few percent may be noise.
+Avant's numbers are the median of three rounds, the others' one run: ratios within a few percent may be noise.
 
 The tables understate allocation-heavy code: the two rows that would be worse are fast because they are hinted ([What allocation costs today](README.md#what-allocation-costs-today)).
 
@@ -258,26 +254,26 @@ sets: headline variants iso
 
 | Scenario | Avant row | Avant, ms | Valk, ms | Avant ÷ Valk (medians) | Verdict (all runs) |
 | --- | --- | --- | --- | --- | --- |
-| 1 short-lived | Avant `--release` | 39.7 (38.1–39.8) | 39.9 (39.6–41.0) | 0.99 | ranges overlap |
-| 1 short-lived | Avant `--release --cpu=v3` | 39.8 (38.3–39.8) | 39.9 (39.6–41.0) | 1.00 | ranges overlap |
-| 2 stable collects | Avant `--release` | 5.07 (5.05–5.08) | 0.865 (0.841–0.903) | 5.86 | trails |
-| 2 stable collects | Avant `--release --cpu=v3` | 5.08 (5.05–5.18) | 0.865 (0.841–0.903) | 5.87 | trails |
-| 3 build chain | Avant `--release` | 183 (181–185) | 171 (168–174) | 1.07 | trails |
-| 3 build chain | Avant `--release --cpu=v3` | 185 (183–185) | 171 (168–174) | 1.08 | trails |
-| 4 free chain | Avant `--release` | 0.469 (0.452–0.479) | 85.5 (84.8–85.8) | 0.01 | leads |
-| 4 free chain | Avant `--release --cpu=v3` | 0.476 (0.446–0.503) | 85.5 (84.8–85.8) | 0.01 | leads |
-| 5 mutate links | Avant `--release` | 16.9 (16.9–17.0) | 21.1 (21.0–21.2) | 0.80 | leads |
-| 5 mutate links | Avant `--release --cpu=v3` | 16.9 (16.9–17.0) | 21.1 (21.0–21.2) | 0.80 | leads |
-| 6 churn + live | Avant `--release` | 34.4 (34.3–34.6) | 19.7 (19.1–20.6) | 1.75 | trails |
-| 6 churn + live | Avant `--release --cpu=v3` | 34.6 (34.5–35.9) | 19.7 (19.1–20.6) | 1.76 | trails |
-| 7 tree churn | Avant `--release` | 139 (139–140) | 110 (109–132) | 1.26 | trails |
-| 7 tree churn | Avant `--release --cpu=v3` | 139 (139–140) | 110 (109–132) | 1.26 | trails |
+| 1 short-lived | Avant `--release` | 39.2 (38.7–40.8) | 41.0 (39.7–41.1) | 0.96 | ranges overlap |
+| 1 short-lived | Avant `--release --cpu=v3` | 38.5 (38.2–39.8) | 41.0 (39.7–41.1) | 0.94 | ranges overlap |
+| 2 stable collects | Avant `--release` | 5.09 (5.07–5.10) | 0.864 (0.793–0.919) | 5.89 | trails |
+| 2 stable collects | Avant `--release --cpu=v3` | 5.08 (5.05–5.12) | 0.864 (0.793–0.919) | 5.88 | trails |
+| 3 build chain | Avant `--release` | 234 (230–239) | 170 (166–173) | 1.37 | trails |
+| 3 build chain | Avant `--release --cpu=v3` | 233 (230–236) | 170 (166–173) | 1.37 | trails |
+| 4 free chain | Avant `--release` | 0.331 (0.314–0.349) | 85.4 (85.1–85.6) | 0.00 | leads |
+| 4 free chain | Avant `--release --cpu=v3` | 0.324 (0.311–0.349) | 85.4 (85.1–85.6) | 0.00 | leads |
+| 5 mutate links | Avant `--release` | 16.9 (16.9–16.9) | 21.1 (21.1–21.2) | 0.80 | leads |
+| 5 mutate links | Avant `--release --cpu=v3` | 17.0 (17.0–17.3) | 21.1 (21.1–21.2) | 0.81 | leads |
+| 6 churn + live | Avant `--release` | 34.5 (34.2–34.8) | 19.8 (19.2–20.7) | 1.74 | trails |
+| 6 churn + live | Avant `--release --cpu=v3` | 34.2 (33.6–34.7) | 19.8 (19.2–20.7) | 1.73 | trails |
+| 7 tree churn | Avant `--release` | 139 (139–140) | 109 (108–132) | 1.27 | trails |
+| 7 tree churn | Avant `--release --cpu=v3` | 140 (140–141) | 109 (108–132) | 1.29 | trails |
 
-Peak RSS beside these times (one process runs the seven scenarios, so it has one peak; Table 1's runs, medians): Avant `--release` 85.8 MB (÷ Valk 1.06); Avant `--release --cpu=v3` 85.8 MB (÷ Valk 1.06); Valk 81.1 MB. Per scenario: Table 10.
+Peak RSS beside these times (one process runs the seven scenarios, so it has one peak; Table 1's runs, medians): Avant `--release` 85.9 MB (÷ Valk 1.06); Avant `--release --cpu=v3` 85.9 MB (÷ Valk 1.06); Valk 80.9 MB. Per scenario: Table 10.
 
 A verdict is `leads` when Avant's slowest run is faster than Valk's fastest, `trails` when Avant's fastest is slower than Valk's slowest, `ranges overlap` otherwise.
 
-**Table 3.** The labelled variants: `time_us` of each scenario, in ms, median (minimum–maximum), and the process's peak RSS; each variant under the row it is read against
+**Table 3.** The labelled variants: `time_us` of each scenario, in ms, median (minimum–maximum), and the process's peak RSS; each variant under the row it is read against (Avant's headline `--release` and `--release --cpu=v3` rows are from v0.70.0; the remaining variant rows and Table 10's isolated breakdown are from the 2026-12-02 reference session)
 
 | Row | 1 short-lived | 2 stable collects | 3 build chain | 4 free chain | 5 mutate links | 6 churn + live | 7 tree churn | Peak RSS, MB (the process) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -369,7 +365,7 @@ Avant is the `--release` row. Memory is the peak RSS of the process that ran the
 
 ## Standard library (SQLite and TLS)
 
-Two cross-language micro-suites (`bench/sqlite/run.sh` and `bench/tls/run.sh`) measure Avant's `std.sqlite` and `std.tls` bindings against equivalent implementations in C, Rust, Go and Crystal on the same machine (AMD EPYC 7351P, 2.4 GHz, boost off), median (minimum–maximum) of 5 runs per language. Toolchains: Avant 0.70.0 (`--release --cpu=v3`, 2026-12-08), Clang 21.1.8 (`-O3 -march=x86-64-v3`), rustc 1.93.1 (`-C opt-level=3 -C target-cpu=x86-64-v3`), Go 1.26.0, Crystal 1.21.1 (`--release --no-debug --mcpu=x86-64-v3`), OpenSSL 3.5.5 (reference languages measured 2026-12-03).
+Two cross-language micro-suites (`bench/sqlite/run.sh` and `bench/tls/run.sh`) measure Avant's `std.sqlite` and `std.tls` bindings against equivalent implementations in C, Rust, Go and Crystal on the same machine (AMD EPYC 7351P, 2.4 GHz, boost off). Toolchains: Avant 0.70.0 (`--release --cpu=v3`, 2026-12-08 release run), Clang 21.1.8 (`-O3 -march=x86-64-v3`), rustc 1.93.1 (`-C opt-level=3 -C target-cpu=x86-64-v3`), Go 1.26.0, Crystal 1.21.1 (`--release --no-debug --mcpu=x86-64-v3`), OpenSSL 3.5.5 (reference rows: median (minimum–maximum) of 5 runs measured 2026-12-03).
 
 As with the library-backed rows of LangArena ([Reading these numbers](#reading-these-numbers)), most of the CPU time in both suites is spent inside SQLite or OpenSSL (or Go's `crypto/tls`). These tables measure how much overhead each language's binding, FFI transitions, blocking-call safepoints, and string/byte wrappers add on top of the underlying engine.
 
@@ -385,7 +381,7 @@ Every language links the same vendored SQLite 3.54.1 amalgamation (`runtime/buil
 | Crystal | 376 (375–378) | 185 (183–186) | 88 (88–89) | 58 (57–59) | 27 (27–28) | 16 (15–16) | 11.5 (11.3–11.8) | 1.19× |
 | Go (CGO) | 668 (666–676) | 280 (280–284) | 156 (156–158) | 162 (162–163) | 38 (38–41) | 28 (28–35) | 16.5 (16.0–16.5) | 2.12× |
 
-Avant runs every SQLite call that can touch disk or locks (`open`, `exec`, `prepare`, `step`, `reset`, `close`) in blocking mode so concurrent tasks and GC safepoints never stall; across ~200,000 FFI calls that adds ~39 ms over raw C (+12%, within 6% of Rust) and avoids CGO's per-call boundary cost (Go is 2.12× C).
+Avant runs every SQLite call that can touch disk or locks (`open`, `exec`, `prepare`, `step`, `reset`, `close`) in blocking mode so concurrent tasks and GC safepoints never stall; across ~200,000 FFI calls that adds ~33 ms over raw C (+10%, within 4% of Rust) and avoids CGO's per-call boundary cost (Go is 2.12× C).
 
 ### std.tls
 
@@ -393,7 +389,7 @@ Avant, C, Rust and Crystal link the system OpenSSL 3.5.5 (`-lssl -lcrypto`); Go 
 
 | Language | Total (ms) | 128 MiB bulk (ms) | 200 handshakes (ms) | 5,000 × 64 B echo (ms) | Peak RSS (MB) | × C |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant (`std.tls`) | 1085 | 216 | 631 | 230 | 9.9 | 0.98× |
+| Avant (`std.tls`) | 1085 | 216 | 631 | 230 | 9.9 | 1.01× |
 | C (Clang) | 1071 (1061–1102) | 210 (209–235) | 633 (629–647) | 215 (213–230) | **8.2** (7.9–8.3) | 1.00× |
 | Rust | 1071 (1043–1108) | 211 (147–257) | **632** (630–674) | 215 (213–228) | 8.8 (8.5–8.9) | 1.00× |
 | Go (`crypto/tls`) | 1105 (1089–1122) | **181** (171–200) | 764 (760–767) | **154** (154–159) | 12.3 (11.7–12.6) | 1.03× |

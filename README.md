@@ -478,7 +478,7 @@ fn main {
 - The last expression is the result, a final `if`/`else` or `switch` included; `return` leaves early.
 - A call's unused value is dropped, at the end of a `Void` function too (an error never silently: [Errors cannot be dropped](#errors-cannot-be-dropped)). A line that computes a value without a call (`x + 1`, a name, a literal, a field read) is an error; at the end of a function with no result type the error says to declare one (`fn two { 2 }` is refused: write `fn two: Int { 2 }`). `_ = x + 1` drops a value on purpose.
 - Parameters may have trailing defaults (`times: Int = 1`), named at the call after the positional arguments (`pad("ab", fill: "*")`); functions may be [overloaded](#overloads-and-defaults) and [generic](#generic-functions).
-- There are no variadics and no multiple results; return a struct.
+- There are no variadics; to return multiple values, return a [tuple](#tuples) or a struct.
 - A function cannot take a builtin function's name (`puts`, `print`, `exit`, `panic`, `now_ms`, `sqrt`, ...): every call of that name is the builtin's, so the declaration is refused, naming the builtin. A method of that name is its type's own.
 
 ### Built-in types
@@ -494,6 +494,7 @@ fn main {
 | `Array(T)` | growable array | [Arrays](#arrays) |
 | `Hash(K, V)` | hash table | [Hashes](#hashes) |
 | `Set(T)` | a set of distinct values | [Sets](#sets) |
+| `(A, B, ...)` | lightweight structural value tuple (arity 2–8) | [Tuples](#tuples) |
 | `T?` | `T` or `nil` | [Nil and unions](#nil-and-unions) |
 | `A \| B` | one of several types; with an `Error` member, a result that can fail | [Unions](#unions), [Errors](#errors) |
 | `type Ty = A \| B` | a name for a type, a union above all | [Type aliases](#type-aliases) |
@@ -523,7 +524,7 @@ From loosest to tightest binding; operators on one row associate left to right.
 | `+` `-` `&+` `&-` | add, subtract; the `&` forms wrap instead of trapping |
 | `*` `/` `%` `&*` | multiply, divide, remainder; wrapping multiply |
 | `!x` `-x` `~x` | not, negate, bitwise not |
-| `x?` `x.name` `x[i]` `f(x)` | postfix: [propagate a failure](#propagate-replace-branch), member, index, call |
+| `x?` `x?.name` `x.name` `x[i]` `f(x)` | postfix: [propagate a failure](#propagate-replace-branch), optional chain, member, index, call |
 
 `&`, `^` and `|` bind tighter than comparisons: `x & 1 == 0` means `(x & 1) == 0`. Assignment is a statement: `=`, and `x op= v` for every binary operator (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `&+=`, `&-=`, `&*=`), which is `x = x op v` reading the place once. No `++`, no ternary (`if` is an expression), no `**`.
 
@@ -532,7 +533,7 @@ From loosest to tightest binding; operators on one row associate left to right.
 `==` and `!=` compare two values of one type; different types, an integer and a `Float64` included, are a compile error: convert (`n.to_f() == x`, or `n == x.to_i()`, which truncates), so no precision is lost silently above 2^53. A literal takes the other side's type (`x == 2`).
 
 - Numbers, `Bool`, `String`, `Bytes` and enums compare by value; a `Float64` by IEEE, so NaN equals nothing, itself included.
-- A struct compares its fields in order, each with its own `==`, unless it defines `fn equals(other: T): Bool`, which `==` then calls (with its `fn hash`: [Key and value types](#key-and-value-types)); one with a field that has no `==` (a `Hash`, a function) has none either, and the error names the field.
+- A struct compares its fields in order, each with its own `==`, unless it defines `fn equals(other: T): Bool`, which `==` then calls (with its `fn hash`: [Key and value types](#key-and-value-types)); one with a field that has no `==` (a `Buf`, a function) has none either, and the error names the field.
 - A class compares by identity (the same object) unless it defines `fn equals`.
 - An array equals another when the sizes are equal and the elements are, in order.
 - An optional equals another when both are `nil` or both hold equal values; it is never compared with `nil`: open it ([Opening an optional](#opening-an-optional)).
@@ -786,7 +787,7 @@ fn main {
 ```
 
 - **`..` excludes its end** (`for i in 1..n` never reaches `n`); **`..=` includes it** (`for i in 1..=n` ends with `n`, even the largest `Int`, without overflow).
-- The bounds are evaluated once. The loop variable is a new name, only inside the loop: a name that already exists there (a local, a parameter, an outer loop's variable) is a compile error, since the loop would otherwise assign it at every step and leave its last value behind; give the loop's variable a name of its own. Two loops one after the other may use the same name. `break`, `continue` and `return` work as in `while`.
+- The bounds are evaluated once. The loop variable is scoped to the loop body and may safely reuse a name already in scope (the outer variable keeps its value after the loop ends). `break`, `continue` and `return` work as in `while`.
 - **Over an array of structs the loop variable is the element itself**, in place: `p.x = 1`, `p.pos.x += 1` and a method that changes its receiver (`p.step()`) change the element in the array, as a *class* element's field changes its object. A copy is still a copy (`q = p`, an argument, `ys.push(p)`). While the loop runs, the array's size and order cannot change through its own name (`xs.push`, `pop`, `clear`, `reserve`, `sort` and `reverse` there are compile errors; collect the changes and apply them after the loop); a change through another name that removes the element stops the program at the variable's next use, as a bad index does, and a reorder through another name stops it at the reorder, as for a walk over plain values (below). A method call on the variable (`p.step(b)`) that may reach the array freezes it for the call ([Structs](#structs)). `p = other` replaces the element in the array, as `xs[i] = other` does. The variable cannot be captured by a lambda or a task (copy it first: `q = p`). The parameter of `each`, `any` and `all` over an array of structs is the same place.
 - **Any other loop variable cannot be assigned** (it is a fresh copy at each step): `i = 5` and `x += 1` are compile errors. Store through an index (`xs[i] = v`), or use `while` for a range that skips or repeats steps.
 - A walk over an array of plain values (numbers, strings, classes; `for`, `each`, `any`, `all`) reads each element when it reaches it, and reads the size again at each step: an element pushed during the walk is visited, and a `pop` or `clear` ends the walk sooner. A reorder of the walked array (`sort`, `sort_by`, `reverse`, `shuffle`, `insert`, `delete_at`, `try_delete_at`, `delete_if`) through its own name inside the walk is a compile error (the walk would read some elements twice and miss others); through another name (`ys = xs`, then `ys.sort()` in the walk of `xs`, or a function given `xs` that sorts it) it stops the program at the reorder, naming the walk (`avant runtime: sort of an array while a walk of it at main.av:4:3 runs: …`); reorder before or after the loop, or walk a copy (`xs.dup()`). The same holds for `find`, `index_of`, `min_by`, `max_by` and `delete_if`, which walk too. Where the compiler can show that nothing the body runs can reorder an array of the walked type (it reorders no array that may be one, and hands values that may hold one only to functions that reorder none, at any depth), the walk costs nothing; elsewhere it costs two runtime calls per walk, not per element.
@@ -1710,6 +1711,7 @@ fn main {
 | `b.to_buf()` | a `Buf` holding a copy |
 | `b.to_s()` | the same bytes as a `String`, unchecked and without a copy, as `buf.to_s()`; `String.from_utf8(b)` checks them |
 | `b.to_hex()`, `b.from_hex()` | two lower-case hexadecimal digits a byte as a `String`; and back, `Bytes?`, reading either case, `nil` for an odd count or any other character (`"6869".bytes.from_hex()`) |
+| `b.read_u16_{le,be}(off)`, `read_u32_{le,be}(off)`, `read_i32_{le,be}(off)`, `read_u64_{le,be}(off)`, `read_i64_{le,be}(off)`, `read_f64_{le,be}(off)` | bounds-checked unaligned binary word reads at byte offset `off` (inlined in LLVM for flat `Bytes`) |
 
 | `Buf` operation | Result |
 | --- | --- |
@@ -1717,7 +1719,6 @@ fn main {
 | `Buf.new(n, byte)` | `n` bytes, each `byte` (`Buf.new(n, 0)` is `n` zero bytes, writable by `buf[i] = x`; a negative `n` or a `byte` outside `0..255` traps) |
 | `push_str(s)`, `push_bytes(b)`, `push_byte(n)` | append a `String`, `Bytes` or another `Buf` (either name takes each), or one byte (`0..255`, else a trap) |
 | `push_int(n)`, `push_float(f)` | format an `Int` or `Float64` directly into the `Buf` without allocating an intermediate `String` |
-| `Bytes.read_u16_{le,be}(off)`, `read_u32_{le,be}(off)`, `read_i32_{le,be}(off)`, `read_u64_{le,be}(off)`, `read_i64_{le,be}(off)`, `read_f64_{le,be}(off)` | bounds-checked unaligned binary word reads at byte offset `off` (inlined in LLVM for flat `Bytes`) |
 | `push_slice(s, start, stop)` | append part of a string without building the substring |
 | `push_str("${n}")`, `push_fmt_f(x, digits)` | append an integer's text (an interpolation is written straight into the buffer), or a float with `digits` decimals |
 | `buf.size`, `buf[i]`, `buf.get(i)`, `buf[i] = n` | read and overwrite bytes |
@@ -2278,6 +2279,10 @@ fn main {
 }
 ```
 
+#### Inline fixed-size array fields
+
+A `struct` or `class` field may be a fixed-size inline array `T[N]` for any zero-initializable element type `T` (integers, floats, `Bool`, `Ptr`, and nilable references `X?`), embedded directly inside the object's payload with no secondary heap allocation. Inline array fields are zero-initialized automatically, expose compile-time `.size`, support bounds-checked indexing (`a[i]`, `a[i] = v`), and participate in exact GC pointer-map tracing and write barriers when `T` is a nilable reference.
+
 ### Clone
 
 `x.clone()` is a deep copy: a new object whose fields are copies, so a change to one side is never seen on the other.
@@ -2685,7 +2690,7 @@ fn main {
 }
 ```
 
-`Error` is a marker on the declaration and a [bound](#bounds), not a type to store; no type may be named `Error`. The library's errors are marked: `IoError`, `ProcessError`, `JsonError`, `RegexError`, `HttpError`, `TaskError`, and the enums `ZlibError`, `Base64Error`, `MutexError` and `WsSendError` ([An enum as an error](#an-enum-as-an-error)).
+`Error` is a marker on the declaration and a [bound](#bounds), not a type to store; no type may be named `Error`. The standard library's error types are marked — such as `IoError`, `ProcessError`, `JsonError`, `RegexError`, `HttpError`, `SqliteError`, `TlsError`, `HexError`, `TaskError`, and the error enums `ZlibError`, `Base64Error`, `MutexError` and `WsSendError` ([An enum as an error](#an-enum-as-an-error)).
 
 ### Causes
 
@@ -2763,7 +2768,7 @@ fn main {
 
 It is read, refused as dropped and discarded like any error; a `switch` over the result names it as a member. `e.message` reads the message, as on every error.
 
-The library's errors that are a kind and nothing else are enums: `ZlibError` and `Base64Error` (`invalid_data`, `too_large`: the result would pass a `Buf`'s size limit) `MutexError` (`poisoned`) and `std.http`'s `WsSendError` (`closed`, `full`). The errors that carry data stay classes: `IoError` (its operation, path and `errno`), `JsonError` and `RegexError` (an offset), `ProcessError`, `HttpError`, `TaskError`.
+The library's errors that are a kind and nothing else are enums (for example `ZlibError`, `Base64Error`, `MutexError`, and `std.http`'s `WsSendError`). The errors that carry data stay classes (such as `IoError`, `JsonError`, `RegexError`, `ProcessError`, `HttpError`, `SqliteError`, `TlsError`, `HexError`, and `TaskError`).
 
 ### Errors cannot be dropped
 
@@ -2913,7 +2918,7 @@ avant runtime: the port is not a number at main.av:2:26
 - `exit(status)` also never returns and stands after `??` too (`?? exit(2)`); it prints nothing.
 - `panic`, after Valk's `panic` (valk-lang/valk, MIT).
 
-**A trap ends the whole process**, except in a spawned task ([When a task traps](#when-a-task-traps)) and in an `std.http` handler, where it fails only its request ([HTTP server](#http-server)). The exceptions keep their own limits (a trap inside a C callback, and the runtime's own stops, still end the process), so run servers under a supervisor too (systemd's `Restart=`, a container restart policy). A pre-forked server mode is decided, not built.
+**A trap ends the whole process**, except in a spawned task ([When a task traps](#when-a-task-traps)) and in an `std.http` handler, where it fails only its request ([HTTP server](#http-server)). The exceptions keep their own limits (a trap inside a C callback, and the runtime's own stops, still end the process), so run servers under a supervisor (systemd's `Restart=`, a container restart policy, or [pre-forked workers](#pre-forked-workers) via `http.serve_workers`).
 
 **A stack overflow stops the program** like a trap: calls nested deeper than their thread's stack holds (a recursion without an end, a derived `clone()` of a very long list) print one line after what the program printed, naming the innermost function of the program and the thread, and exit with status 1:
 
@@ -3072,7 +3077,7 @@ fn main {
 | a lambda (`xs.each (x) { ... }`, your own function's) | returns from the lambda: the next element | a compile error |
 | a `for` loop | leaves the enclosing function | leaves the loop |
 
-The parameters of a lambda given to a builtin are new names, as a `for` variable is: one named like a variable that already exists there (`x = 1`, then `xs.each (x) { ... }`) is a compile error, since the compiler inlines the lambda as a loop of the function around it. The parameters of any other lambda are a function's, and may take any name.
+The parameters of a lambda (including one given to a builtin such as `each`, `map`, or `select`) are scoped to the lambda body and may safely reuse a name already in scope; the outer variable keeps its value untouched after the lambda finishes.
 
 ```avant
 fn first_big(xs: Array(Int)): Int {
@@ -3939,7 +3944,7 @@ Structs live inline in their holder and optional references are plain pointers (
 
 Allocation-heavy code is where Avant is weakest:
 
-- **Many small objects.** A class instance is allocated inline (a compare, a store, the header, the zeroing) and a young collection touches only survivors, but many small live objects cost more time and memory than C's arena: `Binarytrees::Arena` is at 1.18× the best time and 1.12× the best memory.
+- **Many small objects.** A class instance is allocated inline (a compare, a store, the header, the zeroing) and a young collection touches only survivors, but many small live objects cost more time and memory than C's arena: `Binarytrees::Arena` is at 1.15× the best time and 1.17× the best memory.
 - **A large structure that all stays alive** (a big tree, a long list, a graph built once). With one thread, after two young collections in a row that keep nearly everything, the collector promotes each full young budget where it lies, without tracing or copying it; with several threads it still traces it (dense young blocks are aged in place, not copied). Either way it takes more memory than a hinted build ([Collection hints](#collection-hints)).
 - **A large live heap.** A full collection traces everything alive: its cost grows with the live data, not the garbage.
 
@@ -4023,7 +4028,7 @@ The useful two: `AVANT_HEAP_MAX_MB` to cap a service, `AVANT_GC_STATS` to see wh
 
 ## C interop
 
-Declare C functions in a `lib` block and call them through its name; the standard library is built this way, on yyjson, PCRE2, zlib and uSockets.
+Declare C functions in a `lib` block and call them through its name; the standard library is built this way, on yyjson, PCRE2, zlib, SQLite, OpenSSL, and uSockets.
 
 ```avant
 lib c {
@@ -4430,7 +4435,7 @@ avant run app.av --lib z
 
 A project's own C, and the C a package wraps, can be named once in `avant.toml` instead ([C in a package](#c-in-a-package)).
 
-The C and math libraries need no flag; the standard library's C libraries (yyjson, PCRE2, zlib, a Base64 codec, uSockets, picohttpparser) are compiled into the runtime shipped with `avant`.
+The C and math libraries need no flag; the standard library's C libraries (yyjson, PCRE2, zlib, a Base64 codec, uSockets, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
 
 ### avant bind
 
@@ -4616,7 +4621,7 @@ With an empty input it prints 0. `read_line() ?? ""` reads one answer, the end a
 | `fs.open(path)` | `path` | `fs.Reader \| IoError`: the file, to read line by line | an `IoError` | `fs.open` never holds the whole file |
 | `r.read_line()` | — | `String \| IoError \| Nil` | as [`read_line`](#input) | a `Reader`'s `r.read_line()` is [`read_line`](#input) on its file |
 | `r.close()` | — | — | — | closes the file; it also closes at the end, or on an error; a reader dropped earlier keeps it open until the program ends |
-| `r.scoped((f) { ... })` | a lambda taking the reader | — | — | runs the lambda with the reader, then closes the file, however much the lambda read: the way to stop early without keeping the descriptor (the collector closes nothing) |
+| `r.scoped((f) { ... })` | a lambda taking the reader | — | — | runs the lambda with the reader, then closes the file, however much the lambda read: the way to stop early without keeping the descriptor (the handle is not closed automatically by the collector) |
 | `fs.size(path)` | `path` | `Int \| IoError`: its size in bytes | an `IoError` | |
 | `fs.delete(path)` | `path` | `Void \| IoError`: nothing when the file is removed | an `IoError`; a directory is an error | |
 | `fs.rename(from, to)` | `from`, `to` | `Void \| IoError`: nothing when it moved | an `IoError` naming `from` | a file at `to` is replaced |
@@ -4807,7 +4812,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.random`](#stdrandom) | `random.Random.new(seed)`, the generator `shuffle` takes; `random.bytes(n)`, the system's entropy | the kernel's `getrandom` |
 | [`std.fs`](#files-and-directories) | `fs.read`, `fs.write`, `fs.open`, `fs.walk` and the rest of the file system | the C library |
 | [`std.process`](#processes-and-environment) | `process.args()`, `process.env(name)`, `process.run`, `process.output` | the C library |
-| `std.sync` | `Channel`, `Mutex`, `Semaphore`, `WaitGroup`, `Callback`, `Task(T)`, `pool_size`, `set_pool_size` | the runtime's tasks ([Concurrency](#concurrency)); `Channel.send` / `try_send` also support ownership-transferring moves of freshly constructed or consumed local class instances |
+| `std.sync` | `Channel`, `Mutex`, `AtomicInt`, `AtomicBool`, `Semaphore`, `WaitGroup`, `Callback`, `Task(T)`, `pool_size`, `set_pool_size` | the runtime's tasks ([Concurrency](#concurrency)); `Channel.send` / `try_send` also support ownership-transferring moves of freshly constructed or consumed local class instances |
 | `std.gc` | `gc.hold { }`, `gc.collect()`, `gc.finalize(obj, fn)`, `gc.unfinalize(obj)` | the collector ([Collection hints](#collection-hints)) |
 | `std.testing` | `Test`, the checks of a test file | — ([Testing](#testing)) |
 
@@ -4983,7 +4988,7 @@ Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engine
 | `re.try_count(text)`, `re.try_replace(text, repl)`, `re.try_replace_into(buf, text, repl)`, `re.try_split(text)`, `re.try_matches(text)` | as their plain twins | `Int \| RegexError`, `String \| RegexError`, `RegexError?`, `Array(String) \| RegexError`; `try_matches`'s `next` is `Match? \| RegexError` | a limit reached is a `RegexError`, as from `try_find` (`regex.Regex.try_split: match limit exceeded (PCRE2 error -47)`) | `try_replace_into` leaves its `Buf` as it was on an error; a walk ends after its error: `while m = it.next() { ... } else e { ... }` |
 | `re.close()`, `re.is_closed()`, `re.scoped (r) { ... }` | a lambda for `scoped` | `is_closed` a `Bool` | — | release the pattern; ask; run a block and close on exit. `re.close()` through any copy closes all |
 
-**After close.** Any operation on a closed `Regex` traps (`avant runtime: regex.Regex used after close`), never "no match", as do a `Match`'s named groups and groups past the third (read from the pattern). A `Regex` that is dropped without `close` keeps its compiled pattern until the program ends (the collector runs no finalizer), but not its place in the cache: compiling new patterns stays cached.
+**After close.** Any operation on a closed `Regex` traps (`avant runtime: regex.Regex used after close`), never "no match", as do a `Match`'s named groups and groups past the third (read from the pattern). A `Regex` that is dropped without `close` keeps its compiled pattern until the program ends (it does not register an automatic finalizer), but not its place in the cache: compiling new patterns stays cached.
 
 **Limits.** Each `Regex` has its own, set at `compile` (`regex.Regex.compile(p, match_limit: 100000, heap_limit: 1 << 20)`): `match_limit` bounds the backtracking steps of one match (the default, ten million, is reached in about 40 ms by `(a+)+$` on the JIT), `depth_limit` the interpreter's backtracking depth, and `heap_limit` the bytes one deep match may take (256 MiB by default: the JIT's larger stack and the interpreter's frames). Deep nesting alone (a group repeated many thousands of times) is not a failure: a larger stack, then PCRE2's interpreter, answers it within `heap_limit`. A limit past what PCRE2 holds (32 bits; `heap_limit` in KiB) is the largest it holds. A literal pattern on re2c's scanner never backtracks; its `count` runs on PCRE2 and keeps the limits. A pattern may have any number of groups PCRE2 accepts.
 
@@ -4993,7 +4998,7 @@ Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engine
 
 ### std.http
 
-Cleartext HTTP/1.1 and WebSockets: a server, a blocking HTTP client and a blocking WebSocket client. **No TLS** ([Not built yet](#not-built-yet)): `https` and `wss` URLs are an `HttpError`, never a silent downgrade.
+Cleartext HTTP/1.1 and WebSockets: a server, a blocking HTTP client and a blocking WebSocket client. For TLS, HTTPS, and WSS, use [`std.tls`](#stdtls); `std.http` itself is cleartext only, so `https` and `wss` URLs return an `HttpError`, never a silent downgrade.
 
 ```avant
 import std.http
@@ -5057,7 +5062,7 @@ fn main {
 | `http.decode_component(text)` | `text: String` | `String` | — | a path segment percent-decoded (`+` stays `+`), for a router |
 | `http.Request.build(method, target, headers = [], body = "".bytes, peer = "")` | `method`, `target: String` (a path with an optional `?query`), `headers: Array(Header)`, `body: Bytes`, `peer: String` | a `Request`, as a handler would get it | a header that `.header` would refuse traps | **a request in memory**, for tests that call a handler or a framework's router with it (`peer` sets `req.peer()`) |
 | `serve` | — | — | — | runs until `close` |
-| `close` | — | — | — | stops the server and lets `serve` return, at the latest at the shutdown deadline (below). An unclosed server keeps its socket until the process exits (no finalizer) |
+| `close` | — | — | — | stops the server and lets `serve` return, at the latest at the shutdown deadline (below). An unclosed server keeps its socket until the process exits (no automatic finalizer) |
 | `server.closer()` | — | a `ServerCloser` | — | **stopping from a task**: a value that crosses to any task (a number, as a WebSocket sender is), whose `close()` stops the server as `close` does; `spawn { server.close() }` is refused, since a `Server` holds its routes' state. A closer used before `serve` makes `serve` return at once (its `on_close` hooks run); one used after it returned does nothing |
 
 **Bodies** are buffered up to `max_body` (1 MiB by default). Answered, then closed:
@@ -5098,7 +5103,7 @@ fn main {
 
 - **Connections** are kept alive; pipelined requests are answered in order, and the answers to the requests one read brought are written together, in one system call (up to 64 KiB of them; a larger answer goes by itself, in order). One event loop runs per thread of the [pool's count](#the-thread-pool) (`loops` overrides it), all on one port. When the process runs out of file descriptors (or the system of memory for sockets), new connections wait in the kernel's backlog and accepting them is tried again at most once a second, instead of spinning a core.
 - **Handlers must not block the loop**: hand slow work to `spawn`, and answer from there through the request's reply (below).
-- **What a handler captures is checked as a task's** ([What may cross a task](#what-may-cross-a-task)), since every loop thread runs the same handlers at once (the fallback, `every` and `on_close` too): a number, `Bool`, `String`, `Bytes`, enum, struct of those, `Channel`, `Mutex` or the `Server` itself may be captured, and an `Array` or `Hash` of those; a class or a function value may not (keep what handlers change in a `Mutex`), the handler cannot assign a captured variable, and a captured `Array` or `Hash` is frozen from the handler's registration on (a change through its name is a compile error, through any other path a trap that fails the request). A handler is a lambda written at the call or a named function; a function value from a variable is refused, since what it captures was not checked.
+- **What a handler captures is checked as a task's** ([What may cross a task](#what-may-cross-a-task)), since every loop thread runs the same handlers at once (the fallback, `every` and `on_close` too): a number, `Bool`, `String`, `Bytes`, enum, struct of those, `const class`, shareable `fn` closure, `Channel`, `Mutex` or the `Server` itself may be captured, and an `Array` or `Hash` of those; a mutable class or a closure capturing mutable state may not (keep what handlers change in a `Mutex`), the handler cannot assign a captured variable, and a captured `Array` or `Hash` is frozen from the handler's registration on (a change through its name is a compile error, through any other path a trap that fails the request). A handler is a lambda written at the call or a named function; an unverified function value from a variable is refused.
 - **An idle HTTP connection is closed** after its `idle_timeout` with no bytes in or out (a request in parts has the limits above too). A WebSocket connection silent for its `websocket_idle_timeout` is pinged, and closed when it stays silent as long again, so a peer gone without a FIN or a reset is noticed.
 - **A trap in a handler fails its request, not the server**: it is printed to standard error when it happens (`avant runtime: index 7 out of bounds …`), the handler's stack is dropped without unwinding, and the request is answered 500 (the connection kept or closed as any answer's would be); the next request is served. A trap in a WebSocket handler closes that connection with 1011. What the handler held is given back as for a [task that traps](#when-a-task-traps): a `Mutex` it held in `with` is poisoned, its `pin` blocks and `gc.hold`s end. A trap inside a C callback the handler made, and the runtime's own stops, still end the program.
 
@@ -5971,7 +5976,7 @@ Several processes of one instrumented binary add into one shared map, and `avant
 
 ## Formatter
 
-`avant format` (or `avant f`) prints a file in the canonical style: two-space indent, `name: Type` (no space before the colon, one after), runs of blank lines collapsed to one. Comments and line breaks stay.
+`avant format` (aliases: `avant fmt`, `avant f`) prints a file in the canonical style: two-space indent, `name: Type` (no space before the colon, one after), runs of blank lines collapsed to one. Comments and line breaks stay. Pass `--stdin` to format standard input.
 
 ```sh
 avant format main.av            # print the canonical text
@@ -6002,12 +6007,13 @@ avant format . --check
 | `avant run FILE.av [-- ARGS...]` | `avant r`, or just `avant FILE.av` | compiles to a temporary binary and runs it; exits with the program's status |
 | `avant compile FILE.av [OUT]` | `avant c` | builds a binary: `OUT`, or the file's name without `.av`. Prints `compiled to OUT` |
 | `avant test [PATH...]` | `avant t` | runs test files ([Testing](#testing)) |
-| `avant format PATH...` | `avant f` | prints or rewrites files in the canonical style ([Formatter](#formatter)) |
+| `avant check PATH...` | | typechecks one or more `.av` files or directories without codegen or linking |
+| `avant format PATH...` | `avant fmt`, `avant f` | prints or rewrites files in the canonical style (`--check`, `--write`, `--stdin`; [Formatter](#formatter)) |
 | `avant fetch [DIR] [--update]` | | downloads a project's dependencies ([Packages](#packages)) |
 | `avant bind HEADER.h` | `avant b` | prints a `lib` block for a C header ([avant bind](#avant-bind)) |
 | `avant dump FILE.av` | `avant d` | prints the program's mid-level IR without linking |
 | `avant help` | `-h`, `--help` | the usage text |
-| `avant version` | `--version` | the version and the commit the binary was built from, as `avant 0.42.0 (commit e030096…)`; `, with uncommitted changes` when its `compiler/`, `lib/` or `runtime/` differed from that commit |
+| `avant version` | `--version` | the version and the commit the binary was built from, as `avant 0.70.0 (commit bee9e27…)`; `, with uncommitted changes` when its `compiler/`, `lib/` or `runtime/` differed from that commit |
 
 `FILE.av` is always one root file; the compiler follows its imports. Flags for `run` and `compile`:
 
@@ -6146,10 +6152,10 @@ Where Avant differs on purpose. The reason for each choice, and for each one con
 
 - **Crystal and Ruby.** Yours already: `puts`, `size`, `push`, `nil`, blocks, `initialize` and `.new`, `Array(Int)`, `T?`, unions, `lib` and `fun`. Different: braces instead of `end`; `..` excludes its end and there is no `...`; no exceptions, no inheritance, no mixins; `Int` is 64-bit; `String#size` counts bytes; `h[k]` returns `V?` instead of raising; methods are private unless `pub`; macros are `quote` and a field walk, not a language.
 - **Go.** Yours already: structs with methods, byte strings, errors as values, no inheritance, channels, a 64-bit `int`. Different: an error is a member of the result type, passed up with `?` instead of `if err != nil`; overflow traps instead of wrapping; a missing key is `nil`, not a zero value; there are no interface values; what a task captures is checked, where a goroutine shares anything.
-- **Rust.** Yours already: `T?` is `Option<T>`, `T | E` is `Result<T, E>`, `?` propagates, `..` is exclusive, generics are monomorphized with trait-like bounds, things are private by default. Different: a garbage collector instead of ownership, so no lifetimes and no borrow checker; enums carry no data (a union member does, and `switch` takes it apart as `match` does); no trait objects; overflow traps in release builds too.
+- **Rust.** Yours already: `T?` is `Option<T>`, `T | E` is `Result<T, E>`, `?` propagates, `..` is exclusive, payload-carrying enums with exhaustive `switch` match `enum` + `match`, generics are monomorphized with trait-like bounds, things are private by default. Different: a garbage collector instead of ownership, so no lifetimes and no borrow checker; no trait objects; overflow traps in release builds too.
 - **JavaScript, TypeScript and Python.** Yours already: `${}` interpolation, closures that capture by reference, no semicolons, types you rarely write. Different: compiled ahead of time and statically typed; integers are integers (`7 / 2` is `3`); no truthiness, no `undefined`, no exceptions; strings are bytes; threads instead of an event loop.
 - **C and C++.** Yours already: braces, value structs, most of the operator precedence, C libraries one `lib` block away. Different: no manual memory, no headers, no preprocessor, no implicit conversions; `&`, `^` and `|` bind tighter than comparisons, so `x & 1 == 0` is `(x & 1) == 0`; what is undefined behavior in C (overflow, an index out of bounds) is a trap.
-- **Java, C#, Kotlin and Swift.** Yours already: classes as references, a collector, generics, optionals (Kotlin, Swift), value structs (C#, Swift). Different: no inheritance and no interfaces as values; no exceptions; `Int` is 64-bit where `int` is 32; an optional is opened with if-assign and `??`, not `?.` or `!!`.
+- **Java, C#, Kotlin and Swift.** Yours already: classes as references, a collector, generics, optionals (Kotlin, Swift), value structs (C#, Swift). Different: no inheritance and no interfaces as values; no exceptions; `Int` is 64-bit where `int` is 32; an optional is opened with if-assign, `??`, and `?.` (no `!!`).
 
 ## Not built yet
 
@@ -6159,7 +6165,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 | --- | --- | --- |
 | `parallel { }` as a statement, with no receiver | decided | `.parallel` on an array |
 | Platforms other than Linux x86-64 with glibc (musl, ARM, macOS, Windows) | not started | |
-| Editor tooling (a language server) | not started | `avant format`, and compile errors with positions |
+| Language server (LSP) | not started | Tree-sitter grammar, VS Code/Neovim/Zed extensions, `avant check`, `avant format`, and compile errors with positions |
 
 ## Benchmarks
 
@@ -6172,11 +6178,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Avant | **80.621** | 25.6 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.67× | 0.86× | 2.13× |
-| C (GCC) | 143.231 | 23.0 MB | 1.74× | 0.86× | 1.76× |
-| Rust | 137.709 | 29.3 MB | 1.67× | 1.10× | 1.71× |
-| Crystal | 194.527 | 65.2 MB | 2.36× | 2.44× | 3.29× |
-| Go | 311.401 | 62.8 MB | 3.78× | 2.35× | 3.79× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.90× | 2.13× |
+| C (GCC) | 143.231 | 23.0 MB | 1.78× | 0.90× | 1.76× |
+| Rust | 137.709 | 29.3 MB | 1.71× | 1.14× | 1.71× |
+| Crystal | 194.527 | 65.2 MB | 2.41× | 2.54× | 3.29× |
+| Go | 311.401 | 62.8 MB | 3.86× | 2.45× | 3.79× |
 
 ### HTTP servers
 
@@ -6232,9 +6238,8 @@ The bars are measurable, and [LangArena](#langarena) is the public scoreboard:
 
 Where Avant stands, each gap a defect until fixed:
 
-- **LangArena** (2026-12-04, release 0.58.0, median of 5 rounds): total 82.469 s (avg peak RSS 26.7 MB, total compile 11.789 s), 33/50 wins, the median task 1.00× the best's time (0.90× the best non-Avant), no task beyond 1.41× in time; allocation-heavy code is the weakest ([Where Avant loses](BENCHMARKS.md#where-avant-loses), [What allocation costs today](#what-allocation-costs-today)).
-- **HTTP** (2026-12-04, release 0.58.0): the most pipelined requests a second of the eight servers (**4,245,428 req/s** at 4.2 MB), at the least memory; without pipelining **349,134 req/s** at 3.9 MB (load-generator limited for six servers); the WebSocket echo **83,036 msg/s** (median of 5 rounds with warm-up, 4.9 MB peak RSS; [HTTP and WebSocket servers](#http-servers)).
-- **Expressiveness**: Avant's LangArena sources are 5,482 lines to Crystal's 4,220 (30% more, 18% compressed), not Crystal's density yet; the forms that close the gap are in [Not built yet](#not-built-yet).
+- **Performance and memory** (LangArena, HTTP/WebSockets, GC, `std.sqlite`, `std.tls`): see the current release numbers in [Benchmarks](#benchmarks) and [BENCHMARKS.md](BENCHMARKS.md) (including [Where Avant loses](BENCHMARKS.md#where-avant-loses) and [What allocation costs today](#what-allocation-costs-today)).
+- **Expressiveness**: Avant's LangArena sources are 5,186 lines to Crystal's 4,220 (22.9% more), steadily closing toward Crystal's density.
 
 Avant is not a better TypeScript, a borrow-checker language, a dynamic language with types bolted on, or a research language.
 
