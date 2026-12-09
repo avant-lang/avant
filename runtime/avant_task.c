@@ -2020,9 +2020,14 @@ static void task_queue(AvantTask *t) {
 void *avant_spawn_h(void *fn, void *arg, void *fail, void *handle) {
   AvantTask *t;
   AvantJoinHandle *hd;
+  {
+    AVANT_GC_SCOPE(2);
+    AVANT_GC_ROOT(0, &arg);
+    AVANT_GC_ROOT(1, &handle);
+    ensure_pool();
+  }
   t = task_new(fn, arg, fail);
   avant_gc_task_root_add(&t->hroot, handle);
-  ensure_pool();
   AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);

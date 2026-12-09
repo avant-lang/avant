@@ -1043,9 +1043,62 @@ pub class Checker {
     true
   }
 
+  fn body_has_break_expr(e: Expr): Bool {
+    if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+      return false
+    }
+    if e.kind == ex_switch {
+      for cs in e.cases {
+        if body_has_break(cs.body) {
+          return true
+        }
+      }
+      if body_has_break(e.else_body) {
+        return true
+      }
+    }
+    if b = e.block, body_has_break(b.body) {
+      return true
+    }
+    for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+      if y = x, body_has_break_expr(y) {
+        return true
+      }
+    }
+    for a in e.args {
+      if body_has_break_expr(a) {
+        return true
+      }
+    }
+    for a2 in e.elems {
+      if body_has_break_expr(a2) {
+        return true
+      }
+    }
+    for a3 in e.field_exprs {
+      if body_has_break_expr(a3) {
+        return true
+      }
+    }
+    for part in e.parts {
+      if pe = part.expr, body_has_break_expr(pe) {
+        return true
+      }
+    }
+    false
+  }
+
   fn body_has_break(body: Array(Stmt)): Bool {
     for st in body {
       if st.kind == st_break {
+        return true
+      }
+      for x in [st.expr, st.cond, st.target, st.value] {
+        if y = x, body_has_break_expr(y) {
+          return true
+        }
+      }
+      if body_has_break(st.pre) {
         return true
       }
       if st.kind == st_if {
@@ -1212,6 +1265,9 @@ pub class Checker {
     }
     if k == st_defer {
       check_defer(stmt)
+      if at_tail && !expected.is_void() {
+        fail(stmt.loc, "missing return value")
+      }
       return
     }
     if k == st_hold {

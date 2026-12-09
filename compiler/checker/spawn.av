@@ -278,7 +278,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
       if !checker_self.copyable_for_spawn(f.ty) {
         loc = Location.new("", 0, 0, 0)
         for cdef in checker_self.program.classes {
-          if cdef.is_const && cdef.mod_name == cty.mod_name && cdef.name == cty.name {
+          if cdef.is_const && cdef.mod_name == cty.mod_name && (cdef.name == cty.name || (cty.origin.size > 0 && cdef.name == cty.origin)) {
             loc = cdef.loc
             break
           }
@@ -304,14 +304,20 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
   }
   for fnn in all {
     in_init = ""
-    if fnn.name == "initialize" && fnn.owner.size > 0 {
+    owner_const: Ty? = nil
+    if fnn.owner.size > 0 {
       om = fnn.owner_mod
       if om.size == 0 {
         om = fnn.mod_name
       }
-      in_init = "${om}.${fnn.owner}"
+      if fnn.name == "initialize" {
+        in_init = "${om}.${fnn.owner}"
+      }
+      if cty = checker_self.resolver.get_named_in(om, fnn.owner), cty.is_class() && cty.is_const {
+        owner_const = cty
+      }
     }
-    checker_self.const_class_stores(fnn.body, in_init, rw)
+    checker_self.const_class_stores(fnn.body, in_init, owner_const, rw)
     if checker_self.has_err() {
       return
     }
@@ -319,9 +325,10 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
 }
 
 // Walks an ex_field / inline-array ex_index chain (e.g. `cfg.pos.x`,
-// `cfg.a[0]`) and returns the first ancestor expression whose type is a
-// const class, or nil.
-fn const_class_owner(e: Expr): Expr? {
+// `cfg.a[0]`, or an implicit field `c.n` inside a const class method)
+// and returns the first ancestor expression whose type is a const class,
+// or nil. If the root is an implicit field of `owner_const`, returns `cur`.
+fn const_class_owner(e: Expr, owner_const: Ty?): Expr? {
   cur = e
   while true {
     if cur.kind == ex_field {
@@ -341,61 +348,78 @@ fn const_class_owner(e: Expr): Expr? {
       }
       return nil
     }
+    if cur.kind == ex_name && cur.implicit_field {
+      if _ = owner_const {
+        return cur
+      }
+    }
     break
   }
   nil
 }
 
-pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: String, rw: ReceiverWrites) {
+pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: String, owner_const: Ty?, rw: ReceiverWrites) {
   for st in body {
     if checker_self.has_err() {
       return
     }
     if st.kind == st_assign {
-      if t = st.target, t.kind == ex_field || (t.kind == ex_index && (if l = t.left, lt = l.ty { lt.is_carray() } else { false })) {
-        if obj = const_class_owner(t), ot = obj.ty {
-          if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
-            fname = if t.kind == ex_field { t.ident } else { "element" }
-            checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-            return
+      if t = st.target, t.kind == ex_field || (t.kind == ex_name && t.implicit_field) || (t.kind == ex_index && (if l = t.left, lt = l.ty { lt.is_carray() } else { false })) {
+        if obj = const_class_owner(t, owner_const) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
+          if ot = ot_opt {
+            is_self_init = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            if !is_self_init {
+              fname = if t.kind == ex_field || t.kind == ex_name { t.ident } else { "element" }
+              checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+              return
+            }
           }
         }
       }
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.const_class_stores_expr(x, in_init, rw)
+        checker_self.const_class_stores_expr(x, in_init, owner_const, rw)
       }
     }
-    checker_self.const_class_stores(st.pre, in_init, rw)
-    checker_self.const_class_stores(st.then_body, in_init, rw)
-    checker_self.const_class_stores(st.else_body, in_init, rw)
-    checker_self.const_class_stores(st.body, in_init, rw)
+    checker_self.const_class_stores(st.pre, in_init, owner_const, rw)
+    checker_self.const_class_stores(st.then_body, in_init, owner_const, rw)
+    checker_self.const_class_stores(st.else_body, in_init, owner_const, rw)
+    checker_self.const_class_stores(st.body, in_init, owner_const, rw)
   }
 }
 
-pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String, rw: ReceiverWrites) {
+pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String, owner_const: Ty?, rw: ReceiverWrites) {
   if e.kind == ex_call && e.resolved.size > 0 {
-    if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+    if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
-        if obj = const_class_owner(rec), ot = obj.ty {
-          if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
-            rname = if rec.kind == ex_field { rec.ident } else { "element" }
-            checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-            return
+        if obj = const_class_owner(rec, owner_const) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
+          if ot = ot_opt {
+            is_self_init = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            if !is_self_init {
+              rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+              checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+              return
+            }
           }
         }
       }
     }
   }
   if e.kind == ex_field && e.method_call && e.resolved.size > 0 {
-    if rec = e.object, rec.kind == ex_field || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+    if rec = e.object, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
-        if obj = const_class_owner(rec), ot = obj.ty {
-          if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
-            rname = if rec.kind == ex_field { rec.ident } else { "element" }
-            checker_self.fail(e.loc, "cannot call mutating method ${e.ident} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-            return
+        if obj = const_class_owner(rec, owner_const) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
+          if ot = ot_opt {
+            is_self_init = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            if !is_self_init {
+              rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+              checker_self.fail(e.loc, "cannot call mutating method ${e.ident} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+              return
+            }
           }
         }
       }
@@ -406,29 +430,29 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
     // initialize returns (including on another thread), so it does not
     // inherit initialize's field-write privilege.
     nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
-    checker_self.const_class_stores(b.body, nested_init, rw)
+    checker_self.const_class_stores(b.body, nested_init, owner_const, rw)
   }
   for cs in e.cases {
-    checker_self.const_class_stores(cs.body, in_init, rw)
+    checker_self.const_class_stores(cs.body, in_init, owner_const, rw)
   }
-  checker_self.const_class_stores(e.else_body, in_init, rw)
+  checker_self.const_class_stores(e.else_body, in_init, owner_const, rw)
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
     if y = x {
-      checker_self.const_class_stores_expr(y, in_init, rw)
+      checker_self.const_class_stores_expr(y, in_init, owner_const, rw)
     }
   }
   for a in e.args {
-    checker_self.const_class_stores_expr(a, in_init, rw)
+    checker_self.const_class_stores_expr(a, in_init, owner_const, rw)
   }
   for a2 in e.elems {
-    checker_self.const_class_stores_expr(a2, in_init, rw)
+    checker_self.const_class_stores_expr(a2, in_init, owner_const, rw)
   }
   for a3 in e.field_exprs {
-    checker_self.const_class_stores_expr(a3, in_init, rw)
+    checker_self.const_class_stores_expr(a3, in_init, owner_const, rw)
   }
   for part in e.parts {
     if pe = part.expr {
-      checker_self.const_class_stores_expr(pe, in_init, rw)
+      checker_self.const_class_stores_expr(pe, in_init, owner_const, rw)
     }
   }
 }
@@ -565,6 +589,16 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
       }
     }
   }
+  if e.kind == ex_field && e.method_call && e.resolved.size > 0 {
+    if rec = e.object {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        root = field_chain_root(rec)
+        if root.kind == ex_name && root.ident == name {
+          return true
+        }
+      }
+    }
+  }
   if b = e.block, lam_assigns_name(b.body, name, rw) {
     return true
   }
@@ -678,6 +712,11 @@ pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
   }
   for a3 in e.field_exprs {
     if local_fn_escapes_expr(a3, name) {
+      return true
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, local_fn_escapes_expr(pe, name) {
       return true
     }
   }
@@ -856,6 +895,7 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
     }
   }
   all.concat(checker_self.pending)
+  all.concat(checker_self.instances)
   for fnn in all {
     // An initialize sets its own object's fields: "MODULE.Class".
     in_init = ""
@@ -905,7 +945,8 @@ pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String)
 
 pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String) {
   if b = e.block {
-    checker_self.handle_stores(b.body, in_init)
+    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
+    checker_self.handle_stores(b.body, nested_init)
   }
   for cs in e.cases {
     checker_self.handle_stores(cs.body, in_init)
@@ -924,6 +965,11 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String) {
   }
   for a3 in e.field_exprs {
     checker_self.handle_stores_expr(a3, in_init)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.handle_stores_expr(pe, in_init)
+    }
   }
 }
 

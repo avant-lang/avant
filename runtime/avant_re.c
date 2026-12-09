@@ -426,6 +426,7 @@ static avant_int re_lit_count(const ReLitAlt *la, const char *s, size_t slen) {
 
 typedef struct {
   char *pat;
+  size_t pat_len;
   int32_t flags;
   uint32_t match_limit;
   uint32_t depth_limit;
@@ -669,15 +670,16 @@ avant_int avant_regex_jit_compiled(void) {
   return (avant_int)__atomic_load_n(&g_re_jit_compiled, __ATOMIC_RELAXED);
 }
 
-static pcre2_code *compile_pat(const char *pat, int32_t flags, int32_t *ngroups) {
+static pcre2_code *compile_pat(const char *pat, size_t pat_len, int32_t flags, int32_t *ngroups) {
   int err = 0;
   PCRE2_SIZE erroff = 0;
   uint32_t opts = 0;
   pcre2_code *code;
+  int has_nul = memchr(pat, 0, pat_len) != NULL;
   if (flags & 1) {
     opts |= PCRE2_CASELESS;
   }
-  code = pcre2_compile((PCRE2_SPTR)pat, PCRE2_ZERO_TERMINATED, opts, &err,
+  code = pcre2_compile((PCRE2_SPTR)pat, (PCRE2_SIZE)pat_len, opts, &err,
                        &erroff, NULL);
   if (!code) {
     g_re_err = err;
@@ -686,7 +688,7 @@ static pcre2_code *compile_pat(const char *pat, int32_t flags, int32_t *ngroups)
   if (code) {
     uint32_t caps = 0;
     size_t size = 0;
-    if (!re_no_jit() && pcre2_pattern_info(code, PCRE2_INFO_SIZE, &size) == 0 &&
+    if (!re_no_jit() && !has_nul && pcre2_pattern_info(code, PCRE2_INFO_SIZE, &size) == 0 &&
         size <= RE_JIT_MAX_SIZE && !re_assert_under_repeat(pat)) {
       (void)pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
     }
@@ -706,13 +708,13 @@ typedef struct {
   uint32_t heap_kib;
 } ReLimits;
 
-static ReEntry *cache_find(const char *pat, int32_t flags, const ReLimits *lim) {
+static ReEntry *cache_find(const char *pat, size_t pat_len, int32_t flags, const ReLimits *lim) {
   int32_t i;
   for (i = 0; i < g_cache_n; i++) {
     ReEntry *e = g_cache[i];
     if (e->flags == flags && e->match_limit == lim->match &&
         e->depth_limit == lim->depth && e->heap_kib == lim->heap_kib &&
-        strcmp(e->pat, pat) == 0) {
+        e->pat_len == pat_len && memcmp(e->pat, pat, pat_len) == 0) {
       return e;
     }
   }
@@ -777,7 +779,7 @@ avant_int avant_regex_cache_holds(const char *pat, avant_int flags) {
   (void)pcre2_config(PCRE2_CONFIG_DEPTHLIMIT, &lim.depth);
   (void)pcre2_config(PCRE2_CONFIG_HEAPLIMIT, &lim.heap_kib);
   pthread_mutex_lock(&g_cache_mu);
-  found = cache_find(pat, flags ? 1 : 0, &lim) != NULL;
+  found = cache_find(pat, avant_str_n(pat), flags ? 1 : 0, &lim) != NULL;
   pthread_mutex_unlock(&g_cache_mu);
   return found;
 }
@@ -827,9 +829,11 @@ void *avant_regex_compile(const char *pat, avant_int flags,
     avant_int kib = heap_limit / 1024 + (heap_limit % 1024 != 0);
     lim.heap_kib = kib > (avant_int)UINT32_MAX ? UINT32_MAX : (uint32_t)kib;
   }
+  size_t pat_len = avant_str_n(pat);
+  int has_nul = memchr(pat, 0, pat_len) != NULL;
   g_re_status = 0;
   pthread_mutex_lock(&g_cache_mu);
-  e = cache_find(pat, fl, &lim);
+  e = cache_find(pat, pat_len, fl, &lim);
   if (e) {
     e->refs += 1;
     g_cache_tick += 1;
@@ -839,12 +843,12 @@ void *avant_regex_compile(const char *pat, avant_int flags,
   }
   pthread_mutex_unlock(&g_cache_mu);
 
-  code = compile_pat(pat, fl, &ngroups);
+  code = compile_pat(pat, pat_len, fl, &ngroups);
   if (!code) {
     g_re_status = 1;
     return NULL;
   }
-  n = strlen(pat);
+  n = pat_len;
   copy = (char *)malloc(n + 1);
   e = (ReEntry *)malloc(sizeof(ReEntry));
   mctx = NULL;
@@ -870,15 +874,17 @@ void *avant_regex_compile(const char *pat, avant_int flags,
     pcre2_set_depth_limit(mctx, lim.depth);
     pcre2_set_heap_limit(mctx, lim.heap_kib);
   }
-  memcpy(copy, pat, n + 1);
+  memcpy(copy, pat, n);
+  copy[n] = '\0';
   e->pat = copy;
+  e->pat_len = n;
   e->flags = fl;
   e->match_limit = lim.match;
   e->depth_limit = lim.depth;
   e->heap_kib = lim.heap_kib;
   e->mctx = mctx;
   e->code = code;
-  e->lit = re_lit_compile(pat, fl);
+  e->lit = has_nul ? NULL : re_lit_compile(pat, fl);
   e->ngroups = ngroups;
   {
     size_t jit_size = 0;
@@ -894,7 +900,7 @@ void *avant_regex_compile(const char *pat, avant_int flags,
 
   pthread_mutex_lock(&g_cache_mu);
   {
-    ReEntry *again = cache_find(pat, fl, &lim);
+    ReEntry *again = cache_find(pat, pat_len, fl, &lim);
     if (again) {
       entry_free(e);
       again->refs += 1;

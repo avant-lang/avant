@@ -62,13 +62,17 @@ typedef struct WsClient {
 
 #define WS_CLIENT_INBOX_MAX (64u * 1024u * 1024u)
 
+static void ws_client_fail(WsClient *c, int code);
+
 static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
                                  const char *data, size_t len) {
+  size_t charge = len <= SIZE_MAX - sizeof(WsClientMsg) ? len + sizeof(WsClientMsg) : SIZE_MAX;
   pthread_mutex_lock(&c->mu);
-  if (!is_close && (len > WS_CLIENT_INBOX_MAX || c->in_bytes > WS_CLIENT_INBOX_MAX - len)) {
+  if (!is_close && (charge > WS_CLIENT_INBOX_MAX || c->in_bytes > WS_CLIENT_INBOX_MAX - charge)) {
     c->closed = 1;
     pthread_cond_broadcast(&c->cond);
     pthread_mutex_unlock(&c->mu);
+    ws_client_fail(c, 1009);
     return;
   }
   pthread_mutex_unlock(&c->mu);
@@ -85,7 +89,7 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   pthread_mutex_lock(&c->mu);
   if (c->in_tail) { c->in_tail->next = m; } else { c->in_head = m; }
   c->in_tail = m;
-  c->in_bytes += len;
+  c->in_bytes += charge;
   pthread_cond_signal(&c->cond);
   pthread_mutex_unlock(&c->mu);
 }
@@ -966,7 +970,8 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
   if (m) {
     c->in_head = m->next;
     if (!c->in_head) { c->in_tail = NULL; }
-    if (c->in_bytes >= m->len) { c->in_bytes -= m->len; } else { c->in_bytes = 0; }
+    size_t charge = m->len + sizeof(WsClientMsg);
+    if (c->in_bytes >= charge) { c->in_bytes -= charge; } else { c->in_bytes = 0; }
   }
   closed = c->closed;
   pthread_mutex_unlock(&c->mu);

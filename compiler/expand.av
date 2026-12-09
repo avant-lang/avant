@@ -312,6 +312,8 @@ pub class Expander {
     if k == st_assign {
       out = Stmt.new(st_assign, s.loc)
       out.op = s.op
+      out.for_kind = s.for_kind
+      out.step = s.step
       if t = s.target {
         out.target = fill_expr(t)
       }
@@ -356,10 +358,23 @@ pub class Expander {
       }
       e.args = args
       if b = e.block {
+        i = 0
+        while i < b.param_types.size {
+          b.param_types[i] = fill_type_name(b.param_types[i])
+          i += 1
+        }
+        if rt = b.ret_type {
+          b.ret_type = fill_type_name(rt)
+        }
         b.body = fill_stmt_list(b.body)
       }
       if inner = e.inner {
         e.inner = fill_expr(inner)
+      }
+      ti = 0
+      while ti < e.type_args.size {
+        e.type_args[ti] = fill_type_name(e.type_args[ti])
+        ti += 1
       }
       // `Array(T).new(n, (i) { ... })` is a call that carries T.
       if et = e.elem_type {
@@ -938,6 +953,8 @@ pub class Expander {
     if k == st_assign {
       out = Stmt.new(st_assign, s.loc)
       out.op = s.op
+      out.for_kind = s.for_kind
+      out.step = s.step
       out.declared = s.declared
       if t = s.target {
         out.target = rename_expr(t, map)
@@ -985,11 +1002,16 @@ pub class Expander {
     }
     if k == ex_call {
       out = clone_expr(e)
-      if mapped = map.get(e.callee) {
-        out.callee = mapped
+      if e.receiver.is_nil() {
+        if mapped = map.get(e.callee) {
+          out.callee = mapped
+        }
       }
       if r = e.receiver {
         out.receiver = rename_expr(r, map)
+      }
+      if inner = e.inner {
+        out.inner = rename_expr(inner, map)
       }
       args: Array(Expr) = []
       for arg in e.args {

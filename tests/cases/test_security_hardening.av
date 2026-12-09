@@ -7,6 +7,39 @@ import std.net
 import std.sqlite
 import std.sync
 import std.tls
+import std.regex
+
+const const_nums = [1, 2, 3]
+
+class GenBox(T) {
+  pub v: T
+
+  pub fn initialize(self.v) {
+  }
+}
+
+class PairHolder {
+  pub a: String? = "init"
+  pub b: String? = nil
+
+  pub fn initialize {
+  }
+}
+
+struct CounterBox {
+  pub x: Int
+}
+
+fn grow_boxes(a: Array(CounterBox)): Int {
+  for k in 0..64 {
+    a.push(CounterBox { x: k })
+  }
+  10
+}
+
+fn bump_const(a: Array(Int)) {
+  a[0] += 1
+}
 
 lib posix {
   fun symlink(target: String, linkpath: String): Int32
@@ -16,6 +49,13 @@ lib posix {
 enum Holder {
   empty
   boxed(Array(Int))
+}
+
+class BigLos {
+  pub pad: Int[4096]
+
+  pub fn initialize {
+  }
 }
 
 class FinObj {
@@ -302,6 +342,142 @@ fn test_finalizer_and_env_concurrency(fails: Array(String)) {
   check(parts.size == 3 && parts[0] == "a" && parts[2] == "c", "split large limit", fails)
 }
 
+fn test_round2_hardening(fails: Array(String)) {
+  // 1. Young large-object finalizer sweep must not UAF/SIGSEGV.
+  los_fin = sync.AtomicInt.new(0)
+  for i in 0..16 {
+    big = BigLos.new()
+    gc.finalize(big, () {
+      _ = los_fin.fetch_add(1)
+    })
+  }
+  // Trigger nursery + full collections via allocation churn and gc.collect.
+  churn = 0
+  for i in 0..2000 {
+    s = "churn-${i}"
+    churn += s.size
+  }
+  gc.collect()
+  gc.collect()
+  check(los_fin.load() > 0 && churn > 0, "young large-object finalizers ran without UAF", fails)
+
+  // 2. Trapping finalizer must not kill triggering spawn task or leak subsequent finalizers.
+  after_trap_fin = sync.AtomicInt.new(0)
+  t_fin = spawn {
+    o1 = FinObj.new(1)
+    gc.finalize(o1, () {
+      _ = after_trap_fin.fetch_add(1)
+    })
+    o2 = FinObj.new(2)
+    gc.finalize(o2, () {
+      xs = [1]
+      _ = xs[99]
+    })
+    gc.collect()
+    gc.collect()
+    42
+  }
+  if rc = t_fin.join() {
+    check(rc == 42, "spawn survived trapping finalizer", fails)
+  } else {
+    fails.push("trapping finalizer killed unrelated spawn task")
+  }
+  check(after_trap_fin.load() >= 1, "subsequent finalizer still ran after trapping finalizer", fails)
+
+  // 3. Mature object write barrier after nil field store (`h.a = nil; h.b = young`).
+  h = PairHolder.new()
+  gc.collect()
+  for round in 0..20 {
+    y = "young-${round}-payload"
+    h.a = nil
+    h.b = y
+    for j in 0..500 {
+      _ = "pad-${j}"
+    }
+    if got = h.b {
+      check(got == "young-${round}-payload", "mature write barrier after nil store round ${round}", fails)
+    } else {
+      fails.push("mature write barrier lost h.b at round ${round}")
+    }
+  }
+
+  // 4. Generic mangling must distinguish Array(Int)? vs Array(Int?).
+  g1 = GenBox(Array(Int)?).new(nil)
+  arr_opt: Array(Int?) = [1, nil, 3]
+  g2 = GenBox(Array(Int?)).new(arr_opt)
+  check(g1.v.is_nil(), "GenBox(Array(Int)?) holds nil", fails)
+  check(g2.v.size == 3 && (g2.v[0] ?? 0) == 1 && g2.v[1].is_nil(), "GenBox(Array(Int?)) distinct from Array(Int)?", fails)
+
+  // 5. Compound assignment on Array(Struct) element field must survive resize.
+  boxes = [CounterBox { x: 1 }]
+  boxes[0].x += grow_boxes(boxes)
+  check(boxes[0].x == 11, "arr[0].x += grow(arr) wrote to new buffer", fails)
+
+  // 6. Compound assignment on const array must trap.
+  t_const = spawn {
+    bump_const(const_nums)
+    0
+  }
+  if _ = t_const.join() {
+    fails.push("compound assignment mutated const array")
+  }
+
+  // 7. BCE must not elide bounds check when loop index is mutated inside interpolation.
+  t_interp = spawn {
+    a = [10, 20, 30]
+    i = 0
+    acc = 0
+    while i < a.size {
+      acc += a[i]
+      _ = "${if true {
+        i = -100
+        0
+      } else {
+        0
+      }}"
+    }
+    acc
+  }
+  if _ = t_interp.join() {
+    fails.push("BCE elided bounds check after interpolation index mutation")
+  }
+
+  // 8. Wrapping &+ in loop versioning must not elide bounds check on negative wrap.
+  t_wrap = spawn {
+    a = [10, 20, 30]
+    i: Int32 = 0
+    n: Int32 = 3
+    acc = 0
+    while i < n {
+      acc += a[i.to_i()]
+      for k in 0..2148 {
+        i = i &+ 1000000.to_i32()
+      }
+    }
+    acc
+  }
+  if _ = t_wrap.join() {
+    fails.push("loop versioning elided bounds check on wrapping &+")
+  }
+
+  // 9. Regex with embedded NUL must not truncate or collide in cache.
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+  if r1 = regex.Regex.compile("a${nul}b") {
+    defer r1.close()
+    if r2 = regex.Regex.compile("a${nul}c") {
+      defer r2.close()
+      check(!r1.find("a${nul}b").is_nil() && r1.find("a${nul}c").is_nil(), "regex NUL pattern 1 exact", fails)
+      check(!r2.find("a${nul}c").is_nil() && r2.find("a${nul}b").is_nil(), "regex NUL pattern 2 no cache collision", fails)
+    } else _ {
+      fails.push("regex.Regex.compile(a\\0c) failed")
+    }
+  } else _ {
+    fails.push("regex.Regex.compile(a\\0b) failed")
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -311,6 +487,7 @@ fn main {
   test_tls_port_and_timeout_bounds(fails)
   test_compiler_soundness_fixes(fails)
   test_finalizer_and_env_concurrency(fails)
+  test_round2_hardening(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")

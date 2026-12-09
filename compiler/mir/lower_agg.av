@@ -674,6 +674,54 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         lw.refuse(st.loc, "compound assignment to a field of type ${tt.show()}")
         return
       }
+      // For `arr[i].field op= rhs`, hold the array reference and index once,
+      // read the current field value, evaluate `rhs`, then re-check bounds
+      // and freeze and reload the element buffer before storing (so a
+      // resize/shrink/freeze inside `rhs` cannot write into a stale buffer).
+      if obj = t.object, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
+        aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
+        if lw.failed() {
+          return
+        }
+        b = lw.lw_b
+        h_op = lw.lower_expr(arr_e)
+        if lw.failed() {
+          return
+        }
+        h = lw.hold(h_op, aty)
+        i_val = lw.lower_expr(idx_e)
+        if lw.failed() {
+          return
+        }
+        i_loc = lw.hold(i_val, mt_int)
+        lw.at(obj.loc)
+        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven)
+        if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
+          lw.frozen_check(h, 7, obj.loc)
+        }
+        p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        fidx = lw.field_of(elem_ty, t.ident, t.loc)
+        if lw.failed() {
+          return
+        }
+        p_read = b.field(p_read, fidx)
+        lw.at(st.loc)
+        cur = lw.tmp(ty, b.rv_use(b.copy(p_read)))
+        rhs = lw.lower_expr(v)
+        if lw.failed() {
+          return
+        }
+        r = lw.compound_arith(st, ty, cur, rhs, v)
+        lw.at(obj.loc)
+        lw.seq_bounds(h, b.copy_local(i_loc), false)
+        if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
+          lw.frozen_check(h, 7, obj.loc)
+        }
+        p_write = b.field(lw.seq_elem(h, aty, b.copy_local(i_loc)), fidx)
+        lw.at(st.loc)
+        lw.store_place(p_write, ty, r)
+        return
+      }
       lw.lw_task.store_check = mir_field_in_element(t)
       p2 = lw.place_of(t)
       lw.lw_task.store_check = false

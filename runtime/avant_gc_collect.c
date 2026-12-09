@@ -89,7 +89,7 @@ void gc_finalizers_young_sweep(void) {
     if (h->flags & AVANT_FLAG_FORWARDED) {
       f->obj = gc_forward_of(h);
       pp = &f->next;
-    } else if (avant_is_young(f->obj)) {
+    } else if (h->flags & AVANT_FLAG_YOUNG) {
       if (h->flags & AVANT_FLAG_MARKED) {
         pp = &f->next;
       } else {
@@ -137,6 +137,13 @@ void gc_finalizers_forward(void) {
   }
 }
 
+static int32_t gc_fin_call_trampoline(void *code, void *env) {
+  avant_task_cb_enter();
+  ((void (*)(void *))code)(env);
+  avant_task_cb_leave();
+  return 0;
+}
+
 static void gc_finalizers_run_pending(void) {
   for (;;) {
     GcFinalizer *f;
@@ -152,7 +159,7 @@ static void gc_finalizers_run_pending(void) {
     pthread_mutex_unlock(&gc_fin_mu);
 
     if (f->code) {
-      ((void (*)(void *))f->code)(f->env);
+      (void)avant_task_recover_call(gc_fin_call_trampoline, f->code, f->env);
     }
 
     pthread_mutex_lock(&gc_fin_mu);
@@ -192,13 +199,15 @@ void avant_gc_finalizer_add(void *obj, void *code, void *env) {
     }
   }
   f = (GcFinalizer *)malloc(sizeof(GcFinalizer));
-  if (f) {
-    f->obj = obj;
-    f->code = code;
-    f->env = env;
-    f->next = gc_fin_head;
-    gc_fin_head = f;
+  if (!f) {
+    pthread_mutex_unlock(&gc_fin_mu);
+    gc_stop("out of memory");
   }
+  f->obj = obj;
+  f->code = code;
+  f->env = env;
+  f->next = gc_fin_head;
+  gc_fin_head = f;
   pthread_mutex_unlock(&gc_fin_mu);
 }
 
