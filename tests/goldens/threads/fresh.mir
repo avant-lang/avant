@@ -39,11 +39,13 @@ const str.5 = "bb"
 const str.6 = "ccc"
 const str.7 = "the mutex is poisoned: a task or an HTTP handler trapped while it held it, so its value may be half-changed"
 const str.8 = "sync.Semaphore permits must be >= 0"
-const str.9 = "sync.WaitGroup negative counter"
-const str.10 = "the task trapped: "
-const str.11 = " at "
-const str.12 = ""
-const str.13 = "t"
+const str.9 = "sync.Semaphore permit counter overflow"
+const str.10 = "sync.WaitGroup counter overflow"
+const str.11 = "sync.WaitGroup negative counter"
+const str.12 = "the task trapped: "
+const str.13 = " at "
+const str.14 = ""
+const str.15 = "t"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -595,7 +597,7 @@ bb0:
   return   @7:3
 }
 
-fn av.std.sync/Mutex(fresh.Held).initialize(_1: ref %std.sync.Mutex(fresh.Held), _2: ref %fresh.Held, _3: %fn():fresh.Held) -> void frame @lib/std/sync.av:278:3 {
+fn av.std.sync/Mutex(fresh.Held).initialize(_1: ref %std.sync.Mutex(fresh.Held), _2: ref %fresh.Held, _3: %fn():fresh.Held) -> void frame @lib/std/sync.av:292:3 {
   let _1 (self): ref %std.sync.Mutex(fresh.Held) slot
   let _2 (value): ref %fresh.Held
   let _3 (recover): %fn():fresh.Held slot
@@ -606,32 +608,32 @@ fn av.std.sync/Mutex(fresh.Held).initialize(_1: ref %std.sync.Mutex(fresh.Held),
   let _8: ref %std.sync.MutexHeal(fresh.Held) slot
 
 bb0:
-  _7 = zero   @278:3
-  _8 = zero   @278:3
-  gc.enter   @278:3
-  gc.roots _1, _3, _7, _8   @278:3
-  (*_1).0 = copy _2 fresh   @279:15
-  _4 = call avant_gate_new() collects   @280:17
-  (*_1).1 = copy _4   @280:15
-  _5 = copy _3.1   @281:5
-  _6 = ne copy _5, const ptr null   @281:5
-  branch copy _6, bb1, bb2   @281:5
+  _7 = zero   @292:3
+  _8 = zero   @292:3
+  gc.enter   @292:3
+  gc.roots _1, _3, _7, _8   @292:3
+  (*_1).0 = copy _2 fresh   @293:15
+  _4 = call avant_gate_new() collects   @294:17
+  (*_1).1 = copy _4   @294:15
+  _5 = copy _3.1   @295:5
+  _6 = ne copy _5, const ptr null   @295:5
+  branch copy _6, bb1, bb2   @295:5
 
 bb1:
-  _7 = copy _3   @281:5
-  _3 = zero   @281:5
-  _8 = call avant_alloc(const u64 16, const u32 8) collects fresh   @282:31
-  call av.std.sync/MutexHeal(fresh.Held).initialize(copy _8, copy _7) collects   @282:31
-  barrier copy _1   @282:17
-  (*_1).2 = copy _8   @282:17
-  goto bb2   @281:5
+  _7 = copy _3   @295:5
+  _3 = zero   @295:5
+  _8 = call avant_alloc(const u64 16, const u32 8) collects fresh   @296:31
+  call av.std.sync/MutexHeal(fresh.Held).initialize(copy _8, copy _7) collects   @296:31
+  barrier copy _1   @296:17
+  (*_1).2 = copy _8   @296:17
+  goto bb2   @295:5
 
 bb2:
-  gc.leave   @278:3
-  return   @278:3
+  gc.leave   @292:3
+  return   @292:3
 }
 
-fn av.std.sync/Mutex(fresh.Held).__avant_heal(_1: ref %std.sync.Mutex(fresh.Held)) -> bool frame @lib/std/sync.av:313:7 {
+fn av.std.sync/Mutex(fresh.Held).__avant_heal(_1: ref %std.sync.Mutex(fresh.Held)) -> bool frame @lib/std/sync.av:327:7 {
   let _0: bool
   let _1 (self): ref %std.sync.Mutex(fresh.Held) slot
   let _2: ref %std.sync.MutexHeal(fresh.Held)
@@ -640,38 +642,38 @@ fn av.std.sync/Mutex(fresh.Held).__avant_heal(_1: ref %std.sync.Mutex(fresh.Held
   let _5: ref %fresh.Held
 
 bb0:
-  gc.enter   @313:7
-  gc.roots _1   @313:7
-  _2 = copy (*_1).2   @314:12
-  _3 = ne copy _2, const ref %std.sync.MutexHeal(fresh.Held) null   @314:5
-  branch copy _3, bb1, bb2   @314:5
+  gc.enter   @327:7
+  gc.roots _1   @327:7
+  _2 = copy (*_1).2   @328:12
+  _3 = ne copy _2, const ref %std.sync.MutexHeal(fresh.Held) null   @328:5
+  branch copy _3, bb1, bb2   @328:5
 
 bb1:
-  _4 = copy _2   @314:5
-  _5 = call av.std.sync/MutexHeal(fresh.Held).rebuild(copy _4) collects   @315:20
-  barrier copy _1   @315:17
-  (*_1).0 = copy _5   @315:17
-  call avant_gate_clear_poison(copy _1, const u64 8) nocollect   @316:7
-  _0 = const bool true   @317:7
-  gc.leave   @317:7
-  return   @317:7
+  _4 = copy _2   @328:5
+  _5 = call av.std.sync/MutexHeal(fresh.Held).rebuild(copy _4) collects   @329:20
+  barrier copy _1   @329:17
+  (*_1).0 = copy _5   @329:17
+  call avant_gate_clear_poison(copy _1, const u64 8) nocollect   @330:7
+  _0 = const bool true   @331:7
+  gc.leave   @331:7
+  return   @331:7
 
 bb2:
-  _0 = const bool false   @319:5
-  gc.leave   @319:5
-  return   @319:5
+  _0 = const bool false   @333:5
+  gc.leave   @333:5
+  return   @333:5
 }
 
-fn av.std.sync/MutexHeal(fresh.Held).initialize(_1: ref %std.sync.MutexHeal(fresh.Held), _2: %fn():fresh.Held) -> void frame @lib/std/sync.av:327:3 {
+fn av.std.sync/MutexHeal(fresh.Held).initialize(_1: ref %std.sync.MutexHeal(fresh.Held), _2: %fn():fresh.Held) -> void frame @lib/std/sync.av:341:3 {
   let _1 (self): ref %std.sync.MutexHeal(fresh.Held)
   let _2 (f): %fn():fresh.Held
 
 bb0:
-  (*_1).0 = copy _2 fresh   @328:12
-  return   @327:3
+  (*_1).0 = copy _2 fresh   @342:12
+  return   @341:3
 }
 
-fn av.std.sync/MutexHeal(fresh.Held).rebuild(_1: ref %std.sync.MutexHeal(fresh.Held)) -> ref %fresh.Held frame @lib/std/sync.av:331:3 {
+fn av.std.sync/MutexHeal(fresh.Held).rebuild(_1: ref %std.sync.MutexHeal(fresh.Held)) -> ref %fresh.Held frame @lib/std/sync.av:345:3 {
   let _0: ref %fresh.Held
   let _1 (self): ref %std.sync.MutexHeal(fresh.Held)
   let _2: %fn():fresh.Held
@@ -680,12 +682,12 @@ fn av.std.sync/MutexHeal(fresh.Held).rebuild(_1: ref %std.sync.MutexHeal(fresh.H
   let _5: ref %fresh.Held
 
 bb0:
-  _2 = copy (*_1).0   @332:9
-  _3 = copy _2   @332:7
-  _4 = copy _3   @333:5
-  _5 = call indirect copy _4() collects   @333:5
-  _0 = copy _5   @333:5
-  return   @333:5
+  _2 = copy (*_1).0   @346:9
+  _3 = copy _2   @346:7
+  _4 = copy _3   @347:5
+  _5 = call indirect copy _4() collects   @347:5
+  _0 = copy _5   @347:5
+  return   @347:5
 }
 
 fn av.fresh/Held.new(_1: i64) -> ref %fresh.Held frame @fresh.av:16:1 {
@@ -698,29 +700,29 @@ bb0:
   gc.enter   @16:1
   gc.roots _2   @16:1
   _2 = call avant_alloc(const u64 16, const u32 5) collects fresh   @16:1
-  (*_2).1 = const str.12 fresh   @18:3
+  (*_2).1 = const str.14 fresh   @18:3
   call av.fresh/Held.initialize(copy _2, copy _1) collects   @16:1
   _0 = copy _2   @16:1
   gc.leave   @16:1
   return   @16:1
 }
 
-fn av.std.sync/Mutex(fresh.Held).new(_1: ref %fresh.Held, _2: %fn():fresh.Held) -> ref %std.sync.Mutex(fresh.Held) frame @lib/std/sync.av:270:5 {
+fn av.std.sync/Mutex(fresh.Held).new(_1: ref %fresh.Held, _2: %fn():fresh.Held) -> ref %std.sync.Mutex(fresh.Held) frame @lib/std/sync.av:284:5 {
   let _0: ref %std.sync.Mutex(fresh.Held)
   let _1 (value): ref %fresh.Held slot
   let _2 (recover): %fn():fresh.Held slot
   let _3: ref %std.sync.Mutex(fresh.Held) slot
 
 bb0:
-  _3 = zero   @270:5
-  gc.enter   @270:5
-  gc.roots _1, _2, _3   @270:5
-  _3 = call avant_alloc(const u64 24, const u32 7) collects fresh   @270:5
-  (*_3).2 = const ref %std.sync.MutexHeal(fresh.Held) null fresh   @276:3
-  call av.std.sync/Mutex(fresh.Held).initialize(copy _3, copy _1, copy _2) collects   @270:5
-  _0 = copy _3   @270:5
-  gc.leave   @270:5
-  return   @270:5
+  _3 = zero   @284:5
+  gc.enter   @284:5
+  gc.roots _1, _2, _3   @284:5
+  _3 = call avant_alloc(const u64 24, const u32 7) collects fresh   @284:5
+  (*_3).2 = const ref %std.sync.MutexHeal(fresh.Held) null fresh   @290:3
+  call av.std.sync/Mutex(fresh.Held).initialize(copy _3, copy _1, copy _2) collects   @284:5
+  _0 = copy _3   @284:5
+  gc.leave   @284:5
+  return   @284:5
 }
 
 fn av.fresh/main#par1(_1: i64, _2: ref) -> void frame @fresh.av:28:11 {
@@ -916,7 +918,7 @@ bb1:
   (*_12).0 = copy _11   @45:13
   _13 = copy (*_5).0   @46:20
   _14 = copy (*_13).1   @46:21
-  _15 = call avant_str_concat(copy _14, const str.13) collects   @46:17
+  _15 = call avant_str_concat(copy _14, const str.15) collects   @46:17
   _16 = copy (*_5).0   @46:9
   barrier copy _16   @46:15
   (*_16).1 = copy _15   @46:15
