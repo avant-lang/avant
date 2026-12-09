@@ -1167,7 +1167,8 @@ pub fn (lw: MirLower) lower_ptr_index_read(e: Expr): MOperand {
 
 // `r.message.to_s()` on a C char array (Int8 or UInt8, `T[N]`): its
 // bytes up to the first NUL, at most N (libc's strnlen), copied as a
-// String (avant_str_from_c).
+// String. Allocates the String between two separate address-takes so
+// no interior pointer into a GC-managed object is held across allocation.
 pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
   if rt = recv.ty {
@@ -1176,20 +1177,25 @@ pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
       return b.c_i32(0)
     }
     lw.at(e.loc)
-    a0 = lw.tmp(b.types.ptr_to(lw.carray_mty(rt, e.loc)), b.rv_addr(p))
-    a = lw.hold(lw.tmp(mt_ptr, b.rv_cast(a0, mt_ptr)), mt_ptr)
+    pt = b.types.ptr_to(lw.carray_mty(rt, e.loc))
+    a0 = lw.tmp(pt, b.rv_addr(p))
+    a = lw.tmp(mt_ptr, b.rv_cast(a0, mt_ptr))
     ps: Array(Int) = []
     ps.push(mt_ptr)
     ps.push(mt_u64)
     sig = b.sig(ps, mt_u64, false)
     x = b.extern_c("strnlen", sig)
     n = b.temp(mt_u64)
-    st = b.call(n, "strnlen", [b.copy_local(a), b.c_u64(rt.count)])
+    st = b.call(n, "strnlen", [a, b.c_u64(rt.count)])
     if b.module.externs[x].sig != sig {
       st.sig = sig
     }
-    n64 = lw.tmp(mt_int, b.rv_cast(b.copy_local(n), mt_int))
-    return lw.call_to(mt_str, "avant_str_from_c", [b.copy_local(a), n64])
+    n64 = lw.hold(lw.tmp(mt_int, b.rv_cast(b.copy_local(n), mt_int)), mt_int)
+    s = lw.hold(lw.call_to(mt_str, "avant_str_alloc_uninit", [b.copy_local(n64)]), mt_str)
+    a2 = lw.tmp(pt, b.rv_addr(p))
+    a3 = lw.tmp(mt_ptr, b.rv_cast(a2, mt_ptr))
+    b.call(-1, "avant_str_copy_bytes", [b.copy_local(s), a3, b.copy_local(n64)])
+    return b.copy_local(s)
   }
   lw.refuse(e.loc, "this C array's text")
   b.c_i32(0)

@@ -243,6 +243,14 @@ pub fn (checker_self: Checker) field_path_text(e: Expr): String {
       }
     }
   }
+  if e.kind == ex_index {
+    if l = e.left {
+      head = checker_self.field_path_text(l)
+      if head.size > 0 {
+        return "${head}[...]"
+      }
+    }
+  }
   ""
 }
 
@@ -297,17 +305,35 @@ pub fn (checker_self: Checker) refuse_for_assign(stmt: Stmt): Bool {
 // refused; neither is a path that passes through a reference (a class,
 // a pointer) or an index. True when it failed.
 pub fn (checker_self: Checker) refuse_for_field_write(target: Expr, loc: Location): Bool {
-  if checker_self.walk.for_names.size == 0 || target.kind != ex_field {
+  if checker_self.walk.for_names.size == 0 {
     return false
   }
-  cur = target
-  while cur.kind == ex_field {
-    o = cur.object ?? return false
-    ot = o.ty ?? return false
-    if !ot.is_struct() {
+  if target.kind != ex_field {
+    if !(target.kind == ex_index && (if l = target.left, lt = l.ty { lt.is_carray() } else { false })) {
       return false
     }
-    cur = o
+  }
+  cur = target
+  while true {
+    if cur.kind == ex_field {
+      o = cur.object ?? return false
+      ot = o.ty ?? return false
+      if !ot.is_struct() {
+        return false
+      }
+      cur = o
+      continue
+    }
+    if cur.kind == ex_index {
+      l = cur.left ?? return false
+      lt = l.ty ?? return false
+      if !lt.is_carray() {
+        return false
+      }
+      cur = l
+      continue
+    }
+    break
   }
   if cur.kind != ex_name {
     return false
