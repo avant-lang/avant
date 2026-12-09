@@ -1330,7 +1330,6 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
   checker_self.call_mod = mod
   matched = checker_self.match_func(expr.callee, arg_tys, none, expr.loc, checker_self.int_literal_flags(expr.args))
   checker_self.call_mod = ""
-  checker_self.current_module = mod
   if sig = matched {
     checker_self.fill_defaults(expr, sig.node)
     i = 0
@@ -1539,6 +1538,95 @@ pub fn moved_io_name(name: String): String {
     }
   }
   ""
+}
+
+pub fn (checker_self: Checker) type_part_seen_skip(tn: TypeName, skip: Set(String)) {
+  if tn.pinned {
+    return
+  }
+  if !tn.fn_type && tn.members.size == 0 && tn.mod_name.size == 0 && skip.has(tn.name) {
+    return
+  }
+  if !tn.fn_type && tn.members.size == 0 {
+    owners = checker_self.mods_of_type(tn.name)
+    if tn.mod_name.size > 0 {
+      if !checker_self.qualifier_ok(tn.mod_name, checker_self.current_module) {
+        checker_self.fail(tn.loc, "unknown module ${tn.mod_name}")
+        return
+      }
+      if owners.size > 0 && !checker_self.type_is_visible(tn.name, checker_self.current_module, tn.mod_name) {
+        checker_self.fail(tn.loc, checker_self.qualified_type_text(tn.mod_name, tn.name))
+        return
+      }
+    } else if owners.size > 0 {
+      clash = checker_self.clash_message(tn.name, checker_self.current_module)
+      if clash.size > 0 {
+        checker_self.fail(tn.loc, clash)
+        return
+      }
+      if !checker_self.type_is_visible(tn.name, checker_self.current_module, "") {
+        checker_self.fail(tn.loc, checker_self.unknown_type_text(tn.name))
+        return
+      }
+    }
+  }
+  for arg in tn.args {
+    checker_self.type_part_seen_skip(arg, skip)
+  }
+  for member in tn.members {
+    checker_self.type_part_seen_skip(member, skip)
+  }
+  if r = tn.ret {
+    checker_self.type_part_seen_skip(r, skip)
+  }
+}
+
+pub fn (checker_self: Checker) check_decl_type_visibility {
+  saved = checker_self.current_module
+  for sdef in checker_self.program.structs {
+    if ty = checker_self.resolver.get_named_in(sdef.mod_name, sdef.name), ty.origin.size > 0 {
+      continue
+    }
+    checker_self.current_module = sdef.mod_name
+    skip = Set(String).new()
+    for tp in sdef.type_params {
+      skip.add(tp)
+    }
+    if decl = sdef.enum_of, decl.has_payloads {
+      for row in decl.payloads {
+        for tn in row {
+          checker_self.type_part_seen_skip(tn, skip)
+        }
+      }
+    } else {
+      for f in sdef.fields {
+        checker_self.type_part_seen_skip(f.type, skip)
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    if ty = checker_self.resolver.get_named_in(cdef.mod_name, cdef.name), ty.origin.size > 0 {
+      continue
+    }
+    checker_self.current_module = cdef.mod_name
+    skip = Set(String).new()
+    for tp in cdef.type_params {
+      skip.add(tp)
+    }
+    for f in cdef.fields {
+      checker_self.type_part_seen_skip(f.type, skip)
+    }
+  }
+  for lib_def in checker_self.program.libs {
+    checker_self.current_module = lib_def.mod_name
+    empty = Set(String).new()
+    for lay in lib_def.layouts {
+      for f in lay.fields {
+        checker_self.type_part_seen_skip(f.type, empty)
+      }
+    }
+  }
+  checker_self.current_module = saved
 }
 
 // std.fs's and std.process's own calls of the three runtime entries

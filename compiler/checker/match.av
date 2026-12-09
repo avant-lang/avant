@@ -1073,7 +1073,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   if cands.size == 0 && !saw_generic && lits.size > 0 && !by_recv {
     for idx in named {
       sig = checker_self.methods[idx]
-      if sig.owner == owner && sig.name == name && !sig.node.generic && arity_ok(sig.node, arg_tys.size) && checker_self.method_is_visible(sig.node, checker_self.current_module) {
+      if !sig.node.type_method && sig.owner == owner && sig.name == name && !sig.node.generic && arity_ok(sig.node, arg_tys.size) && checker_self.method_is_visible(sig.node, checker_self.current_module) {
         mod_ok = true
         if owner_mod.size > 0 && sig.node.owner_mod.size > 0 && sig.node.owner_mod != owner_mod {
           mod_ok = false
@@ -1207,8 +1207,11 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
     if checker_self.qualifier_ok(mod, checker_self.current_module) {
-      if t = checker_self.resolver.get_named_in(mod, segs[segs.size - 1]) {
-        ty = t
+      tname = segs[segs.size - 1]
+      if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+        if t = checker_self.resolver.get_named_in(mod, tname) {
+          ty = t
+        }
       }
     }
   }
@@ -1236,6 +1239,9 @@ pub fn (checker_self: Checker) named_type_seen(name: String): Ty? {
   if t = checker_self.resolver.get_named(name) {
     if t.mod_name != checker_self.current_module && t.mod_name.starts_with("std.") && !checker_self.selected_from(checker_self.current_module, t.mod_name, name) {
       // A std module's type is named with its module (`json.Json`).
+      return nil
+    }
+    if !checker_self.type_is_visible(name, checker_self.current_module, "") {
       return nil
     }
     return t
@@ -1303,8 +1309,11 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   }
   mod = checker_self.join_segs(segs, segs.size - 1)
   if checker_self.qualifier_ok(mod, checker_self.current_module) {
-    if t = checker_self.resolver.get_named_in(mod, segs[segs.size - 1]) {
-      return "${mod}.${segs[segs.size - 1]}"
+    tname = segs[segs.size - 1]
+    if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+      if t = checker_self.resolver.get_named_in(mod, tname) {
+        return "${mod}.${tname}"
+      }
     }
   }
   ""
@@ -1400,8 +1409,11 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
     if checker_self.qualifier_ok(mod, checker_self.current_module) {
-      if t = checker_self.resolver.get_named_in(mod, segs[segs.size - 1]), t.is_enum() || t.is_adt() {
-        return t
+      tname = segs[segs.size - 1]
+      if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+        if t = checker_self.resolver.get_named_in(mod, tname), t.is_enum() || t.is_adt() {
+          return t
+        }
       }
     }
   }
@@ -1425,8 +1437,11 @@ pub fn (checker_self: Checker) clayout_type_named(recv: Expr): Ty? {
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
     if checker_self.qualifier_ok(mod, checker_self.current_module) {
-      if t = checker_self.resolver.get_named_in(mod, segs[segs.size - 1]), t.is_clayout() {
-        return t
+      tname = segs[segs.size - 1]
+      if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+        if t = checker_self.resolver.get_named_in(mod, tname), t.is_clayout() {
+          return t
+        }
       }
     }
   }

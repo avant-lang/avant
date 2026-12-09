@@ -1321,9 +1321,23 @@ pub fn (checker_self: Checker) iface_args_of(idef: InterfaceDef, tn: TypeName): 
   args
 }
 
+pub fn (checker_self: Checker) find_interface_visible(tn: TypeName, from_mod: String): InterfaceDef? {
+  if tn.mod_name.size > 0 {
+    if checker_self.type_is_visible(tn.name, from_mod, tn.mod_name) {
+      return checker_self.resolver.find_interface_in(tn.mod_name, tn.name)
+    }
+    return nil
+  }
+  owner = checker_self.visible_type_mod(tn.name, from_mod, "")
+  if owner.size > 0 {
+    return checker_self.resolver.find_interface_in(owner, tn.name)
+  }
+  checker_self.resolver.find_interface(tn.name)
+}
+
 pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Location, mod_name: String, vis: Bool) {
   idef: InterfaceDef? = nil
-  if found = checker_self.resolver.find_interface(tn.name) {
+  if found = checker_self.find_interface_visible(tn, checker_self.current_module) {
     idef = found
   } else {
     checker_self.fail(tn.loc, "${tn.name} is not an interface")
@@ -1377,7 +1391,7 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
     return false
   }
   idef: InterfaceDef? = nil
-  if found = checker_self.resolver.find_interface(tn.name) {
+  if found = checker_self.find_interface_visible(tn, checker_self.current_module) {
     idef = found
   } else {
     checker_self.fail(loc, "${tn.name} is not an interface")
@@ -1522,6 +1536,10 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
       }
     }
     if method_hits == 0 && method_note.size == 0 && method.has_body {
+      if concrete.field_named(method.name).is_some() {
+        checker_self.witness_note = "${concrete.show()}.${method.name} is both a field and a method: rename one"
+        return 0
+      }
       checker_self.derive_iface_default(concrete, idef, method, arg_tys)
       method_hits = 1
     }
@@ -1674,7 +1692,7 @@ pub fn (checker_self: Checker) check_param_bounds_of(name: String, params: Array
     if b.iface.name == "Error" && b.iface.args.size == 0 {
       continue
     }
-    if checker_self.resolver.find_interface(b.iface.name).is_nil() {
+    if checker_self.find_interface_visible(b.iface, mod_name).is_nil() {
       checker_self.fail(b.iface.loc, "${b.iface.name} is not an interface: a bound names an interface or Error")
     }
   }

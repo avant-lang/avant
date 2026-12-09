@@ -698,7 +698,7 @@ pub class TypeResolver {
       }
       return ty_join(no_hasher(resolve_value_uninline(tn.args[0]), tn.args[0], "a JoinHandle"))
     }
-    if idef = find_interface(tn.name) {
+    if idef = find_interface_for(tn) {
       return reject_iface_value(tn, idef)
     }
     if tn.name == "Ptr" {
@@ -998,6 +998,39 @@ pub class TypeResolver {
     nil
   }
 
+  pub fn find_interface_in(mod_name: String, name: String): InterfaceDef? {
+    if p = self.program {
+      for idef in p.interfaces {
+        if idef.name == name && idef.mod_name == mod_name {
+          return idef
+        }
+      }
+    }
+    nil
+  }
+
+  pub fn find_interface_for(tn: TypeName): InterfaceDef? {
+    if tn.mod_name.size > 0 {
+      return find_interface_in(tn.mod_name, tn.name)
+    }
+    if self.scope_mod.size > 0 {
+      if own = find_interface_in(self.scope_mod, tn.name) {
+        return own
+      }
+      if concrete = get_named_in(self.scope_mod, tn.name), !concrete.is_iface() {
+        return nil
+      }
+      owners = seen_owners(tn.name, self.scope_mod)
+      if owners.size == 1 {
+        return find_interface_in(owners[0], tn.name)
+      }
+      if owners.size > 1 {
+        return nil
+      }
+    }
+    find_interface(tn.name)
+  }
+
   pub fn defines_type(name: String): Bool {
     if type_is_builtin(name) {
       return true
@@ -1272,13 +1305,13 @@ pub class TypeResolver {
       fail(tn.loc, "${tn.name} needs type arguments")
       return self.t_int
     }
-    if done = self.rec_aliases.get(key) {
-      return done
-    }
     at = self.alias_inflight.index_of(key) ?? -1
     if at >= 0 {
       last = self.alias_inflight.size - 1
       if at == last && self.in_container > self.alias_depth[last] {
+        if done = self.rec_aliases.get(key) {
+          return done
+        }
         shell = ty_rec_union(al.name, al.mod_name)
         self.rec_aliases[key] = shell
         return shell
@@ -1289,6 +1322,9 @@ pub class TypeResolver {
         fail(tn.loc, "type ${al.name} names itself outside an Array's element or a Hash's value: a recursive alias is a union holding itself there (type ${al.name} = Int | Array(${al.name})), or the recursion goes through a struct or class, whose field may hold a ${al.name}")
       }
       return self.t_int
+    }
+    if done = self.rec_aliases.get(key) {
+      return done
     }
     self.alias_inflight.push(key)
     self.alias_depth.push(self.in_container)
@@ -1589,6 +1625,7 @@ pub class TypeResolver {
         self.struct_inflight.push(key)
         fill_inst_fields(shell, fields)
         self.struct_inflight.pop()
+        check_value_cycle_ty(self, shell, tn.loc)
       } else {
         saved = self.save_inflight()
         self.struct_inflight = []
@@ -2051,8 +2088,83 @@ pub fn load_types(program: Program): TypeResolver {
       fill_clayout_fields(resolver, layout, ready)
     }
   }
+  check_value_cycles(program, resolver)
   seal_type_emits(program, resolver)
   resolver
+}
+
+fn value_cycle_dfs(resolver: TypeResolver, ty: Ty, color: Hash(String, Int), reported: Hash(String, Int), loc: Location): Bool {
+  if ty.is_struct() || ty.is_adt() {
+    key = resolver.type_key(ty.mod_name, ty.name)
+    state = color.get(key) ?? 0
+    if state == 2 {
+      return false
+    }
+    if state == 1 {
+      if reported.get(key).is_nil() {
+        reported[key] = 1
+        if ty.is_adt() {
+          resolver.fail(loc, "enum ${ty.name} has infinite size through a value cycle; wrap one recursive payload in an Array or class")
+        } else {
+          resolver.fail(loc, "struct ${ty.name} is infinite through a value cycle; break the cycle with a class or Array")
+        }
+      }
+      return true
+    }
+    color[key] = 1
+    found = false
+    if ty.is_struct() {
+      for f in ty.fields {
+        if value_cycle_dfs(resolver, f.ty, color, reported, loc) {
+          found = true
+        }
+      }
+    } else if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if value_cycle_dfs(resolver, pt, color, reported, loc) {
+            found = true
+          }
+        }
+      }
+    }
+    color[key] = 2
+    return found
+  }
+  if ty.is_union() && !ty.rec {
+    found = false
+    for m in ty.members {
+      if value_cycle_dfs(resolver, m, color, reported, loc) {
+        found = true
+      }
+    }
+    return found
+  }
+  if ty.is_carray() {
+    if inner = ty.inner {
+      return value_cycle_dfs(resolver, inner, color, reported, loc)
+    }
+  }
+  false
+}
+
+pub fn check_value_cycle_ty(resolver: TypeResolver, ty: Ty, loc: Location) {
+  color = Hash(String, Int).new()
+  reported = Hash(String, Int).new()
+  _ = value_cycle_dfs(resolver, ty, color, reported, loc)
+}
+
+pub fn check_value_cycles(program: Program, resolver: TypeResolver) {
+  color = Hash(String, Int).new()
+  reported = Hash(String, Int).new()
+  for sdef in program.structs {
+    if sdef.type_params.size > 0 {
+      continue
+    }
+    if ty = resolver.get_named_in(sdef.mod_name, sdef.name) {
+      _ = value_cycle_dfs(resolver, ty, color, reported, sdef.loc)
+    }
+  }
 }
 
 pub fn seal_type_emits(program: Program, resolver: TypeResolver) {
