@@ -513,14 +513,25 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
         mi = 0
         bad = false
         while mi < pty.members.size {
-          if pty.members[mi].is_fn() {
+          mty = pty.members[mi]
+          if mty.is_fn() {
             bad = true
+          } else if mty.is_opaque() || mty.is_clayout() {
+            checker_self.fail(cfun.params[k].loc, "C callback parameter cannot be ${mty.show()} by value")
+            return
+          } else if !checker_self.fun_union_ok(mty, cfun.params[k].loc) {
+            return
           }
           mi += 1
         }
         if r = pty.inner {
           if r.is_fn() {
             bad = true
+          } else if r.is_opaque() || r.is_clayout() {
+            checker_self.fail(cfun.params[k].loc, "C callback return cannot be ${r.show()} by value")
+            return
+          } else if !checker_self.fun_union_ok(r, cfun.params[k].loc) {
+            return
           }
         }
         if bad {

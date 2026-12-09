@@ -774,6 +774,11 @@ pub fn (checker_self: Checker) deep_shrinks_stmt(s: Stmt, cont: String): Bool {
   if v = s.value, checker_self.deep_shrinks_expr(v, cont) {
     return true
   }
+  for st in s.pre {
+    if checker_self.deep_shrinks_stmt(st, cont) {
+      return true
+    }
+  }
   for st in s.then_body {
     if checker_self.deep_shrinks_stmt(st, cont) {
       return true
@@ -918,8 +923,16 @@ pub fn (checker_self: Checker) deep_ivar_ok_rest(s: Stmt, ivar: String): Bool {
   if c = s.cond, !checker_self.deep_ivar_ok_expr(c, ivar) {
     return false
   }
+  if t = s.target, !checker_self.deep_ivar_ok_expr(t, ivar) {
+    return false
+  }
   if v = s.value, !checker_self.deep_ivar_ok_expr(v, ivar) {
     return false
+  }
+  for st in s.pre {
+    if !checker_self.deep_ivar_ok_stmt(st, ivar) {
+      return false
+    }
   }
   for st in s.then_body {
     if !checker_self.deep_ivar_ok_stmt(st, ivar) {
@@ -992,6 +1005,11 @@ pub fn (checker_self: Checker) deep_ivar_ok_expr(e: Expr, ivar: String): Bool {
   }
   for st in e.else_body {
     if !checker_self.deep_ivar_ok_stmt(st, ivar) {
+      return false
+    }
+  }
+  for part in e.parts {
+    if inner = part.expr, !checker_self.deep_ivar_ok_expr(inner, ivar) {
       return false
     }
   }
@@ -1864,6 +1882,11 @@ pub fn (checker_self: Checker) deep_ivar_inv_stmt(s: Stmt, ivar: String, assigne
 }
 
 pub fn (checker_self: Checker) deep_ivar_inv_rest(s: Stmt, ivar: String, assigned: Array(String)): Bool {
+  for st in s.pre {
+    if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+      return false
+    }
+  }
   for st in s.then_body {
     if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
       return false
@@ -1883,6 +1906,9 @@ pub fn (checker_self: Checker) deep_ivar_inv_rest(s: Stmt, ivar: String, assigne
     return false
   }
   if c = s.cond, !checker_self.deep_ivar_inv_expr(c, ivar, assigned) {
+    return false
+  }
+  if t = s.target, !checker_self.deep_ivar_inv_expr(t, ivar, assigned) {
     return false
   }
   if v = s.value, !checker_self.deep_ivar_inv_expr(v, ivar, assigned) {
@@ -1944,6 +1970,11 @@ pub fn (checker_self: Checker) deep_ivar_inv_expr(e: Expr, ivar: String, assigne
   }
   for st in e.else_body {
     if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+      return false
+    }
+  }
+  for part in e.parts {
+    if inner = part.expr, !checker_self.deep_ivar_inv_expr(inner, ivar, assigned) {
       return false
     }
   }

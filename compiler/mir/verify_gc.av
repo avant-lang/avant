@@ -575,12 +575,29 @@ fn mir_v14_slot_form(stmts: Array(MStmt), j: Int, h: Int): Bool {
   false
 }
 
+fn mir_v14_stores_nil(stmts: Array(MStmt), j: Int, h: Int): Bool {
+  k = j + 1
+  if k >= stmts.size {
+    return false
+  }
+  nx = stmts[k]
+  if nx.kind != msk_assign {
+    return false
+  }
+  if p = nx.place, p.local == h && !p.frame_local() {
+    if rv = nx.rv, rv.kind == mrk_use, a = rv.a, a.kind == mok_null {
+      return true
+    }
+  }
+  false
+}
+
 // The open set's transfer of one statement, in place.
 fn mir_v14_op_step(v: MVerifier, blk: MBlock, j: Int, op: Array(UInt64)) {
   st = blk.stmts[j]
   if st.kind == msk_barrier && st.args.size == 1 {
     h = mir_bare_local(st.args[0])
-    if h >= 0 && !mir_v14_slot_form(blk.stmts, j, h) {
+    if h >= 0 && !mir_v14_slot_form(blk.stmts, j, h) && !mir_v14_stores_nil(blk.stmts, j, h) {
       mir_bit_on(op, 0, h)
     }
   }

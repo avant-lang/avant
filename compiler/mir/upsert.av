@@ -120,6 +120,7 @@ class UpWalk {
   key: MOperand
   key_local: Int
   addr_taken: Array(Bool)
+  allow_trap: Bool
   // Blocks reached, blocks whose terminator a path passed, and the set
   // sites found (block, statement).
   seen: Array(Bool)
@@ -130,7 +131,7 @@ class UpWalk {
   steps: Int = 0
   ok: Bool = true
 
-  fn initialize(self.f, self.ts, self.start, self.set_name, self.key, self.addr_taken) {
+  fn initialize(self.f, self.ts, self.start, self.set_name, self.key, self.addr_taken, self.allow_trap) {
     self.key_local = up_local(key)
     self.seen = mir_bools(f.blocks.size, false)
     self.through = mir_bools(f.blocks.size, false)
@@ -175,9 +176,10 @@ class UpWalk {
           }
           return false
         }
-        // A noreturn trap ends the program (its block ends in
-        // unreachable); any other call stops the pass.
-        return up_direct(st) && st.callee.starts_with("avant_trap_")
+        // A noreturn trap ends the program in non-shared builds; when
+        // recovery is possible (spawn tasks / HTTP handlers), a trap can
+        // unwind while leaving a phantom 0 entry visible in a shared Hash.
+        return self.allow_trap && up_direct(st) && st.callee.starts_with("avant_trap_")
       }
       if st.kind == msk_assign {
         if p = st.place {
@@ -348,7 +350,7 @@ fn up_try(m: MModule, f: MFunc, b: Int, j: Int, preds: Array(Array(Int)), taken:
   if st.dest < 0 || st.dest == hl || st.dest == kl {
     return false
   }
-  w = UpWalk.new(f, m.types, b, up_set_name(st.callee), key, taken)
+  w = UpWalk.new(f, m.types, b, up_set_name(st.callee), key, taken, !m.shared)
   hs = mir_bools(f.locals.size, false)
   ks = mir_bools(f.locals.size, false)
   hs[hl] = true

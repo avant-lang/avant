@@ -89,6 +89,27 @@ pub fn mir_fresh_slot_form(stmts: Array(MStmt), j: Int, h: Int): Bool {
   false
 }
 
+// True when the statement immediately following barrier j is a store of
+// `const null` into a field of h. The LLVM emitter skips avant_barrier(h)
+// on null stores (unless proof logging is on), so a null-store barrier
+// does NOT open h for subsequent non-null stores.
+fn mir_fresh_stores_nil(stmts: Array(MStmt), j: Int, h: Int): Bool {
+  k = j + 1
+  if k >= stmts.size {
+    return false
+  }
+  nx = stmts[k]
+  if nx.kind != msk_assign {
+    return false
+  }
+  if p = nx.place, p.local == h && !p.frame_local() {
+    if rv = nx.rv, rv.kind == mrk_use, a = rv.a, a.kind == mok_null {
+      return true
+    }
+  }
+  false
+}
+
 // The open set through block b (in place), from its entry state. With
 // edit, removes the barriers on open holders and marks the stores they
 // preceded; returns the holders of the barriers it removed (`removed`).
@@ -126,7 +147,7 @@ fn mir_fresh_block(m: MModule, f: MFunc, b: Int, open: Array(UInt64), edit: Bool
         if edit {
           keep = false
         }
-      } else if !mir_fresh_slot_form(blk.stmts, j, h) {
+      } else if !mir_fresh_slot_form(blk.stmts, j, h) && !mir_fresh_stores_nil(blk.stmts, j, h) {
         mir_bit_on(open, 0, h)
       }
     } else {

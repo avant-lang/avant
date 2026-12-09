@@ -705,15 +705,19 @@ fn lv_increment(blk: MBlock, j: Int, v: Int): Int {
   lv_add_const(st, v)
 }
 
-// c when st is `_ = add[.chk] copy _v, const c` with c >= 1, else 0.
+// c when st is `_ = add.chk copy _v, const c` (c >= 1) or `_ = add copy _v, const i64 1`, else 0.
+// Wrapping `&+` on 32-bit integers or steps > 1 is excluded so induction variables cannot wrap negative.
 fn lv_add_const(st: MStmt, v: Int): Int {
   if st.kind != msk_assign {
     return 0
   }
   if r = st.rv {
     c: Array(Int) = [0]
-    if (r.kind == mrk_binary || r.kind == mrk_checked) && r.op == mop_add && lv_opt_local(r.a) == v && lv_small_const(r.b, c) && c[0] >= 1 {
+    if r.kind == mrk_checked && r.op == mop_add && lv_opt_local(r.a) == v && lv_small_const(r.b, c) && c[0] >= 1 {
       return c[0]
+    }
+    if r.kind == mrk_binary && r.op == mop_add && lv_opt_local(r.a) == v, b = r.b, b.kind == mok_int && b.ty == mt_int && b.ival.to_i() == 1 {
+      return 1
     }
   }
   0
@@ -2030,16 +2034,16 @@ fn lv_is_inc1(stmts: Array(MStmt), j: Int, v: Int): Int {
     return -1
   }
   r = st.rv ?? return -1
-  if (r.kind == mrk_binary || r.kind == mrk_checked) && r.op == mop_add {
-    if lv_opt_local(r.a) == v, b = r.b, b.kind == mok_int && b.ival.to_i() == 1 {
+  if (r.kind == mrk_checked || r.kind == mrk_binary) && r.op == mop_add {
+    if lv_opt_local(r.a) == v, b = r.b, b.kind == mok_int && b.ival.to_i() == 1 && (r.kind == mrk_checked || b.ty == mt_int) {
       return j
     }
   }
   if r.kind == mrk_use && j > 0 {
     t = lv_opt_local(r.a)
     if t >= 0 && t != v && mir_stmt_def(stmts[j - 1]) == t {
-      if pr = stmts[j - 1].rv, (pr.kind == mrk_binary || pr.kind == mrk_checked) && pr.op == mop_add {
-        if lv_opt_local(pr.a) == v, b = pr.b, b.kind == mok_int && b.ival.to_i() == 1 {
+      if pr = stmts[j - 1].rv, (pr.kind == mrk_checked || pr.kind == mrk_binary) && pr.op == mop_add {
+        if lv_opt_local(pr.a) == v, b = pr.b, b.kind == mok_int && b.ival.to_i() == 1 && (pr.kind == mrk_checked || b.ty == mt_int) {
           return j - 1
         }
       }

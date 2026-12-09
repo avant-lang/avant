@@ -926,6 +926,15 @@ pub fn ty_has_var(ty: Ty): Bool {
   false
 }
 
+fn mangle_ty_arg(ty: Ty): String {
+  s = mangle_ty(ty)
+  k = ty.kind
+  if k == tyk_union || k == tyk_array || k == tyk_ptr || k == tyk_join || k == tyk_hash || k == tyk_fn {
+    return "L_${s}_R"
+  }
+  s
+}
+
 pub fn mangle_ty(ty: Ty): String {
   if ty.c_scalar > 0 {
     return c_scalar_name(ty.c_scalar)
@@ -969,25 +978,25 @@ pub fn mangle_ty(ty: Ty): String {
   }
   if k == tyk_array {
     if e = ty.inner {
-      return "Array_${mangle_ty(e)}"
+      return "Array_${mangle_ty_arg(e)}"
     }
     return "Array"
   }
   if k == tyk_ptr {
     if e = ty.inner {
-      return "Ptr_${mangle_ty(e)}"
+      return "Ptr_${mangle_ty_arg(e)}"
     }
     return "Ptr"
   }
   if k == tyk_join {
     if e = ty.inner {
-      return "JoinHandle_${mangle_ty(e)}"
+      return "JoinHandle_${mangle_ty_arg(e)}"
     }
     return "JoinHandle"
   }
   if k == tyk_hash && ty.name == "Set" {
     if ke = ty.key {
-      return "Set_${mangle_ty(ke)}"
+      return "Set_${mangle_ty_arg(ke)}"
     }
     return "Set"
   }
@@ -996,11 +1005,11 @@ pub fn mangle_ty(ty: Ty): String {
     buf.push_str("Hash")
     if ke = ty.key {
       buf.push_str("_")
-      buf.push_str(mangle_ty(ke))
+      buf.push_str(mangle_ty_arg(ke))
     }
     if va = ty.val {
       buf.push_str("_")
-      buf.push_str(mangle_ty(va))
+      buf.push_str(mangle_ty_arg(va))
     }
     return buf.to_s()
   }
@@ -1023,11 +1032,11 @@ pub fn mangle_ty(ty: Ty): String {
     buf.push_str("Fn")
     for mem in ty.members {
       buf.push_str("_")
-      buf.push_str(mangle_ty(mem))
+      buf.push_str(mangle_ty_arg(mem))
     }
     buf.push_str("__")
     if r = ty.inner {
-      buf.push_str(mangle_ty(r))
+      buf.push_str(mangle_ty_arg(r))
     } else {
       buf.push_str("Void")
     }
