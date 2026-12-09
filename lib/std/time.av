@@ -101,8 +101,23 @@ pub struct Time {
   // gives); a time outside them is written with its year as it is
   // (`-0001-…`, `10000-…`), which RFC 3339 cannot hold.
   pub fn iso: String {
-    days = floor_div(sec, 86400)
-    rem = sec - days * 86400
+    s = sec
+    ns = nsec
+    if ns < 0 || ns >= 1000000000 {
+      extra = ns / 1000000000
+      ns = ns % 1000000000
+      if ns < 0 {
+        extra -= 1
+        ns += 1000000000
+      }
+      s += extra
+    }
+    days = s / 86400
+    rem = s % 86400
+    if rem < 0 {
+      days -= 1
+      rem += 86400
+    }
     out = Buf.new(32)
     civil(days, out)
     out.push_byte('T')
@@ -111,10 +126,10 @@ pub struct Time {
     pad(out, rem / 60 % 60, 2)
     out.push_byte(':')
     pad(out, rem % 60, 2)
-    if nsec != 0 {
+    if ns != 0 {
       out.push_byte('.')
       digit = 100000000
-      left = nsec
+      left = ns
       while left > 0 {
         out.push_byte('0' + left / digit)
         left = left % digit
@@ -174,16 +189,25 @@ pub fn from_unix(sec: Int): Time {
 
 // Constructs a Time from Unix milliseconds.
 pub fn from_unix_ms(ms: Int): Time {
-  s = floor_div(ms, 1000)
-  rem = ms - s * 1000
+  s = ms / 1000
+  rem = ms % 1000
+  if rem < 0 {
+    s -= 1
+    rem += 1000
+  }
   Time { sec: s, nsec: rem * 1000000 }
 }
 
 // The wall clock, now.
 pub fn now: Time {
   ns = time_os.avant_os_wall_ns()
-  s = floor_div(ns, 1000000000)
-  Time { sec: s, nsec: ns - s * 1000000000 }
+  s = ns / 1000000000
+  rem = ns % 1000000000
+  if rem < 0 {
+    s -= 1
+    rem += 1000000000
+  }
+  Time { sec: s, nsec: rem }
 }
 
 // Sleeps ms milliseconds (0 or more); other tasks run meanwhile.

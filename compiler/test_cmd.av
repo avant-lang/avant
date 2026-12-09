@@ -1362,8 +1362,8 @@ pub fn driver_test(args: Array(String)) {
   if given_limit = process.env("AVANT_TEST_FILE_LIMIT") {
     if given_limit.size > 0 {
       file_limit = parse_u(given_limit)
-      if file_limit < 0 {
-        test_fail("AVANT_TEST_FILE_LIMIT is a number of seconds (0: no limit)")
+      if file_limit < 0 || file_limit > 31536000 {
+        test_fail("AVANT_TEST_FILE_LIMIT is a number of seconds between 0 and 31536000 (0: no limit)")
       }
     }
   }
@@ -1421,8 +1421,8 @@ pub fn driver_test(args: Array(String)) {
         i += 1
       }
       file_limit = parse_u(lim_text)
-      if file_limit < 0 {
-        test_fail("--file-limit needs a number of seconds (0: no limit)")
+      if file_limit < 0 || file_limit > 31536000 {
+        test_fail("--file-limit needs a number of seconds between 0 and 31536000 (0: no limit)")
       }
     } else if arg == "--junit" {
       if i + 1 >= args.size {
@@ -1752,8 +1752,9 @@ pub fn driver_test(args: Array(String)) {
   host = TestHost.new(argv0, jobs)
   host.file_limit_s = file_limit
   if given_progress = process.env("AVANT_TEST_PROGRESS_S") {
-    if parse_u(given_progress) > 0 {
-      host.progress_s = parse_u(given_progress)
+    p_s = parse_u(given_progress)
+    if p_s > 0 {
+      host.progress_s = if p_s > 86400 { 86400 } else { p_s }
     }
   }
   host.coverage = coverage

@@ -380,17 +380,17 @@ typedef struct {
   Bind *b;
   RecInfo *rec;
   int ok;
-  int offset;
+  long long offset;
   int max_align;
   int nfields;
   char reason[160];
 } FieldState;
 
-static int align_up(int n, int a) {
+static long long align_up(long long n, int a) {
   if (a <= 1) {
     return n;
   }
-  return (n + a - 1) / a * a;
+  return (n + (long long)a - 1) / (long long)a * (long long)a;
 }
 
 static RecInfo *find_rec(Bind *b, CXType canon) {
@@ -1216,7 +1216,6 @@ static enum CXChildVisitResult visit_layout_field(CXCursor cursor, CXCursor pare
   int size = 0;
   int align = 1;
   long long bits;
-  int natural;
   (void)parent;
   if (!st->ok) {
     return CXChildVisit_Break;
@@ -1255,15 +1254,17 @@ static enum CXChildVisitResult visit_layout_field(CXCursor cursor, CXCursor pare
     clang_disposeString(spelling);
     return CXChildVisit_Break;
   }
-  natural = align_up(st->offset, align);
-  bits = clang_Type_getOffsetOf(clang_getCursorType(st->rec->decl), name);
-  if (bits < 0 || bits / 8 != natural) {
-    snprintf(st->reason, sizeof(st->reason), "layout does not match; skipped");
-    st->ok = 0;
-    clang_disposeString(spelling);
-    return CXChildVisit_Break;
+  {
+    long long natural_ll = align_up(st->offset, align);
+    bits = clang_Type_getOffsetOf(clang_getCursorType(st->rec->decl), name);
+    if (bits < 0 || bits / 8 != natural_ll || natural_ll > (long long)INT_MAX - (long long)size) {
+      snprintf(st->reason, sizeof(st->reason), "layout does not match; skipped");
+      st->ok = 0;
+      clang_disposeString(spelling);
+      return CXChildVisit_Break;
+    }
+    st->offset = natural_ll + (long long)size;
   }
-  st->offset = natural + size;
   if (align > st->max_align) {
     st->max_align = align;
   }
@@ -1312,13 +1313,16 @@ static void decide_rec(Bind *b, RecInfo *rec) {
     skip_rec(rec, "C layout needs a field; skipped");
     return;
   }
-  size = align_up(st.offset, st.max_align);
-  ty = clang_getCursorType(rec->decl);
-  csize = clang_Type_getSizeOf(ty);
-  calign = clang_Type_getAlignOf(ty);
-  if (csize != size || calign != st.max_align) {
-    skip_rec(rec, "layout does not match; skipped");
-    return;
+  {
+    long long size_ll = align_up(st.offset, st.max_align);
+    ty = clang_getCursorType(rec->decl);
+    csize = clang_Type_getSizeOf(ty);
+    calign = clang_Type_getAlignOf(ty);
+    if (size_ll > (long long)INT_MAX || csize != size_ll || calign != st.max_align) {
+      skip_rec(rec, "layout does not match; skipped");
+      return;
+    }
+    size = (int)size_ll;
   }
   rec->accepted = 1;
   rec->size = size;

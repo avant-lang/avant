@@ -1456,41 +1456,48 @@ static void ensure_pool(void) {
     AVANT_CHAOS_POINT(2);
     return;
   }
-  pool_started = 1;
   n = (long)avant_pool_size_fix();
   pool_bound = n;
   pool_limit = pool_thread_limit(n);
   pool_threads = n;
   pool_starting = n;
-  AVANT_CHAOS_POINT(2);
-  pthread_mutex_unlock(&pool_mu);
-  AVANT_CHAOS_POINT(2);
-  for (i = 0; i < n; i++) {
+  {
+    pthread_t th0;
+    int err0;
+    AVANT_CHAOS_POINT(14);
+    err0 = pthread_create(&th0, NULL, worker_main, NULL);
+    if (err0 != 0) {
+      pool_threads = 0;
+      pool_starting = 0;
+      AVANT_CHAOS_POINT(2);
+      pthread_mutex_unlock(&pool_mu);
+      {
+        char what[160];
+        snprintf(what, sizeof what, "cannot start a thread for the task pool: %s", strerror(err0));
+        avant_trap_text(what);
+      }
+    }
+    pool_started = 1;
+    AVANT_CHAOS_POINT(2);
+    pthread_mutex_unlock(&pool_mu);
+    AVANT_CHAOS_POINT(15);
+    pthread_detach(th0);
+  }
+  for (i = 1; i < n; i++) {
     pthread_t th;
     int err;
     AVANT_CHAOS_POINT(14);
     err = pthread_create(&th, NULL, worker_main, NULL);
     if (err != 0) {
-      /* The system starts no more threads now. With some started, the
-       * pool goes on with them (pool_kick tries again when it needs one);
-       * with none, no task could ever run: a trap. */
+      /* The system starts no more threads now. At least one worker is
+       * already started, so the pool goes on with what started. */
       AVANT_CHAOS_POINT(0);
       avant_gc_lock(&pool_mu);
       AVANT_CHAOS_POINT(1);
       pool_threads -= n - i;
       pool_starting -= n - i;
-      if (i == 0) {
-        /* Started again by the next spawn, if a trap recovered (an HTTP
-         * handler's request fails, the program goes on). */
-        pool_started = 0;
-      }
       AVANT_CHAOS_POINT(2);
       pthread_mutex_unlock(&pool_mu);
-      if (i == 0) {
-        char what[160];
-        snprintf(what, sizeof what, "cannot start a thread for the task pool: %s", strerror(err));
-        avant_trap_text(what);
-      }
       break;
     }
     AVANT_CHAOS_POINT(15);

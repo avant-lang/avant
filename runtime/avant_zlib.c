@@ -69,7 +69,10 @@ char *avant_zlib_compress(const char *s) {
   /* RC1: the text is a handle across the allocation. */
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &s);
-  avant_size_check((uint64_t)bound + 4, AVANT_SIZE_STRING);
+  if ((uint64_t)bound + 4 > (uint64_t)AVANT_SIZE_MAX) {
+    set_status(2);
+    return avant_str_empty();
+  }
   out = (char *)avant_alloc((uint64_t)bound + 5, AVANT_TYPE_BYTES);
   write_len((uint8_t *)out, n);
   rc = compress((Bytef *)(out + 4), &dest_len, (const Bytef *)(s ? s : ""), (uLong)n);
@@ -223,6 +226,16 @@ char *avant_zlib_uncompress(const char *s) {
   out = avant_str_alloc((uint64_t)orig);
   p = (const uint8_t *)s;
   if (orig == 0) {
+    uint8_t dummy = 0;
+    dest_len = 0;
+    rc = uncompress(&dummy, &dest_len, p + 4, (uLong)(n - 4));
+    if (rc == Z_MEM_ERROR) {
+      zlib_out_of_memory("uncompress");
+    }
+    if (rc != Z_OK || dest_len != 0) {
+      set_status(1);
+      return avant_str_empty();
+    }
     out[0] = 0;
     avant_str_tag(out);
     return out;
@@ -309,6 +322,16 @@ avant_int avant_zlib_uncompress_into(const char *s, void *buf) {
   }
   need = at + (int32_t)orig;
   if (orig == 0) {
+    uint8_t dummy = 0;
+    dest_len = 0;
+    rc = uncompress(&dummy, &dest_len, p + 4, (uLong)(n - 4));
+    if (rc == Z_MEM_ERROR) {
+      zlib_out_of_memory("uncompress");
+    }
+    if (rc != Z_OK || dest_len != 0) {
+      set_status(1);
+      return 1;
+    }
     return 0;
   }
   kind = claim_kind(orig, n - 4);
@@ -465,12 +488,22 @@ char *avant_zlib_gzip_uncompress(const char *s) {
       cap = ncap;
     }
     size_t avail = cap - made;
+    uInt out_chunk = avail > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)avail;
     zs.next_out = (Bytef *)(buf + made);
-    zs.avail_out = avail > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)avail;
+    zs.avail_out = out_chunk;
     rc = inflate(&zs, Z_NO_FLUSH);
-    made = (size_t)zs.total_out;
+    made += (size_t)(out_chunk - zs.avail_out);
     if (rc == Z_STREAM_END) {
-      break;
+      if (zs.avail_in == 0) {
+        break;
+      }
+      if (inflateReset(&zs) != Z_OK) {
+        free(buf);
+        inflateEnd(&zs);
+        set_status(1);
+        return avant_str_empty();
+      }
+      continue;
     }
     if (rc == Z_MEM_ERROR) {
       free(buf);

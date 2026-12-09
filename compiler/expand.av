@@ -437,6 +437,9 @@ pub class Expander {
       if r = e.right {
         out.right = fill_expr(r)
       }
+      for elem in e.elems {
+        out.elems.push(fill_expr(elem))
+      }
       return out
     }
     if k == ex_struct {
@@ -470,6 +473,7 @@ pub class Expander {
     }
     if k == ex_hash_new {
       out = Expr.new(ex_hash_new, e.loc)
+      out.ident = e.ident
       out.bare_name = e.bare_name
       if x = e.size_expr {
         out.size_expr = fill_expr(x)
@@ -830,6 +834,9 @@ pub class Expander {
       if r = e.right {
         collect_introduced_expr(r, into)
       }
+      for elem in e.elems {
+        collect_introduced_expr(elem, into)
+      }
       return
     }
     if k == ex_struct {
@@ -850,6 +857,12 @@ pub class Expander {
       }
       for fv in e.elems {
         collect_introduced_expr(fv, into)
+      }
+      return
+    }
+    if k == ex_hash_new {
+      if sz = e.size_expr {
+        collect_introduced_expr(sz, into)
       }
       return
     }
@@ -878,6 +891,11 @@ pub class Expander {
         for label in c.labels {
           if label.bind.size > 0 {
             into.push(label.bind)
+          }
+          for b in label.binds {
+            if b.size > 0 && b != "_" {
+              into.push(b)
+            }
           }
         }
         collect_introduced(c.body, into)
@@ -1067,6 +1085,9 @@ pub class Expander {
       if r = e.right {
         out.right = rename_expr(r, map)
       }
+      for elem in e.elems {
+        out.elems.push(rename_expr(elem, map))
+      }
       return out
     }
     if k == ex_struct {
@@ -1094,6 +1115,13 @@ pub class Expander {
       }
       for i, elem in e.elems {
         out.elems[i] = rename_expr(elem, map)
+      }
+      return out
+    }
+    if k == ex_hash_new {
+      out = clone_expr(e)
+      if sz = e.size_expr {
+        out.size_expr = rename_expr(sz, map)
       }
       return out
     }
@@ -1129,6 +1157,11 @@ pub class Expander {
         for label in arm.labels {
           if mapped = map.get(label.bind) {
             label.bind = mapped
+          }
+          for j in 0..label.binds.size {
+            if mapped = map.get(label.binds[j]) {
+              label.binds[j] = mapped
+            }
           }
         }
         arm.body = rename_stmt_list(arm.body, map)

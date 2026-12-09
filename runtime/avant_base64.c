@@ -138,6 +138,15 @@ static size_t decoded_len(const unsigned char *p, size_t n) {
   return out_n;
 }
 
+static int b64_std_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+  if (c >= 'a' && c <= 'z') return (int)(c - 'a') + 26;
+  if (c >= '0' && c <= '9') return (int)(c - '0') + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
 /* Decodes into out, which holds cap bytes. Returns 1 and sets *wrote on
  * success. Input whose length is not a multiple of four is invalid. */
 static int decode_write(char *out, size_t cap, const unsigned char *p, size_t n, size_t *wrote) {
@@ -154,6 +163,20 @@ static int decode_write(char *out, size_t cap, const unsigned char *p, size_t n,
   }
   if (base64_decode((const char *)p, n, out, &o, b64_flags()) != 1 || o > cap) {
     return 0;
+  }
+  /* RFC 4648 §3.5: reject non-zero trailing padding bits. */
+  if (p[n - 1] == '=') {
+    if (p[n - 2] == '=') {
+      int v = b64_std_val(p[n - 3]);
+      if (v < 0 || (v & 0x0F) != 0) {
+        return 0;
+      }
+    } else {
+      int v = b64_std_val(p[n - 2]);
+      if (v < 0 || (v & 0x03) != 0) {
+        return 0;
+      }
+    }
   }
   *wrote = o;
   return 1;

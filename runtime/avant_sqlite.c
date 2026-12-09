@@ -368,7 +368,7 @@ char *avant_sqlite_last_err(void) {
 }
 
 int32_t avant_sqlite_bind_parameter_index(void *stmt_ptr, const char *name) {
-  if (!stmt_ptr || !name) {
+  if (!stmt_ptr || !name || sqlite_has_nul(name)) {
     return 0;
   }
   return (int32_t)sqlite3_bind_parameter_index((sqlite3_stmt *)stmt_ptr, name);
