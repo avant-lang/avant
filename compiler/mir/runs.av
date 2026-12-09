@@ -238,6 +238,10 @@ fn rn_size(m: MModule, f: MFunc, blk: MBlock, j: Int, out: Array(Int)): Bool {
 fn rn_keeps(m: MModule, f: MFunc, st: MStmt, keep: Array(Bool)): Bool {
   if st.kind == msk_assign {
     if p = st.place, p.last_deref() >= 0 {
+      pty = f.locals[p.local].ty
+      if m.types.is_ptr(pty) || m.types.is_addr(pty) {
+        return false
+      }
       return !rn_writes_size(m.types, f, p)
     }
     return true

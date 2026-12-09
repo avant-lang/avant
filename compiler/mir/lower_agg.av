@@ -299,6 +299,10 @@ pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
   if l >= 0 {
     return l
   }
+  if lw.struct_busy(name) {
+    lw.refuse(loc, "recursive enum ${t.show()} has infinite value size; wrap the recursive payload in a class or Array")
+    return -1
+  }
   lw.lw_busy[name] = 1
   payloads: Array(Int) = []
   vnames = t.enum_names()

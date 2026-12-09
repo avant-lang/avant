@@ -527,6 +527,11 @@ pub fn (lw: MirLower) out_back(cell: Int, x: Expr, ck: Int, via_ty: Int, loc: Lo
     if ck > 0 {
       v = lw.from_c_scalar(v, ck)
     }
+    mi = lw.mutex_index(x.ident)
+    if mi >= 0 {
+      lw.store_place(lw.mutex_place(mi), ty, v)
+      return
+    }
     if lw.name_in_box(x.ident) {
       if mir_name_index(lw.lw_cl.caps, x.ident) < 0 {
         lw.ensure_box(x.ident, xt, loc)

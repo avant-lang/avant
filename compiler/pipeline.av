@@ -839,10 +839,17 @@ pub fn pkg_c_headers(unit: PkgCUnit): String {
   }
   for d in dirs {
     full = join_dir(unit.dir, d)
+    if fs_rt.avant_fs_path_inside(unit.dir, full) == 0 {
+      continue
+    }
     names = fs.walk(full) ?? []
     for n in names {
       if n.ends_with(".h") {
-        text = fs.read(join_dir(full, n)) ?? ""
+        hp = join_dir(full, n)
+        if fs_rt.avant_fs_path_inside(unit.dir, hp) == 0 {
+          continue
+        }
+        text = fs.read(hp) ?? ""
         b.push_str("${d}/${n} ${digest.sha256_hex(text.bytes)}\n")
       }
     }
@@ -920,10 +927,19 @@ pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
       key_text.push_str("pkg-cflag ${f}\n")
     }
     for inc in unit.include {
+      inc_path = join_dir(unit.dir, inc)
+      if fs_rt.avant_fs_path_inside(unit.dir, inc_path) == 0 {
+        diag_puts("package ${unit.name}: include path ${inc} escapes the package directory")
+        return false
+      }
       key_text.push_str("include ${inc}\n")
     }
     for src in unit.sources {
       full = join_dir(unit.dir, src)
+      if fs_rt.avant_fs_path_inside(unit.dir, full) == 0 {
+        diag_puts("package ${unit.name}: C source ${src} escapes the package directory")
+        return false
+      }
       if text = fs.read(full) {
         key_text.push_str("source ${src} ${digest.sha256_hex(text.bytes)}\n")
       } else {

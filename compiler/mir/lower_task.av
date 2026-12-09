@@ -839,6 +839,18 @@ pub fn (lw: MirLower) task_value_in(bl: Block, want: Ty): MOperand? {
     return nil
   }
   last = bl.body[bl.body.size - 1]
+  if last.kind == st_if && last.tail_value && !want.is_void() {
+    mty = lw.ty_at(want, last.loc, "a block's value")
+    if lw.failed() {
+      return nil
+    }
+    dest = lw.lw_b.temp(mty)
+    lw.lower_if_general(last, 1, dest, want)
+    if lw.failed() || !lw.open_now() {
+      return nil
+    }
+    return lw.lw_b.copy_local(dest)
+  }
   if x = last.expr, last.kind == st_expr {
     v = lw.lower_expr(x)
     if lw.failed() {

@@ -397,7 +397,11 @@ fn parse_u(s: String): Int {
     if c < 48 || c > 57 {
       return -1
     }
-    n = n * 10 + (c - 48)
+    d = c - 48
+    if n > (9223372036854775807 - d) / 10 {
+      return -1
+    }
+    n = n * 10 + d
   }
   n
 }
@@ -1301,7 +1305,8 @@ fn write_junit(path: String, files: Array(FileRun)) {
   // The level every test program was compiled at (the machine's highest):
   // a report says which code it tested (no double hyphen: XML comments
   // cannot hold one).
-  b.push_str("  <!-- avant test: the test programs compiled for cpu=${test_cpu()} -->\n")
+  cpu_safe = test_cpu().replace("--", "-").replace(">", "")
+  b.push_str("  <!-- avant test: the test programs compiled for cpu=${cpu_safe} -->\n")
   b.push_str(body.to_s())
   if fb_tests > 0 {
     b.push_str("  <testsuite name=\"avant test\" tests=\"${fb_tests}\" failures=\"${fb_bad}\" time=\"0.000\">\n")
@@ -1835,6 +1840,7 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
     cargs: Array(String) = [
       "AVANT_MUTATE_MAP=${map_path}",
       "AVANT_MUTATE_FILTER=${filter}",
+      "--",
       compiler,
       "compile",
       fr.abs,

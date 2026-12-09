@@ -554,10 +554,16 @@ pub fn (lw: MirLower) lower_adt_ctor(e: Expr, t: Ty): MOperand {
   vals: Array(MOperand) = []
   for j, arg in e.args {
     ft = lw.field_mty(ps[j], arg.loc)
-    vals.push(lw.lower_coerced(arg, ft, ps[j]))
+    v = lw.lower_coerced(arg, ft, ps[j])
     if lw.failed() {
       return b.c_i32(0)
     }
+    k = j + 1
+    while k < e.args.size {
+      v = lw.snap(v, e.args[k])
+      k += 1
+    }
+    vals.push(v)
   }
   lw.at(e.loc)
   tup = lw.tmp(tup_m, b.rv_struct(tup_l, vals))
