@@ -6169,7 +6169,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.70.0 `--release --cpu=v3` on 2026-12-08 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.71.0 `--release --cpu=v3` on 2026-12-09 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6177,18 +6177,18 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **80.621** | 25.6 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.90× | 2.13× |
-| C (GCC) | 143.231 | 23.0 MB | 1.78× | 0.90× | 1.76× |
-| Rust | 137.709 | 29.3 MB | 1.71× | 1.14× | 1.71× |
-| Crystal | 194.527 | 65.2 MB | 2.41× | 2.54× | 3.29× |
-| Go | 311.401 | 62.8 MB | 3.86× | 2.45× | 3.79× |
+| Avant | **80.941** | 25.7 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.90× | 1.76× |
+| C (GCC) | 143.231 | 23.0 MB | 1.77× | 0.90× | 1.86× |
+| Rust | 137.709 | 29.3 MB | 1.70× | 1.14× | 1.79× |
+| Crystal | 194.527 | 65.2 MB | 2.40× | 2.54× | 2.71× |
+| Go | 311.401 | 62.8 MB | 3.85× | 2.45× | 3.30× |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 350,349 | 3.8 MB | **4,130,928** | 4.2 MB |
+| Avant (`std.http`) | 351,017 | 3.8 MB | **4,149,705** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6201,7 +6201,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 77,831 | 4.9 MB |
+| Avant (`std.http`) | 79,105 | 4.9 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |

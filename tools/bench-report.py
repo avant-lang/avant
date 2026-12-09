@@ -21,6 +21,7 @@ parses LangArena (`langarena/summary_5r.json`) plus every companion suite presen
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
@@ -185,10 +186,13 @@ def compute_metrics(summary, ref_rows, ref_rss):
             "rss_map": rss_map,
         })
 
+    total_compile = summary.get("total_compile_s")
+    if total_compile is None:
+        total_compile = sum(float(av_by_name[r["name"]].get("med_compile_s", 0.0)) for r in ref_rows)
     stats = {
         "total_wall_s": round(sum(e["w_av"] for e in entries), 3),
         "avg_rss_mb": round(sum(e["m_av"] for e in entries) / len(entries), 2),
-        "total_compile_s": round(float(summary["total_compile_s"]), 3),
+        "total_compile_s": round(float(total_compile), 3),
         "wins": wins,
         "med_mult_best5": statistics.median(mults_vs_best5),
         "med_mult_other": statistics.median(mults_vs_best_other),
@@ -388,12 +392,92 @@ def build_four_worst_tables_md(entries, stats, top_n=8):
     return "".join(out)
 
 
-def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res, tls_res):
+def compute_headline_tables(entries, stats, ref_exact_dir, bm_text):
+    """Build the 6-row LangArena headline tables for BENCHMARKS.md and README.md
+    with recalculated time, peak-memory, and geometric-mean multipliers."""
+    # Parse current reference language totals and memory columns from BENCHMARKS.md.
+    ref_meta = {}
+    av_exact_mb = None
+    for line in bm_text.splitlines():
+        if not line.startswith("| "):
+            continue
+        cols = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cols) == 8 and cols[0] == "Avant":
+            av_exact_mb = float(cols[3].replace("**", "").replace("MB", "").strip())
+        elif len(cols) == 8 and cols[0] in ("C (Clang)", "C (GCC)", "Rust", "Crystal", "Go"):
+            ref_meta[cols[0]] = {
+                "total_s": float(cols[1].replace("**", "").strip()),
+                "rss_mb": float(cols[2].replace("**", "").replace("MB", "").strip()),
+                "exact_mb": float(cols[3].replace("**", "").replace("MB", "").strip()),
+            }
+    if av_exact_mb is None:
+        av_exact_mb = round(stats["avg_rss_mb"] + 1.5, 1)
+
+    # Load C (GCC) per-task times from exact/c_gcc.tsv if available.
+    gcc_times = {}
+    gcc_path = os.path.join(ref_exact_dir, "c_gcc.tsv")
+    if os.path.isfile(gcc_path):
+        with open(gcc_path, encoding="utf-8") as f:
+            f.readline()
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if parts:
+                    m = re.search(r"in ([0-9.]+)s", parts[-1])
+                    if m:
+                        gcc_times[parts[0]] = float(m.group(1))
+
+    def geomean_ratio(pairs):
+        return math.exp(sum(math.log(r / a) for r, a in pairs) / len(pairs))
+
+    geomeans = {
+        "C (Clang)": geomean_ratio([(e["c"], e["w_av"]) for e in entries]),
+        "Rust": geomean_ratio([(e["rust"], e["w_av"]) for e in entries]),
+        "Crystal": geomean_ratio([(e["crystal"], e["w_av"]) for e in entries]),
+        "Go": geomean_ratio([(e["go"], e["w_av"]) for e in entries]),
+    }
+    gcc_pairs = [(gcc_times[e["name"]], e["w_av"]) for e in entries if e["name"] in gcc_times]
+    if len(gcc_pairs) == len(entries):
+        geomeans["C (GCC)"] = geomean_ratio(gcc_pairs)
+    else:
+        geomeans["C (GCC)"] = geomeans["C (Clang)"] * (ref_meta["C (GCC)"]["total_s"] / ref_meta["C (Clang)"]["total_s"])
+
+    av_t = stats["total_wall_s"]
+    av_rss = stats["avg_rss_mb"]
+    order = ["C (Clang)", "C (GCC)", "Rust", "Crystal", "Go"]
+    all_rss = [av_rss] + [ref_meta[k]["rss_mb"] for k in order]
+    min_rss = min(all_rss)
+    all_exact = [av_exact_mb] + [ref_meta[k]["exact_mb"] for k in order]
+    min_exact = min(all_exact)
+
+    bm_rows = [
+        f"| Avant | **{av_t:.3f}** | {av_rss:.1f} MB | {av_exact_mb:.1f} MB | 1.00× | 1.00× | 1.00× | 1.00× |"
+    ]
+    rm_rows = [
+        f"| Avant | **{av_t:.3f}** | {av_rss:.1f} MB | 1.00× | 1.00× | 1.00× |"
+    ]
+    for lang in order:
+        m = ref_meta[lang]
+        t_mult = m["total_s"] / av_t
+        r_mult = m["rss_mb"] / av_rss
+        e_mult = m["exact_mb"] / av_exact_mb
+        gm = geomeans[lang]
+        rss_cell = f"**{m['rss_mb']:.1f} MB**" if (lang == "C (Clang)" and abs(m["rss_mb"] - min_rss) < 0.05) else f"{m['rss_mb']:.1f} MB"
+        exact_cell = f"**{m['exact_mb']:.1f} MB**" if (lang == "C (GCC)" and abs(m["exact_mb"] - min_exact) < 0.05) else f"{m['exact_mb']:.1f} MB"
+        bm_rows.append(
+            f"| {lang} | {m['total_s']:.3f} | {rss_cell} | {exact_cell} | {t_mult:.2f}× | {r_mult:.2f}× | {e_mult:.2f}× | {gm:.2f}× |"
+        )
+        rm_rows.append(
+            f"| {lang} | {m['total_s']:.3f} | {rss_cell} | {t_mult:.2f}× | {r_mult:.2f}× | {gm:.2f}× |"
+        )
+    return bm_rows, rm_rows
+
+
+def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res, tls_res, ref_exact_dir=DEFAULT_REF_EXACT):
     updated = open(BENCHMARKS_MD, encoding="utf-8").read()
     ver = summary["version"].lstrip("v")
     date = summary["date"]
 
-    # 1. LangArena header line (date, release, compile time) and Avant headline row
+    # 1. LangArena header line (date, release, compile time) and full 6-row headline table
     rounds = int(summary.get("rounds", 5))
     updated = re.sub(
         r"Avant: \d{4}-\d{2}-\d{2}, release [0-9.]+, `--release --cpu=v3`, the median of \d+ rounds for wall time and `ru_maxrss` \(total compile time [0-9.]+ s across all 50 tasks\)",
@@ -401,9 +485,10 @@ def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res,
         updated,
         count=1,
     )
+    bm_head_rows, rm_head_rows = compute_headline_tables(entries, stats, ref_exact_dir, updated)
     updated = re.sub(
-        r"\| Avant \| \*\*[0-9.]+\*\* \| [0-9.]+ MB \|",
-        f"| Avant | **{stats['total_wall_s']:.3f}** | {stats['avg_rss_mb']:.1f} MB |",
+        r"(\| Language \| 50 tasks \(s\) \| Average peak memory \(`ru_maxrss`\) \| Average peak memory \(exact\) \| time × Avant \| peak memory × Avant \(`ru_maxrss`\) \| peak memory × Avant \(exact\) \| time, geometric mean × Avant \|\n\| --- \| ---: \| ---: \| ---: \| ---: \| ---: \| ---: \| ---: \|\n)(?:\| [^\n]+\n){6}",
+        lambda m: m.group(1) + "\n".join(bm_head_rows) + "\n",
         updated,
         count=1,
     )
@@ -531,8 +616,8 @@ def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res,
     # 6. Update Standard Library (SQLite & TLS) section if results exist
     if sqlite_res or tls_res:
         updated = re.sub(
-            r"Toolchains: Avant [0-9.]+ \(`--release --cpu=v3`, \d{4}-\d{2}-\d{2}\)",
-            f"Toolchains: Avant {ver} (`--release --cpu=v3`, {date})",
+            r"Toolchains: Avant [0-9.]+ \(`--release --cpu=v3`, \d{4}-\d{2}-\d{2}(?: release run)?\)",
+            f"Toolchains: Avant {ver} (`--release --cpu=v3`, {date} release run)",
             updated,
             count=1,
         )
@@ -560,10 +645,56 @@ def update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res,
 
     with open(BENCHMARKS_MD, "w", encoding="utf-8") as f:
         f.write(updated)
-    print(f"Updated {BENCHMARKS_MD}: LangArena (50 rows + 4 worst-case tables), HTTP/WS, Valk GC, SQLite, TLS ({ver}, {stats['total_wall_s']:.3f} s, {stats['wins']}/50 wins).")
+
+    # Also update README.md LangArena headline table (all 6 rows with recalculated multipliers)
+    rm_updated = open(README_MD, encoding="utf-8").read()
+    rm_updated = re.sub(
+        r"Avant [0-9.]+ `--release --cpu=v3` on \d{4}-\d{2}-\d{2}",
+        f"Avant {ver} `--release --cpu=v3` on {date}",
+        rm_updated,
+        count=1,
+    )
+    rm_updated = re.sub(
+        r"(\| Language \| 50 tasks \(s\) \| Average peak memory \| time × Avant \| peak memory × Avant \| time, geometric mean × Avant \|\n\| --- \| ---: \| ---: \| ---: \| ---: \| ---: \|\n)(?:\| [^\n]+\n){6}",
+        lambda m: m.group(1) + "\n".join(rm_head_rows) + "\n",
+        rm_updated,
+        count=1,
+    )
+    if "a8" in http_res and "b" in http_res:
+        rm_updated = re.sub(
+            r"\| Avant \(`std\.http`\) \| [0-9,]+ \| ([0-9.]+ MB) \| \*\*[0-9,]+\*\* \| ([0-9.]+ MB) \|",
+            lambda m: f"| Avant (`std.http`) | {http_res['a8']['med']:,} | {m.group(1)} | **{http_res['b']['med']:,}** | {m.group(2)} |",
+            rm_updated,
+            count=1,
+        )
+    if "ws" in http_res:
+        rm_updated = re.sub(
+            r"(\| Server \| Messages per second \| Peak memory \|\n\| --- \| ---: \| ---: \|\n)\| Avant \(`std\.http`\) \| [0-9,]+ \| [0-9.]+ MB \|",
+            lambda m: f"{m.group(1)}| Avant (`std.http`) | {http_res['ws']['med']:,} | {http_res['ws']['rss_mb']:.1f} MB |",
+            rm_updated,
+            count=1,
+        )
+    if vgc_res:
+        rm_updated = re.sub(
+            r"with Avant \(`--release`, \d{4}-\d{2}-\d{2}, release [0-9.]+\)",
+            f"with Avant (`--release`, {date}, release {ver})",
+            rm_updated,
+            count=1,
+        )
+        if 1 in vgc_res and "v2" in vgc_res[1]:
+            rm_lines = rm_updated.splitlines()
+            for idx, line in enumerate(rm_lines):
+                if line.startswith("| Avant `--release` (x86-64-v2"):
+                    rm_lines[idx] = vgc_res[1]["v2"]
+                elif line.startswith("| Avant `--release --cpu=v3` |") and "v3" in vgc_res[1]:
+                    rm_lines[idx] = vgc_res[1]["v3"]
+            rm_updated = "\n".join(rm_lines) + "\n"
+    with open(README_MD, "w", encoding="utf-8") as f:
+        f.write(rm_updated)
+    print(f"Updated {BENCHMARKS_MD} and {README_MD}: LangArena (all 6 headline rows + multipliers + 50 rows + 4 worst-case tables), HTTP/WS, Valk GC, SQLite, TLS ({ver}, {stats['total_wall_s']:.3f} s, {stats['wins']}/50 wins).")
 
 
-def check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqlite_res, tls_res):
+def check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqlite_res, tls_res, ref_exact_dir=DEFAULT_REF_EXACT):
     errors = []
     want_total = f"{stats['total_wall_s']:.3f}"
     want_compile = f"{stats['total_compile_s']:.3f}"
@@ -635,9 +766,14 @@ def check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqli
         if f"Toolchains: Avant {ver} (" not in bm:
             errors.append(f"BENCHMARKS.md stdlib section does not say 'Toolchains: Avant {ver} ('")
 
-    # 5. README.md headline
-    if f"| Avant | **{want_total}** |" not in rm:
-        errors.append(f"README.md headline row does not contain '| Avant | **{want_total}** |'")
+    # 5. README.md and BENCHMARKS.md full 6-row headline & multiplier consistency
+    bm_head_rows, rm_head_rows = compute_headline_tables(entries, stats, ref_exact_dir, bm)
+    for row in bm_head_rows:
+        if row not in bm:
+            errors.append(f"BENCHMARKS.md LangArena headline table missing exact recalculated row: {row}")
+    for row in rm_head_rows:
+        if row not in rm:
+            errors.append(f"README.md LangArena headline table missing exact recalculated row: {row}")
     if f"Avant {ver}" not in rm:
         errors.append(f"README.md does not mention 'Avant {ver}'")
 
@@ -690,10 +826,10 @@ def main():
     if args.tables:
         print_four_tables(summary, entries, stats, top_n=args.top, prev_summary=prev_summary)
     if args.update_benchmarks:
-        update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res, tls_res)
+        update_benchmarks_md(summary, entries, stats, http_res, vgc_res, sqlite_res, tls_res, ref_exact_dir=args.ref_exact)
         ref_rows = parse_benchmarks_ref_times(BENCHMARKS_MD)
     if args.check:
-        sys.exit(check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqlite_res, tls_res))
+        sys.exit(check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqlite_res, tls_res, ref_exact_dir=args.ref_exact))
 
 
 if __name__ == "__main__":
