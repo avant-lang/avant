@@ -69,10 +69,10 @@ host-space | 400 | llhttp-lenient | GET / HTTP/1.1\r\nHost: a b\r\n\r\n
 host-empty | ok 25+0 keep | agree | GET / HTTP/1.1\r\nHost:\r\n\r\n
 host-folded | 400 | agree | GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n
 # Line endings and the request line.
-# bare-lf: RFC 9112 2.2: a recipient MAY take a bare LF as a line end; llhttp refuses it in its strict mode.
-bare-lf | ok 24+0 keep | choice | GET / HTTP/1.1\nHost: a\n\n
+# bare-lf: RFC 9112 2.2 strict CRLF; both Avant and llhttp refuse bare LF to prevent request smuggling.
+bare-lf | 400 | agree | GET / HTTP/1.1\nHost: a\n\n
 # bare-lf-mixed: the same, a bare LF among CRLFs.
-bare-lf-mixed | ok 46+5 keep | choice | POST / HTTP/1.1\r\nHost: a\nContent-Length: 5\r\n\r\nhello
+bare-lf-mixed | 400 | agree | POST / HTTP/1.1\r\nHost: a\nContent-Length: 5\r\n\r\nhello
 bare-cr | 400 | agree | GET / HTTP/1.1\rHost: a\r\n\r\n
 leading-crlf | ok 29+0 keep | agree | \r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
 # version-12: RFC 9110 2.5: a higher minor version is processed as the highest the recipient knows (1.1), so the connection stays open, as Avant reads it; llhttp refuses a minor version other than 0 and 1.

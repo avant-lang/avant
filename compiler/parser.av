@@ -2449,9 +2449,6 @@ pub class Parser {
 
   pub fn parse_if: Stmt {
     loc = expect(tk_if).loc
-    if !self.nest_enter(loc) {
-      return Stmt.new(st_expr, loc)
-    }
     self.skip_newlines()
     head = parse_cond_list(loc)
     bind = head.bind
@@ -2468,7 +2465,10 @@ pub class Parser {
       self.bump()
       self.skip_newlines()
       if self.current().kind == tk_if {
-        else_body.push(self.parse_if())
+        if self.nest_enter(self.current().loc) {
+          else_body.push(self.parse_if())
+          self.nest_leave()
+        }
       } else {
         if self.current().kind == tk_ident {
           // `else e { }`: the failure's name.
@@ -2478,7 +2478,6 @@ pub class Parser {
         else_body = self.parse_block()
       }
     }
-    self.nest_leave()
     s = Stmt.new(st_if, loc)
     s.else_bind = else_bind
     s.cond = cond
