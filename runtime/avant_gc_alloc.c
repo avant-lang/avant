@@ -1343,6 +1343,7 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
    * this one waits here or for the world lock (gc_lock: native). */
   gc_safepoint();
   gc_lock(&gc_heap.world);
+  shared = atomic_load_explicit(&g_avant_shared, memory_order_acquire) != 0;
   if (shared) {
     /* The thread's charge is settled before the policy reads the budget
      * and before its cursor may move to another hole. */
@@ -1350,6 +1351,7 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
     gc_fast_clear();
   }
   gc_maybe_collect();
+  shared = atomic_load_explicit(&g_avant_shared, memory_order_acquire) != 0;
   if (large) {
     /* One young budget: young large
      * bytes count in avant_nursery_held, so gc_maybe_collect above
