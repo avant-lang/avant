@@ -375,9 +375,28 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
    * the server answered 400 to the bytes found there). */
   avant_pin((void *)request);
   if (port == -1) {
+    /* Copy the GC-managed Unix socket path into C memory before entering
+     * the native window so a concurrent moving GC cannot relocate `host`. */
+    size_t hlen = avant_str_n(host);
+    char *hcopy = (char *)malloc(hlen + 1);
+    if (!hcopy) {
+      avant_unpin((void *)request);
+      us_timer_close(deadline);
+      us_socket_context_free(0, ctx);
+      us_loop_free(loop);
+      free(st->buf);
+      free(st);
+      set_status(4);
+      return avant_str_empty();
+    }
+    memcpy(hcopy, host, hlen);
+    hcopy[hlen] = '\0';
+    avant_task_run_give();
     avant_gc_native_begin();
-    sock = us_socket_context_connect_unix(0, ctx, host, 0, 0);
+    sock = us_socket_context_connect_unix(0, ctx, hcopy, 0, 0);
     avant_gc_native_end();
+    avant_task_run_take();
+    free(hcopy);
   } else {
     sock = http_connect_native(ctx, host, port);
   }

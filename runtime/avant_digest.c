@@ -464,7 +464,7 @@ char *avant_crypto_pbkdf2_hmac_sha256(const char *password, const char *salt, av
     crypto_wipe(kblock, sizeof(kblock));
     crypto_wipe(ipad, sizeof(ipad));
     crypto_wipe(opad, sizeof(opad));
-    return avant_str_empty();
+    avant_trap_text("out of memory in pbkdf2_hmac_sha256");
   }
   if (sn > 0) {
     memcpy(salt_blk, sp, sn);
