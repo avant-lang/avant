@@ -1,5 +1,22 @@
 # Avant Language changelog
 
+## 0.73.0 - 2026-12-09
+
+### Security
+
+* HTTP, WebSocket, regex, crypto, and bindgen hardening (`runtime/http/http_client.c`, `runtime/http/ws_client.c`, `lib/std/http.av`, `runtime/avant_re.c`, `runtime/avant_digest.c`, `tools/bind.c`): copied the GC-managed Unix socket path into C memory before entering `avant_gc_native_begin()` in `avant_http_fetch` (eliminating a moving-GC use-after-free in `http.request_unix`); charged `len + sizeof(WsClientMsg)` against `WS_CLIENT_INBOX_MAX` and failed/closed the socket on overflow in `ws_client.c` (blocking 0-byte-frame memory exhaustion); added `Transfer-Encoding` to `is_managed_header` in `lib/std/http.av`; threaded explicit pattern length (`avant_str_n`) through `avant_re.c` (eliminating embedded-NUL truncation and regex cache collisions); trapped on OOM in `avant_crypto_pbkdf2_hmac_sha256` instead of returning an empty key; and hardened `tools/bind.c` against `ConstantArray` integer overflow, negative libclang layout error codes, and header-filename newline injection.
+
+### Fixed
+
+* GC, finalizers, and task runtime (`runtime/avant_gc_collect.c`, `runtime/avant_gc_alloc.c`, `runtime/avant_task.c`): fixed a use-after-free / crash in `gc_finalizers_young_sweep()` for finalized young large objects (`h->flags & AVANT_FLAG_YOUNG` instead of `avant_is_young(f->obj)`); isolated finalizer callbacks inside `avant_task_recover_call` with `avant_task_cb_enter`/`avant_task_cb_leave` so trapping finalizers never leak `gc_fin_running` or abort unrelated tasks; rooted `arg` and `handle` across `ensure_pool()` in `avant_spawn_h()`; re-read `g_avant_shared` after safepoint, world-lock, and `gc_maybe_collect()` in `avant_alloc()`; and stopped on OOM in `avant_gc_finalizer_add()`.
+* Compiler, MIR, and LLVM soundness (`compiler/type.av`, `compiler/checker.av`, `compiler/checker/facts.av`, `compiler/checker/spawn.av`, `compiler/checker/register.av`, `compiler/expand.av`, `compiler/mir/fresh.av`, `compiler/mir/verify_gc.av`, `compiler/mir/loops.av`, `compiler/mir/lower_agg.av`, `compiler/mir/lower_arr.av`, `compiler/mir/lower_expr.av`, `compiler/mir/upsert.av`, `compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`): made `mangle_ty` injective for nested compound types (`mangle_ty_arg`), eliminating generic monomorphization collisions such as `Array(Int)?` vs. `Array(Int?)`; walked `e.parts`, `s.pre`, and `s.target` in bounds-check-elimination walkers; closed `const class` implicit-field immutability bypasses, `local_fn_escapes_expr` interpolation bypasses, `lam_assigns_name_expr` bare method calls, and `check_handle_classes` generic/nested-init gaps; fixed missing-return checks on tail `defer` and `break` inside `switch`/`??`; validated FFI C callback union/opaque/C-layout types; preserved `for_kind`/`step` and fixed hygiene/splices in `quote`; fixed a missing write barrier on mature objects after a `nil` field store (`h.a = nil; h.b = young`); linked lazy GC frames before `avant_blocking_begin` so live locals stay rooted across blocking FFI calls; rejected wrapping `&+` on 32-bit integers or steps > 1 in loop versioning; reloaded array buffers and re-checked bounds/freeze after evaluating the RHS in `arr[i].field op= rhs`; checked `const` arrays in compound index assignment; completed `mir_has_switch` expression traversal; and disabled speculative trap-path hash upsert in shared modules.
+* Expanded `tests/cases/test_security_hardening.av` with regression coverage for young large-object finalizers, trapping finalizer isolation, mature `nil`-then-`young` write barriers, generic mangling, compound struct-element and `const`-array assignments, interpolation bounds-check elimination, wrapping `&+` loop versioning, and embedded-NUL regex patterns (verified clean under ASan+LSan, UBSan, TSan, `AVANT_GC_VERIFY=1`, and `AVANT_GC_STRESS=1`).
+
+### Changed
+
+* Performance verification: a 50-task LangArena verification run confirmed parity with v0.71.0 (80.715 s vs. 80.941 s, -0.28%, geometric mean 0.9955×, peak RSS +0.09%, 0 checksum failures); published full multi-suite benchmark tables in `README.md` and `BENCHMARKS.md` remain at the v0.71.0 full release run.
+* The compiler is built from v0.72.0.
+
 ## 0.72.0 - 2026-12-09
 
 ### Security
