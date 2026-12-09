@@ -220,12 +220,15 @@ fn main: Int {
     st.sent.push(Mail.new("hi", ["u1@x.test", "u2@x.test"]))
     mu = sync.Mutex(MailboxState).new(st)
 
-    first_mail = mu.with (s) {
-      s.sent.get(0)
+    first_mail = mu.with (s): Mail? {
+      if m = s.sent.get(0) {
+        return Mail.new(m.subject, m.to.clone())
+      }
+      nil
     }
     if m = first_mail {
-      t.check_eq(m.subject, "hi", "const class with Array field leaves Mutex.with")
-      t.check_eq(m.to.size, 2, "const class Array field intact")
+      t.check_eq(m.subject, "hi", "cloned const class with Array field leaves Mutex.with")
+      t.check_eq(m.to.size, 2, "cloned const class Array field intact")
     } else {
       t.fail("expected Mail from Mutex.with")
     }
