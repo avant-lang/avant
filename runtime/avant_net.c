@@ -76,7 +76,7 @@ static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t s
     }
     return 0;
   }
-  if (timeout_ms <= 0 || errno != EINPROGRESS) {
+  if (errno != EINPROGRESS && errno != EINTR) {
     int saved = errno;
     if (timeout_ms > 0) {
       (void)fcntl(fd, F_SETFL, flags);
@@ -84,17 +84,25 @@ static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t s
     errno = saved;
     return -1;
   }
+  if (timeout_ms <= 0 && errno == EINPROGRESS) {
+    int saved = errno;
+    errno = saved;
+    return -1;
+  }
   struct pollfd pfd;
   pfd.fd = fd;
   pfd.events = POLLOUT;
   pfd.revents = 0;
+  int poll_ms = timeout_ms > 0 ? (int)(timeout_ms > 2147483647 ? 2147483647 : timeout_ms) : -1;
   int prc;
   do {
-    prc = poll(&pfd, 1, (int)(timeout_ms > 2147483647 ? 2147483647 : timeout_ms));
+    prc = poll(&pfd, 1, poll_ms);
   } while (prc < 0 && errno == EINTR);
   if (prc <= 0) {
     int saved = (prc == 0) ? ETIMEDOUT : errno;
-    (void)fcntl(fd, F_SETFL, flags);
+    if (timeout_ms > 0) {
+      (void)fcntl(fd, F_SETFL, flags);
+    }
     errno = saved;
     return -1;
   }
@@ -102,11 +110,15 @@ static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t s
   socklen_t len = sizeof(so_err);
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0) {
     int saved = errno;
-    (void)fcntl(fd, F_SETFL, flags);
+    if (timeout_ms > 0) {
+      (void)fcntl(fd, F_SETFL, flags);
+    }
     errno = saved;
     return -1;
   }
-  (void)fcntl(fd, F_SETFL, flags);
+  if (timeout_ms > 0) {
+    (void)fcntl(fd, F_SETFL, flags);
+  }
   if (so_err != 0) {
     errno = so_err;
     return -1;
@@ -140,7 +152,7 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
   }
   size_t hlen = 0;
   const char *hp = avant_str_bytes(host, &hlen);
-  if (hlen == 0 || hlen >= 256) {
+  if (hlen == 0 || hlen >= 256 || memchr(hp, 0, hlen) != NULL) {
     net_set_err("invalid host");
     g_net_status = -1;
     return NULL;
@@ -206,7 +218,7 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
   size_t plen = 0;
   const char *pp = path ? avant_str_bytes(path, &plen) : NULL;
   struct sockaddr_un addr;
-  if (!pp || plen == 0 || plen >= sizeof(addr.sun_path)) {
+  if (!pp || plen == 0 || plen >= sizeof(addr.sun_path) || memchr(pp, 0, plen) != NULL) {
     net_set_err("invalid unix socket path");
     g_net_status = -1;
     return NULL;
@@ -255,7 +267,7 @@ void *avant_net_tcp_listen(const char *host, int64_t port) {
   }
   size_t hlen = 0;
   const char *hp = avant_str_bytes(host, &hlen);
-  if (hlen >= 256) {
+  if (hlen >= 256 || (hlen > 0 && memchr(hp, 0, hlen) != NULL)) {
     net_set_err("invalid host");
     g_net_status = -1;
     return NULL;

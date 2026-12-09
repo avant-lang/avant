@@ -28,6 +28,15 @@ static char **g_argv;
 static int g_argv_set;
 static void *g_argv_arr;
 
+static int io_has_nul(const char *s) {
+  if (!s) {
+    return 0;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(s, &n);
+  return p && n > 0 && memchr(p, 0, n) != NULL;
+}
+
 /* gc-lint: holds nothing (every caller passes C memory: argv, file and
  * environment text, directory names, paths). */
 static char *dup_bytes(const char *s, size_t n) {
@@ -318,6 +327,10 @@ static char *read_all(FILE *f, size_t *np) {
 char *avant_sys_read(const char *path) {
   size_t n = 0;
   char *raw = NULL;
+  if (io_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   char *cpath = strdup(path ? path : "");
   if (!cpath) {
     g_sys_errno = ENOMEM;
@@ -360,6 +373,10 @@ avant_int avant_sys_write(const char *path, const char *body) {
    * EFBIG, never a wrapped count. */
   if (n > (size_t)AVANT_SIZE_MAX) {
     g_sys_errno = EFBIG;
+    return -1;
+  }
+  if (io_has_nul(path)) {
+    g_sys_errno = EINVAL;
     return -1;
   }
   char *cpath = strdup(path ? path : "");
@@ -738,17 +755,24 @@ static char **build_argv(const char *path, void *args) {
   }
   char **argv = (char **)calloc((size_t)extra_n + 2, sizeof(char *));
   if (!argv) {
+    errno = ENOMEM;
     return NULL;
   }
   argv[0] = cstr_dup(path);
   if (!argv[0]) {
     free(argv);
+    errno = ENOMEM;
     return NULL;
   }
   for (i = 0; i < extra_n; i++) {
     /* An element is an Avant String (a view's bytes are its base's). */
     size_t n = 0;
     const char *s = avant_str_bytes(extra_buf ? extra_buf[i] : NULL, &n);
+    if (n > 0 && memchr(s, 0, n) != NULL) {
+      free_argv(argv);
+      errno = EINVAL;
+      return NULL;
+    }
     argv[i + 1] = (char *)malloc(n + 1);
     if (argv[i + 1]) {
       memcpy(argv[i + 1], s, n);
@@ -756,6 +780,7 @@ static char **build_argv(const char *path, void *args) {
     }
     if (!argv[i + 1]) {
       free_argv(argv);
+      errno = ENOMEM;
       return NULL;
     }
   }
@@ -777,15 +802,26 @@ static void child_fail(int errfd, int32_t stage) {
 }
 
 static void child_redirect(const char *file, int fd_a, int fd_b, int errfd) {
-  int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  int fd;
+  do {
+    fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
     child_fail(errfd, 1);
   }
-  if (dup2(fd, fd_a) < 0) {
+  while (dup2(fd, fd_a) < 0) {
+    if (errno == EINTR) {
+      continue;
+    }
     child_fail(errfd, 1);
   }
-  if (fd_b >= 0 && dup2(fd, fd_b) < 0) {
-    child_fail(errfd, 1);
+  if (fd_b >= 0) {
+    while (dup2(fd, fd_b) < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      child_fail(errfd, 1);
+    }
   }
   if (fd > STDERR_FILENO) {
     close(fd);
@@ -1060,7 +1096,7 @@ static char **compose_env(char **envs) {
   for (j = 1; j <= m; j++) {
     int later = 0;
     size_t q;
-    if (!strchr(envs[j], '=')) {
+    if (!strchr(envs[j], '=') || envs[j][0] == '=') {
       continue;
     }
     for (q = j + 1; q <= m && !later; q++) {
@@ -1096,7 +1132,7 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   pid_t pid;
   int st = 0;
   sigset_t mask;
-  if (!path) {
+  if (!path || io_has_nul(path) || io_has_nul(out_path) || io_has_nul(err_path)) {
     return 1;
   }
   argv = build_argv(path, args);
@@ -1174,9 +1210,13 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   int e;
   g_sys_errno = 0;
   g_sys_signal = 0;
+  if (io_has_nul(path) || io_has_nul(out_path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   argv = build_argv(path ? path : "", args);
   if (!argv) {
-    g_sys_errno = ENOMEM;
+    g_sys_errno = errno ? errno : ENOMEM;
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0) {
@@ -1271,7 +1311,7 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
   pid_t pid;
   int32_t n;
   sigset_t mask;
-  if (!path || g_njobs >= JOB_MAX) {
+  if (!path || io_has_nul(path) || io_has_nul(out_path) || g_njobs >= JOB_MAX) {
     return -1;
   }
   argv = build_argv(path, args);
@@ -1677,6 +1717,9 @@ avant_int avant_fs_unlink(const char *path) {
   if (!path || !path[0]) {
     return 0;
   }
+  if (io_has_nul(path)) {
+    return 1;
+  }
   if (unlink(path) == 0 || errno == ENOENT) {
     return 0;
   }
@@ -1688,7 +1731,7 @@ avant_int avant_fs_unlink(const char *path) {
 avant_int avant_fs_chmod_x(const char *path) {
   struct stat st;
   mode_t add = 0;
-  if (!path || stat(path, &st) != 0) {
+  if (!path || io_has_nul(path) || stat(path, &st) != 0) {
     return 1;
   }
   if (st.st_mode & S_IRUSR) {
@@ -1709,7 +1752,7 @@ avant_int avant_fs_mkdir_p(const char *path) {
   size_t n;
   size_t i;
   struct stat st;
-  if (!path || !path[0]) {
+  if (!path || !path[0] || io_has_nul(path)) {
     return 1;
   }
   n = strlen(path);
@@ -1745,7 +1788,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   size_t n;
   int bad = 0;
   int out_fd;
-  if (!src || !dst || snprintf(tmp, sizeof tmp, "%s.part-XXXXXX", dst) >= (int)sizeof tmp) {
+  if (!src || !dst || io_has_nul(src) || io_has_nul(dst) || snprintf(tmp, sizeof tmp, "%s.part-XXXXXX", dst) >= (int)sizeof tmp) {
     return 1;
   }
   if (stat(src, &st) != 0) {
@@ -1779,14 +1822,24 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   AVANT_GC_ROOT(0, &dst);
   avant_task_run_give();
   avant_gc_native_begin();
-  while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
-    if (fwrite(buf, 1, n, out) != n) {
-      bad = 1;
-      break;
+  for (;;) {
+    errno = 0;
+    n = fread(buf, 1, sizeof buf, in);
+    if (n > 0) {
+      if (write_all(out, buf, n) != 0) {
+        bad = 1;
+        break;
+      }
+      continue;
     }
-  }
-  if (ferror(in)) {
-    bad = 1;
+    if (ferror(in)) {
+      if (errno == EINTR) {
+        clearerr(in);
+        continue;
+      }
+      bad = 1;
+    }
+    break;
   }
   fclose(in);
   if (fclose(out) != 0) {
@@ -1807,7 +1860,7 @@ avant_int avant_fs_path_inside(const char *root, const char *path) {
   char rbuf[4096];
   char pbuf[4096];
   size_t rlen;
-  if (!root || !path) {
+  if (!root || !path || io_has_nul(root) || io_has_nul(path)) {
     return 0;
   }
   if (!realpath(root, rbuf) || !realpath(path, pbuf)) {
@@ -1830,7 +1883,7 @@ char *avant_file_identity(const char *path) {
   struct stat st;
   char buf[160];
   int n;
-  if (!path || stat(path, &st) != 0) {
+  if (!path || io_has_nul(path) || stat(path, &st) != 0) {
     return dup_bytes("", 0);
   }
   n = snprintf(buf, sizeof buf, "%llu:%llu:%lld:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (long long)st.st_size, (long long)st.st_ctim.tv_sec, (long)st.st_ctim.tv_nsec);
@@ -1843,7 +1896,7 @@ char *avant_file_identity(const char *path) {
 /* Sets an environment variable for this process and the children it
  * starts. Internal plumbing (the probe cache), no prelude name. */
 void avant_env_set(const char *name, const char *value) {
-  if (name && name[0] && value) {
+  if (name && name[0] && value && !io_has_nul(name) && !io_has_nul(value) && !strchr(name, '=')) {
     AVANT_GC_SCOPE(2);
     AVANT_GC_ROOT(0, &name);
     AVANT_GC_ROOT(1, &value);
@@ -1871,7 +1924,7 @@ char *avant_env_get(const char *name, int32_t *ok) {
   if (ok) {
     *ok = 0;
   }
-  if (!name) {
+  if (!name || io_has_nul(name)) {
     return NULL;
   }
   AVANT_GC_SCOPE(1);
@@ -1901,7 +1954,7 @@ char *avant_env_get(const char *name, int32_t *ok) {
 
 /* gc-lint: holds nothing (the flat copy is its first call; only it is read after). */
 int32_t avant_file_exists(const char *path) {
-  if (!path) {
+  if (!path || io_has_nul(path)) {
     return 0;
   }
   /* A terminated path: a view's bytes are copied first (it allocates;
@@ -2012,6 +2065,10 @@ static void *names_array(char **names, int32_t n) {
 void *avant_sys_list(const char *path) {
   char **names;
   int32_t n;
+  if (io_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   int err = list_names(path ? path : "", &names, &n);
   g_sys_errno = err;
   if (err) {
@@ -2132,6 +2189,9 @@ avant_int avant_fs_remove_tree(const char *path) {
   int fd;
   if (!path || !path[0]) {
     return 0;
+  }
+  if (io_has_nul(path)) {
+    return 1;
   }
   if (unlink(path) == 0 || errno == ENOENT) {
     return 0;

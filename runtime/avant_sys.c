@@ -44,6 +44,15 @@ void avant_io_start_done(int32_t pid, const sigset_t *old);
 static _Thread_local int32_t g_sys_errno;
 static _Thread_local int32_t g_sys_signal;
 
+static int sys_has_nul(const char *s) {
+  if (!s) {
+    return 0;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(s, &n);
+  return p && n > 0 && memchr(p, 0, n) != NULL;
+}
+
 avant_int avant_sys_more_errno(void) {
   return g_sys_errno;
 }
@@ -84,8 +93,15 @@ char *avant_sys_read_line(avant_int handle) {
   }
   avant_task_run_give();
   avant_gc_native_begin();
-  errno = 0;
-  n = getline(&g_line, &g_line_cap, f);
+  for (;;) {
+    errno = 0;
+    n = getline(&g_line, &g_line_cap, f);
+    if (n < 0 && ferror(f) && errno == EINTR) {
+      clearerr(f);
+      continue;
+    }
+    break;
+  }
   e = n < 0 && ferror(f) ? (errno ? errno : EIO) : 0;
   avant_gc_native_end();
   avant_task_run_take();
@@ -110,6 +126,10 @@ char *avant_sys_read_line(avant_int handle) {
 /* file_open: the reader of a file (a directory is EISDIR), or 0 with
  * avant_sys_more_errno() telling why. */
 avant_int avant_sys_open(const char *path) {
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return 0;
+  }
   /* The open is native, the task's run given back (a FIFO's open waits
    * for its writer): the path is copied into C memory first. */
   char *cpath = strdup(path ? path : "");
@@ -147,6 +167,10 @@ void avant_sys_close(avant_int handle) {
  * 0: does not exist (ENOENT/ENOTDIR); -1: stat failed (g_sys_errno set). */
 avant_int avant_sys_is_dir(const char *path) {
   struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (!path || path[0] == '\0') {
     g_sys_errno = ENOENT;
     return 0;
@@ -169,6 +193,10 @@ avant_int avant_sys_make_dir(const char *path) {
   size_t n;
   size_t i;
   struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   n = path ? strlen(path) : 0;
   if (n == 0) {
     g_sys_errno = ENOENT;
@@ -204,6 +232,10 @@ avant_int avant_sys_make_dir(const char *path) {
 
 /* A file (or a link) removed; a directory is EISDIR. */
 avant_int avant_sys_delete(const char *path) {
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (unlink(path ? path : "") != 0) {
     g_sys_errno = errno;
     return -1;
@@ -241,6 +273,10 @@ avant_int avant_sys_env_set(const char *name, const char *value) {
 
 /* std.fs's rename: from moved to to, replacing a file there (rename(2)). */
 avant_int avant_sys_rename(const char *from, const char *to) {
+  if (sys_has_nul(from) || sys_has_nul(to)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (rename(from ? from : "", to ? to : "") != 0) {
     g_sys_errno = errno;
     return -1;
@@ -267,6 +303,10 @@ avant_int avant_sys_append(const char *path, const char *body) {
    * to read): the path is copied and the body pinned first, as
    * avant_sys_write does. */
   {
+    if (sys_has_nul(path)) {
+      g_sys_errno = EINVAL;
+      return -1;
+    }
     char *cpath = strdup(path ? path : "");
     int e = 0;
     int bad = 0;
@@ -308,6 +348,10 @@ avant_int avant_sys_append(const char *path, const char *body) {
 /* The size in bytes of what path names, or -1. */
 avant_int avant_sys_size(const char *path) {
   struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (stat(path ? path : "", &st) != 0) {
     g_sys_errno = errno;
     return -1;
@@ -412,6 +456,10 @@ void *avant_sys_walk(const char *path) {
   WalkList w = {NULL, 0, 0};
   int err;
   int32_t i;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   /* The walk is native: the path is copied out of the heap first. */
   char *root = strdup(path ? path : "");
   if (!root) {
@@ -465,7 +513,10 @@ static void child_move(int fd, int target, int errfd) {
     }
     return;
   }
-  if (dup2(fd, target) < 0) {
+  while (dup2(fd, target) < 0) {
+    if (errno == EINTR) {
+      continue;
+    }
     avant_io_child_fail(errfd, 2);
   }
 }
@@ -551,10 +602,16 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     }
     memcpy(in_c, input, in_n);
   }
+  if (sys_has_nul(path)) {
+    free(in_c);
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   argv = avant_io_build_argv(path ? path : "", args);
   if (!argv) {
+    int e = errno;
     free(in_c);
-    g_sys_errno = ENOMEM;
+    g_sys_errno = e ? e : ENOMEM;
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0 || pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0) {

@@ -295,6 +295,15 @@ static int64_t http_container_memory(void) {
   return best;
 }
 
+static int http_str_has_nul(const char *s) {
+  if (!s) {
+    return 0;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(s, &n);
+  return p && n > 0 && memchr(p, 0, n) != NULL;
+}
+
 /* `loops` <= 0 means the runtime's chosen thread count. */
 void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
                         avant_int loops, avant_int max_message) {
@@ -304,7 +313,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
   set_status(0);
   /* A port is 0..65535 and the limits and loop count C ints: anything else
    * fails like a port that cannot be bound. */
-  if (port < 0 || port > 65535 || loops > 4096 || max_body > INT32_MAX || max_message > INT32_MAX) {
+  if (http_str_has_nul(host) || port < 0 || port > 65535 || loops > 4096 || max_body > INT32_MAX || max_message > INT32_MAX) {
     set_status(1);
     return NULL;
   }
@@ -365,7 +374,7 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
                              avant_int max_message) {
   AvantHttpServer *srv;
   set_status(0);
-  if (!path || !path[0] || max_body > INT32_MAX || max_message > INT32_MAX) {
+  if (!path || !path[0] || http_str_has_nul(path) || max_body > INT32_MAX || max_message > INT32_MAX) {
     set_status(1);
     return NULL;
   }
@@ -412,6 +421,9 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
 }
 
 static volatile sig_atomic_t g_prefork_stop = 0;
+static struct sigaction g_prefork_old_term;
+static struct sigaction g_prefork_old_int;
+static int g_prefork_armed = 0;
 
 static void prefork_sig_handler(int sig) {
   (void)sig;
@@ -425,8 +437,23 @@ void avant_http_prefork_arm_signals(void) {
   sa.sa_handler = prefork_sig_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0; /* no SA_RESTART so waitpid wakes on SIGTERM/SIGINT */
-  sigaction(SIGTERM, &sa, NULL);
-  sigaction(SIGINT, &sa, NULL);
+  if (!g_prefork_armed) {
+    sigaction(SIGTERM, &sa, &g_prefork_old_term);
+    sigaction(SIGINT, &sa, &g_prefork_old_int);
+    g_prefork_armed = 1;
+  } else {
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+  }
+}
+
+void avant_http_prefork_disarm_signals(void) {
+  if (g_prefork_armed) {
+    sigaction(SIGTERM, &g_prefork_old_term, NULL);
+    sigaction(SIGINT, &g_prefork_old_int, NULL);
+    g_prefork_armed = 0;
+  }
+  g_prefork_stop = 0;
 }
 
 avant_int avant_http_prefork_stopped(void) {
@@ -440,6 +467,7 @@ avant_int avant_http_fork_worker(void) {
   if (p == 0) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
+    g_prefork_armed = 0;
     g_prefork_stop = 0;
   }
   return (avant_int)p;
@@ -461,6 +489,9 @@ avant_int avant_http_wait_any(int32_t *out_status) {
       *out_status = 0;
     }
   }
+  if (p < 0) {
+    return errno == EINTR ? -1 : -2;
+  }
   return (avant_int)p;
 }
 
@@ -477,7 +508,10 @@ void avant_http_exit_worker(avant_int code) {
 
 avant_int avant_http_wait_any_nowait(int32_t *out_status) {
   int st = 0;
-  pid_t p = waitpid(-1, &st, WNOHANG);
+  pid_t p;
+  do {
+    p = waitpid(-1, &st, WNOHANG);
+  } while (p < 0 && errno == EINTR);
   if (out_status) {
     if (p > 0) {
       if (WIFEXITED(st)) {
@@ -490,6 +524,9 @@ avant_int avant_http_wait_any_nowait(int32_t *out_status) {
     } else {
       *out_status = 0;
     }
+  }
+  if (p < 0) {
+    return -2;
   }
   return (avant_int)p;
 }
@@ -505,7 +542,7 @@ void avant_http_sleep_ms(int32_t ms) {
 }
 
 int32_t avant_http_chmod_unix(const char *path, int32_t mode) {
-  if (!path || !path[0] || mode <= 0) {
+  if (!path || !path[0] || http_str_has_nul(path) || mode <= 0) {
     return -1;
   }
   return chmod(path, (mode_t)mode) == 0 ? 0 : -1;
