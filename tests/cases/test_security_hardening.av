@@ -30,6 +30,10 @@ struct CounterBox {
   pub x: Int
 }
 
+enum AdtPair {
+  mk(Int, Int)
+}
+
 fn grow_boxes(a: Array(CounterBox)): Int {
   for k in 0..64 {
     a.push(CounterBox { x: k })
@@ -478,6 +482,71 @@ fn test_round2_hardening(fails: Array(String)) {
   }
 }
 
+fn test_round3_hardening(fails: Array(String)) {
+  // 1. Tail `if ... else ...` in spawn, .parallel, and Mutex.with.
+  t_if = spawn {
+    cond = true
+    if cond {
+      77
+    } else {
+      88
+    }
+  }
+  if v = t_if.join() {
+    check(v == 77, "spawn tail if-else value", fails)
+  } else {
+    fails.push("spawn tail if-else trapped")
+  }
+  mu = sync.Mutex(Int).new(5)
+  mv = mu.with (x): Int {
+    r = if x > 0 { x * 2 } else { 0 }
+    r
+  }
+  check(mv == 10, "Mutex.with tail if-else value", fails)
+  p_in = [-3, 4, -5]
+  p_out = p_in.parallel (x) {
+    if x > 0 {
+      x
+    } else {
+      -x
+    }
+  }
+  check(p_out.size == 3 && p_out[0] == 3 && p_out[1] == 4 && p_out[2] == 5, "parallel tail if-else value", fails)
+
+  // 2. Multi-field ADT constructor must snapshot earlier arguments.
+  xv = 1
+  pair = AdtPair.mk(xv, if true {
+    xv = 2
+    3
+  } else {
+    4
+  })
+  switch pair {
+    case mk (a, b) {
+      check(a == 1 && b == 3, "ADT constructor snapshotted earlier arg", fails)
+    }
+  }
+
+  // 4. Concurrent process.argv() access under TSan/GC.
+  argv_tasks: Array(JoinHandle(Int)) = []
+  for w in 0..4 {
+    argv_tasks.push(spawn {
+      total = 0
+      for i in 0..50 {
+        total += process.args().size
+      }
+      total
+    })
+  }
+  for t in argv_tasks {
+    if rc = t.join() {
+      check(rc >= 0, "concurrent process.argv() succeeded", fails)
+    } else {
+      fails.push("concurrent process.argv() trapped")
+    }
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -488,6 +557,7 @@ fn main {
   test_compiler_soundness_fixes(fails)
   test_finalizer_and_env_concurrency(fails)
   test_round2_hardening(fails)
+  test_round3_hardening(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")
