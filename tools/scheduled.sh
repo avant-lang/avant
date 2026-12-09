@@ -159,7 +159,12 @@ case "$part" in
       done
       sites="--sites 1-40"
     else
-      env BASE_CACHE="$out/base-cache" TESTMAP_JOBS="$cpus" timeout -k 10 10800 sh tools/test-map.sh HEAD < /dev/null > "$out/test-map.log" 2>&1 || { say "the test map did not build (test-map.log)"; exit 1; }
+      seed_env=""
+      if [ -n "${AVANT_SEED_VERSION:-}" ] && [ -x "bin/${AVANT_SEED_VERSION}/avant" ]; then
+        seed_env="LETTERS_SEED=bin/${AVANT_SEED_VERSION}"
+      fi
+      # shellcheck disable=SC2086
+      env $seed_env BASE_CACHE="$out/base-cache" TESTMAP_JOBS="$cpus" timeout -k 10 10800 sh tools/test-map.sh HEAD < /dev/null > "$out/test-map.log" 2>&1 || { say "the test map did not build (test-map.log)"; exit 1; }
       map=$(ls -d "$out"/base-cache/*/testmap 2> /dev/null | head -n 1)
       [ -n "$map" ] || { say "no test map in $out/base-cache"; exit 1; }
       sites=""
@@ -171,8 +176,9 @@ case "$part" in
     python3 -I tools/checker-mutants.py report "$m" < /dev/null > "$out/report.txt" 2>&1
     say "mutants ($form): $(head -n 3 "$out/report.txt" | tr '\n' ' ' | cut -c1-300)"
     # (the quick form's survivors are of the refusal tests alone, which reach
-    # few sites: counted, never filed)
-    [ "$form" = quick ] || awk -F'\t' '$4 == "survived" { print $1 "\t" $2 "\t" $3 }' "$m/results.tsv" 2> /dev/null | while IFS='	' read -r n f l; do
+    # few sites: counted, never filed; backup sites killed by pairs.tsv are excluded)
+    [ -f "$m/pairs.tsv" ] || : > "$m/pairs.tsv"
+    [ "$form" = quick ] || awk -F'\t' 'NR==FNR { if ($4 == "yes" && $5 == "yes") pk[$2] = 1; next } $4 == "survived" && !($1 in pk) { print $1 "\t" $2 "\t" $3 }' "$m/pairs.tsv" "$m/results.tsv" 2> /dev/null | while IFS='	' read -r n f l; do
       txt=$(awk -F'\t' -v n="$n" '$1 == n { print $5 }' "$m/sites.tsv" 2> /dev/null | cut -c1-80)
       { echo "Skipping this refusal site (\`AVANT_CHECKER_SKIP=$n\`, the campaign's numbering at this commit) fails no test that reaches its line: \`$f:$l\`."
         echo; echo '```'; echo "$txt"; echo '```'; echo; echo "A test that needs the refusal, or a reason written beside the site (an internal or defensive stop)."; } |

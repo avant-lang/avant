@@ -267,7 +267,7 @@ def main():
     load_min = len(ss)
     complete = load_min >= hours * 60
     exact = any(held(q) is not None for q in qs)
-    warm = WARM_EXACT if exact else (60.0 if load_min >= 240 else load_min / 4.0)
+    warm = (WARM_EXACT if load_min >= 60 else load_min / 4.0) if exact else (60.0 if load_min >= 240 else load_min / 4.0)
     # The table: one row an hour of load.
     tbl = ["| hour | minutes | RSS under load MB (min / max / last) | at rest MB (last) | fds at rest | threads at rest | ops | failed | unexpected stderr | p99 ms (median / max of the minutes) |",
            "| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: | --- |"]

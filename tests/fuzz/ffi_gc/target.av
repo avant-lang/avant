@@ -1,0 +1,80 @@
+// std.ffi (with_c_argv, with_buf_bytes, c_str_*) and std.gc (finalize /
+// unfinalize) under arbitrary byte inputs.
+import kit
+import std.ffi
+import std.gc
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+class FinBox {
+  pub tag: Int
+
+  pub fn initialize(self.tag) {
+  }
+}
+
+fn noop_fin {
+}
+
+fn one(data: Bytes) {
+  parts: Array(String) = []
+  s = data.to_s()
+  // Split into up to 8 chunks, stripping NULs for C string comparison checks.
+  clean = s.replace("\0", "")
+  pos = 0
+  while pos < clean.size && parts.size < 8 {
+    step = (data[pos % data.size] % 7) + 1
+    end = pos + step
+    if end > clean.size {
+      end = clean.size
+    }
+    parts.push(clean.slice(pos, end))
+    pos = end
+  }
+  if parts.size == 0 {
+    parts.push("")
+  }
+  cnt = ffi.with_c_argv(parts, (argv) {
+    n = argv.count
+    ptrs = argv.ptrs()
+    lens = argv.lens()
+    kit.check(n == parts.size, "with_c_argv count")
+    for i in 0..n {
+      p = ptrs[i]
+      kit.check(ffi.c_str_len(p) == parts[i].size, "c_str_len matches")
+      kit.check(ffi.c_str_eq(p, parts[i]), "c_str_eq matches")
+      kit.check(ffi.c_str_eq_n(p, lens[i], parts[i]), "c_str_eq_n matches")
+      if parts[i].size > 0 {
+        kit.check(ffi.c_str_starts_with(p, parts[i].slice(0, 1)), "c_str_starts_with")
+      }
+    }
+    n
+  })
+  kit.check(cnt == parts.size, "with_c_argv return")
+
+  b = Buf.new()
+  b.push_bytes(data)
+  got_n = ffi.with_buf_bytes(b, (p, n) {
+    kit.check(n == data.size, "with_buf_bytes len")
+    n
+  })
+  kit.check(got_n == data.size, "with_buf_bytes return")
+
+  obj = FinBox.new(data.size)
+  gc.finalize(obj, noop_fin)
+  gc.unfinalize(obj)
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}

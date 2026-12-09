@@ -1,0 +1,81 @@
+// Buf and Bytes binary/text primitives and Array.truncate under arbitrary
+// byte inputs: push_int, push_float, endian push/read roundtrips, consume,
+// and truncate must never trap on valid bounds or corrupt memory.
+import kit
+
+lib fuzz_engine {
+  fun avant_fuzz_drive(cb: fn(Ptr(UInt8), Int): Int, prog: String, args: String): Int
+}
+
+fn one(data: Bytes) {
+  n = data.size
+  b = Buf.new()
+  b.push_bytes(data)
+  if n >= 8 {
+    u64_be = data.read_u64_be(0)
+    u64_le = data.read_u64_le(0)
+    i64_be = data.read_i64_be(0)
+    i64_le = data.read_i64_le(0)
+    b2 = Buf.new()
+    b2.push_i64_be(i64_be)
+    b2.push_i64_le(i64_le)
+    out = b2.to_bytes()
+    kit.check(out.read_i64_be(0) == i64_be, "i64_be roundtrip")
+    kit.check(out.read_i64_le(8) == i64_le, "i64_le roundtrip")
+    kit.check(out.read_u64_be(0) == u64_be && out.read_u64_le(8) == u64_le, "u64 roundtrip")
+    b2.push_int(i64_le)
+    b2.push_float(data.read_f64_le(0))
+    kit.check(b2.size > 16, "push_int/push_float grew buf")
+  }
+  if n >= 4 {
+    i32_be = data.read_i32_be(0)
+    i32_le = data.read_i32_le(0)
+    _ = data.read_u32_be(0)
+    _ = data.read_u32_le(0)
+    b3 = Buf.new()
+    b3.push_i32_be(i32_be)
+    b3.push_i32_le(i32_le)
+    out3 = b3.to_bytes()
+    kit.check(out3.read_i32_be(0) == i32_be, "i32_be roundtrip")
+    kit.check(out3.read_i32_le(4) == i32_le, "i32_le roundtrip")
+  }
+  if n >= 2 {
+    u16_be = data.read_u16_be(0)
+    u16_le = data.read_u16_le(0)
+    b4 = Buf.new()
+    b4.push_u16_be(u16_be)
+    b4.push_u16_le(u16_le)
+    out4 = b4.to_bytes()
+    kit.check(out4.read_u16_be(0) == u16_be, "u16_be roundtrip")
+    kit.check(out4.read_u16_le(2) == u16_le, "u16_le roundtrip")
+  }
+  if n > 0 {
+    cut = data[0] % (n + 1)
+    b.consume(cut)
+    kit.check(b.size == n - cut, "consume size")
+  }
+  xs: Array(Int) = []
+  for i in 0..n {
+    if i >= 64 {
+      break
+    }
+    xs.push(data[i])
+  }
+  if xs.size > 0 {
+    t = data[0] % (xs.size + 1)
+    xs.truncate(t)
+    kit.check(xs.size == t, "truncate size")
+  }
+}
+
+fn entry(p: Ptr(UInt8), n: Int): Int {
+  one(Bytes.from_c(p, n))
+  0
+}
+
+fn main: Int {
+  if kit.replaying() {
+    return kit.replay(one)
+  }
+  fuzz_engine.avant_fuzz_drive(entry, kit.program(), kit.engine_args())
+}
