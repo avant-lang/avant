@@ -126,7 +126,11 @@ pub class Channel(T) {
         slots[idx] = value
         self.count = count + 1
         if recv_waiters > 0 {
-          avant_gate_broadcast(gate)
+          if send_waiters == 0 {
+            avant_gate_signal(gate)
+          } else {
+            avant_gate_broadcast(gate)
+          }
         }
         ok = true
       }
@@ -146,7 +150,11 @@ pub class Channel(T) {
       slots[idx] = value
       self.count = count + 1
       if recv_waiters > 0 {
-        avant_gate_broadcast(gate)
+        if send_waiters == 0 {
+          avant_gate_signal(gate)
+        } else {
+          avant_gate_broadcast(gate)
+        }
       }
       ok = true
     }
@@ -209,7 +217,11 @@ pub class Channel(T) {
         self.head = nh
         self.count = count - 1
         if send_waiters > 0 {
-          avant_gate_broadcast(gate)
+          if recv_waiters == 0 {
+            avant_gate_signal(gate)
+          } else {
+            avant_gate_broadcast(gate)
+          }
         }
       }
     }
@@ -233,7 +245,11 @@ pub class Channel(T) {
       self.head = nh
       self.count = count - 1
       if send_waiters > 0 {
-        avant_gate_broadcast(gate)
+        if recv_waiters == 0 {
+          avant_gate_signal(gate)
+        } else {
+          avant_gate_broadcast(gate)
+        }
       }
     }
     avant_gate_unlock(gate)

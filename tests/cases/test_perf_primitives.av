@@ -79,6 +79,15 @@ pub fn main {
       len == 0 && CMem.memcmp(ptr, "", 0).to_i() == 0
     })
     t.check(ok2, "with_buf_bytes empty buf")
+    b.push_byte(0)
+    ok3 = ffi.with_buf_bytes(b, (ptr: Ptr(UInt8), len: Int): Bool {
+      ffi.c_str_len(ptr) == 15 && ffi.c_str_eq(ptr, "hello-zero-copy") && !ffi.c_str_eq(ptr, "hello") && ffi.c_str_eq_n(ptr, 5, "hello") && ffi.c_str_starts_with(ptr, "hello-") && !ffi.c_str_starts_with(ptr, "world")
+    })
+    t.check(ok3, "c_str zero-copy views")
+    t.check_eq(ffi.c_str_len(nil), 0, "c_str_len nil")
+    t.check(!ffi.c_str_eq(nil, ""), "c_str_eq nil")
+    t.check(!ffi.c_str_eq_n(nil, 0, ""), "c_str_eq_n nil")
+    t.check(!ffi.c_str_starts_with(nil, ""), "c_str_starts_with nil")
     nil
   })
 

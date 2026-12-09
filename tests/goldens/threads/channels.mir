@@ -68,6 +68,7 @@ extern avant_exit(i32) -> void never noreturn
 extern avant_gate_broadcast(ref, u64) -> void never
 extern avant_gate_lock(ref, u64) -> void collects
 extern avant_gate_new() -> u64 collects
+extern avant_gate_signal(ref, u64) -> void never
 extern avant_gate_unlock(ref, u64) -> void never
 extern avant_gate_wait(ref, u64) -> void collects
 extern avant_gate_wait_timeout(ref, u64, i64) -> i32 collects
@@ -1818,6 +1819,8 @@ fn av.std.sync/Channel(Int).send(_1: ref %std.sync.Channel(Int), _2: i64, _3: i6
   let _110: i64
   let _111: i64
   let _112: bool
+  let _113: i64
+  let _114: bool
 
 bb0:
   gc.enter   @56:7
@@ -1856,10 +1859,10 @@ bb5:
   branch copy _62, bb47, bb48   @103:23
 
 bb6:
-  call avant_gate_unlock(copy _1, const u64 72) nocollect   @134:5
-  _0 = copy _4   @135:5
-  gc.leave   @135:5
-  return   @135:5
+  call avant_gate_unlock(copy _1, const u64 72) nocollect   @138:5
+  _0 = copy _4   @139:5
+  gc.leave   @139:5
+  return   @139:5
 
 bb7:
   goto bb9   @61:7
@@ -2212,15 +2215,27 @@ bb77:
   branch copy _112, bb78, bb79   @128:9
 
 bb78:
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @129:11
-  goto bb79   @128:9
+  _113 = copy (*_1).8   @129:14
+  _114 = eq copy _113, const i64 0   @129:27
+  branch copy _114, bb80, bb81   @129:11
 
 bb79:
-  _4 = const bool true   @131:12
+  _4 = const bool true   @135:12
   goto bb73   @121:7
+
+bb80:
+  call avant_gate_signal(copy _1, const u64 72) nocollect   @130:13
+  goto bb82   @129:11
+
+bb81:
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @132:13
+  goto bb82   @129:11
+
+bb82:
+  goto bb79   @128:9
 }
 
-fn av.std.sync/Channel(Int).recv(_1: ref %std.sync.Channel(Int), _2: i64) -> %(Nil|Int) frame @lib/std/sync.av:157:7 {
+fn av.std.sync/Channel(Int).recv(_1: ref %std.sync.Channel(Int), _2: i64) -> %(Nil|Int) frame @lib/std/sync.av:165:7 {
   let _0: %(Nil|Int)
   let _1 (self): ref %std.sync.Channel(Int) slot
   let _2 (timeout_ms): i64
@@ -2306,293 +2321,307 @@ fn av.std.sync/Channel(Int).recv(_1: ref %std.sync.Channel(Int), _2: i64) -> %(N
   let _82: i64
   let _83: i64
   let _84: bool
+  let _85: i64
+  let _86: bool
 
 bb0:
-  gc.enter   @157:7
-  gc.roots _1   @157:7
-  call avant_gate_lock(copy _1, const u64 72) collects   @158:5
-  _3 = union %(Nil|Int) tag 0   @159:15
-  _4 = copy _3   @159:5
-  _6 = gt copy _2, const i64 0   @160:30
-  branch copy _6, bb3, bb1   @160:16
+  gc.enter   @165:7
+  gc.roots _1   @165:7
+  call avant_gate_lock(copy _1, const u64 72) collects   @166:5
+  _3 = union %(Nil|Int) tag 0   @167:15
+  _4 = copy _3   @167:5
+  _6 = gt copy _2, const i64 0   @168:30
+  branch copy _6, bb3, bb1   @168:16
 
 bb1:
-  _5 = const i64 0   @160:67
-  goto bb2   @160:16
+  _5 = const i64 0   @168:67
+  goto bb2   @168:16
 
 bb2:
-  _9 = copy _5   @160:14
-  _10 = copy (*_1).1   @161:8
-  _11 = eq copy _10, const i64 0   @161:12
-  branch copy _11, bb4, bb5   @161:5
+  _9 = copy _5   @168:14
+  _10 = copy (*_1).1   @169:8
+  _11 = eq copy _10, const i64 0   @169:12
+  branch copy _11, bb4, bb5   @169:5
 
 bb3:
-  _7 = call avant_clock_ms() nocollect   @160:36
-  _8 = add.chk copy _7, copy _2   @160:45
-  _5 = copy _8   @160:45
-  goto bb2   @160:16
+  _7 = call avant_clock_ms() nocollect   @168:36
+  _8 = add.chk copy _7, copy _2   @168:45
+  _5 = copy _8   @168:45
+  goto bb2   @168:16
 
 bb4:
-  _12 = const bool false   @162:17
-  goto bb7   @163:7
+  _12 = const bool false   @170:17
+  goto bb7   @171:7
 
 bb5:
-  _12 = const bool false   @183:17
-  _35 = copy (*_1).2   @184:10
-  _36 = eq copy _35, const i64 0   @184:16
-  _37 = copy _36   @184:21
-  branch copy _37, bb26, bb27   @184:21
+  _12 = const bool false   @191:17
+  _35 = copy (*_1).2   @192:10
+  _36 = eq copy _35, const i64 0   @192:16
+  _37 = copy _36   @192:21
+  branch copy _37, bb26, bb27   @192:21
 
 bb6:
-  call avant_gate_unlock(copy _1, const u64 72) nocollect   @216:5
-  _0 = copy _4   @217:5
-  gc.leave   @217:5
-  return   @217:5
+  call avant_gate_unlock(copy _1, const u64 72) nocollect   @228:5
+  _0 = copy _4   @229:5
+  gc.leave   @229:5
+  return   @229:5
 
 bb7:
-  call avant_gc_poll() collects   @163:14
-  _13 = copy (*_1).5   @163:14
-  _14 = not copy _13   @163:13
-  _15 = copy _14   @163:18
-  branch copy _15, bb10, bb11   @163:18
+  call avant_gc_poll() collects   @171:14
+  _13 = copy (*_1).5   @171:14
+  _14 = not copy _13   @171:13
+  _15 = copy _14   @171:18
+  branch copy _15, bb10, bb11   @171:18
 
 bb8:
-  _20 = lt copy _2, const i64 0   @164:23
-  branch copy _20, bb14, bb15   @164:9
+  _20 = lt copy _2, const i64 0   @172:23
+  branch copy _20, bb14, bb15   @172:9
 
 bb9:
-  _30 = copy (*_1).5   @175:10
-  branch copy _30, bb24, bb25   @175:7
+  _30 = copy (*_1).5   @183:10
+  branch copy _30, bb24, bb25   @183:7
 
 bb10:
-  _16 = copy (*_1).4   @163:22
-  _17 = not copy _16   @163:21
-  _15 = copy _17   @163:18
-  goto bb11   @163:18
+  _16 = copy (*_1).4   @171:22
+  _17 = not copy _16   @171:21
+  _15 = copy _17   @171:18
+  goto bb11   @171:18
 
 bb11:
-  _18 = copy _15   @163:29
-  branch copy _18, bb12, bb13   @163:29
+  _18 = copy _15   @171:29
+  branch copy _18, bb12, bb13   @171:29
 
 bb12:
-  _19 = not copy _12   @163:32
-  _18 = copy _19   @163:29
-  goto bb13   @163:29
+  _19 = not copy _12   @171:32
+  _18 = copy _19   @171:29
+  goto bb13   @171:29
 
 bb13:
-  branch copy _18, bb8, bb9   @163:7
+  branch copy _18, bb8, bb9   @171:7
 
 bb14:
-  call avant_gate_wait(copy _1, const u64 72) collects   @165:11
-  goto bb16   @164:9
+  call avant_gate_wait(copy _1, const u64 72) collects   @173:11
+  goto bb16   @172:9
 
 bb15:
-  _21 = eq copy _2, const i64 0   @166:30
-  branch copy _21, bb17, bb18   @166:16
+  _21 = eq copy _2, const i64 0   @174:30
+  branch copy _21, bb17, bb18   @174:16
 
 bb16:
-  goto bb7   @163:7
+  goto bb7   @171:7
 
 bb17:
-  _12 = const bool true   @167:21
-  goto bb19   @166:16
+  _12 = const bool true   @175:21
+  goto bb19   @174:16
 
 bb18:
-  _22 = call avant_clock_ms() nocollect   @169:28
-  _23 = sub.chk copy _9, copy _22   @169:26
-  _24 = copy _23   @169:15
-  _25 = le copy _24, const i64 0   @170:18
-  _26 = copy _25   @170:23
-  branch copy _26, bb21, bb20   @170:23
+  _22 = call avant_clock_ms() nocollect   @177:28
+  _23 = sub.chk copy _9, copy _22   @177:26
+  _24 = copy _23   @177:15
+  _25 = le copy _24, const i64 0   @178:18
+  _26 = copy _25   @178:23
+  branch copy _26, bb21, bb20   @178:23
 
 bb19:
-  goto bb16   @164:9
+  goto bb16   @172:9
 
 bb20:
-  _27 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _24) collects   @170:27
-  _28 = ne copy _27, const i32 0   @170:27
-  _29 = not copy _28   @170:26
-  _26 = copy _29   @170:23
-  goto bb21   @170:23
+  _27 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _24) collects   @178:27
+  _28 = ne copy _27, const i32 0   @178:27
+  _29 = not copy _28   @178:26
+  _26 = copy _29   @178:23
+  goto bb21   @178:23
 
 bb21:
-  branch copy _26, bb22, bb23   @170:11
+  branch copy _26, bb22, bb23   @178:11
 
 bb22:
-  _12 = const bool true   @171:23
-  goto bb23   @170:11
+  _12 = const bool true   @179:23
+  goto bb23   @178:11
 
 bb23:
-  goto bb19   @166:16
+  goto bb19   @174:16
 
 bb24:
-  _31 = copy (*_1).11   @176:15
-  _4 = copy _31   @176:13
-  _32 = union %(Nil|Int) tag 0   @177:21
-  (*_1).11 = copy _32   @177:19
-  (*_1).5 = const bool false   @178:18
-  _33 = copy (*_1).7   @179:22
-  _34 = add.chk copy _33, const i64 1   @179:28
-  (*_1).7 = copy _34   @179:20
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @180:9
-  goto bb25   @175:7
+  _31 = copy (*_1).11   @184:15
+  _4 = copy _31   @184:13
+  _32 = union %(Nil|Int) tag 0   @185:21
+  (*_1).11 = copy _32   @185:19
+  (*_1).5 = const bool false   @186:18
+  _33 = copy (*_1).7   @187:22
+  _34 = add.chk copy _33, const i64 1   @187:28
+  (*_1).7 = copy _34   @187:20
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @188:9
+  goto bb25   @183:7
 
 bb25:
-  goto bb6   @161:5
+  goto bb6   @169:5
 
 bb26:
-  _38 = copy (*_1).4   @184:25
-  _39 = not copy _38   @184:24
-  _37 = copy _39   @184:21
-  goto bb27   @184:21
+  _38 = copy (*_1).4   @192:25
+  _39 = not copy _38   @192:24
+  _37 = copy _39   @192:21
+  goto bb27   @192:21
 
 bb27:
-  branch copy _37, bb28, bb29   @184:7
+  branch copy _37, bb28, bb29   @192:7
 
 bb28:
-  _40 = eq copy _2, const i64 0   @185:23
-  branch copy _40, bb30, bb31   @185:9
+  _40 = eq copy _2, const i64 0   @193:23
+  branch copy _40, bb30, bb31   @193:9
 
 bb29:
-  _60 = copy (*_1).2   @202:10
-  _61 = gt copy _60, const i64 0   @202:16
-  branch copy _61, bb47, bb48   @202:7
+  _60 = copy (*_1).2   @210:10
+  _61 = gt copy _60, const i64 0   @210:16
+  branch copy _61, bb47, bb48   @210:7
 
 bb30:
-  _12 = const bool true   @186:21
-  goto bb32   @185:9
+  _12 = const bool true   @194:21
+  goto bb32   @193:9
 
 bb31:
-  _41 = copy (*_1).9   @188:31
-  _42 = add.chk copy _41, const i64 1   @188:44
-  (*_1).9 = copy _42   @188:29
-  goto bb33   @189:11
+  _41 = copy (*_1).9   @196:31
+  _42 = add.chk copy _41, const i64 1   @196:44
+  (*_1).9 = copy _42   @196:29
+  goto bb33   @197:11
 
 bb32:
-  goto bb29   @184:7
+  goto bb29   @192:7
 
 bb33:
-  call avant_gc_poll() collects   @189:17
-  _43 = copy (*_1).2   @189:17
-  _44 = eq copy _43, const i64 0   @189:23
-  _45 = copy _44   @189:28
-  branch copy _45, bb36, bb37   @189:28
+  call avant_gc_poll() collects   @197:17
+  _43 = copy (*_1).2   @197:17
+  _44 = eq copy _43, const i64 0   @197:23
+  _45 = copy _44   @197:28
+  branch copy _45, bb36, bb37   @197:28
 
 bb34:
-  _50 = lt copy _2, const i64 0   @190:27
-  branch copy _50, bb40, bb41   @190:13
+  _50 = lt copy _2, const i64 0   @198:27
+  branch copy _50, bb40, bb41   @198:13
 
 bb35:
-  _58 = copy (*_1).9   @199:31
-  _59 = sub.chk copy _58, const i64 1   @199:44
-  (*_1).9 = copy _59   @199:29
-  goto bb32   @185:9
+  _58 = copy (*_1).9   @207:31
+  _59 = sub.chk copy _58, const i64 1   @207:44
+  (*_1).9 = copy _59   @207:29
+  goto bb32   @193:9
 
 bb36:
-  _46 = copy (*_1).4   @189:32
-  _47 = not copy _46   @189:31
-  _45 = copy _47   @189:28
-  goto bb37   @189:28
+  _46 = copy (*_1).4   @197:32
+  _47 = not copy _46   @197:31
+  _45 = copy _47   @197:28
+  goto bb37   @197:28
 
 bb37:
-  _48 = copy _45   @189:39
-  branch copy _48, bb38, bb39   @189:39
+  _48 = copy _45   @197:39
+  branch copy _48, bb38, bb39   @197:39
 
 bb38:
-  _49 = not copy _12   @189:42
-  _48 = copy _49   @189:39
-  goto bb39   @189:39
+  _49 = not copy _12   @197:42
+  _48 = copy _49   @197:39
+  goto bb39   @197:39
 
 bb39:
-  branch copy _48, bb34, bb35   @189:11
+  branch copy _48, bb34, bb35   @197:11
 
 bb40:
-  call avant_gate_wait(copy _1, const u64 72) collects   @191:15
-  goto bb42   @190:13
+  call avant_gate_wait(copy _1, const u64 72) collects   @199:15
+  goto bb42   @198:13
 
 bb41:
-  _51 = call avant_clock_ms() nocollect   @193:32
-  _52 = sub.chk copy _9, copy _51   @193:30
-  _24 = copy _52   @193:19
-  _53 = le copy _24, const i64 0   @194:22
-  _54 = copy _53   @194:27
-  branch copy _54, bb44, bb43   @194:27
+  _51 = call avant_clock_ms() nocollect   @201:32
+  _52 = sub.chk copy _9, copy _51   @201:30
+  _24 = copy _52   @201:19
+  _53 = le copy _24, const i64 0   @202:22
+  _54 = copy _53   @202:27
+  branch copy _54, bb44, bb43   @202:27
 
 bb42:
-  goto bb33   @189:11
+  goto bb33   @197:11
 
 bb43:
-  _55 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _24) collects   @194:31
-  _56 = ne copy _55, const i32 0   @194:31
-  _57 = not copy _56   @194:30
-  _54 = copy _57   @194:27
-  goto bb44   @194:27
+  _55 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _24) collects   @202:31
+  _56 = ne copy _55, const i32 0   @202:31
+  _57 = not copy _56   @202:30
+  _54 = copy _57   @202:27
+  goto bb44   @202:27
 
 bb44:
-  branch copy _54, bb45, bb46   @194:15
+  branch copy _54, bb45, bb46   @202:15
 
 bb45:
-  _12 = const bool true   @195:27
-  goto bb46   @194:15
+  _12 = const bool true   @203:27
+  goto bb46   @202:15
 
 bb46:
-  goto bb42   @190:13
+  goto bb42   @198:13
 
 bb47:
-  _62 = copy (*_1).3   @203:21
-  _63 = copy (*_1).0   @203:15
-  _64 = copy (*_63).1   @203:20
-  _65 = cast copy _64 to i64   @203:20
-  check.bounds copy _62, copy _65   @203:20
-  _66 = copy (*_63).0   @203:20
-  _67 = copy (*_66)[copy _62]   @203:20
-  _4 = copy _67   @203:13
-  _68 = union %(Nil|Int) tag 0   @204:23
-  _69 = copy (*_1).3   @204:15
-  _70 = copy (*_1).0   @204:9
-  _71 = copy (*_70).1   @204:14
-  _72 = cast copy _71 to i64   @204:14
-  check.bounds copy _69, copy _72   @204:14
-  _73 = copy (*_70).2   @204:14
-  _74 = lt copy _73, const i32 0   @204:14
-  branch copy _74, bb49, bb50   @204:14
+  _62 = copy (*_1).3   @211:21
+  _63 = copy (*_1).0   @211:15
+  _64 = copy (*_63).1   @211:20
+  _65 = cast copy _64 to i64   @211:20
+  check.bounds copy _62, copy _65   @211:20
+  _66 = copy (*_63).0   @211:20
+  _67 = copy (*_66)[copy _62]   @211:20
+  _4 = copy _67   @211:13
+  _68 = union %(Nil|Int) tag 0   @212:23
+  _69 = copy (*_1).3   @212:15
+  _70 = copy (*_1).0   @212:9
+  _71 = copy (*_70).1   @212:14
+  _72 = cast copy _71 to i64   @212:14
+  check.bounds copy _69, copy _72   @212:14
+  _73 = copy (*_70).2   @212:14
+  _74 = lt copy _73, const i32 0   @212:14
+  branch copy _74, bb49, bb50   @212:14
 
 bb48:
-  goto bb6   @161:5
+  goto bb6   @169:5
 
 bb49:
-  call avant_trap_frozen(const i32 7) nocollect   @204:14
-  unreachable   @204:14
+  call avant_trap_frozen(const i32 7) nocollect   @212:14
+  unreachable   @212:14
 
 bb50:
-  _75 = copy (*_70).0   @204:14
-  (*_75)[copy _69] = copy _68   @204:21
-  _76 = copy (*_1).3   @205:14
-  _77 = add.chk copy _76, const i64 1   @205:19
-  _78 = copy _77   @205:12
-  _79 = copy (*_1).1   @206:18
-  _80 = ge copy _78, copy _79   @206:15
-  branch copy _80, bb51, bb52   @206:9
+  _75 = copy (*_70).0   @212:14
+  (*_75)[copy _69] = copy _68   @212:21
+  _76 = copy (*_1).3   @213:14
+  _77 = add.chk copy _76, const i64 1   @213:19
+  _78 = copy _77   @213:12
+  _79 = copy (*_1).1   @214:18
+  _80 = ge copy _78, copy _79   @214:15
+  branch copy _80, bb51, bb52   @214:9
 
 bb51:
-  _78 = const i64 0   @207:14
-  goto bb52   @206:9
+  _78 = const i64 0   @215:14
+  goto bb52   @214:9
 
 bb52:
-  (*_1).3 = copy _78   @209:19
-  _81 = copy (*_1).2   @210:22
-  _82 = sub.chk copy _81, const i64 1   @210:28
-  (*_1).2 = copy _82   @210:20
-  _83 = copy (*_1).8   @211:12
-  _84 = gt copy _83, const i64 0   @211:25
-  branch copy _84, bb53, bb54   @211:9
+  (*_1).3 = copy _78   @217:19
+  _81 = copy (*_1).2   @218:22
+  _82 = sub.chk copy _81, const i64 1   @218:28
+  (*_1).2 = copy _82   @218:20
+  _83 = copy (*_1).8   @219:12
+  _84 = gt copy _83, const i64 0   @219:25
+  branch copy _84, bb53, bb54   @219:9
 
 bb53:
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @212:11
-  goto bb54   @211:9
+  _85 = copy (*_1).9   @220:14
+  _86 = eq copy _85, const i64 0   @220:27
+  branch copy _86, bb55, bb56   @220:11
 
 bb54:
-  goto bb48   @202:7
+  goto bb48   @210:7
+
+bb55:
+  call avant_gate_signal(copy _1, const u64 72) nocollect   @221:13
+  goto bb57   @220:11
+
+bb56:
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @223:13
+  goto bb57   @220:11
+
+bb57:
+  goto bb54   @219:9
 }
 
 fn av.std.sync/Channel(String).initialize(_1: ref %std.sync.Channel(String), _2: i64) -> void frame @lib/std/sync.av:50:3 {
@@ -2756,6 +2785,8 @@ fn av.std.sync/Channel(String).send(_1: ref %std.sync.Channel(String), _2: ref s
   let _106: i64
   let _107: i64
   let _108: bool
+  let _109: i64
+  let _110: bool
 
 bb0:
   gc.enter   @56:7
@@ -2794,10 +2825,10 @@ bb5:
   branch copy _60, bb47, bb48   @103:23
 
 bb6:
-  call avant_gate_unlock(copy _1, const u64 72) nocollect   @134:5
-  _0 = copy _4   @135:5
-  gc.leave   @135:5
-  return   @135:5
+  call avant_gate_unlock(copy _1, const u64 72) nocollect   @138:5
+  _0 = copy _4   @139:5
+  gc.leave   @139:5
+  return   @139:5
 
 bb7:
   goto bb9   @61:7
@@ -3149,15 +3180,27 @@ bb77:
   branch copy _108, bb78, bb79   @128:9
 
 bb78:
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @129:11
-  goto bb79   @128:9
+  _109 = copy (*_1).8   @129:14
+  _110 = eq copy _109, const i64 0   @129:27
+  branch copy _110, bb80, bb81   @129:11
 
 bb79:
-  _4 = const bool true   @131:12
+  _4 = const bool true   @135:12
   goto bb73   @121:7
+
+bb80:
+  call avant_gate_signal(copy _1, const u64 72) nocollect   @130:13
+  goto bb82   @129:11
+
+bb81:
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @132:13
+  goto bb82   @129:11
+
+bb82:
+  goto bb79   @128:9
 }
 
-fn av.std.sync/Channel(String).recv(_1: ref %std.sync.Channel(String), _2: i64) -> ref str frame @lib/std/sync.av:157:7 {
+fn av.std.sync/Channel(String).recv(_1: ref %std.sync.Channel(String), _2: i64) -> ref str frame @lib/std/sync.av:165:7 {
   let _0: ref str
   let _1 (self): ref %std.sync.Channel(String) slot
   let _2 (timeout_ms): i64
@@ -3239,305 +3282,319 @@ fn av.std.sync/Channel(String).recv(_1: ref %std.sync.Channel(String), _2: i64) 
   let _78: i64
   let _79: i64
   let _80: bool
+  let _81: i64
+  let _82: bool
 
 bb0:
-  _3 = zero   @157:7
-  gc.enter   @157:7
-  gc.roots _1, _3   @157:7
-  call avant_gate_lock(copy _1, const u64 72) collects   @158:5
-  _3 = const ref str null   @159:5
-  _5 = gt copy _2, const i64 0   @160:30
-  branch copy _5, bb3, bb1   @160:16
+  _3 = zero   @165:7
+  gc.enter   @165:7
+  gc.roots _1, _3   @165:7
+  call avant_gate_lock(copy _1, const u64 72) collects   @166:5
+  _3 = const ref str null   @167:5
+  _5 = gt copy _2, const i64 0   @168:30
+  branch copy _5, bb3, bb1   @168:16
 
 bb1:
-  _4 = const i64 0   @160:67
-  goto bb2   @160:16
+  _4 = const i64 0   @168:67
+  goto bb2   @168:16
 
 bb2:
-  _8 = copy _4   @160:14
-  _9 = copy (*_1).1   @161:8
-  _10 = eq copy _9, const i64 0   @161:12
-  branch copy _10, bb4, bb5   @161:5
+  _8 = copy _4   @168:14
+  _9 = copy (*_1).1   @169:8
+  _10 = eq copy _9, const i64 0   @169:12
+  branch copy _10, bb4, bb5   @169:5
 
 bb3:
-  _6 = call avant_clock_ms() nocollect   @160:36
-  _7 = add.chk copy _6, copy _2   @160:45
-  _4 = copy _7   @160:45
-  goto bb2   @160:16
+  _6 = call avant_clock_ms() nocollect   @168:36
+  _7 = add.chk copy _6, copy _2   @168:45
+  _4 = copy _7   @168:45
+  goto bb2   @168:16
 
 bb4:
-  _11 = const bool false   @162:17
-  goto bb7   @163:7
+  _11 = const bool false   @170:17
+  goto bb7   @171:7
 
 bb5:
-  _11 = const bool false   @183:17
-  _33 = copy (*_1).2   @184:10
-  _34 = eq copy _33, const i64 0   @184:16
-  _35 = copy _34   @184:21
-  branch copy _35, bb26, bb27   @184:21
+  _11 = const bool false   @191:17
+  _33 = copy (*_1).2   @192:10
+  _34 = eq copy _33, const i64 0   @192:16
+  _35 = copy _34   @192:21
+  branch copy _35, bb26, bb27   @192:21
 
 bb6:
-  call avant_gate_unlock(copy _1, const u64 72) nocollect   @216:5
-  _0 = copy _3   @217:5
-  gc.leave   @217:5
-  return   @217:5
+  call avant_gate_unlock(copy _1, const u64 72) nocollect   @228:5
+  _0 = copy _3   @229:5
+  gc.leave   @229:5
+  return   @229:5
 
 bb7:
-  call avant_gc_poll() collects   @163:14
-  _12 = copy (*_1).5   @163:14
-  _13 = not copy _12   @163:13
-  _14 = copy _13   @163:18
-  branch copy _14, bb10, bb11   @163:18
+  call avant_gc_poll() collects   @171:14
+  _12 = copy (*_1).5   @171:14
+  _13 = not copy _12   @171:13
+  _14 = copy _13   @171:18
+  branch copy _14, bb10, bb11   @171:18
 
 bb8:
-  _19 = lt copy _2, const i64 0   @164:23
-  branch copy _19, bb14, bb15   @164:9
+  _19 = lt copy _2, const i64 0   @172:23
+  branch copy _19, bb14, bb15   @172:9
 
 bb9:
-  _29 = copy (*_1).5   @175:10
-  branch copy _29, bb24, bb25   @175:7
+  _29 = copy (*_1).5   @183:10
+  branch copy _29, bb24, bb25   @183:7
 
 bb10:
-  _15 = copy (*_1).4   @163:22
-  _16 = not copy _15   @163:21
-  _14 = copy _16   @163:18
-  goto bb11   @163:18
+  _15 = copy (*_1).4   @171:22
+  _16 = not copy _15   @171:21
+  _14 = copy _16   @171:18
+  goto bb11   @171:18
 
 bb11:
-  _17 = copy _14   @163:29
-  branch copy _17, bb12, bb13   @163:29
+  _17 = copy _14   @171:29
+  branch copy _17, bb12, bb13   @171:29
 
 bb12:
-  _18 = not copy _11   @163:32
-  _17 = copy _18   @163:29
-  goto bb13   @163:29
+  _18 = not copy _11   @171:32
+  _17 = copy _18   @171:29
+  goto bb13   @171:29
 
 bb13:
-  branch copy _17, bb8, bb9   @163:7
+  branch copy _17, bb8, bb9   @171:7
 
 bb14:
-  call avant_gate_wait(copy _1, const u64 72) collects   @165:11
-  goto bb16   @164:9
+  call avant_gate_wait(copy _1, const u64 72) collects   @173:11
+  goto bb16   @172:9
 
 bb15:
-  _20 = eq copy _2, const i64 0   @166:30
-  branch copy _20, bb17, bb18   @166:16
+  _20 = eq copy _2, const i64 0   @174:30
+  branch copy _20, bb17, bb18   @174:16
 
 bb16:
-  goto bb7   @163:7
+  goto bb7   @171:7
 
 bb17:
-  _11 = const bool true   @167:21
-  goto bb19   @166:16
+  _11 = const bool true   @175:21
+  goto bb19   @174:16
 
 bb18:
-  _21 = call avant_clock_ms() nocollect   @169:28
-  _22 = sub.chk copy _8, copy _21   @169:26
-  _23 = copy _22   @169:15
-  _24 = le copy _23, const i64 0   @170:18
-  _25 = copy _24   @170:23
-  branch copy _25, bb21, bb20   @170:23
+  _21 = call avant_clock_ms() nocollect   @177:28
+  _22 = sub.chk copy _8, copy _21   @177:26
+  _23 = copy _22   @177:15
+  _24 = le copy _23, const i64 0   @178:18
+  _25 = copy _24   @178:23
+  branch copy _25, bb21, bb20   @178:23
 
 bb19:
-  goto bb16   @164:9
+  goto bb16   @172:9
 
 bb20:
-  _26 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _23) collects   @170:27
-  _27 = ne copy _26, const i32 0   @170:27
-  _28 = not copy _27   @170:26
-  _25 = copy _28   @170:23
-  goto bb21   @170:23
+  _26 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _23) collects   @178:27
+  _27 = ne copy _26, const i32 0   @178:27
+  _28 = not copy _27   @178:26
+  _25 = copy _28   @178:23
+  goto bb21   @178:23
 
 bb21:
-  branch copy _25, bb22, bb23   @170:11
+  branch copy _25, bb22, bb23   @178:11
 
 bb22:
-  _11 = const bool true   @171:23
-  goto bb23   @170:11
+  _11 = const bool true   @179:23
+  goto bb23   @178:11
 
 bb23:
-  goto bb19   @166:16
+  goto bb19   @174:16
 
 bb24:
-  _30 = copy (*_1).11   @176:15
-  _3 = copy _30   @176:13
-  barrier copy _1   @177:19
-  (*_1).11 = const ref str null   @177:19
-  (*_1).5 = const bool false   @178:18
-  _31 = copy (*_1).7   @179:22
-  _32 = add.chk copy _31, const i64 1   @179:28
-  (*_1).7 = copy _32   @179:20
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @180:9
-  goto bb25   @175:7
+  _30 = copy (*_1).11   @184:15
+  _3 = copy _30   @184:13
+  barrier copy _1   @185:19
+  (*_1).11 = const ref str null   @185:19
+  (*_1).5 = const bool false   @186:18
+  _31 = copy (*_1).7   @187:22
+  _32 = add.chk copy _31, const i64 1   @187:28
+  (*_1).7 = copy _32   @187:20
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @188:9
+  goto bb25   @183:7
 
 bb25:
-  goto bb6   @161:5
+  goto bb6   @169:5
 
 bb26:
-  _36 = copy (*_1).4   @184:25
-  _37 = not copy _36   @184:24
-  _35 = copy _37   @184:21
-  goto bb27   @184:21
+  _36 = copy (*_1).4   @192:25
+  _37 = not copy _36   @192:24
+  _35 = copy _37   @192:21
+  goto bb27   @192:21
 
 bb27:
-  branch copy _35, bb28, bb29   @184:7
+  branch copy _35, bb28, bb29   @192:7
 
 bb28:
-  _38 = eq copy _2, const i64 0   @185:23
-  branch copy _38, bb30, bb31   @185:9
+  _38 = eq copy _2, const i64 0   @193:23
+  branch copy _38, bb30, bb31   @193:9
 
 bb29:
-  _58 = copy (*_1).2   @202:10
-  _59 = gt copy _58, const i64 0   @202:16
-  branch copy _59, bb47, bb48   @202:7
+  _58 = copy (*_1).2   @210:10
+  _59 = gt copy _58, const i64 0   @210:16
+  branch copy _59, bb47, bb48   @210:7
 
 bb30:
-  _11 = const bool true   @186:21
-  goto bb32   @185:9
+  _11 = const bool true   @194:21
+  goto bb32   @193:9
 
 bb31:
-  _39 = copy (*_1).9   @188:31
-  _40 = add.chk copy _39, const i64 1   @188:44
-  (*_1).9 = copy _40   @188:29
-  goto bb33   @189:11
+  _39 = copy (*_1).9   @196:31
+  _40 = add.chk copy _39, const i64 1   @196:44
+  (*_1).9 = copy _40   @196:29
+  goto bb33   @197:11
 
 bb32:
-  goto bb29   @184:7
+  goto bb29   @192:7
 
 bb33:
-  call avant_gc_poll() collects   @189:17
-  _41 = copy (*_1).2   @189:17
-  _42 = eq copy _41, const i64 0   @189:23
-  _43 = copy _42   @189:28
-  branch copy _43, bb36, bb37   @189:28
+  call avant_gc_poll() collects   @197:17
+  _41 = copy (*_1).2   @197:17
+  _42 = eq copy _41, const i64 0   @197:23
+  _43 = copy _42   @197:28
+  branch copy _43, bb36, bb37   @197:28
 
 bb34:
-  _48 = lt copy _2, const i64 0   @190:27
-  branch copy _48, bb40, bb41   @190:13
+  _48 = lt copy _2, const i64 0   @198:27
+  branch copy _48, bb40, bb41   @198:13
 
 bb35:
-  _56 = copy (*_1).9   @199:31
-  _57 = sub.chk copy _56, const i64 1   @199:44
-  (*_1).9 = copy _57   @199:29
-  goto bb32   @185:9
+  _56 = copy (*_1).9   @207:31
+  _57 = sub.chk copy _56, const i64 1   @207:44
+  (*_1).9 = copy _57   @207:29
+  goto bb32   @193:9
 
 bb36:
-  _44 = copy (*_1).4   @189:32
-  _45 = not copy _44   @189:31
-  _43 = copy _45   @189:28
-  goto bb37   @189:28
+  _44 = copy (*_1).4   @197:32
+  _45 = not copy _44   @197:31
+  _43 = copy _45   @197:28
+  goto bb37   @197:28
 
 bb37:
-  _46 = copy _43   @189:39
-  branch copy _46, bb38, bb39   @189:39
+  _46 = copy _43   @197:39
+  branch copy _46, bb38, bb39   @197:39
 
 bb38:
-  _47 = not copy _11   @189:42
-  _46 = copy _47   @189:39
-  goto bb39   @189:39
+  _47 = not copy _11   @197:42
+  _46 = copy _47   @197:39
+  goto bb39   @197:39
 
 bb39:
-  branch copy _46, bb34, bb35   @189:11
+  branch copy _46, bb34, bb35   @197:11
 
 bb40:
-  call avant_gate_wait(copy _1, const u64 72) collects   @191:15
-  goto bb42   @190:13
+  call avant_gate_wait(copy _1, const u64 72) collects   @199:15
+  goto bb42   @198:13
 
 bb41:
-  _49 = call avant_clock_ms() nocollect   @193:32
-  _50 = sub.chk copy _8, copy _49   @193:30
-  _23 = copy _50   @193:19
-  _51 = le copy _23, const i64 0   @194:22
-  _52 = copy _51   @194:27
-  branch copy _52, bb44, bb43   @194:27
+  _49 = call avant_clock_ms() nocollect   @201:32
+  _50 = sub.chk copy _8, copy _49   @201:30
+  _23 = copy _50   @201:19
+  _51 = le copy _23, const i64 0   @202:22
+  _52 = copy _51   @202:27
+  branch copy _52, bb44, bb43   @202:27
 
 bb42:
-  goto bb33   @189:11
+  goto bb33   @197:11
 
 bb43:
-  _53 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _23) collects   @194:31
-  _54 = ne copy _53, const i32 0   @194:31
-  _55 = not copy _54   @194:30
-  _52 = copy _55   @194:27
-  goto bb44   @194:27
+  _53 = call avant_gate_wait_timeout(copy _1, const u64 72, copy _23) collects   @202:31
+  _54 = ne copy _53, const i32 0   @202:31
+  _55 = not copy _54   @202:30
+  _52 = copy _55   @202:27
+  goto bb44   @202:27
 
 bb44:
-  branch copy _52, bb45, bb46   @194:15
+  branch copy _52, bb45, bb46   @202:15
 
 bb45:
-  _11 = const bool true   @195:27
-  goto bb46   @194:15
+  _11 = const bool true   @203:27
+  goto bb46   @202:15
 
 bb46:
-  goto bb42   @190:13
+  goto bb42   @198:13
 
 bb47:
-  _60 = copy (*_1).3   @203:21
-  _61 = copy (*_1).0   @203:15
-  _62 = copy (*_61).1   @203:20
-  _63 = cast copy _62 to i64   @203:20
-  check.bounds copy _60, copy _63   @203:20
-  _64 = copy (*_61).0   @203:20
-  _65 = copy (*_64)[copy _60]   @203:20
-  _3 = copy _65   @203:13
-  _66 = copy (*_1).0   @204:9
-  _67 = copy (*_1).3   @204:15
-  _68 = copy (*_66).1   @204:21
-  _69 = cast copy _68 to i64   @204:21
-  check.bounds copy _67, copy _69   @204:21
-  _70 = copy (*_66).2   @204:21
-  _71 = lt copy _70, const i32 0   @204:21
-  branch copy _71, bb49, bb50   @204:21
+  _60 = copy (*_1).3   @211:21
+  _61 = copy (*_1).0   @211:15
+  _62 = copy (*_61).1   @211:20
+  _63 = cast copy _62 to i64   @211:20
+  check.bounds copy _60, copy _63   @211:20
+  _64 = copy (*_61).0   @211:20
+  _65 = copy (*_64)[copy _60]   @211:20
+  _3 = copy _65   @211:13
+  _66 = copy (*_1).0   @212:9
+  _67 = copy (*_1).3   @212:15
+  _68 = copy (*_66).1   @212:21
+  _69 = cast copy _68 to i64   @212:21
+  check.bounds copy _67, copy _69   @212:21
+  _70 = copy (*_66).2   @212:21
+  _71 = lt copy _70, const i32 0   @212:21
+  branch copy _71, bb49, bb50   @212:21
 
 bb48:
-  goto bb6   @161:5
+  goto bb6   @169:5
 
 bb49:
-  call avant_trap_frozen(const i32 7) nocollect   @204:21
-  unreachable   @204:21
+  call avant_trap_frozen(const i32 7) nocollect   @212:21
+  unreachable   @212:21
 
 bb50:
-  call avant_array_set_ptr(copy _66, copy _67, const ref str null) nocollect   @204:21
-  _72 = copy (*_1).3   @205:14
-  _73 = add.chk copy _72, const i64 1   @205:19
-  _74 = copy _73   @205:12
-  _75 = copy (*_1).1   @206:18
-  _76 = ge copy _74, copy _75   @206:15
-  branch copy _76, bb51, bb52   @206:9
+  call avant_array_set_ptr(copy _66, copy _67, const ref str null) nocollect   @212:21
+  _72 = copy (*_1).3   @213:14
+  _73 = add.chk copy _72, const i64 1   @213:19
+  _74 = copy _73   @213:12
+  _75 = copy (*_1).1   @214:18
+  _76 = ge copy _74, copy _75   @214:15
+  branch copy _76, bb51, bb52   @214:9
 
 bb51:
-  _74 = const i64 0   @207:14
-  goto bb52   @206:9
+  _74 = const i64 0   @215:14
+  goto bb52   @214:9
 
 bb52:
-  (*_1).3 = copy _74   @209:19
-  _77 = copy (*_1).2   @210:22
-  _78 = sub.chk copy _77, const i64 1   @210:28
-  (*_1).2 = copy _78   @210:20
-  _79 = copy (*_1).8   @211:12
-  _80 = gt copy _79, const i64 0   @211:25
-  branch copy _80, bb53, bb54   @211:9
+  (*_1).3 = copy _74   @217:19
+  _77 = copy (*_1).2   @218:22
+  _78 = sub.chk copy _77, const i64 1   @218:28
+  (*_1).2 = copy _78   @218:20
+  _79 = copy (*_1).8   @219:12
+  _80 = gt copy _79, const i64 0   @219:25
+  branch copy _80, bb53, bb54   @219:9
 
 bb53:
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @212:11
-  goto bb54   @211:9
+  _81 = copy (*_1).9   @220:14
+  _82 = eq copy _81, const i64 0   @220:27
+  branch copy _82, bb55, bb56   @220:11
 
 bb54:
-  goto bb48   @202:7
+  goto bb48   @210:7
+
+bb55:
+  call avant_gate_signal(copy _1, const u64 72) nocollect   @221:13
+  goto bb57   @220:11
+
+bb56:
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @223:13
+  goto bb57   @220:11
+
+bb57:
+  goto bb54   @219:9
 }
 
-fn av.std.sync/Channel(String).close(_1: ref %std.sync.Channel(String)) -> void frame @lib/std/sync.av:243:7 {
+fn av.std.sync/Channel(String).close(_1: ref %std.sync.Channel(String)) -> void frame @lib/std/sync.av:259:7 {
   let _1 (self): ref %std.sync.Channel(String) slot
 
 bb0:
-  gc.enter   @243:7
-  gc.roots _1   @243:7
-  call avant_gate_lock(copy _1, const u64 72) collects   @244:5
-  (*_1).4 = const bool true   @245:17
-  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @246:5
-  call avant_gate_unlock(copy _1, const u64 72) nocollect   @247:5
-  gc.leave   @243:7
-  return   @243:7
+  gc.enter   @259:7
+  gc.roots _1   @259:7
+  call avant_gate_lock(copy _1, const u64 72) collects   @260:5
+  (*_1).4 = const bool true   @261:17
+  call avant_gate_broadcast(copy _1, const u64 72) nocollect   @262:5
+  call avant_gate_unlock(copy _1, const u64 72) nocollect   @263:5
+  gc.leave   @259:7
+  return   @259:7
 }
 
 fn av.std.sync/Channel(Int).new(_1: i64) -> ref %std.sync.Channel(Int) frame @lib/std/sync.av:34:5 {
