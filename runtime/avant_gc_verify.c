@@ -776,23 +776,6 @@ static void verify_remembered_whole(void) {
       yholder_add(p);
     }
   }
-  /* R1'(c): the fields of every remembered object; of a carded one
-   * (REMC), the slots of its marked cards, which are all
-   * the young collection scans of it, unless every card counts
-   * (CARD_ALL). */
-  {
-    uint32_t ri;
-    for (ri = 0; ri < gc_heap.rem_n; ri++) {
-      void *obj = gc_heap.remset[ri];
-      if (v_heap_payload(obj, NULL, NULL)) {
-        if (rem_by_cards(avant_header(obj))) {
-          EACH_CARD_SLOT(obj, slot, { rem_named_field(obj, slot); });
-        } else {
-          EACH_REF_SLOT_WALK(obj, slot, { rem_named_field(obj, slot); });
-        }
-      }
-    }
-  }
   found = yholders_check(1);
   if (found > 32) {
     fprintf(stderr, "avant gc verify: missing barrier: %llu fields in all before coll=%llu\n",

@@ -179,9 +179,15 @@ void avant_gc_finalizer_add(void *obj, void *code, void *env) {
   pthread_mutex_lock(&gc_fin_mu);
   for (f = gc_fin_head; f; f = f->next) {
     if (f->obj == obj) {
+      int had_heap_env = (f->env && avant_is_heap(f->env));
       f->code = code;
       f->env = env;
       pthread_mutex_unlock(&gc_fin_mu);
+      if (had_heap_env) {
+        gc_lock(&gc_heap.world);
+        gc_proof_break(PROOF_REF_LOST);
+        pthread_mutex_unlock(&gc_heap.world);
+      }
       return;
     }
   }
@@ -1127,15 +1133,19 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
   if (gc_heap.quarantine) {
     gc_quarantine_seal();
   }
+  int run_fin = (gc_fin_pending != NULL);
+  if (run_fin) {
+    gc_proof_break(PROOF_REF_LOST);
+  }
+  gc_heap.stress_now = 0;
   gc_thread.collecting = 0;
   if (resume) {
     gc_resume_world();
   }
-  if (gc_fin_pending) {
+  if (run_fin) {
     pthread_mutex_unlock(&gc_heap.world);
     gc_finalizers_run_pending();
     gc_lock(&gc_heap.world);
-    gc_proof_break(PROOF_REF_LOST);
   }
 }
 

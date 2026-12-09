@@ -94,6 +94,7 @@ pub class Channel(T) {
             // Closed or timed out before a receiver took it: the value goes back.
             self.cell = nil
             self.has = false
+            self.sent = sent - 1
             avant_gate_broadcast(gate)
           }
         }
@@ -133,6 +134,8 @@ pub class Channel(T) {
           }
         }
         ok = true
+      } else if timed_out && !closed && count < cap && send_waiters > 0 {
+        avant_gate_signal(gate)
       }
     }
     avant_gate_unlock(gate)

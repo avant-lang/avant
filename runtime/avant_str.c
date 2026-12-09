@@ -1063,7 +1063,11 @@ int32_t avant_str_cmp(const char *a, const char *b) {
       memcpy(&a0, a, 8);
       memcpy(&b0, b, 8);
       if (a0 != b0) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         return __builtin_bswap64(a0) < __builtin_bswap64(b0) ? -1 : 1;
+#else
+        return a0 < b0 ? -1 : 1;
+#endif
       }
       if (n > 8) {
         int c = memcmp(a + 8, b + 8, n - 8);
@@ -1076,7 +1080,11 @@ int32_t avant_str_cmp(const char *a, const char *b) {
       memcpy(&a0, a, 4);
       memcpy(&b0, b, 4);
       if (a0 != b0) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         return __builtin_bswap32(a0) < __builtin_bswap32(b0) ? -1 : 1;
+#else
+        return a0 < b0 ? -1 : 1;
+#endif
       }
       if (n > 4) {
         int c = memcmp(a + 4, b + 4, n - 4);
