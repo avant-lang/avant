@@ -138,7 +138,9 @@ void gc_finalizers_forward(void) {
 }
 
 static int32_t gc_fin_call_trampoline(void *code, void *env) {
+  avant_task_cb_enter();
   ((void (*)(void *))code)(env);
+  avant_task_cb_leave();
   return 0;
 }
 
