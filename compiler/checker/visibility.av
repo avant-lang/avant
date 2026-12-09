@@ -1540,8 +1540,18 @@ pub fn moved_io_name(name: String): String {
   ""
 }
 
+pub fn (checker_self: Checker) has_err_at(loc: Location): Bool {
+  prefix = "${loc.show()}: "
+  for e in checker_self.errors.items {
+    if e.show().starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) type_part_seen_skip(tn: TypeName, skip: Set(String)) {
-  if tn.pinned {
+  if tn.pinned || checker_self.has_err_at(tn.loc) {
     return
   }
   if !tn.fn_type && tn.members.size == 0 && tn.mod_name.size == 0 && skip.has(tn.name) {
