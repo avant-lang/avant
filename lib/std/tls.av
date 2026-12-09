@@ -132,7 +132,7 @@ pub class Conn {
       if ms < 0 {
         return TlsError { msg: "read timeout must be >= 0" }
       }
-      if ssl_rt.avant_ssl_set_timeouts(p, ms.to_i32(), -1) != 0 {
+      if ssl_rt.avant_ssl_set_timeouts(p, clamp_i32_ms(ms), -1) != 0 {
         return last_err("set_read_timeout failed")
       }
       return
@@ -145,7 +145,7 @@ pub class Conn {
       if ms < 0 {
         return TlsError { msg: "write timeout must be >= 0" }
       }
-      if ssl_rt.avant_ssl_set_timeouts(p, -1, ms.to_i32()) != 0 {
+      if ssl_rt.avant_ssl_set_timeouts(p, -1, clamp_i32_ms(ms)) != 0 {
         return last_err("set_write_timeout failed")
       }
       return
@@ -219,7 +219,13 @@ pub class Listener {
 }
 
 pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | TlsError {
-  if p = ssl_rt.avant_ssl_tcp_connect(host, port.to_i32(), timeout_ms.to_i32()) {
+  if port < 1 || port > 65535 {
+    return TlsError { msg: "invalid port ${port}" }
+  }
+  if timeout_ms < 0 {
+    return TlsError { msg: "timeout must be >= 0" }
+  }
+  if p = ssl_rt.avant_ssl_tcp_connect(host, port.to_i32(), clamp_i32_ms(timeout_ms)) {
     return Conn.new(p)
   }
   last_err("could not connect to ${host}:${port}")
@@ -235,6 +241,9 @@ pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String 
 }
 
 pub fn listen(port: Int, cert_path: String, key_path: String, host: String = "127.0.0.1"): Listener | TlsError {
+  if port < 0 || port > 65535 {
+    return TlsError { msg: "invalid port ${port}" }
+  }
   if p = ssl_rt.avant_ssl_listen(host, port.to_i32(), cert_path, key_path) {
     bp = ssl_rt.avant_ssl_listener_port(p).to_i()
     return Listener.new(p, bp)
