@@ -202,6 +202,38 @@ pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
         return true
       }
     }
+    return false
+  }
+  if t.is_union() {
+    if t.name.size > 0 {
+      key = "U:${t.mod_name}::${t.name}"
+      if seen.has(key) {
+        return false
+      }
+      seen.add(key)
+    }
+    for m in t.members {
+      if mir_shareable_holds_collection_seen(m, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    key = "A:${t.mod_name}::${t.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if mir_shareable_holds_collection_seen(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
   }
   false
 }

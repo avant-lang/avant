@@ -553,7 +553,7 @@ pub fn (checker_self: Checker) bound_cont_of(e: Expr): String {
     return checker_self.cs_cont_of_var(e.ident)
   }
   if e.kind == ex_binary && (e.op == tk_minus || e.op == tk_plus) {
-    if l = e.left {
+    if l = e.left, r = e.right, checker_self.lit_small(r) {
       return checker_self.bound_cont_of(l)
     }
   }
@@ -1415,9 +1415,6 @@ pub fn (checker_self: Checker) expr_nonneg(e: Expr): Bool {
       return false
     }
     if e.op == tk_minus {
-      if l = e.left, r = e.right, r.kind == ex_int {
-        return checker_self.expr_nonneg(l)
-      }
       return false
     }
   }
@@ -1691,7 +1688,7 @@ pub fn (checker_self: Checker) cap_after_assign(v: String, op: Int, val: Expr) {
   checker_self.cap_kill_guards(v)
   if op == tk_eq {
     if checker_self.is_sqrt_toi(val) && checker_self.sqrt_src_nonneg(val) {
-      checker_self.cap_put(v, 46340)
+      checker_self.cap_put(v, 3037000499)
       checker_self.nn_add(v)
       return
     }
@@ -1837,6 +1834,10 @@ pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
   }
   for name in names {
     checker_self.cap_remove(name)
+    checker_self.nn_remove(name)
+    checker_self.sv_remove_var(name)
+    checker_self.bv_remove_var(name)
+    checker_self.cs_remove_var(name)
   }
 }
 
@@ -2015,7 +2016,7 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
             return true
           }
           if rt.is_buf() {
-            if name == "clear" {
+            if name == "clear" || name == "consume" {
               return checker_self.expr_root_name(r) == c || rt.same_as(cty)
             }
             return false

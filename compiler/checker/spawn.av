@@ -222,6 +222,21 @@ pub fn (checker_self: Checker) note_handles_seen(ty: Ty, loc: Location, what: St
     for m in ty.members {
       checker_self.note_handles_seen(m, loc, what, seen)
     }
+    return
+  }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          checker_self.note_handles_seen(pt, loc, what, seen)
+        }
+      }
+    }
   }
 }
 
@@ -361,11 +376,25 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
 
 pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String, rw: ReceiverWrites) {
   if e.kind == ex_call && e.resolved.size > 0 {
-    if rec = e.receiver, rec.kind == ex_field {
+    if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
         if obj = const_class_owner(rec), ot = obj.ty {
           if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
-            checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rec.ident} of const class ${ot.show()}: a const class sets its fields only in initialize")
+            rname = if rec.kind == ex_field { rec.ident } else { "element" }
+            checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+            return
+          }
+        }
+      }
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.resolved.size > 0 {
+    if rec = e.object, rec.kind == ex_field || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        if obj = const_class_owner(rec), ot = obj.ty {
+          if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
+            rname = if rec.kind == ex_field { rec.ident } else { "element" }
+            checker_self.fail(e.loc, "cannot call mutating method ${e.ident} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
             return
           }
         }
@@ -477,15 +506,25 @@ pub fn (checker_self: Checker) ty_needs_share_freeze_seen(ty: Ty, seen: Set(Stri
   false
 }
 
-// Walks an ex_field chain to its root expression (`c.a.b` -> `c`).
+// Walks an ex_field / inline-array ex_index chain to its root expression (`c.a.b`, `c.arr[0]` -> `c`).
 fn field_chain_root(e: Expr): Expr {
   cur = e
-  while cur.kind == ex_field {
-    if obj = cur.object {
-      cur = obj
-    } else {
+  while true {
+    if cur.kind == ex_field {
+      if obj = cur.object {
+        cur = obj
+        continue
+      }
       break
     }
+    if cur.kind == ex_index {
+      if l = cur.left, lt = l.ty, lt.is_carray() {
+        cur = l
+        continue
+      }
+      break
+    }
+    break
   }
   cur
 }
@@ -1104,7 +1143,7 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
     }
     seen.add(k)
     for f in ty.fields {
-      if !checker_self.copyable_for_spawn_seen(f.ty, seen) {
+      if !checker_self.leaves_mutex_with_seen(f.ty, seen) {
         return false
       }
     }

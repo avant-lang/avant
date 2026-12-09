@@ -973,6 +973,115 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
         lw.freeze_shareable_seen(fv, f.ty, loc, seen)
       }
     }
+    return
+  }
+  if t.is_union() {
+    if t.name.size > 0 {
+      key = "U:${t.mod_name}::${t.name}"
+      if seen.has(key) {
+        return
+      }
+      seen.add(key)
+    }
+    mt = lw.ty_at(t, loc, "a shared union")
+    if lw.failed() {
+      return
+    }
+    h = lw.hold(v, mt)
+    if b.types.kind(mt) == mk_ref {
+      for m in t.members {
+        if !m.is_nil() && mir_shareable_holds_collection(m) {
+          lw.at(loc)
+          do_b = b.block()
+          done_b = b.block()
+          cond = lw.tmp(mt_bool, b.rv_cmp(mop_ne, b.copy_local(h), b.c_null(mt)))
+          b.branch(cond, do_b, done_b)
+          b.at(do_b)
+          lw.freeze_shareable_seen(b.copy_local(h), m, loc, seen)
+          b.goto(done_b)
+          b.at(done_b)
+          break
+        }
+      }
+      return
+    }
+    l = b.types.layout_of(mt)
+    lw.at(loc)
+    tag = lw.hold(lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(h), 0)))), mt_i32)
+    slot = 0
+    for mi, m in t.members {
+      if m.is_nil() {
+        continue
+      }
+      if mir_shareable_holds_collection(m) {
+        lw.at(loc)
+        hit_b = b.block()
+        next_b = b.block()
+        cond = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(tag), b.c_i32(mi)))
+        b.branch(cond, hit_b, next_b)
+        b.at(hit_b)
+        ft = b.types.layouts[l].fields[slot + 1]
+        fv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.pl(h), slot + 1))))
+        lw.freeze_shareable_seen(fv, m, loc, seen)
+        b.goto(next_b)
+        b.at(next_b)
+      }
+      slot += 1
+    }
+    return
+  }
+  if t.is_adt() {
+    key = "A:${t.mod_name}::${t.name}"
+    if seen.has(key) {
+      return
+    }
+    seen.add(key)
+    mt = lw.ty_at(t, loc, "a shared enum")
+    if lw.failed() {
+      return
+    }
+    h = lw.hold(v, mt)
+    l = b.types.layout_of(mt)
+    lw.at(loc)
+    tag = lw.hold(lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(h), 0)))), mt_i32)
+    vnames = t.enum_names()
+    for vi in 0..vnames.size {
+      ps = t.adt_payloads(vi)
+      has_col = false
+      for pt in ps {
+        if mir_shareable_holds_collection(pt) {
+          has_col = true
+        }
+      }
+      if !has_col {
+        continue
+      }
+      lw.at(loc)
+      hit_b = b.block()
+      next_b = b.block()
+      cond = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(tag), b.c_i32(vi)))
+      b.branch(cond, hit_b, next_b)
+      b.at(hit_b)
+      if ps.size == 1 {
+        ft = b.types.layouts[l].fields[vi + 1]
+        fv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.pl(h), vi + 1))))
+        lw.freeze_shareable_seen(fv, ps[0], loc, seen)
+      } else {
+        tt = b.types.layouts[l].fields[vi + 1]
+        tl = b.types.layout_of(tt)
+        th = lw.hold(lw.tmp(tt, b.rv_use(b.copy(b.field(b.pl(h), vi + 1)))), tt)
+        for pi, pt in ps {
+          if mir_shareable_holds_collection(pt) {
+            lw.at(loc)
+            ft = b.types.layouts[tl].fields[pi]
+            fv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.pl(th), pi))))
+            lw.freeze_shareable_seen(fv, pt, loc, seen)
+          }
+        }
+      }
+      b.goto(next_b)
+      b.at(next_b)
+    }
   }
 }
 
@@ -1145,28 +1254,39 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
         lw.refuse(st.loc, "compound assignment to an element of type ${want.show()}")
         return
       }
-      lw.lw_task.store_check = ct.is_array()
-      p2 = lw.index_place(t)
+      i_op = lw.hold(lw.snap(lw.lower_index(ix), arr), mt_int)
+      a_op = lw.lower_expr(arr)
       if lw.failed() {
         return
       }
+      lw.at(t.loc)
+      h = lw.hold(a_op, aty)
+      p_read = lw.seq_place(h, aty, b.copy_local(i_op), t.proven)
       lw.at(st.loc)
       vty = et
-      cur = lw.tmp(et, b.rv_use(b.copy(lw.clone_place(p2))))
+      cur = lw.hold(lw.tmp(et, b.rv_use(b.copy(p_read))), et)
+      cur_op = b.copy_local(cur)
       if ct.is_buf() {
         vty = mt_int
-        cur = lw.tmp(mt_int, b.rv_cast(cur, mt_int))
+        cur_op = lw.tmp(mt_int, b.rv_cast(cur_op, mt_int))
       }
       rhs = lw.lower_expr(v)
       if lw.failed() {
         return
       }
-      r = lw.compound_arith(st, vty, cur, rhs, v)
+      r = lw.compound_arith(st, vty, cur_op, rhs, v)
       lw.at(st.loc)
       if ct.is_buf() {
         r = lw.byte_of(r, st.loc)
       }
-      lw.store_place(p2, et, r)
+      lw.at(t.loc)
+      lw.seq_bounds(h, b.copy_local(i_op), false)
+      if ct.is_array() && (lw.lw_m.shared || lw.lw_m.verdicts) {
+        lw.frozen_check(h, mir_frozen_store(), t.loc)
+      }
+      p_write = lw.seq_elem(h, aty, b.copy_local(i_op))
+      lw.at(st.loc)
+      lw.store_place(p_write, et, r)
       return
     }
   }

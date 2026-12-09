@@ -523,7 +523,8 @@ pub class LlEmit {
           ty = mt.pointee
         }
       } else if pr.kind == mpk_field {
-        off = if self.ts.layouts[mt.layout].kind == mlk_cunion {
+        is_cunion = self.ts.layouts[mt.layout].kind == mlk_cunion
+        off = if is_cunion {
           // C union: every member sits at offset 0.
           0
         } else {
@@ -537,9 +538,11 @@ pub class LlEmit {
           region = 2 + pr.field
         } else if pend == 3 {
           region = 5
-          foff = off
+          foff = if is_cunion { -1 } else { off }
         } else if region == 5 {
-          if foff >= 0 {
+          if is_cunion {
+            foff = -1
+          } else if foff >= 0 {
             foff += off
           }
         } else if region > 1 {
