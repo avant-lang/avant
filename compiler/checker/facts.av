@@ -1827,14 +1827,154 @@ pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(St
   }
 }
 
+pub fn (checker_self: Checker) step_is_nonneg_inv(v: Expr, assigned: Array(String)): Bool {
+  if v.kind == ex_int {
+    return true
+  }
+  if v.kind == ex_name {
+    return !assigned.has(v.ident) && checker_self.nn_has(v.ident)
+  }
+  false
+}
+
+pub fn (checker_self: Checker) deep_ivar_inv_stmt(s: Stmt, ivar: String, assigned: Array(String)): Bool {
+  if s.kind == st_assign {
+    if t = s.target, t.kind == ex_name && t.ident == ivar {
+      if s.op == tk_plus_eq {
+        if v = s.value, checker_self.step_is_nonneg_inv(v, assigned) {
+          return checker_self.deep_ivar_inv_rest(s, ivar, assigned)
+        }
+        return false
+      }
+      if s.op == tk_eq {
+        if v = s.value, v.kind == ex_binary && v.op == tk_plus, l = v.left, r = v.right {
+          if l.kind == ex_name && l.ident == ivar && checker_self.step_is_nonneg_inv(r, assigned) {
+            return checker_self.deep_ivar_inv_rest(s, ivar, assigned)
+          }
+          if r.kind == ex_name && r.ident == ivar && checker_self.step_is_nonneg_inv(l, assigned) {
+            return checker_self.deep_ivar_inv_rest(s, ivar, assigned)
+          }
+        }
+        return false
+      }
+      return false
+    }
+  }
+  checker_self.deep_ivar_inv_rest(s, ivar, assigned)
+}
+
+pub fn (checker_self: Checker) deep_ivar_inv_rest(s: Stmt, ivar: String, assigned: Array(String)): Bool {
+  for st in s.then_body {
+    if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+      return false
+    }
+  }
+  for st in s.else_body {
+    if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+      return false
+    }
+  }
+  for st in s.body {
+    if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+      return false
+    }
+  }
+  if e = s.expr, !checker_self.deep_ivar_inv_expr(e, ivar, assigned) {
+    return false
+  }
+  if c = s.cond, !checker_self.deep_ivar_inv_expr(c, ivar, assigned) {
+    return false
+  }
+  if v = s.value, !checker_self.deep_ivar_inv_expr(v, ivar, assigned) {
+    return false
+  }
+  true
+}
+
+pub fn (checker_self: Checker) deep_ivar_inv_expr(e: Expr, ivar: String, assigned: Array(String)): Bool {
+  if inner = e.inner, !checker_self.deep_ivar_inv_expr(inner, ivar, assigned) {
+    return false
+  }
+  if l = e.left, !checker_self.deep_ivar_inv_expr(l, ivar, assigned) {
+    return false
+  }
+  if r = e.right, !checker_self.deep_ivar_inv_expr(r, ivar, assigned) {
+    return false
+  }
+  if obj = e.object, !checker_self.deep_ivar_inv_expr(obj, ivar, assigned) {
+    return false
+  }
+  if recv = e.receiver, !checker_self.deep_ivar_inv_expr(recv, ivar, assigned) {
+    return false
+  }
+  for arg in e.args {
+    if !checker_self.deep_ivar_inv_expr(arg, ivar, assigned) {
+      return false
+    }
+  }
+  for elem in e.elems {
+    if !checker_self.deep_ivar_inv_expr(elem, ivar, assigned) {
+      return false
+    }
+  }
+  for field_expr in e.field_exprs {
+    if !checker_self.deep_ivar_inv_expr(field_expr, ivar, assigned) {
+      return false
+    }
+  }
+  if sz = e.size_expr, !checker_self.deep_ivar_inv_expr(sz, ivar, assigned) {
+    return false
+  }
+  if c = e.cond, !checker_self.deep_ivar_inv_expr(c, ivar, assigned) {
+    return false
+  }
+  if b = e.block {
+    for st in b.body {
+      if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+        return false
+      }
+    }
+  }
+  for cs in e.cases {
+    for st in cs.body {
+      if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+        return false
+      }
+    }
+  }
+  for st in e.else_body {
+    if !checker_self.deep_ivar_inv_stmt(st, ivar, assigned) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn (checker_self: Checker) body_ivar_inv_ok(body: Array(Stmt), ivar: String, assigned: Array(String)): Bool {
+  for stmt in body {
+    if !checker_self.deep_ivar_inv_stmt(stmt, ivar, assigned) {
+      return false
+    }
+  }
+  true
+}
+
 pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
   names: Array(String) = []
   for stmt in body {
     checker_self.cap_collect_assigned_stmt(stmt, names)
   }
+  keep_nn: Array(String) = []
+  for name in names {
+    if checker_self.nn_has(name) && checker_self.body_ivar_inv_ok(body, name, names) {
+      keep_nn.push(name)
+    }
+  }
   for name in names {
     checker_self.cap_remove(name)
-    checker_self.nn_remove(name)
+    if !keep_nn.has(name) {
+      checker_self.nn_remove(name)
+    }
     checker_self.sv_remove_var(name)
     checker_self.bv_remove_var(name)
     checker_self.cs_remove_var(name)
