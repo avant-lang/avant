@@ -1184,7 +1184,7 @@ static void *split_limit(const char *s, const char *sep, int64_t limit) {
   size_t m;
   size_t i;
   size_t start;
-  int32_t count = 1;
+  uint64_t count = 1;
   AvantArray *a = NULL;
   if (!s) {
     s = AVANT_STR_EMPTY;
@@ -1197,23 +1197,26 @@ static void *split_limit(const char *s, const char *sep, int64_t limit) {
   if (m == 0) {
     avant_trap_text("split separator is empty");
   }
-  for (i = 0; i + m <= n && (limit < 1 || count < limit); i++) {
+  for (i = 0; i + m <= n && (limit < 1 || count < (uint64_t)limit); i++) {
     if (memcmp(d + i, e, m) == 0) {
       count++;
       i += m - 1;
     }
   }
+  if (count > (uint64_t)avant_array_max(sizeof(char *))) {
+    avant_trap_array_size(sizeof(char *));
+  }
   AVANT_GC_SCOPE(3);
   AVANT_GC_ROOT(0, &s);
   AVANT_GC_ROOT(1, &sep);
   AVANT_GC_ROOT(2, &a);
-  a = (AvantArray *)str_array_new(count);
+  a = (AvantArray *)str_array_new((int32_t)count);
   start = 0;
   i = 0;
   /* RC2: both texts' bytes are formed again after each allocation. */
   d = avant_str_bytes(s, &n);
   e = avant_str_bytes(sep, &m);
-  while (i + m <= n && a->size + 1 < count) {
+  while (i + m <= n && (uint64_t)(a->size + 1) < count) {
     if (memcmp(d + i, e, m) == 0) {
       char *p = str_part(s, start, i - start);
       str_array_put(a, p);

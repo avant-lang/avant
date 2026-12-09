@@ -1839,6 +1839,9 @@ char *avant_file_identity(const char *path) {
  * starts. Internal plumbing (the probe cache), no prelude name. */
 void avant_env_set(const char *name, const char *value) {
   if (name && name[0] && value) {
+    AVANT_GC_SCOPE(2);
+    AVANT_GC_ROOT(0, &name);
+    AVANT_GC_ROOT(1, &value);
     avant_gc_lock(&avant_env_mu);
     setenv(name, value, 1);
     pthread_mutex_unlock(&avant_env_mu);
@@ -1866,6 +1869,8 @@ char *avant_env_get(const char *name, int32_t *ok) {
   if (!name) {
     return NULL;
   }
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &name);
   /* A terminated name (avant_file_exists). */
   name = avant_str_flat(name);
   /* The value is copied to C memory under the environment's lock: a

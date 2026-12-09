@@ -220,6 +220,13 @@ avant_int avant_sys_env_set(const char *name, const char *value) {
     g_sys_errno = EINVAL;
     return -1;
   }
+  if (value && avant_str_n(value) != strlen(value)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
+  AVANT_GC_SCOPE(2);
+  AVANT_GC_ROOT(0, &name);
+  AVANT_GC_ROOT(1, &value);
   avant_gc_lock(&avant_env_mu);
   int rc = setenv(name, value ? value : "", 1);
   int e = errno;
