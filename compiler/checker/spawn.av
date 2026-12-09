@@ -303,19 +303,30 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
   }
 }
 
-// Walks an ex_field chain (e.g. `cfg.pos.x`) and returns the first
-// ancestor expression whose type is a const class, or nil.
+// Walks an ex_field / inline-array ex_index chain (e.g. `cfg.pos.x`,
+// `cfg.a[0]`) and returns the first ancestor expression whose type is a
+// const class, or nil.
 fn const_class_owner(e: Expr): Expr? {
   cur = e
-  while cur.kind == ex_field {
-    if obj = cur.object {
-      if ot = obj.ty, ot.is_class() && ot.is_const {
-        return obj
+  while true {
+    if cur.kind == ex_field {
+      if obj = cur.object {
+        if ot = obj.ty, ot.is_class() && ot.is_const {
+          return obj
+        }
+        cur = obj
+        continue
       }
-      cur = obj
-    } else {
       return nil
     }
+    if cur.kind == ex_index {
+      if l = cur.left, lt = l.ty, lt.is_carray() {
+        cur = l
+        continue
+      }
+      return nil
+    }
+    break
   }
   nil
 }
@@ -326,10 +337,11 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
       return
     }
     if st.kind == st_assign {
-      if t = st.target, t.kind == ex_field {
+      if t = st.target, t.kind == ex_field || (t.kind == ex_index && (if l = t.left, lt = l.ty { lt.is_carray() } else { false })) {
         if obj = const_class_owner(t), ot = obj.ty {
           if !(in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && obj.ident == "self") {
-            checker_self.fail(t.loc, "cannot assign field ${t.ident} of const class ${ot.show()}: a const class sets its fields only in initialize")
+            fname = if t.kind == ex_field { t.ident } else { "element" }
+            checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()}: a const class sets its fields only in initialize")
             return
           }
         }

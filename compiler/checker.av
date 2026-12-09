@@ -2302,6 +2302,7 @@ pub class Checker {
       return t_void()
     }
     if k == ex_name {
+      self.ctx.carray_ok = carray_flag
       return check_name(expr, has_want, want)
     }
     if k == ex_enum_lit {
@@ -3320,7 +3321,7 @@ pub class Checker {
             return field_ty
           }
           check_field_visible(object, expr.ident, expr.loc)
-          return field_ty
+          return carray_member(expr, field_ty, carray_here)
         }
         has_zero = false
         for mi in method_indices_named(expr.ident) {
@@ -4560,6 +4561,8 @@ pub class Checker {
       return existing
     }
     if field_ty = implicit_field(expr.ident) {
+      carray_here = self.ctx.carray_ok
+      self.ctx.carray_ok = false
       if k0 = self.known_mods.get(expr.ident), qualifier_ok(expr.ident, self.current_module) {
         // A field and a module of one name: neither wins silently.
         if module_is_method(expr.ident, expr.loc) {
@@ -4577,10 +4580,10 @@ pub class Checker {
         check_expr(r0)
         expr.kind = ex_field
         expr.object = r0
-        return field_ty
+        return carray_member(expr, field_ty, carray_here)
       }
       expr.implicit_field = true
-      return field_ty
+      return carray_member(expr, field_ty, carray_here)
     }
     if k = self.known_mods.get(expr.ident), qualifier_ok(expr.ident, self.current_module) {
       if module_is_method(expr.ident, expr.loc) {

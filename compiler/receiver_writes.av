@@ -222,54 +222,83 @@ pub class ReceiverWrites {
 }
 
 // Whether e is the receiver (named recv) or a place reached from it
-// through struct fields only (`self`, `self.pos`, `self.pos.x`, an
-// implicit field `pos`).
+// through struct fields and inline arrays only (`self`, `self.pos`,
+// `self.pos.x`, `self.a[i]`, an implicit field `pos`).
 pub fn rw_self_place(e: Expr, recv: String): Bool {
   x = e
-  while x.kind == ex_field && !x.method_call {
-    if o = x.object, ot = o.ty, ot.is_struct() {
-      x = o
-    } else {
+  while true {
+    if x.kind == ex_field && !x.method_call {
+      if o = x.object, ot = o.ty, ot.is_struct() {
+        x = o
+        continue
+      }
       return false
     }
+    if x.kind == ex_index {
+      if l = x.left, lt = l.ty, lt.is_carray() {
+        x = l
+        continue
+      }
+      return false
+    }
+    break
   }
   x.kind == ex_name && (x.ident == recv || x.implicit_field)
 }
 
 // Whether e is a place inside an Array's element through struct fields
-// only (`xs[i]`, `xs[i].pos`): a write there changes the array's buffer.
+// and inline arrays only (`xs[i]`, `xs[i].pos`, `xs[i].a[j]`): a write
+// there changes the array's buffer.
 pub fn rw_element_place(e: Expr): Bool {
   x = e
-  while x.kind == ex_field && !x.method_call {
-    if o = x.object, ot = o.ty, ot.is_struct() {
-      x = o
-    } else {
+  while true {
+    if x.kind == ex_field && !x.method_call {
+      if o = x.object, ot = o.ty, ot.is_struct() {
+        x = o
+        continue
+      }
       return false
     }
-  }
-  if x.kind == ex_index {
-    if l = x.left, lt = l.ty {
-      return lt.is_array()
+    if x.kind == ex_index {
+      if l = x.left, lt = l.ty {
+        if lt.is_carray() {
+          x = l
+          continue
+        }
+        return lt.is_array()
+      }
+      return false
     }
+    break
   }
   false
 }
 
 // The Array whose buffer holds the element place e (`xs[i]`,
-// `xs[i].pos`, `a.bs[0].cs[j]`: the innermost index), or nil.
+// `xs[i].pos`, `xs[i].a[j]`, `a.bs[0].cs[j]`: the innermost index), or nil.
 pub fn rw_element_array(e: Expr): Ty? {
   x = e
-  while x.kind == ex_field && !x.method_call {
-    if o = x.object, ot = o.ty, ot.is_struct() {
-      x = o
-    } else {
+  while true {
+    if x.kind == ex_field && !x.method_call {
+      if o = x.object, ot = o.ty, ot.is_struct() {
+        x = o
+        continue
+      }
       return nil
     }
-  }
-  if x.kind == ex_index {
-    if l = x.left, lt = l.ty, lt.is_array() {
-      return lt
+    if x.kind == ex_index {
+      if l = x.left, lt = l.ty {
+        if lt.is_carray() {
+          x = l
+          continue
+        }
+        if lt.is_array() {
+          return lt
+        }
+      }
+      return nil
     }
+    break
   }
   nil
 }

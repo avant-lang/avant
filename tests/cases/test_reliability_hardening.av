@@ -1,0 +1,237 @@
+// Regression tests covering compiler/MIR soundness, runtime/GC/concurrency,
+// and FFI/stdlib hardening fixes.
+import std.sync
+import std.ffi
+import std.gc
+import std.net
+
+lib c_defs {
+  struct CharBuf {
+    buf: UInt8[16]
+  }
+  fun calloc(n: UInt64, sz: UInt64): Ptr(CharBuf)?
+  fun free(p: Ptr(CharBuf))
+}
+
+struct InlineArrStruct {
+  pub vals: Int[4]
+
+  pub fn set_first(v: Int) {
+    self.vals[0] = v
+  }
+}
+
+class InlineArrClass {
+  pub vals: Int[4]
+
+  pub fn initialize {
+    self.vals[0] = 10
+    self.vals[1] = 20
+  }
+}
+
+struct Big64 {
+  pub a: Int = 1
+  pub b: Int = 2
+  pub c: Int = 3
+  pub d: Int = 4
+  pub e: Int = 5
+  pub f: Int = 6
+  pub g: Int = 7
+  pub h: Int = 8
+}
+
+class FinTarget {
+  pub tag: Int
+
+  pub fn initialize(self.tag) {
+  }
+}
+
+fn check(cond: Bool, label: String, fails: Array(String)) {
+  if !cond {
+    fails.push(label)
+  }
+}
+
+fn test_carray_to_s_and_inline_arrays(fails: Array(String)) {
+  if cb = c_defs.calloc(1, 16) {
+    cb.buf[0] = 65
+    cb.buf[1] = 66
+    cb.buf[2] = 67
+    cb.buf[3] = 0
+    for i in 0..50 {
+      s = cb.buf.to_s()
+      check(s == "ABC", "carray.to_s() iter ${i}", fails)
+    }
+    c_defs.free(cb)
+  } else {
+    fails.push("calloc CharBuf failed")
+  }
+  // Struct inline array mutation through method & Array(Struct) element.
+  xs: Array(InlineArrStruct) = [InlineArrStruct { }]
+  xs[0].set_first(77)
+  check(xs[0].vals[0] == 77, "struct inline array method write", fails)
+  xs[0].vals[1] = 88
+  check(xs[0].vals[1] == 88, "array element struct inline array write", fails)
+  ic = InlineArrClass.new()
+  check(ic.vals[0] == 10 && ic.vals[1] == 20, "class inline array init", fails)
+}
+
+fn test_array_grow_one_elem_64b(fails: Array(String)) {
+  base: Array(Big64) = [Big64 { }, Big64 { }]
+  one = base.slice(0, 1)
+  check(one.size == 1, "slice size 1", fails)
+  // Growing a 1-element 64-byte struct array used to infinite-loop in array_grow.
+  one.push(Big64 { })
+  one.push(Big64 { })
+  check(one.size == 3, "grew 1-elem 64B struct array", fails)
+  check(one[2].h == 8, "grew 64B struct field intact", fails)
+}
+
+fn test_rendezvous_channel_timeout_recovery(fails: Array(String)) {
+  ch = sync.Channel(Int).new(0)
+  // Timed-out send must decrement `sent` so subsequent rendezvous sends do not deadlock.
+  ok1 = ch.send(42, 5)
+  check(!ok1, "rendezvous send timed out", fails)
+  ok2 = ch.send(43, 5)
+  check(!ok2, "second rendezvous send timed out", fails)
+  t = spawn {
+    ch.recv(500) ?? -1
+  }
+  ok3 = ch.send(99, 500)
+  check(ok3, "rendezvous send after timeouts succeeded", fails)
+  got = if v = t.join() { v } else { -2 }
+  check(got == 99, "rendezvous recv got 99 after prior timeouts", fails)
+}
+
+fn test_buffered_channel_timeout_wakeup(fails: Array(String)) {
+  ch = sync.Channel(Int).new(1)
+  check(ch.try_send(1), "fill buffered channel", fails)
+  // One sender times out quickly while another waits longer.
+  t_short = spawn {
+    ch.send(2, 10)
+  }
+  t_long = spawn {
+    ch.send(3, 1000)
+  }
+  // Wait for the short sender to finish (it will time out because the channel stays full).
+  short_ok = if v = t_short.join() { v } else { false }
+  check(!short_ok, "short sender timed out while channel full", fails)
+  // Now drain the initial item; the long waiter must wake and send 3.
+  v1 = ch.recv(1000) ?? -1
+  check(v1 == 1, "drained initial item", fails)
+  ok_long = if v = t_long.join() { v } else { false }
+  check(ok_long, "long waiter woke and sent", fails)
+  v2 = ch.recv(1000) ?? -1
+  check(v2 == 3, "received long waiter item", fails)
+}
+
+fn test_with_buf_bytes_trap_releases_pin(fails: Array(String)) {
+  for i in 0..10 {
+    t = spawn {
+      b = Buf.new()
+      b.push_str("payload-${i}")
+      ffi.with_buf_bytes(b, (p, n) {
+        if n > 0 {
+          panic("intentional trap inside with_buf_bytes")
+        }
+        0
+      })
+    }
+    res = t.join()
+    ok = if _ = res { true } else { false }
+    check(!ok, "task trapped as expected", fails)
+  }
+  gc.collect()
+}
+
+fn test_net_concurrent_gc(fails: Array(String)) {
+  port_ch = sync.Channel(Int).new(1)
+  server = spawn {
+    total = 0
+    if listener = net.TcpListener.listen("127.0.0.1", 0) {
+      _ = port_ch.send(listener.port(), 1000)
+      if conn = listener.accept(2000) {
+        buf = Buf.new()
+        for i in 0..20 {
+          if n = conn.read_into(buf, 64) {
+            if n <= 0 {
+              break
+            }
+            total += n
+            _ = conn.write("ok")
+          } else {
+            break
+          }
+        }
+        conn.close()
+      }
+      listener.close()
+    } else {
+      _ = port_ch.send(-1, 1000)
+    }
+    total
+  }
+  port = port_ch.recv(2000) ?? -1
+  if port <= 0 {
+    fails.push("TcpListener.listen failed")
+    _ = server.join()
+    return
+  }
+  gc_driver = spawn {
+    for i in 0..25 {
+      gc.collect()
+    }
+    1
+  }
+  client = net.TcpConn.connect("127.0.0.1", port, 2000) else _ {
+    fails.push("TcpConn.connect failed")
+    _ = server.join()
+    _ = gc_driver.join()
+    return
+  }
+  for i in 0..20 {
+    _ = client.write("ping")
+    reply = if r = client.read(16) { r.to_s() } else { "" }
+    check(reply == "ok", "net echo reply", fails)
+  }
+  client.close()
+  got_bytes = if v = server.join() { v } else { -1 }
+  _ = gc_driver.join()
+  check(got_bytes == 80, "server read 80 bytes under concurrent GC (got ${got_bytes})", fails)
+}
+
+fn test_finalizer_overwrite(fails: Array(String)) {
+  count = [0]
+  obj = FinTarget.new(1)
+  // Overwrite finalizer with a different closure capturing a heap object.
+  gc.finalize(obj, () {
+    count[0] += 1
+  })
+  gc.finalize(obj, () {
+    count[0] += 10
+  })
+  gc.unfinalize(obj)
+  gc.collect()
+  check(count[0] == 0, "unfinalized overwritten target did not run", fails)
+}
+
+fn main: Int {
+  fails: Array(String) = []
+  test_carray_to_s_and_inline_arrays(fails)
+  test_array_grow_one_elem_64b(fails)
+  test_rendezvous_channel_timeout_recovery(fails)
+  test_buffered_channel_timeout_wakeup(fails)
+  test_with_buf_bytes_trap_releases_pin(fails)
+  test_net_concurrent_gc(fails)
+  test_finalizer_overwrite(fails)
+  if fails.size > 0 {
+    for f in fails {
+      print("FAIL: ${f}")
+    }
+    return 1
+  }
+  print("PASS reliability hardening (7 suites)")
+  0
+}

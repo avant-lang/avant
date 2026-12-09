@@ -647,7 +647,23 @@ fn rn_str_reuse(m: MModule, f: MFunc, preds: Array(Array(Int)), skip_size: Bool)
                 ins_j.push(j)
                 ins_s.push(vs)
               }
-            } else {
+            }
+            // Evict any cached entry whose key or value is overwritten by st.dest.
+            d = st.dest
+            nn: Array(String) = []
+            nk: Array(Int) = []
+            nv: Array(Int) = []
+            for x, key in keys {
+              if key != d && vals[x] != d {
+                nn.push(names[x])
+                nk.push(key)
+                nv.push(vals[x])
+              }
+            }
+            names = nn
+            keys = nk
+            vals = nv
+            if hit < 0 {
               names.push(st.callee)
               keys.push(k)
               vals.push(st.dest)

@@ -338,6 +338,8 @@ char *avant_str_from_code_point(avant_int cp);
 /* String.from_c(p, n), Bytes.from_c(p, n): N bytes of C memory copied. */
 char *avant_str_from_c(const void *p, avant_int n);
 char *avant_str_from_c_nul(const void *p);
+char *avant_str_alloc_uninit(avant_int n);
+void avant_str_copy_bytes(char *s, const void *p, avant_int n);
 void *avant_bytes_to_buf(const char *s);
 
 void *avant_buf_new(avant_int cap);

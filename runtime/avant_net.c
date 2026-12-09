@@ -350,9 +350,10 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     pfd.fd = l->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
+    int poll_ms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
     int pr;
     do {
-      pr = poll(&pfd, 1, (int)timeout_ms);
+      pr = poll(&pfd, 1, poll_ms);
     } while (pr < 0 && errno == EINTR);
     if (pr == 0) {
       avant_gc_native_end();
@@ -461,9 +462,10 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     pfd.fd = l->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
+    int poll_ms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
     int pr;
     do {
-      pr = poll(&pfd, 1, (int)timeout_ms);
+      pr = poll(&pfd, 1, poll_ms);
     } while (pr < 0 && errno == EINTR);
     if (pr == 0) {
       avant_gc_native_end();

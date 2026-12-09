@@ -1063,7 +1063,11 @@ int32_t avant_str_cmp(const char *a, const char *b) {
       memcpy(&a0, a, 8);
       memcpy(&b0, b, 8);
       if (a0 != b0) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         return __builtin_bswap64(a0) < __builtin_bswap64(b0) ? -1 : 1;
+#else
+        return a0 < b0 ? -1 : 1;
+#endif
       }
       if (n > 8) {
         int c = memcmp(a + 8, b + 8, n - 8);
@@ -1076,7 +1080,11 @@ int32_t avant_str_cmp(const char *a, const char *b) {
       memcpy(&a0, a, 4);
       memcpy(&b0, b, 4);
       if (a0 != b0) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         return __builtin_bswap32(a0) < __builtin_bswap32(b0) ? -1 : 1;
+#else
+        return a0 < b0 ? -1 : 1;
+#endif
       }
       if (n > 4) {
         int c = memcmp(a + 4, b + 4, n - 4);
@@ -1587,6 +1595,28 @@ char *avant_str_from_c(const void *p, avant_int n) {
 char *avant_str_from_c_nul(const void *p) {
   size_t n = strlen((const char *)p);
   return avant_str_from_c(p, (avant_int)n);
+}
+
+/* Allocate a tagged String of N bytes (NUL-terminated) whose payload is
+ * filled immediately by avant_str_copy_bytes with no GC safepoint in
+ * between. Used for inline array .to_s() so no interior pointer into a
+ * GC-managed object is held across allocation. */
+/* gc-lint: holds nothing (takes only an integer length). */
+char *avant_str_alloc_uninit(avant_int n) {
+  if (n < 0) {
+    n = 0;
+  }
+  char *s = avant_str_alloc((uint64_t)n);
+  s[n] = 0;
+  avant_str_tag(s);
+  return s;
+}
+
+/* Copy N bytes from P into S (non-allocating; caller ensures N <= len(S)). */
+void avant_str_copy_bytes(char *s, const void *p, avant_int n) {
+  if (n > 0 && p) {
+    memcpy(s, p, (size_t)n);
+  }
 }
 
 /* s.replace(from, to): every FROM in S, left to right and without

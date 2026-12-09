@@ -448,23 +448,31 @@ pub fn (lw: MirLower) field_of(t: Ty, name: String, loc: Location): Int {
 }
 
 // Whether the field t is stored inside an Array's element, through
-// struct fields only (`xs[i].f`, `xs[i].pos.x`): the store changes the
-// array's buffer, so the index checks the freeze (lower_arr.av
-// index_place). A class field reached from an element is another
-// object's.
+// struct fields and inline arrays only (`xs[i].f`, `xs[i].pos.x`,
+// `xs[i].a[j]`): the store changes the array's buffer, so the index
+// checks the freeze (lower_arr.av index_place). A class field reached
+// from an element is another object's.
 pub fn mir_field_in_element(t: Expr): Bool {
   x = t
-  while x.kind == ex_field {
-    if obj = x.object, ot = obj.ty, ot.is_struct() {
-      x = obj
-    } else {
+  while true {
+    if x.kind == ex_field {
+      if obj = x.object, ot = obj.ty, ot.is_struct() {
+        x = obj
+        continue
+      }
       return false
     }
-  }
-  if x.kind == ex_index {
-    if l = x.left, lt = l.ty {
-      return lt.is_array()
+    if x.kind == ex_index {
+      if l = x.left, lt = l.ty {
+        if lt.is_carray() {
+          x = l
+          continue
+        }
+        return lt.is_array()
+      }
+      return false
     }
+    break
   }
   false
 }

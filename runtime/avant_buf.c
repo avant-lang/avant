@@ -526,7 +526,10 @@ void avant_buf_fill_appends(void *buf, void *dst_offs, void *src_offs, void *len
     if (len < 0 || d < 0 || s < 0) {
       return;
     }
-    /* In 64 bits: d + len + 1 can pass the ceiling. */
+    /* Check signed overflow before forming d + len + 1 or s + len. */
+    if (len > INT64_MAX - 1 || d > INT64_MAX - 1 - len || s > INT64_MAX - len) {
+      return;
+    }
     need = d + len + 1;
     if (need > b->cap) {
       buf_ensure_to(buf, need);
@@ -537,7 +540,7 @@ void avant_buf_fill_appends(void *buf, void *dst_offs, void *src_offs, void *len
       ex = buf_i32s(extras, n);
     }
     p = b->data;
-    if (!p || need > b->cap) {
+    if (!p || need > b->cap || s + len > b->cap) {
       return;
     }
     if (len > 0) {
@@ -581,6 +584,9 @@ void avant_buf_copy_ranges(void *dst_buf, void *src_buf, void *dst_offs, void *s
     }
     if (len == 0) {
       continue;
+    }
+    if (d > INT64_MAX - len || s > INT64_MAX - len) {
+      return;
     }
     need = d + len;
     if (need > dst->cap) {
@@ -930,7 +936,8 @@ static const uint8_t *bytes_read_check(const char *s, avant_int offset, size_t w
   size_t n = 0;
   const char *p = s ? avant_str_bytes(s, &n) : NULL;
   if (offset < 0 || (uint64_t)offset > (uint64_t)n || (uint64_t)n - (uint64_t)offset < (uint64_t)width) {
-    avant_trap_slice(offset, offset + (avant_int)width, (avant_int)n);
+    avant_int stop = offset > INT64_MAX - (avant_int)width ? INT64_MAX : offset + (avant_int)width;
+    avant_trap_slice(offset, stop, (avant_int)n);
   }
   return (const uint8_t *)(p + offset);
 }

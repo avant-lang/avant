@@ -99,6 +99,9 @@ static uint64_t chaos_mix(uint64_t z) {
 __attribute__((constructor)) static void chaos_init(void) {
   struct timespec ts;
   const char *verbose = getenv("AVANT_CHAOS_VERBOSE");
+  if (ms > 3153600000000LL) {
+    ms = 3153600000000LL;
+  }
   clock_gettime(CLOCK_REALTIME, &ts);
   chaos_seed = chaos_env("AVANT_CHAOS_SEED",
                          chaos_mix((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) ^ (uint64_t)getpid());
@@ -432,6 +435,7 @@ typedef struct AvantRecover {
   int held;
   int cb;
   int pins;
+  int32_t bpins;
   int holds;
   /* The thread's no-GC region depth (GcThread.nogc) at the recovery
    * point: a trap inside a region C opened (avant_gc_defer_enter) skips
@@ -1519,6 +1523,7 @@ static void recover_end(AvantRecover *rec) {
     g_pin_n--;
     avant_unpin(g_pins[g_pin_n]);
   }
+  avant_blocking_release(rec->bpins);
   while (g_hold_n > rec->holds) {
     avant_task_hold_end();
   }
@@ -1544,6 +1549,7 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   rec.held = g_held_n;
   rec.cb = g_cb_depth + 1;
   rec.pins = g_pin_n;
+  rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
@@ -1662,6 +1668,7 @@ static void run_task(AvantTask *t) {
   rec.held = g_held_n;
   rec.cb = g_cb_depth;
   rec.pins = g_pin_n;
+  rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
@@ -1721,6 +1728,7 @@ static void run_par(Job *job) {
   rec.held = g_held_n;
   rec.cb = g_cb_depth;
   rec.pins = g_pin_n;
+  rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
@@ -2890,6 +2898,9 @@ int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms) {
   __atomic_fetch_and(w, ~GATE_LOCKED, __ATOMIC_RELEASE);
   if (e->lock_waiters > 0) {
     pthread_cond_signal(&e->lock_cv);
+  }
+  if (ms > 3153600000000LL) {
+    ms = 3153600000000LL;
   }
   clock_gettime(CLOCK_REALTIME, &ts);
   ts.tv_sec += (time_t)(ms / 1000);

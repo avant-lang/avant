@@ -73,7 +73,7 @@ calls() {
   case "$1:$2" in
     address:runtime/*|address:compiler/mir/*|address:compiler/llvm/*|address:tests/san/*|address:tools/san-suite.sh|address:tools/san-report.py) return 0 ;;
     undefined:runtime/*|undefined:compiler/mir/*|undefined:compiler/llvm/*|undefined:tests/san/*|undefined:tools/san-suite.sh|undefined:tools/san-report.py) return 0 ;;
-    thread:runtime/avant_task.c|thread:runtime/avant_tls.c|thread:runtime/avant_chaos.h|thread:runtime/avant_gc*|thread:lib/std/sync.av|thread:tests/san/*|thread:tools/san-suite.sh|thread:tools/san-report.py) return 0 ;;
+    thread:runtime/avant_task.c|thread:runtime/avant_tls.c|thread:runtime/avant_chaos.h|thread:runtime/avant_gc*|thread:runtime/avant_net.c|thread:lib/std/sync.av|thread:lib/std/ffi.av|thread:lib/std/gc.av|thread:lib/std/net.av|thread:tests/san/*|thread:tools/san-suite.sh|thread:tools/san-report.py) return 0 ;;
     checked:compiler/mir/*|checked:compiler/checker/facts.av|checked:compiler/checker/places.av|checked:tests/cases/test_verdicts.av|checked:tools/la-modes.sh) return 0 ;;
     v4:compiler/mir/*|v4:compiler/llvm/*|v4:runtime/*|v4:tools/v4-pass.sh) return 0 ;;
     coverage:runtime/*|coverage:compiler/*|coverage:lib/*|coverage:tests/*|coverage:tools/rt-cov.sh) return 0 ;;

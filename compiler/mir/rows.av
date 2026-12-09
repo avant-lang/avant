@@ -128,10 +128,13 @@ fn rw_field_type(ts: MTypes, ty: Int): Bool {
 }
 
 // Whether a runtime helper call cannot write any field of a user class.
+// User-key hash helpers (`*_uk`) invoke user `equals`/`hash` methods,
+// which may mutate class fields.
 fn rw_call_keeps_fields(name: String): Bool {
   name.starts_with("avant_array_") || name.starts_with("avant_buf_") || name.starts_with("avant_str_") ||
   name.starts_with("avant_trap_") || name.starts_with("avant_alloc") || name.starts_with("avant_bits_") ||
-  name.starts_with("avant_math_") || name.starts_with("avant_hash_") || name == "avant_gc_poll"
+  name.starts_with("avant_math_") || (name.starts_with("avant_hash_") && !name.ends_with("_uk")) ||
+  name == "avant_gc_poll"
 }
 
 // Matches `_r = copy (*_obj).f` where _obj is a loop-invariant class local

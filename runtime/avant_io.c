@@ -426,12 +426,22 @@ void *avant_ffi_argv_new(int64_t count, int64_t total_bytes) {
   if (count < 0 || total_bytes < 0) {
     return NULL;
   }
-  size_t slots = (size_t)count + 1u;
+  size_t slots = 0;
   size_t hdr_sz = (sizeof(avant_ffi_argv_buf) + 7u) & ~(size_t)7u;
-  size_t ptrs_sz = slots * sizeof(char *);
-  size_t lens_sz = slots * sizeof(size_t);
-  size_t data_sz = (size_t)total_bytes + 1u;
-  char *mem = (char *)malloc(hdr_sz + ptrs_sz + lens_sz + data_sz);
+  size_t ptrs_sz = 0;
+  size_t lens_sz = 0;
+  size_t data_sz = 0;
+  size_t total = hdr_sz;
+  if (__builtin_add_overflow((size_t)count, (size_t)1u, &slots) ||
+      __builtin_mul_overflow(slots, sizeof(char *), &ptrs_sz) ||
+      __builtin_mul_overflow(slots, sizeof(size_t), &lens_sz) ||
+      __builtin_add_overflow((size_t)total_bytes, (size_t)1u, &data_sz) ||
+      __builtin_add_overflow(total, ptrs_sz, &total) ||
+      __builtin_add_overflow(total, lens_sz, &total) ||
+      __builtin_add_overflow(total, data_sz, &total)) {
+    return NULL;
+  }
+  char *mem = (char *)malloc(total);
   if (!mem) {
     return NULL;
   }
@@ -449,7 +459,8 @@ void *avant_ffi_argv_new(int64_t count, int64_t total_bytes) {
 
 void avant_ffi_argv_set(void *handle, int64_t idx, const char *src, int64_t len, int64_t offset) {
   avant_ffi_argv_buf *b = (avant_ffi_argv_buf *)handle;
-  if (!b || idx < 0 || idx >= b->count || len < 0 || offset < 0 || offset + len + 1 > b->total_bytes + 1) {
+  if (!b || idx < 0 || idx >= b->count || len < 0 || offset < 0 ||
+      len > b->total_bytes || offset > b->total_bytes - len) {
     return;
   }
   char *dst = b->storage + offset;
@@ -480,7 +491,7 @@ int64_t avant_ffi_c_str_len(const uint8_t *p) {
 }
 
 int avant_ffi_c_str_eq(const uint8_t *p, const char *s, int64_t slen) {
-  if (!p || slen < 0) {
+  if (!p || !s || slen < 0) {
     return 0;
   }
   size_t plen = strlen((const char *)p);
@@ -491,14 +502,14 @@ int avant_ffi_c_str_eq(const uint8_t *p, const char *s, int64_t slen) {
 }
 
 int avant_ffi_c_str_eq_n(const uint8_t *p, int64_t plen, const char *s, int64_t slen) {
-  if (!p || plen < 0 || slen < 0 || plen != slen) {
+  if (!p || !s || plen < 0 || slen < 0 || plen != slen) {
     return 0;
   }
   return plen == 0 || memcmp(p, s, (size_t)plen) == 0;
 }
 
 int avant_ffi_c_str_starts_with(const uint8_t *p, const char *prefix, int64_t plen) {
-  if (!p || plen < 0) {
+  if (!p || !prefix || plen < 0) {
     return 0;
   }
   if (plen == 0) {

@@ -246,11 +246,11 @@
  *   reaches avant_young_bytes.
  *
  *
- *   The young collection's three-way rule, R1'. A young collection
+ *   The young collection's two-way rule, R1'. A young collection
  *   scans one level of every
  *   non-young object that is named (a) by a root (a frame slot, a pin, a
- *   runtime root of avant_gc_add_root), (b) by a field of a young
- *   object, or (c) by a field of a remembered object; deeper non-young
+ *   runtime root of avant_gc_add_root), or (b) by a field of a young
+ *   object; deeper non-young
  *   objects are followed only when they are remembered themselves. The
  *   generated code's fresh-store exemption relies on it (a buffer
  *   promoted in the middle of its fill is still found through its

@@ -211,6 +211,12 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     SSL_CTX_free(ctx);
     return -1;
   }
+  if ((!host || !host[0]) && !insecure) {
+    set_err("TLS hostname verification requires a non-empty host");
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return -1;
+  }
   if (host && host[0]) {
     struct in_addr v4;
     struct in6_addr v6;

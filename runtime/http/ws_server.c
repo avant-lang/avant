@@ -764,7 +764,7 @@ static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
    * collection runs on any thread meanwhile (the safepoint handshake;
    * before it this and the send and close entries below held a no-GC
    * region). */
-  len = avant_str_n(data);
+  data = avant_str_bytes(data, &len);
   ws = g_ws_active_conn;
   if (ws && ws->id == id && (!srv || ws->srv == srv)) {
     if (ws_is_dead(ws)) {
@@ -808,7 +808,7 @@ int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
   size_t reason_len;
   size_t payload_len;
   int ok;
-  reason_len = avant_str_n(reason);
+  reason = avant_str_bytes(reason, &reason_len);
   if (reason_len > 123) { reason_len = 123; }
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
@@ -867,7 +867,7 @@ static int32_t ws_send_direct(void *handle, avant_int id, int32_t is_text,
     return ws_send_common(NULL, id, is_text, data);
   }
   if (ws->dead || ws->close_sent) { return 0; }
-  len = avant_str_n(data);
+  data = avant_str_bytes(data, &len);
   ok = ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
   return ok;
 }
@@ -898,7 +898,7 @@ avant_int avant_ws_close_direct(void *handle, avant_int id, avant_int code,
     return avant_ws_close_conn(NULL, id, code, reason);
   }
   if (ws->dead || ws->close_sent) { return 0; }
-  reason_len = avant_str_n(reason);
+  reason = avant_str_bytes(reason, &reason_len);
   if (reason_len > 123) { reason_len = 123; }
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
