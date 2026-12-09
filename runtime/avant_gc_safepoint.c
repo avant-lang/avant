@@ -394,6 +394,9 @@ void gc_thread_registered(int foreign) {
 void gc_thread_unregistering(void) {
   GC_CHAOS(28);
   pthread_mutex_lock(&gc_heap.hs_mu);
+  while (atomic_load(&gc_thread.reg.state) != GC_RUNNING && atomic_load(&avant_gc_requested)) {
+    pthread_cond_wait(&gc_heap.hs_resume_cv, &gc_heap.hs_mu);
+  }
   pthread_mutex_lock(&gc_heap.threads_mu);
   gc_root_ctr_leave();
   {
@@ -475,10 +478,6 @@ __attribute__((visibility("hidden"))) void avant_gc_native_begin_signal(void) {
   }
   gc_thread.native_on = 1;
   atomic_store(&gc_thread.reg.state, GC_NATIVE);
-  if (atomic_load(&avant_gc_requested) && pthread_mutex_trylock(&gc_heap.hs_mu) == 0) {
-    pthread_cond_broadcast(&gc_heap.hs_stopped_cv);
-    pthread_mutex_unlock(&gc_heap.hs_mu);
-  }
 }
 
 /* The end of the outermost native region; M, when not NULL, is a mutex

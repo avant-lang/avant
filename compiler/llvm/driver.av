@@ -420,16 +420,8 @@ pub fn llvm_link(obj: String, job: LlvmJob, out_path: String): String {
   args.concat(rt)
   args.concat(job.objects)
   args.push(runtime_tls_object(root))
-  extra = job.flags
-  line = linker_flags_s(extra)
-  words = line.split(" ")
-  flags: Array(String) = []
-  for word in words {
-    if word.size > 0 {
-      args.push(word)
-      flags.push(word)
-    }
-  }
+  flags = linker_flags_arr(job.flags)
+  args.concat(flags)
   dir = llvm_out_parent(obj)
   script = ""
   if llvm_linker_reads_script(flags, "${dir}/linker.txt") {
@@ -475,11 +467,7 @@ fn llvm_link_sanitized(obj: String, job: LlvmJob, out_path: String, root: String
     args.push(llvm_san_object(o, base, dir))
   }
   args.push(llvm_san_object(runtime_tls_object(root), base, dir))
-  for w in linker_flags_s(job.flags).split(" ") {
-    if w.size > 0 {
-      args.push(w)
-    }
-  }
+  args.concat(linker_flags_arr(job.flags))
   i = 1
   while i < lines.size {
     if lines[i].size > 0 {

@@ -39,9 +39,26 @@ static void set_err_db(sqlite3 *db, int rc) {
   }
 }
 
+static int sqlite_has_nul(const char *s) {
+  size_t n = 0;
+  const char *p;
+  if (!s) {
+    return 0;
+  }
+  p = avant_str_bytes(s, &n);
+  return n > 0 && memchr(p, 0, n) != NULL;
+}
+
 /* Blocking: may touch filesystem / locks. Returns db pointer or NULL.
  * Error code written to *out_rc (0 on success). */
 void *avant_sqlite_open(const char *path, int32_t *out_rc) {
+  if (sqlite_has_nul(path)) {
+    set_err_str("SQLite path contains NUL byte");
+    if (out_rc) {
+      *out_rc = SQLITE_MISUSE;
+    }
+    return NULL;
+  }
   sqlite3 *db = NULL;
   int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
   int rc = sqlite3_open_v2(path ? path : ":memory:", &db, flags, NULL);
@@ -79,6 +96,10 @@ int32_t avant_sqlite_exec(void *db_ptr, const char *sql) {
     set_err_str("database is closed");
     return SQLITE_MISUSE;
   }
+  if (sqlite_has_nul(sql)) {
+    set_err_str("SQL contains NUL byte");
+    return SQLITE_MISUSE;
+  }
   sqlite3 *db = (sqlite3 *)db_ptr;
   char *errmsg = NULL;
   int rc = sqlite3_exec(db, sql ? sql : "", NULL, NULL, &errmsg);
@@ -98,6 +119,13 @@ int32_t avant_sqlite_exec(void *db_ptr, const char *sql) {
 void *avant_sqlite_prepare(void *db_ptr, const char *sql, int32_t *out_rc) {
   if (!db_ptr) {
     set_err_str("database is closed");
+    if (out_rc) {
+      *out_rc = SQLITE_MISUSE;
+    }
+    return NULL;
+  }
+  if (sqlite_has_nul(sql)) {
+    set_err_str("SQL contains NUL byte");
     if (out_rc) {
       *out_rc = SQLITE_MISUSE;
     }

@@ -1269,6 +1269,25 @@ void avant_array_reverse(void *arr, uint64_t elem_size) {
   if (elem_size > sizeof(tmp)) {
     uint8_t *big = (uint8_t *)malloc((size_t)elem_size);
     if (!big) {
+      i = 0;
+      j = a->size - 1;
+      while (i < j) {
+        uint8_t *x = (uint8_t *)a->buf + (size_t)i * (size_t)elem_size;
+        uint8_t *y = (uint8_t *)a->buf + (size_t)j * (size_t)elem_size;
+        size_t off = 0;
+        while (off < (size_t)elem_size) {
+          size_t chunk = (size_t)elem_size - off;
+          if (chunk > sizeof(tmp)) {
+            chunk = sizeof(tmp);
+          }
+          memcpy(tmp, x + off, chunk);
+          memcpy(x + off, y + off, chunk);
+          memcpy(y + off, tmp, chunk);
+          off += chunk;
+        }
+        i++;
+        j--;
+      }
       return;
     }
     i = 0;

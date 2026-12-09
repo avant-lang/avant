@@ -1143,9 +1143,17 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
     gc_resume_world();
   }
   if (run_fin) {
+    int saved_nozero = gc_thread.los_nozero;
+    gc_thread.los_nozero = 0;
     pthread_mutex_unlock(&gc_heap.world);
     gc_finalizers_run_pending();
+    gc_alloc_sync();
     gc_lock(&gc_heap.world);
+    if (atomic_load_explicit(&g_avant_shared, memory_order_acquire)) {
+      gc_tl_settle(&gc_thread);
+      gc_fast_clear();
+    }
+    gc_thread.los_nozero = saved_nozero;
   }
 }
 

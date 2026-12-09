@@ -181,9 +181,14 @@ static _Thread_local int32_t g_sys_signal;
  * library installed without SA_RESTART, on a slow file system), as the
  * reads and writes below go on after one. */
 static FILE *open_file(const char *path, const char *mode) {
+  char emode[16];
   FILE *f;
+  if (!mode || snprintf(emode, sizeof emode, "%se", mode) >= (int)sizeof emode) {
+    errno = EINVAL;
+    return NULL;
+  }
   do {
-    f = fopen(path, mode);
+    f = fopen(path, emode);
   } while (!f && errno == EINTR);
   return f;
 }
@@ -1734,18 +1739,32 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   FILE *out;
   size_t n;
   int bad = 0;
-  if (!src || !dst || snprintf(tmp, sizeof tmp, "%s.part-%ld", dst, (long)getpid()) >= (int)sizeof tmp) {
+  int out_fd;
+  if (!src || !dst || snprintf(tmp, sizeof tmp, "%s.part-XXXXXX", dst) >= (int)sizeof tmp) {
     return 1;
   }
   if (stat(src, &st) != 0) {
     return 1;
   }
-  in = fopen(src, "rb");
+  in = fopen(src, "rbe");
   if (!in) {
     return 1;
   }
-  out = fopen(tmp, "wb");
+  out_fd = mkostemp(tmp, O_CLOEXEC);
+  if (out_fd < 0) {
+    fclose(in);
+    return 1;
+  }
+  if (fchmod(out_fd, st.st_mode & 07777) != 0) {
+    close(out_fd);
+    unlink(tmp);
+    fclose(in);
+    return 1;
+  }
+  out = fdopen(out_fd, "wb");
   if (!out) {
+    close(out_fd);
+    unlink(tmp);
     fclose(in);
     return 1;
   }
@@ -1770,11 +1789,33 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   }
   avant_gc_native_end();
   avant_task_run_take();
-  if (bad || chmod(tmp, st.st_mode & 07777) != 0 || rename(tmp, dst) != 0) {
+  if (bad || rename(tmp, dst) != 0) {
     unlink(tmp);
     return 1;
   }
   return 0;
+}
+
+/* Returns 1 iff realpath(path) is equal to or strictly inside realpath(root),
+ * preventing symlink escapes out of a package directory. */
+avant_int avant_fs_path_inside(const char *root, const char *path) {
+  char rbuf[4096];
+  char pbuf[4096];
+  size_t rlen;
+  if (!root || !path) {
+    return 0;
+  }
+  if (!realpath(root, rbuf) || !realpath(path, pbuf)) {
+    return 0;
+  }
+  rlen = strlen(rbuf);
+  if (rlen == 0) {
+    return 0;
+  }
+  if (rlen == 1 && rbuf[0] == '/') {
+    return pbuf[0] == '/';
+  }
+  return strncmp(pbuf, rbuf, rlen) == 0 && (pbuf[rlen] == '/' || pbuf[rlen] == '\0');
 }
 
 /* The identity of a file for the safepoint probe cache: device,
@@ -1798,6 +1839,9 @@ char *avant_file_identity(const char *path) {
  * starts. Internal plumbing (the probe cache), no prelude name. */
 void avant_env_set(const char *name, const char *value) {
   if (name && name[0] && value) {
+    AVANT_GC_SCOPE(2);
+    AVANT_GC_ROOT(0, &name);
+    AVANT_GC_ROOT(1, &value);
     avant_gc_lock(&avant_env_mu);
     setenv(name, value, 1);
     pthread_mutex_unlock(&avant_env_mu);
@@ -1825,6 +1869,8 @@ char *avant_env_get(const char *name, int32_t *ok) {
   if (!name) {
     return NULL;
   }
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &name);
   /* A terminated name (avant_file_exists). */
   name = avant_str_flat(name);
   /* The value is copied to C memory under the environment's lock: a

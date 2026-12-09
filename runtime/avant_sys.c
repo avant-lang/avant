@@ -2,6 +2,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -219,6 +220,13 @@ avant_int avant_sys_env_set(const char *name, const char *value) {
     g_sys_errno = EINVAL;
     return -1;
   }
+  if (value && avant_str_n(value) != strlen(value)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
+  AVANT_GC_SCOPE(2);
+  AVANT_GC_ROOT(0, &name);
+  AVANT_GC_ROOT(1, &value);
   avant_gc_lock(&avant_env_mu);
   int rc = setenv(name, value ? value : "", 1);
   int e = errno;
@@ -345,22 +353,30 @@ static int walk_push(WalkList *w, const char *rel) {
 
 /* gc-lint: no reference word (the list is malloc'ed C memory). */
 static int walk_dir(WalkList *w, const char *root, const char *rel) {
-  char full[4096];
-  char sub[4096];
+  char *buf = (char *)malloc(8192);
+  char *full;
+  char *sub;
   char **names;
   int32_t n;
   int32_t i;
   int err;
   struct stat st;
-  if (snprintf(full, sizeof full, "%s%s%s", root, rel[0] ? "/" : "", rel) >= (int)sizeof full) {
+  if (!buf) {
+    return ENOMEM;
+  }
+  full = buf;
+  sub = buf + 4096;
+  if (snprintf(full, 4096, "%s%s%s", root, rel[0] ? "/" : "", rel) >= 4096) {
+    free(buf);
     return ENAMETOOLONG;
   }
   err = avant_io_list_names(full, &names, &n);
   if (err) {
+    free(buf);
     return err;
   }
   for (i = 0; i < n && !err; i++) {
-    if (snprintf(sub, sizeof sub, "%s%s%s", rel, rel[0] ? "/" : "", names[i]) >= (int)sizeof sub) {
+    if (snprintf(sub, 4096, "%s%s%s", rel, rel[0] ? "/" : "", names[i]) >= 4096) {
       err = ENAMETOOLONG;
       break;
     }
@@ -368,14 +384,10 @@ static int walk_dir(WalkList *w, const char *root, const char *rel) {
     if (err) {
       break;
     }
-    if (snprintf(full, sizeof full, "%s/%s", root, sub) >= (int)sizeof full) {
+    if (snprintf(full, 4096, "%s/%s", root, sub) >= 4096) {
       err = ENAMETOOLONG;
       break;
     }
-    /* An entry that cannot be looked at fails the walk: passing over it
-     * would leave out a directory's names with no error. One removed
-     * since the listing (ENOENT) holds nothing to walk; an interrupted
-     * look is made again. */
     int r;
     while ((r = lstat(full, &st)) != 0 && errno == EINTR) {
     }
@@ -391,6 +403,7 @@ static int walk_dir(WalkList *w, const char *root, const char *rel) {
     free(names[i]);
   }
   free(names);
+  free(buf);
   return err;
 }
 
@@ -842,44 +855,167 @@ avant_int avant_sys_env_unset(const char *name) {
   }
   memcpy(cname, p, n);
   cname[n] = 0;
+  avant_gc_lock(&avant_env_mu);
   int rc = unsetenv(cname);
-  g_sys_errno = rc == 0 ? 0 : errno;
+  int saved = rc == 0 ? 0 : errno;
+  pthread_mutex_unlock(&avant_env_mu);
+  g_sys_errno = saved;
   free(cname);
   return rc == 0 ? 0 : -1;
 }
 
+static int remove_dir_fd(int dirfd) {
+  DIR *d = fdopendir(dirfd);
+  if (!d) {
+    int e = errno;
+    close(dirfd);
+    return e;
+  }
+  struct dirent *de;
+  int err = 0;
+  while ((de = readdir(d)) != NULL) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+      continue;
+    }
+    struct stat st;
+    if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      if (errno != ENOENT) {
+        err = errno;
+        break;
+      }
+      continue;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      int sub = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (sub < 0) {
+        if (errno != ENOENT) {
+          err = errno;
+          break;
+        }
+        continue;
+      }
+      err = remove_dir_fd(sub);
+      if (err != 0) {
+        break;
+      }
+      if (unlinkat(dirfd, de->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+        err = errno;
+        break;
+      }
+    } else {
+      if (unlinkat(dirfd, de->d_name, 0) != 0 && errno != ENOENT) {
+        err = errno;
+        break;
+      }
+    }
+  }
+  closedir(d);
+  return err;
+}
+
+/* Recursively remove path without following symlinks at root or children. */
+avant_int avant_sys_remove_dir_all(const char *path) {
+  size_t n = 0;
+  const char *p = path ? avant_str_bytes(path, &n) : NULL;
+  if (!p || n == 0 || memchr(p, 0, n) != NULL) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
+  char *cpath = (char *)malloc(n + 1);
+  if (!cpath) {
+    g_sys_errno = ENOMEM;
+    return -1;
+  }
+  memcpy(cpath, p, n);
+  cpath[n] = '\0';
+  avant_task_run_give();
+  avant_gc_native_begin();
+  struct stat st;
+  int err = 0;
+  if (lstat(cpath, &st) != 0) {
+    err = errno;
+  } else if (S_ISDIR(st.st_mode)) {
+    int fd = open(cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+      err = errno;
+    } else {
+      err = remove_dir_fd(fd);
+      if (err == 0 && rmdir(cpath) != 0) {
+        err = errno;
+      }
+    }
+  } else {
+    if (unlink(cpath) != 0) {
+      err = errno;
+    }
+  }
+  avant_gc_native_end();
+  avant_task_run_take();
+  free(cpath);
+  g_sys_errno = err;
+  return err == 0 ? 0 : -1;
+}
+
 /* gc-lint: holds nothing (C stack buffer only). */
 char *avant_sys_temp_dir(void) {
+  char buf[4096];
+  size_t len = 0;
+  avant_gc_lock(&avant_env_mu);
   const char *t = getenv("TMPDIR");
   if (!t || !t[0]) {
     t = "/tmp";
   }
-  return avant_io_dup(t, strlen(t));
+  len = strlen(t);
+  if (len >= sizeof(buf)) {
+    len = sizeof(buf) - 1;
+  }
+  memcpy(buf, t, len);
+  buf[len] = '\0';
+  pthread_mutex_unlock(&avant_env_mu);
+  return avant_io_dup(buf, len);
 }
 
 /* Creates a unique empty file in TMPDIR (or /tmp) with prefix and returns its path. */
 /* gc-lint: holds nothing (C stack buffer only). */
 char *avant_sys_temp_file(const char *prefix) {
-  const char *t = getenv("TMPDIR");
-  if (!t || !t[0]) {
-    t = "/tmp";
-  }
   size_t pn = 0;
   const char *pp = prefix ? avant_str_bytes(prefix, &pn) : NULL;
   if (!pp || pn == 0) {
     pp = "avant-";
     pn = 6;
   }
+  if (memchr(pp, '/', pn) != NULL || memchr(pp, 0, pn) != NULL ||
+      (pn == 1 && pp[0] == '.') || (pn == 2 && pp[0] == '.' && pp[1] == '.')) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   if (pn > 64) {
     pn = 64;
   }
+  char pcopy[65];
+  memcpy(pcopy, pp, pn);
+  pcopy[pn] = '\0';
+  char tbuf[4000];
+  avant_gc_lock(&avant_env_mu);
+  const char *t = getenv("TMPDIR");
+  if (!t || !t[0]) {
+    t = "/tmp";
+  }
+  size_t tlen = strlen(t);
+  if (tlen >= sizeof(tbuf)) {
+    pthread_mutex_unlock(&avant_env_mu);
+    g_sys_errno = ENAMETOOLONG;
+    return NULL;
+  }
+  memcpy(tbuf, t, tlen + 1);
+  pthread_mutex_unlock(&avant_env_mu);
   char tmpl[4096];
-  int k = snprintf(tmpl, sizeof(tmpl), "%s/%.*sXXXXXX", t, (int)pn, pp);
+  int k = snprintf(tmpl, sizeof(tmpl), "%s/%sXXXXXX", tbuf, pcopy);
   if (k <= 0 || (size_t)k >= sizeof(tmpl)) {
     g_sys_errno = ENAMETOOLONG;
     return NULL;
   }
-  int fd = mkstemp(tmpl);
+  int fd = mkostemp(tmpl, O_CLOEXEC);
   if (fd < 0) {
     g_sys_errno = errno;
     return NULL;

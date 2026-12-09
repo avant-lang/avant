@@ -153,6 +153,10 @@ void *avant_json_parse(const char *s, avant_int max_depth, avant_int max_bytes, 
      * retry, after an allocation failure (none is expected), takes
      * 96 bytes a text byte. */
     size_t pool_n = attempt == 0 ? yyjson_read_max_memory_usage(n, 0) + 64 : n * 96 + 8192;
+    if (pool_n > (size_t)AVANT_SIZE_MAX) {
+      set_status(2);
+      return NULL;
+    }
     if (pool_n < (size_t)AVANT_JSON_POOL_MIN) {
       pool_n = (size_t)AVANT_JSON_POOL_MIN;
     }

@@ -1694,7 +1694,7 @@ pub fn request_unix(socket_path: String, method: String, path: String, body: Str
   if method.size == 0 || httpc.avant_http_token_bad(method) >= 0 {
     return HttpError.new("invalid HTTP method")
   }
-  if path.size == 0 || path.contains("\r") || path.contains("\n") || path.contains(" ") {
+  if path.size == 0 || httpc.avant_http_url_bad(path) >= 0 {
     return HttpError.new("invalid HTTP request path")
   }
   for k, v in headers {
@@ -1706,28 +1706,20 @@ pub fn request_unix(socket_path: String, method: String, path: String, body: Str
   buf = Buf.new()
   buf.push_str("${method} ${path} HTTP/1.1\r\n")
   has_host = false
-  has_cl = false
-  has_conn = false
   for k, v in headers {
-    kl = k.to_ascii_lower()
-    if kl == "host" {
+    if is_managed_header(k) {
+      continue
+    }
+    if k.eq_ignore_ascii_case("host") {
       has_host = true
-    } else if kl == "content-length" {
-      has_cl = true
-    } else if kl == "connection" {
-      has_conn = true
     }
     buf.push_str("${k}: ${v}\r\n")
   }
   if !has_host {
     buf.push_str("Host: localhost\r\n")
   }
-  if !has_cl {
-    buf.push_str("Content-Length: ${b.size}\r\n")
-  }
-  if !has_conn {
-    buf.push_str("Connection: close\r\n")
-  }
+  buf.push_str("Content-Length: ${b.size}\r\n")
+  buf.push_str("Connection: close\r\n")
   buf.push_str("\r\n")
   buf.push_bytes(b)
   limit = if timeout_ms <= 0 { 10000 } else { timeout_ms }

@@ -101,7 +101,7 @@ steps=${SAN_SUITE_STEPS:-$all}
 jobs=${SAN_SUITE_JOBS:-$(( $(nproc 2> /dev/null || echo 2) / 2 ))}
 [ "$jobs" -ge 1 ] || jobs=1
 runner=${SAN_SUITE_RUNNER:-}
-thread_tests=${SAN_THREAD_TESTS:-tests/cases/test_tasks.av tests/cases/test_task_results.av tests/cases/test_threads.av tests/cases/test_threads_llvm.av tests/cases/test_std_http.av tests/cases/test_heap_atomic.av tests/cases/test_heap_tasks.av tests/cases/test_os_faults.av tests/cases/test_ffi_callback_stress.av tests/cases/test_ffi_gc_concurrency.av tests/cases/test_perf_primitives.av tests/cases/test_enum_adt.av tests/cases/test_ffi_blocking.av tests/cases/test_ffi_net_ergonomics.av tests/cases/test_reliability_hardening.av}
+thread_tests=${SAN_THREAD_TESTS:-tests/cases/test_tasks.av tests/cases/test_task_results.av tests/cases/test_threads.av tests/cases/test_threads_llvm.av tests/cases/test_std_http.av tests/cases/test_heap_atomic.av tests/cases/test_heap_tasks.av tests/cases/test_os_faults.av tests/cases/test_ffi_callback_stress.av tests/cases/test_ffi_gc_concurrency.av tests/cases/test_perf_primitives.av tests/cases/test_enum_adt.av tests/cases/test_ffi_blocking.av tests/cases/test_ffi_net_ergonomics.av tests/cases/test_reliability_hardening.av tests/cases/test_security_hardening.av}
 supp=$root/tests/san
 
 # The sanitizers' settings, for every process of a step (rep: the step's

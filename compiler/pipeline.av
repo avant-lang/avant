@@ -77,6 +77,7 @@ lib fs_rt {
   fun avant_process_run_split(path: String, args: Array(String), out: String, err: String): Int
   fun avant_tool_run(path: String, args: Array(String), out: String, err: String): Int
   fun avant_fs_copy(src: String, dst: String): Int
+  fun avant_fs_path_inside(root: String, path: String): Int
 }
 
 // rm -f
@@ -364,11 +365,22 @@ pub fn runtime_tls_object(root: String): String {
   "${root}/runtime/build/avant_tls.o"
 }
 
+pub fn linker_flags_arr(extra: Array(String)): Array(String) {
+  out: Array(String) = ["-pthread", "-lm", "-pie", "-Wl,-z,relro,-z,now", "-Wl,-z,noexecstack"]
+  for text in extra {
+    if text.size > 0 {
+      out.push(text)
+    }
+  }
+  out
+}
+
 pub fn linker_flags_s(extra: Array(String)): String {
   buf = Buf.new()
-  buf.push_str("-pthread -lm")
-  for text in extra {
-    buf.push_str(" ")
+  for i, text in linker_flags_arr(extra) {
+    if i > 0 {
+      buf.push_str(" ")
+    }
     buf.push_str(text)
   }
   buf.to_s()
@@ -958,15 +970,28 @@ pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
       if !has_std {
         args.push("-std=c11")
       }
+      args.push("-fPIE")
+      args.push("-fstack-protector-strong")
+      args.push("-D_FORTIFY_SOURCE=2")
       for inc in unit.include {
+        inc_path = join_dir(unit.dir, inc)
+        if fs_rt.avant_fs_path_inside(unit.dir, inc_path) == 0 {
+          diag_puts("package ${unit.name}: include path ${inc} escapes the package directory")
+          return false
+        }
         args.push("-I")
-        args.push(join_dir(unit.dir, inc))
+        args.push(inc_path)
       }
       args.concat(unit.flags)
       args.concat(pkg_cflags)
       args.push("-o")
       args.push(obj)
-      args.push(join_dir(unit.dir, src))
+      src_path = join_dir(unit.dir, src)
+      if fs_rt.avant_fs_path_inside(unit.dir, src_path) == 0 {
+        diag_puts("package ${unit.name}: C source ${src} escapes the package directory")
+        return false
+      }
+      args.push(src_path)
       if run_cc(args) != 0 {
         diag_puts("package ${unit.name}: failed to compile its C source ${src}")
         return false
@@ -1253,6 +1278,9 @@ pub fn compile_c_file(path: String): String {
   args.push("-c")
   args.push("-O2")
   args.push("-std=c11")
+  args.push("-fPIE")
+  args.push("-fstack-protector-strong")
+  args.push("-D_FORTIFY_SOURCE=2")
   args.push("-o")
   args.push(obj)
   args.push(path)
@@ -1277,6 +1305,9 @@ pub fn link_lib(job: LinkJob, v: String): String {
     }
     job.objects.push(v)
     return ""
+  }
+  if !pkg_lib_name(v) {
+    return "--lib ${v}: invalid library name"
   }
   job.flags.push("-l${v}")
   ""

@@ -99,9 +99,6 @@ static uint64_t chaos_mix(uint64_t z) {
 __attribute__((constructor)) static void chaos_init(void) {
   struct timespec ts;
   const char *verbose = getenv("AVANT_CHAOS_VERBOSE");
-  if (ms > 3153600000000LL) {
-    ms = 3153600000000LL;
-  }
   clock_gettime(CLOCK_REALTIME, &ts);
   chaos_seed = chaos_env("AVANT_CHAOS_SEED",
                          chaos_mix((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) ^ (uint64_t)getpid());
@@ -1393,10 +1390,8 @@ avant_int avant_tile_fit(avant_int bytes, avant_int level, avant_int unit) {
   if (level < 2 || level > 3 || bytes <= 0) {
     return (avant_int)(1L << 30);
   }
-  if (!__atomic_load_n(&tile_cache_read, __ATOMIC_ACQUIRE)) {
-    tile_cache_init();
-    __atomic_store_n(&tile_cache_read, 1, __ATOMIC_RELEASE);
-  }
+  static pthread_once_t tile_cache_once = PTHREAD_ONCE_INIT;
+  pthread_once(&tile_cache_once, tile_cache_init);
   size = tile_cache_size[level];
   if (size <= 0) {
     return (avant_int)(1L << 30);
@@ -2162,8 +2157,13 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
   if (n <= 0) {
     return 0;
   }
+  {
+    AVANT_GC_SCOPE(1);
+    AVANT_GC_ROOT(0, &ctx);
+    ensure_pool();
+  }
   /* The context is rooted before the first call that may collect (RC1;
-   * ensure_pool's lock may wait natively), and read from the root after
+   * pool_mu's lock may wait natively), and read from the root after
    * it (the generated code does not pin it). */
   avant_gc_task_root_add(&done.root, ctx);
   if (pthread_cond_init(&done.cv, NULL) != 0) {
@@ -2180,7 +2180,6 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
   if (!jobs) {
     die_task("out of memory");
   }
-  ensure_pool();
   AVANT_CHAOS_POINT(0);
   avant_gc_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
@@ -2910,9 +2909,7 @@ int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms) {
     ts.tv_nsec -= 1000000000L;
   }
   pool_block_as(1);
-  avant_gc_native_begin();
-  rc = pthread_cond_timedwait(&e->cond_cv, &b->mu, &ts);
-  avant_gc_native_end();
+  rc = avant_gc_cond_timedwait(&e->cond_cv, &b->mu, &ts);
   e->cond_waiters--;
   gate_settle(b, e, gate_word(obj, off));
   pthread_mutex_unlock(&b->mu);

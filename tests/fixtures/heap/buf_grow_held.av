@@ -1,10 +1,6 @@
-// A growth frees the old storage at once (avant_gc_large_drop) only
-// when no root names it. `b[3] += grow_it(b, n)` reads the place
-// (the data pointer, held in a root slot across the call) before the
-// call that grows b: the old storage must stay until the store lands
-// in it (where it is lost, as it always was: the language evaluates
-// the place first), so the program prints what it printed before the
-// drop, and the later growths free their old storage (los_drops).
+// `b[3] += grow_it(b, n)` evaluates the RHS (which grows and reallocates `b`)
+// and reloads `b`'s data pointer afterwards so the updated byte (`97 + 5 = 102`)
+// lands in the new buffer rather than being lost in the old storage.
 fn grow_it(b: Buf, n: Int): Int {
   for i in 0..n {
     b.push_byte(98)

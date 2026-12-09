@@ -1,0 +1,321 @@
+// Regression tests covering security and reliability hardening across
+// filesystem, Unix sockets, SQLite, compiler soundness, and GC/concurrency.
+import std.fs
+import std.process
+import std.gc
+import std.net
+import std.sqlite
+import std.sync
+import std.tls
+
+lib posix {
+  fun symlink(target: String, linkpath: String): Int32
+  fun getpid: Int32
+}
+
+enum Holder {
+  empty
+  boxed(Array(Int))
+}
+
+class FinObj {
+  pub id: Int
+
+  pub fn initialize(self.id) {
+  }
+}
+
+fn check(cond: Bool, label: String, fails: Array(String)) {
+  if !cond {
+    fails.push(label)
+  }
+}
+
+fn test_remove_dir_all_no_symlink_follow(fails: Array(String)) {
+  pid = posix.getpid().to_i()
+  base = "${fs.temp_dir()}/avant_sec_rm_${pid}"
+  victim = "${base}/victim"
+  victim_file = "${victim}/keep.txt"
+  target = "${base}/target"
+  link_path = "${target}/link_to_victim"
+
+  _ = fs.remove_dir_all(base)
+  _ = fs.make_dir(victim)
+  _ = fs.make_dir(target)
+  _ = fs.write(victim_file, "important")
+  rc = posix.symlink(victim, link_path)
+  check(rc == 0, "symlink created", fails)
+
+  fs.remove_dir_all(target) else _ {
+    fails.push("remove_dir_all(target) failed")
+    _ = fs.remove_dir_all(base)
+    return
+  }
+  // Symlink must be removed, victim directory and file must remain intact.
+  check(!fs.exists(target), "target dir removed", fails)
+  check(fs.exists(victim_file), "victim file preserved across remove_dir_all", fails)
+  if content = fs.read(victim_file) {
+    check(content == "important", "victim file content intact", fails)
+  } else {
+    fails.push("victim file unreadable")
+  }
+  _ = fs.remove_dir_all(base)
+}
+
+fn test_temp_file_traversal_rejected(fails: Array(String)) {
+  if p = fs.temp_file("../escape") {
+    _ = fs.delete(p)
+    fails.push("temp_file accepted ../escape")
+  }
+  if p = fs.temp_file("sub/dir") {
+    _ = fs.delete(p)
+    fails.push("temp_file accepted sub/dir")
+  }
+  if p = fs.temp_file("..") {
+    _ = fs.delete(p)
+    fails.push("temp_file accepted ..")
+  }
+  if p = fs.temp_file("ok-sec-") {
+    check(fs.exists(p), "valid temp_file created", fails)
+    _ = fs.delete(p)
+  } else {
+    fails.push("valid temp_file failed")
+  }
+}
+
+fn test_unix_listen_preserves_regular_file(fails: Array(String)) {
+  pid = posix.getpid().to_i()
+  reg = "${fs.temp_dir()}/avant_sec_unix_reg_${pid}.txt"
+  _ = fs.write(reg, "do-not-delete")
+  if ln = net.UnixListener.listen(reg) {
+    ln.close()
+    fails.push("UnixListener.listen unlinked regular file")
+  } else {
+    check(fs.exists(reg), "regular file preserved when UnixListener.listen fails", fails)
+    if s = fs.read(reg) {
+      check(s == "do-not-delete", "regular file content preserved", fails)
+    } else {
+      fails.push("regular file unreadable after UnixListener.listen")
+    }
+  }
+  _ = fs.delete(reg)
+}
+
+fn sqlite_exec_ok(db: sqlite.Db, sql: String): Bool {
+  db.exec(sql) else _ {
+    return false
+  }
+  true
+}
+
+fn test_sqlite_nul_rejected(fails: Array(String)) {
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+  if db = sqlite.open(":memory:${nul}ignored") {
+    _ = db.close()
+    fails.push("sqlite.open accepted embedded NUL")
+  }
+  if db = sqlite.open(":memory:") {
+    check(!sqlite_exec_ok(db, "SELECT 1${nul}DROP TABLE x"), "sqlite.exec rejected embedded NUL", fails)
+    if stmt = db.prepare("SELECT 1${nul}extra") {
+      _ = stmt.close()
+      fails.push("sqlite.prepare accepted embedded NUL")
+    }
+    _ = db.close()
+  } else {
+    fails.push("sqlite.open(:memory:) failed")
+  }
+}
+
+fn test_tls_port_and_timeout_bounds(fails: Array(String)) {
+  if c = tls.connect_tcp("127.0.0.1", 70000, 100) {
+    c.close()
+    fails.push("tls.connect_tcp accepted port 70000")
+  }
+  if c = tls.connect_tcp("127.0.0.1", 0, 100) {
+    c.close()
+    fails.push("tls.connect_tcp accepted port 0")
+  }
+  if c = tls.connect_tcp("127.0.0.1", 80, -5) {
+    c.close()
+    fails.push("tls.connect_tcp accepted negative timeout")
+  }
+  if ln = tls.listen(70000, "/nonexistent.pem", "/nonexistent.key") {
+    ln.close()
+    fails.push("tls.listen accepted port 70000")
+  }
+}
+
+fn grow_and_return(xs: Array(Int)): Int {
+  for i in 0..200 {
+    xs.push(i)
+  }
+  5
+}
+
+fn test_compiler_soundness_fixes(fails: Array(String)) {
+  // 1. Compound index assignment must reload array buffer after RHS grows it.
+  xs = [10, 20, 30]
+  xs[0] += grow_and_return(xs)
+  check(xs[0] == 15, "compound index assign survived array realloc", fails)
+  check(xs.size == 203, "compound index assign kept grown elements", fails)
+
+  // 2. xs.size + extra must NOT elide bounds check when extra > 0.
+  t_oob = spawn {
+    a = [1, 2, 3]
+    extra = 5
+    if 4 < a.size + extra {
+      a[4]
+    } else {
+      0
+    }
+  }
+  if _ = t_oob.join() {
+    fails.push("xs.size + extra elided OOB bounds check")
+  }
+
+  // 3. Branch-local non-negative fact must not leak out of untaken branch.
+  t_nn = spawn {
+    a = [10, 20, 30]
+    idx = -1
+    if false {
+      idx = 0
+    }
+    if idx < a.size {
+      a[idx]
+    } else {
+      0
+    }
+  }
+  if _ = t_nn.join() {
+    fails.push("untaken branch leaked nn_var fact")
+  }
+
+  // 4. Buf.consume must invalidate cached size/bounds facts.
+  t_buf = spawn {
+    b = Buf.new()
+    b.push_str("abcdef")
+    if 4 < b.size {
+      b.consume(5)
+      b[4].to_i()
+    } else {
+      0
+    }
+  }
+  if _ = t_buf.join() {
+    fails.push("Buf.consume did not invalidate bounds fact")
+  }
+
+  // 5. Nilable collection and ADT holding collection must be frozen across spawn.
+  opt_arr: Array(Int)? = [1, 2, 3]
+  t_opt = spawn {
+    if arr = opt_arr {
+      arr.size
+    } else {
+      0
+    }
+  }
+  _ = t_opt.join()
+  t_mut_opt = spawn {
+    if arr = opt_arr {
+      arr.push(4)
+    }
+    0
+  }
+  if _ = t_mut_opt.join() {
+    fails.push("nilable Array was not frozen across spawn")
+  }
+
+  adt_arr = [7, 8]
+  h = Holder.boxed(adt_arr)
+  t_adt = spawn {
+    switch h {
+      case empty { 0 }
+      case boxed (a) { a.size }
+    }
+  }
+  _ = t_adt.join()
+  t_mut_adt = spawn {
+    switch h {
+      case empty { 0 }
+      case boxed (a) {
+        a.push(9)
+        1
+      }
+    }
+  }
+  if _ = t_mut_adt.join() {
+    fails.push("ADT-wrapped Array was not frozen across spawn")
+  }
+}
+
+fn test_finalizer_and_env_concurrency(fails: Array(String)) {
+  // 1. Finalizer allocating large pointer-bearing arrays during Buf.new(n, 65) (los_nozero).
+  fin_ran = sync.AtomicInt.new(0)
+  for i in 0..40 {
+    o = FinObj.new(i)
+    gc.finalize(o, () {
+      big: Array(String) = []
+      for j in 0..2000 {
+        big.push("fin-${j}")
+      }
+      _ = fin_ran.fetch_add(big.size)
+    })
+  }
+  gc.collect()
+  for i in 0..20 {
+    b = Buf.new(65536, 65)
+    check(b.size == 65536 && b[0] == 65 && b[65535] == 65, "Buf.new fill intact ${i}", fails)
+  }
+  gc.collect()
+  check(fin_ran.load() > 0, "finalizers ran cleanly during LOS nozero allocations", fails)
+
+  // 2. Concurrent env set/get/unset under GC pressure.
+  tasks: Array(JoinHandle(Int)) = []
+  for w in 0..4 {
+    k = "AVANT_SEC_ENV_TEST_${w}"
+    tasks.push(spawn {
+      ok = 0
+      for iter in 0..200 {
+        v = "val_${w}_${iter}"
+        process.env_set(k, v)
+        got = process.env(k) ?? ""
+        if got != v {
+          ok = 1
+        }
+        process.env_unset(k)
+      }
+      ok
+    })
+  }
+  for t in tasks {
+    if rc = t.join() {
+      check(rc == 0, "concurrent env task succeeded", fails)
+    } else {
+      fails.push("concurrent env task trapped")
+    }
+  }
+
+  // 3. String.split with huge limit must not overflow.
+  parts = "a,b,c".split(",", 1000000000)
+  check(parts.size == 3 && parts[0] == "a" && parts[2] == "c", "split large limit", fails)
+}
+
+fn main {
+  fails: Array(String) = []
+  test_remove_dir_all_no_symlink_follow(fails)
+  test_temp_file_traversal_rejected(fails)
+  test_unix_listen_preserves_regular_file(fails)
+  test_sqlite_nul_rejected(fails)
+  test_tls_port_and_timeout_bounds(fails)
+  test_compiler_soundness_fixes(fails)
+  test_finalizer_and_env_concurrency(fails)
+  if fails.size > 0 {
+    for f in fails {
+      puts("FAIL: ${f}")
+    }
+    exit(1)
+  }
+  puts("PASS: security hardening suite")
+}
