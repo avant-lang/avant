@@ -1,0 +1,180 @@
+// Regression tests covering Mutex.with Option.or inward smuggling refusals,
+// Set literal bounds-check invalidation and array walk-mark preservation,
+// std.net TCP and Unix socket blocking I/O under a single-worker thread pool,
+// and intra-expression pending-spawn mutation refusals across generic struct
+// literals, Array.reduce, gc.finalize, hash index assignment, compound
+// assignment, and String.replace.
+
+import std.fs
+import std.process
+import std.testing
+
+// Extract the MIR text belonging to a single function `fn .../<name>(` from a
+// full `avant dump` output.
+fn extract_mir_fn(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Mutex.with Option.or(outside) inward smuggle refusal.
+  t.test("guard-or-inward-smuggle-refusal", () {
+    p = "${dir}/guard_or_inward.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub box: Box = Box.new()\n  pub opt: Box? = nil\n}\n\nfn main {\n  outside = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (st) {\n    st.box = st.opt.or(outside)\n  }\n}\n")
+    t.rejects(p, "comes from outside it")
+    nil
+  })
+
+  // 2. Set literal with mutating Key.hash invalidates bounds facts and traps cleanly on OOB access.
+  t.test("set-literal-bounds-check-preservation", () {
+    p = "${dir}/set_literal_bounds.av"
+    _ = fs.write(p, "struct Key {\n  pub a: Array(Int)\n\n  pub fn hash(h: Hasher) {\n    self.a.clear()\n    h.add(1)\n  }\n\n  pub fn equals(other: Key): Bool {\n    _ = other\n    true\n  }\n}\n\nfn oob(arr: Array(Int), k: Key): Int {\n  i = 50\n  if i < arr.size {\n    s: Set(Key) = [k]\n    _ = s\n    return arr[i]\n  }\n  0\n}\n\nfn main {\n  arr: Array(Int) = []\n  i = 0\n  while i < 120 {\n    arr.push(i)\n    i += 1\n  }\n  k = Key { a: arr }\n  puts(oob(arr, k))\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "Set literal bounds MIR dump succeeds: ${res.stderr}")
+      oob_fn = extract_mir_fn(res.stdout, "/oob(")
+      t.check(oob_fn.size > 0, "MIR dump contains oob")
+      t.check(oob_fn.contains("check.bounds"), "Set literal preserves check.bounds for subsequent array index")
+    } else _ {
+      t.fail("failed to dump MIR for Set literal bounds test")
+    }
+    if run_res = process.output(compiler, ["run", p]) {
+      combined = "${run_res.stdout}\n${run_res.stderr}"
+      t.check(run_res.status != 0, "Set literal clearing array traps on subsequent out-of-bounds index")
+      t.check(combined.contains("index 50 out of bounds (size 0)"), "out-of-bounds trap reports index 50 out of bounds (size 0): ${combined}")
+    } else _ {
+      t.fail("failed to run Set literal bounds test")
+    }
+    nil
+  })
+
+  // 3. Set literal with reordering Key.hash preserves array walk marks and traps cleanly.
+  t.test("set-literal-walk-mark-preservation", () {
+    p = "${dir}/set_literal_walk.av"
+    _ = fs.write(p, "struct Key {\n  pub a: Array(Int)\n\n  pub fn hash(h: Hasher) {\n    self.a.reverse()\n    h.add(1)\n  }\n\n  pub fn equals(other: Key): Bool {\n    _ = other\n    true\n  }\n}\n\nfn walk_each(arr: Array(Int), k: Key): Int {\n  sum = 0\n  arr.each (x) {\n    s: Set(Key) = [k]\n    _ = s\n    sum += x\n  }\n  sum\n}\n\nfn main {\n  arr = [1, 2, 3]\n  k = Key { a: arr }\n  puts(walk_each(arr, k))\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "Set literal walk-mark MIR dump succeeds: ${res.stderr}")
+      walk_fn = extract_mir_fn(res.stdout, "/walk_each(")
+      t.check(walk_fn.size > 0, "MIR dump contains walk_each")
+      t.check(walk_fn.contains("avant_array_walk_begin"), "Set literal inside Array.each preserves avant_array_walk_begin")
+      t.check(walk_fn.contains("avant_array_walk_end"), "Set literal inside Array.each preserves avant_array_walk_end")
+    } else _ {
+      t.fail("failed to dump MIR for Set literal walk-mark test")
+    }
+    if run_res = process.output(compiler, ["run", p]) {
+      combined = "${run_res.stdout}\n${run_res.stderr}"
+      t.check(run_res.status != 0, "Set literal reordering walked array traps cleanly")
+      t.check(combined.contains("while a walk of it"), "walk-modification trap reports active array walk: ${combined}")
+    } else _ {
+      t.fail("failed to run Set literal walk-mark test")
+    }
+    nil
+  })
+
+  // 4. std.net TCP accept yields its worker slot on a 1-worker thread pool so a spawned client can connect.
+  t.test("net-tcp-accept-bounded-pool-no-deadlock", () {
+    p = "${dir}/net_tcp_pool1.av"
+    bin = "${dir}/net_tcp_pool1"
+    _ = fs.write(p, "import std.net\nimport std.sync\nimport std.time\n\nfn main {\n  sync.set_pool_size(1)\n  port_ch = sync.Channel(Int).new(1)\n  done_ch = sync.Channel(Int).new(1)\n  srv = spawn {\n    if ln = net.TcpListener.listen(\"127.0.0.1\", 0) {\n      defer ln.close()\n      _ = port_ch.send(ln.port())\n      if conn = ln.accept() {\n        defer conn.close()\n        if got = conn.read(16) {\n          got.to_s()\n        } else e {\n          \"read_err:\${e.message()}\"\n        }\n      } else e {\n        \"accept_err:\${e.message()}\"\n      }\n    } else e {\n      _ = port_ch.send(-1)\n      \"listen_err:\${e.message()}\"\n    }\n  }\n  port = port_ch.recv() ?? -1\n  time.sleep_ms(30)\n  cli = spawn {\n    if c = net.TcpConn.connect(\"127.0.0.1\", port, timeout_ms: 2000) {\n      defer c.close()\n      _ = c.write(\"ping\")\n      _ = done_ch.send(42)\n      42\n    } else _ {\n      _ = done_ch.send(-1)\n      -1\n    }\n  }\n  c_res = done_ch.recv() ?? -1\n  _ = cli.join()\n  s_res = srv.join()\n  puts(\"\${s_res}:\${c_res}\")\n}\n")
+    if bres = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(bres.status, 0, "TCP bounded-pool test compiles: ${bres.stderr}")
+      if rres = process.output("timeout", ["5", bin]) {
+        t.check_eq(rres.status, 0, "TCP accept under set_pool_size(1) completes within timeout: ${rres.stderr}")
+        t.check_eq(rres.stdout.strip(), "ping:42", "TCP server accept yields worker slot for spawned client task")
+      } else _ {
+        t.fail("failed to execute TCP bounded-pool binary")
+      }
+    } else _ {
+      t.fail("failed to compile TCP bounded-pool test")
+    }
+    nil
+  })
+
+  // 5. std.net Unix socket accept yields its worker slot on a 1-worker thread pool so a spawned client can connect.
+  t.test("net-unix-accept-bounded-pool-no-deadlock", () {
+    p = "${dir}/net_unix_pool1.av"
+    bin = "${dir}/net_unix_pool1"
+    sock = "${dir}/pool1.sock"
+    _ = fs.write(p, "import std.net\nimport std.sync\nimport std.time\n\nfn main {\n  sync.set_pool_size(1)\n  sock_path = \"${sock}\"\n  ready_ch = sync.Channel(Bool).new(1)\n  done_ch = sync.Channel(Int).new(1)\n  srv = spawn {\n    if ln = net.UnixListener.listen(sock_path) {\n      defer ln.close()\n      _ = ready_ch.send(true)\n      if conn = ln.accept() {\n        defer conn.close()\n        if got = conn.read(16) {\n          got.to_s()\n        } else e {\n          \"read_err:\${e.message()}\"\n        }\n      } else e {\n        \"accept_err:\${e.message()}\"\n      }\n    } else e {\n      _ = ready_ch.send(false)\n      \"listen_err:\${e.message()}\"\n    }\n  }\n  _ = ready_ch.recv()\n  time.sleep_ms(30)\n  cli = spawn {\n    if c = net.UnixConn.connect(sock_path, timeout_ms: 2000) {\n      defer c.close()\n      _ = c.write(\"ping\")\n      _ = done_ch.send(42)\n      42\n    } else _ {\n      _ = done_ch.send(-1)\n      -1\n    }\n  }\n  c_res = done_ch.recv() ?? -1\n  _ = cli.join()\n  s_res = srv.join()\n  puts(\"\${s_res}:\${c_res}\")\n}\n")
+    if bres = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(bres.status, 0, "Unix socket bounded-pool test compiles: ${bres.stderr}")
+      if rres = process.output("timeout", ["5", bin]) {
+        t.check_eq(rres.status, 0, "Unix socket accept under set_pool_size(1) completes within timeout: ${rres.stderr}")
+        t.check_eq(rres.stdout.strip(), "ping:42", "Unix socket server accept yields worker slot for spawned client task")
+      } else _ {
+        t.fail("failed to execute Unix socket bounded-pool binary")
+      }
+    } else _ {
+      t.fail("failed to compile Unix socket bounded-pool test")
+    }
+    nil
+  })
+
+  // 6. Pending-spawn mutation refusal across generic struct literal fields.
+  t.test("spawn-pending-generic-struct-literal-refusal", () {
+    p = "${dir}/spawn_pending_generic_struct.av"
+    _ = fs.write(p, "struct Pair(A) {\n  pub a: A\n  pub b: Int\n}\n\nfn main {\n  xs = [1, 2]\n  _ = Pair {\n    a: spawn {\n      xs[0]\n    },\n    b: if true {\n      xs.push(3)\n      2\n    } else {\n      2\n    }\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 7. Pending-spawn mutation refusal across Array.reduce initial value and block.
+  t.test("spawn-pending-array-reduce-refusal", () {
+    p = "${dir}/spawn_pending_array_reduce.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  ys = [10, 20]\n  _ = ys.reduce(spawn {\n    xs[0]\n  }, (acc, y) {\n    _ = y\n    xs.push(3)\n    acc\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 8. Pending-spawn mutation refusal across gc.finalize arguments.
+  t.test("spawn-pending-gc-finalize-refusal", () {
+    p = "${dir}/spawn_pending_gc_finalize.av"
+    _ = fs.write(p, "import std.gc\n\nclass C {\n  pub v: Int = 0\n}\n\nfn main {\n  xs = [1, 2]\n  gc.finalize(if true {\n    _ = spawn {\n      xs[0]\n    }\n    C.new()\n  } else {\n    C.new()\n  }, if true {\n    xs.push(3)\n    () {\n    }\n  } else {\n    () {\n    }\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 9. Pending-spawn mutation refusal in hash index assignment.
+  t.test("spawn-pending-hash-index-assign-refusal", () {
+    p = "${dir}/spawn_pending_hash_assign.av"
+    _ = fs.write(p, "fn take(h: JoinHandle(Int)): Int {\n  _ = h\n  1\n}\n\nfn main {\n  xs = [1, 2]\n  h = [1: 0]\n  h[take(spawn {\n    xs.size\n  })] = (if true {\n    xs.push(3)\n    2\n  } else {\n    2\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 10. Pending-spawn mutation refusal in compound index assignment.
+  t.test("spawn-pending-compound-assign-refusal", () {
+    p = "${dir}/spawn_pending_compound_assign.av"
+    _ = fs.write(p, "fn take(h: JoinHandle(Int)): Int {\n  _ = h\n  0\n}\n\nfn main {\n  xs = [1, 2]\n  arr = [10, 20]\n  arr[take(spawn {\n    xs.size\n  })] += (if true {\n    xs.push(3)\n    1\n  } else {\n    1\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 11. Pending-spawn mutation refusal across String.replace arguments.
+  t.test("spawn-pending-string-replace-refusal", () {
+    p = "${dir}/spawn_pending_string_replace.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  _ = \"ab\".replace(if true {\n    _ = spawn {\n      xs[0]\n    }\n    \"a\"\n  } else {\n    \"a\"\n  }, if true {\n    xs.push(3)\n    \"b\"\n  } else {\n    \"b\"\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  t.finish()
+}

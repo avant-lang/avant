@@ -1561,7 +1561,8 @@ fn wp_expr(p: WalkProof, e: Expr) {
       return
     }
   }
-  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || k == ex_hash_lit || (k == ex_field && e.method_call)) {
+  is_set_lit = if et = e.ty { et.is_set() } else { false }
+  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || k == ex_hash_lit || (k == ex_array && is_set_lit) || (k == ex_field && e.method_call)) {
     // A builtin, an index or an operator: it may run an element's ==,
     // hash, compare or to_s on what it is given.
     if r0 = e.receiver {

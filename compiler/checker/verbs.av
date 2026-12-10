@@ -64,6 +64,7 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
     }
     for a in expr.args {
       got = checker_self.check_expr_as(a, checker_self.t_int())
+      checker_self.register_spawn_pending_expr(a, "")
       if !got.is_int() {
         checker_self.fail(a.loc, "the bounds of a slice are Int, got ${got.show()}")
         return res
@@ -106,6 +107,7 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
     return res
   }
   got = checker_self.check_expr(expr.args[0])
+  checker_self.register_spawn_pending_expr(expr.args[0], "")
   if c == "eq_ignore_ascii_case" && !(got.is_string() || got.is_bytes() || got.is_buf()) {
     checker_self.fail(expr.args[0].loc, "eq_ignore_ascii_case compares with a String, Bytes or Buf, got ${got.show()}")
     return res
@@ -322,6 +324,7 @@ pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty):
   }
   if c == "insert" || c == "delete_at" || c == "try_delete_at" {
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !got.is_int() {
       checker_self.fail(expr.args[0].loc, "the position is an Int, got ${got.show()}")
       return res
@@ -528,6 +531,7 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
       return e
     }
     acc_ty = checker_self.check_expr(expr.args[0])
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     b = Block.new(expr.loc)
     if bl = expr.block {
       b = bl

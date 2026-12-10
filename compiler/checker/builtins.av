@@ -124,6 +124,7 @@ pub fn (checker_self: Checker) check_bytes_method(expr: Expr): Ty {
       return ty_array(checker_self.t_bytes())
     }
     got = checker_self.check_expr(expr.args[0])
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !got.is_bytes() && !got.is_string() {
       checker_self.fail(expr.args[0].loc, "the separator of split is Bytes or a String, got ${got.show()}")
     }
@@ -182,6 +183,7 @@ pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
       return ty_array(checker_self.t_string())
     }
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !ty_assignable(got, checker_self.t_string()) {
       checker_self.fail(expr.args[0].loc, "split expects String separator")
     }
@@ -200,6 +202,7 @@ pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
     }
     for a in expr.args {
       got = checker_self.check_expr_as(a, checker_self.t_string())
+      checker_self.register_spawn_pending_expr(a, "")
       if !ty_assignable(got, checker_self.t_string()) {
         checker_self.fail(a.loc, "replace expects String, got ${got.show()}")
         return checker_self.t_string()
@@ -225,6 +228,7 @@ pub fn (checker_self: Checker) check_string_method(expr: Expr): Ty {
     }
     for a in expr.args {
       got = checker_self.check_expr_as(a, checker_self.t_int())
+      checker_self.register_spawn_pending_expr(a, "")
       if !got.is_int() {
         checker_self.fail(a.loc, "the width and the fill byte of ${expr.callee} are Int, got ${got.show()}")
         return checker_self.t_string()
@@ -401,10 +405,12 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
       return checker_self.t_void()
     }
     s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !ty_assignable(s, checker_self.t_string()) {
       checker_self.fail(expr.args[0].loc, "push_slice expects a String, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[1], "")
     stop = checker_self.check_expr_as(expr.args[2], checker_self.t_int())
     if !start.is_int() {
       checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")
@@ -419,6 +425,7 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
       return checker_self.t_void()
     }
     v = checker_self.check_expr(expr.args[0])
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !v.is_numeric() {
       checker_self.fail(expr.args[0].loc, "push_fmt_f expects a number, got ${v.show()}")
     }
@@ -680,6 +687,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     }
     if e = array.inner {
       got = checker_self.check_expr_as(expr.args[0], e)
+      checker_self.register_spawn_pending_expr(expr.args[0], "")
       if !ty_assignable(got, e) {
         checker_self.fail(expr.args[0].loc, "index_of expects ${e.show()}, got ${got.show()}")
         return ty_nilable(checker_self.t_int())
@@ -1063,6 +1071,7 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
     }
     if k = hash.key {
       got = checker_self.check_expr_as(expr.args[0], k)
+      checker_self.register_spawn_pending_expr(expr.args[0], "")
       if !ty_assignable(got, k) {
         checker_self.fail(expr.args[0].loc, "hash key must be ${k.show()}, got ${got.show()}")
       }
@@ -1164,10 +1173,12 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
       checker_self.fail(expr.loc, "get_slice is Hash(String, String) only")
     }
     s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !ty_assignable(s, checker_self.t_string()) {
       checker_self.fail(expr.args[0].loc, "get_slice expects a String, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[1], "")
     stop = checker_self.check_expr_as(expr.args[2], checker_self.t_int())
     if !start.is_int() {
       checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")
@@ -1193,6 +1204,7 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
       checker_self.fail(expr.loc, "get_concat is Hash(String, Int) only")
     }
     a = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     bstr = checker_self.check_expr_as(expr.args[1], checker_self.t_string())
     if !ty_assignable(a, checker_self.t_string()) {
       checker_self.fail(expr.args[0].loc, "get_concat expects two Strings, the halves of a key, got ${a.show()}")
@@ -1228,6 +1240,7 @@ pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
       return checker_self.t_string()
     }
     bty = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     n = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     if !bty.is_int() {
       checker_self.fail(expr.args[0].loc, "repeat_byte expects Int byte")
@@ -1248,6 +1261,7 @@ pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
       return checker_self.t_string()
     }
     got = checker_self.check_expr(expr.args[0])
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !got.is_numeric() {
       checker_self.fail(expr.args[0].loc, "fmt_float expects a number, got ${got.show()}")
     }
@@ -1264,10 +1278,12 @@ pub fn (checker_self: Checker) check_langarena_call(expr: Expr): Ty? {
       return ty_nilable(checker_self.t_float())
     }
     s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !ty_assignable(s, checker_self.t_string()) {
       checker_self.fail(expr.args[0].loc, "str_to_f_slice expects a String, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[1], "")
     stop = checker_self.check_expr_as(expr.args[2], checker_self.t_int())
     if !start.is_int() {
       checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")

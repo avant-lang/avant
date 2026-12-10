@@ -2074,6 +2074,7 @@ pub class Checker {
           self.ctx.carray_ok = true
           container = check_expr(arr)
           self.ctx.carray_ok = false
+          self.register_spawn_pending_expr(arr, "")
           if container.is_agg() {
             if user_op(container, "[]=") {
               // `c[i] = v` is the call `c.[]=(i, v)`.
@@ -2103,6 +2104,7 @@ pub class Checker {
           if container.is_hash() {
             if k = container.key {
               key = check_expr_as(ix, k)
+              self.register_spawn_pending_expr(ix, "")
               if !ty_assignable(key, k) {
                 fail(ix.loc, "hash key must be ${k.show()}, got ${key.show()}")
               }
@@ -2127,6 +2129,7 @@ pub class Checker {
       self.ctx.target_expr = target
       place = check_expr(target)
       self.ctx.target_expr = nil
+      self.register_spawn_pending_expr(target, "")
       if (target.kind == ex_field && target.method_call) || target.kind == ex_call {
         fail(stmt.loc, "cannot assign to a method")
         return
@@ -2243,6 +2246,7 @@ pub class Checker {
       self.ctx.target_expr = target
       place = check_expr(target)
       self.ctx.target_expr = nil
+      self.register_spawn_pending_expr(target, "")
       binop = compound_binop(stmt.op)
       if target.kind == ex_call && target.callee == "[]" && orig.kind == ex_index {
         // `c[i] op= v` on a type with [] and []=: `c[i] = c[i] op v`.
@@ -4634,6 +4638,7 @@ pub class Checker {
       if p = pat {
         pat_ty = subst_ty(p, keys, vals)
         got = check_expr_flag(value, true, pat_ty)
+        self.register_spawn_pending_expr(value, "")
         gots.push(got)
         got_names.push(fname)
         if !unify_ty(pat_ty, got, keys, vals) {

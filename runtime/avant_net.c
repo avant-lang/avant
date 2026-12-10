@@ -220,6 +220,10 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
   char pbuf[16];
   snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
 
+  /* Connect, listen, and accept entry points are declared `fun blocking` in
+   * lib/std/net.av, so the FFI wrapper already yields the worker pool slot via
+   * avant_blocking_begin() before entering C; only read/write (which pin GC
+   * Bytes/Buf arguments in C) call avant_task_run_give()/take() directly. */
   avant_gc_native_begin();
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
@@ -294,6 +298,7 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
   memcpy(addr.sun_path, pp, plen);
   addr.sun_path[plen] = 0;
 
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) {
@@ -354,6 +359,10 @@ void *avant_net_tcp_listen(const char *host, int64_t port) {
   char pbuf[16];
   snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
 
+  /* Connect, listen, and accept entry points are declared `fun blocking` in
+   * lib/std/net.av, so the FFI wrapper already yields the worker pool slot via
+   * avant_blocking_begin() before entering C; only read/write (which pin GC
+   * Bytes/Buf arguments in C) call avant_task_run_give()/take() directly. */
   avant_gc_native_begin();
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
@@ -429,6 +438,7 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     g_net_status = -1;
     return NULL;
   }
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
   struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
@@ -530,6 +540,7 @@ void *avant_net_unix_listen(const char *path) {
   }
   memcpy(addr.sun_path, pp, plen);
   addr.sun_path[plen] = '\0';
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   int saved = 0;
@@ -573,6 +584,7 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     g_net_status = -1;
     return NULL;
   }
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
   struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {

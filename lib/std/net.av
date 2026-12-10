@@ -1,5 +1,9 @@
 // std.net: minimal blocking TCP and Unix domain sockets with zero OpenSSL dependency.
 
+// Connect, listen, and accept are declared `fun blocking` so the FFI wrapper
+// yields the pool slot via avant_blocking_begin() before entering C; read and
+// write pin GC-managed Bytes/Buf in C and call avant_task_run_give()/take()
+// directly in runtime/avant_net.c.
 lib net_rt {
   fun blocking avant_net_tcp_connect(host: String, port: Int, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_net_unix_connect(path: String, timeout_ms: Int): Ptr(Void)?
