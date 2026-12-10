@@ -207,13 +207,23 @@ fn ll_declarations(e: LlEmit, out: Buf) {
   scratch = MTypes.new()
   for name in names {
     if x = e.m.ext(name) {
-      // A libm row called as its intrinsic (ll_call), and a bit operation
-      // written as an instruction, need no declaration.
-      if ll_math_intrinsic(e.ts, x.name, x.sig).size == 0 && !name.starts_with("avant_bits_") {
-        if ll_cabi_needed(e.ts, x.sig) {
-          out.push_str(ll_cabi_declare(e.ts, name, x.sig))
-        } else {
-          out.push_str(ll_declare(e.ts, name, x.sig, x.noreturn, e.m.rt.attrs_of(name)))
+      // A libm row called only as its intrinsic (ll_call), and a bit operation
+      // written as an instruction, need no declaration. If a libm name is also
+      // called directly with an alternate signature, declare it with that
+      // signature.
+      if !name.starts_with("avant_bits_") {
+        if ll_math_intrinsic(e.ts, x.name, x.sig).size == 0 {
+          if ll_cabi_needed(e.ts, x.sig) {
+            out.push_str(ll_cabi_declare(e.ts, name, x.sig))
+          } else {
+            out.push_str(ll_declare(e.ts, name, x.sig, x.noreturn, e.m.rt.attrs_of(name)))
+          }
+        } else if sig = e.called_externs.get(x.name) {
+          if ll_cabi_needed(e.ts, sig) {
+            out.push_str(ll_cabi_declare(e.ts, name, sig))
+          } else {
+            out.push_str(ll_declare(e.ts, name, sig, x.noreturn, e.m.rt.attrs_of(name)))
+          }
         }
       }
     } else if r = e.m.rt.find(name) {
@@ -1015,6 +1025,9 @@ fn ll_call(e: LlEmit, st: MStmt) {
     if ll_cabi_needed(e.ts, sig) || ll_cabi_needed(e.ts, x.sig) {
       // An aggregate at the C boundary (emit_cabi.av); the
       // destination is written there.
+      if !e.called_externs.has(x.name) {
+        e.called_externs[x.name] = sig
+      }
       ll_cabi_call(e, st, x.name, sig)
       return
     }
@@ -1071,6 +1084,8 @@ fn ll_call(e: LlEmit, st: MStmt) {
           site = e.site_ref()
         }
         args = "${args}i32 ${site}"
+      } else if !e.called_externs.has(x.name) {
+        e.called_externs[x.name] = sig
       }
       rt = ll_c_type(e.ts, ret)
       if s.varargs || sig != x.sig {

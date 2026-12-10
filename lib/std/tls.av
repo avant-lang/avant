@@ -1311,6 +1311,9 @@ pub class WssConn {
       if plen == 126 {
         ext = self.read_exact_ws(2)?
         plen = (ext[0] << 8) | ext[1]
+        if plen < 126 {
+          return TlsError { msg: "invalid wss frame: non-minimal 16-bit payload length" }
+        }
       } else if plen == 127 {
         ext = self.read_exact_ws(8)?
         if (ext[0] & 0x80) != 0 {
@@ -1319,6 +1322,9 @@ pub class WssConn {
         plen = 0
         for i in 0..8 {
           plen = (plen << 8) | ext[i]
+        }
+        if plen < 65536 {
+          return TlsError { msg: "invalid wss frame: non-minimal 64-bit payload length" }
         }
       }
       if plen < 0 || plen > limit || (!is_control && plen > limit - frag_buf.size) {

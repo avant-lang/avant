@@ -467,6 +467,23 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       }
     }
   }
+  if rec = binary_op_receiver(e) {
+    if rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        if obj = const_class_owner(rec, owner_const) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
+          if ot = ot_opt {
+            is_self_init = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
+            if !is_self_init {
+              rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+              checker_self.fail(e.loc, "cannot call mutating method ${fn_op_name(e.op)} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+              return
+            }
+          }
+        }
+      }
+    }
+  }
   if b = e.block {
     // A lambda or spawn block created inside initialize may run after
     // initialize returns (including on another thread), so it does not
@@ -638,6 +655,14 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
         if root.kind == ex_name && root.ident == name {
           return true
         }
+      }
+    }
+  }
+  if rec = binary_op_receiver(e) {
+    if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+      root = field_chain_root(rec)
+      if root.kind == ex_name && root.ident == name {
+        return true
       }
     }
   }
@@ -1841,6 +1866,11 @@ pub fn (checker_self: Checker) walk_spawn_expr(expr: Expr, node: Expr, seen: Has
     return
   }
   if k == ex_binary {
+    if recv = binary_op_receiver(expr) {
+      if checker_self.spawn_array_frozen(recv) && rw_element_place(recv) {
+        checker_self.note_element_call(expr, recv, task_side(node))
+      }
+    }
     if l = expr.left {
       checker_self.walk_spawn_expr(l, node, seen)
     }
@@ -2261,6 +2291,16 @@ pub fn (checker_self: Checker) scan_pending_expr(expr: Expr) {
       }
     }
   }
+  if k == ex_binary {
+    for sub in [expr.left, expr.right] {
+      if recv = sub, recv.kind == ex_index || recv.kind == ex_field || checker_self.is_place_name(recv) {
+        root = checker_self.expr_root_name(recv)
+        if root.size > 0 && checker_self.pending_has_array(root) {
+          checker_self.note_element_call(expr, recv, 2)
+        }
+      }
+    }
+  }
   if inner = expr.inner {
     checker_self.scan_pending_expr(inner)
   }
@@ -2497,10 +2537,15 @@ pub fn (checker_self: Checker) check_element_writes {
       recv = e.receiver
     } else if e.kind == ex_field && e.method_call {
       recv = e.object
+    } else if e.kind == ex_binary {
+      recv = binary_op_receiver(e)
     }
     if r = recv, rt = r.ty, rt.is_struct(), e.resolved.size > 0, rw_element_place(r) {
+      if e.kind == ex_binary && checker_self.expr_root_name(r) != root {
+        continue
+      }
       if rw.writes(e.resolved) {
-        name = if e.kind == ex_field { e.ident } else { e.callee }
+        name = if e.kind == ex_field { e.ident } else if e.kind == ex_binary { fn_op_name(e.op) } else { e.callee }
         if side == 1 {
           checker_self.fail(e.loc, "spawn cannot mutate captured Array ${root}: ${rt.show()}.${name} changes its receiver, an element of ${root}; it is read-only until join")
         } else if side == 3 {

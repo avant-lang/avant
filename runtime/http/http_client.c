@@ -116,8 +116,7 @@ static int fetch_complete(FetchState *st) {
           }
           return 0;
         }
-        st->framing = FETCH_UNTIL_CLOSE;
-        return 0;
+        return 1;
       }
       if (st->start + (size_t)pret > HTTP_MAX_HEADER_BLOCK) {
         st->failed = 7;

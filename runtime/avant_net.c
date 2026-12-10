@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Minimal blocking TCP and Unix domain socket runtime for std.net.
@@ -59,48 +60,87 @@ static int net_set_timeout_opt(int fd, int optname, int64_t ms) {
   return setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
 }
 
-static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t salen, int64_t timeout_ms) {
+static struct timespec net_deadline_after_ms(int64_t ms) {
+  struct timespec dl;
+  clock_gettime(CLOCK_MONOTONIC, &dl);
+  dl.tv_sec += (time_t)(ms / 1000);
+  dl.tv_nsec += (long)((ms % 1000) * 1000000L);
+  if (dl.tv_nsec >= 1000000000L) {
+    dl.tv_sec += 1;
+    dl.tv_nsec -= 1000000000L;
+  }
+  return dl;
+}
+
+static int64_t net_remaining_ms(const struct timespec *dl) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  int64_t sec = (int64_t)(dl->tv_sec - now.tv_sec);
+  int64_t nsec = (int64_t)(dl->tv_nsec - now.tv_nsec);
+  int64_t ms = sec * 1000LL + nsec / 1000000LL;
+  if (ms == 0 && (sec > 0 || (sec == 0 && nsec > 0))) {
+    return 1;
+  }
+  return ms;
+}
+
+static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t salen, const struct timespec *deadline) {
+  if (deadline != NULL && net_remaining_ms(deadline) <= 0) {
+    errno = ETIMEDOUT;
+    return -1;
+  }
   int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0) {
     return -1;
   }
-  if (timeout_ms > 0) {
+  if (deadline != NULL) {
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
       return -1;
     }
   }
   int rc = connect(fd, sa, salen);
   if (rc == 0) {
-    if (timeout_ms > 0) {
+    if (deadline != NULL) {
       (void)fcntl(fd, F_SETFL, flags);
     }
     return 0;
   }
   if (errno != EINPROGRESS && errno != EINTR) {
     int saved = errno;
-    if (timeout_ms > 0) {
+    if (deadline != NULL) {
       (void)fcntl(fd, F_SETFL, flags);
     }
     errno = saved;
     return -1;
   }
-  if (timeout_ms <= 0 && errno == EINPROGRESS) {
-    int saved = errno;
-    errno = saved;
+  if (deadline == NULL && errno == EINPROGRESS) {
     return -1;
   }
   struct pollfd pfd;
   pfd.fd = fd;
   pfd.events = POLLOUT;
   pfd.revents = 0;
-  int poll_ms = timeout_ms > 0 ? (int)(timeout_ms > 2147483647 ? 2147483647 : timeout_ms) : -1;
   int prc;
-  do {
+  for (;;) {
+    int poll_ms = -1;
+    if (deadline != NULL) {
+      int64_t rem = net_remaining_ms(deadline);
+      if (rem <= 0) {
+        (void)fcntl(fd, F_SETFL, flags);
+        errno = ETIMEDOUT;
+        return -1;
+      }
+      poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    }
     prc = poll(&pfd, 1, poll_ms);
-  } while (prc < 0 && errno == EINTR);
+    if (prc < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
   if (prc <= 0) {
     int saved = (prc == 0) ? ETIMEDOUT : errno;
-    if (timeout_ms > 0) {
+    if (deadline != NULL) {
       (void)fcntl(fd, F_SETFL, flags);
     }
     errno = saved;
@@ -110,13 +150,13 @@ static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t s
   socklen_t len = sizeof(so_err);
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0) {
     int saved = errno;
-    if (timeout_ms > 0) {
+    if (deadline != NULL) {
       (void)fcntl(fd, F_SETFL, flags);
     }
     errno = saved;
     return -1;
   }
-  if (timeout_ms > 0) {
+  if (deadline != NULL) {
     (void)fcntl(fd, F_SETFL, flags);
   }
   if (so_err != 0) {
@@ -178,13 +218,19 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
   }
   int fd = -1;
   int last_errno = ECONNREFUSED;
+  struct timespec deadline;
+  const struct timespec *dl_ptr = NULL;
+  if (timeout_ms > 0) {
+    deadline = net_deadline_after_ms(timeout_ms);
+    dl_ptr = &deadline;
+  }
   for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
     int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
     if (s < 0) {
       last_errno = errno;
       continue;
     }
-    if (net_connect_fd_timeout(s, ai->ai_addr, ai->ai_addrlen, timeout_ms) == 0) {
+    if (net_connect_fd_timeout(s, ai->ai_addr, ai->ai_addrlen, dl_ptr) == 0) {
       int one = 1;
       (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       fd = s;
@@ -192,6 +238,9 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
     }
     last_errno = errno;
     close(s);
+    if (dl_ptr != NULL && last_errno == ETIMEDOUT && net_remaining_ms(dl_ptr) <= 0) {
+      break;
+    }
   }
   freeaddrinfo(res);
   avant_gc_native_end();
@@ -236,7 +285,13 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
     avant_gc_native_end();
     return NULL;
   }
-  if (net_connect_fd_timeout(fd, (struct sockaddr *)&addr, sizeof(addr), timeout_ms) < 0) {
+  struct timespec deadline;
+  const struct timespec *dl_ptr = NULL;
+  if (timeout_ms > 0) {
+    deadline = net_deadline_after_ms(timeout_ms);
+    dl_ptr = &deadline;
+  }
+  if (net_connect_fd_timeout(fd, (struct sockaddr *)&addr, sizeof(addr), dl_ptr) < 0) {
     int saved = errno;
     close(fd);
     net_set_errno("unix connect", saved);

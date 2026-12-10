@@ -939,6 +939,56 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
     return
   }
   if k == ex_binary {
+    if e.resolved.size > 0 {
+      if (e.op_form & op_fn) != 0 {
+        if e.resolved.starts_with("__avant_eq_") {
+          if l = e.left {
+            checker_self.guard_expr(w, l)
+          }
+          if r = e.right {
+            checker_self.guard_expr(w, r)
+          }
+        } else {
+          for sub in [e.left, e.right] {
+            if opnd = sub {
+              checker_self.guard_use(w, opnd, "this operand")
+              if checker_self.has_err() {
+                return
+              }
+              if !w.consume {
+                if ot = opnd.ty {
+                  checker_self.note_handles(ot, opnd.loc, "sync.Mutex.with")
+                }
+              }
+            }
+          }
+        }
+        return
+      }
+      if l = e.left, r = e.right {
+        recv = l
+        arg = r
+        if (e.op_form & op_swap) != 0 {
+          recv = r
+          arg = l
+        }
+        checker_self.guard_expr(w, recv)
+        if checker_self.has_err() {
+          return
+        }
+        recv_bad = checker_self.guard_bad(w, recv)
+        checker_self.guard_use(w, arg, "this operand")
+        if checker_self.has_err() {
+          return
+        }
+        if !w.consume && !recv_bad {
+          if at = arg.ty {
+            checker_self.note_handles(at, arg.loc, "sync.Mutex.with")
+          }
+        }
+      }
+      return
+    }
     if l = e.left {
       checker_self.guard_expr(w, l)
     }
@@ -2364,6 +2414,35 @@ pub fn (checker_self: Checker) cw_expr(w: ClassWalk, e: Expr) {
             checker_self.cw_fail(w, obj.loc, "calls ${e.ident} on a parameter's reference, which may keep or leak it")
           } else {
             checker_self.cw_fail(w, obj.loc, "calls ${e.ident} on self (or a value reached from it), which may keep or leak it")
+          }
+        }
+      }
+    }
+    return
+  }
+  if e.kind == ex_binary && e.resolved.size > 0 {
+    if l = e.left {
+      checker_self.cw_expr(w, l)
+    }
+    if r = e.right {
+      checker_self.cw_expr(w, r)
+    }
+    if checker_self.any_err() {
+      return
+    }
+    if !w.checked.has(e.resolved) && !((e.op_form & op_fn) != 0 && e.resolved.starts_with("__avant_eq_")) {
+      op_name = fn_op_name(e.op)
+      for sub in [e.left, e.right] {
+        if a = sub {
+          bits = checker_self.cw_root(w, a)
+          if bits != 0 {
+            if (bits & 2) != 0 {
+              checker_self.cw_fail(w, a.loc, "passes a parameter's reference to operator ${op_name}, which may keep or leak it")
+              return
+            } else {
+              checker_self.cw_fail(w, a.loc, "passes self (or a value reached from it) to operator ${op_name}, which may keep or leak it")
+              return
+            }
           }
         }
       }

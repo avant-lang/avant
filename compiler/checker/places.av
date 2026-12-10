@@ -1350,7 +1350,7 @@ pub class WalkProof {
   pub verbs: Int = 0
 
   fn initialize(self.arr, self.reach) {
-    self.arr_key = mangle_ty(arr)
+    self.arr_key = canon_ty_key(arr)
   }
 }
 
@@ -1381,7 +1381,7 @@ fn wp_reaches_cached(cache: Hash(String, Bool), arr: Ty, arr_key: String, t: Ty)
   if wp_flat(t) {
     return false
   }
-  key = "${arr_key} ${mangle_ty(t)}"
+  key = "${arr_key} ${canon_ty_key(t)}"
   if got = cache.get(key) {
     return got
   }
@@ -1869,7 +1869,7 @@ fn ws_close(ws: WalkSummary, may: Array(Bool), seeds: Array(Int)) {
 // those that reorder a receiver whose type may lead to t, with every
 // caller of either.
 fn ws_answers(ws: WalkSummary, t: Ty, cache: Hash(String, Bool)): Array(Bool) {
-  key = mangle_ty(t)
+  key = canon_ty_key(t)
   if got = ws.answers.get(key) {
     return got
   }
@@ -1937,7 +1937,7 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
   ws_build(ws, seeds)
   for w in checker_self.walk.walk_pending {
     may = ws_answers(ws, w.arr, checker_self.walk.walk_reach)
-    key = mangle_ty(w.arr)
+    key = canon_ty_key(w.arr)
     ok = true
     if h = ws.hooks_ok.get(key) {
       ok = h

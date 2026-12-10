@@ -962,14 +962,16 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
 
 pub fn (lw: MirLower) queue_freeze_helper(t: Ty, mt: Int, loc: Location): String {
   k = if t.is_class() { "c" } else if t.is_struct() { "s" } else if t.is_union() { "u" } else { "a" }
-  sym = "av.${lw.lw_m.name}/__freeze_${k}_${mt}"
-  if !lw.lw_task.freeze_seen.has(sym) {
-    lw.lw_task.freeze_seen.add(sym)
-    lw.lw_task.freeze_syms.push(sym)
-    lw.lw_task.freeze_tys.push(t)
-    lw.lw_task.freeze_mtys.push(mt)
-    lw.lw_task.freeze_locs.push(loc)
+  key = "${k}:${canon_ty_key(t)}"
+  if existing = lw.lw_task.freeze_seen.get(key) {
+    return existing
   }
+  sym = "av.${lw.lw_m.name}/__freeze_${k}_${lw.lw_task.freeze_syms.size}"
+  lw.lw_task.freeze_seen[key] = sym
+  lw.lw_task.freeze_syms.push(sym)
+  lw.lw_task.freeze_tys.push(t)
+  lw.lw_task.freeze_mtys.push(mt)
+  lw.lw_task.freeze_locs.push(loc)
   sym
 }
 

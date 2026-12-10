@@ -176,6 +176,11 @@ pub class ReceiverWrites {
         self.calls.push(e.resolved)
       }
     }
+    if r = binary_op_receiver(e) {
+      if rt = r.ty, rt.is_struct(), rw_self_place(r, self.recv) {
+        self.calls.push(e.resolved)
+      }
+    }
     if self.opt_writes(e.left) || self.opt_writes(e.right) || self.opt_writes(e.object) || self.opt_writes(e.cond) {
       hit = true
     }
@@ -332,7 +337,7 @@ pub fn ty_may_reach(t: Ty, cty: Ty, seen: Array(String)): Bool {
   if t.is_union() {
     if t.rec {
       // A recursive alias, followed once as a struct is.
-      rkey = mangle_ty(t)
+      rkey = canon_ty_key(t)
       if seen.has(rkey) {
         return false
       }
@@ -346,7 +351,7 @@ pub fn ty_may_reach(t: Ty, cty: Ty, seen: Array(String)): Bool {
     return false
   }
   if t.is_struct() || t.is_class() || t.is_clayout() {
-    key = mangle_ty(t)
+    key = canon_ty_key(t)
     if seen.has(key) {
       return false
     }

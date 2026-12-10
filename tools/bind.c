@@ -58,6 +58,8 @@ static int valid_ident(const char *s) {
   return 1;
 }
 
+static int avant_word(const char *s);
+
 static CXType unwrap(CXType t) {
   while (t.kind == CXType_Typedef || t.kind == CXType_Elaborated || t.kind == CXType_Attributed) {
     if (t.kind == CXType_Typedef) {
@@ -236,8 +238,8 @@ static void emit_type(Emit *e, CXType t) {
     CXString spelling = clang_getTypeSpelling(t);
     const char *raw = clang_getCString(spelling);
     const char *name = strip_struct(raw ? raw : "");
-    if (!valid_ident(name)) {
-      fail(e, "C record name is not an Avant identifier");
+    if (!valid_ident(name) || avant_word(name)) {
+      fail(e, "C record name is not a valid Avant identifier");
     } else if (bind_record_collided(e->bind, t, name)) {
       fail(e, "C record name collides with another record");
     } else {
@@ -260,9 +262,22 @@ static void emit_type(Emit *e, CXType t) {
 typedef struct {
   Emit *e;
   int index;
+  char (*used)[MAX_NAME];
+  int nused;
+  int cap;
 } ParamState;
 
-static int avant_word(const char *s);
+static int param_name_used(const ParamState *st, const char *name) {
+  if (!st->used) {
+    return 0;
+  }
+  for (int i = 0; i < st->nused; i++) {
+    if (strcmp(st->used[i], name) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 static enum CXChildVisitResult visit_param(CXCursor cursor, CXCursor parent, CXClientData data) {
   (void)parent;
@@ -287,7 +302,19 @@ static enum CXChildVisitResult visit_param(CXCursor cursor, CXCursor parent, CXC
   if (name && name[0] && valid_ident(name) && !avant_word(name)) {
     fprintf(st->e->out, "%s: ", name);
   } else {
-    fprintf(st->e->out, "arg%d: ", st->index);
+    char synth[32];
+    int n = st->index;
+    for (;;) {
+      snprintf(synth, sizeof(synth), "arg%d", n);
+      if (!param_name_used(st, synth)) {
+        break;
+      }
+      n++;
+    }
+    if (st->used && st->nused < st->cap) {
+      snprintf(st->used[st->nused++], MAX_NAME, "%s", synth);
+    }
+    fprintf(st->e->out, "%s: ", synth);
   }
   clang_disposeString(spelling);
 
@@ -315,8 +342,21 @@ static void emit_fun(Emit *e, CXCursor cursor) {
   int nargs = clang_Cursor_getNumArguments(cursor);
   if (nargs > 0) {
     fputs("(", e->out);
-    ParamState st = {e, 0};
+    ParamState st = {e, 0, NULL, 0, nargs};
+    st.used = (char (*)[MAX_NAME])calloc((size_t)nargs, sizeof(*st.used));
+    if (st.used) {
+      for (int i = 0; i < nargs; i++) {
+        CXCursor arg = clang_Cursor_getArgument(cursor, (unsigned)i);
+        CXString asp = clang_getCursorSpelling(arg);
+        const char *aname = clang_getCString(asp);
+        if (aname && aname[0] && valid_ident(aname) && !avant_word(aname) && st.nused < st.cap) {
+          snprintf(st.used[st.nused++], MAX_NAME, "%s", aname);
+        }
+        clang_disposeString(asp);
+      }
+    }
     clang_visitChildren(cursor, visit_param, &st);
+    free(st.used);
     fputs(")", e->out);
   }
 

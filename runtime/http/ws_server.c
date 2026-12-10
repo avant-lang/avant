@@ -997,13 +997,14 @@ ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
   if (*payload_len == 126) {
     if (len < 4) { return 0; }
     *payload_len = ((size_t)buf[2] << 8) | buf[3];
+    if (*payload_len < 126) { return -1; }
     *header_len = 4;
   } else if (*payload_len == 127) {
     uint64_t v = 0;
     int j;
     if (len < 10) { return 0; }
     for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
-    if (v > (uint64_t)1 << 62) { return -1; }
+    if (v < 65536 || v > (uint64_t)1 << 62) { return -1; }
     *payload_len = (size_t)v;
     *header_len = 10;
   }

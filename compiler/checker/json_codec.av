@@ -84,13 +84,13 @@ pub fn json_quote(s: String): String {
 // A type's part of a generated function's name: letters, digits and
 // underscores.
 pub fn json_key(ty: Ty): String {
-  raw = "${ty.mod_name}_${mangle_ty(ty)}"
+  raw = canon_ty_key(ty)
   b = Buf.new()
   for c in raw.bytes {
-    if c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
       b.push_byte(c)
     } else {
-      b.push_str("_")
+      b.push_str("_${c}_")
     }
   }
   b.to_s()
@@ -108,7 +108,7 @@ pub class JsonGen {
   }
 
   pub fn ph(ty: Ty): String {
-    key = mangle_ty(ty) + "@" + ty.mod_name
+    key = canon_ty_key(ty)
     i = 0
     while i < self.keys.size {
       if self.keys[i] == key {
@@ -187,7 +187,7 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     if ty.is_nilable() && ty.members.size == 2 {
       return checker_self.json_problem(ty_without_nil(ty), decode, seen, where)
     }
-    key = mangle_ty(ty) + "@" + ty.mod_name
+    key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
     }
@@ -225,7 +225,7 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     }
   }
   if (ty.is_struct() || ty.is_class()) && !ty.is_clayout() {
-    key = mangle_ty(ty) + "@" + ty.mod_name
+    key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
     }

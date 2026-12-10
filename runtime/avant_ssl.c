@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
@@ -88,7 +89,120 @@ static void set_sock_timeout(int fd, int32_t timeout_ms) {
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t len, int32_t timeout_ms) {
+static struct timespec ssl_deadline_after_ms(int64_t ms) {
+  struct timespec dl;
+  clock_gettime(CLOCK_MONOTONIC, &dl);
+  dl.tv_sec += (time_t)(ms / 1000);
+  dl.tv_nsec += (long)((ms % 1000) * 1000000L);
+  if (dl.tv_nsec >= 1000000000L) {
+    dl.tv_sec += 1;
+    dl.tv_nsec -= 1000000000L;
+  }
+  return dl;
+}
+
+static int64_t ssl_remaining_ms(const struct timespec *dl) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  int64_t sec = (int64_t)(dl->tv_sec - now.tv_sec);
+  int64_t nsec = (int64_t)(dl->tv_nsec - now.tv_nsec);
+  int64_t ms = sec * 1000LL + nsec / 1000000LL;
+  if (ms == 0 && (sec > 0 || (sec == 0 && nsec > 0))) {
+    return 1;
+  }
+  return ms;
+}
+
+static int64_t ssl_sock_timeout_ms(int fd) {
+  struct timeval rcv = {0, 0}, snd = {0, 0};
+  socklen_t rlen = sizeof(rcv), slen = sizeof(snd);
+  int64_t rms = 0, sms = 0;
+  if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, &rlen) == 0) {
+    rms = (int64_t)rcv.tv_sec * 1000LL + (int64_t)rcv.tv_usec / 1000LL;
+  }
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, &slen) == 0) {
+    sms = (int64_t)snd.tv_sec * 1000LL + (int64_t)snd.tv_usec / 1000LL;
+  }
+  if (rms > 0 && sms > 0) {
+    return rms < sms ? rms : sms;
+  }
+  return rms > 0 ? rms : sms;
+}
+
+static int ssl_handshake_with_deadline(SSL *ssl, int fd, int is_server, int64_t timeout_ms) {
+  int64_t budget_ms = timeout_ms > 0 ? timeout_ms : (is_server ? 30000LL : 10000LL);
+  struct timespec deadline = ssl_deadline_after_ms(budget_ms);
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return -1;
+  }
+  if (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    return -1;
+  }
+  int ret = -1;
+  int saved_errno = 0;
+  for (;;) {
+    errno = 0;
+    ERR_clear_error();
+    int hs_rc = is_server ? SSL_accept(ssl) : SSL_connect(ssl);
+    if (hs_rc == 1) {
+      ret = 1;
+      break;
+    }
+    int hs_err = SSL_get_error(ssl, hs_rc);
+    if (hs_err == SSL_ERROR_SYSCALL && errno == EINTR) {
+      if (ssl_remaining_ms(&deadline) <= 0) {
+        saved_errno = ETIMEDOUT;
+        break;
+      }
+      continue;
+    }
+    if (hs_err != SSL_ERROR_WANT_READ && hs_err != SSL_ERROR_WANT_WRITE) {
+      saved_errno = errno;
+      break;
+    }
+    short events = (hs_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+    for (;;) {
+      int64_t rem = ssl_remaining_ms(&deadline);
+      if (rem <= 0) {
+        saved_errno = ETIMEDOUT;
+        goto done;
+      }
+      int poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+      struct pollfd pfd;
+      pfd.fd = fd;
+      pfd.events = events;
+      pfd.revents = 0;
+      int pr = poll(&pfd, 1, poll_ms);
+      if (pr > 0) {
+        break;
+      }
+      if (pr == 0) {
+        saved_errno = ETIMEDOUT;
+        goto done;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      saved_errno = errno;
+      goto done;
+    }
+  }
+done:
+  if (!(flags & O_NONBLOCK)) {
+    (void)fcntl(fd, F_SETFL, flags);
+  }
+  if (ret != 1 && saved_errno != 0) {
+    errno = saved_errno;
+  }
+  return ret;
+}
+
+static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t len, const struct timespec *deadline) {
+  if (ssl_remaining_ms(deadline) <= 0) {
+    errno = ETIMEDOUT;
+    return -1;
+  }
   int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0) {
     return -1;
@@ -98,6 +212,9 @@ static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t l
   }
   int rc = connect(fd, addr, len);
   if (rc < 0 && errno != EINPROGRESS && errno != EINTR) {
+    int saved = errno;
+    (void)fcntl(fd, F_SETFL, flags);
+    errno = saved;
     return -1;
   }
   if (rc < 0) {
@@ -106,17 +223,32 @@ static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t l
     pfd.events = POLLOUT;
     pfd.revents = 0;
     int pr;
-    do {
-      pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 10000);
-    } while (pr < 0 && errno == EINTR);
+    for (;;) {
+      int64_t rem = ssl_remaining_ms(deadline);
+      if (rem <= 0) {
+        (void)fcntl(fd, F_SETFL, flags);
+        errno = ETIMEDOUT;
+        return -1;
+      }
+      int poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+      pr = poll(&pfd, 1, poll_ms);
+      if (pr < 0 && errno == EINTR) {
+        continue;
+      }
+      break;
+    }
     if (pr <= 0) {
-      errno = (pr == 0) ? ETIMEDOUT : errno;
+      int saved = (pr == 0) ? ETIMEDOUT : errno;
+      (void)fcntl(fd, F_SETFL, flags);
+      errno = saved;
       return -1;
     }
     int so_err = 0;
     socklen_t slen = sizeof(so_err);
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
-      errno = so_err ? so_err : ECONNREFUSED;
+      int saved = so_err ? so_err : ECONNREFUSED;
+      (void)fcntl(fd, F_SETFL, flags);
+      errno = saved;
       return -1;
     }
   }
@@ -154,18 +286,22 @@ void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) 
     return NULL;
   }
   int last_errno = 0;
+  struct timespec deadline = ssl_deadline_after_ms(timeout_ms > 0 ? (int64_t)timeout_ms : 10000LL);
   for (p = res; p != NULL; p = p->ai_next) {
     fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
     if (fd < 0) {
       last_errno = errno;
       continue;
     }
-    if (connect_with_timeout(fd, p->ai_addr, p->ai_addrlen, timeout_ms) == 0) {
+    if (connect_with_timeout(fd, p->ai_addr, p->ai_addrlen, &deadline) == 0) {
       break;
     }
     last_errno = errno;
     close(fd);
     fd = -1;
+    if (last_errno == ETIMEDOUT && ssl_remaining_ms(&deadline) <= 0) {
+      break;
+    }
   }
   freeaddrinfo(res);
   if (fd < 0) {
@@ -257,19 +393,14 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     }
   }
   SSL_set_fd(ssl, c->fd);
-  int hs_rc;
-  int hs_err = 0;
-  do {
-    errno = 0;
-    ERR_clear_error();
-    hs_rc = SSL_connect(ssl);
-    hs_err = (hs_rc <= 0) ? SSL_get_error(ssl, hs_rc) : 0;
-  } while (hs_rc <= 0 &&
-           (hs_err == SSL_ERROR_SYSCALL || hs_err == SSL_ERROR_WANT_READ ||
-            hs_err == SSL_ERROR_WANT_WRITE) &&
-           errno == EINTR);
+  int64_t hs_timeout_ms = ssl_sock_timeout_ms(c->fd);
+  int hs_rc = ssl_handshake_with_deadline(ssl, c->fd, 0, hs_timeout_ms);
   if (hs_rc != 1) {
-    set_err_openssl("TLS handshake failed");
+    if (errno == ETIMEDOUT) {
+      set_err("TLS handshake timed out");
+    } else {
+      set_err_openssl("TLS handshake failed");
+    }
     SSL_free(ssl);
     SSL_CTX_free(ctx);
     return -1;
@@ -393,8 +524,6 @@ void *avant_ssl_accept(void *listener_ptr) {
   }
   int one = 1;
   setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  /* Guard the blocking TLS handshake against slowloris clients. */
-  set_sock_timeout(cfd, 30000);
   SSL *ssl = SSL_new(l->ctx);
   if (!ssl) {
     set_err_openssl("SSL_new failed");
@@ -402,26 +531,18 @@ void *avant_ssl_accept(void *listener_ptr) {
     return NULL;
   }
   SSL_set_fd(ssl, cfd);
-  int hs_rc;
-  int hs_err = 0;
-  do {
-    errno = 0;
-    ERR_clear_error();
-    hs_rc = SSL_accept(ssl);
-    hs_err = (hs_rc <= 0) ? SSL_get_error(ssl, hs_rc) : 0;
-  } while (hs_rc <= 0 &&
-           (hs_err == SSL_ERROR_SYSCALL || hs_err == SSL_ERROR_WANT_READ ||
-            hs_err == SSL_ERROR_WANT_WRITE) &&
-           errno == EINTR);
+  /* Enforce a single monotonic deadline for the entire TLS handshake. */
+  int hs_rc = ssl_handshake_with_deadline(ssl, cfd, 1, 30000);
   if (hs_rc != 1) {
-    set_err_openssl("TLS accept handshake failed");
+    if (errno == ETIMEDOUT) {
+      set_err("TLS accept handshake timed out");
+    } else {
+      set_err_openssl("TLS accept handshake failed");
+    }
     SSL_free(ssl);
     close(cfd);
     return NULL;
   }
-  /* Clear handshake timeout so idle persistent connections behave as expected
-   * unless the caller configures set_read_timeout / set_write_timeout. */
-  set_sock_timeout(cfd, 0);
   AvantTlsConn *c = (AvantTlsConn *)calloc(1, sizeof(AvantTlsConn));
   if (!c) {
     SSL_free(ssl);
@@ -459,6 +580,12 @@ void avant_ssl_conn_close(void *conn_ptr) {
     return;
   }
   if (c->ssl) {
+    if (c->fd >= 0) {
+      int flags = fcntl(c->fd, F_GETFL, 0);
+      if (flags >= 0 && !(flags & O_NONBLOCK)) {
+        (void)fcntl(c->fd, F_SETFL, flags | O_NONBLOCK);
+      }
+    }
     (void)SSL_shutdown(c->ssl);
     SSL_free(c->ssl);
     c->ssl = NULL;
@@ -519,50 +646,16 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
     set_err_openssl("SSL_new failed");
     return -1;
   }
-  struct timeval old_rcv = {0, 0}, old_snd = {0, 0};
-  socklen_t rlen = sizeof(old_rcv), slen = sizeof(old_snd);
-  int had_rcv = (getsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &old_rcv, &rlen) == 0);
-  int had_snd = (getsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &old_snd, &slen) == 0);
-  int armed_rcv = (!had_rcv || (old_rcv.tv_sec == 0 && old_rcv.tv_usec == 0));
-  int armed_snd = (!had_snd || (old_snd.tv_sec == 0 && old_snd.tv_usec == 0));
-  struct timeval hs_tv;
-  hs_tv.tv_sec = 30;
-  hs_tv.tv_usec = 0;
-  struct timeval zero_tv = {0, 0};
-  if (armed_rcv) {
-    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
-  }
-  if (armed_snd) {
-    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
-  }
   SSL_set_fd(ssl, c->fd);
-  int hs_rc;
-  int hs_err = 0;
-  do {
-    errno = 0;
-    ERR_clear_error();
-    hs_rc = SSL_accept(ssl);
-    hs_err = (hs_rc <= 0) ? SSL_get_error(ssl, hs_rc) : 0;
-  } while (hs_rc <= 0 &&
-           (hs_err == SSL_ERROR_SYSCALL || hs_err == SSL_ERROR_WANT_READ ||
-            hs_err == SSL_ERROR_WANT_WRITE) &&
-           errno == EINTR);
+  int hs_rc = ssl_handshake_with_deadline(ssl, c->fd, 1, 30000);
   if (hs_rc != 1) {
-    set_err_openssl("TLS server STARTTLS handshake failed");
-    if (armed_rcv) {
-      setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
-    }
-    if (armed_snd) {
-      setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
+    if (errno == ETIMEDOUT) {
+      set_err("TLS server STARTTLS handshake timed out");
+    } else {
+      set_err_openssl("TLS server STARTTLS handshake failed");
     }
     SSL_free(ssl);
     return -1;
-  }
-  if (armed_rcv) {
-    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
-  }
-  if (armed_snd) {
-    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
   }
   c->ssl = ssl;
   c->is_tls = 1;

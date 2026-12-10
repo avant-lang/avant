@@ -288,7 +288,7 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
     return ""
   }
   if t.is_adt() {
-    if !seen.add("A:${t.mod_name}.${t.show()}") {
+    if !seen.add("A:${canon_ty_key(t)}") {
       return ""
     }
     if info = t.members_of {
@@ -305,7 +305,7 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
     return ""
   }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return ""
     }
     for f in t.fields {
@@ -347,7 +347,7 @@ pub fn const_classes(t: Ty, seen: Set(String), out: Array(Ty)) {
     return
   }
   if t.is_adt() {
-    if !seen.add("A:${t.mod_name}.${t.show()}") {
+    if !seen.add("A:${canon_ty_key(t)}") {
       return
     }
     if info = t.members_of {
@@ -360,7 +360,7 @@ pub fn const_classes(t: Ty, seen: Set(String), out: Array(Ty)) {
     return
   }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return
     }
     if t.is_class() {
@@ -390,7 +390,7 @@ pub fn const_holds_container(t: Ty, seen: Set(String)): Bool {
     return false
   }
   if t.is_adt() {
-    if !seen.add("A:${t.mod_name}.${t.show()}") {
+    if !seen.add("A:${canon_ty_key(t)}") {
       return false
     }
     if info = t.members_of {
@@ -405,7 +405,7 @@ pub fn const_holds_container(t: Ty, seen: Set(String)): Bool {
     return false
   }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return false
     }
     for f in t.fields {
@@ -656,6 +656,9 @@ pub fn (checker_self: Checker) const_change_call(e: Expr, rw: ReceiverWrites, al
       recv = o
       name = e.ident
     }
+  } else if r = binary_op_receiver(e) {
+    recv = r
+    name = fn_op_name(e.op)
   }
   if r2 = recv, rt = r2.ty, d = checker_self.const_root(r2) {
     hit = false
@@ -714,6 +717,9 @@ pub fn (checker_self: Checker) method_changes(sym: String, all: Array(Function),
         r = o
         name = e.ident
       }
+    } else if rr = binary_op_receiver(e) {
+      r = rr
+      name = fn_op_name(e.op)
     }
     if r2 = r, rt = r2.ty, const_self_rooted(r2, recv) {
       if rt.is_array() && (checker_self.array_mutator(name) || verb_template_mutator(name)) {
@@ -961,6 +967,26 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
                 rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
                 checker_self.clear_poison()
                 checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: mutating method ${e.ident} is called on field ${rname} at ${e.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
+                return
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if rec = binary_op_receiver(e) {
+    if rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        if obj = startup_const_class_owner(rec, owner_ty, cls) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
+          if o = ot_opt, o.is_class() {
+            self_store = obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
+            for i, c in cls {
+              if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
+                rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+                checker_self.clear_poison()
+                checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: mutating method ${fn_op_name(e.op)} is called on field ${rname} at ${e.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
                 return
               }
             }

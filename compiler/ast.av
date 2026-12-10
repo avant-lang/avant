@@ -336,6 +336,19 @@ pub const op_fn = 1
 pub const op_swap = 2
 pub const op_not = 4
 
+// The receiver operand of an overloaded binary operator (`e.kind == ex_binary`
+// with `e.resolved.size > 0`), or nil when the operator is lowered as a free
+// function (`op_fn`).
+pub fn binary_op_receiver(e: Expr): Expr? {
+  if e.kind != ex_binary || e.resolved.size == 0 || (e.op_form & op_fn) != 0 {
+    return nil
+  }
+  if (e.op_form & op_swap) != 0 {
+    return e.right
+  }
+  e.left
+}
+
 pub class Stmt {
   pub kind: Int = 0
   pub proven: Bool = false
