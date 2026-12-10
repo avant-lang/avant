@@ -1951,6 +1951,11 @@ pub fn (checker_self: Checker) default_assigns(e: Expr, names: Array(String)): S
   if names.size == 0 {
     return ""
   }
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner_e = e.inner, inner_e.kind == ex_name && names.has(inner_e.ident) {
+      return inner_e.ident
+    }
+  }
   inner = names
   if b = e.block {
     if b.params.size > 0 {

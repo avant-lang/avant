@@ -2866,7 +2866,7 @@ pub class Checker {
   // scalar's is the builtin_method's); an optional is opened first, as
   // interpolation says.
   pub fn text_to_s(ty: Ty): Bool {
-    if ty.is_enum() || ty.error_mark {
+    if ty.is_enum() || ty.is_adt() || ty.error_mark {
       return !user_op(ty, "to_s")
     }
     ty.is_union()
@@ -6341,6 +6341,10 @@ pub class Checker {
           if refuse_const_write(x) {
             return false
           }
+          if for_var_kind(x.ident) != 0 {
+            fail(x.loc, "cannot pass &${x.ident}: ${x.ident} is a read-only loop or block variable; copy it into a local, pass &local, then use the local")
+            return false
+          }
           if lt = lookup(x.ident) {
             view = ty_c_view(pointee)
             if !lt.same_as(view) {
@@ -6348,6 +6352,7 @@ pub class Checker {
               return false
             }
             note_capture(x.ident, lt, x.loc)
+            forget_facts(x.ident)
             x.ty = lt
             arg.ty = p
             arg.proven = true

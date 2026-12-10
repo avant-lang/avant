@@ -1502,16 +1502,23 @@ pub fn (checker_self: Checker) fun_struct_c_ok(ty: Ty, loc: Location, seen: Set(
   }
   seen.add(key)
   for f in ty.fields {
-    ft = f.ty
-    if ft.is_adt() {
-      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${ft.show()}, and an enum with payloads cannot cross a C fun boundary")
+    cur = f.ty
+    while cur.is_carray() {
+      if inner = cur.inner {
+        cur = inner
+      } else {
+        break
+      }
+    }
+    if cur.is_adt() {
+      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${f.ty.show()}, and an enum with payloads cannot cross a C fun boundary")
       return false
     }
-    if ft.is_union() && !ty_opt_ref(ft).is_some() {
-      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${ft.show()}, and a tagged union cannot cross a C fun boundary")
+    if cur.is_union() && !ty_opt_ref(cur).is_some() {
+      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${f.ty.show()}, and a tagged union cannot cross a C fun boundary")
       return false
     }
-    if ft.is_struct() && !checker_self.fun_struct_c_ok(ft, loc, seen) {
+    if cur.is_struct() && !checker_self.fun_struct_c_ok(cur, loc, seen) {
       return false
     }
   }

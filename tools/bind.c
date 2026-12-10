@@ -388,6 +388,7 @@ typedef struct {
   char avant[MAX_NAME];
   int typedefs;
   int complete;
+  int decided;
   int accepted;
   int collided;
   int size;
@@ -417,6 +418,8 @@ struct Bind {
   Emit *e;
   RecInfo *recs;
   int nrecs;
+  RecInfo *order[MAX_RECS];
+  int norder;
   EnumInfo *enums;
   int nenums;
   char **emitted_funs;
@@ -1075,6 +1078,8 @@ static int cursor_has(CXCursor cursor, enum CXCursorKind kind) {
  * pointer to a record: a pointer to a C scalar (Ptr(Int32), Ptr(UInt8)),
  * or to a pointer (Ptr(Ptr(T)?), T a scalar, Void or a layout); 0 when
  * the pointee has no Avant name. */
+static void decide_rec(Bind *b, RecInfo *rec);
+
 static int field_ptr_text(Bind *b, CXType pointee, char *out, size_t n) {
   char inner[MAX_NAME];
   const char *name;
@@ -1193,6 +1198,9 @@ static int map_field_type(Bind *b, CXType t, char *avant, size_t avant_n, int *s
       return 0;
     }
     inner = find_rec(b, clang_getCanonicalType(t));
+    if (inner && !inner->decided) {
+      decide_rec(b, inner);
+    }
     if (!inner || !inner->accepted) {
       snprintf(reason, reason_n, "nested record is not a complete C layout yet; skipped");
       return 0;
@@ -1359,6 +1367,10 @@ static void decide_rec(Bind *b, RecInfo *rec) {
   long long csize;
   long long calign;
   int size;
+  if (rec->decided) {
+    return;
+  }
+  rec->decided = 1;
   if (!rec->complete) {
     return;
   }
@@ -1410,6 +1422,9 @@ static void decide_rec(Bind *b, RecInfo *rec) {
   rec->accepted = 1;
   rec->size = size;
   rec->align = (int)calign;
+  if (b->norder < MAX_RECS) {
+    b->order[b->norder++] = rec;
+  }
 }
 
 static enum CXChildVisitResult emit_layout_field(CXCursor cursor, CXCursor parent, CXClientData data) {
@@ -1445,8 +1460,8 @@ static enum CXChildVisitResult emit_layout_field(CXCursor cursor, CXCursor paren
 
 static void emit_layouts(Bind *b) {
   int i;
-  for (i = 0; i < b->nrecs; i++) {
-    RecInfo *rec = &b->recs[i];
+  for (i = 0; i < b->norder; i++) {
+    RecInfo *rec = b->order[i];
     FieldState st;
     if (!rec->accepted) {
       continue;

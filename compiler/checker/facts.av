@@ -978,6 +978,11 @@ pub fn (checker_self: Checker) deep_ivar_ok_rest(s: Stmt, ivar: String): Bool {
 }
 
 pub fn (checker_self: Checker) deep_ivar_ok_expr(e: Expr, ivar: String): Bool {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && inner.ident == ivar {
+      return false
+    }
+  }
   if inner = e.inner, !checker_self.deep_ivar_ok_expr(inner, ivar) {
     return false
   }
@@ -1851,6 +1856,11 @@ pub fn (checker_self: Checker) cap_collect_assigned_stmt(s: Stmt, into: Array(St
 }
 
 pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(String)) {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && !inner.implicit_field && !into.has(inner.ident) {
+      into.push(inner.ident)
+    }
+  }
   if b = e.block {
     for stmt in b.body {
       checker_self.cap_collect_assigned_stmt(stmt, into)
@@ -1974,6 +1984,11 @@ pub fn (checker_self: Checker) deep_ivar_inv_rest(s: Stmt, ivar: String, assigne
 }
 
 pub fn (checker_self: Checker) deep_ivar_inv_expr(e: Expr, ivar: String, assigned: Array(String)): Bool {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && inner.ident == ivar {
+      return false
+    }
+  }
   if inner = e.inner, !checker_self.deep_ivar_inv_expr(inner, ivar, assigned) {
     return false
   }
@@ -2158,6 +2173,11 @@ pub fn (checker_self: Checker) cap_kill_captures_rest(s: Stmt) {
 }
 
 pub fn (checker_self: Checker) cap_kill_captures_expr(e: Expr) {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && !inner.implicit_field {
+      checker_self.forget_facts(inner.ident)
+    }
+  }
   for cap_name in e.cap_names {
     checker_self.cap_remove(cap_name)
     checker_self.cap_kill_guards(cap_name)

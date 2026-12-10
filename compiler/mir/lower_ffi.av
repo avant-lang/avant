@@ -193,10 +193,6 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
     cells_via: Array(Int) = []
     outs: Array(Expr) = []
     out_ks: Array(Int) = []
-    // A blocking call's structs by value that hold strings (their copies'
-    // locals), whose strings are pinned with the arguments.
-    agg_pins: Array(Int) = []
-    agg_tys: Array(Ty) = []
     i = 0
     while i < e.args.size && i < ps.size {
       a = e.args[i]
@@ -262,13 +258,6 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
             lw.c_strings_out_in(b.pl(cp), cs.params[i], rt_entry, a.loc, 0)
             o = b.copy_local(cp)
           }
-          if blocking && b.types.traced(ps[i]) {
-            lw.at(a.loc)
-            sv = lw.hold(o, ps[i])
-            agg_pins.push(sv)
-            agg_tys.push(cs.params[i])
-            o = b.copy_local(sv)
-          }
         }
         // A reference the C function holds, or an aggregate the emitter
         // passes by the C ABI (its C ABI lowering), is a bare local of the call.
@@ -315,7 +304,7 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       mark = b.temp(mt_i32)
       b.call(mark, "avant_blocking_mark", nops)
       lw.blocking_operands(args, ps)
-      lw.blocking_pins(cs, ps, args, agg_pins, agg_tys, e.loc)
+      lw.blocking_pins(cs, ps, args, e.loc)
       nops1: Array(MOperand) = []
       b.call(-1, "avant_blocking_begin", nops1)
     }
@@ -469,7 +458,7 @@ pub fn (lw: MirLower) blocking_operands(args: Array(MOperand), ps: Array(Int)) {
 // a hash, a Buf; an array's and a Buf's element buffer too), and every
 // traced field of a struct passed by value. C memory (a Ptr, a callback's
 // address) takes none.
-pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOperand), aggs: Array(Int), agg_tys: Array(Ty), loc: Location) {
+pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOperand), loc: Location) {
   b = lw.lw_b
   f = "avant_blocking_pin"
   i = 0
@@ -485,46 +474,92 @@ pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOp
       if a >= 0 {
         b.call(-1, f, [b.copy_local(a), b.c_i32(wb)])
       }
+    } else if pt.is_struct() && b.types.traced(ps[i]) {
+      a = mir_bare_copy(args[i])
+      if a >= 0 {
+        lw.blocking_agg_pins(b.pl(a), pt, f, loc, 0)
+      }
     }
     i += 1
   }
-  for k, agg in aggs {
-    lw.blocking_agg_pins(b.pl(agg), agg_tys[k], f, loc, 0)
+}
+
+// Pin a traced value (string, ref, closure, struct, or inline C array) at
+// place p by f.
+pub fn (lw: MirLower) blocking_val_pins(p: MPlace, ft: Ty, f: String, loc: Location, depth: Int) {
+  b = lw.lw_b
+  if depth > 16 {
+    return
+  }
+  if ft.is_carray() {
+    if et = ft.inner, ft.count > 0 {
+      cur = et
+      while cur.is_carray() {
+        if nx = cur.inner {
+          cur = nx
+        } else {
+          break
+        }
+      }
+      needs = lw.c_ret_string(cur) || mir_is_nonopt_ref(cur) || mir_opt_ref(cur).is_some() || cur.is_fn() || mir_opt_fn(cur).is_some() || cur.is_struct()
+      if needs {
+        idx = b.temp(mt_int)
+        b.assign(b.pl(idx), b.rv_use(b.c_i64(0)))
+        head = b.block()
+        body = b.block()
+        done = b.block()
+        b.goto(head)
+        b.at(head)
+        c = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(idx), b.c_i64(ft.count)))
+        b.branch(c, body, done)
+        b.at(body)
+        lw.blocking_val_pins(b.index(p, b.copy_local(idx)), et, f, loc, depth + 1)
+        b.assign(b.pl(idx), b.rv_bin(mop_add, b.copy_local(idx), b.c_i64(1)))
+        b.goto(head)
+        b.at(done)
+      }
+    }
+    return
+  }
+  if ft.is_struct() {
+    lw.blocking_agg_pins(p, ft, f, loc, depth + 1)
+    return
+  }
+  fty = lw.ty_at(ft, loc, "a C argument's field")
+  if lw.failed() {
+    return
+  }
+  if lw.c_ret_string(ft) {
+    v = b.temp(fty)
+    b.assign(b.pl(v), b.rv_use(b.copy(lw.clone_place(p))))
+    b.call(-1, f, [b.copy_local(v), b.c_i32(0)])
+  } else if b.types.is_refkind(fty) {
+    wb = 0
+    u = if r = mir_opt_ref(ft) { r } else { ft }
+    if u.is_array() || u.is_buf() {
+      wb = 1
+    }
+    v = b.temp(fty)
+    b.assign(b.pl(v), b.rv_use(b.copy(lw.clone_place(p))))
+    b.call(-1, f, [b.copy_local(v), b.c_i32(wb)])
+  } else if ft.is_fn() || mir_opt_fn(ft).is_some() {
+    env = b.temp(mt_ref)
+    b.assign(b.pl(env), b.rv_use(b.copy(b.field(p, 0))))
+    b.call(-1, f, [b.copy_local(env), b.c_i32(0)])
   }
 }
 
-// The traced fields of a struct by value (through nested structs), each
-// pinned by f.
+// The traced fields of a struct by value (through nested structs and inline
+// C arrays), each pinned by f.
 pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Location, depth: Int) {
   b = lw.lw_b
   if depth > 16 {
     return
   }
   for k, field in t.fields {
-    ft = field.ty
-    fty = lw.ty_at(ft, loc, "a C argument's field")
+    lw.blocking_val_pins(b.field(p, k), field.ty, f, loc, depth)
     if lw.failed() {
       return
-    }
-    if lw.c_ret_string(ft) {
-      v = b.temp(fty)
-      b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
-      b.call(-1, f, [b.copy_local(v), b.c_i32(0)])
-    } else if b.types.is_refkind(fty) {
-      wb = 0
-      u = if r = mir_opt_ref(ft) { r } else { ft }
-      if u.is_array() || u.is_buf() {
-        wb = 1
-      }
-      v = b.temp(fty)
-      b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
-      b.call(-1, f, [b.copy_local(v), b.c_i32(wb)])
-    } else if ft.is_fn() || mir_opt_fn(ft).is_some() {
-      env = b.temp(mt_ref)
-      b.assign(b.pl(env), b.rv_use(b.copy(b.field(b.field(p, k), 0))))
-      b.call(-1, f, [b.copy_local(env), b.c_i32(0)])
-    } else if ft.is_struct() {
-      lw.blocking_agg_pins(b.field(p, k), ft, f, loc, depth + 1)
     }
   }
 }
@@ -596,30 +631,78 @@ pub fn (lw: MirLower) c_string_owned(dest: Int): MOperand {
   lw.call_to(b.func.locals[dest].ty, "avant_c_str", args)
 }
 
+// A `String`, `Bytes`, non-optional reference, nested struct, or inline C
+// array at place p inside a struct C returned by value: non-optional
+// references are checked non-NULL and strings pass through avant_c_str
+// in place.
+pub fn (lw: MirLower) c_strings_owned_val(p: MPlace, ft: Ty, label: String, loc: Location, depth: Int) {
+  b = lw.lw_b
+  if depth > 16 {
+    return
+  }
+  if lw.c_ret_string(ft) {
+    fty = lw.ty_at(ft, loc, "a C result's field")
+    if lw.failed() {
+      return
+    }
+    v = b.temp(fty)
+    b.assign(b.pl(v), b.rv_use(b.copy(lw.clone_place(p))))
+    if mir_is_str_ty(ft) {
+      lw.c_string_present(v, label, loc)
+    }
+    b.assign(lw.clone_place(p), b.rv_use(lw.c_string_owned(v)))
+  } else if mir_is_nonopt_ref(ft) {
+    fty = lw.ty_at(ft, loc, "a C result's field")
+    if lw.failed() {
+      return
+    }
+    v = b.temp(fty)
+    b.assign(b.pl(v), b.rv_use(b.copy(lw.clone_place(p))))
+    lw.c_string_present(v, label, loc)
+  } else if ft.is_struct() {
+    lw.c_strings_owned_in(p, ft, loc, depth + 1)
+  } else if ft.is_carray() {
+    if et = ft.inner, ft.count > 0 {
+      cur = et
+      while cur.is_carray() {
+        if nx = cur.inner {
+          cur = nx
+        } else {
+          break
+        }
+      }
+      if lw.c_ret_string(cur) || mir_is_nonopt_ref(cur) || cur.is_struct() {
+        idx = b.temp(mt_int)
+        b.assign(b.pl(idx), b.rv_use(b.c_i64(0)))
+        head = b.block()
+        body = b.block()
+        done = b.block()
+        b.goto(head)
+        b.at(head)
+        c = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(idx), b.c_i64(ft.count)))
+        b.branch(c, body, done)
+        b.at(body)
+        lw.c_strings_owned_val(b.index(p, b.copy_local(idx)), et, label, loc, depth + 1)
+        b.assign(b.pl(idx), b.rv_bin(mop_add, b.copy_local(idx), b.c_i64(1)))
+        b.goto(head)
+        b.at(done)
+      }
+    }
+  }
+}
+
 // The `String` fields of a struct C returned by value, through nested
-// structs: each one through avant_c_str in place (c_string_owned), so
-// what the program keeps is a string with its length.
+// structs and inline C arrays: each one through avant_c_str in place
+// (c_string_owned), so what the program keeps is a string with its length.
 pub fn (lw: MirLower) c_strings_owned_in(p: MPlace, t: Ty, loc: Location, depth: Int) {
   b = lw.lw_b
   if depth > 16 {
     return
   }
   for k, field in t.fields {
-    ft = field.ty
-    fp = b.field(p, k)
-    if lw.c_ret_string(ft) {
-      v = b.temp(lw.ty_at(ft, loc, "a C result's field"))
-      b.assign(b.pl(v), b.rv_use(b.copy(fp)))
-      if mir_is_str_ty(ft) {
-        lw.c_string_present(v, "${t.show()}.${field.name}", loc)
-      }
-      b.assign(b.field(p, k), b.rv_use(lw.c_string_owned(v)))
-    } else if mir_is_nonopt_ref(ft) {
-      v = b.temp(lw.ty_at(ft, loc, "a C result's field"))
-      b.assign(b.pl(v), b.rv_use(b.copy(fp)))
-      lw.c_string_present(v, "${t.show()}.${field.name}", loc)
-    } else if ft.is_struct() {
-      lw.c_strings_owned_in(fp, ft, loc, depth + 1)
+    lw.c_strings_owned_val(b.field(p, k), field.ty, "${t.show()}.${field.name}", loc, depth)
+    if lw.failed() {
+      return
     }
   }
 }
@@ -669,39 +752,80 @@ pub fn (lw: MirLower) str_flat_if_view(val: MOperand, ty: Int): Int {
   res
 }
 
-// Whether struct t holds a `String` or `Bytes`, directly or in a nested
-// struct.
+// Whether type t holds a `String` or `Bytes`, directly or in a nested
+// struct or inline C array.
 pub fn (lw: MirLower) has_c_strings(t: Ty, depth: Int): Bool {
   if depth > 16 {
     return false
   }
-  for f in t.fields {
-    if lw.c_ret_string(f.ty) {
-      return true
+  if lw.c_ret_string(t) {
+    return true
+  }
+  if t.is_carray() {
+    if e = t.inner {
+      return lw.has_c_strings(e, depth + 1)
     }
-    if f.ty.is_struct() && lw.has_c_strings(f.ty, depth + 1) {
-      return true
+    return false
+  }
+  if t.is_struct() {
+    for f in t.fields {
+      if lw.has_c_strings(f.ty, depth + 1) {
+        return true
+      }
     }
   }
   false
 }
 
+// A `String` or `Bytes` value (or nested struct / inline C array holding
+// them) at place p, flattened in place for a C by-value argument.
+pub fn (lw: MirLower) c_strings_out_val(p: MPlace, ft: Ty, runtime: Bool, loc: Location, depth: Int) {
+  b = lw.lw_b
+  if depth > 16 {
+    return
+  }
+  if lw.c_ret_string(ft) {
+    fty = lw.ty_at(ft, loc, "a C argument's field")
+    if lw.failed() {
+      return
+    }
+    v = b.temp(fty)
+    b.assign(b.pl(v), b.rv_use(b.copy(lw.clone_place(p))))
+    b.assign(lw.clone_place(p), b.rv_use(lw.c_string_arg(b.copy_local(v), fty, runtime)))
+  } else if ft.is_struct() {
+    lw.c_strings_out_in(p, ft, runtime, loc, depth + 1)
+  } else if ft.is_carray() && lw.has_c_strings(ft, depth) {
+    if et = ft.inner, ft.count > 0 {
+      idx = b.temp(mt_int)
+      b.assign(b.pl(idx), b.rv_use(b.c_i64(0)))
+      head = b.block()
+      body = b.block()
+      done = b.block()
+      b.goto(head)
+      b.at(head)
+      c = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(idx), b.c_i64(ft.count)))
+      b.branch(c, body, done)
+      b.at(body)
+      lw.c_strings_out_val(b.index(p, b.copy_local(idx)), et, runtime, loc, depth + 1)
+      b.assign(b.pl(idx), b.rv_bin(mop_add, b.copy_local(idx), b.c_i64(1)))
+      b.goto(head)
+      b.at(done)
+    }
+  }
+}
+
 // The `String` fields of a struct the program passes to C by value,
-// through nested structs, each as c_string_arg makes it, in place.
+// through nested structs and inline C arrays, each as c_string_arg makes
+// it, in place.
 pub fn (lw: MirLower) c_strings_out_in(p: MPlace, t: Ty, runtime: Bool, loc: Location, depth: Int) {
   b = lw.lw_b
   if depth > 16 {
     return
   }
   for k, field in t.fields {
-    ft = field.ty
-    if lw.c_ret_string(ft) {
-      fty = lw.ty_at(ft, loc, "a C argument's field")
-      v = b.temp(fty)
-      b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
-      b.assign(b.field(p, k), b.rv_use(lw.c_string_arg(b.copy_local(v), fty, runtime)))
-    } else if ft.is_struct() {
-      lw.c_strings_out_in(b.field(p, k), ft, runtime, loc, depth + 1)
+    lw.c_strings_out_val(b.field(p, k), field.ty, runtime, loc, depth)
+    if lw.failed() {
+      return
     }
   }
 }

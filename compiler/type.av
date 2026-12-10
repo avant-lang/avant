@@ -1953,6 +1953,12 @@ fn ty_holds_mutable_ref_seen(t: Ty, seen: Set(String)): Bool {
   if t.is_class() || t.is_array() || t.is_hash() || t.is_buf() {
     return true
   }
+  if t.is_carray() {
+    if ce = t.inner {
+      return ty_holds_mutable_ref_seen(ce, seen)
+    }
+    return false
+  }
   if t.is_union() {
     if t.name.size > 0 && !seen.add("U:${t.mod_name}::${t.name}") {
       return false

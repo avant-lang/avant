@@ -638,6 +638,11 @@ pub fn lam_assigns_name(body: Array(Stmt), name: String, rw: ReceiverWrites): Bo
 }
 
 pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && inner.ident == name {
+      return true
+    }
+  }
   if e.kind == ex_call && e.resolved.size > 0 {
     if rec = e.receiver {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
@@ -1860,6 +1865,20 @@ pub fn (checker_self: Checker) walk_spawn_expr(expr: Expr, node: Expr, seen: Has
     return
   }
   if k == ex_unary {
+    if expr.op == tk_amp {
+      if inner = expr.inner, inner.kind == ex_name && !checker_self.spawn_skip_has(inner.ident) {
+        if _ = checker_self.lookup(inner.ident) {
+          if node.kind == ex_lambda {
+            checker_self.fail(inner.loc, "${handler_word(node)} cannot assign to ${inner.ident}: ${handler_runs_one(node)}, so the captured variable would be written by several threads; keep a value the handlers change in a Mutex")
+          } else if task_word(node) == "spawn" {
+            checker_self.fail(inner.loc, "spawn cannot assign to ${inner.ident}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
+          } else {
+            checker_self.fail(inner.loc, ".parallel cannot assign to ${inner.ident}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+          }
+          return
+        }
+      }
+    }
     if inner = expr.inner {
       checker_self.walk_spawn_expr(inner, node, seen)
     }
