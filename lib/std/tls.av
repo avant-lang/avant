@@ -1025,10 +1025,8 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     bbuf.push_bytes(rest)
   }
   while bbuf.size <= limit {
-    want = limit + 1 - bbuf.size
-    if want > 8192 {
-      want = 8192
-    }
+    rem = limit - bbuf.size
+    want = if rem >= 8192 { 8192 } else { rem + 1 }
     n = read_into_deadline(conn, bbuf, want, deadline)?
     if n == 0 {
       break

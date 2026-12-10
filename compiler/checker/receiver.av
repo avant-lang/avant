@@ -131,11 +131,11 @@ pub fn (checker_self: Checker) capture_receiver(loc: Location): Ty? {
   st
 }
 
-// A write through self (self.f = ..., self.s.f += ...) inside a lambda of
-// a struct method: the lambda holds a copy of the receiver, so the write
-// would change only the copy; refused.
+// A write through self (self.f = ..., self.s.f += ...) inside a lambda or
+// spawned task of a struct method: the lambda or task holds a copy of the
+// receiver, so the write would change only the copy; refused.
 pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
-  if checker_self.lam_exprs.size == 0 {
+  if checker_self.lam_exprs.size == 0 && checker_self.in_task == 0 {
     return
   }
   st = checker_self.self_ty ?? return
@@ -157,8 +157,12 @@ pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
       done = true
     }
   }
-  if cur.kind == ex_name && cur.ident == "self" {
-    checker_self.fail(loc, "a lambda holds a copy of the struct receiver, so this write would change only the copy; write the field outside the lambda, or make the type a class")
+  if cur.kind == ex_name && cur.ident == checker_self.self_name {
+    if checker_self.in_task > 0 && checker_self.lam_exprs.size == 0 {
+      checker_self.fail(loc, "cannot assign to a field of a captured struct inside a spawned task")
+    } else {
+      checker_self.fail(loc, "a lambda holds a copy of the struct receiver, so this write would change only the copy; write the field outside the lambda, or make the type a class")
+    }
   }
 }
 

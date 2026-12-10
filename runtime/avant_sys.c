@@ -874,9 +874,16 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
  * EFBIG when buf would pass its ceiling (nothing appended). */
 avant_int avant_sys_captured_into(avant_int which, void *buf) {
   int i = which == 2 ? 1 : 0;
-  int32_t at = (int32_t)avant_buf_size(buf);
+  int32_t at;
   size_t n = g_cap_n[i];
   uint8_t *dst;
+  if (!buf) {
+    free(g_cap[i]);
+    g_cap[i] = NULL;
+    g_cap_n[i] = 0;
+    return EINVAL;
+  }
+  at = (int32_t)avant_buf_size(buf);
   if (n > (size_t)INT32_MAX - (size_t)at) {
     free(g_cap[i]);
     g_cap[i] = NULL;
@@ -889,7 +896,7 @@ avant_int avant_sys_captured_into(avant_int which, void *buf) {
   AVANT_GC_ROOT(0, &buf);
   avant_buf_ensure(buf, at + (int32_t)n);
   dst = avant_buf_bytes(buf);
-  if (n > 0) {
+  if (n > 0 && dst && g_cap[i]) {
     memcpy(dst + at, g_cap[i], n);
   }
   avant_buf_set_size(buf, at + (int32_t)n);

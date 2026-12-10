@@ -2068,10 +2068,10 @@ pub fn hash_mutator(name: String): Bool {
   name == "delete" || name == "delete_if" || name == "clear" || name == "inc" || name == "add"
 }
 
-// The type of a name, or of an element or value reached from one by
-// indexing (`xs`, `xs[0]`, `h["a"]`, `h["a"][0]`), as the scope declares
-// it; nil for any other expression (a field, a call) and for a name the
-// block declares.
+// The type of a name, or of an element, value, or field reached from one by
+// indexing or field access (`xs`, `xs[0]`, `h["a"]`, `b.h`, `xs[0].arr`), as
+// the scope declares it; nil for any other expression (a call) and for a name
+// the block declares.
 pub fn (checker_self: Checker) place_ty(expr: Expr): Ty? {
   if expr.kind == ex_name {
     if checker_self.spawn_skip_has(expr.ident) {
@@ -2086,6 +2086,15 @@ pub fn (checker_self: Checker) place_ty(expr: Expr): Ty? {
       }
       if lt.is_hash() {
         return lt.val
+      }
+    }
+  }
+  if expr.kind == ex_field {
+    if obj = expr.object, ot = checker_self.place_ty(obj) {
+      for f in ot.fields {
+        if f.name == expr.ident {
+          return f.ty
+        }
       }
     }
   }
@@ -2148,20 +2157,19 @@ pub fn (checker_self: Checker) indexed_array_ty(expr: Expr): Ty? {
   nil
 }
 
-// Whether a field node is an Array mutator written without parentheses.
+// Whether a field node is an Array or Hash mutator written without parentheses.
 pub fn (checker_self: Checker) field_mutates_array(expr: Expr): Bool {
   if expr.kind != ex_field {
     return false
   }
   if obj = expr.object {
-    if t = checker_self.place_ty(obj), t.is_hash() {
-      return hash_mutator(expr.ident)
-    }
-    if !checker_self.array_mutator(expr.ident) {
-      return false
-    }
-    if checker_self.indexed_array_ty(obj).is_some() {
-      return true
+    if t = checker_self.place_ty(obj) {
+      if t.is_hash() {
+        return hash_mutator(expr.ident)
+      }
+      if t.is_array() {
+        return checker_self.array_mutator(expr.ident)
+      }
     }
   }
   false

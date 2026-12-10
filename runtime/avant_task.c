@@ -956,6 +956,22 @@ static __attribute__((noreturn, cold, noinline)) void pool_watch_trap(int err, l
  * letting M go, so no signal is missed between two ticks and a tick is
  * no move of the pool; the wait ends at a signal, or when the refusal
  * has gone. */
+static pthread_once_t cond_mono_once = PTHREAD_ONCE_INIT;
+static pthread_condattr_t cond_mono_attr;
+static int cond_mono_ok = 0;
+
+static void cond_mono_init(void) {
+  if (pthread_condattr_init(&cond_mono_attr) == 0 &&
+      pthread_condattr_setclock(&cond_mono_attr, CLOCK_MONOTONIC) == 0) {
+    cond_mono_ok = 1;
+  }
+}
+
+static int cond_init_monotonic(pthread_cond_t *cv) {
+  pthread_once(&cond_mono_once, cond_mono_init);
+  return pthread_cond_init(cv, cond_mono_ok ? &cond_mono_attr : NULL);
+}
+
 static __attribute__((noinline, cold)) void pool_cond_wait_watched(pthread_cond_t *cv, pthread_mutex_t *m) {
   long limit = pool_watch_limit();
   long tick = limit / 8 < 10 ? 10 : limit / 8 > 1000 ? 1000 : limit / 8;
@@ -966,7 +982,7 @@ static __attribute__((noinline, cold)) void pool_cond_wait_watched(pthread_cond_
   for (;;) {
     struct timespec dl;
     int still;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += tick / 1000;
     dl.tv_nsec += (tick % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) {
@@ -1886,7 +1902,7 @@ static void *worker_main(void *p) {
   pthread_mutex_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
   pool_starting--;
-  pthread_cond_init(&me.cv, NULL);
+  cond_init_monotonic(&me.cv);
   me.next = me.prev = NULL;
   me.listed = 0;
   me.woken = 0;
@@ -1916,7 +1932,7 @@ static void *worker_main(void *p) {
          * again whenever a queued task needs one. */
         if (!retire_set) {
           long ms = pool_retire_limit();
-          clock_gettime(CLOCK_REALTIME, &retire_at);
+          clock_gettime(CLOCK_MONOTONIC, &retire_at);
           retire_at.tv_sec += ms / 1000;
           retire_at.tv_nsec += (ms % 1000) * 1000000L;
           if (retire_at.tv_nsec >= 1000000000L) {
@@ -2029,7 +2045,7 @@ static AvantTask *task_new(void *fn, void *arg, void *fail) {
   t->done = 0;
   t->pending = 1;
   t->fail = (void (*)(void *))fail;
-  if (pthread_cond_init(&t->done_cv, NULL) != 0) {
+  if (cond_init_monotonic(&t->done_cv) != 0) {
     die_task("task cond");
   }
   if (arg) {
@@ -2220,7 +2236,7 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
    * pool_mu's lock may wait natively), and read from the root after
    * it (the generated code does not pin it). */
   avant_gc_task_root_add(&done.root, ctx);
-  if (pthread_cond_init(&done.cv, NULL) != 0) {
+  if (cond_init_monotonic(&done.cv) != 0) {
     die_task("parallel cond");
   }
   /* n is an Array's size, within the ceiling. */
@@ -2439,7 +2455,7 @@ static GateEnt *gate_entry(GateBucket *b, uint64_t id) {
     if (!e) {
       die_task("out of memory");
     }
-    if (pthread_cond_init(&e->lock_cv, NULL) != 0 || pthread_cond_init(&e->cond_cv, NULL) != 0) {
+    if (cond_init_monotonic(&e->lock_cv) != 0 || cond_init_monotonic(&e->cond_cv) != 0) {
       die_task("gate cond");
     }
   }
@@ -2955,7 +2971,7 @@ int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms) {
   if (ms > 3153600000000LL) {
     ms = 3153600000000LL;
   }
-  clock_gettime(CLOCK_REALTIME, &ts);
+  clock_gettime(CLOCK_MONOTONIC, &ts);
   ts.tv_sec += (time_t)(ms / 1000);
   ts.tv_nsec += (long)((ms % 1000) * 1000000L);
   if (ts.tv_nsec >= 1000000000L) {

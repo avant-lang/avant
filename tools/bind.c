@@ -689,7 +689,7 @@ static int avant_word(const char *s) {
 }
 
 static int avant_builtin_type(const char *s) {
-  static const char *types[] = {"Int", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool", "Void", "String", "Bytes", "Buf", "Array", "Hash", "Set", "Ptr", "Nil", "Join", "JoinHandle", "Hasher", NULL};
+  static const char *types[] = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool", "Void", "String", "Bytes", "Buf", "Array", "Hash", "Set", "Ptr", "Nil", "Join", "JoinHandle", "Hasher", NULL};
   int i;
   for (i = 0; types[i]; i++) {
     if (strcmp(s, types[i]) == 0) {
