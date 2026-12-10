@@ -569,5 +569,21 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
     }
     return false
   }
+  if a.ty_args.size > 0 || b.ty_args.size > 0 {
+    if a.mod_name.size > 0 && b.mod_name.size > 0 && a.mod_name != b.mod_name {
+      return false
+    }
+    an = if a.origin.size > 0 { a.origin } else { a.name }
+    bn = if b.origin.size > 0 { b.origin } else { b.name }
+    if an != bn || a.ty_args.size != b.ty_args.size {
+      return false
+    }
+    for i, ty_arg in a.ty_args {
+      if !ty_eq_sig(ty_arg, b.ty_args[i], ap, bp) {
+        return false
+      }
+    }
+    return true
+  }
   a.same_as(b)
 }

@@ -49,10 +49,12 @@ fn deadline_after(timeout_ms: Int): Int {
 pub class Conn {
   raw: Ptr(Void)?
   read_timeout_ms: Int
+  write_timeout_ms: Int
 
-  fn initialize(raw: Ptr(Void), read_timeout_ms: Int = 0) {
+  fn initialize(raw: Ptr(Void), read_timeout_ms: Int = 0, write_timeout_ms: Int = 0) {
     self.raw = raw
     self.read_timeout_ms = read_timeout_ms
+    self.write_timeout_ms = write_timeout_ms
   }
 
   // Upgrades a plain TCP connection to TLS in place (STARTTLS).
@@ -176,9 +178,11 @@ pub class Conn {
       if ms < 0 {
         return TlsError { msg: "write timeout must be >= 0" }
       }
-      if ssl_rt.avant_ssl_set_timeouts(p, -1, clamp_i32_ms(ms)) != 0 {
+      clamped = if ms > 3153600000000 { 3153600000000 } else { ms }
+      if ssl_rt.avant_ssl_set_timeouts(p, -1, clamp_i32_ms(clamped)) != 0 {
         return last_err("set_write_timeout failed")
       }
+      self.write_timeout_ms = clamped
       return
     }
     return TlsError { msg: "connection is closed" }
@@ -258,7 +262,7 @@ pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | Tls
   }
   if p = ssl_rt.avant_ssl_tcp_connect(host, port.to_i32(), clamp_i32_ms(timeout_ms)) {
     clamped = if timeout_ms > 3153600000000 { 3153600000000 } else { timeout_ms }
-    return Conn.new(p, clamped)
+    return Conn.new(p, clamped, clamped)
   }
   last_err("could not connect to ${host}:${port}")
 }
@@ -1347,10 +1351,14 @@ pub class WssConn {
 
   pub fn recv_text(max_frame: Int = 16777216): String | TlsError {
     orig_timeout = self.conn.read_timeout_ms
+    orig_write_timeout = self.conn.write_timeout_ms
     deadline = deadline_after(orig_timeout)
     defer {
       if orig_timeout > 0 {
         _ = self.conn.set_read_timeout(orig_timeout)
+      }
+      if deadline > 0 {
+        _ = self.conn.set_write_timeout(orig_write_timeout)
       }
     }
     limit = if max_frame > 0 { max_frame } else { 16777216 }
@@ -1443,6 +1451,14 @@ pub class WssConn {
             }
           }
         }
+        if deadline > 0 {
+          rem = deadline - now_ms()
+          if rem <= 0 {
+            return TlsError { msg: "wss recv timed out" }
+          }
+          effective_rem = if orig_write_timeout > 0 && orig_write_timeout < rem { orig_write_timeout } else { rem }
+          _ = self.conn.set_write_timeout(effective_rem)
+        }
         _ = self.send_frame(0x8, unmasked)
         return TlsError { msg: "wss peer closed connection" }
       }
@@ -1450,6 +1466,14 @@ pub class WssConn {
         frame_count += 1
         if frame_count > 1024 {
           return TlsError { msg: "too many wss continuation or control frames in single message" }
+        }
+        if deadline > 0 {
+          rem = deadline - now_ms()
+          if rem <= 0 {
+            return TlsError { msg: "wss recv timed out" }
+          }
+          effective_rem = if orig_write_timeout > 0 && orig_write_timeout < rem { orig_write_timeout } else { rem }
+          _ = self.conn.set_write_timeout(effective_rem)
         }
         // RFC 6455: respond to Ping with Pong carrying identical payload.
         self.send_frame(0xA, unmasked)?
@@ -1495,6 +1519,9 @@ pub class WssConn {
   }
 
   pub fn close {
+    if self.conn.write_timeout_ms <= 0 || self.conn.write_timeout_ms > 1000 {
+      _ = self.conn.set_write_timeout(1000)
+    }
     _ = self.send_frame(0x8, "".bytes)
     self.conn.close()
   }

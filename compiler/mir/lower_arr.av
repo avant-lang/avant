@@ -949,7 +949,7 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
     lw.freeze_array(b.copy_local(h), t, loc)
     return
   }
-  if (t.is_class() && t.is_const) || t.is_struct() || t.is_union() || t.is_adt() {
+  if (t.is_class() && t.is_const) || t.is_struct() || t.is_union() || t.is_adt() || t.is_carray() {
     mt = lw.ty_at(t, loc, "a shared value")
     if lw.failed() {
       return
@@ -961,7 +961,7 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
 }
 
 pub fn (lw: MirLower) queue_freeze_helper(t: Ty, mt: Int, loc: Location): String {
-  k = if t.is_class() { "c" } else if t.is_struct() { "s" } else if t.is_union() { "u" } else { "a" }
+  k = if t.is_class() { "c" } else if t.is_struct() { "s" } else if t.is_union() { "u" } else if t.is_carray() { "ca" } else { "a" }
   key = "${k}:${canon_ty_key(t)}"
   if existing = lw.lw_task.freeze_seen.get(key) {
     return existing
@@ -1141,6 +1141,12 @@ fn mir_reaches_const_class(t: Ty, target: String, seen: Set(String)): Bool {
   if t.is_array() || t.is_hash() {
     return false
   }
+  if t.is_carray() {
+    if e = t.inner {
+      return mir_reaches_const_class(e, target, seen)
+    }
+    return false
+  }
   if t.is_class() && t.is_const {
     k = canon_ty_key(t)
     if k == target {
@@ -1290,6 +1296,31 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
         b.at(next_b)
       }
       slot += 1
+    }
+    return
+  }
+  if t.is_carray() {
+    if et = t.inner, t.count > 0 && mir_shareable_holds_collection(et) {
+      h = lw.hold(v, mt)
+      l = b.types.layout_of(mt)
+      emt = b.types.layouts[l].fields[0]
+      lw.at(loc)
+      idx = b.temp(mt_int)
+      b.assign(b.pl(idx), b.rv_use(b.c_i64(0)))
+      head = b.block()
+      body = b.block()
+      done = b.block()
+      b.goto(head)
+      b.at(head)
+      c = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(idx), b.c_i64(t.count)))
+      b.branch(c, body, done)
+      b.at(body)
+      lw.at(loc)
+      ev = lw.tmp(emt, b.rv_use(b.copy(b.index(b.pl(h), b.copy_local(idx)))))
+      lw.freeze_shareable(ev, et, loc)
+      b.assign(b.pl(idx), b.rv_bin(mop_add, b.copy_local(idx), b.c_i64(1)))
+      b.goto(head)
+      b.at(done)
     }
     return
   }

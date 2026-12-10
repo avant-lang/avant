@@ -1690,6 +1690,9 @@ pub fn listen(port: Int, host: String = "127.0.0.1", max_body: Int = 1048576, lo
 // Binds an HTTP/WebSocket server on a Unix domain socket at `path`.
 // When `mode > 0` (e.g. `0o600`), sets the socket file permissions via chmod.
 pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 1048576, mode: Int = 0): Server | HttpError {
+  if mode > 4095 {
+    return HttpError.new("invalid unix socket permissions mode ${mode}")
+  }
   handle = httpc.avant_http_listen_unix(path, max_body, max_message)
   if httpc.avant_http_take_status() != 0 {
     return HttpError.new("could not listen on unix:${path}")
@@ -1874,9 +1877,16 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
     }
     if st != 0 && (max_restarts < 0 || restarts < max_restarts) {
       restarts += 1
-      if restart_backoff_ms > 0 {
-        delay = restart_backoff_ms * restarts
-        if delay > 1000 {
+      backoff = restart_backoff_ms
+      if backoff < 0 {
+        backoff = 0
+      }
+      if backoff > 1000 {
+        backoff = 1000
+      }
+      if backoff > 0 {
+        delay = backoff * restarts
+        if delay > 1000 || delay < 0 {
           delay = 1000
         }
         httpc.avant_http_sleep_ms(delay.to_i32())

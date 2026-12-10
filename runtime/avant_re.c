@@ -679,6 +679,7 @@ static pcre2_code *compile_pat(const char *pat, size_t pat_len, int32_t flags, i
   if (flags & 1) {
     opts |= PCRE2_CASELESS;
   }
+  opts |= PCRE2_NEVER_UTF | PCRE2_NEVER_UCP;
   code = pcre2_compile((PCRE2_SPTR)pat, (PCRE2_SIZE)pat_len, opts, &err,
                        &erroff, NULL);
   if (!code) {

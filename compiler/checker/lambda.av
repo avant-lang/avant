@@ -139,7 +139,24 @@ pub fn (checker_self: Checker) subst_ty(ty: Ty, keys: Array(String), vals: Array
     for ty_arg in ty.ty_args {
       args.push(checker_self.subst_ty(ty_arg, keys, vals))
     }
-    return ty_app(ty.kind, ty.origin, ty.origin, checker_self.resolver.format_app(ty.origin, args), args)
+    if !checker_self.resolver.ty_args_have_var(args) {
+      loc = Location.new("", 0, 0, 0)
+      tn = TypeName.new(loc, ty.origin)
+      tn.mod_name = ty.mod_name
+      tn.pinned = true
+      for arg in args {
+        tn.args.push(ty_to_type_name(arg, loc))
+      }
+      mark = checker_self.err_count()
+      inst = checker_self.resolve_in_module(tn)
+      checker_self.pull_resolve()
+      if checker_self.err_count() == mark {
+        return inst
+      }
+    }
+    res = ty_app(ty.kind, ty.origin, ty.origin, checker_self.resolver.format_app(ty.origin, args), args)
+    res.mod_name = ty.mod_name
+    return res
   }
   ty
 }

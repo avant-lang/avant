@@ -178,6 +178,12 @@ pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
   if t.is_array() || t.is_hash() {
     return true
   }
+  if t.is_carray() {
+    if e = t.inner {
+      return mir_shareable_holds_collection_seen(e, seen)
+    }
+    return false
+  }
   if t.is_class() && t.is_const {
     key = "C:${canon_ty_key(t)}"
     if seen.has(key) {
@@ -712,7 +718,7 @@ pub class MirLower {
       }
       m = self.lw_m.types.agg(l2)
     }
-    if m < 0 && (t.is_struct() || t.is_class() || t.is_array() || t.is_hash() || t.is_buf() || t.is_ptr() || t.is_clayout() || t.is_join()) {
+    if m < 0 && (t.is_struct() || t.is_class() || t.is_array() || t.is_hash() || t.is_buf() || t.is_ptr() || t.is_clayout() || t.is_join() || t.is_carray()) {
       m = value_agg_ty(t, loc)
       if self.failed() {
         return -1

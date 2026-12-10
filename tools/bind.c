@@ -59,6 +59,7 @@ static int valid_ident(const char *s) {
 }
 
 static int avant_word(const char *s);
+static int avant_builtin_type(const char *s);
 
 static CXType unwrap(CXType t) {
   while (t.kind == CXType_Typedef || t.kind == CXType_Elaborated || t.kind == CXType_Attributed) {
@@ -272,7 +273,7 @@ static void emit_type(Emit *e, CXType t) {
     CXString spelling = clang_getTypeSpelling(t);
     const char *raw = clang_getCString(spelling);
     const char *name = strip_struct(raw ? raw : "");
-    if (!valid_ident(name) || avant_word(name)) {
+    if (!valid_ident(name) || avant_word(name) || avant_builtin_type(name)) {
       fail(e, "C record name is not a valid Avant identifier");
     } else if (bind_record_collided(e->bind, t, name)) {
       fail(e, "C record name collides with another record");
@@ -313,52 +314,9 @@ static int param_name_used(const ParamState *st, const char *name) {
   return 0;
 }
 
-static enum CXChildVisitResult visit_param(CXCursor cursor, CXCursor parent, CXClientData data) {
-  (void)parent;
-  ParamState *st = (ParamState *)data;
-  if (clang_getCursorKind(cursor) != CXCursor_ParmDecl) {
-    return CXChildVisit_Continue;
-  }
-  if (st->e->failed) {
-    return CXChildVisit_Break;
-  }
-  if (st->index > 0) {
-    fputs(", ", st->e->out);
-  }
-
-  CXType raw = clang_getCursorType(cursor);
-  if (record_by_value(st->e, raw)) {
-    return CXChildVisit_Break;
-  }
-
-  CXString spelling = clang_getCursorSpelling(cursor);
-  const char *name = clang_getCString(spelling);
-  if (name && name[0] && valid_ident(name) && !avant_word(name)) {
-    fprintf(st->e->out, "%s: ", name);
-  } else {
-    char synth[32];
-    int n = st->index;
-    for (;;) {
-      snprintf(synth, sizeof(synth), "arg%d", n);
-      if (!param_name_used(st, synth)) {
-        break;
-      }
-      n++;
-    }
-    if (st->used && st->nused < st->cap) {
-      snprintf(st->used[st->nused++], MAX_NAME, "%s", synth);
-    }
-    fprintf(st->e->out, "%s: ", synth);
-  }
-  clang_disposeString(spelling);
-
-  emit_type(st->e, raw);
-  st->index++;
-  return CXChildVisit_Continue;
-}
-
 static void emit_fun(Emit *e, CXCursor cursor) {
-  if (clang_isFunctionTypeVariadic(clang_getCursorType(cursor))) {
+  CXType fty = unwrap(clang_getCursorType(cursor));
+  if (clang_isFunctionTypeVariadic(fty)) {
     fail(e, "variadic C functions (...) are not supported");
     return;
   }
@@ -373,7 +331,10 @@ static void emit_fun(Emit *e, CXCursor cursor) {
   fprintf(e->out, "  fun %s", name);
   clang_disposeString(spelling);
 
-  int nargs = clang_Cursor_getNumArguments(cursor);
+  int nargs = clang_getNumArgTypes(fty);
+  if (nargs < 0) {
+    nargs = clang_Cursor_getNumArguments(cursor);
+  }
   if (nargs > 0) {
     fputs("(", e->out);
     ParamState st = {e, 0, NULL, 0, nargs};
@@ -381,15 +342,59 @@ static void emit_fun(Emit *e, CXCursor cursor) {
     if (st.used) {
       for (int i = 0; i < nargs; i++) {
         CXCursor arg = clang_Cursor_getArgument(cursor, (unsigned)i);
-        CXString asp = clang_getCursorSpelling(arg);
-        const char *aname = clang_getCString(asp);
-        if (aname && aname[0] && valid_ident(aname) && !avant_word(aname) && st.nused < st.cap) {
-          snprintf(st.used[st.nused++], MAX_NAME, "%s", aname);
+        if (!clang_Cursor_isNull(arg) && clang_getCursorKind(arg) == CXCursor_ParmDecl) {
+          CXString asp = clang_getCursorSpelling(arg);
+          const char *aname = clang_getCString(asp);
+          if (aname && aname[0] && valid_ident(aname) && !avant_word(aname) && st.nused < st.cap) {
+            snprintf(st.used[st.nused++], MAX_NAME, "%s", aname);
+          }
+          clang_disposeString(asp);
         }
-        clang_disposeString(asp);
       }
     }
-    clang_visitChildren(cursor, visit_param, &st);
+    for (int i = 0; i < nargs; i++) {
+      if (e->failed) {
+        break;
+      }
+      if (i > 0) {
+        fputs(", ", e->out);
+      }
+      CXType raw = clang_getArgType(fty, (unsigned)i);
+      if (record_by_value(e, raw)) {
+        break;
+      }
+      CXCursor pcur = clang_Cursor_getArgument(cursor, (unsigned)i);
+      const char *pname = NULL;
+      CXString psp;
+      int have_psp = 0;
+      if (!clang_Cursor_isNull(pcur) && clang_getCursorKind(pcur) == CXCursor_ParmDecl) {
+        psp = clang_getCursorSpelling(pcur);
+        have_psp = 1;
+        pname = clang_getCString(psp);
+      }
+      if (pname && pname[0] && valid_ident(pname) && !avant_word(pname)) {
+        fprintf(e->out, "%s: ", pname);
+      } else {
+        char synth[32];
+        int n = i;
+        for (;;) {
+          snprintf(synth, sizeof(synth), "arg%d", n);
+          if (!param_name_used(&st, synth)) {
+            break;
+          }
+          n++;
+        }
+        if (st.used && st.nused < st.cap) {
+          snprintf(st.used[st.nused++], MAX_NAME, "%s", synth);
+        }
+        fprintf(e->out, "%s: ", synth);
+      }
+      if (have_psp) {
+        clang_disposeString(psp);
+      }
+      emit_type(e, raw);
+      st.index++;
+    }
     free(st.used);
     fputs(")", e->out);
   }
@@ -683,6 +688,17 @@ static int avant_word(const char *s) {
   return 0;
 }
 
+static int avant_builtin_type(const char *s) {
+  static const char *types[] = {"Int", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool", "Void", "String", "Bytes", "Buf", "Array", "Hash", "Set", "Ptr", "Nil", "Join", "JoinHandle", "Hasher", NULL};
+  int i;
+  for (i = 0; types[i]; i++) {
+    if (strcmp(s, types[i]) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 typedef struct {
   EnumInfo *en;
   FILE *out;
@@ -829,7 +845,7 @@ static void decide_enum(Bind *b, EnumInfo *en) {
     return;
   }
   enum_camel(s, en->avant, sizeof(en->avant));
-  if (!valid_ident(en->avant) || !(en->avant[0] >= 'A' && en->avant[0] <= 'Z')) {
+  if (!valid_ident(en->avant) || !(en->avant[0] >= 'A' && en->avant[0] <= 'Z') || avant_builtin_type(en->avant)) {
     en->avant[0] = 0;
     skip_enum(en, s, "enum name is not an Avant type name; skipped");
     return;
@@ -1069,7 +1085,7 @@ static void choose_name(RecInfo *rec) {
   /* A type name starts with a capital: the
    * record's CamelCase spelling, as an enum's (`struct req` -> Req). */
   enum_camel(s, rec->avant, sizeof(rec->avant));
-  if (!(rec->avant[0] >= 'A' && rec->avant[0] <= 'Z')) {
+  if (!(rec->avant[0] >= 'A' && rec->avant[0] <= 'Z') || avant_builtin_type(rec->avant)) {
     rec->avant[0] = 0;
   }
 }
@@ -1127,6 +1143,13 @@ static int field_ptr_text(Bind *b, CXType pointee, char *out, size_t n) {
       return 0;
     }
     return snprintf(out, n, "Ptr(%s?)", inner) < (int)n;
+  }
+  if (pointee.kind == CXType_Enum) {
+    name = bind_enum_scalar(b, pointee);
+    if (!name) {
+      return 0;
+    }
+    return snprintf(out, n, "Ptr(%s)", name) < (int)n;
   }
   if (pointee.kind == CXType_Record && is_struct_record(pointee)) {
     RecInfo *rec = find_rec(b, unqual_canon(pointee));

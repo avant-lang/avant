@@ -57,7 +57,7 @@ pub fn (checker_self: Checker) copyable_for_spawn_seen(ty: Ty, seen: Set(String)
   // ends, so its elements cross in turn: an Array of a class would put
   // one mutable object in two tasks with no lock (send's rule,
   // checker/guard.av send_crosses).
-  if ty.is_array() {
+  if ty.is_array() || ty.is_carray() {
     if e = ty.inner {
       return checker_self.copyable_for_spawn_seen(e, seen)
     }
@@ -618,6 +618,10 @@ fn field_chain_root(e: Expr): Expr {
   cur
 }
 
+fn root_matches_cap(root: Expr, name: String): Bool {
+  root.kind == ex_name && (root.ident == name || (name == "self" && root.implicit_field))
+}
+
 // Whether a lambda body assigns to the captured variable `name` (directly,
 // through a nested struct field write `name.f = ...`, or via a mutating
 // struct method `name.bump()`).
@@ -626,7 +630,7 @@ pub fn lam_assigns_name(body: Array(Stmt), name: String, rw: ReceiverWrites): Bo
     if st.kind == st_assign {
       if t = st.target {
         root = field_chain_root(t)
-        if root.kind == ex_name && root.ident == name {
+        if root_matches_cap(root, name) {
           return true
         }
       }
@@ -645,7 +649,7 @@ pub fn lam_assigns_name(body: Array(Stmt), name: String, rw: ReceiverWrites): Bo
 
 pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
   if e.kind == ex_unary && e.op == tk_amp {
-    if inner = e.inner, inner.kind == ex_name && inner.ident == name {
+    if inner = e.inner, root_matches_cap(field_chain_root(inner), name) {
       return true
     }
   }
@@ -653,7 +657,7 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
     if rec = e.receiver {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
         root = field_chain_root(rec)
-        if root.kind == ex_name && root.ident == name {
+        if root_matches_cap(root, name) {
           return true
         }
       }
@@ -663,7 +667,7 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
     if rec = e.object {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
         root = field_chain_root(rec)
-        if root.kind == ex_name && root.ident == name {
+        if root_matches_cap(root, name) {
           return true
         }
       }
@@ -672,7 +676,7 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
   if rec = binary_op_receiver(e) {
     if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
       root = field_chain_root(rec)
-      if root.kind == ex_name && root.ident == name {
+      if root_matches_cap(root, name) {
         return true
       }
     }
@@ -806,7 +810,7 @@ pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
 // captures are copied into fresh cells (`copy_caps`) and any Array/Hash
 // captures are frozen at closure creation (`share_freeze`).
 pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
-  if (checker_self.shared_fn_tys.size == 0 && checker_self.finalizer_lambdas.size == 0) || checker_self.any_err() {
+  if (checker_self.shared_fn_tys.size == 0 && checker_self.finalizer_lambdas.size == 0 && checker_self.handler_lambdas.size == 0) || checker_self.any_err() {
     return
   }
   all: Array(Function) = []
@@ -857,6 +861,16 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
       }
       for ci, cap_name in lam.cap_names {
         checker_self.note_handles(lam.cap_tys[ci], lam.loc, "gc.finalize")
+      }
+    }
+  }
+  for hi, lam in checker_self.handler_lambdas {
+    node = Expr.new(ex_lambda, lam.loc)
+    node.callee = checker_self.handler_lambda_methods[hi]
+    for cap_name in lam.cap_names {
+      if b = lam.block, lam_assigns_name(b.body, cap_name, rw) {
+        checker_self.fail(lam.loc, "${handler_word(node)} cannot mutate captured variable ${cap_name}, which is shared across threads; keep changing state in a Mutex")
+        return
       }
     }
   }
@@ -2613,7 +2627,7 @@ pub fn (checker_self: Checker) is_http_server(ty: Ty): Bool {
 }
 
 pub fn (checker_self: Checker) handler_method(name: String): Bool {
-  name == "get" || name == "post" || name == "put" || name == "delete" || name == "patch" || name == "route" || name == "websocket" || name == "websocket_open" || name == "websocket_close" || name == "fallback" || name == "every" || name == "on_close"
+  name == "get" || name == "post" || name == "put" || name == "delete" || name == "patch" || name == "route" || name == "websocket" || name == "websocket_open" || name == "websocket_close" || name == "websocket_fallback" || name == "websocket_open_fallback" || name == "websocket_close_fallback" || name == "fallback" || name == "every" || name == "on_close"
 }
 
 pub fn (checker_self: Checker) check_handler_args(expr: Expr) {
@@ -2664,5 +2678,10 @@ pub fn (checker_self: Checker) check_handler_lambda(lam: Expr, method: String) {
       checker_self.pending_handles.push(handler_pending())
       checker_self.pending_arrays.push(cap_name)
     }
+  }
+  if lam.cap_names.size > 0 {
+    lam.copy_caps = true
+    checker_self.handler_lambdas.push(lam)
+    checker_self.handler_lambda_methods.push(method)
   }
 }
