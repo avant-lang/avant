@@ -80,12 +80,18 @@ static void set_err_openssl(const char *fallback) {
   ERR_clear_error();
 }
 
+#define AVANT_SSL_MAX_TIMEOUT_MS 3153600000000LL
+#define AVANT_SSL_MAX_TIMEOUT_SEC 3153600000LL
+
 static void ssl_set_timeout_opt(int fd, int optname, int64_t ms) {
   struct timeval tv;
   if (ms <= 0) {
     tv.tv_sec = 0;
     tv.tv_usec = 0;
   } else {
+    if (ms > AVANT_SSL_MAX_TIMEOUT_MS) {
+      ms = AVANT_SSL_MAX_TIMEOUT_MS;
+    }
     tv.tv_sec = (time_t)(ms / 1000);
     tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
   }
@@ -105,6 +111,11 @@ static void set_sock_timeout(int fd, int32_t timeout_ms) {
 
 static struct timespec ssl_deadline_after_ms(int64_t ms) {
   struct timespec dl;
+  if (ms < 0) {
+    ms = 0;
+  } else if (ms > AVANT_SSL_MAX_TIMEOUT_MS) {
+    ms = AVANT_SSL_MAX_TIMEOUT_MS;
+  }
   clock_gettime(CLOCK_MONOTONIC, &dl);
   dl.tv_sec += (time_t)(ms / 1000);
   dl.tv_nsec += (long)((ms % 1000) * 1000000L);
@@ -132,10 +143,24 @@ static int64_t ssl_sock_timeout_ms(int fd) {
   socklen_t rlen = sizeof(rcv), slen = sizeof(snd);
   int64_t rms = 0, sms = 0;
   if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, &rlen) == 0) {
-    rms = (int64_t)rcv.tv_sec * 1000LL + (int64_t)rcv.tv_usec / 1000LL;
+    if (rcv.tv_sec > AVANT_SSL_MAX_TIMEOUT_SEC) {
+      rms = AVANT_SSL_MAX_TIMEOUT_MS;
+    } else if (rcv.tv_sec >= 0) {
+      rms = (int64_t)rcv.tv_sec * 1000LL + (int64_t)rcv.tv_usec / 1000LL;
+      if (rms > AVANT_SSL_MAX_TIMEOUT_MS) {
+        rms = AVANT_SSL_MAX_TIMEOUT_MS;
+      }
+    }
   }
   if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, &slen) == 0) {
-    sms = (int64_t)snd.tv_sec * 1000LL + (int64_t)snd.tv_usec / 1000LL;
+    if (snd.tv_sec > AVANT_SSL_MAX_TIMEOUT_SEC) {
+      sms = AVANT_SSL_MAX_TIMEOUT_MS;
+    } else if (snd.tv_sec >= 0) {
+      sms = (int64_t)snd.tv_sec * 1000LL + (int64_t)snd.tv_usec / 1000LL;
+      if (sms > AVANT_SSL_MAX_TIMEOUT_MS) {
+        sms = AVANT_SSL_MAX_TIMEOUT_MS;
+      }
+    }
   }
   if (rms > 0 && sms > 0) {
     return rms < sms ? rms : sms;

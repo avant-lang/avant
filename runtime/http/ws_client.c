@@ -55,12 +55,15 @@ typedef struct WsClient {
   size_t in_bytes;
   WsOut *out_head;
   WsOut *out_tail;
+  size_t out_bytes;
   pthread_mutex_t mu;
   pthread_cond_t cond;
   int users; /* operations in progress on it, under g_ws_client_mu */
 } WsClient;
 
 #define WS_CLIENT_INBOX_MAX (64u * 1024u * 1024u)
+#define WS_CLIENT_OUT_MAX (1024u * 1024u)
+#define WS_CLIENT_MAX_TIMEOUT_MS 3153600000000LL
 
 static void ws_client_fail(WsClient *c, int code);
 
@@ -112,6 +115,11 @@ static void ws_client_flush(WsClient *c) {
                                     want, 0);
       if (written < 0) { written = 0; }
       node->off += (size_t)written;
+      if (c->out_bytes >= (size_t)written) {
+        c->out_bytes -= (size_t)written;
+      } else {
+        c->out_bytes = 0;
+      }
       if (written < want) {
         full = 1;
         break;
@@ -119,7 +127,10 @@ static void ws_client_flush(WsClient *c) {
     }
     if (full) { break; }
     c->out_head = node->next;
-    if (!c->out_head) { c->out_tail = NULL; }
+    if (!c->out_head) {
+      c->out_tail = NULL;
+      c->out_bytes = 0;
+    }
     free(node->data);
     free(node);
   }
@@ -179,10 +190,23 @@ static int ws_client_send_frame(WsClient *c, int opcode, const char *payload,
       header[header_len++] = (char)(len >> (j * 8));
     }
   }
+  if (len > SIZE_MAX - (header_len + 4)) { return 2; }
+  framed_len = header_len + 4 + len;
+  pthread_mutex_lock(&c->mu);
+  if (c->closed) {
+    pthread_mutex_unlock(&c->mu);
+    return 0;
+  }
+  if (opcode != 8 && c->out_bytes > 0 &&
+      (framed_len > WS_CLIENT_OUT_MAX ||
+       c->out_bytes > WS_CLIENT_OUT_MAX - framed_len)) {
+    pthread_mutex_unlock(&c->mu);
+    return 2;
+  }
+  pthread_mutex_unlock(&c->mu);
   ws_client_random(mask, 4);
   memcpy(header + header_len, mask, 4);
   header_len += 4;
-  framed_len = header_len + len;
   framed = (char *)malloc(framed_len ? framed_len : 1);
   if (!framed) { return 2; }
   memcpy(framed, header, header_len);
@@ -200,8 +224,17 @@ static int ws_client_send_frame(WsClient *c, int opcode, const char *payload,
     free(node);
     return 0;
   }
+  if (opcode != 8 && c->out_bytes > 0 &&
+      (framed_len > WS_CLIENT_OUT_MAX ||
+       c->out_bytes > WS_CLIENT_OUT_MAX - framed_len)) {
+    pthread_mutex_unlock(&c->mu);
+    free(framed);
+    free(node);
+    return 2;
+  }
   if (c->out_tail) { c->out_tail->next = node; } else { c->out_head = node; }
   c->out_tail = node;
+  c->out_bytes += framed_len;
   pthread_mutex_unlock(&c->mu);
   if (c->loop) { us_wakeup_loop(c->loop); }
   return 1;
@@ -353,7 +386,13 @@ static void ws_client_process(WsClient *c) {
       frame_len = f.header_len + payload_len;
       payload = buf + f.header_len;
       if (opcode == 9) {
-        ws_client_send_frame(c, 10, (const char *)payload, payload_len);
+        int rc = ws_client_send_frame(c, 10, (const char *)payload, payload_len);
+        if (rc == 2) {
+          ws_client_fail(c, 1008);
+          break;
+        } else if (rc == 0) {
+          break;
+        }
       } else if (opcode == 10) {
         /* A pong: nothing to do. */
       } else if (opcode == 8) {
@@ -586,6 +625,8 @@ static void ws_client_free(WsClient *c) {
     free(c->out_head);
     c->out_head = next;
   }
+  c->out_tail = NULL;
+  c->out_bytes = 0;
   if (c->ctx) { us_socket_context_free(0, c->ctx); }
   if (c->loop) { us_loop_free(c->loop); }
   free(c->buf);
@@ -738,12 +779,16 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     set_status(1);
     return 0;
   }
-  clock_gettime(CLOCK_MONOTONIC, &deadline);
-  deadline.tv_sec += timeout_ms <= 0 ? 10 : timeout_ms / 1000;
-  deadline.tv_nsec += (timeout_ms <= 0 ? 0 : (timeout_ms % 1000)) * 1000000L;
-  if (deadline.tv_nsec >= 1000000000L) {
-    deadline.tv_sec++;
-    deadline.tv_nsec -= 1000000000L;
+  {
+    avant_int clamped_ms = timeout_ms <= 0 ? 10000
+      : (timeout_ms > WS_CLIENT_MAX_TIMEOUT_MS ? WS_CLIENT_MAX_TIMEOUT_MS : timeout_ms);
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += clamped_ms / 1000;
+    deadline.tv_nsec += (long)(clamped_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec++;
+      deadline.tv_nsec -= 1000000000L;
+    }
   }
   /* The handshake wait is native (rule 2), the task's run given back;
    * host, target and the key are not read after it. */
@@ -960,9 +1005,10 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
     }
   } else {
     struct timespec deadline;
+    avant_int clamped_ms = timeout_ms > WS_CLIENT_MAX_TIMEOUT_MS ? WS_CLIENT_MAX_TIMEOUT_MS : timeout_ms;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    deadline.tv_sec += clamped_ms / 1000;
+    deadline.tv_nsec += (long)(clamped_ms % 1000) * 1000000L;
     if (deadline.tv_nsec >= 1000000000L) {
       deadline.tv_sec++;
       deadline.tv_nsec -= 1000000000L;

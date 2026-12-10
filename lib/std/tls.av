@@ -38,11 +38,21 @@ fn last_err(fallback: String): TlsError {
   TlsError { msg: if m.size > 0 { m } else { fallback } }
 }
 
+fn deadline_after(timeout_ms: Int): Int {
+  if timeout_ms <= 0 {
+    return 0
+  }
+  clamped = if timeout_ms > 3153600000000 { 3153600000000 } else { timeout_ms }
+  now_ms() + clamped
+}
+
 pub class Conn {
   raw: Ptr(Void)?
+  read_timeout_ms: Int
 
-  fn initialize(raw: Ptr(Void)) {
+  fn initialize(raw: Ptr(Void), read_timeout_ms: Int = 0) {
     self.raw = raw
+    self.read_timeout_ms = read_timeout_ms
   }
 
   // Upgrades a plain TCP connection to TLS in place (STARTTLS).
@@ -98,13 +108,20 @@ pub class Conn {
   }
 
   pub fn read_all(max: Int = 1048576): Bytes | TlsError {
+    orig_timeout = self.read_timeout_ms
+    deadline = deadline_after(orig_timeout)
+    defer {
+      if orig_timeout > 0 {
+        _ = self.set_read_timeout(orig_timeout)
+      }
+    }
     buf = Buf.new()
     while buf.size < max {
       want = max - buf.size
       if want > 8192 {
         want = 8192
       }
-      n = self.read_into(buf, want)?
+      n = read_into_deadline(self, buf, want, deadline)?
       if n == 0 {
         break
       }
@@ -117,6 +134,13 @@ pub class Conn {
     if n <= 0 {
       return "".bytes
     }
+    orig_timeout = self.read_timeout_ms
+    deadline = deadline_after(orig_timeout)
+    defer {
+      if orig_timeout > 0 {
+        _ = self.set_read_timeout(orig_timeout)
+      }
+    }
     init_cap = if n < 8192 { n } else { 8192 }
     buf = Buf.new(init_cap)
     while buf.size < n {
@@ -124,7 +148,7 @@ pub class Conn {
       if want > 8192 {
         want = 8192
       }
-      got = self.read_into(buf, want)?
+      got = read_into_deadline(self, buf, want, deadline)?
       if got == 0 {
         return TlsError { msg: "unexpected EOF" }
       }
@@ -137,9 +161,11 @@ pub class Conn {
       if ms < 0 {
         return TlsError { msg: "read timeout must be >= 0" }
       }
-      if ssl_rt.avant_ssl_set_timeouts(p, clamp_i32_ms(ms), -1) != 0 {
+      clamped = if ms > 3153600000000 { 3153600000000 } else { ms }
+      if ssl_rt.avant_ssl_set_timeouts(p, clamp_i32_ms(clamped), -1) != 0 {
         return last_err("set_read_timeout failed")
       }
+      self.read_timeout_ms = clamped
       return
     }
     return TlsError { msg: "connection is closed" }
@@ -231,7 +257,8 @@ pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | Tls
     return TlsError { msg: "timeout must be >= 0" }
   }
   if p = ssl_rt.avant_ssl_tcp_connect(host, port.to_i32(), clamp_i32_ms(timeout_ms)) {
-    return Conn.new(p)
+    clamped = if timeout_ms > 3153600000000 { 3153600000000 } else { timeout_ms }
+    return Conn.new(p, clamped)
   }
   last_err("could not connect to ${host}:${port}")
 }
@@ -266,7 +293,7 @@ pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String 
   if timeout_ms < 0 {
     return TlsError { msg: "timeout must be >= 0" }
   }
-  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  deadline = deadline_after(timeout_ms)
   conn = connect_with_deadline(host, port, insecure, ca_file, deadline)?
   if timeout_ms > 0 {
     _ = conn.set_read_timeout(timeout_ms)
@@ -813,7 +840,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     return TlsError { msg: "timeout must be >= 0" }
   }
   u = parse_url(url, 443, "https://")?
-  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  deadline = deadline_after(timeout_ms)
   conn = connect_with_deadline(u.host, u.port, insecure, ca_file, deadline)?
   defer conn.close()
   if deadline > 0 {
@@ -1068,7 +1095,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   if timeout_ms < 0 {
     return TlsError { msg: "timeout must be >= 0" }
   }
-  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  deadline = deadline_after(timeout_ms)
   buf = Buf.new()
   hend = -1
   scan_from = 0
@@ -1241,14 +1268,11 @@ pub class WssConn {
     self.preread_pos = 0
   }
 
-  fn read_exact_ws(n: Int): Bytes | TlsError {
+  fn read_exact_ws(n: Int, deadline: Int = 0): Bytes | TlsError {
     if n <= 0 {
       return "".bytes
     }
     avail = self.preread.size - self.preread_pos
-    if avail <= 0 {
-      return self.conn.read_exact(n)
-    }
     if avail >= n {
       out = self.preread[self.preread_pos..(self.preread_pos + n)]
       self.preread_pos += n
@@ -1258,17 +1282,22 @@ pub class WssConn {
       }
       return out
     }
+    if avail <= 0 && deadline == 0 {
+      return self.conn.read_exact(n)
+    }
     init_cap = if n < 8192 { n } else { 8192 }
     buf = Buf.new(init_cap)
-    buf.push_bytes(self.preread[self.preread_pos..])
-    self.preread = "".bytes
-    self.preread_pos = 0
+    if avail > 0 {
+      buf.push_bytes(self.preread[self.preread_pos..])
+      self.preread = "".bytes
+      self.preread_pos = 0
+    }
     while buf.size < n {
       want = n - buf.size
       if want > 8192 {
         want = 8192
       }
-      got = self.conn.read_into(buf, want)?
+      got = read_into_deadline(self.conn, buf, want, deadline)?
       if got == 0 {
         return TlsError { msg: "unexpected EOF" }
       }
@@ -1317,12 +1346,19 @@ pub class WssConn {
   }
 
   pub fn recv_text(max_frame: Int = 16777216): String | TlsError {
+    orig_timeout = self.conn.read_timeout_ms
+    deadline = deadline_after(orig_timeout)
+    defer {
+      if orig_timeout > 0 {
+        _ = self.conn.set_read_timeout(orig_timeout)
+      }
+    }
     limit = if max_frame > 0 { max_frame } else { 16777216 }
     frag_buf = Buf.new()
     in_frag = false
     frame_count = 0
     while true {
-      hdr = self.read_exact_ws(2)?
+      hdr = self.read_exact_ws(2, deadline)?
       fin = (hdr[0] & 0x80) != 0
       rsv = hdr[0] & 0x70
       opcode = hdr[0] & 0x0f
@@ -1349,13 +1385,13 @@ pub class WssConn {
         return TlsError { msg: "unexpected wss data frame during fragmented message" }
       }
       if plen == 126 {
-        ext = self.read_exact_ws(2)?
+        ext = self.read_exact_ws(2, deadline)?
         plen = (ext[0] << 8) | ext[1]
         if plen < 126 {
           return TlsError { msg: "invalid wss frame: non-minimal 16-bit payload length" }
         }
       } else if plen == 127 {
-        ext = self.read_exact_ws(8)?
+        ext = self.read_exact_ws(8, deadline)?
         if (ext[0] & 0x80) != 0 {
           return TlsError { msg: "invalid wss frame: MSB set on 64-bit length" }
         }
@@ -1375,13 +1411,13 @@ pub class WssConn {
       m2 = 0
       m3 = 0
       if masked {
-        mk = self.read_exact_ws(4)?
+        mk = self.read_exact_ws(4, deadline)?
         m0 = mk[0]
         m1 = mk[1]
         m2 = mk[2]
         m3 = mk[3]
       }
-      payload = self.read_exact_ws(plen)?
+      payload = self.read_exact_ws(plen, deadline)?
       unmasked = payload
       if masked {
         out = Buf.new(plen)
@@ -1488,7 +1524,7 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
     return TlsError { msg: "timeout must be >= 0" }
   }
   u = parse_url(url, 443, "wss://")?
-  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  deadline = deadline_after(timeout_ms)
   conn = connect_with_deadline(u.host, u.port, insecure, ca_file, deadline)?
   key = random.bytes(16).to_base64()
   expected_accept = ssl_rt.avant_ssl_ws_accept_key(key)
@@ -1576,7 +1612,7 @@ pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
   if timeout_ms < 0 {
     return TlsError { msg: "timeout must be >= 0" }
   }
-  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  deadline = deadline_after(timeout_ms)
   req_str, extra = read_upgrade_headers(conn, deadline)?
   lines = req_str.split("\r\n")
   if lines.size == 0 {

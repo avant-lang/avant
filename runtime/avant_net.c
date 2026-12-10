@@ -50,12 +50,22 @@ static void net_set_errno(const char *op, int err) {
   snprintf(g_net_err, sizeof(g_net_err), "%s: %s", op, strerror(err));
 }
 
+#define AVANT_NET_MAX_TIMEOUT_MS 3153600000000LL
+
+static int64_t net_clamp_timeout_ms(int64_t ms) {
+  if (ms > AVANT_NET_MAX_TIMEOUT_MS) {
+    return AVANT_NET_MAX_TIMEOUT_MS;
+  }
+  return ms;
+}
+
 static int net_set_timeout_opt(int fd, int optname, int64_t ms) {
   struct timeval tv;
   if (ms <= 0) {
     tv.tv_sec = 0;
     tv.tv_usec = 0;
   } else {
+    ms = net_clamp_timeout_ms(ms);
     tv.tv_sec = (time_t)(ms / 1000);
     tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
   }
@@ -64,6 +74,11 @@ static int net_set_timeout_opt(int fd, int optname, int64_t ms) {
 
 static struct timespec net_deadline_after_ms(int64_t ms) {
   struct timespec dl;
+  if (ms < 0) {
+    ms = 0;
+  } else {
+    ms = net_clamp_timeout_ms(ms);
+  }
   clock_gettime(CLOCK_MONOTONIC, &dl);
   dl.tv_sec += (time_t)(ms / 1000);
   dl.tv_nsec += (long)((ms % 1000) * 1000000L);
@@ -417,13 +432,7 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
   avant_gc_native_begin();
   struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-      deadline.tv_sec += 1;
-      deadline.tv_nsec -= 1000000000L;
-    }
+    deadline = net_deadline_after_ms(timeout_ms);
   }
   int fd = -1;
   int saved = 0;
@@ -441,10 +450,7 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     }
     int poll_ms = -1;
     if (timeout_ms >= 0) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      int64_t rem = (int64_t)(deadline.tv_sec - now.tv_sec) * 1000LL +
-                    (int64_t)(deadline.tv_nsec - now.tv_nsec) / 1000000LL;
+      int64_t rem = net_remaining_ms(&deadline);
       if (rem <= 0) {
         avant_gc_native_end();
         net_set_err("accept timed out");
@@ -570,13 +576,7 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
   avant_gc_native_begin();
   struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-      deadline.tv_sec += 1;
-      deadline.tv_nsec -= 1000000000L;
-    }
+    deadline = net_deadline_after_ms(timeout_ms);
   }
   int fd = -1;
   int saved = 0;
@@ -594,10 +594,7 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     }
     int poll_ms = -1;
     if (timeout_ms >= 0) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      int64_t rem = (int64_t)(deadline.tv_sec - now.tv_sec) * 1000LL +
-                    (int64_t)(deadline.tv_nsec - now.tv_nsec) / 1000000LL;
+      int64_t rem = net_remaining_ms(&deadline);
       if (rem <= 0) {
         avant_gc_native_end();
         net_set_err("accept timed out");
@@ -878,12 +875,13 @@ int64_t avant_net_set_read_timeout(void *conn_ptr, int64_t ms) {
     g_net_status = -1;
     return -1;
   }
-  if (net_set_timeout_opt(c->fd, SO_RCVTIMEO, ms) < 0) {
+  int64_t clamped = (ms > 0) ? net_clamp_timeout_ms(ms) : 0;
+  if (net_set_timeout_opt(c->fd, SO_RCVTIMEO, clamped) < 0) {
     net_set_errno("set_read_timeout", errno);
     g_net_status = -1;
     return -1;
   }
-  c->read_timeout_ms = (ms > 0) ? ms : 0;
+  c->read_timeout_ms = clamped;
   return 0;
 }
 
@@ -896,12 +894,13 @@ int64_t avant_net_set_write_timeout(void *conn_ptr, int64_t ms) {
     g_net_status = -1;
     return -1;
   }
-  if (net_set_timeout_opt(c->fd, SO_SNDTIMEO, ms) < 0) {
+  int64_t clamped = (ms > 0) ? net_clamp_timeout_ms(ms) : 0;
+  if (net_set_timeout_opt(c->fd, SO_SNDTIMEO, clamped) < 0) {
     net_set_errno("set_write_timeout", errno);
     g_net_status = -1;
     return -1;
   }
-  c->write_timeout_ms = (ms > 0) ? ms : 0;
+  c->write_timeout_ms = clamped;
   return 0;
 }
 

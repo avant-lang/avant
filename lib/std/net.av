@@ -36,10 +36,20 @@ fn net_err: NetError {
   NetError { msg: m }
 }
 
+fn deadline_after(timeout_ms: Int): Int {
+  if timeout_ms <= 0 {
+    return 0
+  }
+  clamped = if timeout_ms > 3153600000000 { 3153600000000 } else { timeout_ms }
+  now_ms() + clamped
+}
+
 pub class TcpConn {
   handle: Ptr(Void)?
+  read_timeout_ms: Int
 
   fn initialize(self.handle) {
+    self.read_timeout_ms = 0
   }
 
   pub fn self.connect(host: String, port: Int, timeout_ms: Int = 10000): TcpConn | NetError {
@@ -88,9 +98,11 @@ pub class TcpConn {
 
   pub fn set_read_timeout(ms: Int): Void | NetError {
     if h = self.handle {
-      if net_rt.avant_net_set_read_timeout(h, ms) < 0 {
+      clamped = if ms > 3153600000000 { 3153600000000 } else { ms }
+      if net_rt.avant_net_set_read_timeout(h, clamped) < 0 {
         return net_err()
       }
+      self.read_timeout_ms = if clamped > 0 { clamped } else { 0 }
       return
     }
     return NetError { msg: "connection is closed" }
@@ -100,9 +112,23 @@ pub class TcpConn {
     if n <= 0 {
       return "".bytes
     }
+    orig_timeout = self.read_timeout_ms
+    deadline = deadline_after(orig_timeout)
+    defer {
+      if orig_timeout > 0 {
+        _ = self.set_read_timeout(orig_timeout)
+      }
+    }
     init_cap = if n < 8192 { n } else { 8192 }
     buf = Buf.new(init_cap)
     while buf.size < n {
+      if deadline > 0 {
+        rem = deadline - now_ms()
+        if rem <= 0 {
+          return NetError { msg: "read timed out" }
+        }
+        _ = self.set_read_timeout(rem)
+      }
       want = n - buf.size
       if want > 8192 {
         want = 8192
@@ -173,8 +199,10 @@ pub class TcpListener {
 
 pub class UnixConn {
   handle: Ptr(Void)?
+  read_timeout_ms: Int
 
   fn initialize(self.handle) {
+    self.read_timeout_ms = 0
   }
 
   pub fn self.connect(path: String, timeout_ms: Int = 10000): UnixConn | NetError {
@@ -223,9 +251,11 @@ pub class UnixConn {
 
   pub fn set_read_timeout(ms: Int): Void | NetError {
     if h = self.handle {
-      if net_rt.avant_net_set_read_timeout(h, ms) < 0 {
+      clamped = if ms > 3153600000000 { 3153600000000 } else { ms }
+      if net_rt.avant_net_set_read_timeout(h, clamped) < 0 {
         return net_err()
       }
+      self.read_timeout_ms = if clamped > 0 { clamped } else { 0 }
       return
     }
     return NetError { msg: "connection is closed" }
@@ -235,9 +265,23 @@ pub class UnixConn {
     if n <= 0 {
       return "".bytes
     }
+    orig_timeout = self.read_timeout_ms
+    deadline = deadline_after(orig_timeout)
+    defer {
+      if orig_timeout > 0 {
+        _ = self.set_read_timeout(orig_timeout)
+      }
+    }
     init_cap = if n < 8192 { n } else { 8192 }
     buf = Buf.new(init_cap)
     while buf.size < n {
+      if deadline > 0 {
+        rem = deadline - now_ms()
+        if rem <= 0 {
+          return NetError { msg: "read timed out" }
+        }
+        _ = self.set_read_timeout(rem)
+      }
       want = n - buf.size
       if want > 8192 {
         want = 8192

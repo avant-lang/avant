@@ -179,6 +179,20 @@ static void emit_ptr_plain(Emit *e, CXType pointee) {
     fputs("Ptr(Void)", e->out);
     return;
   }
+  if (pointee.kind == CXType_Enum) {
+    const char *name = bind_enum_scalar(e->bind, pointee);
+    if (!name) {
+      CXString spelling = clang_getTypeSpelling(pointee);
+      const char *shown = clang_getCString(spelling);
+      char buf[256];
+      snprintf(buf, sizeof(buf), "unsupported C type %s", shown ? shown : "enum");
+      clang_disposeString(spelling);
+      fail(e, buf);
+      return;
+    }
+    fprintf(e->out, "Ptr(%s)", name);
+    return;
+  }
   fputs("Ptr(", e->out);
   if (pointee.kind == CXType_Pointer) {
     emit_ptr_plain(e, clang_getPointeeType(pointee));
@@ -1259,6 +1273,17 @@ static int map_field_type(Bind *b, CXType t, char *avant, size_t avant_n, int *s
       copy_name(elem, sizeof(elem), "Int8");
       esize = 1;
       ealign = 1;
+    } else if (et.kind == CXType_Enum) {
+      const char *iname = bind_enum_scalar(b, et);
+      long long sz = clang_Type_getSizeOf(et);
+      long long al = clang_Type_getAlignOf(et);
+      if (!iname || sz <= 0 || al <= 0 || sz != al) {
+        snprintf(reason, reason_n, "enum array field of no Avant type; skipped");
+        return 0;
+      }
+      copy_name(elem, sizeof(elem), iname);
+      esize = (int)sz;
+      ealign = (int)al;
     } else if (!map_field_type(b, et, elem, sizeof(elem), &esize, &ealign, reason, reason_n)) {
       return 0;
     }
@@ -1513,6 +1538,11 @@ static int bind_record_collided(Bind *b, CXType t, const char *fallback_name) {
   if (fallback_name && fallback_name[0]) {
     for (int i = 0; i < b->nrecs; i++) {
       if (&b->recs[i] != rec && b->recs[i].avant[0] && strcmp(b->recs[i].avant, fallback_name) == 0) {
+        return 1;
+      }
+    }
+    for (int i = 0; i < b->nenums; i++) {
+      if (b->enums[i].accepted && strcmp(b->enums[i].avant, fallback_name) == 0) {
         return 1;
       }
     }
