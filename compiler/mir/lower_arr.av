@@ -504,7 +504,9 @@ pub fn (lw: MirLower) fill_loop(d: Int, n: Int, et: Int, want: Ty, v: Int) {
 
 // zero_strings for a place inside a buffer being filled: "" into every
 // String of the place, each store behind the buffer's barrier (the fresh
-// pass removes it while the buffer is open).
+// pass removes it while the buffer is open). Nilable unions (both
+// single-word and tagged) do not need stores here because ty_member_before
+// orders Nil at tag 0, so all-zero bytes already represent nil.
 pub fn (lw: MirLower) fresh_zero_strings(p: MPlace, t: Ty, mt: Int) {
   b = lw.lw_b
   if t.is_string() {

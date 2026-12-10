@@ -1,0 +1,152 @@
+// Regression tests covering Mutex.with Array.reduce inward checks, guarded
+// class Array.reduce alias and feedback tracking, loop/control-flow/defer
+// reassignment inside Mutex.with, inline return in typed value blocks,
+// zero-initialization of tagged nilable unions and fixed-size arrays,
+// std.json.decode on const classes with default fields, startup constant
+// dependency ordering for Set literals/methods and enum/ADT hooks,
+// intra-expression pending-spawn mutation checks, and mutation testing
+// safety for integer wrapping multiply (&*).
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Mutex.with Array.reduce inward smuggle refusal.
+  t.test("guard-reduce-inward-smuggle-refusal", () {
+    p_red = "${dir}/guard_reduce_inward.av"
+    _ = fs.write(p_red, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub box: Box = Box.new()\n  pub items: Array(Int) = [1, 2]\n}\n\nfn main {\n  outer = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (st) {\n    _ = st.items.reduce(outer, (acc, x) {\n      _ = x\n      st.box = acc\n      acc\n    })\n  }\n}\n")
+    t.rejects(p_red, "comes from outside it")
+    nil
+  })
+
+  // 2. Guarded class Array.reduce outward leak, inward smuggle, and feedback leak refusals.
+  t.test("guarded-class-reduce-alias-and-feedback-refusals", () {
+    p_out = "${dir}/class_reduce_outward.av"
+    _ = fs.write(p_out, "import std.sync\n\nclass Node {\n  pub v: Int = 0\n}\n\nclass State {\n  pub slot: Node = Node.new()\n\n  pub fn leak(sink: Array(Node)) {\n    _ = [1].reduce(self.slot, (acc, i) {\n      _ = i\n      sink.push(acc)\n      acc\n    })\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_out, "a class a Mutex guards")
+
+    p_in = "${dir}/class_reduce_inward.av"
+    _ = fs.write(p_in, "import std.sync\n\nclass Node {\n  pub v: Int = 0\n}\n\nclass State {\n  pub slot: Node = Node.new()\n  pub arr: Array(Node) = []\n\n  pub fn smuggle(p: Node) {\n    _ = self.arr.reduce(p, (acc, x) {\n      self.slot = acc\n      x\n    })\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_in, "a class a Mutex guards")
+
+    p_fb = "${dir}/class_reduce_feedback.av"
+    _ = fs.write(p_fb, "import std.sync\n\nclass Node {\n  pub v: Int = 0\n}\n\nclass State {\n  pub slot: Node = Node.new()\n\n  pub fn feedback(sink: Array(Node)) {\n    _ = [1, 2].reduce(Node.new(), (acc, i) {\n      if i == 2 {\n        sink.push(acc)\n      }\n      self.slot\n    })\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_fb, "a class a Mutex guards")
+    nil
+  })
+
+  // 3. Mid-loop local reassignment inside Mutex.with.
+  t.test("guard-while-midloop-reassignment-refusal", () {
+    p_loop = "${dir}/guard_while_rebind.av"
+    _ = fs.write(p_loop, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub box: Box = Box.new()\n}\n\nfn main {\n  outer = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (st) {\n    x = st.box\n    i = 0\n    while i < 2 {\n      st.box = x\n      x = outer\n      i += 1\n    }\n  }\n}\n")
+    t.rejects(p_loop, "comes from outside it")
+    nil
+  })
+
+  // 4. Nested control-flow reassignment inside a value if expression in Mutex.with.
+  t.test("guard-nested-if-reassignment-refusal", () {
+    p_nested = "${dir}/guard_nested_if_rebind.av"
+    _ = fs.write(p_nested, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub box: Box = Box.new()\n}\n\nfn main {\n  outer = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (st) {\n    st.box = if true {\n      x = st.box\n      if true {\n        x = outer\n      }\n      x\n    } else {\n      st.box\n    }\n  }\n}\n")
+    t.rejects(p_nested, "comes from outside it")
+    nil
+  })
+
+  // 5. Inline return inside typed value blocks (Array.map) inside Mutex.with.
+  t.test("guard-inline-return-typed-map-refusals", () {
+    p_ret = "${dir}/guard_map_return.av"
+    _ = fs.write(p_ret, "import std.sync\n\nclass Node {\n  pub n: Int = 0\n}\n\nclass Bag {\n  pub arr: Array(Node) = [Node.new()]\n}\n\nfn main {\n  outside = Node.new()\n  m = sync.Mutex(Bag).new(Bag.new())\n  m.with (b) {\n    b.arr = b.arr.map((x): Node {\n      _ = x\n      return outside\n    })\n  }\n}\n")
+    t.rejects(p_ret, "comes from outside it")
+
+    p_early = "${dir}/guard_map_early_return.av"
+    _ = fs.write(p_early, "import std.sync\n\nclass Node {\n  pub n: Int = 0\n}\n\nclass Bag {\n  pub arr: Array(Node) = [Node.new()]\n}\n\nfn main {\n  outside = Node.new()\n  cond = true\n  m = sync.Mutex(Bag).new(Bag.new())\n  m.with (b) {\n    b.arr = b.arr.map((x): Node {\n      if cond {\n        return outside\n      }\n      x\n    })\n  }\n}\n")
+    t.rejects(p_early, "comes from outside it")
+    nil
+  })
+
+  // 6. Deferred store inside Mutex.with after local reassignment to an outside value.
+  t.test("guard-defer-after-reassignment-refusal", () {
+    p_defer = "${dir}/guard_defer_rebind.av"
+    _ = fs.write(p_defer, "import std.sync\n\nclass Inner {\n  pub n: Int = 0\n}\n\nclass Box {\n  pub inner: Inner = Inner.new()\n}\n\nfn main {\n  out = Inner.new()\n  m = sync.Mutex(Box).new(Box.new())\n  m.with (b) {\n    x = b.inner\n    defer {\n      b.inner = x\n    }\n    x = out\n  }\n}\n")
+    t.rejects(p_defer, "comes from outside it")
+    nil
+  })
+
+  // 7. Zero-initialization of tagged nilable unions and inline fixed-size arrays.
+  t.test("nilable-union-and-carray-zero-initialization", () {
+    p_zero = "${dir}/zero_init_nilable_unions.av"
+    _ = fs.write(p_zero, "class Box {\n  pub v: Int = 99\n}\n\nstruct S {\n  pub ns: Int?[2]\n}\n\nstruct S2 {\n  pub opt: Int?\n  pub u: Box | Int | Nil\n}\n\nclass C {\n  pub x: Int?\n  pub arr: Int?[2]\n}\n\nclass Multi {\n  pub b: Box | Int | Nil\n  pub a: Array(Int) | Int | Nil\n}\n\nfn describe_opt(v: Int?): String {\n  if n = v {\n    \"\${n}\"\n  } else {\n    \"nil\"\n  }\n}\n\nfn describe_box_union(v: Box | Int | Nil): String {\n  switch v {\n    case b: Box {\n      \"box:\${b.v}\"\n    }\n    case n: Int {\n      \"int:\${n}\"\n    }\n    else {\n      \"nil\"\n    }\n  }\n}\n\nfn describe_multi(v: Array(Int) | Int | Nil): String {\n  switch v {\n    case a: Array(Int) {\n      \"arr:\${a.size}\"\n    }\n    case n: Int {\n      \"int:\${n}\"\n    }\n    else {\n      \"nil\"\n    }\n  }\n}\n\nfn main {\n  s = S {}\n  c = C.new()\n  k = Multi.new()\n  opts = Array(Int?).new(3)\n  structs = Array(S2).new(2)\n  out = [\n    describe_opt(s.ns[0]),\n    describe_opt(s.ns[1]),\n    describe_opt(c.x),\n    describe_opt(c.arr[0]),\n    describe_box_union(k.b),\n    describe_multi(k.a),\n    describe_opt(opts[0]),\n    describe_opt(opts[1]),\n    describe_opt(opts[2]),\n    describe_opt(structs[0].opt),\n    describe_box_union(structs[1].u)\n  ]\n  puts(out.join(\",\"))\n}\n")
+    if res = process.output(compiler, ["run", p_zero]) {
+      t.check_eq(res.status, 0, "nilable union and fixed-size array zero-init compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil", "all default-initialized nilable union and fixed-size array slots are nil")
+    } else _ {
+      t.fail("failed to run nilable union zero-initialization test")
+    }
+    nil
+  })
+
+  // 8. std.json.decode on const class with default field values.
+  t.test("json-decode-const-class-with-defaults", () {
+    p_json = "${dir}/json_decode_const_class.av"
+    _ = fs.write(p_json, "import std.json\n\nconst class Cfg {\n  pub host: String\n  pub port: Int = 8080\n  pub label: String? = nil\n}\n\nfn fmt_cfg(c: Cfg): String {\n  lbl = c.label ?? \"none\"\n  \"\${c.host}:\${c.port}:\${lbl}\"\n}\n\nfn main {\n  a = json.decode(\"{\\\"host\\\":\\\"a\\\"}\", Cfg) else e {\n    puts(\"err-a:\${e.message}\")\n    return\n  }\n  b = json.decode(\"{\\\"host\\\":\\\"b\\\",\\\"port\\\":9000,\\\"label\\\":\\\"ok\\\"}\", Cfg) else e {\n    puts(\"err-b:\${e.message}\")\n    return\n  }\n  puts(\"\${fmt_cfg(a)}|\${fmt_cfg(b)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_json]) {
+      t.check_eq(res.status, 0, "json.decode on const class with defaults compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "a:8080:none|b:9000:ok", "json.decode populates default and overridden fields on const class")
+    } else _ {
+      t.fail("failed to run json.decode const class test")
+    }
+    nil
+  })
+
+  // 9. Startup constant ordering through Set literals, Set methods, and enum/ADT implicit hooks.
+  t.test("const-order-set-and-enum-adt-hooks-refusals", () {
+    p_set_lit = "${dir}/const_order_set_lit.av"
+    _ = fs.write(p_set_lit, "struct Key {\n  pub id: Int\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id + seed[0])\n  }\n\n  pub fn equals(other: Key): Bool {\n    self.id == other.id\n  }\n}\n\nfn make_keys: Set(Key) {\n  s: Set(Key) = [Key { id: 1 }]\n  s\n}\n\nconst keys = make_keys()\nconst seed = [42]\n\nfn main {\n  puts(keys.size)\n}\n")
+    t.rejects(p_set_lit, "is computed after it")
+
+    p_enum = "${dir}/const_order_enum_hash.av"
+    _ = fs.write(p_enum, "enum EnumKey {\n  a\n  b\n\n  pub fn hash(h: Hasher) {\n    h.add(later[0])\n  }\n\n  pub fn equals(other: EnumKey): Bool {\n    self == other\n  }\n}\n\nconst m = [EnumKey.a: 1]\nconst later = [1, 2, 3]\n\nfn main {\n  puts(m.size)\n}\n")
+    t.rejects(p_enum, "is computed after it")
+
+    p_adt = "${dir}/const_order_adt_eq.av"
+    _ = fs.write(p_adt, "enum AdtKey {\n  tag(Int)\n  empty\n\n  pub fn hash(h: Hasher) {\n    h.add(0)\n  }\n\n  pub fn equals(other: AdtKey): Bool {\n    _ = other\n    later[0] == 1\n  }\n}\n\nconst same = [AdtKey.tag(1)] == [AdtKey.tag(1)]\nconst later = [1, 2, 3]\n\nfn main {\n  puts(same)\n}\n")
+    t.rejects(p_adt, "is computed after it")
+    nil
+  })
+
+  // 10. Intra-expression pending-spawn mutation refusals across else guards, short-circuit ops, and array literals.
+  t.test("spawn-pending-intra-expression-sequencing-refusals", () {
+    p_else = "${dir}/spawn_pending_else_guard.av"
+    _ = fs.write(p_else, "class Fail: Error {\n  pub msg: String = \"no\"\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn launch(h: JoinHandle(Int)): Int | Fail {\n  _ = h\n  Fail.new()\n}\n\nfn main {\n  arr = [1, 2, 3]\n  _ = launch(spawn {\n    _ = arr[0]\n    1\n  }) else _ {\n    arr.push(4)\n    return\n  }\n}\n")
+    t.rejects(p_else, "cannot mutate arr")
+
+    p_arr = "${dir}/spawn_pending_array_lit.av"
+    _ = fs.write(p_arr, "fn take(h: JoinHandle(Int)): Int {\n  _ = h\n  1\n}\n\nfn main {\n  xs = [1, 2]\n  _ = [take(spawn {\n    xs.size\n  }), (if true {\n    xs.push(3)\n    2\n  } else {\n    2\n  })]\n}\n")
+    t.rejects(p_arr, "cannot mutate xs")
+
+    p_and = "${dir}/spawn_pending_logical_and.av"
+    _ = fs.write(p_and, "fn check_h(h: JoinHandle(Int)): Bool {\n  _ = h\n  true\n}\n\nfn main {\n  xs = [1, 2]\n  _ = check_h(spawn {\n    xs.size\n  }) && (if true {\n    xs.push(3)\n    true\n  } else {\n    false\n  })\n}\n")
+    t.rejects(p_and, "cannot mutate xs")
+    nil
+  })
+
+  // 11. Mutation testing does not mutate unchecked integer wrapping multiply (&*) into unchecked sdiv.
+  t.test("mutate-skips-unchecked-integer-wrapping-mul", () {
+    mdir = t.temp_dir()
+    _ = fs.write("${mdir}/wmul.av", "pub fn add_one(x: Int): Int {\n  x + 1\n}\n\npub fn scale_zero(x: Int): Int {\n  x &* 0\n}\n")
+    _ = fs.write("${mdir}/test_wmul.av", "import wmul\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(wmul.add_one(4), 5, \"add_one\")\n  t.check_eq(wmul.scale_zero(7), 0, \"scale_zero\")\n  t.finish()\n}\n")
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "wmul.av", "--mutate-min", "100", "${mdir}/test_wmul.av"]) else e {
+      t.fail("failed to invoke avant test --mutate: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "mutation run exits 0: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 1/1 killed (100%), 0 survived"), "only add_one is mutated (wrapping multiply is not mutated to unchecked sdiv): ${out.stdout}")
+    nil
+  })
+
+  t.finish()
+}

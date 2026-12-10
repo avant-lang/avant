@@ -1058,6 +1058,10 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
     for i in 0..n {
       if !have[i] {
         if t.fields[i].ty.is_carray() {
+          // Inline arrays only hold scalars, nilable types, or flat C structs
+          // (resolve.av inline_array_elem_ok), and ty_member_before orders Nil
+          // at tag 0, so all-zero bytes are already a valid zero/nil value for
+          // both single-word and tagged nilable unions.
           ft = b.types.layouts[l].fields[i]
           z = b.temp(ft)
           b.assign(b.pl(z), b.rv_zero())
@@ -1595,7 +1599,10 @@ pub fn (lw: MirLower) ctor_fill(cdef: ClassDef, t: Ty, o: Int, layout: Int, init
 }
 
 // The empty string into every String of the zeroed place p of type t
-// (a String field, or a struct field's String fields, nested).
+// (a String field, or a struct field's String fields, nested). Nilable
+// unions (both single-word and tagged) and inline C arrays do not need
+// stores here because ty_member_before orders Nil at tag 0, so all-zero
+// bytes already represent nil.
 pub fn (lw: MirLower) zero_strings(p: MPlace, t: Ty, mt: Int) {
   b = lw.lw_b
   if t.is_string() {

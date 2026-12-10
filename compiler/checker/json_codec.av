@@ -943,8 +943,11 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   lit = Buf.new()
   lit.push_str("${t0} {")
   first = true
+  has_defaulted = false
   for i, f in ty.fields {
-    if !f.defaulted {
+    if f.defaulted {
+      has_defaulted = true
+    } else {
       if !f.ty.includes_nil() {
         b.push_str("  g${i} = f${i} ?? return codec_missing(${json_quote(f.name)})\n")
       }
@@ -960,21 +963,48 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
     }
   }
   lit.push_str(" }")
-  b.push_str("  out = ${lit.to_s()}\n")
-  for i, f in ty.fields {
-    if f.defaulted {
-      if f.ty.includes_nil() {
-        b.push_str("  if s${i} {\n")
-        b.push_str("    out.${f.name} = f${i}\n")
-        b.push_str("  }\n")
+  if ty.is_class() && ty.is_const && has_defaulted {
+    b.push_str("  def = ${lit.to_s()}\n")
+    full = Buf.new()
+    full.push_str("${t0} {")
+    full_first = true
+    for i, f in ty.fields {
+      if !full_first {
+        full.push_str(",")
+      }
+      full_first = false
+      if f.defaulted {
+        if f.ty.includes_nil() {
+          b.push_str("  d${i} = if s${i} { f${i} } else { def.${f.name} }\n")
+        } else {
+          b.push_str("  d${i} = f${i} ?? def.${f.name}\n")
+        }
+        full.push_str(" ${f.name}: d${i}")
+      } else if f.ty.includes_nil() {
+        full.push_str(" ${f.name}: f${i}")
       } else {
-        b.push_str("  if w${i} = f${i} {\n")
-        b.push_str("    out.${f.name} = w${i}\n")
-        b.push_str("  }\n")
+        full.push_str(" ${f.name}: g${i}")
       }
     }
+    full.push_str(" }")
+    b.push_str("  ${full.to_s()}\n")
+  } else {
+    b.push_str("  out = ${lit.to_s()}\n")
+    for i, f in ty.fields {
+      if f.defaulted {
+        if f.ty.includes_nil() {
+          b.push_str("  if s${i} {\n")
+          b.push_str("    out.${f.name} = f${i}\n")
+          b.push_str("  }\n")
+        } else {
+          b.push_str("  if w${i} = f${i} {\n")
+          b.push_str("    out.${f.name} = w${i}\n")
+          b.push_str("  }\n")
+        }
+      }
+    }
+    b.push_str("  out\n")
   }
-  b.push_str("  out\n")
 }
 
 // ---- encoding

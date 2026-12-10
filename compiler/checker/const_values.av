@@ -1043,7 +1043,7 @@ fn const_collect_implicit_methods(t: Ty, all: Array(Function), callees: Array(St
   if !mseen.add(k) {
     return
   }
-  if t.is_class() || t.is_struct() {
+  if t.is_class() || t.is_struct() || t.is_enum() || t.is_adt() {
     for g2 in all {
       if (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
         callees.push(g2.emit_name)
@@ -1119,13 +1119,20 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
             if ht = e.ty {
               const_collect_implicit_methods(ht, all, callees, mseen)
             }
+          } else if e.kind == ex_array {
+            if et = e.ty, et.is_set() {
+              const_collect_implicit_methods(et, all, callees, mseen)
+            }
           } else if e.kind == ex_index {
             if l = e.left, lt = l.ty, lt.is_hash() {
               const_collect_implicit_methods(lt, all, callees, mseen)
             }
           } else if e.kind == ex_call && e.resolved.size == 0 {
-            if rec = e.receiver, rt = rec.ty, rt.is_hash() || rt.is_array() {
+            if rec = e.receiver, rt = rec.ty, rt.is_hash() || rt.is_set() || rt.is_array() {
               const_collect_implicit_methods(rt, all, callees, mseen)
+            }
+            if et = e.ty, et.is_set() {
+              const_collect_implicit_methods(et, all, callees, mseen)
             }
           } else if e.kind == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
             if l = e.left, lt = l.ty {
