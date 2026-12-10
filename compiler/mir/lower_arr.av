@@ -40,7 +40,7 @@ pub fn (lw: MirLower) container_ty(t: Ty, loc: Location): Int {
     // references), the size and capacity, the descriptor and the seed,
     // the compact layout's used entries, four bytes of decoded widths,
     // and the count of changes a walk reads (field 9, byte 48).
-    names = ["keys", "vals", "meta", "size", "cap", "desc", "seed", "used", "widths", "changes"]
+    names = ["keys", "vals", "meta", "size", "cap", "desc", "seed", "used", "widths", "changes", "frozen"]
     fields.push(mt_ref)
     fields.push(mt_ref)
     fields.push(mt_ref)
@@ -51,6 +51,7 @@ pub fn (lw: MirLower) container_ty(t: Ty, loc: Location): Int {
     fields.push(mt_i32)
     fields.push(mt_i32)
     fields.push(mt_u32)
+    fields.push(mt_i32)
     return ts.ref_to(lw.lw_b.note_layout("Hash", mlk_hash, fields, names))
   }
   if t.is_buf() {
@@ -919,12 +920,17 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
       return
     }
     h = lw.hold(v, mt)
-    if t.is_array() && mir_collection_has_nested_composite(t) {
-      // Check whether the array is already frozen before freezing it so
-      // cyclic Array graphs (e.g. recursive union Array(Json)) terminate.
+    if (t.is_array() || t.is_hash()) && mir_collection_has_nested_composite(t) {
+      // Check whether the collection is already frozen before freezing it so
+      // cyclic Array/Hash graphs (e.g. recursive union Array/Hash(Json)) terminate.
       lw.at(loc)
-      w0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
-      already = lw.tmp(mt_bool, b.rv_cmp(mop_lt, w0, b.c_i32(0)))
+      already = if t.is_array() {
+        w0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
+        lw.tmp(mt_bool, b.rv_cmp(mop_lt, w0, b.c_i32(0)))
+      } else {
+        f0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 10))))
+        lw.tmp(mt_bool, b.rv_cmp(mop_ne, f0, b.c_i32(0)))
+      }
       lw.freeze_array(b.copy_local(h), t, loc)
       recurse_b = b.block()
       done_b = b.block()
@@ -936,9 +942,6 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
       return
     }
     lw.freeze_array(b.copy_local(h), t, loc)
-    if mir_collection_has_nested_composite(t) {
-      lw.freeze_collection_composites(b.copy_local(h), t, loc)
-    }
     return
   }
   if (t.is_class() && t.is_const) || t.is_struct() || t.is_union() || t.is_adt() {
@@ -966,7 +969,8 @@ pub fn (lw: MirLower) queue_freeze_helper(t: Ty, mt: Int, loc: Location): String
 }
 
 // Whether an Array or Hash type has a nested non-collection composite
-// (const class, struct, union, ADT) that holds a collection inside it.
+// (const class, struct, union, ADT) that holds a collection inside it,
+// or a Hash/Set key that holds a collection.
 pub fn mir_collection_has_nested_composite(t: Ty): Bool {
   x = t
   while x.is_array() || x.is_hash() {
@@ -974,6 +978,9 @@ pub fn mir_collection_has_nested_composite(t: Ty): Bool {
     if x.is_array() {
       nx = x.inner
     } else {
+      if k = x.key, mir_shareable_holds_collection(k) {
+        return true
+      }
       nx = x.val
     }
     n = nx ?? return false
@@ -1023,39 +1030,68 @@ pub fn (lw: MirLower) freeze_collection_composites(v: MOperand, t: Ty, loc: Loca
     return
   }
   if t.is_hash() {
-    if vt = t.val {
-      mt = lw.ty_at(t, loc, "a shared hash")
-      vty = lw.ty_at(vt, loc, "a shared hash value")
-      if lw.failed() {
-        return
-      }
-      h = lw.hold(v, mt)
-      lw.at(loc)
-      n = b.temp(mt_i32)
-      b.assign(b.pl(n), b.rv_use(b.c_i32(0)))
-      ent = b.temp(mt_i32)
-      head = b.block()
-      body = b.block()
-      exit = b.block()
-      b.goto(head)
-      b.at(head)
-      ops: Array(MOperand) = []
-      ops.push(b.copy_local(h))
-      ops.push(b.copy_local(n))
-      b.call(ent, "avant_hash_walk", ops)
-      done = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(ent), b.c_i32(0)))
-      b.branch(done, exit, body)
-      b.at(body)
-      b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
-      vv = lw.walk_load(h, ent, "avant_hash_walk_val", vty)
-      if vt.is_array() || vt.is_hash() {
-        lw.freeze_collection_composites(vv, vt, loc)
-      } else {
-        lw.freeze_shareable(vv, vt, loc)
-      }
-      b.goto(head)
-      b.at(exit)
+    need_k = if kt0 = t.key { mir_shareable_holds_collection(kt0) } else { false }
+    need_v = if vt0 = t.val {
+      if vt0.is_array() || vt0.is_hash() { mir_collection_has_nested_composite(vt0) } else { mir_shareable_holds_collection(vt0) }
+    } else {
+      false
     }
+    if !need_k && !need_v {
+      return
+    }
+    mt = lw.ty_at(t, loc, "a shared hash")
+    if lw.failed() {
+      return
+    }
+    kty = if need_k {
+      if kt1 = t.key { lw.ty_at(kt1, loc, "a shared hash key") } else { mt_void }
+    } else {
+      mt_void
+    }
+    vty = if need_v {
+      if vt1 = t.val { lw.ty_at(vt1, loc, "a shared hash value") } else { mt_void }
+    } else {
+      mt_void
+    }
+    if lw.failed() {
+      return
+    }
+    h = lw.hold(v, mt)
+    lw.at(loc)
+    n = b.temp(mt_i32)
+    b.assign(b.pl(n), b.rv_use(b.c_i32(0)))
+    ent = b.temp(mt_i32)
+    head = b.block()
+    body = b.block()
+    exit = b.block()
+    b.goto(head)
+    b.at(head)
+    ops: Array(MOperand) = []
+    ops.push(b.copy_local(h))
+    ops.push(b.copy_local(n))
+    b.call(ent, "avant_hash_walk", ops)
+    done = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(ent), b.c_i32(0)))
+    b.branch(done, exit, body)
+    b.at(body)
+    b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
+    if need_k {
+      if kt2 = t.key {
+        kv = lw.walk_load(h, ent, "avant_hash_walk_key", kty)
+        lw.freeze_shareable(kv, kt2, loc)
+      }
+    }
+    if need_v {
+      if vt2 = t.val {
+        vv = lw.walk_load(h, ent, "avant_hash_walk_val", vty)
+        if vt2.is_array() || vt2.is_hash() {
+          lw.freeze_collection_composites(vv, vt2, loc)
+        } else {
+          lw.freeze_shareable(vv, vt2, loc)
+        }
+      }
+    }
+    b.goto(head)
+    b.at(exit)
   }
 }
 

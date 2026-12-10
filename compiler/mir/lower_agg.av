@@ -460,7 +460,7 @@ pub fn mir_field_in_element(t: Expr): Bool {
   x = t
   while true {
     if x.kind == ex_field {
-      if obj = x.object, ot = obj.ty, ot.is_struct() {
+      if obj = x.object, ot = obj.ty, ot.is_struct() || ot.is_clayout() {
         x = obj
         continue
       }
@@ -694,14 +694,14 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       chain.push(t)
       cur_base: Expr? = t.object
       while true {
-        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() {
+        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() || cbt.is_clayout() {
           chain.push(cb)
           cur_base = cb.object
         } else {
           break
         }
       }
-      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
+      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() {
         aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
         if lw.failed() {
           return
@@ -847,14 +847,14 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
       chain.push(t)
       cur_base: Expr? = t.object
       while true {
-        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() {
+        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() || cbt.is_clayout() {
           chain.push(cb)
           cur_base = cb.object
         } else {
           break
         }
       }
-      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
+      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() {
         aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
         if lw.failed() {
           return
@@ -923,7 +923,6 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
       if lw.failed() {
         return
       }
-      lw.recv_store_check(p2, st.loc)
       lw.at(st.loc)
       if p2.last_deref() >= 0 && mir_has_switch(v) {
         b2 = lw.lw_b
@@ -940,6 +939,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
       }
       r = lw.compound_arith(st, vt, cur, rhs, v)
       lw.at(st.loc)
+      lw.recv_store_check(p2, st.loc)
       lw.store_place(p2, nt, lw.to_c_scalar(r, ck, st.loc))
     }
     return

@@ -803,20 +803,26 @@ pub fn (lw: MirLower) load_captures(e: Expr, c: Int, l: Int, base: Int) {
 // emit_parallel_thunk, emit_mutex_with: the last value is not a counted
 // statement).
 pub fn (lw: MirLower) task_value(bl: Block, want: Ty): MOperand? {
+  ready = lw.box_ready_copy()
   mark = lw.lw_ffi.pins.size
   got = lw.task_value_in(bl, want)
   if lw.lw_ffi.pins.size == mark || lw.failed() {
+    lw.lw_cl.box_ready = ready
     return got
   }
   // The block's deferred blocks run once its value is computed.
   if v = got, !want.is_void() && lw.open_now() {
     ty = lw.ty_at(want, bl.loc, "a block's value")
     if lw.failed() {
+      lw.lw_cl.box_ready = ready
       return nil
     }
-    return lw.scope_value(v, ty, mark)
+    res = lw.scope_value(v, ty, mark)
+    lw.lw_cl.box_ready = ready
+    return res
   }
   lw.scope_end(mark)
+  lw.lw_cl.box_ready = ready
   got
 }
 

@@ -2011,27 +2011,61 @@ pub fn ty_zero_stores(t: Ty): Bool {
 // Whether a value of t holds a Ptr: the type itself, a struct field, a
 // union's member (an optional's value).
 pub fn ty_holds_ptr(t: Ty): Bool {
+  ty_holds_ptr_seen(t, Set(String).new())
+}
+
+fn ty_holds_ptr_seen(t: Ty, seen: Set(String)): Bool {
   if t.is_ptr() {
     return true
   }
-  if t.is_carray() {
+  if t.is_carray() || t.is_array() {
     if ce = t.inner {
-      return ty_holds_ptr(ce)
+      return ty_holds_ptr_seen(ce, seen)
+    }
+    return false
+  }
+  if t.is_hash() {
+    if k = t.key, ty_holds_ptr_seen(k, seen) {
+      return true
+    }
+    if v = t.val, ty_holds_ptr_seen(v, seen) {
+      return true
     }
     return false
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
     for m in t.members {
-      if ty_holds_ptr(m) {
+      if ty_holds_ptr_seen(m, seen) {
         return true
       }
     }
     return false
   }
-  if t.is_struct() {
+  if t.is_struct() || t.is_class() {
+    if !seen.add("F:${canon_ty_key(t)}") {
+      return false
+    }
     for f in t.fields {
-      if ty_holds_ptr(f.ty) {
+      if ty_holds_ptr_seen(f.ty, seen) {
         return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if ty_holds_ptr_seen(pt, seen) {
+            return true
+          }
+        }
       }
     }
   }

@@ -1523,7 +1523,7 @@ int main(int argc, char **argv) {
   }
   const char *lib = argv[1];
   const char *header = argv[2];
-  if (!valid_ident(lib)) {
+  if (!valid_ident(lib) || avant_word(lib)) {
     fprintf(stderr, "lib name %s is not an Avant identifier\n", lib);
     return 2;
   }

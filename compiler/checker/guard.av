@@ -36,6 +36,9 @@ pub class GuardWalk {
   pub place: String = ""
   // One scope per nested body: name -> 1 when the name is reached, 0 not.
   pub scopes: Array(Hash(String, Int)) = []
+  // Deferred statements recorded per scope (consume mode walks them in LIFO
+  // order at scope exit, matching runtime defer semantics).
+  pub defers: Array(Array(Stmt)) = []
   // The scope index a lambda's or a spawn block's body starts at, -1
   // outside one: a reached name declared below it is captured there.
   pub floor: Int = -1
@@ -66,6 +69,7 @@ pub class GuardWalk {
 
   pub fn push {
     self.scopes.push(Hash(String, Int).new())
+    self.defers.push([])
   }
 
   pub fn pop {
@@ -75,7 +79,14 @@ pub class GuardWalk {
       self.declared = false
       self.decl_scope = -1
     }
-    dropped = self.scopes.pop()
+    _ = self.scopes.pop()
+    _ = self.defers.pop()
+  }
+
+  pub fn record_defer(st: Stmt) {
+    if self.defers.size > 0 {
+      self.defers[self.defers.size - 1].push(st)
+    }
   }
 
   // Whether name is the consumed variable, in its scope (consume mode).
@@ -354,6 +365,11 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
     }
     if e.callee == "Array.new" {
       if b = e.block {
+        if b.returns {
+          if !checker_self.with_returns_ok(b.body, fresh) || !checker_self.guard_fresh_try_ok(b.body) {
+            return false
+          }
+        }
         if b.body.size > 0 {
           last = b.body[b.body.size - 1]
           if last.kind != st_expr {
@@ -504,12 +520,93 @@ pub fn (checker_self: Checker) with_returns_ok(body: Array(Stmt), fresh: Set(Str
   true
 }
 
+// Whether every `?` (ex_try) in a block body (outside nested lambdas/spawns)
+// can only propagate plain failure types (leaves_mutex_with).
+pub fn (checker_self: Checker) guard_fresh_try_ok(body: Array(Stmt)): Bool {
+  for st in body {
+    for x in [st.expr, st.cond, st.target, st.value] {
+      if e = x, !checker_self.guard_fresh_try_expr(e) {
+        return false
+      }
+    }
+    if !checker_self.guard_fresh_try_ok(st.pre) || !checker_self.guard_fresh_try_ok(st.then_body) || !checker_self.guard_fresh_try_ok(st.else_body) || !checker_self.guard_fresh_try_ok(st.body) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn (checker_self: Checker) guard_fresh_try_expr(e: Expr): Bool {
+  if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+    return true
+  }
+  if e.kind == ex_try {
+    if inner = e.inner, it = inner.ty {
+      for m in it.members {
+        if ty_is_failure(m) && !checker_self.leaves_mutex_with(m) {
+          return false
+        }
+      }
+    }
+  }
+  if b = e.block {
+    if !checker_self.guard_fresh_try_ok(b.body) {
+      return false
+    }
+  }
+  for cs in e.cases {
+    if !checker_self.guard_fresh_try_ok(cs.body) {
+      return false
+    }
+  }
+  if !checker_self.guard_fresh_try_ok(e.else_body) {
+    return false
+  }
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+    if y = x, !checker_self.guard_fresh_try_expr(y) {
+      return false
+    }
+  }
+  for list in [e.args, e.elems, e.field_exprs] {
+    for a in list {
+      if !checker_self.guard_fresh_try_expr(a) {
+        return false
+      }
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, !checker_self.guard_fresh_try_expr(pe) {
+      return false
+    }
+  }
+  true
+}
+
 // A value in a place where it outlives the expression: refused when it
 // is reached and not plain.
 pub fn (checker_self: Checker) guard_use(w: GuardWalk, e: Expr, role: String) {
   checker_self.guard_expr(w, e)
   if !checker_self.has_err() && checker_self.guard_bad(w, e) {
     checker_self.guard_fail(w, e, role)
+  }
+}
+
+pub fn (checker_self: Checker) guard_run_scope_defers(w: GuardWalk) {
+  if !w.consume || w.defers.size == 0 {
+    return
+  }
+  ds = w.defers[w.defers.size - 1]
+  i = ds.size - 1
+  while i >= 0 {
+    st = ds[i]
+    if e = st.expr {
+      checker_self.guard_expr(w, e)
+    }
+    checker_self.guard_body(w, st.body)
+    if checker_self.has_err() {
+      return
+    }
+    i -= 1
   }
 }
 
@@ -522,6 +619,7 @@ pub fn (checker_self: Checker) guard_body(w: GuardWalk, body: Array(Stmt)) {
       return
     }
   }
+  checker_self.guard_run_scope_defers(w)
   w.pop()
 }
 
@@ -590,6 +688,10 @@ pub fn (checker_self: Checker) guard_stmt(w: GuardWalk, st: Stmt) {
     checker_self.guard_body(w, st.body)
     w.loops -= 1
     w.pop()
+    return
+  }
+  if k == st_defer && w.consume {
+    w.record_defer(st)
     return
   }
   if k == st_pin || k == st_release || k == st_hold || k == st_defer {
@@ -918,6 +1020,24 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     }
   }
   if w.consume && !w.passed && e.callee == w.verb && e.loc.show() == w.call_loc {
+    if recv0 = e.receiver {
+      checker_self.guard_expr(w, recv0)
+      if checker_self.has_err() {
+        return
+      }
+    }
+    ai = 1
+    while ai < e.args.size {
+      if e.callee == "new" && ai == 1 {
+        checker_self.guard_expr(w, e.args[ai])
+      } else {
+        checker_self.guard_use(w, e.args[ai], "this argument")
+      }
+      if checker_self.has_err() {
+        return
+      }
+      ai += 1
+    }
     checker_self.guard_consume_at(w, e)
     return
   }
@@ -1222,9 +1342,12 @@ pub fn (checker_self: Checker) check_consumes(body: Array(Stmt)) {
     for st in body {
       checker_self.guard_stmt(w, st)
       if checker_self.has_err() {
+        w.pop()
         return
       }
     }
+    checker_self.guard_run_scope_defers(w)
+    w.pop()
   }
 }
 
@@ -1643,16 +1766,20 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
     return 0
   }
   if k == ex_call {
-    // A call's value may be its receiver's part or one of its arguments
-    // (a method that returns its parameter), and a
+    // A call's value may be its receiver's part, one of its arguments
+    // (a method that returns its parameter), or its trailing block's value
+    // (`Array(T).new(n, (i) { ... })`, `[0].map((i) { ... })`), and a
     // constructor's object holds them.
     bits = if recv = e.receiver { checker_self.cw_root(w, recv) } else { 0 }
     for a in e.args {
       bits = bits | checker_self.cw_root(w, a)
     }
+    if b = e.block {
+      bits = bits | checker_self.cw_names_root(w, b.body)
+    }
     return bits
   }
-  if k == ex_array || k == ex_hash_lit {
+  if k == ex_array || k == ex_array_new || k == ex_hash_lit {
     bits = 0
     for el in e.elems {
       bits = bits | checker_self.cw_root(w, el)
@@ -1685,12 +1812,6 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
       bits = bits | checker_self.cw_tail_root(w, c.body)
     }
     return bits | checker_self.cw_tail_root(w, e.else_body)
-  }
-  if k == ex_lambda {
-    // A fn value holds what its body names.
-    if b = e.block {
-      return checker_self.cw_names_root(w, b.body)
-    }
   }
   0
 }

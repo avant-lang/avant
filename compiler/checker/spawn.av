@@ -300,6 +300,11 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
   }
   all.concat(checker_self.pending)
   all.concat(checker_self.instances)
+  for d in checker_self.program.startup_consts {
+    if df = d.init {
+      all.push(df)
+    }
+  }
   rw = ReceiverWrites.new()
   for fnn in all {
     rw.add(fnn)
@@ -753,6 +758,11 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
   }
   all.concat(checker_self.pending)
   all.concat(checker_self.instances)
+  for d in checker_self.program.startup_consts {
+    if df = d.init {
+      all.push(df)
+    }
+  }
   rw = ReceiverWrites.new()
   for fnn in all {
     rw.add(fnn)
@@ -924,6 +934,11 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
   }
   all.concat(checker_self.pending)
   all.concat(checker_self.instances)
+  for d in checker_self.program.startup_consts {
+    if df = d.init {
+      all.push(df)
+    }
+  }
   for fnn in all {
     // An initialize sets its own object's fields: "MODULE.Class".
     in_init = ""
@@ -1294,21 +1309,61 @@ pub fn (checker_self: Checker) ptr_crosses_here(ty: Ty): Bool {
 // Whether every Ptr a value of type t holds (itself, a struct's fields,
 // a union's members) crosses here.
 pub fn (checker_self: Checker) ptrs_cross_here(t: Ty): Bool {
+  checker_self.ptrs_cross_here_seen(t, Set(String).new())
+}
+
+fn (checker_self: Checker) ptrs_cross_here_seen(t: Ty, seen: Set(String)): Bool {
   if t.is_ptr() {
     return checker_self.ptr_crosses_here(t)
   }
+  if t.is_carray() || t.is_array() {
+    if e = t.inner {
+      return checker_self.ptrs_cross_here_seen(e, seen)
+    }
+    return true
+  }
+  if t.is_hash() {
+    if k = t.key, !checker_self.ptrs_cross_here_seen(k, seen) {
+      return false
+    }
+    if v = t.val, !checker_self.ptrs_cross_here_seen(v, seen) {
+      return false
+    }
+    return true
+  }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return true
+    }
     for m in t.members {
-      if !checker_self.ptrs_cross_here(m) {
+      if !checker_self.ptrs_cross_here_seen(m, seen) {
         return false
       }
     }
     return true
   }
-  if t.is_struct() {
+  if t.is_struct() || t.is_class() {
+    if !seen.add("F:${canon_ty_key(t)}") {
+      return true
+    }
     for f in t.fields {
-      if !checker_self.ptrs_cross_here(f.ty) {
+      if !checker_self.ptrs_cross_here_seen(f.ty, seen) {
         return false
+      }
+    }
+    return true
+  }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return true
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if !checker_self.ptrs_cross_here_seen(pt, seen) {
+            return false
+          }
+        }
       }
     }
   }

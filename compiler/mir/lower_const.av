@@ -114,6 +114,9 @@ pub fn mir_const_holds_hash(t: Ty, seen: Set(String)): Bool {
     return false
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
     for m in t.members {
       if mir_const_holds_hash(m, seen) {
         return true
@@ -154,12 +157,18 @@ pub fn mir_const_holds_array(t: Ty, seen: Set(String)): Bool {
     return true
   }
   if t.is_hash() {
+    if k = t.key, mir_const_holds_array(k, seen) {
+      return true
+    }
     if v = t.val {
       return mir_const_holds_array(v, seen)
     }
     return false
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
     for m in t.members {
       if mir_const_holds_array(m, seen) {
         return true

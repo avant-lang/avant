@@ -705,6 +705,9 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       continue
     }
     if k.eq_ignore_ascii_case("host") {
+      if has_host {
+        continue
+      }
       has_host = true
     }
     req.push_str("${k}: ${v}\r\n")
@@ -762,7 +765,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       }
     }
     parts = lines[0].split(" ")
-    if parts.size < 2 || !parts[0].starts_with("HTTP/1.") {
+    if parts.size < 2 || !is_http1_version(parts[0]) {
       return TlsError { msg: "invalid HTTP status line: ${lines[0]}" }
     }
     st = parse_uint_dec(parts[1]) ?? 0
@@ -902,6 +905,14 @@ fn has_ctl_header_val(s: String): Bool {
   false
 }
 
+fn is_http1_version(v: String): Bool {
+  if v.size != 8 || !v.starts_with("HTTP/1.") {
+    return false
+  }
+  b = v.bytes[7]
+  b >= 48 && b <= 57
+}
+
 fn has_ctl_token(s: String): Bool {
   for b in s.bytes {
     if b <= 32 || b == 127 {
@@ -951,7 +962,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
     }
   }
   req_parts = lines[0].split(" ")
-  if req_parts.size != 3 || !req_parts[2].starts_with("HTTP/1.") {
+  if req_parts.size != 3 || !is_http1_version(req_parts[2]) {
     return TlsError { msg: "malformed HTTP request line" }
   }
   method = req_parts[0]
@@ -1004,7 +1015,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
       return TlsError { msg: "malformed HTTP header line" }
     }
   }
-  if req_parts[2] == "HTTP/1.1" && !seen_host {
+  if req_parts[2] != "HTTP/1.0" && !seen_host {
     return TlsError { msg: "missing Host header in HTTP/1.1 request" }
   }
   if seen_cl && seen_te {

@@ -313,7 +313,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
   set_status(0);
   /* A port is 0..65535 and the limits and loop count C ints: anything else
    * fails like a port that cannot be bound. */
-  if (http_str_has_nul(host) || port < 0 || port > 65535 || loops > 4096 || max_body > INT32_MAX || max_message > INT32_MAX) {
+  if (http_str_has_nul(host) || port < 0 || port > 65535 || loops > 4096 || max_body < 0 || max_body > INT32_MAX || max_message > INT32_MAX) {
     set_status(1);
     return NULL;
   }
@@ -374,7 +374,7 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
                              avant_int max_message) {
   AvantHttpServer *srv;
   set_status(0);
-  if (!path || !path[0] || http_str_has_nul(path) || max_body > INT32_MAX || max_message > INT32_MAX) {
+  if (!path || !path[0] || http_str_has_nul(path) || max_body < 0 || max_body > INT32_MAX || max_message > INT32_MAX) {
     set_status(1);
     return NULL;
   }

@@ -580,6 +580,8 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
       gc_heap.ctr.los.mature_bytes += (uint64_t)bytes;
     }
   }
+  int nozero = gc_thread.los_nozero && type_id == AVANT_TYPE_BYTES;
+  gc_thread.los_nozero = 0;
   if (hit_idx >= 0) {
     h = gc_heap.los_spares[hit_idx];
     gc_heap.los_spare_bytes -= gc_large_bytes(h);
@@ -588,12 +590,12 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
       gc_heap.los_spares[hit_idx] = gc_heap.los_spares[gc_heap.los_spare_n];
     }
     gc_heap.los_spares[gc_heap.los_spare_n] = NULL;
-    if (!gc_thread.los_nozero || type_id != AVANT_TYPE_BYTES) {
+    if (!nozero) {
       memset(payload_of(h), 0, payload);
     }
     gc_heap.ctr.los.spare_hits++;
   } else {
-    h = take_run(payload, gc_thread.los_nozero && type_id == AVANT_TYPE_BYTES);
+    h = take_run(payload, nozero);
     gc_heap.heap_bytes += bytes;
     gc_note_cycle_peak();
     gc_heap.ctr.los.callocs++;
