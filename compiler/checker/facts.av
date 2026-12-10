@@ -510,7 +510,7 @@ pub fn (checker_self: Checker) bound_anchor_of(e: Expr): Int {
   if e.kind == ex_field {
     return checker_self.next_stamp()
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     got = checker_self.sv_get(e.ident)
     if got.size > 0 {
       return checker_self.sv_stamp_of(e.ident)
@@ -561,7 +561,7 @@ pub fn (checker_self: Checker) bound_cont_of(e: Expr): String {
   if e.kind == ex_field {
     return ""
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     got = checker_self.sv_get(e.ident)
     if got.size > 0 {
       return got
@@ -584,7 +584,7 @@ pub fn (checker_self: Checker) bound_delta_of(e: Expr): Int {
   if e.kind == ex_field {
     return 0
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     got = checker_self.sv_get(e.ident)
     if got.size > 0 {
       return 0
@@ -627,7 +627,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
   if checker_self.is_builtin_size(val) {
     return true
   }
-  if val.kind == ex_name {
+  if val.kind == ex_name && !val.implicit_field {
     return checker_self.nn_has(val.ident)
   }
   if val.kind == ex_binary {
@@ -636,7 +636,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         lok = false
         if l.kind == ex_int {
           lok = true
-        } else if l.kind == ex_name {
+        } else if l.kind == ex_name && !l.implicit_field {
           if checker_self.nn_has(l.ident) {
             lok = true
           }
@@ -644,7 +644,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         rok = false
         if r.kind == ex_int {
           rok = true
-        } else if r.kind == ex_name {
+        } else if r.kind == ex_name && !r.implicit_field {
           if checker_self.nn_has(r.ident) {
             rok = true
           }
@@ -660,7 +660,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         lok = false
         if l.kind == ex_int {
           lok = true
-        } else if l.kind == ex_name {
+        } else if l.kind == ex_name && !l.implicit_field {
           if checker_self.nn_has(l.ident) {
             lok = true
           }
@@ -671,7 +671,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         rok = false
         if r.kind == ex_int {
           rok = true
-        } else if r.kind == ex_name {
+        } else if r.kind == ex_name && !r.implicit_field {
           if checker_self.nn_has(r.ident) {
             rok = true
           }
@@ -691,7 +691,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
 
 pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
   if stmt.kind == st_assign {
-    if t = stmt.target, t.kind == ex_name {
+    if t = stmt.target, t.kind == ex_name && !t.implicit_field {
       v = t.ident
       checker_self.kill_facts_for(v)
       if stmt.op != tk_eq {
@@ -719,14 +719,14 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
         }
         sv_done = false
         if checker_self.is_builtin_size(val) {
-          if obj = val.object, obj.kind == ex_name {
+          if obj = val.object, obj.kind == ex_name && !obj.implicit_field {
             checker_self.sv_put(v, obj.ident, checker_self.next_stamp())
             sv_done = true
           }
         }
         if val.kind == ex_array_new {
           if sz = val.size_expr {
-            if sz.kind == ex_name {
+            if sz.kind == ex_name && !sz.implicit_field {
               st = checker_self.next_stamp()
               checker_self.sv_put(sz.ident, v, st)
               checker_self.cs_put(v, sz.ident, 0, st)
@@ -734,14 +734,14 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
             } else if sz.kind == ex_binary {
               if sz.op == tk_plus || sz.op == tk_minus {
                 if sl2 = sz.left, sr2 = sz.right {
-                  if sl2.kind == ex_name && checker_self.lit_small(sr2) {
+                  if sl2.kind == ex_name && !sl2.implicit_field && checker_self.lit_small(sr2) {
                     d = sr2.int_bits.to_i()
                     if sz.op == tk_minus {
                       d = -d
                     }
                     checker_self.cs_put(v, sl2.ident, d, checker_self.next_stamp())
                   }
-                  if sr2.kind == ex_name && checker_self.lit_small(sl2) && sz.op == tk_plus {
+                  if sr2.kind == ex_name && !sr2.implicit_field && checker_self.lit_small(sl2) && sz.op == tk_plus {
                     checker_self.cs_put(v, sr2.ident, sl2.int_bits.to_i(), checker_self.next_stamp())
                   }
                 }
@@ -900,7 +900,7 @@ pub fn (checker_self: Checker) step_is_nonneg(v: Expr): Bool {
   if v.kind == ex_int {
     return true
   }
-  if v.kind == ex_name {
+  if v.kind == ex_name && !v.implicit_field {
     return checker_self.nn_has(v.ident)
   }
   false
@@ -1062,12 +1062,12 @@ pub fn (checker_self: Checker) collect_cond_nn(e: Expr, into: Array(String)) {
       return
     }
     if e.op == 47 {
-      if l = e.left, r = e.right, l.kind == ex_name && r.kind == ex_int && r.int_bits == 0 {
+      if l = e.left, r = e.right, l.kind == ex_name && !l.implicit_field && r.kind == ex_int && r.int_bits == 0 {
         into.push(l.ident)
       }
     }
     if e.op == tk_less_eq {
-      if l = e.left, r = e.right, r.kind == ex_name && l.kind == ex_int && l.int_bits == 0 {
+      if l = e.left, r = e.right, r.kind == ex_name && !r.implicit_field && l.kind == ex_int && l.int_bits == 0 {
         into.push(r.ident)
       }
     }
@@ -1093,7 +1093,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
   is_le = false
   switch e.op {
     case tk_less {
-      if l = e.left, l.kind == ex_name {
+      if l = e.left, l.kind == ex_name && !l.implicit_field {
         ivar = l.ident
         if r = e.right {
           bound = r
@@ -1102,7 +1102,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
     }
     case tk_less_eq {
       is_le = true
-      if l = e.left, l.kind == ex_name {
+      if l = e.left, l.kind == ex_name && !l.implicit_field {
         ivar = l.ident
         if r = e.right {
           bound = r
@@ -1110,7 +1110,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
       }
     }
     case 47 {
-      if r = e.right, r.kind == ex_name {
+      if r = e.right, r.kind == ex_name && !r.implicit_field {
         ivar = r.ident
         if l = e.left {
           bound = l
@@ -1119,7 +1119,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
     }
     case 48 {
       is_le = true
-      if r = e.right, r.kind == ex_name {
+      if r = e.right, r.kind == ex_name && !r.implicit_field {
         ivar = r.ident
         if l = e.left {
           bound = l
@@ -1432,7 +1432,7 @@ pub fn (checker_self: Checker) expr_nonneg(e: Expr): Bool {
   if e.kind == ex_int {
     return true
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     return checker_self.nn_proven(e.ident)
   }
   if checker_self.is_sqrt_toi(e) {
@@ -1462,7 +1462,7 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     }
     return -1
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     return checker_self.cap_of(e.ident)
   }
   if checker_self.is_sqrt_toi(e) && checker_self.sqrt_src_nonneg(e) {
@@ -1549,10 +1549,10 @@ pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
   bound: Expr? = nil
   flipped = false
   if l = e.left, r = e.right {
-    if l.kind == ex_name {
+    if l.kind == ex_name && !l.implicit_field {
       v = l.ident
       bound = r
-    } else if r.kind == ex_name {
+    } else if r.kind == ex_name && !r.implicit_field {
       v = r.ident
       bound = l
       flipped = true
@@ -1706,7 +1706,7 @@ pub fn (checker_self: Checker) divisor_proven(r: Expr): Bool {
   if r.kind == ex_int {
     return r.int_bits != 0
   }
-  if r.kind == ex_name {
+  if r.kind == ex_name && !r.implicit_field {
     if checker_self.gpos_has(r.ident) {
       return true
     }
@@ -1865,7 +1865,7 @@ pub fn (checker_self: Checker) step_is_nonneg_inv(v: Expr, assigned: Array(Strin
   if v.kind == ex_int {
     return true
   }
-  if v.kind == ex_name {
+  if v.kind == ex_name && !v.implicit_field {
     return !assigned.has(v.ident) && checker_self.nn_has(v.ident)
   }
   false

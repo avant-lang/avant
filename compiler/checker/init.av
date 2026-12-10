@@ -489,7 +489,11 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     if b = e.block {
       // A trailing block (`each`, `times`, ...) may run any number of
       // times: what it reads is checked, what it sets does not count.
-      checker_self.init_stmts(w, b.body, set)
+      if deferred {
+        checker_self.init_block(w, b.body, set, true)
+      } else {
+        checker_self.init_stmts(w, b.body, set)
+      }
     }
     return
   }
@@ -500,7 +504,17 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     return
   }
   if k == ex_switch {
-    checker_self.init_switch(w, e, set)
+    if deferred {
+      if sc = e.cond {
+        checker_self.init_expr(w, sc, set, true)
+      }
+      for cs in e.cases {
+        checker_self.init_block(w, cs.body, set, true)
+      }
+      checker_self.init_block(w, e.else_body, set, true)
+    } else {
+      checker_self.init_switch(w, e, set)
+    }
     return
   }
   if l = e.left {
@@ -539,7 +553,11 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     }
   }
   if b3 = e.block {
-    checker_self.init_stmts(w, b3.body, set)
+    if deferred {
+      checker_self.init_block(w, b3.body, set, true)
+    } else {
+      checker_self.init_stmts(w, b3.body, set)
+    }
   }
 }
 

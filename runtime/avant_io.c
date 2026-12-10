@@ -366,7 +366,7 @@ avant_int avant_sys_write(const char *path, const char *body) {
   size_t n;
   int rc = 0;
   if (!body) {
-    body = "";
+    body = AVANT_STR_EMPTY;
   }
   n = avant_str_n(body);
   /* The count is an Avant Int: a body past the ceiling (a C string) is

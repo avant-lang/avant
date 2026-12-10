@@ -839,6 +839,9 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     saved_loops = checker_self.loop_depth
     checker_self.loop_depth = 0
     for i, param in b.params {
+      if checker_self.self_name.size > 0 && param == checker_self.self_name {
+        checker_self.fail(b.loc, "lambda parameter cannot be named ${param}: ${param} is this method's receiver")
+      }
       pty = want.members[i]
       if i < b.param_types.size {
         ann = b.param_types[i]

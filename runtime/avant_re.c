@@ -773,7 +773,7 @@ avant_int avant_regex_cache_holds(const char *pat, avant_int flags) {
   ReLimits lim;
   avant_int found;
   if (!pat) {
-    pat = "";
+    pat = AVANT_STR_EMPTY;
   }
   (void)pcre2_config(PCRE2_CONFIG_MATCHLIMIT, &lim.match);
   (void)pcre2_config(PCRE2_CONFIG_DEPTHLIMIT, &lim.depth);

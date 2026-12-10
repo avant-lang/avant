@@ -727,6 +727,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         b.assign(b.pl(i_loc), b.rv_use(i_val))
         step_kind: Array(Int) = []
         step_val: Array(Int) = []
+        has_carray_idx = false
         ft_cur = elem_ty
         ci = chain.size - 1
         while ci >= 0 {
@@ -739,6 +740,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
             step_kind.push(0)
             step_val.push(fidx)
           } else if ix_e = fe.right {
+            has_carray_idx = true
             k_op = lw.lower_index(ix_e)
             if lw.failed() {
               return
@@ -756,7 +758,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
           ci -= 1
         }
         lw.at(obj.loc)
-        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven)
+        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven && !has_carray_idx)
         if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
           lw.frozen_check(h, 7, obj.loc)
         }
@@ -912,6 +914,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         b.assign(b.pl(i_loc), b.rv_use(i_val))
         step_kind: Array(Int) = []
         step_val: Array(Int) = []
+        has_carray_idx = false
         ft_cur = elem_ty
         ci = chain.size - 1
         while ci >= 0 {
@@ -924,6 +927,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
             step_kind.push(0)
             step_val.push(fidx)
           } else if ix_e = fe.right {
+            has_carray_idx = true
             k_op = lw.lower_index(ix_e)
             if lw.failed() {
               return
@@ -941,7 +945,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
           ci -= 1
         }
         lw.at(obj.loc)
-        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven)
+        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven && !has_carray_idx)
         if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
           lw.frozen_check(h, 7, obj.loc)
         }

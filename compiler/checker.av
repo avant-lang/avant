@@ -1221,9 +1221,6 @@ pub class Checker {
       }
       saved_facts = self.facts.fact_var.size
       if cond = stmt.cond {
-        push_loop_facts(cond, stmt.then_body)
-      }
-      if cond = stmt.cond {
         ct = check_expr(cond)
         if !ct.is_bool() {
           fail(cond.loc, "if condition must be Bool, got ${ct.show()}")
@@ -1364,9 +1361,6 @@ pub class Checker {
       region_kills = self.facts.kill_cont.size
       saved_facts = self.facts.fact_var.size
       if cond = stmt.cond {
-        push_loop_facts(cond, stmt.body)
-      }
-      if cond = stmt.cond {
         ct = check_expr(cond)
         if !ct.is_bool() {
           fail(cond.loc, "while condition must be Bool, got ${ct.show()}")
@@ -1377,6 +1371,7 @@ pub class Checker {
       saved_gpos = self.facts.gpos_var.size
       saved_gne = self.facts.gne_var.size
       if cond = stmt.cond {
+        push_loop_facts(cond, stmt.body)
         push_guard_facts(cond)
       }
       cap_kill_assigned_in(stmt.body)
@@ -1972,7 +1967,7 @@ pub class Checker {
       if refuse_const_write(target) {
         return
       }
-      if target.kind == ex_name {
+      if target.kind == ex_name && !target.implicit_field {
         if target.ident == "self" {
           fail(stmt.loc, "cannot assign to self")
           return
@@ -2208,7 +2203,7 @@ pub class Checker {
       if refuse_const_write(target) {
         return
       }
-      if target.kind == ex_name {
+      if target.kind == ex_name && !target.implicit_field {
         if target.ident == "self" {
           fail(stmt.loc, "cannot assign to self")
           return
@@ -2290,7 +2285,7 @@ pub class Checker {
       if binop == tk_percent || shift_op(binop) || bitwise_op(binop) {
         stmt.proven = opx.proven
       }
-      if target.kind == ex_name {
+      if target.kind == ex_name && !target.implicit_field {
         if value.kind == ex_int {
           if stmt.op == tk_plus_eq {
             s = fact_any_slack(target.ident)
@@ -3734,39 +3729,42 @@ pub class Checker {
     t_int()
   }
 
-  pub fn check_index(expr: Expr): Ty {
-    if arr = expr.left, ix = expr.right {
-      if arr.kind == ex_name && !arr.implicit_field {
-        cont = arr.ident
-        if ix.kind == ex_name {
-          fi = fact_best(ix.ident, cont)
-          if fi >= 0 {
-            expr.proven = true
-            log_use(fi, expr)
-          }
-        } else if ix.kind == ex_binary {
-          if ix.op == tk_plus {
-            if il = ix.left, ir = ix.right {
-              if il.kind == ex_name && lit_small(ir) {
-                fi = fact_best(il.ident, cont)
-                if fi >= 0 && ir.int_bits <= self.facts.fact_slack[fi].to_u64() {
-                  expr.proven = true
-                  ix.proven = true
-                  log_use(fi, expr)
-                }
+  pub fn prove_index(expr: Expr, arr: Expr, ix: Expr) {
+    if arr.kind == ex_name && !arr.implicit_field {
+      cont = arr.ident
+      if ix.kind == ex_name && !ix.implicit_field {
+        fi = fact_best(ix.ident, cont)
+        if fi >= 0 {
+          expr.proven = true
+          log_use(fi, expr)
+        }
+      } else if ix.kind == ex_binary {
+        if ix.op == tk_plus {
+          if il = ix.left, ir = ix.right {
+            if il.kind == ex_name && !il.implicit_field && lit_small(ir) {
+              fi = fact_best(il.ident, cont)
+              if fi >= 0 && ir.int_bits <= self.facts.fact_slack[fi].to_u64() {
+                expr.proven = true
+                ix.proven = true
+                log_use(fi, expr)
               }
-              if ir.kind == ex_name && lit_small(il) {
-                fi = fact_best(ir.ident, cont)
-                if fi >= 0 && il.int_bits <= self.facts.fact_slack[fi].to_u64() {
-                  expr.proven = true
-                  ix.proven = true
-                  log_use(fi, expr)
-                }
+            }
+            if ir.kind == ex_name && !ir.implicit_field && lit_small(il) {
+              fi = fact_best(ir.ident, cont)
+              if fi >= 0 && il.int_bits <= self.facts.fact_slack[fi].to_u64() {
+                expr.proven = true
+                ix.proven = true
+                log_use(fi, expr)
               }
             }
           }
         }
       }
+    }
+  }
+
+  pub fn check_index(expr: Expr): Ty {
+    if arr = expr.left, ix = expr.right {
       // `i + k` or `i - k` (k a literal) needs no overflow check of its
       // own where the index is bounds-checked: a wrapped sum is out of
       // bounds and that check stops it. A Hash key and a user `[]`'s
@@ -3811,6 +3809,7 @@ pub class Checker {
         if !got.is_int() {
           fail(ix.loc, "index must be Int, got ${got.show()}")
         }
+        prove_index(expr, arr, ix)
         return t_int()
       }
       if container.is_set() {
@@ -3837,6 +3836,7 @@ pub class Checker {
         if !got.is_int() {
           fail(ix.loc, "array index must be Int, got ${got.show()}")
         }
+        prove_index(expr, arr, ix)
         if e = container.inner {
           return e
         }
@@ -5307,7 +5307,17 @@ pub class Checker {
       }
       if op == tk_amp_amp {
         left = check_expr(l)
+        saved_f = self.facts.fact_var.size
+        saved_gcap = self.facts.gcap_var.size
+        saved_gnn = self.facts.gnn_var.size
+        saved_gpos = self.facts.gpos_var.size
+        saved_gne = self.facts.gne_var.size
+        empty_body: Array(Stmt) = []
+        push_loop_facts(l, empty_body)
+        push_guard_facts(l)
         right = check_expr(r)
+        pop_loop_facts(saved_f)
+        pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
         if left.is_bool() && right.is_bool() {
           return t_bool()
         }
@@ -5514,13 +5524,13 @@ pub class Checker {
     if left.is_integer() && right.is_integer() {
       if left.same_as(right) {
         if op == tk_plus {
-          if l.kind == ex_name && r.kind == ex_int {
+          if l.kind == ex_name && !l.implicit_field && r.kind == ex_int {
             s = fact_any_slack(l.ident)
             if s >= 0 && r.int_bits <= s.to_u64() + 1 {
               expr.proven = true
             }
           }
-          if r.kind == ex_name && l.kind == ex_int {
+          if r.kind == ex_name && !r.implicit_field && l.kind == ex_int {
             s = fact_any_slack(r.ident)
             if s >= 0 && l.int_bits <= s.to_u64() + 1 {
               expr.proven = true
@@ -5528,7 +5538,7 @@ pub class Checker {
           }
         }
         // As for `x -= k`: a signed x only.
-        if op == tk_minus && !left.is_unsigned() && l.kind == ex_name && r.kind == ex_int && (fact_any_slack(l.ident) >= 0 || nn_has(l.ident)) {
+        if op == tk_minus && !left.is_unsigned() && l.kind == ex_name && !l.implicit_field && r.kind == ex_int && (fact_any_slack(l.ident) >= 0 || nn_has(l.ident)) {
           expr.proven = true
         }
         if (op == tk_plus || op == tk_star || op == tk_minus) && arith_proven(op, l, r, left) {

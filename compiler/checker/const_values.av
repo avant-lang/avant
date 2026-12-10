@@ -1012,12 +1012,51 @@ pub fn (checker_self: Checker) const_owner_of(fnn: Function): Ty? {
 // Each value reads only values computed before it: the constants its
 // expression reads, and those the functions it calls read, at any depth
 // (a constructor's initialize and its fields' defaults included).
+fn const_collect_implicit_methods(t: Ty, all: Array(Function), callees: Array(String), mseen: Set(String)) {
+  k = canon_ty_key(t)
+  if !mseen.add(k) {
+    return
+  }
+  if t.is_class() || t.is_struct() {
+    for g2 in all {
+      if (g2.name == "hash" || g2.name == "equals" || g2.name == "compare") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+        callees.push(g2.emit_name)
+      }
+    }
+    for f in t.fields {
+      const_collect_implicit_methods(f.ty, all, callees, mseen)
+    }
+  }
+  if e = t.inner {
+    const_collect_implicit_methods(e, all, callees, mseen)
+  }
+  if kt = t.key {
+    const_collect_implicit_methods(kt, all, callees, mseen)
+  }
+  if vt = t.val {
+    const_collect_implicit_methods(vt, all, callees, mseen)
+  }
+  for m in t.members {
+    const_collect_implicit_methods(m, all, callees, mseen)
+  }
+  if t.is_adt() {
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          const_collect_implicit_methods(pt, all, callees, mseen)
+        }
+      }
+    }
+  }
+}
+
 pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: Hash(String, Int)) {
   for d in checker_self.program.startup_consts {
     if f = d.init {
       todo: Array(Function) = []
       via: Array(String) = []
       seen = Set(String).new()
+      mseen = Set(String).new()
       todo.push(f)
       via.push("")
       i = 0
@@ -1049,6 +1088,23 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
           callees: Array(String) = []
           if e.resolved.size > 0 && e.kind != ex_const_ref {
             callees.push(e.resolved)
+          }
+          if e.kind == ex_hash_lit {
+            if ht = e.ty {
+              const_collect_implicit_methods(ht, all, callees, mseen)
+            }
+          } else if e.kind == ex_index {
+            if l = e.left, lt = l.ty, lt.is_hash() {
+              const_collect_implicit_methods(lt, all, callees, mseen)
+            }
+          } else if e.kind == ex_call && e.resolved.size == 0 {
+            if rec = e.receiver, rt = rec.ty, rt.is_hash() || rt.is_array() {
+              const_collect_implicit_methods(rt, all, callees, mseen)
+            }
+          } else if e.kind == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
+            if l = e.left, lt = l.ty {
+              const_collect_implicit_methods(lt, all, callees, mseen)
+            }
           }
           if e.kind == ex_call && e.callee == "new" {
             if t = e.ty, t.is_class() || t.is_struct() {

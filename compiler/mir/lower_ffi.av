@@ -1114,7 +1114,35 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
   if arr = e.left, ix = e.right, at = arr.ty {
     if at.is_carray() {
       // A C array field: its place (through the pointer, NULL
-      // checked), the index checked against N.
+      // checked), the index checked against N. When rooted in an Array
+      // element, evaluate the index before place_of(arr) so mutations in
+      // ix cannot invalidate the Array's bounds check, freeze check, or
+      // backing buffer pointer.
+      if mir_field_in_element(arr) {
+        saved_sc = lw.lw_task.store_check
+        saved_hr = lw.lw_task.hold_req
+        lw.lw_task.store_check = false
+        lw.lw_task.hold_req = false
+        i0 = lw.lower_index(ix)
+        if lw.failed() {
+          lw.lw_task.store_check = saved_sc
+          lw.lw_task.hold_req = saved_hr
+          return b.pl(0)
+        }
+        lw.at(e.loc)
+        k0 = b.temp(mt_int)
+        b.assign(b.pl(k0), b.rv_use(i0))
+        b.check_bounds(b.copy_local(k0), b.c_i64(at.count))
+        lw.lw_task.store_check = saved_sc
+        lw.lw_task.hold_req = saved_hr
+        lw.lw_task.recheck_bounds = true
+        p = lw.place_of(arr)
+        lw.lw_task.recheck_bounds = false
+        if lw.failed() {
+          return b.pl(0)
+        }
+        return b.index(p, b.copy_local(k0))
+      }
       p = lw.place_of(arr)
       if lw.failed() {
         return b.pl(0)

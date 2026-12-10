@@ -96,7 +96,7 @@ void gc_finalizers_young_sweep(void) {
         *pp = f->next;
         f->obj = NULL;
         f->next = gc_fin_pending;
-        gc_fin_pending = f;
+        __atomic_store_n(&gc_fin_pending, f, __ATOMIC_RELEASE);
       }
     } else {
       pp = &f->next;
@@ -117,7 +117,7 @@ static void gc_finalizers_full_sweep(void) {
       *pp = f->next;
       f->obj = NULL;
       f->next = gc_fin_pending;
-      gc_fin_pending = f;
+      __atomic_store_n(&gc_fin_pending, f, __ATOMIC_RELEASE);
     } else {
       pp = &f->next;
     }
@@ -145,7 +145,7 @@ static int32_t gc_fin_call_trampoline(void *code, void *env) {
 }
 
 int gc_finalizers_has_pending(void) {
-  return __atomic_load_n(&gc_fin_pending, __ATOMIC_RELAXED) != NULL;
+  return __atomic_load_n(&gc_fin_pending, __ATOMIC_ACQUIRE) != NULL;
 }
 
 void gc_finalizers_run_pending(void) {
@@ -157,7 +157,7 @@ void gc_finalizers_run_pending(void) {
       pthread_mutex_unlock(&gc_fin_mu);
       return;
     }
-    gc_fin_pending = f->next;
+    __atomic_store_n(&gc_fin_pending, f->next, __ATOMIC_RELEASE);
     f->next = gc_fin_running;
     gc_fin_running = f;
     pthread_mutex_unlock(&gc_fin_mu);

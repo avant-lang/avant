@@ -108,10 +108,12 @@ char *avant_sys_read_line(avant_int handle) {
   if (handle == -1) {
     /* A prompt printed without a newline shows before the program waits
      * for its answer, when a person is reading stdout. */
-    if (g_out_tty < 0) {
-      g_out_tty = isatty(STDOUT_FILENO) ? 1 : 0;
+    int tty = __atomic_load_n(&g_out_tty, __ATOMIC_RELAXED);
+    if (tty < 0) {
+      tty = isatty(STDOUT_FILENO) ? 1 : 0;
+      __atomic_store_n(&g_out_tty, tty, __ATOMIC_RELAXED);
     }
-    if (g_out_tty) {
+    if (tty) {
       fflush(stdout);
     }
   }
@@ -319,7 +321,7 @@ avant_int avant_sys_append(const char *path, const char *body) {
   FILE *f;
   size_t n;
   if (!body) {
-    body = "";
+    body = AVANT_STR_EMPTY;
   }
   n = avant_str_n(body);
   if (n > (size_t)AVANT_SIZE_MAX) {

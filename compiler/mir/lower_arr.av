@@ -1391,6 +1391,8 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
   lw.lw_task.store_check = false
   want_hold = lw.lw_task.hold_req
   lw.lw_task.hold_req = false
+  recheck = lw.lw_task.recheck_bounds
+  lw.lw_task.recheck_bounds = false
   if arr = e.left, ix = e.right {
     aty = lw.ety(arr)
     i = lw.snap(lw.lower_index(ix), arr)
@@ -1405,16 +1407,17 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
         lw.lw_task.hold_arr = h
       }
     }
+    prov = e.proven && !recheck
     // (The checked mode tests the freeze where nothing can freeze, too:
     // frozen_check's verdict check.)
     if store && (lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays) {
       if at = arr.ty, at.is_array() {
-        lw.seq_bounds(h, i, e.proven)
+        lw.seq_bounds(h, i, prov)
         lw.frozen_check(h, mir_frozen_store(), e.loc)
         return lw.seq_elem(h, aty, i)
       }
     }
-    return lw.seq_place(h, aty, i, e.proven)
+    return lw.seq_place(h, aty, i, prov)
   }
   lw.refuse(e.loc, "this index")
   b.pl(0)
