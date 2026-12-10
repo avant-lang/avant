@@ -220,9 +220,14 @@ pub fn (lw: MirLower) each_array_capture(e: Expr, c: Int, base: Int, freeze: Boo
     t = e.cap_tys[i]
     if mir_freezes(t) {
       lw.at(e.loc)
-      v = lw.tmp(ts.layouts[l].fields[base + i], b.rv_use(b.copy(b.field(b.deref(b.pl(c)), base + i))))
+      ft = ts.layouts[l].fields[base + i]
+      v = lw.tmp(ft, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), base + i))))
       if freeze {
-        lw.freeze_array(v, t, e.loc)
+        vh = lw.hold(v, ft)
+        lw.freeze_array(b.copy_local(vh), t, e.loc)
+        if mir_collection_has_nested_composite(t) {
+          lw.freeze_collection_composites(b.copy_local(vh), t, e.loc, Set(String).new())
+        }
       } else {
         lw.thaw_array(v, t, e.loc)
       }

@@ -823,7 +823,7 @@ static void child_redirect(const char *file, int fd_a, int fd_b, int errfd) {
       child_fail(errfd, 1);
     }
   }
-  if (fd > STDERR_FILENO) {
+  if (fd != fd_a && fd != fd_b) {
     close(fd);
   }
 }
@@ -833,10 +833,14 @@ static void child_redirect(const char *file, int fd_a, int fd_b, int errfd) {
  * group, /dev/null stdin, and default signal dispositions, so the runner
  * can stop the whole job and a job never reads the terminal. */
 static void child_stdin_null(void) {
-  int devnull = open("/dev/null", O_RDONLY);
+  int devnull;
+  do {
+    devnull = open("/dev/null", O_RDONLY);
+  } while (devnull < 0 && errno == EINTR);
   if (devnull >= 0) {
-    dup2(devnull, STDIN_FILENO);
-    if (devnull > STDERR_FILENO) {
+    while (dup2(devnull, STDIN_FILENO) < 0 && errno == EINTR) {
+    }
+    if (devnull != STDIN_FILENO) {
       close(devnull);
     }
   }
@@ -848,6 +852,14 @@ static void child_stdin_null(void) {
  * input as a source file. */
 static void child_exec(const char *path, char **argv, char **envp, const char *out_path, const char *err_path, int job, int no_stdin,
                        int errfd) {
+  if (errfd >= 0 && errfd <= STDERR_FILENO) {
+    int nf = fcntl(errfd, F_DUPFD_CLOEXEC, 3);
+    if (nf < 0) {
+      child_fail(errfd, 1);
+    }
+    close(errfd);
+    errfd = nf;
+  }
   if (job) {
     setpgid(0, 0);
     signal(SIGINT, SIG_DFL);

@@ -462,13 +462,12 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       }
       pos = 0
     }
-    // Read chunk-size line ending in CRLF.
+    // Read chunk-size line ending in CRLF (zero-copy Buf indexing).
     eol = -1
     scan = pos
     while true {
-      cur = raw.to_bytes()
-      while scan + 1 < cur.size {
-        if cur[scan] == 13 && cur[scan + 1] == 10 {
+      while scan + 1 < raw.size {
+        if raw[scan] == 13 && raw[scan + 1] == 10 {
           eol = scan
           break
         }
@@ -477,7 +476,7 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       if eol >= 0 {
         break
       }
-      if cur.size - pos > 8192 {
+      if raw.size - pos > 8192 {
         return TlsError { msg: "malformed chunked encoding: chunk size line too long" }
       }
       if total_wire >= wire_cap {
@@ -498,20 +497,19 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
     }
     pos = eol + 2
     if chunk_len == 0 {
-      // Read trailer section / final CRLF.
+      // Read trailer section / final CRLF (zero-copy Buf indexing).
       tscan = pos
       while true {
-        cur2 = raw.to_bytes()
-        if pos + 2 <= cur2.size && cur2[pos] == 13 && cur2[pos + 1] == 10 {
+        if pos + 2 <= raw.size && raw[pos] == 13 && raw[pos + 1] == 10 {
           return out.to_bytes()
         }
-        while tscan + 3 < cur2.size {
-          if cur2[tscan] == 13 && cur2[tscan + 1] == 10 && cur2[tscan + 2] == 13 && cur2[tscan + 3] == 10 {
+        while tscan + 3 < raw.size {
+          if raw[tscan] == 13 && raw[tscan + 1] == 10 && raw[tscan + 2] == 13 && raw[tscan + 3] == 10 {
             return out.to_bytes()
           }
           tscan += 1
         }
-        if cur2.size - pos > 65536 || total_wire >= wire_cap {
+        if raw.size - pos > 65536 || total_wire >= wire_cap {
           return TlsError { msg: "chunked trailers exceed maximum size" }
         }
         n = conn.read_into(raw, 4096)?
@@ -592,12 +590,17 @@ fn has_crlf(s: String): Bool {
   s.contains("\r") || s.contains("\n")
 }
 
-fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
+fn parse_url(url: String, default_port: Int, expected_scheme: String = ""): ParsedUrl | TlsError {
   if has_ctl_token(url) {
     return TlsError { msg: "invalid control character or whitespace in URL" }
   }
   rest = url
-  if rest.starts_with("https://") {
+  if expected_scheme.size > 0 {
+    if !rest.starts_with(expected_scheme) {
+      return TlsError { msg: "unsupported URL scheme: ${url}" }
+    }
+    rest = rest[expected_scheme.size..]
+  } else if rest.starts_with("https://") {
     rest = rest[8..]
   } else if rest.starts_with("wss://") {
     rest = rest[6..]
@@ -612,6 +615,9 @@ fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
   qmark = rest.index_of("?") ?? rest.size
   split_at = if qmark < slash { qmark } else { slash }
   authority = rest[..split_at]
+  if authority.contains("@") {
+    return TlsError { msg: "userinfo (@) is not supported in URL: ${url}" }
+  }
   path = if split_at >= rest.size {
     "/"
   } else if rest.bytes[split_at] == 63 {
@@ -653,6 +659,17 @@ fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
   ParsedUrl { host: host, port: port, path: path }
 }
 
+fn find_header_end_buf(buf: Buf, start: Int): Int? {
+  i = if start > 0 { start } else { 0 }
+  while i + 3 < buf.size {
+    if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+      return i
+    }
+    i += 1
+  }
+  nil
+}
+
 fn find_header_end_from(data: Bytes, start: Int): Int? {
   i = if start > 0 { start } else { 0 }
   while i + 3 < data.size {
@@ -677,7 +694,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       return TlsError { msg: "invalid HTTP header: ${k}" }
     }
   }
-  u = parse_url(url, 443)?
+  u = parse_url(url, 443, "https://")?
   conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
   defer conn.close()
   if timeout_ms > 0 {
@@ -721,15 +738,14 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     hend = -1
     scan_from = 0
     while true {
-      cur = rbuf.to_bytes()
-      if idx = find_header_end_from(cur, scan_from) {
+      if idx = find_header_end_buf(rbuf, scan_from) {
         hend = idx
         break
       }
-      if cur.size >= 65536 || total_head_bytes + cur.size >= 65536 {
+      if rbuf.size >= 65536 || total_head_bytes + rbuf.size >= 65536 {
         return TlsError { msg: "HTTPS response headers exceed maximum size" }
       }
-      scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
+      scan_from = if rbuf.size >= 3 { rbuf.size - 3 } else { 0 }
       n = conn.read_into(rbuf, 4096)?
       if n == 0 {
         return TlsError { msg: "incomplete HTTP response" }
@@ -912,12 +928,11 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
     if n == 0 {
       break
     }
-    cur = buf.to_bytes()
-    if idx = find_header_end_from(cur, scan_from) {
+    if idx = find_header_end_buf(buf, scan_from) {
       hend = idx
       break
     }
-    scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
+    scan_from = if buf.size >= 3 { buf.size - 3 } else { 0 }
   }
   if hend < 0 {
     return TlsError { msg: "incomplete HTTP request" }
@@ -1273,19 +1288,19 @@ fn read_upgrade_headers(conn: Conn): (String, Bytes) | TlsError {
     if n == 0 {
       break
     }
-    cur = buf.to_bytes()
-    if hend = find_header_end_from(cur, scan_from) {
+    if hend = find_header_end_buf(buf, scan_from) {
+      cur = buf.to_bytes()
       head = String.from_utf8(cur[..hend]) ?? ""
       rest = if hend + 4 < cur.size { cur[(hend + 4)..] } else { "".bytes }
       return (head, rest)
     }
-    scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
+    scan_from = if buf.size >= 3 { buf.size - 3 } else { 0 }
   }
   TlsError { msg: "incomplete websocket upgrade headers" }
 }
 
 pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): WssConn | TlsError {
-  u = parse_url(url, 443)?
+  u = parse_url(url, 443, "wss://")?
   conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
   key = random.bytes(16).to_base64()
   expected_accept = ssl_rt.avant_ssl_ws_accept_key(key)

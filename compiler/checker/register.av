@@ -401,14 +401,15 @@ pub fn (checker_self: Checker) check: Program {
   // initialize (checker/spawn.av).
   checker_self.clear_poison()
   checker_self.check_const_class_decls(fns)
+  // A fn value that crossed a thread boundary captures only shareable,
+  // non-reassigned values (checker/spawn.av). Run before check_handle_classes
+  // so handle classes captured inside shared lambdas are also checked.
+  checker_self.clear_poison()
+  checker_self.check_shared_fns(fns)
   // A class that crossed a task as a handle keeps its fields
   // (checker/spawn.av).
   checker_self.clear_poison()
   checker_self.check_handle_classes(fns)
-  // A fn value that crossed a thread boundary captures only shareable,
-  // non-reassigned values (checker/spawn.av).
-  checker_self.clear_poison()
-  checker_self.check_shared_fns(fns)
   // A method that changes its receiver, called on a block parameter that
   // is a copy (checker/places.av).
   checker_self.clear_poison()

@@ -315,7 +315,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
       if fnn.name == "initialize" {
         in_init = "${om}.${fnn.owner}"
       }
-      if cty = checker_self.resolver.get_named_in(om, fnn.owner), cty.is_class() && cty.is_const {
+      if cty = checker_self.resolver.get_named_for(om, fnn.owner), cty.is_class() && cty.is_const {
         owner_const = cty
       }
     }
@@ -646,7 +646,7 @@ pub fn local_fn_escapes(body: Array(Stmt), name: String): Bool {
   for st in body {
     if st.kind == st_assign {
       if t = st.target, t.kind == ex_name && t.ident == name {
-        if v = st.value, v.kind != ex_lambda && local_fn_escapes_expr(v, name) {
+        if v = st.value, local_fn_escapes_expr(v, name) {
           return true
         }
         continue
@@ -915,21 +915,25 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
   for fnn in all {
     // An initialize sets its own object's fields: "MODULE.Class".
     in_init = ""
-    if fnn.name == "initialize" && fnn.owner.size > 0 {
+    owner_ty: Ty? = nil
+    if fnn.owner.size > 0 {
       om = fnn.owner_mod
       if om.size == 0 {
         om = fnn.mod_name
       }
-      in_init = "${om}.${fnn.owner}"
+      if fnn.name == "initialize" {
+        in_init = "${om}.${fnn.owner}"
+      }
+      owner_ty = checker_self.resolver.get_named_for(om, fnn.owner)
     }
-    checker_self.handle_stores(fnn.body, in_init)
+    checker_self.handle_stores(fnn.body, in_init, owner_ty)
     if checker_self.has_err() {
       return
     }
   }
 }
 
-pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String) {
+pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String, owner_ty: Ty?) {
   for st in body {
     if checker_self.has_err() {
       return
@@ -945,46 +949,56 @@ pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String)
             }
           }
         }
+      } else if t = st.target, t.kind == ex_name && t.implicit_field {
+        if ot = owner_ty {
+          for i, ht in checker_self.handle_tys {
+            if ot.is_class() && ot.name == ht.name && ot.mod_name == ht.mod_name && in_init != "${ht.mod_name}.${ht.name}" {
+              at = checker_self.handle_at[i]
+              checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields in initialize, or keep the changing value in one of its Mutexes")
+              return
+            }
+          }
+        }
       }
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.handle_stores_expr(x, in_init)
+        checker_self.handle_stores_expr(x, in_init, owner_ty)
       }
     }
-    checker_self.handle_stores(st.pre, in_init)
-    checker_self.handle_stores(st.then_body, in_init)
-    checker_self.handle_stores(st.else_body, in_init)
-    checker_self.handle_stores(st.body, in_init)
+    checker_self.handle_stores(st.pre, in_init, owner_ty)
+    checker_self.handle_stores(st.then_body, in_init, owner_ty)
+    checker_self.handle_stores(st.else_body, in_init, owner_ty)
+    checker_self.handle_stores(st.body, in_init, owner_ty)
   }
 }
 
-pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String) {
+pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, owner_ty: Ty?) {
   if b = e.block {
     nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
-    checker_self.handle_stores(b.body, nested_init)
+    checker_self.handle_stores(b.body, nested_init, owner_ty)
   }
   for cs in e.cases {
-    checker_self.handle_stores(cs.body, in_init)
+    checker_self.handle_stores(cs.body, in_init, owner_ty)
   }
-  checker_self.handle_stores(e.else_body, in_init)
+  checker_self.handle_stores(e.else_body, in_init, owner_ty)
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
     if y = x {
-      checker_self.handle_stores_expr(y, in_init)
+      checker_self.handle_stores_expr(y, in_init, owner_ty)
     }
   }
   for a in e.args {
-    checker_self.handle_stores_expr(a, in_init)
+    checker_self.handle_stores_expr(a, in_init, owner_ty)
   }
   for a2 in e.elems {
-    checker_self.handle_stores_expr(a2, in_init)
+    checker_self.handle_stores_expr(a2, in_init, owner_ty)
   }
   for a3 in e.field_exprs {
-    checker_self.handle_stores_expr(a3, in_init)
+    checker_self.handle_stores_expr(a3, in_init, owner_ty)
   }
   for part in e.parts {
     if pe = part.expr {
-      checker_self.handle_stores_expr(pe, in_init)
+      checker_self.handle_stores_expr(pe, in_init, owner_ty)
     }
   }
 }

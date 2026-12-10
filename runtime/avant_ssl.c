@@ -557,6 +557,7 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
     return 0;
   }
   avant_pin((void *)data);
+  avant_task_run_give();
   avant_gc_native_begin();
   size_t sent = 0;
   int failed = 0;
@@ -595,6 +596,7 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
     sent += (size_t)w;
   }
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin((void *)data);
   if (failed) {
     g_ssl_status = -1;
@@ -624,6 +626,7 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
     g_ssl_status = -1;
     return avant_str_empty();
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   ssize_t got = 0;
   if (c->is_tls) {
@@ -660,6 +663,7 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
     }
   }
   avant_gc_native_end();
+  avant_task_run_take();
   if (g_ssl_status != 0 || got <= 0) {
     if (buf != stack_buf) {
       free(buf);
@@ -700,6 +704,7 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
     return -1;
   }
   avant_pin(dst);
+  avant_task_run_give();
   avant_gc_native_begin();
   ssize_t got = 0;
   if (c->is_tls) {
@@ -736,6 +741,7 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
     }
   }
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin(dst);
   if (g_ssl_status != 0) {
     return -1;

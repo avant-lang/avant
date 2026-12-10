@@ -727,6 +727,47 @@ pub fn const_self_rooted(e: Expr, recv: String): Bool {
   false
 }
 
+// Walks an ex_field / inline-array ex_index chain and returns the first
+// ancestor expression whose type is a class in `cls`, or nil. If the root
+// is an implicit field of `owner_ty` (which is in `cls`), returns `cur`.
+fn startup_const_class_owner(e: Expr, owner_ty: Ty?, cls: Array(Ty)): Expr? {
+  cur = e
+  while true {
+    if cur.kind == ex_field {
+      if obj = cur.object {
+        if ot = obj.ty, ot.is_class() {
+          for c in cls {
+            if ot.name == c.name && ot.mod_name == c.mod_name {
+              return obj
+            }
+          }
+        }
+        cur = obj
+        continue
+      }
+      return nil
+    }
+    if cur.kind == ex_index {
+      if l = cur.left, lt = l.ty, lt.is_carray() {
+        cur = l
+        continue
+      }
+      return nil
+    }
+    if cur.kind == ex_name && cur.implicit_field {
+      if ot = owner_ty, ot.is_class() {
+        for c in cls {
+          if ot.name == c.name && ot.mod_name == c.mod_name {
+            return cur
+          }
+        }
+      }
+    }
+    break
+  }
+  nil
+}
+
 // A class a constant holds keeps its fields once made: no field of it
 // is assigned outside its initialize, anywhere.
 pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
@@ -746,6 +787,10 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
   if cls.size == 0 {
     return
   }
+  rw = ReceiverWrites.new()
+  for fnn in all {
+    rw.add(fnn)
+  }
   for fnn in all {
     in_init = ""
     if fnn.name == "initialize" && fnn.owner.size > 0 {
@@ -755,35 +800,115 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
       }
       in_init = "${om}.${fnn.owner}"
     }
-    stmts: Array(Stmt) = []
-    exprs: Array(Expr) = []
-    const_flat(fnn.body, stmts, exprs)
-    for st in stmts {
-      if st.kind != st_assign {
-        continue
-      }
-      if t = st.target {
-        ot: Ty? = nil
-        self_store = false
-        if t.kind == ex_field {
-          if obj = t.object {
-            ot = obj.ty
-            self_store = obj.kind == ex_name && obj.ident == "self"
-          }
-        } else if t.kind == ex_name && t.implicit_field {
-          ot = checker_self.const_owner_of(fnn)
-          self_store = true
-        }
-        if o = ot, o.is_class() {
-          for i, c in cls {
-            if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
-              checker_self.clear_poison()
-              checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: its field ${t.ident} is assigned at ${t.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
-              return
+    owner_ty = checker_self.const_owner_of(fnn)
+    checker_self.startup_const_stores(fnn.body, in_init, owner_ty, cls, owners, rw)
+    if checker_self.has_err() {
+      return
+    }
+  }
+}
+
+pub fn (checker_self: Checker) startup_const_stores(body: Array(Stmt), in_init: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
+  for st in body {
+    if checker_self.has_err() {
+      return
+    }
+    if st.kind == st_assign {
+      if t = st.target, t.kind == ex_field || (t.kind == ex_name && t.implicit_field) || (t.kind == ex_index && (if l = t.left, lt = l.ty { lt.is_carray() } else { false })) {
+        if obj = startup_const_class_owner(t, owner_ty, cls) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
+          if o = ot_opt, o.is_class() {
+            self_store = obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            for i, c in cls {
+              if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
+                fname = if t.kind == ex_field || t.kind == ex_name { t.ident } else { "element" }
+                checker_self.clear_poison()
+                checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: its field ${fname} is assigned at ${t.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
+                return
+              }
             }
           }
         }
       }
+    }
+    for e in [st.expr, st.cond, st.target, st.value] {
+      if x = e {
+        checker_self.startup_const_stores_expr(x, in_init, owner_ty, cls, owners, rw)
+      }
+    }
+    checker_self.startup_const_stores(st.pre, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.then_body, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.else_body, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.body, in_init, owner_ty, cls, owners, rw)
+  }
+}
+
+pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
+  if e.kind == ex_call && e.resolved.size > 0 {
+    if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        if obj = startup_const_class_owner(rec, owner_ty, cls) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
+          if o = ot_opt, o.is_class() {
+            self_store = obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            for i, c in cls {
+              if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
+                rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+                checker_self.clear_poison()
+                checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: mutating method ${e.callee} is called on field ${rname} at ${e.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
+                return
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.resolved.size > 0 {
+    if rec = e.object, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
+      if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
+        if obj = startup_const_class_owner(rec, owner_ty, cls) {
+          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
+          if o = ot_opt, o.is_class() {
+            self_store = obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            for i, c in cls {
+              if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
+                rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+                checker_self.clear_poison()
+                checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: mutating method ${e.ident} is called on field ${rname} at ${e.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
+                return
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if b = e.block {
+    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
+    checker_self.startup_const_stores(b.body, nested_init, owner_ty, cls, owners, rw)
+  }
+  for cs in e.cases {
+    checker_self.startup_const_stores(cs.body, in_init, owner_ty, cls, owners, rw)
+  }
+  checker_self.startup_const_stores(e.else_body, in_init, owner_ty, cls, owners, rw)
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+    if y = x {
+      checker_self.startup_const_stores_expr(y, in_init, owner_ty, cls, owners, rw)
+    }
+  }
+  for a in e.args {
+    checker_self.startup_const_stores_expr(a, in_init, owner_ty, cls, owners, rw)
+  }
+  for a2 in e.elems {
+    checker_self.startup_const_stores_expr(a2, in_init, owner_ty, cls, owners, rw)
+  }
+  for a3 in e.field_exprs {
+    checker_self.startup_const_stores_expr(a3, in_init, owner_ty, cls, owners, rw)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.startup_const_stores_expr(pe, in_init, owner_ty, cls, owners, rw)
     }
   }
 }
@@ -792,12 +917,11 @@ pub fn (checker_self: Checker) const_owner_of(fnn: Function): Ty? {
   if fnn.owner.size == 0 {
     return nil
   }
-  if fnn.owner_mod.size > 0 {
-    if o = checker_self.resolver.get_named_in(fnn.owner_mod, fnn.owner) {
-      return o
-    }
+  om = fnn.owner_mod
+  if om.size == 0 {
+    om = fnn.mod_name
   }
-  checker_self.resolver.get_named(fnn.owner)
+  checker_self.resolver.get_named_for(om, fnn.owner)
 }
 
 // Each value reads only values computed before it: the constants its

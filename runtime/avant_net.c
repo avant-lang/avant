@@ -553,6 +553,7 @@ int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
     return 0;
   }
   avant_pin((void *)data);
+  avant_task_run_give();
   avant_gc_native_begin();
   size_t sent = 0;
   int failed = 0;
@@ -570,6 +571,7 @@ int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
     sent += (size_t)w;
   }
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin((void *)data);
   if (failed) {
     net_set_errno("write", saved);
@@ -600,6 +602,7 @@ char *avant_net_read_bytes(void *conn_ptr, int64_t max_n) {
     g_net_status = -1;
     return avant_str_empty();
   }
+  avant_task_run_give();
   avant_gc_native_begin();
   ssize_t got;
   do {
@@ -607,6 +610,7 @@ char *avant_net_read_bytes(void *conn_ptr, int64_t max_n) {
   } while (got < 0 && errno == EINTR);
   int saved = errno;
   avant_gc_native_end();
+  avant_task_run_take();
   if (got < 0) {
     if (buf != stack_buf) {
       free(buf);
@@ -655,6 +659,7 @@ int64_t avant_net_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
     return -1;
   }
   avant_pin(dst);
+  avant_task_run_give();
   avant_gc_native_begin();
   ssize_t got;
   do {
@@ -662,6 +667,7 @@ int64_t avant_net_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
   } while (got < 0 && errno == EINTR);
   int saved = errno;
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin(dst);
   if (got < 0) {
     net_set_errno("read_into", saved);

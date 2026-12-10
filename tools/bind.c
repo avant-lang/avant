@@ -1305,7 +1305,15 @@ static void decide_rec(Bind *b, RecInfo *rec) {
     return;
   }
   for (int i = 0; i < b->nrecs; i++) {
-    if (&b->recs[i] != rec && b->recs[i].accepted && strcmp(b->recs[i].avant, rec->avant) == 0) {
+    if (&b->recs[i] != rec && b->recs[i].avant[0] && strcmp(b->recs[i].avant, rec->avant) == 0) {
+      if (b->recs[i].accepted) {
+        skip_rec(rec, "record name collides with another record; skipped");
+        rec->avant[0] = 0;
+        return;
+      }
+      /* Another non-accepted/incomplete record shares this CamelCase name:
+       * clear both so pointers to the two distinct C structs cannot alias. */
+      b->recs[i].avant[0] = 0;
       skip_rec(rec, "record name collides with another record; skipped");
       rec->avant[0] = 0;
       return;

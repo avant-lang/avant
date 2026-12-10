@@ -69,10 +69,12 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   size_t charge = len <= SIZE_MAX - sizeof(WsClientMsg) ? len + sizeof(WsClientMsg) : SIZE_MAX;
   pthread_mutex_lock(&c->mu);
   if (!is_close && (charge > WS_CLIENT_INBOX_MAX || c->in_bytes > WS_CLIENT_INBOX_MAX - charge)) {
+    pthread_mutex_unlock(&c->mu);
+    ws_client_fail(c, 1009);
+    pthread_mutex_lock(&c->mu);
     c->closed = 1;
     pthread_cond_broadcast(&c->cond);
     pthread_mutex_unlock(&c->mu);
-    ws_client_fail(c, 1009);
     return;
   }
   pthread_mutex_unlock(&c->mu);

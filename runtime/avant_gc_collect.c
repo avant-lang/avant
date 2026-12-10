@@ -163,6 +163,7 @@ static void gc_finalizers_run_pending(void) {
     }
 
     pthread_mutex_lock(&gc_fin_mu);
+    int had_heap_env = (f->env && avant_is_heap(f->env));
     {
       GcFinalizer **pp = &gc_fin_running;
       while (*pp) {
@@ -175,6 +176,11 @@ static void gc_finalizers_run_pending(void) {
     }
     pthread_mutex_unlock(&gc_fin_mu);
     free(f);
+    if (had_heap_env) {
+      gc_lock(&gc_heap.world);
+      gc_proof_break(PROOF_REF_LOST);
+      pthread_mutex_unlock(&gc_heap.world);
+    }
   }
 }
 
@@ -1146,7 +1152,7 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
   if (gc_heap.quarantine) {
     gc_quarantine_seal();
   }
-  if (gc_fin_pending != NULL) {
+  if (gc_fin_pending != NULL || gc_fin_running != NULL) {
     gc_proof_break(PROOF_REF_LOST);
   }
   gc_heap.stress_now = 0;

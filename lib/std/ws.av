@@ -239,6 +239,9 @@ pub fn connect(url: String, timeout_ms: Int = 10000, max_message: Int = 1048576,
     if why = wsc.avant_http_header_check(h.name, h.value) {
       return HttpError.new(why)
     }
+    if h.name.eq_ignore_ascii_case("host") || h.name.eq_ignore_ascii_case("upgrade") || h.name.eq_ignore_ascii_case("connection") || h.name.eq_ignore_ascii_case("sec-websocket-key") || h.name.eq_ignore_ascii_case("sec-websocket-version") || h.name.eq_ignore_ascii_case("content-length") || h.name.eq_ignore_ascii_case("transfer-encoding") {
+      continue
+    }
     extra.push_str("${h.name}: ${h.value}\r\n")
   }
   t = split_url(url[5..]) ?? return HttpError.new("invalid URL: ${url}")

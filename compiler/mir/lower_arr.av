@@ -911,6 +911,100 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
   lw.freeze_shareable_seen(v, t, loc, seen)
 }
 
+// Whether an Array or Hash type has a nested non-collection composite
+// (const class, struct, union, ADT) that holds a collection inside it.
+pub fn mir_collection_has_nested_composite(t: Ty): Bool {
+  x = t
+  while x.is_array() || x.is_hash() {
+    nx: Ty? = nil
+    if x.is_array() {
+      nx = x.inner
+    } else {
+      nx = x.val
+    }
+    n = nx ?? return false
+    x = n
+  }
+  mir_shareable_holds_collection(x)
+}
+
+// Walks through outer Array/Hash levels (already frozen by freeze_array)
+// to freeze any collections nested inside composite elements/values.
+pub fn (lw: MirLower) freeze_collection_composites(v: MOperand, t: Ty, loc: Location, seen: Set(String)) {
+  if lw.failed() {
+    return
+  }
+  b = lw.lw_b
+  if t.is_array() {
+    if e = t.inner {
+      mt = lw.ty_at(t, loc, "a shared collection")
+      if lw.failed() {
+        return
+      }
+      h = lw.hold(v, mt)
+      lw.at(loc)
+      i = b.temp(mt_i32)
+      b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+      head = b.block()
+      body = b.block()
+      exit = b.block()
+      b.goto(head)
+      b.at(head)
+      n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))
+      cond = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(i), n))
+      b.branch(cond, body, exit)
+      b.at(body)
+      d = b.temp(b.types.ref_to(lw.elems_of(mt)))
+      b.assign(b.pl(d), b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 0))))
+      ev = lw.tmp(lw.elem_of(mt), b.rv_use(b.copy(b.index(b.deref(b.pl(d)), b.copy_local(i)))))
+      if e.is_array() || e.is_hash() {
+        lw.freeze_collection_composites(ev, e, loc, seen)
+      } else {
+        lw.freeze_shareable_seen(ev, e, loc, seen)
+      }
+      b.assign(b.pl(i), b.rv_bin(mop_add, b.copy_local(i), b.c_i32(1)))
+      b.goto(head)
+      b.at(exit)
+    }
+    return
+  }
+  if t.is_hash() {
+    if vt = t.val {
+      mt = lw.ty_at(t, loc, "a shared hash")
+      vty = lw.ty_at(vt, loc, "a shared hash value")
+      if lw.failed() {
+        return
+      }
+      h = lw.hold(v, mt)
+      lw.at(loc)
+      n = b.temp(mt_i32)
+      b.assign(b.pl(n), b.rv_use(b.c_i32(0)))
+      ent = b.temp(mt_i32)
+      head = b.block()
+      body = b.block()
+      exit = b.block()
+      b.goto(head)
+      b.at(head)
+      ops: Array(MOperand) = []
+      ops.push(b.copy_local(h))
+      ops.push(b.copy_local(n))
+      b.call(ent, "avant_hash_walk", ops)
+      done = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(ent), b.c_i32(0)))
+      b.branch(done, exit, body)
+      b.at(body)
+      b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
+      vv = lw.walk_load(h, ent, "avant_hash_walk_val", vty)
+      if vt.is_array() || vt.is_hash() {
+        lw.freeze_collection_composites(vv, vt, loc, seen)
+      } else {
+        lw.freeze_shareable_seen(vv, vt, loc, seen)
+      }
+      b.goto(head)
+      b.at(exit)
+    }
+  }
+}
+
 pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, seen: Set(String)) {
   if mir_is_sync_handle(t) || lw.failed() {
     return
@@ -923,28 +1017,8 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
     }
     h = lw.hold(v, mt)
     lw.freeze_array(b.copy_local(h), t, loc)
-    if t.is_array() {
-      if e = t.inner, !e.is_array() && !e.is_hash() && mir_shareable_holds_collection_seen(e, seen) {
-        lw.at(loc)
-        i = b.temp(mt_i32)
-        b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
-        head = b.block()
-        body = b.block()
-        exit = b.block()
-        b.goto(head)
-        b.at(head)
-        n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))
-        cond = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(i), n))
-        b.branch(cond, body, exit)
-        b.at(body)
-        d = b.temp(b.types.ref_to(lw.elems_of(mt)))
-        b.assign(b.pl(d), b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 0))))
-        ev = lw.tmp(lw.elem_of(mt), b.rv_use(b.copy(b.index(b.deref(b.pl(d)), b.copy_local(i)))))
-        lw.freeze_shareable_seen(ev, e, loc, seen)
-        b.assign(b.pl(i), b.rv_bin(mop_add, b.copy_local(i), b.c_i32(1)))
-        b.goto(head)
-        b.at(exit)
-      }
+    if mir_collection_has_nested_composite(t) {
+      lw.freeze_collection_composites(b.copy_local(h), t, loc, seen)
     }
     return
   }
@@ -956,6 +1030,7 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
     seen.add(key)
     mt = lw.ty_at(t, loc, "a const class")
     if lw.failed() {
+      seen.delete(key)
       return
     }
     h = lw.hold(v, mt)
@@ -968,6 +1043,7 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
         lw.freeze_shareable_seen(fv, f.ty, loc, seen)
       }
     }
+    seen.delete(key)
     return
   }
   if t.is_struct() {
@@ -978,6 +1054,7 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
     seen.add(key)
     mt = lw.ty_at(t, loc, "a shared struct")
     if lw.failed() {
+      seen.delete(key)
       return
     }
     h = lw.hold(v, mt)
@@ -990,18 +1067,23 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
         lw.freeze_shareable_seen(fv, f.ty, loc, seen)
       }
     }
+    seen.delete(key)
     return
   }
   if t.is_union() {
+    ukey = ""
     if t.name.size > 0 {
-      key = "U:${t.mod_name}::${t.name}"
-      if seen.has(key) {
+      ukey = "U:${t.mod_name}::${t.name}"
+      if seen.has(ukey) {
         return
       }
-      seen.add(key)
+      seen.add(ukey)
     }
     mt = lw.ty_at(t, loc, "a shared union")
     if lw.failed() {
+      if ukey.size > 0 {
+        seen.delete(ukey)
+      }
       return
     }
     h = lw.hold(v, mt)
@@ -1019,6 +1101,9 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
           b.at(done_b)
           break
         }
+      }
+      if ukey.size > 0 {
+        seen.delete(ukey)
       }
       return
     }
@@ -1045,6 +1130,9 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
       }
       slot += 1
     }
+    if ukey.size > 0 {
+      seen.delete(ukey)
+    }
     return
   }
   if t.is_adt() {
@@ -1055,6 +1143,7 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
     seen.add(key)
     mt = lw.ty_at(t, loc, "a shared enum")
     if lw.failed() {
+      seen.delete(key)
       return
     }
     h = lw.hold(v, mt)
@@ -1099,6 +1188,7 @@ pub fn (lw: MirLower) freeze_shareable_seen(v: MOperand, t: Ty, loc: Location, s
       b.goto(next_b)
       b.at(next_b)
     }
+    seen.delete(key)
   }
 }
 
@@ -1174,7 +1264,7 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
     }
     // (The checked mode tests the freeze where nothing can freeze, too:
     // frozen_check's verdict check.)
-    if store && (lw.lw_m.shared || lw.lw_m.verdicts) {
+    if store && (lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays) {
       if at = arr.ty, at.is_array() {
         lw.seq_bounds(h, i, e.proven)
         lw.frozen_check(h, mir_frozen_store(), e.loc)

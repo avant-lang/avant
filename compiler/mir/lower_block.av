@@ -1061,6 +1061,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   }
   b.at(keep)
   lw.at(e.loc)
+  lw.frozen_check(h, mir_frozen_delete_if(), e.loc)
   v = lw.block_elem(h, aty, i)
   lw.block_store(h, aty, w, v)
   b.assign(b.pl(w), b.rv_bin(mop_add, b.copy_local(w), b.c_i32(1)))
@@ -1070,6 +1071,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.block_step(i, head)
   b.at(exit)
   lw.walk_mark_end(mk, e.loc)
+  lw.frozen_check(h, mir_frozen_delete_if(), e.loc)
   et = lw.elem_of(aty)
   if b.types.ref_carrying(et) {
     n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 1))))

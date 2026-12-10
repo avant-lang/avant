@@ -1015,6 +1015,99 @@ fn test_runtime_and_lowering_hardening(fails: Array(String)) {
   check(disambig_fn__Int("ok") == "ok" && disambig_fn(42) == 42, "generic vs non-generic emit_name disambiguated", fails)
 }
 
+const const_freeze_nums = [1, 2, 3]
+
+struct ShareBox {
+  pub items: Array(Int)
+}
+
+fn push_share_box(b: ShareBox) {
+  b.items.push(40)
+}
+
+struct SharePair {
+  pub a: ShareBox
+  pub b: ShareBox
+}
+
+fn test_freeze_and_url_hardening(fails: Array(String)) {
+  // 1. Const array element write traps even without threads.
+  t_const_idx = spawn {
+    a = const_freeze_nums
+    a[0] = 99
+    0
+  }
+  if _ = t_const_idx.join() {
+    fails.push("const array element write did not trap")
+  }
+
+  // 2. Sibling fields of same struct type are both frozen when sent on a channel.
+  ch_pair = sync.Channel(SharePair).new(2)
+  p = SharePair { a: ShareBox { items: [1] }, b: ShareBox { items: [2] } }
+  ch_pair.send(p)
+  t_sib = spawn {
+    if got = ch_pair.recv() {
+      got.b.items.push(99)
+    }
+    0
+  }
+  if _ = t_sib.join() {
+    fails.push("sibling field ShareBox.b was not frozen")
+  }
+
+  // 3. Nested composite inside Array(Array(ShareBox)) is frozen on channel send.
+  ch_nested = sync.Channel(Array(Array(ShareBox))).new(2)
+  nested = [[ShareBox { items: [10] }]]
+  ch_nested.send(nested)
+  t_nested = spawn {
+    if g = ch_nested.recv() {
+      g[0][0].items.push(20)
+    }
+    0
+  }
+  if _ = t_nested.join() {
+    fails.push("Array(Array(ShareBox)) inner items were not frozen")
+  }
+
+  // 4. Nested composite inside Array(ShareBox) is frozen on spawn capture.
+  arr_box = [ShareBox { items: [30] }]
+  t_cap = spawn {
+    push_share_box(arr_box[0])
+    0
+  }
+  if _ = t_cap.join() {
+    fails.push("spawn capture Array(ShareBox) inner items were not frozen")
+  }
+
+  // 5. Array.delete_if traps if predicate freezes the array.
+  t_del = spawn {
+    ch = sync.Channel(ShareBox).new(2)
+    xs = [1, 2, 3]
+    xs.delete_if((x) {
+      if x == 1 {
+        ch.send(ShareBox { items: xs })
+      }
+      x == 2
+    })
+    0
+  }
+  if _ = t_del.join() {
+    fails.push("Array.delete_if mutated array frozen by predicate")
+  }
+
+  // 6. tls.https_get rejects URLs with userinfo (@) or wrong scheme.
+  if _ = tls.https_get("https://user:pass@127.0.0.1:1/") {
+    fails.push("tls.https_get accepted URL with userinfo")
+  } else e {
+    check(e.message().contains("userinfo"), "tls.https_get rejects userinfo", fails)
+  }
+  if _ = tls.https_get("http://127.0.0.1:1/") {
+    fails.push("tls.https_get accepted http:// URL")
+  } else e {
+    check(e.message().contains("scheme"), "tls.https_get rejects http:// scheme", fails)
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -1030,6 +1123,7 @@ fn main {
   test_stdlib_and_sync_hardening(fails)
   test_codegen_and_runtime_hardening(fails)
   test_runtime_and_lowering_hardening(fails)
+  test_freeze_and_url_hardening(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")
