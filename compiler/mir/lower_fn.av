@@ -222,7 +222,17 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
     case ex_unary, ex_try {
       lw.prewalk_opt(e.inner, encl)
     }
-    case ex_binary, ex_index {
+    case ex_binary {
+      lw.prewalk_opt(e.left, encl)
+      lw.prewalk_opt(e.right, encl)
+      if e.resolved.size > 0 && (e.op_form & op_fn) == 0 {
+        swapped = (e.op_form & op_swap) != 0
+        if recv = if swapped { e.right } else { e.left } {
+          lw.prewalk_hold(e, recv)
+        }
+      }
+    }
+    case ex_index {
       lw.prewalk_opt(e.left, encl)
       lw.prewalk_opt(e.right, encl)
     }
@@ -896,6 +906,17 @@ pub fn (lw: MirLower) prewalk_hold(e: Expr, recv: Expr) {
         reach = ty_may_reach(t, at, seen2)
       } else {
         reach = true
+      }
+    }
+    if !reach && e.kind == ex_binary {
+      swapped = (e.op_form & op_swap) != 0
+      if other = if swapped { e.left } else { e.right } {
+        if t = other.ty {
+          seen3: Array(String) = []
+          reach = ty_may_reach(t, at, seen3)
+        } else {
+          reach = true
+        }
       }
     }
     if !reach && lw.lw_m.verdicts {

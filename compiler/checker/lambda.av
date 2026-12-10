@@ -1871,6 +1871,9 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
 // pipes, checked as the code around it (its `return` leaves the
 // function); a lambda of its own in parentheses (inline_enter).
 pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
+  region_stamp = checker_self.facts.stamp
+  region_uses = checker_self.facts.use_cont.size
+  region_kills = checker_self.facts.kill_cont.size
   lw_mark = checker_self.facts.lam_written.size
   checker_self.cap_kill_assigned_in(b.body)
   pending_before = checker_self.pending_arrays.size
@@ -1880,6 +1883,9 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
     checker_self.inline_leave(s)
   } else {
     checker_self.check_body(b.body, checker_self.return_type, false)
+  }
+  if !checker_self.has_err() {
+    checker_self.loop_region_end(region_stamp, region_uses, region_kills)
   }
   if checker_self.facts.lam_written.size > lw_mark {
     for st in b.body {
@@ -1893,6 +1899,9 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
 // The value of an inlined block (`any`, `all`, the comparators): for a
 // lambda in parentheses, a `return` in it gives that value, res.
 pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty): Ty {
+  region_stamp = checker_self.facts.stamp
+  region_uses = checker_self.facts.use_cont.size
+  region_kills = checker_self.facts.kill_cont.size
   lw_mark = checker_self.facts.lam_written.size
   checker_self.cap_kill_assigned_in(b.body)
   pending_before = checker_self.pending_arrays.size
@@ -1903,6 +1912,9 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
     checker_self.inline_leave(s)
   } else {
     bt = checker_self.check_block_value(b)
+  }
+  if !checker_self.has_err() {
+    checker_self.loop_region_end(region_stamp, region_uses, region_kills)
   }
   if checker_self.facts.lam_written.size > lw_mark {
     for st in b.body {

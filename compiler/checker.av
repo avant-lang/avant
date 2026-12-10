@@ -2055,6 +2055,11 @@ pub class Checker {
         target.ty = got
         return
       }
+      val_assigned: Array(String) = []
+      cap_collect_assigned_expr(value, val_assigned)
+      for name in val_assigned {
+        forget_facts(name)
+      }
       if target.kind == ex_index {
         if arr = target.left, ix = target.right {
           self.ctx.carray_ok = true
@@ -2409,6 +2414,15 @@ pub class Checker {
       return check_unary(expr, has_want, want)
     }
     if k == ex_binary {
+      if expr.op != tk_amp_amp && expr.op != tk_pipe_pipe {
+        if r = expr.right {
+          rhs_assigned: Array(String) = []
+          cap_collect_assigned_expr(r, rhs_assigned)
+          for name in rhs_assigned {
+            forget_facts(name)
+          }
+        }
+      }
       return check_binary(expr, has_want, want)
     }
     if k == ex_switch {
@@ -2534,6 +2548,7 @@ pub class Checker {
       bind(guard.ident, fty)
       check_body(guard.else_body, self.return_type, false)
       self.pop_scope()
+      cap_kill_assigned_in(guard.else_body)
       if !self.has_err() && !block_leaves(guard.else_body) {
         fail(guard.loc, "the block of else ${guard.ident} must leave (return, break, continue or exit): after the guard the value is the success, so a failure cannot go on")
       }
@@ -3943,6 +3958,9 @@ pub class Checker {
       refuse_block_param_outer(b, "Array.new")
       self.push_scope()
       bind(b.params[0], t_int())
+      region_stamp = self.facts.stamp
+      region_uses = self.facts.use_cont.size
+      region_kills = self.facts.kill_cont.size
       lw_build_mark = self.facts.lam_written.size
       cap_kill_assigned_in(b.body)
       saved_loops = self.loop_depth
@@ -3952,6 +3970,9 @@ pub class Checker {
       inline_leave(s)
       self.loop_depth = saved_loops
       self.pop_scope()
+      if !self.has_err() {
+        loop_region_end(region_stamp, region_uses, region_kills)
+      }
       if self.facts.lam_written.size > lw_build_mark {
         for st in b.body {
           sweep_proofs(st, self.facts.lam_written[lw_build_mark..])
@@ -7918,6 +7939,7 @@ pub class Checker {
         result = check_with_body(b, !dropped)
       }
       self.pop_scope()
+      cap_kill_assigned_in(b.body)
       // The block's value leaves the lock: it may not be, or hold, a
       // reference to mutable state (two tasks raced on a class handed out
       // this way and lost updates).

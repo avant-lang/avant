@@ -523,11 +523,17 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
   socklen_t rlen = sizeof(old_rcv), slen = sizeof(old_snd);
   int had_rcv = (getsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &old_rcv, &rlen) == 0);
   int had_snd = (getsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &old_snd, &slen) == 0);
-  int armed_hs = 0;
-  if ((!had_rcv || (old_rcv.tv_sec == 0 && old_rcv.tv_usec == 0)) &&
-      (!had_snd || (old_snd.tv_sec == 0 && old_snd.tv_usec == 0))) {
-    set_sock_timeout(c->fd, 30000);
-    armed_hs = 1;
+  int armed_rcv = (!had_rcv || (old_rcv.tv_sec == 0 && old_rcv.tv_usec == 0));
+  int armed_snd = (!had_snd || (old_snd.tv_sec == 0 && old_snd.tv_usec == 0));
+  struct timeval hs_tv;
+  hs_tv.tv_sec = 30;
+  hs_tv.tv_usec = 0;
+  struct timeval zero_tv = {0, 0};
+  if (armed_rcv) {
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
+  }
+  if (armed_snd) {
+    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
   }
   SSL_set_fd(ssl, c->fd);
   int hs_rc;
@@ -543,14 +549,20 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
            errno == EINTR);
   if (hs_rc != 1) {
     set_err_openssl("TLS server STARTTLS handshake failed");
-    if (armed_hs) {
-      set_sock_timeout(c->fd, 0);
+    if (armed_rcv) {
+      setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+    }
+    if (armed_snd) {
+      setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
     }
     SSL_free(ssl);
     return -1;
   }
-  if (armed_hs) {
-    set_sock_timeout(c->fd, 0);
+  if (armed_rcv) {
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+  }
+  if (armed_snd) {
+    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
   }
   c->ssl = ssl;
   c->is_tls = 1;
