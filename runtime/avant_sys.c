@@ -70,7 +70,21 @@ avant_int avant_sys_more_signal(void) {
  * blocks, so it runs native; the line is C memory until it is copied. */
 static _Thread_local char *g_line;
 static _Thread_local size_t g_line_cap;
+static pthread_once_t g_line_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_line_key;
+static int g_line_keyed;
 static int g_out_tty = -1;
+
+static void sys_line_exit(void *p) {
+  (void)p;
+  free(g_line);
+  g_line = NULL;
+  g_line_cap = 0;
+}
+
+static void sys_line_key_make(void) {
+  g_line_keyed = pthread_key_create(&g_line_key, sys_line_exit) == 0;
+}
 
 /* gc-lint: holds nothing (the line is C memory until avant_io_dup). */
 char *avant_sys_read_line(avant_int handle) {
@@ -91,6 +105,7 @@ char *avant_sys_read_line(avant_int handle) {
       fflush(stdout);
     }
   }
+  int had_line = (g_line != NULL);
   avant_task_run_give();
   avant_gc_native_begin();
   for (;;) {
@@ -101,6 +116,12 @@ char *avant_sys_read_line(avant_int handle) {
       continue;
     }
     break;
+  }
+  if (!had_line && g_line != NULL) {
+    (void)pthread_once(&g_line_once, sys_line_key_make);
+    if (g_line_keyed) {
+      (void)pthread_setspecific(g_line_key, g_line);
+    }
   }
   e = n < 0 && ferror(f) ? (errno ? errno : EIO) : 0;
   avant_gc_native_end();

@@ -925,8 +925,13 @@ pub fn (lw: MirLower) freeze_shareable(v: MOperand, t: Ty, loc: Location) {
       // cyclic Array/Hash graphs (e.g. recursive union Array/Hash(Json)) terminate.
       lw.at(loc)
       already = if t.is_array() {
-        w0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
-        lw.tmp(mt_bool, b.rv_cmp(mop_lt, w0, b.c_i32(0)))
+        if lw.lw_m.elem_holds {
+          df = lw.call_to(mt_i32, "avant_array_is_deep_frozen", [b.copy_local(h)])
+          lw.tmp(mt_bool, b.rv_cmp(mop_ne, df, b.c_i32(0)))
+        } else {
+          w0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 2))))
+          lw.tmp(mt_bool, b.rv_cmp(mop_lt, w0, b.c_i32(0)))
+        }
       } else {
         f0 = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), 10))))
         lw.tmp(mt_bool, b.rv_cmp(mop_ne, f0, b.c_i32(0)))

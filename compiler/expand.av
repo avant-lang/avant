@@ -69,6 +69,25 @@ pub class Expander {
     fns = program_all_functions(self.program)
     for f in fns {
       f.body = expand_stmt_list(f.body)
+      for p in f.params {
+        if d = p.default {
+          expand_expr(d)
+        }
+      }
+    }
+    for sdef in self.program.structs {
+      for fl in sdef.fields {
+        if d = fl.default {
+          expand_expr(d)
+        }
+      }
+    }
+    for cdef in self.program.classes {
+      for fl in cdef.fields {
+        if d = fl.default {
+          expand_expr(d)
+        }
+      }
     }
     for c in self.program.consts {
       expand_expr(c.value)

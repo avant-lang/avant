@@ -398,6 +398,9 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
       return TlsError { msg: "incomplete chunked encoding: missing size CRLF" }
     }
     raw_line = String.from_utf8(data[pos..eol]) ?? ""
+    if raw_line.contains("\r") || raw_line.contains("\n") {
+      return TlsError { msg: "malformed chunked encoding: bare CR/LF in chunk size line" }
+    }
     size_line = strip_chunk_size(raw_line)
     chunk_len = parse_uint_hex(size_line) ?? -1
     if chunk_len < 0 {
@@ -411,7 +414,7 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
       if data[pos] == 13 && data[pos + 1] == 10 {
         return out.to_bytes()
       }
-      // Optional trailers terminated by CRLF CRLF.
+      // Optional trailers terminated by CRLF CRLF; reject bare CR or LF.
       tpos = pos
       found_end = false
       while tpos + 3 < data.size {
@@ -423,6 +426,21 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
       }
       if !found_end {
         return TlsError { msg: "incomplete chunked encoding: missing final CRLF" }
+      }
+      ti = pos
+      while ti < tpos + 2 {
+        b = data[ti]
+        if b == 13 {
+          if ti + 1 >= tpos + 2 || data[ti + 1] != 10 {
+            return TlsError { msg: "malformed chunked encoding: bare CR in trailer" }
+          }
+          ti += 2
+          continue
+        }
+        if b == 10 {
+          return TlsError { msg: "malformed chunked encoding: bare LF in trailer" }
+        }
+        ti += 1
       }
       return out.to_bytes()
     }
@@ -485,6 +503,9 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       total_wire += n
     }
     raw_line = raw.slice(pos, eol).to_s()
+    if raw_line.contains("\r") || raw_line.contains("\n") {
+      return TlsError { msg: "malformed chunked encoding: bare CR/LF in chunk size line" }
+    }
     size_line = strip_chunk_size(raw_line)
     chunk_len = parse_uint_hex(size_line) ?? -1
     if chunk_len < 0 {
@@ -500,6 +521,21 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
         }
         while tscan + 3 < raw.size {
           if raw[tscan] == 13 && raw[tscan + 1] == 10 && raw[tscan + 2] == 13 && raw[tscan + 3] == 10 {
+            ti = pos
+            while ti < tscan + 2 {
+              b = raw[ti]
+              if b == 13 {
+                if ti + 1 >= tscan + 2 || raw[ti + 1] != 10 {
+                  return TlsError { msg: "malformed chunked encoding: bare CR in trailer" }
+                }
+                ti += 2
+                continue
+              }
+              if b == 10 {
+                return TlsError { msg: "malformed chunked encoding: bare LF in trailer" }
+              }
+              ti += 1
+            }
             return out.to_bytes()
           }
           tscan += 1
@@ -1402,6 +1438,8 @@ pub fn accept_wss(conn: Conn): WssConn | TlsError {
   has_upgrade = false
   has_conn = false
   has_ver = false
+  seen_host = false
+  seen_cl = false
   client_key = ""
   key_count = 0
   for i in 1..lines.size {
@@ -1411,7 +1449,23 @@ pub fn accept_wss(conn: Conn): WssConn | TlsError {
         return TlsError { msg: "not a valid websocket upgrade request" }
       }
       v = lines[i][(col + 1)..].strip()
-      if k.eq_ignore_ascii_case("upgrade") && header_has_token(v, "websocket") {
+      if k.eq_ignore_ascii_case("host") {
+        if seen_host {
+          return TlsError { msg: "duplicate Host header in websocket upgrade request" }
+        }
+        seen_host = true
+      } else if k.eq_ignore_ascii_case("transfer-encoding") {
+        return TlsError { msg: "Transfer-Encoding not allowed in websocket upgrade request" }
+      } else if k.eq_ignore_ascii_case("content-length") {
+        if seen_cl {
+          return TlsError { msg: "duplicate Content-Length in websocket upgrade request" }
+        }
+        cl = parse_uint_dec(v) ?? -1
+        if cl != 0 {
+          return TlsError { msg: "non-zero Content-Length not allowed in websocket upgrade request" }
+        }
+        seen_cl = true
+      } else if k.eq_ignore_ascii_case("upgrade") && header_has_token(v, "websocket") {
         has_upgrade = true
       } else if k.eq_ignore_ascii_case("connection") && header_has_token(v, "upgrade") {
         has_conn = true
@@ -1425,7 +1479,7 @@ pub fn accept_wss(conn: Conn): WssConn | TlsError {
       return TlsError { msg: "not a valid websocket upgrade request" }
     }
   }
-  if !has_upgrade || !has_conn || !has_ver || key_count != 1 || client_key.size == 0 {
+  if !seen_host || !has_upgrade || !has_conn || !has_ver || key_count != 1 || client_key.size == 0 {
     return TlsError { msg: "not a valid websocket upgrade request" }
   }
   if dec_key = client_key.bytes.from_base64() {

@@ -766,19 +766,42 @@ pub fn (checker_self: Checker) guard_assign(w: GuardWalk, st: Stmt) {
     }
     // A field or an element: allowed into the guarded value itself.
     holder: Expr? = nil
+    key_expr: Expr? = nil
     if target.kind == ex_field {
       holder = target.object
     } else if target.kind == ex_index {
       holder = target.left
       if ix = target.right {
+        key_expr = ix
         checker_self.guard_expr(w, ix)
       }
     }
     if h = holder {
       checker_self.guard_expr(w, h)
       if checker_self.guard_bad(w, h) {
+        if ke = key_expr {
+          if ht = h.ty, ht.is_hash() {
+            checker_self.guard_inward(w, ke)
+            if checker_self.has_err() {
+              return
+            }
+          }
+        }
         checker_self.guard_inward(w, value)
         return
+      }
+    }
+    if ke2 = key_expr {
+      if h2 = holder, ht2 = h2.ty, ht2.is_hash() {
+        if checker_self.guard_bad(w, ke2) {
+          checker_self.guard_fail(w, ke2, "this key")
+          return
+        }
+        if !w.consume {
+          if kt = ke2.ty {
+            checker_self.note_handles(kt, ke2.loc, "sync.Mutex.with")
+          }
+        }
       }
     }
     if bad {
@@ -979,6 +1002,9 @@ pub fn (checker_self: Checker) guard_captured_body(w: GuardWalk, b: Block) {
       break
     }
   }
+  if !checker_self.has_err() {
+    checker_self.guard_run_scope_defers(w)
+  }
   w.pop()
   w.floor = saved
 }
@@ -991,6 +1017,23 @@ pub fn (checker_self: Checker) guard_captured_body(w: GuardWalk, b: Block) {
 // elements, in its array (array_verbs.av).
 pub fn array_stores_arg(callee: String): Bool {
   array_verb_has(callee, av_stores)
+}
+
+// Whether a builtin call on `recv` stores argument `idx` into the receiver
+// (Array mutators, Set.add, or Hash.inc key).
+pub fn container_stores_arg(recv: Expr, callee: String, idx: Int): Bool {
+  if array_stores_arg(callee) {
+    return true
+  }
+  if rt = recv.ty {
+    if rt.is_set() && callee == "add" && idx == 0 {
+      return true
+    }
+    if rt.is_hash() && callee == "inc" && idx == 0 {
+      return true
+    }
+  }
+  false
 }
 
 pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
@@ -1056,8 +1099,7 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
       return
     }
   }
-  stores = recv_bad && array_stores_arg(e.callee)
-  for arg in e.args {
+  for ai, arg in e.args {
     checker_self.guard_use(w, arg, "this argument")
     if checker_self.has_err() {
       return
@@ -1067,13 +1109,15 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
         checker_self.note_handles(at, arg.loc, "sync.Mutex.with")
       }
     }
-    if stores {
-      // `push`, `insert`, `fill` and `concat` store their argument (or
-      // its elements) into a reached array: what comes in must not stay
-      // reachable from outside.
-      checker_self.guard_inward(w, arg)
-      if checker_self.has_err() {
-        return
+    if recv_bad {
+      if r2 = e.receiver, container_stores_arg(r2, e.callee, ai) {
+        // `push`, `insert`, `fill`, `concat`, `Set.add`, and `Hash.inc` store
+        // their argument (or its elements/key) into a reached container: what
+        // comes in must not stay reachable from outside.
+        checker_self.guard_inward(w, arg)
+        if checker_self.has_err() {
+          return
+        }
       }
     }
   }
@@ -1098,6 +1142,9 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
       if checker_self.has_err() {
         break
       }
+    }
+    if !checker_self.has_err() {
+      checker_self.guard_run_scope_defers(w)
     }
     w.loops -= 1
     w.pop()
@@ -1142,6 +1189,9 @@ pub fn (checker_self: Checker) guard_tail_stmt(w: GuardWalk, st: Stmt, role: Str
       }
     }
     checker_self.guard_tail_body(w, st.then_body, role)
+    if !checker_self.has_err() {
+      checker_self.guard_run_scope_defers(w)
+    }
     w.pop()
     if checker_self.has_err() {
       return
@@ -1150,10 +1200,18 @@ pub fn (checker_self: Checker) guard_tail_stmt(w: GuardWalk, st: Stmt, role: Str
       w.push()
       w.declare(st.else_bind, checker_self.guard_bad(w, c3))
       checker_self.guard_tail_body(w, st.else_body, role)
+      if !checker_self.has_err() {
+        checker_self.guard_run_scope_defers(w)
+      }
       w.pop()
       return
     }
+    w.push()
     checker_self.guard_tail_body(w, st.else_body, role)
+    if !checker_self.has_err() {
+      checker_self.guard_run_scope_defers(w)
+    }
+    w.pop()
     return
   }
   checker_self.guard_stmt(w, st)
@@ -1930,6 +1988,11 @@ pub fn (checker_self: Checker) cw_alias_stmt(w: ClassWalk, st: Stmt) {
         base = checker_self.cw_local_base(w, target)
         if base.size > 0 {
           w.add_root(base, bits)
+          if target.kind == ex_index {
+            if ix = target.right {
+              w.add_root(base, checker_self.cw_root(w, ix))
+            }
+          }
         }
       }
       checker_self.cw_alias_expr(w, value)
@@ -1965,11 +2028,13 @@ pub fn (checker_self: Checker) cw_alias_expr(w: ClassWalk, e: Expr) {
     }
   }
   if e.kind == ex_call {
-    if recv = e.receiver, array_stores_arg(e.callee) {
+    if recv = e.receiver {
       base = checker_self.cw_local_base(w, recv)
       if base.size > 0 {
-        for a in e.args {
-          w.add_root(base, checker_self.cw_root(w, a))
+        for ai, a in e.args {
+          if container_stores_arg(recv, e.callee, ai) {
+            w.add_root(base, checker_self.cw_root(w, a))
+          }
         }
       }
     }
@@ -2097,6 +2162,14 @@ pub fn (checker_self: Checker) cw_stmt(w: ClassWalk, st: Stmt) {
         checker_self.cw_expr(w, holder)
         tb = checker_self.cw_root_place(w, holder)
       }
+      if target.kind == ex_index {
+        if ix2 = target.right, ht = holder.ty, ht.is_hash() {
+          checker_self.cw_store(w, tb, ix2, "a hash key")
+          if checker_self.any_err() {
+            return
+          }
+        }
+      }
       checker_self.cw_store(w, tb, value, "a field or an element")
     }
     return
@@ -2204,12 +2277,15 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
   if checker_self.any_err() {
     return
   }
-  if recv2 = e.receiver, e.resolved.size == 0 && array_stores_arg(e.callee) {
+  if recv2 = e.receiver, e.resolved.size == 0 && (array_stores_arg(e.callee) || container_stores_arg(recv2, e.callee, 0)) {
     tb = checker_self.cw_root_place(w, recv2)
-    for a in e.args {
-      checker_self.cw_store(w, tb, a, "an array (${e.callee})")
-      if checker_self.any_err() {
-        return
+    for ai, a in e.args {
+      if container_stores_arg(recv2, e.callee, ai) {
+        what = if array_stores_arg(e.callee) { "an array (${e.callee})" } else { "a container (${e.callee})" }
+        checker_self.cw_store(w, tb, a, what)
+        if checker_self.any_err() {
+          return
+        }
       }
     }
   } else if e.resolved.size > 0 || e.indirect {

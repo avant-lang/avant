@@ -376,6 +376,9 @@ pub fn const_holds_container(t: Ty, seen: Set(String)): Bool {
     return true
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${t.mod_name}::${t.name}") {
+      return false
+    }
     for m in t.members {
       if const_holds_container(m, seen) {
         return true
@@ -592,6 +595,33 @@ pub fn (checker_self: Checker) check_const_values(fns: Array(Function)) {
     for e in exprs {
       checker_self.const_change_call(e, rw, all, by_name, changes)
     }
+  }
+  def_stmts: Array(Stmt) = []
+  def_exprs: Array(Expr) = []
+  for cdef in checker_self.program.classes {
+    for fl in cdef.fields {
+      if d = fl.default {
+        const_flat_expr(d, def_stmts, def_exprs)
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fl in sdef.fields {
+      if d = fl.default {
+        const_flat_expr(d, def_stmts, def_exprs)
+      }
+    }
+  }
+  for st in def_stmts {
+    if st.kind == st_assign {
+      if t = st.target, d2 = checker_self.const_root(t) {
+        checker_self.clear_poison()
+        checker_self.fail(t.loc, "this changes the constant ${d2.name}: a constant's value never changes, at any depth (change a copy: clone())")
+      }
+    }
+  }
+  for e in def_exprs {
+    checker_self.const_change_call(e, rw, all, by_name, changes)
   }
   if checker_self.any_err() {
     return
@@ -814,6 +844,26 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
     checker_self.startup_const_stores(fnn.body, in_init, owner_ty, cls, owners, rw)
     if checker_self.has_err() {
       return
+    }
+  }
+  for cdef in checker_self.program.classes {
+    for fl in cdef.fields {
+      if d = fl.default {
+        checker_self.startup_const_stores_expr(d, "", nil, cls, owners, rw)
+        if checker_self.has_err() {
+          return
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fl in sdef.fields {
+      if d = fl.default {
+        checker_self.startup_const_stores_expr(d, "", nil, cls, owners, rw)
+        if checker_self.has_err() {
+          return
+        }
+      }
     }
   }
 }

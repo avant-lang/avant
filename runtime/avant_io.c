@@ -1812,11 +1812,12 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   if (!src || !dst || io_has_nul(src) || io_has_nul(dst) || snprintf(tmp, sizeof tmp, "%s.part-XXXXXX", dst) >= (int)sizeof tmp) {
     return 1;
   }
-  if (stat(src, &st) != 0) {
-    return 1;
-  }
   in = fopen(src, "rbe");
   if (!in) {
+    return 1;
+  }
+  if (fstat(fileno(in), &st) != 0 || S_ISDIR(st.st_mode)) {
+    fclose(in);
     return 1;
   }
   out_fd = mkostemp(tmp, O_CLOEXEC);
@@ -1824,7 +1825,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
     fclose(in);
     return 1;
   }
-  if (fchmod(out_fd, st.st_mode & 07777) != 0) {
+  if (fchmod(out_fd, st.st_mode & 0777) != 0) {
     close(out_fd);
     unlink(tmp);
     fclose(in);

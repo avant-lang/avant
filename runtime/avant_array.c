@@ -238,6 +238,24 @@ void avant_array_hold(void **slot, uint64_t elem_size, const char *name, const c
   avant_array_freeze(*slot, 1);
 }
 
+int32_t avant_array_is_deep_frozen(void *arr) {
+  if (!arr) {
+    return 1;
+  }
+  AvantArray *a = (AvantArray *)arr;
+  int32_t cap = arr_cap_word(a);
+  if (cap >= 0) {
+    return 0;
+  }
+  int32_t holds = 0;
+  for (int i = 0; i < g_arr_hold_n; i++) {
+    if (!g_arr_holds[i].walk && g_arr_holds[i].slot && *g_arr_holds[i].slot == arr) {
+      holds++;
+    }
+  }
+  return (cap & 0x7fffffff) > holds ? 1 : 0;
+}
+
 void avant_array_unhold(void **slot) {
   ArrHold *h;
   if (g_arr_hold_n <= 0 || g_arr_holds[g_arr_hold_n - 1].slot != slot || g_arr_holds[g_arr_hold_n - 1].walk) {

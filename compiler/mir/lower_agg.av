@@ -684,24 +684,30 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         lw.refuse(st.loc, "compound assignment to a field of type ${tt.show()}")
         return
       }
-      // For `arr[i].field op= rhs` (including nested value-struct chains
-      // `arr[i].a.b.c op= rhs`), snapshot the array reference and index
-      // into fresh temps once, read the current field value, evaluate `rhs`,
-      // then re-check bounds and freeze and reload the element buffer before
-      // storing (so a resize/shrink/freeze or mutation of `arr`/`i` inside
-      // `rhs` cannot write into a stale/wrong slot).
+      // For `arr[i].field/c_arr[j]... op= rhs`, snapshot the array reference,
+      // outer index, and any inline CArray indices before `rhs`, then re-check
+      // bounds and freeze and reload the element buffer before storing.
       chain: Array(Expr) = []
-      chain.push(t)
-      cur_base: Expr? = t.object
+      cur_base: Expr? = t
       while true {
-        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() || cbt.is_clayout() {
-          chain.push(cb)
-          cur_base = cb.object
-        } else {
-          break
+        if cb = cur_base {
+          if cb.kind == ex_field {
+            if cobj = cb.object, cot = cobj.ty, cot.is_struct() || cot.is_clayout() {
+              chain.push(cb)
+              cur_base = cobj
+              continue
+            }
+          } else if cb.kind == ex_index {
+            if cl = cb.left, clt = cl.ty, clt.is_carray() {
+              chain.push(cb)
+              cur_base = cl
+              continue
+            }
+          }
         }
+        break
       }
-      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() {
+      if chain.size > 0, obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() || elem_ty.is_carray() {
         aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
         if lw.failed() {
           return
@@ -719,16 +725,30 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         }
         i_loc = b.temp(mt_int)
         b.assign(b.pl(i_loc), b.rv_use(i_val))
-        fidxs: Array(Int) = []
+        step_kind: Array(Int) = []
+        step_val: Array(Int) = []
         ft_cur = elem_ty
         ci = chain.size - 1
         while ci >= 0 {
           fe = chain[ci]
-          fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
-          if lw.failed() {
-            return
+          if fe.kind == ex_field {
+            fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
+            if lw.failed() {
+              return
+            }
+            step_kind.push(0)
+            step_val.push(fidx)
+          } else if ix_e = fe.right {
+            k_op = lw.lower_index(ix_e)
+            if lw.failed() {
+              return
+            }
+            lw.at(fe.loc)
+            k0 = lw.hold(k_op, mt_int)
+            b.check_bounds(b.copy_local(k0), b.c_i64(ft_cur.count))
+            step_kind.push(1)
+            step_val.push(k0)
           }
-          fidxs.push(fidx)
           if ft_next = fe.ty {
             ft_cur = ft_next
           }
@@ -740,8 +760,12 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
           lw.frozen_check(h, 7, obj.loc)
         }
         p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
-        for fi in fidxs {
-          p_read = b.field(p_read, fi)
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_read = b.field(p_read, step_val[si])
+          } else {
+            p_read = b.index(p_read, b.copy_local(step_val[si]))
+          }
         }
         lw.at(st.loc)
         cur = lw.tmp(ty, b.rv_use(b.copy(p_read)))
@@ -756,8 +780,12 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
           lw.frozen_check(h, 7, obj.loc)
         }
         p_write = lw.seq_elem(h, aty, b.copy_local(i_loc))
-        for fi in fidxs {
-          p_write = b.field(p_write, fi)
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_write = b.field(p_write, step_val[si])
+          } else {
+            p_write = b.index(p_write, b.copy_local(step_val[si]))
+          }
         }
         lw.at(st.loc)
         lw.store_place(p_write, ty, r)
@@ -840,21 +868,30 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         lw.store_place(p, nt, lw.to_c_scalar(val, ck, st.loc))
         return
       }
-      // For `arr[i].field_chain op= rhs`, snapshot the array handle and index
-      // before `rhs`, then re-check bounds and freeze and reload the buffer
-      // before storing.
+      // For `arr[i].field/c_arr[j]... op= rhs`, snapshot the array handle,
+      // outer index, and any inline CArray indices before `rhs`, then re-check
+      // bounds and freeze and reload the buffer before storing.
       chain: Array(Expr) = []
-      chain.push(t)
-      cur_base: Expr? = t.object
+      cur_base: Expr? = t
       while true {
-        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() || cbt.is_clayout() {
-          chain.push(cb)
-          cur_base = cb.object
-        } else {
-          break
+        if cb = cur_base {
+          if cb.kind == ex_field {
+            if cobj = cb.object, cot = cobj.ty, cot.is_struct() || cot.is_clayout() {
+              chain.push(cb)
+              cur_base = cobj
+              continue
+            }
+          } else if cb.kind == ex_index {
+            if cl = cb.left, clt = cl.ty, clt.is_carray() {
+              chain.push(cb)
+              cur_base = cl
+              continue
+            }
+          }
         }
+        break
       }
-      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() {
+      if chain.size > 0, obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() || elem_ty.is_carray() {
         aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
         if lw.failed() {
           return
@@ -872,16 +909,30 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         }
         i_loc = b.temp(mt_int)
         b.assign(b.pl(i_loc), b.rv_use(i_val))
-        fidxs: Array(Int) = []
+        step_kind: Array(Int) = []
+        step_val: Array(Int) = []
         ft_cur = elem_ty
         ci = chain.size - 1
         while ci >= 0 {
           fe = chain[ci]
-          fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
-          if lw.failed() {
-            return
+          if fe.kind == ex_field {
+            fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
+            if lw.failed() {
+              return
+            }
+            step_kind.push(0)
+            step_val.push(fidx)
+          } else if ix_e = fe.right {
+            k_op = lw.lower_index(ix_e)
+            if lw.failed() {
+              return
+            }
+            lw.at(fe.loc)
+            k0 = lw.hold(k_op, mt_int)
+            b.check_bounds(b.copy_local(k0), b.c_i64(ft_cur.count))
+            step_kind.push(1)
+            step_val.push(k0)
           }
-          fidxs.push(fidx)
           if ft_next = fe.ty {
             ft_cur = ft_next
           }
@@ -893,8 +944,12 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
           lw.frozen_check(h, 7, obj.loc)
         }
         p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
-        for fi in fidxs {
-          p_read = b.field(p_read, fi)
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_read = b.field(p_read, step_val[si])
+          } else {
+            p_read = b.index(p_read, b.copy_local(step_val[si]))
+          }
         }
         lw.at(st.loc)
         raw0 = lw.tmp(nt, b.rv_use(b.copy(p_read)))
@@ -910,8 +965,12 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
           lw.frozen_check(h, 7, obj.loc)
         }
         p_write = lw.seq_elem(h, aty, b.copy_local(i_loc))
-        for fi in fidxs {
-          p_write = b.field(p_write, fi)
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_write = b.field(p_write, step_val[si])
+          } else {
+            p_write = b.index(p_write, b.copy_local(step_val[si]))
+          }
         }
         lw.at(st.loc)
         lw.store_place(p_write, nt, lw.to_c_scalar(r0, ck, st.loc))
@@ -924,6 +983,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         return
       }
       lw.at(st.loc)
+      p2_for_chk = p2
       if p2.last_deref() >= 0 && mir_has_switch(v) {
         b2 = lw.lw_b
         tb = b2.temp(b2.func.locals[p2.local].ty)
@@ -939,7 +999,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
       }
       r = lw.compound_arith(st, vt, cur, rhs, v)
       lw.at(st.loc)
-      lw.recv_store_check(p2, st.loc)
+      lw.recv_store_check(p2_for_chk, st.loc)
       lw.store_place(p2, nt, lw.to_c_scalar(r, ck, st.loc))
     }
     return

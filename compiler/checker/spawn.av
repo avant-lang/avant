@@ -208,6 +208,9 @@ pub fn (checker_self: Checker) note_handles_seen(ty: Ty, loc: Location, what: St
     return
   }
   if ty.is_hash() {
+    if k = ty.key {
+      checker_self.note_handles_seen(k, loc, what, seen)
+    }
     if v = ty.val {
       checker_self.note_handles_seen(v, loc, what, seen)
     }
@@ -327,6 +330,26 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     checker_self.const_class_stores(fnn.body, in_init, owner_const, rw)
     if checker_self.has_err() {
       return
+    }
+  }
+  for cdef in checker_self.program.classes {
+    for fl in cdef.fields {
+      if d = fl.default {
+        checker_self.const_class_stores_expr(d, "", nil, rw)
+        if checker_self.has_err() {
+          return
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fl in sdef.fields {
+      if d = fl.default {
+        checker_self.const_class_stores_expr(d, "", nil, rw)
+        if checker_self.has_err() {
+          return
+        }
+      }
     }
   }
 }
@@ -776,6 +799,27 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
         return
       }
     }
+    empty_body: Array(Stmt) = []
+    for cdef in checker_self.program.classes {
+      for fl in cdef.fields {
+        if d = fl.default {
+          checker_self.shared_fn_expr(d, empty_body, checked, rw, Set(String).new())
+          if checker_self.has_err() {
+            return
+          }
+        }
+      }
+    }
+    for sdef in checker_self.program.structs {
+      for fl in sdef.fields {
+        if d = fl.default {
+          checker_self.shared_fn_expr(d, empty_body, checked, rw, Set(String).new())
+          if checker_self.has_err() {
+            return
+          }
+        }
+      }
+    }
     if checker_self.shared_fn_tys.size == before {
       break
     }
@@ -958,6 +1002,26 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
       return
     }
   }
+  for cdef in checker_self.program.classes {
+    for fl in cdef.fields {
+      if d = fl.default {
+        checker_self.handle_stores_expr(d, "", nil)
+        if checker_self.has_err() {
+          return
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fl in sdef.fields {
+      if d = fl.default {
+        checker_self.handle_stores_expr(d, "", nil)
+        if checker_self.has_err() {
+          return
+        }
+      }
+    }
+  }
 }
 
 pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String, owner_ty: Ty?) {
@@ -1104,14 +1168,11 @@ pub fn ty_contains_fn_seen(ty: Ty, seen: Set(String)): Bool {
     return false
   }
   if ty.is_hash() {
-    if v = ty.val {
-      return ty_contains_fn_seen(v, seen)
+    if k = ty.key, ty_contains_fn_seen(k, seen) {
+      return true
     }
-    return false
-  }
-  if ty.is_set() {
-    if k = ty.key {
-      return ty_contains_fn_seen(k, seen)
+    if v = ty.val, ty_contains_fn_seen(v, seen) {
+      return true
     }
     return false
   }
