@@ -489,6 +489,11 @@ pub fn (lw: MirLower) lower_str_builtin(e: Expr, c: String): MOperand {
     return lw.str_call("avant_str_repeat_byte", ops)
   }
   if c == "fmt_float" {
+    if e.args.size > 0 {
+      if at = e.args[0].ty, !at.is_float() {
+        ops[0] = lw.tmp(mt_f64, b.rv_cast(ops[0], mt_f64))
+      }
+    }
     return lw.str_call("avant_str_fmt_float", ops)
   }
   if c == "#str_slice" {

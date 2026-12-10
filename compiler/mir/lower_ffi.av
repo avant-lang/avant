@@ -721,11 +721,48 @@ pub fn (lw: MirLower) cb_pointer(arg: Expr, fty: Ty): MOperand {
     lw.refuse(arg.loc, "this C callback")
     return b.c_i32(0)
   }
-  sym = "${target}#cb"
+  sym = "${target}${cb_sig_tag(fty)}#cb"
   if lw.lw_ffi.cb_seen.add(sym) {
     lw.lw_ffi.cbs.push(MirCb.new(sym, target, fty, lam, arg.loc))
   }
   b.c_fn(sym)
+}
+
+fn cb_sig_tag(fty: Ty): String {
+  has_c = false
+  for p in fty.members {
+    if p.c_scalar > 0 || p.is_enum() {
+      has_c = true
+    }
+  }
+  if r = fty.inner {
+    if r.c_scalar > 0 || r.is_enum() {
+      has_c = true
+    }
+  }
+  if !has_c {
+    return ""
+  }
+  tag = ".cs"
+  for p in fty.members {
+    if p.c_scalar > 0 {
+      tag = "${tag}_${p.c_scalar}"
+    } else if p.is_enum() {
+      tag = "${tag}_e"
+    } else {
+      tag = "${tag}_0"
+    }
+  }
+  if r = fty.inner {
+    if r.c_scalar > 0 {
+      tag = "${tag}_r${r.c_scalar}"
+    } else if r.is_enum() {
+      tag = "${tag}_re"
+    } else {
+      tag = "${tag}_r0"
+    }
+  }
+  tag
 }
 
 // The callback thunks (calls.av emit_cb_thunk): the plain C signature of
