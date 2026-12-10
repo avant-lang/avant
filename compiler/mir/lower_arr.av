@@ -1209,7 +1209,8 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
     b.at(do_b)
     cyclic = mir_const_class_can_cycle(t)
     if cyclic {
-      vis = lw.call_to(mt_i32, "avant_freeze_visit_enter", [b.copy_local(h)])
+      slot_op = lw.tmp(b.types.ptr_to(mt), b.rv_addr_raw(b.pl(h)))
+      vis = lw.call_to(mt_i32, "avant_freeze_visit_enter", [slot_op])
       seen_b = lw.tmp(mt_bool, b.rv_cmp(mop_ne, vis, b.c_i32(0)))
       walk_b = b.block()
       b.branch(seen_b, done_b, walk_b)
@@ -1226,7 +1227,8 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
     }
     if cyclic {
       lw.at(loc)
-      b.call(-1, "avant_freeze_visit_leave", [])
+      slot_end = lw.tmp(b.types.ptr_to(mt), b.rv_addr_raw(b.pl(h)))
+      b.call(-1, "avant_freeze_visit_leave", [slot_end])
     }
     b.goto(done_b)
     b.at(done_b)

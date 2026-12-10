@@ -545,8 +545,8 @@ void avant_array_thaw(void *arr, int32_t depth, uint64_t elem_size);
  * a fill and only this thread's method calls froze it. */
 void avant_array_hold(void **slot, uint64_t elem_size, const char *name, const char *site);
 int32_t avant_array_is_deep_frozen(void *arr);
-int32_t avant_freeze_visit_enter(void *obj);
-void avant_freeze_visit_leave(void);
+int32_t avant_freeze_visit_enter(void **slot);
+void avant_freeze_visit_leave(void **slot);
 void avant_array_unhold(void **slot);
 void avant_array_frozen_at(void *arr, int32_t op, int32_t site);
 /* A store through a struct method's receiver p (site: the store's), in a

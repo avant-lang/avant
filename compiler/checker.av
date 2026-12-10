@@ -1284,6 +1284,7 @@ pub class Checker {
     if k == st_hold {
       check_hold(stmt)
       check_block(stmt.body, expected, false)
+      cap_kill_defers_in(stmt.body)
       if at_tail && !(expected.is_void() || !fallthrough(stmt.body)) {
         fail(stmt.loc, "missing return value")
       }
@@ -1298,6 +1299,7 @@ pub class Checker {
         }
       }
       check_block(stmt.body, expected, false)
+      cap_kill_defers_in(stmt.body)
       if at_tail && !(expected.is_void() || !fallthrough(stmt.body)) {
         fail(stmt.loc, "missing return value")
       }
@@ -1360,6 +1362,7 @@ pub class Checker {
       region_uses = self.facts.use_cont.size
       region_kills = self.facts.kill_cont.size
       saved_facts = self.facts.fact_var.size
+      cap_kill_assigned_in(stmt.body)
       if cond = stmt.cond {
         ct = check_expr(cond)
         if !ct.is_bool() {
@@ -1374,7 +1377,6 @@ pub class Checker {
         push_loop_facts(cond, stmt.body)
         push_guard_facts(cond)
       }
-      cap_kill_assigned_in(stmt.body)
       self.loop_depth += 1
       pending_before = self.pending_arrays.size
       check_block(stmt.body, expected, false)
@@ -1553,15 +1555,18 @@ pub class Checker {
       }
       check_body(stmt.then_body, expected, false)
       self.pop_scope()
+      cap_kill_assigned_in(stmt.then_body)
       if stmt.else_bind.size > 0 {
         if fty = check_else_bind(stmt) {
           self.push_scope()
           bind(stmt.else_bind, fty)
           check_body(stmt.else_body, expected, false)
           self.pop_scope()
+          cap_kill_assigned_in(stmt.else_body)
         }
       } else if stmt.else_body.size > 0 {
         check_block(stmt.else_body, expected, false)
+        cap_kill_assigned_in(stmt.else_body)
       }
       if at_tail && !expected.is_void() {
         ok = false
@@ -1878,12 +1883,14 @@ pub class Checker {
     check_body(stmt.then_body, expected, false)
     self.pop_scope()
     self.end_for_vars(saved_for)
+    cap_kill_assigned_in(stmt.then_body)
     if stmt.else_bind.size > 0 {
       check_else_bind(stmt)
       return
     }
     if stmt.else_body.size > 0 {
       check_block(stmt.else_body, expected, false)
+      cap_kill_assigned_in(stmt.else_body)
     }
     if at_tail && !expected.is_void() {
       if !(stmt.else_body.size > 0 && !fallthrough(stmt.then_body) && !fallthrough(stmt.else_body)) {
@@ -3772,7 +3779,7 @@ pub class Checker {
       // i = Int.max, h[i + 1] would read the key Int.min).
       wrap_caught = false
       if ix.kind == ex_binary && (ix.op == tk_plus || ix.op == tk_minus) {
-        if il = ix.left, ir = ix.right, il.kind == ex_int || ir.kind == ex_int {
+        if il = ix.left, ir = ix.right, (il.kind == ex_int && il.int_bits <= 4611686018427387904) || (ir.kind == ex_int && ir.int_bits <= 4611686018427387904) {
           wrap_caught = true
         }
       }
@@ -3924,6 +3931,7 @@ pub class Checker {
       refuse_block_param_outer(b, "Array.new")
       self.push_scope()
       bind(b.params[0], t_int())
+      cap_kill_assigned_in(b.body)
       saved_loops = self.loop_depth
       self.loop_depth = 0
       s = inline_enter(b, "Array(T).new", elem)
@@ -3931,6 +3939,7 @@ pub class Checker {
       inline_leave(s)
       self.loop_depth = saved_loops
       self.pop_scope()
+      cap_kill_assigned_in(b.body)
       if !self.has_err() && !ty_assignable(bt, elem) {
         fail(b.body[b.body.size - 1].loc, "the lambda of Array(${elem.show()}).new(n, (i) { ... }) must end with a value of type ${elem.show()}, got ${bt.show()}")
       }

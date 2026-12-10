@@ -1019,7 +1019,7 @@ fn const_collect_implicit_methods(t: Ty, all: Array(Function), callees: Array(St
   }
   if t.is_class() || t.is_struct() {
     for g2 in all {
-      if (g2.name == "hash" || g2.name == "equals" || g2.name == "compare") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+      if (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
         callees.push(g2.emit_name)
       }
     }
@@ -1117,6 +1117,16 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
                 for cdef in checker_self.program.classes {
                   if cdef.name == t.name && cdef.mod_name == t.mod_name {
                     for fl in cdef.fields {
+                      if df = fl.default {
+                        const_flat_expr(df, stmts, exprs)
+                      }
+                    }
+                  }
+                }
+              } else if t.is_struct() && seen.add("#sdefaults:${t.mod_name}.${t.name}") {
+                for sdef in checker_self.program.structs {
+                  if sdef.name == t.name && sdef.mod_name == t.mod_name {
+                    for fl in sdef.fields {
                       if df = fl.default {
                         const_flat_expr(df, stmts, exprs)
                       }

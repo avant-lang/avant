@@ -575,7 +575,10 @@ static int cap_read(int fd, CapBuf *b) {
   if (got == 0) {
     return 0;
   }
-  if (b->big || b->n + (size_t)got > (size_t)AVANT_SIZE_MAX) {
+  if (b->big) {
+    return 1;
+  }
+  if (b->n + (size_t)got > (size_t)AVANT_SIZE_MAX) {
     b->big = 1;
     return 1;
   }

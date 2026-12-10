@@ -1492,6 +1492,9 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
         return cl + cr
       }
       if e.op == tk_star {
+        if !checker_self.expr_nonneg(l) || !checker_self.expr_nonneg(r) {
+          return -1
+        }
         cr = checker_self.cap_of_expr(r)
         if cr < 0 {
           return -1
@@ -1719,6 +1722,7 @@ pub fn (checker_self: Checker) divisor_proven(r: Expr): Bool {
 
 pub fn (checker_self: Checker) cap_after_assign(v: String, op: Int, val: Expr) {
   old_cap = checker_self.cap_of(v)
+  old_nn = checker_self.nn_proven(v)
   checker_self.cap_kill_guards(v)
   if op == tk_eq {
     if checker_self.is_sqrt_toi(val) && checker_self.sqrt_src_nonneg(val) {
@@ -1767,7 +1771,7 @@ pub fn (checker_self: Checker) cap_after_assign(v: String, op: Int, val: Expr) {
   }
   if op == tk_star_eq {
     cv2 = checker_self.cap_of_expr(val)
-    if old_cap >= 0 && cv2 >= 0 {
+    if old_nn && checker_self.expr_nonneg(val) && old_cap >= 0 && cv2 >= 0 {
       if old_cap == 0 || cv2 == 0 {
         checker_self.cap_put(v, 0)
       } else if old_cap > 9223372036854775807 / cv2 {
@@ -2018,6 +2022,8 @@ pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
     }
   }
   for name in names {
+    checker_self.kill_facts_for(name)
+    checker_self.cap_kill_guards(name)
     checker_self.cap_remove(name)
     if !keep_nn.has(name) {
       checker_self.nn_remove(name)
@@ -2025,6 +2031,31 @@ pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
     checker_self.sv_remove_var(name)
     checker_self.bv_remove_var(name)
     checker_self.cs_remove_var(name)
+  }
+}
+
+pub fn (checker_self: Checker) cap_kill_defers_in(body: Array(Stmt)) {
+  for stmt in body {
+    if stmt.kind == st_defer {
+      if e = stmt.expr {
+        names: Array(String) = []
+        checker_self.cap_collect_assigned_expr(e, names)
+        for name in names {
+          checker_self.kill_facts_for(name)
+          checker_self.cap_kill_guards(name)
+          checker_self.cap_remove(name)
+          checker_self.nn_remove(name)
+          checker_self.sv_remove_var(name)
+          checker_self.bv_remove_var(name)
+          checker_self.cs_remove_var(name)
+        }
+      }
+      checker_self.cap_kill_assigned_in(stmt.body)
+    } else {
+      checker_self.cap_kill_defers_in(stmt.then_body)
+      checker_self.cap_kill_defers_in(stmt.else_body)
+      checker_self.cap_kill_defers_in(stmt.body)
+    }
   }
 }
 
@@ -2265,7 +2296,7 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
     }
     return false
   }
-  if k == ex_hash_new {
+  if k == ex_hash_lit {
     // A literal's keys are hashed.
     if t = e.ty, key = t.key {
       return checker_self.reaches(key, cty)

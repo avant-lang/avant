@@ -440,6 +440,7 @@ typedef struct AvantRecover {
   int nogc;
   int arr_holds;
   int hash_probes;
+  size_t freeze_vis;
   char *what;
   char *site;
   /* The light jump buffer of a handler's recovery point
@@ -461,6 +462,8 @@ void avant_array_hold_drop(int n);
  * noted below it. */
 int avant_hash_probe_depth(void);
 void avant_hash_probe_drop(int n);
+size_t avant_freeze_visit_depth(void);
+void avant_freeze_visit_drop(size_t n);
 
 static __thread AvantRecover *g_recover;
 static __thread int g_cb_depth;
@@ -621,6 +624,7 @@ void avant_task_trapped(const char *what, const char *site) {
    * holders' frames are still intact. */
   avant_array_hold_drop(r->arr_holds);
   avant_hash_probe_drop(r->hash_probes);
+  avant_freeze_visit_drop(r->freeze_vis);
   /* The block's frames are left: the chain is the entry's again. */
   avant_gc_top = r->top;
   if (r->is_light) {
@@ -1591,6 +1595,7 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
+  rec.freeze_vis = avant_freeze_visit_depth();
   rec.what = NULL;
   rec.site = NULL;
   rec.is_light = 1;
@@ -1710,6 +1715,7 @@ static void run_task(AvantTask *t) {
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
+  rec.freeze_vis = avant_freeze_visit_depth();
   rec.what = NULL;
   rec.site = NULL;
   rec.is_light = 0;
@@ -1770,6 +1776,7 @@ static void run_par(Job *job) {
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
+  rec.freeze_vis = avant_freeze_visit_depth();
   rec.what = NULL;
   rec.site = NULL;
   rec.is_light = 1;

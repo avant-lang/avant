@@ -256,7 +256,7 @@ int32_t avant_array_is_deep_frozen(void *arr) {
   return (cap & 0x7fffffff) > holds ? 1 : 0;
 }
 
-static _Thread_local void **g_freeze_vis;
+static _Thread_local void ***g_freeze_vis;
 static _Thread_local size_t g_freeze_vis_n;
 static _Thread_local size_t g_freeze_vis_cap;
 static pthread_once_t g_freeze_vis_once = PTHREAD_ONCE_INIT;
@@ -275,18 +275,29 @@ static void freeze_vis_key_make(void) {
   g_freeze_vis_keyed = pthread_key_create(&g_freeze_vis_key, freeze_vis_exit) == 0;
 }
 
-int32_t avant_freeze_visit_enter(void *obj) {
-  if (!obj) {
+__attribute__((visibility("hidden"))) size_t avant_freeze_visit_depth(void) {
+  return g_freeze_vis_n;
+}
+
+__attribute__((visibility("hidden"))) void avant_freeze_visit_drop(size_t n) {
+  if (g_freeze_vis_n > n) {
+    g_freeze_vis_n = n;
+  }
+}
+
+int32_t avant_freeze_visit_enter(void **slot) {
+  if (!slot || !*slot) {
     return 1;
   }
+  void *obj = *slot;
   for (size_t i = 0; i < g_freeze_vis_n; i++) {
-    if (g_freeze_vis[i] == obj) {
+    if (*g_freeze_vis[i] == obj) {
       return 1;
     }
   }
   if (g_freeze_vis_n == g_freeze_vis_cap) {
     size_t ncap = g_freeze_vis_cap ? g_freeze_vis_cap * 2 : 16;
-    void **np = (void **)realloc(g_freeze_vis, ncap * sizeof(void *));
+    void ***np = (void ***)realloc(g_freeze_vis, ncap * sizeof(void **));
     if (!np) {
       g_freeze_vis_n = 0;
       avant_trap_text("out of memory in freeze visited stack");
@@ -300,11 +311,12 @@ int32_t avant_freeze_visit_enter(void *obj) {
     g_freeze_vis = np;
     g_freeze_vis_cap = ncap;
   }
-  g_freeze_vis[g_freeze_vis_n++] = obj;
+  g_freeze_vis[g_freeze_vis_n++] = slot;
   return 0;
 }
 
-void avant_freeze_visit_leave(void) {
+void avant_freeze_visit_leave(void **slot) {
+  (void)slot;
   if (g_freeze_vis_n > 0) {
     g_freeze_vis_n--;
   }

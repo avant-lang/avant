@@ -451,12 +451,13 @@ char *avant_zlib_gzip_uncompress(const char *s) {
     return avant_str_empty();
   }
   size_t max_out = 268435456u; /* 256 MiB ceiling */
-  size_t cap = (n > max_out / 4u) ? max_out : (n * 4u + 256u);
+  size_t cap_lim = max_out + 1u;
+  size_t cap = (n > max_out / 4u) ? cap_lim : (n * 4u + 256u);
   if (cap < 256u) {
     cap = 256u;
   }
-  if (cap > max_out) {
-    cap = max_out;
+  if (cap > cap_lim) {
+    cap = cap_lim;
   }
   uint8_t *buf = (uint8_t *)malloc(cap);
   if (!buf) {
@@ -468,15 +469,15 @@ char *avant_zlib_gzip_uncompress(const char *s) {
   size_t made = 0;
   for (;;) {
     if (made == cap) {
-      if (cap >= max_out) {
+      if (cap >= cap_lim) {
         free(buf);
         inflateEnd(&zs);
         set_status(2);
         return avant_str_empty();
       }
       size_t ncap = cap * 2;
-      if (ncap > max_out) {
-        ncap = max_out;
+      if (ncap > cap_lim) {
+        ncap = cap_lim;
       }
       uint8_t *nbuf = (uint8_t *)realloc(buf, ncap);
       if (!nbuf) {
@@ -493,6 +494,12 @@ char *avant_zlib_gzip_uncompress(const char *s) {
     zs.avail_out = out_chunk;
     rc = inflate(&zs, Z_NO_FLUSH);
     made += (size_t)(out_chunk - zs.avail_out);
+    if (made > max_out) {
+      free(buf);
+      inflateEnd(&zs);
+      set_status(2);
+      return avant_str_empty();
+    }
     if (rc == Z_STREAM_END) {
       if (zs.avail_in == 0) {
         break;
