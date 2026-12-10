@@ -629,7 +629,13 @@ pub fn (lw: MirLower) lower_lambda(e: Expr): MOperand {
         return zero
       }
       lw.at(e.loc)
-      lw.store_place(b.field(b.deref(b.pl(env)), i), b.types.layouts[el].fields[i], sv)
+      ft = b.types.layouts[el].fields[i]
+      if e.share_freeze && mir_shareable_holds_collection(e.cap_tys[i]) {
+        sh = lw.hold(sv, ft)
+        lw.freeze_shareable(b.copy_local(sh), e.cap_tys[i], e.loc)
+        sv = b.copy_local(sh)
+      }
+      lw.store_place(b.field(b.deref(b.pl(env)), i), ft, sv)
       i += 1
       continue
     }

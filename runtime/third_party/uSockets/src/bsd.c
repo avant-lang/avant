@@ -589,13 +589,26 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_listen_socket_unix(const char *path, int opti
 
     struct sockaddr_un server_address;
     memset(&server_address, 0, sizeof(server_address));
+    if (!path || strlen(path) >= sizeof(server_address.sun_path)) {
+        bsd_close_socket(listenFd);
+        return LIBUS_SOCKET_ERROR;
+    }
     server_address.sun_family = AF_UNIX;
     strcpy(server_address.sun_path, path);
     int size = offsetof(struct sockaddr_un, sun_path) + strlen(server_address.sun_path);
 #ifdef _WIN32
     _unlink(path);
 #else
-    unlink(path);
+    {
+        struct stat st_u;
+        if (lstat(path, &st_u) == 0) {
+            if (!S_ISSOCK(st_u.st_mode)) {
+                bsd_close_socket(listenFd);
+                return LIBUS_SOCKET_ERROR;
+            }
+            unlink(path);
+        }
+    }
 #endif
 
     if (bind(listenFd, (struct sockaddr *)&server_address, size) || listen(listenFd, 512)) {
@@ -774,6 +787,9 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_connect_socket_unix(const char *server_path, 
 
     struct sockaddr_un server_address;
     memset(&server_address, 0, sizeof(server_address));
+    if (!server_path || strlen(server_path) >= sizeof(server_address.sun_path)) {
+        return LIBUS_SOCKET_ERROR;
+    }
     server_address.sun_family = AF_UNIX;
     strcpy(server_address.sun_path, server_path);
     int size = offsetof(struct sockaddr_un, sun_path) + strlen(server_address.sun_path);

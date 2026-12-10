@@ -1,4 +1,5 @@
 /* ---- client fetch primitive ---- */
+#include <sys/un.h>
 
 /* request is the whole request (the head and the body), pinned for the
  * loop; sent is how much of it the socket has taken. sock is the
@@ -378,7 +379,8 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     /* Copy the GC-managed Unix socket path into C memory before entering
      * the native window so a concurrent moving GC cannot relocate `host`. */
     size_t hlen = avant_str_n(host);
-    if (hlen == 0 || memchr(host, 0, hlen) != NULL) {
+    if (hlen == 0 || hlen >= sizeof(((struct sockaddr_un *)0)->sun_path) ||
+        memchr(host, 0, hlen) != NULL) {
       avant_unpin((void *)request);
       us_timer_close(deadline);
       us_socket_context_free(0, ctx);
