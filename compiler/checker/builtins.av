@@ -898,6 +898,9 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
       parts.concat(fails)
       result = ty_union_build(parts)
     }
+    if !checker_self.has_err() && ty_holds_ptr(result) && !checker_self.ptrs_cross_here(result) {
+      checker_self.fail(b.loc, "a .parallel block's value cannot be a ${result.show()}: a Ptr is C memory, and it crosses to another task only in the module whose lib block declares its C type")
+    }
     checker_self.loop_depth = saved_loops
     checker_self.in_task -= 1
     checker_self.pop_scope()

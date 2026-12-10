@@ -627,6 +627,49 @@ fn root_matches_cap(root: Expr, name: String): Bool {
 // struct method `name.bump()`).
 pub fn lam_assigns_name(body: Array(Stmt), name: String, rw: ReceiverWrites): Bool {
   for st in body {
+    if st.kind == st_if {
+      pre_shadowed = false
+      for pre in st.pre {
+        if !pre_shadowed && lam_assigns_name([pre], name, rw) {
+          return true
+        }
+        if pre.bind == name {
+          pre_shadowed = true
+        }
+      }
+      if !pre_shadowed {
+        if c = st.cond, lam_assigns_name_expr(c, name, rw) {
+          return true
+        }
+        if st.bind != name && lam_assigns_name(st.then_body, name, rw) {
+          return true
+        }
+      }
+      if st.else_bind != name && lam_assigns_name(st.else_body, name, rw) {
+        return true
+      }
+      continue
+    }
+    if st.kind == st_while {
+      pre_shadowed = false
+      for pre in st.pre {
+        if !pre_shadowed && lam_assigns_name([pre], name, rw) {
+          return true
+        }
+        if pre.bind == name {
+          pre_shadowed = true
+        }
+      }
+      if !pre_shadowed {
+        if c = st.cond, lam_assigns_name_expr(c, name, rw) {
+          return true
+        }
+        if st.bind != name && lam_assigns_name(st.body, name, rw) {
+          return true
+        }
+      }
+      continue
+    }
     if st.kind == st_assign {
       if t = st.target {
         root = field_chain_root(t)
@@ -693,11 +736,22 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
     }
   }
   for cs in e.cases {
-    if lam_assigns_name(cs.body, name, rw) {
+    shadowed = false
+    for lb in cs.labels {
+      if lb.bind == name {
+        shadowed = true
+      }
+      for bn in lb.binds {
+        if bn == name {
+          shadowed = true
+        }
+      }
+    }
+    if !shadowed && lam_assigns_name(cs.body, name, rw) {
       return true
     }
   }
-  if lam_assigns_name(e.else_body, name, rw) {
+  if !(expr_is_else_guard(e) && e.ident == name) && lam_assigns_name(e.else_body, name, rw) {
     return true
   }
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
@@ -1457,6 +1511,12 @@ pub fn (checker_self: Checker) copyable_bits(ty: Ty): Bool {
   if ty.is_ptr() {
     return checker_self.ptr_crosses_here(ty)
   }
+  if ty.is_carray() {
+    if e = ty.inner {
+      return checker_self.copyable_bits(e)
+    }
+    return false
+  }
   if ty.is_struct() {
     for field in ty.fields {
       if !checker_self.copyable_bits(field.ty) {
@@ -1675,6 +1735,12 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
     }
     return true
   }
+  if ty.is_carray() {
+    if e = ty.inner {
+      return checker_self.leaves_mutex_with_seen(e, seen)
+    }
+    return false
+  }
   if ty.is_struct() {
     for field in ty.fields {
       if !checker_self.leaves_mutex_with_seen(field.ty, seen) {
@@ -1823,32 +1889,49 @@ pub fn (checker_self: Checker) walk_spawn_stmt(stmt: Stmt, node: Expr, seen: Has
     return
   }
   if k == st_if {
-    checker_self.walk_spawn_stmts(stmt.pre, node, seen)
+    mark = checker_self.spawn_skip.size
+    for pre in stmt.pre {
+      checker_self.walk_spawn_stmt(pre, node, seen)
+      checker_self.spawn_skip_push(pre.bind)
+    }
     if c = stmt.cond {
       checker_self.walk_spawn_expr(c, node, seen)
     }
+    checker_self.spawn_skip_push(stmt.bind)
     checker_self.walk_spawn_stmts(stmt.then_body, node, seen)
+    checker_self.spawn_skip_pop_to(mark)
+    emark = checker_self.spawn_skip.size
+    checker_self.spawn_skip_push(stmt.else_bind)
     checker_self.walk_spawn_stmts(stmt.else_body, node, seen)
+    checker_self.spawn_skip_pop_to(emark)
     return
   }
   if k == st_while {
-    checker_self.walk_spawn_stmts(stmt.pre, node, seen)
+    mark = checker_self.spawn_skip.size
+    for pre in stmt.pre {
+      checker_self.walk_spawn_stmt(pre, node, seen)
+      checker_self.spawn_skip_push(pre.bind)
+    }
     if c = stmt.cond {
       checker_self.walk_spawn_expr(c, node, seen)
     }
+    checker_self.spawn_skip_push(stmt.bind)
     checker_self.walk_spawn_stmts(stmt.body, node, seen)
+    checker_self.spawn_skip_pop_to(mark)
     return
   }
   if k == st_assign {
     if target = stmt.target {
       if target.kind == ex_name {
-        if ty = checker_self.lookup(target.ident) {
-          if node.kind == ex_lambda {
-            checker_self.fail(target.loc, "${handler_word(node)} cannot assign to ${target.ident}: ${handler_runs_one(node)}, so the captured variable would be written by several threads; keep a value the handlers change in a Mutex")
-          } else if task_word(node) == "spawn" {
-            checker_self.fail(target.loc, "spawn cannot assign to ${target.ident}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
-          } else {
-            checker_self.fail(target.loc, ".parallel cannot assign to ${target.ident}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+        if !checker_self.spawn_skip_has(target.ident) {
+          if ty = checker_self.lookup(target.ident) {
+            if node.kind == ex_lambda {
+              checker_self.fail(target.loc, "${handler_word(node)} cannot assign to ${target.ident}: ${handler_runs_one(node)}, so the captured variable would be written by several threads; keep a value the handlers change in a Mutex")
+            } else if task_word(node) == "spawn" {
+              checker_self.fail(target.loc, "spawn cannot assign to ${target.ident}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
+            } else {
+              checker_self.fail(target.loc, ".parallel cannot assign to ${target.ident}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+            }
           }
         }
       } else if checker_self.spawn_array_frozen(target) {
@@ -1928,7 +2011,12 @@ pub fn (checker_self: Checker) walk_spawn_expr(expr: Expr, node: Expr, seen: Has
       checker_self.walk_spawn_expr(arg, node, seen)
     }
     if b = expr.block {
+      mark = checker_self.spawn_skip.size
+      for p in b.params {
+        checker_self.spawn_skip_push(p)
+      }
       checker_self.walk_spawn_stmts(b.body, node, seen)
+      checker_self.spawn_skip_pop_to(mark)
     }
     return
   }
@@ -2037,22 +2125,47 @@ pub fn (checker_self: Checker) walk_spawn_expr(expr: Expr, node: Expr, seen: Has
       checker_self.walk_spawn_expr(c, node, seen)
     }
     for c in expr.cases {
+      mark = checker_self.spawn_skip.size
+      for lb in c.labels {
+        checker_self.spawn_skip_push(lb.bind)
+        for bn in lb.binds {
+          checker_self.spawn_skip_push(bn)
+        }
+      }
       checker_self.walk_spawn_stmts(c.body, node, seen)
+      checker_self.spawn_skip_pop_to(mark)
     }
     if expr.has_else {
+      emark = checker_self.spawn_skip.size
+      if expr_is_else_guard(expr) {
+        checker_self.spawn_skip_push(expr.ident)
+      }
       checker_self.walk_spawn_stmts(expr.else_body, node, seen)
+      checker_self.spawn_skip_pop_to(emark)
     }
     return
   }
   if k == ex_lambda {
     if b = expr.block {
       mark = checker_self.spawn_skip.size
-      checker_self.spawn_skip.concat(b.params)
-      checker_self.walk_spawn_stmts(b.body, node, seen)
-      while checker_self.spawn_skip.size > mark {
-        dropped = checker_self.spawn_skip.pop()
+      for p in b.params {
+        checker_self.spawn_skip_push(p)
       }
+      checker_self.walk_spawn_stmts(b.body, node, seen)
+      checker_self.spawn_skip_pop_to(mark)
     }
+  }
+}
+
+fn (checker_self: Checker) spawn_skip_push(name: String) {
+  if name.size > 0 && name != "_" {
+    checker_self.spawn_skip.push(name)
+  }
+}
+
+fn (checker_self: Checker) spawn_skip_pop_to(mark: Int) {
+  while checker_self.spawn_skip.size > mark {
+    dropped = checker_self.spawn_skip.pop()
   }
 }
 

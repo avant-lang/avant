@@ -1824,6 +1824,42 @@ pub fn c_field_ok(ty: Ty): Bool {
   false
 }
 
+pub fn c_ty_has_gc_ref(ty: Ty, seen: Set(String)): Bool {
+  if ty.is_string() {
+    return true
+  }
+  if r = ty_opt_ref(ty), r.is_string() {
+    return true
+  }
+  if ty.is_union() {
+    for m in ty.members {
+      if c_ty_has_gc_ref(m, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_carray() {
+    if e = ty.inner {
+      return c_ty_has_gc_ref(e, seen)
+    }
+    return false
+  }
+  if ty.is_clayout() {
+    key = "${ty.mod_name}::${ty.name}"
+    if !seen.add(key) {
+      return false
+    }
+    for f in ty.fields {
+      if c_ty_has_gc_ref(f.ty, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  false
+}
+
 // The N of a C array field `T[N]`: an integer literal, or a constant of
 // the layout's module written as one (`const msg_len = 504`); 0 after an
 // error.
@@ -1892,6 +1928,10 @@ pub fn fill_clayout_fields(resolver: TypeResolver, layout: CLayout, ready: Hash(
     }
     if !c_field_ok(ty) {
       resolver.fail(field.loc, "C layout fields must be C types, not ${ty.show()}")
+      return
+    }
+    if layout.is_union && c_ty_has_gc_ref(ty, Set(String).new()) {
+      resolver.fail(field.loc, "a C union field cannot hold a GC-managed String (use Ptr(UInt8) or Ptr(Int8) instead)")
       return
     }
     resolved.push(TyField.new(field.name, ty))

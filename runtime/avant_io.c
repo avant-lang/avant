@@ -149,7 +149,7 @@ int32_t avant_mutant_id(void) {
 void *avant_argv(void) {
   AvantArray *cur = __atomic_load_n(&g_argv_arr, __ATOMIC_ACQUIRE);
   if (cur) {
-    return cur;
+    return avant_array_copy(cur, sizeof(char *), AVANT_TYPE_PTRS);
   }
 
   int32_t n = g_argv_set ? g_argc : 0;
@@ -174,9 +174,11 @@ void *avant_argv(void) {
   void *expected = NULL;
   if (!__atomic_compare_exchange_n(&g_argv_arr, &expected, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     avant_unpin(a);
-    return expected;
+    cur = (AvantArray *)expected;
+  } else {
+    cur = a;
   }
-  return a;
+  return avant_array_copy(cur, sizeof(char *), AVANT_TYPE_PTRS);
 }
 
 /* The error of the last failed prelude file or process call on this

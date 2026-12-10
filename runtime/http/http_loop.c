@@ -58,21 +58,39 @@ static ListenReg *g_listen_regs;
 static int g_listen_n;
 static int g_listen_cap;
 
-static int listen_port_taken(const char *host, int32_t port,
-                             AvantHttpServer *self) {
+/* Atomically checks whether (host, port) is already claimed by another
+ * server and, if not, reserves it for `srv` under g_listen_mu.
+ * Returns 0 on success, 1 if already taken, -1 on OOM. */
+static int listen_reg_reserve(const char *host, int32_t port,
+                              AvantHttpServer *srv) {
   int i;
-  int taken = 0;
   pthread_mutex_lock(&g_listen_mu);
   for (i = 0; i < g_listen_n; i++) {
-    if (g_listen_regs[i].srv != self &&
+    if (g_listen_regs[i].srv != srv &&
         g_listen_regs[i].port == port &&
         strcmp(g_listen_regs[i].host, host) == 0) {
-      taken = 1;
-      break;
+      pthread_mutex_unlock(&g_listen_mu);
+      return 1;
     }
   }
+  if (g_listen_n == g_listen_cap) {
+    int cap = g_listen_cap ? g_listen_cap * 2 : 8;
+    ListenReg *next = (ListenReg *)realloc(g_listen_regs,
+                                           (size_t)cap * sizeof(ListenReg));
+    if (!next) {
+      pthread_mutex_unlock(&g_listen_mu);
+      return -1;
+    }
+    g_listen_regs = next;
+    g_listen_cap = cap;
+  }
+  snprintf(g_listen_regs[g_listen_n].host,
+           sizeof(g_listen_regs[g_listen_n].host), "%s", host);
+  g_listen_regs[g_listen_n].port = port;
+  g_listen_regs[g_listen_n].srv = srv;
+  g_listen_n++;
   pthread_mutex_unlock(&g_listen_mu);
-  return taken;
+  return 0;
 }
 
 static void listen_reg_add(const char *host, int32_t port,
@@ -347,11 +365,14 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     return NULL;
   }
   srv->nloops = n;
-  if (port != 0 && listen_port_taken(host, (int32_t)port, srv)) {
-    free(srv->loops);
-    free(srv);
-    set_status(1);
-    return NULL;
+  if (port != 0) {
+    int r = listen_reg_reserve(host, (int32_t)port, srv);
+    if (r != 0) {
+      free(srv->loops);
+      free(srv);
+      set_status(r < 0 ? 4 : 1);
+      return NULL;
+    }
   }
   for (i = 0; i < n; i++) {
     int32_t p = i == 0 ? (int32_t)port : srv->port;
@@ -366,7 +387,9 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
           0, (struct us_socket_t *)srv->loops[0].listen);
     }
   }
-  listen_reg_add(host, srv->port, srv);
+  if (port == 0) {
+    listen_reg_add(host, srv->port, srv);
+  }
   srv_live_add(srv);
   return srv;
 }

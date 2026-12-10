@@ -706,6 +706,129 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
   return 0;
 }
 
+static int ssl_poll_with_deadline(int fd, short events, const struct timespec *deadline, int *saved_errno) {
+  for (;;) {
+    int64_t rem = ssl_remaining_ms(deadline);
+    if (rem <= 0) {
+      *saved_errno = ETIMEDOUT;
+      return -1;
+    }
+    int poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, poll_ms);
+    if (pr > 0) {
+      return 0;
+    }
+    if (pr == 0) {
+      *saved_errno = ETIMEDOUT;
+      return -1;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    *saved_errno = errno;
+    return -1;
+  }
+}
+
+static ssize_t ssl_read_tls_native(AvantTlsConn *c, void *dst, size_t want,
+                                   int has_deadline, const struct timespec *deadline) {
+  if (!has_deadline) {
+    ssize_t got = 0;
+    for (;;) {
+      errno = 0;
+      ERR_clear_error();
+      got = (ssize_t)SSL_read(c->ssl, dst, (int)want);
+      if (got > 0) {
+        return got;
+      }
+      int err = SSL_get_error(c->ssl, (int)got);
+      if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
+           err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+        continue;
+      }
+      if (err == SSL_ERROR_ZERO_RETURN) {
+        return 0;
+      }
+      if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
+           err == SSL_ERROR_WANT_WRITE) && errno != 0) {
+        set_err(strerror(errno));
+      } else {
+        set_err_openssl("TLS read failed (unexpected EOF or protocol error)");
+      }
+      g_ssl_status = -1;
+      return -1;
+    }
+  }
+
+  int orig_flags = fcntl(c->fd, F_GETFL, 0);
+  if (orig_flags < 0) {
+    set_err(strerror(errno));
+    g_ssl_status = -1;
+    return -1;
+  }
+  int nonblock_set = 0;
+  if (!(orig_flags & O_NONBLOCK)) {
+    if (fcntl(c->fd, F_SETFL, orig_flags | O_NONBLOCK) < 0) {
+      set_err(strerror(errno));
+      g_ssl_status = -1;
+      return -1;
+    }
+    nonblock_set = 1;
+  }
+
+  ssize_t got = 0;
+  for (;;) {
+    errno = 0;
+    ERR_clear_error();
+    got = (ssize_t)SSL_read(c->ssl, dst, (int)want);
+    if (got > 0) {
+      break;
+    }
+    int err = SSL_get_error(c->ssl, (int)got);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      short events = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+      int poll_err = 0;
+      if (ssl_poll_with_deadline(c->fd, events, deadline, &poll_err) < 0) {
+        set_err(strerror(poll_err ? poll_err : ETIMEDOUT));
+        g_ssl_status = -1;
+        got = -1;
+        break;
+      }
+      continue;
+    }
+    if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
+      if (ssl_remaining_ms(deadline) <= 0) {
+        set_err(strerror(ETIMEDOUT));
+        g_ssl_status = -1;
+        got = -1;
+        break;
+      }
+      continue;
+    }
+    if (err == SSL_ERROR_ZERO_RETURN) {
+      got = 0;
+    } else if (err == SSL_ERROR_SYSCALL && errno != 0) {
+      set_err(strerror(errno));
+      g_ssl_status = -1;
+      got = -1;
+    } else {
+      set_err_openssl("TLS read failed (unexpected EOF or protocol error)");
+      g_ssl_status = -1;
+      got = -1;
+    }
+    break;
+  }
+
+  if (nonblock_set) {
+    (void)fcntl(c->fd, F_SETFL, orig_flags);
+  }
+  return got;
+}
+
 int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
   AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
   g_ssl_err[0] = 0;
@@ -729,11 +852,27 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
   if (has_deadline) {
     deadline = ssl_deadline_after_ms(orig_timeout);
   }
+  int orig_flags = -1;
+  int nonblock_set = 0;
   int timeout_adjusted = 0;
   int first_iter = 1;
   size_t sent = 0;
   int failed = 0;
-  while (sent < n) {
+  if (c->is_tls && has_deadline) {
+    orig_flags = fcntl(c->fd, F_GETFL, 0);
+    if (orig_flags < 0) {
+      set_err(strerror(errno));
+      failed = 1;
+    } else if (!(orig_flags & O_NONBLOCK)) {
+      if (fcntl(c->fd, F_SETFL, orig_flags | O_NONBLOCK) < 0) {
+        set_err(strerror(errno));
+        failed = 1;
+      } else {
+        nonblock_set = 1;
+      }
+    }
+  }
+  while (!failed && sent < n) {
     if (!first_iter && has_deadline) {
       int64_t rem = ssl_remaining_ms(&deadline);
       if (rem <= 0) {
@@ -741,8 +880,10 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
         failed = 1;
         break;
       }
-      ssl_set_timeout_opt(c->fd, SO_SNDTIMEO, rem);
-      timeout_adjusted = 1;
+      if (!c->is_tls) {
+        ssl_set_timeout_opt(c->fd, SO_SNDTIMEO, rem);
+        timeout_adjusted = 1;
+      }
     }
     first_iter = 0;
     ssize_t w;
@@ -753,6 +894,16 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
       w = (ssize_t)SSL_write(c->ssl, p + sent, chunk);
       if (w <= 0) {
         int serr = SSL_get_error(c->ssl, (int)w);
+        if (has_deadline && (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE)) {
+          short events = (serr == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+          int poll_err = 0;
+          if (ssl_poll_with_deadline(c->fd, events, &deadline, &poll_err) < 0) {
+            set_err(strerror(poll_err ? poll_err : ETIMEDOUT));
+            failed = 1;
+            break;
+          }
+          continue;
+        }
         if ((serr == SSL_ERROR_SYSCALL || serr == SSL_ERROR_WANT_READ ||
              serr == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
           continue;
@@ -778,6 +929,9 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
       }
     }
     sent += (size_t)w;
+  }
+  if (nonblock_set) {
+    (void)fcntl(c->fd, F_SETFL, orig_flags);
   }
   if (timeout_adjusted) {
     ssl_set_timeout_opt(c->fd, SO_SNDTIMEO, orig_timeout);
@@ -824,40 +978,7 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   int timeout_adjusted = 0;
   ssize_t got = 0;
   if (c->is_tls) {
-    for (;;) {
-      errno = 0;
-      ERR_clear_error();
-      got = (ssize_t)SSL_read(c->ssl, buf, (int)want);
-      if (got > 0) {
-        break;
-      }
-      int err = SSL_get_error(c->ssl, (int)got);
-      if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
-           err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
-        if (has_deadline) {
-          int64_t rem = ssl_remaining_ms(&deadline);
-          if (rem <= 0) {
-            set_err(strerror(ETIMEDOUT));
-            g_ssl_status = -1;
-            break;
-          }
-          ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
-          timeout_adjusted = 1;
-        }
-        continue;
-      }
-      if (err == SSL_ERROR_ZERO_RETURN) {
-        got = 0;
-      } else if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
-                  err == SSL_ERROR_WANT_WRITE) && errno != 0) {
-        set_err(strerror(errno));
-        g_ssl_status = -1;
-      } else {
-        set_err_openssl("TLS read failed (unexpected EOF or protocol error)");
-        g_ssl_status = -1;
-      }
-      break;
-    }
+    got = ssl_read_tls_native(c, buf, want, has_deadline, &deadline);
   } else {
     for (;;) {
       got = recv(c->fd, buf, want, 0);
@@ -936,40 +1057,7 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
   int timeout_adjusted = 0;
   ssize_t got = 0;
   if (c->is_tls) {
-    for (;;) {
-      errno = 0;
-      ERR_clear_error();
-      got = (ssize_t)SSL_read(c->ssl, dst + cur, (int)want);
-      if (got > 0) {
-        break;
-      }
-      int err = SSL_get_error(c->ssl, (int)got);
-      if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
-           err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
-        if (has_deadline) {
-          int64_t rem = ssl_remaining_ms(&deadline);
-          if (rem <= 0) {
-            set_err(strerror(ETIMEDOUT));
-            g_ssl_status = -1;
-            break;
-          }
-          ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
-          timeout_adjusted = 1;
-        }
-        continue;
-      }
-      if (err == SSL_ERROR_ZERO_RETURN) {
-        got = 0;
-      } else if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
-                  err == SSL_ERROR_WANT_WRITE) && errno != 0) {
-        set_err(strerror(errno));
-        g_ssl_status = -1;
-      } else {
-        set_err_openssl("TLS read failed (unexpected EOF or protocol error)");
-        g_ssl_status = -1;
-      }
-      break;
-    }
+    got = ssl_read_tls_native(c, dst + cur, want, has_deadline, &deadline);
   } else {
     for (;;) {
       got = recv(c->fd, dst + cur, want, 0);

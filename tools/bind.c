@@ -1293,7 +1293,8 @@ static int map_field_type(Bind *b, CXType t, char *avant, size_t avant_n, int *s
       return 0;
     }
     if (is_char_type(et)) {
-      copy_name(elem, sizeof(elem), "Int8");
+      const char *cname = scalar_name(et);
+      copy_name(elem, sizeof(elem), cname ? cname : "Int8");
       esize = 1;
       ealign = 1;
     } else if (et.kind == CXType_Enum) {
