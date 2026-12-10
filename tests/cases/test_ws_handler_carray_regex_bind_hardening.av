@@ -86,7 +86,7 @@ fn main: Int {
   t.test("http-handler-lambda-capture-copy-and-mutation-refusal", () {
     p_field = "${dir}/handler_mut_struct_field.av"
     _ = fs.write(p_field, "import std.http\n\nstruct Counter {\n  pub x: Int\n}\n\nfn main {\n  if srv = http.listen(0) {\n    c = Counter { x: 1 }\n    srv.get(\"/\", (req) {\n      _ = req\n      c.x += 1\n      http.Response.text(\"\${c.x}\")\n    })\n  }\n}\n")
-    t.rejects(p_field, "cannot mutate captured variable c")
+    t.rejects(p_field, "an HTTP handler cannot assign to c")
 
     p_method = "${dir}/handler_mut_struct_method.av"
     _ = fs.write(p_method, "import std.http\n\nstruct Counter {\n  pub x: Int\n\n  pub fn bump {\n    self.x += 1\n  }\n}\n\nfn main {\n  if srv = http.listen(0) {\n    c = Counter { x: 1 }\n    srv.get(\"/\", (req) {\n      _ = req\n      c.bump()\n      http.Response.text(\"\${c.x}\")\n    })\n  }\n}\n")

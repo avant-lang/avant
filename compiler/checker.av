@@ -284,6 +284,7 @@ pub class Checker {
   pub finalizer_lambdas: Array(Expr) = []
   pub handler_lambdas: Array(Expr) = []
   pub handler_lambda_methods: Array(String) = []
+  pub task_blocks: Array(Expr) = []
   pub lam_exprs: Array(Expr) = []
   pub lam_scopes: Array(Int) = []
   pub lambda_infer: Bool = false
@@ -2225,6 +2226,10 @@ pub class Checker {
       if target.kind == ex_name && !target.implicit_field {
         if target.ident == "self" {
           fail(stmt.loc, "cannot assign to self")
+          return
+        }
+        if lookup(target.ident).is_nil() && implicit_field(target.ident).is_some() {
+          refuse_bare_field_write(target, stmt.loc)
           return
         }
       }

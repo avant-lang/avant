@@ -85,22 +85,23 @@ pub fn ll_gc_frame_layout(e: LlEmit, f: MFunc) {
   }
   e.frame_words = w
   if w <= 62 {
-    d = 1
+    d = 1u64
     for r in roots {
-      bit = 2
-      k = 0
-      while k < r {
-        bit *= 2
-        k += 1
-      }
-      d += bit
+      d = d | (2u64 << r.to_u64())
     }
-    e.frame_desc = "i64 ${d}"
+    e.frame_desc = "i64 ${d.wrap_i()}"
     return
   }
+  uniq: Array(Int) = []
+  seen_root = Set(Int).new()
+  for r in roots {
+    if seen_root.add(r) {
+      uniq.push(r)
+    }
+  }
   name = "@__avant_frame_map.${e.frame_maps.size}"
-  text = "${name} = private unnamed_addr constant { i64, [${roots.size} x i32] } { i64 ${roots.size}, [${roots.size} x i32] ["
-  for j, root in roots {
+  text = "${name} = private unnamed_addr constant { i64, [${uniq.size} x i32] } { i64 ${uniq.size}, [${uniq.size} x i32] ["
+  for j, root in uniq {
     if j > 0 {
       text = text + ", "
     }

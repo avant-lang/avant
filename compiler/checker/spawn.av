@@ -681,8 +681,16 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
       }
     }
   }
-  if b = e.block, lam_assigns_name(b.body, name, rw) {
-    return true
+  if b = e.block {
+    shadowed = false
+    for p in b.params {
+      if p == name {
+        shadowed = true
+      }
+    }
+    if !shadowed && lam_assigns_name(b.body, name, rw) {
+      return true
+    }
   }
   for cs in e.cases {
     if lam_assigns_name(cs.body, name, rw) {
@@ -810,7 +818,7 @@ pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
 // captures are copied into fresh cells (`copy_caps`) and any Array/Hash
 // captures are frozen at closure creation (`share_freeze`).
 pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
-  if (checker_self.shared_fn_tys.size == 0 && checker_self.finalizer_lambdas.size == 0 && checker_self.handler_lambdas.size == 0) || checker_self.any_err() {
+  if (checker_self.shared_fn_tys.size == 0 && checker_self.finalizer_lambdas.size == 0 && checker_self.handler_lambdas.size == 0 && checker_self.task_blocks.size == 0) || checker_self.any_err() {
     return
   }
   all: Array(Function) = []
@@ -871,6 +879,20 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
       if b = lam.block, lam_assigns_name(b.body, cap_name, rw) {
         checker_self.fail(lam.loc, "${handler_word(node)} cannot mutate captured variable ${cap_name}, which is shared across threads; keep changing state in a Mutex")
         return
+      }
+    }
+  }
+  for task in checker_self.task_blocks {
+    if b = task.block {
+      for ci, cap_name in task.cap_names {
+        if task.cap_tys[ci].is_struct() && lam_assigns_name(b.body, cap_name, rw) {
+          if task_word(task) == "spawn" {
+            checker_self.fail(task.loc, "spawn cannot mutate captured ${cap_name}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
+          } else {
+            checker_self.fail(task.loc, ".parallel cannot mutate captured ${cap_name}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+          }
+          return
+        }
       }
     }
   }
@@ -1776,6 +1798,14 @@ pub fn frozen_until(node: Expr): String {
 pub fn (checker_self: Checker) collect_spawn_captures(expr: Expr, body: Array(Stmt)) {
   seen = Hash(String, Int).new()
   checker_self.walk_spawn_stmts(body, expr, seen)
+  if !checker_self.has_err() {
+    for ct in expr.cap_tys {
+      if ct.is_struct() {
+        checker_self.task_blocks.push(expr)
+        break
+      }
+    }
+  }
 }
 
 pub fn (checker_self: Checker) walk_spawn_stmts(body: Array(Stmt), node: Expr, seen: Hash(String, Int)) {
@@ -1826,6 +1856,18 @@ pub fn (checker_self: Checker) walk_spawn_stmt(stmt: Stmt, node: Expr, seen: Has
         checker_self.fail(target.loc, checker_self.frozen_mutate_msg(node, root))
         checker_self.walk_spawn_expr(target, node, seen)
       } else {
+        root = field_chain_root(target)
+        if root.kind == ex_name && !checker_self.spawn_skip_has(root.ident) {
+          if ty = checker_self.lookup(root.ident), ty.is_struct() {
+            if node.kind == ex_lambda {
+              checker_self.fail(target.loc, "${handler_word(node)} cannot assign to ${root.ident}: ${handler_runs_one(node)}, so the captured variable would be written by several threads; keep a value the handlers change in a Mutex")
+            } else if task_word(node) == "spawn" {
+              checker_self.fail(target.loc, "spawn cannot assign to ${root.ident}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
+            } else {
+              checker_self.fail(target.loc, ".parallel cannot assign to ${root.ident}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+            }
+          }
+        }
         checker_self.walk_spawn_expr(target, node, seen)
       }
     }
@@ -1892,16 +1934,19 @@ pub fn (checker_self: Checker) walk_spawn_expr(expr: Expr, node: Expr, seen: Has
   }
   if k == ex_unary {
     if expr.op == tk_amp {
-      if inner = expr.inner, inner.kind == ex_name && !checker_self.spawn_skip_has(inner.ident) {
-        if _ = checker_self.lookup(inner.ident) {
-          if node.kind == ex_lambda {
-            checker_self.fail(inner.loc, "${handler_word(node)} cannot assign to ${inner.ident}: ${handler_runs_one(node)}, so the captured variable would be written by several threads; keep a value the handlers change in a Mutex")
-          } else if task_word(node) == "spawn" {
-            checker_self.fail(inner.loc, "spawn cannot assign to ${inner.ident}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
-          } else {
-            checker_self.fail(inner.loc, ".parallel cannot assign to ${inner.ident}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+      if inner = expr.inner {
+        root = field_chain_root(inner)
+        if root.kind == ex_name && !checker_self.spawn_skip_has(root.ident) {
+          if ty = checker_self.lookup(root.ident), inner.kind == ex_name || ty.is_struct() {
+            if node.kind == ex_lambda {
+              checker_self.fail(inner.loc, "${handler_word(node)} cannot assign to ${root.ident}: ${handler_runs_one(node)}, so the captured variable would be written by several threads; keep a value the handlers change in a Mutex")
+            } else if task_word(node) == "spawn" {
+              checker_self.fail(inner.loc, "spawn cannot assign to ${root.ident}: the task has its own copy, made when it starts, and the copy is read-only; give the new value as the block's value and read it from join")
+            } else {
+              checker_self.fail(inner.loc, ".parallel cannot assign to ${root.ident}: each body has its own copy, and the copy is read-only; give the new value as the body's value, which .parallel returns in its array")
+            }
+            return
           }
-          return
         }
       }
     }
