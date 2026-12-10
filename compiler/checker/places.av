@@ -253,6 +253,27 @@ fn shadow_rename_stmt(st: Stmt, map: Hash(String, String)) {
     shadow_rename_stmts(st.body, sub)
     return
   }
+  if st.kind == st_if {
+    cur_map = map
+    for pre in st.pre {
+      shadow_rename_stmt(pre, cur_map)
+      if pre.bind.size > 0 {
+        cur_map = shadow_map_drop(cur_map, [pre.bind])
+      }
+    }
+    if c = st.cond {
+      shadow_rename_expr(c, cur_map)
+    }
+    if st.then_body.size > 0 {
+      then_map = if st.bind.size > 0 { shadow_map_drop(cur_map, [st.bind]) } else { cur_map }
+      shadow_rename_stmts(st.then_body, then_map)
+    }
+    if st.else_body.size > 0 {
+      else_map = if st.else_bind.size > 0 { shadow_map_drop(map, [st.else_bind]) } else { map }
+      shadow_rename_stmts(st.else_body, else_map)
+    }
+    return
+  }
   if e = st.expr {
     shadow_rename_expr(e, map)
   }

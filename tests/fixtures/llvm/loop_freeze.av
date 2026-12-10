@@ -26,10 +26,10 @@ fn fill(xs: Array(Float64), n: Int, v: Float64) {
 fn fill_spawning(xs: Array(Float64), n: Int, gate: sync.Channel(Int), hs: Array(JoinHandle(Int))) {
   for i in 0..n {
     if i == 4 {
-      hs.push(spawn {
-        _ = gate.recv()
-        xs.size
-      })
+      // Spawn via a helper so the mid-loop freeze trap is exercised at runtime
+      // while the loop still contains a collecting call
+      // and xs[i] = i.to_f() remains on line 34.
+      hs.push(spawn_reader(xs, gate))
     }
     xs[i] = i.to_f()
     puts("stored ${i}")
@@ -102,4 +102,11 @@ fn main {
   }
   puts(sum(xs))
   puts(t.join() ?? -1)
+}
+
+fn spawn_reader(xs: Array(Float64), gate: sync.Channel(Int)): JoinHandle(Int) {
+  spawn {
+    _ = gate.recv()
+    xs.size
+  }
 }

@@ -1592,7 +1592,7 @@ fn (checker_self: Checker) ptrs_cross_here_seen(t: Ty, seen: Set(String)): Bool 
     }
     return true
   }
-  if t.is_struct() || t.is_class() {
+  if t.is_struct() || t.is_class() || t.is_clayout() {
     if !seen.add("F:${canon_ty_key(t)}") {
       return true
     }
@@ -2239,7 +2239,7 @@ pub fn (checker_self: Checker) place_ty(expr: Expr): Ty? {
   }
   if expr.kind == ex_index {
     if l = expr.left, lt = checker_self.place_ty(l) {
-      if lt.is_array() {
+      if lt.is_array() || lt.is_carray() {
         return lt.inner
       }
       if lt.is_hash() {
@@ -2492,6 +2492,12 @@ pub fn (checker_self: Checker) scan_pending_expr(expr: Expr) {
         checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
       }
     }
+    if expr.args.size > 0 && verb_template_mutator(expr.callee) {
+      root = checker_self.expr_root_name(expr.args[0])
+      if root.size > 0 && checker_self.pending_has_array(root) {
+        checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
+      }
+    }
     // The sender's mutations are scanned before the statement is
     // checked, so a verb is still a method call here (xs.fill(v)), not
     // the __avant_ template call the check rewrites it to.
@@ -2604,26 +2610,75 @@ pub fn (checker_self: Checker) scan_pending_if_head(stmt: Stmt) {
   }
 }
 
-pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
-  if stmt.kind == st_assign {
-    if v = stmt.value, v.kind == ex_call, v.callee == "spawn" {
-      handle = if t = stmt.target, t.kind == ex_name { t.ident } else { "" }
-      for i, cap_name in v.cap_names {
-        if checker_self.ty_needs_share_freeze(v.cap_tys[i]) {
-          checker_self.pending_handles.push(handle)
-          checker_self.pending_arrays.push(cap_name)
-        }
-      }
-      return
-    }
-  }
-  if e = stmt.expr, e.kind == ex_call, e.callee == "spawn" {
+pub fn (checker_self: Checker) register_spawn_pending_expr(e: Expr, handle: String) {
+  if e.kind == ex_call && e.callee == "spawn" {
     for i, cap_name in e.cap_names {
       if checker_self.ty_needs_share_freeze(e.cap_tys[i]) {
-        checker_self.pending_handles.push("")
+        checker_self.pending_handles.push(handle)
         checker_self.pending_arrays.push(cap_name)
       }
     }
+    return
+  }
+  if e.kind == ex_lambda {
+    return
+  }
+  if inner = e.inner {
+    checker_self.register_spawn_pending_expr(inner, "")
+  }
+  if l = e.left {
+    checker_self.register_spawn_pending_expr(l, "")
+  }
+  if r = e.right {
+    checker_self.register_spawn_pending_expr(r, "")
+  }
+  if obj = e.object {
+    checker_self.register_spawn_pending_expr(obj, "")
+  }
+  if recv = e.receiver {
+    checker_self.register_spawn_pending_expr(recv, "")
+  }
+  for arg in e.args {
+    checker_self.register_spawn_pending_expr(arg, "")
+  }
+  for elem in e.elems {
+    checker_self.register_spawn_pending_expr(elem, "")
+  }
+  for fe in e.field_exprs {
+    checker_self.register_spawn_pending_expr(fe, "")
+  }
+  if sz = e.size_expr {
+    checker_self.register_spawn_pending_expr(sz, "")
+  }
+  if sl = e.splice {
+    checker_self.register_spawn_pending_expr(sl, "")
+  }
+  if c = e.cond {
+    checker_self.register_spawn_pending_expr(c, "")
+  }
+  for part in e.parts {
+    if inner = part.expr {
+      checker_self.register_spawn_pending_expr(inner, "")
+    }
+  }
+}
+
+pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
+  if stmt.kind == st_assign {
+    if t = stmt.target {
+      checker_self.register_spawn_pending_expr(t, "")
+    }
+    if v = stmt.value {
+      handle = if t = stmt.target, t.kind == ex_name { t.ident } else { "" }
+      checker_self.register_spawn_pending_expr(v, handle)
+    }
+    return
+  }
+  if e = stmt.expr {
+    checker_self.register_spawn_pending_expr(e, "")
+  }
+  if c = stmt.cond {
+    checker_self.register_spawn_pending_expr(c, "")
   }
 }
 

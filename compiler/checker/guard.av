@@ -208,6 +208,15 @@ pub fn (checker_self: Checker) guard_reaches(w: GuardWalk, e: Expr): Bool {
       // A copy: nothing in it is the guarded value's.
       return false
     }
+    if is_verb_template_call(e) {
+      if checker_self.guard_bad(w, e.args[0]) {
+        return true
+      }
+      if e.callee == "__avant_join" && e.args.size >= 2 {
+        return checker_self.guard_bad(w, e.args[1])
+      }
+      return false
+    }
     if recv = e.receiver {
       return checker_self.guard_bad(w, recv)
     }
@@ -1197,6 +1206,16 @@ pub fn container_stores_arg(recv: Expr, callee: String, idx: Int): Bool {
   false
 }
 
+// Whether a call is an instantiated builtin verb template from verbs.av
+// (whose receiver was moved to args[0]).
+pub fn is_verb_template_name(name: String): Bool {
+  name == "__avant_is_empty" || name == "__avant_try_slice" || name == "__avant_try_slice_from" || name == "__avant_first" || name == "__avant_last" || name == "__avant_unique" || name == "__avant_unique_eq" || name == "__avant_binary_search" || name == "__avant_binary_search_ord" || name == "__avant_sort_by" || name == "__avant_fill" || name == "__avant_index_of_from" || name == "__avant_last_index_of" || name == "__avant_try_delete_at" || name == "__avant_join" || name == "__avant_shuffle" || name == "__avant_shuffled" || name == "__avant_try_shl" || name == "__avant_try_shr"
+}
+
+pub fn is_verb_template_call(e: Expr): Bool {
+  !e.indirect && e.lib_name.size == 0 && e.receiver.is_nil() && e.args.size >= 1 && is_verb_template_name(e.callee)
+}
+
 pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
   if inner = e.inner {
     checker_self.guard_expr(w, inner)
@@ -1249,6 +1268,78 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     // A clone's template takes the cloned value as its argument
     // (checker/clone.av): it reads it, as a receiver is read.
     checker_self.guard_expr(w, e.args[0])
+    return
+  }
+  if is_verb_template_call(e) {
+    recv = e.args[0]
+    checker_self.guard_expr(w, recv)
+    if checker_self.has_err() {
+      return
+    }
+    recv_bad = checker_self.guard_bad(w, recv)
+    if e.callee == "__avant_sort_by" && e.args.size == 2 {
+      key = e.args[1]
+      if key.kind == ex_lambda {
+        if b = key.block {
+          w.push()
+          w.loops += 1
+          for p in b.params {
+            w.declare(p, recv_bad)
+          }
+          last = b.body.size - 1
+          for i, st in b.body {
+            if i == last && !recv_bad {
+              checker_self.guard_tail_stmt(w, st, "the block's value")
+            } else {
+              checker_self.guard_stmt(w, st)
+            }
+            if checker_self.has_err() {
+              break
+            }
+          }
+          if !checker_self.has_err() {
+            checker_self.guard_run_scope_defers(w)
+          }
+          w.loops -= 1
+          w.pop()
+        }
+      } else {
+        if recv_bad {
+          elem_non_plain = true
+          if xt = recv.ty, et = xt.inner {
+            elem_non_plain = !checker_self.leaves_mutex_with(et)
+          }
+          if elem_non_plain {
+            checker_self.guard_use(w, recv, "this argument")
+            if checker_self.has_err() {
+              return
+            }
+          }
+        }
+        checker_self.guard_use(w, key, "this argument")
+      }
+      return
+    }
+    ai = 1
+    while ai < e.args.size {
+      arg = e.args[ai]
+      checker_self.guard_use(w, arg, "this argument")
+      if checker_self.has_err() {
+        return
+      }
+      if !w.consume && !recv_bad {
+        if at = arg.ty {
+          checker_self.note_handles(at, arg.loc, "sync.Mutex.with")
+        }
+      }
+      if recv_bad && e.callee == "__avant_fill" && ai == 1 {
+        checker_self.guard_inward(w, arg)
+        if checker_self.has_err() {
+          return
+        }
+      }
+      ai += 1
+    }
     return
   }
   recv_bad = false
@@ -1913,7 +2004,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
   }
   for ct in types {
     for ms in checker_self.methods {
-      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" && ms.node.name != "clone" {
+      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "clone" {
         w = ClassWalk.new()
         w.mutex = "sync.Mutex(${t.show()})"
         if by == "spawn" {
@@ -1933,13 +2024,20 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         w.method = ms.node.name
         w.self_name = fn_self_name(ms.node)
         w.checked = checked
-        i = 0
-        while i < ms.node.params.size && i < ms.params.size {
-          if !checker_self.leaves_mutex_with(ms.params[i]) || ty_contains_fn(ms.params[i]) {
-            w.params.add(ms.node.params[i].name)
-            w.roots[ms.node.params[i].name] = 2
+        if ms.node.name == "initialize" {
+          w.roots[w.self_name] = 1
+          for p in ms.node.params {
+            w.roots[p.name] = 1
           }
-          i += 1
+        } else {
+          i = 0
+          while i < ms.node.params.size && i < ms.params.size {
+            if !checker_self.leaves_mutex_with(ms.params[i]) || ty_contains_fn(ms.params[i]) {
+              w.params.add(ms.node.params[i].name)
+              w.roots[ms.node.params[i].name] = 2
+            }
+            i += 1
+          }
         }
         // The names follow their values over the whole method: rounds
         // until nothing changes (a name given another name's value).
@@ -2219,6 +2317,22 @@ pub fn (checker_self: Checker) cw_alias_expr(w: ClassWalk, e: Expr) {
         }
       }
     }
+    if is_verb_template_call(e) {
+      if e.callee == "__avant_fill" && e.args.size == 2 {
+        base = checker_self.cw_local_base(w, e.args[0])
+        if base.size > 0 {
+          w.add_root(base, checker_self.cw_root(w, e.args[1]))
+        }
+      }
+      if e.callee == "__avant_sort_by" && e.args.size == 2 && e.args[1].kind == ex_lambda {
+        if b = e.args[1].block {
+          bits = checker_self.cw_root(w, e.args[0])
+          for p in b.params {
+            w.add_root(p, bits)
+          }
+        }
+      }
+    }
     if b = e.block {
       // A builtin's block parameters are its receiver's elements.
       if recv2 = e.receiver, e.resolved.size == 0 {
@@ -2399,6 +2513,29 @@ pub fn (checker_self: Checker) cw_expr(w: ClassWalk, e: Expr) {
     checker_self.cw_call(w, e)
     return
   }
+  if e.kind == ex_try {
+    if inner = e.inner {
+      checker_self.cw_expr(w, inner)
+      if !checker_self.any_err() {
+        bits = checker_self.cw_root(w, inner)
+        if bits != 0 {
+          if it = inner.ty {
+            for f in ty_failures(it) {
+              if (bits & 2) != 0 && (!checker_self.leaves_mutex_with(f) || ty_contains_fn(f)) {
+                checker_self.cw_fail(w, inner.loc, "returns a parameter's reference (or a value reached from one) via ?, which a with block would take as reached from the guarded value")
+                return
+              }
+              if (bits & 1) != 0 && ty_contains_fn(f) {
+                checker_self.cw_fail(w, inner.loc, "returns a closure capturing self (or a value reached from it) via ?, which could run outside the lock")
+                return
+              }
+            }
+          }
+        }
+      }
+    }
+    return
+  }
   if e.kind == ex_lambda {
     if b = e.block {
       checker_self.cw_body(w, b.body)
@@ -2502,6 +2639,32 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
     checker_self.cw_expr(w, a)
   }
   if checker_self.any_err() {
+    return
+  }
+  if is_verb_template_call(e) {
+    if e.callee == "__avant_fill" && e.args.size == 2 {
+      tb = checker_self.cw_root_place(w, e.args[0])
+      checker_self.cw_store(w, tb, e.args[1], "an array (fill)")
+      return
+    }
+    if e.callee == "__avant_sort_by" && e.args.size == 2 {
+      key = e.args[1]
+      if key.kind != ex_lambda {
+        rbits = checker_self.cw_root(w, e.args[0])
+        elem_non_plain = true
+        if xt = e.args[0].ty, et = xt.inner {
+          elem_non_plain = !checker_self.leaves_mutex_with(et) || ty_contains_fn(et)
+        }
+        if rbits != 0 && elem_non_plain {
+          if (rbits & 2) != 0 {
+            checker_self.cw_fail(w, e.args[0].loc, "passes a parameter's reference to sort_by's key function, which may keep or leak it")
+          } else {
+            checker_self.cw_fail(w, e.args[0].loc, "passes self (or a value reached from it) to sort_by's key function, which may keep or leak it")
+          }
+        }
+      }
+      return
+    }
     return
   }
   if recv2 = e.receiver, e.resolved.size == 0 && (array_stores_arg(e.callee) || container_stores_arg(recv2, e.callee, 0)) {

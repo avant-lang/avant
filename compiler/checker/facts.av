@@ -1657,6 +1657,18 @@ pub fn (checker_self: Checker) push_guard_facts_inner(e: Expr) {
 // The largest value of ty a cap test allows (Int is 64-bit; the caps
 // are non-negative Int bounds).
 pub fn (checker_self: Checker) cap_max(ty: Ty): Int {
+  if ty.c_scalar == cs_int8 {
+    return 127
+  }
+  if ty.c_scalar == cs_uint8 {
+    return 255
+  }
+  if ty.c_scalar == cs_int16 {
+    return 32767
+  }
+  if ty.c_scalar == cs_uint16 {
+    return 65535
+  }
   if ty.is_int32() {
     return 2147483647
   }
@@ -1694,13 +1706,15 @@ pub fn (checker_self: Checker) cap_pair_proven(op: Int, cl: Int, cr: Int, ty: Ty
     return checker_self.cap_prod_ok(cl, cr, ty)
   }
   if op == tk_minus {
-    if ty.is_unsigned() {
+    if ty.is_unsigned() || ty.c_scalar == cs_uint8 || ty.c_scalar == cs_uint16 {
       return false
     }
-    if cl > 2147483647 {
+    m = checker_self.cap_max(ty)
+    lim = if m < 2147483647 { m } else { 2147483647 }
+    if cl > lim {
       return false
     }
-    if cr > 2147483647 {
+    if cr > lim {
       return false
     }
     return true

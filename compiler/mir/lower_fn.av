@@ -205,8 +205,21 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
       if recv = e.receiver {
         lw.prewalk_expr(recv, encl)
         lw.prewalk_hold(e, recv)
-        if rt = recv.ty, rt.is_array() && e.callee == "parallel" && mir_has_block(e) {
-          lw.prewalk_par(e, encl)
+        if rt = recv.ty {
+          if rt.is_array() && e.callee == "parallel" && mir_has_block(e) {
+            lw.prewalk_par(e, encl)
+          }
+          if mir_is_http_server(rt) && (mir_handler_method(e.callee) || e.callee == "serve") {
+            lw.lw_m.shared = true
+          }
+          if (e.callee == "send" || e.callee == "try_send") && mir_is_channel(rt) {
+            lw.lw_m.shared = true
+          }
+        }
+        if e.callee == "new" {
+          if et = e.ty, mir_is_callback(et) {
+            lw.lw_m.shared = true
+          }
         }
         if mir_handler_freezes(e) {
           lw.lw_m.shared = true

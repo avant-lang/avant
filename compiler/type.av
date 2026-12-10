@@ -932,7 +932,7 @@ pub fn ty_has_var(ty: Ty): Bool {
 fn mangle_ty_arg(ty: Ty): String {
   s = mangle_ty(ty)
   k = ty.kind
-  if k == tyk_union || k == tyk_array || k == tyk_ptr || k == tyk_join || k == tyk_hash || k == tyk_fn {
+  if k == tyk_union || k == tyk_array || k == tyk_carray || k == tyk_ptr || k == tyk_join || k == tyk_hash || k == tyk_fn {
     return "L_${s}_R"
   }
   s
@@ -984,6 +984,12 @@ pub fn mangle_ty(ty: Ty): String {
       return "Array_${mangle_ty_arg(e)}"
     }
     return "Array"
+  }
+  if k == tyk_carray {
+    if e = ty.inner {
+      return "CArray_${ty.count}_${mangle_ty_arg(e)}"
+    }
+    return "CArray_${ty.count}"
   }
   if k == tyk_ptr {
     if e = ty.inner {
@@ -1408,6 +1414,15 @@ pub fn ty_qual_key(ty: Ty): String {
     buf.push_str(")")
     return buf.to_s()
   }
+  if k == tyk_carray {
+    if e = ty.inner {
+      buf.push_str(ty_qual_key(e))
+    }
+    buf.push_str("[")
+    buf.push_str(ty.count.to_s())
+    buf.push_str("]")
+    return buf.to_s()
+  }
   if ty.mod_name.size > 0 {
     buf.push_str(ty.mod_name)
     buf.push_str(".")
@@ -1502,7 +1517,7 @@ pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
     out.push(t)
     return
   }
-  if t.is_array() || t.is_hash() || t.is_union() {
+  if t.is_array() || t.is_carray() || t.is_hash() || t.is_union() {
     if i = t.inner {
       ty_rec_parts(i, out)
     }
@@ -2059,7 +2074,7 @@ fn ty_holds_ptr_seen(t: Ty, seen: Set(String)): Bool {
     }
     return false
   }
-  if t.is_struct() || t.is_class() {
+  if t.is_struct() || t.is_class() || t.is_clayout() {
     if !seen.add("F:${canon_ty_key(t)}") {
       return false
     }

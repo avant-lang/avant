@@ -61,6 +61,17 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
     }
     return false
   }
+  if pattern.is_carray() {
+    if actual.is_carray() && pattern.count == actual.count {
+      if pe = pattern.inner, ae = actual.inner {
+        if !pe.is_var() && pe.c_scalar != ae.c_scalar {
+          return false
+        }
+        return checker_self.unify_ty(pe, ae, keys, vals)
+      }
+    }
+    return false
+  }
   if pattern.is_hash() {
     if actual.is_hash() && pattern.is_set() == actual.is_set() {
       if pk = pattern.key, ak = actual.key, pv = pattern.val, av = actual.val {

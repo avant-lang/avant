@@ -112,7 +112,7 @@ static const char *strip_struct(const char *spelling) {
 
 static int is_char_type(CXType t) {
   t = unwrap(t);
-  return t.kind == CXType_Char_S || t.kind == CXType_Char_U || t.kind == CXType_SChar;
+  return t.kind == CXType_Char_S || t.kind == CXType_Char_U;
 }
 
 /* The C scalar types: the Avant name of a
@@ -164,6 +164,7 @@ static const char *scalar_name(CXType t) {
 
 static int bind_record_name(Bind *b, CXType t, char *out, size_t n);
 static int bind_record_collided(Bind *b, CXType t, const char *fallback_name);
+static int bind_is_lib_name(Bind *b, const char *name);
 static int record_by_value(Emit *e, CXType t);
 
 static void emit_type(Emit *e, CXType t);
@@ -273,7 +274,7 @@ static void emit_type(Emit *e, CXType t) {
     CXString spelling = clang_getTypeSpelling(t);
     const char *raw = clang_getCString(spelling);
     const char *name = strip_struct(raw ? raw : "");
-    if (!valid_ident(name) || avant_word(name) || avant_builtin_type(name)) {
+    if (!valid_ident(name) || avant_word(name) || avant_builtin_type(name) || bind_is_lib_name(e->bind, name)) {
       fail(e, "C record name is not a valid Avant identifier");
     } else if (bind_record_collided(e->bind, t, name)) {
       fail(e, "C record name collides with another record");
@@ -316,9 +317,18 @@ static int param_name_used(const ParamState *st, const char *name) {
 
 static void emit_fun(Emit *e, CXCursor cursor) {
   CXType fty = unwrap(clang_getCursorType(cursor));
-  if (clang_isFunctionTypeVariadic(fty)) {
+  int is_noproto = (fty.kind == CXType_FunctionNoProto);
+  int nargs = is_noproto ? clang_Cursor_getNumArguments(cursor) : clang_getNumArgTypes(fty);
+  if (is_noproto && nargs <= 0) {
+    fail(e, "unprototyped C functions are not supported");
+    return;
+  }
+  if (!is_noproto && clang_isFunctionTypeVariadic(fty)) {
     fail(e, "variadic C functions (...) are not supported");
     return;
+  }
+  if (nargs < 0) {
+    nargs = clang_Cursor_getNumArguments(cursor);
   }
   CXString spelling = clang_getCursorSpelling(cursor);
   const char *name = clang_getCString(spelling);
@@ -331,10 +341,6 @@ static void emit_fun(Emit *e, CXCursor cursor) {
   fprintf(e->out, "  fun %s", name);
   clang_disposeString(spelling);
 
-  int nargs = clang_getNumArgTypes(fty);
-  if (nargs < 0) {
-    nargs = clang_Cursor_getNumArguments(cursor);
-  }
   if (nargs > 0) {
     fputs("(", e->out);
     ParamState st = {e, 0, NULL, 0, nargs};
@@ -359,11 +365,11 @@ static void emit_fun(Emit *e, CXCursor cursor) {
       if (i > 0) {
         fputs(", ", e->out);
       }
-      CXType raw = clang_getArgType(fty, (unsigned)i);
+      CXCursor pcur = clang_Cursor_getArgument(cursor, (unsigned)i);
+      CXType raw = is_noproto ? clang_getCursorType(pcur) : clang_getArgType(fty, (unsigned)i);
       if (record_by_value(e, raw)) {
         break;
       }
-      CXCursor pcur = clang_Cursor_getArgument(cursor, (unsigned)i);
       const char *pname = NULL;
       CXString psp;
       int have_psp = 0;
@@ -455,6 +461,7 @@ typedef struct {
 
 struct Bind {
   Emit *e;
+  const char *lib;
   RecInfo *recs;
   int nrecs;
   RecInfo *order[MAX_RECS];
@@ -580,9 +587,11 @@ static void note_typedef(Bind *b, CXCursor cursor) {
   }
   spelling = clang_getCursorSpelling(cursor);
   name = clang_getCString(spelling);
-  rec->typedefs++;
-  if (rec->typedefs == 1) {
-    copy_name(rec->typedef_name, sizeof(rec->typedef_name), name);
+  if (!(rec->typedefs >= 1 && name && strcmp(rec->typedef_name, name) == 0)) {
+    rec->typedefs++;
+    if (rec->typedefs == 1) {
+      copy_name(rec->typedef_name, sizeof(rec->typedef_name), name);
+    }
   }
   clang_disposeString(spelling);
 }
@@ -635,6 +644,7 @@ static void note_enum_typedef(Bind *b, CXCursor cursor) {
   CXType under = unwrap(clang_getTypedefDeclUnderlyingType(cursor));
   EnumInfo *en;
   CXString spelling;
+  const char *name;
   if (under.kind != CXType_Enum) {
     return;
   }
@@ -643,9 +653,12 @@ static void note_enum_typedef(Bind *b, CXCursor cursor) {
     return;
   }
   spelling = clang_getCursorSpelling(cursor);
-  en->typedefs++;
-  if (en->typedefs == 1) {
-    copy_name(en->typedef_name, sizeof(en->typedef_name), clang_getCString(spelling));
+  name = clang_getCString(spelling);
+  if (!(en->typedefs >= 1 && name && strcmp(en->typedef_name, name) == 0)) {
+    en->typedefs++;
+    if (en->typedefs == 1) {
+      copy_name(en->typedef_name, sizeof(en->typedef_name), name);
+    }
   }
   clang_disposeString(spelling);
 }
@@ -676,9 +689,18 @@ static void enum_camel(const char *src, char *out, size_t n) {
 }
 
 static int avant_word(const char *s) {
-  static const char *words[] = {"fn", "if", "else", "return", "struct", "class", "lib", "fun", "self", "while", "true", "false", "nil", "spawn", "break", "continue", "switch", "case", "import", "pub", "quote", "comptime", "interface", "for", "in", "pin", "release", "enum", "const", "defer",
-                                /* what every enum has as a type-level name */
-                                "members", "from_i", "from_name", NULL};
+  static const char *words[] = {"fn", "if", "else", "return", "struct", "class", "lib", "fun", "self", "while", "true", "false", "nil", "spawn", "break", "continue", "switch", "case", "import", "pub", "quote", "comptime", "interface", "for", "in", "pin", "release", "enum", "const", "defer", NULL};
+  int i;
+  for (i = 0; words[i]; i++) {
+    if (strcmp(s, words[i]) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int avant_enum_word(const char *s) {
+  static const char *words[] = {"members", "from_i", "from_name", NULL};
   int i;
   for (i = 0; words[i]; i++) {
     if (strcmp(s, words[i]) == 0) {
@@ -689,7 +711,7 @@ static int avant_word(const char *s) {
 }
 
 static int avant_builtin_type(const char *s) {
-  static const char *types[] = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool", "Void", "String", "Bytes", "Buf", "Array", "Hash", "Set", "Ptr", "Nil", "Join", "JoinHandle", "Hasher", NULL};
+  static const char *types[] = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool", "Void", "String", "Bytes", "Buf", "Array", "Hash", "Set", "Ptr", "Nil", "Error", "Join", "JoinHandle", "Hasher", NULL};
   int i;
   for (i = 0; types[i]; i++) {
     if (strcmp(s, types[i]) == 0) {
@@ -755,7 +777,7 @@ static enum CXChildVisitResult walk_enum_const(CXCursor cursor, CXCursor parent,
     clang_disposeString(spelling);
     return CXChildVisit_Break;
   }
-  if (!valid_ident(low) || avant_word(low)) {
+  if (!valid_ident(low) || avant_word(low) || avant_enum_word(low)) {
     snprintf(w->reason, sizeof(w->reason), "%s is no Avant member name (%s); skipped", raw ? raw : "?", low);
     w->ok = 0;
     clang_disposeString(spelling);
@@ -845,7 +867,8 @@ static void decide_enum(Bind *b, EnumInfo *en) {
     return;
   }
   enum_camel(s, en->avant, sizeof(en->avant));
-  if (!valid_ident(en->avant) || !(en->avant[0] >= 'A' && en->avant[0] <= 'Z') || avant_builtin_type(en->avant)) {
+  if (!valid_ident(en->avant) || !(en->avant[0] >= 'A' && en->avant[0] <= 'Z') || avant_builtin_type(en->avant) ||
+      (b->lib && strcmp(en->avant, b->lib) == 0)) {
     en->avant[0] = 0;
     skip_enum(en, s, "enum name is not an Avant type name; skipped");
     return;
@@ -969,7 +992,12 @@ static enum CXChildVisitResult walk_const(CXCursor cursor, CXCursor parent, CXCl
   copy_name(w->names[*w->count], MAX_NAME, low);
   *w->count += 1;
   if (w->unsigned_values) {
-    fprintf(w->out, "pub const %s = %llu\n", low, clang_getEnumConstantDeclUnsignedValue(cursor));
+    unsigned long long u = clang_getEnumConstantDeclUnsignedValue(cursor);
+    if (u > 9223372036854775807ULL) {
+      fprintf(w->out, "pub const %s = %lluu64\n", low, u);
+    } else {
+      fprintf(w->out, "pub const %s = %llu\n", low, u);
+    }
   } else {
     fprintf(w->out, "pub const %s = %lld\n", low, clang_getEnumConstantDeclValue(cursor));
   }
@@ -1054,6 +1082,7 @@ static enum CXChildVisitResult collect_rec(CXCursor cursor, CXCursor parent, CXC
   kind = clang_getCursorKind(cursor);
   if (kind == CXCursor_StructDecl) {
     note_struct(b, cursor);
+    clang_visitChildren(cursor, collect_rec, data);
     return CXChildVisit_Continue;
   }
   if (kind == CXCursor_EnumDecl) {
@@ -1068,7 +1097,7 @@ static enum CXChildVisitResult collect_rec(CXCursor cursor, CXCursor parent, CXC
   return CXChildVisit_Continue;
 }
 
-static void choose_name(RecInfo *rec) {
+static void choose_name(Bind *b, RecInfo *rec) {
   const char *s = NULL;
   rec->avant[0] = 0;
   if (rec->typedefs > 1) {
@@ -1085,7 +1114,8 @@ static void choose_name(RecInfo *rec) {
   /* A type name starts with a capital: the
    * record's CamelCase spelling, as an enum's (`struct req` -> Req). */
   enum_camel(s, rec->avant, sizeof(rec->avant));
-  if (!(rec->avant[0] >= 'A' && rec->avant[0] <= 'Z') || avant_builtin_type(rec->avant)) {
+  if (!(rec->avant[0] >= 'A' && rec->avant[0] <= 'Z') || avant_builtin_type(rec->avant) ||
+      (b->lib && strcmp(rec->avant, b->lib) == 0)) {
     rec->avant[0] = 0;
   }
 }
@@ -1456,6 +1486,10 @@ static void decide_rec(Bind *b, RecInfo *rec) {
     skip_rec(rec, "record name is not an Avant identifier; skipped");
     return;
   }
+  if (b->lib && strcmp(rec->avant, b->lib) == 0) {
+    skip_rec(rec, "record name collides with lib name; skipped");
+    return;
+  }
   if (cursor_has(rec->decl, CXCursor_PackedAttr)) {
     skip_rec(rec, "packed; skipped");
     return;
@@ -1544,6 +1578,10 @@ static void emit_layouts(Bind *b) {
     clang_visitChildren(rec->decl, emit_layout_field, &st);
     fprintf(b->e->out, "  }\n");
   }
+}
+
+static int bind_is_lib_name(Bind *b, const char *name) {
+  return b && b->lib && name && strcmp(name, b->lib) == 0;
 }
 
 static int bind_record_collided(Bind *b, CXType t, const char *fallback_name) {
@@ -1700,7 +1738,7 @@ int main(int argc, char **argv) {
   }
   const char *lib = argv[1];
   const char *header = argv[2];
-  if (!valid_ident(lib) || avant_word(lib)) {
+  if (!valid_ident(lib) || avant_word(lib) || avant_builtin_type(lib)) {
     fprintf(stderr, "lib name %s is not an Avant identifier\n", lib);
     return 2;
   }
@@ -1752,6 +1790,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   bind->e = &e;
+  bind->lib = lib;
   e.bind = bind;
 
   clang_visitChildren(clang_getTranslationUnitCursor(tu), collect_rec, bind);
@@ -1765,7 +1804,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   for (i = 0; i < bind->nrecs; i++) {
-    choose_name(&bind->recs[i]);
+    choose_name(bind, &bind->recs[i]);
   }
   mark_rec_collisions(bind);
   for (i = 0; i < bind->nenums; i++) {
