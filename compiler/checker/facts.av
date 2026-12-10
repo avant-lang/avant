@@ -1201,9 +1201,22 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
 }
 
 pub fn (checker_self: Checker) push_loop_facts(cond: Expr, body: Array(Stmt)) {
+  saved = checker_self.facts.fact_var.size
   nnl: Array(String) = []
   checker_self.collect_cond_nn(cond, nnl)
   checker_self.fact_from_cond(cond, body, nnl)
+  cond_assigned: Array(String) = []
+  checker_self.cap_collect_assigned_expr(cond, cond_assigned)
+  for name in cond_assigned {
+    checker_self.kill_facts_for(name)
+  }
+  for fi in saved..checker_self.facts.fact_var.size {
+    if checker_self.facts.fact_live[fi] == 1 && checker_self.facts.fact_cont[fi].size > 0 {
+      if checker_self.expr_shrinks(cond, checker_self.facts.fact_cont[fi], checker_self.facts.fact_cty[fi]) {
+        checker_self.facts.fact_live[fi] = 2
+      }
+    }
+  }
 }
 
 pub fn (checker_self: Checker) pop_loop_facts(saved: Int) {
@@ -1535,15 +1548,24 @@ pub fn (checker_self: Checker) flip_cmp(op: Int): Int {
 }
 
 pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
+  checker_self.push_guard_facts_inner(e)
+  cond_assigned: Array(String) = []
+  checker_self.cap_collect_assigned_expr(e, cond_assigned)
+  for name in cond_assigned {
+    checker_self.cap_kill_guards(name)
+  }
+}
+
+pub fn (checker_self: Checker) push_guard_facts_inner(e: Expr) {
   if e.kind != ex_binary {
     return
   }
   if e.op == tk_amp_amp {
     if l = e.left {
-      checker_self.push_guard_facts(l)
+      checker_self.push_guard_facts_inner(l)
     }
     if r = e.right {
-      checker_self.push_guard_facts(r)
+      checker_self.push_guard_facts_inner(r)
     }
     return
   }
@@ -1862,6 +1884,11 @@ pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(St
   }
   if c = e.cond {
     checker_self.cap_collect_assigned_expr(c, into)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.cap_collect_assigned_expr(pe, into)
+    }
   }
 }
 
@@ -2399,6 +2426,13 @@ pub fn (checker_self: Checker) stmt_own_shrinks(s: Stmt, c: String, cty: Ty): Bo
       return true
     }
   }
+  if s.kind == st_defer {
+    for st in s.body {
+      if checker_self.stmt_shrinks(st, c, cty) {
+        return true
+      }
+    }
+  }
   false
 }
 
@@ -2532,6 +2566,13 @@ pub fn (checker_self: Checker) stmt_shrink_calls(s: Stmt, c: String, cty: Ty, ca
   for st in s.pre {
     if checker_self.stmt_own_shrinks(st, c, cty) {
       ok = false
+    }
+  }
+  if s.kind == st_defer {
+    for st in s.body {
+      if checker_self.stmt_shrinks(st, c, cty) {
+        ok = false
+      }
     }
   }
   ok
@@ -2695,6 +2736,42 @@ pub fn (checker_self: Checker) lambda_writes(names: Array(String)) {
   }
 }
 
+pub fn (checker_self: Checker) stmt_mentions(s: Stmt, names: Array(String)): Bool {
+  if e = s.expr, checker_self.expr_mentions(e, names) {
+    return true
+  }
+  if c = s.cond, checker_self.expr_mentions(c, names) {
+    return true
+  }
+  if t = s.target, checker_self.expr_mentions(t, names) {
+    return true
+  }
+  if v = s.value, checker_self.expr_mentions(v, names) {
+    return true
+  }
+  for st in s.then_body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for st in s.else_body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for st in s.body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for st in s.pre {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) expr_mentions(e: Expr, names: Array(String)): Bool {
   if e.kind == ex_name && names.has(e.ident) {
     return true
@@ -2716,6 +2793,46 @@ pub fn (checker_self: Checker) expr_mentions(e: Expr, names: Array(String)): Boo
   }
   for arg in e.args {
     if checker_self.expr_mentions(arg, names) {
+      return true
+    }
+  }
+  for elem in e.elems {
+    if checker_self.expr_mentions(elem, names) {
+      return true
+    }
+  }
+  for field_expr in e.field_exprs {
+    if checker_self.expr_mentions(field_expr, names) {
+      return true
+    }
+  }
+  if sz = e.size_expr, checker_self.expr_mentions(sz, names) {
+    return true
+  }
+  if c = e.cond, checker_self.expr_mentions(c, names) {
+    return true
+  }
+  if b = e.block {
+    for st in b.body {
+      if checker_self.stmt_mentions(st, names) {
+        return true
+      }
+    }
+  }
+  for cs in e.cases {
+    for st in cs.body {
+      if checker_self.stmt_mentions(st, names) {
+        return true
+      }
+    }
+  }
+  for st in e.else_body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, checker_self.expr_mentions(pe, names) {
       return true
     }
   }
@@ -2840,9 +2957,9 @@ pub fn (checker_self: Checker) facts_name(name: String): Bool {
 // (a switch arm, a value block, a value branch, an else guard's body): its
 // facts end, as they would there, and none is made.
 pub fn (checker_self: Checker) forget_assigned(s: Stmt) {
-  if s.kind == st_assign {
-    if t = s.target, t.kind == ex_name {
-      checker_self.forget_facts(t.ident)
-    }
+  assigned: Array(String) = []
+  checker_self.cap_collect_assigned_stmt(s, assigned)
+  for name in assigned {
+    checker_self.forget_facts(name)
   }
 }

@@ -1456,8 +1456,17 @@ fn resolve_url(base: String, loc: String): String? {
         slash = j
       }
     }
-    merged = "${base_path[..slash + 1]}${loc}"
-    return "${origin}${remove_dot_segments(merged)}"
+    loc_path = loc
+    loc_suffix = ""
+    for j in 0..loc.size {
+      if loc[j] == 63 || loc[j] == 35 {
+        loc_path = loc[..j]
+        loc_suffix = loc[j..]
+        break
+      }
+    }
+    merged = "${base_path[..slash + 1]}${loc_path}"
+    return "${origin}${remove_dot_segments(merged)}${loc_suffix}"
   }
   nil
 }

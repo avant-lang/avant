@@ -846,6 +846,15 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
       key = "${key}|${canon_ty_key(ct)}"
     }
     if checked.has(key) {
+      if lam.cap_names.size > 0 {
+        lam.copy_caps = true
+        for ct in lam.cap_tys {
+          if checker_self.ty_needs_share_freeze(ct) {
+            lam.share_freeze = true
+            break
+          }
+        }
+      }
       return
     }
     what = checker_self.shared_fn_what[idx]

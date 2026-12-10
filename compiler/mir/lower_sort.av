@@ -517,6 +517,13 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   sn = lw.tmp(mt_u64, b.rv_cast(b.copy_local(half), mt_u64))
   bytes = lw.checked_alloc_bytes(sn, aty, e.loc)
   b.call(s, "avant_alloc", [bytes, lw.buf_tid(aty)])
+  if in_place {
+    lw.frozen_check(arr, mir_frozen_sort(), e.loc)
+    cur = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(arr)), 1))))
+    shrunk = lw.tmp(mt_bool, b.rv_cmp(mop_lt, cur, b.copy_local(n)))
+    ok = lw.trap_open(shrunk, true)
+    lw.trap_close(ok, "avant_trap_walk", [b.c_i32(4)], e.loc)
+  }
   b.assign(b.pl(has_s), b.rv_use(b.c_bool(true)))
   b.goto(copy_in)
   // The shorter run into the scratch: the left one merges up from the

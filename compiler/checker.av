@@ -1362,6 +1362,7 @@ pub class Checker {
       region_uses = self.facts.use_cont.size
       region_kills = self.facts.kill_cont.size
       saved_facts = self.facts.fact_var.size
+      lw_loop_mark = self.facts.lam_written.size
       cap_kill_assigned_in(stmt.body)
       if cond = stmt.cond {
         ct = check_expr(cond)
@@ -1384,6 +1385,9 @@ pub class Checker {
       rescan_round(stmt.body, pending_before)
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
+      }
+      if self.facts.lam_written.size > lw_loop_mark {
+        sweep_proofs(stmt, self.facts.lam_written[lw_loop_mark..])
       }
       cap_kill_assigned_in(stmt.body)
       if stmt.for_kind == 2 && !self.has_err() {
@@ -3931,6 +3935,7 @@ pub class Checker {
       refuse_block_param_outer(b, "Array.new")
       self.push_scope()
       bind(b.params[0], t_int())
+      lw_build_mark = self.facts.lam_written.size
       cap_kill_assigned_in(b.body)
       saved_loops = self.loop_depth
       self.loop_depth = 0
@@ -3939,6 +3944,11 @@ pub class Checker {
       inline_leave(s)
       self.loop_depth = saved_loops
       self.pop_scope()
+      if self.facts.lam_written.size > lw_build_mark {
+        for st in b.body {
+          sweep_proofs(st, self.facts.lam_written[lw_build_mark..])
+        }
+      }
       cap_kill_assigned_in(b.body)
       if !self.has_err() && !ty_assignable(bt, elem) {
         fail(b.body[b.body.size - 1].loc, "the lambda of Array(${elem.show()}).new(n, (i) { ... }) must end with a value of type ${elem.show()}, got ${bt.show()}")

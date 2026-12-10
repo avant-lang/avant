@@ -460,8 +460,63 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
   TlsError { msg: "incomplete chunked encoding: missing terminating 0 chunk" }
 }
 
+fn read_into_deadline(conn: Conn, buf: Buf, max_n: Int, deadline_ms: Int): Int | TlsError {
+  if deadline_ms > 0 {
+    rem = deadline_ms - now_ms()
+    if rem <= 0 {
+      return TlsError { msg: "TLS read timed out" }
+    }
+    _ = conn.set_read_timeout(rem)
+  }
+  conn.read_into(buf, max_n)
+}
+
+fn valid_host_header(v: String): Bool {
+  if v.size == 0 || v.size > 261 {
+    return false
+  }
+  i = 0
+  if v[0] == 91 {
+    close = -1
+    for j in 1..v.size {
+      b = v[j]
+      if b == 93 {
+        close = j
+        break
+      }
+      is_hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+      if !is_hex && b != 58 && b != 46 {
+        return false
+      }
+    }
+    if close <= 1 {
+      return false
+    }
+    i = close + 1
+  } else {
+    while i < v.size && v[i] != 58 {
+      b = v[i]
+      if b <= 32 || b >= 127 || b == 64 || b == 47 || b == 63 || b == 35 || b == 92 {
+        return false
+      }
+      i += 1
+    }
+    if i == 0 {
+      return false
+    }
+  }
+  if i == v.size {
+    return true
+  }
+  if v[i] != 58 || i + 1 >= v.size {
+    return false
+  }
+  port = parse_uint_dec(v[(i + 1)..]) ?? 0
+  port >= 1 && port <= 65535
+}
+
 // Incremental O(N) chunked transfer-coding reader over a TLS connection.
-fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
+fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int, deadline_ms: Int = 0): Bytes | TlsError {
   out = Buf.new()
   raw = Buf.new()
   if init.size > 0 {
@@ -496,7 +551,7 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       if total_wire >= wire_cap {
         return TlsError { msg: "chunked body exceeds maximum size (${max_body} bytes)" }
       }
-      n = conn.read_into(raw, 4096)?
+      n = read_into_deadline(conn, raw, 4096, deadline_ms)?
       if n == 0 {
         return TlsError { msg: "incomplete chunked encoding: missing size CRLF" }
       }
@@ -543,7 +598,7 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
         if raw.size - pos > 65536 || total_wire >= wire_cap {
           return TlsError { msg: "chunked trailers exceed maximum size" }
         }
-        n = conn.read_into(raw, 4096)?
+        n = read_into_deadline(conn, raw, 4096, deadline_ms)?
         if n == 0 {
           return TlsError { msg: "incomplete chunked encoding: missing final CRLF" }
         }
@@ -560,7 +615,7 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       if want > 8192 {
         want = 8192
       }
-      n = conn.read_into(raw, want)?
+      n = read_into_deadline(conn, raw, want, deadline_ms)?
       if n == 0 {
         return TlsError { msg: "incomplete chunked encoding: truncated chunk" }
       }
@@ -727,6 +782,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
   u = parse_url(url, 443, "https://")?
   conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
   defer conn.close()
+  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
   if timeout_ms > 0 {
     _ = conn.set_read_timeout(timeout_ms)
     _ = conn.set_write_timeout(timeout_ms)
@@ -779,7 +835,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
         return TlsError { msg: "HTTPS response headers exceed maximum size" }
       }
       scan_from = if rbuf.size >= 3 { rbuf.size - 3 } else { 0 }
-      n = conn.read_into(rbuf, 4096)?
+      n = read_into_deadline(conn, rbuf, 4096, deadline)?
       if n == 0 {
         return TlsError { msg: "incomplete HTTP response" }
       }
@@ -835,6 +891,9 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
           return TlsError { msg: "invalid header name in HTTP response" }
         }
         v = lines[i][(col + 1)..].strip()
+        if has_ctl_header_val(v) {
+          return TlsError { msg: "invalid header value in HTTP response" }
+        }
         hs[k] = v
         if k.eq_ignore_ascii_case("transfer-encoding") {
           seen_te = true
@@ -868,7 +927,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     return HttpsResponse { status: status, headers: hs, body: "".bytes }
   }
   if is_chunked {
-    final_body = read_chunked_body(conn, rest, limit)?
+    final_body = read_chunked_body(conn, rest, limit, deadline)?
     return HttpsResponse { status: status, headers: hs, body: final_body }
   }
   if seen_cl {
@@ -885,7 +944,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       if need > 8192 {
         need = 8192
       }
-      n = conn.read_into(bbuf, need)?
+      n = read_into_deadline(conn, bbuf, need, deadline)?
       if n == 0 {
         return TlsError { msg: "truncated HTTP response body: expected ${content_len} bytes, got ${bbuf.size}" }
       }
@@ -902,7 +961,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     if want > 8192 {
       want = 8192
     }
-    n = conn.read_into(bbuf, want)?
+    n = read_into_deadline(conn, bbuf, want, deadline)?
     if n == 0 {
       break
     }
@@ -968,12 +1027,13 @@ fn clamp_i32_ms(ms: Int): Int32 {
   ms.to_i32()
 }
 
-pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_body: Int = 4194304): Void | TlsError {
+pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_body: Int = 4194304, timeout_ms: Int = 30000): Void | TlsError {
+  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
   buf = Buf.new()
   hend = -1
   scan_from = 0
   while buf.size < 65536 {
-    n = conn.read_into(buf, 4096)?
+    n = read_into_deadline(conn, buf, 4096, deadline)?
     if n == 0 {
       break
     }
@@ -1019,10 +1079,16 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
         return TlsError { msg: "invalid HTTP header name" }
       }
       v = lines[i][(col + 1)..].strip()
+      if has_ctl_header_val(v) {
+        return TlsError { msg: "invalid HTTP header value" }
+      }
       hs[k] = v
       if k.eq_ignore_ascii_case("host") {
         if seen_host {
           return TlsError { msg: "duplicate Host header" }
+        }
+        if !valid_host_header(v) {
+          return TlsError { msg: "invalid Host header" }
         }
         seen_host = true
       } else if k.eq_ignore_ascii_case("content-length") {
@@ -1057,6 +1123,9 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   if seen_cl && seen_te {
     return TlsError { msg: "conflicting Content-Length and Transfer-Encoding headers" }
   }
+  if method.eq_ignore_ascii_case("CONNECT") && (seen_cl || seen_te) {
+    return TlsError { msg: "CONNECT request cannot carry a message body" }
+  }
   limit = if max_body > 0 { max_body } else { 4194304 }
   if !is_chunked && content_len > limit {
     return TlsError { msg: "HTTP request body exceeds maximum size (${limit} bytes)" }
@@ -1064,7 +1133,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   init_body = if hend + 4 < all.size { all[(hend + 4)..] } else { "".bytes }
   final_req_body = "".bytes
   if is_chunked {
-    final_req_body = read_chunked_body(conn, init_body, limit)?
+    final_req_body = read_chunked_body(conn, init_body, limit, deadline)?
   } else {
     body_buf = Buf.new()
     if init_body.size > 0 {
@@ -1075,7 +1144,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
       if need > 8192 {
         need = 8192
       }
-      n = conn.read_into(body_buf, need)?
+      n = read_into_deadline(conn, body_buf, need, deadline)?
       if n == 0 {
         return TlsError { msg: "truncated HTTP request body: expected ${content_len} bytes, got ${body_buf.size}" }
       }
@@ -1204,6 +1273,7 @@ pub class WssConn {
     limit = if max_frame > 0 { max_frame } else { 16777216 }
     frag_buf = Buf.new()
     in_frag = false
+    frame_count = 0
     while true {
       hdr = self.read_exact_ws(2)?
       fin = (hdr[0] & 0x80) != 0
@@ -1288,15 +1358,27 @@ pub class WssConn {
         return TlsError { msg: "wss peer closed connection" }
       }
       if opcode == 0x9 {
+        frame_count += 1
+        if frame_count > 1024 {
+          return TlsError { msg: "too many wss continuation or control frames in single message" }
+        }
         // RFC 6455: respond to Ping with Pong carrying identical payload.
         self.send_frame(0xA, unmasked)?
         continue
       }
       if opcode == 0xA {
+        frame_count += 1
+        if frame_count > 1024 {
+          return TlsError { msg: "too many wss continuation or control frames in single message" }
+        }
         // Ignore unsolicited Pong frames and continue waiting for text.
         continue
       }
       if !fin {
+        frame_count += 1
+        if frame_count > 1024 {
+          return TlsError { msg: "too many wss continuation or control frames in single message" }
+        }
         in_frag = true
         frag_buf.push_bytes(unmasked)
         continue
@@ -1329,11 +1411,11 @@ pub class WssConn {
   }
 }
 
-fn read_upgrade_headers(conn: Conn): (String, Bytes) | TlsError {
+fn read_upgrade_headers(conn: Conn, deadline_ms: Int = 0): (String, Bytes) | TlsError {
   buf = Buf.new()
   scan_from = 0
   while buf.size < 65536 {
-    n = conn.read_into(buf, 4096)?
+    n = read_into_deadline(conn, buf, 4096, deadline_ms)?
     if n == 0 {
       break
     }
@@ -1362,7 +1444,8 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
     conn.close()
     return e
   }
-  up_pair = read_upgrade_headers(conn) else e {
+  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  up_pair = read_upgrade_headers(conn, deadline) else e {
     conn.close()
     return e
   }
@@ -1393,6 +1476,10 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
         return TlsError { msg: "invalid header name in wss upgrade response" }
       }
       v = lines[i][(col + 1)..].strip()
+      if has_ctl_header_val(v) {
+        conn.close()
+        return TlsError { msg: "invalid header value in wss upgrade response" }
+      }
       if k.eq_ignore_ascii_case("sec-websocket-accept") {
         accept_count += 1
         got_accept = v
@@ -1420,8 +1507,9 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
   WssConn.new(conn, true, extra)
 }
 
-pub fn accept_wss(conn: Conn): WssConn | TlsError {
-  req_str, extra = read_upgrade_headers(conn)?
+pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
+  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  req_str, extra = read_upgrade_headers(conn, deadline)?
   lines = req_str.split("\r\n")
   if lines.size == 0 {
     return TlsError { msg: "not a valid websocket upgrade request" }
@@ -1449,9 +1537,15 @@ pub fn accept_wss(conn: Conn): WssConn | TlsError {
         return TlsError { msg: "not a valid websocket upgrade request" }
       }
       v = lines[i][(col + 1)..].strip()
+      if has_ctl_header_val(v) {
+        return TlsError { msg: "not a valid websocket upgrade request" }
+      }
       if k.eq_ignore_ascii_case("host") {
         if seen_host {
           return TlsError { msg: "duplicate Host header in websocket upgrade request" }
+        }
+        if !valid_host_header(v) {
+          return TlsError { msg: "invalid Host header in websocket upgrade request" }
         }
         seen_host = true
       } else if k.eq_ignore_ascii_case("transfer-encoding") {
@@ -1495,5 +1589,6 @@ pub fn accept_wss(conn: Conn): WssConn | TlsError {
   }
   resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
   _ = conn.write_str(resp)?
+  _ = conn.set_read_timeout(0)
   WssConn.new(conn, false, extra)
 }

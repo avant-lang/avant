@@ -494,6 +494,21 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
   lw.at(e.loc)
   a = b.temp(aty)
   b.assign(b.pl(a), b.rv_use(a0))
+  // Freeze the input array before reading its size and allocating the
+  // output buffer and task context so a finalizer running at any of
+  // those allocation safepoints cannot shrink or clear `a`.
+  rt = ty_int()
+  if t0 = recv.ty {
+    rt = t0
+  }
+  lw.freeze_array(b.copy_local(a), rt, e.loc)
+  if mir_collection_has_nested_composite(rt) {
+    lw.freeze_collection_composites(b.copy_local(a), rt, e.loc)
+  }
+  if lw.failed() {
+    return zero
+  }
+  lw.at(e.loc)
   n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(a)), 1))))
   n64 = lw.tmp(mt_u64, b.rv_cast(lw.dup(n), mt_u64))
   bytes = lw.checked_alloc_bytes(n64, oty, e.loc)
@@ -512,16 +527,8 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
   if lw.failed() {
     return zero
   }
-  // The input and the captured arrays are frozen while the bodies
-  // run: a body may reach them through an alias or a call.
-  rt = ty_int()
-  if t0 = recv.ty {
-    rt = t0
-  }
-  lw.freeze_array(b.copy_local(a), rt, e.loc)
-  if mir_collection_has_nested_composite(rt) {
-    lw.freeze_collection_composites(b.copy_local(a), rt, e.loc)
-  }
+  // Captured arrays are frozen while the bodies run: a body may reach
+  // them through an alias or a call.
   lw.freeze_captures(e, c, 2)
   if lw.failed() {
     return zero
