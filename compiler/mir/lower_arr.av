@@ -1254,13 +1254,19 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
         lw.refuse(st.loc, "compound assignment to an element of type ${want.show()}")
         return
       }
-      i_op = lw.hold(lw.snap(lw.lower_index(ix), arr), mt_int)
+      i_val = lw.lower_index(ix)
+      if lw.failed() {
+        return
+      }
+      i_op = b.temp(mt_int)
+      b.assign(b.pl(i_op), b.rv_use(i_val))
       a_op = lw.lower_expr(arr)
       if lw.failed() {
         return
       }
       lw.at(t.loc)
-      h = lw.hold(a_op, aty)
+      h = b.temp(aty)
+      b.assign(b.pl(h), b.rv_use(a_op))
       p_read = lw.seq_place(h, aty, b.copy_local(i_op), t.proven)
       lw.at(st.loc)
       vty = et

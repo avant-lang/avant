@@ -1215,7 +1215,8 @@ int64_t avant_regex_find(void *handle, const char *s, avant_int from) {
   }
   md = md_for(e->code);
   if (!md) {
-    return -1;
+    g_re_match_err = PCRE2_ERROR_NOMEMORY;
+    return -2;
   }
   if (__builtin_expect(!e->jit, 0)) {
     rc = re_interp(e->code, s, n, (size_t)from, md, e->mctx);
@@ -1305,7 +1306,11 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
   s = avant_str_bytes(s, &slen);
   md = md_for(e->code);
   if (!md) {
-    return 0;
+    if (!trap) {
+      g_re_match_err = PCRE2_ERROR_NOMEMORY;
+      return -1;
+    }
+    re_trap("regex.Regex.count", PCRE2_ERROR_NOMEMORY);
   }
   if (e->lit && !e->mctx && !re_no_jit()) {
     return re_count_from() + re_lit_count(e->lit, s, slen);

@@ -1142,27 +1142,13 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
   if (gc_heap.quarantine) {
     gc_quarantine_seal();
   }
-  int run_fin = (gc_fin_pending != NULL);
-  if (run_fin) {
+  if (gc_fin_pending != NULL) {
     gc_proof_break(PROOF_REF_LOST);
   }
   gc_heap.stress_now = 0;
   gc_thread.collecting = 0;
   if (resume) {
     gc_resume_world();
-  }
-  if (run_fin) {
-    int saved_nozero = gc_thread.los_nozero;
-    gc_thread.los_nozero = 0;
-    pthread_mutex_unlock(&gc_heap.world);
-    gc_finalizers_run_pending();
-    gc_alloc_sync();
-    gc_lock(&gc_heap.world);
-    if (atomic_load_explicit(&g_avant_shared, memory_order_acquire)) {
-      gc_tl_settle(&gc_thread);
-      gc_fast_clear();
-    }
-    gc_thread.los_nozero = saved_nozero;
   }
 }
 
@@ -1597,6 +1583,7 @@ void avant_gc_collect(void) {
   }
   gc_collect(GC_FULL, 1, GC_WHY_EXPLICIT);
   pthread_mutex_unlock(&gc_heap.world);
+  gc_finalizers_run_pending();
 }
 
 /* A full collection that then returns every free resident byte to the
@@ -1623,6 +1610,7 @@ void avant_gc_release(void) {
   gc_collect(GC_FULL, 1, GC_WHY_EXPLICIT);
   gc_heap_return_all();
   pthread_mutex_unlock(&gc_heap.world);
+  gc_finalizers_run_pending();
 }
 
 /* A fixed young budget of MB MiB from now on, as AVANT_YOUNG_MB sets one

@@ -735,15 +735,41 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
   }
   from = sig.node.type_params
   to: Array(TypeName) = Array(TypeName).new(from.size, (i) { ty_to_type_name(subst[i], loc) })
-  emit = sig_mangle(sig.node.name, subst)
-  if existing = checker_self.find_instance(emit) {
+  cbuf = Buf.new()
+  cbuf.push_str("fn:")
+  cbuf.push_str(sig.node.mod_name)
+  cbuf.push_str("::")
+  cbuf.push_str(sig.node.name)
+  cbuf.push_str("#${sig.node.ol_index}<")
+  for ci, st in subst {
+    if ci > 0 {
+      cbuf.push_str(",")
+    }
+    cbuf.push_str(canon_ty_key(st))
+  }
+  cbuf.push_str(">")
+  ckey = cbuf.to_s()
+  if existing = checker_self.fn_inst_cache.get(ckey) {
     return checker_self.find_sig_by_node(existing)
+  }
+  emit = sig_mangle(sig.node.name, subst)
+  if !checker_self.find_instance(emit).is_nil() {
+    base_e = if sig.node.mod_name.size > 0 { "${mod_emit_prefix(sig.node.mod_name)}__${emit}" } else { emit }
+    emit = base_e
+    if !checker_self.find_instance(emit).is_nil() {
+      en = 1
+      while !checker_self.find_instance("${base_e}__g${en}").is_nil() {
+        en += 1
+      }
+      emit = "${base_e}__g${en}"
+    }
   }
   inst = clone_function(sig.node)
   subst_function_types(inst, from, to)
   inst.generic = false
   inst.type_params = []
   inst.emit_name = emit
+  checker_self.fn_inst_cache[ckey] = inst
   ia: Array(Ty) = []
   ia.concat(subst)
   inst.inst_args = ia
@@ -780,6 +806,27 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   }
   from = sig.node.type_params
   to: Array(TypeName) = []
+  cbuf = Buf.new()
+  cbuf.push_str("m:")
+  cbuf.push_str(sig.node.mod_name)
+  cbuf.push_str("::")
+  cbuf.push_str(sig.node.owner_mod)
+  cbuf.push_str("::")
+  cbuf.push_str(sig.owner)
+  cbuf.push_str(".")
+  cbuf.push_str(sig.name)
+  cbuf.push_str("#${sig.node.ol_index}<")
+  for ci, st in subst {
+    if ci > 0 {
+      cbuf.push_str(",")
+    }
+    cbuf.push_str(canon_ty_key(st))
+  }
+  cbuf.push_str(">")
+  ckey = cbuf.to_s()
+  if existing = checker_self.fn_inst_cache.get(ckey) {
+    return checker_self.find_sig_by_node(existing)
+  }
   buf = Buf.new()
   // Two modules' templates of one name: each one's method instances
   // carry its module.
@@ -798,14 +845,23 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
     i += 1
   }
   emit = buf.to_s()
-  if existing = checker_self.find_instance(emit) {
-    return checker_self.find_sig_by_node(existing)
+  if !checker_self.find_instance(emit).is_nil() {
+    base_e = if sig.node.mod_name.size > 0 { "${mod_emit_prefix(sig.node.mod_name)}__${emit}" } else { emit }
+    emit = base_e
+    if !checker_self.find_instance(emit).is_nil() {
+      en = 1
+      while !checker_self.find_instance("${base_e}__g${en}").is_nil() {
+        en += 1
+      }
+      emit = "${base_e}__g${en}"
+    }
   }
   inst = clone_function(sig.node)
   subst_function_types(inst, from, to)
   inst.generic = false
   inst.type_params = []
   inst.emit_name = emit
+  checker_self.fn_inst_cache[ckey] = inst
   ia: Array(Ty) = []
   ia.concat(subst)
   inst.inst_args = ia

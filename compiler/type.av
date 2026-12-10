@@ -1058,6 +1058,86 @@ pub fn mangle_ty(ty: Ty): String {
   ty.name
 }
 
+// Injective structural key for a type, used for generic instantiation caches
+// so compound types (Array(Int), Int | String, Ptr(Int), fn(...)) can never
+// collide with user-defined nominal types (Array_Int, Int_String, etc.).
+pub fn canon_ty_key(ty: Ty): String {
+  k = ty.kind
+  if k == tyk_array {
+    if e = ty.inner {
+      return "A(${canon_ty_key(e)})"
+    }
+    return "A()"
+  }
+  if ty.is_set() {
+    if ke = ty.key {
+      return "S(${canon_ty_key(ke)})"
+    }
+    return "S()"
+  }
+  if k == tyk_hash {
+    ks = if ke = ty.key { canon_ty_key(ke) } else { "" }
+    vs = if va = ty.val { canon_ty_key(va) } else { "" }
+    return "H(${ks},${vs})"
+  }
+  if k == tyk_ptr {
+    if e = ty.inner {
+      return "P(${canon_ty_key(e)})"
+    }
+    return "P()"
+  }
+  if k == tyk_carray {
+    es = if e = ty.inner { canon_ty_key(e) } else { "" }
+    return "CA(${es};${ty.count})"
+  }
+  if k == tyk_union && ty.rec {
+    return "RU(${ty.mod_name}::${ty.name})"
+  }
+  if k == tyk_union {
+    buf = Buf.new()
+    buf.push_str("U(")
+    for i, m in ty.members {
+      if i > 0 {
+        buf.push_str("|")
+      }
+      buf.push_str(canon_ty_key(m))
+    }
+    buf.push_str(")")
+    return buf.to_s()
+  }
+  if k == tyk_fn {
+    buf = Buf.new()
+    buf.push_str("F(")
+    for i, m in ty.members {
+      if i > 0 {
+        buf.push_str(",")
+      }
+      buf.push_str(canon_ty_key(m))
+    }
+    buf.push_str("->")
+    if r = ty.inner {
+      buf.push_str(canon_ty_key(r))
+    } else {
+      buf.push_str("Void")
+    }
+    buf.push_str(")")
+    return buf.to_s()
+  }
+  if ty.origin.size > 0 && ty.ty_args.size > 0 {
+    buf = Buf.new()
+    buf.push_str("G(${ty.mod_name}::${ty.origin}<")
+    for i, a in ty.ty_args {
+      if i > 0 {
+        buf.push_str(",")
+      }
+      buf.push_str(canon_ty_key(a))
+    }
+    buf.push_str(">)")
+    return buf.to_s()
+  }
+  "N(${k}:${ty.mod_name}::${ty.name})"
+}
+
 pub fn mod_emit_prefix(mod_name: String): String {
   buf = Buf.new()
   for i, c in mod_name.bytes {

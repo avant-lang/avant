@@ -811,6 +811,24 @@ class SnapRec {
   }
 }
 
+struct NestInner {
+  pub x: Int = 10
+}
+
+struct NestOuter {
+  pub inner: NestInner = NestInner { }
+
+  pub fn bump {
+    self.inner.x += 1
+  }
+}
+
+const const_outers = [NestOuter { }]
+
+fn bump_first_outer(xs: Array(NestOuter)) {
+  xs[0].bump()
+}
+
 fn test_runtime_and_lowering_hardening(fails: Array(String)) {
   // 1. Short invalid URLs return HttpError instead of panicking on slice.
   if _ = http.get("") {
@@ -872,6 +890,74 @@ fn test_runtime_and_lowering_hardening(fails: Array(String)) {
     } else {
       fails.push("concurrent base64.encode trapped")
     }
+  }
+
+  // 5. Regex \K must not infinite-loop or trap on zero-width/reverse span.
+  if rk = regex.Regex.compile("a\\K") {
+    defer rk.close()
+    if m = rk.find("aa") {
+      check((m.group(0) ?? "bad") == "", "regex \\K group(0) safe", fails)
+    }
+    cnt = 0
+    for _ in rk.matches("aa") {
+      cnt += 1
+      if cnt > 10 {
+        break
+      }
+    }
+    check(cnt == 1, "regex \\K matches terminates", fails)
+    rep = rk.replace("aa", "X")
+    check(rep == "aXa", "regex \\K replace terminates", fails)
+    sp = rk.split("aa")
+    check(sp.size == 1 && sp[0] == "aa", "regex \\K split terminates", fails)
+  } else _ {
+    fails.push("regex a\\K compile failed")
+  }
+
+  // 6. tls.decode_chunked rejects +5, -0, and leading whitespace.
+  if _ = tls.decode_chunked("+5\r\nhello\r\n0\r\n\r\n".bytes) {
+    fails.push("decode_chunked accepted +5")
+  } else _ {
+  }
+  if _ = tls.decode_chunked("-0\r\n\r\n".bytes) {
+    fails.push("decode_chunked accepted -0")
+  } else _ {
+  }
+  if _ = tls.decode_chunked(" 5\r\nhello\r\n0\r\n\r\n".bytes) {
+    fails.push("decode_chunked accepted leading space")
+  } else _ {
+  }
+
+  // 7. Compound index assignment snapshots index local before RHS mutation.
+  ca = [10, 20]
+  ci = 0
+  ca[ci] += if true {
+    ci = 1
+    5
+  } else {
+    0
+  }
+  check(ca[0] == 15 && ca[1] == 20, "compound index snapshots i before rhs", fails)
+
+  // 8. Nested struct field compound assignment reloads reallocated array buffer.
+  na = [NestOuter { }]
+  na[0].inner.x += if true {
+    for k in 0..64 {
+      na.push(NestOuter { })
+    }
+    7
+  } else {
+    0
+  }
+  check(na[0].inner.x == 17, "nested arr[i].inner.x += reloads grown buffer", fails)
+
+  // 9. Mutating struct method on const array element traps instead of mutating.
+  t_const_mut = spawn {
+    bump_first_outer(const_outers)
+    0
+  }
+  if _ = t_const_mut.join() {
+    fails.push("const array element mutating struct method did not trap")
   }
 }
 

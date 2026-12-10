@@ -431,15 +431,16 @@ pub class ImplFact {
   }
 }
 
-pub fn iface_key_of(name: String, args: Array(Ty)): String {
+pub fn iface_key_of(mod_name: String, name: String, args: Array(Ty)): String {
+  base = if mod_name.size > 0 { "${mod_name}::${name}" } else { name }
   if args.size == 0 {
-    return name
+    return base
   }
   buf = Buf.new()
-  buf.push_str(name)
+  buf.push_str(base)
   for arg in args {
     buf.push_str("__")
-    buf.push_str(mangle_ty(arg))
+    buf.push_str(canon_ty_key(arg))
   }
   buf.to_s()
 }
@@ -447,6 +448,16 @@ pub fn iface_key_of(name: String, args: Array(Ty)): String {
 pub fn impl_type_key(ty: Ty): String {
   if ty.is_ptr() {
     return mangle_ty(ty)
+  }
+  ty.name
+}
+
+pub fn impl_fact_type_key(ty: Ty): String {
+  if ty.is_ptr() {
+    return canon_ty_key(ty)
+  }
+  if ty.mod_name.size > 0 {
+    return "${ty.mod_name}::${ty.name}"
   }
   ty.name
 }

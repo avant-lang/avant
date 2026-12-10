@@ -292,6 +292,10 @@ static enum CXChildVisitResult visit_param(CXCursor cursor, CXCursor parent, CXC
 }
 
 static void emit_fun(Emit *e, CXCursor cursor) {
+  if (clang_isFunctionTypeVariadic(clang_getCursorType(cursor))) {
+    fail(e, "variadic C functions (...) are not supported");
+    return;
+  }
   CXString spelling = clang_getCursorSpelling(cursor);
   const char *name = clang_getCString(spelling);
   if (!valid_ident(name)) {

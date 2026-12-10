@@ -286,6 +286,95 @@ fn http_reason_phrase(status: Int): String {
   http_reasons.get(status) ?? "OK"
 }
 
+fn parse_uint_dec(s: String): Int? {
+  if s.size == 0 {
+    return nil
+  }
+  val = 0
+  for b in s.bytes {
+    if b < 48 || b > 57 {
+      return nil
+    }
+    d = b - 48
+    if val > (9223372036854775807 - d) / 10 {
+      return nil
+    }
+    val = val * 10 + d
+  }
+  val
+}
+
+fn parse_uint_hex(s: String): Int? {
+  if s.size == 0 {
+    return nil
+  }
+  val = 0
+  for b in s.bytes {
+    d = if b >= 48 && b <= 57 {
+      b - 48
+    } else if b >= 65 && b <= 70 {
+      b - 55
+    } else if b >= 97 && b <= 102 {
+      b - 87
+    } else {
+      return nil
+    }
+    if val > (9223372036854775807 - d) / 16 {
+      return nil
+    }
+    val = val * 16 + d
+  }
+  val
+}
+
+fn strip_chunk_size(raw: String): String {
+  // RFC 9112 §7.1: no leading whitespace; optional BWS before ';' extension or CRLF.
+  s = raw
+  if semi = s.index_of(";") {
+    s = s[..semi]
+  }
+  end = s.size
+  while end > 0 && (s.bytes[end - 1] == 32 || s.bytes[end - 1] == 9) {
+    end -= 1
+  }
+  s[..end]
+}
+
+fn header_has_token(val: String, tok: String): Bool {
+  for part in val.split(",") {
+    if part.strip().eq_ignore_ascii_case(tok) {
+      return true
+    }
+  }
+  false
+}
+
+fn te_is_chunked(val: String): Int {
+  // Returns 1 if final coding is chunked, 0 if valid non-chunked, -1 if invalid.
+  toks = val.split(",")
+  last = ""
+  count = 0
+  for part in toks {
+    t = part.strip().to_ascii_lower()
+    if t.size == 0 {
+      continue
+    }
+    count += 1
+    last = t
+  }
+  if count == 0 {
+    return -1
+  }
+  if last == "chunked" {
+    return 1
+  }
+  0
+}
+
+fn valid_ws_close_code(code: Int): Bool {
+  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)
+}
+
 pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
   out = Buf.new()
   pos = 0
@@ -303,11 +392,9 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
     if eol < 0 {
       return TlsError { msg: "incomplete chunked encoding: missing size CRLF" }
     }
-    size_line = (String.from_utf8(data[pos..eol]) ?? "").strip()
-    if semi = size_line.index_of(";") {
-      size_line = size_line[..semi].strip()
-    }
-    chunk_len = size_line.to_i(16) ?? -1
+    raw_line = String.from_utf8(data[pos..eol]) ?? ""
+    size_line = strip_chunk_size(raw_line)
+    chunk_len = parse_uint_hex(size_line) ?? -1
     if chunk_len < 0 {
       return TlsError { msg: "malformed chunked encoding: invalid chunk size '${size_line}'" }
     }
@@ -348,6 +435,111 @@ pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
     pos += chunk_len + 2
   }
   TlsError { msg: "incomplete chunked encoding: missing terminating 0 chunk" }
+}
+
+// Incremental O(N) chunked transfer-coding reader over a TLS connection.
+fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
+  out = Buf.new()
+  raw = Buf.new()
+  if init.size > 0 {
+    raw.push_bytes(init)
+  }
+  pos = 0
+  total_wire = init.size
+  wire_cap = if max_body > 9223372036854775807 - 65536 { 9223372036854775807 } else { max_body + 65536 }
+  while true {
+    // Compact consumed prefix periodically so raw stays bounded.
+    if pos > 8192 {
+      rem = raw.to_bytes()[pos..]
+      raw = Buf.new()
+      if rem.size > 0 {
+        raw.push_bytes(rem)
+      }
+      pos = 0
+    }
+    // Read chunk-size line ending in CRLF.
+    eol = -1
+    scan = pos
+    while true {
+      cur = raw.to_bytes()
+      while scan + 1 < cur.size {
+        if cur[scan] == 13 && cur[scan + 1] == 10 {
+          eol = scan
+          break
+        }
+        scan += 1
+      }
+      if eol >= 0 {
+        break
+      }
+      if cur.size - pos > 8192 {
+        return TlsError { msg: "malformed chunked encoding: chunk size line too long" }
+      }
+      if total_wire >= wire_cap {
+        return TlsError { msg: "chunked body exceeds maximum size (${max_body} bytes)" }
+      }
+      n = conn.read_into(raw, 4096)?
+      if n == 0 {
+        return TlsError { msg: "incomplete chunked encoding: missing size CRLF" }
+      }
+      total_wire += n
+    }
+    cur1 = raw.to_bytes()
+    raw_line = String.from_utf8(cur1[pos..eol]) ?? ""
+    size_line = strip_chunk_size(raw_line)
+    chunk_len = parse_uint_hex(size_line) ?? -1
+    if chunk_len < 0 {
+      return TlsError { msg: "malformed chunked encoding: invalid chunk size '${size_line}'" }
+    }
+    pos = eol + 2
+    if chunk_len == 0 {
+      // Read trailer section / final CRLF.
+      tscan = pos
+      while true {
+        cur2 = raw.to_bytes()
+        if pos + 2 <= cur2.size && cur2[pos] == 13 && cur2[pos + 1] == 10 {
+          return out.to_bytes()
+        }
+        while tscan + 3 < cur2.size {
+          if cur2[tscan] == 13 && cur2[tscan + 1] == 10 && cur2[tscan + 2] == 13 && cur2[tscan + 3] == 10 {
+            return out.to_bytes()
+          }
+          tscan += 1
+        }
+        if cur2.size - pos > 65536 || total_wire >= wire_cap {
+          return TlsError { msg: "chunked trailers exceed maximum size" }
+        }
+        n = conn.read_into(raw, 4096)?
+        if n == 0 {
+          return TlsError { msg: "incomplete chunked encoding: missing final CRLF" }
+        }
+        total_wire += n
+      }
+    }
+    if chunk_len > max_body || out.size > max_body - chunk_len {
+      return TlsError { msg: "chunked body exceeds maximum size (${max_body} bytes)" }
+    }
+    // Read chunk_len payload bytes + 2 trailing CRLF bytes.
+    need_total = chunk_len + 2
+    while raw.size - pos < need_total {
+      want = need_total - (raw.size - pos)
+      if want > 8192 {
+        want = 8192
+      }
+      n = conn.read_into(raw, want)?
+      if n == 0 {
+        return TlsError { msg: "incomplete chunked encoding: truncated chunk" }
+      }
+      total_wire += n
+    }
+    cur3 = raw.to_bytes()
+    if cur3[pos + chunk_len] != 13 || cur3[pos + chunk_len + 1] != 10 {
+      return TlsError { msg: "malformed chunked encoding: missing chunk trailing CRLF" }
+    }
+    out.push_bytes(cur3[pos..(pos + chunk_len)])
+    pos += chunk_len + 2
+  }
+  out.to_bytes()
 }
 
 pub struct HttpsResponse {
@@ -396,8 +588,8 @@ fn has_crlf(s: String): Bool {
 }
 
 fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
-  if has_crlf(url) {
-    return TlsError { msg: "invalid control character in URL" }
+  if has_ctl_token(url) {
+    return TlsError { msg: "invalid control character or whitespace in URL" }
   }
   rest = url
   if rest.starts_with("https://") {
@@ -407,11 +599,20 @@ fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
   } else {
     return TlsError { msg: "unsupported URL scheme: ${url}" }
   }
+  // Strip #fragment before splitting authority and path.
+  if hash_i = rest.index_of("#") {
+    rest = rest[..hash_i]
+  }
   slash = rest.index_of("/") ?? rest.size
-  authority = rest[..slash]
-  path = if slash < rest.size { rest[slash..] } else { "/" }
-  if path.contains(" ") {
-    return TlsError { msg: "invalid whitespace in URL path: ${url}" }
+  qmark = rest.index_of("?") ?? rest.size
+  split_at = if qmark < slash { qmark } else { slash }
+  authority = rest[..split_at]
+  path = if split_at >= rest.size {
+    "/"
+  } else if rest.bytes[split_at] == 63 {
+    "/${rest[split_at..]}"
+  } else {
+    rest[split_at..]
   }
   host = authority
   port = default_port
@@ -421,7 +622,7 @@ fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
       after = authority[(rb + 1)..]
       if after.size > 0 {
         if after.starts_with(":") {
-          if p = after[1..].to_i(), p > 0 && p <= 65535 {
+          if p = parse_uint_dec(after[1..]), p > 0 && p <= 65535 {
             port = p
           } else {
             return TlsError { msg: "invalid port in URL: ${url}" }
@@ -435,7 +636,7 @@ fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
     }
   } else if colon = authority.index_of(":") {
     host = authority[..colon]
-    if p = authority[(colon + 1)..].to_i(), p > 0 && p <= 65535 {
+    if p = parse_uint_dec(authority[(colon + 1)..]), p > 0 && p <= 65535 {
       port = p
     } else {
       return TlsError { msg: "invalid port in URL: ${url}" }
@@ -447,8 +648,8 @@ fn parse_url(url: String, default_port: Int): ParsedUrl | TlsError {
   ParsedUrl { host: host, port: port, path: path }
 }
 
-fn find_header_end(data: Bytes): Int? {
-  i = 0
+fn find_header_end_from(data: Bytes, start: Int): Int? {
+  i = if start > 0 { start } else { 0 }
   while i + 3 < data.size {
     if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
       return i
@@ -458,12 +659,16 @@ fn find_header_end(data: Bytes): Int? {
   nil
 }
 
+fn find_header_end(data: Bytes): Int? {
+  find_header_end_from(data, 0)
+}
+
 pub fn https_request(method: String, url: String, body: Bytes = "".bytes, headers: Hash(String, String) = [:], insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000, max_response: Int = 4194304): HttpsResponse | TlsError {
-  if method.size == 0 || has_crlf(method) || method.contains(" ") {
+  if method.size == 0 || has_ctl_token(method) {
     return TlsError { msg: "invalid HTTP method" }
   }
   for k, v in headers {
-    if k.size == 0 || has_crlf(k) || has_crlf(v) || k.contains(":") {
+    if k.size == 0 || has_ctl_token(k) || k.contains(":") || has_ctl_header_val(v) {
       return TlsError { msg: "invalid HTTP header: ${k}" }
     }
   }
@@ -479,75 +684,155 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
   host_hdr = if u.port == 443 { host_part } else { "${host_part}:${u.port}" }
   req.push_str("${method} ${u.path} HTTP/1.1\r\n")
   has_host = false
-  has_cl = false
-  has_conn = false
   for k, v in headers {
+    if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") || k.eq_ignore_ascii_case("connection") {
+      continue
+    }
     if k.eq_ignore_ascii_case("host") {
       has_host = true
-    } else if k.eq_ignore_ascii_case("content-length") {
-      has_cl = true
-    } else if k.eq_ignore_ascii_case("connection") {
-      has_conn = true
     }
     req.push_str("${k}: ${v}\r\n")
   }
   if !has_host {
     req.push_str("Host: ${host_hdr}\r\n")
   }
-  if !has_cl {
-    req.push_str("Content-Length: ${body.size}\r\n")
-  }
-  if !has_conn {
-    req.push_str("Connection: close\r\n")
-  }
+  req.push_str("Content-Length: ${body.size}\r\n")
+  req.push_str("Connection: close\r\n")
   req.push_str("\r\n")
   req.push_bytes(body)
   _ = conn.write(req.to_bytes())?
   limit = if max_response > 0 { max_response } else { 4194304 }
   rbuf = Buf.new()
-  while rbuf.size <= limit {
-    want = limit + 1 - rbuf.size
-    if want > 8192 {
-      want = 8192
+  status = 0
+  hs: Hash(String, String) = [:]
+  is_chunked = false
+  seen_cl = false
+  content_len = 0
+  rest = "".bytes
+  // Loop to skip 1xx interim responses (except 101 Switching Protocols).
+  while true {
+    hend = -1
+    scan_from = 0
+    while true {
+      cur = rbuf.to_bytes()
+      if idx = find_header_end_from(cur, scan_from) {
+        hend = idx
+        break
+      }
+      if cur.size >= 65536 {
+        return TlsError { msg: "HTTPS response headers exceed maximum size" }
+      }
+      scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
+      n = conn.read_into(rbuf, 4096)?
+      if n == 0 {
+        return TlsError { msg: "incomplete HTTP response" }
+      }
     }
-    n = conn.read_into(rbuf, want)?
-    if n == 0 {
-      break
-    }
-  }
-  if rbuf.size > limit {
-    return TlsError { msg: "HTTPS response exceeds maximum size (${limit} bytes)" }
-  }
-  data = rbuf.to_bytes()
-  if hend = find_header_end(data) {
+    data = rbuf.to_bytes()
     head_str = String.from_utf8(data[..hend]) ?? ""
-    resp_body = data[(hend + 4)..]
+    rest = if hend + 4 < data.size { data[(hend + 4)..] } else { "".bytes }
     lines = head_str.split("\r\n")
     if lines.size == 0 {
       return TlsError { msg: "empty HTTP response" }
     }
     parts = lines[0].split(" ")
-    status = if parts.size >= 2 { parts[1].to_i() ?? 0 } else { 0 }
-    if status <= 0 {
+    if parts.size < 2 || !parts[0].starts_with("HTTP/1.") {
       return TlsError { msg: "invalid HTTP status line: ${lines[0]}" }
     }
-    hs: Hash(String, String) = [:]
+    st = parse_uint_dec(parts[1]) ?? 0
+    if st < 100 || st > 599 {
+      return TlsError { msg: "invalid HTTP status line: ${lines[0]}" }
+    }
+    if st >= 100 && st < 200 && st != 101 {
+      rbuf = Buf.new()
+      if rest.size > 0 {
+        rbuf.push_bytes(rest)
+      }
+      continue
+    }
+    status = st
+    hs = [:]
     is_chunked = false
+    seen_te = false
+    seen_cl = false
+    content_len = 0
     for i in 1..lines.size {
       if col = lines[i].index_of(":") {
         k = lines[i][..col].strip()
         v = lines[i][(col + 1)..].strip()
         hs[k] = v
-        if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lower().contains("chunked") {
-          is_chunked = true
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+          seen_te = true
+          te_rc = te_is_chunked(v)
+          if te_rc == 1 {
+            is_chunked = true
+          }
+        } else if k.eq_ignore_ascii_case("content-length") {
+          cl = parse_uint_dec(v) ?? -1
+          if cl < 0 {
+            return TlsError { msg: "invalid Content-Length in HTTP response: ${v}" }
+          }
+          if seen_cl && cl != content_len {
+            return TlsError { msg: "conflicting Content-Length headers in HTTP response" }
+          }
+          seen_cl = true
+          content_len = cl
         }
       }
     }
-    no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304
-    final_body = if no_body { "".bytes } else if is_chunked { decode_chunked(resp_body, limit)? } else { resp_body }
+    if seen_te {
+      seen_cl = false
+    }
+    break
+  }
+  no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 || status == 101
+  if no_body {
+    return HttpsResponse { status: status, headers: hs, body: "".bytes }
+  }
+  if is_chunked {
+    final_body = read_chunked_body(conn, rest, limit)?
     return HttpsResponse { status: status, headers: hs, body: final_body }
   }
-  TlsError { msg: "incomplete HTTP response" }
+  if seen_cl {
+    if content_len > limit {
+      return TlsError { msg: "HTTPS response exceeds maximum size (${limit} bytes)" }
+    }
+    bbuf = Buf.new()
+    if rest.size > 0 {
+      take = if rest.size > content_len { content_len } else { rest.size }
+      bbuf.push_bytes(rest[..take])
+    }
+    while bbuf.size < content_len {
+      need = content_len - bbuf.size
+      if need > 8192 {
+        need = 8192
+      }
+      n = conn.read_into(bbuf, need)?
+      if n == 0 {
+        return TlsError { msg: "truncated HTTP response body: expected ${content_len} bytes, got ${bbuf.size}" }
+      }
+    }
+    return HttpsResponse { status: status, headers: hs, body: bbuf.to_bytes() }
+  }
+  // Close-delimited body.
+  bbuf = Buf.new()
+  if rest.size > 0 {
+    bbuf.push_bytes(rest)
+  }
+  while bbuf.size <= limit {
+    want = limit + 1 - bbuf.size
+    if want > 8192 {
+      want = 8192
+    }
+    n = conn.read_into(bbuf, want)?
+    if n == 0 {
+      break
+    }
+  }
+  if bbuf.size > limit {
+    return TlsError { msg: "HTTPS response exceeds maximum size (${limit} bytes)" }
+  }
+  HttpsResponse { status: status, headers: hs, body: bbuf.to_bytes() }
 }
 
 pub fn https_get(url: String, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): HttpsResponse | TlsError {
@@ -600,16 +885,18 @@ fn clamp_i32_ms(ms: Int): Int32 {
 pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_body: Int = 4194304): Void | TlsError {
   buf = Buf.new()
   hend = -1
+  scan_from = 0
   while buf.size < 65536 {
     n = conn.read_into(buf, 4096)?
     if n == 0 {
       break
     }
     cur = buf.to_bytes()
-    if idx = find_header_end(cur) {
+    if idx = find_header_end_from(cur, scan_from) {
       hend = idx
       break
     }
+    scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
   }
   if hend < 0 {
     return TlsError { msg: "incomplete HTTP request" }
@@ -638,6 +925,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   content_len = 0
   seen_cl = false
   seen_te = false
+  seen_host = false
   is_chunked = false
   for i in 1..lines.size {
     if col = lines[i].index_of(":") {
@@ -647,11 +935,16 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
       }
       v = lines[i][(col + 1)..].strip()
       hs[k] = v
-      if k.eq_ignore_ascii_case("content-length") {
+      if k.eq_ignore_ascii_case("host") {
+        if seen_host {
+          return TlsError { msg: "duplicate Host header" }
+        }
+        seen_host = true
+      } else if k.eq_ignore_ascii_case("content-length") {
         if seen_cl {
           return TlsError { msg: "duplicate Content-Length header" }
         }
-        cl = v.to_i() ?? -1
+        cl = parse_uint_dec(v) ?? -1
         if cl < 0 {
           return TlsError { msg: "invalid Content-Length: ${v}" }
         }
@@ -673,6 +966,9 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
       return TlsError { msg: "malformed HTTP header line" }
     }
   }
+  if req_parts[2] == "HTTP/1.1" && !seen_host {
+    return TlsError { msg: "missing Host header in HTTP/1.1 request" }
+  }
   if seen_cl && seen_te {
     return TlsError { msg: "conflicting Content-Length and Transfer-Encoding headers" }
   }
@@ -680,33 +976,15 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   if !is_chunked && content_len > limit {
     return TlsError { msg: "HTTP request body exceeds maximum size (${limit} bytes)" }
   }
-  body_buf = Buf.new()
-  if hend + 4 < all.size {
-    body_buf.push_bytes(all[(hend + 4)..])
-  }
+  init_body = if hend + 4 < all.size { all[(hend + 4)..] } else { "".bytes }
   final_req_body = "".bytes
   if is_chunked {
-    decoded_ok = false
-    while body_buf.size <= limit + 65536 {
-      cur_b = body_buf.to_bytes()
-      if dec = decode_chunked(cur_b, limit) {
-        final_req_body = dec
-        decoded_ok = true
-        break
-      } else e {
-        if !e.message().contains("incomplete") && !e.message().contains("truncated") {
-          return e
-        }
-      }
-      n = conn.read_into(body_buf, 4096)?
-      if n == 0 {
-        return TlsError { msg: "incomplete chunked HTTP request" }
-      }
-    }
-    if !decoded_ok {
-      return TlsError { msg: "chunked HTTP request exceeds maximum size (${limit} bytes)" }
-    }
+    final_req_body = read_chunked_body(conn, init_body, limit)?
   } else {
+    body_buf = Buf.new()
+    if init_body.size > 0 {
+      body_buf.push_bytes(init_body)
+    }
     while body_buf.size < content_len {
       need = content_len - body_buf.size
       if need > 8192 {
@@ -734,8 +1012,16 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   }
   out = Buf.new()
   reason = http_reason_phrase(reply.status)
-  out.push_str("HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.size}\r\nConnection: close\r\n\r\n")
-  out.push_bytes(reply.body)
+  no_cl = reply.status == 204 || reply.status == 304
+  no_body = no_cl || method.eq_ignore_ascii_case("HEAD")
+  out.push_str("HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: ${reply.content_type}\r\n")
+  if !no_cl {
+    out.push_str("Content-Length: ${reply.body.size}\r\n")
+  }
+  out.push_str("Connection: close\r\n\r\n")
+  if !no_body {
+    out.push_bytes(reply.body)
+  }
   _ = conn.write(out.to_bytes())?
 }
 
@@ -846,13 +1132,13 @@ pub class WssConn {
       if is_control && (!fin || plen > 125) {
         return TlsError { msg: "invalid wss control frame" }
       }
-      if !(opcode == 0x0 || opcode == 0x1 || opcode == 0x2 || opcode == 0x8 || opcode == 0x9 || opcode == 0xA) {
+      if !(opcode == 0x0 || opcode == 0x1 || opcode == 0x8 || opcode == 0x9 || opcode == 0xA) {
         return TlsError { msg: "unsupported wss opcode ${opcode}" }
       }
       if opcode == 0x0 && !in_frag {
         return TlsError { msg: "unexpected wss continuation frame" }
       }
-      if (opcode == 0x1 || opcode == 0x2) && in_frag {
+      if opcode == 0x1 && in_frag {
         return TlsError { msg: "unexpected wss data frame during fragmented message" }
       }
       if plen == 126 {
@@ -893,11 +1179,27 @@ pub class WssConn {
         unmasked = out.to_bytes()
       }
       if opcode == 0x8 {
+        if unmasked.size == 1 {
+          return TlsError { msg: "invalid wss close frame payload" }
+        }
+        if unmasked.size >= 2 {
+          code = (unmasked[0] << 8) | unmasked[1]
+          if !valid_ws_close_code(code) {
+            return TlsError { msg: "invalid wss close code ${code}" }
+          }
+          if unmasked.size > 2 {
+            if _ = String.from_utf8(unmasked[2..]) {
+            } else {
+              return TlsError { msg: "invalid UTF-8 in wss close reason" }
+            }
+          }
+        }
+        _ = self.send_frame(0x8, unmasked)
         return TlsError { msg: "wss peer closed connection" }
       }
       if opcode == 0x9 {
         // RFC 6455: respond to Ping with Pong carrying identical payload.
-        _ = self.send_frame(0xA, unmasked)
+        self.send_frame(0xA, unmasked)?
         continue
       }
       if opcode == 0xA {
@@ -931,17 +1233,19 @@ pub class WssConn {
 
 fn read_upgrade_headers(conn: Conn): (String, Bytes) | TlsError {
   buf = Buf.new()
+  scan_from = 0
   while buf.size < 65536 {
     n = conn.read_into(buf, 4096)?
     if n == 0 {
       break
     }
     cur = buf.to_bytes()
-    if hend = find_header_end(cur) {
+    if hend = find_header_end_from(cur, scan_from) {
       head = String.from_utf8(cur[..hend]) ?? ""
       rest = if hend + 4 < cur.size { cur[(hend + 4)..] } else { "".bytes }
       return (head, rest)
     }
+    scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
   }
   TlsError { msg: "incomplete websocket upgrade headers" }
 }
@@ -966,11 +1270,18 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
   }
   resp_str, extra = up_pair
   lines = resp_str.split("\r\n")
-  if lines.size == 0 || !lines[0].starts_with("HTTP/1.1 101") {
+  if lines.size == 0 || !(lines[0] == "HTTP/1.1 101" || lines[0].starts_with("HTTP/1.1 101 ")) {
     conn.close()
     return TlsError { msg: "wss upgrade failed: ${resp_str}" }
   }
+  for ln in lines {
+    if ln.contains("\r") || ln.contains("\n") {
+      conn.close()
+      return TlsError { msg: "wss upgrade response contains bare CR/LF" }
+    }
+  }
   got_accept = ""
+  accept_count = 0
   got_upgrade = false
   got_conn = false
   for i in 1..lines.size {
@@ -978,15 +1289,21 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
       k = lines[i][..col].strip()
       v = lines[i][(col + 1)..].strip()
       if k.eq_ignore_ascii_case("sec-websocket-accept") {
+        accept_count += 1
         got_accept = v
-      } else if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+      } else if k.eq_ignore_ascii_case("upgrade") && header_has_token(v, "websocket") {
         got_upgrade = true
-      } else if k.eq_ignore_ascii_case("connection") && v.to_ascii_lower().contains("upgrade") {
+      } else if k.eq_ignore_ascii_case("connection") && header_has_token(v, "upgrade") {
         got_conn = true
+      } else if k.eq_ignore_ascii_case("sec-websocket-extensions") || k.eq_ignore_ascii_case("sec-websocket-protocol") {
+        if v.size > 0 {
+          conn.close()
+          return TlsError { msg: "wss server negotiated unsolicited ${k}" }
+        }
       }
     }
   }
-  if !got_upgrade || !got_conn || got_accept != expected_accept {
+  if !got_upgrade || !got_conn || accept_count != 1 || got_accept != expected_accept {
     conn.close()
     return TlsError { msg: "wss invalid upgrade response: Sec-WebSocket-Accept='${got_accept}', expected='${expected_accept}'" }
   }
@@ -996,30 +1313,53 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
 pub fn accept_wss(conn: Conn): WssConn | TlsError {
   req_str, extra = read_upgrade_headers(conn)?
   lines = req_str.split("\r\n")
-  if lines.size == 0 || !lines[0].starts_with("GET ") || !lines[0].contains(" HTTP/1.1") {
+  if lines.size == 0 {
+    return TlsError { msg: "not a valid websocket upgrade request" }
+  }
+  for ln in lines {
+    if ln.contains("\r") || ln.contains("\n") {
+      return TlsError { msg: "not a valid websocket upgrade request" }
+    }
+  }
+  rparts = lines[0].split(" ")
+  if rparts.size != 3 || rparts[0] != "GET" || rparts[2] != "HTTP/1.1" || rparts[1].size == 0 || has_ctl_token(rparts[1]) {
     return TlsError { msg: "not a valid websocket upgrade request" }
   }
   has_upgrade = false
   has_conn = false
   has_ver = false
   client_key = ""
+  key_count = 0
   for i in 1..lines.size {
     if col = lines[i].index_of(":") {
-      k = lines[i][..col].strip()
+      k = lines[i][..col]
+      if k.size == 0 || has_ctl_token(k) {
+        return TlsError { msg: "not a valid websocket upgrade request" }
+      }
       v = lines[i][(col + 1)..].strip()
-      if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+      if k.eq_ignore_ascii_case("upgrade") && header_has_token(v, "websocket") {
         has_upgrade = true
-      } else if k.eq_ignore_ascii_case("connection") && v.to_ascii_lower().contains("upgrade") {
+      } else if k.eq_ignore_ascii_case("connection") && header_has_token(v, "upgrade") {
         has_conn = true
       } else if k.eq_ignore_ascii_case("sec-websocket-version") && v == "13" {
         has_ver = true
       } else if k.eq_ignore_ascii_case("sec-websocket-key") {
+        key_count += 1
         client_key = v
       }
+    } else if lines[i].size > 0 {
+      return TlsError { msg: "not a valid websocket upgrade request" }
     }
   }
-  if !has_upgrade || !has_conn || !has_ver || client_key.size == 0 {
+  if !has_upgrade || !has_conn || !has_ver || key_count != 1 || client_key.size == 0 {
     return TlsError { msg: "not a valid websocket upgrade request" }
+  }
+  if dec_key = client_key.bytes.from_base64() {
+    if dec_key.size != 16 {
+      return TlsError { msg: "invalid Sec-WebSocket-Key" }
+    }
+  } else _ {
+    return TlsError { msg: "invalid Sec-WebSocket-Key" }
   }
   accept = ssl_rt.avant_ssl_ws_accept_key(client_key)
   if accept.size == 0 {

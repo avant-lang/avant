@@ -749,7 +749,7 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
   while true {
     before = checker_self.shared_fn_tys.size
     for fnn in all {
-      checker_self.shared_fn_stmts(fnn.body, fnn.body, checked, rw)
+      checker_self.shared_fn_stmts(fnn.body, fnn.body, checked, rw, Set(String).new())
       if checker_self.has_err() {
         return
       }
@@ -816,7 +816,7 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
   }
 }
 
-pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites) {
+pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites, captured: Set(String)) {
   for st in body {
     if checker_self.has_err() {
       return
@@ -824,10 +824,17 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
     if st.kind == st_assign {
       if t = st.target, t.kind == ex_name {
         if v = st.value, v.kind == ex_lambda {
-          esc = local_fn_escapes(fn_body, t.ident)
+          esc = captured.has(t.ident) || local_fn_escapes(fn_body, t.ident)
           checker_self.verify_shared_lambda(v, esc, checked, rw)
           if b = v.block {
-            checker_self.shared_fn_stmts(b.body, b.body, checked, rw)
+            ncap = Set(String).new()
+            for cn in captured {
+              ncap.add(cn)
+            }
+            for cn2 in v.cap_names {
+              ncap.add(cn2)
+            }
+            checker_self.shared_fn_stmts(b.body, b.body, checked, rw, ncap)
           }
           continue
         }
@@ -835,51 +842,58 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.shared_fn_expr(x, fn_body, checked, rw)
+        checker_self.shared_fn_expr(x, fn_body, checked, rw, captured)
       }
     }
-    checker_self.shared_fn_stmts(st.pre, fn_body, checked, rw)
-    checker_self.shared_fn_stmts(st.then_body, fn_body, checked, rw)
-    checker_self.shared_fn_stmts(st.else_body, fn_body, checked, rw)
-    checker_self.shared_fn_stmts(st.body, fn_body, checked, rw)
+    checker_self.shared_fn_stmts(st.pre, fn_body, checked, rw, captured)
+    checker_self.shared_fn_stmts(st.then_body, fn_body, checked, rw, captured)
+    checker_self.shared_fn_stmts(st.else_body, fn_body, checked, rw, captured)
+    checker_self.shared_fn_stmts(st.body, fn_body, checked, rw, captured)
   }
 }
 
-pub fn (checker_self: Checker) shared_fn_expr(e: Expr, fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites) {
+pub fn (checker_self: Checker) shared_fn_expr(e: Expr, fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites, captured: Set(String)) {
   if checker_self.has_err() {
     return
   }
   if e.kind == ex_lambda {
     checker_self.verify_shared_lambda(e, true, checked, rw)
     if b = e.block {
-      checker_self.shared_fn_stmts(b.body, b.body, checked, rw)
+      ncap = Set(String).new()
+      for cn in captured {
+        ncap.add(cn)
+      }
+      for cn2 in e.cap_names {
+        ncap.add(cn2)
+      }
+      checker_self.shared_fn_stmts(b.body, b.body, checked, rw, ncap)
     }
     return
   }
   if b = e.block {
-    checker_self.shared_fn_stmts(b.body, fn_body, checked, rw)
+    checker_self.shared_fn_stmts(b.body, fn_body, checked, rw, captured)
   }
   for cs in e.cases {
-    checker_self.shared_fn_stmts(cs.body, fn_body, checked, rw)
+    checker_self.shared_fn_stmts(cs.body, fn_body, checked, rw, captured)
   }
-  checker_self.shared_fn_stmts(e.else_body, fn_body, checked, rw)
+  checker_self.shared_fn_stmts(e.else_body, fn_body, checked, rw, captured)
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
     if y = x {
-      checker_self.shared_fn_expr(y, fn_body, checked, rw)
+      checker_self.shared_fn_expr(y, fn_body, checked, rw, captured)
     }
   }
   for a in e.args {
-    checker_self.shared_fn_expr(a, fn_body, checked, rw)
+    checker_self.shared_fn_expr(a, fn_body, checked, rw, captured)
   }
   for a2 in e.elems {
-    checker_self.shared_fn_expr(a2, fn_body, checked, rw)
+    checker_self.shared_fn_expr(a2, fn_body, checked, rw, captured)
   }
   for a3 in e.field_exprs {
-    checker_self.shared_fn_expr(a3, fn_body, checked, rw)
+    checker_self.shared_fn_expr(a3, fn_body, checked, rw, captured)
   }
   for part in e.parts {
     if pe = part.expr {
-      checker_self.shared_fn_expr(pe, fn_body, checked, rw)
+      checker_self.shared_fn_expr(pe, fn_body, checked, rw, captured)
     }
   }
 }

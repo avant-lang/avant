@@ -259,6 +259,7 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
   SSL_set_fd(ssl, c->fd);
   int hs_rc;
   do {
+    errno = 0;
     ERR_clear_error();
     hs_rc = SSL_connect(ssl);
   } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
@@ -305,43 +306,52 @@ void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, co
     SSL_CTX_free(ctx);
     return NULL;
   }
-  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct addrinfo hints, *res = NULL, *rp;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  char port_buf[16];
+  snprintf(port_buf, sizeof(port_buf), "%d", port);
+  const char *node = (host && host[0]) ? host : NULL;
+  int gai = getaddrinfo(node, port_buf, &hints, &res);
+  if (gai != 0 || !res) {
+    set_err(gai != 0 ? gai_strerror(gai) : "invalid bind host");
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
+  int fd = -1;
+  int last_err = 0;
+  for (rp = res; rp; rp = rp->ai_next) {
+    int s = socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
+    if (s < 0) {
+      last_err = errno;
+      continue;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(s, rp->ai_addr, rp->ai_addrlen) == 0 && listen(s, 128) == 0) {
+      fd = s;
+      break;
+    }
+    last_err = errno;
+    close(s);
+  }
+  freeaddrinfo(res);
   if (fd < 0) {
-    set_err(strerror(errno));
+    set_err(strerror(last_err ? last_err : EADDRNOTAVAIL));
     SSL_CTX_free(ctx);
     return NULL;
   }
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons((uint16_t)port);
-  if (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) {
-    addr.sin_addr.s_addr = INADDR_ANY;
-  } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-    set_err("invalid bind host");
-    close(fd);
-    SSL_CTX_free(ctx);
-    return NULL;
-  }
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    set_err(strerror(errno));
-    close(fd);
-    SSL_CTX_free(ctx);
-    return NULL;
-  }
-  if (listen(fd, 128) < 0) {
-    set_err(strerror(errno));
-    close(fd);
-    SSL_CTX_free(ctx);
-    return NULL;
-  }
-  struct sockaddr_in bound;
+  struct sockaddr_storage bound;
   socklen_t blen = sizeof(bound);
   int actual_port = port;
   if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
-    actual_port = (int)ntohs(bound.sin_port);
+    if (bound.ss_family == AF_INET) {
+      actual_port = (int)ntohs(((struct sockaddr_in *)&bound)->sin_port);
+    } else if (bound.ss_family == AF_INET6) {
+      actual_port = (int)ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
+    }
   }
   AvantTlsListener *l = (AvantTlsListener *)calloc(1, sizeof(AvantTlsListener));
   if (!l) {
@@ -389,6 +399,7 @@ void *avant_ssl_accept(void *listener_ptr) {
   SSL_set_fd(ssl, cfd);
   int hs_rc;
   do {
+    errno = 0;
     ERR_clear_error();
     hs_rc = SSL_accept(ssl);
   } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
@@ -511,6 +522,7 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
   SSL_set_fd(ssl, c->fd);
   int hs_rc;
   do {
+    errno = 0;
     ERR_clear_error();
     hs_rc = SSL_accept(ssl);
   } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
@@ -552,6 +564,7 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
     ssize_t w;
     if (c->is_tls) {
       int chunk = (n - sent > 65536) ? 65536 : (int)(n - sent);
+      errno = 0;
       ERR_clear_error();
       w = (ssize_t)SSL_write(c->ssl, p + sent, chunk);
       if (w <= 0) {
@@ -615,6 +628,7 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   ssize_t got = 0;
   if (c->is_tls) {
     for (;;) {
+      errno = 0;
       ERR_clear_error();
       got = (ssize_t)SSL_read(c->ssl, buf, (int)want);
       if (got > 0) {
@@ -690,6 +704,7 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
   ssize_t got = 0;
   if (c->is_tls) {
     for (;;) {
+      errno = 0;
       ERR_clear_error();
       got = (ssize_t)SSL_read(c->ssl, dst + cur, (int)want);
       if (got > 0) {

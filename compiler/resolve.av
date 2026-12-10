@@ -40,6 +40,8 @@ pub class HashKeyUse {
 pub class TypeResolver {
   pub named: Hash(String, Int) = Hash(String, Int).new()
   pub collide: Hash(String, Int) = Hash(String, Int).new()
+  pub inst_cache: Hash(String, Ty) = Hash(String, Ty).new()
+  pub inst_emit_used: Set(String) = Set(String).new()
   // The opaque C types, by type_key(module, name): one per module that
   // writes the name (a module's lib block, else its other declarations
   // when no lib block writes it), so two packages' Ptr(Ctx) are two
@@ -892,6 +894,22 @@ pub class TypeResolver {
     buf.to_s()
   }
 
+  pub fn canon_inst_key(mod_name: String, name: String, args: Array(Ty)): String {
+    buf = Buf.new()
+    buf.push_str(mod_name)
+    buf.push_str("::")
+    buf.push_str(name)
+    buf.push_str("<")
+    for i, arg in args {
+      if i > 0 {
+        buf.push_str(",")
+      }
+      buf.push_str(canon_ty_key(arg))
+    }
+    buf.push_str(">")
+    buf.to_s()
+  }
+
   pub fn find_struct_template(name: String, mod_name: String): StructDef? {
     found: StructDef? = nil
     count = 0
@@ -1515,14 +1533,22 @@ pub class TypeResolver {
     } else {
       tn.name
     }
-    key = inst_key(origin_key, arg_tys)
+    ckey = canon_inst_key(mod_name, tn.name, arg_tys)
     label = format_app(tn.name, arg_tys)
-    if is_struct && inflight_has(key) {
+    if is_struct && inflight_has(ckey) {
       fail(tn.loc, "struct layout of ${label} is infinite")
       return self.t_int
     }
-    if existing = get_named(key) {
+    if existing = self.inst_cache.get(ckey) {
       return existing
+    }
+    key = inst_key(origin_key, arg_tys)
+    if self.named.has(key) || self.inst_emit_used.has(key) {
+      n = 1
+      while self.named.has("${key}__g${n}") || self.inst_emit_used.has("${key}__g${n}") {
+        n += 1
+      }
+      key = "${key}__g${n}"
     }
     pbounds: Array(TypeBound) = []
     if sdef0 = find_struct_template(tn.name, tn.mod_name) {
@@ -1555,6 +1581,8 @@ pub class TypeResolver {
     if flag2 = self.collide.get(tn.name) {
       shell.emit_base = "${mod_emit_prefix(mod_name)}__${tn.name}"
     }
+    self.inst_cache[ckey] = shell
+    self.inst_emit_used.add(key)
     put_named(key, shell)
     if p = self.program {
       // The arguments as the instance carries them: copies, pinned to

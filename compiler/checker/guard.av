@@ -644,6 +644,12 @@ pub fn (checker_self: Checker) guard_assign(w: GuardWalk, st: Stmt) {
           } else {
             checker_self.guard_fail(w, value, "the value stored into ${name}, declared before the block,")
           }
+          return
+        }
+        if !w.consume {
+          if vt = value.ty {
+            checker_self.note_handles(vt, value.loc, "sync.Mutex.with")
+          }
         }
         return
       }
@@ -670,6 +676,12 @@ pub fn (checker_self: Checker) guard_assign(w: GuardWalk, st: Stmt) {
     }
     if bad {
       checker_self.guard_fail(w, value, "the value stored into a field or element of an object that is not the guarded one")
+      return
+    }
+    if !w.consume {
+      if vt = value.ty {
+        checker_self.note_handles(vt, value.loc, "sync.Mutex.with")
+      }
     }
   }
 }
@@ -1509,8 +1521,13 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         }
         if (!checker_self.leaves_mutex_with(ms.ret) || ms.ret.is_fn()) && ms.node.body.size > 0 {
           last = ms.node.body[ms.node.body.size - 1]
-          if (checker_self.cw_tail_root(w, ms.node.body) & 2) != 0 {
+          tbits = checker_self.cw_tail_root(w, ms.node.body)
+          if (tbits & 2) != 0 {
             checker_self.cw_fail(w, last.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
+            return
+          }
+          if ms.ret.is_fn() && (tbits & 1) != 0 {
+            checker_self.cw_fail(w, last.loc, "returns a closure capturing self (or a value reached from it), which could run outside the lock")
             return
           }
         }
@@ -1846,8 +1863,15 @@ pub fn (checker_self: Checker) cw_stmt(w: ClassWalk, st: Stmt) {
   if st.kind == st_return {
     if e = st.expr {
       checker_self.cw_expr(w, e)
-      if !checker_self.any_err() && (checker_self.cw_root(w, e) & 2) != 0 {
-        checker_self.cw_fail(w, e.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
+      if !checker_self.any_err() {
+        rbits = checker_self.cw_root(w, e)
+        if (rbits & 2) != 0 {
+          checker_self.cw_fail(w, e.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
+        } else if (rbits & 1) != 0 {
+          if et = e.ty, et.is_fn() {
+            checker_self.cw_fail(w, e.loc, "returns a closure capturing self (or a value reached from it), which could run outside the lock")
+          }
+        }
       }
     }
     return
@@ -1982,7 +2006,12 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
       }
     }
   } else if e.resolved.size > 0 || e.indirect {
-    ctor = e.callee == "new" && !e.indirect
+    ctor = false
+    if e.callee == "new" && !e.indirect {
+      if et = e.ty, et.is_class() && e.resolved == ty_owned_symbol(et, "new") {
+        ctor = true
+      }
+    }
     known = !e.indirect && (w.checked.has(e.resolved) || e.resolved.starts_with("__avant_clone_"))
     for a in e.args {
       bits = checker_self.cw_root(w, a)

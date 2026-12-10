@@ -601,6 +601,7 @@ static int resp_body_frame(const char *raw, size_t n, const char **body,
       }
       memcpy(copy, raw + pret, src_len);
       memset(&decoder, 0, sizeof(decoder));
+      decoder.consume_trailer = 1;
       done = phr_decode_chunked(&decoder, copy, &src_len);
       if (done < 0) {
         free(copy);

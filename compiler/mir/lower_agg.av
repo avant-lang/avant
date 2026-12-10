@@ -639,7 +639,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
   if et = lw.c_field_enum(t) {
     // A C layout's enum field is C's int.
     if v = st.value {
-      val = lw.lower_expr(v)
+      val = lw.snap(lw.lower_expr(v), t)
       if lw.failed() {
         return
       }
@@ -659,7 +659,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     }
     if v = st.value {
       if st.op == tk_eq {
-        val = lw.lower_coerced(v, ty, tt)
+        val = lw.snap(lw.lower_coerced(v, ty, tt), t)
         if lw.failed() {
           return
         }
@@ -678,11 +678,24 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         lw.refuse(st.loc, "compound assignment to a field of type ${tt.show()}")
         return
       }
-      // For `arr[i].field op= rhs`, hold the array reference and index once,
-      // read the current field value, evaluate `rhs`, then re-check bounds
-      // and freeze and reload the element buffer before storing (so a
-      // resize/shrink/freeze inside `rhs` cannot write into a stale buffer).
-      if obj = t.object, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
+      // For `arr[i].field op= rhs` (including nested value-struct chains
+      // `arr[i].a.b.c op= rhs`), snapshot the array reference and index
+      // into fresh temps once, read the current field value, evaluate `rhs`,
+      // then re-check bounds and freeze and reload the element buffer before
+      // storing (so a resize/shrink/freeze or mutation of `arr`/`i` inside
+      // `rhs` cannot write into a stale/wrong slot).
+      chain: Array(Expr) = []
+      chain.push(t)
+      cur_base: Expr? = t.object
+      while true {
+        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() {
+          chain.push(cb)
+          cur_base = cb.object
+        } else {
+          break
+        }
+      }
+      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
         aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
         if lw.failed() {
           return
@@ -692,23 +705,38 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         if lw.failed() {
           return
         }
-        h = lw.hold(h_op, aty)
+        h = b.temp(aty)
+        b.assign(b.pl(h), b.rv_use(h_op))
         i_val = lw.lower_expr(idx_e)
         if lw.failed() {
           return
         }
-        i_loc = lw.hold(i_val, mt_int)
+        i_loc = b.temp(mt_int)
+        b.assign(b.pl(i_loc), b.rv_use(i_val))
+        fidxs: Array(Int) = []
+        ft_cur = elem_ty
+        ci = chain.size - 1
+        while ci >= 0 {
+          fe = chain[ci]
+          fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
+          if lw.failed() {
+            return
+          }
+          fidxs.push(fidx)
+          if ft_next = fe.ty {
+            ft_cur = ft_next
+          }
+          ci -= 1
+        }
         lw.at(obj.loc)
         lw.seq_bounds(h, b.copy_local(i_loc), obj.proven)
         if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
           lw.frozen_check(h, 7, obj.loc)
         }
         p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
-        fidx = lw.field_of(elem_ty, t.ident, t.loc)
-        if lw.failed() {
-          return
+        for fi in fidxs {
+          p_read = b.field(p_read, fi)
         }
-        p_read = b.field(p_read, fidx)
         lw.at(st.loc)
         cur = lw.tmp(ty, b.rv_use(b.copy(p_read)))
         rhs = lw.lower_expr(v)
@@ -721,7 +749,10 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
           lw.frozen_check(h, 7, obj.loc)
         }
-        p_write = b.field(lw.seq_elem(h, aty, b.copy_local(i_loc)), fidx)
+        p_write = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        for fi in fidxs {
+          p_write = b.field(p_write, fi)
+        }
         lw.at(st.loc)
         lw.store_place(p_write, ty, r)
         return
@@ -780,7 +811,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
   if tt = t.ty {
     if v = st.value {
       if st.op == tk_eq {
-        val = lw.lower_coerced(v, vt, tt)
+        val = lw.snap(lw.lower_coerced(v, vt, tt), t)
         if lw.failed() {
           return
         }
@@ -984,7 +1015,7 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
     // A method that changes its receiver, called on an Array's element
     // (`xs[i].bump`), writes the array's buffer: the index checks the
     // freeze, as an element store does.
-    lw.lw_task.store_check = lw.lw_m.shared && rw_element_place(recv) && lw.method_writes(e.resolved)
+    lw.lw_task.store_check = (lw.lw_m.shared || lw.lw_m.const_arrays) && rw_element_place(recv) && lw.method_writes(e.resolved)
     lw.lw_task.hold_req = e.elem_hold
     lw.lw_task.hold_arr = -1
     p = lw.place_of(recv)

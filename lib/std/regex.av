@@ -88,7 +88,6 @@ pub struct Span {
 // path and takes no extra argument.
 class RegexState {
   closed: Bool = false
-  op: Int = 0
 }
 
 pub struct Match {
@@ -156,6 +155,9 @@ pub struct Match {
 
   pub fn group(i: Int): String? {
     if sp = span(i) {
+      if sp.hi < sp.lo {
+        return ""
+      }
       return self.text[sp.lo..sp.hi]
     }
     nil
@@ -329,7 +331,7 @@ pub struct Regex {
     p0 = rec.avant_regex_find(self.scan, text, from)
     if p0 < 0 {
       if p0 != -1 {
-        rec.avant_regex_failed(self.state.op)
+        rec.avant_regex_failed(0)
       }
       return nil
     }
@@ -360,6 +362,21 @@ pub struct Regex {
       g3lo: pair_lo(p3),
       g3hi: pair_hi(p3)
     }
+  }
+
+  fn find_as(text: String, from: Int, op: Int): Match? {
+    if self.state.closed {
+      regex_closed()
+      return nil
+    }
+    p0 = rec.avant_regex_find(self.scan, text, from)
+    if p0 < 0 {
+      if p0 != -1 {
+        rec.avant_regex_failed(op)
+      }
+      return nil
+    }
+    found(text, from, p0)
   }
 
   // find, with a failure as a RegexError (its kind the limit reached)
@@ -432,19 +449,24 @@ pub struct Regex {
           return e
         }
         case m: Match {
+          prev_at = at
           dst.push_slice(text, last, m.start)
           push_replacement(dst, repl, m)
-          last = m.end
-          if m.end == m.start {
-            if m.end < text.size {
-              dst.push_slice(text, m.end, m.end + 1)
-              last = m.end + 1
-              at = m.end + 1
+          if m.end <= m.start {
+            last = m.start
+            if m.start < text.size {
+              dst.push_slice(text, m.start, m.start + 1)
+              last = m.start + 1
+              at = m.start + 1
             } else {
               at = text.size + 1
             }
           } else {
+            last = m.end
             at = m.end
+          }
+          if at <= prev_at {
+            at = prev_at + 1
           }
         }
         else {
@@ -470,12 +492,16 @@ pub struct Regex {
           return e
         }
         case m: Match {
-          if m.end == m.start {
-            at = m.end + 1
+          prev_at = at
+          if m.end <= m.start {
+            at = m.start + 1
           } else {
             parts.push(text[last..m.start])
             last = m.end
             at = m.end
+          }
+          if at <= prev_at {
+            at = prev_at + 1
           }
         }
         else {
@@ -558,28 +584,31 @@ pub struct Regex {
     }
     last = 0
     at = 0
-    self.state.op = 1
     while at <= text.size {
-      if m = find(text, at) {
+      if m = find_as(text, at, 1) {
+        prev_at = at
         dst.push_slice(text, last, m.start)
         push_replacement(dst, repl, m)
-        last = m.end
-        if m.end == m.start {
-          if m.end < text.size {
-            dst.push_slice(text, m.end, m.end + 1)
-            last = m.end + 1
-            at = m.end + 1
+        if m.end <= m.start {
+          last = m.start
+          if m.start < text.size {
+            dst.push_slice(text, m.start, m.start + 1)
+            last = m.start + 1
+            at = m.start + 1
           } else {
             at = text.size + 1
           }
         } else {
+          last = m.end
           at = m.end
+        }
+        if at <= prev_at {
+          at = prev_at + 1
         }
       } else {
         break
       }
     }
-    self.state.op = 0
     dst.push_slice(text, last, text.size)
   }
 
@@ -594,21 +623,23 @@ pub struct Regex {
     }
     last = 0
     at = 0
-    self.state.op = 2
     while at <= text.size {
-      if m = find(text, at) {
-        if m.end == m.start {
-          at = m.end + 1
+      if m = find_as(text, at, 2) {
+        prev_at = at
+        if m.end <= m.start {
+          at = m.start + 1
         } else {
           parts.push(text[last..m.start])
           last = m.end
           at = m.end
         }
+        if at <= prev_at {
+          at = prev_at + 1
+        }
       } else {
         break
       }
     }
-    self.state.op = 0
     parts.push(text[last..])
     parts
   }
@@ -627,14 +658,16 @@ pub class MatchIter {
     if self.done {
       return nil
     }
-    self.re.state.op = 3
-    found = self.re.find(self.text, self.at)
-    self.re.state.op = 0
+    prev_at = self.at
+    found = self.re.find_as(self.text, self.at, 3)
     if m = found {
-      if m.end == m.start {
-        self.at = m.end + 1
+      if m.end <= m.start {
+        self.at = m.start + 1
       } else {
         self.at = m.end
+      }
+      if self.at <= prev_at {
+        self.at = prev_at + 1
       }
       if self.at > self.text.size {
         self.done = true
@@ -659,16 +692,20 @@ pub class TryMatchIter {
     if self.done {
       return nil
     }
+    prev_at = self.at
     switch self.re.try_find_as(self.text, self.at, 3) {
       case e: RegexError {
         self.done = true
         return e
       }
       case m: Match {
-        if m.end == m.start {
-          self.at = m.end + 1
+        if m.end <= m.start {
+          self.at = m.start + 1
         } else {
           self.at = m.end
+        }
+        if self.at <= prev_at {
+          self.at = prev_at + 1
         }
         if self.at > self.text.size {
           self.done = true
