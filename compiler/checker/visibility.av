@@ -1412,6 +1412,14 @@ pub fn (checker_self: Checker) check_gc_call(expr: Expr): Ty {
         checker_self.fail(expr.args[1].loc, "gc.finalize second argument must be fn(): Void, got ${fn_ty.show()}")
       }
     }
+    checker_self.program.has_finalizers = true
+    if !checker_self.has_err() {
+      if expr.args[1].kind == ex_lambda {
+        checker_self.finalizer_lambdas.push(expr.args[1])
+      } else {
+        checker_self.note_handles(fn_want, expr.loc, "gc.finalize")
+      }
+    }
     expr.receiver = nil
     expr.callee = "#gc.finalize"
     return checker_self.t_void()

@@ -281,6 +281,7 @@ pub class Checker {
   pub shared_fn_tys: Array(Ty) = []
   pub shared_fn_at: Array(Location) = []
   pub shared_fn_what: Array(String) = []
+  pub finalizer_lambdas: Array(Expr) = []
   pub lam_exprs: Array(Expr) = []
   pub lam_scopes: Array(Int) = []
   pub lambda_infer: Bool = false
@@ -2391,6 +2392,13 @@ pub class Checker {
       return check_lambda(expr, has_want, want)
     }
     if k == ex_call {
+      arg_assigned: Array(String) = []
+      for a in expr.args {
+        cap_collect_assigned_expr(a, arg_assigned)
+      }
+      for name in arg_assigned {
+        forget_facts(name)
+      }
       if b0 = expr.bare_name {
         // `T.new` written without parentheses.
         bare_call(expr, b0, "new")

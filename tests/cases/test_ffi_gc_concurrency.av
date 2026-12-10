@@ -112,8 +112,10 @@ fn main: Int {
   })
 
   t.test("gc-finalize-and-unfinalize", () {
-    dropped: Array(Int) = []
-    on_drop = (id: Int) { dropped.push(id) }
+    dropped = sync.Mutex(Array(Int)).new([])
+    on_drop = (id: Int) {
+      dropped.with (xs) { xs.push(id) }
+    }
 
     make_dropped_box(10, on_drop)
     make_closed_box(20, on_drop)
@@ -122,19 +124,21 @@ fn main: Int {
     gc.collect()
     gc.collect()
 
-    t.check(dropped.has(10), "unreachable object finalizer ran")
-    t.check(!dropped.has(20), "unfinalized (closed) object finalizer did not run")
-    t.check(!dropped.has(30), "live object finalizer did not run")
+    t.check(dropped.with (xs) { xs.has(10) }, "unreachable object finalizer ran")
+    t.check(!dropped.with (xs) { xs.has(20) }, "unfinalized (closed) object finalizer did not run")
+    t.check(!dropped.with (xs) { xs.has(30) }, "live object finalizer did not run")
     t.check_eq(kept.id, 30, "kept object still alive")
     kept.close()
     gc.collect()
-    t.check(!dropped.has(30), "closed kept object did not run finalizer")
+    t.check(!dropped.with (xs) { xs.has(30) }, "closed kept object did not run finalizer")
     nil
   })
 
   t.test("gc-finalize-live-survives-young-gc", () {
-    dropped: Array(Int) = []
-    on_drop = (id: Int) { dropped.push(id) }
+    dropped = sync.Mutex(Array(Int)).new([])
+    on_drop = (id: Int) {
+      dropped.with (xs) { xs.push(id) }
+    }
     kept = FinalizedBox.new(99, on_drop)
     // Allocate enough short-lived objects to trigger multiple young GCs
     // (including in-place aging and S+ evacuation) while `kept` stays live.
@@ -144,7 +148,7 @@ fn main: Int {
       total += s.size
     }
     t.check(total > 0, "churn allocated")
-    t.check(!dropped.has(99), "live finalized object survived young GCs")
+    t.check(!dropped.with (xs) { xs.has(99) }, "live finalized object survived young GCs")
     t.check_eq(kept.id, 99, "kept object intact after young GCs")
     kept.close()
     nil

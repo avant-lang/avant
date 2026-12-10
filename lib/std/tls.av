@@ -1176,6 +1176,13 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   if !no_body {
     out.push_bytes(reply.body)
   }
+  if deadline > 0 {
+    rem = deadline - now_ms()
+    if rem <= 0 {
+      return TlsError { msg: "TLS write timed out" }
+    }
+    _ = conn.set_write_timeout(rem)
+  }
   _ = conn.write(out.to_bytes())?
 }
 
@@ -1588,7 +1595,15 @@ pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
     return TlsError { msg: "invalid Sec-WebSocket-Key" }
   }
   resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+  if deadline > 0 {
+    rem = deadline - now_ms()
+    if rem <= 0 {
+      return TlsError { msg: "TLS write timed out" }
+    }
+    _ = conn.set_write_timeout(rem)
+  }
   _ = conn.write_str(resp)?
   _ = conn.set_read_timeout(0)
+  _ = conn.set_write_timeout(0)
   WssConn.new(conn, false, extra)
 }

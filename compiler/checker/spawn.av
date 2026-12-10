@@ -770,7 +770,7 @@ pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
 // captures are copied into fresh cells (`copy_caps`) and any Array/Hash
 // captures are frozen at closure creation (`share_freeze`).
 pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
-  if checker_self.shared_fn_tys.size == 0 || checker_self.any_err() {
+  if (checker_self.shared_fn_tys.size == 0 && checker_self.finalizer_lambdas.size == 0) || checker_self.any_err() {
     return
   }
   all: Array(Function) = []
@@ -789,6 +789,43 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
   rw = ReceiverWrites.new()
   for fnn in all {
     rw.add(fnn)
+  }
+  for lam in checker_self.finalizer_lambdas {
+    needs_freeze = false
+    for ci, cap_name in lam.cap_names {
+      ct = lam.cap_tys[ci]
+      is_raw_ptr = ct.is_ptr()
+      if !is_raw_ptr && ct.is_union() && ct.members.size == 2 {
+        m0 = ct.members[0]
+        m1 = ct.members[1]
+        if (m0.is_nil() && m1.is_ptr()) || (m1.is_nil() && m0.is_ptr()) {
+          is_raw_ptr = true
+        }
+      }
+      if !is_raw_ptr && !checker_self.copyable_for_spawn(ct) && !checker_self.handler_shares(ct) {
+        checker_self.fail(lam.loc, "gc.finalize: closure captures ${cap_name} of type ${ct.show()}, which cannot cross to another thread; state shared across threads belongs in a Mutex or const class")
+        return
+      }
+      if b = lam.block, lam_assigns_name(b.body, cap_name, rw) {
+        checker_self.fail(lam.loc, "gc.finalize: closure assigns captured variable ${cap_name}, which cannot be shared across threads; keep changing state in a Mutex")
+        return
+      }
+      if checker_self.ty_needs_share_freeze(ct) {
+        needs_freeze = true
+      }
+    }
+    if lam.cap_names.size > 0 {
+      lam.copy_caps = true
+      if needs_freeze {
+        lam.share_freeze = true
+      }
+      for ci, cap_name in lam.cap_names {
+        checker_self.note_handles(lam.cap_tys[ci], lam.loc, "gc.finalize")
+      }
+    }
+  }
+  if checker_self.shared_fn_tys.size == 0 || checker_self.any_err() {
+    return
   }
   checked = Set(String).new()
   while true {

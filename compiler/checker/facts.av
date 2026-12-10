@@ -726,7 +726,16 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
         }
         if val.kind == ex_array_new {
           if sz = val.size_expr {
-            if sz.kind == ex_name && !sz.implicit_field {
+            init_assigned: Array(String) = []
+            for el in val.elems {
+              checker_self.cap_collect_assigned_expr(el, init_assigned)
+            }
+            if b = val.block {
+              for bst in b.body {
+                checker_self.cap_collect_assigned_stmt(bst, init_assigned)
+              }
+            }
+            if sz.kind == ex_name && !sz.implicit_field && !init_assigned.has(sz.ident) {
               st = checker_self.next_stamp()
               checker_self.sv_put(sz.ident, v, st)
               checker_self.cs_put(v, sz.ident, 0, st)
@@ -734,14 +743,14 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
             } else if sz.kind == ex_binary {
               if sz.op == tk_plus || sz.op == tk_minus {
                 if sl2 = sz.left, sr2 = sz.right {
-                  if sl2.kind == ex_name && !sl2.implicit_field && checker_self.lit_small(sr2) {
+                  if sl2.kind == ex_name && !sl2.implicit_field && !init_assigned.has(sl2.ident) && checker_self.lit_small(sr2) {
                     d = sr2.int_bits.to_i()
                     if sz.op == tk_minus {
                       d = -d
                     }
                     checker_self.cs_put(v, sl2.ident, d, checker_self.next_stamp())
                   }
-                  if sr2.kind == ex_name && !sr2.implicit_field && checker_self.lit_small(sl2) && sz.op == tk_plus {
+                  if sr2.kind == ex_name && !sr2.implicit_field && !init_assigned.has(sr2.ident) && checker_self.lit_small(sl2) && sz.op == tk_plus {
                     checker_self.cs_put(v, sr2.ident, sl2.int_bits.to_i(), checker_self.next_stamp())
                   }
                 }
@@ -2235,7 +2244,7 @@ pub fn plain_array_method(name: String): Bool {
 pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
   k = e.kind
   if k == ex_call || (k == ex_field && e.method_call) {
-    if e.indirect {
+    if e.indirect || e.callee == "#gc.collect" {
       return true
     }
     name = e.callee
@@ -2840,7 +2849,7 @@ pub fn (checker_self: Checker) expr_mentions(e: Expr, names: Array(String)): Boo
 }
 
 pub fn (checker_self: Checker) sweep_expr(e: Expr, names: Array(String)) {
-  if e.proven && checker_self.expr_mentions(e, names) {
+  if e.proven {
     e.proven = false
   }
   if inner = e.inner {
@@ -2895,12 +2904,7 @@ pub fn (checker_self: Checker) sweep_expr(e: Expr, names: Array(String)) {
 
 pub fn (checker_self: Checker) sweep_proofs(s: Stmt, names: Array(String)) {
   if s.proven {
-    if t = s.target, checker_self.expr_mentions(t, names) {
-      s.proven = false
-    }
-    if v = s.value, checker_self.expr_mentions(v, names) {
-      s.proven = false
-    }
+    s.proven = false
   }
   if e = s.expr {
     checker_self.sweep_expr(e, names)

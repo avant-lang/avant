@@ -378,7 +378,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
   head = b.block()
@@ -417,7 +417,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   res = b.temp(mt_bool)
   b.assign(b.pl(res), b.rv_use(b.c_bool(!is_any)))
   i = b.temp(mt_i32)
@@ -507,14 +507,22 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
   b.at(body)
   ready = lw.box_ready_copy()
   b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
-  if !bl.params[0].starts_with("__for") {
-    kv = lw.walk_load(h, ent, "avant_hash_walk_key", kty)
+  need_k = !bl.params[0].starts_with("__for")
+  need_v = bl.params.size > 1 && !bl.params[1].starts_with("__for")
+  kv = if need_k { lw.walk_load(h, ent, "avant_hash_walk_key", kty) } else { zero }
+  // Load both key and value before bind_name so an allocation safepoint
+  // when boxing k cannot run a finalizer before avant_hash_walk_val.
+  vv = if need_v {
+    lw.at(e.loc)
+    lw.walk_load(h, ent, "avant_hash_walk_val", vty)
+  } else {
+    zero
+  }
+  if need_k {
     lw.bind_name(bl.params[0], kt, kty, kv, bl.loc, true)
   }
   // A Set's walk binds the element only (its Bool is nobody's).
-  if bl.params.size > 1 && !bl.params[1].starts_with("__for") {
-    lw.at(e.loc)
-    vv = lw.walk_load(h, ent, "avant_hash_walk_val", vty)
+  if need_v {
     lw.bind_name(bl.params[1], vt, vty, vv, bl.loc, true)
   }
   lw.walk_body(bl, step, exit)
@@ -582,10 +590,14 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
   ready = lw.box_ready_copy()
   b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
   kv = lw.walk_load(h, ent, "avant_hash_walk_key", kty)
+  vv = if bl.params.size > 1 {
+    lw.at(e.loc)
+    lw.walk_load(h, ent, "avant_hash_walk_val", vty)
+  } else {
+    zero
+  }
   lw.bind_name(bl.params[0], kt, kty, kv, bl.loc, true)
   if bl.params.size > 1 {
-    lw.at(e.loc)
-    vv = lw.walk_load(h, ent, "avant_hash_walk_val", vty)
     lw.bind_name(bl.params[1], vt, vty, vv, bl.loc, true)
   }
   p = lw.verb_value(bl, ty_bool(), mt_bool, keep, exit)
@@ -882,7 +894,7 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
   i = b.temp(mt_i32)
@@ -957,7 +969,7 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   // The best element so far, as the result (nil until the first).
   d = b.temp(wty)
   lw.assign_nil(d, t, wty)
@@ -1048,7 +1060,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.at(e.loc)
   lw.frozen_check(h, mir_frozen_delete_if(), e.loc)
   lw.walk_reorder_check(h, mir_frozen_delete_if(), e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   w = b.temp(mt_i32)
   b.assign(b.pl(w), b.rv_use(b.c_i32(0)))
   i = b.temp(mt_i32)
@@ -1119,7 +1131,7 @@ pub fn (lw: MirLower) arr_map(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   out = lw.hold(lw.array_header_empty(out_aty), out_aty)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
@@ -1167,7 +1179,7 @@ pub fn (lw: MirLower) arr_select(e: Expr, recv: Expr, bl: Block, invert: Bool): 
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   out = lw.hold(lw.array_header_empty(out_aty), out_aty)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
@@ -1232,7 +1244,7 @@ pub fn (lw: MirLower) arr_flat_map(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   out = lw.hold(lw.array_header_empty(out_aty), out_aty)
   i = b.temp(mt_i32)
   b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
@@ -1301,7 +1313,7 @@ pub fn (lw: MirLower) arr_reduce(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   lw.at(e.loc)
-  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts), h, e.loc, e.walk_proven)
+  mk = lw.walk_mark_begin(mir_call_walk_marked(e, lw.lw_m.verdicts || lw.lw_m.has_finalizers), h, e.loc, e.walk_proven && !lw.lw_m.has_finalizers)
   acc = b.temp(acc_mty)
   b.assign(b.pl(acc), b.rv_use(init_v))
   i = b.temp(mt_i32)
@@ -1315,8 +1327,8 @@ pub fn (lw: MirLower) arr_reduce(e: Expr, recv: Expr, bl: Block): MOperand {
   lw.block_test(h, i, body, exit)
   b.at(body)
   ready = lw.box_ready_copy()
-  lw.bind_name(bl.params[0], acc_ty, acc_mty, b.copy_local(acc), bl.loc, true)
   elem = lw.block_elem(h, aty, i)
+  lw.bind_name(bl.params[0], acc_ty, acc_mty, b.copy_local(acc), bl.loc, true)
   lw.bind_name(bl.params[1], lw.elem_ty_of(recv), lw.elem_of(aty), elem, bl.loc, true)
   next_acc = lw.verb_value(bl, acc_ty, acc_mty, step, exit)
   lw.lw_cl.box_ready = ready

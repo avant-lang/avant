@@ -1195,8 +1195,19 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
       return b.c_i32(0)
     }
     lw.at(e.loc)
-    a = b.temp(b.types.addr_of(lw.ety(recv)))
-    b.assign(b.pl(a), b.rv_addr(p))
+    ety = lw.ety(recv)
+    a = b.temp(b.types.addr_of(ety))
+    if !lw.method_writes(e.resolved) && rw_element_place(recv) {
+      // A read-only struct method on an Array element does not hold the
+      // Array, so copying the element into a stack temporary prevents
+      // clear/pop/push reallocation inside the method from invalidating
+      // or zeroing an interior pointer.
+      snap_el = b.temp(ety)
+      b.assign(b.pl(snap_el), b.rv_use(b.copy(p)))
+      b.assign(b.pl(a), b.rv_addr(b.pl(snap_el)))
+    } else {
+      b.assign(b.pl(a), b.rv_addr(p))
+    }
     r = b.copy_local(a)
     held = lw.lw_task.hold_arr
     lw.lw_task.hold_arr = -1
