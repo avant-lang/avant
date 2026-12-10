@@ -471,7 +471,7 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
     // A lambda or spawn block created inside initialize may run after
     // initialize returns (including on another thread), so it does not
     // inherit initialize's field-write privilege.
-    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
+    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && (e.callee == "spawn" || e.callee == "parallel")) { "" } else { in_init }
     checker_self.const_class_stores(b.body, nested_init, self_name, owner_const, rw)
   }
   for cs in e.cases {
@@ -1134,7 +1134,7 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
     }
   }
   if b = e.block {
-    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
+    nested_init = if e.kind == ex_lambda || (e.kind == ex_call && (e.callee == "spawn" || e.callee == "parallel")) { "" } else { in_init }
     checker_self.handle_stores(b.body, nested_init, self_name, owner_ty)
   }
   for cs in e.cases {

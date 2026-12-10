@@ -1130,7 +1130,8 @@ pub fn (lw: MirLower) lower_class_lit(e: Expr, t: Ty): MOperand {
 pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String, args: Array(Expr)): MOperand {
   b = lw.lw_b
   ret = lw.ety(e)
-  ops = lw.lower_args_in(args, lw.callee_params(e.resolved, e), e.int_bits, e.arg_order)
+  params = lw.callee_params(e.resolved, e)
+  ops = lw.lower_args_in(args, params, e.int_bits, e.arg_order)
   if lw.failed() {
     return b.c_i32(0)
   }
@@ -1144,16 +1145,22 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
   if (e.callee == "send" || e.callee == "try_send") && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && (args.size == 1 || args.size == 2) {
     // What a send carries is the receiver's own: an Array is copied
     // here, at every level of an array of arrays; a const class or struct
-    // holding collections freezes them before crossing.
-    if at = args[0].ty {
-      if at.is_array() {
-        lw.at(args[0].loc)
-        ops[0] = lw.send_copy(ops[0], lw.ety(args[0]), at, args[0].loc)
-      } else if mir_shareable_holds_collection(at) {
-        lw.at(args[0].loc)
-        sh = lw.hold(ops[0], lw.ety(args[0]))
-        lw.freeze_shareable(b.copy_local(sh), at, args[0].loc)
-        ops[0] = b.copy_local(sh)
+    // holding collections freezes them before crossing. Use the coerced
+    // channel parameter type (params[0]) so sending a member value into a
+    // tagged-union Channel matches ops[0]'s MIR type.
+    pt = if params.size > 0 { params[0] } else if at = args[0].ty { at } else { ty_void() }
+    if !pt.is_void() {
+      pm = lw.ty_at(pt, args[0].loc, "a channel value")
+      if !lw.failed() {
+        if pt.is_array() {
+          lw.at(args[0].loc)
+          ops[0] = lw.send_copy(ops[0], pm, pt, args[0].loc)
+        } else if mir_shareable_holds_collection(pt) {
+          lw.at(args[0].loc)
+          sh = lw.hold(ops[0], pm)
+          lw.freeze_shareable(b.copy_local(sh), pt, args[0].loc)
+          ops[0] = b.copy_local(sh)
+        }
       }
     }
   }

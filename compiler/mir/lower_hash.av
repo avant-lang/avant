@@ -1251,6 +1251,11 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
       ops[1] = lw.byte_checked(c, e.loc)
     }
   }
+  if name == "push_fmt_f" {
+    if at = args[0].ty, !at.is_float() {
+      ops[1] = lw.tmp(mt_f64, b.rv_cast(ops[1], mt_f64))
+    }
+  }
   if name == "starts_with" {
     r = lw.call_to(mt_i32, f, ops)
     return lw.tmp(mt_bool, b.rv_cmp(mop_eq, r, b.c_i32(1)))
