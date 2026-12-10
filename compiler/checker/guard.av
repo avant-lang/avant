@@ -744,6 +744,9 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
   if k == ex_field {
     if obj = e.object {
       checker_self.guard_expr(w, obj)
+      if e.method_call && e.ident == "initialize" && checker_self.guard_bad(w, obj) {
+        checker_self.guard_fail(w, e, "a direct initialize call on a guarded object")
+      }
     }
     return
   }
@@ -928,6 +931,10 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
   if recv = e.receiver {
     checker_self.guard_expr(w, recv)
     recv_bad = checker_self.guard_bad(w, recv)
+    if recv_bad && e.callee == "initialize" && !e.indirect {
+      checker_self.guard_fail(w, e, "a direct initialize call on a guarded object")
+      return
+    }
   }
   stores = recv_bad && array_stores_arg(e.callee)
   for arg in e.args {
@@ -963,10 +970,8 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     }
     last = b.body.size - 1
     for i, st in b.body {
-      if i == last && !recv_bad && st.kind == st_expr {
-        if v = st.expr {
-          checker_self.guard_use(w, v, "the block's value")
-        }
+      if i == last && !recv_bad {
+        checker_self.guard_tail_stmt(w, st, "the block's value")
       } else {
         checker_self.guard_stmt(w, st)
       }
@@ -977,6 +982,61 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     w.loops -= 1
     w.pop()
   }
+}
+
+pub fn (checker_self: Checker) guard_tail_body(w: GuardWalk, body: Array(Stmt), role: String) {
+  last = body.size - 1
+  for i, st in body {
+    if i == last {
+      checker_self.guard_tail_stmt(w, st, role)
+    } else {
+      checker_self.guard_stmt(w, st)
+    }
+    if checker_self.has_err() {
+      return
+    }
+  }
+}
+
+pub fn (checker_self: Checker) guard_tail_stmt(w: GuardWalk, st: Stmt, role: String) {
+  if st.kind == st_expr {
+    if v = st.expr {
+      checker_self.guard_use(w, v, role)
+    }
+    return
+  }
+  if st.kind == st_if {
+    w.push()
+    for el in st.pre {
+      if c = el.cond {
+        checker_self.guard_expr(w, c)
+        if el.bind.size > 0 {
+          w.declare(el.bind, checker_self.guard_bad(w, c))
+        }
+      }
+    }
+    if c2 = st.cond {
+      checker_self.guard_expr(w, c2)
+      if st.bind.size > 0 {
+        w.declare(st.bind, checker_self.guard_bad(w, c2))
+      }
+    }
+    checker_self.guard_tail_body(w, st.then_body, role)
+    w.pop()
+    if checker_self.has_err() {
+      return
+    }
+    if c3 = st.cond, st.else_bind.size > 0 {
+      w.push()
+      w.declare(st.else_bind, checker_self.guard_bad(w, c3))
+      checker_self.guard_tail_body(w, st.else_body, role)
+      w.pop()
+      return
+    }
+    checker_self.guard_tail_body(w, st.else_body, role)
+    return
+  }
+  checker_self.guard_stmt(w, st)
 }
 
 // ---- `Mutex(T).new(v)` consumes v.
@@ -1403,7 +1463,7 @@ pub fn (checker_self: Checker) check_guarded_types {
     if checker_self.any_err() {
       return
     }
-    if checker_self.guarded_ok.add(t.show()) {
+    if checker_self.guarded_ok.add(canon_ty_key(t)) {
       checker_self.check_guarded(t, checker_self.guarded_at[i], checker_self.guarded_by[i])
     }
   }
@@ -1416,7 +1476,7 @@ pub fn (checker_self: Checker) guarded_reach(t: Ty, seen: Set(String), out: Arra
   if checker_self.is_share_ty(t) || checker_self.leaves_mutex_with(t) {
     return
   }
-  if !seen.add(t.show()) {
+  if !seen.add(canon_ty_key(t)) {
     return
   }
   if t.is_class() || t.is_struct() {
@@ -1980,6 +2040,15 @@ pub fn (checker_self: Checker) cw_expr(w: ClassWalk, e: Expr) {
     checker_self.cw_body(w, e.else_body)
     return
   }
+  if e.kind == ex_field && e.method_call && e.ident == "initialize" {
+    if obj = e.object {
+      checker_self.cw_expr(w, obj)
+      if checker_self.cw_root(w, obj) != 0 {
+        checker_self.cw_fail(w, e.loc, "calls initialize directly on a guarded object")
+      }
+    }
+    return
+  }
   for x in [e.left, e.right, e.object, e.inner, e.size_expr] {
     if sub = x {
       checker_self.cw_expr(w, sub)
@@ -2003,6 +2072,10 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
   }
   if recv = e.receiver {
     checker_self.cw_expr(w, recv)
+    if e.callee == "initialize" && !e.indirect && checker_self.cw_root(w, recv) != 0 {
+      checker_self.cw_fail(w, e.loc, "calls initialize directly on a guarded object")
+      return
+    }
   }
   for a in e.args {
     checker_self.cw_expr(w, a)

@@ -140,6 +140,7 @@ static const char *scalar_name(CXType t) {
 }
 
 static int bind_record_name(Bind *b, CXType t, char *out, size_t n);
+static int bind_record_collided(Bind *b, CXType t, const char *fallback_name);
 static int record_by_value(Emit *e, CXType t);
 
 static void emit_type(Emit *e, CXType t);
@@ -237,6 +238,8 @@ static void emit_type(Emit *e, CXType t) {
     const char *name = strip_struct(raw ? raw : "");
     if (!valid_ident(name)) {
       fail(e, "C record name is not an Avant identifier");
+    } else if (bind_record_collided(e->bind, t, name)) {
+      fail(e, "C record name collides with another record");
     } else {
       fputs(name, e->out);
     }
@@ -346,6 +349,7 @@ typedef struct {
   int typedefs;
   int complete;
   int accepted;
+  int collided;
   int size;
   int align;
 } RecInfo;
@@ -586,7 +590,7 @@ static void enum_camel(const char *src, char *out, size_t n) {
 }
 
 static int avant_word(const char *s) {
-  static const char *words[] = {"fn", "if", "else", "return", "struct", "class", "lib", "fun", "self", "while", "true", "false", "nil", "spawn", "break", "continue", "switch", "case", "import", "pub", "quote", "comptime", "interface", "for", "in", "pin", "release", "enum", "const",
+  static const char *words[] = {"fn", "if", "else", "return", "struct", "class", "lib", "fun", "self", "while", "true", "false", "nil", "spawn", "break", "continue", "switch", "case", "import", "pub", "quote", "comptime", "interface", "for", "in", "pin", "release", "enum", "const", "defer",
                                 /* what every enum has as a type-level name */
                                 "members", "from_i", "from_name", NULL};
   int i;
@@ -1286,14 +1290,37 @@ static enum CXChildVisitResult visit_layout_field(CXCursor cursor, CXCursor pare
   return CXChildVisit_Continue;
 }
 
+static void mark_rec_collisions(Bind *b) {
+  for (int i = 0; i < b->nrecs; i++) {
+    if (!b->recs[i].avant[0]) {
+      continue;
+    }
+    int hit = 0;
+    for (int j = i + 1; j < b->nrecs; j++) {
+      if (b->recs[j].avant[0] && strcmp(b->recs[i].avant, b->recs[j].avant) == 0) {
+        b->recs[j].collided = 1;
+        b->recs[j].avant[0] = 0;
+        hit = 1;
+      }
+    }
+    if (hit) {
+      b->recs[i].collided = 1;
+      b->recs[i].avant[0] = 0;
+    }
+  }
+}
+
 static void decide_rec(Bind *b, RecInfo *rec) {
   FieldState st;
   CXType ty;
   long long csize;
   long long calign;
   int size;
-  choose_name(rec);
   if (!rec->complete) {
+    return;
+  }
+  if (rec->collided) {
+    skip_rec(rec, "record name collides with another record; skipped");
     return;
   }
   if (rec->typedefs > 1) {
@@ -1303,21 +1330,6 @@ static void decide_rec(Bind *b, RecInfo *rec) {
   if (!rec->avant[0]) {
     skip_rec(rec, "record name is not an Avant identifier; skipped");
     return;
-  }
-  for (int i = 0; i < b->nrecs; i++) {
-    if (&b->recs[i] != rec && b->recs[i].avant[0] && strcmp(b->recs[i].avant, rec->avant) == 0) {
-      if (b->recs[i].accepted) {
-        skip_rec(rec, "record name collides with another record; skipped");
-        rec->avant[0] = 0;
-        return;
-      }
-      /* Another non-accepted/incomplete record shares this CamelCase name:
-       * clear both so pointers to the two distinct C structs cannot alias. */
-      b->recs[i].avant[0] = 0;
-      skip_rec(rec, "record name collides with another record; skipped");
-      rec->avant[0] = 0;
-      return;
-    }
   }
   if (cursor_has(rec->decl, CXCursor_PackedAttr)) {
     skip_rec(rec, "packed; skipped");
@@ -1404,6 +1416,29 @@ static void emit_layouts(Bind *b) {
     clang_visitChildren(rec->decl, emit_layout_field, &st);
     fprintf(b->e->out, "  }\n");
   }
+}
+
+static int bind_record_collided(Bind *b, CXType t, const char *fallback_name) {
+  RecInfo *rec;
+  if (!b) {
+    return 0;
+  }
+  t = unwrap(t);
+  if (t.kind != CXType_Record) {
+    return 0;
+  }
+  rec = find_rec(b, clang_getCanonicalType(t));
+  if (rec && rec->collided) {
+    return 1;
+  }
+  if (fallback_name && fallback_name[0]) {
+    for (int i = 0; i < b->nrecs; i++) {
+      if (&b->recs[i] != rec && b->recs[i].avant[0] && strcmp(b->recs[i].avant, fallback_name) == 0) {
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 static int bind_record_name(Bind *b, CXType t, char *out, size_t n) {
@@ -1555,6 +1590,7 @@ int main(int argc, char **argv) {
   for (i = 0; i < bind->nrecs; i++) {
     choose_name(&bind->recs[i]);
   }
+  mark_rec_collisions(bind);
   for (i = 0; i < bind->nenums; i++) {
     decide_enum(bind, &bind->enums[i]);
   }

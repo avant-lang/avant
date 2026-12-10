@@ -258,11 +258,16 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
   }
   SSL_set_fd(ssl, c->fd);
   int hs_rc;
+  int hs_err = 0;
   do {
     errno = 0;
     ERR_clear_error();
     hs_rc = SSL_connect(ssl);
-  } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
+    hs_err = (hs_rc <= 0) ? SSL_get_error(ssl, hs_rc) : 0;
+  } while (hs_rc <= 0 &&
+           (hs_err == SSL_ERROR_SYSCALL || hs_err == SSL_ERROR_WANT_READ ||
+            hs_err == SSL_ERROR_WANT_WRITE) &&
+           errno == EINTR);
   if (hs_rc != 1) {
     set_err_openssl("TLS handshake failed");
     SSL_free(ssl);
@@ -398,11 +403,16 @@ void *avant_ssl_accept(void *listener_ptr) {
   }
   SSL_set_fd(ssl, cfd);
   int hs_rc;
+  int hs_err = 0;
   do {
     errno = 0;
     ERR_clear_error();
     hs_rc = SSL_accept(ssl);
-  } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
+    hs_err = (hs_rc <= 0) ? SSL_get_error(ssl, hs_rc) : 0;
+  } while (hs_rc <= 0 &&
+           (hs_err == SSL_ERROR_SYSCALL || hs_err == SSL_ERROR_WANT_READ ||
+            hs_err == SSL_ERROR_WANT_WRITE) &&
+           errno == EINTR);
   if (hs_rc != 1) {
     set_err_openssl("TLS accept handshake failed");
     SSL_free(ssl);
@@ -521,11 +531,16 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
   }
   SSL_set_fd(ssl, c->fd);
   int hs_rc;
+  int hs_err = 0;
   do {
     errno = 0;
     ERR_clear_error();
     hs_rc = SSL_accept(ssl);
-  } while (hs_rc <= 0 && SSL_get_error(ssl, hs_rc) == SSL_ERROR_SYSCALL && errno == EINTR);
+    hs_err = (hs_rc <= 0) ? SSL_get_error(ssl, hs_rc) : 0;
+  } while (hs_rc <= 0 &&
+           (hs_err == SSL_ERROR_SYSCALL || hs_err == SSL_ERROR_WANT_READ ||
+            hs_err == SSL_ERROR_WANT_WRITE) &&
+           errno == EINTR);
   if (hs_rc != 1) {
     set_err_openssl("TLS server STARTTLS handshake failed");
     if (armed_hs) {
@@ -570,7 +585,8 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
       w = (ssize_t)SSL_write(c->ssl, p + sent, chunk);
       if (w <= 0) {
         int serr = SSL_get_error(c->ssl, (int)w);
-        if (serr == SSL_ERROR_SYSCALL && errno == EINTR) {
+        if ((serr == SSL_ERROR_SYSCALL || serr == SSL_ERROR_WANT_READ ||
+             serr == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
           continue;
         }
         if ((serr == SSL_ERROR_SYSCALL || serr == SSL_ERROR_WANT_WRITE ||
@@ -638,7 +654,8 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
         break;
       }
       int err = SSL_get_error(c->ssl, (int)got);
-      if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
+      if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
+           err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
         continue;
       }
       if (err == SSL_ERROR_ZERO_RETURN) {
@@ -716,7 +733,8 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
         break;
       }
       int err = SSL_get_error(c->ssl, (int)got);
-      if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
+      if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
+           err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
         continue;
       }
       if (err == SSL_ERROR_ZERO_RETURN) {

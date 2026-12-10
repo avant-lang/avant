@@ -271,6 +271,11 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
     return ""
   }
   if t.is_union() {
+    if t.name.size > 0 {
+      if !seen.add("U:${t.mod_name}::${t.name}") {
+        return ""
+      }
+    }
     for m in t.members {
       why2 = checker_self.const_type_problem(m, path, seen)
       if why2.size > 0 {
@@ -328,6 +333,11 @@ pub fn const_classes(t: Ty, seen: Set(String), out: Array(Ty)) {
     return
   }
   if t.is_union() {
+    if t.name.size > 0 {
+      if !seen.add("U:${t.mod_name}::${t.name}") {
+        return
+      }
+    }
     for m in t.members {
       const_classes(m, seen, out)
     }
@@ -844,6 +854,28 @@ pub fn (checker_self: Checker) startup_const_stores(body: Array(Stmt), in_init: 
 }
 
 pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
+  if e.kind == ex_call && e.callee == "initialize" && !e.indirect {
+    if rec = e.receiver, o = rec.ty, o.is_class() {
+      for i, c in cls {
+        if o.name == c.name && o.mod_name == c.mod_name {
+          checker_self.clear_poison()
+          checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: initialize is called directly at ${e.loc.show()}; construct a new instance instead")
+          return
+        }
+      }
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.ident == "initialize" {
+    if rec = e.object, o = rec.ty, o.is_class() {
+      for i, c in cls {
+        if o.name == c.name && o.mod_name == c.mod_name {
+          checker_self.clear_poison()
+          checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: initialize is called directly at ${e.loc.show()}; construct a new instance instead")
+          return
+        }
+      }
+    }
+  }
   if e.kind == ex_call && e.resolved.size > 0 {
     if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {

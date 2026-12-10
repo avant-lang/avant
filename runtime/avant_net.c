@@ -300,7 +300,7 @@ void *avant_net_tcp_listen(const char *host, int64_t port) {
   int bound_port = (int)port;
   int last_errno = EADDRINUSE;
   for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-    int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+    int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
     if (s < 0) {
       last_errno = errno;
       continue;
@@ -358,16 +358,49 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     return NULL;
   }
   avant_gc_native_begin();
+  struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec += 1;
+      deadline.tv_nsec -= 1000000000L;
+    }
+  }
+  int fd = -1;
+  int saved = 0;
+  for (;;) {
+    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd >= 0) {
+      break;
+    }
+    saved = errno;
+    if (saved == EINTR) {
+      continue;
+    }
+    if (saved != EAGAIN && saved != EWOULDBLOCK) {
+      break;
+    }
+    int poll_ms = -1;
+    if (timeout_ms >= 0) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      int64_t rem = (int64_t)(deadline.tv_sec - now.tv_sec) * 1000LL +
+                    (int64_t)(deadline.tv_nsec - now.tv_nsec) / 1000000LL;
+      if (rem <= 0) {
+        avant_gc_native_end();
+        net_set_err("accept timed out");
+        g_net_status = -1;
+        return NULL;
+      }
+      poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    }
     struct pollfd pfd;
     pfd.fd = l->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    int poll_ms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
-    int pr;
-    do {
-      pr = poll(&pfd, 1, poll_ms);
-    } while (pr < 0 && errno == EINTR);
+    int pr = poll(&pfd, 1, poll_ms);
     if (pr == 0) {
       avant_gc_native_end();
       net_set_err("accept timed out");
@@ -376,17 +409,15 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     }
     if (pr < 0) {
       int saved_p = errno;
+      if (saved_p == EINTR) {
+        continue;
+      }
       avant_gc_native_end();
       net_set_errno("tcp accept poll", saved_p);
       g_net_status = -1;
       return NULL;
     }
   }
-  int fd;
-  do {
-    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
-  } while (fd < 0 && errno == EINTR);
-  int saved = errno;
   avant_gc_native_end();
 
   if (fd < 0) {
@@ -437,7 +468,7 @@ void *avant_net_unix_listen(const char *path) {
   memcpy(addr.sun_path, pp, plen);
   addr.sun_path[plen] = '\0';
   avant_gc_native_begin();
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   int saved = 0;
   if (fd >= 0) {
     struct stat st;
@@ -480,16 +511,49 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     return NULL;
   }
   avant_gc_native_begin();
+  struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec += 1;
+      deadline.tv_nsec -= 1000000000L;
+    }
+  }
+  int fd = -1;
+  int saved = 0;
+  for (;;) {
+    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd >= 0) {
+      break;
+    }
+    saved = errno;
+    if (saved == EINTR) {
+      continue;
+    }
+    if (saved != EAGAIN && saved != EWOULDBLOCK) {
+      break;
+    }
+    int poll_ms = -1;
+    if (timeout_ms >= 0) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      int64_t rem = (int64_t)(deadline.tv_sec - now.tv_sec) * 1000LL +
+                    (int64_t)(deadline.tv_nsec - now.tv_nsec) / 1000000LL;
+      if (rem <= 0) {
+        avant_gc_native_end();
+        net_set_err("accept timed out");
+        g_net_status = -1;
+        return NULL;
+      }
+      poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    }
     struct pollfd pfd;
     pfd.fd = l->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    int poll_ms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
-    int pr;
-    do {
-      pr = poll(&pfd, 1, poll_ms);
-    } while (pr < 0 && errno == EINTR);
+    int pr = poll(&pfd, 1, poll_ms);
     if (pr == 0) {
       avant_gc_native_end();
       net_set_err("accept timed out");
@@ -498,17 +562,15 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     }
     if (pr < 0) {
       int saved_p = errno;
+      if (saved_p == EINTR) {
+        continue;
+      }
       avant_gc_native_end();
       net_set_errno("unix accept poll", saved_p);
       g_net_status = -1;
       return NULL;
     }
   }
-  int fd;
-  do {
-    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
-  } while (fd < 0 && errno == EINTR);
-  int saved = errno;
   avant_gc_native_end();
   if (fd < 0) {
     net_set_errno("unix accept", saved);

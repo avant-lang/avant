@@ -2282,9 +2282,25 @@ static __thread AvantHash *const **g_probes_far;
 static __thread int g_probes_far_cap;
 static __thread int g_probe_n;
 
+static pthread_once_t probes_far_once = PTHREAD_ONCE_INIT;
+static pthread_key_t probes_far_key;
+static int probes_far_keyed;
+
+static void probes_far_exit(void *p) {
+  (void)p;
+  free(g_probes_far);
+  g_probes_far = NULL;
+  g_probes_far_cap = 0;
+}
+
+static void probes_far_key_make(void) {
+  probes_far_keyed = pthread_key_create(&probes_far_key, probes_far_exit) == 0;
+}
+
 static __attribute__((noinline, cold)) void probe_push_far(AvantHash *const *hh, int n) {
   int idx = n - PROBE_MAX;
   if (idx >= g_probes_far_cap) {
+    int first = (g_probes_far == NULL);
     int next = g_probes_far_cap ? g_probes_far_cap * 2 : 64;
     while (next <= idx) {
       if (next > INT32_MAX / 2) {
@@ -2299,6 +2315,12 @@ static __attribute__((noinline, cold)) void probe_push_far(AvantHash *const *hh,
     }
     g_probes_far = grown;
     g_probes_far_cap = next;
+    if (first) {
+      (void)pthread_once(&probes_far_once, probes_far_key_make);
+      if (probes_far_keyed) {
+        (void)pthread_setspecific(probes_far_key, grown);
+      }
+    }
   }
   g_probes_far[idx] = hh;
 }

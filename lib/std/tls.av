@@ -455,11 +455,7 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
   while true {
     // Compact consumed prefix periodically so raw stays bounded.
     if pos > 8192 {
-      rem = raw.to_bytes()[pos..]
-      raw = Buf.new()
-      if rem.size > 0 {
-        raw.push_bytes(rem)
-      }
+      raw.consume(pos)
       pos = 0
     }
     // Read chunk-size line ending in CRLF (zero-copy Buf indexing).
@@ -488,8 +484,7 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       }
       total_wire += n
     }
-    cur1 = raw.to_bytes()
-    raw_line = String.from_utf8(cur1[pos..eol]) ?? ""
+    raw_line = raw.slice(pos, eol).to_s()
     size_line = strip_chunk_size(raw_line)
     chunk_len = parse_uint_hex(size_line) ?? -1
     if chunk_len < 0 {
@@ -535,11 +530,10 @@ fn read_chunked_body(conn: Conn, init: Bytes, max_body: Int): Bytes | TlsError {
       }
       total_wire += n
     }
-    cur3 = raw.to_bytes()
-    if cur3[pos + chunk_len] != 13 || cur3[pos + chunk_len + 1] != 10 {
+    if raw[pos + chunk_len] != 13 || raw[pos + chunk_len + 1] != 10 {
       return TlsError { msg: "malformed chunked encoding: missing chunk trailing CRLF" }
     }
-    out.push_bytes(cur3[pos..(pos + chunk_len)])
+    out.push_bytes(raw.slice(pos, pos + chunk_len).to_bytes())
     pos += chunk_len + 2
   }
   out.to_bytes()
@@ -793,8 +787,14 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     seen_cl = false
     content_len = 0
     for i in 1..lines.size {
+      if lines[i].size == 0 {
+        continue
+      }
       if col = lines[i].index_of(":") {
-        k = lines[i][..col].strip()
+        k = lines[i][..col]
+        if k.size == 0 || has_ctl_token(k) {
+          return TlsError { msg: "invalid header name in HTTP response" }
+        }
         v = lines[i][(col + 1)..].strip()
         hs[k] = v
         if k.eq_ignore_ascii_case("transfer-encoding") {
@@ -815,6 +815,8 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
           seen_cl = true
           content_len = cl
         }
+      } else {
+        return TlsError { msg: "malformed header line in HTTP response" }
       }
     }
     if seen_te {
@@ -1334,8 +1336,15 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
   got_upgrade = false
   got_conn = false
   for i in 1..lines.size {
+    if lines[i].size == 0 {
+      continue
+    }
     if col = lines[i].index_of(":") {
-      k = lines[i][..col].strip()
+      k = lines[i][..col]
+      if k.size == 0 || has_ctl_token(k) {
+        conn.close()
+        return TlsError { msg: "invalid header name in wss upgrade response" }
+      }
       v = lines[i][(col + 1)..].strip()
       if k.eq_ignore_ascii_case("sec-websocket-accept") {
         accept_count += 1
@@ -1350,6 +1359,9 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
           return TlsError { msg: "wss server negotiated unsolicited ${k}" }
         }
       }
+    } else {
+      conn.close()
+      return TlsError { msg: "malformed header line in wss upgrade response" }
     }
   }
   if !got_upgrade || !got_conn || accept_count != 1 || got_accept != expected_accept {

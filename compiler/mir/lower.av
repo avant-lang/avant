@@ -179,7 +179,7 @@ pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
     return true
   }
   if t.is_class() && t.is_const {
-    key = "C:${t.mod_name}::${t.name}"
+    key = "C:${canon_ty_key(t)}"
     if seen.has(key) {
       return false
     }
@@ -192,7 +192,7 @@ pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
     return false
   }
   if t.is_struct() {
-    key = "S:${t.mod_name}::${t.name}"
+    key = "S:${canon_ty_key(t)}"
     if seen.has(key) {
       return false
     }
@@ -206,7 +206,7 @@ pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
   }
   if t.is_union() {
     if t.name.size > 0 {
-      key = "U:${t.mod_name}::${t.name}"
+      key = "U:${canon_ty_key(t)}"
       if seen.has(key) {
         return false
       }
@@ -220,7 +220,7 @@ pub fn mir_shareable_holds_collection_seen(t: Ty, seen: Set(String)): Bool {
     return false
   }
   if t.is_adt() {
-    key = "A:${t.mod_name}::${t.name}"
+    key = "A:${canon_ty_key(t)}"
     if seen.has(key) {
       return false
     }
@@ -279,6 +279,14 @@ pub class MirTasks {
   pub pnames: Array(String) = []
   pub pholders: Array(Int) = []
   pub pfields: Array(Int) = []
+  // Memoized per-type recursive freeze helpers queued by freeze_shareable
+  // (lower_arr.av lower_freeze_helpers).
+  pub freeze_syms: Array(String) = []
+  pub freeze_tys: Array(Ty) = []
+  pub freeze_mtys: Array(Int) = []
+  pub freeze_locs: Array(Location) = []
+  pub freeze_seen: Set(String) = Set(String).new()
+  pub freeze_done: Int = 0
   // A field store's place is being formed (lower_agg.av
   // lower_field_assign): the array index it goes through checks the
   // freeze (lower_arr.av index_place).
@@ -592,6 +600,7 @@ pub class MirLower {
     self.lower_cb_thunks()
     self.lower_key_thunks()
     self.lower_pending_lambdas()
+    self.lower_freeze_helpers()
     self.lower_lazy(fns)
     if self.failed() {
       return

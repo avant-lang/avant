@@ -1151,6 +1151,11 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   if (!argv) {
     return 1;
   }
+  AVANT_GC_SCOPE(4);
+  AVANT_GC_ROOT(0, &path);
+  AVANT_GC_ROOT(1, &env);
+  AVANT_GC_ROOT(2, &out_path);
+  AVANT_GC_ROOT(3, &err_path);
   envs = build_envs(env);
   if (!envs && env && ((AvantArray *)env)->size > 0) {
     free_argv(argv);
@@ -1330,6 +1335,10 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
   if (!argv) {
     return -1;
   }
+  AVANT_GC_SCOPE(3);
+  AVANT_GC_ROOT(0, &path);
+  AVANT_GC_ROOT(1, &env);
+  AVANT_GC_ROOT(2, &out_path);
   envs = build_envs(env);
   if (!envs && env && ((AvantArray *)env)->size > 0) {
     free_argv(argv);
@@ -2258,10 +2267,12 @@ static void tmp_say_kept(void) {
 }
 
 static void tmp_finish(void) {
-  if (!g_tmp_ready || getpid() != g_tmp_owner) {
+  if (getpid() != g_tmp_owner) {
     return;
   }
-  g_tmp_ready = 0;
+  if (!__atomic_exchange_n(&g_tmp_ready, 0, __ATOMIC_ACQ_REL)) {
+    return;
+  }
   if (g_tmp_keep) {
     if (!g_tmp_nested) {
       tmp_say_kept();
@@ -2295,6 +2306,8 @@ static pid_t start_settled(volatile pid_t *at, int *rounds) {
   return p;
 }
 
+static volatile int g_stop_children_claimed = 0;
+
 static void tmp_stop_children(void) {
   struct timespec pause = {0, 10 * 1000 * 1000};
   static pid_t kids[WAIT_MAX];
@@ -2306,6 +2319,9 @@ static void tmp_stop_children(void) {
   int32_t nj;
   int round;
   int settle = 0;
+  if (__atomic_exchange_n(&g_stop_children_claimed, 1, __ATOMIC_ACQ_REL)) {
+    return;
+  }
   __atomic_store_n(&g_stopping, 1, __ATOMIC_SEQ_CST);
   hi = __atomic_load_n(&g_waits_hi, __ATOMIC_SEQ_CST);
   for (i = 0; i < hi && i < WAIT_MAX; i++) {

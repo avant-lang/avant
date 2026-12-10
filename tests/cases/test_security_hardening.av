@@ -1108,6 +1108,97 @@ fn test_freeze_and_url_hardening(fails: Array(String)) {
   }
 }
 
+const class RecShareNode {
+  pub next: RecShareNode?
+  pub items: Array(Int)
+
+  pub fn initialize(next: RecShareNode?, items: Array(Int)) {
+    self.next = next
+    self.items = items
+  }
+}
+
+fn test_recursive_freeze_and_walk_shrink(fails: Array(String)) {
+  // 1. Recursive const class freezes collections at depth >= 2 when shared.
+  ch_rec = sync.Channel(RecShareNode).new(2)
+  leaf = RecShareNode.new(nil, [1])
+  root = RecShareNode.new(leaf, [2])
+  ch_rec.send(root)
+  t_rec = spawn {
+    if got = ch_rec.recv() {
+      if nxt = got.next {
+        nxt.items.push(99)
+      }
+    }
+    0
+  }
+  if _ = t_rec.join() {
+    fails.push("recursive RecShareNode.next.items was not frozen")
+  }
+
+  // 2. .parallel freezes nested composites inside Array(ShareBox).
+  pbox = [ShareBox { items: [10] }]
+  t_par = spawn {
+    _ = pbox.parallel((b) {
+      push_share_box(b)
+      0
+    })
+    0
+  }
+  if _ = t_par.join() {
+    fails.push(".parallel did not freeze nested ShareBox.items")
+  }
+
+  // 3. Array.find / select / delete_if / min_by trap if callback clears array.
+  t_find = spawn {
+    xs = ["a", "b"]
+    _ = xs.find((s) {
+      xs.clear()
+      s == "a"
+    })
+    0
+  }
+  if _ = t_find.join() {
+    fails.push("Array.find did not trap on callback clear")
+  }
+
+  t_sel = spawn {
+    xs = ["a", "b"]
+    _ = xs.select((s) {
+      xs.clear()
+      s == "a"
+    })
+    0
+  }
+  if _ = t_sel.join() {
+    fails.push("Array.select did not trap on callback clear")
+  }
+
+  t_del2 = spawn {
+    xs = ["a", "b"]
+    xs.delete_if((s) {
+      xs.clear()
+      s == "z"
+    })
+    0
+  }
+  if _ = t_del2.join() {
+    fails.push("Array.delete_if did not trap on callback clear")
+  }
+
+  t_min = spawn {
+    xs = ["a", "b"]
+    _ = xs.min_by((s) {
+      xs.clear()
+      s.size
+    })
+    0
+  }
+  if _ = t_min.join() {
+    fails.push("Array.min_by did not trap on callback clear")
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -1124,6 +1215,7 @@ fn main {
   test_codegen_and_runtime_hardening(fails)
   test_runtime_and_lowering_hardening(fails)
   test_freeze_and_url_hardening(fails)
+  test_recursive_freeze_and_walk_shrink(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")

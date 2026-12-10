@@ -35,7 +35,7 @@ pub fn (checker_self: Checker) copyable_for_spawn_seen(ty: Ty, seen: Set(String)
     return true
   }
   if ty.is_class() && ty.is_const && !ty.template {
-    k = ty.show()
+    k = canon_ty_key(ty)
     if seen.has(k) {
       return true
     }
@@ -393,6 +393,18 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
 }
 
 pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String, owner_const: Ty?, rw: ReceiverWrites) {
+  if e.kind == ex_call && e.callee == "initialize" && !e.indirect {
+    if rec = e.receiver, rt = rec.ty, rt.is_class() && rt.is_const {
+      checker_self.fail(e.loc, "cannot call initialize directly on const class ${rt.show()}: a const class sets its fields only when constructed via new")
+      return
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.ident == "initialize" {
+    if rec = e.object, rt = rec.ty, rt.is_class() && rt.is_const {
+      checker_self.fail(e.loc, "cannot call initialize directly on const class ${rt.show()}: a const class sets its fields only when constructed via new")
+      return
+    }
+  }
   if e.kind == ex_call && e.resolved.size > 0 {
     if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
       if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
@@ -775,9 +787,9 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
     if idx < 0 {
       return
     }
-    key = "${lam.loc.show()}|${lt.show()}"
+    key = "${lam.loc.show()}|${canon_ty_key(lt)}"
     for ct in lam.cap_tys {
-      key = "${key}|${ct.show()}"
+      key = "${key}|${canon_ty_key(ct)}"
     }
     if checked.has(key) {
       return
@@ -974,6 +986,28 @@ pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String,
 }
 
 pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, owner_ty: Ty?) {
+  if e.kind == ex_call && e.callee == "initialize" && !e.indirect {
+    if rec = e.receiver, ot = rec.ty, ot.is_class() {
+      for i, ht in checker_self.handle_tys {
+        if ot.name == ht.name && ot.mod_name == ht.mod_name {
+          at = checker_self.handle_at[i]
+          checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.initialize is called directly at ${e.loc.line()}:${e.loc.column()}; construct a new instance instead")
+          return
+        }
+      }
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.ident == "initialize" {
+    if rec = e.object, ot = rec.ty, ot.is_class() {
+      for i, ht in checker_self.handle_tys {
+        if ot.name == ht.name && ot.mod_name == ht.mod_name {
+          at = checker_self.handle_at[i]
+          checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.initialize is called directly at ${e.loc.line()}:${e.loc.column()}; construct a new instance instead")
+          return
+        }
+      }
+    }
+  }
   if b = e.block {
     nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
     checker_self.handle_stores(b.body, nested_init, owner_ty)
@@ -1080,6 +1114,11 @@ pub fn ty_contains_fn_seen(ty: Ty, seen: Set(String)): Bool {
     return false
   }
   if ty.is_union() {
+    if ty.name.size > 0 {
+      if !seen.add("U:${ty.mod_name}::${ty.name}") {
+        return false
+      }
+    }
     for m in ty.members {
       if ty_contains_fn_seen(m, seen) {
         return true
@@ -1349,7 +1388,7 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
     return true
   }
   if ty.is_class() && ty.is_const && !ty.template {
-    k = ty.show()
+    k = canon_ty_key(ty)
     if seen.has(k) {
       return true
     }

@@ -144,7 +144,11 @@ static int32_t gc_fin_call_trampoline(void *code, void *env) {
   return 0;
 }
 
-static void gc_finalizers_run_pending(void) {
+int gc_finalizers_has_pending(void) {
+  return __atomic_load_n(&gc_fin_pending, __ATOMIC_RELAXED) != NULL;
+}
+
+void gc_finalizers_run_pending(void) {
   for (;;) {
     GcFinalizer *f;
     pthread_mutex_lock(&gc_fin_mu);
@@ -1437,6 +1441,9 @@ void avant_gc_heap_goal_collect(void) {
   gc_lock(&gc_heap.world);
   gc_maybe_collect();
   pthread_mutex_unlock(&gc_heap.world);
+  if (!gc_thread.collecting && !gc_thread.nogc && gc_finalizers_has_pending()) {
+    gc_finalizers_run_pending();
+  }
 }
 
 /* The name of the function that holds ADDR, from the executable's own

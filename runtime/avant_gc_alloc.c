@@ -1372,6 +1372,11 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
       tl_grant();
     }
     pthread_mutex_unlock(&gc_heap.world);
+    if (__builtin_expect(!gc_thread.collecting && !gc_thread.nogc && gc_finalizers_has_pending(), 0)) {
+      AVANT_GC_SCOPE(1);
+      AVANT_GC_ROOT(0, &obj);
+      gc_finalizers_run_pending();
+    }
     return obj;
   }
 
@@ -1389,6 +1394,11 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
     tl_grant();
   }
   pthread_mutex_unlock(&gc_heap.world);
+  if (__builtin_expect(!gc_thread.collecting && !gc_thread.nogc && gc_finalizers_has_pending(), 0)) {
+    AVANT_GC_SCOPE(1);
+    AVANT_GC_ROOT(0, &obj);
+    gc_finalizers_run_pending();
+  }
   return obj;
 }
 

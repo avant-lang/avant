@@ -1094,11 +1094,12 @@ static int ws_close_payload(const unsigned char *payload, size_t n, int *code,
 static void ws_process(Conn *conn, struct us_socket_t *s) {
   AvantWsConn *ws = conn->ws;
   AvantHttpServer *srv = conn->srv;
+  size_t off = 0;
   if (!ws) { return; }
   (void)s;
-  while (!ws->dead) {
-    unsigned char *buf = (unsigned char *)conn->buf;
-    size_t len = conn->len;
+  while (!ws->dead && off < conn->len) {
+    unsigned char *buf = (unsigned char *)conn->buf + off;
+    size_t len = conn->len - off;
     int opcode, st;
     size_t payload_len, header_len, frame_len, i;
     unsigned char mask[4];
@@ -1108,7 +1109,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
                        (size_t)srv->max_message, 1, &f);
     if (st != WS_FRAME_WHOLE) {
       if (st != WS_FRAME_PARTIAL) { ws_fail(ws, st); }
-      return;
+      break;
     }
     opcode = f.opcode;
     payload_len = f.payload_len;
@@ -1142,7 +1143,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       const char *reason;
       size_t reason_len;
       st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
-      if (st) { ws_fail(ws, st); return; }
+      if (st) { ws_fail(ws, st); break; }
       ws->close_received = 1;
       ws->received_code = code;
       ws_set_dead(ws);
@@ -1153,11 +1154,8 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       if (!ws->close_sent) {
         ws_close_from_owner(ws, payload, payload_len);
       }
-      if (conn->len > frame_len) {
-        memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
-      }
-      conn->len -= frame_len;
-      return;
+      off += frame_len;
+      break;
     } else if (opcode == 0 || f.fin) {
       const char *msg = (const char *)payload;
       size_t msg_len = payload_len;
@@ -1168,7 +1166,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
           char *next;
           while (want < ws->frag_len + payload_len) { want *= 2; }
           next = (char *)realloc(ws->frag, want);
-          if (!next) { ws_fail(ws, 1009); return; }
+          if (!next) { ws_fail(ws, 1009); break; }
           ws->frag = next;
           ws->frag_cap = want;
         }
@@ -1185,7 +1183,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       } else if (msg_opcode == 1 &&
                  !ws_utf8_valid((const unsigned char *)msg, msg_len)) {
         ws_fail(ws, 1007);
-        return;
+        break;
       } else {
         ws_dispatch_event(ws, 1, msg_opcode == 1, msg, msg_len, 0, NULL, 0);
       }
@@ -1201,7 +1199,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       if (payload_len > 0) {
         if (payload_len > ws->frag_cap) {
           char *next = (char *)malloc(payload_len);
-          if (!next) { ws_fail(ws, 1009); return; }
+          if (!next) { ws_fail(ws, 1009); break; }
           free(ws->frag);
           ws->frag = next;
           ws->frag_cap = payload_len;
@@ -1211,17 +1209,17 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       ws->frag_len = payload_len;
       ws->frag_opcode = opcode;
     }
-    if (conn->len > frame_len) {
-      memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
+    off += frame_len;
+  }
+  if (off > 0) {
+    if (conn->len > off) {
+      memmove(conn->buf, conn->buf + off, conn->len - off);
     }
-    conn->len -= frame_len;
-    if (conn->len == 0) {
-      if (conn->cap > HTTP_BUF_KEEP) {
-        free(conn->buf);
-        conn->buf = NULL;
-        conn->cap = 0;
-      }
-      return;
+    conn->len -= off;
+    if (conn->len == 0 && conn->cap > HTTP_BUF_KEEP) {
+      free(conn->buf);
+      conn->buf = NULL;
+      conn->cap = 0;
     }
   }
 }

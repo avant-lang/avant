@@ -226,7 +226,7 @@ pub fn (lw: MirLower) each_array_capture(e: Expr, c: Int, base: Int, freeze: Boo
         vh = lw.hold(v, ft)
         lw.freeze_array(b.copy_local(vh), t, e.loc)
         if mir_collection_has_nested_composite(t) {
-          lw.freeze_collection_composites(b.copy_local(vh), t, e.loc, Set(String).new())
+          lw.freeze_collection_composites(b.copy_local(vh), t, e.loc)
         }
       } else {
         lw.thaw_array(v, t, e.loc)
@@ -519,6 +519,9 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
     rt = t0
   }
   lw.freeze_array(b.copy_local(a), rt, e.loc)
+  if mir_collection_has_nested_composite(rt) {
+    lw.freeze_collection_composites(b.copy_local(a), rt, e.loc)
+  }
   lw.freeze_captures(e, c, 2)
   if lw.failed() {
     return zero

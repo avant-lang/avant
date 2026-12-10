@@ -617,10 +617,13 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     // A C layout's function-pointer field stores a C callback thunk pointer
     // or NULL (for nil).
     if v = st.value {
+      lw.lw_task.store_check = mir_field_in_element(t)
       p0 = lw.place_of(t)
+      lw.lw_task.store_check = false
       if lw.failed() {
         return
       }
+      lw.recv_store_check(p0, st.loc)
       lw.at(st.loc)
       b = lw.lw_b
       if v.kind == ex_nil {
@@ -643,10 +646,13 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       if lw.failed() {
         return
       }
+      lw.lw_task.store_check = mir_field_in_element(t)
       p0 = lw.place_of(t)
+      lw.lw_task.store_check = false
       if lw.failed() {
         return
       }
+      lw.recv_store_check(p0, st.loc)
       lw.at(st.loc)
       lw.store_place(p0, mt_i32, lw.enum_to_c(val, et))
     }
@@ -823,18 +829,101 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         if lw.failed() {
           return
         }
+        lw.lw_task.store_check = mir_field_in_element(t)
         p = lw.place_of(t)
+        lw.lw_task.store_check = false
         if lw.failed() {
           return
         }
+        lw.recv_store_check(p, st.loc)
         lw.at(st.loc)
         lw.store_place(p, nt, lw.to_c_scalar(val, ck, st.loc))
         return
       }
+      // For `arr[i].field_chain op= rhs`, snapshot the array handle and index
+      // before `rhs`, then re-check bounds and freeze and reload the buffer
+      // before storing.
+      chain: Array(Expr) = []
+      chain.push(t)
+      cur_base: Expr? = t.object
+      while true {
+        if cb = cur_base, cb.kind == ex_field, cbt = cb.ty, cbt.is_struct() {
+          chain.push(cb)
+          cur_base = cb.object
+        } else {
+          break
+        }
+      }
+      if obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
+        aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
+        if lw.failed() {
+          return
+        }
+        b = lw.lw_b
+        h_op = lw.lower_expr(arr_e)
+        if lw.failed() {
+          return
+        }
+        h = b.temp(aty)
+        b.assign(b.pl(h), b.rv_use(h_op))
+        i_val = lw.lower_expr(idx_e)
+        if lw.failed() {
+          return
+        }
+        i_loc = b.temp(mt_int)
+        b.assign(b.pl(i_loc), b.rv_use(i_val))
+        fidxs: Array(Int) = []
+        ft_cur = elem_ty
+        ci = chain.size - 1
+        while ci >= 0 {
+          fe = chain[ci]
+          fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
+          if lw.failed() {
+            return
+          }
+          fidxs.push(fidx)
+          if ft_next = fe.ty {
+            ft_cur = ft_next
+          }
+          ci -= 1
+        }
+        lw.at(obj.loc)
+        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven)
+        if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
+          lw.frozen_check(h, 7, obj.loc)
+        }
+        p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        for fi in fidxs {
+          p_read = b.field(p_read, fi)
+        }
+        lw.at(st.loc)
+        raw0 = lw.tmp(nt, b.rv_use(b.copy(p_read)))
+        cur0 = lw.from_c_scalar(raw0, ck)
+        rhs0 = lw.lower_expr(v)
+        if lw.failed() {
+          return
+        }
+        r0 = lw.compound_arith(st, vt, cur0, rhs0, v)
+        lw.at(obj.loc)
+        lw.seq_bounds(h, b.copy_local(i_loc), false)
+        if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
+          lw.frozen_check(h, 7, obj.loc)
+        }
+        p_write = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        for fi in fidxs {
+          p_write = b.field(p_write, fi)
+        }
+        lw.at(st.loc)
+        lw.store_place(p_write, nt, lw.to_c_scalar(r0, ck, st.loc))
+        return
+      }
+      lw.lw_task.store_check = mir_field_in_element(t)
       p2 = lw.place_of(t)
+      lw.lw_task.store_check = false
       if lw.failed() {
         return
       }
+      lw.recv_store_check(p2, st.loc)
       lw.at(st.loc)
       if p2.last_deref() >= 0 && mir_has_switch(v) {
         b2 = lw.lw_b

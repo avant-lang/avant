@@ -303,6 +303,7 @@ static void ws_client_fail(WsClient *c, int code) {
  * lock, so a reader holding the mutex could miss the change it waited
  * for. */
 static void ws_client_process(WsClient *c) {
+  size_t off = 0;
   if (c->failed || c->close_clean) {
     /* Nothing more is read once the connection has failed or the
      * server's close frame has come (RFC 6455 5.5.1: nothing follows it);
@@ -310,21 +311,18 @@ static void ws_client_process(WsClient *c) {
      * close as another end. */
     return;
   }
-  for (;;) {
-    unsigned char *buf = (unsigned char *)c->buf;
-    size_t len = c->len;
+  while (off < c->len) {
+    unsigned char *buf = (unsigned char *)c->buf + off;
+    size_t len = c->len - off;
     if (!c->handshake_done) {
       size_t head_len = 0;
       int hs = ws_client_handshake((const char *)buf, len, c->expected_accept,
                                    &head_len);
       if (hs == 0) {
-        return;
+        break;
       }
       if (hs > 0) {
-        if (c->len > head_len) {
-          memmove(c->buf, c->buf + head_len, c->len - head_len);
-        }
-        c->len -= head_len;
+        off += head_len;
       }
       pthread_mutex_lock(&c->mu);
       c->handshake_done = 1;
@@ -334,8 +332,7 @@ static void ws_client_process(WsClient *c) {
       }
       pthread_cond_broadcast(&c->cond);
       pthread_mutex_unlock(&c->mu);
-      if (hs < 0) { return; }
-      if (c->len == 0) { return; }
+      if (hs < 0) { break; }
       continue;
     }
     {
@@ -351,7 +348,7 @@ static void ws_client_process(WsClient *c) {
         if (st != WS_FRAME_PARTIAL) {
           ws_client_fail(c, st);
         }
-        return;
+        break;
       }
       frame_len = f.header_len + payload_len;
       payload = buf + f.header_len;
@@ -367,7 +364,7 @@ static void ws_client_process(WsClient *c) {
         st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
         if (st) {
           ws_client_fail(c, st);
-          return;
+          break;
         }
         pthread_mutex_lock(&c->mu);
         c->close_code = code;
@@ -387,11 +384,8 @@ static void ws_client_process(WsClient *c) {
         c->closed = 1;
         pthread_mutex_unlock(&c->mu);
         ws_client_inbox_push(c, 0, 1, NULL, 0);
-        if (c->len > frame_len) {
-          memmove(c->buf, c->buf + frame_len, c->len - frame_len);
-        }
-        c->len -= frame_len;
-        return;
+        off += frame_len;
+        break;
       } else if (opcode == 0 || !fin) {
         /* A fragment: ws_frame_next has checked that it begins a message
          * or continues the one begun, and that the message stays within
@@ -401,7 +395,7 @@ static void ws_client_process(WsClient *c) {
           char *next;
           while (want < c->frag_len + payload_len) { want *= 2; }
           next = (char *)realloc(c->frag, want);
-          if (!next) { ws_client_fail(c, 1011); return; }
+          if (!next) { ws_client_fail(c, 1011); break; }
           c->frag = next;
           c->frag_cap = want;
         }
@@ -414,7 +408,7 @@ static void ws_client_process(WsClient *c) {
           if (c->frag_opcode == 1 &&
               !ws_utf8_valid((const unsigned char *)c->frag, c->frag_len)) {
             ws_client_fail(c, 1007);
-            return;
+            break;
           }
           ws_client_inbox_push(c, c->frag_opcode == 1, 0, c->frag,
                                c->frag_len);
@@ -424,17 +418,22 @@ static void ws_client_process(WsClient *c) {
       } else {
         if (opcode == 1 && !ws_utf8_valid(payload, payload_len)) {
           ws_client_fail(c, 1007);
-          return;
+          break;
         }
         ws_client_inbox_push(c, opcode == 1, 0, (const char *)payload,
                              payload_len);
       }
-      if (c->len > frame_len) {
-        memmove(c->buf, c->buf + frame_len, c->len - frame_len);
+      off += frame_len;
+      if (c->failed || c->close_clean) {
+        break;
       }
-      c->len -= frame_len;
-      if (c->len == 0) { return; }
     }
+  }
+  if (off > 0) {
+    if (c->len > off) {
+      memmove(c->buf, c->buf + off, c->len - off);
+    }
+    c->len -= off;
   }
 }
 

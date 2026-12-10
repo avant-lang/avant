@@ -1946,21 +1946,46 @@ pub fn ty_has_zero(t: Ty): Bool {
 // Bytes cannot change; a number, a Bool, a function value, a pointer and
 // a JoinHandle are not counted.
 pub fn ty_holds_mutable_ref(t: Ty): Bool {
+  ty_holds_mutable_ref_seen(t, Set(String).new())
+}
+
+fn ty_holds_mutable_ref_seen(t: Ty, seen: Set(String)): Bool {
   if t.is_class() || t.is_array() || t.is_hash() || t.is_buf() {
     return true
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${t.mod_name}::${t.name}") {
+      return false
+    }
     for m in t.members {
-      if ty_holds_mutable_ref(m) {
+      if ty_holds_mutable_ref_seen(m, seen) {
         return true
       }
     }
     return false
   }
   if t.is_struct() {
+    if !seen.add("S:${t.mod_name}::${t.name}") {
+      return false
+    }
     for f in t.fields {
-      if ty_holds_mutable_ref(f.ty) {
+      if ty_holds_mutable_ref_seen(f.ty, seen) {
         return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}::${t.name}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if ty_holds_mutable_ref_seen(pt, seen) {
+            return true
+          }
+        }
       }
     }
   }
