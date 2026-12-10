@@ -252,18 +252,23 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         rt_entry = cs.runtime || e.callee.starts_with("avant_") || blocking
         if lw.c_ret_string(cs.params[i]) && !(cs.runtime && b.module.rt.class_of(e.callee) == mcc_never) {
           o = lw.c_string_arg(o, ps[i], rt_entry)
-        } else if cs.params[i].is_struct() && lw.has_c_strings(cs.params[i], 0) {
-          // A struct by value: its strings as C reads them, in a copy.
-          lw.at(a.loc)
-          sv = lw.hold(o, ps[i])
-          cp = b.temp(ps[i])
-          b.assign(b.pl(cp), b.rv_use(b.copy_local(sv)))
-          lw.c_strings_out_in(b.pl(cp), cs.params[i], rt_entry, a.loc, 0)
-          if blocking {
-            agg_pins.push(cp)
-            agg_tys.push(cs.params[i])
+        } else if cs.params[i].is_struct() {
+          if lw.has_c_strings(cs.params[i], 0) {
+            // A struct by value: its strings as C reads them, in a copy.
+            lw.at(a.loc)
+            sv = lw.hold(o, ps[i])
+            cp = b.temp(ps[i])
+            b.assign(b.pl(cp), b.rv_use(b.copy_local(sv)))
+            lw.c_strings_out_in(b.pl(cp), cs.params[i], rt_entry, a.loc, 0)
+            o = b.copy_local(cp)
           }
-          o = b.copy_local(cp)
+          if blocking && b.types.traced(ps[i]) {
+            lw.at(a.loc)
+            sv = lw.hold(o, ps[i])
+            agg_pins.push(sv)
+            agg_tys.push(cs.params[i])
+            o = b.copy_local(sv)
+          }
         }
         // A reference the C function holds, or an aggregate the emitter
         // passes by the C ABI (its C ABI lowering), is a bare local of the call.
@@ -461,8 +466,8 @@ pub fn (lw: MirLower) blocking_operands(args: Array(MOperand), ps: Array(Int)) {
 // A blocking call's pins, given back together after the call
 // (avant_blocking_release, to the mark taken before them): every heap
 // argument (a String or Bytes in its flat form, a class object, an array,
-// a hash, a Buf; an array's and a Buf's element buffer too), and the
-// strings of a struct passed by value. C memory (a Ptr, a callback's
+// a hash, a Buf; an array's and a Buf's element buffer too), and every
+// traced field of a struct passed by value. C memory (a Ptr, a callback's
 // address) takes none.
 pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOperand), aggs: Array(Int), agg_tys: Array(Ty), loc: Location) {
   b = lw.lw_b
@@ -488,8 +493,8 @@ pub fn (lw: MirLower) blocking_pins(cs: CFunSig, ps: Array(Int), args: Array(MOp
   }
 }
 
-// The strings of a struct by value (through nested structs), each
-// pinned or unpinned by f.
+// The traced fields of a struct by value (through nested structs), each
+// pinned by f.
 pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Location, depth: Int) {
   b = lw.lw_b
   if depth > 16 {
@@ -497,11 +502,27 @@ pub fn (lw: MirLower) blocking_agg_pins(p: MPlace, t: Ty, f: String, loc: Locati
   }
   for k, field in t.fields {
     ft = field.ty
+    fty = lw.ty_at(ft, loc, "a C argument's field")
+    if lw.failed() {
+      return
+    }
     if lw.c_ret_string(ft) {
-      fty = lw.ty_at(ft, loc, "a C argument's field")
       v = b.temp(fty)
       b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
       b.call(-1, f, [b.copy_local(v), b.c_i32(0)])
+    } else if b.types.is_refkind(fty) {
+      wb = 0
+      u = if r = mir_opt_ref(ft) { r } else { ft }
+      if u.is_array() || u.is_buf() {
+        wb = 1
+      }
+      v = b.temp(fty)
+      b.assign(b.pl(v), b.rv_use(b.copy(b.field(p, k))))
+      b.call(-1, f, [b.copy_local(v), b.c_i32(wb)])
+    } else if ft.is_fn() || mir_opt_fn(ft).is_some() {
+      env = b.temp(mt_ref)
+      b.assign(b.pl(env), b.rv_use(b.copy(b.field(b.field(p, k), 0))))
+      b.call(-1, f, [b.copy_local(env), b.c_i32(0)])
     } else if ft.is_struct() {
       lw.blocking_agg_pins(b.field(p, k), ft, f, loc, depth + 1)
     }

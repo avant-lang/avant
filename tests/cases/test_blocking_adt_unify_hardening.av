@@ -1,0 +1,184 @@
+// Regression tests covering blocking FFI pinning of non-String heap references
+// inside by-value structs, rejection of ADTs and structs containing ADTs or
+// tagged unions at C fun boundaries, MIR prewalk traversal of Hash.new and
+// Set.new capacity expressions, canonical cross-module closure box local keys,
+// generic unification rollback in unify_ty and unify_union, exhaustive ADT
+// switch initialization without else, puts and string interpolation on ADTs
+// and unions containing ADTs, and macro quote hygiene preserving wildcard _
+// across binders.
+
+import std.testing
+import std.fs
+import std.process
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. blocking FFI pins non-String heap references inside by-value structs
+  t.test("blocking-ffi-pins-struct-heap-refs-mir-and-gc", () {
+    dump_src = "${dir}/blocking_wrap_dump.av"
+    _ = fs.write(dump_src, "class Box {\n  pub x: Int = 42\n}\n\nstruct Wrap {\n  pub b: Box\n  pub a: Array(Int)\n}\n\nlib C {\n  fun blocking inspect_wrap(w: Wrap): Int\n}\n\nfn main {\n  w = Wrap { b: Box.new(), a: [1, 2, 3] }\n  _ = C.inspect_wrap(w)\n}\n")
+    if res = process.output(compiler, ["dump", dump_src]) {
+      t.check_eq(res.status, 0, "blocking struct wrap program dumps MIR cleanly")
+      has_box_pin = false
+      has_arr_pin = false
+      pin_count = 0
+      for line in res.stdout.split("\n") {
+        if line.contains("call avant_blocking_pin(") {
+          pin_count += 1
+          if line.contains(", const i32 0)") {
+            has_box_pin = true
+          }
+          if line.contains(", const i32 1)") {
+            has_arr_pin = true
+          }
+        }
+      }
+      t.check(pin_count >= 2, "blocking FFI struct call emits at least two avant_blocking_pin calls")
+      t.check(has_box_pin, "blocking FFI struct call pins Box field with wb=0")
+      t.check(has_arr_pin, "blocking FFI struct call pins Array field with wb=1")
+    } else _ {
+      t.fail("failed to dump MIR for blocking FFI struct wrap")
+    }
+
+    c_src = "${dir}/blocking_wrap_helper.c"
+    _ = fs.write(c_src, "#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <time.h>\n\ntypedef struct {\n  void *b;\n  void *a;\n} Wrap;\n\nint64_t inspect_wrap(Wrap w) {\n  struct timespec ts;\n  ts.tv_sec = 0;\n  ts.tv_nsec = 10000000L;\n  nanosleep(&ts, NULL);\n  return (w.b != NULL && w.a != NULL) ? 42 : 0;\n}\n")
+    run_src = "${dir}/blocking_wrap_run.av"
+    _ = fs.write(run_src, "import std.gc\nimport std.sync\n\nclass Box {\n  pub x: Int = 42\n}\n\nstruct Wrap {\n  pub b: Box\n  pub a: Array(Int)\n}\n\nlib C {\n  fun blocking inspect_wrap(w: Wrap): Int\n}\n\nfn main {\n  done = sync.AtomicBool.new(false)\n  gc_task = spawn {\n    while !done.load() {\n      gc.collect()\n    }\n    0\n  }\n  w = Wrap { b: Box.new(), a: [10, 20, 30] }\n  r = C.inspect_wrap(w)\n  done.store(true)\n  _ = gc_task.join()\n  puts(\"\${r}:\${w.b.x}:\${w.a[0]}:\${w.a[1]}:\${w.a[2]}\")\n}\n")
+    bin_path = "${dir}/blocking_wrap_run"
+    if bres = process.output(compiler, ["compile", run_src, bin_path, "--debug", "--cc", c_src]) {
+      t.check_eq(bres.status, 0, "blocking struct wrap C helper binary builds cleanly")
+      if bres.status == 0 {
+        if rres = process.output("/usr/bin/env", ["AVANT_GC_VERIFY=1", "AVANT_GC_STRESS=1", bin_path]) {
+          t.check_eq(rres.status, 0, "blocking struct wrap runs cleanly under concurrent GC verify/stress")
+          t.check_eq(rres.stdout.strip(), "42:42:10:20:30", "blocking struct wrap preserves Box and Array fields across GC")
+        } else _ {
+          t.fail("failed to run blocking struct wrap binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to build blocking struct wrap binary")
+    }
+    nil
+  })
+
+  // 2. ADT and structs holding ADTs or tagged unions rejected at C fun boundaries
+  t.test("adt-and-struct-with-adt-or-union-rejected-at-c-fun-boundary", () {
+    p_adt = "${dir}/c_fun_adt_param.av"
+    _ = fs.write(p_adt, "enum Msg {\n  a(Int)\n  b(String)\n}\n\nlib C {\n  fun take_msg(m: Msg): Int\n}\n\nfn main {\n}\n")
+    t.rejects(p_adt, "an enum with payloads cannot cross a C fun boundary")
+
+    p_struct_adt = "${dir}/c_fun_struct_adt_param.av"
+    _ = fs.write(p_struct_adt, "enum Msg {\n  a(Int)\n  b(String)\n}\n\nstruct Holder {\n  pub m: Msg\n}\n\nlib C {\n  fun take_holder(h: Holder): Int\n}\n\nfn main {\n}\n")
+    t.rejects(p_struct_adt, "an enum with payloads cannot cross a C fun boundary")
+
+    p_struct_union = "${dir}/c_fun_struct_union_param.av"
+    _ = fs.write(p_struct_union, "struct TaggedHolder {\n  pub u: Int | String\n}\n\nlib C {\n  fun take_tagged(h: TaggedHolder): Int\n}\n\nfn main {\n}\n")
+    t.rejects(p_struct_union, "a tagged union cannot cross a C fun boundary")
+    nil
+  })
+
+  // 3. MIR prewalk visits Hash.new and Set.new capacity expressions
+  t.test("prewalk-handles-hash-new-and-set-new-size-expr", () {
+    p_hash = "${dir}/hash_new_spawn_size.av"
+    _ = fs.write(p_hash, "fn main {\n  h = Hash(Int, Int).new(spawn { 16 }.join() ?? 8)\n  puts(\"\${h.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_hash]) {
+      t.check_eq(res.status, 0, "Hash.new with spawn in capacity expression compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "0", "Hash.new with spawn capacity produces empty Hash")
+    } else _ {
+      t.fail("failed to run Hash.new spawn capacity test")
+    }
+
+    p_set = "${dir}/set_new_lambda_size.av"
+    _ = fs.write(p_set, "fn run_it(f: fn(): Int): Int {\n  f()\n}\nfn main {\n  h = Hash(Int, Int).new(run_it(() { 8 }))\n  puts(\"\${h.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_set]) {
+      t.check_eq(res.status, 0, "Set.new with lambda in capacity expression compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "0", "Set.new with lambda capacity produces empty Set")
+    } else _ {
+      t.fail("failed to run Set.new lambda capacity test")
+    }
+    nil
+  })
+
+  // 4. Canonical cross-module closure box local keys
+  t.test("canonical-cross-module-box-local-keys", () {
+    cross_dir = "${dir}/cross_mod_box"
+    _ = fs.make_dir(cross_dir)
+    _ = fs.write("${cross_dir}/mod_a.av", "pub class Item {\n  pub v: Int\n\n  pub fn initialize(self.v) {\n  }\n}\n")
+    _ = fs.write("${cross_dir}/mod_b.av", "pub class Item {\n  pub v: String\n\n  pub fn initialize(self.v) {\n  }\n}\n")
+    main_p = "${cross_dir}/main.av"
+    _ = fs.write(main_p, "import mod_a\nimport mod_b\n\nfn run_case(cond: Bool): String {\n  if cond {\n    x = mod_a.Item.new(7)\n    f = () { x.v }\n    \"\${f()}\"\n  } else {\n    x = mod_b.Item.new(\"ok\")\n    g = () { x.v }\n    g()\n  }\n}\n\nfn main {\n  puts(\"\${run_case(true)}:\${run_case(false)}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "cross-module same-named class closures compile and run cleanly")
+      t.check_eq(res.stdout.strip(), "7:ok", "both branches evaluate their own module Item box")
+    } else _ {
+      t.fail("failed to run cross-module box local key test")
+    }
+    nil
+  })
+
+  // 5. Generic unification rolls back partial type-variable bindings
+  t.test("unify-ty-and-unify-union-partial-binding-rollback", () {
+    p1 = "${dir}/unify_rollback_single.av"
+    _ = fs.write(p1, "struct Pair(A, B) {\n  pub a: A\n  pub b: B\n}\n\nfn pick(x: Pair(T, Int) | E, y: T): Int {\n  _ = x\n  _ = y\n  99\n}\n\nfn main {\n  puts(\"\${pick(Pair { a: \"hi\", b: true }, 42)}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "failed Pair(T, Int) match rolls back T before binding E")
+      t.check_eq(res.stdout.strip(), "99", "pick returns 99 after unification rollback")
+    } else _ {
+      t.fail("failed to run unify_ty rollback test")
+    }
+
+    p2 = "${dir}/unify_rollback_union_second.av"
+    _ = fs.write(p2, "struct Pair(A, B) {\n  pub a: A\n  pub b: B\n}\n\nfn match_second(x: Pair(T, Int) | E, y: T): T {\n  _ = x\n  y\n}\n\nfn main {\n  u: Pair(Bool, String) | Pair(Int, Int) = Pair { a: 7, b: 8 }\n  puts(\"\${match_second(u, 42)}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "union unification rolls back failed first member and matches second member")
+      t.check_eq(res.stdout.strip(), "42", "match_second returns 42 with T bound from second union member")
+    } else _ {
+      t.fail("failed to run unify_union rollback test")
+    }
+    nil
+  })
+
+  // 6. Exhaustive ADT switch without else in initialize
+  t.test("exhaustive-adt-switch-in-initialize-without-else", () {
+    p = "${dir}/adt_init_switch.av"
+    _ = fs.write(p, "enum Msg {\n  a(Int)\n  b(String)\n}\n\nclass Box {\n  pub n: Int\n  pub items: Array(Int)\n\n  pub fn initialize(m: Msg) {\n    switch m {\n      case a(x) {\n        self.n = x\n        self.items = [x]\n      }\n      case b(t) {\n        self.n = t.size\n        self.items = [t.size]\n      }\n    }\n  }\n}\n\nfn main {\n  b1 = Box.new(Msg.a(7))\n  b2 = Box.new(Msg.b(\"hi\"))\n  puts(\"\${b1.n}:\${b1.items[0]}:\${b2.n}:\${b2.items[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "exhaustive ADT switch without else initializes required class field")
+      t.check_eq(res.stdout.strip(), "7:7:2:2", "Box.new initializes n and items from both ADT variants")
+    } else _ {
+      t.fail("failed to run exhaustive ADT switch init test")
+    }
+    nil
+  })
+
+  // 7. puts and string interpolation on ADTs and unions containing ADTs
+  t.test("puts-and-interpolation-for-adt-and-adt-union", () {
+    p = "${dir}/adt_puts_and_union.av"
+    _ = fs.write(p, "enum Msg {\n  a(Int)\n  b(String)\n}\n\nenum Pretty {\n  val(Int)\n\n  pub fn to_s: String {\n    switch self {\n      case val(n) { \"pretty:\${n}\" }\n    }\n  }\n}\n\nfn main {\n  puts(Msg.a(7))\n  u: Msg | Int = Msg.b(\"hi\")\n  puts(u)\n  puts(\"\${u}\")\n  puts(Pretty.val(5))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "puts and interpolation accept ADT and union containing ADT")
+      t.check_eq(res.stdout.strip(), "a\nb\nb\npretty:5", "puts prints ADT variant name, union ADT member, and custom to_s")
+    } else _ {
+      t.fail("failed to run ADT puts and interpolation test")
+    }
+    nil
+  })
+
+  // 8. Macro quote hygiene preserves wildcard _ across binders
+  t.test("macro-quote-hygiene-preserves-wildcard-across-binders", () {
+    p = "${dir}/quote_wildcard_hygiene.av"
+    _ = fs.write(p, "fn main {\n  opt: Int? = 10\n  quote {\n    if _ = opt {\n      _ = 1\n      _ = \"hi\"\n      f = (_: String, x: Int) {\n        _ = \"a\"\n        _ = 2\n        x\n      }\n      arg = \"ignored\"\n      puts(\"\${f(arg, 42)}\")\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "quote block with wildcard _ in if-bind and lambda compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "42", "quote block evaluates lambda with wildcard parameter and discards")
+    } else _ {
+      t.fail("failed to run macro quote wildcard hygiene test")
+    }
+    nil
+  })
+
+  t.finish()
+}

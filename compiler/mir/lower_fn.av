@@ -250,7 +250,7 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
     case ex_array, ex_hash_lit {
       lw.prewalk_list(e.elems, encl)
     }
-    case ex_array_new {
+    case ex_array_new, ex_hash_new {
       lw.prewalk_opt(e.size_expr, encl)
       lw.prewalk_list(e.elems, encl)
     }
@@ -362,7 +362,7 @@ pub fn (lw: MirLower) box_local_of(name: String, t: Ty, loc: Location): Int {
 // (lower.av var_key; before, the second stored into the first's box and
 // stopped the MIR verifier).
 pub fn mir_box_key(name: String, t: Ty): String {
-  "${name}|${t.show_bare()}"
+  "${name}|${canon_ty_key(t)}"
 }
 
 // The boxes made so far in this frame, for a scope to put back at its

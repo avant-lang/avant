@@ -750,7 +750,7 @@ pub class Expander {
     id = self.next_id
     self.next_id += 1
     for name in introduced {
-      if name == "self" {
+      if name == "self" || name == "_" {
       } else {
         if !map.has(name) {
           map[name] = "__q${id}_${name}"
@@ -777,10 +777,10 @@ pub class Expander {
         }
         case st_if {
           collect_introduced(s.pre, into)
-          if s.bind.size > 0 {
+          if s.bind.size > 0 && s.bind != "_" {
             into.push(s.bind)
           }
-          if s.else_bind.size > 0 {
+          if s.else_bind.size > 0 && s.else_bind != "_" {
             into.push(s.else_bind)
           }
           if c = s.cond {
@@ -836,7 +836,11 @@ pub class Expander {
         collect_introduced_expr(inner, into)
       }
       if b = e.block {
-        into.concat(b.params)
+        for p in b.params {
+          if p.size > 0 && p != "_" {
+            into.push(p)
+          }
+        }
         collect_introduced(b.body, into)
       }
       if r = e.receiver {
@@ -922,7 +926,7 @@ pub class Expander {
       return
     }
     if k == ex_switch {
-      if expr_is_else_guard(e) && e.ident.size > 0 {
+      if expr_is_else_guard(e) && e.ident.size > 0 && e.ident != "_" {
         into.push(e.ident)
       }
       if c = e.cond {
@@ -930,7 +934,7 @@ pub class Expander {
       }
       for c in e.cases {
         for label in c.labels {
-          if label.bind.size > 0 {
+          if label.bind.size > 0 && label.bind != "_" {
             into.push(label.bind)
           }
           for b in label.binds {
@@ -946,7 +950,11 @@ pub class Expander {
     }
     if k == ex_lambda {
       if b = e.block {
-        into.concat(b.params)
+        for p in b.params {
+          if p.size > 0 && p != "_" {
+            into.push(p)
+          }
+        }
         collect_introduced(b.body, into)
       }
     }

@@ -1495,7 +1495,38 @@ pub fn (checker_self: Checker) method_indices_named(name: String): Array(Int) {
 // other union is a tag and a payload in Avant: C would read or write one
 // of the two words as if it were the value (`Int?` gave
 // 72340172838076673 for twice 21), so it is refused.
+pub fn (checker_self: Checker) fun_struct_c_ok(ty: Ty, loc: Location, seen: Set(String)): Bool {
+  key = "${ty.mod_name}.${ty.name}"
+  if seen.has(key) {
+    return true
+  }
+  seen.add(key)
+  for f in ty.fields {
+    ft = f.ty
+    if ft.is_adt() {
+      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${ft.show()}, and an enum with payloads cannot cross a C fun boundary")
+      return false
+    }
+    if ft.is_union() && !ty_opt_ref(ft).is_some() {
+      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${ft.show()}, and a tagged union cannot cross a C fun boundary")
+      return false
+    }
+    if ft.is_struct() && !checker_self.fun_struct_c_ok(ft, loc, seen) {
+      return false
+    }
+  }
+  true
+}
+
 pub fn (checker_self: Checker) fun_union_ok(ty: Ty, loc: Location): Bool {
+  if ty.is_adt() {
+    checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: an enum with payloads cannot cross a C fun boundary")
+    return false
+  }
+  if ty.is_struct() {
+    seen = Set(String).new()
+    return checker_self.fun_struct_c_ok(ty, loc, seen)
+  }
   if !ty.is_union() {
     return true
   }

@@ -51,7 +51,7 @@ pub fn (checker_self: Checker) scalar_to_s(expr: Expr, object: Ty): Ty {
 
 // Whether a union's member prints by interpolation.
 pub fn text_member_ok(m: Ty): Bool {
-  m.is_integer() || m.is_float() || m.is_bool() || m.is_string() || m.is_enum() || m.error_mark
+  m.is_integer() || m.is_float() || m.is_bool() || m.is_string() || m.is_enum() || m.is_adt() || m.error_mark
 }
 
 // The text of a union value inner (checked, of type ty): the switch
@@ -138,7 +138,7 @@ pub fn (checker_self: Checker) check_output_call(expr: Expr): Ty {
   if checker_self.has_err() {
     return checker_self.t_void()
   }
-  if (printed.is_agg() || printed.is_enum()) && !printed.error_mark && checker_self.user_op(printed, "to_s") {
+  if (printed.is_agg() || printed.is_enum() || printed.is_adt()) && !printed.error_mark && checker_self.user_op(printed, "to_s") {
     // A type that defines `fn to_s: String` prints its text, as in
     // interpolation.
     if own = checker_self.own_text_call(arg, printed) {
@@ -146,7 +146,7 @@ pub fn (checker_self: Checker) check_output_call(expr: Expr): Ty {
     }
     return checker_self.t_void()
   }
-  if printed.is_enum() {
+  if printed.is_enum() || printed.is_adt() {
     // An enum prints its member's name (an error enum: its message).
     if call = checker_self.enum_text_call(arg, printed) {
       expr.args[0] = call

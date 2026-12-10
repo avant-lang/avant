@@ -30,6 +30,13 @@ pub fn (checker_self: Checker) subst_put(keys: Array(String), vals: Array(Ty), n
   true
 }
 
+pub fn unify_rollback(keys: Array(String), vals: Array(Ty), mark: Int) {
+  while keys.size > mark {
+    _ = keys.pop()
+    _ = vals.pop()
+  }
+}
+
 pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(String), vals: Array(Ty)): Bool {
   if pattern.is_var() {
     return checker_self.subst_put(keys, vals, pattern.name, actual)
@@ -39,7 +46,12 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
     return ty_assignable(actual, pattern)
   }
   if pattern.is_union() {
-    return checker_self.unify_union(pattern, actual, keys, vals) == 1
+    mark = keys.size
+    if checker_self.unify_union(pattern, actual, keys, vals) == 1 {
+      return true
+    }
+    unify_rollback(keys, vals, mark)
+    return false
   }
   if pattern.is_array() {
     if actual.is_array() {
@@ -51,8 +63,12 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
   }
   if pattern.is_hash() {
     if actual.is_hash() && pattern.is_set() == actual.is_set() {
-      if pk = pattern.key, ak = actual.key, pv = pattern.val, av = actual.val, checker_self.unify_ty(pk, ak, keys, vals) {
-        return checker_self.unify_ty(pv, av, keys, vals)
+      if pk = pattern.key, ak = actual.key, pv = pattern.val, av = actual.val {
+        mark = keys.size
+        if checker_self.unify_ty(pk, ak, keys, vals) && checker_self.unify_ty(pv, av, keys, vals) {
+          return true
+        }
+        unify_rollback(keys, vals, mark)
       }
     }
     return false
@@ -81,23 +97,30 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
       if pattern.members.size != actual.members.size {
         return false
       }
+      mark = keys.size
       i = 0
       while i < pattern.members.size {
         if !checker_self.unify_ty(pattern.members[i], actual.members[i], keys, vals) {
+          unify_rollback(keys, vals, mark)
           return false
         }
         i += 1
       }
       if pe = pattern.inner, ae = actual.inner {
-        return checker_self.unify_ty(pe, ae, keys, vals)
+        if checker_self.unify_ty(pe, ae, keys, vals) {
+          return true
+        }
       }
+      unify_rollback(keys, vals, mark)
     }
     return false
   }
   if pattern.origin.size > 0 {
     if pattern.kind == actual.kind && !(pattern.mod_name.size > 0 && actual.mod_name.size > 0 && pattern.mod_name != actual.mod_name) && pattern.origin == actual.origin && pattern.ty_args.size == actual.ty_args.size {
+      mark = keys.size
       for i, ty_arg in pattern.ty_args {
         if !checker_self.unify_ty(ty_arg, actual.ty_args[i], keys, vals) {
+          unify_rollback(keys, vals, mark)
           return false
         }
       }
@@ -125,6 +148,7 @@ pub fn (checker_self: Checker) unify_union(pattern: Ty, actual: Ty, keys: Array(
     }
     return 0
   }
+  umark = keys.size
   rest: Array(Ty) = []
   if actual.is_union() {
     rest.concat(actual.members)
@@ -161,8 +185,11 @@ pub fn (checker_self: Checker) unify_union(pattern: Ty, actual: Ty, keys: Array(
       j = 0
       found = -1
       while j < rest.size && found < 0 {
+        tmark = keys.size
         if checker_self.unify_ty(pm, rest[j], keys, vals) {
           found = j
+        } else {
+          unify_rollback(keys, vals, tmark)
         }
         j += 1
       }
@@ -177,6 +204,7 @@ pub fn (checker_self: Checker) unify_union(pattern: Ty, actual: Ty, keys: Array(
     if rest.size == 0 {
       return 1
     }
+    unify_rollback(keys, vals, umark)
     return 0
   }
   if free.size > 1 && checker_self.infer_err_params.size > 0 {
@@ -196,6 +224,7 @@ pub fn (checker_self: Checker) unify_union(pattern: Ty, actual: Ty, keys: Array(
           }
         }
         if errs.size == 0 || !checker_self.subst_put(keys, vals, fname, ty_union_build(errs)) {
+          unify_rollback(keys, vals, umark)
           return 0
         }
         rest = keep
@@ -208,18 +237,22 @@ pub fn (checker_self: Checker) unify_union(pattern: Ty, actual: Ty, keys: Array(
       if rest.size == 0 {
         return 1
       }
+      unify_rollback(keys, vals, umark)
       return 0
     }
   }
   if free.size > 1 {
+    unify_rollback(keys, vals, umark)
     return 2
   }
   if rest.size == 0 {
+    unify_rollback(keys, vals, umark)
     return 0
   }
   if checker_self.subst_put(keys, vals, free[0], ty_union_build(rest)) {
     return 1
   }
+  unify_rollback(keys, vals, umark)
   0
 }
 
