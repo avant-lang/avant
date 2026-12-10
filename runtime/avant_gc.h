@@ -399,6 +399,8 @@ __attribute__((visibility("hidden"))) int avant_gc_nogc_depth(void);
  * (the exit claim's loser, avant_rt_traps.c). Hidden. */
 __attribute__((visibility("hidden"))) void avant_gc_native_begin_signal(void);
 __attribute__((visibility("hidden"))) void avant_gc_nogc_restore(int depth);
+__attribute__((visibility("hidden"))) int avant_gc_hold_depth(void);
+__attribute__((visibility("hidden"))) void avant_gc_hold_restore(int depth);
 /* A helper about to replace a young large object it allocated before
  * (avant_json_parse's pool) runs the due young collection first when the
  * new one alone fills the young budget (avant_gc_alloc.c).

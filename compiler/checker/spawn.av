@@ -2661,9 +2661,25 @@ pub fn (checker_self: Checker) register_spawn_pending_expr(e: Expr, handle: Stri
       checker_self.register_spawn_pending_expr(inner, "")
     }
   }
+  if b = e.block {
+    for st in b.body {
+      checker_self.register_spawn_pending(st)
+    }
+  }
+  for c in e.cases {
+    for st in c.body {
+      checker_self.register_spawn_pending(st)
+    }
+  }
+  for st in e.else_body {
+    checker_self.register_spawn_pending(st)
+  }
 }
 
 pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
+  for pre in stmt.pre {
+    checker_self.register_spawn_pending(pre)
+  }
   if stmt.kind == st_assign {
     if t = stmt.target {
       checker_self.register_spawn_pending_expr(t, "")

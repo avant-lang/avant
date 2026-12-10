@@ -1643,15 +1643,16 @@ pub fn (lw: MirLower) unpin(h: Int) {
 }
 
 // Whether the program has recovery points (runtime/avant_task.c): it
-// spawns (a trap in a task ends the task), or it imports std.http (a
-// trap in a handler fails its request). Its C callbacks' thunks and its
-// `pin` blocks and holds then go through the task pool's entries.
+// spawns (a trap in a task ends the task), imports std.http (a trap in
+// a handler fails its request), or uses finalizers / std.gc (a trap in
+// a finalizer ends only that finalizer). Its C callbacks' thunks and
+// its `pin` blocks and holds then go through the task pool's entries.
 pub fn (lw: MirLower) recovers: Bool {
-  if lw.lw_m.shared {
+  if lw.lw_m.shared || lw.lw_m.has_finalizers {
     return true
   }
   for m in lw.lw_prog.mods {
-    if m.name == "std.http" {
+    if m.name == "std.http" || m.name == "std.gc" {
       return true
     }
   }

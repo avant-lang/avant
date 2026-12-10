@@ -254,6 +254,9 @@ pub fn (lw: MirLower) prewalk_expr(e: Expr, encl: String) {
       if e.method_call {
         if obj = e.object {
           lw.prewalk_hold(e, obj)
+          if ot = obj.ty, mir_is_http_server(ot) && e.ident == "serve" {
+            lw.lw_m.shared = true
+          }
         }
       }
     }

@@ -434,6 +434,9 @@ typedef struct AvantRecover {
   int pins;
   int32_t bpins;
   int holds;
+  /* The thread's gc.hold depth (GcThread.hold) at the recovery point:
+   * unwinds any direct avant_gc_hold_begin() calls opened below it. */
+  int gc_hold;
   /* The thread's no-GC region depth (GcThread.nogc) at the recovery
    * point: a trap inside a region C opened (avant_gc_defer_enter) skips
    * its leave, and the depth is set back to this. */
@@ -1584,6 +1587,7 @@ static void recover_end(AvantRecover *rec) {
   while (g_hold_n > rec->holds) {
     avant_task_hold_end();
   }
+  avant_gc_hold_restore(rec->gc_hold);
 }
 
 /* A recovery point around one call C makes of an Avant function through
@@ -1608,6 +1612,7 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   rec.pins = g_pin_n;
   rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
+  rec.gc_hold = avant_gc_hold_depth();
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
@@ -1728,6 +1733,7 @@ static void run_task(AvantTask *t) {
   rec.pins = g_pin_n;
   rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
+  rec.gc_hold = avant_gc_hold_depth();
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
@@ -1789,6 +1795,7 @@ static void run_par(Job *job) {
   rec.pins = g_pin_n;
   rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
+  rec.gc_hold = avant_gc_hold_depth();
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();

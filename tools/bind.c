@@ -317,16 +317,15 @@ static int param_name_used(const ParamState *st, const char *name) {
 
 static void emit_fun(Emit *e, CXCursor cursor) {
   CXType fty = unwrap(clang_getCursorType(cursor));
-  int is_noproto = (fty.kind == CXType_FunctionNoProto);
-  int nargs = is_noproto ? clang_Cursor_getNumArguments(cursor) : clang_getNumArgTypes(fty);
-  if (is_noproto && nargs <= 0) {
+  if (fty.kind == CXType_FunctionNoProto) {
     fail(e, "unprototyped C functions are not supported");
     return;
   }
-  if (!is_noproto && clang_isFunctionTypeVariadic(fty)) {
+  if (clang_isFunctionTypeVariadic(fty)) {
     fail(e, "variadic C functions (...) are not supported");
     return;
   }
+  int nargs = clang_getNumArgTypes(fty);
   if (nargs < 0) {
     nargs = clang_Cursor_getNumArguments(cursor);
   }
@@ -366,7 +365,7 @@ static void emit_fun(Emit *e, CXCursor cursor) {
         fputs(", ", e->out);
       }
       CXCursor pcur = clang_Cursor_getArgument(cursor, (unsigned)i);
-      CXType raw = is_noproto ? clang_getCursorType(pcur) : clang_getArgType(fty, (unsigned)i);
+      CXType raw = clang_getArgType(fty, (unsigned)i);
       if (record_by_value(e, raw)) {
         break;
       }

@@ -1655,6 +1655,20 @@ void avant_gc_young_fixed(avant_int mb) {
   pthread_mutex_unlock(&gc_heap.world);
 }
 
+__attribute__((visibility("hidden"))) int avant_gc_hold_depth(void) {
+  return gc_thread.hold;
+}
+
+/* Unwind any direct gc.hold entries opened below a recovery point. */
+__attribute__((visibility("hidden"))) void avant_gc_hold_restore(int depth) {
+  if (depth < 0) {
+    depth = 0;
+  }
+  while (gc_thread.hold > depth) {
+    avant_gc_hold_end();
+  }
+}
+
 /* `gc.hold { }` (std.gc): GcThread.hold's comment.
  * The compiler brackets the block with these two and ends the hold on
  * every way out of it (the end of the block, return, break, continue,

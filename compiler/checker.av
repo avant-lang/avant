@@ -1226,6 +1226,7 @@ pub class Checker {
       saved_facts = self.facts.fact_var.size
       if cond = stmt.cond {
         ct = check_expr(cond)
+        self.register_spawn_pending_expr(cond, "")
         if !ct.is_bool() {
           fail(cond.loc, "if condition must be Bool, got ${ct.show()}")
         }
@@ -1297,6 +1298,7 @@ pub class Checker {
     if k == st_pin {
       if e = stmt.expr {
         et = check_expr(e)
+        self.register_spawn_pending_expr(e, "")
         heap = et.is_string() || et.is_bytes() || et.is_buf() || et.is_array() || et.is_hash() || et.is_class() || et.is_fn() || et.is_join()
         if !heap {
           fail(e.loc, "pin needs a heap value, got ${et.show()}")
@@ -1324,6 +1326,7 @@ pub class Checker {
           annotate_vstep(stmt.pre[pi], stmt)
           self.clear_poison()
           check_stmt(stmt.pre[pi], t_void(), false)
+          self.register_spawn_pending(stmt.pre[pi])
           if stmt.for_kind == 2 && pi == 0 && !hash_for_walk(stmt) {
             set_for_operand(stmt.pre[0])
             walk_problem = for_walk_operand(stmt)
@@ -1370,6 +1373,7 @@ pub class Checker {
       cap_kill_assigned_in_loop(stmt.cond, stmt.body)
       if cond = stmt.cond {
         ct = check_expr(cond)
+        self.register_spawn_pending_expr(cond, "")
         if !ct.is_bool() {
           fail(cond.loc, "while condition must be Bool, got ${ct.show()}")
         }
@@ -1539,6 +1543,7 @@ pub class Checker {
   pub fn check_if_assign(stmt: Stmt, expected: Ty, at_tail: Bool) {
     if cond = stmt.cond {
       got = check_expr(cond)
+      self.register_spawn_pending_expr(cond, stmt.bind)
       if stmt.for_kind == 7 && !(got.is_nilable() && ty_failures(got).size == 1) && !self.has_err() {
         // A for loop's step over a type with next (checker/places.av).
         // A step that can fail is the while form's, which reads it.
@@ -1856,6 +1861,7 @@ pub class Checker {
   pub fn check_cond_element(el: Stmt) {
     if cond = el.cond {
       got = check_expr(cond)
+      self.register_spawn_pending_expr(cond, el.bind)
       if el.bind.size > 0 {
         if el.opt_chain {
           if !(got.is_union() && got.members.size == 2 && got.includes_nil()) {
@@ -7085,6 +7091,7 @@ pub class Checker {
       } else {
         ct = check_expr(cond)
       }
+      self.register_spawn_pending_expr(cond, "")
       disc = ct
       if ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool() {
         countable = true
@@ -7649,6 +7656,7 @@ pub class Checker {
             }
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
+            self.register_spawn_pending_expr(e, "")
             self.pop_scope()
             return ty
           }
@@ -7801,6 +7809,7 @@ pub class Checker {
           }
           scan_pending_expr(e)
           ty = check_expr(e)
+          self.register_spawn_pending_expr(e, "")
           self.pop_scope()
           return ty
         }
@@ -7841,6 +7850,7 @@ pub class Checker {
           if e = stmt.expr {
             scan_pending_expr(e)
             ty = check_expr_flag(e, has_want, want)
+            self.register_spawn_pending_expr(e, "")
             if ty.is_void() {
               fail(stmt.loc, "block must end with a value")
               self.pop_scope()
@@ -7892,7 +7902,9 @@ pub class Checker {
       if i == n - 1 && want_value && st.kind == st_expr {
         if e = st.expr {
           scan_pending_expr(e)
-          return check_expr(e)
+          ty = check_expr(e)
+          self.register_spawn_pending_expr(e, "")
+          return ty
         }
       }
       if st.kind == st_while && i > 0 {
@@ -8128,6 +8140,7 @@ pub class Checker {
             }
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
+            self.register_spawn_pending_expr(e, "")
             self.pop_scope()
             return ty
           }
@@ -8274,6 +8287,7 @@ pub class Checker {
             }
             scan_pending_expr(e)
             result = check_expr_flag(e, use_want, use_ty)
+            self.register_spawn_pending_expr(e, "")
           }
         } else if k == st_if && st.else_body.size > 0 {
           scan_pending_if_head(st)
