@@ -937,6 +937,104 @@ fn main: Int {
     nil
   })
 
+  t.test("TLS negative timeout rejection, duplicate Sec-WebSocket-Version rejection, and connect timeout restoration", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      connect_ch = sync.Channel(String).new(1)
+      cli_h = spawn {
+        // 1. Client connection for negative timeout_ms validation on server helpers
+        if c1 = tls.connect("127.0.0.1", port, false, cert) {
+          _ = c1.read(16)
+          c1.close()
+        }
+        // 2. Client sending duplicate/conflicting Sec-WebSocket-Version headers
+        if c2 = tls.connect("127.0.0.1", port, false, cert) {
+          bad_ver_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 8\r\n\r\n"
+          _ = c2.write_str(bad_ver_req)
+          _ = c2.read(64)
+          c2.close()
+        }
+        // 3. tls.connect with explicit timeout_ms restores timeouts and stays usable
+        if c3 = tls.connect("127.0.0.1", port, false, cert, 500) {
+          if _ = c3.write_str("ping") {
+            if reply = c3.read(16) {
+              _ = connect_ch.send("OK:${String.from_utf8(reply) ?? ""}")
+            } else e {
+              _ = connect_ch.send("READ_ERR:${e.message()}")
+            }
+          } else e {
+            _ = connect_ch.send("WRITE_ERR:${e.message()}")
+          }
+          c3.close()
+        } else e {
+          _ = connect_ch.send("CONN_ERR:${e.message()}")
+        }
+        0
+      }
+
+      // 1. serve_https_conn and accept_wss reject timeout_ms: -1
+      if sc1 = lst.accept() {
+        res_https = tls.serve_https_conn(
+          sc1,
+          (req: tls.HttpsRequest) {
+            tls.HttpsReply { status: 200, content_type: "text/plain", body: "ok".bytes }
+          },
+          4194304,
+          -1
+        )
+        switch res_https {
+          case err: tls.TlsError {
+            t.check(err.message().contains("timeout"), "serve_https_conn rejected timeout_ms: -1")
+          }
+          else {
+            t.check(false, "serve_https_conn must reject timeout_ms: -1")
+          }
+        }
+        if sws = tls.accept_wss(sc1, -1) {
+          sws.close()
+          t.check(false, "accept_wss must reject timeout_ms: -1")
+        } else e {
+          t.check(e.message().contains("timeout"), "accept_wss rejected timeout_ms: -1")
+        }
+        sc1.close()
+      } else _ {
+        t.check(false, "tls.accept failed for negative timeout validation")
+      }
+
+      // 2. accept_wss rejects duplicate/conflicting Sec-WebSocket-Version: 13 + 8
+      if sc2 = lst.accept() {
+        if sws = tls.accept_wss(sc2) {
+          sws.close()
+          t.check(false, "accept_wss must reject duplicate/conflicting Sec-WebSocket-Version")
+        } else e {
+          t.check(e.message().size > 0, "accept_wss rejected duplicate/conflicting Sec-WebSocket-Version")
+        }
+        sc2.close()
+      } else _ {
+        t.check(false, "tls.accept failed for duplicate Sec-WebSocket-Version test")
+      }
+
+      // 3. Server echo for tls.connect(..., timeout_ms: 500)
+      if sc3 = lst.accept() {
+        if req = sc3.read(16) {
+          if (String.from_utf8(req) ?? "") == "ping" {
+            _ = sc3.write_str("pong")
+          }
+        }
+        sc3.close()
+      } else _ {
+        t.check(false, "tls.accept failed for connect timeout restoration test")
+      }
+
+      _ = cli_h.join()
+      lst.close()
+      t.check_eq(connect_ch.recv() ?? "", "OK:pong", "tls.connect(..., timeout_ms: 500) restored timeouts and completed I/O")
+    } else _ {
+      t.check(false, "tls.listen for TLS timeout/WSS version tests failed")
+    }
+    nil
+  })
+
   // ---------------------------------------------------------------------------
   // 5. Networking hardening
   // ---------------------------------------------------------------------------

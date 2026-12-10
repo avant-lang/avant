@@ -91,8 +91,11 @@ typedef struct HeadScan {
   int upgrade;
   int ws_key;
   int ws_version;
-  /* More than one Connection line: the list is read from every one. */
+  /* More than one Connection or Upgrade line: the list is read from every one. */
   int connection_more;
+  int upgrade_more;
+  int ws_key_dup;
+  int ws_version_dup;
 } HeadScan;
 
 /* The seam between the bytes and the server: a request head, the length
@@ -179,7 +182,7 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   h->minor_version = 0;
   h->content_length = 0;
   h->has_cl = 0;
-  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0};
+  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0, 0, 0, 0};
   req->num_headers = HTTP_MAX_HEADERS;
   h->pret = phr_parse_request(at, len, &req->method, &req->method_len, &req->target,
                               &req->target_len, &h->minor_version, req->headers,
@@ -239,8 +242,12 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
         }
         break;
       case 7:
-        if (h->hs.upgrade < 0 && ascii_ieq(nm, nl, "Upgrade", 7)) {
-          h->hs.upgrade = (int)hi;
+        if (ascii_ieq(nm, nl, "Upgrade", 7)) {
+          if (h->hs.upgrade < 0) {
+            h->hs.upgrade = (int)hi;
+          } else {
+            h->hs.upgrade_more = 1;
+          }
         }
         break;
       case 10:
@@ -269,13 +276,21 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
       case 17:
         if (h->hs.te < 0 && ascii_ieq(nm, nl, "Transfer-Encoding", 17)) {
           h->hs.te = (int)hi;
-        } else if (h->hs.ws_key < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
-          h->hs.ws_key = (int)hi;
+        } else if (ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
+          if (h->hs.ws_key < 0) {
+            h->hs.ws_key = (int)hi;
+          } else {
+            h->hs.ws_key_dup = 1;
+          }
         }
         break;
       case 21:
-        if (h->hs.ws_version < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
-          h->hs.ws_version = (int)hi;
+        if (ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
+          if (h->hs.ws_version < 0) {
+            h->hs.ws_version = (int)hi;
+          } else {
+            h->hs.ws_version_dup = 1;
+          }
         }
         break;
       default:
@@ -364,6 +379,30 @@ http_head_keep_alive(const AvantHttpReq *req, const HttpHead *h) {
   return keep_alive;
 }
 
+/* Whether the request's Upgrade list, from every Upgrade line,
+ * holds tok. */
+static int http_head_upgrade_has(const AvantHttpReq *req, const HttpHead *h,
+                                 const char *tok, size_t tl) {
+  size_t i;
+  if (h->hs.upgrade < 0) {
+    return 0;
+  }
+  if (token_list_has(req->headers[h->hs.upgrade].value,
+                     req->headers[h->hs.upgrade].value_len, tok, tl)) {
+    return 1;
+  }
+  if (!h->hs.upgrade_more) {
+    return 0;
+  }
+  for (i = (size_t)h->hs.upgrade + 1; i < req->num_headers; i++) {
+    if (ascii_ieq(req->headers[i].name, req->headers[i].name_len, "Upgrade", 7) &&
+        token_list_has(req->headers[i].value, req->headers[i].value_len, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* WebSocket upgrade: a request whose Upgrade list names websocket must
  * be a well-formed RFC 6455 handshake (GET, HTTP/1.1, upgrade in its
  * Connection list, version 13, a valid key) or it is answered 400.
@@ -372,8 +411,7 @@ static inline __attribute__((always_inline)) int
 http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
   const HeadScan *hs = &h->hs;
   int ok = 1;
-  if (hs->upgrade < 0 ||
-      !token_list_has(req->headers[hs->upgrade].value, req->headers[hs->upgrade].value_len, "websocket", 9)) {
+  if (!http_head_upgrade_has(req, h, "websocket", 9)) {
     return 0;
   }
   if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
@@ -382,11 +420,11 @@ http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
   if (!http_head_connection_has(req, h, "upgrade", 7)) {
     ok = 0;
   }
-  if (hs->ws_version < 0 ||
+  if (hs->ws_version < 0 || hs->ws_version_dup ||
       !ascii_ieq(req->headers[hs->ws_version].value, req->headers[hs->ws_version].value_len, "13", 2)) {
     ok = 0;
   }
-  if (hs->ws_key < 0 ||
+  if (hs->ws_key < 0 || hs->ws_key_dup ||
       !ws_key_valid(req->headers[hs->ws_key].value, req->headers[hs->ws_key].value_len)) {
     ok = 0;
   }

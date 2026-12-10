@@ -26,6 +26,8 @@
 
 typedef struct {
   int fd;
+  int64_t read_timeout_ms;
+  int64_t write_timeout_ms;
 } AvantNetConn;
 
 typedef struct {
@@ -250,7 +252,7 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
     g_net_status = -1;
     return NULL;
   }
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -301,7 +303,7 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
   }
   avant_gc_native_end();
 
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -482,7 +484,7 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
   }
   int one = 1;
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -632,7 +634,7 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     g_net_status = -1;
     return NULL;
   }
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -672,10 +674,29 @@ int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
   avant_pin((void *)data);
   avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->write_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = net_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
+  int first_iter = 1;
   size_t sent = 0;
   int failed = 0;
   int saved = 0;
   while (sent < n) {
+    if (!first_iter && has_deadline) {
+      int64_t rem = net_remaining_ms(&deadline);
+      if (rem <= 0) {
+        saved = ETIMEDOUT;
+        failed = 1;
+        break;
+      }
+      (void)net_set_timeout_opt(c->fd, SO_SNDTIMEO, rem);
+      timeout_adjusted = 1;
+    }
+    first_iter = 0;
     ssize_t w = send(c->fd, p + sent, n - sent, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) {
       continue;
@@ -686,6 +707,9 @@ int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
       break;
     }
     sent += (size_t)w;
+  }
+  if (timeout_adjusted) {
+    (void)net_set_timeout_opt(c->fd, SO_SNDTIMEO, orig_timeout);
   }
   avant_gc_native_end();
   avant_task_run_take();
@@ -721,11 +745,35 @@ char *avant_net_read_bytes(void *conn_ptr, int64_t max_n) {
   }
   avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->read_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = net_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
   ssize_t got;
-  do {
+  int saved = 0;
+  for (;;) {
     got = recv(c->fd, buf, want, 0);
-  } while (got < 0 && errno == EINTR);
-  int saved = errno;
+    if (got < 0 && errno == EINTR) {
+      if (has_deadline) {
+        int64_t rem = net_remaining_ms(&deadline);
+        if (rem <= 0) {
+          saved = ETIMEDOUT;
+          break;
+        }
+        (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+        timeout_adjusted = 1;
+      }
+      continue;
+    }
+    saved = errno;
+    break;
+  }
+  if (timeout_adjusted) {
+    (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, orig_timeout);
+  }
   avant_gc_native_end();
   avant_task_run_take();
   if (got < 0) {
@@ -778,11 +826,35 @@ int64_t avant_net_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
   avant_pin(dst);
   avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->read_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = net_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
   ssize_t got;
-  do {
+  int saved = 0;
+  for (;;) {
     got = recv(c->fd, dst + cur, want, 0);
-  } while (got < 0 && errno == EINTR);
-  int saved = errno;
+    if (got < 0 && errno == EINTR) {
+      if (has_deadline) {
+        int64_t rem = net_remaining_ms(&deadline);
+        if (rem <= 0) {
+          saved = ETIMEDOUT;
+          break;
+        }
+        (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+        timeout_adjusted = 1;
+      }
+      continue;
+    }
+    saved = errno;
+    break;
+  }
+  if (timeout_adjusted) {
+    (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, orig_timeout);
+  }
   avant_gc_native_end();
   avant_task_run_take();
   avant_unpin(dst);
@@ -811,6 +883,7 @@ int64_t avant_net_set_read_timeout(void *conn_ptr, int64_t ms) {
     g_net_status = -1;
     return -1;
   }
+  c->read_timeout_ms = (ms > 0) ? ms : 0;
   return 0;
 }
 
@@ -828,6 +901,7 @@ int64_t avant_net_set_write_timeout(void *conn_ptr, int64_t ms) {
     g_net_status = -1;
     return -1;
   }
+  c->write_timeout_ms = (ms > 0) ? ms : 0;
   return 0;
 }
 

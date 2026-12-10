@@ -34,6 +34,8 @@ typedef struct AvantTlsConn {
   SSL *ssl;
   SSL_CTX *ctx; /* non-NULL only when owned by this connection */
   int is_tls;
+  int64_t read_timeout_ms;
+  int64_t write_timeout_ms;
 } AvantTlsConn;
 
 typedef struct AvantTlsListener {
@@ -76,6 +78,18 @@ static void set_err_openssl(const char *fallback) {
     set_err(fallback);
   }
   ERR_clear_error();
+}
+
+static void ssl_set_timeout_opt(int fd, int optname, int64_t ms) {
+  struct timeval tv;
+  if (ms <= 0) {
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+  } else {
+    tv.tv_sec = (time_t)(ms / 1000);
+    tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+  }
+  (void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
 }
 
 static void set_sock_timeout(int fd, int32_t timeout_ms) {
@@ -319,6 +333,10 @@ void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) 
   }
   c->fd = fd;
   c->is_tls = 0;
+  if (timeout_ms > 0) {
+    c->read_timeout_ms = timeout_ms;
+    c->write_timeout_ms = timeout_ms;
+  }
   return (void *)c;
 }
 
@@ -647,7 +665,8 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
     return -1;
   }
   SSL_set_fd(ssl, c->fd);
-  int hs_rc = ssl_handshake_with_deadline(ssl, c->fd, 1, 30000);
+  int64_t hs_timeout_ms = ssl_sock_timeout_ms(c->fd);
+  int hs_rc = ssl_handshake_with_deadline(ssl, c->fd, 1, hs_timeout_ms);
   if (hs_rc != 1) {
     if (errno == ETIMEDOUT) {
       set_err("TLS server STARTTLS handshake timed out");
@@ -679,9 +698,28 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
   avant_pin((void *)data);
   avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->write_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = ssl_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
+  int first_iter = 1;
   size_t sent = 0;
   int failed = 0;
   while (sent < n) {
+    if (!first_iter && has_deadline) {
+      int64_t rem = ssl_remaining_ms(&deadline);
+      if (rem <= 0) {
+        set_err(strerror(ETIMEDOUT));
+        failed = 1;
+        break;
+      }
+      ssl_set_timeout_opt(c->fd, SO_SNDTIMEO, rem);
+      timeout_adjusted = 1;
+    }
+    first_iter = 0;
     ssize_t w;
     if (c->is_tls) {
       int chunk = (n - sent > 65536) ? 65536 : (int)(n - sent);
@@ -716,6 +754,9 @@ int64_t avant_ssl_write_bytes(void *conn_ptr, const char *data) {
     }
     sent += (size_t)w;
   }
+  if (timeout_adjusted) {
+    ssl_set_timeout_opt(c->fd, SO_SNDTIMEO, orig_timeout);
+  }
   avant_gc_native_end();
   avant_task_run_take();
   avant_unpin((void *)data);
@@ -749,6 +790,13 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
   }
   avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->read_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = ssl_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
   ssize_t got = 0;
   if (c->is_tls) {
     for (;;) {
@@ -761,6 +809,16 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
       int err = SSL_get_error(c->ssl, (int)got);
       if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
            err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+        if (has_deadline) {
+          int64_t rem = ssl_remaining_ms(&deadline);
+          if (rem <= 0) {
+            set_err(strerror(ETIMEDOUT));
+            g_ssl_status = -1;
+            break;
+          }
+          ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+          timeout_adjusted = 1;
+        }
         continue;
       }
       if (err == SSL_ERROR_ZERO_RETURN) {
@@ -776,13 +834,29 @@ char *avant_ssl_read_bytes(void *conn_ptr, int64_t max_n) {
       break;
     }
   } else {
-    do {
+    for (;;) {
       got = recv(c->fd, buf, want, 0);
-    } while (got < 0 && errno == EINTR);
+      if (got < 0 && errno == EINTR) {
+        if (has_deadline) {
+          int64_t rem = ssl_remaining_ms(&deadline);
+          if (rem <= 0) {
+            errno = ETIMEDOUT;
+            break;
+          }
+          ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+          timeout_adjusted = 1;
+        }
+        continue;
+      }
+      break;
+    }
     if (got < 0) {
       set_err(strerror(errno));
       g_ssl_status = -1;
     }
+  }
+  if (timeout_adjusted) {
+    ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, orig_timeout);
   }
   avant_gc_native_end();
   avant_task_run_take();
@@ -828,6 +902,13 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
   avant_pin(dst);
   avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->read_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = ssl_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
   ssize_t got = 0;
   if (c->is_tls) {
     for (;;) {
@@ -840,6 +921,16 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
       int err = SSL_get_error(c->ssl, (int)got);
       if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ ||
            err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+        if (has_deadline) {
+          int64_t rem = ssl_remaining_ms(&deadline);
+          if (rem <= 0) {
+            set_err(strerror(ETIMEDOUT));
+            g_ssl_status = -1;
+            break;
+          }
+          ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+          timeout_adjusted = 1;
+        }
         continue;
       }
       if (err == SSL_ERROR_ZERO_RETURN) {
@@ -855,13 +946,29 @@ int64_t avant_ssl_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
       break;
     }
   } else {
-    do {
+    for (;;) {
       got = recv(c->fd, dst + cur, want, 0);
-    } while (got < 0 && errno == EINTR);
+      if (got < 0 && errno == EINTR) {
+        if (has_deadline) {
+          int64_t rem = ssl_remaining_ms(&deadline);
+          if (rem <= 0) {
+            errno = ETIMEDOUT;
+            break;
+          }
+          ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+          timeout_adjusted = 1;
+        }
+        continue;
+      }
+      break;
+    }
     if (got < 0) {
       set_err(strerror(errno));
       g_ssl_status = -1;
     }
+  }
+  if (timeout_adjusted) {
+    ssl_set_timeout_opt(c->fd, SO_RCVTIMEO, orig_timeout);
   }
   avant_gc_native_end();
   avant_task_run_take();
@@ -900,6 +1007,7 @@ int32_t avant_ssl_set_timeouts(void *conn_ptr, int32_t read_ms, int32_t write_ms
       set_err(strerror(errno));
       return -1;
     }
+    c->read_timeout_ms = read_ms;
   }
   if (write_ms >= 0) {
     struct timeval tv;
@@ -909,6 +1017,7 @@ int32_t avant_ssl_set_timeouts(void *conn_ptr, int32_t read_ms, int32_t write_ms
       set_err(strerror(errno));
       return -1;
     }
+    c->write_timeout_ms = write_ms;
   }
   return 0;
 }

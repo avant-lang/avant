@@ -131,6 +131,15 @@ pub fn (checker_self: Checker) emit_name_taken(emit: String): Bool {
 }
 
 pub fn (checker_self: Checker) assign_emit_names {
+  used = Set(String).new()
+  for inst in checker_self.instances {
+    if inst.emit_name.size > 0 {
+      used.add(inst.emit_name)
+    }
+  }
+  if checker_self.functions.size > 0 && !checker_self.functions[0].node.generic && checker_self.functions[0].node.emit_name.size > 0 {
+    used.add(checker_self.functions[0].node.emit_name)
+  }
   for i in 1..checker_self.functions.size {
     sig = checker_self.functions[i]
     if !sig.node.generic {
@@ -226,11 +235,16 @@ pub fn (checker_self: Checker) assign_emit_names {
       if sig.node.vis && sig.node.mod_name.size > 0 && checker_self.pub_twin_elsewhere(sig) {
         base = "${sig.node.mod_name}__${name}"
       }
-      if g <= 1 {
-        sig.node.emit_name = base
-      } else {
-        sig.node.emit_name = sig_mangle(base, sig.params)
+      cand = if g <= 1 { base } else { sig_mangle(base, sig.params) }
+      if used.has(cand) {
+        en = 1
+        while used.has("${cand}__e${en}") {
+          en += 1
+        }
+        cand = "${cand}__e${en}"
       }
+      used.add(cand)
+      sig.node.emit_name = cand
     }
   }
   for sig in checker_self.methods {
@@ -258,11 +272,16 @@ pub fn (checker_self: Checker) assign_emit_names {
       shown = checker_self.container_emit_owner(sig, shown)
       sanitized = emit_op_name(name)
       mbase = checker_self.method_emit_base(sig, "${shown}__${sanitized}")
-      if n <= 1 {
-        sig.node.emit_name = mbase
-      } else {
-        sig.node.emit_name = sig_mangle(mbase, sig.params)
+      cand = if n <= 1 { mbase } else { sig_mangle(mbase, sig.params) }
+      if used.has(cand) {
+        en = 1
+        while used.has("${cand}__e${en}") {
+          en += 1
+        }
+        cand = "${cand}__e${en}"
       }
+      used.add(cand)
+      sig.node.emit_name = cand
     }
   }
 }
@@ -541,6 +560,9 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
           } else if mty.is_opaque() || mty.is_clayout() {
             checker_self.fail(cfun.params[k].loc, "C callback parameter cannot be ${mty.show()} by value")
             return
+          } else if mty.is_struct() {
+            checker_self.fail(cfun.params[k].loc, "a C callback cannot take or return a struct by value; pass Ptr(${mty.show()}) instead")
+            return
           } else if !checker_self.fun_union_ok(mty, cfun.params[k].loc) {
             return
           }
@@ -551,6 +573,9 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
             bad = true
           } else if r.is_opaque() || r.is_clayout() {
             checker_self.fail(cfun.params[k].loc, "C callback return cannot be ${r.show()} by value")
+            return
+          } else if r.is_struct() {
+            checker_self.fail(cfun.params[k].loc, "a C callback cannot take or return a struct by value; pass Ptr(${r.show()}) instead")
             return
           } else if !checker_self.fun_union_ok(r, cfun.params[k].loc) {
             return
@@ -907,7 +932,7 @@ pub fn (checker_self: Checker) ptr_method_ok(ty: Ty): Bool {
 
 pub fn (checker_self: Checker) method_owner_name(ty: Ty): String {
   if ty.is_ptr() {
-    return mangle_ty(ty)
+    return canon_ty_key(ty)
   }
   ty.name
 }
@@ -1279,7 +1304,7 @@ pub fn (checker_self: Checker) container_emit_owner(sig: FuncSig, shown: String)
       return mangle_ty(checker_self.recv_ty_of(sig.node))
     }
   }
-  shown
+  sanitize_emit_owner(shown)
 }
 
 pub fn (checker_self: Checker) method_emit_base(sig: FuncSig, base: String): String {
@@ -1316,15 +1341,9 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
     if !other.node.generic && other.owner == owner && other.node.owner_mod == sig.node.owner_mod && other.name == name {
       obase = checker_self.method_emit_base(other, "${checker_self.container_emit_owner(other, shown)}__${sanitized}")
       cand = if n <= 1 { obase } else { sig_mangle(obase, other.params) }
-      // Avoid colliding with a non-generic top-level function of the same emit_name.
-      clash = false
-      for fn_s in checker_self.functions {
-        if !fn_s.node.generic && fn_s.node.emit_name == cand {
-          clash = true
-          break
-        }
-      }
-      if clash {
+      // Avoid colliding with any existing function, method, or instance emit_name.
+      other.node.emit_name = ""
+      if checker_self.emit_name_taken(cand) {
         mn = 1
         while checker_self.emit_name_taken("${cand}__m${mn}") {
           mn += 1

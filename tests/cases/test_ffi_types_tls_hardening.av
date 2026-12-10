@@ -1,0 +1,704 @@
+// Regression tests covering derived union equality key isolation, C pointer
+// scalar-width generic unification, module const struct mutation via methods
+// and operators, copy-parameter struct mutation via paren-less calls and
+// overloaded operators, macro hygiene in for..by step expressions, by-value
+// struct rejection in C callback signatures, C callback trap barrier placement
+// before parameter marshaling, non-optional Bytes NULL traps at FFI boundaries,
+// nested spawn task-box isolation, MIR cunion layout naming, disambiguated
+// user-keyed Hash helper symbols, Ptr(C.Struct) vs nominal Ptr_Struct method
+// owners, non-generic overload and container method emit-name collisions,
+// server STARTTLS caller socket timeout honoring, single end-to-end TLS/HTTPS
+// deadlines, duplicate WebSocket upgrade header rejection, RFC 6455 WSS
+// control frame handling under small max_frame limits, bindgen trailing
+// forward declarations and duplicate prototype deduplication, interface
+// pointer scalar-width signature checking, generic Ptr(T) C-scalar width
+// preservation, non-optional heap reference NULL traps at FFI boundaries,
+// C layout function-pointer field read rejection, and nested struct field /
+// implicit to_s mutation rejection on copy-only loop variables.
+
+import std.testing
+import std.fs
+import std.http
+import std.net
+import std.process
+import std.sync
+import std.time
+import std.tls
+
+const step_two = 2
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn build_masked_ws_frame(opcode: Int, payload: Bytes): Bytes {
+  // Masked RFC 6455 frame with FIN=1 and payload length <= 125.
+  b = Buf.new()
+  b.push_byte(0x80 | opcode)
+  b.push_byte(0x80 | payload.size)
+  m0 = 0x11
+  m1 = 0x22
+  m2 = 0x33
+  m3 = 0x44
+  b.push_byte(m0)
+  b.push_byte(m1)
+  b.push_byte(m2)
+  b.push_byte(m3)
+  for i in 0..payload.size {
+    k = i % 4
+    mask = if k == 0 {
+      m0
+    } else if k == 1 {
+      m1
+    } else if k == 2 {
+      m2
+    } else {
+      m3
+    }
+    b.push_byte(payload[i].to_i() ^ mask)
+  }
+  b.to_bytes()
+}
+
+fn count_occurrences(haystack: String, needle: String): Int {
+  if needle.size == 0 || needle.size > haystack.size {
+    return 0
+  }
+  count = 0
+  i = 0
+  limit = haystack.size - needle.size
+  while i <= limit {
+    matched = true
+    for j in 0..needle.size {
+      if haystack[i + j] != needle[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      count += 1
+      i += needle.size
+    } else {
+      i += 1
+    }
+  }
+  count
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Derived union == injective key: Array(Int) vs nominal struct Array_Int
+  t.test("derived-union-equality-injective-key", () {
+    p = "${dir}/union_eq_key.av"
+    _ = fs.write(p, "struct Array_Int {\n  pub x: Int\n}\nfn main {\n  a: Array(Int) | String = [1]\n  b: Array(Int) | String = [1]\n  c: Array_Int | String = Array_Int { x: 1 }\n  d: Array_Int | String = Array_Int { x: 2 }\n  e: Array_Int | String = Array_Int { x: 1 }\n  puts(\"\${a == b}:\${c == d}:\${c == e}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "union == with Array(Int) and Array_Int compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "true:false:true", "union == evaluates accurately for both Array(Int) and Array_Int")
+    } else _ {
+      t.fail("failed to run derived union equality test")
+    }
+    nil
+  })
+
+  // 2. C pointer scalar width unification in generic calls
+  t.test("c-pointer-scalar-width-unification-rejected", () {
+    p1 = "${dir}/ptr_width_concrete.av"
+    _ = fs.write(p1, "lib C {\n  fun malloc(n: Int): Ptr(UInt8)\n}\nfn write_i64(p: Ptr(Int), x: T): T {\n  _ = p\n  x\n}\nfn main {\n  ptr_u8 = C.malloc(8)\n  _ = write_i64(ptr_u8, 1)\n}\n")
+    t.rejects(p1, "cannot infer")
+
+    p2 = "${dir}/ptr_width_same_t.av"
+    _ = fs.write(p2, "lib C {\n  fun calloc(n: Int, s: Int): Ptr(Int)\n  fun malloc(n: Int): Ptr(UInt8)\n}\nfn same_ptr(a: Ptr(T), b: Ptr(T)): Int {\n  _ = a\n  _ = b\n  1\n}\nfn main {\n  ptr_int = C.calloc(1, 8)\n  ptr_u8 = C.malloc(8)\n  _ = same_ptr(ptr_int, ptr_u8)\n}\n")
+    t.rejects(p2, "Ptr")
+
+    p3 = "${dir}/ptr_width_overload.av"
+    _ = fs.write(p3, "lib C {\n  fun malloc(n: Int): Ptr(UInt8)\n  fun free(p: Ptr(Void))\n}\nfn pick_ptr(p: Ptr(Int), x: T): Int {\n  _ = p\n  _ = x\n  1\n}\nfn pick_ptr(p: Ptr(UInt8), x: T): Int {\n  _ = p\n  _ = x\n  2\n}\nfn main {\n  p = C.malloc(8)\n  puts(\"\${pick_ptr(p, 1)}\")\n  C.free(p)\n}\n")
+    if res = process.output(compiler, ["run", p3]) {
+      t.check_eq(res.status, 0, "generic Ptr(Int) vs Ptr(UInt8) overloads disambiguate cleanly")
+      t.check_eq(res.stdout.strip(), "2", "generic Ptr(UInt8) overload is selected")
+    } else _ {
+      t.fail("failed to run generic pointer width overload test")
+    }
+    nil
+  })
+
+  // 3. Module const struct method and operator mutating held Array/Hash
+  t.test("const-struct-method-and-operator-mutating-held-collection-rejected", () {
+    p1 = "${dir}/const_struct_method_push.av"
+    _ = fs.write(p1, "struct Bag {\n  pub xs: Array(Int)\n  pub fn add(v: Int) {\n    self.xs.push(v)\n  }\n}\nconst bag = Bag { xs: [1, 2] }\nfn main {\n  bag.add(3)\n}\n")
+    t.rejects(p1, "never changes")
+
+    p2 = "${dir}/const_struct_op_push.av"
+    _ = fs.write(p2, "struct Bag {\n  pub xs: Array(Int)\n  pub fn +(v: Int): Int {\n    self.xs.push(v)\n    self.xs.size\n  }\n}\nconst bag = Bag { xs: [1, 2] }\nfn main {\n  _ = bag + 3\n}\n")
+    t.rejects(p2, "never changes")
+    nil
+  })
+
+  // 4. Copy-parameter struct mutation via paren-less ex_field and overloaded ex_binary
+  t.test("copy-loop-var-struct-mutation-parenless-and-operator-rejected", () {
+    p1 = "${dir}/copy_var_parenless.av"
+    _ = fs.write(p1, "struct Counter: Error {\n  pub x: Int\n  pub fn message: String {\n    self.x += 1\n    \"c\"\n  }\n}\nfn main {\n  h = [\"a\": Counter { x: 1 }]\n  for v in h.values() {\n    _ = v.message\n  }\n}\n")
+    t.rejects(p1, "this call changes a copy")
+
+    p2 = "${dir}/copy_var_binary_op.av"
+    _ = fs.write(p2, "struct Counter {\n  pub x: Int\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n}\nfn main {\n  h = [\"a\": Counter { x: 1 }]\n  for v in h.values() {\n    _ = v + 1\n  }\n}\n")
+    t.rejects(p2, "this call changes a copy")
+    nil
+  })
+
+  // 5. Macro hygiene collect_introduced on st_while with for..by constant step
+  t.test("macro-hygiene-for-by-step-expr", () {
+    tmp = 77
+    acc = [0]
+    quote {
+      for i in 0..(if true {
+        tmp = 4
+        tmp
+      } else {
+        0
+      }) by step_two {
+        acc[0] = acc[0] + i
+      }
+    }
+    t.check_eq(tmp, 77, "caller tmp binding preserved across quote for..by loop")
+    t.check_eq(acc[0], 2, "quote for..by loop summed 0 and 2")
+    nil
+  })
+
+  // 6. By-value struct rejected in C callback signature (param and return)
+  t.test("c-callback-by-value-struct-rejected", () {
+    p1 = "${dir}/cb_struct_param.av"
+    _ = fs.write(p1, "struct Pair {\n  pub a: Int32\n  pub b: Int32\n}\nlib C {\n  fun run_cb(cb: fn(Pair): Int32)\n}\nfn main {\n}\n")
+    t.rejects(p1, "struct by value")
+
+    p2 = "${dir}/cb_struct_ret.av"
+    _ = fs.write(p2, "struct Pair {\n  pub a: Int32\n  pub b: Int32\n}\nlib C {\n  fun run_cb(cb: fn(Int32): Pair)\n}\nfn main {\n}\n")
+    t.rejects(p2, "struct by value")
+    nil
+  })
+
+  // 7. C callback thunk enters avant_task_cb_enter before parameter marshaling
+  t.test("c-callback-null-param-aborts-instead-of-recovering-across-c-frames", () {
+    cb_c = "${dir}/cb_null_recover.c"
+    _ = fs.write(cb_c, "#include <stddef.h>\nvoid invoke_null_cb(void (*cb)(const char *)) { cb(NULL); }\n")
+    cb_av = "${dir}/cb_null_recover.av"
+    cb_bin = "${dir}/cb_null_recover.bin"
+    _ = fs.write(cb_av, "lib C {\n  fun invoke_null_cb(cb: fn(String))\n}\nfn on_str(s: String) {\n  puts(s)\n}\nfn main {\n  h = spawn {\n    C.invoke_null_cb(on_str)\n    1\n  }\n  if v = h.join() {\n    puts(\"joined:\${v}\")\n  } else e {\n    puts(\"recovered:\${e.what}\")\n  }\n}\n")
+    if cres = process.output(compiler, ["compile", cb_av, cb_bin, "--cc", cb_c]) {
+      t.check_eq(cres.status, 0, "spawned C callback NULL test compiles")
+      if rres = process.output(cb_bin, []) {
+        t.check(rres.status != 0, "NULL C callback parameter inside spawn aborts process")
+        t.check(!rres.stdout.contains("recovered"), "NULL C callback parameter does not siglongjmp across C frames into join else")
+      } else _ {
+        t.fail("failed to run spawned C callback NULL binary")
+      }
+    } else _ {
+      t.fail("failed to compile spawned C callback NULL test")
+    }
+    nil
+  })
+
+  // 8. Non-optional Bytes NULL traps at FFI boundaries (return, callback, struct field)
+  t.test("c-boundary-null-bytes-traps", () {
+    bytes_c = "${dir}/null_bytes.c"
+    _ = fs.write(bytes_c, "#include <stdint.h>\n#include <stddef.h>\nstruct BytesPair { const char *b; int32_t id; };\nconst char *ret_null_bytes(void) { return NULL; }\nvoid invoke_null_bytes_cb(void (*cb)(const char *)) { cb(NULL); }\nstruct BytesPair make_null_bytes_pair(void) { struct BytesPair p = { NULL, 1 }; return p; }\n")
+
+    // 8a: Direct C function returning NULL for non-optional Bytes
+    d_av = "${dir}/null_bytes_ret.av"
+    d_bin = "${dir}/null_bytes_ret.bin"
+    _ = fs.write(d_av, "lib C {\n  fun ret_null_bytes: Bytes\n}\nfn main {\n  b = C.ret_null_bytes()\n  puts(\"\${b.size}\")\n}\n")
+    if cres = process.output(compiler, ["compile", d_av, d_bin, "--cc", bytes_c]) {
+      t.check_eq(cres.status, 0, "NULL Bytes direct return test compiles")
+      if rres = process.output(d_bin, []) {
+        t.check(rres.status != 0, "NULL Bytes direct return exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL Bytes direct return reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL Bytes direct return binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL Bytes direct return test")
+    }
+
+    // 8b: C callback passing NULL to non-optional Bytes parameter
+    cb_av = "${dir}/null_bytes_cb.av"
+    cb_bin = "${dir}/null_bytes_cb.bin"
+    _ = fs.write(cb_av, "lib C {\n  fun invoke_null_bytes_cb(cb: fn(Bytes))\n}\nfn on_bytes(b: Bytes) {\n  puts(\"\${b.size}\")\n}\nfn main {\n  C.invoke_null_bytes_cb(on_bytes)\n}\n")
+    if cres = process.output(compiler, ["compile", cb_av, cb_bin, "--cc", bytes_c]) {
+      t.check_eq(cres.status, 0, "NULL Bytes callback param test compiles")
+      if rres = process.output(cb_bin, []) {
+        t.check(rres.status != 0, "NULL Bytes callback param exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL Bytes callback param reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL Bytes callback param binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL Bytes callback param test")
+    }
+
+    // 8c: C struct returning NULL in non-optional Bytes field
+    s_av = "${dir}/null_bytes_struct.av"
+    s_bin = "${dir}/null_bytes_struct.bin"
+    _ = fs.write(s_av, "struct BytesPair {\n  pub b: Bytes\n  pub id: Int32\n}\nlib C {\n  fun make_null_bytes_pair: BytesPair\n}\nfn main {\n  p = C.make_null_bytes_pair()\n  puts(\"\${p.b.size}\")\n}\n")
+    if cres = process.output(compiler, ["compile", s_av, s_bin, "--cc", bytes_c]) {
+      t.check_eq(cres.status, 0, "NULL Bytes struct field test compiles")
+      if rres = process.output(s_bin, []) {
+        t.check(rres.status != 0, "NULL Bytes struct field exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL Bytes struct field reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL Bytes struct field binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL Bytes struct field test")
+    }
+    nil
+  })
+
+  // 9. Nested spawn task-box isolation with shadowed variable name and different types
+  t.test("nested-spawn-task-boxes-isolation", () {
+    p = "${dir}/nested_spawn_shadow.av"
+    _ = fs.write(p, "fn main {\n  outer = spawn {\n    x = 42\n    inner = spawn {\n      out = \"\"\n      for x in [\"hello\"] {\n        f = () {\n          x\n        }\n        out = f()\n      }\n      out\n    }\n    s = inner.join() ?? \"err\"\n    \"\${x}:\${s}\"\n  }\n  puts(outer.join() ?? \"outer_err\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "nested spawn with shadowed closure capture compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "42:hello", "outer Int x and inner String x remain isolated")
+    } else _ {
+      t.fail("failed to run nested spawn isolation test")
+    }
+    nil
+  })
+
+  // 10. MIR cunion layout kind prints cunion instead of ?
+  t.test("mir-cunion-layout-name", () {
+    p = "${dir}/mir_cunion.av"
+    _ = fs.write(p, "lib C {\n  union U {\n    a: Int32\n    b: Float32\n  }\n  fun calloc(nmemb: Int, size: Int): Ptr(Void)\n}\nfn main {\n  raw = C.calloc(1, U.size)\n  up = raw.as(U)\n  up.a = 1\n  _ = up.a\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "avant dump succeeds on C union program")
+      t.check(res.stdout.contains("= cunion "), "MIR dump prints cunion layout kind")
+      t.check(!res.stdout.contains("= ? "), "MIR dump does not print unknown layout kind ?")
+    } else _ {
+      t.fail("failed to invoke avant dump for cunion test")
+    }
+    nil
+  })
+
+  // 11. Disambiguated user-keyed Hash helper symbols for Array_Int vs Array(Int)
+  t.test("hash-user-key-array-int-vs-array-of-int", () {
+    p = "${dir}/hash_key_disambig.av"
+    _ = fs.write(p, "struct Array_Int {\n  pub x: Int\n}\nstruct Key(T) {\n  pub id: Int\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n  }\n  pub fn equals(other: Key(T)): Bool {\n    self.id == other.id\n  }\n}\nfn main {\n  h1: Hash(Key(Array_Int), Int) = Hash(Key(Array_Int), Int).new()\n  k1: Key(Array_Int) = Key { id: 1 }\n  h1[k1] = 101\n  h2: Hash(Key(Array(Int)), Int) = Hash(Key(Array(Int)), Int).new()\n  k2: Key(Array(Int)) = Key { id: 2 }\n  h2[k2] = 202\n  a = h1.get(k1) ?? 0\n  b = h2.get(k2) ?? 0\n  puts(\"\${a},\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Hash(Key(Array_Int), Int) and Hash(Key(Array(Int)), Int) compile and run cleanly")
+      t.check_eq(res.stdout.strip(), "101,202", "both disambiguated user-keyed Hashes look up accurately")
+    } else _ {
+      t.fail("failed to run disambiguated Hash key test")
+    }
+    nil
+  })
+
+  // 12. Ptr(Foo) method owner does not collide with nominal class Ptr_Foo
+  t.test("ptr-c-struct-method-coexists-with-class-ptr-foo", () {
+    p = "${dir}/ptr_foo_coexist.av"
+    _ = fs.write(p, "class Ptr_Foo {\n  pub fn tag: Int {\n    1\n  }\n}\nlib C {\n  struct Foo {\n    x: Int32\n  }\n}\nfn (p: Ptr(Foo)) tag: Int {\n  _ = p\n  2\n}\nfn main {\n  a = Ptr_Foo.new()\n  puts(\"\${a.tag()}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "class Ptr_Foo and Ptr(Foo) method compile and run without collision")
+      t.check_eq(res.stdout.strip(), "1", "class Ptr_Foo.tag returns expected value")
+    } else _ {
+      t.fail("failed to run Ptr(Foo) vs class Ptr_Foo test")
+    }
+    nil
+  })
+
+  // 13. Non-generic overload and container method emit_name collision avoidance
+  t.test("non-generic-overload-and-container-method-emit-names", () {
+    p = "${dir}/overload_container_emit.av"
+    _ = fs.write(p, "struct Array_Int {\n  pub x: Int\n  pub fn tag_m: Int {\n    20\n  }\n}\nfn pick(x: Array(Int)): Int {\n  _ = x\n  1\n}\nfn pick(x: Array_Int): Int {\n  _ = x\n  2\n}\nfn (a: Array(Int)) tag_m: Int {\n  _ = a\n  10\n}\nfn main {\n  xs = [1, 2]\n  ai = Array_Int { x: 3 }\n  puts(\"\${pick(xs)},\${pick(ai)},\${xs.tag_m()},\${ai.tag_m()}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "overloads and container methods for Array(Int) and Array_Int compile and run cleanly")
+      t.check_eq(res.stdout.strip(), "1,2,10,20", "both overloads and both container methods dispatch accurately")
+    } else _ {
+      t.fail("failed to run overload and container method emit_name test")
+    }
+    nil
+  })
+
+  // Self-signed cert for TLS/STARTTLS/WSS tests below
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  has_cert = make_self_signed_cert(dir)
+  t.check(has_cert, "generated self-signed loopback cert")
+
+  // 14. Server STARTTLS honors caller-configured socket timeout
+  t.test("server-starttls-honors-caller-socket-timeout", () {
+    if !has_cert {
+      t.fail("missing self-signed cert")
+      return nil
+    }
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      done_ch = sync.Channel(Int).new(1)
+      cli = spawn {
+        if c = net.TcpConn.connect("127.0.0.1", port, 5000) {
+          // Stay silent until the server finishes timing out.
+          _ = done_ch.recv()
+          c.close()
+        }
+        0
+      }
+      if conn = lst.accept_plain() {
+        _ = conn.set_read_timeout(200)
+        _ = conn.set_write_timeout(200)
+        t0 = time.now()
+        timed_out = switch lst.upgrade_starttls(conn) {
+          case tls.TlsError { true }
+          else { false }
+        }
+        elapsed = time.now().diff_ms(t0)
+        conn.close()
+        t.check(timed_out, "upgrade_starttls fails against silent peer")
+        t.check(elapsed < 1500, "upgrade_starttls honors caller 200ms timeout (< 1500ms, got ${elapsed}ms)")
+      } else _ {
+        t.fail("tls.listen.accept_plain failed")
+      }
+      _ = done_ch.send(1)
+      _ = cli.join()
+      lst.close()
+    } else _ {
+      t.fail("tls.listen failed for STARTTLS timeout test")
+    }
+    nil
+  })
+
+  // 15. tls.https_request enforces single end-to-end timeout_ms deadline
+  t.test("https-request-single-end-to-end-deadline", () {
+    port_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if ln = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = port_ch.send(ln.port())
+        if conn = ln.accept(3000) {
+          time.sleep_ms(300)
+          _ = conn.set_read_timeout(1500)
+          _ = conn.read(64)
+          conn.close()
+        }
+        ln.close()
+      } else _ {
+        _ = port_ch.send(-1)
+      }
+      0
+    }
+    port = port_ch.recv() ?? -1
+    if port > 0 {
+      t0 = time.now()
+      failed = if _ = tls.https_request("GET", "https://127.0.0.1:${port}/", insecure: true, timeout_ms: 400) {
+        false
+      } else _ {
+        true
+      }
+      elapsed = time.now().diff_ms(t0)
+      _ = srv.join()
+      t.check(failed, "https_request fails against stalled TCP server")
+      t.check(elapsed < 1500, "https_request enforces single end-to-end deadline (< 1500ms, got ${elapsed}ms)")
+    } else {
+      _ = srv.join()
+      t.fail("TcpListener.listen failed for https_request deadline test")
+    }
+    nil
+  })
+
+  // 16. WS server upgrade rejects duplicate Sec-WebSocket-Key / Sec-WebSocket-Version
+  t.test("websocket-upgrade-rejects-duplicate-key-and-version-headers", () {
+    if srv = http.listen(0, "127.0.0.1") {
+      port = srv.port()
+      srv.websocket("/echo", (conn, msg) {
+        _ = conn.send_message(msg)
+      })
+      srv.get("/__stop", (req) {
+        _ = req
+        srv.close()
+        http.Response.text("bye")
+      })
+      out = sync.Channel(String).new(1)
+      cli = spawn {
+        r1 = "ERR"
+        if c1 = net.TcpConn.connect("127.0.0.1", port, 5000) {
+          _ = c1.set_read_timeout(2000)
+          req1 = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+          _ = c1.write(req1)
+          if resp1 = c1.read(4096) {
+            r1 = resp1.to_s()
+          }
+          c1.close()
+        }
+        r2 = "ERR"
+        if c2 = net.TcpConn.connect("127.0.0.1", port, 5000) {
+          _ = c2.set_read_timeout(2000)
+          req2 = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 8\r\n\r\n"
+          _ = c2.write(req2)
+          if resp2 = c2.read(4096) {
+            r2 = resp2.to_s()
+          }
+          c2.close()
+        }
+        _ = out.send("${r1}|||${r2}")
+        _ = http.get("http://127.0.0.1:${port}/__stop")
+        0
+      }
+      srv.serve()
+      _ = cli.join()
+      both = out.recv() ?? ""
+      parts = both.split("|||")
+      if parts.size == 2 {
+        t.check(parts[0].contains("HTTP/1.1 400") && !parts[0].contains(" 101 "), "duplicate Sec-WebSocket-Key rejected with HTTP/1.1 400")
+        t.check(parts[1].contains("HTTP/1.1 400") && !parts[1].contains(" 101 "), "duplicate Sec-WebSocket-Version rejected with HTTP/1.1 400")
+      } else {
+        t.fail("unexpected duplicate WS header test response")
+      }
+    } else _ {
+      t.fail("http.listen failed for duplicate WS header test")
+    }
+    nil
+  })
+
+  // 17. WSS recv_text accepts valid RFC 6455 control frame (<= 125 bytes) when max_frame < 125
+  t.test("wss-recv-text-accepts-control-frame-above-small-max-frame", () {
+    if !has_cert {
+      t.fail("missing self-signed cert")
+      return nil
+    }
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      pong_ch = sync.Channel(String).new(1)
+      cli = spawn {
+        pong_res = "ERR:connect"
+        if c = tls.connect("127.0.0.1", port, true, "", 5000) {
+          _ = c.set_read_timeout(2000)
+          hs = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+          _ = c.write_str(hs)
+          hdr = ""
+          while !hdr.contains("\r\n\r\n") {
+            if chunk = c.read(4096) {
+              if chunk.size == 0 {
+                break
+              }
+              hdr = "${hdr}${chunk.to_s()}"
+            } else _ {
+              break
+            }
+          }
+          if hdr.contains("101") {
+            ping_body = Buf.new()
+            for i in 0..64 {
+              ping_body.push_byte(65 + (i % 26))
+            }
+            _ = c.write(build_masked_ws_frame(0x09, ping_body.to_bytes()))
+            _ = c.write(build_masked_ws_frame(0x01, "ok".bytes))
+            if resp = c.read(128) {
+              if resp.size >= 2 && resp[0] == 0x8A && resp[1] == 64 {
+                pong_res = "pong:64"
+              } else {
+                pong_res = "unexpected:${resp.size}"
+              }
+            } else _ {
+              pong_res = "ERR:read"
+            }
+          } else {
+            pong_res = "ERR:handshake"
+          }
+          c.close()
+        }
+        _ = pong_ch.send(pong_res)
+        0
+      }
+      if sc = lst.accept() {
+        if sws = tls.accept_wss(sc) {
+          if msg = sws.recv_text(max_frame: 32) {
+            t.check_eq(msg, "ok", "WssConn.recv_text(max_frame: 32) handles 64-byte Ping and returns text frame")
+          } else e {
+            t.fail("WssConn.recv_text(max_frame: 32) failed on 64-byte Ping: ${e.msg}")
+          }
+          sws.close()
+        } else _ {
+          sc.close()
+          t.fail("tls.accept_wss failed")
+        }
+      } else _ {
+        t.fail("tls.listen.accept failed for WSS control frame test")
+      }
+      _ = cli.join()
+      t.check_eq(pong_ch.recv() ?? "", "pong:64", "WssConn replied with 64-byte Pong frame")
+      lst.close()
+    } else _ {
+      t.fail("tls.listen failed for WSS control frame test")
+    }
+    nil
+  })
+
+  // 18. Bindgen trailing forward declaration and duplicate prototype deduplication
+  t.test("bindgen-trailing-forward-decl-and-duplicate-prototype-dedup", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    // 18a: Struct definition followed by trailing forward declaration keeps struct layout
+    fwd_h = "${dir}/trailing_fwd.h"
+    _ = fs.write(fwd_h, "struct Foo { int x; };\nstruct Foo;\nvoid use_foo(struct Foo *p);\n")
+    if bres = process.output(bind_bin, ["fwd", fwd_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on struct with trailing forward declaration")
+      t.check(bres.stdout.contains("struct Foo") && bres.stdout.contains("x: Int32"), "avant-bind emits struct Foo layout despite trailing forward declaration")
+      fwd_av = "${dir}/trailing_fwd.av"
+      _ = fs.write(fwd_av, "${bres.stdout}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", fwd_av]) {
+        t.check_eq(chk.status, 0, "avant-bind trailing forward declaration output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on trailing forward declaration binding")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on trailing_fwd.h")
+    }
+
+    // 18b: Duplicate C function prototypes emit fun declaration exactly once
+    dup_h = "${dir}/dup_proto.h"
+    _ = fs.write(dup_h, "int dup_fn(int x);\nint dup_fn(int x);\n")
+    if dres = process.output(bind_bin, ["dup", dup_h]) {
+      t.check_eq(dres.status, 0, "avant-bind succeeds on duplicate function prototypes")
+      t.check_eq(count_occurrences(dres.stdout, "fun dup_fn"), 1, "avant-bind emits fun dup_fn exactly once")
+      dup_av = "${dir}/dup_proto.av"
+      _ = fs.write(dup_av, "${dres.stdout}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", dup_av]) {
+        t.check_eq(chk.status, 0, "avant-bind deduplicated prototype output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on deduplicated prototype binding")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on dup_proto.h")
+    }
+    nil
+  })
+
+  // 19. Interface witness with Ptr(Int) rejected for interface requiring Ptr(UInt8)
+  t.test("interface-ptr-scalar-width-mismatch-rejected", () {
+    p = "${dir}/iface_ptr_width.av"
+    _ = fs.write(p, "interface ByteSink {\n  fn write(p: Ptr(UInt8)): Int\n}\nstruct BadSink: ByteSink {\n  pub fn write(p: Ptr(Int)): Int {\n    _ = p\n    0\n  }\n}\nfn main {\n}\n")
+    t.rejects(p, "Ptr")
+    nil
+  })
+
+  // 20. Generic Ptr(T) instantiated at Ptr(UInt8) preserves 1-byte element width
+  t.test("generic-ptr-c-scalar-width-preserved", () {
+    p = "${dir}/generic_ptr_u8_width.av"
+    _ = fs.write(p, "lib C {\n  fun calloc(n: Int, s: Int): Ptr(UInt8)\n  fun free(p: Ptr(Void))\n}\nfn id(x: T): T {\n  x\n}\nfn main {\n  p = C.calloc(8, 1)\n  p[0] = 0x2a\n  p[1] = 0x7f\n  q = id(p)\n  puts(\"\${q[0]}\")\n  C.free(p)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic read_first(Ptr(UInt8)) compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "42", "generic read_first(Ptr(UInt8)) reads 1 byte (0x2a) rather than 8 bytes")
+    } else _ {
+      t.fail("failed to run generic Ptr(UInt8) width preservation test")
+    }
+    nil
+  })
+
+  // 21. Non-optional heap reference NULL traps at FFI boundaries (Array / Class return and callback)
+  t.test("c-boundary-null-nonopt-ref-traps", () {
+    ref_c = "${dir}/null_ref.c"
+    _ = fs.write(ref_c, "#include <stddef.h>\nvoid *ret_null_ref(void) { return NULL; }\nvoid invoke_null_ref_cb(void (*cb)(void *)) { cb(NULL); }\n")
+
+    // 21a: Direct C function returning NULL for non-optional Array(Int)
+    arr_av = "${dir}/null_array_ret.av"
+    arr_bin = "${dir}/null_array_ret.bin"
+    _ = fs.write(arr_av, "lib C {\n  fun ret_null_ref: Array(Int)\n}\nfn main {\n  xs = C.ret_null_ref()\n  puts(\"\${xs.size}\")\n}\n")
+    if cres = process.output(compiler, ["compile", arr_av, arr_bin, "--cc", ref_c]) {
+      t.check_eq(cres.status, 0, "NULL Array(Int) direct return test compiles")
+      if rres = process.output(arr_bin, []) {
+        t.check(rres.status != 0, "NULL Array(Int) direct return exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL Array(Int) direct return reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL Array(Int) direct return binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL Array(Int) direct return test")
+    }
+
+    // 21b: Direct C function returning NULL for non-optional Class
+    cls_av = "${dir}/null_class_ret.av"
+    cls_bin = "${dir}/null_class_ret.bin"
+    _ = fs.write(cls_av, "class Box {\n  pub x: Int\n}\nlib C {\n  fun ret_null_ref: Box\n}\nfn main {\n  b = C.ret_null_ref()\n  puts(\"\${b.x}\")\n}\n")
+    if cres = process.output(compiler, ["compile", cls_av, cls_bin, "--cc", ref_c]) {
+      t.check_eq(cres.status, 0, "NULL Class direct return test compiles")
+      if rres = process.output(cls_bin, []) {
+        t.check(rres.status != 0, "NULL Class direct return exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL Class direct return reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL Class direct return binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL Class direct return test")
+    }
+
+    // 21c: C callback passing NULL to non-optional Array(Int) parameter
+    cb_av = "${dir}/null_array_cb.av"
+    cb_bin = "${dir}/null_array_cb.bin"
+    _ = fs.write(cb_av, "lib C {\n  fun invoke_null_ref_cb(cb: fn(Array(Int)))\n}\nfn on_xs(xs: Array(Int)) {\n  puts(\"\${xs.size}\")\n}\nfn main {\n  C.invoke_null_ref_cb(on_xs)\n}\n")
+    if cres = process.output(compiler, ["compile", cb_av, cb_bin, "--cc", ref_c]) {
+      t.check_eq(cres.status, 0, "NULL Array(Int) callback param test compiles")
+      if rres = process.output(cb_bin, []) {
+        t.check(rres.status != 0, "NULL Array(Int) callback param exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL Array(Int) callback param reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL Array(Int) callback param binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL Array(Int) callback param test")
+    }
+    nil
+  })
+
+  // 22. Reading a fn(...) or (fn(...))? field from a C layout rejected cleanly
+  t.test("clayout-fn-field-read-rejected", () {
+    p1 = "${dir}/clayout_fn_read.av"
+    _ = fs.write(p1, "lib C {\n  struct Hooks {\n    cb: fn(Int32): Int32\n  }\n  fun calloc(n: Int, s: Int): Ptr(Void)\n}\nfn main {\n  p = C.calloc(1, Hooks.size).as(Hooks)\n  f = p.cb\n  _ = f\n}\n")
+    t.rejects(p1, "function-pointer")
+
+    p2 = "${dir}/clayout_opt_fn_read.av"
+    _ = fs.write(p2, "lib C {\n  struct Hooks {\n    cb: (fn(Int32): Int32)?\n  }\n  fun calloc(n: Int, s: Int): Ptr(Void)\n}\nfn main {\n  p = C.calloc(1, Hooks.size).as(Hooks)\n  f = p.cb\n  _ = f\n}\n")
+    t.rejects(p2, "function-pointer")
+    nil
+  })
+
+  // 23. Mutating method on nested struct field and mutating to_s via interpolation / puts on copy-only loop variable rejected
+  t.test("copy-loop-var-nested-field-and-to-s-mutation-rejected", () {
+    p1 = "${dir}/copy_var_nested_field_mut.av"
+    _ = fs.write(p1, "struct Inner {\n  pub x: Int\n  pub fn bump {\n    self.x += 1\n  }\n}\nstruct Outer {\n  pub inner: Inner\n}\nfn main {\n  h = [\"a\": Outer { inner: Inner { x: 1 } }]\n  for v in h.values() {\n    v.inner.bump()\n  }\n}\n")
+    t.rejects(p1, "this call changes a copy")
+
+    p2 = "${dir}/copy_var_interp_to_s_mut.av"
+    _ = fs.write(p2, "struct Counter {\n  pub x: Int\n  pub fn to_s: String {\n    self.x += 1\n    \"\${self.x}\"\n  }\n}\nfn main {\n  h = [\"a\": Counter { x: 1 }]\n  for v in h.values() {\n    _ = \"\${v}\"\n  }\n}\n")
+    t.rejects(p2, "this call changes a copy")
+
+    p3 = "${dir}/copy_var_puts_to_s_mut.av"
+    _ = fs.write(p3, "struct Counter {\n  pub x: Int\n  pub fn to_s: String {\n    self.x += 1\n    \"\${self.x}\"\n  }\n}\nfn main {\n  h = [\"a\": Counter { x: 1 }]\n  for v in h.values() {\n    puts(v)\n  }\n}\n")
+    t.rejects(p3, "this call changes a copy")
+    nil
+  })
+
+  t.finish()
+}

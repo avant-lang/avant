@@ -75,7 +75,7 @@ fn test_errors(c: Checks) {
     // A generic type that does not exist.
     // The lowering's L0001 guard, reached only by a C
     // callback that takes a struct by value (the SysV callback side of structs by value).
-    expect_err(c, compiler, stamp, "l0001-guard", "struct Pair {\n  a: Int\n  b: Int\n}\nlib c {\n  fun malloc(n: Int): Ptr(Void)\n  fun qsort(p: Ptr(Void), n: Int, s: Int, f: fn(Pair): Int)\n}\nfn pick(p: Pair): Int {\n  p.a\n}\nfn main {\n  c.qsort(c.malloc(8), 0, 8, pick)\n}\n", "error[L0001]: not yet supported by the llvm back end: a C callback with a value of type %")
+    expect_err(c, compiler, stamp, "l0001-guard", "struct Pair {\n  a: Int\n  b: Int\n}\nlib c {\n  fun malloc(n: Int): Ptr(Void)\n  fun qsort(p: Ptr(Void), n: Int, s: Int, f: fn(Pair): Int)\n}\nfn pick(p: Pair): Int {\n  p.a\n}\nfn main {\n  c.qsort(c.malloc(8), 0, 8, pick)\n}\n", "error[E4000]: a C callback cannot take or return a struct by value")
     // Three forms the lowering once refused as "not yet supported" are
     // refused by the checker first, or lowered before that point: the
     // lowering's lines are internal errors now, and none is reachable.

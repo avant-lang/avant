@@ -43,29 +43,30 @@ const str.15 = "name"
 const str.16 = "max_depth"
 const str.17 = "max_bytes"
 const str.18 = "max_entries"
-const str.19 = "jsonc.avant_json_text"
-const str.20 = ""
-const str.21 = "jsonc.avant_json_name"
-const str.22 = "json.JsonBuilder: root value already written"
-const str.23 = ","
-const str.24 = "json.JsonBuilder: value inside object requires a key"
-const str.25 = "{"
-const str.26 = "["
-const str.27 = "json.JsonBuilder.end: nothing open"
-const str.28 = "json.JsonBuilder.end: object key is missing its value"
-const str.29 = "}"
-const str.30 = "]"
-const str.31 = "json.JsonBuilder.key: not inside an object"
-const str.32 = "json.JsonBuilder.key: previous key is missing its value"
-const str.33 = ":"
-const str.34 = "json.JsonBuilder.to_s: "
-const str.35 = " containers still open"
-const str.36 = "null"
-const str.37 = "JsonKind"
-const str.38 = "json.encode: "
-const str.39 = " is not a JSON number; write null or a string for it"
-const str.40 = "true"
-const str.41 = "false"
+const str.19 = "jsonc.avant_json_take_pool"
+const str.20 = "jsonc.avant_json_text"
+const str.21 = ""
+const str.22 = "jsonc.avant_json_name"
+const str.23 = "json.JsonBuilder: root value already written"
+const str.24 = ","
+const str.25 = "json.JsonBuilder: value inside object requires a key"
+const str.26 = "{"
+const str.27 = "["
+const str.28 = "json.JsonBuilder.end: nothing open"
+const str.29 = "json.JsonBuilder.end: object key is missing its value"
+const str.30 = "}"
+const str.31 = "]"
+const str.32 = "json.JsonBuilder.key: not inside an object"
+const str.33 = "json.JsonBuilder.key: previous key is missing its value"
+const str.34 = ":"
+const str.35 = "json.JsonBuilder.to_s: "
+const str.36 = " containers still open"
+const str.37 = "null"
+const str.38 = "JsonKind"
+const str.39 = "json.encode: "
+const str.40 = " is not a JSON number; write null or a string for it"
+const str.41 = "true"
+const str.42 = "false"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -436,17 +437,18 @@ fn av.std.json/Json.parse(_1: ref str, _2: i64, _3: %(Nil|Int), _4: %(Nil|Int)) 
   let _14: ref %std.json.JsonError
   let _15: %(std.json.Json|std.json.JsonError)
   let _16: ref str
-  let _17 (pool): ref str slot
-  let _18: ptr
-  let _19: %std.json.Json
-  let _20: %(std.json.Json|std.json.JsonError)
+  let _17: bool
+  let _18 (pool): ref str slot
+  let _19: ptr
+  let _20: %std.json.Json
+  let _21: %(std.json.Json|std.json.JsonError)
 
 bb0:
   _5 = zero   @98:7
   _10 = zero   @98:7
-  _17 = zero   @98:7
+  _18 = zero   @98:7
   gc.enter   @98:7
-  gc.roots _1, _5, _10, _17   @98:7
+  gc.roots _1, _5, _10, _18   @98:7
   _5 = call avant_str_flat(copy _1) collects   @98:7
   _1 = zero   @98:7
   _6 = call av.std.json/parse_limit(const str.16, copy _2) collects   @99:40
@@ -470,11 +472,19 @@ bb1:
 
 bb2:
   _16 = call avant_json_take_pool() collects   @104:17
-  _17 = copy _16   @104:10
-  _18 = call avant_json_root(copy _10) collects   @105:23
-  _19 = struct %std.json.Json (copy _18, copy _17)   @105:5
-  _20 = union %(std.json.Json|std.json.JsonError) tag 0 (copy _19)   @105:5
-  _0 = copy _20   @105:5
+  _17 = eq copy _16, const ref str null   @104:17
+  branch copy _17, bb3, bb4   @104:17
+
+bb3:
+  call avant_trap_c_null(const str.19) nocollect   @104:17
+  unreachable   @104:17
+
+bb4:
+  _18 = copy _16   @104:10
+  _19 = call avant_json_root(copy _10) collects   @105:23
+  _20 = struct %std.json.Json (copy _19, copy _18)   @105:5
+  _21 = union %(std.json.Json|std.json.JsonError) tag 0 (copy _20)   @105:5
+  _0 = copy _21   @105:5
   gc.leave   @105:5
   return   @105:5
 }

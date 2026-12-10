@@ -1495,7 +1495,7 @@ static void ensure_pool(void) {
     return;
   }
   n = (long)avant_pool_size_fix();
-  pool_bound = n;
+  __atomic_store_n(&pool_bound, n, __ATOMIC_RELAXED);
   pool_limit = pool_thread_limit(n);
   pool_threads = n;
   pool_starting = n;
@@ -1515,7 +1515,7 @@ static void ensure_pool(void) {
         avant_trap_text(what);
       }
     }
-    pool_started = 1;
+    __atomic_store_n(&pool_started, 1, __ATOMIC_RELEASE);
     AVANT_CHAOS_POINT(2);
     pthread_mutex_unlock(&pool_mu);
     AVANT_CHAOS_POINT(15);

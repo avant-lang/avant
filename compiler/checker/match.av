@@ -23,7 +23,7 @@ pub fn (checker_self: Checker) subst_get(keys: Array(String), vals: Array(Ty), n
 
 pub fn (checker_self: Checker) subst_put(keys: Array(String), vals: Array(Ty), name: String, ty: Ty): Bool {
   if existing = checker_self.subst_get(keys, vals, name) {
-    return existing.same_as(ty)
+    return existing.c_scalar == ty.c_scalar && existing.same_as(ty)
   }
   keys.push(name)
   vals.push(ty)
@@ -60,6 +60,9 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
   if pattern.is_ptr() {
     if actual.is_ptr() {
       if pe = pattern.inner, ae = actual.inner {
+        if !pe.is_var() && pe.c_scalar != ae.c_scalar {
+          return false
+        }
         return checker_self.unify_ty(pe, ae, keys, vals)
       }
     }
@@ -301,7 +304,7 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
     if !checker_self.unify_ty(pat, act, keys, vals) {
       return nil
     }
-  } else if pat.origin == act.origin {
+  } else if pat.kind == act.kind && !(pat.mod_name.size > 0 && act.mod_name.size > 0 && pat.mod_name != act.mod_name) && pat.origin == act.origin {
     if pat.ty_args.size == act.ty_args.size {
       for i, ty_arg in pat.ty_args {
         if !checker_self.unify_ty(ty_arg, act.ty_args[i], keys, vals) {
@@ -834,7 +837,7 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
     buf.push_str(mod_emit_prefix(sig.node.owner_mod))
     buf.push_str("__")
   }
-  buf.push_str(sig.owner)
+  buf.push_str(sanitize_emit_owner(sig.owner))
   buf.push_str("__")
   buf.push_str(emit_op_name(sig.name))
   i = 0

@@ -703,18 +703,45 @@ pub fn (checker_self: Checker) refuse_walk_change(expr: Expr, recv: Expr): Bool 
 // the for variables): noted, refused once every method is checked when
 // it changes its receiver.
 pub fn (checker_self: Checker) note_copy_call(expr: Expr, recv: Expr) {
-  if checker_self.walk.for_names.size == 0 || recv.kind != ex_name {
+  if checker_self.walk.for_names.size == 0 || expr.resolved.size == 0 {
     return
   }
-  k = checker_self.for_var_kind(recv.ident)
+  rt = recv.ty ?? return
+  if !rt.is_struct() {
+    return
+  }
+  cur = recv
+  while true {
+    if cur.kind == ex_field && !cur.method_call {
+      o = cur.object ?? return
+      ot = o.ty ?? return
+      if !ot.is_struct() {
+        return
+      }
+      cur = o
+      continue
+    }
+    if cur.kind == ex_index {
+      l = cur.left ?? return
+      lt = l.ty ?? return
+      if !lt.is_carray() {
+        return
+      }
+      cur = l
+      continue
+    }
+    break
+  }
+  if cur.kind != ex_name {
+    return
+  }
+  k = checker_self.for_var_kind(cur.ident)
   if k < 7 {
     return
   }
-  if rt = recv.ty, rt.is_struct(), expr.resolved.size > 0 {
-    checker_self.walk.copy_calls.push(expr)
-    checker_self.walk.copy_call_names.push(recv.ident)
-    checker_self.walk.copy_call_kinds.push(k)
-  }
+  checker_self.walk.copy_calls.push(expr)
+  checker_self.walk.copy_call_names.push(cur.ident)
+  checker_self.walk.copy_call_kinds.push(k)
 }
 
 pub fn (checker_self: Checker) check_copy_calls {
@@ -730,7 +757,7 @@ pub fn (checker_self: Checker) check_copy_calls {
   }
   for i, e in checker_self.walk.copy_calls {
     if rw.writes(e.resolved) {
-      name = if e.kind == ex_field { e.ident } else { e.callee }
+      name = if e.kind == ex_field { e.ident } else if e.kind == ex_binary { fn_op_name(e.op) } else { e.callee }
       checker_self.fail(e.loc, "this call changes a copy: ${name} changes its receiver, and ${copy_param_what(checker_self.walk.copy_call_names[i], checker_self.walk.copy_call_kinds[i])}")
       return
     }

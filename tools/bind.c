@@ -419,6 +419,9 @@ struct Bind {
   int nrecs;
   EnumInfo *enums;
   int nenums;
+  char **emitted_funs;
+  int nemitted_funs;
+  int cap_emitted_funs;
 };
 
 typedef struct {
@@ -516,7 +519,7 @@ static void note_struct(Bind *b, CXCursor cursor) {
   }
   clang_disposeString(spelling);
   sz = clang_Type_getSizeOf(clang_getCursorType(cursor));
-  if (sz >= 0) {
+  if (clang_isCursorDefinition(cursor) && sz >= 0) {
     rec->decl = cursor;
     rec->complete = 1;
   }
@@ -1518,6 +1521,37 @@ static int record_by_value(Emit *e, CXType t) {
   return 1;
 }
 
+static int fun_already_emitted(Bind *b, const char *name) {
+  for (int i = 0; i < b->nemitted_funs; i++) {
+    if (strcmp(b->emitted_funs[i], name) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int mark_fun_emitted(Bind *b, const char *name) {
+  if (b->nemitted_funs >= b->cap_emitted_funs) {
+    int ncap = b->cap_emitted_funs ? b->cap_emitted_funs * 2 : 64;
+    char **next = realloc(b->emitted_funs, (size_t)ncap * sizeof(char *));
+    if (!next) {
+      fail(b->e, "out of memory");
+      return 0;
+    }
+    b->emitted_funs = next;
+    b->cap_emitted_funs = ncap;
+  }
+  size_t len = strlen(name) + 1;
+  char *copy = malloc(len);
+  if (!copy) {
+    fail(b->e, "out of memory");
+    return 0;
+  }
+  memcpy(copy, name, len);
+  b->emitted_funs[b->nemitted_funs++] = copy;
+  return 1;
+}
+
 static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
   (void)parent;
   Emit *e = (Emit *)data;
@@ -1534,6 +1568,19 @@ static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientD
   if (link == CXLinkage_Internal) {
     return CXChildVisit_Continue;
   }
+  CXString spelling = clang_getCursorSpelling(cursor);
+  const char *name = clang_getCString(spelling);
+  if (name && name[0]) {
+    if (fun_already_emitted(e->bind, name)) {
+      clang_disposeString(spelling);
+      return CXChildVisit_Continue;
+    }
+    if (!mark_fun_emitted(e->bind, name)) {
+      clang_disposeString(spelling);
+      return CXChildVisit_Break;
+    }
+  }
+  clang_disposeString(spelling);
   emit_fun(e, cursor);
   return CXChildVisit_Continue;
 }
@@ -1658,6 +1705,10 @@ int main(int argc, char **argv) {
   clang_visitChildren(clang_getTranslationUnitCursor(tu), visit, &e);
   printf("}\n");
   emit_consts(bind);
+  for (i = 0; i < bind->nemitted_funs; i++) {
+    free(bind->emitted_funs[i]);
+  }
+  free(bind->emitted_funs);
   free(bind->recs);
   free(bind->enums);
   free(bind);

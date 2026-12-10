@@ -37,6 +37,7 @@ import typed_ir
 import checker.names
 import checker
 import checker.match
+import checker.places
 
 // Why the struct key (or a field of one, named by path) cannot be a
 // Hash key, or "". A struct key's hash is derived from its fields the
@@ -786,13 +787,13 @@ pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
 }
 
 pub fn union_eq_key(ty: Ty): String {
-  raw = "${ty.mod_name}_${mangle_ty(ty)}"
+  raw = canon_ty_key(ty)
   b = Buf.new()
   for c in raw.bytes {
-    if c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
       b.push_byte(c)
     } else {
-      b.push_str("_")
+      b.push_str("_${c}_")
     }
   }
   b.to_s()
@@ -944,6 +945,9 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
         checker_self.fail(r.loc, "${left.show()}.${opname} takes ${sig.params[0].show()}, got ${got.show()}")
       }
       expr.resolved = sig.node.emit_name
+      if recv = binary_op_receiver(expr) {
+        checker_self.note_copy_call(expr, recv)
+      }
       return sig.ret
     }
     return checker_self.t_int()
@@ -977,6 +981,9 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
       if op == tk_not_eq {
         expr.op_form = op_not
       }
+      if recv = binary_op_receiver(expr) {
+        checker_self.note_copy_call(expr, recv)
+      }
     }
     return checker_self.t_bool()
   }
@@ -995,6 +1002,9 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
       case tk_greater_eq {
         expr.op_form = op_not
       }
+    }
+    if recv = binary_op_receiver(expr) {
+      checker_self.note_copy_call(expr, recv)
     }
   }
   checker_self.t_bool()

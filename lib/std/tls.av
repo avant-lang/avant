@@ -236,11 +236,41 @@ pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | Tls
   last_err("could not connect to ${host}:${port}")
 }
 
-pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): Conn | TlsError {
-  conn = connect_tcp(host, port, timeout_ms)?
+fn connect_with_deadline(host: String, port: Int, insecure: Bool, ca_file: String, deadline: Int): Conn | TlsError {
+  tcp_timeout = 0
+  if deadline > 0 {
+    rem = deadline - now_ms()
+    if rem <= 0 {
+      return TlsError { msg: "TLS connect timed out" }
+    }
+    tcp_timeout = rem
+  }
+  conn = connect_tcp(host, port, tcp_timeout)?
+  if deadline > 0 {
+    rem = deadline - now_ms()
+    if rem <= 0 {
+      conn.close()
+      return TlsError { msg: "TLS handshake timed out" }
+    }
+    _ = conn.set_read_timeout(rem)
+    _ = conn.set_write_timeout(rem)
+  }
   conn.starttls(host, insecure, ca_file) else err {
     conn.close()
     return err
+  }
+  conn
+}
+
+pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): Conn | TlsError {
+  if timeout_ms < 0 {
+    return TlsError { msg: "timeout must be >= 0" }
+  }
+  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  conn = connect_with_deadline(host, port, insecure, ca_file, deadline)?
+  if timeout_ms > 0 {
+    _ = conn.set_read_timeout(timeout_ms)
+    _ = conn.set_write_timeout(timeout_ms)
   }
   conn
 }
@@ -779,13 +809,20 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       return TlsError { msg: "invalid HTTP header: ${k}" }
     }
   }
+  if timeout_ms < 0 {
+    return TlsError { msg: "timeout must be >= 0" }
+  }
   u = parse_url(url, 443, "https://")?
-  conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
-  defer conn.close()
   deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
-  if timeout_ms > 0 {
-    _ = conn.set_read_timeout(timeout_ms)
-    _ = conn.set_write_timeout(timeout_ms)
+  conn = connect_with_deadline(u.host, u.port, insecure, ca_file, deadline)?
+  defer conn.close()
+  if deadline > 0 {
+    rem = deadline - now_ms()
+    if rem <= 0 {
+      return TlsError { msg: "HTTPS request timed out" }
+    }
+    _ = conn.set_read_timeout(rem)
+    _ = conn.set_write_timeout(rem)
   }
   req = Buf.new()
   host_part = if u.host.contains(":") { "[${u.host}]" } else { u.host }
@@ -1028,6 +1065,9 @@ fn clamp_i32_ms(ms: Int): Int32 {
 }
 
 pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_body: Int = 4194304, timeout_ms: Int = 30000): Void | TlsError {
+  if timeout_ms < 0 {
+    return TlsError { msg: "timeout must be >= 0" }
+  }
   deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
   buf = Buf.new()
   hend = -1
@@ -1327,7 +1367,7 @@ pub class WssConn {
           return TlsError { msg: "invalid wss frame: non-minimal 64-bit payload length" }
         }
       }
-      if plen < 0 || plen > limit || (!is_control && plen > limit - frag_buf.size) {
+      if plen < 0 || (!is_control && (plen > limit || plen > limit - frag_buf.size)) {
         return TlsError { msg: "wss frame length ${plen} exceeds maximum (${limit})" }
       }
       m0 = 0
@@ -1444,20 +1484,32 @@ fn read_upgrade_headers(conn: Conn, deadline_ms: Int = 0): (String, Bytes) | Tls
 }
 
 pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): WssConn | TlsError {
+  if timeout_ms < 0 {
+    return TlsError { msg: "timeout must be >= 0" }
+  }
   u = parse_url(url, 443, "wss://")?
-  conn = connect(u.host, u.port, insecure, ca_file, timeout_ms)?
+  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+  conn = connect_with_deadline(u.host, u.port, insecure, ca_file, deadline)?
   key = random.bytes(16).to_base64()
   expected_accept = ssl_rt.avant_ssl_ws_accept_key(key)
   host_part = if u.host.contains(":") { "[${u.host}]" } else { u.host }
   host_hdr = if u.port == 443 { host_part } else { "${host_part}:${u.port}" }
   req = "GET ${u.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  if deadline > 0 {
+    rem = deadline - now_ms()
+    if rem <= 0 {
+      conn.close()
+      return TlsError { msg: "WSS handshake timed out" }
+    }
+    _ = conn.set_read_timeout(rem)
+    _ = conn.set_write_timeout(rem)
+  }
   if w_err = conn.write_str(req) {
     // ok
   } else e {
     conn.close()
     return e
   }
-  deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
   up_pair = read_upgrade_headers(conn, deadline) else e {
     conn.close()
     return e
@@ -1521,6 +1573,9 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
 }
 
 pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
+  if timeout_ms < 0 {
+    return TlsError { msg: "timeout must be >= 0" }
+  }
   deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
   req_str, extra = read_upgrade_headers(conn, deadline)?
   lines = req_str.split("\r\n")
@@ -1538,7 +1593,8 @@ pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
   }
   has_upgrade = false
   has_conn = false
-  has_ver = false
+  ws_ver = ""
+  ver_count = 0
   seen_host = false
   seen_cl = false
   client_key = ""
@@ -1576,8 +1632,9 @@ pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
         has_upgrade = true
       } else if k.eq_ignore_ascii_case("connection") && header_has_token(v, "upgrade") {
         has_conn = true
-      } else if k.eq_ignore_ascii_case("sec-websocket-version") && v == "13" {
-        has_ver = true
+      } else if k.eq_ignore_ascii_case("sec-websocket-version") {
+        ver_count += 1
+        ws_ver = v
       } else if k.eq_ignore_ascii_case("sec-websocket-key") {
         key_count += 1
         client_key = v
@@ -1586,7 +1643,7 @@ pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
       return TlsError { msg: "not a valid websocket upgrade request" }
     }
   }
-  if !seen_host || !has_upgrade || !has_conn || !has_ver || key_count != 1 || client_key.size == 0 {
+  if !seen_host || !has_upgrade || !has_conn || ver_count != 1 || ws_ver != "13" || key_count != 1 || client_key.size == 0 {
     return TlsError { msg: "not a valid websocket upgrade request" }
   }
   if dec_key = client_key.bytes.from_base64() {

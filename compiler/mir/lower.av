@@ -348,6 +348,10 @@ pub class MirLower {
   lw_std_base: String = ""
   lw_err: String = ""
   pub lw_fn_syms: Hash(String, String) = Hash(String, String).new()
+  // Key hash/eq helper symbols keyed by "${name}:${canon_ty_key(kt)}" so
+  // structurally distinct key types whose mangled names collide always
+  // resolve to their exact disambiguated symbol.
+  pub lw_key_syms: Hash(String, String) = Hash(String, String).new()
   // A constructor's resolved name (`ty_owned_symbol(t, "new")`) to its
   // class's index in lw_prog.classes (inline constructors).
   pub lw_ctor_cls: Hash(String, Int) = Hash(String, Int).new()
@@ -552,6 +556,9 @@ pub class MirLower {
         return
       }
       self.lw_fn_syms[f.emit_name] = sym
+      if (f.name == "__avant_key_hash" || f.name == "__avant_key_eq") && f.inst_args.size == 1 {
+        self.lw_key_syms["${f.name}:${canon_ty_key(f.inst_args[0])}"] = sym
+      }
     }
     self.note_ctor_symbols()
     // Lambda symbols, then the box and environment maps in the old back

@@ -2889,6 +2889,7 @@ pub class Checker {
       fa.method_call = true
       fa.resolved = sig.node.emit_name
       fa.ty = sig.ret
+      note_copy_call(fa, inner)
       return fa
     }
     nil
@@ -2910,6 +2911,7 @@ pub class Checker {
       fa.method_call = true
       fa.resolved = sig.node.emit_name
       fa.ty = sig.ret
+      note_copy_call(fa, inner)
       return fa
     }
     nil
@@ -3446,6 +3448,7 @@ pub class Checker {
             }
             expr.method_call = true
             expr.resolved = sig.node.emit_name
+            note_copy_call(expr, obj)
             return sig.ret
           }
           return t_int()
@@ -3696,6 +3699,13 @@ pub class Checker {
     true
   }
 
+  pub fn is_assign_target(expr: Expr): Bool {
+    if t = self.ctx.target_expr, t.loc.line() == expr.loc.line() && t.loc.column() == expr.loc.column() && t.loc.path == expr.loc.path {
+      return true
+    }
+    false
+  }
+
   pub fn check_ptr_member(expr: Expr, object: Ty): Ty {
     owner = method_owner_name(object)
     pointee = if inner = object.inner { inner } else { object }
@@ -3706,6 +3716,10 @@ pub class Checker {
             fail(expr.loc, "${pointee.show()}.${expr.ident} is both a field and a method: rename one")
             return ty_c_view(field_ty)
           }
+        }
+        if (field_ty.is_fn() || (field_ty.is_nilable() && ty_without_nil(field_ty).is_fn())) && !is_assign_target(expr) {
+          fail(expr.loc, "cannot read C function-pointer field ${pointee.show()}.${expr.ident} as a value; assign a callback or nil to it instead")
+          return t_int()
         }
         return ty_c_view(field_ty)
       }
@@ -3736,6 +3750,10 @@ pub class Checker {
 
   pub fn check_clayout_member(expr: Expr, object: Ty): Ty {
     if field_ty = object.field_named(expr.ident) {
+      if (field_ty.is_fn() || (field_ty.is_nilable() && ty_without_nil(field_ty).is_fn())) && !is_assign_target(expr) {
+        fail(expr.loc, "cannot read C function-pointer field ${object.show()}.${expr.ident} as a value; assign a callback or nil to it instead")
+        return t_int()
+      }
       return ty_c_view(field_ty)
     }
     fail(expr.loc, "no field ${expr.ident} on ${object.show()}")

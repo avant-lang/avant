@@ -326,6 +326,9 @@ pub fn ty_to_type_name(ty: Ty, loc: Location): TypeName {
     }
     return out
   }
+  if ty.c_scalar > 0 {
+    return TypeName.new(loc, c_scalar_name(ty.c_scalar))
+  }
   k = ty.kind
   if k == tyk_int {
     return TypeName.new(loc, "Int")
@@ -445,9 +448,31 @@ pub fn iface_key_of(mod_name: String, name: String, args: Array(Ty)): String {
   buf.to_s()
 }
 
+pub fn sanitize_emit_owner(owner: String): String {
+  clean = true
+  for c in owner.bytes {
+    if !(c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) {
+      clean = false
+      break
+    }
+  }
+  if clean {
+    return owner
+  }
+  b = Buf.new()
+  for c in owner.bytes {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+      b.push_byte(c)
+    } else {
+      b.push_str("_${c}_")
+    }
+  }
+  b.to_s()
+}
+
 pub fn impl_type_key(ty: Ty): String {
   if ty.is_ptr() {
-    return mangle_ty(ty)
+    return canon_ty_key(ty)
   }
   ty.name
 }
@@ -510,7 +535,7 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
   }
   if a.is_ptr() {
     if ae = a.inner, be = b.inner {
-      return ty_eq_sig(ae, be, ap, bp)
+      return ae.c_scalar == be.c_scalar && ty_eq_sig(ae, be, ap, bp)
     }
     return false
   }

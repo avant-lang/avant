@@ -623,7 +623,15 @@ pub fn mir_expr_try(e: Expr): Bool {
   }
   if k == ex_call && (e.callee == "spawn" || e.callee == "parallel") {
     if own = e.block {
-      return mir_opt_try(e.receiver)
+      if mir_opt_try(e.receiver) {
+        return true
+      }
+      for a in e.args {
+        if mir_expr_try(a) {
+          return true
+        }
+      }
+      return false
     }
   }
   if mir_opt_try(e.inner) || mir_opt_try(e.receiver) || mir_opt_try(e.left) || mir_opt_try(e.right) || mir_opt_try(e.object) || mir_opt_try(e.cond) || mir_opt_try(e.size_expr) {
@@ -724,6 +732,15 @@ pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(
       }
     }
     return
+  }
+  if e.kind == ex_call && (e.callee == "spawn" || e.callee == "parallel") {
+    if own = e.block {
+      lw.task_boxes_opt(e.receiver, names, tys)
+      for arg in e.args {
+        lw.task_boxes_expr(arg, names, tys)
+      }
+      return
+    }
   }
   lw.task_boxes_opt(e.inner, names, tys)
   lw.task_boxes_opt(e.receiver, names, tys)
