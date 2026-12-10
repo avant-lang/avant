@@ -1364,7 +1364,7 @@ pub class Checker {
       region_kills = self.facts.kill_cont.size
       saved_facts = self.facts.fact_var.size
       lw_loop_mark = self.facts.lam_written.size
-      cap_kill_assigned_in(stmt.body)
+      cap_kill_assigned_in_loop(stmt.cond, stmt.body)
       if cond = stmt.cond {
         ct = check_expr(cond)
         if !ct.is_bool() {
@@ -1390,7 +1390,7 @@ pub class Checker {
       if self.facts.lam_written.size > lw_loop_mark {
         sweep_proofs(stmt, self.facts.lam_written[lw_loop_mark..])
       }
-      cap_kill_assigned_in(stmt.body)
+      cap_kill_assigned_in_loop(stmt.cond, stmt.body)
       if stmt.for_kind == 2 && !self.has_err() {
         note_for_walk_proof(stmt)
       }
@@ -3799,6 +3799,11 @@ pub class Checker {
 
   pub fn check_index(expr: Expr): Ty {
     if arr = expr.left, ix = expr.right {
+      ix_assigned: Array(String) = []
+      cap_collect_assigned_expr(ix, ix_assigned)
+      for name in ix_assigned {
+        forget_facts(name)
+      }
       // `i + k` or `i - k` (k a literal) needs no overflow check of its
       // own where the index is bounds-checked: a wrapped sum is out of
       // bounds and that check stops it. A Hash key and a user `[]`'s

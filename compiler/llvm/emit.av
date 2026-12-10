@@ -209,7 +209,7 @@ fn ll_declarations(e: LlEmit, out: Buf) {
     if x = e.m.ext(name) {
       // A libm row called as its intrinsic (ll_call), and a bit operation
       // written as an instruction, need no declaration.
-      if ll_math_intrinsic(e.ts, x).size == 0 && !name.starts_with("avant_bits_") {
+      if ll_math_intrinsic(e.ts, x.name, x.sig).size == 0 && !name.starts_with("avant_bits_") {
         if ll_cabi_needed(e.ts, x.sig) {
           out.push_str(ll_cabi_declare(e.ts, name, x.sig))
         } else {
@@ -1018,7 +1018,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       ll_cabi_call(e, st, x.name, sig)
       return
     }
-    intr = ll_math_intrinsic(e.ts, x)
+    intr = ll_math_intrinsic(e.ts, x.name, sig)
     bits = if intr.size == 0 { ll_bits_op(e, x.name, st.args) } else { "" }
     if intr.size > 0 {
       // The libm row as its LLVM intrinsic (no errno, so LLVM may
@@ -1093,8 +1093,8 @@ fn ll_call(e: LlEmit, st: MStmt) {
 // the host's libm). They give the same bits as libm on every input (sqrt
 // of a negative or a NaN is a NaN either way; Avant never reads errno,
 // the one difference).
-fn ll_math_intrinsic(ts: MTypes, x: MExtern): String {
-  s = ts.sigs[x.sig]
+fn ll_math_intrinsic(ts: MTypes, n: String, sig: Int): String {
+  s = ts.sigs[sig]
   if s.params.size < 1 || s.params.size > 2 || s.ret != mt_f64 || s.varargs {
     return ""
   }
@@ -1103,7 +1103,6 @@ fn ll_math_intrinsic(ts: MTypes, x: MExtern): String {
       return ""
     }
   }
-  n = x.name
   if s.params.size == 2 {
     if n == "pow" || n == "atan2" || n == "copysign" {
       return "llvm.${n}.f64"

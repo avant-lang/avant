@@ -1462,6 +1462,11 @@ fn wp_operands_give(p: WalkProof, e: Expr): Bool {
       return true
     }
   }
+  for el in e.elems {
+    if wp_gives(p, el) {
+      return true
+    }
+  }
   for f in e.field_exprs {
     if wp_gives(p, f) {
       return true
@@ -1508,7 +1513,7 @@ fn wp_expr(p: WalkProof, e: Expr) {
       return
     }
   }
-  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || (k == ex_field && e.method_call)) {
+  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || k == ex_hash_lit || (k == ex_field && e.method_call)) {
     // A builtin, an index or an operator: it may run an element's ==,
     // hash, compare or to_s on what it is given.
     if r0 = e.receiver {
@@ -1730,7 +1735,7 @@ fn ws_expr(sc: WsScan, e: Expr) {
         sc.unknown = true
       }
     }
-    if k == ex_call && e.indirect {
+    if k == ex_call && (e.indirect || e.callee == "#gc.collect") {
       sc.unknown = true
     }
   }

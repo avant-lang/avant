@@ -2046,6 +2046,37 @@ pub fn (checker_self: Checker) body_ivar_inv_ok(body: Array(Stmt), ivar: String,
   true
 }
 
+pub fn (checker_self: Checker) cap_kill_assigned_in_loop(cond: Expr?, body: Array(Stmt)) {
+  names: Array(String) = []
+  cond_names: Array(String) = []
+  if c = cond {
+    checker_self.cap_collect_assigned_expr(c, cond_names)
+    for name in cond_names {
+      names.push(name)
+    }
+  }
+  for stmt in body {
+    checker_self.cap_collect_assigned_stmt(stmt, names)
+  }
+  keep_nn: Array(String) = []
+  for name in names {
+    if !cond_names.has(name) && checker_self.nn_has(name) && checker_self.body_ivar_inv_ok(body, name, names) {
+      keep_nn.push(name)
+    }
+  }
+  for name in names {
+    checker_self.kill_facts_for(name)
+    checker_self.cap_kill_guards(name)
+    checker_self.cap_remove(name)
+    if !keep_nn.has(name) {
+      checker_self.nn_remove(name)
+    }
+    checker_self.sv_remove_var(name)
+    checker_self.bv_remove_var(name)
+    checker_self.cs_remove_var(name)
+  }
+}
+
 pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
   names: Array(String) = []
   for stmt in body {
