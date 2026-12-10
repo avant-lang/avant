@@ -256,6 +256,60 @@ int32_t avant_array_is_deep_frozen(void *arr) {
   return (cap & 0x7fffffff) > holds ? 1 : 0;
 }
 
+static _Thread_local void **g_freeze_vis;
+static _Thread_local size_t g_freeze_vis_n;
+static _Thread_local size_t g_freeze_vis_cap;
+static pthread_once_t g_freeze_vis_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_freeze_vis_key;
+static int g_freeze_vis_keyed;
+
+static void freeze_vis_exit(void *p) {
+  (void)p;
+  free(g_freeze_vis);
+  g_freeze_vis = NULL;
+  g_freeze_vis_n = 0;
+  g_freeze_vis_cap = 0;
+}
+
+static void freeze_vis_key_make(void) {
+  g_freeze_vis_keyed = pthread_key_create(&g_freeze_vis_key, freeze_vis_exit) == 0;
+}
+
+int32_t avant_freeze_visit_enter(void *obj) {
+  if (!obj) {
+    return 1;
+  }
+  for (size_t i = 0; i < g_freeze_vis_n; i++) {
+    if (g_freeze_vis[i] == obj) {
+      return 1;
+    }
+  }
+  if (g_freeze_vis_n == g_freeze_vis_cap) {
+    size_t ncap = g_freeze_vis_cap ? g_freeze_vis_cap * 2 : 16;
+    void **np = (void **)realloc(g_freeze_vis, ncap * sizeof(void *));
+    if (!np) {
+      g_freeze_vis_n = 0;
+      avant_trap_text("out of memory in freeze visited stack");
+    }
+    if (!g_freeze_vis) {
+      (void)pthread_once(&g_freeze_vis_once, freeze_vis_key_make);
+      if (g_freeze_vis_keyed) {
+        (void)pthread_setspecific(g_freeze_vis_key, (void *)1);
+      }
+    }
+    g_freeze_vis = np;
+    g_freeze_vis_cap = ncap;
+  }
+  g_freeze_vis[g_freeze_vis_n++] = obj;
+  return 0;
+}
+
+void avant_freeze_visit_leave(void) {
+  if (g_freeze_vis_n > 0) {
+    g_freeze_vis_n--;
+  }
+}
+
 void avant_array_unhold(void **slot) {
   ArrHold *h;
   if (g_arr_hold_n <= 0 || g_arr_holds[g_arr_hold_n - 1].slot != slot || g_arr_holds[g_arr_hold_n - 1].walk) {

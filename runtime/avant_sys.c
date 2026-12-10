@@ -75,15 +75,25 @@ static pthread_key_t g_line_key;
 static int g_line_keyed;
 static int g_out_tty = -1;
 
-static void sys_line_exit(void *p) {
+static void cap_free(void);
+
+static void sys_tls_exit(void *p) {
   (void)p;
   free(g_line);
   g_line = NULL;
   g_line_cap = 0;
+  cap_free();
 }
 
 static void sys_line_key_make(void) {
-  g_line_keyed = pthread_key_create(&g_line_key, sys_line_exit) == 0;
+  g_line_keyed = pthread_key_create(&g_line_key, sys_tls_exit) == 0;
+}
+
+static void sys_tls_arm(void) {
+  (void)pthread_once(&g_line_once, sys_line_key_make);
+  if (g_line_keyed && !pthread_getspecific(g_line_key)) {
+    (void)pthread_setspecific(g_line_key, (void *)1);
+  }
 }
 
 /* gc-lint: holds nothing (the line is C memory until avant_io_dup). */
@@ -118,10 +128,7 @@ char *avant_sys_read_line(avant_int handle) {
     break;
   }
   if (!had_line && g_line != NULL) {
-    (void)pthread_once(&g_line_once, sys_line_key_make);
-    if (g_line_keyed) {
-      (void)pthread_setspecific(g_line_key, g_line);
-    }
+    sys_tls_arm();
   }
   e = n < 0 && ferror(f) ? (errno ? errno : EIO) : 0;
   avant_gc_native_end();
@@ -828,6 +835,9 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   for (i = 0; i < 2; i++) {
     g_cap[i] = bufs[i].p;
     g_cap_n[i] = bufs[i].n;
+  }
+  if (g_cap[0] || g_cap[1]) {
+    sys_tls_arm();
   }
   if (st == -1) {
     cap_free();

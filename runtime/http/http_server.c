@@ -489,6 +489,12 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     if (len == 0) {
       break;
     }
+    if (conn->body_total) {
+      if (len < conn->body_total) {
+        break;
+      }
+      conn->body_total = 0;
+    }
     st = http_head_parse(at, len, &req, &head);
     if (st != 0) {
       if (st != HTTP_HEAD_PARTIAL) {
@@ -532,6 +538,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       off = 0;
       ext = 0;
       in_len = 0;
+      conn->body_total = total;
       if (!conn->body_at) {
         /* The body takes its length from the server's budget while it
          * waits (a body that arrives with its head takes none). */

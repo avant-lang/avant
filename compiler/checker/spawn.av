@@ -1260,6 +1260,11 @@ pub fn holds_collection_seen(ty: Ty, seen: Set(String)): Bool {
     return false
   }
   if ty.is_union() {
+    if ty.name.size > 0 {
+      if !seen.add("U:${canon_ty_key(ty)}") {
+        return false
+      }
+    }
     for m in ty.members {
       if holds_collection_seen(m, seen) {
         return true
@@ -1517,6 +1522,11 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
     return true
   }
   if ty.is_union() {
+    if ty.name.size > 0 {
+      if !seen.add("U:${canon_ty_key(ty)}") {
+        return true
+      }
+    }
     for m in ty.members {
       if !checker_self.leaves_mutex_with_seen(m, seen) {
         return false
@@ -2045,7 +2055,7 @@ pub fn (checker_self: Checker) spawn_array_frozen(expr: Expr): Bool {
     return false
   }
   if ty = checker_self.frozen_lookup(root) {
-    return ty.is_array() || ty.is_hash()
+    return checker_self.ty_needs_share_freeze(ty)
   }
   false
 }
@@ -2302,7 +2312,7 @@ pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
     if v = stmt.value, v.kind == ex_call, v.callee == "spawn" {
       handle = if t = stmt.target, t.kind == ex_name { t.ident } else { "" }
       for i, cap_name in v.cap_names {
-        if v.cap_tys[i].is_array() || v.cap_tys[i].is_hash() {
+        if checker_self.ty_needs_share_freeze(v.cap_tys[i]) {
           checker_self.pending_handles.push(handle)
           checker_self.pending_arrays.push(cap_name)
         }
@@ -2312,7 +2322,7 @@ pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
   }
   if e = stmt.expr, e.kind == ex_call, e.callee == "spawn" {
     for i, cap_name in e.cap_names {
-      if e.cap_tys[i].is_array() || e.cap_tys[i].is_hash() {
+      if checker_self.ty_needs_share_freeze(e.cap_tys[i]) {
         checker_self.pending_handles.push("")
         checker_self.pending_arrays.push(cap_name)
       }

@@ -1435,6 +1435,11 @@ pub fn (checker_self: Checker) check_mutex_recover(arg: Expr, ty: Ty) {
 // would let the rebuild, which runs under this mutex's lock, wait on
 // another lock or a channel; nothing asks for it).
 pub fn (checker_self: Checker) recover_capture_ok(t: Ty): Bool {
+  seen = Set(String).new()
+  checker_self.recover_capture_ok_seen(t, seen)
+}
+
+pub fn (checker_self: Checker) recover_capture_ok_seen(t: Ty, seen: Set(String)): Bool {
   if checker_self.is_share_ty(t) {
     return false
   }
@@ -1442,16 +1447,24 @@ pub fn (checker_self: Checker) recover_capture_ok(t: Ty): Bool {
     return true
   }
   if t.is_union() {
+    if t.name.size > 0 {
+      if !seen.add("U:${canon_ty_key(t)}") {
+        return true
+      }
+    }
     for m in t.members {
-      if !checker_self.recover_capture_ok(m) {
+      if !checker_self.recover_capture_ok_seen(m, seen) {
         return false
       }
     }
     return true
   }
   if t.is_struct() {
+    if !seen.add("S:${canon_ty_key(t)}") {
+      return true
+    }
     for field in t.fields {
-      if !checker_self.recover_capture_ok(field.ty) {
+      if !checker_self.recover_capture_ok_seen(field.ty, seen) {
         return false
       }
     }
@@ -1713,6 +1726,7 @@ pub class ClassWalk {
   pub params: Set(String) = Set(String).new()
   // The methods of the checked types, by emit name.
   pub checked: Set(String) = Set(String).new()
+  pub ctor_ok: Set(String) = Set(String).new()
   pub changed: Bool = false
 
   pub fn root_of(name: String): Int {
@@ -2330,11 +2344,28 @@ pub fn (checker_self: Checker) cw_expr(w: ClassWalk, e: Expr) {
     checker_self.cw_body(w, e.else_body)
     return
   }
-  if e.kind == ex_field && e.method_call && e.ident == "initialize" {
+  if e.kind == ex_field && e.method_call {
     if obj = e.object {
       checker_self.cw_expr(w, obj)
-      if checker_self.cw_root(w, obj) != 0 {
-        checker_self.cw_fail(w, e.loc, "calls initialize directly on a guarded object")
+      if checker_self.any_err() {
+        return
+      }
+      rbits = checker_self.cw_root(w, obj)
+      if e.ident == "initialize" {
+        if rbits != 0 {
+          checker_self.cw_fail(w, e.loc, "calls initialize directly on a guarded object")
+        }
+        return
+      }
+      if e.resolved.size > 0 {
+        known = w.checked.has(e.resolved) || e.resolved.starts_with("__avant_clone_")
+        if !known && rbits != 0 {
+          if (rbits & 2) != 0 {
+            checker_self.cw_fail(w, obj.loc, "calls ${e.ident} on a parameter's reference, which may keep or leak it")
+          } else {
+            checker_self.cw_fail(w, obj.loc, "calls ${e.ident} on self (or a value reached from it), which may keep or leak it")
+          }
+        }
       }
     }
     return
@@ -2411,7 +2442,14 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
       if bits != 0 && !known {
         if ctor && bits == 1 {
           // The new object holds a reference reached from self and is
-          // rooted at self in turn (cw_root).
+          // rooted at self in turn (cw_root); check its initialize body
+          // so it cannot leak the argument to an unchecked sink.
+          if et2 = e.ty {
+            checker_self.cw_check_ctor_init(w, et2)
+            if checker_self.any_err() {
+              return
+            }
+          }
         } else if (bits & 2) != 0 {
           checker_self.cw_fail(w, a.loc, "passes a parameter's reference to ${e.callee}, which may keep it")
           return
@@ -2424,5 +2462,38 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
   }
   if b = e.block {
     checker_self.cw_body(w, b.body)
+  }
+}
+
+pub fn (checker_self: Checker) cw_check_ctor_init(w: ClassWalk, et: Ty) {
+  key = canon_ty_key(et)
+  if !w.ctor_ok.add(key) {
+    return
+  }
+  for ms in checker_self.methods {
+    if checker_self.guarded_method_of(ms, et) && ms.node.name == "initialize" {
+      sub = ClassWalk.new()
+      sub.mutex = w.mutex
+      sub.task = w.task
+      sub.at = w.at
+      sub.owner = et.show()
+      sub.method = "initialize"
+      sub.self_name = fn_self_name(ms.node)
+      sub.roots[sub.self_name] = 1
+      for p in ms.node.params {
+        sub.roots[p.name] = 1
+      }
+      sub.checked = w.checked
+      sub.ctor_ok = w.ctor_ok
+      rounds = 0
+      sub.changed = true
+      while sub.changed && rounds < 50 {
+        sub.changed = false
+        checker_self.cw_alias_body(sub, ms.node.body)
+        rounds += 1
+      }
+      checker_self.cw_body(sub, ms.node.body)
+      return
+    }
   }
 }

@@ -133,6 +133,7 @@ typedef struct Conn {
   int64_t head_at;
   int64_t body_at;
   size_t body_from;
+  size_t body_total;
   int64_t out_at;
   size_t out_from;
   /* The kernel's count of the bytes the client has acknowledged when the
@@ -509,6 +510,7 @@ static void conn_unwatch(Conn *conn, struct us_socket_t *s) {
 static void conn_wait_end(Conn *conn, struct us_socket_t *s) {
   conn->head_at = 0;
   conn->body_at = 0;
+  conn->body_total = 0;
   if (conn->budget) {
     __atomic_sub_fetch(&conn->srv->body_held, conn->budget, __ATOMIC_RELAXED);
     conn->budget = 0;

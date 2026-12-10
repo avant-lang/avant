@@ -459,31 +459,24 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
   slots = Set(Int).new()
   nn_slots = Set(Int).new()
   may_null = Set(Int).new()
-  vals = Set(Int).new()
   other = Set(Int).new()
   for blk in f.blocks {
     for st in blk.stmts {
       if st.kind == msk_assign {
         if pl = st.place, pl.proj.size == 0 {
-          kind = 0
+          is_glob = false
           if r = st.rv, r.kind == mrk_use {
-            if a = r.a {
-              if a.kind == mok_global {
-                kind = 1
-                if e.global_nonnull.has(a.text) {
-                  nn_slots.add(pl.local)
-                } else {
-                  may_null.add(pl.local)
-                }
-              } else if ap = a.place, ap.proj.size == 1 && ap.proj[0].kind == mpk_deref && slots.has(ap.local) {
-                kind = 2
+            if a = r.a, a.kind == mok_global {
+              is_glob = true
+              if e.global_nonnull.has(a.text) {
+                nn_slots.add(pl.local)
+              } else {
+                may_null.add(pl.local)
               }
             }
           }
-          if kind == 1 {
+          if is_glob {
             slots.add(pl.local)
-          } else if kind == 2 {
-            vals.add(pl.local)
           } else {
             other.add(pl.local)
           }
@@ -501,8 +494,36 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
       }
     }
   }
+  if e.cslots.size == 0 {
+    return
+  }
+  vals = Set(Int).new()
+  vother = Set(Int).new()
+  for blk2 in f.blocks {
+    for st2 in blk2.stmts {
+      if st2.kind == msk_assign {
+        if pl2 = st2.place, pl2.proj.size == 0 {
+          is_val = false
+          if r2 = st2.rv, r2.kind == mrk_use {
+            if a2 = r2.a {
+              if ap2 = a2.place, ap2.proj.size == 1 && ap2.proj[0].kind == mpk_deref && e.cslots.has(ap2.local) {
+                is_val = true
+              }
+            }
+          }
+          if is_val {
+            vals.add(pl2.local)
+          } else {
+            vother.add(pl2.local)
+          }
+        }
+      } else if st2.kind == msk_call && st2.dest >= 0 {
+        vother.add(st2.dest)
+      }
+    }
+  }
   for k2 in vals {
-    if !other.has(k2) && !f.is_param(k2) {
+    if !vother.has(k2) && !f.is_param(k2) {
       e.cvals.add(k2)
     }
   }

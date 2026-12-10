@@ -1124,6 +1124,76 @@ pub fn (lw: MirLower) lower_freeze_helpers {
   }
 }
 
+fn mir_const_class_can_cycle(t: Ty): Bool {
+  target = canon_ty_key(t)
+  seen = Set(String).new()
+  for f in t.fields {
+    if mir_reaches_const_class(f.ty, target, seen) {
+      return true
+    }
+  }
+  false
+}
+
+fn mir_reaches_const_class(t: Ty, target: String, seen: Set(String)): Bool {
+  if t.is_array() || t.is_hash() {
+    return false
+  }
+  if t.is_class() && t.is_const {
+    k = canon_ty_key(t)
+    if k == target {
+      return true
+    }
+    if !seen.add("C:${k}") {
+      return false
+    }
+    for f in t.fields {
+      if mir_reaches_const_class(f.ty, target, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if t.is_struct() {
+    if !seen.add("S:${canon_ty_key(t)}") {
+      return false
+    }
+    for f in t.fields {
+      if mir_reaches_const_class(f.ty, target, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
+    for m in t.members {
+      if mir_reaches_const_class(m, target, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if mir_reaches_const_class(pt, target, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+  false
+}
+
 pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, loc: Location) {
   if lw.failed() {
     return
@@ -1137,6 +1207,14 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
     cond = lw.tmp(mt_bool, b.rv_cmp(mop_ne, b.copy_local(h), b.c_null(mt)))
     b.branch(cond, do_b, done_b)
     b.at(do_b)
+    cyclic = mir_const_class_can_cycle(t)
+    if cyclic {
+      vis = lw.call_to(mt_i32, "avant_freeze_visit_enter", [b.copy_local(h)])
+      seen_b = lw.tmp(mt_bool, b.rv_cmp(mop_ne, vis, b.c_i32(0)))
+      walk_b = b.block()
+      b.branch(seen_b, done_b, walk_b)
+      b.at(walk_b)
+    }
     l = b.types.layout_of(mt)
     for fi, f in t.fields {
       if mir_shareable_holds_collection(f.ty) {
@@ -1145,6 +1223,10 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
         fv = lw.tmp(ft, b.rv_use(b.copy(b.field(b.deref(b.pl(h)), fi))))
         lw.freeze_shareable(fv, f.ty, loc)
       }
+    }
+    if cyclic {
+      lw.at(loc)
+      b.call(-1, "avant_freeze_visit_leave", [])
     }
     b.goto(done_b)
     b.at(done_b)

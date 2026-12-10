@@ -1533,7 +1533,14 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
     args.push(lw.lower_expr(pat))
     args.push(lw.lower_expr(flags))
     for k in 2..5 {
-      args.push(lw.lower_expr(e.args[k]))
+      ak = lw.lower_expr(e.args[k])
+      if lw.failed() {
+        return b.c_i32(0)
+      }
+      for j in k + 1..5 {
+        ak = lw.snap(ak, e.args[j])
+      }
+      args.push(ak)
     }
     if lw.failed() {
       return b.c_i32(0)

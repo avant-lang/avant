@@ -389,6 +389,7 @@ void gc_release_large(AvantHeader *h) {
   size_t rbytes = gc_large_bytes(h);
   int cache = (h->flags & AVANT_FLAG_YOUNG) &&
               (h->flags & AVANT_FLAG_PINNED) == 0 &&
+              gc_heap.chunks[chunk_index(h)].kind == CHUNK_LARGE &&
               rbytes <= (1024ull * 1024ull) &&
               gc_heap.los_spare_n < LOS_SPARE_MAX &&
               gc_heap.los_spare_bytes + rbytes <= LOS_SPARE_BUDGET &&
