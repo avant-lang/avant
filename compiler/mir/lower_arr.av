@@ -134,6 +134,23 @@ pub fn (lw: MirLower) buf_tid(aty: Int): MOperand {
   lw.lw_b.c_u32(lw.lw_b.type_id(lw.elems_of(aty)))
 }
 
+// Checked byte count n64 * elem_size(aty) for array buffer allocations:
+// traps with avant_trap_size(2) when elem_size is large enough for the
+// 64-bit unsigned multiplication to overflow.
+pub fn (lw: MirLower) checked_alloc_bytes(n64: MOperand, aty: Int, loc: Location): MOperand {
+  b = lw.lw_b
+  es = lw.elem_size(aty)
+  if es.ival > 2147483647 {
+    max_n = 4611686018427387903 / es.ival
+    nh = lw.hold(n64, mt_u64)
+    ov = lw.tmp(mt_bool, b.rv_cmp(mop_gt, b.copy_local(nh), b.c_u64(max_n)))
+    ok = lw.trap_open(ov, true)
+    lw.trap_close(ok, "avant_trap_size", [b.c_i32(2)], loc)
+    return lw.tmp(mt_u64, b.rv_bin(mop_mul, b.copy_local(nh), es))
+  }
+  lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, es))
+}
+
 pub fn (lw: MirLower) elem_size(aty: Int): MOperand {
   ts = lw.lw_m.types
   n = ts.size_of(lw.elem_of(aty))
@@ -406,7 +423,7 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
   ok2 = lw.trap_open(big, true)
   lw.trap_close(ok2, "avant_trap_size", [b.c_i32(2)], e.loc)
   n64 = lw.tmp(mt_u64, b.rv_cast(b.copy_local(k), mt_u64))
-  bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(aty)))
+  bytes = lw.checked_alloc_bytes(n64, aty, e.loc)
   d = b.temp(b.types.ref_to(lw.elems_of(aty)))
   et = lw.elem_of(aty)
   want = lw.elem_ty_of(e)
@@ -1529,6 +1546,9 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     return zero
   }
   lw.at(e.loc)
+  if args.size > 0 {
+    a2 = lw.snap(a2, args[0])
+  }
   h2 = lw.hold(a2, aty)
   if name == "size" {
     return lw.seq_size(h2)

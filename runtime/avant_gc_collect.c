@@ -208,7 +208,11 @@ void avant_gc_finalizer_add(void *obj, void *code, void *env) {
   f->env = env;
   f->next = gc_fin_head;
   gc_fin_head = f;
+  int has_pending = (gc_fin_pending != NULL);
   pthread_mutex_unlock(&gc_fin_mu);
+  if (has_pending && !gc_thread.collecting && !gc_thread.nogc) {
+    gc_finalizers_run_pending();
+  }
 }
 
 void avant_gc_finalizer_remove(void *obj) {
@@ -1561,6 +1565,7 @@ void avant_gc_collect_young(void) {
     gc_collect(GC_YOUNG, 1, GC_WHY_EXPLICIT);
   }
   pthread_mutex_unlock(&gc_heap.world);
+  gc_finalizers_run_pending();
 }
 
 void avant_gc_collect(void) {
@@ -1695,4 +1700,7 @@ void avant_gc_hold_end(void) {
     gc_maybe_collect();
   }
   pthread_mutex_unlock(&gc_heap.world);
+  if (!gc_thread.collecting && !gc_thread.nogc) {
+    gc_finalizers_run_pending();
+  }
 }

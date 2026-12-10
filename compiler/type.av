@@ -1062,7 +1062,16 @@ pub fn mangle_ty(ty: Ty): String {
 // so compound types (Array(Int), Int | String, Ptr(Int), fn(...)) can never
 // collide with user-defined nominal types (Array_Int, Int_String, etc.).
 pub fn canon_ty_key(ty: Ty): String {
+  if ty.c_scalar > 0 {
+    return "CS(${ty.c_scalar})"
+  }
   k = ty.kind
+  if k == tyk_join {
+    if e = ty.inner {
+      return "J(${canon_ty_key(e)})"
+    }
+    return "J()"
+  }
   if k == tyk_array {
     if e = ty.inner {
       return "A(${canon_ty_key(e)})"

@@ -25,8 +25,21 @@ pub fn mir_has_switch(e: Expr): Bool {
   if e.kind == ex_unary && e.op == tk_amp {
     return true
   }
-  if e.kind == ex_call && e.method_call {
+  if e.kind == ex_call {
     if rc = e.receiver, rt = rc.ty, rt.is_struct() {
+      return true
+    }
+  }
+  if e.kind == ex_field && e.method_call {
+    if obj = e.object, ot = obj.ty, ot.is_struct() {
+      return true
+    }
+  }
+  if e.kind == ex_binary && e.resolved.size > 0 {
+    if l0 = e.left, lt0 = l0.ty, lt0.is_struct() {
+      return true
+    }
+    if r0 = e.right, rt0 = r0.ty, rt0.is_struct() {
       return true
     }
   }

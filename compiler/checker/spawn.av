@@ -270,7 +270,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     if !cty.is_class() || !cty.is_const || cty.template || cty.ty_args.size == 0 {
       continue
     }
-    ck = cty.show()
+    ck = canon_ty_key(cty)
     if checked_const_inst.has(ck) {
       continue
     }
@@ -285,7 +285,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
             break
           }
         }
-        checker_self.fail(loc, "const class ${ck} cannot hold field ${f.name} of type ${f.ty.show()}: a const class holds only shareable values (plain values, const classes, Mutex, Channel, fn values, or Arrays and Hashes of those)")
+        checker_self.fail(loc, "const class ${cty.show()} cannot hold field ${f.name} of type ${f.ty.show()}: a const class holds only shareable values (plain values, const classes, Mutex, Channel, fn values, or Arrays and Hashes of those)")
       }
     }
   }
@@ -822,7 +822,7 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
       return
     }
     if st.kind == st_assign {
-      if t = st.target, t.kind == ex_name {
+      if t = st.target, t.kind == ex_name && !t.implicit_field {
         if v = st.value, v.kind == ex_lambda {
           esc = captured.has(t.ident) || local_fn_escapes(fn_body, t.ident)
           checker_self.verify_shared_lambda(v, esc, checked, rw)
@@ -1020,6 +1020,75 @@ pub fn holds_hash(ty: Ty): Bool {
     if e = ty.inner {
       return holds_hash(e)
     }
+  }
+  false
+}
+
+// Whether a type is or recursively contains a fn closure type.
+pub fn ty_contains_fn(ty: Ty): Bool {
+  seen = Set(String).new()
+  ty_contains_fn_seen(ty, seen)
+}
+
+pub fn ty_contains_fn_seen(ty: Ty, seen: Set(String)): Bool {
+  if ty.is_fn() {
+    return true
+  }
+  if ty.is_array() {
+    if e = ty.inner {
+      return ty_contains_fn_seen(e, seen)
+    }
+    return false
+  }
+  if ty.is_hash() {
+    if v = ty.val {
+      return ty_contains_fn_seen(v, seen)
+    }
+    return false
+  }
+  if ty.is_set() {
+    if k = ty.key {
+      return ty_contains_fn_seen(k, seen)
+    }
+    return false
+  }
+  if ty.is_struct() || ty.is_class() {
+    key = "T:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    for f in ty.fields {
+      if ty_contains_fn_seen(f.ty, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_union() {
+    for m in ty.members {
+      if ty_contains_fn_seen(m, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if ty_contains_fn_seen(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
   }
   false
 }

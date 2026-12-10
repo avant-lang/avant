@@ -756,6 +756,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   {
     int ok = c->handshake_ok;
     int failed = c->failed;
+    int closed = c->closed;
     int answered = c->handshake_done;
     pthread_mutex_unlock(&c->mu);
     avant_task_run_take();
@@ -767,9 +768,8 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
       avant_gc_native_end();
       avant_task_run_take();
       ws_client_free(c);
-      /* A refused handshake is 3 (std.ws: "handshake failed"); it was
-       * reported as a failure to connect. */
-      set_status(!failed ? 2 : answered ? 3 : 1);
+      /* A refused handshake or immediate EOF is 3 (std.ws: "handshake failed"). */
+      set_status((!failed && !closed) ? 2 : (answered || closed) ? 3 : 1);
       return 0;
     }
   }

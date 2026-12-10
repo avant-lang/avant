@@ -536,6 +536,11 @@ pub fn (checker_self: Checker) guard_stmt(w: GuardWalk, st: Stmt) {
   if k == st_return {
     if e = st.expr {
       checker_self.guard_use(w, e, "the returned value")
+      if !checker_self.has_err() && !w.consume {
+        if et = e.ty {
+          checker_self.note_handles(et, e.loc, "sync.Mutex.with")
+        }
+      }
     }
     return
   }
@@ -708,6 +713,9 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
             if !checker_self.leaves_mutex_with(f) {
               checker_self.guard_fail(w, inner, "the failure that ? returns")
               return
+            }
+            if !w.consume {
+              checker_self.note_handles(f, inner.loc, "sync.Mutex.with")
             }
           }
         }
@@ -926,6 +934,11 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     checker_self.guard_use(w, arg, "this argument")
     if checker_self.has_err() {
       return
+    }
+    if !w.consume && !recv_bad {
+      if at = arg.ty {
+        checker_self.note_handles(at, arg.loc, "sync.Mutex.with")
+      }
     }
     if stores {
       // `push`, `insert`, `fill` and `concat` store their argument (or
@@ -1500,7 +1513,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         w.checked = checked
         i = 0
         while i < ms.node.params.size && i < ms.params.size {
-          if !checker_self.leaves_mutex_with(ms.params[i]) || ms.params[i].is_fn() {
+          if !checker_self.leaves_mutex_with(ms.params[i]) || ty_contains_fn(ms.params[i]) {
             w.params.add(ms.node.params[i].name)
             w.roots[ms.node.params[i].name] = 2
           }
@@ -1519,14 +1532,14 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         if checker_self.any_err() {
           return
         }
-        if (!checker_self.leaves_mutex_with(ms.ret) || ms.ret.is_fn()) && ms.node.body.size > 0 {
+        if (!checker_self.leaves_mutex_with(ms.ret) || ty_contains_fn(ms.ret)) && ms.node.body.size > 0 {
           last = ms.node.body[ms.node.body.size - 1]
           tbits = checker_self.cw_tail_root(w, ms.node.body)
           if (tbits & 2) != 0 {
             checker_self.cw_fail(w, last.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
             return
           }
-          if ms.ret.is_fn() && (tbits & 1) != 0 {
+          if ty_contains_fn(ms.ret) && (tbits & 1) != 0 {
             checker_self.cw_fail(w, last.loc, "returns a closure capturing self (or a value reached from it), which could run outside the lock")
             return
           }
@@ -1547,7 +1560,7 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
     return 0
   }
   if t = e.ty {
-    if checker_self.leaves_mutex_with(t) && !t.is_fn() {
+    if checker_self.leaves_mutex_with(t) && !ty_contains_fn(t) {
       return 0
     }
   }
@@ -1868,7 +1881,7 @@ pub fn (checker_self: Checker) cw_stmt(w: ClassWalk, st: Stmt) {
         if (rbits & 2) != 0 {
           checker_self.cw_fail(w, e.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
         } else if (rbits & 1) != 0 {
-          if et = e.ty, et.is_fn() {
+          if et = e.ty, ty_contains_fn(et) {
             checker_self.cw_fail(w, e.loc, "returns a closure capturing self (or a value reached from it), which could run outside the lock")
           }
         }

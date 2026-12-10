@@ -753,12 +753,12 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
     return checker_self.find_sig_by_node(existing)
   }
   emit = sig_mangle(sig.node.name, subst)
-  if !checker_self.find_instance(emit).is_nil() {
+  if checker_self.emit_name_taken(emit) {
     base_e = if sig.node.mod_name.size > 0 { "${mod_emit_prefix(sig.node.mod_name)}__${emit}" } else { emit }
     emit = base_e
-    if !checker_self.find_instance(emit).is_nil() {
+    if checker_self.emit_name_taken(emit) {
       en = 1
-      while !checker_self.find_instance("${base_e}__g${en}").is_nil() {
+      while checker_self.emit_name_taken("${base_e}__g${en}") {
         en += 1
       }
       emit = "${base_e}__g${en}"
@@ -845,12 +845,12 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
     i += 1
   }
   emit = buf.to_s()
-  if !checker_self.find_instance(emit).is_nil() {
+  if checker_self.emit_name_taken(emit) {
     base_e = if sig.node.mod_name.size > 0 { "${mod_emit_prefix(sig.node.mod_name)}__${emit}" } else { emit }
     emit = base_e
-    if !checker_self.find_instance(emit).is_nil() {
+    if checker_self.emit_name_taken(emit) {
       en = 1
-      while !checker_self.find_instance("${base_e}__g${en}").is_nil() {
+      while checker_self.emit_name_taken("${base_e}__g${en}") {
         en += 1
       }
       emit = "${base_e}__g${en}"

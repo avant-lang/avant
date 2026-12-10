@@ -2631,7 +2631,7 @@ avant_int avant_sys_signal_notify(avant_int mask) {
 avant_int avant_sys_signal_wait(avant_int slot) {
   unsigned char b = 0;
   ssize_t r;
-  if (slot < 0 || slot >= g_sig_nslots) {
+  if (slot < 0 || slot >= __atomic_load_n(&g_sig_nslots, __ATOMIC_ACQUIRE)) {
     return 0;
   }
   avant_task_wait_begin();

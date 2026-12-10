@@ -663,6 +663,18 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     close(in_p[1]);
     close(out_p[0]);
     close(err_p[0]);
+    /* Relocate any pipe FD <= 2 above STDERR_FILENO so dup2 to 0/1/2 cannot clobber it. */
+    int *keep[4] = { &in_p[0], &out_p[1], &err_p[1], &fds[1] };
+    for (int ki = 0; ki < 4; ki++) {
+      if (*keep[ki] >= 0 && *keep[ki] <= STDERR_FILENO) {
+        int nf = fcntl(*keep[ki], F_DUPFD_CLOEXEC, 3);
+        if (nf < 0) {
+          avant_io_child_fail(fds[1], 2);
+        }
+        close(*keep[ki]);
+        *keep[ki] = nf;
+      }
+    }
     child_move(in_p[0], STDIN_FILENO, fds[1]);
     child_move(out_p[1], STDOUT_FILENO, fds[1]);
     child_move(err_p[1], STDERR_FILENO, fds[1]);

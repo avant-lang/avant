@@ -764,6 +764,14 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         return
       }
       lw.at(st.loc)
+      p2_for_chk = p2
+      if p2.last_deref() >= 0 && mir_has_switch(v) {
+        b2 = lw.lw_b
+        tb = b2.temp(b2.func.locals[p2.local].ty)
+        b2.assign(b2.pl(tb), b2.rv_use(b2.copy_local(p2.local)))
+        p2 = lw.clone_place(p2)
+        p2.local = tb
+      }
       cur = lw.tmp(ty, lw.lw_b.rv_use(lw.lw_b.copy(lw.clone_place(p2))))
       rhs = lw.lower_expr(v)
       if lw.failed() {
@@ -771,7 +779,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       }
       r = lw.compound_arith(st, ty, cur, rhs, v)
       lw.at(st.loc)
-      lw.recv_store_check(p2, st.loc)
+      lw.recv_store_check(p2_for_chk, st.loc)
       lw.store_place(p2, ty, r)
     }
     return
@@ -828,6 +836,13 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         return
       }
       lw.at(st.loc)
+      if p2.last_deref() >= 0 && mir_has_switch(v) {
+        b2 = lw.lw_b
+        tb = b2.temp(b2.func.locals[p2.local].ty)
+        b2.assign(b2.pl(tb), b2.rv_use(b2.copy_local(p2.local)))
+        p2 = lw.clone_place(p2)
+        p2.local = tb
+      }
       raw = lw.tmp(nt, lw.lw_b.rv_use(lw.lw_b.copy(lw.clone_place(p2))))
       cur = lw.from_c_scalar(raw, ck)
       rhs = lw.lower_expr(v)

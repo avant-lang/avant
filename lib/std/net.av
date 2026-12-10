@@ -100,9 +100,14 @@ pub class TcpConn {
     if n <= 0 {
       return "".bytes
     }
-    buf = Buf.new(n)
+    init_cap = if n < 8192 { n } else { 8192 }
+    buf = Buf.new(init_cap)
     while buf.size < n {
-      got = self.read_into(buf, n - buf.size)?
+      want = n - buf.size
+      if want > 8192 {
+        want = 8192
+      }
+      got = self.read_into(buf, want)?
       if got == 0 {
         return NetError { msg: "unexpected EOF" }
       }
@@ -230,9 +235,14 @@ pub class UnixConn {
     if n <= 0 {
       return "".bytes
     }
-    buf = Buf.new(n)
+    init_cap = if n < 8192 { n } else { 8192 }
+    buf = Buf.new(init_cap)
     while buf.size < n {
-      got = self.read_into(buf, n - buf.size)?
+      want = n - buf.size
+      if want > 8192 {
+        want = 8192
+      }
+      got = self.read_into(buf, want)?
       if got == 0 {
         return NetError { msg: "unexpected EOF" }
       }

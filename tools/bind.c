@@ -259,6 +259,8 @@ typedef struct {
   int index;
 } ParamState;
 
+static int avant_word(const char *s);
+
 static enum CXChildVisitResult visit_param(CXCursor cursor, CXCursor parent, CXClientData data) {
   (void)parent;
   ParamState *st = (ParamState *)data;
@@ -279,7 +281,7 @@ static enum CXChildVisitResult visit_param(CXCursor cursor, CXCursor parent, CXC
 
   CXString spelling = clang_getCursorSpelling(cursor);
   const char *name = clang_getCString(spelling);
-  if (name && name[0] && valid_ident(name)) {
+  if (name && name[0] && valid_ident(name) && !avant_word(name)) {
     fprintf(st->e->out, "%s: ", name);
   } else {
     fprintf(st->e->out, "arg%d: ", st->index);
@@ -298,8 +300,8 @@ static void emit_fun(Emit *e, CXCursor cursor) {
   }
   CXString spelling = clang_getCursorSpelling(cursor);
   const char *name = clang_getCString(spelling);
-  if (!valid_ident(name)) {
-    fail(e, "C function name is not an Avant identifier");
+  if (!valid_ident(name) || avant_word(name)) {
+    fail(e, "C function name is not a valid Avant identifier");
     clang_disposeString(spelling);
     return;
   }
@@ -1224,7 +1226,14 @@ static enum CXChildVisitResult visit_layout_field(CXCursor cursor, CXCursor pare
   if (!st->ok) {
     return CXChildVisit_Break;
   }
-  if (clang_getCursorKind(cursor) != CXCursor_FieldDecl) {
+  enum CXCursorKind ckind = clang_getCursorKind(cursor);
+  if ((ckind == CXCursor_StructDecl || ckind == CXCursor_UnionDecl) &&
+      clang_Cursor_isAnonymousRecordDecl(cursor)) {
+    snprintf(st->reason, sizeof(st->reason), "anonymous field; skipped");
+    st->ok = 0;
+    return CXChildVisit_Break;
+  }
+  if (ckind != CXCursor_FieldDecl) {
     return CXChildVisit_Continue;
   }
   if (clang_Cursor_isBitField(cursor)) {
@@ -1240,8 +1249,8 @@ static enum CXChildVisitResult visit_layout_field(CXCursor cursor, CXCursor pare
     clang_disposeString(spelling);
     return CXChildVisit_Break;
   }
-  if (!valid_ident(name)) {
-    snprintf(st->reason, sizeof(st->reason), "field name is not an Avant identifier; skipped");
+  if (!valid_ident(name) || avant_word(name)) {
+    snprintf(st->reason, sizeof(st->reason), "field name is not a valid Avant identifier; skipped");
     st->ok = 0;
     clang_disposeString(spelling);
     return CXChildVisit_Break;
@@ -1295,6 +1304,13 @@ static void decide_rec(Bind *b, RecInfo *rec) {
     skip_rec(rec, "record name is not an Avant identifier; skipped");
     return;
   }
+  for (int i = 0; i < b->nrecs; i++) {
+    if (&b->recs[i] != rec && b->recs[i].accepted && strcmp(b->recs[i].avant, rec->avant) == 0) {
+      skip_rec(rec, "record name collides with another record; skipped");
+      rec->avant[0] = 0;
+      return;
+    }
+  }
   if (cursor_has(rec->decl, CXCursor_PackedAttr)) {
     skip_rec(rec, "packed; skipped");
     return;
@@ -1342,7 +1358,14 @@ static enum CXChildVisitResult emit_layout_field(CXCursor cursor, CXCursor paren
   int align = 1;
   char reason[160];
   (void)parent;
-  if (clang_getCursorKind(cursor) != CXCursor_FieldDecl) {
+  enum CXCursorKind ckind = clang_getCursorKind(cursor);
+  if ((ckind == CXCursor_StructDecl || ckind == CXCursor_UnionDecl) &&
+      clang_Cursor_isAnonymousRecordDecl(cursor)) {
+    snprintf(st->reason, sizeof(st->reason), "anonymous field; skipped");
+    st->ok = 0;
+    return CXChildVisit_Break;
+  }
+  if (ckind != CXCursor_FieldDecl) {
     return CXChildVisit_Continue;
   }
   spelling = clang_getCursorSpelling(cursor);

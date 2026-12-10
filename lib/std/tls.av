@@ -117,9 +117,14 @@ pub class Conn {
     if n <= 0 {
       return "".bytes
     }
-    buf = Buf.new(n)
+    init_cap = if n < 8192 { n } else { 8192 }
+    buf = Buf.new(init_cap)
     while buf.size < n {
-      got = self.read_into(buf, n - buf.size)?
+      want = n - buf.size
+      if want > 8192 {
+        want = 8192
+      }
+      got = self.read_into(buf, want)?
       if got == 0 {
         return TlsError { msg: "unexpected EOF" }
       }
@@ -372,7 +377,7 @@ fn te_is_chunked(val: String): Int {
 }
 
 fn valid_ws_close_code(code: Int): Bool {
-  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)
+  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
 }
 
 pub fn decode_chunked(data: Bytes, max_body: Int = 16777216): Bytes | TlsError {
@@ -709,7 +714,9 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
   seen_cl = false
   content_len = 0
   rest = "".bytes
-  // Loop to skip 1xx interim responses (except 101 Switching Protocols).
+  // Loop to skip 1xx interim responses (except 101 Switching Protocols), bounded to prevent DoS.
+  interim_count = 0
+  total_head_bytes = 0
   while true {
     hend = -1
     scan_from = 0
@@ -719,7 +726,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
         hend = idx
         break
       }
-      if cur.size >= 65536 {
+      if cur.size >= 65536 || total_head_bytes + cur.size >= 65536 {
         return TlsError { msg: "HTTPS response headers exceed maximum size" }
       }
       scan_from = if cur.size >= 3 { cur.size - 3 } else { 0 }
@@ -728,12 +735,21 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
         return TlsError { msg: "incomplete HTTP response" }
       }
     }
+    total_head_bytes += hend + 4
+    if total_head_bytes > 65536 {
+      return TlsError { msg: "HTTPS response headers exceed maximum size" }
+    }
     data = rbuf.to_bytes()
     head_str = String.from_utf8(data[..hend]) ?? ""
     rest = if hend + 4 < data.size { data[(hend + 4)..] } else { "".bytes }
     lines = head_str.split("\r\n")
     if lines.size == 0 {
       return TlsError { msg: "empty HTTP response" }
+    }
+    for ln in lines {
+      if ln.contains("\r") || ln.contains("\n") {
+        return TlsError { msg: "bare CR/LF in HTTP response header" }
+      }
     }
     parts = lines[0].split(" ")
     if parts.size < 2 || !parts[0].starts_with("HTTP/1.") {
@@ -744,6 +760,10 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       return TlsError { msg: "invalid HTTP status line: ${lines[0]}" }
     }
     if st >= 100 && st < 200 && st != 101 {
+      interim_count += 1
+      if interim_count > 16 {
+        return TlsError { msg: "too many 1xx interim HTTP responses" }
+      }
       rbuf = Buf.new()
       if rest.size > 0 {
         rbuf.push_bytes(rest)
@@ -764,9 +784,10 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
         if k.eq_ignore_ascii_case("transfer-encoding") {
           seen_te = true
           te_rc = te_is_chunked(v)
-          if te_rc == 1 {
-            is_chunked = true
+          if te_rc < 0 {
+            return TlsError { msg: "invalid Transfer-Encoding in HTTP response: ${v}" }
           }
+          is_chunked = te_rc == 1
         } else if k.eq_ignore_ascii_case("content-length") {
           cl = parse_uint_dec(v) ?? -1
           if cl < 0 {
@@ -1057,12 +1078,17 @@ pub class WssConn {
       }
       return out
     }
-    buf = Buf.new(n)
+    init_cap = if n < 8192 { n } else { 8192 }
+    buf = Buf.new(init_cap)
     buf.push_bytes(self.preread[self.preread_pos..])
     self.preread = "".bytes
     self.preread_pos = 0
     while buf.size < n {
-      got = self.conn.read_into(buf, n - buf.size)?
+      want = n - buf.size
+      if want > 8192 {
+        want = 8192
+      }
+      got = self.conn.read_into(buf, want)?
       if got == 0 {
         return TlsError { msg: "unexpected EOF" }
       }
@@ -1225,6 +1251,14 @@ pub class WssConn {
     TlsError { msg: "wss closed" }
   }
 
+  pub fn set_read_timeout(ms: Int): Void | TlsError {
+    self.conn.set_read_timeout(ms)
+  }
+
+  pub fn set_write_timeout(ms: Int): Void | TlsError {
+    self.conn.set_write_timeout(ms)
+  }
+
   pub fn close {
     _ = self.send_frame(0x8, "".bytes)
     self.conn.close()
@@ -1307,6 +1341,8 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
     conn.close()
     return TlsError { msg: "wss invalid upgrade response: Sec-WebSocket-Accept='${got_accept}', expected='${expected_accept}'" }
   }
+  _ = conn.set_read_timeout(0)
+  _ = conn.set_write_timeout(0)
   WssConn.new(conn, true, extra)
 }
 

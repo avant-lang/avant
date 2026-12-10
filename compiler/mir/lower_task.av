@@ -491,7 +491,7 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
   b.assign(b.pl(a), b.rv_use(a0))
   n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(a)), 1))))
   n64 = lw.tmp(mt_u64, b.rv_cast(lw.dup(n), mt_u64))
-  bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(oty)))
+  bytes = lw.checked_alloc_bytes(n64, oty, e.loc)
   d = b.temp(b.types.ref_to(lw.elems_of(oty)))
   b.call(d, "avant_alloc", [bytes, lw.buf_tid(oty)])
   out = lw.tmp(oty, b.rv_use(lw.array_header(oty, d, lw.dup(n))))

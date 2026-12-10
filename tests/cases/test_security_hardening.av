@@ -829,6 +829,31 @@ fn bump_first_outer(xs: Array(NestOuter)) {
   xs[0].bump()
 }
 
+struct SnapCounter {
+  pub val: Int = 1
+
+  pub fn bump: Int {
+    self.val += 1
+    self.val
+  }
+}
+
+fn snap_pair(a: SnapCounter, b: Int): Int {
+  a.val * 10 + b
+}
+
+class SnapCell {
+  pub x: Int = 10
+}
+
+fn disambig_fn__Int(s: String): String {
+  s
+}
+
+fn disambig_fn(x: T): T {
+  x
+}
+
 fn test_runtime_and_lowering_hardening(fails: Array(String)) {
   // 1. Short invalid URLs return HttpError instead of panicking on slice.
   if _ = http.get("") {
@@ -959,6 +984,35 @@ fn test_runtime_and_lowering_hardening(fails: Array(String)) {
   if _ = t_const_mut.join() {
     fails.push("const array element mutating struct method did not trap")
   }
+
+  // 10. Struct method call snapshots earlier struct argument.
+  sc = SnapCounter { }
+  check(snap_pair(sc, sc.bump()) == 12, "struct method call snapshots earlier struct arg", fails)
+
+  // 11. Compound field assignment snapshots base place before RHS mutates local.
+  c1 = SnapCell.new()
+  c2 = SnapCell.new()
+  c1.x += if true {
+    c1 = c2
+    5
+  } else {
+    0
+  }
+  check(c2.x == 10, "compound field assignment snapshots base place", fails)
+
+  // 12. Array.truncate snapshots receiver before argument mutates local.
+  ta1 = [1, 2, 3]
+  ta2 = [10, 20, 30]
+  ta1.truncate(if true {
+    ta1 = ta2
+    1
+  } else {
+    0
+  })
+  check(ta2.size == 3, "Array.truncate snapshots receiver before arg", fails)
+
+  // 13. Non-generic fn__Int and generic fn(Int) do not collide in emit_name.
+  check(disambig_fn__Int("ok") == "ok" && disambig_fn(42) == 42, "generic vs non-generic emit_name disambiguated", fails)
 }
 
 fn main {

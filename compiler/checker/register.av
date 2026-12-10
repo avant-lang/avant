@@ -111,6 +111,25 @@ pub fn (checker_self: Checker) find_instance(emit: String): Function? {
   nil
 }
 
+pub fn (checker_self: Checker) emit_name_taken(emit: String): Bool {
+  for inst in checker_self.instances {
+    if inst.emit_name == emit {
+      return true
+    }
+  }
+  for f in checker_self.functions {
+    if !f.node.generic && f.node.emit_name == emit {
+      return true
+    }
+  }
+  for m in checker_self.methods {
+    if !m.node.generic && m.node.emit_name == emit {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) assign_emit_names {
   for i in 1..checker_self.functions.size {
     sig = checker_self.functions[i]
@@ -1295,11 +1314,23 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
   for other in checker_self.methods {
     if !other.node.generic && other.owner == owner && other.node.owner_mod == sig.node.owner_mod && other.name == name {
       obase = checker_self.method_emit_base(other, "${checker_self.container_emit_owner(other, shown)}__${sanitized}")
-      if n <= 1 {
-        other.node.emit_name = obase
-      } else {
-        other.node.emit_name = sig_mangle(obase, other.params)
+      cand = if n <= 1 { obase } else { sig_mangle(obase, other.params) }
+      // Avoid colliding with a non-generic top-level function of the same emit_name.
+      clash = false
+      for fn_s in checker_self.functions {
+        if !fn_s.node.generic && fn_s.node.emit_name == cand {
+          clash = true
+          break
+        }
       }
+      if clash {
+        mn = 1
+        while checker_self.emit_name_taken("${cand}__m${mn}") {
+          mn += 1
+        }
+        cand = "${cand}__m${mn}"
+      }
+      other.node.emit_name = cand
     }
   }
 }
