@@ -1301,6 +1301,9 @@ fn parse_port(text: String): Int? {
 // well-formed absolute http URL with a host; the caller turns that
 // into an HttpError with a message.
 fn http_parse_url(url: String): UrlParts? {
+  if !url.starts_with("http://") {
+    return nil
+  }
   rest = url[7..]
   auth_end = rest.size
   i = 0
@@ -1431,9 +1434,6 @@ fn resolve_url(base: String, loc: String): String? {
     if loc.starts_with("/") {
       return "${origin}${loc}"
     }
-    if loc.starts_with("?") {
-      return "${origin}${p.target}${loc}"
-    }
     if loc.size == 0 {
       return base
     }
@@ -1446,6 +1446,9 @@ fn resolve_url(base: String, loc: String): String? {
       } else {
         qi += 1
       }
+    }
+    if loc.starts_with("?") {
+      return "${origin}${base_path}${loc}"
     }
     slash = -1
     for j in 0..base_path.size {

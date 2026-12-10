@@ -293,8 +293,10 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   c = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(i), b.copy_local(k)))
   b.branch(c, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.bind_name(bl.params[0], ty_int(), mt_int, b.copy_local(i), bl.loc, true)
   if bl.body.size == 0 {
+    lw.lw_cl.box_ready = ready
     lw.refuse(bl.loc, "an empty value block")
     return zero
   }
@@ -308,6 +310,7 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
       }
       b.assign(b.index(b.deref(b.pl(d)), b.copy_local(i)), b.rv_use(v))
     }
+    lw.lw_cl.box_ready = ready
     if lw.failed() {
       return zero
     }
@@ -324,6 +327,7 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   mark = lw.lw_ffi.pins.size
   lw.block_head(first, step, exit)
   if lw.failed() {
+    lw.lw_cl.box_ready = ready
     return zero
   }
   if lw.open_now() {
@@ -331,6 +335,7 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
     if x = last.expr {
       v = lw.lower_coerced(x, et, want)
       if lw.failed() {
+        lw.lw_cl.box_ready = ready
         return zero
       }
       lw.at(x.loc)
@@ -343,10 +348,12 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
       }
       b.assign(p, b.rv_use(v))
     } else {
+      lw.lw_cl.box_ready = ready
       lw.refuse(last.loc, "a block that does not end with a value")
       return zero
     }
   }
+  lw.lw_cl.box_ready = ready
   lw.scope_end(mark)
   lw.goto_if_open(step, e.loc)
   b.at(step)
@@ -382,8 +389,10 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   lw.walk_body(bl, step, exit)
+  lw.lw_cl.box_ready = ready
   lw.goto_if_open(step, e.loc)
   b.at(step)
   lw.at(e.loc)
@@ -421,8 +430,10 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   p = lw.block_value(bl, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -494,6 +505,7 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
   done = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(ent), b.c_i32(0)))
   b.branch(done, exit, body)
   b.at(body)
+  ready = lw.box_ready_copy()
   b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
   if !bl.params[0].starts_with("__for") {
     kv = lw.walk_load(h, ent, "avant_hash_walk_key", kty)
@@ -506,6 +518,7 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
     lw.bind_name(bl.params[1], vt, vty, vv, bl.loc, true)
   }
   lw.walk_body(bl, step, exit)
+  lw.lw_cl.box_ready = ready
   lw.goto_if_open(step, e.loc)
   b.at(step)
   lw.at(e.loc)
@@ -566,6 +579,7 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
   done = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(ent), b.c_i32(0)))
   b.branch(done, exit, body)
   b.at(body)
+  ready = lw.box_ready_copy()
   b.assign(b.pl(n), b.rv_bin(mop_add, b.copy_local(ent), b.c_i32(1)))
   kv = lw.walk_load(h, ent, "avant_hash_walk_key", kty)
   lw.bind_name(bl.params[0], kt, kty, kv, bl.loc, true)
@@ -575,6 +589,7 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
     lw.bind_name(bl.params[1], vt, vty, vv, bl.loc, true)
   }
   p = lw.verb_value(bl, ty_bool(), mt_bool, keep, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -868,8 +883,10 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   p = lw.verb_value(bl, ty_bool(), mt_bool, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -953,8 +970,10 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   k = lw.verb_value(bl, kt, kty, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -1029,8 +1048,10 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   p = lw.verb_value(bl, ty_bool(), mt_bool, keep, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -1092,8 +1113,10 @@ pub fn (lw: MirLower) arr_map(e: Expr, recv: Expr, bl: Block): MOperand {
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   v = lw.verb_value(bl, out_want, out_et, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -1139,8 +1162,10 @@ pub fn (lw: MirLower) arr_select(e: Expr, recv: Expr, bl: Block, invert: Bool): 
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   p = lw.verb_value(bl, ty_bool(), mt_bool, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -1200,8 +1225,10 @@ pub fn (lw: MirLower) arr_flat_map(e: Expr, recv: Expr, bl: Block): MOperand {
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.block_param(bl, recv, h, aty, i)
   sub = lw.verb_value(bl, out_ty, out_aty, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }
@@ -1268,10 +1295,12 @@ pub fn (lw: MirLower) arr_reduce(e: Expr, recv: Expr, bl: Block): MOperand {
   b.at(head)
   lw.block_test(h, i, body, exit)
   b.at(body)
+  ready = lw.box_ready_copy()
   lw.bind_name(bl.params[0], acc_ty, acc_mty, b.copy_local(acc), bl.loc, true)
   elem = lw.block_elem(h, aty, i)
   lw.bind_name(bl.params[1], lw.elem_ty_of(recv), lw.elem_of(aty), elem, bl.loc, true)
   next_acc = lw.verb_value(bl, acc_ty, acc_mty, step, exit)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return zero
   }

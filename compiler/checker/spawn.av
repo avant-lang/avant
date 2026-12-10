@@ -174,7 +174,12 @@ pub fn (checker_self: Checker) note_handles_seen(ty: Ty, loc: Location, what: St
     }
     return
   }
-  if ty.is_class() && ty.is_const {
+  if ty.is_class() {
+    if checker_self.is_handle_class(ty) {
+      checker_self.handle_tys.push(ty)
+      checker_self.handle_at.push(loc)
+      checker_self.handle_what.push(what)
+    }
     key = "C:${ty.mod_name}::${ty.name}"
     if seen.has(key) {
       return
@@ -183,12 +188,6 @@ pub fn (checker_self: Checker) note_handles_seen(ty: Ty, loc: Location, what: St
     for f in ty.fields {
       checker_self.note_handles_seen(f.ty, loc, what, seen)
     }
-    return
-  }
-  if checker_self.is_handle_class(ty) {
-    checker_self.handle_tys.push(ty)
-    checker_self.handle_at.push(loc)
-    checker_self.handle_what.push(what)
     return
   }
   if ty.is_struct() {
@@ -997,6 +996,8 @@ pub fn (checker_self: Checker) cross_leaf(ty: Ty): Ty {
 
 // Whether a type holds a Hash at some level of Arrays and Hashes: a send
 // copies an Array, not a Hash, so such a value does not cross by send.
+// (A const class, struct, union, or ADT holding a Hash is frozen on send
+// by mir/lower_agg.av freeze_shareable / send_copy.)
 pub fn holds_hash(ty: Ty): Bool {
   if ty.is_hash() {
     return true
@@ -1005,6 +1006,71 @@ pub fn holds_hash(ty: Ty): Bool {
     if e = ty.inner {
       return holds_hash(e)
     }
+  }
+  false
+}
+
+// Whether a type holds any mutable collection (Array, Hash, or Set) at
+// some level of Arrays, Hashes, structs, unions, ADTs, or const classes.
+pub fn holds_collection(ty: Ty): Bool {
+  seen = Set(String).new()
+  holds_collection_seen(ty, seen)
+}
+
+pub fn holds_collection_seen(ty: Ty, seen: Set(String)): Bool {
+  if ty.is_array() || ty.is_hash() || ty.is_set() {
+    return true
+  }
+  if ty.is_struct() {
+    key = "S:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    for f in ty.fields {
+      if holds_collection_seen(f.ty, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_class() && ty.is_const {
+    key = "C:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    for f in ty.fields {
+      if holds_collection_seen(f.ty, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_union() {
+    for m in ty.members {
+      if holds_collection_seen(m, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_adt() {
+    key = "A:${ty.mod_name}::${ty.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if holds_collection_seen(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
   }
   false
 }
@@ -2041,6 +2107,7 @@ pub fn (checker_self: Checker) note_spawn_capture(expr: Expr, node: Expr, seen: 
           checker_self.guarded.push(ty)
           checker_self.guarded_at.push(expr.loc)
           checker_self.guarded_by.push("spawn")
+          checker_self.note_handles(ty, expr.loc, "${task_word(node)} cannot capture ${expr.ident}")
           node.cap_names.push(expr.ident)
           node.cap_tys.push(ty)
           return

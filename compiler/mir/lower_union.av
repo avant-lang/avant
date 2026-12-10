@@ -724,6 +724,7 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
       lw.branch_failure(src, uty, fails, bnil, bval)
     }
     b.at(bnil)
+    ready = lw.box_ready_copy()
     if r.kind == ex_switch && r.op == tk_return {
       // `?? return v`, `?? break`, `?? continue`: the statement
       // leaves; nothing reaches the join from here. An else guard
@@ -732,16 +733,19 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
       if expr_is_else_guard(r) && r.ident.size > 0 {
         lw.bind_failure(r.ident, src, uty, fails, loc)
         if lw.failed() {
+          lw.lw_cl.box_ready = ready
           return b.c_i32(0)
         }
       }
       lw.lower_stmts(r.else_body)
+      lw.lw_cl.box_ready = ready
       if lw.failed() {
         return b.c_i32(0)
       }
       lw.goto_if_open(join, loc)
     } else {
       v = lw.lower_coerced(r, rty, result)
+      lw.lw_cl.box_ready = ready
       if lw.failed() {
         return b.c_i32(0)
       }
@@ -795,7 +799,9 @@ pub fn (lw: MirLower) lower_expect(l: Expr, why: Expr, result: Ty, loc: Location
     c = lw.tag_is(src, uty, uty.tag_of(fails[0]), true)
     b.branch(c, bnil, bval)
     b.at(bnil)
+    ready = lw.box_ready_copy()
     w = lw.lower_expr(why)
+    lw.lw_cl.box_ready = ready
     if lw.failed() {
       return b.c_i32(0)
     }

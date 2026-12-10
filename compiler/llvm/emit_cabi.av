@@ -178,6 +178,13 @@ pub fn ll_cabi_plan(ts: MTypes, sig: Int): CAbiSig {
   plan
 }
 
+fn ll_cabi_ext(ts: MTypes, ty: Int): String {
+  if ts.is_int(ty) && ts.get(ty).bits < 32 {
+    return if ts.is_signed_int(ty) { "signext" } else { "zeroext" }
+  }
+  ""
+}
+
 // The LLVM result type of a plan: void for sret, the part or a literal
 // struct of the parts for a coerced aggregate.
 fn ll_cabi_ret_text(ts: MTypes, plan: CAbiSig): String {
@@ -193,6 +200,10 @@ fn ll_cabi_ret_text(ts: MTypes, plan: CAbiSig): String {
   }
   if rv.ty == mt_bool {
     return "zeroext i1"
+  }
+  ext = ll_cabi_ext(ts, rv.ty)
+  if ext.size > 0 {
+    return "${ext} ${ll_type_text(ts, rv.ty)}"
   }
   ll_type_text(ts, rv.ty)
 }
@@ -215,7 +226,12 @@ fn ll_cabi_param_texts(ts: MTypes, plan: CAbiSig): Array(String) {
         if v.ty == mt_bool {
           out.push("i1 zeroext")
         } else {
-          out.push(ll_type_text(ts, v.ty))
+          ext = ll_cabi_ext(ts, v.ty)
+          if ext.size > 0 {
+            out.push("${ll_type_text(ts, v.ty)} ${ext}")
+          } else {
+            out.push(ll_type_text(ts, v.ty))
+          }
         }
       }
     }
@@ -270,7 +286,12 @@ pub fn ll_cabi_call(e: LlEmit, st: MStmt, name: String, sig: Int) {
         if v.ty == mt_bool {
           args.push("i1 zeroext ${x}")
         } else {
-          args.push("${e.llt(v.ty)} ${x}")
+          ext = ll_cabi_ext(ts, v.ty)
+          if ext.size > 0 {
+            args.push("${e.llt(v.ty)} ${ext} ${x}")
+          } else {
+            args.push("${e.llt(v.ty)} ${x}")
+          }
         }
       }
       case cabi_memory {
@@ -296,7 +317,17 @@ pub fn ll_cabi_call(e: LlEmit, st: MStmt, name: String, sig: Int) {
   // the arguments).
   ptypes: Array(String) = []
   for t in ptexts {
-    short = if t.starts_with("ptr ") { "ptr" } else if t == "i1 zeroext" { "i1" } else { t }
+    short = if t.starts_with("ptr ") {
+      "ptr"
+    } else if t == "i1 zeroext" {
+      "i1"
+    } else if t.ends_with(" signext") {
+      t[0..t.size - 8]
+    } else if t.ends_with(" zeroext") {
+      t[0..t.size - 8]
+    } else {
+      t
+    }
     ptypes.push(short)
   }
   rtext = ll_cabi_ret_text(ts, plan)

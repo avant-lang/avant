@@ -12,6 +12,7 @@ import std.base64
 import std.time
 import std.zlib
 import std.digest
+import std.http
 
 const const_nums = [1, 2, 3]
 
@@ -802,6 +803,78 @@ fn test_codegen_and_runtime_hardening(fails: Array(String)) {
   }
 }
 
+class SnapRec {
+  pub base: Int = 10
+
+  pub fn add(x: Int): Int {
+    self.base + x
+  }
+}
+
+fn test_runtime_and_lowering_hardening(fails: Array(String)) {
+  // 1. Short invalid URLs return HttpError instead of panicking on slice.
+  if _ = http.get("") {
+    fails.push("http.get(\"\") succeeded")
+  } else e {
+    check(e.message.size > 0, "http.get(\"\") returns HttpError", fails)
+  }
+  if _ = http.get("abc") {
+    fails.push("http.get(\"abc\") succeeded")
+  } else e {
+    check(e.message.size > 0, "http.get(\"abc\") returns HttpError", fails)
+  }
+
+  // 2. Closure box_ready does not leak out of short-circuit &&, ??, or empty loop.
+  flag = false
+  bx = 10
+  _ = flag && (if true {
+    f1 = (): Int { bx }
+    f1() == 10
+  } else {
+    false
+  })
+  opt_ok: Int? = 1
+  by = 20
+  _ = opt_ok ?? (if true {
+    f2 = (): Int { by }
+    f2()
+  } else {
+    0
+  })
+  bz = 30
+  empty_arr: Array(Int) = []
+  empty_arr.each((_) {
+    f3 = (): Int { bz }
+    _ = f3()
+  })
+  f_after = (): Int { bx + by + bz }
+  check(f_after() == 60, "closure boxes initialized after untaken && / ?? / empty loop", fails)
+
+  // 3. Method call snapshots earlier arguments when receiver mutates local.
+  sv = 5
+  rec = SnapRec.new()
+  got = (if true {
+    sv = 99
+    rec
+  } else {
+    rec
+  }).add(sv)
+  check(got == 15, "lower_method_call snapshots args before mutating recv", fails)
+
+  // 4. Concurrent base64.encode / decode initialization (TSan-clean via pthread_once).
+  btasks: Array(JoinHandle(String)) = []
+  for i in 0..4 {
+    btasks.push(spawn { "hello world".bytes.to_base64() })
+  }
+  for t in btasks {
+    if enc = t.join() {
+      check(enc == "aGVsbG8gd29ybGQ=", "concurrent base64.encode matches", fails)
+    } else {
+      fails.push("concurrent base64.encode trapped")
+    }
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -816,6 +889,7 @@ fn main {
   test_nul_and_net_hardening(fails)
   test_stdlib_and_sync_hardening(fails)
   test_codegen_and_runtime_hardening(fails)
+  test_runtime_and_lowering_hardening(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")

@@ -22,6 +22,14 @@ pub fn mir_has_switch(e: Expr): Bool {
   if e.kind == ex_switch {
     return true
   }
+  if e.kind == ex_unary && e.op == tk_amp {
+    return true
+  }
+  if e.kind == ex_call && e.method_call {
+    if rc = e.receiver, rt = rc.ty, rt.is_struct() {
+      return true
+    }
+  }
   if l = e.left, mir_has_switch(l) {
     return true
   }
@@ -405,7 +413,9 @@ pub fn (lw: MirLower) lower_logical(e: Expr): MOperand {
       b.goto(join)
     }
     b.at(right)
+    ready = lw.box_ready_copy()
     c = lw.lower_expr(r)
+    lw.lw_cl.box_ready = ready
     if lw.failed() {
       return b.c_i32(0)
     }

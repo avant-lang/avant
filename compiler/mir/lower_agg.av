@@ -933,6 +933,13 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
   if lw.failed() {
     return b.c_i32(0)
   }
+  // Arguments were evaluated before recv; snapshot local operands when recv
+  // can mutate locals (e.g. a switch, struct method call, or &x).
+  si = 0
+  while si < ops.size {
+    ops[si] = lw.snap(ops[si], recv)
+    si += 1
+  }
   if (e.callee == "send" || e.callee == "try_send") && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && (args.size == 1 || args.size == 2) {
     // What a send carries is the receiver's own: an Array is copied
     // here, at every level of an array of arrays; a const class or struct
@@ -940,7 +947,7 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
     if at = args[0].ty {
       if at.is_array() {
         lw.at(args[0].loc)
-        ops[0] = lw.send_copy(ops[0], lw.ety(args[0]), at)
+        ops[0] = lw.send_copy(ops[0], lw.ety(args[0]), at, args[0].loc)
       } else if mir_shareable_holds_collection(at) {
         lw.at(args[0].loc)
         sh = lw.hold(ops[0], lw.ety(args[0]))
@@ -1067,7 +1074,7 @@ pub fn (lw: MirLower) method_writes(sym: String): Bool {
 // `avant_array_copy`, the routine `sorted` copies with; when the
 // elements are arrays, each element is replaced by its own copy, so no
 // buffer is shared at any level.
-pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty): MOperand {
+pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty, loc: Location): MOperand {
   b = lw.lw_b
   h = lw.hold(o, aty)
   c = b.temp(aty)
@@ -1087,8 +1094,25 @@ pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty): MOperand {
     b.branch(more, body, exit)
     b.at(body)
     el = lw.block_elem(c, aty, i)
-    cp = lw.send_copy(el, ity, inner)
+    cp = lw.send_copy(el, ity, inner, loc)
     lw.block_store(c, aty, i, cp)
+    lw.block_step(i, head)
+    b.at(exit)
+  } else if inner2 = t.inner, mir_shareable_holds_collection(inner2) {
+    n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), 1))))
+    nl = mir_bare_copy(n)
+    i = b.temp(mt_i32)
+    b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+    head = b.block()
+    body = b.block()
+    exit = b.block()
+    b.goto(head)
+    b.at(head)
+    more = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(i), b.copy_local(nl)))
+    b.branch(more, body, exit)
+    b.at(body)
+    el = lw.block_elem(c, aty, i)
+    lw.freeze_shareable(el, inner2, loc)
     lw.block_step(i, head)
     b.at(exit)
   }

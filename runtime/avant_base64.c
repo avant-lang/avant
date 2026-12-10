@@ -4,6 +4,7 @@
 #define BASE64_STATIC_DEFINE
 #include "libbase64.h"
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,13 +29,10 @@ static const int b64_force[] = {BASE64_FORCE_PLAIN, BASE64_FORCE_SSSE3, BASE64_F
                                 BASE64_FORCE_SSE42, BASE64_FORCE_AVX, BASE64_FORCE_AVX2};
 /* -1 until read; then the forced codec's index, or 6 for the library's choice. */
 static int b64_forced = -1;
+static pthread_once_t b64_once = PTHREAD_ONCE_INIT;
 
-static int b64_codec_forced(void) {
-  int k = __atomic_load_n(&b64_forced, __ATOMIC_ACQUIRE);
-  if (k >= 0) {
-    return k;
-  }
-  k = 6;
+static void b64_init_once(void) {
+  int k = 6;
   const char *v = getenv("AVANT_BASE64_CODEC");
   if (v && v[0]) {
     int i;
@@ -49,14 +47,27 @@ static int b64_codec_forced(void) {
       exit(2);
     }
   }
+  /* Warm up libbase64's global codec dispatch table once under pthread_once
+   * so concurrent encode/decode calls only perform read-only loads. */
+  struct base64_state st;
+  base64_stream_encode_init(&st, k < 6 ? b64_force[k] : 0);
   __atomic_store_n(&b64_forced, k, __ATOMIC_RELEASE);
-  return k;
 }
 
-/* The flags every call passes: 0, or the forced codec's. */
+static int b64_codec_forced(void) {
+  int k = __atomic_load_n(&b64_forced, __ATOMIC_ACQUIRE);
+  if (k >= 0) {
+    return k;
+  }
+  pthread_once(&b64_once, b64_init_once);
+  return __atomic_load_n(&b64_forced, __ATOMIC_ACQUIRE);
+}
+
+/* Ensures libbase64's codec is initialized once; returns 0 so libbase64
+ * never rewrites its global codec struct on subsequent calls. */
 static int b64_flags(void) {
-  int k = b64_codec_forced();
-  return k < 6 ? b64_force[k] : 0;
+  (void)b64_codec_forced();
+  return 0;
 }
 
 /* The codec the calls use, as an index of b64_names: the forced one, else

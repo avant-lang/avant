@@ -3,6 +3,7 @@ import type
 import ast
 import token
 import checker
+import checker.names
 import checker.spawn
 import checker.clone
 import typed_ir
@@ -1269,12 +1270,14 @@ pub fn (checker_self: Checker) check_send(expr: Expr) {
             checker_self.guarded.push(t)
             checker_self.guarded_at.push(arg.loc)
             checker_self.guarded_by.push("Channel.send")
+            checker_self.note_handles(t, arg.loc, "sync.Channel.send cannot send this ${t.show()}")
             return
           }
           if checker_self.guard_fresh(arg) {
             checker_self.guarded.push(t)
             checker_self.guarded_at.push(arg.loc)
             checker_self.guarded_by.push("Channel.send")
+            checker_self.note_handles(t, arg.loc, "sync.Channel.send cannot send this ${t.show()}")
             return
           }
         }
@@ -1292,7 +1295,7 @@ pub fn (checker_self: Checker) check_callback_new(expr: Expr) {
   }
   arg = expr.args[0]
   if t = arg.ty {
-    if !checker_self.send_crosses(t) {
+    if !checker_self.send_crosses(t) || holds_collection(t) {
       checker_self.fail(arg.loc, "sync.Callback.new: a ${t.show()} cannot be shared with a C callback: pass a plain value, a const class, a sync.Channel, a sync.Mutex, or a shareable fn closure")
       return
     }
@@ -1342,6 +1345,7 @@ pub class ClassWalk {
   pub at: String = ""
   pub owner: String = ""
   pub method: String = ""
+  pub self_name: String = "self"
   // name -> 1 rooted at self, 2 at a parameter, 3 either.
   pub roots: Hash(String, Int) = Hash(String, Int).new()
   pub params: Set(String) = Set(String).new()
@@ -1357,7 +1361,7 @@ pub class ClassWalk {
   }
 
   pub fn add_root(name: String, bits: Int) {
-    if bits == 0 || name == "_" || name == "self" {
+    if bits == 0 || name == "_" || name == self.self_name {
       return
     }
     old = self.root_of(name)
@@ -1395,6 +1399,8 @@ pub fn (checker_self: Checker) guarded_reach(t: Ty, seen: Set(String), out: Arra
     for f in t.fields {
       checker_self.guarded_reach(f.ty, seen, out)
     }
+  } else if t.is_adt() || t.is_array() || t.is_hash() || t.is_buf() || t.is_ptr() {
+    out.push(t)
   }
   if t.is_adt() {
     if info = t.members_of {
@@ -1423,7 +1429,11 @@ pub fn (checker_self: Checker) guarded_reach(t: Ty, seen: Set(String), out: Arra
 }
 
 pub fn (checker_self: Checker) guarded_method_of(ms: FuncSig, t: Ty): Bool {
-  if ms.node.generic || ms.node.type_method || ms.owner != t.name {
+  if ms.node.generic || ms.node.type_method {
+    return false
+  }
+  owner = if container_owner(t).size > 0 { container_owner(t) } else { checker_self.method_owner_name(t) }
+  if ms.owner != owner {
     return false
   }
   t.mod_name.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == t.mod_name
@@ -1436,17 +1446,27 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
   if types.size == 0 {
     return
   }
+  idx = 0
+  while idx < types.size {
+    ct = types[idx]
+    for ms in checker_self.methods {
+      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" && ms.node.name != "clone" {
+        checker_self.guarded_reach(ms.ret, seen, types)
+      }
+    }
+    idx += 1
+  }
   checked = Set(String).new()
   for ct in types {
     for ms in checker_self.methods {
-      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" {
+      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" && ms.node.name != "clone" {
         checked.add(ms.node.emit_name)
       }
     }
   }
   for ct in types {
     for ms in checker_self.methods {
-      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" {
+      if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" && ms.node.name != "clone" {
         w = ClassWalk.new()
         w.mutex = "sync.Mutex(${t.show()})"
         if by == "spawn" {
@@ -1464,6 +1484,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         w.at = "${base}:${at.line()}:${at.column()}"
         w.owner = ct.show()
         w.method = ms.node.name
+        w.self_name = fn_self_name(ms.node)
         w.checked = checked
         i = 0
         while i < ms.node.params.size && i < ms.params.size {
@@ -1514,7 +1535,7 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
     }
   }
   if k == ex_name {
-    if e.ident == "self" || e.implicit_field {
+    if e.ident == w.self_name || e.implicit_field {
       return 1
     }
     return w.root_of(e.ident)
@@ -1625,7 +1646,7 @@ pub fn (checker_self: Checker) cw_stmt_names(w: ClassWalk, st: Stmt): Int {
 pub fn (checker_self: Checker) cw_expr_names(w: ClassWalk, e: Expr): Int {
   bits = 0
   if e.kind == ex_name {
-    if e.ident == "self" || e.implicit_field {
+    if e.ident == w.self_name || e.implicit_field {
       bits = 1
     } else {
       bits = w.root_of(e.ident)
@@ -1660,7 +1681,7 @@ pub fn (checker_self: Checker) cw_expr_names(w: ClassWalk, e: Expr): Int {
 pub fn (checker_self: Checker) cw_local_base(w: ClassWalk, e: Expr): String {
   k = e.kind
   if k == ex_name {
-    if e.ident == "self" || e.implicit_field || w.params.has(e.ident) {
+    if e.ident == w.self_name || e.implicit_field || w.params.has(e.ident) {
       return ""
     }
     return e.ident
@@ -1727,6 +1748,11 @@ pub fn (checker_self: Checker) cw_alias_stmt(w: ClassWalk, st: Stmt) {
 }
 
 pub fn (checker_self: Checker) cw_alias_expr(w: ClassWalk, e: Expr) {
+  if e.kind == ex_binary {
+    if l = e.left, r = e.right, expr_is_else_guard(r) && r.ident.size > 0 {
+      w.add_root(r.ident, checker_self.cw_root(w, l))
+    }
+  }
   if e.kind == ex_call {
     if recv = e.receiver, array_stores_arg(e.callee) {
       base = checker_self.cw_local_base(w, recv)
@@ -1875,7 +1901,7 @@ pub fn (checker_self: Checker) cw_stmt(w: ClassWalk, st: Stmt) {
 pub fn (checker_self: Checker) cw_root_place(w: ClassWalk, e: Expr): Int {
   k = e.kind
   if k == ex_name {
-    if e.ident == "self" || e.implicit_field {
+    if e.ident == w.self_name || e.implicit_field {
       return 1
     }
     return w.root_of(e.ident)
@@ -1957,7 +1983,7 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
     }
   } else if e.resolved.size > 0 || e.indirect {
     ctor = e.callee == "new" && !e.indirect
-    known = !e.indirect && w.checked.has(e.resolved)
+    known = !e.indirect && (w.checked.has(e.resolved) || e.resolved.starts_with("__avant_clone_"))
     for a in e.args {
       bits = checker_self.cw_root(w, a)
       if bits != 0 && !known {

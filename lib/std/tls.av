@@ -475,7 +475,8 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
     _ = conn.set_write_timeout(timeout_ms)
   }
   req = Buf.new()
-  host_hdr = if u.port == 443 { u.host } else if u.host.contains(":") { "[${u.host}]:${u.port}" } else { "${u.host}:${u.port}" }
+  host_part = if u.host.contains(":") { "[${u.host}]" } else { u.host }
+  host_hdr = if u.port == 443 { host_part } else { "${host_part}:${u.port}" }
   req.push_str("${method} ${u.path} HTTP/1.1\r\n")
   has_host = false
   has_cl = false
@@ -825,6 +826,8 @@ pub class WssConn {
 
   pub fn recv_text(max_frame: Int = 16777216): String | TlsError {
     limit = if max_frame > 0 { max_frame } else { 16777216 }
+    frag_buf = Buf.new()
+    in_frag = false
     while true {
       hdr = self.read_exact_ws(2)?
       fin = (hdr[0] & 0x80) != 0
@@ -843,8 +846,14 @@ pub class WssConn {
       if is_control && (!fin || plen > 125) {
         return TlsError { msg: "invalid wss control frame" }
       }
-      if !(opcode == 0x1 || opcode == 0x2 || opcode == 0x8 || opcode == 0x9 || opcode == 0xA) {
+      if !(opcode == 0x0 || opcode == 0x1 || opcode == 0x2 || opcode == 0x8 || opcode == 0x9 || opcode == 0xA) {
         return TlsError { msg: "unsupported wss opcode ${opcode}" }
+      }
+      if opcode == 0x0 && !in_frag {
+        return TlsError { msg: "unexpected wss continuation frame" }
+      }
+      if (opcode == 0x1 || opcode == 0x2) && in_frag {
+        return TlsError { msg: "unexpected wss data frame during fragmented message" }
       }
       if plen == 126 {
         ext = self.read_exact_ws(2)?
@@ -859,7 +868,7 @@ pub class WssConn {
           plen = (plen << 8) | ext[i]
         }
       }
-      if plen < 0 || plen > limit {
+      if plen < 0 || plen > limit || (!is_control && plen > limit - frag_buf.size) {
         return TlsError { msg: "wss frame length ${plen} exceeds maximum (${limit})" }
       }
       m0 = 0
@@ -895,7 +904,18 @@ pub class WssConn {
         // Ignore unsolicited Pong frames and continue waiting for text.
         continue
       }
-      if s = String.from_utf8(unmasked) {
+      if !fin {
+        in_frag = true
+        frag_buf.push_bytes(unmasked)
+        continue
+      }
+      msg_bytes = if in_frag {
+        frag_buf.push_bytes(unmasked)
+        frag_buf.to_bytes()
+      } else {
+        unmasked
+      }
+      if s = String.from_utf8(msg_bytes) {
         return s
       }
       return TlsError { msg: "invalid UTF-8 in wss text frame" }

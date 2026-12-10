@@ -182,6 +182,13 @@ class UpWalk {
         return self.allow_trap && up_direct(st) && st.callee.starts_with("avant_trap_")
       }
       if st.kind == msk_assign {
+        if !self.allow_trap {
+          if r = st.rv {
+            if r.kind == mrk_checked || (r.kind == mrk_unary && r.op == mop_neg_chk) || (r.kind == mrk_binary && (r.op == mop_div || r.op == mop_rem || r.op == mop_shl || r.op == mop_shr)) {
+              return false
+            }
+          }
+        }
         if p = st.place {
           if p.last_deref() >= 0 {
             // A store into memory: never a local's value; not through a
@@ -214,7 +221,11 @@ class UpWalk {
             s.k[p.local] = nk
           }
         }
-      } else if st.kind != msk_check_bounds && st.kind != msk_barrier && st.kind != msk_barrier_at {
+      } else if st.kind == msk_check_bounds {
+        if !self.allow_trap {
+          return false
+        }
+      } else if st.kind != msk_barrier && st.kind != msk_barrier_at {
         // A bounds check traps or goes on; a barrier neither collects nor
         // touches the hash's values; anything else stops the pass.
         return false

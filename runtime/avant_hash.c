@@ -2278,12 +2278,37 @@ void avant_hash_user(void *hp, void *hashfn, void *eqfn) {
  * deeper ones are not guarded. */
 #define PROBE_MAX 64
 static __thread AvantHash *const *g_probes[PROBE_MAX];
+static __thread AvantHash *const **g_probes_far;
+static __thread int g_probes_far_cap;
 static __thread int g_probe_n;
+
+static __attribute__((noinline, cold)) void probe_push_far(AvantHash *const *hh, int n) {
+  int idx = n - PROBE_MAX;
+  if (idx >= g_probes_far_cap) {
+    int next = g_probes_far_cap ? g_probes_far_cap * 2 : 64;
+    while (next <= idx) {
+      if (next > INT32_MAX / 2) {
+        avant_trap_text("Hash user-key probe nesting overflow");
+      }
+      next *= 2;
+    }
+    AvantHash *const **grown = (AvantHash *const **)realloc(
+        g_probes_far, (size_t)next * sizeof(AvantHash *const *));
+    if (!grown) {
+      avant_trap_text("out of memory tracking nested Hash user-key probes");
+    }
+    g_probes_far = grown;
+    g_probes_far_cap = next;
+  }
+  g_probes_far[idx] = hh;
+}
 
 static inline void probe_push(AvantHash *const *hh) {
   int n = g_probe_n;
-  if (n < PROBE_MAX) {
+  if (__builtin_expect(n < PROBE_MAX, 1)) {
     g_probes[n] = hh;
+  } else {
+    probe_push_far(hh, n);
   }
   g_probe_n = n + 1;
 }
@@ -2305,9 +2330,19 @@ __attribute__((visibility("hidden"))) void avant_hash_probe_drop(int n) {
 static __attribute__((noinline, cold)) void probe_guard_slow(const AvantHash *h, int32_t op) {
   static const char *names[] = {"a store", "delete", "clear"};
   int i;
-  int n = g_probe_n < PROBE_MAX ? g_probe_n : PROBE_MAX;
-  for (i = 0; i < n; i++) {
+  int n = g_probe_n;
+  int near_n = n < PROBE_MAX ? n : PROBE_MAX;
+  for (i = 0; i < near_n; i++) {
     if (*g_probes[i] == h) {
+      char text[256];
+      snprintf(text, sizeof(text),
+               "%s on a Hash while its key's own hash or equals runs for it: the probe that called them would read moved entries; a key type's hash and equals must not change the table they are called for",
+               op >= 0 && op <= 2 ? names[op] : "a change");
+      avant_trap_text(text);
+    }
+  }
+  for (i = PROBE_MAX; i < n; i++) {
+    if (*g_probes_far[i - PROBE_MAX] == h) {
       char text[256];
       snprintf(text, sizeof(text),
                "%s on a Hash while its key's own hash or equals runs for it: the probe that called them would read moved entries; a key type's hash and equals must not change the table they are called for",
