@@ -31,6 +31,7 @@ import checker
 class InitWalk {
   pub cls: String = ""
   pub ty: Ty
+  pub self_name: String = "self"
   pub required: Array(String) = []
   pub stores: Array(String) = []
   pub dirty: Array(String) = []
@@ -142,6 +143,7 @@ pub fn (checker_self: Checker) check_class_init(cdef: ClassDef, ty: Ty) {
     }
   }
   if f = init {
+    w.self_name = fn_self_name(f)
     set: Array(String) = []
     out = checker_self.init_stmts(w, f.body, set)
     if w.failed {
@@ -204,7 +206,7 @@ pub fn (checker_self: Checker) init_stmts(w: InitWalk, stmts: Array(Stmt), start
 // sets, or "".
 fn (w: InitWalk) written(target: Expr): String {
   if target.kind == ex_field {
-    if obj = target.object, obj.kind == ex_name && obj.ident == "self", ft = w.ty.field_named(target.ident) {
+    if obj = target.object, obj.kind == ex_name && obj.ident == w.self_name, ft = w.ty.field_named(target.ident) {
       return target.ident
     }
   }
@@ -441,7 +443,7 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
   }
   k = e.kind
   if k == ex_name {
-    if e.ident == "self" {
+    if e.ident == w.self_name {
       checker_self.init_escape(w, e.loc, set, "self is used as a value")
       return
     }
@@ -457,7 +459,7 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
   }
   if k == ex_field {
     if obj = e.object {
-      if obj.kind == ex_name && obj.ident == "self" {
+      if obj.kind == ex_name && obj.ident == w.self_name {
         if ft = w.ty.field_named(e.ident) {
           if deferred {
             checker_self.init_escape(w, e.loc, set, "a lambda uses the receiver")
@@ -475,7 +477,7 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
   }
   if k == ex_call {
     if r = e.receiver {
-      if r.kind == ex_name && r.ident == "self" {
+      if r.kind == ex_name && r.ident == w.self_name {
         checker_self.init_escape(w, e.loc, set, "a method of self is called")
       } else {
         checker_self.init_expr(w, r, set, deferred)

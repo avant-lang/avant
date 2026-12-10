@@ -793,19 +793,28 @@ static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead) {
  * limits) is the program's error: the text of its trap is returned
  * (this thread's buffer, read at once), and std.http raises it, naming
  * the program's call; NULL when the limit is set. */
+/* gc-lint: holds nothing (msg is C stack memory; name is not read after alloc). */
 const char *avant_http_set_limit(void *srvp, const char *name, avant_int which,
                                  avant_int a, avant_int b) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   long long top = (which == 3 || which == 4) ? (1LL << 62) : (which == 7 || which == 8) ? HTTP_IDLE_MAX_MS : INT32_MAX;
   if (a < 0 || b < 0 || a > top || b > INT32_MAX) {
-    static _Thread_local char msg[200];
+    char msg[200];
+    int k;
     if (which == 2) {
-      snprintf(msg, sizeof msg, "http.Server.%s(%lld, %lld): a limit is 0 (off) to %lld", name, (long long)a,
-               (long long)b, top);
+      k = snprintf(msg, sizeof msg, "http.Server.%s(%lld, %lld): a limit is 0 (off) to %lld", name, (long long)a,
+                   (long long)b, top);
     } else {
-      snprintf(msg, sizeof msg, "http.Server.%s(%lld): a limit is 0 (off) to %lld", name, (long long)a, top);
+      k = snprintf(msg, sizeof msg, "http.Server.%s(%lld): a limit is 0 (off) to %lld", name, (long long)a, top);
     }
-    return msg;
+    size_t mn = (k > 0) ? ((size_t)k < sizeof msg ? (size_t)k : sizeof msg - 1) : 0;
+    char *out = avant_str_alloc(mn);
+    if (mn > 0) {
+      memcpy(out, msg, mn);
+    }
+    out[mn] = 0;
+    avant_str_tag(out);
+    return out;
   }
   if (!srv) {
     return NULL;

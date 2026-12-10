@@ -529,16 +529,36 @@ pub fn (checker_self: Checker) bound_anchor_of(e: Expr): Int {
   0
 }
 
-pub fn (checker_self: Checker) bound_cont_of(e: Expr): String {
-  if e.kind == ex_field {
-    if e.ident == "size" {
-      if obj = e.object, obj.kind == ex_name {
-        if obj.implicit_field {
-          return ""
-        }
-        return obj.ident
-      }
+pub fn (checker_self: Checker) is_builtin_size(e: Expr): Bool {
+  if e.kind != ex_field || e.method_call || e.ident != "size" {
+    return false
+  }
+  if obj = e.object {
+    ot_opt: Ty? = if t = obj.ty {
+      t
+    } else if obj.kind == ex_name && !obj.implicit_field {
+      checker_self.lookup(obj.ident)
+    } else {
+      nil
     }
+    if ot = ot_opt {
+      return ot.is_array() || ot.is_string() || ot.is_bytes() || ot.is_buf() || ot.is_hash() || ot.is_carray()
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) bound_cont_of(e: Expr): String {
+  if checker_self.is_builtin_size(e) {
+    if obj = e.object, obj.kind == ex_name {
+      if obj.implicit_field {
+        return ""
+      }
+      return obj.ident
+    }
+    return ""
+  }
+  if e.kind == ex_field {
     return ""
   }
   if e.kind == ex_name {
@@ -604,10 +624,8 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
   if val.kind == ex_int {
     return true
   }
-  if val.kind == ex_field {
-    if val.ident == "size" {
-      return true
-    }
+  if checker_self.is_builtin_size(val) {
+    return true
   }
   if val.kind == ex_name {
     return checker_self.nn_has(val.ident)
@@ -700,12 +718,10 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
           checker_self.nn_remove(v)
         }
         sv_done = false
-        if val.kind == ex_field {
-          if val.ident == "size" {
-            if obj = val.object, obj.kind == ex_name {
-              checker_self.sv_put(v, obj.ident, checker_self.next_stamp())
-              sv_done = true
-            }
+        if checker_self.is_builtin_size(val) {
+          if obj = val.object, obj.kind == ex_name {
+            checker_self.sv_put(v, obj.ident, checker_self.next_stamp())
+            sv_done = true
           }
         }
         if val.kind == ex_array_new {
@@ -1423,7 +1439,7 @@ pub fn (checker_self: Checker) expr_nonneg(e: Expr): Bool {
     return checker_self.sqrt_src_nonneg(e)
   }
   if e.kind == ex_field {
-    return e.ident == "size"
+    return checker_self.is_builtin_size(e)
   }
   if e.kind == ex_binary {
     if e.op == tk_star || e.op == tk_plus {
@@ -1454,7 +1470,7 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     return 3037000499
   }
   if e.kind == ex_field {
-    if e.ident == "size" {
+    if checker_self.is_builtin_size(e) {
       return 2147483647
     }
     return -1

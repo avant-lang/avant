@@ -1119,6 +1119,12 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
       if lw.failed() {
         return b.pl(0)
       }
+      if p.last_deref() >= 0 && mir_has_switch(ix) {
+        tb = b.temp(b.func.locals[p.local].ty)
+        b.assign(b.pl(tb), b.rv_use(b.copy_local(p.local)))
+        p = lw.clone_place(p)
+        p.local = tb
+      }
       i0 = lw.lower_index(ix)
       if lw.failed() {
         return b.pl(0)
@@ -1133,6 +1139,7 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
     if lw.failed() {
       return b.pl(0)
     }
+    o = lw.snap(o, ix)
     lw.at(e.loc)
     pt = lw.ety(arr)
     h = lw.hold(o, pt)

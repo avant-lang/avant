@@ -844,7 +844,7 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
       in_init = "${om}.${fnn.owner}"
     }
     owner_ty = checker_self.const_owner_of(fnn)
-    checker_self.startup_const_stores(fnn.body, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(fnn.body, in_init, fn_self_name(fnn), owner_ty, cls, owners, rw)
     if checker_self.has_err() {
       return
     }
@@ -852,7 +852,7 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
   for cdef in checker_self.program.classes {
     for fl in cdef.fields {
       if d = fl.default {
-        checker_self.startup_const_stores_expr(d, "", nil, cls, owners, rw)
+        checker_self.startup_const_stores_expr(d, "", "", nil, cls, owners, rw)
         if checker_self.has_err() {
           return
         }
@@ -862,7 +862,7 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
   for sdef in checker_self.program.structs {
     for fl in sdef.fields {
       if d = fl.default {
-        checker_self.startup_const_stores_expr(d, "", nil, cls, owners, rw)
+        checker_self.startup_const_stores_expr(d, "", "", nil, cls, owners, rw)
         if checker_self.has_err() {
           return
         }
@@ -871,7 +871,7 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
   }
 }
 
-pub fn (checker_self: Checker) startup_const_stores(body: Array(Stmt), in_init: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
+pub fn (checker_self: Checker) startup_const_stores(body: Array(Stmt), in_init: String, self_name: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
   for st in body {
     if checker_self.has_err() {
       return
@@ -881,7 +881,7 @@ pub fn (checker_self: Checker) startup_const_stores(body: Array(Stmt), in_init: 
         if obj = startup_const_class_owner(t, owner_ty, cls) {
           ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
           if o = ot_opt, o.is_class() {
-            self_store = obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            self_store = obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
             for i, c in cls {
               if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
                 fname = if t.kind == ex_field || t.kind == ex_name { t.ident } else { "element" }
@@ -896,17 +896,17 @@ pub fn (checker_self: Checker) startup_const_stores(body: Array(Stmt), in_init: 
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.startup_const_stores_expr(x, in_init, owner_ty, cls, owners, rw)
+        checker_self.startup_const_stores_expr(x, in_init, self_name, owner_ty, cls, owners, rw)
       }
     }
-    checker_self.startup_const_stores(st.pre, in_init, owner_ty, cls, owners, rw)
-    checker_self.startup_const_stores(st.then_body, in_init, owner_ty, cls, owners, rw)
-    checker_self.startup_const_stores(st.else_body, in_init, owner_ty, cls, owners, rw)
-    checker_self.startup_const_stores(st.body, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.pre, in_init, self_name, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.then_body, in_init, self_name, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.else_body, in_init, self_name, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(st.body, in_init, self_name, owner_ty, cls, owners, rw)
   }
 }
 
-pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
+pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: String, self_name: String, owner_ty: Ty?, cls: Array(Ty), owners: Array(ConstDef), rw: ReceiverWrites) {
   if e.kind == ex_call && e.callee == "initialize" && !e.indirect {
     if rec = e.receiver, o = rec.ty, o.is_class() {
       for i, c in cls {
@@ -935,7 +935,7 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
         if obj = startup_const_class_owner(rec, owner_ty, cls) {
           ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
           if o = ot_opt, o.is_class() {
-            self_store = obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            self_store = obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
             for i, c in cls {
               if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
                 rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
@@ -955,7 +955,7 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
         if obj = startup_const_class_owner(rec, owner_ty, cls) {
           ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_ty } else { obj.ty }
           if o = ot_opt, o.is_class() {
-            self_store = obj.kind == ex_name && (obj.ident == "self" || obj.implicit_field)
+            self_store = obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
             for i, c in cls {
               if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
                 rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
@@ -971,29 +971,29 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
   }
   if b = e.block {
     nested_init = if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") { "" } else { in_init }
-    checker_self.startup_const_stores(b.body, nested_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(b.body, nested_init, self_name, owner_ty, cls, owners, rw)
   }
   for cs in e.cases {
-    checker_self.startup_const_stores(cs.body, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores(cs.body, in_init, self_name, owner_ty, cls, owners, rw)
   }
-  checker_self.startup_const_stores(e.else_body, in_init, owner_ty, cls, owners, rw)
+  checker_self.startup_const_stores(e.else_body, in_init, self_name, owner_ty, cls, owners, rw)
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
     if y = x {
-      checker_self.startup_const_stores_expr(y, in_init, owner_ty, cls, owners, rw)
+      checker_self.startup_const_stores_expr(y, in_init, self_name, owner_ty, cls, owners, rw)
     }
   }
   for a in e.args {
-    checker_self.startup_const_stores_expr(a, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores_expr(a, in_init, self_name, owner_ty, cls, owners, rw)
   }
   for a2 in e.elems {
-    checker_self.startup_const_stores_expr(a2, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores_expr(a2, in_init, self_name, owner_ty, cls, owners, rw)
   }
   for a3 in e.field_exprs {
-    checker_self.startup_const_stores_expr(a3, in_init, owner_ty, cls, owners, rw)
+    checker_self.startup_const_stores_expr(a3, in_init, self_name, owner_ty, cls, owners, rw)
   }
   for part in e.parts {
     if pe = part.expr {
-      checker_self.startup_const_stores_expr(pe, in_init, owner_ty, cls, owners, rw)
+      checker_self.startup_const_stores_expr(pe, in_init, self_name, owner_ty, cls, owners, rw)
     }
   }
 }
@@ -1028,15 +1028,19 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
         stmts: Array(Stmt) = []
         exprs: Array(Expr) = []
         const_flat(g.body, stmts, exprs)
-        for e in exprs {
+        ei = 0
+        while ei < exprs.size {
+          e = exprs[ei]
+          ei += 1
           if e.kind == ex_const_ref {
             for d2 in checker_self.program.startup_consts {
               if d2.slot == e.resolved && d2.order >= d.order {
                 checker_self.clear_poison()
+                how_msg = if how.size > 0 { how } else { "a field default" }
                 if d2.order == d.order {
-                  checker_self.fail(d.loc, "the value of constant ${d.name} reads ${d.name} itself (through ${how})")
+                  checker_self.fail(d.loc, "the value of constant ${d.name} reads ${d.name} itself (through ${how_msg})")
                 } else {
-                  checker_self.fail(d.loc, "the value of constant ${d.name} reads the constant ${d2.name} through ${how}, and ${d2.name} is computed after it (${checker_self.const_where(d2)}): constants are computed in the order they are written, a module's after those of the modules it imports")
+                  checker_self.fail(d.loc, "the value of constant ${d.name} reads the constant ${d2.name} through ${how_msg}, and ${d2.name} is computed after it (${checker_self.const_where(d2)}): constants are computed in the order they are written, a module's after those of the modules it imports")
                 }
                 return
               }
@@ -1051,6 +1055,17 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
               for g2 in all {
                 if g2.name == "initialize" && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
                   callees.push(g2.emit_name)
+                }
+              }
+              if t.is_class() && seen.add("#defaults:${t.mod_name}.${t.name}") {
+                for cdef in checker_self.program.classes {
+                  if cdef.name == t.name && cdef.mod_name == t.mod_name {
+                    for fl in cdef.fields {
+                      if df = fl.default {
+                        const_flat_expr(df, stmts, exprs)
+                      }
+                    }
+                  }
                 }
               }
             }

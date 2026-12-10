@@ -7503,6 +7503,10 @@ pub class Checker {
     }
     l = arm.labels[0]
     if l.kind == lb_type && l.bind != "_" && l.bind.size > 0 && disc.is_union() {
+      if self.self_name.size > 0 && l.bind == self.self_name {
+        fail(l.loc, "switch arm cannot bind ${l.bind}: ${l.bind} is this method's receiver")
+        return
+      }
       idx = l.int_val
       if idx >= 0 && idx < disc.members.size {
         bind(l.bind, disc.members[idx])
@@ -7513,6 +7517,10 @@ pub class Checker {
       ps = disc.adt_payloads(l.int_val)
       for j, bn in l.binds {
         if bn != "_" && j < ps.size {
+          if self.self_name.size > 0 && bn == self.self_name {
+            fail(l.loc, "switch arm cannot bind ${bn}: ${bn} is this method's receiver")
+            return
+          }
           bind(bn, ps[j])
         }
       }
