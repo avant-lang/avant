@@ -73,7 +73,30 @@ static CXType unwrap(CXType t) {
   return t;
 }
 
+static CXType unqual_canon(CXType t) {
+  CXType canon = clang_getCanonicalType(t);
+  CXCursor decl = clang_getTypeDeclaration(canon);
+  if (!clang_Cursor_isNull(decl)) {
+    CXType dt = clang_getCursorType(decl);
+    if (dt.kind != CXType_Invalid) {
+      return clang_getCanonicalType(dt);
+    }
+  }
+  return canon;
+}
+
 static const char *strip_struct(const char *spelling) {
+  for (;;) {
+    if (strncmp(spelling, "const ", 6) == 0) {
+      spelling += 6;
+    } else if (strncmp(spelling, "volatile ", 9) == 0) {
+      spelling += 9;
+    } else if (strncmp(spelling, "restrict ", 9) == 0) {
+      spelling += 9;
+    } else {
+      break;
+    }
+  }
   if (strncmp(spelling, "struct ", 7) == 0) {
     return spelling + 7;
   }
@@ -82,9 +105,6 @@ static const char *strip_struct(const char *spelling) {
   }
   if (strncmp(spelling, "enum ", 5) == 0) {
     return spelling + 5;
-  }
-  if (strncmp(spelling, "const ", 6) == 0) {
-    return strip_struct(spelling + 6);
   }
   return spelling;
 }
@@ -451,6 +471,7 @@ static long long align_up(long long n, int a) {
 
 static RecInfo *find_rec(Bind *b, CXType canon) {
   int i;
+  canon = unqual_canon(canon);
   for (i = 0; i < b->nrecs; i++) {
     if (clang_equalTypes(b->recs[i].canon, canon)) {
       return &b->recs[i];
@@ -484,7 +505,7 @@ static RecInfo *add_rec(Bind *b, CXType canon) {
   }
   rec = &b->recs[b->nrecs++];
   memset(rec, 0, sizeof(*rec));
-  rec->canon = clang_getCanonicalType(canon);
+  rec->canon = unqual_canon(canon);
   return rec;
 }
 
@@ -498,7 +519,7 @@ static RecInfo *rec_of(Bind *b, CXType t) {
   if (!is_struct_record(t)) {
     return NULL;
   }
-  canon = clang_getCanonicalType(t);
+  canon = unqual_canon(t);
   rec = find_rec(b, canon);
   if (!rec) {
     rec = add_rec(b, canon);
@@ -554,7 +575,7 @@ static EnumInfo *enum_of(Bind *b, CXType t) {
   if (t.kind != CXType_Enum) {
     return NULL;
   }
-  canon = clang_getCanonicalType(t);
+  canon = unqual_canon(t);
   for (i = 0; i < b->nenums; i++) {
     if (clang_equalTypes(b->enums[i].canon, canon)) {
       return &b->enums[i];
@@ -960,7 +981,7 @@ static const char *bind_enum_scalar(Bind *b, CXType t) {
   int i;
   CXType canon;
   t = unwrap(t);
-  canon = clang_getCanonicalType(t);
+  canon = unqual_canon(t);
   if (clang_Type_getSizeOf(t) == 4 && b) {
     for (i = 0; i < b->nenums; i++) {
       if (clang_equalTypes(b->enums[i].canon, canon) && !b->enums[i].wide) {
@@ -981,7 +1002,7 @@ static const char *bind_enum_name(Bind *b, CXType t) {
   if (t.kind != CXType_Enum) {
     return NULL;
   }
-  canon = clang_getCanonicalType(t);
+  canon = unqual_canon(t);
   for (i = 0; i < b->nenums; i++) {
     if (b->enums[i].accepted && clang_equalTypes(b->enums[i].canon, canon)) {
       return b->enums[i].avant;
@@ -1094,7 +1115,7 @@ static int field_ptr_text(Bind *b, CXType pointee, char *out, size_t n) {
     return snprintf(out, n, "Ptr(%s?)", inner) < (int)n;
   }
   if (pointee.kind == CXType_Record && is_struct_record(pointee)) {
-    RecInfo *rec = find_rec(b, clang_getCanonicalType(pointee));
+    RecInfo *rec = find_rec(b, unqual_canon(pointee));
     if (!rec || !rec->avant[0]) {
       return 0;
     }
@@ -1166,7 +1187,7 @@ static int map_field_type(Bind *b, CXType t, char *avant, size_t avant_n, int *s
       return 1;
     }
     if (pointee.kind == CXType_Record && is_struct_record(pointee)) {
-      RecInfo *inner = find_rec(b, clang_getCanonicalType(pointee));
+      RecInfo *inner = find_rec(b, unqual_canon(pointee));
       if (!inner || !inner->avant[0]) {
         snprintf(reason, reason_n, "pointer to an unnamed record; skipped");
         return 0;
@@ -1197,7 +1218,7 @@ static int map_field_type(Bind *b, CXType t, char *avant, size_t avant_n, int *s
       snprintf(reason, reason_n, "union field; skipped");
       return 0;
     }
-    inner = find_rec(b, clang_getCanonicalType(t));
+    inner = find_rec(b, unqual_canon(t));
     if (inner && !inner->decided) {
       decide_rec(b, inner);
     }
@@ -1485,7 +1506,7 @@ static int bind_record_collided(Bind *b, CXType t, const char *fallback_name) {
   if (t.kind != CXType_Record) {
     return 0;
   }
-  rec = find_rec(b, clang_getCanonicalType(t));
+  rec = find_rec(b, unqual_canon(t));
   if (rec && rec->collided) {
     return 1;
   }
@@ -1508,7 +1529,7 @@ static int bind_record_name(Bind *b, CXType t, char *out, size_t n) {
   if (t.kind != CXType_Record) {
     return 0;
   }
-  rec = find_rec(b, clang_getCanonicalType(t));
+  rec = find_rec(b, unqual_canon(t));
   if (!rec || !rec->avant[0]) {
     return 0;
   }

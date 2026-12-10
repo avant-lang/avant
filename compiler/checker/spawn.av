@@ -201,7 +201,7 @@ pub fn (checker_self: Checker) note_handles_seen(ty: Ty, loc: Location, what: St
     }
     return
   }
-  if ty.is_array() {
+  if ty.is_array() || ty.is_carray() {
     if e = ty.inner {
       checker_self.note_handles_seen(e, loc, what, seen)
     }
@@ -529,6 +529,12 @@ pub fn (checker_self: Checker) ty_needs_share_freeze_seen(ty: Ty, seen: Set(Stri
   }
   if ty.is_array() || ty.is_hash() {
     return true
+  }
+  if ty.is_carray() {
+    if e = ty.inner {
+      return checker_self.ty_needs_share_freeze_seen(e, seen)
+    }
+    return false
   }
   if ty.is_class() && ty.is_const {
     key = "C:${ty.mod_name}::${ty.name}"
@@ -1237,7 +1243,7 @@ pub fn ty_contains_fn_seen(ty: Ty, seen: Set(String)): Bool {
   if ty.is_fn() {
     return true
   }
-  if ty.is_array() {
+  if ty.is_array() || ty.is_carray() {
     if e = ty.inner {
       return ty_contains_fn_seen(e, seen)
     }
@@ -1308,6 +1314,12 @@ pub fn holds_collection(ty: Ty): Bool {
 pub fn holds_collection_seen(ty: Ty, seen: Set(String)): Bool {
   if ty.is_array() || ty.is_hash() || ty.is_set() {
     return true
+  }
+  if ty.is_carray() {
+    if e = ty.inner {
+      return holds_collection_seen(e, seen)
+    }
+    return false
   }
   if ty.is_struct() {
     key = "S:${ty.mod_name}::${ty.name}"

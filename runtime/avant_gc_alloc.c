@@ -1350,6 +1350,8 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
     gc_tl_settle(&gc_thread);
     gc_fast_clear();
   }
+  /* avant_alloc() intentionally leaves gc_fin_pending for top-level drain points (avant_gc_collect, avant_gc_hold_end,
+   * avant_gc_finalizer_add, etc.) and never runs user finalizers synchronously, preventing Mutex self-deadlocks and container-growth re-entrancy. */
   gc_maybe_collect();
   shared = atomic_load_explicit(&g_avant_shared, memory_order_acquire) != 0;
   if (large) {

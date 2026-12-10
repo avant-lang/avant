@@ -1534,8 +1534,8 @@ fn wp_expr(p: WalkProof, e: Expr) {
         return
       }
     }
-    if k == ex_call && (e.indirect || e.callee == "#gc.collect") {
-      // A function value's call or gc.collect(): what it runs may lead anywhere.
+    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect") {
+      // A function value's call, C library call, or gc.collect(): what it runs may lead anywhere.
       p.ok = false
       return
     }
@@ -1762,7 +1762,7 @@ fn ws_expr(sc: WsScan, e: Expr) {
         sc.unknown = true
       }
     }
-    if k == ex_call && (e.indirect || e.callee == "#gc.collect") {
+    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect") {
       sc.unknown = true
     }
   }

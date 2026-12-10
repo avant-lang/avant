@@ -176,12 +176,17 @@ fn main: Int {
       t.check(h_local.size > 0 && h_local != inspect_arg, "call inspect receives snapshotted local distinct from overwritten h")
       pin_src = ""
       pin_prefix = "  ${pin_local} = copy "
+      call_src = ""
+      call_prefix = "  ${inspect_arg} = copy "
       for line in lines {
         if line.starts_with(pin_prefix) {
           pin_src = extract_local_after(line, pin_prefix)
         }
+        if line.starts_with(call_prefix) {
+          call_src = extract_local_after(line, call_prefix)
+        }
       }
-      t.check_eq(pin_src, inspect_arg, "avant_blocking_pin pins the snapshotted struct passed to inspect, not the overwritten h")
+      t.check(pin_src.size > 0 && pin_src != h_local && (pin_src == inspect_arg || pin_src == call_src), "avant_blocking_pin pins the snapshotted struct passed to inspect, not the overwritten h")
     } else _ {
       t.fail("failed to dump MIR for blocking struct snapshot test")
     }

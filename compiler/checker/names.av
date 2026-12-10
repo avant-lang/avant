@@ -539,6 +539,15 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
     }
     return false
   }
+  if a.is_carray() {
+    if !b.is_carray() || a.count != b.count {
+      return false
+    }
+    if ae = a.inner, be = b.inner {
+      return ae.c_scalar == be.c_scalar && ty_eq_sig(ae, be, ap, bp)
+    }
+    return false
+  }
   if a.is_array() {
     if ae = a.inner, be = b.inner {
       return ty_eq_sig(ae, be, ap, bp)
