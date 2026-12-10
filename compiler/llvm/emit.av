@@ -438,6 +438,12 @@ fn ll_const_facts(e: LlEmit) {
     }
   }
   e.const_fields = fields
+  e.global_nonnull = Set(String).new()
+  for g in e.m.globals {
+    if g.nonnull {
+      e.global_nonnull.add(g.symbol)
+    }
+  }
 }
 
 // The locals of f holding a slot's address, and those holding the value
@@ -445,11 +451,14 @@ fn ll_const_facts(e: LlEmit) {
 // start-up reaches).
 fn ll_const_locals(e: LlEmit, f: MFunc) {
   e.cslots = Set(Int).new()
+  e.cslots_nonnull = Set(Int).new()
   e.cvals = Set(Int).new()
   if e.startup_reach.has(f.symbol) {
     return
   }
   slots = Set(Int).new()
+  nn_slots = Set(Int).new()
+  may_null = Set(Int).new()
   vals = Set(Int).new()
   other = Set(Int).new()
   for blk in f.blocks {
@@ -461,6 +470,11 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
             if a = r.a {
               if a.kind == mok_global {
                 kind = 1
+                if e.global_nonnull.has(a.text) {
+                  nn_slots.add(pl.local)
+                } else {
+                  may_null.add(pl.local)
+                }
               } else if ap = a.place, ap.proj.size == 1 && ap.proj[0].kind == mpk_deref && slots.has(ap.local) {
                 kind = 2
               }
@@ -482,6 +496,9 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
   for k in slots {
     if !other.has(k) && !f.is_param(k) {
       e.cslots.add(k)
+      if nn_slots.has(k) && !may_null.has(k) {
+        e.cslots_nonnull.add(k)
+      }
     }
   }
   for k2 in vals {

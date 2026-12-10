@@ -1167,7 +1167,7 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
     h = lw.hold(v, mt)
     if b.types.kind(mt) == mk_ref {
       for m in t.members {
-        if !m.is_nil() && mir_shareable_holds_collection(m) {
+        if !m.no_payload() && mir_shareable_holds_collection(m) {
           lw.at(loc)
           do_b = b.block()
           done_b = b.block()
@@ -1187,7 +1187,7 @@ pub fn (lw: MirLower) emit_freeze_composite_body(v: MOperand, t: Ty, mt: Int, lo
     tag = lw.hold(lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(h), 0)))), mt_i32)
     slot = 0
     for mi, m in t.members {
-      if m.is_nil() {
+      if m.no_payload() {
         continue
       }
       if mir_shareable_holds_collection(m) {

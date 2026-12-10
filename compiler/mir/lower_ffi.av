@@ -1124,7 +1124,8 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
         return b.pl(0)
       }
       lw.at(e.loc)
-      k0 = lw.hold(i0, mt_int)
+      k0 = b.temp(mt_int)
+      b.assign(b.pl(k0), b.rv_use(i0))
       b.check_bounds(b.copy_local(k0), b.c_i64(at.count))
       return b.index(p, b.copy_local(k0))
     }
@@ -1140,7 +1141,8 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
       return b.pl(0)
     }
     lw.at(e.loc)
-    k = lw.hold(i, mt_int)
+    k = b.temp(mt_int)
+    b.assign(b.pl(k), b.rv_use(i))
     isnull = lw.tmp(mt_bool, b.rv_cmp(mop_eq, b.copy_local(h), b.c_null(pt)))
     ok = lw.trap_open(isnull, true)
     targs: Array(MOperand) = []

@@ -478,6 +478,36 @@ static __thread int g_held_n;
 static __thread uint64_t *g_held_far;
 static __thread int g_held_far_cap;
 
+static __thread void **g_bpins;
+static __thread int32_t g_bpin_n;
+static __thread int32_t g_bpin_cap;
+
+static pthread_once_t task_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t task_tls_key;
+static int task_tls_keyed;
+
+static void task_tls_exit(void *p) {
+  (void)p;
+  free(g_held_far);
+  g_held_far = NULL;
+  g_held_far_cap = 0;
+  free(g_bpins);
+  g_bpins = NULL;
+  g_bpin_n = 0;
+  g_bpin_cap = 0;
+}
+
+static void task_tls_key_make(void) {
+  task_tls_keyed = pthread_key_create(&task_tls_key, task_tls_exit) == 0;
+}
+
+static void task_tls_register(void *p) {
+  (void)pthread_once(&task_tls_once, task_tls_key_make);
+  if (task_tls_keyed) {
+    (void)pthread_setspecific(task_tls_key, p);
+  }
+}
+
 /* The number of the gate held at depth N (0: the outermost). */
 static inline uint64_t held_at(int n) {
   return n < HELD_MAX ? g_held[n] : g_held_far[n - HELD_MAX];
@@ -486,6 +516,7 @@ static inline uint64_t held_at(int n) {
 static __attribute__((noinline, cold)) void held_far(int n, uint64_t id) {
   int k = n - HELD_MAX;
   if (k >= g_held_far_cap) {
+    int first = (g_held_far == NULL);
     int cap = g_held_far_cap ? g_held_far_cap * 2 : 32;
     uint64_t *np = (uint64_t *)realloc(g_held_far, (size_t)cap * sizeof(uint64_t));
     if (!np) {
@@ -493,6 +524,9 @@ static __attribute__((noinline, cold)) void held_far(int n, uint64_t id) {
     }
     g_held_far = np;
     g_held_far_cap = cap;
+    if (first) {
+      task_tls_register(np);
+    }
   }
   g_held_far[k] = id;
 }
@@ -1086,16 +1120,13 @@ void avant_blocking_end(void) {
  * read from the frame record while the thread is native (another thread's
  * collection rewrites those slots). A value that is not a heap object (a
  * literal string, NULL) takes no pin. */
-static __thread void **g_bpins;
-static __thread int32_t g_bpin_n;
-static __thread int32_t g_bpin_cap;
-
 int32_t avant_blocking_mark(void) {
   return g_bpin_n;
 }
 
 static void bpin_push(void *p) {
   if (g_bpin_n == g_bpin_cap) {
+    int first = (g_bpins == NULL);
     int32_t cap = g_bpin_cap ? g_bpin_cap * 2 : 16;
     void **np = (void **)realloc(g_bpins, (size_t)cap * sizeof(void *));
     if (!np) {
@@ -1103,6 +1134,9 @@ static void bpin_push(void *p) {
     }
     g_bpins = np;
     g_bpin_cap = cap;
+    if (first) {
+      task_tls_register(np);
+    }
   }
   g_bpins[g_bpin_n++] = p;
 }
@@ -2142,7 +2176,7 @@ char *avant_join_what(void *handle) {
 
 char *avant_join_site(void *handle) {
   char *s = handle ? ((AvantJoinHandle *)handle)->site : NULL;
-  return s ? s : (char *)"";
+  return s ? s : AVANT_STR_EMPTY;
 }
 
 static int par_done(void *p) {

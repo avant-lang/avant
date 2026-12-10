@@ -466,6 +466,11 @@ pub class Expander {
     }
     if k == ex_struct {
       out = clone_expr(e)
+      ta: Array(TypeName) = []
+      for targ in e.type_args {
+        ta.push(fill_type_name(targ))
+      }
+      out.type_args = ta
       fe: Array(Expr) = []
       for field_expr in e.field_exprs {
         fe.push(fill_expr(field_expr))
@@ -530,6 +535,11 @@ pub class Expander {
         out.cond = fill_expr(c)
       }
       for arm in out.cases {
+        for lb in arm.labels {
+          if tn = lb.tname {
+            lb.tname = fill_type_name(tn)
+          }
+        }
         arm.body = fill_stmt_list(arm.body)
       }
       eb: Array(Stmt) = []
@@ -816,6 +826,9 @@ pub class Expander {
   pub fn collect_introduced_expr(e: Expr, into: Array(String)) {
     k = e.kind
     if k == ex_call {
+      if inner = e.inner {
+        collect_introduced_expr(inner, into)
+      }
       if b = e.block {
         into.concat(b.params)
         collect_introduced(b.body, into)

@@ -232,8 +232,22 @@ pub fn (checker_self: Checker) guard_reaches(w: GuardWalk, e: Expr): Bool {
     if e.op == tk_return {
       return false
     }
+    cond_bad = if c2 = e.cond { checker_self.guard_bad(w, c2) } else { false }
     for c in e.cases {
-      if checker_self.guard_tail_reaches(w, c.body) {
+      w.push()
+      for lb in c.labels {
+        if lb.bind.size > 0 {
+          w.declare(lb.bind, cond_bad)
+        }
+        for bname in lb.binds {
+          if bname.size > 0 {
+            w.declare(bname, cond_bad)
+          }
+        }
+      }
+      hit = checker_self.guard_tail_reaches(w, c.body)
+      w.pop()
+      if hit {
         return true
       }
     }
@@ -243,22 +257,56 @@ pub fn (checker_self: Checker) guard_reaches(w: GuardWalk, e: Expr): Bool {
 }
 
 // Whether a body used as a value (a switch arm, an if's branches) may
-// end in a reached reference.
+// end in a reached reference. Replays local bindings/assignments inside
+// the branch so names scoped to the branch (e.g. `if b = st.opt { b }`
+// or `x = st.box; x`) are still visible when evaluating the tail.
 pub fn (checker_self: Checker) guard_tail_reaches(w: GuardWalk, body: Array(Stmt)): Bool {
   if body.size == 0 {
     return false
   }
-  st = body[body.size - 1]
+  w.push()
+  last = body.size - 1
+  i = 0
+  while i < last {
+    st0 = body[i]
+    if st0.kind == st_assign {
+      if t0 = st0.target, v0 = st0.value, t0.kind == ex_name && !t0.implicit_field {
+        w.declare(t0.ident, checker_self.guard_bad(w, v0))
+      }
+    }
+    i += 1
+  }
+  st = body[last]
+  res = false
   if st.kind == st_expr {
     if e = st.expr {
-      return checker_self.guard_reaches(w, e)
+      res = checker_self.guard_reaches(w, e)
     }
-    return false
+  } else if st.kind == st_if {
+    w.push()
+    for el in st.pre {
+      if c = el.cond, el.bind.size > 0 {
+        w.declare(el.bind, checker_self.guard_bad(w, c))
+      }
+    }
+    if c2 = st.cond, st.bind.size > 0 {
+      w.declare(st.bind, checker_self.guard_bad(w, c2))
+    }
+    res = checker_self.guard_tail_reaches(w, st.then_body)
+    w.pop()
+    if !res {
+      if c3 = st.cond, st.else_bind.size > 0 {
+        w.push()
+        w.declare(st.else_bind, checker_self.guard_bad(w, c3))
+        res = checker_self.guard_tail_reaches(w, st.else_body)
+        w.pop()
+      } else {
+        res = checker_self.guard_tail_reaches(w, st.else_body)
+      }
+    }
   }
-  if st.kind == st_if {
-    return checker_self.guard_tail_reaches(w, st.then_body) || checker_self.guard_tail_reaches(w, st.else_body)
-  }
-  false
+  w.pop()
+  res
 }
 
 pub fn (checker_self: Checker) guard_fail(w: GuardWalk, e: Expr, role: String) {
@@ -513,7 +561,49 @@ pub fn (checker_self: Checker) with_returns_ok(body: Array(Stmt), fresh: Set(Str
         }
       }
     }
+    for x in [st.expr, st.cond, st.target, st.value] {
+      if e2 = x, !checker_self.with_returns_expr(e2, fresh) {
+        return false
+      }
+    }
     if !checker_self.with_returns_ok(st.pre, fresh) || !checker_self.with_returns_ok(st.then_body, fresh) || !checker_self.with_returns_ok(st.else_body, fresh) || !checker_self.with_returns_ok(st.body, fresh) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn (checker_self: Checker) with_returns_expr(e: Expr, fresh: Set(String)): Bool {
+  if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+    return true
+  }
+  if b = e.block {
+    if !checker_self.with_returns_ok(b.body, fresh) {
+      return false
+    }
+  }
+  for cs in e.cases {
+    if !checker_self.with_returns_ok(cs.body, fresh) {
+      return false
+    }
+  }
+  if !checker_self.with_returns_ok(e.else_body, fresh) {
+    return false
+  }
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+    if y = x, !checker_self.with_returns_expr(y, fresh) {
+      return false
+    }
+  }
+  for list in [e.args, e.elems, e.field_exprs] {
+    for a in list {
+      if !checker_self.with_returns_expr(a, fresh) {
+        return false
+      }
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, !checker_self.with_returns_expr(pe, fresh) {
       return false
     }
   }
@@ -902,6 +992,12 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
     }
     for fv in e.elems {
       checker_self.guard_use(w, fv, "this element")
+    }
+    return
+  }
+  if k == ex_hash_new {
+    if size = e.size_expr {
+      checker_self.guard_expr(w, size)
     }
     return
   }
@@ -2296,6 +2392,20 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
       }
     }
     known = !e.indirect && (w.checked.has(e.resolved) || e.resolved.starts_with("__avant_clone_"))
+    if !known && !ctor {
+      if recv3 = e.receiver {
+        rbits = checker_self.cw_root(w, recv3)
+        if rbits != 0 {
+          if (rbits & 2) != 0 {
+            checker_self.cw_fail(w, recv3.loc, "calls ${e.callee} on a parameter's reference, which may keep or leak it")
+            return
+          } else {
+            checker_self.cw_fail(w, recv3.loc, "calls ${e.callee} on self (or a value reached from it), which may keep or leak it")
+            return
+          }
+        }
+      }
+    }
     for a in e.args {
       bits = checker_self.cw_root(w, a)
       if bits != 0 && !known {
