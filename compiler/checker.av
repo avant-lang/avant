@@ -967,6 +967,15 @@ pub class Checker {
         fact_after_stmt(stmt)
       }
     }
+    if !self.has_err() && self.pending_arrays.size > 0 {
+      di = body.size - 1
+      while di >= 0 {
+        if body[di].kind == st_defer {
+          self.scan_pending_stmt(body[di])
+        }
+        di -= 1
+      }
+    }
   }
 
   pub fn check_block(body: Array(Stmt), expected: Ty, at_tail: Bool) {
@@ -1325,6 +1334,9 @@ pub class Checker {
         while pi < stmt.pre.size {
           annotate_vstep(stmt.pre[pi], stmt)
           self.clear_poison()
+          if self.pending_arrays.size > 0 {
+            self.scan_pending_stmt(stmt.pre[pi])
+          }
           check_stmt(stmt.pre[pi], t_void(), false)
           self.register_spawn_pending(stmt.pre[pi])
           if stmt.for_kind == 2 && pi == 0 && !hash_for_walk(stmt) {
@@ -1372,6 +1384,9 @@ pub class Checker {
       lw_loop_mark = self.facts.lam_written.size
       cap_kill_assigned_in_loop(stmt.cond, stmt.body)
       if cond = stmt.cond {
+        if self.pending_arrays.size > 0 {
+          self.scan_pending_expr(cond)
+        }
         ct = check_expr(cond)
         self.register_spawn_pending_expr(cond, "")
         if !ct.is_bool() {
@@ -1391,6 +1406,11 @@ pub class Checker {
       check_block(stmt.body, expected, false)
       self.loop_depth -= 1
       rescan_round(stmt.body, pending_before)
+      if !self.has_err() && self.pending_arrays.size > pending_before {
+        if c = stmt.cond {
+          self.scan_pending_expr(c)
+        }
+      }
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
       }
@@ -1860,6 +1880,9 @@ pub class Checker {
   // scope to the success part) or a Bool test.
   pub fn check_cond_element(el: Stmt) {
     if cond = el.cond {
+      if self.pending_arrays.size > 0 {
+        self.scan_pending_expr(cond)
+      }
       got = check_expr(cond)
       self.register_spawn_pending_expr(cond, el.bind)
       if el.bind.size > 0 {
@@ -2111,6 +2134,10 @@ pub class Checker {
             }
             if v = container.val {
               got = check_expr_as(value, v)
+              self.register_spawn_pending_expr(value, "")
+              if self.pending_arrays.size > 0 {
+                self.scan_pending_target(target)
+              }
               if !ty_assignable(got, v) {
                 fail(value.loc, "cannot assign ${show_beside(got, v)} to ${show_beside(v, got)}")
               }
@@ -2167,6 +2194,12 @@ pub class Checker {
         }
       }
       got = check_expr_as(value, want_place)
+      if target.kind != ex_name {
+        self.register_spawn_pending_expr(value, "")
+        if self.pending_arrays.size > 0 {
+          self.scan_pending_target(target)
+        }
+      }
       if !ty_assignable(got, want_place) {
         fail(value.loc, "cannot assign ${show_beside(got, want_place)} to ${show_beside(want_place, got)}")
       } else if c_fn_field && value.kind != ex_nil {
@@ -2361,6 +2394,13 @@ pub class Checker {
     if new_err_since(mark) {
       expr.ty = kind
       return kind
+    }
+    if self.pending_arrays.size > 0 {
+      check_pending_expr_node(expr)
+      if new_err_since(mark) {
+        expr.ty = kind
+        return kind
+      }
     }
     if has_want && !type.ty_has_var(want) && !ty_assignable(kind, want) && !fn_compatible(kind, want) {
       fail(expr.loc, "expected ${show_beside(want, kind)}, got ${show_beside(kind, want)}")
@@ -5108,6 +5148,115 @@ pub class Checker {
     false
   }
 
+  fn expr_has_spawn(e: Expr): Bool {
+    if e.kind == ex_call && e.callee == "spawn" {
+      return true
+    }
+    if e.kind == ex_lambda {
+      return false
+    }
+    if inner = e.inner, expr_has_spawn(inner) {
+      return true
+    }
+    if l = e.left, expr_has_spawn(l) {
+      return true
+    }
+    if r = e.right, expr_has_spawn(r) {
+      return true
+    }
+    if obj = e.object, expr_has_spawn(obj) {
+      return true
+    }
+    if recv = e.receiver, expr_has_spawn(recv) {
+      return true
+    }
+    for arg in e.args {
+      if expr_has_spawn(arg) {
+        return true
+      }
+    }
+    for elem in e.elems {
+      if expr_has_spawn(elem) {
+        return true
+      }
+    }
+    for fe in e.field_exprs {
+      if expr_has_spawn(fe) {
+        return true
+      }
+    }
+    if sz = e.size_expr, expr_has_spawn(sz) {
+      return true
+    }
+    if sl = e.splice, expr_has_spawn(sl) {
+      return true
+    }
+    if c = e.cond, expr_has_spawn(c) {
+      return true
+    }
+    for part in e.parts {
+      if inner = part.expr, expr_has_spawn(inner) {
+        return true
+      }
+    }
+    if b = e.block {
+      for st in b.body {
+        if stmt_has_spawn(st) {
+          return true
+        }
+      }
+    }
+    for cs in e.cases {
+      for st in cs.body {
+        if stmt_has_spawn(st) {
+          return true
+        }
+      }
+    }
+    for st in e.else_body {
+      if stmt_has_spawn(st) {
+        return true
+      }
+    }
+    false
+  }
+
+  fn stmt_has_spawn(st: Stmt): Bool {
+    for pre in st.pre {
+      if stmt_has_spawn(pre) {
+        return true
+      }
+    }
+    if t = st.target, expr_has_spawn(t) {
+      return true
+    }
+    if v = st.value, expr_has_spawn(v) {
+      return true
+    }
+    if e = st.expr, expr_has_spawn(e) {
+      return true
+    }
+    if c = st.cond, expr_has_spawn(c) {
+      return true
+    }
+    for s in st.then_body {
+      if stmt_has_spawn(s) {
+        return true
+      }
+    }
+    for s in st.else_body {
+      if stmt_has_spawn(s) {
+        return true
+      }
+    }
+    for s in st.body {
+      if stmt_has_spawn(s) {
+        return true
+      }
+    }
+    false
+  }
+
   pub fn check_call_arg(e: Expr): Ty {
     if e.kind == ex_enum_lit {
       // `:name` takes its parameter's enum (fit_call_arg).
@@ -5123,9 +5272,15 @@ pub class Checker {
       return empty_array_ty()
     }
     if e.kind == ex_array && e.elems.size > 0 && array_has_enum_lit(e) {
+      if expr_has_spawn(e) {
+        self.pre_register_deferred_spawns(e)
+      }
       return empty_array_ty()
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 && hash_needs_target_ty(e) {
+      if expr_has_spawn(e) {
+        self.pre_register_deferred_spawns(e)
+      }
       return empty_hash_ty()
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 {
@@ -6076,10 +6231,13 @@ pub class Checker {
       // `[]`, `[:]`, or deferred literals (`[:a, :b]`, heterogeneous hashes)
       // take the parameter's concrete array/hash/set type.
       if empty_fits(got, want) && !type.ty_has_var(want) && !is_empty_array_ty(want) {
-        if want.is_nilable() {
-          return check_expr_as(expr, ty_without_nil(want))
+        res = if want.is_nilable() {
+          check_expr_as(expr, ty_without_nil(want))
+        } else {
+          check_expr_as(expr, want)
         }
-        return check_expr_as(expr, want)
+        self.register_spawn_pending_expr(expr, "")
+        return res
       }
       if expr.kind == ex_hash_lit {
         if !want.is_hash() && !type.ty_has_var(want) {
@@ -6253,6 +6411,7 @@ pub class Checker {
         if i < pats.size {
           pat_ty = subst_ty(pats[i], keys, vals)
           got = check_expr_flag(expr.args[i], true, pat_ty)
+          self.register_spawn_pending_expr(expr.args[i], "")
           if !unify_ty(pat_ty, got, keys, vals) {
             if type.ty_has_var(pats[i]) {
               fail(expr.args[i].loc, "conflicting type arguments: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
@@ -6262,6 +6421,7 @@ pub class Checker {
           }
         } else {
           got = check_expr(expr.args[i])
+          self.register_spawn_pending_expr(expr.args[i], "")
         }
         pre.push(got)
         i += 1
@@ -6311,8 +6471,12 @@ pub class Checker {
         self.ctx.in_new = false
         if sig = found {
           fill_defaults(expr, sig.node)
-          i = 0
-          while i < expr.args.size {
+          ord_i = 0
+          while ord_i < expr.args.size {
+            i = ord_i
+            if ord = expr.arg_order, ord.size == expr.args.size {
+              i = ord[ord_i]
+            }
             got = t_int()
             if has_pre {
               if i < pre.size {
@@ -6334,7 +6498,7 @@ pub class Checker {
                 fail(expr.args[i].loc, "argument ${n} of ${shown}.new is ${got.show()}, expected ${sig.params[i].show()}")
               }
             }
-            i += 1
+            ord_i += 1
           }
         }
       } else {
@@ -6435,6 +6599,7 @@ pub class Checker {
       return res
     }
     pt = check_expr(expr.args[0])
+    self.register_spawn_pending_expr(expr.args[0], "")
     ok = pt.is_ptr()
     if r = ty_opt_ref(pt), r.is_ptr() {
       ok = true
@@ -6444,6 +6609,7 @@ pub class Checker {
     }
     if expr.args.size == 2 {
       nt = check_expr_as(expr.args[1], t_int())
+      self.register_spawn_pending_expr(expr.args[1], "")
       if !nt.is_int() {
         fail(expr.args[1].loc, "${what}.from_c's length must be Int, got ${nt.show()}")
       }
@@ -8071,7 +8237,9 @@ pub class Checker {
     }
     if expr.callee == "avant_gate_wait_timeout" {
       _ = check_expr_as(expr.args[0], t_uint64())
+      self.register_spawn_pending_expr(expr.args[0], "")
       _ = check_expr_as(expr.args[1], t_int())
+      self.register_spawn_pending_expr(expr.args[1], "")
       return t_bool()
     }
     if expr.callee == "avant_gate_signal" {

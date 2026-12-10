@@ -1,0 +1,213 @@
+// Regression tests covering out-of-order named call argument bounds-check
+// preservation, Mutex.with and Mutex.new isolation, pending-spawn tracking
+// across named call arguments, indirect calls, generic class constructors,
+// sibling non-block arguments, for-range bounds, if-chain conditions,
+// deferred enum-literal arrays, while conditions, defer blocks, conditional
+// or deferred join handling, and left-to-right MIR evaluation order.
+
+import std.fs
+import std.process
+import std.testing
+
+// Extract the MIR text belonging to a single function `fn .../<name>(` from a
+// full `avant dump` output.
+fn extract_mir_fn(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Out-of-order named call arguments preserve bounds checks when an earlier
+  // source argument mutates the array before a later source argument indexes it.
+  t.test("named-arg-order-bounds-check-preservation", () {
+    p = "${dir}/named_arg_order_bounds.av"
+    _ = fs.write(p, "fn shrink(xs: Array(Int)): Int {\n  xs.clear()\n  0\n}\n\nfn take(a: Int = 0, b: Int = 0): Int {\n  a + b\n}\n\nfn trigger(xs: Array(Int)): Int {\n  if xs.size > 1 {\n    return take(b: shrink(xs), a: xs[1])\n  }\n  0\n}\n\nfn main {\n  xs = [10, 20]\n  puts(trigger(xs))\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "named-arg bounds MIR dump succeeds: ${res.stderr}")
+      trig_fn = extract_mir_fn(res.stdout, "/trigger(")
+      t.check(trig_fn.size > 0, "MIR dump contains trigger")
+      t.check(trig_fn.contains("check.bounds"), "out-of-order named call preserves check.bounds")
+    } else _ {
+      t.fail("failed to dump MIR for named-arg bounds test")
+    }
+    if run_res = process.output(compiler, ["run", p]) {
+      combined = "${run_res.stdout}\n${run_res.stderr}"
+      t.check(run_res.status != 0, "out-of-order named call clearing array traps on OOB index")
+      t.check(combined.contains("index 1 out of bounds (size 0)"), "out-of-bounds trap reports index 1 out of bounds (size 0): ${combined}")
+    } else _ {
+      t.fail("failed to run named-arg bounds test")
+    }
+
+    p_idx = "${dir}/named_arg_order_idx_mut.av"
+    _ = fs.write(p_idx, "fn take(a: Int = 0, b: Int = 0): Int {\n  a + b\n}\n\nfn trigger_idx(xs: Array(Int)): Int {\n  i = 0\n  if i < xs.size {\n    return take(b: if true {\n      i = 999999\n      0\n    } else {\n      0\n    }, a: xs[i])\n  }\n  0\n}\n\nfn main {\n  xs = [10, 20]\n  puts(trigger_idx(xs))\n}\n")
+    if res = process.output(compiler, ["dump", p_idx]) {
+      t.check_eq(res.status, 0, "named-arg index-mutation MIR dump succeeds: ${res.stderr}")
+      trig_fn = extract_mir_fn(res.stdout, "/trigger_idx(")
+      t.check(trig_fn.contains("check.bounds"), "out-of-order named call preserves check.bounds across index mutation")
+    } else _ {
+      t.fail("failed to dump MIR for named-arg index-mutation test")
+    }
+    if run_res = process.output(compiler, ["run", p_idx]) {
+      combined = "${run_res.stdout}\n${run_res.stderr}"
+      t.check(run_res.status != 0, "out-of-order named call mutating index traps cleanly")
+      t.check(combined.contains("index 999999 out of bounds (size 2)"), "index-mutation trap reports index 999999 out of bounds (size 2): ${combined}")
+    } else _ {
+      t.fail("failed to run named-arg index-mutation test")
+    }
+    nil
+  })
+
+  // 2a. Out-of-order named call arguments enforce Mutex.with guard isolation in source order.
+  t.test("named-arg-order-mutex-with-isolation-refusal", () {
+    p = "${dir}/named_arg_order_mutex_with.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub box: Box = Box.new()\n}\n\nfn take(a: Int = 0, b: Int = 0): Int {\n  a + b\n}\n\nfn main {\n  outside = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (st) {\n    cur = st.box\n    _ = take(b: if true {\n      cur = outside\n      0\n    } else {\n      0\n    }, a: if true {\n      st.box = cur\n      0\n    } else {\n      0\n    })\n  }\n}\n")
+    t.rejects(p, "comes from outside it")
+    nil
+  })
+
+  // 2b. Out-of-order named call arguments enforce Mutex.new consumption in source order.
+  t.test("named-arg-order-mutex-new-consumed-refusal", () {
+    p = "${dir}/named_arg_order_mutex_new.av"
+    _ = fs.write(p, "import std.sync\n\nfn take(a: Int = 0, b: Int = 0): Int {\n  a + b\n}\n\nfn main {\n  xs = [1, 2]\n  _ = take(b: if true {\n    _ = sync.Mutex(Array(Int)).new(xs)\n    0\n  } else {\n    0\n  }, a: if true {\n    xs.push(99)\n    0\n  } else {\n    0\n  })\n}\n")
+    t.rejects(p, "consumed")
+    nil
+  })
+
+  // 3. Out-of-order named call arguments track pending spawns in source evaluation order.
+  t.test("named-arg-order-spawn-pending-refusal", () {
+    p = "${dir}/named_arg_order_spawn_pending.av"
+    _ = fs.write(p, "fn take(a: Int = 0, b: JoinHandle(Int)? = nil): Int {\n  _ = b\n  a\n}\n\nfn main {\n  xs = [1, 2]\n  _ = take(b: spawn {\n    xs[0]\n  }, a: if true {\n    xs.push(4)\n    0\n  } else {\n    0\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 4a. Method call argument consuming receiver is refused (MIR evaluates args before recv).
+  t.test("eval-order-method-call-arg-consumes-recv-refusal", () {
+    p = "${dir}/eval_order_method_consume.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub v: Int = 1\n\n  pub fn touch(n: Int): Int {\n    self.v + n\n  }\n}\n\nfn main {\n  b = Box.new()\n  _ = b.touch(if true {\n    _ = sync.Mutex(Box).new(b)\n    1\n  } else {\n    1\n  })\n}\n")
+    t.rejects(p, "consumed")
+    nil
+  })
+
+  // 4b. Index expression consuming base array is refused (MIR evaluates ix before arr).
+  t.test("eval-order-index-consumes-base-refusal", () {
+    p = "${dir}/eval_order_index_consume.av"
+    _ = fs.write(p, "import std.sync\n\nfn main {\n  xs = [10, 20]\n  _ = xs[if true {\n    _ = sync.Mutex(Array(Int)).new(xs)\n    0\n  } else {\n    0\n  }]\n}\n")
+    t.rejects(p, "consumed")
+    nil
+  })
+
+  // 5a. Pending-spawn mutation refusal across indirect function call arguments.
+  t.test("spawn-pending-indirect-call-refusal", () {
+    p = "${dir}/spawn_pending_indirect_call.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  f = (h: JoinHandle(Int), n: Int): Int {\n    _ = h\n    n\n  }\n  _ = f(spawn {\n    xs[0]\n  }, if true {\n    xs.push(3)\n    1\n  } else {\n    1\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 5b. Pending-spawn mutation refusal across generic class constructor arguments.
+  t.test("spawn-pending-generic-class-new-refusal", () {
+    p = "${dir}/spawn_pending_generic_class_new.av"
+    _ = fs.write(p, "class Pair(A) {\n  pub a: A\n  pub b: Int\n\n  pub fn initialize(a: A, b: Int) {\n    self.a = a\n    self.b = b\n  }\n}\n\nfn main {\n  xs = [1, 2]\n  _ = Pair.new(spawn {\n    xs[0]\n  }, if true {\n    xs.push(3)\n    1\n  } else {\n    1\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 6a. Pending-spawn mutation refusal for direct sibling non-block mutation argument.
+  t.test("spawn-pending-sibling-non-block-arg-refusal", () {
+    p = "${dir}/spawn_pending_sibling_non_block.av"
+    _ = fs.write(p, "fn pair(h: JoinHandle(Int), n: Int): Int {\n  _ = h\n  n\n}\n\nfn main {\n  xs = [1, 2]\n  _ = pair(spawn {\n    xs[0]\n  }, xs.pop() ?? 0)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 6b. Pending-spawn mutation refusal across for-loop range endpoints.
+  t.test("spawn-pending-for-range-refusal", () {
+    p = "${dir}/spawn_pending_for_range.av"
+    _ = fs.write(p, "fn take(h: JoinHandle(Int)): Int {\n  _ = h\n  0\n}\n\nfn main {\n  xs = [1, 2]\n  for i in take(spawn {\n    xs[0]\n  })..(xs.pop() ?? 0) {\n    _ = i\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 6c. Pending-spawn mutation refusal across chained if-binding conditions.
+  t.test("spawn-pending-if-chain-cond-refusal", () {
+    p = "${dir}/spawn_pending_if_chain.av"
+    _ = fs.write(p, "fn take_opt(h: JoinHandle(Int)): Int? {\n  _ = h\n  1\n}\n\nfn main {\n  xs = [1, 2]\n  if a = take_opt(spawn {\n    xs[0]\n  }), b = xs.pop() {\n    puts(a + b)\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 7a. Deferred join does not release a pending spawn before subsequent mutation.
+  t.test("spawn-deferred-join-mutation-refusal", () {
+    p = "${dir}/spawn_deferred_join.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  t = spawn {\n    xs.size\n  }\n  defer {\n    _ = t.join()\n  }\n  xs.push(3)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 7b. Conditional join without an else branch does not release a pending spawn.
+  t.test("spawn-conditional-join-mutation-refusal", () {
+    p = "${dir}/spawn_conditional_join.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  t = spawn {\n    xs.size\n  }\n  if false {\n    _ = t.join()\n  }\n  xs.push(3)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 7c. Positive control: joining in both if and else branches allows subsequent mutation.
+  t.test("spawn-both-branches-join-allows-mutation", () {
+    p = "${dir}/spawn_both_branches_join.av"
+    _ = fs.write(p, "fn run_case(cond: Bool): Int {\n  xs = [1, 2]\n  t = spawn {\n    xs.size\n  }\n  if cond {\n    _ = t.join()\n  } else {\n    _ = t.join()\n  }\n  xs.push(3)\n  xs.size\n}\n\nfn main {\n  puts(run_case(true))\n  puts(run_case(false))\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "joining in both branches compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "3\n3", "joining in both branches allows subsequent mutation")
+    } else _ {
+      t.fail("failed to run both-branches-join positive control")
+    }
+    nil
+  })
+
+  // 8a. While loop condition mutation is rejected when loop body spawns a reader.
+  t.test("spawn-while-cond-mutation-refusal", () {
+    p = "${dir}/spawn_while_cond.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  while (xs.pop() ?? -1) >= 0 {\n    _ = spawn {\n      xs.size\n    }\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 8b. Defer block declared before spawn still runs after spawn and cannot mutate captured array.
+  t.test("spawn-defer-before-spawn-mutation-refusal", () {
+    p = "${dir}/spawn_defer_before_spawn.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  defer {\n    xs.push(3)\n  }\n  _ = spawn {\n    xs.size\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 9. Deferred enum-literal array call argument with nested spawn rejects sibling mutation.
+  t.test("spawn-pending-deferred-enum-array-arg-refusal", () {
+    p = "${dir}/spawn_pending_deferred_enum_array.av"
+    _ = fs.write(p, "enum Tag {\n  a\n  b\n}\n\nfn f(tags: Array(Tag), n: Int): Int {\n  tags.size + n\n}\n\nfn main {\n  xs = [1, 2]\n  _ = f([:a, if true {\n    _ = spawn {\n      xs.size\n    }\n    :b\n  } else {\n    :b\n  }], if true {\n    xs.push(3)\n    0\n  } else {\n    0\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  t.finish()
+}

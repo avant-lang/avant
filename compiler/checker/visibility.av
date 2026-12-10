@@ -1332,8 +1332,12 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
   checker_self.call_mod = ""
   if sig = matched {
     checker_self.fill_defaults(expr, sig.node)
-    i = 0
-    while i < expr.args.size {
+    ord_i = 0
+    while ord_i < expr.args.size {
+      i = ord_i
+      if ord = expr.arg_order, ord.size == expr.args.size {
+        i = ord[ord_i]
+      }
       got = checker_self.t_int()
       if i < arg_tys.size {
         got = arg_tys[i]
@@ -1345,7 +1349,7 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
         n = i + 1
         checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}")
       }
-      i += 1
+      ord_i += 1
     }
     expr.resolved = sig.node.emit_name
     expr.receiver = nil

@@ -524,8 +524,13 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
   // lambda was checked here reached the back end without its defaults).
   given = expr.args.size
   checker_self.fill_defaults(expr, sig.node)
-  for di in given..expr.args.size {
-    if di < sig.params.size {
+  ord_i = 0
+  while ord_i < expr.args.size {
+    di = ord_i
+    if ord = expr.arg_order, ord.size == expr.args.size {
+      di = ord[ord_i]
+    }
+    if di >= given && di < sig.params.size {
       dgot = checker_self.check_default_arg(expr, di, sig.params, sig.node)
       dgot = checker_self.fit_call_arg(expr.args[di], dgot, sig.params[di])
       if !ty_assignable(dgot, sig.params[di]) {
@@ -533,6 +538,7 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
         checker_self.fail(expr.args[di].loc, "argument ${dn} of ${expr.callee} ${checker_self.arg_is_text(dgot, sig.params[di])}")
       }
     }
+    ord_i += 1
   }
   expr.resolved = sig.node.emit_name
   sig.ret
@@ -709,6 +715,7 @@ pub fn (checker_self: Checker) check_indirect_call(expr: Expr, callee: Ty): Ty {
   i = 0
   while i < expr.args.size {
     got = checker_self.check_expr_as(expr.args[i], callee.members[i])
+    checker_self.register_spawn_pending_expr(expr.args[i], "")
     if !ty_assignable(got, callee.members[i]) && !checker_self.fn_compatible(got, callee.members[i]) {
       n = i + 1
       checker_self.fail(expr.args[i].loc, "argument ${n} is ${got.show()}, expected ${callee.members[i].show()}")

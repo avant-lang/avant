@@ -621,6 +621,13 @@ pub fn (checker_self: Checker) split_named_args(expr: Expr) {
 // the order the arguments are evaluated in is kept in arg_order when it
 // is not theirs: the written arguments left to right, then the defaults
 // of the parameters left out, in parameter order.
+// Named-argument evaluation order shared by checker, guard.av (guard_call),
+// and MIR lowering (lower_args_ordered / lower_args_in): written arguments
+// left to right, then spliced defaults in parameter order. Note that MIR
+// intentionally evaluates method args before recv and index ix before arr
+// (pinned by test_prover_hardening.av and test_security_hardening.av; bounds
+// facts are invalidated by facts.av finish_stmt_facts and consume checks
+// re-check recv/arr in guard.av).
 pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Array(Array(Expr)) {
   given: Array(Array(Expr)) = []
   if expr.field_exprs.size == 0 {
@@ -1637,15 +1644,22 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
   }
   checker_self.fill_defaults(expr, sig.node)
   // The defaults it spliced are checked like any argument (they
-  // reached the back end untyped).
-  for di in given..expr.args.size {
-    if di < sig.params.size {
+  // reached the back end untyped), in runtime evaluation order so
+  // written named arguments precede spliced defaults.
+  ord_i = 0
+  while ord_i < expr.args.size {
+    di = ord_i
+    if ord = expr.arg_order, ord.size == expr.args.size {
+      di = ord[ord_i]
+    }
+    if di >= given && di < sig.params.size {
       dgot = checker_self.check_default_arg(expr, di, sig.params, sig.node)
       if !ty_assignable(dgot, sig.params[di]) {
         dn = di + 1
         checker_self.fail(expr.args[di].loc, "argument ${dn} of ${ty.show()}.${expr.callee} ${checker_self.arg_is_text(dgot, sig.params[di])}")
       }
     }
+    ord_i += 1
   }
   expr.resolved = sig.node.emit_name
   expr.type_call = true
@@ -1685,8 +1699,12 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
   }
   if sig = checker_self.match_func(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args)) {
     checker_self.fill_defaults(expr, sig.node)
-    i = 0
-    while i < expr.args.size {
+    ord_i = 0
+    while ord_i < expr.args.size {
+      i = ord_i
+      if ord = expr.arg_order, ord.size == expr.args.size {
+        i = ord[ord_i]
+      }
       got = checker_self.t_int()
       if i < arg_tys.size {
         got = arg_tys[i]
@@ -1698,7 +1716,7 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
         n = i + 1
         checker_self.fail_hint(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}", checker_self.arg_open_hint(expr.args[i], got, sig.params[i]))
       }
-      i += 1
+      ord_i += 1
     }
     expr.resolved = sig.node.emit_name
     return sig.ret
@@ -1884,9 +1902,13 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
   base = deferred.size
   given = expr.args.size
   checker_self.fill_defaults(expr, sig.node)
-  i = base
-  while i < expr.args.size {
-    if i < sig.params.size {
+  ord_i = 0
+  while ord_i < expr.args.size {
+    i = ord_i
+    if ord = expr.arg_order, ord.size == expr.args.size {
+      i = ord[ord_i]
+    }
+    if i >= base && i < sig.params.size {
       got = checker_self.t_int()
       if i < given {
         got = checker_self.check_expr_as(expr.args[i], sig.params[i])
@@ -1898,7 +1920,7 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
         checker_self.fail_hint(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}", checker_self.arg_open_hint(expr.args[i], got, sig.params[i]))
       }
     }
-    i += 1
+    ord_i += 1
   }
   expr.resolved = sig.node.emit_name
   sig.ret
@@ -1993,8 +2015,12 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
   checker_self.ctx.match_recv = saved_recv
   if sig = found {
     checker_self.fill_defaults(expr, sig.node)
-    i = 0
-    while i < expr.args.size {
+    ord_i = 0
+    while ord_i < expr.args.size {
+      i = ord_i
+      if ord = expr.arg_order, ord.size == expr.args.size {
+        i = ord[ord_i]
+      }
       got = checker_self.t_int()
       if i < arg_tys.size {
         got = arg_tys[i]
@@ -2006,7 +2032,7 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
         n = i + 1
         checker_self.fail_hint(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}", checker_self.arg_open_hint(expr.args[i], got, sig.params[i]))
       }
-      i += 1
+      ord_i += 1
     }
     expr.resolved = sig.node.emit_name
     return sig.ret
