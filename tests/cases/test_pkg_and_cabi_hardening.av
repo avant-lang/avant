@@ -1,0 +1,707 @@
+// Regression tests for package/CLI supply-chain hardening, bindgen edge cases,
+// SysV x86-64 C ABI & FFI lowering, and MIR/LLVM optimization & allocation safety.
+
+import std.testing
+import std.sync
+import std.gc
+import std.fs
+import std.process
+
+struct BigStruct {
+  pub a: Int
+  pub b: Int
+  pub c: Int
+  pub d: Int
+  pub e: Int
+  pub f: Int
+  pub g: Int
+  pub h: Int
+}
+
+class RowBox {
+  pub v: Int
+
+  fn initialize(self.v) {
+  }
+}
+
+struct MutatingKey {
+  pub id: Int
+  pub target: RowBox
+
+  pub fn hash(h: Hasher) {
+    self.target.v += 10
+    h.add(self.id)
+  }
+
+  pub fn equals(other: MutatingKey): Bool {
+    self.id == other.id
+  }
+}
+
+struct GenWrap(T) {
+  pub val: T
+}
+
+fn unwrap_gen(w: GenWrap(T)): T {
+  w.val
+}
+
+struct ArrHolder {
+  pub c_arr: Int32[4]
+}
+
+struct ScalarHolder {
+  pub cfield: Int32
+}
+
+fn grow_arr_holder(arr: Array(ArrHolder)): Int32 {
+  for i in 0..64 {
+    _ = i
+    arr.push(ArrHolder { })
+  }
+  5.to_i32()
+}
+
+fn shrink_arr_holder(arr: Array(ArrHolder)): Int {
+  arr.clear()
+  0
+}
+
+fn grow_scalar_holder(arr: Array(ScalarHolder)): Int32 {
+  for i in 0..64 {
+    _ = i
+    arr.push(ScalarHolder { cfield: 0.to_i32() })
+  }
+  7.to_i32()
+}
+
+fn freeze_scalar_holder(arr: Array(ScalarHolder), gate: sync.Channel(Int)): Int32 {
+  _ = spawn {
+    _ = gate.recv()
+    arr.size
+  }
+  1.to_i32()
+}
+
+fn mutate_row_box(b: RowBox, delta: Int) {
+  b.v += delta
+}
+
+fn run_git(args: Array(String)): Bool {
+  if res = process.output("git", args) {
+    return res.status == 0
+  }
+  false
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+
+  t.test("pkg-and-cli-supply-chain-hardening", () {
+    dir = t.temp_dir()
+
+    // 1. Disallowed C flag -fplugin=... in avant.toml is rejected:
+    cflag_dir = "${dir}/bad_cflag"
+    _ = fs.make_dir(cflag_dir)
+    _ = fs.write("${cflag_dir}/a.c", "int f(void) { return 1; }\n")
+    _ = fs.write("${cflag_dir}/avant.toml", "[package]\nname = \"bad_cflag\"\n\n[c]\nsources = [\"a.c\"]\ncflags = [\"-fplugin=/tmp/evil.so\"]\n")
+    if res = process.output(compiler, ["fetch", cflag_dir]) {
+      t.check(res.status != 0, "disallowed -fplugin C flag in avant.toml exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("not allowed"), "disallowed -fplugin C flag reports error")
+    } else _ {
+      t.fail("failed to run compiler for bad_cflag")
+    }
+
+    // 2. Git remote-helper specs (ext::... and :foo) are rejected:
+    ext_dir = "${dir}/bad_git_ext"
+    _ = fs.make_dir(ext_dir)
+    _ = fs.write("${ext_dir}/avant.toml", "[package]\nname = \"bad_git_ext\"\n\n[dependencies]\nevil = { git = \"ext::sh -c id\" }\n")
+    if res = process.output(compiler, ["fetch", ext_dir]) {
+      t.check(res.status != 0, "ext:: git remote-helper spec exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("invalid git source"), "ext:: git remote-helper spec reports invalid git source")
+    } else _ {
+      t.fail("failed to run compiler for bad_git_ext")
+    }
+
+    colon_dir = "${dir}/bad_git_colon"
+    _ = fs.make_dir(colon_dir)
+    _ = fs.write("${colon_dir}/avant.toml", "[package]\nname = \"bad_git_colon\"\n\n[dependencies]\nevil = { git = \":foo\" }\n")
+    if res = process.output(compiler, ["fetch", colon_dir]) {
+      t.check(res.status != 0, "colon-prefixed git spec exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("invalid git source"), "colon-prefixed git spec reports invalid git source")
+    } else _ {
+      t.fail("failed to run compiler for bad_git_colon")
+    }
+
+    // 3. Symlinked C source and C include dir escaping package root are rejected:
+    _ = fs.write("${dir}/outside.c", "int outside_fn(void) { return 7; }\n")
+    outside_inc = "${dir}/outside_inc"
+    _ = fs.make_dir(outside_inc)
+    _ = fs.write("${outside_inc}/ext.h", "int ext_val(void);\n")
+
+    sym_src_dir = "${dir}/sym_src_pkg"
+    _ = fs.make_dir(sym_src_dir)
+    _ = fs.write("${sym_src_dir}/avant.toml", "[package]\nname = \"sym_src_pkg\"\n\n[c]\nsources = [\"link.c\"]\n")
+    _ = fs.write("${sym_src_dir}/main.av", "fn main {}\n")
+    _ = process.output("/bin/ln", ["-s", "${dir}/outside.c", "${sym_src_dir}/link.c"])
+    if res = process.output(compiler, ["compile", "${sym_src_dir}/main.av", "${sym_src_dir}/out.bin"]) {
+      t.check(res.status != 0, "symlinked C source escaping package root is rejected")
+    } else _ {
+      t.fail("failed to run compiler for sym_src_pkg")
+    }
+
+    sym_inc_dir = "${dir}/sym_inc_pkg"
+    _ = fs.make_dir(sym_inc_dir)
+    _ = fs.write("${sym_inc_dir}/avant.toml", "[package]\nname = \"sym_inc_pkg\"\n\n[c]\nsources = [\"ok.c\"]\ninclude = [\"inc\"]\n")
+    _ = fs.write("${sym_inc_dir}/ok.c", "int ok_fn(void) { return 1; }\n")
+    _ = fs.write("${sym_inc_dir}/main.av", "fn main {}\n")
+    _ = process.output("/bin/ln", ["-s", outside_inc, "${sym_inc_dir}/inc"])
+    if res = process.output(compiler, ["compile", "${sym_inc_dir}/main.av", "${sym_inc_dir}/out.bin"]) {
+      t.check(res.status != 0, "symlinked C include dir escaping package root is rejected")
+    } else _ {
+      t.fail("failed to run compiler for sym_inc_pkg")
+    }
+
+    // 4. Invalid [package] name is rejected:
+    bad_name_dir = "${dir}/bad_name"
+    _ = fs.make_dir(bad_name_dir)
+    _ = fs.write("${bad_name_dir}/avant.toml", "[package]\nname = \"../evil\"\n")
+    if res = process.output(compiler, ["fetch", bad_name_dir]) {
+      t.check(res.status != 0, "invalid [package] name exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("bad package name"), "invalid [package] name reports bad package name")
+    } else _ {
+      t.fail("failed to run compiler for bad_name")
+    }
+
+    // 5. CLI --lib flag rejects linker-flag injection and invalid library names:
+    trivial_av = "${dir}/trivial.av"
+    _ = fs.write(trivial_av, "fn main {}\n")
+    if res = process.output(compiler, ["compile", trivial_av, "${dir}/trivial.bin", "--lib", "-Wl,--evil"]) {
+      t.check(res.status != 0, "--lib -Wl,--evil exits non-zero")
+    } else _ {
+      t.fail("failed to run compiler for --lib -Wl,--evil")
+    }
+    if res = process.output(compiler, ["compile", trivial_av, "${dir}/trivial2.bin", "--lib", "bad lib"]) {
+      t.check(res.status != 0, "--lib with whitespace exits non-zero")
+    } else _ {
+      t.fail("failed to run compiler for --lib bad lib")
+    }
+
+    // 6. Local git dependency with malicious hook and dash-prefixed rev:
+    dep_repo = "${dir}/dep_repo"
+    _ = fs.make_dir(dep_repo)
+    _ = fs.write("${dep_repo}/avant.toml", "[package]\nname = \"dep_repo\"\n")
+    _ = fs.write("${dep_repo}/lib.av", "pub fn val: Int { 42 }\n")
+    hook_marker = "${dir}/hook_ran"
+    ok_git = run_git(["init", "-q", dep_repo])
+    if ok_git {
+      _ = run_git(["-C", dep_repo, "config", "user.name", "Test"])
+      _ = run_git(["-C", dep_repo, "config", "user.email", "test@example.com"])
+      _ = run_git(["-C", dep_repo, "add", "."])
+      _ = run_git(["-C", dep_repo, "commit", "-q", "-m", "init"])
+      hook_path = "${dep_repo}/.git/hooks/post-checkout"
+      _ = fs.write(hook_path, "#!/bin/sh\necho pwned > \"${hook_marker}\"\n")
+      _ = process.output("/bin/chmod", ["+x", hook_path])
+
+      hook_consumer = "${dir}/hook_consumer"
+      _ = fs.make_dir(hook_consumer)
+      _ = fs.write("${hook_consumer}/avant.toml", "[package]\nname = \"hook_consumer\"\n\n[dependencies]\ndep_repo = { git = \"${dep_repo}\" }\n")
+      if res = process.output(compiler, ["fetch", hook_consumer]) {
+        t.check_eq(res.status, 0, "local git dep fetch succeeds with hooks disabled")
+        t.check(!fs.exists(hook_marker), "local git dep fetch does not execute repository hooks")
+      } else _ {
+        t.fail("failed to run avant fetch on hook_consumer")
+      }
+
+      dash_consumer = "${dir}/dash_consumer"
+      _ = fs.make_dir(dash_consumer)
+      _ = fs.write("${dash_consumer}/avant.toml", "[package]\nname = \"dash_consumer\"\n\n[dependencies]\ndep_repo = { git = \"${dep_repo}\", rev = \"--help\" }\n")
+      if res = process.output(compiler, ["fetch", dash_consumer]) {
+        t.check(res.status != 0, "dash-prefixed rev is rejected without flag injection")
+        out = "${res.stdout}${res.stderr}"
+        t.check(out.contains("has no commit"), "dash-prefixed rev reports missing commit")
+        t.check(!fs.exists(hook_marker), "dash-prefixed rev does not trigger hooks")
+      } else _ {
+        t.fail("failed to run avant fetch on dash_consumer")
+      }
+    } else {
+      t.fail("git init failed for local dependency test")
+    }
+    nil
+  })
+
+  t.test("bindgen-variadic-keywords-and-anonymous-members", () {
+    dir = t.temp_dir()
+
+    // 1. Variadic C function is rejected cleanly:
+    var_h = "${dir}/variadic.h"
+    _ = fs.write(var_h, "int my_printf(const char *fmt, ...);\nint ok_after_var(int x);\n")
+    if res = process.output(compiler, ["bind", var_h]) {
+      t.check(res.status != 0, "avant bind rejects variadic C function cleanly")
+      err_all = "${res.stdout}${res.stderr}"
+      t.check(err_all.contains("variadic"), "variadic rejection reason is reported")
+    } else _ {
+      t.fail("failed to run avant bind on variadic.h")
+    }
+
+    // 2. Avant keywords (defer, lib) in C params, struct fields, and --lib are handled cleanly:
+    kw_param_h = "${dir}/kw_param.h"
+    _ = fs.write(kw_param_h, "int kw_call(int defer, int lib);\n")
+    if res = process.output(compiler, ["bind", kw_param_h]) {
+      t.check_eq(res.status, 0, "avant bind handles Avant keywords in C params")
+      t.check(res.stdout.contains("fun kw_call(arg0: Int32, arg1: Int32): Int32"), "keyword C params are renamed to valid Avant identifiers")
+      gen_av = "${dir}/kw_param_gen.av"
+      _ = fs.write(gen_av, "${res.stdout}\nfn main {}\n")
+      if cres = process.output(compiler, ["check", gen_av]) {
+        t.check_eq(cres.status, 0, "generated binding with renamed defer/lib params passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on generated kw_param_gen.av")
+      }
+    } else _ {
+      t.fail("failed to run avant bind on kw_param.h")
+    }
+
+    kw_struct_h = "${dir}/kw_struct.h"
+    _ = fs.write(kw_struct_h, "struct kw_box {\n  int defer;\n  int lib;\n};\nint kw_ok(int x);\n")
+    if res = process.output(compiler, ["bind", kw_struct_h]) {
+      t.check_eq(res.status, 0, "avant bind handles Avant keywords in C struct fields cleanly")
+      t.check(res.stdout.contains("fun kw_ok(x: Int32): Int32"), "sibling function is emitted alongside skipped keyword struct")
+      t.check(res.stdout.contains("KwBox: field name is not a valid Avant identifier; skipped"), "struct with keyword fields is skipped cleanly")
+    } else _ {
+      t.fail("failed to run avant bind on kw_struct.h")
+    }
+
+    if res = process.output(compiler, ["bind", "--lib", "defer", kw_param_h]) {
+      t.check(res.status != 0, "avant bind rejects Avant keyword as --lib name")
+    } else _ {
+      t.fail("failed to run avant bind --lib defer")
+    }
+
+    // 3. C11 anonymous struct/union members are handled cleanly:
+    anon_h = "${dir}/anon.h"
+    _ = fs.write(anon_h, "struct has_anon {\n  int tag;\n  union {\n    int i;\n    double d;\n  };\n  struct {\n    int a;\n    int b;\n  };\n};\nint ok_after_anon(int x);\n")
+    if res = process.output(compiler, ["bind", anon_h]) {
+      t.check_eq(res.status, 0, "avant bind handles C11 anonymous struct/union members cleanly")
+      t.check(res.stdout.contains("fun ok_after_anon(x: Int32): Int32"), "sibling function after anonymous struct is emitted")
+      t.check(res.stdout.contains("HasAnon: anonymous field; skipped"), "struct with anonymous members is skipped cleanly")
+    } else _ {
+      t.fail("failed to run avant bind on anon.h")
+    }
+    nil
+  })
+
+  t.test("sysv-cabi-ffi-and-release-codegen-hardening", () {
+    dir = t.temp_dir()
+    c_path = "${dir}/cabi_helper.c"
+    c_src = "#include <stdint.h>\n" +
+    "#include <stdlib.h>\n" +
+    "typedef struct { double x; } F64Wrap;\n" +
+    "typedef struct { int32_t x; } I32Wrap;\n" +
+    "typedef struct { int32_t a; int32_t b; } Pair32;\n" +
+    "F64Wrap add_f64_wrap(F64Wrap a, F64Wrap b) {\n" +
+    "  F64Wrap r;\n" +
+    "  r.x = a.x + b.x;\n" +
+    "  return r;\n" +
+    "}\n" +
+    "I32Wrap add_i32_wrap(I32Wrap a, I32Wrap b) {\n" +
+    "  I32Wrap r;\n" +
+    "  r.x = a.x + b.x;\n" +
+    "  return r;\n" +
+    "}\n" +
+    "float add_f32(float a, float b) { return a + b; }\n" +
+    "int64_t check_i8(int8_t v) { return (int64_t)v; }\n" +
+    "int64_t check_i16(int16_t v) { return (int64_t)v; }\n" +
+    "int64_t check_u8(uint8_t v) { return (int64_t)v; }\n" +
+    "int64_t check_u16(uint16_t v) { return (int64_t)v; }\n" +
+    "int8_t ret_i8(int64_t v) { return (int8_t)v; }\n" +
+    "int16_t ret_i16(int64_t v) { return (int16_t)v; }\n" +
+    "uint8_t ret_u8(int64_t v) { return (uint8_t)v; }\n" +
+    "uint16_t ret_u16(int64_t v) { return (uint16_t)v; }\n" +
+    "void write_out_i64(int64_t *p, int64_t v) { *p = v; }\n" +
+    "Pair32 make_pair32(int32_t a, int32_t b) {\n" +
+    "  Pair32 p = { a, b };\n" +
+    "  return p;\n" +
+    "}\n"
+    _ = fs.write(c_path, c_src)
+
+    av_path = "${dir}/cabi_main.av"
+    av_src = "import std.sync\n\n" +
+    "struct F64Wrap {\n" +
+    "  x: Float64\n" +
+    "}\n" +
+    "struct I32Wrap {\n" +
+    "  x: Int32\n" +
+    "}\n" +
+    "struct Pair32 {\n" +
+    "  a: Int32\n" +
+    "  b: Int32\n" +
+    "}\n\n" +
+    "lib cabi_c {\n" +
+    "  struct CCell {\n" +
+    "    a: Int32\n" +
+    "    b: Int32\n" +
+    "  }\n" +
+    "  union Bits32 {\n" +
+    "    i: Int32\n" +
+    "    u: UInt32\n" +
+    "    f: Float32\n" +
+    "  }\n" +
+    "  fun add_f64_wrap(a: F64Wrap, b: F64Wrap): F64Wrap\n" +
+    "  fun add_i32_wrap(a: I32Wrap, b: I32Wrap): I32Wrap\n" +
+    "  fun add_f32(a: Float32, b: Float32): Float32\n" +
+    "  fun check_i8(v: Int8): Int\n" +
+    "  fun check_i16(v: Int16): Int\n" +
+    "  fun check_u8(v: UInt8): Int\n" +
+    "  fun check_u16(v: UInt16): Int\n" +
+    "  fun ret_i8(v: Int): Int8\n" +
+    "  fun ret_i16(v: Int): Int16\n" +
+    "  fun ret_u8(v: Int): UInt8\n" +
+    "  fun ret_u16(v: Int): UInt16\n" +
+    "  fun write_out_i64(p: Ptr(Int), v: Int)\n" +
+    "  fun make_pair32(a: Int32, b: Int32): Pair32\n" +
+    "  fun calloc(nmemb: Int, size: Int): Ptr(Void)\n" +
+    "  fun free(p: Ptr(Void))\n" +
+    "}\n\n" +
+    "const class OptErr: Error {\n" +
+    "  pub code: Int\n" +
+    "  fn initialize(self.code) {}\n" +
+    "  pub fn message: String { \"err\" }\n" +
+    "}\n\n" +
+    "const class OptNode {\n" +
+    "  pub v: Int\n" +
+    "  fn initialize(self.v) {}\n" +
+    "}\n\n" +
+    "const class OptHolder {\n" +
+    "  pub item: OptNode?\n" +
+    "  fn initialize(self.item) {}\n" +
+    "}\n\n" +
+    "fn make_void {}\n" +
+    "fn make_empty_opt: Void | OptErr {\n" +
+    "  make_void()\n" +
+    "}\n" +
+    "const empty_holder = OptHolder.new(nil)\n\n" +
+    "fn inspect_opt(x: Void | OptErr): Int {\n" +
+    "  switch x {\n" +
+    "    case e: OptErr { e.code }\n" +
+    "    case Void { -1 }\n" +
+    "  }\n" +
+    "}\n\n" +
+    "fn inspect_nilable(x: OptNode?): Int {\n" +
+    "  if n = x { n.v } else { -2 }\n" +
+    "}\n\n" +
+    "fn main {\n" +
+    "  // 1. 1-field float/4-byte structs by value + Float32 ABI:\n" +
+    "  w1 = F64Wrap { x: 1.25 }\n" +
+    "  w2 = F64Wrap { x: 2.5 }\n" +
+    "  wr = cabi_c.add_f64_wrap(w1, w2)\n" +
+    "  iw = cabi_c.add_i32_wrap(I32Wrap { x: 17.to_i32() }, I32Wrap { x: 25.to_i32() })\n" +
+    "  f32r = cabi_c.add_f32(1.25, 2.5)\n" +
+    "  puts(\"f32=\${fmt_float(wr.x, 2)},\${iw.x.to_i()},\${fmt_float(f32r, 2)}\")\n\n" +
+    "  // 2. Narrow signed/unsigned C integers (signext/zeroext):\n" +
+    "  ci8 = cabi_c.check_i8(-128)\n" +
+    "  ci8m1 = cabi_c.check_i8(-1)\n" +
+    "  ci16 = cabi_c.check_i16(-32768)\n" +
+    "  cu8 = cabi_c.check_u8(255)\n" +
+    "  cu16 = cabi_c.check_u16(65535)\n" +
+    "  ri8 = cabi_c.ret_i8(-128)\n" +
+    "  ri16 = cabi_c.ret_i16(-1)\n" +
+    "  ru8 = cabi_c.ret_u8(255)\n" +
+    "  ru16 = cabi_c.ret_u16(65535)\n" +
+    "  puts(\"narrow=\${ci8},\${ci8m1},\${ci16},\${cu8},\${cu16},\${ri8},\${ri16},\${ru8},\${ru16}\")\n\n" +
+    "  // 3. Overlapping C union read/write under --release (no TBAA miscompilation):\n" +
+    "  raw_u = cabi_c.calloc(1, Bits32.size)\n" +
+    "  up = raw_u.as(Bits32)\n" +
+    "  up[0].f = 1.0\n" +
+    "  bits_f1 = up[0].i.to_i()\n" +
+    "  up[0].i = -1\n" +
+    "  bits_neg1 = up[0].u.to_i()\n" +
+    "  cabi_c.free(raw_u)\n" +
+    "  puts(\"union=\${bits_f1},\${bits_neg1}\")\n\n" +
+    "  // 4. &x FFI out-parameter into boxed/Mutex.with local + runs.av invalidation:\n" +
+    "  boxed = 10\n" +
+    "  read_boxed = () { boxed }\n" +
+    "  m = sync.Mutex(Int).new(1)\n" +
+    "  _ = m.with((mv) {\n" +
+    "    cabi_c.write_out_i64(&boxed, mv + 776)\n" +
+    "    boxed\n" +
+    "  })\n" +
+    "  cached = 100\n" +
+    "  before_c = cached\n" +
+    "  cabi_c.write_out_i64(&cached, 200)\n" +
+    "  after_c = cached\n" +
+    "  puts(\"out=\${boxed},\${read_boxed()},\${before_c},\${after_c}\")\n\n" +
+    "  // 5. Direct C struct return stored into a boxed/captured local:\n" +
+    "  pair = Pair32 { a: 0, b: 0 }\n" +
+    "  read_pair = () { pair.a.to_i() * 100 + pair.b.to_i() }\n" +
+    "  pair = cabi_c.make_pair32(3, 45)\n" +
+    "  puts(\"pair=\${pair.a.to_i()},\${pair.b.to_i()},\${read_pair()}\")\n\n" +
+    "  // 6. ptr_index_place base pointer snapshot:\n" +
+    "  r1 = cabi_c.calloc(2, CCell.size)\n" +
+    "  r2 = cabi_c.calloc(2, CCell.size)\n" +
+    "  p1 = r1.as(CCell)\n" +
+    "  p2 = r2.as(CCell)\n" +
+    "  p1[0].a = 11\n" +
+    "  p2[0].a = 22\n" +
+    "  p = p1\n" +
+    "  snap_read = p[if true {\n" +
+    "    p = p2\n" +
+    "    0\n" +
+    "  } else {\n" +
+    "    0\n" +
+    "  }].a.to_i()\n" +
+    "  p_after_read = p[0].a.to_i()\n" +
+    "  p = p1\n" +
+    "  p[if true {\n" +
+    "    p = p2\n" +
+    "    0\n" +
+    "  } else {\n" +
+    "    0\n" +
+    "  }].a = 99\n" +
+    "  puts(\"ptr_snap=\${snap_read},\${p_after_read},\${p1[0].a.to_i()},\${p2[0].a.to_i()}\")\n" +
+    "  cabi_c.free(r1)\n" +
+    "  cabi_c.free(r2)\n\n" +
+    "  // 7. Void | Error-class and nilable Class holding nil through const & fn under --release:\n" +
+    "  n1 = inspect_nilable(empty_holder.item)\n" +
+    "  n2 = inspect_opt(make_empty_opt())\n" +
+    "  n3 = inspect_opt(OptErr.new(42))\n" +
+    "  n4 = inspect_nilable(nil)\n" +
+    "  puts(\"opt=\${n1},\${n2},\${n3},\${n4}\")\n\n" +
+    "  // 8. Consecutive string-reuse ops overwriting destination local:\n" +
+    "  s = \"a\"\n" +
+    "  s = \"\${s}b\"\n" +
+    "  s = \"\${s}c\"\n" +
+    "  prev = s\n" +
+    "  s = \"\${s}d\"\n" +
+    "  s = \"\${s}e\"\n" +
+    "  puts(\"str=\${prev},\${s}\")\n" +
+    "}\n"
+    _ = fs.write(av_path, av_src)
+    bin_path = "${dir}/cabi_main.bin"
+
+    if cres = process.output(compiler, ["compile", av_path, bin_path, "--release", "--cc", c_path]) {
+      t.check_eq(cres.status, 0, "C ABI and --release codegen test compiles cleanly")
+      if rres = process.output(bin_path, []) {
+        t.check_eq(rres.status, 0, "C ABI and --release codegen binary exits 0")
+        lines = rres.stdout.strip().split("\n")
+        t.check_eq(lines.size, 8, "C ABI and --release codegen binary prints 8 lines")
+        if lines.size == 8 {
+          t.check_eq(lines[0], "f32=3.75,42,3.75", "1-field float/4-byte structs by value and Float32 ABI")
+          t.check_eq(lines[1], "narrow=-128,-1,-32768,255,65535,-128,-1,255,65535", "narrow signed/unsigned C integers signext/zeroext")
+          t.check_eq(lines[2], "union=1065353216,4294967295", "overlapping C union read/write under --release")
+          t.check_eq(lines[3], "out=777,777,100,200", "&x FFI out-param updates boxed local and invalidates cached local")
+          t.check_eq(lines[4], "pair=3,45,345", "direct C struct return stored into boxed local")
+          t.check_eq(lines[5], "ptr_snap=11,22,99,22", "ptr_index_place snapshots base pointer before index evaluation")
+          t.check_eq(lines[6], "opt=-2,-1,42,-2", "Void | Error-class and nilable Class holding nil not mis-folded under --release")
+          t.check_eq(lines[7], "str=abc,abcde", "consecutive string-reuse ops preserve aliased prefix and overwrite destination")
+        }
+      } else _ {
+        t.fail("failed to run cabi_main.bin")
+      }
+    } else _ {
+      t.fail("failed to compile cabi_main.av")
+    }
+    nil
+  })
+
+  t.test("los-allocation-and-checked-alloc-overflow", () {
+    // 200 * 64 bytes = 12800 bytes > 8184 -> lands in Large Object Space cleanly:
+    arr = Array(BigStruct).new(200)
+    for i in 0..200 {
+      arr[i] = BigStruct { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4, f: i + 5, g: i + 6, h: i + 7 }
+    }
+    gc.collect()
+    t.check_eq(arr.size, 200, "LOS Array(BigStruct) retains size across GC")
+    t.check_eq(arr[0].a + arr[199].h, 206, "LOS Array(BigStruct) retains exact values across GC")
+
+    // Huge capacity overflowing Int byte count traps cleanly:
+    h = spawn {
+      huge = 4611686018427387903
+      _ = Array(BigStruct).new(huge)
+      0
+    }
+    t.check_err(h.join(), "Array(BigStruct).new(huge) byte-count overflow traps cleanly")
+    nil
+  })
+
+  t.test("box-ready-across-if-opt-if-general-and-spawn", () {
+    // Boxed local initialized/captured in both arms of if-opt and read afterward:
+    opt_some: Int? = 10
+    opt_none: Int? = nil
+    acc1 = 0
+    f1 = if v = opt_some {
+      acc1 = v + 5
+      () { acc1 }
+    } else {
+      acc1 = -1
+      () { acc1 }
+    }
+    t.check_eq(f1(), 15, "box_ready in if-opt some arm")
+    t.check_eq(acc1, 15, "boxed local readable after if-opt some arm")
+
+    acc2 = 0
+    f2 = if v = opt_none {
+      acc2 = v
+      () { acc2 }
+    } else {
+      acc2 = 99
+      () { acc2 }
+    }
+    t.check_eq(f2(), 99, "box_ready in if-opt else arm")
+    t.check_eq(acc2, 99, "boxed local readable after if-opt else arm")
+
+    // Boxed local captured in both arms of general if:
+    flag = false
+    acc3 = 1
+    f3 = if flag {
+      acc3 += 10
+      () { acc3 }
+    } else {
+      acc3 += 20
+      () { acc3 }
+    }
+    t.check_eq(f3(), 21, "box_ready in general if else arm")
+    acc3 += 1
+    t.check_eq(f3(), 22, "boxed local shared after general if")
+
+    // Boxed local captured before and after spawn without NULL deref:
+    acc4 = 7
+    read4 = () { acc4 }
+    sh = spawn { 35 }
+    acc4 += sh.join() ?? 0
+    t.check_eq(read4(), 42, "boxed local remains valid across spawn/join")
+    nil
+  })
+
+  t.test("carray-and-clayout-in-array-hardening", () {
+    // CArray index snapshot: s.c_arr[i] += ... writes to original index 0:
+    s = ArrHolder { }
+    s.c_arr[0] = 1.to_i32()
+    s.c_arr[1] = 2.to_i32()
+    idx = 0
+    s.c_arr[idx] += if true {
+      idx = 999
+      41.to_i32()
+    } else {
+      0.to_i32()
+    }
+    t.check_eq(idx, 999, "CArray index RHS side effect runs")
+    t.check_eq(s.c_arr[0].to_i(), 42, "CArray index snapshot writes to original index 0")
+
+    // Negative and OOB index in CArray store traps cleanly:
+    h_neg = spawn {
+      loc = ArrHolder { }
+      bad = -1
+      loc.c_arr[bad] = 1.to_i32()
+      0
+    }
+    t.check_err(h_neg.join(), "negative CArray index store traps cleanly")
+
+    h_oob = spawn {
+      loc = ArrHolder { }
+      bad = 4
+      loc.c_arr[bad] = 1.to_i32()
+      0
+    }
+    t.check_err(h_oob.join(), "OOB CArray index store traps cleanly")
+
+    // Compound-assign arr[0].c_arr[i] += grow(arr) reloads grown buffer:
+    arr = [ArrHolder { }]
+    arr[0].c_arr[1] = 20.to_i32()
+    arr[0].c_arr[1] += grow_arr_holder(arr)
+    t.check_eq(arr.size, 65, "grow_arr_holder grew outer Array")
+    t.check_eq(arr[0].c_arr[1].to_i(), 25, "compound-assign on inline CArray reloads grown Array buffer")
+
+    // Inline CArray in Array traps on OOB when RHS shrinks outer Array:
+    h_shrink = spawn {
+      xs = [ArrHolder { }]
+      xs[0].c_arr[0] = 1.to_i32()
+      xs[0].c_arr[shrink_arr_holder(xs)].to_i()
+    }
+    t.check_err(h_shrink.join(), "inline CArray read in Array traps after outer Array is shrunk")
+
+    // C-scalar struct field in Array: compound-assign reloads grown buffer:
+    sarr = [ScalarHolder { cfield: 100.to_i32() }]
+    sarr[0].cfield += grow_scalar_holder(sarr)
+    t.check_eq(sarr.size, 65, "grow_scalar_holder grew outer Array")
+    t.check_eq(sarr[0].cfield.to_i(), 107, "compound-assign on C-scalar struct field in Array reloads grown buffer")
+
+    // C-scalar struct field in Array: compound-assign traps when RHS freezes outer Array:
+    gate = sync.Channel(Int).new(1)
+    h_freeze = spawn {
+      farr = [ScalarHolder { cfield: 10.to_i32() }]
+      farr[0].cfield += freeze_scalar_holder(farr, gate)
+      farr[0].cfield.to_i()
+    }
+    t.check_err(h_freeze.join(), "compound-assign on C-scalar struct field in Array traps when RHS freezes Array")
+    _ = gate.send(1)
+    nil
+  })
+
+  t.test("upsert-trapping-rhs-does-not-insert-default-entry", () {
+    m = sync.Mutex(Hash(String, Int)).new(Hash(String, Int).new())
+    h = spawn {
+      zero = 0
+      m.with((tbl) {
+        if c = tbl.get("k") {
+          tbl["k"] = c + (1 / zero)
+        } else {
+          tbl["k"] = 1 / zero
+        }
+        0
+      })
+    }
+    t.check_err(h.join(), "trapping upsert RHS traps task")
+    m.clear_poison()
+    sz = m.with((tbl) { tbl.size })
+    has_k = m.with((tbl) { tbl.has("k") })
+    t.check_eq(sz, 0, "trapping upsert RHS leaves Hash empty")
+    t.check(!has_k, "trapping upsert RHS does not insert default entry")
+    nil
+  })
+
+  t.test("rows-aliasing-user-hash-mutation-and-canon-ty-key", () {
+    // Class-layout aliasing in a loop: helper mutating alias is observed on every iteration:
+    a = RowBox.new(1)
+    b = a
+    sum_alias = 0
+    for i in 0..4 {
+      _ = i
+      sum_alias += a.v
+      mutate_row_box(b, 2)
+    }
+    t.check_eq(sum_alias, 16, "aliased class field mutation via helper is observed in loop")
+    t.check_eq(a.v, 9, "aliased class field reaches final value")
+
+    // User-key hash() mutating a field during Hash op is observed in loop:
+    target = RowBox.new(5)
+    uk = MutatingKey { id: 1, target: target }
+    ht = Hash(MutatingKey, Int).new()
+    ht[uk] = 100
+    target.v = 0
+    sum_hash = 0
+    for i in 0..3 {
+      _ = i
+      _ = ht.get(uk)
+      sum_hash += target.v
+    }
+    t.check_eq(sum_hash, 60, "field load after Hash op with mutating user hash() sees updated value")
+
+    // Distinct generic instantiations for Int32, Int, and JoinHandle(Int) in same module:
+    w_i32 = GenWrap { val: 7.to_i32() }
+    w_int = GenWrap { val: 1000000000000 }
+    jh = spawn { 123 }
+    w_jh = GenWrap { val: jh }
+    t.check_eq(unwrap_gen(w_i32).to_i(), 7, "generic instantiation with Int32")
+    t.check_eq(unwrap_gen(w_int), 1000000000000, "generic instantiation with Int")
+    t.check_eq(unwrap_gen(w_jh).join() ?? -1, 123, "generic instantiation with JoinHandle(Int)")
+    nil
+  })
+
+  t.finish()
+}
