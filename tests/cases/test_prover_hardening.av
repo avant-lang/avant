@@ -1,0 +1,409 @@
+// Regression tests for the bounds, overflow, div-by-zero, flow-fact,
+// evaluation-order, and walk-proof soundness invariants.
+
+import std.testing
+import std.sync
+
+fn zap_arr(a: Array(Int)) {
+  a.clear()
+}
+
+fn sink_pair(a: Int = 0, b: Int = 0): Int {
+  a + b
+}
+
+struct DummyErr: Error {
+  pub fn message: String {
+    "err"
+  }
+}
+
+fn ok_res: Int | DummyErr {
+  1
+}
+
+fn run_else_guard_case: Int {
+  ys = [10, 20]
+  n = 100
+  _ = ok_res() else e {
+    _ = e
+    n = ys.size
+    return 0
+  }
+  i = 0
+  while i < n {
+    ys[i] = 42
+    i += 1
+  }
+  ys.size
+}
+
+struct ValBox {
+  pub v: Int
+
+  pub fn get(x: Int): Int {
+    self.v + x
+  }
+
+  fn compare(other: ValBox): Int {
+    self.v - other.v
+  }
+}
+
+struct MutHashKey {
+  pub arr: Array(Int)
+
+  pub fn hash(h: Hasher) {
+    self.arr.clear()
+    h.add(1)
+  }
+
+  pub fn equals(other: MutHashKey): Bool {
+    true
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("cond-self-mutation-invalidates-facts", () {
+    h1 = spawn {
+      xs = [10, 20]
+      i = 0
+      out = 0
+      if i >= 0 && i < xs.size && (if true {
+        i = 100000
+        true
+      } else {
+        true
+      }) {
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h1.join(), "if-cond self-mutation traps on OOB index")
+
+    h2 = spawn {
+      d = 1
+      out = 0
+      if d > 0 && (if true {
+        d = 0
+        true
+      } else {
+        true
+      }) {
+        out = 10 / d
+      }
+      out
+    }
+    t.check_err(h2.join(), "if-cond self-mutation traps on div-by-zero")
+    nil
+  })
+
+  t.test("defer-shrink-invalidates-loop-bounds", () {
+    h1 = spawn {
+      xs = [10, 20, 30]
+      total = 0
+      for i in 0..xs.size {
+        defer { zap_arr(xs) }
+        total += xs[i]
+      }
+      total
+    }
+    t.check_err(h1.join(), "defer helper shrink traps on next loop iteration")
+
+    h2 = spawn {
+      b = Buf.new()
+      b.push_str("hello")
+      total = 0
+      for i in 0..b.size {
+        defer { b.clear() }
+        total += b[i]
+      }
+      total
+    }
+    t.check_err(h2.join(), "defer Buf.clear traps on next loop iteration")
+    nil
+  })
+
+  t.test("pin-inside-switch-arm-does-not-leak-facts", () {
+    h = spawn {
+      xs = [10, 20]
+      n = 100000
+      k = 2
+      out = 0
+      switch k {
+        case 1 {
+          pin(xs) {
+            n = xs.size
+          }
+        }
+        case 2 {
+          i = 99999
+          if i < n {
+            out = xs[i]
+          }
+        }
+        else { }
+      }
+      out
+    }
+    t.check_err(h.join(), "pin block inside switch arm does not leak size fact")
+    nil
+  })
+
+  t.test("lambda-mutation-sweeps-direct-and-transitive-proofs", () {
+    h1 = spawn {
+      s = "hi"
+      i = 0
+      cb: (fn())? = nil
+      total = 0
+      for k in 0..2 {
+        _ = k
+        if i >= 0 && i < s.size {
+          if f = cb {
+            f()
+          }
+          total += s[i]
+        }
+        cb = () { i = 100000 }
+      }
+      total
+    }
+    t.check_err(h1.join(), "lambda mutation sweeps direct String index proof")
+
+    h2 = spawn {
+      s = "abc"
+      n = 0
+      f: fn() =() { }
+      k = 0
+      total = 0
+      while k < 2 {
+        n = s.size
+        f()
+        i = 0
+        while i < n {
+          total += s[i]
+          i += 1
+        }
+        f = () { n = 100000 }
+        k += 1
+      }
+      total
+    }
+    t.check_err(h2.join(), "lambda mutation sweeps transitive size-var String index proof")
+    nil
+  })
+
+  t.test("interp-and-array-new-init-mutations", () {
+    h1 = spawn {
+      d = 1
+      total = 0
+      if d > 0 {
+        for k in 0..2 {
+          _ = k
+          total += 10 / d
+          _ = "${if true {
+            d = 0
+            0
+          } else {
+            0
+          }}"
+        }
+      }
+      total
+    }
+    t.check_err(h1.join(), "assignment inside string interpolation invalidates loop div guard")
+
+    h2 = spawn {
+      n = 1
+      a = Array(Int).new(n, if true {
+        n = 1000
+        0
+      } else {
+        0
+      })
+      i = 0
+      while i < n {
+        a[i] = 42
+        i += 1
+      }
+      a.size
+    }
+    t.check_err(h2.join(), "Array.new initializer mutating size var does not forge sv fact")
+    nil
+  })
+
+  t.test("evaluation-order-fact-invalidation", () {
+    h1 = spawn {
+      arr = [10, 20, 30]
+      i = 0
+      out = 0
+      if i < arr.size {
+        out = sink_pair(b: if true {
+          i = 1000
+          0
+        } else {
+          0
+        }, a: arr[i])
+      }
+      out
+    }
+    t.check_err(h1.join(), "out-of-order named args invalidate mutated index fact")
+
+    h2 = spawn {
+      arr = [ValBox { v: 1 }, ValBox { v: 2 }]
+      i = 0
+      out = 0
+      if i < arr.size {
+        out = arr[i].get(if true {
+          i = 1000
+          0
+        } else {
+          0
+        })
+      }
+      out
+    }
+    t.check_err(h2.join(), "method call args-before-recv invalidates mutated index fact")
+
+    h3 = spawn {
+      xs = [10, 20]
+      i = 0
+      if i < xs.size {
+        xs[i] = if true {
+          i = 100
+          42
+        } else {
+          0
+        }
+      }
+      xs.size
+    }
+    t.check_err(h3.join(), "index assignment RHS mutating index traps on OOB write")
+
+    h4 = spawn {
+      xs = [10, 20]
+      i = 0
+      out = 0
+      if i < xs.size {
+        cmp = (ValBox { v: xs[i] }) < (if true {
+          i = 100
+          ValBox { v: 1 }
+        } else {
+          ValBox { v: 1 }
+        })
+        if cmp {
+          out = 1
+        }
+      }
+      out
+    }
+    t.check_err(h4.join(), "user binary op RHS mutating index traps on OOB read")
+
+    h5 = spawn {
+      xs = [10, 20]
+      ys = [xs]
+      i = 0
+      out = 0
+      if i < ys.size {
+        out = (ys[i])[switch 0 {
+          case 0 {
+            i = 99999
+            0
+          }
+          else { 0 }
+        }]
+      }
+      out
+    }
+    t.check_err(h5.join(), "index expression RHS mutating outer index traps on OOB read")
+    nil
+  })
+
+  t.test("walk-else-mutex-and-while-cond-facts", () {
+    h1 = spawn {
+      ys = [10, 20, 30]
+      i = 2
+      if i < ys.size {
+        [1, 2].each((_) {
+          ys[i] = 999
+          _ = ys.pop()
+        })
+      }
+      ys.size
+    }
+    t.check_err(h1.join(), "inline walk loop_region_end invalidates shrunk array bounds")
+
+    h2 = spawn { run_else_guard_case() }
+    t.check_err(h2.join(), "unexecuted else guard does not leak size fact")
+
+    h3 = spawn {
+      m = sync.Mutex(Int).new(0)
+      ys = [10, 20]
+      n = 100
+      m.with((v) {
+        _ = v
+        if true {
+          return
+        }
+        n = ys.size
+      })
+      i = 0
+      while i < n {
+        ys[i] = 42
+        i += 1
+      }
+      ys.size
+    }
+    t.check_err(h3.join(), "Mutex.with early return does not leak skipped size fact")
+
+    h4 = spawn {
+      xs: Array(Int) = []
+      i = 0
+      step = 1
+      out = 0
+      while i < 10 && switch 0 {
+        case 0 {
+          step = -100
+          true
+        }
+        else { true }
+      } {
+        if i < xs.size {
+          out = xs[i]
+        }
+        i += step
+      }
+      out
+    }
+    t.check_err(h4.join(), "while-cond negating step invalidates nonneg invariant")
+
+    h5 = spawn {
+      xs = [3, 1, 2, 4, 5]
+      xs.sort((a, b) {
+        _ = [MutHashKey { arr: xs }: 1]
+        a < b
+      })
+      xs.size
+    }
+    t.check_err(h5.join(), "sort comparator hash literal key hook clearing array traps")
+    nil
+  })
+
+  t.test("negative-mul-cap-overflow-traps", () {
+    h = spawn {
+      a = -10000000000
+      b = -10000000000
+      out = 0
+      if a < 10 && b < 10 {
+        out = a * b
+      }
+      out
+    }
+    t.check_err(h.join(), "negative operand multiplication does not elide overflow check")
+    nil
+  })
+
+  t.finish()
+}
