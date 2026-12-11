@@ -2304,6 +2304,393 @@ pub fn plain_array_method(name: String): Bool {
   name == "push" || name == "size" || name == "reserve" || name == "fill" || name == "each" || name == "any" || name == "all" || name == "get" || name == "parallel"
 }
 
+fn opaque_safe_builtin(name: String): Bool {
+  name == "puts" || name == "print" || name == "eputs" || name == "eprint" || name == "assert" || name == "panic" || name == "exit" || name == "min" || name == "max" || name == "abs"
+}
+
+pub fn (checker_self: Checker) find_fn_by_emit(resolved: String): Function? {
+  if idx = checker_self.fn_index.get(resolved) {
+    if idx > 0 && idx < checker_self.functions.size {
+      sig = checker_self.functions[idx]
+      if !sig.node.generic && sig.node.emit_name == resolved {
+        return sig.node
+      }
+    }
+  }
+  if midx = checker_self.method_index.get(resolved) {
+    if midx >= 0 && midx < checker_self.methods.size {
+      msig = checker_self.methods[midx]
+      if !msig.node.generic && msig.node.emit_name == resolved {
+        return msig.node
+      }
+    }
+  }
+  for i in 1..checker_self.functions.size {
+    sig = checker_self.functions[i]
+    if !sig.node.generic && sig.node.emit_name == resolved {
+      return sig.node
+    }
+  }
+  for msig in checker_self.methods {
+    if !msig.node.generic && msig.node.emit_name == resolved {
+      return msig.node
+    }
+  }
+  for pf in checker_self.pending {
+    if !pf.generic && pf.emit_name == resolved {
+      return pf
+    }
+  }
+  nil
+}
+
+pub fn (checker_self: Checker) class_ctor_name(cdef: ClassDef): String {
+  if _ = checker_self.resolver.collide.get(cdef.name) {
+    return "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+  }
+  "${cdef.name}__new"
+}
+
+pub fn (checker_self: Checker) find_class_by_ctor(ctor: String): ClassDef? {
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size == 0 && checker_self.class_ctor_name(cdef) == ctor {
+      return cdef
+    }
+  }
+  nil
+}
+
+pub fn (checker_self: Checker) opaque_has_fn_field(field_name: String): Bool {
+  for cdef in checker_self.program.classes {
+    for fld in cdef.fields {
+      if fld.name == field_name && (fld.type.fn_type || fld.type.members.size > 0) {
+        return true
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fld in sdef.fields {
+      if fld.name == field_name && (fld.type.fn_type || fld.type.members.size > 0) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, visiting: Set(String)): Bool {
+  ckey = "@class:${cdef.mod_name}::${cdef.name}"
+  if visiting.has(ckey) {
+    return false
+  }
+  visiting.add(ckey)
+  no_params: Array(Param) = []
+  for fld in cdef.fields {
+    if def = fld.default {
+      if checker_self.opaque_scan_expr(def, "", no_params, visiting) {
+        return true
+      }
+    }
+  }
+  for msig in checker_self.methods {
+    m = msig.node
+    if m.name == "initialize" && m.owner == cdef.name && (m.owner_mod == cdef.mod_name || m.mod_name == cdef.mod_name) {
+      if m.generic {
+        gkey = "@gen:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_stmts(m.body, m.owner, m.params, visiting) {
+            return true
+          }
+        }
+      } else if m.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(m.emit_name, visiting) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_named_fns(name: String, visiting: Set(String)): Bool {
+  if k = checker_self.fns_named.get(name) {
+    for idx in checker_self.fn_lists[k] {
+      sig = checker_self.functions[idx]
+      if sig.node.generic {
+        gkey = "@gen:${sig.node.mod_name}::${sig.node.name}::${sig.node.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_stmts(sig.node.body, sig.node.owner, sig.node.params, visiting) {
+            return true
+          }
+        }
+      } else if sig.node.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(sig.node.emit_name, visiting) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: String, visiting: Set(String)): Bool {
+  if k = checker_self.methods_named.get(name) {
+    for idx in checker_self.method_lists[k] {
+      msig = checker_self.methods[idx]
+      if owner_filter.size > 0 && msig.node.owner != owner_filter {
+        continue
+      }
+      if msig.node.generic {
+        gkey = "@gen:${msig.node.mod_name}::${msig.node.owner}::${msig.node.name}::${msig.node.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_stmts(msig.node.body, msig.node.owner, msig.node.params, visiting) {
+            return true
+          }
+        }
+      } else if msig.node.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(msig.node.emit_name, visiting) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_stmts(body: Array(Stmt), owner: String, params: Array(Param), visiting: Set(String)): Bool {
+  for st in body {
+    if checker_self.opaque_scan_stmt(st, owner, params, visiting) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_stmt(s: Stmt, owner: String, params: Array(Param), visiting: Set(String)): Bool {
+  if x_expr = s.expr, checker_self.opaque_scan_expr(x_expr, owner, params, visiting) {
+    return true
+  }
+  if x_target = s.target, checker_self.opaque_scan_expr(x_target, owner, params, visiting) {
+    return true
+  }
+  if x_value = s.value, checker_self.opaque_scan_expr(x_value, owner, params, visiting) {
+    return true
+  }
+  if x_cond = s.cond, checker_self.opaque_scan_expr(x_cond, owner, params, visiting) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.pre, owner, params, visiting) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.then_body, owner, params, visiting) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.else_body, owner, params, visiting) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.body, owner, params, visiting) {
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: Array(Param), visiting: Set(String)): Bool {
+  k = e.kind
+  if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" {
+    return true
+  }
+  if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
+    if checker_self.callee_calls_opaque_rec(e.resolved, visiting) {
+      return true
+    }
+  } else if e.ty.is_nil() {
+    // Body not yet type-checked: fall back to conservative syntactic checks.
+    if k == ex_call {
+      if e.callee.size == 0 {
+        return true
+      }
+      if r = e.receiver {
+        if (r.kind == ex_name || r.kind == ex_field) && checker_self.lib_names.has(r.ident) {
+          return true
+        }
+        if e.callee == "collect" && (r.kind == ex_name || r.kind == ex_field) && r.ident == "gc" {
+          return true
+        }
+        if e.callee == "new" {
+          cname = ""
+          if r.kind == ex_name || r.kind == ex_field {
+            cname = r.ident
+          } else if r.kind == ex_call {
+            cname = r.callee
+          }
+          if cname.size > 0 {
+            for cdef in checker_self.program.classes {
+              if cdef.name == cname {
+                if checker_self.opaque_class_calls(cdef, visiting) {
+                  return true
+                }
+              }
+            }
+          }
+        } else if r.kind == ex_name && checker_self.known_mods.has(r.ident) {
+          if checker_self.opaque_named_fns(e.callee, visiting) {
+            return true
+          }
+        } else {
+          if checker_self.opaque_named_methods(e.callee, "", visiting) {
+            return true
+          }
+          if checker_self.opaque_has_fn_field(e.callee) {
+            return true
+          }
+        }
+      } else {
+        for p in params {
+          if p.name == e.callee {
+            return true
+          }
+        }
+        has_fn = checker_self.fns_named.has(e.callee)
+        has_m = owner.size > 0 && checker_self.methods_named.has(e.callee)
+        if !has_fn && !has_m && !opaque_safe_builtin(e.callee) {
+          return true
+        }
+        if has_fn && checker_self.opaque_named_fns(e.callee, visiting) {
+          return true
+        }
+        if has_m && checker_self.opaque_named_methods(e.callee, owner, visiting) {
+          return true
+        }
+      }
+    } else if k == ex_field {
+      if checker_self.methods_named.has(e.ident) {
+        if checker_self.opaque_named_methods(e.ident, "", visiting) {
+          return true
+        }
+      }
+    } else if k == ex_name && owner.size > 0 {
+      if checker_self.methods_named.has(e.ident) {
+        if checker_self.opaque_named_methods(e.ident, owner, visiting) {
+          return true
+        }
+      }
+    }
+  }
+  if x_left = e.left, checker_self.opaque_scan_expr(x_left, owner, params, visiting) {
+    return true
+  }
+  if x_right = e.right, checker_self.opaque_scan_expr(x_right, owner, params, visiting) {
+    return true
+  }
+  if x_object = e.object, checker_self.opaque_scan_expr(x_object, owner, params, visiting) {
+    return true
+  }
+  if x_cond = e.cond, checker_self.opaque_scan_expr(x_cond, owner, params, visiting) {
+    return true
+  }
+  if x_receiver = e.receiver, checker_self.opaque_scan_expr(x_receiver, owner, params, visiting) {
+    return true
+  }
+  if x_inner = e.inner, checker_self.opaque_scan_expr(x_inner, owner, params, visiting) {
+    return true
+  }
+  if x_size_expr = e.size_expr, checker_self.opaque_scan_expr(x_size_expr, owner, params, visiting) {
+    return true
+  }
+  if x_splice = e.splice, checker_self.opaque_scan_expr(x_splice, owner, params, visiting) {
+    return true
+  }
+  for a in e.args {
+    if checker_self.opaque_scan_expr(a, owner, params, visiting) {
+      return true
+    }
+  }
+  for x in e.elems {
+    if checker_self.opaque_scan_expr(x, owner, params, visiting) {
+      return true
+    }
+  }
+  for f in e.field_exprs {
+    if checker_self.opaque_scan_expr(f, owner, params, visiting) {
+      return true
+    }
+  }
+  for pt in e.parts {
+    if pe = pt.expr, checker_self.opaque_scan_expr(pe, owner, params, visiting) {
+      return true
+    }
+  }
+  for cs in e.cases {
+    if checker_self.opaque_scan_stmts(cs.body, owner, params, visiting) {
+      return true
+    }
+  }
+  if checker_self.opaque_scan_stmts(e.else_body, owner, params, visiting) {
+    return true
+  }
+  if k != ex_lambda {
+    if bl = e.block {
+      if checker_self.opaque_scan_stmts(bl.body, owner, params, visiting) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) callee_calls_opaque_rec(resolved: String, visiting: Set(String)): Bool {
+  if resolved == "#adt_ctor" || resolved == "carray.to_s" || resolved == "ptr.as" {
+    return false
+  }
+  memo_key = "@opaque:${resolved}"
+  if got = checker_self.facts.reach_memo.get(memo_key) {
+    return got
+  }
+  if visiting.has(resolved) {
+    return false
+  }
+  visiting.add(resolved)
+  if resolved.ends_with("__new") {
+    if cdef = checker_self.find_class_by_ctor(resolved) {
+      if checker_self.opaque_class_calls(cdef, visiting) {
+        checker_self.facts.reach_memo[memo_key] = true
+        return true
+      }
+      return false
+    }
+    return true
+  }
+  if f = checker_self.find_fn_by_emit(resolved) {
+    if checker_self.opaque_scan_stmts(f.body, f.owner, f.params, visiting) {
+      checker_self.facts.reach_memo[memo_key] = true
+      return true
+    }
+    return false
+  }
+  true
+}
+
+// Whether a resolved Avant function or constructor (`T__new`, including field
+// defaults) transitively invokes an opaque call (indirect function-value call,
+// C library call, or `gc.collect()`), which could run a callback or finalizer
+// that mutates containers reachable from outside the call's arguments.
+pub fn (checker_self: Checker) callee_calls_opaque(resolved: String): Bool {
+  if resolved == "#adt_ctor" || resolved == "carray.to_s" || resolved == "ptr.as" {
+    return false
+  }
+  memo_key = "@opaque:${resolved}"
+  if got = checker_self.facts.reach_memo.get(memo_key) {
+    return got
+  }
+  visiting = Set(String).new()
+  r = checker_self.callee_calls_opaque_rec(resolved, visiting)
+  checker_self.facts.reach_memo[memo_key] = r
+  r
+}
+
 // Whether evaluating e itself (its operands aside) may shrink the
 // container c of type cty.
 pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
@@ -2360,7 +2747,16 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
         return true
       }
     }
-    return checker_self.args_reach(e, cty)
+    if checker_self.args_reach(e, cty) {
+      return true
+    }
+    if e.resolved.size > 0 && checker_self.callee_calls_opaque(e.resolved) {
+      return true
+    }
+    return false
+  }
+  if k == ex_name && e.resolved.size > 0 {
+    return checker_self.callee_calls_opaque(e.resolved)
   }
   if k == ex_binary || k == ex_unary || k == ex_index {
     user = e.resolved.size > 0 || e.op_form != 0
@@ -2377,6 +2773,9 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
       }
     }
     if user {
+      if e.resolved.size > 0 && checker_self.callee_calls_opaque(e.resolved) {
+        return true
+      }
       if l = e.left, checker_self.expr_reaches(l, cty) {
         return true
       }

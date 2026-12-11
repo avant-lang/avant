@@ -134,8 +134,9 @@ pub fn (lw: MirLower) env_layout(e: Expr, sym: String): Int {
   }
   fields: Array(Int) = []
   names: Array(String) = []
+  recv_name = e.cap_self_name
   for i, cap_name in e.cap_names {
-    if cap_name == "self" {
+    if recv_name.size > 0 && cap_name == recv_name {
       // The receiver, by value: a class's reference, a struct's
       // copy.
       vt = lw.field_mty(e.cap_tys[i], e.loc)
@@ -143,7 +144,7 @@ pub fn (lw: MirLower) env_layout(e: Expr, sym: String): Int {
         return -1
       }
       fields.push(vt)
-      names.push("self")
+      names.push(recv_name)
       continue
     }
     bl = lw.box_layout(e.cap_tys[i], e.loc)
@@ -162,7 +163,14 @@ pub fn (lw: MirLower) env_layout(e: Expr, sym: String): Int {
 // environment map get their type ids, in the old back end's walk order.
 
 pub fn (lw: MirLower) prewalk_function(fnn: Function) {
+  saved_self = lw.lw_self_name
+  if fn_is_method(fnn) && !fnn.type_method {
+    lw.lw_self_name = fn_self_name(fnn)
+  } else {
+    lw.lw_self_name = ""
+  }
   lw.prewalk_stmts(fnn.body, lw.lam_base(fnn))
+  lw.lw_self_name = saved_self
 }
 
 // Field defaults of non-template classes are lowered inside their
@@ -380,8 +388,13 @@ pub fn (lw: MirLower) prewalk_lambda(e: Expr, encl: String) {
   sym = lw.lambda_symbol(encl)
   e.resolved = sym
   lw.lw_cov.lam_index[sym] = lw.lw_cov.lam_index.size
+  recv_name = ""
+  if lw.lw_self_name.size > 0 && mir_name_index(e.cap_names, lw.lw_self_name) >= 0 {
+    recv_name = lw.lw_self_name
+  }
+  e.cap_self_name = recv_name
   for i, cap_name in e.cap_names {
-    if cap_name == "self" {
+    if recv_name.size > 0 && cap_name == recv_name {
       continue
     }
     key = "${encl}|${cap_name}"
@@ -403,7 +416,10 @@ pub fn (lw: MirLower) prewalk_lambda(e: Expr, encl: String) {
     lw.lw_b.type_id(el)
   }
   if b = e.block {
+    saved_self = lw.lw_self_name
+    lw.lw_self_name = recv_name
     lw.prewalk_stmts(b.body, sym)
+    lw.lw_self_name = saved_self
   }
 }
 
@@ -773,6 +789,11 @@ pub fn (lw: MirLower) lower_lambda(e: Expr): MOperand {
     }
     sym = lw.lambda_symbol(base)
     e.resolved = sym
+    if lw.lw_self > 0 && lw.lw_self_name.size > 0 && mir_name_index(e.cap_names, lw.lw_self_name) >= 0 {
+      e.cap_self_name = lw.lw_self_name
+    } else {
+      e.cap_self_name = ""
+    }
   }
   l = lw.fn_layout(t, e.loc)
   if lw.failed() {
@@ -797,14 +818,15 @@ pub fn (lw: MirLower) lower_lambda(e: Expr): MOperand {
   args.push(b.c_u64(b.types.layouts[el].size.to_i()))
   args.push(b.c_u32(b.type_id(el)))
   b.call(env, "avant_alloc", args)
+  recv_name = e.cap_self_name
   i = 0
   while i < e.cap_names.size && !lw.failed() {
     name = e.cap_names[i]
-    if name == "self" {
-      // The receiver's value: the method's self, or the enclosing
+    if recv_name.size > 0 && name == recv_name {
+      // The receiver's value: the method's receiver, or the enclosing
       // thunk's captured one.
       se = Expr.new(ex_name, e.loc)
-      se.ident = "self"
+      se.ident = recv_name
       se.ty = e.cap_tys[i]
       sv = lw.lower_expr(se)
       if lw.failed() {
@@ -985,11 +1007,12 @@ pub fn (lw: MirLower) lower_thunk(lam: MirLam) {
         i += 1
       }
     }
+    recv_name = e.cap_self_name
     caps: Array(String) = []
     self_at = -1
     for cap_name in e.cap_names {
-      if cap_name == "self" {
-        // Not a box: read once into the thunk's own self.
+      if recv_name.size > 0 && cap_name == recv_name {
+        // Not a box: read once into the thunk's own receiver local.
         self_at = caps.size
         caps.push("#self")
       } else {
@@ -1008,9 +1031,11 @@ pub fn (lw: MirLower) lower_thunk(lam: MirLam) {
       lw.lw_cl.env = env
       if self_at >= 0 {
         st = b.types.layouts[el].fields[self_at]
-        sl = b.local(st, "self")
+        sl = b.local(st, recv_name)
         b.assign(b.pl(sl), b.rv_use(b.copy(b.field(b.deref(b.pl(env)), self_at))))
-        lw.lw_vars[lw.var_key("self", st)] = sl
+        lw.lw_vars[lw.var_key(recv_name, st)] = sl
+        lw.lw_self = sl
+        lw.lw_self_name = recv_name
       }
     }
     if bl2 = e.block {

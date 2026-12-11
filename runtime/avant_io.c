@@ -2750,7 +2750,7 @@ static void tmp_create(void) {
   pthread_mutex_lock(&avant_env_mu);
   g_tmp_keep = tmp_env_on("AVANT_KEEP_TMP");
   pthread_mutex_unlock(&avant_env_mu);
-  g_tmp_ready = 1;
+  __atomic_store_n(&g_tmp_ready, 1, __ATOMIC_RELEASE);
   atexit(tmp_finish);
   tmp_catch(SIGINT);
   tmp_catch(SIGTERM);
@@ -2786,7 +2786,7 @@ static void tmp_create(void) {
 /* The process's scratch directory, created on first call. */
 char *avant_tmp_dir(void) {
   pthread_mutex_lock(&g_tmp_lock);
-  if (!g_tmp_ready || g_tmp_owner != getpid()) {
+  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) || g_tmp_owner != getpid()) {
     tmp_create();
   }
   pthread_mutex_unlock(&g_tmp_lock);
@@ -2798,7 +2798,7 @@ char *avant_tmp_dir(void) {
 char *avant_tmp_new_dir(void) {
   char path[TMP_PATH_MAX + 32];
   pthread_mutex_lock(&g_tmp_lock);
-  if (!g_tmp_ready || g_tmp_owner != getpid()) {
+  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) || g_tmp_owner != getpid()) {
     tmp_create();
   }
   for (;;) {

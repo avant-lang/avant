@@ -199,6 +199,9 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
     if checker_self.root_is_value(arg.ident) {
       return false
     }
+    if checker_self.const_named(arg).is_some() {
+      return false
+    }
     if checker_self.known_mods.get(arg.ident).is_some() {
       return false
     }
@@ -2167,11 +2170,44 @@ fn default_drop_names(names: Array(String), drop: Array(String)): Array(String) 
   kept
 }
 
-fn default_assign_root(e: Expr): String {
+fn (checker_self: Checker) default_place_ty(e: Expr): Ty? {
+  if t = e.ty {
+    return t
+  }
+  if e.kind == ex_name {
+    return checker_self.lookup(e.ident)
+  }
+  if e.kind == ex_field {
+    if o = e.object, ot = checker_self.default_place_ty(o) {
+      if ot.is_struct() || ot.is_class() {
+        for fl in ot.fields {
+          if fl.name == e.ident {
+            return fl.ty
+          }
+        }
+      }
+    }
+    return nil
+  }
+  if e.kind == ex_index {
+    if l = e.left, lt = checker_self.default_place_ty(l) {
+      if lt.is_carray() || lt.is_array() {
+        return lt.inner
+      }
+    }
+    return nil
+  }
+  nil
+}
+
+fn (checker_self: Checker) default_assign_root(e: Expr): String {
   cur = e
   while true {
     if cur.kind == ex_field {
       if o = cur.object {
+        if ot = checker_self.default_place_ty(o), !ot.is_struct() {
+          return ""
+        }
         cur = o
         continue
       }
@@ -2179,6 +2215,9 @@ fn default_assign_root(e: Expr): String {
     }
     if cur.kind == ex_index {
       if l = cur.left {
+        if lt = checker_self.default_place_ty(l), !lt.is_carray() {
+          return ""
+        }
         cur = l
         continue
       }
@@ -2204,7 +2243,7 @@ pub fn (checker_self: Checker) default_assigns(e: Expr, names: Array(String)): S
   }
   if e.kind == ex_unary && e.op == tk_amp {
     if inner_e = e.inner {
-      root = default_assign_root(inner_e)
+      root = checker_self.default_assign_root(inner_e)
       if root.size > 0 && names.has(root) {
         return root
       }
@@ -2362,7 +2401,7 @@ pub fn (checker_self: Checker) default_assigns_stmts(body: Array(Stmt), names: A
     }
     if st.kind == st_assign {
       if t = st.target {
-        root = default_assign_root(t)
+        root = checker_self.default_assign_root(t)
         if root.size > 0 && names.has(root) {
           return root
         }

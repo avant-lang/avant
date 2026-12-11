@@ -380,12 +380,14 @@ fn const_class_owner(e: Expr, owner_const: Ty?): Expr? {
   cur = e
   while true {
     if cur.kind == ex_field {
-      if obj = cur.object {
-        if ot = obj.ty, ot.is_class() && ot.is_const {
+      if obj = cur.object, ot = obj.ty {
+        if ot.is_class() && ot.is_const {
           return obj
         }
-        cur = obj
-        continue
+        if !ot.is_ptr() {
+          cur = obj
+          continue
+        }
       }
       return nil
     }
@@ -954,12 +956,13 @@ pub fn (checker_self: Checker) ty_needs_share_freeze_seen(ty: Ty, seen: Set(Stri
   false
 }
 
-// Walks an ex_field / inline-array ex_index chain to its root expression (`c.a.b`, `c.arr[0]` -> `c`).
+// Walks an ex_field / inline-array ex_index chain to its root expression (`c.a.b`, `c.arr[0]` -> `c`),
+// stopping at any non-struct field receiver (such as a class or `Ptr(CLayout)`).
 fn field_chain_root(e: Expr): Expr {
   cur = e
   while true {
     if cur.kind == ex_field {
-      if obj = cur.object {
+      if obj = cur.object, ot = obj.ty, ot.is_struct() {
         cur = obj
         continue
       }

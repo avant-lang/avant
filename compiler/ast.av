@@ -281,6 +281,10 @@ pub class Expr {
   pub cap_names: Array(String) = []
   pub cap_tys: Array(Ty) = []
   pub box_names: Array(String) = []
+  // The method receiver name captured by value in this lambda (empty when no
+  // receiver is captured by value, such as in plain functions even with a
+  // parameter named `self`).
+  pub cap_self_name: String = ""
   pub indirect: Bool = false
   pub type_call: Bool = false
   pub fn_ref: Bool = false
@@ -428,6 +432,9 @@ pub class Field {
   // A C layout's fixed array `T[N]`: N as written (an integer literal or
   // a module constant's name), nil for every other field.
   pub count: Expr? = nil
+  // Local names captured by a lambda inside this field's default expression
+  // (populated by check_field_defaults, boxed in the constructor).
+  pub default_box_names: Array(String) = []
 
   fn initialize(self.loc, self.name, self.type) {
   }
@@ -1145,6 +1152,7 @@ pub fn clone_expr(e: Expr): Expr {
   out.cap_names.concat(e.cap_names)
   out.cap_tys.concat(e.cap_tys)
   out.box_names.concat(e.box_names)
+  out.cap_self_name = e.cap_self_name
   if t = e.elem_type {
     out.elem_type = clone_type_name(t)
   }

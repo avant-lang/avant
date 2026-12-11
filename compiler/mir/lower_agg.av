@@ -1706,14 +1706,34 @@ pub fn (lw: MirLower) ctor_fill(cdef: ClassDef, t: Ty, o: Int, layout: Int, init
   // here either.
   params = lw.lw_vars
   lw.lw_vars = Hash(String, Int).new()
+  saved_base = lw.lw_cl.base
+  saved_loc = lw.lw_fn_loc
   j = 0
   while j < cdef.fields.size && !lw.failed() {
     fd = cdef.fields[j]
     k = t.field_index(fd.name)
     fty = b.types.layouts[layout].fields[k]
     if dv = fd.default {
+      if fd.default_box_names.size > 0 {
+        lw.reset_closures()
+        lw.lw_cl.base = saved_base
+        lw.lw_fn_loc = fd.loc
+        no_tys: Array(Ty) = []
+        lw.begin_boxes(fd.default_box_names, mir_no_names(), no_tys, 0)
+        if lw.failed() {
+          lw.lw_vars = params
+          lw.lw_fn_loc = saved_loc
+          return
+        }
+      }
       v = lw.lower_coerced(dv, fty, t.fields[k].ty)
+      if fd.default_box_names.size > 0 {
+        lw.reset_closures()
+        lw.lw_cl.base = saved_base
+        lw.lw_fn_loc = saved_loc
+      }
       if lw.failed() {
+        lw.lw_vars = params
         return
       }
       lw.at(fd.loc)

@@ -142,6 +142,7 @@ pub class WalkState {
 pub class WalkPending {
   pub arr: Ty
   pub callees: Array(String)
+  pub hooks: Bool = false
   pub stmt: Stmt? = nil
   pub expr: Expr? = nil
 
@@ -1369,8 +1370,10 @@ pub class Checker {
         // its value when its branches end in values, as in a function
         // with a declared result; branches that give nothing keep it a
         // statement.
+        saved_void_ok = self.ctx.if_void_ok
         self.ctx.if_void_ok = true
         got = check_if_value(stmt, false, t_void())
+        self.ctx.if_void_ok = saved_void_ok
         if t2 = got, !t2.is_void() {
           stmt.tail_value = true
           note_inferred(t2, stmt.loc, false)
@@ -1382,7 +1385,13 @@ pub class Checker {
         // A final if/else whose branches end in values is the function's
         // value (before, "missing return value").
         stmt.tail_value = true
-        if t2 = check_if_value(stmt, true, expected) {
+        saved_void_ok = self.ctx.if_void_ok
+        if expected.includes_void() {
+          self.ctx.if_void_ok = true
+        }
+        got = check_if_value(stmt, true, expected)
+        self.ctx.if_void_ok = saved_void_ok
+        if t2 = got {
           return
         }
         fail(stmt.loc, "missing return value") // a final if/else none of whose branches gives a value
@@ -3403,10 +3412,10 @@ pub class Checker {
   // its magnitude, as `-9223372036854775808` is written); nil for any
   // other name.
   pub fn builtin_type_constant(obj: Expr, expr: Expr): Ty? {
-    if obj.kind != ex_name || obj.type_args.size > 0 {
+    if obj.kind != ex_name || obj.type_args.size > 0 || obj.mod_name.size > 0 {
       return nil
     }
-    if v = lookup(obj.ident) {
+    if root_is_value(obj.ident) || self.const_named(obj).is_some() {
       return nil
     }
     n = obj.ident
@@ -4369,6 +4378,7 @@ pub class Checker {
       region_kills = self.facts.kill_cont.size
       lw_build_mark = self.facts.lam_written.size
       cap_kill_assigned_in(b.body)
+      pending_before = self.pending_arrays.size
       saved_loops = self.loop_depth
       self.loop_depth = 0
       s = inline_enter(b, "Array(T).new", elem)
@@ -4386,6 +4396,7 @@ pub class Checker {
         }
       }
       cap_kill_assigned_in(b.body)
+      self.rescan_round(b.body, pending_before)
       if !self.has_err() && !ty_assignable(bt, elem) {
         fail(b.body[b.body.size - 1].loc, "the lambda of Array(${elem.show()}).new(n, (i) { ... }) must end with a value of type ${elem.show()}, got ${bt.show()}")
       }
@@ -6401,7 +6412,7 @@ pub class Checker {
     got = t_int()
     if param.is_fn() {
       if arg.kind == ex_name {
-        if local = lookup(arg.ident) {
+        if root_is_value(arg.ident) || self.const_named(arg).is_some() {
           got = check_expr_as(arg, param)
         } else {
           got = check_fn_arg(arg, param)
@@ -6761,7 +6772,7 @@ pub class Checker {
       got = t_int()
       if params[i].is_fn() {
         if call_arg.kind == ex_name {
-          if local = lookup(call_arg.ident) {
+          if root_is_value(call_arg.ident) || self.const_named(call_arg).is_some() {
             got = check_expr_as(call_arg, params[i])
           } else {
             got = check_fn_arg(call_arg, params[i])
@@ -6782,11 +6793,11 @@ pub class Checker {
 
   pub fn check_constructor(expr: Expr, recv: Expr, has_want: Bool, want: Ty, pinned: Bool): Ty {
     recv = flatten_type_chain(recv)
-    if recv.kind == ex_name && recv.ident == "Hasher" && recv.mod_name.size == 0 {
+    if recv.kind == ex_name && recv.ident == "Hasher" && recv.mod_name.size == 0 && !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
       fail(expr.loc, hasher_made_text())
       return t_int()
     }
-    if recv.kind == ex_name && recv.ident == "Buf" && recv.type_args.size == 0 && recv.mod_name.size == 0 {
+    if recv.kind == ex_name && recv.ident == "Buf" && recv.type_args.size == 0 && recv.mod_name.size == 0 && !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
       // `Buf.new`, `Buf.new(cap)` and `Buf.new(n, byte)`: the builtin
       // #buf_new, a name no program can write.
       expr.callee = "#buf_new"
@@ -7388,7 +7399,7 @@ pub class Checker {
       } else {
         if expr.callee == "new" {
           if f = find_fn(recv.ident) {
-          } else if v = lookup(recv.ident) {
+          } else if root_is_value(recv.ident) || (recv.mod_name.size == 0 && self.find_const(recv.ident, self.current_module, recv.loc).is_some()) {
           } else {
             // `Channel(Int).new` with no such generic type: before, the
             // call reading said "new is a type constructor". Two
@@ -7416,41 +7427,35 @@ pub class Checker {
               return t_int()
             }
           }
-          if names_std_gc(recv.ident) {
+          if names_std_gc(recv.ident) && self.const_named(recv).is_nil() {
             if module_is_method(recv.ident, recv.loc) {
               return t_int()
             }
             return check_gc_call(expr)
           }
-          if id = self.lib_names.get(recv.ident) {
+          if id = self.lib_names.get(recv.ident), !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
             if lib_is_visible(recv.ident, self.current_module) {
               return check_lib_call(expr, recv.ident)
             }
-            has_member = implicit_field(recv.ident).is_some()
-            if !has_member {
-              if st = self.bare_receiver(), receiver_method_fits(st, recv.ident, 0) {
-                has_member = true
-              }
-            }
-            if !has_member {
-              fail(recv.loc, lib_hidden_text(recv.ident))
-              return t_int()
-            }
+            fail(recv.loc, lib_hidden_text(recv.ident))
+            return t_int()
           }
           if k = self.known_mods.get(recv.ident), qualifier_ok(recv.ident, self.current_module) {
             if module_is_method(recv.ident, recv.loc) {
               return t_int()
             }
-            if recv.ident == "std.json" && json_codec_callee(expr.callee) {
-              // The typed decode and encode (checker/json_codec.av).
-              expr.receiver = nil
-              return check_json_call(expr)
+            if self.const_named(recv).is_nil() {
+              if recv.ident == "std.json" && json_codec_callee(expr.callee) {
+                // The typed decode and encode (checker/json_codec.av).
+                expr.receiver = nil
+                return check_json_call(expr)
+              }
+              res = dispatch_qualified_call(expr, recv.ident)
+              if expr.callee == "main" && is_root_main_emit(expr.resolved) {
+                fail(expr.loc, "cannot call main directly: main is the program's entry point")
+              }
+              return res
             }
-            res = dispatch_qualified_call(expr, recv.ident)
-            if expr.callee == "main" && is_root_main_emit(expr.resolved) {
-              fail(expr.loc, "cannot call main directly: main is the program's entry point")
-            }
-            return res
           }
         }
       }
@@ -7515,13 +7520,13 @@ pub class Checker {
         return cb_ty.ty_args[0]
       }
     }
-    if recv.kind == ex_name && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
-      if lookup(recv.ident).is_nil() {
+    if recv.kind == ex_name && recv.type_args.size == 0 && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
+      if !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
         return check_from_c(expr, recv.ident)
       }
     }
-    if recv.kind == ex_name && recv.ident == "Float64" && expr.callee == "from_bits" {
-      if lookup(recv.ident).is_nil() {
+    if recv.kind == ex_name && recv.type_args.size == 0 && recv.ident == "Float64" && expr.callee == "from_bits" {
+      if !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
         // `Float64.from_bits(u)`: the float whose 64 bits are u.
         if expr.args.size != 1 {
           fail(expr.loc, "Float64.from_bits takes one UInt64")
@@ -7534,7 +7539,7 @@ pub class Checker {
         return t_float()
       }
     }
-    if recv.kind == ex_name {
+    if recv.kind == ex_name && recv.type_args.size == 0 && !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
       if recv.ident == "String" {
         if expr.callee == "from_utf8" {
           if expr.args.size != 1 {
@@ -8396,8 +8401,13 @@ pub class Checker {
               use_want = true
               use_ty = want
             }
+            saved_void_ok = self.ctx.if_void_ok
+            if e.kind == ex_switch && e.op == tk_if && has_want && (want.is_void() || want.includes_void()) {
+              self.ctx.if_void_ok = true
+            }
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
+            self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
             rescan_defers_exit(d0)
             for bn in arm_binds {
@@ -8680,10 +8690,15 @@ pub class Checker {
       if i == block.body.size - 1 {
         if stmt.kind == st_expr {
           if e = stmt.expr {
+            saved_void_ok = self.ctx.if_void_ok
+            if e.kind == ex_switch && e.op == tk_if && has_want && want.includes_void() {
+              self.ctx.if_void_ok = true
+            }
             scan_pending_expr(e)
             ty = check_expr_flag(e, has_want, want)
+            self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
-            if ty.is_void() {
+            if ty.is_void() && !(has_want && want.includes_void()) {
               fail(stmt.loc, "block must end with a value")
               pop_defers_to(d0)
               self.pop_scope()
@@ -9022,8 +9037,13 @@ pub class Checker {
               use_want = true
               use_ty = want
             }
+            saved_void_ok = self.ctx.if_void_ok
+            if e.kind == ex_switch && e.op == tk_if && has_want && (want.is_void() || want.includes_void()) {
+              self.ctx.if_void_ok = true
+            }
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
+            self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
             rescan_defers_exit(d0)
             self.pop_scope()
@@ -9048,6 +9068,9 @@ pub class Checker {
   // break, continue, exit, panic).
   pub fn check_if_value(stmt: Stmt, has_want: Bool, want: Ty): Ty? {
     void_ok = self.ctx.if_void_ok
+    if has_want && (want.is_void() || want.includes_void()) {
+      void_ok = true
+    }
     self.ctx.if_void_ok = false
     self.push_scope()
     then_masked: Array(String) = []
@@ -9061,7 +9084,7 @@ pub class Checker {
     if stmt.bind.size > 0 {
       then_masked.concat(self.pending_mask_names([stmt.bind]))
     }
-    t1 = check_value_branch(stmt.then_body, has_want, want)
+    t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
     self.pending_unmask_names(then_masked)
     self.pop_scope()
     if stmt.opt_chain {
@@ -9076,12 +9099,12 @@ pub class Checker {
         self.push_scope()
         bind(stmt.else_bind, fty)
         else_masked = self.pending_mask_names([stmt.else_bind])
-        t2 = check_value_branch(stmt.else_body, has_want, want)
+        t2 = check_value_branch(stmt.else_body, has_want, want, void_ok)
         self.pending_unmask_names(else_masked)
         self.pop_scope()
       }
     } else {
-      t2 = check_value_branch(stmt.else_body, has_want, want)
+      t2 = check_value_branch(stmt.else_body, has_want, want, void_ok)
     }
     if self.has_err() {
       return t_int()
@@ -9107,10 +9130,12 @@ pub class Checker {
         return t_void()
       }
     }
-    for t in tys {
-      if t.is_void() {
-        fail(stmt.loc, "an if used as a value needs a value at the end of each branch")
-        return t_int()
+    if !(has_want && want.includes_void()) {
+      for t in tys {
+        if t.is_void() {
+          fail(stmt.loc, "an if used as a value needs a value at the end of each branch")
+          return t_int()
+        }
       }
     }
     if has_want && !want.is_void() {
@@ -9187,7 +9212,7 @@ pub class Checker {
 
   // A branch of an `if` used as a value: its last expression is the value
   // (a last `if` with an else gives its own); nil when it leaves.
-  pub fn check_value_branch(body: Array(Stmt), has_want: Bool, want: Ty): Ty? {
+  pub fn check_value_branch(body: Array(Stmt), has_want: Bool, want: Ty, void_ok: Bool): Ty? {
     self.push_scope()
     d0 = self.active_defers.size
     result: Ty? = t_void()
@@ -9202,13 +9227,23 @@ pub class Checker {
               use_want = true
               use_ty = want
             }
+            saved_void_ok = self.ctx.if_void_ok
+            if void_ok && e.kind == ex_switch && e.op == tk_if {
+              self.ctx.if_void_ok = true
+            }
             scan_pending_expr(e)
             result = check_expr_flag(e, use_want, use_ty)
+            self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
           }
         } else if k == st_if && st.else_body.size > 0 {
           scan_pending_if_head(st)
+          saved_void_ok = self.ctx.if_void_ok
+          if void_ok {
+            self.ctx.if_void_ok = true
+          }
           result = check_if_value(st, has_want, want)
+          self.ctx.if_void_ok = saved_void_ok
         } else {
           check_block_stmt(st, self.return_type, false)
           if k == st_return || k == st_break || k == st_continue || self.stmt_exits(st) {

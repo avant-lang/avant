@@ -621,7 +621,7 @@ pub fn (checker_self: Checker) alias_not_value_text(name: String, loc: Location)
     if al.mod_name != checker_self.current_module && !(al.vis && checker_self.imported_by(checker_self.current_module, al.mod_name)) {
       return ""
     }
-    if found = checker_self.lookup(name) {
+    if checker_self.root_is_value(name) {
       return ""
     }
     t = al.target
@@ -1171,28 +1171,64 @@ pub fn (checker_self: Checker) resolve_value_in_module(tn: TypeName): Ty {
 // which publishes what it names; written by its own name it is refused.
 pub fn (checker_self: Checker) ensure_pub_sig(tn: TypeName?, ty: Ty, loc: Location, fnn: Function) {
   via: Array(Ty) = []
+  via_templates: Array(String) = []
   if t = tn {
     seen: Array(String) = []
-    checker_self.pub_aliases_in(t, fnn, via, seen)
+    checker_self.pub_aliases_in(t, fnn, via, via_templates, seen)
   }
-  checker_self.ensure_pub_sig_ty(ty, loc, fnn, via)
+  checker_self.ensure_pub_sig_ty(ty, loc, fnn, via, via_templates)
 }
 
 // The types the pub aliases written in tn name, each resolved in the
 // alias's own module.
-pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: Array(Ty), seen: Array(String)) {
+pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: Array(Ty), via_templates: Array(String), seen: Array(String)) {
   saved = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = fnn.mod_name
   found = checker_self.resolver.find_alias(tn)
-  if al = found, al.vis && al.mod_name != fnn.mod_name && tn.args.size == 0 {
-    if g = checker_self.resolver.generic_alias_target(tn) {
-      // A generic alias is resolved with its arguments where it is
-      // used; its arguments are walked below.
-    } else {
-      via.push(checker_self.resolver.resolve_alias(al, tn))
-      checker_self.pull_resolve()
-      checker_self.resolver.scope_mod = saved
-      return
+  if al = found, al.vis && al.mod_name != fnn.mod_name {
+    if tn.args.size == 0 {
+      if g = checker_self.resolver.generic_alias_target(tn) {
+        // A generic alias is resolved with its arguments where it is
+        // used; its arguments are walked below.
+      } else {
+        via.push(checker_self.resolver.resolve_alias(al, tn))
+        checker_self.pull_resolve()
+        checker_self.resolver.scope_mod = saved
+        return
+      }
+    } else if g = checker_self.resolver.generic_alias_target(tn) {
+      // A generic pub alias publishes its target template, not the
+      // caller's type arguments (which are still walked below).
+      slot = type_slot(g.mod_name, g.name)
+      if !via_templates.has(slot) {
+        via_templates.push(slot)
+      }
+    }
+  }
+  if al2 = found, al2.mod_name == fnn.mod_name && tn.args.size > 0 && al2.target.args.size == 0 {
+    // Follow a local generic alias chain (`type LocalG = m.PubBox`) to
+    // any external pub alias it names, then walk `tn.args` below.
+    cur_tn = al2.target
+    depth = 0
+    while depth < 16 {
+      cur_found = checker_self.resolver.find_alias(cur_tn)
+      cur_al = cur_found ?? break
+      if cur_al.mod_name != fnn.mod_name {
+        if cur_al.vis {
+          if g = checker_self.resolver.generic_alias_target(cur_tn) {
+            slot = type_slot(g.mod_name, g.name)
+            if !via_templates.has(slot) {
+              via_templates.push(slot)
+            }
+          }
+        }
+        break
+      }
+      if cur_al.target.args.size > 0 {
+        break
+      }
+      cur_tn = cur_al.target
+      depth += 1
     }
   }
   checker_self.resolver.scope_mod = saved
@@ -1203,17 +1239,18 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
       return
     }
     seen.push(al2.name)
-    checker_self.pub_aliases_in(al2.target, fnn, via, seen)
+    checker_self.pub_aliases_in(al2.target, fnn, via, via_templates, seen)
+    seen.pop()
     return
   }
   for a in tn.args {
-    checker_self.pub_aliases_in(a, fnn, via, seen)
+    checker_self.pub_aliases_in(a, fnn, via, via_templates, seen)
   }
   for m in tn.members {
-    checker_self.pub_aliases_in(m, fnn, via, seen)
+    checker_self.pub_aliases_in(m, fnn, via, via_templates, seen)
   }
   if r = tn.ret {
-    checker_self.pub_aliases_in(r, fnn, via, seen)
+    checker_self.pub_aliases_in(r, fnn, via, via_templates, seen)
   }
 }
 
@@ -1256,7 +1293,7 @@ pub fn ty_mentions(hay: Ty, t: Ty, depth: Int): Bool {
   false
 }
 
-pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Function, via: Array(Ty)) {
+pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Function, via: Array(Ty), via_templates: Array(String)) {
   if !fnn.vis {
     return
   }
@@ -1264,7 +1301,7 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
     // A recursive alias is its members, each checked once.
     if ty_walk_enter(ty, wk_pub) {
       for m in ty.members {
-        checker_self.ensure_pub_sig_ty(m, loc, fnn, via)
+        checker_self.ensure_pub_sig_ty(m, loc, fnn, via, via_templates)
       }
       ty_walk_leave(ty, wk_pub)
     }
@@ -1287,7 +1324,7 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
     if ty.origin.size > 0 {
       named = ty.origin
       for arg in ty.ty_args {
-        checker_self.ensure_pub_sig_ty(arg, loc, fnn, via)
+        checker_self.ensure_pub_sig_ty(arg, loc, fnn, via, via_templates)
       }
     }
     if owner != fnn.mod_name {
@@ -1299,7 +1336,8 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
           vis = flag2
         }
       }
-      if vis != 1 && !ty_named_via(ty, via) {
+      via_ok = ty_named_via(ty, via) || (ty.origin.size > 0 && via_templates.has(type_slot(owner, named)))
+      if vis != 1 && !via_ok {
         // Another module's private type can reach a signature only by a
         // name of its own module (a pub alias, allowed above); kept as
         // the stop for a way not seen yet.
@@ -1310,22 +1348,22 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
   }
   if ty.is_array() || ty.is_carray() {
     if elem = ty.inner {
-      checker_self.ensure_pub_sig_ty(elem, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(elem, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_hash() {
     if hk = ty.key {
-      checker_self.ensure_pub_sig_ty(hk, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(hk, loc, fnn, via, via_templates)
     }
     if hv = ty.val {
-      checker_self.ensure_pub_sig_ty(hv, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(hv, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_ptr() {
     if inner = ty.inner {
-      checker_self.ensure_pub_sig_ty(inner, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(inner, loc, fnn, via, via_templates)
     }
     return
   }
@@ -1358,22 +1396,22 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
   }
   if ty.is_join() {
     if jin = ty.inner {
-      checker_self.ensure_pub_sig_ty(jin, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(jin, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_union() {
     for mem in ty.members {
-      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_fn() {
     for mem in ty.members {
-      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via, via_templates)
     }
     if r = ty.inner {
-      checker_self.ensure_pub_sig_ty(r, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(r, loc, fnn, via, via_templates)
     }
   }
 }

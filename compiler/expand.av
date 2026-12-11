@@ -258,6 +258,9 @@ pub class Expander {
     fields = find_all_fields_in(t.name, t.mod_name, loc, al.mod_name, orig_name, depth + 1)
     if t.args.size > 0 && self.fields_type_params.size == t.args.size {
       sub = subst_fields(fields, self.fields_type_params, t.args)
+      // AliasDef (compiler/ast.av) carries no type_params of its own, so
+      // clearing fields_type_params after substituting al.target.args is sound
+      // and preserves the substituted field types across chained aliases.
       self.fields_type_params = []
       return sub
     }

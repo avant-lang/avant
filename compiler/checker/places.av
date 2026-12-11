@@ -1254,7 +1254,10 @@ pub fn for_unadvance(body: Array(Stmt), counter: String): Array(Stmt) {
     if s.kind == st_pin || s.kind == st_hold {
       s.body = for_unadvance(s.body, counter)
     }
-    if s.kind != st_while {
+    if s.kind == st_while {
+      s.pre = for_unadvance(s.pre, counter)
+      for_unadvance_opt(s.cond, counter)
+    } else {
       for_unadvance_opt(s.expr, counter)
       for_unadvance_opt(s.value, counter)
       for_unadvance_opt(s.target, counter)
@@ -1387,6 +1390,7 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
       stmt.walk_proven = true
     } else if p.ok {
       w = WalkPending.new(at, p.callees)
+      w.hooks = p.hooks
       w.stmt = stmt
       checker_self.walk.walk_pending.push(w)
     }
@@ -1403,6 +1407,7 @@ pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array
     expr.walk_proven = true
   } else if p.ok {
     w = WalkPending.new(array, p.callees)
+    w.hooks = p.hooks
     w.expr = expr
     checker_self.walk.walk_pending.push(w)
   }
@@ -1420,7 +1425,18 @@ pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array
 pub fn (checker_self: Checker) note_sort_proof(expr: Expr, b: Block, array: Ty) {
   expr.walk_proven = false
   p = checker_self.walk_proof(b.body, array, av_shrinks)
-  expr.walk_proven = p.ok && p.callees.size == 0 && !p.hooks
+  if !p.ok || p.hooks {
+    return
+  }
+  for c in p.callees {
+    if !c.starts_with("@opaque:") {
+      return
+    }
+    if checker_self.callee_calls_opaque(c[8..c.size]) {
+      return
+    }
+  }
+  expr.walk_proven = true
 }
 
 pub class WalkProof {
@@ -1621,7 +1637,10 @@ fn wp_expr(p: WalkProof, e: Expr) {
   }
   if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
     // A call into Avant code (a bare method name included): what it is
-    // given, it may reorder.
+    // given, it may reorder. Even when it is given nothing that reaches
+    // the walked Array, a callee that transitively invokes an opaque
+    // call (indirect call, C library call, or gc.collect) can trigger a
+    // callback or finalizer that mutates the walked Array.
     given = false
     if r2 = e.receiver {
       if !e.type_call && wp_gives(p, r2) {
@@ -1636,6 +1655,8 @@ fn wp_expr(p: WalkProof, e: Expr) {
     }
     if given {
       p.callees.push(e.resolved)
+    } else {
+      p.callees.push("@opaque:${e.resolved}")
     }
   }
   if x_left = e.left {
@@ -1702,10 +1723,14 @@ fn wp_expr(p: WalkProof, e: Expr) {
 pub class WalkSummary {
   pub fns: Array(Function) = []
   pub index: Hash(String, Int) = Hash(String, Int).new()
-  // The owners of the program's initialize methods.
+  // The owners of the program's initialize methods, and their indexes in fns.
   pub init_owners: Array(String) = []
+  pub init_fns: Array(Int) = []
+  // Non-generic class constructors (`T__new`), mapped from their index in
+  // fns to their ClassDef so ws_build scans field defaults and initialize.
+  pub ctor_defs: Hash(Int, ClassDef) = Hash(Int, ClassDef).new()
   // Per function: its callees' indexes (-1 for a name not known, -2 for
-  // a constructor that runs no initialize), the
+  // a pure compiler builtin), the
   // types of the receivers it reorders, whether it calls a function value.
   pub calls: Array(Array(Int)) = []
   pub rtys: Array(Array(Ty)) = []
@@ -1716,6 +1741,8 @@ pub class WalkSummary {
   // and whether no function a builtin runs unseen may.
   pub answers: Hash(String, Array(Bool)) = Hash(String, Array(Bool)).new()
   pub hooks_ok: Hash(String, Bool) = Hash(String, Bool).new()
+  pub base_hooks_done: Bool = false
+  pub base_hooks_ok: Bool = true
   // The functions that may reorder an Array of any type, and those with a
   // reorder of their own.
   pub base: Array(Bool) = []
@@ -1738,28 +1765,34 @@ fn ws_add(ws: WalkSummary, f: Function) {
   ws.fns.push(f)
   if f.name == "initialize" && f.owner.size > 0 {
     ws.init_owners.push(f.owner)
+    ws.init_fns.push(ws.fns.size - 1)
   }
+}
+
+fn ws_add_ctor(ws: WalkSummary, cdef: ClassDef, ctor: String) {
+  if ctor.size == 0 || ws.index.has(ctor) {
+    return
+  }
+  idx = ws.fns.size
+  dummy = Function.new(cdef.loc, ctor)
+  dummy.emit_name = ctor
+  ws.index[ctor] = idx
+  ws.fns.push(dummy)
+  ws.ctor_defs[idx] = cdef
 }
 
 // The function a call's resolved name runs.
 fn ws_find(ws: WalkSummary, name: String): Int {
+  if name == "#adt_ctor" || name == "carray.to_s" || name == "ptr.as" {
+    return -2
+  }
   if i = ws.index.get(name) {
     return i
   }
   if name.ends_with("__new") {
-    base = name[0..name.size - 5]
-    if j = ws.index.get("${base}__initialize") {
-      return j
-    }
-    for owner in ws.init_owners {
-      if base.contains(owner) {
-        // An initialize this name may run under another spelling.
-        return -1
-      }
-    }
-    // A type without initialize: its fields' defaults, which reach no
-    // Array that exists already.
-    return -2
+    // Unknown constructor: conservatively unknown so field defaults or
+    // initialize are never skipped.
+    return -1
   }
   -1
 }
@@ -1911,6 +1944,26 @@ fn ws_build(ws: WalkSummary, seeds: Array(Int)) {
     q += 1
     sc = WsScan.new()
     ws_stmts(sc, ws.fns[i].body)
+    if cdef = ws.ctor_defs.get(i) {
+      for fld in cdef.fields {
+        if def = fld.default {
+          ws_expr(sc, def)
+        }
+      }
+      ctor_name = ws.fns[i].emit_name
+      if ctor_name.ends_with("__new") {
+        init_name = "${ctor_name[0..ctor_name.size - 5]}__initialize"
+        if ws.index.has(init_name) {
+          sc.calls.push(init_name)
+        }
+      }
+      for init_idx in ws.init_fns {
+        f_init = ws.fns[init_idx]
+        if f_init.owner == cdef.name && (f_init.owner_mod == cdef.mod_name || f_init.mod_name == cdef.mod_name) {
+          sc.calls.push(f_init.emit_name)
+        }
+      }
+    }
     ids: Array(Int) = []
     for c in sc.calls {
       j = ws_find(ws, c)
@@ -2021,35 +2074,76 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
   for f2 in checker_self.pending {
     ws_add(ws, f2)
   }
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      continue
+    }
+    ctor = "${cdef.name}__new"
+    if _ = checker_self.resolver.collide.get(cdef.name) {
+      ctor = "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+    }
+    ws_add_ctor(ws, cdef, ctor)
+  }
   seeds: Array(Int) = []
   seeds.concat(ws.hook_fns)
   for w0 in checker_self.walk.walk_pending {
     for c0 in w0.callees {
-      seeds.push(ws_find(ws, c0))
+      cname = if c0.starts_with("@opaque:") { c0[8..c0.size] } else { c0 }
+      seeds.push(ws_find(ws, cname))
     }
   }
   ws_build(ws, seeds)
   for w in checker_self.walk.walk_pending {
     may = ws_answers(ws, w.arr, checker_self.walk.walk_reach)
     key = canon_ty_key(w.arr)
-    ok = true
-    if h = ws.hooks_ok.get(key) {
-      ok = h
-    } else {
-      for i in ws.hook_fns {
-        if may[i] {
-          ok = false
+    has_given = w.callees.size == 0
+    if !has_given {
+      for c_chk in w.callees {
+        if !c_chk.starts_with("@opaque:") {
+          has_given = true
           break
         }
       }
-      ws.hooks_ok[key] = ok
+    }
+    ok = true
+    if has_given || w.hooks {
+      if h = ws.hooks_ok.get(key) {
+        ok = h
+      } else {
+        for i in ws.hook_fns {
+          if may[i] {
+            ok = false
+            break
+          }
+        }
+        ws.hooks_ok[key] = ok
+      }
+    } else {
+      if !ws.base_hooks_done {
+        for i in ws.hook_fns {
+          if ws.base[i] {
+            ws.base_hooks_ok = false
+            break
+          }
+        }
+        ws.base_hooks_done = true
+      }
+      ok = ws.base_hooks_ok
     }
     if ok {
       for c in w.callees {
-        j = ws_find(ws, c)
-        if j == -1 || (j >= 0 && may[j]) {
-          ok = false
-          break
+        if c.starts_with("@opaque:") {
+          j = ws_find(ws, c[8..c.size])
+          if j == -1 || (j >= 0 && ws.base[j]) {
+            ok = false
+            break
+          }
+        } else {
+          j = ws_find(ws, c)
+          if j == -1 || (j >= 0 && may[j]) {
+            ok = false
+            break
+          }
         }
       }
     }

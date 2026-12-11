@@ -789,16 +789,18 @@ fn startup_const_class_owner(e: Expr, owner_ty: Ty?, cls: Array(Ty)): Expr? {
   cur = e
   while true {
     if cur.kind == ex_field {
-      if obj = cur.object {
-        if ot = obj.ty, ot.is_class() {
+      if obj = cur.object, ot = obj.ty {
+        if ot.is_class() {
           for c in cls {
             if ot.name == c.name && ot.mod_name == c.mod_name {
               return obj
             }
           }
         }
-        cur = obj
-        continue
+        if !ot.is_ptr() {
+          cur = obj
+          continue
+        }
       }
       return nil
     }

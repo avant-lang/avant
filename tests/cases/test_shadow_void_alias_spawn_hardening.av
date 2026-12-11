@@ -1,0 +1,223 @@
+// Regression tests covering indirect and named argument resolution when a
+// class field shadows a top-level function; local and field shadowing of
+// builtin static calls and constructors; receiver field and zero-arg method
+// shadowing of visible C lib blocks; type-alias value diagnostics when a class
+// field shares the alias name; cross-module generic pub type aliases and
+// private-argument rejection; module const passed to overloaded function vs
+// zero-arg callback; void if/else-if/else propagation in spawn, lambdas,
+// Mutex.with, and Void | Error functions; spawn freeze rescanning inside
+// Array.new builder lambdas; Ptr(CLayout) field writes in spawn and heap
+// field/index writes in parameter default lambdas; and qualified or shadowed
+// builtin numeric type constants.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. A class field with a function type shadowing a top-level function must
+  // resolve to the field when passed positionally to an indirect call or as a
+  // named argument.
+  t.test("field-shadows-top-level-fn-in-positional-and-named-args", () {
+    p = "${dir}/field_shadow_fn_args.av"
+    _ = fs.write(p, "fn cb(x: Int): Int {\n  x + 100\n}\n\nfn run_with(x: Int, f: fn(Int): Int = (y: Int): Int { y + 50 }): Int {\n  f(x)\n}\n\nclass Box {\n  pub cb: fn(Int): Int\n\n  pub fn initialize(self.cb) {}\n\n  pub fn run: String {\n    apply: fn(fn(Int): Int): Int = (g) { g(1) }\n    a = apply(cb)\n    b = run_with(1, f: cb)\n    \"\${a},\${b}\"\n  }\n}\n\nfn main {\n  box = Box.new((x: Int): Int { x + 1 })\n  puts(box.run())\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "field shadowing top-level fn in indirect and named args compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,2", "both apply(cb) and run_with(1, f: cb) invoke the field callback")
+    } else _ {
+      t.fail("failed to run field_shadow_fn_args")
+    }
+    nil
+  })
+
+  // 2. Local variables and fields named after builtin types (String, Float64,
+  // Buf, Hasher) must shadow builtin static calls and constructors.
+  t.test("shadowed-builtin-static-calls-and-constructors", () {
+    p1 = "${dir}/shadow_builtin_statics.av"
+    _ = fs.write(p1, "struct FakeString {\n  pub fn from_code_point(cp: Int): String {\n    \"cp:\${cp}\"\n  }\n\n  pub fn from_utf8(bs: Bytes): String {\n    \"utf8:\${bs.size}\"\n  }\n}\n\nstruct FakeFloat64 {\n  pub fn from_bits(bits: UInt64): String {\n    \"bits:\${bits}\"\n  }\n}\n\nclass Holder {\n  pub Float64: FakeFloat64 = FakeFloat64 {}\n\n  pub fn initialize {}\n\n  pub fn run: String {\n    String = FakeString {}\n    a = String.from_code_point(65)\n    b = String.from_utf8(\"hi\".bytes)\n    c = Float64.from_bits(7)\n    \"\${a}|\${b}|\${c}\"\n  }\n}\n\nfn main {\n  h = Holder.new()\n  puts(h.run())\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "shadowed String and Float64 static calls compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "cp:65|utf8:2|bits:7", "shadowed String and Float64 calls dispatch to user methods")
+    } else _ {
+      t.fail("failed to run shadow_builtin_statics")
+    }
+
+    p2 = "${dir}/shadow_buf_new.av"
+    _ = fs.write(p2, "fn main {\n  Buf = 42\n  _ = Buf.new()\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "Buf.new() when local Buf shadows builtin Buf must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "shadowed Buf.new() rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check shadow_buf_new")
+    }
+
+    p3 = "${dir}/shadow_hasher_new.av"
+    _ = fs.write(p3, "fn main {\n  Hasher = 42\n  _ = Hasher.new()\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "Hasher.new() when local Hasher shadows builtin Hasher must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("unknown type Hasher") && !res.stderr.contains("internal error"), "shadowed Hasher.new() is not hijacked by builtin Hasher constructor diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check shadow_hasher_new")
+    }
+    nil
+  })
+
+  // 3. A receiver field or zero-arg method named after a visible C lib block
+  // must shadow the C lib inside methods of that type.
+  t.test("receiver-field-and-method-shadow-c-lib", () {
+    p1 = "${dir}/receiver_field_shadows_c_lib.av"
+    _ = fs.write(p1, "lib c {\n  fun abs(x: Int32): Int32\n}\n\nclass Calc {\n  pub fn initialize {}\n\n  pub fn abs(x: Int32): Int32 {\n    x + 1\n  }\n}\n\nclass Holder {\n  pub c: Calc\n\n  pub fn initialize(self.c) {}\n\n  pub fn run: Int32 {\n    c.abs(-5)\n  }\n}\n\nfn main {\n  h = Holder.new(Calc.new())\n  puts(h.run())\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "receiver field shadowing C lib compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "-4", "c.abs(-5) calls Calc.abs rather than libc abs")
+    } else _ {
+      t.fail("failed to run receiver_field_shadows_c_lib")
+    }
+
+    p2 = "${dir}/receiver_method_shadows_c_lib.av"
+    _ = fs.write(p2, "lib c {\n  fun abs(x: Int32): Int32\n}\n\nclass Calc {\n  pub fn initialize {}\n\n  pub fn abs(x: Int32): Int32 {\n    x + 1\n  }\n}\n\nclass MethodHolder {\n  pub calc: Calc\n\n  pub fn initialize(self.calc) {}\n\n  pub fn c: Calc {\n    self.calc\n  }\n\n  pub fn run: Int32 {\n    c.abs(-5)\n  }\n}\n\nfn main {\n  m = MethodHolder.new(Calc.new())\n  puts(m.run())\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "receiver 0-arg method c shadows lib c and requires parentheses (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write c()") && !res.stderr.contains("internal error"), "reports missing parens on method c rather than calling libc abs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check receiver_method_shadows_c_lib")
+    }
+    nil
+  })
+
+  // 4. A class field sharing its name with a top-level union type alias must
+  // resolve to the field value without triggering a type-alias-as-value error.
+  t.test("class-field-shadows-type-alias-name", () {
+    p = "${dir}/field_shadow_type_alias.av"
+    _ = fs.write(p, "type Val = Int | String\n\nclass Box {\n  pub Val: Int = 42\n\n  pub fn initialize {}\n\n  pub fn show: String {\n    Val.to_s()\n  }\n}\n\nfn main {\n  b = Box.new()\n  puts(b.show())\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "class field sharing a type alias name compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "Val.to_s() reads the field value 42")
+    } else _ {
+      t.fail("failed to run field_shadow_type_alias")
+    }
+    nil
+  })
+
+  // 5. Cross-module generic pub type aliases to private structs are allowed in
+  // public signatures (both directly and via local aliases), while passing a
+  // private type argument in a public signature is still rejected.
+  t.test("cross-module-generic-pub-type-alias-visibility", () {
+    sub = "${dir}/generic_pub_alias_vis"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "struct Hidden(T) {\n  pub v: T\n}\n\npub type PubBox = Hidden\n\npub fn make(v: Int): PubBox(Int) {\n  Hidden { v: v }\n}\n\npub fn get(x: PubBox(Int)): Int {\n  x.v\n}\n")
+    _ = fs.write("${sub}/b.av", "import m\n\ntype LocalG = m.PubBox\n\npub fn mk(x: m.PubBox(Int)): m.PubBox(Int) {\n  x\n}\n\npub fn mk2(x: LocalG(Int)): LocalG(Int) {\n  x\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import m\nimport b\n\nfn main {\n  x = b.mk(m.make(11))\n  y = b.mk2(m.make(22))\n  puts(\"\${m.get(x)},\${m.get(y)}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "cross-module generic pub type alias and local alias in pub signatures compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11,22", "mk and mk2 round-trip values through PubBox(Int)")
+    } else _ {
+      t.fail("failed to run generic_pub_alias_vis")
+    }
+
+    bad_sub = "${dir}/generic_pub_alias_bad"
+    _ = fs.make_dir(bad_sub)
+    _ = fs.write("${bad_sub}/m.av", "struct Hidden(T) {\n  pub v: T\n}\n\npub type PubBox = Hidden\n")
+    _ = fs.write("${bad_sub}/b.av", "struct LocalPriv {\n  x: Int\n}\n")
+    bad_main = "${bad_sub}/main.av"
+    _ = fs.write(bad_main, "import m\nimport b\n\npub fn bad(x: m.PubBox(b.LocalPriv)): m.PubBox(b.LocalPriv) {\n  x\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", bad_main]) {
+      t.check(res.status > 0 && res.status < 128, "public fn exposing LocalPriv inside m.PubBox(LocalPriv) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("LocalPriv") && !res.stderr.contains("internal error"), "rejection reports private type LocalPriv cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check generic_pub_alias_bad")
+    }
+    nil
+  })
+
+  // 6. Passing a module const to an overloaded function with Int and fn(): Int
+  // overloads must pick the value overload rather than failing deferred-arg
+  // analysis.
+  t.test("module-const-overload-resolution-with-callback-overload", () {
+    p = "${dir}/const_overload_callback.av"
+    _ = fs.write(p, "const c = 42\n\nfn apply(x: Int): Int {\n  x\n}\n\nfn apply(f: fn(): Int): Int {\n  f()\n}\n\nfn main {\n  puts(apply(c))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "apply(c) with Int and fn(): Int overloads compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "apply(c) selects the Int overload and prints 42")
+    } else _ {
+      t.fail("failed to run const_overload_callback")
+    }
+    nil
+  })
+
+  // 7. Void if / else if / else chains must be accepted in spawn blocks,
+  // inferred-return lambdas, Mutex.with callbacks, and Void | Error functions.
+  t.test("void-if-else-if-propagation-in-spawn-lambda-mutex-and-fallible-fn", () {
+    p = "${dir}/void_if_else_if_propagation.av"
+    _ = fs.write(p, "import std.sync\n\nstruct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn check_flag(a: Bool, b: Bool, out: Array(Int)): Void | MyErr {\n  if a {\n    out.push(1)\n  } else if b {\n    out.push(2)\n  } else {\n    out.push(3)\n  }\n}\n\nfn main {\n  h = spawn {\n    a = false\n    b = true\n    res = 0\n    if a {\n      res = 10\n    } else if b {\n      res = 20\n    } else {\n      res = 30\n    }\n    _ = res\n  }\n  _ = h.join()\n\n  acc = [0]\n  lam = (a: Bool, b: Bool) {\n    if a {\n      acc[0] = 1\n    } else if b {\n      acc[0] = 2\n    } else {\n      acc[0] = 3\n    }\n  }\n  lam(false, true)\n\n  mu = sync.Mutex.new([0])\n  mu.with((v) {\n    if false {\n      v[0] = 1\n    } else if true {\n      v[0] = 2\n    } else {\n      v[0] = 3\n    }\n  })\n  mv = mu.with((v): Int { v[0] })\n\n  out: Array(Int) = []\n  _ = check_flag(false, false, out)\n  puts(\"\${acc[0]},\${mv},\${out[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "void if/else-if/else in spawn, lambda, Mutex.with, and Void | MyErr compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,2,3", "all void if/else-if/else branches execute as expected")
+    } else _ {
+      t.fail("failed to run void_if_else_if_propagation")
+    }
+    nil
+  })
+
+  // 8. Array.new builder lambda that mutates a captured variable also borrowed
+  // by a returned JoinHandle must be rejected with E4000.
+  t.test("array-new-builder-spawn-freeze-rejected", () {
+    p = "${dir}/array_new_builder_spawn_freeze.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  hs = Array(JoinHandle(Int)).new(2, (i) {\n    xs.push(i)\n    spawn { xs.size }\n  })\n  for h in hs {\n    _ = h.join()\n  }\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating xs while Array.new builder spawns tasks borrowing xs must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "checker reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check array_new_builder_spawn_freeze")
+    }
+    nil
+  })
+
+  // 9. Mutating a field through Ptr(CLayout) held in a captured struct inside
+  // spawn, and mutating a class field or heap Array element inside a parameter
+  // default lambda, must compile and run cleanly.
+  t.test("ptr-field-write-in-spawn-and-heap-writes-in-default-lambda", () {
+    p = "${dir}/ptr_spawn_and_default_lambda_writes.av"
+    _ = fs.write(p, "lib mem {\n  struct Cell {\n    x: Int32\n  }\n  fun calloc(n: Int, size: Int): Ptr(Cell)\n  fun free(p: Ptr(Cell))\n}\n\nstruct Holder {\n  pub p: Ptr(Cell)\n}\n\nclass Box {\n  pub v: Int\n\n  pub fn initialize(self.v) {}\n}\n\nfn apply_defaults(b: Box, xs: Array(Int), g: fn() = () {\n  b.v = 7\n  xs[0] = 9\n}) {\n  g()\n}\n\nfn main {\n  cell = mem.calloc(1, Cell.size)\n  h = Holder { p: cell }\n  t = spawn {\n    h.p.x = 42\n    h.p.x.to_i()\n  }\n  r = t.join() ?? -1\n  mem.free(cell)\n  b = Box.new(0)\n  xs = [0]\n  apply_defaults(b, xs)\n  puts(\"\${r},\${b.v},\${xs[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Ptr(CLayout) field write in spawn and class/Array writes in default lambda compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,7,9", "spawn ptr write and default-lambda heap mutations take effect")
+    } else _ {
+      t.fail("failed to run ptr_spawn_and_default_lambda_writes")
+    }
+    nil
+  })
+
+  // 10. Qualified builtin numeric type constants (like math.Int.max) must be
+  // rejected as unknown types, and a local named Int must shadow Int.max.
+  t.test("qualified-and-shadowed-builtin-type-constant", () {
+    sub = "${dir}/qualified_builtin_type_const"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/math.av", "pub fn id(x: Int): Int {\n  x\n}\n")
+    p1 = "${sub}/main.av"
+    _ = fs.write(p1, "import math\n\nfn main {\n  puts(math.Int.max)\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "math.Int.max must be rejected as an unknown type/member (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "rejection reports a clean error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check qualified_builtin_type_const")
+    }
+
+    p2 = "${dir}/shadowed_int_max_field.av"
+    _ = fs.write(p2, "class Holder {\n  pub max: Int = 123\n\n  pub fn initialize {}\n}\n\nclass Box {\n  pub Int: Holder = Holder.new()\n\n  pub fn initialize {}\n\n  pub fn run: Int {\n    Int.max\n  }\n}\n\nfn main {\n  b = Box.new()\n  puts(b.run())\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "class field Int = Holder.new(); Int.max compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "123", "Int.max resolves to Holder.max (123) rather than builtin Int.max")
+    } else _ {
+      t.fail("failed to run shadowed_int_max_field")
+    }
+    nil
+  })
+
+  t.finish()
+}

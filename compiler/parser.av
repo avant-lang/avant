@@ -5030,7 +5030,10 @@ pub fn range_advance(rs: RangeStep, body: Array(Stmt), counter: String, loc: Loc
       range_step_into(rs, loc, counter, out)
       out.push(s)
     } else if s.kind == st_while {
-      // A nested loop's `continue` is its own.
+      // A nested loop's `continue` in its body is its own, but its setup
+      // (`pre`) and condition (`cond`) execute in the enclosing loop's scope.
+      s.pre = range_advance(rs, s.pre, counter, loc)
+      range_advance_opt(rs, s.cond, counter, loc)
       out.push(s)
     } else {
       if s.kind == st_if {
