@@ -530,7 +530,11 @@ pub class TypeResolver {
   pub fn resolve(tn: TypeName): Ty {
     inner = resolve_core(tn)
     if tn.nilable {
-      return ty_nilable(no_hasher(inner, tn, "an optional"))
+      u = ty_nilable(no_hasher(inner, tn, "an optional"))
+      if u.is_union() && u.includes_void() {
+        void_union_check(u, tn)
+      }
+      return u
     }
     inner
   }
@@ -695,7 +699,7 @@ pub class TypeResolver {
         return self.t_int
       }
       // A task whose block gives nothing: JoinHandle(Void).
-      if tn.args[0].name == "Void" && tn.args[0].args.size == 0 {
+      if tn.args[0].name == "Void" && tn.args[0].args.size == 0 && !tn.args[0].nilable {
         return ty_join(self.t_void)
       }
       return ty_join(no_hasher(resolve_value_uninline(tn.args[0]), tn.args[0], "a JoinHandle"))
@@ -709,7 +713,7 @@ pub class TypeResolver {
         return self.t_int
       }
       inner = tn.args[0]
-      if inner.name == "Void" {
+      if inner.name == "Void" && !inner.nilable {
         reject_args(inner)
         return ty_ptr(self.t_void)
       }
@@ -719,7 +723,7 @@ pub class TypeResolver {
       // value's.
       saved = self.c_scalar_ok
       self.c_scalar_ok = true
-      if inner.mod_name.size == 0 && inner.args.size == 0 && self.scope_mod.size > 0 {
+      if !inner.nilable && inner.mod_name.size == 0 && inner.args.size == 0 && self.scope_mod.size > 0 {
         if own = get_named_in(self.scope_mod, inner.name), own.is_clayout() {
           // The module's own C layout of that name, not another
           // module's (a C layout's name is its module's).
@@ -1692,7 +1696,7 @@ pub fn note_ptr_opaque_skip(tn: TypeName, resolver: TypeResolver, skip: Set(Stri
   if tn.name == "Ptr" {
     if tn.args.size == 1 {
       inner = tn.args[0]
-      if inner.args.size == 0 && inner.mod_name.size == 0 {
+      if !inner.nilable && !inner.fn_type && inner.members.size == 0 && inner.name.size > 0 && inner.args.size == 0 && inner.mod_name.size == 0 {
         if type_is_builtin(inner.name) {
           return
         }

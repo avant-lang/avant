@@ -2401,31 +2401,392 @@ pub fn (checker_self: Checker) restore_pending(saved_h: Array(String), saved_a: 
   }
 }
 
+pub fn (checker_self: Checker) pending_detach(handle: String) {
+  if handle.size == 0 || handle == handler_pending() {
+    return
+  }
+  changed = false
+  for pending_handle in checker_self.pending_handles {
+    if pending_handle == handle {
+      changed = true
+      break
+    }
+  }
+  if !changed {
+    return
+  }
+  next_h: Array(String) = []
+  for pending_handle in checker_self.pending_handles {
+    if pending_handle == handle {
+      next_h.push("")
+    } else {
+      next_h.push(pending_handle)
+    }
+  }
+  checker_self.pending_handles = next_h
+}
+
+fn (checker_self: Checker) pending_mask_names(names: Array(String)): Array(String) {
+  masked: Array(String) = []
+  if names.size == 0 || checker_self.pending_handles.size == 0 {
+    return masked
+  }
+  next_h: Array(String) = []
+  changed = false
+  for h in checker_self.pending_handles {
+    hit = false
+    if h.size > 0 && h != handler_pending() {
+      for n in names {
+        if n.size > 0 && n != "_" && h == n {
+          hit = true
+          break
+        }
+      }
+    }
+    if hit {
+      changed = true
+      next_h.push("#shadow:${h}")
+      seen = false
+      for m in masked {
+        if m == h {
+          seen = true
+          break
+        }
+      }
+      if !seen {
+        masked.push(h)
+      }
+    } else {
+      next_h.push(h)
+    }
+  }
+  if changed {
+    checker_self.pending_handles = next_h
+  }
+  masked
+}
+
+fn (checker_self: Checker) pending_unmask_names(masked: Array(String)) {
+  if masked.size == 0 || checker_self.pending_handles.size == 0 {
+    return
+  }
+  next_h: Array(String) = []
+  changed = false
+  for h in checker_self.pending_handles {
+    restored = h
+    for m in masked {
+      if h == "#shadow:${m}" {
+        restored = m
+        changed = true
+        break
+      }
+    }
+    next_h.push(restored)
+  }
+  if changed {
+    checker_self.pending_handles = next_h
+  }
+}
+
 pub fn (checker_self: Checker) merge_pending_branches(base_h: Array(String), base_a: Array(String), branch_h: Array(Array(String)), branch_a: Array(Array(String))) {
   kept_h: Array(String) = []
   kept_a: Array(String) = []
   for i, h in base_h {
     a = base_a[i]
     still_pending = false
+    detached = false
     for b_idx, bh in branch_h {
       ba = branch_a[b_idx]
+      has_exact = false
+      has_detached = false
       for j, xh in bh {
-        if xh == h && ba[j] == a {
-          still_pending = true
-          break
+        if ba[j] == a {
+          if xh == h {
+            has_exact = true
+          } else if h.size > 0 && h != handler_pending() && xh.size == 0 {
+            has_detached = true
+          }
         }
       }
-      if still_pending {
-        break
+      if has_exact {
+        still_pending = true
+      } else if has_detached {
+        still_pending = true
+        detached = true
       }
     }
     if still_pending {
-      kept_h.push(h)
+      kept_h.push(if detached { "" } else { h })
       kept_a.push(a)
     }
   }
   checker_self.pending_handles = kept_h
   checker_self.pending_arrays = kept_a
+}
+
+fn (checker_self: Checker) keep_pending_with_detachments(base_h: Array(String), base_a: Array(String), branch_h: Array(Array(String)), branch_a: Array(Array(String))) {
+  kept_h: Array(String) = []
+  kept_a: Array(String) = []
+  for i, h in base_h {
+    a = base_a[i]
+    detached = false
+    if h.size > 0 && h != handler_pending() {
+      for b_idx, bh in branch_h {
+        ba = branch_a[b_idx]
+        has_exact = false
+        has_detached = false
+        for j, xh in bh {
+          if ba[j] == a {
+            if xh == h {
+              has_exact = true
+            } else if xh.size == 0 {
+              has_detached = true
+            }
+          }
+        }
+        if !has_exact && has_detached {
+          detached = true
+          break
+        }
+      }
+    }
+    kept_h.push(if detached { "" } else { h })
+    kept_a.push(a)
+  }
+  checker_self.pending_handles = kept_h
+  checker_self.pending_arrays = kept_a
+}
+
+fn stmt_then_binds(stmt: Stmt): Array(String) {
+  binds: Array(String) = []
+  for st in stmt.pre {
+    if st.bind.size > 0 && st.bind != "_" {
+      binds.push(st.bind)
+    }
+  }
+  if stmt.bind.size > 0 && stmt.bind != "_" {
+    binds.push(stmt.bind)
+  }
+  binds
+}
+
+fn case_label_binds(cs: SwitchCase): Array(String) {
+  binds: Array(String) = []
+  for lb in cs.labels {
+    if lb.bind.size > 0 && lb.bind != "_" {
+      binds.push(lb.bind)
+    }
+    for bn in lb.binds {
+      if bn.size > 0 && bn != "_" {
+        binds.push(bn)
+      }
+    }
+  }
+  binds
+}
+
+fn (checker_self: Checker) scan_pending_pre_and_cond(stmt: Stmt, may_clear: Bool) {
+  pre_masked: Array(String) = []
+  for i, st in stmt.pre {
+    checker_self.scan_pending_stmt_mode(st, may_clear && i == 0)
+    if st.bind.size > 0 {
+      pre_masked.concat(checker_self.pending_mask_names([st.bind]))
+    }
+  }
+  if c = stmt.cond {
+    checker_self.scan_pending_expr_mode(c, may_clear && stmt.pre.size == 0)
+  }
+  checker_self.pending_unmask_names(pre_masked)
+}
+
+fn (checker_self: Checker) clear_pending_joins_stmt(stmt: Stmt) {
+  if stmt.kind == st_defer {
+    return
+  }
+  if stmt.kind == st_assign {
+    if v = stmt.value {
+      checker_self.clear_pending_joins_expr(v)
+    }
+    if t = stmt.target {
+      checker_self.clear_pending_joins_expr(t)
+    }
+    if stmt.op == tk_eq {
+      if t = stmt.target, t.kind == ex_name {
+        checker_self.pending_detach(t.ident)
+      }
+    }
+    return
+  }
+  pre_masked: Array(String) = []
+  for i, st in stmt.pre {
+    if i == 0 {
+      checker_self.clear_pending_joins_stmt(st)
+    }
+    if st.bind.size > 0 {
+      pre_masked.concat(checker_self.pending_mask_names([st.bind]))
+    }
+  }
+  if e = stmt.expr {
+    checker_self.clear_pending_joins_expr(e)
+  }
+  if c = stmt.cond, stmt.pre.size == 0 {
+    checker_self.clear_pending_joins_expr(c)
+  }
+  checker_self.pending_unmask_names(pre_masked)
+  if stmt.then_body.size > 0 || stmt.else_body.size > 0 {
+    saved_h = checker_self.pending_handles
+    saved_a = checker_self.pending_arrays
+    then_masked = checker_self.pending_mask_names(stmt_then_binds(stmt))
+    for st in stmt.then_body {
+      checker_self.clear_pending_joins_stmt(st)
+    }
+    checker_self.pending_unmask_names(then_masked)
+    then_h = checker_self.pending_handles
+    then_a = checker_self.pending_arrays
+    checker_self.pending_handles = saved_h
+    checker_self.pending_arrays = saved_a
+    else_masked: Array(String) = []
+    if stmt.else_bind.size > 0 {
+      else_masked = checker_self.pending_mask_names([stmt.else_bind])
+    }
+    for st in stmt.else_body {
+      checker_self.clear_pending_joins_stmt(st)
+    }
+    checker_self.pending_unmask_names(else_masked)
+    else_h = checker_self.pending_handles
+    else_a = checker_self.pending_arrays
+    if stmt.kind == st_if && stmt.else_body.size > 0 {
+      checker_self.merge_pending_branches(saved_h, saved_a, [then_h, else_h], [then_a, else_a])
+    } else {
+      checker_self.keep_pending_with_detachments(saved_h, saved_a, [then_h], [then_a])
+    }
+  }
+  if stmt.body.size > 0 {
+    saved_h = checker_self.pending_handles
+    saved_a = checker_self.pending_arrays
+    body_masked = checker_self.pending_mask_names(stmt_then_binds(stmt))
+    for st in stmt.body {
+      checker_self.clear_pending_joins_stmt(st)
+    }
+    checker_self.pending_unmask_names(body_masked)
+    body_h = checker_self.pending_handles
+    body_a = checker_self.pending_arrays
+    checker_self.keep_pending_with_detachments(saved_h, saved_a, [body_h], [body_a])
+  }
+}
+
+fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
+  k = expr.kind
+  if k == ex_lambda {
+    return
+  }
+  if k == ex_field {
+    if expr.ident == "join" {
+      if obj = expr.object, obj.kind == ex_name {
+        checker_self.pending_join(obj.ident)
+        return
+      }
+    }
+    if obj = expr.object {
+      checker_self.clear_pending_joins_expr(obj)
+    }
+    return
+  }
+  if k == ex_call {
+    if expr.callee == "join" && expr.args.size == 0 && expr.block.is_nil() {
+      if recv = expr.receiver, recv.kind == ex_name {
+        checker_self.pending_join(recv.ident)
+      }
+    }
+    if inner = expr.inner {
+      checker_self.clear_pending_joins_expr(inner)
+    }
+    if recv = expr.receiver {
+      checker_self.clear_pending_joins_expr(recv)
+    }
+    for arg in expr.args {
+      checker_self.clear_pending_joins_expr(arg)
+    }
+    for field_expr in expr.field_exprs {
+      checker_self.clear_pending_joins_expr(field_expr)
+    }
+    return
+  }
+  if k == ex_binary {
+    if l = expr.left {
+      checker_self.clear_pending_joins_expr(l)
+    }
+    short_circuit = expr.op == tk_amp_amp || expr.op == tk_pipe_pipe || expr.op == tk_question_question
+    if !short_circuit {
+      if r = expr.right {
+        checker_self.clear_pending_joins_expr(r)
+      }
+    }
+    return
+  }
+  if inner = expr.inner {
+    checker_self.clear_pending_joins_expr(inner)
+  }
+  if l = expr.left {
+    checker_self.clear_pending_joins_expr(l)
+  }
+  if r = expr.right {
+    checker_self.clear_pending_joins_expr(r)
+  }
+  if obj = expr.object {
+    checker_self.clear_pending_joins_expr(obj)
+  }
+  if recv = expr.receiver {
+    checker_self.clear_pending_joins_expr(recv)
+  }
+  for arg in expr.args {
+    checker_self.clear_pending_joins_expr(arg)
+  }
+  for elem in expr.elems {
+    checker_self.clear_pending_joins_expr(elem)
+  }
+  for field_expr in expr.field_exprs {
+    checker_self.clear_pending_joins_expr(field_expr)
+  }
+  if sz = expr.size_expr {
+    checker_self.clear_pending_joins_expr(sz)
+  }
+  if sl = expr.splice {
+    checker_self.clear_pending_joins_expr(sl)
+  }
+  if c = expr.cond {
+    checker_self.clear_pending_joins_expr(c)
+  }
+  if expr.cases.size > 0 && expr.else_body.size > 0 {
+    saved_h = checker_self.pending_handles
+    saved_a = checker_self.pending_arrays
+    branch_h: Array(Array(String)) = []
+    branch_a: Array(Array(String)) = []
+    for cs in expr.cases {
+      checker_self.pending_handles = saved_h
+      checker_self.pending_arrays = saved_a
+      cs_masked = checker_self.pending_mask_names(case_label_binds(cs))
+      for st in cs.body {
+        checker_self.clear_pending_joins_stmt(st)
+      }
+      checker_self.pending_unmask_names(cs_masked)
+      branch_h.push(checker_self.pending_handles)
+      branch_a.push(checker_self.pending_arrays)
+    }
+    checker_self.pending_handles = saved_h
+    checker_self.pending_arrays = saved_a
+    for st in expr.else_body {
+      checker_self.clear_pending_joins_stmt(st)
+    }
+    branch_h.push(checker_self.pending_handles)
+    branch_a.push(checker_self.pending_arrays)
+    checker_self.merge_pending_branches(saved_h, saved_a, branch_h, branch_a)
+  }
+  for part in expr.parts {
+    if inner = part.expr {
+      checker_self.clear_pending_joins_expr(inner)
+    }
+  }
 }
 
 pub fn (checker_self: Checker) scan_pending_stmt(stmt: Stmt) {
@@ -2448,14 +2809,34 @@ pub fn (checker_self: Checker) scan_pending_stmt_mode(stmt: Stmt, may_clear: Boo
     checker_self.pending_arrays = saved_a
     return
   }
-  for i, st in stmt.pre {
-    checker_self.scan_pending_stmt_mode(st, may_clear && i == 0)
+  if stmt.kind == st_assign {
+    // Scan both target and value for mutations before clearing any join so
+    // evaluation order differences between `=` and compound `op=` cannot
+    // hide a mutation in a sibling subexpression.
+    if t = stmt.target {
+      checker_self.scan_pending_target_mode(t, false)
+    }
+    if v = stmt.value {
+      checker_self.scan_pending_expr_mode(v, false)
+    }
+    if may_clear {
+      if v = stmt.value {
+        checker_self.clear_pending_joins_expr(v)
+      }
+      if t = stmt.target {
+        checker_self.clear_pending_joins_expr(t)
+      }
+    }
+    if stmt.op == tk_eq {
+      if t = stmt.target, t.kind == ex_name {
+        checker_self.pending_detach(t.ident)
+      }
+    }
+    return
   }
+  checker_self.scan_pending_pre_and_cond(stmt, may_clear)
   if e = stmt.expr {
     checker_self.scan_pending_expr_mode(e, may_clear)
-  }
-  if c = stmt.cond {
-    checker_self.scan_pending_expr_mode(c, may_clear && stmt.pre.size == 0)
   }
   if t = stmt.target {
     checker_self.scan_pending_target_mode(t, may_clear)
@@ -2466,23 +2847,31 @@ pub fn (checker_self: Checker) scan_pending_stmt_mode(stmt: Stmt, may_clear: Boo
   if stmt.then_body.size > 0 || stmt.else_body.size > 0 {
     saved_h = checker_self.pending_handles
     saved_a = checker_self.pending_arrays
+    then_masked = checker_self.pending_mask_names(stmt_then_binds(stmt))
     for st in stmt.then_body {
       checker_self.scan_pending_stmt_mode(st, true)
     }
+    checker_self.pending_unmask_names(then_masked)
     then_h = checker_self.pending_handles
     then_a = checker_self.pending_arrays
     checker_self.pending_handles = saved_h
     checker_self.pending_arrays = saved_a
+    else_masked: Array(String) = []
+    if stmt.else_bind.size > 0 {
+      else_masked = checker_self.pending_mask_names([stmt.else_bind])
+    }
     for st in stmt.else_body {
       checker_self.scan_pending_stmt_mode(st, true)
     }
+    checker_self.pending_unmask_names(else_masked)
     else_h = checker_self.pending_handles
     else_a = checker_self.pending_arrays
     if may_clear && stmt.kind == st_if && stmt.else_body.size > 0 {
       checker_self.merge_pending_branches(saved_h, saved_a, [then_h, else_h], [then_a, else_a])
+    } else if stmt.else_body.size > 0 {
+      checker_self.keep_pending_with_detachments(saved_h, saved_a, [then_h, else_h], [then_a, else_a])
     } else {
-      checker_self.pending_handles = saved_h
-      checker_self.pending_arrays = saved_a
+      checker_self.keep_pending_with_detachments(saved_h, saved_a, [then_h], [then_a])
     }
   }
   if stmt.body.size > 0 {
@@ -2490,11 +2879,14 @@ pub fn (checker_self: Checker) scan_pending_stmt_mode(stmt: Stmt, may_clear: Boo
     // without clearing outer pending joins.
     saved_h = checker_self.pending_handles
     saved_a = checker_self.pending_arrays
+    body_masked = checker_self.pending_mask_names(stmt_then_binds(stmt))
     for st in stmt.body {
       checker_self.scan_pending_stmt_mode(st, true)
     }
-    checker_self.pending_handles = saved_h
-    checker_self.pending_arrays = saved_a
+    checker_self.pending_unmask_names(body_masked)
+    body_h = checker_self.pending_handles
+    body_a = checker_self.pending_arrays
+    checker_self.keep_pending_with_detachments(saved_h, saved_a, [body_h], [body_a])
   }
 }
 
@@ -2580,13 +2972,6 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     }
   }
   if k == ex_call {
-    if expr.callee == "join" {
-      if recv = expr.receiver, recv.kind == ex_name {
-        if may_clear {
-          checker_self.pending_join(recv.ident)
-        }
-      }
-    }
     if recv = expr.receiver, checker_self.changes_frozen(expr.callee, recv) {
       root = checker_self.expr_root_name(recv)
       if root.size > 0 && checker_self.pending_has_array(root) {
@@ -2608,6 +2993,50 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
         checker_self.note_element_call(expr, recv, 2)
       }
     }
+    // Scan all call subexpressions with may_clear = false first so a join
+    // in one subexpression cannot hide a sibling mutation regardless of
+    // evaluation order, then clear unconditional joins if may_clear.
+    if inner = expr.inner {
+      checker_self.scan_pending_expr_mode(inner, false)
+    }
+    if recv = expr.receiver {
+      checker_self.scan_pending_expr_mode(recv, false)
+    }
+    for arg in expr.args {
+      checker_self.scan_pending_expr_mode(arg, false)
+    }
+    for field_expr in expr.field_exprs {
+      checker_self.scan_pending_expr_mode(field_expr, false)
+    }
+    if b = expr.block {
+      saved_h = checker_self.pending_handles
+      saved_a = checker_self.pending_arrays
+      checker_self.pending_mask_names(b.params)
+      for st in b.body {
+        checker_self.scan_pending_stmt_mode(st, true)
+      }
+      checker_self.pending_handles = saved_h
+      checker_self.pending_arrays = saved_a
+    }
+    if may_clear {
+      checker_self.clear_pending_joins_expr(expr)
+    }
+    return
+  }
+  if k == ex_index {
+    if l = expr.left {
+      checker_self.scan_pending_expr_mode(l, false)
+    }
+    if r = expr.right {
+      checker_self.scan_pending_expr_mode(r, false)
+    }
+    for elem in expr.elems {
+      checker_self.scan_pending_expr_mode(elem, false)
+    }
+    if may_clear {
+      checker_self.clear_pending_joins_expr(expr)
+    }
+    return
   }
   if k == ex_binary {
     for sub in [expr.left, expr.right] {
@@ -2618,6 +3047,16 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
         }
       }
     }
+    if l = expr.left {
+      checker_self.scan_pending_expr_mode(l, false)
+    }
+    if r = expr.right {
+      checker_self.scan_pending_expr_mode(r, false)
+    }
+    if may_clear {
+      checker_self.clear_pending_joins_expr(expr)
+    }
+    return
   }
   if inner = expr.inner {
     checker_self.scan_pending_expr_mode(inner, may_clear)
@@ -2626,8 +3065,7 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     checker_self.scan_pending_expr_mode(l, may_clear)
   }
   if r = expr.right {
-    short_circuit = k == ex_binary && (expr.op == tk_amp_amp || expr.op == tk_pipe_pipe || expr.op == tk_question_question)
-    checker_self.scan_pending_expr_mode(r, may_clear && !short_circuit)
+    checker_self.scan_pending_expr_mode(r, may_clear)
   }
   if obj = expr.object {
     checker_self.scan_pending_expr_mode(obj, may_clear)
@@ -2636,16 +3074,19 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     checker_self.scan_pending_expr_mode(recv, may_clear)
   }
   for arg in expr.args {
-    checker_self.scan_pending_expr_mode(arg, may_clear)
+    checker_self.scan_pending_expr_mode(arg, false)
   }
   for elem in expr.elems {
-    checker_self.scan_pending_expr_mode(elem, may_clear)
+    checker_self.scan_pending_expr_mode(elem, false)
   }
   for field_expr in expr.field_exprs {
-    checker_self.scan_pending_expr_mode(field_expr, may_clear)
+    checker_self.scan_pending_expr_mode(field_expr, false)
   }
   if sz = expr.size_expr {
-    checker_self.scan_pending_expr_mode(sz, may_clear)
+    checker_self.scan_pending_expr_mode(sz, false)
+  }
+  if sl = expr.splice {
+    checker_self.scan_pending_expr_mode(sl, false)
   }
   if c = expr.cond {
     checker_self.scan_pending_expr_mode(c, may_clear)
@@ -2655,6 +3096,7 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     // zero times; scan it for mutations without clearing outer pending joins.
     saved_h = checker_self.pending_handles
     saved_a = checker_self.pending_arrays
+    checker_self.pending_mask_names(b.params)
     for st in b.body {
       checker_self.scan_pending_stmt_mode(st, true)
     }
@@ -2669,31 +3111,59 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     for cs in expr.cases {
       checker_self.pending_handles = saved_h
       checker_self.pending_arrays = saved_a
+      cs_masked = checker_self.pending_mask_names(case_label_binds(cs))
       for st in cs.body {
         checker_self.scan_pending_stmt_mode(st, true)
       }
+      checker_self.pending_unmask_names(cs_masked)
       branch_h.push(checker_self.pending_handles)
       branch_a.push(checker_self.pending_arrays)
     }
     if expr.else_body.size > 0 {
       checker_self.pending_handles = saved_h
       checker_self.pending_arrays = saved_a
+      else_masked: Array(String) = []
+      if expr.cases.size == 0 && expr.ident.size > 0 && expr.ident != "_" {
+        else_masked = checker_self.pending_mask_names([expr.ident])
+      }
       for st in expr.else_body {
         checker_self.scan_pending_stmt_mode(st, true)
       }
+      checker_self.pending_unmask_names(else_masked)
       branch_h.push(checker_self.pending_handles)
       branch_a.push(checker_self.pending_arrays)
     }
     if may_clear && expr.cases.size > 0 && expr.else_body.size > 0 {
       checker_self.merge_pending_branches(saved_h, saved_a, branch_h, branch_a)
     } else {
-      checker_self.pending_handles = saved_h
-      checker_self.pending_arrays = saved_a
+      checker_self.keep_pending_with_detachments(saved_h, saved_a, branch_h, branch_a)
     }
   }
   for part in expr.parts {
     if inner = part.expr {
-      checker_self.scan_pending_expr_mode(inner, may_clear)
+      checker_self.scan_pending_expr_mode(inner, false)
+    }
+  }
+  if may_clear && (expr.args.size > 0 || expr.elems.size > 0 || expr.field_exprs.size > 0 || expr.size_expr.is_some() || expr.splice.is_some() || expr.parts.size > 0) {
+    for arg in expr.args {
+      checker_self.clear_pending_joins_expr(arg)
+    }
+    for elem in expr.elems {
+      checker_self.clear_pending_joins_expr(elem)
+    }
+    for field_expr in expr.field_exprs {
+      checker_self.clear_pending_joins_expr(field_expr)
+    }
+    if sz = expr.size_expr {
+      checker_self.clear_pending_joins_expr(sz)
+    }
+    if sl = expr.splice {
+      checker_self.clear_pending_joins_expr(sl)
+    }
+    for part in expr.parts {
+      if inner = part.expr {
+        checker_self.clear_pending_joins_expr(inner)
+      }
     }
   }
 }
@@ -2737,8 +3207,24 @@ pub fn (checker_self: Checker) pre_register_deferred_spawns(e: Expr) {
   for fe in e.field_exprs {
     checker_self.pre_register_deferred_spawns(fe)
   }
+  if sz = e.size_expr {
+    checker_self.pre_register_deferred_spawns(sz)
+  }
+  if sl = e.splice {
+    checker_self.pre_register_deferred_spawns(sl)
+  }
   if c = e.cond {
     checker_self.pre_register_deferred_spawns(c)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.pre_register_deferred_spawns(pe)
+    }
+  }
+  if b = e.block {
+    for st in b.body {
+      checker_self.pre_register_deferred_spawn_stmt(st)
+    }
   }
   for cs in e.cases {
     for st in cs.body {
@@ -2837,6 +3323,12 @@ fn (checker_self: Checker) pre_register_spawn_expr(e: Expr) {
   }
   for fe in e.field_exprs {
     checker_self.pre_register_spawn_expr(fe)
+  }
+  if sz = e.size_expr {
+    checker_self.pre_register_spawn_expr(sz)
+  }
+  if sl = e.splice {
+    checker_self.pre_register_spawn_expr(sl)
   }
   if c = e.cond {
     checker_self.pre_register_spawn_expr(c)
@@ -2968,12 +3460,7 @@ pub fn (checker_self: Checker) check_block_stmt(stmt: Stmt, expected: Ty, last: 
 // The condition of an `if` used as a block's value: its branches go
 // through check_block_stmt themselves.
 pub fn (checker_self: Checker) scan_pending_if_head(stmt: Stmt) {
-  for i, el in stmt.pre {
-    checker_self.scan_pending_stmt_mode(el, i == 0)
-  }
-  if c = stmt.cond {
-    checker_self.scan_pending_expr_mode(c, stmt.pre.size == 0)
-  }
+  checker_self.scan_pending_pre_and_cond(stmt, true)
 }
 
 pub fn (checker_self: Checker) register_spawn_pending_expr(e: Expr, handle: String) {

@@ -3896,79 +3896,89 @@ pub class Checker {
       container = check_expr(arr)
       self.ctx.carray_ok = false
       self.register_spawn_pending_expr(arr, "")
-      if container.is_carray() {
-        if wrap_caught {
-          ix.proven = true
-        }
-        got = check_expr_as(ix, t_int())
-        if !got.is_int() {
-          fail(ix.loc, "a C array's index must be Int, got ${got.show()}")
-        }
-        if ce = container.inner {
-          return ty_c_view(ce)
-        }
-        return t_int()
+      pending_before = self.pending_arrays.size
+      got = check_index_on(expr, arr, ix, container, wrap_caught)
+      if !self.has_err() && self.pending_arrays.size > pending_before {
+        self.check_pending_expr_node(expr)
+        self.scan_pending_expr_mode(arr, false)
       }
-      if container.is_agg() && user_op(container, "[]") {
-        // `c[i]` is the call `c.[](i)`.
-        rewrite_op_call(expr, arr, "[]", index_args(expr))
-        return check_expr_core(expr, false, t_int())
+      return got
+    }
+    t_int()
+  }
+
+  fn check_index_on(expr: Expr, arr: Expr, ix: Expr, container: Ty, wrap_caught: Bool): Ty {
+    if container.is_carray() {
+      if wrap_caught {
+        ix.proven = true
       }
-      if expr.elems.size > 0 {
-        fail(expr.elems[0].loc, "${container.show()} takes one index; several (g[x, y]) are for a type that defines fn [] with as many parameters")
-        return t_int()
+      got = check_expr_as(ix, t_int())
+      if !got.is_int() {
+        fail(ix.loc, "a C array's index must be Int, got ${got.show()}")
       }
-      if container.is_string() || container.is_buf() || container.is_bytes() {
-        if wrap_caught {
-          ix.proven = true
-        }
-        got = check_expr_as(ix, t_int())
-        if !got.is_int() {
-          fail(ix.loc, "index must be Int, got ${got.show()}")
-        }
-        prove_index(expr, arr, ix)
-        return t_int()
+      if ce = container.inner {
+        return ty_c_view(ce)
       }
-      if container.is_set() {
-        fail(expr.loc, "a Set has no [ ]: s.has(v) says whether v is in it")
-        return t_bool()
-      }
-      if container.is_hash() {
-        if k = container.key {
-          key = check_expr_as(ix, k)
-          if !ty_assignable(key, k) {
-            fail(ix.loc, "hash key must be ${k.show()}, got ${key.show()}")
-          }
-        }
-        if v = container.val {
-          return ty_nilable(v)
-        }
-        return t_int()
-      }
-      if container.is_array() {
-        if wrap_caught {
-          ix.proven = true
-        }
-        got = check_expr_as(ix, t_int())
-        if !got.is_int() {
-          fail(ix.loc, "array index must be Int, got ${got.show()}")
-        }
-        prove_index(expr, arr, ix)
-        if e = container.inner {
-          return e
-        }
-        return t_int()
-      }
-      if container.is_agg() {
-        fail(expr.loc, "cannot index ${container.show()}: define fn [](index) on it")
-        return t_int()
-      }
-      if container.is_ptr() {
-        return check_ptr_index(expr, container, ix)
-      }
-      fail(expr.loc, "cannot index ${container.show()}")
       return t_int()
     }
+    if container.is_agg() && user_op(container, "[]") {
+      // `c[i]` is the call `c.[](i)`.
+      rewrite_op_call(expr, arr, "[]", index_args(expr))
+      return check_expr_core(expr, false, t_int())
+    }
+    if expr.elems.size > 0 {
+      fail(expr.elems[0].loc, "${container.show()} takes one index; several (g[x, y]) are for a type that defines fn [] with as many parameters")
+      return t_int()
+    }
+    if container.is_string() || container.is_buf() || container.is_bytes() {
+      if wrap_caught {
+        ix.proven = true
+      }
+      got = check_expr_as(ix, t_int())
+      if !got.is_int() {
+        fail(ix.loc, "index must be Int, got ${got.show()}")
+      }
+      prove_index(expr, arr, ix)
+      return t_int()
+    }
+    if container.is_set() {
+      fail(expr.loc, "a Set has no [ ]: s.has(v) says whether v is in it")
+      return t_bool()
+    }
+    if container.is_hash() {
+      if k = container.key {
+        key = check_expr_as(ix, k)
+        if !ty_assignable(key, k) {
+          fail(ix.loc, "hash key must be ${k.show()}, got ${key.show()}")
+        }
+      }
+      if v = container.val {
+        return ty_nilable(v)
+      }
+      return t_int()
+    }
+    if container.is_array() {
+      if wrap_caught {
+        ix.proven = true
+      }
+      got = check_expr_as(ix, t_int())
+      if !got.is_int() {
+        fail(ix.loc, "array index must be Int, got ${got.show()}")
+      }
+      prove_index(expr, arr, ix)
+      if e = container.inner {
+        return e
+      }
+      return t_int()
+    }
+    if container.is_agg() {
+      fail(expr.loc, "cannot index ${container.show()}: define fn [](index) on it")
+      return t_int()
+    }
+    if container.is_ptr() {
+      return check_ptr_index(expr, container, ix)
+    }
+    fail(expr.loc, "cannot index ${container.show()}")
     t_int()
   }
 
@@ -5650,34 +5660,46 @@ pub class Checker {
         left = check_expr(l)
       }
       self.register_spawn_pending_expr(l, "")
-      opname = binary_op_method_name(op)
-      expr.op_form = 0
-      if opname.size > 0 && (left.is_agg() || left.is_adt()) {
-        // The type's operator method, or a derived comparison
-        // (checker/equality.av).
-        if t = check_agg_compare(expr, r, op, opname, left) {
-          return t
+      pending_before = self.pending_arrays.size
+      got = check_binary_right(expr, l, r, op, left)
+      if !self.has_err() && self.pending_arrays.size > pending_before {
+        self.check_pending_expr_node(expr)
+        if (expr.op_form & op_swap) == 0 {
+          self.scan_pending_expr_mode(l, false)
         }
       }
-      right_has = false
-      right_want = t_int()
-      if left.is_integer() && !shift_op(op) {
-        right_has = true
-        right_want = left
-      } else if left.is_float() {
-        right_has = true
-        right_want = left
-      } else if left.is_string() {
-        right_has = true
-        right_want = left
-      } else if left.is_bytes() {
-        right_has = true
-        right_want = left
-      }
-      right = check_expr_flag(r, right_has, right_want)
-      return binary_typed(expr, l, r, op, left, right)
+      return got
     }
     t_int()
+  }
+
+  fn check_binary_right(expr: Expr, l: Expr, r: Expr, op: Int, left: Ty): Ty {
+    opname = binary_op_method_name(op)
+    expr.op_form = 0
+    if opname.size > 0 && (left.is_agg() || left.is_adt()) {
+      // The type's operator method, or a derived comparison
+      // (checker/equality.av).
+      if t = check_agg_compare(expr, r, op, opname, left) {
+        return t
+      }
+    }
+    right_has = false
+    right_want = t_int()
+    if left.is_integer() && !shift_op(op) {
+      right_has = true
+      right_want = left
+    } else if left.is_float() {
+      right_has = true
+      right_want = left
+    } else if left.is_string() {
+      right_has = true
+      right_want = left
+    } else if left.is_bytes() {
+      right_has = true
+      right_want = left
+    }
+    right = check_expr_flag(r, right_has, right_want)
+    binary_typed(expr, l, r, op, left, right)
   }
 
   // The typing of a binary operator once both operands are typed (the
@@ -5893,10 +5915,37 @@ pub class Checker {
     return t_int()
   }
 
+  fn scan_earlier_call_args(expr: Expr) {
+    last_spawn = -1
+    for i, arg in expr.args {
+      if expr_has_spawn(arg) {
+        last_spawn = i
+      }
+    }
+    if last_spawn > 0 {
+      i = 0
+      while i < last_spawn {
+        self.scan_pending_expr_mode(expr.args[i], false)
+        i += 1
+      }
+    } else if last_spawn < 0 {
+      for arg in expr.args {
+        self.scan_pending_expr_mode(arg, false)
+      }
+    }
+  }
+
   pub fn check_call(expr: Expr, has_want: Bool, want: Ty): Ty {
     saved_args = self.args_now
+    pending_before = self.pending_arrays.size
     got = check_call_named(expr, has_want, want)
     self.args_now = saved_args
+    if !self.has_err() && self.pending_arrays.size > pending_before {
+      self.check_pending_expr_node(expr)
+      if expr.resolved.size == 0 && expr.receiver.is_nil() {
+        scan_earlier_call_args(expr)
+      }
+    }
     got
   }
 
@@ -6037,7 +6086,13 @@ pub class Checker {
       if inner = expr.inner {
         callee = check_expr(inner)
         self.register_spawn_pending_expr(inner, "")
-        return check_indirect_call(expr, callee)
+        pending_before = self.pending_arrays.size
+        got = check_indirect_call(expr, callee)
+        if !self.has_err() && self.pending_arrays.size > pending_before {
+          self.check_pending_expr_node(expr)
+          self.scan_pending_expr_mode(inner, false)
+        }
+        return got
       }
     }
     if recv = expr.receiver {
@@ -7089,6 +7144,19 @@ pub class Checker {
       tn = self.ctx.recv_type
       self.register_spawn_pending_expr(recv, "")
     }
+    pending_before = self.pending_arrays.size
+    got = check_method_call_body(expr, recv, object, tn, mark, has_want, want)
+    if !self.has_err() && self.pending_arrays.size > pending_before {
+      self.check_pending_expr_node(expr)
+      self.scan_pending_expr_mode(recv, false)
+      if expr.resolved.size == 0 {
+        scan_earlier_call_args(expr)
+      }
+    }
+    got
+  }
+
+  fn check_method_call_body(expr: Expr, recv: Expr, object: Ty, tn: String, mark: Int, has_want: Bool, want: Ty): Ty {
     if tn.size > 0 {
       for a in expr.args {
         check_expr(a)

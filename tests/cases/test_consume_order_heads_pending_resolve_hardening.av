@@ -1,0 +1,183 @@
+// Regression tests covering MIR evaluation-order use-after-consume checks,
+// loop-preheader bounds safety, pending-spawn mutation tracking across
+// evaluation-order-sensitive expressions, deferred string interpolation and
+// array-size expressions, two-pass pending-join scanning, shadowed or rebound
+// task handles, and invalid nilable/union type arguments in Ptr and JoinHandle.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Operator method RHS consuming receiver is rejected (MIR evaluates RHS before receiver).
+  t.test("consume-order-operator-method-rhs-consumes-recv", () {
+    p = "${dir}/consume_op_method.av"
+    _ = fs.write(p, "class Box {\n  pub n: Int = 1\n\n  pub fn bump: Int {\n    self.n += 1\n    self.n\n  }\n\n  pub fn +(other: JoinHandle(Int)): Int {\n    _ = other\n    self.n\n  }\n}\n\nfn main {\n  b = Box.new()\n  _ = b + (spawn {\n    b.bump()\n  })\n}\n")
+    t.rejects(p, "moved into the task")
+    nil
+  })
+
+  // 2. Right-to-left call argument evaluation rejects later argument consuming an earlier argument.
+  t.test("consume-order-later-arg-consumes-earlier-arg", () {
+    p = "${dir}/consume_later_arg.av"
+    _ = fs.write(p, "class Box {\n  pub n: Int = 1\n\n  pub fn bump: Int {\n    self.n += 1\n    self.n\n  }\n}\n\nfn main {\n  b = Box.new()\n  _ = \"abcdef\".slice(b.n, if true {\n    _ = spawn {\n      b.bump()\n      0\n    }\n    3\n  } else {\n    3\n  })\n}\n")
+    t.rejects(p, "moved into the task")
+    nil
+  })
+
+  // 3. Array membership template evaluates value before receiver and rejects receiver consumption.
+  t.test("consume-order-array-has-arg-consumes-recv", () {
+    p = "${dir}/consume_array_has.av"
+    _ = fs.write(p, "import std.sync\n\nstruct Box {\n  pub v: Int\n}\n\nfn main {\n  xs = [Box { v: 1 }]\n  _ = xs.has(if true {\n    _ = sync.Mutex(Array(Box)).new(xs)\n    Box { v: 1 }\n  } else {\n    Box { v: 1 }\n  })\n}\n")
+    t.rejects(p, "consumed")
+    nil
+  })
+
+  // 4a. Compound indexed assignment evaluates index before RHS and rejects RHS use-after-consume.
+  t.test("consume-order-compound-index-assign-rhs", () {
+    p = "${dir}/consume_compound_assign.av"
+    _ = fs.write(p, "class Box {\n  pub n: Int = 1\n\n  pub fn bump: Int {\n    self.n += 1\n    self.n\n  }\n}\n\nfn main {\n  b = Box.new()\n  arr = [10, 20]\n  arr[if true {\n    _ = spawn {\n      b.bump()\n      0\n    }\n    0\n  } else {\n    0\n  }] += b.n\n}\n")
+    t.rejects(p, "moved into the task")
+    nil
+  })
+
+  // 4b. Reference-element array store evaluates array holder before index and rejects index use-after-consume.
+  t.test("consume-order-ref-elem-store-index", () {
+    p = "${dir}/consume_ref_elem_store.av"
+    _ = fs.write(p, "class Box {\n  pub n: Int\n\n  pub fn initialize(n: Int) {\n    self.n = n\n  }\n\n  pub fn bump: Int {\n    self.n += 1\n    self.n\n  }\n}\n\nfn main {\n  b = Box.new(0)\n  arr = [Box.new(1)]\n  (if true {\n    _ = spawn {\n      b.bump()\n      0\n    }\n    arr\n  } else {\n    arr\n  })[b.n] = Box.new(2)\n}\n")
+    t.rejects(p, "moved into the task")
+    nil
+  })
+
+  // 5. Loop preheader array-header hoist does not dereference an out-of-bounds outer element before the bounds check.
+  t.test("loop-preheader-oob-array-header-traps-cleanly", () {
+    p = "${dir}/preheader_oob.av"
+    _ = fs.write(p, "fn main {\n  g = [[1, 2]]\n  extra: Array(Int) = []\n  y = 5\n  i = 0\n  while i < g[y].size {\n    if i == 0 {\n      extra.push(i)\n    }\n    i += 1\n  }\n  puts(extra.size)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      combined = "${run_res.stdout}\n${run_res.stderr}"
+      t.check(run_res.status != 0, "out-of-bounds loop header array access traps")
+      t.check(combined.contains("index 5 out of bounds (size 1)"), "out-of-bounds trap reports index 5 out of bounds (size 1) instead of crashing: ${combined}")
+    } else _ {
+      t.fail("failed to run preheader bounds test")
+    }
+    nil
+  })
+
+  // 6a. Mutating receiver expression whose method call argument spawns a reader is rejected.
+  t.test("spawn-pending-mutating-recv-arg-spawn", () {
+    p = "${dir}/spawn_pending_recv_arg.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  _ = (if true {\n    xs.push(4)\n    xs\n  } else {\n    xs\n  }).slice(0, if true {\n    _ = spawn {\n      xs.size\n    }\n    2\n  } else {\n    2\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 6b. Earlier argument mutating captured array while later argument spawns a reader is rejected.
+  t.test("spawn-pending-earlier-arg-mut-later-arg-spawn", () {
+    p = "${dir}/spawn_pending_slice_args.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  _ = \"abcdef\".slice(if true {\n    xs.push(4)\n    0\n  } else {\n    0\n  }, if true {\n    _ = spawn {\n      xs.size\n    }\n    2\n  } else {\n    2\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 6c. Base expression mutating captured array while index expression spawns a reader is rejected.
+  t.test("spawn-pending-base-mut-index-spawn", () {
+    p = "${dir}/spawn_pending_index_base.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  _ = (if true {\n    xs.push(4)\n    xs\n  } else {\n    xs\n  })[if true {\n    _ = spawn {\n      xs.size\n    }\n    0\n  } else {\n    0\n  }]\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 7a. Spawn inside interpolated string key of deferred enum-literal hash rejects sibling mutation.
+  t.test("spawn-pending-deferred-interp-hash-key", () {
+    p = "${dir}/spawn_pending_interp_hash.av"
+    _ = fs.write(p, "enum Color {\n  red\n  blue\n}\n\nfn take(h: Hash(String, Color), n: Int): Int {\n  h.size + n\n}\n\nfn main {\n  xs = [1, 2]\n  _ = take([\"\${if true {\n    _ = spawn {\n      xs.size\n    }\n    0\n  } else {\n    0\n  }}\": :red], if true {\n    xs.push(3)\n    0\n  } else {\n    0\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 7b. Spawn inside deferred enum-literal array reading captured array in Array.new size expression rejects sibling mutation.
+  t.test("spawn-pending-array-new-size-expr", () {
+    p = "${dir}/spawn_pending_array_new_size.av"
+    _ = fs.write(p, "enum Color {\n  red\n  blue\n}\n\nfn take(cs: Array(Color), n: Int): Int {\n  cs.size + n\n}\n\nfn main {\n  xs = [1, 2]\n  _ = take([:red, if true {\n    _ = spawn {\n      Array(Int).new(xs.size, 0).size\n    }\n    :blue\n  } else {\n    :blue\n  }], xs.pop() ?? 0)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 8a. Index assignment RHS mutating captured array while index joins task is rejected (RHS evaluates before index).
+  t.test("spawn-pending-index-assign-rhs-before-join", () {
+    p = "${dir}/spawn_pending_assign_join.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  arr = [10, 20]\n  t = spawn {\n    xs.size\n  }\n  arr[(t.join() ?? 1) - 1] = if true {\n    xs.push(3)\n    1\n  } else {\n    1\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 8b. Operator method RHS mutating captured array while LHS joins task is rejected (RHS evaluates before LHS).
+  t.test("spawn-pending-op-method-rhs-before-join", () {
+    p = "${dir}/spawn_pending_op_join.av"
+    _ = fs.write(p, "class Adder {\n  pub fn +(n: Int): Int {\n    n\n  }\n}\n\nfn main {\n  xs = [1, 2]\n  t = spawn {\n    _ = xs.size\n    Adder.new()\n  }\n  _ = (t.join() ?? Adder.new()) + (xs.pop() ?? 0)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 8c. Later call argument mutating captured array while earlier argument joins task is rejected.
+  t.test("spawn-pending-later-arg-mut-before-earlier-join", () {
+    p = "${dir}/spawn_pending_slice_join.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  s = \"abcdef\"\n  t = spawn {\n    xs.size\n  }\n  _ = s.slice(t.join() ?? 0, xs.pop() ?? 3)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 9a. Calling Array.join on a same-named Array(String) variable does not release a pending task.
+  t.test("spawn-pending-shadowed-array-join-does-not-release", () {
+    p = "${dir}/spawn_pending_shadow_join.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  if true {\n    t = spawn {\n      xs.size\n    }\n    _ = t\n  }\n  t = [\"a\", \"b\"]\n  _ = t.join(\",\")\n  xs.push(4)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 9b. Rebinding a task handle variable in the same scope does not release the earlier unjoined task.
+  t.test("spawn-pending-same-scope-rebind-does-not-release", () {
+    p = "${dir}/spawn_pending_rebind.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2]\n  t = spawn {\n    xs.size\n  }\n  t = spawn {\n    42\n  }\n  _ = t.join()\n  xs.push(4)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 10a. Ptr(Void?) is rejected instead of collapsing to Ptr(Void).
+  t.test("resolve-reject-ptr-nilable-void", () {
+    p = "${dir}/resolve_ptr_void_opt.av"
+    _ = fs.write(p, "fn bad(p: Ptr(Void?)) {}\n\nfn main {}\n")
+    t.rejects(p, "points to nothing C lays out")
+    nil
+  })
+
+  // 10b. JoinHandle(Void?) is rejected instead of collapsing to JoinHandle(Void).
+  t.test("resolve-reject-join-handle-nilable-void", () {
+    p = "${dir}/resolve_join_void_opt.av"
+    _ = fs.write(p, "fn bad(h: JoinHandle(Void?)) {}\n\nfn main {}\n")
+    t.rejects(p, "Void")
+    nil
+  })
+
+  // 10c. Ptr(Int | String) is rejected cleanly without registering a spurious opaque type.
+  t.test("resolve-reject-ptr-union", () {
+    p = "${dir}/resolve_ptr_union.av"
+    _ = fs.write(p, "fn bad(p: Ptr(Int | String)) {}\n\nfn main {}\n")
+    t.rejects(p, "points to nothing C lays out")
+    nil
+  })
+
+  // 10d. Ptr(Unknown?) does not register a spurious opaque type for a nilable inner type name.
+  t.test("resolve-reject-ptr-nilable-unknown", () {
+    p = "${dir}/resolve_ptr_nilable_unknown.av"
+    _ = fs.write(p, "fn bad(p: Ptr(Unknown?)) {}\n\nfn main {}\n")
+    t.rejects(p, "unknown type Unknown")
+    nil
+  })
+
+  t.finish()
+}

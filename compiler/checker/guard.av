@@ -1557,6 +1557,7 @@ pub fn (checker_self: Checker) guard_assign(w: GuardWalk, st: Stmt) {
     // A field or an element: allowed into the guarded value itself.
     holder: Expr? = nil
     key_expr: Expr? = nil
+    was_passed_before_ix = w.passed
     if target.kind == ex_field {
       holder = target.object
     } else if target.kind == ex_index {
@@ -1567,7 +1568,26 @@ pub fn (checker_self: Checker) guard_assign(w: GuardWalk, st: Stmt) {
       }
     }
     if h = holder {
+      was_passed_before_h = w.passed
       checker_self.guard_expr(w, h)
+      // MIR ref-element array store evaluates the array before the index; if
+      // walking the holder consumed a variable, re-check the index expression.
+      if !checker_self.has_err() && w.consume && !was_passed_before_h && w.passed {
+        if ke = key_expr {
+          checker_self.guard_expr(w, ke)
+          if checker_self.has_err() {
+            return
+          }
+        }
+      }
+      // MIR compound assignment evaluates the target before the RHS value; if
+      // walking the index or holder consumed a variable, re-check value.
+      if !checker_self.has_err() && w.consume && st.op != tk_eq && !was_passed_before_ix && w.passed {
+        checker_self.guard_expr(w, value)
+        if checker_self.has_err() {
+          return
+        }
+      }
       if checker_self.guard_bad(w, h) {
         if ke = key_expr {
           if ht = h.ty, ht.is_hash() {
@@ -1697,9 +1717,18 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
           return
         }
         recv_bad = checker_self.guard_bad(w, recv)
+        was_passed = w.passed
         checker_self.guard_use(w, arg, "this operand")
         if checker_self.has_err() {
           return
+        }
+        // MIR lowers operator methods with the argument evaluated before the
+        // receiver; if walking arg consumed a variable, re-check recv.
+        if !checker_self.has_err() && w.consume && !was_passed && w.passed {
+          checker_self.guard_expr(w, recv)
+          if checker_self.has_err() {
+            return
+          }
         }
         if !w.consume && !recv_bad {
           if at = arg.ty {
@@ -1987,9 +2016,18 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
         return
       }
       recv_bad = checker_self.guard_bad(w, recv)
+      was_passed = w.passed
       checker_self.guard_use(w, val, "this argument")
       if checker_self.has_err() {
         return
+      }
+      // MIR evaluates val before recv for these templates; if walking val
+      // consumed a variable, re-check recv for use-after-consume.
+      if !checker_self.has_err() && w.consume && !was_passed && w.passed {
+        checker_self.guard_expr(w, recv)
+        if checker_self.has_err() {
+          return
+        }
       }
       if !w.consume && !recv_bad {
         if at = val.ty {
@@ -2127,9 +2165,26 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
       ai = ord[ord_i]
     }
     arg = e.args[ai]
+    was_passed = w.passed
     checker_self.guard_use(w, arg, "this argument")
     if checker_self.has_err() {
       return
+    }
+    // MIR lower_args_rev evaluates unresolved call arguments right-to-left; if
+    // a later argument consumed a variable, re-check earlier arguments.
+    if !checker_self.has_err() && w.consume && !was_passed && w.passed && e.resolved.size == 0 && ord_i > 0 {
+      prev_i = 0
+      while prev_i < ord_i {
+        prev_ai = prev_i
+        if ord2 = e.arg_order, ord2.size == e.args.size {
+          prev_ai = ord2[prev_i]
+        }
+        checker_self.guard_expr(w, e.args[prev_ai])
+        if checker_self.has_err() {
+          return
+        }
+        prev_i += 1
+      }
     }
     if !w.consume && !recv_bad {
       if at = arg.ty {
