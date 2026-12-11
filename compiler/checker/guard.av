@@ -1078,8 +1078,15 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
     }
     if e.callee == "Array.new" {
       if b = e.block {
+        inner_fresh = fresh_copy(fresh)
+        for p in b.params {
+          if p.size > 0 {
+            inner_fresh.delete(p)
+          }
+        }
+        checker_self.prune_non_fresh(b.body, inner_fresh)
         if b.returns {
-          if !checker_self.with_returns_ok(b.body, fresh) || !checker_self.guard_fresh_try_ok(b.body) {
+          if !checker_self.with_returns_ok(b.body, inner_fresh) || !checker_self.guard_fresh_try_ok(b.body) {
             return false
           }
         }
@@ -1089,7 +1096,7 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
             return false
           }
           if v = last.expr {
-            if !checker_self.guard_fresh_with(v, fresh) {
+            if !checker_self.guard_fresh_with(v, inner_fresh) {
               return false
             }
           }
@@ -1110,6 +1117,59 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
   false
 }
 
+fn fresh_copy(fresh: Set(String)): Set(String) {
+  out = Set(String).new()
+  for k in fresh {
+    out.add(k)
+  }
+  out
+}
+
+fn fresh_drop(fresh: Set(String), name: String): Set(String) {
+  if name.size == 0 || !fresh.has(name) {
+    return fresh
+  }
+  out = fresh_copy(fresh)
+  out.delete(name)
+  out
+}
+
+fn fresh_drop_all(fresh: Set(String), names: Array(String)): Set(String) {
+  if fresh.size == 0 || names.size == 0 {
+    return fresh
+  }
+  any = false
+  for n in names {
+    if n.size > 0 && fresh.has(n) {
+      any = true
+      break
+    }
+  }
+  if !any {
+    return fresh
+  }
+  out = fresh_copy(fresh)
+  for n in names {
+    if n.size > 0 {
+      out.delete(n)
+    }
+  }
+  out
+}
+
+fn fresh_drop_case(fresh: Set(String), cs: SwitchCase): Set(String) {
+  out = fresh
+  for label in cs.labels {
+    if label.bind.size > 0 {
+      out = fresh_drop(out, label.bind)
+    }
+    if label.binds.size > 0 {
+      out = fresh_drop_all(out, label.binds)
+    }
+  }
+  out
+}
+
 // Collect local names declared at top level of a `Mutex.with` body from
 // fresh expressions (and not reassigned to non-fresh values anywhere in
 // the body). `guard_with_block` independently guarantees no guarded
@@ -1118,14 +1178,18 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
 fn (checker_self: Checker) collect_with_fresh(b: Block): Set(String) {
   fresh = Set(String).new()
   seen = Set(String).new()
-  place = if b.params.size > 0 { b.params[0] } else { "" }
+  for p in b.params {
+    if p.size > 0 {
+      seen.add(p)
+    }
+  }
   for st in b.body {
     if st.kind == st_assign {
       if t = st.target, v = st.value, t.kind == ex_name && !t.implicit_field {
         name = t.ident
-        if name != "_" && name != place && !seen.has(name) {
+        if name != "_" && !seen.has(name) {
           seen.add(name)
-          if checker_self.lookup(name).is_nil() && checker_self.implicit_field(name).is_nil() && checker_self.guard_fresh_with(v, fresh) {
+          if (st.op == 0 || st.op == tk_eq) && checker_self.lookup(name).is_nil() && checker_self.implicit_field(name).is_nil() && checker_self.guard_fresh_with(v, fresh) {
             fresh.add(name)
           }
         }
@@ -1136,19 +1200,86 @@ fn (checker_self: Checker) collect_with_fresh(b: Block): Set(String) {
   fresh
 }
 
+// Remove from `fresh` any local reassigned to a non-fresh expression (or
+// updated via compound assignment) anywhere in `body`, including inside
+// nested expression bodies and across loop-carried dependencies, iterating
+// to a fixed point.
 fn (checker_self: Checker) prune_non_fresh(body: Array(Stmt), fresh: Set(String)) {
+  while true {
+    before = fresh.size
+    checker_self.prune_non_fresh_stmts(body, fresh, fresh_copy(fresh))
+    if fresh.size == before {
+      break
+    }
+  }
+}
+
+fn (checker_self: Checker) prune_non_fresh_stmts(body: Array(Stmt), fresh: Set(String), active: Set(String)) {
   for st in body {
+    if st.kind == st_if {
+      then_active = active
+      for el in st.pre {
+        if c = el.cond {
+          checker_self.prune_non_fresh_expr(c, fresh, then_active)
+        }
+        if el.bind.size > 0 {
+          then_active = fresh_drop(then_active, el.bind)
+        }
+      }
+      if c2 = st.cond {
+        checker_self.prune_non_fresh_expr(c2, fresh, then_active)
+      }
+      if st.bind.size > 0 {
+        then_active = fresh_drop(then_active, st.bind)
+      }
+      checker_self.prune_non_fresh_stmts(st.then_body, fresh, then_active)
+      else_active = fresh_drop(active, st.else_bind)
+      checker_self.prune_non_fresh_stmts(st.else_body, fresh, else_active)
+      continue
+    }
     if st.kind == st_assign {
-      if t = st.target, v = st.value, t.kind == ex_name && fresh.has(t.ident) {
-        if !checker_self.guard_fresh_with(v, fresh) {
+      if t = st.target, v = st.value, t.kind == ex_name && !t.implicit_field && active.has(t.ident) {
+        if (st.op != 0 && st.op != tk_eq) || !checker_self.guard_fresh_with(v, active) {
           fresh.delete(t.ident)
+          active.delete(t.ident)
         }
       }
     }
-    checker_self.prune_non_fresh(st.pre, fresh)
-    checker_self.prune_non_fresh(st.then_body, fresh)
-    checker_self.prune_non_fresh(st.else_body, fresh)
-    checker_self.prune_non_fresh(st.body, fresh)
+    for x in [st.expr, st.cond, st.target, st.value] {
+      if e = x {
+        checker_self.prune_non_fresh_expr(e, fresh, active)
+      }
+    }
+    checker_self.prune_non_fresh_stmts(st.pre, fresh, active)
+    checker_self.prune_non_fresh_stmts(st.then_body, fresh, active)
+    checker_self.prune_non_fresh_stmts(st.else_body, fresh, active)
+    checker_self.prune_non_fresh_stmts(st.body, fresh, active)
+  }
+}
+
+fn (checker_self: Checker) prune_non_fresh_expr(e: Expr, fresh: Set(String), active: Set(String)) {
+  if b = e.block {
+    checker_self.prune_non_fresh_stmts(b.body, fresh, fresh_drop_all(active, b.params))
+  }
+  for cs in e.cases {
+    checker_self.prune_non_fresh_stmts(cs.body, fresh, fresh_drop_case(active, cs))
+  }
+  else_active = if expr_is_else_guard(e) { fresh_drop(active, e.ident) } else { active }
+  checker_self.prune_non_fresh_stmts(e.else_body, fresh, else_active)
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+    if y = x {
+      checker_self.prune_non_fresh_expr(y, fresh, active)
+    }
+  }
+  for list in [e.args, e.elems, e.field_exprs] {
+    for a in list {
+      checker_self.prune_non_fresh_expr(a, fresh, active)
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.prune_non_fresh_expr(pe, fresh, active)
+    }
   }
 }
 
@@ -1186,12 +1317,13 @@ pub fn (checker_self: Checker) with_exit_ok(e: Expr, fresh: Set(String)): Bool {
   }
   if e.kind == ex_switch && e.op != tk_return {
     for c in e.cases {
-      if !checker_self.with_tail_ok(c.body, fresh) {
+      if !checker_self.with_tail_ok(c.body, fresh_drop_case(fresh, c)) {
         return false
       }
     }
     if e.has_else {
-      return checker_self.with_tail_ok(e.else_body, fresh)
+      else_fresh = if expr_is_else_guard(e) { fresh_drop(fresh, e.ident) } else { fresh }
+      return checker_self.with_tail_ok(e.else_body, else_fresh)
     }
     return true
   }
@@ -1210,7 +1342,17 @@ pub fn (checker_self: Checker) with_tail_ok(body: Array(Stmt), fresh: Set(String
     return true
   }
   if st.kind == st_if {
-    return checker_self.with_tail_ok(st.then_body, fresh) && checker_self.with_tail_ok(st.else_body, fresh)
+    then_fresh = fresh
+    for el in st.pre {
+      if el.bind.size > 0 {
+        then_fresh = fresh_drop(then_fresh, el.bind)
+      }
+    }
+    if st.bind.size > 0 {
+      then_fresh = fresh_drop(then_fresh, st.bind)
+    }
+    else_fresh = fresh_drop(fresh, st.else_bind)
+    return checker_self.with_tail_ok(st.then_body, then_fresh) && checker_self.with_tail_ok(st.else_body, else_fresh)
   }
   checker_self.with_returns_ok(body, fresh)
 }
@@ -1219,6 +1361,35 @@ pub fn (checker_self: Checker) with_tail_ok(body: Array(Stmt), fresh: Set(String
 // inside it) gives a plain value, a clone, or a fresh object.
 pub fn (checker_self: Checker) with_returns_ok(body: Array(Stmt), fresh: Set(String)): Bool {
   for st in body {
+    if st.kind == st_if {
+      then_fresh = fresh
+      for el in st.pre {
+        if c = el.cond {
+          if !checker_self.with_returns_expr(c, then_fresh) {
+            return false
+          }
+        }
+        if el.bind.size > 0 {
+          then_fresh = fresh_drop(then_fresh, el.bind)
+        }
+      }
+      if c2 = st.cond {
+        if !checker_self.with_returns_expr(c2, then_fresh) {
+          return false
+        }
+      }
+      if st.bind.size > 0 {
+        then_fresh = fresh_drop(then_fresh, st.bind)
+      }
+      if !checker_self.with_returns_ok(st.then_body, then_fresh) {
+        return false
+      }
+      else_fresh = fresh_drop(fresh, st.else_bind)
+      if !checker_self.with_returns_ok(st.else_body, else_fresh) {
+        return false
+      }
+      continue
+    }
     if st.kind == st_return {
       if e = st.expr {
         if !checker_self.with_exit_ok(e, fresh) {
@@ -1243,16 +1414,17 @@ pub fn (checker_self: Checker) with_returns_expr(e: Expr, fresh: Set(String)): B
     return true
   }
   if b = e.block {
-    if !checker_self.with_returns_ok(b.body, fresh) {
+    if !checker_self.with_returns_ok(b.body, fresh_drop_all(fresh, b.params)) {
       return false
     }
   }
   for cs in e.cases {
-    if !checker_self.with_returns_ok(cs.body, fresh) {
+    if !checker_self.with_returns_ok(cs.body, fresh_drop_case(fresh, cs)) {
       return false
     }
   }
-  if !checker_self.with_returns_ok(e.else_body, fresh) {
+  else_fresh = if expr_is_else_guard(e) { fresh_drop(fresh, e.ident) } else { fresh }
+  if !checker_self.with_returns_ok(e.else_body, else_fresh) {
     return false
   }
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {

@@ -855,6 +855,12 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
 }
 
 pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty), loc: Location): FuncSig? {
+  for t in subst {
+    if t.is_hasher() {
+      checker_self.fail(loc, hasher_held_text("a type argument"))
+      return nil
+    }
+  }
   if !checker_self.bounds_hold(sig.node, subst, loc) {
     return nil
   }
@@ -936,6 +942,11 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   if t = inst.return_type {
     ret = checker_self.resolver.resolve(t)
     checker_self.pull_resolve()
+    if ret.is_hasher() {
+      checker_self.fail(loc, hasher_held_text("a function's result"))
+      checker_self.resolver.scope_mod = saved_scope
+      return nil
+    }
   }
   if recv = inst.receiver {
     checker_self.resolver.clear_tparams()

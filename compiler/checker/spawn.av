@@ -3472,11 +3472,40 @@ pub fn (checker_self: Checker) scan_pending_if_head(stmt: Stmt) {
   checker_self.scan_pending_pre_and_cond(stmt, true)
 }
 
-pub fn (checker_self: Checker) register_spawn_pending_expr(e: Expr, handle: String) {
+fn shadow_list_has(names: Array(String), name: String): Bool {
+  if name.size == 0 || name == "_" {
+    return false
+  }
+  for n in names {
+    if n == name {
+      return true
+    }
+  }
+  false
+}
+
+fn shadow_list_extend(base: Array(String), extra: Array(String)): Array(String) {
+  if extra.size == 0 {
+    return base
+  }
+  out: Array(String) = []
+  for n in base {
+    out.push(n)
+  }
+  for n in extra {
+    if n.size > 0 && n != "_" {
+      out.push(n)
+    }
+  }
+  out
+}
+
+fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: String, shadowed: Array(String)) {
   if e.kind == ex_call && e.callee == "spawn" {
+    eff_handle = if shadow_list_has(shadowed, handle) { "" } else { handle }
     for i, cap_name in e.cap_names {
       if checker_self.ty_needs_share_freeze(e.cap_tys[i]) {
-        checker_self.pending_handles.push(handle)
+        checker_self.pending_handles.push(eff_handle)
         checker_self.pending_arrays.push(cap_name)
       }
     }
@@ -3486,78 +3515,98 @@ pub fn (checker_self: Checker) register_spawn_pending_expr(e: Expr, handle: Stri
     return
   }
   if inner = e.inner {
-    checker_self.register_spawn_pending_expr(inner, "")
+    checker_self.register_spawn_pending_expr_scoped(inner, "", shadowed)
   }
   if l = e.left {
-    checker_self.register_spawn_pending_expr(l, "")
+    checker_self.register_spawn_pending_expr_scoped(l, "", shadowed)
   }
   if r = e.right {
-    checker_self.register_spawn_pending_expr(r, "")
+    checker_self.register_spawn_pending_expr_scoped(r, "", shadowed)
   }
   if obj = e.object {
-    checker_self.register_spawn_pending_expr(obj, "")
+    checker_self.register_spawn_pending_expr_scoped(obj, "", shadowed)
   }
   if recv = e.receiver {
-    checker_self.register_spawn_pending_expr(recv, "")
+    checker_self.register_spawn_pending_expr_scoped(recv, "", shadowed)
   }
   for arg in e.args {
-    checker_self.register_spawn_pending_expr(arg, "")
+    checker_self.register_spawn_pending_expr_scoped(arg, "", shadowed)
   }
   for elem in e.elems {
-    checker_self.register_spawn_pending_expr(elem, "")
+    checker_self.register_spawn_pending_expr_scoped(elem, "", shadowed)
   }
   for fe in e.field_exprs {
-    checker_self.register_spawn_pending_expr(fe, "")
+    checker_self.register_spawn_pending_expr_scoped(fe, "", shadowed)
   }
   if sz = e.size_expr {
-    checker_self.register_spawn_pending_expr(sz, "")
+    checker_self.register_spawn_pending_expr_scoped(sz, "", shadowed)
   }
   if sl = e.splice {
-    checker_self.register_spawn_pending_expr(sl, "")
+    checker_self.register_spawn_pending_expr_scoped(sl, "", shadowed)
   }
   if c = e.cond {
-    checker_self.register_spawn_pending_expr(c, "")
+    checker_self.register_spawn_pending_expr_scoped(c, "", shadowed)
   }
   for part in e.parts {
     if inner = part.expr {
-      checker_self.register_spawn_pending_expr(inner, "")
+      checker_self.register_spawn_pending_expr_scoped(inner, "", shadowed)
     }
   }
   if b = e.block {
+    block_shadowed = shadow_list_extend(shadowed, b.params)
     for st in b.body {
-      checker_self.register_spawn_pending(st)
+      checker_self.register_spawn_pending_scoped(st, block_shadowed)
     }
   }
   for c in e.cases {
+    case_shadowed = shadow_list_extend(shadowed, case_label_binds(c))
     for st in c.body {
-      checker_self.register_spawn_pending(st)
+      checker_self.register_spawn_pending_scoped(st, case_shadowed)
     }
   }
-  for st in e.else_body {
-    checker_self.register_spawn_pending(st)
+  if e.else_body.size > 0 {
+    else_shadowed = if e.cases.size == 0 && e.ident.size > 0 && e.ident != "_" {
+      shadow_list_extend(shadowed, [e.ident])
+    } else {
+      shadowed
+    }
+    for st in e.else_body {
+      checker_self.register_spawn_pending_scoped(st, else_shadowed)
+    }
   }
 }
 
-pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
+fn (checker_self: Checker) register_spawn_pending_scoped(stmt: Stmt, shadowed: Array(String)) {
   for pre in stmt.pre {
-    checker_self.register_spawn_pending(pre)
+    checker_self.register_spawn_pending_scoped(pre, shadowed)
   }
   if stmt.kind == st_assign {
     if t = stmt.target {
-      checker_self.register_spawn_pending_expr(t, "")
+      checker_self.register_spawn_pending_expr_scoped(t, "", shadowed)
     }
     if v = stmt.value {
       handle = if t = stmt.target, t.kind == ex_name { t.ident } else { "" }
-      checker_self.register_spawn_pending_expr(v, handle)
+      if shadow_list_has(shadowed, handle) {
+        handle = ""
+      }
+      checker_self.register_spawn_pending_expr_scoped(v, handle, shadowed)
     }
     return
   }
   if e = stmt.expr {
-    checker_self.register_spawn_pending_expr(e, "")
+    checker_self.register_spawn_pending_expr_scoped(e, "", shadowed)
   }
   if c = stmt.cond {
-    checker_self.register_spawn_pending_expr(c, "")
+    checker_self.register_spawn_pending_expr_scoped(c, "", shadowed)
   }
+}
+
+pub fn (checker_self: Checker) register_spawn_pending_expr(e: Expr, handle: String) {
+  checker_self.register_spawn_pending_expr_scoped(e, handle, [])
+}
+
+pub fn (checker_self: Checker) register_spawn_pending(stmt: Stmt) {
+  checker_self.register_spawn_pending_scoped(stmt, [])
 }
 
 pub fn (checker_self: Checker) note_spawn_capture(expr: Expr, node: Expr, seen: Hash(String, Int)) {

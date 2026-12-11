@@ -1526,6 +1526,10 @@ pub fn (checker_self: Checker) fun_struct_c_ok(ty: Ty, loc: Location, seen: Set(
 }
 
 pub fn (checker_self: Checker) fun_union_ok(ty: Ty, loc: Location): Bool {
+  if ty.is_hasher() {
+    checker_self.fail(loc, hasher_held_text("a fun signature"))
+    return false
+  }
   if ty.is_adt() {
     checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: an enum with payloads cannot cross a C fun boundary")
     return false

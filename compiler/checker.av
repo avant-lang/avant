@@ -4170,6 +4170,10 @@ pub class Checker {
     if !forced {
       elem_ty = check_expr(expr.elems[0])
       self.register_spawn_pending_expr(expr.elems[0], "")
+      if elem_ty.is_hasher() {
+        fail(expr.elems[0].loc, hasher_held_text("an Array"))
+        return t_int()
+      }
       from = 1
     }
     for i in from..expr.elems.size {
@@ -7528,7 +7532,7 @@ pub class Checker {
     if branch_tys.size == 0 {
       return t_void()
     }
-    if joined = nil_join(branch_tys) {
+    if joined = nil_join(branch_tys, expr.loc) {
       return joined
     }
     result = branch_tys[0]
@@ -7938,9 +7942,13 @@ pub class Checker {
   pub fn check_switch_stmts_arm(arm: SwitchCase, disc: Ty) {
     self.push_scope()
     bind_switch_arm(arm, disc)
-    masked = self.pending_mask_names(switch_arm_binds(arm))
+    arm_binds = switch_arm_binds(arm)
+    masked = self.pending_mask_names(arm_binds)
     for stmt in arm.body {
       check_block_stmt(stmt, self.return_type, false)
+    }
+    for bn in arm_binds {
+      self.pending_detach(bn)
     }
     self.pending_unmask_names(masked)
     self.pop_scope()
@@ -7954,7 +7962,8 @@ pub class Checker {
       self.pop_scope()
       return t_void()
     }
-    masked = self.pending_mask_names(switch_arm_binds(arm))
+    arm_binds = switch_arm_binds(arm)
+    masked = self.pending_mask_names(arm_binds)
     for i, stmt in body {
       if i == body.size - 1 {
         if stmt.kind == st_expr && !ast_stmt_exits(stmt) {
@@ -7968,17 +7977,26 @@ pub class Checker {
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
             self.register_spawn_pending_expr(e, "")
+            for bn in arm_binds {
+              self.pending_detach(bn)
+            }
             self.pending_unmask_names(masked)
             self.pop_scope()
             return ty
           }
         }
         check_block_stmt(stmt, self.return_type, false)
+        for bn in arm_binds {
+          self.pending_detach(bn)
+        }
         self.pending_unmask_names(masked)
         self.pop_scope()
         return t_void()
       }
       check_block_stmt(stmt, self.return_type, false)
+    }
+    for bn in arm_binds {
+      self.pending_detach(bn)
     }
     self.pending_unmask_names(masked)
     self.pop_scope()
@@ -8550,7 +8568,7 @@ pub class Checker {
       }
       return want
     }
-    if joined = nil_join(tys) {
+    if joined = nil_join(tys, stmt.loc) {
       return joined
     }
     result = tys[0]
@@ -8565,7 +8583,7 @@ pub class Checker {
   // Branches where some give nil and the others one type T (or T?), with
   // no declared type to take: together they are T?, as a declared T?
   // would make them. nil when the branches are not of that shape.
-  pub fn nil_join(tys: Array(Ty)): Ty? {
+  pub fn nil_join(tys: Array(Ty), loc: Location): Ty? {
     has_nil = false
     other: Ty? = nil
     for t in tys {
@@ -8589,6 +8607,10 @@ pub class Checker {
     }
     if has_nil {
       if o2 = other {
+        if o2.is_hasher() {
+          fail(loc, hasher_held_text("an optional"))
+          return t_int()
+        }
         return ty_nilable(o2)
       }
     }

@@ -763,6 +763,10 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
       if checker_self.ann_present(ann) {
         pty = checker_self.resolve_value_in_module(ann)
         checker_self.pull_resolve()
+        if pty.is_hasher() {
+          checker_self.fail(ann.loc, hasher_held_text("a function type"))
+          return checker_self.t_int()
+        }
         params.push(pty)
       } else {
         checker_self.fail(expr.loc, "lambda parameter needs a type")
@@ -890,6 +894,12 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
         if checker_self.ann_present(ann) {
           got = checker_self.resolve_value_in_module(ann)
           checker_self.pull_resolve()
+          if got.is_hasher() {
+            checker_self.fail(ann.loc, hasher_held_text("a function type"))
+            checker_self.loop_depth = saved_loops
+            checker_self.pop_lambda()
+            return checker_self.t_int()
+          }
           if !got.same_as(pty) {
             checker_self.fail(b.loc, "lambda parameter ${checker_self.arg_is_text(got, pty)}")
           }
@@ -1039,6 +1049,10 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       // result or an error first; a result left a type variable here
       // would reach the lowering as one.
       checker_self.fail(expr.loc, "cannot infer type argument")
+      result_ret = checker_self.t_void()
+    }
+    if result_ret.is_hasher() {
+      checker_self.fail(expr.loc, hasher_held_text("a function's result"))
       result_ret = checker_self.t_void()
     }
     ps: Array(Ty) = []
@@ -1403,7 +1417,7 @@ pub fn (checker_self: Checker) iface_args_of(idef: InterfaceDef, tn: TypeName): 
   }
   args: Array(Ty) = []
   for arg in tn.args {
-    args.push(checker_self.resolve_value_in_module(arg))
+    args.push(checker_self.resolver.no_hasher(checker_self.resolve_value_in_module(arg), arg, "a type argument"))
     checker_self.pull_resolve()
     if checker_self.has_err() {
       return nil
