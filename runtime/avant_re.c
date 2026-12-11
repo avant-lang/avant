@@ -1395,6 +1395,9 @@ static inline __attribute__((always_inline)) avant_int re_count(void *handle, co
     if (next <= ov[0]) {
       next = ov[0] + 1;
     }
+    if (next <= start) {
+      next = start + 1;
+    }
     start = next;
   }
   if (own) {

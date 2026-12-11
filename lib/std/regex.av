@@ -450,19 +450,27 @@ pub struct Regex {
         }
         case m: Match {
           prev_at = at
-          dst.push_slice(text, last, m.start)
+          if m.start > last {
+            dst.push_slice(text, last, m.start)
+          }
           push_replacement(dst, repl, m)
           if m.end <= m.start {
-            last = m.start
-            if m.start < text.size {
+            if m.start > last {
+              last = m.start
+            }
+            if m.start >= last && m.start < text.size {
               dst.push_slice(text, m.start, m.start + 1)
               last = m.start + 1
               at = m.start + 1
-            } else {
+            } else if m.start >= text.size {
               at = text.size + 1
+            } else {
+              at = prev_at + 1
             }
           } else {
-            last = m.end
+            if m.end > last {
+              last = m.end
+            }
             at = m.end
           }
           if at <= prev_at {
@@ -496,8 +504,14 @@ pub struct Regex {
           if m.end <= m.start {
             at = m.start + 1
           } else {
-            parts.push(text[last..m.start])
-            last = m.end
+            if m.start >= last {
+              parts.push(text[last..m.start])
+            } else {
+              parts.push("")
+            }
+            if m.end > last {
+              last = m.end
+            }
             at = m.end
           }
           if at <= prev_at {
@@ -587,19 +601,27 @@ pub struct Regex {
     while at <= text.size {
       if m = find_as(text, at, 1) {
         prev_at = at
-        dst.push_slice(text, last, m.start)
+        if m.start > last {
+          dst.push_slice(text, last, m.start)
+        }
         push_replacement(dst, repl, m)
         if m.end <= m.start {
-          last = m.start
-          if m.start < text.size {
+          if m.start > last {
+            last = m.start
+          }
+          if m.start >= last && m.start < text.size {
             dst.push_slice(text, m.start, m.start + 1)
             last = m.start + 1
             at = m.start + 1
-          } else {
+          } else if m.start >= text.size {
             at = text.size + 1
+          } else {
+            at = prev_at + 1
           }
         } else {
-          last = m.end
+          if m.end > last {
+            last = m.end
+          }
           at = m.end
         }
         if at <= prev_at {
@@ -629,8 +651,14 @@ pub struct Regex {
         if m.end <= m.start {
           at = m.start + 1
         } else {
-          parts.push(text[last..m.start])
-          last = m.end
+          if m.start >= last {
+            parts.push(text[last..m.start])
+          } else {
+            parts.push("")
+          }
+          if m.end > last {
+            last = m.end
+          }
           at = m.end
         }
         if at <= prev_at {

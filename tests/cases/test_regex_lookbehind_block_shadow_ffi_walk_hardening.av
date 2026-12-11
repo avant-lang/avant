@@ -1,0 +1,172 @@
+// Regression tests covering lookbehind subroutine \K progress and slice-bounds
+// safety in std.regex (count, try_count, replace, replace_into, try_replace,
+// try_replace_into, split, try_split), inlined block parameters shadowing outer
+// __avant_* locals, reserved __avant_* and __consts lib fun declarations, and
+// for-in array walk-mark lowering when a module registers gc.finalize.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Regex count with \K inside a lookbehind subroutine terminates without looping forever.
+  t.test("regex-lookbehind-k-count-terminates", () {
+    p = "${dir}/re_lb_count.av"
+    bin = "${dir}/re_lb_count"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  if re = regex.Regex.compile(\"(?(DEFINE)(\\\\K))(?<=(?1)a)\") {\n    n = re.count(\"aa\")\n    re.close()\n    puts(n)\n  } else _ {\n    panic(\"compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_lb_count compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to compile re_lb_count")
+    }
+    if run_res = process.output("timeout", ["3", bin]) {
+      t.check(run_res.status != 124, "regex.count terminates without timeout")
+      t.check(run_res.status == 0 || run_res.stderr.contains("PCRE2 error -75"), "regex.count exits cleanly or reports PCRE2 error -75: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run re_lb_count")
+    }
+    nil
+  })
+
+  // 1b. Regex try_count with \K inside a lookbehind subroutine terminates without looping forever.
+  t.test("regex-lookbehind-k-try-count-terminates", () {
+    p = "${dir}/re_lb_try_count.av"
+    bin = "${dir}/re_lb_try_count"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  if re = regex.Regex.compile(\"(?(DEFINE)(\\\\K))(?<=(?1)a)\") {\n    switch re.try_count(\"aa\") {\n      case n: Int { puts(\"ok:\${n}\") }\n      case e: regex.RegexError { puts(\"err:\${e.message}\") }\n    }\n    re.close()\n  } else _ {\n    panic(\"compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_lb_try_count compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to compile re_lb_try_count")
+    }
+    if run_res = process.output("timeout", ["3", bin]) {
+      t.check_eq(run_res.status, 0, "regex.try_count terminates without timeout or trap: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run re_lb_try_count")
+    }
+    nil
+  })
+
+  // 1c. Regex try_replace, try_replace_into, and try_split with \K lookbehind subroutine never trap.
+  t.test("regex-lookbehind-k-try-replace-and-try-split-no-trap", () {
+    p = "${dir}/re_lb_try_ops.av"
+    bin = "${dir}/re_lb_try_ops"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  if re = regex.Regex.compile(\"(?(DEFINE)(\\\\K))(?<=(?1)a)\") {\n    switch re.try_replace(\"aa\", \"X\") {\n      case String { }\n      case regex.RegexError { }\n    }\n    b = Buf.new()\n    switch re.try_replace_into(b, \"aa\", \"X\") {\n      case regex.RegexError { }\n      else { }\n    }\n    switch re.try_split(\"aa\") {\n      case Array(String) { }\n      case regex.RegexError { }\n    }\n    re.close()\n    puts(\"ok\")\n  } else _ {\n    panic(\"compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_lb_try_ops compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to compile re_lb_try_ops")
+    }
+    if run_res = process.output("timeout", ["3", bin]) {
+      t.check_eq(run_res.status, 0, "regex try_replace/try_replace_into/try_split succeed without trap: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "ok", "regex try_ops prints ok")
+    } else _ {
+      t.fail("failed to run re_lb_try_ops")
+    }
+    nil
+  })
+
+  // 1d. Regex replace, replace_into, and split with \K lookbehind subroutine never hit a slice-bounds trap.
+  t.test("regex-lookbehind-k-replace-and-split-no-slice-trap", () {
+    p_rep = "${dir}/re_lb_replace.av"
+    bin_rep = "${dir}/re_lb_replace"
+    _ = fs.write(p_rep, "import std.regex\n\nfn main {\n  if re = regex.Regex.compile(\"(?(DEFINE)(\\\\K))(?<=(?1)a)\") {\n    _ = re.replace(\"aa\", \"X\")\n    b = Buf.new()\n    re.replace_into(b, \"aa\", \"X\")\n    re.close()\n    puts(\"ok\")\n  } else _ {\n    panic(\"compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p_rep, bin_rep, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_lb_replace compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to compile re_lb_replace")
+    }
+    if run_res = process.output("timeout", ["3", bin_rep]) {
+      t.check(run_res.status != 124, "regex.replace terminates without timeout")
+      t.check(run_res.status == 0 || run_res.stderr.contains("PCRE2 error -75"), "regex.replace exits cleanly or reports PCRE2 error -75: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run re_lb_replace")
+    }
+
+    p_spl = "${dir}/re_lb_split.av"
+    bin_spl = "${dir}/re_lb_split"
+    _ = fs.write(p_spl, "import std.regex\n\nfn main {\n  if re = regex.Regex.compile(\"(?(DEFINE)(\\\\K))(?<=(?1)a)\") {\n    _ = re.split(\"aa\")\n    re.close()\n    puts(\"ok\")\n  } else _ {\n    panic(\"compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p_spl, bin_spl, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_lb_split compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to compile re_lb_split")
+    }
+    if run_res = process.output("timeout", ["3", bin_spl]) {
+      t.check(run_res.status != 124, "regex.split terminates without timeout")
+      t.check(run_res.status == 0 || run_res.stderr.contains("PCRE2 error -75"), "regex.split exits cleanly or reports PCRE2 error -75: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run re_lb_split")
+    }
+    nil
+  })
+
+  // 1e. Positive control: normal regex count, replace, replace_into, and split behave as expected.
+  t.test("regex-normal-count-replace-split-control", () {
+    p = "${dir}/re_normal_ctrl.av"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  if re = regex.Regex.compile(\",\") {\n    c1 = re.count(\"a,b,c\")\n    c2 = if n = re.try_count(\"a,b,c\") { n } else _ { -1 }\n    r1 = re.replace(\"a,b,c\", \";\")\n    r2 = if s = re.try_replace(\"a,b,c\", \";\") { s } else _ { \"\" }\n    b = Buf.new()\n    re.replace_into(b, \"a,b,c\", \"|\")\n    s1 = re.split(\"a,b,c\")\n    s2 = if xs = re.try_split(\"a,b,c\") { xs.size } else _ { -1 }\n    re.close()\n    puts(\"\${c1}:\${c2}:\${r1}:\${r2}:\${b.to_s()}:\${s1.size}:\${s2}\")\n  } else _ {\n    panic(\"compile failed\")\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "normal regex control compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "2:2:a;b;c:a;b;c:a|b|c:3:3", "normal regex control produces expected output")
+    } else _ {
+      t.fail("failed to run re_normal_ctrl")
+    }
+    nil
+  })
+
+  // 2. Inlined block parameter named __avant_x shadows outer __avant_x without clobbering it.
+  t.test("inlined-block-param-avant-prefix-shadows-outer", () {
+    p = "${dir}/block_param_avant_shadow.av"
+    _ = fs.write(p, "fn main {\n  __avant_x = 10\n  xs = [1, 2, 3]\n  xs.each (__avant_x) {\n    _ = __avant_x\n  }\n  puts(__avant_x)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "block param __avant_x shadow compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10", "outer __avant_x remains 10 after inlined block shadowing")
+    } else _ {
+      t.fail("failed to run block_param_avant_shadow")
+    }
+    nil
+  })
+
+  // 3a. Reserved __avant_* lib fun declarations are rejected.
+  t.test("reserved-avant-prefix-lib-fun-rejected", () {
+    p = "${dir}/reserved_lib_fun_avant.av"
+    _ = fs.write(p, "lib Bad {\n  fun __avant_custom_ffi(x: Int): Int\n}\n\nfn main {\n  _ = Bad.__avant_custom_ffi(1)\n}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    p2 = "${dir}/reserved_lib_fun_avant_rt.av"
+    _ = fs.write(p2, "lib BadRt {\n  fun __avant_frame_push(x: Int): Int\n}\n\nfn main {\n  _ = BadRt.__avant_frame_push(1)\n}\n")
+    t.rejects(p2, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 3b. Reserved __consts lib fun declaration is rejected.
+  t.test("reserved-consts-lib-fun-rejected", () {
+    p = "${dir}/reserved_lib_fun_consts.av"
+    _ = fs.write(p, "lib Bad2 {\n  fun __consts\n}\n\nfn main {\n  Bad2.__consts()\n}\n")
+    t.rejects(p, "the name __consts is reserved for the compiler")
+    nil
+  })
+
+  // 4. for-in array walk in a module with gc.finalize emits a normal (non-proven) walk mark.
+  t.test("for-in-walk-mark-with-gc-finalize-not-marked-proven", () {
+    p = "${dir}/for_walk_with_finalizer.av"
+    _ = fs.write(p, "import std.gc\n\nclass Tok {\n  pub id: Int = 0\n}\n\nfn arm {\n  tok = Tok.new()\n  gc.finalize(tok, () { })\n}\n\nfn main {\n  arm()\n  arr = [1, 2, 3, 4]\n  sum = 0\n  for x in arr {\n    tok = Tok.new()\n    sum += tok.id + x\n  }\n  puts(sum)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p]) {
+      t.check_eq(dump_res.status, 0, "dump for_walk_with_finalizer succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_array_walk_begin"), "for-in walk in finalizer module keeps walk mark")
+      t.check(!dump_res.stdout.contains("a defect of the compiler"), "for-in walk mark in finalizer module is not tagged as a compiler defect")
+    } else _ {
+      t.fail("failed to dump for_walk_with_finalizer")
+    }
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "for_walk_with_finalizer runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10", "for_walk_with_finalizer prints 10")
+    } else _ {
+      t.fail("failed to run for_walk_with_finalizer")
+    }
+    nil
+  })
+
+  t.finish()
+}
