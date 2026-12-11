@@ -212,6 +212,7 @@ static AvantWsConn *ws_record_take(void) {
   ws->frag_len = 0;
   ws->frag_cap = 0;
   ws->frag_opcode = -1;
+  ws->frag_frames = 0;
   ws->out_head = NULL;
   ws->out_tail = NULL;
   ws->out_bytes = 0;
@@ -260,6 +261,7 @@ static void ws_record_release(AvantWsConn *ws) {
   ws->frag = NULL;
   ws->frag_len = 0;
   ws->frag_cap = 0;
+  ws->frag_frames = 0;
   free(ws->path);
   ws->path = NULL;
   ws_set_dead(ws);
@@ -1162,6 +1164,10 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       size_t msg_len = payload_len;
       int msg_opcode = opcode;
       if (opcode == 0) {
+        if (++ws->frag_frames > 1024u) {
+          ws_fail(ws, 1009);
+          break;
+        }
         if (ws->frag_len + payload_len > ws->frag_cap) {
           size_t want = ws->frag_cap ? ws->frag_cap * 2 : 1024;
           char *next;
@@ -1194,6 +1200,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
         ws->frag_len = 0;
         ws->frag_cap = 0;
         ws->frag_opcode = -1;
+        ws->frag_frames = 0;
       }
     } else {
       /* First fragment of a fragmented message. */
@@ -1209,6 +1216,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       }
       ws->frag_len = payload_len;
       ws->frag_opcode = opcode;
+      ws->frag_frames = 1;
     }
     off += frame_len;
   }

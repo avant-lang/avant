@@ -3803,7 +3803,7 @@ pub class Checker {
         return check_type_call(expr, ty)
       }
       if obj.kind == ex_name && obj.type_args.size > 0 {
-        if is_generic_template_in(obj.ident, obj.mod_name) {
+        if (obj.mod_name.size > 0 || !root_is_value(obj.ident)) && is_generic_template_in(obj.ident, obj.mod_name) {
           take_type_app(obj)
         } else {
           call = type_app_as_call(obj)
@@ -7192,10 +7192,10 @@ pub class Checker {
       expr.receiver = nil
       return check_call(expr, has_want, want)
     }
-    if recv.kind == ex_name {
+    if recv.kind == ex_name && (recv.mod_name.size > 0 || !root_is_value(recv.ident)) {
       cdef = find_class_template(recv.ident, recv.mod_name)
       cdef_pinned = pinned
-      if cdef.is_nil() && (recv.mod_name.size > 0 || !root_is_value(recv.ident)) {
+      if cdef.is_nil() {
         if g = resolve_generic_alias(recv.ident, recv.mod_name, recv.loc) {
           cdef = find_class_template(g.name, g.mod_name)
           if cdef.is_some() {
@@ -7350,20 +7350,69 @@ pub class Checker {
     }
     if ty.is_class() {
       shown = ty.show()
-      has_init = false
+      init_sigs: Array(FuncSig) = []
       for mi in method_indices_named("initialize") {
         if self.methods[mi].is_method_of(ty) {
-          has_init = true
+          init_sigs.push(self.methods[mi])
         }
       }
+      has_init = init_sigs.size > 0
       if has_init {
         arg_tys: Array(Ty) = []
+        used_deferred = false
         if has_pre {
           arg_tys.concat(pre)
         } else {
-          for arg in expr.args {
-            arg_tys.push(check_call_arg(arg))
+          init_sig: FuncSig? = nil
+          if init_sigs.size == 1 {
+            init_sig = init_sigs[0]
+          } else if self.expr_has_deferred(expr) {
+            matched: Array(FuncSig) = []
+            for csig in init_sigs {
+              if arity_ok(csig.node, expr.args.size) {
+                ok = true
+                for ci, carg in expr.args {
+                  if self.arg_is_deferred(carg) {
+                    if ci < csig.params.size {
+                      cpty = csig.params[ci]
+                      if !(cpty.is_fn() || (cpty.is_nilable() && ty_without_nil(cpty).is_fn())) {
+                        ok = false
+                        break
+                      }
+                    } else {
+                      ok = false
+                      break
+                    }
+                  }
+                }
+                if ok {
+                  matched.push(csig)
+                }
+              }
+            }
+            if matched.size == 1 {
+              init_sig = matched[0]
+            }
           }
+          for i, arg in expr.args {
+            checked = false
+            if isig = init_sig, i < isig.params.size && self.arg_is_deferred(arg) {
+              pty = isig.params[i]
+              if pty.is_fn() || (pty.is_nilable() && ty_without_nil(pty).is_fn()) {
+                want_fn = if pty.is_fn() { pty } else { ty_without_nil(pty) }
+                arg_tys.push(self.check_fn_arg(arg, want_fn))
+                self.register_spawn_pending_expr(arg, "")
+                checked = true
+                used_deferred = true
+              }
+            }
+            if !checked {
+              arg_tys.push(check_call_arg(arg))
+            }
+          }
+        }
+        if used_deferred && self.has_err() {
+          return t_int()
         }
         none: Ty? = nil
         self.ctx.in_new = true
@@ -7707,6 +7756,9 @@ pub class Checker {
       return false
     }
     if recv.mod_name.size == 0 {
+      if root_is_value(recv.ident) {
+        return false
+      }
       if clash_unqualified(recv.ident, self.current_module) {
         return false
       }
@@ -7815,7 +7867,7 @@ pub class Checker {
     if expand_generic_alias_recv(recv) {
       recv_pinned = true
     }
-    if recv.kind == ex_name && recv.type_args.size > 0 && recv.mod_name.size == 0 {
+    if recv.kind == ex_name && recv.type_args.size > 0 && recv.mod_name.size == 0 && !root_is_value(recv.ident) {
       // A std module's generic type named bare (`Mutex(Int).new`): the
       // program's own or an import's is meant, else the qualified
       // spelling is asked for (`sync.Mutex(Int).new`).
@@ -7834,7 +7886,7 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name && recv.type_args.size > 0 {
-      if is_generic_template_in(recv.ident, recv.mod_name) {
+      if (recv.mod_name.size > 0 || !root_is_value(recv.ident)) && is_generic_template_in(recv.ident, recv.mod_name) {
         take_type_app(recv)
         if expr.callee == "new" || (expr.callee == "from_ptr" && recv.ident == "Callback") {
         } else {
@@ -9195,7 +9247,7 @@ pub class Checker {
       return t_int()
     }
     tail = block.body[block.body.size - 1]
-    if tail.kind == st_if && (tail.has_else || tail.else_body.size > 0) {
+    if tail.kind == st_if && (tail.has_else || tail.else_body.size > 0) && !self.block_leaves(block.body) {
       ife = Expr.new(ex_switch, tail.loc)
       ife.op = tk_if
       ife.has_else = true
@@ -9249,7 +9301,7 @@ pub class Checker {
             return self.return_type
           }
         }
-        if stmt.kind == st_hold || stmt.kind == st_pin {
+        if stmt.kind == st_hold || stmt.kind == st_pin || (stmt.kind == st_if && self.block_leaves(block.body)) {
           check_block_stmt(stmt, self.return_type, false)
           if self.block_leaves(block.body) {
             rescan_defers_exit(d0)

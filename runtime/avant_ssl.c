@@ -385,7 +385,11 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     set_err_openssl("SSL_CTX_new failed");
     return -1;
   }
-  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
+    set_err_openssl("SSL_CTX_set_min_proto_version failed");
+    SSL_CTX_free(ctx);
+    return -1;
+  }
   SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
   if (!insecure) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
@@ -422,7 +426,12 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     struct in6_addr v6;
     int is_ip = (inet_pton(AF_INET, host, &v4) == 1) || (inet_pton(AF_INET6, host, &v6) == 1);
     if (!is_ip) {
-      SSL_set_tlsext_host_name(ssl, host);
+      if (SSL_set_tlsext_host_name(ssl, host) != 1) {
+        set_err_openssl("SSL_set_tlsext_host_name failed");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return -1;
+      }
     }
     if (!insecure) {
       int ok = is_ip
@@ -436,7 +445,12 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
       }
     }
   }
-  SSL_set_fd(ssl, c->fd);
+  if (SSL_set_fd(ssl, c->fd) != 1) {
+    set_err_openssl("SSL_set_fd failed");
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return -1;
+  }
   int64_t hs_timeout_ms = ssl_sock_timeout_ms(c->fd);
   int hs_rc = ssl_handshake_with_deadline(ssl, c->fd, 0, hs_timeout_ms);
   if (hs_rc != 1) {
@@ -470,7 +484,11 @@ void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, co
     set_err_openssl("SSL_CTX_new failed");
     return NULL;
   }
-  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
+    set_err_openssl("SSL_CTX_set_min_proto_version failed");
+    SSL_CTX_free(ctx);
+    return NULL;
+  }
   SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
   if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
     set_err_openssl("failed to load certificate");
@@ -575,7 +593,12 @@ void *avant_ssl_accept(void *listener_ptr) {
     close(cfd);
     return NULL;
   }
-  SSL_set_fd(ssl, cfd);
+  if (SSL_set_fd(ssl, cfd) != 1) {
+    set_err_openssl("SSL_set_fd failed");
+    SSL_free(ssl);
+    close(cfd);
+    return NULL;
+  }
   /* Enforce a single monotonic deadline for the entire TLS handshake. */
   int hs_rc = ssl_handshake_with_deadline(ssl, cfd, 1, 30000);
   if (hs_rc != 1) {
@@ -691,7 +714,11 @@ int32_t avant_ssl_server_starttls(void *conn_ptr, void *listener_ptr) {
     set_err_openssl("SSL_new failed");
     return -1;
   }
-  SSL_set_fd(ssl, c->fd);
+  if (SSL_set_fd(ssl, c->fd) != 1) {
+    set_err_openssl("SSL_set_fd failed");
+    SSL_free(ssl);
+    return -1;
+  }
   int64_t hs_timeout_ms = ssl_sock_timeout_ms(c->fd);
   int hs_rc = ssl_handshake_with_deadline(ssl, c->fd, 1, hs_timeout_ms);
   if (hs_rc != 1) {

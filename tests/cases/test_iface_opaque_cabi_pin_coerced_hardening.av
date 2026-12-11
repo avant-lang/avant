@@ -1,0 +1,176 @@
+// Regression tests covering opaque-call scanning for uninstantiated generic
+// interface default methods and default hooks; C FFI scalar width checking
+// across duplicate lib declarations; leaving pin, gc.hold, and if statements at
+// the tail of value blocks; coerced lowering of leaving Void switch expressions
+// into union targets; and defining helper run() functions alongside main().
+
+import std.fs
+import std.process
+import std.testing
+
+fn mir_main_has_bounds_check(dump: String): Bool {
+  parts = dump.split("\nfn main(")
+  if parts.size < 2 {
+    return false
+  }
+  rest = parts[1]
+  end_parts = rest.split("\n}\n")
+  body = if end_parts.size > 0 {
+    end_parts[0]
+  } else {
+    rest
+  }
+  body.contains("check.bounds")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque call analysis must scan uninstantiated generic interface default
+  // methods and avoid poisoning the opaque-hook cache before later generic
+  // interface default hooks are instantiated.
+  t.test("opaque-scan-generic-interface-default-methods-and-hooks", () {
+    p_default = "${dir}/opaque_iface_default_method.av"
+    _ = fs.write(p_default, "import std.gc\n\ninterface Runner {\n  fn run {\n    gc.collect()\n  }\n}\n\nclass Box(T): Runner {\n  val: T? = nil\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  b = Box(Int).new()\n  b.run()\n}\n")
+    if res = process.output(compiler, ["dump", p_default]) {
+      t.check_eq(res.status, 0, "dump opaque_iface_default_method succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "generic interface default method preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_iface_default_method")
+    }
+
+    p_hook = "${dir}/opaque_iface_default_hook.av"
+    _ = fs.write(p_hook, "import std.gc\n\ninterface Showable {\n  fn to_s: String {\n    gc.collect()\n    \"x\"\n  }\n}\n\nclass Tag(T): Showable {\n  val: T? = nil\n}\n\nfn warm(n: Int): String {\n  \"\${n}\"\n}\n\nfn main {\n  _ = warm(1)\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  tag = Tag(Int).new()\n  _ = \"\${tag}\"\n}\n")
+    if res = process.output(compiler, ["dump", p_hook]) {
+      t.check_eq(res.status, 0, "dump opaque_iface_default_hook succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "generic interface default to_s hook preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_iface_default_hook")
+    }
+    nil
+  })
+
+  // 2. Duplicate C FFI symbol declarations across lib blocks must reject
+  // conflicting scalar widths (direct and callback types) and accept matching
+  // scalar widths.
+  t.test("c-ffi-duplicate-symbol-scalar-width-checking", () {
+    p_scalar = "${dir}/c_ffi_scalar_width_mismatch.av"
+    _ = fs.write(p_scalar, "lib A {\n  fun abs(x: Int8): Float32\n}\n\nlib B {\n  fun abs(x: Int): Float64\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_scalar]) {
+      t.check(res.status > 0 && res.status < 128, "conflicting C FFI scalar widths must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "conflicting C FFI scalar widths produces clean diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check c_ffi_scalar_width_mismatch")
+    }
+
+    p_cb = "${dir}/c_ffi_callback_width_mismatch.av"
+    _ = fs.write(p_cb, "lib A {\n  fun cb(f: fn(Int8): Float32)\n}\n\nlib B {\n  fun cb(f: fn(Int): Float64)\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_cb]) {
+      t.check(res.status > 0 && res.status < 128, "conflicting C FFI callback scalar widths must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "conflicting C FFI callback scalar widths produces clean diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check c_ffi_callback_width_mismatch")
+    }
+
+    p_match = "${dir}/c_ffi_scalar_width_match.av"
+    _ = fs.write(p_match, "lib A {\n  fun abs(x: Int8): Float32\n}\n\nlib B {\n  fun abs(x: Int8): Float32\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_match]) {
+      t.check_eq(res.status, 0, "matching C FFI scalar widths across lib blocks checks cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check c_ffi_scalar_width_match")
+    }
+    nil
+  })
+
+  // 3. Leaving pin, gc.hold, and if statements at the tail of value blocks
+  // must execute properly and verify cleanly under AVANT_VERIFY=1.
+  t.test("leaving-pin-hold-and-if-at-value-block-tail", () {
+    p_pin_ret = "${dir}/tail_pin_return.av"
+    _ = fs.write(p_pin_ret, "fn main {\n  s = \"hello\"\n  xs = Array(String).new(1, (i) {\n    _ = i\n    pin(s) {\n      puts(\"pin-ran\")\n      return \"done\"\n    }\n  })\n  puts(xs[0])\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_pin_ret]) {
+      t.check_eq(res.status, 0, "tail pin with return compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "pin-ran\ndone", "tail pin executes body and returns done")
+    } else _ {
+      t.fail("failed to run tail_pin_return")
+    }
+
+    p_pin_exit = "${dir}/tail_pin_exit.av"
+    _ = fs.write(p_pin_exit, "fn main {\n  s = \"hello\"\n  _ = Array(String).new(1, (i) {\n    _ = i\n    pin(s) {\n      puts(\"pin-exit\")\n      exit(0)\n    }\n  })\n  puts(\"unreachable\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_pin_exit]) {
+      t.check_eq(res.status, 0, "tail pin with exit(0) compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "pin-exit", "tail pin with exit(0) executes body instead of skipping")
+    } else _ {
+      t.fail("failed to run tail_pin_exit")
+    }
+
+    p_any_pin = "${dir}/tail_any_pin_exit.av"
+    _ = fs.write(p_any_pin, "fn main {\n  _ = [\"a\"].any((x) {\n    pin(x) {\n      puts(\"any-pin\")\n      exit(0)\n    }\n  })\n  puts(\"unreachable\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_any_pin]) {
+      t.check_eq(res.status, 0, "Array(String).any with tail pin compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "any-pin", "Array(String).any executes tail pin body")
+    } else _ {
+      t.fail("failed to run tail_any_pin_exit")
+    }
+
+    p_map_hold = "${dir}/tail_map_hold_exit.av"
+    _ = fs.write(p_map_hold, "import std.gc\n\nfn main {\n  _ = [1].map((x): Int {\n    _ = x\n    gc.hold {\n      puts(\"map-hold\")\n      exit(0)\n    }\n  })\n  puts(\"unreachable\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_map_hold]) {
+      t.check_eq(res.status, 0, "Array.map with tail gc.hold compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "map-hold", "Array.map executes tail gc.hold body")
+    } else _ {
+      t.fail("failed to run tail_map_hold_exit")
+    }
+
+    p_tail_if = "${dir}/tail_if_return.av"
+    _ = fs.write(p_tail_if, "fn make(flag: Bool): Array(Int) {\n  Array(Int).new(1, (i) {\n    _ = i\n    if flag {\n      return 1\n    } else {\n      return 2\n    }\n  })\n}\n\nfn main {\n  puts(\"\${make(true)[0]},\${make(false)[0]}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_tail_if]) {
+      t.check_eq(res.status, 0, "Array.new with tail returning if/else compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2", "Array.new with tail returning if/else returns 1,2")
+    } else _ {
+      t.fail("failed to run tail_if_return")
+    }
+    nil
+  })
+
+  // 4. Coerced lowering of a leaving Void switch into a Void | E union target
+  // (assignment, array literal, call argument, and struct field) must verify
+  // and run cleanly under AVANT_VERIFY=1.
+  t.test("coerced-leaving-void-switch-into-union", () {
+    p_coerced = "${dir}/coerced_leaving_switch.av"
+    _ = fs.write(p_coerced, "enum E: Error {\n  bad\n}\n\nstruct Holder {\n  pub v: Void | E\n}\n\nfn take(v: Void | E): Int {\n  switch v {\n    case Void {\n      0\n    }\n    case E {\n      9\n    }\n  }\n}\n\nfn assign_case(flag: Bool): Int {\n  x: Void | E = switch flag {\n    case true {\n      return 1\n    }\n    case false {\n      return 2\n    }\n  }\n  _ = x\n  0\n}\n\nfn array_case(flag: Bool): Int {\n  xs: Array(Void | E) = [switch flag {\n    case true {\n      return 1\n    }\n    case false {\n      return 2\n    }\n  }]\n  xs.size\n}\n\nfn call_case(flag: Bool): Int {\n  take(switch flag {\n    case true {\n      return 3\n    }\n    case false {\n      return 4\n    }\n  })\n}\n\nfn struct_case(flag: Bool): Int {\n  h = Holder { v: switch flag {\n    case true {\n      return 5\n    }\n    case false {\n      return 6\n    }\n  } }\n  take(h.v)\n}\n\nfn main {\n  a = assign_case(true)\n  b = assign_case(false)\n  c = array_case(true)\n  d = array_case(false)\n  e = call_case(true)\n  f = call_case(false)\n  g = struct_case(true)\n  h = struct_case(false)\n  puts(\"\${a},\${b},\${c},\${d},\${e},\${f},\${g},\${h}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_coerced]) {
+      t.check_eq(res.status, 0, "coerced leaving Void switch into Void | E compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2,1,2,3,4,5,6", "coerced leaving Void switch produces expected results")
+    } else _ {
+      t.fail("failed to run coerced_leaving_switch")
+    }
+    nil
+  })
+
+  // 5. Defining a helper fn run(...) alongside fn main must be accepted for
+  // both concrete error-returning helpers and generic helpers.
+  t.test("helper-fn-run-alongside-main", () {
+    p_err = "${dir}/helper_run_error.av"
+    _ = fs.write(p_err, "enum E: Error {\n  bad\n}\n\nfn run(flag: Bool): Void | E {\n  if flag {\n    return E.bad\n  }\n}\n\nfn main {\n  a = switch run(false) {\n    case Void {\n      \"ok\"\n    }\n    case E {\n      \"err\"\n    }\n  }\n  b = switch run(true) {\n    case Void {\n      \"ok\"\n    }\n    case E {\n      \"err\"\n    }\n  }\n  puts(\"\${a},\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", p_err]) {
+      t.check_eq(res.status, 0, "helper fn run(flag: Bool): Void | E alongside main runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok,err", "helper fn run returns Void and E.bad")
+    } else _ {
+      t.fail("failed to run helper_run_error")
+    }
+
+    p_gen = "${dir}/helper_run_generic.av"
+    _ = fs.write(p_gen, "fn run(x: T): T {\n  x\n}\n\nfn main {\n  puts(run(42).to_s())\n}\n")
+    if res = process.output(compiler, ["run", p_gen]) {
+      t.check_eq(res.status, 0, "generic helper fn run(x: T): T alongside main runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "generic helper fn run returns 42")
+    } else _ {
+      t.fail("failed to run helper_run_generic")
+    }
+    nil
+  })
+
+  t.finish()
+}

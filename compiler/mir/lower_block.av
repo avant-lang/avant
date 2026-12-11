@@ -224,16 +224,22 @@ pub fn (lw: MirLower) block_value_scoped(bl: Block, cont: Int, exit: Int): MOper
     return b.c_bool(false)
   }
   last = bl.body[bl.body.size - 1]
-  if x = last.expr {
-    if xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
-      lw.block_head([last], cont, exit)
-      if !lw.failed() && lw.open_now() {
-        lw.at(last.loc)
-        b.unreachable()
-      }
-      lw.scope_end(mark)
-      return b.c_bool(false)
+  stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
+  if !stmt_tail {
+    if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+      stmt_tail = true
     }
+  }
+  if stmt_tail {
+    lw.block_head([last], cont, exit)
+    if !lw.failed() && lw.open_now() {
+      lw.at(last.loc)
+      b.unreachable()
+    }
+    lw.scope_end(mark)
+    return b.c_bool(false)
+  }
+  if x = last.expr, last.kind == st_expr {
     v = lw.lower_expr(x)
     if lw.failed() || !lw.open_now() {
       lw.scope_end(mark)
@@ -342,7 +348,13 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   }
   if lw.open_now() {
     last = bl.body[bl.body.size - 1]
-    if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+    stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
+    if !stmt_tail {
+      if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+        stmt_tail = true
+      }
+    }
+    if stmt_tail {
       lw.block_head([last], step, exit)
       if lw.failed() {
         lw.lw_cl.box_ready = ready
@@ -366,7 +378,7 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
           b.unreachable()
         }
       }
-    } else if x = last.expr {
+    } else if x = last.expr, last.kind == st_expr {
       v = lw.lower_coerced(x, et, want)
       if lw.failed() {
         lw.lw_cl.box_ready = ready
@@ -898,31 +910,37 @@ pub fn (lw: MirLower) verb_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int
     return b.c_i32(0)
   }
   last = bl.body[bl.body.size - 1]
-  if x = last.expr {
-    if xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
-      lw.block_head([last], cont, exit)
-      if lw.failed() {
-        lw.scope_end(mark)
-        return b.c_i32(0)
-      }
-      if lw.open_now() {
-        if want.is_union() && want.includes_void() {
-          v = lw.coerce(b.c_i32(0), ty_void(), want, last.loc)
-          if lw.failed() {
-            lw.scope_end(mark)
-            return b.c_i32(0)
-          }
-          lw.at(last.loc)
-          r = lw.tmp(mty, b.rv_use(v))
-          lw.scope_end(mark)
-          return r
-        }
-        lw.at(last.loc)
-        b.unreachable()
-      }
+  stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
+  if !stmt_tail {
+    if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+      stmt_tail = true
+    }
+  }
+  if stmt_tail {
+    lw.block_head([last], cont, exit)
+    if lw.failed() {
       lw.scope_end(mark)
       return b.c_i32(0)
     }
+    if lw.open_now() {
+      if want.is_union() && want.includes_void() {
+        v = lw.coerce(b.c_i32(0), ty_void(), want, last.loc)
+        if lw.failed() {
+          lw.scope_end(mark)
+          return b.c_i32(0)
+        }
+        lw.at(last.loc)
+        r = lw.tmp(mty, b.rv_use(v))
+        lw.scope_end(mark)
+        return r
+      }
+      lw.at(last.loc)
+      b.unreachable()
+    }
+    lw.scope_end(mark)
+    return b.c_i32(0)
+  }
+  if x = last.expr, last.kind == st_expr {
     v = lw.lower_coerced(x, mty, want)
     if lw.failed() || !lw.open_now() {
       lw.scope_end(mark)

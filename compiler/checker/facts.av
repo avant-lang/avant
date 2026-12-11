@@ -2418,6 +2418,11 @@ fn (checker_self: Checker) opaque_type_may_be_fn(tn: TypeName, type_params: Arra
         if al.target.fn_type || al.target.members.size > 0 {
           return true
         }
+        for tp in type_params {
+          if tp == al.target.name {
+            return true
+          }
+        }
         if al.target.name.size > 0 && !names.has(al.target.name) {
           names.add(al.target.name)
           changed = true
@@ -2698,11 +2703,22 @@ pub fn (checker_self: Checker) opaque_named_fns(name: String, visiting: Set(Stri
   false
 }
 
+pub fn (checker_self: Checker) opaque_has_iface_default(name: String): Bool {
+  for idef in checker_self.program.interfaces {
+    for m in idef.methods {
+      if m.has_body && (m.name == name || (m.shown_name.size > 0 && m.shown_name == name)) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
   if k = checker_self.methods_named.get(name) {
     for idx in checker_self.method_lists[k] {
       msig = checker_self.methods[idx]
-      if owner_filter.size > 0 && msig.node.owner != owner_filter {
+      if owner_filter.size > 0 && owner_filter != "@iface" && msig.node.owner != owner_filter {
         continue
       }
       pkey = "@mpdef:${msig.node.mod_name}::${msig.node.owner}::${msig.node.name}::${msig.node.ol_index}"
@@ -2721,6 +2737,26 @@ pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: 
       } else if msig.node.emit_name.size > 0 {
         if checker_self.callee_calls_opaque_rec(msig.node.emit_name, visiting, saw_unchecked) {
           return true
+        }
+      }
+    }
+  }
+  // Uninstantiated interface default methods live only on `program.interfaces`
+  // until a concrete type adopts them; scan their AST bodies conservatively.
+  for idef in checker_self.program.interfaces {
+    for mi, m in idef.methods {
+      if m.has_body && (m.name == name || (m.shown_name.size > 0 && m.shown_name == name)) {
+        pkey = "@ipdef_iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if checker_self.opaque_scan_param_defaults(m.params, "@iface", pkey, visiting, saw_unchecked) {
+          return true
+        }
+        saw_unchecked[0] = true
+        ikey = "@iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if !visiting.has(ikey) {
+          visiting.add(ikey)
+          if checker_self.opaque_scan_fn_body(m.body, "@iface", m.params, visiting, saw_unchecked) {
+            return true
+          }
         }
       }
     }
@@ -2762,6 +2798,26 @@ pub fn (checker_self: Checker) any_hook_calls_opaque_rec(visiting: Set(String), 
       if checker_self.callee_calls_opaque_rec(pf.emit_name, visiting, saw_unchecked) {
         checker_self.facts.reach_memo["@opaque_hooks"] = true
         return true
+      }
+    }
+  }
+  for idef in checker_self.program.interfaces {
+    for mi, m in idef.methods {
+      if m.has_body && (opaque_is_hook(m.name) || opaque_is_hook(m.shown_name)) {
+        pkey = "@ipdef_iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if checker_self.opaque_scan_param_defaults(m.params, "@iface", pkey, visiting, saw_unchecked) {
+          checker_self.facts.reach_memo["@opaque_hooks"] = true
+          return true
+        }
+        saw_unchecked[0] = true
+        ikey = "@iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if !visiting.has(ikey) {
+          visiting.add(ikey)
+          if checker_self.opaque_scan_fn_body(m.body, "@iface", m.params, visiting, saw_unchecked) {
+            checker_self.facts.reach_memo["@opaque_hooks"] = true
+            return true
+          }
+        }
       }
     }
   }
@@ -2994,7 +3050,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           return true
         }
         has_fn = checker_self.fns_named.has(e.callee)
-        has_m = owner.size > 0 && checker_self.methods_named.has(e.callee)
+        has_m = owner.size > 0 && (checker_self.methods_named.has(e.callee) || checker_self.opaque_has_iface_default(e.callee))
         if !has_fn && !has_m && !opaque_safe_builtin(e.callee) {
           return true
         }
@@ -3009,7 +3065,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
       if is_implicit_hook_builtin(e.ident) && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
         return true
       }
-      if checker_self.methods_named.has(e.ident) {
+      if checker_self.methods_named.has(e.ident) || checker_self.opaque_has_iface_default(e.ident) {
         if checker_self.opaque_named_methods(e.ident, "", visiting, saw_unchecked) {
           return true
         }
@@ -3020,7 +3076,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         }
       }
     } else if k == ex_name {
-      if owner.size > 0 && checker_self.methods_named.has(e.ident) {
+      if owner.size > 0 && (checker_self.methods_named.has(e.ident) || checker_self.opaque_has_iface_default(e.ident)) {
         if checker_self.opaque_named_methods(e.ident, owner, visiting, saw_unchecked) {
           return true
         }
@@ -3046,17 +3102,17 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         return true
       }
       opname = binary_op_method_name(e.op)
-      if opname.size > 0 && checker_self.methods_named.has(opname) {
+      if opname.size > 0 && (checker_self.methods_named.has(opname) || checker_self.opaque_has_iface_default(opname)) {
         if checker_self.opaque_named_methods(opname, "", visiting, saw_unchecked) {
           return true
         }
       }
-      if e.op == tk_not_eq && checker_self.methods_named.has("==") {
+      if e.op == tk_not_eq && (checker_self.methods_named.has("==") || checker_self.opaque_has_iface_default("==")) {
         if checker_self.opaque_named_methods("==", "", visiting, saw_unchecked) {
           return true
         }
       }
-      if (e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) && checker_self.methods_named.has("compare") {
+      if (e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) && (checker_self.methods_named.has("compare") || checker_self.opaque_has_iface_default("compare")) {
         if checker_self.opaque_named_methods("compare", "", visiting, saw_unchecked) {
           return true
         }
@@ -3066,7 +3122,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         return true
       }
       opname = fn_op_name(e.op)
-      if opname.size > 0 && checker_self.methods_named.has(opname) {
+      if opname.size > 0 && (checker_self.methods_named.has(opname) || checker_self.opaque_has_iface_default(opname)) {
         if checker_self.opaque_named_methods(opname, "", visiting, saw_unchecked) {
           return true
         }
@@ -3075,12 +3131,12 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
       if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
         return true
       }
-      if checker_self.methods_named.has("[]") {
+      if checker_self.methods_named.has("[]") || checker_self.opaque_has_iface_default("[]") {
         if checker_self.opaque_named_methods("[]", "", visiting, saw_unchecked) {
           return true
         }
       }
-      if checker_self.methods_named.has("[]=") {
+      if checker_self.methods_named.has("[]=") || checker_self.opaque_has_iface_default("[]=") {
         if checker_self.opaque_named_methods("[]=", "", visiting, saw_unchecked) {
           return true
         }

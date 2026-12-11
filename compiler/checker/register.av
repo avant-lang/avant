@@ -786,13 +786,56 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
   }
 }
 
+// Whether two C-ABI types match, including C scalar widths at the top level
+// and nested inside pointers, C arrays, callback function types, and unions.
+pub fn c_ty_same(a: Ty, b: Ty): Bool {
+  if !a.same_as(b) || a.c_scalar != b.c_scalar {
+    return false
+  }
+  if a.is_ptr() || a.is_carray() {
+    if ai = a.inner, bi = b.inner {
+      return c_ty_same(ai, bi)
+    }
+    return false
+  }
+  if a.is_fn() {
+    if a.members.size != b.members.size {
+      return false
+    }
+    for i, m in a.members {
+      if !c_ty_same(m, b.members[i]) {
+        return false
+      }
+    }
+    if ai = a.inner, bi = b.inner {
+      return c_ty_same(ai, bi)
+    }
+    return false
+  }
+  if a.is_union() {
+    if a.rec && b.rec {
+      return true
+    }
+    if a.members.size != b.members.size {
+      return false
+    }
+    for i, m in a.members {
+      if !c_ty_same(m, b.members[i]) {
+        return false
+      }
+    }
+    return true
+  }
+  true
+}
+
 // Whether two bindings of one C name declare one signature.
 pub fn c_sigs_same(ap: Array(Ty), ar: Ty, bp: Array(Ty), br: Ty): Bool {
-  if ap.size != bp.size || !ar.same_as(br) {
+  if ap.size != bp.size || !c_ty_same(ar, br) {
     return false
   }
   for i, a in ap {
-    if !a.same_as(bp[i]) {
+    if !c_ty_same(a, bp[i]) {
       return false
     }
   }
@@ -891,6 +934,17 @@ pub fn (checker_self: Checker) entry_module(fnn: Function): Bool {
   checker_self.root_module.size == 0 || fnn.mod_name.size == 0 || fnn.mod_name == checker_self.root_module
 }
 
+// Whether the root module defines a top-level `main` function (which takes
+// precedence over `run` as the program entry point).
+pub fn (checker_self: Checker) root_has_main: Bool {
+  for f in checker_self.program.functions {
+    if f.name == "main" && !fn_is_method(f) && checker_self.entry_module(f) {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) register_function(fnn: Function) {
   if is_op_fn_name(fnn.name) {
     checker_self.fail(fnn.loc, "operator methods need a receiver")
@@ -941,7 +995,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
       return
     }
   }
-  if fnn.name == "run" && checker_self.entry_module(fnn) {
+  if fnn.name == "run" && checker_self.entry_module(fnn) && !checker_self.root_has_main() {
     if tparams.size > 0 {
       checker_self.fail(fnn.loc, "run cannot be generic")
       return
@@ -1002,7 +1056,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
     checker_self.ensure_pub_sig(fnn.return_type, ret, fnn.loc, fnn)
   }
   checker_self.current_module = saved_mod
-  if fnn.name == "main" || (fnn.name == "run" && checker_self.entry_module(fnn)) {
+  if fnn.name == "main" || (fnn.name == "run" && checker_self.entry_module(fnn) && !checker_self.root_has_main()) {
     if ret.is_void() {
     } else if !ret.is_int() {
       checker_self.fail(fnn.loc, checker_self.entry_rule_text(fnn.name, ret.show()))

@@ -61,6 +61,7 @@ typedef struct AvantWsConn {
   size_t frag_len;
   size_t frag_cap;
   int frag_opcode;
+  uint32_t frag_frames;
   WsOut *out_head;
   WsOut *out_tail;
   size_t out_bytes;

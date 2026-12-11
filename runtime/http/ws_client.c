@@ -26,6 +26,7 @@ typedef struct WsClient {
   size_t frag_len;
   size_t frag_cap;
   int frag_opcode;
+  uint32_t frag_frames;
   size_t max_message; /* the largest message taken (1009 past it) */
   char expected_accept[29];
   int handshake_done;
@@ -64,6 +65,7 @@ typedef struct WsClient {
 #define WS_CLIENT_INBOX_MAX (64u * 1024u * 1024u)
 #define WS_CLIENT_OUT_MAX (1024u * 1024u)
 #define WS_CLIENT_MAX_TIMEOUT_MS 3153600000000LL
+#define WS_CLIENT_MAX_FRAG_FRAMES 1024u
 
 static void ws_client_fail(WsClient *c, int code);
 
@@ -449,6 +451,15 @@ static void ws_client_process(WsClient *c) {
         /* A fragment: ws_frame_next has checked that it begins a message
          * or continues the one begun, and that the message stays within
          * the limit. */
+        if (opcode != 0) {
+          c->frag_opcode = opcode;
+          c->frag_frames = 1;
+        } else {
+          if (++c->frag_frames > WS_CLIENT_MAX_FRAG_FRAMES) {
+            ws_client_fail(c, 1009);
+            break;
+          }
+        }
         if (c->frag_len + payload_len > c->frag_cap) {
           size_t want = c->frag_cap ? c->frag_cap * 2 : 1024;
           char *next;
@@ -458,7 +469,6 @@ static void ws_client_process(WsClient *c) {
           c->frag = next;
           c->frag_cap = want;
         }
-        if (opcode != 0) { c->frag_opcode = opcode; }
         if (payload_len > 0) {
           memcpy(c->frag + c->frag_len, payload, payload_len);
         }
@@ -473,6 +483,7 @@ static void ws_client_process(WsClient *c) {
                                c->frag_len);
           c->frag_len = 0;
           c->frag_opcode = -1;
+          c->frag_frames = 0;
         }
       } else {
         if (opcode == 1 && !ws_utf8_valid(payload, payload_len)) {

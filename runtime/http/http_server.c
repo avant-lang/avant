@@ -1269,7 +1269,11 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
     return s;
   }
   if (!conn_buf_append(conn, data, (size_t)length)) {
-    send_error(conn, s, 500);
+    if (conn->ws) {
+      ws_fail(conn->ws, 1011);
+    } else {
+      send_error(conn, s, 500);
+    }
     return s;
   }
   if (__builtin_expect(conn->reply != NULL, 0) &&

@@ -119,7 +119,13 @@ pub fn (lw: MirLower) lower_coerced(v: Expr, ty: Int, want: Ty): MOperand {
   // instances too, since the checker types them by their fields
   // (until then this typed untyped literal defaults itself).
   o = lw.lower_expr(v)
-  if lw.failed() || !lw.open_now() {
+  if lw.failed() {
+    return o
+  }
+  if !lw.open_now() {
+    if ty >= 0 && ty != mt_void {
+      return lw.lw_b.copy_local(lw.lw_b.temp(ty))
+    }
     return o
   }
   if t = v.ty {
@@ -1131,8 +1137,12 @@ pub fn (lw: MirLower) lower_if_general(st: Stmt, mode: Int, dest: Int, want: Ty?
     lw.lw_cl.box_ready = ready
     return
   }
+  any_joined = false
   lw.cov_branch(st.loc)
   lw.lower_branch(st.then_body, mode, dest, want)
+  if lw.open_now() {
+    any_joined = true
+  }
   lw.goto_if_open(join, st.loc)
   lw.lw_cl.box_ready = ready
   if has_else {
@@ -1151,10 +1161,17 @@ pub fn (lw: MirLower) lower_if_general(st: Stmt, mode: Int, dest: Int, want: Ty?
       }
     }
     lw.lower_branch(st.else_body, mode, dest, want)
+    if lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, st.loc)
     lw.lw_cl.box_ready = ready
   }
   b.at(join)
+  if has_else && !any_joined && !lw.failed() {
+    lw.at(st.loc)
+    b.unreachable()
+  }
 }
 
 // A branch's statements; in a value mode (lower_if_general) its last
