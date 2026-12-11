@@ -9,7 +9,7 @@
 //   - an Array is copied at every level (the runtime's copy of the
 //     buffer when its elements need no copy of their own, else a new
 //     array of the elements' clones), a Hash and a Set entry by entry
-//     (a key is a value already), an optional by its value;
+//     (each key and value cloned), an optional by its value;
 //   - what cannot change is shared, as a copy of it would read the same:
 //     a number, a Bool, an enum, a String, Bytes, nil, and a struct,
 //     optional or union of those; a Channel or a Mutex is shared too,
@@ -120,9 +120,18 @@ pub fn (checker_self: Checker) clone_problem(ty: Ty, seen: Array(String), path: 
     return ""
   }
   if ty.is_set() {
+    if k = ty.key {
+      return checker_self.clone_problem(k, seen, "${path}[]")
+    }
     return ""
   }
   if ty.is_hash() {
+    if k = ty.key {
+      got = checker_self.clone_problem(k, seen, "${path}[]")
+      if got.size > 0 {
+        return got
+      }
+    }
     if v = ty.val {
       return checker_self.clone_problem(v, seen, "${path}[]")
     }
@@ -336,10 +345,10 @@ pub fn clone_template_source(name: String): String {
     return "fn __avant_clone_array(a: Array(T)): Array(T) {\n  Array(T).new(a.size, (i) { a[i].clone() })\n}\n"
   }
   if name == "__avant_clone_hash" {
-    return "fn __avant_clone_hash(h: Hash(K, V)): Hash(K, V) {\n  r = Hash(K, V).new()\n  h.each (k, v) {\n    r[k] = v.clone()\n  }\n  r\n}\n"
+    return "fn __avant_clone_hash(h: Hash(K, V)): Hash(K, V) {\n  r = Hash(K, V).new()\n  h.each (k, v) {\n    r[k.clone()] = v.clone()\n  }\n  r\n}\n"
   }
   if name == "__avant_clone_set" {
-    return "fn __avant_clone_set(s: Set(T)): Set(T) {\n  r = Set(T).new()\n  s.each (v) {\n    _ = r.add(v)\n  }\n  r\n}\n"
+    return "fn __avant_clone_set(s: Set(T)): Set(T) {\n  r = Set(T).new()\n  s.each (v) {\n    _ = r.add(v.clone())\n  }\n  r\n}\n"
   }
   "fn __avant_clone_same(a: T): T {\n  a\n}\n"
 }

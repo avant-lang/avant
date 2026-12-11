@@ -1074,6 +1074,12 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       checker_self.fail(expr.loc, "cannot infer type argument")
       result_ret = checker_self.t_void()
     }
+    if result_ret.is_opaque() {
+      checker_self.fail(expr.loc, "${result_ret.show()} is opaque; use Ptr(${result_ret.show()})")
+      result_ret = checker_self.t_void()
+    } else if checker_self.reject_clayout_value(result_ret, expr.loc) {
+      result_ret = checker_self.t_void()
+    }
     if result_ret.is_hasher() {
       checker_self.fail(expr.loc, hasher_held_text("a function's result"))
       result_ret = checker_self.t_void()

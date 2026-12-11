@@ -3301,11 +3301,22 @@ fn (checker_self: Checker) pre_register_spawn_stmt(st: Stmt) {
 
 fn (checker_self: Checker) pre_register_spawn_expr(e: Expr) {
   if e.kind == ex_name {
-    if t = checker_self.lookup(e.ident) {
+    name = e.ident
+    if e.mod_name.size > 0 {
+      dot = 0
+      while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+        dot += 1
+      }
+      name = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+    }
+    if t = checker_self.lookup(name) {
       if checker_self.ty_needs_share_freeze(t) {
         checker_self.pending_handles.push("")
-        checker_self.pending_arrays.push(e.ident)
+        checker_self.pending_arrays.push(name)
       }
+    }
+    for arg in e.args {
+      checker_self.pre_register_spawn_expr(arg)
     }
     return
   }

@@ -371,6 +371,40 @@ pub class Expander {
         return e
       }
       out = clone_expr(e)
+      can_type = e.type_args.size > 0
+      for targ in e.type_args {
+        if !type_name_can_fill(targ) {
+          can_type = false
+          break
+        }
+      }
+      can_expr = e.args.size > 0
+      for arg in e.args {
+        if !expr_can_fill(arg) {
+          can_expr = false
+          break
+        }
+      }
+      if can_type || can_expr {
+        if can_type {
+          ta: Array(TypeName) = []
+          for targ in e.type_args {
+            ta.push(fill_type_name(targ))
+          }
+          out.type_args = ta
+          if !can_expr {
+            out.args = []
+          }
+        }
+        if can_expr {
+          args: Array(Expr) = []
+          for arg in e.args {
+            args.push(fill_expr(arg))
+          }
+          out.args = args
+        }
+        return out
+      }
       is_type = e.ident.size > 0 && e.ident[0] >= 65 && e.ident[0] <= 90
       if is_type {
         ta: Array(TypeName) = []
@@ -571,6 +605,182 @@ pub class Expander {
       return out
     }
     e
+  }
+
+  pub fn can_splice_as_type(sp: Expr): Bool {
+    inner = splice_payload(sp)
+    if inner.kind == ex_string {
+      if !ident_ok(inner.value_str) {
+        return false
+      }
+      if kw = keyword_table().get(inner.value_str) {
+        return false
+      }
+      return true
+    }
+    if inner.kind == ex_name {
+      return true
+    }
+    if inner.kind == ex_field {
+      if walk_field(inner) && inner.ident == "type" {
+        if field = self.ctx_field {
+          return true
+        }
+      }
+      return false
+    }
+    false
+  }
+
+  pub fn type_name_can_fill(tn: TypeName): Bool {
+    if sp = tn.splice {
+      return can_splice_as_type(sp)
+    }
+    for arg in tn.args {
+      if !type_name_can_fill(arg) {
+        return false
+      }
+    }
+    if r = tn.ret {
+      if !type_name_can_fill(r) {
+        return false
+      }
+    }
+    for member in tn.members {
+      if !type_name_can_fill(member) {
+        return false
+      }
+    }
+    true
+  }
+
+  pub fn can_splice_as_expr(sp: Expr): Bool {
+    inner = splice_payload(sp)
+    k = inner.kind
+    if k == ex_int || k == ex_float || k == ex_string || k == ex_bool || k == ex_nil || k == ex_name {
+      return true
+    }
+    if k == ex_field {
+      if walk_field(inner) && inner.ident == "name" {
+        if field = self.ctx_field {
+          return true
+        }
+      }
+      return false
+    }
+    false
+  }
+
+  pub fn expr_can_fill(e: Expr): Bool {
+    k = e.kind
+    if k == ex_splice {
+      return can_splice_as_expr(e)
+    }
+    if k == ex_name {
+      for arg in e.args {
+        if !expr_can_fill(arg) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_call {
+      if r = e.receiver, !expr_can_fill(r) {
+        return false
+      }
+      for arg in e.args {
+        if !expr_can_fill(arg) {
+          return false
+        }
+      }
+      if inner = e.inner, !expr_can_fill(inner) {
+        return false
+      }
+      return true
+    }
+    if k == ex_unary || k == ex_try {
+      if inner = e.inner {
+        return expr_can_fill(inner)
+      }
+      return true
+    }
+    if k == ex_binary {
+      if l = e.left, !expr_can_fill(l) {
+        return false
+      }
+      if r = e.right, !expr_can_fill(r) {
+        return false
+      }
+      return true
+    }
+    if k == ex_field {
+      if obj = e.object {
+        return expr_can_fill(obj)
+      }
+      return true
+    }
+    if k == ex_index {
+      if l = e.left, !expr_can_fill(l) {
+        return false
+      }
+      if r = e.right, !expr_can_fill(r) {
+        return false
+      }
+      for elem in e.elems {
+        if !expr_can_fill(elem) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_struct {
+      for fe in e.field_exprs {
+        if !expr_can_fill(fe) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_array || k == ex_hash_lit {
+      for elem in e.elems {
+        if !expr_can_fill(elem) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_array_new {
+      if sz = e.size_expr, !expr_can_fill(sz) {
+        return false
+      }
+      for fv in e.elems {
+        if !expr_can_fill(fv) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_hash_new {
+      if x = e.size_expr {
+        return expr_can_fill(x)
+      }
+      return true
+    }
+    if k == ex_interp {
+      for p in e.parts {
+        if inner = p.expr, !expr_can_fill(inner) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_switch {
+      if c = e.cond {
+        return expr_can_fill(c)
+      }
+      return true
+    }
+    true
   }
 
   pub fn splice_payload(sp: Expr): Expr {

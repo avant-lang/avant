@@ -1168,7 +1168,11 @@ pub class Checker {
       }
       if self.lambda_infer {
         if expr = stmt.expr {
-          note_inferred(check_expr(expr), stmt.loc, true)
+          got = check_expr(expr)
+          if reject_clayout_value(got, expr.loc) {
+            return
+          }
+          note_inferred(got, stmt.loc, true)
         } else {
           note_inferred(t_void(), stmt.loc, true)
         }
@@ -3573,10 +3577,46 @@ pub class Checker {
     if ty.is_clayout() {
       return ty.show()
     }
-    if ty.is_array() || ty.is_join() {
+    if ty.is_array() || ty.is_join() || ty.is_carray() {
       if e = ty.inner {
         return clayout_value_name(e)
       }
+      return ""
+    }
+    if ty.is_set() {
+      if k = ty.key {
+        return clayout_value_name(k)
+      }
+      return ""
+    }
+    if ty.is_hash() {
+      if k = ty.key {
+        found = clayout_value_name(k)
+        if found.size > 0 {
+          return found
+        }
+      }
+      if v = ty.val {
+        return clayout_value_name(v)
+      }
+      return ""
+    }
+    if ty.is_fn() {
+      if r = ty.inner {
+        found = clayout_value_name(r)
+        if found.size > 0 {
+          return found
+        }
+      }
+      i = 0
+      while i < ty.members.size {
+        found = clayout_value_name(ty.members[i])
+        if found.size > 0 {
+          return found
+        }
+        i += 1
+      }
+      return ""
     }
     if ty.is_union() {
       if !ty_walk_enter(ty, wk_clayout) {

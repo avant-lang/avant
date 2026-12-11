@@ -82,12 +82,27 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   }
   pthread_mutex_unlock(&c->mu);
   WsClientMsg *m = (WsClientMsg *)calloc(1, sizeof(WsClientMsg));
-  if (!m) { return; }
+  if (!m) {
+    if (is_close) {
+      pthread_mutex_lock(&c->mu);
+      pthread_cond_broadcast(&c->cond);
+      pthread_mutex_unlock(&c->mu);
+    }
+    return;
+  }
   m->is_text = is_text;
   m->is_close = is_close;
   if (len > 0) {
     m->data = (char *)malloc(len);
-    if (!m->data) { free(m); return; }
+    if (!m->data) {
+      free(m);
+      if (is_close) {
+        pthread_mutex_lock(&c->mu);
+        pthread_cond_broadcast(&c->cond);
+        pthread_mutex_unlock(&c->mu);
+      }
+      return;
+    }
     memcpy(m->data, data, len);
   }
   m->len = len;
@@ -95,7 +110,11 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   if (c->in_tail) { c->in_tail->next = m; } else { c->in_head = m; }
   c->in_tail = m;
   c->in_bytes += charge;
-  pthread_cond_signal(&c->cond);
+  if (is_close) {
+    pthread_cond_broadcast(&c->cond);
+  } else {
+    pthread_cond_signal(&c->cond);
+  }
   pthread_mutex_unlock(&c->mu);
 }
 
@@ -421,6 +440,7 @@ static void ws_client_process(WsClient *c) {
         }
         pthread_mutex_lock(&c->mu);
         c->closed = 1;
+        pthread_cond_broadcast(&c->cond);
         pthread_mutex_unlock(&c->mu);
         ws_client_inbox_push(c, 0, 1, NULL, 0);
         off += frame_len;
@@ -548,6 +568,7 @@ static struct us_socket_t *ws_client_on_close(struct us_socket_t *s, int code,
   (void)reason;
   pthread_mutex_lock(&c->mu);
   c->closed = 1;
+  pthread_cond_broadcast(&c->cond);
   pthread_mutex_unlock(&c->mu);
   ws_client_inbox_push(c, 0, 1, NULL, 0);
   return s;
