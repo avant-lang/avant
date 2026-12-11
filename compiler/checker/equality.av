@@ -354,7 +354,7 @@ pub fn (checker_self: Checker) derive_orders {
       continue
     }
     if oty = checker_self.resolver.get_named_in(ms.node.owner_mod, ms.owner) {
-      if (oty.is_struct() || oty.is_class()) && ms.params[0].same_as(oty) && !checker_self.user_op(oty, "<") {
+      if (oty.is_struct() || oty.is_class() || oty.is_adt()) && ms.params[0].same_as(oty) && !checker_self.user_op(oty, "<") {
         checker_self.derive_lt_method(oty, ms.node.loc)
       }
     }
@@ -368,7 +368,7 @@ pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
   if checker_self.user_op(ty, "<") {
     return true
   }
-  if !ty.is_struct() && !ty.is_class() {
+  if !ty.is_struct() && !ty.is_class() && !ty.is_adt() {
     return false
   }
   for mi in checker_self.method_indices_named("compare") {
@@ -521,6 +521,11 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
     }
   }
   if ty.is_nilable() {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      return ""
+    }
+    seen.push(key)
     return checker_self.eq_missing(ty_without_nil(ty), seen)
   }
   if ty.is_adt() {
@@ -736,7 +741,7 @@ pub fn eq_template_source(name: String): String {
     return "fn __avant_eq_hash(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if w = b[k] {\n      if v != w {\n        return false\n      }\n    } else {\n      return false\n    }\n  }\n  true\n}\n"
   }
   if name == "__avant_eq_hash_nil" {
-    return "fn __avant_eq_hash_nil(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if !b.has(k) {\n      return false\n    }\n    w: V = b[k]\n    if v != w {\n      return false\n    }\n  }\n  true\n}\n"
+    return "fn __avant_eq_hash_nil(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if !b.has(k) {\n      return false\n    }\n    vv: V? = v\n    if vv != b[k] {\n      return false\n    }\n  }\n  true\n}\n"
   }
   if name == "__avant_eq_set" {
     return "fn __avant_eq_set(a: Set(T), b: Set(T)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for v in a {\n    if !b.has(v) {\n      return false\n    }\n  }\n  true\n}\n"
@@ -758,8 +763,9 @@ pub fn eq_template_source(name: String): String {
 }
 
 pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   for sig in checker_self.functions {
-    if sig.name == name && sig.node.generic {
+    if sig.name == name && sig.node.generic && sig.node.mod_name == mod {
       return sig
     }
   }
@@ -772,14 +778,14 @@ pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
     return nil
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = mod
   checker_self.program.functions.push(fnn)
   saved = checker_self.current_module
   checker_self.current_module = fnn.mod_name
   checker_self.register_function(fnn)
   checker_self.current_module = saved
   for sig2 in checker_self.functions {
-    if sig2.name == name && sig2.node.generic {
+    if sig2.name == name && sig2.node.generic && sig2.node.mod_name == mod {
       return sig2
     }
   }
@@ -847,7 +853,7 @@ pub fn (checker_self: Checker) derive_union_eq(ty: Ty, loc: Location): String {
     return ""
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   fnn.loc = loc
   to: Array(TypeName) = []
   for t in to_tys {
@@ -900,7 +906,7 @@ pub fn (checker_self: Checker) eq_by_function(expr: Expr, ty: Ty): Bool {
       arg = k
     }
     if v = ty.val {
-      if v.includes_nil() {
+      if v.includes_nil() || ty_failures(v).size > 0 {
         name = "__avant_eq_hash_nil"
       }
       subst.push(arg)
@@ -1045,7 +1051,7 @@ pub fn (checker_self: Checker) user_order_call(expr: Expr, array: Ty): Ty? {
   if _ = expr.block {
     return nil
   }
-  if e = array.inner, e.is_agg() && checker_self.has_order(e, expr.loc) {
+  if e = array.inner, (e.is_agg() || e.is_adt()) && checker_self.has_order(e, expr.loc) {
     if name == "sort" || name == "sorted" {
       blk = Block.new(expr.loc)
       blk.params.push("__avant_a")
@@ -1125,7 +1131,7 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
 
 // Whether the elements of an array of type array order by a user <.
 pub fn (checker_self: Checker) user_ordered(array: Ty): Bool {
-  if e = array.inner, e.is_agg() {
+  if e = array.inner, e.is_agg() || e.is_adt() {
     return checker_self.user_op(e, "<")
   }
   false

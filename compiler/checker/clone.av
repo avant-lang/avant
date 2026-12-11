@@ -44,6 +44,11 @@ import checker.spawn
 // Whether a value of type ty is its own copy: nothing in it can change,
 // or it is a handle meant to be shared.
 pub fn (checker_self: Checker) clone_shares(ty: Ty): Bool {
+  seen = Hash(String, Int).new()
+  checker_self.clone_shares_seen(ty, seen)
+}
+
+fn (checker_self: Checker) clone_shares_seen(ty: Ty, seen: Hash(String, Int)): Bool {
   if ty.is_integer() || ty.is_float() || ty.is_bool() || ty.is_enum() || ty.is_string() || ty.is_bytes() || ty.is_nil() {
     return true
   }
@@ -51,37 +56,43 @@ pub fn (checker_self: Checker) clone_shares(ty: Ty): Bool {
     return true
   }
   if ty.is_struct() {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      return true
+    }
+    seen[key] = 1
     for f in ty.fields {
-      if !checker_self.clone_shares(f.ty) {
+      if !checker_self.clone_shares_seen(f.ty, seen) {
         return false
       }
     }
     return true
   }
   if ty.is_adt() {
-    if !ty_walk_enter(ty, wk_clone) {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
       return true
     }
-    ok = true
+    seen[key] = 1
     if info = ty.members_of {
       for row in info.payloads {
         for pt in row {
-          if !checker_self.clone_shares(pt) {
-            ok = false
-            break
+          if !checker_self.clone_shares_seen(pt, seen) {
+            return false
           }
-        }
-        if !ok {
-          break
         }
       }
     }
-    ty_walk_leave(ty, wk_clone)
-    return ok
+    return true
   }
   if ty.is_union() {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      return true
+    }
+    seen[key] = 1
     for m in ty.members {
-      if !checker_self.clone_shares(m) {
+      if !checker_self.clone_shares_seen(m, seen) {
         return false
       }
     }
@@ -138,13 +149,13 @@ pub fn (checker_self: Checker) clone_problem(ty: Ty, seen: Array(String), path: 
     return ""
   }
   if ty.is_union() {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      return ""
+    }
+    seen.push(key)
     if ty.is_nilable() {
       return checker_self.clone_problem(ty_without_nil(ty), seen, path)
-    }
-    // Each member by its own rule; a recursive alias met again inside
-    // itself is being looked at already.
-    if !ty_walk_enter(ty, wk_clone) {
-      return ""
     }
     found = ""
     for m in ty.members {
@@ -152,7 +163,6 @@ pub fn (checker_self: Checker) clone_problem(ty: Ty, seen: Array(String), path: 
         found = checker_self.clone_problem(m, seen, path)
       }
     }
-    ty_walk_leave(ty, wk_clone)
     return found
   }
   if ty.is_adt() {
@@ -354,8 +364,9 @@ pub fn clone_template_source(name: String): String {
 }
 
 pub fn (checker_self: Checker) clone_template(name: String): FuncSig? {
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   for sig in checker_self.functions {
-    if sig.name == name && sig.node.generic {
+    if sig.name == name && sig.node.generic && sig.node.mod_name == mod {
       return sig
     }
   }
@@ -368,14 +379,14 @@ pub fn (checker_self: Checker) clone_template(name: String): FuncSig? {
     return nil
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = mod
   checker_self.program.functions.push(fnn)
   saved = checker_self.current_module
   checker_self.current_module = fnn.mod_name
   checker_self.register_function(fnn)
   checker_self.current_module = saved
   for sig2 in checker_self.functions {
-    if sig2.name == name && sig2.node.generic {
+    if sig2.name == name && sig2.node.generic && sig2.node.mod_name == mod {
       return sig2
     }
   }

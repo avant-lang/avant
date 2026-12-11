@@ -975,6 +975,9 @@ pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
         return false
       }
     } else if owners.size > 0 {
+      if (tn.args.size == 0 && checker_self.resolver.has_tparam(tn.name)) || (checker_self.resolver.get_opaque_in(checker_self.current_module, tn.name).is_some() && !checker_self.type_is_visible(tn.name, checker_self.current_module, "")) {
+        return checker_self.type_parts_seen(tn)
+      }
       clash = checker_self.clash_message(tn.name, checker_self.current_module)
       if clash.size > 0 {
         checker_self.fail(tn.loc, clash)
@@ -1019,7 +1022,7 @@ pub fn (checker_self: Checker) resolve_in_module_core(tn: TypeName): Ty {
     }
   } else {
     owners = checker_self.mods_of_type(tn.name)
-    if owners.size > 0 {
+    if owners.size > 0 && !(tn.args.size == 0 && checker_self.resolver.has_tparam(tn.name)) && !(checker_self.resolver.get_opaque_in(checker_self.current_module, tn.name).is_some() && !checker_self.type_is_visible(tn.name, checker_self.current_module, "")) {
       clash = checker_self.clash_message(tn.name, checker_self.current_module)
       if clash.size > 0 {
         checker_self.fail(tn.loc, clash)
@@ -1582,6 +1585,9 @@ pub fn (checker_self: Checker) type_part_seen_skip(tn: TypeName, skip: Set(Strin
         return
       }
     } else if owners.size > 0 {
+      if (tn.args.size == 0 && checker_self.resolver.has_tparam(tn.name)) || (checker_self.resolver.get_opaque_in(checker_self.current_module, tn.name).is_some() && !checker_self.type_is_visible(tn.name, checker_self.current_module, "")) {
+        return
+      }
       clash = checker_self.clash_message(tn.name, checker_self.current_module)
       if clash.size > 0 {
         checker_self.fail(tn.loc, clash)

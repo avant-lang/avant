@@ -1165,6 +1165,10 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   }
   fflush(stdout);
   fflush(stderr);
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated; the child never
+   * unlocks it and immediately execs or _exits. */
+  avant_gc_lock(&avant_env_mu);
   if (!start_begin(&mask)) {
     pid = -1;
   } else if (!wait_claim()) {
@@ -1179,6 +1183,7 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
     wait_begin(pid);
     start_end(&mask);
   }
+  pthread_mutex_unlock(&avant_env_mu);
   if (pid < 0) {
     free_argv(argv);
     if (envs) {
@@ -1243,8 +1248,14 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     free_argv(argv);
     return -1;
   }
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &out_path);
   fflush(stdout);
   fflush(stderr);
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated; out_path is rooted
+   * above because avant_gc_lock may allow a collection while waiting. */
+  avant_gc_lock(&avant_env_mu);
   if (!start_begin(&mask)) {
     pid = -1;
     errno = ECANCELED;
@@ -1264,6 +1275,9 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     start_end(&mask);
     errno = e;
   }
+  e = errno;
+  pthread_mutex_unlock(&avant_env_mu);
+  errno = e;
   if (pid < 0) {
     g_sys_errno = errno;
     close(fds[0]);
@@ -1353,6 +1367,10 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
    * handler stops a job by its group). Jobs are started and waited for on
    * one thread, so only the handler reads the entry meanwhile. */
   pid = -1;
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated; the child never
+   * unlocks it and immediately execs or _exits. */
+  avant_gc_lock(&avant_env_mu);
   if (start_begin(&mask)) {
     for (n = 0; n < g_jobs_hi && g_jobs[n] != 0; n++) {
     }
@@ -1379,6 +1397,7 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
     t_job_starting = 0;
     start_end(&mask);
   }
+  pthread_mutex_unlock(&avant_env_mu);
   free_argv(argv);
   if (envs) {
     free_argv(envs);

@@ -81,9 +81,10 @@ pub class Parser {
   int_suffix: String = ""
   in_quote: Bool = false
   for_id: Int = 0
-  // The end of the inclusive range whose body for_advance walks ("" for
-  // `..` and an array): its step stops after the last value.
+  // The end of the range whose body for_advance walks ("" for an array):
+  // its step stops before the increment can overflow.
   for_last: String = ""
+  for_incl: Bool = false
   // The step of the range whose body for_advance walks (`by k`; 1
   // without one).
   for_by: UInt64 = 1
@@ -2643,6 +2644,7 @@ pub class Parser {
   pub fn range_step_now: RangeStep {
     rs = RangeStep.new()
     rs.last = self.for_last
+    rs.incl = self.for_incl
     rs.by = self.for_by
     rs
   }
@@ -2882,10 +2884,10 @@ pub class Parser {
       end_st.synthetic = true
       s.pre.push(end_st)
       op = tk_less
-      self.for_last = ""
+      self.for_last = end_name
+      self.for_incl = incl
       if incl {
         op = tk_less_eq
-        self.for_last = end_name
       }
       s.cond = for_binary(loc, op, for_name_expr(loc, var_tok.value), for_name_expr(loc, end_name))
       self.for_by = by
@@ -2901,6 +2903,7 @@ pub class Parser {
         for_step(loc, var_tok.value, s.body)
       }
       self.for_last = ""
+      self.for_incl = false
       self.for_by = 1
       return s
     }
@@ -2912,6 +2915,7 @@ pub class Parser {
     raw_body2 = self.parse_block()
     self.refuse_for_else()
     self.for_last = ""
+    self.for_incl = false
     xs_name = "__for${id}_xs"
     idx_name = "__for${id}_i"
     if pos_name.size > 0 {
@@ -4924,11 +4928,13 @@ pub fn error_self_field(loc: Location, name: String): Expr {
 }
 
 // The step of a range `for` (`for i in a..b by k`), as its body is
-// walked: `last` is the inclusive range's end ("" for `..`), `by` the
-// step's size, `down` a step down (`by -k`), whose values are those of
-// `by k` in reverse, ending at `lo`, the range's start.
+// walked: `last` is the range's end ("" for an array), `incl` is true
+// for `..=`, `by` is the step's size, `down` a step down (`by -k`),
+// whose values are those of `by k` in reverse, ending at `lo`, the
+// range's start.
 pub class RangeStep {
   pub last: String = ""
+  pub incl: Bool = false
   pub by: UInt64 = 1
   pub down: Bool = false
   pub lo: String = ""
@@ -4975,8 +4981,9 @@ pub fn range_assign(loc: Location, name: String, value: Expr): Stmt {
 // first, so a range that ends at the type's maximum never computes the
 // value after it (the increment would overflow and trap).
 // With a step `by k` (k above 1), the break comes when fewer than k
-// values are left before the end (`end - i < k`), which never
-// overflows either: i is at most the end.
+// values are left before the end (`(end &- i).wrap_u64() < k` for `..=`,
+// `<= k` for `..`): the unsigned distance is exact even beyond Int's
+// range, and the subsequent `i + k` never overflows.
 // A step down breaks at the range's start (`i == lo`), or when fewer
 // than k values are left above it (`(i &- lo)` read as a UInt64, below
 // k: the distance is exact even beyond Int's range), and then
@@ -4997,13 +5004,14 @@ pub fn range_step_into(rs: RangeStep, loc: Location, counter: String, into: Arra
     into.push(dec)
     return
   }
-  if rs.last.size > 0 {
+  if rs.last.size > 0 && (rs.incl || rs.by > 1) {
     stop = Stmt.new(st_if, loc)
     if rs.by == 1 {
       stop.cond = range_binary(loc, tk_eq_eq, range_name(loc, counter), range_name(loc, rs.last))
     } else {
-      left = range_binary(loc, tk_minus, range_name(loc, rs.last), range_name(loc, counter))
-      stop.cond = range_binary(loc, tk_less, left, range_int(loc, rs.by))
+      dist = range_call0(loc, range_binary(loc, tk_amp_minus, range_name(loc, rs.last), range_name(loc, counter)), "wrap_u64")
+      cmp_op = if rs.incl { tk_less } else { tk_less_eq }
+      stop.cond = range_binary(loc, cmp_op, dist, range_int(loc, rs.by))
     }
     stop.then_body.push(Stmt.new(st_break, loc))
     into.push(stop)
@@ -5156,9 +5164,8 @@ pub fn range_build(s: Stmt, loc: Location, var: String, end_name: String, incl: 
   rs.by = by
   op = if incl { tk_less_eq } else { tk_less }
   if !down {
-    if incl {
-      rs.last = end_name
-    }
+    rs.last = end_name
+    rs.incl = incl
     s.cond = range_binary(loc, op, range_name(loc, var), range_name(loc, end_name))
     range_body(s, rs, raw_body, var, loc, latched)
     return

@@ -137,7 +137,7 @@ pub fn (checker_self: Checker) search_array_from(expr: Expr, e: Ty) {
       checker_self.fail(expr.loc, "${expr.callee} compares the elements with ==: ${checker_self.eq_refusal(e, missing)}")
       return
     }
-    if e.is_struct() {
+    if e.is_struct() || e.is_adt() {
       checker_self.derive_eq_method(e, expr.loc)
     }
   }
@@ -214,7 +214,7 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
         checker_self.fail(expr.loc, "unique compares the elements with ==: ${checker_self.eq_refusal(e, missing)}")
         return res
       }
-      if e.is_struct() {
+      if e.is_struct() || e.is_adt() {
         checker_self.derive_eq_method(e, expr.loc)
       }
       checker_self.call_verb_template(expr, "__avant_unique_eq", e)
@@ -423,11 +423,12 @@ pub fn (checker_self: Checker) call_verb_template_of(expr: Expr, name: String, s
   false
 }
 
-// The template name's generic function, registered in the program's
-// root module the first time it is needed (as equality.av eq_template).
+// The template name's generic function, registered in the current
+// module the first time it is needed (as equality.av eq_template).
 pub fn (checker_self: Checker) verb_template(name: String): FuncSig? {
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   for sig in checker_self.functions {
-    if sig.name == name && sig.node.generic {
+    if sig.name == name && sig.node.generic && sig.node.mod_name == mod {
       return sig
     }
   }
@@ -440,14 +441,14 @@ pub fn (checker_self: Checker) verb_template(name: String): FuncSig? {
     return nil
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = mod
   checker_self.program.functions.push(fnn)
   saved = checker_self.current_module
   checker_self.current_module = fnn.mod_name
   checker_self.register_function(fnn)
   checker_self.current_module = saved
   for sig2 in checker_self.functions {
-    if sig2.name == name && sig2.node.generic {
+    if sig2.name == name && sig2.node.generic && sig2.node.mod_name == mod {
       return sig2
     }
   }

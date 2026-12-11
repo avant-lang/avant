@@ -911,7 +911,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
   if checker_self.has_err() {
     return
   }
-  tparams = collect_fn_type_params(fnn, checker_self.resolver.named)
+  tparams = collect_fn_type_params(fnn, checker_self.resolver.named_visible_in(fnn.mod_name))
   if fnn.name == "main" {
     if tparams.size > 0 {
       checker_self.fail(fnn.loc, "main cannot be generic")
@@ -1062,7 +1062,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
   owner_ty = checker_self.t_int()
   owner_key = ""
   has_owner = false
-  tparams = collect_fn_type_params(fnn, checker_self.resolver.named)
+  tparams = collect_fn_type_params(fnn, checker_self.resolver.named_visible_in(fnn.mod_name))
   checker_self.resolver.set_tparams(tparams)
   if fnn.owner.size > 0 {
     owner_mod_hint = if fnn.owner_mod.size > 0 { fnn.owner_mod } else { fnn.mod_name }
@@ -1447,21 +1447,20 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
   if flag = checker_self.resolver.collide.get(owner) {
     shown = "${mod_emit_prefix(sig.node.owner_mod)}__${owner}"
   }
-  for other in checker_self.methods {
-    if !other.node.generic && other.owner == owner && other.node.owner_mod == sig.node.owner_mod && other.name == name {
-      obase = checker_self.method_emit_base(other, "${checker_self.container_emit_owner(other, shown)}__${sanitized}")
-      cand = if n <= 1 { obase } else { sig_mangle(obase, other.params) }
-      // Avoid colliding with any existing function, method, or instance emit_name.
-      other.node.emit_name = ""
-      if checker_self.emit_name_taken(cand) {
-        mn = 1
-        while checker_self.emit_name_taken("${cand}__m${mn}") {
-          mn += 1
-        }
-        cand = "${cand}__m${mn}"
+  if !sig.node.generic {
+    obase = checker_self.method_emit_base(sig, "${checker_self.container_emit_owner(sig, shown)}__${sanitized}")
+    cand = if n <= 1 { obase } else { sig_mangle(obase, sig.params) }
+    // Preserve existing methods' emit_name (call sites may already reference
+    // them); only assign and disambiguate the newly added method.
+    sig.node.emit_name = ""
+    if checker_self.emit_name_taken(cand) {
+      mn = 1
+      while checker_self.emit_name_taken("${cand}__m${mn}") {
+        mn += 1
       }
-      other.node.emit_name = cand
+      cand = "${cand}__m${mn}"
     }
+    sig.node.emit_name = cand
   }
 }
 

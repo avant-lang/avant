@@ -666,6 +666,9 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   }
   fflush(stdout);
   fflush(stderr);
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated for execvp. */
+  avant_gc_lock(&avant_env_mu);
   if (avant_io_start_claim(&start_mask)) {
     pid = fork();
     if (pid == 0) {
@@ -676,6 +679,11 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   } else {
     pid = -1;
     errno = ECANCELED;
+  }
+  if (pid != 0) {
+    int e = errno;
+    pthread_mutex_unlock(&avant_env_mu);
+    errno = e;
   }
   if (pid < 0) {
     g_sys_errno = errno;

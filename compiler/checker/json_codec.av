@@ -225,6 +225,9 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     }
   }
   if (ty.is_struct() || ty.is_class()) && !ty.is_clayout() {
+    if decode && ty.error_mark {
+      return "${where}: ${ty.show()} is an Error type and cannot be decoded directly from JSON"
+    }
     key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
@@ -417,10 +420,8 @@ pub fn (checker_self: Checker) json_type_arg(e: Expr): TypeName? {
 
 // The call expr made a call of sig, its arguments (arg_tys, checked)
 // fitted to the parameters, defaults and named arguments placed as for
-// any call, in std.json's module.
+// any call.
 pub fn (checker_self: Checker) json_call_to(expr: Expr, sig: FuncSig, arg_tys: Array(Ty)): Ty {
-  saved = checker_self.current_module
-  checker_self.current_module = "std.json"
   checker_self.fill_defaults(expr, sig.node)
   ord_i = 0
   while ord_i < expr.args.size {
@@ -457,7 +458,6 @@ pub fn (checker_self: Checker) json_call_to(expr: Expr, sig: FuncSig, arg_tys: A
   }
   expr.resolved = sig.node.emit_name
   expr.receiver = nil
-  checker_self.current_module = saved
   sig.ret
 }
 

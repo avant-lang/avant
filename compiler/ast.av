@@ -1467,29 +1467,9 @@ pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
   }
   if b = e.block {
     // A block's own parameter hides an outer name of the same spelling.
-    hidden = false
-    for bp in b.params {
-      for fname in from {
-        if bp == fname {
-          hidden = true
-        }
-      }
-    }
-    if hidden {
-      from2: Array(String) = []
-      to2: Array(Expr) = []
-      for k, name in from {
-        keep = true
-        for bp in b.params {
-          if bp == name {
-            keep = false
-          }
-        }
-        if keep {
-          from2.push(name)
-          to2.push(to[k])
-        }
-      }
+    from2: Array(String) = []
+    to2: Array(Expr) = []
+    if rewrite_drop_names(from, to, b.params, from2, to2) {
       rewrite_stmt_names_body(b.body, from2, to2)
     } else {
       rewrite_stmt_names_body(b.body, from, to)
@@ -1519,10 +1499,75 @@ pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
     }
   }
   for c in e.cases {
-    rewrite_stmt_names_body(c.body, from, to)
+    binds: Array(String) = []
+    for lb in c.labels {
+      if lb.bind.size > 0 && lb.bind != "_" {
+        binds.push(lb.bind)
+      }
+      for bn in lb.binds {
+        if bn.size > 0 && bn != "_" {
+          binds.push(bn)
+        }
+      }
+    }
+    from2: Array(String) = []
+    to2: Array(Expr) = []
+    if rewrite_drop_names(from, to, binds, from2, to2) {
+      rewrite_stmt_names_body(c.body, from2, to2)
+    } else {
+      rewrite_stmt_names_body(c.body, from, to)
+    }
   }
-  rewrite_stmt_names_body(e.else_body, from, to)
+  if expr_is_else_guard(e) && e.ident.size > 0 && e.ident != "_" {
+    from2: Array(String) = []
+    to2: Array(Expr) = []
+    if rewrite_drop_names(from, to, [e.ident], from2, to2) {
+      rewrite_stmt_names_body(e.else_body, from2, to2)
+    } else {
+      rewrite_stmt_names_body(e.else_body, from, to)
+    }
+  } else {
+    rewrite_stmt_names_body(e.else_body, from, to)
+  }
   e
+}
+
+fn rewrite_drop_names(from: Array(String), to: Array(Expr), hide: Array(String), out_from: Array(String), out_to: Array(Expr)): Bool {
+  if from.size == 0 || hide.size == 0 {
+    return false
+  }
+  hidden = false
+  for h in hide {
+    if h.size == 0 || h == "_" {
+      continue
+    }
+    for fname in from {
+      if h == fname {
+        hidden = true
+        break
+      }
+    }
+    if hidden {
+      break
+    }
+  }
+  if !hidden {
+    return false
+  }
+  for k, name in from {
+    keep = true
+    for h in hide {
+      if h == name {
+        keep = false
+        break
+      }
+    }
+    if keep {
+      out_from.push(name)
+      out_to.push(to[k])
+    }
+  }
+  true
 }
 
 pub fn rewrite_stmt_names_body(body: Array(Stmt), from: Array(String), to: Array(Expr)) {
@@ -1532,6 +1577,97 @@ pub fn rewrite_stmt_names_body(body: Array(Stmt), from: Array(String), to: Array
 }
 
 pub fn rewrite_stmt_names(s: Stmt, from: Array(String), to: Array(Expr)) {
+  if s.kind == st_while && s.for_kind > 0 {
+    // A `for` loop's header expressions (range bounds / iterable / step)
+    // evaluate in the outer scope, while its own loop bindings shadow outer
+    // names in the loop condition, downward setup, and body.
+    inner_binds: Array(String) = []
+    if s.pre.size > 0 {
+      if t = s.pre[0].target, !s.pre[0].synthetic && t.ident.size > 0 && t.ident != "_" {
+        inner_binds.push(t.ident)
+      }
+    }
+    if s.pre.size > 1 {
+      if t = s.pre[1].target, !s.pre[1].synthetic && t.ident.size > 0 && t.ident != "_" {
+        inner_binds.push(t.ident)
+      }
+    }
+    bi = 0
+    while bi < s.body.size && (s.body[bi].for_kind == 4 || s.body[bi].for_kind == 5) {
+      if bt = s.body[bi].target, !s.body[bi].synthetic && bt.ident.size > 0 && bt.ident != "_" {
+        inner_binds.push(bt.ident)
+      }
+      bi += 1
+    }
+    sub_from = from
+    sub_to = to
+    df: Array(String) = []
+    dt: Array(Expr) = []
+    if rewrite_drop_names(from, to, inner_binds, df, dt) {
+      sub_from = df
+      sub_to = dt
+    }
+    if x = s.expr {
+      s.expr = rewrite_expr_names(x, from, to)
+    }
+    for pi, ps in s.pre {
+      if pi < 2 {
+        if pv = ps.value {
+          ps.value = rewrite_expr_names(pv, from, to)
+        }
+      } else {
+        rewrite_stmt_names(ps, sub_from, sub_to)
+      }
+    }
+    if x = s.cond {
+      s.cond = rewrite_expr_names(x, sub_from, sub_to)
+    }
+    rewrite_stmt_names_body(s.body, sub_from, sub_to)
+    rewrite_stmt_names_body(s.else_body, from, to)
+    return
+  }
+  if s.kind == st_if || s.kind == st_while {
+    cur_from = from
+    cur_to = to
+    for pre in s.pre {
+      rewrite_stmt_names(pre, cur_from, cur_to)
+      if pre.bind.size > 0 && pre.bind != "_" {
+        nf: Array(String) = []
+        nt: Array(Expr) = []
+        if rewrite_drop_names(cur_from, cur_to, [pre.bind], nf, nt) {
+          cur_from = nf
+          cur_to = nt
+        }
+      }
+    }
+    if x = s.cond {
+      s.cond = rewrite_expr_names(x, cur_from, cur_to)
+    }
+    bind_from = cur_from
+    bind_to = cur_to
+    if s.bind.size > 0 && s.bind != "_" {
+      bf: Array(String) = []
+      bt: Array(Expr) = []
+      if rewrite_drop_names(cur_from, cur_to, [s.bind], bf, bt) {
+        bind_from = bf
+        bind_to = bt
+      }
+    }
+    rewrite_stmt_names_body(s.then_body, bind_from, bind_to)
+    rewrite_stmt_names_body(s.body, bind_from, bind_to)
+    if s.else_bind.size > 0 && s.else_bind != "_" {
+      ef: Array(String) = []
+      et: Array(Expr) = []
+      if rewrite_drop_names(from, to, [s.else_bind], ef, et) {
+        rewrite_stmt_names_body(s.else_body, ef, et)
+      } else {
+        rewrite_stmt_names_body(s.else_body, from, to)
+      }
+    } else {
+      rewrite_stmt_names_body(s.else_body, from, to)
+    }
+    return
+  }
   if x = s.expr {
     s.expr = rewrite_expr_names(x, from, to)
   }

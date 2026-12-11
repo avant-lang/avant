@@ -1,0 +1,234 @@
+// Regression tests covering cross-module deferred method dispatch and interface
+// witness isolation, infinite-size recursive union value cycles, recursive
+// nilable union clone and equality synthesis, custom-arity hash methods before
+// derived Outer.hash synthesis, json.decode named-argument scope hygiene and
+// Error-type rejection, Hash(String, Int | Error) equality, non-root module
+// private equals and hash synthesis, ADT enum compare operator and sorting,
+// user class T alongside std.json and generic modules, and opaque FFI pointer
+// targets unaffected by unrelated module classes.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Cross-module deferred method dispatch: a.Box.new().apply((n) { n + 1 })
+  // must be rejected rather than dispatching to b.Box.apply.
+  t.test("cross-module-deferred-method-dispatch-rejected", () {
+    sub = "${dir}/cross_mod_deferred_dispatch"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub class Box {\n  pub x: Int = 1\n}\n")
+    _ = fs.write("${sub}/b.av", "pub class Box {\n  pub x: Int = 2\n\n  pub fn apply(f: fn(Int): Int): Int {\n    f(self.x)\n  }\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  _ = b.Box.new()\n  puts(a.Box.new().apply((n) {\n    n + 1\n  }))\n}\n")
+    out_p = "${sub}/out.bin"
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "a.Box.apply must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler emits frontend diagnostic without internal error for missing a.Box.apply: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_deferred_dispatch")
+    }
+    nil
+  })
+
+  // 2. Cross-module interface witness: passing b.Foo (lacking tag) to an
+  // interface requiring tag must be rejected even when a.Foo implements tag.
+  t.test("cross-module-interface-witness-rejected", () {
+    sub = "${dir}/cross_mod_iface_witness"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub class Foo {\n  pub fn tag: Int {\n    1\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "pub class Foo {\n  pub x: Int = 2\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\ninterface Tagged {\n  fn tag: Int\n}\n\na.Foo: Tagged\nb.Foo: Tagged\n\nfn use_t(x: T: Tagged): Int {\n  _ = x\n  0\n}\n\nfn main {\n  _ = use_t(a.Foo.new())\n  puts(use_t(b.Foo.new()))\n}\n")
+    out_p = "${sub}/out.bin"
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "b.Foo must be rejected as Tagged cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("does not implement Tagged"), "compiler reports b.Foo does not implement Tagged: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_iface_witness")
+    }
+    nil
+  })
+
+  // 3. Infinite-size value cycle through a recursive union and struct must be
+  // rejected cleanly without overflowing the compiler stack.
+  t.test("recursive-union-struct-value-cycle-rejected", () {
+    p = "${dir}/recursive_union_value_cycle.av"
+    _ = fs.write(p, "type U = A | Array(U)\n\nstruct A {\n  pub u: U\n}\n\nfn main {\n  xs: Array(U) = []\n  a = A { u: xs }\n  puts(a == a)\n}\n")
+    out_p = "${dir}/recursive_union_value_cycle.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "recursive union value cycle must be rejected cleanly without crashing (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("stack overflow") && !res.stderr.contains("not yet supported by the llvm back end"), "compiler emits frontend cycle diagnostic without stack overflow: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile recursive_union_value_cycle")
+    }
+    nil
+  })
+
+  // 4. Recursive nilable union type R = Nil | Array(R) in clone() and ==
+  // compiles and runs cleanly without overflowing the compiler stack.
+  t.test("recursive-nilable-union-clone-and-eq", () {
+    p = "${dir}/recursive_nilable_union_clone_eq.av"
+    _ = fs.write(p, "type R = Nil | Array(R)\n\nfn main {\n  inner: Array(R) = [nil]\n  a: R = [nil, inner]\n  b = a.clone()\n  empty: Array(R) = []\n  c: R = [nil, empty]\n  puts(\"\${a == b},\${a == c}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "recursive nilable union clone and == compiles and runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false", "recursive nilable union clone equals original and differs from non-equal value")
+    } else _ {
+      t.fail("failed to run recursive_nilable_union_clone_eq")
+    }
+    nil
+  })
+
+  // 5. Calling a custom-arity struct S.hash(seed: Int) before Outer.hash
+  // derives S.hash(Hasher) compiles and runs cleanly.
+  t.test("custom-hash-arity-before-derived-outer-hash", () {
+    p = "${dir}/custom_hash_before_outer_derive.av"
+    _ = fs.write(p, "struct S {\n  pub x: Int\n\n  pub fn hash(seed: Int): Int {\n    self.x + seed\n  }\n}\n\nfn call_hash_first(s: S): Int {\n  s.hash(5)\n}\n\nstruct Outer {\n  pub s: S\n\n  pub fn hash(h: Hasher) {\n    h.add(self.s)\n  }\n\n  pub fn equals(other: Outer): Bool {\n    self.s.x == other.s.x\n  }\n}\n\nfn main {\n  s = S { x: 10 }\n  v = call_hash_first(s)\n  h = Hash(Outer, Int).new()\n  h[Outer { s: s }] = v\n  puts(\"\${v},\${h[Outer { s: S { x: 10 } }] ?? 0}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "custom S.hash(Int) before derived Outer.hash compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "15,15", "custom S.hash(Int) and Hash(Outer, Int) both return 15")
+    } else _ {
+      t.fail("failed to run custom_hash_before_outer_derive")
+    }
+    nil
+  })
+
+  // 6a. json.decode named arguments resolve in the caller module scope.
+  t.test("json-decode-named-arg-caller-scope-allowed", () {
+    p = "${dir}/json_decode_named_arg_caller.av"
+    _ = fs.write(p, "import std.json\n\nstruct Box {\n  pub x: Int\n}\n\nfn my_depth: Int {\n  8\n}\n\nfn main {\n  v = json.decode(\"{\\\"x\\\": 42}\", Box, max_depth: my_depth()) else e {\n    puts(\"err:\${e.message}\")\n    return\n  }\n  puts(v.x)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "json.decode with caller helper in named arg compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "json.decode decodes expected field value")
+    } else _ {
+      t.fail("failed to run json_decode_named_arg_caller")
+    }
+    nil
+  })
+
+  // 6b. json.decode named arguments cannot access std.json's private jsonc binding.
+  t.test("json-decode-named-arg-private-jsonc-rejected", () {
+    p = "${dir}/json_decode_named_arg_private_jsonc.av"
+    _ = fs.write(p, "import std.json\n\nstruct Box {\n  pub x: Int\n}\n\nfn main {\n  _ = json.decode(\"{\\\"x\\\": 42}\", Box, max_depth: jsonc.avant_json_take_status())\n}\n")
+    out_p = "${dir}/json_decode_named_arg_private_jsonc.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "json.decode named arg referencing private jsonc must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0, "compiler emits diagnostic for private jsonc in json.decode named arg")
+    } else _ {
+      t.fail("failed to compile json_decode_named_arg_private_jsonc")
+    }
+    nil
+  })
+
+  // 7a. json.decode cleanly rejects user Error-marked types.
+  t.test("json-decode-error-type-myerr-rejected", () {
+    p = "${dir}/json_decode_myerr.av"
+    _ = fs.write(p, "import std.json\n\nclass MyErr: Error {\n  pub message: String = \"\"\n}\n\nfn main {\n  _ = json.decode(\"{\\\"message\\\": \\\"x\\\"}\", MyErr)\n}\n")
+    out_p = "${dir}/json_decode_myerr.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "json.decode on MyErr must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("<std.json codec>"), "compiler emits direct diagnostic rejecting json.decode on MyErr: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile json_decode_myerr")
+    }
+    nil
+  })
+
+  // 7b. json.decode cleanly rejects json.JsonError.
+  t.test("json-decode-error-type-json-error-rejected", () {
+    p = "${dir}/json_decode_json_error.av"
+    _ = fs.write(p, "import std.json\n\nfn main {\n  _ = json.decode(\"{\\\"message\\\": \\\"x\\\"}\", json.JsonError)\n}\n")
+    out_p = "${dir}/json_decode_json_error.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "json.decode on json.JsonError must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("<std.json codec>"), "compiler emits direct diagnostic rejecting json.decode on json.JsonError: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile json_decode_json_error")
+    }
+    nil
+  })
+
+  // 8. Hash(String, Int | MyErr) equality compiles and runs cleanly.
+  t.test("hash-string-union-with-error-equality", () {
+    p = "${dir}/hash_union_error_eq.av"
+    _ = fs.write(p, "class MyErr: Error {\n  pub message: String = \"\"\n  pub code: Int = 0\n\n  fn initialize(self.code) {}\n}\n\nfn main {\n  a = Hash(String, Int | MyErr).new()\n  b = Hash(String, Int | MyErr).new()\n  c = Hash(String, Int | MyErr).new()\n  e = MyErr.new(7)\n  a[\"ok\"] = 1\n  a[\"err\"] = e\n  b[\"ok\"] = 1\n  b[\"err\"] = e\n  c[\"ok\"] = 2\n  c[\"err\"] = e\n  puts(\"\${a == b},\${a == c}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Hash(String, Int | MyErr) equality compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false", "Hash(String, Int | MyErr) equality compares entries accurately")
+    } else _ {
+      t.fail("failed to run hash_union_error_eq")
+    }
+    nil
+  })
+
+  // 9. Non-root module struct Key with private fn equals and fn hash works in
+  // Array(Key) == and Hash(Key, Int) inside its declaring module.
+  t.test("non-root-module-private-equals-and-hash", () {
+    sub = "${dir}/non_root_private_eq_hash"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/helper.av", "struct Key {\n  id: Int\n  tag: Int\n\n  fn equals(other: Key): Bool {\n    self.id == other.id\n  }\n\n  fn hash(h: Hasher) {\n    h.add(self.id)\n  }\n}\n\npub fn check: String {\n  k1 = Key { id: 1, tag: 10 }\n  k2 = Key { id: 1, tag: 20 }\n  k3 = Key { id: 2, tag: 10 }\n  a = [k1]\n  b = [k2]\n  c = [k3]\n  m = Hash(Key, Int).new()\n  m[k1] = 42\n  \"\${a == b},\${a == c},\${m[k2] ?? 0}\"\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import helper\n\nfn main {\n  puts(helper.check())\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "non-root module Key with private equals/hash compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false,42", "Array(Key) == and Hash(Key, Int) use helper.Key's private equals and hash")
+    } else _ {
+      t.fail("failed to run non_root_private_eq_hash")
+    }
+    nil
+  })
+
+  // 10. ADT enum Shape with pub fn compare supports < and Array(Shape).sort().
+  t.test("adt-enum-compare-operator-and-sort", () {
+    p = "${dir}/adt_enum_compare_sort.av"
+    _ = fs.write(p, "enum Shape {\n  circle(Int)\n  square(Int)\n\n  pub fn rank: Int {\n    switch self {\n      case circle(r) { r }\n      case square(s) { s * 2 }\n    }\n  }\n\n  pub fn compare(other: Shape): Int {\n    self.rank() - other.rank()\n  }\n}\n\nfn main {\n  s1 = Shape.circle(5)\n  s2 = Shape.square(1)\n  s3 = Shape.circle(3)\n  xs = [s1, s2, s3]\n  xs.sort()\n  puts(\"\${s2 < s1},\${s1 < s3},\${xs[0].rank()},\${xs[1].rank()},\${xs[2].rank()}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "ADT enum compare operator and sort compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false,2,3,5", "ADT enum < and Array(Shape).sort() order by compare")
+    } else _ {
+      t.fail("failed to run adt_enum_compare_sort")
+    }
+    nil
+  })
+
+  // 11. Defining class T in main.av alongside import std.json and import genmod
+  // (which uses type parameter T) compiles and runs cleanly.
+  t.test("user-class-t-alongside-json-and-generic-module", () {
+    sub = "${dir}/user_class_t_generic"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/genmod.av", "pub fn id(x: T): T {\n  x\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import std.json\nimport genmod\n\nclass T {\n  pub x: Int = 1\n}\n\nfn main {\n  t = T.new()\n  s = json.encode(t)\n  v = genmod.id(42)\n  t2 = genmod.id(t)\n  puts(\"\${s}|\${v}|\${t2.x}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "class T alongside std.json and genmod compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "{\"x\":1}|42|1", "json.encode(T.new()) and genmod.id both work with user class T")
+    } else _ {
+      t.fail("failed to run user_class_t_generic")
+    }
+    nil
+  })
+
+  // 12. Unrelated module b.av defining class Ctx does not break a.av's
+  // lib m { fun f: Ptr(Ctx) }.
+  t.test("unrelated-module-class-does-not-break-opaque-ffi-ptr", () {
+    sub = "${dir}/unrelated_mod_opaque_ptr"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "lib m {\n  fun f: Ptr(Ctx)\n}\n\npub fn ok: Int {\n  1\n}\n")
+    _ = fs.write("${sub}/b.av", "pub class Ctx {\n  pub x: Int = 7\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  c = b.Ctx.new()\n  puts(\"\${a.ok()},\${c.x}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "unrelated b.Ctx does not break a's Ptr(Ctx) FFI declaration: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,7", "program importing both a and b runs cleanly")
+    } else _ {
+      t.fail("failed to run unrelated_mod_opaque_ptr")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -398,6 +398,7 @@ pub class InitEscape {
   pub active: Bool = false
   pub self_name: String = ""
   pub escaped: Bool = false
+  pub has_self_cycle: Bool = false
   pub defers: Array(Array(Stmt)) = []
 
   fn initialize(self.active, self.self_name) {
@@ -541,38 +542,49 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
         checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
       }
       esc_after_cond = esc.escaped
+      cyc_after_cond = esc.has_self_cycle
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.const_class_stores(st.then_body, in_init, self_name, owner_const, rw, esc)
       esc_then = esc.escaped
+      cyc_then = esc.has_self_cycle
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.const_class_stores(st.else_body, in_init, self_name, owner_const, rw, esc)
       esc_else = esc.escaped
+      cyc_else = esc.has_self_cycle
       esc.escaped = esc_then || esc_else
+      esc.has_self_cycle = cyc_then || cyc_else
       continue
     }
     if st.kind == st_while {
       checker_self.const_class_stores(st.pre, in_init, self_name, owner_const, rw, esc)
-      esc_before = esc.escaped
-      if c = st.cond {
-        checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
-      }
-      checker_self.const_class_stores(st.body, in_init, self_name, owner_const, rw, esc)
-      if !esc_before && esc.escaped && !checker_self.has_err() {
+      while !checker_self.has_err() {
+        esc_before = esc.escaped
+        cyc_before = esc.has_self_cycle
         if c = st.cond {
           checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
         }
         checker_self.const_class_stores(st.body, in_init, self_name, owner_const, rw, esc)
+        if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
+          break
+        }
       }
       checker_self.const_class_stores(st.else_body, in_init, self_name, owner_const, rw, esc)
       continue
     }
     if st.kind == st_assign {
       if t = st.target {
-        checker_self.const_class_stores_expr(t, in_init, self_name, owner_const, rw, esc)
+        direct_self_field = (t.kind == ex_name && t.implicit_field) || (t.kind == ex_field && !t.method_call && !t.fn_ref && (if o = t.object { init_is_direct_self(o, self_name) } else { false }))
+        if !direct_self_field {
+          checker_self.const_class_stores_expr(t, in_init, self_name, owner_const, rw, esc)
+        }
       }
       if v = st.value {
         self_cycle = esc.active && init_is_direct_self(v, self_name) && (if t = st.target { init_is_self_field_target(t, self_name) } else { false })
-        if !self_cycle {
+        if self_cycle {
+          esc.has_self_cycle = true
+        } else {
           checker_self.const_class_stores_expr(v, in_init, self_name, owner_const, rw, esc)
         }
       }
@@ -623,15 +635,21 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
     return
   }
   if e.kind == ex_name {
-    if esc.active && !esc.escaped && init_is_direct_self(e, self_name) {
+    if esc.active && !esc.escaped && (init_is_direct_self(e, self_name) || (esc.has_self_cycle && e.implicit_field)) {
       esc.escaped = true
     }
     return
   }
   if e.kind == ex_field {
     if !e.method_call && !e.fn_ref {
-      if obj = e.object, !init_is_direct_self(obj, self_name) {
-        checker_self.const_class_stores_expr(obj, in_init, self_name, owner_const, rw, esc)
+      if obj = e.object {
+        if init_is_direct_self(obj, self_name) {
+          if esc.active && esc.has_self_cycle {
+            esc.escaped = true
+          }
+        } else {
+          checker_self.const_class_stores_expr(obj, in_init, self_name, owner_const, rw, esc)
+        }
       }
       return
     }
@@ -677,13 +695,22 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
         return
       }
     }
-    for x in [e.inner, e.object, e.receiver] {
+    for x in [e.inner, e.object] {
       if y = x {
         checker_self.const_class_stores_expr(y, in_init, self_name, owner_const, rw, esc)
       }
     }
-    for a in e.args {
-      checker_self.const_class_stores_expr(a, in_init, self_name, owner_const, rw, esc)
+    ord_i = 0
+    while ord_i < e.args.size {
+      ai = ord_i
+      if ord = e.arg_order, ord.size == e.args.size {
+        ai = ord[ord_i]
+      }
+      checker_self.const_class_stores_expr(e.args[ai], in_init, self_name, owner_const, rw, esc)
+      ord_i += 1
+    }
+    if r = e.receiver {
+      checker_self.const_class_stores_expr(r, in_init, self_name, owner_const, rw, esc)
     }
     if b = e.block {
       if e.callee == "spawn" || e.callee == "parallel" {
@@ -697,10 +724,13 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       } else if e.callee == "with" || e.callee == "try_with" {
         checker_self.const_class_stores(b.body, in_init, self_name, owner_const, rw, esc)
       } else {
-        esc_before = esc.escaped
-        checker_self.const_class_stores(b.body, in_init, self_name, owner_const, rw, esc)
-        if !esc_before && esc.escaped && !checker_self.has_err() {
+        while !checker_self.has_err() {
+          esc_before = esc.escaped
+          cyc_before = esc.has_self_cycle
           checker_self.const_class_stores(b.body, in_init, self_name, owner_const, rw, esc)
+          if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
+            break
+          }
         }
       }
     }
@@ -747,22 +777,33 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
     }
     esc_after_cond = esc.escaped
+    cyc_after_cond = esc.has_self_cycle
     esc_any = esc_after_cond
+    cyc_any = cyc_after_cond
     for cs in e.cases {
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.const_class_stores(cs.body, in_init, self_name, owner_const, rw, esc)
       if esc.escaped {
         esc_any = true
       }
+      if esc.has_self_cycle {
+        cyc_any = true
+      }
     }
     if e.else_body.size > 0 {
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.const_class_stores(e.else_body, in_init, self_name, owner_const, rw, esc)
       if esc.escaped {
         esc_any = true
       }
+      if esc.has_self_cycle {
+        cyc_any = true
+      }
     }
     esc.escaped = esc_any
+    esc.has_self_cycle = cyc_any
     return
   }
   if e.kind == ex_binary {
@@ -1522,38 +1563,49 @@ pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String,
         checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
       }
       esc_after_cond = esc.escaped
+      cyc_after_cond = esc.has_self_cycle
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.handle_stores(st.then_body, in_init, self_name, owner_ty, esc)
       esc_then = esc.escaped
+      cyc_then = esc.has_self_cycle
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.handle_stores(st.else_body, in_init, self_name, owner_ty, esc)
       esc_else = esc.escaped
+      cyc_else = esc.has_self_cycle
       esc.escaped = esc_then || esc_else
+      esc.has_self_cycle = cyc_then || cyc_else
       continue
     }
     if st.kind == st_while {
       checker_self.handle_stores(st.pre, in_init, self_name, owner_ty, esc)
-      esc_before = esc.escaped
-      if c = st.cond {
-        checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
-      }
-      checker_self.handle_stores(st.body, in_init, self_name, owner_ty, esc)
-      if !esc_before && esc.escaped && !checker_self.has_err() {
+      while !checker_self.has_err() {
+        esc_before = esc.escaped
+        cyc_before = esc.has_self_cycle
         if c = st.cond {
           checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
         }
         checker_self.handle_stores(st.body, in_init, self_name, owner_ty, esc)
+        if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
+          break
+        }
       }
       checker_self.handle_stores(st.else_body, in_init, self_name, owner_ty, esc)
       continue
     }
     if st.kind == st_assign {
       if t = st.target {
-        checker_self.handle_stores_expr(t, in_init, self_name, owner_ty, esc)
+        direct_self_field = (t.kind == ex_name && t.implicit_field) || (t.kind == ex_field && !t.method_call && !t.fn_ref && (if o = t.object { init_is_direct_self(o, self_name) } else { false }))
+        if !direct_self_field {
+          checker_self.handle_stores_expr(t, in_init, self_name, owner_ty, esc)
+        }
       }
       if v = st.value {
         self_cycle = esc.active && init_is_direct_self(v, self_name) && (if t = st.target { init_is_self_field_target(t, self_name) } else { false })
-        if !self_cycle {
+        if self_cycle {
+          esc.has_self_cycle = true
+        } else {
           checker_self.handle_stores_expr(v, in_init, self_name, owner_ty, esc)
         }
       }
@@ -1622,15 +1674,21 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
     return
   }
   if e.kind == ex_name {
-    if esc.active && !esc.escaped && init_is_direct_self(e, self_name) {
+    if esc.active && !esc.escaped && (init_is_direct_self(e, self_name) || (esc.has_self_cycle && e.implicit_field)) {
       esc.escaped = true
     }
     return
   }
   if e.kind == ex_field {
     if !e.method_call && !e.fn_ref {
-      if obj = e.object, !init_is_direct_self(obj, self_name) {
-        checker_self.handle_stores_expr(obj, in_init, self_name, owner_ty, esc)
+      if obj = e.object {
+        if init_is_direct_self(obj, self_name) {
+          if esc.active && esc.has_self_cycle {
+            esc.escaped = true
+          }
+        } else {
+          checker_self.handle_stores_expr(obj, in_init, self_name, owner_ty, esc)
+        }
       }
       return
     }
@@ -1665,13 +1723,22 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
         }
       }
     }
-    for x in [e.inner, e.object, e.receiver] {
+    for x in [e.inner, e.object] {
       if y = x {
         checker_self.handle_stores_expr(y, in_init, self_name, owner_ty, esc)
       }
     }
-    for a in e.args {
-      checker_self.handle_stores_expr(a, in_init, self_name, owner_ty, esc)
+    ord_i = 0
+    while ord_i < e.args.size {
+      ai = ord_i
+      if ord = e.arg_order, ord.size == e.args.size {
+        ai = ord[ord_i]
+      }
+      checker_self.handle_stores_expr(e.args[ai], in_init, self_name, owner_ty, esc)
+      ord_i += 1
+    }
+    if r = e.receiver {
+      checker_self.handle_stores_expr(r, in_init, self_name, owner_ty, esc)
     }
     if b = e.block {
       if e.callee == "spawn" || e.callee == "parallel" {
@@ -1682,10 +1749,13 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
       } else if e.callee == "with" || e.callee == "try_with" {
         checker_self.handle_stores(b.body, in_init, self_name, owner_ty, esc)
       } else {
-        esc_before = esc.escaped
-        checker_self.handle_stores(b.body, in_init, self_name, owner_ty, esc)
-        if !esc_before && esc.escaped && !checker_self.has_err() {
+        while !checker_self.has_err() {
+          esc_before = esc.escaped
+          cyc_before = esc.has_self_cycle
           checker_self.handle_stores(b.body, in_init, self_name, owner_ty, esc)
+          if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
+            break
+          }
         }
       }
     }
@@ -1705,22 +1775,33 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
       checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
     }
     esc_after_cond = esc.escaped
+    cyc_after_cond = esc.has_self_cycle
     esc_any = esc_after_cond
+    cyc_any = cyc_after_cond
     for cs in e.cases {
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.handle_stores(cs.body, in_init, self_name, owner_ty, esc)
       if esc.escaped {
         esc_any = true
       }
+      if esc.has_self_cycle {
+        cyc_any = true
+      }
     }
     if e.else_body.size > 0 {
       esc.escaped = esc_after_cond
+      esc.has_self_cycle = cyc_after_cond
       checker_self.handle_stores(e.else_body, in_init, self_name, owner_ty, esc)
       if esc.escaped {
         esc_any = true
       }
+      if esc.has_self_cycle {
+        cyc_any = true
+      }
     }
     esc.escaped = esc_any
+    esc.has_self_cycle = cyc_any
     return
   }
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {

@@ -951,6 +951,18 @@ pub class Checker {
     "break inside a lambda given to ${builtin}: the lambda has no loop of its own to leave; ${way}"
   }
 
+  pub fn rescan_defers(body: Array(Stmt)) {
+    if !self.has_err() && self.pending_arrays.size > 0 {
+      di = body.size - 1
+      while di >= 0 {
+        if body[di].kind == st_defer {
+          self.scan_pending_stmt(body[di])
+        }
+        di -= 1
+      }
+    }
+  }
+
   pub fn check_body(body: Array(Stmt), expected: Ty, at_tail: Bool) {
     for i, stmt in body {
       last = false
@@ -967,15 +979,7 @@ pub class Checker {
         fact_after_stmt(stmt)
       }
     }
-    if !self.has_err() && self.pending_arrays.size > 0 {
-      di = body.size - 1
-      while di >= 0 {
-        if body[di].kind == st_defer {
-          self.scan_pending_stmt(body[di])
-        }
-        di -= 1
-      }
-    }
+    rescan_defers(body)
   }
 
   pub fn check_block(body: Array(Stmt), expected: Ty, at_tail: Bool) {
@@ -3529,7 +3533,7 @@ pub class Checker {
           if ms.is_method_of(object) {
             owner_hit = true
           } else {
-            if object.origin.size > 0 && ms.node.generic && ms.owner == object.origin {
+            if object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name {
               owner_hit = true
             }
           }
@@ -3558,7 +3562,7 @@ pub class Checker {
           if ms.is_method_of(object) {
             owner_hit = true
           } else {
-            if object.origin.size > 0 && ms.node.generic && ms.owner == object.origin {
+            if object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name {
               owner_hit = true
             }
           }
@@ -4130,6 +4134,8 @@ pub class Checker {
       refuse_block_param_outer(b, "Array.new")
       self.push_scope()
       bind(b.params[0], t_int())
+      saved_for = self.walk.for_names.size
+      note_for_var(b.params[0], 10)
       region_stamp = self.facts.stamp
       region_uses = self.facts.use_cont.size
       region_kills = self.facts.kill_cont.size
@@ -4141,6 +4147,7 @@ pub class Checker {
       bt = check_block_value_as(b, true, elem)
       inline_leave(s)
       self.loop_depth = saved_loops
+      self.end_for_vars(saved_for)
       self.pop_scope()
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
@@ -8000,6 +8007,7 @@ pub class Checker {
     for stmt in body {
       check_block_stmt(stmt, self.return_type, false)
     }
+    rescan_defers(body)
     self.pop_scope()
   }
 
@@ -8056,6 +8064,7 @@ pub class Checker {
     for stmt in arm.body {
       check_block_stmt(stmt, self.return_type, false)
     }
+    rescan_defers(arm.body)
     for bn in arm_binds {
       self.pending_detach(bn)
     }
@@ -8086,6 +8095,7 @@ pub class Checker {
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
             self.register_spawn_pending_expr(e, "")
+            rescan_defers(body)
             for bn in arm_binds {
               self.pending_detach(bn)
             }
@@ -8095,6 +8105,7 @@ pub class Checker {
           }
         }
         check_block_stmt(stmt, self.return_type, false)
+        rescan_defers(body)
         for bn in arm_binds {
           self.pending_detach(bn)
         }
@@ -8104,6 +8115,7 @@ pub class Checker {
       }
       check_block_stmt(stmt, self.return_type, false)
     }
+    rescan_defers(body)
     for bn in arm_binds {
       self.pending_detach(bn)
     }
@@ -8248,6 +8260,7 @@ pub class Checker {
         for stmt in block.body {
           check_block_stmt(stmt, self.return_type, false)
         }
+        rescan_defers(block.body)
         self.pop_scope()
         return t_void()
       }
@@ -8263,6 +8276,7 @@ pub class Checker {
           scan_pending_expr(e)
           ty = check_expr(e)
           self.register_spawn_pending_expr(e, "")
+          rescan_defers(block.body)
           self.pop_scope()
           return ty
         }
@@ -8309,6 +8323,7 @@ pub class Checker {
               self.pop_scope()
               return t_int()
             }
+            rescan_defers(block.body)
             self.pop_scope()
             return ty
           }
@@ -8317,6 +8332,7 @@ pub class Checker {
           // A lambda's last statement may be its `return`.
           if x = stmt.expr {
             check_block_stmt(stmt, self.return_type, false)
+            rescan_defers(block.body)
             self.pop_scope()
             return self.return_type
           }
@@ -8337,6 +8353,7 @@ pub class Checker {
       }
       check_block_stmt(stmt, self.return_type, false)
     }
+    rescan_defers(block.body)
     self.pop_scope()
     t_int()
   }
@@ -8357,6 +8374,7 @@ pub class Checker {
           scan_pending_expr(e)
           ty = check_expr(e)
           self.register_spawn_pending_expr(e, "")
+          rescan_defers(b.body)
           return ty
         }
       }
@@ -8372,6 +8390,7 @@ pub class Checker {
       fact_after_stmt(st)
       i += 1
     }
+    rescan_defers(b.body)
     t_void()
   }
 
@@ -8596,16 +8615,19 @@ pub class Checker {
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
             self.register_spawn_pending_expr(e, "")
+            rescan_defers(body)
             self.pop_scope()
             return ty
           }
         }
         check_block_stmt(stmt, self.return_type, false)
+        rescan_defers(body)
         self.pop_scope()
         return t_void()
       }
       check_block_stmt(stmt, self.return_type, false)
     }
+    rescan_defers(body)
     self.pop_scope()
     t_void()
   }
@@ -8786,6 +8808,7 @@ pub class Checker {
         check_block_stmt(st, self.return_type, false)
       }
     }
+    rescan_defers(body)
     self.pop_scope()
     result
   }

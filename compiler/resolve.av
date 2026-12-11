@@ -449,6 +449,85 @@ pub class TypeResolver {
     get_named(name)
   }
 
+  pub fn has_tparam(name: String): Bool {
+    self.tparams.has(name)
+  }
+
+  // Whether bare type name `name` is visible in `mod_name`: declared in
+  // `mod_name`, `pub`-exported by a prelude module, or `pub`-exported by a
+  // module imported by `mod_name` (respecting selective imports for `std.*`).
+  pub fn has_visible_type(mod_name: String, name: String): Bool {
+    if t = get_named_in(mod_name, name) {
+      return true
+    }
+    if p = self.program {
+      if t = get_named_in("prelude", name), type_is_pub(p, "prelude", name) {
+        return true
+      }
+      for info in p.mods {
+        if info.name == mod_name {
+          for imp in info.imports {
+            if imp != mod_name && (!imp.starts_with("std.") || selected_from(mod_name, imp, name)) && type_is_pub(p, imp, name) {
+              if t2 = get_named_in(imp, name) {
+                return true
+              }
+            }
+          }
+          break
+        }
+      }
+      for info in p.mods {
+        if info.name != mod_name && info.name.starts_with("prelude_") && type_is_pub(p, info.name, name) {
+          if t3 = get_named_in(info.name, name) {
+            return true
+          }
+        }
+      }
+    }
+    false
+  }
+
+  // Map of bare type names visible in `mod_name` (declared in `mod_name`,
+  // `pub`-exported by a prelude module, or `pub`-exported by an imported
+  // module, respecting selective imports for `std.*`).
+  pub fn named_visible_in(mod_name: String): Hash(String, Int) {
+    out = Hash(String, Int).new()
+    imps = Set(String).new()
+    if p = self.program {
+      for info in p.mods {
+        if info.name == mod_name {
+          for imp in info.imports {
+            imps.add(imp)
+          }
+          break
+        }
+      }
+    }
+    for i, name in self.type_names {
+      m = self.type_name_mods[i]
+      if m == mod_name {
+        if id = self.named.get(type_key(m, name)) {
+          out[name] = id
+        }
+      } else if p = self.program {
+        if m == "prelude" || m.starts_with("prelude_") {
+          if type_is_pub(p, m, name) {
+            if id = self.named.get(type_key(m, name)) {
+              out[name] = id
+            }
+          }
+        } else if imps.has(m) {
+          if (!m.starts_with("std.") || selected_from(mod_name, m, name)) && type_is_pub(p, m, name) {
+            if id = self.named.get(type_key(m, name)) {
+              out[name] = id
+            }
+          }
+        }
+      }
+    }
+    out
+  }
+
   // The opaque C type name of module mod_name, or nil.
   pub fn get_opaque_in(mod_name: String, name: String): Ty? {
     if id = self.opaques.get(type_key(mod_name, name)) {
@@ -743,6 +822,10 @@ pub class TypeResolver {
           // module's (a C layout's name is its module's).
           self.c_scalar_ok = saved
           return ty_ptr(own)
+        }
+        if opq = get_opaque_in(self.scope_mod, inner.name), !has_visible_type(self.scope_mod, inner.name) {
+          self.c_scalar_ok = saved
+          return ty_ptr(opq)
         }
       }
       pt = no_hasher(resolve_uninline(inner), inner, "a Ptr")
@@ -1714,7 +1797,7 @@ pub fn note_ptr_opaque_skip(tn: TypeName, resolver: TypeResolver, skip: Set(Stri
         if type_is_builtin(inner.name) {
           return
         }
-        if existing = resolver.get_named(inner.name) {
+        if resolver.has_visible_type(mod_name, inner.name) {
           return
         }
         if skip.has(inner.name) {
@@ -1771,7 +1854,7 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
   }
   fns = program_all_functions(program)
   for fnn in fns {
-    names = collect_fn_type_params(fnn, resolver.named)
+    names = collect_fn_type_params(fnn, resolver.named_visible_in(fnn.mod_name))
     skip = Set(String).new()
     for name in names {
       skip.add(name)
@@ -2146,12 +2229,8 @@ pub fn load_types(program: Program): TypeResolver {
     }
   }
   for lib_def in program.libs {
-    if existing = resolver.get_named(lib_def.name) {
+    if resolver.has_visible_type(lib_def.mod_name, lib_def.name) {
       resolver.fail(lib_def.loc, "lib ${lib_def.name} collides with a type")
-    } else {
-      if flag = resolver.collide.get(lib_def.name) {
-        resolver.fail(lib_def.loc, "lib ${lib_def.name} collides with a type")
-      }
     }
   }
   for al in program.aliases {
@@ -2229,7 +2308,30 @@ fn value_cycle_dfs(resolver: TypeResolver, ty: Ty, color: Hash(String, Int), rep
     color[key] = 2
     return found
   }
-  if ty.is_union() && !ty.rec {
+  if ty.is_union() {
+    if ty.rec {
+      key = "rec:${resolver.type_key(ty.mod_name, ty.name)}"
+      state = color.get(key) ?? 0
+      if state == 2 {
+        return false
+      }
+      if state == 1 {
+        if reported.get(key).is_nil() {
+          reported[key] = 1
+          resolver.fail(loc, "type ${ty.name} is infinite through a value cycle; break the cycle with a class or Array")
+        }
+        return true
+      }
+      color[key] = 1
+      found = false
+      for m in ty.members {
+        if value_cycle_dfs(resolver, m, color, reported, loc) {
+          found = true
+        }
+      }
+      color[key] = 2
+      return found
+    }
     found = false
     for m in ty.members {
       if value_cycle_dfs(resolver, m, color, reported, loc) {

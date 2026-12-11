@@ -479,15 +479,21 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     if inn = e.inner {
       checker_self.init_expr(w, inn, set, deferred)
     }
+    ord_i = 0
+    while ord_i < e.args.size {
+      ai = ord_i
+      if ord = e.arg_order, ord.size == e.args.size {
+        ai = ord[ord_i]
+      }
+      checker_self.init_expr(w, e.args[ai], set, deferred)
+      ord_i += 1
+    }
     if r = e.receiver {
       if r.kind == ex_name && r.ident == w.self_name {
         checker_self.init_escape(w, e.loc, set, "a method of self is called")
       } else {
         checker_self.init_expr(w, r, set, deferred)
       }
-    }
-    for a in e.args {
-      checker_self.init_expr(w, a, set, deferred)
     }
     if b = e.block {
       // A trailing block (`each`, `times`, ...) may run any number of

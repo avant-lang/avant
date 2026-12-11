@@ -1220,7 +1220,7 @@ pub fn (checker_self: Checker) check_interface_sigs {
     saved = checker_self.current_module
     checker_self.current_module = idef.mod_name
     for method in idef.methods {
-      raw = collect_fn_type_params(method, checker_self.resolver.named)
+      raw = collect_fn_type_params(method, checker_self.resolver.named_visible_in(idef.mod_name))
       vars: Array(String) = []
       for name in raw {
         if !idef.type_params.has(name) {
@@ -1610,7 +1610,7 @@ pub fn (checker_self: Checker) load_iface_method(idef: InterfaceDef, method: Fun
   }
   cloned = clone_function(method)
   subst_function_types(cloned, idef.type_params, arg_tns)
-  raw = collect_fn_type_params(cloned, checker_self.resolver.named)
+  raw = collect_fn_type_params(cloned, checker_self.resolver.named_visible_in(idef.mod_name))
   vars: Array(String) = []
   for name in raw {
     if !idef.type_params.has(name) {
@@ -1776,16 +1776,19 @@ pub fn (checker_self: Checker) diff_note(concrete: Ty, label: String, name: Stri
 
 pub fn (checker_self: Checker) witness_fits(sig: FuncSig, concrete: Ty): Bool {
   owner = impl_type_key(concrete)
-  if concrete.origin.size > 0 && sig.owner == concrete.origin && sig.node.generic {
+  if concrete.origin.size > 0 && sig.owner == concrete.origin && sig.node.owner_mod == concrete.mod_name && sig.node.generic {
     if recv = sig.node.receiver {
       checker_self.resolver.set_tparams(sig.node.type_params)
+      saved_scope = checker_self.resolver.scope_mod
+      checker_self.resolver.scope_mod = sig.node.mod_name
       pat = checker_self.resolver.resolve(recv.type)
       checker_self.pull_resolve()
+      checker_self.resolver.scope_mod = saved_scope
       checker_self.resolver.clear_tparams()
       if checker_self.has_err() {
         return false
       }
-      if pat.origin == concrete.origin && pat.ty_args.size == concrete.ty_args.size {
+      if pat.origin == concrete.origin && pat.mod_name == concrete.mod_name && pat.ty_args.size == concrete.ty_args.size {
         keys: Array(String) = []
         vals: Array(Ty) = []
         for i, ty_arg in pat.ty_args {
@@ -1812,7 +1815,7 @@ pub fn (checker_self: Checker) witness_fits(sig: FuncSig, concrete: Ty): Bool {
       }
     }
   }
-  if sig.owner == owner {
+  if sig.owner == owner && sig.node.owner_mod == concrete.mod_name {
     checker_self.wit_params = sig.params
     checker_self.wit_ret = sig.ret
     checker_self.wit_vars = sig.node.type_params

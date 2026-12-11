@@ -505,18 +505,22 @@ fn cov_parse_u(s: String): Int {
 }
 
 fn cov_read_hit(buf: String, slot: Int): Int {
+  if slot < 0 || slot > buf.size / 8 {
+    return 0
+  }
   off = slot * 8
-  if off < 0 {
+  if off + 8 > buf.size {
     return 0
   }
-  if off + 4 > buf.size {
-    return 0
+  if buf[off + 7] >= 128 {
+    return Int.max
   }
-  b0 = buf[off]
-  b1 = buf[off + 1]
-  b2 = buf[off + 2]
-  n = b0 + b1 * 256
-  n += b2 * 65536
+  n = 0
+  i = 7
+  while i >= 0 {
+    n = (n << 8) | buf[off + i]
+    i -= 1
+  }
   n
 }
 
