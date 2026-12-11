@@ -1065,7 +1065,13 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
   tparams = collect_fn_type_params(fnn, checker_self.resolver.named)
   checker_self.resolver.set_tparams(tparams)
   if fnn.owner.size > 0 {
-    if found = checker_self.lookup_named_type(fnn.owner, fnn.loc, "") {
+    owner_mod_hint = if fnn.owner_mod.size > 0 { fnn.owner_mod } else { fnn.mod_name }
+    if found = checker_self.resolver.get_named_in(owner_mod_hint, fnn.owner) {
+      owner_ty = found
+      owner_key = found.name
+      fnn.owner_mod = found.mod_name
+      has_owner = true
+    } else if found = checker_self.lookup_named_type(fnn.owner, fnn.loc, "") {
       owner_ty = found
       owner_key = found.name
       fnn.owner_mod = found.mod_name

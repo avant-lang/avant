@@ -1,0 +1,175 @@
+// Regression tests covering tuple destructuring arity checks on custom
+// iterators, channels, sets, and hash key/value views; scanner translation
+// rejection of bare/stacked brace quantifiers and POSIX bracket expressions
+// used as character-class range upper bounds; cross-module same-name clone
+// derivation and plain enum helper methods; and ADT multi-field payload layout
+// name separation from user structs and sibling ADTs.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Custom iterator next() returning a 3-tuple cannot be destructured into 2 variables.
+  t.test("for-iter-next-tuple-arity-mismatch-rejected", () {
+    p = "${dir}/for_iter_next_arity_bad.av"
+    _ = fs.write(p, "class TripleIter {\n  pub fn next: (Int, Int, Int)? {\n    nil\n  }\n}\n\nfn main {\n  it = TripleIter.new()\n  for (a, b) in it {\n    _ = a + b\n  }\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 1b. Channel((Int, Int, Int)) cannot be destructured into 2 variables in a for loop.
+  t.test("for-channel-recv-tuple-arity-mismatch-rejected", () {
+    p = "${dir}/for_channel_arity_bad.av"
+    _ = fs.write(p, "import std.sync\n\nfn main {\n  ch = sync.Channel((Int, Int, Int)).new(1)\n  ch.close()\n  for (a, b) in ch {\n    _ = a + b\n  }\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 1c. Positive control: Channel((Int, Int)) destructured into 2 variables compiles and runs.
+  t.test("for-channel-recv-tuple-matching-arity-allowed", () {
+    p = "${dir}/for_channel_arity_ok.av"
+    _ = fs.write(p, "import std.sync\n\nfn main {\n  ch = sync.Channel((Int, Int)).new(2)\n  ch.send((3, 4))\n  ch.send((10, 20))\n  ch.close()\n  total = 0\n  for (a, b) in ch {\n    total += a + b\n  }\n  puts(total)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "for (a, b) in Channel((Int, Int)) compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "37", "for (a, b) in Channel((Int, Int)) sums all elements")
+    } else _ {
+      t.fail("failed to run for_channel_arity_ok")
+    }
+    nil
+  })
+
+  // 2a. Set((Int, Int, Int)) cannot be destructured into 2 variables in a for loop.
+  t.test("for-set-tuple-arity-mismatch-rejected", () {
+    p = "${dir}/for_set_arity_bad.av"
+    _ = fs.write(p, "fn main {\n  s: Set((Int, Int, Int)) = [(1, 2, 3)]\n  for (a, b) in s {\n    _ = a + b\n  }\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 2b. Hash.values() yielding a 3-tuple cannot be destructured into 2 variables.
+  t.test("for-hash-values-tuple-arity-mismatch-rejected", () {
+    p = "${dir}/for_hash_values_arity_bad.av"
+    _ = fs.write(p, "fn main {\n  h: Hash(String, (Int, Int, Int)) = [\"k\": (1, 2, 3)]\n  for (a, b) in h.values() {\n    _ = a + b\n  }\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 2c. Hash.keys() yielding a 3-tuple cannot be destructured into 2 variables.
+  t.test("for-hash-keys-tuple-arity-mismatch-rejected", () {
+    p = "${dir}/for_hash_keys_arity_bad.av"
+    _ = fs.write(p, "fn main {\n  h: Hash((Int, Int, Int), String) = [(1, 2, 3): \"v\"]\n  for (a, b) in h.keys() {\n    _ = a + b\n  }\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 2d. Positive control: Hash.values() yielding a 2-tuple destructured into 2 variables runs cleanly.
+  t.test("for-hash-values-tuple-matching-arity-allowed", () {
+    p = "${dir}/for_hash_values_arity_ok.av"
+    _ = fs.write(p, "fn main {\n  h: Hash(String, (Int, Int)) = [\"a\": (2, 5), \"b\": (10, 20)]\n  total = 0\n  for (a, b) in h.values() {\n    total += a + b\n  }\n  puts(total)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "for (a, b) in h.values() compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "37", "for (a, b) in h.values() sums all elements")
+    } else _ {
+      t.fail("failed to run for_hash_values_arity_ok")
+    }
+    nil
+  })
+
+  // 3. Bare and stacked brace quantifiers (`{1,2}`, `a+{2}`, `a{2}{3}`) stay on
+  // PCRE2 and return RegexError at runtime.
+  t.test("regex-bare-and-stacked-brace-quantifiers-rejected", () {
+    p = "${dir}/re_bare_brace_quant.av"
+    bin = "${dir}/re_bare_brace_quant"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"{1,2}\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"a+{2}\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r3 = switch regex.Regex.compile(\"a{2}{3}\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_bare_brace_quant compiles: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): {1,2}"), "{1,2} stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): a+{2}"), "a+{2} stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): a{2}{3}"), "a{2}{3} stays on PCRE2: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_bare_brace_quant")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_bare_brace_quant runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "err:err:err", "bare and stacked brace quantifiers return RegexError")
+    } else _ {
+      t.fail("failed to run re_bare_brace_quant")
+    }
+    nil
+  })
+
+  // 4. POSIX bracket expressions used as character-class range upper bounds
+  // (`[0-[:digit:]]`, `[0-[.a.]]`, `[0-[=a=]]`) stay on PCRE2 and return RegexError.
+  t.test("regex-posix-class-range-upper-bound-rejected", () {
+    p = "${dir}/re_posix_range_hi.av"
+    bin = "${dir}/re_posix_range_hi"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"[0-[:digit:]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"[0-[.a.]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r3 = switch regex.Regex.compile(\"[0-[=a=]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_posix_range_hi compiles: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [0-[:digit:]]"), "[0-[:digit:]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [0-[.a.]]"), "[0-[.a.]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [0-[=a=]]"), "[0-[=a=]] stays on PCRE2: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_posix_range_hi")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_posix_range_hi runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "err:err:err", "POSIX range upper bounds return RegexError")
+    } else _ {
+      t.fail("failed to run re_posix_range_hi")
+    }
+    nil
+  })
+
+  // 5. Cross-module same-name class, struct, and ADT clone() derivation.
+  t.test("cross-module-same-name-clone-derivation", () {
+    sub = "${dir}/cross_mod_clone"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/other.av", "pub class Node {\n  pub x: Int = 0\n}\n\npub struct Pair {\n  pub v: Int = 0\n}\n\npub enum Item {\n  a(Int)\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import other\n\nclass Node {\n  pub x: Int = 1\n}\n\nstruct Pair {\n  pub v: Int = 2\n}\n\nenum Item {\n  a(Array(Int))\n  b\n}\n\nfn main {\n  n1 = other.Node.new().clone()\n  n2 = main.Node.new().clone()\n  p1 = other.Pair { v: 10 }.clone()\n  p2 = main.Pair { v: 20 }.clone()\n  i1 = other.Item.a(5).clone()\n  i2 = main.Item.a([7]).clone()\n  i3 = main.Item.b.clone()\n  o1 = switch i1 {\n    case a(v) { v }\n  }\n  o2 = switch i2 {\n    case a(xs) { xs[0] }\n    case b { 0 }\n  }\n  o3 = switch i3 {\n    case a(_) { 1 }\n    case b { 9 }\n  }\n  puts(\"\${n1.x},\${n2.x},\${p1.v},\${p2.v},\${o1},\${o2},\${o3}\")\n}\n")
+    if run_res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(run_res.status, 0, "cross-module same-name clone compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "0,1,10,20,5,7,9", "cross-module same-name clone produces expected values")
+    } else _ {
+      t.fail("failed to run cross_mod_clone")
+    }
+    nil
+  })
+
+  // 6. Cross-module same-name plain enum helper methods (from_i, from_name, members).
+  t.test("cross-module-same-name-plain-enum-helpers", () {
+    sub = "${dir}/cross_mod_plain_enum"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/other.av", "pub enum Color {\n  green\n  yellow\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import other\n\nenum Color {\n  red\n  blue\n}\n\nfn main {\n  a = main.Color.from_i(0) ?? main.Color.blue\n  b = main.Color.from_name(\"blue\") ?? main.Color.red\n  c = main.Color.members().size\n  d = other.Color.from_i(0) ?? other.Color.yellow\n  e = other.Color.from_name(\"yellow\") ?? other.Color.green\n  f = other.Color.members().size\n  puts(\"\${a},\${b},\${c},\${d},\${e},\${f}\")\n}\n")
+    if run_res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(run_res.status, 0, "cross-module same-name plain enum helpers compile and run: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "red,blue,2,green,yellow,2", "cross-module same-name plain enum helpers return expected values")
+    } else _ {
+      t.fail("failed to run cross_mod_plain_enum")
+    }
+    nil
+  })
+
+  // 7. ADT multi-field payload layout name separation from user structs and sibling ADTs.
+  t.test("adt-payload-layout-name-separation", () {
+    p = "${dir}/adt_payload_layout_sep.av"
+    _ = fs.write(p, "enum Foo {\n  bar(Int, String)\n}\n\nstruct Foo__bar {\n  pub x: Float64\n}\n\nenum A {\n  b__c(Int, Int)\n}\n\nenum A__b {\n  c(Int, String)\n}\n\nfn main {\n  f = Foo.bar(3, \"hi\")\n  fb = Foo__bar { x: 2.5 }\n  a = A.b__c(4, 5)\n  ab = A__b.c(6, \"ok\")\n  r1 = switch f {\n    case bar(n, s) { \"\${n}:\${s}\" }\n  }\n  r2 = switch a {\n    case b__c(x, y) { x + y }\n  }\n  r3 = switch ab {\n    case c(n, s) { \"\${n}:\${s}\" }\n  }\n  puts(\"\${r1},\${fb.x},\${r2},\${r3}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "ADT payload layout separation compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "3:hi,2.5,9,6:ok", "ADT payload layout separation produces expected output")
+    } else _ {
+      t.fail("failed to run adt_payload_layout_sep")
+    }
+    nil
+  })
+
+  t.finish()
+}

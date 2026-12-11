@@ -1337,6 +1337,14 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
       checker_self.pull_resolve()
       return tt
     }
+    if t = checker_self.resolver.get_named_in(recv.mod_name, recv.ident) {
+      for sig in checker_self.methods {
+        if sig.is_method_of(t) && sig.name == callee && sig.node.type_method {
+          return t
+        }
+      }
+    }
+    return none
   }
   segs: Array(String) = []
   if !checker_self.ident_chain(recv, segs) {
@@ -1530,6 +1538,22 @@ pub fn is_builtin_type_name(name: String): Bool {
 // and not a value.
 pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
   none: Ty? = nil
+  if recv.kind == ex_name && (recv.derived || recv.mod_name.size > 0) {
+    if recv.derived {
+      if t = checker_self.resolver.get_named_in(recv.mod_name, recv.ident), t.is_enum() || t.is_adt() {
+        return t
+      }
+      return none
+    }
+    if checker_self.qualifier_ok(recv.mod_name, checker_self.current_module) {
+      if checker_self.type_is_visible(recv.ident, checker_self.current_module, recv.mod_name) {
+        if t = checker_self.resolver.get_named_in(recv.mod_name, recv.ident), t.is_enum() || t.is_adt() {
+          return t
+        }
+      }
+    }
+    return none
+  }
   segs: Array(String) = []
   if !checker_self.ident_chain(recv, segs) {
     return none

@@ -1590,6 +1590,13 @@ pub class Checker {
         fail(stmt.loc, "for calls ${cond.callee} at each step: it must return T?, nil ending the loop, got ${got.show()}${hint}")
       }
       success = if_assign_success(got, cond.loc)
+      if stmt.for_kind == 7 && stmt.tuple_arity > 0 && !self.has_err() {
+        want = stmt.tuple_arity
+        if !(success.is_struct() && success.mod_name == "prelude_tuples" && success.ty_args.size == want) {
+          fail(stmt.loc, "cannot destructure ${success.show()} into ${want} variables: expected a ${want}-element tuple")
+          return
+        }
+      }
       if stmt.loop_head && stmt.else_bind.size == 0 && !self.has_err() {
         loop_drops_error(got, cond.loc)
       }
@@ -4425,6 +4432,10 @@ pub class Checker {
         if self.has_err() {
           return t_int()
         }
+        return check_struct_fields(expr, ty, true)
+      }
+      if ty = self.resolver.get_named_in(expr.mod_name, expr.type_name) {
+        drop_struct_defaults(expr)
         return check_struct_fields(expr, ty, true)
       }
     }
@@ -7744,7 +7755,7 @@ pub class Checker {
   // member label.text of the enum label.value_of, known once the
   // constants are (consts.av check_enum_consts), as an integer label.
   pub fn check_enum_value_label(label: CaseLabel): Bool {
-    if et = lookup_named_type(label.value_of, label.loc, "") {
+    if et = self.resolver.get_named_in(self.current_module, label.value_of) {
       idx = et.enum_index(label.text)
       if et.is_enum() && idx >= 0 {
         v = et.enum_vals()[idx]

@@ -245,6 +245,10 @@ pub class RePat {
           fail("escaped range bound")
           return ""
         }
+        if b == 91 && self.at + 3 < self.len && (self.s[self.at + 3] == 58 || self.s[self.at + 3] == 46 || self.s[self.at + 3] == 61) {
+          fail("POSIX class")
+          return ""
+        }
         if a > b {
           fail("inverted range")
           return ""
@@ -536,7 +540,7 @@ pub class RePat {
       fail("empty atom")
       return ""
     }
-    if c == 42 || c == 43 || c == 63 {
+    if c == 42 || c == 43 || c == 63 || c == 123 {
       fail("bare quantifier")
       return ""
     }
@@ -922,12 +926,28 @@ pub class ReShape {
             set[i] = true
           }
         }
-      } else if self.at + 2 < self.s.size && self.s[self.at + 1] == 45 && self.s[self.at + 2] != 93 {
-        if self.s[self.at + 2] == 92 {
+        if self.at + 1 < self.s.size && peek() == 45 && self.s[self.at + 1] != 93 {
           self.bad = true
           return set
         }
-        add_range(set, c, self.s[self.at + 2])
+      } else if c == 91 && self.at + 1 < self.s.size && (self.s[self.at + 1] == 58 || self.s[self.at + 1] == 46 || self.s[self.at + 1] == 61) {
+        self.bad = true
+        return set
+      } else if self.at + 2 < self.s.size && self.s[self.at + 1] == 45 && self.s[self.at + 2] != 93 {
+        b = self.s[self.at + 2]
+        if b == 92 {
+          self.bad = true
+          return set
+        }
+        if b == 91 && self.at + 3 < self.s.size && (self.s[self.at + 3] == 58 || self.s[self.at + 3] == 46 || self.s[self.at + 3] == 61) {
+          self.bad = true
+          return set
+        }
+        if c > b {
+          self.bad = true
+          return set
+        }
+        add_range(set, c, b)
         self.at += 3
       } else {
         add(set, c)
@@ -1065,7 +1085,7 @@ pub class ReShape {
       self.at += 1
       return g
     }
-    if c < 0 || c == 42 || c == 43 || c == 63 {
+    if c < 0 || c == 42 || c == 43 || c == 63 || c == 123 {
       self.bad = true
       return ShapeNode.new(2)
     }

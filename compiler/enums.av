@@ -42,8 +42,10 @@ pub fn enum_name_expr(loc: Location, ident: String): Expr {
 
 // `Owner.member`.
 pub fn enum_member_expr(loc: Location, owner: String, member: String): Expr {
+  obj = enum_name_expr(loc, owner)
+  obj.derived = true
   e = Expr.new(ex_field, loc)
-  e.object = enum_name_expr(loc, owner)
+  e.object = obj
   e.ident = member
   e
 }
@@ -134,6 +136,49 @@ pub fn enum_members_method(loc: Location, owner: String, decl: EnumDecl): Functi
   }
   fnn.body.push(stmt_expr(loc, arr))
   fnn
+}
+
+// Qualify a synthesized enum method's own type references with its
+// declaring module once the loader assigns module names.
+pub fn enum_tag_method(method: Function, mod_name: String) {
+  if !method.lazy {
+    return
+  }
+  if method.name == "from_i" || method.name == "from_name" {
+    if ret = method.return_type, mod_name.size > 0 {
+      ret.mod_name = mod_name
+      ret.pinned = true
+    }
+    if method.body.size > 0 {
+      if sw = method.body[0].expr, sw.kind == ex_switch {
+        for arm in sw.cases {
+          if arm.body.size > 0 {
+            if ret_ex = arm.body[0].expr, ret_ex.kind == ex_field {
+              if obj = ret_ex.object, obj.kind == ex_name {
+                obj.mod_name = mod_name
+              }
+            }
+          }
+        }
+      }
+    }
+  } else if method.name == "members" {
+    if ret = method.return_type, ret.args.size == 1 && mod_name.size > 0 {
+      ret.args[0].mod_name = mod_name
+      ret.args[0].pinned = true
+    }
+    if method.body.size > 0 {
+      if arr = method.body[0].expr, arr.kind == ex_array {
+        for elem in arr.elems {
+          if elem.kind == ex_field {
+            if obj = elem.object, obj.kind == ex_name {
+              obj.mod_name = mod_name
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 // An enum marked Error that defines no message: its message is the

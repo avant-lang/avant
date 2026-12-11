@@ -908,6 +908,7 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
       step.then_body = for_unadvance(inner, pi2.ident)
       step.else_body.push(Stmt.new(st_break, stmt.loc))
       step.for_kind = 7
+      step.tuple_arity = stmt.body[0].tuple_arity
       yes = Expr.new(ex_bool, stmt.loc)
       yes.bool_val = true
       stmt.cond = yes
@@ -957,10 +958,12 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
       checker_self.headers_for_walk(stmt, pt.ident, pi.ident, pos, el.ident, base)
       return true
     }
+    elem_ty: Ty? = nil
     if pty.is_set() {
       if pos.size > 0 {
         return false
       }
+      elem_ty = pty.key
       params.push(el.ident)
     } else if pty.is_hash() {
       if pos.size == 0 {
@@ -968,6 +971,7 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
         checker_self.mark_failed(pt.ident)
         return true
       }
+      elem_ty = pty.val
       params.push(pos)
       params.push(el.ident)
     } else if pty.is_array() && pos.size == 0 && v.kind == ex_call && v.args.size == 0 && (v.callee == "keys" || v.callee == "values") {
@@ -976,9 +980,11 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
       }
       if r = v.receiver, rt = r.ty, rt.is_hash() && !rt.is_set() {
         if v.callee == "keys" {
+          elem_ty = rt.key
           params.push(el.ident)
           params.push("_")
         } else {
+          elem_ty = rt.val
           params.push("_")
           params.push(el.ident)
         }
@@ -990,6 +996,16 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
       }
     } else {
       return false
+    }
+    want = stmt.body[0].tuple_arity
+    if want > 0 {
+      if et = elem_ty {
+        if !(et.is_struct() && et.mod_name == "prelude_tuples" && et.ty_args.size == want) {
+          checker_self.fail(stmt.body[0].loc, "cannot destructure ${et.show()} into ${want} variables: expected a ${want}-element tuple")
+          checker_self.mark_failed(pt.ident)
+          return true
+        }
+      }
     }
     inner: Array(Stmt) = []
     for bi in 1..stmt.body.size - 1 {
