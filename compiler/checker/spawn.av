@@ -3135,6 +3135,25 @@ pub fn (checker_self: Checker) merge_pending_branches(base_h: Array(String), bas
   checker_self.pending_arrays = kept_a
 }
 
+// Merge pending spawns across a 0-or-more-iteration walk body: keep every
+// pre-existing pending spawn (preserving detachments from all reachable
+// branches) and retain any new pending spawns left unjoined by any branch.
+pub fn (checker_self: Checker) finish_pending_walk(saved_h: Array(String), saved_a: Array(String), branch_h: Array(Array(String)), branch_a: Array(Array(String))) {
+  checker_self.merge_pending_branches(saved_h, saved_a, branch_h, branch_a)
+  for bi in 0..branch_h.size {
+    bh = branch_h[bi]
+    ba = branch_a[bi]
+    for j, xh in bh {
+      xa = ba[j]
+      if !checker_self.pending_has_pair(xh, xa) {
+        checker_self.pending_handles.push(xh)
+        checker_self.pending_arrays.push(xa)
+        checker_self.pending_adds += 1
+      }
+    }
+  }
+}
+
 fn (checker_self: Checker) keep_pending_with_detachments(base_h: Array(String), base_a: Array(String), branch_h: Array(Array(String)), branch_a: Array(Array(String))) {
   kept_h: Array(String) = []
   kept_a: Array(String) = []
@@ -4199,7 +4218,15 @@ fn (checker_self: Checker) block_returns_shadowed(body: Array(Stmt), sp: Bool, s
   se2 = se || spawn_body_shadows_exit(body, body.size - 1, "exit")
   last = body[body.size - 1]
   k = last.kind
-  if k == st_return || checker_self.spawn_stmt_exits_shadowed(last, sp2, se2) {
+  if k == st_return {
+    // Inside an inline lambda (`Mutex.with`, `each`, `Array.new`, etc.),
+    // `return` leaves only the inline lambda, not the enclosing function.
+    if _ = checker_self.inline_target {
+      return false
+    }
+    return true
+  }
+  if checker_self.spawn_stmt_exits_shadowed(last, sp2, se2) {
     return true
   }
   if k == st_break || k == st_continue {

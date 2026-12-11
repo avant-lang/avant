@@ -1364,6 +1364,13 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
             if et = e.ty, et.is_set() {
               const_collect_implicit_methods(et, all, callees, mseen)
             }
+            if e.receiver.is_nil() && (e.callee == "puts" || e.callee == "print" || e.callee == "eputs" || e.callee == "eprint") {
+              for a in e.args {
+                if at = a.ty {
+                  const_collect_implicit_methods(at, all, callees, mseen)
+                }
+              }
+            }
           } else if e.kind == ex_field && e.method_call && e.resolved.size == 0 {
             if obj = e.object, ot = obj.ty {
               const_collect_implicit_methods(ot, all, callees, mseen)

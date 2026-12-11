@@ -18,6 +18,13 @@ pub class Scope {
   pub failed: Hash(String, Int)? = nil
 }
 
+// Pending-spawn snapshots captured at early exits (break, continue, or
+// inline return) of a loop or inlined block.
+pub class PendingExits {
+  pub handles: Array(Array(String)) = []
+  pub arrays: Array(Array(String)) = []
+}
+
 // The flow facts the checker proves inside one function body (bounds,
 // non-nil, capacity, positivity; checker/facts.av), reset per function,
 // in an object of their own. (An old seed's
@@ -311,6 +318,9 @@ pub class Checker {
   pub pending_handles: Array(String) = []
   pub pending_arrays: Array(String) = []
   pub pending_adds: Int = 0
+  pub loop_pending_exits: Array(PendingExits) = []
+  pub inline_pending_blocks: Array(Block) = []
+  pub inline_pending_exits: Array(PendingExits) = []
   pub active_defers: Array(Stmt) = []
   pub active_defer_scope: Array(String) = []
   pub loop_defer_depths: Array(Int) = []
@@ -1349,6 +1359,7 @@ pub class Checker {
         } else {
           note_inferred(t_void(), stmt.loc, true)
         }
+        record_inline_pending_exit()
         rescan_defers_from(0)
         return
       }
@@ -1376,6 +1387,7 @@ pub class Checker {
           fail(stmt.loc, "return needs a value of type ${expected.show()}")
         }
       }
+      record_inline_pending_exit()
       rescan_defers_from(0)
       return
     }
@@ -1613,6 +1625,12 @@ pub class Checker {
           fail(cond.loc, "while condition must be Bool, got ${ct.show()}")
         }
       }
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
+      always_enters = false
+      if c = stmt.cond, c.kind == ex_bool && c.bool_val {
+        always_enters = true
+      }
       saved_gcap = self.facts.gcap_var.size
       saved_gnn = self.facts.gnn_var.size
       saved_gpos = self.facts.gpos_var.size
@@ -1623,9 +1641,28 @@ pub class Checker {
       }
       self.loop_depth += 1
       self.loop_defer_depths.push(self.active_defers.size)
+      self.loop_pending_exits.push(PendingExits.new())
       check_block(stmt.body, expected, false)
+      loop_exits = self.loop_pending_exits.pop()
       self.loop_defer_depths.pop()
       self.loop_depth -= 1
+      branch_h: Array(Array(String)) = []
+      branch_a: Array(Array(String)) = []
+      if !always_enters {
+        branch_h.push(saved_ph)
+        branch_a.push(saved_pa)
+      }
+      if !self.block_leaves(stmt.body) {
+        branch_h.push(self.pending_handles.dup())
+        branch_a.push(self.pending_arrays.dup())
+      }
+      if exits = loop_exits {
+        for ei in 0..exits.handles.size {
+          branch_h.push(exits.handles[ei])
+          branch_a.push(exits.arrays[ei])
+        }
+      }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       rescan_round(stmt.body, pending_before)
       if !self.has_err() && self.pending_adds > pending_before {
         if c = stmt.cond {
@@ -1676,6 +1713,9 @@ pub class Checker {
       if at_tail && !expected.is_void() {
         fail(stmt.loc, "missing return value") // a break at a function's tail
       }
+      if self.loop_depth > 0 {
+        record_loop_pending_exit()
+      }
       if self.loop_defer_depths.size > 0 && self.loop_depth > 0 {
         rescan_defers_from(self.loop_defer_depths[self.loop_defer_depths.size - 1])
       }
@@ -1693,6 +1733,9 @@ pub class Checker {
       }
       if at_tail && !expected.is_void() {
         fail(stmt.loc, "missing return value") // a continue at a function's tail
+      }
+      if self.loop_depth > 0 {
+        record_loop_pending_exit()
       }
       if self.loop_defer_depths.size > 0 && self.loop_depth > 0 {
         rescan_defers_from(self.loop_defer_depths[self.loop_defer_depths.size - 1])
@@ -2208,6 +2251,25 @@ pub class Checker {
           self.pending_arrays.push(xa)
           self.pending_adds += 1
         }
+      }
+    }
+  }
+
+  fn record_loop_pending_exit {
+    if self.loop_pending_exits.size > 0 {
+      exits = self.loop_pending_exits[self.loop_pending_exits.size - 1]
+      exits.handles.push(self.pending_handles.dup())
+      exits.arrays.push(self.pending_arrays.dup())
+    }
+  }
+
+  fn record_inline_pending_exit {
+    if t = self.inline_target, self.inline_pending_blocks.size > 0 {
+      top = self.inline_pending_blocks.size - 1
+      if self.inline_pending_blocks[top] == t {
+        exits = self.inline_pending_exits[top]
+        exits.handles.push(self.pending_handles.dup())
+        exits.arrays.push(self.pending_arrays.dup())
       }
     }
   }
@@ -3047,17 +3109,22 @@ pub class Checker {
       return last.else_body.size > 0 && block_leaves_shadowed(last.then_body, sp2 || if_then_shadows(last, "panic"), se2 || if_then_shadows(last, "exit")) && block_leaves_shadowed(last.else_body, sp2 || last.else_bind == "panic", se2 || last.else_bind == "exit")
     }
     if k == st_expr {
-      if e = last.expr, e.kind == ex_switch && e.op != tk_return && e.op != tk_if {
-        for cs in e.cases {
-          if !block_leaves_shadowed(cs.body, sp2 || arm_shadows(cs, "panic"), se2 || arm_shadows(cs, "exit")) {
-            return false
-          }
-        }
-        if e.has_else {
+      if e = last.expr {
+        if e.kind == ex_switch && e.op == tk_if {
           return block_leaves_shadowed(e.else_body, sp2, se2)
         }
-        if c = e.cond, ct = c.ty {
-          return ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool()
+        if e.kind == ex_switch && e.op != tk_return && e.op != tk_if {
+          for cs in e.cases {
+            if !block_leaves_shadowed(cs.body, sp2 || arm_shadows(cs, "panic"), se2 || arm_shadows(cs, "exit")) {
+              return false
+            }
+          }
+          if e.has_else {
+            return block_leaves_shadowed(e.else_body, sp2, se2)
+          }
+          if c = e.cond, ct = c.ty {
+            return ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool()
+          }
         }
       }
     }
@@ -4549,15 +4616,34 @@ pub class Checker {
       region_kills = self.facts.kill_cont.size
       lw_build_mark = self.facts.lam_written.size
       cap_kill_assigned_in(b.body)
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       pending_before = self.pending_adds
       saved_loops = self.loop_depth
       self.loop_depth = 0
       s = inline_enter(b, "Array(T).new", elem)
+      self.inline_pending_blocks.push(b)
+      self.inline_pending_exits.push(PendingExits.new())
       bt = check_block_value_as(b, true, elem)
+      inline_exits = self.inline_pending_exits.pop()
+      self.inline_pending_blocks.pop()
       inline_leave(s)
       self.loop_depth = saved_loops
       self.end_for_vars(saved_for)
       self.pop_scope()
+      branch_h: Array(Array(String)) = [saved_ph]
+      branch_a: Array(Array(String)) = [saved_pa]
+      if !self.block_leaves(b.body) {
+        branch_h.push(self.pending_handles.dup())
+        branch_a.push(self.pending_arrays.dup())
+      }
+      if exits = inline_exits {
+        for ei in 0..exits.handles.size {
+          branch_h.push(exits.handles[ei])
+          branch_a.push(exits.arrays[ei])
+        }
+      }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
       }
@@ -4911,7 +4997,12 @@ pub class Checker {
       return check_struct_fields(expr, ty, true)
     }
     if tmpl = find_struct_template(expr.type_name, expr.mod_name) {
-      return infer_struct_literal(expr, tmpl, has_want, want)
+      return infer_struct_literal(expr, tmpl, has_want, want, alias_pinned)
+    }
+    if g = resolve_generic_alias(expr.type_name, expr.mod_name, expr.loc) {
+      if tmpl = find_struct_template(g.name, g.mod_name) {
+        return infer_struct_literal(expr, tmpl, has_want, want, true)
+      }
     }
     if ty = lookup_named_type(expr.type_name, expr.loc, expr.mod_name) {
       return check_struct_fields(expr, ty, true)
@@ -5171,18 +5262,55 @@ pub class Checker {
     out
   }
 
+  pub fn resolve_generic_alias(name: String, mod_name: String, loc: Location): TypeName? {
+    if self.program.aliases.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+      return nil
+    }
+    if mod_name.size > 0 {
+      if !qualifier_ok(mod_name, self.current_module) {
+        return nil
+      }
+    } else if self.current_module.size > 0 && clash_unqualified(name, self.current_module) {
+      return nil
+    }
+    tn = TypeName.new(loc, name)
+    tn.mod_name = mod_name
+    saved = self.resolver.scope_mod
+    self.resolver.scope_mod = self.current_module
+    got = self.resolver.generic_alias_target(tn)
+    self.resolver.scope_mod = saved
+    if g = got {
+      return g
+    }
+    if self.current_module.size == 0 && mod_name.size == 0 {
+      if t = alias_value_target(name, loc), t.args.size == 0 {
+        if self.resolver.template_in(t.mod_name, t.name) {
+          return t
+        }
+      }
+    }
+    nil
+  }
+
   pub fn instantiate_applied(name: String, mod_name: String, args: Array(Ty), loc: Location): Ty {
+    instantiate_applied_pinned(name, mod_name, args, loc, false)
+  }
+
+  pub fn instantiate_applied_pinned(name: String, mod_name: String, args: Array(Ty), loc: Location, pinned: Bool): Ty {
     tn = TypeName.new(loc, name)
     tn.mod_name = mod_name
     for arg in args {
       tn.args.push(ty_to_type_name(arg, loc))
+    }
+    if pinned {
+      tn.pinned = true
     }
     ty = resolve_in_module(tn)
     self.pull_resolve()
     ty
   }
 
-  pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty): Ty {
+  pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty, pinned: Bool): Ty {
     params = tmpl.type_params
     self.resolver.set_tparams(params)
     saved_mod = self.current_module
@@ -5255,7 +5383,11 @@ pub class Checker {
       }
     }
     if solved = solved_args(params, keys, vals, expr.loc) {
-      ty = instantiate_applied(tmpl.name, expr.mod_name, solved, expr.loc)
+      inst_mod = expr.mod_name
+      if pinned && tmpl.mod_name.size > 0 {
+        inst_mod = tmpl.mod_name
+      }
+      ty = instantiate_applied_pinned(tmpl.name, inst_mod, solved, expr.loc, pinned)
       if self.has_err() {
         return t_int()
       }
@@ -6985,12 +7117,22 @@ pub class Checker {
       return check_call(expr, has_want, want)
     }
     if recv.kind == ex_name {
-      if cdef = find_class_template(recv.ident, recv.mod_name), recv.mod_name.size > 0 || cdef.mod_name == self.current_module || !cdef.mod_name.starts_with("std.") || self.selected_from(self.current_module, cdef.mod_name, recv.ident) {
+      cdef = find_class_template(recv.ident, recv.mod_name)
+      cdef_pinned = pinned
+      if cdef.is_nil() && (recv.mod_name.size > 0 || !root_is_value(recv.ident)) {
+        if g = resolve_generic_alias(recv.ident, recv.mod_name, recv.loc) {
+          cdef = find_class_template(g.name, g.mod_name)
+          if cdef.is_some() {
+            cdef_pinned = true
+          }
+        }
+      }
+      if c = cdef, cdef_pinned || recv.mod_name.size > 0 || c.mod_name == self.current_module || !c.mod_name.starts_with("std.") || self.selected_from(self.current_module, c.mod_name, recv.ident) {
         if recv.type_args.size > 0 {
-          tn = TypeName.new(recv.loc, recv.ident)
-          tn.mod_name = recv.mod_name
+          tn = TypeName.new(recv.loc, if cdef_pinned { c.name } else { recv.ident })
+          tn.mod_name = if cdef_pinned { c.mod_name } else { recv.mod_name }
           tn.args.concat(recv.type_args)
-          if pinned {
+          if cdef_pinned {
             if !type_parts_seen(tn) {
               return t_int()
             }
@@ -7004,7 +7146,7 @@ pub class Checker {
           empty: Array(Ty) = []
           return finish_constructor(expr, ty, false, empty)
         }
-        return infer_new(expr, recv, cdef, cdef.mod_name, has_want, want)
+        return infer_new(expr, recv, c, c.mod_name, has_want, want, cdef_pinned)
       }
     }
     if recv.kind == ex_field {
@@ -7012,9 +7154,16 @@ pub class Checker {
         segs: Array(String) = []
         if ident_chain(obj, segs) && segs.size > 0 && !root_is_value(segs[0]) {
           mod = join_segs(segs, segs.size)
-          if qualifier_ok(mod, self.current_module) && type_is_visible(recv.ident, self.current_module, mod) {
-            if cdef = find_class_template(recv.ident, mod) {
-              return infer_new(expr, recv, cdef, mod, has_want, want)
+          if qualifier_ok(mod, self.current_module) {
+            if type_is_visible(recv.ident, self.current_module, mod) {
+              if cdef = find_class_template(recv.ident, mod) {
+                return infer_new(expr, recv, cdef, mod, has_want, want, false)
+              }
+            }
+            if g = resolve_generic_alias(recv.ident, mod, recv.loc) {
+              if cdef = find_class_template(g.name, g.mod_name) {
+                return infer_new(expr, recv, cdef, cdef.mod_name, has_want, want, true)
+              }
             }
           }
         }
@@ -7041,7 +7190,7 @@ pub class Checker {
     nil
   }
 
-  pub fn infer_new(expr: Expr, recv: Expr, cdef: ClassDef, mod_name: String, has_want: Bool, want: Ty): Ty {
+  pub fn infer_new(expr: Expr, recv: Expr, cdef: ClassDef, mod_name: String, has_want: Bool, want: Ty, pinned: Bool): Ty {
     params = cdef.type_params
     keys: Array(String) = []
     vals: Array(Ty) = []
@@ -7099,7 +7248,7 @@ pub class Checker {
       }
     }
     if solved = solved_args(params, keys, vals, expr.loc) {
-      ty = instantiate_applied(cdef.name, mod_name, solved, expr.loc)
+      ty = instantiate_applied_pinned(cdef.name, mod_name, solved, expr.loc, pinned)
       if self.has_err() {
         return t_int()
       }
@@ -8137,7 +8286,7 @@ pub class Checker {
       self.pending_handles = saved_ph.dup()
       self.pending_arrays = saved_pa.dup()
       bt = check_switch_branch_arm(c, disc, has_want, want)
-      if !arm_leaves(c.body) {
+      if !block_leaves_shadowed(c.body, arm_shadows(c, "panic"), arm_shadows(c, "exit")) {
         branch_tys.push(bt)
         branch_locs.push(arm_value_loc(c.body, expr.loc))
       }
@@ -8150,7 +8299,7 @@ pub class Checker {
       self.pending_handles = saved_ph.dup()
       self.pending_arrays = saved_pa.dup()
       et = check_switch_branch(expr.else_body, has_want, want)
-      if !arm_leaves(expr.else_body) {
+      if !self.block_leaves(expr.else_body) {
         branch_tys.push(et)
         branch_locs.push(arm_value_loc(expr.else_body, expr.loc))
       }
@@ -9122,6 +9271,9 @@ pub class Checker {
       // out (mir/lower_task.av lower_mutex_with), as a `gc.hold` ends.
       // Used as a statement, the block ends without a value; used as a
       // value, its last expression is the value.
+      is_try = expr.callee == "try_with"
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       result = t_void()
       if b.paren {
         res = t_void()
@@ -9140,8 +9292,29 @@ pub class Checker {
           }
         }
         s = inline_enter(b, expr.callee, res)
+        self.inline_pending_blocks.push(b)
+        self.inline_pending_exits.push(PendingExits.new())
         result = check_with_body(b, !dropped, !dropped && !res.is_var(), res)
+        inline_exits = self.inline_pending_exits.pop()
+        self.inline_pending_blocks.pop()
         inline_leave(s)
+        branch_h: Array(Array(String)) = []
+        branch_a: Array(Array(String)) = []
+        if is_try {
+          branch_h.push(saved_ph)
+          branch_a.push(saved_pa)
+        }
+        if !self.block_leaves(b.body) {
+          branch_h.push(self.pending_handles.dup())
+          branch_a.push(self.pending_arrays.dup())
+        }
+        if exits = inline_exits {
+          for ei in 0..exits.handles.size {
+            branch_h.push(exits.handles[ei])
+            branch_a.push(exits.arrays[ei])
+          }
+        }
+        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
         if !dropped && !res.is_var() && (!self.has_err() || self.weak_at == self.errors.pushes) {
           if b.body.size == 0 && !res.is_void() {
             // A written result and nothing to give it: no last
@@ -9154,6 +9327,15 @@ pub class Checker {
         }
       } else {
         result = check_with_body(b, !dropped, false, t_void())
+        if is_try {
+          branch_h: Array(Array(String)) = [saved_ph]
+          branch_a: Array(Array(String)) = [saved_pa]
+          if !self.block_leaves(b.body) {
+            branch_h.push(self.pending_handles.dup())
+            branch_a.push(self.pending_arrays.dup())
+          }
+          finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+        }
       }
       self.pop_scope()
       cap_kill_assigned_in(b.body)
@@ -9609,16 +9791,6 @@ fn clayout_holds_ref_seen(t: Ty, seen: Set(String)): Bool {
 
 pub fn clayout_holds_ref(t: Ty): Bool {
   clayout_holds_ref_seen(t, Set(String).new())
-}
-
-// Whether a block's last statement leaves it (return, break, continue,
-// exit).
-pub fn arm_leaves(body: Array(Stmt)): Bool {
-  if body.size == 0 {
-    return false
-  }
-  k = body[body.size - 1].kind
-  k == st_return || k == st_break || k == st_continue || ast_stmt_exits(body[body.size - 1])
 }
 
 pub fn lead_spelling(lead: Int): String {

@@ -2514,8 +2514,16 @@ fn opaque_collect_locals_expr(e: Expr, locals: Set(String)) {
       if lb.bind.size > 0 {
         locals.add(lb.bind)
       }
+      for bname in lb.binds {
+        if bname.size > 0 {
+          locals.add(bname)
+        }
+      }
     }
     opaque_collect_locals_stmts(cs.body, locals)
+  }
+  if expr_is_else_guard(e) && e.ident.size > 0 {
+    locals.add(e.ident)
   }
   opaque_collect_locals_stmts(e.else_body, locals)
   if e.kind != ex_lambda {
@@ -2534,16 +2542,29 @@ pub fn (checker_self: Checker) opaque_scan_fn_body(body: Array(Stmt), owner: Str
   checker_self.opaque_scan_stmts(body, owner, params, locals, visiting, saw_unchecked)
 }
 
+pub fn (checker_self: Checker) opaque_scan_lambda_block(bl: Block, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  lam_locals = Set(String).new()
+  for name in locals {
+    lam_locals.add(name)
+  }
+  for bp in bl.params {
+    lam_locals.add(bp)
+  }
+  opaque_collect_locals_stmts(bl.body, lam_locals)
+  checker_self.opaque_scan_stmts(bl.body, owner, params, lam_locals, visiting, saw_unchecked)
+}
+
 pub fn (checker_self: Checker) opaque_scan_param_defaults(params: Array(Param), owner: String, pkey: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
   if visiting.has(pkey) {
     return false
   }
   visiting.add(pkey)
   no_params: Array(Param) = []
-  no_locals = Set(String).new()
   for p in params {
     if def = p.default {
-      if checker_self.opaque_scan_expr(def, owner, no_params, no_locals, visiting, saw_unchecked) {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, owner, no_params, def_locals, visiting, saw_unchecked) {
         return true
       }
     }
@@ -2558,10 +2579,11 @@ pub fn (checker_self: Checker) opaque_struct_calls(sdef: StructDef, visiting: Se
   }
   visiting.add(skey)
   no_params: Array(Param) = []
-  no_locals = Set(String).new()
   for fld in sdef.fields {
     if def = fld.default {
-      if checker_self.opaque_scan_expr(def, "", no_params, no_locals, visiting, saw_unchecked) {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, "", no_params, def_locals, visiting, saw_unchecked) {
         return true
       }
     }
@@ -2576,10 +2598,11 @@ pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defa
   }
   visiting.add(ckey)
   no_params: Array(Param) = []
-  no_locals = Set(String).new()
   for fld in cdef.fields {
     if def = fld.default {
-      if checker_self.opaque_scan_expr(def, "", no_params, no_locals, visiting, saw_unchecked) {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, "", no_params, def_locals, visiting, saw_unchecked) {
         return true
       }
     }
@@ -2844,7 +2867,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         if e.block.is_nil() && opaque_takes_block_builtin(e.callee) && e.args.size > 0 {
           la = e.args[e.args.size - 1]
           if la.kind == ex_lambda {
-            if bl = la.block, checker_self.opaque_scan_stmts(bl.body, owner, params, locals, visiting, saw_unchecked) {
+            if bl = la.block, checker_self.opaque_scan_lambda_block(bl, owner, params, locals, visiting, saw_unchecked) {
               return true
             }
           } else {
@@ -2855,7 +2878,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           if e.block.is_nil() && e.args.size >= 2 {
             a1 = e.args[1]
             if a1.kind == ex_lambda {
-              if bl = a1.block, checker_self.opaque_scan_stmts(bl.body, owner, params, locals, visiting, saw_unchecked) {
+              if bl = a1.block, checker_self.opaque_scan_lambda_block(bl, owner, params, locals, visiting, saw_unchecked) {
                 return true
               }
             } else if r.kind == ex_name && r.ident == "Array" {

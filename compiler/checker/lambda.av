@@ -504,8 +504,18 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
     return checker_self.t_int()
   }
   if sig.node.generic {
-    if e = expected {
-      checker_self.unify_ty(sig.ret, e, keys, vals)
+    if e = expected, !e.is_void() {
+      unbound = false
+      for name in sig.node.type_params {
+        if _ = checker_self.subst_get(keys, vals, name) {
+        } else {
+          unbound = true
+          break
+        }
+      }
+      if unbound {
+        _ = checker_self.unify_ty(sig.ret, e, keys, vals)
+      }
     }
     subst: Array(Ty) = []
     for name in sig.node.type_params {
@@ -1755,7 +1765,7 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
     subst_function_types(fnn, idef.type_params, arg_tns)
   }
   fnn.mod_name = idef.mod_name
-  fnn.vis = true
+  fnn.vis = idef.vis
   owner_key = impl_type_key(concrete)
   if concrete.is_class() || concrete.is_struct() {
     fnn.owner = concrete.name
@@ -2087,14 +2097,36 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
   region_kills = checker_self.facts.kill_cont.size
   lw_mark = checker_self.facts.lam_written.size
   checker_self.cap_kill_assigned_in(b.body)
+  saved_ph = checker_self.pending_handles.dup()
+  saved_pa = checker_self.pending_arrays.dup()
   pending_before = checker_self.pending_adds
+  walk_exits: PendingExits? = nil
   if b.paren {
     s = checker_self.inline_enter(b, what, checker_self.t_void())
+    checker_self.inline_pending_blocks.push(b)
+    checker_self.inline_pending_exits.push(PendingExits.new())
     checker_self.check_body(b.body, checker_self.t_void(), false)
+    walk_exits = checker_self.inline_pending_exits.pop()
+    checker_self.inline_pending_blocks.pop()
     checker_self.inline_leave(s)
   } else {
+    checker_self.loop_pending_exits.push(PendingExits.new())
     checker_self.check_body(b.body, checker_self.return_type, false)
+    walk_exits = checker_self.loop_pending_exits.pop()
   }
+  branch_h: Array(Array(String)) = [saved_ph]
+  branch_a: Array(Array(String)) = [saved_pa]
+  if !checker_self.block_leaves(b.body) {
+    branch_h.push(checker_self.pending_handles.dup())
+    branch_a.push(checker_self.pending_arrays.dup())
+  }
+  if exits = walk_exits {
+    for ei in 0..exits.handles.size {
+      branch_h.push(exits.handles[ei])
+      branch_a.push(exits.arrays[ei])
+    }
+  }
+  checker_self.finish_pending_walk(saved_ph, saved_pa, branch_h, branch_a)
   if !checker_self.has_err() {
     checker_self.loop_region_end(region_stamp, region_uses, region_kills)
   }
@@ -2115,16 +2147,38 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
   region_kills = checker_self.facts.kill_cont.size
   lw_mark = checker_self.facts.lam_written.size
   checker_self.cap_kill_assigned_in(b.body)
+  saved_ph = checker_self.pending_handles.dup()
+  saved_pa = checker_self.pending_arrays.dup()
   pending_before = checker_self.pending_adds
   bt = checker_self.t_void()
   use_want = !res.is_var() && !res.is_bool()
+  walk_exits: PendingExits? = nil
   if b.paren {
     s = checker_self.inline_enter(b, what, res)
+    checker_self.inline_pending_blocks.push(b)
+    checker_self.inline_pending_exits.push(PendingExits.new())
     bt = checker_self.check_block_value_as(b, use_want, res)
+    walk_exits = checker_self.inline_pending_exits.pop()
+    checker_self.inline_pending_blocks.pop()
     checker_self.inline_leave(s)
   } else {
+    checker_self.loop_pending_exits.push(PendingExits.new())
     bt = checker_self.check_block_value_as(b, use_want, res)
+    walk_exits = checker_self.loop_pending_exits.pop()
   }
+  branch_h: Array(Array(String)) = [saved_ph]
+  branch_a: Array(Array(String)) = [saved_pa]
+  if !checker_self.block_leaves(b.body) {
+    branch_h.push(checker_self.pending_handles.dup())
+    branch_a.push(checker_self.pending_arrays.dup())
+  }
+  if exits = walk_exits {
+    for ei in 0..exits.handles.size {
+      branch_h.push(exits.handles[ei])
+      branch_a.push(exits.arrays[ei])
+    }
+  }
+  checker_self.finish_pending_walk(saved_ph, saved_pa, branch_h, branch_a)
   if !checker_self.has_err() {
     checker_self.loop_region_end(region_stamp, region_uses, region_kills)
   }

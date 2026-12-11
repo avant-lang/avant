@@ -42,7 +42,7 @@ pub fn (checker_self: Checker) bare_receiver: Ty? {
 // arguments.
 pub fn (checker_self: Checker) receiver_method_fits(st: Ty, name: String, argc: Int): Bool {
   cowner = container_owner(st)
-  owner = if cowner.size > 0 { cowner } else { st.name }
+  owner = if cowner.size > 0 { cowner } else if builtin_receiver_ok(st) { st.show() } else if st.is_ptr() { checker_self.method_owner_name(st) } else { st.name }
   named = checker_self.method_indices_named(name)
   for idx in named {
     sig = checker_self.methods[idx]
@@ -63,7 +63,11 @@ pub fn (checker_self: Checker) receiver_method_fits(st: Ty, name: String, argc: 
       return true
     }
     if st.origin.size > 0 && sig.owner == st.origin && sig.node.owner_mod == st.mod_name {
-      return true
+      keys: Array(String) = []
+      vals: Array(Ty) = []
+      if checker_self.container_recv_matches(sig, st, keys, vals) {
+        return true
+      }
     }
   }
   false

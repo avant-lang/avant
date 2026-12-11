@@ -3124,7 +3124,10 @@ pub fn (checker_self: Checker) guarded_method_of(ms: FuncSig, t: Ty): Bool {
   }
   cowner = container_owner(t)
   owner = if cowner.size > 0 { cowner } else { checker_self.method_owner_name(t) }
-  if ms.owner != owner {
+  if owner.size == 0 && builtin_receiver_ok(t) {
+    owner = t.show()
+  }
+  if owner.size == 0 || ms.owner != owner {
     return false
   }
   if !(t.mod_name.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == t.mod_name) {
