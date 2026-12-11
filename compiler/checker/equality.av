@@ -66,6 +66,9 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
       }
       return "${ty.show()} defines its own ==, so it cannot be ${what} without its own hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
     }
+    if sig = checker_self.own_hash(ty) {
+      return "${ty.show()} defines its own hash, so it cannot be ${what} without its own ==: a hash agrees with an equality; add fn equals(other: ${ty.show()}): Bool comparing the values hash adds"
+    }
     return ""
   }
   if ty.is_float() {
@@ -79,6 +82,9 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
       return ""
     }
     return "${ty.show()} defines its own ==, so it cannot be ${what} without its own hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
+  }
+  if sig = checker_self.own_hash(ty) {
+    return "${ty.show()} defines its own hash, so it cannot be ${what} without its own ==: a hash agrees with an equality; add fn equals(other: ${ty.show()}): Bool comparing the values hash adds"
   }
   if seen.has(ty_seen_key(ty)) {
     return ""
@@ -157,10 +163,10 @@ pub fn (checker_self: Checker) key_by_methods(ty: Ty, seen: Array(String)): Bool
   if checker_self.own_op(ty, "==") {
     return true
   }
+  if _ = checker_self.own_hash(ty) {
+    return true
+  }
   if ty.is_enum() {
-    if _ = checker_self.own_hash(ty) {
-      return true
-    }
     return false
   }
   seen.push(ty_seen_key(ty))
@@ -482,7 +488,14 @@ pub fn (checker_self: Checker) check_equals_call(expr: Expr, left: Ty): Ty {
 // declaration, as is a hash of another signature beside an equality.
 // Classes too (a class is never a key, but the pair is one protocol).
 pub fn (checker_self: Checker) check_hash_pairs {
-  for ms in checker_self.methods {
+  checker_self.check_hash_pairs_from(0)
+}
+
+pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
+  i = start
+  while i < checker_self.methods.size {
+    ms = checker_self.methods[i]
+    i += 1
     if !ms.node.lazy && ms.name == "==" {
       hm = checker_self.named_method(ms.owner, ms.node.owner_mod, "hash")
       if h = hm {

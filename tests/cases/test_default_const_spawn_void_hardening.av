@@ -1,0 +1,193 @@
+// Regression tests covering class field default consume checking; startup
+// const resolution and ordering in struct and class field defaults; Array.parallel
+// rejection of Nil | Void | Error; Void and Void | Error tail if/else and
+// switch lowering in spawn and Mutex.try_with without leaking void-if context;
+// Void | Error handling across Mutex.with, spawn, and Mutex.new recovery
+// closures; startup const initializers using spawn, parallel, lambdas, and
+// Mutex.new alongside same-named user functions; and generic struct
+// instantiation first triggered from a struct field default.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Mutating an array after moving it into sync.Mutex inside a class field
+  // default initializer must be rejected at compile time.
+  t.test("class-field-default-mutex-consume-rejected", () {
+    p = "${dir}/class_default_mutex_consume.av"
+    out_p = "${dir}/class_default_mutex_consume.bin"
+    _ = fs.write(p, "import std.sync\n\nclass Bad {\n  pub n: Int = [1].map((x) {\n    xs = [x]\n    m = sync.Mutex(Array(Int)).new(xs)\n    xs.push(2)\n    m.with((a) {\n      a.size\n    })\n  })[0]\n}\n\nfn main {\n  b = Bad.new()\n  puts(b.n)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating moved Mutex value in class field default must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("xs was consumed") && !res.stderr.contains("internal error"), "checker rejects class field default Mutex consume cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile class_default_mutex_consume")
+    }
+    nil
+  })
+
+  // 2a. An earlier startup const referenced from struct and class field
+  // defaults must compile and evaluate cleanly in both startup consts and main.
+  t.test("const-in-struct-and-class-field-defaults-valid", () {
+    p = "${dir}/const_field_defaults_valid.av"
+    _ = fs.write(p, "const vals = [1, 2, 3]\n\nstruct S {\n  pub xs: Array(Int) = vals\n}\n\nclass C {\n  pub xs: Array(Int) = vals\n}\n\nconst first = S {}\n\nfn main {\n  s = S {}\n  c = C.new()\n  puts(\"\${first.xs.size},\${s.xs.size},\${c.xs.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "earlier const in struct and class field defaults compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,3,3", "const, struct, and class field defaults all observe the 3-element array")
+    } else _ {
+      t.fail("failed to run const_field_defaults_valid")
+    }
+    nil
+  })
+
+  // 2b. A forward reference to a later startup const inside a struct field
+  // default used by an earlier const must be rejected cleanly with E4000.
+  t.test("const-forward-ref-in-struct-field-default-rejected", () {
+    p = "${dir}/const_field_default_forward.av"
+    out_p = "${dir}/const_field_default_forward.bin"
+    _ = fs.write(p, "struct S {\n  pub xs: Array(Int) = later\n}\n\nconst first = S {}\nconst later = [1, 2, 3]\n\nfn main {\n  puts(first.xs.size)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "forward const reference in struct field default must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("L0001") && !res.stderr.contains("internal error"), "checker rejects forward const in struct field default with E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile const_field_default_forward")
+    }
+    nil
+  })
+
+  // 3. Array.parallel whose lambda body mixes ? on an optional with Void | Error
+  // (yielding Nil | Void | Error) must be rejected cleanly with E4000.
+  t.test("parallel-nil-void-error-rejected", () {
+    p = "${dir}/parallel_nil_void_err.av"
+    out_p = "${dir}/parallel_nil_void_err.bin"
+    _ = fs.write(p, "class MyErr: Error {\n  pub message: String = \"err\"\n}\n\nfn maybe(x: Int): Int? {\n  if x > 0 {\n    x\n  } else {\n    nil\n  }\n}\n\nfn main {\n  xs = [1, 2]\n  _ = xs.parallel((x): Void | MyErr {\n    _ = maybe(x)?\n    MyErr.new()\n  })\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "parallel producing Nil | Void | MyErr must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("L0001") && !res.stderr.contains("internal error"), "checker rejects parallel Nil | Void | MyErr cleanly with E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile parallel_nil_void_err")
+    }
+    nil
+  })
+
+  // 4a. Void tail if/else and switch expressions inside spawn blocks must
+  // verify cleanly under AVANT_VERIFY=1 and run without error.
+  t.test("spawn-void-tail-if-and-switch", () {
+    p = "${dir}/spawn_void_tail_if_switch.av"
+    _ = fs.write(p, "fn main {\n  h1 = spawn {\n    if true {\n      puts(\"a\")\n    } else {\n      puts(\"b\")\n    }\n  }\n  _ = h1.join()\n  h2 = spawn {\n    switch 1 {\n      case 1 { puts(\"c\") }\n      else { puts(\"d\") }\n    }\n  }\n  _ = h2.join()\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "spawn with Void tail if/else and switch compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "a\nc", "spawn tail if/else prints a and tail switch prints c")
+    } else _ {
+      t.fail("failed to run spawn_void_tail_if_switch")
+    }
+    nil
+  })
+
+  // 4b. Mutex.try_with with a Void | MyErr lambda ending in a Void if/else
+  // statement must verify cleanly under AVANT_VERIFY=1 and preserve updates.
+  t.test("mutex-try-with-void-error-tail-if", () {
+    p = "${dir}/mutex_try_with_void_err_if.av"
+    _ = fs.write(p, "import std.sync\n\nconst class MyErr: Error {\n  pub message: String = \"err\"\n}\n\nfn may_ok(ok: Bool): Int | MyErr {\n  if ok {\n    20\n  } else {\n    MyErr.new()\n  }\n}\n\nfn run_case(ok: Bool): String {\n  m = sync.Mutex(Int).new(0)\n  res = m.try_with((v): Void | MyErr {\n    x = may_ok(ok)?\n    if x > 10 {\n      v = x\n    } else {\n      v = 1\n    }\n  })\n  val = m.with((v) {\n    v\n  })\n  switch res {\n    case MyErr { \"err:\${val}\" }\n    case sync.MutexError { \"mutex:\${val}\" }\n    else { \"ok:\${val}\" }\n  }\n}\n\nfn main {\n  puts(\"\${run_case(true)},\${run_case(false)}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "Mutex.try_with Void | MyErr tail if compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok:20,err:0", "Mutex.try_with updates mutex on ok and returns MyErr on failure")
+    } else _ {
+      t.fail("failed to run mutex_try_with_void_err_if")
+    }
+    nil
+  })
+
+  // 4c. Allowing a Void tail switch inside spawn must not leak void-if
+  // context into a subsequent assignment of a Void if/else expression.
+  t.test("spawn-void-switch-does-not-leak-if-void-ok", () {
+    p = "${dir}/spawn_void_switch_no_leak.av"
+    out_p = "${dir}/spawn_void_switch_no_leak.bin"
+    _ = fs.write(p, "fn main {\n  h = spawn {\n    switch 1 {\n      case 1 { puts(\"x\") }\n      else { puts(\"y\") }\n    }\n  }\n  _ = h.join()\n  bad = if true {\n    puts(\"a\")\n  } else {\n    puts(\"b\")\n  }\n  _ = bad\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "assigning Void if/else after spawn switch must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("bad") && !res.stderr.contains("block must end with a value") && !res.stderr.contains("internal error"), "checker rejects Void if/else assignment without leaking spawn switch context: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile spawn_void_switch_no_leak")
+    }
+    nil
+  })
+
+  // 5a. Mutex.with with a Void | MyErr lambda body using ? and mutating the
+  // locked value must verify cleanly under AVANT_VERIFY=1 and run cleanly.
+  t.test("mutex-with-void-error-body", () {
+    p = "${dir}/mutex_with_void_err.av"
+    _ = fs.write(p, "import std.sync\n\nconst class MyErr: Error {\n  pub message: String = \"err\"\n}\n\nfn may_ok(ok: Bool): Int | MyErr {\n  if ok {\n    42\n  } else {\n    MyErr.new()\n  }\n}\n\nfn run_case(ok: Bool): String {\n  m = sync.Mutex(Int).new(0)\n  res = m.with((v): Void | MyErr {\n    x = may_ok(ok)?\n    v = x\n  })\n  val = m.with((v) {\n    v\n  })\n  switch res {\n    case MyErr { \"err:\${val}\" }\n    else { \"ok:\${val}\" }\n  }\n}\n\nfn main {\n  puts(\"\${run_case(true)},\${run_case(false)}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "Mutex.with Void | MyErr body compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok:42,err:0", "Mutex.with updates mutex on ok and returns MyErr on failure")
+    } else _ {
+      t.fail("failed to run mutex_with_void_err")
+    }
+    nil
+  })
+
+  // 5b. Capturing a Void | Err value inside a spawn block and switching on it
+  // must verify cleanly under AVANT_VERIFY=1 and return the expected result.
+  t.test("spawn-captures-void-error-value", () {
+    p = "${dir}/spawn_capture_void_err.av"
+    _ = fs.write(p, "const class Err: Error {\n  pub message: String = \"boom\"\n}\n\nfn f(fail: Bool): Void | Err {\n  if fail {\n    return Err.new()\n  }\n}\n\nfn run_case(fail: Bool): Int {\n  res: Void | Err = f(fail)\n  h = spawn {\n    switch res {\n      case Err { 1 }\n      else { 0 }\n    }\n  }\n  if n = h.join() {\n    n\n  } else _ {\n    -1\n  }\n}\n\nfn main {\n  puts(\"\${run_case(true)},\${run_case(false)}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "spawn capturing Void | Err compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,0", "spawn matches Err as 1 and Void as 0")
+    } else _ {
+      t.fail("failed to run spawn_capture_void_err")
+    }
+    nil
+  })
+
+  // 5c. Capturing a Void | Err value inside a Mutex.new recovery closure and
+  // switching on it must verify cleanly under AVANT_VERIFY=1 and run cleanly.
+  t.test("mutex-new-recovery-closure-captures-void-error", () {
+    p = "${dir}/mutex_recovery_void_err.av"
+    _ = fs.write(p, "import std.sync\n\nstruct Err: Error {\n  pub message: String = \"boom\"\n}\n\nfn f(fail: Bool): Void | Err {\n  if fail {\n    return Err {}\n  }\n}\n\nfn main {\n  res1: Void | Err = f(true)\n  m1 = sync.Mutex(Int).new(0, () {\n    switch res1 {\n      case Err { 1 }\n      else { 0 }\n    }\n  })\n  res2: Void | Err = f(false)\n  m2 = sync.Mutex(Int).new(5, () {\n    switch res2 {\n      case Err { 1 }\n      else { 0 }\n    }\n  })\n  puts(\"\${m1.with((v) { v })},\${m2.with((v) { v })}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "Mutex.new recovery closure capturing Void | Err compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0,5", "both Mutex instances initialize and read cleanly")
+    } else _ {
+      t.fail("failed to run mutex_recovery_void_err")
+    }
+    nil
+  })
+
+  // 6a. Startup const initializers using spawn, Array.parallel, lambdas, and
+  // sync.Mutex.new alongside a user function named const_val must verify
+  // cleanly under AVANT_VERIFY=1 with no lambda naming collisions.
+  t.test("startup-const-spawn-parallel-lambda-mutex", () {
+    p = "${dir}/startup_const_concurrency_lambda.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub v: Int = 10\n}\n\nfn apply(f: fn(Int): Int): Int {\n  f(5)\n}\n\nfn const_val: Int {\n  99\n}\n\nconst from_spawn = if true {\n  h = spawn {\n    7\n  }\n  if n = h.join() {\n    n\n  } else _ {\n    0\n  }\n} else {\n  0\n}\n\nconst from_parallel = [1, 2, 3].parallel((x) {\n  x * 2\n})\n\nconst from_lambda = apply((v: Int) {\n  v + 1\n})\n\nconst from_mutex = if true {\n  b = Box.new()\n  m = sync.Mutex(Box).new(b)\n  m.with((x) {\n    x.v\n  })\n} else {\n  0\n}\n\nfn main {\n  puts(\"\${from_spawn},\${from_parallel[0]},\${from_parallel[1]},\${from_parallel[2]},\${from_lambda},\${from_mutex},\${const_val()}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "startup consts with spawn, parallel, lambda, Mutex.new, and fn const_val compile and run under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7,2,4,6,6,10,99", "startup consts and const_val produce expected values")
+    } else _ {
+      t.fail("failed to run startup_const_concurrency_lambda")
+    }
+    nil
+  })
+
+  // 6b. A generic struct first instantiated inside another struct's field
+  // default must emit all of its methods cleanly under AVANT_VERIFY=1.
+  t.test("generic-struct-first-instantiated-in-field-default", () {
+    p = "${dir}/generic_struct_field_default.av"
+    _ = fs.write(p, "struct Box(T) {\n  pub v: T\n\n  pub fn get: T {\n    self.v\n  }\n\n  pub fn other: Int {\n    42\n  }\n}\n\nstruct Outer {\n  pub b: Box(Int) = Box(Int) { v: 7 }\n}\n\nfn main {\n  o = Outer {}\n  puts(\"\${o.b.get()},\${o.b.other()}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "generic struct first instantiated in field default compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7,42", "generic struct methods get() and other() return 7 and 42")
+    } else _ {
+      t.fail("failed to run generic_struct_field_default")
+    }
+    nil
+  })
+
+  t.finish()
+}

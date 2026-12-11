@@ -1356,17 +1356,32 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
   if !checker_self.ident_chain(recv, segs) {
     return none
   }
+  if segs.size == 0 {
+    return none
+  }
+  if found = checker_self.lookup(segs[0]) {
+    return none
+  }
+  if ft = checker_self.implicit_field(segs[0]) {
+    return none
+  }
+  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
+    return none
+  }
   ty: Ty? = nil
   if segs.size == 1 {
-    if found = checker_self.lookup(segs[0]) {
-      return none
-    }
     if t = checker_self.named_type_seen(segs[0]) {
       ty = t
     }
     if ty.is_nil() {
-      if a = checker_self.alias_value_target(segs[0], recv.loc), a.args.size == 0 {
-        if a.mod_name.size > 0 {
+      if a = checker_self.alias_value_target(segs[0], recv.loc) {
+        if a.args.size > 0 {
+          rt = checker_self.resolve_in_module(a)
+          checker_self.pull_resolve()
+          if !checker_self.has_err() {
+            ty = rt
+          }
+        } else if a.mod_name.size > 0 {
           if t = checker_self.resolver.get_named_in(a.mod_name, a.name) {
             ty = t
           } else if t = checker_self.alias_value_target_in(a.mod_name, a.name, recv.loc) {
@@ -1451,6 +1466,9 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
     if ft = checker_self.implicit_field(name) {
       return ""
     }
+    if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, name, 0) {
+      return ""
+    }
     if k = checker_self.known_mods.get(name) {
       return ""
     }
@@ -1479,6 +1497,12 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
     return ""
   }
   if found = checker_self.lookup(root.ident) {
+    return ""
+  }
+  if ft = checker_self.implicit_field(root.ident) {
+    return ""
+  }
+  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, root.ident, 0) {
     return ""
   }
   segs: Array(String) = []
@@ -1518,6 +1542,9 @@ pub fn (checker_self: Checker) receiver_clash(recv: Expr): String {
       return ""
     }
     if ft = checker_self.implicit_field(name) {
+      return ""
+    }
+    if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, name, 0) {
       return ""
     }
     if k = checker_self.known_mods.get(name) {
@@ -1582,10 +1609,19 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
   if !checker_self.ident_chain(recv, segs) {
     return none
   }
+  if segs.size == 0 {
+    return none
+  }
+  if found = checker_self.lookup(segs[0]) {
+    return none
+  }
+  if ft = checker_self.implicit_field(segs[0]) {
+    return none
+  }
+  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
+    return none
+  }
   if segs.size == 1 {
-    if found = checker_self.lookup(segs[0]) {
-      return none
-    }
     if t = checker_self.named_type_seen(segs[0]), t.is_enum() || t.is_adt() {
       return t
     }
@@ -1627,10 +1663,19 @@ pub fn (checker_self: Checker) clayout_type_named(recv: Expr): Ty? {
   if !checker_self.ident_chain(recv, segs) {
     return none
   }
+  if segs.size == 0 {
+    return none
+  }
+  if found = checker_self.lookup(segs[0]) {
+    return none
+  }
+  if ft = checker_self.implicit_field(segs[0]) {
+    return none
+  }
+  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
+    return none
+  }
   if segs.size == 1 {
-    if found = checker_self.lookup(segs[0]) {
-      return none
-    }
     if t = checker_self.named_type_seen(segs[0]), t.is_clayout() {
       return t
     }

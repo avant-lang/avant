@@ -363,6 +363,7 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.adopt_new_types()
   checker_self.clear_poison()
   checker_self.check_hash_pairs()
+  hash_pairs_done = checker_self.methods.size
   checker_self.clear_poison()
   checker_self.derive_orders()
   checker_self.clear_poison()
@@ -376,14 +377,16 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.clear_poison()
   checker_self.assign_emit_names()
   checker_self.clear_poison()
-  checker_self.check_field_defaults()
+  fns = program_all_functions(checker_self.program)
+  checker_self.adopt_pending = true
+  // The constants computed before main, each value checked in the
+  // order they are computed, before any body or field default reads one
+  // (checker/const_values.av).
+  checker_self.check_const_inits()
   if checker_self.any_err() {
     return checker_self.program
   }
-  // The constants computed before main, each value checked in the
-  // order they are computed, before any body reads one
-  // (checker/const_values.av).
-  checker_self.check_const_inits()
+  checker_self.check_field_defaults()
   if checker_self.any_err() {
     return checker_self.program
   }
@@ -413,8 +416,6 @@ pub fn (checker_self: Checker) check: Program {
     checker_self.fail(checker_self.program.loc, "program needs fn main or fn run")
     return checker_self.program
   }
-  fns = program_all_functions(checker_self.program)
-  checker_self.adopt_pending = true
   for fnn in fns {
     if !fnn.generic {
       checker_self.check_function(fnn)
@@ -443,6 +444,10 @@ pub fn (checker_self: Checker) check: Program {
       break
     }
   }
+  // Check equals/hash pairing on generic struct and class instances
+  // instantiated after the initial pass.
+  checker_self.clear_poison()
+  checker_self.check_hash_pairs_from(hash_pairs_done)
   // No field is read unset (checker/init.av).
   checker_self.clear_poison()
   checker_self.check_inits()
@@ -1517,6 +1522,11 @@ pub fn (checker_self: Checker) check_field_defaults {
   saved_name = checker_self.self_name
   saved_try = checker_self.try_in
   saved_mod = checker_self.current_module
+  saved_fn = checker_self.current_fn
+  saved_consumes = checker_self.consumes
+  saved_cn = checker_self.consume_names
+  saved_ct = checker_self.consume_tys
+  saved_cl = checker_self.consume_locs
   checker_self.self_ty = nil
   checker_self.self_name = ""
   checker_self.ctx.in_default = true
@@ -1539,10 +1549,21 @@ pub fn (checker_self: Checker) check_field_defaults {
             continue
           }
           if want = ty.field_named(field.name) {
+            fnn = Function.new(default.loc, "default_${defn.name}_${field.name}")
+            fnn.mod_name = defn.mod_name
+            fnn.body.push(stmt_expr(default.loc, default))
+            checker_self.current_fn = fnn
+            checker_self.consumes = []
+            checker_self.consume_names = []
+            checker_self.consume_tys = []
+            checker_self.consume_locs = []
             checker_self.push_scope()
             got = checker_self.check_expr_as(default, want)
             if !ty_assignable(got, want) {
               checker_self.fail(default.loc, "cannot assign ${checker_self.show_beside(got, want)} to ${checker_self.show_beside(want, got)}")
+            }
+            if checker_self.consumes.size > 0 && !checker_self.has_err() {
+              checker_self.check_consumes(fnn.body)
             }
             checker_self.pop_scope()
           }
@@ -1566,10 +1587,21 @@ pub fn (checker_self: Checker) check_field_defaults {
             continue
           }
           if swant = sty.field_named(sfield.name) {
+            sfnn = Function.new(sd.loc, "default_${sdef.name}_${sfield.name}")
+            sfnn.mod_name = sdef.mod_name
+            sfnn.body.push(stmt_expr(sd.loc, sd))
+            checker_self.current_fn = sfnn
+            checker_self.consumes = []
+            checker_self.consume_names = []
+            checker_self.consume_tys = []
+            checker_self.consume_locs = []
             checker_self.push_scope()
             sgot = checker_self.check_expr_as(sd, swant)
             if !ty_assignable(sgot, swant) {
               checker_self.fail(sd.loc, "cannot assign ${checker_self.show_beside(sgot, swant)} to ${checker_self.show_beside(swant, sgot)}")
+            }
+            if checker_self.consumes.size > 0 && !checker_self.has_err() {
+              checker_self.check_consumes(sfnn.body)
             }
             checker_self.pop_scope()
           }
@@ -1583,6 +1615,11 @@ pub fn (checker_self: Checker) check_field_defaults {
   checker_self.ctx.default_owner = nil
   checker_self.try_in = saved_try
   checker_self.current_module = saved_mod
+  checker_self.current_fn = saved_fn
+  checker_self.consumes = saved_consumes
+  checker_self.consume_names = saved_cn
+  checker_self.consume_tys = saved_ct
+  checker_self.consume_locs = saved_cl
 }
 
 // The name index of the function or method just pushed: a signature's

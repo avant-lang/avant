@@ -29,6 +29,8 @@ pub class Expander {
   ctx_field: Field? = nil
   // The module of the type find_all_fields found last.
   fields_mod: String = ""
+  // Whether the type find_all_fields found last is a C layout (all fields are public).
+  fields_is_clayout: Bool = false
   failed: Bool = false
   pub err: CompileError? = nil
   pub errors: DiagBag = DiagBag.new()
@@ -161,14 +163,15 @@ pub class Expander {
   }
 
   // A walk over `T.fields` written in another module than T's sees only
-  // T's `pub` fields: the code it writes could name no other. A generic
-  // type's fields are walked as declared, `f.type` naming the type's
-  // parameters: the code the walk writes in the type's body (or in a
-  // generic function over the same parameters) is generic in turn, so
-  // each instance sees its own field types.
+  // T's `pub` fields: the code it writes could name no other (C layout
+  // fields are always public). A generic type's fields are walked as
+  // declared, `f.type` naming the type's parameters: the code the walk
+  // writes in the type's body (or in a generic function over the same
+  // parameters) is generic in turn, so each instance sees its own field
+  // types.
   pub fn find_fields(type_name: String, loc: Location, from_mod: String): Array(Field) {
     all = find_all_fields(type_name, loc, from_mod)
-    if self.fields_mod.size == 0 || from_mod.size == 0 || self.fields_mod == from_mod {
+    if self.fields_is_clayout || self.fields_mod.size == 0 || from_mod.size == 0 || self.fields_mod == from_mod {
       return all
     }
     out: Array(Field) = []
@@ -258,6 +261,7 @@ pub class Expander {
 
   pub fn find_all_fields_in(type_name: String, qual_mod: String, loc: Location, from_mod: String, orig_name: String, depth: Int): Array(Field) {
     self.fields_mod = ""
+    self.fields_is_clayout = false
     if depth >= 16 {
       fail(loc, "unknown type ${orig_name} for fields")
       return []
@@ -276,12 +280,14 @@ pub class Expander {
     if qual_mod.size > 0 {
       q_found: Array(Field) = []
       q_mod = ""
+      q_is_clayout = false
       q_al: AliasDef? = nil
       q_hits = 0
       for sdef in self.program.structs {
         if sdef.name == type_name && mod_matches_qual(sdef.mod_name, qual_mod) && (from_mod.size == 0 || sdef.mod_name == from_mod || (imps.has(sdef.mod_name) && sdef.vis)) {
           q_found = sdef.fields
           q_mod = sdef.mod_name
+          q_is_clayout = false
           q_al = nil
           q_hits += 1
         }
@@ -290,6 +296,7 @@ pub class Expander {
         if cls.name == type_name && mod_matches_qual(cls.mod_name, qual_mod) && (from_mod.size == 0 || cls.mod_name == from_mod || (imps.has(cls.mod_name) && cls.vis)) {
           q_found = cls.fields
           q_mod = cls.mod_name
+          q_is_clayout = false
           q_al = nil
           q_hits += 1
         }
@@ -300,6 +307,7 @@ pub class Expander {
             if lay.name == type_name {
               q_found = lay.fields
               q_mod = lib_def.mod_name
+              q_is_clayout = true
               q_al = nil
               q_hits += 1
             }
@@ -317,6 +325,7 @@ pub class Expander {
           return follow_alias_fields(al, loc, orig_name, depth)
         }
         self.fields_mod = q_mod
+        self.fields_is_clayout = q_is_clayout
         return q_found
       }
       if q_hits == 0 {
@@ -329,12 +338,14 @@ pub class Expander {
     if from_mod.size > 0 {
       own_found: Array(Field) = []
       own_mod = ""
+      own_is_clayout = false
       own_al: AliasDef? = nil
       own_hits = 0
       for sdef in self.program.structs {
         if sdef.name == type_name && sdef.mod_name == from_mod {
           own_found = sdef.fields
           own_mod = sdef.mod_name
+          own_is_clayout = false
           own_al = nil
           own_hits += 1
         }
@@ -343,6 +354,7 @@ pub class Expander {
         if cls.name == type_name && cls.mod_name == from_mod {
           own_found = cls.fields
           own_mod = cls.mod_name
+          own_is_clayout = false
           own_al = nil
           own_hits += 1
         }
@@ -353,6 +365,7 @@ pub class Expander {
             if lay.name == type_name {
               own_found = lay.fields
               own_mod = lib_def.mod_name
+              own_is_clayout = true
               own_al = nil
               own_hits += 1
             }
@@ -370,6 +383,7 @@ pub class Expander {
           return follow_alias_fields(al, loc, orig_name, depth)
         }
         self.fields_mod = own_mod
+        self.fields_is_clayout = own_is_clayout
         return own_found
       }
       if own_hits > 1 {
@@ -379,12 +393,14 @@ pub class Expander {
     }
     found: Array(Field) = []
     found_mod = ""
+    found_is_clayout = false
     found_al: AliasDef? = nil
     hits = 0
     for sdef in self.program.structs {
       if sdef.name == type_name && type_visible_for_fields(sdef.mod_name, sdef.vis, from_mod, type_name, imps) {
         found = sdef.fields
         found_mod = sdef.mod_name
+        found_is_clayout = false
         found_al = nil
         hits += 1
       }
@@ -393,6 +409,7 @@ pub class Expander {
       if cls.name == type_name && type_visible_for_fields(cls.mod_name, cls.vis, from_mod, type_name, imps) {
         found = cls.fields
         found_mod = cls.mod_name
+        found_is_clayout = false
         found_al = nil
         hits += 1
       }
@@ -402,6 +419,7 @@ pub class Expander {
         if lay.name == type_name && type_visible_for_fields(lib_def.mod_name, lib_def.vis, from_mod, type_name, imps) {
           found = lay.fields
           found_mod = lib_def.mod_name
+          found_is_clayout = true
           found_al = nil
           hits += 1
         }
@@ -418,6 +436,7 @@ pub class Expander {
         return follow_alias_fields(al, loc, orig_name, depth)
       }
       self.fields_mod = found_mod
+      self.fields_is_clayout = found_is_clayout
       return found
     }
     if hits == 0 {

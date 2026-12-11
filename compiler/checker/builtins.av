@@ -931,10 +931,26 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     }
     if fails.size > 0 && !checker_self.has_err() {
       // A `?` in the body: that element is the failure.
-      parts: Array(Ty) = []
-      parts.push(result)
-      parts.concat(fails)
-      result = ty_union_build(parts)
+      if result.includes_void() {
+        for m in fails {
+          if m.is_nil() {
+            checker_self.fail(b.loc, "a parallel block returning ${result.show()} cannot propagate Nil via ?: a union holds Void beside failures marked Error only (Void | E), and Nil is not one here")
+            result = checker_self.t_int()
+            break
+          }
+          if !m.is_void() && !m.error_mark && !m.is_var() {
+            checker_self.fail(b.loc, "a parallel block returning ${result.show()} cannot propagate ${m.show()} via ?: a union holds Void beside failures marked Error only (Void | E, nothing or a failure); ${m.show()} is not marked Error")
+            result = checker_self.t_int()
+            break
+          }
+        }
+      }
+      if !checker_self.has_err() {
+        parts: Array(Ty) = []
+        parts.push(result)
+        parts.concat(fails)
+        result = ty_union_build(parts)
+      }
     }
     if !checker_self.has_err() && result.is_nil() {
       checker_self.fail(b.loc, "parallel block cannot return Nil; add an explicit return type such as : T?")

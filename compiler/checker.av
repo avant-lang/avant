@@ -1852,6 +1852,21 @@ pub class Checker {
     nil
   }
 
+  // Whether `name` resolves as a local/parameter, an implicit field of the
+  // receiver, or a zero-argument method of the receiver.
+  pub fn root_is_value(name: String): Bool {
+    if v = lookup(name) {
+      return true
+    }
+    if f = implicit_field(name) {
+      return true
+    }
+    if st = self.bare_receiver(), receiver_method_fits(st, name, 0) {
+      return true
+    }
+    false
+  }
+
   // `m.f` read as a value, m a module this one may qualify with and not a
   // local, a field or a parameter: m's function f (lambda.av), or nil.
   pub fn check_module_fn_value(expr: Expr, has_want: Bool, want: Ty): Ty? {
@@ -1861,10 +1876,7 @@ pub class Checker {
       }
       segs: Array(String) = []
       if ident_chain(obj, segs) && segs.size > 0 {
-        if v = lookup(segs[0]) {
-          return nil
-        }
-        if f = implicit_field(segs[0]) {
+        if root_is_value(segs[0]) {
           return nil
         }
         mod = join_segs(segs, segs.size)
@@ -4552,7 +4564,7 @@ pub class Checker {
         return t_int()
       }
       why = hash_type_problem(key, val)
-      if why.size == 0 && key.is_struct() {
+      if why.size == 0 && (key.is_struct() || key.is_enum()) {
         seen: Array(String) = []
         why = hash_key_problem(key, seen, "")
       }
@@ -4630,7 +4642,7 @@ pub class Checker {
       self.pull_resolve()
     }
     why = hash_type_problem(key, val)
-    if why.size == 0 && key.is_struct() {
+    if why.size == 0 && (key.is_struct() || key.is_enum()) {
       seen: Array(String) = []
       why = hash_key_problem(key, seen, "")
     }
@@ -4657,7 +4669,7 @@ pub class Checker {
       self.pull_resolve()
     }
     why = set_type_problem(elem)
-    if why.size == 0 && elem.is_struct() {
+    if why.size == 0 && (elem.is_struct() || elem.is_enum()) {
       seen: Array(String) = []
       why = key_problem(elem, seen, "", "a Set element")
     }
@@ -4687,6 +4699,7 @@ pub class Checker {
         return check_struct_fields(expr, ty, true)
       }
     }
+    alias_pinned = false
     if expr.mod_name.size == 0 && expr.type_args.size == 0 {
       // A struct literal through a type alias (`type P = geo.Point`,
       // `P { x: 1, y: 2 }`) builds the type the alias names.
@@ -4694,6 +4707,7 @@ pub class Checker {
         expr.type_name = t.name
         expr.mod_name = t.mod_name
         expr.type_args = t.args
+        alias_pinned = t.pinned
       }
     }
     drop_struct_defaults(expr)
@@ -4705,6 +4719,7 @@ pub class Checker {
       tn = TypeName.new(expr.loc, expr.type_name)
       tn.mod_name = expr.mod_name
       tn.args.concat(expr.type_args)
+      tn.pinned = alias_pinned
       ty = resolve_in_module(tn)
       self.pull_resolve()
       if self.has_err() {
@@ -5971,7 +5986,7 @@ pub class Checker {
         kt = check_expr(known)
         self.register_spawn_pending_expr(known, "")
         st = check_expr_as(short, kt)
-        if kt.is_adt() && st.same_as(kt) {
+        if (kt.is_adt() || (kt.is_enum() && user_op(kt, "=="))) && st.same_as(kt) {
           expr.op_form = 0
           if !user_op(kt, "==") {
             seen_adt: Array(String) = []
@@ -6767,7 +6782,7 @@ pub class Checker {
     }
   }
 
-  pub fn check_constructor(expr: Expr, recv: Expr, has_want: Bool, want: Ty): Ty {
+  pub fn check_constructor(expr: Expr, recv: Expr, has_want: Bool, want: Ty, pinned: Bool): Ty {
     recv = flatten_type_chain(recv)
     if recv.kind == ex_name && recv.ident == "Hasher" && recv.mod_name.size == 0 {
       fail(expr.loc, hasher_made_text())
@@ -6787,6 +6802,12 @@ pub class Checker {
           tn = TypeName.new(recv.loc, recv.ident)
           tn.mod_name = recv.mod_name
           tn.args.concat(recv.type_args)
+          if pinned {
+            if !type_parts_seen(tn) {
+              return t_int()
+            }
+            tn.pinned = true
+          }
           ty = resolve_in_module(tn)
           self.pull_resolve()
           if !self.has_err() {
@@ -6801,7 +6822,7 @@ pub class Checker {
     if recv.kind == ex_field {
       if obj = recv.object {
         segs: Array(String) = []
-        if ident_chain(obj, segs) && segs.size > 0 && lookup(segs[0]).is_nil() {
+        if ident_chain(obj, segs) && segs.size > 0 && !root_is_value(segs[0]) {
           mod = join_segs(segs, segs.size)
           if qualifier_ok(mod, self.current_module) && type_is_visible(recv.ident, self.current_module, mod) {
             if cdef = find_class_template(recv.ident, mod) {
@@ -7231,7 +7252,7 @@ pub class Checker {
 
   pub fn flatten_module_receiver(recv: Expr): Expr {
     segs: Array(String) = []
-    if ident_chain(recv, segs) && segs.size > 1 {
+    if ident_chain(recv, segs) && segs.size > 1 && !root_is_value(segs[0]) {
       best = longest_module(segs, true)
       if best == segs.size {
         mod = join_segs(segs, best)
@@ -7246,9 +7267,9 @@ pub class Checker {
   // A receiver naming an alias of a generic type with type arguments
   // (`type Mutex = sync.Mutex`, then `Mutex(Int).new(1)`) is rewritten
   // in place to the generic's own name and module.
-  pub fn expand_generic_alias_recv(recv: Expr) {
+  pub fn expand_generic_alias_recv(recv: Expr): Bool {
     if recv.kind != ex_name || recv.type_args.size == 0 {
-      return
+      return false
     }
     tn = TypeName.new(recv.loc, recv.ident)
     tn.mod_name = recv.mod_name
@@ -7259,12 +7280,14 @@ pub class Checker {
     if g = got {
       recv.ident = g.name
       recv.mod_name = g.mod_name
+      return true
     }
+    false
   }
 
   pub fn flatten_type_chain(recv: Expr): Expr {
     segs: Array(String) = []
-    if ident_chain(recv, segs) && segs.size > 2 {
+    if ident_chain(recv, segs) && segs.size > 2 && !root_is_value(segs[0]) {
       best = longest_module(segs, false)
       if best > 0 && best == segs.size - 1 {
         mod = join_segs(segs, best)
@@ -7305,6 +7328,7 @@ pub class Checker {
 
   pub fn check_method_call_of(expr: Expr, recv: Expr, has_want: Bool, want: Ty): Ty {
     recv = flatten_module_receiver(recv)
+    recv_pinned = false
     if recv.kind == ex_name && recv.mod_name.size == 0 && recv.type_args.size == 0 {
       // A type alias used as a value stands for the type it names.
       if t = alias_value_target(recv.ident, recv.loc) {
@@ -7320,6 +7344,7 @@ pub class Checker {
           recv.ident = t.name
           recv.mod_name = t.mod_name
           recv.type_args = t.args
+          recv_pinned = t.pinned
         }
       } else {
         why = alias_not_value_text(recv.ident, recv.loc)
@@ -7333,7 +7358,9 @@ pub class Checker {
       recv = flatten_type_chain(recv)
     }
     expr.receiver = recv
-    expand_generic_alias_recv(recv)
+    if expand_generic_alias_recv(recv) {
+      recv_pinned = true
+    }
     if recv.kind == ex_name && recv.type_args.size > 0 && recv.mod_name.size == 0 {
       // A std module's generic type named bare (`Mutex(Int).new`): the
       // program's own or an import's is meant, else the qualified
@@ -7462,7 +7489,7 @@ pub class Checker {
       }
     }
     if expr.callee == "new" {
-      return check_constructor(expr, recv, has_want, want)
+      return check_constructor(expr, recv, has_want, want, recv_pinned)
     }
     if expr.callee == "from_ptr" && recv.kind == ex_name && recv.ident == "Callback" && recv.type_args.size == 1 {
       tn = TypeName.new(recv.loc, recv.ident)
@@ -8566,15 +8593,45 @@ pub class Checker {
         self.pop_scope()
         return t_void()
       }
+      if last.kind == st_if && last.else_body.size > 0 {
+        self.push_scope()
+        d0 = self.active_defers.size
+        i = 0
+        while i < block.body.size - 1 {
+          check_block_stmt(block.body[i], self.return_type, false)
+          i += 1
+        }
+        scan_pending_if_head(last)
+        self.ctx.if_void_ok = true
+        if ty = check_if_value(last, false, t_int()) {
+          if !ty.is_void() {
+            ife = Expr.new(ex_switch, last.loc)
+            ife.op = tk_if
+            ife.has_else = true
+            ife.else_body.push(last)
+            ife.ty = ty
+            block.body[block.body.size - 1] = stmt_expr(last.loc, ife)
+          }
+          rescan_defers_exit(d0)
+          self.pop_scope()
+          return ty
+        }
+        rescan_defers_exit(d0)
+        self.pop_scope()
+        return t_void()
+      }
       if last.kind == st_expr {
-        if e = last.expr, e.kind == ex_call || e.kind == ex_field || e.kind == ex_binary {
-          // A call that gives nothing ends a Void block.
+        if e = last.expr, e.kind == ex_call || e.kind == ex_field || e.kind == ex_binary || e.kind == ex_switch {
+          // A call or switch that gives nothing ends a Void block.
           self.push_scope()
           d0 = self.active_defers.size
           i = 0
           while i < block.body.size - 1 {
             check_block_stmt(block.body[i], self.return_type, false)
             i += 1
+          }
+          if e.kind == ex_switch && e.op == tk_if {
+            self.ctx.if_void_ok = true
           }
           scan_pending_expr(e)
           ty = check_expr(e)
@@ -8679,7 +8736,7 @@ pub class Checker {
       st = b.body[i]
       if i == n - 1 && want_value {
         if st.kind == st_if && st.else_body.size > 0 {
-          if !has_want || want.is_void() {
+          if !has_want || want.is_void() || want.includes_void() {
             self.ctx.if_void_ok = true
           }
           if ty = check_if_value(st, has_want, want) {
@@ -8707,6 +8764,9 @@ pub class Checker {
         }
         if st.kind == st_expr {
           if e = st.expr {
+            if e.kind == ex_switch && e.op == tk_if && (!has_want || want.is_void() || want.includes_void()) {
+              self.ctx.if_void_ok = true
+            }
             scan_pending_expr(e)
             ty = check_expr_flag(e, has_want, want)
             self.register_spawn_pending_expr(e, "")
