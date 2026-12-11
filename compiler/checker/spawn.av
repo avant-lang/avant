@@ -253,11 +253,13 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     return
   }
   has_const = false
+  saved_mod = checker_self.current_module
   for cdef in checker_self.program.classes {
     if !cdef.is_const || cdef.type_params.size > 0 {
       continue
     }
     has_const = true
+    checker_self.current_module = cdef.mod_name
     if cty = checker_self.resolver.get_named_in(cdef.mod_name, cdef.name) {
       for f in cty.fields {
         if !checker_self.copyable_for_spawn(f.ty) {
@@ -279,6 +281,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     }
     checked_const_inst.add(ck)
     has_const = true
+    checker_self.current_module = cty.mod_name
     for f in cty.fields {
       if !checker_self.copyable_for_spawn(f.ty) {
         loc = Location.new("", 0, 0, 0)
@@ -292,6 +295,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
       }
     }
   }
+  checker_self.current_module = saved_mod
   if !has_const || checker_self.any_err() {
     return
   }
@@ -1236,6 +1240,7 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
   for fnn in all {
     rw.add(fnn)
   }
+  saved_mod = checker_self.current_module
   for lam in checker_self.finalizer_lambdas {
     needs_freeze = false
     for ci, cap_name in lam.cap_names {
@@ -1248,11 +1253,18 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
           is_raw_ptr = true
         }
       }
+      if ct.mod_name.size > 0 {
+        checker_self.current_module = ct.mod_name
+      } else {
+        checker_self.current_module = saved_mod
+      }
       if !is_raw_ptr && !checker_self.copyable_for_spawn(ct) && !checker_self.handler_shares(ct) {
+        checker_self.current_module = saved_mod
         checker_self.fail(lam.loc, "gc.finalize: closure captures ${cap_name} of type ${ct.show()}, which cannot cross to another thread; state shared across threads belongs in a Mutex or const class")
         return
       }
       if b = lam.block, lam_assigns_name(b.body, cap_name, rw) {
+        checker_self.current_module = saved_mod
         checker_self.fail(lam.loc, "gc.finalize: closure assigns captured variable ${cap_name}, which cannot be shared across threads; keep changing state in a Mutex")
         return
       }
@@ -1260,6 +1272,7 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
         needs_freeze = true
       }
     }
+    checker_self.current_module = saved_mod
     if lam.cap_names.size > 0 {
       lam.copy_caps = true
       if needs_freeze {
@@ -1301,27 +1314,33 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
   while true {
     before = checker_self.shared_fn_tys.size
     for fnn in all {
+      checker_self.current_module = fnn.mod_name
       checker_self.shared_fn_stmts(fnn.body, fnn.body, checked, rw, Set(String).new())
       if checker_self.has_err() {
+        checker_self.current_module = saved_mod
         return
       }
     }
     empty_body: Array(Stmt) = []
     for cdef in checker_self.program.classes {
+      checker_self.current_module = cdef.mod_name
       for fl in cdef.fields {
         if d = fl.default {
           checker_self.shared_fn_expr(d, empty_body, checked, rw, Set(String).new())
           if checker_self.has_err() {
+            checker_self.current_module = saved_mod
             return
           }
         }
       }
     }
     for sdef in checker_self.program.structs {
+      checker_self.current_module = sdef.mod_name
       for fl in sdef.fields {
         if d = fl.default {
           checker_self.shared_fn_expr(d, empty_body, checked, rw, Set(String).new())
           if checker_self.has_err() {
+            checker_self.current_module = saved_mod
             return
           }
         }
@@ -1331,6 +1350,7 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
       break
     }
   }
+  checker_self.current_module = saved_mod
 }
 
 pub fn (checker_self: Checker) match_shared_fn(ty: Ty): Int {

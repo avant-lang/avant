@@ -97,7 +97,7 @@ fn main: Int {
     _ = fs.write("${sub}/mod_a.av", "pub struct Val {\n  pub x: Int\n}\n\npub type T = Val\n")
     main_p = "${sub}/main.av"
     exe = "${sub}/main.bin"
-    _ = fs.write(main_p, "import mod_a\n\nfn make_t(v: T): mod_a.T {\n  _ = v\n  mod_a.Val { x: 42 }\n}\n\nfn main {\n  puts(make_t(\"hello\").x)\n}\n")
+    _ = fs.write(main_p, "import mod_a\n\nclass Maker(T) {\n  pub fn make_t(v: T): mod_a.T {\n    _ = v\n    mod_a.Val { x: 42 }\n  }\n}\n\nfn main {\n  puts(Maker(String).new().make_t(\"hello\").x)\n}\n")
     if cres = process.output(compiler, ["compile", main_p, exe]) {
       t.check_eq(cres.status, 0, "module-qualified mod_a.T inside generic T compiles: ${cres.stderr}")
       if cres.status == 0 {
@@ -167,7 +167,7 @@ fn main: Int {
     _ = fs.write("${sub}/m_box.av", "pub class Box(U) {\n  pub val: U\n\n  pub fn initialize(self.val) {\n  }\n}\n")
     main_p = "${sub}/main.av"
     exe = "${sub}/main.bin"
-    _ = fs.write(main_p, "import m_t\nimport m_box\n\nfn wrap(x: T, y: m_t.T): m_box.Box(m_t.T) {\n  _ = x\n  m_box.Box(m_t.T).new(y)\n}\n\nfn main {\n  b = wrap(\"hi\", m_t.Val { v: 77 })\n  puts(b.val.v)\n}\n")
+    _ = fs.write(main_p, "import m_t\nimport m_box\n\nclass Wrapper(T) {\n  pub fn wrap(x: T, y: m_t.T): m_box.Box(m_t.T) {\n    _ = x\n    m_box.Box(m_t.T).new(y)\n  }\n}\n\nfn main {\n  b = Wrapper(String).new().wrap(\"hi\", m_t.Val { v: 77 })\n  puts(b.val.v)\n}\n")
     if cres = process.output(compiler, ["compile", main_p, exe]) {
       t.check_eq(cres.status, 0, "module-qualified m_t.T inside m_box.Box(m_t.T) compiles: ${cres.stderr}")
       if cres.status == 0 {

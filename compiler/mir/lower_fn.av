@@ -42,6 +42,24 @@ pub fn (lw: MirLower) fn_layout(t: Ty, loc: Location): Int {
   if known >= 0 {
     return known
   }
+  b = lw.lw_b
+  if lw.ty_reaches_busy(t) {
+    // A function value is always a fixed-size { ref, code } pair (16 bytes,
+    // ref word at 0). Note it with a pointer placeholder for the code word
+    // so the enclosing aggregate gets its exact size and root map, then fill
+    // the real signature once the busy layouts finish.
+    pfields: Array(Int) = []
+    pfields.push(mt_ref)
+    pfields.push(mt_ptr)
+    pnames: Array(String) = []
+    pnames.push("env")
+    pnames.push("code")
+    id = b.note_layout(name, mlk_fnval, pfields, pnames)
+    lw.lw_pend_fn_id.push(id)
+    lw.lw_pend_fn_ty.push(t)
+    lw.lw_pend_fn_loc.push(loc)
+    return id
+  }
   ps: Array(Int) = []
   ps.push(mt_ref)
   for member in t.members {
@@ -51,7 +69,6 @@ pub fn (lw: MirLower) fn_layout(t: Ty, loc: Location): Int {
   if lw.failed() {
     return -1
   }
-  b = lw.lw_b
   fields: Array(Int) = []
   fields.push(mt_ref)
   fields.push(b.code(b.sig(ps, ret, false)))
@@ -59,6 +76,28 @@ pub fn (lw: MirLower) fn_layout(t: Ty, loc: Location): Int {
   names.push("env")
   names.push("code")
   b.note_layout(name, mlk_fnval, fields, names)
+}
+
+// Completes a deferred fnval layout once all enclosing busy layouts have
+// been noted.
+pub fn (lw: MirLower) fill_fn_layout(id: Int, t: Ty, loc: Location) {
+  ps: Array(Int) = []
+  ps.push(mt_ref)
+  for member in t.members {
+    ps.push(lw.ty_at(member, loc, "an fn parameter"))
+  }
+  ret = if r = t.inner { lw.ty_at(r, loc, "an fn result") } else { mt_void }
+  if lw.failed() {
+    return
+  }
+  b = lw.lw_b
+  fields: Array(Int) = []
+  fields.push(mt_ref)
+  fields.push(b.code(b.sig(ps, ret, false)))
+  names: Array(String) = []
+  names.push("env")
+  names.push("code")
+  lw.lw_m.types.set_fields(id, fields, names)
 }
 
 // The signature of an fn type's code word (its thunks and trampolines).
@@ -472,6 +511,70 @@ pub fn (lw: MirLower) bind_name(name: String, t: Ty, ty: Int, v: MOperand, loc: 
   k = lw.var_get(name, ty)
   lw.at(loc)
   lw.lw_b.assign(lw.lw_b.pl(k), lw.lw_b.rv_use(v))
+}
+
+// Binds a switch-arm variable without clobbering an outer variable of the
+// same name: saves any shadowed local, box local, or capture slot in `save`
+// and allocates a fresh slot for the arm; `restore_scoped` puts them back
+// once the arm body finishes.
+pub fn (lw: MirLower) bind_scoped(name: String, t: Ty, ty: Int, v: MOperand, loc: Location, save: MirBindSave) {
+  ci = mir_name_index(lw.lw_cl.caps, name)
+  if ci >= 0 {
+    save.cap_idx.push(ci)
+    save.cap_prev.push(lw.lw_cl.caps[ci])
+    lw.lw_cl.caps[ci] = ""
+  }
+  if lw.name_in_box(name) {
+    bkey = mir_box_key(name, t)
+    if lw.lw_cl.box_ready.has(bkey) {
+      if prev_bl = lw.lw_cl.box_local.get(bkey) {
+        save.box_keys.push(bkey)
+        save.box_prev.push(prev_bl)
+        bl = lw.box_layout(t, loc)
+        if lw.failed() {
+          return
+        }
+        k = lw.lw_b.local(lw.lw_m.types.ref_to(bl), name)
+        lw.lw_cl.box_local[bkey] = k
+        lw.lw_cl.box_ready.delete(bkey)
+      }
+    }
+    lw.ensure_box(name, t, loc)
+    lw.box_store(name, t, v, loc)
+    return
+  }
+  key = lw.var_key(name, ty)
+  prev = lw.var_find(name, ty)
+  if prev >= 0 {
+    save.var_keys.push(key)
+    save.var_prev.push(prev)
+    k = lw.lw_b.local(ty, name)
+    lw.lw_vars[key] = k
+    lw.at(loc)
+    lw.lw_b.assign(lw.lw_b.pl(k), lw.lw_b.rv_use(v))
+    return
+  }
+  k = lw.var_get(name, ty)
+  lw.at(loc)
+  lw.lw_b.assign(lw.lw_b.pl(k), lw.lw_b.rv_use(v))
+}
+
+pub fn (lw: MirLower) restore_scoped(save: MirBindSave) {
+  i = save.var_keys.size - 1
+  while i >= 0 {
+    lw.lw_vars[save.var_keys[i]] = save.var_prev[i]
+    i -= 1
+  }
+  j = save.box_keys.size - 1
+  while j >= 0 {
+    lw.lw_cl.box_local[save.box_keys[j]] = save.box_prev[j]
+    j -= 1
+  }
+  k = save.cap_idx.size - 1
+  while k >= 0 {
+    lw.lw_cl.caps[save.cap_idx[k]] = save.cap_prev[k]
+    k -= 1
+  }
 }
 
 // The frame's boxed variables (the old back end's begin_fn_frame; the receiver is

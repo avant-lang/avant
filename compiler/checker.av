@@ -309,6 +309,9 @@ pub class Checker {
   pub par_param_ty: Ty? = nil
   pub pending_handles: Array(String) = []
   pub pending_arrays: Array(String) = []
+  pub active_defers: Array(Stmt) = []
+  pub active_defer_scope: Array(String) = []
+  pub loop_defer_depths: Array(Int) = []
   pub facts: FlowFacts = FlowFacts.new()
   pub adopted: Hash(String, Int) = Hash(String, Int).new()
   pub adopt_pending: Bool = false
@@ -731,26 +734,14 @@ pub class Checker {
     self.return_type = ret
     self.pending_handles = []
     self.pending_arrays = []
+    self.active_defers = []
+    self.active_defer_scope = []
+    self.loop_defer_depths = []
     memo = self.facts.reach_memo
     self.facts = FlowFacts.new()
     self.facts.reach_memo = memo
     // `fn main: Void | E` ends returning 0 (checker/entry.av).
     self.entry_void = fnn.entry_void
-    if fnn.entry_void && fallthrough(fnn.body) {
-      fnn.body.push(stmt_expr(fnn.loc, entry_zero(fnn.loc)))
-    }
-    // A `Void | E` result: the end of the body is the success when it
-    // does not already end in an expression of type `Void | E` or `E`.
-    if !fnn.entry_void && ret.is_union() && ret.includes_void() && fallthrough(fnn.body) {
-      if fnn.body.size == 0 || fnn.body[fnn.body.size - 1].kind != st_expr {
-        fnn.body.push(stmt_expr(fnn.loc, Expr.new(ex_void, fnn.loc)))
-      }
-    }
-    if !ret.is_void() && fnn.body.size == 0 {
-      fail(fnn.loc, "missing return value")
-      self.current_module = saved_mod
-      return
-    }
     self.self_ty = nil
     self.self_name = ""
     self.walk.for_names = []
@@ -823,6 +814,24 @@ pub class Checker {
         }
       }
     }
+    if fnn.entry_void && fallthrough(fnn.body) {
+      fnn.body.push(stmt_expr(fnn.loc, entry_zero(fnn.loc)))
+    }
+    // A `Void | E` result: the end of the body is the success when it
+    // does not already end in an expression of type `Void | E` or `E`.
+    if !fnn.entry_void && ret.is_union() && ret.includes_void() && fallthrough(fnn.body) {
+      if fnn.body.size == 0 || fnn.body[fnn.body.size - 1].kind != st_expr {
+        fnn.body.push(stmt_expr(fnn.loc, Expr.new(ex_void, fnn.loc)))
+      }
+    }
+    if !ret.is_void() && fnn.body.size == 0 {
+      fail(fnn.loc, "missing return value")
+      self.pop_scope()
+      self.self_ty = nil
+      self.self_name = ""
+      self.current_module = saved_mod
+      return
+    }
     self.current_fn = fnn
     saved_consumes = self.consumes
     saved_cn = self.consume_names
@@ -869,6 +878,9 @@ pub class Checker {
     self.return_type = t_void()
     self.pending_handles = []
     self.pending_arrays = []
+    self.active_defers = []
+    self.active_defer_scope = []
+    self.loop_defer_depths = []
     memo = self.facts.reach_memo
     self.facts = FlowFacts.new()
     self.facts.reach_memo = memo
@@ -951,19 +963,39 @@ pub class Checker {
     "break inside a lambda given to ${builtin}: the lambda has no loop of its own to leave; ${way}"
   }
 
-  pub fn rescan_defers(body: Array(Stmt)) {
+  fn defer_scope_key: String {
+    it = if b = self.inline_target { b.loc.show() } else { "" }
+    "${self.lam_exprs.size}:${self.in_task}:${it}"
+  }
+
+  pub fn pop_defers_to(d0: Int) {
+    while self.active_defers.size > d0 {
+      self.active_defers.pop()
+      self.active_defer_scope.pop()
+    }
+  }
+
+  pub fn rescan_defers_from(d0: Int) {
     if !self.has_err() && self.pending_arrays.size > 0 {
-      di = body.size - 1
-      while di >= 0 {
-        if body[di].kind == st_defer {
-          self.scan_pending_stmt(body[di])
+      key = defer_scope_key()
+      di = self.active_defers.size - 1
+      while di >= d0 {
+        if self.active_defer_scope[di] != key {
+          break
         }
+        self.scan_pending_stmt(self.active_defers[di])
         di -= 1
       }
     }
   }
 
+  pub fn rescan_defers_exit(d0: Int) {
+    rescan_defers_from(d0)
+    pop_defers_to(d0)
+  }
+
   pub fn check_body(body: Array(Stmt), expected: Ty, at_tail: Bool) {
+    d0 = self.active_defers.size
     for i, stmt in body {
       last = false
       if at_tail && i == body.size - 1 {
@@ -979,7 +1011,7 @@ pub class Checker {
         fact_after_stmt(stmt)
       }
     }
-    rescan_defers(body)
+    rescan_defers_exit(d0)
   }
 
   pub fn check_block(body: Array(Stmt), expected: Ty, at_tail: Bool) {
@@ -1008,6 +1040,12 @@ pub class Checker {
   pub fn check_defer(stmt: Stmt) {
     saved_try = self.try_in
     saved_loops = self.loop_depth
+    saved_defers = self.active_defers
+    saved_defer_scope = self.active_defer_scope
+    saved_loop_defers = self.loop_defer_depths
+    self.active_defers = []
+    self.active_defer_scope = []
+    self.loop_defer_depths = []
     outer = self.facts
     inner = FlowFacts.new()
     inner.reach_memo = outer.reach_memo
@@ -1028,6 +1066,9 @@ pub class Checker {
     } else {
       check_block(stmt.body, t_void(), false)
     }
+    self.active_defers = saved_defers
+    self.active_defer_scope = saved_defer_scope
+    self.loop_defer_depths = saved_loop_defers
     self.try_in = saved_try
     self.loop_depth = saved_loops
     self.facts = outer
@@ -1041,28 +1082,106 @@ pub class Checker {
     }
   }
 
-  pub fn fallthrough(body: Array(Stmt)): Bool {
+  pub fn is_local_fn(name: String): Bool {
+    if existing = lookup(name), existing.is_fn() {
+      return true
+    }
+    false
+  }
+
+  pub fn expr_is_exit_call(e: Expr): Bool {
+    if !ast_is_exit_call(e) {
+      return false
+    }
+    if e.ty.is_some() {
+      return true
+    }
+    !self.is_local_fn(e.callee)
+  }
+
+  pub fn stmt_exits(st: Stmt): Bool {
+    if st.kind == st_expr {
+      if e = st.expr {
+        return self.expr_is_exit_call(e)
+      }
+    }
+    false
+  }
+
+  fn stmt_binds_name(st: Stmt, name: String): Bool {
+    if st.kind == st_assign {
+      if t = st.target, t.kind == ex_name, t.ident == name {
+        return true
+      }
+    }
+    false
+  }
+
+  fn body_shadows_exit(body: Array(Stmt), stop: Int, name: String): Bool {
+    i = 0
+    while i < stop {
+      if stmt_binds_name(body[i], name) {
+        return true
+      }
+      i += 1
+    }
+    false
+  }
+
+  fn stmt_exits_shadowed(st: Stmt, sp: Bool, se: Bool): Bool {
+    if st.kind == st_expr {
+      if e = st.expr, ast_is_exit_call(e) {
+        if e.ty.is_some() {
+          return true
+        }
+        if e.callee == "panic" && (sp || self.is_local_fn("panic")) {
+          return false
+        }
+        if e.callee == "exit" && (se || self.is_local_fn("exit")) {
+          return false
+        }
+        return true
+      }
+    }
+    false
+  }
+
+  fn if_then_shadows(st: Stmt, name: String): Bool {
+    if st.bind == name {
+      return true
+    }
+    for el in st.pre {
+      if el.bind == name {
+        return true
+      }
+    }
+    false
+  }
+
+  fn fallthrough_shadowed(body: Array(Stmt), sp: Bool, se: Bool): Bool {
     if body.size == 0 {
       return true
     }
+    sp2 = sp || body_shadows_exit(body, body.size - 1, "panic")
+    se2 = se || body_shadows_exit(body, body.size - 1, "exit")
     last = body[body.size - 1]
-    if last.kind == st_return || ast_stmt_exits(last) {
+    if last.kind == st_return || stmt_exits_shadowed(last, sp2, se2) {
       return false
     }
     if last.kind == st_hold || last.kind == st_pin {
       // A `gc.hold` or `pin(x)` block ends its function when its own
       // body does (before, a `pin` block whose body returned was
       // "missing return value" at a function's tail).
-      return fallthrough(last.body)
+      return fallthrough_shadowed(last.body, sp2, se2)
     }
     if last.kind == st_if {
       if last.else_body.size == 0 {
         return true
       }
-      if fallthrough(last.then_body) {
+      if fallthrough_shadowed(last.then_body, sp2 || if_then_shadows(last, "panic"), se2 || if_then_shadows(last, "exit")) {
         return true
       }
-      if fallthrough(last.else_body) {
+      if fallthrough_shadowed(last.else_body, sp2 || last.else_bind == "panic", se2 || last.else_bind == "exit") {
         return true
       }
       return false
@@ -1075,6 +1194,10 @@ pub class Checker {
       }
     }
     true
+  }
+
+  pub fn fallthrough(body: Array(Stmt)): Bool {
+    fallthrough_shadowed(body, false, false)
   }
 
   fn body_has_break_expr(e: Expr): Bool {
@@ -1183,6 +1306,7 @@ pub class Checker {
         } else {
           note_inferred(t_void(), stmt.loc, true)
         }
+        rescan_defers_from(0)
         return
       }
       if expr = stmt.expr {
@@ -1208,6 +1332,7 @@ pub class Checker {
           fail(stmt.loc, "return needs a value of type ${expected.show()}")
         }
       }
+      rescan_defers_from(0)
       return
     }
     if k == st_if {
@@ -1301,6 +1426,8 @@ pub class Checker {
     }
     if k == st_defer {
       check_defer(stmt)
+      self.active_defers.push(stmt)
+      self.active_defer_scope.push(defer_scope_key())
       if at_tail && !expected.is_void() {
         fail(stmt.loc, "missing return value")
       }
@@ -1413,8 +1540,10 @@ pub class Checker {
         push_guard_facts(cond)
       }
       self.loop_depth += 1
+      self.loop_defer_depths.push(self.active_defers.size)
       pending_before = self.pending_arrays.size
       check_block(stmt.body, expected, false)
+      self.loop_defer_depths.pop()
       self.loop_depth -= 1
       rescan_round(stmt.body, pending_before)
       if !self.has_err() && self.pending_arrays.size > pending_before {
@@ -1466,6 +1595,9 @@ pub class Checker {
       if at_tail && !expected.is_void() {
         fail(stmt.loc, "missing return value") // a break at a function's tail
       }
+      if self.loop_defer_depths.size > 0 && self.loop_depth > 0 {
+        rescan_defers_from(self.loop_defer_depths[self.loop_defer_depths.size - 1])
+      }
       return
     }
     if k == st_continue {
@@ -1480,6 +1612,9 @@ pub class Checker {
       }
       if at_tail && !expected.is_void() {
         fail(stmt.loc, "missing return value") // a continue at a function's tail
+      }
+      if self.loop_defer_depths.size > 0 && self.loop_depth > 0 {
+        rescan_defers_from(self.loop_defer_depths[self.loop_defer_depths.size - 1])
       }
       return
     }
@@ -2347,11 +2482,11 @@ pub class Checker {
       if reject_clayout_value(place, target.loc) {
         return
       }
-      if place.is_agg() && user_op(place, fn_op_name(binop)) {
+      if (place.is_agg() || place.is_adt() || place.is_enum()) && user_op(place, fn_op_name(binop)) {
         compound_through_method(stmt, target, value, binop, place)
         return
       }
-      if place.is_agg() {
+      if place.is_agg() || place.is_adt() || place.is_enum() {
         fail(stmt.loc, "compound assignment ${compound_text(stmt.op)} needs ${place.show()} to define fn ${fn_op_name(binop)}")
         return
       }
@@ -2582,7 +2717,9 @@ pub class Checker {
   pub fn check_try(expr: Expr): Ty {
     if inner = expr.inner {
       got = check_expr(inner)
-      return split_try_success(got, expr.loc)
+      res = split_try_success(got, expr.loc)
+      rescan_defers_from(0)
+      return res
     }
     t_int()
   }
@@ -2665,30 +2802,46 @@ pub class Checker {
   // statement whose every arm leaves (with an else, or over an enum or
   // a union, whose switch without else the checker has made cover every
   // member).
-  pub fn block_leaves(body: Array(Stmt)): Bool {
+  fn arm_shadows(arm: SwitchCase, name: String): Bool {
+    for lb in arm.labels {
+      if lb.bind == name {
+        return true
+      }
+      for bn in lb.binds {
+        if bn == name {
+          return true
+        }
+      }
+    }
+    false
+  }
+
+  fn block_leaves_shadowed(body: Array(Stmt), sp: Bool, se: Bool): Bool {
     if body.size == 0 {
       return false
     }
+    sp2 = sp || body_shadows_exit(body, body.size - 1, "panic")
+    se2 = se || body_shadows_exit(body, body.size - 1, "exit")
     last = body[body.size - 1]
     k = last.kind
-    if k == st_return || k == st_break || k == st_continue || ast_stmt_exits(last) {
+    if k == st_return || k == st_break || k == st_continue || stmt_exits_shadowed(last, sp2, se2) {
       return true
     }
     if k == st_hold || k == st_pin {
-      return block_leaves(last.body)
+      return block_leaves_shadowed(last.body, sp2, se2)
     }
     if k == st_if {
-      return last.else_body.size > 0 && block_leaves(last.then_body) && block_leaves(last.else_body)
+      return last.else_body.size > 0 && block_leaves_shadowed(last.then_body, sp2 || if_then_shadows(last, "panic"), se2 || if_then_shadows(last, "exit")) && block_leaves_shadowed(last.else_body, sp2 || last.else_bind == "panic", se2 || last.else_bind == "exit")
     }
     if k == st_expr {
       if e = last.expr, e.kind == ex_switch && e.op != tk_return && e.op != tk_if {
         for cs in e.cases {
-          if !block_leaves(cs.body) {
+          if !block_leaves_shadowed(cs.body, sp2 || arm_shadows(cs, "panic"), se2 || arm_shadows(cs, "exit")) {
             return false
           }
         }
         if e.has_else {
-          return block_leaves(e.else_body)
+          return block_leaves_shadowed(e.else_body, sp2, se2)
         }
         if c = e.cond, ct = c.ty {
           return ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool()
@@ -2698,11 +2851,15 @@ pub class Checker {
     false
   }
 
+  pub fn block_leaves(body: Array(Stmt)): Bool {
+    block_leaves_shadowed(body, false, false)
+  }
+
   // Whether every arm of a switch (and its else) leaves (block_leaves):
   // read before the switch is checked.
   pub fn switch_arms_leave(e: Expr): Bool {
     for cs in e.cases {
-      if !block_leaves(cs.body) {
+      if !block_leaves_shadowed(cs.body, arm_shadows(cs, "panic"), arm_shadows(cs, "exit")) {
         return false
       }
     }
@@ -3519,7 +3676,15 @@ pub class Checker {
       }
       if object.is_agg() {
         if field_ty = object.field_named(expr.ident) {
-          if user_op(object, expr.ident) {
+          has_vis_method = false
+          for mi in method_indices_named(expr.ident) {
+            ms = self.methods[mi]
+            if (ms.is_method_of(object) || (object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name)) && self.method_is_visible(ms.node, self.current_module) {
+              has_vis_method = true
+              break
+            }
+          }
+          if has_vis_method {
             fail(expr.loc, "${object.show()}.${expr.ident} is both a field and a method: rename one")
             return field_ty
           }
@@ -3566,7 +3731,7 @@ pub class Checker {
               owner_hit = true
             }
           }
-          if owner_hit {
+          if owner_hit && self.method_is_visible(ms.node, self.current_module) {
             has_method = true
           }
         }
@@ -3850,7 +4015,7 @@ pub class Checker {
     if pointee.is_clayout() {
       if field_ty = pointee.field_named(expr.ident) {
         for ms0 in self.methods {
-          if ms0.owner == owner && ms0.name == expr.ident && ptr_method_of(ms0, object) {
+          if ms0.owner == owner && ms0.name == expr.ident && ptr_method_of(ms0, object) && self.method_is_visible(ms0.node, self.current_module) {
             fail(expr.loc, "${pointee.show()}.${expr.ident} is both a field and a method: rename one")
             return ty_c_view(field_ty)
           }
@@ -4000,7 +4165,7 @@ pub class Checker {
       }
       return t_int()
     }
-    if container.is_agg() && user_op(container, "[]") {
+    if (container.is_agg() || container.is_adt() || container.is_enum()) && user_op(container, "[]") {
       // `c[i]` is the call `c.[](i)`.
       rewrite_op_call(expr, arr, "[]", index_args(expr))
       return check_expr_core(expr, false, t_int())
@@ -4186,7 +4351,7 @@ pub class Checker {
   }
 
   pub fn union_hash_member(want: Ty): Ty? {
-    if want.is_hash() {
+    if want.is_hash() && !want.is_set() {
       return want
     }
     if want.is_union() {
@@ -4205,9 +4370,31 @@ pub class Checker {
     nil
   }
 
+  pub fn union_set_member(want: Ty): Ty? {
+    if want.is_set() {
+      return want
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      n = 0
+      for m in want.members {
+        if m.is_set() {
+          found = m
+          n += 1
+        }
+      }
+      if n == 1 {
+        return found
+      }
+    }
+    nil
+  }
+
   pub fn check_array_literal(expr: Expr, has_want: Bool, want: Ty): Ty {
-    if has_want && want.is_set() && !type.ty_has_var(want) {
-      return check_set_literal(expr, want)
+    if has_want {
+      if sw = union_set_member(want), !type.ty_has_var(sw) && union_array_member(want).is_nil() {
+        return check_set_literal(expr, sw)
+      }
     }
     if expr.elems.size == 0 {
       if has_want {
@@ -4235,6 +4422,10 @@ pub class Checker {
     if !forced {
       elem_ty = check_expr(expr.elems[0])
       self.register_spawn_pending_expr(expr.elems[0], "")
+      if elem_ty.is_nil() {
+        fail(expr.elems[0].loc, "array starting with nil needs a type, e.g. xs: Array(Int?) = [nil]")
+        return t_int()
+      }
       if elem_ty.is_void() {
         fail(expr.elems[0].loc, "Void is not a value; use Ptr(Void) or omit a return type")
         return t_int()
@@ -4628,63 +4819,63 @@ pub class Checker {
   }
 
   pub fn find_struct_template(name: String, mod_name: String): StructDef? {
-    found: StructDef? = nil
-    count = 0
-    for sdef in self.program.structs {
-      if sdef.name == name && sdef.type_params.size > 0 {
-        if mod_name.size > 0 {
-          if sdef.mod_name == mod_name {
-            return sdef
-          }
-        } else {
-          count += 1
-          found = sdef
+    if mod_name.size > 0 {
+      for sdef in self.program.structs {
+        if sdef.name == name && sdef.type_params.size > 0 && sdef.mod_name == mod_name {
+          return sdef
         }
       }
-    }
-    if mod_name.size > 0 {
       return nil
     }
-    if count == 1 {
-      return found
-    }
-    // Two modules' templates of one name: the one this module sees.
-    if count > 1 {
+    if self.current_module.size > 0 {
       seen = visible_type_mod(name, self.current_module, "")
       if seen.size > 0 {
         return find_struct_template(name, seen)
       }
+      return nil
+    }
+    if self.type_mod.get("@@${name}").is_some() {
+      for sdef in self.program.structs {
+        if sdef.name == name && sdef.type_params.size > 0 && sdef.mod_name == "" {
+          return sdef
+        }
+      }
+      return nil
+    }
+    seen = visible_type_mod(name, self.current_module, "")
+    if seen.size > 0 {
+      return find_struct_template(name, seen)
     }
     nil
   }
 
   pub fn find_class_template(name: String, mod_name: String): ClassDef? {
-    found: ClassDef? = nil
-    count = 0
-    for cdef in self.program.classes {
-      if cdef.name == name && cdef.type_params.size > 0 {
-        if mod_name.size > 0 {
-          if cdef.mod_name == mod_name {
-            return cdef
-          }
-        } else {
-          count += 1
-          found = cdef
+    if mod_name.size > 0 {
+      for cdef in self.program.classes {
+        if cdef.name == name && cdef.type_params.size > 0 && cdef.mod_name == mod_name {
+          return cdef
         }
       }
-    }
-    if mod_name.size > 0 {
       return nil
     }
-    if count == 1 {
-      return found
-    }
-    // Two modules' templates of one name: the one this module sees.
-    if count > 1 {
+    if self.current_module.size > 0 {
       seen = visible_type_mod(name, self.current_module, "")
       if seen.size > 0 {
         return find_class_template(name, seen)
       }
+      return nil
+    }
+    if self.type_mod.get("@@${name}").is_some() {
+      for cdef in self.program.classes {
+        if cdef.name == name && cdef.type_params.size > 0 && cdef.mod_name == "" {
+          return cdef
+        }
+      }
+      return nil
+    }
+    seen = visible_type_mod(name, self.current_module, "")
+    if seen.size > 0 {
+      return find_class_template(name, seen)
     }
     nil
   }
@@ -4742,13 +4933,16 @@ pub class Checker {
   pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty): Ty {
     params = tmpl.type_params
     self.resolver.set_tparams(params)
+    saved_mod = self.current_module
+    self.current_module = tmpl.mod_name
     patterns: Array(Ty) = []
     names: Array(String) = []
     for field in tmpl.fields {
       names.push(field.name)
-      patterns.push(self.resolver.resolve_value(field.type))
+      patterns.push(resolve_value_in_module(field.type))
       self.pull_resolve()
     }
+    self.current_module = saved_mod
     self.resolver.clear_tparams()
     if self.has_err() {
       return t_int()
@@ -5502,7 +5696,7 @@ pub class Checker {
         if got.is_numeric() {
           return got
         }
-        if got.is_agg() && user_op(got, "-") {
+        if (got.is_agg() || got.is_adt() || got.is_enum()) && user_op(got, "-") {
           // `-x` is the call `x.-()`, the method `-` without parameters.
           no_args: Array(Expr) = []
           rewrite_op_call(expr, inner, "-", no_args)
@@ -5673,6 +5867,15 @@ pub class Checker {
         left = check_expr(l)
         self.register_spawn_pending_expr(l, "")
         if can_coalesce(left) {
+          if self.expr_is_exit_call(r) {
+            st = stmt_expr(r.loc, r)
+            wrapped = Expr.new(ex_switch, st.loc)
+            wrapped.op = tk_return
+            wrapped.has_else = true
+            wrapped.else_body.push(st)
+            expr.right = wrapped
+            return coalesce_result(left, wrapped, expr.loc, "??")
+          }
           return coalesce_result(left, r, expr.loc, "??")
         }
         check_expr(r)
@@ -5780,7 +5983,8 @@ pub class Checker {
   fn check_binary_right(expr: Expr, l: Expr, r: Expr, op: Int, left: Ty): Ty {
     opname = binary_op_method_name(op)
     expr.op_form = 0
-    if opname.size > 0 && (left.is_agg() || left.is_adt()) {
+    enum_op = left.is_enum() && (user_op(left, opname) || ((op == tk_eq_eq || op == tk_not_eq) && user_op(left, "==")) || (eq_is_compare(op) && op != tk_eq_eq && op != tk_not_eq && user_op(left, "compare")))
+    if opname.size > 0 && (left.is_agg() || left.is_adt() || enum_op) {
       // The type's operator method, or a derived comparison
       // (checker/equality.av).
       if t = check_agg_compare(expr, r, op, opname, left) {
@@ -6578,14 +6782,14 @@ pub class Checker {
     pre: Array(Ty) = []
     if init = template_initialize(cdef) {
       self.resolver.set_tparams(params)
-      saved_scope = self.resolver.scope_mod
-      self.resolver.scope_mod = cdef.mod_name
+      saved_mod = self.current_module
+      self.current_module = cdef.mod_name
       pats: Array(Ty) = []
       for param in init.params {
-        pats.push(self.resolver.resolve_value(param.type))
+        pats.push(resolve_value_in_module(param.type))
         self.pull_resolve()
       }
-      self.resolver.scope_mod = saved_scope
+      self.current_module = saved_mod
       self.resolver.clear_tparams()
       i = 0
       while i < expr.args.size {
@@ -7394,7 +7598,7 @@ pub class Checker {
     if object.is_hasher() {
       return check_hasher_method(expr)
     }
-    if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class()) && !self.user_op(object, "equals") {
+    if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class() || object.is_adt()) && !self.user_op(object, "equals") {
       if expr.block.is_nil() {
         return check_equals_call(expr, object)
       }
@@ -8004,10 +8208,11 @@ pub class Checker {
     if name.size > 0 {
       bind(name, ty)
     }
+    d0 = self.active_defers.size
     for stmt in body {
       check_block_stmt(stmt, self.return_type, false)
     }
-    rescan_defers(body)
+    rescan_defers_exit(d0)
     self.pop_scope()
   }
 
@@ -8061,10 +8266,11 @@ pub class Checker {
     bind_switch_arm(arm, disc)
     arm_binds = switch_arm_binds(arm)
     masked = self.pending_mask_names(arm_binds)
+    d0 = self.active_defers.size
     for stmt in arm.body {
       check_block_stmt(stmt, self.return_type, false)
     }
-    rescan_defers(arm.body)
+    rescan_defers_exit(d0)
     for bn in arm_binds {
       self.pending_detach(bn)
     }
@@ -8082,9 +8288,10 @@ pub class Checker {
     }
     arm_binds = switch_arm_binds(arm)
     masked = self.pending_mask_names(arm_binds)
+    d0 = self.active_defers.size
     for i, stmt in body {
       if i == body.size - 1 {
-        if stmt.kind == st_expr && !ast_stmt_exits(stmt) {
+        if stmt.kind == st_expr && !self.stmt_exits(stmt) {
           if e = stmt.expr {
             use_want = false
             use_ty = t_int()
@@ -8095,7 +8302,7 @@ pub class Checker {
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
             self.register_spawn_pending_expr(e, "")
-            rescan_defers(body)
+            rescan_defers_exit(d0)
             for bn in arm_binds {
               self.pending_detach(bn)
             }
@@ -8105,7 +8312,7 @@ pub class Checker {
           }
         }
         check_block_stmt(stmt, self.return_type, false)
-        rescan_defers(body)
+        rescan_defers_exit(d0)
         for bn in arm_binds {
           self.pending_detach(bn)
         }
@@ -8115,7 +8322,7 @@ pub class Checker {
       }
       check_block_stmt(stmt, self.return_type, false)
     }
-    rescan_defers(body)
+    rescan_defers_exit(d0)
     for bn in arm_binds {
       self.pending_detach(bn)
     }
@@ -8207,9 +8414,18 @@ pub class Checker {
       // business, under the block's names.
       saved_ph = self.pending_handles
       saved_pa = self.pending_arrays
+      saved_defers = self.active_defers
+      saved_defer_scope = self.active_defer_scope
+      saved_loop_defers = self.loop_defer_depths
       self.pending_handles = []
       self.pending_arrays = []
+      self.active_defers = []
+      self.active_defer_scope = []
+      self.loop_defer_depths = []
       result = check_spawn_value(b)
+      self.active_defers = saved_defers
+      self.active_defer_scope = saved_defer_scope
+      self.loop_defer_depths = saved_loop_defers
       self.pending_handles = saved_ph
       self.pending_arrays = saved_pa
       fails = self.spawn_fails
@@ -8257,10 +8473,11 @@ pub class Checker {
       gives = last.kind == st_expr || (last.kind == st_if && last.else_body.size > 0)
       if !gives {
         self.push_scope()
+        d0 = self.active_defers.size
         for stmt in block.body {
           check_block_stmt(stmt, self.return_type, false)
         }
-        rescan_defers(block.body)
+        rescan_defers_exit(d0)
         self.pop_scope()
         return t_void()
       }
@@ -8268,6 +8485,7 @@ pub class Checker {
         if e = last.expr, e.kind == ex_call || e.kind == ex_field || e.kind == ex_binary {
           // A call that gives nothing ends a Void block.
           self.push_scope()
+          d0 = self.active_defers.size
           i = 0
           while i < block.body.size - 1 {
             check_block_stmt(block.body[i], self.return_type, false)
@@ -8276,7 +8494,7 @@ pub class Checker {
           scan_pending_expr(e)
           ty = check_expr(e)
           self.register_spawn_pending_expr(e, "")
-          rescan_defers(block.body)
+          rescan_defers_exit(d0)
           self.pop_scope()
           return ty
         }
@@ -8310,6 +8528,7 @@ pub class Checker {
       block.body[block.body.size - 1] = stmt_expr(tail.loc, ife)
     }
     self.push_scope()
+    d0 = self.active_defers.size
     last = block.body[block.body.size - 1]
     for i, stmt in block.body {
       if i == block.body.size - 1 {
@@ -8320,10 +8539,11 @@ pub class Checker {
             self.register_spawn_pending_expr(e, "")
             if ty.is_void() {
               fail(stmt.loc, "block must end with a value")
+              pop_defers_to(d0)
               self.pop_scope()
               return t_int()
             }
-            rescan_defers(block.body)
+            rescan_defers_exit(d0)
             self.pop_scope()
             return ty
           }
@@ -8332,7 +8552,7 @@ pub class Checker {
           // A lambda's last statement may be its `return`.
           if x = stmt.expr {
             check_block_stmt(stmt, self.return_type, false)
-            rescan_defers(block.body)
+            rescan_defers_exit(d0)
             self.pop_scope()
             return self.return_type
           }
@@ -8343,17 +8563,19 @@ pub class Checker {
           mark = err_count()
           check_block_stmt(stmt, self.return_type, false)
           if new_err_since(mark) {
+            pop_defers_to(d0)
             self.pop_scope()
             return t_int()
           }
         }
         fail(stmt.loc, "block must end with a value")
+        pop_defers_to(d0)
         self.pop_scope()
         return t_int()
       }
       check_block_stmt(stmt, self.return_type, false)
     }
-    rescan_defers(block.body)
+    rescan_defers_exit(d0)
     self.pop_scope()
     t_int()
   }
@@ -8365,6 +8587,7 @@ pub class Checker {
   // loops); the value is the last expression's when want_value, else
   // Void.
   pub fn check_with_body(b: Block, want_value: Bool): Ty {
+    d0 = self.active_defers.size
     n = b.body.size
     i = 0
     while i < n {
@@ -8374,7 +8597,7 @@ pub class Checker {
           scan_pending_expr(e)
           ty = check_expr(e)
           self.register_spawn_pending_expr(e, "")
-          rescan_defers(b.body)
+          rescan_defers_exit(d0)
           return ty
         }
       }
@@ -8385,12 +8608,13 @@ pub class Checker {
       self.facts.after_follows = true
       check_block_stmt(st, self.return_type, false)
       if self.has_err() {
+        pop_defers_to(d0)
         return t_void()
       }
       fact_after_stmt(st)
       i += 1
     }
-    rescan_defers(b.body)
+    rescan_defers_exit(d0)
     t_void()
   }
 
@@ -8602,9 +8826,10 @@ pub class Checker {
       self.pop_scope()
       return t_void()
     }
+    d0 = self.active_defers.size
     for i, stmt in body {
       if i == body.size - 1 {
-        if stmt.kind == st_expr && !ast_stmt_exits(stmt) {
+        if stmt.kind == st_expr && !self.stmt_exits(stmt) {
           if e = stmt.expr {
             use_want = false
             use_ty = t_int()
@@ -8615,19 +8840,19 @@ pub class Checker {
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
             self.register_spawn_pending_expr(e, "")
-            rescan_defers(body)
+            rescan_defers_exit(d0)
             self.pop_scope()
             return ty
           }
         }
         check_block_stmt(stmt, self.return_type, false)
-        rescan_defers(body)
+        rescan_defers_exit(d0)
         self.pop_scope()
         return t_void()
       }
       check_block_stmt(stmt, self.return_type, false)
     }
-    rescan_defers(body)
+    rescan_defers_exit(d0)
     self.pop_scope()
     t_void()
   }
@@ -8779,11 +9004,12 @@ pub class Checker {
   // (a last `if` with an else gives its own); nil when it leaves.
   pub fn check_value_branch(body: Array(Stmt), has_want: Bool, want: Ty): Ty? {
     self.push_scope()
+    d0 = self.active_defers.size
     result: Ty? = t_void()
     for i, st in body {
       if i == body.size - 1 {
         k = st.kind
-        if k == st_expr && !ast_stmt_exits(st) {
+        if k == st_expr && !self.stmt_exits(st) {
           if e = st.expr {
             use_want = false
             use_ty = t_int()
@@ -8800,7 +9026,7 @@ pub class Checker {
           result = check_if_value(st, has_want, want)
         } else {
           check_block_stmt(st, self.return_type, false)
-          if k == st_return || k == st_break || k == st_continue || ast_stmt_exits(st) {
+          if k == st_return || k == st_break || k == st_continue || self.stmt_exits(st) {
             result = nil
           }
         }
@@ -8808,7 +9034,7 @@ pub class Checker {
         check_block_stmt(st, self.return_type, false)
       }
     }
-    rescan_defers(body)
+    rescan_defers_exit(d0)
     self.pop_scope()
     result
   }

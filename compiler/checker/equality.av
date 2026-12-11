@@ -354,7 +354,7 @@ pub fn (checker_self: Checker) derive_orders {
       continue
     }
     if oty = checker_self.resolver.get_named_in(ms.node.owner_mod, ms.owner) {
-      if (oty.is_struct() || oty.is_class() || oty.is_adt()) && ms.params[0].same_as(oty) && !checker_self.user_op(oty, "<") {
+      if (oty.is_struct() || oty.is_class() || oty.is_adt() || oty.is_enum()) && ms.params[0].same_as(oty) && !checker_self.user_op(oty, "<") {
         checker_self.derive_lt_method(oty, ms.node.loc)
       }
     }
@@ -368,7 +368,7 @@ pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
   if checker_self.user_op(ty, "<") {
     return true
   }
-  if !ty.is_struct() && !ty.is_class() && !ty.is_adt() {
+  if !ty.is_struct() && !ty.is_class() && !ty.is_adt() && !ty.is_enum() {
     return false
   }
   for mi in checker_self.method_indices_named("compare") {
@@ -529,6 +529,9 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
     return checker_self.eq_missing(ty_without_nil(ty), seen)
   }
   if ty.is_adt() {
+    if checker_self.user_op(ty, "==") {
+      return ""
+    }
     key = ty_seen_key(ty)
     if seen.has(key) {
       return ""
@@ -779,6 +782,7 @@ pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
   }
   fnn = p.functions[0]
   fnn.mod_name = mod
+  fnn.type_params = collect_fn_type_params(fnn, Hash(String, Int).new())
   checker_self.program.functions.push(fnn)
   saved = checker_self.current_module
   checker_self.current_module = fnn.mod_name
@@ -961,7 +965,7 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
   if !checker_self.eq_is_compare(op) {
     return nil
   }
-  right = checker_self.check_expr_flag(r, left.is_adt(), left)
+  right = checker_self.check_expr_flag(r, left.is_adt() || left.is_enum(), left)
   if checker_self.has_err() {
     return checker_self.t_bool()
   }
@@ -1051,7 +1055,7 @@ pub fn (checker_self: Checker) user_order_call(expr: Expr, array: Ty): Ty? {
   if _ = expr.block {
     return nil
   }
-  if e = array.inner, (e.is_agg() || e.is_adt()) && checker_self.has_order(e, expr.loc) {
+  if e = array.inner, (e.is_agg() || e.is_adt() || e.is_enum()) && checker_self.has_order(e, expr.loc) {
     if name == "sort" || name == "sorted" {
       blk = Block.new(expr.loc)
       blk.params.push("__avant_a")
@@ -1131,7 +1135,7 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
 
 // Whether the elements of an array of type array order by a user <.
 pub fn (checker_self: Checker) user_ordered(array: Ty): Bool {
-  if e = array.inner, e.is_agg() || e.is_adt() {
+  if e = array.inner, e.is_agg() || e.is_adt() || e.is_enum() {
     return checker_self.user_op(e, "<")
   }
   false

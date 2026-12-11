@@ -860,13 +860,13 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
     }
     method = if checker_self.is_sync_ty(pty, "Channel") {
       "recv"
-    } else if pty.is_agg() && checker_self.user_op(pty, "next") {
+    } else if (pty.is_agg() || pty.is_adt() || pty.is_enum()) && checker_self.user_op(pty, "next") {
       "next"
     } else {
       ""
     }
     if method.size == 0 {
-      if pty.is_agg() {
+      if pty.is_agg() || pty.is_adt() || pty.is_enum() {
         return "for needs a range (a..b), an Array or a type with a method next: T?, got ${pty.show()}, which has no method next"
       }
       return "for needs a range (a..b), an Array or a type with a method next: T?, got ${pty.show()}"

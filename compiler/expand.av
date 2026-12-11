@@ -167,7 +167,7 @@ pub class Expander {
   // generic function over the same parameters) is generic in turn, so
   // each instance sees its own field types.
   pub fn find_fields(type_name: String, loc: Location, from_mod: String): Array(Field) {
-    all = find_all_fields(type_name, loc)
+    all = find_all_fields(type_name, loc, from_mod)
     if self.fields_mod.size == 0 || from_mod.size == 0 || self.fields_mod == from_mod {
       return all
     }
@@ -180,19 +180,96 @@ pub class Expander {
     out
   }
 
-  pub fn find_all_fields(type_name: String, loc: Location): Array(Field) {
+  pub fn selected_from_mod(from_mod: String, target: String, name: String): Bool {
+    for info in self.program.mods {
+      if info.name == from_mod {
+        for sel in info.selected {
+          if sel.mod_name == target && sel.name == name {
+            return true
+          }
+        }
+        break
+      }
+    }
+    false
+  }
+
+  pub fn type_visible_for_fields(m: String, vis: Bool, from_mod: String, type_name: String, imps: Set(String)): Bool {
+    if from_mod.size == 0 || m == from_mod {
+      return true
+    }
+    if !vis {
+      return false
+    }
+    if m == "prelude" || m.starts_with("prelude_") {
+      return true
+    }
+    if imps.has(m) {
+      return !m.starts_with("std.") || selected_from_mod(from_mod, m, type_name)
+    }
+    false
+  }
+
+  pub fn find_all_fields(type_name: String, loc: Location, from_mod: String): Array(Field) {
+    self.fields_mod = ""
+    if from_mod.size > 0 {
+      own_found: Array(Field) = []
+      own_hits = 0
+      for sdef in self.program.structs {
+        if sdef.name == type_name && sdef.mod_name == from_mod {
+          own_found = sdef.fields
+          self.fields_mod = sdef.mod_name
+          own_hits += 1
+        }
+      }
+      for cls in self.program.classes {
+        if cls.name == type_name && cls.mod_name == from_mod {
+          own_found = cls.fields
+          self.fields_mod = cls.mod_name
+          own_hits += 1
+        }
+      }
+      for lib_def in self.program.libs {
+        if lib_def.mod_name == from_mod {
+          for lay in lib_def.layouts {
+            if lay.name == type_name {
+              own_found = lay.fields
+              self.fields_mod = lib_def.mod_name
+              own_hits += 1
+            }
+          }
+        }
+      }
+      if own_hits == 1 {
+        return own_found
+      }
+      if own_hits > 1 {
+        fail(loc, "ambiguous type ${type_name} for fields")
+        return own_found
+      }
+    }
+    imps = Set(String).new()
+    if from_mod.size > 0 {
+      for info in self.program.mods {
+        if info.name == from_mod {
+          for imp in info.imports {
+            imps.add(imp)
+          }
+          break
+        }
+      }
+    }
     found: Array(Field) = []
     hits = 0
-    self.fields_mod = ""
     for sdef in self.program.structs {
-      if sdef.name == type_name {
+      if sdef.name == type_name && type_visible_for_fields(sdef.mod_name, sdef.vis, from_mod, type_name, imps) {
         found = sdef.fields
         self.fields_mod = sdef.mod_name
         hits += 1
       }
     }
     for cls in self.program.classes {
-      if cls.name == type_name {
+      if cls.name == type_name && type_visible_for_fields(cls.mod_name, cls.vis, from_mod, type_name, imps) {
         found = cls.fields
         self.fields_mod = cls.mod_name
         hits += 1
@@ -200,8 +277,9 @@ pub class Expander {
     }
     for lib_def in self.program.libs {
       for lay in lib_def.layouts {
-        if lay.name == type_name {
+        if lay.name == type_name && type_visible_for_fields(lib_def.mod_name, lib_def.vis, from_mod, type_name, imps) {
           found = lay.fields
+          self.fields_mod = lib_def.mod_name
           hits += 1
         }
       }

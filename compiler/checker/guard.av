@@ -3060,14 +3060,18 @@ pub class ClassWalk {
 }
 
 pub fn (checker_self: Checker) check_guarded_types {
+  saved_mod = checker_self.current_module
   for i, t in checker_self.guarded {
     if checker_self.any_err() {
+      checker_self.current_module = saved_mod
       return
     }
     if checker_self.guarded_ok.add(canon_ty_key(t)) {
+      checker_self.current_module = t.mod_name
       checker_self.check_guarded(t, checker_self.guarded_at[i], checker_self.guarded_by[i])
     }
   }
+  checker_self.current_module = saved_mod
 }
 
 // The classes and structs a value of type t can reach, t included (a
@@ -3126,10 +3130,13 @@ pub fn (checker_self: Checker) guarded_method_of(ms: FuncSig, t: Ty): Bool {
 }
 
 pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
+  saved_mod = checker_self.current_module
+  checker_self.current_module = t.mod_name
   seen = Set(String).new()
   types: Array(Ty) = []
   checker_self.guarded_reach(t, seen, types)
   if types.size == 0 {
+    checker_self.current_module = saved_mod
     return
   }
   idx = 0
@@ -3137,6 +3144,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
     ct = types[idx]
     for ms in checker_self.methods {
       if checker_self.guarded_method_of(ms, ct) && ms.node.name != "initialize" && ms.node.name != "clone" {
+        checker_self.current_module = ms.node.mod_name
         checker_self.guarded_reach(ms.ret, seen, types)
       }
     }
@@ -3153,6 +3161,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
   for ct in types {
     for ms in checker_self.methods {
       if checker_self.guarded_method_of(ms, ct) && ms.node.name != "clone" {
+        checker_self.current_module = ms.node.mod_name
         w = ClassWalk.new()
         w.mutex = "sync.Mutex(${t.show()})"
         if by == "spawn" {
@@ -3198,6 +3207,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         }
         checker_self.cw_body(w, ms.node.body)
         if checker_self.any_err() {
+          checker_self.current_module = saved_mod
           return
         }
         if (!checker_self.leaves_mutex_with(ms.ret) || ty_contains_fn(ms.ret)) && ms.node.body.size > 0 {
@@ -3205,16 +3215,19 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
           tbits = checker_self.cw_tail_root(w, ms.node.body)
           if (tbits & 2) != 0 {
             checker_self.cw_fail(w, last.loc, "returns a parameter's reference (or a value reached from one), which a with block would take as reached from the guarded value")
+            checker_self.current_module = saved_mod
             return
           }
           if ty_contains_fn(ms.ret) && (tbits & 1) != 0 {
             checker_self.cw_fail(w, last.loc, "returns a closure capturing self (or a value reached from it), which could run outside the lock")
+            checker_self.current_module = saved_mod
             return
           }
         }
       }
     }
   }
+  checker_self.current_module = saved_mod
 }
 
 // Where e's value is rooted (ClassWalk.roots' bits); 0 for a plain value.

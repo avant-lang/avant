@@ -184,14 +184,14 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     return ""
   }
   if ty.is_union() {
-    if ty.is_nilable() && ty.members.size == 2 {
-      return checker_self.json_problem(ty_without_nil(ty), decode, seen, where)
-    }
     key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
     }
     seen.push(key)
+    if ty.is_nilable() && ty.members.size == 2 {
+      return checker_self.json_problem(ty_without_nil(ty), decode, seen, where)
+    }
     kinds: Array(Int) = []
     for m in ty.members {
       k = json_union_kind(m)
@@ -662,18 +662,28 @@ pub fn json_dec_call(ty: Ty, j: String, deps: Array(Ty)): String {
 // (a struct or a class, or an Array or a Hash holding one), which moves
 // the cursor.
 pub fn json_nests(ty: Ty): Bool {
+  seen: Array(String) = []
+  json_nests_seen(ty, seen)
+}
+
+pub fn json_nests_seen(ty: Ty, seen: Array(String)): Bool {
+  key = canon_ty_key(ty)
+  if seen.has(key) {
+    return true
+  }
+  seen.push(key)
   t = if ty.is_nilable() && ty.members.size == 2 { ty_without_nil(ty) } else { ty }
   if t.is_int() || t.is_float() || t.is_string() || t.is_bool() || t.is_enum() || json_std_type(t, "Json") || json_std_type(t, "JsonValue") {
     return false
   }
   if t.is_array() {
     if e = t.inner {
-      return json_nests(e)
+      return json_nests_seen(e, seen)
     }
   }
   if t.is_hash() {
     if v = t.val {
-      return json_nests(v)
+      return json_nests_seen(v, seen)
     }
   }
   true
@@ -1121,10 +1131,22 @@ pub fn (checker_self: Checker) json_enc_fn(ty: Ty, loc: Location): String {
 // writer of a struct, class, Array or Hash is named and noted in deps,
 // to be written after the function that calls it.
 pub fn json_enc_inline(b: Buf, ind: String, ty: Ty, x: String, gen: JsonGen, deps: Array(Ty)) {
+  seen: Array(String) = []
+  json_enc_inline_seen(b, ind, ty, x, gen, deps, seen)
+}
+
+pub fn json_enc_inline_seen(b: Buf, ind: String, ty: Ty, x: String, gen: JsonGen, deps: Array(Ty), seen: Array(String)) {
   if ty.is_nilable() && ty.members.size == 2 {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      deps.push(ty)
+      b.push_str("${ind}__avant_json_enc__${json_key(ty)}(b, ${x})\n")
+      return
+    }
+    seen.push(key)
     n = gen.local("x")
     b.push_str("${ind}if ${n} = ${x} {\n")
-    json_enc_inline(b, ind + "  ", ty_without_nil(ty), n, gen, deps)
+    json_enc_inline_seen(b, ind + "  ", ty_without_nil(ty), n, gen, deps, seen)
     b.push_str("${ind}} else {\n")
     b.push_str("${ind}  b.push_str(\"null\")\n")
     b.push_str("${ind}}\n")

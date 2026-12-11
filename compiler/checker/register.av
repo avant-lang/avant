@@ -34,8 +34,9 @@ pub fn (checker_self: Checker) symbol_table: SymbolTable {
     i += 1
   }
   for sig in checker_self.methods {
+    om = if sig.node.owner_mod.size > 0 { sig.node.owner_mod } else { sig.node.mod_name }
     if sig.node.generic {
-    } else if !checker_self.resolver.has_template(sig.owner) {
+    } else if !checker_self.resolver.template_in(om, sig.owner) {
       table.add_method(sig)
     }
   }
@@ -419,16 +420,29 @@ pub fn (checker_self: Checker) check: Program {
       checker_self.check_function(fnn)
     }
   }
-  for f in checker_self.pending {
-    mark = checker_self.errors.items.size
-    checker_self.check_function(f)
-    checker_self.move_instance_errors(f, mark)
+  pi = 0
+  while true {
+    while pi < checker_self.pending.size {
+      f = checker_self.pending[pi]
+      pi += 1
+      mark = checker_self.errors.items.size
+      checker_self.check_function(f)
+      checker_self.move_instance_errors(f, mark)
+    }
+    // Generic class and struct instances made while checking the bodies
+    // get their cloned field defaults typed by their fields too (the
+    // first pass ran before they existed), so no back end sees an
+    // untyped default. Loop to a fixpoint because checking a field
+    // default may itself instantiate further generic types or functions.
+    prev_pending = checker_self.pending.size
+    prev_classes = checker_self.program.classes.size
+    prev_structs = checker_self.program.structs.size
+    checker_self.clear_poison()
+    checker_self.check_field_defaults()
+    if checker_self.pending.size == prev_pending && checker_self.program.classes.size == prev_classes && checker_self.program.structs.size == prev_structs {
+      break
+    }
   }
-  // Generic class instances made while checking the bodies get their
-  // cloned field defaults typed by their fields too (the first pass ran
-  // before they existed), so no back end sees an untyped default.
-  checker_self.clear_poison()
-  checker_self.check_field_defaults()
   // No field is read unset (checker/init.av).
   checker_self.clear_poison()
   checker_self.check_inits()
@@ -911,7 +925,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
   if checker_self.has_err() {
     return
   }
-  tparams = collect_fn_type_params(fnn, checker_self.resolver.named_visible_in(fnn.mod_name))
+  tparams = if fnn.type_params.size > 0 { fnn.type_params } else { collect_fn_type_params(fnn, checker_self.resolver.named_visible_in(fnn.mod_name)) }
   if fnn.name == "main" {
     if tparams.size > 0 {
       checker_self.fail(fnn.loc, "main cannot be generic")
@@ -1502,6 +1516,7 @@ pub fn (checker_self: Checker) check_field_defaults {
   saved = checker_self.self_ty
   saved_name = checker_self.self_name
   saved_try = checker_self.try_in
+  saved_mod = checker_self.current_module
   checker_self.self_ty = nil
   checker_self.self_name = ""
   checker_self.ctx.in_default = true
@@ -1567,6 +1582,7 @@ pub fn (checker_self: Checker) check_field_defaults {
   checker_self.ctx.in_default = false
   checker_self.ctx.default_owner = nil
   checker_self.try_in = saved_try
+  checker_self.current_module = saved_mod
 }
 
 // The name index of the function or method just pushed: a signature's

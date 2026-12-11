@@ -83,6 +83,20 @@ pub class MirClosures {
   pub lam_n: Hash(String, Int) = Hash(String, Int).new()
 }
 
+// Saved outer bindings shadowed by a switch arm, restored after the arm
+// finishes so inner bindings never overwrite outer locals or boxes.
+pub class MirBindSave {
+  pub var_keys: Array(String) = []
+  pub var_prev: Array(Int) = []
+  pub box_keys: Array(String) = []
+  pub box_prev: Array(Int) = []
+  pub cap_idx: Array(Int) = []
+  pub cap_prev: Array(String) = []
+
+  fn initialize {
+  }
+}
+
 // A C callback thunk waiting to be lowered: its symbol, the Avant
 // function or lambda thunk it calls, the `fn` type, whether the target is
 // a lambda thunk (whose first parameter is the environment), and where.
@@ -386,8 +400,15 @@ pub class MirLower {
   pub lw_self_name: String = ""
   pub lw_self_ty: Ty? = nil
   pub lw_busy: Hash(String, Int) = Hash(String, Int).new()
+  pub lw_busy_depth: Int = 0
   pub lw_pend_struct: Array(String) = []
   pub lw_pend_elems: Array(Int) = []
+  pub lw_pend_el_id: Array(Int) = []
+  pub lw_pend_el_ty: Array(Ty) = []
+  pub lw_pend_el_loc: Array(Location) = []
+  pub lw_pend_fn_id: Array(Int) = []
+  pub lw_pend_fn_ty: Array(Ty) = []
+  pub lw_pend_fn_loc: Array(Location) = []
   pub lw_ret_ty: Ty? = nil
   pub lw_all: Array(Function)
   // How many plain functions of a module, and how many methods of an
@@ -681,7 +702,8 @@ pub class MirLower {
   pub fn lowered_functions: Array(Function) {
     out: Array(Function) = []
     for f in self.lw_all {
-      if !f.generic && !(f.owner.size > 0 && self.lw_syms.resolver.has_template(f.owner)) {
+      om = if f.owner_mod.size > 0 { f.owner_mod } else { f.mod_name }
+      if !f.generic && !(f.owner.size > 0 && self.lw_syms.resolver.template_in(om, f.owner)) {
         out.push(f)
       }
     }

@@ -84,6 +84,18 @@ pub fn (lw: MirLower) container_ty(t: Ty, loc: Location): Int {
       // as a struct's is (union_layout).
       et = lw.lw_m.types.agg(lw.union_ahead(name))
       ahead = true
+    } else if lw.ty_reaches_busy(e) {
+      // An array whose element type wraps a busy aggregate (for example
+      // Array(Node?), Array((S, Int)), Array(Pair)): the array itself is
+      // a single heap pointer, so note its element buffer empty and fill
+      // it once the enclosing busy layouts finish.
+      ef0: Array(Int) = []
+      en0: Array(String) = []
+      el0 = lw.lw_b.note_layout("elems(${name})", mlk_elems, ef0, en0)
+      lw.lw_pend_el_id.push(el0)
+      lw.lw_pend_el_ty.push(e)
+      lw.lw_pend_el_loc.push(loc)
+      return ts.ref_to(lw.lw_b.note_layout("Array(${name})", mlk_array, mir_arr_header(ts, el0), mir_arr_names()))
     } else {
       et = lw.field_mty(e, loc)
     }

@@ -478,16 +478,17 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
   }
   cur = name
   qual = ""
+  lookup_mod = checker_self.current_module
   depth = 0
   while depth < 16 {
     tn = TypeName.new(loc, cur)
     tn.mod_name = qual
     saved = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = checker_self.current_module
+    checker_self.resolver.scope_mod = lookup_mod
     got = checker_self.resolver.find_alias(tn)
     checker_self.resolver.scope_mod = saved
     if al = got {
-      if al.mod_name != checker_self.current_module && !(al.vis && checker_self.imported_by(checker_self.current_module, al.mod_name)) {
+      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
         return nil
       }
       t = al.target
@@ -497,7 +498,12 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
       if t.args.size == 0 {
         cur = t.name
         qual = t.mod_name
-        if more = checker_self.resolver.find_alias(t) {
+        saved_next = checker_self.resolver.scope_mod
+        checker_self.resolver.scope_mod = al.mod_name
+        more = checker_self.resolver.find_alias(t)
+        checker_self.resolver.scope_mod = saved_next
+        if _ = more {
+          lookup_mod = al.mod_name
           depth += 1
           continue
         }
@@ -521,6 +527,9 @@ pub fn (checker_self: Checker) alias_not_value_text(name: String, loc: Location)
   got = checker_self.resolver.find_alias(tn)
   checker_self.resolver.scope_mod = saved
   if al = got {
+    if al.mod_name != checker_self.current_module && !(al.vis && checker_self.imported_by(checker_self.current_module, al.mod_name)) {
+      return ""
+    }
     if found = checker_self.lookup(name) {
       return ""
     }
@@ -1081,7 +1090,6 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
   saved = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = fnn.mod_name
   found = checker_self.resolver.find_alias(tn)
-  checker_self.resolver.scope_mod = saved
   if al = found, al.vis && al.mod_name != fnn.mod_name && tn.args.size == 0 {
     if g = checker_self.resolver.generic_alias_target(tn) {
       // A generic alias is resolved with its arguments where it is
@@ -1089,9 +1097,11 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
     } else {
       via.push(checker_self.resolver.resolve_alias(al, tn))
       checker_self.pull_resolve()
+      checker_self.resolver.scope_mod = saved
       return
     }
   }
+  checker_self.resolver.scope_mod = saved
   if al2 = found, al2.mod_name == fnn.mod_name && tn.args.size == 0 {
     // The function's own module's alias: what it names, as written there,
     // each alias once (a recursive one names itself).

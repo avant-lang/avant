@@ -395,8 +395,11 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
 pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: Array(Ty), expected: Ty?): Array(Ty)? {
   if r = sig.node.receiver {
     checker_self.resolver.set_tparams(sig.node.type_params)
-    pat = checker_self.resolver.resolve(r.type)
+    saved_mod = checker_self.current_module
+    checker_self.current_module = sig.node.mod_name
+    pat = checker_self.resolve_in_module(r.type)
     checker_self.pull_resolve()
+    checker_self.current_module = saved_mod
     checker_self.resolver.clear_tparams()
     if !sig.node.generic {
       if !pat.same_as(recv) {
@@ -418,11 +421,11 @@ pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: 
 pub fn (checker_self: Checker) subst_for_method(sig: FuncSig, call_owner: String, arg_tys: Array(Ty), expected: Ty?): Array(Ty)? {
   if recv = sig.node.receiver, sig.owner != call_owner, act = checker_self.resolver.get_named_for(sig.node.owner_mod, call_owner) {
     checker_self.resolver.set_tparams(sig.node.type_params)
-    saved_scope = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = sig.node.mod_name
-    pat = checker_self.resolver.resolve(recv.type)
+    saved_mod = checker_self.current_module
+    checker_self.current_module = sig.node.mod_name
+    pat = checker_self.resolve_in_module(recv.type)
     checker_self.pull_resolve()
-    checker_self.resolver.scope_mod = saved_scope
+    checker_self.current_module = saved_mod
     checker_self.resolver.clear_tparams()
     return checker_self.infer_subst_recv(sig.node.type_params, sig.params, arg_tys, sig.ret, expected, pat, act)
   }
@@ -835,34 +838,34 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
   checker_self.resolver.clear_tparams()
   // The instance's types name what its generic's module sees (a generic
   // type two modules declare is the one that module sees).
-  saved_scope = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = inst.mod_name
+  saved_mod = checker_self.current_module
+  checker_self.current_module = inst.mod_name
   params: Array(Ty) = []
   for param in inst.params {
-    params.push(checker_self.resolver.resolve_value(param.type))
+    params.push(checker_self.resolve_value_in_module(param.type))
     checker_self.pull_resolve()
   }
   ret = checker_self.t_void()
   if t = inst.return_type {
-    ret = checker_self.resolver.resolve(t)
+    ret = checker_self.resolve_in_module(t)
     checker_self.pull_resolve()
     if ret.is_opaque() {
       checker_self.fail(loc, "${ret.show()} is opaque; use Ptr(${ret.show()})")
-      checker_self.resolver.scope_mod = saved_scope
+      checker_self.current_module = saved_mod
       return nil
     }
     if ret.is_clayout() {
       checker_self.fail(loc, "${ret.show()} is a C layout; use Ptr(${ret.show()})")
-      checker_self.resolver.scope_mod = saved_scope
+      checker_self.current_module = saved_mod
       return nil
     }
     if ret.is_hasher() {
       checker_self.fail(loc, hasher_held_text("a function's result"))
-      checker_self.resolver.scope_mod = saved_scope
+      checker_self.current_module = saved_mod
       return nil
     }
   }
-  checker_self.resolver.scope_mod = saved_scope
+  checker_self.current_module = saved_mod
   checker_self.program.functions.push(inst)
   nsig = FuncSig.new(inst.name, inst, params, ret)
   checker_self.functions.push(nsig)
@@ -949,42 +952,42 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   checker_self.resolver.clear_tparams()
   // The instance's types name what its generic's module sees (a generic
   // type two modules declare is the one that module sees).
-  saved_scope = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = inst.mod_name
+  saved_mod = checker_self.current_module
+  checker_self.current_module = inst.mod_name
   params: Array(Ty) = []
   for param in inst.params {
-    params.push(checker_self.resolver.resolve_value(param.type))
+    params.push(checker_self.resolve_value_in_module(param.type))
     checker_self.pull_resolve()
   }
   ret = checker_self.t_void()
   if t = inst.return_type {
-    ret = checker_self.resolver.resolve(t)
+    ret = checker_self.resolve_in_module(t)
     checker_self.pull_resolve()
     if ret.is_opaque() {
       checker_self.fail(loc, "${ret.show()} is opaque; use Ptr(${ret.show()})")
-      checker_self.resolver.scope_mod = saved_scope
+      checker_self.current_module = saved_mod
       return nil
     }
     if ret.is_clayout() {
       checker_self.fail(loc, "${ret.show()} is a C layout; use Ptr(${ret.show()})")
-      checker_self.resolver.scope_mod = saved_scope
+      checker_self.current_module = saved_mod
       return nil
     }
     if ret.is_hasher() {
       checker_self.fail(loc, hasher_held_text("a function's result"))
-      checker_self.resolver.scope_mod = saved_scope
+      checker_self.current_module = saved_mod
       return nil
     }
   }
   if recv = inst.receiver {
     checker_self.resolver.clear_tparams()
-    rty = checker_self.resolver.resolve(recv.type)
+    rty = checker_self.resolve_in_module(recv.type)
     checker_self.pull_resolve()
     if rty.is_agg() && !rty.template && rty.name.size > 0 {
       inst.owner = rty.name
     }
   }
-  checker_self.resolver.scope_mod = saved_scope
+  checker_self.current_module = saved_mod
   checker_self.attach_method_fn(inst)
   nsig = FuncSig.new(inst.name, inst, params, ret)
   nsig.owner = inst.owner
@@ -1841,11 +1844,11 @@ pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, owner: String, ow
   }
   if recv = sig.node.receiver, act = checker_self.resolver.get_named_for(owner_mod, owner) {
     checker_self.resolver.set_tparams(sig.node.type_params)
-    saved_scope = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = sig.node.mod_name
-    pat = checker_self.resolver.resolve(recv.type)
+    saved_mod = checker_self.current_module
+    checker_self.current_module = sig.node.mod_name
+    pat = checker_self.resolve_in_module(recv.type)
     checker_self.pull_resolve()
-    checker_self.resolver.scope_mod = saved_scope
+    checker_self.current_module = saved_mod
     checker_self.resolver.clear_tparams()
     if checker_self.has_err() {
       return false

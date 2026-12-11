@@ -177,20 +177,26 @@ pub fn (lw: MirLower) struct_layout(t: Ty, loc: Location): Int {
     return l
   }
   lw.lw_busy[name] = 1
+  lw.lw_busy_depth += 1
   fields: Array(Int) = []
   names: Array(String) = []
   for field in t.fields {
     ft = lw.field_mty(field.ty, loc)
     if lw.failed() {
+      lw.lw_busy[name] = 0
+      lw.lw_busy_depth -= 1
       return -1
     }
     fields.push(ft)
     names.push(field.name)
   }
   lw.lw_busy[name] = 0
+  lw.lw_busy_depth -= 1
   ahead = lw.lw_m.types.layout_named(name)
   if ahead < 0 {
-    return lw.lw_b.note_layout(name, mlk_struct, fields, names)
+    id = lw.lw_b.note_layout(name, mlk_struct, fields, names)
+    lw.drain_pending_layouts()
+    return id
   }
   // Noted ahead by an array of itself: fill it, then every element
   // buffer of it noted while it was empty.
@@ -204,6 +210,7 @@ pub fn (lw: MirLower) struct_layout(t: Ty, loc: Location): Int {
       lw.lw_m.types.set_fields(lw.lw_pend_elems[k], ef, en)
     }
   }
+  lw.drain_pending_layouts()
   ahead
 }
 
@@ -230,15 +237,16 @@ pub fn (lw: MirLower) struct_ahead(name: String): Int {
 // in the checker's member order; the tag of member k is k.
 pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
   name = mir_mty(t)
+  if lw.struct_busy(name) {
+    lw.refuse(loc, "recursive union ${t.show()} holding itself by value")
+    return -1
+  }
   l = lw.lw_m.types.layout_named(name)
   if l >= 0 {
     return l
   }
-  if t.rec {
-    // A recursive alias's union holds an array of itself: container_ty
-    // notes it ahead (union_ahead) and it is filled here.
-    lw.lw_busy[name] = 1
-  }
+  lw.lw_busy[name] = 1
+  lw.lw_busy_depth += 1
   payloads: Array(Int) = []
   nil_tag = -1
   for i, m in t.members {
@@ -247,30 +255,34 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
     } else {
       pt = lw.field_mty(m, loc)
       if lw.failed() {
+        lw.lw_busy[name] = 0
+        lw.lw_busy_depth -= 1
         return -1
       }
       payloads.push(pt)
     }
   }
-  if t.rec {
-    lw.lw_busy[name] = 0
-    ahead = lw.lw_m.types.layout_named(name)
-    if ahead >= 0 {
-      uf: Array(Int) = []
-      un: Array(String) = []
-      uf.push(mt_i32)
-      un.push("tag")
-      for j, payload in payloads {
-        uf.push(payload)
-        un.push("m${j}")
-      }
-      lw.lw_m.types.set_fields(ahead, uf, un)
-      lw.lw_m.types.layouts[ahead].nil_tag = nil_tag
-      lw.fill_pending(name, ahead)
-      return ahead
+  lw.lw_busy[name] = 0
+  lw.lw_busy_depth -= 1
+  ahead = lw.lw_m.types.layout_named(name)
+  if ahead >= 0 {
+    uf: Array(Int) = []
+    un: Array(String) = []
+    uf.push(mt_i32)
+    un.push("tag")
+    for j, payload in payloads {
+      uf.push(payload)
+      un.push("m${j}")
     }
+    lw.lw_m.types.set_fields(ahead, uf, un)
+    lw.lw_m.types.layouts[ahead].nil_tag = nil_tag
+    lw.fill_pending(name, ahead)
+    lw.drain_pending_layouts()
+    return ahead
   }
-  lw.lw_b.note_union(name, payloads, nil_tag)
+  id = lw.lw_b.note_union(name, payloads, nil_tag)
+  lw.drain_pending_layouts()
+  id
 }
 
 // A payload-carrying enum's (ADT) layout: `i32 tag`, then one payload slot
@@ -298,15 +310,16 @@ pub fn (lw: MirLower) adt_tuple_layout(adt_name: String, vname: String, pts: Arr
 
 pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
   name = mir_mty(t)
-  l = lw.lw_m.types.layout_named(name)
-  if l >= 0 {
-    return l
-  }
   if lw.struct_busy(name) {
     lw.refuse(loc, "recursive enum ${t.show()} has infinite value size; wrap the recursive payload in a class or Array")
     return -1
   }
+  l = lw.lw_m.types.layout_named(name)
+  if l >= 0 {
+    return l
+  }
   lw.lw_busy[name] = 1
+  lw.lw_busy_depth += 1
   payloads: Array(Int) = []
   vnames = t.enum_names()
   for i, vname in vnames {
@@ -316,18 +329,23 @@ pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
     } else if ps.size == 1 {
       pt = lw.field_mty(ps[0], loc)
       if lw.failed() {
+        lw.lw_busy[name] = 0
+        lw.lw_busy_depth -= 1
         return -1
       }
       payloads.push(pt)
     } else {
       tl = lw.adt_tuple_layout(name, vname, ps, loc)
       if tl < 0 {
+        lw.lw_busy[name] = 0
+        lw.lw_busy_depth -= 1
         return -1
       }
       payloads.push(lw.lw_m.types.agg(tl))
     }
   }
   lw.lw_busy[name] = 0
+  lw.lw_busy_depth -= 1
   ahead = lw.lw_m.types.layout_named(name)
   if ahead >= 0 {
     uf: Array(Int) = []
@@ -341,9 +359,12 @@ pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
     lw.lw_m.types.set_fields(ahead, uf, un)
     lw.lw_m.types.layouts[ahead].nil_tag = -1
     lw.fill_pending(name, ahead)
+    lw.drain_pending_layouts()
     return ahead
   }
-  lw.lw_b.note_union(name, payloads, -1)
+  id = lw.lw_b.note_union(name, payloads, -1)
+  lw.drain_pending_layouts()
+  id
 }
 
 // The layout of a recursive alias's union being laid out, for an array
@@ -368,6 +389,115 @@ pub fn (lw: MirLower) fill_pending(name: String, layout: Int) {
       en: Array(String) = []
       en.push("")
       lw.lw_m.types.set_fields(lw.lw_pend_elems[k], ef, en)
+    }
+  }
+}
+
+// Whether laying out `t` would reach any struct, union, or ADT currently
+// being laid out (`lw_busy`).
+pub fn (lw: MirLower) ty_reaches_busy(t: Ty): Bool {
+  if lw.lw_busy_depth == 0 {
+    return false
+  }
+  seen = Set(String).new()
+  lw.ty_reaches_busy_rec(t, seen)
+}
+
+fn (lw: MirLower) ty_reaches_busy_rec(t: Ty, seen: Set(String)): Bool {
+  if t.is_struct() || t.is_union() || t.is_adt() {
+    name = mir_mty(t)
+    if lw.struct_busy(name) {
+      return true
+    }
+    if seen.has(name) {
+      return false
+    }
+    seen.add(name)
+    if t.is_struct() {
+      for field in t.fields {
+        if lw.ty_reaches_busy_rec(field.ty, seen) {
+          return true
+        }
+      }
+      return false
+    }
+    if t.is_union() {
+      for m in t.members {
+        if lw.ty_reaches_busy_rec(m, seen) {
+          return true
+        }
+      }
+      return false
+    }
+    vnames = t.enum_names()
+    for i in 0..vnames.size {
+      for pt in t.adt_payloads(i) {
+        if lw.ty_reaches_busy_rec(pt, seen) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+  if t.is_fn() {
+    for member in t.members {
+      if lw.ty_reaches_busy_rec(member, seen) {
+        return true
+      }
+    }
+    if r = t.inner {
+      return lw.ty_reaches_busy_rec(r, seen)
+    }
+    return false
+  }
+  if t.is_array() || t.is_carray() || t.is_ptr() {
+    if inner = t.inner {
+      return lw.ty_reaches_busy_rec(inner, seen)
+    }
+    return false
+  }
+  false
+}
+
+// Completes deferred array element buffers and fnval signatures once the
+// outermost busy aggregate layout finishes.
+pub fn (lw: MirLower) drain_pending_layouts {
+  if lw.lw_busy_depth != 0 {
+    return
+  }
+  while lw.lw_pend_el_id.size > 0 || lw.lw_pend_fn_id.size > 0 {
+    if lw.lw_pend_el_id.size > 0 {
+      ids = lw.lw_pend_el_id
+      tys = lw.lw_pend_el_ty
+      locs = lw.lw_pend_el_loc
+      lw.lw_pend_el_id = []
+      lw.lw_pend_el_ty = []
+      lw.lw_pend_el_loc = []
+      for i in 0..ids.size {
+        et = lw.field_mty(tys[i], locs[i])
+        if lw.failed() || et < 0 {
+          return
+        }
+        ef: Array(Int) = []
+        en: Array(String) = []
+        ef.push(et)
+        en.push("")
+        lw.lw_m.types.set_fields(ids[i], ef, en)
+      }
+    }
+    if lw.lw_pend_fn_id.size > 0 {
+      fids = lw.lw_pend_fn_id
+      ftys = lw.lw_pend_fn_ty
+      flocs = lw.lw_pend_fn_loc
+      lw.lw_pend_fn_id = []
+      lw.lw_pend_fn_ty = []
+      lw.lw_pend_fn_loc = []
+      for i in 0..fids.size {
+        lw.fill_fn_layout(fids[i], ftys[i], flocs[i])
+        if lw.failed() {
+          return
+        }
+      }
     }
   }
 }

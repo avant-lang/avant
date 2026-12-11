@@ -129,7 +129,13 @@ pub fn (lw: MirLower) method_owner(fnn: Function): Ty? {
     return o
   }
   if r = fnn.receiver {
-    return lw.lw_syms.resolver.resolve(r.type)
+    res = lw.lw_syms.resolver
+    saved = res.scope_mod
+    res.scope_mod = fnn.mod_name
+    res.qualify_seen(r.type, fnn.mod_name)
+    ot = res.resolve(r.type)
+    res.scope_mod = saved
+    return ot
   }
   nil
 }

@@ -491,16 +491,18 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
   }
   for i3, arm in e.cases {
     ready = lw.box_ready_copy()
+    save = MirBindSave.new()
     b.at(arms[i3])
     if arm.labels.size == 1 && arm.labels[0].kind == lb_type && arm.labels[0].bind.size > 0 {
       k3 = arm.labels[0].int_val
       mt = uty.members[k3]
       lw.at(arm.labels[0].loc)
       v = lw.unwrap(src, uty, mt, arm.loc)
-      lw.bind_name(arm.labels[0].bind, mt, lw.ty_at(mt, arm.loc, "a binding"), v, arm.loc, false)
+      lw.bind_scoped(arm.labels[0].bind, mt, lw.ty_at(mt, arm.loc, "a binding"), v, arm.loc, save)
     }
     lw.lower_arm(arm.body, dest, e)
     lw.goto_if_open(join, arm.loc)
+    lw.restore_scoped(save)
     lw.lw_cl.box_ready = ready
   }
   if e.has_else || lw.lw_cov.on {
@@ -650,6 +652,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
   }
   for i3, arm in e.cases {
     ready = lw.box_ready_copy()
+    save = MirBindSave.new()
     b.at(arms[i3])
     if arm.labels.size == 1 && arm.labels[0].kind == lb_member && arm.labels[0].binds.size > 0 {
       k3 = arm.labels[0].int_val
@@ -660,7 +663,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
         if bn != "_" {
           pm = lw.ty_at(ps[0], arm.loc, "a binding")
           v = lw.tmp(pm, b.rv_use(b.copy(b.field(b.pl(src), 1 + k3))))
-          lw.bind_name(bn, ps[0], pm, v, arm.loc, false)
+          lw.bind_scoped(bn, ps[0], pm, v, arm.loc, save)
         }
       } else if ps.size > 1 {
         vname = aty.enum_names()[k3]
@@ -672,13 +675,14 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
           if bn != "_" && j < ps.size {
             pm = lw.ty_at(ps[j], arm.loc, "a binding")
             fv = lw.tmp(pm, b.rv_use(b.copy(b.field(b.pl(tup_loc), j))))
-            lw.bind_name(bn, ps[j], pm, fv, arm.loc, false)
+            lw.bind_scoped(bn, ps[j], pm, fv, arm.loc, save)
           }
         }
       }
     }
     lw.lower_arm(arm.body, dest, e)
     lw.goto_if_open(join, arm.loc)
+    lw.restore_scoped(save)
     lw.lw_cl.box_ready = ready
   }
   if e.has_else || lw.lw_cov.on {
