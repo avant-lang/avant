@@ -522,6 +522,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         saved_places = checker_self.walk.place_names.size
         saved_walks = checker_self.walk.walk_texts.size
         checker_self.loop_depth += 1
+        checker_self.loop_defer_depths.push(checker_self.active_defers.size)
         checker_self.push_scope()
         checker_self.bind_walk_param(expr, b, array, e)
         checker_self.check_walk_body(b, "each")
@@ -530,6 +531,7 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         }
         checker_self.pop_scope()
         checker_self.loop_depth -= 1
+        checker_self.loop_defer_depths.pop()
         checker_self.end_places(saved_places)
         checker_self.end_plain_walks(saved_walks)
         checker_self.end_for_vars(saved_for)
@@ -558,8 +560,10 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.note_for_var(b.params[0], 7)
         checker_self.note_for_var(b.params[1], 7)
         checker_self.loop_depth += 1
+        checker_self.loop_defer_depths.push(checker_self.active_defers.size)
         bt = checker_self.check_walk_value(b, "sort", checker_self.t_bool())
         checker_self.loop_depth -= 1
+        checker_self.loop_defer_depths.pop()
         if !checker_self.has_err() {
           checker_self.note_sort_proof(expr, b, array)
         }
@@ -601,8 +605,10 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.note_for_var(b.params[0], 7)
         checker_self.note_for_var(b.params[1], 7)
         checker_self.loop_depth += 1
+        checker_self.loop_defer_depths.push(checker_self.active_defers.size)
         bt = checker_self.check_walk_value(b, "sorted", checker_self.t_bool())
         checker_self.loop_depth -= 1
+        checker_self.loop_defer_depths.pop()
         checker_self.pop_scope()
         checker_self.end_for_vars(saved_for)
         if !bt.is_bool() {
@@ -658,8 +664,10 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.push_scope()
         checker_self.bind_walk_param(expr, b, array, e)
         checker_self.loop_depth += 1
+        checker_self.loop_defer_depths.push(checker_self.active_defers.size)
         bt = checker_self.check_walk_value(b, pred_name, checker_self.t_bool())
         checker_self.loop_depth -= 1
+        checker_self.loop_defer_depths.pop()
         if !checker_self.has_err() {
           checker_self.note_block_walk_proof(expr, b, array, e)
         }
@@ -872,6 +880,12 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     checker_self.in_task += 1
     saved_loops = checker_self.loop_depth
     checker_self.loop_depth = 0
+    saved_defers = checker_self.active_defers
+    saved_defer_scope = checker_self.active_defer_scope
+    saved_loop_defers = checker_self.loop_defer_depths
+    checker_self.active_defers = []
+    checker_self.active_defer_scope = []
+    checker_self.loop_defer_depths = []
     saved_try = checker_self.try_in
     checker_self.try_in = "a parallel block"
     saved_fails = checker_self.spawn_fails
@@ -929,6 +943,9 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     if !checker_self.has_err() && ty_holds_ptr(result) && !checker_self.ptrs_cross_here(result) {
       checker_self.fail(b.loc, "a .parallel block's value cannot be a ${result.show()}: a Ptr is C memory, and it crosses to another task only in the module whose lib block declares its C type")
     }
+    checker_self.active_defers = saved_defers
+    checker_self.active_defer_scope = saved_defer_scope
+    checker_self.loop_defer_depths = saved_loop_defers
     checker_self.loop_depth = saved_loops
     checker_self.in_task -= 1
     checker_self.pop_scope()
@@ -995,8 +1012,10 @@ pub fn (checker_self: Checker) check_set_method(expr: Expr, set: Ty): Ty {
       checker_self.bind(b.params[0], elem)
       checker_self.note_for_var(b.params[0], 8)
       checker_self.loop_depth += 1
+      checker_self.loop_defer_depths.push(checker_self.active_defers.size)
       checker_self.check_walk_body(b, "each")
       checker_self.loop_depth -= 1
+      checker_self.loop_defer_depths.pop()
       checker_self.pop_scope()
       checker_self.end_for_vars(saved_for)
       return checker_self.t_void()
@@ -1129,8 +1148,10 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
         checker_self.note_for_var(b.params[0], 8)
         checker_self.note_for_var(b.params[1], 8)
         checker_self.loop_depth += 1
+        checker_self.loop_defer_depths.push(checker_self.active_defers.size)
         checker_self.check_walk_body(b, "each")
         checker_self.loop_depth -= 1
+        checker_self.loop_defer_depths.pop()
         checker_self.pop_scope()
         checker_self.end_for_vars(saved_for)
       }

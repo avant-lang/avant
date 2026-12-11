@@ -60,6 +60,7 @@ static int valid_ident(const char *s) {
 
 static int avant_word(const char *s);
 static int avant_builtin_type(const char *s);
+static int avant_reserved_name(const char *s);
 
 static CXType unwrap(CXType t) {
   while (t.kind == CXType_Typedef || t.kind == CXType_Elaborated || t.kind == CXType_Attributed) {
@@ -274,7 +275,7 @@ static void emit_type(Emit *e, CXType t) {
     CXString spelling = clang_getTypeSpelling(t);
     const char *raw = clang_getCString(spelling);
     const char *name = strip_struct(raw ? raw : "");
-    if (!valid_ident(name) || avant_word(name) || avant_builtin_type(name) || bind_is_lib_name(e->bind, name)) {
+    if (!valid_ident(name) || avant_word(name) || avant_builtin_type(name) || avant_reserved_name(name) || bind_is_lib_name(e->bind, name)) {
       fail(e, "C record name is not a valid Avant identifier");
     } else if (bind_record_collided(e->bind, t, name)) {
       fail(e, "C record name collides with another record");
@@ -331,7 +332,7 @@ static void emit_fun(Emit *e, CXCursor cursor) {
   }
   CXString spelling = clang_getCursorSpelling(cursor);
   const char *name = clang_getCString(spelling);
-  if (!valid_ident(name) || avant_word(name)) {
+  if (!valid_ident(name) || avant_word(name) || avant_reserved_name(name)) {
     fail(e, "C function name is not a valid Avant identifier");
     clang_disposeString(spelling);
     return;
@@ -718,6 +719,10 @@ static int avant_builtin_type(const char *s) {
     }
   }
   return 0;
+}
+
+static int avant_reserved_name(const char *s) {
+  return s && (strncmp(s, "__avant_", 8) == 0 || strcmp(s, "__consts") == 0);
 }
 
 typedef struct {
@@ -1744,7 +1749,7 @@ int main(int argc, char **argv) {
   }
   const char *lib = argv[1];
   const char *header = argv[2];
-  if (!valid_ident(lib) || avant_word(lib) || avant_builtin_type(lib)) {
+  if (!valid_ident(lib) || avant_word(lib) || avant_builtin_type(lib) || avant_reserved_name(lib)) {
     fprintf(stderr, "lib name %s is not an Avant identifier\n", lib);
     return 2;
   }

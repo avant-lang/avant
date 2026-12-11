@@ -1086,6 +1086,9 @@ pub class Checker {
     if existing = lookup(name), existing.is_fn() {
       return true
     }
+    if st = self.bare_receiver(), receiver_method_fits(st, name, 1) {
+      return true
+    }
     false
   }
 
@@ -1198,6 +1201,16 @@ pub class Checker {
 
   pub fn fallthrough(body: Array(Stmt)): Bool {
     fallthrough_shadowed(body, false, false)
+  }
+
+  fn if_fallthrough(st: Stmt): Bool {
+    if st.else_body.size == 0 {
+      return true
+    }
+    if fallthrough_shadowed(st.then_body, if_then_shadows(st, "panic"), if_then_shadows(st, "exit")) {
+      return true
+    }
+    fallthrough_shadowed(st.else_body, st.else_bind == "panic", st.else_bind == "exit")
   }
 
   fn body_has_break_expr(e: Expr): Bool {
@@ -1336,7 +1349,7 @@ pub class Checker {
       return
     }
     if k == st_if {
-      if at_tail && stmt.else_body.size > 0 && self.lambda_infer && (fallthrough(stmt.then_body) || fallthrough(stmt.else_body)) {
+      if at_tail && stmt.else_body.size > 0 && self.lambda_infer && if_fallthrough(stmt) {
         // The final if/else of a lambda whose result type is inferred is
         // its value when its branches end in values, as in a function
         // with a declared result; branches that give nothing keep it a
@@ -1350,7 +1363,7 @@ pub class Checker {
         }
         return
       }
-      if at_tail && stmt.else_body.size > 0 && !expected.is_void() && !self.lambda_infer && (fallthrough(stmt.then_body) || fallthrough(stmt.else_body)) {
+      if at_tail && stmt.else_body.size > 0 && !expected.is_void() && !self.lambda_infer && if_fallthrough(stmt) {
         // A final if/else whose branches end in values is the function's
         // value (before, "missing return value").
         stmt.tail_value = true
@@ -1403,7 +1416,7 @@ pub class Checker {
       }
       if at_tail && !expected.is_void() {
         ok = false
-        if stmt.else_body.size > 0 && !fallthrough(stmt.then_body) && !fallthrough(stmt.else_body) {
+        if !if_fallthrough(stmt) {
           ok = true
         }
         if !ok {
@@ -1766,7 +1779,7 @@ pub class Checker {
       }
       if at_tail && !expected.is_void() {
         ok = false
-        if stmt.else_body.size > 0 && !fallthrough(stmt.then_body) && !fallthrough(stmt.else_body) {
+        if !if_fallthrough(stmt) {
           ok = true
         }
         if !ok {
@@ -1827,18 +1840,25 @@ pub class Checker {
   // `m.f` read as a value, m a module this one may qualify with and not a
   // local, a field or a parameter: m's function f (lambda.av), or nil.
   pub fn check_module_fn_value(expr: Expr, has_want: Bool, want: Ty): Ty? {
-    if obj = expr.object, obj.kind == ex_name && obj.type_args.size == 0 {
-      if v = lookup(obj.ident) {
+    if obj = expr.object {
+      if obj.kind == ex_name && obj.type_args.size > 0 {
         return nil
       }
-      if f = implicit_field(obj.ident) {
-        return nil
-      }
-      if k = self.known_mods.get(obj.ident), qualifier_ok(obj.ident, self.current_module) {
-        if module_is_method(obj.ident, obj.loc) {
-          return t_int()
+      segs: Array(String) = []
+      if ident_chain(obj, segs) && segs.size > 0 {
+        if v = lookup(segs[0]) {
+          return nil
         }
-        return check_qualified_fn_value(expr, obj.ident, has_want, want)
+        if f = implicit_field(segs[0]) {
+          return nil
+        }
+        mod = join_segs(segs, segs.size)
+        if k = self.known_mods.get(mod), qualifier_ok(mod, self.current_module) {
+          if segs.size == 1 && module_is_method(mod, obj.loc) {
+            return t_int()
+          }
+          return check_qualified_fn_value(expr, mod, has_want, want)
+        }
       }
     }
     nil
@@ -2103,7 +2123,7 @@ pub class Checker {
       cap_kill_assigned_in(stmt.else_body)
     }
     if at_tail && !expected.is_void() {
-      if !(stmt.else_body.size > 0 && !fallthrough(stmt.then_body) && !fallthrough(stmt.else_body)) {
+      if if_fallthrough(stmt) {
         fail(stmt.loc, "missing return value")
       }
     }
@@ -2268,7 +2288,7 @@ pub class Checker {
           container = check_expr(arr)
           self.ctx.carray_ok = false
           self.register_spawn_pending_expr(arr, "")
-          if container.is_agg() {
+          if container.is_agg() || container.is_adt() || container.is_enum() {
             if user_op(container, "[]=") {
               // `c[i] = v` is the call `c.[]=(i, v)`.
               set_args = index_args(target)
@@ -3626,6 +3646,12 @@ pub class Checker {
         }
         if expr.ident == "values" {
           expr.method_call = true
+          if object.is_set() {
+            if k = object.key {
+              return ty_array(k)
+            }
+            return ty_array(t_int())
+          }
           if v = object.val {
             return ty_array(v)
           }
@@ -3969,6 +3995,15 @@ pub class Checker {
       tn2.args.concat(e.type_args)
       return tn2
     }
+    if e.kind == ex_field {
+      segs: Array(String) = []
+      if ident_chain(e, segs) && segs.size >= 2 {
+        tnf = TypeName.new(e.loc, segs[segs.size - 1])
+        tnf.mod_name = join_segs(segs, segs.size - 1)
+        return tnf
+      }
+      return nil
+    }
     if e.kind == ex_call && e.args.size == 1 {
       if r = e.receiver {
         return nil
@@ -4215,7 +4250,7 @@ pub class Checker {
       }
       return t_int()
     }
-    if container.is_agg() {
+    if container.is_agg() || container.is_adt() || container.is_enum() {
       fail(expr.loc, "cannot index ${container.show()}: define fn [](index) on it")
       return t_int()
     }
@@ -6566,7 +6601,7 @@ pub class Checker {
         return ty_assignable(e, we)
       }
     }
-    if t.is_hash() && wt.is_hash() {
+    if t.is_hash() && wt.is_hash() && !wt.is_set() {
       if gk = t.key, gv = t.val, wk = wt.key, wv = wt.val {
         return ty_assignable(gk, wk) && ty_assignable(gv, wv)
       }
@@ -6646,7 +6681,7 @@ pub class Checker {
     }
     if expr.kind == ex_hash_lit && got.is_hash() {
       wt = if want.is_nilable() { ty_without_nil(want) } else { want }
-      if wt.is_hash() && !type.ty_has_var(wt) {
+      if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
         if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
           if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
             return check_expr_as(expr, wt)
@@ -6749,8 +6784,16 @@ pub class Checker {
       }
     }
     if recv.kind == ex_field {
-      if obj = recv.object, obj.kind == ex_name, cdef = find_class_template(recv.ident, obj.ident) {
-        return infer_new(expr, recv, cdef, obj.ident, has_want, want)
+      if obj = recv.object {
+        segs: Array(String) = []
+        if ident_chain(obj, segs) && segs.size > 0 && lookup(segs[0]).is_nil() {
+          mod = join_segs(segs, segs.size)
+          if qualifier_ok(mod, self.current_module) && type_is_visible(recv.ident, self.current_module, mod) {
+            if cdef = find_class_template(recv.ident, mod) {
+              return infer_new(expr, recv, cdef, mod, has_want, want)
+            }
+          }
+        }
       }
     }
     if ty = type_from_recv(recv, expr.loc) {
@@ -7343,8 +7386,16 @@ pub class Checker {
             if lib_is_visible(recv.ident, self.current_module) {
               return check_lib_call(expr, recv.ident)
             }
-            fail(recv.loc, lib_hidden_text(recv.ident))
-            return t_int()
+            has_member = implicit_field(recv.ident).is_some()
+            if !has_member {
+              if st = self.bare_receiver(), receiver_method_fits(st, recv.ident, 0) {
+                has_member = true
+              }
+            }
+            if !has_member {
+              fail(recv.loc, lib_hidden_text(recv.ident))
+              return t_int()
+            }
           }
           if k = self.known_mods.get(recv.ident), qualifier_ok(recv.ident, self.current_module) {
             if module_is_method(recv.ident, recv.loc) {
@@ -7598,7 +7649,7 @@ pub class Checker {
     if object.is_hasher() {
       return check_hasher_method(expr)
     }
-    if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class() || object.is_adt()) && !self.user_op(object, "equals") {
+    if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class() || object.is_adt() || (object.is_enum() && self.user_op(object, "=="))) && !self.user_op(object, "equals") {
       if expr.block.is_nil() {
         return check_equals_call(expr, object)
       }
@@ -8442,6 +8493,9 @@ pub class Checker {
           result = t_int()
         } else if result.is_hasher() {
           fail(b.loc, hasher_held_text("a JoinHandle"))
+          result = t_int()
+        } else if result.is_nil() {
+          fail(b.loc, "a spawn block's value cannot be nil without a type: write nil as Int? or return a value")
           result = t_int()
         }
       }

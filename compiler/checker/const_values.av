@@ -65,8 +65,11 @@ pub fn (checker_self: Checker) const_quiet(e: Expr, m: String): ConstVal? {
     return nil
   }
   if e.kind == ex_field {
-    if obj = e.object, obj.kind == ex_name && obj.type_args.size == 0 && obj.args.size == 0 && obj.mod_name.size == 0 {
-      return checker_self.const_at(obj.ident, e.ident)
+    if obj = e.object {
+      mod = checker_self.const_qual_mod(obj)
+      if mod.size > 0 {
+        return checker_self.const_at(mod, e.ident)
+      }
     }
   }
   nil

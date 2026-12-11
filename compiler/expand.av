@@ -194,6 +194,20 @@ pub class Expander {
     false
   }
 
+  pub fn mod_is_selective(from_mod: String, target: String): Bool {
+    for info in self.program.mods {
+      if info.name == from_mod {
+        for sel in info.selected {
+          if sel.mod_name == target {
+            return true
+          }
+        }
+        break
+      }
+    }
+    false
+  }
+
   pub fn type_visible_for_fields(m: String, vis: Bool, from_mod: String, type_name: String, imps: Set(String)): Bool {
     if from_mod.size == 0 || m == from_mod {
       return true
@@ -205,48 +219,36 @@ pub class Expander {
       return true
     }
     if imps.has(m) {
-      return !m.starts_with("std.") || selected_from_mod(from_mod, m, type_name)
+      if mod_is_selective(from_mod, m) {
+        return selected_from_mod(from_mod, m, type_name)
+      }
+      return !m.starts_with("std.")
     }
     false
   }
 
+  pub fn mod_matches_qual(m: String, qual: String): Bool {
+    m == qual || m.ends_with(".${qual}")
+  }
+
+  pub fn follow_alias_fields(al: AliasDef, loc: Location, orig_name: String, depth: Int): Array(Field) {
+    t = al.target
+    if t.fn_type || t.members.size > 0 || t.nilable || t.name.size == 0 {
+      fail(loc, "unknown type ${orig_name} for fields")
+      return []
+    }
+    find_all_fields_in(t.name, t.mod_name, loc, al.mod_name, orig_name, depth + 1)
+  }
+
   pub fn find_all_fields(type_name: String, loc: Location, from_mod: String): Array(Field) {
+    find_all_fields_in(type_name, "", loc, from_mod, type_name, 0)
+  }
+
+  pub fn find_all_fields_in(type_name: String, qual_mod: String, loc: Location, from_mod: String, orig_name: String, depth: Int): Array(Field) {
     self.fields_mod = ""
-    if from_mod.size > 0 {
-      own_found: Array(Field) = []
-      own_hits = 0
-      for sdef in self.program.structs {
-        if sdef.name == type_name && sdef.mod_name == from_mod {
-          own_found = sdef.fields
-          self.fields_mod = sdef.mod_name
-          own_hits += 1
-        }
-      }
-      for cls in self.program.classes {
-        if cls.name == type_name && cls.mod_name == from_mod {
-          own_found = cls.fields
-          self.fields_mod = cls.mod_name
-          own_hits += 1
-        }
-      }
-      for lib_def in self.program.libs {
-        if lib_def.mod_name == from_mod {
-          for lay in lib_def.layouts {
-            if lay.name == type_name {
-              own_found = lay.fields
-              self.fields_mod = lib_def.mod_name
-              own_hits += 1
-            }
-          }
-        }
-      }
-      if own_hits == 1 {
-        return own_found
-      }
-      if own_hits > 1 {
-        fail(loc, "ambiguous type ${type_name} for fields")
-        return own_found
-      }
+    if depth >= 16 {
+      fail(loc, "unknown type ${orig_name} for fields")
+      return []
     }
     imps = Set(String).new()
     if from_mod.size > 0 {
@@ -259,19 +261,127 @@ pub class Expander {
         }
       }
     }
+    if qual_mod.size > 0 {
+      q_found: Array(Field) = []
+      q_mod = ""
+      q_al: AliasDef? = nil
+      q_hits = 0
+      for sdef in self.program.structs {
+        if sdef.name == type_name && mod_matches_qual(sdef.mod_name, qual_mod) && (from_mod.size == 0 || sdef.mod_name == from_mod || (imps.has(sdef.mod_name) && sdef.vis)) {
+          q_found = sdef.fields
+          q_mod = sdef.mod_name
+          q_al = nil
+          q_hits += 1
+        }
+      }
+      for cls in self.program.classes {
+        if cls.name == type_name && mod_matches_qual(cls.mod_name, qual_mod) && (from_mod.size == 0 || cls.mod_name == from_mod || (imps.has(cls.mod_name) && cls.vis)) {
+          q_found = cls.fields
+          q_mod = cls.mod_name
+          q_al = nil
+          q_hits += 1
+        }
+      }
+      for lib_def in self.program.libs {
+        if mod_matches_qual(lib_def.mod_name, qual_mod) && (from_mod.size == 0 || lib_def.mod_name == from_mod || (imps.has(lib_def.mod_name) && lib_def.vis)) {
+          for lay in lib_def.layouts {
+            if lay.name == type_name {
+              q_found = lay.fields
+              q_mod = lib_def.mod_name
+              q_al = nil
+              q_hits += 1
+            }
+          }
+        }
+      }
+      for al in self.program.aliases {
+        if al.name == type_name && mod_matches_qual(al.mod_name, qual_mod) && (from_mod.size == 0 || al.mod_name == from_mod || (imps.has(al.mod_name) && al.vis)) {
+          q_al = al
+          q_hits += 1
+        }
+      }
+      if q_hits == 1 {
+        if al = q_al {
+          return follow_alias_fields(al, loc, orig_name, depth)
+        }
+        self.fields_mod = q_mod
+        return q_found
+      }
+      if q_hits == 0 {
+        fail(loc, "unknown type ${orig_name} for fields")
+      } else {
+        fail(loc, "ambiguous type ${orig_name} for fields")
+      }
+      return q_found
+    }
+    if from_mod.size > 0 {
+      own_found: Array(Field) = []
+      own_mod = ""
+      own_al: AliasDef? = nil
+      own_hits = 0
+      for sdef in self.program.structs {
+        if sdef.name == type_name && sdef.mod_name == from_mod {
+          own_found = sdef.fields
+          own_mod = sdef.mod_name
+          own_al = nil
+          own_hits += 1
+        }
+      }
+      for cls in self.program.classes {
+        if cls.name == type_name && cls.mod_name == from_mod {
+          own_found = cls.fields
+          own_mod = cls.mod_name
+          own_al = nil
+          own_hits += 1
+        }
+      }
+      for lib_def in self.program.libs {
+        if lib_def.mod_name == from_mod {
+          for lay in lib_def.layouts {
+            if lay.name == type_name {
+              own_found = lay.fields
+              own_mod = lib_def.mod_name
+              own_al = nil
+              own_hits += 1
+            }
+          }
+        }
+      }
+      for al in self.program.aliases {
+        if al.name == type_name && al.mod_name == from_mod {
+          own_al = al
+          own_hits += 1
+        }
+      }
+      if own_hits == 1 {
+        if al = own_al {
+          return follow_alias_fields(al, loc, orig_name, depth)
+        }
+        self.fields_mod = own_mod
+        return own_found
+      }
+      if own_hits > 1 {
+        fail(loc, "ambiguous type ${orig_name} for fields")
+        return own_found
+      }
+    }
     found: Array(Field) = []
+    found_mod = ""
+    found_al: AliasDef? = nil
     hits = 0
     for sdef in self.program.structs {
       if sdef.name == type_name && type_visible_for_fields(sdef.mod_name, sdef.vis, from_mod, type_name, imps) {
         found = sdef.fields
-        self.fields_mod = sdef.mod_name
+        found_mod = sdef.mod_name
+        found_al = nil
         hits += 1
       }
     }
     for cls in self.program.classes {
       if cls.name == type_name && type_visible_for_fields(cls.mod_name, cls.vis, from_mod, type_name, imps) {
         found = cls.fields
-        self.fields_mod = cls.mod_name
+        found_mod = cls.mod_name
+        found_al = nil
         hits += 1
       }
     }
@@ -279,16 +389,30 @@ pub class Expander {
       for lay in lib_def.layouts {
         if lay.name == type_name && type_visible_for_fields(lib_def.mod_name, lib_def.vis, from_mod, type_name, imps) {
           found = lay.fields
-          self.fields_mod = lib_def.mod_name
+          found_mod = lib_def.mod_name
+          found_al = nil
           hits += 1
         }
       }
     }
+    for al in self.program.aliases {
+      if al.name == type_name && type_visible_for_fields(al.mod_name, al.vis, from_mod, type_name, imps) {
+        found_al = al
+        hits += 1
+      }
+    }
+    if hits == 1 {
+      if al = found_al {
+        return follow_alias_fields(al, loc, orig_name, depth)
+      }
+      self.fields_mod = found_mod
+      return found
+    }
     if hits == 0 {
-      fail(loc, "unknown type ${type_name} for fields")
+      fail(loc, "unknown type ${orig_name} for fields")
     }
     if hits > 1 {
-      fail(loc, "ambiguous type ${type_name} for fields")
+      fail(loc, "ambiguous type ${orig_name} for fields")
     }
     found
   }

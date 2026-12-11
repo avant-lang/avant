@@ -1373,6 +1373,11 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
           ty = t
         }
       }
+      if ty.is_nil() {
+        if t = checker_self.alias_value_target_in(mod, tname, recv.loc) {
+          ty = t
+        }
+      }
     }
   }
   if tt = ty {
@@ -1590,6 +1595,9 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
         if t = checker_self.resolver.get_named_in(mod, tname), t.is_enum() || t.is_adt() {
           return t
         }
+      }
+      if t = checker_self.alias_value_target_in(mod, tname, recv.loc), t.is_enum() || t.is_adt() {
+        return t
       }
     }
   }

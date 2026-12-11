@@ -844,14 +844,14 @@ static void avant_cov_exit(void) {
     print_report();
     fflush(stdout);
   }
-  if (g_hits && g_hits != MAP_FAILED) {
-    munmap(g_hits, g_hits_bytes);
-    g_hits = NULL;
-  }
   if (g_hits_fd >= 0) {
     close(g_hits_fd);
     g_hits_fd = -1;
   }
+  /* Leave g_hits mapped (or heap-allocated when mmap fell back to calloc)
+   * until OS process teardown: detached worker threads may still execute
+   * avant_cov_hit() during atexit(), and unmapping or clearing g_hits here
+   * would race with those writes or pass a calloc buffer to munmap(). */
 }
 
 void avant_cov_init(const char *map_path) {

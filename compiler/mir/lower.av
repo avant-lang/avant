@@ -392,6 +392,11 @@ pub class MirLower {
   pub lw_lam_slots: Array(Int) = []
   pub lw_lam_tys: Array(Ty) = []
   pub lw_lam_pins: Array(Int) = []
+  // Active switch-arm binding saves (outer bindings shadowed by an enclosing
+  // switch arm) and the pin-stack depth when each arm began, so early exits
+  // running outer `defer` blocks restore outer bindings while lowering them.
+  pub lw_bind_saves: Array(MirBindSave) = []
+  pub lw_bind_save_pins: Array(Int) = []
   pub lw_ret: Int = 0
   pub lw_main: Bool = false
   pub lw_fn_loc: Location
@@ -768,6 +773,8 @@ pub class MirLower {
     self.lw_lam_slots = []
     self.lw_lam_tys = []
     self.lw_lam_pins = []
+    self.lw_bind_saves = []
+    self.lw_bind_save_pins = []
     self.lw_fn_loc = loc
     self.lw_self = 0
     self.lw_self_struct = false

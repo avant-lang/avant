@@ -267,6 +267,9 @@ pub class TypeResolver {
       return
     }
     if mod_name.size > 0 {
+      if _ = self.alias_ix.get(type_key(mod_name, tn.name)) {
+        return
+      }
       if t0 = get_named(tn.name), t0.mod_name != mod_name && t0.mod_name.starts_with("std.") && !selected_from(mod_name, t0.mod_name, tn.name) {
         fail(tn.loc, std_bare_text(tn.name, t0.mod_name))
         return
@@ -809,6 +812,9 @@ pub class TypeResolver {
       }
       return ty_join(no_hasher(resolve_value_uninline(tn.args[0]), tn.args[0], "a JoinHandle"))
     }
+    if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 && !tn.pinned {
+      return ty_var(tn.name)
+    }
     if idef = find_interface_for(tn) {
       return reject_iface_value(tn, idef)
     }
@@ -848,9 +854,6 @@ pub class TypeResolver {
       }
       return ty_ptr(pt)
     }
-    if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 && !tn.pinned {
-      return ty_var(tn.name)
-    }
     if tn.args.size > 0 && self.aliases.size > 0 {
       if g = generic_alias_target(tn) {
         use = clone_type_name(tn)
@@ -859,47 +862,59 @@ pub class TypeResolver {
         return instantiate_template(use)
       }
     }
-    ntmpl = template_count(tn.name)
-    if ntmpl > 0 && tn.mod_name.size == 0 && self.scope_mod.size > 0 {
-      sm = std_owner_of(tn.name, self.scope_mod)
-      if sm.size > 0 && template_in(sm, tn.name) {
-        // A std module's generic type named bare: a program's own (or an
-        // import's) is meant, else the qualified spelling is asked for.
+    if tn.mod_name.size > 0 {
+      if template_in(tn.mod_name, tn.name) {
+        return instantiate_template(tn)
+      }
+    } else if self.scope_mod.size > 0 {
+      if template_in(self.scope_mod, tn.name) {
+        use = clone_type_name(tn)
+        use.mod_name = self.scope_mod
+        return instantiate_template(use)
+      }
+      own_non_tmpl = false
+      if _ = get_named_in(self.scope_mod, tn.name) {
+        own_non_tmpl = true
+      } else if _ = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
+        own_non_tmpl = true
+      }
+      if !own_non_tmpl && template_count(tn.name) > 0 {
         owners = template_owners(tn.name)
         if owners.size == 1 {
+          all_owners = seen_owners(tn.name, self.scope_mod)
+          if all_owners.size > 1 {
+            fail(tn.loc, owners_clash_text(tn.name, all_owners))
+            return self.t_int
+          }
           use = clone_type_name(tn)
           use.mod_name = owners[0]
           return instantiate_template(use)
         }
-        if owners.size == 0 {
-          fail(tn.loc, std_bare_text(tn.name, sm))
-        } else {
+        if owners.size > 1 {
           fail(tn.loc, owners_clash_text(tn.name, owners))
+          return self.t_int
         }
-        return self.t_int
+        if !has_visible_type(self.scope_mod, tn.name) {
+          if _ = find_alias(tn) {
+          } else {
+            sm = std_owner_of(tn.name, self.scope_mod)
+            if sm.size > 0 && template_in(sm, tn.name) {
+              fail(tn.loc, std_bare_text(tn.name, sm))
+              return self.t_int
+            }
+            if tn.args.size > 0 {
+              fail(tn.loc, "unknown type ${tn.name}${type_hint(tn.name)}")
+              return self.t_int
+            }
+          }
+        }
       }
-    }
-    if ntmpl > 0 {
-      if tn.mod_name.size == 0 && ntmpl > 1 {
-        owners = template_owners(tn.name)
-        if owners.size == 1 {
-          use = clone_type_name(tn)
-          use.mod_name = owners[0]
-          return instantiate_template(use)
-        }
-        if owners.size == 0 {
-          fail(tn.loc, "unknown type ${tn.name}")
-        } else {
-          fail(tn.loc, owners_clash_text(tn.name, owners))
-        }
-        return self.t_int
-      }
+    } else if template_count(tn.name) > 0 {
       return instantiate_template(tn)
     }
     reject_args(tn)
     if tn.mod_name.size > 0 {
-      if al0 = find_alias(tn), alias_names_itself(al0) {
-        // A recursive alias pinned to its module (pin_type_name).
+      if al0 = find_alias(tn) {
         return resolve_alias(al0, tn)
       }
       if found = get_named_in(tn.mod_name, tn.name) {
@@ -909,23 +924,75 @@ pub class TypeResolver {
         }
         return found
       }
+      if opq = get_opaque_in(tn.mod_name, tn.name) {
+        return opq
+      }
+      if found = get_named(tn.name), found.ty_args.size > 0 && found.mod_name == tn.mod_name {
+        return found
+      }
+      fail(tn.loc, "unknown type ${tn.name}${type_hint(tn.name)}")
+      return self.t_int
     }
-    if found = get_named(tn.name) {
-      if found.template {
-        fail(tn.loc, "${tn.name} needs type arguments")
+    if self.scope_mod.size > 0 {
+      if found = get_named_in(self.scope_mod, tn.name) {
+        if found.template {
+          fail(tn.loc, "${tn.name} needs type arguments")
+          return self.t_int
+        }
+        return found
+      }
+      if i_own = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
+        return resolve_alias(self.aliases[i_own], tn)
+      }
+      owners = seen_owners(tn.name, self.scope_mod)
+      if owners.size == 1 {
+        if found = get_named_in(owners[0], tn.name) {
+          if found.template {
+            fail(tn.loc, "${tn.name} needs type arguments")
+            return self.t_int
+          }
+          return found
+        }
+      }
+      if owners.size > 1 {
+        fail(tn.loc, owners_clash_text(tn.name, owners))
         return self.t_int
       }
-      if tn.mod_name.size == 0 && self.scope_mod.size > 0 && found.mod_name != self.scope_mod && found.mod_name.starts_with("std.") && !selected_from(self.scope_mod, found.mod_name, tn.name) {
+      if al = find_alias(tn) {
+        return resolve_alias(al, tn)
+      }
+      if opq = get_opaque_for("", tn.name) {
+        return opq
+      }
+      if found = get_named(tn.name), found.ty_args.size > 0 {
+        return found
+      }
+      if found = get_named(tn.name), found.mod_name != self.scope_mod && found.mod_name.starts_with("std.") && !selected_from(self.scope_mod, found.mod_name, tn.name) {
         fail(tn.loc, std_bare_text(tn.name, found.mod_name))
         return self.t_int
       }
-      return found
-    }
-    if al = find_alias(tn) {
-      return resolve_alias(al, tn)
-    }
-    if opq = get_opaque_for(tn.mod_name, tn.name) {
-      return opq
+      sm = std_owner_of(tn.name, self.scope_mod)
+      if sm.size > 0 && !selected_from(self.scope_mod, sm, tn.name) {
+        fail(tn.loc, std_bare_text(tn.name, sm))
+        return self.t_int
+      }
+    } else {
+      if found = get_named(tn.name) {
+        if found.template {
+          fail(tn.loc, "${tn.name} needs type arguments")
+          return self.t_int
+        }
+        return found
+      }
+      if al = find_alias(tn) {
+        return resolve_alias(al, tn)
+      }
+      if opq = get_opaque_for("", tn.name) {
+        return opq
+      }
+      if found = get_named(tn.name), found.ty_args.size > 0 {
+        return found
+      }
     }
     if tn.mod_name.size == 0 {
       both = opaque_ambiguous(tn.name)
@@ -1151,13 +1218,14 @@ pub class TypeResolver {
       if concrete = get_named_in(self.scope_mod, tn.name), !concrete.is_iface() {
         return nil
       }
+      if _ = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
+        return nil
+      }
       owners = seen_owners(tn.name, self.scope_mod)
       if owners.size == 1 {
         return find_interface_in(owners[0], tn.name)
       }
-      if owners.size > 1 {
-        return nil
-      }
+      return nil
     }
     find_interface(tn.name)
   }
@@ -1288,6 +1356,7 @@ pub class TypeResolver {
       // type arguments are pinned where the instance is made).
       saved_scope = self.scope_mod
       self.scope_mod = ty.mod_name
+      qualify_seen(field.type, ty.mod_name)
       fty = no_hasher(resolve_value(field.type), field.type, "a field")
       self.scope_mod = saved_scope
       if cx = field.count {
@@ -1327,16 +1396,40 @@ pub class TypeResolver {
   // and built-in names are left as they are.
   pub fn pin_type_name(tn: TypeName) {
     if !tn.fn_type && tn.members.size == 0 && !tn.pinned && tn.args.size > 0 {
-      if g = generic_alias_target(tn) {
-        // An alias of a generic: the generic itself, with these arguments.
-        tn.name = g.name
-        tn.mod_name = g.mod_name
+      skip_gen_alias = false
+      if tn.mod_name.size > 0 {
+        if template_in(tn.mod_name, tn.name) {
+          skip_gen_alias = true
+        }
+      } else if self.scope_mod.size > 0 && template_in(self.scope_mod, tn.name) {
+        skip_gen_alias = true
+      }
+      if !skip_gen_alias {
+        if g = generic_alias_target(tn) {
+          // An alias of a generic: the generic itself, with these arguments.
+          tn.name = g.name
+          tn.mod_name = g.mod_name
+        }
       }
     }
     if !tn.fn_type && tn.members.size == 0 && !tn.pinned && tn.args.size == 0 {
-      if al = find_alias(tn) {
-        // An alias is the type it names, wherever the instance is read.
-        expand_alias_name(tn, al)
+      skip_alias = false
+      if tn.mod_name.size == 0 {
+        if _ = self.tparams.get(tn.name) {
+          skip_alias = true
+        } else if self.scope_mod.size > 0 {
+          if _ = get_named_in(self.scope_mod, tn.name) {
+            skip_alias = true
+          }
+        }
+      } else if _ = get_named_in(tn.mod_name, tn.name) {
+        skip_alias = true
+      }
+      if !skip_alias {
+        if al = find_alias(tn) {
+          // An alias is the type it names, wherever the instance is read.
+          expand_alias_name(tn, al)
+        }
       }
     }
     for a in tn.args {
@@ -1354,33 +1447,84 @@ pub class TypeResolver {
     if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 {
       return
     }
-    if template_count(tn.name) > 0 {
-      if tn.mod_name.size == 0 && (template_count(tn.name) > 1 || std_owner_of(tn.name, self.scope_mod).size > 0) {
-        owners = template_owners(tn.name)
-        if owners.size == 1 {
-          tn.mod_name = owners[0]
+    if tn.mod_name.size > 0 {
+      if template_in(tn.mod_name, tn.name) {
+        tn.pinned = true
+        return
+      }
+      if found = get_named_in(tn.mod_name, tn.name) {
+        tn.pinned = true
+        return
+      }
+      if opq = get_opaque_in(tn.mod_name, tn.name) {
+        tn.pinned = true
+        return
+      }
+      return
+    }
+    if self.scope_mod.size > 0 {
+      if template_in(self.scope_mod, tn.name) {
+        tn.mod_name = self.scope_mod
+        tn.pinned = true
+        return
+      }
+      if own = get_named_in(self.scope_mod, tn.name) {
+        if own.is_struct() || own.is_class() || own.is_clayout() || own.is_adt() || (own.is_enum() && own.mod_name.size > 0) {
+          tn.mod_name = own.mod_name
           tn.pinned = true
         }
         return
       }
-      if sdef = find_struct_template(tn.name, tn.mod_name) {
+      if template_count(tn.name) > 0 {
+        owners = template_owners(tn.name)
+        if owners.size == 1 {
+          tn.mod_name = owners[0]
+          tn.pinned = true
+          return
+        }
+        if owners.size > 1 {
+          return
+        }
+      }
+      owners2 = seen_owners(tn.name, self.scope_mod)
+      if owners2.size == 1 {
+        if found = get_named_in(owners2[0], tn.name) {
+          if found.is_struct() || found.is_class() || found.is_clayout() || found.is_adt() || (found.is_enum() && found.mod_name.size > 0) {
+            tn.mod_name = found.mod_name
+            tn.pinned = true
+          }
+          return
+        }
+      }
+      if opq = get_opaque_for("", tn.name) {
+        if opq.mod_name.size > 0 {
+          tn.mod_name = opq.mod_name
+          tn.pinned = true
+        }
+        return
+      }
+      return
+    }
+    if template_count(tn.name) > 0 {
+      if sdef = find_struct_template(tn.name, "") {
         tn.mod_name = sdef.mod_name
         tn.pinned = true
-      } else if cdef = find_class_template(tn.name, tn.mod_name) {
+      } else if cdef = find_class_template(tn.name, "") {
         tn.mod_name = cdef.mod_name
         tn.pinned = true
       }
       return
     }
-    if tn.mod_name.size > 0 {
-      if found = get_named_in(tn.mod_name, tn.name) {
-        tn.pinned = true
-        return
-      }
-    }
     if found = get_named(tn.name) {
       if found.is_struct() || found.is_class() || found.is_clayout() || found.is_adt() || (found.is_enum() && found.mod_name.size > 0) {
         tn.mod_name = found.mod_name
+        tn.pinned = true
+      }
+      return
+    }
+    if opq = get_opaque_for("", tn.name) {
+      if opq.mod_name.size > 0 {
+        tn.mod_name = opq.mod_name
         tn.pinned = true
       }
     }
@@ -1403,7 +1547,8 @@ pub class TypeResolver {
   }
 
   // The alias a written type name names: in the module it qualifies, else
-  // in the module it is resolved in, else the one module that declares it.
+  // in the module it is resolved in, else a pub alias from prelude or an
+  // imported module (or the sole declaration when unscoped).
   pub fn find_alias(tn: TypeName): AliasDef? {
     if self.aliases.size == 0 || tn.fn_type || tn.members.size > 0 || tn.name.size == 0 {
       return nil
@@ -1418,6 +1563,37 @@ pub class TypeResolver {
       if i2 = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
         return self.aliases[i2]
       }
+      if p = self.program {
+        found: AliasDef? = nil
+        hits = 0
+        for info in p.mods {
+          if info.name == self.scope_mod {
+            for imp in info.imports {
+              if imp != self.scope_mod && (!imp.starts_with("std.") || selected_from(self.scope_mod, imp, tn.name)) {
+                if ia = self.alias_ix.get(type_key(imp, tn.name)) {
+                  al = self.aliases[ia]
+                  if al.vis {
+                    found = al
+                    hits += 1
+                  }
+                }
+              }
+            }
+            break
+          }
+        }
+        if hits == 1 {
+          return found
+        }
+        if hits == 0 {
+          for al in self.aliases {
+            if al.name == tn.name && al.vis && (al.mod_name == "prelude" || al.mod_name.starts_with("prelude_")) {
+              return al
+            }
+          }
+        }
+      }
+      return nil
     }
     if i3 = self.alias_ix.get(tn.name), i3 >= 0 {
       return self.aliases[i3]
@@ -1685,7 +1861,7 @@ pub class TypeResolver {
         use.args.push(pa0)
       }
       use.arg_tys = arg_tys
-      use.mod_name = self.scope_mod
+      use.mod_name = mod_name
       self.bound_uses.push(use)
     }
     self.inst_depth += 1
@@ -2021,9 +2197,13 @@ pub fn fill_clayout_fields(resolver: TypeResolver, layout: CLayout, ready: Hash(
     }
     seen[field.name] = 1
     markf = resolver.err_count()
+    saved_scope = resolver.scope_mod
+    resolver.scope_mod = layout.mod_name
+    resolver.qualify_seen(field.type, layout.mod_name)
     resolver.c_scalar_ok = true
     ty = resolver.resolve(field.type)
     resolver.c_scalar_ok = false
+    resolver.scope_mod = saved_scope
     if resolver.new_err_since(markf) {
       return
     }

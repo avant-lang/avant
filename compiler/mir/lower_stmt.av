@@ -55,7 +55,7 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
         }
         lw.at(st.loc)
         lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(v))
-        lw.unpin_all()
+        lw.unpin_all_scoped()
         if lw.open_now() {
           lw.ret_fn()
         }
@@ -129,7 +129,7 @@ pub fn (lw: MirLower) lower_stmt(st: Stmt) {
       return
     }
     lw.at(st.loc)
-    lw.unpin_loop()
+    lw.unpin_loop_scoped()
     if !lw.open_now() {
       return
     }
@@ -304,7 +304,7 @@ pub fn (lw: MirLower) lower_return(st: Stmt) {
     } else if lw.lw_main {
       lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(lw.lw_b.c_i32(0)))
     }
-    lw.unpin_all()
+    lw.unpin_all_scoped()
     if lw.open_now() {
       lw.ret_fn()
     }
@@ -314,7 +314,7 @@ pub fn (lw: MirLower) lower_return(st: Stmt) {
   if lw.lw_main {
     lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(lw.lw_b.c_i32(0)))
   }
-  lw.unpin_all()
+  lw.unpin_all_scoped()
   if lw.open_now() {
     lw.ret_fn()
   }
@@ -371,6 +371,58 @@ pub fn (lw: MirLower) scope_value(v: MOperand, ty: Int, mark: Int): MOperand {
 // this one).
 pub fn (lw: MirLower) run_defer(st: Stmt) {
   lw.lower_stmts(st.body)
+}
+
+// Runs the pin-stack entry at `pin_index`. If it is a `defer` registered
+// outside one or more enclosing switch arms that shadowed outer variables,
+// temporarily restores those outer bindings while lowering the deferred body.
+pub fn (lw: MirLower) unpin_at(pin_index: Int) {
+  h = lw.lw_ffi.pins[pin_index]
+  if lw.lw_bind_saves.size == 0 || !(h <= mir_defer_base() && !mir_is_walk_entry(h)) {
+    lw.unpin(h)
+    return
+  }
+  popped_saves: Array(MirBindSave) = []
+  popped_pins: Array(Int) = []
+  arm_saves: Array(MirBindSave) = []
+  while lw.lw_bind_saves.size > 0 && lw.lw_bind_save_pins[lw.lw_bind_save_pins.size - 1] > pin_index {
+    top = lw.lw_bind_saves.size - 1
+    sv = lw.lw_bind_saves[top]
+    pn = lw.lw_bind_save_pins[top]
+    lw.lw_bind_saves.pop()
+    lw.lw_bind_save_pins.pop()
+    popped_saves.push(sv)
+    popped_pins.push(pn)
+    arm_saves.push(lw.swap_scoped(sv))
+  }
+  lw.unpin(h)
+  k = popped_saves.size - 1
+  while k >= 0 {
+    lw.restore_scoped(arm_saves[k])
+    lw.lw_bind_saves.push(popped_saves[k])
+    lw.lw_bind_save_pins.push(popped_pins[k])
+    k -= 1
+  }
+}
+
+// Unwinds every open pin/defer entry before a function return, restoring
+// outer shadowed switch-arm bindings for any outer `defer`.
+pub fn (lw: MirLower) unpin_all_scoped {
+  i = lw.lw_ffi.pins.size - 1
+  while i >= 0 {
+    lw.unpin_at(i)
+    i -= 1
+  }
+}
+
+// Unwinds pin/defer entries opened inside the innermost loop before `break`
+// or `continue`, restoring outer shadowed switch-arm bindings for any outer `defer`.
+pub fn (lw: MirLower) unpin_loop_scoped {
+  i = lw.lw_ffi.pins.size - 1
+  while i >= 0 && lw.lw_ffi.pin_depth[i] == lw.lw_heads.size {
+    lw.unpin_at(i)
+    i -= 1
+  }
 }
 
 pub fn (lw: MirLower) lower_if(st: Stmt) {

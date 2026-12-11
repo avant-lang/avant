@@ -204,7 +204,7 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
   if c == "first" || c == "last" {
     checker_self.call_verb_template(expr, "__avant_${c}", e)
   } else if c == "unique" {
-    if e.is_integer() || e.is_string() || e.is_bytes() || e.is_bool() || e.is_enum() {
+    if e.is_integer() || e.is_string() || e.is_bool() || e.is_enum() {
       // A key type: one pass with a Set of the values seen.
       checker_self.call_verb_template(expr, "__avant_unique", e)
     } else {
@@ -538,6 +538,10 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
       checker_self.fail(expr.args[0].loc, "Void is not a value; use Ptr(Void) or omit a return type")
       return checker_self.t_int()
     }
+    if acc_ty.is_nil() {
+      checker_self.fail(expr.args[0].loc, "reduce initial value cannot be Nil; give it a typed variable such as init: T? = nil")
+      return checker_self.t_int()
+    }
     if acc_ty.is_opaque() {
       checker_self.fail(expr.args[0].loc, "${acc_ty.show()} is opaque; use Ptr(${acc_ty.show()})")
       return checker_self.t_int()
@@ -573,8 +577,10 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     checker_self.note_for_var(b.params[0], 6)
     checker_self.note_for_var(b.params[1], 6)
     checker_self.loop_depth += 1
+    checker_self.loop_defer_depths.push(checker_self.active_defers.size)
     bt = checker_self.check_walk_value(b, "reduce", acc_ty)
     checker_self.loop_depth -= 1
+    checker_self.loop_defer_depths.pop()
     if !checker_self.has_err() {
       checker_self.note_block_walk_proof(expr, b, array, e)
     }
@@ -618,12 +624,14 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
   checker_self.push_scope()
   checker_self.bind_walk_param(expr, b, array, e)
   checker_self.loop_depth += 1
+  checker_self.loop_defer_depths.push(checker_self.active_defers.size)
   want = checker_self.t_bool()
   if c == "min_by" || c == "max_by" || c == "map" || c == "flat_map" {
     want = checker_self.inline_result(b)
   }
   bt = checker_self.check_walk_value(b, c, want)
   checker_self.loop_depth -= 1
+  checker_self.loop_defer_depths.pop()
   if !checker_self.has_err() {
     checker_self.note_block_walk_proof(expr, b, array, e)
   }
@@ -731,8 +739,10 @@ pub fn (checker_self: Checker) check_hash_delete_if(expr: Expr, hash: Ty, is_set
       }
     }
     checker_self.loop_depth += 1
+    checker_self.loop_defer_depths.push(checker_self.active_defers.size)
     bt = checker_self.check_walk_value(b, "delete_if", checker_self.t_bool())
     checker_self.loop_depth -= 1
+    checker_self.loop_defer_depths.pop()
     checker_self.pop_scope()
     checker_self.end_for_vars(saved_for)
     if !checker_self.has_err() && !bt.is_bool() {

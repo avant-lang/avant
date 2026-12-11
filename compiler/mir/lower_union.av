@@ -72,7 +72,7 @@ pub fn (lw: MirLower) coerce(o: MOperand, got: Ty, want: Ty, loc: Location): MOp
     lw.at(loc)
     return lw.tmp(pw2, lw.lw_b.rv_cast(o, pw2))
   }
-  if !want.is_union() || got.same_as(want) || lw.failed() {
+  if !want.is_union() || (got.same_as(want) && got.rec == want.rec) || lw.failed() {
     return o
   }
   b = lw.lw_b
@@ -500,8 +500,17 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
       v = lw.unwrap(src, uty, mt, arm.loc)
       lw.bind_scoped(arm.labels[0].bind, mt, lw.ty_at(mt, arm.loc, "a binding"), v, arm.loc, save)
     }
+    saved = save.var_keys.size > 0 || save.box_keys.size > 0 || save.cap_idx.size > 0
+    if saved {
+      lw.lw_bind_saves.push(save)
+      lw.lw_bind_save_pins.push(lw.lw_ffi.pins.size)
+    }
     lw.lower_arm(arm.body, dest, e)
     lw.goto_if_open(join, arm.loc)
+    if saved {
+      lw.lw_bind_saves.pop()
+      lw.lw_bind_save_pins.pop()
+    }
     lw.restore_scoped(save)
     lw.lw_cl.box_ready = ready
   }
@@ -680,8 +689,17 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
         }
       }
     }
+    saved = save.var_keys.size > 0 || save.box_keys.size > 0 || save.cap_idx.size > 0
+    if saved {
+      lw.lw_bind_saves.push(save)
+      lw.lw_bind_save_pins.push(lw.lw_ffi.pins.size)
+    }
     lw.lower_arm(arm.body, dest, e)
     lw.goto_if_open(join, arm.loc)
+    if saved {
+      lw.lw_bind_saves.pop()
+      lw.lw_bind_save_pins.pop()
+    }
     lw.restore_scoped(save)
     lw.lw_cl.box_ready = ready
   }
@@ -765,7 +783,7 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
       b.at(join)
       return b.c_i32(0)
     }
-    if result.same_as(uty) {
+    if result.same_as(uty) && result.rec == uty.rec {
       b.assign(b.pl(d), b.rv_use(b.copy_local(src)))
     } else {
       success = ty_without_nil(uty)
@@ -894,7 +912,7 @@ pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
       want = lw.lw_lam_tys[top]
       slot = lw.lw_lam_slots[top]
       if slot >= 0 {
-        if want.same_as(uty) {
+        if want.same_as(uty) && want.rec == uty.rec {
           b.assign(b.pl(slot), b.rv_use(b.copy_local(src)))
         } else if fails.size == 1 {
           fv0 = lw.coerce(lw.unwrap(src, uty, fails[0], e.loc), fails[0], want, e.loc)
@@ -905,7 +923,7 @@ pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
       }
       i = lw.lw_ffi.pins.size - 1
       while i >= lw.lw_lam_pins[top] {
-        lw.unpin(lw.lw_ffi.pins[i])
+        lw.unpin_at(i)
         i -= 1
       }
       if lw.open_now() {
@@ -915,7 +933,7 @@ pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
       return lw.unwrap(src, uty, success, e.loc)
     }
     if ret = lw.lw_ret_ty {
-      if ret.same_as(uty) {
+      if ret.same_as(uty) && ret.rec == uty.rec {
         b.assign(b.pl(0), b.rv_use(b.copy_local(src)))
       } else if fails.size == 1 {
         fv = lw.coerce(lw.unwrap(src, uty, fails[0], e.loc), fails[0], ret, e.loc)
@@ -923,7 +941,7 @@ pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
       } else {
         b.assign(b.pl(0), b.rv_use(lw.retag(b.copy_local(src), uty, ret, e.loc)))
       }
-      lw.unpin_all()
+      lw.unpin_all_scoped()
       if lw.open_now() {
         b.ret()
       }
@@ -1140,7 +1158,7 @@ pub fn (lw: MirLower) lower_branch_in(body: Array(Stmt), mode: Int, dest: Int, w
             }
             lw.at(st.loc)
             b.assign(b.pl(0), b.rv_use(v))
-            lw.unpin_all()
+            lw.unpin_all_scoped()
             if lw.open_now() {
               lw.ret_fn()
             }

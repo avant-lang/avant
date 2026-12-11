@@ -368,6 +368,9 @@ pub class Ty {
       return self.name == other.name
     }
     if k == tyk_union {
+      if self.rec != other.rec {
+        return false
+      }
       if self.rec && other.rec {
         return self.name == other.name && self.mod_name == other.mod_name
       }
@@ -1511,7 +1514,9 @@ pub fn ty_union_build(types: Array(Ty)): Ty {
 }
 
 // The recursive aliases t holds in its parts (an Array's element, a
-// Hash's key or value, a union's member), each once; not looking into one.
+// Hash's key or value, a union's member, a function type's parameter or
+// return type, a JoinHandle or Ptr inner type, or a generic's type
+// arguments), each once; not looking into one.
 pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
   if t.rec {
     for o in out {
@@ -1522,7 +1527,7 @@ pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
     out.push(t)
     return
   }
-  if t.is_array() || t.is_carray() || t.is_hash() || t.is_union() {
+  if t.is_array() || t.is_carray() || t.is_hash() || t.is_union() || t.is_fn() || t.is_join() || t.is_ptr() {
     if i = t.inner {
       ty_rec_parts(i, out)
     }
@@ -1535,6 +1540,9 @@ pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
     for m in t.members {
       ty_rec_parts(m, out)
     }
+  }
+  for a in t.ty_args {
+    ty_rec_parts(a, out)
   }
 }
 

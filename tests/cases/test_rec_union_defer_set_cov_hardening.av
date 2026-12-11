@@ -1,0 +1,422 @@
+// Regression tests covering recursive union layout retagging across coercions,
+// nil-coalesce, and try returns; pipe-block loop defer rescanning and parallel
+// block defer isolation; switch-arm shadowing hygiene across outer defers on
+// early exits; coverage runtime teardown with unwritable hit files and detached
+// workers; Array(Bytes).unique, untyped nil reduce/spawn rejection; tail if
+// panic shadowing and struct method panic shadowing; Set.values typing, Set vs
+// Hash overload resolution, enum index-assign and custom equals methods; and
+// avant-bind rejection of compiler-reserved identifier prefixes.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Passing recursive nilable union aliases (type J = Array(J)? and
+  // type Tree = Nil | Array(Box(Tree))) to parameters typed as their
+  // non-recursive expansions must retag cleanly for both nil and non-nil
+  // values.
+  t.test("recursive-union-coerce-non-rec-param", () {
+    p = "${dir}/rec_union_coerce_param.av"
+    _ = fs.write(p, "struct Box(T) {\n  pub v: T\n}\n\ntype J = Array(J)?\ntype Tree = Nil | Array(Box(Tree))\n\nfn take_j(x: Array(J)?): Bool {\n  x.is_some()\n}\n\nfn take_tree(x: Array(Box(Tree))?): Bool {\n  x.is_some()\n}\n\nfn main {\n  a: J = nil\n  inner: Array(J) = []\n  b: J = [nil, inner]\n  t0: Tree = nil\n  leaf: Box(Tree) = Box(Tree) { v: nil }\n  t1: Tree = [leaf]\n  puts(\"\${take_j(a)},\${take_j(b)},\${take_tree(t0)},\${take_tree(t1)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "recursive union coerce to non-recursive union param compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "false,true,false,true", "nil and non-nil recursive union values preserve union tag across coercion")
+    } else _ {
+      t.fail("failed to run rec_union_coerce_param")
+    }
+    nil
+  })
+
+  // 1b. Recursive union Tree = Nil | Array(Box(Tree)) with nil-coalesce,
+  // try (?) inside an inlined lambda, and try (?) in a function returning the
+  // non-recursive union Array(Box(Tree))? must retag cleanly.
+  t.test("recursive-union-coalesce-and-try-retag", () {
+    p = "${dir}/rec_union_coalesce_try.av"
+    _ = fs.write(p, "struct Box(T) {\n  pub v: T\n}\n\ntype Tree = Nil | Array(Box(Tree))\n\nfn coal(x: Tree, fallback: Array(Box(Tree))): Array(Box(Tree))? {\n  x ?? fallback\n}\n\nfn coal_nil(x: Tree): Array(Box(Tree))? {\n  x ?? nil\n}\n\nfn try_fn(x: Tree): Array(Box(Tree))? {\n  a = x?\n  a\n}\n\nfn try_in_lambda(x: Tree): Array(Box(Tree))? {\n  ys = [1].map((n): Array(Box(Tree))? {\n    _ = n\n    a = x?\n    a\n  })\n  ys[0]\n}\n\nfn count(opt: Array(Box(Tree))?): Int {\n  switch opt {\n    case xs: Array(Box(Tree)) { xs.size }\n    else { -1 }\n  }\n}\n\nfn main {\n  empty: Tree = nil\n  leaf: Box(Tree) = Box(Tree) { v: nil }\n  node: Tree = [leaf]\n  fb: Array(Box(Tree)) = [leaf, leaf]\n  c1 = count(coal(empty, fb))\n  c2 = count(coal(node, fb))\n  n1 = count(coal_nil(empty))\n  n2 = count(coal_nil(node))\n  f1 = count(try_fn(empty))\n  f2 = count(try_fn(node))\n  m1 = count(try_in_lambda(empty))\n  m2 = count(try_in_lambda(node))\n  puts(\"\${c1},\${c2},\${n1},\${n2},\${f1},\${f2},\${m1},\${m2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "recursive Tree coalesce and try forms compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,1,-1,1,-1,1,-1,1", "coalesce, function try, and inlined-lambda try all produce expected counts")
+    } else _ {
+      t.fail("failed to run rec_union_coalesce_try")
+    }
+    nil
+  })
+
+  // 2a. Deferred mutation of a variable captured by a pending spawn inside an
+  // Array.each block must be rejected when an early break or return skips
+  // h.join().
+  t.test("defer-pending-spawn-pipe-array-each-break-rejected", () {
+    p = "${dir}/defer_spawn_pipe_array_break.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  [10, 20].each (n) {\n    defer {\n      xs.push(99)\n    }\n    h = spawn {\n      xs[0]\n    }\n    if n == 10 {\n      break\n    }\n    _ = h.join()\n  }\n}\n")
+    out_p = "${dir}/defer_spawn_pipe_array_break.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation on Array.each break before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler rejects Array.each break cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_pipe_array_break")
+    }
+
+    p_ret = "${dir}/defer_spawn_pipe_array_return.av"
+    _ = fs.write(p_ret, "fn main {\n  xs = [1, 2, 3]\n  [10, 20].each (n) {\n    defer {\n      xs.push(99)\n    }\n    h = spawn {\n      xs[0]\n    }\n    if n == 10 {\n      return\n    }\n    _ = h.join()\n  }\n}\n")
+    out_ret = "${dir}/defer_spawn_pipe_array_return.bin"
+    if res = process.output(compiler, ["compile", p_ret, out_ret]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation on Array.each return before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs"), "diagnostic reports cannot mutate xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_pipe_array_return")
+    }
+    nil
+  })
+
+  // 2b. Deferred mutation of a variable captured by a pending spawn inside an
+  // Array.each block must be rejected when an early continue skips h.join().
+  t.test("defer-pending-spawn-pipe-array-each-continue-rejected", () {
+    p = "${dir}/defer_spawn_pipe_array_continue.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  [10, 20].each (n) {\n    defer {\n      xs.push(99)\n    }\n    h = spawn {\n      xs[0]\n    }\n    if n == 10 {\n      continue\n    }\n    _ = h.join()\n  }\n}\n")
+    out_p = "${dir}/defer_spawn_pipe_array_continue.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation on Array.each continue before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler rejects Array.each continue cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_pipe_array_continue")
+    }
+    nil
+  })
+
+  // 2c. Deferred mutation of a variable captured by a pending spawn inside a
+  // Hash.each block must be rejected when an early break skips h.join().
+  t.test("defer-pending-spawn-pipe-hash-each-break-rejected", () {
+    p = "${dir}/defer_spawn_pipe_hash_break.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  m = [\"a\": 1, \"b\": 2]\n  m.each (k, v) {\n    _ = k\n    defer {\n      xs.push(99)\n    }\n    h = spawn {\n      xs[0]\n    }\n    if v == 1 {\n      break\n    }\n    _ = h.join()\n  }\n}\n")
+    out_p = "${dir}/defer_spawn_pipe_hash_break.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation on Hash.each break before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler rejects Hash.each break cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_pipe_hash_break")
+    }
+    nil
+  })
+
+  // 2d. Deferred mutation of a variable captured by a pending spawn inside a
+  // Set.each block must be rejected when an early break skips h.join().
+  t.test("defer-pending-spawn-pipe-set-each-break-rejected", () {
+    p = "${dir}/defer_spawn_pipe_set_break.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  s = Set(Int).new()\n  s.add(10)\n  s.add(20)\n  s.each (n) {\n    defer {\n      xs.push(99)\n    }\n    h = spawn {\n      xs[0]\n    }\n    if n == 10 {\n      break\n    }\n    _ = h.join()\n  }\n}\n")
+    out_p = "${dir}/defer_spawn_pipe_set_break.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation on Set.each break before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler rejects Set.each break cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_pipe_set_break")
+    }
+    nil
+  })
+
+  // 2e. An outer defer must not leak into a .parallel block that uses ? while
+  // a spawn reading the deferred-mutated buffer is joined before the outer
+  // function exits.
+  t.test("parallel-block-try-outer-defer-isolation", () {
+    p = "${dir}/parallel_outer_defer_isolation.av"
+    _ = fs.write(p, "class E: Error {\n  pub message: String = \"\"\n}\n\nfn maybe_fail(b: Bool): Int | E {\n  if b {\n    return E.new()\n  }\n  7\n}\n\nfn work(fail_now: Bool): Int | E {\n  buf = [42]\n  defer {\n    buf.push(3)\n  }\n  h = spawn {\n    buf[0]\n  }\n  out = [1, 2].parallel((n): Int | E {\n    v = maybe_fail(fail_now && n == 1)?\n    v + n\n  })\n  r = h.join() ?? 0\n  r + (out[0] ?? 0) + (out[1] ?? 0)\n}\n\nfn main {\n  r1 = if v = work(false) { v } else _ { -1 }\n  r2 = if v = work(true) { v } else _ { -2 }\n  puts(\"\${r1},\${r2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "parallel block with ? and outer defer compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "59,51", "parallel block succeeds cleanly and propagates per-element error without spurious defer conflict")
+    } else _ {
+      t.fail("failed to run parallel_outer_defer_isolation")
+    }
+    nil
+  })
+
+  // 3a. Outer defer must observe the outer binding x (10) rather than a
+  // switch-arm shadowing binding when returning early from the arm.
+  t.test("switch-shadow-outer-defer-early-return", () {
+    p = "${dir}/switch_shadow_defer_return.av"
+    _ = fs.write(p, "fn f(v: Int?, log: Array(String)): Int {\n  x = 10\n  defer {\n    log.push(\"defer:\${x}\")\n  }\n  switch v {\n    case x: Int {\n      x = x + 1\n      return x\n    }\n    else { 0 }\n  }\n}\n\nfn main {\n  log: Array(String) = []\n  r = f(77, log)\n  puts(\"\${r},\${log[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "switch shadow + outer defer early return compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "78,defer:10", "outer defer sees outer x == 10, not shadowed 78")
+    } else _ {
+      t.fail("failed to run switch_shadow_defer_return")
+    }
+    nil
+  })
+
+  // 3b. Outer loop-scoped defer must observe outer x (10) on early break from
+  // a switch arm that shadows x.
+  t.test("switch-shadow-outer-defer-loop-break", () {
+    p = "${dir}/switch_shadow_defer_break.av"
+    _ = fs.write(p, "fn f(v: Int?, log: Array(String)): Int {\n  out = 0\n  while true {\n    x = 10\n    defer {\n      log.push(\"defer:\${x}\")\n    }\n    switch v {\n      case x: Int {\n        x = x + 1\n        out = x\n        break\n      }\n      else { break }\n    }\n  }\n  out\n}\n\nfn main {\n  log: Array(String) = []\n  r = f(77, log)\n  puts(\"\${r},\${log[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "switch shadow + outer defer loop break compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "78,defer:10", "outer defer on break sees outer x == 10, not shadowed 78")
+    } else _ {
+      t.fail("failed to run switch_shadow_defer_break")
+    }
+    nil
+  })
+
+  // 3c. Outer defer must observe outer x (10) on early ? function return from
+  // a switch arm that shadows x.
+  t.test("switch-shadow-outer-defer-try-return", () {
+    p = "${dir}/switch_shadow_defer_try.av"
+    _ = fs.write(p, "class E: Error {\n  pub message: String = \"\"\n}\n\nfn fail_err: Int | E {\n  E.new()\n}\n\nfn f(v: Int?, log: Array(String)): Int | E {\n  x = 10\n  defer {\n    log.push(\"defer:\${x}\")\n  }\n  switch v {\n    case x: Int {\n      x = x + 1\n      _ = fail_err()?\n      x\n    }\n    else { 0 }\n  }\n}\n\nfn main {\n  log: Array(String) = []\n  r = if v = f(77, log) { v } else _ { -1 }\n  puts(\"\${r},\${log[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "switch shadow + outer defer try return compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "-1,defer:10", "outer defer on ? sees outer x == 10, not shadowed 78")
+    } else _ {
+      t.fail("failed to run switch_shadow_defer_try")
+    }
+    nil
+  })
+
+  // 3d. Outer defer inside Mutex.with must observe outer x (10) when ? exits
+  // the inlined Mutex.with lambda from inside a switch arm that shadows x.
+  t.test("switch-shadow-outer-defer-try-in-mutex-with", () {
+    p = "${dir}/switch_shadow_defer_mutex_try.av"
+    _ = fs.write(p, "import std.sync\n\nclass E: Error {\n  pub message: String = \"\"\n}\n\nfn fail_err: Int | E {\n  E.new()\n}\n\nfn f(v: Int?, log: Array(String)): Int | E {\n  m = sync.Mutex(Int).new(0)\n  m.with (g): Int | E {\n    _ = g\n    x = 10\n    defer {\n      log.push(\"defer:\${x}\")\n    }\n    switch v {\n      case x: Int {\n        x = x + 1\n        _ = fail_err()?\n        x\n      }\n      else { 0 }\n    }\n  }\n}\n\nfn main {\n  log: Array(String) = []\n  r = if v = f(77, log) { v } else _ { -1 }\n  puts(\"\${r},\${log[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "switch shadow + outer defer try in Mutex.with compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "-1,defer:10", "defer inside Mutex.with on ? sees outer x == 10, not shadowed 78")
+    } else _ {
+      t.fail("failed to run switch_shadow_defer_mutex_try")
+    }
+    nil
+  })
+
+  // 3e. Outer defer inside an inlined lambda ([1].each((it) { ... })) must
+  // observe outer x (10) when returning from inside a switch arm shadowing x.
+  t.test("switch-shadow-outer-defer-inline-lambda-return", () {
+    p = "${dir}/switch_shadow_defer_inline_lam.av"
+    _ = fs.write(p, "fn f(v: Int?, log: Array(String)) {\n  [1].each((it) {\n    _ = it\n    x = 10\n    defer {\n      log.push(\"defer:\${x}\")\n    }\n    switch v {\n      case x: Int {\n        x = x + 1\n        return\n      }\n      else {}\n    }\n  })\n}\n\nfn main {\n  log: Array(String) = []\n  f(77, log)\n  puts(log[0])\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "switch shadow + outer defer inline lambda return compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "defer:10", "defer inside inlined lambda sees outer x == 10, not shadowed 78")
+    } else _ {
+      t.fail("failed to run switch_shadow_defer_inline_lam")
+    }
+    nil
+  })
+
+  // 4. Coverage runtime teardown with an unwritable .covmap.hits path (forcing
+  // calloc fallback) and a detached worker thread still executing instrumented
+  // code must exit 0 cleanly without SIGSEGV.
+  t.test("coverage-unwritable-hits-detached-spawn-exits-cleanly", () {
+    p = "${dir}/cov_detached_unwritable.av"
+    bin_p = "${dir}/cov_detached_unwritable.bin"
+    hits_dir = "${bin_p}.covmap.hits"
+    _ = fs.write(p, "fn spin: Int {\n  i = 0\n  while i < 2000000 {\n    i = i + 1\n  }\n  i\n}\n\nfn main {\n  _ = spawn {\n    _ = spin()\n  }\n  puts(\"done\")\n}\n")
+    if cres = process.output("/usr/bin/env", ["AVANT_COVERAGE=1", compiler, "compile", p, bin_p]) {
+      t.check_eq(cres.status, 0, "coverage compile succeeds: ${cres.stderr}")
+      _ = fs.make_dir(hits_dir)
+      if rres = process.output(bin_p, []) {
+        t.check_eq(rres.status, 0, "coverage binary exits 0 cleanly with unwritable .covmap.hits and detached spawn: ${rres.stderr}")
+        t.check(rres.stdout.contains("done"), "coverage binary printed main output before exit")
+      } else _ {
+        t.fail("failed to run coverage binary")
+      }
+    } else _ {
+      t.fail("failed to compile cov_detached_unwritable")
+    }
+    nil
+  })
+
+  // 5a. Array(Bytes).unique() compiles and deduplicates equal byte slices.
+  t.test("array-bytes-unique", () {
+    p = "${dir}/array_bytes_unique.av"
+    _ = fs.write(p, "fn main {\n  u = [\"a\".bytes, \"b\".bytes, \"a\".bytes].unique()\n  puts(u.size)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Array(Bytes).unique() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2", "Array(Bytes).unique() deduplicates to size 2")
+    } else _ {
+      t.fail("failed to run array_bytes_unique")
+    }
+    nil
+  })
+
+  // 5b. Array.reduce with an untyped nil initial value must be rejected cleanly
+  // by the type checker rather than failing during MIR lowering.
+  t.test("array-reduce-nil-init-checker-rejected", () {
+    p = "${dir}/reduce_nil_init.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  _ = xs.reduce(nil, (acc, x) {\n    _ = acc\n    _ = x\n    nil\n  })\n}\n")
+    out_p = "${dir}/reduce_nil_init.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "reduce(nil, ...) must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error") && !res.stderr.contains("a Nil value"), "checker rejects reduce(nil, ...) without MIR failure: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile reduce_nil_init")
+    }
+    nil
+  })
+
+  // 5c. spawn { nil } must be rejected cleanly by the type checker rather than
+  // failing during MIR or LLVM lowering.
+  t.test("spawn-nil-body-checker-rejected", () {
+    p = "${dir}/spawn_nil_body.av"
+    _ = fs.write(p, "fn main {\n  h = spawn {\n    nil\n  }\n  _ = h.join()\n}\n")
+    out_p = "${dir}/spawn_nil_body.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "spawn { nil } must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("L0001") && !res.stderr.contains("internal error"), "checker rejects spawn { nil } directly without backend failure: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile spawn_nil_body")
+    }
+    nil
+  })
+
+  // 6a. Tail if-binding named panic shadowing builtin panic must not be
+  // treated as diverging and returns its call result.
+  t.test("tail-if-binding-panic-shadow", () {
+    p = "${dir}/tail_if_panic_shadow.av"
+    _ = fs.write(p, "fn f(opt: (fn(String): Int)?): Int {\n  if panic = opt {\n    panic(\"hi\")\n  } else {\n    return 0\n  }\n}\n\nfn main {\n  g = (s: String): Int {\n    s.size\n  }\n  puts(\"\${f(g)},\${f(nil)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "tail if-binding panic shadow compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,0", "if panic = opt returns 2 when present and 0 when nil")
+    } else _ {
+      t.fail("failed to run tail_if_panic_shadow")
+    }
+    nil
+  })
+
+  // 6b. Struct method named panic: explicit self.panic in ?? fallback compiles
+  // and returns 2, while bare panic("hi") is rejected cleanly as ambiguous
+  // with the builtin rather than treated as diverging.
+  t.test("struct-self-panic-method-nil-coalesce", () {
+    p_ok = "${dir}/struct_self_panic_method_ok.av"
+    _ = fs.write(p_ok, "struct S {\n  fn panic(s: String): Int {\n    s.size\n  }\n\n  fn f(opt: Int?): Int {\n    opt ?? self.panic(\"hi\")\n  }\n}\n\nfn main {\n  s = S {}\n  puts(\"\${s.f(nil)},\${s.f(9)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "struct self.panic method in ?? fallback compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,9", "opt ?? self.panic(\"hi\") returns 2 on nil and 9 on 9")
+    } else _ {
+      t.fail("failed to run struct_self_panic_method_ok")
+    }
+
+    p_bare = "${dir}/struct_bare_panic_method.av"
+    out_bare = "${dir}/struct_bare_panic_method.bin"
+    _ = fs.write(p_bare, "struct S {\n  fn panic(s: String): Int {\n    s.size\n  }\n\n  fn f(opt: Int?): Int {\n    opt ?? panic(\"hi\")\n  }\n}\n\nfn main {\n  s = S {}\n  puts(s.f(nil))\n}\n")
+    if res = process.output(compiler, ["compile", p_bare, out_bare]) {
+      t.check(res.status > 0 && res.status < 128, "bare panic(\"hi\") in struct with panic method is rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("is both a method of S and a function"), "diagnostic names method/function ambiguity: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile struct_bare_panic_method")
+    }
+    nil
+  })
+
+  // 7a. Set(String).values() must have type Array(String), not Array(Bool),
+  // and even bare s.values must not cascade a spurious Bool element type.
+  t.test("set-values-returns-element-array", () {
+    p = "${dir}/set_values_element_type.av"
+    _ = fs.write(p, "fn main {\n  s = Set(String).new()\n  s.add(\"hello\")\n  xs: Array(String) = s.values()\n  puts(\"\${xs.size}:\${xs[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Set(String).values() typed as Array(String) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1:hello", "Set(String).values() contains the String element hello")
+    } else _ {
+      t.fail("failed to run set_values_element_type")
+    }
+
+    p_bare = "${dir}/set_values_bare_type.av"
+    out_bare = "${dir}/set_values_bare_type.bin"
+    _ = fs.write(p_bare, "fn main {\n  s = Set(String).new()\n  s.add(\"hello\")\n  xs = s.values\n  puts(xs[0] + \"!\")\n}\n")
+    if res = process.output(compiler, ["compile", p_bare, out_bare]) {
+      t.check(res.status > 0 && res.status < 128, "bare s.values prompts for parentheses (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("got Bool"), "bare s.values does not infer Array(Bool): ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile set_values_bare_type")
+    }
+    nil
+  })
+
+  // 7b. Overloaded functions taking Set(String) vs Hash(String, Bool) must
+  // resolve a hash literal ["a": true] unambiguously to the Hash overload,
+  // including when paired with an untyped lambda parameter.
+  t.test("set-vs-hash-overload-resolution", () {
+    p = "${dir}/set_vs_hash_overload.av"
+    _ = fs.write(p, "fn f(s: Set(String)): Int {\n  _ = s\n  1\n}\n\nfn f(h: Hash(String, Bool)): Int {\n  _ = h\n  2\n}\n\nfn g(s: Set(String), cb: fn(Int): Int): Int {\n  _ = s\n  cb(1)\n}\n\nfn g(h: Hash(String, Bool), cb: fn(String): Int): Int {\n  _ = h\n  cb(\"ok\")\n}\n\nfn main {\n  r1 = f([\"a\": true])\n  r2 = g([\"a\": true], (x) {\n    x.size\n  })\n  puts(\"\${r1},\${r2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Set vs Hash overload resolution compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,2", "hash literal [\"a\": true] selects Hash(String, Bool) overload in both direct and lambda-paired calls")
+    } else _ {
+      t.fail("failed to run set_vs_hash_overload")
+    }
+    nil
+  })
+
+  // 7c. Enum with custom [] and []= operators compiles and runs index
+  // assignment cleanly.
+  t.test("enum-index-assign-operator", () {
+    p = "${dir}/enum_index_assign.av"
+    _ = fs.write(p, "enum Grid {\n  a\n  b\n\n  fn [](i: Int): Int {\n    i\n  }\n\n  fn []=(i: Int, v: Int) {\n    puts(\"\${i}=\${v}\")\n  }\n}\n\nfn main {\n  g = Grid.a\n  g[0] = 42\n  puts(g[3])\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "enum []= operator compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0=42\n3", "enum []= and [] invoke custom methods")
+    } else _ {
+      t.fail("failed to run enum_index_assign")
+    }
+    nil
+  })
+
+  // 7d. Enum with custom equals and hash methods invokes the user-defined
+  // equals method rather than failing or bypassing it.
+  t.test("enum-custom-equals-method", () {
+    p = "${dir}/enum_custom_equals.av"
+    _ = fs.write(p, "enum Color {\n  red\n  blue\n\n  fn equals(other: Color): Bool {\n    _ = other\n    true\n  }\n\n  fn hash(h: Hasher) {\n    h.add(0)\n  }\n}\n\nfn main {\n  puts(Color.red.equals(Color.blue))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "enum custom equals compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true", "Color.red.equals(Color.blue) invokes custom equals and returns true")
+    } else _ {
+      t.fail("failed to run enum_custom_equals")
+    }
+    nil
+  })
+
+  // 8. avant-bind rejects compiler-reserved __avant_* and __consts names for
+  // library names, C function names, and C record names.
+  t.test("bind-reserved-lib-and-symbol-names-rejected", () {
+    if !fs.exists("runtime/build/avant-bind") {
+      return nil
+    }
+    ok_h = "${dir}/bind_ok.h"
+    _ = fs.write(ok_h, "int ok_fn(int x);\n")
+
+    if r1 = process.output(compiler, ["bind", "--lib", "__avant_foo", ok_h]) {
+      t.check(r1.status > 0 && r1.status < 128, "avant bind --lib __avant_foo must be rejected (status=${r1.status})")
+      t.check(r1.stderr.contains("is not an Avant identifier"), "diagnostic rejects __avant_foo lib name: ${r1.stderr}")
+    } else _ {
+      t.fail("failed to run avant bind --lib __avant_foo")
+    }
+
+    if r2 = process.output(compiler, ["bind", "--lib", "__consts", ok_h]) {
+      t.check(r2.status > 0 && r2.status < 128, "avant bind --lib __consts must be rejected (status=${r2.status})")
+      t.check(r2.stderr.contains("is not an Avant identifier"), "diagnostic rejects __consts lib name: ${r2.stderr}")
+    } else _ {
+      t.fail("failed to run avant bind --lib __consts")
+    }
+
+    fn_h = "${dir}/bind_reserved_fn.h"
+    _ = fs.write(fn_h, "void __avant_init(void);\n")
+    if r3 = process.output(compiler, ["bind", "--lib", "myhdr", fn_h]) {
+      t.check(r3.status > 0 && r3.status < 128, "header with __avant_init function must be rejected (status=${r3.status})")
+      t.check(r3.stderr.contains("C function name is not a valid Avant identifier"), "diagnostic rejects __avant_init function: ${r3.stderr}")
+    } else _ {
+      t.fail("failed to run avant bind on reserved function header")
+    }
+
+    rec_h = "${dir}/bind_reserved_rec.h"
+    _ = fs.write(rec_h, "typedef struct __avant_ctx A;\ntypedef struct __avant_ctx B;\nvoid f(struct __avant_ctx *p);\n")
+    if r4 = process.output(compiler, ["bind", "--lib", "myhdr", rec_h]) {
+      t.check(r4.status > 0 && r4.status < 128, "header with struct __avant_ctx must be rejected (status=${r4.status})")
+      t.check(r4.stderr.contains("C record name is not a valid Avant identifier"), "diagnostic rejects struct __avant_ctx record: ${r4.stderr}")
+    } else _ {
+      t.fail("failed to run avant bind on reserved record header")
+    }
+    nil
+  })
+
+  t.finish()
+}

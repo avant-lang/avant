@@ -313,7 +313,7 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
   }
   if arg.kind == ex_hash_lit && got.is_hash() {
     wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
-    if wt.is_hash() && !type.ty_has_var(wt) {
+    if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
       if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
         if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
           return true
@@ -1003,6 +1003,12 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     saved_target = checker_self.inline_target
     checker_self.inline_what = ""
     checker_self.inline_target = nil
+    saved_defers = checker_self.active_defers
+    saved_defer_scope = checker_self.active_defer_scope
+    saved_loop_defers = checker_self.loop_defer_depths
+    checker_self.active_defers = []
+    checker_self.active_defer_scope = []
+    checker_self.loop_defer_depths = []
     saved_infer = checker_self.lambda_infer
     if ret.is_var() {
       checker_self.try_in = "a lambda whose result type is inferred"
@@ -1075,6 +1081,9 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     }
     checker_self.lambda_writes(written)
     checker_self.lambda_infer = saved_infer
+    checker_self.active_defers = saved_defers
+    checker_self.active_defer_scope = saved_defer_scope
+    checker_self.loop_defer_depths = saved_loop_defers
     checker_self.inline_what = saved_what
     checker_self.inline_target = saved_target
     checker_self.return_type = saved_ret
@@ -1100,6 +1109,9 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       checker_self.fail(expr.loc, hasher_held_text("a function's result"))
       result_ret = checker_self.t_void()
     }
+    // Standalone Nil is a valid lambda return type (for example
+    // std.testing.test takes body: fn(): Nil), so result_ret.is_nil()
+    // is intentionally permitted here.
     ps: Array(Ty) = []
     ps.concat(want.members)
     out = ty_fn(ps, result_ret)
@@ -1212,7 +1224,11 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
       return false
     }
     applied = subst_type_name(b.iface, fnn.type_params, arg_tns)
-    if !checker_self.use_impl(subst[idx], applied, loc) {
+    saved_mod = checker_self.current_module
+    checker_self.current_module = fnn.mod_name
+    ok = checker_self.use_impl(subst[idx], applied, loc)
+    checker_self.current_module = saved_mod
+    if !ok {
       return false
     }
   }
@@ -1901,6 +1917,9 @@ pub class InlineSave {
   pub infer: Bool = false
   pub what: String = ""
   pub target: Block? = nil
+  pub defers: Array(Stmt) = []
+  pub defer_scope: Array(String) = []
+  pub loop_defers: Array(Int) = []
 
   fn initialize(self.ret) {
   }
@@ -1924,6 +1943,9 @@ pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): In
   s.infer = checker_self.lambda_infer
   s.what = checker_self.inline_what
   s.target = checker_self.inline_target
+  s.defers = checker_self.active_defers
+  s.defer_scope = checker_self.active_defer_scope
+  s.loop_defers = checker_self.loop_defer_depths
   checker_self.return_type = res
   checker_self.loop_depth = 0
   checker_self.try_in = "a lambda given to ${what}"
@@ -1932,6 +1954,9 @@ pub fn (checker_self: Checker) inline_enter(b: Block, what: String, res: Ty): In
   checker_self.lambda_infer = false
   checker_self.inline_what = what
   checker_self.inline_target = b
+  checker_self.active_defers = []
+  checker_self.active_defer_scope = []
+  checker_self.loop_defer_depths = []
   s
 }
 
@@ -1944,6 +1969,9 @@ pub fn (checker_self: Checker) inline_leave(s: InlineSave) {
   checker_self.lambda_infer = s.infer
   checker_self.inline_what = s.what
   checker_self.inline_target = s.target
+  checker_self.active_defers = s.defers
+  checker_self.active_defer_scope = s.defer_scope
+  checker_self.loop_defer_depths = s.loop_defers
 }
 
 // Whether the builtin a lambda is given to walks elements, so the way

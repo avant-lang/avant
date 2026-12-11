@@ -577,6 +577,41 @@ pub fn (lw: MirLower) restore_scoped(save: MirBindSave) {
   }
 }
 
+// Restores `save` and returns a MirBindSave holding the bindings that were
+// active before the restore, so a caller can reinstate them afterwards.
+pub fn (lw: MirLower) swap_scoped(save: MirBindSave): MirBindSave {
+  cur = MirBindSave.new()
+  i = save.var_keys.size - 1
+  while i >= 0 {
+    key = save.var_keys[i]
+    if prev = lw.lw_vars.get(key) {
+      cur.var_keys.push(key)
+      cur.var_prev.push(prev)
+    }
+    lw.lw_vars[key] = save.var_prev[i]
+    i -= 1
+  }
+  j = save.box_keys.size - 1
+  while j >= 0 {
+    bkey = save.box_keys[j]
+    if prev_bl = lw.lw_cl.box_local.get(bkey) {
+      cur.box_keys.push(bkey)
+      cur.box_prev.push(prev_bl)
+    }
+    lw.lw_cl.box_local[bkey] = save.box_prev[j]
+    j -= 1
+  }
+  k = save.cap_idx.size - 1
+  while k >= 0 {
+    ci = save.cap_idx[k]
+    cur.cap_idx.push(ci)
+    cur.cap_prev.push(lw.lw_cl.caps[ci])
+    lw.lw_cl.caps[ci] = save.cap_prev[k]
+    k -= 1
+  }
+  cur
+}
+
 // The frame's boxed variables (the old back end's begin_fn_frame; the receiver is
 // never boxed): each box local is zeroed at entry, so every path defines
 // it (V9); a boxed parameter is boxed at entry (emit_param_group,

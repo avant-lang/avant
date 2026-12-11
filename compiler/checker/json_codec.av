@@ -500,19 +500,19 @@ pub fn (checker_self: Checker) json_register(name: String, text: String, gen: Js
   fnn.emit_name = name
   checker_self.alloc_ol(fnn)
   checker_self.resolver.clear_tparams()
-  saved_scope = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = "std.json"
+  saved_mod = checker_self.current_module
+  checker_self.current_module = "std.json"
   params: Array(Ty) = []
   for prm in fnn.params {
-    params.push(checker_self.resolver.resolve_value(prm.type))
+    params.push(checker_self.resolve_value_in_module(prm.type))
     checker_self.pull_resolve()
   }
   ret = checker_self.t_void()
   if t = fnn.return_type {
-    ret = checker_self.resolver.resolve(t)
+    ret = checker_self.resolve_in_module(t)
     checker_self.pull_resolve()
   }
-  checker_self.resolver.scope_mod = saved_scope
+  checker_self.current_module = saved_mod
   checker_self.program.functions.push(fnn)
   sig = FuncSig.new(name, fnn, params, ret)
   checker_self.functions.push(sig)
