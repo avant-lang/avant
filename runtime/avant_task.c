@@ -2768,7 +2768,7 @@ int32_t avant_gate_poisoned(void *obj, uint64_t off) {
   pthread_mutex_lock(&b->mu);
   AVANT_CHAOS_POINT(4);
   e = gate_find(b, id);
-  if (e && e->dead) {
+  if ((e && e->dead) || (__atomic_load_n(w, __ATOMIC_ACQUIRE) & GATE_POISON)) {
     r = 1;
   }
   pthread_mutex_unlock(&b->mu);

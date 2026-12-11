@@ -1,0 +1,72 @@
+// Regression tests covering pending-spawn registration across builtin method
+// arguments, opaque C pointer payloads in ADT enums, injective anonymous-union
+// keys in equality checks, and linearizable Mutex.poisoned() reads.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("builtin-method-args-register-pending-spawn-before-recv-scan", () {
+    p_push = "${dir}/spawn_array_push_recv.av"
+    _ = fs.write(p_push, "fn main {\n  ys = [1, 2, 3]\n  hs: Array(JoinHandle(Int)) = []\n  (if true {\n    ys.push(4)\n    hs\n  } else {\n    hs\n  }).push(spawn {\n    ys[0]\n  })\n}\n")
+    t.rejects(p_push, "cannot mutate ys")
+
+    p_insert = "${dir}/spawn_array_insert_recv.av"
+    _ = fs.write(p_insert, "fn main {\n  ys = [1, 2, 3]\n  hs: Array(JoinHandle(Int)) = []\n  (if true {\n    ys.push(4)\n    hs\n  } else {\n    hs\n  }).insert(0, spawn {\n    ys[0]\n  })\n}\n")
+    t.rejects(p_insert, "cannot mutate ys")
+
+    p_fill = "${dir}/spawn_array_fill_recv.av"
+    _ = fs.write(p_fill, "fn main {\n  ys = [1, 2, 3]\n  hs: Array(JoinHandle(Int)?) = [nil]\n  (if true {\n    ys.push(4)\n    hs\n  } else {\n    hs\n  }).fill(spawn {\n    ys[0]\n  })\n}\n")
+    t.rejects(p_fill, "cannot mutate ys")
+
+    p_trunc = "${dir}/spawn_array_truncate_self.av"
+    _ = fs.write(p_trunc, "fn main {\n  xs = [1, 2, 3]\n  xs.truncate(if true {\n    _ = spawn {\n      xs.size\n    }\n    0\n  } else {\n    0\n  })\n}\n")
+    t.rejects(p_trunc, "cannot mutate xs")
+
+    p_set_add = "${dir}/spawn_set_add_self.av"
+    _ = fs.write(p_set_add, "fn main {\n  s = Set(Int).new()\n  _ = s.add(if true {\n    _ = spawn {\n      s.has(1)\n    }\n    1\n  } else {\n    1\n  })\n}\n")
+    t.rejects(p_set_add, "cannot mutate s")
+
+    p_set_has = "${dir}/spawn_set_has_recv.av"
+    _ = fs.write(p_set_has, "fn main {\n  s = Set(Int).new()\n  _ = (if true {\n    _ = s.add(2)\n    s\n  } else {\n    s\n  }).has(if true {\n    _ = spawn {\n      s.has(1)\n    }\n    1\n  } else {\n    1\n  })\n}\n")
+    t.rejects(p_set_has, "cannot mutate s")
+    nil
+  })
+
+  t.test("adt-enum-with-opaque-c-pointer-payload-checks-cleanly", () {
+    p_opaque = "${dir}/adt_opaque_payload.av"
+    _ = fs.write(p_opaque, "enum Handle {\n  raw(Ptr(OpaqueCtx))\n  none\n}\n\nfn main {\n  h = Handle.none\n  _ = h\n}\n")
+    if res = process.output(compiler, ["check", p_opaque]) {
+      t.check_eq(res.status, 0, "ADT enum with Ptr(OpaqueCtx) payload passes avant check: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run avant check on adt_opaque_payload.av")
+    }
+    nil
+  })
+
+  t.test("eq-missing-checks-second-anonymous-union-field", () {
+    p_eq = "${dir}/eq_two_anon_unions.av"
+    _ = fs.write(p_eq, "struct Pair {\n  a: Int | String\n  b: Int | Buf\n}\n\nfn main {\n  p1 = Pair { a: 1, b: Buf.new() }\n  p2 = Pair { a: 1, b: Buf.new() }\n  _ = p1 == p2\n}\n")
+    t.rejects(p_eq, "cannot compare Pair: Buf (the field Pair.b) has no ==")
+    nil
+  })
+
+  t.test("mutex-poisoned-never-observes-false-during-promotion", () {
+    p_poison = "${dir}/mutex_poison_linearizable.av"
+    _ = fs.write(p_poison, "import std.sync\n\nfn main {\n  i = 0\n  while i < 40 {\n    m = sync.Mutex(Int).new(1)\n    t1 = spawn {\n      m.with (x) {\n        _ = x\n        panic(\"boom\")\n      }\n    }\n    _ = t1.join()\n    t2 = spawn {\n      _ = m.try_with (x) {\n        x\n      }\n      0\n    }\n    t3 = spawn {\n      j = 0\n      ok = true\n      while j < 50 {\n        if !m.poisoned() {\n          ok = false\n        }\n        j += 1\n      }\n      ok\n    }\n    _ = t2.join()\n    if ok = t3.join(), !ok {\n      puts(\"false_seen\")\n      return\n    }\n    i += 1\n  }\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["run", p_poison]) {
+      t.check_eq(res.status, 0, "Mutex.poisoned() linearizability test compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok", "Mutex.poisoned() never returns false while continuously poisoned")
+    } else _ {
+      t.fail("failed to run Mutex.poisoned() linearizability test")
+    }
+    nil
+  })
+
+  t.finish()
+}

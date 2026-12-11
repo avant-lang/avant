@@ -1756,6 +1756,13 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
     for field in sdef.fields {
       note_type_name(field.type, resolver, sdef.mod_name, false)
     }
+    if decl = sdef.enum_of, decl.has_payloads {
+      for row in decl.payloads {
+        for ptn in row {
+          note_type_name(ptn, resolver, sdef.mod_name, false)
+        }
+      }
+    }
   }
   for cdef in program.classes {
     for field in cdef.fields {
@@ -2245,6 +2252,8 @@ pub fn check_value_cycle_ty(resolver: TypeResolver, ty: Ty, loc: Location) {
   _ = value_cycle_dfs(resolver, ty, color, reported, loc)
 }
 
+// Program.structs holds both structs and enums (sdef.enum_of != nil; see
+// Program in compiler/ast.av), so this loop checks ADT enum value cycles too.
 pub fn check_value_cycles(program: Program, resolver: TypeResolver) {
   color = Hash(String, Int).new()
   reported = Hash(String, Int).new()

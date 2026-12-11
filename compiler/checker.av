@@ -6265,7 +6265,9 @@ pub class Checker {
       // Written only by a for loop over a String's fields
       // (checker/places.av for_fields): the String, start and stop.
       _ = check_expr_as(expr.args[0], t_string())
+      self.register_spawn_pending_expr(expr.args[0], "")
       _ = check_expr_as(expr.args[1], t_int())
+      self.register_spawn_pending_expr(expr.args[1], "")
       _ = check_expr_as(expr.args[2], t_int())
       return t_string()
     }
@@ -7232,6 +7234,11 @@ pub class Checker {
     }
     pending_before = self.pending_arrays.size
     got = check_method_call_body(expr, recv, object, tn, mark, has_want, want)
+    if !self.has_err() {
+      for a in expr.args {
+        self.register_spawn_pending_expr(a, "")
+      }
+    }
     if !self.has_err() && self.pending_arrays.size > pending_before {
       self.check_pending_expr_node(expr)
       self.scan_pending_expr_mode(recv, false)
