@@ -717,6 +717,16 @@ pub fn (lw: MirLower) lam_return(st: Stmt) {
         return
       }
     }
+  } else if slot >= 0 {
+    vt = lw.lw_lam_tys[top]
+    if vt.is_union() && vt.includes_void() {
+      v = lw.coerce(b.c_i32(0), ty_void(), vt, st.loc)
+      if lw.failed() {
+        return
+      }
+      lw.at(st.loc)
+      b.assign(b.pl(slot), b.rv_use(v))
+    }
   }
   lw.at(st.loc)
   i = lw.lw_ffi.pins.size - 1
@@ -759,6 +769,7 @@ pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int,
   end = b.block()
   lw.lam_open(end, slot, want)
   mark = lw.lw_ffi.pins.size
+  assigned = false
   if bl.body.size > 0 {
     lw.lam_head(stmts_but_last(bl.body), cont, exit)
     if !lw.failed() && lw.open_now() {
@@ -768,11 +779,19 @@ pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int,
         if !lw.failed() {
           lw.at(x.loc)
           b.assign(b.pl(slot), b.rv_use(v))
+          assigned = true
         }
       } else {
         tail: Array(Stmt) = [last]
         lw.lam_stmts(tail, cont, exit)
       }
+    }
+  }
+  if !lw.failed() && lw.open_now() && slot >= 0 && !assigned && want.is_union() && want.includes_void() {
+    v = lw.coerce(b.c_i32(0), ty_void(), want, bl.loc)
+    if !lw.failed() {
+      lw.at(bl.loc)
+      b.assign(b.pl(slot), b.rv_use(v))
     }
   }
   lw.scope_end(mark)

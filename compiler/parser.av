@@ -850,10 +850,17 @@ pub class Parser {
     self.bump()
     self.skip_newlines()
     type_tok = expect(tk_ident)
+    type_path = type_tok.value
     self.skip_newlines()
     expect(tk_dot)
     self.skip_newlines()
     fields_tok = self.take_name_after_dot()
+    while self.current().kind == tk_dot {
+      type_path = "${type_path}.${fields_tok.value}"
+      self.bump()
+      self.skip_newlines()
+      fields_tok = self.take_name_after_dot()
+    }
     if fields_tok.value == "fields" {
     } else {
       fail(fields_tok.loc, "a comptime block is a field walk: comptime { for f in Type.fields { quote { ... } } }")
@@ -869,7 +876,7 @@ pub class Parser {
     expect(tk_r_brace)
     self.skip_newlines()
     expect(tk_r_brace)
-    walk = ComptimeWalk.new(loc, var_tok.value, type_tok.value, qdecl)
+    walk = ComptimeWalk.new(loc, var_tok.value, type_path, qdecl)
     walk.owner = owner
     walk
   }
@@ -1144,9 +1151,13 @@ pub class Parser {
           // ones after it (check_enum_consts).
           vkind = 2
           vname = self.bump().value
-          if self.current().kind == tk_dot {
+          while self.current().kind == tk_dot {
             self.bump()
-            vqual = vname
+            if vqual.size > 0 {
+              vqual = "${vqual}.${vname}"
+            } else {
+              vqual = vname
+            }
             vname = self.take_name_after_dot().value
           }
           if decl.first_named < 0 {
@@ -2674,7 +2685,7 @@ pub class Parser {
       name_tok = self.bump()
       e = Expr.new(ex_name, name_tok.loc)
       e.ident = name_tok.value
-      if self.current().kind == tk_dot && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
+      while self.current().kind == tk_dot && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
         self.bump()
         field_tok = self.bump()
         q = Expr.new(ex_field, name_tok.loc)

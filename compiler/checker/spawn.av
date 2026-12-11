@@ -40,6 +40,11 @@ pub fn (checker_self: Checker) copyable_for_spawn_seen(ty: Ty, seen: Set(String)
       return true
     }
     seen.add(k)
+    for arg in ty.ty_args {
+      if !checker_self.copyable_for_spawn_seen(arg, seen) {
+        return false
+      }
+    }
     saved_mod = checker_self.current_module
     if ty.mod_name.size > 0 {
       checker_self.current_module = ty.mod_name
@@ -2160,8 +2165,15 @@ fn (checker_self: Checker) ptrs_cross_here_seen(t: Ty, seen: Set(String)): Bool 
       return true
     }
     saved_mod = checker_self.current_module
-    if t.is_class() && t.is_const && t.mod_name.size > 0 {
-      checker_self.current_module = t.mod_name
+    if t.is_class() && t.is_const {
+      for arg in t.ty_args {
+        if !checker_self.ptrs_cross_here_seen(arg, seen) {
+          return false
+        }
+      }
+      if t.mod_name.size > 0 {
+        checker_self.current_module = t.mod_name
+      }
     }
     for f in t.fields {
       if !checker_self.ptrs_cross_here_seen(f.ty, seen) {
@@ -2267,6 +2279,11 @@ pub fn (checker_self: Checker) leaves_mutex_with_seen(ty: Ty, seen: Set(String))
       return true
     }
     seen.add(k)
+    for arg in ty.ty_args {
+      if !checker_self.leaves_mutex_with_seen(arg, seen) {
+        return false
+      }
+    }
     saved_mod = checker_self.current_module
     if ty.mod_name.size > 0 {
       checker_self.current_module = ty.mod_name
@@ -3389,8 +3406,9 @@ pub fn (checker_self: Checker) scan_pending_stmt_mode(stmt: Stmt, may_clear: Boo
     for st in stmt.body {
       checker_self.scan_pending_stmt_mode(st, true)
     }
-    checker_self.pending_handles = saved_h
-    checker_self.pending_arrays = saved_a
+    defer_h = checker_self.pending_handles
+    defer_a = checker_self.pending_arrays
+    checker_self.keep_pending_with_detachments(saved_h, saved_a, [defer_h], [defer_a])
     return
   }
   if stmt.kind == st_assign {
@@ -3595,12 +3613,14 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     if b = expr.block {
       saved_h = checker_self.pending_handles
       saved_a = checker_self.pending_arrays
-      checker_self.pending_mask_names(b.params)
+      block_masked = checker_self.pending_mask_names(b.params)
       for st in b.body {
         checker_self.scan_pending_stmt_mode(st, true)
       }
-      checker_self.pending_handles = saved_h
-      checker_self.pending_arrays = saved_a
+      checker_self.pending_unmask_names(block_masked)
+      block_h = checker_self.pending_handles
+      block_a = checker_self.pending_arrays
+      checker_self.keep_pending_with_detachments(saved_h, saved_a, [block_h], [block_a])
     }
     if may_clear {
       checker_self.clear_pending_joins_expr(expr)
@@ -3680,12 +3700,14 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     // zero times; scan it for mutations without clearing outer pending joins.
     saved_h = checker_self.pending_handles
     saved_a = checker_self.pending_arrays
-    checker_self.pending_mask_names(b.params)
+    block_masked = checker_self.pending_mask_names(b.params)
     for st in b.body {
       checker_self.scan_pending_stmt_mode(st, true)
     }
-    checker_self.pending_handles = saved_h
-    checker_self.pending_arrays = saved_a
+    checker_self.pending_unmask_names(block_masked)
+    block_h = checker_self.pending_handles
+    block_a = checker_self.pending_arrays
+    checker_self.keep_pending_with_detachments(saved_h, saved_a, [block_h], [block_a])
   }
   if expr.cases.size > 0 || expr.else_body.size > 0 {
     saved_h = checker_self.pending_handles

@@ -187,7 +187,7 @@ pub class Checker {
   // operand that does not fit the type it is checked with), 0 when the
   // last error is another: the cascade rule lets the reader's own message
   // replace it.
-  weak_at: Int = 0
+  pub weak_at: Int = 0
   // The bounds of generic types' instances (checker/lambda.av
   // check_bound_uses): tested once the opt-ins are known, the resolver's
   // list read up to bound_done.
@@ -894,8 +894,23 @@ pub class Checker {
     self.walk.walk_texts = []
     self.push_scope()
     self.current_fn = fnn
+    saved_consumes = self.consumes
+    saved_cn = self.consume_names
+    saved_ct = self.consume_tys
+    saved_cl = self.consume_locs
+    self.consumes = []
+    self.consume_names = []
+    self.consume_tys = []
+    self.consume_locs = []
     mark = self.err_count()
     got = check_expr(value)
+    if self.consumes.size > 0 && !self.has_err() {
+      self.check_consumes(fnn.body)
+    }
+    self.consumes = saved_consumes
+    self.consume_names = saved_cn
+    self.consume_tys = saved_ct
+    self.consume_locs = saved_cl
     self.current_fn = nil
     self.pop_scope()
     self.current_module = saved_mod
@@ -8501,10 +8516,26 @@ pub class Checker {
       }
       if fails.size > 0 && !self.has_err() {
         // A `?` in the block: the join gives the value or the failure.
-        parts: Array(Ty) = []
-        parts.push(result)
-        parts.concat(fails)
-        result = ty_union_build(parts)
+        if result.is_void() || result.includes_void() {
+          for m in fails {
+            if m.is_nil() {
+              fail(b.loc, "a spawn block returning Void cannot propagate Nil via ?: a union holds Void beside failures marked Error only (Void | E), and Nil is not one here")
+              result = t_int()
+              break
+            }
+            if !m.is_void() && !m.error_mark && !m.is_var() {
+              fail(b.loc, "a spawn block returning Void cannot propagate ${m.show()} via ?: a union holds Void beside failures marked Error only (Void | E, nothing or a failure); ${m.show()} is not marked Error")
+              result = t_int()
+              break
+            }
+          }
+        }
+        if !self.has_err() {
+          parts: Array(Ty) = []
+          parts.push(result)
+          parts.concat(fails)
+          result = ty_union_build(parts)
+        }
       }
       if !self.has_err() && ty_holds_ptr(result) && !ptrs_cross_here(result) {
         fail(b.loc, "a spawn block's value cannot be a ${result.show()}: a Ptr is C memory, and it crosses to another task only in the module whose lib block declares its C type")
@@ -8640,19 +8671,55 @@ pub class Checker {
   // against the function's result, break and continue against its
   // loops); the value is the last expression's when want_value, else
   // Void.
-  pub fn check_with_body(b: Block, want_value: Bool): Ty {
+  pub fn check_with_body(b: Block, want_value: Bool, has_want: Bool, want: Ty): Ty {
     d0 = self.active_defers.size
     n = b.body.size
     i = 0
     while i < n {
       st = b.body[i]
-      if i == n - 1 && want_value && st.kind == st_expr {
-        if e = st.expr {
-          scan_pending_expr(e)
-          ty = check_expr(e)
-          self.register_spawn_pending_expr(e, "")
+      if i == n - 1 && want_value {
+        if st.kind == st_if && st.else_body.size > 0 {
+          if !has_want || want.is_void() {
+            self.ctx.if_void_ok = true
+          }
+          if ty = check_if_value(st, has_want, want) {
+            if !ty.is_void() {
+              ife = Expr.new(ex_switch, st.loc)
+              ife.op = tk_if
+              ife.has_else = true
+              ife.else_body.push(st)
+              ife.ty = ty
+              b.body[i] = stmt_expr(st.loc, ife)
+            }
+            rescan_defers_exit(d0)
+            return ty
+          }
           rescan_defers_exit(d0)
-          return ty
+          if self.inline_what.size > 0 {
+            if has_want {
+              return want
+            }
+            if !self.return_type.is_var() {
+              return self.return_type
+            }
+          }
+          return t_void()
+        }
+        if st.kind == st_expr {
+          if e = st.expr {
+            scan_pending_expr(e)
+            ty = check_expr_flag(e, has_want, want)
+            self.register_spawn_pending_expr(e, "")
+            rescan_defers_exit(d0)
+            return ty
+          }
+        }
+        if st.kind == st_return && self.inline_what.size > 0 {
+          if x = st.expr {
+            check_block_stmt(st, self.return_type, false)
+            rescan_defers_exit(d0)
+            return self.return_type
+          }
         }
       }
       if st.kind == st_while && i > 0 {
@@ -8720,9 +8787,9 @@ pub class Checker {
           }
         }
         s = inline_enter(b, expr.callee, res)
-        result = check_with_body(b, !dropped)
+        result = check_with_body(b, !dropped, !dropped && !res.is_var(), res)
         inline_leave(s)
-        if !dropped && !res.is_var() && !self.has_err() {
+        if !dropped && !res.is_var() && (!self.has_err() || self.weak_at == self.errors.pushes) {
           if b.body.size == 0 && !res.is_void() {
             // A written result and nothing to give it: no last
             // expression to point at.
@@ -8733,7 +8800,7 @@ pub class Checker {
           result = res
         }
       } else {
-        result = check_with_body(b, !dropped)
+        result = check_with_body(b, !dropped, false, t_void())
       }
       self.pop_scope()
       cap_kill_assigned_in(b.body)

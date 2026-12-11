@@ -1,0 +1,269 @@
+// Regression tests covering startup const move and spawn-capture mutation
+// enforcement; cross-module generic const class FFI pointer isolation;
+// Void | Error lowering in Mutex.try_with and spawn; const declaration order
+// through struct field defaults; pending spawn detachment across lambdas,
+// trailing blocks, and defers; Nil | Void rejection in spawn; and expected-type
+// propagation and tail if/return handling in parallel, map, reduce, and
+// Mutex.with.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Mutating a value after moving it into sync.Mutex inside a top-level
+  // const initializer must be rejected at compile time.
+  t.test("const-init-mutex-consume-mutation-rejected", () {
+    p = "${dir}/const_init_mutex_consume.av"
+    out_p = "${dir}/const_init_mutex_consume.bin"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub x: Int = 1\n}\n\nconst data = if true {\n  b = Box.new()\n  m = sync.Mutex(Box).new(b)\n  b.x = 99\n  m.with (v) {\n    v.x\n  }\n} else {\n  0\n}\n\nfn main {\n  puts(data)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating moved Mutex value in const init must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "checker rejects const init Mutex move mutation cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile const_init_mutex_consume")
+    }
+    nil
+  })
+
+  // 1b. Mutating a value captured by a pending spawn inside a top-level const
+  // initializer before join must be rejected at compile time.
+  t.test("const-init-spawn-capture-mutation-rejected", () {
+    p = "${dir}/const_init_spawn_capture.av"
+    out_p = "${dir}/const_init_spawn_capture.bin"
+    _ = fs.write(p, "class Box {\n  pub x: Int = 1\n}\n\nconst data2 = if true {\n  b = Box.new()\n  t = spawn {\n    b.x\n  }\n  b.x = 99\n  _ = t.join()\n  0\n} else {\n  0\n}\n\nfn main {\n  puts(data2)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating spawn-captured value in const init must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "checker rejects const init spawn capture mutation cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile const_init_spawn_capture")
+    }
+    nil
+  })
+
+  // 2a. Capturing a generic const class wrapping another module's opaque FFI
+  // Ptr inside spawn must be rejected at compile time.
+  t.test("cross-module-generic-const-class-ptr-spawn-capture-rejected", () {
+    sub = "${dir}/cross_mod_ptr_capture"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/driver.av", "pub lib Native {\n  fun open: Ptr(Conn)\n}\n\npub const class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub fn make_ptr: Ptr(Conn) {\n  Native.open()\n}\n")
+    main_p = "${sub}/main.av"
+    out_p = "${sub}/main.bin"
+    _ = fs.write(main_p, "import driver\n\nfn main {\n  p = driver.make_ptr()\n  b = driver.Box(Ptr(driver.Conn)).new(p)\n  h = spawn {\n    b\n  }\n  _ = h.join()\n}\n")
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "spawn capturing Box(Ptr(driver.Conn)) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("Ptr") && !res.stderr.contains("internal error"), "checker rejects cross-module Ptr spawn capture cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_ptr_capture")
+    }
+    nil
+  })
+
+  // 2b. Returning a generic const class wrapping another module's opaque FFI
+  // Ptr from spawn must be rejected at compile time.
+  t.test("cross-module-generic-const-class-ptr-spawn-return-rejected", () {
+    sub = "${dir}/cross_mod_ptr_return"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/driver.av", "pub lib Native {\n  fun open: Ptr(Conn)\n}\n\npub const class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub fn make_ptr: Ptr(Conn) {\n  Native.open()\n}\n")
+    main_p = "${sub}/main.av"
+    out_p = "${sub}/main.bin"
+    _ = fs.write(main_p, "import driver\n\nfn main {\n  h = spawn {\n    driver.Box(Ptr(driver.Conn)).new(driver.make_ptr())\n  }\n  _ = h.join()\n}\n")
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "spawn returning Box(Ptr(driver.Conn)) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("Ptr") && !res.stderr.contains("internal error"), "checker rejects cross-module Ptr spawn return cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_ptr_return")
+    }
+    nil
+  })
+
+  // 2c. Returning a generic const class wrapping another module's opaque FFI
+  // Ptr from Mutex.with must be rejected at compile time.
+  t.test("cross-module-generic-const-class-ptr-mutex-with-rejected", () {
+    sub = "${dir}/cross_mod_ptr_mutex"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/driver.av", "pub lib Native {\n  fun open: Ptr(Conn)\n}\n\npub const class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub fn make_ptr: Ptr(Conn) {\n  Native.open()\n}\n")
+    main_p = "${sub}/main.av"
+    out_p = "${sub}/main.bin"
+    _ = fs.write(main_p, "import driver\nimport std.sync\n\nfn main {\n  p = driver.make_ptr()\n  b = driver.Box(Ptr(driver.Conn)).new(p)\n  m = sync.Mutex(driver.Box(Ptr(driver.Conn))).new(b)\n  _ = m.with((x) {\n    x\n  })\n}\n")
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "Mutex.with returning Box(Ptr(driver.Conn)) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("Box(Ptr(Conn))") && !res.stderr.contains("internal error"), "checker rejects cross-module Ptr Mutex.with cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_ptr_mutex")
+    }
+    nil
+  })
+
+  // 3a. Mutex.try_with with a Void body covering both early return and
+  // fallthrough assignment must verify cleanly under AVANT_VERIFY=1 and run
+  // without dereferencing an uninitialized payload.
+  t.test("mutex-try-with-void-early-return-and-fallthrough", () {
+    p = "${dir}/mutex_try_with_void.av"
+    _ = fs.write(p, "import std.sync\n\nfn run_case(init: Int): String {\n  m = sync.Mutex(Int).new(init)\n  res = m.try_with((v): Void {\n    if v == 10 {\n      return\n    }\n    v = 20\n  })\n  switch res {\n    case sync.MutexError { \"err\" }\n    else { \"ok\" }\n  }\n}\n\nfn main {\n  puts(\"\${run_case(10)},\${run_case(5)}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "Mutex.try_with Void lambda compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok,ok", "both early return and fallthrough paths succeed cleanly")
+    } else _ {
+      t.fail("failed to run mutex_try_with_void")
+    }
+    nil
+  })
+
+  // 3b. A spawn block producing Void | Error whose body ends in a statement
+  // must verify cleanly under AVANT_VERIFY=1 and join without error or trap.
+  t.test("spawn-void-error-try-statement-tail", () {
+    p = "${dir}/spawn_void_error_tail.av"
+    _ = fs.write(p, "class Boom: Error {\n  pub message: String = \"boom\"\n}\n\nfn ok: Int | Boom {\n  41\n}\n\nfn main {\n  h = spawn {\n    v = ok()?\n    x = v + 1\n    _ = x\n  }\n  res = h.join()\n  switch res {\n    case Void { puts(\"ok\") }\n    else { puts(\"err\") }\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "spawn Void | Boom with statement tail compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stderr.strip(), "", "spawn Void | Boom produces no runtime error output")
+      t.check_eq(res.stdout.strip(), "ok", "spawn Void | Boom joins with Void cleanly")
+    } else _ {
+      t.fail("failed to run spawn_void_error_tail")
+    }
+    nil
+  })
+
+  // 4. Forward reference to a later const through a struct field default value
+  // must be rejected by const declaration order checking.
+  t.test("const-order-struct-field-default-rejected", () {
+    p = "${dir}/const_order_struct_default.av"
+    out_p = "${dir}/const_order_struct_default.bin"
+    _ = fs.write(p, "fn get_later: Array(Int) {\n  later\n}\n\nstruct S {\n  pub xs: Array(Int) = get_later()\n}\n\nconst first = S {}\nconst later = [1, 2, 3]\n\nfn main {\n  puts(first.xs.size)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "const referencing later via struct default must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("computed after it") && !res.stderr.contains("internal error"), "checker rejects out-of-order const struct default cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile const_order_struct_default")
+    }
+    nil
+  })
+
+  // 5a. Reassigning a pending task handle inside a lambda detaches the first
+  // task, so mutating its captured array after joining the new handle must be
+  // rejected.
+  t.test("pending-detach-in-lambda-rejected", () {
+    p = "${dir}/pending_detach_lambda.av"
+    out_p = "${dir}/pending_detach_lambda.bin"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  t = spawn {\n    xs[0]\n  }\n  f = () {\n    t = spawn {\n      0\n    }\n  }\n  f()\n  _ = t.join()\n  xs.push(4)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating xs after pending task detached in lambda must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "checker rejects pending detach in lambda cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile pending_detach_lambda")
+    }
+    nil
+  })
+
+  // 5b. Reassigning a pending task handle inside a trailing block detaches the
+  // first task, so mutating its captured array after joining the new handle
+  // must be rejected.
+  t.test("pending-detach-in-trailing-block-rejected", () {
+    p = "${dir}/pending_detach_trailing_block.av"
+    out_p = "${dir}/pending_detach_trailing_block.bin"
+    _ = fs.write(p, "fn call_it(f: fn()) {\n  f()\n}\n\nfn main {\n  xs = [1, 2, 3]\n  t = spawn {\n    xs[0]\n  }\n  call_it () {\n    t = spawn {\n      0\n    }\n  }\n  _ = t.join()\n  xs.push(4)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating xs after pending task detached in trailing block must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "checker rejects pending detach in trailing block cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile pending_detach_trailing_block")
+    }
+    nil
+  })
+
+  // 5c. Reassigning a pending task handle inside a defer block detaches the
+  // first task, so mutating its captured array after joining the new handle
+  // must be rejected.
+  t.test("pending-detach-in-defer-rejected", () {
+    p = "${dir}/pending_detach_defer.av"
+    out_p = "${dir}/pending_detach_defer.bin"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  t = spawn {\n    xs[0]\n  }\n  if true {\n    defer {\n      t = spawn {\n        0\n      }\n    }\n    _ = 0\n  }\n  _ = t.join()\n  xs.push(4)\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "mutating xs after pending task detached in defer must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "checker rejects pending detach in defer cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile pending_detach_defer")
+    }
+    nil
+  })
+
+  // 6. A spawn block whose ? operator yields Nil | Void must be rejected
+  // cleanly at compile time.
+  t.test("spawn-nil-void-try-rejected", () {
+    p = "${dir}/spawn_nil_void_try.av"
+    out_p = "${dir}/spawn_nil_void_try.bin"
+    _ = fs.write(p, "fn opt: Int? {\n  1\n}\n\nfn main {\n  h = spawn {\n    _ = opt()?\n  }\n  _ = h.join()\n}\n")
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "spawn producing Nil | Void must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error") && !res.stderr.contains("L0001"), "checker rejects spawn Nil | Void cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile spawn_nil_void_try")
+    }
+    nil
+  })
+
+  // 7a. Array.parallel with an explicit Array(Int) lambda return type must
+  // propagate expected-type context to an empty array literal.
+  t.test("parallel-expected-type-empty-array", () {
+    p = "${dir}/parallel_empty_array.av"
+    _ = fs.write(p, "fn main {\n  xs = [1, 2, 3]\n  res = xs.parallel((x): Array(Int) {\n    _ = x\n    []\n  })\n  puts(\"\${res.size},\${res[0].size},\${res[1].size},\${res[2].size}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "parallel with expected Array(Int) empty array compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,0,0,0", "parallel returns 3 empty Array(Int) elements")
+    } else _ {
+      t.fail("failed to run parallel_empty_array")
+    }
+    nil
+  })
+
+  // 7b. Array.map with an explicit Array(Int) return type and Array.reduce
+  // with an Array(Int) accumulator must propagate expected-type context to
+  // their lambda bodies.
+  t.test("map-and-reduce-expected-type-context", () {
+    p = "${dir}/map_reduce_expected_type.av"
+    _ = fs.write(p, "fn main {\n  mapped = [1, 2].map((x): Array(Int) {\n    _ = x\n    []\n  })\n  init: Array(Int) = []\n  reduced = [1, 2].reduce(init, (acc, x) {\n    _ = acc\n    _ = x\n    []\n  })\n  puts(\"\${mapped.size},\${mapped[0].size},\${mapped[1].size},\${reduced.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "map and reduce expected-type lambdas compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,0,0,0", "map returns 2 empty arrays and reduce returns an empty Array(Int)")
+    } else _ {
+      t.fail("failed to run map_reduce_expected_type")
+    }
+    nil
+  })
+
+  // 7c. Mutex.with with an explicit return type and a tail if-binding handles
+  // both Some and Nil values cleanly.
+  t.test("mutex-with-tail-if-binding", () {
+    p = "${dir}/mutex_with_tail_if.av"
+    _ = fs.write(p, "import std.sync\n\nfn check_opt(v: Int?): Int {\n  m = sync.Mutex(Int?).new(v)\n  m.with((x): Int {\n    if n = x {\n      n\n    } else {\n      -1\n    }\n  })\n}\n\nfn main {\n  puts(\"\${check_opt(5)},\${check_opt(nil)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Mutex.with tail if-binding compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "5,-1", "Mutex.with returns 5 for Some(5) and -1 for Nil")
+    } else _ {
+      t.fail("failed to run mutex_with_tail_if")
+    }
+    nil
+  })
+
+  // 7d. Mutex.with propagates expected-type context to empty arrays and
+  // handles explicit tail returns, diverging tail if-else returns, and
+  // inferred-return tail if expressions cleanly.
+  t.test("mutex-with-expected-type-and-tail-returns", () {
+    p = "${dir}/mutex_with_expected_and_returns.av"
+    _ = fs.write(p, "import std.sync\n\nfn main {\n  m1 = sync.Mutex(Int).new(10)\n  empty = m1.with((x): Array(Int) {\n    _ = x\n    []\n  })\n  inc = m1.with((x): Int {\n    return x + 1\n  })\n  pos = m1.with((x): Int {\n    if x > 0 {\n      return 1\n    } else {\n      return 2\n    }\n  })\n  m2 = sync.Mutex(Int).new(-3)\n  neg = m2.with((x): Int {\n    if x > 0 {\n      return 1\n    } else {\n      return 2\n    }\n  })\n  inf_pos = m1.with((x) {\n    if x > 0 {\n      1\n    } else {\n      2\n    }\n  })\n  inf_neg = m2.with((x) {\n    if x > 0 {\n      1\n    } else {\n      2\n    }\n  })\n  puts(\"\${empty.size},\${inc},\${pos},\${neg},\${inf_pos},\${inf_neg}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Mutex.with expected-type and tail returns compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0,11,1,2,1,2", "Mutex.with returns empty array, 11, 1, 2, 1, and 2")
+    } else _ {
+      t.fail("failed to run mutex_with_expected_and_returns")
+    }
+    nil
+  })
+
+  t.finish()
+}

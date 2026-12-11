@@ -1,0 +1,294 @@
+// Regression tests covering unit enum custom equals/hash in Hash, Set,
+// Array.unique, wrapping structs, and Hasher.add; bare imported public type
+// alias pinning, transitive re-exports, zero-arg static methods, and C layout
+// .size; in-flight recursive union alias rejection, recursive optional array
+// .get, and recursive JoinHandle types; multi-segment qualifiers in for-step,
+// enum discriminants, and comptime .fields reflection; local const shadowing
+// imported functions in call arguments; imported alias and local opaque pointer
+// types colliding with stdlib types; and escaped NUL handling in regex patterns.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Unit enum with custom equals and hash works consistently across ==,
+  // Hash, Set, Array.unique, wrapping structs, and explicit Hasher.add, and
+  // a unit enum with custom hash only also compiles and runs cleanly.
+  t.test("unit-enum-custom-equals-hash-containers-and-wrappers", () {
+    p = "${dir}/unit_enum_custom_eq_hash.av"
+    _ = fs.write(p, "enum CustomEq {\n  a\n  b\n  c\n\n  fn group: Int {\n    switch self {\n      case a { 0 }\n      case b { 0 }\n      case c { 1 }\n    }\n  }\n\n  pub fn equals(other: CustomEq): Bool {\n    self.group() == other.group()\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.group())\n  }\n}\n\nstruct Wrap {\n  pub e: CustomEq\n}\n\nstruct ExplicitWrap {\n  pub e: CustomEq\n\n  pub fn equals(other: ExplicitWrap): Bool {\n    self.e == other.e\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.e)\n  }\n}\n\nenum CustomHashMethod {\n  x\n  y\n\n  pub fn hash(seed: Int): Int {\n    switch self {\n      case x { seed + 1 }\n      case y { seed + 2 }\n    }\n  }\n}\n\nfn main {\n  eq = CustomEq.a == CustomEq.b\n  m = Hash(CustomEq, Int).new()\n  m[CustomEq.a] = 1\n  m[CustomEq.b] = 2\n  s: Set(CustomEq) = [CustomEq.a, CustomEq.b]\n  u = [CustomEq.a, CustomEq.b, CustomEq.c].unique()\n  wm = Hash(Wrap, Int).new()\n  wm[Wrap { e: CustomEq.a }] = 1\n  wm[Wrap { e: CustomEq.b }] = 2\n  em = Hash(ExplicitWrap, Int).new()\n  em[ExplicitWrap { e: CustomEq.a }] = 1\n  em[ExplicitWrap { e: CustomEq.b }] = 2\n  hm = Hash(CustomHashMethod, Int).new()\n  hm[CustomHashMethod.x] = CustomHashMethod.x.hash(10)\n  hm[CustomHashMethod.y] = CustomHashMethod.y.hash(20)\n  if hm.size != 2 {\n    panic(\"expected CustomHashMethod hash size 2\")\n  }\n  puts(\"eq=\${eq} hash=\${m.size} set=\${s.size} uniq=\${u.size} wrap_hash=\${wm.size} explicit_hash=\${em.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "unit enum custom equals/hash containers and wrappers compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "eq=true hash=1 set=1 uniq=2 wrap_hash=1 explicit_hash=1", "unit enum custom equals/hash produces expected container sizes")
+    } else _ {
+      t.fail("failed to run unit_enum_custom_eq_hash")
+    }
+    nil
+  })
+
+  // 1b. Unit enum with custom equals and no custom hash is rejected in Hash,
+  // Set, and Hasher.add.
+  t.test("unit-enum-custom-equals-without-hash-rejected", () {
+    p1 = "${dir}/unit_enum_eq_no_hash_map.av"
+    _ = fs.write(p1, "enum E {\n  a\n  b\n\n  pub fn equals(other: E): Bool {\n    _ = other\n    true\n  }\n}\n\nfn main {\n  m = Hash(E, Int).new()\n  m[E.a] = 1\n}\n")
+    if res = process.output(compiler, ["compile", p1, "${dir}/unit_enum_eq_no_hash_map.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "Hash(E, Int) with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile unit_enum_eq_no_hash_map")
+    }
+    p2 = "${dir}/unit_enum_eq_no_hash_set.av"
+    _ = fs.write(p2, "enum E {\n  a\n  b\n\n  pub fn equals(other: E): Bool {\n    _ = other\n    true\n  }\n}\n\nfn main {\n  s: Set(E) = [E.a]\n  _ = s\n}\n")
+    if res = process.output(compiler, ["compile", p2, "${dir}/unit_enum_eq_no_hash_set.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "Set(E) with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile unit_enum_eq_no_hash_set")
+    }
+    p3 = "${dir}/unit_enum_eq_no_hash_hasher.av"
+    _ = fs.write(p3, "enum E {\n  a\n  b\n\n  pub fn equals(other: E): Bool {\n    _ = other\n    true\n  }\n}\n\nstruct W {\n  pub e: E\n\n  pub fn equals(other: W): Bool {\n    self.e == other.e\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.e)\n  }\n}\n\nfn main {\n  m = Hash(W, Int).new()\n  m[W { e: E.a }] = 1\n}\n")
+    if res = process.output(compiler, ["compile", p3, "${dir}/unit_enum_eq_no_hash_hasher.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "h.add(e) for enum with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile unit_enum_eq_no_hash_hasher")
+    }
+    nil
+  })
+
+  // 2a. Bare imported public type alias pins the defining module's enum even
+  // when the importer defines a local enum with the same name.
+  t.test("bare-imported-pub-type-alias-pins-defining-module-enum", () {
+    sub = "${dir}/bare_alias_pin_enum"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub enum Color {\n  red = 10\n  blue = 20\n}\n\npub type AColor = Color\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nenum Color {\n  red = 1\n  blue = 2\n}\n\nfn main {\n  _ = main.Color.red\n  puts(AColor.red.to_i())\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "bare imported pub type alias AColor.red.to_i() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10", "AColor.red resolves to a.Color.red (10), not main.Color.red (1)")
+    } else _ {
+      t.fail("failed to run bare_alias_pin_enum")
+    }
+    nil
+  })
+
+  // 2b. Bare imported public type alias supports transitive re-export without
+  // the caller directly importing the underlying defining module.
+  t.test("bare-imported-pub-type-alias-transitive-reexport", () {
+    sub = "${dir}/bare_alias_transitive_reexport"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/b.av", "pub struct Leaf {\n  pub x: Int\n}\n")
+    _ = fs.write("${sub}/a.av", "import b\n\npub type ALeaf = b.Leaf\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn main {\n  puts(ALeaf { x: 42 }.x)\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "transitively re-exported ALeaf compiles and runs without importing b: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "ALeaf { x: 42 }.x prints 42")
+    } else _ {
+      t.fail("failed to run bare_alias_transitive_reexport")
+    }
+    nil
+  })
+
+  // 2c. Bare type-level function accessed via a type alias works for
+  // transitive re-exports (M.zero()) and resolves bare M.zero to the method
+  // rather than failing with unknown name M.
+  t.test("type-alias-zero-arg-static-method-bare-access", () {
+    sub = "${dir}/alias_zero_arg_static_trans"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/b.av", "pub struct Money {\n  pub v: Int\n\n  pub fn self.zero: Money {\n    Money { v: 0 }\n  }\n}\n")
+    _ = fs.write("${sub}/a.av", "import b\n\npub type M = b.Money\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn main {\n  x = M.zero()\n  puts(x.v)\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "bare transitive alias M.zero() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0", "M.zero() returns Money { v: 0 }")
+    } else _ {
+      t.fail("failed to run alias_zero_arg_static_trans")
+    }
+    p2 = "${dir}/alias_zero_arg_static_bare.av"
+    _ = fs.write(p2, "struct Money {\n  pub v: Int\n\n  pub fn self.zero: Money {\n    Money { v: 0 }\n  }\n}\n\ntype M = Money\n\nfn main {\n  x = M.zero\n  puts(x.v)\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "M.zero without parentheses is rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write zero()") && !res.stderr.contains("unknown name M"), "M.zero resolves through alias M to Money.zero: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_zero_arg_static_bare")
+    }
+    nil
+  })
+
+  // 2d. C layout type alias supports .size both bare (P.size) and qualified
+  // (a.P.size).
+  t.test("c-layout-type-alias-size-bare-and-qualified", () {
+    sub = "${dir}/c_layout_alias_size"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "lib la {\n  struct RawPair {\n    x: Int32\n    y: Int32\n  }\n}\n\npub type P = RawPair\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn main {\n  puts(\"\${P.size},\${a.P.size}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "P.size and a.P.size on C layout alias compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "8,8", "P.size and a.P.size both evaluate to 8")
+    } else _ {
+      t.fail("failed to run c_layout_alias_size")
+    }
+    nil
+  })
+
+  // 3a. In-flight recursive union alias inside a nested union is rejected
+  // cleanly at compile time instead of silently collapsing.
+  t.test("in-flight-recursive-union-alias-rejected", () {
+    p = "${dir}/in_flight_rec_union.av"
+    _ = fs.write(p, "type Tree = Int | Array(Tree | String)\n\nfn main {\n  x: Tree = 1\n  _ = x\n}\n")
+    if res = process.output(compiler, ["compile", p, "${dir}/in_flight_rec_union.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "type Tree = Int | Array(Tree | String) must be rejected cleanly (status=${res.status}): ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile in_flight_rec_union")
+    }
+    nil
+  })
+
+  // 3b. Recursive optional array alias preserves nil distinction in Array.get.
+  t.test("recursive-optional-array-alias-get-returns-nil", () {
+    p = "${dir}/rec_opt_array_get.av"
+    _ = fs.write(p, "type J = Array(J)?\n\nfn main {\n  xs: Array(Array(J)?) = [nil]\n  v = xs.get(0)\n  if _ = v {\n    puts(\"true\")\n  } else {\n    puts(\"false\")\n  }\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "recursive optional array alias xs.get(0) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "false", "xs.get(0) on [nil] yields nil")
+    } else _ {
+      t.fail("failed to run rec_opt_array_get")
+    }
+    nil
+  })
+
+  // 3c. Recursive JoinHandle fields in structs and enum payloads compile and
+  // run cleanly.
+  t.test("recursive-join-handle-struct-and-enum", () {
+    p = "${dir}/rec_join_handle.av"
+    _ = fs.write(p, "struct Node {\n  pub h: JoinHandle(Node)? = nil\n}\n\nenum WaitTree {\n  leaf\n  wait(JoinHandle(WaitTree))\n}\n\nfn main {\n  h1 = spawn { Node {} }\n  n = Node { h: h1 }\n  has_n = false\n  if nh = n.h {\n    if _ = nh.join() {\n      has_n = true\n    }\n  }\n  h2 = spawn { WaitTree.leaf }\n  w = WaitTree.wait(h2)\n  is_leaf = false\n  switch w {\n    case leaf {}\n    case wait(wh) {\n      if res = wh.join() {\n        switch res {\n          case leaf { is_leaf = true }\n          case wait(_) {}\n        }\n      }\n    }\n  }\n  puts(\"\${has_n},\${is_leaf}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "recursive JoinHandle in struct Node and enum WaitTree compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,true", "recursive JoinHandle struct and enum join cleanly")
+    } else _ {
+      t.fail("failed to run rec_join_handle")
+    }
+    nil
+  })
+
+  // 4a. Multi-segment module paths work in for-loop by-step expressions and
+  // enum discriminant values.
+  t.test("multi-segment-module-path-for-step-and-enum-discriminant", () {
+    sub = "${dir}/multi_seg_step_enum"
+    _ = fs.make_dir(sub)
+    _ = fs.make_dir("${sub}/a")
+    _ = fs.write("${sub}/a/b.av", "pub const step = 2\npub const http_ok = 200\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a.b\n\nenum Status {\n  ok = a.b.http_ok\n}\n\nfn main {\n  out: Array(String) = []\n  for i in 0..10 by a.b.step {\n    out.push(\"\${i}\")\n  }\n  puts(\"\${out.join(\",\")};\${Status.ok.to_i()}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "for-step and enum discriminant with multi-segment a.b constants compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0,2,4,6,8;200", "for-step produces 0,2,4,6,8 and Status.ok is 200")
+    } else _ {
+      t.fail("failed to run multi_seg_step_enum")
+    }
+    nil
+  })
+
+  // 4b. Qualified and multi-segment type paths work in comptime .fields
+  // reflection even when another imported module defines a colliding type name.
+  t.test("qualified-and-multi-segment-comptime-fields-reflection", () {
+    sub = "${dir}/qualified_comptime_fields"
+    _ = fs.make_dir(sub)
+    _ = fs.make_dir("${sub}/a")
+    _ = fs.write("${sub}/a.av", "pub struct Point {\n  pub x: Int\n  pub y: Int\n}\n")
+    _ = fs.write("${sub}/b.av", "pub struct Point {\n  pub label: String\n}\n")
+    _ = fs.write("${sub}/a/b.av", "pub struct Point {\n  pub z: Int\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\nimport a.b\n\ncomptime {\n  for f in a.Point.fields {\n    quote {\n      fn #(f.name)(p: a.Point): #(f.type) {\n        p.#(f.name)\n      }\n    }\n  }\n}\n\ncomptime {\n  for f in a.b.Point.fields {\n    quote {\n      fn #(f.name)(p: a.b.Point): #(f.type) {\n        p.#(f.name)\n      }\n    }\n  }\n}\n\nfn main {\n  pa = a.Point { x: 3, y: 4 }\n  pb = b.Point { label: \"hi\" }\n  pab = a.b.Point { z: 9 }\n  puts(\"\${x(pa)},\${y(pa)},\${pb.label},\${z(pab)}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "a.Point.fields and a.b.Point.fields comptime reflection compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,4,hi,9", "comptime getters for a.Point and a.b.Point return expected values")
+    } else _ {
+      t.fail("failed to run qualified_comptime_fields")
+    }
+    nil
+  })
+
+  // 4c. Local const shadowing an imported function name works as a call
+  // argument without being misparsed as a function reference.
+  t.test("local-const-shadowing-imported-fn-in-call-arg", () {
+    p = "${dir}/const_shadow_imported_fn.av"
+    _ = fs.write(p, "import std.fs\n\nconst read = 1\n\nfn main {\n  puts([1, 2, 3].index_of(read) ?? -1)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "local const read shadowing std.fs.read in index_of(read) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0", "[1, 2, 3].index_of(read) returns 0")
+    } else _ {
+      t.fail("failed to run const_shadow_imported_fn")
+    }
+    nil
+  })
+
+  // 4d. Imported public type alias and local opaque pointer type colliding
+  // with std.fs.Reader both resolve cleanly in struct fields.
+  t.test("imported-alias-and-local-opaque-ptr-colliding-with-stdlib-type", () {
+    sub1 = "${dir}/imported_alias_stdlib_reader"
+    _ = fs.make_dir(sub1)
+    _ = fs.write("${sub1}/a.av", "pub type Reader = Int\n")
+    main1 = "${sub1}/main.av"
+    _ = fs.write(main1, "import std.fs\nimport a\n\nstruct S {\n  pub r: Reader\n}\n\nfn main {\n  s = S { r: 23 }\n  puts(s.r)\n}\n")
+    if res = process.output(compiler, ["run", main1]) {
+      t.check_eq(res.status, 0, "imported pub type Reader colliding with std.fs.Reader compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "23", "s.r prints 23")
+    } else _ {
+      t.fail("failed to run imported_alias_stdlib_reader")
+    }
+    p2 = "${dir}/local_opaque_stdlib_reader.av"
+    _ = fs.write(p2, "import std.fs\n\nlib lr {\n  fun mk: Ptr(Reader)\n}\n\nstruct S {\n  pub p: Ptr(Reader)\n}\n\nfn main {\n  s = S { p: lr.mk() }\n  _ = s\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check_eq(res.status, 0, "local opaque Ptr(Reader) colliding with std.fs.Reader checks cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check local_opaque_stdlib_reader")
+    }
+    nil
+  })
+
+  // 4e. Escaped NUL byte in regex.Regex.compile emits an escaped \x00 literal
+  // in the generated scanner (no raw NUL byte) and runs cleanly.
+  t.test("regex-compile-escaped-nul-pattern", () {
+    p = "${dir}/regex_escaped_nul.av"
+    bin = "${dir}/regex_escaped_nul.bin"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  if r = regex.Regex.compile(\"\\\\\\0\") {\n    c1 = r.count(\"ab\")\n    c2 = r.count(\"a\\0b\")\n    puts(\"\${c1},\${c2}\")\n    r.close()\n  } else _ {\n    puts(\"err\")\n  }\n}\n")
+    if comp = process.output("env", ["-u", "TMPDIR", compiler, "compile", p, bin, "--keep-tmp"]) {
+      t.check_eq(comp.status, 0, "regex.Regex.compile(\"\\\\\\0\") compiles cleanly: ${comp.stderr}")
+      kept = ""
+      for line in comp.stderr.lines() {
+        prefix = "avant: kept temporary directory "
+        if line.starts_with(prefix) {
+          kept = line[prefix.size..].strip()
+        }
+      }
+      t.check(kept.size > 0, "compiler reported kept temporary directory: ${comp.stderr}")
+      if kept.size > 0 {
+        if re_src = fs.read("${kept}/d1/re2c.re") {
+          t.check(re_src.contains("\"\\x00\""), "generated re2c.re escapes NUL byte as \\x00")
+          t.check(!re_src.contains("\0"), "generated re2c.re contains no raw NUL byte")
+        } else _ {
+          t.fail("failed to read generated ${kept}/d1/re2c.re")
+        }
+        _ = fs.remove_dir_all(kept)
+      }
+    } else _ {
+      t.fail("failed to compile regex_escaped_nul")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "regex_escaped_nul binary runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "0,1", "escaped NUL regex matches NUL byte and not plain text")
+    } else _ {
+      t.fail("failed to run regex_escaped_nul binary")
+    }
+    nil
+  })
+
+  t.finish()
+}

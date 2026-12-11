@@ -1364,6 +1364,19 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
     if t = checker_self.named_type_seen(segs[0]) {
       ty = t
     }
+    if ty.is_nil() {
+      if a = checker_self.alias_value_target(segs[0], recv.loc), a.args.size == 0 {
+        if a.mod_name.size > 0 {
+          if t = checker_self.resolver.get_named_in(a.mod_name, a.name) {
+            ty = t
+          } else if t = checker_self.alias_value_target_in(a.mod_name, a.name, recv.loc) {
+            ty = t
+          }
+        } else if t = checker_self.named_type_seen(a.name) {
+          ty = t
+        }
+      }
+    }
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
     if checker_self.qualifier_ok(mod, checker_self.current_module) {
@@ -1583,6 +1596,9 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
         if t = checker_self.resolver.get_named_in(a.mod_name, a.name), t.is_enum() || t.is_adt() {
           return t
         }
+        if t = checker_self.alias_value_target_in(a.mod_name, a.name, recv.loc), t.is_enum() || t.is_adt() {
+          return t
+        }
       } else if t = checker_self.named_type_seen(a.name), t.is_enum() || t.is_adt() {
         return t
       }
@@ -1618,6 +1634,18 @@ pub fn (checker_self: Checker) clayout_type_named(recv: Expr): Ty? {
     if t = checker_self.named_type_seen(segs[0]), t.is_clayout() {
       return t
     }
+    if a = checker_self.alias_value_target(segs[0], recv.loc), a.args.size == 0 {
+      if a.mod_name.size > 0 {
+        if t = checker_self.resolver.get_named_in(a.mod_name, a.name), t.is_clayout() {
+          return t
+        }
+        if t = checker_self.alias_value_target_in(a.mod_name, a.name, recv.loc), t.is_clayout() {
+          return t
+        }
+      } else if t = checker_self.named_type_seen(a.name), t.is_clayout() {
+        return t
+      }
+    }
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
     if checker_self.qualifier_ok(mod, checker_self.current_module) {
@@ -1626,6 +1654,9 @@ pub fn (checker_self: Checker) clayout_type_named(recv: Expr): Ty? {
         if t = checker_self.resolver.get_named_in(mod, tname), t.is_clayout() {
           return t
         }
+      }
+      if t = checker_self.alias_value_target_in(mod, tname, recv.loc), t.is_clayout() {
+        return t
       }
     }
   }

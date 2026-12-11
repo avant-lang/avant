@@ -479,6 +479,8 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
   cur = name
   qual = ""
   lookup_mod = checker_self.current_module
+  entry_mod = ""
+  entry_name = ""
   depth = 0
   while depth < 16 {
     tn = TypeName.new(loc, cur)
@@ -490,6 +492,10 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
     if al = got {
       if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
         return nil
+      }
+      if entry_mod.size == 0 && al.mod_name.size > 0 && checker_self.qualifier_ok(al.mod_name, checker_self.current_module) {
+        entry_mod = al.mod_name
+        entry_name = cur
       }
       t = al.target
       if t.fn_type || t.members.size > 0 || t.nilable {
@@ -508,7 +514,23 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
           continue
         }
       }
-      return clone_type_name(t)
+      out = clone_type_name(t)
+      saved_pin = checker_self.resolver.scope_mod
+      checker_self.resolver.scope_mod = al.mod_name
+      checker_self.resolver.pin_type_name(out)
+      checker_self.resolver.scope_mod = saved_pin
+      if out.args.size == 0 && out.mod_name.size > 0 && entry_mod.size > 0 && !(checker_self.qualifier_ok(out.mod_name, checker_self.current_module) && checker_self.type_is_visible(out.name, checker_self.current_module, out.mod_name)) {
+        // The alias re-exports a type from a module the caller did not
+        // import directly or a private type of its declaring module:
+        // keep the entry alias qualified by its own module so
+        // lookup_named_type / lookup_module_type / type_call_target
+        // resolve it via alias_value_target_in.
+        re = TypeName.new(loc, entry_name)
+        re.mod_name = entry_mod
+        re.pinned = true
+        return re
+      }
+      return out
     }
     return nil
   }

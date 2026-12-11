@@ -144,6 +144,18 @@ pub fn (lw: MirLower) handle_layout(t: Ty, loc: Location): Int {
   if known >= 0 {
     return known
   }
+  if !t.is_void() && lw.ty_reaches_busy(t) {
+    // A task handle is held by reference (`ref %task_handle(...)`, 1 word),
+    // so noting it empty breaks a cycle with a busy enclosing aggregate;
+    // fill_handle_layout completes its fields once busy layouts finish.
+    ef: Array(Int) = []
+    en: Array(String) = []
+    id = lw.lw_b.note_layout(name, mlk_record, ef, en)
+    lw.lw_pend_hd_id.push(id)
+    lw.lw_pend_hd_ty.push(t)
+    lw.lw_pend_hd_loc.push(loc)
+    return id
+  }
   fields: Array(Int) = []
   names: Array(String) = []
   fields.push(mt_u64)
@@ -160,6 +172,27 @@ pub fn (lw: MirLower) handle_layout(t: Ty, loc: Location): Int {
     return -1
   }
   lw.lw_b.note_layout(name, mlk_record, fields, names)
+}
+
+// Completes a deferred task handle layout once all enclosing busy layouts
+// have been noted.
+pub fn (lw: MirLower) fill_handle_layout(id: Int, t: Ty, loc: Location) {
+  fields: Array(Int) = []
+  names: Array(String) = []
+  fields.push(mt_u64)
+  names.push("task")
+  fields.push(mt_str)
+  names.push("what")
+  fields.push(mt_str)
+  names.push("site")
+  if !t.is_void() {
+    fields.push(lw.field_mty(t, loc))
+    names.push("value")
+  }
+  if lw.failed() {
+    return
+  }
+  lw.lw_m.types.set_fields(id, fields, names)
 }
 
 // ---- spawn and join
@@ -954,6 +987,13 @@ pub fn (lw: MirLower) lower_typed_spawn(t: MirTask, vt: Ty) {
     } else if lw.open_now() && vt.is_void() {
       lw.at(e.loc)
       b.ret()
+    } else if lw.open_now() && vt.is_union() && vt.includes_void() {
+      v = lw.coerce(b.c_i32(0), ty_void(), vt, e.loc)
+      if !lw.failed() {
+        lw.at(e.loc)
+        b.assign(b.pl(0), b.rv_use(v))
+        b.ret()
+      }
     }
     lw.finish_at(e.loc)
     b.end_fn()

@@ -56,7 +56,16 @@ pub fn (checker_self: Checker) hash_key_problem(ty: Ty, seen: Array(String), pat
 
 // The same for a Set's element (what is "a Set element") or a Hash's key.
 pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: String, what: String): String {
-  if ty.is_integer() || ty.is_bool() || ty.is_enum() || ty.is_string() || ty.is_var() {
+  if ty.is_integer() || ty.is_bool() || ty.is_string() || ty.is_var() {
+    return ""
+  }
+  if ty.is_enum() {
+    if checker_self.own_op(ty, "==") {
+      if sig = checker_self.own_hash(ty) {
+        return ""
+      }
+      return "${ty.show()} defines its own ==, so it cannot be ${what} without its own hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
+    }
     return ""
   }
   if ty.is_float() {
@@ -142,11 +151,17 @@ pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
 // compares it by its type's methods (the runtime's _uk entries): ty, or a
 // struct among its fields at any depth, defines its own ==.
 pub fn (checker_self: Checker) key_by_methods(ty: Ty, seen: Array(String)): Bool {
-  if !ty.is_struct() || seen.has(ty_seen_key(ty)) {
+  if !(ty.is_struct() || ty.is_enum()) || seen.has(ty_seen_key(ty)) {
     return false
   }
   if checker_self.own_op(ty, "==") {
     return true
+  }
+  if ty.is_enum() {
+    if _ = checker_self.own_hash(ty) {
+      return true
+    }
+    return false
   }
   seen.push(ty_seen_key(ty))
   for f in ty.fields {
@@ -186,7 +201,16 @@ pub fn (checker_self: Checker) key_fns(key: Ty, loc: Location) {
 // and no hash is refused (equal values must hash alike). seen holds the
 // structs being looked into.
 pub fn (checker_self: Checker) hash_add_problem(ty: Ty, seen: Array(String)): String {
-  if ty.is_integer() || ty.is_bool() || ty.is_enum() || ty.is_string() || ty.is_var() {
+  if ty.is_integer() || ty.is_bool() || ty.is_string() || ty.is_var() {
+    return ""
+  }
+  if ty.is_enum() {
+    if checker_self.own_op(ty, "==") {
+      if _ = checker_self.own_hash(ty) {
+        return ""
+      }
+      return "${ty.show()} defines equals but no hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
+    }
     return ""
   }
   if ty.is_float() {
@@ -242,6 +266,15 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
   if v.is_struct() {
     checker_self.derive_hash_method(v, expr.loc)
     if sig = checker_self.hash_method(v), h = expr.receiver {
+      args: Array(Expr) = []
+      args.push(h)
+      expr.receiver = expr.args[0]
+      expr.args = args
+      expr.callee = "hash"
+      expr.resolved = sig.node.emit_name
+    }
+  } else if v.is_enum() {
+    if sig = checker_self.own_hash(v), h = expr.receiver {
       args: Array(Expr) = []
       args.push(h)
       expr.receiver = expr.args[0]

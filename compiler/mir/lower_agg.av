@@ -459,13 +459,13 @@ fn (lw: MirLower) ty_reaches_busy_rec(t: Ty, seen: Set(String)): Bool {
   false
 }
 
-// Completes deferred array element buffers and fnval signatures once the
-// outermost busy aggregate layout finishes.
+// Completes deferred array element buffers, fnval signatures, and task
+// handle layouts once the outermost busy aggregate layout finishes.
 pub fn (lw: MirLower) drain_pending_layouts {
   if lw.lw_busy_depth != 0 {
     return
   }
-  while lw.lw_pend_el_id.size > 0 || lw.lw_pend_fn_id.size > 0 {
+  while lw.lw_pend_el_id.size > 0 || lw.lw_pend_fn_id.size > 0 || lw.lw_pend_hd_id.size > 0 {
     if lw.lw_pend_el_id.size > 0 {
       ids = lw.lw_pend_el_id
       tys = lw.lw_pend_el_ty
@@ -494,6 +494,20 @@ pub fn (lw: MirLower) drain_pending_layouts {
       lw.lw_pend_fn_loc = []
       for i in 0..fids.size {
         lw.fill_fn_layout(fids[i], ftys[i], flocs[i])
+        if lw.failed() {
+          return
+        }
+      }
+    }
+    if lw.lw_pend_hd_id.size > 0 {
+      hids = lw.lw_pend_hd_id
+      htys = lw.lw_pend_hd_ty
+      hlocs = lw.lw_pend_hd_loc
+      lw.lw_pend_hd_id = []
+      lw.lw_pend_hd_ty = []
+      lw.lw_pend_hd_loc = []
+      for i in 0..hids.size {
+        lw.fill_handle_layout(hids[i], htys[i], hlocs[i])
         if lw.failed() {
           return
         }

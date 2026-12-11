@@ -1396,6 +1396,26 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
                 }
               }
             }
+          } else if e.kind == ex_struct {
+            if t = e.ty, t.is_struct() {
+              for sdef in checker_self.program.structs {
+                if sdef.name == t.name && sdef.mod_name == t.mod_name {
+                  for fl in sdef.fields {
+                    if df = fl.default {
+                      provided = false
+                      for fi, fnm in e.field_names {
+                        if fnm == fl.name && fi < e.field_exprs.size && !e.field_exprs[fi].is_default {
+                          provided = true
+                        }
+                      }
+                      if !provided && seen.add("#sdefault:${t.mod_name}.${t.name}.${fl.name}") {
+                        const_flat_expr(df, stmts, exprs)
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
           for c in callees {
             if seen.add(c) {

@@ -270,6 +270,16 @@ pub class TypeResolver {
       if _ = self.alias_ix.get(type_key(mod_name, tn.name)) {
         return
       }
+      saved_mod = self.scope_mod
+      self.scope_mod = mod_name
+      seen_alias = find_alias(tn)
+      self.scope_mod = saved_mod
+      if _ = seen_alias {
+        return
+      }
+      if _ = get_opaque_in(mod_name, tn.name) {
+        return
+      }
       if t0 = get_named(tn.name), t0.mod_name != mod_name && t0.mod_name.starts_with("std.") && !selected_from(mod_name, t0.mod_name, tn.name) {
         fail(tn.loc, std_bare_text(tn.name, t0.mod_name))
         return
@@ -627,6 +637,10 @@ pub class TypeResolver {
       if !inner.is_void() {
         inner = value_only(inner, tn)
       }
+      if inner.is_union() && inner.rec && inner.members.size == 0 {
+        fail(tn.loc, "recursive type alias ${inner.name} cannot appear directly inside another union")
+        return self.t_int
+      }
       u = ty_nilable(no_hasher(inner, tn, "an optional"))
       if u.is_union() && u.includes_void() {
         void_union_check(u, tn)
@@ -675,6 +689,10 @@ pub class TypeResolver {
         m = no_hasher(resolve(member), member, "a union")
         if !m.is_void() {
           m = value_only(m, member)
+        }
+        if m.is_union() && m.rec && m.members.size == 0 {
+          fail(member.loc, "recursive type alias ${m.name} cannot appear directly inside another union")
+          return self.t_int
         }
         parts.push(m)
       }
@@ -777,7 +795,7 @@ pub class TypeResolver {
       why = hash_type_problem(hk, hv)
       if why.size > 0 {
         fail(tn.loc, why)
-      } else if hk.is_struct() {
+      } else if hk.is_struct() || hk.is_enum() {
         use = HashKeyUse.new(tn.loc, hk)
         use.mod_name = self.scope_mod
         self.hash_key_uses.push(use)
@@ -793,7 +811,7 @@ pub class TypeResolver {
       why = set_type_problem(se)
       if why.size > 0 {
         fail(tn.loc, why)
-      } else if se.is_struct() {
+      } else if se.is_struct() || se.is_enum() {
         use = HashKeyUse.new(tn.loc, se)
         use.mod_name = self.scope_mod
         use.what = "a Set element"

@@ -643,6 +643,13 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     return res
   }
   if c == "min_by" || c == "max_by" {
+    if !want.is_var() {
+      if !ty_assignable(bt, want) {
+        checker_self.fail(b.loc, "${c} block must return ${want.show()}, got ${bt.show()}")
+        return res
+      }
+      bt = want
+    }
     if !(bt.is_integer() || bt.is_float() || bt.is_string() || bt.is_bytes()) {
       checker_self.fail(b.loc, "the key of ${c} must be a number, a String or Bytes, got ${bt.show()}")
     }

@@ -81,18 +81,26 @@ pub fn (lw: MirLower) key_leaves_of(kty: Int): Array(MirKeyLeaf) {
   out
 }
 
-// Whether the struct ty, or a struct among its fields at any depth,
-// defines its own == (the checker's key_by_methods): its hash is keyed by
-// its type's hash and equality.
+// Whether the struct or unit enum ty, or a struct or unit enum among its
+// fields at any depth, defines its own == (the checker's key_by_methods):
+// its hash is keyed by its type's hash and equality.
 pub fn (lw: MirLower) key_by_methods(ty: Ty, seen: Array(String)): Bool {
   key = "${ty.mod_name}.${ty.name}"
-  if !ty.is_struct() || seen.has(key) {
+  if (!ty.is_struct() && !ty.is_enum()) || seen.has(key) {
     return false
   }
   for ms in lw.lw_syms.methods {
-    if ms.is_method_of(ty) && ms.name == "==" && !ms.node.lazy {
-      return true
+    if ms.is_method_of(ty) && !ms.node.lazy {
+      if ms.name == "==" {
+        return true
+      }
+      if ty.is_enum() && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+        return true
+      }
     }
+  }
+  if !ty.is_struct() {
+    return false
   }
   seen.push(key)
   for f in ty.fields {
@@ -106,19 +114,22 @@ pub fn (lw: MirLower) key_by_methods(ty: Ty, seen: Array(String)): Bool {
 // How a hash passes its key: 0 an integer (the `_ik` entries), 1 a String
 // (`_sk`), 2 a struct by address (`_xk`), 3 a struct of integer, Bool and
 // enum fields of 1, 2, 4 or 8 bytes, passed as the integer of its fields
-// (`_ik`), 4 a struct hashed and compared by its type's methods, by
-// address (`_uk`).
+// (`_ik`), 4 a struct or unit enum hashed and compared by its type's
+// methods, by address (`_uk`).
 pub fn (lw: MirLower) hash_key_class(ht: Ty, loc: Location): Int {
   k = mir_hash_key(ht)
   if k.is_string() {
     return 1
   }
-  if !k.is_struct() {
+  if !k.is_struct() && !k.is_enum() {
     return 0
   }
   seen: Array(String) = []
   if lw.key_by_methods(k, seen) {
     return 4
+  }
+  if !k.is_struct() {
+    return 0
   }
   kty = lw.ty_at(k, loc, "a hash key")
   if lw.failed() {
@@ -306,13 +317,16 @@ pub fn (lw: MirLower) hash_key_arg(ht: Ty, k: MOperand, loc: Location): MOperand
     return k
   }
   kty = lw.ty_at(mir_hash_key(ht), loc, "a hash key")
-  if lw.failed() || kty == mt_i64 {
+  if lw.failed() {
     return k
   }
   b = lw.lw_b
   if kc == 2 || kc == 4 {
     t = lw.hold(k, kty)
     return lw.tmp(b.types.ptr_to(kty), b.rv_addr_raw(b.pl(t)))
+  }
+  if kty == mt_i64 {
+    return k
   }
   if kc == 3 {
     t = lw.hold(k, kty)

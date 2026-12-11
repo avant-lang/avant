@@ -898,9 +898,9 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     if b.paren {
       s = checker_self.inline_enter(b, "parallel", checker_self.inline_result(b))
       want = checker_self.return_type
-      result = checker_self.check_block_value(b)
+      result = checker_self.check_block_value_as(b, !want.is_var(), want)
       checker_self.inline_leave(s)
-      if !want.is_var() && !checker_self.has_err() {
+      if !want.is_var() && (!checker_self.has_err() || checker_self.weak_at == checker_self.errors.pushes) {
         if !ty_assignable(result, want) {
           checker_self.fail(b.body[b.body.size - 1].loc, "the lambda's result is ${want.show()}, its last expression ${result.show()}")
         }
