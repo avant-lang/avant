@@ -1,0 +1,286 @@
+// Regression tests covering bounds-check and sort size-check preservation
+// across implicit hooks and forward-declared helpers, tail switch and value
+// if lowering for Void | Error functions, lambdas, and Array.parallel thunks,
+// and switch arm bindings shadowing an enclosing Mutex.with parameter.
+
+import std.fs
+import std.process
+import std.testing
+
+fn count_substr(s: String, needle: String): Int {
+  if needle.size == 0 {
+    return 0
+  }
+  parts = s.split(needle)
+  if parts.size > 0 {
+    parts.size - 1
+  } else {
+    0
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Bounds check must not be elided across direct or helper-wrapped
+  // implicit hooks (Hash key hashing and string interpolation to_s).
+  t.test("bounds-check-preserved-across-implicit-hooks", () {
+    p_hash = "${dir}/bounds_hook_hash_direct.av"
+    _ = fs.write(p_hash, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn equals(other: Trigger): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    gc.collect()\n    h.add(self.id)\n  }\n}\n\nfn main {\n  h = Hash(Trigger, Int).new()\n  trig = Trigger {}\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    _ = h[trig]\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_hash]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_hook_hash_direct succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "direct hash hook calling gc.collect() preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_hook_hash_direct")
+    }
+    if run_res = process.output(compiler, ["run", p_hash]) {
+      t.check_eq(run_res.status, 0, "bounds_hook_hash_direct runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_hook_hash_direct prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_hook_hash_direct")
+    }
+
+    p_tos = "${dir}/bounds_hook_to_s_direct.av"
+    _ = fs.write(p_tos, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn to_s: String {\n    gc.collect()\n    \"t\"\n  }\n}\n\nfn main {\n  trig = Trigger {}\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    _ = \"\${trig}\"\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_tos]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_hook_to_s_direct succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "direct to_s hook calling gc.collect() preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_hook_to_s_direct")
+    }
+    if run_res = process.output(compiler, ["run", p_tos]) {
+      t.check_eq(run_res.status, 0, "bounds_hook_to_s_direct runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_hook_to_s_direct prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_hook_to_s_direct")
+    }
+
+    p_hash_helper = "${dir}/bounds_hook_hash_helper.av"
+    _ = fs.write(p_hash_helper, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn equals(other: Trigger): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    gc.collect()\n    h.add(self.id)\n  }\n}\n\nfn helper {\n  h = Hash(Trigger, Int).new()\n  trig = Trigger {}\n  _ = h[trig]\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_hash_helper]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_hook_hash_helper succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "0-arg helper using hash hook preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_hook_hash_helper")
+    }
+    if run_res = process.output(compiler, ["run", p_hash_helper]) {
+      t.check_eq(run_res.status, 0, "bounds_hook_hash_helper runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_hook_hash_helper prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_hook_hash_helper")
+    }
+
+    p_tos_helper = "${dir}/bounds_hook_to_s_helper.av"
+    _ = fs.write(p_tos_helper, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn to_s: String {\n    gc.collect()\n    \"t\"\n  }\n}\n\nfn helper {\n  trig = Trigger {}\n  _ = \"\${trig}\"\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_tos_helper]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_hook_to_s_helper succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "0-arg helper using to_s hook preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_hook_to_s_helper")
+    }
+    if run_res = process.output(compiler, ["run", p_tos_helper]) {
+      t.check_eq(run_res.status, 0, "bounds_hook_to_s_helper runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_hook_to_s_helper prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_hook_to_s_helper")
+    }
+    nil
+  })
+
+  // 2. Bounds check must not be elided across forward-declared helpers that
+  // invoke overloaded operators, struct defaults, parameter defaults, or
+  // string interpolation hooks.
+  t.test("bounds-check-preserved-across-forward-declared-helpers", () {
+    p_op = "${dir}/bounds_fwd_op.av"
+    _ = fs.write(p_op, "import std.gc\n\nstruct Trigger {\n  pub v: Int = 1\n\n  pub fn +(other: Trigger): Trigger {\n    gc.collect()\n    Trigger { v: self.v + other.v }\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  a = Trigger { v: 1 }\n  b = Trigger { v: 2 }\n  _ = a + b\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_op]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_op succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "forward-declared helper using overloaded + preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_op")
+    }
+    if run_res = process.output(compiler, ["run", p_op]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_op runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_op prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_op")
+    }
+
+    p_sdef = "${dir}/bounds_fwd_struct_default.av"
+    _ = fs.write(p_sdef, "import std.gc\n\nfn do_gc: Int {\n  gc.collect()\n  1\n}\n\nstruct Trigger {\n  pub v: Int = do_gc()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  _ = Trigger {}\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_sdef]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_struct_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "forward-declared helper using struct default preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_struct_default")
+    }
+    if run_res = process.output(compiler, ["run", p_sdef]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_struct_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_struct_default prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_struct_default")
+    }
+
+    p_pdef = "${dir}/bounds_fwd_param_default.av"
+    _ = fs.write(p_pdef, "import std.gc\n\nfn do_gc: Int {\n  gc.collect()\n  1\n}\n\nfn f(x: Int = do_gc()): Int {\n  x\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  _ = f()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_pdef]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_param_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "forward-declared helper using param default preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_param_default")
+    }
+    if run_res = process.output(compiler, ["run", p_pdef]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_param_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_param_default prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_param_default")
+    }
+
+    p_interp = "${dir}/bounds_fwd_interp.av"
+    _ = fs.write(p_interp, "import std.gc\n\nstruct Trigger {\n  pub v: Int = 1\n\n  pub fn to_s: String {\n    gc.collect()\n    \"t\"\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  trig = Trigger {}\n  _ = \"\${trig}\"\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_interp]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_interp succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "forward-declared helper using interpolation hook preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_interp")
+    }
+    if run_res = process.output(compiler, ["run", p_interp]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_interp runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_interp prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_interp")
+    }
+    nil
+  })
+
+  // 3. Array.sort size-change checks must not be elided when the comparator
+  // triggers implicit hooks directly or through a helper.
+  t.test("sort-size-check-preserved-across-implicit-hooks", () {
+    p_hash = "${dir}/sort_hook_hash.av"
+    _ = fs.write(p_hash, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn equals(other: Trigger): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    gc.collect()\n    h.add(self.id)\n  }\n}\n\nfn main {\n  h = Hash(Trigger, Int).new()\n  trig = Trigger {}\n  xs = [3, 1, 2]\n  xs.sort (a, b) {\n    _ = h[trig]\n    a < b\n  }\n  puts(\"\${xs[0]},\${xs[1]},\${xs[2]}\")\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_hash]) {
+      t.check_eq(dump_res.status, 0, "dump sort_hook_hash succeeds: ${dump_res.stderr}")
+      traps = count_substr(dump_res.stdout, "call avant_trap_walk(")
+      t.check(traps > 1, "sort comparator with hash hook preserves comparator size checks in MIR (found ${traps})")
+    } else _ {
+      t.fail("failed to dump sort_hook_hash")
+    }
+    if run_res = process.output(compiler, ["run", p_hash]) {
+      t.check_eq(run_res.status, 0, "sort_hook_hash runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "1,2,3", "sort_hook_hash prints 1,2,3")
+    } else _ {
+      t.fail("failed to run sort_hook_hash")
+    }
+
+    p_tos = "${dir}/sort_hook_to_s_helper.av"
+    _ = fs.write(p_tos, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn to_s: String {\n    gc.collect()\n    \"t\"\n  }\n}\n\nfn helper {\n  trig = Trigger {}\n  _ = \"\${trig}\"\n}\n\nfn main {\n  xs = [3, 1, 2]\n  xs.sort (a, b) {\n    helper()\n    a < b\n  }\n  puts(\"\${xs[0]},\${xs[1]},\${xs[2]}\")\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_tos]) {
+      t.check_eq(dump_res.status, 0, "dump sort_hook_to_s_helper succeeds: ${dump_res.stderr}")
+      traps = count_substr(dump_res.stdout, "call avant_trap_walk(")
+      t.check(traps > 1, "sort comparator calling helper with to_s hook preserves comparator size checks in MIR (found ${traps})")
+    } else _ {
+      t.fail("failed to dump sort_hook_to_s_helper")
+    }
+    if run_res = process.output(compiler, ["run", p_tos]) {
+      t.check_eq(run_res.status, 0, "sort_hook_to_s_helper runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "1,2,3", "sort_hook_to_s_helper prints 1,2,3")
+    } else _ {
+      t.fail("failed to run sort_hook_to_s_helper")
+    }
+    nil
+  })
+
+  // 4. Tail switch with Void arms in Void | Error functions (with defer) and
+  // lambdas must return Void cleanly without emitting unreachable.
+  t.test("tail-switch-void-arms-in-void-error-fn-and-lambda", () {
+    p = "${dir}/tail_switch_void_error.av"
+    _ = fs.write(p, "class MyErr: Error {\n  pub message: String\n\n  pub fn initialize(self.message) {}\n}\n\nfn step(ok: Bool): Void | MyErr {\n  if !ok {\n    return MyErr.new(\"fail\")\n  }\n}\n\nfn dispatch(k: Int, ok: Bool, log: Array(String)): Void | MyErr {\n  defer {\n    log.push(\"d\${k}\")\n  }\n  switch k {\n    case 0 {\n      step(ok)?\n    }\n    else {\n      step(ok)?\n    }\n  }\n}\n\nfn show(r: Void | MyErr): String {\n  switch r {\n    case e: MyErr {\n      \"err:\${e.message}\"\n    }\n    else {\n      \"ok\"\n    }\n  }\n}\n\nfn main {\n  log: Array(String) = []\n  r0 = show(dispatch(0, true, log))\n  r1 = show(dispatch(1, true, log))\n  r2 = show(dispatch(0, false, log))\n  f = (k: Int, ok: Bool): Void | MyErr {\n    switch k {\n      case 0 {\n        step(ok)?\n      }\n      else {\n        step(ok)?\n      }\n    }\n  }\n  l0 = show(f(0, true))\n  l1 = show(f(1, true))\n  l2 = show(f(1, false))\n  puts(\"\${r0},\${r1},\${r2}|\${log.join(\"-\")}|\${l0},\${l1},\${l2}\")\n}\n")
+    if dump_res = process.output(compiler, ["dump", p]) {
+      t.check_eq(dump_res.status, 0, "dump tail_switch_void_error succeeds: ${dump_res.stderr}")
+      t.check(!dump_res.stdout.contains("unreachable"), "tail switch with Void arms in Void | Error fn and lambda emits no unreachable in MIR")
+    } else _ {
+      t.fail("failed to dump tail_switch_void_error")
+    }
+    if dbg_res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(dbg_res.status, 0, "tail_switch_void_error runs cleanly under AVANT_VERIFY=1: ${dbg_res.stderr}")
+      t.check_eq(dbg_res.stdout.strip(), "ok,ok,err:fail|d0-d1-d0|ok,ok,err:fail", "tail_switch_void_error debug output matches")
+    } else _ {
+      t.fail("failed to run tail_switch_void_error in debug")
+    }
+    if rel_res = process.output(compiler, ["run", "--release", p]) {
+      t.check_eq(rel_res.status, 0, "tail_switch_void_error runs cleanly under --release: ${rel_res.stderr}")
+      t.check_eq(rel_res.stdout.strip(), "ok,ok,err:fail|d0-d1-d0|ok,ok,err:fail", "tail_switch_void_error release output matches")
+    } else _ {
+      t.fail("failed to run tail_switch_void_error in release")
+    }
+    nil
+  })
+
+  // 5. Value if with a Void branch targeting Void | Error (statement arm and
+  // empty arm) must initialize the Void union tag cleanly.
+  t.test("value-if-void-branch-for-void-error", () {
+    p = "${dir}/value_if_void_error.av"
+    _ = fs.write(p, "class MyErr: Error {\n  pub message: String\n\n  pub fn initialize(self.message) {}\n}\n\nfn show(r: Void | MyErr): String {\n  switch r {\n    case e: MyErr {\n      \"err:\${e.message}\"\n    }\n    else {\n      \"ok\"\n    }\n  }\n}\n\nfn check_cases(b: Bool): String {\n  x = 0\n  r1: Void | MyErr = if b {\n    x = 1\n  } else {\n    MyErr.new(\"bad1\")\n  }\n  r2: Void | MyErr = if b {\n  } else {\n    MyErr.new(\"bad2\")\n  }\n  r3: Void | MyErr = if b {\n    MyErr.new(\"bad3\")\n  } else {\n    x = 2\n  }\n  \"\${x}:\${show(r1)},\${show(r2)},\${show(r3)}\"\n}\n\nfn main {\n  puts(\"\${check_cases(true)}|\${check_cases(false)}\")\n}\n")
+    if dbg_res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(dbg_res.status, 0, "value_if_void_error runs cleanly under AVANT_VERIFY=1: ${dbg_res.stderr}")
+      t.check_eq(dbg_res.stdout.strip(), "1:ok,ok,err:bad3|2:err:bad1,err:bad2,ok", "value_if_void_error debug output matches")
+    } else _ {
+      t.fail("failed to run value_if_void_error in debug")
+    }
+    if rel_res = process.output(compiler, ["run", "--release", p]) {
+      t.check_eq(rel_res.status, 0, "value_if_void_error runs cleanly under --release: ${rel_res.stderr}")
+      t.check_eq(rel_res.stdout.strip(), "1:ok,ok,err:bad3|2:err:bad1,err:bad2,ok", "value_if_void_error release output matches")
+    } else _ {
+      t.fail("failed to run value_if_void_error in release")
+    }
+    nil
+  })
+
+  // 6. Array.parallel callbacks returning Void | Error (both with and without
+  // the ? operator) must initialize and return Void cleanly in debug and release.
+  t.test("array-parallel-returning-void-error", () {
+    p = "${dir}/array_parallel_void_error.av"
+    _ = fs.write(p, "class MyErr: Error {\n  pub message: String\n\n  pub fn initialize(self.message) {}\n}\n\nfn step(x: Int): Void | MyErr {\n  if x < 0 {\n    return MyErr.new(\"neg:\${x}\")\n  }\n}\n\nfn show(r: Void | MyErr): String {\n  switch r {\n    case e: MyErr {\n      \"err:\${e.message}\"\n    }\n    else {\n      \"ok\"\n    }\n  }\n}\n\nfn main {\n  xs = [1, 2, -3]\n  rs1 = xs.parallel((x): Void | MyErr {\n    step(x)?\n    if x == 2 {\n      MyErr.new(\"two\")\n    } else {\n      _ = x + 1\n    }\n  })\n  rs2 = xs.parallel((x): Void | MyErr {\n    if x < 0 {\n      MyErr.new(\"neg:\${x}\")\n    } else {\n      _ = x + 1\n    }\n  })\n  rs3 = xs.parallel((x): Void | MyErr {\n    step(x)?\n    switch x {\n      case 1 {\n        step(x)?\n      }\n      else {\n        step(x)?\n      }\n    }\n  })\n  puts(\"\${show(rs1[0])},\${show(rs1[1])},\${show(rs1[2])}|\${show(rs2[0])},\${show(rs2[1])},\${show(rs2[2])}|\${show(rs3[0])},\${show(rs3[1])},\${show(rs3[2])}\")\n}\n")
+    if dbg_res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(dbg_res.status, 0, "array_parallel_void_error runs cleanly under AVANT_VERIFY=1: ${dbg_res.stderr}")
+      t.check_eq(dbg_res.stdout.strip(), "ok,err:two,err:neg:-3|ok,ok,err:neg:-3|ok,ok,err:neg:-3", "array_parallel_void_error debug output matches")
+    } else _ {
+      t.fail("failed to run array_parallel_void_error in debug")
+    }
+    if rel_res = process.output(compiler, ["run", "--release", p]) {
+      t.check_eq(rel_res.status, 0, "array_parallel_void_error runs cleanly under --release: ${rel_res.stderr}")
+      t.check_eq(rel_res.stdout.strip(), "ok,err:two,err:neg:-3|ok,ok,err:neg:-3|ok,ok,err:neg:-3", "array_parallel_void_error release output matches")
+    } else _ {
+      t.fail("failed to run array_parallel_void_error in release")
+    }
+    nil
+  })
+
+  // 7. A switch arm binding with the same name as an enclosing Mutex.with
+  // parameter must not alias or overwrite the Mutex cell (same-type union,
+  // same-type ADT, and different-type union), including across outer defer.
+  t.test("switch-arm-binding-shadowing-mutex-with-param", () {
+    p_same = "${dir}/switch_shadow_mutex_same_type.av"
+    _ = fs.write(p_same, "import std.sync\n\nenum Boxed {\n  wrap(Int)\n  empty\n}\n\nfn main {\n  m = sync.Mutex(Int).new(100)\n  log: Array(String) = []\n  u: Int | String = 42\n  b: Boxed = Boxed.wrap(42)\n  m.with (x) {\n    defer {\n      log.push(\"defer:\${x}\")\n    }\n    switch u {\n      case x: Int {\n        log.push(\"u_in:\${x}\")\n        x = 999\n        log.push(\"u_mut:\${x}\")\n      }\n      case s: String {\n        log.push(s)\n      }\n    }\n    log.push(\"after_u:\${x}\")\n    switch b {\n      case wrap(x) {\n        log.push(\"adt_in:\${x}\")\n        x = 888\n        log.push(\"adt_mut:\${x}\")\n      }\n      case empty {\n        log.push(\"empty\")\n      }\n    }\n    log.push(\"after_adt:\${x}\")\n  }\n  final_v = m.with((v) { v })\n  puts(\"\${log.join(\",\")}|final:\${final_v}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_same]) {
+      t.check_eq(res.status, 0, "same-type switch arm shadowing Mutex.with param compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "u_in:42,u_mut:999,after_u:100,adt_in:42,adt_mut:888,after_adt:100,defer:100|final:100", "same-type switch arm binding does not alias or corrupt Mutex cell")
+    } else _ {
+      t.fail("failed to run switch_shadow_mutex_same_type")
+    }
+
+    p_diff = "${dir}/switch_shadow_mutex_diff_type.av"
+    _ = fs.write(p_diff, "import std.sync\n\nfn main {\n  m = sync.Mutex(String).new(\"hello\")\n  log: Array(String) = []\n  u: Int | Bool = 42\n  m.with (x) {\n    defer {\n      log.push(\"defer:\${x}\")\n    }\n    switch u {\n      case x: Int {\n        log.push(\"in:\${x}\")\n        x = 999\n        log.push(\"mut:\${x}\")\n      }\n      case b: Bool {\n        log.push(\"\${b}\")\n      }\n    }\n    log.push(\"after:\${x}\")\n  }\n  final_s = m.with((v) { v })\n  puts(\"\${log.join(\",\")}|final:\${final_s}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_diff]) {
+      t.check_eq(res.status, 0, "different-type switch arm shadowing Mutex.with param compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "in:42,mut:999,after:hello,defer:hello|final:hello", "different-type switch arm binding leaves Mutex(String) cell intact")
+    } else _ {
+      t.fail("failed to run switch_shadow_mutex_diff_type")
+    }
+    nil
+  })
+
+  t.finish()
+}

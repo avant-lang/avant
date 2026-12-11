@@ -500,7 +500,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
       v = lw.unwrap(src, uty, mt, arm.loc)
       lw.bind_scoped(arm.labels[0].bind, mt, lw.ty_at(mt, arm.loc, "a binding"), v, arm.loc, save)
     }
-    saved = save.var_keys.size > 0 || save.box_keys.size > 0 || save.cap_idx.size > 0
+    saved = save.var_keys.size > 0 || save.box_keys.size > 0 || save.cap_idx.size > 0 || save.pname_idx.size > 0
     if saved {
       lw.lw_bind_saves.push(save)
       lw.lw_bind_save_pins.push(lw.lw_ffi.pins.size)
@@ -689,7 +689,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
         }
       }
     }
-    saved = save.var_keys.size > 0 || save.box_keys.size > 0 || save.cap_idx.size > 0
+    saved = save.var_keys.size > 0 || save.box_keys.size > 0 || save.cap_idx.size > 0 || save.pname_idx.size > 0
     if saved {
       lw.lw_bind_saves.push(save)
       lw.lw_bind_save_pins.push(lw.lw_ffi.pins.size)
@@ -1077,7 +1077,13 @@ pub fn (lw: MirLower) lower_if_general(st: Stmt, mode: Int, dest: Int, want: Ty?
   b = lw.lw_b
   belse = b.block()
   join = belse
-  has_else = st.else_body.size > 0 || lw.lw_cov.on
+  void_else = false
+  if mode == 1 && st.else_body.size == 0 {
+    if w = want, w.is_union() && w.includes_void() {
+      void_else = true
+    }
+  }
+  has_else = st.else_body.size > 0 || lw.lw_cov.on || void_else
   if has_else {
     join = b.block()
   }
@@ -1178,6 +1184,16 @@ pub fn (lw: MirLower) lower_branch_in(body: Array(Stmt), mode: Int, dest: Int, w
       }
     }
     lw.lower_stmt(st)
+  }
+  if mode == 1 && !lw.failed() && lw.open_now() {
+    if w = want, w.is_union() && w.includes_void() {
+      loc = if body.size > 0 { body[body.size - 1].loc } else { lw.lw_fn_loc }
+      v = lw.coerce(b.c_i32(0), ty_void(), w, loc)
+      if !lw.failed() {
+        lw.at(loc)
+        b.assign(b.pl(dest), b.rv_use(v))
+      }
+    }
   }
 }
 

@@ -1108,6 +1108,13 @@ pub fn (lw: MirLower) lower_par_thunk(t: MirTask) {
         lw.at(e.loc)
         b.assign(b.pl(0), b.rv_use(got0))
         b.ret()
+      } else if lw.open_now() && want.is_union() && want.includes_void() {
+        v0 = lw.coerce(b.c_i32(0), ty_void(), want, e.loc)
+        if !lw.failed() {
+          lw.at(e.loc)
+          b.assign(b.pl(0), b.rv_use(v0))
+          b.ret()
+        }
       }
       lw.finish_at(e.loc)
       b.end_fn()
@@ -1117,7 +1124,12 @@ pub fn (lw: MirLower) lower_par_thunk(t: MirTask) {
       lw.lower_par_store(t, l, wm)
       return
     }
-    if got = lw.task_value(bl, want), lw.open_now() {
+    val: MOperand? = lw.task_value(bl, want)
+    if _ = val {
+    } else if !lw.failed() && lw.open_now() && want.is_union() && want.includes_void() {
+      val = lw.coerce(b.c_i32(0), ty_void(), want, e.loc)
+    }
+    if got = val, !lw.failed() && lw.open_now() {
       lw.at(e.loc)
       ot = lw.elem_of(oty)
       r = lw.tmp(ot, b.rv_use(got))

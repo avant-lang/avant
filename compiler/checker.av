@@ -1426,17 +1426,46 @@ pub class Checker {
           }
         }
       }
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       check_block(stmt.then_body, expected, false)
+      then_ph = self.pending_handles
+      then_pa = self.pending_arrays
       cap_kill_assigned_in(stmt.then_body)
       pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
       pop_loop_facts(saved_facts)
       if stmt.else_bind.size > 0 {
+        self.pending_handles = saved_ph.dup()
+        self.pending_arrays = saved_pa.dup()
         check_else_bind(stmt)
         return
       }
       if stmt.else_body.size > 0 {
+        self.pending_handles = saved_ph.dup()
+        self.pending_arrays = saved_pa.dup()
         check_block(stmt.else_body, expected, false)
+        else_ph = self.pending_handles
+        else_pa = self.pending_arrays
         cap_kill_assigned_in(stmt.else_body)
+        branch_h: Array(Array(String)) = []
+        branch_a: Array(Array(String)) = []
+        if !block_leaves(stmt.then_body) {
+          branch_h.push(then_ph)
+          branch_a.push(then_pa)
+        }
+        if !block_leaves(stmt.else_body) {
+          branch_h.push(else_ph)
+          branch_a.push(else_pa)
+        }
+        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+      } else {
+        branch_h: Array(Array(String)) = [saved_ph]
+        branch_a: Array(Array(String)) = [saved_pa]
+        if !block_leaves(stmt.then_body) {
+          branch_h.push(then_ph)
+          branch_a.push(then_pa)
+        }
+        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       }
       if at_tail && !expected.is_void() {
         ok = false
@@ -1777,6 +1806,8 @@ pub class Checker {
         loop_drops_error(got, cond.loc)
       }
       refuse_bind_outer_name(stmt, stmt.loc)
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       self.push_scope()
       bind(stmt.bind, success)
       if stmt.for_kind == 7 {
@@ -1786,8 +1817,12 @@ pub class Checker {
       check_body(stmt.then_body, expected, false)
       self.pending_unmask_names(then_masked)
       self.pop_scope()
+      then_ph = self.pending_handles
+      then_pa = self.pending_arrays
       cap_kill_assigned_in(stmt.then_body)
       if stmt.else_bind.size > 0 {
+        self.pending_handles = saved_ph.dup()
+        self.pending_arrays = saved_pa.dup()
         if fty = check_else_bind(stmt) {
           self.push_scope()
           bind(stmt.else_bind, fty)
@@ -1795,11 +1830,47 @@ pub class Checker {
           check_body(stmt.else_body, expected, false)
           self.pending_unmask_names(else_masked)
           self.pop_scope()
+          else_ph = self.pending_handles
+          else_pa = self.pending_arrays
           cap_kill_assigned_in(stmt.else_body)
+          branch_h: Array(Array(String)) = []
+          branch_a: Array(Array(String)) = []
+          if !block_leaves(stmt.then_body) {
+            branch_h.push(then_ph)
+            branch_a.push(then_pa)
+          }
+          if !block_leaves(stmt.else_body) {
+            branch_h.push(else_ph)
+            branch_a.push(else_pa)
+          }
+          finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
         }
       } else if stmt.else_body.size > 0 {
+        self.pending_handles = saved_ph.dup()
+        self.pending_arrays = saved_pa.dup()
         check_block(stmt.else_body, expected, false)
+        else_ph = self.pending_handles
+        else_pa = self.pending_arrays
         cap_kill_assigned_in(stmt.else_body)
+        branch_h: Array(Array(String)) = []
+        branch_a: Array(Array(String)) = []
+        if !block_leaves(stmt.then_body) {
+          branch_h.push(then_ph)
+          branch_a.push(then_pa)
+        }
+        if !block_leaves(stmt.else_body) {
+          branch_h.push(else_ph)
+          branch_a.push(else_pa)
+        }
+        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+      } else {
+        branch_h: Array(Array(String)) = [saved_ph]
+        branch_a: Array(Array(String)) = [saved_pa]
+        if !block_leaves(stmt.then_body) {
+          branch_h.push(then_ph)
+          branch_a.push(then_pa)
+        }
+        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       }
       if at_tail && !expected.is_void() {
         ok = false
@@ -1862,7 +1933,8 @@ pub class Checker {
   }
 
   // Whether `name` resolves as a local/parameter, an implicit field of the
-  // receiver, or a zero-argument method of the receiver.
+  // receiver, a zero-argument method of the receiver, or a module constant in
+  // scope.
   pub fn root_is_value(name: String): Bool {
     if v = lookup(name) {
       return true
@@ -1871,6 +1943,9 @@ pub class Checker {
       return true
     }
     if st = self.bare_receiver(), receiver_method_fits(st, name, 0) {
+      return true
+    }
+    if self.has_const_in_scope(name) {
       return true
     }
     false
@@ -1900,9 +1975,10 @@ pub class Checker {
     nil
   }
 
-  // A module name used as a bare qualifier that is also a method of the
-  // receiver: nothing wins silently; an error naming both ways out, and
-  // true.
+  // A module name used as a bare qualifier that is also a 0-arg method or
+  // field (`field_named`) of the receiver: nothing wins silently; an error
+  // naming both ways out, and true (enforced by check_method_call_of,
+  // check_name, and check_module_fn_value).
   pub fn module_is_method(name: String, loc: Location): Bool {
     if st = self.bare_receiver(), receiver_method_fits(st, name, 0) {
       fail(loc, "${name} is both a module and a method of ${st.show()}; write ${self.self_name}.${name} for the method, or give the method another name to use the module")
@@ -2097,12 +2173,35 @@ pub class Checker {
     }
   }
 
+  fn pending_has_in(hs: Array(String), arrs: Array(String), handle: String, arr: String): Bool {
+    for i, h in hs {
+      if h == handle && arrs[i] == arr {
+        return true
+      }
+    }
+    false
+  }
+
+  fn finish_pending_branches(saved_h: Array(String), saved_a: Array(String), branch_h: Array(Array(String)), branch_a: Array(Array(String))) {
+    self.merge_pending_branches(saved_h, saved_a, branch_h, branch_a)
+    for b_idx, bh in branch_h {
+      ba = branch_a[b_idx]
+      for j, xh in bh {
+        xa = ba[j]
+        if !pending_has_in(saved_h, saved_a, xh, xa) && !self.pending_has_pair(xh, xa) {
+          self.pending_handles.push(xh)
+          self.pending_arrays.push(xa)
+        }
+      }
+    }
+  }
+
   // One element of a condition list: a binding (bound in the current
   // scope to the success part) or a Bool test.
-  pub fn check_cond_element(el: Stmt) {
+  pub fn check_cond_element(el: Stmt, may_clear: Bool) {
     if cond = el.cond {
       if self.pending_arrays.size > 0 {
-        self.scan_pending_expr(cond)
+        self.scan_pending_expr_mode(cond, may_clear)
       }
       got = check_expr(cond)
       self.register_spawn_pending_expr(cond, el.bind)
@@ -2135,28 +2234,59 @@ pub class Checker {
     saved_for = self.walk.for_names.size
     self.push_scope()
     then_masked: Array(String) = []
-    for el in stmt.pre {
-      check_cond_element(el)
+    for i, el in stmt.pre {
+      check_cond_element(el, i == 0)
       if el.bind.size > 0 {
         then_masked.concat(self.pending_mask_names([el.bind]))
       }
     }
-    check_cond_element(stmt)
+    check_cond_element(stmt, stmt.pre.size == 0)
     if stmt.bind.size > 0 {
       then_masked.concat(self.pending_mask_names([stmt.bind]))
     }
+    self.pending_unmask_names(then_masked)
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
+    then_masked = self.pending_mask_names(then_masked)
     check_body(stmt.then_body, expected, false)
     self.pending_unmask_names(then_masked)
     self.pop_scope()
     self.end_for_vars(saved_for)
+    then_ph = self.pending_handles
+    then_pa = self.pending_arrays
     cap_kill_assigned_in(stmt.then_body)
     if stmt.else_bind.size > 0 {
+      self.pending_handles = saved_ph.dup()
+      self.pending_arrays = saved_pa.dup()
       check_else_bind(stmt)
       return
     }
     if stmt.else_body.size > 0 {
+      self.pending_handles = saved_ph.dup()
+      self.pending_arrays = saved_pa.dup()
       check_block(stmt.else_body, expected, false)
+      else_ph = self.pending_handles
+      else_pa = self.pending_arrays
       cap_kill_assigned_in(stmt.else_body)
+      branch_h: Array(Array(String)) = []
+      branch_a: Array(Array(String)) = []
+      if !block_leaves(stmt.then_body) {
+        branch_h.push(then_ph)
+        branch_a.push(then_pa)
+      }
+      if !block_leaves(stmt.else_body) {
+        branch_h.push(else_ph)
+        branch_a.push(else_pa)
+      }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+    } else {
+      branch_h: Array(Array(String)) = [saved_ph]
+      branch_a: Array(Array(String)) = [saved_pa]
+      if !block_leaves(stmt.then_body) {
+        branch_h.push(then_ph)
+        branch_a.push(then_pa)
+      }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
     }
     if at_tail && !expected.is_void() {
       if if_fallthrough(stmt) {
@@ -2836,12 +2966,16 @@ pub class Checker {
       if s = ty_success_part(left) {
         payload = s
       }
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       self.push_scope()
       bind(guard.ident, fty)
       else_masked = self.pending_mask_names([guard.ident])
       check_body(guard.else_body, self.return_type, false)
       self.pending_unmask_names(else_masked)
       self.pop_scope()
+      self.pending_handles = saved_ph
+      self.pending_arrays = saved_pa
       cap_kill_assigned_in(guard.else_body)
       if !self.has_err() && !block_leaves(guard.else_body) {
         fail(guard.loc, "the block of else ${guard.ident} must leave (return, break, continue or exit): after the guard the value is the success, so a failure cannot go on")
@@ -5104,6 +5238,8 @@ pub class Checker {
             fail_alone(expr.loc, "${ty.show()} has private fields (${f.name}); a literal outside module ${ty.mod_name} cannot build it")
             private_said = true
           }
+        } else if f.ty.is_carray() {
+          // Inline array fields are zero-initialized automatically.
         } else if f.defaulted {
           splice_struct_default(expr, ty, f)
         } else {
@@ -5182,11 +5318,13 @@ pub class Checker {
       expr.implicit_field = true
       return carray_member(expr, field_ty, carray_here)
     }
-    if k = self.known_mods.get(expr.ident), qualifier_ok(expr.ident, self.current_module) {
-      if module_is_method(expr.ident, expr.loc) {
-        return t_int()
+    if !self.has_const_in_scope(expr.ident) {
+      if k = self.known_mods.get(expr.ident), qualifier_ok(expr.ident, self.current_module) {
+        if module_is_method(expr.ident, expr.loc) {
+          return t_int()
+        }
+        return ty_module(expr.ident)
       }
-      return ty_module(expr.ident)
     }
     // A bare method name is a call on the receiver.
     if r = bare_method_call(expr, expr.ident, 0) {
@@ -7284,6 +7422,14 @@ pub class Checker {
     tn.mod_name = recv.mod_name
     saved = self.resolver.scope_mod
     self.resolver.scope_mod = self.current_module
+    if recv.mod_name.size > 0 && recv.mod_name != self.current_module {
+      if al = self.resolver.find_alias(tn) {
+        if !(al.vis && imported_by(self.current_module, recv.mod_name)) {
+          self.resolver.scope_mod = saved
+          return false
+        }
+      }
+    }
     got = self.resolver.generic_alias_target(tn)
     self.resolver.scope_mod = saved
     if g = got {
@@ -7441,6 +7587,7 @@ pub class Checker {
             return t_int()
           }
           if k = self.known_mods.get(recv.ident), qualifier_ok(recv.ident, self.current_module) {
+            // module_is_method checks both 0-arg methods and receiver fields (field_named), enforcing the ambiguity diagnostic when a field shares a module's name.
             if module_is_method(recv.ident, recv.loc) {
               return t_int()
             }
@@ -7885,34 +8032,68 @@ pub class Checker {
     }
     // An arm that leaves (its last statement a return, break or
     // continue) gives no value and joins nothing.
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
     if stmt_mode {
       // A switch used as a statement: every arm is a block of
       // statements, as an `if`'s branches; a value an arm ends with is
       // dropped under the discard rule.
+      branch_h: Array(Array(String)) = []
+      branch_a: Array(Array(String)) = []
       for sarm in expr.cases {
+        self.pending_handles = saved_ph.dup()
+        self.pending_arrays = saved_pa.dup()
         check_switch_stmts_arm(sarm, disc)
+        if !arm_leaves(sarm.body) {
+          branch_h.push(self.pending_handles)
+          branch_a.push(self.pending_arrays)
+        }
       }
       if expr.has_else {
+        self.pending_handles = saved_ph.dup()
+        self.pending_arrays = saved_pa.dup()
         check_switch_stmts(expr.else_body, "", t_void())
+        if !arm_leaves(expr.else_body) {
+          branch_h.push(self.pending_handles)
+          branch_a.push(self.pending_arrays)
+        }
+      } else if !countable {
+        branch_h.push(saved_ph)
+        branch_a.push(saved_pa)
       }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       return t_void()
     }
     branch_tys: Array(Ty) = []
     branch_locs: Array(Location) = []
+    branch_h: Array(Array(String)) = []
+    branch_a: Array(Array(String)) = []
     for c in expr.cases {
+      self.pending_handles = saved_ph.dup()
+      self.pending_arrays = saved_pa.dup()
       bt = check_switch_branch_arm(c, disc, has_want, want)
       if !arm_leaves(c.body) {
         branch_tys.push(bt)
         branch_locs.push(arm_value_loc(c.body, expr.loc))
+        branch_h.push(self.pending_handles)
+        branch_a.push(self.pending_arrays)
       }
     }
     if expr.has_else {
+      self.pending_handles = saved_ph.dup()
+      self.pending_arrays = saved_pa.dup()
       et = check_switch_branch(expr.else_body, has_want, want)
       if !arm_leaves(expr.else_body) {
         branch_tys.push(et)
         branch_locs.push(arm_value_loc(expr.else_body, expr.loc))
+        branch_h.push(self.pending_handles)
+        branch_a.push(self.pending_arrays)
       }
+    } else if !countable {
+      branch_h.push(saved_ph)
+      branch_a.push(saved_pa)
     }
+    finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
     all_void = true
     any_void = false
     for branch_ty in branch_tys {
@@ -8755,6 +8936,7 @@ pub class Checker {
       st = b.body[i]
       if i == n - 1 && want_value {
         if st.kind == st_if && st.else_body.size > 0 {
+          self.scan_pending_if_head(st)
           if !has_want || want.is_void() || want.includes_void() {
             self.ctx.if_void_ok = true
           }
@@ -9074,25 +9256,40 @@ pub class Checker {
     self.ctx.if_void_ok = false
     self.push_scope()
     then_masked: Array(String) = []
-    for el in stmt.pre {
-      check_cond_element(el)
+    for i, el in stmt.pre {
+      check_cond_element(el, i == 0)
       if el.bind.size > 0 {
         then_masked.concat(self.pending_mask_names([el.bind]))
       }
     }
-    check_cond_element(stmt)
+    check_cond_element(stmt, stmt.pre.size == 0)
     if stmt.bind.size > 0 {
       then_masked.concat(self.pending_mask_names([stmt.bind]))
     }
+    self.pending_unmask_names(then_masked)
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
+    then_masked = self.pending_mask_names(then_masked)
     t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
     self.pending_unmask_names(then_masked)
     self.pop_scope()
+    then_ph = self.pending_handles
+    then_pa = self.pending_arrays
     if stmt.opt_chain {
       if a = t1, a.is_void() {
+        branch_h: Array(Array(String)) = [saved_ph]
+        branch_a: Array(Array(String)) = [saved_pa]
+        if !block_leaves(stmt.then_body) {
+          branch_h.push(then_ph)
+          branch_a.push(then_pa)
+        }
+        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
         stmt.else_body = [stmt_expr(stmt.loc, Expr.new(ex_void, stmt.loc))]
         return t_void()
       }
     }
+    self.pending_handles = saved_ph.dup()
+    self.pending_arrays = saved_pa.dup()
     t2: Ty? = nil
     if stmt.else_bind.size > 0 {
       if fty = check_else_bind(stmt) {
@@ -9106,6 +9303,19 @@ pub class Checker {
     } else {
       t2 = check_value_branch(stmt.else_body, has_want, want, void_ok)
     }
+    else_ph = self.pending_handles
+    else_pa = self.pending_arrays
+    branch_h: Array(Array(String)) = []
+    branch_a: Array(Array(String)) = []
+    if t1.is_some() {
+      branch_h.push(then_ph)
+      branch_a.push(then_pa)
+    }
+    if t2.is_some() {
+      branch_h.push(else_ph)
+      branch_a.push(else_pa)
+    }
+    finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
     if self.has_err() {
       return t_int()
     }

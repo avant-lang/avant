@@ -568,6 +568,15 @@ pub fn (lw: MirLower) bind_scoped(name: String, t: Ty, ty: Int, v: MOperand, loc
     save.cap_prev.push(lw.lw_cl.caps[ci])
     lw.lw_cl.caps[ci] = ""
   }
+  pi = 0
+  while pi < lw.lw_task.pnames.size {
+    if lw.lw_task.pnames[pi] == name {
+      save.pname_idx.push(pi)
+      save.pname_prev.push(lw.lw_task.pnames[pi])
+      lw.lw_task.pnames[pi] = ""
+    }
+    pi += 1
+  }
   if lw.name_in_box(name) {
     bkey = mir_box_key(name, t)
     if lw.lw_cl.box_ready.has(bkey) {
@@ -619,6 +628,11 @@ pub fn (lw: MirLower) restore_scoped(save: MirBindSave) {
     lw.lw_cl.caps[save.cap_idx[k]] = save.cap_prev[k]
     k -= 1
   }
+  m = save.pname_idx.size - 1
+  while m >= 0 {
+    lw.lw_task.pnames[save.pname_idx[m]] = save.pname_prev[m]
+    m -= 1
+  }
 }
 
 // Restores `save` and returns a MirBindSave holding the bindings that were
@@ -652,6 +666,14 @@ pub fn (lw: MirLower) swap_scoped(save: MirBindSave): MirBindSave {
     cur.cap_prev.push(lw.lw_cl.caps[ci])
     lw.lw_cl.caps[ci] = save.cap_prev[k]
     k -= 1
+  }
+  m = save.pname_idx.size - 1
+  while m >= 0 {
+    pi = save.pname_idx[m]
+    cur.pname_idx.push(pi)
+    cur.pname_prev.push(lw.lw_task.pnames[pi])
+    lw.lw_task.pnames[pi] = save.pname_prev[m]
+    m -= 1
   }
   cur
 }

@@ -1368,6 +1368,9 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
   if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
     return none
   }
+  if checker_self.has_const_in_scope(segs[0]) {
+    return none
+  }
   ty: Ty? = nil
   if segs.size == 1 {
     if t = checker_self.named_type_seen(segs[0]) {
@@ -1469,6 +1472,9 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
     if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, name, 0) {
       return ""
     }
+    if checker_self.has_const_in_scope(name) {
+      return ""
+    }
     if k = checker_self.known_mods.get(name) {
       return ""
     }
@@ -1503,6 +1509,9 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
     return ""
   }
   if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, root.ident, 0) {
+    return ""
+  }
+  if checker_self.has_const_in_scope(root.ident) {
     return ""
   }
   segs: Array(String) = []
@@ -1545,6 +1554,9 @@ pub fn (checker_self: Checker) receiver_clash(recv: Expr): String {
       return ""
     }
     if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, name, 0) {
+      return ""
+    }
+    if checker_self.has_const_in_scope(name) {
       return ""
     }
     if k = checker_self.known_mods.get(name) {
@@ -1621,6 +1633,9 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
   if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
     return none
   }
+  if checker_self.has_const_in_scope(segs[0]) {
+    return none
+  }
   if segs.size == 1 {
     if t = checker_self.named_type_seen(segs[0]), t.is_enum() || t.is_adt() {
       return t
@@ -1673,6 +1688,9 @@ pub fn (checker_self: Checker) clayout_type_named(recv: Expr): Ty? {
     return none
   }
   if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
+    return none
+  }
+  if checker_self.has_const_in_scope(segs[0]) {
     return none
   }
   if segs.size == 1 {

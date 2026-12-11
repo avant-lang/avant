@@ -1386,7 +1386,7 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
   }
   if pa = stmt.pre[0].target, at = checker_self.lookup(pa.ident), at.is_array() {
     p = checker_self.walk_proof(stmt.body, at, av_reorders)
-    if p.ok && p.callees.size == 0 && !p.hooks {
+    if p.ok && p.callees.size == 0 && !p.hooks && !p.any_hook {
       stmt.walk_proven = true
     } else if p.ok {
       w = WalkPending.new(at, p.callees)
@@ -1403,7 +1403,7 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
 pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array: Ty, elem: Ty) {
   expr.walk_proven = false
   p = checker_self.walk_proof(b.body, array, av_reorders)
-  if p.ok && p.callees.size == 0 && !p.hooks {
+  if p.ok && p.callees.size == 0 && !p.hooks && !p.any_hook {
     expr.walk_proven = true
   } else if p.ok {
     w = WalkPending.new(array, p.callees)
@@ -1428,6 +1428,9 @@ pub fn (checker_self: Checker) note_sort_proof(expr: Expr, b: Block, array: Ty) 
   if !p.ok || p.hooks {
     return
   }
+  if p.any_hook && checker_self.any_hook_calls_opaque() {
+    return
+  }
   for c in p.callees {
     if !c.starts_with("@opaque:") {
       return
@@ -1450,6 +1453,10 @@ pub class WalkProof {
   // program unseen on a value whose type may lead to the Array's: the
   // proof then waits for those methods' summary too.
   pub hooks: Bool = false
+  // An interpolation, Hash/Set literal, Hash index, composite comparison, or
+  // Array/Hash/Set hook builtin may invoke an implicit hook (`==`, `hash`,
+  // `compare`, `to_s`) even on a value whose type does not reach the Array.
+  pub any_hook: Bool = false
   // ty_may_reach's answers (Checker.walk_reach): the walked type's text
   // and the other type's, joined.
   pub reach: Hash(String, Bool)
@@ -1623,6 +1630,42 @@ fn wp_expr(p: WalkProof, e: Expr) {
     }
   }
   is_set_lit = if et = e.ty { et.is_set() } else { false }
+  if e.resolved.size == 0 && !p.any_hook {
+    if k == ex_interp {
+      for pt in e.parts {
+        if _ = pt.expr {
+          p.any_hook = true
+          break
+        }
+      }
+    } else if k == ex_hash_lit {
+      if e.elems.size > 0 {
+        p.any_hook = true
+      }
+    } else if k == ex_array && is_set_lit {
+      if e.elems.size > 0 {
+        p.any_hook = true
+      }
+    } else if k == ex_index {
+      if l = e.left, lt = l.ty, lt.is_hash() {
+        p.any_hook = true
+      }
+    } else if k == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
+      if l = e.left, lt = l.ty, lt.is_struct() || lt.is_array() || lt.is_union() || lt.is_hash() || lt.is_set() {
+        p.any_hook = true
+      }
+    } else if k == ex_call || (k == ex_field && e.method_call) {
+      bname = if k == ex_field { e.ident } else { e.callee }
+      brecv = if k == ex_field { e.object } else { e.receiver }
+      if is_implicit_hook_builtin(bname) {
+        p.any_hook = true
+      } else if br = brecv, brt = br.ty {
+        if (brt.is_array() && !plain_array_method(bname) && !array_verb_has(bname, av_shrinks)) || brt.is_hash() || brt.is_set() {
+          p.any_hook = true
+        }
+      }
+    }
+  }
   if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || k == ex_hash_lit || (k == ex_array && is_set_lit) || (k == ex_field && e.method_call)) {
     // A builtin, an index or an operator: it may run an element's ==,
     // hash, compare or to_s on what it is given.
@@ -2096,13 +2139,11 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
   for w in checker_self.walk.walk_pending {
     may = ws_answers(ws, w.arr, checker_self.walk.walk_reach)
     key = canon_ty_key(w.arr)
-    has_given = w.callees.size == 0
-    if !has_given {
-      for c_chk in w.callees {
-        if !c_chk.starts_with("@opaque:") {
-          has_given = true
-          break
-        }
+    has_given = false
+    for c_chk in w.callees {
+      if !c_chk.starts_with("@opaque:") {
+        has_given = true
+        break
       }
     }
     ok = true

@@ -92,6 +92,8 @@ pub class MirBindSave {
   pub box_prev: Array(Int) = []
   pub cap_idx: Array(Int) = []
   pub cap_prev: Array(String) = []
+  pub pname_idx: Array(Int) = []
+  pub pname_prev: Array(String) = []
 
   fn initialize {
   }
@@ -940,6 +942,15 @@ pub class MirLower {
         self.lw_b.assign(self.lw_b.pl(0), self.lw_b.rv_use(self.lw_b.c_i32(0)))
       }
       self.ret_fn()
+      return
+    }
+    if rt = self.lw_ret_ty, rt.is_union() && rt.includes_void() {
+      v = self.coerce(self.lw_b.c_i32(0), ty_void(), rt, loc)
+      if !self.failed() {
+        at(loc)
+        self.lw_b.assign(self.lw_b.pl(0), self.lw_b.rv_use(v))
+        self.ret_fn()
+      }
       return
     }
     self.lw_b.unreachable()

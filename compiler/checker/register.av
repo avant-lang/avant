@@ -596,14 +596,17 @@ pub fn (checker_self: Checker) check_aliases {
     checker_self.note_type_owner(al.name, al.mod_name, al.vis)
   }
   saved = checker_self.current_module
+  saved_scope = checker_self.resolver.scope_mod
   for al2 in checker_self.program.aliases {
     checker_self.clear_poison()
     checker_self.current_module = al2.mod_name
+    checker_self.resolver.scope_mod = al2.mod_name
     probe = TypeName.new(al2.loc, al2.name)
     probe.mod_name = al2.mod_name
     if g = checker_self.resolver.generic_alias_target(probe) {
       // An alias of a generic type names the generic, resolved with each
-      // use's type arguments.
+      // use's type arguments; still verify the target itself is visible here.
+      _ = checker_self.type_part_seen(clone_type_name(al2.target))
       continue
     }
     mark = checker_self.err_count()
@@ -614,6 +617,7 @@ pub fn (checker_self: Checker) check_aliases {
     }
   }
   checker_self.current_module = saved
+  checker_self.resolver.scope_mod = saved_scope
 }
 
 pub fn (checker_self: Checker) check_type_name(name: String, loc: Location, what: String) {

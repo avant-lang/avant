@@ -37,9 +37,23 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
     }
     if i == body.size - 1 && st.kind == st_expr && lw.lw_ret != mt_void {
       if e = st.expr, et = e.ty, et.is_void() && e.kind == ex_switch {
-        // A last switch whose every arm leaves: a statement; nothing
-        // follows it.
+        // A last switch whose arms leave or yield Void: lower as a
+        // statement; if control falls through in a Void-union function,
+        // return the Void member after running deferred blocks.
         lw.lower_stmt(st)
+        if !lw.failed() && lw.open_now() {
+          if rt = lw.lw_ret_ty, rt.is_union() && rt.includes_void() {
+            v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), rt, st.loc)
+            if !lw.failed() {
+              lw.at(st.loc)
+              lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(v))
+              lw.unpin_all_scoped()
+              if lw.open_now() {
+                lw.ret_fn()
+              }
+            }
+          }
+        }
         return
       }
       if e = st.expr, ast_is_exit_call(e) {

@@ -575,6 +575,9 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
           continue
         }
         if t.mod_name.size > 0 {
+          if !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
+            return nil
+          }
           if ty = checker_self.resolver.get_named_in(t.mod_name, t.name) {
             return ty
           }
@@ -589,6 +592,9 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
             return ty
           }
         }
+        return nil
+      }
+      if t.mod_name.size > 0 && !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
         return nil
       }
       saved_r = checker_self.resolver.scope_mod
@@ -1185,7 +1191,7 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
   saved = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = fnn.mod_name
   found = checker_self.resolver.find_alias(tn)
-  if al = found, al.vis && al.mod_name != fnn.mod_name {
+  if al = found, al.vis && al.mod_name != fnn.mod_name && checker_self.imported_by(fnn.mod_name, al.mod_name) {
     if tn.args.size == 0 {
       if g = checker_self.resolver.generic_alias_target(tn) {
         // A generic alias is resolved with its arguments where it is
@@ -1214,7 +1220,7 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
       cur_found = checker_self.resolver.find_alias(cur_tn)
       cur_al = cur_found ?? break
       if cur_al.mod_name != fnn.mod_name {
-        if cur_al.vis {
+        if cur_al.vis && checker_self.imported_by(fnn.mod_name, cur_al.mod_name) {
           if g = checker_self.resolver.generic_alias_target(cur_tn) {
             slot = type_slot(g.mod_name, g.name)
             if !via_templates.has(slot) {

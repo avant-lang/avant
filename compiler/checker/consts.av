@@ -197,6 +197,34 @@ pub fn (checker_self: Checker) find_const(name: String, from_mod: String, loc: L
   found
 }
 
+// Whether a module constant named name is in scope in the current module
+// (either declared here or pub in an imported module), without reporting
+// ambiguity errors.
+pub fn (checker_self: Checker) has_const_in_scope(name: String): Bool {
+  if checker_self.const_list.size == 0 {
+    return false
+  }
+  from_mod = checker_self.current_module
+  if checker_self.const_at(from_mod, name).is_some() {
+    return true
+  }
+  for info in checker_self.program.mods {
+    if info.name == from_mod {
+      for imp in info.imports {
+        if imp != from_mod {
+          if cv = checker_self.const_at(imp, name) {
+            if d = cv.def, d.vis {
+              return true
+            }
+          }
+        }
+      }
+      break
+    }
+  }
+  false
+}
+
 // `m.name`: the pub constant name of module m, which from_mod imports (or
 // m is from_mod itself), else nil.
 pub fn (checker_self: Checker) find_qualified_const(m: String, name: String, from_mod: String): ConstVal? {
@@ -273,6 +301,9 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
             return nil
           }
           if st2 = checker_self.bare_receiver(), checker_self.receiver_method_fits(st2, root.ident, 0) {
+            return nil
+          }
+          if checker_self.has_const_in_scope(root.ident) {
             return nil
           }
         }
