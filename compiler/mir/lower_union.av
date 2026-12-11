@@ -856,7 +856,7 @@ pub fn (lw: MirLower) branch_failure(src: Int, uty: Ty, fails: Array(Ty), bfail:
 // as the result type); otherwise the value is the success part.
 pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
   b = lw.lw_b
-  if inner = e.inner, uty = inner.ty, ret = lw.lw_ret_ty {
+  if inner = e.inner, uty = inner.ty {
     ity = lw.ety(inner)
     u = lw.lower_expr(inner)
     if lw.failed() {
@@ -910,20 +910,22 @@ pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
       b.at(bok)
       return lw.unwrap(src, uty, success, e.loc)
     }
-    if ret.same_as(uty) {
-      b.assign(b.pl(0), b.rv_use(b.copy_local(src)))
-    } else if fails.size == 1 {
-      fv = lw.coerce(lw.unwrap(src, uty, fails[0], e.loc), fails[0], ret, e.loc)
-      b.assign(b.pl(0), b.rv_use(fv))
-    } else {
-      b.assign(b.pl(0), b.rv_use(lw.retag(b.copy_local(src), uty, ret, e.loc)))
+    if ret = lw.lw_ret_ty {
+      if ret.same_as(uty) {
+        b.assign(b.pl(0), b.rv_use(b.copy_local(src)))
+      } else if fails.size == 1 {
+        fv = lw.coerce(lw.unwrap(src, uty, fails[0], e.loc), fails[0], ret, e.loc)
+        b.assign(b.pl(0), b.rv_use(fv))
+      } else {
+        b.assign(b.pl(0), b.rv_use(lw.retag(b.copy_local(src), uty, ret, e.loc)))
+      }
+      lw.unpin_all()
+      if lw.open_now() {
+        b.ret()
+      }
+      b.at(bok)
+      return lw.unwrap(src, uty, success, e.loc)
     }
-    lw.unpin_all()
-    if lw.open_now() {
-      b.ret()
-    }
-    b.at(bok)
-    return lw.unwrap(src, uty, success, e.loc)
   }
   lw.refuse(e.loc, "postfix ? here")
   b.c_i32(0)

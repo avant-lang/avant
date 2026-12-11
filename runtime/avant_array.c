@@ -2096,6 +2096,10 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
   if (!input || !sa_raw || !rank || !tmp_raw || !count || !out || n <= 0) {
     return 0;
   }
+  if (rank_arr == count_arr || sa_arr == tmp_arr || input_arr == out_arr ||
+      rank == count || sa_raw == tmp_raw || input == out) {
+    avant_trap_text("avant_bwt_transform: aliased buffers");
+  }
   /* Work in 32-bit indices inside the caller's 64-bit sa/tmp scratch buffers
    * (halving cache footprint during prefix doubling). */
   int32_t *sa = (int32_t *)sa_raw;
@@ -2181,6 +2185,9 @@ void avant_bwt_inverse(void *bwt_arr, void *next_arr, void *out_arr, avant_int s
   /* start names an element (out of range it would read past next). */
   if (!bwt || !next || !out || n <= 0 || start < 0 || start >= n) {
     return;
+  }
+  if (bwt_arr == out_arr || bwt == out) {
+    avant_trap_text("avant_bwt_inverse: aliased buffers");
   }
   memset(counts, 0, sizeof(counts));
   for (i = 0; i < n; i++) {
