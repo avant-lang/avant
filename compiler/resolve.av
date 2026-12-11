@@ -270,12 +270,14 @@ pub class TypeResolver {
       if _ = self.alias_ix.get(type_key(mod_name, tn.name)) {
         return
       }
-      saved_mod = self.scope_mod
-      self.scope_mod = mod_name
-      seen_alias = find_alias(tn)
-      self.scope_mod = saved_mod
-      if _ = seen_alias {
-        return
+      if !bare_alias_blocked(tn.name, mod_name) {
+        saved_mod = self.scope_mod
+        self.scope_mod = mod_name
+        seen_alias = find_alias(tn)
+        self.scope_mod = saved_mod
+        if _ = seen_alias {
+          return
+        }
       }
       if _ = get_opaque_in(mod_name, tn.name) {
         return
@@ -1435,10 +1437,8 @@ pub class TypeResolver {
       if tn.mod_name.size == 0 {
         if _ = self.tparams.get(tn.name) {
           skip_alias = true
-        } else if self.scope_mod.size > 0 {
-          if _ = get_named_in(self.scope_mod, tn.name) {
-            skip_alias = true
-          }
+        } else if self.scope_mod.size > 0 && bare_alias_blocked(tn.name, self.scope_mod) {
+          skip_alias = true
         }
       } else if _ = get_named_in(tn.mod_name, tn.name) {
         skip_alias = true
@@ -1582,6 +1582,33 @@ pub class TypeResolver {
       }
     }
     false
+  }
+
+  // Whether resolving a bare name in mod_name as an alias would hijack a
+  // local non-alias type/template or clash with a visible non-alias
+  // type/template. A module's own alias is not blocked unless the same
+  // module also declares a local non-alias type/template of that name.
+  pub fn bare_alias_blocked(name: String, mod_name: String): Bool {
+    if mod_name.size == 0 {
+      return false
+    }
+    if template_in(mod_name, name) {
+      return true
+    }
+    if _ = get_named_in(mod_name, name) {
+      return true
+    }
+    if _ = self.alias_ix.get(type_key(mod_name, name)) {
+      return false
+    }
+    if seen_owners(name, mod_name).size > 0 {
+      return true
+    }
+    saved = self.scope_mod
+    self.scope_mod = mod_name
+    t_owners = template_owners(name)
+    self.scope_mod = saved
+    t_owners.size > 0
   }
 
   // The alias a written type name names: in the module it qualifies, else
@@ -1732,6 +1759,9 @@ pub class TypeResolver {
       return nil
     }
     cur_mod = self.scope_mod
+    if tn.mod_name.size == 0 && bare_alias_blocked(tn.name, cur_mod) {
+      return nil
+    }
     found = find_alias(tn)
     depth = 0
     while depth < 16 {
@@ -1753,7 +1783,7 @@ pub class TypeResolver {
       if mod.size == 0 {
         if template_in(cur_mod, t.name) {
           mod = cur_mod
-        } else {
+        } else if get_named_in(cur_mod, t.name).is_nil() && self.alias_ix.get(type_key(cur_mod, t.name)).is_nil() {
           saved = self.scope_mod
           self.scope_mod = cur_mod
           owners = template_owners(t.name)
@@ -1777,6 +1807,9 @@ pub class TypeResolver {
         out = TypeName.new(tn.loc, t.name)
         out.mod_name = mod
         return out
+      }
+      if t.mod_name.size == 0 && bare_alias_blocked(t.name, cur_mod) {
+        return nil
       }
       saved2 = self.scope_mod
       self.scope_mod = cur_mod

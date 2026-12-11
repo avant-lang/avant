@@ -462,6 +462,17 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
   if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
     return nil
   }
+  if checker_self.current_module.size > 0 {
+    if checker_self.resolver.template_in(checker_self.current_module, name) {
+      return nil
+    }
+    if _ = checker_self.resolver.get_named_in(checker_self.current_module, name) {
+      return nil
+    }
+    if checker_self.clash_unqualified(name, checker_self.current_module) {
+      return nil
+    }
+  }
   first = TypeName.new(loc, name)
   saved0 = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = checker_self.current_module
@@ -501,10 +512,13 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
       if t.args.size == 0 {
         cur = t.name
         qual = t.mod_name
-        saved_next = checker_self.resolver.scope_mod
-        checker_self.resolver.scope_mod = al.mod_name
-        more = checker_self.resolver.find_alias(t)
-        checker_self.resolver.scope_mod = saved_next
+        more: AliasDef? = nil
+        if t.mod_name.size > 0 || (!checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) && !checker_self.clash_unqualified(t.name, al.mod_name)) {
+          saved_next = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          more = checker_self.resolver.find_alias(t)
+          checker_self.resolver.scope_mod = saved_next
+        }
         if _ = more {
           lookup_mod = al.mod_name
           depth += 1
@@ -563,10 +577,13 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
         return nil
       }
       if t.args.size == 0 {
-        saved_next = checker_self.resolver.scope_mod
-        checker_self.resolver.scope_mod = al.mod_name
-        more = checker_self.resolver.find_alias(t)
-        checker_self.resolver.scope_mod = saved_next
+        more: AliasDef? = nil
+        if t.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) {
+          saved_next = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          more = checker_self.resolver.find_alias(t)
+          checker_self.resolver.scope_mod = saved_next
+        }
         if _ = more {
           cur = t.name
           qual = t.mod_name
@@ -617,6 +634,17 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
 pub fn (checker_self: Checker) alias_not_value_text(name: String, loc: Location): String {
   if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
     return ""
+  }
+  if checker_self.current_module.size > 0 {
+    if checker_self.resolver.template_in(checker_self.current_module, name) {
+      return ""
+    }
+    if _ = checker_self.resolver.get_named_in(checker_self.current_module, name) {
+      return ""
+    }
+    if checker_self.clash_unqualified(name, checker_self.current_module) {
+      return ""
+    }
   }
   tn = TypeName.new(loc, name)
   saved = checker_self.resolver.scope_mod
@@ -1190,7 +1218,10 @@ pub fn (checker_self: Checker) ensure_pub_sig(tn: TypeName?, ty: Ty, loc: Locati
 pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: Array(Ty), via_templates: Array(String), seen: Array(String)) {
   saved = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = fnn.mod_name
-  found = checker_self.resolver.find_alias(tn)
+  found: AliasDef? = nil
+  if tn.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(tn.name, fnn.mod_name) {
+    found = checker_self.resolver.find_alias(tn)
+  }
   if al = found, al.vis && al.mod_name != fnn.mod_name && checker_self.imported_by(fnn.mod_name, al.mod_name) {
     if tn.args.size == 0 {
       if g = checker_self.resolver.generic_alias_target(tn) {
@@ -1217,6 +1248,9 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
     cur_tn = al2.target
     depth = 0
     while depth < 16 {
+      if cur_tn.mod_name.size == 0 && checker_self.resolver.bare_alias_blocked(cur_tn.name, fnn.mod_name) {
+        break
+      }
       cur_found = checker_self.resolver.find_alias(cur_tn)
       cur_al = cur_found ?? break
       if cur_al.mod_name != fnn.mod_name {

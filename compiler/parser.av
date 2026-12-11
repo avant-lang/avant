@@ -2476,8 +2476,10 @@ pub class Parser {
     then_body = self.parse_block()
     else_body: Array(Stmt) = []
     else_bind = ""
+    has_else = false
     self.skip_newlines()
     if self.current().kind == tk_else {
+      has_else = true
       self.bump()
       self.skip_newlines()
       if self.current().kind == tk_if {
@@ -2499,6 +2501,7 @@ pub class Parser {
     s.cond = cond
     s.then_body = then_body
     s.else_body = else_body
+    s.has_else = has_else
     s.bind = bind
     s.pre = head.pre
     s
@@ -3699,6 +3702,7 @@ pub class Parser {
           st.synthetic = true
           st.then_body.push(stmt_expr(at, inner_expr))
           st.else_body.push(stmt_expr(at, Expr.new(ex_nil, at)))
+          st.has_else = true
           ife = Expr.new(ex_switch, at)
           ife.op = tk_if
           ife.has_else = true
@@ -3789,7 +3793,7 @@ pub class Parser {
       // An `if` used as a value: held by a switch node with op tk_if
       // (ast.av); it needs an else.
       st = self.parse_if()
-      if st.else_body.size == 0 {
+      if !st.has_else {
         fail(st.loc, "an if used as a value needs an else, so every case gives one")
       }
       ife = Expr.new(ex_switch, st.loc)

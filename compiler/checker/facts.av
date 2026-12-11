@@ -2305,7 +2305,7 @@ pub fn plain_array_method(name: String): Bool {
 }
 
 fn opaque_safe_builtin(name: String): Bool {
-  name == "puts" || name == "print" || name == "eputs" || name == "eprint" || name == "assert" || name == "panic" || name == "exit" || name == "min" || name == "max" || name == "abs"
+  name == "assert" || name == "panic" || name == "exit" || name == "min" || name == "max" || name == "abs"
 }
 
 fn opaque_is_hook(name: String): Bool {
@@ -2313,9 +2313,9 @@ fn opaque_is_hook(name: String): Bool {
 }
 
 // Builtin methods on Array, Hash, Set, or composites that may implicitly invoke
-// element/key hooks (`==`, `equals`, `hash`, `compare`, `to_s`).
+// element/key hooks (`==`, `equals`, `hash`, `compare`, `to_s`) or print via `to_s`.
 pub fn is_implicit_hook_builtin(name: String): Bool {
-  name == "contains" || name == "index_of" || name == "sort" || name == "sorted" || name == "min" || name == "max" || name == "to_s" || name == "get" || name == "has" || name == "delete" || name == "add" || name == "unique"
+  name == "contains" || name == "index_of" || name == "last_index_of" || name == "binary_search" || name == "sort" || name == "sorted" || name == "sort_by" || name == "shuffle" || name == "shuffled" || name == "min" || name == "max" || name == "to_s" || name == "get" || name == "get_or" || name == "has" || name == "inc" || name == "delete" || name == "add" || name == "unique" || name == "puts" || name == "print" || name == "eputs" || name == "eprint"
 }
 
 pub fn (checker_self: Checker) find_fn_by_emit(resolved: String): Function? {
@@ -2368,6 +2368,28 @@ pub fn (checker_self: Checker) find_class_by_ctor(ctor: String): ClassDef? {
     }
   }
   nil
+}
+
+pub fn (checker_self: Checker) opaque_is_mod_last_name(name: String): Bool {
+  if checker_self.last_names.has(name) {
+    return true
+  }
+  suffix = ".${name}"
+  for info in checker_self.program.mods {
+    if info.name.ends_with(suffix) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_has_const(name: String): Bool {
+  for cd in checker_self.program.consts {
+    if cd.name == name {
+      return true
+    }
+  }
+  false
 }
 
 pub fn (checker_self: Checker) opaque_has_fn_field(field_name: String): Bool {
@@ -2786,6 +2808,14 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
     if is_implicit_hook_builtin(bname) && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
       return true
     }
+    recv = if k == ex_field { e.object } else { e.receiver }
+    if r = recv, rt = r.ty {
+      if rt.is_hash() || rt.is_set() || (rt.is_array() && !plain_array_method(bname)) {
+        if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
   }
   if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
     if checker_self.callee_calls_opaque_rec(e.resolved, visiting, saw_unchecked) {
@@ -2802,6 +2832,9 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           return true
         }
         if e.callee == "collect" && (r.kind == ex_name || r.kind == ex_field) && r.ident == "gc" {
+          return true
+        }
+        if (e.callee == "sort_by" && e.block.is_nil()) || e.callee == "shuffle" || e.callee == "shuffled" {
           return true
         }
         if e.callee == "new" {
@@ -2831,9 +2864,22 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
             if checker_self.opaque_named_fns("new", visiting, saw_unchecked) {
               return true
             }
+            if _ = checker_self.const_at(r.ident, "new") {
+              return true
+            }
+          } else if (r.kind == ex_name && checker_self.opaque_is_mod_last_name(r.ident)) || r.kind == ex_field {
+            if checker_self.opaque_named_fns("new", visiting, saw_unchecked) {
+              return true
+            }
+            if checker_self.opaque_has_const("new") {
+              return true
+            }
           }
         } else if r.kind == ex_name && checker_self.known_mods.has(r.ident) {
           if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
+            return true
+          }
+          if _ = checker_self.const_at(r.ident, e.callee) {
             return true
           }
         } else {
@@ -2842,6 +2888,14 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           }
           if checker_self.opaque_has_fn_field(e.callee) {
             return true
+          }
+          if (r.kind == ex_name && checker_self.opaque_is_mod_last_name(r.ident)) || r.kind == ex_field {
+            if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
+              return true
+            }
+            if checker_self.opaque_has_const(e.callee) {
+              return true
+            }
           }
         }
       } else {
@@ -2874,9 +2928,19 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           return true
         }
       }
-    } else if k == ex_name && owner.size > 0 {
-      if checker_self.methods_named.has(e.ident) {
+      if checker_self.fns_named.has(e.ident) {
+        if checker_self.opaque_named_fns(e.ident, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    } else if k == ex_name {
+      if owner.size > 0 && checker_self.methods_named.has(e.ident) {
         if checker_self.opaque_named_methods(e.ident, owner, visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if !locals.has(e.ident) && checker_self.fns_named.has(e.ident) {
+        if checker_self.opaque_named_fns(e.ident, visiting, saw_unchecked) {
           return true
         }
       }

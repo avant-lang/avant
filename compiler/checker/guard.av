@@ -3834,6 +3834,8 @@ pub fn (checker_self: Checker) cw_expr(w: ClassWalk, e: Expr) {
             checker_self.cw_fail(w, obj.loc, "calls ${e.ident} on self (or a value reached from it), which may keep or leak it")
           }
         }
+      } else if ot = obj.ty, ot.is_array() && (e.ident == "sort" || e.ident == "sorted") {
+        checker_self.cw_check_hooks_expr(w, obj, ["<", "compare"], e.ident)
       }
     }
     return
@@ -3951,6 +3953,45 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
   if checker_self.any_err() {
     return
   }
+  if e.receiver.is_nil() && !e.method_call && !e.indirect && e.lib_name.size == 0 && e.callee == "spawn" {
+    if b = e.block {
+      if init_body_mentions_self(b.body, w.self_name, b.params) {
+        checker_self.cw_fail(w, e.loc, "captures self (or a value reached from it) in a spawn block, which could run outside the lock")
+        return
+      }
+      ci = 0
+      while ci < e.cap_names.size && ci < e.cap_tys.size {
+        cn = e.cap_names[ci]
+        ct = e.cap_tys[ci]
+        bits = if cn == w.self_name { 1 } else { w.root_of(cn) }
+        if bits != 0 && (!checker_self.leaves_mutex_with(ct) || ty_contains_fn(ct)) {
+          if (bits & 2) != 0 {
+            checker_self.cw_fail(w, e.loc, "captures a parameter's reference (${cn}) in a spawn block, which may keep or leak it")
+          } else {
+            checker_self.cw_fail(w, e.loc, "captures self (or a value reached from it, ${cn}) in a spawn block, which could run outside the lock")
+          }
+          return
+        }
+        ci += 1
+      }
+      checker_self.cw_body(w, b.body)
+    }
+    return
+  }
+  if e.receiver.is_nil() && !e.indirect && e.lib_name.size == 0 && e.callee == "#gc.finalize" {
+    for a in e.args {
+      bits = checker_self.cw_root(w, a)
+      if bits != 0 {
+        if (bits & 2) != 0 {
+          checker_self.cw_fail(w, a.loc, "passes a parameter's reference (or a closure capturing one) to gc.finalize, which runs outside the lock")
+        } else {
+          checker_self.cw_fail(w, a.loc, "passes self (or a value or closure reached from it) to gc.finalize, which runs outside the lock")
+        }
+        return
+      }
+    }
+    return
+  }
   if is_verb_template_call(e) {
     if e.callee == "__avant_fill" && e.args.size == 2 {
       tb = checker_self.cw_root_place(w, e.args[0])
@@ -4054,6 +4095,12 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
             }
           }
         }
+      }
+    }
+    if rt = recv2.ty, rt.is_array() && (e.callee == "sort" || e.callee == "sorted") && e.block.is_nil() {
+      checker_self.cw_check_hooks_expr(w, recv2, ["<", "compare"], e.callee)
+      if checker_self.any_err() {
+        return
       }
     }
   } else if e.resolved.size > 0 || e.indirect || e.lib_name.size > 0 {

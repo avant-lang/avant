@@ -1074,6 +1074,7 @@ pub class Checker {
       self.push_scope()
       if e = stmt.body[0].expr {
         got = check_expr(e)
+        self.register_spawn_pending_expr(e, "")
         if !self.has_err() {
           reject_clayout_value(got, e.loc)
         }
@@ -1328,6 +1329,7 @@ pub class Checker {
       if self.lambda_infer {
         if expr = stmt.expr {
           got = check_expr(expr)
+          self.register_spawn_pending_expr(expr, "")
           if reject_clayout_value(got, expr.loc) {
             return
           }
@@ -1340,6 +1342,7 @@ pub class Checker {
       }
       if expr = stmt.expr {
         got = check_expr_as(expr, expected)
+        self.register_spawn_pending_expr(expr, "")
         if reject_clayout_value(got, expr.loc) {
           return
         }
@@ -1365,7 +1368,7 @@ pub class Checker {
       return
     }
     if k == st_if {
-      if at_tail && stmt.else_body.size > 0 && self.lambda_infer && if_fallthrough(stmt) {
+      if at_tail && (stmt.has_else || stmt.else_body.size > 0) && self.lambda_infer && if_fallthrough(stmt) {
         // The final if/else of a lambda whose result type is inferred is
         // its value when its branches end in values, as in a function
         // with a declared result; branches that give nothing keep it a
@@ -1381,7 +1384,7 @@ pub class Checker {
         }
         return
       }
-      if at_tail && stmt.else_body.size > 0 && !expected.is_void() && !self.lambda_infer && if_fallthrough(stmt) {
+      if at_tail && (stmt.has_else || stmt.else_body.size > 0) && !expected.is_void() && !self.lambda_infer && if_fallthrough(stmt) {
         // A final if/else whose branches end in values is the function's
         // value (before, "missing return value").
         stmt.tail_value = true
@@ -1587,6 +1590,7 @@ pub class Checker {
       saved_facts = self.facts.fact_var.size
       lw_loop_mark = self.facts.lam_written.size
       cap_kill_assigned_in_loop(stmt.cond, stmt.body)
+      pending_before = self.pending_arrays.size
       if cond = stmt.cond {
         if self.pending_arrays.size > 0 {
           self.scan_pending_expr(cond)
@@ -1607,7 +1611,6 @@ pub class Checker {
       }
       self.loop_depth += 1
       self.loop_defer_depths.push(self.active_defers.size)
-      pending_before = self.pending_arrays.size
       check_block(stmt.body, expected, false)
       self.loop_defer_depths.pop()
       self.loop_depth -= 1
@@ -2903,6 +2906,7 @@ pub class Checker {
   pub fn check_try(expr: Expr): Ty {
     if inner = expr.inner {
       got = check_expr(inner)
+      self.register_spawn_pending_expr(inner, "")
       res = split_try_success(got, expr.loc)
       rescan_defers_from(0)
       return res
@@ -3068,9 +3072,13 @@ pub class Checker {
       if s = ty_success_part(left) {
         payload = s
       }
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       for st in right_expr.else_body {
         check_block_stmt(st, self.return_type, false)
       }
+      self.pending_handles = saved_ph
+      self.pending_arrays = saved_pa
       right_expr.ty = payload
       return payload
     }
@@ -3078,7 +3086,12 @@ pub class Checker {
       // A failure other than nil, or a success part of several
       // members: the fallback is a value of the success part.
       payload = if s = ty_success_part(left) { s } else { left }
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
       right = check_expr_as(right_expr, payload)
+      post_ph = self.pending_handles
+      post_pa = self.pending_arrays
+      finish_pending_branches(saved_ph, saved_pa, [saved_ph, post_ph], [saved_pa, post_pa])
       if ty_assignable(right, payload) {
         return payload
       }
@@ -3090,7 +3103,12 @@ pub class Checker {
       check_expr(right_expr)
       return left
     }
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
     right = check_expr_as(right_expr, payload)
+    post_ph = self.pending_handles
+    post_pa = self.pending_arrays
+    finish_pending_branches(saved_ph, saved_pa, [saved_ph, post_ph], [saved_pa, post_pa])
     if right.is_nil() {
       return left
     }
@@ -4606,7 +4624,7 @@ pub class Checker {
     }
     if expr.elems.size == 0 {
       if has_want {
-        if aw = union_array_member(want) {
+        if aw = union_array_member(want), !type.ty_has_var(aw) {
           return aw
         }
       }
@@ -4679,7 +4697,7 @@ pub class Checker {
         return want
       }
       if has_want {
-        if hw = union_hash_member(want) {
+        if hw = union_hash_member(want), !type.ty_has_var(hw) {
           if wk0 = hw.key {
             key_fns(wk0, expr.loc)
           }
@@ -4894,6 +4912,10 @@ pub class Checker {
       return ty
     }
     if reject_clayout_value(ty, expr.loc) {
+      return ty
+    }
+    if !ty.is_struct() && !expr.derived {
+      fail(expr.loc, "${ty.show()} is not a struct")
       return ty
     }
     seen = Hash(String, Int).new()
@@ -7017,8 +7039,22 @@ pub class Checker {
       }
       self.current_module = saved_mod
       self.resolver.clear_tparams()
-      i = 0
-      while i < expr.args.size {
+      order: Array(Int) = []
+      later: Array(Int) = []
+      for oi in 0..expr.args.size {
+        pre.push(t_int())
+        av = expr.args[oi]
+        if av.kind == ex_nil || av.kind == ex_lambda || is_empty_array(av) {
+          later.push(oi)
+        } else {
+          order.push(oi)
+        }
+      }
+      order.concat(later)
+      k = 0
+      while k < order.size {
+        i = order[k]
+        k += 1
         got = t_int()
         if i < pats.size {
           pat_ty = subst_ty(pats[i], keys, vals)
@@ -7035,8 +7071,7 @@ pub class Checker {
           got = check_expr(expr.args[i])
           self.register_spawn_pending_expr(expr.args[i], "")
         }
-        pre.push(got)
-        i += 1
+        pre[i] = got
       }
     } else {
       if expr.args.size != 0 {
@@ -7417,6 +7452,17 @@ pub class Checker {
   pub fn expand_generic_alias_recv(recv: Expr): Bool {
     if recv.kind != ex_name || recv.type_args.size == 0 {
       return false
+    }
+    if recv.mod_name.size == 0 {
+      if clash_unqualified(recv.ident, self.current_module) {
+        return false
+      }
+      if self.resolver.template_in(self.current_module, recv.ident) {
+        return false
+      }
+      if _ = self.resolver.get_named_in(self.current_module, recv.ident) {
+        return false
+      }
     }
     tn = TypeName.new(recv.loc, recv.ident)
     tn.mod_name = recv.mod_name
@@ -8106,7 +8152,7 @@ pub class Checker {
     if all_void {
       return t_void()
     }
-    if any_void {
+    if any_void && !(has_want && want.includes_void()) {
       fail(expr.loc, "switch cases must all produce a value, or none")
       return t_int()
     }
@@ -8777,7 +8823,7 @@ pub class Checker {
   pub fn check_spawn_value(block: Block): Ty {
     if block.body.size > 0 {
       last = block.body[block.body.size - 1]
-      gives = last.kind == st_expr || (last.kind == st_if && last.else_body.size > 0)
+      gives = last.kind == st_expr || (last.kind == st_if && (last.has_else || last.else_body.size > 0))
       if !gives {
         self.push_scope()
         d0 = self.active_defers.size
@@ -8788,7 +8834,7 @@ pub class Checker {
         self.pop_scope()
         return t_void()
       }
-      if last.kind == st_if && last.else_body.size > 0 {
+      if last.kind == st_if && (last.has_else || last.else_body.size > 0) {
         self.push_scope()
         d0 = self.active_defers.size
         i = 0
@@ -8857,7 +8903,7 @@ pub class Checker {
       return t_int()
     }
     tail = block.body[block.body.size - 1]
-    if tail.kind == st_if && tail.else_body.size > 0 {
+    if tail.kind == st_if && (tail.has_else || tail.else_body.size > 0) {
       ife = Expr.new(ex_switch, tail.loc)
       ife.op = tk_if
       ife.has_else = true
@@ -8935,7 +8981,7 @@ pub class Checker {
     while i < n {
       st = b.body[i]
       if i == n - 1 && want_value {
-        if st.kind == st_if && st.else_body.size > 0 {
+        if st.kind == st_if && (st.has_else || st.else_body.size > 0) {
           self.scan_pending_if_head(st)
           if !has_want || want.is_void() || want.includes_void() {
             self.ctx.if_void_ok = true
@@ -9446,7 +9492,7 @@ pub class Checker {
             self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
           }
-        } else if k == st_if && st.else_body.size > 0 {
+        } else if k == st_if && (st.has_else || st.else_body.size > 0) {
           scan_pending_if_head(st)
           saved_void_ok = self.ctx.if_void_ok
           if void_ok {

@@ -3314,7 +3314,11 @@ fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
     if recv = expr.receiver {
       checker_self.clear_pending_joins_expr(recv)
     }
-    for arg in expr.args {
+    skip_short_arg0 = !expr.receiver.is_nil() && (expr.callee == "or" || expr.callee == "expect")
+    for i, arg in expr.args {
+      if i == 0 && skip_short_arg0 {
+        continue
+      }
       checker_self.clear_pending_joins_expr(arg)
     }
     for field_expr in expr.field_exprs {
@@ -3760,7 +3764,11 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
     }
   }
   if may_clear && (expr.args.size > 0 || expr.elems.size > 0 || expr.field_exprs.size > 0 || expr.size_expr.is_some() || expr.splice.is_some() || expr.parts.size > 0) {
-    for arg in expr.args {
+    skip_short_arg0 = expr.kind == ex_call && !expr.receiver.is_nil() && (expr.callee == "or" || expr.callee == "expect")
+    for i, arg in expr.args {
+      if i == 0 && skip_short_arg0 {
+        continue
+      }
       checker_self.clear_pending_joins_expr(arg)
     }
     for elem in expr.elems {
@@ -4176,12 +4184,14 @@ fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: S
     }
   }
   for c in e.cases {
-    case_shadowed = shadow_list_extend(shadowed, case_label_binds(c))
-    for st in c.body {
-      checker_self.register_spawn_pending_scoped(st, case_shadowed)
+    if !checker_self.block_leaves(c.body) {
+      case_shadowed = shadow_list_extend(shadowed, case_label_binds(c))
+      for st in c.body {
+        checker_self.register_spawn_pending_scoped(st, case_shadowed)
+      }
     }
   }
-  if e.else_body.size > 0 && !expr_is_else_guard(e) {
+  if e.else_body.size > 0 && !expr_is_else_guard(e) && !checker_self.block_leaves(e.else_body) {
     else_shadowed = if e.cases.size == 0 && e.ident.size > 0 && e.ident != "_" {
       shadow_list_extend(shadowed, [e.ident])
     } else {

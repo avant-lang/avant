@@ -898,16 +898,49 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     if b.paren {
       s = checker_self.inline_enter(b, "parallel", checker_self.inline_result(b))
       want = checker_self.return_type
-      result = checker_self.check_block_value_as(b, !want.is_var(), want)
+      has_want = !want.is_var()
+      want_void_union = has_want && want.is_union() && want.includes_void()
+      if b.body.size == 0 {
+        if want_void_union {
+          result = checker_self.t_void()
+        } else {
+          checker_self.fail(b.loc, "block needs a value")
+          result = checker_self.t_int()
+        }
+      } else {
+        tail = b.body[b.body.size - 1]
+        if tail.kind == st_if && tail.has_else && tail.else_body.size == 0 && want_void_union {
+          ife = Expr.new(ex_switch, tail.loc)
+          ife.op = tk_if
+          ife.has_else = true
+          ife.else_body.push(tail)
+          b.body[b.body.size - 1] = stmt_expr(tail.loc, ife)
+        }
+        checker_self.push_scope()
+        saved_if_void = checker_self.ctx.if_void_ok
+        result = checker_self.check_with_body(b, true, has_want, want)
+        checker_self.ctx.if_void_ok = saved_if_void
+        checker_self.pop_scope()
+      }
       checker_self.inline_leave(s)
-      if !want.is_var() && (!checker_self.has_err() || checker_self.weak_at == checker_self.errors.pushes) {
+      if has_want && (!checker_self.has_err() || checker_self.weak_at == checker_self.errors.pushes) {
         if !ty_assignable(result, want) {
-          checker_self.fail(b.body[b.body.size - 1].loc, "the lambda's result is ${want.show()}, its last expression ${result.show()}")
+          err_loc = if b.body.size > 0 { b.body[b.body.size - 1].loc } else { b.loc }
+          checker_self.fail(err_loc, "the lambda's result is ${want.show()}, its last expression ${result.show()}")
         }
         result = want
       }
     } else {
-      result = checker_self.check_block_value(b)
+      if b.body.size == 0 {
+        checker_self.fail(b.loc, "block needs a value")
+        result = checker_self.t_int()
+      } else {
+        checker_self.push_scope()
+        saved_if_void = checker_self.ctx.if_void_ok
+        result = checker_self.check_with_body(b, true, false, checker_self.t_int())
+        checker_self.ctx.if_void_ok = saved_if_void
+        checker_self.pop_scope()
+      }
     }
     checker_self.pending_handles = saved_ph
     checker_self.pending_arrays = saved_pa
@@ -915,10 +948,7 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     checker_self.spawn_fails = saved_fails
     checker_self.try_in = saved_try
     if !checker_self.has_err() {
-      if result.is_void() {
-        checker_self.fail(b.loc, "parallel block must return a value")
-        result = checker_self.t_int()
-      } else if result.is_opaque() {
+      if result.is_opaque() {
         checker_self.fail(b.loc, "${result.show()} is opaque; use Ptr(${result.show()})")
         result = checker_self.t_int()
       } else if result.is_clayout() {
@@ -931,7 +961,7 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     }
     if fails.size > 0 && !checker_self.has_err() {
       // A `?` in the body: that element is the failure.
-      if result.includes_void() {
+      if result.is_void() || result.includes_void() {
         for m in fails {
           if m.is_nil() {
             checker_self.fail(b.loc, "a parallel block returning ${result.show()} cannot propagate Nil via ?: a union holds Void beside failures marked Error only (Void | E), and Nil is not one here")
@@ -951,6 +981,10 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
         parts.concat(fails)
         result = ty_union_build(parts)
       }
+    }
+    if !checker_self.has_err() && result.is_void() {
+      checker_self.fail(b.loc, "parallel block must return a value")
+      result = checker_self.t_int()
     }
     if !checker_self.has_err() && result.is_nil() {
       checker_self.fail(b.loc, "parallel block cannot return Nil; add an explicit return type such as : T?")

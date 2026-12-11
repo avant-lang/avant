@@ -1,0 +1,221 @@
+// Regression tests covering bounds-check preservation across checked and
+// forward-declared helpers (Hash.inc, Array.last_index_of, Array.binary_search,
+// Array.sort_by, puts, bare function references, and module-qualified calls),
+// guarded class isolation for spawn, gc.finalize, and Array.sort/sorted, and
+// concurrent temp-dir initialization and stdout output.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mir_main_has_bounds_check(dump: String): Bool {
+  parts = dump.split("\nfn main(")
+  if parts.size < 2 {
+    return false
+  }
+  rest = parts[1]
+  end_parts = rest.split("\n}\n")
+  body = if end_parts.size > 0 {
+    end_parts[0]
+  } else {
+    rest
+  }
+  body.contains("check.bounds")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Checked helpers invoking Hash.inc, Array.last_index_of,
+  // Array.binary_search, or puts with implicit hooks calling gc.collect()
+  // must preserve check.bounds in the caller's MIR.
+  t.test("bounds-check-preserved-across-checked-implicit-hook-helpers", () {
+    p_inc = "${dir}/bounds_checked_hash_inc.av"
+    _ = fs.write(p_inc, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn equals(other: Trigger): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    gc.collect()\n    h.add(self.id)\n  }\n}\n\nfn helper {\n  h = Hash(Trigger, Int).new()\n  trig = Trigger {}\n  _ = h.inc(trig)\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_inc]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_checked_hash_inc succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "checked helper calling h.inc(trig) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_checked_hash_inc")
+    }
+    if run_res = process.output(compiler, ["run", p_inc]) {
+      t.check_eq(run_res.status, 0, "bounds_checked_hash_inc runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_checked_hash_inc prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_checked_hash_inc")
+    }
+
+    p_last = "${dir}/bounds_checked_last_index_of.av"
+    _ = fs.write(p_last, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn equals(other: Trigger): Bool {\n    gc.collect()\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n  }\n}\n\nfn helper {\n  trig = Trigger {}\n  ks = [Trigger { id: 2 }, Trigger { id: 1 }]\n  _ = ks.last_index_of(trig)\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_last]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_checked_last_index_of succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "checked helper calling ks.last_index_of(trig) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_checked_last_index_of")
+    }
+    if run_res = process.output(compiler, ["run", p_last]) {
+      t.check_eq(run_res.status, 0, "bounds_checked_last_index_of runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_checked_last_index_of prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_checked_last_index_of")
+    }
+
+    p_bsearch = "${dir}/bounds_checked_binary_search.av"
+    _ = fs.write(p_bsearch, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn compare(other: Trigger): Int {\n    gc.collect()\n    self.id - other.id\n  }\n}\n\nfn helper {\n  trig = Trigger { id: 2 }\n  ks = [Trigger { id: 1 }, Trigger { id: 2 }, Trigger { id: 3 }]\n  _ = ks.binary_search(trig)\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_bsearch]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_checked_binary_search succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "checked helper calling ks.binary_search(trig) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_checked_binary_search")
+    }
+    if run_res = process.output(compiler, ["run", p_bsearch]) {
+      t.check_eq(run_res.status, 0, "bounds_checked_binary_search runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_checked_binary_search prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_checked_binary_search")
+    }
+
+    p_puts = "${dir}/bounds_checked_puts.av"
+    _ = fs.write(p_puts, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn to_s: String {\n    gc.collect()\n    \"t\"\n  }\n}\n\nfn helper {\n  trig = Trigger {}\n  puts(trig)\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_puts]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_checked_puts succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "checked helper calling puts(trig) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_checked_puts")
+    }
+    if run_res = process.output(compiler, ["run", p_puts]) {
+      t.check_eq(run_res.status, 0, "bounds_checked_puts runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "t\n10\nt\n20\nt\n30", "bounds_checked_puts prints interleaved output")
+    } else _ {
+      t.fail("failed to run bounds_checked_puts")
+    }
+    nil
+  })
+
+  // 2. Forward-declared helpers (defined after main) calling puts with a to_s
+  // hook, passing a bare free function reference, calling a last-name
+  // module-qualified function, Array.binary_search, or Array.sort_by must
+  // preserve check.bounds.
+  t.test("bounds-check-preserved-across-forward-declared-unchecked-helpers", () {
+    p_puts = "${dir}/bounds_fwd_puts.av"
+    _ = fs.write(p_puts, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn to_s: String {\n    gc.collect()\n    \"t\"\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  trig = Trigger {}\n  puts(trig)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_puts]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_puts succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "forward-declared helper calling puts(trig) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_puts")
+    }
+    if run_res = process.output(compiler, ["run", p_puts]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_puts runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "t\n10\nt\n20\nt\n30", "bounds_fwd_puts prints interleaved output")
+    } else _ {
+      t.fail("failed to run bounds_fwd_puts")
+    }
+
+    p_fnref = "${dir}/bounds_fwd_fn_ref.av"
+    _ = fs.write(p_fnref, "import std.gc\n\nfn trigger(v: Int): Int {\n  gc.collect()\n  v + 1\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  ys = [1, 2]\n  _ = ys.map(trigger)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_fnref]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_fn_ref succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "forward-declared helper passing bare fn reference preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_fn_ref")
+    }
+    if run_res = process.output(compiler, ["run", p_fnref]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_fn_ref runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_fn_ref prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_fn_ref")
+    }
+
+    mod_root = "${dir}/fwd_mod_case"
+    _ = fs.make_dir(mod_root)
+    _ = fs.make_dir("${mod_root}/pkg")
+    _ = fs.write("${mod_root}/pkg/sub.av", "import std.gc\n\npub fn trigger {\n  gc.collect()\n}\n")
+    p_mod = "${mod_root}/main.av"
+    _ = fs.write(p_mod, "import pkg.sub\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  sub.trigger()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_mod]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_mod succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "forward-declared helper calling last-name module fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_mod")
+    }
+    if run_res = process.output(compiler, ["run", p_mod]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_mod runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_mod prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_mod")
+    }
+
+    p_bsearch = "${dir}/bounds_fwd_binary_search.av"
+    _ = fs.write(p_bsearch, "import std.gc\n\nstruct Trigger {\n  pub id: Int = 1\n\n  pub fn compare(other: Trigger): Int {\n    gc.collect()\n    self.id - other.id\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  arr = [Trigger { id: 1 }, Trigger { id: 2 }, Trigger { id: 3 }]\n  _ = arr.binary_search(Trigger { id: 2 })\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_bsearch]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_binary_search succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "forward-declared helper calling arr.binary_search preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_binary_search")
+    }
+    if run_res = process.output(compiler, ["run", p_bsearch]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_binary_search runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_binary_search prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_binary_search")
+    }
+
+    p_sort_by = "${dir}/bounds_fwd_sort_by.av"
+    _ = fs.write(p_sort_by, "import std.gc\n\nfn key_fn(v: Int): Int {\n  gc.collect()\n  -v\n}\n\nfn main {\n  f: fn(Int): Int = key_fn\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper(f)\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper(f: fn(Int): Int) {\n  arr = [3, 1, 2]\n  arr.sort_by(f)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_sort_by]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_fwd_sort_by succeeds: ${dump_res.stderr}")
+      t.check(mir_main_has_bounds_check(dump_res.stdout), "forward-declared helper calling arr.sort_by(f) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_fwd_sort_by")
+    }
+    if run_res = process.output(compiler, ["run", p_sort_by]) {
+      t.check_eq(run_res.status, 0, "bounds_fwd_sort_by runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_fwd_sort_by prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_fwd_sort_by")
+    }
+    nil
+  })
+
+  // 3. Guarded Mutex class methods must reject escaping self or references
+  // reached from self via spawn, gc.finalize, Array.sort, and Array.sorted.
+  t.test("guarded-class-isolation-spawn-finalize-and-sort", () {
+    p_spawn = "${dir}/cw_spawn_leak.av"
+    _ = fs.write(p_spawn, "import std.sync\n\nclass Box {\n  pub xs: Array(Int) = [1, 2, 3]\n\n  pub fn leak {\n    arr = self.xs\n    _ = spawn {\n      _ = arr.size\n    }\n  }\n}\n\nfn main {\n  _ = sync.Mutex(Box).new(Box.new())\n}\n")
+    t.rejects(p_spawn, "in a spawn block, which could run outside the lock")
+
+    p_finalize = "${dir}/cw_gc_finalize_leak.av"
+    _ = fs.write(p_finalize, "import std.gc\nimport std.sync\n\nclass Dummy {\n  pub id: Int = 0\n}\n\nclass Box {\n  pub xs: Array(Int) = [1, 2, 3]\n\n  pub fn leak {\n    arr = self.xs\n    d = Dummy.new()\n    gc.finalize(d, () {\n      _ = arr.size\n    })\n  }\n}\n\nfn main {\n  _ = sync.Mutex(Box).new(Box.new())\n}\n")
+    t.rejects(p_finalize, "to gc.finalize, which runs outside the lock")
+
+    p_sort = "${dir}/cw_array_sort_hook_leak.av"
+    _ = fs.write(p_sort, "import std.sync\n\nclass Wrapper {\n  pub b: Box\n\n  pub fn initialize(self.b) {\n  }\n\n  pub fn compare(other: Wrapper): Int {\n    _ = other\n    self.b.xs.size\n  }\n}\n\nclass Box {\n  pub xs: Array(Int) = [1, 2, 3]\n\n  pub fn leak {\n    ws = [Wrapper.new(self), Wrapper.new(self)]\n    ws.sort()\n  }\n}\n\nfn main {\n  _ = sync.Mutex(Box).new(Box.new())\n}\n")
+    t.rejects(p_sort, "passes self (or a value reached from it) to operator <")
+
+    p_sorted = "${dir}/cw_array_sorted_hook_leak.av"
+    _ = fs.write(p_sorted, "import std.sync\n\nclass Wrapper {\n  pub b: Box\n\n  pub fn initialize(self.b) {\n  }\n\n  pub fn compare(other: Wrapper): Int {\n    _ = other\n    self.b.xs.size\n  }\n}\n\nclass Box {\n  pub xs: Array(Int) = [1, 2, 3]\n\n  pub fn leak {\n    ws = [Wrapper.new(self), Wrapper.new(self)]\n    _ = ws.sorted()\n  }\n}\n\nfn main {\n  _ = sync.Mutex(Box).new(Box.new())\n}\n")
+    t.rejects(p_sorted, "passes self (or a value reached from it) to operator <")
+    nil
+  })
+
+  // 4. Concurrent spawn tasks calling fs.temp_dir() and printing to stdout
+  // must initialize the process temp directory and flush stdout cleanly.
+  t.test("concurrent-temp-dir-and-stdout-io", () {
+    p_io = "${dir}/concurrent_temp_dir_stdout.av"
+    _ = fs.write(p_io, "import std.fs\n\nfn worker(id: Int): String {\n  d = fs.temp_dir()\n  puts(\"worker:\${id}\")\n  d\n}\n\nfn main {\n  h0 = spawn { worker(0) }\n  h1 = spawn { worker(1) }\n  h2 = spawn { worker(2) }\n  h3 = spawn { worker(3) }\n  h4 = spawn { worker(4) }\n  h5 = spawn { worker(5) }\n  h6 = spawn { worker(6) }\n  h7 = spawn { worker(7) }\n  ds = [\n    h0.join() ?? \"\",\n    h1.join() ?? \"\",\n    h2.join() ?? \"\",\n    h3.join() ?? \"\",\n    h4.join() ?? \"\",\n    h5.join() ?? \"\",\n    h6.join() ?? \"\",\n    h7.join() ?? \"\"\n  ]\n  base = fs.temp_dir()\n  ok = base.size > 0\n  for d in ds {\n    if d != base {\n      ok = false\n    }\n  }\n  puts(\"ok:\${ok}\")\n}\n")
+    if res = process.output(compiler, ["run", p_io]) {
+      t.check_eq(res.status, 0, "concurrent temp_dir and stdout program runs cleanly: ${res.stderr}")
+      t.check(res.stdout.contains("ok:true"), "all concurrent workers observed the same non-empty temp_dir")
+      lines = res.stdout.strip().split("\n")
+      t.check_eq(lines.size, 9, "stdout received all 8 worker lines plus summary line")
+    } else _ {
+      t.fail("failed to run concurrent_temp_dir_stdout")
+    }
+    nil
+  })
+
+  t.finish()
+}

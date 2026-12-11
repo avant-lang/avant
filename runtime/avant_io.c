@@ -2289,14 +2289,17 @@ static void tmp_say_kept(void) {
 }
 
 static void tmp_finish(void) {
-  if (getpid() != g_tmp_owner) {
+  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+  if (getpid() != __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE)) {
     return;
   }
   if (!__atomic_exchange_n(&g_tmp_ready, 0, __ATOMIC_ACQ_REL)) {
     return;
   }
-  if (g_tmp_keep) {
-    if (!g_tmp_nested) {
+  if (__atomic_load_n(&g_tmp_keep, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&g_tmp_nested, __ATOMIC_ACQUIRE)) {
       tmp_say_kept();
     }
     return;
@@ -2410,7 +2413,7 @@ static void tmp_stop_children(void) {
 static int g_out_failed;
 
 __attribute__((noreturn)) static void out_fail(const char *stream, int e, int at_exit) {
-  g_out_failed = 1;
+  __atomic_store_n(&g_out_failed, 1, __ATOMIC_RELAXED);
   fprintf(stderr, "avant runtime: cannot write to %s: %s\n", stream, e ? strerror(e) : "an earlier write was lost");
   if (at_exit) {
     _exit(1);
@@ -2446,7 +2449,7 @@ static int out_lock_at_exit(void) {
 static void out_check(int at_exit) {
   int e = 0;
   int bad;
-  if (g_out_failed) {
+  if (__atomic_load_n(&g_out_failed, __ATOMIC_RELAXED)) {
     return;
   }
   if (at_exit) {
@@ -2737,7 +2740,7 @@ static void tmp_create(void) {
     errno = ENAMETOOLONG;
     tmp_die("use TMPDIR", base);
   }
-  g_tmp_nested = access(marker, F_OK) == 0;
+  __atomic_store_n(&g_tmp_nested, access(marker, F_OK) == 0, __ATOMIC_RELEASE);
   if (snprintf(g_tmp_dir, sizeof g_tmp_dir, "%.*s/avant-XXXXXX", (int)n, base) >= (int)sizeof g_tmp_dir) {
     errno = ENAMETOOLONG;
     tmp_die("use TMPDIR", base);
@@ -2745,10 +2748,10 @@ static void tmp_create(void) {
   if (!mkdtemp(g_tmp_dir)) {
     tmp_die("create a temporary directory under", base);
   }
-  g_tmp_owner = getpid();
+  __atomic_store_n(&g_tmp_owner, getpid(), __ATOMIC_RELEASE);
   /* tmp_env_on requires avant_env_mu to protect getenv against setenv. */
   pthread_mutex_lock(&avant_env_mu);
-  g_tmp_keep = tmp_env_on("AVANT_KEEP_TMP");
+  __atomic_store_n(&g_tmp_keep, tmp_env_on("AVANT_KEEP_TMP"), __ATOMIC_RELEASE);
   pthread_mutex_unlock(&avant_env_mu);
   __atomic_store_n(&g_tmp_ready, 1, __ATOMIC_RELEASE);
   atexit(tmp_finish);
@@ -2785,12 +2788,17 @@ static void tmp_create(void) {
 
 /* The process's scratch directory, created on first call. */
 char *avant_tmp_dir(void) {
+  char path[TMP_PATH_MAX];
+  size_t len;
   pthread_mutex_lock(&g_tmp_lock);
-  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) || g_tmp_owner != getpid()) {
+  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE) != getpid()) {
     tmp_create();
   }
+  len = strlen(g_tmp_dir);
+  memcpy(path, g_tmp_dir, len + 1);
   pthread_mutex_unlock(&g_tmp_lock);
-  return dup_bytes(g_tmp_dir, strlen(g_tmp_dir));
+  return dup_bytes(path, len);
 }
 
 /* A fresh, created directory inside the scratch directory (std.testing's
@@ -2798,7 +2806,8 @@ char *avant_tmp_dir(void) {
 char *avant_tmp_new_dir(void) {
   char path[TMP_PATH_MAX + 32];
   pthread_mutex_lock(&g_tmp_lock);
-  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) || g_tmp_owner != getpid()) {
+  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE) != getpid()) {
     tmp_create();
   }
   for (;;) {
@@ -2818,7 +2827,7 @@ char *avant_tmp_new_dir(void) {
 /* --keep-tmp: keep this process's directory and every nested one. */
 void avant_tmp_keep(void) {
   pthread_mutex_lock(&g_tmp_lock);
-  g_tmp_keep = 1;
+  __atomic_store_n(&g_tmp_keep, 1, __ATOMIC_RELEASE);
   pthread_mutex_lock(&avant_env_mu);
   setenv("AVANT_KEEP_TMP", "1", 1);
   pthread_mutex_unlock(&avant_env_mu);
