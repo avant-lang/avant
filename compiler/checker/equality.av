@@ -392,7 +392,7 @@ pub fn (checker_self: Checker) derive_orders {
     if ms.node.lazy || ms.name != "compare" || ms.params.size != 1 || !ms.ret.is_int() || ms.node.generic {
       continue
     }
-    if oty = checker_self.resolver.get_named_in(ms.node.owner_mod, ms.owner) {
+    if oty = checker_self.resolver.get_named_for(ms.node.owner_mod, ms.owner) {
       if (oty.is_struct() || oty.is_class() || oty.is_adt() || oty.is_enum()) && ms.params[0].same_as(oty) && !checker_self.user_op(oty, "<") {
         checker_self.derive_lt_method(oty, ms.node.loc)
       }
@@ -1182,7 +1182,7 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
 // Whether the elements of an array of type array order by a user <.
 pub fn (checker_self: Checker) user_ordered(array: Ty): Bool {
   if e = array.inner, e.is_agg() || e.is_adt() || e.is_enum() {
-    return checker_self.user_op(e, "<")
+    return checker_self.has_order(e, Location.new("", 0, 0, 0))
   }
   false
 }

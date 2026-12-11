@@ -470,10 +470,7 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
   if any.is_nil() {
     return nil
   }
-  if found = checker_self.lookup(name) {
-    return nil
-  }
-  if f = checker_self.implicit_field(name) {
+  if checker_self.root_is_value(name) {
     return nil
   }
   cur = name
@@ -1479,10 +1476,7 @@ pub fn (checker_self: Checker) names_std_gc(name: String): Bool {
   if name != "gc" {
     return false
   }
-  if checker_self.lookup(name).is_some() {
-    return false
-  }
-  if checker_self.implicit_field(name).is_some() {
+  if checker_self.root_is_value(name) {
     return false
   }
   checker_self.imported_by(checker_self.current_module, "std.gc")
@@ -1641,10 +1635,7 @@ pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
       return
     }
   }
-  if found = checker_self.lookup(q) {
-    return
-  }
-  if f = checker_self.implicit_field(q) {
+  if checker_self.root_is_value(q) {
     return
   }
   full = checker_self.last_name_module(q, checker_self.current_module, root.loc)

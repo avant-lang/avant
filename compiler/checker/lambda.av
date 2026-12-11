@@ -196,10 +196,7 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
     return true
   }
   if arg.kind == ex_name {
-    if checker_self.lookup(arg.ident).is_some() {
-      return false
-    }
-    if checker_self.implicit_field(arg.ident).is_some() {
+    if checker_self.root_is_value(arg.ident) {
       return false
     }
     if checker_self.known_mods.get(arg.ident).is_some() {
@@ -2038,7 +2035,7 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
       return nil
     }
   } else {
-    if _ = checker_self.implicit_field(f.ident) {
+    if checker_self.root_is_value(f.ident) {
       return nil
     }
     if _ = checker_self.const_named(f) {

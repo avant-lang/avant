@@ -3128,6 +3128,7 @@ pub class Checker {
             fa.method_call = true
             fa.resolved = sig.node.emit_name
             fa.ty = sig.ret
+            note_copy_call(fa, inner)
             part.expr = fa
           }
           continue
@@ -6430,10 +6431,7 @@ pub class Checker {
         if r.kind != ex_name || r.ident != "gc" {
           return false
         }
-        if lookup("gc").is_some() {
-          return false
-        }
-        if implicit_field("gc").is_some() {
+        if root_is_value("gc") {
           return false
         }
         return true
@@ -7413,8 +7411,8 @@ pub class Checker {
       if lookup(recv.ident).is_nil() {
         if !(recv.type_args.size > 0) {
           if recv.ident == "gc" && imported_by(self.current_module, "std.gc") {
-            // A field named gc beside `import std.gc`: neither wins.
-            if f0 = implicit_field("gc"), module_is_method(recv.ident, recv.loc) {
+            // A field or method named gc beside `import std.gc`: neither wins.
+            if module_is_method(recv.ident, recv.loc) {
               return t_int()
             }
           }
@@ -7495,6 +7493,12 @@ pub class Checker {
       tn = TypeName.new(recv.loc, recv.ident)
       tn.mod_name = recv.mod_name
       tn.args.concat(recv.type_args)
+      if recv_pinned {
+        if !type_parts_seen(tn) {
+          return t_int()
+        }
+        tn.pinned = true
+      }
       cb_ty = resolve_in_module(tn)
       self.pull_resolve()
       if is_sync_ty(cb_ty, "Callback") && cb_ty.ty_args.size == 1 {

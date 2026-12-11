@@ -204,7 +204,8 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
   if c == "first" || c == "last" {
     checker_self.call_verb_template(expr, "__avant_${c}", e)
   } else if c == "unique" {
-    if e.is_integer() || e.is_string() || e.is_bool() || e.is_enum() {
+    seen_key: Array(String) = []
+    if e.is_integer() || e.is_string() || e.is_bool() || (e.is_enum() && checker_self.key_problem(e, seen_key, "", "a Set element").size == 0) {
       // A key type: one pass with a Set of the values seen.
       checker_self.call_verb_template(expr, "__avant_unique", e)
     } else {

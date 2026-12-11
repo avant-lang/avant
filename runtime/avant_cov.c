@@ -610,7 +610,7 @@ static void write_lcov(void) {
     for (k = start[i]; k < start[i + 1]; k++) {
       uint64_t hit;
       s = order[k];
-      hit = g_hits ? g_hits[s] : 0;
+      hit = g_hits ? __atomic_load_n(&g_hits[s], __ATOMIC_RELAXED) : 0;
       if (g_slots[s].kind == 'F') {
         const char *name = g_slots[s].name && g_slots[s].name[0] ? g_slots[s].name : "fn";
         fprintf(out, "FNDA:%llu,%s\n", (unsigned long long)hit, name);
@@ -626,7 +626,7 @@ static void write_lcov(void) {
     for (k = start[i]; k < start[i + 1]; k++) {
       uint64_t hit;
       s = order[k];
-      hit = g_hits ? g_hits[s] : 0;
+      hit = g_hits ? __atomic_load_n(&g_hits[s], __ATOMIC_RELAXED) : 0;
       if (g_slots[s].kind == 'B') {
         if (hit) {
           fprintf(out, "BRDA:%d,0,%d,%llu\n", g_slots[s].line, br_idx, (unsigned long long)hit);
@@ -654,7 +654,7 @@ static void write_lcov(void) {
         seen[at] = 1;
         line_order[line_n++] = g_slots[s].line;
       }
-      sum[at] += g_hits ? g_hits[s] : 0;
+      sum[at] += g_hits ? __atomic_load_n(&g_hits[s], __ATOMIC_RELAXED) : 0;
     }
     for (k = 0; k < line_n; k++) {
       int at = line_order[k] - lo;
@@ -714,7 +714,7 @@ static void print_report(void) {
       continue;
     }
     if (g_hits && i >= 0) {
-      hit = g_hits[i];
+      hit = __atomic_load_n(&g_hits[i], __ATOMIC_RELAXED);
     }
     switch (g_slots[i].kind) {
       case 'S':

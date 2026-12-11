@@ -165,6 +165,34 @@ pub fn (lw: MirLower) prewalk_function(fnn: Function) {
   lw.prewalk_stmts(fnn.body, lw.lam_base(fnn))
 }
 
+// Field defaults of non-template classes are lowered inside their
+// constructors (`C.new`), outside the regular function list, so they are
+// pre-walked here using the constructor's symbol as the enclosing name.
+pub fn (lw: MirLower) prewalk_field_defaults {
+  p = lw.lw_prog
+  i = 0
+  while i < p.classes.size && !lw.failed() {
+    cdef = p.classes[i]
+    if cdef.type_params.size == 0 {
+      if t = lw.class_ty(cdef) {
+        encl = if got = lw.lw_fn_syms.get(ty_owned_symbol(t, "new")) {
+          got
+        } else {
+          "av.${mir_module_part(t.mod_name)}/${lw.owner_text(t, t.mod_name)}.new"
+        }
+        j = 0
+        while j < cdef.fields.size && !lw.failed() {
+          if dv = cdef.fields[j].default {
+            lw.prewalk_expr(dv, encl)
+          }
+          j += 1
+        }
+      }
+    }
+    i += 1
+  }
+}
+
 // The symbol a function's lambdas are named after: its own, or
 // `av.<module>/main` for main (which keeps its C name).
 pub fn (lw: MirLower) lam_base(fnn: Function): String {

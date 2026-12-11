@@ -143,19 +143,24 @@ pub fn (checker_self: Checker) refuse_copy_write(target: Expr, loc: Location) {
     return
   }
   cur = target
-  done = false
-  while !done {
-    if cur.kind == ex_field || cur.kind == ex_index {
-      if o = cur.object {
-        cur = o
-      } else if l = cur.left {
-        cur = l
-      } else {
-        done = true
+  while true {
+    if cur.kind == ex_field {
+      o = cur.object ?? return
+      if ot = o.ty, !ot.is_struct() {
+        return
       }
-    } else {
-      done = true
+      cur = o
+      continue
     }
+    if cur.kind == ex_index {
+      l = cur.left ?? return
+      if lt = l.ty, !lt.is_carray() {
+        return
+      }
+      cur = l
+      continue
+    }
+    break
   }
   if cur.kind == ex_name && cur.ident == checker_self.self_name {
     if checker_self.in_task > 0 && checker_self.lam_exprs.size == 0 {

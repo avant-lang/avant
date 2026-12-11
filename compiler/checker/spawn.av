@@ -2784,6 +2784,9 @@ pub fn (checker_self: Checker) expr_root_name(expr: Expr): String {
         return root2
       }
     }
+    if checker_self.self_name.size > 0 && (expr.implicit_field || (checker_self.lookup(expr.ident).is_nil() && checker_self.implicit_field(expr.ident).is_some())) {
+      return checker_self.self_name
+    }
     return expr.ident
   }
   if k == ex_field {
@@ -2827,7 +2830,10 @@ pub fn (checker_self: Checker) place_ty(expr: Expr): Ty? {
     if checker_self.spawn_skip_has(expr.ident) {
       return nil
     }
-    return checker_self.frozen_lookup(expr.ident)
+    if t = checker_self.frozen_lookup(expr.ident) {
+      return t
+    }
+    return checker_self.implicit_field(expr.ident)
   }
   if expr.kind == ex_index {
     if l = expr.left, lt = checker_self.place_ty(l) {
