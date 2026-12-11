@@ -61,8 +61,8 @@ fn mir_params_text(params: Array(Ty)): String {
 }
 
 // The symbol of a plain function: `av.<module>/<name>`, then `[targs]` for a
-// generic instance, or `(params)` when another plain function of the
-// module (not an instance) has the same name; `main` of the root module
+// generic instance, then `(params)` when another plain function or instance
+// of the module shares the same name and `[targs]`; `main` of the root module
 // keeps its C name.
 pub fn (lw: MirLower) symbol_of(fnn: Function): String {
   if fnn.name == "main" && fnn.mod_name == lw.lw_prog.root_module {
@@ -70,32 +70,30 @@ pub fn (lw: MirLower) symbol_of(fnn: Function): String {
   }
   base = "av.${mir_module_part(fnn.mod_name)}/${fnn.name}"
   suffix = lw.instance_suffix(fnn)
-  if suffix.size > 0 {
-    return "${base}${suffix}"
-  }
+  stem = "${base}${suffix}"
   n = 0
-  if c = lw.fn_name_counts().get("${fnn.mod_name}\n${fnn.name}") {
+  if c = lw.fn_name_counts().get("${fnn.mod_name}\n${fnn.name}\n${suffix}") {
     n = c
   }
   if n <= 1 {
-    return base
+    return stem
   }
   if sig = lw.lw_syms.find_fn(fnn.emit_name) {
-    return "${base}${mir_params_text(sig.params)}"
+    return "${stem}${mir_params_text(sig.params)}"
   }
-  base
+  stem
 }
 
-// The plain functions that are not generic or instances, counted by
-// module and name ("module\nname"), once.
+// The non-template plain functions (including generic instances), counted by
+// module, name, and instance suffix ("module\nname\nsuffix"), once.
 pub fn (lw: MirLower) fn_name_counts: Hash(String, Int) {
   if h = lw.lw_fn_names {
     return h
   }
   h = Hash(String, Int).new()
   for o in lw.lw_all {
-    if !o.generic && !fn_is_method(o) && o.inst_args.size == 0 {
-      key = "${o.mod_name}\n${o.name}"
+    if !o.generic && !fn_is_method(o) {
+      key = "${o.mod_name}\n${o.name}\n${lw.instance_suffix(o)}"
       n = if c = h.get(key) { c } else { 0 }
       h[key] = n + 1
     }
@@ -104,16 +102,16 @@ pub fn (lw: MirLower) fn_name_counts: Hash(String, Int) {
   h
 }
 
-// The checked methods that are not generic or instances, counted by
-// owner, owner's module and name ("owner\nmodule\nname"), once.
+// The non-template checked methods (including generic instances), counted by
+// owner, owner's module, name, and instance suffix ("owner\nmodule\nname\nsuffix"), once.
 pub fn (lw: MirLower) method_name_counts: Hash(String, Int) {
   if h = lw.lw_method_names {
     return h
   }
   h = Hash(String, Int).new()
   for o in lw.lw_syms.methods {
-    if !o.node.generic && o.node.inst_args.size == 0 {
-      key = "${o.owner}\n${o.node.owner_mod}\n${o.name}"
+    if !o.node.generic {
+      key = "${o.owner}\n${o.node.owner_mod}\n${o.name}\n${lw.instance_suffix(o.node)}"
       n = if c = h.get(key) { c } else { 0 }
       h[key] = n + 1
     }
@@ -139,23 +137,21 @@ pub fn (lw: MirLower) method_owner(fnn: Function): Ty? {
 // The symbol of a method: `av.<module>/<Owner>.<name>` (the owner without its
 // module when it is the defining module's, else its mty: a method on
 // another module's type), then `[targs]` for a generic method instance,
-// or `(params)` when the owner has several non-instance methods of the
-// name (overloads).
+// then `(params)` when the owner has several methods or instances sharing
+// the same name and `[targs]` (overloads).
 pub fn (lw: MirLower) method_symbol(fnn: Function): String {
   if sig = lw.lw_syms.find_method_emit(fnn.emit_name), ot = lw.method_owner(fnn) {
     base = "av.${mir_module_part(fnn.mod_name)}/${lw.owner_text(ot, fnn.mod_name)}.${fnn.name}"
     suffix = lw.instance_suffix(fnn)
-    if suffix.size > 0 {
-      return "${base}${suffix}"
-    }
+    stem = "${base}${suffix}"
     n = 0
-    if c = lw.method_name_counts().get("${sig.owner}\n${sig.node.owner_mod}\n${sig.name}") {
+    if c = lw.method_name_counts().get("${sig.owner}\n${sig.node.owner_mod}\n${sig.name}\n${suffix}") {
       n = c
     }
     if n > 1 {
-      return "${base}${mir_params_text(sig.params)}"
+      return "${stem}${mir_params_text(sig.params)}"
     }
-    return base
+    return stem
   }
   lw.refuse(fnn.loc, "method ${fnn.name} (no checked signature)")
   ""

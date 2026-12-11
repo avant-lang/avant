@@ -1,0 +1,39 @@
+// Regression tests covering MIR symbol disambiguation for overloaded generic
+// functions and overloaded generic methods (arity and parameter-type overloads,
+// plain and generic classes/structs, and nested lambdas).
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("overloaded-generic-free-functions-disambiguate-mir-symbols", () {
+    p = "${dir}/overloaded_generic_fns.av"
+    _ = fs.write(p, "fn pick(x: T): T {\n  x\n}\n\nfn pick(x: T, y: Int): T {\n  _ = y\n  x\n}\n\nfn pick(x: T, label: String): T {\n  _ = label\n  x\n}\n\nfn main {\n  a = pick(10)\n  b = pick(20, 1)\n  c = pick(30, \"ok\")\n  puts(\"\${a + b + c}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "overloaded generic free functions compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "60", "overloaded generic free functions return expected sum")
+    } else _ {
+      t.fail("failed to run overloaded generic free functions test")
+    }
+    nil
+  })
+
+  t.test("overloaded-generic-methods-on-class-and-struct-with-lambdas", () {
+    p = "${dir}/overloaded_generic_methods.av"
+    _ = fs.write(p, "class Box {\n  pub base: Int = 1\n\n  fn initialize(self.base) {\n  }\n\n  pub fn pick(x: T): T {\n    f = () {\n      x\n    }\n    f()\n  }\n\n  pub fn pick(x: T, y: Int): T {\n    _ = y\n    x\n  }\n}\n\nstruct Wrap(U) {\n  pub val: U\n\n  pub fn choose(x: T): T {\n    x\n  }\n\n  pub fn choose(x: T, tag: String): T {\n    _ = tag\n    x\n  }\n}\n\nfn main {\n  b = Box.new(5)\n  w = Wrap { val: \"w\" }\n  s = b.pick(1) + b.pick(2, 3) + w.choose(4) + w.choose(5, \"k\")\n  puts(\"\${s}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "overloaded generic methods on class and generic struct compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "12", "overloaded generic methods return expected sum")
+    } else _ {
+      t.fail("failed to run overloaded generic methods test")
+    }
+    nil
+  })
+
+  t.finish()
+}
