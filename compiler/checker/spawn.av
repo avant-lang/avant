@@ -2426,7 +2426,15 @@ pub fn (checker_self: Checker) pending_detach(handle: String) {
   checker_self.pending_handles = next_h
 }
 
-fn (checker_self: Checker) pending_mask_names(names: Array(String)): Array(String) {
+fn pending_unmasked_base(h: String): String {
+  base = h
+  while base.starts_with("#shadow:") {
+    base = base.slice(8, base.size)
+  }
+  base
+}
+
+pub fn (checker_self: Checker) pending_mask_names(names: Array(String)): Array(String) {
   masked: Array(String) = []
   if names.size == 0 || checker_self.pending_handles.size == 0 {
     return masked
@@ -2435,9 +2443,11 @@ fn (checker_self: Checker) pending_mask_names(names: Array(String)): Array(Strin
   changed = false
   for h in checker_self.pending_handles {
     hit = false
+    base = ""
     if h.size > 0 && h != handler_pending() {
+      base = pending_unmasked_base(h)
       for n in names {
-        if n.size > 0 && n != "_" && h == n {
+        if n.size > 0 && n != "_" && base == n {
           hit = true
           break
         }
@@ -2448,13 +2458,13 @@ fn (checker_self: Checker) pending_mask_names(names: Array(String)): Array(Strin
       next_h.push("#shadow:${h}")
       seen = false
       for m in masked {
-        if m == h {
+        if m == base {
           seen = true
           break
         }
       }
       if !seen {
-        masked.push(h)
+        masked.push(base)
       }
     } else {
       next_h.push(h)
@@ -2466,7 +2476,7 @@ fn (checker_self: Checker) pending_mask_names(names: Array(String)): Array(Strin
   masked
 }
 
-fn (checker_self: Checker) pending_unmask_names(masked: Array(String)) {
+pub fn (checker_self: Checker) pending_unmask_names(masked: Array(String)) {
   if masked.size == 0 || checker_self.pending_handles.size == 0 {
     return
   }
@@ -2475,10 +2485,9 @@ fn (checker_self: Checker) pending_unmask_names(masked: Array(String)) {
   for h in checker_self.pending_handles {
     restored = h
     for m in masked {
-      if h == "#shadow:${m}" {
-        restored = m
+      if m.size > 0 && m != "_" && restored.starts_with("#shadow:") && pending_unmasked_base(restored) == m {
+        restored = restored.slice(8, restored.size)
         changed = true
-        break
       }
     }
     next_h.push(restored)

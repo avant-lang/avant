@@ -1,0 +1,229 @@
+// Regression tests covering MIR in-place index bounds-run coalescing,
+// move-guard re-check conditions when base or receiver consumes, shadowed
+// task-handle masking across switch arms, value switches, lambdas, and nested
+// scopes, compound-assignment pending-spawn registration, value-only type
+// validation for Void, opaque C types, and C layouts, and bindgen skipping
+// enum constants whose lower-cased name collides with the lib name.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. In-place index update before consecutive accesses preserves the bounds check at offset 0.
+  t.test("runs-in-place-index-add-oob-traps-cleanly", () {
+    p = "${dir}/runs_inplace_add.av"
+    _ = fs.write(p, "fn read_three(a: Array(Int), start: Int): Int {\n  i = start\n  i += 1\n  a[i] + a[i + 1] + a[i + 2]\n}\n\nfn main {\n  a = [10, 20, 30, 40, 50]\n  puts(read_three(a, -2))\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      combined = "${run_res.stdout}\n${run_res.stderr}"
+      t.check(run_res.status != 0, "out-of-bounds access after in-place index increment must trap")
+      t.check(combined.contains("index -1 out of bounds (size 5)"), "trap reports index -1 out of bounds (size 5): ${combined}")
+    } else _ {
+      t.fail("failed to run runs_inplace_add test")
+    }
+    nil
+  })
+
+  // 2a. Index base expression that itself consumes a value is not falsely re-checked as use-after-consume.
+  t.test("guard-index-base-consumes-allowed", () {
+    p = "${dir}/guard_index_base_consumes.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub n: Int = 1\n}\n\nfn main {\n  b = Box.new()\n  arr = [10, 20]\n  x = (if true {\n    _ = sync.Mutex(Box).new(b)\n    arr\n  } else {\n    arr\n  })[0]\n  puts(x)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "index base consuming a value compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10", "index base consuming a value produces expected element")
+    } else _ {
+      t.fail("failed to run guard_index_base_consumes test")
+    }
+    nil
+  })
+
+  // 2b. Call receiver expression that itself consumes a value is not falsely re-checked as use-after-consume.
+  t.test("guard-call-recv-consumes-allowed", () {
+    p = "${dir}/guard_call_recv_consumes.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub n: Int = 1\n}\n\nfn main {\n  b = Box.new()\n  arr = [10, 20]\n  y = (if true {\n    _ = sync.Mutex(Box).new(b)\n    arr\n  } else {\n    arr\n  }).has(10)\n  puts(y)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "call receiver consuming a value compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "true", "call receiver consuming a value produces expected result")
+    } else _ {
+      t.fail("failed to run guard_call_recv_consumes test")
+    }
+    nil
+  })
+
+  // 3a. Joining a JoinHandle bound in a switch statement arm does not release an outer shadowed task handle.
+  t.test("spawn-shadow-switch-arm-join-does-not-release", () {
+    p = "${dir}/spawn_shadow_switch.av"
+    _ = fs.write(p, "struct Item {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n}\n\nfn main {\n  a = [Item { n: 1 }]\n  h = spawn {\n    a.size\n  }\n  u: JoinHandle(Int) | Int = spawn {\n    42\n  }\n  switch u {\n    case h: JoinHandle(Int) {\n      _ = h.join()\n      for el in a {\n        el.n = 99\n        el.bump()\n      }\n    }\n    case Int {}\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p, "cannot mutate a")
+    nil
+  })
+
+  // 3b. Joining a JoinHandle bound in a value switch arm does not release an outer shadowed task handle.
+  t.test("spawn-shadow-switch-value-arm-join-does-not-release", () {
+    p = "${dir}/spawn_shadow_switch_value.av"
+    _ = fs.write(p, "struct Item {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n}\n\nfn main {\n  a = [Item { n: 1 }]\n  h = spawn {\n    a.size\n  }\n  u: JoinHandle(Int) | Int = spawn {\n    42\n  }\n  v = switch u {\n    case h: JoinHandle(Int) {\n      _ = h.join()\n      for el in a {\n        el.n = 99\n        el.bump()\n      }\n      1\n    }\n    case Int {\n      0\n    }\n  }\n  _ = v\n  _ = h.join()\n}\n")
+    t.rejects(p, "cannot mutate a")
+    nil
+  })
+
+  // 3c. Joining a JoinHandle bound as a lambda parameter does not release an outer shadowed task handle.
+  t.test("spawn-shadow-lambda-param-join-does-not-release", () {
+    p = "${dir}/spawn_shadow_lambda.av"
+    _ = fs.write(p, "struct Item {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n}\n\nfn main {\n  a = [Item { n: 1 }]\n  h = spawn {\n    a.size\n  }\n  f = (h: JoinHandle(Int)) {\n    _ = h.join()\n    for el in a {\n      el.n = 99\n      el.bump()\n    }\n  }\n  _ = f\n  _ = h.join()\n}\n")
+    t.rejects(p, "cannot mutate a")
+    nil
+  })
+
+  // 3d. Nested shadowing preserves masking of the outermost pending handle after inner scope exit.
+  t.test("spawn-shadow-nested-switch-join-does-not-release", () {
+    p = "${dir}/spawn_shadow_nested.av"
+    _ = fs.write(p, "struct Item {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n}\n\nfn main {\n  a = [Item { n: 1 }]\n  h = spawn {\n    a.size\n  }\n  u1: JoinHandle(Int) | Int = spawn {\n    1\n  }\n  u2: JoinHandle(Int) | Int = spawn {\n    2\n  }\n  switch u1 {\n    case h: JoinHandle(Int) {\n      switch u2 {\n        case h: JoinHandle(Int) {\n          _ = h.join()\n        }\n        case Int {}\n      }\n      _ = h.join()\n      for el in a {\n        el.n = 99\n        el.bump()\n      }\n    }\n    case Int {}\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p, "cannot mutate a")
+    nil
+  })
+
+  // 4. Compound indexed assignment registers spawns from the RHS before checking the target mutation.
+  t.test("spawn-compound-index-assign-rhs-registers-pending", () {
+    p = "${dir}/spawn_compound_assign.av"
+    _ = fs.write(p, "fn drop_h(h: JoinHandle(Int)): Int {\n  _ = h\n  1\n}\n\nfn main {\n  xs = [1, 2]\n  xs[0] += drop_h(spawn {\n    xs.size\n  })\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 5a. Nilable opaque C type is rejected.
+  t.test("value-only-nilable-opaque-rejected", () {
+    p = "${dir}/val_only_nilable_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make: Ptr(Opaque)\n}\n\nfn main {\n  a: Opaque? = nil\n  _ = a\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 5b. Nilable C layout parameter is rejected.
+  t.test("value-only-nilable-clayout-param-rejected", () {
+    p = "${dir}/val_only_nilable_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Layout {\n    x: Int32\n  }\n}\n\nfn take(b: Layout?) {\n  _ = b\n}\n\nfn main {}\n")
+    t.rejects(p, "Layout is a C layout; use Ptr(Layout)")
+    nil
+  })
+
+  // 5c. Union parameter containing a C layout is rejected.
+  t.test("value-only-union-clayout-param-rejected", () {
+    p = "${dir}/val_only_union_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Layout {\n    x: Int32\n  }\n}\n\nfn take(c: Layout | Int) {\n  _ = c\n}\n\nfn main {}\n")
+    t.rejects(p, "Layout is a C layout; use Ptr(Layout)")
+    nil
+  })
+
+  // 5d. Function type returning an opaque C type is rejected.
+  t.test("value-only-fn-ret-opaque-rejected", () {
+    p = "${dir}/val_only_fn_ret_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make: Ptr(Opaque)\n}\n\nfn main {\n  f: (fn(): Opaque)? = nil\n  _ = f\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 5e. Function type returning a C layout is rejected.
+  t.test("value-only-fn-ret-clayout-rejected", () {
+    p = "${dir}/val_only_fn_ret_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Layout {\n    x: Int32\n  }\n}\n\nfn main {\n  g: (fn(): Layout)? = nil\n  _ = g\n}\n")
+    t.rejects(p, "Layout is a C layout; use Ptr(Layout)")
+    nil
+  })
+
+  // 5f. Generic class instantiated with Void type argument is rejected.
+  t.test("value-only-generic-arg-void-rejected", () {
+    p = "${dir}/val_only_generic_void.av"
+    _ = fs.write(p, "class Phantom(T) {\n  pub x: Int = 0\n}\n\nfn main {\n  p: Phantom(Void)? = nil\n  _ = p\n}\n")
+    t.rejects(p, "Void is not a value")
+    nil
+  })
+
+  // 5g. Generic class instantiated with opaque C type argument is rejected.
+  t.test("value-only-generic-arg-opaque-rejected", () {
+    p = "${dir}/val_only_generic_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make: Ptr(Opaque)\n}\n\nclass Phantom(T) {\n  pub x: Int = 0\n}\n\nfn main {\n  p: Phantom(Opaque)? = nil\n  _ = p\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 5h. Lambda parameter typed as Void is rejected.
+  t.test("value-only-lambda-param-void-rejected", () {
+    p = "${dir}/val_only_lambda_param_void.av"
+    _ = fs.write(p, "fn main {\n  f = (x: Void) {\n    _ = x\n  }\n  _ = f\n}\n")
+    t.rejects(p, "Void is not a value")
+    nil
+  })
+
+  // 5i. Lambda parameter typed as opaque C type is rejected.
+  t.test("value-only-lambda-param-opaque-rejected", () {
+    p = "${dir}/val_only_lambda_param_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make: Ptr(Opaque)\n}\n\nfn main {\n  f = (x: Opaque) {\n    _ = x\n  }\n  _ = f\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 5j. Lambda return type annotated as opaque C type is rejected.
+  t.test("value-only-lambda-ret-opaque-rejected", () {
+    p = "${dir}/val_only_lambda_ret_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make: Ptr(Opaque)\n}\n\nfn main {\n  f = (): Opaque {\n    1\n  }\n  _ = f\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 5k. Array(Void).new builder call is rejected.
+  t.test("value-only-array-build-void-rejected", () {
+    p = "${dir}/val_only_array_build_void.av"
+    _ = fs.write(p, "fn main {\n  a = Array(Void).new(0, (i) {\n    _ = i\n  })\n  _ = a\n}\n")
+    t.rejects(p, "Void is not a value")
+    nil
+  })
+
+  // 5l. Local variable annotated as Void is rejected.
+  t.test("value-only-local-var-void-rejected", () {
+    p = "${dir}/val_only_local_void.av"
+    _ = fs.write(p, "fn noop {}\n\nfn main {\n  x: Void = noop()\n  _ = x\n}\n")
+    t.rejects(p, "Void is not a value")
+    nil
+  })
+
+  // 5m. Interface method returning an opaque C type is rejected.
+  t.test("value-only-interface-method-ret-opaque-rejected", () {
+    p = "${dir}/val_only_iface_ret_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make: Ptr(Opaque)\n}\n\ninterface Bad {\n  fn get: Opaque\n}\n\nfn main {}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 6. Bindgen skips enum constants whose lower-cased name collides with the lib name.
+  t.test("bindgen-const-colliding-with-lib-name-skipped", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    hdr = "${dir}/foo_const.h"
+    _ = fs.write(hdr, "enum {\n  FOO = 1\n};\nint bar(void);\n")
+
+    if bres = process.output(bind_bin, ["foo", hdr]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on enum constant colliding with lib name")
+      out = bres.stdout
+      t.check(!out.contains("pub const foo ="), "avant-bind does not emit pub const foo colliding with lib foo")
+      t.check(out.contains("collides with the lib name"), "avant-bind emits skip comment for lib name collision")
+
+      out_av = "${dir}/foo_const.av"
+      _ = fs.write(out_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", out_av]) {
+        t.check_eq(chk.status, 0, "avant-bind output passes avant check: ${chk.stderr}")
+      } else _ {
+        t.fail("failed to run avant check on bindgen output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on foo_const.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -126,6 +126,9 @@ fn rn_index(f: MFunc, blk: MBlock, j: Int, out: Array(Int)): Bool {
             out[0] = v
             out[1] = 0
             out[2] = k
+            if v == i {
+              out[2] = j
+            }
             return true
           }
           return false
@@ -134,6 +137,15 @@ fn rn_index(f: MFunc, blk: MBlock, j: Int, out: Array(Int)): Bool {
           v = rn_local(r.a)
           if v < 0 || f.locals[v].ty != mt_i64 {
             return false
+          }
+          if v == i {
+            // In-place update (`_i = _i +- c`): treat `_i` at check j as offset 0
+            // so coalescing does not treat the updated value as `old(_i) +- c`
+            // and omit 0 from `[cmin, cmax]`.
+            out[0] = i
+            out[1] = 0
+            out[2] = j
+            return true
           }
           out[0] = v
           out[1] = c[0]

@@ -951,6 +951,7 @@ static void emit_enums(Bind *b) {
  * earlier constant took after lower-casing is left out with a comment. */
 typedef struct {
   FILE *out;
+  const char *lib;
   int unsigned_values;
   char (*names)[MAX_NAME];
   int *count;
@@ -973,6 +974,11 @@ static enum CXChildVisitResult walk_const(CXCursor cursor, CXCursor parent, CXCl
   lower_name(raw ? raw : "", low, sizeof(low));
   if (!valid_ident(low) || avant_word(low) || !(low[0] >= 'a' && low[0] <= 'z')) {
     fprintf(w->out, "// %s is no Avant constant name (%s); skipped\n", raw ? raw : "?", low);
+    clang_disposeString(spelling);
+    return CXChildVisit_Continue;
+  }
+  if (w->lib && strcmp(low, w->lib) == 0) {
+    fprintf(w->out, "// %s collides with the lib name (%s); skipped\n", raw ? raw : "?", low);
     clang_disposeString(spelling);
     return CXChildVisit_Continue;
   }
@@ -1015,6 +1021,7 @@ static void emit_consts(Bind *b) {
     return;
   }
   w.out = b->e->out;
+  w.lib = b->lib;
   w.names = names;
   w.count = &count;
   for (i = 0; i < b->nenums; i++) {

@@ -530,6 +530,9 @@ pub class TypeResolver {
   pub fn resolve(tn: TypeName): Ty {
     inner = resolve_core(tn)
     if tn.nilable {
+      if !inner.is_void() {
+        inner = value_only(inner, tn)
+      }
       u = ty_nilable(no_hasher(inner, tn, "an optional"))
       if u.is_union() && u.includes_void() {
         void_union_check(u, tn)
@@ -562,7 +565,11 @@ pub class TypeResolver {
         params.push(no_hasher(resolve_value_uninline(arg), arg, "a function type"))
       }
       ret = if r = tn.ret {
-        no_hasher(resolve_uninline(r), r, "a function type")
+        rt = no_hasher(resolve_uninline(r), r, "a function type")
+        if !rt.is_void() {
+          rt = value_only(rt, r)
+        }
+        rt
       } else {
         self.t_void
       }
@@ -571,7 +578,11 @@ pub class TypeResolver {
     if tn.members.size > 0 {
       parts: Array(Ty) = []
       for member in tn.members {
-        parts.push(no_hasher(resolve(member), member, "a union"))
+        m = no_hasher(resolve(member), member, "a union")
+        if !m.is_void() {
+          m = value_only(m, member)
+        }
+        parts.push(m)
       }
       u = ty_union_build(parts)
       if u.is_union() && u.includes_void() {
@@ -1106,7 +1117,7 @@ pub class TypeResolver {
     arg_tys: Array(Ty) = []
     mark0 = self.err_count()
     for arg in tn.args {
-      arg_tys.push(resolve(arg))
+      arg_tys.push(no_hasher(resolve_value_uninline(arg), arg, "a type argument"))
       if new_err_since(mark0) {
         return self.t_int
       }
@@ -1524,7 +1535,7 @@ pub class TypeResolver {
     arg_tys: Array(Ty) = []
     mark0 = self.err_count()
     for arg in tn.args {
-      arg_tys.push(resolve(arg))
+      arg_tys.push(no_hasher(resolve_value_uninline(arg), arg, "a type argument"))
       if new_err_since(mark0) {
         return self.t_int
       }

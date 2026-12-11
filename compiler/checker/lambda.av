@@ -761,7 +761,7 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
       // The parser gives every lambda parameter its entry.
       ann = b.param_types[i]
       if checker_self.ann_present(ann) {
-        pty = checker_self.resolve_in_module(ann)
+        pty = checker_self.resolve_value_in_module(ann)
         checker_self.pull_resolve()
         params.push(pty)
       } else {
@@ -772,8 +772,21 @@ pub fn (checker_self: Checker) check_lambda_free(expr: Expr): Ty {
     }
     ret = ty_var("__fnret")
     if rt = b.ret_type {
-      ret = checker_self.resolve_in_module(rt)
+      ty = checker_self.resolve_in_module(rt)
       checker_self.pull_resolve()
+      if ty.is_opaque() {
+        checker_self.fail(rt.loc, "${ty.show()} is opaque; use Ptr(${ty.show()})")
+        return checker_self.t_int()
+      }
+      if ty.is_clayout() {
+        checker_self.fail(rt.loc, "${ty.show()} is a C layout; use Ptr(${ty.show()})")
+        return checker_self.t_int()
+      }
+      if ty.is_hasher() {
+        checker_self.fail(rt.loc, hasher_held_text("a function's result"))
+        return checker_self.t_int()
+      }
+      ret = ty
     }
     want = ty_fn(params, ret)
     return checker_self.check_lambda_against(expr, want)
@@ -875,7 +888,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       if i < b.param_types.size {
         ann = b.param_types[i]
         if checker_self.ann_present(ann) {
-          got = checker_self.resolve_in_module(ann)
+          got = checker_self.resolve_value_in_module(ann)
           checker_self.pull_resolve()
           if !got.same_as(pty) {
             checker_self.fail(b.loc, "lambda parameter ${checker_self.arg_is_text(got, pty)}")
@@ -894,6 +907,24 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     if rt = b.ret_type {
       got_ret = checker_self.resolve_in_module(rt)
       checker_self.pull_resolve()
+      if got_ret.is_opaque() {
+        checker_self.fail(rt.loc, "${got_ret.show()} is opaque; use Ptr(${got_ret.show()})")
+        checker_self.loop_depth = saved_loops
+        checker_self.pop_lambda()
+        return checker_self.t_int()
+      }
+      if got_ret.is_clayout() {
+        checker_self.fail(rt.loc, "${got_ret.show()} is a C layout; use Ptr(${got_ret.show()})")
+        checker_self.loop_depth = saved_loops
+        checker_self.pop_lambda()
+        return checker_self.t_int()
+      }
+      if got_ret.is_hasher() {
+        checker_self.fail(rt.loc, hasher_held_text("a function's result"))
+        checker_self.loop_depth = saved_loops
+        checker_self.pop_lambda()
+        return checker_self.t_int()
+      }
       if !ret.is_var() && !got_ret.same_as(ret) {
         checker_self.fail(rt.loc, "the lambda's result is ${got_ret.show()}, expected ${ret.show()}")
         checker_self.loop_depth = saved_loops
@@ -938,6 +969,12 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     checker_self.facts = FlowFacts.new()
     checker_self.facts.reach_memo = outer_facts.reach_memo
     checker_self.facts.lam_written.concat(outer_facts.lam_written)
+    // A lambda body does not run when created: isolate outer pending
+    // handles so joins or spawns inside the lambda do not affect the
+    // enclosing scope, while masking parameters that shadow outer names.
+    saved_ph = checker_self.pending_handles.dup()
+    saved_pa = checker_self.pending_arrays.dup()
+    checker_self.pending_mask_names(b.params)
     if ret.is_var() {
       saved_ty = checker_self.inferred_ret
       saved_seen = checker_self.inferred_seen
@@ -974,6 +1011,8 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
         }
       }
     }
+    checker_self.pending_handles = saved_ph
+    checker_self.pending_arrays = saved_pa
     checker_self.facts = outer_facts
     assigned: Array(String) = []
     for st in b.body {
@@ -1147,9 +1186,27 @@ pub fn (checker_self: Checker) check_interface_sigs {
         }
       }
       if t = method.return_type {
-        checker_self.resolve_in_module(t)
+        ty = checker_self.resolve_in_module(t)
         checker_self.pull_resolve()
         if checker_self.has_err() {
+          checker_self.resolver.clear_tparams()
+          checker_self.current_module = saved
+          return
+        }
+        if ty.is_opaque() {
+          checker_self.fail(t.loc, "${ty.show()} is opaque; use Ptr(${ty.show()})")
+          checker_self.resolver.clear_tparams()
+          checker_self.current_module = saved
+          return
+        }
+        if ty.is_clayout() {
+          checker_self.fail(t.loc, "${ty.show()} is a C layout; use Ptr(${ty.show()})")
+          checker_self.resolver.clear_tparams()
+          checker_self.current_module = saved
+          return
+        }
+        if ty.is_hasher() {
+          checker_self.fail(t.loc, hasher_held_text("a function's result"))
           checker_self.resolver.clear_tparams()
           checker_self.current_module = saved
           return
@@ -1965,6 +2022,18 @@ pub fn (checker_self: Checker) inline_result(b: Block): Ty {
   if rt = b.ret_type {
     got = checker_self.resolve_in_module(rt)
     checker_self.pull_resolve()
+    if got.is_opaque() {
+      checker_self.fail(rt.loc, "${got.show()} is opaque; use Ptr(${got.show()})")
+      return checker_self.t_int()
+    }
+    if got.is_clayout() {
+      checker_self.fail(rt.loc, "${got.show()} is a C layout; use Ptr(${got.show()})")
+      return checker_self.t_int()
+    }
+    if got.is_hasher() {
+      checker_self.fail(rt.loc, hasher_held_text("a function's result"))
+      return checker_self.t_int()
+    }
     return got
   }
   ty_var("__inline")

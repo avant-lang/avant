@@ -1586,14 +1586,18 @@ pub class Checker {
       if stmt.for_kind == 7 {
         note_for_var(stmt.bind, 11)
       }
+      then_masked = self.pending_mask_names([stmt.bind])
       check_body(stmt.then_body, expected, false)
+      self.pending_unmask_names(then_masked)
       self.pop_scope()
       cap_kill_assigned_in(stmt.then_body)
       if stmt.else_bind.size > 0 {
         if fty = check_else_bind(stmt) {
           self.push_scope()
           bind(stmt.else_bind, fty)
+          else_masked = self.pending_mask_names([stmt.else_bind])
           check_body(stmt.else_body, expected, false)
+          self.pending_unmask_names(else_masked)
           self.pop_scope()
           cap_kill_assigned_in(stmt.else_body)
         }
@@ -1913,11 +1917,19 @@ pub class Checker {
   pub fn check_if_chain(stmt: Stmt, expected: Ty, at_tail: Bool) {
     saved_for = self.walk.for_names.size
     self.push_scope()
+    then_masked: Array(String) = []
     for el in stmt.pre {
       check_cond_element(el)
+      if el.bind.size > 0 {
+        then_masked.concat(self.pending_mask_names([el.bind]))
+      }
     }
     check_cond_element(stmt)
+    if stmt.bind.size > 0 {
+      then_masked.concat(self.pending_mask_names([stmt.bind]))
+    }
     check_body(stmt.then_body, expected, false)
+    self.pending_unmask_names(then_masked)
     self.pop_scope()
     self.end_for_vars(saved_for)
     cap_kill_assigned_in(stmt.then_body)
@@ -2018,12 +2030,9 @@ pub class Checker {
         }
         if declared = stmt.declared {
           ann_mark = self.err_count()
-          want = resolve_in_module(declared)
+          want = resolve_value_in_module(declared)
           self.pull_resolve()
           ann_ok = !new_err_since(ann_mark)
-          if reject_clayout_value(want, declared.loc) {
-            return
-          }
           if existing = lookup(target.ident) {
             fail(stmt.loc, "cannot shadow ${target.ident}")
             return
@@ -2337,6 +2346,12 @@ pub class Checker {
           return
         }
       }
+      if target.kind != ex_name {
+        self.register_spawn_pending_expr(value, "")
+        if self.pending_arrays.size > 0 {
+          self.scan_pending_target_mode(target, false)
+        }
+      }
       if !place.is_numeric() {
         fail(stmt.loc, "compound assignment expects a numeric target, got ${place.show()}")
         return
@@ -2604,7 +2619,9 @@ pub class Checker {
       }
       self.push_scope()
       bind(guard.ident, fty)
+      else_masked = self.pending_mask_names([guard.ident])
       check_body(guard.else_body, self.return_type, false)
+      self.pending_unmask_names(else_masked)
       self.pop_scope()
       cap_kill_assigned_in(guard.else_body)
       if !self.has_err() && !block_leaves(guard.else_body) {
@@ -3985,9 +4002,10 @@ pub class Checker {
   pub fn check_array_new(expr: Expr): Ty {
     elem = t_int()
     if tn = expr.elem_type {
-      elem = resolve_in_module(tn)
+      mark = self.err_count()
+      elem = self.resolver.no_hasher(resolve_value_in_module(tn), tn, "an Array")
       self.pull_resolve()
-      if reject_clayout_value(elem, tn.loc) {
+      if new_err_since(mark) {
         return t_int()
       }
     }
@@ -4032,9 +4050,10 @@ pub class Checker {
   pub fn check_array_build(expr: Expr): Ty {
     elem = t_int()
     if tn = expr.elem_type {
-      elem = resolve_in_module(tn)
+      mark = self.err_count()
+      elem = self.resolver.no_hasher(resolve_value_in_module(tn), tn, "an Array")
       self.pull_resolve()
-      if reject_clayout_value(elem, tn.loc) {
+      if new_err_since(mark) {
         return t_int()
       }
     }
@@ -7901,12 +7920,29 @@ pub class Checker {
     }
   }
 
+  pub fn switch_arm_binds(arm: SwitchCase): Array(String) {
+    binds: Array(String) = []
+    for lb in arm.labels {
+      if lb.bind.size > 0 && lb.bind != "_" {
+        binds.push(lb.bind)
+      }
+      for bn in lb.binds {
+        if bn.size > 0 && bn != "_" {
+          binds.push(bn)
+        }
+      }
+    }
+    binds
+  }
+
   pub fn check_switch_stmts_arm(arm: SwitchCase, disc: Ty) {
     self.push_scope()
     bind_switch_arm(arm, disc)
+    masked = self.pending_mask_names(switch_arm_binds(arm))
     for stmt in arm.body {
       check_block_stmt(stmt, self.return_type, false)
     }
+    self.pending_unmask_names(masked)
     self.pop_scope()
   }
 
@@ -7918,6 +7954,7 @@ pub class Checker {
       self.pop_scope()
       return t_void()
     }
+    masked = self.pending_mask_names(switch_arm_binds(arm))
     for i, stmt in body {
       if i == body.size - 1 {
         if stmt.kind == st_expr && !ast_stmt_exits(stmt) {
@@ -7931,16 +7968,19 @@ pub class Checker {
             scan_pending_expr(e)
             ty = check_expr_flag(e, use_want, use_ty)
             self.register_spawn_pending_expr(e, "")
+            self.pending_unmask_names(masked)
             self.pop_scope()
             return ty
           }
         }
         check_block_stmt(stmt, self.return_type, false)
+        self.pending_unmask_names(masked)
         self.pop_scope()
         return t_void()
       }
       check_block_stmt(stmt, self.return_type, false)
     }
+    self.pending_unmask_names(masked)
     self.pop_scope()
     t_void()
   }
@@ -8439,11 +8479,19 @@ pub class Checker {
     void_ok = self.ctx.if_void_ok
     self.ctx.if_void_ok = false
     self.push_scope()
+    then_masked: Array(String) = []
     for el in stmt.pre {
       check_cond_element(el)
+      if el.bind.size > 0 {
+        then_masked.concat(self.pending_mask_names([el.bind]))
+      }
     }
     check_cond_element(stmt)
+    if stmt.bind.size > 0 {
+      then_masked.concat(self.pending_mask_names([stmt.bind]))
+    }
     t1 = check_value_branch(stmt.then_body, has_want, want)
+    self.pending_unmask_names(then_masked)
     self.pop_scope()
     if stmt.opt_chain {
       if a = t1, a.is_void() {
@@ -8456,7 +8504,9 @@ pub class Checker {
       if fty = check_else_bind(stmt) {
         self.push_scope()
         bind(stmt.else_bind, fty)
+        else_masked = self.pending_mask_names([stmt.else_bind])
         t2 = check_value_branch(stmt.else_body, has_want, want)
+        self.pending_unmask_names(else_masked)
         self.pop_scope()
       }
     } else {

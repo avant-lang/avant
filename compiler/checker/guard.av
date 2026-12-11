@@ -1768,12 +1768,13 @@ pub fn (checker_self: Checker) guard_expr(w: GuardWalk, e: Expr) {
     if l = e.left {
       checker_self.guard_expr(w, l)
     }
+    was_passed = w.passed
     if r = e.right {
       checker_self.guard_expr(w, r)
     }
     // MIR index_place / lower_str_index evaluates ix before arr; if the
     // index expression consumed a variable, re-check the base expression.
-    if !checker_self.has_err() && w.consume && w.passed {
+    if !checker_self.has_err() && w.consume && !was_passed && w.passed {
       if l2 = e.left {
         checker_self.guard_expr(w, l2)
       }
@@ -2156,6 +2157,7 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
       return
     }
   }
+  was_passed_before_args = w.passed
   // Walk arguments in expr.arg_order (matching checker/match.av
   // place_named_args and MIR lower_args_ordered).
   ord_i = 0
@@ -2206,7 +2208,7 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
   }
   // MIR lower_method_call / args_then_recv evaluates args before recv; if an
   // argument consumed a variable, re-check the receiver for use-after-consume.
-  if !checker_self.has_err() && w.consume && w.passed {
+  if !checker_self.has_err() && w.consume && !was_passed_before_args && w.passed {
     if recv2 = e.receiver {
       checker_self.guard_expr(w, recv2)
     }
