@@ -127,13 +127,17 @@ static void st_thread_exit(void *alt) {
 
 static void st_install(void) {
   struct sigaction sa;
-  const char *dump = getenv("AVANT_CRASH_STACK");
   if (pthread_key_create(&st_key, st_thread_exit) != 0) {
     return;
   }
-  if (dump && dump[0] && strlen(dump) < sizeof st_dump_dir - 64) {
-    memcpy(st_dump_dir, dump, strlen(dump) + 1);
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *dump = getenv("AVANT_CRASH_STACK");
+    if (dump && dump[0] && strlen(dump) < sizeof st_dump_dir - 64) {
+      memcpy(st_dump_dir, dump, strlen(dump) + 1);
+    }
   }
+  pthread_mutex_unlock(&avant_env_mu);
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_fault;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;

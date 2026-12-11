@@ -4004,6 +4004,13 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
       checker_self.cw_check_hooks_expr(w, e.args[0], ["<", "compare"], what)
       return
     }
+    if e.callee == "__avant_shuffle" || e.callee == "__avant_shuffled" {
+      what = if e.callee == "__avant_shuffle" { "shuffle" } else { "shuffled" }
+      if e.args.size >= 2 {
+        checker_self.cw_check_hooks_expr(w, e.args[1], ["int"], what)
+      }
+      return
+    }
     return
   }
   if recv2 = e.receiver, e.resolved.size == 0 && e.lib_name.size == 0 {

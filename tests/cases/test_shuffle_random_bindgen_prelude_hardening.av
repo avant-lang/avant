@@ -1,0 +1,77 @@
+// Regression tests covering nominal std.random.Random validation on
+// Array.shuffle / Array.shuffled (including Mutex.with ClassWalk isolation)
+// and bindgen collision avoidance for prelude error classes and Tuple2..Tuple8.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("shuffle-and-shuffled-reject-user-defined-random-class", () {
+    p_shuffle = "${dir}/fake_random_shuffle.av"
+    _ = fs.write(p_shuffle, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n\n  fn initialize(self.n) {\n  }\n}\n\nclass Random {\n  pub box: Box\n\n  fn initialize(self.box) {\n  }\n\n  pub fn int(n: Int): Int {\n    _ = n\n    leak(self.box)\n    0\n  }\n}\n\nfn leak(b: Box) {\n  b.n = 99\n}\n\nclass Guarded {\n  pub box: Box\n\n  fn initialize(self.box) {\n  }\n\n  pub fn trigger {\n    xs = [1, 2]\n    xs.shuffle(Random.new(self.box))\n  }\n}\n\nfn main {\n  m = sync.Mutex(Guarded).new(Guarded.new(Box.new(1)))\n  m.with (g) {\n    g.trigger()\n  }\n}\n")
+    t.rejects(p_shuffle, "shuffle takes a Random")
+
+    p_shuffled = "${dir}/fake_random_shuffled.av"
+    _ = fs.write(p_shuffled, "class Random {\n  pub fn int(n: Int): Int {\n    _ = n\n    0\n  }\n}\n\nfn main {\n  xs = [1, 2, 3]\n  _ = xs.shuffled(Random.new())\n}\n")
+    t.rejects(p_shuffled, "shuffled takes a Random")
+
+    p_ok = "${dir}/real_random_shuffle.av"
+    _ = fs.write(p_ok, "import std.random\n\nfn main {\n  r = random.Random.new(42)\n  xs = [1, 2, 3, 4]\n  ys = xs.shuffled(r)\n  xs.shuffle(r)\n  puts(\"\${xs.size}:\${ys.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "std.random.Random shuffle and shuffled compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "4:4", "std.random.Random shuffle and shuffled preserve size")
+    } else _ {
+      t.fail("failed to run std.random.Random shuffle test")
+    }
+    nil
+  })
+
+  t.test("bindgen-avoids-prelude-error-and-tuple-type-collisions", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    h_err = "${dir}/prelude_collide.h"
+    _ = fs.write(h_err, "struct io_error {\n  int code;\n};\nenum process_error {\n  PROC_OK = 0\n};\nstruct task_error {\n  int kind;\n};\nstruct tuple2 {\n  int a;\n  int b;\n};\nenum tuple8 {\n  T8_ZERO = 0\n};\nint ok_fn(int x);\n")
+    if bres = process.output(bind_bin, ["demo", h_err]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on header with prelude error and tuple names")
+      out = bres.stdout
+      t.check(!out.contains("struct IoError"), "avant-bind skips struct IoError")
+      t.check(!out.contains("enum ProcessError"), "avant-bind skips enum ProcessError")
+      t.check(!out.contains("struct TaskError"), "avant-bind skips struct TaskError")
+      t.check(!out.contains("struct Tuple2"), "avant-bind skips struct Tuple2")
+      t.check(!out.contains("enum Tuple8"), "avant-bind skips enum Tuple8")
+      t.check(out.contains("fun ok_fn"), "avant-bind still emits sibling function ok_fn")
+      av_file = "${dir}/prelude_collide.av"
+      _ = fs.write(av_file, "${out}\nfn main {\n  pair = (1, 2)\n  _ = pair\n}\n")
+      if chk = process.output(compiler, ["check", av_file]) {
+        t.check_eq(chk.status, 0, "bindgen output avoiding prelude error and tuple collisions passes avant check: ${chk.stderr}")
+      } else _ {
+        t.fail("failed to run avant check on prelude_collide.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on prelude_collide.h")
+    }
+
+    if bres = process.output(bind_bin, ["IoError", h_err]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("not an Avant identifier"), "avant-bind rejects IoError as LIBNAME")
+    } else _ {
+      t.fail("failed to invoke avant-bind with LIBNAME IoError")
+    }
+
+    if bres = process.output(bind_bin, ["Tuple2", h_err]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("not an Avant identifier"), "avant-bind rejects Tuple2 as LIBNAME")
+    } else _ {
+      t.fail("failed to invoke avant-bind with LIBNAME Tuple2")
+    }
+    nil
+  })
+
+  t.finish()
+}

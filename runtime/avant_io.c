@@ -2675,6 +2675,7 @@ avant_int avant_sys_signal_wait(avant_int slot) {
   return r == 1 ? (avant_int)b : 0;
 }
 
+/* Caller must hold avant_env_mu (see tmp_create). */
 static int tmp_env_on(const char *name) {
   const char *v = getenv(name);
   return v && v[0] && !(v[0] == '0' && v[1] == 0);
@@ -2726,6 +2727,7 @@ static void tmp_create(void) {
     tmp_die("create a temporary directory under", base);
   }
   g_tmp_owner = getpid();
+  /* tmp_env_on requires avant_env_mu to protect getenv against setenv. */
   pthread_mutex_lock(&avant_env_mu);
   g_tmp_keep = tmp_env_on("AVANT_KEEP_TMP");
   pthread_mutex_unlock(&avant_env_mu);
