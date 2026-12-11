@@ -919,8 +919,26 @@ pub fn (lw: MirLower) task_value_in(bl: Block, want: Ty): MOperand? {
     return lw.lw_b.copy_local(dest)
   }
   if x = last.expr, last.kind == st_expr {
+    if xt = x.ty, xt.is_void() && x.kind == ex_switch && !want.is_void() {
+      lw.lower_stmt(last)
+      if lw.failed() {
+        return nil
+      }
+      if lw.open_now() {
+        if want.is_union() && want.includes_void() {
+          v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), want, last.loc)
+          if lw.failed() {
+            return nil
+          }
+          return v
+        }
+        lw.at(last.loc)
+        lw.lw_b.unreachable()
+      }
+      return nil
+    }
     v = lw.lower_expr(x)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return nil
     }
     if xt = x.ty, !want.is_void() {

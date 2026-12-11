@@ -1,0 +1,176 @@
+// Regression tests covering opaque function-field alias/generic detection and
+// local shadowing of imported module names in bounds analysis; short-circuit
+// and compound-condition pending-spawn merging; bounds-fact invalidation
+// across keyword call arguments; macro hygiene and splicing inside named call
+// arguments; negative-zero switch patterns on UInt64; and rejecting
+// Array(JoinHandle(T)).new fill aliasing of single-use task handles.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mir_main_has_bounds_check(dump: String): Bool {
+  parts = dump.split("\nfn main(")
+  if parts.size < 2 {
+    return false
+  }
+  rest = parts[1]
+  end_parts = rest.split("\n}\n")
+  body = if end_parts.size > 0 {
+    end_parts[0]
+  } else {
+    rest
+  }
+  body.contains("check.bounds")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque call analysis must recognize aliased and generic function-typed
+  // fields, local variables shadowing imported module names, and bare module
+  // const functions shadowing pure functions in other modules.
+  t.test("opaque-fn-field-module-shadow-and-const-fn", () {
+    p_alias = "${dir}/opaque_fn_alias_field.av"
+    _ = fs.write(p_alias, "import std.gc\n\ntype Cb = fn()\n\nstruct Holder {\n  pub cb: Cb\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  h = Holder { cb: () {\n    gc.collect()\n  } }\n  h.cb()\n}\n")
+    if res = process.output(compiler, ["dump", p_alias]) {
+      t.check_eq(res.status, 0, "dump opaque_fn_alias_field succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "aliased fn() field preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_fn_alias_field")
+    }
+
+    p_generic = "${dir}/opaque_fn_generic_field.av"
+    _ = fs.write(p_generic, "import std.gc\n\nstruct Box(T) {\n  pub cb: T\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  b = Box(fn()) { cb: () {\n    gc.collect()\n  } }\n  b.cb()\n}\n")
+    if res = process.output(compiler, ["dump", p_generic]) {
+      t.check_eq(res.status, 0, "dump opaque_fn_generic_field succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "generic Box(fn()) field preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_fn_generic_field")
+    }
+
+    sub_mod_shadow = "${dir}/opaque_mod_shadow"
+    _ = fs.make_dir(sub_mod_shadow)
+    _ = fs.write("${sub_mod_shadow}/helper.av", "pub fn run {}\n")
+    p_mod_shadow = "${sub_mod_shadow}/main.av"
+    _ = fs.write(p_mod_shadow, "import std.gc\nimport helper\n\nclass Trigger {\n  pub fn run {\n    gc.collect()\n  }\n}\n\nfn main {\n  helper.run()\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  helper = Trigger.new()\n  helper.run()\n}\n")
+    if res = process.output(compiler, ["dump", p_mod_shadow]) {
+      t.check_eq(res.status, 0, "dump opaque_mod_shadow succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "local shadowing imported module name preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_mod_shadow")
+    }
+    nil
+  })
+
+  // 2. Pending-spawn state must be merged conservatively across short-circuit
+  // operators (||, &&), expect(), and compound if-conditions.
+  t.test("short-circuit-pending-spawn-merging", () {
+    p_or = "${dir}/pending_or.av"
+    _ = fs.write(p_or, "import std.sync\n\nfn main {\n  a = [1, 2, 3]\n  m = sync.Mutex(Int).new(0)\n  m2 = sync.Mutex(Int).new(0)\n  _ = m2.with (y) {\n    _ = y\n    t = spawn {\n      a.size\n    }\n    if true || (m.with (x) {\n      _ = x\n      _ = t.join()\n      true\n    }) {\n      a.push(4)\n      1\n    } else {\n      2\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_or]) {
+      t.check(res.status > 0 && res.status < 128, "short-circuit || join must not clear pending spawn (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "short-circuit || reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_or")
+    }
+
+    p_and = "${dir}/pending_and.av"
+    _ = fs.write(p_and, "import std.sync\n\nfn main {\n  a = [1, 2, 3]\n  m = sync.Mutex(Int).new(0)\n  m2 = sync.Mutex(Int).new(0)\n  _ = m2.with (y) {\n    _ = y\n    t = spawn {\n      a.size\n    }\n    if false && (m.with (x) {\n      _ = x\n      _ = t.join()\n      true\n    }) {\n      1\n    } else {\n      a.push(4)\n      2\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_and]) {
+      t.check(res.status > 0 && res.status < 128, "short-circuit && join must not clear pending spawn in else branch (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "short-circuit && reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_and")
+    }
+
+    p_expect = "${dir}/pending_expect.av"
+    _ = fs.write(p_expect, "import std.sync\n\nfn main {\n  xs = [1, 2]\n  opt: Int? = 1\n  m2 = sync.Mutex(Int).new(0)\n  _ = m2.with (y) {\n    _ = y\n    h = spawn {\n      xs.size\n    }\n    if opt.expect(if true {\n      _ = h.join()\n      \"e\"\n    } else {\n      _ = h.join()\n      \"e\"\n    }) > 0 {\n      xs.push(3)\n      1\n    } else {\n      2\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_expect]) {
+      t.check(res.status > 0 && res.status < 128, "expect() message join must not clear pending spawn (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "expect() message join reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_expect")
+    }
+
+    p_if_val = "${dir}/pending_compound_if_val.av"
+    _ = fs.write(p_if_val, "import std.sync\n\nfn main {\n  xs = [1, 2]\n  opt: Int? = nil\n  m2 = sync.Mutex(Int).new(0)\n  _ = m2.with (y) {\n    _ = y\n    h = spawn {\n      xs.size\n    }\n    if _ = opt, (if true {\n      _ = h.join()\n      true\n    } else {\n      _ = h.join()\n      true\n    }) {\n      1\n    } else {\n      xs.push(3)\n      2\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_if_val]) {
+      t.check(res.status > 0 && res.status < 128, "compound value if condition join must not clear pending spawn in else (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && !res.stderr.contains("internal error"), "compound value if reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_compound_if_val")
+    }
+    nil
+  })
+
+  // 3. Bounds facts must be invalidated when a keyword call argument mutates
+  // an index variable used by another argument in the same call.
+  t.test("keyword-arg-bounds-fact-invalidation", () {
+    p_kw = "${dir}/kw_arg_bounds_invalidation.av"
+    _ = fs.write(p_kw, "fn take(a: Int = 0, b: Int = 0): Int {\n  a + b\n}\n\nfn main {\n  xs = [10, 20]\n  i = 0\n  if i < xs.size {\n    puts(take(a: if true {\n      i = 99\n      1\n    } else {\n      1\n    }, b: xs[i]))\n  }\n}\n")
+    if res = process.output(compiler, ["dump", p_kw]) {
+      t.check_eq(res.status, 0, "dump kw_arg_bounds_invalidation succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "keyword arg mutation preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump kw_arg_bounds_invalidation")
+    }
+    if res = process.output(compiler, ["run", p_kw]) {
+      t.check(res.status > 0 && res.status < 128, "keyword arg OOB index 99 traps cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("index") || res.stderr.contains("bounds"), "keyword arg OOB reports bounds error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run kw_arg_bounds_invalidation")
+    }
+    nil
+  })
+
+  // 4. Macro expansion must preserve hygiene and allow #() splicing inside
+  // named call arguments.
+  t.test("macro-hygiene-and-splice-in-named-call-args", () {
+    p_hyg = "${dir}/macro_hygiene_named_arg.av"
+    _ = fs.write(p_hyg, "fn take(val: Int = 0): Int {\n  val\n}\n\nfn main {\n  tmp = 999\n  quote {\n    tmp = 42\n    puts(take(val: tmp))\n  }\n  _ = tmp\n}\n")
+    if res = process.output(compiler, ["run", p_hyg]) {
+      t.check_eq(res.status, 0, "macro hygiene in named call arg runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "macro hygiene in named call arg prints 42 instead of caller tmp")
+    } else _ {
+      t.fail("failed to run macro_hygiene_named_arg")
+    }
+
+    p_splice = "${dir}/macro_splice_named_arg.av"
+    _ = fs.write(p_splice, "fn take(val: Int = 0): Int {\n  val\n}\n\nquote {\n  fn run_splice: Int {\n    take(val: #(42))\n  }\n}\n\nfn main {\n  puts(run_splice())\n}\n")
+    if res = process.output(compiler, ["run", p_splice]) {
+      t.check_eq(res.status, 0, "macro splice in named call arg runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "macro splice in named call arg prints 42")
+    } else _ {
+      t.fail("failed to run macro_splice_named_arg")
+    }
+    nil
+  })
+
+  // 5. Switching on UInt64 with case -0 must match 0 without overflow, and
+  // Array(JoinHandle(T)).new(n, h) must reject aliasing a single-use handle.
+  t.test("neg-zero-uint64-case-and-array-new-task-aliasing", () {
+    p_neg0 = "${dir}/uint64_case_neg_zero.av"
+    _ = fs.write(p_neg0, "fn main {\n  u: UInt64 = 0\n  switch u {\n    case -0 {\n      puts(\"zero\")\n    }\n    else {\n      puts(\"other\")\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["run", p_neg0]) {
+      t.check_eq(res.status, 0, "case -0 on UInt64 compiles and runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "zero", "case -0 on UInt64 matches 0 and prints zero")
+    } else _ {
+      t.fail("failed to run uint64_case_neg_zero")
+    }
+
+    p_task = "${dir}/array_new_task_alias.av"
+    _ = fs.write(p_task, "fn main {\n  h = spawn {\n    1\n  }\n  _ = Array(JoinHandle(Int)).new(2, h)\n}\n")
+    if res = process.output(compiler, ["check", p_task]) {
+      t.check(res.status > 0 && res.status < 128, "Array(JoinHandle(Int)).new(2, h) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("unknown type") && !res.stderr.contains("internal error"), "Array(JoinHandle(Int)).new rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check array_new_task_alias")
+    }
+    nil
+  })
+
+  t.finish()
+}

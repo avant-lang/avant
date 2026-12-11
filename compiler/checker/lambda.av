@@ -229,10 +229,18 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
   keys: Array(String) = []
   vals: Array(Ty) = []
   if sig.node.generic {
+    saved_err = checker_self.infer_err_params
+    checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+    ok = true
     for i, d in deferred {
       if d == 0 && i < sig.params.size && !checker_self.early_arg_unifies(args[i], ctypes[i], sig.params[i], keys, vals) {
-        return false
+        ok = false
+        break
       }
+    }
+    checker_self.infer_err_params = saved_err
+    if !ok {
+      return false
     }
     i = 0
     while i < deferred.size {
@@ -338,7 +346,10 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
 // (it says nothing of the element) or a literal meeting a concrete
 // integer parameter.
 pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, keys: Array(String), vals: Array(Ty)): Bool {
-  if checker_self.is_empty_array_ty(got) || (arg.kind == ex_int && pty.is_integer()) {
+  if checker_self.is_empty_array_ty(got) {
+    return checker_self.empty_fits(got, pty)
+  }
+  if arg.kind == ex_int && pty.is_integer() {
     return checker_self.early_arg_fits(arg, got, pty)
   }
   checker_self.unify_ty(pty, got, keys, vals) || ty_assignable(got, pty)
@@ -465,6 +476,8 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
   keys: Array(String) = []
   vals: Array(Ty) = []
   if sig.node.generic {
+    saved_err = checker_self.infer_err_params
+    checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
     i = 0
     while i < deferred.size {
       // The candidate was kept because these arguments unify
@@ -474,16 +487,24 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       }
       i += 1
     }
+    checker_self.infer_err_params = saved_err
   }
   // `[]` and the literals take their parameters' types now that the
-  // function is chosen.
+  // function is chosen; any argument whose parameter still holds an
+  // unbound type variable waits until lambdas and expected return type
+  // finish binding the remaining type parameters.
+  refit: Array(Int) = []
   for i, d in deferred {
     if d == 0 && i < sig.params.size {
       fpty = sig.params[i]
       if sig.node.generic {
         fpty = checker_self.subst_ty(sig.params[i], keys, vals)
       }
-      ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], fpty)
+      if type.ty_has_var(fpty) {
+        refit.push(i)
+      } else {
+        ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], fpty)
+      }
     }
   }
   i = 0
@@ -496,7 +517,10 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       // A lambda or function name that does not fit was refused by
       // check_fn_arg itself; what it returns binds the parameters.
       got = checker_self.check_fn_arg(expr.args[i], pty)
+      saved_err = checker_self.infer_err_params
+      checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
       _ = checker_self.unify_ty(pty, got, keys, vals)
+      checker_self.infer_err_params = saved_err
     }
     i += 1
   }
@@ -514,7 +538,10 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
         }
       }
       if unbound {
+        saved_err = checker_self.infer_err_params
+        checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
         _ = checker_self.unify_ty(sig.ret, e, keys, vals)
+        checker_self.infer_err_params = saved_err
       }
     }
     subst: Array(Ty) = []
@@ -528,6 +555,9 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
     }
     inst = checker_self.instantiate_function(sig, subst, expr.loc) ?? return checker_self.t_int()
     sig = inst
+    for ri in refit {
+      ctypes[ri] = checker_self.fit_call_arg(expr.args[ri], ctypes[ri], sig.params[ri])
+    }
   }
   // The parameters the call leaves out take their defaults, and the named
   // arguments their places, as in every other call (before, a call whose
@@ -1767,7 +1797,7 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   fnn.mod_name = idef.mod_name
   fnn.vis = idef.vis
   owner_key = impl_type_key(concrete)
-  if concrete.is_class() || concrete.is_struct() {
+  if concrete.is_class() || concrete.is_struct() || concrete.is_enum() || concrete.is_adt() {
     fnn.owner = concrete.name
     fnn.owner_mod = concrete.mod_name
     owner_key = concrete.name
@@ -1838,10 +1868,18 @@ pub fn (checker_self: Checker) witness_fits(sig: FuncSig, concrete: Ty): Bool {
       if pat.origin == concrete.origin && pat.mod_name == concrete.mod_name && pat.ty_args.size == concrete.ty_args.size {
         keys: Array(String) = []
         vals: Array(Ty) = []
+        saved_err = checker_self.infer_err_params
+        checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+        ok = true
         for i, ty_arg in pat.ty_args {
           if !checker_self.unify_ty(ty_arg, concrete.ty_args[i], keys, vals) {
-            return false
+            ok = false
+            break
           }
+        }
+        checker_self.infer_err_params = saved_err
+        if !ok {
+          return false
         }
         params: Array(Ty) = []
         for param in sig.params {

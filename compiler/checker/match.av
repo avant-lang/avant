@@ -277,14 +277,26 @@ pub fn union_rest_without(rest: Array(Ty), m: Ty): Array(Ty) {
   out
 }
 
-pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?): Array(Ty)? {
-  tparams = fnn.type_params
-  checker_self.infer_err_params = []
-  for b in fnn.bounds {
+pub fn (checker_self: Checker) err_params_from_bounds(bounds: Array(TypeBound)): Array(String) {
+  out: Array(String) = []
+  for b in bounds {
     if b.iface.name == "Error" && b.iface.args.size == 0 {
-      checker_self.infer_err_params.push(b.param)
+      out.push(b.param)
     }
   }
+  out
+}
+
+pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?): Array(Ty)? {
+  saved_err = checker_self.infer_err_params
+  checker_self.infer_err_params = checker_self.err_params_from_bounds(fnn.bounds)
+  res = checker_self.infer_subst_body(fnn, params, arg_tys, ret, expected)
+  checker_self.infer_err_params = saved_err
+  res
+}
+
+pub fn (checker_self: Checker) infer_subst_body(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?): Array(Ty)? {
+  tparams = fnn.type_params
   keys: Array(String) = []
   vals: Array(Ty) = []
   later: Array(Int) = []
@@ -361,13 +373,15 @@ pub fn empty_lit_note(i: Int, t: Ty): String {
 }
 
 pub fn (checker_self: Checker) infer_subst_recv(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
+  saved_err = checker_self.infer_err_params
+  checker_self.infer_err_params = checker_self.err_params_from_bounds(fnn.bounds)
+  res = checker_self.infer_subst_recv_body(fnn, params, arg_tys, ret, expected, pat, act)
+  checker_self.infer_err_params = saved_err
+  res
+}
+
+pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
   tparams = fnn.type_params
-  checker_self.infer_err_params = []
-  for b in fnn.bounds {
-    if b.iface.name == "Error" && b.iface.args.size == 0 {
-      checker_self.infer_err_params.push(b.param)
-    }
-  }
   checker_self.ctx.infer_note = ""
   keys: Array(String) = []
   vals: Array(Ty) = []
@@ -1334,9 +1348,12 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
           pat = checker_self.recv_ty_of(sg.node)
           ks: Array(String) = []
           vs: Array(Ty) = []
+          saved_err = checker_self.infer_err_params
+          checker_self.infer_err_params = checker_self.err_params_from_bounds(sg.node.bounds)
           if checker_self.unify_ty(pat, recv_m, ks, vs) {
             fits = true
           }
+          checker_self.infer_err_params = saved_err
           if on.size > 0 {
             on.push_str(", ")
           }
@@ -1391,6 +1408,10 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
 }
 
 pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty? {
+  checker_self.type_call_target_pinned(recv, callee, false)
+}
+
+pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: String, pinned: Bool): Ty? {
   none: Ty? = nil
   if recv.derived && recv.kind == ex_name {
     if tn = recv.elem_type {
@@ -1404,6 +1425,74 @@ pub fn (checker_self: Checker) type_call_target(recv: Expr, callee: String): Ty?
       for sig in checker_self.methods {
         if sig.is_method_of(t) && sig.name == callee && sig.node.type_method {
           return t
+        }
+      }
+    }
+    return none
+  }
+  if recv.kind == ex_name && recv.type_args.size > 0 {
+    if recv.mod_name.size == 0 {
+      if found = checker_self.lookup(recv.ident) {
+        return none
+      }
+      if ft = checker_self.implicit_field(recv.ident) {
+        return none
+      }
+      if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, recv.ident, 0) {
+        return none
+      }
+      if checker_self.has_const_in_scope(recv.ident) {
+        return none
+      }
+    }
+    tname = recv.ident
+    tmod = recv.mod_name
+    use_pinned = pinned
+    if !checker_self.is_generic_template_in(tname, tmod) {
+      if g = checker_self.resolve_generic_alias(tname, tmod, recv.loc) {
+        tname = g.name
+        tmod = g.mod_name
+        use_pinned = true
+      }
+    }
+    if !checker_self.is_generic_template_in(tname, tmod) {
+      return none
+    }
+    tn = TypeName.new(recv.loc, tname)
+    tn.mod_name = tmod
+    tn.args.concat(recv.type_args)
+    if use_pinned {
+      if !checker_self.type_parts_seen(tn) {
+        return none
+      }
+      tn.pinned = true
+    } else if tmod.size > 0 {
+      if !checker_self.qualifier_ok(tmod, checker_self.current_module) || !checker_self.type_is_visible(tname, checker_self.current_module, tmod) {
+        return none
+      }
+    } else {
+      sm = checker_self.resolver.std_owner_of(tname, checker_self.current_module)
+      if sm.size > 0 && checker_self.resolver.template_in(sm, tname) {
+        saved_scope = checker_self.resolver.scope_mod
+        checker_self.resolver.scope_mod = checker_self.current_module
+        owners = checker_self.resolver.template_owners(tname)
+        checker_self.resolver.scope_mod = saved_scope
+        if owners.size == 1 {
+          tn.mod_name = owners[0]
+        } else {
+          return none
+        }
+      }
+      if tn.mod_name.size == 0 && !checker_self.type_is_visible(tname, checker_self.current_module, "") {
+        return none
+      }
+    }
+    rt = checker_self.resolve_in_module(tn)
+    checker_self.pull_resolve()
+    if !checker_self.has_err() {
+      for sig in checker_self.methods {
+        if sig.node.type_method && sig.owner == rt.name && sig.name == callee && (rt.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == rt.mod_name) {
+          return rt
         }
       }
     }
@@ -1967,12 +2056,7 @@ pub fn (checker_self: Checker) container_recv_matches(sig: FuncSig, object: Ty, 
       return pat.same_as(object)
     }
     saved_err = checker_self.infer_err_params
-    checker_self.infer_err_params = []
-    for b in sig.node.bounds {
-      if b.iface.name == "Error" && b.iface.args.size == 0 {
-        checker_self.infer_err_params.push(b.param)
-      }
-    }
+    checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
     ok = checker_self.unify_ty(pat, object, keys, vals)
     checker_self.infer_err_params = saved_err
     return ok
@@ -2060,12 +2144,17 @@ pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, object: Ty, owner
       return false
     }
     if pat.origin == act.origin && pat.mod_name == act.mod_name && pat.ty_args.size == act.ty_args.size {
+      saved_err = checker_self.infer_err_params
+      checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+      ok = true
       for i, ty_arg in pat.ty_args {
         if !checker_self.unify_ty(ty_arg, act.ty_args[i], keys, vals) {
-          return false
+          ok = false
+          break
         }
       }
-      return true
+      checker_self.infer_err_params = saved_err
+      return ok
     }
   }
   false
@@ -2086,13 +2175,21 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owne
   if !checker_self.seed_method_subst(sig, object, owner, owner_mod, keys, vals) {
     return false
   }
+  saved_err = checker_self.infer_err_params
+  checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+  ok = true
   for i, d in deferred {
     if d == 0 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
       if !checker_self.early_arg_unifies(args[i], ctypes[i], pty, keys, vals) {
-        return false
+        ok = false
+        break
       }
     }
+  }
+  checker_self.infer_err_params = saved_err
+  if !ok {
+    return false
   }
   i = 0
   while i < deferred.size {
@@ -2131,13 +2228,28 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
   // The candidate passed these same steps in method_deferred_ok; they
   // are taken again for the substitution they build.
   _ = checker_self.seed_method_subst(sig, object, owner, owner_mod, keys, vals)
+  saved_err = checker_self.infer_err_params
+  checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
   for i, d in deferred {
     if d == 0 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
       _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], pty, keys, vals)
-      // `[]` and the literals take their parameters' types now that the
-      // method is chosen.
-      ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], checker_self.subst_ty(sig.params[i], keys, vals))
+    }
+  }
+  checker_self.infer_err_params = saved_err
+  // `[]` and the literals take their parameters' types now that the
+  // method is chosen; any argument whose parameter still holds an
+  // unbound type variable waits until lambdas and expected return type
+  // finish binding the remaining type parameters.
+  refit: Array(Int) = []
+  for i, d in deferred {
+    if d == 0 && i < sig.params.size {
+      fpty = checker_self.subst_ty(sig.params[i], keys, vals)
+      if type.ty_has_var(fpty) {
+        refit.push(i)
+      } else {
+        ctypes[i] = checker_self.fit_call_arg(expr.args[i], ctypes[i], fpty)
+      }
     }
   }
   i = 0
@@ -2150,7 +2262,10 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
       // A lambda or function name that does not fit was refused by
       // check_fn_arg itself; what it returns binds the parameters.
       got = checker_self.check_fn_arg(expr.args[i], pty)
+      saved_err2 = checker_self.infer_err_params
+      checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
       _ = checker_self.unify_ty(pty, got, keys, vals)
+      checker_self.infer_err_params = saved_err2
     }
     i += 1
   }
@@ -2169,7 +2284,11 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
     if has_unbound {
       if e = expected, !e.is_void() {
         ret_pat = checker_self.subst_ty(sig.ret, keys, vals)
-        if !checker_self.unify_ty(ret_pat, e, keys, vals) {
+        saved_err3 = checker_self.infer_err_params
+        checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+        uok = checker_self.unify_ty(ret_pat, e, keys, vals)
+        checker_self.infer_err_params = saved_err3
+        if !uok {
           checker_self.fail(expr.loc, "cannot infer type argument")
           return checker_self.t_int()
         }
@@ -2186,6 +2305,9 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
     }
     inst = checker_self.instantiate_method(sig, subst, expr.loc) ?? return checker_self.t_int()
     sig = inst
+    for ri in refit {
+      ctypes[ri] = checker_self.fit_call_arg(expr.args[ri], ctypes[ri], sig.params[ri])
+    }
   }
   base = deferred.size
   given = expr.args.size

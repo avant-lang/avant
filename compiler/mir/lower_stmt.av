@@ -64,7 +64,7 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
       if e = st.expr {
         lw.cov_stmt(st)
         v = lw.lower_ret_value(e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -277,10 +277,13 @@ pub fn (lw: MirLower) compound_arith(st: Stmt, ty: Int, cur: MOperand, rhs: MOpe
 // back end's emit_stmt case 2 and the tail value: emit_coerce to return_type).
 pub fn (lw: MirLower) lower_ret_value(e: Expr): MOperand {
   v = lw.lower_expr(e)
+  if lw.failed() || !lw.open_now() {
+    return v
+  }
   if rt = lw.lw_ret_ty, t = e.ty {
     v = lw.coerce(v, t, rt, e.loc)
   }
-  if lw.lw_main && lw.lw_ret == mt_int && !lw.failed() {
+  if lw.lw_main && lw.lw_ret == mt_int && !lw.failed() && lw.open_now() {
     return lw.exit_status(v, e.loc)
   }
   v
@@ -309,7 +312,7 @@ pub fn (lw: MirLower) lower_return(st: Stmt) {
   }
   if e = st.expr {
     v = lw.lower_ret_value(e)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     lw.at(st.loc)
@@ -728,6 +731,7 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
       wb.at(wide_bl[wk])
       lw.at(e.loc)
     }
+    any_joined = false
     if trap >= 0 {
       lw.enum_switch_on(cv, enum_ty, e, values, targets, arms, trap, pre)
     } else if on_bool {
@@ -740,8 +744,14 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
           t_false = targets[bi]
         }
       }
+      if t_true == join || t_false == join {
+        any_joined = true
+      }
       lw.lw_b.branch(cv, t_true, t_false)
     } else {
+      if other == join {
+        any_joined = true
+      }
       lw.lw_b.switch_on(cv, values, targets, other)
     }
     for i in 0..e.cases.size {
@@ -755,24 +765,35 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
       }
       lw.lw_b.at(arms[i])
       lw.lower_arm(e.cases[i].body, dest, e)
+      if !lw.failed() && lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, e.cases[i].loc)
     }
     if (e.has_else || lw.lw_cov.on) && trap < 0 {
       lw.lw_b.at(other)
       lw.cov_branch(e.loc)
       lw.lower_arm(e.else_body, dest, e)
+      if !lw.failed() && lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, e.loc)
     }
     if et2 = enum_ty {
       if lw.lw_cov.on {
         // The coverage build's else block, never reached.
         lw.lw_b.at(other)
-        lw.lw_b.goto(join)
+        lw.at(e.loc)
+        lw.lw_b.unreachable()
       }
       lw.lw_b.at(trap)
       lw.enum_trap(cv, et2, e.loc)
     }
     lw.lw_b.at(join)
+    if !any_joined && !lw.failed() {
+      lw.at(e.loc)
+      lw.lw_b.unreachable()
+    }
     if dest >= 0 {
       return lw.lw_b.copy_local(dest)
     }
@@ -895,12 +916,31 @@ pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
       return
     }
     if i == body.size - 1 && st.kind == st_expr && !ast_stmt_exits(st) {
+      if e = st.expr, et = e.ty, et.is_void() && e.kind == ex_switch {
+        lw.lower_stmt(st)
+        if !lw.failed() && lw.open_now() {
+          if want = sw.ty, want.is_union() && want.includes_void() {
+            v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), want, st.loc)
+            if !lw.failed() {
+              lw.at(st.loc)
+              lw.lw_b.assign(lw.lw_b.pl(dest), lw.lw_b.rv_use(v))
+            }
+          } else {
+            lw.at(st.loc)
+            lw.lw_b.unreachable()
+          }
+        }
+        return
+      }
       if e = st.expr {
         v = lw.lower_expr(e)
+        if lw.failed() || !lw.open_now() {
+          return
+        }
         if t = e.ty, want = sw.ty {
           v = lw.coerce(v, t, want, e.loc)
         }
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -1037,18 +1077,29 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
       b.goto(arms[q])
     }
   }
+  any_joined = other == join
   for i4, c in e.cases {
     b.at(arms[i4])
     lw.lower_arm(c.body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, c.loc)
   }
   if e.has_else || lw.lw_cov.on {
     b.at(other)
     lw.cov_branch(e.loc)
     lw.lower_arm(e.else_body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, e.loc)
   }
   b.at(join)
+  if !any_joined && !lw.failed() {
+    lw.at(e.loc)
+    b.unreachable()
+  }
   if dest >= 0 {
     return b.copy_local(dest)
   }

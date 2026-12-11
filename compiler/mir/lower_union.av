@@ -119,6 +119,9 @@ pub fn (lw: MirLower) lower_coerced(v: Expr, ty: Int, want: Ty): MOperand {
   // instances too, since the checker types them by their fields
   // (until then this typed untyped literal defaults itself).
   o = lw.lower_expr(v)
+  if lw.failed() || !lw.open_now() {
+    return o
+  }
   if t = v.ty {
     return lw.coerce(o, t, want, v.loc)
   }
@@ -458,6 +461,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
   if dflt < 0 {
     dflt = join
   }
+  any_joined = false
   lw.at(e.loc)
   if r = mir_opt_word(uty) {
     kn = if em = uty.empty_member() { uty.tag_of(em) } else { 0 }
@@ -470,6 +474,9 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
     if tr < 0 || kr == dmember {
       tr = dflt
     }
+    if tn == join || tr == join {
+      any_joined = true
+    }
     b.branch(lw.ref_is_null(src, true), tn, tr)
   } else {
     tag = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(src), 0))))
@@ -480,6 +487,9 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
         values.push(k2)
         targets.push(entry[k2])
       }
+    }
+    if dflt == join {
+      any_joined = true
     }
     b.switch_on(tag, values, targets, dflt)
   }
@@ -506,6 +516,9 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
       lw.lw_bind_save_pins.push(lw.lw_ffi.pins.size)
     }
     lw.lower_arm(arm.body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, arm.loc)
     if saved {
       lw.lw_bind_saves.pop()
@@ -518,9 +531,16 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
     b.at(other)
     lw.cov_branch(e.loc)
     lw.lower_arm(e.else_body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, e.loc)
   }
   b.at(join)
+  if !any_joined && !lw.failed() {
+    lw.at(e.loc)
+    b.unreachable()
+  }
   if dest >= 0 {
     return b.copy_local(dest)
   }
@@ -642,6 +662,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
   if dflt < 0 {
     dflt = join
   }
+  any_joined = dflt == join
   lw.at(e.loc)
   tag = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.pl(src), 0))))
   values: Array(Int) = []
@@ -695,6 +716,9 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
       lw.lw_bind_save_pins.push(lw.lw_ffi.pins.size)
     }
     lw.lower_arm(arm.body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, arm.loc)
     if saved {
       lw.lw_bind_saves.pop()
@@ -707,9 +731,16 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
     b.at(other)
     lw.cov_branch(e.loc)
     lw.lower_arm(e.else_body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, e.loc)
   }
   b.at(join)
+  if !any_joined && !lw.failed() {
+    lw.at(e.loc)
+    b.unreachable()
+  }
   if dest >= 0 {
     return b.copy_local(dest)
   }
@@ -1155,11 +1186,42 @@ pub fn (lw: MirLower) lower_branch_in(body: Array(Stmt), mode: Int, dest: Int, w
         return
       }
       if st.kind == st_expr && !ast_stmt_exits(st) {
+        if e = st.expr, et = e.ty, et.is_void() && e.kind == ex_switch {
+          lw.lower_stmt(st)
+          if !lw.failed() && lw.open_now() {
+            if mode == 2 {
+              if rt = lw.lw_ret_ty, rt.is_union() && rt.includes_void() {
+                v = lw.coerce(b.c_i32(0), ty_void(), rt, st.loc)
+                if !lw.failed() {
+                  lw.at(st.loc)
+                  b.assign(b.pl(0), b.rv_use(v))
+                  lw.unpin_all_scoped()
+                  if lw.open_now() {
+                    lw.ret_fn()
+                  }
+                }
+              } else {
+                lw.at(st.loc)
+                b.unreachable()
+              }
+            } else if w = want, w.is_union() && w.includes_void() {
+              v = lw.coerce(b.c_i32(0), ty_void(), w, st.loc)
+              if !lw.failed() {
+                lw.at(st.loc)
+                b.assign(b.pl(dest), b.rv_use(v))
+              }
+            } else {
+              lw.at(st.loc)
+              b.unreachable()
+            }
+          }
+          return
+        }
         if e = st.expr {
           lw.cov_stmt(st)
           if mode == 2 {
             v = lw.lower_ret_value(e)
-            if lw.failed() {
+            if lw.failed() || !lw.open_now() {
               return
             }
             lw.at(st.loc)
@@ -1171,10 +1233,13 @@ pub fn (lw: MirLower) lower_branch_in(body: Array(Stmt), mode: Int, dest: Int, w
             return
           }
           v2 = lw.lower_expr(e)
+          if lw.failed() || !lw.open_now() {
+            return
+          }
           if t = e.ty, w = want {
             v2 = lw.coerce(v2, t, w, e.loc)
           }
-          if lw.failed() {
+          if lw.failed() || !lw.open_now() {
             return
           }
           lw.at(st.loc)

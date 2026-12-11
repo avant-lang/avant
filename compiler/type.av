@@ -182,6 +182,8 @@ pub class Ty {
   pub fn is_hash: Bool { self.kind == tyk_hash }
   // A Set(T): a hash of T to Bool named "Set" (ty_set), whose members
   // are the set's (add, contains, delete, ...), not the hash's.
+  // Note: because Set(T) uses tyk_hash, is_hash() returns true for Set(T)
+  // as well (relied on by ty_holds_mutable_ref_seen below).
   pub fn is_set: Bool { self.kind == tyk_hash && self.name == "Set" }
   pub fn is_buf: Bool { self.kind == tyk_buf }
   pub fn is_bytes: Bool { self.kind == tyk_bytes }
@@ -1976,16 +1978,18 @@ pub fn ty_has_zero(t: Ty): Bool {
 }
 
 // Whether a value of type t is, or holds, a reference to an object that
-// can change: a class, an array, a hash, a Buf, or a struct or union
-// holding one. Copies of such a value share the object. A String and
-// Bytes cannot change; a number, a Bool, a function value, a pointer and
-// a JoinHandle are not counted.
+// can change or be consumed: a class, an array, a hash/Set, a Buf, a
+// Task/JoinHandle, or a struct or union holding one. Copies of such a
+// value share the underlying object or single-use handle. A String and
+// Bytes cannot change; a number, a Bool, a function value, and a pointer
+// are not counted.
 pub fn ty_holds_mutable_ref(t: Ty): Bool {
   ty_holds_mutable_ref_seen(t, Set(String).new())
 }
 
 fn ty_holds_mutable_ref_seen(t: Ty, seen: Set(String)): Bool {
-  if t.is_class() || t.is_array() || t.is_hash() || t.is_buf() {
+  // t.is_hash() also covers Set(T), which shares tyk_hash (see is_hash/is_set above).
+  if t.is_class() || t.is_array() || t.is_hash() || t.is_buf() || t.is_join() {
     return true
   }
   if t.is_carray() {

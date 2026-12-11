@@ -726,6 +726,11 @@ pub class Expander {
         args.push(fill_expr(arg))
       }
       e.args = args
+      fe: Array(Expr) = []
+      for field_expr in e.field_exprs {
+        fe.push(fill_expr(field_expr))
+      }
+      e.field_exprs = fe
       if b = e.block {
         i = 0
         while i < b.param_types.size {
@@ -982,6 +987,11 @@ pub class Expander {
       }
       for arg in e.args {
         if !expr_can_fill(arg) {
+          return false
+        }
+      }
+      for fe in e.field_exprs {
+        if !expr_can_fill(fe) {
           return false
         }
       }
@@ -1378,6 +1388,9 @@ pub class Expander {
       for arg in e.args {
         collect_introduced_expr(arg, into)
       }
+      for field_expr in e.field_exprs {
+        collect_introduced_expr(field_expr, into)
+      }
       return
     }
     if k == ex_unary {
@@ -1656,6 +1669,11 @@ pub class Expander {
         args.push(rename_expr(arg, map))
       }
       out.args = args
+      fe: Array(Expr) = []
+      for field_expr in e.field_exprs {
+        fe.push(rename_expr(field_expr, map))
+      }
+      out.field_exprs = fe
       if b = e.block {
         nb = clone_block(b)
         for ix in 0..nb.params.size {

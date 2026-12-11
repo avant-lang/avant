@@ -1228,6 +1228,28 @@ pub class Checker {
       }
       return false
     }
+    if last.kind == st_expr {
+      if e = last.expr {
+        if e.kind == ex_switch && e.op == tk_if {
+          return fallthrough_shadowed(e.else_body, sp2, se2)
+        }
+        if e.kind == ex_switch && e.op != tk_return && e.op != tk_if {
+          for cs in e.cases {
+            if fallthrough_shadowed(cs.body, sp2 || arm_shadows(cs, "panic"), se2 || arm_shadows(cs, "exit")) {
+              return true
+            }
+          }
+          if e.has_else {
+            return fallthrough_shadowed(e.else_body, sp2, se2)
+          }
+          if c = e.cond, ct = c.ty {
+            if ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool() {
+              return false
+            }
+          }
+        }
+      }
+    }
     if last.kind == st_while {
       if c = last.cond, c.kind == ex_bool, c.bool_val {
         if !body_has_break(last.body) {
@@ -2312,20 +2334,50 @@ pub class Checker {
     saved_for = self.walk.for_names.size
     self.push_scope()
     then_masked: Array(String) = []
-    for i, el in stmt.pre {
-      check_cond_element(el, i == 0)
-      if el.bind.size > 0 {
-        then_masked.concat(self.pending_mask_names([el.bind]))
+    saved_ph: Array(String) = []
+    saved_pa: Array(String) = []
+    if stmt.pre.size > 0 {
+      for i, el in stmt.pre {
+        if i == 0 {
+          check_cond_element(el, true)
+          saved_ph = self.pending_handles.dup()
+          saved_pa = self.pending_arrays.dup()
+        } else {
+          pre_ph = self.pending_handles.dup()
+          pre_pa = self.pending_arrays.dup()
+          check_cond_element(el, false)
+          post_ph = self.pending_handles
+          post_pa = self.pending_arrays
+          finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
+        }
+        if el.bind.size > 0 {
+          then_masked.concat(self.pending_mask_names([el.bind]))
+        }
       }
+      pre_ph = self.pending_handles.dup()
+      pre_pa = self.pending_arrays.dup()
+      check_cond_element(stmt, false)
+      post_ph = self.pending_handles
+      post_pa = self.pending_arrays
+      finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
+      if stmt.bind.size > 0 {
+        then_masked.concat(self.pending_mask_names([stmt.bind]))
+      }
+      self.pending_unmask_names(then_masked)
+      finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
+      then_masked = self.pending_mask_names(then_masked)
+    } else {
+      check_cond_element(stmt, true)
+      if stmt.bind.size > 0 {
+        then_masked.concat(self.pending_mask_names([stmt.bind]))
+      }
+      self.pending_unmask_names(then_masked)
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
+      then_masked = self.pending_mask_names(then_masked)
     }
-    check_cond_element(stmt, stmt.pre.size == 0)
-    if stmt.bind.size > 0 {
-      then_masked.concat(self.pending_mask_names([stmt.bind]))
-    }
-    self.pending_unmask_names(then_masked)
-    saved_ph = self.pending_handles.dup()
-    saved_pa = self.pending_arrays.dup()
-    then_masked = self.pending_mask_names(then_masked)
     check_body(stmt.then_body, expected, false)
     self.pending_unmask_names(then_masked)
     self.pop_scope()
@@ -2896,6 +2948,9 @@ pub class Checker {
     if k == ex_call {
       arg_assigned: Array(String) = []
       for a in expr.args {
+        cap_collect_assigned_expr(a, arg_assigned)
+      }
+      for a in expr.field_exprs {
         cap_collect_assigned_expr(a, arg_assigned)
       }
       for name in arg_assigned {
@@ -3735,10 +3790,12 @@ pub class Checker {
           return et
         }
       }
-      if ty = type_call_target(obj, expr.ident) {
+      obj_pinned = expand_generic_alias_recv(obj)
+      if ty = type_call_target_pinned(obj, expr.ident, obj_pinned) {
         // A type-level function in field form (`Money.zero`, declared
         // `fn self.zero: Money`), as a method without parameters is called
         // `a.twice`: the expression becomes that call.
+        take_type_app(obj)
         expr.kind = ex_call
         expr.callee = expr.ident
         expr.receiver = obj
@@ -5369,7 +5426,16 @@ pub class Checker {
         self.register_spawn_pending_expr(value, "")
         gots.push(got)
         got_names.push(fname)
-        if !unify_ty(pat_ty, got, keys, vals) {
+        saved_err = self.infer_err_params
+        self.infer_err_params = []
+        for b in tmpl.param_bounds {
+          if b.iface.name == "Error" && b.iface.args.size == 0 {
+            self.infer_err_params.push(b.param)
+          }
+        }
+        unified = unify_ty(pat_ty, got, keys, vals)
+        self.infer_err_params = saved_err
+        if !unified {
           if type.ty_has_var(pat_ty) {
             fail(value.loc, "cannot infer type argument: field ${fname} is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${tmpl.name}(...) { ... })")
           } else if type.ty_has_var(p) {
@@ -6283,7 +6349,12 @@ pub class Checker {
         empty_body: Array(Stmt) = []
         push_loop_facts(l, empty_body)
         push_guard_facts(l)
+        saved_ph = self.pending_handles.dup()
+        saved_pa = self.pending_arrays.dup()
         right = check_expr(r)
+        post_ph = self.pending_handles
+        post_pa = self.pending_arrays
+        finish_pending_branches(saved_ph, saved_pa, [saved_ph, post_ph], [saved_pa, post_pa])
         pop_loop_facts(saved_f)
         pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
         if left.is_bool() && right.is_bool() {
@@ -6295,7 +6366,12 @@ pub class Checker {
       if op == tk_pipe_pipe {
         left = check_expr(l)
         self.register_spawn_pending_expr(l, "")
+        saved_ph = self.pending_handles.dup()
+        saved_pa = self.pending_arrays.dup()
         right = check_expr(r)
+        post_ph = self.pending_handles
+        post_pa = self.pending_arrays
+        finish_pending_branches(saved_ph, saved_pa, [saved_ph, post_ph], [saved_pa, post_pa])
         if left.is_bool() && right.is_bool() {
           return t_bool()
         }
@@ -7228,7 +7304,16 @@ pub class Checker {
           pat_ty = subst_ty(pats[i], keys, vals)
           got = check_expr_flag(expr.args[i], true, pat_ty)
           self.register_spawn_pending_expr(expr.args[i], "")
-          if !unify_ty(pat_ty, got, keys, vals) {
+          saved_err = self.infer_err_params
+          self.infer_err_params = []
+          for b in cdef.param_bounds {
+            if b.iface.name == "Error" && b.iface.args.size == 0 {
+              self.infer_err_params.push(b.param)
+            }
+          }
+          unified = unify_ty(pat_ty, got, keys, vals)
+          self.infer_err_params = saved_err
+          if !unified {
             if type.ty_has_var(pats[i]) {
               fail(expr.args[i].loc, "conflicting type arguments: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
             } else {
@@ -7753,7 +7838,12 @@ pub class Checker {
         take_type_app(recv)
         if expr.callee == "new" || (expr.callee == "from_ptr" && recv.ident == "Callback") {
         } else {
-          fail(recv.loc, "${recv.ident} is a type")
+          if ty = type_call_target_pinned(recv, expr.callee, recv_pinned) {
+            return check_type_call(expr, ty)
+          }
+          if !self.has_err() {
+            fail(recv.loc, "${recv.ident} is a type")
+          }
           return t_int()
         }
       } else {
@@ -7823,7 +7913,7 @@ pub class Checker {
     }
     if expr.callee == "new" {
     } else {
-      if ty = type_call_target(recv, expr.callee) {
+      if ty = type_call_target_pinned(recv, expr.callee, recv_pinned) {
         return check_type_call(expr, ty)
       }
     }
@@ -8137,7 +8227,11 @@ pub class Checker {
       fail(expr.loc, "expect takes one String, why the value cannot be nil: x.expect(\"why\")")
       return payload
     }
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
     check_expr_as(expr.args[0], t_string())
+    self.pending_handles = saved_ph
+    self.pending_arrays = saved_pa
     payload
   }
 
@@ -8601,7 +8695,7 @@ pub class Checker {
       return false
     }
     max = literal_int_max(disc)
-    if label.neg {
+    if label.neg && !disc.is_unsigned() {
       max = max + 1
     }
     if label.bits > max {
@@ -8803,6 +8897,9 @@ pub class Checker {
             if has_want && !want.is_void() {
               use_want = true
               use_ty = want
+            }
+            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
+              use_want = false
             }
             saved_void_ok = self.ctx.if_void_ok
             if e.kind == ex_switch && e.op == tk_if && has_want && (want.is_void() || want.includes_void()) {
@@ -9116,11 +9213,23 @@ pub class Checker {
             if e.kind == ex_switch && e.op == tk_if && has_want && want.includes_void() {
               self.ctx.if_void_ok = true
             }
+            use_want = has_want
+            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
+              use_want = false
+            }
             scan_pending_expr(e)
-            ty = check_expr_flag(e, has_want, want)
+            ty = check_expr_flag(e, use_want, want)
             self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
             if ty.is_void() && !(has_want && want.includes_void()) {
+              if self.block_leaves(block.body) {
+                rescan_defers_exit(d0)
+                self.pop_scope()
+                if has_want {
+                  return want
+                }
+                return t_void()
+              }
               fail(stmt.loc, "block must end with a value")
               pop_defers_to(d0)
               self.pop_scope()
@@ -9139,6 +9248,21 @@ pub class Checker {
             self.pop_scope()
             return self.return_type
           }
+        }
+        if stmt.kind == st_hold || stmt.kind == st_pin {
+          check_block_stmt(stmt, self.return_type, false)
+          if self.block_leaves(block.body) {
+            rescan_defers_exit(d0)
+            self.pop_scope()
+            if has_want {
+              return want
+            }
+            return t_void()
+          }
+          fail(stmt.loc, "block must end with a value")
+          pop_defers_to(d0)
+          self.pop_scope()
+          return t_int()
         }
         if stmt.kind == st_break || stmt.kind == st_continue {
           // A break that leaves no loop says so first: the block's
@@ -9209,10 +9333,22 @@ pub class Checker {
             if e.kind == ex_switch && e.op == tk_if && (!has_want || want.is_void() || want.includes_void()) {
               self.ctx.if_void_ok = true
             }
+            use_want = has_want
+            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
+              use_want = false
+            }
             scan_pending_expr(e)
-            ty = check_expr_flag(e, has_want, want)
+            ty = check_expr_flag(e, use_want, want)
             self.register_spawn_pending_expr(e, "")
             rescan_defers_exit(d0)
+            if ty.is_void() && self.inline_what.size > 0 && self.block_leaves(b.body) {
+              if has_want {
+                return want
+              }
+              if !self.return_type.is_var() {
+                return self.return_type
+              }
+            }
             return ty
           }
         }
@@ -9238,6 +9374,14 @@ pub class Checker {
       i += 1
     }
     rescan_defers_exit(d0)
+    if want_value && self.inline_what.size > 0 && self.block_leaves(b.body) {
+      if has_want {
+        return want
+      }
+      if !self.return_type.is_var() {
+        return self.return_type
+      }
+    }
     t_void()
   }
 
@@ -9493,6 +9637,9 @@ pub class Checker {
               use_want = true
               use_ty = want
             }
+            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
+              use_want = false
+            }
             saved_void_ok = self.ctx.if_void_ok
             if e.kind == ex_switch && e.op == tk_if && has_want && (want.is_void() || want.includes_void()) {
               self.ctx.if_void_ok = true
@@ -9545,20 +9692,50 @@ pub class Checker {
     self.ctx.if_void_ok = false
     self.push_scope()
     then_masked: Array(String) = []
-    for i, el in stmt.pre {
-      check_cond_element(el, i == 0)
-      if el.bind.size > 0 {
-        then_masked.concat(self.pending_mask_names([el.bind]))
+    saved_ph: Array(String) = []
+    saved_pa: Array(String) = []
+    if stmt.pre.size > 0 {
+      for i, el in stmt.pre {
+        if i == 0 {
+          check_cond_element(el, true)
+          saved_ph = self.pending_handles.dup()
+          saved_pa = self.pending_arrays.dup()
+        } else {
+          pre_ph = self.pending_handles.dup()
+          pre_pa = self.pending_arrays.dup()
+          check_cond_element(el, false)
+          post_ph = self.pending_handles
+          post_pa = self.pending_arrays
+          finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
+        }
+        if el.bind.size > 0 {
+          then_masked.concat(self.pending_mask_names([el.bind]))
+        }
       }
+      pre_ph = self.pending_handles.dup()
+      pre_pa = self.pending_arrays.dup()
+      check_cond_element(stmt, false)
+      post_ph = self.pending_handles
+      post_pa = self.pending_arrays
+      finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
+      if stmt.bind.size > 0 {
+        then_masked.concat(self.pending_mask_names([stmt.bind]))
+      }
+      self.pending_unmask_names(then_masked)
+      finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
+      then_masked = self.pending_mask_names(then_masked)
+    } else {
+      check_cond_element(stmt, true)
+      if stmt.bind.size > 0 {
+        then_masked.concat(self.pending_mask_names([stmt.bind]))
+      }
+      self.pending_unmask_names(then_masked)
+      saved_ph = self.pending_handles.dup()
+      saved_pa = self.pending_arrays.dup()
+      then_masked = self.pending_mask_names(then_masked)
     }
-    check_cond_element(stmt, stmt.pre.size == 0)
-    if stmt.bind.size > 0 {
-      then_masked.concat(self.pending_mask_names([stmt.bind]))
-    }
-    self.pending_unmask_names(then_masked)
-    saved_ph = self.pending_handles.dup()
-    saved_pa = self.pending_arrays.dup()
-    then_masked = self.pending_mask_names(then_masked)
     t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
     self.pending_unmask_names(then_masked)
     self.pop_scope()
@@ -9726,6 +9903,9 @@ pub class Checker {
               use_want = true
               use_ty = want
             }
+            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
+              use_want = false
+            }
             saved_void_ok = self.ctx.if_void_ok
             if void_ok && e.kind == ex_switch && e.op == tk_if {
               self.ctx.if_void_ok = true
@@ -9752,6 +9932,9 @@ pub class Checker {
       } else {
         check_block_stmt(st, self.return_type, false)
       }
+    }
+    if self.block_leaves(body) {
+      result = nil
     }
     rescan_defers_exit(d0)
     self.pop_scope()

@@ -272,6 +272,10 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
   if v.is_struct() {
     checker_self.derive_hash_method(v, expr.loc)
     if sig = checker_self.hash_method(v), h = expr.receiver {
+      if !checker_self.method_is_visible(sig.node, checker_self.current_module) {
+        checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${sig.node.mod_name} is private to its module; mark it pub")
+        return checker_self.t_void()
+      }
       args: Array(Expr) = []
       args.push(h)
       expr.receiver = expr.args[0]
@@ -281,6 +285,10 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
     }
   } else if v.is_enum() {
     if sig = checker_self.own_hash(v), h = expr.receiver {
+      if !checker_self.method_is_visible(sig.node, checker_self.current_module) {
+        checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${sig.node.mod_name} is private to its module; mark it pub")
+        return checker_self.t_void()
+      }
       args: Array(Expr) = []
       args.push(h)
       expr.receiver = expr.args[0]
@@ -855,8 +863,7 @@ pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
   nil
 }
 
-pub fn union_eq_key(ty: Ty): String {
-  raw = canon_ty_key(ty)
+pub fn union_eq_sanitize(raw: String): String {
   b = Buf.new()
   for c in raw.bytes {
     if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
@@ -868,11 +875,17 @@ pub fn union_eq_key(ty: Ty): String {
   b.to_s()
 }
 
+pub fn union_eq_key(ty: Ty): String {
+  union_eq_sanitize(canon_ty_key(ty))
+}
+
 // Derived `a == b` for a multi-member union (including recursive aliases
 // like `type AnyData = Nil | Bool | Int | String | Array(AnyData) | Hash(String, AnyData)`):
-// registered once before its body is checked so recursive members call it.
+// registered once per calling module before its body is checked so recursive
+// members call it while preserving per-module visibility of member `==`.
 pub fn (checker_self: Checker) derive_union_eq(ty: Ty, loc: Location): String {
-  name = "__avant_eq_union__${union_eq_key(ty)}"
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
+  name = "__avant_eq_union__${union_eq_sanitize(mod)}__${union_eq_key(ty)}"
   for sig in checker_self.functions {
     if sig.name == name {
       return name

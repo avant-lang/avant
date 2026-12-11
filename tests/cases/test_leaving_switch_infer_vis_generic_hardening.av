@@ -1,0 +1,161 @@
+// Regression tests covering nested leaving switch, gc.hold, and pin inside
+// value switches, value ifs, tail ifs, and inline blocks; Error-bounded
+// generic type inference across deferred lambdas, struct/class constructors,
+// interface witnesses, and call-site isolation; two-pass argument fitting and
+// post-binding refit for deferred lambdas; cross-module private equals in
+// derived union equality and private hash in Hasher.add; json.encode on enums
+// with private or custom to_s; and applied generic type-level methods and
+// selectively imported generic type aliases.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Nested leaving switch, gc.hold, and pin inside value switches, value
+  // ifs, tail ifs, and inline blocks (Array.new, Mutex.with, map, find, any,
+  // and spawn).
+  t.test("nested-leaving-switch-hold-pin-and-inline-blocks", () {
+    p1 = "${dir}/leaving_switch_and_blocks.av"
+    _ = fs.write(p1, "import std.gc\nimport std.sync\n\nfn local_switch_int(a: Int, b: Int): Int {\n  v = switch a {\n    case 0 {\n      switch b {\n        case 0 {\n          return 10\n        }\n        else {\n          return 20\n        }\n      }\n    }\n    else {\n      30\n    }\n  }\n  v + 1\n}\n\nfn local_switch_str(a: Int, b: Int): String {\n  s = switch a {\n    case 0 {\n      switch b {\n        case 0 {\n          return \"zero\"\n        }\n        else {\n          return \"other\"\n        }\n      }\n    }\n    else {\n      \"fall\"\n    }\n  }\n  s\n}\n\nfn local_switch_union(a: Int, b: Int): Int | String {\n  u: Int | String = switch a {\n    case 0 {\n      switch b {\n        case 0 {\n          return 7\n        }\n        else {\n          return \"seven\"\n        }\n      }\n    }\n    else {\n      9\n    }\n  }\n  u\n}\n\nfn loop_switch_break_continue: Int {\n  i = 0\n  acc = 0\n  while i < 4 {\n    i += 1\n    v = switch i {\n      case 2 {\n        switch i {\n          case 2 {\n            continue\n          }\n          else {\n            break\n          }\n        }\n      }\n      case 4 {\n        switch i {\n          case 4 {\n            break\n          }\n          else {\n            continue\n          }\n        }\n      }\n      else {\n        i * 10\n      }\n    }\n    acc += v\n  }\n  acc\n}\n\nfn tail_switch_int(a: Int, b: Int): Int {\n  switch a {\n    case 0 {\n      switch b {\n        case 0 {\n          return 11\n        }\n        else {\n          return 22\n        }\n      }\n    }\n    else {\n      33\n    }\n  }\n}\n\nfn local_if_leaving(a: Bool, b: Int): Int {\n  v = if a {\n    switch b {\n      case 0 {\n        return 41\n      }\n      else {\n        return 42\n      }\n    }\n  } else {\n    43\n  }\n  v + 1\n}\n\nfn tail_if_hold_int(a: Bool): Int {\n  if a {\n    gc.hold {\n      return 51\n    }\n  } else {\n    52\n  }\n}\n\nfn local_if_pin_union(a: Bool, s: String): Int | String {\n  u: Int | String = if a {\n    pin(s) {\n      return \"pinned\"\n    }\n  } else {\n    60\n  }\n  u\n}\n\nfn tail_if_pin_union(a: Bool, s: String): Int | String {\n  if a {\n    pin(s) {\n      return 61\n    }\n  } else {\n    \"plain\"\n  }\n}\n\nfn spawn_leaving(do_panic: Bool): Int {\n  if !do_panic {\n    return 5\n  }\n  sp = spawn {\n    switch true {\n      case true {\n        panic(\"a\")\n      }\n      else {\n        panic(\"b\")\n      }\n    }\n  }\n  _ = sp.join()\n  6\n}\n\nfn inline_blocks_leaving: String {\n  arr = Array(Int).new(1, (i) {\n    switch i {\n      case 0 {\n        return 7\n      }\n      else {\n        return 8\n      }\n    }\n  })\n  mu = sync.Mutex(Int).new(0)\n  mv = mu.with((v): Int {\n    switch v {\n      case 0 {\n        return 1\n      }\n      else {\n        return 2\n      }\n    }\n  })\n  mapped = [1].map((x): Int {\n    switch x {\n      case 1 {\n        return 10\n      }\n      else {\n        return 20\n      }\n    }\n  })\n  found = [1].find((x): Bool {\n    if x == 1 {\n      true\n    } else {\n      switch x {\n        case 0 {\n          return false\n        }\n        else {\n          return false\n        }\n      }\n    }\n  }) ?? 0\n  any_res = [1].any((x): Bool {\n    if x == 1 {\n      false\n    } else {\n      switch x {\n        case 0 {\n          return true\n        }\n        else {\n          return false\n        }\n      }\n    }\n  })\n  sv = spawn_leaving(false)\n  \"\${arr[0]},\${mv},\${mapped[0]},\${found},\${any_res},\${sv}\"\n}\n\nfn show_u(u: Int | String): String {\n  switch u {\n    case n: Int {\n      \"\${n}\"\n    }\n    case s: String {\n      s\n    }\n  }\n}\n\nfn main {\n  r1 = local_switch_int(0, 0)\n  r2 = local_switch_int(1, 0)\n  r3 = local_switch_str(0, 1)\n  r4 = show_u(local_switch_union(0, 1))\n  r5 = loop_switch_break_continue()\n  r6 = tail_switch_int(0, 1)\n  r7 = local_if_leaving(true, 1)\n  r8 = tail_if_hold_int(true)\n  r9 = show_u(local_if_pin_union(true, \"hi\"))\n  r10 = show_u(tail_if_pin_union(true, \"hi\"))\n  r11 = inline_blocks_leaving()\n  puts(\"\${r1},\${r2},\${r3},\${r4},\${r5},\${r6},\${r7},\${r8},\${r9},\${r10}|\${r11}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p1]) {
+      t.check_eq(res.status, 0, "nested leaving switch, gc.hold, pin, and inline blocks compile and verify cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10,31,other,seven,40,22,42,51,pinned,61|7,1,10,1,false,5", "leaving switch and inline block results match expected values")
+    } else _ {
+      t.fail("failed to run leaving_switch_and_blocks")
+    }
+    nil
+  })
+
+  // 2. Error-bounded generic inference across deferred lambdas, receiver
+  // methods, struct literals, class constructors, interface witnesses, and
+  // call-site isolation.
+  t.test("error-bounded-generic-inference-and-isolation", () {
+    p1 = "${dir}/err_bound_inference.av"
+    _ = fs.write(p1, "enum Boom: Error {\n  fail\n\n  pub fn message: String {\n    \"boom\"\n  }\n}\n\nfn map_ok(r: T | E: Error, f: fn(T): U): U | E {\n  v = r else e {\n    return e\n  }\n  f(v)\n}\n\nclass Runner {\n  pub val: Int\n\n  pub fn initialize(self.val) {}\n\n  pub fn map_err(r: T | E: Error, f: fn(T): U): U | E {\n    _ = self.val\n    v = r else e {\n      return e\n    }\n    f(v)\n  }\n}\n\nclass Box(T): Checkable {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\nfn (b: Box(T | E: Error)) map_ok(f: fn(T): U): U | E {\n  v = b.val else e {\n    return e\n  }\n  f(v)\n}\n\ninterface Checkable {\n  fn is_ok: Bool\n}\n\nfn (b: Box(T | E: Error)) is_ok: Bool {\n  _ = b.val else _ {\n    return false\n  }\n  true\n}\n\nfn check_witness(c: T: Checkable): Bool {\n  c.is_ok()\n}\n\nstruct Outcome(T, E: Error) {\n  pub v: T | E\n}\n\nclass OutcomeClass(T, E: Error) {\n  pub v: T | E\n\n  pub fn initialize(self.v) {}\n}\n\nfn err_only(r: T | E: Error): T | E {\n  r\n}\n\nfn pick_first(u: A | B, fallback: A, tag: B): A {\n  _ = tag\n  switch u {\n    case a: A {\n      a\n    }\n    case B {\n      fallback\n    }\n  }\n}\n\nfn make_res(ok: Bool): Int | Boom {\n  if ok {\n    41\n  } else {\n    Boom.fail\n  }\n}\n\nfn make_str_res(ok: Bool): String | Boom {\n  if ok {\n    \"ok\"\n  } else {\n    Boom.fail\n  }\n}\n\nfn make_plain(flag: Bool): Int | String {\n  if flag {\n    7\n  } else {\n    \"s\"\n  }\n}\n\nfn unwrap_int(r: Int | Boom): Int {\n  v = r else _ {\n    return -1\n  }\n  v\n}\n\nfn unwrap_str(r: String | Boom): String {\n  v = r else _ {\n    return \"err\"\n  }\n  v\n}\n\nfn main {\n  x = make_res(true)\n  a = unwrap_int(map_ok(x, (n) {\n    n + 1\n  }))\n  runner = Runner.new(5)\n  b = unwrap_str(runner.map_err(x, (n) {\n    if n > 0 {\n      \"ok\"\n    } else {\n      \"no\"\n    }\n  }))\n  box = Box(Int | Boom).new(x)\n  c = unwrap_int(box.map_ok((n) {\n    n + 2\n  }))\n  o1 = Outcome { v: x }\n  o2 = OutcomeClass.new(x)\n  d = unwrap_int(o1.v)\n  e = unwrap_int(o2.v)\n  w = check_witness(box)\n  _ = err_only(x)\n  iso = pick_first(make_plain(true), 0, \"hint\")\n  puts(\"\${a},\${b},\${c},\${d},\${e},\${w},\${iso}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "Error-bounded generic inference across lambdas, constructors, witnesses, and isolation compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,ok,43,41,41,true,7", "Error-bounded generic calls produce expected values")
+    } else _ {
+      t.fail("failed to run err_bound_inference")
+    }
+    nil
+  })
+
+  // 3. Two-pass argument fitting and post-binding refit for deferred lambdas
+  // when empty array literals precede type-binding arguments or deferred
+  // lambdas bind the element type.
+  t.test("deferred-lambda-two-pass-fit-and-post-binding-refit", () {
+    p1 = "${dir}/deferred_two_pass_fit.av"
+    _ = fs.write(p1, "class Folder {\n  pub fn bar(xs: Array(T), seed: T, f: fn(T): T): Array(T) {\n    out = xs\n    out.push(f(seed))\n    out\n  }\n\n  pub fn baz(xs: Array(T), f: fn(Int): T): Array(T) {\n    out = xs\n    out.push(f(1))\n    out\n  }\n}\n\nfn free_bar(xs: Array(T), seed: T, f: fn(T): T): Array(T) {\n  out = xs\n  out.push(f(seed))\n  out\n}\n\nfn main {\n  f = Folder.new()\n  r1 = f.bar([], 1, (x) {\n    x + 1\n  })\n  r2 = f.baz([], (x) {\n    x + 1\n  })\n  r3 = free_bar([], 9, (x) {\n    x + 1\n  })\n  puts(\"\${r1.size},\${r1[0]},\${r2[0]},\${r3[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "two-pass argument fitting and post-binding refit with deferred lambdas compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2,2,10", "deferred lambda refit produces expected array contents")
+    } else _ {
+      t.fail("failed to run deferred_two_pass_fit")
+    }
+    nil
+  })
+
+  // 4. Cross-module private equals in derived union equality and private hash
+  // in Hasher.add must be rejected outside their defining module.
+  t.test("cross-module-private-equals-union-and-hasher-add", () {
+    sub = "${dir}/priv_eq_hash_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Secret {\n  pub x: Int\n\n  fn equals(other: Secret): Bool {\n    self.x == other.x\n  }\n\n  fn hash(h: Hasher) {\n    h.add(self.x)\n  }\n}\n\npub enum HiddenTag {\n  alpha\n  beta\n\n  pub fn equals(other: HiddenTag): Bool {\n    _ = other\n    true\n  }\n\n  fn hash(h: Hasher) {\n    h.add(1)\n  }\n}\n\npub fn cmp_in_a(u1: Int | Secret, u2: Int | Secret): Bool {\n  u1 == u2\n}\n")
+
+    ok_p = "${sub}/main_ok.av"
+    _ = fs.write(ok_p, "import a\n\nfn main {\n  u1: Int | a.Secret = a.Secret { x: 1 }\n  u2: Int | a.Secret = a.Secret { x: 1 }\n  puts(a.cmp_in_a(u1, u2))\n}\n")
+    if res = process.output(compiler, ["run", ok_p]) {
+      t.check_eq(res.status, 0, "in-module union equality via helper compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true", "in-module union equality returns true")
+    } else _ {
+      t.fail("failed to run main_ok")
+    }
+
+    bad_eq = "${sub}/main_bad_union_eq.av"
+    _ = fs.write(bad_eq, "import a\n\nfn main {\n  u1: Int | a.Secret = a.Secret { x: 1 }\n  u2: Int | a.Secret = a.Secret { x: 1 }\n  _ = a.cmp_in_a(u1, u2)\n  puts(u1 == u2)\n}\n")
+    if res = process.output(compiler, ["check", bad_eq]) {
+      t.check(res.status > 0 && res.status < 128, "cross-module union equality with private equals must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports private equals error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check main_bad_union_eq")
+    }
+
+    bad_hash_struct = "${sub}/main_bad_hash_struct.av"
+    _ = fs.write(bad_hash_struct, "import a\n\nstruct Wrap {\n  pub s: a.Secret\n\n  pub fn hash(h: Hasher) {\n    h.add(self.s)\n  }\n\n  pub fn equals(other: Wrap): Bool {\n    self.s.x == other.s.x\n  }\n}\n\nfn main {\n  m = Hash(Wrap, Int).new()\n  m[Wrap { s: a.Secret { x: 1 } }] = 7\n  puts(m.size)\n}\n")
+    if res = process.output(compiler, ["check", bad_hash_struct]) {
+      t.check(res.status > 0 && res.status < 128, "cross-module Hasher.add on struct with private hash must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports private struct hash error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check main_bad_hash_struct")
+    }
+
+    bad_hash_enum = "${sub}/main_bad_hash_enum.av"
+    _ = fs.write(bad_hash_enum, "import a\n\nstruct WrapEnum {\n  pub tag: a.HiddenTag\n\n  pub fn hash(h: Hasher) {\n    h.add(self.tag)\n  }\n\n  pub fn equals(other: WrapEnum): Bool {\n    self.tag == other.tag\n  }\n}\n\nfn main {\n  m = Hash(WrapEnum, Int).new()\n  m[WrapEnum { tag: a.HiddenTag.alpha }] = 1\n  puts(m.size)\n}\n")
+    if res = process.output(compiler, ["check", bad_hash_enum]) {
+      t.check(res.status > 0 && res.status < 128, "cross-module Hasher.add on enum with private hash must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports private enum hash error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check main_bad_hash_enum")
+    }
+    nil
+  })
+
+  // 5. json.encode on enums with private or custom pub to_s must encode the
+  // canonical variant name and round-trip cleanly through json.decode.
+  t.test("json-encode-enum-with-private-and-custom-to-s", () {
+    p1 = "${dir}/json_enum_priv_to_s.av"
+    _ = fs.write(p1, "import std.json\n\nenum PrivColor {\n  red\n  blue\n\n  fn to_s: String {\n    \"custom\"\n  }\n}\n\nfn main {\n  e1 = json.encode(PrivColor.red)\n  puts(e1)\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "json.encode on enum with private to_s compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "\"red\"", "json.encode on enum with private to_s emits canonical variant name")
+    } else _ {
+      t.fail("failed to run json_enum_priv_to_s")
+    }
+
+    p2 = "${dir}/json_enum_pub_to_s.av"
+    _ = fs.write(p2, "import std.json\n\nenum PubColor {\n  red\n  blue\n\n  pub fn to_s: String {\n    \"custom\"\n  }\n}\n\nfn main {\n  e2 = json.encode(PubColor.red)\n  d2 = json.decode(e2, PubColor) else e {\n    puts(\"err:\${e.message}\")\n    return\n  }\n  ok = d2 == PubColor.red\n  puts(\"\${e2}|\${ok}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "json.encode on enum with custom pub to_s compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "\"red\"|true", "json.encode on enum with custom pub to_s emits canonical variant name and round-trips through json.decode")
+    } else _ {
+      t.fail("failed to run json_enum_pub_to_s")
+    }
+    nil
+  })
+
+  // 6. Applied generic type-level methods (including 0-arg) and selectively
+  // imported public generic type aliases to private types, while direct access
+  // to the private type remains rejected.
+  t.test("applied-generic-type-methods-and-selective-alias-import", () {
+    sub = "${dir}/generic_type_method_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "class PrivClass(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n\n  pub fn self.make(v: T): PrivClass(T) {\n    PrivClass(T).new(v)\n  }\n}\n\nstruct PrivBox(T) {\n  pub val: T\n\n  pub fn self.make(v: T): PrivBox(T) {\n    PrivBox(T) { val: v }\n  }\n}\n\npub type C = PrivClass(Int)\npub type B = PrivBox(Int)\npub type GC = PrivClass\n")
+
+    sel_p = "${sub}/main_sel.av"
+    _ = fs.write(sel_p, "import m { C, B, GC }\n\nclass Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n\n  pub fn self.make(v: T): Box(T) {\n    Box(T).new(v)\n  }\n\n  pub fn self.zero: Box(Int) {\n    Box(Int).new(0)\n  }\n}\n\nfn main {\n  c = C.make(9)\n  b = B.make(5)\n  g = GC(Int).make(7)\n  d = Box(Int).make(9)\n  z = Box(Int).zero()\n  puts(\"\${c.val},\${b.val},\${g.val},\${d.val},\${z.val}\")\n}\n")
+    if res = process.output(compiler, ["run", sel_p]) {
+      t.check_eq(res.status, 0, "selectively imported generic aliases and applied generic type-level methods compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "9,5,7,9,0", "generic type-level methods produce expected values")
+    } else _ {
+      t.fail("failed to run main_sel")
+    }
+
+    bad_priv = "${sub}/main_bad_priv.av"
+    _ = fs.write(bad_priv, "import m\n\nfn main {\n  c = m.PrivClass(Int).make(9)\n  puts(c.val)\n}\n")
+    if res = process.output(compiler, ["check", bad_priv]) {
+      t.check(res.status > 0 && res.status < 128, "direct applied type-level call on private generic class must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports private generic class error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check main_bad_priv")
+    }
+    nil
+  })
+
+  t.finish()
+}

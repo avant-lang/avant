@@ -294,6 +294,19 @@ fn test_bind(c: Checks) {
     u32f_txt = read_text(u32f_log)
     c.expect(u32f_txt.contains("struct Counter {\n    n: UInt32\n    tag: Int32\n  }"), "unsigned 32-bit field maps to UInt32")
 
+    // C11 6.7.6.3p7 array-typed function parameters decay to pointers.
+    arrp_h = "${scratch()}/avant_bind_${stamp}_arrp.h"
+    _ = fs.write(arrp_h, "int my_pipe(int fds[2]);\nvoid take_argv(int argc, char *argv[]);\nvoid greet(const char s[]);\n")
+    arrp_log = "${scratch()}/bind-${stamp}-arrp.log"
+    arrp_flags: Array(String) = []
+    arrp_flags.push(arrp_h)
+    arrp_code = invoke(compiler, "bind", arrp_log, arrp_flags)
+    c.eq_int(arrp_code, 0, "C11 array-decayed parameters exit 0")
+    arrp_txt = read_text(arrp_log)
+    c.expect(arrp_txt.contains("fun my_pipe(fds: Ptr(Int32)): Int32"), "int fds[2] decays to Ptr(Int32)")
+    c.expect(arrp_txt.contains("fun take_argv(argc: Int32, argv: Ptr(Ptr(Int8)?))"), "char *argv[] decays to Ptr(Ptr(Int8)?)")
+    c.expect(arrp_txt.contains("fun greet(s: String)"), "const char s[] decays to String")
+
     mkdir_p("${scratch()}/bind-${stamp}-cs")
     sc_h = "${scratch()}/bind-${stamp}-cs/hdr_cs.h"
     _ = fs.write(sc_h, "#include <stdint.h>\ntypedef struct CsPix {\n  uint8_t r;\n  uint8_t g;\n  uint16_t w;\n  int16_t h;\n  int8_t tag;\n  uint32_t id;\n  float gain;\n} CsPix;\nint8_t cs_neg_i8(int8_t x);\nunsigned char cs_inc_u8(unsigned char x);\nshort cs_neg_i16(short x);\nunsigned short cs_dbl_u16(unsigned short x);\nuint32_t cs_inc_u32(uint32_t x);\nfloat cs_half_f32(float x);\ndouble cs_sum(signed char a, uint8_t b, int16_t c, uint16_t d, uint32_t e, float f);\nCsPix *cs_pix_new(void);\nvoid cs_pix_fill(CsPix *p);\ndouble cs_pix_total(const CsPix *p);\n")

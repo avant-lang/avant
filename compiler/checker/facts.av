@@ -2396,17 +2396,53 @@ pub fn (checker_self: Checker) opaque_has_const(name: String): Bool {
   false
 }
 
+fn (checker_self: Checker) opaque_type_may_be_fn(tn: TypeName, type_params: Array(String)): Bool {
+  if tn.fn_type || tn.members.size > 0 {
+    return true
+  }
+  if tn.name.size == 0 {
+    return false
+  }
+  for tp in type_params {
+    if tp == tn.name {
+      return true
+    }
+  }
+  names = Set(String).new()
+  names.add(tn.name)
+  depth = 0
+  while depth < 16 {
+    changed = false
+    for al in checker_self.program.aliases {
+      if names.has(al.name) {
+        if al.target.fn_type || al.target.members.size > 0 {
+          return true
+        }
+        if al.target.name.size > 0 && !names.has(al.target.name) {
+          names.add(al.target.name)
+          changed = true
+        }
+      }
+    }
+    if !changed {
+      break
+    }
+    depth += 1
+  }
+  false
+}
+
 pub fn (checker_self: Checker) opaque_has_fn_field(field_name: String): Bool {
   for cdef in checker_self.program.classes {
     for fld in cdef.fields {
-      if fld.name == field_name && (fld.type.fn_type || fld.type.members.size > 0) {
+      if fld.name == field_name && checker_self.opaque_type_may_be_fn(fld.type, cdef.type_params) {
         return true
       }
     }
   }
   for sdef in checker_self.program.structs {
     for fld in sdef.fields {
-      if fld.name == field_name && (fld.type.fn_type || fld.type.members.size > 0) {
+      if fld.name == field_name && checker_self.opaque_type_may_be_fn(fld.type, sdef.type_params) {
         return true
       }
     }
@@ -2922,13 +2958,6 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
               return true
             }
           }
-        } else if r.kind == ex_name && checker_self.known_mods.has(r.ident) {
-          if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
-            return true
-          }
-          if _ = checker_self.const_at(r.ident, e.callee) {
-            return true
-          }
         } else {
           if checker_self.opaque_named_methods(e.callee, "", visiting, saw_unchecked) {
             return true
@@ -2936,7 +2965,14 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           if checker_self.opaque_has_fn_field(e.callee) {
             return true
           }
-          if (r.kind == ex_name && checker_self.opaque_is_mod_last_name(r.ident)) || r.kind == ex_field {
+          if r.kind == ex_name && checker_self.known_mods.has(r.ident) {
+            if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
+              return true
+            }
+            if _ = checker_self.const_at(r.ident, e.callee) {
+              return true
+            }
+          } else if (r.kind == ex_name && checker_self.opaque_is_mod_last_name(r.ident)) || r.kind == ex_field {
             if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
               return true
             }
@@ -2953,6 +2989,9 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           if p.name == e.callee {
             return true
           }
+        }
+        if checker_self.opaque_has_const(e.callee) {
+          return true
         }
         has_fn = checker_self.fns_named.has(e.callee)
         has_m = owner.size > 0 && checker_self.methods_named.has(e.callee)

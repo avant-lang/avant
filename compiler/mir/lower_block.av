@@ -225,8 +225,18 @@ pub fn (lw: MirLower) block_value_scoped(bl: Block, cont: Int, exit: Int): MOper
   }
   last = bl.body[bl.body.size - 1]
   if x = last.expr {
+    if xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+      lw.block_head([last], cont, exit)
+      if !lw.failed() && lw.open_now() {
+        lw.at(last.loc)
+        b.unreachable()
+      }
+      lw.scope_end(mark)
+      return b.c_bool(false)
+    }
     v = lw.lower_expr(x)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      lw.scope_end(mark)
       return b.c_bool(false)
     }
     lw.at(x.loc)
@@ -332,21 +342,47 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   }
   if lw.open_now() {
     last = bl.body[bl.body.size - 1]
-    if x = last.expr {
+    if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+      lw.block_head([last], step, exit)
+      if lw.failed() {
+        lw.lw_cl.box_ready = ready
+        return zero
+      }
+      if lw.open_now() {
+        if want.is_union() && want.includes_void() {
+          v = lw.coerce(b.c_i32(0), ty_void(), want, last.loc)
+          if lw.failed() {
+            lw.lw_cl.box_ready = ready
+            return zero
+          }
+          lw.at(last.loc)
+          p = b.index(b.deref(b.pl(d)), b.copy_local(i))
+          if rc {
+            b.barrier(d)
+          }
+          b.assign(p, b.rv_use(v))
+        } else {
+          lw.at(last.loc)
+          b.unreachable()
+        }
+      }
+    } else if x = last.expr {
       v = lw.lower_coerced(x, et, want)
       if lw.failed() {
         lw.lw_cl.box_ready = ready
         return zero
       }
-      lw.at(x.loc)
-      p = b.index(b.deref(b.pl(d)), b.copy_local(i))
-      // Behind the buffer's barrier, like any store (lower_array_lit's
-      // comment): the fresh pass removes it where the buffer is still
-      // open.
-      if rc {
-        b.barrier(d)
+      if lw.open_now() {
+        lw.at(x.loc)
+        p = b.index(b.deref(b.pl(d)), b.copy_local(i))
+        // Behind the buffer's barrier, like any store (lower_array_lit's
+        // comment): the fresh pass removes it where the buffer is still
+        // open.
+        if rc {
+          b.barrier(d)
+        }
+        b.assign(p, b.rv_use(v))
       }
-      b.assign(p, b.rv_use(v))
     } else {
       lw.lw_cl.box_ready = ready
       lw.refuse(last.loc, "a block that does not end with a value")
@@ -775,11 +811,19 @@ pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int,
     if !lw.failed() && lw.open_now() {
       last = bl.body[bl.body.size - 1]
       if x = last.expr, last.kind == st_expr && slot >= 0 {
-        v = lw.lower_coerced(x, mty, want)
-        if !lw.failed() {
-          lw.at(x.loc)
-          b.assign(b.pl(slot), b.rv_use(v))
-          assigned = true
+        if xt = x.ty, xt.is_void() && x.kind == ex_switch {
+          lw.lam_head([last], cont, exit)
+          if !lw.failed() && lw.open_now() && !(want.is_union() && want.includes_void()) {
+            lw.at(last.loc)
+            b.unreachable()
+          }
+        } else {
+          v = lw.lower_coerced(x, mty, want)
+          if !lw.failed() && lw.open_now() {
+            lw.at(x.loc)
+            b.assign(b.pl(slot), b.rv_use(v))
+            assigned = true
+          }
         }
       } else {
         tail: Array(Stmt) = [last]
@@ -855,8 +899,33 @@ pub fn (lw: MirLower) verb_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int
   }
   last = bl.body[bl.body.size - 1]
   if x = last.expr {
+    if xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+      lw.block_head([last], cont, exit)
+      if lw.failed() {
+        lw.scope_end(mark)
+        return b.c_i32(0)
+      }
+      if lw.open_now() {
+        if want.is_union() && want.includes_void() {
+          v = lw.coerce(b.c_i32(0), ty_void(), want, last.loc)
+          if lw.failed() {
+            lw.scope_end(mark)
+            return b.c_i32(0)
+          }
+          lw.at(last.loc)
+          r = lw.tmp(mty, b.rv_use(v))
+          lw.scope_end(mark)
+          return r
+        }
+        lw.at(last.loc)
+        b.unreachable()
+      }
+      lw.scope_end(mark)
+      return b.c_i32(0)
+    }
     v = lw.lower_coerced(x, mty, want)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      lw.scope_end(mark)
       return b.c_i32(0)
     }
     lw.at(x.loc)

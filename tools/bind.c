@@ -398,7 +398,14 @@ static void emit_fun(Emit *e, CXCursor cursor) {
       if (have_psp) {
         clang_disposeString(psp);
       }
-      emit_type(e, raw);
+      /* C11 6.7.6.3p7: a function parameter of array type decays to a pointer
+       * to its element type. */
+      CXType uraw = unwrap(raw);
+      if (uraw.kind == CXType_ConstantArray || uraw.kind == CXType_IncompleteArray || uraw.kind == CXType_VariableArray) {
+        emit_ptr(e, clang_getArrayElementType(uraw));
+      } else {
+        emit_type(e, raw);
+      }
       st.index++;
     }
     free(st.used);
