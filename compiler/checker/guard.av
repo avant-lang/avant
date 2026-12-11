@@ -3252,10 +3252,17 @@ pub fn (checker_self: Checker) cw_root(w: ClassWalk, e: Expr): Int {
   }
   if k == ex_call {
     // A call's value may be its receiver's part, one of its arguments
-    // (a method that returns its parameter), or its trailing block's value
+    // (a method that returns its parameter), an indirect callee's captured
+    // value (IIFE or local/parameter closure), or its trailing block's value
     // (`Array(T).new(n, (i) { ... })`, `[0].map((i) { ... })`), and a
     // constructor's object holds them.
     bits = if recv = e.receiver { checker_self.cw_root(w, recv) } else { 0 }
+    if inn = e.inner {
+      bits = bits | checker_self.cw_root(w, inn)
+    }
+    if e.indirect && e.callee.size > 0 {
+      bits = bits | w.root_of(e.callee)
+    }
     for a in e.args {
       bits = bits | checker_self.cw_root(w, a)
     }
@@ -3403,6 +3410,8 @@ pub fn (checker_self: Checker) cw_expr_names(w: ClassWalk, e: Expr): Int {
     } else {
       bits = w.root_of(e.ident)
     }
+  } else if e.kind == ex_call && e.indirect && e.callee.size > 0 {
+    bits = w.root_of(e.callee)
   }
   for x in [e.left, e.right, e.object, e.receiver, e.inner, e.cond, e.size_expr] {
     if sub = x {

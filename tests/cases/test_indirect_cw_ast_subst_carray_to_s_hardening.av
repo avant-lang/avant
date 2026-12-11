@@ -1,0 +1,247 @@
+// Regression tests covering indirect-closure and IIFE Mutex guard tracking,
+// nested closure alias tracking across indirect calls, default-parameter
+// call-callee and pre-statement name rewriting, module-qualified type
+// preservation during generic substitution and unbound-name detection,
+// pre-statement generic type substitution, module-qualified type pinning
+// inside generic contexts, single-expression defer CLayout value rejection,
+// inline fixed byte-array to_s lowering on Avant classes and structs, and
+// re2c literal pattern collection in pre-statements and else-guard bodies.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Mutex-guarded class method alias tracking follows indirect local closure calls.
+  t.test("mutex-method-indirect-local-closure-call-rejected", () {
+    p = "${dir}/mutex_indirect_local_closure.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub arr: Array(Int)\n\n  pub fn initialize(self.arr) {\n  }\n\n  pub fn sneak(a: Array(Int)) {\n    f = () {\n      a\n    }\n    self.arr = f()\n  }\n}\n\nfn main {\n  m = sync.Mutex(Box).new(Box.new([1]))\n  outside = [2, 3]\n  m.with (b) {\n    b.sneak(outside)\n  }\n}\n")
+    t.rejects(p, "a class a Mutex guards")
+    nil
+  })
+
+  // 1b. Mutex-guarded class method alias tracking follows immediately-invoked closures (IIFEs).
+  t.test("mutex-method-iife-call-rejected", () {
+    p = "${dir}/mutex_iife_call.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub arr: Array(Int)\n\n  pub fn initialize(self.arr) {\n  }\n\n  pub fn sneak(a: Array(Int)) {\n    self.arr = (() {\n      a\n    })()\n  }\n}\n\nfn main {\n  m = sync.Mutex(Box).new(Box.new([1]))\n  outside = [2, 3]\n  m.with (b) {\n    b.sneak(outside)\n  }\n}\n")
+    t.rejects(p, "a class a Mutex guards")
+    nil
+  })
+
+  // 1c. Mutex-guarded class method alias tracking follows indirect parameter closure calls.
+  t.test("mutex-method-param-closure-call-rejected", () {
+    p = "${dir}/mutex_param_closure_call.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub arr: Array(Int)\n\n  pub fn initialize(self.arr) {\n  }\n\n  pub fn take_from(f: fn(): Array(Int)) {\n    self.arr = f()\n  }\n}\n\nfn main {\n  m = sync.Mutex(Box).new(Box.new([1]))\n  outside = [2, 3]\n  m.with (b) {\n    b.take_from(() {\n      outside\n    })\n  }\n}\n")
+    t.rejects(p, "a class a Mutex guards")
+    nil
+  })
+
+  // 2. Mutex-guarded class method tracks nested closures that invoke an indirect closure capturing self.
+  t.test("mutex-method-nested-closure-indirect-call-rejected", () {
+    p = "${dir}/mutex_nested_indirect_leak.av"
+    _ = fs.write(p, "import std.sync\n\nclass Holder {\n  pub cb: fn(): Array(Int)\n\n  pub fn initialize(self.cb) {\n  }\n}\n\nclass Box {\n  pub arr: Array(Int)\n\n  pub fn initialize(self.arr) {\n  }\n\n  pub fn leak_to(h: Holder) {\n    f = () {\n      self.arr\n    }\n    h.cb = () {\n      f()\n    }\n  }\n}\n\nfn main {\n  m = sync.Mutex(Box).new(Box.new([1]))\n  h = Holder.new(() {\n    [0]\n  })\n  m.with (b) {\n    b.leak_to(h)\n  }\n}\n")
+    t.rejects(p, "a class a Mutex guards")
+    nil
+  })
+
+  // 3a. Default-parameter name rewriting updates direct call callee matching an earlier parameter.
+  t.test("default-param-rewrite-call-callee", () {
+    p = "${dir}/default_param_callee.av"
+    exe = "${dir}/default_param_callee.bin"
+    _ = fs.write(p, "fn f(x: Int): Int {\n  x + 100\n}\n\nfn apply(f: fn(Int): Int, y: Int = f(1)): Int {\n  y\n}\n\nfn main {\n  puts(apply((n) {\n    n + 10\n  }))\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "default-param callee rewrite compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "default-param callee rewrite exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "11", "default-param calls parameter f, not top-level f")
+        } else _ {
+          t.fail("failed to run default_param_callee")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile default_param_callee")
+    }
+    nil
+  })
+
+  // 3b. Default-parameter name rewriting traverses loop pre-statements inside default closures.
+  t.test("default-param-rewrite-stmt-pre", () {
+    p = "${dir}/default_param_stmt_pre.av"
+    exe = "${dir}/default_param_stmt_pre.bin"
+    _ = fs.write(p, "fn sum_default(xs: Array(Int), g: fn(): Int = () {\n  s = 0\n  for x in xs {\n    s += x\n  }\n  s\n}): Int {\n  g()\n}\n\nfn main {\n  xs = [99]\n  _ = xs\n  puts(sum_default([1, 2, 3]))\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "default-param stmt.pre rewrite compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "default-param stmt.pre rewrite exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "6", "default-param loop iterates argument xs, not caller xs")
+        } else _ {
+          t.fail("failed to run default_param_stmt_pre")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile default_param_stmt_pre")
+    }
+    nil
+  })
+
+  // 4. Generic type substitution preserves module-qualified types whose bare name matches a type parameter.
+  t.test("generic-subst-preserves-module-qualified-type", () {
+    sub = "${dir}/mod_subst"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/mod_a.av", "pub struct Val {\n  pub x: Int\n}\n\npub type T = Val\n")
+    main_p = "${sub}/main.av"
+    exe = "${sub}/main.bin"
+    _ = fs.write(main_p, "import mod_a\n\nfn make_t(v: T): mod_a.T {\n  _ = v\n  mod_a.Val { x: 42 }\n}\n\nfn main {\n  puts(make_t(\"hello\").x)\n}\n")
+    if cres = process.output(compiler, ["compile", main_p, exe]) {
+      t.check_eq(cres.status, 0, "module-qualified mod_a.T inside generic T compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "module-qualified mod_a.T binary exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "42", "module-qualified mod_a.T returns field x = 42")
+        } else _ {
+          t.fail("failed to run mod_subst binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile mod_subst")
+    }
+    nil
+  })
+
+  // 5. Generic type substitution traverses loop pre-statements (e.g. for item in Array(T).new(...)).
+  t.test("generic-subst-stmt-pre", () {
+    p = "${dir}/generic_subst_stmt_pre.av"
+    exe = "${dir}/generic_subst_stmt_pre.bin"
+    _ = fs.write(p, "fn walk_empty(x: T): Int {\n  n = 0\n  for item in Array(T).new(0, (i) { x }) {\n    _ = item\n    n += 1\n  }\n  n\n}\n\nfn main {\n  puts(walk_empty(1))\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "generic substitution in stmt.pre compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "generic substitution in stmt.pre exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "0", "walk_empty prints 0")
+        } else _ {
+          t.fail("failed to run generic_subst_stmt_pre")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile generic_subst_stmt_pre")
+    }
+    nil
+  })
+
+  // 6. Module-qualified single-letter type alias is not treated as an implicit generic type parameter.
+  t.test("module-qualified-single-letter-alias-not-implicit-tparam", () {
+    sub = "${dir}/mod_alias"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m_alias.av", "pub type T = Int\n")
+    main_p = "${sub}/main.av"
+    exe = "${sub}/main.bin"
+    _ = fs.write(main_p, "import m_alias\n\nfn inc(x: m_alias.T): Int {\n  x + 1\n}\n\nfn apply_int(f: fn(Int): Int, v: Int): Int {\n  f(v)\n}\n\nfn main {\n  puts(apply_int(inc, 5))\n}\n")
+    if cres = process.output(compiler, ["compile", main_p, exe]) {
+      t.check_eq(cres.status, 0, "module-qualified m_alias.T function passed as fn(Int): Int compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "mod_alias binary exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "6", "apply_int(inc, 5) prints 6")
+        } else _ {
+          t.fail("failed to run mod_alias binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile mod_alias")
+    }
+    nil
+  })
+
+  // 7. Module-qualified type passed as type argument to another module's generic class inside a generic function.
+  t.test("module-qualified-type-pinned-in-generic-arg", () {
+    sub = "${dir}/mod_pin"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m_t.av", "pub struct Val {\n  pub v: Int\n}\n\npub type T = Val\n")
+    _ = fs.write("${sub}/m_box.av", "pub class Box(U) {\n  pub val: U\n\n  pub fn initialize(self.val) {\n  }\n}\n")
+    main_p = "${sub}/main.av"
+    exe = "${sub}/main.bin"
+    _ = fs.write(main_p, "import m_t\nimport m_box\n\nfn wrap(x: T, y: m_t.T): m_box.Box(m_t.T) {\n  _ = x\n  m_box.Box(m_t.T).new(y)\n}\n\nfn main {\n  b = wrap(\"hi\", m_t.Val { v: 77 })\n  puts(b.val.v)\n}\n")
+    if cres = process.output(compiler, ["compile", main_p, exe]) {
+      t.check_eq(cres.status, 0, "module-qualified m_t.T inside m_box.Box(m_t.T) compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "mod_pin binary exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "77", "wrap returns m_box.Box(m_t.T) with val.v = 77")
+        } else _ {
+          t.fail("failed to run mod_pin binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile mod_pin")
+    }
+    nil
+  })
+
+  // 8. Single-expression defer evaluating a CLayout value is rejected.
+  t.test("defer-single-expr-clayout-value-rejected", () {
+    p = "${dir}/defer_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  defer p.inner\n  _ = 0\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 9. Fixed UInt8[N] and Int8[N] C-array fields support .to_s() across NUL-terminated, full-length, and empty buffers.
+  t.test("carray-to-s-nul-full-and-empty-buffers", () {
+    p = "${dir}/carray_to_s.av"
+    exe = "${dir}/carray_to_s.bin"
+    _ = fs.write(p, "lib c {\n  struct CharBufs {\n    ubuf: UInt8[16]\n    ufull: UInt8[4]\n    uempty: UInt8[4]\n    sbuf: Int8[16]\n    sfull: Int8[4]\n    sempty: Int8[4]\n  }\n  fun calloc(n: UInt64, sz: UInt64): Ptr(CharBufs)?\n  fun free(p: Ptr(CharBufs))\n}\n\nfn main {\n  if p = c.calloc(1u64, 64u64) {\n    defer c.free(p)\n    p.ubuf[0] = 65\n    p.ubuf[1] = 66\n    p.ubuf[2] = 0\n    p.ufull[0] = 65\n    p.ufull[1] = 66\n    p.ufull[2] = 67\n    p.ufull[3] = 68\n    p.uempty[0] = 0\n\n    p.sbuf[0] = 65\n    p.sbuf[1] = 66\n    p.sbuf[2] = 0\n    p.sfull[0] = 88\n    p.sfull[1] = 89\n    p.sfull[2] = 90\n    p.sfull[3] = 33\n    p.sempty[0] = 0\n\n    puts(\"\${p.ubuf.to_s()}|\${p.ufull.to_s()}|\${p.uempty.to_s()}|\${p.sbuf.to_s()}|\${p.sfull.to_s()}|\${p.sempty.to_s()}\")\n  }\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "carray .to_s() compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "carray .to_s() exits 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "AB|ABCD||AB|XYZ!|", "byte-array .to_s() handles NUL-terminated, full-length, and empty buffers")
+        } else _ {
+          t.fail("failed to run carray_to_s")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile carray_to_s")
+    }
+    nil
+  })
+
+  // 10a. re2c literal pattern collection traverses loop pre-statements.
+  t.test("re2c-collect-stmt-pre", () {
+    p = "${dir}/re2c_stmt_pre.av"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  for r in [regex.Regex.compile(\"foo\")] {\n    if re = r {\n      _ = re.find(\"foo\")\n      re.close()\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "re2c stmt.pre MIR dump exits 0: ${res.stderr}")
+      if res.status == 0 {
+        t.check(res.stdout.contains("regex_from_re2c"), "for-iterable Regex.compile in stmt.pre lowers via regex_from_re2c")
+      }
+    } else _ {
+      t.fail("failed to dump MIR for re2c_stmt_pre")
+    }
+    nil
+  })
+
+  // 10b. re2c literal pattern collection traverses expression else-guard bodies.
+  t.test("re2c-collect-expr-else-body", () {
+    p = "${dir}/re2c_else_body.av"
+    _ = fs.write(p, "import std.regex\n\nclass MyErr: Error {\n  pub message: String = \"nope\"\n}\n\nfn maybe_int(flag: Bool): Int | MyErr {\n  if flag {\n    return 1\n  }\n  MyErr.new()\n}\n\nfn main {\n  v = maybe_int(false) else e {\n    _ = e\n    if r = regex.Regex.compile(\"baz\") {\n      _ = r.find(\"baz\")\n      r.close()\n    }\n    return\n  }\n  puts(v)\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "re2c expr.else_body MIR dump exits 0: ${res.stderr}")
+      if res.status == 0 {
+        t.check(res.stdout.contains("regex_from_re2c"), "else-guard Regex.compile lowers via regex_from_re2c")
+      }
+    } else _ {
+      t.fail("failed to dump MIR for re2c_else_body")
+    }
+    nil
+  })
+
+  t.finish()
+}

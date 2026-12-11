@@ -1015,7 +1015,10 @@ pub class Checker {
     if stmt.defer_expr && stmt.body.size == 1 {
       self.push_scope()
       if e = stmt.body[0].expr {
-        _ = check_expr(e)
+        got = check_expr(e)
+        if !self.has_err() {
+          reject_clayout_value(got, e.loc)
+        }
       }
       self.pop_scope()
     } else {

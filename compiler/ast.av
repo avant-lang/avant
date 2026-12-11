@@ -873,7 +873,7 @@ pub fn subst_type_name(tn: TypeName, from: Array(String), to: Array(TypeName)): 
     }
     return out
   }
-  if tn.args.size == 0 {
+  if tn.args.size == 0 && tn.mod_name.size == 0 && !tn.pinned {
     for i, name in from {
       if tn.name == name {
         rep = clone_type_name(to[i])
@@ -946,6 +946,9 @@ pub fn type_name_unbound_names(tn: TypeName, named: Hash(String, Int), into: Arr
     return
   }
   if tn.name.size == 0 {
+    return
+  }
+  if tn.mod_name.size > 0 || tn.pinned {
     return
   }
   // Only a single capital letter is an implicit type parameter: any
@@ -1317,6 +1320,7 @@ pub fn subst_type_in_stmt(s: Stmt, from: Array(String), to: Array(TypeName)) {
   if x = s.cond {
     subst_type_in_expr(x, from, to)
   }
+  subst_type_in_stmts(s.pre, from, to)
   subst_type_in_stmts(s.then_body, from, to)
   subst_type_in_stmts(s.else_body, from, to)
   subst_type_in_stmts(s.body, from, to)
@@ -1415,6 +1419,18 @@ pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
     }
     return e
   }
+  if e.kind == ex_call && e.receiver.is_nil() && e.mod_name.size == 0 && e.callee.size > 0 {
+    for i, name in from {
+      if e.callee == name {
+        t = to[i]
+        if t.ident.size == 0 {
+          t.ident = arg_frame_name(t.int_bits, t.op)
+        }
+        e.callee = t.ident
+        break
+      }
+    }
+  }
   if x = e.left {
     e.left = rewrite_expr_names(x, from, to)
   }
@@ -1512,6 +1528,7 @@ pub fn rewrite_stmt_names(s: Stmt, from: Array(String), to: Array(Expr)) {
   if x = s.cond {
     s.cond = rewrite_expr_names(x, from, to)
   }
+  rewrite_stmt_names_body(s.pre, from, to)
   rewrite_stmt_names_body(s.then_body, from, to)
   rewrite_stmt_names_body(s.else_body, from, to)
   rewrite_stmt_names_body(s.body, from, to)

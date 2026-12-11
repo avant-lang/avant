@@ -1407,10 +1407,59 @@ pub fn (lw: MirLower) lower_ptr_index_read(e: Expr): MOperand {
   lw.tmp(ty, b.rv_use(b.copy(p)))
 }
 
+// Whether `p`'s last deref goes through a `ptr` (matching verify_core.av
+// place_ty): when true, `addr p` produces `ptr T`; otherwise it produces
+// `addr T` (a derived address into a GC object or stack frame).
+fn mir_place_via_ptr(b: MirBuilder, p: MPlace): Bool {
+  ts = b.types
+  if !b.func.valid_local(p.local) {
+    return false
+  }
+  via_ptr = false
+  ty = b.func.locals[p.local].ty
+  for k, pr in p.proj {
+    mt = ts.get(ty)
+    if pr.kind == mpk_deref {
+      if ts.is_refkind(ty) && mt.layout >= 0 {
+        ty = ts.agg(mt.layout)
+        via_ptr = false
+      } else if mt.kind == mk_ptr && mt.pointee >= 0 && mt.pointee != mt_void {
+        ty = mt.pointee
+        via_ptr = true
+      } else if mt.kind == mk_addr && mt.pointee >= 0 {
+        ty = mt.pointee
+        via_ptr = false
+      } else {
+        return false
+      }
+    } else if pr.kind == mpk_field {
+      if mt.kind != mk_agg || ts.layouts[mt.layout].kind == mlk_elems {
+        return false
+      }
+      l = ts.layouts[mt.layout]
+      if pr.field < 0 || pr.field >= l.fields.size {
+        return false
+      }
+      ty = l.fields[pr.field]
+    } else {
+      if mt.kind == mk_agg && (ts.layouts[mt.layout].kind == mlk_elems || ts.layouts[mt.layout].kind == mlk_carray) {
+        ty = ts.layouts[mt.layout].fields[0]
+      } else if !(k > 0 && p.proj[k - 1].kind == mpk_deref && via_ptr) {
+        return false
+      }
+    }
+  }
+  via_ptr
+}
+
 // `r.message.to_s()` on a C char array (Int8 or UInt8, `T[N]`): its
-// bytes up to the first NUL, at most N (libc's strnlen), copied as a
-// String. Allocates the String between two separate address-takes so
-// no interior pointer into a GC-managed object is held across allocation.
+// bytes up to the first NUL, at most N, copied as a String. For a
+// `Ptr(CLayout)` place (`via_ptr`), uses libc's strnlen and
+// avant_str_copy_bytes with separate address-takes around allocation.
+// For a non-pointer place (`!via_ptr`, defense-in-depth since resolve_core
+// in compiler/resolve.av restricts UInt8/Int8 to C layout fields), scans
+// and copies elements directly through the place so no raw pointer into a
+// GC object or stack frame is formed.
 pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
   if rt = recv.ty {
@@ -1419,24 +1468,74 @@ pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
       return b.c_i32(0)
     }
     lw.at(e.loc)
-    pt = b.types.ptr_to(lw.carray_mty(rt, e.loc))
-    a0 = lw.tmp(pt, b.rv_addr(p))
-    a = lw.tmp(mt_ptr, b.rv_cast(a0, mt_ptr))
-    ps: Array(Int) = []
-    ps.push(mt_ptr)
-    ps.push(mt_u64)
-    sig = b.sig(ps, mt_u64, false)
-    x = b.extern_c("strnlen", sig)
-    n = b.temp(mt_u64)
-    st = b.call(n, "strnlen", [a, b.c_u64(rt.count)])
-    if b.module.externs[x].sig != sig {
-      st.sig = sig
+    cty = lw.carray_mty(rt, e.loc)
+    if lw.failed() || cty < 0 {
+      return b.c_i32(0)
     }
-    n64 = lw.hold(lw.tmp(mt_int, b.rv_cast(b.copy_local(n), mt_int)), mt_int)
-    s = lw.hold(lw.call_to(mt_str, "avant_str_alloc_uninit", [b.copy_local(n64)]), mt_str)
-    a2 = lw.tmp(pt, b.rv_addr(p))
-    a3 = lw.tmp(mt_ptr, b.rv_cast(a2, mt_ptr))
-    b.call(-1, "avant_str_copy_bytes", [b.copy_local(s), a3, b.copy_local(n64)])
+    if mir_place_via_ptr(b, p) {
+      pt = b.types.ptr_to(cty)
+      a0 = lw.tmp(pt, b.rv_addr(p))
+      a = lw.tmp(mt_ptr, b.rv_cast(a0, mt_ptr))
+      ps: Array(Int) = []
+      ps.push(mt_ptr)
+      ps.push(mt_u64)
+      sig = b.sig(ps, mt_u64, false)
+      x = b.extern_c("strnlen", sig)
+      n = b.temp(mt_u64)
+      st = b.call(n, "strnlen", [a, b.c_u64(rt.count)])
+      if b.module.externs[x].sig != sig {
+        st.sig = sig
+      }
+      n64 = lw.hold(lw.tmp(mt_int, b.rv_cast(b.copy_local(n), mt_int)), mt_int)
+      s = lw.hold(lw.call_to(mt_str, "avant_str_alloc_uninit", [b.copy_local(n64)]), mt_str)
+      a2 = lw.tmp(pt, b.rv_addr(p))
+      a3 = lw.tmp(mt_ptr, b.rv_cast(a2, mt_ptr))
+      b.call(-1, "avant_str_copy_bytes", [b.copy_local(s), a3, b.copy_local(n64)])
+      return b.copy_local(s)
+    }
+    if rt.count <= 0 {
+      return b.str_const("")
+    }
+    et = b.types.layouts[b.types.get(cty).layout].fields[0]
+    len = b.temp(mt_int)
+    b.assign(b.pl(len), b.rv_use(b.c_i64(0)))
+    len_head = b.block()
+    len_body = b.block()
+    len_step = b.block()
+    len_done = b.block()
+    b.goto(len_head)
+    b.at(len_head)
+    in_range = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(len), b.c_i64(rt.count)))
+    b.branch(in_range, len_body, len_done)
+    b.at(len_body)
+    ch = lw.tmp(et, b.rv_use(b.copy(b.index(p, b.copy_local(len)))))
+    is_nul = lw.tmp(mt_bool, b.rv_cmp(mop_eq, ch, b.c_int(et, 0)))
+    b.branch(is_nul, len_done, len_step)
+    b.at(len_step)
+    b.assign(b.pl(len), b.rv_bin(mop_add, b.copy_local(len), b.c_i64(1)))
+    b.goto(len_head)
+    b.at(len_done)
+    s = lw.hold(lw.call_to(mt_str, "avant_str_alloc_uninit", [b.copy_local(len)]), mt_str)
+    j = b.temp(mt_int)
+    b.assign(b.pl(j), b.rv_use(b.c_i64(0)))
+    cp_head = b.block()
+    cp_body = b.block()
+    cp_done = b.block()
+    b.goto(cp_head)
+    b.at(cp_head)
+    more = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(j), b.copy_local(len)))
+    b.branch(more, cp_body, cp_done)
+    b.at(cp_body)
+    pv = b.temp(b.ptr_to(mt_u8))
+    b.call(pv, "avant_str_data", [b.copy_local(s), b.c_i32(0)])
+    bv = lw.tmp(et, b.rv_use(b.copy(b.index(p, b.copy_local(j)))))
+    if et != mt_u8 {
+      bv = lw.tmp(mt_u8, b.rv_cast(bv, mt_u8))
+    }
+    b.assign(b.index(b.deref(b.pl(pv)), b.copy_local(j)), b.rv_use(bv))
+    b.assign(b.pl(j), b.rv_bin(mop_add, b.copy_local(j), b.c_i64(1)))
+    b.goto(cp_head)
+    b.at(cp_done)
     return b.copy_local(s)
   }
   lw.refuse(e.loc, "this C array's text")

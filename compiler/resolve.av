@@ -597,6 +597,9 @@ pub class TypeResolver {
     cs = c_scalar_of(tn.name)
     if cs > 0 {
       reject_args(tn)
+      // Source of truth: C scalar types (including UInt8/Int8 used in
+      // T[N].to_s) are allowed only in `fun` signatures and C layout fields
+      // (relied on by lower_carray_to_s in compiler/mir/lower_ffi.av).
       if !self.c_scalar_ok {
         view = ty_c_view(ty_c_scalar(cs))
         fail(tn.loc, "${tn.name} is a C type: it is allowed in a `fun` signature and a C layout's field only (in Avant it is ${view.show()})")
@@ -750,7 +753,7 @@ pub class TypeResolver {
       }
       return ty_ptr(pt)
     }
-    if id = self.tparams.get(tn.name), tn.args.size == 0 {
+    if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 && !tn.pinned {
       return ty_var(tn.name)
     }
     if tn.args.size > 0 && self.aliases.size > 0 {
@@ -1253,7 +1256,7 @@ pub class TypeResolver {
     if tn.fn_type || tn.members.size > 0 || tn.pinned {
       return
     }
-    if id = self.tparams.get(tn.name), tn.args.size == 0 {
+    if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 {
       return
     }
     if template_count(tn.name) > 0 {
