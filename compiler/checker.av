@@ -310,6 +310,7 @@ pub class Checker {
   pub par_param_ty: Ty? = nil
   pub pending_handles: Array(String) = []
   pub pending_arrays: Array(String) = []
+  pub pending_adds: Int = 0
   pub active_defers: Array(Stmt) = []
   pub active_defer_scope: Array(String) = []
   pub loop_defer_depths: Array(Int) = []
@@ -821,7 +822,14 @@ pub class Checker {
     // A `Void | E` result: the end of the body is the success when it
     // does not already end in an expression of type `Void | E` or `E`.
     if !fnn.entry_void && ret.is_union() && ret.includes_void() && fallthrough(fnn.body) {
-      if fnn.body.size == 0 || fnn.body[fnn.body.size - 1].kind != st_expr {
+      keep_tail = false
+      if fnn.body.size > 0 {
+        last = fnn.body[fnn.body.size - 1]
+        if last.kind == st_expr || (last.kind == st_if && (last.has_else || last.else_body.size > 0)) {
+          keep_tail = true
+        }
+      }
+      if !keep_tail {
         fnn.body.push(stmt_expr(fnn.loc, Expr.new(ex_void, fnn.loc)))
       }
     }
@@ -851,6 +859,10 @@ pub class Checker {
           _ = check_expr_as(ev, ret)
           fnn.body.push(stmt_expr(fnn.loc, ev))
         }
+      } else if !last.tail_value && fallthrough(fnn.body) {
+        ev = Expr.new(ex_void, fnn.loc)
+        _ = check_expr_as(ev, ret)
+        fnn.body.push(stmt_expr(fnn.loc, ev))
       }
     }
     if self.consumes.size > 0 && !self.has_err() {
@@ -1452,11 +1464,11 @@ pub class Checker {
         cap_kill_assigned_in(stmt.else_body)
         branch_h: Array(Array(String)) = []
         branch_a: Array(Array(String)) = []
-        if !block_leaves(stmt.then_body) {
+        if !self.block_returns(stmt.then_body) {
           branch_h.push(then_ph)
           branch_a.push(then_pa)
         }
-        if !block_leaves(stmt.else_body) {
+        if !self.block_returns(stmt.else_body) {
           branch_h.push(else_ph)
           branch_a.push(else_pa)
         }
@@ -1464,7 +1476,7 @@ pub class Checker {
       } else {
         branch_h: Array(Array(String)) = [saved_ph]
         branch_a: Array(Array(String)) = [saved_pa]
-        if !block_leaves(stmt.then_body) {
+        if !self.block_returns(stmt.then_body) {
           branch_h.push(then_ph)
           branch_a.push(then_pa)
         }
@@ -1590,7 +1602,7 @@ pub class Checker {
       saved_facts = self.facts.fact_var.size
       lw_loop_mark = self.facts.lam_written.size
       cap_kill_assigned_in_loop(stmt.cond, stmt.body)
-      pending_before = self.pending_arrays.size
+      pending_before = self.pending_adds
       if cond = stmt.cond {
         if self.pending_arrays.size > 0 {
           self.scan_pending_expr(cond)
@@ -1615,7 +1627,7 @@ pub class Checker {
       self.loop_defer_depths.pop()
       self.loop_depth -= 1
       rescan_round(stmt.body, pending_before)
-      if !self.has_err() && self.pending_arrays.size > pending_before {
+      if !self.has_err() && self.pending_adds > pending_before {
         if c = stmt.cond {
           self.scan_pending_expr(c)
         }
@@ -1838,11 +1850,11 @@ pub class Checker {
           cap_kill_assigned_in(stmt.else_body)
           branch_h: Array(Array(String)) = []
           branch_a: Array(Array(String)) = []
-          if !block_leaves(stmt.then_body) {
+          if !self.block_returns(stmt.then_body) {
             branch_h.push(then_ph)
             branch_a.push(then_pa)
           }
-          if !block_leaves(stmt.else_body) {
+          if !self.block_returns(stmt.else_body) {
             branch_h.push(else_ph)
             branch_a.push(else_pa)
           }
@@ -1857,11 +1869,11 @@ pub class Checker {
         cap_kill_assigned_in(stmt.else_body)
         branch_h: Array(Array(String)) = []
         branch_a: Array(Array(String)) = []
-        if !block_leaves(stmt.then_body) {
+        if !self.block_returns(stmt.then_body) {
           branch_h.push(then_ph)
           branch_a.push(then_pa)
         }
-        if !block_leaves(stmt.else_body) {
+        if !self.block_returns(stmt.else_body) {
           branch_h.push(else_ph)
           branch_a.push(else_pa)
         }
@@ -1869,7 +1881,7 @@ pub class Checker {
       } else {
         branch_h: Array(Array(String)) = [saved_ph]
         branch_a: Array(Array(String)) = [saved_pa]
-        if !block_leaves(stmt.then_body) {
+        if !self.block_returns(stmt.then_body) {
           branch_h.push(then_ph)
           branch_a.push(then_pa)
         }
@@ -2194,6 +2206,7 @@ pub class Checker {
         if !pending_has_in(saved_h, saved_a, xh, xa) && !self.pending_has_pair(xh, xa) {
           self.pending_handles.push(xh)
           self.pending_arrays.push(xa)
+          self.pending_adds += 1
         }
       }
     }
@@ -2273,11 +2286,11 @@ pub class Checker {
       cap_kill_assigned_in(stmt.else_body)
       branch_h: Array(Array(String)) = []
       branch_a: Array(Array(String)) = []
-      if !block_leaves(stmt.then_body) {
+      if !self.block_returns(stmt.then_body) {
         branch_h.push(then_ph)
         branch_a.push(then_pa)
       }
-      if !block_leaves(stmt.else_body) {
+      if !self.block_returns(stmt.else_body) {
         branch_h.push(else_ph)
         branch_a.push(else_pa)
       }
@@ -2285,7 +2298,7 @@ pub class Checker {
     } else {
       branch_h: Array(Array(String)) = [saved_ph]
       branch_a: Array(Array(String)) = [saved_pa]
-      if !block_leaves(stmt.then_body) {
+      if !self.block_returns(stmt.then_body) {
         branch_h.push(then_ph)
         branch_a.push(then_pa)
       }
@@ -2978,8 +2991,14 @@ pub class Checker {
       check_body(guard.else_body, self.return_type, false)
       self.pending_unmask_names(else_masked)
       self.pop_scope()
-      self.pending_handles = saved_ph
-      self.pending_arrays = saved_pa
+      if self.block_returns(guard.else_body) {
+        self.pending_handles = saved_ph
+        self.pending_arrays = saved_pa
+      } else {
+        else_ph = self.pending_handles
+        else_pa = self.pending_arrays
+        finish_pending_branches(saved_ph, saved_pa, [saved_ph, else_ph], [saved_pa, else_pa])
+      }
       cap_kill_assigned_in(guard.else_body)
       if !self.has_err() && !block_leaves(guard.else_body) {
         fail(guard.loc, "the block of else ${guard.ident} must leave (return, break, continue or exit): after the guard the value is the success, so a failure cannot go on")
@@ -4364,9 +4383,9 @@ pub class Checker {
       container = check_expr(arr)
       self.ctx.carray_ok = false
       self.register_spawn_pending_expr(arr, "")
-      pending_before = self.pending_arrays.size
+      pending_before = self.pending_adds
       got = check_index_on(expr, arr, ix, container, wrap_caught)
-      if !self.has_err() && self.pending_arrays.size > pending_before {
+      if !self.has_err() && self.pending_adds > pending_before {
         self.check_pending_expr_node(expr)
         self.scan_pending_expr_mode(arr, false)
       }
@@ -4530,7 +4549,7 @@ pub class Checker {
       region_kills = self.facts.kill_cont.size
       lw_build_mark = self.facts.lam_written.size
       cap_kill_assigned_in(b.body)
-      pending_before = self.pending_arrays.size
+      pending_before = self.pending_adds
       saved_loops = self.loop_depth
       self.loop_depth = 0
       s = inline_enter(b, "Array(T).new", elem)
@@ -6204,9 +6223,9 @@ pub class Checker {
         left = check_expr(l)
       }
       self.register_spawn_pending_expr(l, "")
-      pending_before = self.pending_arrays.size
+      pending_before = self.pending_adds
       got = check_binary_right(expr, l, r, op, left)
-      if !self.has_err() && self.pending_arrays.size > pending_before {
+      if !self.has_err() && self.pending_adds > pending_before {
         self.check_pending_expr_node(expr)
         if (expr.op_form & op_swap) == 0 {
           self.scan_pending_expr_mode(l, false)
@@ -6482,10 +6501,10 @@ pub class Checker {
 
   pub fn check_call(expr: Expr, has_want: Bool, want: Ty): Ty {
     saved_args = self.args_now
-    pending_before = self.pending_arrays.size
+    pending_before = self.pending_adds
     got = check_call_named(expr, has_want, want)
     self.args_now = saved_args
-    if !self.has_err() && self.pending_arrays.size > pending_before {
+    if !self.has_err() && self.pending_adds > pending_before {
       self.check_pending_expr_node(expr)
       if expr.resolved.size == 0 && expr.receiver.is_nil() {
         scan_earlier_call_args(expr)
@@ -6628,9 +6647,9 @@ pub class Checker {
       if inner = expr.inner {
         callee = check_expr(inner)
         self.register_spawn_pending_expr(inner, "")
-        pending_before = self.pending_arrays.size
+        pending_before = self.pending_adds
         got = check_indirect_call(expr, callee)
-        if !self.has_err() && self.pending_arrays.size > pending_before {
+        if !self.has_err() && self.pending_adds > pending_before {
           self.check_pending_expr_node(expr)
           self.scan_pending_expr_mode(inner, false)
         }
@@ -7774,14 +7793,14 @@ pub class Checker {
       tn = self.ctx.recv_type
       self.register_spawn_pending_expr(recv, "")
     }
-    pending_before = self.pending_arrays.size
+    pending_before = self.pending_adds
     got = check_method_call_body(expr, recv, object, tn, mark, has_want, want)
     if !self.has_err() {
       for a in expr.args {
         self.register_spawn_pending_expr(a, "")
       }
     }
-    if !self.has_err() && self.pending_arrays.size > pending_before {
+    if !self.has_err() && self.pending_adds > pending_before {
       self.check_pending_expr_node(expr)
       self.scan_pending_expr_mode(recv, false)
       if expr.resolved.size == 0 {
@@ -8090,7 +8109,7 @@ pub class Checker {
         self.pending_handles = saved_ph.dup()
         self.pending_arrays = saved_pa.dup()
         check_switch_stmts_arm(sarm, disc)
-        if !arm_leaves(sarm.body) {
+        if !self.block_returns(sarm.body) {
           branch_h.push(self.pending_handles)
           branch_a.push(self.pending_arrays)
         }
@@ -8099,7 +8118,7 @@ pub class Checker {
         self.pending_handles = saved_ph.dup()
         self.pending_arrays = saved_pa.dup()
         check_switch_stmts(expr.else_body, "", t_void())
-        if !arm_leaves(expr.else_body) {
+        if !self.block_returns(expr.else_body) {
           branch_h.push(self.pending_handles)
           branch_a.push(self.pending_arrays)
         }
@@ -8121,6 +8140,8 @@ pub class Checker {
       if !arm_leaves(c.body) {
         branch_tys.push(bt)
         branch_locs.push(arm_value_loc(c.body, expr.loc))
+      }
+      if !self.block_returns(c.body) {
         branch_h.push(self.pending_handles)
         branch_a.push(self.pending_arrays)
       }
@@ -8132,6 +8153,8 @@ pub class Checker {
       if !arm_leaves(expr.else_body) {
         branch_tys.push(et)
         branch_locs.push(arm_value_loc(expr.else_body, expr.loc))
+      }
+      if !self.block_returns(expr.else_body) {
         branch_h.push(self.pending_handles)
         branch_a.push(self.pending_arrays)
       }
@@ -8482,6 +8505,10 @@ pub class Checker {
       fail(label.loc, "write `case nil` for the nil member")
       return false
     }
+    if t.is_void() && label.bind.size > 0 {
+      fail(label.loc, "cannot bind a Void value")
+      return false
+    }
     if !disc.includes_member(t) {
       fail(label.loc, "${t.show()} is not a member of ${disc.show()}")
       return false
@@ -8644,6 +8671,25 @@ pub class Checker {
             self.pop_scope()
             return ty
           }
+        } else if stmt.kind == st_if && (stmt.has_else || stmt.else_body.size > 0) {
+          scan_pending_if_head(stmt)
+          saved_void_ok = self.ctx.if_void_ok
+          if has_want && (want.is_void() || want.includes_void()) {
+            self.ctx.if_void_ok = true
+          }
+          got = check_if_value(stmt, has_want, want)
+          self.ctx.if_void_ok = saved_void_ok
+          ty = t_void()
+          if t = got {
+            ty = t
+          }
+          rescan_defers_exit(d0)
+          for bn in arm_binds {
+            self.pending_detach(bn)
+          }
+          self.pending_unmask_names(masked)
+          self.pop_scope()
+          return ty
         }
         check_block_stmt(stmt, self.return_type, false)
         rescan_defers_exit(d0)
@@ -9277,6 +9323,21 @@ pub class Checker {
             self.pop_scope()
             return ty
           }
+        } else if stmt.kind == st_if && (stmt.has_else || stmt.else_body.size > 0) {
+          scan_pending_if_head(stmt)
+          saved_void_ok = self.ctx.if_void_ok
+          if has_want && (want.is_void() || want.includes_void()) {
+            self.ctx.if_void_ok = true
+          }
+          got = check_if_value(stmt, has_want, want)
+          self.ctx.if_void_ok = saved_void_ok
+          ty = t_void()
+          if t = got {
+            ty = t
+          }
+          rescan_defers_exit(d0)
+          self.pop_scope()
+          return ty
         }
         check_block_stmt(stmt, self.return_type, false)
         rescan_defers_exit(d0)
@@ -9325,7 +9386,7 @@ pub class Checker {
       if a = t1, a.is_void() {
         branch_h: Array(Array(String)) = [saved_ph]
         branch_a: Array(Array(String)) = [saved_pa]
-        if !block_leaves(stmt.then_body) {
+        if !self.block_returns(stmt.then_body) {
           branch_h.push(then_ph)
           branch_a.push(then_pa)
         }
@@ -9353,11 +9414,11 @@ pub class Checker {
     else_pa = self.pending_arrays
     branch_h: Array(Array(String)) = []
     branch_a: Array(Array(String)) = []
-    if t1.is_some() {
+    if !self.block_returns(stmt.then_body) {
       branch_h.push(then_ph)
       branch_a.push(then_pa)
     }
-    if t2.is_some() {
+    if !self.block_returns(stmt.else_body) {
       branch_h.push(else_ph)
       branch_a.push(else_pa)
     }

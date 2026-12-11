@@ -2973,9 +2973,9 @@ pub fn (checker_self: Checker) pending_join(handle: String) {
 // A loop's round (a `while` or `for` body, a walk's block) that leaves a
 // spawn it started running: the next round runs beside that task, so the
 // statements before the spawn are scanned again for a change of what it
-// captured. before is the count of pending arrays when the round began.
+// captured. before is the monotonic pending_adds count when the round began.
 pub fn (checker_self: Checker) rescan_round(body: Array(Stmt), before: Int) {
-  if checker_self.has_err() || checker_self.pending_arrays.size <= before {
+  if checker_self.has_err() || checker_self.pending_adds <= before {
     return
   }
   for st in body {
@@ -2998,6 +2998,7 @@ pub fn (checker_self: Checker) restore_pending(saved_h: Array(String), saved_a: 
     if !checker_self.pending_has_pair(h, a) {
       checker_self.pending_handles.push(h)
       checker_self.pending_arrays.push(a)
+      checker_self.pending_adds += 1
     }
   }
 }
@@ -3927,6 +3928,7 @@ fn (checker_self: Checker) pre_register_spawn_expr(e: Expr) {
       if checker_self.ty_needs_share_freeze(t) {
         checker_self.pending_handles.push("")
         checker_self.pending_arrays.push(name)
+        checker_self.pending_adds += 1
       }
     }
     for arg in e.args {
@@ -4125,6 +4127,114 @@ fn shadow_list_extend(base: Array(String), extra: Array(String)): Array(String) 
   out
 }
 
+fn spawn_stmt_binds_name(st: Stmt, name: String): Bool {
+  if st.kind == st_assign {
+    if t = st.target, t.kind == ex_name, t.ident == name {
+      return true
+    }
+  }
+  false
+}
+
+fn spawn_body_shadows_exit(body: Array(Stmt), stop: Int, name: String): Bool {
+  i = 0
+  while i < stop {
+    if spawn_stmt_binds_name(body[i], name) {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+fn spawn_if_then_shadows(st: Stmt, name: String): Bool {
+  if st.bind == name {
+    return true
+  }
+  for el in st.pre {
+    if el.bind == name {
+      return true
+    }
+  }
+  false
+}
+
+fn spawn_arm_shadows(arm: SwitchCase, name: String): Bool {
+  for lb in arm.labels {
+    if lb.bind == name {
+      return true
+    }
+    for bn in lb.binds {
+      if bn == name {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn (checker_self: Checker) spawn_stmt_exits_shadowed(st: Stmt, sp: Bool, se: Bool): Bool {
+  if st.kind == st_expr {
+    if e = st.expr, ast_is_exit_call(e) {
+      if e.ty.is_some() {
+        return true
+      }
+      if e.callee == "panic" && (sp || checker_self.is_local_fn("panic")) {
+        return false
+      }
+      if e.callee == "exit" && (se || checker_self.is_local_fn("exit")) {
+        return false
+      }
+      return true
+    }
+  }
+  false
+}
+
+fn (checker_self: Checker) block_returns_shadowed(body: Array(Stmt), sp: Bool, se: Bool): Bool {
+  if body.size == 0 {
+    return false
+  }
+  sp2 = sp || spawn_body_shadows_exit(body, body.size - 1, "panic")
+  se2 = se || spawn_body_shadows_exit(body, body.size - 1, "exit")
+  last = body[body.size - 1]
+  k = last.kind
+  if k == st_return || checker_self.spawn_stmt_exits_shadowed(last, sp2, se2) {
+    return true
+  }
+  if k == st_break || k == st_continue {
+    return false
+  }
+  if k == st_hold || k == st_pin {
+    return checker_self.block_returns_shadowed(last.body, sp2, se2)
+  }
+  if k == st_if {
+    return last.else_body.size > 0 && checker_self.block_returns_shadowed(last.then_body, sp2 || spawn_if_then_shadows(last, "panic"), se2 || spawn_if_then_shadows(last, "exit")) && checker_self.block_returns_shadowed(last.else_body, sp2 || last.else_bind == "panic", se2 || last.else_bind == "exit")
+  }
+  if k == st_expr {
+    if e = last.expr, e.kind == ex_switch && e.op != tk_return && e.op != tk_if {
+      for cs in e.cases {
+        if !checker_self.block_returns_shadowed(cs.body, sp2 || spawn_arm_shadows(cs, "panic"), se2 || spawn_arm_shadows(cs, "exit")) {
+          return false
+        }
+      }
+      if e.has_else {
+        return checker_self.block_returns_shadowed(e.else_body, sp2, se2)
+      }
+      if c = e.cond, ct = c.ty {
+        return ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool()
+      }
+    }
+  }
+  false
+}
+
+// Whether a block unconditionally leaves the enclosing function (return or
+// exit/panic), excluding loop-only exits (break/continue).
+pub fn (checker_self: Checker) block_returns(body: Array(Stmt)): Bool {
+  checker_self.block_returns_shadowed(body, false, false)
+}
+
 fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: String, shadowed: Array(String)) {
   if e.kind == ex_call && e.callee == "spawn" {
     eff_handle = if shadow_list_has(shadowed, handle) { "" } else { handle }
@@ -4132,6 +4242,7 @@ fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: S
       if checker_self.ty_needs_share_freeze(e.cap_tys[i]) {
         checker_self.pending_handles.push(eff_handle)
         checker_self.pending_arrays.push(cap_name)
+        checker_self.pending_adds += 1
       }
     }
     return
@@ -4184,14 +4295,14 @@ fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: S
     }
   }
   for c in e.cases {
-    if !checker_self.block_leaves(c.body) {
+    if !checker_self.block_returns(c.body) {
       case_shadowed = shadow_list_extend(shadowed, case_label_binds(c))
       for st in c.body {
         checker_self.register_spawn_pending_scoped(st, case_shadowed)
       }
     }
   }
-  if e.else_body.size > 0 && !expr_is_else_guard(e) && !checker_self.block_leaves(e.else_body) {
+  if e.else_body.size > 0 && !expr_is_else_guard(e) && !checker_self.block_returns(e.else_body) {
     else_shadowed = if e.cases.size == 0 && e.ident.size > 0 && e.ident != "_" {
       shadow_list_extend(shadowed, [e.ident])
     } else {
@@ -4452,6 +4563,7 @@ pub fn (checker_self: Checker) check_handler_lambda(lam: Expr, method: String) {
     if checker_self.ty_needs_share_freeze(node.cap_tys[i]) {
       checker_self.pending_handles.push(handler_pending())
       checker_self.pending_arrays.push(cap_name)
+      checker_self.pending_adds += 1
     }
   }
   if lam.cap_names.size > 0 {

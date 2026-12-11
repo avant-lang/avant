@@ -889,6 +889,11 @@ pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
     if lw.failed() || !lw.open_now() {
       return
     }
+    if i == body.size - 1 && st.kind == st_if && (st.has_else || st.else_body.size > 0) {
+      lw.cov_stmt(st)
+      lw.lower_if_general(st, 1, dest, sw.ty)
+      return
+    }
     if i == body.size - 1 && st.kind == st_expr && !ast_stmt_exits(st) {
       if e = st.expr {
         v = lw.lower_expr(e)

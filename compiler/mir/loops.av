@@ -880,7 +880,10 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
       }
       return
     }
-    if (r.kind == mrk_binary || r.kind == mrk_checked) && (r.op == mop_add || r.op == mop_sub) {
+    // Exclude wrapping `&+`/`&-` (mrk_binary) on 32-bit integers so 32-bit
+    // wraparound cannot be folded in 64-bit arithmetic.
+    dst = mir_stmt_def(st)
+    if (r.kind == mrk_checked || (r.kind == mrk_binary && dst >= 0 && lp.f.locals[dst].ty == mt_i64)) && (r.op == mop_add || r.op == mop_sub) {
       if a = r.a, lv_small_const(r.b, c) {
         lv_val_at(lp, ts, b, k, a, depth + 1, out)
         if out.kind >= 1 && out.kind <= 3 {
@@ -1152,7 +1155,9 @@ fn lv_bound(lp: LvLoop, ts: MTypes, hb: MBlock, pos: Int, o: MOperand, depth: In
             return lv_bound(lp, ts, hb, k, a, depth + 1)
           }
         }
-        if (rv.kind == mrk_binary || rv.kind == mrk_checked) && (rv.op == mop_add || rv.op == mop_sub) && lv_small_const(rv.b, c) {
+        // Exclude wrapping `&+`/`&-` (mrk_binary) on 32-bit integers so 32-bit
+        // wraparound cannot be folded in 64-bit arithmetic.
+        if (rv.kind == mrk_checked || (rv.kind == mrk_binary && f.locals[n].ty == mt_i64)) && (rv.op == mop_add || rv.op == mop_sub) && lv_small_const(rv.b, c) {
           if a = rv.a {
             if rv.op == mop_add {
               lp.boff += c[0]

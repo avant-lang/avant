@@ -288,13 +288,13 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
   keys: Array(String) = []
   vals: Array(Ty) = []
   later: Array(Int) = []
+  empty_later: Array(Int) = []
   checker_self.ctx.infer_note = ""
   for i, param in params {
     if i < arg_tys.size {
-      if checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(param) {
-        // `[]` says nothing of a type parameter.
-        checker_self.ctx.infer_note = empty_array_note(i)
-        return nil
+      if checker_self.is_empty_array_ty(arg_tys[i]) {
+        empty_later.push(i)
+        continue
       }
       if param.is_union() {
         u = checker_self.unify_union(param, arg_tys[i], keys, vals)
@@ -325,6 +325,16 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
       return nil
     }
   }
+  for ei in empty_later {
+    sp = checker_self.subst_ty(params[ei], keys, vals)
+    if type.ty_has_var(sp) {
+      checker_self.ctx.infer_note = empty_lit_note(ei, arg_tys[ei])
+      return nil
+    }
+    if !checker_self.empty_fits(arg_tys[ei], sp) {
+      return nil
+    }
+  }
   out: Array(Ty) = []
   for tparam in tparams {
     got = checker_self.subst_get(keys, vals, tparam) ?? return nil
@@ -336,6 +346,18 @@ pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg
 // Why a call cannot infer a type parameter from its argument i, a `[]`.
 pub fn empty_array_note(i: Int): String {
   ": argument ${i + 1} is [], which says nothing of the element type; give it one (xs: Array(Int) = [] before the call)"
+}
+
+// Why a call cannot infer a type parameter from an empty container or
+// enum literal at argument i.
+pub fn empty_lit_note(i: Int, t: Ty): String {
+  if t.is_hash() {
+    return ": argument ${i + 1} is [:], which says nothing of the key and value types; give it one (h: Hash(String, Int) = [:] before the call)"
+  }
+  if t.is_enum() {
+    return ": argument ${i + 1} is ${t.name}, which says nothing of the enum type"
+  }
+  empty_array_note(i)
 }
 
 pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
@@ -361,14 +383,16 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
   } else {
     return nil
   }
+  empty_later: Array(Int) = []
   for i, param in params {
-    if i < arg_tys.size && checker_self.is_empty_array_ty(arg_tys[i]) && type.ty_has_var(checker_self.subst_ty(param, keys, vals)) {
-      // `[]` says nothing of a type parameter the receiver leaves open.
-      checker_self.ctx.infer_note = empty_array_note(i)
-      return nil
-    }
-    if i < arg_tys.size && !checker_self.unify_ty(param, arg_tys[i], keys, vals) {
-      return nil
+    if i < arg_tys.size {
+      if checker_self.is_empty_array_ty(arg_tys[i]) {
+        empty_later.push(i)
+        continue
+      }
+      if !checker_self.unify_ty(param, arg_tys[i], keys, vals) {
+        return nil
+      }
     }
   }
   for name in tparams {
@@ -377,6 +401,16 @@ pub fn (checker_self: Checker) infer_subst_recv(tparams: Array(String), params: 
       if e = expected, !e.is_void() && !checker_self.unify_ty(ret, e, keys, vals) {
         return nil
       }
+    }
+  }
+  for ei in empty_later {
+    sp = checker_self.subst_ty(params[ei], keys, vals)
+    if type.ty_has_var(sp) {
+      checker_self.ctx.infer_note = empty_lit_note(ei, arg_tys[ei])
+      return nil
+    }
+    if !checker_self.empty_fits(arg_tys[ei], sp) {
+      return nil
     }
   }
   out: Array(Ty) = []
@@ -1892,9 +1926,39 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
   checker_self.t_int()
 }
 
-pub fn (checker_self: Checker) method_targets_owner(sig: FuncSig, owner: String, owner_mod: String): Bool {
+// Whether a container external method's declared receiver fits object
+// (unifying any generic type parameters into keys/vals).
+pub fn (checker_self: Checker) container_recv_matches(sig: FuncSig, object: Ty, keys: Array(String), vals: Array(Ty)): Bool {
+  if recv = sig.node.receiver {
+    checker_self.resolver.set_tparams(sig.node.type_params)
+    saved_mod = checker_self.current_module
+    checker_self.current_module = sig.node.mod_name
+    pat = checker_self.resolve_in_module(recv.type)
+    checker_self.pull_resolve()
+    checker_self.current_module = saved_mod
+    checker_self.resolver.clear_tparams()
+    if checker_self.has_err() {
+      return false
+    }
+    if !sig.node.generic {
+      return pat.same_as(object)
+    }
+    return checker_self.unify_ty(pat, object, keys, vals)
+  }
+  false
+}
+
+pub fn (checker_self: Checker) method_targets_owner(sig: FuncSig, object: Ty, owner: String, owner_mod: String): Bool {
   if sig.node.owner_mod != owner_mod {
     return false
+  }
+  if container_owner(object).size > 0 {
+    if sig.owner != owner {
+      return false
+    }
+    keys: Array(String) = []
+    vals: Array(Ty) = []
+    return checker_self.container_recv_matches(sig, object, keys, vals)
   }
   if sig.owner == owner {
     return true
@@ -1907,14 +1971,14 @@ pub fn (checker_self: Checker) method_targets_owner(sig: FuncSig, owner: String,
   false
 }
 
-pub fn (checker_self: Checker) absorb_method_block(expr: Expr, owner: String, owner_mod: String) {
+pub fn (checker_self: Checker) absorb_method_block(expr: Expr, object: Ty, owner: String, owner_mod: String) {
   if expr.block.is_nil() {
     return
   }
   want_n = expr.args.size + 1
   take = false
   for sig in checker_self.methods {
-    if sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, owner, owner_mod) && sig.params.size == want_n {
+    if sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, object, owner, owner_mod) && sig.params.size == want_n {
       last = sig.params[want_n - 1]
       if last.is_fn() {
         take = true
@@ -1940,7 +2004,13 @@ pub fn (checker_self: Checker) expr_has_deferred(expr: Expr): Bool {
   false
 }
 
-pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, owner: String, owner_mod: String, keys: Array(String), vals: Array(Ty)): Bool {
+pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, object: Ty, owner: String, owner_mod: String, keys: Array(String), vals: Array(Ty)): Bool {
+  if container_owner(object).size > 0 {
+    if sig.owner != owner || sig.node.owner_mod != owner_mod {
+      return false
+    }
+    return checker_self.container_recv_matches(sig, object, keys, vals)
+  }
   if sig.owner == owner && sig.node.owner_mod == owner_mod {
     return true
   }
@@ -1967,8 +2037,8 @@ pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, owner: String, ow
   false
 }
 
-pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr)): Bool {
-  if !checker_self.method_targets_owner(sig, owner, owner_mod) {
+pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr)): Bool {
+  if !checker_self.method_targets_owner(sig, object, owner, owner_mod) {
     return false
   }
   if !checker_self.deferred_slots_are_fn(sig, deferred) {
@@ -1979,7 +2049,7 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, owner: String, o
   }
   keys: Array(String) = []
   vals: Array(Ty) = []
-  if !checker_self.seed_method_subst(sig, owner, owner_mod, keys, vals) {
+  if !checker_self.seed_method_subst(sig, object, owner, owner_mod, keys, vals) {
     return false
   }
   for i, d in deferred {
@@ -2007,26 +2077,26 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, owner: String, o
   true
 }
 
-pub fn (checker_self: Checker) collect_method_deferred(expr: Expr, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty)): Array(FuncSig) {
+pub fn (checker_self: Checker) collect_method_deferred(expr: Expr, object: Ty, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty)): Array(FuncSig) {
   cands: Array(FuncSig) = []
   for sig in checker_self.methods {
     if sig.node.type_method {
       continue
     }
-    if sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_deferred_ok(sig, owner, owner_mod, deferred, ctypes, expr.args) {
+    if sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_deferred_ok(sig, object, owner, owner_mod, deferred, ctypes, expr.args) {
       cands.push(sig)
     }
   }
   cands
 }
 
-pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSig, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty), expected: Ty?, shown: String): Ty {
+pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSig, object: Ty, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty), expected: Ty?, shown: String): Ty {
   sig = chosen
   keys: Array(String) = []
   vals: Array(Ty) = []
   // The candidate passed these same steps in method_deferred_ok; they
   // are taken again for the substitution they build.
-  _ = checker_self.seed_method_subst(sig, owner, owner_mod, keys, vals)
+  _ = checker_self.seed_method_subst(sig, object, owner, owner_mod, keys, vals)
   for i, d in deferred {
     if d == 0 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
@@ -2147,7 +2217,7 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     checker_self.fail(expr.loc, "${label}.${expr.callee} is a field, not a method")
     return field_ty
   }
-  checker_self.absorb_method_block(expr, owner, object.mod_name)
+  checker_self.absorb_method_block(expr, object, owner, object.mod_name)
   if checker_self.expr_has_deferred(expr) {
     deferred: Array(Int) = []
     ctypes: Array(Ty) = []
@@ -2163,14 +2233,14 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     if checker_self.has_err() {
       return checker_self.t_int()
     }
-    cands = checker_self.collect_method_deferred(expr, owner, object.mod_name, deferred, ctypes)
+    cands = checker_self.collect_method_deferred(expr, object, owner, object.mod_name, deferred, ctypes)
     cands = checker_self.prefer_array_literals(cands, ctypes)
     if cands.size > 1 {
       checker_self.fail_ambiguous_method(expr.loc, "${shown}.${expr.callee}", cands)
       return checker_self.t_int()
     }
     if cands.size == 1 {
-      return checker_self.finish_method_deferred(expr, cands[0], owner, object.mod_name, deferred, ctypes, expected, shown)
+      return checker_self.finish_method_deferred(expr, cands[0], object, owner, object.mod_name, deferred, ctypes, expected, shown)
     }
   }
   arg_tys: Array(Ty) = []

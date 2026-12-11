@@ -3122,11 +3122,27 @@ pub fn (checker_self: Checker) guarded_method_of(ms: FuncSig, t: Ty): Bool {
   if ms.node.generic || ms.node.type_method {
     return false
   }
-  owner = if container_owner(t).size > 0 { container_owner(t) } else { checker_self.method_owner_name(t) }
+  cowner = container_owner(t)
+  owner = if cowner.size > 0 { cowner } else { checker_self.method_owner_name(t) }
   if ms.owner != owner {
     return false
   }
-  t.mod_name.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == t.mod_name
+  if !(t.mod_name.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == t.mod_name) {
+    return false
+  }
+  if cowner.size > 0 {
+    if recv = ms.node.receiver {
+      saved_mod = checker_self.current_module
+      checker_self.current_module = ms.node.mod_name
+      pat = checker_self.resolve_in_module(recv.type)
+      checker_self.pull_resolve()
+      checker_self.current_module = saved_mod
+      if !pat.same_as(t) {
+        return false
+      }
+    }
+  }
+  true
 }
 
 pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {

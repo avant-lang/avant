@@ -520,6 +520,18 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
     avant_trap_array_size(elem_size);
   }
   int32_t ncap = a->cap ? a->cap : 4;
+  if (!a->cap && __builtin_expect(elem_size > UINT32_MAX / 4u, 0)) {
+    uint64_t max_n = avant_array_max(elem_size);
+    if ((uint64_t)min_cap > max_n) {
+      avant_trap_array_size(elem_size);
+    }
+    if ((uint64_t)ncap > max_n) {
+      ncap = (int32_t)max_n;
+    }
+    if (ncap < min_cap) {
+      ncap = (int32_t)min_cap;
+    }
+  }
   while (ncap < min_cap) {
     /* Past 2^30 elements a doubling leaves int32_t (one-byte elements,
      * whose room is still under ARRAY_GROW_FAST_BYTES there). */

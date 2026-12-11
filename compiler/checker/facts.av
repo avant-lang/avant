@@ -2308,6 +2308,10 @@ fn opaque_safe_builtin(name: String): Bool {
   name == "assert" || name == "panic" || name == "exit" || name == "min" || name == "max" || name == "abs"
 }
 
+fn opaque_takes_block_builtin(name: String): Bool {
+  name == "each" || name == "any" || name == "all" || name == "sort" || name == "sorted" || name == "parallel" || name == "find" || name == "index_of" || name == "min_by" || name == "max_by" || name == "delete_if" || name == "map" || name == "select" || name == "reject" || name == "reduce" || name == "flat_map" || name == "sort_by" || name == "with" || name == "try_with"
+}
+
 fn opaque_is_hook(name: String): Bool {
   name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=" || name == "hash" || name == "compare" || name == "to_s" || name == "next" || name == "equals"
 }
@@ -2834,10 +2838,30 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         if e.callee == "collect" && (r.kind == ex_name || r.kind == ex_field) && r.ident == "gc" {
           return true
         }
-        if (e.callee == "sort_by" && e.block.is_nil()) || e.callee == "shuffle" || e.callee == "shuffled" {
+        if (e.callee == "sort_by" && e.block.is_nil() && e.args.size == 0) || e.callee == "shuffle" || e.callee == "shuffled" {
           return true
         }
+        if e.block.is_nil() && opaque_takes_block_builtin(e.callee) && e.args.size > 0 {
+          la = e.args[e.args.size - 1]
+          if la.kind == ex_lambda {
+            if bl = la.block, checker_self.opaque_scan_stmts(bl.body, owner, params, locals, visiting, saw_unchecked) {
+              return true
+            }
+          } else {
+            return true
+          }
+        }
         if e.callee == "new" {
+          if e.block.is_nil() && e.args.size >= 2 {
+            a1 = e.args[1]
+            if a1.kind == ex_lambda {
+              if bl = a1.block, checker_self.opaque_scan_stmts(bl.body, owner, params, locals, visiting, saw_unchecked) {
+                return true
+              }
+            } else if r.kind == ex_name && r.ident == "Array" {
+              return true
+            }
+          }
           cname = ""
           if r.kind == ex_name || r.kind == ex_field {
             cname = r.ident

@@ -537,7 +537,7 @@ pub fn const_flat_expr(e: Expr, stmts: Array(Stmt), exprs: Array(Expr)) {
     const_flat(cs.body, stmts, exprs)
   }
   const_flat(e.else_body, stmts, exprs)
-  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr, e.splice] {
     if y = x {
       const_flat_expr(y, stmts, exprs)
     }
@@ -1233,7 +1233,7 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
     }
     return
   }
-  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr, e.splice] {
     if y = x {
       checker_self.startup_const_stores_expr(y, in_init, self_name, owner_ty, cls, owners, rw, esc)
     }
@@ -1275,7 +1275,7 @@ fn const_collect_implicit_methods(t: Ty, all: Array(Function), callees: Array(St
   }
   if t.is_class() || t.is_struct() || t.is_enum() || t.is_adt() {
     for g2 in all {
-      if (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+      if (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare" || g2.name == "<" || g2.name == "to_s" || g2.name == "__avant_error_text") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
         callees.push(g2.emit_name)
       }
     }
@@ -1358,15 +1358,28 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
               const_collect_implicit_methods(lt, all, callees, mseen)
             }
           } else if e.kind == ex_call && e.resolved.size == 0 {
-            if rec = e.receiver, rt = rec.ty, rt.is_hash() || rt.is_set() || rt.is_array() {
+            if rec = e.receiver, rt = rec.ty {
               const_collect_implicit_methods(rt, all, callees, mseen)
             }
             if et = e.ty, et.is_set() {
               const_collect_implicit_methods(et, all, callees, mseen)
             }
+          } else if e.kind == ex_field && e.method_call && e.resolved.size == 0 {
+            if obj = e.object, ot = obj.ty {
+              const_collect_implicit_methods(ot, all, callees, mseen)
+            }
+          } else if e.kind == ex_interp {
+            for part in e.parts {
+              if pe = part.expr, pt = pe.ty {
+                const_collect_implicit_methods(pt, all, callees, mseen)
+              }
+            }
           } else if e.kind == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
             if l = e.left, lt = l.ty {
               const_collect_implicit_methods(lt, all, callees, mseen)
+            }
+            if r = e.right, rt = r.ty {
+              const_collect_implicit_methods(rt, all, callees, mseen)
             }
           }
           if e.kind == ex_call && e.callee == "new" {

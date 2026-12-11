@@ -2144,6 +2144,7 @@ void *avant_sys_list(const char *path) {
 
 static pthread_mutex_t g_tmp_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_tmp_dir[TMP_PATH_MAX];
+/* 0 = uninit, 1 = ready, 2 = finishing */
 static int g_tmp_ready;
 static int g_tmp_keep;
 static int g_tmp_nested;
@@ -2289,13 +2290,15 @@ static void tmp_say_kept(void) {
 }
 
 static void tmp_finish(void) {
-  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE)) {
+  if (__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) != 1) {
     return;
   }
   if (getpid() != __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE)) {
     return;
   }
-  if (!__atomic_exchange_n(&g_tmp_ready, 0, __ATOMIC_ACQ_REL)) {
+  int expected = 1;
+  if (!__atomic_compare_exchange_n(&g_tmp_ready, &expected, 2, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     return;
   }
   if (__atomic_load_n(&g_tmp_keep, __ATOMIC_ACQUIRE)) {
@@ -2791,9 +2794,13 @@ char *avant_tmp_dir(void) {
   char path[TMP_PATH_MAX];
   size_t len;
   pthread_mutex_lock(&g_tmp_lock);
-  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE) != getpid()) {
+  int st = __atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE);
+  pid_t own = __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE);
+  if (st == 0 || own != getpid()) {
     tmp_create();
+  } else if (st == 2) {
+    pthread_mutex_unlock(&g_tmp_lock);
+    return dup_bytes("", 0);
   }
   len = strlen(g_tmp_dir);
   memcpy(path, g_tmp_dir, len + 1);
@@ -2806,9 +2813,13 @@ char *avant_tmp_dir(void) {
 char *avant_tmp_new_dir(void) {
   char path[TMP_PATH_MAX + 32];
   pthread_mutex_lock(&g_tmp_lock);
-  if (!__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE) != getpid()) {
+  int st = __atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE);
+  pid_t own = __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE);
+  if (st == 0 || own != getpid()) {
     tmp_create();
+  } else if (st == 2) {
+    pthread_mutex_unlock(&g_tmp_lock);
+    return dup_bytes("", 0);
   }
   for (;;) {
     g_tmp_seq++;

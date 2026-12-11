@@ -979,10 +979,16 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       ret = got_ret
     }
     // A `Void | E` result: the end of the body is the success when it
-    // does not already end in an expression of type `Void | E` or `E`.
+    // does not already end in an expression of type `Void | E` or `E`
+    // (or a tail `if`/`else` that produces the result).
     if ret.is_union() && ret.includes_void() && checker_self.fallthrough(b.body) {
-      if b.body.size == 0 || b.body[b.body.size - 1].kind != st_expr {
+      if b.body.size == 0 {
         b.body.push(stmt_expr(b.loc, Expr.new(ex_void, b.loc)))
+      } else {
+        last = b.body[b.body.size - 1]
+        if last.kind != st_expr && !(last.kind == st_if && (last.has_else || last.else_body.size > 0)) {
+          b.body.push(stmt_expr(b.loc, Expr.new(ex_void, b.loc)))
+        }
       }
     }
     if !ret.is_void() && !ret.is_var() && b.body.size == 0 {
@@ -2081,7 +2087,7 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
   region_kills = checker_self.facts.kill_cont.size
   lw_mark = checker_self.facts.lam_written.size
   checker_self.cap_kill_assigned_in(b.body)
-  pending_before = checker_self.pending_arrays.size
+  pending_before = checker_self.pending_adds
   if b.paren {
     s = checker_self.inline_enter(b, what, checker_self.t_void())
     checker_self.check_body(b.body, checker_self.t_void(), false)
@@ -2109,7 +2115,7 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
   region_kills = checker_self.facts.kill_cont.size
   lw_mark = checker_self.facts.lam_written.size
   checker_self.cap_kill_assigned_in(b.body)
-  pending_before = checker_self.pending_arrays.size
+  pending_before = checker_self.pending_adds
   bt = checker_self.t_void()
   use_want = !res.is_var() && !res.is_bool()
   if b.paren {
