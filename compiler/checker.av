@@ -3573,7 +3573,7 @@ pub class Checker {
     if ty.is_clayout() {
       return ty.show()
     }
-    if ty.is_array() {
+    if ty.is_array() || ty.is_join() {
       if e = ty.inner {
         return clayout_value_name(e)
       }
@@ -4170,6 +4170,18 @@ pub class Checker {
     if !forced {
       elem_ty = check_expr(expr.elems[0])
       self.register_spawn_pending_expr(expr.elems[0], "")
+      if elem_ty.is_void() {
+        fail(expr.elems[0].loc, "Void is not a value; use Ptr(Void) or omit a return type")
+        return t_int()
+      }
+      if elem_ty.is_opaque() {
+        fail(expr.elems[0].loc, "${elem_ty.show()} is opaque; use Ptr(${elem_ty.show()})")
+        return t_int()
+      }
+      if elem_ty.is_clayout() {
+        fail(expr.elems[0].loc, "${elem_ty.show()} is a C layout; use Ptr(${elem_ty.show()})")
+        return t_int()
+      }
       if elem_ty.is_hasher() {
         fail(expr.elems[0].loc, hasher_held_text("an Array"))
         return t_int()
@@ -8096,6 +8108,18 @@ pub class Checker {
       self.try_in = saved_try
       self.loop_depth = saved_loops
       self.in_task -= 1
+      if !self.has_err() {
+        if result.is_opaque() {
+          fail(b.loc, "${result.show()} is opaque; use Ptr(${result.show()})")
+          result = t_int()
+        } else if result.is_clayout() {
+          fail(b.loc, "${result.show()} is a C layout; use Ptr(${result.show()})")
+          result = t_int()
+        } else if result.is_hasher() {
+          fail(b.loc, hasher_held_text("a JoinHandle"))
+          result = t_int()
+        }
+      }
       if fails.size > 0 && !self.has_err() {
         // A `?` in the block: the join gives the value or the failure.
         parts: Array(Ty) = []
@@ -8607,6 +8631,18 @@ pub class Checker {
     }
     if has_nil {
       if o2 = other {
+        if o2.is_void() {
+          fail(loc, "Void is not a value; use Ptr(Void) or omit a return type")
+          return t_int()
+        }
+        if o2.is_opaque() {
+          fail(loc, "${o2.show()} is opaque; use Ptr(${o2.show()})")
+          return t_int()
+        }
+        if o2.is_clayout() {
+          fail(loc, "${o2.show()} is a C layout; use Ptr(${o2.show()})")
+          return t_int()
+        }
         if o2.is_hasher() {
           fail(loc, hasher_held_text("an optional"))
           return t_int()

@@ -219,7 +219,7 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
     return nil
   }
   if e.kind == ex_name {
-    if e.type_args.size > 0 || e.ident == "self" {
+    if e.type_args.size > 0 || e.args.size > 0 || e.mod_name.size > 0 || e.ident == "self" {
       return nil
     }
     if got = checker_self.lookup(e.ident) {
@@ -234,7 +234,7 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
     return checker_self.find_const(e.ident, checker_self.current_module, e.loc)
   }
   if e.kind == ex_field {
-    if obj = e.object, obj.kind == ex_name && obj.type_args.size == 0 {
+    if obj = e.object, obj.kind == ex_name && obj.type_args.size == 0 && obj.args.size == 0 && obj.mod_name.size == 0 {
       if got2 = checker_self.lookup(obj.ident) {
         return nil
       }
@@ -346,8 +346,10 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
   if k == ex_name || k == ex_field {
     found: ConstVal? = nil
     if k == ex_name {
-      found = checker_self.find_const(e.ident, m, e.loc)
-    } else if obj = e.object, obj.kind == ex_name {
+      if e.type_args.size == 0 && e.args.size == 0 && e.mod_name.size == 0 {
+        found = checker_self.find_const(e.ident, m, e.loc)
+      }
+    } else if obj = e.object, obj.kind == ex_name && obj.type_args.size == 0 && obj.args.size == 0 && obj.mod_name.size == 0 {
       found = checker_self.find_qualified_const(obj.ident, e.ident, m)
       if _ = found {
       } else if hidden = checker_self.const_at(obj.ident, e.ident) {

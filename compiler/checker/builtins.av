@@ -899,12 +899,31 @@ pub fn (checker_self: Checker) check_parallel(expr: Expr, array: Ty): Ty {
     fails = checker_self.spawn_fails
     checker_self.spawn_fails = saved_fails
     checker_self.try_in = saved_try
+    if !checker_self.has_err() {
+      if result.is_void() {
+        checker_self.fail(b.loc, "parallel block must return a value")
+        result = checker_self.t_int()
+      } else if result.is_opaque() {
+        checker_self.fail(b.loc, "${result.show()} is opaque; use Ptr(${result.show()})")
+        result = checker_self.t_int()
+      } else if result.is_clayout() {
+        checker_self.fail(b.loc, "${result.show()} is a C layout; use Ptr(${result.show()})")
+        result = checker_self.t_int()
+      } else if result.is_hasher() {
+        checker_self.fail(b.loc, hasher_held_text("an Array"))
+        result = checker_self.t_int()
+      }
+    }
     if fails.size > 0 && !checker_self.has_err() {
       // A `?` in the body: that element is the failure.
       parts: Array(Ty) = []
       parts.push(result)
       parts.concat(fails)
       result = ty_union_build(parts)
+    }
+    if !checker_self.has_err() && result.is_nil() {
+      checker_self.fail(b.loc, "parallel block cannot return Nil; add an explicit return type such as : T?")
+      result = checker_self.t_int()
     }
     if !checker_self.has_err() && ty_holds_ptr(result) && !checker_self.ptrs_cross_here(result) {
       checker_self.fail(b.loc, "a .parallel block's value cannot be a ${result.show()}: a Ptr is C memory, and it crosses to another task only in the module whose lib block declares its C type")

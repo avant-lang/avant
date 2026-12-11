@@ -532,6 +532,22 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     }
     acc_ty = checker_self.check_expr(expr.args[0])
     checker_self.register_spawn_pending_expr(expr.args[0], "")
+    if acc_ty.is_void() {
+      checker_self.fail(expr.args[0].loc, "Void is not a value; use Ptr(Void) or omit a return type")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_opaque() {
+      checker_self.fail(expr.args[0].loc, "${acc_ty.show()} is opaque; use Ptr(${acc_ty.show()})")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_clayout() {
+      checker_self.fail(expr.args[0].loc, "${acc_ty.show()} is a C layout; use Ptr(${acc_ty.show()})")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_hasher() {
+      checker_self.fail(expr.args[0].loc, hasher_held_text("a reduce accumulator"))
+      return checker_self.t_int()
+    }
     b = Block.new(expr.loc)
     if bl = expr.block {
       b = bl
@@ -635,6 +651,14 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     }
     if bt.is_nil() {
       checker_self.fail(b.loc, "map block cannot return Nil; add an explicit return type such as : T?")
+      return res
+    }
+    if bt.is_opaque() {
+      checker_self.fail(b.loc, "${bt.show()} is opaque; use Ptr(${bt.show()})")
+      return res
+    }
+    if bt.is_clayout() {
+      checker_self.fail(b.loc, "${bt.show()} is a C layout; use Ptr(${bt.show()})")
       return res
     }
     if bt.is_hasher() {

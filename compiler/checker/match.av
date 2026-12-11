@@ -843,6 +843,21 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
   if t = inst.return_type {
     ret = checker_self.resolver.resolve(t)
     checker_self.pull_resolve()
+    if ret.is_opaque() {
+      checker_self.fail(loc, "${ret.show()} is opaque; use Ptr(${ret.show()})")
+      checker_self.resolver.scope_mod = saved_scope
+      return nil
+    }
+    if ret.is_clayout() {
+      checker_self.fail(loc, "${ret.show()} is a C layout; use Ptr(${ret.show()})")
+      checker_self.resolver.scope_mod = saved_scope
+      return nil
+    }
+    if ret.is_hasher() {
+      checker_self.fail(loc, hasher_held_text("a function's result"))
+      checker_self.resolver.scope_mod = saved_scope
+      return nil
+    }
   }
   checker_self.resolver.scope_mod = saved_scope
   checker_self.program.functions.push(inst)
@@ -942,6 +957,16 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   if t = inst.return_type {
     ret = checker_self.resolver.resolve(t)
     checker_self.pull_resolve()
+    if ret.is_opaque() {
+      checker_self.fail(loc, "${ret.show()} is opaque; use Ptr(${ret.show()})")
+      checker_self.resolver.scope_mod = saved_scope
+      return nil
+    }
+    if ret.is_clayout() {
+      checker_self.fail(loc, "${ret.show()} is a C layout; use Ptr(${ret.show()})")
+      checker_self.resolver.scope_mod = saved_scope
+      return nil
+    }
     if ret.is_hasher() {
       checker_self.fail(loc, hasher_held_text("a function's result"))
       checker_self.resolver.scope_mod = saved_scope

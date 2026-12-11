@@ -49,7 +49,7 @@ import receiver_writes
 // fold reports what is wrong): its own or the pub one of a module it
 // imports; `module.name`.
 pub fn (checker_self: Checker) const_quiet(e: Expr, m: String): ConstVal? {
-  if e.kind == ex_name && e.type_args.size == 0 {
+  if e.kind == ex_name && e.type_args.size == 0 && e.args.size == 0 && e.mod_name.size == 0 {
     if cv = checker_self.const_at(m, e.ident) {
       return cv
     }
@@ -65,7 +65,7 @@ pub fn (checker_self: Checker) const_quiet(e: Expr, m: String): ConstVal? {
     return nil
   }
   if e.kind == ex_field {
-    if obj = e.object, obj.kind == ex_name {
+    if obj = e.object, obj.kind == ex_name && obj.type_args.size == 0 && obj.args.size == 0 && obj.mod_name.size == 0 {
       return checker_self.const_at(obj.ident, e.ident)
     }
   }
@@ -246,6 +246,9 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
   if t.is_buf() {
     return "a Buf (${path}), which changes in place: use Bytes"
   }
+  // Source of truth: const declarations cannot hold C values including T[N]
+  // inline arrays (relied on by mir_const_holds_array / mir_const_holds_hash
+  // in compiler/mir/lower_const.av).
   if t.is_ptr() || t.is_clayout() || t.is_carray() || t.is_opaque() {
     return "a C value (${path}: ${t.show()}), which C code may change"
   }

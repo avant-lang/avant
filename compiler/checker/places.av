@@ -134,8 +134,20 @@ fn shadow_rename_expr(e: Expr, map: Hash(String, String)) {
     return
   }
   if e.kind == ex_name {
-    if fresh = map.get(e.ident) {
+    if e.mod_name.size > 0 {
+      dot = 0
+      while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+        dot += 1
+      }
+      head = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+      if fresh = map.get(head) {
+        e.mod_name = if dot < e.mod_name.size { "${fresh}${e.mod_name[dot..]}" } else { fresh }
+      }
+    } else if fresh = map.get(e.ident) {
       e.ident = fresh
+    }
+    for a in e.args {
+      shadow_rename_expr(a, map)
     }
     return
   }

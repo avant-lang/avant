@@ -554,6 +554,20 @@ pub fn (checker_self: Checker) check_fn_arg(arg: Expr, want: Ty): Ty {
   checker_self.check_expr_as(arg, want)
 }
 
+pub fn (checker_self: Checker) fn_ref_check_hasher(sig: FuncSig, loc: Location): Bool {
+  for p in sig.params {
+    if p.is_hasher() {
+      checker_self.fail(loc, hasher_held_text("a function type"))
+      return true
+    }
+  }
+  if sig.ret.is_hasher() {
+    checker_self.fail(loc, hasher_held_text("a function type"))
+    return true
+  }
+  false
+}
+
 pub fn (checker_self: Checker) check_fn_ref(expr: Expr, want: Ty): Ty {
   cands: Array(FuncSig) = []
   others: Array(FuncSig) = []
@@ -574,6 +588,9 @@ pub fn (checker_self: Checker) check_fn_ref(expr: Expr, want: Ty): Ty {
   }
   if cands.size == 1 {
     chosen = cands[0]
+    if checker_self.fn_ref_check_hasher(chosen, expr.loc) {
+      return checker_self.t_int()
+    }
     expr.fn_ref = true
     expr.resolved = chosen.node.emit_name
     chosen.node.as_value = true
@@ -623,6 +640,9 @@ pub fn (checker_self: Checker) check_fn_ref_bare(expr: Expr): Ty? {
   }
   if cands.size == 1 {
     chosen = cands[0]
+    if checker_self.fn_ref_check_hasher(chosen, expr.loc) {
+      return checker_self.t_int()
+    }
     expr.fn_ref = true
     expr.resolved = chosen.node.emit_name
     chosen.node.as_value = true
@@ -674,6 +694,9 @@ pub fn (checker_self: Checker) check_qualified_fn_value(expr: Expr, mod: String,
   }
   if cands.size == 1 {
     chosen = cands[0]
+    if checker_self.fn_ref_check_hasher(chosen, expr.loc) {
+      return checker_self.t_int()
+    }
     expr.kind = ex_name
     expr.object = nil
     expr.fn_ref = true

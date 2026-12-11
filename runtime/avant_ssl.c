@@ -386,6 +386,7 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     return -1;
   }
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
   if (!insecure) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     if (ca_file && ca_file[0]) {
@@ -470,6 +471,7 @@ void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, co
     return NULL;
   }
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
   if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
     set_err_openssl("failed to load certificate");
     SSL_CTX_free(ctx);

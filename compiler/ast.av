@@ -1361,13 +1361,54 @@ pub fn arg_frame_name(frame: UInt64, j: Int): String {
 // named at its first use, so the caller can tell which were used.
 pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
   if e.kind == ex_name {
+    ai = 0
+    while ai < e.args.size {
+      e.args[ai] = rewrite_expr_names(e.args[ai], from, to)
+      ai += 1
+    }
+    if e.mod_name.size > 0 {
+      dot = 0
+      while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+        dot += 1
+      }
+      head = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+      for j, name in from {
+        if head == name {
+          t = to[j]
+          if t.ident.size == 0 {
+            t.ident = arg_frame_name(t.int_bits, t.op)
+          }
+          // arg_frame_name contains '.', which type_app_as_call would split if
+          // stored in mod_name. A parameter name shadows any module, so turn
+          // the receiver chain into an explicit ex_call.
+          path = Expr.new(ex_name, t.loc)
+          path.ident = t.ident
+          if dot < e.mod_name.size {
+            for seg in e.mod_name[dot + 1..].split(".") {
+              fa = Expr.new(ex_field, e.loc)
+              fa.object = path
+              fa.ident = seg
+              path = fa
+            }
+          }
+          call = Expr.new(ex_call, e.loc)
+          call.callee = e.ident
+          call.receiver = path
+          call.args.concat(e.args)
+          call.field_names.concat(e.field_names)
+          return call
+        }
+      }
+      return e
+    }
     for i, name in from {
       if e.ident == name {
         t = to[i]
         if t.ident.size == 0 {
           t.ident = arg_frame_name(t.int_bits, t.op)
         }
-        c = Expr.new(ex_name, t.loc)
+        c = clone_expr(e)
+        c.loc = t.loc
         c.ident = t.ident
         return c
       }

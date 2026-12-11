@@ -78,11 +78,11 @@ fn main: Int {
   t.test("clayout-ptr-void-spawn-and-parallel-refusal", () {
     p_spawn = "${dir}/clayout_ptr_spawn.av"
     _ = fs.write(p_spawn, "lib C {\n  struct PtrBox {\n    p: Ptr(Void)\n  }\n  fun make_box: Ptr(PtrBox)\n}\n\nfn main {\n  h = spawn {\n    C.make_box()[0]\n  }\n  _ = h.join()\n}\n")
-    t.rejects(p_spawn, "a Ptr is C memory")
+    t.rejects(p_spawn, "is a C layout")
 
     p_par = "${dir}/clayout_ptr_parallel.av"
     _ = fs.write(p_par, "lib C {\n  struct PtrBox {\n    p: Ptr(Void)\n  }\n  fun make_box: Ptr(PtrBox)\n}\n\nfn main {\n  _ = [1, 2].parallel((i) {\n    _ = i\n    C.make_box()[0]\n  })\n}\n")
-    t.rejects(p_par, "a Ptr is C memory")
+    t.rejects(p_par, "is a C layout")
     nil
   })
 

@@ -366,6 +366,27 @@ pub class Expander {
     if k == ex_splice {
       return splice_to_expr(e)
     }
+    if k == ex_name {
+      if e.args.size == 0 && e.type_args.size == 0 {
+        return e
+      }
+      out = clone_expr(e)
+      is_type = e.ident.size > 0 && e.ident[0] >= 65 && e.ident[0] <= 90
+      if is_type {
+        ta: Array(TypeName) = []
+        for targ in e.type_args {
+          ta.push(fill_type_name(targ))
+        }
+        out.type_args = ta
+      } else {
+        args: Array(Expr) = []
+        for arg in e.args {
+          args.push(fill_expr(arg))
+        }
+        out.args = args
+      }
+      return out
+    }
     if k == ex_call {
       if sp = e.splice {
         e.callee = splice_to_ident(sp)
@@ -831,6 +852,12 @@ pub class Expander {
 
   pub fn collect_introduced_expr(e: Expr, into: Array(String)) {
     k = e.kind
+    if k == ex_name {
+      for arg in e.args {
+        collect_introduced_expr(arg, into)
+      }
+      return
+    }
     if k == ex_call {
       if inner = e.inner {
         collect_introduced_expr(inner, into)
@@ -1058,14 +1085,37 @@ pub class Expander {
   pub fn rename_expr(e: Expr, map: Hash(String, String)): Expr {
     k = e.kind
     if k == ex_name {
-      if mapped = map.get(e.ident) {
-        n = Expr.new(ex_name, e.loc)
-        n.ident = mapped
-        n.implicit_field = e.implicit_field
-        n.bare_name = e.bare_name
-        return n
+      new_ident = e.ident
+      new_mod = e.mod_name
+      changed = false
+      if e.mod_name.size > 0 {
+        dot = 0
+        while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+          dot += 1
+        }
+        head = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+        if mapped = map.get(head) {
+          new_mod = if dot < e.mod_name.size { "${mapped}${e.mod_name[dot..]}" } else { mapped }
+          changed = true
+        }
+      } else if mapped = map.get(e.ident) {
+        new_ident = mapped
+        changed = true
       }
-      return e
+      if !changed && e.args.size == 0 {
+        return e
+      }
+      out = clone_expr(e)
+      out.ident = new_ident
+      out.mod_name = new_mod
+      if e.args.size > 0 {
+        args: Array(Expr) = []
+        for arg in e.args {
+          args.push(rename_expr(arg, map))
+        }
+        out.args = args
+      }
+      return out
     }
     if k == ex_call {
       out = clone_expr(e)
