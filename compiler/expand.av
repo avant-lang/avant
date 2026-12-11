@@ -264,15 +264,21 @@ pub class Expander {
     k = s.kind
     if k == st_expr {
       if e = s.expr {
-        return stmt_expr(s.loc, fill_expr(e))
+        out = stmt_expr(s.loc, fill_expr(e))
+        out.lead = s.lead
+        out.synthetic = s.synthetic
+        return out
       }
       return s
     }
     if k == st_return {
-      if e = s.expr {
-        return stmt_return_val(s.loc, fill_expr(e))
+      out = if e = s.expr {
+        stmt_return_val(s.loc, fill_expr(e))
+      } else {
+        stmt_return_void(s.loc)
       }
-      return stmt_return_void(s.loc)
+      out.synthetic = s.synthetic
+      return out
     }
     if k == st_if {
       out = Stmt.new(st_if, s.loc)
@@ -280,6 +286,8 @@ pub class Expander {
       out.else_bind = s.else_bind
       out.loop_head = s.loop_head
       out.opt_chain = s.opt_chain
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if c = s.cond {
         out.cond = fill_expr(c)
       }
@@ -298,6 +306,8 @@ pub class Expander {
       out = Stmt.new(st_while, s.loc)
       out.for_kind = s.for_kind
       out.latch = s.latch
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if c = s.cond {
         out.cond = fill_expr(c)
       }
@@ -315,6 +325,8 @@ pub class Expander {
     }
     if k == st_release {
       out = Stmt.new(st_release, s.loc)
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = fill_expr(e)
       }
@@ -323,6 +335,8 @@ pub class Expander {
     if k == st_pin || k == st_hold || k == st_defer {
       out = Stmt.new(k, s.loc)
       out.defer_expr = s.defer_expr
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = fill_expr(e)
       }
@@ -336,6 +350,8 @@ pub class Expander {
       out.op = s.op
       out.for_kind = s.for_kind
       out.step = s.step
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if t = s.target {
         out.target = fill_expr(t)
       }
@@ -348,7 +364,9 @@ pub class Expander {
       return out
     }
     if k == st_quote {
-      return stmt_quote(s.loc, fill_stmt_list(s.body))
+      out = stmt_quote(s.loc, fill_stmt_list(s.body))
+      out.synthetic = s.synthetic
+      return out
     }
     s
   }
@@ -1209,15 +1227,21 @@ pub class Expander {
     k = s.kind
     if k == st_expr {
       if e = s.expr {
-        return stmt_expr(s.loc, rename_expr(e, map))
+        out = stmt_expr(s.loc, rename_expr(e, map))
+        out.lead = s.lead
+        out.synthetic = s.synthetic
+        return out
       }
       return s
     }
     if k == st_return {
-      if e = s.expr {
-        return stmt_return_val(s.loc, rename_expr(e, map))
+      out = if e = s.expr {
+        stmt_return_val(s.loc, rename_expr(e, map))
+      } else {
+        stmt_return_void(s.loc)
       }
-      return stmt_return_void(s.loc)
+      out.synthetic = s.synthetic
+      return out
     }
     if k == st_if {
       out = Stmt.new(st_if, s.loc)
@@ -1228,6 +1252,8 @@ pub class Expander {
       out.else_bind = s.else_bind
       out.loop_head = s.loop_head
       out.opt_chain = s.opt_chain
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if mapped2 = map.get(s.else_bind) {
         out.else_bind = mapped2
       }
@@ -1243,6 +1269,8 @@ pub class Expander {
       out = Stmt.new(st_while, s.loc)
       out.for_kind = s.for_kind
       out.latch = s.latch
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if c = s.cond {
         out.cond = rename_expr(c, map)
       }
@@ -1259,6 +1287,8 @@ pub class Expander {
       out.op = s.op
       out.for_kind = s.for_kind
       out.step = s.step
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       out.declared = s.declared
       if t = s.target {
         out.target = rename_expr(t, map)
@@ -1269,10 +1299,14 @@ pub class Expander {
       return out
     }
     if k == st_quote {
-      return stmt_quote(s.loc, rename_stmt_list(s.body, map))
+      out = stmt_quote(s.loc, rename_stmt_list(s.body, map))
+      out.synthetic = s.synthetic
+      return out
     }
     if k == st_release {
       out = Stmt.new(st_release, s.loc)
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = rename_expr(e, map)
       }
@@ -1283,6 +1317,8 @@ pub class Expander {
       // it captured the paste site's.
       out = Stmt.new(k, s.loc)
       out.defer_expr = s.defer_expr
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = rename_expr(e, map)
       }
@@ -1518,6 +1554,8 @@ pub class Expander {
           n.else_bind = s.else_bind
           n.loop_head = s.loop_head
           n.opt_chain = s.opt_chain
+          n.synthetic = s.synthetic
+          n.tuple_arity = s.tuple_arity
           n.cond = s.cond
           n.pre = expand_stmt_list(s.pre)
           n.then_body = expand_stmt_list(s.then_body)
@@ -1528,6 +1566,8 @@ pub class Expander {
           n = Stmt.new(st_while, s.loc)
           n.for_kind = s.for_kind
           n.latch = s.latch
+          n.synthetic = s.synthetic
+          n.tuple_arity = s.tuple_arity
           n.cond = s.cond
           n.expr = s.expr
           n.op = s.op
@@ -1538,6 +1578,8 @@ pub class Expander {
         case st_pin, st_hold, st_defer {
           n = Stmt.new(k, s.loc)
           n.defer_expr = s.defer_expr
+          n.synthetic = s.synthetic
+          n.tuple_arity = s.tuple_arity
           n.expr = s.expr
           n.body = expand_stmt_list(s.body)
           out.push(n)

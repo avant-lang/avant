@@ -575,6 +575,13 @@ pub fn (checker_self: Checker) begin_for_place(stmt: Stmt) {
   }
   if t = setup.target, pa = stmt.pre[0].target, pi = stmt.pre[1].target, at = checker_self.lookup(pa.ident), at.is_array() {
     if inner = at.inner, inner.is_struct() {
+      if setup.tuple_arity > 0 {
+        want = setup.tuple_arity
+        if !(inner.mod_name == "prelude_tuples" && inner.ty_args.size == want) {
+          checker_self.fail(setup.loc, "cannot destructure ${inner.show()} into ${want} variables: expected a ${want}-element tuple")
+          return
+        }
+      }
       if old = checker_self.lookup(t.ident) {
         // Refused already (refuse_for_outer_name).
         return

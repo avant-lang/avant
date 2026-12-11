@@ -406,6 +406,10 @@ pub class Stmt {
   // destructuring temps, optional-chaining temps, error-chain bindings),
   // distinguishing compiler-created locals from user-written names.
   pub synthetic: Bool = false
+  // Expected tuple element count (> 0) for a synthetic tuple-destructuring
+  // binding (`(a, b) = expr` or `for (a, b) in xs`), preserved across macro
+  // hygiene renaming.
+  pub tuple_arity: Int = 0
 
   fn initialize(self.kind, self.loc) {
   }
@@ -1195,6 +1199,7 @@ pub fn clone_stmt(s: Stmt): Stmt {
   out.latch = s.latch
   out.lead = s.lead
   out.synthetic = s.synthetic
+  out.tuple_arity = s.tuple_arity
   if t = s.declared {
     out.declared = clone_type_name(t)
   }

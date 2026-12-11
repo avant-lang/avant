@@ -2100,10 +2100,10 @@ pub class Checker {
         if reject_clayout_value(got, value.loc) {
           return
         }
-        if stmt.synthetic && target.ident.starts_with("__tup") && target.ident.size > 6 {
-          arity_s = target.ident.slice(5, 6)
-          if !(got.is_struct() && got.mod_name == "prelude_tuples" && "${got.ty_args.size}" == arity_s) {
-            fail(stmt.loc, "cannot destructure ${got.show()} into ${arity_s} variables: expected a ${arity_s}-element tuple")
+        if stmt.tuple_arity > 0 {
+          want = stmt.tuple_arity
+          if !(got.is_struct() && got.mod_name == "prelude_tuples" && got.ty_args.size == want) {
+            fail(stmt.loc, "cannot destructure ${got.show()} into ${want} variables: expected a ${want}-element tuple")
             return
           }
         }
