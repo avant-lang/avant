@@ -1,0 +1,110 @@
+// Regression tests covering macro expansion in interface default methods and
+// implicit opaque type collection in interface signatures; preserving nilable
+// suffixes and type bounds in macro type splices; MIR lowering of leaving if
+// and if-bind blocks inside Mutex.with; and MIR closed-block handling across
+// control flow, short-circuit, coalescing, expect, operator, aggregate, call,
+// and compound assignment expressions.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Macro expansion must run on interface default methods, and implicit
+  // opaque collection must scan Ptr(T) in interface method signatures.
+  t.test("interface-default-method-macros-and-implicit-opaques", () {
+    p_macro = "${dir}/iface_default_macro.av"
+    _ = fs.write(p_macro, "interface Greeter {\n  fn greet: Int {\n    quote {\n      return 42\n    }\n  }\n}\n\nclass A: Greeter {}\n\nfn main {\n  a = A.new()\n  puts(a.greet())\n}\n")
+    if res = process.output(compiler, ["run", p_macro]) {
+      t.check_eq(res.status, 0, "interface default method with quote compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "interface default method with quote prints 42")
+    } else _ {
+      t.fail("failed to run iface_default_macro")
+    }
+
+    p_opaque = "${dir}/iface_implicit_opaque.av"
+    _ = fs.write(p_opaque, "interface Handle {\n  fn raw: Ptr(MyOpaque)\n  fn consume(p: Ptr(OtherOpaque)): Void\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_opaque]) {
+      t.check_eq(res.status, 0, "interface method signatures with implicit Ptr(Opaque) check cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check iface_implicit_opaque")
+    }
+    nil
+  })
+
+  // 2. Macro type splices must preserve nilable markers (#(f.type)?) and
+  // expand and preserve type bounds on both spliced and non-spliced type names.
+  t.test("macro-type-splice-nilable-and-bounds", () {
+    p_nilable = "${dir}/macro_splice_nilable.av"
+    _ = fs.write(p_nilable, "struct S {\n  pub x: Int\n}\n\ncomptime {\n  for f in S.fields {\n    quote {\n      fn #(f.name)(ok: Bool, s: S): #(f.type)? {\n        if ok {\n          s.#(f.name)\n        } else {\n          nil\n        }\n      }\n    }\n  }\n}\n\nfn main {\n  s = S { x: 7 }\n  a = x(true, s) ?? 0\n  b = x(false, s) ?? 0\n  puts(\"\${a},\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", p_nilable]) {
+      t.check_eq(res.status, 0, "macro type splice preserving nilable suffix compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7,0", "macro type splice preserving nilable suffix prints 7,0")
+    } else _ {
+      t.fail("failed to run macro_splice_nilable")
+    }
+
+    p_bound_rhs = "${dir}/macro_splice_bound_rhs.av"
+    _ = fs.write(p_bound_rhs, "interface Printable {\n  fn show: String\n}\n\nclass Item: Printable {\n  pub fn show: String {\n    \"item-ok\"\n  }\n}\n\nquote {\n  fn show_rhs(x: T: #(\"Printable\")): String {\n    x.show()\n  }\n}\n\nfn main {\n  puts(show_rhs(Item.new()))\n}\n")
+    if res = process.output(compiler, ["run", p_bound_rhs]) {
+      t.check_eq(res.status, 0, "macro type splice in type parameter bound compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "item-ok", "macro type splice in type parameter bound prints item-ok")
+    } else _ {
+      t.fail("failed to run macro_splice_bound_rhs")
+    }
+
+    p_bound_lhs = "${dir}/macro_splice_bound_lhs.av"
+    _ = fs.write(p_bound_lhs, "interface Printable {\n  fn show: String\n}\n\nquote {\n  fn show_lhs(x: #(\"T\"): Printable): String {\n    \"ok\"\n  }\n}\n\nfn main {\n  puts(show_lhs(123))\n}\n")
+    if res = process.output(compiler, ["check", p_bound_lhs]) {
+      t.check(res.status > 0 && res.status < 128, "bound on spliced type parameter must reject non-conforming argument (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("does not implement Printable"), "bound on spliced type parameter reports missing interface implementation: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check macro_splice_bound_lhs")
+    }
+    nil
+  })
+
+  // 3. Leaving if and if-bind blocks inside Mutex.with must track whether any
+  // branch joins and verify cleanly under AVANT_VERIFY=1.
+  t.test("mir-leaving-if-and-if-bind-inside-mutex-with", () {
+    p_if_mutex = "${dir}/mir_leaving_if_mutex.av"
+    _ = fs.write(p_if_mutex, "import std.sync\n\nfn run_if(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  s: String = m.with((v): String {\n    _ = v\n    if flag {\n      exit(0)\n    } else {\n      exit(0)\n    }\n  })\n  _ = s\n  1\n}\n\nfn run_if_bind(opt: Int?): Int {\n  m = sync.Mutex(Int).new(0)\n  s: String = m.with((v): String {\n    _ = v\n    if y = opt {\n      _ = y\n      exit(0)\n    } else {\n      exit(0)\n    }\n  })\n  _ = s\n  2\n}\n\nfn main {\n  puts(\"verified\")\n  if false {\n    _ = run_if(true)\n    _ = run_if_bind(10)\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_if_mutex]) {
+      t.check_eq(res.status, 0, "leaving if and if-bind inside Mutex.with compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "verified", "leaving if and if-bind inside Mutex.with prints verified")
+    } else _ {
+      t.fail("failed to run mir_leaving_if_mutex")
+    }
+    nil
+  })
+
+  // 4. Closed-block MIR lowering must handle leaving expressions across if,
+  // while, switch, unary/binary/compound assignment, short-circuit &&/||,
+  // coalescing ??, expect, aggregates, and call arguments.
+  t.test("mir-closed-block-leaving-expressions", () {
+    p_ctrl = "${dir}/mir_closed_block_control_and_ops.av"
+    _ = fs.write(p_ctrl, "import std.sync\n\nfn in_if(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  if m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) {\n    return 1\n  }\n  2\n}\n\nfn in_while(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  while m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) {\n    return 1\n  }\n  2\n}\n\nfn in_switch(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  switch m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) {\n    case true {\n      1\n    }\n    else {\n      2\n    }\n  }\n}\n\nfn in_unary(flag: Bool): Bool {\n  m = sync.Mutex(Int).new(0)\n  !m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  })\n}\n\nfn in_and(flag: Bool): Bool {\n  m = sync.Mutex(Int).new(0)\n  flag && m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  })\n}\n\nfn in_or(flag: Bool): Bool {\n  m = sync.Mutex(Int).new(0)\n  flag || m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  })\n}\n\nfn in_coalesce_lhs(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  m.with((v): Int? {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) ?? 0\n}\n\nfn in_coalesce_rhs(opt: Int?, flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  opt ?? m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  })\n}\n\nfn in_expect_rhs(opt: Int?, flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  opt.expect(m.with((v): String {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }))\n}\n\nfn in_compound(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  x = 10\n  x += m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  })\n  x\n}\n\nfn main {\n  a = in_coalesce_rhs(7, true)\n  b = in_and(false)\n  c = in_or(true)\n  d = in_expect_rhs(9, true)\n  puts(\"\${a},\${b},\${c},\${d}\")\n  if false {\n    _ = in_if(true)\n    _ = in_while(true)\n    _ = in_switch(true)\n    _ = in_unary(true)\n    _ = in_coalesce_lhs(true)\n    _ = in_compound(true)\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_ctrl]) {
+      t.check_eq(res.status, 0, "closed-block leaving expressions in control flow and operators verify under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7,false,true,9", "closed-block leaving expressions in control flow and operators produce expected results")
+    } else _ {
+      t.fail("failed to run mir_closed_block_control_and_ops")
+    }
+
+    p_agg = "${dir}/mir_closed_block_binary_agg_call.av"
+    _ = fs.write(p_agg, "import std.sync\n\nstruct Pair {\n  pub a: Int\n  pub b: Int\n}\n\nfn take(a: Int, b: Int): Int {\n  a + b\n}\n\nfn in_binary_lhs(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) + 1\n}\n\nfn in_binary_rhs(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  1 + m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  })\n}\n\nfn in_expect_lhs(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  m.with((v): Int? {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }).expect(\"nope\")\n}\n\nfn in_array_lit(flag: Bool): Array(Int) {\n  m = sync.Mutex(Int).new(0)\n  [1, m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }), 3]\n}\n\nfn in_struct_lit(flag: Bool): Pair {\n  m = sync.Mutex(Int).new(0)\n  Pair {\n    a: 1,\n    b: m.with((v): Int {\n      _ = v\n      switch flag {\n        case true {\n          exit(0)\n        }\n        else {\n          exit(0)\n        }\n      }\n    })\n  }\n}\n\nfn in_call_arg(flag: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  take(1, m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }))\n}\n\nfn main {\n  puts(\"verified\")\n  if false {\n    _ = in_binary_lhs(true)\n    _ = in_binary_rhs(true)\n    _ = in_expect_lhs(true)\n    _ = in_array_lit(true)\n    _ = in_struct_lit(true)\n    _ = in_call_arg(true)\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_agg]) {
+      t.check_eq(res.status, 0, "closed-block leaving expressions in binary, expect, aggregates, and calls verify under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "verified", "closed-block leaving expressions in binary, expect, aggregates, and calls print verified")
+    } else _ {
+      t.fail("failed to run mir_closed_block_binary_agg_call")
+    }
+    nil
+  })
+
+  t.finish()
+}

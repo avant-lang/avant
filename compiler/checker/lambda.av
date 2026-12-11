@@ -210,11 +210,24 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
   false
 }
 
+pub fn (checker_self: Checker) unwrap_fn_ty(t: Ty): Ty? {
+  if t.is_fn() {
+    return t
+  }
+  if t.is_nilable() {
+    u = ty_without_nil(t)
+    if u.is_fn() {
+      return u
+    }
+  }
+  nil
+}
+
 pub fn (checker_self: Checker) deferred_slots_are_fn(sig: FuncSig, deferred: Array(Int)): Bool {
   for i, d in deferred {
     if d == 1 {
       if i < sig.params.size {
-        if !sig.params[i].is_fn() {
+        if checker_self.unwrap_fn_ty(sig.params[i]).is_nil() {
           return false
         }
       } else {
@@ -246,8 +259,8 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     while i < deferred.size {
       if deferred[i] == 1 && i < sig.params.size {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
-        if pty.is_fn() {
-          if checker_self.fn_param_needs_type(pty) {
+        if fty = checker_self.unwrap_fn_ty(pty) {
+          if checker_self.fn_param_needs_type(fty) {
             return false
           }
         } else {
@@ -265,8 +278,8 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
       }
     } else {
       if i < sig.params.size {
-        if sig.params[i].is_fn() {
-          if checker_self.fn_param_needs_type(sig.params[i]) {
+        if fty = checker_self.unwrap_fn_ty(sig.params[i]) {
+          if checker_self.fn_param_needs_type(fty) {
             return false
           }
         } else {
@@ -516,7 +529,9 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       }
       // A lambda or function name that does not fit was refused by
       // check_fn_arg itself; what it returns binds the parameters.
-      got = checker_self.check_fn_arg(expr.args[i], pty)
+      fn_want = checker_self.unwrap_fn_ty(pty) ?? pty
+      got = checker_self.check_fn_arg(expr.args[i], fn_want)
+      ctypes[i] = got
       saved_err = checker_self.infer_err_params
       checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
       uok = checker_self.unify_ty(pty, got, keys, vals)
@@ -564,6 +579,16 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
     sig = inst
     for ri in refit {
       ctypes[ri] = checker_self.fit_call_arg(expr.args[ri], ctypes[ri], sig.params[ri])
+    }
+  }
+  if !checker_self.has_err() {
+    for i in 0..deferred.size {
+      if i < sig.params.size {
+        if !ty_assignable(ctypes[i], sig.params[i]) {
+          n = i + 1
+          checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(ctypes[i], sig.params[i])}")
+        }
+      }
     }
   }
   // The parameters the call leaves out take their defaults, and the named
@@ -729,13 +754,21 @@ pub fn (checker_self: Checker) check_qualified_fn_value(expr: Expr, mod: String,
   cands: Array(FuncSig) = []
   all = 0
   saw_generic = false
+  fn_want: Ty? = nil
+  if has_want {
+    fn_want = checker_self.unwrap_fn_ty(want)
+  }
   for i in checker_self.fn_indices_named(expr.ident) {
     sig = checker_self.functions[i]
     if sig.name == expr.ident && checker_self.fn_candidate_q(sig.node, mod) && !checker_self.sig_is_instance(sig) {
       all += 1
       if sig.node.generic {
         saw_generic = true
-      } else if !has_want || !want.is_fn() || checker_self.fn_matches_want(sig, want) {
+      } else if fw = fn_want {
+        if checker_self.fn_matches_want(sig, fw) {
+          cands.push(sig)
+        }
+      } else {
         cands.push(sig)
       }
     }

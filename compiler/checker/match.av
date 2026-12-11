@@ -38,14 +38,29 @@ pub fn unify_rollback(keys: Array(String), vals: Array(Ty), mark: Int) {
 }
 
 pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(String), vals: Array(Ty)): Bool {
+  checker_self.unify_ty_mode(pattern, actual, keys, vals, false)
+}
+
+pub fn (checker_self: Checker) unify_ty_mode(pattern: Ty, actual: Ty, keys: Array(String), vals: Array(Ty), exact: Bool): Bool {
   if pattern.is_var() {
     return checker_self.subst_put(keys, vals, pattern.name, actual)
   }
   if pattern.rec {
     // A recursive alias holds no type parameter.
+    if exact {
+      return actual.same_as(pattern)
+    }
     return ty_assignable(actual, pattern)
   }
   if pattern.is_union() {
+    if exact {
+      if !actual.is_union() {
+        return false
+      }
+      if !type.ty_has_var(pattern) {
+        return actual.same_as(pattern)
+      }
+    }
     mark = keys.size
     if checker_self.unify_union(pattern, actual, keys, vals) == 1 {
       return true
@@ -56,7 +71,7 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
   if pattern.is_array() {
     if actual.is_array() {
       if pe = pattern.inner, ae = actual.inner {
-        return checker_self.unify_ty(pe, ae, keys, vals)
+        return checker_self.unify_ty_mode(pe, ae, keys, vals, true)
       }
     }
     return false
@@ -67,7 +82,7 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
         if !pe.is_var() && pe.c_scalar != ae.c_scalar {
           return false
         }
-        return checker_self.unify_ty(pe, ae, keys, vals)
+        return checker_self.unify_ty_mode(pe, ae, keys, vals, true)
       }
     }
     return false
@@ -76,7 +91,7 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
     if actual.is_hash() && pattern.is_set() == actual.is_set() {
       if pk = pattern.key, ak = actual.key, pv = pattern.val, av = actual.val {
         mark = keys.size
-        if checker_self.unify_ty(pk, ak, keys, vals) && checker_self.unify_ty(pv, av, keys, vals) {
+        if checker_self.unify_ty_mode(pk, ak, keys, vals, true) && checker_self.unify_ty_mode(pv, av, keys, vals, true) {
           return true
         }
         unify_rollback(keys, vals, mark)
@@ -90,7 +105,7 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
         if !pe.is_var() && pe.c_scalar != ae.c_scalar {
           return false
         }
-        return checker_self.unify_ty(pe, ae, keys, vals)
+        return checker_self.unify_ty_mode(pe, ae, keys, vals, true)
       }
     }
     return false
@@ -98,7 +113,7 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
   if pattern.is_join() {
     if actual.is_join() {
       if pe = pattern.inner, ae = actual.inner {
-        return checker_self.unify_ty(pe, ae, keys, vals)
+        return checker_self.unify_ty_mode(pe, ae, keys, vals, true)
       }
     }
     return false
@@ -111,14 +126,14 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
       mark = keys.size
       i = 0
       while i < pattern.members.size {
-        if !checker_self.unify_ty(pattern.members[i], actual.members[i], keys, vals) {
+        if !checker_self.unify_ty_mode(pattern.members[i], actual.members[i], keys, vals, true) {
           unify_rollback(keys, vals, mark)
           return false
         }
         i += 1
       }
       if pe = pattern.inner, ae = actual.inner {
-        if checker_self.unify_ty(pe, ae, keys, vals) {
+        if checker_self.unify_ty_mode(pe, ae, keys, vals, true) {
           return true
         }
       }
@@ -130,7 +145,7 @@ pub fn (checker_self: Checker) unify_ty(pattern: Ty, actual: Ty, keys: Array(Str
     if pattern.kind == actual.kind && !(pattern.mod_name.size > 0 && actual.mod_name.size > 0 && pattern.mod_name != actual.mod_name) && pattern.origin == actual.origin && pattern.ty_args.size == actual.ty_args.size {
       mark = keys.size
       for i, ty_arg in pattern.ty_args {
-        if !checker_self.unify_ty(ty_arg, actual.ty_args[i], keys, vals) {
+        if !checker_self.unify_ty_mode(ty_arg, actual.ty_args[i], keys, vals, true) {
           unify_rollback(keys, vals, mark)
           return false
         }
@@ -2269,8 +2284,8 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owne
   while i < deferred.size {
     if deferred[i] == 1 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
-      if pty.is_fn() {
-        if checker_self.fn_param_needs_type(pty) {
+      if fty = checker_self.unwrap_fn_ty(pty) {
+        if checker_self.fn_param_needs_type(fty) {
           return false
         }
       } else {
@@ -2335,7 +2350,9 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
       }
       // A lambda or function name that does not fit was refused by
       // check_fn_arg itself; what it returns binds the parameters.
-      got = checker_self.check_fn_arg(expr.args[i], pty)
+      fn_want = checker_self.unwrap_fn_ty(pty) ?? pty
+      got = checker_self.check_fn_arg(expr.args[i], fn_want)
+      ctypes[i] = got
       saved_err2 = checker_self.infer_err_params
       checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
       uok = checker_self.unify_ty(pty, got, keys, vals)
@@ -2388,6 +2405,16 @@ pub fn (checker_self: Checker) finish_method_deferred(expr: Expr, chosen: FuncSi
     sig = inst
     for ri in refit {
       ctypes[ri] = checker_self.fit_call_arg(expr.args[ri], ctypes[ri], sig.params[ri])
+    }
+  }
+  if !checker_self.has_err() {
+    for i in 0..deferred.size {
+      if i < sig.params.size {
+        if !ty_assignable(ctypes[i], sig.params[i]) {
+          n = i + 1
+          checker_self.fail_hint(expr.args[i].loc, "argument ${n} of ${shown}.${expr.callee} ${checker_self.arg_is_text(ctypes[i], sig.params[i])}", checker_self.arg_open_hint(expr.args[i], ctypes[i], sig.params[i]))
+        }
+      }
     }
   }
   base = deferred.size

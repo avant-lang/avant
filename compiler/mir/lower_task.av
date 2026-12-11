@@ -947,6 +947,10 @@ pub fn (lw: MirLower) task_value_in(bl: Block, want: Ty): MOperand? {
     return v
   }
   lw.lower_stmt(last)
+  if !lw.failed() && lw.open_now() && !want.is_void() && !(want.is_union() && want.includes_void()) {
+    lw.at(last.loc)
+    lw.lw_b.unreachable()
+  }
   nil
 }
 
@@ -1328,6 +1332,9 @@ pub fn (lw: MirLower) lower_mutex_with(e: Expr, recv: Expr, rt: Ty, bl: Block): 
     if out >= 0 {
       b.at(done)
       return b.copy_local(out)
+    }
+    if !vt.is_void() {
+      return b.copy_local(b.temp(lw.ety(e)))
     }
     return zero
   }

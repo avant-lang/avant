@@ -2154,6 +2154,28 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
       note_ptr_opaque_skip(ret, resolver, skip, fnn.mod_name, false)
     }
   }
+  for idef in program.interfaces {
+    for m in idef.methods {
+      mod_name = if m.mod_name.size > 0 { m.mod_name } else { idef.mod_name }
+      names = collect_fn_type_params(m, resolver.named_visible_in(mod_name))
+      skip = Set(String).new()
+      for tp in idef.type_params {
+        skip.add(tp)
+      }
+      for tp in m.type_params {
+        skip.add(tp)
+      }
+      for name in names {
+        skip.add(name)
+      }
+      for param in m.params {
+        note_ptr_opaque_skip(param.type, resolver, skip, mod_name, false)
+      }
+      if ret = m.return_type {
+        note_ptr_opaque_skip(ret, resolver, skip, mod_name, false)
+      }
+    }
+  }
 }
 
 pub fn c_fn_field_ok(ty: Ty): Bool {

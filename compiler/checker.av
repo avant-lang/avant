@@ -5397,7 +5397,7 @@ pub class Checker {
     later: Array(Int) = []
     for oi in 0..expr.field_names.size {
       fv = expr.field_exprs[oi]
-      if fv.kind == ex_nil || fv.kind == ex_lambda || is_empty_array(fv) {
+      if fv.kind == ex_nil || fv.kind == ex_lambda || is_empty_array(fv) || self.arg_is_deferred(fv) {
         later.push(oi)
       } else {
         order.push(oi)
@@ -5422,7 +5422,13 @@ pub class Checker {
       }
       if p = pat {
         pat_ty = subst_ty(p, keys, vals)
-        got = check_expr_flag(value, true, pat_ty)
+        got = t_int()
+        if self.arg_is_deferred(value) && (pat_ty.is_fn() || (pat_ty.is_nilable() && ty_without_nil(pat_ty).is_fn())) {
+          want_fn = if pat_ty.is_fn() { pat_ty } else { ty_without_nil(pat_ty) }
+          got = self.check_fn_arg(value, want_fn)
+        } else {
+          got = check_expr_flag(value, true, pat_ty)
+        }
         self.register_spawn_pending_expr(value, "")
         gots.push(got)
         got_names.push(fname)
@@ -5583,8 +5589,9 @@ pub class Checker {
     if ct = const_read(expr) {
       return ct
     }
-    if has_want && want.is_fn() {
-      return check_fn_ref(expr, want)
+    if has_want && (want.is_fn() || (want.is_nilable() && ty_without_nil(want).is_fn())) {
+      want_fn = if want.is_nilable() { ty_without_nil(want) } else { want }
+      return check_fn_ref(expr, want_fn)
     }
     if got = check_fn_ref_bare(expr) {
       return got
@@ -6797,15 +6804,18 @@ pub class Checker {
   // (checker/match.av place_named_args), as a positional one would be.
   pub fn check_named_arg(arg: Expr, param: Ty): Ty {
     got = t_int()
-    if param.is_fn() {
-      if arg.kind == ex_name {
+    if param.is_fn() || (param.is_nilable() && ty_without_nil(param).is_fn()) {
+      want_fn = if param.is_nilable() { ty_without_nil(param) } else { param }
+      if arg.kind == ex_lambda {
+        got = check_fn_arg(arg, want_fn)
+      } else if arg.kind == ex_name {
         if root_is_value(arg.ident) || self.const_named(arg).is_some() {
           got = check_expr_as(arg, param)
         } else {
-          got = check_fn_arg(arg, param)
+          got = check_fn_arg(arg, want_fn)
         }
       } else {
-        got = check_fn_arg(arg, param)
+        got = check_expr_as(arg, param)
       }
     } else {
       got = check_expr_as(arg, param)
@@ -6870,7 +6880,7 @@ pub class Checker {
     if expr.callee == "Array.new" {
       return check_array_build(expr)
     }
-    if is_generic_template(expr.callee) {
+    if !root_is_value(expr.callee) && is_generic_template(expr.callee) {
       fail(expr.loc, "type argument expected")
       return t_int()
     }
@@ -7157,15 +7167,18 @@ pub class Checker {
     }
     for i, call_arg in expr.args {
       got = t_int()
-      if params[i].is_fn() {
-        if call_arg.kind == ex_name {
+      if params[i].is_fn() || (params[i].is_nilable() && ty_without_nil(params[i]).is_fn()) {
+        want_fn = if params[i].is_nilable() { ty_without_nil(params[i]) } else { params[i] }
+        if call_arg.kind == ex_lambda {
+          got = check_fn_arg(call_arg, want_fn)
+        } else if call_arg.kind == ex_name {
           if root_is_value(call_arg.ident) || self.const_named(call_arg).is_some() {
             got = check_expr_as(call_arg, params[i])
           } else {
-            got = check_fn_arg(call_arg, params[i])
+            got = check_fn_arg(call_arg, want_fn)
           }
         } else {
-          got = check_fn_arg(call_arg, params[i])
+          got = check_expr_as(call_arg, params[i])
         }
       } else {
         got = check_expr_as(call_arg, params[i])
@@ -7288,7 +7301,7 @@ pub class Checker {
       for oi in 0..expr.args.size {
         pre.push(t_int())
         av = expr.args[oi]
-        if av.kind == ex_nil || av.kind == ex_lambda || is_empty_array(av) {
+        if av.kind == ex_nil || av.kind == ex_lambda || is_empty_array(av) || self.arg_is_deferred(av) {
           later.push(oi)
         } else {
           order.push(oi)
@@ -7302,7 +7315,12 @@ pub class Checker {
         got = t_int()
         if i < pats.size {
           pat_ty = subst_ty(pats[i], keys, vals)
-          got = check_expr_flag(expr.args[i], true, pat_ty)
+          if self.arg_is_deferred(expr.args[i]) && (pat_ty.is_fn() || (pat_ty.is_nilable() && ty_without_nil(pat_ty).is_fn())) {
+            want_fn = if pat_ty.is_fn() { pat_ty } else { ty_without_nil(pat_ty) }
+            got = self.check_fn_arg(expr.args[i], want_fn)
+          } else {
+            got = check_expr_flag(expr.args[i], true, pat_ty)
+          }
           self.register_spawn_pending_expr(expr.args[i], "")
           saved_err = self.infer_err_params
           self.infer_err_params = []

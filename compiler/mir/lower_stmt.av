@@ -221,7 +221,7 @@ pub fn (lw: MirLower) lower_assign(st: Stmt) {
       if v = st.value {
         if st.op == tk_eq {
           val = lw.lower_coerced(v, ty, tt)
-          if lw.failed() {
+          if lw.failed() || !lw.open_now() {
             return
           }
           k = lw.var_get(t.ident, ty)
@@ -237,7 +237,7 @@ pub fn (lw: MirLower) lower_assign(st: Stmt) {
         }
         cur = lw.snap(lw.lw_b.copy_local(k2), v)
         rhs = lw.lower_expr(v)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         r = lw.compound_arith(st, ty, cur, rhs, v)
@@ -453,26 +453,54 @@ pub fn (lw: MirLower) lower_if(st: Stmt) {
   }
   if c = st.cond {
     cv = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     bt = lw.lw_b.block()
     bf = lw.lw_b.block()
-    join = if st.else_body.size > 0 || lw.lw_cov.on { lw.lw_b.block() } else { bf }
+    has_else = st.else_body.size > 0 || lw.lw_cov.on
+    join = if has_else { lw.lw_b.block() } else { bf }
     lw.at(st.loc)
     lw.lw_b.branch(cv, bt, bf)
+    any_joined = false
     lw.lw_b.at(bt)
     lw.cov_branch(st.loc)
     lw.lower_stmts(st.then_body)
+    if lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, st.loc)
-    if st.else_body.size > 0 || lw.lw_cov.on {
+    if has_else {
       lw.lw_b.at(bf)
       lw.cov_branch(st.loc)
       lw.lower_stmts(st.else_body)
+      if lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, st.loc)
     }
     lw.lw_b.at(join)
+    if has_else && !any_joined && !lw.failed() {
+      lw.at(st.loc)
+      lw.lw_b.unreachable()
+    }
   }
+}
+
+pub fn (lw: MirLower) block_has_pred(from_bb: Int, target: Int): Bool {
+  blks = lw.lw_b.func.blocks
+  i = from_bb
+  while i < blks.size {
+    if t = blks[i].term {
+      for dst in t.targets {
+        if dst == target {
+          return true
+        }
+      }
+    }
+    i += 1
+  }
+  false
 }
 
 pub fn (lw: MirLower) goto_if_open(bb: Int, loc: Location) {
@@ -506,14 +534,23 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
     }
   }
   head = lw.lw_b.block()
+  body = lw.lw_b.block()
+  exit = lw.lw_b.block()
   lw.at(st.loc)
   lw.lw_b.goto(head)
   lw.lw_b.at(head)
-  body = lw.lw_b.block()
-  exit = lw.lw_b.block()
   if c = st.cond {
     cv = lw.lower_expr(c)
     if lw.failed() {
+      return
+    }
+    if !lw.open_now() {
+      lw.at(st.loc)
+      lw.lw_b.at(body)
+      lw.lw_b.unreachable()
+      lw.lw_b.at(exit)
+      lw.lw_b.unreachable()
+      lw.walk_mark_end(mk, st.loc)
       return
     }
     lw.at(st.loc)
@@ -523,6 +560,10 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   }
   if st.latch > 0 && (st.for_kind == 1 || st.for_kind == 2) {
     lw.lower_latched(st, head, body, exit)
+    if !lw.failed() && !lw.block_has_pred(head, exit) {
+      lw.at(st.loc)
+      lw.lw_b.unreachable()
+    }
     lw.walk_mark_end(mk, st.loc)
     return
   }
@@ -535,6 +576,10 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   lw.lw_heads.pop()
   lw.lw_exits.pop()
   lw.lw_b.at(exit)
+  if !lw.failed() && !lw.block_has_pred(head, exit) {
+    lw.at(st.loc)
+    lw.lw_b.unreachable()
+  }
   lw.walk_mark_end(mk, st.loc)
 }
 
@@ -589,7 +634,10 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
   }
   if c = e.cond {
     cv = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && rty != mt_void {
+        return lw.lw_b.copy_local(lw.lw_b.temp(rty))
+      }
       return lw.lw_b.c_i32(0)
     }
     if ct0 = c.ty, ct0.is_string() {

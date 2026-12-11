@@ -228,7 +228,10 @@ pub fn (lw: MirLower) lower_op_method(e: Expr): MOperand {
       both.push(l)
       both.push(r)
       ops = lw.lower_args_to(both, lw.callee_params(e.resolved, e), e.int_bits)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return lw.lw_b.copy_local(lw.lw_b.temp(mt_bool))
+        }
         return v
       }
       lw.at(e.loc)
@@ -244,7 +247,10 @@ pub fn (lw: MirLower) lower_op_method(e: Expr): MOperand {
       one2.push(r)
       v = lw.lower_method_call(e, l, lt, sym, one2)
     }
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return lw.lw_b.copy_local(lw.lw_b.temp(mt_bool))
+      }
       return v
     }
     if (e.op_form & op_not) != 0 {

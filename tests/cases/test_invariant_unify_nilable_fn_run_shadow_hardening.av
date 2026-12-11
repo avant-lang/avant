@@ -1,0 +1,150 @@
+// Regression tests covering invariant compound generic unification and
+// post-instantiation assignability, nilable function type unwrapping across
+// calls, methods, assignments, and overloaded function references, deferred
+// named function references in generic struct literals and constructors,
+// overloaded helper functions named run alongside main, and local or parameter
+// values shadowing generic classes and structs.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Invariant compound generic unification and post-instantiation
+  // assignability must reject mismatched lambda/function return shapes and
+  // invariant container elements with clean frontend diagnostics rather than
+  // internal verifier failures, while valid optional-returning lambdas pass.
+  t.test("invariant-compound-unification-and-assignability", () {
+    p_lambda_opt = "${dir}/inv_map_opt_lambda.av"
+    _ = fs.write(p_lambda_opt, "fn map_opt(x: T, f: fn(T): U?): U? {\n  f(x)\n}\n\nfn main {\n  _ = map_opt(5, (x) {\n    x * 2\n  })\n}\n")
+    if res = process.output(compiler, ["run", p_lambda_opt]) {
+      t.check(res.status > 0 && res.status < 128, "map_opt with non-nilable lambda return must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "map_opt lambda mismatch emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "map_opt lambda mismatch does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_map_opt_lambda.av")
+    }
+
+    p_fn_opt = "${dir}/inv_map_opt_fn.av"
+    _ = fs.write(p_fn_opt, "fn map_opt(x: T, f: fn(T): U?): U? {\n  f(x)\n}\n\nfn dbl(x: Int): Int {\n  x * 2\n}\n\nfn main {\n  _ = map_opt(5, dbl)\n}\n")
+    if res = process.output(compiler, ["run", p_fn_opt]) {
+      t.check(res.status > 0 && res.status < 128, "map_opt with non-nilable fn ref must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "map_opt fn ref mismatch emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "map_opt fn ref mismatch does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_map_opt_fn.av")
+    }
+
+    p_res = "${dir}/inv_map_res_lambda.av"
+    _ = fs.write(p_res, "class MyErr: Error {\n  pub message: String = \"bad\"\n}\n\nfn mk: Int | MyErr {\n  5\n}\n\nfn map_res(x: T | E: Error, f: fn(T): U | E): U | E {\n  if v = x {\n    f(v)\n  } else e {\n    e\n  }\n}\n\nfn main {\n  _ = map_res(mk(), (x) {\n    x * 2\n  })\n}\n")
+    if res = process.output(compiler, ["run", p_res]) {
+      t.check(res.status > 0 && res.status < 128, "map_res with non-result lambda return must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "map_res lambda mismatch emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "map_res lambda mismatch does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_map_res_lambda.av")
+    }
+
+    p_method = "${dir}/inv_method_map_opt.av"
+    _ = fs.write(p_method, "struct S {\n  pub tag: Int\n\n  pub fn map_opt(x: T, f: fn(T): U?): U? {\n    f(x)\n  }\n}\n\nfn main {\n  s = S { tag: 1 }\n  _ = s.map_opt(5, (x) {\n    x * 2\n  })\n}\n")
+    if res = process.output(compiler, ["run", p_method]) {
+      t.check(res.status > 0 && res.status < 128, "method map_opt with non-nilable lambda return must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "method map_opt mismatch emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "method map_opt mismatch does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_method_map_opt.av")
+    }
+
+    p_arr = "${dir}/inv_array_opt.av"
+    _ = fs.write(p_arr, "fn f(xs: Array(T?), g: fn(T): T): Int {\n  _ = g\n  xs.size\n}\n\nfn main {\n  _ = f([1, 2], (x) {\n    x\n  })\n}\n")
+    if res = process.output(compiler, ["run", p_arr]) {
+      t.check(res.status > 0 && res.status < 128, "Array(Int) passed to Array(T?) must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "Array(T?) invariant mismatch emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "Array(T?) invariant mismatch does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_array_opt.av")
+    }
+
+    p_ok = "${dir}/inv_map_opt_ok.av"
+    _ = fs.write(p_ok, "fn map_opt(x: T, f: fn(T): U?): U? {\n  f(x)\n}\n\nfn main {\n  a = map_opt(5, (x): Int? {\n    x * 2\n  }) ?? 0\n  b = map_opt(5, (x) {\n    if x > 0 {\n      x\n    } else {\n      nil\n    }\n  }) ?? 0\n  c = map_opt(0, (x) {\n    if x > 0 {\n      x\n    } else {\n      nil\n    }\n  }) ?? -1\n  puts(\"\${a},\${b},\${c}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "valid optional-returning lambdas compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10,5,-1", "valid optional-returning lambdas produce expected values")
+    } else _ {
+      t.fail("failed to run inv_map_opt_ok.av")
+    }
+    nil
+  })
+
+  // 2. Nilable function type unwrapping across free functions, instance and
+  // static methods, overloaded function assignments, qualified module
+  // references, named/defaulted arguments, and indirect function-value calls.
+  t.test("nilable-fn-type-unwrapping", () {
+    sub = "${dir}/nilable_fn_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub fn f(x: Int): Int {\n  x + 10\n}\n\npub fn f(x: String): String {\n  x + \"!\"\n}\n")
+
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "fn apply_opt(cb: (fn(Int): Int)?): Int {\n  if f = cb {\n    f(5)\n  } else {\n    0\n  }\n}\n\nfn run_cb(seed: Int = 5, cb: (fn(Int): Int)? = nil): Int {\n  if f = cb {\n    f(seed)\n  } else {\n    0\n  }\n}\n\nfn f(x: Int): Int {\n  x * 3\n}\n\nfn f(x: String): String {\n  x\n}\n\nclass Inst {\n  pub base: Int\n\n  pub fn initialize(self.base) {}\n\n  pub fn apply_opt(cb: (fn(Int): Int)?): Int {\n    if g = cb {\n      g(self.base)\n    } else {\n      0\n    }\n  }\n}\n\nclass S {\n  pub fn self.apply_opt(cb: (fn(Int): Int)?): Int {\n    if g = cb {\n      g(20)\n    } else {\n      0\n    }\n  }\n}\n\nfn main {\n  s = Inst.new(10)\n  v1 = apply_opt((x) {\n    x + 1\n  })\n  v2 = s.apply_opt((x) {\n    x + 1\n  })\n  v3 = S.apply_opt((x) {\n    x + 1\n  })\n  g: (fn(Int): Int)? = f\n  v4 = apply_opt(g)\n  v5 = run_cb(cb: f)\n  v6 = run_cb(cb: (x) {\n    x + 2\n  })\n  indirect = (cb: (fn(Int): Int)?): Int {\n    if h = cb {\n      h(7)\n    } else {\n      0\n    }\n  }\n  v7 = indirect(f)\n  v8 = indirect((x) {\n    x + 4\n  })\n  puts(\"\${v1},\${v2},\${v3},\${v4},\${v5},\${v6},\${v7},\${v8}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "nilable function type unwrapping compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "6,11,21,15,15,7,21,11", "nilable function type calls produce expected values")
+    } else _ {
+      t.fail("failed to run nilable_fn_mod/main.av")
+    }
+
+    p_qual = "${sub}/qual.av"
+    _ = fs.write(p_qual, "import m\n\nfn apply_opt(cb: (fn(Int): Int)?): Int {\n  if f = cb {\n    f(5)\n  } else {\n    0\n  }\n}\n\nfn run_cb(seed: Int = 5, cb: (fn(Int): Int)? = nil): Int {\n  if f = cb {\n    f(seed)\n  } else {\n    0\n  }\n}\n\nfn main {\n  q: (fn(Int): Int)? = m.f\n  v1 = apply_opt(q)\n  v2 = run_cb(cb: m.f)\n  indirect = (cb: (fn(Int): Int)?): Int {\n    if h = cb {\n      h(7)\n    } else {\n      0\n    }\n  }\n  v3 = indirect(m.f)\n  puts(\"\${v1},\${v2},\${v3}\")\n}\n")
+    if res = process.output(compiler, ["run", p_qual]) {
+      t.check_eq(res.status, 0, "qualified overloaded fn ref in nilable fn positions compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "15,15,17", "qualified overloaded fn ref produces expected values")
+    } else _ {
+      t.fail("failed to run nilable_fn_mod/qual.av")
+    }
+    nil
+  })
+
+  // 3. Deferred named function references in generic struct literals and class
+  // constructors when the function field or argument precedes the value that
+  // fixes the type parameter.
+  t.test("deferred-named-fn-refs-in-struct-and-new", () {
+    p_def = "${dir}/deferred_named_fn_struct_new.av"
+    _ = fs.write(p_def, "fn to_s_int(x: Int): String {\n  x.to_s()\n}\n\nfn to_s_int(x: Bool): String {\n  if x {\n    \"yes\"\n  } else {\n    \"no\"\n  }\n}\n\nstruct Mapper(T, U) {\n  pub f: fn(T): U\n  pub x: T\n}\n\nclass CMapper(T, U) {\n  pub f: fn(T): U\n  pub x: T\n\n  pub fn initialize(self.f, self.x) {}\n}\n\nfn main {\n  m = Mapper { f: to_s_int, x: 42 }\n  c = CMapper.new(to_s_int, 42)\n  a = (m.f)(m.x)\n  b = (c.f)(c.x)\n  puts(\"\${a},\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", p_def]) {
+      t.check_eq(res.status, 0, "deferred named fn refs in struct literal and constructor compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,42", "deferred named fn refs produce expected values")
+    } else _ {
+      t.fail("failed to run deferred_named_fn_struct_new.av")
+    }
+    nil
+  })
+
+  // 4. Overloaded helper functions named run alongside main, and local or
+  // parameter values shadowing generic classes and generic structs.
+  t.test("overloaded-run-with-main-and-value-shadowing-generics", () {
+    p_run = "${dir}/overloaded_run_with_main.av"
+    _ = fs.write(p_run, "fn run(x: Int): Int {\n  x + 1\n}\n\nfn run(x: String): Int {\n  x.size\n}\n\nfn main {\n  puts(\"\${run(1)},\${run(\"hi\")}\")\n}\n")
+    if res = process.output(compiler, ["run", p_run]) {
+      t.check_eq(res.status, 0, "overloaded helper fn run alongside main compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,2", "overloaded helper fn run produces expected values")
+    } else _ {
+      t.fail("failed to run overloaded_run_with_main.av")
+    }
+
+    p_shadow = "${dir}/value_shadow_generic_class_struct.av"
+    _ = fs.write(p_shadow, "class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\nstruct Pair(T) {\n  pub first: T\n}\n\nfn call_box(Box: fn(Int): Int): Int {\n  Box(41)\n}\n\nfn call_pair(Pair: fn(Int): Int): Int {\n  Pair(41)\n}\n\nfn main {\n  Box = (x: Int) {\n    x + 1\n  }\n  Pair = (x: Int) {\n    x + 1\n  }\n  a = Box(41)\n  b = Pair(41)\n  c = call_box((x) {\n    x + 1\n  })\n  d = call_pair((x) {\n    x + 1\n  })\n  puts(\"\${a},\${b},\${c},\${d}\")\n}\n")
+    if res = process.output(compiler, ["run", p_shadow]) {
+      t.check_eq(res.status, 0, "local and parameter values shadowing generic class and struct compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,42,42,42", "shadowing generic class and struct calls produce expected values")
+    } else _ {
+      t.fail("failed to run value_shadow_generic_class_struct.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

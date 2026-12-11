@@ -165,10 +165,16 @@ pub fn (lw: MirLower) lower_args_in(args: Array(Expr), params: Array(Ty), frame:
   mark = lw.lw_arg_names.size
   for i, arg in args {
     o = lw.lower_expr(arg)
+    if lw.failed() || !lw.open_now() {
+      break
+    }
     if i < params.size {
       if t = arg.ty {
         o = lw.coerce(o, t, params[i], arg.loc)
       }
+    }
+    if lw.failed() || !lw.open_now() {
+      break
     }
     j = i + 1
     while j < args.size {
@@ -196,10 +202,16 @@ pub fn (lw: MirLower) lower_args_ordered(args: Array(Expr), params: Array(Ty), f
   mark = lw.lw_arg_names.size
   for k, i in ord {
     o = lw.lower_expr(args[i])
+    if lw.failed() || !lw.open_now() {
+      break
+    }
     if i < params.size {
       if t = args[i].ty {
         o = lw.coerce(o, t, params[i], args[i].loc)
       }
+    }
+    if lw.failed() || !lw.open_now() {
+      break
     }
     for k2 in k + 1..ord.size {
       o = lw.snap(o, args[ord[k2]])
@@ -764,7 +776,10 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
     rty = lw.ty_at(result, loc, "a value")
     lty = lw.ety(l)
     u = lw.lower_expr(l)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && !result.is_void() {
+        return b.copy_local(b.temp(rty))
+      }
       return b.c_i32(0)
     }
     lw.at(loc)
@@ -808,11 +823,13 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
       if lw.failed() {
         return b.c_i32(0)
       }
-      lw.at(loc)
-      if !void {
-        b.assign(b.pl(d), b.rv_use(v))
+      if lw.open_now() {
+        lw.at(loc)
+        if !void {
+          b.assign(b.pl(d), b.rv_use(v))
+        }
+        b.goto(join)
       }
-      b.goto(join)
     }
     b.at(bval)
     if void {
@@ -846,7 +863,10 @@ pub fn (lw: MirLower) lower_expect(l: Expr, why: Expr, result: Ty, loc: Location
     rty = lw.ty_at(result, loc, "a value")
     lty = lw.ety(l)
     u = lw.lower_expr(l)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && !result.is_void() {
+        return b.copy_local(b.temp(rty))
+      }
       return b.c_i32(0)
     }
     lw.at(loc)
@@ -864,9 +884,11 @@ pub fn (lw: MirLower) lower_expect(l: Expr, why: Expr, result: Ty, loc: Location
     if lw.failed() {
       return b.c_i32(0)
     }
-    lw.at(loc)
-    b.call(-1, "avant_trap_expect", [w])
-    b.unreachable()
+    if lw.open_now() {
+      lw.at(loc)
+      b.call(-1, "avant_trap_expect", [w])
+      b.unreachable()
+    }
     b.at(bval)
     success = ty_without_nil(uty)
     if sp = ty_success_part(uty) {
@@ -918,7 +940,13 @@ pub fn (lw: MirLower) lower_try(e: Expr): MOperand {
   if inner = e.inner, uty = inner.ty {
     ity = lw.ety(inner)
     u = lw.lower_expr(inner)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        rty = lw.ety(e)
+        if !lw.failed() && rty != mt_void {
+          return b.copy_local(b.temp(rty))
+        }
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1005,20 +1033,22 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
     cty = lw.ety(c)
     sty = lw.ty_at(success, st.loc, "a binding")
     u = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     lw.at(st.loc)
     src = lw.hold(u, cty)
     bt = b.block()
     bf = b.block()
-    join = if st.else_body.size > 0 || lw.lw_cov.on { b.block() } else { bf }
+    has_else = st.else_body.size > 0 || lw.lw_cov.on
+    join = if has_else { b.block() } else { bf }
     if fails.size == 1 {
       ok = lw.tag_is(src, uty, uty.tag_of(fails[0]), false)
       b.branch(ok, bt, bf)
     } else {
       lw.branch_failure(src, uty, fails, bf, bt)
     }
+    any_joined = false
     ready = lw.box_ready_copy()
     b.at(bt)
     lw.cov_branch(st.loc)
@@ -1027,9 +1057,12 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
     // the variable keeps that iteration's value, as over an array.
     lw.bind_name(st.bind, success, sty, v, st.loc, st.for_kind == 7)
     lw.lower_stmts(st.then_body)
+    if lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, st.loc)
     lw.lw_cl.box_ready = ready
-    if st.else_body.size > 0 || lw.lw_cov.on {
+    if has_else {
       ready = lw.box_ready_copy()
       b.at(bf)
       lw.cov_branch(st.loc)
@@ -1042,10 +1075,17 @@ pub fn (lw: MirLower) lower_if_bind(st: Stmt) {
         }
       }
       lw.lower_stmts(st.else_body)
+      if lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, st.loc)
       lw.lw_cl.box_ready = ready
     }
     b.at(join)
+    if has_else && !any_joined && !lw.failed() {
+      lw.at(st.loc)
+      b.unreachable()
+    }
     return
   }
   lw.refuse(st.loc, "this if binding")
@@ -1065,7 +1105,7 @@ pub fn (lw: MirLower) lower_cond_bind(el: Stmt, bfail: Int): Int {
     cty = lw.ety(c)
     sty = lw.ty_at(success, el.loc, "a binding")
     u = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return -1
     }
     lw.at(el.loc)
@@ -1094,7 +1134,7 @@ pub fn (lw: MirLower) lower_cond_element(el: Stmt, bfail: Int): Int {
   }
   if c = el.cond {
     cv = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return -1
     }
     bok = lw.lw_b.block()
@@ -1125,50 +1165,69 @@ pub fn (lw: MirLower) lower_if_general(st: Stmt, mode: Int, dest: Int, want: Ty?
     join = b.block()
   }
   ready = lw.box_ready_copy()
+  any_else = false
   for el in st.pre {
     _ = lw.lower_cond_element(el, belse)
     if lw.failed() {
       lw.lw_cl.box_ready = ready
       return
     }
+    if !lw.open_now() {
+      break
+    }
+    any_else = true
   }
-  src = lw.lower_cond_element(st, belse)
-  if lw.failed() {
-    lw.lw_cl.box_ready = ready
-    return
+  src = -1
+  if lw.open_now() {
+    src = lw.lower_cond_element(st, belse)
+    if lw.failed() {
+      lw.lw_cl.box_ready = ready
+      return
+    }
+    if lw.open_now() {
+      any_else = true
+    }
   }
   any_joined = false
-  lw.cov_branch(st.loc)
-  lw.lower_branch(st.then_body, mode, dest, want)
   if lw.open_now() {
-    any_joined = true
-  }
-  lw.goto_if_open(join, st.loc)
-  lw.lw_cl.box_ready = ready
-  if has_else {
-    ready = lw.box_ready_copy()
-    b.at(belse)
     lw.cov_branch(st.loc)
-    if st.else_bind.size > 0 && st.else_body.size > 0 && src >= 0 {
-      // `else e`: only the binding's failure reaches belse (the
-      // checker refuses it beside a condition list).
-      if c = st.cond, uty = c.ty {
-        lw.bind_failure(st.else_bind, src, uty, ty_failures(uty), st.loc)
-        if lw.failed() {
-          lw.lw_cl.box_ready = ready
-          return
-        }
-      }
-    }
-    lw.lower_branch(st.else_body, mode, dest, want)
+    lw.lower_branch(st.then_body, mode, dest, want)
     if lw.open_now() {
       any_joined = true
     }
     lw.goto_if_open(join, st.loc)
-    lw.lw_cl.box_ready = ready
+  }
+  lw.lw_cl.box_ready = ready
+  if has_else {
+    if any_else {
+      ready = lw.box_ready_copy()
+      b.at(belse)
+      lw.cov_branch(st.loc)
+      if st.else_bind.size > 0 && st.else_body.size > 0 && src >= 0 {
+        // `else e`: only the binding's failure reaches belse (the
+        // checker refuses it beside a condition list).
+        if c = st.cond, uty = c.ty {
+          lw.bind_failure(st.else_bind, src, uty, ty_failures(uty), st.loc)
+          if lw.failed() {
+            lw.lw_cl.box_ready = ready
+            return
+          }
+        }
+      }
+      lw.lower_branch(st.else_body, mode, dest, want)
+      if lw.open_now() {
+        any_joined = true
+      }
+      lw.goto_if_open(join, st.loc)
+      lw.lw_cl.box_ready = ready
+    } else {
+      b.at(belse)
+      lw.at(st.loc)
+      b.unreachable()
+    }
   }
   b.at(join)
-  if has_else && !any_joined && !lw.failed() {
+  if !lw.failed() && ((has_else && !any_joined) || (!has_else && !any_else)) {
     lw.at(st.loc)
     b.unreachable()
   }
@@ -1554,7 +1613,10 @@ pub fn (lw: MirLower) lower_opt_cstr(e: Expr, f: String): MOperand {
     lw.at(e.loc)
     fl = lw.found_local()
     ops = lw.lower_args(e.args)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(lw.ety(e)))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1578,12 +1640,12 @@ pub fn (lw: MirLower) io_builtin(e: Expr, c: String): MOperand? {
   }
   if c == "#gc.finalize" && e.args.size == 2 {
     obj_op = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     obj_op = lw.snap(obj_op, e.args[1])
     fn_op = lw.lower_expr(e.args[1])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1595,7 +1657,7 @@ pub fn (lw: MirLower) io_builtin(e: Expr, c: String): MOperand? {
   }
   if c == "#gc.unfinalize" && e.args.size == 1 {
     obj_op = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1616,7 +1678,10 @@ pub fn (lw: MirLower) io_builtin(e: Expr, c: String): MOperand? {
   }
   ty = lw.ety(e)
   ops = lw.lower_args(e.args)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)

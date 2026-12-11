@@ -79,6 +79,18 @@ pub class Expander {
         }
       }
     }
+    for idef in self.program.interfaces {
+      for m in idef.methods {
+        if m.has_body {
+          m.body = expand_stmt_list(m.body)
+        }
+        for p in m.params {
+          if d = p.default {
+            expand_expr(d)
+          }
+        }
+      }
+    }
     for sdef in self.program.structs {
       for fl in sdef.fields {
         if d = fl.default {
@@ -515,7 +527,14 @@ pub class Expander {
 
   pub fn fill_type_name(tn: TypeName): TypeName {
     if sp = tn.splice {
-      return splice_to_type(sp)
+      out = splice_to_type(sp)
+      if tn.nilable {
+        out.nilable = true
+      }
+      for b in tn.bounds {
+        out.bounds.push(fill_type_name(b))
+      }
+      return out
     }
     args: Array(TypeName) = []
     for arg in tn.args {
@@ -530,6 +549,11 @@ pub class Expander {
       members.push(fill_type_name(member))
     }
     tn.members = members
+    bounds: Array(TypeName) = []
+    for b in tn.bounds {
+      bounds.push(fill_type_name(b))
+    }
+    tn.bounds = bounds
     tn
   }
 
@@ -931,7 +955,15 @@ pub class Expander {
 
   pub fn type_name_can_fill(tn: TypeName): Bool {
     if sp = tn.splice {
-      return can_splice_as_type(sp)
+      if !can_splice_as_type(sp) {
+        return false
+      }
+      for b in tn.bounds {
+        if !type_name_can_fill(b) {
+          return false
+        }
+      }
+      return true
     }
     for arg in tn.args {
       if !type_name_can_fill(arg) {
@@ -945,6 +977,11 @@ pub class Expander {
     }
     for member in tn.members {
       if !type_name_can_fill(member) {
+        return false
+      }
+    }
+    for b in tn.bounds {
+      if !type_name_can_fill(b) {
         return false
       }
     }
