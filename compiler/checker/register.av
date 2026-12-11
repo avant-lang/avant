@@ -127,11 +127,33 @@ pub fn (checker_self: Checker) emit_name_taken(emit: String): Bool {
       return true
     }
   }
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      continue
+    }
+    ctor = "${cdef.name}__new"
+    if _ = checker_self.resolver.collide.get(cdef.name) {
+      ctor = "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+    }
+    if ctor == emit {
+      return true
+    }
+  }
   false
 }
 
 pub fn (checker_self: Checker) assign_emit_names {
   used = Set(String).new()
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      continue
+    }
+    ctor = "${cdef.name}__new"
+    if _ = checker_self.resolver.collide.get(cdef.name) {
+      ctor = "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+    }
+    used.add(ctor)
+  }
   for inst in checker_self.instances {
     if inst.emit_name.size > 0 {
       used.add(inst.emit_name)
@@ -300,6 +322,8 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.clear_poison()
   checker_self.note_consts()
   checker_self.check_enum_consts()
+  checker_self.check_reserved_names()
+  checker_self.clear_poison()
   checker_self.check_type_names()
   checker_self.clear_poison()
   checker_self.check_aliases()
@@ -444,6 +468,80 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.program
 }
 
+// Reject user-written declarations whose names collide with compiler-internal
+// prefixes (`__avant_*`) or generated init symbols (`__consts`).
+pub fn (checker_self: Checker) check_reserved_name(name: String, loc: Location): Bool {
+  if loc.path.starts_with("<") {
+    return false
+  }
+  if name.starts_with("__avant_") {
+    checker_self.fail(loc, "names starting with __avant_ are reserved for the compiler")
+    return true
+  }
+  if name == "__consts" {
+    checker_self.fail(loc, "the name __consts is reserved for the compiler")
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) reserved_fn_exempt(fnn: Function): Bool {
+  if fnn.synthetic {
+    return true
+  }
+  if fnn.mod_name == "std.sync" && (fnn.name == "__avant_heal" || fnn.name == "__avant_mutex_poisoned") {
+    return true
+  }
+  if fnn.mod_name == "task" && fnn.name == "__avant_task_error" {
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) check_reserved_names {
+  for sdef in checker_self.program.structs {
+    _ = checker_self.check_reserved_name(sdef.name, sdef.loc)
+    for m in sdef.methods {
+      if !checker_self.reserved_fn_exempt(m) {
+        _ = checker_self.check_reserved_name(m.name, m.loc)
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    _ = checker_self.check_reserved_name(cdef.name, cdef.loc)
+    for m in cdef.methods {
+      if !checker_self.reserved_fn_exempt(m) {
+        _ = checker_self.check_reserved_name(m.name, m.loc)
+      }
+    }
+  }
+  for idef in checker_self.program.interfaces {
+    _ = checker_self.check_reserved_name(idef.name, idef.loc)
+    for m in idef.methods {
+      if !checker_self.reserved_fn_exempt(m) {
+        _ = checker_self.check_reserved_name(m.name, m.loc)
+      }
+    }
+  }
+  for al in checker_self.program.aliases {
+    _ = checker_self.check_reserved_name(al.name, al.loc)
+  }
+  for c in checker_self.program.consts {
+    _ = checker_self.check_reserved_name(c.name, c.loc)
+  }
+  for lb in checker_self.program.libs {
+    _ = checker_self.check_reserved_name(lb.name, lb.loc)
+    for lay in lb.layouts {
+      _ = checker_self.check_reserved_name(lay.name, lay.loc)
+    }
+  }
+  for fnn in checker_self.program.functions {
+    if !checker_self.reserved_fn_exempt(fnn) {
+      _ = checker_self.check_reserved_name(fnn.name, fnn.loc)
+    }
+  }
+}
+
 // A type's name starts with a capital letter,
 // so a capital always tells a type from a value, as snake_case does for
 // constants and enum members; the hint is its CamelCase
@@ -500,6 +598,9 @@ pub fn (checker_self: Checker) check_type_name(name: String, loc: Location, what
   // A generic type's instance carries a name the compiler made (its
   // origin is the declaration, checked itself).
   if t = checker_self.resolver.get_named(name), t.origin.size > 0 {
+    return
+  }
+  if name.starts_with("__avant_") || name == "__consts" {
     return
   }
   if name.size > 0 && !(name[0] >= 65 && name[0] <= 90) {
@@ -1246,7 +1347,7 @@ pub fn (checker_self: Checker) adopt_one_class(cdef: ClassDef) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
       return
     }
-    if id = checker_self.method_index.get(name) {
+    if checker_self.has_ctor_collision(cdef, name) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
     }
   }
@@ -1355,6 +1456,22 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
   }
 }
 
+pub fn (checker_self: Checker) has_ctor_collision(cdef: ClassDef, name: String): Bool {
+  base = "${cdef.name}__new"
+  if !checker_self.method_index.has(base) && !checker_self.method_index.has(name) {
+    return false
+  }
+  for m in checker_self.methods {
+    if m.node.owner_mod != cdef.mod_name {
+      continue
+    }
+    if (m.name == "new" && m.owner == cdef.name) || "${m.owner}__${m.name}" == base || m.node.emit_name == name {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) reserve_constructors {
   for cdef in checker_self.program.classes {
     if cdef.type_params.size > 0 {
@@ -1367,7 +1484,7 @@ pub fn (checker_self: Checker) reserve_constructors {
     if taken = checker_self.find_fn(name) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
     }
-    if id = checker_self.method_index.get(name) {
+    if checker_self.has_ctor_collision(cdef, name) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
     }
   }

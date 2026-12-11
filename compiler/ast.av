@@ -402,6 +402,10 @@ pub class Stmt {
   // lowering then leaves out the walk's mark. False, the default, keeps
   // the mark.
   pub walk_proven: Bool = false
+  // Compiler-generated statement or binding (for-loop internals, tuple
+  // destructuring temps, optional-chaining temps, error-chain bindings),
+  // distinguishing compiler-created locals from user-written names.
+  pub synthetic: Bool = false
 
   fn initialize(self.kind, self.loc) {
   }
@@ -484,6 +488,9 @@ pub class Function {
   // shown in messages as written (checker/entry.av).
   pub entry_void: Bool = false
   pub entry_shown: String = ""
+  // Compiler-generated function or method (for example the synthesized
+  // error text helper), exempt from reserved-prefix checks.
+  pub synthetic: Bool = false
 
   fn initialize(self.loc, self.name) {
     self.emit_name = name
@@ -1187,6 +1194,7 @@ pub fn clone_stmt(s: Stmt): Stmt {
   out.step = s.step
   out.latch = s.latch
   out.lead = s.lead
+  out.synthetic = s.synthetic
   if t = s.declared {
     out.declared = clone_type_name(t)
   }
@@ -1224,6 +1232,7 @@ pub fn clone_function(fnn: Function): Function {
   out.lazy = fnn.lazy
   out.shown_name = fnn.shown_name
   out.has_body = fnn.has_body
+  out.synthetic = fnn.synthetic
   out.box_names.concat(fnn.box_names)
   if sp = fnn.name_splice {
     out.name_splice = clone_expr(sp)

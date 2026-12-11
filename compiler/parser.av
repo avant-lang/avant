@@ -1029,7 +1029,11 @@ pub class Parser {
     loc = expect(tk_enum).loc
     name_tok = expect(tk_ident)
     name = name_tok.value
-    if name.size > 0 && !(name[0] >= 65 && name[0] <= 90) {
+    if name.starts_with("__avant_") {
+      fail(name_tok.loc, "names starting with __avant_ are reserved for the compiler")
+    } else if name == "__consts" {
+      fail(name_tok.loc, "the name __consts is reserved for the compiler")
+    } else if name.size > 0 && !(name[0] >= 65 && name[0] <= 90) {
       fail(name_tok.loc, "an enum's name is a type name, written with a capital first letter: write ${type_camel(name)}")
     }
     if self.current().kind == tk_l_paren {
@@ -2769,6 +2773,7 @@ pub class Parser {
     tmp_st.target = for_name_expr(loc, tmp)
     tmp_st.value = rhs
     tmp_st.op = tk_eq
+    tmp_st.synthetic = true
     into.push(tmp_st)
     for i, tok in names {
       if tok.value != "_" {
@@ -2872,7 +2877,9 @@ pub class Parser {
       s = Stmt.new(st_while, loc)
       s.for_kind = 1
       s.pre.push(for_assign(loc, var_tok.value, first))
-      s.pre.push(for_assign(loc, end_name, end_expr))
+      end_st = for_assign(loc, end_name, end_expr)
+      end_st.synthetic = true
+      s.pre.push(end_st)
       op = tk_less
       self.for_last = ""
       if incl {
@@ -2912,8 +2919,12 @@ pub class Parser {
     }
     s2 = Stmt.new(st_while, loc)
     s2.for_kind = 2
-    s2.pre.push(for_assign(loc, xs_name, first))
-    s2.pre.push(for_assign(loc, idx_name, for_int_expr(loc, 0)))
+    xs_st = for_assign(loc, xs_name, first)
+    xs_st.synthetic = true
+    s2.pre.push(xs_st)
+    idx_st = for_assign(loc, idx_name, for_int_expr(loc, 0))
+    idx_st.synthetic = pos_name.size == 0
+    s2.pre.push(idx_st)
     size_expr = Expr.new(ex_field, loc)
     size_expr.object = for_name_expr(loc, xs_name)
     size_expr.ident = "size"
@@ -2923,6 +2934,7 @@ pub class Parser {
     elem_expr.right = for_name_expr(loc, idx_name)
     elem_set = for_assign(loc, var_tok.value, elem_expr)
     elem_set.for_kind = 4
+    elem_set.synthetic = tuple_binders.size > 0
     s2.body.push(elem_set)
     for ti, ttok in tuple_binders {
       if ttok.value != "_" {
@@ -3676,6 +3688,7 @@ pub class Parser {
           st.cond = cur
           st.bind = tmp_name
           st.opt_chain = true
+          st.synthetic = true
           st.then_body.push(stmt_expr(at, inner_expr))
           st.else_body.push(stmt_expr(at, Expr.new(ex_nil, at)))
           ife = Expr.new(ex_switch, at)
@@ -4849,6 +4862,7 @@ pub fn error_text_method(loc: Location, owner: String, fields: Array(Field)): Fu
   fnn = Function.new(loc, "__avant_error_text")
   fnn.owner = owner
   fnn.vis = true
+  fnn.synthetic = true
   fnn.return_type = TypeName.new(loc, "String")
   cause: Field? = nil
   for f in fields {
@@ -4870,6 +4884,7 @@ pub fn error_text_method(loc: Location, owner: String, fields: Array(Field)): Fu
       ret = stmt_return(loc, error_chain_text(loc, c))
       st = Stmt.new(st_if, loc)
       st.bind = "__avant_cause"
+      st.synthetic = true
       st.cond = error_self_field(loc, "cause")
       st.then_body.push(ret)
       fnn.body.push(st)
@@ -5098,7 +5113,9 @@ pub const range_kind_pending = 10
 pub fn range_loop(loc: Location, var: String, first: Expr, end_expr: Expr, end_name: String, incl: Bool, rb: RangeBy, raw_body: Array(Stmt), latched: Bool): Stmt {
   s = Stmt.new(st_while, loc)
   s.pre.push(range_assign(loc, var, first))
-  s.pre.push(range_assign(loc, end_name, end_expr))
+  end_st = range_assign(loc, end_name, end_expr)
+  end_st.synthetic = true
+  s.pre.push(end_st)
   if named = rb.named {
     s.for_kind = range_kind_pending
     step = named
@@ -5147,7 +5164,9 @@ pub fn range_build(s: Stmt, loc: Location, var: String, end_name: String, incl: 
   lo_name = "${end_name}_lo"
   rs.down = true
   rs.lo = lo_name
-  s.pre.push(range_assign(loc, lo_name, range_name(loc, var)))
+  lo_st = range_assign(loc, lo_name, range_name(loc, var))
+  lo_st.synthetic = true
+  s.pre.push(lo_st)
   // The first value, set only when the range is not empty (so `end -
   // 1` never goes below Int's least value): the top, the end itself
   // (`..=`) or the value before it (`..`), lowered to the last value of

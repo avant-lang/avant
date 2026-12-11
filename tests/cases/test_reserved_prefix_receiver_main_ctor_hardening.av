@@ -1,0 +1,293 @@
+// Regression tests covering reserved compiler-prefix declarations (__avant_* and
+// __consts), custom-named receiver reassignment and FFI out-parameter refusals,
+// direct calls and function-value uses of root main, root-module methods named
+// main and run alongside fn run, cross-module colliding class constructors,
+// freeze helper symbol separation, lib avant_entry alongside fallible main,
+// user-named __for_k/__for_v hash loop bindings, dunder local outer-name and
+// loop-variable checks, and user locals prefixed with __tup.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. User function with __avant_ prefix cannot bypass Mutex.with isolation.
+  t.test("reserved-avant-prefix-fn-isolation-rejected", () {
+    p = "${dir}/avant_prefix_fn.av"
+    _ = fs.write(p, "import std.sync\n\nclass Box {\n  pub n: Int = 1\n}\n\nfn __avant_clone_same(b: Box): Box {\n  b\n}\n\nfn main {\n  m = sync.Mutex(Box).new(Box.new())\n  leaked = m.with (b) {\n    __avant_clone_same(b)\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 1b. User class with __avant_ prefix is rejected.
+  t.test("reserved-avant-prefix-class-rejected", () {
+    p = "${dir}/avant_prefix_class.av"
+    _ = fs.write(p, "class __avant_foo {}\n\nfn main {}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 1c. User struct with __avant_ prefix is rejected.
+  t.test("reserved-avant-prefix-struct-rejected", () {
+    p = "${dir}/avant_prefix_struct.av"
+    _ = fs.write(p, "struct __avant_bar {}\n\nfn main {}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 1d. User enum with __avant_ prefix is rejected.
+  t.test("reserved-avant-prefix-enum-rejected", () {
+    p = "${dir}/avant_prefix_enum.av"
+    _ = fs.write(p, "enum __avant_e {\n  a\n}\n\nfn main {}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 1e. User const with __avant_ prefix is rejected.
+  t.test("reserved-avant-prefix-const-rejected", () {
+    p = "${dir}/avant_prefix_const.av"
+    _ = fs.write(p, "const __avant_c = 1\n\nfn main {}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 1f. User lib with __avant_ prefix is rejected.
+  t.test("reserved-avant-prefix-lib-rejected", () {
+    p = "${dir}/avant_prefix_lib.av"
+    _ = fs.write(p, "lib __avant_l {\n  fun abs(x: Int32): Int32\n}\n\nfn main {}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 1g. User method with __avant_ prefix is rejected.
+  t.test("reserved-avant-prefix-method-rejected", () {
+    p = "${dir}/avant_prefix_method.av"
+    _ = fs.write(p, "class Holder {\n  pub fn __avant_m {}\n}\n\nfn main {}\n")
+    t.rejects(p, "names starting with __avant_ are reserved for the compiler")
+    nil
+  })
+
+  // 2a. Custom-named receiver reassignment in initialize is rejected.
+  t.test("custom-receiver-reassign-in-initialize-rejected", () {
+    p = "${dir}/custom_recv_init_reassign.av"
+    _ = fs.write(p, "const class Box {\n  pub v: Int = 0\n}\n\nfn (me: Box) initialize(other: Box?) {\n  if o = other {\n    me = o\n    me.v = 999\n  }\n}\n\nfn main {\n  b1 = Box.new(nil)\n  _ = Box.new(b1)\n}\n")
+    t.rejects(p, "cannot assign to me")
+    nil
+  })
+
+  // 2b. Compound assignment to a custom-named receiver is rejected.
+  t.test("custom-receiver-compound-assign-rejected", () {
+    p = "${dir}/custom_recv_compound_assign.av"
+    _ = fs.write(p, "fn (me: Int) bump {\n  me += 1\n}\n\nfn main {\n  x = 1\n  x.bump()\n}\n")
+    t.rejects(p, "cannot assign to me")
+    nil
+  })
+
+  // 3. Taking &me as an FFI out-parameter on a custom-named receiver is rejected.
+  t.test("custom-receiver-ffi-outparam-rejected", () {
+    p = "${dir}/custom_recv_ffi_outparam.av"
+    _ = fs.write(p, "lib m {\n  fun f(p: Ptr(Int32)): Int32\n}\n\nfn (me: Int32) g {\n  _ = m.f(&me)\n}\n\nfn main {}\n")
+    t.rejects(p, "&x takes a local, not a field, an element or a value")
+    nil
+  })
+
+  // 4a. Using main as a bare function value is rejected.
+  t.test("main-as-fn-value-rejected", () {
+    p = "${dir}/main_fn_value.av"
+    _ = fs.write(p, "fn main {\n  f = main\n  _ = f\n}\n")
+    t.rejects(p, "cannot use main as a function value: main is the program's entry point")
+    nil
+  })
+
+  // 4b. Passing main as a C callback function pointer is rejected.
+  t.test("main-as-c-callback-rejected", () {
+    p = "${dir}/main_c_callback.av"
+    _ = fs.write(p, "lib c {\n  fun take(cb: fn())\n}\n\nfn main {\n  c.take(main)\n}\n")
+    t.rejects(p, "cannot use main as a function value: main is the program's entry point")
+    nil
+  })
+
+  // 5a. Direct call to root main() is rejected.
+  t.test("direct-call-main-rejected", () {
+    p = "${dir}/direct_call_main.av"
+    _ = fs.write(p, "fn main {\n  if false {\n    main()\n  }\n}\n")
+    t.rejects(p, "cannot call main directly: main is the program's entry point")
+    nil
+  })
+
+  // 5b. Calling root main() inside spawn is rejected.
+  t.test("spawn-call-main-rejected", () {
+    p = "${dir}/spawn_call_main.av"
+    _ = fs.write(p, "fn main {\n  if false {\n    h = spawn {\n      main()\n    }\n    _ = h.join()\n  }\n}\n")
+    t.rejects(p, "cannot call main directly: main is the program's entry point")
+    nil
+  })
+
+  // 5c. A method named main on a class is allowed and runs cleanly.
+  t.test("method-named-main-allowed", () {
+    p = "${dir}/method_named_main.av"
+    _ = fs.write(p, "class Runner {\n  pub fn main: Int {\n    42\n  }\n}\n\nfn main {\n  puts(Runner.new().main())\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "method named main compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "42", "method named main returns 42")
+    } else _ {
+      t.fail("failed to run method_named_main test")
+    }
+    nil
+  })
+
+  // 6a. Root-module class method named main alongside top-level fn run builds and runs cleanly.
+  t.test("root-method-main-with-fn-run-allowed", () {
+    p = "${dir}/root_method_main_fn_run.av"
+    _ = fs.write(p, "class Foo {\n  pub fn main {}\n}\n\nfn run {\n  _ = Foo.new()\n  puts(\"ok\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "class method main with fn run compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "ok", "class method main with fn run prints ok")
+    } else _ {
+      t.fail("failed to run root_method_main_fn_run test")
+    }
+    nil
+  })
+
+  // 6b. Root-module class method named run alongside top-level fn run builds and runs cleanly.
+  t.test("root-method-run-with-fn-run-allowed", () {
+    p = "${dir}/root_method_run_fn_run.av"
+    _ = fs.write(p, "fn run {\n  _ = Foo.new()\n  puts(\"ok\")\n}\n\nclass Foo {\n  pub fn run {}\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "class method run with fn run compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "ok", "class method run with fn run prints ok")
+    } else _ {
+      t.fail("failed to run root_method_run_fn_run test")
+    }
+    nil
+  })
+
+  // 7. Cross-module colliding classes with synthesized constructors both build and run cleanly.
+  t.test("cross-module-colliding-classes-construct-allowed", () {
+    sub = "${dir}/ctor_collide_classes"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub class Foo {\n  pub x: Int = 0\n\n  pub fn initialize(self.x) {}\n}\n")
+    _ = fs.write("${sub}/b.av", "pub class Foo {\n  pub y: Int = 0\n\n  pub fn initialize(self.y) {}\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  fa = a.Foo.new(1)\n  fb = b.Foo.new(2)\n  puts(\"\${fa.x},\${fb.y}\")\n}\n")
+    if run_res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(run_res.status, 0, "cross-module colliding classes compile and run: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "1,2", "cross-module colliding classes construct cleanly")
+    } else _ {
+      t.fail("failed to run ctor_collide_classes test")
+    }
+    nil
+  })
+
+  // 7b. Cross-module method A.B__new does not falsely collide with another module's class A__B constructor.
+  t.test("cross-module-method-does-not-collide-with-other-module-ctor-allowed", () {
+    sub = "${dir}/ctor_cross_mod_method"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub class A {\n  pub fn B__new: Int {\n    7\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "pub class A__B {\n  pub x: Int = 9\n\n  pub fn initialize(self.x) {}\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  bb = b.A__B.new(9)\n  puts(\"\${a.A.new().B__new()},\${bb.x}\")\n}\n")
+    if run_res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(run_res.status, 0, "cross-module A.B__new and A__B compile and run: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "7,9", "cross-module A.B__new and A__B produce 7,9")
+    } else _ {
+      t.fail("failed to run ctor_cross_mod_method test")
+    }
+    nil
+  })
+
+  // 8. User function named __freeze_c_0 does not collide with generated freeze helper symbol.
+  t.test("user-fn-freeze-c-0-with-spawn-allowed", () {
+    p = "${dir}/user_freeze_c_0.av"
+    _ = fs.write(p, "const class Item {\n  pub xs: Array(Int) = [7]\n}\n\nfn __freeze_c_0: Int {\n  1\n}\n\nfn main {\n  it = Item.new()\n  h = spawn {\n    it.xs[0]\n  }\n  v = h.join() ?? 0\n  puts(__freeze_c_0() + v)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "user __freeze_c_0 with spawn compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "8", "user __freeze_c_0 with spawn produces 8")
+    } else _ {
+      t.fail("failed to run user_freeze_c_0 test")
+    }
+    nil
+  })
+
+  // 9. User function named __consts is rejected as reserved.
+  t.test("reserved-consts-fn-rejected", () {
+    p = "${dir}/reserved_consts_fn.av"
+    _ = fs.write(p, "const xs = [1, 2]\n\nfn __consts {}\n\nfn main {\n  puts(xs.size)\n}\n")
+    t.rejects(p, "the name __consts is reserved for the compiler")
+    nil
+  })
+
+  // 10. User lib avant_entry alongside fallible main: Void | E builds and runs cleanly.
+  t.test("lib-avant-entry-with-fallible-main-allowed", () {
+    p = "${dir}/lib_avant_entry.av"
+    _ = fs.write(p, "lib avant_entry {\n  fun abs(x: Int32): Int32\n}\n\nclass E: Error {\n  pub fn message: String {\n    \"err\"\n  }\n}\n\nfn main: Void | E {\n  puts(avant_entry.abs(-3))\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "lib avant_entry with fallible main compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "3", "lib avant_entry calls abs(-3) -> 3")
+    } else _ {
+      t.fail("failed to run lib_avant_entry test")
+    }
+    nil
+  })
+
+  // 11. User-named __for_k and __for_v in a hash for-loop load key and value normally.
+  t.test("user-for-k-v-in-hash-loop-allowed", () {
+    p = "${dir}/user_for_k_v_hash.av"
+    _ = fs.write(p, "fn main {\n  h = [\"a\": 10]\n  for __for_k, __for_v in h {\n    puts(\"\${__for_k}=\${__for_v}\")\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "for __for_k, __for_v in hash compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "a=10", "for __for_k, __for_v in hash prints a=10")
+    } else _ {
+      t.fail("failed to run user_for_k_v_hash test")
+    }
+    nil
+  })
+
+  // 12a. Outer dunder local name is refused in an if-binding.
+  t.test("dunder-local-if-bind-outer-name-rejected", () {
+    p = "${dir}/dunder_if_bind_outer.av"
+    _ = fs.write(p, "fn main {\n  __x = 1\n  opt: Int? = nil\n  if __x = opt {\n    puts(__x)\n  }\n}\n")
+    t.rejects(p, "__x already names a variable here")
+    nil
+  })
+
+  // 12b. Outer dunder local name is shadowed (not clobbered) by a range for-loop header.
+  t.test("dunder-local-for-range-outer-name-shadowed", () {
+    p = "${dir}/dunder_for_range_outer.av"
+    _ = fs.write(p, "fn main {\n  __i = 1\n  for __i in 0..3 {\n  }\n  puts(__i)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "dunder range shadow compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "1", "outer __i remains 1 after shadowing for-loop")
+    } else _ {
+      t.fail("failed to run dunder_for_range_outer test")
+    }
+    nil
+  })
+
+  // 12c. Assigning to a dunder range loop counter is rejected.
+  t.test("dunder-local-range-loop-assign-rejected", () {
+    p = "${dir}/dunder_for_range_assign.av"
+    _ = fs.write(p, "fn main {\n  for __i in 0..3 {\n    __i = 9\n  }\n}\n")
+    t.rejects(p, "cannot assign to __i")
+    nil
+  })
+
+  // 13. User local named __tuple1 is not misclassified as a synthetic tuple destructuring temp.
+  t.test("user-tuple1-local-allowed", () {
+    p = "${dir}/user_tuple1_local.av"
+    _ = fs.write(p, "fn main {\n  __tuple1 = 42\n  puts(__tuple1)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "user local __tuple1 compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "42", "user local __tuple1 prints 42")
+    } else _ {
+      t.fail("failed to run user_tuple1_local test")
+    }
+    nil
+  })
+
+  t.finish()
+}

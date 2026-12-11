@@ -1648,7 +1648,7 @@ pub class Checker {
   // has none.
   pub fn check_else_bind(stmt: Stmt): Ty? {
     n = stmt.else_bind
-    if n != "_" && !n.starts_with("__") {
+    if n != "_" && !stmt.synthetic {
       if old = lookup(n) {
         // As the condition's own binding: the else block's name is that
         // block's own, so an existing name would be hidden in it.
@@ -2039,8 +2039,8 @@ pub class Checker {
         return
       }
       if target.kind == ex_name && !target.implicit_field {
-        if target.ident == "self" {
-          fail(stmt.loc, "cannot assign to self")
+        if target.ident == "self" || (self.self_name.size > 0 && target.ident == self.self_name) {
+          fail(stmt.loc, "cannot assign to ${target.ident}")
           return
         }
         if declared = stmt.declared {
@@ -2100,7 +2100,7 @@ pub class Checker {
         if reject_clayout_value(got, value.loc) {
           return
         }
-        if target.ident.starts_with("__tup") && target.ident.size > 6 {
+        if stmt.synthetic && target.ident.starts_with("__tup") && target.ident.size > 6 {
           arity_s = target.ident.slice(5, 6)
           if !(got.is_struct() && got.mod_name == "prelude_tuples" && "${got.ty_args.size}" == arity_s) {
             fail(stmt.loc, "cannot destructure ${got.show()} into ${arity_s} variables: expected a ${arity_s}-element tuple")
@@ -2290,8 +2290,8 @@ pub class Checker {
         return
       }
       if target.kind == ex_name && !target.implicit_field {
-        if target.ident == "self" {
-          fail(stmt.loc, "cannot assign to self")
+        if target.ident == "self" || (self.self_name.size > 0 && target.ident == self.self_name) {
+          fail(stmt.loc, "cannot assign to ${target.ident}")
           return
         }
         if lookup(target.ident).is_nil() && implicit_field(target.ident).is_some() {
@@ -2621,7 +2621,7 @@ pub class Checker {
       fail(guard.loc, "an else guard names the failure it reads: write `else e { ... }`; to leave without reading it, write `?? return`, `?? break` or `?? continue`")
       return left
     }
-    if guard.ident != "_" && !guard.ident.starts_with("__") {
+    if guard.ident != "_" {
       if old = lookup(guard.ident) {
         fail(guard.loc, "else ${guard.ident}: ${guard.ident} already names a variable here; the name an else guard binds is its block's own and ends with it (it would hide ${guard.ident} there): give the failure a new name")
         return left
@@ -6302,7 +6302,28 @@ pub class Checker {
     if has_want {
       expected = want
     }
-    return dispatch_call(expr, expected)
+    res = dispatch_call(expr, expected)
+    if expr.callee == "main" && is_root_main_emit(expr.resolved) {
+      fail(expr.loc, "cannot call main directly: main is the program's entry point")
+    }
+    return res
+  }
+
+  pub fn is_root_main(fnn: Function): Bool {
+    !fn_is_method(fnn) && fnn.name == "main" && (fnn.mod_name == self.root_module || self.root_module.size == 0)
+  }
+
+  pub fn is_root_main_emit(emit: String): Bool {
+    if emit.size == 0 {
+      return false
+    }
+    for idx in fn_indices_named("main") {
+      sig = self.functions[idx]
+      if sig.node.emit_name == emit && is_root_main(sig.node) {
+        return true
+      }
+    }
+    false
   }
 
   // Whether an array literal's argument type t (check_call_arg) fits the
@@ -6692,7 +6713,7 @@ pub class Checker {
           return false
         }
         if x = arg.inner {
-          if x.kind != ex_name || x.implicit_field || x.ident == "self" {
+          if x.kind != ex_name || x.implicit_field || x.ident == "self" || (self.self_name.size > 0 && x.ident == self.self_name) {
             fail(x.loc, "&x takes a local, not a field, an element or a value: copy it into a local, pass &local, then store it back")
             return false
           }
@@ -7112,7 +7133,11 @@ pub class Checker {
               expr.receiver = nil
               return check_json_call(expr)
             }
-            return dispatch_qualified_call(expr, recv.ident)
+            res = dispatch_qualified_call(expr, recv.ident)
+            if expr.callee == "main" && is_root_main_emit(expr.resolved) {
+              fail(expr.loc, "cannot call main directly: main is the program's entry point")
+            }
+            return res
           }
         }
       }

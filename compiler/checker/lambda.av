@@ -588,6 +588,10 @@ pub fn (checker_self: Checker) check_fn_ref(expr: Expr, want: Ty): Ty {
   }
   if cands.size == 1 {
     chosen = cands[0]
+    if checker_self.is_root_main(chosen.node) {
+      checker_self.fail(expr.loc, "cannot use main as a function value: main is the program's entry point")
+      return checker_self.t_int()
+    }
     if checker_self.fn_ref_check_hasher(chosen, expr.loc) {
       return checker_self.t_int()
     }
@@ -640,6 +644,10 @@ pub fn (checker_self: Checker) check_fn_ref_bare(expr: Expr): Ty? {
   }
   if cands.size == 1 {
     chosen = cands[0]
+    if checker_self.is_root_main(chosen.node) {
+      checker_self.fail(expr.loc, "cannot use main as a function value: main is the program's entry point")
+      return checker_self.t_int()
+    }
     if checker_self.fn_ref_check_hasher(chosen, expr.loc) {
       return checker_self.t_int()
     }
@@ -694,6 +702,10 @@ pub fn (checker_self: Checker) check_qualified_fn_value(expr: Expr, mod: String,
   }
   if cands.size == 1 {
     chosen = cands[0]
+    if checker_self.is_root_main(chosen.node) {
+      checker_self.fail(expr.loc, "cannot use main as a function value: main is the program's entry point")
+      return checker_self.t_int()
+    }
     if checker_self.fn_ref_check_hasher(chosen, expr.loc) {
       return checker_self.t_int()
     }

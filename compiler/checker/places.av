@@ -231,25 +231,25 @@ fn shadow_rename_stmt(st: Stmt, map: Hash(String, String)) {
     inner_binds: Array(String) = []
     if st.for_kind == 1 || st.for_kind == range_kind_pending {
       if st.pre.size > 0 {
-        if t = st.pre[0].target, t.ident.size > 0 && t.ident != "_" && !t.ident.starts_with("__") {
+        if t = st.pre[0].target, !st.pre[0].synthetic && t.ident.size > 0 && t.ident != "_" {
           inner_binds.push(t.ident)
         }
       }
     } else if st.for_kind == 2 {
       if st.pre.size > 1 {
-        if pi = st.pre[1].target, pi.ident.size > 0 && pi.ident != "_" && !pi.ident.starts_with("__") {
+        if pi = st.pre[1].target, !st.pre[1].synthetic && pi.ident.size > 0 && pi.ident != "_" {
           inner_binds.push(pi.ident)
         }
       }
       bi = 0
       while bi < st.body.size && (st.body[bi].for_kind == 4 || st.body[bi].for_kind == 5) {
-        if bt = st.body[bi].target, bt.ident.size > 0 && bt.ident != "_" && !bt.ident.starts_with("__") {
+        if bt = st.body[bi].target, !st.body[bi].synthetic && bt.ident.size > 0 && bt.ident != "_" {
           inner_binds.push(bt.ident)
         }
         bi += 1
       }
     } else if st.for_kind == 9 && st.body.size > 4 {
-      if t9 = st.body[4].target, t9.ident.size > 0 && t9.ident != "_" && !t9.ident.starts_with("__") {
+      if t9 = st.body[4].target, !st.body[4].synthetic && t9.ident.size > 0 && t9.ident != "_" {
         inner_binds.push(t9.ident)
       }
     }
@@ -336,7 +336,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   if stmt.for_kind == 1 && stmt.pre.size > 0 {
     if t = stmt.pre[0].target {
       name = t.ident
-      if name.size > 0 && name != "_" && !name.starts_with("__") {
+      if !stmt.pre[0].synthetic && name.size > 0 && name != "_" {
         if _ = checker_self.lookup(name) {
           fresh = checker_self.shadow_fresh(name)
           t.ident = fresh
@@ -353,7 +353,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   if stmt.for_kind == 2 && stmt.body.size > 0 && (stmt.body[0].for_kind == 4 || stmt.body[0].for_kind == 5) {
     pos_map = Hash(String, String).new()
     if stmt.pre.size > 1 {
-      if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") && pi.ident != "_" {
+      if pi = stmt.pre[1].target, !stmt.pre[1].synthetic && pi.ident != "_" {
         if _ = checker_self.lookup(pi.ident) {
           fresh = checker_self.shadow_fresh(pi.ident)
           pos_map[pi.ident] = fresh
@@ -372,7 +372,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
     while bi < stmt.body.size && (stmt.body[bi].for_kind == 4 || stmt.body[bi].for_kind == 5) {
       if t = stmt.body[bi].target {
         name = t.ident
-        if name.size > 0 && name != "_" && !name.starts_with("__") {
+        if !stmt.body[bi].synthetic && name.size > 0 && name != "_" {
           if _ = checker_self.lookup(name) {
             fresh = checker_self.shadow_fresh(name)
             t.ident = fresh
@@ -391,7 +391,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   }
   if stmt.for_kind == 8 && stmt.body.size > 0 {
     name = stmt.body[0].bind
-    if name.size > 0 && name != "_" && !name.starts_with("__") {
+    if !stmt.body[0].synthetic && name.size > 0 && name != "_" {
       if _ = checker_self.lookup(name) {
         fresh = checker_self.shadow_fresh(name)
         stmt.body[0].bind = fresh
@@ -403,7 +403,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   if stmt.for_kind == 9 && stmt.body.size > 4 {
     if t9 = stmt.body[4].target {
       name = t9.ident
-      if name.size > 0 && name != "_" && !name.starts_with("__") {
+      if !stmt.body[4].synthetic && name.size > 0 && name != "_" {
         if _ = checker_self.lookup(name) {
           fresh = checker_self.shadow_fresh(name)
           t9.ident = fresh
@@ -426,7 +426,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
 // the loop's own check.
 pub fn (checker_self: Checker) refuse_bind_outer_name(st: Stmt, at: Location) {
   name = st.bind
-  if name.size == 0 || name == "_" || st.for_kind == 7 || name.starts_with("__") {
+  if name.size == 0 || name == "_" || st.for_kind == 7 || st.synthetic {
     return
   }
   if old = checker_self.lookup(name) {
@@ -549,7 +549,7 @@ pub fn (checker_self: Checker) check_enum_lit(expr: Expr, has_want: Bool, want: 
 pub fn (checker_self: Checker) refuse_block_param_outer(b: Block, what: String) {
   map = Hash(String, String).new()
   for i, name in b.params {
-    if name.size > 0 && name != "_" && !name.starts_with("__") {
+    if name.size > 0 && name != "_" && !name.starts_with("__avant_") {
       if _ = checker_self.lookup(name) {
         fresh = checker_self.shadow_fresh(name)
         b.params[i] = fresh
@@ -834,7 +834,7 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
     if stmt.pre.size < 2 || stmt.body.size < 2 {
       return ""
     }
-    pos = if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") { pi.ident } else { "" }
+    pos = if pi = stmt.pre[1].target, !stmt.pre[1].synthetic { pi.ident } else { "" }
     if pty.is_array() && pos.size == 0 {
       if v = pre0.value, src = string_of_fields(v) {
         checker_self.for_fields(stmt, src)
@@ -943,7 +943,7 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
     if checker_self.name_failed(pt.ident) {
       return false
     }
-    pos = if !pi.ident.starts_with("__for") { pi.ident } else { "" }
+    pos = if !stmt.pre[1].synthetic { pi.ident } else { "" }
     base = pt.ident[..pt.ident.size - 2]
     params: Array(String) = []
     if pos.size > 0 && pty.is_struct() && pty.mod_name == "std.http" && (pty.origin == "Headers" || pty.name == "Headers") {
@@ -970,9 +970,9 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
       if r = v.receiver, rt = r.ty, rt.is_hash() && !rt.is_set() {
         if v.callee == "keys" {
           params.push(el.ident)
-          params.push("${base}v")
+          params.push("_")
         } else {
-          params.push("${base}k")
+          params.push("_")
           params.push(el.ident)
         }
         pre0.value = r
@@ -1288,7 +1288,7 @@ pub fn (checker_self: Checker) note_for_position(stmt: Stmt) {
   if stmt.for_kind != 2 || stmt.pre.size < 2 {
     return
   }
-  if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") {
+  if pi = stmt.pre[1].target, !stmt.pre[1].synthetic {
     i = checker_self.walk.for_names.size - 1
     while i >= 0 {
       if checker_self.walk.for_names[i] == pi.ident {

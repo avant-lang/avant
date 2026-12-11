@@ -562,7 +562,7 @@ pub class MirLower {
         return
       }
       self.lw_fn_syms[f.emit_name] = sym
-      if (f.name == "__avant_key_hash" || f.name == "__avant_key_eq") && f.inst_args.size == 1 {
+      if !fn_is_method(f) && (f.name == "__avant_key_hash" || f.name == "__avant_key_eq") && f.inst_args.size == 1 {
         self.lw_key_syms["${f.name}:${canon_ty_key(f.inst_args[0])}"] = sym
       }
     }
@@ -583,11 +583,13 @@ pub class MirLower {
     has_main = false
     run_fn: Function? = nil
     for f in fns {
-      if f.name == "main" && f.mod_name == p.root_module {
-        has_main = true
-      }
-      if f.name == "run" && f.mod_name == p.root_module {
-        run_fn = f
+      if !fn_is_method(f) && f.mod_name == p.root_module {
+        if f.name == "main" {
+          has_main = true
+        }
+        if f.name == "run" {
+          run_fn = f
+        }
       }
     }
     i = 0
