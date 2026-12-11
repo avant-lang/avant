@@ -207,10 +207,19 @@ static __attribute__((noinline, cold)) void hash_seed_draw_once(void) {
   uint32_t v = 0;
   uint64_t k[4];
   int i;
-  const char *fixed = getenv("AVANT_HASH_SEED");
+  int has_fixed = 0;
   int drawn = 0;
-  if (fixed && *fixed) {
-    v = (uint32_t)strtoul(fixed, NULL, 10);
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *fixed = getenv("AVANT_HASH_SEED");
+    if (fixed && *fixed) {
+      v = (uint32_t)strtoul(fixed, NULL, 10);
+      has_fixed = 1;
+    }
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (has_fixed) {
+    /* Fixed seed parsed under avant_env_mu. */
   } else if (getrandom(&v, sizeof v, GRND_NONBLOCK) == (ssize_t)sizeof v &&
              getrandom(k, sizeof k, GRND_NONBLOCK) == (ssize_t)sizeof k) {
     drawn = 1;

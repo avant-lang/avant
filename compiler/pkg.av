@@ -179,12 +179,15 @@ pub fn pkg_git_source(git: String, manifest_dir: String): String {
 // else the remote's branch, a tag, or anything else git resolves; ""
 // when nothing does.
 pub fn pkg_resolve(dest: String, rev: String, tag: String): String {
+  if rev.size == 0 || rev[0] == 45 {
+    return ""
+  }
   if pkg_is_sha(rev) {
-    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "${rev}^{commit}"], "${tag}-sha")
+    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "--end-of-options", "${rev}^{commit}"], "${tag}-sha")
     return got
   }
   for cand in ["refs/remotes/origin/${rev}", "refs/tags/${rev}", rev] {
-    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "${cand}^{commit}"], "${tag}-rev")
+    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "--end-of-options", "${cand}^{commit}"], "${tag}-rev")
     if pkg_is_sha(got) {
       return got
     }

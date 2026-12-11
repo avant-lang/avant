@@ -2700,9 +2700,11 @@ static void tmp_create(void) {
         memcpy(base_buf, ev, elen + 1);
         base = base_buf;
       } else {
+        memcpy(base_buf, ev, sizeof base_buf - 1);
+        base_buf[sizeof base_buf - 1] = '\0';
         pthread_mutex_unlock(&avant_env_mu);
         errno = ENAMETOOLONG;
-        tmp_die("use TMPDIR", ev);
+        tmp_die("use TMPDIR", base_buf);
       }
     }
   }

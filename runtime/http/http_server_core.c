@@ -452,14 +452,19 @@ static void conn_read_arm(Conn *conn, struct us_socket_t *s) {
  * other value is ignored. */
 #define WS_WRITE_CHUNK 1073741824
 static size_t http_ws_write_chunk(void) {
-  const char *v = getenv("AVANT_HTTP_WS_WRITE_CHUNK");
-  if (v && v[0] >= '0' && v[0] <= '9') {
-    long n = strtol(v, NULL, 10);
-    if (n >= 4096 && n <= WS_WRITE_CHUNK) {
-      return (size_t)n;
+  size_t chunk = WS_WRITE_CHUNK;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_HTTP_WS_WRITE_CHUNK");
+    if (v && v[0] >= '0' && v[0] <= '9') {
+      long n = strtol(v, NULL, 10);
+      if (n >= 4096 && n <= WS_WRITE_CHUNK) {
+        chunk = (size_t)n;
+      }
     }
   }
-  return WS_WRITE_CHUNK;
+  pthread_mutex_unlock(&avant_env_mu);
+  return chunk;
 }
 
 static HttpLoop *loop_of_socket(struct us_socket_t *s) {

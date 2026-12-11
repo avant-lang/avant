@@ -857,15 +857,19 @@ static void pool_resume(void) {
 static long pool_retire_limit(void) {
   long ms = __atomic_load_n(&pool_retire_ms, __ATOMIC_RELAXED);
   if (ms < 0) {
-    const char *v = getenv("AVANT_POOL_RETIRE_MS");
     ms = POOL_RETIRE_MS;
-    if (v && *v) {
-      char *end = NULL;
-      long x = strtol(v, &end, 10);
-      if (end && *end == 0 && x >= 10 && x <= 86400000) {
-        ms = x;
+    pthread_mutex_lock(&avant_env_mu);
+    {
+      const char *v = getenv("AVANT_POOL_RETIRE_MS");
+      if (v && *v) {
+        char *end = NULL;
+        long x = strtol(v, &end, 10);
+        if (end && *end == 0 && x >= 10 && x <= 86400000) {
+          ms = x;
+        }
       }
     }
+    pthread_mutex_unlock(&avant_env_mu);
     __atomic_store_n(&pool_retire_ms, ms, __ATOMIC_RELAXED);
   }
   return ms;
@@ -876,15 +880,19 @@ static long pool_retire_limit(void) {
 static long pool_watch_limit(void) {
   long ms = __atomic_load_n(&pool_watch_ms, __ATOMIC_RELAXED);
   if (ms < 0) {
-    const char *v = getenv("AVANT_POOL_WATCHDOG_MS");
     ms = POOL_WATCHDOG_MS;
-    if (v && *v) {
-      char *end = NULL;
-      long x = strtol(v, &end, 10);
-      if (end && *end == 0 && (x == 0 || (x >= 100 && x <= 86400000))) {
-        ms = x;
+    pthread_mutex_lock(&avant_env_mu);
+    {
+      const char *v = getenv("AVANT_POOL_WATCHDOG_MS");
+      if (v && *v) {
+        char *end = NULL;
+        long x = strtol(v, &end, 10);
+        if (end && *end == 0 && (x == 0 || (x >= 100 && x <= 86400000))) {
+          ms = x;
+        }
       }
     }
+    pthread_mutex_unlock(&avant_env_mu);
     __atomic_store_n(&pool_watch_ms, ms, __ATOMIC_RELAXED);
   }
   return ms;
@@ -1392,15 +1400,20 @@ static long tile_cpus_in_list(const char *path) {
 }
 
 static long tile_env_size(const char *name, long dflt) {
-  const char *v = getenv(name);
-  if (v && *v) {
-    char *end = NULL;
-    long x = strtol(v, &end, 10);
-    if (end && *end == 0 && x > 0) {
-      return x;
+  long res = dflt;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv(name);
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && x > 0) {
+        res = x;
+      }
     }
   }
-  return dflt;
+  pthread_mutex_unlock(&avant_env_mu);
+  return res;
 }
 
 /* The sizes used when the C library cannot read the caches (some
@@ -1415,8 +1428,13 @@ static void tile_cache_init(void) {
   /* AVANT_TILE_CACHE_UNKNOWN=1 takes every reading as failed:
    * tests/cases/test_loop_tiles.av reaches the fixed sizes with it; not
    * a user knob. */
-  const char *unk = getenv("AVANT_TILE_CACHE_UNKNOWN");
-  int unknown = unk && strcmp(unk, "1") == 0;
+  int unknown;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *unk = getenv("AVANT_TILE_CACHE_UNKNOWN");
+    unknown = unk && strcmp(unk, "1") == 0;
+  }
+  pthread_mutex_unlock(&avant_env_mu);
   if (unknown || l2 <= 0) {
     l2 = TILE_FALLBACK_L2;
   }
@@ -1489,14 +1507,18 @@ avant_int avant_tile_fit(avant_int bytes, avant_int level, avant_int unit) {
  * the limit's message with a few waiting tasks; not a user knob. */
 static long pool_thread_limit(long n) {
   long lim = POOL_THREAD_LIMIT;
-  const char *v = getenv("AVANT_POOL_THREAD_LIMIT");
-  if (v && *v) {
-    char *end = NULL;
-    long x = strtol(v, &end, 10);
-    if (end && *end == 0 && x >= 2 && x < lim) {
-      lim = x;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_POOL_THREAD_LIMIT");
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && x >= 2 && x < lim) {
+        lim = x;
+      }
     }
   }
+  pthread_mutex_unlock(&avant_env_mu);
   return n > lim ? n : lim;
 }
 

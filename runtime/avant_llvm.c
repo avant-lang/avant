@@ -21,6 +21,7 @@
  * API, and LLVM's own fatal error path (which should not be reachable for
  * a verified module) is redirected to a one-line message and exit(70).
  */
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,7 @@
 #include <llvm/Config/llvm-config.h>
 
 #include "avant_rt.h"
+#include "avant_gc.h"
 
 /* Defined in the X86 target libraries; declared here because llvm-c/Target.h
  * only offers them through macros over every configured target. */
@@ -103,14 +105,20 @@ static void on_fatal(const char *reason) {
 static int g_loop_align = 0;
 
 static int loop_align(void) {
-  if (!g_loop_align) {
-    const char *v = getenv("AVANT_LOOP_ALIGN");
-    g_loop_align = 32;
-    if (v && v[0]) {
-      g_loop_align = strcmp(v, "16") == 0 ? 16 : strcmp(v, "32") == 0 ? 32 : strcmp(v, "64") == 0 ? 64 : -1;
+  int align = __atomic_load_n(&g_loop_align, __ATOMIC_RELAXED);
+  if (!align) {
+    align = 32;
+    pthread_mutex_lock(&avant_env_mu);
+    {
+      const char *v = getenv("AVANT_LOOP_ALIGN");
+      if (v && v[0]) {
+        align = strcmp(v, "16") == 0 ? 16 : strcmp(v, "32") == 0 ? 32 : strcmp(v, "64") == 0 ? 64 : -1;
+      }
     }
+    pthread_mutex_unlock(&avant_env_mu);
+    __atomic_store_n(&g_loop_align, align, __ATOMIC_RELAXED);
   }
-  return g_loop_align;
+  return align;
 }
 
 /* Initializes the native (x86-64) target once. 0 or AVANT_LLVM_TARGET. */
@@ -290,24 +298,36 @@ static void record_level(LLVMModuleRef mod) {
  * machine's CPUs (a branch-dense loop at offset 0 instead of 32 cost a
  * task 30%). Unset, empty or 0 changes nothing; any other value fails
  * the compile with a message (finish_module). */
+static char g_code_shift_buf[8];
 static const char *g_code_shift = NULL;
-static int g_code_shift_read = 0;
+static pthread_once_t g_code_shift_once = PTHREAD_ONCE_INIT;
 static int g_code_shift_bad = 0;
 
-static const char *code_shift(void) {
-  if (!g_code_shift_read) {
+static void code_shift_init(void) {
+  pthread_mutex_lock(&avant_env_mu);
+  {
     const char *v = getenv("AVANT_CODE_SHIFT");
-    g_code_shift_read = 1;
     if (v && v[0] && strcmp(v, "0") != 0) {
       char *end = NULL;
       long n = strtol(v, &end, 10);
       if (*end || n < 1 || n > 63 || v[0] == '+' || v[0] == '0') {
         g_code_shift_bad = 1;
       } else {
-        g_code_shift = v;
+        size_t len = strlen(v);
+        if (len < sizeof g_code_shift_buf) {
+          memcpy(g_code_shift_buf, v, len + 1);
+          g_code_shift = g_code_shift_buf;
+        } else {
+          g_code_shift_bad = 1;
+        }
       }
     }
   }
+  pthread_mutex_unlock(&avant_env_mu);
+}
+
+static const char *code_shift(void) {
+  pthread_once(&g_code_shift_once, code_shift_init);
   return g_code_shift;
 }
 
@@ -363,8 +383,14 @@ static int32_t finish_module(LLVMModuleRef mod, const char *passes, int32_t leve
    * the emitter's, from MIR the verifier checked, and every change to the
    * compiler is verified over the whole corpus in that mode, so a user's
    * compile does not prove it again. */
-  const char *vm = getenv("AVANT_VERIFY");
-  if (vm && strcmp(vm, "1") == 0 && LLVMVerifyModule(mod, LLVMReturnStatusAction, &msg)) {
+  int do_verify;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *vm = getenv("AVANT_VERIFY");
+    do_verify = vm && strcmp(vm, "1") == 0;
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (do_verify && LLVMVerifyModule(mod, LLVMReturnStatusAction, &msg)) {
     set_error("", msg);
     LLVMDisposeMessage(msg);
     return AVANT_LLVM_VERIFY;

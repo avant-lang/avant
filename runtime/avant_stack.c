@@ -1099,12 +1099,18 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
  * thread's mapped stack bounds and resolves return addresses via the
  * executable's own ELF symbol table. */
 __attribute__((no_sanitize("address"))) void avant_stack_print_backtrace(void) {
-  const char *bt = getenv("AVANT_BACKTRACE");
+  int suppress;
   Exe e;
   uintptr_t fp;
   int steps = 0;
   int shown = 0;
-  if (bt && bt[0] == '0' && bt[1] == '\0') {
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *bt = getenv("AVANT_BACKTRACE");
+    suppress = bt && bt[0] == '0' && bt[1] == '\0';
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (suppress) {
     return;
   }
   if (!exe_open(&e)) {

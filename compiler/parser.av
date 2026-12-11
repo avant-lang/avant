@@ -5050,6 +5050,7 @@ pub fn range_advance_expr(rs: RangeStep, e: Expr, counter: String, loc: Location
   range_advance_opt(rs, e.cond, counter, loc)
   range_advance_opt(rs, e.receiver, counter, loc)
   range_advance_opt(rs, e.inner, counter, loc)
+  range_advance_opt(rs, e.size_expr, counter, loc)
   for a in e.args {
     range_advance_expr(rs, a, counter, loc)
   }
@@ -5058,6 +5059,11 @@ pub fn range_advance_expr(rs: RangeStep, e: Expr, counter: String, loc: Location
   }
   for f in e.field_exprs {
     range_advance_expr(rs, f, counter, loc)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      range_advance_expr(rs, pe, counter, loc)
+    }
   }
   // A `Mutex.with` block runs in place, and its `continue` is the
   // enclosing loop's; a builtin's block (`each`) is a loop of its own,

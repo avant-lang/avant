@@ -1521,6 +1521,9 @@ pub class Checker {
         }
         if !self.has_err() && (!at_tail || expected.is_void()) {
           refuse_dropped_error(got, stmt.loc)
+          if !self.has_err() {
+            reject_clayout_value(got, stmt.loc)
+          }
         }
         if !self.has_err() && !got.is_void() && expr.kind == ex_binary && expr.op == tk_question_question {
           if r = expr.right, expr_is_else_guard(r) {
@@ -1546,6 +1549,9 @@ pub class Checker {
             // exit never returns: nothing follows it, so no value does.
           } else if expected.is_union() && expected.includes_void() && !ty_assignable(got, expected) {
             refuse_dropped_error(got, stmt.loc)
+            if !self.has_err() {
+              reject_clayout_value(got, stmt.loc)
+            }
           } else {
             if !ty_assignable(got, expected) {
               fail(stmt.loc, "last expression is ${show_beside(got, expected)}, expected ${show_beside(expected, got)}")
@@ -1719,6 +1725,8 @@ pub class Checker {
       got = check_expr(v)
       if !self.has_err() && got.is_void() {
         fail(stmt.loc, "there is no value to discard: this expression has none")
+      } else if !self.has_err() {
+        reject_clayout_value(got, stmt.loc)
       }
     }
   }
@@ -7593,6 +7601,9 @@ pub class Checker {
         fail(expr.loc, "switch branches have different types ${result.show()} and ${branch_ty.show()}")
       }
     }
+    if !self.has_err() {
+      reject_clayout_value(result, expr.loc)
+    }
     result
   }
 
@@ -8640,6 +8651,9 @@ pub class Checker {
       if !t3.same_as(result) {
         fail(stmt.loc, "if branches have different types ${result.show()} and ${t3.show()}")
       }
+    }
+    if !self.has_err() {
+      reject_clayout_value(result, stmt.loc)
     }
     result
   }

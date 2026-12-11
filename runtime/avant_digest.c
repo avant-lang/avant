@@ -20,6 +20,7 @@
  * links only into a program that imports std.digest (pipeline.av
  * fill_std_link). */
 #include "avant_rt.h"
+#include "avant_gc.h"
 
 #include <stdint.h>
 #include <pthread.h>
@@ -101,8 +102,14 @@ static void digest_init_once(void) {
 #if defined(DIGEST_X86)
   /* The suite's internal variable: the portable code alone, so the
    * suite checks it on a machine that has the fast paths. */
-  const char *portable = getenv("AVANT_DIGEST_PORTABLE");
-  if (!(portable && portable[0] == '1')) {
+  int force_portable;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *portable = getenv("AVANT_DIGEST_PORTABLE");
+    force_portable = portable && portable[0] == '1';
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (!force_portable) {
     unsigned a = 0, b = 0, c = 0, d = 0;
     unsigned max = __get_cpuid_max(0, 0);
     int sse41 = 0;

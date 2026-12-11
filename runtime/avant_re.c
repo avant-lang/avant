@@ -1,5 +1,6 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include "avant_rt.h"
+#include "avant_gc.h"
 
 #include <pcre2.h>
 #include <stdio.h>
@@ -187,14 +188,19 @@ static __attribute__((noreturn)) void re_trap(const char *op, int rc) {
 #define RE_JIT_STACK_MAX (256u * 1024u * 1024u)
 
 static size_t re_jit_stack_max(void) {
-  const char *v = getenv("AVANT_RE_JIT_STACK_KB");
-  if (v && v[0] >= '0' && v[0] <= '9') {
-    long kb = strtol(v, NULL, 10);
-    if (kb >= 32 && kb <= (long)(RE_JIT_STACK_MAX / 1024u)) {
-      return (size_t)kb * 1024u;
+  size_t max = RE_JIT_STACK_MAX;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_RE_JIT_STACK_KB");
+    if (v && v[0] >= '0' && v[0] <= '9') {
+      long kb = strtol(v, NULL, 10);
+      if (kb >= 32 && kb <= (long)(RE_JIT_STACK_MAX / 1024u)) {
+        max = (size_t)kb * 1024u;
+      }
     }
   }
-  return RE_JIT_STACK_MAX;
+  pthread_mutex_unlock(&avant_env_mu);
+  return max;
 }
 
 /* The JIT's larger stack is bounded by the entry's heap limit too, so
@@ -657,8 +663,14 @@ static int re_assert_under_repeat(const char *p) {
  * runs the same patterns and texts both ways and compares the answers.
  * Read at each compile (a compile is never a hot path). */
 static int re_no_jit(void) {
-  const char *v = getenv("AVANT_RE_NO_JIT");
-  return v && v[0] == '1' && v[1] == 0;
+  int no_jit;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_RE_NO_JIT");
+    no_jit = v && v[0] == '1' && v[1] == 0;
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  return no_jit;
 }
 
 /* How many patterns this process compiled with the JIT: the suite's view
@@ -1273,14 +1285,18 @@ static avant_int g_re_count_from = -1;
 static avant_int re_count_from(void) {
   avant_int v = __atomic_load_n(&g_re_count_from, __ATOMIC_RELAXED);
   if (__builtin_expect(v < 0, 0)) {
-    const char *e = getenv("AVANT_RE_COUNT_FROM");
     v = 0;
-    if (e && e[0] >= '0' && e[0] <= '9') {
-      long long x = strtoll(e, NULL, 10);
-      if (x > 0 && x <= (1LL << 40)) {
-        v = (avant_int)x;
+    pthread_mutex_lock(&avant_env_mu);
+    {
+      const char *e = getenv("AVANT_RE_COUNT_FROM");
+      if (e && e[0] >= '0' && e[0] <= '9') {
+        long long x = strtoll(e, NULL, 10);
+        if (x > 0 && x <= (1LL << 40)) {
+          v = (avant_int)x;
+        }
       }
     }
+    pthread_mutex_unlock(&avant_env_mu);
     __atomic_store_n(&g_re_count_from, v, __ATOMIC_RELAXED);
   }
   return v;

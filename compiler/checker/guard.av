@@ -401,6 +401,10 @@ pub fn (checker_self: Checker) guard_returns_reaches(w: GuardWalk, body: Array(S
       continue
     }
     if st.kind == st_assign {
+      if t0 = st.target, checker_self.guard_returns_reaches_expr(w, t0) {
+        w.pop()
+        return true
+      }
       if v0 = st.value, checker_self.guard_returns_reaches_expr(w, v0) {
         w.pop()
         return true
@@ -3474,7 +3478,10 @@ pub fn (checker_self: Checker) cw_alias_stmt(w: ClassWalk, st: Stmt) {
           }
         }
       }
+      checker_self.cw_alias_expr(w, target)
       checker_self.cw_alias_expr(w, value)
+    } else if t0 = st.target {
+      checker_self.cw_alias_expr(w, t0)
     }
   }
   for el in st.pre {
@@ -3589,6 +3596,11 @@ pub fn (checker_self: Checker) cw_alias_expr(w: ClassWalk, e: Expr) {
   for list in [e.args, e.elems, e.field_exprs] {
     for sub in list {
       checker_self.cw_alias_expr(w, sub)
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.cw_alias_expr(w, pe)
     }
   }
 }

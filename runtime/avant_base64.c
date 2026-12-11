@@ -33,19 +33,28 @@ static pthread_once_t b64_once = PTHREAD_ONCE_INIT;
 
 static void b64_init_once(void) {
   int k = 6;
-  const char *v = getenv("AVANT_BASE64_CODEC");
-  if (v && v[0]) {
-    int i;
-    k = -1;
-    for (i = 0; i < 6; i++) {
-      if (strcmp(v, b64_names[i]) == 0) {
-        k = i;
+  char bad[64];
+  bad[0] = 0;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_BASE64_CODEC");
+    if (v && v[0]) {
+      int i;
+      k = -1;
+      for (i = 0; i < 6; i++) {
+        if (strcmp(v, b64_names[i]) == 0) {
+          k = i;
+        }
+      }
+      if (k < 0) {
+        snprintf(bad, sizeof bad, "%s", v);
       }
     }
-    if (k < 0) {
-      fprintf(stderr, "avant runtime: AVANT_BASE64_CODEC=%s names no codec this runtime builds (plain, ssse3, sse41, sse42, avx, avx2)\n", v);
-      exit(2);
-    }
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (k < 0) {
+    fprintf(stderr, "avant runtime: AVANT_BASE64_CODEC=%s names no codec this runtime builds (plain, ssse3, sse41, sse42, avx, avx2)\n", bad);
+    exit(2);
   }
   /* Warm up libbase64's global codec dispatch table once under pthread_once
    * so concurrent encode/decode calls only perform read-only loads. */

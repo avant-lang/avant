@@ -36,18 +36,6 @@ avant_int avant_zlib_take_status(void) {
   return code;
 }
 
-/* The collector records the allocation size. The string length is that
- * size minus the trailing NUL, so a compressBound slack is dropped by
- * shortening the object in place before it is observed: through
- * avant_gc_shrink (avant_gc.h), which leaves the
- * slack as a filler so that the collector can still walk the hole's
- * headers. */
-static void tag_len(char *out, size_t n) {
-  avant_gc_shrink(out, (uint64_t)n + 1);
-  out[n] = 0;
-  avant_str_tag(out);
-}
-
 static void write_len(uint8_t *p, size_t n) {
   p[0] = (uint8_t)((n >> 24) & 255);
   p[1] = (uint8_t)((n >> 16) & 255);
@@ -59,31 +47,44 @@ static uint32_t read_len(const uint8_t *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* Compress into C heap memory first, then allocate an exact-sized Avant
+ * Bytes object so large compressed outputs never need in-place shrinking. */
+/* gc-lint: holds nothing (tmp is C heap memory; no heap ref across alloc). */
 char *avant_zlib_compress(const char *s) {
-  size_t n = avant_str_n(s);
+  size_t n = 0;
+  const char *src = avant_str_bytes(s, &n);
   uLong bound = compressBound((uLong)n);
   uLong dest_len = bound;
+  uint8_t *tmp;
   char *out;
   int rc;
   set_status(0);
-  /* RC1: the text is a handle across the allocation. */
-  AVANT_GC_SCOPE(1);
-  AVANT_GC_ROOT(0, &s);
   if ((uint64_t)bound + 4 > (uint64_t)AVANT_SIZE_MAX) {
     set_status(2);
     return avant_str_empty();
   }
-  out = (char *)avant_alloc((uint64_t)bound + 5, AVANT_TYPE_BYTES);
-  write_len((uint8_t *)out, n);
-  rc = compress((Bytef *)(out + 4), &dest_len, (const Bytef *)(s ? s : ""), (uLong)n);
-  if (rc == Z_MEM_ERROR) {
+  tmp = (uint8_t *)malloc((size_t)bound);
+  if (!tmp) {
     zlib_out_of_memory("compress");
   }
-  if (rc != Z_OK) {
+  rc = compress((Bytef *)tmp, &dest_len, (const Bytef *)(n ? src : ""), (uLong)n);
+  if (rc == Z_MEM_ERROR) {
+    free(tmp);
+    zlib_out_of_memory("compress");
+  }
+  if (rc != Z_OK || (uint64_t)dest_len + 4 > (uint64_t)AVANT_SIZE_MAX) {
+    free(tmp);
     set_status(2);
     return avant_str_empty();
   }
-  tag_len(out, 4 + (size_t)dest_len);
+  out = (char *)avant_alloc((uint64_t)dest_len + 5, AVANT_TYPE_BYTES);
+  write_len((uint8_t *)out, n);
+  if (dest_len > 0) {
+    memcpy(out + 4, tmp, (size_t)dest_len);
+  }
+  out[4 + (size_t)dest_len] = 0;
+  avant_str_tag(out);
+  free(tmp);
   return out;
 }
 

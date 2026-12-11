@@ -1,6 +1,8 @@
 #include "avant_rt.h"
+#include "avant_gc.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,12 +43,19 @@ static int g_hits_fd = -1;
 static char *g_map_path;
 
 static int use_color(void) {
-  const char *env = getenv("AVANT_COVERAGE_COLOR");
-  if (env && env[0] == '0' && env[1] == 0) {
-    return 0;
+  int mode = -1;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *env = getenv("AVANT_COVERAGE_COLOR");
+    if (env && env[0] == '0' && env[1] == 0) {
+      mode = 0;
+    } else if (env && env[0] == '1' && env[1] == 0) {
+      mode = 1;
+    }
   }
-  if (env && env[0] == '1' && env[1] == 0) {
-    return 1;
+  pthread_mutex_unlock(&avant_env_mu);
+  if (mode >= 0) {
+    return mode;
   }
   return isatty(1);
 }
@@ -95,17 +104,25 @@ static int is_cli_cmd(const char *cmd) {
 }
 
 static int should_report(void) {
-  const char *r = getenv("AVANT_COVERAGE_REPORT");
+  int forced = -1;
   const char *cmd = NULL;
   char buf[4096];
   int fd;
   ssize_t n;
 
-  if (r && r[0] == '0' && r[1] == 0) {
-    return 0;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *r = getenv("AVANT_COVERAGE_REPORT");
+    if (r && r[0] == '0' && r[1] == 0) {
+      forced = 0;
+    } else if (r && r[0] == '1' && r[1] == 0) {
+      forced = 1;
+    }
   }
-  if (r && r[0] == '1' && r[1] == 0) {
-    return 1;
+  pthread_mutex_unlock(&avant_env_mu);
+
+  if (forced >= 0) {
+    return forced;
   }
 
   fd = open("/proc/self/cmdline", O_RDONLY);
@@ -446,15 +463,27 @@ static const char *lcov_sf_path(const char *path) {
 /* The report's fixed, overwritten location (Jest's coverage/). */
 #define AVANT_LCOV_DEFAULT "coverage/lcov.info"
 
-static const char *lcov_out_path(void) {
-  const char *env = getenv("AVANT_COVERAGE_LCOV");
-  if (env && env[0] == '0' && env[1] == 0) {
-    return NULL;
+static char *lcov_out_path(void) {
+  char *copy = NULL;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *env = getenv("AVANT_COVERAGE_LCOV");
+    const char *src = AVANT_LCOV_DEFAULT;
+    if (env && env[0] == '0' && env[1] == 0) {
+      src = NULL;
+    } else if (env && env[0]) {
+      src = env;
+    }
+    if (src) {
+      size_t n = strlen(src);
+      copy = (char *)malloc(n + 1);
+      if (copy) {
+        memcpy(copy, src, n + 1);
+      }
+    }
   }
-  if (env && env[0]) {
-    return env;
-  }
-  return AVANT_LCOV_DEFAULT;
+  pthread_mutex_unlock(&avant_env_mu);
+  return copy;
 }
 
 /* The lcov report. The map lists a file's slots together, so a slot's file
@@ -474,7 +503,7 @@ static void write_lcov(void) {
   int file_cap = 0;
   CovFile *files = NULL;
   const char *path;
-  const char *out_path = lcov_out_path();
+  char *out_path = lcov_out_path();
   int *fidx = NULL;
   int *start = NULL;
   int *pos = NULL;
@@ -488,11 +517,13 @@ static void write_lcov(void) {
   int widest = 0;
 
   if (!out_path || !g_slots || g_nslots <= 0) {
+    free(out_path);
     return;
   }
 
   fidx = (int *)malloc((size_t)g_nslots * sizeof(int));
   if (!fidx) {
+    free(out_path);
     return;
   }
   for (s = 0; s < g_nslots; s++) {
@@ -655,6 +686,7 @@ done:
   free(line_order);
   free(sum);
   free(seen);
+  free(out_path);
 }
 
 static void print_report(void) {

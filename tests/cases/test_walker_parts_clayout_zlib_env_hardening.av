@@ -1,0 +1,182 @@
+// Regression tests covering string-interpolation and assignment-target AST
+// walker coverage for Mutex guards, for-range continue advancement, and
+// default-parameter assignment checks; CLayout value rejections across if,
+// switch, discard, and expression statements; leading-dash git ref validation
+// in avant.toml; large-object page reclamation in zlib shrink; and concurrent
+// environment mutation alongside runtime getenv consumers.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Mutex.with class-method alias tracking traverses string interpolation parts.
+  t.test("mutex-method-alias-interp-parts-rejected", () {
+    p = "${dir}/mutex_alias_interp.av"
+    _ = fs.write(p, "import std.sync\n\nclass Vault {\n  pub secret: Array(Int)\n\n  fn initialize(self.secret) {\n  }\n\n  pub fn leak(out: Array(Array(Int))): Int {\n    a = [0]\n    _ = \"\${if true {\n      a = self.secret\n      0\n    } else {\n      0\n    }}\"\n    out.push(a)\n    0\n  }\n}\n\nfn main {\n  m = sync.Mutex(Vault).new(Vault.new([1, 2]))\n  leaked: Array(Array(Int)) = []\n  m.with (v) {\n    _ = v.leak(leaked)\n  }\n}\n")
+    t.rejects(p, "a class a Mutex guards")
+    nil
+  })
+
+  // 2. Mutex.with class-method alias tracking traverses assignment target expressions.
+  t.test("mutex-method-alias-assign-target-rejected", () {
+    p = "${dir}/mutex_alias_target.av"
+    _ = fs.write(p, "import std.sync\n\nclass Vault {\n  pub items: Array(Array(Int))\n\n  fn initialize(self.items) {\n  }\n\n  pub fn stash(p: Array(Int)) {\n    a = [0]\n    dummy = [0]\n    dummy[if true {\n      a = p\n      0\n    } else {\n      0\n    }] = 1\n    self.items.push(a)\n  }\n}\n\nfn main {\n  m = sync.Mutex(Vault).new(Vault.new([]))\n  outside = [1, 2]\n  m.with (v) {\n    v.stash(outside)\n  }\n}\n")
+    t.rejects(p, "a class a Mutex guards")
+    nil
+  })
+
+  // 3. Mutex.with return-reachability tracking traverses assignment target expressions.
+  t.test("mutex-return-reaches-assign-target-rejected", () {
+    p = "${dir}/mutex_return_target.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub items: Array(Int) = [1, 2]\n  pub secret: Array(Int) = [99]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  init = [0]\n  leaked: Array(Array(Int)) = []\n  m.with (st) {\n    _ = st.items.reduce(init, (acc, n): Array(Int) {\n      if n == 2 {\n        leaked.push(acc)\n      }\n      a = [0]\n      a[if n == 1 {\n        return st.secret\n      } else {\n        0\n      }] = 0\n      [0]\n    })\n  }\n}\n")
+    t.rejects(p, "Mutex.with")
+    nil
+  })
+
+  // 4. For-range continue inside string interpolation advances the loop counter.
+  t.test("for-range-continue-in-interp-parts-terminates", () {
+    p = "${dir}/for_range_interp_continue.av"
+    exe = "${dir}/for_range_interp_continue.bin"
+    _ = fs.write(p, "fn maybe(i: Int): Int? {\n  if i == 2 {\n    return nil\n  }\n  i\n}\n\nfn main {\n  count = 0\n  for i in 0..5 {\n    _ = \"\${maybe(i) ?? continue}\"\n    count += 1\n  }\n  puts(count)\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "for-range continue in interpolation compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output("timeout", ["2", exe]) {
+          t.check_eq(r.status, 0, "for-range continue in interpolation must terminate (exit ${r.status}): ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "4", "for-range continue in interpolation skips only i == 2")
+        } else _ {
+          t.fail("failed to run for_range_interp_continue under timeout")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile for_range_interp_continue")
+    }
+    nil
+  })
+
+  // 5. Default parameter assignment check traverses string interpolation parts.
+  t.test("default-param-assign-in-interp-parts-rejected", () {
+    p = "${dir}/default_assign_interp.av"
+    _ = fs.write(p, "fn f(a: Int, b: String = \"\${if true {\n  a = 2\n  0\n} else {\n  0\n}}\"): Int {\n  a\n}\n\nfn main {\n  puts(f(1))\n}\n")
+    t.rejects(p, "assigns to the earlier parameter a")
+    nil
+  })
+
+  // 6a. If expression producing a CLayout value is rejected.
+  t.test("clayout-value-if-expr-rejected", () {
+    p = "${dir}/clayout_if.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = (if true { p.inner } else { p.inner }).a\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 6b. Switch expression producing a CLayout value is rejected.
+  t.test("clayout-value-switch-expr-rejected", () {
+    p = "${dir}/clayout_switch.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = (switch 1 {\n    case 1 { p.inner }\n    else { p.inner }\n  }).a\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 6c. Discard statement evaluating a CLayout value is rejected.
+  t.test("clayout-value-discard-stmt-rejected", () {
+    p = "${dir}/clayout_discard.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = p.inner\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 6d. Standalone expression statement evaluating a CLayout value is rejected.
+  t.test("clayout-value-expr-stmt-rejected", () {
+    p = "${dir}/clayout_expr_stmt.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn get_outer(p: Ptr(Outer)): Ptr(Outer) {\n  p\n}\n\nfn main {\n  p = c.make_outer()\n  get_outer(p).inner\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 7. Leading-dash git rev, tag, and branch values in avant.toml are rejected.
+  t.test("manifest-leading-dash-git-ref-rejected", () {
+    rev_dir = "${dir}/bad_rev"
+    _ = fs.make_dir(rev_dir)
+    _ = fs.write("${rev_dir}/avant.toml", "[package]\nname = \"bad_rev\"\n\n[dependencies]\ndep = { git = \"https://example.com/repo.git\", rev = \"--help\" }\n")
+    if res = process.output(compiler, ["fetch", rev_dir]) {
+      t.check(res.status != 0, "leading-dash rev in avant.toml exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("has a bad rev value"), "leading-dash rev reports manifest error: ${out}")
+    } else _ {
+      t.fail("failed to run compiler fetch for bad_rev")
+    }
+
+    tag_dir = "${dir}/bad_tag"
+    _ = fs.make_dir(tag_dir)
+    _ = fs.write("${tag_dir}/avant.toml", "[package]\nname = \"bad_tag\"\n\n[dependencies]\ndep = { git = \"https://example.com/repo.git\", tag = \"-x\" }\n")
+    if res = process.output(compiler, ["fetch", tag_dir]) {
+      t.check(res.status != 0, "leading-dash tag in avant.toml exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("has a bad tag value"), "leading-dash tag reports manifest error: ${out}")
+    } else _ {
+      t.fail("failed to run compiler fetch for bad_tag")
+    }
+
+    branch_dir = "${dir}/bad_branch"
+    _ = fs.make_dir(branch_dir)
+    _ = fs.write("${branch_dir}/avant.toml", "[package]\nname = \"bad_branch\"\n\n[dependencies]\ndep = { git = \"https://example.com/repo.git\", branch = \"-main\" }\n")
+    if res = process.output(compiler, ["fetch", branch_dir]) {
+      t.check(res.status != 0, "leading-dash branch in avant.toml exits non-zero")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("has a bad branch value"), "leading-dash branch reports manifest error: ${out}")
+    } else _ {
+      t.fail("failed to run compiler fetch for bad_branch")
+    }
+    nil
+  })
+
+  // 8. Repeated zlib.compress calls reclaim shrunk large-object pages under a tight heap cap.
+  t.test("zlib-compress-shrink-reclaims-los-pages", () {
+    p = "${dir}/zlib_los_shrink.av"
+    exe = "${dir}/zlib_los_shrink.bin"
+    _ = fs.write(p, "import std.gc\nimport std.zlib\n\nfn main {\n  payload = \"0\".repeat(100000).bytes\n  for i in 0..300 {\n    out = payload.compress() else _ {\n      puts(\"compress_failed\")\n      return\n    }\n    if out.size == 0 {\n      puts(\"empty\")\n      return\n    }\n    if i % 50 == 49 {\n      gc.collect()\n    }\n  }\n  puts(\"ok\")\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "zlib shrink LOS test compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output("env", ["AVANT_HEAP_MAX_MB=16", exe]) {
+          t.check_eq(r.status, 0, "zlib compress loop stays within 16 MiB heap cap (exit ${r.status}): ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "ok", "zlib compress loop completed all iterations")
+        } else _ {
+          t.fail("failed to run zlib_los_shrink under AVANT_HEAP_MAX_MB=16")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile zlib_los_shrink")
+    }
+    nil
+  })
+
+  // 9. Concurrent process.env_set/env_unset alongside regex compilation and hash operations.
+  t.test("concurrent-env-set-with-runtime-getenv-consumers", () {
+    p = "${dir}/env_race_concurrent.av"
+    exe = "${dir}/env_race_concurrent.bin"
+    _ = fs.write(p, "import std.process\nimport std.regex\nimport std.sync\n\nfn main {\n  done = sync.Channel(Int).new(1)\n  writer = spawn {\n    for i in 0..200 {\n      process.env_set(\"AVANT_ENV_RACE_TEST\", \"v\${i}\")\n      if i % 4 == 0 {\n        process.env_unset(\"AVANT_ENV_RACE_TEST\")\n      }\n    }\n    _ = done.send(1)\n    0\n  }\n  reader = spawn {\n    ok = 0\n    for i in 0..200 {\n      if re = regex.Regex.compile(\"abc[0-9]+\") {\n        if m = re.find(\"zzzabc\${i}\") {\n          _ = m\n          ok += 1\n        }\n        re.close()\n      }\n      h = Hash(String, Int).new()\n      h[\"k\${i}\"] = i\n      if (h[\"k\${i}\"] ?? -1) == i {\n        ok += 1\n      }\n    }\n    ok\n  }\n  _ = writer.join()\n  total = reader.join() ?? 0\n  _ = done.recv()\n  process.env_unset(\"AVANT_ENV_RACE_TEST\")\n  if total == 400 {\n    puts(\"ok\")\n  } else {\n    puts(\"bad:\${total}\")\n  }\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "concurrent env race test compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output(exe, []) {
+          t.check_eq(r.status, 0, "concurrent env mutation and getenv consumers exit 0: ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "ok", "concurrent env mutation and getenv consumers complete all iterations")
+        } else _ {
+          t.fail("failed to run env_race_concurrent")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile env_race_concurrent")
+    }
+    nil
+  })
+
+  t.finish()
+}
