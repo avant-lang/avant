@@ -1140,12 +1140,14 @@ pub fn pkg_dep_set(dir: String): DepSet {
           set.fail(man_path, "avant.toml fetches ${name} from ${d.git}, avant.lock from ${ent.git} (${fetch_hint})")
           return set
         }
-        if ent.rev.size > 0 && d.rev != ent.rev {
-          set.fail(man_path, "avant.toml asks for ${name} at ${d.rev}, avant.lock was fetched at ${ent.rev} (${fetch_hint})")
-          return set
-        }
         if pkg_is_sha(d.rev) && !pkg_same_sha(d.rev, ent.sha) {
           set.fail(man_path, "avant.toml pins ${name} at ${d.rev}, avant.lock at ${ent.sha} (${fetch_hint})")
+          return set
+        }
+        if d.rev != ent.rev {
+          want_rev = if d.rev.size > 0 { d.rev } else { "HEAD" }
+          got_rev = if ent.rev.size > 0 { ent.rev } else { "HEAD" }
+          set.fail(man_path, "avant.toml asks for ${name} at ${want_rev}, avant.lock was fetched at ${got_rev} (${fetch_hint})")
           return set
         }
       }

@@ -124,7 +124,7 @@ pub fn (checker_self: Checker) check_hash_key_uses {
 pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy {
+    if ms.is_method_of(ty) && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return true
     }
   }
@@ -135,7 +135,7 @@ pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
 pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return ms
     }
   }
@@ -146,8 +146,25 @@ pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
 pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+    if ms.is_method_of(ty) && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return ms
+    }
+  }
+  nil
+}
+
+// The hash method ty already has in its own module (regardless of
+// visibility from current_module) or a derived hash, to avoid
+// synthesizing a duplicate and to diagnose private owner-module hash
+// methods cleanly in check_hasher_method.
+pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
+  for mi in checker_self.method_indices_named("hash") {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if ms.node.lazy || vis_m == ty.mod_name {
+        return ms
+      }
     }
   }
   nil
@@ -272,29 +289,29 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
   if v.is_struct() {
     checker_self.derive_hash_method(v, expr.loc)
     if sig = checker_self.hash_method(v), h = expr.receiver {
-      if !checker_self.method_is_visible(sig.node, checker_self.current_module) {
-        checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${sig.node.mod_name} is private to its module; mark it pub")
-        return checker_self.t_void()
-      }
       args: Array(Expr) = []
       args.push(h)
       expr.receiver = expr.args[0]
       expr.args = args
       expr.callee = "hash"
       expr.resolved = sig.node.emit_name
+    } else if hidden = checker_self.hash_method_in_owner_mod(v) {
+      vis_m = if hidden.node.vis_mod.size > 0 { hidden.node.vis_mod } else { hidden.node.mod_name }
+      checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${vis_m} is private to its module; mark it pub")
+      return checker_self.t_void()
     }
   } else if v.is_enum() {
     if sig = checker_self.own_hash(v), h = expr.receiver {
-      if !checker_self.method_is_visible(sig.node, checker_self.current_module) {
-        checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${sig.node.mod_name} is private to its module; mark it pub")
-        return checker_self.t_void()
-      }
       args: Array(Expr) = []
       args.push(h)
       expr.receiver = expr.args[0]
       expr.args = args
       expr.callee = "hash"
       expr.resolved = sig.node.emit_name
+    } else if hidden = checker_self.hash_method_in_owner_mod(v) {
+      vis_m = if hidden.node.vis_mod.size > 0 { hidden.node.vis_mod } else { hidden.node.mod_name }
+      checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${vis_m} is private to its module; mark it pub")
+      return checker_self.t_void()
     }
   }
   checker_self.t_void()
@@ -306,6 +323,9 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
 // hash_add_problem.
 pub fn (checker_self: Checker) derive_hash_method(sty: Ty, loc: Location) {
   if sig = checker_self.hash_method(sty) {
+    return
+  }
+  if _ = checker_self.hash_method_in_owner_mod(sty) {
     return
   }
   sloc = loc
@@ -394,7 +414,8 @@ pub fn (checker_self: Checker) spell_method(fnn: Function) {
 pub fn (checker_self: Checker) has_lt_in_mod(ty: Ty, mod_name: String): Bool {
   for mi in checker_self.method_indices_named("<") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && ms.node.mod_name == mod_name {
+    vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+    if ms.is_method_of(ty) && vis_m == mod_name {
       return true
     }
   }
@@ -411,8 +432,9 @@ pub fn (checker_self: Checker) derive_orders {
       continue
     }
     if oty = checker_self.resolver.get_named_for(ms.node.owner_mod, ms.owner) {
-      if (oty.is_struct() || oty.is_class() || oty.is_adt() || oty.is_enum()) && ms.params[0].same_as(oty) && !checker_self.has_lt_in_mod(oty, ms.node.mod_name) {
-        checker_self.derive_lt_method(oty, ms.node.loc, ms.node.mod_name, ms.node.vis)
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if (oty.is_struct() || oty.is_class() || oty.is_adt() || oty.is_enum()) && ms.params[0].same_as(oty) && !checker_self.has_lt_in_mod(oty, vis_m) {
+        checker_self.derive_lt_method(oty, ms.node.loc, ms.node.mod_name, ms.node.vis, ms.node.vis_mod)
       }
     }
   }
@@ -434,19 +456,20 @@ pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
   for mi in checker_self.method_indices_named("compare") {
     ms = checker_self.methods[mi]
     if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      checker_self.derive_lt_method(ty, loc, ms.node.mod_name, ms.node.vis)
+      checker_self.derive_lt_method(ty, loc, ms.node.mod_name, ms.node.vis, ms.node.vis_mod)
       return true
     }
   }
   false
 }
 
-pub fn (checker_self: Checker) derive_lt_method(sty: Ty, loc: Location, mod_name: String, vis: Bool) {
+pub fn (checker_self: Checker) derive_lt_method(sty: Ty, loc: Location, mod_name: String, vis: Bool, vis_mod: String) {
   fnn = Function.new(loc, "<")
   fnn.owner = sty.name
   fnn.owner_mod = sty.mod_name
   fnn.mod_name = mod_name
   fnn.vis = vis
+  fnn.vis_mod = vis_mod
   fnn.lazy = true
   fnn.return_type = TypeName.new(loc, "Bool")
   fnn.params.push(Param.new(loc, "other", ty_to_type_name(sty, loc)))
@@ -548,11 +571,28 @@ pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, na
   nil
 }
 
-// Whether ty (a struct or class) has a method of this name.
+// Whether ty (a struct or class) has a visible method of this name.
 pub fn (checker_self: Checker) user_op(ty: Ty, name: String): Bool {
   for i in checker_self.method_indices_named(name) {
-    if checker_self.methods[i].is_method_of(ty) {
+    ms = checker_self.methods[i]
+    if ms.is_method_of(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return true
+    }
+  }
+  false
+}
+
+// Whether ty already has a method of this name in its own module
+// (regardless of visibility from current_module) or a derived method,
+// to avoid synthesizing a duplicate.
+pub fn (checker_self: Checker) user_op_in_owner_mod(ty: Ty, name: String): Bool {
+  for i in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[i]
+    if ms.is_method_of(ty) {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if ms.node.lazy || vis_m == ty.mod_name {
+        return true
+      }
     }
   }
   false
@@ -660,7 +700,7 @@ pub fn (checker_self: Checker) eq_refusal(ty: Ty, missing: String): String {
 // and lazy (lowered only when called). The caller has checked
 // eq_missing.
 pub fn (checker_self: Checker) derive_eq_method(sty: Ty, loc: Location) {
-  if checker_self.user_op(sty, "==") {
+  if checker_self.user_op(sty, "==") || checker_self.user_op_in_owner_mod(sty, "==") {
     return
   }
   sloc = loc

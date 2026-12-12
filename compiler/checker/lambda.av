@@ -470,7 +470,7 @@ pub fn (checker_self: Checker) absorb_fn_block_q(expr: Expr, qual: String) {
 // integer parameter's (fit_call_arg types it once the function is
 // chosen).
 pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool {
-  if ty_assignable(got, pty) || checker_self.lit_set_fits(got, pty) || (pty.is_nilable() && checker_self.lit_set_fits(got, ty_without_nil(pty))) {
+  if ty_assignable(got, pty) || checker_self.lit_set_fits(got, pty) || (pty.is_nilable() && checker_self.lit_set_fits(got, ty_without_nil(pty))) || checker_self.lit_arr_fits(arg, got, pty) {
     return true
   }
   if checker_self.is_empty_array_ty(got) {
@@ -1950,7 +1950,7 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
     }
     // A struct's or ADT's derived == witnesses an
     // interface's ==, as a written one would.
-    if method.name == "==" && (concrete.is_struct() || concrete.is_adt()) && !checker_self.user_op(concrete, "==") {
+    if method.name == "==" && (concrete.is_struct() || concrete.is_adt()) && !checker_self.user_op(concrete, "==") && !checker_self.user_op_in_owner_mod(concrete, "==") {
       seen: Array(String) = []
       if checker_self.eq_missing(concrete, seen).size == 0 {
         checker_self.derive_eq_method(concrete, idef.loc)
@@ -2019,7 +2019,7 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   }
   fnn.mod_name = idef.mod_name
   fnn.vis = opt_vis && idef.vis
-  fnn.vis_mod = if opt_vis { "" } else { opt_mod }
+  fnn.vis_mod = opt_mod
   owner_key = impl_type_key(concrete)
   if concrete.is_class() || concrete.is_struct() || concrete.is_enum() || concrete.is_adt() {
     fnn.owner = concrete.name

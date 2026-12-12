@@ -295,7 +295,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
     }
     // The commit the lockfile already chose, while git and rev are the
     // ones it was fetched with.
-    locked_sha = if ent = lock.find(dep.name), ent.git == dep.git && (ent.rev.size == 0 || ent.rev == dep.rev) {
+    locked_sha = if ent = lock.find(dep.name), ent.git == dep.git && ent.rev == dep.rev && (!pkg_is_sha(dep.rev) || pkg_same_sha(dep.rev, ent.sha)) {
       ent.sha
     } else {
       ""
@@ -324,9 +324,10 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
       return false
     }
     sha = ""
-    wanted = locked_sha
-    if wanted.size == 0 && pkg_is_sha(rev) {
-      wanted = rev
+    wanted = if pkg_is_sha(rev) {
+      rev
+    } else {
+      locked_sha
     }
     if wanted.size > 0 {
       sha = pkg_resolve(dest, wanted, tag)

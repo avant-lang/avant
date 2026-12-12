@@ -81,34 +81,16 @@ pub fn (lw: MirLower) key_leaves_of(kty: Int): Array(MirKeyLeaf) {
   out
 }
 
-// Whether the struct or unit enum ty, or a struct or unit enum among its
-// fields at any depth, defines its own == (the checker's key_by_methods):
-// its hash is keyed by its type's hash and equality.
+// Whether the checker instantiated user key functions (`__avant_key_hash`
+// and `__avant_key_eq`, checker/equality.av key_fns) for ty: its hash is
+// keyed by its type's hash and equality (`_uk`). Checking `lw_key_syms`
+// directly keeps MIR in lockstep with visibility-aware checker resolution.
 pub fn (lw: MirLower) key_by_methods(ty: Ty, seen: Array(String)): Bool {
-  key = "${ty.mod_name}.${ty.name}"
-  if (!ty.is_struct() && !ty.is_enum()) || seen.has(key) {
+  if !ty.is_struct() && !ty.is_enum() {
     return false
   }
-  for ms in lw.lw_syms.methods {
-    if ms.is_method_of(ty) && !ms.node.lazy {
-      if ms.name == "==" {
-        return true
-      }
-      if ty.is_enum() && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
-        return true
-      }
-    }
-  }
-  if !ty.is_struct() {
-    return false
-  }
-  seen.push(key)
-  for f in ty.fields {
-    if lw.key_by_methods(f.ty, seen) {
-      return true
-    }
-  }
-  false
+  ck = canon_ty_key(ty)
+  lw.lw_key_syms.has("__avant_key_hash:${ck}") && lw.lw_key_syms.has("__avant_key_eq:${ck}")
 }
 
 // How a hash passes its key: 0 an integer (the `_ik` entries), 1 a String

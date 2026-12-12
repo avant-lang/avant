@@ -229,6 +229,7 @@ pub class Checker {
   pub instances: Array(Function) = []
   next_ol: Int = 1
   pub current_module: String = ""
+  pub vis_mod_override: String = ""
   pub call_mod: String = ""
   pub root_module: String = ""
   pub type_mod: Hash(String, String) = Hash(String, String).new()
@@ -735,7 +736,9 @@ pub class Checker {
   pub fn check_function(fnn: Function) {
     self.clear_poison()
     saved_mod = self.current_module
+    saved_vis_mod = self.vis_mod_override
     self.current_module = fnn.mod_name
+    self.vis_mod_override = fnn.vis_mod
     ret = t_void()
     params: Array(Ty) = []
     if sig = find_sig_by_node(fnn) {
@@ -744,6 +747,7 @@ pub class Checker {
     } else {
       fail(fnn.loc, "internal: ${fnn.name} has no signature; an earlier refusal of its declaration should have stopped the check before its body")
       self.current_module = saved_mod
+      self.vis_mod_override = saved_vis_mod
       return
     }
     self.return_type = ret
@@ -800,6 +804,7 @@ pub class Checker {
         fail(param.loc, "duplicate parameter ${param.name}")
         self.pop_scope()
         self.current_module = saved_mod
+        self.vis_mod_override = saved_vis_mod
         return
       }
       bind(param.name, params[i])
@@ -810,6 +815,7 @@ pub class Checker {
           fail(default.loc, "the default of ${param.name} assigns to the earlier parameter ${hit}: a default only reads the parameters before it (the assignment would change a copy no one else sees); compute the new value in the function's body")
           self.pop_scope()
           self.current_module = saved_mod
+          self.vis_mod_override = saved_vis_mod
           return
         }
         saved = self.self_ty
@@ -825,6 +831,7 @@ pub class Checker {
           fail(default.loc, "cannot assign ${show_beside(got, params[i])} to ${show_beside(params[i], got)}")
           self.pop_scope()
           self.current_module = saved_mod
+          self.vis_mod_override = saved_vis_mod
           return
         }
       }
@@ -852,6 +859,7 @@ pub class Checker {
       self.self_ty = nil
       self.self_name = ""
       self.current_module = saved_mod
+      self.vis_mod_override = saved_vis_mod
       return
     }
     self.current_fn = fnn
@@ -890,6 +898,7 @@ pub class Checker {
     self.self_ty = nil
     self.self_name = ""
     self.current_module = saved_mod
+    self.vis_mod_override = saved_vis_mod
   }
 
   // The value of a module constant computed before main
@@ -900,7 +909,9 @@ pub class Checker {
   pub fn check_const_value(fnn: Function, value: Expr): Ty? {
     self.clear_poison()
     saved_mod = self.current_module
+    saved_vis_mod = self.vis_mod_override
     self.current_module = fnn.mod_name
+    self.vis_mod_override = fnn.vis_mod
     self.return_type = t_void()
     self.pending_handles = []
     self.pending_arrays = []
@@ -940,6 +951,7 @@ pub class Checker {
     self.current_fn = nil
     self.pop_scope()
     self.current_module = saved_mod
+    self.vis_mod_override = saved_vis_mod
     if new_err_since(mark) || self.has_err() {
       return nil
     }
@@ -1417,117 +1429,7 @@ pub class Checker {
       return
     }
     if k == st_if {
-      if at_tail && (stmt.has_else || stmt.else_body.size > 0) && self.lambda_infer && if_fallthrough(stmt) {
-        // The final if/else of a lambda whose result type is inferred is
-        // its value when its branches end in values, as in a function
-        // with a declared result; branches that give nothing keep it a
-        // statement.
-        saved_void_ok = self.ctx.if_void_ok
-        self.ctx.if_void_ok = true
-        got = check_if_value(stmt, false, t_void())
-        self.ctx.if_void_ok = saved_void_ok
-        if t2 = got, !t2.is_void() {
-          stmt.tail_value = true
-          note_inferred(t2, stmt.loc, false)
-          self.inferred_tail = true
-        }
-        return
-      }
-      if at_tail && (stmt.has_else || stmt.else_body.size > 0) && !expected.is_void() && !self.lambda_infer && if_fallthrough(stmt) {
-        // A final if/else whose branches end in values is the function's
-        // value (before, "missing return value").
-        stmt.tail_value = true
-        saved_void_ok = self.ctx.if_void_ok
-        if expected.includes_void() {
-          self.ctx.if_void_ok = true
-        }
-        got = check_if_value(stmt, true, expected)
-        self.ctx.if_void_ok = saved_void_ok
-        if t2 = got {
-          return
-        }
-        fail(stmt.loc, "missing return value") // a final if/else none of whose branches gives a value
-        return
-      }
-      if stmt.pre.size > 0 {
-        check_if_chain(stmt, expected, at_tail)
-        return
-      }
-      if stmt.bind.size > 0 {
-        check_if_assign(stmt, expected, at_tail)
-        return
-      }
-      saved_facts = self.facts.fact_var.size
-      if cond = stmt.cond {
-        ct = check_expr(cond)
-        self.register_spawn_pending_expr(cond, "")
-        if !ct.is_bool() {
-          fail(cond.loc, "if condition must be Bool, got ${ct.show()}")
-        }
-      }
-      saved_gcap = self.facts.gcap_var.size
-      saved_gnn = self.facts.gnn_var.size
-      saved_gpos = self.facts.gpos_var.size
-      saved_gne = self.facts.gne_var.size
-      if cond = stmt.cond {
-        push_loop_facts(cond, stmt.then_body)
-        push_guard_facts(cond)
-        for fi in saved_facts..self.facts.fact_var.size {
-          if body_shrinks(stmt.then_body, self.facts.fact_cont[fi]) {
-            self.facts.fact_live[fi] = 0
-          }
-        }
-      }
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
-      check_block(stmt.then_body, expected, false)
-      then_ph = self.pending_handles
-      then_pa = self.pending_arrays
-      cap_kill_assigned_in(stmt.then_body)
-      pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
-      pop_loop_facts(saved_facts)
-      if stmt.else_bind.size > 0 {
-        self.pending_handles = saved_ph.dup()
-        self.pending_arrays = saved_pa.dup()
-        check_else_bind(stmt)
-        return
-      }
-      if stmt.else_body.size > 0 {
-        self.pending_handles = saved_ph.dup()
-        self.pending_arrays = saved_pa.dup()
-        check_block(stmt.else_body, expected, false)
-        else_ph = self.pending_handles
-        else_pa = self.pending_arrays
-        cap_kill_assigned_in(stmt.else_body)
-        branch_h: Array(Array(String)) = []
-        branch_a: Array(Array(String)) = []
-        if !self.block_returns(stmt.then_body) {
-          branch_h.push(then_ph)
-          branch_a.push(then_pa)
-        }
-        if !self.block_returns(stmt.else_body) {
-          branch_h.push(else_ph)
-          branch_a.push(else_pa)
-        }
-        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
-      } else {
-        branch_h: Array(Array(String)) = [saved_ph]
-        branch_a: Array(Array(String)) = [saved_pa]
-        if !self.block_returns(stmt.then_body) {
-          branch_h.push(then_ph)
-          branch_a.push(then_pa)
-        }
-        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
-      }
-      if at_tail && !expected.is_void() {
-        ok = false
-        if !if_fallthrough(stmt) {
-          ok = true
-        }
-        if !ok {
-          fail(stmt.loc, "missing return value")
-        }
-      }
+      check_if_stmt(stmt, expected, at_tail)
       return
     }
     if k == st_release {
@@ -1577,152 +1479,7 @@ pub class Checker {
       return
     }
     if k == st_while {
-      if stmt.for_kind == range_kind_pending {
-        resolve_range_step(stmt)
-      }
-      has_pre = stmt.pre.size > 0
-      saved_for = self.walk.for_names.size
-      walk_problem = ""
-      if has_pre {
-        refuse_for_outer_name(stmt)
-        self.push_scope()
-        pi = 0
-        while pi < stmt.pre.size {
-          annotate_vstep(stmt.pre[pi], stmt)
-          self.clear_poison()
-          if self.pending_arrays.size > 0 {
-            self.scan_pending_stmt(stmt.pre[pi])
-          }
-          check_stmt(stmt.pre[pi], t_void(), false)
-          self.register_spawn_pending(stmt.pre[pi])
-          if stmt.for_kind == 2 && pi == 0 && !hash_for_walk(stmt) {
-            set_for_operand(stmt.pre[0])
-            walk_problem = for_walk_operand(stmt)
-          }
-          if !self.has_err() && pi < stmt.pre.size {
-            fact_after_stmt(stmt.pre[pi])
-          }
-          pi += 1
-        }
-        if stmt.for_kind == 1 {
-          if pt = stmt.pre[0].target, pty = lookup(pt.ident), !pty.is_int() {
-            fail(stmt.loc, "for range bounds must be Int, got ${pty.show()}")
-          }
-          if stmt.pre.size > 1 {
-            if pt2 = stmt.pre[1].target, pty2 = lookup(pt2.ident), !pty2.is_int() {
-              fail(stmt.loc, "for range bounds must be Int, got ${pty2.show()}")
-            }
-          }
-        }
-        if stmt.for_kind == 2 {
-          // The array's own error, if it failed, is the loop's (the
-          // cascade rule): the hidden name holds the failed value.
-          if walk_problem.size > 0 {
-            fail(stmt.loc, walk_problem)
-            if pt = stmt.pre[0].target {
-              mark_failed(pt.ident)
-            }
-          }
-          note_for_position(stmt)
-        }
-      }
-      saved_places = self.walk.place_names.size
-      saved_walks = self.walk.walk_texts.size
-      if stmt.for_kind == 2 && !self.has_err() {
-        begin_for_place(stmt)
-        begin_plain_walk(stmt)
-      }
-      // The loop's own reads start here, after a for loop's set-up.
-      region_stamp = self.facts.stamp
-      region_uses = self.facts.use_cont.size
-      region_kills = self.facts.kill_cont.size
-      saved_facts = self.facts.fact_var.size
-      lw_loop_mark = self.facts.lam_written.size
-      cap_kill_assigned_in_loop(stmt.cond, stmt.body)
-      pending_before = self.pending_adds
-      if cond = stmt.cond {
-        if self.pending_arrays.size > 0 {
-          self.scan_pending_expr(cond)
-        }
-        ct = check_expr(cond)
-        self.register_spawn_pending_expr(cond, "")
-        if !ct.is_bool() {
-          fail(cond.loc, "while condition must be Bool, got ${ct.show()}")
-        }
-      }
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
-      always_enters = false
-      if c = stmt.cond, c.kind == ex_bool && c.bool_val {
-        always_enters = true
-      }
-      saved_gcap = self.facts.gcap_var.size
-      saved_gnn = self.facts.gnn_var.size
-      saved_gpos = self.facts.gpos_var.size
-      saved_gne = self.facts.gne_var.size
-      if cond = stmt.cond {
-        push_loop_facts(cond, stmt.body)
-        push_guard_facts(cond)
-      }
-      self.loop_depth += 1
-      self.loop_defer_depths.push(self.active_defers.size)
-      self.loop_pending_exits.push(PendingExits.new())
-      check_block(stmt.body, expected, false)
-      loop_exits = self.loop_pending_exits.pop()
-      self.loop_defer_depths.pop()
-      self.loop_depth -= 1
-      branch_h: Array(Array(String)) = []
-      branch_a: Array(Array(String)) = []
-      if !always_enters {
-        branch_h.push(saved_ph)
-        branch_a.push(saved_pa)
-      }
-      if !self.block_leaves(stmt.body) {
-        branch_h.push(self.pending_handles.dup())
-        branch_a.push(self.pending_arrays.dup())
-      }
-      if exits = loop_exits {
-        for ei in 0..exits.handles.size {
-          branch_h.push(exits.handles[ei])
-          branch_a.push(exits.arrays[ei])
-        }
-      }
-      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
-      rescan_round(stmt.body, pending_before)
-      if !self.has_err() && self.pending_adds > pending_before {
-        if c = stmt.cond {
-          self.scan_pending_expr(c)
-        }
-      }
-      if !self.has_err() {
-        loop_region_end(region_stamp, region_uses, region_kills)
-      }
-      if self.facts.lam_written.size > lw_loop_mark {
-        sweep_proofs(stmt, self.facts.lam_written[lw_loop_mark..])
-      }
-      cap_kill_assigned_in_loop(stmt.cond, stmt.body)
-      if stmt.for_kind == 2 && !self.has_err() {
-        note_for_walk_proof(stmt)
-      }
-      pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
-      pop_loop_facts(saved_facts)
-      diverges = false
-      if c = stmt.cond, c.kind == ex_bool, c.bool_val, !body_has_break(stmt.body) {
-        diverges = true
-      }
-      if at_tail && !expected.is_void() && !diverges {
-        fail(stmt.loc, "missing return value")
-      }
-      while self.walk.for_names.size > saved_for {
-        self.walk.for_names.pop()
-        self.walk.for_scopes.pop()
-        self.walk.for_kinds.pop()
-      }
-      end_places(saved_places)
-      end_plain_walks(saved_walks)
-      if has_pre {
-        self.pop_scope()
-      }
+      check_while_stmt(stmt, expected, at_tail)
       return
     }
     if k == st_break {
@@ -1788,6 +1545,7 @@ pub class Checker {
           }
         }
         got = t_int()
+        prev_with_drop = self.ctx.with_drop
         if expr.kind == ex_call && expr.callee == "with" && (!at_tail || expected.is_void()) {
           // A `with` whose value nobody uses: its block ends
           // without a value (check_mutex_with).
@@ -1814,6 +1572,7 @@ pub class Checker {
         } else {
           got = check_expr(expr)
         }
+        self.ctx.with_drop = prev_with_drop
         if !self.has_err() && (!at_tail || expected.is_void()) {
           refuse_dropped_error(got, stmt.loc)
           if !self.has_err() {
@@ -1863,6 +1622,269 @@ pub class Checker {
     // expander leaves no quote or splice behind: kept as the stop for a
     // kind added without its check.
     fail(stmt.loc, "internal: a statement of a kind the checker does not know")
+  }
+
+  fn check_if_stmt(stmt: Stmt, expected: Ty, at_tail: Bool) {
+    if at_tail && (stmt.has_else || stmt.else_body.size > 0) && self.lambda_infer && if_fallthrough(stmt) {
+      // The final if/else of a lambda whose result type is inferred is
+      // its value when its branches end in values, as in a function
+      // with a declared result; branches that give nothing keep it a
+      // statement.
+      saved_void_ok = self.ctx.if_void_ok
+      self.ctx.if_void_ok = true
+      got = check_if_value(stmt, false, t_void())
+      self.ctx.if_void_ok = saved_void_ok
+      if t2 = got, !t2.is_void() {
+        stmt.tail_value = true
+        note_inferred(t2, stmt.loc, false)
+        self.inferred_tail = true
+      }
+      return
+    }
+    if at_tail && (stmt.has_else || stmt.else_body.size > 0) && !expected.is_void() && !self.lambda_infer && if_fallthrough(stmt) {
+      // A final if/else whose branches end in values is the function's
+      // value (before, "missing return value").
+      stmt.tail_value = true
+      saved_void_ok = self.ctx.if_void_ok
+      if expected.includes_void() {
+        self.ctx.if_void_ok = true
+      }
+      got = check_if_value(stmt, true, expected)
+      self.ctx.if_void_ok = saved_void_ok
+      if t2 = got {
+        return
+      }
+      fail(stmt.loc, "missing return value") // a final if/else none of whose branches gives a value
+      return
+    }
+    if stmt.pre.size > 0 {
+      check_if_chain(stmt, expected, at_tail)
+      return
+    }
+    if stmt.bind.size > 0 {
+      check_if_assign(stmt, expected, at_tail)
+      return
+    }
+    saved_facts = self.facts.fact_var.size
+    if cond = stmt.cond {
+      ct = check_expr(cond)
+      self.register_spawn_pending_expr(cond, "")
+      if !ct.is_bool() {
+        fail(cond.loc, "if condition must be Bool, got ${ct.show()}")
+      }
+    }
+    saved_gcap = self.facts.gcap_var.size
+    saved_gnn = self.facts.gnn_var.size
+    saved_gpos = self.facts.gpos_var.size
+    saved_gne = self.facts.gne_var.size
+    if cond = stmt.cond {
+      push_loop_facts(cond, stmt.then_body)
+      push_guard_facts(cond)
+      for fi in saved_facts..self.facts.fact_var.size {
+        if body_shrinks(stmt.then_body, self.facts.fact_cont[fi]) {
+          self.facts.fact_live[fi] = 0
+        }
+      }
+    }
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
+    check_block(stmt.then_body, expected, false)
+    then_ph = self.pending_handles
+    then_pa = self.pending_arrays
+    cap_kill_assigned_in(stmt.then_body)
+    pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
+    pop_loop_facts(saved_facts)
+    if stmt.else_bind.size > 0 {
+      self.pending_handles = saved_ph.dup()
+      self.pending_arrays = saved_pa.dup()
+      check_else_bind(stmt)
+      return
+    }
+    if stmt.else_body.size > 0 {
+      self.pending_handles = saved_ph.dup()
+      self.pending_arrays = saved_pa.dup()
+      check_block(stmt.else_body, expected, false)
+      else_ph = self.pending_handles
+      else_pa = self.pending_arrays
+      cap_kill_assigned_in(stmt.else_body)
+      branch_h: Array(Array(String)) = []
+      branch_a: Array(Array(String)) = []
+      if !self.block_returns(stmt.then_body) {
+        branch_h.push(then_ph)
+        branch_a.push(then_pa)
+      }
+      if !self.block_returns(stmt.else_body) {
+        branch_h.push(else_ph)
+        branch_a.push(else_pa)
+      }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+    } else {
+      branch_h: Array(Array(String)) = [saved_ph]
+      branch_a: Array(Array(String)) = [saved_pa]
+      if !self.block_returns(stmt.then_body) {
+        branch_h.push(then_ph)
+        branch_a.push(then_pa)
+      }
+      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+    }
+    if at_tail && !expected.is_void() {
+      ok = false
+      if !if_fallthrough(stmt) {
+        ok = true
+      }
+      if !ok {
+        fail(stmt.loc, "missing return value")
+      }
+    }
+  }
+
+  fn check_while_stmt(stmt: Stmt, expected: Ty, at_tail: Bool) {
+    if stmt.for_kind == range_kind_pending {
+      resolve_range_step(stmt)
+    }
+    has_pre = stmt.pre.size > 0
+    saved_for = self.walk.for_names.size
+    walk_problem = ""
+    if has_pre {
+      refuse_for_outer_name(stmt)
+      self.push_scope()
+      pi = 0
+      while pi < stmt.pre.size {
+        annotate_vstep(stmt.pre[pi], stmt)
+        self.clear_poison()
+        if self.pending_arrays.size > 0 {
+          self.scan_pending_stmt(stmt.pre[pi])
+        }
+        check_stmt(stmt.pre[pi], t_void(), false)
+        self.register_spawn_pending(stmt.pre[pi])
+        if stmt.for_kind == 2 && pi == 0 && !hash_for_walk(stmt) {
+          set_for_operand(stmt.pre[0])
+          walk_problem = for_walk_operand(stmt)
+        }
+        if !self.has_err() && pi < stmt.pre.size {
+          fact_after_stmt(stmt.pre[pi])
+        }
+        pi += 1
+      }
+      if stmt.for_kind == 1 {
+        if pt = stmt.pre[0].target, pty = lookup(pt.ident), !pty.is_int() {
+          fail(stmt.loc, "for range bounds must be Int, got ${pty.show()}")
+        }
+        if stmt.pre.size > 1 {
+          if pt2 = stmt.pre[1].target, pty2 = lookup(pt2.ident), !pty2.is_int() {
+            fail(stmt.loc, "for range bounds must be Int, got ${pty2.show()}")
+          }
+        }
+      }
+      if stmt.for_kind == 2 {
+        // The array's own error, if it failed, is the loop's (the
+        // cascade rule): the hidden name holds the failed value.
+        if walk_problem.size > 0 {
+          fail(stmt.loc, walk_problem)
+          if pt = stmt.pre[0].target {
+            mark_failed(pt.ident)
+          }
+        }
+        note_for_position(stmt)
+      }
+    }
+    saved_places = self.walk.place_names.size
+    saved_walks = self.walk.walk_texts.size
+    if stmt.for_kind == 2 && !self.has_err() {
+      begin_for_place(stmt)
+      begin_plain_walk(stmt)
+    }
+    // The loop's own reads start here, after a for loop's set-up.
+    region_stamp = self.facts.stamp
+    region_uses = self.facts.use_cont.size
+    region_kills = self.facts.kill_cont.size
+    saved_facts = self.facts.fact_var.size
+    lw_loop_mark = self.facts.lam_written.size
+    cap_kill_assigned_in_loop(stmt.cond, stmt.body)
+    pending_before = self.pending_adds
+    if cond = stmt.cond {
+      if self.pending_arrays.size > 0 {
+        self.scan_pending_expr(cond)
+      }
+      ct = check_expr(cond)
+      self.register_spawn_pending_expr(cond, "")
+      if !ct.is_bool() {
+        fail(cond.loc, "while condition must be Bool, got ${ct.show()}")
+      }
+    }
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
+    always_enters = false
+    if c = stmt.cond, c.kind == ex_bool && c.bool_val {
+      always_enters = true
+    }
+    saved_gcap = self.facts.gcap_var.size
+    saved_gnn = self.facts.gnn_var.size
+    saved_gpos = self.facts.gpos_var.size
+    saved_gne = self.facts.gne_var.size
+    if cond = stmt.cond {
+      push_loop_facts(cond, stmt.body)
+      push_guard_facts(cond)
+    }
+    self.loop_depth += 1
+    self.loop_defer_depths.push(self.active_defers.size)
+    self.loop_pending_exits.push(PendingExits.new())
+    check_block(stmt.body, expected, false)
+    loop_exits = self.loop_pending_exits.pop()
+    self.loop_defer_depths.pop()
+    self.loop_depth -= 1
+    branch_h: Array(Array(String)) = []
+    branch_a: Array(Array(String)) = []
+    if !always_enters {
+      branch_h.push(saved_ph)
+      branch_a.push(saved_pa)
+    }
+    if !self.block_leaves(stmt.body) {
+      branch_h.push(self.pending_handles.dup())
+      branch_a.push(self.pending_arrays.dup())
+    }
+    if exits = loop_exits {
+      for ei in 0..exits.handles.size {
+        branch_h.push(exits.handles[ei])
+        branch_a.push(exits.arrays[ei])
+      }
+    }
+    finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+    rescan_round(stmt.body, pending_before)
+    if !self.has_err() && self.pending_adds > pending_before {
+      if c = stmt.cond {
+        self.scan_pending_expr(c)
+      }
+    }
+    if !self.has_err() {
+      loop_region_end(region_stamp, region_uses, region_kills)
+    }
+    if self.facts.lam_written.size > lw_loop_mark {
+      sweep_proofs(stmt, self.facts.lam_written[lw_loop_mark..])
+    }
+    cap_kill_assigned_in_loop(stmt.cond, stmt.body)
+    if stmt.for_kind == 2 && !self.has_err() {
+      note_for_walk_proof(stmt)
+    }
+    pop_guard_facts(saved_gcap, saved_gnn, saved_gpos, saved_gne)
+    pop_loop_facts(saved_facts)
+    diverges = false
+    if c = stmt.cond, c.kind == ex_bool, c.bool_val, !body_has_break(stmt.body) {
+      diverges = true
+    }
+    if at_tail && !expected.is_void() && !diverges {
+      fail(stmt.loc, "missing return value")
+    }
+    while self.walk.for_names.size > saved_for {
+      self.walk.for_names.pop()
+      self.walk.for_scopes.pop()
+      self.walk.for_kinds.pop()
+    }
+    end_places(saved_places)
+    end_plain_walks(saved_walks)
+    if has_pre {
+      self.pop_scope()
+    }
   }
 
   pub fn check_if_assign(stmt: Stmt, expected: Ty, at_tail: Bool) {
@@ -2585,11 +2607,15 @@ pub class Checker {
       for name in val_assigned {
         forget_facts(name)
       }
+      pre_arr: Expr? = nil
+      pre_container: Ty? = nil
       if target.kind == ex_index {
         if arr = target.left, ix = target.right {
           self.ctx.carray_ok = true
           container = check_expr(arr)
           self.ctx.carray_ok = false
+          pre_arr = arr
+          pre_container = container
           self.register_spawn_pending_expr(arr, "")
           if container.is_agg() || container.is_adt() || container.is_enum() {
             if user_op(container, "[]=") {
@@ -2648,7 +2674,13 @@ pub class Checker {
       }
       prev_target = self.ctx.target_expr
       self.ctx.target_expr = target
+      if pa = pre_arr, pc = pre_container {
+        self.set_pre_checked(pa, pc)
+      }
       place = check_expr(target)
+      if pre_arr.is_some() {
+        self.clear_pre_checked()
+      }
       self.ctx.target_expr = prev_target
       self.register_spawn_pending_expr(target, "")
       if (target.kind == ex_field && target.method_call) || target.kind == ex_call {
@@ -3826,6 +3858,28 @@ pub class Checker {
           if why.size > 0 {
             fail(obj.loc, why)
             return t_int()
+          }
+        }
+      } else if obj.kind == ex_field {
+        segs: Array(String) = []
+        if ident_chain(obj, segs) && segs.size >= 2 && !root_is_value(segs[0]) {
+          mod = join_segs(segs, segs.size - 1)
+          tname = segs[segs.size - 1]
+          if qualifier_ok(mod, self.current_module) {
+            if t = self.alias_value_target_name_in(mod, tname, obj.loc) {
+              obj.kind = ex_name
+              obj.object = nil
+              obj.ident = t.name
+              obj.mod_name = t.mod_name
+              obj.type_args = t.args
+              obj_pinned = true
+            } else {
+              why = self.alias_not_value_text_in(mod, tname, obj.loc)
+              if why.size > 0 {
+                fail(obj.loc, why)
+                return t_int()
+              }
+            }
           }
         }
       }
@@ -5121,6 +5175,13 @@ pub class Checker {
       // A struct literal through a type alias (`type P = geo.Point`,
       // `P { x: 1, y: 2 }`) builds the type the alias names.
       if t = alias_value_target(expr.type_name, expr.loc) {
+        expr.type_name = t.name
+        expr.mod_name = t.mod_name
+        expr.type_args = t.args
+        alias_pinned = t.pinned
+      }
+    } else if expr.mod_name.size > 0 && expr.type_args.size == 0 && qualifier_ok(expr.mod_name, self.current_module) {
+      if t = self.alias_value_target_name_in(expr.mod_name, expr.type_name, expr.loc) {
         expr.type_name = t.name
         expr.mod_name = t.mod_name
         expr.type_args = t.args
@@ -7174,13 +7235,17 @@ pub class Checker {
   pub fn adopt_set_literal(expr: Expr, want: Ty): Ty {
     if elem = want.key {
       key_fns(elem, expr.loc)
+      if expr.elems.size == 0 {
+        expr.ty = want
+        return want
+      }
       for el in expr.elems {
         got = t_int()
         if t = el.ty {
           got = t
         }
-        if !ty_assignable(got, elem) && is_lit_expr(el) {
-          got = check_expr_as(el, elem)
+        if !ty_assignable(got, elem) {
+          got = fit_call_arg(el, got, elem)
         }
         if !ty_assignable(got, elem) {
           fail(el.loc, "set element is ${got.show()}, expected ${elem.show()}")
@@ -7191,14 +7256,40 @@ pub class Checker {
     want
   }
 
-  // Widen a previously checked non-empty array literal to `want` without
+  // Widen a previously checked array literal to `want` without
   // re-checking already-checked element expressions.
   pub fn adopt_array_literal(expr: Expr, want: Ty): Ty {
+    if expr.elems.size == 0 {
+      expr.ty = want
+      return want
+    }
     if elem = want.inner {
       for el in expr.elems {
         got = t_int()
         if t = el.ty {
           got = t
+        }
+        if el.kind == ex_array && el.elems.size == 0 {
+          we = if elem.is_nilable() { ty_without_nil(elem) } else { elem }
+          if we.is_array() || we.is_set() {
+            if we.is_set() {
+              if k = we.key {
+                key_fns(k, el.loc)
+              }
+            }
+            el.ty = we
+            continue
+          }
+        }
+        if el.kind == ex_hash_lit && el.elems.size == 0 {
+          we = if elem.is_nilable() { ty_without_nil(elem) } else { elem }
+          if we.is_hash() && !we.is_set() {
+            if k = we.key {
+              key_fns(k, el.loc)
+            }
+            el.ty = we
+            continue
+          }
         }
         if !ty_assignable(got, elem) {
           got = fit_call_arg(el, got, elem)
@@ -7212,11 +7303,15 @@ pub class Checker {
     want
   }
 
-  // Widen a previously checked non-empty hash literal to `want` without
+  // Widen a previously checked hash literal to `want` without
   // re-checking already-checked key or value expressions.
   pub fn adopt_hash_literal(expr: Expr, want: Ty): Ty {
     if wk = want.key, wv = want.val {
       key_fns(wk, expr.loc)
+      if expr.elems.size == 0 {
+        expr.ty = want
+        return want
+      }
       i = 0
       while i + 1 < expr.elems.size {
         ke = expr.elems[i]
@@ -7235,6 +7330,30 @@ pub class Checker {
         if t = ve.ty {
           gv = t
         }
+        if ve.kind == ex_array && ve.elems.size == 0 {
+          we = if wv.is_nilable() { ty_without_nil(wv) } else { wv }
+          if we.is_array() || we.is_set() {
+            if we.is_set() {
+              if k = we.key {
+                key_fns(k, ve.loc)
+              }
+            }
+            ve.ty = we
+            i += 2
+            continue
+          }
+        }
+        if ve.kind == ex_hash_lit && ve.elems.size == 0 {
+          we = if wv.is_nilable() { ty_without_nil(wv) } else { wv }
+          if we.is_hash() && !we.is_set() {
+            if k = we.key {
+              key_fns(k, ve.loc)
+            }
+            ve.ty = we
+            i += 2
+            continue
+          }
+        }
         if !ty_assignable(gv, wv) {
           gv = fit_call_arg(ve, gv, wv)
         }
@@ -7248,32 +7367,93 @@ pub class Checker {
     want
   }
 
-  // Whether a non-empty array literal (possibly nested, e.g. `[[1]]`) fits
-  // an Array (or nilable Array) target type `want` by recursively widening
-  // its element literals.
+  fn lit_elem_fits(el: Expr, eg: Ty, we: Ty): Bool {
+    if ty_assignable(eg, we) {
+      return true
+    }
+    if (el.kind == ex_array && eg.is_array()) || (el.kind == ex_hash_lit && eg.is_hash()) {
+      return lit_arr_fits(el, eg, we)
+    }
+    we_inner = if we.is_nilable() { ty_without_nil(we) } else { we }
+    if is_lit_expr(el) && !lit_suffixed(el) && eg.is_numeric() && (we_inner.is_integer() || we_inner.is_float()) {
+      return true
+    }
+    false
+  }
+
+  // Whether a container literal (possibly nested, e.g. `[[1]]`, `[[], [1]]`,
+  // `{"a": [1, 2]}`) fits an Array, Set, or Hash (or nilable thereof) target
+  // type `want` by recursively widening its element literals.
   pub fn lit_arr_fits(expr: Expr, got: Ty, want: Ty): Bool {
-    if expr.kind != ex_array || expr.elems.size == 0 || !got.is_array() || type.ty_has_var(want) {
+    if type.ty_has_var(want) {
       return false
     }
     wt = if want.is_nilable() { ty_without_nil(want) } else { want }
-    if !wt.is_array() {
-      return false
-    }
-    if we = wt.inner {
-      for el in expr.elems {
-        eg = t_int()
-        if t = el.ty {
-          eg = t
-        }
-        if ty_assignable(eg, we) {
-          continue
-        }
-        if el.kind == ex_array && eg.is_array() && lit_arr_fits(el, eg, we) {
-          continue
+    if expr.kind == ex_array && got.is_array() {
+      if expr.elems.size == 0 {
+        return wt.is_array() || wt.is_set()
+      }
+      if wt.is_set() {
+        if wk = wt.key {
+          for el in expr.elems {
+            eg = t_int()
+            if t = el.ty {
+              eg = t
+            }
+            if !lit_elem_fits(el, eg, wk) {
+              return false
+            }
+          }
+          return true
         }
         return false
       }
-      return true
+      if wt.is_array() {
+        if we = wt.inner {
+          for el in expr.elems {
+            eg = t_int()
+            if t = el.ty {
+              eg = t
+            }
+            if !lit_elem_fits(el, eg, we) {
+              return false
+            }
+          }
+          return true
+        }
+      }
+      return false
+    }
+    if expr.kind == ex_hash_lit && got.is_hash() {
+      if !wt.is_hash() || wt.is_set() {
+        return false
+      }
+      if expr.elems.size == 0 {
+        return true
+      }
+      if wk = wt.key, wv = wt.val {
+        i = 0
+        while i + 1 < expr.elems.size {
+          ke = expr.elems[i]
+          gk = t_int()
+          if t = ke.ty {
+            gk = t
+          }
+          if !lit_elem_fits(ke, gk, wk) {
+            return false
+          }
+          ve = expr.elems[i + 1]
+          gv = t_int()
+          if t = ve.ty {
+            gv = t
+          }
+          if !lit_elem_fits(ve, gv, wv) {
+            return false
+          }
+          i += 2
+        }
+        return true
+      }
     }
     false
   }
@@ -7284,7 +7464,7 @@ pub class Checker {
     }
     if got.lit_arr && expr.kind == ex_array {
       wt = if want.is_nilable() { ty_without_nil(want) } else { want }
-      if wt.is_set() && lit_set_fits(got, want) {
+      if wt.is_set() && (lit_set_fits(got, want) || lit_arr_fits(expr, got, want)) {
         return adopt_set_literal(expr, wt)
       }
       if wt.is_array() && !ty_assignable(got, want) && (lit_set_fits(got, want) || lit_arr_fits(expr, got, want)) {
@@ -7329,7 +7509,7 @@ pub class Checker {
       wt = if want.is_nilable() { ty_without_nil(want) } else { want }
       if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
         if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
-          if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
+          if (ty_assignable(gk, wk) && ty_assignable(gv, wv)) || lit_arr_fits(expr, got, wt) {
             return adopt_hash_literal(expr, wt)
           }
         }
@@ -7337,6 +7517,11 @@ pub class Checker {
     }
     if expr.kind == ex_array && got.is_array() {
       wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      if wt.is_set() && !type.ty_has_var(wt) {
+        if lit_set_fits(got, wt) || lit_arr_fits(expr, got, wt) {
+          return adopt_set_literal(expr, wt)
+        }
+      }
       if wt.is_array() && !type.ty_has_var(wt) {
         if ge = got.inner, we = wt.inner {
           if ty_assignable(ge, we) || lit_arr_fits(expr, got, wt) {
@@ -7345,8 +7530,9 @@ pub class Checker {
         }
       }
     }
+    wt_lit = if want.is_nilable() { ty_without_nil(want) } else { want }
     if expr.kind == ex_int {
-      widened = check_integer(expr, true, want)
+      widened = check_integer(expr, true, wt_lit)
       if ty_assignable(widened, want) {
         expr.ty = widened
         return widened
@@ -7354,9 +7540,9 @@ pub class Checker {
     }
     // A negated literal adopts the parameter too (`f(-5)` with an Int32
     // parameter was refused).
-    if is_int_literal(expr) && expr.kind == ex_unary && want.is_integer() {
+    if is_int_literal(expr) && expr.kind == ex_unary && wt_lit.is_integer() {
       if inner = expr.inner {
-        widened = check_negated_literal(expr, inner, true, want)
+        widened = check_negated_literal(expr, inner, true, wt_lit)
         if ty_assignable(widened, want) {
           expr.ty = widened
           return widened
@@ -7364,8 +7550,8 @@ pub class Checker {
       }
     }
     // So does an expression of literals (`f(2 - 1)`, `f(~0)`).
-    if (want.is_integer() || want.is_float()) && !type.ty_has_var(want) && is_lit_expr(expr) && got.is_numeric() {
-      return check_expr_as(expr, want)
+    if (wt_lit.is_integer() || wt_lit.is_float()) && !type.ty_has_var(wt_lit) && is_lit_expr(expr) && !lit_suffixed(expr) && got.is_numeric() {
+      return check_expr_as(expr, wt_lit)
     }
     got
   }
@@ -8160,6 +8346,28 @@ pub class Checker {
         if why.size > 0 {
           fail(recv.loc, why)
           return t_int()
+        }
+      }
+    } else if recv.kind == ex_field {
+      segs: Array(String) = []
+      if ident_chain(recv, segs) && segs.size >= 2 && !root_is_value(segs[0]) {
+        mod = join_segs(segs, segs.size - 1)
+        tname = segs[segs.size - 1]
+        if qualifier_ok(mod, self.current_module) {
+          if t = self.alias_value_target_name_in(mod, tname, recv.loc) {
+            recv.kind = ex_name
+            recv.object = nil
+            recv.ident = t.name
+            recv.mod_name = t.mod_name
+            recv.type_args = t.args
+            recv_pinned = true
+          } else {
+            why = self.alias_not_value_text_in(mod, tname, recv.loc)
+            if why.size > 0 {
+              fail(recv.loc, why)
+              return t_int()
+            }
+          }
         }
       }
     }
@@ -9804,7 +10012,9 @@ pub class Checker {
       // std.sync's Mutex(T): one type argument, cell: T, gate: UInt64.
       t = object.ty_args[0]
       dropped = self.ctx.with_drop == expr.loc.show()
-      self.ctx.with_drop = ""
+      if dropped {
+        self.ctx.with_drop = ""
+      }
       refuse_block_param_outer(b, expr.callee)
       self.push_scope()
       bind(b.params[0], t)

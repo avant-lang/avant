@@ -609,6 +609,16 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
             return ty
           }
         }
+        if t.name == "Int" || t.name == "Int32" || t.name == "UInt32" || t.name == "UInt64" || t.name == "Float64" || t.name == "Bool" || t.name == "String" || t.name == "Bytes" || t.name == "Buf" || t.name == "Hasher" {
+          saved_b = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          resolved_b = checker_self.resolver.resolve(t)
+          checker_self.resolver.scope_mod = saved_b
+          checker_self.pull_resolve()
+          if !checker_self.has_err() {
+            return resolved_b
+          }
+        }
         return nil
       }
       if t.mod_name.size > 0 && !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
@@ -627,6 +637,120 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
     return nil
   }
   nil
+}
+
+// The expanded TypeName of a module-qualified type alias (`m.Alias`)
+// used in a value/constructor/struct/enum position, matching
+// alias_value_target.
+pub fn (checker_self: Checker) alias_value_target_name_in(mod: String, name: String, loc: Location): TypeName? {
+  if mod.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+    return nil
+  }
+  cur = name
+  qual = mod
+  lookup_mod = checker_self.current_module
+  entry_mod = ""
+  entry_name = ""
+  depth = 0
+  while depth < 16 {
+    tn = TypeName.new(loc, cur)
+    tn.mod_name = qual
+    saved = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = lookup_mod
+    got = checker_self.resolver.find_alias(tn)
+    checker_self.resolver.scope_mod = saved
+    if al = got {
+      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
+        return nil
+      }
+      if entry_mod.size == 0 && al.mod_name.size > 0 && checker_self.qualifier_ok(al.mod_name, checker_self.current_module) {
+        entry_mod = al.mod_name
+        entry_name = cur
+      }
+      t = al.target
+      if t.fn_type || t.members.size > 0 || t.nilable {
+        return nil
+      }
+      if t.args.size == 0 {
+        more: AliasDef? = nil
+        if t.mod_name.size > 0 || (!checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) && !checker_self.clash_unqualified(t.name, al.mod_name)) {
+          saved_next = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          more = checker_self.resolver.find_alias(t)
+          checker_self.resolver.scope_mod = saved_next
+        }
+        if _ = more {
+          cur = t.name
+          qual = t.mod_name
+          lookup_mod = al.mod_name
+          depth += 1
+          continue
+        }
+      }
+      out = clone_type_name(t)
+      saved_pin = checker_self.resolver.scope_mod
+      checker_self.resolver.scope_mod = al.mod_name
+      checker_self.resolver.pin_type_name(out)
+      checker_self.resolver.scope_mod = saved_pin
+      if out.args.size == 0 && out.mod_name.size > 0 && entry_mod.size > 0 && !(checker_self.qualifier_ok(out.mod_name, checker_self.current_module) && checker_self.type_is_visible(out.name, checker_self.current_module, out.mod_name)) {
+        re = TypeName.new(loc, entry_name)
+        re.mod_name = entry_mod
+        re.pinned = true
+        return re
+      }
+      out.pinned = true
+      return out
+    }
+    return nil
+  }
+  nil
+}
+
+// Why a module-qualified type alias (`m.Alias`) used as a value names
+// no one type to build (an alias of a union or a function type), or "".
+pub fn (checker_self: Checker) alias_not_value_text_in(mod: String, name: String, loc: Location): String {
+  if mod.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+    return ""
+  }
+  cur = name
+  qual = mod
+  lookup_mod = checker_self.current_module
+  depth = 0
+  while depth < 16 {
+    tn = TypeName.new(loc, cur)
+    tn.mod_name = qual
+    saved = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = lookup_mod
+    got = checker_self.resolver.find_alias(tn)
+    checker_self.resolver.scope_mod = saved
+    if al = got {
+      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
+        return ""
+      }
+      t = al.target
+      if t.members.size > 0 || t.fn_type || t.nilable {
+        return "${mod}.${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
+      }
+      if t.args.size == 0 {
+        more: AliasDef? = nil
+        if t.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) {
+          saved_next = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          more = checker_self.resolver.find_alias(t)
+          checker_self.resolver.scope_mod = saved_next
+        }
+        if _ = more {
+          cur = t.name
+          qual = t.mod_name
+          lookup_mod = al.mod_name
+          depth += 1
+          continue
+        }
+      }
+    }
+    return ""
+  }
+  ""
 }
 
 // Why a type alias used as a value names no one type to build (an alias
@@ -898,11 +1022,12 @@ pub fn (checker_self: Checker) method_is_visible(fnn: Function, from_mod: String
   // Hash or a Set is seen as a function is, in
   // its module and, when pub, in the modules that import it.
   vis_m = if fnn.vis_mod.size > 0 { fnn.vis_mod } else { fnn.mod_name }
+  override_ok = checker_self.vis_mod_override.size > 0 && from_mod == checker_self.current_module
   if builtin_owner_name(fnn.owner) {
-    if vis_m == from_mod {
+    if vis_m == from_mod || (override_ok && vis_m == checker_self.vis_mod_override) {
       return true
     }
-    return fnn.vis && checker_self.imported_by(from_mod, vis_m)
+    return fnn.vis && (checker_self.imported_by(from_mod, vis_m) || (override_ok && checker_self.imported_by(checker_self.vis_mod_override, vis_m)))
   }
   if fnn.vis {
     return true
@@ -910,7 +1035,7 @@ pub fn (checker_self: Checker) method_is_visible(fnn: Function, from_mod: String
   if fnn.name == "initialize" {
     return true
   }
-  if vis_m == from_mod {
+  if vis_m == from_mod || (override_ok && vis_m == checker_self.vis_mod_override) {
     return true
   }
   if vis_m.size == 0 {

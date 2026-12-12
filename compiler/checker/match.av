@@ -480,7 +480,7 @@ pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Arra
 // is not generic, else a pattern unified with recv, its type parameters
 // then taken from the receiver, the arguments and the expected result.
 // The substitution (empty for a method that is not generic), or nil.
-pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: Array(Ty), expected: Ty?): Array(Ty)? {
+pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: Array(Ty), expected: Ty?, args: Array(Expr)): Array(Ty)? {
   if r = sig.node.receiver {
     checker_self.resolver.set_tparams(sig.node.type_params)
     saved_mod = checker_self.current_module
@@ -494,7 +494,7 @@ pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: 
         return nil
       }
       for k, arg_ty in arg_tys {
-        if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
+        if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
           return nil
         }
       }
@@ -1115,6 +1115,11 @@ pub fn (checker_self: Checker) lit_fit_tys(params: Array(Ty), arg_tys: Array(Ty)
 }
 
 pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expected: Ty?, loc: Location, lits: Array(Bool)): FuncSig? {
+  no_args: Array(Expr) = []
+  checker_self.match_func_args(name, arg_tys, expected, loc, lits, no_args)
+}
+
+pub fn (checker_self: Checker) match_func_args(name: String, arg_tys: Array(Ty), expected: Ty?, loc: Location, lits: Array(Bool), args: Array(Expr)): FuncSig? {
   cands: Array(FuncSig) = []
   saw_generic = false
   named = checker_self.fn_indices_named(name)
@@ -1136,7 +1141,7 @@ pub fn (checker_self: Checker) match_func(name: String, arg_tys: Array(Ty), expe
         } else {
           ok = true
           for k, arg_ty in arg_tys {
-            if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
+            if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
               ok = false
             }
           }
@@ -1239,6 +1244,11 @@ pub fn (checker_self: Checker) hidden_method(owner: String, owner_mod: String, n
 }
 
 pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys: Array(Ty), expected: Ty?, loc: Location, shown: String, owner_mod: String, lits: Array(Bool)): FuncSig? {
+  no_args: Array(Expr) = []
+  checker_self.match_method_args(owner, name, arg_tys, expected, loc, shown, owner_mod, lits, no_args)
+}
+
+pub fn (checker_self: Checker) match_method_args(owner: String, name: String, arg_tys: Array(Ty), expected: Ty?, loc: Location, shown: String, owner_mod: String, lits: Array(Bool), args: Array(Expr)): FuncSig? {
   cands: Array(FuncSig) = []
   saw_generic = false
   named = checker_self.method_indices_named(name)
@@ -1263,7 +1273,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
           if !is_inst && checker_self.method_is_visible(sig.node, checker_self.current_module) && arity_ok(sig.node, arg_tys.size) {
             if recv_c = checker_self.ctx.match_recv {
               saw_generic = saw_generic || sig.node.generic
-              if subst_c = checker_self.container_subst(sig, recv_c, checker_self.lit_fit_tys(sig.params, arg_tys, lits), expected) {
+              if subst_c = checker_self.container_subst(sig, recv_c, checker_self.lit_fit_tys(sig.params, arg_tys, lits), expected, args) {
                 cands.push(sig)
               }
             } else if sig.node.generic {
@@ -1274,7 +1284,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
             } else {
               ok = true
               for k, arg_ty in arg_tys {
-                if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
+                if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
                   ok = false
                 }
               }
@@ -1329,7 +1339,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
         }
         ok = mod_ok && !is_inst
         for k, arg_ty in arg_tys {
-          if !ty_assignable(arg_ty, sig.params[k]) {
+          if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
             if !(k < lits.size && lits[k] && sig.params[k].is_integer()) {
               ok = false
             }
@@ -1391,7 +1401,8 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
         }
         checker_self.fail_no_fit(loc, called, all, arg_tys)
       } else if hidden = checker_self.hidden_method(owner, owner_mod, name) {
-        checker_self.fail(loc, "method ${shown}.${name} of module ${hidden.node.mod_name} is private to its module; mark it pub")
+        vis_m = if hidden.node.vis_mod.size > 0 { hidden.node.vis_mod } else { hidden.node.mod_name }
+        checker_self.fail(loc, "method ${shown}.${name} of module ${vis_m} is private to its module; mark it pub")
       } else {
         checker_self.fail_hint(loc, "no method ${name} on ${shown}", checker_self.method_hint_owner(owner, owner_mod, name, arg_tys.size))
       }
@@ -1405,7 +1416,7 @@ pub fn (checker_self: Checker) match_method(owner: String, name: String, arg_tys
   }
   chosen = cands[0]
   if recv_c2 = checker_self.ctx.match_recv, chosen.node.generic {
-    if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
+    if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected, args) {
       return checker_self.instantiate_method(chosen, subst_c2, loc)
     }
     // A defensive stop: the candidate was chosen by the same
@@ -2041,6 +2052,8 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
     owner = container_owner(ty)
   }
   checker_self.absorb_type_method_block(expr, ty, owner, ty.mod_name)
+  pre_checked: Array(Bool) = []
+  pre_tys: Array(Ty) = []
   if checker_self.expr_has_deferred(expr) {
     deferred: Array(Int) = []
     ctypes: Array(Ty) = []
@@ -2048,9 +2061,14 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
       if checker_self.arg_is_deferred(arg) {
         deferred.push(1)
         ctypes.push(checker_self.t_int())
+        pre_checked.push(false)
+        pre_tys.push(checker_self.t_int())
       } else {
         deferred.push(0)
-        ctypes.push(checker_self.check_call_arg(arg))
+        at = checker_self.check_call_arg(arg)
+        ctypes.push(at)
+        pre_checked.push(true)
+        pre_tys.push(at)
       }
     }
     if checker_self.has_err() {
@@ -2074,8 +2092,12 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
     }
   }
   arg_tys: Array(Ty) = []
-  for arg in expr.args {
-    arg_tys.push(checker_self.check_call_arg(arg))
+  for i, arg in expr.args {
+    if i < pre_checked.size && pre_checked[i] {
+      arg_tys.push(pre_tys[i])
+    } else {
+      arg_tys.push(checker_self.check_call_arg(arg))
+    }
   }
   cands: Array(FuncSig) = []
   saw_private = false
@@ -2092,7 +2114,7 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
           } else if arity_ok(sig.node, arg_tys.size) {
             ok = true
             for k, arg_ty in arg_tys {
-              if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_lit_expr(expr.args[k]) && arg_ty.is_numeric() && sig.params[k].is_numeric()) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) {
+              if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_lit_expr(expr.args[k]) && arg_ty.is_numeric() && sig.params[k].is_numeric()) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !checker_self.lit_arr_fits(expr.args[k], arg_ty, sig.params[k]) {
                 ok = false
               }
             }
@@ -2195,7 +2217,7 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
     }
     return checker_self.t_int()
   }
-  if sig = checker_self.match_func(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args)) {
+  if sig = checker_self.match_func_args(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args), expr.args) {
     checker_self.fill_defaults(expr, sig.node)
     ord_i = 0
     while ord_i < expr.args.size {
@@ -2587,6 +2609,8 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     return field_ty
   }
   checker_self.absorb_method_block(expr, object, owner, object.mod_name)
+  pre_checked: Array(Bool) = []
+  pre_tys: Array(Ty) = []
   if checker_self.expr_has_deferred(expr) {
     deferred: Array(Int) = []
     ctypes: Array(Ty) = []
@@ -2594,9 +2618,14 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
       if checker_self.arg_is_deferred(arg) {
         deferred.push(1)
         ctypes.push(checker_self.t_int())
+        pre_checked.push(false)
+        pre_tys.push(checker_self.t_int())
       } else {
         deferred.push(0)
-        ctypes.push(checker_self.check_call_arg(arg))
+        at = checker_self.check_call_arg(arg)
+        ctypes.push(at)
+        pre_checked.push(true)
+        pre_tys.push(at)
       }
     }
     if checker_self.has_err() {
@@ -2613,8 +2642,12 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     }
   }
   arg_tys: Array(Ty) = []
-  for arg in expr.args {
-    arg_tys.push(checker_self.check_call_arg(arg))
+  for i, arg in expr.args {
+    if i < pre_checked.size && pre_checked[i] {
+      arg_tys.push(pre_tys[i])
+    } else {
+      arg_tys.push(checker_self.check_call_arg(arg))
+    }
   }
   // A container receiver is matched by its type (match_recv), set only
   // for this match: its arguments are checked already, and a call among
@@ -2624,7 +2657,7 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
   if container_owner(object).size > 0 {
     checker_self.ctx.match_recv = object
   }
-  found = checker_self.match_method(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args))
+  found = checker_self.match_method_args(owner, expr.callee, arg_tys, expected, expr.loc, shown, object.mod_name, checker_self.int_literal_flags(expr.args), expr.args)
   checker_self.ctx.match_recv = saved_recv
   if sig = found {
     checker_self.fill_defaults(expr, sig.node)
