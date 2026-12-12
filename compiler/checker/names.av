@@ -532,8 +532,17 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
     if a.members.size != b.members.size {
       return false
     }
-    for i, member in a.members {
-      if !ty_eq_sig(member, b.members[i], ap, bp) {
+    used = Array(Bool).new(b.members.size, false)
+    for member in a.members {
+      matched = false
+      for j, bm in b.members {
+        if !used[j] && ty_eq_sig(member, bm, ap, bp) {
+          used[j] = true
+          matched = true
+          break
+        }
+      }
+      if !matched {
         return false
       }
     }

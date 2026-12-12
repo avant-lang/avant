@@ -160,6 +160,45 @@ pub class WalkPending {
   }
 }
 
+// Snapshot of checker and resolver side effects taken before a speculative
+// overload or constructor probe so rejected candidates leave no state behind.
+pub class ProbeState {
+  pub err_mark: Int = 0
+  pub failed: Bool = false
+  pub poisoned: Bool = false
+  pub weak_at: Int = 0
+  pub err_obj: CompileError? = nil
+  pub res_err: Array(Int) = []
+  pub bu_mark: Int = 0
+  pub buk_mark: Int = 0
+  pub hku_mark: Int = 0
+  pub bound_done: Int = 0
+  pub hash_key_done: Int = 0
+  pub facts: FlowFacts = FlowFacts.new()
+  pub ph: Array(String) = []
+  pub pa: Array(String) = []
+  pub pending_adds: Int = 0
+  pub consumes_mark: Int = 0
+  pub guarded_mark: Int = 0
+  pub handle_mark: Int = 0
+  pub shared_fn_mark: Int = 0
+  pub fin_mark: Int = 0
+  pub handler_mark: Int = 0
+  pub task_mark: Int = 0
+  pub elem_mark: Int = 0
+  pub copy_mark: Int = 0
+  pub walk_pend_mark: Int = 0
+  pub pending_mark: Int = 0
+  pub instances_mark: Int = 0
+  pub prog_fns_mark: Int = 0
+  pub fns_mark: Int = 0
+  pub meths_mark: Int = 0
+  pub fn_inst_keys: Set(String) = Set(String).new()
+
+  pub fn initialize {
+  }
+}
+
 pub class Checker {
   source: Source
   pub program: Program
@@ -476,6 +515,147 @@ pub class Checker {
     self.resolver_pushes = st[2]
     self.resolver_hidden = st[3]
     self.resolver_kept = st[4]
+  }
+
+  pub fn save_probe_state: ProbeState {
+    ps = ProbeState.new()
+    ps.err_mark = self.errors.pushes
+    ps.failed = self.failed
+    ps.poisoned = self.poisoned
+    ps.weak_at = self.weak_at
+    ps.err_obj = self.err
+    ps.res_err = self.save_resolver_err_state()
+    ps.bu_mark = self.resolver.bound_uses.size
+    ps.buk_mark = self.resolver.bound_use_keys.size
+    ps.hku_mark = self.resolver.hash_key_uses.size
+    ps.bound_done = self.bound_done
+    ps.hash_key_done = self.hash_key_done
+    ps.facts = self.facts
+    self.facts = self.scratch_facts()
+    ps.ph = self.pending_handles.dup()
+    ps.pa = self.pending_arrays.dup()
+    ps.pending_adds = self.pending_adds
+    ps.consumes_mark = self.consumes.size
+    ps.guarded_mark = self.guarded.size
+    ps.handle_mark = self.handle_tys.size
+    ps.shared_fn_mark = self.shared_fn_tys.size
+    ps.fin_mark = self.finalizer_lambdas.size
+    ps.handler_mark = self.handler_lambdas.size
+    ps.task_mark = self.task_blocks.size
+    ps.elem_mark = self.elem_calls.size
+    ps.copy_mark = self.walk.copy_calls.size
+    ps.walk_pend_mark = self.walk.walk_pending.size
+    ps.pending_mark = self.pending.size
+    ps.instances_mark = self.instances.size
+    ps.prog_fns_mark = self.program.functions.size
+    ps.fns_mark = self.functions.size
+    ps.meths_mark = self.methods.size
+    for k in self.fn_inst_cache.keys() {
+      ps.fn_inst_keys.add(k)
+    }
+    ps
+  }
+
+  pub fn has_probe_err(ps: ProbeState): Bool {
+    self.errors.pushes != ps.err_mark || self.resolver.errors.pushes != ps.res_err[0]
+  }
+
+  pub fn restore_probe_state(ps: ProbeState) {
+    self.facts = ps.facts
+    self.pending_handles = ps.ph
+    self.pending_arrays = ps.pa
+    self.pending_adds = ps.pending_adds
+    self.consumes.truncate(ps.consumes_mark)
+    self.consume_names.truncate(ps.consumes_mark)
+    self.consume_tys.truncate(ps.consumes_mark)
+    self.consume_locs.truncate(ps.consumes_mark)
+    self.guarded.truncate(ps.guarded_mark)
+    self.guarded_at.truncate(ps.guarded_mark)
+    self.guarded_by.truncate(ps.guarded_mark)
+    self.handle_tys.truncate(ps.handle_mark)
+    self.handle_at.truncate(ps.handle_mark)
+    self.handle_what.truncate(ps.handle_mark)
+    self.shared_fn_tys.truncate(ps.shared_fn_mark)
+    self.shared_fn_at.truncate(ps.shared_fn_mark)
+    self.shared_fn_what.truncate(ps.shared_fn_mark)
+    self.finalizer_lambdas.truncate(ps.fin_mark)
+    self.handler_lambdas.truncate(ps.handler_mark)
+    self.handler_lambda_methods.truncate(ps.handler_mark)
+    self.task_blocks.truncate(ps.task_mark)
+    self.elem_calls.truncate(ps.elem_mark)
+    self.elem_roots.truncate(ps.elem_mark)
+    self.elem_sides.truncate(ps.elem_mark)
+    self.walk.copy_calls.truncate(ps.copy_mark)
+    self.walk.copy_call_names.truncate(ps.copy_mark)
+    self.walk.copy_call_kinds.truncate(ps.copy_mark)
+    self.walk.walk_pending.truncate(ps.walk_pend_mark)
+    self.pending.truncate(ps.pending_mark)
+    self.instances.truncate(ps.instances_mark)
+    self.program.functions.truncate(ps.prog_fns_mark)
+    while self.functions.size > ps.fns_mark {
+      idx = self.functions.size - 1
+      if sig = self.functions.pop() {
+        if k = self.fns_named.get(sig.name) {
+          list = self.fn_lists[k]
+          if list.size > 0 && list[list.size - 1] == idx {
+            _ = list.pop()
+          }
+        }
+      }
+    }
+    while self.methods.size > ps.meths_mark {
+      idx = self.methods.size - 1
+      if sig = self.methods.pop() {
+        if k = self.methods_named.get(sig.name) {
+          list = self.method_lists[k]
+          if list.size > 0 && list[list.size - 1] == idx {
+            _ = list.pop()
+          }
+        }
+        self.detach_method_fn(sig.node)
+      }
+    }
+    if self.fn_inst_cache.size > ps.fn_inst_keys.size {
+      to_del: Array(String) = []
+      for k in self.fn_inst_cache.keys() {
+        if !ps.fn_inst_keys.has(k) {
+          to_del.push(k)
+        }
+      }
+      for k in to_del {
+        self.fn_inst_cache.delete(k)
+      }
+    }
+    self.resolver.rollback_bound_uses(ps.bu_mark, ps.buk_mark, ps.hku_mark)
+    self.bound_done = ps.bound_done
+    self.hash_key_done = ps.hash_key_done
+    self.errors.truncate(ps.err_mark)
+    self.failed = ps.failed
+    self.poisoned = ps.poisoned
+    self.weak_at = ps.weak_at
+    self.err = ps.err_obj
+    self.restore_resolver_err_state(ps.res_err)
+  }
+
+  fn detach_method_fn(fnn: Function) {
+    owner = fnn.owner
+    om = fnn.owner_mod
+    for sdef in self.program.structs {
+      if sdef.name == owner && (om.size == 0 || sdef.mod_name == om) {
+        if sdef.methods.size > 0 && sdef.methods[sdef.methods.size - 1].ol_index == fnn.ol_index && sdef.methods[sdef.methods.size - 1].emit_name == fnn.emit_name {
+          _ = sdef.methods.pop()
+        }
+        return
+      }
+    }
+    for cdef in self.program.classes {
+      if cdef.name == owner && (om.size == 0 || cdef.mod_name == om) {
+        if cdef.methods.size > 0 && cdef.methods[cdef.methods.size - 1].ol_index == fnn.ol_index && cdef.methods[cdef.methods.size - 1].emit_name == fnn.emit_name {
+          _ = cdef.methods.pop()
+        }
+        return
+      }
+    }
   }
 
   // The cascade rule: an expression whose type already failed is not
@@ -1175,6 +1355,40 @@ pub class Checker {
     }
   }
 
+  pub fn has_bare_method_name(name: String): Bool {
+    if st = self.bare_receiver() {
+      cowner = container_owner(st)
+      owner = if cowner.size > 0 { cowner } else if builtin_receiver_ok(st) { st.show() } else if st.is_ptr() { self.method_owner_name(st) } else { st.name }
+      for idx in self.method_indices_named(name) {
+        sig = self.methods[idx]
+        if sig.node.type_method || sig.name != name || !self.method_is_visible(sig.node, self.current_module) {
+          continue
+        }
+        if cowner.size > 0 {
+          if sig.owner == cowner && (st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name) {
+            keys: Array(String) = []
+            vals: Array(Ty) = []
+            if self.container_recv_matches(sig, st, keys, vals) {
+              return true
+            }
+          }
+          continue
+        }
+        if sig.owner == owner && (st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name) {
+          return true
+        }
+        if st.origin.size > 0 && sig.owner == st.origin && sig.node.owner_mod == st.mod_name {
+          keys: Array(String) = []
+          vals: Array(Ty) = []
+          if self.container_recv_matches(sig, st, keys, vals) {
+            return true
+          }
+        }
+      }
+    }
+    false
+  }
+
   pub fn is_local_fn(name: String): Bool {
     if existing = lookup(name), existing.is_fn() {
       return true
@@ -1191,6 +1405,9 @@ pub class Checker {
     }
     if e.ty.is_some() {
       return true
+    }
+    if self.has_bare_method_name(e.callee) {
+      return false
     }
     !self.is_local_fn(e.callee)
   }
@@ -1229,6 +1446,9 @@ pub class Checker {
       if e = st.expr, ast_is_exit_call(e) {
         if e.ty.is_some() {
           return true
+        }
+        if self.has_bare_method_name(e.callee) {
+          return false
         }
         if e.callee == "panic" && (sp || self.is_local_fn("panic")) {
           return false
@@ -1640,7 +1860,7 @@ pub class Checker {
           } else if got.is_void() && tail_switch && block_leaves([stmt]) {
             // Every arm leaves: the switch gives no value and needs
             // none.
-          } else if got.is_void() && ast_is_exit_call(expr) {
+          } else if got.is_void() && self.expr_is_exit_call(expr) {
             // exit never returns: nothing follows it, so no value does.
           } else if expected.is_union() && expected.includes_void() && !ty_assignable(got, expected) {
             refuse_dropped_error(got, stmt.loc)
@@ -1965,6 +2185,7 @@ pub class Checker {
       }
       then_masked = self.pending_mask_names([stmt.bind])
       check_body(stmt.then_body, expected, false)
+      self.pending_detach(stmt.bind)
       self.pending_unmask_names(then_masked)
       self.pop_scope()
       then_ph = self.pending_handles
@@ -1978,6 +2199,7 @@ pub class Checker {
           bind(stmt.else_bind, fty)
           else_masked = self.pending_mask_names([stmt.else_bind])
           check_body(stmt.else_body, expected, false)
+          self.pending_detach(stmt.else_bind)
           self.pending_unmask_names(else_masked)
           self.pop_scope()
           else_ph = self.pending_handles
@@ -2449,6 +2671,14 @@ pub class Checker {
       then_masked = self.pending_mask_names(then_masked)
     }
     check_body(stmt.then_body, expected, false)
+    for el in stmt.pre {
+      if el.bind.size > 0 && el.bind != "_" {
+        self.pending_detach(el.bind)
+      }
+    }
+    if stmt.bind.size > 0 && stmt.bind != "_" {
+      self.pending_detach(stmt.bind)
+    }
     self.pending_unmask_names(then_masked)
     self.pop_scope()
     self.end_for_vars(saved_for)
@@ -3242,6 +3472,7 @@ pub class Checker {
       bind(guard.ident, fty)
       else_masked = self.pending_mask_names([guard.ident])
       check_body(guard.else_body, self.return_type, false)
+      self.pending_detach(guard.ident)
       self.pending_unmask_names(else_masked)
       self.pop_scope()
       if self.block_returns(guard.else_body) {
@@ -4254,7 +4485,7 @@ pub class Checker {
           has_vis_method = false
           for mi in method_indices_named(expr.ident) {
             ms = self.methods[mi]
-            if (ms.is_method_of(object) || (object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name)) && self.method_is_visible(ms.node, self.current_module) {
+            if (ms.is_method_of(object) || (object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name)) && !ms.node.type_method && self.method_is_visible(ms.node, self.current_module) {
               has_vis_method = true
               break
             }
@@ -5723,7 +5954,7 @@ pub class Checker {
     false
   }
 
-  fn infer_struct_field(expr: Expr, tmpl: StructDef, names: Array(String), patterns: Array(Ty), i: Int, seen: Hash(String, Int), keys: Array(String), vals: Array(Ty), gots: Array(Ty), got_names: Array(String), got_exprs: Array(Expr)) {
+  fn infer_struct_field(expr: Expr, tmpl: StructDef, names: Array(String), patterns: Array(Ty), i: Int, seen: Hash(String, Int), keys: Array(String), vals: Array(Ty), gots: Array(Ty), got_names: Array(String), got_exprs: Array(Expr), later_unions: Array(Int), later_union_gots: Array(Ty), later_union_pats: Array(Ty)) {
     fname = expr.field_names[i]
     value = expr.field_exprs[i]
     if prev = seen.get(fname) {
@@ -5786,7 +6017,20 @@ pub class Checker {
           self.infer_err_params.push(b.param)
         }
       }
-      unified = unify_ty(pat_ty, unify_got, keys, vals)
+      unified = false
+      if pat_ty.is_union() {
+        u = self.unify_union(pat_ty, unify_got, keys, vals)
+        if u == 1 {
+          unified = true
+        } else if u == 2 {
+          later_unions.push(i)
+          later_union_gots.push(unify_got)
+          later_union_pats.push(p)
+          unified = true
+        }
+      } else {
+        unified = unify_ty(pat_ty, unify_got, keys, vals)
+      }
       self.infer_err_params = saved_err
       if !unified {
         if type.ty_has_var(pat_ty) {
@@ -5800,6 +6044,88 @@ pub class Checker {
     } else {
       fail(value.loc, "no field ${fname} on ${tmpl.name}")
     }
+  }
+
+  fn retry_struct_unions(expr: Expr, tmpl: StructDef, later_unions: Array(Int), later_union_gots: Array(Ty), later_union_pats: Array(Ty), keys: Array(String), vals: Array(Ty), final_pass: Bool) {
+    if later_unions.size == 0 {
+      return
+    }
+    saved_err = self.infer_err_params
+    self.infer_err_params = []
+    for b in tmpl.param_bounds {
+      if b.iface.name == "Error" && b.iface.args.size == 0 {
+        self.infer_err_params.push(b.param)
+      }
+    }
+    done: Array(Int) = []
+    for k0 in 0..later_unions.size {
+      done.push(0)
+    }
+    u_progress = true
+    while u_progress && !self.has_err() {
+      u_progress = false
+      for k in 0..later_unions.size {
+        if done[k] != 0 {
+          continue
+        }
+        idx = later_unions[k]
+        p = later_union_pats[k]
+        pat_ty = subst_ty(p, keys, vals)
+        ugot = later_union_gots[k]
+        u = if pat_ty.is_union() {
+          self.unify_union(pat_ty, ugot, keys, vals)
+        } else if unify_ty(pat_ty, ugot, keys, vals) {
+          1
+        } else {
+          0
+        }
+        if u == 1 {
+          done[k] = 1
+          u_progress = true
+        } else if u == 0 {
+          done[k] = 1
+          fname = expr.field_names[idx]
+          value = expr.field_exprs[idx]
+          if type.ty_has_var(pat_ty) {
+            fail(value.loc, "cannot infer type argument: field ${fname} is ${ugot.show()}, which does not fix ${pat_ty.show()}; write the type (${tmpl.name}(...) { ... })")
+          } else if type.ty_has_var(p) {
+            fail(value.loc, "conflicting type arguments: field ${fname} is ${ugot.show()}, and the type arguments make it ${pat_ty.show()}")
+          } else {
+            fail(value.loc, "field ${fname} is ${show_beside(ugot, pat_ty)}, expected ${show_beside(pat_ty, ugot)}")
+          }
+        }
+      }
+    }
+    if final_pass && !self.has_err() {
+      for k in 0..later_unions.size {
+        if done[k] == 0 {
+          idx = later_unions[k]
+          fname = expr.field_names[idx]
+          value = expr.field_exprs[idx]
+          pat_ty = subst_ty(later_union_pats[k], keys, vals)
+          ugot = later_union_gots[k]
+          fail(value.loc, "cannot infer type argument: field ${fname} is ${ugot.show()}, which does not fix ${pat_ty.show()}: the type parameters of ${pat_ty.show()} split ${ugot.show()} in more than one way; write the type (${tmpl.name}(...) { ... })")
+          done[k] = 1
+        }
+      }
+    }
+    rem_i: Array(Int) = []
+    rem_g: Array(Ty) = []
+    rem_p: Array(Ty) = []
+    for k in 0..later_unions.size {
+      if done[k] == 0 {
+        rem_i.push(later_unions[k])
+        rem_g.push(later_union_gots[k])
+        rem_p.push(later_union_pats[k])
+      }
+    }
+    later_unions.truncate(0)
+    later_union_gots.truncate(0)
+    later_union_pats.truncate(0)
+    later_unions.concat(rem_i)
+    later_union_gots.concat(rem_g)
+    later_union_pats.concat(rem_p)
+    self.infer_err_params = saved_err
   }
 
   pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty, pinned: Bool): Ty {
@@ -5848,13 +6174,16 @@ pub class Checker {
         order.push(oi)
       }
     }
-    order.concat(later_typed_fns)
+    later_unions: Array(Int) = []
+    later_union_gots: Array(Ty) = []
+    later_union_pats: Array(Ty) = []
     for i in order {
-      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs)
+      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
     }
+    retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
     // Pre-infer type parameters from non-empty deferred containers/tuples
-    // before checking unannotated lambdas so lambdas see those bindings.
-    if later_fns.size > 0 && later.size > 0 {
+    // before checking lambdas so lambdas see those bindings.
+    if (later_typed_fns.size > 0 || later_fns.size > 0) && later.size > 0 {
       saved_err_c = self.infer_err_params
       self.infer_err_params = []
       for b in tmpl.param_bounds {
@@ -5862,23 +6191,36 @@ pub class Checker {
           self.infer_err_params.push(b.param)
         }
       }
-      for li in later {
-        fv = expr.field_exprs[li]
-        if (fv.kind == ex_array && fv.elems.size > 0 && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && fv.elems.size > 0 && hash_needs_target_ty(fv)) || (is_tuple_lit(fv) && fv.field_exprs.size > 0 && tuple_needs_target_ty(fv)) {
-          fname = expr.field_names[li]
-          for j, name in names {
-            if name == fname {
-              pat_ty = subst_ty(patterns[j], keys, vals)
-              if type.ty_has_var(pat_ty) {
-                _ = self.infer_deferred_container_lit(fv, pat_ty, keys, vals)
+      c_progress = true
+      while c_progress {
+        c_progress = false
+        for li in later {
+          fv = expr.field_exprs[li]
+          if (fv.kind == ex_array && fv.elems.size > 0 && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && fv.elems.size > 0 && hash_needs_target_ty(fv)) || (is_tuple_lit(fv) && fv.field_exprs.size > 0 && tuple_needs_target_ty(fv)) {
+            fname = expr.field_names[li]
+            for j, name in names {
+              if name == fname {
+                pat_ty = subst_ty(patterns[j], keys, vals)
+                if type.ty_has_var(pat_ty) {
+                  before = keys.size
+                  _ = self.infer_deferred_container_lit(fv, pat_ty, keys, vals)
+                  if keys.size > before {
+                    c_progress = true
+                  }
+                }
+                break
               }
-              break
             }
           }
         }
       }
       self.infer_err_params = saved_err_c
+      retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
     }
+    for i in later_typed_fns {
+      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
+    }
+    retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
     // Fixed-point pass over unannotated lambdas so cross-lambda inference
     // works regardless of field order.
     fn_done: Array(Int) = []
@@ -5910,7 +6252,8 @@ pub class Checker {
           }
           fn_done[fi] = 1
           progress = true
-          infer_struct_field(expr, tmpl, names, patterns, idx, seen, keys, vals, gots, got_names, got_exprs)
+          infer_struct_field(expr, tmpl, names, patterns, idx, seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
+          retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
           if self.has_err() {
             break
           }
@@ -5920,13 +6263,14 @@ pub class Checker {
     if !self.has_err() {
       for fi in 0..later_fns.size {
         if fn_done[fi] == 0 {
-          infer_struct_field(expr, tmpl, names, patterns, later_fns[fi], seen, keys, vals, gots, got_names, got_exprs)
+          infer_struct_field(expr, tmpl, names, patterns, later_fns[fi], seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
         }
       }
     }
     for i in later {
-      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs)
+      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
     }
+    retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, true)
     if solved = solved_args(params, keys, vals, expr.loc) {
       inst_mod = expr.mod_name
       if pinned && tmpl.mod_name.size > 0 {
@@ -6395,6 +6739,13 @@ pub class Checker {
         }
       }
     }
+    if ty.is_struct() && ty.origin.starts_with("Tuple") && ty.ty_args.size > 0 {
+      for ta in ty.ty_args {
+        if ty_has_nested_heterogeneous_slot_seen(ta, seen) {
+          return true
+        }
+      }
+    }
     if ty.is_union() {
       for m in ty.members {
         if ty_has_nested_heterogeneous_slot_seen(m, seen) {
@@ -6822,12 +7173,30 @@ pub class Checker {
     false
   }
 
+  fn tuple_has_heterogeneous(e: Expr): Bool {
+    for fe in e.field_exprs {
+      if fe.kind == ex_array && (array_is_heterogeneous(fe) || array_has_nested_heterogeneous(fe)) {
+        return true
+      }
+      if fe.kind == ex_hash_lit && (hash_is_heterogeneous(fe) || hash_has_nested_heterogeneous(fe)) {
+        return true
+      }
+      if is_tuple_lit(fe) && tuple_has_heterogeneous(fe) {
+        return true
+      }
+    }
+    false
+  }
+
   fn array_has_nested_heterogeneous(e: Expr): Bool {
     for el in e.elems {
       if el.kind == ex_array && (array_is_heterogeneous(el) || array_has_nested_heterogeneous(el)) {
         return true
       }
       if el.kind == ex_hash_lit && (hash_is_heterogeneous(el) || hash_has_nested_heterogeneous(el)) {
+        return true
+      }
+      if is_tuple_lit(el) && tuple_has_heterogeneous(el) {
         return true
       }
     }
@@ -6842,6 +7211,9 @@ pub class Checker {
         return true
       }
       if v.kind == ex_hash_lit && (hash_is_heterogeneous(v) || hash_has_nested_heterogeneous(v)) {
+        return true
+      }
+      if is_tuple_lit(v) && tuple_has_heterogeneous(v) {
         return true
       }
       i += 2
@@ -6961,6 +7333,9 @@ pub class Checker {
       return "join"
     }
     if t.is_array() {
+      if coarse {
+        return "arr"
+      }
       if e = t.inner {
         et = ty_tag(e, coarse)
         if et.size > 0 {
@@ -6970,6 +7345,9 @@ pub class Checker {
       return "arr"
     }
     if t.is_set() {
+      if coarse {
+        return "arr"
+      }
       if k = t.key {
         kt = ty_tag(k, coarse)
         if kt.size > 0 {
@@ -6979,6 +7357,9 @@ pub class Checker {
       return "set"
     }
     if t.is_hash() {
+      if coarse {
+        return "hash"
+      }
       kt = if k = t.key { ty_tag(k, coarse) } else { "" }
       vt = if v = t.val { ty_tag(v, coarse) } else { "" }
       if kt.size > 0 || vt.size > 0 {
@@ -7026,7 +7407,7 @@ pub class Checker {
     if t.is_agg() || t.is_enum() || t.is_adt() {
       base = if t.origin.size > 0 { t.origin } else { t.name }
       q = if t.mod_name.size > 0 { "${t.mod_name}.${base}" } else { base }
-      if t.ty_args.size > 0 {
+      if !(coarse && t.is_agg()) && t.ty_args.size > 0 {
         b = Buf.new()
         b.push_str("nom:${q}(")
         for idx, a in t.ty_args {
@@ -7045,6 +7426,9 @@ pub class Checker {
       return "nom:${q}"
     }
     if t.is_union() {
+      if coarse && t.is_nilable() && t.members.size == 2 {
+        return ty_tag(ty_without_nil(t), coarse)
+      }
       if t.members.size > 0 {
         mtags: Array(String) = []
         for m in t.members {
@@ -7074,12 +7458,22 @@ pub class Checker {
   fn type_name_tag(tn: TypeName, coarse: Bool): String {
     if tn.fn_type {
       base = "fn"
-      if tn.nilable {
+      if tn.nilable && !coarse {
         return "union(${base},nil)"
       }
       return base
     }
     if tn.members.size > 0 {
+      if coarse && !tn.nilable && tn.members.size == 2 {
+        m0 = type_name_tag(tn.members[0], coarse)
+        m1 = type_name_tag(tn.members[1], coarse)
+        if m0 == "nil" {
+          return m1
+        }
+        if m1 == "nil" {
+          return m0
+        }
+      }
       mtags: Array(String) = []
       for m in tn.members {
         mt = type_name_tag(m, coarse)
@@ -7104,7 +7498,23 @@ pub class Checker {
       return b.to_s()
     }
     base = ""
-    if tn.mod_name.size == 0 {
+    if (tn.mod_name.size == 0 || tn.mod_name == "prelude_tuples") && tn.name.starts_with("Tuple") && tn.args.size > 0 {
+      b = Buf.new()
+      b.push_str("tup(")
+      for idx, a in tn.args {
+        if idx > 0 {
+          b.push_str(",")
+        }
+        at = type_name_tag(a, coarse)
+        if at.size == 0 {
+          return ""
+        }
+        b.push_str(at)
+      }
+      b.push_str(")")
+      base = b.to_s()
+    }
+    if base.size == 0 && tn.mod_name.size == 0 {
       if tn.name == "String" {
         base = "str"
       } else if tn.name == "Int" {
@@ -7115,7 +7525,7 @@ pub class Checker {
         base = if coarse { "num" } else { "u32" }
       } else if tn.name == "UInt64" {
         base = if coarse { "num" } else { "u64" }
-      } else if tn.name == "Float" {
+      } else if tn.name == "Float64" {
         base = if coarse { "num" } else { "flt" }
       } else if tn.name == "Bool" {
         base = "bool"
@@ -7126,21 +7536,27 @@ pub class Checker {
       } else if tn.name == "Bytes" {
         base = "bytes"
       } else if tn.name == "Array" {
-        if tn.args.size == 1 {
+        if coarse {
+          base = "arr"
+        } else if tn.args.size == 1 {
           et = type_name_tag(tn.args[0], coarse)
           base = if et.size > 0 { "arr[${et}]" } else { "arr" }
         } else {
           base = "arr"
         }
       } else if tn.name == "Set" {
-        if tn.args.size == 1 {
+        if coarse {
+          base = "arr"
+        } else if tn.args.size == 1 {
           kt = type_name_tag(tn.args[0], coarse)
           base = if kt.size > 0 { "set[${kt}]" } else { "set" }
         } else {
           base = "set"
         }
       } else if tn.name == "Hash" {
-        if tn.args.size == 2 {
+        if coarse {
+          base = "hash"
+        } else if tn.args.size == 2 {
           kt = type_name_tag(tn.args[0], coarse)
           vt = type_name_tag(tn.args[1], coarse)
           base = if kt.size > 0 || vt.size > 0 { "hash[${kt}:${vt}]" } else { "hash" }
@@ -7167,15 +7583,33 @@ pub class Checker {
       if tn.name.size == 0 {
         return ""
       }
+      saved_scope = self.resolver.scope_mod
+      self.resolver.scope_mod = self.current_module
+      is_al = self.resolver.find_alias(tn).is_some()
+      self.resolver.scope_mod = saved_scope
+      if is_al {
+        return ""
+      }
+      is_if = false
       q = if tn.mod_name.size > 0 { "${tn.mod_name}.${tn.name}" } else { tn.name }
-      if tn.mod_name.size == 0 {
-        if st = self.resolver.get_named_for(self.current_module, tn.name), st.mod_name.size > 0 {
-          q = "${st.mod_name}.${tn.name}"
+      if tn.mod_name.size > 0 {
+        if st = self.resolver.get_named_in(tn.mod_name, tn.name), st.is_iface() {
+          is_if = true
+        }
+      } else {
+        if st = self.resolver.get_named_for(self.current_module, tn.name) {
+          if st.mod_name.size > 0 {
+            q = "${st.mod_name}.${tn.name}"
+          }
+          if st.is_iface() {
+            is_if = true
+          }
         }
       }
+      prefix = if is_if { "iface" } else { "nom" }
       if tn.args.size > 0 {
         b = Buf.new()
-        b.push_str("nom:${q}(")
+        b.push_str("${prefix}:${q}(")
         for idx, a in tn.args {
           if idx > 0 {
             b.push_str(",")
@@ -7183,20 +7617,20 @@ pub class Checker {
           at = type_name_tag(a, coarse)
           if at.size == 0 {
             b = Buf.new()
-            b.push_str("nom:${q}")
+            b.push_str("${prefix}:${q}")
             break
           }
           b.push_str(at)
         }
-        if b.to_s() != "nom:${q}" {
+        if b.to_s() != "${prefix}:${q}" {
           b.push_str(")")
         }
         base = b.to_s()
       } else {
-        base = "nom:${q}"
+        base = "${prefix}:${q}"
       }
     }
-    if tn.nilable {
+    if tn.nilable && !coarse {
       mtags: Array(String) = [base, "nil"]
       sort_tag_strings(mtags)
       return "union(${mtags[0]},${mtags[1]})"
@@ -7205,7 +7639,7 @@ pub class Checker {
   }
 
   fn nom_lit_tag(q: String, type_args: Array(TypeName), exprs: Array(Expr), coarse: Bool): String {
-    if type_args.size > 0 {
+    if !coarse && type_args.size > 0 {
       b = Buf.new()
       b.push_str("nom:${q}(")
       for idx, ta in type_args {
@@ -7220,27 +7654,6 @@ pub class Checker {
       }
       b.push_str(")")
       return b.to_s()
-    }
-    if exprs.size > 0 {
-      any_tag = false
-      b = Buf.new()
-      b.push_str("nom:${q}(")
-      for idx, ex in exprs {
-        if idx > 0 {
-          b.push_str(",")
-        }
-        et = lit_value_tag(ex, coarse)
-        if et.size > 0 {
-          any_tag = true
-          b.push_str(et)
-        } else {
-          b.push_str("?")
-        }
-      }
-      b.push_str(")")
-      if any_tag {
-        return b.to_s()
-      }
     }
     "nom:${q}"
   }
@@ -7363,6 +7776,9 @@ pub class Checker {
       if e.elems.size == 0 {
         return ""
       }
+      if coarse {
+        return "arr"
+      }
       for el in e.elems {
         et = lit_value_tag(el, coarse)
         if et.size > 0 {
@@ -7374,6 +7790,9 @@ pub class Checker {
     if k == ex_hash_lit {
       if e.elems.size == 0 {
         return ""
+      }
+      if coarse {
+        return "hash"
       }
       kt = ""
       vt = ""
@@ -9437,7 +9856,7 @@ pub class Checker {
     out
   }
 
-  fn infer_new_arg(expr: Expr, cdef: ClassDef, pats: Array(Ty), i: Int, keys: Array(String), vals: Array(Ty), pre: Array(Ty)) {
+  fn infer_new_arg(expr: Expr, cdef: ClassDef, pats: Array(Ty), i: Int, keys: Array(String), vals: Array(Ty), pre: Array(Ty), later_unions: Array(Int), later_union_gots: Array(Ty)) {
     got = t_int()
     if i < pats.size {
       pat_ty = subst_ty(pats[i], keys, vals)
@@ -9485,7 +9904,19 @@ pub class Checker {
           self.infer_err_params.push(b.param)
         }
       }
-      unified = unify_ty(pat_ty, unify_got, keys, vals)
+      unified = false
+      if pat_ty.is_union() {
+        u = self.unify_union(pat_ty, unify_got, keys, vals)
+        if u == 1 {
+          unified = true
+        } else if u == 2 {
+          later_unions.push(i)
+          later_union_gots.push(unify_got)
+          unified = true
+        }
+      } else {
+        unified = unify_ty(pat_ty, unify_got, keys, vals)
+      }
       self.infer_err_params = saved_err
       if !unified {
         if type.ty_has_var(pat_ty) {
@@ -9501,6 +9932,80 @@ pub class Checker {
       self.register_spawn_pending_expr(expr.args[i], "")
     }
     pre[i] = got
+  }
+
+  fn retry_new_unions(expr: Expr, cdef: ClassDef, pats: Array(Ty), later_unions: Array(Int), later_union_gots: Array(Ty), keys: Array(String), vals: Array(Ty), final_pass: Bool) {
+    if later_unions.size == 0 {
+      return
+    }
+    saved_err = self.infer_err_params
+    self.infer_err_params = []
+    for b in cdef.param_bounds {
+      if b.iface.name == "Error" && b.iface.args.size == 0 {
+        self.infer_err_params.push(b.param)
+      }
+    }
+    done: Array(Int) = []
+    for k0 in 0..later_unions.size {
+      done.push(0)
+    }
+    u_progress = true
+    while u_progress && !self.has_err() {
+      u_progress = false
+      for k in 0..later_unions.size {
+        if done[k] != 0 {
+          continue
+        }
+        idx = later_unions[k]
+        p = pats[idx]
+        pat_ty = subst_ty(p, keys, vals)
+        ugot = later_union_gots[k]
+        u = if pat_ty.is_union() {
+          self.unify_union(pat_ty, ugot, keys, vals)
+        } else if unify_ty(pat_ty, ugot, keys, vals) {
+          1
+        } else {
+          0
+        }
+        if u == 1 {
+          done[k] = 1
+          u_progress = true
+        } else if u == 0 {
+          done[k] = 1
+          if type.ty_has_var(pat_ty) {
+            fail(expr.args[idx].loc, "cannot infer type argument: argument ${idx + 1} of ${cdef.name}.new is ${ugot.show()}, which does not fix ${pat_ty.show()}; write the type (${cdef.name}(...).new(...))")
+          } else if type.ty_has_var(p) {
+            fail(expr.args[idx].loc, "conflicting type arguments: argument ${idx + 1} of ${cdef.name}.new is ${ugot.show()}, and the type arguments make it ${pat_ty.show()}")
+          } else {
+            fail(expr.args[idx].loc, "argument ${idx + 1} of ${cdef.name}.new is ${ugot.show()}, expected ${pat_ty.show()}")
+          }
+        }
+      }
+    }
+    if final_pass && !self.has_err() {
+      for k in 0..later_unions.size {
+        if done[k] == 0 {
+          idx = later_unions[k]
+          pat_ty = subst_ty(pats[idx], keys, vals)
+          ugot = later_union_gots[k]
+          fail(expr.args[idx].loc, "cannot infer type argument: argument ${idx + 1} of ${cdef.name}.new is ${ugot.show()}, which does not fix ${pat_ty.show()}: the type parameters of ${pat_ty.show()} split ${ugot.show()} in more than one way; write the type (${cdef.name}(...).new(...))")
+          done[k] = 1
+        }
+      }
+    }
+    rem_i: Array(Int) = []
+    rem_g: Array(Ty) = []
+    for k in 0..later_unions.size {
+      if done[k] == 0 {
+        rem_i.push(later_unions[k])
+        rem_g.push(later_union_gots[k])
+      }
+    }
+    later_unions.truncate(0)
+    later_union_gots.truncate(0)
+    later_unions.concat(rem_i)
+    later_union_gots.concat(rem_g)
+    self.infer_err_params = saved_err
   }
 
   fn infer_new_with_init(expr: Expr, cdef: ClassDef, init: Function, params: Array(String), keys: Array(String), vals: Array(Ty), pre: Array(Ty)) {
@@ -9533,11 +10038,13 @@ pub class Checker {
         order.push(oi)
       }
     }
-    order.concat(later_typed_fns)
+    later_unions: Array(Int) = []
+    later_union_gots: Array(Ty) = []
     for i in order {
-      infer_new_arg(expr, cdef, pats, i, keys, vals, pre)
+      infer_new_arg(expr, cdef, pats, i, keys, vals, pre, later_unions, later_union_gots)
     }
-    if later_fns.size > 0 && later.size > 0 {
+    retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
+    if (later_typed_fns.size > 0 || later_fns.size > 0) && later.size > 0 {
       saved_err_c = self.infer_err_params
       self.infer_err_params = []
       for b in cdef.param_bounds {
@@ -9545,19 +10052,32 @@ pub class Checker {
           self.infer_err_params.push(b.param)
         }
       }
-      for li in later {
-        if li < pats.size {
-          av = expr.args[li]
-          if (av.kind == ex_array && av.elems.size > 0 && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && av.elems.size > 0 && hash_needs_target_ty(av)) || (is_tuple_lit(av) && av.field_exprs.size > 0 && tuple_needs_target_ty(av)) {
-            pat_ty = subst_ty(pats[li], keys, vals)
-            if type.ty_has_var(pat_ty) {
-              _ = self.infer_deferred_container_lit(av, pat_ty, keys, vals)
+      c_progress = true
+      while c_progress {
+        c_progress = false
+        for li in later {
+          if li < pats.size {
+            av = expr.args[li]
+            if (av.kind == ex_array && av.elems.size > 0 && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && av.elems.size > 0 && hash_needs_target_ty(av)) || (is_tuple_lit(av) && av.field_exprs.size > 0 && tuple_needs_target_ty(av)) {
+              pat_ty = subst_ty(pats[li], keys, vals)
+              if type.ty_has_var(pat_ty) {
+                before = keys.size
+                _ = self.infer_deferred_container_lit(av, pat_ty, keys, vals)
+                if keys.size > before {
+                  c_progress = true
+                }
+              }
             }
           }
         }
       }
       self.infer_err_params = saved_err_c
+      retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
     }
+    for i in later_typed_fns {
+      infer_new_arg(expr, cdef, pats, i, keys, vals, pre, later_unions, later_union_gots)
+    }
+    retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
     fn_done: Array(Int) = []
     for fi0 in 0..later_fns.size {
       fn_done.push(0)
@@ -9582,7 +10102,8 @@ pub class Checker {
           }
           fn_done[fi] = 1
           progress = true
-          infer_new_arg(expr, cdef, pats, idx, keys, vals, pre)
+          infer_new_arg(expr, cdef, pats, idx, keys, vals, pre, later_unions, later_union_gots)
+          retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
           if self.has_err() {
             break
           }
@@ -9592,13 +10113,14 @@ pub class Checker {
     if !self.has_err() {
       for fi in 0..later_fns.size {
         if fn_done[fi] == 0 {
-          infer_new_arg(expr, cdef, pats, later_fns[fi], keys, vals, pre)
+          infer_new_arg(expr, cdef, pats, later_fns[fi], keys, vals, pre, later_unions, later_union_gots)
         }
       }
     }
     for i in later {
-      infer_new_arg(expr, cdef, pats, i, keys, vals, pre)
+      infer_new_arg(expr, cdef, pats, i, keys, vals, pre, later_unions, later_union_gots)
     }
+    retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, true)
   }
 
   fn expr_adopts_set_for_pat(arg: Expr, pat: Ty): Bool {
@@ -9667,7 +10189,7 @@ pub class Checker {
     false
   }
 
-  fn score_init_candidate(expr: Expr, cdef: ClassDef, cand: Function, params: Array(String), c_keys: Array(String), c_vals: Array(Ty)): Int {
+  fn score_init_candidate(expr: Expr, cdef: ClassDef, cand: Function, params: Array(String), c_keys: Array(String), c_vals: Array(Ty), c_pre: Array(Ty)): Int {
     self.resolver.set_tparams(params)
     saved_mod = self.current_module
     self.current_module = cdef.mod_name
@@ -9680,6 +10202,7 @@ pub class Checker {
     self.resolver.clear_tparams()
     adopts = false
     widens = false
+    inexact = 0
     for i in 0..expr.args.size {
       if i < pats.size {
         inst_pat = subst_ty(pats[i], c_keys, c_vals)
@@ -9689,9 +10212,14 @@ pub class Checker {
         if expr_widens_num_lit_for_pat(expr.args[i], inst_pat) {
           widens = true
         }
+        if i < c_pre.size && expr.args[i].kind != ex_lambda && !self.arg_is_deferred(expr.args[i]) {
+          if !self.ty_exact_container_match(c_pre[i], inst_pat) {
+            inexact += 1
+          }
+        }
       }
     }
-    score = 0
+    score = inexact
     if adopts {
       score += 4
     }
@@ -9715,20 +10243,7 @@ pub class Checker {
       best_idx = -1
       best_score = 999
       for ci, cand in inits {
-        saved_err_mark = self.errors.pushes
-        saved_failed = self.failed
-        saved_poisoned = self.poisoned
-        saved_weak_at = self.weak_at
-        saved_err_obj = self.err
-        saved_r_mark = self.resolver.errors.pushes
-        saved_r_pulled = self.resolver_pulled
-        saved_r_pushes = self.resolver_pushes
-        saved_r_hidden = self.resolver_hidden
-        saved_r_kept = self.resolver_kept
-        saved_ph = self.pending_handles.dup()
-        saved_pa = self.pending_arrays.dup()
-        saved_facts = self.facts
-        self.facts = self.scratch_facts()
+        ps = self.save_probe_state()
         probe_expr = ast.clone_expr(expr)
         c_keys: Array(String) = []
         c_vals: Array(Ty) = []
@@ -9742,26 +10257,14 @@ pub class Checker {
             break
           }
         }
-        if self.errors.pushes == saved_err_mark && all_bound {
-          score = score_init_candidate(probe_expr, cdef, cand, params, c_keys, c_vals)
+        if !self.has_probe_err(ps) && all_bound {
+          score = score_init_candidate(probe_expr, cdef, cand, params, c_keys, c_vals, c_pre)
           if best_idx < 0 || score < best_score {
             best_idx = ci
             best_score = score
           }
         }
-        self.facts = saved_facts
-        self.pending_handles = saved_ph
-        self.pending_arrays = saved_pa
-        self.errors.truncate(saved_err_mark)
-        self.failed = saved_failed
-        self.poisoned = saved_poisoned
-        self.weak_at = saved_weak_at
-        self.err = saved_err_obj
-        self.resolver.errors.truncate(saved_r_mark)
-        self.resolver_pulled = saved_r_pulled
-        self.resolver_pushes = saved_r_pushes
-        self.resolver_hidden = saved_r_hidden
-        self.resolver_kept = saved_r_kept
+        self.restore_probe_state(ps)
       }
       chosen_idx = if best_idx >= 0 { best_idx } else { 0 }
       infer_new_with_init(expr, cdef, inits[chosen_idx], params, keys, vals, pre)
@@ -10055,6 +10558,10 @@ pub class Checker {
   }
 
   pub fn check_lib_call(expr: Expr, lib_name: String): Ty {
+    if expr.block.is_some() {
+      fail(expr.loc, stray_block_text(expr))
+      return t_int()
+    }
     key = "${lib_name}.${expr.callee}"
     if id = self.cfun_index.get(key) {
       sig = self.cfuns[id]
@@ -10605,6 +11112,10 @@ pub class Checker {
     if et = et_opt, et.is_adt() {
       idx = et.enum_index(expr.callee)
       if idx >= 0 {
+        if expr.block.is_some() {
+          fail(expr.loc, stray_block_text(expr))
+          return et
+        }
         ps = et.adt_payloads(idx)
         if ps.size == 0 {
           fail(expr.loc, "${et.show()}.${expr.callee} takes no payload; write ${et.show()}.${expr.callee}")
@@ -10863,6 +11374,10 @@ pub class Checker {
       return builtin_method(expr, object)
     }
     if object.is_hasher() {
+      if expr.block.is_some() {
+        fail(expr.loc, stray_block_text(expr))
+        return t_int()
+      }
       return check_hasher_method(expr)
     }
     if expr.callee == "equals" && expr.args.size == 1 && (object.is_struct() || object.is_class() || object.is_adt() || (object.is_enum() && self.user_op(object, "=="))) && !self.user_op(object, "equals") {
@@ -10875,6 +11390,10 @@ pub class Checker {
     }
     if object.is_bool() && expr.args.size == 0 {
       if bt = bool_conversion_ty(expr.callee) {
+        if expr.block.is_some() {
+          fail(expr.loc, stray_block_text(expr))
+          return t_int()
+        }
         return bt
       }
     }
@@ -12168,7 +12687,12 @@ pub class Checker {
         s = inline_enter(b, expr.callee, res)
         self.inline_pending_blocks.push(b)
         self.inline_pending_exits.push(PendingExits.new())
+        masked = self.pending_mask_names(b.params)
         result = check_with_body(b, !dropped, !dropped && !res.is_var(), res)
+        for p in b.params {
+          self.pending_detach(p)
+        }
+        self.pending_unmask_names(masked)
         inline_exits = self.inline_pending_exits.pop()
         self.inline_pending_blocks.pop()
         inline_leave(s)
@@ -12183,10 +12707,17 @@ pub class Checker {
           branch_a.push(self.pending_arrays.dup())
         }
         if exits = inline_exits {
+          cur_ph = self.pending_handles
           for ei in 0..exits.handles.size {
-            branch_h.push(exits.handles[ei])
+            self.pending_handles = exits.handles[ei]
+            for p in b.params {
+              self.pending_detach(p)
+            }
+            self.pending_unmask_names(masked)
+            branch_h.push(self.pending_handles)
             branch_a.push(exits.arrays[ei])
           }
+          self.pending_handles = cur_ph
         }
         finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
         if !dropped && !res.is_var() && (!self.has_err() || self.weak_at == self.errors.pushes) {
@@ -12200,7 +12731,12 @@ pub class Checker {
           result = res
         }
       } else {
+        masked = self.pending_mask_names(b.params)
         result = check_with_body(b, !dropped, false, t_void())
+        for p in b.params {
+          self.pending_detach(p)
+        }
+        self.pending_unmask_names(masked)
         if is_try {
           branch_h: Array(Array(String)) = [saved_ph]
           branch_a: Array(Array(String)) = [saved_pa]
@@ -12299,6 +12835,10 @@ pub class Checker {
   }
 
   pub fn check_join(expr: Expr, handle: Ty): Ty {
+    if expr.block.is_some() {
+      fail(expr.loc, stray_block_text(expr))
+      return t_int()
+    }
     if expr.callee != "join" {
       fail_hint(expr.loc, "no method ${expr.callee} on JoinHandle", builtin_hint(handle, expr.callee))
       if inner = handle.inner {
@@ -12422,6 +12962,7 @@ pub class Checker {
     self.ctx.if_void_ok = false
     self.push_scope()
     then_masked: Array(String) = []
+    then_binds: Array(String) = []
     saved_ph: Array(String) = []
     saved_pa: Array(String) = []
     if stmt.pre.size > 0 {
@@ -12440,6 +12981,9 @@ pub class Checker {
         }
         if el.bind.size > 0 {
           then_masked.concat(self.pending_mask_names([el.bind]))
+          if el.bind != "_" {
+            then_binds.push(el.bind)
+          }
         }
       }
       pre_ph = self.pending_handles.dup()
@@ -12450,6 +12994,9 @@ pub class Checker {
       finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
       if stmt.bind.size > 0 {
         then_masked.concat(self.pending_mask_names([stmt.bind]))
+        if stmt.bind != "_" {
+          then_binds.push(stmt.bind)
+        }
       }
       self.pending_unmask_names(then_masked)
       finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
@@ -12460,6 +13007,9 @@ pub class Checker {
       check_cond_element(stmt, true)
       if stmt.bind.size > 0 {
         then_masked.concat(self.pending_mask_names([stmt.bind]))
+        if stmt.bind != "_" {
+          then_binds.push(stmt.bind)
+        }
       }
       self.pending_unmask_names(then_masked)
       saved_ph = self.pending_handles.dup()
@@ -12467,6 +13017,9 @@ pub class Checker {
       then_masked = self.pending_mask_names(then_masked)
     }
     t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
+    for bn in then_binds {
+      self.pending_detach(bn)
+    }
     self.pending_unmask_names(then_masked)
     self.pop_scope()
     then_ph = self.pending_handles
@@ -12493,6 +13046,7 @@ pub class Checker {
         bind(stmt.else_bind, fty)
         else_masked = self.pending_mask_names([stmt.else_bind])
         t2 = check_value_branch(stmt.else_body, has_want, want, void_ok)
+        self.pending_detach(stmt.else_bind)
         self.pending_unmask_names(else_masked)
         self.pop_scope()
       }

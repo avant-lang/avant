@@ -244,7 +244,15 @@ pub fn (checker_self: Checker) check_binary_search(expr: Expr, array: Ty, e: Ty)
   if checker_self.has_err() {
     return res
   }
-  if checker_self.is_ordered_ty(e) {
+  if e.is_bool() {
+    if checker_self.call_verb_template(expr, "__avant_binary_search_bool", e) {
+      expr.callee = "__avant_binary_search"
+    }
+  } else if e.is_bytes() {
+    if checker_self.call_verb_template(expr, "__avant_binary_search_bytes", e) {
+      expr.callee = "__avant_binary_search"
+    }
+  } else if checker_self.is_ordered_ty(e) {
     checker_self.call_verb_template(expr, "__avant_binary_search", e)
   } else if checker_self.has_order(e, expr.loc) {
     checker_self.call_verb_template(expr, "__avant_binary_search_ord", e)
@@ -279,19 +287,37 @@ pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
   } else {
     return res
   }
-  if sig = checker_self.verb_template("__avant_sort_by") {
+  key_want = ty_fn([e], ty_var("K"))
+  key_ty = checker_self.check_expr_as(key, key_want)
+  if checker_self.has_err() {
+    return res
+  }
+  tmpl = "__avant_sort_by"
+  if key_ty.is_fn() {
+    if kt = key_ty.inner {
+      if kt.is_bytes() {
+        tmpl = "__avant_sort_by_bytes"
+      } else if kt.is_bool() {
+        tmpl = "__avant_sort_by_bool"
+      }
+    }
+  }
+  if sig = checker_self.verb_template(tmpl) {
     args: Array(Expr) = []
     args.push(recv)
     args.push(key)
     expr.args = args
     expr.block = nil
     expr.receiver = nil
-    expr.callee = "__avant_sort_by"
+    expr.callee = tmpl
     expr.method_call = false
     // A key without an order is the instance's error, reported here.
     checker_self.set_pre_checked(recv, array)
+    checker_self.set_pre_checked(key, key_ty)
     checker_self.check_call(expr, false, checker_self.t_int())
     checker_self.clear_pre_checked()
+    checker_self.clear_pre_checked()
+    expr.callee = "__avant_sort_by"
   }
   res
 }
@@ -488,6 +514,12 @@ pub fn verb_template_source(name: String): String {
   if name == "__avant_unique_eq" {
     return "fn __avant_unique_eq(xs: Array(T)): Array(T) {\n  out: Array(T) = []\n  for x in xs {\n    if !out.has(x) {\n      out.push(x)\n    }\n  }\n  out\n}\n"
   }
+  if name == "__avant_binary_search_bool" {
+    return "fn __avant_binary_search_bool(xs: Array(T), v: T): Int? {\n  lo = 0\n  hi = xs.size\n  while lo < hi {\n    mid = lo + (hi - lo) / 2\n    if !xs[mid] && v {\n      lo = mid + 1\n    } else {\n      hi = mid\n    }\n  }\n  if lo < xs.size && xs[lo] == v {\n    return lo\n  }\n  nil\n}\n"
+  }
+  if name == "__avant_binary_search_bytes" {
+    return "fn __avant_binary_search_bytes(xs: Array(T), v: T): Int? {\n  lo = 0\n  hi = xs.size\n  while lo < hi {\n    mid = lo + (hi - lo) / 2\n    if xs[mid].to_s() < v.to_s() {\n      lo = mid + 1\n    } else {\n      hi = mid\n    }\n  }\n  if lo < xs.size && xs[lo] == v {\n    return lo\n  }\n  nil\n}\n"
+  }
   if name == "__avant_binary_search" || name == "__avant_binary_search_ord" {
     found = "xs[lo] == v"
     if name == "__avant_binary_search_ord" {
@@ -495,8 +527,14 @@ pub fn verb_template_source(name: String): String {
     }
     return "fn ${name}(xs: Array(T), v: T): Int? {\n  lo = 0\n  hi = xs.size\n  while lo < hi {\n    mid = lo + (hi - lo) / 2\n    if xs[mid] < v {\n      lo = mid + 1\n    } else {\n      hi = mid\n    }\n  }\n  if lo < xs.size && ${found} {\n    return lo\n  }\n  nil\n}\n"
   }
-  if name == "__avant_sort_by" {
-    return "fn __avant_sort_by(xs: Array(T), key: fn(T): K) {\n  n = xs.size\n  if n < 2 {\n    return\n  }\n  keys: Array(K) = []\n  keys.reserve(n)\n  for i in 0..n {\n    keys.push(key(xs[i]))\n  }\n  order = Array(Int).new(n, (i) { i })\n  order.sort((a, b) { keys[a] < keys[b] })\n  ys = xs.dup()\n  for i in 0..n {\n    xs[i] = ys[order[i]]\n  }\n}\n"
+  if name == "__avant_sort_by" || name == "__avant_sort_by_bytes" || name == "__avant_sort_by_bool" {
+    cmp = "keys[a] < keys[b]"
+    if name == "__avant_sort_by_bytes" {
+      cmp = "keys[a].to_s() < keys[b].to_s()"
+    } else if name == "__avant_sort_by_bool" {
+      cmp = "!keys[a] && keys[b]"
+    }
+    return "fn ${name}(xs: Array(T), key: fn(T): K) {\n  n = xs.size\n  if n < 2 {\n    return\n  }\n  keys: Array(K) = []\n  keys.reserve(n)\n  for i in 0..n {\n    keys.push(key(xs[i]))\n  }\n  order = Array(Int).new(n, (i) { i })\n  order.sort((a, b) { ${cmp} })\n  ys = xs.dup()\n  for i in 0..n {\n    xs[i] = ys[order[i]]\n  }\n}\n"
   }
   if name == "__avant_fill" {
     return "fn __avant_fill(xs: Array(T), v: T) {\n  i = 0\n  while i < xs.size {\n    xs[i] = v\n    i += 1\n  }\n}\n"

@@ -1381,6 +1381,9 @@ pub fn (checker_self: Checker) match_shared_fn(ty: Ty): Int {
 }
 
 pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, checked: Set(String), rw: ReceiverWrites) {
+  if !escapes {
+    return
+  }
   if lt = lam.ty, lt.is_fn() {
     idx = checker_self.match_shared_fn(lt)
     if idx < 0 {
@@ -2602,7 +2605,7 @@ pub fn (checker_self: Checker) walk_spawn_expr(expr: Expr, node: Expr, seen: Has
       }
       checker_self.walk_spawn_expr(recv, node, seen)
     }
-    if expr.args.size > 0 && verb_template_mutator(expr.callee) && checker_self.spawn_array_frozen(expr.args[0]) {
+    if is_verb_template_mutator_call(expr) && checker_self.spawn_array_frozen(expr.args[0]) {
       root = checker_self.expr_root_name(expr.args[0])
       checker_self.fail(expr.loc, checker_self.frozen_mutate_msg(node, root))
     }
@@ -2819,6 +2822,10 @@ pub fn (checker_self: Checker) array_mutator(name: String): Bool {
 // `xs.shuffle(rng)` is `__avant_shuffle(xs, rng)`.
 pub fn verb_template_mutator(callee: String): Bool {
   array_verb_of_template(callee).size > 0
+}
+
+pub fn is_verb_template_mutator_call(e: Expr): Bool {
+  !e.indirect && !e.type_call && e.lib_name.size == 0 && e.receiver.is_nil() && e.args.size > 0 && verb_template_mutator(e.callee)
 }
 
 // The methods that change a Hash or a Set: `delete`, `delete_if`,
@@ -3617,7 +3624,7 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
         checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
       }
     }
-    if expr.args.size > 0 && verb_template_mutator(expr.callee) {
+    if is_verb_template_mutator_call(expr) {
       root = checker_self.expr_root_name(expr.args[0])
       if root.size > 0 && checker_self.pending_has_array(root) {
         checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
@@ -4042,7 +4049,7 @@ pub fn (checker_self: Checker) check_pending_expr_node(expr: Expr) {
         checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
       }
     }
-    if expr.args.size > 0 && verb_template_mutator(expr.callee) {
+    if is_verb_template_mutator_call(expr) {
       root = checker_self.expr_root_name(expr.args[0])
       if root.size > 0 && checker_self.pending_has_array(root) {
         checker_self.fail(expr.loc, checker_self.pending_mutate_msg(root))
@@ -4201,6 +4208,9 @@ fn (checker_self: Checker) spawn_stmt_exits_shadowed(st: Stmt, sp: Bool, se: Boo
     if e = st.expr, ast_is_exit_call(e) {
       if e.ty.is_some() {
         return true
+      }
+      if checker_self.has_bare_method_name(e.callee) {
+        return false
       }
       if e.callee == "panic" && (sp || checker_self.is_local_fn("panic")) {
         return false

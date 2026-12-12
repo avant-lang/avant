@@ -105,11 +105,13 @@ pub class TypeResolver {
   rec_hash_val: Array(Ty) = []
   pub bound_uses: Array(BoundUse) = []
   bound_use_seen: Set(String) = Set(String).new()
+  pub bound_use_keys: Array(String) = []
   // Transitive bounded generic instantiations referenced while filling
   // an instance's fields, plus child instantiation edges, so later
   // inst_cache hits replay every transitive bound under the new caller.
   inst_trans_bounds: Hash(String, Array(BoundUse)) = Hash(String, Array(BoundUse)).new()
   inst_trans_seen: Set(String) = Set(String).new()
+  inst_trans_hash_keys: Hash(String, Array(HashKeyUse)) = Hash(String, Array(HashKeyUse)).new()
   inst_children: Hash(String, Array(String)) = Hash(String, Array(String)).new()
   inst_child_seen: Set(String) = Set(String).new()
   pub hash_key_uses: Array(HashKeyUse) = []
@@ -814,6 +816,9 @@ pub class TypeResolver {
         use = HashKeyUse.new(tn.loc, hk)
         use.mod_name = self.scope_mod
         self.hash_key_uses.push(use)
+        if self.inst_filling.size > 0 {
+          record_trans_hash_key(self.inst_filling[self.inst_filling.size - 1], use)
+        }
       }
       return ty_hash(hk, hv)
     }
@@ -831,6 +836,9 @@ pub class TypeResolver {
         use.mod_name = self.scope_mod
         use.what = "a Set element"
         self.hash_key_uses.push(use)
+        if self.inst_filling.size > 0 {
+          record_trans_hash_key(self.inst_filling[self.inst_filling.size - 1], use)
+        }
       }
       return ty_set(se, self.t_bool)
     }
@@ -1980,6 +1988,7 @@ pub class TypeResolver {
         use.ckey = ckey
         if need_push {
           self.bound_use_seen.add(bkey)
+          self.bound_use_keys.push(bkey)
           self.bound_uses.push(use)
         }
         if need_trans {
@@ -2126,9 +2135,19 @@ pub class TypeResolver {
     }
   }
 
-  // Replays every transitive field BoundUse reachable from root_ckey
-  // under the current caller context, using a visited set so mutually
-  // recursive generic types terminate cleanly.
+  fn record_trans_hash_key(enc_ckey: String, tmpl: HashKeyUse) {
+    if list = self.inst_trans_hash_keys.get(enc_ckey) {
+      list.push(tmpl)
+    } else {
+      arr: Array(HashKeyUse) = []
+      arr.push(tmpl)
+      self.inst_trans_hash_keys[enc_ckey] = arr
+    }
+  }
+
+  // Replays every transitive field BoundUse and HashKeyUse reachable from
+  // root_ckey under the current caller context, using a visited set so
+  // mutually recursive generic types terminate cleanly.
   fn replay_trans_bounds(root_ckey: String, loc: Location) {
     queue: Array(String) = []
     queue.push(root_ckey)
@@ -2154,6 +2173,7 @@ pub class TypeResolver {
           bkey = "${replay_caller}@${replay_fb}@${tu.ckey}"
           if !self.bound_use_seen.has(bkey) {
             self.bound_use_seen.add(bkey)
+            self.bound_use_keys.push(bkey)
             ru = BoundUse.new(loc)
             ru.label = tu.label
             ru.params = tu.params
@@ -2168,6 +2188,14 @@ pub class TypeResolver {
           }
         }
       }
+      if hlist = self.inst_trans_hash_keys.get(cur) {
+        for hu in hlist {
+          rhu = HashKeyUse.new(loc, hu.key)
+          rhu.mod_name = if hu.mod_name.size > 0 { hu.mod_name } else { self.scope_mod }
+          rhu.what = hu.what
+          self.hash_key_uses.push(rhu)
+        }
+      }
       if children = self.inst_children.get(cur) {
         for ch in children {
           if !visited.has(ch) {
@@ -2177,6 +2205,16 @@ pub class TypeResolver {
         }
       }
     }
+  }
+
+  pub fn rollback_bound_uses(bu_mark: Int, buk_mark: Int, hku_mark: Int) {
+    self.bound_uses.truncate(bu_mark)
+    while self.bound_use_keys.size > buk_mark {
+      if k = self.bound_use_keys.pop() {
+        self.bound_use_seen.delete(k)
+      }
+    }
+    self.hash_key_uses.truncate(hku_mark)
   }
 }
 

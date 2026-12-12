@@ -656,7 +656,7 @@ pub fn mir_expr_try(e: Expr): Bool {
   if k == ex_lambda {
     return false
   }
-  if k == ex_call && (e.callee == "spawn" || e.callee == "parallel") {
+  if k == ex_call && e.resolved.size == 0 && (e.callee == "spawn" || e.callee == "parallel") {
     if own = e.block {
       if mir_opt_try(e.receiver) {
         return true
@@ -768,7 +768,7 @@ pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(
     }
     return
   }
-  if e.kind == ex_call && (e.callee == "spawn" || e.callee == "parallel") {
+  if e.kind == ex_call && e.resolved.size == 0 && (e.callee == "spawn" || e.callee == "parallel") {
     if own = e.block {
       lw.task_boxes_opt(e.receiver, names, tys)
       for arg in e.args {
@@ -1476,6 +1476,9 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
         }
       }
     }
+    return nil
+  }
+  if e.resolved.size > 0 {
     return nil
   }
   if c == "spawn" {

@@ -38,6 +38,7 @@ class InitWalk {
   pub dirty: Array(String) = []
   pub exits: Array(String)? = nil
   pub failed: Bool = false
+  pub inline_depth: Int = 0
 
   fn initialize(self.cls, self.ty) {
   }
@@ -251,6 +252,9 @@ pub fn (checker_self: Checker) init_stmt(w: InitWalk, st: Stmt, set: Array(Strin
     }
     if v3 = st.value {
       checker_self.init_expr(w, v3, set, false)
+    }
+    if w.inline_depth > 0 {
+      return nil
     }
     miss = w.missing(set)
     if miss.size > 0 && !w.failed {
@@ -502,7 +506,13 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
       if deferred || is_builtin_spawn_call(e) || e.callee == "parallel" {
         checker_self.init_block(w, b.body, set, true)
       } else {
+        if b.paren {
+          w.inline_depth += 1
+        }
         checker_self.init_stmts(w, b.body, set)
+        if b.paren {
+          w.inline_depth -= 1
+        }
       }
     }
     return
@@ -566,7 +576,13 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     if deferred {
       checker_self.init_block(w, b3.body, set, true)
     } else {
+      if b3.paren {
+        w.inline_depth += 1
+      }
       checker_self.init_stmts(w, b3.body, set)
+      if b3.paren {
+        w.inline_depth -= 1
+      }
     }
   }
 }

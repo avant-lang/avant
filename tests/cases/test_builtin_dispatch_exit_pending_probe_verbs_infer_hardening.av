@@ -1,0 +1,299 @@
+// Regression tests covering qualified module builtin dispatch, non-diverging
+// bare method and qualified exit/panic calls, pending-spawn detachment and
+// masking in conditional/chain/walk scopes, non-escaping local lambda capture
+// semantics and call-shape guards, stray trailing blocks, parenthesized block
+// returns in initialize, type method registration alongside fields and Error,
+// quote keyword splicing, C lib payload enum rejection, std.testing parallel
+// failure propagation, ordered Bytes/Bool binary_search and sort_by,
+// alpha-equivalent interface signatures, Float64 type-name tags, speculative
+// probe isolation, and deferred container/tuple coercion, fixed-point
+// inference, overload pruning, and union split deferral.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Qualified module calls with builtin-like names dispatch to the module.
+  t.test("qualified-module-builtin-dispatch", () {
+    sub_qb = "${dir}/qualified_builtins"
+    _ = fs.make_dir(sub_qb)
+    _ = fs.write("${sub_qb}/helper.av", "pub fn avant_callback_pin(x: Int): Int {\n  x + 1\n}\n\npub fn avant_gate_new: String {\n  \"ok\"\n}\n\npub struct Ops {\n  pub fn self.now_ms: String {\n    \"ms\"\n  }\n\n  pub fn self.exit(n: Int): Int {\n    n + 10\n  }\n}\n")
+    _ = fs.write("${sub_qb}/main.av", "import helper\n\nfn main {\n  a = helper.avant_callback_pin(41)\n  b = helper.avant_gate_new()\n  c = helper.Ops.now_ms()\n  d = helper.Ops.exit(5)\n  puts(\"\${a}:\${b}:\${c}:\${d}\")\n}\n")
+    if res = process.output(compiler, ["run", "${sub_qb}/main.av"]) {
+      t.check_eq(res.status, 0, "qualified helper builtin-named calls compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:ok:ms:15", "qualified helper calls invoke helper functions rather than runtime builtins")
+    } else _ {
+      t.fail("failed to run qualified_builtins/main.av")
+    }
+    nil
+  })
+
+  // 2. Non-diverging type-method and qualified exit/panic calls.
+  t.test("diverging-exit-panic-methods-and-qualified-calls", () {
+    // 2a. Type-method panic in nil-coalesce returns its value instead of diverging.
+    p_bare_panic = "${dir}/type_method_panic_coalesce.av"
+    _ = fs.write(p_bare_panic, "class Foo {\n  pub fn self.panic(msg: String): String {\n    msg\n  }\n\n  pub fn run(x: String?): String {\n    x ?? Foo.panic(\"fallback\")\n  }\n}\n\nfn main {\n  f = Foo.new()\n  puts(f.run(nil))\n}\n")
+    if res = process.output(compiler, ["run", p_bare_panic]) {
+      t.check_eq(res.status, 0, "type-method panic in nil-coalesce compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "fallback", "type-method panic returns fallback string")
+    } else _ {
+      t.fail("failed to run type_method_panic_coalesce.av")
+    }
+
+    // 2b. Qualified helper.Ops.exit does not narrow String? to String.
+    sub_exit = "${dir}/qualified_exit_narrow"
+    _ = fs.make_dir(sub_exit)
+    _ = fs.write("${sub_exit}/helper.av", "pub struct Ops {\n  pub fn self.exit(n: Int): Int {\n    n\n  }\n}\n")
+    _ = fs.write("${sub_exit}/main.av", "import helper\n\nfn measure(x: String?): Int {\n  if x.is_nil() {\n    _ = helper.Ops.exit(1)\n  }\n  x.size\n}\n\nfn main {\n  puts(measure(\"hi\"))\n}\n")
+    if res = process.output(compiler, ["check", "${sub_exit}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "qualified helper.Ops.exit does not narrow String? to String: ${res.stderr}")
+      t.check(res.stderr.contains("String?"), "qualified exit non-narrowing diagnostic mentions String?: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check qualified_exit_narrow/main.av")
+    }
+
+    // 2c. Tail Void-returning type-method panic in non-void function is rejected.
+    p_tail_panic = "${dir}/tail_void_panic_method.av"
+    _ = fs.write(p_tail_panic, "class Bar {\n  pub fn self.panic(s: String) {}\n\n  pub fn get(flag: Bool): Int {\n    if flag {\n      return 1\n    }\n    Bar.panic(\"oops\")\n  }\n}\n\nfn main {\n  puts(Bar.new().get(true))\n}\n")
+    if res = process.output(compiler, ["check", p_tail_panic]) {
+      t.check(res.status > 0 && res.status < 128, "Void-returning type-method panic in non-void function tail is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Void") || res.stderr.contains("return"), "Void-returning panic tail diagnostic mentions return/Void: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check tail_void_panic_method.av")
+    }
+    nil
+  })
+
+  // 3. Pending-spawn detachment and masking in if-value, if-assign, if-chain, and walk blocks.
+  t.test("pending-spawn-detach-and-masking", () {
+    // 3a. check_if_value detaches inner shadowed handle before unmasking outer field handle.
+    p_if_val = "${dir}/pending_if_value.av"
+    _ = fs.write(p_if_val, "fn maybe_task: JoinHandle(Int)? {\n  nil\n}\n\nclass ValRunner {\n  pub h: JoinHandle(Int)\n\n  fn initialize {\n    self.h = spawn { 0 }\n  }\n\n  pub fn run {\n    xs = [1, 2, 3]\n    opt = maybe_task()\n    v = if h = opt {\n      h = spawn { xs[0] }\n      1\n    } else {\n      0\n    }\n    _ = h.join()\n    xs.push(4)\n    puts(v)\n  }\n}\n\nfn main {\n  ValRunner.new().run()\n}\n")
+    if res = process.output(compiler, ["check", p_if_val]) {
+      t.check(res.status > 0 && res.status < 128, "if-value shadowed spawn handle cannot be cleared by outer join: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs while a spawn using it is running"), "if-value rejection reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_if_value.av")
+    }
+
+    // 3b. check_if_assign in class method with field h detaches inner shadowed handle.
+    p_if_assign = "${dir}/pending_if_assign.av"
+    _ = fs.write(p_if_assign, "fn maybe_task: JoinHandle(Int)? {\n  nil\n}\n\nclass Runner {\n  pub h: JoinHandle(Int)\n\n  fn initialize {\n    self.h = spawn { 0 }\n  }\n\n  pub fn run {\n    xs = [1, 2, 3]\n    if h = maybe_task() {\n      h = spawn { xs[0] }\n    }\n    _ = h.join()\n    xs.push(4)\n  }\n}\n\nfn main {\n  Runner.new().run()\n}\n")
+    if res = process.output(compiler, ["check", p_if_assign]) {
+      t.check(res.status > 0 && res.status < 128, "if-assign shadowed spawn handle cannot be cleared by field join: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs while a spawn using it is running"), "if-assign rejection reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_if_assign.av")
+    }
+
+    // 3c. check_if_chain detaches inner shadowed handle.
+    p_if_chain = "${dir}/pending_if_chain.av"
+    _ = fs.write(p_if_chain, "fn maybe_task: JoinHandle(Int)? {\n  nil\n}\n\nclass ChainRunner {\n  pub h: JoinHandle(Int)\n\n  fn initialize {\n    self.h = spawn { 0 }\n  }\n\n  pub fn run {\n    xs = [1, 2, 3]\n    ok = true\n    if h = maybe_task(), ok {\n      h = spawn { xs[0] }\n    }\n    _ = h.join()\n    xs.push(4)\n  }\n}\n\nfn main {\n  ChainRunner.new().run()\n}\n")
+    if res = process.output(compiler, ["check", p_if_chain]) {
+      t.check(res.status > 0 && res.status < 128, "if-chain shadowed spawn handle cannot be cleared by outer join: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs while a spawn using it is running"), "if-chain rejection reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_if_chain.av")
+    }
+
+    // 3d. check_walk_body / check_with masks shadowed block param handle so inner join does not clear outer spawn.
+    p_walk = "${dir}/pending_walk_each.av"
+    _ = fs.write(p_walk, "fn main {\n  xs = [1, 2, 3]\n  h = spawn { xs[0] }\n  tasks = [spawn { 1 }]\n  tasks.each (h) {\n    _ = h.join()\n  }\n  xs.push(4)\n  _ = h.join()\n}\n")
+    if res = process.output(compiler, ["check", p_walk]) {
+      t.check(res.status > 0 && res.status < 128, "each-block shadowed join cannot clear outer spawn handle: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs while a spawn using it is running"), "each-block rejection reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_walk_each.av")
+    }
+
+    p_with = "${dir}/pending_mutex_with_mask.av"
+    _ = fs.write(p_with, "import std.sync\n\nfn main {\n  xs = [1, 2, 3]\n  h = spawn { xs[0] }\n  m = sync.Mutex.new(1)\n  m.with (h) {\n    _ = h + 1\n  }\n  m2 = sync.Mutex.new(0)\n  m2.with (h) {\n    h2 = spawn { xs[0] }\n    _ = h2\n  }\n  _ = h.join()\n  xs.push(4)\n}\n")
+    if res = process.output(compiler, ["check", p_with]) {
+      t.check(res.status > 0 && res.status < 128, "Mutex.with shadowed handle does not clear outer spawn handle: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs while a spawn using it is running"), "Mutex.with rejection reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_mutex_with_mask.av")
+    }
+    nil
+  })
+
+  // 4. Non-escaping local lambda capture semantics and verb_template_mutator call-shape guards.
+  t.test("local-lambda-semantics-and-verb-mutator-guards", () {
+    // 4a. Unrelated Channel(fn(): Int) does not freeze or reject non-escaping local lambdas.
+    p_local_lam = "${dir}/local_lambda_with_channel.av"
+    _ = fs.write(p_local_lam, "import std.sync\n\nfn main {\n  ch = sync.Channel(fn(): Int).new(1)\n  ch.send(() {\n    99\n  })\n  x = 0\n  f = () {\n    x\n  }\n  x = 42\n  xs = [1]\n  g = () {\n    xs.size\n  }\n  xs.push(2)\n  r = if rf = ch.recv() { rf() } else { -1 }\n  puts(\"\${f()}:\${g()}:\${r}\")\n}\n")
+    if res = process.output(compiler, ["run", p_local_lam]) {
+      t.check_eq(res.status, 0, "local lambdas with unrelated fn-channel compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:2:99", "local lambdas observe live variable and array updates")
+    } else _ {
+      t.fail("failed to run local_lambda_with_channel.av")
+    }
+
+    // 4b. Local __avant_fill lambda on const array and inside spawn on captured array.
+    p_verb_guard = "${dir}/verb_template_mutator_guard.av"
+    _ = fs.write(p_verb_guard, "const arr = [1, 2, 3]\n\nfn run_spawn: Int {\n  xs = [10, 20]\n  h = spawn {\n    __avant_fill = (ys: Array(Int)): Int {\n      ys.size\n    }\n    __avant_fill(xs)\n  }\n  if v = h.join() { v } else _ { -1 }\n}\n\nfn main {\n  __avant_fill = (xs: Array(Int)): Int {\n    xs.size\n  }\n  a = __avant_fill(arr)\n  c = run_spawn()\n  puts(\"\${a}:\${c}\")\n}\n")
+    if res = process.output(compiler, ["run", p_verb_guard]) {
+      t.check_eq(res.status, 0, "local __avant_fill lambda on const and spawn-captured array compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3:2", "non-mutating __avant_fill calls return expected sizes without mutation errors")
+    } else _ {
+      t.fail("failed to run verb_template_mutator_guard.av")
+    }
+    nil
+  })
+
+  // 5. Stray trailing blocks, paren-block return in initialize, type method registration,
+  // quote keyword self, C lib payload enum, and std.testing duplicate parallel failure.
+  t.test("stray-blocks-init-type-methods-macros-c-enum-testing", () {
+    // 5a. Stray trailing blocks are rejected on user methods, type methods, stdlib methods, and enum constructors.
+    p_stray1 = "${dir}/stray_block_user_each.av"
+    _ = fs.write(p_stray1, "class Foo {\n  pub fn each {}\n}\n\nfn main {\n  Foo.new().each {\n    totally_undefined()\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray1]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on Foo.new().each is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_block_user_each.av")
+    }
+
+    p_stray2 = "${dir}/stray_block_type_with.av"
+    _ = fs.write(p_stray2, "class Foo {\n  pub fn self.with {}\n}\n\nfn main {\n  Foo.with {\n    bogus()\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray2]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on Foo.with is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_block_type_with.av")
+    }
+
+    p_stray3 = "${dir}/stray_block_index_of.av"
+    _ = fs.write(p_stray3, "fn main {\n  _ = \"abc\".index_of(\"a\") {\n    bogus()\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray3]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on String.index_of is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_block_index_of.av")
+    }
+
+    p_stray4 = "${dir}/stray_block_enum_map.av"
+    _ = fs.write(p_stray4, "enum E {\n  map(Int)\n}\n\nfn main {\n  _ = E.map(1) {\n    bogus()\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray4]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on enum constructor E.map is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_block_enum_map.av")
+    }
+
+    // 5b. Legitimate trailing-block methods and paren-block return inside initialize compile and run.
+    p_init_ret = "${dir}/init_paren_block_return.av"
+    _ = fs.write(p_init_ret, "class Holder {\n  pub items: Array(Int)\n\n  fn initialize {\n    xs = [1, 2].map (x): Int {\n      return x + 1\n    }\n    self.items = xs\n  }\n}\n\nfn main {\n  h = Holder.new()\n  sum = 0\n  h.items.each (x) {\n    sum += x\n  }\n  puts(\"\${h.items[0]}:\${h.items[1]}:\${sum}\")\n}\n")
+    if res = process.output(compiler, ["run", p_init_ret]) {
+      t.check_eq(res.status, 0, "paren-block return in initialize and trailing-block each compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:3:5", "Holder.items and trailing-block each produce expected results")
+    } else _ {
+      t.fail("failed to run init_paren_block_return.av")
+    }
+
+    // 5c. Type method self.to_s on Error struct and self.x on struct with field x compile and run.
+    p_type_meth = "${dir}/type_method_coexistence.av"
+    _ = fs.write(p_type_meth, "struct MyErr: Error {\n  pub message: String\n\n  pub fn self.to_s(code: Int): String {\n    \"err:\${code}\"\n  }\n}\n\nstruct P {\n  pub x: Int\n\n  pub fn self.x(v: Int): P {\n    P { x: v }\n  }\n}\n\nfn main {\n  p = P.x(7)\n  puts(\"\${MyErr.to_s(404)}:\${p.x}\")\n}\n")
+    if res = process.output(compiler, ["run", p_type_meth]) {
+      t.check_eq(res.status, 0, "type methods self.to_s on Error struct and self.x on struct with field x compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "err:404:7", "type methods execute with expected results")
+    } else _ {
+      t.fail("failed to run type_method_coexistence.av")
+    }
+
+    // 5d. quote { fn #(self): Int { 1 } } is rejected as keyword self.
+    p_quote_self = "${dir}/quote_keyword_self.av"
+    _ = fs.write(p_quote_self, "quote {\n  fn #(self): Int {\n    1\n  }\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_quote_self]) {
+      t.check(res.status > 0 && res.status < 128, "quote splicing keyword self as function name is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("keyword") || res.stderr.contains("self"), "quote keyword self diagnostic mentions keyword/self: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check quote_keyword_self.av")
+    }
+
+    // 5e. C lib enum with payload variant is rejected.
+    p_c_enum = "${dir}/c_lib_payload_enum.av"
+    _ = fs.write(p_c_enum, "lib c_bad {\n  enum Bad {\n    a(Int),\n    b\n  }\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_c_enum]) {
+      t.check(res.status > 0 && res.status < 128, "C lib enum with payload variant is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check c_lib_payload_enum.av")
+    }
+
+    // 5f. Standalone std.testing program with duplicate t.parallel and ignored t.finish() exits 1.
+    p_par_dup = "${dir}/testing_duplicate_parallel.av"
+    _ = fs.write(p_par_dup, "import std.testing\n\nfn main {\n  t = testing.Test.new()\n  t.parallel(\"same\", () {\n    t.check(true, \"first\")\n    nil\n  })\n  t.parallel(\"same\", () {\n    t.check(true, \"second\")\n    nil\n  })\n  _ = t.finish()\n}\n")
+    if res = process.output(compiler, ["run", p_par_dup]) {
+      t.check_eq(res.status, 1, "duplicate t.parallel with ignored t.finish() exits with status 1: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run testing_duplicate_parallel.av")
+    }
+    nil
+  })
+
+  // 6. Ordered Bytes/Bool binary_search & sort_by, alpha-equivalent interface sigs,
+  // Float64 type_name_tag, and speculative probe isolation.
+  t.test("ordered-bytes-bool-alpha-sig-float-tag-probe-isolation", () {
+    // 6a. Ordered Bytes/Bool binary_search and sort_by (including non-UTF-8 raw bytes).
+    p_ord = "${dir}/ordered_bytes_bool.av"
+    _ = fs.write(p_ord, "fn main {\n  bs = [\"a\".bytes, \"b\".bytes, \"c\".bytes]\n  i1 = bs.binary_search(\"b\".bytes) ?? -1\n  flags = [false, true]\n  i2 = flags.binary_search(true) ?? -1\n  xs = [\"c\", \"a\", \"b\"]\n  xs.sort_by((s) {\n    s.bytes\n  })\n  b1 = Buf.new()\n  b1.push_byte(255)\n  b1.push_byte(1)\n  b2 = Buf.new()\n  b2.push_byte(128)\n  b2.push_byte(2)\n  b3 = Buf.new()\n  b3.push_byte(200)\n  b3.push_byte(0)\n  raw = [b1.to_bytes(), b2.to_bytes(), b3.to_bytes()]\n  raw.sort_by((b) {\n    b\n  })\n  i3 = raw.binary_search(b3.to_bytes()) ?? -1\n  puts(\"\${i1}:\${i2}:\${xs[0]}\${xs[1]}\${xs[2]}:\${raw[0][0]}:\${i3}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ord]) {
+      t.check_eq(res.status, 0, "ordered Bytes/Bool binary_search and sort_by compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1:1:abc:128:1", "ordered Bytes/Bool binary_search and sort_by produce exact indices and order")
+    } else _ {
+      t.fail("failed to run ordered_bytes_bool.av")
+    }
+
+    // 6b. Alpha-equivalent interface method signature and Float64 type-name tag.
+    p_alpha_flt = "${dir}/alpha_sig_and_float_tag.av"
+    _ = fs.write(p_alpha_flt, "interface Picker {\n  fn pick(x: T | Int): Int\n}\n\nstruct S: Picker {\n  pub fn pick(x: A | Int): Int {\n    switch x {\n      case n: Int { n + 1 }\n      case A { 0 }\n    }\n  }\n}\n\nstruct Box(T) {\n  pub v: T\n}\n\nfn take(xs: Array(Box(T))): Int {\n  xs.size\n}\n\nfn main {\n  s = S {}\n  v1: String | Int = 41\n  v2: String | Int = \"hi\"\n  b = Box(Float64) { v: 1.5 }\n  n = take([b, Box(Float64) { v: 2.5 }])\n  puts(\"\${s.pick(v1)}:\${s.pick(v2)}:\${n}\")\n}\n")
+    if res = process.output(compiler, ["run", p_alpha_flt]) {
+      t.check_eq(res.status, 0, "alpha-equivalent interface signature and Float64 Box array compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:0:2", "alpha-equivalent Picker and Float64 Box array produce expected results")
+    } else _ {
+      t.fail("failed to run alpha_sig_and_float_tag.av")
+    }
+
+    // 6c. Speculative probe isolation: failing overload candidate does not cache OrdBox(Bad).
+    p_probe = "${dir}/speculative_probe_isolation.av"
+    _ = fs.write(p_probe, "interface Ord {\n  fn rank: Int\n}\n\nstruct OrdBox(T: Ord) {\n  pub v: T\n}\n\nstruct Bad {\n  pub n: Int\n}\n\nfn f(x: T, g: fn(OrdBox(T)): Int, y: String): Int {\n  1\n}\n\nfn f(x: T, g: fn(Int): Int, y: Int): Int {\n  2\n}\n\nfn main {\n  _ = f(Bad { n: 1 }, (z) {\n    0\n  }, 2)\n  b = OrdBox(Bad) { v: Bad { n: 3 } }\n  puts(b.v.n)\n}\n")
+    if res = process.output(compiler, ["check", p_probe]) {
+      t.check(res.status > 0 && res.status < 128, "speculative probe of OrdBox(Bad) does not bypass Ord bound on real use: ${res.stderr}")
+      t.check(res.stderr.contains("Ord"), "OrdBox(Bad) rejection reports Ord bound error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check speculative_probe_isolation.av")
+    }
+    nil
+  })
+
+  // 7. Deferred container/tuple coercion, heterogeneity, fixed-point inference,
+  // overload pruning, and ambiguous union split deferral.
+  t.test("deferred-container-coercion-fixed-point-and-union-splits", () {
+    // 7a. Homogeneous/heterogeneous containers, struct field order, overload disambiguation,
+    // nested tuple/nil coercions, empty containers, and Array-over-Set variable preference.
+    p_infer1 = "${dir}/deferred_coercion_and_heterogeneity.av"
+    _ = fs.write(p_infer1, "struct Box(T) {\n  pub v: T\n}\n\nstruct Pair(A, B) {\n  pub a: A\n  pub b: B\n}\n\nstruct Tagged(T) {\n  pub tag: String\n  pub val: T\n}\n\nfn take_opt(xs: Array(Int?)): Int {\n  xs.size\n}\n\nfn take_sets(xs: Array(Set(Int))): Int {\n  xs.size + xs[1].size\n}\n\nfn take_nested(xs: Array(Array(Int | String))): Int {\n  xs.size + xs[1].size\n}\n\nfn take_box(xs: Array(Box((Int, String)))): Int {\n  xs.size\n}\n\nfn take_pair(xs: Array(Pair(Int, String))): Int {\n  xs[0].a + xs[1].a\n}\n\nfn take_tagged(xs: Array(Tagged(Int))): Int {\n  xs[0].val + xs[1].val\n}\n\nfn pick(xs: Array((Int, Array(Int)))): String {\n  \"int\"\n}\n\nfn pick(xs: Array((Int, Array(Int | String)))): String {\n  \"union\"\n}\n\nfn pick_h(h: Hash(String, (Int, Array(Int)))): String {\n  \"hint\"\n}\n\nfn pick_h(h: Hash(String, (Int, Array(Int | String)))): String {\n  \"hunion\"\n}\n\nfn f_arr_tup(xs: Array((Int, String?))): Int {\n  xs[0].0\n}\n\nfn f_tup_tup(p: (Int, (Int, String?))): Int {\n  p.0 + p.1.0\n}\n\nfn f_tup_arr(p: (Int, Array(Int?))): Int {\n  p.0 + p.1.size\n}\n\nfn f_hash_tup(h: Hash(String, (Int, String?))): Int {\n  if p = h.get(\"a\") { p.0 } else { -1 }\n}\n\nfn f_arr_arr(xs: Array(Array(Int?))): Int {\n  xs[0].size + xs[1].size\n}\n\nfn f_arr_het_tup(xs: Array((Int, Int | String))): Int {\n  xs[0].0 + xs[1].0\n}\n\nfn take_arr(xs: Array(Array(Int))): Int {\n  xs[0].size + xs[1].size\n}\n\nfn take_hash(h: Hash(String, Array(Int))): Int {\n  h.size\n}\n\nfn take_tup(xs: Array((Int, Array(Int)))): Int {\n  xs[0].0 + xs[1].0\n}\n\nfn pref(h: Hash(String, Set(T))): String {\n  \"set\"\n}\n\nfn pref(h: Hash(String, Array(T))): String {\n  \"arr\"\n}\n\nfn main {\n  x: Int? = 1\n  s: Set(Int) = [1]\n  a: Array(Int | String) = [1, \"x\"]\n  b1 = Box((Int, String)) { v: (1, \"a\") }\n  t1 = Tagged(Int) { tag: \"a\", val: 1 }\n  r1 = take_opt([x, 2])\n  r2 = take_sets([s, [2]])\n  r3 = take_nested([a, [2, \"y\"]])\n  r4 = take_box([b1, Box((Int, String)) { v: (2, \"b\") }])\n  r5 = take_pair([Pair { a: 1, b: \"x\" }, Pair { b: \"y\", a: 2 }])\n  r6 = take_tagged([t1, Tagged { tag: \"b\", val: 2 }])\n  r7 = pick([(1, [1, \"a\"])])\n  r8 = pick_h([\"k\": (1, [1, \"a\"])])\n  r9 = f_arr_tup([(1, nil)])\n  r10 = f_tup_tup((1, (2, nil)))\n  r11 = f_tup_arr((1, [nil]))\n  r12 = f_hash_tup([\"a\": (1, nil)])\n  r13 = f_arr_arr([[nil], [1]])\n  r14 = f_arr_het_tup([(1, 2), (3, \"a\")])\n  r15 = take_arr([[1, 2], []])\n  r16 = take_hash([\"a\": [1, 2], \"b\": []])\n  r17 = take_tup([(1, [2]), (3, [])])\n  xs = [1, 2]\n  r18 = pref([\"a\": xs])\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}:\${r8}:\${r9}:\${r10}:\${r11}:\${r12}:\${r13}:\${r14}:\${r15}:\${r16}:\${r17}:\${r18}\")\n}\n")
+    if res = process.output(compiler, ["run", p_infer1]) {
+      t.check_eq(res.status, 0, "deferred container/tuple coercions and overload disambiguation compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:3:4:2:3:3:union:hunion:1:3:2:1:2:4:2:2:4:arr", "deferred container/tuple coercions produce exact results")
+    } else _ {
+      t.fail("failed to run deferred_coercion_and_heterogeneity.av")
+    }
+
+    // 7b. Optional nil field before concrete field, expected type after empty_later,
+    // fixed-point deferred containers & nested tuple lambdas, later pre-inference before
+    // later_typed_fns, uncovered type_params pruning, and ambiguous A | B union split deferral.
+    p_infer2 = "${dir}/fixed_point_pruning_and_union_splits.av"
+    _ = fs.write(p_infer2, "struct OptPair(T) {\n  pub a: T?\n  pub b: T\n}\n\nfn take_u(xs: Array(T)): Int {\n  xs.size\n}\n\nfn count_opt(xs: Array(T?)): T? {\n  xs[0]\n}\n\nstruct NumArr {\n  pub xs: Array(Int)\n\n  pub fn count_opt_m(ys: Array(T?)): T? {\n    ys[0]\n  }\n}\n\nfn pair(p: (fn(T): Int, String?), xs: Array(T?)): Int {\n  if v = xs[0] { p.0(v) } else { 0 }\n}\n\nfn apply_nested(t: (fn(A): B, (fn(B): C, Int)), seed: A): C {\n  t.1.0(t.0(seed))\n}\n\nstruct BoxFn(T) {\n  pub xs: Array(T?)\n  pub make_empty: fn(): Array(T)\n}\n\nclass Holder(T) {\n  pub xs: Array(T?)\n  pub make_empty: fn(): Array(T)\n\n  fn initialize(xs: Array(T?), make_empty: fn(): Array(T)) {\n    self.xs = xs\n    self.make_empty = make_empty\n  }\n}\n\nfn pick_o(xs: Array(Int), f: fn(Int): Int): Int {\n  f(xs.size + 5)\n}\n\nfn pick_o(xs: Array(T), f: fn(T): Int, extra: U): Int {\n  0\n}\n\nstruct BoxPick {\n  pub v: Int\n\n  pub fn pick_m(xs: Array(Int), f: fn(Int): Int): Int {\n    f(self.v + xs.size + 10)\n  }\n\n  pub fn pick_m(xs: Array(T), f: fn(T): Int, extra: U): Int {\n    0\n  }\n}\n\nstruct SplitPair(A, B) {\n  pub both: A | B\n  pub first: A\n}\n\nclass SplitPairC(A, B) {\n  pub both: A | B\n  pub first: A\n\n  fn initialize(both: A | B, first: A) {\n    self.both = both\n    self.first = first\n  }\n}\n\nfn main {\n  r1 = take_u([OptPair { a: nil, b: 1 }, \"ok\"])\n  a: Int? = count_opt([1, nil])\n  b: Int? = NumArr { xs: [1] }.count_opt_m([2, nil])\n  r2 = a ?? 0\n  r3 = b ?? 0\n  r4 = pair(((x) {\n    x + 1\n  }, nil), [1, nil])\n  r5 = apply_nested(((x) {\n    x * 2\n  }, ((y) {\n    \"\${y}!\"\n  }, 0)), 21)\n  bf = BoxFn { xs: [1, nil], make_empty: () { [] } }\n  h = Holder.new([1, nil], () { [] })\n  r6 = bf.xs.size + bf.make_empty().size\n  r7 = h.xs.size + h.make_empty().size\n  r8 = pick_o([], (x) {\n    x + 1\n  })\n  r9 = BoxPick { v: 0 }.pick_m([], (x) {\n    x + 1\n  })\n  v: Int | String = \"hi\"\n  sp = SplitPair { both: v, first: 1 }\n  spc = SplitPairC.new(v, 1)\n  r10 = sp.first + spc.first\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}:\${r8}:\${r9}:\${r10}\")\n}\n")
+    if res = process.output(compiler, ["run", p_infer2]) {
+      t.check_eq(res.status, 0, "fixed-point inference, overload pruning, and union split deferral compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:1:2:2:42!:2:2:6:11:2", "fixed-point inference, overload pruning, and union split deferral produce exact results")
+    } else _ {
+      t.fail("failed to run fixed_point_pruning_and_union_splits.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -513,7 +513,7 @@ pub fn (checker_self: Checker) deferred_arg_supplies_types_bound(arg: Expr, fty:
   false
 }
 
-pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr)): Bool {
+pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), expected: Ty?, check_cover: Bool): Bool {
   keys: Array(String) = []
   vals: Array(Ty) = []
   if sig.node.generic {
@@ -550,6 +550,19 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     for i, d in deferred {
       if d == 1 && done[i] == 0 {
         return false
+      }
+    }
+    if check_cover {
+      ret_vars: Array(String) = []
+      if exp = expected {
+        if !exp.is_void() {
+          checker_self.collect_ty_vars(sig.ret, ret_vars)
+        }
+      }
+      for tp in sig.node.type_params {
+        if !keys.has(tp) && !bound.has(tp) && !ret_vars.has(tp) {
+          return false
+        }
       }
     }
     return true
@@ -754,10 +767,23 @@ pub fn (checker_self: Checker) unify_early_deferred_args(sig: FuncSig, deferred:
       }
     }
   }
-  for li in later_lits {
-    pty = checker_self.subst_ty(sig.params[li], keys, vals)
-    if type.ty_has_var(pty) {
-      _ = checker_self.infer_deferred_container_lit(args[li], pty, keys, vals)
+  if later_lits.size > 0 {
+    lit_progress = true
+    lit_rounds = 0
+    lit_limit = sig.node.type_params.size + 1
+    while lit_progress && lit_rounds < lit_limit {
+      lit_progress = false
+      lit_rounds += 1
+      for li in later_lits {
+        pty = checker_self.subst_ty(sig.params[li], keys, vals)
+        if type.ty_has_var(pty) {
+          before_k = keys.size
+          _ = checker_self.infer_deferred_container_lit(args[li], pty, keys, vals)
+          if keys.size > before_k {
+            lit_progress = true
+          }
+        }
+      }
     }
   }
   for ui in later_unions {
@@ -818,7 +844,7 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
   for i2 in 1..checker_self.functions.size {
     sig = checker_self.functions[i2]
     if sig.name == expr.callee && checker_self.fn_candidate_q(sig.node, qual) && !checker_self.sig_is_instance(sig) && arity_ok(sig.node, expr.args.size) && checker_self.deferred_slots_are_fn(sig, deferred) {
-      if checker_self.deferred_unifies(sig, deferred, ctypes, expr.args) {
+      if checker_self.deferred_unifies(sig, deferred, ctypes, expr.args, expected, false) {
         cands.push(sig)
       } else {
         if sig.node.generic {
@@ -955,6 +981,17 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
       }
     }
     return checker_self.t_int()
+  }
+  if cands.size > 1 {
+    covered: Array(FuncSig) = []
+    for sig in cands {
+      if checker_self.deferred_unifies(sig, deferred, ctypes, expr.args, expected, true) {
+        covered.push(sig)
+      }
+    }
+    if covered.size > 0 {
+      cands = covered
+    }
   }
   cands = checker_self.prefer_array_literals(cands, ctypes, deferred)
   if cands.size > 1 {
@@ -2840,6 +2877,7 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
   saved_ph = checker_self.pending_handles.dup()
   saved_pa = checker_self.pending_arrays.dup()
   pending_before = checker_self.pending_adds
+  masked = checker_self.pending_mask_names(b.params)
   walk_exits: PendingExits? = nil
   if b.paren {
     s = checker_self.inline_enter(b, what, checker_self.t_void())
@@ -2854,6 +2892,10 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
     checker_self.check_body(b.body, checker_self.return_type, false)
     walk_exits = checker_self.loop_pending_exits.pop()
   }
+  for p in b.params {
+    checker_self.pending_detach(p)
+  }
+  checker_self.pending_unmask_names(masked)
   branch_h: Array(Array(String)) = [saved_ph]
   branch_a: Array(Array(String)) = [saved_pa]
   if !checker_self.block_leaves(b.body) {
@@ -2861,10 +2903,17 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
     branch_a.push(checker_self.pending_arrays.dup())
   }
   if exits = walk_exits {
+    cur_ph = checker_self.pending_handles
     for ei in 0..exits.handles.size {
-      branch_h.push(exits.handles[ei])
+      checker_self.pending_handles = exits.handles[ei]
+      for p in b.params {
+        checker_self.pending_detach(p)
+      }
+      checker_self.pending_unmask_names(masked)
+      branch_h.push(checker_self.pending_handles)
       branch_a.push(exits.arrays[ei])
     }
+    checker_self.pending_handles = cur_ph
   }
   checker_self.finish_pending_walk(saved_ph, saved_pa, branch_h, branch_a)
   if !checker_self.has_err() {
@@ -2890,6 +2939,7 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
   saved_ph = checker_self.pending_handles.dup()
   saved_pa = checker_self.pending_arrays.dup()
   pending_before = checker_self.pending_adds
+  masked = checker_self.pending_mask_names(b.params)
   bt = checker_self.t_void()
   use_want = !res.is_var() && !res.is_bool()
   walk_exits: PendingExits? = nil
@@ -2909,6 +2959,10 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
   if !checker_self.has_err() && res.is_bool() && bt.is_void() && checker_self.block_leaves(b.body) {
     bt = checker_self.t_bool()
   }
+  for p in b.params {
+    checker_self.pending_detach(p)
+  }
+  checker_self.pending_unmask_names(masked)
   branch_h: Array(Array(String)) = [saved_ph]
   branch_a: Array(Array(String)) = [saved_pa]
   if !checker_self.block_leaves(b.body) {
@@ -2916,10 +2970,17 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
     branch_a.push(checker_self.pending_arrays.dup())
   }
   if exits = walk_exits {
+    cur_ph = checker_self.pending_handles
     for ei in 0..exits.handles.size {
-      branch_h.push(exits.handles[ei])
+      checker_self.pending_handles = exits.handles[ei]
+      for p in b.params {
+        checker_self.pending_detach(p)
+      }
+      checker_self.pending_unmask_names(masked)
+      branch_h.push(checker_self.pending_handles)
       branch_a.push(exits.arrays[ei])
     }
+    checker_self.pending_handles = cur_ph
   }
   checker_self.finish_pending_walk(saved_ph, saved_pa, branch_h, branch_a)
   if !checker_self.has_err() {

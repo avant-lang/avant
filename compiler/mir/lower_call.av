@@ -278,44 +278,46 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     return zero
   }
   c = e.callee
-  if c == "puts" {
-    if e.args.size == 1 {
-      return lw.lower_puts(e.args[0], false, e.loc)
+  if e.resolved.size == 0 {
+    if c == "puts" {
+      if e.args.size == 1 {
+        return lw.lower_puts(e.args[0], false, e.loc)
+      }
     }
-  }
-  if (c == "puts" || c == "eputs") && e.args.size == 0 {
-    lw.at(e.loc)
-    return lw.lower_out_str(lw.lw_b.str_const(""), c == "puts", 3)
-  }
-  if (c == "print" || c == "eputs" || c == "eprint") && e.args.size == 1 {
-    how = if c == "eputs" { 3 } else if c == "eprint" { 2 } else { 0 }
-    return lw.lower_out(e.args[0], how, e.loc)
-  }
-  if c == "exit" && e.args.size == 1 && !e.indirect {
-    return lw.lower_exit(e)
-  }
-  if c == "panic" && e.args.size == 1 && !e.indirect {
-    return lw.lower_panic(e)
-  }
-  // The 64-bit clock: monotonic milliseconds and microseconds as Int.
-  if c == "now_ms" || c == "now_us" {
-    lw.at(e.loc)
-    none: Array(MOperand) = []
-    unit = if c == "now_us" { "us" } else { "ms" }
-    return lw.call_to(mt_i64, "avant_clock_${unit}", none)
-  }
-  if mir_str_builtin_arity(c) == e.args.size {
-    return lw.lower_str_builtin(e, c)
-  }
-  if got = lw.heap_builtin(e, c) {
-    return got
-  }
-  if got2 = lw.io_builtin(e, c) {
-    return got2
-  }
-  if mir_other_builtin(c) {
-    lw.refuse(e.loc, "the builtin ${c}")
-    return zero
+    if (c == "puts" || c == "eputs") && e.args.size == 0 {
+      lw.at(e.loc)
+      return lw.lower_out_str(lw.lw_b.str_const(""), c == "puts", 3)
+    }
+    if (c == "print" || c == "eputs" || c == "eprint") && e.args.size == 1 {
+      how = if c == "eputs" { 3 } else if c == "eprint" { 2 } else { 0 }
+      return lw.lower_out(e.args[0], how, e.loc)
+    }
+    if c == "exit" && e.args.size == 1 && !e.indirect {
+      return lw.lower_exit(e)
+    }
+    if c == "panic" && e.args.size == 1 && !e.indirect {
+      return lw.lower_panic(e)
+    }
+    // The 64-bit clock: monotonic milliseconds and microseconds as Int.
+    if c == "now_ms" || c == "now_us" {
+      lw.at(e.loc)
+      none: Array(MOperand) = []
+      unit = if c == "now_us" { "us" } else { "ms" }
+      return lw.call_to(mt_i64, "avant_clock_${unit}", none)
+    }
+    if mir_str_builtin_arity(c) == e.args.size {
+      return lw.lower_str_builtin(e, c)
+    }
+    if got = lw.heap_builtin(e, c) {
+      return got
+    }
+    if got2 = lw.io_builtin(e, c) {
+      return got2
+    }
+    if mir_other_builtin(c) {
+      lw.refuse(e.loc, "the builtin ${c}")
+      return zero
+    }
   }
   name = e.resolved
   if name.size == 0 {
