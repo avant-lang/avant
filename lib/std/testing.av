@@ -572,17 +572,18 @@ pub class Test {
     }
     base = "${self.temp_dir()}/case"
     out = "${base}.bin"
-    compile_log = "${base}.compile"
+    compile_out = "${base}.compile.out"
+    compile_err = "${base}.compile.err"
     args: Array(String) = []
     args.push("compile")
     args.push(program)
     args.push(out)
     args.push("--debug")
-    code = run_out(compiler, args, compile_log) ?? -1
+    code = testing_run(compiler, args, compile_out, compile_err)
     if code != 0 {
       fail_line(label)
       testing_write("  compile failed")
-      testing_write(testing_read(compile_log))
+      testing_write("${testing_read(compile_out)}${testing_read(compile_err)}")
       return nil
     }
     avant_testing_fs.avant_fs_chmod_x(out)
@@ -672,15 +673,4 @@ pub class Test {
     }
     0
   }
-}
-
-// Runs the program with its stdout and stderr both written to the file
-// out, in the order it wrote them (through sh's redirection, which is
-// what the file then holds): the exit status, or the failure to start sh.
-fn run_out(program: String, args: Array(String), out: String): Int | ProcessError {
-  sh_args = ["-c", "out=$1; shift; exec \"$@\" > \"$out\" 2>&1", "sh", out, program]
-  for a in args {
-    sh_args.push(a)
-  }
-  process.run("/bin/sh", sh_args)
 }

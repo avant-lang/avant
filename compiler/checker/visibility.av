@@ -1287,9 +1287,12 @@ pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
 
 pub fn (checker_self: Checker) resolve_in_module(tn: TypeName): Ty {
   saved = checker_self.resolver.scope_mod
+  saved_fb = checker_self.resolver.fallback_mod
   checker_self.resolver.scope_mod = checker_self.current_module
+  checker_self.resolver.fallback_mod = checker_self.current_inst_caller_mod
   ty = checker_self.resolve_in_module_core(tn)
   checker_self.resolver.scope_mod = saved
+  checker_self.resolver.fallback_mod = saved_fb
   ty
 }
 
@@ -1458,29 +1461,41 @@ pub fn ty_named_via(t: Ty, via: Array(Ty)): Bool {
 }
 
 pub fn ty_mentions(hay: Ty, t: Ty, depth: Int): Bool {
+  seen: Array(String) = []
+  ty_mentions_seen(hay, t, depth, seen)
+}
+
+fn ty_mentions_seen(hay: Ty, t: Ty, depth: Int, seen: Array(String)): Bool {
   if depth > 32 {
     return false
   }
   if hay.same_as(t) {
     return true
   }
+  if hay.rec {
+    key = "${hay.mod_name}::${hay.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.push(key)
+  }
   for m in hay.members {
-    if ty_mentions(m, t, depth + 1) {
+    if ty_mentions_seen(m, t, depth + 1, seen) {
       return true
     }
   }
   for a in hay.ty_args {
-    if ty_mentions(a, t, depth + 1) {
+    if ty_mentions_seen(a, t, depth + 1, seen) {
       return true
     }
   }
-  if i = hay.inner, ty_mentions(i, t, depth + 1) {
+  if i = hay.inner, ty_mentions_seen(i, t, depth + 1, seen) {
     return true
   }
-  if k = hay.key, ty_mentions(k, t, depth + 1) {
+  if k = hay.key, ty_mentions_seen(k, t, depth + 1, seen) {
     return true
   }
-  if v = hay.val, ty_mentions(v, t, depth + 1) {
+  if v = hay.val, ty_mentions_seen(v, t, depth + 1, seen) {
     return true
   }
   false
@@ -1529,12 +1544,14 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
           vis = flag2
         }
       }
-      via_ok = ty_named_via(ty, via) || (ty.origin.size > 0 && via_templates.has(type_slot(owner, named)))
-      if vis != 1 && !via_ok {
-        // Another module's private type can reach a signature only by a
-        // name of its own module (a pub alias, allowed above); kept as
-        // the stop for a way not seen yet.
-        checker_self.fail(loc, "pub signature cannot use private type ${ty.show()}")
+      if vis != 1 {
+        via_ok = ty_named_via(ty, via) || (ty.origin.size > 0 && via_templates.has(type_slot(owner, named)))
+        if !via_ok {
+          // Another module's private type can reach a signature only by a
+          // name of its own module (a pub alias, allowed above); kept as
+          // the stop for a way not seen yet.
+          checker_self.fail(loc, "pub signature cannot use private type ${ty.show()}")
+        }
       }
     }
     return

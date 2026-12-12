@@ -91,6 +91,10 @@ pub class Parser {
   // The `defer` statements parsed so far: a `for` whose body holds one
   // has a latch (parse_for).
   defers_seen: Int = 0
+  // The `quote` statements parsed so far: a `for` whose body holds one
+  // has a latch (parse_for) so a `continue` inside the expanded quote
+  // reaches the loop step without rewriting inside the quote body.
+  quotes_seen: Int = 0
   opt_chain_n: Int = 0
   tuple_n: Int = 0
   pub used_tuples: Bool = false
@@ -824,6 +828,7 @@ pub class Parser {
     }
     loc = expect(tk_quote).loc
     self.skip_newlines()
+    self.quotes_seen += 1
     self.in_quote = true
     body = self.parse_block()
     self.in_quote = false
@@ -2900,6 +2905,7 @@ pub class Parser {
       }
       by = rb.by
       seen_range = self.defers_seen
+      quotes_range = self.quotes_seen
       raw_body = self.parse_block()
       self.refuse_for_else()
       end_name = "__for${id}_end"
@@ -2907,8 +2913,9 @@ pub class Parser {
       if _ = rb.named {
         pending = true
       }
+      range_latched = self.defers_seen > seen_range || self.quotes_seen > quotes_range
       if rb.down || pending {
-        return range_loop(loc, var_tok.value, first, end_expr, end_name, incl, rb, raw_body, self.defers_seen > seen_range)
+        return range_loop(loc, var_tok.value, first, end_expr, end_name, incl, rb, raw_body, range_latched)
       }
       s = Stmt.new(st_while, loc)
       s.for_kind = 1
@@ -2924,9 +2931,9 @@ pub class Parser {
       }
       s.cond = for_binary(loc, op, for_name_expr(loc, var_tok.value), for_name_expr(loc, end_name))
       self.for_by = by
-      if self.defers_seen > seen_range {
-        // A body with a defer: its deferred blocks run before the step,
-        // which `continue` reaches as the body's end does.
+      if range_latched {
+        // A body with a defer or quote: deferred blocks run before the
+        // step, and `continue` reaches the step as the body's end does.
         s.body = raw_body
         n_range = s.body.size
         for_step(loc, var_tok.value, s.body)
@@ -2945,6 +2952,7 @@ pub class Parser {
       self.bump()
     }
     seen_walk = self.defers_seen
+    quotes_walk = self.quotes_seen
     raw_body2 = self.parse_block()
     self.refuse_for_else()
     self.for_last = ""
@@ -2986,7 +2994,7 @@ pub class Parser {
         s2.body.push(tset)
       }
     }
-    latched = self.defers_seen > seen_walk
+    latched = self.defers_seen > seen_walk || self.quotes_seen > quotes_walk
     if latched {
       s2.body.concat(raw_body2)
     } else {

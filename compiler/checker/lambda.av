@@ -444,6 +444,19 @@ pub fn (checker_self: Checker) deferred_arg_supplies_types_bound(arg: Expr, fty:
     }
     return false
   }
+  has_bound_param_var = false
+  if bound.size > 0 {
+    pvars: Array(String) = []
+    for mem in fty.members {
+      checker_self.collect_ty_vars(mem, pvars)
+    }
+    for pv in pvars {
+      if bound.has(pv) {
+        has_bound_param_var = true
+        break
+      }
+    }
+  }
   if arg.kind == ex_name {
     hits = 0
     for fi in checker_self.fn_indices_named(arg.ident) {
@@ -454,7 +467,10 @@ pub fn (checker_self: Checker) deferred_arg_supplies_types_bound(arg: Expr, fty:
         }
       }
     }
-    return hits == 1
+    if hits == 1 {
+      return true
+    }
+    return hits > 1 && has_bound_param_var
   }
   if arg.kind == ex_field {
     if obj = arg.object {
@@ -489,7 +505,10 @@ pub fn (checker_self: Checker) deferred_arg_supplies_types_bound(arg: Expr, fty:
             }
           }
         }
-        return hits == 1
+        if hits == 1 {
+          return true
+        }
+        return hits > 1 && has_bound_param_var
       }
     }
   }
@@ -517,20 +536,32 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
       return false
     }
     bound: Array(String) = []
-    i = 0
-    while i < deferred.size {
-      if deferred[i] == 1 && i < sig.params.size {
-        pty = checker_self.subst_ty(sig.params[i], keys, vals)
-        if fty = checker_self.unwrap_fn_ty(pty) {
-          if !checker_self.deferred_arg_supplies_types_bound(args[i], fty, bound) {
+    done: Array(Int) = []
+    for di in 0..deferred.size {
+      done.push(0)
+    }
+    progress = true
+    while progress {
+      progress = false
+      for i, d in deferred {
+        if d == 1 && done[i] == 0 && i < sig.params.size {
+          pty = checker_self.subst_ty(sig.params[i], keys, vals)
+          if fty = checker_self.unwrap_fn_ty(pty) {
+            if checker_self.deferred_arg_supplies_types_bound(args[i], fty, bound) {
+              done[i] = 1
+              checker_self.collect_ty_vars(fty, bound)
+              progress = true
+            }
+          } else {
             return false
           }
-          checker_self.collect_ty_vars(fty, bound)
-        } else {
-          return false
         }
       }
-      i += 1
+    }
+    for i, d in deferred {
+      if d == 1 && done[i] == 0 {
+        return false
+      }
     }
     return true
   }
@@ -629,84 +660,6 @@ pub fn (checker_self: Checker) lit_numeric_fits(arg: Expr, got: Ty, pty: Ty): Bo
   true
 }
 
-// Whether a type argument inferred for a generic struct literal or
-// constructor call (ga) can adopt the corresponding target type argument
-// (wa) when re-checked against the parameter's expected type.
-pub fn (checker_self: Checker) ty_arg_may_adopt(ga: Ty, wa: Ty): Bool {
-  if ty_assignable(ga, wa) {
-    return true
-  }
-  if checker_self.is_empty_array_ty(ga) {
-    return checker_self.empty_fits(ga, wa) && !type.ty_has_var(wa)
-  }
-  if ga.is_numeric() {
-    wt = checker_self.unwrap_numeric_target(wa)
-    if !type.ty_has_var(wt) && (wt.is_integer() || wt.is_float()) {
-      if ga.is_unsigned() && !ty_assignable(ga, wt) {
-        return false
-      }
-      return true
-    }
-    return false
-  }
-  if ga.is_array() {
-    wt = checker_self.unwrap_container_target(wa, false)
-    if wt.is_array() && !type.ty_has_var(wt) {
-      if ge = ga.inner, we = wt.inner {
-        return checker_self.ty_arg_may_adopt(ge, we)
-      }
-    }
-    if wt.is_set() && !type.ty_has_var(wt) {
-      if ge = ga.inner, wk = wt.key {
-        return checker_self.ty_arg_may_adopt(ge, wk)
-      }
-    }
-    return false
-  }
-  if ga.is_hash() && !ga.is_set() {
-    wt = checker_self.unwrap_container_target(wa, true)
-    if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
-      if gk = ga.key, gv = ga.val, wk = wt.key, wv = wt.val {
-        return checker_self.ty_arg_may_adopt(gk, wk) && checker_self.ty_arg_may_adopt(gv, wv)
-      }
-    }
-    return false
-  }
-  if (ga.is_struct() || ga.is_class()) && ga.origin.size > 0 && ga.ty_args.size > 0 {
-    return checker_self.generic_ctor_fits_pty(ga, wa)
-  }
-  false
-}
-
-pub fn (checker_self: Checker) generic_ctor_fits_target(got: Ty, target: Ty): Bool {
-  if type.ty_has_var(target) {
-    return false
-  }
-  if target.kind != got.kind || target.origin != got.origin || target.mod_name != got.mod_name || target.ty_args.size != got.ty_args.size {
-    return false
-  }
-  for j in 0..got.ty_args.size {
-    if !checker_self.ty_arg_may_adopt(got.ty_args[j], target.ty_args[j]) {
-      return false
-    }
-  }
-  true
-}
-
-pub fn (checker_self: Checker) generic_ctor_fits_pty(got: Ty, pty: Ty): Bool {
-  if checker_self.generic_ctor_fits_target(got, pty) {
-    return true
-  }
-  if pty.is_union() && !pty.rec {
-    for m in pty.members {
-      if checker_self.generic_ctor_fits_target(got, m) {
-        return true
-      }
-    }
-  }
-  false
-}
-
 // Whether an argument checked before the call picks its function (got,
 // from check_call_arg) fits the parameter pty: as its type does, or as
 // `[]` takes a concrete array parameter's type and an integer literal an
@@ -739,14 +692,9 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
       }
     }
   }
-  if arg.kind == ex_struct && arg.type_args.size == 0 && got.is_struct() && got.origin.size > 0 && got.ty_args.size > 0 {
-    if checker_self.generic_ctor_fits_pty(got, pty) {
-      return true
-    }
-  }
-  if arg.kind == ex_call && arg.callee == "new" && got.is_class() && got.origin.size > 0 && got.ty_args.size > 0 {
-    if recv = arg.receiver, (recv.kind == ex_name || recv.kind == ex_field) && recv.type_args.size == 0 {
-      if checker_self.generic_ctor_fits_pty(got, pty) {
+  if (got.is_struct() || got.is_class()) && got.origin.size > 0 && got.ty_args.size > 0 {
+    if wt = checker_self.unwrap_generic_target(got, pty) {
+      if checker_self.generic_struct_fits(arg, wt) || checker_self.generic_new_fits(arg, wt) {
         return true
       }
     }
@@ -761,7 +709,13 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
 // (it says nothing of the element) or the parameter is concrete.
 pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, keys: Array(String), vals: Array(Ty)): Bool {
   if checker_self.is_empty_array_ty(got) {
-    return checker_self.empty_fits(got, pty)
+    if !checker_self.empty_fits(got, pty) {
+      return false
+    }
+    if (arg.kind == ex_array || arg.kind == ex_hash_lit) && arg.elems.size > 0 && type.ty_has_var(pty) {
+      _ = checker_self.infer_deferred_container_lit(arg, pty, keys, vals)
+    }
+    return true
   }
   if !type.ty_has_var(pty) {
     return checker_self.early_arg_fits(arg, got, pty)
@@ -854,16 +808,35 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
         checker_self.infer_err_params = saved_err
         if gok {
           gbound: Array(String) = []
-          for k, d in deferred {
-            if d == 1 && k < gsig.params.size {
-              pty = checker_self.subst_ty(gsig.params[k], gkeys, gvals)
-              if fty = checker_self.unwrap_fn_ty(pty) {
-                if checker_self.fn_param_needs_type_bound(fty, gbound) && !checker_self.deferred_arg_supplies_types_bound(expr.args[k], fty, gbound) {
+          gdone: Array(Int) = []
+          for di in 0..deferred.size {
+            gdone.push(0)
+          }
+          gprogress = true
+          while gprogress {
+            gprogress = false
+            for k, d in deferred {
+              if d == 1 && gdone[k] == 0 && k < gsig.params.size {
+                pty = checker_self.subst_ty(gsig.params[k], gkeys, gvals)
+                if fty = checker_self.unwrap_fn_ty(pty) {
+                  if !checker_self.fn_param_needs_type_bound(fty, gbound) || checker_self.deferred_arg_supplies_types_bound(expr.args[k], fty, gbound) {
+                    gdone[k] = 1
+                    checker_self.collect_ty_vars(fty, gbound)
+                    gprogress = true
+                  }
+                } else {
                   gok = false
                   break
                 }
-                checker_self.collect_ty_vars(fty, gbound)
-              } else {
+              }
+            }
+            if !gok {
+              break
+            }
+          }
+          if gok {
+            for k, d in deferred {
+              if d == 1 && gdone[k] == 0 {
                 gok = false
                 break
               }
@@ -990,31 +963,70 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       }
     }
   }
-  i = 0
-  while i < expr.args.size {
-    if deferred[i] == 1 {
-      pty = sig.params[i]
-      if sig.node.generic {
-        pty = checker_self.subst_ty(sig.params[i], keys, vals)
-      }
-      // A lambda or function name that does not fit was refused by
-      // check_fn_arg itself; what it returns binds the parameters.
-      fn_want = checker_self.unwrap_fn_ty(pty) ?? pty
-      got = checker_self.check_fn_arg(expr.args[i], fn_want)
-      ctypes[i] = got
-      saved_err = checker_self.infer_err_params
-      checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
-      uok = checker_self.unify_ty(pty, got, keys, vals)
-      checker_self.infer_err_params = saved_err
-      if !checker_self.has_err() && !uok {
-        want_ty = if sig.node.generic { checker_self.subst_ty(sig.params[i], keys, vals) } else { pty }
-        if !ty_assignable(got, want_ty) {
-          n = i + 1
-          checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, want_ty)}")
+  done: Array(Int) = []
+  for di in 0..expr.args.size {
+    done.push(0)
+  }
+  empty_bound: Array(String) = []
+  progress = true
+  while progress && !checker_self.has_err() {
+    progress = false
+    for i in 0..expr.args.size {
+      if deferred[i] == 1 && done[i] == 0 {
+        pty = sig.params[i]
+        if sig.node.generic {
+          pty = checker_self.subst_ty(sig.params[i], keys, vals)
+        }
+        fn_want = checker_self.unwrap_fn_ty(pty) ?? pty
+        if sig.node.generic && checker_self.fn_param_needs_type_bound(fn_want, empty_bound) && !checker_self.deferred_arg_supplies_types(expr.args[i], fn_want) {
+          continue
+        }
+        done[i] = 1
+        progress = true
+        // A lambda or function name that does not fit was refused by
+        // check_fn_arg itself; what it returns binds the parameters.
+        got = checker_self.check_fn_arg(expr.args[i], fn_want)
+        ctypes[i] = got
+        saved_err = checker_self.infer_err_params
+        checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+        uok = checker_self.unify_ty(pty, got, keys, vals)
+        checker_self.infer_err_params = saved_err
+        if !checker_self.has_err() && !uok {
+          want_ty = if sig.node.generic { checker_self.subst_ty(sig.params[i], keys, vals) } else { pty }
+          if !ty_assignable(got, want_ty) {
+            n = i + 1
+            checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, want_ty)}")
+          }
+        }
+        if checker_self.has_err() {
+          break
         }
       }
     }
-    i += 1
+  }
+  if !checker_self.has_err() {
+    for i in 0..expr.args.size {
+      if deferred[i] == 1 && done[i] == 0 {
+        pty = sig.params[i]
+        if sig.node.generic {
+          pty = checker_self.subst_ty(sig.params[i], keys, vals)
+        }
+        fn_want = checker_self.unwrap_fn_ty(pty) ?? pty
+        got = checker_self.check_fn_arg(expr.args[i], fn_want)
+        ctypes[i] = got
+        saved_err = checker_self.infer_err_params
+        checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+        uok = checker_self.unify_ty(pty, got, keys, vals)
+        checker_self.infer_err_params = saved_err
+        if !checker_self.has_err() && !uok {
+          want_ty = if sig.node.generic { checker_self.subst_ty(sig.params[i], keys, vals) } else { pty }
+          if !ty_assignable(got, want_ty) {
+            n = i + 1
+            checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, want_ty)}")
+          }
+        }
+      }
+    }
   }
   if checker_self.has_err() {
     return checker_self.t_int()
@@ -2553,11 +2565,12 @@ pub fn (checker_self: Checker) check_bound_uses {
     if use.mod_name.size > 0 {
       checker_self.current_module = use.mod_name
     }
+    caller = if use.caller_mod.size > 0 { use.caller_mod } else { checker_self.current_module }
     for b in use.bounds {
       idx = use.params.index_of(b.param) ?? -1
       if idx >= 0 && idx < use.arg_tys.size {
         applied = subst_type_name(b.iface, use.params, use.args)
-        _ = checker_self.use_impl(use.arg_tys[idx], applied, use.loc)
+        _ = checker_self.use_impl_from_with_fallback(use.arg_tys[idx], applied, use.loc, caller, use.fallback_mod)
       }
     }
     checker_self.current_module = saved

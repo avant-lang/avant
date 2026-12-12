@@ -5642,10 +5642,57 @@ pub class Checker {
       }
       return false
     }
-    true
+    if arg.kind == ex_name {
+      hits = 0
+      for fi in fn_indices_named(arg.ident) {
+        cand = self.functions[fi]
+        if cand.name == arg.ident && self.fn_is_visible(cand.node, self.current_module) && !self.sig_is_instance(cand) && !cand.node.generic {
+          hits += 1
+        }
+      }
+      return hits == 1
+    }
+    if arg.kind == ex_field {
+      if obj = arg.object {
+        segs: Array(String) = []
+        if ident_chain(obj, segs) && segs.size > 0 {
+          qual = join_segs(segs, segs.size)
+          if self.known_mods.get(qual).is_nil() {
+            if segs.size == 1 {
+              full = self.resolve_short_mod(qual)
+              if full.size == 0 {
+                return false
+              }
+              qual = full
+            } else {
+              return false
+            }
+          } else if segs.size == 1 && qual == self.current_module {
+            full = self.resolve_short_mod(qual)
+            if full.size > 0 {
+              qual = full
+            }
+          }
+          if !self.qualifier_ok(qual, self.current_module) {
+            return false
+          }
+          hits = 0
+          for fi in fn_indices_named(arg.ident) {
+            cand = self.functions[fi]
+            if cand.name == arg.ident && self.fn_candidate_q(cand.node, qual) && !self.sig_is_instance(cand) && !cand.node.generic {
+              hits += 1
+            }
+          }
+          return hits == 1
+        }
+      }
+      return false
+    }
+    false
   }
 
   pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty, pinned: Bool): Ty {
+    drop_struct_defaults(expr)
     params = tmpl.type_params
     self.resolver.set_tparams(params)
     saved_mod = self.current_module
@@ -5711,6 +5758,20 @@ pub class Checker {
       }
       if p = pat {
         pat_ty = subst_ty(p, keys, vals)
+        if type.ty_has_var(pat_ty) && ((value.kind == ex_array && array_needs_target_ty(value)) || (value.kind == ex_hash_lit && hash_needs_target_ty(value))) {
+          saved_err_c = self.infer_err_params
+          self.infer_err_params = []
+          for b in tmpl.param_bounds {
+            if b.iface.name == "Error" && b.iface.args.size == 0 {
+              self.infer_err_params.push(b.param)
+            }
+          }
+          inferred_c = self.infer_deferred_container_lit(value, pat_ty, keys, vals)
+          self.infer_err_params = saved_err_c
+          if inferred_c {
+            pat_ty = subst_ty(p, keys, vals)
+          }
+        }
         got = t_int()
         if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(value) {
           got = self.check_fn_arg(value, want_fn)
@@ -8129,7 +8190,7 @@ pub class Checker {
     want
   }
 
-  fn unwrap_generic_target(got: Ty, want: Ty): Ty? {
+  pub fn unwrap_generic_target(got: Ty, want: Ty): Ty? {
     if want.kind == got.kind && want.origin == got.origin && want.mod_name == got.mod_name && want.ty_args.size == got.ty_args.size && !type.ty_has_var(want) {
       return want
     }
@@ -8155,13 +8216,16 @@ pub class Checker {
     nil
   }
 
-  fn generic_struct_fits(expr: Expr, wt: Ty): Bool {
+  pub fn generic_struct_fits(expr: Expr, wt: Ty): Bool {
     if expr.kind != ex_struct || expr.type_args.size > 0 {
       return false
     }
     for i in 0..expr.field_names.size {
+      fexpr = expr.field_exprs[i]
+      if fexpr.is_default {
+        continue
+      }
       if ft = wt.field_named(expr.field_names[i]) {
-        fexpr = expr.field_exprs[i]
         fg = t_int()
         if t = fexpr.ty {
           fg = t
@@ -8178,7 +8242,7 @@ pub class Checker {
     true
   }
 
-  fn generic_new_fits(expr: Expr, wt: Ty): Bool {
+  pub fn generic_new_fits(expr: Expr, wt: Ty): Bool {
     if expr.kind != ex_call || expr.callee != "new" {
       return false
     }
@@ -8195,6 +8259,9 @@ pub class Checker {
         ok = true
         for ai in 0..expr.args.size {
           ae = expr.args[ai]
+          if ae.is_default {
+            continue
+          }
           ag = t_int()
           if t = ae.ty {
             ag = t
@@ -8607,6 +8674,7 @@ pub class Checker {
   }
 
   pub fn infer_new(expr: Expr, recv: Expr, cdef: ClassDef, mod_name: String, has_want: Bool, want: Ty, pinned: Bool): Ty {
+    self.drop_spliced_defaults(expr)
     params = cdef.type_params
     keys: Array(String) = []
     vals: Array(Ty) = []
@@ -8652,6 +8720,20 @@ pub class Checker {
         got = t_int()
         if i < pats.size {
           pat_ty = subst_ty(pats[i], keys, vals)
+          if type.ty_has_var(pat_ty) && ((expr.args[i].kind == ex_array && array_needs_target_ty(expr.args[i])) || (expr.args[i].kind == ex_hash_lit && hash_needs_target_ty(expr.args[i]))) {
+            saved_err_c = self.infer_err_params
+            self.infer_err_params = []
+            for b in cdef.param_bounds {
+              if b.iface.name == "Error" && b.iface.args.size == 0 {
+                self.infer_err_params.push(b.param)
+              }
+            }
+            inferred_c = self.infer_deferred_container_lit(expr.args[i], pat_ty, keys, vals)
+            self.infer_err_params = saved_err_c
+            if inferred_c {
+              pat_ty = subst_ty(pats[i], keys, vals)
+            }
+          }
           if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(expr.args[i]) {
             got = self.check_fn_arg(expr.args[i], want_fn)
           } else {
@@ -10137,6 +10219,10 @@ pub class Checker {
       }
       label.int_val = idx
       return true
+    }
+    if label.binds.size > 0 {
+      fail(label.loc, "cannot bind payload on non-ADT case label")
+      return false
     }
     if disc.is_enum() {
       if label.kind != lb_member {

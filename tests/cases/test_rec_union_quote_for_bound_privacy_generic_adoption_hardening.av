@@ -1,0 +1,303 @@
+// Regression tests covering nilable recursive union overload termination,
+// multi-branch recursive pub type alias visibility traversal, quote-nested
+// continue inside for loops, cross-module generic interface bound privacy and
+// instantiation cache isolation, Test.run_golden environment variable
+// stripping, non-ADT case label payload binding rejection, generic struct and
+// constructor overload/concrete-param matching, early generic argument
+// overload disambiguation, generic target adoption with dependent and
+// cross-module defaults, reversed-order cross-lambda generic inference,
+// trailing overloaded function reference disambiguation after untyped lambdas,
+// and deferred non-empty container literal inference and nested Set coercion.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Nilable recursive unions in overloaded calls terminate cleanly without
+  // stack overflow.
+  t.test("nilable-recursive-union-overload-termination", () {
+    p = "${dir}/nilable_rec_union_overload.av"
+    _ = fs.write(p, "type Chain = Array(Chain)?\ntype HChain = Hash(String, HChain)?\n\nfn f(x: Chain): Int {\n  if xs = x {\n    xs.size\n  } else {\n    0\n  }\n}\n\nfn f(x: Chain, y: Int = 0): Int {\n  if xs = x {\n    xs.size + y\n  } else {\n    y\n  }\n}\n\nfn g(x: HChain): Int {\n  if h = x {\n    h.size\n  } else {\n    0\n  }\n}\n\nfn g(x: HChain, y: Int = 0): Int {\n  if h = x {\n    h.size + y\n  } else {\n    y\n  }\n}\n\nfn main {\n  cx: Chain = [nil]\n  hx: HChain = [\"a\": nil]\n  a = f(cx)\n  b = f(cx, 2)\n  c = g(hx)\n  d = g(hx, 3)\n  puts(\"\${a}:\${b}:\${c}:\${d}\")\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "nilable_rec_union_overload terminates cleanly without crashing: ${res.stderr}")
+      t.check(res.stderr.contains("ambiguous call to f") && res.stderr.contains("ambiguous call to g"), "nilable recursive union overloads report ambiguity instead of stack overflowing: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check nilable_rec_union_overload.av")
+    }
+    nil
+  })
+
+  // 2. Multi-branch recursive pub type alias in a pub function signature
+  // compiles without exponential visibility-check blowup.
+  t.test("multi-branch-recursive-pub-alias-visibility-speed", () {
+    sub = "${dir}/rec_pub_vis"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub type T = Int | Array(T) | Hash(String, T) | Hash(Int, T) | Hash(Bool, T)\n\npub struct Pub {\n  pub x: Int\n}\n")
+    _ = fs.write("${sub}/main.av", "import m\n\npub fn f(x: m.T | m.Pub): Int {\n  switch x {\n    case p: m.Pub { p.x }\n    else { 0 }\n  }\n}\n\nfn main {\n  puts(f(m.Pub { x: 42 }))\n}\n")
+    if res = process.output(compiler, ["run", "${sub}/main.av"]) {
+      t.check_eq(res.status, 0, "rec_pub_vis compiles and runs quickly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "multi-branch recursive pub type alias compiles and returns expected value")
+    } else _ {
+      t.fail("failed to run rec_pub_vis/main.av")
+    }
+    nil
+  })
+
+  // 3. continue inside quote inside range and collection for loops advances
+  // the loop variable cleanly instead of infinite-looping.
+  t.test("quote-continue-inside-for-loops", () {
+    p = "${dir}/quote_continue_for.av"
+    _ = fs.write(p, "fn main {\n  rsum = 0\n  for i in 0..5 {\n    quote {\n      if i == 2 {\n        continue\n      }\n    }\n    rsum += i\n  }\n  csum = 0\n  for x in [1, 2, 3] {\n    quote {\n      if x == 2 {\n        continue\n      }\n    }\n    csum += x\n  }\n  puts(\"\${rsum}:\${csum}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "quote_continue_for compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "8:4", "continue inside quote in range and collection for loops terminates with expected sums")
+    } else _ {
+      t.fail("failed to run quote_continue_for.av")
+    }
+    nil
+  })
+
+  // 4. Cross-module interface bound privacy across type and function
+  // instantiation caches, multi-caller bound_use_seen keying, valid caller
+  // private opt-in in generic return signatures, and self-referential bounded
+  // generic classes.
+  t.test("bound-privacy-across-modules-and-inst-caches", () {
+    // 4a-1: Uncached external instantiation of m1.Box(m1.Secret) using m1's
+    // private Secret: Ranked opt-in must be rejected.
+    sub_uncached = "${dir}/bound_priv_uncached"
+    _ = fs.make_dir(sub_uncached)
+    _ = fs.write("${sub_uncached}/m1.av", "pub interface Ranked {\n  fn rank: Int\n}\n\npub struct Secret {\n  pub v: Int\n\n  pub fn rank: Int {\n    self.v\n  }\n}\n\nSecret: Ranked\n\npub struct Box(T: Ranked) {\n  pub item: T\n}\n")
+    _ = fs.write("${sub_uncached}/main.av", "import m1\n\nfn main {\n  b = m1.Box(m1.Secret) { item: m1.Secret { v: 7 } }\n  puts(b.item.v)\n}\n")
+    if res = process.output(compiler, ["check", "${sub_uncached}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "uncached external Box(Secret) using private impl is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Ranked"), "uncached external Box(Secret) reports bound error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check bound_priv_uncached/main.av")
+    }
+
+    // 4a-2: Cached external instantiation of m1.Box(m1.Secret) after m1 itself
+    // instantiated Box(Secret) must still be rejected.
+    sub_cached = "${dir}/bound_priv_cached"
+    _ = fs.make_dir(sub_cached)
+    _ = fs.write("${sub_cached}/m1.av", "pub interface Ranked {\n  fn rank: Int\n}\n\npub struct Secret {\n  pub v: Int\n\n  pub fn rank: Int {\n    self.v\n  }\n}\n\nSecret: Ranked\n\npub struct Box(T: Ranked) {\n  pub item: T\n}\n\npub fn warm: Int {\n  b = Box(Secret) { item: Secret { v: 3 } }\n  b.item.rank()\n}\n")
+    _ = fs.write("${sub_cached}/main.av", "import m1\n\nfn main {\n  _ = m1.warm()\n  b = m1.Box(m1.Secret) { item: m1.Secret { v: 7 } }\n  puts(b.item.v)\n}\n")
+    if res = process.output(compiler, ["check", "${sub_cached}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "cached external Box(Secret) using private impl is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Ranked"), "cached external Box(Secret) reports bound error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check bound_priv_cached/main.av")
+    }
+
+    // 4b-1: External call to unbounded generic fn pkg.wrapper(s) after
+    // secret.warm() populated fn_inst_cache must be rejected.
+    sub_fn_cache = "${dir}/bound_priv_fn_cache"
+    _ = fs.make_dir(sub_fn_cache)
+    _ = fs.write("${sub_fn_cache}/pkg.av", "pub interface Show {\n  fn show_it: String\n}\n\npub fn bounded(x: T: Show): String {\n  x.show_it()\n}\n\npub fn wrapper(x: T): String {\n  bounded(x)\n}\n")
+    _ = fs.write("${sub_fn_cache}/secret.av", "import pkg\n\npub struct Secret {\n  pub v: Int\n\n  pub fn show_it: String {\n    \"secret:\${self.v}\"\n  }\n}\n\nSecret: pkg.Show\n\npub fn warm: String {\n  pkg.wrapper(Secret { v: 1 })\n}\n")
+    _ = fs.write("${sub_fn_cache}/main.av", "import pkg\nimport secret\n\nfn main {\n  _ = secret.warm()\n  s = secret.Secret { v: 2 }\n  puts(pkg.wrapper(s))\n}\n")
+    if res = process.output(compiler, ["check", "${sub_fn_cache}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "external pkg.wrapper(s) after secret.warm() is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Show"), "external pkg.wrapper(s) reports Show bound error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check bound_priv_fn_cache/main.av")
+    }
+
+    // 4b-2: External call to unbounded generic method pkg.Box.new().wrap(s)
+    // after secret.warm() populated method_inst_cache must be rejected.
+    sub_m_cache = "${dir}/bound_priv_method_cache"
+    _ = fs.make_dir(sub_m_cache)
+    _ = fs.write("${sub_m_cache}/pkg.av", "pub interface Show {\n  fn show_it: String\n}\n\npub fn bounded(x: T: Show): String {\n  x.show_it()\n}\n\npub class Box {\n  fn initialize {}\n\n  pub fn wrap(x: T): String {\n    bounded(x)\n  }\n}\n")
+    _ = fs.write("${sub_m_cache}/secret.av", "import pkg\n\npub struct Secret {\n  pub v: Int\n\n  pub fn show_it: String {\n    \"secret:\${self.v}\"\n  }\n}\n\nSecret: pkg.Show\n\npub fn warm: String {\n  pkg.Box.new().wrap(Secret { v: 1 })\n}\n")
+    _ = fs.write("${sub_m_cache}/main.av", "import pkg\nimport secret\n\nfn main {\n  _ = secret.warm()\n  s = secret.Secret { v: 2 }\n  puts(pkg.Box.new().wrap(s))\n}\n")
+    if res = process.output(compiler, ["check", "${sub_m_cache}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "external pkg.Box.new().wrap(s) after secret.warm() is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Show"), "external pkg.Box.new().wrap(s) reports Show bound error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check bound_priv_method_cache/main.av")
+    }
+
+    // 4c: Two caller modules mod_a (with private Item: Iface) and mod_b
+    // (without Item: Iface) both calling pkg.f(x: T) which instantiates
+    // Box(T: Iface): mod_a succeeds while mod_b is rejected.
+    sub_two_callers = "${dir}/bound_priv_two_callers"
+    _ = fs.make_dir(sub_two_callers)
+    _ = fs.write("${sub_two_callers}/pkg.av", "pub interface Iface {\n  fn tag: Int\n}\n\npub struct Item {\n  pub n: Int\n\n  pub fn tag: Int {\n    self.n + 10\n  }\n}\n\npub struct Box(T: Iface) {\n  pub v: T\n}\n\npub fn f(x: T): Int {\n  b = Box(T) { v: x }\n  b.v.tag()\n}\n")
+    _ = fs.write("${sub_two_callers}/mod_a.av", "import pkg\n\npkg.Item: pkg.Iface\n\npub fn run_a: Int {\n  pkg.f(pkg.Item { n: 5 })\n}\n")
+    _ = fs.write("${sub_two_callers}/mod_b.av", "import pkg\n\npub fn run_b: Int {\n  pkg.f(pkg.Item { n: 5 })\n}\n")
+    _ = fs.write("${sub_two_callers}/main_ok.av", "import mod_a\n\nfn main {\n  puts(mod_a.run_a())\n}\n")
+    _ = fs.write("${sub_two_callers}/main_bad.av", "import mod_a\nimport mod_b\n\nfn main {\n  puts(mod_a.run_a() + mod_b.run_b())\n}\n")
+    if res_ok = process.output(compiler, ["run", "${sub_two_callers}/main_ok.av"]) {
+      t.check_eq(res_ok.status, 0, "mod_a with private Item: Iface compiles and runs: ${res_ok.stderr}")
+      t.check_eq(res_ok.stdout.strip(), "15", "mod_a returns expected value")
+    } else _ {
+      t.fail("failed to run bound_priv_two_callers/main_ok.av")
+    }
+    if res_bad = process.output(compiler, ["check", "${sub_two_callers}/main_bad.av"]) {
+      t.check(res_bad.status > 0 && res_bad.status < 128, "mod_b without Item: Iface is rejected even when mod_a has it: ${res_bad.stderr}")
+      t.check(res_bad.stderr.contains("does not implement") && res_bad.stderr.contains("Iface"), "mod_b reports Iface bound error: ${res_bad.stderr}")
+    } else _ {
+      t.fail("failed to check bound_priv_two_callers/main_bad.av")
+    }
+
+    // 4d & 4e: Valid cross-module generic fn returning Box(T: Iface) when
+    // caller has a private Item: Iface opt-in, and self-referential field
+    // inside bounded generic class instantiated with a private impl.
+    sub_valid = "${dir}/bound_priv_valid_patterns"
+    _ = fs.make_dir(sub_valid)
+    _ = fs.write("${sub_valid}/pkg.av", "pub interface Iface {\n  fn tag: Int\n}\n\npub struct Item {\n  pub n: Int\n\n  pub fn tag: Int {\n    self.n * 3\n  }\n}\n\npub struct Box(T: Iface) {\n  pub v: T\n}\n\npub fn make_box(x: T): Box(T) {\n  Box(T) { v: x }\n}\n\npub class Node(T: Iface) {\n  pub val: T\n  pub next: Node(T)? = nil\n\n  fn initialize(self.val) {}\n}\n")
+    _ = fs.write("${sub_valid}/main.av", "import pkg\n\npkg.Item: pkg.Iface\n\nfn main {\n  b = pkg.make_box(pkg.Item { n: 7 })\n  n1 = pkg.Node(pkg.Item).new(pkg.Item { n: 4 })\n  n2 = pkg.Node(pkg.Item).new(pkg.Item { n: 9 })\n  n1.next = n2\n  nxt = if nn = n1.next { nn.val.tag() } else { 0 }\n  puts(\"\${b.v.tag()}:\${n1.val.tag()}:\${nxt}\")\n}\n")
+    if res_v = process.output(compiler, ["run", "${sub_valid}/main.av"]) {
+      t.check_eq(res_v.status, 0, "cross-module generic return Box(T) and self-referential Node(T) with private impl succeed: ${res_v.stderr}")
+      t.check_eq(res_v.stdout.strip(), "21:12:27", "valid private-impl generic return and self-referential bounded class produce expected output")
+    } else _ {
+      t.fail("failed to run bound_priv_valid_patterns/main.av")
+    }
+    nil
+  })
+
+  // 5. Test.run_golden strips AVANT_MUTATE_*, AVANT_JUNIT_FRAGMENT, and
+  // AVANT_TEST_* from its compiler subprocess so no leaked mutate map is written.
+  t.test("run-golden-strips-runner-env-vars", () {
+    golden_prog = "${dir}/golden_target.av"
+    _ = fs.write(golden_prog, "fn main {\n  puts(\"hello\")\n}\n")
+    golden_want = "${dir}/golden_target.out"
+    _ = fs.write(golden_want, "hello\n")
+    sub_test = "${dir}/sub_golden_env_test.av"
+    _ = fs.write(sub_test, "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.run_golden(\"${golden_prog}\", \"${golden_want}\")\n  t.finish()\n}\n")
+    sub_bin = "${dir}/sub_golden_env_test.bin"
+    leaked_map = "${dir}/leaked_map.txt"
+    bad_xml = "${dir}/bad.xml"
+    if comp = process.output(compiler, ["compile", sub_test, sub_bin]) {
+      t.check_eq(comp.status, 0, "compile sub_golden_env_test succeeds: ${comp.stderr}")
+      if res = process.output("/usr/bin/env", ["AVANT_COMPILER=${compiler}", "AVANT_MUTATE_MAP=${leaked_map}", "AVANT_MUTATE_FILTER=golden", "AVANT_MUTANT_ID=1", "AVANT_JUNIT_FRAGMENT=${bad_xml}", sub_bin]) {
+        t.check_eq(res.status, 0, "sub_golden_env_test succeeds with runner env vars set: stdout=${res.stdout} stderr=${res.stderr}")
+        t.check(res.stdout.contains("1 passed"), "sub_golden_env_test actually executed run_golden: ${res.stdout}")
+        t.check(!fs.exists(leaked_map), "run_golden strips AVANT_MUTATE_MAP and does not create leaked_map.txt")
+      } else _ {
+        t.fail("failed to run sub_golden_env_test.bin")
+      }
+    } else _ {
+      t.fail("failed to compile sub_golden_env_test.av")
+    }
+    nil
+  })
+
+  // 6. Payload bindings on non-ADT case labels (plain enum, int const, bool
+  // const, and int range bounds) are rejected with a clear diagnostic.
+  t.test("non-adt-case-label-payload-binding-rejected", () {
+    bad_cases = [
+      "enum Color {\n  red\n  blue\n}\n\nfn main {\n  c = Color.red\n  switch c {\n    case red(x) { puts(x) }\n    case blue { puts(\"b\") }\n  }\n}\n",
+      "const k = 1\n\nfn main {\n  n = 1\n  switch n {\n    case k(x) { puts(x) }\n    else { puts(\"o\") }\n  }\n}\n",
+      "const b = true\n\nfn main {\n  v = true\n  switch v {\n    case b(x) { puts(x) }\n    else { puts(\"o\") }\n  }\n}\n",
+      "const lo = 1\nconst hi = 5\n\nfn main {\n  n = 3\n  switch n {\n    case lo..hi(y) { puts(y) }\n    else { puts(\"o\") }\n  }\n}\n"
+    ]
+    for i, src in bad_cases {
+      p_bad = "${dir}/non_adt_bind_${i}.av"
+      _ = fs.write(p_bad, src)
+      if res = process.output(compiler, ["check", p_bad]) {
+        t.check(res.status > 0 && res.status < 128, "non-ADT case payload binding ${i} rejected: ${res.stderr}")
+        t.check(res.stderr.contains("cannot bind payload on non-ADT case label"), "non-ADT case payload binding ${i} reports expected diagnostic: ${res.stderr}")
+      } else _ {
+        t.fail("failed to check non_adt_bind_${i}.av")
+      }
+    }
+    nil
+  })
+
+  // 7. Top-level generic struct literals and constructor calls match
+  // overloaded functions, overloaded methods, type methods, and concrete
+  // parameters of generic functions.
+  t.test("generic-struct-and-new-top-level-overload-and-concrete-param", () {
+    p = "${dir}/generic_lit_overloads.av"
+    _ = fs.write(p, "struct Box(T) {\n  v: T\n}\n\nclass CBox(T) {\n  v: T\n\n  fn initialize(self.v) {}\n}\n\nfn ov_b(b: Box(Int32)): Int {\n  b.v.to_i() + 1\n}\n\nfn ov_b(b: Box(String)): Int {\n  b.v.size\n}\n\nfn ov_cb(b: CBox(Int32)): Int {\n  b.v.to_i() + 2\n}\n\nfn ov_cb(b: CBox(String)): Int {\n  b.v.size\n}\n\nstruct Hub {\n  fn m_b(b: Box(Int32)): Int {\n    b.v.to_i() + 3\n  }\n\n  fn m_b(b: Box(String)): Int {\n    b.v.size\n  }\n\n  fn m_cb(b: CBox(Int32)): Int {\n    b.v.to_i() + 4\n  }\n\n  fn m_cb(b: CBox(String)): Int {\n    b.v.size\n  }\n\n  fn self.t_b(b: Box(Int32)): Int {\n    b.v.to_i() + 5\n  }\n\n  fn self.t_b(b: Box(String)): Int {\n    b.v.size\n  }\n\n  fn self.t_cb(b: CBox(Int32)): Int {\n    b.v.to_i() + 6\n  }\n\n  fn self.t_cb(b: CBox(String)): Int {\n    b.v.size\n  }\n}\n\nfn tag(x: T, b: Box(Int32)): String {\n  \"\${x}:\${b.v.to_i()}\"\n}\n\nfn tag_c(x: T, b: CBox(Int32)): String {\n  \"\${x}:\${b.v.to_i()}\"\n}\n\nfn main {\n  h = Hub {}\n  r1 = ov_b(Box { v: 7 })\n  r2 = ov_cb(CBox.new(9))\n  r3 = h.m_b(Box { v: 7 })\n  r4 = h.m_cb(CBox.new(9))\n  r5 = Hub.t_b(Box { v: 7 })\n  r6 = Hub.t_cb(CBox.new(9))\n  r7 = tag(\"ok\", Box { v: 5 })\n  r8 = tag_c(\"hi\", CBox.new(6))\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}:\${r8}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic_lit_overloads compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "8:11:10:13:12:15:ok:5:hi:6", "top-level generic struct and CBox.new match overloaded fns, methods, type methods, and concrete generic params")
+    } else _ {
+      t.fail("failed to run generic_lit_overloads.av")
+    }
+    nil
+  })
+
+  // 8. Non-literal and negative arguments in Box { v: ... } / CBox.new(...)
+  // do not falsely collide with Box(Float64) / Box(UInt64) overloads and
+  // cleanly select the generic Box(T) overload.
+  t.test("generic-lit-early-arg-fits-no-false-overload-collision", () {
+    p = "${dir}/generic_lit_early_fits.av"
+    _ = fs.write(p, "struct Box(T) {\n  v: T\n}\n\nclass CBox(T) {\n  v: T\n\n  fn initialize(self.v) {}\n}\n\nfn apply(b: Box(T), f: fn(T): T): T {\n  f(b.v)\n}\n\nfn apply(b: Box(Float64), f: fn(Float64): Float64): Float64 {\n  f(b.v) + 100.0\n}\n\nfn apply(b: Box(UInt64), f: fn(UInt64): UInt64): UInt64 {\n  f(b.v) + 100u64\n}\n\nfn apply_u(b: Box(T), f: fn(T): T): T {\n  f(b.v)\n}\n\nfn apply_u(b: Box(UInt64), f: fn(UInt64): UInt64): UInt64 {\n  f(b.v) + 100u64\n}\n\nfn apply_c(b: CBox(T), f: fn(T): T): T {\n  f(b.v)\n}\n\nfn apply_c(b: CBox(Float64), f: fn(Float64): Float64): Float64 {\n  f(b.v) + 100.0\n}\n\nfn apply_c(b: CBox(UInt64), f: fn(UInt64): UInt64): UInt64 {\n  f(b.v) + 100u64\n}\n\nfn apply_cu(b: CBox(T), f: fn(T): T): T {\n  f(b.v)\n}\n\nfn apply_cu(b: CBox(UInt64), f: fn(UInt64): UInt64): UInt64 {\n  f(b.v) + 100u64\n}\n\nfn main {\n  x = 10\n  a = apply(Box { v: x }, (n) { n + 1 })\n  b = apply_u(Box { v: -1 }, (n) { n + 5 })\n  c = apply_c(CBox.new(x), (n) { n + 2 })\n  d = apply_cu(CBox.new(-2), (n) { n + 5 })\n  puts(\"\${a}:\${b}:\${c}:\${d}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic_lit_early_fits compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11:4:12:3", "non-literal and negative Box/CBox args cleanly select generic Box(T) without colliding with Float64/UInt64 overloads")
+    } else _ {
+      t.fail("failed to run generic_lit_early_fits.av")
+    }
+    nil
+  })
+
+  // 9. Generic target adoption works cleanly when a constructor has a
+  // dependent default or a struct has a cross-module private default helper.
+  t.test("generic-target-adoption-with-dependent-and-cross-module-defaults", () {
+    sub = "${dir}/generic_target_defaults"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m1.av", "fn default_tag: Int {\n  40\n}\n\npub struct SBox(T) {\n  pub v: T\n  pub tag: Int = default_tag()\n}\n")
+    _ = fs.write("${sub}/main.av", "import m1\n\nclass Box(T) {\n  v: T\n  ok: Bool\n\n  fn initialize(self.v, self.ok = (v == 1)) {}\n}\n\nfn take_c(b: Box(Int32)): Int {\n  if b.ok {\n    b.v.to_i() + 10\n  } else {\n    b.v.to_i()\n  }\n}\n\nfn take_c(b: String): Int {\n  b.size\n}\n\nfn take_s(b: m1.SBox(Int32)): Int {\n  b.v.to_i() + b.tag\n}\n\nfn take_s(b: m1.SBox(String)): Int {\n  b.v.size\n}\n\nfn main {\n  r1 = take_c(Box.new(1))\n  r2 = take_c(Box.new(2))\n  r3 = take_s(m1.SBox { v: 2 })\n  b1: Box(Int32) = Box.new(1)\n  s1: m1.SBox(Int32) = m1.SBox { v: 2 }\n  puts(\"\${r1}:\${r2}:\${r3}:\${b1.ok}:\${s1.tag}\")\n}\n")
+    if res = process.output(compiler, ["run", "${sub}/main.av"]) {
+      t.check_eq(res.status, 0, "generic_target_defaults compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11:2:42:true:40", "generic target adoption handles dependent constructor defaults and cross-module private struct defaults")
+    } else _ {
+      t.fail("failed to run generic_target_defaults/main.av")
+    }
+    nil
+  })
+
+  // 10. Fixed-point cross-lambda generic inference resolves reversed-order
+  // lambdas in both free functions and methods.
+  t.test("reversed-order-cross-lambda-generic-inference", () {
+    p = "${dir}/reversed_cross_lambda.av"
+    _ = fs.write(p, "fn rev_chain(f: fn(T): U, g: fn(): T): U {\n  f(g())\n}\n\nstruct Builder {\n  fn rev_pipe(f: fn(T): U, g: fn(): T): U {\n    f(g())\n  }\n}\n\nfn main {\n  b = Builder {}\n  r1 = rev_chain((x) { x + 5 }, () { 37 })\n  r2 = b.rev_pipe((x) { x + 5 }, () { 37 })\n  puts(\"\${r1}:\${r2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "reversed_cross_lambda compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:42", "reversed-order cross-lambda inference succeeds for functions and methods")
+    } else _ {
+      t.fail("failed to run reversed_cross_lambda.av")
+    }
+    nil
+  })
+
+  // 11. Trailing overloaded function reference is disambiguated by an earlier
+  // untyped lambda in method calls, generic struct literals, and generic
+  // constructor calls.
+  t.test("trailing-overloaded-fn-ref-disambiguated-by-earlier-lambda", () {
+    p = "${dir}/trailing_overloaded_fn_ref.av"
+    _ = fs.write(p, "fn g(x: Int): Int {\n  x * 2\n}\n\nfn g(x: String): String {\n  \"\${x}!\"\n}\n\nstruct B {\n  v: Int\n\n  fn pipe(f: fn(Int): T, h: fn(T): T): T {\n    h(f(self.v))\n  }\n}\n\nstruct Pipe(T) {\n  v: Int\n  f: fn(Int): T\n  h: fn(T): T\n}\n\nclass CPipe(T) {\n  v: Int\n  f: fn(Int): T\n  h: fn(T): T\n\n  fn initialize(self.v, self.f, self.h) {}\n}\n\nfn main {\n  b = B { v: 1 }\n  r1 = b.pipe((n) { n + 1 }, g)\n  p1 = Pipe { v: 1, f: (x) { x + 1 }, h: g }\n  c1 = CPipe.new(1, (x) { x + 1 }, g)\n  r2 = p1.h(p1.f(p1.v))\n  r3 = c1.h(c1.f(c1.v))\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "trailing_overloaded_fn_ref compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "4:4:4", "trailing overloaded fn ref is disambiguated by earlier untyped lambda across method, struct, and class new")
+    } else _ {
+      t.fail("failed to run trailing_overloaded_fn_ref.av")
+    }
+    nil
+  })
+
+  // 12. Deferred non-empty container literals in generic structs, generic
+  // constructors, generic functions with trailing lambdas, and nested
+  // heterogeneous Set coercion.
+  t.test("deferred-non-empty-container-literals-and-nested-set-coercion", () {
+    p = "${dir}/deferred_containers_and_set.av"
+    _ = fs.write(p, "struct Box(T) {\n  xs: Array(T)\n}\n\nclass Wrap(T) {\n  xs: Array(T)\n\n  fn initialize(self.xs) {}\n}\n\nfn map_opt(xs: Array(T?), f: fn(T): T): Array(T?) {\n  out: Array(T?) = []\n  for x in xs {\n    if v = x {\n      out.push(f(v))\n    } else {\n      out.push(nil)\n    }\n  }\n  out\n}\n\nfn take(xs: Array(Array(Set(Int) | String))): Int {\n  inner = xs[0]\n  a = switch inner[0] {\n    case s: Set(Int) { s.size }\n    case String { -1 }\n  }\n  b = switch inner[1] {\n    case Set(Int) { -1 }\n    case st: String { st.size }\n  }\n  a * 10 + b\n}\n\nfn main {\n  b = Box { xs: [1, \"abc\"] }\n  w = Wrap.new([1, nil])\n  m = map_opt([1, nil], (x) { x + 1 })\n  t_res = take([[[1, 2, 2], \"abc\"]])\n  m0 = m[0] ?? -1\n  m1_nil = m[1].is_nil()\n  puts(\"\${b.xs.size}:\${w.xs.size}:\${m0}:\${m1_nil}:\${t_res}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "deferred_containers_and_set compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:2:2:true:23", "deferred non-empty container literals and nested heterogeneous Set coercion work cleanly")
+    } else _ {
+      t.fail("failed to run deferred_containers_and_set.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

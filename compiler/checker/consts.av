@@ -749,6 +749,10 @@ pub fn (checker_self: Checker) fold_u64(e: Expr, op: Int, a: UInt64, b: UInt64):
 // constant, which stands for its value as written, so it takes the
 // switch value's type and must fit in it.
 pub fn (checker_self: Checker) check_const_label(label: CaseLabel, disc: Ty): Bool {
+  if label.binds.size > 0 {
+    checker_self.fail(label.loc, "cannot bind payload on non-ADT case label")
+    return false
+  }
   ne = Expr.new(ex_name, label.loc)
   ne.ident = label.text
   if label.qual.size > 0 {
