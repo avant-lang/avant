@@ -224,6 +224,21 @@ pub fn (lw: MirLower) block_value_scoped(bl: Block, cont: Int, exit: Int): MOper
     return b.c_bool(false)
   }
   last = bl.body[bl.body.size - 1]
+  if last.kind == st_if && last.tail_value {
+    dest = b.temp(mt_bool)
+    lw.lw_heads.push(cont)
+    lw.lw_exits.push(exit)
+    lw.cov_stmt(last)
+    lw.lower_if_general(last, 1, dest, ty_bool())
+    lw.lw_heads.pop()
+    lw.lw_exits.pop()
+    if lw.failed() || !lw.open_now() {
+      lw.scope_end(mark)
+      return b.c_bool(false)
+    }
+    lw.scope_end(mark)
+    return b.copy_local(dest)
+  }
   stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
   if !stmt_tail {
     if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
@@ -353,57 +368,79 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
   }
   if lw.open_now() {
     last = bl.body[bl.body.size - 1]
-    stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
-    if !stmt_tail {
-      if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
-        stmt_tail = true
-      }
-    }
-    if stmt_tail {
-      lw.block_head([last], step, exit)
+    if last.kind == st_if && last.tail_value && !want.is_void() {
+      dest = b.temp(et)
+      lw.lw_heads.push(step)
+      lw.lw_exits.push(exit)
+      lw.cov_stmt(last)
+      lw.lower_if_general(last, 1, dest, want)
+      lw.lw_heads.pop()
+      lw.lw_exits.pop()
       if lw.failed() {
         lw.lw_cl.box_ready = ready
         return zero
       }
       if lw.open_now() {
-        if want.is_union() && want.includes_void() {
-          v = lw.coerce(b.c_i32(0), ty_void(), want, last.loc)
-          if lw.failed() {
-            lw.lw_cl.box_ready = ready
-            return zero
+        lw.at(last.loc)
+        p = b.index(b.deref(b.pl(d)), b.copy_local(i))
+        if rc {
+          b.barrier(d)
+        }
+        b.assign(p, b.rv_use(b.copy_local(dest)))
+      }
+    } else {
+      stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
+      if !stmt_tail {
+        if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {
+          stmt_tail = true
+        }
+      }
+      if stmt_tail {
+        lw.block_head([last], step, exit)
+        if lw.failed() {
+          lw.lw_cl.box_ready = ready
+          return zero
+        }
+        if lw.open_now() {
+          if want.is_union() && want.includes_void() {
+            v = lw.coerce(b.c_i32(0), ty_void(), want, last.loc)
+            if lw.failed() {
+              lw.lw_cl.box_ready = ready
+              return zero
+            }
+            lw.at(last.loc)
+            p = b.index(b.deref(b.pl(d)), b.copy_local(i))
+            if rc {
+              b.barrier(d)
+            }
+            b.assign(p, b.rv_use(v))
+          } else {
+            lw.at(last.loc)
+            b.unreachable()
           }
-          lw.at(last.loc)
+        }
+      } else if x = last.expr, last.kind == st_expr {
+        v = lw.lower_coerced(x, et, want)
+        if lw.failed() {
+          lw.lw_cl.box_ready = ready
+          return zero
+        }
+        if lw.open_now() {
+          lw.at(x.loc)
           p = b.index(b.deref(b.pl(d)), b.copy_local(i))
+          // Behind the buffer's barrier, like any store (lower_array_lit's
+          // comment): the fresh pass removes it where the buffer is still
+          // open.
           if rc {
             b.barrier(d)
           }
           b.assign(p, b.rv_use(v))
-        } else {
-          lw.at(last.loc)
-          b.unreachable()
         }
-      }
-    } else if x = last.expr, last.kind == st_expr {
-      v = lw.lower_coerced(x, et, want)
-      if lw.failed() {
+      } else {
         lw.lw_cl.box_ready = ready
+        lw.refuse(last.loc, "a block that does not end with a value")
         return zero
       }
-      if lw.open_now() {
-        lw.at(x.loc)
-        p = b.index(b.deref(b.pl(d)), b.copy_local(i))
-        // Behind the buffer's barrier, like any store (lower_array_lit's
-        // comment): the fresh pass removes it where the buffer is still
-        // open.
-        if rc {
-          b.barrier(d)
-        }
-        b.assign(p, b.rv_use(v))
-      }
-    } else {
-      lw.lw_cl.box_ready = ready
-      lw.refuse(last.loc, "a block that does not end with a value")
-      return zero
     }
   }
   lw.lw_cl.box_ready = ready
@@ -828,7 +865,21 @@ pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int,
     lw.lam_head(stmts_but_last(bl.body), cont, exit)
     if !lw.failed() && lw.open_now() {
       last = bl.body[bl.body.size - 1]
-      if x = last.expr, last.kind == st_expr && slot >= 0 {
+      if last.kind == st_if && last.tail_value && slot >= 0 {
+        if cont >= 0 {
+          lw.lw_heads.push(cont)
+          lw.lw_exits.push(exit)
+        }
+        lw.cov_stmt(last)
+        lw.lower_if_general(last, 1, slot, want)
+        if cont >= 0 {
+          lw.lw_heads.pop()
+          lw.lw_exits.pop()
+        }
+        if !lw.failed() && lw.open_now() {
+          assigned = true
+        }
+      } else if x = last.expr, last.kind == st_expr && slot >= 0 {
         if xt = x.ty, xt.is_void() && x.kind == ex_switch {
           lw.lam_head([last], cont, exit)
           if !lw.failed() && lw.open_now() && !(want.is_union() && want.includes_void()) {
@@ -920,6 +971,21 @@ pub fn (lw: MirLower) verb_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int
     return b.c_i32(0)
   }
   last = bl.body[bl.body.size - 1]
+  if last.kind == st_if && last.tail_value && !want.is_void() {
+    dest = b.temp(mty)
+    lw.lw_heads.push(cont)
+    lw.lw_exits.push(exit)
+    lw.cov_stmt(last)
+    lw.lower_if_general(last, 1, dest, want)
+    lw.lw_heads.pop()
+    lw.lw_exits.pop()
+    if lw.failed() || !lw.open_now() {
+      lw.scope_end(mark)
+      return b.c_i32(0)
+    }
+    lw.scope_end(mark)
+    return b.copy_local(dest)
+  }
   stmt_tail = last.kind == st_hold || last.kind == st_pin || last.kind == st_if
   if !stmt_tail {
     if x = last.expr, xt = x.ty, last.kind == st_expr && xt.is_void() && x.kind == ex_switch {

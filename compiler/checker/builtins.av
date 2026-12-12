@@ -551,6 +551,10 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
         checker_self.fail(b.loc, "sort takes a lambda of two parameters: xs.sort (a, b) { ... }")
         return checker_self.t_void()
       }
+      if b.params[0] != "_" && b.params[0] == b.params[1] {
+        checker_self.fail(b.loc, "duplicate parameter ${b.params[0]} in sort block")
+        return checker_self.t_void()
+      }
       if e = array.inner {
         saved_for = checker_self.walk.for_names.size
         checker_self.refuse_block_param_outer(b, expr.callee)
@@ -591,6 +595,13 @@ pub fn (checker_self: Checker) check_array_method(expr: Expr, array: Ty): Ty {
     if b = expr.block {
       if b.params.size != 2 {
         checker_self.fail(b.loc, "sorted takes a lambda of two parameters: xs.sorted (a, b) { ... }")
+        if e = array.inner {
+          return ty_array(e)
+        }
+        return ty_array(checker_self.t_int())
+      }
+      if b.params[0] != "_" && b.params[0] == b.params[1] {
+        checker_self.fail(b.loc, "duplicate parameter ${b.params[0]} in sorted block")
         if e = array.inner {
           return ty_array(e)
         }
@@ -1187,6 +1198,10 @@ pub fn (checker_self: Checker) check_hash_method(expr: Expr, hash: Ty): Ty {
       }
       if b.params.size != 2 {
         checker_self.fail(b.loc, "each takes a lambda of two parameters: h.each (k, v) { ... }")
+        return checker_self.t_void()
+      }
+      if b.params[0] != "_" && b.params[0] == b.params[1] {
+        checker_self.fail(b.loc, "duplicate parameter ${b.params[0]} in each block")
         return checker_self.t_void()
       }
       if k = hash.key, v = hash.val {

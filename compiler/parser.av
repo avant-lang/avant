@@ -2783,6 +2783,16 @@ pub class Parser {
     if names.size < 2 || names.size > 8 {
       fail(loc, "tuple destructuring requires between 2 and 8 names, got ${names.size}")
     }
+    for i, tok in names {
+      if tok.value != "_" {
+        for j in 0..i {
+          if names[j].value == tok.value {
+            fail(tok.loc, "duplicate binding ${tok.value} in tuple destructuring")
+            break
+          }
+        }
+      }
+    }
     tmp = "__tup${names.size}_${self.tuple_n}"
     tmp_st = Stmt.new(st_assign, loc)
     tmp_st.target = for_name_expr(loc, tmp)
@@ -2831,6 +2841,16 @@ pub class Parser {
       self.skip_newlines()
       if tuple_binders.size < 2 || tuple_binders.size > 8 {
         fail(loc, "for tuple destructuring requires between 2 and 8 names, got ${tuple_binders.size}")
+      }
+      for i, tok in tuple_binders {
+        if tok.value != "_" {
+          for j in 0..i {
+            if tuple_binders[j].value == tok.value {
+              fail(tok.loc, "duplicate binding ${tok.value} in for tuple destructuring")
+              break
+            }
+          }
+        }
       }
       self.tuple_n += 1
       var_tok = Token.new(tk_ident, loc, "__tup${tuple_binders.size}_for_${self.tuple_n}")

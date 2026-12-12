@@ -304,15 +304,229 @@ pub fn (checker_self: Checker) err_params_from_bounds(bounds: Array(TypeBound)):
   out
 }
 
+// Read-only element type inference for a deferred non-empty container literal
+// (e.g. `[1, "abc"]`, `[[1, 2, 2], "abc"]`, `["a": [1, 2, 2], "b": "abc"]`)
+// used during generic substitution without mutating AST or emitting errors.
+fn (checker_self: Checker) infer_lit_elem_ty(el: Expr): Ty? {
+  if t = el.ty {
+    return t
+  }
+  k = el.kind
+  if k == ex_int {
+    if el.int_suffix == "u64" {
+      return checker_self.t_uint64()
+    }
+    return checker_self.t_int()
+  }
+  if k == ex_float {
+    return checker_self.t_float()
+  }
+  if k == ex_bool {
+    return checker_self.t_bool()
+  }
+  if k == ex_string || k == ex_interp {
+    return checker_self.t_string()
+  }
+  if k == ex_nil {
+    return checker_self.t_nil()
+  }
+  if k == ex_unary {
+    if el.op == tk_bang {
+      return checker_self.t_bool()
+    }
+    if u = el.inner {
+      return checker_self.infer_lit_elem_ty(u)
+    }
+    return nil
+  }
+  if k == ex_name {
+    if t = checker_self.lookup(el.ident) {
+      return t
+    }
+    if ft = checker_self.implicit_field(el.ident) {
+      return ft
+    }
+    return nil
+  }
+  if k == ex_field {
+    if obj = el.object, ot = checker_self.infer_lit_elem_ty(obj) {
+      if ft = ot.field_named(el.ident) {
+        return ft
+      }
+      if el.ident == "size" && (ot.is_string() || ot.is_array() || ot.is_hash() || ot.is_buf() || ot.is_bytes()) {
+        return checker_self.t_int()
+      }
+    }
+    return nil
+  }
+  if k == ex_struct {
+    if el.ident.size > 0 {
+      if st = checker_self.resolver.get_named_for(checker_self.current_module, el.ident), !st.template {
+        return st
+      }
+    }
+    return nil
+  }
+  if k == ex_array {
+    if el.elems.size == 0 {
+      return nil
+    }
+    sub_tys: Array(Ty) = []
+    for sub in el.elems {
+      if st = checker_self.infer_lit_elem_ty(sub) {
+        sub_tys.push(st)
+      } else if !((sub.kind == ex_array || sub.kind == ex_hash_lit) && sub.elems.size == 0) {
+        return nil
+      }
+    }
+    if sub_tys.size == 0 {
+      return nil
+    }
+    et = if sub_tys.size == 1 { sub_tys[0] } else { ty_union_build(sub_tys) }
+    res = ty_array(et)
+    res.lit_arr = true
+    return res
+  }
+  if k == ex_hash_lit {
+    if el.elems.size == 0 {
+      return nil
+    }
+    ktys: Array(Ty) = []
+    vtys: Array(Ty) = []
+    hi = 0
+    while hi + 1 < el.elems.size {
+      ke = el.elems[hi]
+      if kt = checker_self.infer_lit_elem_ty(ke) {
+        ktys.push(kt)
+      } else if !((ke.kind == ex_array || ke.kind == ex_hash_lit) && ke.elems.size == 0) {
+        return nil
+      }
+      ve = el.elems[hi + 1]
+      if vt = checker_self.infer_lit_elem_ty(ve) {
+        vtys.push(vt)
+      } else if !((ve.kind == ex_array || ve.kind == ex_hash_lit) && ve.elems.size == 0) {
+        return nil
+      }
+      hi += 2
+    }
+    if ktys.size == 0 || vtys.size == 0 {
+      return nil
+    }
+    kt = if ktys.size == 1 { ktys[0] } else { ty_union_build(ktys) }
+    vt = if vtys.size == 1 { vtys[0] } else { ty_union_build(vtys) }
+    res = ty_hash(kt, vt)
+    res.lit_arr = true
+    return res
+  }
+  nil
+}
+
+// Extract generic type variables from a deferred non-empty container literal
+// meeting a container parameter pattern whose element/value type is a union
+// or nested container (e.g. `Array(T | String)`, `Array(Set(T) | String)`,
+// `Hash(String, Set(T) | String)`).
+fn (checker_self: Checker) infer_deferred_container_lit(arg: Expr, pat: Ty, keys: Array(String), vals: Array(Ty)): Bool {
+  if arg.elems.size == 0 {
+    return false
+  }
+  if arg.kind == ex_array {
+    pt = checker_self.unwrap_container_target(pat, false)
+    pe_opt: Ty? = nil
+    if pt.is_array() {
+      pe_opt = pt.inner
+    } else if pt.is_set() {
+      pe_opt = pt.key
+    }
+    pe = pe_opt ?? return false
+    elem_tys: Array(Ty) = []
+    for el in arg.elems {
+      if et = checker_self.infer_lit_elem_ty(el) {
+        if et.lit_arr {
+          et = checker_self.coerce_lit_arr_for_pat(et, pe)
+        }
+        elem_tys.push(et)
+      } else if !((el.kind == ex_array || el.kind == ex_hash_lit) && el.elems.size == 0) {
+        return false
+      }
+    }
+    if elem_tys.size == 0 {
+      return false
+    }
+    actual_elem = if elem_tys.size == 1 { elem_tys[0] } else { ty_union_build(elem_tys) }
+    mark = keys.size
+    ok = if pe.is_union() { checker_self.unify_union(pe, actual_elem, keys, vals) == 1 } else { checker_self.unify_ty(pe, actual_elem, keys, vals) }
+    if !ok {
+      unify_rollback(keys, vals, mark)
+    }
+    return ok
+  }
+  if arg.kind == ex_hash_lit {
+    pt = checker_self.unwrap_container_target(pat, true)
+    if !pt.is_hash() || pt.is_set() {
+      return false
+    }
+    pk = pt.key ?? return false
+    pv = pt.val ?? return false
+    key_tys: Array(Ty) = []
+    val_tys: Array(Ty) = []
+    hi = 0
+    while hi + 1 < arg.elems.size {
+      ke = arg.elems[hi]
+      if kt = checker_self.infer_lit_elem_ty(ke) {
+        if kt.lit_arr {
+          kt = checker_self.coerce_lit_arr_for_pat(kt, pk)
+        }
+        key_tys.push(kt)
+      } else if !((ke.kind == ex_array || ke.kind == ex_hash_lit) && ke.elems.size == 0) {
+        return false
+      }
+      ve = arg.elems[hi + 1]
+      if vt = checker_self.infer_lit_elem_ty(ve) {
+        if vt.lit_arr {
+          vt = checker_self.coerce_lit_arr_for_pat(vt, pv)
+        }
+        val_tys.push(vt)
+      } else if !((ve.kind == ex_array || ve.kind == ex_hash_lit) && ve.elems.size == 0) {
+        return false
+      }
+      hi += 2
+    }
+    if key_tys.size == 0 || val_tys.size == 0 {
+      return false
+    }
+    actual_key = if key_tys.size == 1 { key_tys[0] } else { ty_union_build(key_tys) }
+    actual_val = if val_tys.size == 1 { val_tys[0] } else { ty_union_build(val_tys) }
+    mark = keys.size
+    kok = if pk.is_union() { checker_self.unify_union(pk, actual_key, keys, vals) == 1 } else { checker_self.unify_ty(pk, actual_key, keys, vals) }
+    if !kok {
+      unify_rollback(keys, vals, mark)
+      return false
+    }
+    pv2 = checker_self.subst_ty(pv, keys, vals)
+    vok = if pv2.is_union() { checker_self.unify_union(pv2, actual_val, keys, vals) == 1 } else { checker_self.unify_ty(pv2, actual_val, keys, vals) }
+    if !vok {
+      unify_rollback(keys, vals, mark)
+      return false
+    }
+    return true
+  }
+  false
+}
+
 pub fn (checker_self: Checker) infer_subst(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?): Array(Ty)? {
+  no_args: Array(Expr) = []
+  checker_self.infer_subst_args(fnn, params, arg_tys, ret, expected, no_args)
+}
+
+pub fn (checker_self: Checker) infer_subst_args(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, args: Array(Expr)): Array(Ty)? {
   saved_err = checker_self.infer_err_params
   checker_self.infer_err_params = checker_self.err_params_from_bounds(fnn.bounds)
-  res = checker_self.infer_subst_body(fnn, params, arg_tys, ret, expected)
+  res = checker_self.infer_subst_body(fnn, params, arg_tys, ret, expected, args)
   checker_self.infer_err_params = saved_err
   res
 }
 
-pub fn (checker_self: Checker) infer_subst_body(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?): Array(Ty)? {
+pub fn (checker_self: Checker) infer_subst_body(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, args: Array(Expr)): Array(Ty)? {
   tparams = fnn.type_params
   keys: Array(String) = []
   vals: Array(Ty) = []
@@ -346,6 +560,14 @@ pub fn (checker_self: Checker) infer_subst_body(fnn: Function, params: Array(Ty)
       }
     }
   }
+  for ei in empty_later {
+    if ei < args.size && args[ei].elems.size > 0 {
+      sp = checker_self.subst_ty(params[ei], keys, vals)
+      if type.ty_has_var(sp) {
+        _ = checker_self.infer_deferred_container_lit(args[ei], sp, keys, vals)
+      }
+    }
+  }
   // A union argument whose split was ambiguous, once the others and the
   // expected result have bound what they can (unify_union).
   for li in later {
@@ -357,7 +579,7 @@ pub fn (checker_self: Checker) infer_subst_body(fnn: Function, params: Array(Ty)
   for ei in empty_later {
     sp = checker_self.subst_ty(params[ei], keys, vals)
     if type.ty_has_var(sp) {
-      checker_self.ctx.infer_note = empty_lit_note(ei, arg_tys[ei])
+      checker_self.ctx.infer_note = empty_lit_note_arg(ei, arg_tys[ei], ei < args.size && args[ei].elems.size > 0)
       return nil
     }
     if !checker_self.empty_fits(arg_tys[ei], sp) {
@@ -377,27 +599,42 @@ pub fn empty_array_note(i: Int): String {
   ": argument ${i + 1} is [], which says nothing of the element type; give it one (xs: Array(Int) = [] before the call)"
 }
 
-// Why a call cannot infer a type parameter from an empty container or
-// enum literal at argument i.
-pub fn empty_lit_note(i: Int, t: Ty): String {
+// Why a call cannot infer a type parameter from an empty container,
+// deferred container literal, or enum literal at argument i.
+pub fn empty_lit_note_arg(i: Int, t: Ty, non_empty: Bool): String {
   if t.is_hash() {
+    if non_empty || t.lit_has_nil || t.count != 0 {
+      return ": argument ${i + 1} is a hash literal whose key or value type cannot be inferred; give it a declared type before the call"
+    }
     return ": argument ${i + 1} is [:], which says nothing of the key and value types; give it one (h: Hash(String, Int) = [:] before the call)"
   }
   if t.is_enum() {
     return ": argument ${i + 1} is ${t.name}, which says nothing of the enum type"
   }
+  if non_empty || t.lit_has_nil || t.count != 0 {
+    return ": argument ${i + 1} is an array literal whose element type cannot be inferred; give it a declared type before the call"
+  }
   empty_array_note(i)
 }
 
+pub fn empty_lit_note(i: Int, t: Ty): String {
+  empty_lit_note_arg(i, t, false)
+}
+
 pub fn (checker_self: Checker) infer_subst_recv(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
+  no_args: Array(Expr) = []
+  checker_self.infer_subst_recv_args(fnn, params, arg_tys, ret, expected, pat, act, no_args)
+}
+
+pub fn (checker_self: Checker) infer_subst_recv_args(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty, args: Array(Expr)): Array(Ty)? {
   saved_err = checker_self.infer_err_params
   checker_self.infer_err_params = checker_self.err_params_from_bounds(fnn.bounds)
-  res = checker_self.infer_subst_recv_body(fnn, params, arg_tys, ret, expected, pat, act)
+  res = checker_self.infer_subst_recv_body(fnn, params, arg_tys, ret, expected, pat, act, args)
   checker_self.infer_err_params = saved_err
   res
 }
 
-pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty): Array(Ty)? {
+pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Array(Ty), arg_tys: Array(Ty), ret: Ty, expected: Ty?, pat: Ty, act: Ty, args: Array(Expr)): Array(Ty)? {
   tparams = fnn.type_params
   checker_self.ctx.infer_note = ""
   keys: Array(String) = []
@@ -449,6 +686,14 @@ pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Arra
       }
     }
   }
+  for ei in empty_later {
+    if ei < args.size && args[ei].elems.size > 0 {
+      sp = checker_self.subst_ty(params[ei], keys, vals)
+      if type.ty_has_var(sp) {
+        _ = checker_self.infer_deferred_container_lit(args[ei], sp, keys, vals)
+      }
+    }
+  }
   // A union argument whose split was ambiguous, once the others and the
   // expected result have bound what they can (unify_union).
   for li in later {
@@ -460,7 +705,7 @@ pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Arra
   for ei in empty_later {
     sp = checker_self.subst_ty(params[ei], keys, vals)
     if type.ty_has_var(sp) {
-      checker_self.ctx.infer_note = empty_lit_note(ei, arg_tys[ei])
+      checker_self.ctx.infer_note = empty_lit_note_arg(ei, arg_tys[ei], ei < args.size && args[ei].elems.size > 0)
       return nil
     }
     if !checker_self.empty_fits(arg_tys[ei], sp) {
@@ -501,12 +746,12 @@ pub fn (checker_self: Checker) container_subst(sig: FuncSig, recv: Ty, arg_tys: 
       none: Array(Ty) = []
       return none
     }
-    return checker_self.infer_subst_recv(sig.node, sig.params, arg_tys, sig.ret, expected, pat, recv)
+    return checker_self.infer_subst_recv_args(sig.node, sig.params, arg_tys, sig.ret, expected, pat, recv, args)
   }
   nil
 }
 
-pub fn (checker_self: Checker) subst_for_method(sig: FuncSig, call_owner: String, arg_tys: Array(Ty), expected: Ty?): Array(Ty)? {
+pub fn (checker_self: Checker) subst_for_method(sig: FuncSig, call_owner: String, arg_tys: Array(Ty), expected: Ty?, args: Array(Expr)): Array(Ty)? {
   if recv = sig.node.receiver, sig.owner != call_owner, act = checker_self.resolver.get_named_for(sig.node.owner_mod, call_owner) {
     checker_self.resolver.set_tparams(sig.node.type_params)
     saved_mod = checker_self.current_module
@@ -515,9 +760,9 @@ pub fn (checker_self: Checker) subst_for_method(sig: FuncSig, call_owner: String
     checker_self.pull_resolve()
     checker_self.current_module = saved_mod
     checker_self.resolver.clear_tparams()
-    return checker_self.infer_subst_recv(sig.node, sig.params, arg_tys, sig.ret, expected, pat, act)
+    return checker_self.infer_subst_recv_args(sig.node, sig.params, arg_tys, sig.ret, expected, pat, act, args)
   }
-  checker_self.infer_subst(sig.node, sig.params, arg_tys, sig.ret, expected)
+  checker_self.infer_subst_args(sig.node, sig.params, arg_tys, sig.ret, expected, args)
 }
 
 // The defaults of the parameters a call leaves out, spliced in as
@@ -1141,8 +1386,12 @@ pub fn (checker_self: Checker) lit_fit_tys(params: Array(Ty), arg_tys: Array(Ty)
         a = params[k]
       }
     }
-    if k < params.size && checker_self.is_empty_array_ty(a) && checker_self.empty_fits(a, params[k]) && !type.ty_has_var(params[k]) {
-      a = params[k]
+    if k < params.size && !type.ty_has_var(params[k]) {
+      if checker_self.is_empty_array_ty(a) && checker_self.empty_fits(a, params[k]) {
+        a = params[k]
+      } else if checker_self.lit_set_fits(a, params[k]) || (k < args.size && checker_self.lit_arr_fits(args[k], a, params[k])) {
+        a = params[k]
+      }
     }
     if k < params.size && a.lit_arr {
       a = checker_self.coerce_lit_arr_for_pat(a, params[k])
@@ -1173,7 +1422,7 @@ pub fn (checker_self: Checker) match_func_args(name: String, arg_tys: Array(Ty),
       if !is_inst && checker_self.fn_candidate(sig.node) && arity_ok(sig.node, arg_tys.size) {
         if sig.node.generic {
           saw_generic = true
-          if subst = checker_self.infer_subst(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), sig.ret, expected) {
+          if subst = checker_self.infer_subst_args(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), sig.ret, expected, args) {
             cands.push(sig)
           }
         } else {
@@ -1241,7 +1490,7 @@ pub fn (checker_self: Checker) match_func_args(name: String, arg_tys: Array(Ty),
   if chosen.node.generic {
     // A generic candidate's substitution was found above with these
     // same arguments.
-    if subst = checker_self.infer_subst(chosen.node, chosen.params, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), chosen.ret, expected) {
+    if subst = checker_self.infer_subst_args(chosen.node, chosen.params, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), chosen.ret, expected, args) {
       return checker_self.instantiate_function(chosen, subst, loc)
     }
     return nil
@@ -1316,7 +1565,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
               }
             } else if sig.node.generic {
               saw_generic = true
-              if subst = checker_self.infer_subst(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), sig.ret, expected) {
+              if subst = checker_self.infer_subst_args(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), sig.ret, expected, args) {
                 cands.push(sig)
               }
             } else {
@@ -1348,7 +1597,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
           }
           if !is_inst {
             saw_generic = true
-            if subst = checker_self.subst_for_method(sig, owner, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), expected) {
+            if subst = checker_self.subst_for_method(sig, owner, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), expected, args) {
               cands.push(sig)
             }
           }
@@ -1442,7 +1691,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
   if chosen.node.generic {
     // Found above with these same arguments (infer_subst or
     // subst_for_method, which is the same call).
-    if subst = checker_self.subst_for_method(chosen, owner, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), expected) {
+    if subst = checker_self.subst_for_method(chosen, owner, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), expected, args) {
       return checker_self.instantiate_method(chosen, subst, loc)
     }
     return nil
@@ -2034,7 +2283,7 @@ pub fn (checker_self: Checker) absorb_type_method_block(expr: Expr, ty: Ty, owne
   want_n = expr.args.size + 1
   take = false
   for sig in checker_self.methods {
-    if sig.node.type_method && sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, ty, owner, owner_mod) && sig.params.size == want_n {
+    if sig.node.type_method && sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, ty, owner, owner_mod) && arity_ok(sig.node, want_n) && want_n <= sig.params.size {
       last = sig.params[want_n - 1]
       if _ = checker_self.unwrap_fn_ty(last) {
         take = true
@@ -2334,7 +2583,7 @@ pub fn (checker_self: Checker) absorb_method_block(expr: Expr, object: Ty, owner
   want_n = expr.args.size + 1
   take = false
   for sig in checker_self.methods {
-    if !sig.node.type_method && sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, object, owner, owner_mod) && sig.params.size == want_n {
+    if !sig.node.type_method && sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, object, owner, owner_mod) && arity_ok(sig.node, want_n) && want_n <= sig.params.size {
       last = sig.params[want_n - 1]
       if _ = checker_self.unwrap_fn_ty(last) {
         take = true
@@ -2398,6 +2647,33 @@ pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, object: Ty, owner
   false
 }
 
+fn collect_ty_var_names(ty: Ty, out: Array(String)) {
+  if ty.is_var() {
+    if !out.has(ty.name) {
+      out.push(ty.name)
+    }
+    return
+  }
+  if ty.rec {
+    return
+  }
+  if inner = ty.inner {
+    collect_ty_var_names(inner, out)
+  }
+  if key = ty.key {
+    collect_ty_var_names(key, out)
+  }
+  if val = ty.val {
+    collect_ty_var_names(val, out)
+  }
+  for mem in ty.members {
+    collect_ty_var_names(mem, out)
+  }
+  for ty_arg in ty.ty_args {
+    collect_ty_var_names(ty_arg, out)
+  }
+}
+
 pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr)): Bool {
   if !checker_self.method_targets_owner(sig, object, owner, owner_mod) {
     return false
@@ -2429,14 +2705,31 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owne
   if !ok {
     return false
   }
+  will_bind: Array(String) = []
   i = 0
   while i < deferred.size {
     if deferred[i] == 1 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
       if fty = checker_self.unwrap_fn_ty(pty) {
-        if !checker_self.deferred_arg_supplies_types(args[i], fty) {
+        if args[i].kind == ex_lambda {
+          if b = args[i].block {
+            if b.params.size != fty.members.size {
+              return false
+            }
+            for k, mem in fty.members {
+              if checker_self.ty_has_unbound_var(mem, will_bind) {
+                if k >= b.param_types.size || !checker_self.ann_present(b.param_types[k]) {
+                  return false
+                }
+              }
+            }
+          } else {
+            return false
+          }
+        } else if !checker_self.deferred_arg_supplies_types(args[i], fty) {
           return false
         }
+        collect_ty_var_names(fty, will_bind)
       } else {
         return false
       }
@@ -2953,18 +3246,22 @@ pub fn prefer_non_lazy_methods(cands: Array(FuncSig)): Array(FuncSig) {
   cands
 }
 
-// Whether arg_ty matches param_ty without widening element or numeric types,
-// including an array literal adopting a Set of the exact same element type
-// (at top level or nested inside Array/Hash).
+// Whether arg_ty matches param_ty with exact leaf types (no element,
+// nilable, union, or numeric widening), while still allowing an array
+// literal to adopt a Set of the exact same element type (at top level
+// or nested inside Array/Hash).
 pub fn (checker_self: Checker) ty_exact_container_match(arg_ty: Ty, param_ty: Ty): Bool {
-  if ty_assignable(arg_ty, param_ty) {
+  if arg_ty.same_as(param_ty) {
     return true
   }
-  if arg_ty.is_nilable() && !param_ty.includes_nil() {
+  if arg_ty.rec || param_ty.rec {
+    return false
+  }
+  if arg_ty.is_nilable() != param_ty.is_nilable() {
     return false
   }
   at = if arg_ty.is_nilable() { ty_without_nil(arg_ty) } else { arg_ty }
-  pt = checker_self.unwrap_container_target(param_ty, at.is_hash() && !at.is_set())
+  pt = if param_ty.is_nilable() { ty_without_nil(param_ty) } else { param_ty }
   if at.is_array() {
     if pt.is_set() {
       if ae = at.inner, pe = pt.key {
@@ -2985,10 +3282,45 @@ pub fn (checker_self: Checker) ty_exact_container_match(arg_ty: Ty, param_ty: Ty
   false
 }
 
+// Whether arg_ty matches param_ty via assignability without numeric-literal
+// widening, including container recursion and Array -> Set adoption.
+fn (checker_self: Checker) ty_assignable_container_match(arg_ty: Ty, param_ty: Ty): Bool {
+  if ty_assignable(arg_ty, param_ty) {
+    return true
+  }
+  if arg_ty.rec || param_ty.rec {
+    return false
+  }
+  if arg_ty.is_nilable() && !param_ty.includes_nil() {
+    return false
+  }
+  at = if arg_ty.is_nilable() { ty_without_nil(arg_ty) } else { arg_ty }
+  pt = checker_self.unwrap_container_target(param_ty, at.is_hash() && !at.is_set())
+  if at.is_array() {
+    if pt.is_set() {
+      if ae = at.inner, pe = pt.key {
+        return checker_self.ty_assignable_container_match(ae, pe)
+      }
+    }
+    if pt.is_array() {
+      if ae = at.inner, pe = pt.inner {
+        return checker_self.ty_assignable_container_match(ae, pe)
+      }
+    }
+  }
+  if at.is_hash() && !at.is_set() && pt.is_hash() && !pt.is_set() {
+    if ak = at.key, pk = pt.key, av = at.val, pv = pt.val {
+      return checker_self.ty_assignable_container_match(ak, pk) && checker_self.ty_assignable_container_match(av, pv)
+    }
+  }
+  false
+}
+
 // Prefer keeping array literals as Arrays rather than adopting them as Sets
 // (including nested Set inside Array/Hash and generic Set(T)), and among
 // remaining candidates prefer exact concrete matches over candidates that
-// rely on container-literal or numeric-literal widening or type variables.
+// rely on container-literal, union/nilable, or numeric-literal widening or
+// type variables.
 pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_tys: Array(Ty)): Array(FuncSig) {
   if cands.size < 2 {
     return cands
@@ -3038,6 +3370,34 @@ pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_
   }
   if exact.size > 0 && exact.size < cands.size {
     return exact
+  }
+  no_widen: Array(FuncSig) = []
+  for sig in cands {
+    all_ok = true
+    had_concrete = false
+    for k, arg_ty in arg_tys {
+      if k < sig.params.size {
+        p = sig.params[k]
+        if type.ty_has_var(p) {
+          all_ok = false
+          break
+        }
+        if !arg_ty.is_fn() && checker_self.unwrap_fn_ty(p).is_some() {
+          continue
+        }
+        had_concrete = true
+        if !checker_self.ty_assignable_container_match(arg_ty, p) {
+          all_ok = false
+          break
+        }
+      }
+    }
+    if all_ok && had_concrete {
+      no_widen.push(sig)
+    }
+  }
+  if no_widen.size > 0 && no_widen.size < cands.size {
+    return no_widen
   }
   cands
 }
