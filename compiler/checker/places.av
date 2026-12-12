@@ -1548,6 +1548,10 @@ fn wp_stmts(p: WalkProof, body: Array(Stmt)) {
 }
 
 fn wp_stmt(p: WalkProof, s: Stmt) {
+  if s.kind == st_hold {
+    p.ok = false
+    return
+  }
   if x_expr = s.expr {
     wp_expr(p, x_expr)
   }
@@ -1632,8 +1636,8 @@ fn wp_expr(p: WalkProof, e: Expr) {
         return
       }
     }
-    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect") {
-      // A function value's call, C library call, or gc.collect(): what it runs may lead anywhere.
+    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize") {
+      // A function value's call, C library call, gc.collect(), or gc.finalize(): what it runs may lead anywhere.
       p.ok = false
       return
     }
@@ -1866,6 +1870,9 @@ fn ws_stmts(sc: WsScan, body: Array(Stmt)) {
 }
 
 fn ws_stmt(sc: WsScan, s: Stmt) {
+  if s.kind == st_hold {
+    sc.unknown = true
+  }
   if x_expr = s.expr {
     ws_expr(sc, x_expr)
   }
@@ -1914,7 +1921,7 @@ fn ws_expr(sc: WsScan, e: Expr) {
         sc.unknown = true
       }
     }
-    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect") {
+    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize") {
       sc.unknown = true
     }
   }

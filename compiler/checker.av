@@ -230,6 +230,7 @@ pub class Checker {
   next_ol: Int = 1
   pub current_module: String = ""
   pub vis_mod_override: String = ""
+  pub current_inst_caller_mod: String = ""
   pub call_mod: String = ""
   pub root_module: String = ""
   pub type_mod: Hash(String, String) = Hash(String, String).new()
@@ -737,8 +738,10 @@ pub class Checker {
     self.clear_poison()
     saved_mod = self.current_module
     saved_vis_mod = self.vis_mod_override
+    saved_inst_caller = self.current_inst_caller_mod
     self.current_module = fnn.mod_name
     self.vis_mod_override = fnn.vis_mod
+    self.current_inst_caller_mod = fnn.inst_caller_mod
     ret = t_void()
     params: Array(Ty) = []
     if sig = find_sig_by_node(fnn) {
@@ -748,6 +751,7 @@ pub class Checker {
       fail(fnn.loc, "internal: ${fnn.name} has no signature; an earlier refusal of its declaration should have stopped the check before its body")
       self.current_module = saved_mod
       self.vis_mod_override = saved_vis_mod
+      self.current_inst_caller_mod = saved_inst_caller
       return
     }
     self.return_type = ret
@@ -805,6 +809,7 @@ pub class Checker {
         self.pop_scope()
         self.current_module = saved_mod
         self.vis_mod_override = saved_vis_mod
+        self.current_inst_caller_mod = saved_inst_caller
         return
       }
       bind(param.name, params[i])
@@ -816,6 +821,7 @@ pub class Checker {
           self.pop_scope()
           self.current_module = saved_mod
           self.vis_mod_override = saved_vis_mod
+          self.current_inst_caller_mod = saved_inst_caller
           return
         }
         saved = self.self_ty
@@ -832,6 +838,7 @@ pub class Checker {
           self.pop_scope()
           self.current_module = saved_mod
           self.vis_mod_override = saved_vis_mod
+          self.current_inst_caller_mod = saved_inst_caller
           return
         }
       }
@@ -860,6 +867,7 @@ pub class Checker {
       self.self_name = ""
       self.current_module = saved_mod
       self.vis_mod_override = saved_vis_mod
+      self.current_inst_caller_mod = saved_inst_caller
       return
     }
     self.current_fn = fnn
@@ -899,6 +907,7 @@ pub class Checker {
     self.self_name = ""
     self.current_module = saved_mod
     self.vis_mod_override = saved_vis_mod
+    self.current_inst_caller_mod = saved_inst_caller
   }
 
   // The value of a module constant computed before main
@@ -910,8 +919,10 @@ pub class Checker {
     self.clear_poison()
     saved_mod = self.current_module
     saved_vis_mod = self.vis_mod_override
+    saved_inst_caller = self.current_inst_caller_mod
     self.current_module = fnn.mod_name
     self.vis_mod_override = fnn.vis_mod
+    self.current_inst_caller_mod = fnn.inst_caller_mod
     self.return_type = t_void()
     self.pending_handles = []
     self.pending_arrays = []
@@ -952,6 +963,7 @@ pub class Checker {
     self.pop_scope()
     self.current_module = saved_mod
     self.vis_mod_override = saved_vis_mod
+    self.current_inst_caller_mod = saved_inst_caller
     if new_err_since(mark) || self.has_err() {
       return nil
     }
@@ -1555,10 +1567,10 @@ pub class Checker {
           self.ctx.switch_stmt = true
         }
         tail_switch = at_tail && !expected.is_void() && expr.kind == ex_switch && expr.op != tk_return
-        if at_tail && !expected.is_void() && (expr.kind == ex_array || expr.kind == ex_hash_lit || is_lit_expr(expr)) {
-          // A literal or container literal tail adopts the result type, as
-          // `return ...` does (an Int32 function may end in `0` or `-1`, and
-          // container literals widen their elements or become a Set).
+        if at_tail && !expected.is_void() && !expected.includes_void() && (expr.kind == ex_array || expr.kind == ex_hash_lit || is_lit_expr(expr) || expr.kind == ex_enum_lit || expr.kind == ex_struct || (expr.kind == ex_call && !ast_is_exit_call(expr)) || expr.kind == ex_name || expr.kind == ex_field) {
+          // A tail expression adopts the result type, as `return ...` does
+          // (widening literals and constants, adopting Set/enum/struct/call
+          // targets, and resolving function values).
           got = check_expr_as(expr, expected)
         } else if tail_switch && !switch_arms_leave(expr) {
           // A last switch (or if used as a value) sees the result type,
@@ -1566,10 +1578,6 @@ pub class Checker {
           self.ctx.switch_tail = true
           got = check_expr_as(expr, expected)
           self.ctx.switch_tail = false
-        } else if at_tail && !expected.is_void() && !expected.includes_void() && (expr.kind == ex_name || expr.kind == ex_field) && (if _ = self.unwrap_fn_ty (expected) { true } else { false }) {
-          // A function-value tail (`{ bf }`, `{ m.f }`) sees the expected
-          // function type, as `return bf` / `return m.f` does.
-          got = check_expr_as(expr, expected)
         } else {
           got = check_expr(expr)
         }
@@ -5570,7 +5578,7 @@ pub class Checker {
     later: Array(Int) = []
     for oi in 0..expr.field_names.size {
       fv = expr.field_exprs[oi]
-      if fv.kind == ex_nil || fv.kind == ex_lambda || is_empty_array(fv) || self.arg_is_deferred(fv) {
+      if fv.kind == ex_nil || fv.kind == ex_lambda || fv.kind == ex_enum_lit || is_empty_array(fv) || (fv.kind == ex_array && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && hash_needs_target_ty(fv)) || self.arg_is_deferred(fv) {
         later.push(oi)
       } else {
         order.push(oi)
@@ -5841,13 +5849,14 @@ pub class Checker {
       return t_uint64()
     }
     if has_want {
-      if want.is_uint64() {
+      w = if want.is_nilable() { ty_without_nil(want) } else { want }
+      if w.is_uint64() {
         return t_uint64()
       }
-      if want.is_int32() {
+      if w.is_int32() {
         return ty_int32()
       }
-      if want.is_uint32() {
+      if w.is_uint32() {
         return ty_uint32()
       }
     }
@@ -5870,10 +5879,11 @@ pub class Checker {
   }
 
   pub fn check_integer(expr: Expr, has_want: Bool, want: Ty): Ty {
-    if has_want && want.is_float() {
+    w = if has_want && want.is_nilable() { ty_without_nil(want) } else { want }
+    if has_want && w.is_float() {
       return t_float()
     }
-    ty = literal_int_ty(expr, has_want, want)
+    ty = literal_int_ty(expr, has_want, w)
     if expr.int_bits <= literal_int_max(ty) {
       return ty
     }
@@ -5895,11 +5905,12 @@ pub class Checker {
   // may be the minimum's (-2147483648 as Int32, -9223372036854775808 as
   // Int); an unsigned type has no negative literal.
   pub fn check_negated_literal(expr: Expr, lit: Expr, has_want: Bool, want: Ty): Ty {
-    if has_want && want.is_float() {
+    w = if has_want && want.is_nilable() { ty_without_nil(want) } else { want }
+    if has_want && w.is_float() {
       lit.ty = t_float()
       return t_float()
     }
-    ty = literal_int_ty(lit, has_want, want)
+    ty = literal_int_ty(lit, has_want, w)
     if ty.is_unsigned() {
       // An unsigned type has no negative value: the literal does not fit,
       // whether the type is its suffix's or the context's
@@ -6019,6 +6030,25 @@ pub class Checker {
         return empty_fits(t, inner)
       }
     }
+    if t.lit_has_nil {
+      if t.is_array() {
+        if p.is_array() {
+          if elem = p.inner {
+            return elem.includes_nil() || elem.is_nil()
+          }
+        }
+        return false
+      }
+      if t.is_hash() {
+        if p.is_hash() && !p.is_set() {
+          if v = p.val {
+            return v.includes_nil() || v.is_nil()
+          }
+        }
+        return false
+      }
+      return false
+    }
     (t.is_array() && (p.is_array() || p.is_set())) || (t.is_hash() && p.is_hash() && !p.is_set())
   }
 
@@ -6093,11 +6123,107 @@ pub class Checker {
     false
   }
 
+  fn array_has_direct_nil(e: Expr): Bool {
+    for el in e.elems {
+      if el.kind == ex_nil {
+        return true
+      }
+    }
+    false
+  }
+
+  fn hash_has_direct_nil_val(e: Expr): Bool {
+    i = 0
+    while i + 1 < e.elems.size {
+      if e.elems[i + 1].kind == ex_nil {
+        return true
+      }
+      i += 2
+    }
+    false
+  }
+
+  fn lit_value_bucket(e: Expr): Int {
+    k = e.kind
+    if k == ex_string || k == ex_interp {
+      return 1
+    }
+    if k == ex_int {
+      return 2
+    }
+    if k == ex_float {
+      return 3
+    }
+    if k == ex_bool {
+      return 4
+    }
+    if k == ex_array {
+      return 5
+    }
+    if k == ex_hash_lit {
+      return 6
+    }
+    if k == ex_name {
+      if t = lookup(e.ident) {
+        if t.is_string() {
+          return 1
+        }
+        if t.is_integer() {
+          return 2
+        }
+        if t.is_float() {
+          return 3
+        }
+        if t.is_bool() {
+          return 4
+        }
+        if t.is_array() {
+          return 5
+        }
+        if t.is_hash() {
+          return 6
+        }
+      }
+      return 0
+    }
+    if k == ex_unary {
+      if e.op == tk_bang {
+        return 4
+      }
+      if u = e.inner {
+        return lit_value_bucket(u)
+      }
+      return 0
+    }
+    if k == ex_binary {
+      if e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq || e.op == tk_amp_amp || e.op == tk_pipe_pipe {
+        return 4
+      }
+      lb = if l = e.left { lit_value_bucket(l) } else { 0 }
+      rb = if r = e.right { lit_value_bucket(r) } else { 0 }
+      if e.op == tk_plus {
+        if lb == 1 || rb == 1 {
+          return 1
+        }
+      }
+      if lb == 3 || rb == 3 {
+        return 3
+      }
+      if lb == 2 || rb == 2 {
+        return 2
+      }
+      if e.op != tk_plus {
+        return 2
+      }
+    }
+    0
+  }
+
   fn hash_needs_target_ty(e: Expr): Bool {
     if e.elems.size == 0 {
       return false
     }
-    first_v = -1
+    first_bucket = 0
     i = 0
     while i + 1 < e.elems.size {
       k = e.elems[i]
@@ -6111,13 +6237,22 @@ pub class Checker {
         return true
       }
       v = e.elems[i + 1]
-      if v.kind == ex_enum_lit || v.kind == ex_hash_lit || v.kind == ex_array || v.kind == ex_nil {
+      if v.kind == ex_enum_lit || v.kind == ex_nil || is_empty_array(v) {
         return true
       }
-      if first_v < 0 {
-        first_v = v.kind
-      } else if v.kind != first_v {
+      if v.kind == ex_array && array_needs_target_ty(v) {
         return true
+      }
+      if v.kind == ex_hash_lit && hash_needs_target_ty(v) {
+        return true
+      }
+      b = lit_value_bucket(v)
+      if b != 0 {
+        if first_bucket == 0 {
+          first_bucket = b
+        } else if b != first_bucket {
+          return true
+        }
       }
       i += 2
     }
@@ -6251,13 +6386,21 @@ pub class Checker {
       if expr_has_spawn(e) {
         self.pre_register_deferred_spawns(e)
       }
-      return empty_array_ty()
+      et = empty_array_ty()
+      if array_has_direct_nil(e) {
+        et.lit_has_nil = true
+      }
+      return et
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 && hash_needs_target_ty(e) {
       if expr_has_spawn(e) {
         self.pre_register_deferred_spawns(e)
       }
-      return empty_hash_ty()
+      ht = empty_hash_ty()
+      if hash_has_direct_nil_val(e) {
+        ht.lit_has_nil = true
+      }
+      return ht
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 {
       got = check_expr(e)
@@ -6689,6 +6832,10 @@ pub class Checker {
   fn check_binary_right(expr: Expr, l: Expr, r: Expr, op: Int, left: Ty): Ty {
     opname = binary_op_method_name(op)
     expr.op_form = 0
+    if left.is_enum() && (op == tk_eq_eq || op == tk_not_eq) && !user_op(left, "==") && self.user_op_in_owner_mod(left, "==") {
+      fail(expr.loc, "method ${left.show()}.equals of module ${left.mod_name} is private to its module; mark it pub")
+      return t_bool()
+    }
     enum_op = left.is_enum() && (user_op(left, opname) || ((op == tk_eq_eq || op == tk_not_eq) && user_op(left, "==")) || (eq_is_compare(op) && op != tk_eq_eq && op != tk_not_eq && user_op(left, "compare")))
     if opname.size > 0 && (left.is_agg() || left.is_adt() || enum_op) {
       // The type's operator method, or a derived comparison
@@ -7270,7 +7417,7 @@ pub class Checker {
     wt = if p.is_nilable() { ty_without_nil(p) } else { p }
     if t.is_array() && wt.is_set() {
       if e = t.inner, k = wt.key {
-        return ty_assignable(e, k) || (e.is_integer() && k.is_integer())
+        return ty_assignable(e, k)
       }
       return false
     }
@@ -7445,14 +7592,56 @@ pub class Checker {
     false
   }
 
+  fn unwrap_container_target(want: Ty, is_hash_lit: Bool): Ty {
+    if want.is_nilable() {
+      return ty_without_nil(want)
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      hits = 0
+      if is_hash_lit {
+        for m in want.members {
+          if m.is_hash() && !m.is_set() {
+            found = m
+            hits += 1
+          }
+        }
+      } else {
+        for m in want.members {
+          if m.is_array() {
+            found = m
+            hits += 1
+          }
+        }
+        if hits == 0 {
+          for m in want.members {
+            if m.is_set() {
+              found = m
+              hits += 1
+            }
+          }
+        }
+      }
+      if hits == 1 {
+        if m = found {
+          return m
+        }
+      }
+    }
+    want
+  }
+
   // Whether a container literal (possibly nested, e.g. `[[1]]`, `[[], [1]]`,
-  // `{"a": [1, 2]}`) fits an Array, Set, or Hash (or nilable thereof) target
-  // type `want` by recursively widening its element literals.
+  // `{"a": [1, 2]}`) fits an Array, Set, or Hash (or nilable/union thereof)
+  // target type `want` by recursively widening its element literals.
   pub fn lit_arr_fits(expr: Expr, got: Ty, want: Ty): Bool {
     if type.ty_has_var(want) {
       return false
     }
-    wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+    if is_empty_array_ty(got) && expr.elems.size > 0 {
+      return false
+    }
+    wt = unwrap_container_target(want, expr.kind == ex_hash_lit)
     if expr.kind == ex_array && got.is_array() {
       if expr.elems.size == 0 {
         return wt.is_array() || wt.is_set()
@@ -7527,8 +7716,8 @@ pub class Checker {
       return check_expr_as(expr, want)
     }
     if got.lit_arr && expr.kind == ex_array {
-      wt = if want.is_nilable() { ty_without_nil(want) } else { want }
-      if wt.is_set() && (lit_set_fits(got, want) || lit_arr_fits(expr, got, want)) {
+      wt = unwrap_container_target(want, false)
+      if wt.is_set() && !type.ty_has_var(wt) {
         return adopt_set_literal(expr, wt)
       }
       if wt.is_array() && !ty_assignable(got, want) && (lit_set_fits(got, want) || lit_arr_fits(expr, got, want)) {
@@ -7541,7 +7730,9 @@ pub class Checker {
     if (expr.kind == ex_array || expr.kind == ex_hash_lit) && is_empty_array_ty(got) {
       // `[]`, `[:]`, or deferred literals (`[:a, :b]`, heterogeneous hashes)
       // take the parameter's concrete array/hash/set type.
-      if empty_fits(got, want) && !type.ty_has_var(want) && !is_empty_array_ty(want) {
+      wt_deferred = if want.is_nilable() { ty_without_nil(want) } else { want }
+      nil_container_check = got.lit_has_nil && ((expr.kind == ex_array && (wt_deferred.is_array() || wt_deferred.is_set())) || (expr.kind == ex_hash_lit && wt_deferred.is_hash() && !wt_deferred.is_set()))
+      if (empty_fits(got, want) || nil_container_check) && !type.ty_has_var(want) && !is_empty_array_ty(want) {
         res = if want.is_nilable() {
           check_expr_as(expr, ty_without_nil(want))
         } else {
@@ -7570,7 +7761,7 @@ pub class Checker {
       return got
     }
     if expr.kind == ex_hash_lit && got.is_hash() {
-      wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      wt = unwrap_container_target(want, true)
       if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
         if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
           if (ty_assignable(gk, wk) && ty_assignable(gv, wv)) || lit_arr_fits(expr, got, wt) {
@@ -7580,7 +7771,7 @@ pub class Checker {
       }
     }
     if expr.kind == ex_array && got.is_array() {
-      wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      wt = unwrap_container_target(want, false)
       if wt.is_set() && !type.ty_has_var(wt) {
         if lit_set_fits(got, wt) || lit_arr_fits(expr, got, wt) {
           return adopt_set_literal(expr, wt)
@@ -7773,7 +7964,7 @@ pub class Checker {
       for oi in 0..expr.args.size {
         pre.push(t_int())
         av = expr.args[oi]
-        if av.kind == ex_nil || av.kind == ex_lambda || is_empty_array(av) || self.arg_is_deferred(av) {
+        if av.kind == ex_nil || av.kind == ex_lambda || av.kind == ex_enum_lit || is_empty_array(av) || (av.kind == ex_array && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && hash_needs_target_ty(av)) || self.arg_is_deferred(av) {
           later.push(oi)
         } else {
           order.push(oi)
@@ -7885,7 +8076,13 @@ pub class Checker {
                   if self.arg_is_deferred(carg) {
                     if ci < csig.params.size {
                       cpty = csig.params[ci]
-                      if !(cpty.is_fn() || (cpty.is_nilable() && ty_without_nil(cpty).is_fn())) {
+                      if cpty.is_fn() || (cpty.is_nilable() && ty_without_nil(cpty).is_fn()) {
+                        want_fn = if cpty.is_fn() { cpty } else { ty_without_nil(cpty) }
+                        if !self.deferred_arg_supplies_types(carg, want_fn) {
+                          ok = false
+                          break
+                        }
+                      } else {
                         ok = false
                         break
                       }

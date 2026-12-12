@@ -2600,15 +2600,16 @@ pub fn (checker_self: Checker) opaque_scan_param_defaults(params: Array(Param), 
     return false
   }
   visiting.add(pkey)
-  no_params: Array(Param) = []
+  prev_params: Array(Param) = []
   for p in params {
     if def = p.default {
       def_locals = Set(String).new()
       opaque_collect_locals_expr(def, def_locals)
-      if checker_self.opaque_scan_expr(def, owner, no_params, def_locals, visiting, saw_unchecked) {
+      if checker_self.opaque_scan_expr(def, owner, prev_params, def_locals, visiting, saw_unchecked) {
         return true
       }
     }
+    prev_params.push(p)
   }
   false
 }
@@ -3147,6 +3148,9 @@ pub fn (checker_self: Checker) opaque_scan_stmts(body: Array(Stmt), owner: Strin
 }
 
 pub fn (checker_self: Checker) opaque_scan_stmt(s: Stmt, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if s.kind == st_hold {
+    return true
+  }
   if s.kind == st_assign && s.op != tk_eq {
     unchecked_assign = if x_t = s.target { x_t.ty.is_nil() } else { true }
     if unchecked_assign {
@@ -3191,7 +3195,7 @@ pub fn (checker_self: Checker) opaque_scan_stmt(s: Stmt, owner: String, params: 
 
 pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
   k = e.kind
-  if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" {
+  if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize" {
     return true
   }
   if e.ty.is_nil() {
@@ -3262,7 +3266,7 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         if (r.kind == ex_name || r.kind == ex_field) && checker_self.lib_names.has(r.ident) {
           return true
         }
-        if e.callee == "collect" && (r.kind == ex_name || r.kind == ex_field) && r.ident == "gc" {
+        if (e.callee == "collect" || e.callee == "finalize") && (r.kind == ex_name || r.kind == ex_field) && r.ident == "gc" {
           return true
         }
         if (e.callee == "sort_by" && e.block.is_nil() && e.args.size == 0) || e.callee == "shuffle" || e.callee == "shuffled" {
@@ -3585,7 +3589,7 @@ pub fn (checker_self: Checker) callee_calls_opaque(resolved: String): Bool {
 pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
   k = e.kind
   if k == ex_call || (k == ex_field && e.method_call) {
-    if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" {
+    if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize" {
       return true
     }
     name = e.callee
@@ -3818,6 +3822,9 @@ pub fn (checker_self: Checker) expr_shrinks(e: Expr, c: String, cty: Ty): Bool {
 // facts, itself). An assignment to c in the set-up (`for x in xs` holds xs
 // in a name of its own) comes before the loop's facts: their own end.
 pub fn (checker_self: Checker) stmt_own_shrinks(s: Stmt, c: String, cty: Ty): Bool {
+  if s.kind == st_hold {
+    return true
+  }
   if e = s.expr, checker_self.expr_shrinks(e, c, cty) {
     return true
   }
@@ -3959,6 +3966,9 @@ pub fn (checker_self: Checker) shrinks_after_stmt(s: Stmt, mark: Int) {
 // each is a call (its receiver and arguments are read before it runs),
 // false when another node or a statement of a block or an arm may.
 pub fn (checker_self: Checker) stmt_shrink_calls(s: Stmt, c: String, cty: Ty, calls: Array(Expr)): Bool {
+  if s.kind == st_hold {
+    return false
+  }
   ok = true
   if e = s.expr, !checker_self.shrink_calls_of(e, c, cty, calls) {
     ok = false

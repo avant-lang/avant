@@ -770,22 +770,46 @@ pub fn (checker_self: Checker) alias_not_value_text(name: String, loc: Location)
       return ""
     }
   }
-  tn = TypeName.new(loc, name)
-  saved = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = checker_self.current_module
-  got = checker_self.resolver.find_alias(tn)
-  checker_self.resolver.scope_mod = saved
-  if al = got {
-    if al.mod_name != checker_self.current_module && !(al.vis && checker_self.imported_by(checker_self.current_module, al.mod_name)) {
-      return ""
+  cur = name
+  qual = ""
+  lookup_mod = checker_self.current_module
+  depth = 0
+  while depth < 16 {
+    tn = TypeName.new(loc, cur)
+    tn.mod_name = qual
+    saved = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = lookup_mod
+    got = checker_self.resolver.find_alias(tn)
+    checker_self.resolver.scope_mod = saved
+    if al = got {
+      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
+        return ""
+      }
+      if depth == 0 && checker_self.root_is_value(name) {
+        return ""
+      }
+      t = al.target
+      if t.members.size > 0 || t.fn_type || t.nilable {
+        return "${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
+      }
+      if t.args.size == 0 {
+        more: AliasDef? = nil
+        if t.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) {
+          saved_next = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          more = checker_self.resolver.find_alias(t)
+          checker_self.resolver.scope_mod = saved_next
+        }
+        if _ = more {
+          cur = t.name
+          qual = t.mod_name
+          lookup_mod = al.mod_name
+          depth += 1
+          continue
+        }
+      }
     }
-    if checker_self.root_is_value(name) {
-      return ""
-    }
-    t = al.target
-    if t.members.size > 0 || t.fn_type || t.nilable {
-      return "${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
-    }
+    return ""
   }
   ""
 }

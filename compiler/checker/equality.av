@@ -63,6 +63,10 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
     if checker_self.has_foreign_key_method(ty) {
       return "cannot use foreign type ${ty.show()} with module-local equals/hash as ${what}; wrap it in a local struct"
     }
+    priv = checker_self.private_key_method_problem(ty, what)
+    if priv.size > 0 {
+      return priv
+    }
     if checker_self.own_op(ty, "==") {
       if sig = checker_self.own_hash(ty) {
         return ""
@@ -82,6 +86,10 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
   }
   if checker_self.has_foreign_key_method(ty) {
     return "cannot use foreign type ${ty.show()} with module-local equals/hash as ${what}; wrap it in a local struct"
+  }
+  priv = checker_self.private_key_method_problem(ty, what)
+  if priv.size > 0 {
+    return priv
   }
   if checker_self.own_op(ty, "==") {
     if sig = checker_self.own_hash(ty) {
@@ -200,6 +208,39 @@ pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
     }
   }
   false
+}
+
+// Whether ty has a non-lazy method of this name defined in ty's own
+// module (regardless of visibility from current_module).
+pub fn (checker_self: Checker) own_op_in_owner_mod(ty: Ty, name: String): Bool {
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && !ms.node.lazy {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if vis_m == ty.mod_name {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Why ty cannot be used as a Hash key or Set element because its owner
+// module defines a private equals or hash method, or "".
+pub fn (checker_self: Checker) private_key_method_problem(ty: Ty, what: String): String {
+  if !checker_self.own_op(ty, "==") && checker_self.own_op_in_owner_mod(ty, "==") {
+    return "method ${ty.show()}.equals of module ${ty.mod_name} is private to its module; mark it pub to use ${ty.show()} as ${what}"
+  }
+  has_vis_hash = false
+  if _ = checker_self.own_hash(ty) {
+    has_vis_hash = true
+  }
+  if !has_vis_hash {
+    if h = checker_self.hash_method_in_owner_mod(ty), !h.node.lazy {
+      return "method ${ty.show()}.hash of module ${ty.mod_name} is private to its module; mark it pub to use ${ty.show()} as ${what}"
+    }
+  }
+  ""
 }
 
 // Whether ty has a visible non-lazy method of this name defined in ty's
@@ -1151,6 +1192,10 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
   if op == tk_eq_eq || op == tk_not_eq {
     if !checker_self.user_op(left, "==") {
       if left.is_class() {
+        if checker_self.user_op_in_owner_mod(left, "==") {
+          checker_self.fail(expr.loc, "method ${left.show()}.equals of module ${left.mod_name} is private to its module; mark it pub")
+          return checker_self.t_bool()
+        }
         // Identity: the lowering compares the references.
         return checker_self.t_bool()
       }
@@ -1274,6 +1319,10 @@ pub fn (checker_self: Checker) user_order_call(expr: Expr, array: Ty): Ty? {
 // (__avant_contains, __avant_index_of).
 pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
   if e.is_integer() || e.is_float() || e.is_bool() || e.is_string() {
+    return
+  }
+  if (e.is_class() || e.is_enum()) && !checker_self.user_op(e, "==") && checker_self.user_op_in_owner_mod(e, "==") {
+    checker_self.fail(expr.loc, "method ${e.show()}.equals of module ${e.mod_name} is private to its module; mark it pub")
     return
   }
   if e.is_class() && !checker_self.user_op(e, "==") {

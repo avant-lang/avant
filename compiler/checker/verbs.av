@@ -130,6 +130,10 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
 // by the element's == as `index_of(v)` does; `from` outside 0..size traps
 // as the slice xs[from..] does.
 pub fn (checker_self: Checker) search_array_from(expr: Expr, e: Ty) {
+  if (e.is_class() || e.is_enum()) && !checker_self.user_op(e, "==") && checker_self.user_op_in_owner_mod(e, "==") {
+    checker_self.fail(expr.loc, "method ${e.show()}.equals of module ${e.mod_name} is private to its module; mark it pub")
+    return
+  }
   if !(e.is_integer() || e.is_float() || e.is_bool() || e.is_string() || (e.is_class() && !checker_self.user_op(e, "=="))) {
     seen: Array(String) = []
     missing = checker_self.eq_missing(e, seen)

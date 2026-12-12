@@ -30,6 +30,10 @@ pub fn (checker_self: Checker) scalar_to_s(expr: Expr, object: Ty): Ty {
     checker_self.fail(expr.loc, "${object.show()}.to_s takes no arguments")
     return checker_self.t_string()
   }
+  if (object.is_enum() || object.is_adt()) && !object.error_mark && !checker_self.user_op(object, "to_s") && checker_self.user_op_in_owner_mod(object, "to_s") {
+    checker_self.fail(expr.loc, "method ${object.show()}.to_s of module ${object.mod_name} is private to its module; mark it pub")
+    return checker_self.t_string()
+  }
   if recv = expr.receiver {
     part = InterpPart.new()
     part.expr = recv
@@ -151,6 +155,10 @@ pub fn (checker_self: Checker) check_output_call(expr: Expr): Ty {
     return checker_self.t_void()
   }
   if printed.is_enum() || printed.is_adt() {
+    if !printed.error_mark && checker_self.user_op_in_owner_mod(printed, "to_s") {
+      checker_self.fail(arg.loc, "method ${printed.show()}.to_s of module ${printed.mod_name} is private to its module; mark it pub")
+      return checker_self.t_void()
+    }
     // An enum prints its member's name (an error enum: its message).
     if call = checker_self.enum_text_call(arg, printed) {
       expr.args[0] = call

@@ -1,0 +1,311 @@
+// Regression tests covering synchronous finalizer drain preservation for
+// gc.finalize and gc.hold in bounds checks, preceding-parameter opaque scan on
+// default arguments, private owner-module equals/hash/to_s refusals across
+// Hash/Set/equality/search/output, overload preference between generic Set(T)
+// and widened Array or exact Set/Hash targets, numeric literal overload
+// disambiguation for plain functions/methods/generics, deferred nil container
+// literals and nilable numeric widening, strict Set literal overload matching,
+// implicit tail-return target adoption and Void | Error guards, generic struct
+// and constructor literal deferrals, multi-level caller-module generic bound
+// propagation, and multi-hop union alias diagnostics.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Synchronous finalizer drain via gc.finalize preserves bounds checks in
+  // MIR and traps cleanly on OOB when a pending finalizer clears the array.
+  t.test("gc-finalize-drain-bounds-check-preservation", () {
+    p_mir = "${dir}/gc_finalize_drain_bce.av"
+    _ = fs.write(p_mir, "import std.gc\n\nclass Token {\n  pub id: Int = 0\n}\n\nfn trigger_finalize {\n  t2 = Token.new()\n  gc.finalize(t2, () {\n  })\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    trigger_finalize()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_mir]) {
+      t.check_eq(dump_res.status, 0, "dump gc_finalize_drain_bce succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "helper calling gc.finalize inside loop preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump gc_finalize_drain_bce.av")
+    }
+
+    p_trap = "${dir}/gc_finalize_drain_trap.av"
+    _ = fs.write(p_trap, "import std.gc\nimport std.sync\n\nclass Token {\n  pub id: Int = 0\n}\n\nfn arm_finalizer(m: sync.Mutex(Array(Int))) {\n  t1 = Token.new()\n  gc.finalize(t1, () {\n    m.with((xs) {\n      xs.clear()\n    })\n  })\n}\n\nfn churn_heap {\n  keep: Array(Array(Int)) = []\n  k = 0\n  while k < 300 {\n    keep.push(Array(Int).new(1024, k))\n    k += 1\n  }\n  keep.clear()\n}\n\nfn trigger_finalize {\n  t2 = Token.new()\n  gc.finalize(t2, () {\n  })\n}\n\nfn main {\n  m = sync.Mutex(Array(Int)).new([10, 20, 30])\n  arm_finalizer(m)\n  churn_heap()\n  n = m.with((xs) {\n    xs.size\n  })\n  i = 0\n  while i < n {\n    trigger_finalize()\n    puts(m.with((xs) {\n      xs[i]\n    }))\n    i += 1\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p_trap]) {
+      t.check(run_res.status != 0, "gc_finalize_drain_trap traps on OOB after finalizer clears array: stdout=${run_res.stdout} stderr=${run_res.stderr}")
+      t.check(run_res.stderr.contains("out of bounds") || run_res.stderr.contains("index"), "gc_finalize_drain_trap reports clean bounds trap: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run gc_finalize_drain_trap.av")
+    }
+    nil
+  })
+
+  // 2. Synchronous finalizer drain via gc.hold { } (both direct in loop and
+  // inside a helper) preserves bounds checks in MIR and traps cleanly on OOB.
+  t.test("gc-hold-drain-bounds-check-preservation", () {
+    p_direct = "${dir}/gc_hold_direct_bce.av"
+    _ = fs.write(p_direct, "import std.gc\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    gc.hold {\n    }\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_direct]) {
+      t.check_eq(dump_res.status, 0, "dump gc_hold_direct_bce succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "direct gc.hold inside loop preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump gc_hold_direct_bce.av")
+    }
+
+    p_direct_trap = "${dir}/gc_hold_direct_trap.av"
+    _ = fs.write(p_direct_trap, "import std.gc\nimport std.sync\n\nclass Token {\n  pub id: Int = 0\n}\n\nfn arm_finalizer(m: sync.Mutex(Array(Int))) {\n  t1 = Token.new()\n  gc.finalize(t1, () {\n    m.with((xs) {\n      xs.clear()\n    })\n  })\n}\n\nfn churn_heap {\n  keep: Array(Array(Int)) = []\n  k = 0\n  while k < 300 {\n    keep.push(Array(Int).new(1024, k))\n    k += 1\n  }\n  keep.clear()\n}\n\nfn main {\n  m = sync.Mutex(Array(Int)).new([10, 20, 30])\n  arm_finalizer(m)\n  churn_heap()\n  n = m.with((xs) {\n    xs.size\n  })\n  i = 0\n  while i < n {\n    gc.hold {\n      gc.collect()\n    }\n    puts(m.with((xs) {\n      xs[i]\n    }))\n    i += 1\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p_direct_trap]) {
+      t.check(run_res.status != 0, "gc_hold_direct_trap traps on OOB after finalizer clears array: stdout=${run_res.stdout} stderr=${run_res.stderr}")
+      t.check(run_res.stderr.contains("out of bounds") || run_res.stderr.contains("index"), "gc_hold_direct_trap reports clean bounds trap: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run gc_hold_direct_trap.av")
+    }
+
+    p_helper = "${dir}/gc_hold_helper_bce.av"
+    _ = fs.write(p_helper, "import std.gc\n\nfn trigger_hold {\n  gc.hold {\n    gc.collect()\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    trigger_hold()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_helper]) {
+      t.check_eq(dump_res.status, 0, "dump gc_hold_helper_bce succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "helper calling gc.hold inside loop preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump gc_hold_helper_bce.av")
+    }
+
+    p_helper_trap = "${dir}/gc_hold_helper_trap.av"
+    _ = fs.write(p_helper_trap, "import std.gc\nimport std.sync\n\nclass Token {\n  pub id: Int = 0\n}\n\nfn arm_finalizer(m: sync.Mutex(Array(Int))) {\n  t1 = Token.new()\n  gc.finalize(t1, () {\n    m.with((xs) {\n      xs.clear()\n    })\n  })\n}\n\nfn churn_heap {\n  keep: Array(Array(Int)) = []\n  k = 0\n  while k < 300 {\n    keep.push(Array(Int).new(1024, k))\n    k += 1\n  }\n  keep.clear()\n}\n\nfn trigger_hold {\n  gc.hold {\n    gc.collect()\n  }\n}\n\nfn main {\n  m = sync.Mutex(Array(Int)).new([10, 20, 30])\n  arm_finalizer(m)\n  churn_heap()\n  n = m.with((xs) {\n    xs.size\n  })\n  i = 0\n  while i < n {\n    trigger_hold()\n    puts(m.with((xs) {\n      xs[i]\n    }))\n    i += 1\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p_helper_trap]) {
+      t.check(run_res.status != 0, "gc_hold_helper_trap traps on OOB after finalizer clears array: stdout=${run_res.stdout} stderr=${run_res.stderr}")
+      t.check(run_res.stderr.contains("out of bounds") || run_res.stderr.contains("index"), "gc_hold_helper_trap reports clean bounds trap: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run gc_hold_helper_trap.av")
+    }
+    nil
+  })
+
+  // 3. Opaque scan on parameter defaults referencing a preceding function
+  // parameter preserves bounds checks in MIR.
+  t.test("opaque-scan-preceding-param-default", () {
+    p = "${dir}/opaque_preceding_param_default.av"
+    _ = fs.write(p, "fn cb: Int {\n  0\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    late()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn run_with(cb: fn(): Int, x: Int = cb()): Int {\n  x\n}\n\nfn late {\n  _ = run_with(cb)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_preceding_param_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "default arg calling preceding fn parameter preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_preceding_param_default.av")
+    }
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "opaque_preceding_param_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_preceding_param_default prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_preceding_param_default.av")
+    }
+    nil
+  })
+
+  // 4. Private owner-module equals/hash/to_s are refused cleanly across
+  // Hash/Set keys, class ==, Array search, enum ==, and enum to_s / puts.
+  t.test("private-owner-module-equals-hash-to-s-refusals", () {
+    sub = "${dir}/priv_owner_methods_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Key {\n  pub x: Int\n\n  fn equals(other: Key): Bool {\n    self.x == other.x\n  }\n\n  fn hash(h: Hasher) {\n    h.add(self.x)\n  }\n}\n\npub class Box {\n  pub v: Int\n\n  pub fn initialize(self.v) {}\n\n  fn equals(other: Box): Bool {\n    self.v == other.v\n  }\n\n  fn hash(h: Hasher) {\n    h.add(self.v)\n  }\n}\n\npub enum E {\n  a\n  b\n\n  fn equals(other: E): Bool {\n    _ = other\n    true\n  }\n\n  fn hash(h: Hasher) {\n    h.add(1)\n  }\n\n  fn to_s: String {\n    \"custom\"\n  }\n}\n")
+
+    p_hash = "${sub}/use_hash.av"
+    _ = fs.write(p_hash, "import a\n\nfn main {\n  m = Hash(a.Key, Int).new()\n  m[a.Key { x: 1 }] = 1\n  puts(m.size)\n}\n")
+    if res = process.output(compiler, ["run", p_hash]) {
+      t.check(res.status > 0 && res.status < 128, "Hash(a.Key, Int) with private owner equals/hash refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "Hash(a.Key, Int) reports private owner method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_hash.av")
+    }
+
+    p_set = "${sub}/use_set.av"
+    _ = fs.write(p_set, "import a\n\nfn main {\n  s = Set(a.Key).new()\n  _ = s.add(a.Key { x: 1 })\n  puts(s.size)\n}\n")
+    if res = process.output(compiler, ["run", p_set]) {
+      t.check(res.status > 0 && res.status < 128, "Set(a.Key) with private owner equals/hash refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "Set(a.Key) reports private owner method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_set.av")
+    }
+
+    p_box_eq = "${sub}/use_box_eq.av"
+    _ = fs.write(p_box_eq, "import a\n\nfn main {\n  puts(a.Box.new(1) == a.Box.new(1))\n}\n")
+    if res = process.output(compiler, ["run", p_box_eq]) {
+      t.check(res.status > 0 && res.status < 128, "a.Box == a.Box with private owner equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "a.Box == a.Box reports private owner equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_box_eq.av")
+    }
+
+    p_box_has = "${sub}/use_box_has.av"
+    _ = fs.write(p_box_has, "import a\n\nfn main {\n  puts([a.Box.new(1)].has(a.Box.new(1)))\n}\n")
+    if res = process.output(compiler, ["run", p_box_has]) {
+      t.check(res.status > 0 && res.status < 128, "Array(a.Box).has with private owner equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "Array(a.Box).has reports private owner equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_box_has.av")
+    }
+
+    p_box_idx = "${sub}/use_box_idx.av"
+    _ = fs.write(p_box_idx, "import a\n\nfn main {\n  puts([a.Box.new(1)].index_of(a.Box.new(1)) ?? -1)\n}\n")
+    if res = process.output(compiler, ["run", p_box_idx]) {
+      t.check(res.status > 0 && res.status < 128, "Array(a.Box).index_of with private owner equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "Array(a.Box).index_of reports private owner equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_box_idx.av")
+    }
+
+    p_box_idx_from = "${sub}/use_box_idx_from.av"
+    _ = fs.write(p_box_idx_from, "import a\n\nfn main {\n  puts([a.Box.new(1)].index_of(a.Box.new(1), 0) ?? -1)\n}\n")
+    if res = process.output(compiler, ["run", p_box_idx_from]) {
+      t.check(res.status > 0 && res.status < 128, "Array(a.Box).index_of(v, from) with private owner equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "Array(a.Box).index_of(v, from) reports private owner equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_box_idx_from.av")
+    }
+
+    p_enum_eq = "${sub}/use_enum_eq.av"
+    _ = fs.write(p_enum_eq, "import a\n\nfn main {\n  puts(a.E.a == a.E.b)\n}\n")
+    if res = process.output(compiler, ["run", p_enum_eq]) {
+      t.check(res.status > 0 && res.status < 128, "a.E.a == a.E.b with private owner equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "a.E.a == a.E.b reports private owner equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_enum_eq.av")
+    }
+
+    p_enum_puts = "${sub}/use_enum_puts.av"
+    _ = fs.write(p_enum_puts, "import a\n\nfn main {\n  puts(a.E.a)\n}\n")
+    if res = process.output(compiler, ["run", p_enum_puts]) {
+      t.check(res.status > 0 && res.status < 128, "puts(a.E.a) with private owner to_s refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "puts(a.E.a) reports private owner to_s: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_enum_puts.av")
+    }
+
+    p_enum_tos = "${sub}/use_enum_tos.av"
+    _ = fs.write(p_enum_tos, "import a\n\nfn main {\n  puts(a.E.a.to_s())\n}\n")
+    if res = process.output(compiler, ["run", p_enum_tos]) {
+      t.check(res.status > 0 && res.status < 128, "a.E.a.to_s() with private owner to_s refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "a.E.a.to_s() reports private owner to_s: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_methods_dir/use_enum_tos.av")
+    }
+    nil
+  })
+
+  // 5. Overload preference between generic Set(T) vs widened Array(Int32),
+  // exact Set(Int) vs Set(Int32), nested Hash value Array vs Float64/Set,
+  // and generic identity over nested/heterogeneous-kind Hash literals.
+  t.test("overload-set-array-hash-preference-and-generic-id", () {
+    p = "${dir}/overload_set_array_hash_pref.av"
+    _ = fs.write(p, "fn f(x: Set(T)): Int {\n  _ = x.size\n  1\n}\n\nfn f(x: Array(Int32)): Int {\n  _ = x.size\n  2\n}\n\nfn g(s: Set(Int)): Int {\n  _ = s.size\n  1\n}\n\nfn g(s: Set(Int32)): Int {\n  _ = s.size\n  2\n}\n\nfn h(m: Hash(String, Array(Int))): Int {\n  _ = m.size\n  1\n}\n\nfn h(m: Hash(String, Array(Float64))): Int {\n  _ = m.size\n  2\n}\n\nfn k(m: Hash(String, Array(Int))): Int {\n  _ = m.size\n  1\n}\n\nfn k(m: Hash(String, Set(Int))): Int {\n  _ = m.size\n  2\n}\n\nfn id(x: T): T {\n  x\n}\n\nfn main {\n  x = 2\n  m1 = id([\"a\": [1]])\n  m2 = id([\"a\": 1, \"b\": x])\n  puts(\"\${f([1, 2])},\${g([1, 2])},\${h([\"a\": [1, 2]])},\${k([\"a\": [1, 2]])}|\${m1.size},\${m2[\"b\"] ?? 0}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Set/Array/Hash overload preference and generic id compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,1,1,1|1,2", "Array(Int32) beats generic Set(T), exact Set(Int) and Hash Array win, and generic id infers")
+    } else _ {
+      t.fail("failed to run overload_set_array_hash_pref.av")
+    }
+    nil
+  })
+
+  // 6. Numeric literal fitting parity across overloaded plain functions,
+  // instance methods, and generic overloads.
+  t.test("numeric-literal-fitting-parity", () {
+    p = "${dir}/numeric_literal_parity.av"
+    _ = fs.write(p, "fn p(x: Int32): String {\n  \"i32:\${x}\"\n}\n\nfn p(x: String): String {\n  \"str:\${x}\"\n}\n\nclass C {\n  pub fn set(x: UInt32): String {\n    \"u32:\${x}\"\n  }\n\n  pub fn set(x: Int32): String {\n    \"i32:\${x}\"\n  }\n\n  pub fn f(x: Float64): String {\n    \"f64:\${x}\"\n  }\n\n  pub fn f(x: String): String {\n    \"str:\${x}\"\n  }\n\n  pub fn opt(x: Int32?): String {\n    \"opt:\${x ?? 0}\"\n  }\n\n  pub fn opt(x: String): String {\n    \"str:\${x}\"\n  }\n}\n\nfn g(x: T, y: UInt32): String {\n  _ = x\n  \"u32:\${y}\"\n}\n\nfn g(x: T, y: Int32): String {\n  _ = x\n  \"i32:\${y}\"\n}\n\nfn h(x: T, y: Float64): String {\n  _ = x\n  \"f64:\${y}\"\n}\n\nfn h(x: T, y: Int32): String {\n  _ = x\n  \"i32:\${y}\"\n}\n\nfn main {\n  c = C.new()\n  puts(\"\${p(5)}|\${c.set(-1)}|\${c.f(1)}|\${c.opt(1)}|\${g(\"a\", -1)}|\${h(\"a\", 1 << 2)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "numeric literal overloads on functions, methods, and generics compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "i32:5|i32:-1|f64:1.0|opt:1|i32:-1|i32:4", "numeric literal overloads dispatch to matching numeric targets")
+    } else _ {
+      t.fail("failed to run numeric_literal_parity.av")
+    }
+    nil
+  })
+
+  // 7. Deferred nil container literals in overload resolution and nilable
+  // numeric container/value widening.
+  t.test("deferred-nil-containers-and-nilable-numeric-widening", () {
+    p = "${dir}/deferred_nil_containers.av"
+    _ = fs.write(p, "fn q(xs: Array(Int)): String {\n  \"int:\${xs.size}\"\n}\n\nfn q(xs: Array(Float64)): String {\n  \"f64:\${xs.size}\"\n}\n\nfn q(xs: Array(Int?)): String {\n  \"opt:\${xs.size}\"\n}\n\nfn r(m: Hash(String, Int)): String {\n  \"int:\${m.size}\"\n}\n\nfn r(m: Hash(String, Int?)): String {\n  \"opt:\${m.size}\"\n}\n\nfn u(xs: Array(Int | String | Nil)): Int {\n  xs.size\n}\n\nfn take_f(xs: Array(Float64?)): String {\n  \"\${xs.size}:\${xs[0] ?? 0.0}\"\n}\n\nfn main {\n  xs: Array(Int32?) = [1, nil]\n  ys: Array(Float64?) = [-1, nil]\n  x: Float64? = -1\n  puts(\"\${q([1, nil])}|\${r([\"a\": nil])}|\${u([1, \"a\", nil])}|\${take_f([1, nil])}|\${xs.size}:\${xs[0] ?? 0}|\${ys.size}:\${ys[0] ?? 0.0}|\${x ?? 0.0}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "deferred nil containers and nilable numeric widening compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "opt:2|opt:1|3|2:1.0|2:1|2:-1.0|-1.0", "deferred nil containers select nilable overloads and widen elements")
+    } else _ {
+      t.fail("failed to run deferred_nil_containers.av")
+    }
+    nil
+  })
+
+  // 8. Strict Set literal overload matching for signed negative literals and
+  // typed variable elements.
+  t.test("strict-set-literal-overload-matching", () {
+    p = "${dir}/strict_set_literal_overloads.av"
+    _ = fs.write(p, "fn pick(s: Set(UInt32)): String {\n  \"u32:\${s.size}\"\n}\n\nfn pick(s: Set(Int32)): String {\n  \"i32:\${s.size}\"\n}\n\nfn pick2(s: Set(Int)): String {\n  \"int:\${s.size}\"\n}\n\nfn pick2(s: Set(Int32)): String {\n  \"i32:\${s.size}\"\n}\n\nfn main {\n  x: Int32 = 1\n  puts(\"\${pick([-1])}|\${pick2([x])}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "strict Set literal overloads compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "i32:1|i32:1", "negative literal and typed Int32 element pick Set(Int32)")
+    } else _ {
+      t.fail("failed to run strict_set_literal_overloads.av")
+    }
+    nil
+  })
+
+  // 9. Implicit tail-return target adoption and Void | Error guard.
+  t.test("implicit-tail-returns-and-void-error-guard", () {
+    p = "${dir}/implicit_tail_returns.av"
+    _ = fs.write(p, "enum MyErr: Error {\n  boom\n}\n\nenum Color {\n  red\n  blue\n}\n\nstruct Box(T) {\n  pub v: T\n}\n\nconst c = 1\n\nfn side_effect: Int {\n  42\n}\n\nfn void_or_err: Void | MyErr {\n  [side_effect()]\n}\n\nfn tail_color: Color {\n  :red\n}\n\nfn tail_box: Box(Int32) {\n  Box { v: 1 }\n}\n\nfn empty: Array(T) {\n  []\n}\n\nfn tail_empty: Array(Int32) {\n  empty()\n}\n\nfn tail_const: Int32 {\n  c\n}\n\nfn main {\n  void_or_err() else _ {\n    puts(\"err\")\n    return\n  }\n  b = tail_box()\n  e = tail_empty()\n  puts(\"true|\${tail_color() == :red}|\${b.v}|\${e.size}|\${tail_const()}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "implicit tail returns and Void | Error guard compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true|true|1|0|1", "implicit tail returns adopt expected types cleanly")
+    } else _ {
+      t.fail("failed to run implicit_tail_returns.av")
+    }
+    nil
+  })
+
+  // 10. Generic struct literal and constructor literal deferrals with nil
+  // array elements.
+  t.test("generic-struct-and-constructor-nil-array-deferral", () {
+    p = "${dir}/generic_struct_ctor_deferral.av"
+    _ = fs.write(p, "struct Box(T) {\n  pub xs: Array(T?)\n  pub v: T\n}\n\nclass CBox(T) {\n  pub xs: Array(T?)\n  pub v: T\n\n  pub fn initialize(self.xs, self.v) {}\n}\n\nfn main {\n  b = Box { xs: [nil], v: 1 }\n  c = CBox.new([nil], 2)\n  puts(\"\${b.xs.size},\${b.v}|\${c.xs.size},\${c.v}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic struct literal and constructor nil-array deferrals compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,1|1,2", "generic struct and class constructor defer [nil] until T is solved")
+    } else _ {
+      t.fail("failed to run generic_struct_ctor_deferral.av")
+    }
+    nil
+  })
+
+  // 11. Two-level caller-module generic bound propagation across modules.
+  t.test("two-level-caller-module-generic-bound-propagation", () {
+    sub = "${dir}/two_level_bound_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub interface Compute {\n  fn compute: Int\n}\n\npub struct S {\n  pub x: Int\n\n  pub fn compute: Int {\n    self.x * 10 + 2\n  }\n}\n\npub fn inner(v: T: Compute): Int {\n  v.compute()\n}\n\npub fn outer(v: T: Compute): Int {\n  inner(v)\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\na.S: a.Compute\n\npub fn run: Int {\n  a.outer(a.S { x: 4 })\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import b\n\nfn main {\n  puts(b.run())\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "two-level caller-module generic bound propagation compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "caller-module opt-in propagates through outer to inner generic function")
+    } else _ {
+      t.fail("failed to run two_level_bound_dir/main.av")
+    }
+    nil
+  })
+
+  // 12. Multi-hop bare union alias diagnostic.
+  t.test("multi-hop-bare-union-alias-diagnostic", () {
+    p = "${dir}/multi_hop_union_alias.av"
+    _ = fs.write(p, "type U = Int | String\ntype V = U\n\nfn main {\n  _ = V.new()\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check(res.status > 0 && res.status < 128, "V.new() on multi-hop union alias fails cleanly at compile time: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown type"), "V.new() does not report unknown type: ${res.stderr}")
+      t.check(res.stderr.contains("alias of a union or a function type"), "V.new() reports union/function alias diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run multi_hop_union_alias.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

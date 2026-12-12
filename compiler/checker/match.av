@@ -917,6 +917,7 @@ pub fn (checker_self: Checker) instantiate_function(sig: FuncSig, subst: Array(T
   inst.generic = false
   inst.type_params = []
   inst.emit_name = emit
+  inst.inst_caller_mod = if checker_self.current_inst_caller_mod.size > 0 { checker_self.current_inst_caller_mod } else { checker_self.current_module }
   checker_self.fn_inst_cache[ckey] = inst
   ia: Array(Ty) = []
   ia.concat(subst)
@@ -1030,6 +1031,7 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
   inst.generic = false
   inst.type_params = []
   inst.emit_name = emit
+  inst.inst_caller_mod = if checker_self.current_inst_caller_mod.size > 0 { checker_self.current_inst_caller_mod } else { checker_self.current_module }
   checker_self.fn_inst_cache[ckey] = inst
   ia: Array(Ty) = []
   ia.concat(subst)
@@ -1090,12 +1092,18 @@ pub fn (checker_self: Checker) instantiate_method(sig: FuncSig, subst: Array(Ty)
 // literals (lits[k], int_literal_flags) meeting a parameter of a concrete
 // number type takes that type, as it does for a function that is not
 // generic (fit_call_arg types the argument after the match).
-pub fn (checker_self: Checker) lit_fit_tys(params: Array(Ty), arg_tys: Array(Ty), lits: Array(Bool)): Array(Ty) {
+pub fn (checker_self: Checker) lit_fit_tys(params: Array(Ty), arg_tys: Array(Ty), lits: Array(Bool), args: Array(Expr)): Array(Ty) {
   out: Array(Ty) = []
   for k in 0..arg_tys.size {
     a = arg_tys[k]
-    if k < lits.size && k < params.size && lits[k] && a.is_numeric() && params[k].is_numeric() && !type.ty_has_var(params[k]) {
-      a = params[k]
+    if k < params.size {
+      if k < args.size {
+        if checker_self.lit_numeric_fits(args[k], a, params[k]) {
+          a = params[k]
+        }
+      } else if k < lits.size && lits[k] && a.is_numeric() && params[k].is_numeric() && !type.ty_has_var(params[k]) {
+        a = params[k]
+      }
     }
     if k < params.size && checker_self.is_empty_array_ty(a) && checker_self.empty_fits(a, params[k]) && !type.ty_has_var(params[k]) {
       a = params[k]
@@ -1135,13 +1143,13 @@ pub fn (checker_self: Checker) match_func_args(name: String, arg_tys: Array(Ty),
       if !is_inst && checker_self.fn_candidate(sig.node) && arity_ok(sig.node, arg_tys.size) {
         if sig.node.generic {
           saw_generic = true
-          if subst = checker_self.infer_subst(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits), sig.ret, expected) {
+          if subst = checker_self.infer_subst(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), sig.ret, expected) {
             cands.push(sig)
           }
         } else {
           ok = true
           for k, arg_ty in arg_tys {
-            if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
+            if !ty_assignable(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_numeric_fits(args[k], arg_ty, sig.params[k])) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
               ok = false
             }
           }
@@ -1203,7 +1211,7 @@ pub fn (checker_self: Checker) match_func_args(name: String, arg_tys: Array(Ty),
   if chosen.node.generic {
     // A generic candidate's substitution was found above with these
     // same arguments.
-    if subst = checker_self.infer_subst(chosen.node, chosen.params, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), chosen.ret, expected) {
+    if subst = checker_self.infer_subst(chosen.node, chosen.params, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), chosen.ret, expected) {
       return checker_self.instantiate_function(chosen, subst, loc)
     }
     return nil
@@ -1273,12 +1281,12 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
           if !is_inst && checker_self.method_is_visible(sig.node, checker_self.current_module) && arity_ok(sig.node, arg_tys.size) {
             if recv_c = checker_self.ctx.match_recv {
               saw_generic = saw_generic || sig.node.generic
-              if subst_c = checker_self.container_subst(sig, recv_c, checker_self.lit_fit_tys(sig.params, arg_tys, lits), expected, args) {
+              if subst_c = checker_self.container_subst(sig, recv_c, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), expected, args) {
                 cands.push(sig)
               }
             } else if sig.node.generic {
               saw_generic = true
-              if subst = checker_self.infer_subst(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits), sig.ret, expected) {
+              if subst = checker_self.infer_subst(sig.node, sig.params, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), sig.ret, expected) {
                 cands.push(sig)
               }
             } else {
@@ -1310,7 +1318,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
           }
           if !is_inst {
             saw_generic = true
-            if subst = checker_self.subst_for_method(sig, owner, checker_self.lit_fit_tys(sig.params, arg_tys, lits), expected) {
+            if subst = checker_self.subst_for_method(sig, owner, checker_self.lit_fit_tys(sig.params, arg_tys, lits, args), expected) {
               cands.push(sig)
             }
           }
@@ -1340,7 +1348,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
         ok = mod_ok && !is_inst
         for k, arg_ty in arg_tys {
           if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !(k < args.size && checker_self.lit_arr_fits(args[k], arg_ty, sig.params[k])) {
-            if !(k < lits.size && lits[k] && sig.params[k].is_integer()) {
+            if !(k < args.size && checker_self.lit_numeric_fits(args[k], arg_ty, sig.params[k])) {
               ok = false
             }
           }
@@ -1429,7 +1437,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
   }
   chosen = cands[0]
   if recv_c2 = checker_self.ctx.match_recv, chosen.node.generic {
-    if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected, args) {
+    if subst_c2 = checker_self.container_subst(chosen, recv_c2, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), expected, args) {
       return checker_self.instantiate_method(chosen, subst_c2, loc)
     }
     // A defensive stop: the candidate was chosen by the same
@@ -1443,7 +1451,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
   if chosen.node.generic {
     // Found above with these same arguments (infer_subst or
     // subst_for_method, which is the same call).
-    if subst = checker_self.subst_for_method(chosen, owner, checker_self.lit_fit_tys(chosen.params, arg_tys, lits), expected) {
+    if subst = checker_self.subst_for_method(chosen, owner, checker_self.lit_fit_tys(chosen.params, arg_tys, lits, args), expected) {
       return checker_self.instantiate_method(chosen, subst, loc)
     }
     return nil
@@ -2954,41 +2962,45 @@ pub fn prefer_non_lazy_methods(cands: Array(FuncSig)): Array(FuncSig) {
   cands
 }
 
-// Prefer candidates that match via exact ty_assignable over candidates that
-// rely on container-literal or numeric-literal widening, and among remaining
-// candidates prefer keeping array literals as Arrays rather than adopting
-// them as Sets (including nested Set inside Array/Hash).
+// Whether arg_ty matches param_ty without widening element or numeric types,
+// including an array literal adopting a Set of the exact same element type
+// (at top level or nested inside Array/Hash).
+pub fn ty_exact_container_match(arg_ty: Ty, param_ty: Ty): Bool {
+  if ty_assignable(arg_ty, param_ty) {
+    return true
+  }
+  if arg_ty.is_nilable() && !param_ty.is_nilable() {
+    return false
+  }
+  at = if arg_ty.is_nilable() { ty_without_nil(arg_ty) } else { arg_ty }
+  pt = if param_ty.is_nilable() { ty_without_nil(param_ty) } else { param_ty }
+  if at.is_array() {
+    if pt.is_set() {
+      if ae = at.inner, pe = pt.key {
+        return ty_exact_container_match(ae, pe)
+      }
+    }
+    if pt.is_array() {
+      if ae = at.inner, pe = pt.inner {
+        return ty_exact_container_match(ae, pe)
+      }
+    }
+  }
+  if at.is_hash() && !at.is_set() && pt.is_hash() && !pt.is_set() {
+    if ak = at.key, pk = pt.key, av = at.val, pv = pt.val {
+      return ty_exact_container_match(ak, pk) && ty_exact_container_match(av, pv)
+    }
+  }
+  false
+}
+
+// Prefer keeping array literals as Arrays rather than adopting them as Sets
+// (including nested Set inside Array/Hash and generic Set(T)), and among
+// remaining candidates prefer exact concrete matches over candidates that
+// rely on container-literal or numeric-literal widening or type variables.
 pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_tys: Array(Ty)): Array(FuncSig) {
   if cands.size < 2 {
     return cands
-  }
-  exact: Array(FuncSig) = []
-  for sig in cands {
-    all_exact = true
-    for k, arg_ty in arg_tys {
-      if k < sig.params.size {
-        p = sig.params[k]
-        if type.ty_has_var(p) {
-          continue
-        }
-        if !arg_ty.is_fn() && checker_self.unwrap_fn_ty(p).is_some() {
-          continue
-        }
-        if !ty_assignable(arg_ty, p) {
-          all_exact = false
-          break
-        }
-      }
-    }
-    if all_exact {
-      exact.push(sig)
-    }
-  }
-  if exact.size > 0 && exact.size < cands.size {
-    cands = exact
-    if cands.size < 2 {
-      return cands
-    }
   }
   plain: Array(FuncSig) = []
   for sig in cands {
@@ -3002,8 +3014,39 @@ pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_
       plain.push(sig)
     }
   }
-  if plain.size > 0 {
-    return plain
+  if plain.size > 0 && plain.size < cands.size {
+    cands = plain
+    if cands.size < 2 {
+      return cands
+    }
+  }
+  exact: Array(FuncSig) = []
+  for sig in cands {
+    all_exact = true
+    had_concrete = false
+    for k, arg_ty in arg_tys {
+      if k < sig.params.size {
+        p = sig.params[k]
+        if type.ty_has_var(p) {
+          all_exact = false
+          break
+        }
+        if !arg_ty.is_fn() && checker_self.unwrap_fn_ty(p).is_some() {
+          continue
+        }
+        had_concrete = true
+        if !ty_exact_container_match(arg_ty, p) {
+          all_exact = false
+          break
+        }
+      }
+    }
+    if all_exact && had_concrete {
+      exact.push(sig)
+    }
+  }
+  if exact.size > 0 && exact.size < cands.size {
+    return exact
   }
   cands
 }

@@ -501,6 +501,9 @@ pub fn (checker_self: Checker) lit_numeric_fits(arg: Expr, got: Ty, pty: Ty): Bo
   if !checker_self.is_lit_expr(arg) || checker_self.lit_suffixed(arg) || !got.is_numeric() {
     return false
   }
+  if got.is_unsigned() && !ty_assignable(got, wt) {
+    return false
+  }
   if wt.is_unsigned() && arg.kind == ex_unary && arg.op == tk_minus {
     return false
   }
@@ -1579,7 +1582,7 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
     applied = subst_type_name(b.iface, fnn.type_params, arg_tns)
     caller_mod = checker_self.current_module
     checker_self.current_module = fnn.mod_name
-    ok = checker_self.use_impl_from(subst[idx], applied, loc, caller_mod)
+    ok = checker_self.use_impl_from_with_fallback(subst[idx], applied, loc, caller_mod, checker_self.current_inst_caller_mod)
     checker_self.current_module = caller_mod
     if !ok {
       return false
@@ -1916,6 +1919,10 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
 }
 
 pub fn (checker_self: Checker) use_impl_from(concrete: Ty, tn: TypeName, loc: Location, caller_mod: String): Bool {
+  checker_self.use_impl_from_with_fallback(concrete, tn, loc, caller_mod, "")
+}
+
+pub fn (checker_self: Checker) use_impl_from_with_fallback(concrete: Ty, tn: TypeName, loc: Location, caller_mod: String, fallback_mod: String): Bool {
   if tn.name == "Error" && tn.args.size == 0 {
     // `E: Error`: a type marked Error (a class, a struct or an enum).
     if concrete.error_mark {
@@ -1950,16 +1957,17 @@ pub fn (checker_self: Checker) use_impl_from(concrete: Ty, tn: TypeName, loc: Lo
       }
       key = iface_key_of(defn.mod_name, defn.name, args)
       tkey = impl_fact_type_key(concrete)
-      opt_vis = true
       if fact = checker_self.find_visible_impl(tkey, key, caller_mod) {
-        opt_vis = fact.vis
-      } else {
-        checker_self.fail(loc, "${concrete.show()} does not implement ${label}")
-        return false
+        if checker_self.count_witnesses(concrete, defn, args, caller_mod, label, fact.vis) == 1 {
+          return true
+        }
       }
-      n = checker_self.count_witnesses(concrete, defn, args, caller_mod, label, opt_vis)
-      if n == 1 {
-        return true
+      if fallback_mod.size > 0 && fallback_mod != caller_mod {
+        if fact = checker_self.find_visible_impl(tkey, key, fallback_mod) {
+          if checker_self.count_witnesses(concrete, defn, args, fallback_mod, label, fact.vis) == 1 {
+            return true
+          }
+        }
       }
       checker_self.fail(loc, "${concrete.show()} does not implement ${label}")
       return false
