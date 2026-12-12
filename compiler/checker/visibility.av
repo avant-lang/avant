@@ -609,7 +609,7 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
             return ty
           }
         }
-        if t.name == "Int" || t.name == "Int32" || t.name == "UInt32" || t.name == "UInt64" || t.name == "Float64" || t.name == "Bool" || t.name == "String" || t.name == "Bytes" || t.name == "Buf" || t.name == "Hasher" {
+        if t.name == "Int" || t.name == "Int8" || t.name == "Int16" || t.name == "Int32" || t.name == "Int64" || t.name == "UInt8" || t.name == "UInt16" || t.name == "UInt32" || t.name == "UInt64" || t.name == "Float32" || t.name == "Float64" || t.name == "Bool" || t.name == "String" || t.name == "Bytes" || t.name == "Buf" || t.name == "Hasher" {
           saved_b = checker_self.resolver.scope_mod
           checker_self.resolver.scope_mod = al.mod_name
           resolved_b = checker_self.resolver.resolve(t)
@@ -1029,6 +1029,9 @@ pub fn (checker_self: Checker) method_is_visible(fnn: Function, from_mod: String
     }
     return fnn.vis && (checker_self.imported_by(from_mod, vis_m) || (override_ok && checker_self.imported_by(checker_self.vis_mod_override, vis_m)))
   }
+  // Public methods and public interface opt-ins on user-defined types travel
+  // globally with the type once linked (matching checker/lambda.av fact_visible),
+  // whereas builtin owners above require imported_by from the caller's module.
   if fnn.vis {
     return true
   }
@@ -1646,7 +1649,7 @@ pub fn (checker_self: Checker) dispatch_qualified_call_as(expr: Expr, mod: Strin
     arg_tys.push(checker_self.check_call_arg(arg))
   }
   checker_self.call_mod = mod
-  matched = checker_self.match_func(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args))
+  matched = checker_self.match_func_args(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args), expr.args)
   checker_self.call_mod = ""
   if sig = matched {
     checker_self.fill_defaults(expr, sig.node)

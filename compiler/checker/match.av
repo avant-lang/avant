@@ -1351,6 +1351,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
       }
     }
     cands = checker_self.prefer_array_literals(cands, arg_tys)
+    cands = prefer_non_lazy_methods(cands)
     if cands.size > 1 {
       checker_self.fail_ambiguous_method(loc, "${shown}.${name}", cands)
       return nil
@@ -1394,6 +1395,17 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
           return nil
         }
       }
+      if all.size == 1 && !all[0].node.generic && arity_ok(all[0].node, arg_tys.size) && args.size == arg_tys.size {
+        lit_only = true
+        for k, arg_ty in arg_tys {
+          if !ty_assignable(arg_ty, all[0].params[k]) && !(checker_self.is_lit_expr(args[k]) && arg_ty.is_numeric() && all[0].params[k].is_numeric()) {
+            lit_only = false
+          }
+        }
+        if lit_only {
+          return all[0]
+        }
+      }
       if all.size > 0 {
         called = "${shown}.${name}"
         if checker_self.ctx.in_new && name == "initialize" {
@@ -1410,6 +1422,7 @@ pub fn (checker_self: Checker) match_method_args(owner: String, name: String, ar
     return nil
   }
   cands = checker_self.prefer_array_literals(cands, arg_tys)
+  cands = prefer_non_lazy_methods(cands)
   if cands.size > 1 {
     checker_self.fail_ambiguous_method(loc, "${shown}.${name}", cands)
     return nil
@@ -1484,14 +1497,15 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
     tname = recv.ident
     tmod = recv.mod_name
     use_pinned = is_pinned
-    if !checker_self.is_generic_template_in(tname, tmod) {
+    if !checker_self.is_generic_template_in(tname, tmod) && !(tmod.size == 0 && (tname == "Hash" || tname == "Set" || tname == "Array")) {
       if g = checker_self.resolve_generic_alias(tname, tmod, recv.loc) {
         tname = g.name
         tmod = g.mod_name
         use_pinned = true
       }
     }
-    if !checker_self.is_generic_template_in(tname, tmod) {
+    is_builtin_container = tmod.size == 0 && (tname == "Hash" || tname == "Set" || tname == "Array")
+    if !checker_self.is_generic_template_in(tname, tmod) && !is_builtin_container {
       return none
     }
     tn = TypeName.new(recv.loc, tname)
@@ -1502,6 +1516,10 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
         return none
       }
       tn.pinned = true
+    } else if is_builtin_container {
+      if !checker_self.type_parts_seen(tn) {
+        return none
+      }
     } else if tmod.size > 0 {
       if !checker_self.qualifier_ok(tmod, checker_self.current_module) || !checker_self.type_is_visible(tname, checker_self.current_module, tmod) {
         return none
@@ -1526,8 +1544,9 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
     rt = checker_self.resolve_in_module(tn)
     checker_self.pull_resolve()
     if !checker_self.has_err() {
+      owner = if container_owner(rt).size > 0 { container_owner(rt) } else { rt.name }
       for sig in checker_self.methods {
-        if sig.node.type_method && sig.owner == rt.name && sig.name == callee && (rt.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == rt.mod_name) {
+        if sig.node.type_method && sig.owner == owner && sig.name == callee && (rt.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == rt.mod_name) {
           return rt
         }
       }
@@ -1848,7 +1867,7 @@ pub fn (checker_self: Checker) fail_no_type_fn(loc: Location, recv: Expr, tn: St
 }
 
 pub fn is_builtin_type_name(name: String): Bool {
-  name == "Int" || name == "Int32" || name == "UInt32" || name == "UInt64" || name == "Bool" || name == "Float64" || name == "String" || name == "Array" || name == "Hash" || name == "Set" || name == "Buf" || name == "Bytes" || name == "Ptr"
+  name == "Int" || name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64" || name == "Bool" || name == "Float32" || name == "Float64" || name == "String" || name == "Array" || name == "Hash" || name == "Set" || name == "Buf" || name == "Bytes" || name == "Ptr"
 }
 
 // The enum a receiver names (`Tok`, `mod.Tok`), when it is a type name
@@ -2114,7 +2133,7 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
           } else if arity_ok(sig.node, arg_tys.size) {
             ok = true
             for k, arg_ty in arg_tys {
-              if !ty_assignable(arg_ty, sig.params[k]) && !(checker_self.is_lit_expr(expr.args[k]) && arg_ty.is_numeric() && sig.params[k].is_numeric()) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !checker_self.lit_arr_fits(expr.args[k], arg_ty, sig.params[k]) {
+              if !ty_assignable(arg_ty, sig.params[k]) && !checker_self.lit_numeric_fits(expr.args[k], arg_ty, sig.params[k]) && !(checker_self.is_empty_array_ty(arg_ty) && checker_self.empty_fits(arg_ty, sig.params[k])) && !checker_self.lit_set_fits(arg_ty, sig.params[k]) && !checker_self.lit_arr_fits(expr.args[k], arg_ty, sig.params[k]) {
                 ok = false
               }
             }
@@ -2129,6 +2148,7 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
   if cands.size == 0 {
     if saw_private {
       checker_self.fail(expr.loc, "${ty.show()}.${expr.callee} is private to module ${ty.mod_name}; mark it pub")
+      return checker_self.t_int()
     } else {
       all: Array(FuncSig) = []
       for sig in checker_self.methods {
@@ -2136,11 +2156,24 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
           all.push(sig)
         }
       }
-      // type_call_target found a type-level function of this name on
-      // ty, so all is never empty.
-      checker_self.fail_no_fit(expr.loc, "${ty.show()}.${expr.callee}", all, arg_tys)
+      if all.size == 1 && !all[0].node.generic && arity_ok(all[0].node, arg_tys.size) {
+        lit_only = true
+        for k, arg_ty in arg_tys {
+          if !ty_assignable(arg_ty, all[0].params[k]) && !(checker_self.is_lit_expr(expr.args[k]) && arg_ty.is_numeric() && all[0].params[k].is_numeric()) {
+            lit_only = false
+          }
+        }
+        if lit_only {
+          cands.push(all[0])
+        }
+      }
+      if cands.size == 0 {
+        // type_call_target found a type-level function of this name on
+        // ty, so all is never empty.
+        checker_self.fail_no_fit(expr.loc, "${ty.show()}.${expr.callee}", all, arg_tys)
+        return checker_self.t_int()
+      }
     }
-    return checker_self.t_int()
   }
   cands = checker_self.prefer_array_literals(cands, arg_tys)
   if cands.size > 1 {
@@ -2402,7 +2435,7 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owne
     if deferred[i] == 1 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
       if fty = checker_self.unwrap_fn_ty(pty) {
-        if checker_self.fn_param_needs_type(fty) && !checker_self.deferred_arg_supplies_types(args[i], fty) {
+        if !checker_self.deferred_arg_supplies_types(args[i], fty) {
           return false
         }
       } else {
@@ -2633,6 +2666,7 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     }
     cands = checker_self.collect_method_deferred(expr, object, owner, object.mod_name, deferred, ctypes)
     cands = checker_self.prefer_array_literals(cands, ctypes)
+    cands = prefer_non_lazy_methods(cands)
     if cands.size > 1 {
       checker_self.fail_ambiguous_method(expr.loc, "${shown}.${expr.callee}", cands)
       return checker_self.t_int()
@@ -2691,7 +2725,7 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
 pub fn (checker_self: Checker) int_literal_flags(args: Array(Expr)): Array(Bool) {
   flags: Array(Bool) = []
   for a in args {
-    flags.push(checker_self.is_lit_expr(a))
+    flags.push(checker_self.is_lit_expr(a) && !checker_self.lit_suffixed(a))
   }
   flags
 }
@@ -2853,22 +2887,115 @@ pub fn (checker_self: Checker) fail_no_fit(loc: Location, shown: String, sigs: A
   checker_self.fail(loc, "no overload of ${shown} takes ${checker_self.arg_types_text(arg_tys)}: ${list.to_s()}")
 }
 
-// Candidates that take an array literal as the array it is, when another
-// candidate would make it a Set (`f(a: Array(Int))` and `f(s: Set(Int))`
-// given `[1, 2]`): a literal is an array where an array fits.
+// Whether adopting arg_ty into param_ty turns an array literal (at top level
+// or nested inside Array/Hash) into a Set.
+pub fn ty_adopts_set(arg_ty: Ty, param_ty: Ty): Bool {
+  at = if arg_ty.is_nilable() { ty_without_nil(arg_ty) } else { arg_ty }
+  pt = if param_ty.is_nilable() { ty_without_nil(param_ty) } else { param_ty }
+  if at.is_array() {
+    if pt.is_set() {
+      return true
+    }
+    if pt.is_array() {
+      if ae = at.inner, pe = pt.inner {
+        return ty_adopts_set(ae, pe)
+      }
+    }
+  }
+  if at.is_hash() && !at.is_set() && pt.is_hash() && !pt.is_set() {
+    if ak = at.key, pk = pt.key, ty_adopts_set(ak, pk) {
+      return true
+    }
+    if av = at.val, pv = pt.val, ty_adopts_set(av, pv) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn sig_params_same(a: FuncSig, b: FuncSig): Bool {
+  if a.params.size != b.params.size {
+    return false
+  }
+  for i in 0..a.params.size {
+    if !a.params[i].same_as(b.params[i]) {
+      return false
+    }
+  }
+  true
+}
+
+// When an explicit (non-lazy) method and a compiler-synthesized lazy method
+// match with identical parameter types, prefer the explicit method.
+pub fn prefer_non_lazy_methods(cands: Array(FuncSig)): Array(FuncSig) {
+  if cands.size < 2 {
+    return cands
+  }
+  out: Array(FuncSig) = []
+  for sig in cands {
+    if sig.node.lazy {
+      shadowed = false
+      for other in cands {
+        if !other.node.lazy && sig_params_same(other, sig) {
+          shadowed = true
+          break
+        }
+      }
+      if !shadowed {
+        out.push(sig)
+      }
+    } else {
+      out.push(sig)
+    }
+  }
+  if out.size > 0 {
+    return out
+  }
+  cands
+}
+
+// Prefer candidates that match via exact ty_assignable over candidates that
+// rely on container-literal or numeric-literal widening, and among remaining
+// candidates prefer keeping array literals as Arrays rather than adopting
+// them as Sets (including nested Set inside Array/Hash).
 pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_tys: Array(Ty)): Array(FuncSig) {
   if cands.size < 2 {
     return cands
+  }
+  exact: Array(FuncSig) = []
+  for sig in cands {
+    all_exact = true
+    for k, arg_ty in arg_tys {
+      if k < sig.params.size {
+        p = sig.params[k]
+        if type.ty_has_var(p) {
+          continue
+        }
+        if !arg_ty.is_fn() && checker_self.unwrap_fn_ty(p).is_some() {
+          continue
+        }
+        if !ty_assignable(arg_ty, p) {
+          all_exact = false
+          break
+        }
+      }
+    }
+    if all_exact {
+      exact.push(sig)
+    }
+  }
+  if exact.size > 0 && exact.size < cands.size {
+    cands = exact
+    if cands.size < 2 {
+      return cands
+    }
   }
   plain: Array(FuncSig) = []
   for sig in cands {
     adopts = false
     for k, arg_ty in arg_tys {
-      if k < sig.params.size && arg_ty.lit_arr {
-        pt = if sig.params[k].is_nilable() { ty_without_nil(sig.params[k]) } else { sig.params[k] }
-        if pt.is_set() {
-          adopts = true
-        }
+      if k < sig.params.size && ty_adopts_set(arg_ty, sig.params[k]) {
+        adopts = true
       }
     }
     if !adopts {

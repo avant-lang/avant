@@ -1555,9 +1555,10 @@ pub class Checker {
           self.ctx.switch_stmt = true
         }
         tail_switch = at_tail && !expected.is_void() && expr.kind == ex_switch && expr.op != tk_return
-        if at_tail && !expected.is_void() && is_int_literal(expr) {
-          // A literal tail adopts the result type, as `return 0` does
-          // (an Int32 function may end in `0`).
+        if at_tail && !expected.is_void() && (expr.kind == ex_array || expr.kind == ex_hash_lit || is_lit_expr(expr)) {
+          // A literal or container literal tail adopts the result type, as
+          // `return ...` does (an Int32 function may end in `0` or `-1`, and
+          // container literals widen their elements or become a Set).
           got = check_expr_as(expr, expected)
         } else if tail_switch && !switch_arms_leave(expr) {
           // A last switch (or if used as a value) sees the result type,
@@ -3934,6 +3935,13 @@ pub class Checker {
       if obj.kind == ex_name && obj.type_args.size > 0 {
         if (obj_pinned || !root_is_value(if obj.mod_name.size > 0 { first_mod_seg(obj.mod_name) } else { obj.ident })) && is_generic_template_in(obj.ident, obj.mod_name) {
           take_type_app(obj)
+        } else if (obj_pinned || !root_is_value(obj.ident)) && obj.mod_name.size == 0 && (obj.ident == "Hash" || obj.ident == "Set" || obj.ident == "Array") {
+          if expr.ident == "new" {
+            bare_call(expr, expr.loc, "new")
+            return t_int()
+          }
+          fail_no_type_fn(expr.loc, obj, obj.ident, expr.ident)
+          return t_int()
         } else {
           call = type_app_as_call(obj)
           expr.object = call
@@ -5179,6 +5187,12 @@ pub class Checker {
         expr.mod_name = t.mod_name
         expr.type_args = t.args
         alias_pinned = t.pinned
+      } else {
+        why = alias_not_value_text(expr.type_name, expr.loc)
+        if why.size > 0 {
+          fail(expr.loc, why)
+          return t_int()
+        }
       }
     } else if expr.mod_name.size > 0 && expr.type_args.size == 0 && qualifier_ok(expr.mod_name, self.current_module) {
       if t = self.alias_value_target_name_in(expr.mod_name, expr.type_name, expr.loc) {
@@ -5186,6 +5200,12 @@ pub class Checker {
         expr.mod_name = t.mod_name
         expr.type_args = t.args
         alias_pinned = t.pinned
+      } else {
+        why = self.alias_not_value_text_in(expr.mod_name, expr.type_name, expr.loc)
+        if why.size > 0 {
+          fail(expr.loc, why)
+          return t_int()
+        }
       }
     }
     drop_struct_defaults(expr)
@@ -5636,13 +5656,7 @@ pub class Checker {
       for i2 in 0..got_names.size {
         if field_ty = ty.field_named(got_names[i2]) {
           check_field_visible(ty, got_names[i2], expr.loc)
-          g2 = gots[i2]
-          if g2.lit_arr && got_exprs[i2].kind == ex_array {
-            wt = if field_ty.is_nilable() { ty_without_nil(field_ty) } else { field_ty }
-            if wt.is_set() && lit_set_fits(g2, field_ty) {
-              g2 = adopt_set_literal(got_exprs[i2], wt)
-            }
-          }
+          g2 = fit_call_arg(got_exprs[i2], gots[i2], field_ty)
           if !ty_assignable(g2, field_ty) {
             // A defensive stop: each value unified with its field's pattern
             // above, which for every form tried implies it fits the solved
@@ -6061,12 +6075,18 @@ pub class Checker {
 
   // A call's argument, checked before the call picks its function: a bare
   // integer literal may be above Int's range (the parameter decides).
-  fn array_has_enum_lit(e: Expr): Bool {
-    for el in e.elems {
-      if el.kind == ex_enum_lit {
+  fn array_needs_target_ty(e: Expr): Bool {
+    for i, el in e.elems {
+      if el.kind == ex_enum_lit || el.kind == ex_nil {
         return true
       }
-      if el.kind == ex_array && array_has_enum_lit(el) {
+      if i == 0 && is_empty_array(el) {
+        return true
+      }
+      if el.kind == ex_array && el.elems.size > 0 && array_needs_target_ty(el) {
+        return true
+      }
+      if el.kind == ex_hash_lit && el.elems.size > 0 && hash_needs_target_ty(el) {
         return true
       }
     }
@@ -6077,16 +6097,26 @@ pub class Checker {
     if e.elems.size == 0 {
       return false
     }
-    first_k = -1
-    i = 1
-    while i < e.elems.size {
-      v = e.elems[i]
+    first_v = -1
+    i = 0
+    while i + 1 < e.elems.size {
+      k = e.elems[i]
+      if k.kind == ex_enum_lit || k.kind == ex_nil || is_empty_array(k) {
+        return true
+      }
+      if k.kind == ex_array && array_needs_target_ty(k) {
+        return true
+      }
+      if k.kind == ex_hash_lit && hash_needs_target_ty(k) {
+        return true
+      }
+      v = e.elems[i + 1]
       if v.kind == ex_enum_lit || v.kind == ex_hash_lit || v.kind == ex_array || v.kind == ex_nil {
         return true
       }
-      if first_k < 0 {
-        first_k = v.kind
-      } else if v.kind != first_k {
+      if first_v < 0 {
+        first_v = v.kind
+      } else if v.kind != first_v {
         return true
       }
       i += 2
@@ -6217,7 +6247,7 @@ pub class Checker {
       }
       return empty_array_ty()
     }
-    if e.kind == ex_array && e.elems.size > 0 && array_has_enum_lit(e) {
+    if e.kind == ex_array && e.elems.size > 0 && array_needs_target_ty(e) {
       if expr_has_spawn(e) {
         self.pre_register_deferred_spawns(e)
       }
@@ -6376,6 +6406,34 @@ pub class Checker {
       return true
     }
     op == tk_greater_greater
+  }
+
+  fn float_arith_op(op: Int): Bool {
+    op == tk_plus || op == tk_minus || op == tk_star || op == tk_slash
+  }
+
+  fn lit_expr_has_int_only_op(e: Expr): Bool {
+    if e.kind == ex_unary {
+      if e.op == tk_tilde {
+        return true
+      }
+      if inner = e.inner {
+        return lit_expr_has_int_only_op(inner)
+      }
+      return false
+    }
+    if e.kind == ex_binary {
+      if !float_arith_op(e.op) {
+        return true
+      }
+      if l = e.left, lit_expr_has_int_only_op(l) {
+        return true
+      }
+      if r = e.right, lit_expr_has_int_only_op(r) {
+        return true
+      }
+    }
+    false
   }
 
   // + - * / % & | ^ and the wrapping operators: their result is their
@@ -6598,7 +6656,7 @@ pub class Checker {
       if left_lit {
         rfirst = check_expr(r)
         self.register_spawn_pending_expr(r, "")
-        if rfirst.is_integer() || rfirst.is_float() {
+        if rfirst.is_integer() || (rfirst.is_float() && float_arith_op(op)) {
           left = check_expr_as(l, rfirst)
           right = rfirst
           return binary_typed(expr, l, r, op, left, right)
@@ -6609,7 +6667,7 @@ pub class Checker {
       // Two literals take the integer type the context wants (`x:
       // Int32 = 46340 * 46340`), as one literal does.
       left = t_int()
-      if has_want && is_lit_expr(l) && is_lit_expr(r) && ((want.is_integer() && (arith_op(op) || shift_op(op))) || (want.is_float() && arith_op(op))) {
+      if has_want && is_lit_expr(l) && is_lit_expr(r) && ((want.is_integer() && (arith_op(op) || shift_op(op))) || (want.is_float() && float_arith_op(op))) {
         left = check_expr_as(l, want)
       } else {
         left = check_expr(l)
@@ -7376,6 +7434,12 @@ pub class Checker {
     }
     we_inner = if we.is_nilable() { ty_without_nil(we) } else { we }
     if is_lit_expr(el) && !lit_suffixed(el) && eg.is_numeric() && (we_inner.is_integer() || we_inner.is_float()) {
+      if we_inner.is_unsigned() && el.kind == ex_unary && el.op == tk_minus {
+        return false
+      }
+      if we_inner.is_float() && lit_expr_has_int_only_op(el) {
+        return false
+      }
       return true
     }
     false
@@ -7895,7 +7959,7 @@ pub class Checker {
         }
         none: Ty? = nil
         self.ctx.in_new = true
-        found = match_method(ty.name, "initialize", arg_tys, none, expr.loc, shown, ty.mod_name, int_literal_flags(expr.args))
+        found = match_method_args(ty.name, "initialize", arg_tys, none, expr.loc, shown, ty.mod_name, int_literal_flags(expr.args), expr.args)
         self.ctx.in_new = false
         if sig = found {
           fill_defaults(expr, sig.node)
@@ -8331,6 +8395,96 @@ pub class Checker {
     got
   }
 
+  fn check_builtin_container_alias_new(expr: Expr, recv: Expr): Ty {
+    if expr.field_exprs.size > 0 {
+      fail(expr.loc, "${recv.ident}.new does not take named arguments")
+      return t_int()
+    }
+    if recv.ident == "Hash" {
+      if recv.type_args.size != 2 {
+        fail(recv.loc, "Hash takes 2 type arguments, got ${recv.type_args.size}")
+        return t_int()
+      }
+      if _ = expr.block {
+        fail(expr.loc, "Hash(K, V).new does not take a block")
+        return t_int()
+      }
+      if expr.args.size > 1 {
+        fail(expr.loc, "Hash(K, V).new takes at most 1 argument")
+        return t_int()
+      }
+      expr.kind = ex_hash_new
+      expr.ident = ""
+      expr.receiver = nil
+      expr.key_type = recv.type_args[0]
+      expr.val_type = recv.type_args[1]
+      expr.size_expr = nil
+      if expr.args.size == 1 {
+        expr.size_expr = expr.args[0]
+      }
+      expr.args = []
+      expr.bare_name = nil
+      return check_hash_new(expr)
+    }
+    if recv.ident == "Set" {
+      if recv.type_args.size != 1 {
+        fail(recv.loc, "Set takes 1 type argument, got ${recv.type_args.size}")
+        return t_int()
+      }
+      if _ = expr.block {
+        fail(expr.loc, "Set(T).new does not take a block")
+        return t_int()
+      }
+      if expr.args.size != 0 {
+        fail(expr.loc, "Set(T).new takes no arguments")
+        return t_int()
+      }
+      expr.kind = ex_hash_new
+      expr.ident = "Set"
+      expr.receiver = nil
+      expr.key_type = recv.type_args[0]
+      expr.val_type = nil
+      expr.size_expr = nil
+      expr.args = []
+      expr.bare_name = nil
+      return check_set_new(expr)
+    }
+    if recv.type_args.size != 1 {
+      fail(recv.loc, "Array takes 1 type argument, got ${recv.type_args.size}")
+      return t_int()
+    }
+    has_block = if _ = expr.block { true } else { false }
+    if expr.args.size == 2 && !has_block && expr.args[1].kind == ex_lambda {
+      if lb = expr.args[1].block, lb.paren {
+        sz = expr.args[0]
+        expr.callee = "Array.new"
+        expr.receiver = nil
+        expr.elem_type = recv.type_args[0]
+        expr.args = [sz]
+        expr.block = lb
+        return check_array_build(expr)
+      }
+    }
+    if has_block {
+      fail(expr.loc, "Array(T).new does not take a trailing block; write Array(T).new(n, (i) { ... })")
+      return t_int()
+    }
+    if expr.args.size < 1 || expr.args.size > 2 {
+      fail(expr.loc, "Array(T).new takes 1 or 2 arguments, got ${expr.args.size}")
+      return t_int()
+    }
+    expr.kind = ex_array_new
+    expr.receiver = nil
+    expr.elem_type = recv.type_args[0]
+    expr.size_expr = expr.args[0]
+    expr.elems = []
+    if expr.args.size == 2 {
+      expr.elems.push(expr.args[1])
+    }
+    expr.args = []
+    check_array_new(expr)
+  }
+
   pub fn check_method_call_of(expr: Expr, recv: Expr, has_want: Bool, want: Ty): Ty {
     recv = flatten_module_receiver(recv)
     recv_pinned = false
@@ -8409,6 +8563,15 @@ pub class Checker {
           }
           return t_int()
         }
+      } else if (recv_pinned || !root_is_value(recv.ident)) && recv.mod_name.size == 0 && (recv.ident == "Hash" || recv.ident == "Set" || recv.ident == "Array") {
+        if expr.callee == "new" {
+          return check_builtin_container_alias_new(expr, recv)
+        }
+        if ty = type_call_target_pinned(recv, expr.callee, recv_pinned) {
+          return check_type_call(expr, ty)
+        }
+        fail_no_type_fn(expr.loc, recv, recv.ident, expr.callee)
+        return t_int()
       } else {
         if expr.callee == "new" {
           if f = find_fn(recv.ident) {

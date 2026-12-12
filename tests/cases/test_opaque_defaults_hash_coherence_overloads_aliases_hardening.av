@@ -1,0 +1,345 @@
+// Regression tests covering opaque elision on hook and initializer parameter
+// defaults, cross-module Hash/Set foreign-key coherence, exact-match and
+// nested-Set overload preference, invisible non-meeting witness methods,
+// explicit non-lazy method preference over synthesized lazy methods, builtin
+// generic container aliases, nested container argument matching in constructors,
+// qualified calls, and user operators, implicit tail-return container widening,
+// deferred empty/nil/enum-key/nested-hash container arguments, unsigned-neg and
+// float-bitwise/remainder and suffixed-literal guards, deferred generic and
+// overloaded lambda dispatch with nilable numeric arguments, generic struct
+// literal post-solve field adoption, late opt-in default equals/hash, duplicate
+// private opt-ins, generic bounds from opt-in modules, per-module equals/hash
+// pairing, and union/scalar alias diagnostics.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque elision on hook parameter defaults and initializer parameter
+  // defaults (after an earlier checked constructor call).
+  t.test("opaque-elision-hook-and-init-param-defaults", () {
+    p_hook = "${dir}/opaque_hook_param_default.av"
+    _ = fs.write(p_hook, "fn run_cb: Int {\n  f: fn(): Int = () {\n    1\n  }\n  f()\n}\n\nclass MyIter {\n  pub done: Bool\n\n  pub fn initialize {\n    self.done = false\n  }\n\n  pub fn next(x: Int = run_cb()): Int? {\n    _ = x\n    if self.done {\n      return nil\n    }\n    self.done = true\n    1\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    late()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn late {\n  it = MyIter.new()\n  for v in it {\n    _ = v\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_hook]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_hook_param_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "hook parameter default calling indirect closure preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_hook_param_default.av")
+    }
+    if run_res = process.output(compiler, ["run", p_hook]) {
+      t.check_eq(run_res.status, 0, "opaque_hook_param_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_hook_param_default prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_hook_param_default.av")
+    }
+
+    p_init = "${dir}/opaque_init_param_default.av"
+    _ = fs.write(p_init, "fn run_cb: Int {\n  f: fn(): Int = () {\n    0\n  }\n  f()\n}\n\nclass C {\n  pub x: Int\n\n  pub fn initialize(self.x = run_cb()) {}\n}\n\nfn helper {\n  _ = C.new(1)\n  late()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn late {\n  _ = C.new()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_init]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_init_param_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "unchecked C.new() after checked C.new(1) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_init_param_default.av")
+    }
+    if run_res = process.output(compiler, ["run", p_init]) {
+      t.check_eq(run_res.status, 0, "opaque_init_param_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_init_param_default prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_init_param_default.av")
+    }
+    nil
+  })
+
+  // 2. Cross-module Hash/Set foreign-key coherence.
+  t.test("foreign-key-hash-set-coherence", () {
+    sub = "${dir}/foreign_key_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Pair {\n  pub x: Int\n  pub y: Int\n}\n")
+    p_b_hash = "${sub}/b_hash.av"
+    _ = fs.write(p_b_hash, "import a\n\nfn (p: a.Pair) equals(other: a.Pair): Bool {\n  p.x == other.x\n}\n\nfn (p: a.Pair) hash(h: Hasher) {\n  h.add(p.x)\n}\n\nfn main {\n  m = Hash(a.Pair, Int).new()\n  m[a.Pair { x: 1, y: 2 }] = 10\n  puts(m.size)\n}\n")
+    if res = process.output(compiler, ["run", p_b_hash]) {
+      t.check(res.status > 0 && res.status < 128, "foreign type with local equals/hash rejected as Hash key: ${res.stderr}")
+      t.check(res.stderr.contains("cannot use foreign type"), "Hash key refusal mentions foreign type: ${res.stderr}")
+      t.check(res.stderr.contains("wrap it in a local struct"), "Hash key refusal suggests local struct wrapper: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run foreign_key_dir/b_hash.av")
+    }
+
+    p_b_set = "${sub}/b_set.av"
+    _ = fs.write(p_b_set, "import a\n\nfn (p: a.Pair) equals(other: a.Pair): Bool {\n  p.x == other.x\n}\n\nfn (p: a.Pair) hash(h: Hasher) {\n  h.add(p.x)\n}\n\nfn main {\n  s = Set(a.Pair).new()\n  _ = s.add(a.Pair { x: 1, y: 2 })\n  puts(s.size)\n}\n")
+    if res = process.output(compiler, ["run", p_b_set]) {
+      t.check(res.status > 0 && res.status < 128, "foreign type with local equals/hash rejected as Set element: ${res.stderr}")
+      t.check(res.stderr.contains("cannot use foreign type"), "Set element refusal mentions foreign type: ${res.stderr}")
+      t.check(res.stderr.contains("wrap it in a local struct"), "Set element refusal suggests local struct wrapper: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run foreign_key_dir/b_set.av")
+    }
+
+    _ = fs.write("${sub}/b.av", "import a\n\nfn (p: a.Pair) equals(other: a.Pair): Bool {\n  p.x == other.x\n}\n\nfn (p: a.Pair) hash(h: Hasher) {\n  h.add(p.x)\n}\n\npub fn same_x(p: a.Pair, q: a.Pair): Bool {\n  p == q\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import a\nimport b\n\nfn main {\n  p1 = a.Pair { x: 1, y: 2 }\n  p2 = a.Pair { x: 1, y: 3 }\n  m = Hash(a.Pair, Int).new()\n  m[p1] = 10\n  m[p2] = 20\n  s = Set(a.Pair).new()\n  _ = s.add(p1)\n  _ = s.add(p2)\n  puts(\"\${b.same_x(p1, p2)},\${m.size},\${m[p1] ?? 0},\${m[p2] ?? 0},\${s.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "main uses structural Hash/Set on foreign type cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,2,10,20,2", "structural Hash/Set ignores invisible foreign private equals/hash")
+    } else _ {
+      t.fail("failed to run foreign_key_dir/main.av")
+    }
+    nil
+  })
+
+  // 3. Overload preference for exact matches and nested Set adoption.
+  t.test("overload-exact-match-and-nested-set-preference", () {
+    p = "${dir}/overload_exact_nested_set.av"
+    _ = fs.write(p, "fn f(x: Array(Int)): String {\n  \"arr_int:\${x.size}\"\n}\n\nfn f(x: Array(Float64)): String {\n  \"arr_f64:\${x.size}\"\n}\n\nfn g(x: Array(Array(Int))): String {\n  \"arr_arr:\${x.size}\"\n}\n\nfn g(x: Array(Set(Int))): String {\n  \"arr_set:\${x.size}\"\n}\n\nfn h(x: Hash(String, Int)): String {\n  \"hash_int:\${x.size}\"\n}\n\nfn h(x: Hash(String, Float64)): String {\n  \"hash_f64:\${x.size}\"\n}\n\nfn main {\n  puts(\"\${f([1, 2])}|\${g([[1, 2]])}|\${h([\"a\": 1])}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "exact-match and nested-Set overloads compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "arr_int:2|arr_arr:1|hash_int:1", "exact matches and nested Array over Set win overload resolution")
+    } else _ {
+      t.fail("failed to run overload_exact_nested_set.av")
+    }
+    nil
+  })
+
+  // 4. Invisible non-meeting witness methods and non-lazy method preference
+  // over synthesized pub lazy equality.
+  t.test("witness-visibility-and-non-lazy-method-preference", () {
+    sub_priv = "${dir}/witness_priv_dir"
+    _ = fs.make_dir(sub_priv)
+    _ = fs.write("${sub_priv}/ia.av", "pub interface A {\n  fn tag: Int {\n    1\n  }\n}\n")
+    _ = fs.write("${sub_priv}/ib.av", "pub interface B {\n  fn tag: Int {\n    2\n  }\n}\n")
+    _ = fs.write("${sub_priv}/a.av", "pub struct Box {\n  pub v: Int\n}\n")
+    _ = fs.write("${sub_priv}/m1.av", "import a\nimport ia\n\na.Box: ia.A\n\nfn get_a(x: T: ia.A): Int {\n  x.tag()\n}\n\npub fn run: Int {\n  get_a(a.Box { v: 1 })\n}\n")
+    _ = fs.write("${sub_priv}/m2.av", "import a\nimport ib\n\na.Box: ib.B\n\nfn get_b(x: T: ib.B): Int {\n  x.tag()\n}\n\npub fn run: Int {\n  get_b(a.Box { v: 2 })\n}\n")
+    p_priv = "${sub_priv}/main.av"
+    _ = fs.write(p_priv, "import m1\nimport m2\n\nfn main {\n  puts(\"\${m1.run()},\${m2.run()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_priv]) {
+      t.check_eq(res.status, 0, "independent private opt-ins with same default method name compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2", "independent private opt-ins dispatch to their own interface defaults")
+    } else _ {
+      t.fail("failed to run witness_priv_dir/main.av")
+    }
+
+    sub_lazy = "${dir}/non_lazy_pref_dir"
+    _ = fs.make_dir(sub_lazy)
+    _ = fs.write("${sub_lazy}/a.av", "pub struct S {\n  pub x: Int\n}\n")
+    _ = fs.write("${sub_lazy}/m1.av", "import a\n\nfn (s: a.S) equals(other: a.S): Bool {\n  _ = s\n  _ = other\n  true\n}\n\nfn (s: a.S) hash(h: Hasher) {\n  _ = s\n  h.add(0)\n}\n\npub fn check: Bool {\n  a.S { x: 1 } == a.S { x: 2 }\n}\n")
+    p_lazy = "${sub_lazy}/main.av"
+    _ = fs.write(p_lazy, "import a\nimport m1\n\ninterface Eq(T) {\n  fn equals(other: T): Bool\n}\n\na.S: Eq(a.S)\n\nfn main {\n  puts(\"\${m1.check()},\${a.S { x: 1 } == a.S { x: 2 }}\")\n}\n")
+    if res = process.output(compiler, ["run", p_lazy]) {
+      t.check_eq(res.status, 0, "private external equals beats synthesized pub lazy == without ambiguity: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false", "m1 uses private equals while main uses synthesized Eq")
+    } else _ {
+      t.fail("failed to run non_lazy_pref_dir/main.av")
+    }
+    nil
+  })
+
+  // 5. Builtin generic container aliases (bare and module-qualified) and
+  // type-level diagnostics for unknown methods/fields.
+  t.test("builtin-container-aliases-and-type-level-diagnostics", () {
+    sub = "${dir}/container_alias_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub type MyHash = Hash(String, Int)\npub type MySet = Set(Int)\npub type MyArray = Array(Int)\n")
+    p_ok = "${sub}/main.av"
+    _ = fs.write(p_ok, "import m\n\ntype LocalHash = Hash(String, Int)\ntype LocalSet = Set(Int)\ntype LocalArray = Array(Int)\n\nfn main {\n  h1 = LocalHash.new()\n  h1[\"a\"] = 1\n  s1 = LocalSet.new()\n  _ = s1.add(5)\n  a1 = LocalArray.new(3, 7)\n  a2 = LocalArray.new(3, (i) { i + 1 })\n  h2 = m.MyHash.new()\n  h2[\"b\"] = 2\n  s2 = m.MySet.new()\n  _ = s2.add(9)\n  a3 = m.MyArray.new(4, 0)\n  a4 = m.MyArray.new(3, (i) { i * 2 })\n  puts(\"\${h1[\"a\"] ?? 0},\${s1.size},\${a1.size}:\${a1[0]},\${a2[2]}|\${h2[\"b\"] ?? 0},\${s2.size},\${a3.size}:\${a3[3]},\${a4[0]},\${a4[1]},\${a4[2]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "bare and module-qualified builtin container aliases compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,1,3:7,3|2,1,4:0,0,2,4", "builtin container aliases construct expected values")
+    } else _ {
+      t.fail("failed to run container_alias_dir/main.av")
+    }
+
+    p_bad_call = "${sub}/bad_call.av"
+    _ = fs.write(p_bad_call, "import m\n\nfn main {\n  _ = m.MyHash.bogus()\n}\n")
+    if res = process.output(compiler, ["run", p_bad_call]) {
+      t.check(res.status > 0 && res.status < 128, "m.MyHash.bogus() fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("has no type-level function bogus"), "m.MyHash.bogus() emits type-level diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown function Hash"), "m.MyHash.bogus() does not report unknown function Hash: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run container_alias_dir/bad_call.av")
+    }
+
+    p_bad_field = "${sub}/bad_field.av"
+    _ = fs.write(p_bad_field, "import m\n\nfn main {\n  _ = m.MyHash.bogus\n}\n")
+    if res = process.output(compiler, ["run", p_bad_field]) {
+      t.check(res.status > 0 && res.status < 128, "m.MyHash.bogus fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("has no type-level function bogus"), "m.MyHash.bogus emits type-level diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown function Hash"), "m.MyHash.bogus does not report unknown function Hash: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run container_alias_dir/bad_field.av")
+    }
+    nil
+  })
+
+  // 6. Nested container argument matching in constructors, qualified calls,
+  // and user operators.
+  t.test("nested-container-args-in-ctors-qualified-calls-and-ops", () {
+    sub = "${dir}/nested_match_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub fn pick(x: Array(Array(Int?))): String {\n  \"nested:\${x.size}:\${x[0].size}\"\n}\n\npub fn pick(x: Int): String {\n  \"int:\${x}\"\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nclass Holder {\n  pub total: Float64\n\n  pub fn initialize(xs: Array(Array(Float64))) {\n    self.total = xs[0][0] + xs[0][1]\n  }\n}\n\nstruct Acc {\n  pub base: Float64\n\n  pub fn +(xs: Array(Array(Float64))): Float64 {\n    self.base + xs[0][0] + xs[0][1]\n  }\n}\n\nfn main {\n  h = Holder.new([[1, 2]])\n  q = m.pick([[1, 2]])\n  a = Acc { base: 0.5 } + [[1, 2]]\n  puts(\"\${h.total}|\${q}|\${a}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "nested container args in ctor, qualified call, and user op compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3.0|nested:1:2|3.5", "nested container args widen and dispatch properly")
+    } else _ {
+      t.fail("failed to run nested_match_dir/main.av")
+    }
+    nil
+  })
+
+  // 7. Implicit tail-return container/literal widening and deferred empty,
+  // nil, enum-key, and nested-hash container arguments.
+  t.test("implicit-tail-return-and-deferred-container-args", () {
+    p = "${dir}/tail_and_deferred_containers.av"
+    _ = fs.write(p, "enum Color {\n  red\n  blue\n}\n\nfn tail_arr: Array(Array(Float64)) {\n  [[1, 2], []]\n}\n\nfn tail_hash: Hash(String, Array(Int?)) {\n  [\"a\": [1, 2], \"b\": []]\n}\n\nfn tail_set: Set(Int) {\n  [1, 2]\n}\n\nfn tail_i32: Int32 {\n  -1\n}\n\nfn take_nested_empty(xs: Array(Array(Int))): Int {\n  xs.size * 10 + xs[1][0]\n}\n\nfn take_enum_hash(m: Hash(Color, Int)): Int {\n  (m[:red] ?? 0) + (m[:blue] ?? 0)\n}\n\nfn take_nil_arr(xs: Array(Int?)): Int {\n  xs.size\n}\n\nfn take_nested_hash(xs: Array(Hash(String, Color))): Bool {\n  if c = xs[0][\"a\"] {\n    c == :red\n  } else {\n    false\n  }\n}\n\nfn main {\n  a = tail_arr()\n  h = tail_hash()\n  s = tail_set()\n  n = tail_i32()\n  lf: fn(): Array(Array(Float64)) = () {\n    [[1, 2], []]\n  }\n  la = lf()\n  r1 = take_nested_empty([[], [1]])\n  r2 = take_enum_hash([:red: 1, :blue: 2])\n  r3 = take_nil_arr([1, nil])\n  r4 = take_nested_hash([[\"a\": :red]])\n  puts(\"\${a.size}:\${a[0][0]},\${h.size},\${s.size},\${n},\${la.size}:\${la[0][1]}|\${r1},\${r2},\${r3},\${r4}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "implicit tail-return and deferred container args compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:1.0,2,2,-1,2:2.0|21,3,2,true", "implicit tail-return and deferred container args produce expected values")
+    } else _ {
+      t.fail("failed to run tail_and_deferred_containers.av")
+    }
+    nil
+  })
+
+  // 8. Unsigned-neg, float-bitwise/remainder, and suffixed-literal guards.
+  t.test("numeric-literal-guards-and-overloads", () {
+    p_ok = "${dir}/numeric_guards_ok.av"
+    _ = fs.write(p_ok, "fn f(x: Array(Array(UInt32))): String {\n  \"u32:\${x.size}\"\n}\n\nfn f(x: Array(Array(Int32))): String {\n  \"i32:\${x[0][0]}\"\n}\n\nfn g(x: Array(Array(Float64))): String {\n  \"f64:\${x.size}\"\n}\n\nfn g(x: Array(Array(Int32))): String {\n  \"i32:\${x[0][0]}\"\n}\n\nfn p(x: Int32): String {\n  \"i32:\${x}\"\n}\n\nfn p(x: UInt64): String {\n  \"u64:\${x}\"\n}\n\nstruct S {\n  pub fn self.f(x: Int): String {\n    \"int:\${x}\"\n  }\n\n  pub fn self.f(x: UInt64): String {\n    \"u64:\${x}\"\n  }\n}\n\nfn main {\n  puts(\"\${f([[-1]])}|\${g([[1 << 2]])}|\${g([[5 % 2]])}|\${p(1u64)}|\${S.f(1u64)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "numeric literal overload disambiguation compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "i32:-1|i32:4|i32:1|u64:1|u64:1", "negative, int-only op, and suffixed literals pick exact overloads")
+    } else _ {
+      t.fail("failed to run numeric_guards_ok.av")
+    }
+
+    p_bit = "${dir}/float_bitwise_refusal.av"
+    _ = fs.write(p_bit, "fn main {\n  x: Float64 = 1 | 2\n  puts(x)\n}\n")
+    if res = process.output(compiler, ["run", p_bit]) {
+      t.check(res.status > 0 && res.status < 128, "Float64 = 1 | 2 fails cleanly at compile time: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run float_bitwise_refusal.av")
+    }
+
+    p_mod = "${dir}/float_percent_refusal.av"
+    _ = fs.write(p_mod, "fn main {\n  x: Float64 = 5 % 2\n  puts(x)\n}\n")
+    if res = process.output(compiler, ["run", p_mod]) {
+      t.check(res.status > 0 && res.status < 128, "Float64 = 5 % 2 fails cleanly at compile time: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run float_percent_refusal.av")
+    }
+    nil
+  })
+
+  // 9. Deferred generic/overloaded lambdas with nilable numeric args and
+  // generic struct literal post-solve field adoption.
+  t.test("deferred-generic-overloaded-lambdas-and-struct-fields", () {
+    p = "${dir}/deferred_lambdas_and_struct.av"
+    _ = fs.write(p, "fn with_opt_f64(x: Float64?, cb: fn(Int): Int): String {\n  v = x ?? 0.0\n  \"\${v}:\${cb(5)}\"\n}\n\nfn apply(x: T, xs: Array(T), f: fn(T): T): T {\n  _ = xs.size\n  f(x)\n}\n\nfn run(f: fn(Int): Int): Int {\n  f(10)\n}\n\nfn run(f: fn(Int, Int): Int): Int {\n  f(3, 4)\n}\n\nstruct Runner {\n  pub fn run(f: fn(Int): Int): Int {\n    f(20)\n  }\n\n  pub fn run(f: fn(Int, Int): Int): Int {\n    f(5, 6)\n  }\n}\n\nstruct Wrap(T) {\n  pub a: Array(T)\n  pub b: T\n}\n\nstruct Nest(T) {\n  pub a: Array(Array(T))\n  pub h: Hash(String, T)\n  pub b: T\n}\n\nfn main {\n  r1 = with_opt_f64(1, (x) { x + 1 })\n  r2 = apply(1.5, [1, 2], (x) { x + 0.5 })\n  r3 = run((x, y) { x + y })\n  r4 = Runner {}.run((x, y) { x + y })\n  b32: Int32 = 3\n  z32: Int32 = 0\n  w = Wrap { b: b32, a: [1, 2] }\n  n = Nest { b: b32, a: [[1, 2]], h: [\"k\": 4] }\n  puts(\"\${r1}|\${r2}|\${r3},\${r4}|\${w.a[0]},\${w.b}|\${n.a[0][1]},\${n.h[\"k\"] ?? z32},\${n.b}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "deferred generic/overloaded lambdas and generic struct field adoption compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1.0:6|2.0|7,11|1,3|2,4,3", "deferred lambdas and generic struct literals produce expected values")
+    } else _ {
+      t.fail("failed to run deferred_lambdas_and_struct.av")
+    }
+    nil
+  })
+
+  // 10. Late opt-in default equals+hash, duplicate private opt-ins, generic
+  // bound from opt-in module, per-module hash pairing, and union/scalar alias
+  // diagnostics.
+  t.test("late-opt-in-visibility-hash-pairs-and-alias-diagnostics", () {
+    sub_eq = "${dir}/late_default_eq_dir"
+    _ = fs.make_dir(sub_eq)
+    _ = fs.write("${sub_eq}/a.av", "pub struct S {\n  pub x: Int\n}\n")
+    p_eq = "${sub_eq}/main.av"
+    _ = fs.write(p_eq, "import a\n\ninterface CustomEq(T) {\n  fn equals(other: T): Bool {\n    _ = other\n    true\n  }\n\n  fn hash(h: Hasher) {\n    h.add(1)\n  }\n}\n\na.S: CustomEq(a.S)\n\nfn main {\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["run", p_eq]) {
+      t.check_eq(res.status, 0, "private late opt-in with default equals and hash compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok", "private late opt-in with default equals and hash runs cleanly")
+    } else _ {
+      t.fail("failed to run late_default_eq_dir/main.av")
+    }
+
+    sub_dup = "${dir}/dup_priv_opt_in_dir"
+    _ = fs.make_dir(sub_dup)
+    _ = fs.write("${sub_dup}/a.av", "pub interface Calc {\n  fn score: Int\n}\n\npub struct S {\n  pub x: Int\n\n  pub fn score: Int {\n    self.x + 40\n  }\n}\n")
+    _ = fs.write("${sub_dup}/m1.av", "import a\n\na.S: a.Calc\n\nfn get(v: T: a.Calc): Int {\n  v.score()\n}\n\npub fn run: Int {\n  get(a.S { x: 1 })\n}\n")
+    _ = fs.write("${sub_dup}/m2.av", "import a\n\na.S: a.Calc\n\nfn get(v: T: a.Calc): Int {\n  v.score()\n}\n\npub fn run: Int {\n  get(a.S { x: 2 })\n}\n")
+    p_dup = "${sub_dup}/main.av"
+    _ = fs.write(p_dup, "import m1\nimport m2\n\nfn main {\n  puts(\"\${m1.run()},\${m2.run()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_dup]) {
+      t.check_eq(res.status, 0, "two modules privately opting a.S into a.Calc compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "41,42", "duplicate private opt-ins both dispatch cleanly")
+    } else _ {
+      t.fail("failed to run dup_priv_opt_in_dir/main.av")
+    }
+
+    sub_gen = "${dir}/gen_bound_opt_in_dir"
+    _ = fs.make_dir(sub_gen)
+    _ = fs.write("${sub_gen}/a.av", "pub interface Compute {\n  fn compute: Int\n}\n\npub struct S {\n  pub x: Int\n\n  pub fn compute: Int {\n    self.x + 6\n  }\n}\n\npub fn call_gen(x: T: Compute): Int {\n  x.compute()\n}\n")
+    _ = fs.write("${sub_gen}/b.av", "import a\n\na.S: a.Compute\n\npub fn run: Int {\n  a.call_gen(a.S { x: 1 })\n}\n")
+    p_gen = "${sub_gen}/main.av"
+    _ = fs.write(p_gen, "import b\n\nfn main {\n  puts(b.run())\n}\n")
+    if res = process.output(compiler, ["run", p_gen]) {
+      t.check_eq(res.status, 0, "private opt-in module calling generic bound function compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7", "generic bound resolves opt-in from caller module")
+    } else _ {
+      t.fail("failed to run gen_bound_opt_in_dir/main.av")
+    }
+
+    sub_pair = "${dir}/hash_pair_vis_dir"
+    _ = fs.make_dir(sub_pair)
+    _ = fs.write("${sub_pair}/a.av", "pub struct S {\n  pub x: Int\n}\n\nfn (s: S) equals(other: S): Bool {\n  s.x == other.x\n}\n\nfn (s: S) hash(h: Hasher) {\n  h.add(s.x)\n}\n")
+    _ = fs.write("${sub_pair}/b.av", "import a\n\nfn (s: a.S) equals(other: a.S): Bool {\n  _ = s\n  _ = other\n  true\n}\n\npub fn run: Bool {\n  a.S { x: 1 } == a.S { x: 2 }\n}\n")
+    p_pair = "${sub_pair}/main.av"
+    _ = fs.write(p_pair, "import b\n\nfn main {\n  puts(b.run())\n}\n")
+    if res = process.output(compiler, ["run", p_pair]) {
+      t.check(res.status > 0 && res.status < 128, "private equals without hash in b.av fails even when a.av has private equals+hash: ${res.stderr}")
+      t.check(res.stderr.contains("hash"), "missing hash diagnostic emitted for b.av: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run hash_pair_vis_dir/main.av")
+    }
+
+    sub_alias = "${dir}/union_scalar_alias_dir"
+    _ = fs.make_dir(sub_alias)
+    _ = fs.write("${sub_alias}/m.av", "pub type MyUnion = Int | String\n")
+    p_u1 = "${sub_alias}/u1.av"
+    _ = fs.write(p_u1, "type U = Int | String\n\nfn main {\n  _ = U {}\n}\n")
+    if res = process.output(compiler, ["run", p_u1]) {
+      t.check(res.status > 0 && res.status < 128, "U {} fails cleanly at compile time: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown type"), "U {} does not report unknown type: ${res.stderr}")
+      t.check(res.stderr.contains("alias of a union"), "U {} reports union-alias diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run union_scalar_alias_dir/u1.av")
+    }
+
+    p_u2 = "${sub_alias}/u2.av"
+    _ = fs.write(p_u2, "import m\n\nfn main {\n  _ = m.MyUnion { v: 1 }\n}\n")
+    if res = process.output(compiler, ["run", p_u2]) {
+      t.check(res.status > 0 && res.status < 128, "m.MyUnion { v: 1 } fails cleanly at compile time: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown type"), "m.MyUnion { v: 1 } does not report unknown type: ${res.stderr}")
+      t.check(res.stderr.contains("alias of a union"), "m.MyUnion { v: 1 } reports union-alias diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run union_scalar_alias_dir/u2.av")
+    }
+
+    p_u8 = "${sub_alias}/u8.av"
+    _ = fs.write(p_u8, "fn main {\n  _ = UInt8.bogus\n}\n")
+    if res = process.output(compiler, ["run", p_u8]) {
+      t.check(res.status > 0 && res.status < 128, "UInt8.bogus fails cleanly at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("UInt8 has no type-level function bogus"), "UInt8.bogus reports type-level function error: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown name UInt8"), "UInt8.bogus does not report unknown name UInt8: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run union_scalar_alias_dir/u8.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

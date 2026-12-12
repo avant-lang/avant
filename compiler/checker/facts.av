@@ -2650,7 +2650,8 @@ pub fn opaque_owner_matches(owner: String, filter: String): Bool {
 }
 
 pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defaults: Bool, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
-  ckey = "@class:${cdef.mod_name}::${cdef.name}"
+  scan_tag = if scan_init_defaults { "1" } else { "0" }
+  ckey = "@class:${scan_tag}:${cdef.mod_name}::${cdef.name}"
   if visiting.has(ckey) {
     return false
   }
@@ -3017,6 +3018,11 @@ pub fn (checker_self: Checker) any_hook_calls_opaque_rec(visiting: Set(String), 
   for msig in checker_self.methods {
     m = msig.node
     if opaque_is_hook(m.name) || opaque_is_hook(m.shown_name) {
+      pkey = "@mpdef:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
+      if checker_self.opaque_scan_param_defaults(m.params, m.owner, pkey, visiting, saw_unchecked) {
+        checker_self.facts.reach_memo["@opaque_hooks"] = true
+        return true
+      }
       if m.generic {
         saw_unchecked[0] = true
         gkey = "@gen:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
@@ -3037,6 +3043,11 @@ pub fn (checker_self: Checker) any_hook_calls_opaque_rec(visiting: Set(String), 
   }
   for pf in checker_self.pending {
     if pf.owner.size > 0 && !pf.generic && pf.emit_name.size > 0 && (opaque_is_hook(pf.name) || opaque_is_hook(pf.shown_name)) {
+      pkey = "@ppdef:${pf.emit_name}"
+      if checker_self.opaque_scan_param_defaults(pf.params, pf.owner, pkey, visiting, saw_unchecked) {
+        checker_self.facts.reach_memo["@opaque_hooks"] = true
+        return true
+      }
       if checker_self.callee_calls_opaque_rec(pf.emit_name, visiting, saw_unchecked) {
         checker_self.facts.reach_memo["@opaque_hooks"] = true
         return true

@@ -60,6 +60,9 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
     return ""
   }
   if ty.is_enum() {
+    if checker_self.has_foreign_key_method(ty) {
+      return "cannot use foreign type ${ty.show()} with module-local equals/hash as ${what}; wrap it in a local struct"
+    }
     if checker_self.own_op(ty, "==") {
       if sig = checker_self.own_hash(ty) {
         return ""
@@ -76,6 +79,9 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
   }
   if !ty.is_struct() {
     return "${what}'s fields are integers, Bools, enums, Strings or structs of those, not ${ty.show()} (${path}): key by a struct of the other fields, or keep this one out of the key (a value beside it)"
+  }
+  if checker_self.has_foreign_key_method(ty) {
+    return "cannot use foreign type ${ty.show()} with module-local equals/hash as ${what}; wrap it in a local struct"
   }
   if checker_self.own_op(ty, "==") {
     if sig = checker_self.own_hash(ty) {
@@ -170,17 +176,74 @@ pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
   nil
 }
 
+// Whether ty has a visible non-lazy == or hash method defined outside
+// ty's own module. Using such a foreign type as a Hash key or Set element
+// would break cross-module coherence because the runtime dispatches key
+// hash/equality by type alone.
+pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
+  for mi in checker_self.method_indices_named("==") {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if vis_m != ty.mod_name {
+        return true
+      }
+    }
+  }
+  for mi in checker_self.method_indices_named("hash") {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if vis_m != ty.mod_name {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Whether ty has a visible non-lazy method of this name defined in ty's
+// own module.
+pub fn (checker_self: Checker) own_owner_op(ty: Ty, name: String): Bool {
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if vis_m == ty.mod_name {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// The struct's or enum's visible non-lazy hash method defined in ty's own
+// module: `fn hash(h: Hasher)`.
+pub fn (checker_self: Checker) own_owner_hash(ty: Ty): FuncSig? {
+  for mi in checker_self.method_indices_named("hash") {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if vis_m == ty.mod_name {
+        return ms
+      }
+    }
+  }
+  nil
+}
+
 // Whether a Hash keyed by ty (a struct the key rule accepts) hashes and
 // compares it by its type's methods (the runtime's _uk entries): ty, or a
-// struct among its fields at any depth, defines its own ==.
+// struct among its fields at any depth, defines its own owner-module ==
+// or hash.
 pub fn (checker_self: Checker) key_by_methods(ty: Ty, seen: Array(String)): Bool {
   if !(ty.is_struct() || ty.is_enum()) || seen.has(ty_seen_key(ty)) {
     return false
   }
-  if checker_self.own_op(ty, "==") {
+  if checker_self.own_owner_op(ty, "==") {
     return true
   }
-  if _ = checker_self.own_hash(ty) {
+  if _ = checker_self.own_owner_hash(ty) {
     return true
   }
   if ty.is_enum() {
@@ -540,8 +603,9 @@ pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
   while i < checker_self.methods.size {
     ms = checker_self.methods[i]
     i += 1
+    vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
     if !ms.node.lazy && ms.name == "==" {
-      hm = checker_self.named_method(ms.owner, ms.node.owner_mod, "hash")
+      hm = checker_self.named_method(ms.owner, ms.node.owner_mod, "hash", vis_m, false)
       if h = hm {
         if !(h.params.size == 1 && h.params[0].is_hasher() && h.ret.is_void()) {
           checker_self.fail(h.node.loc, "hash takes the Hasher: fn hash(h: Hasher)")
@@ -551,7 +615,7 @@ pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
       }
     }
     if !ms.node.lazy && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() {
-      if e = checker_self.named_method(ms.owner, ms.node.owner_mod, "==") {
+      if e = checker_self.named_method(ms.owner, ms.node.owner_mod, "==", vis_m, ms.node.has_body) {
       } else {
         checker_self.fail(ms.node.loc, "${ms.owner} defines hash but no equals: a hash agrees with an equality; add fn equals(other: ${ms.owner}): Bool comparing the values hash adds")
       }
@@ -559,12 +623,14 @@ pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
   }
 }
 
-// The method of owner (of module owner_mod) with this name that the
-// program wrote, or nil.
-pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, name: String): FuncSig? {
+// The method of owner (of module owner_mod) with this name visible from
+// from_mod that the program wrote (or a derived == when allow_lazy is
+// true, e.g. for an interface default hash on a struct whose == was
+// derived structurally), or nil.
+pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, name: String, from_mod: String, allow_lazy: Bool): FuncSig? {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.owner == owner && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && !ms.node.lazy {
+    if ms.owner == owner && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && (allow_lazy || !ms.node.lazy) && checker_self.method_is_visible(ms.node, from_mod) {
       return ms
     }
   }
@@ -1056,7 +1122,7 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
     arg_tys.push(right)
     none: Ty? = nil
     rs: Array(Expr) = [r]
-    if sig = checker_self.match_method(left.name, opname, arg_tys, none, expr.loc, left.name, left.mod_name, checker_self.int_literal_flags(rs)) {
+    if sig = checker_self.match_method_args(left.name, opname, arg_tys, none, expr.loc, left.name, left.mod_name, checker_self.int_literal_flags(rs), rs) {
       // A literal operand takes the parameter's type (`v + 2` with an
       // Int32 parameter), as a method's literal argument does.
       got = checker_self.fit_call_arg(r, right, sig.params[0])

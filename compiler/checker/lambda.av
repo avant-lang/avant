@@ -390,9 +390,12 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
     ok = true
     for i, d in deferred {
-      if d == 0 && i < sig.params.size && !checker_self.early_arg_unifies(args[i], ctypes[i], sig.params[i], keys, vals) {
-        ok = false
-        break
+      if d == 0 && i < sig.params.size {
+        pty = checker_self.subst_ty(sig.params[i], keys, vals)
+        if !checker_self.early_arg_unifies(args[i], ctypes[i], pty, keys, vals) {
+          ok = false
+          break
+        }
       }
     }
     checker_self.infer_err_params = saved_err
@@ -404,7 +407,7 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
       if deferred[i] == 1 && i < sig.params.size {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
         if fty = checker_self.unwrap_fn_ty(pty) {
-          if checker_self.fn_param_needs_type(fty) && !checker_self.deferred_arg_supplies_types(args[i], fty) {
+          if !checker_self.deferred_arg_supplies_types(args[i], fty) {
             return false
           }
         } else {
@@ -423,7 +426,7 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     } else {
       if i < sig.params.size {
         if fty = checker_self.unwrap_fn_ty(sig.params[i]) {
-          if checker_self.fn_param_needs_type(fty) && !checker_self.deferred_arg_supplies_types(args[i], fty) {
+          if !checker_self.deferred_arg_supplies_types(args[i], fty) {
             return false
           }
         } else {
@@ -464,6 +467,49 @@ pub fn (checker_self: Checker) absorb_fn_block_q(expr: Expr, qual: String) {
   }
 }
 
+// Whether a literal expression contains an integer-only operator
+// (bitwise, shift, wrapping, or remainder) that cannot be typed as a float.
+pub fn lit_has_int_only_op(e: Expr): Bool {
+  if e.kind == ex_unary {
+    if e.op == tk_tilde {
+      return true
+    }
+    if inner = e.inner {
+      return lit_has_int_only_op(inner)
+    }
+    return false
+  }
+  if e.kind == ex_binary {
+    op = e.op
+    if op == tk_amp || op == tk_pipe || op == tk_caret || op == tk_less_less || op == tk_greater_greater || op == tk_amp_plus || op == tk_amp_minus || op == tk_amp_star || op == tk_percent {
+      return true
+    }
+    if l = e.left, r = e.right {
+      return lit_has_int_only_op(l) || lit_has_int_only_op(r)
+    }
+  }
+  false
+}
+
+// Whether an unsuffixed numeric literal expression fits a concrete numeric
+// (or nilable numeric) parameter type pty.
+pub fn (checker_self: Checker) lit_numeric_fits(arg: Expr, got: Ty, pty: Ty): Bool {
+  wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+  if type.ty_has_var(wt) || !(wt.is_integer() || wt.is_float()) {
+    return false
+  }
+  if !checker_self.is_lit_expr(arg) || checker_self.lit_suffixed(arg) || !got.is_numeric() {
+    return false
+  }
+  if wt.is_unsigned() && arg.kind == ex_unary && arg.op == tk_minus {
+    return false
+  }
+  if wt.is_float() && lit_has_int_only_op(arg) {
+    return false
+  }
+  true
+}
+
 // Whether an argument checked before the call picks its function (got,
 // from check_call_arg) fits the parameter pty: as its type does, or as
 // `[]` takes a concrete array parameter's type and an integer literal an
@@ -496,10 +542,7 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
       }
     }
   }
-  if !type.ty_has_var(pty) && (pty.is_integer() || pty.is_float()) && checker_self.is_lit_expr(arg) && !checker_self.lit_suffixed(arg) && got.is_numeric() {
-    if pty.is_unsigned() && arg.kind == ex_unary && arg.op == tk_minus {
-      return false
-    }
+  if checker_self.lit_numeric_fits(arg, got, pty) {
     return true
   }
   false
@@ -581,6 +624,50 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
   }
   if cands.size == 0 {
     if saw_generic {
+      gfits: Array(FuncSig) = []
+      for ix in 1..checker_self.functions.size {
+        sig = checker_self.functions[ix]
+        if sig.name == expr.callee && checker_self.fn_candidate_q(sig.node, qual) && !checker_self.sig_is_instance(sig) && arity_ok(sig.node, expr.args.size) && checker_self.deferred_slots_are_fn(sig, deferred) {
+          gfits.push(sig)
+        }
+      }
+      if gfits.size == 1 && gfits[0].node.generic {
+        gsig = gfits[0]
+        gkeys: Array(String) = []
+        gvals: Array(Ty) = []
+        saved_err = checker_self.infer_err_params
+        checker_self.infer_err_params = checker_self.err_params_from_bounds(gsig.node.bounds)
+        gok = true
+        for k, d in deferred {
+          if d == 0 && k < gsig.params.size {
+            pty = checker_self.subst_ty(gsig.params[k], gkeys, gvals)
+            if !checker_self.early_arg_unifies(expr.args[k], ctypes[k], pty, gkeys, gvals) {
+              gok = false
+              break
+            }
+          }
+        }
+        checker_self.infer_err_params = saved_err
+        if gok {
+          for k, d in deferred {
+            if d == 1 && k < gsig.params.size {
+              pty = checker_self.subst_ty(gsig.params[k], gkeys, gvals)
+              if fty = checker_self.unwrap_fn_ty(pty) {
+                if checker_self.fn_param_needs_type(fty) {
+                  gok = false
+                  break
+                }
+              } else {
+                gok = false
+                break
+              }
+            }
+          }
+        }
+        if gok {
+          return checker_self.finish_deferred(expr, gsig, deferred, ctypes, expected)
+        }
+      }
       checker_self.fail(expr.loc, "cannot infer type argument")
     } else {
       // The functions of that name with a fn parameter where the lambda
@@ -600,6 +687,16 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
         shown = "${qual}.${expr.callee}"
       }
       if fits.size == 1 {
+        non_def_ok = true
+        for k in 0..expr.args.size {
+          if deferred[k] == 0 && k < fits[0].params.size && !checker_self.early_arg_fits(expr.args[k], ctypes[k], fits[0].params[k]) {
+            non_def_ok = false
+            break
+          }
+        }
+        if non_def_ok {
+          return checker_self.finish_deferred(expr, fits[0], deferred, ctypes, expected)
+        }
         tys: Array(Ty) = []
         for k in 0..expr.args.size {
           if deferred[k] == 1 && k < fits[0].params.size {
@@ -662,7 +759,8 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
       // The candidate was kept because these arguments unify
       // (deferred_unifies): this binds keys and vals for the chosen one.
       if deferred[i] == 0 && i < sig.params.size {
-        _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], sig.params[i], keys, vals)
+        pty = checker_self.subst_ty(sig.params[i], keys, vals)
+        _ = checker_self.early_arg_unifies(expr.args[i], ctypes[i], pty, keys, vals)
       }
       i += 1
     }
@@ -1479,10 +1577,10 @@ pub fn (checker_self: Checker) bounds_hold(fnn: Function, subst: Array(Ty), loc:
       return false
     }
     applied = subst_type_name(b.iface, fnn.type_params, arg_tns)
-    saved_mod = checker_self.current_module
+    caller_mod = checker_self.current_module
     checker_self.current_module = fnn.mod_name
-    ok = checker_self.use_impl(subst[idx], applied, loc)
-    checker_self.current_module = saved_mod
+    ok = checker_self.use_impl_from(subst[idx], applied, loc, caller_mod)
+    checker_self.current_module = caller_mod
     if !ok {
       return false
     }
@@ -1786,9 +1884,13 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
       }
       key = iface_key_of(defn.mod_name, defn.name, args)
       tkey = impl_fact_type_key(concrete)
-      if prev = checker_self.find_impl(tkey, key) {
-        checker_self.fail(loc, "${concrete.show()} already implements ${label}")
-        return
+      for prev in checker_self.impls {
+        if prev.type_key == tkey && prev.iface_key == key {
+          if prev.mod_name == mod_name || prev.vis || vis {
+            checker_self.fail(loc, "${concrete.show()} already implements ${label}")
+            return
+          }
+        }
       }
       if defn.is_const && !checker_self.copyable_for_spawn(concrete) {
         checker_self.fail(loc, "${concrete.show()} cannot implement const interface ${label}: only const classes and value types whose fields are shareable can implement a const interface")
@@ -1810,6 +1912,10 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
 }
 
 pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Location): Bool {
+  checker_self.use_impl_from(concrete, tn, loc, checker_self.current_module)
+}
+
+pub fn (checker_self: Checker) use_impl_from(concrete: Ty, tn: TypeName, loc: Location, caller_mod: String): Bool {
   if tn.name == "Error" && tn.args.size == 0 {
     // `E: Error`: a type marked Error (a class, a struct or an enum).
     if concrete.error_mark {
@@ -1845,17 +1951,13 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
       key = iface_key_of(defn.mod_name, defn.name, args)
       tkey = impl_fact_type_key(concrete)
       opt_vis = true
-      if fact = checker_self.find_impl(tkey, key) {
-        if !checker_self.fact_visible(fact) {
-          checker_self.fail(loc, "${concrete.show()} does not implement ${label}")
-          return false
-        }
+      if fact = checker_self.find_visible_impl(tkey, key, caller_mod) {
         opt_vis = fact.vis
       } else {
         checker_self.fail(loc, "${concrete.show()} does not implement ${label}")
         return false
       }
-      n = checker_self.count_witnesses(concrete, defn, args, checker_self.current_module, label, opt_vis)
+      n = checker_self.count_witnesses(concrete, defn, args, caller_mod, label, opt_vis)
       if n == 1 {
         return true
       }
@@ -1867,16 +1969,34 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
 }
 
 pub fn (checker_self: Checker) fact_visible(fact: ImplFact): Bool {
+  checker_self.fact_visible_from(fact, checker_self.current_module)
+}
+
+pub fn (checker_self: Checker) fact_visible_from(fact: ImplFact, from_mod: String): Bool {
+  // Builtin owners have no module of their own, so their opt-ins are
+  // module-scoped (matching visibility.av:method_is_visible): visible in
+  // their declaring module and, when pub, only in modules that import it.
+  if builtin_owner_name(fact.type_key) {
+    if fact.mod_name == from_mod || fact.mod_name.size == 0 || from_mod.size == 0 {
+      return true
+    }
+    return fact.vis && checker_self.imported_by(from_mod, fact.mod_name)
+  }
+  // Invariant (cross-ref visibility.av:method_is_visible): pub opt-ins on
+  // user-defined types travel globally with the type once linked, just as
+  // pub methods on user-defined types do, so any module holding a value of
+  // that type sees its pub interface implementations without re-importing
+  // the opt-in module.
   if fact.vis {
     return true
   }
-  if fact.mod_name == checker_self.current_module {
+  if fact.mod_name == from_mod {
     return true
   }
   if fact.mod_name.size == 0 {
     return true
   }
-  if checker_self.current_module.size == 0 {
+  if from_mod.size == 0 {
     return true
   }
   false
@@ -1885,6 +2005,15 @@ pub fn (checker_self: Checker) fact_visible(fact: ImplFact): Bool {
 pub fn (checker_self: Checker) find_impl(type_key: String, iface_key: String): ImplFact? {
   for fact in checker_self.impls {
     if fact.type_key == type_key && fact.iface_key == iface_key {
+      return fact
+    }
+  }
+  nil
+}
+
+pub fn (checker_self: Checker) find_visible_impl(type_key: String, iface_key: String, from_mod: String): ImplFact? {
+  for fact in checker_self.impls {
+    if fact.type_key == type_key && fact.iface_key == iface_key && checker_self.fact_visible_from(fact, from_mod) {
       return fact
     }
   }
@@ -1962,12 +2091,17 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
     for sig in checker_self.methods {
       if sig.name == method.name && checker_self.witness_fits(sig, concrete) && checker_self.wit_params.size == checker_self.sig_params.size {
         if !checker_self.method_is_visible(sig.node, from_mod) {
-          if checker_self.sigs_match() {
-            hidden_hit = true
-          } else if checker_self.params_match() {
-            hidden_hit = true
-            if method_note.size == 0 {
-              method_note = "${concrete.show()} does not implement ${label}: ${protocol_shown(method.name)} is private and returns ${checker_self.wit_ret.show()}, expected ${checker_self.sig_ret.show()}"
+          vis_m = if sig.node.vis_mod.size > 0 { sig.node.vis_mod } else { sig.node.mod_name }
+          cand_vis = opt_vis && idef.vis
+          conflicts = !builtin_owner_name(sig.node.owner) && (!method.has_body || sig.node.vis || cand_vis || sig.node.name == "initialize" || (concrete.mod_name.size > 0 && vis_m == concrete.mod_name))
+          if conflicts {
+            if checker_self.sigs_match() {
+              hidden_hit = true
+            } else if checker_self.params_match() {
+              hidden_hit = true
+              if method_note.size == 0 {
+                method_note = "${concrete.show()} does not implement ${label}: ${protocol_shown(method.name)} is private and returns ${checker_self.wit_ret.show()}, expected ${checker_self.sig_ret.show()}"
+              }
             }
           }
         } else if checker_self.sigs_match() {
@@ -2016,6 +2150,10 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   fnn = clone_function(method)
   if idef.type_params.size > 0 {
     subst_function_types(fnn, idef.type_params, arg_tns)
+  }
+  if fnn.name == "equals" && fnn.params.size == 1 && !fnn.type_method {
+    fnn.name = "=="
+    fnn.shown_name = "equals"
   }
   fnn.mod_name = idef.mod_name
   fnn.vis = opt_vis && idef.vis
