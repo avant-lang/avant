@@ -459,6 +459,25 @@ pub class Checker {
     self.err = was_err
   }
 
+  pub fn scratch_facts: FlowFacts {
+    f = FlowFacts.new()
+    f.reach_memo = self.facts.reach_memo
+    f.lam_written.concat(self.facts.lam_written)
+    f
+  }
+
+  pub fn save_resolver_err_state: Array(Int) {
+    [self.resolver.errors.pushes, self.resolver_pulled, self.resolver_pushes, self.resolver_hidden, self.resolver_kept]
+  }
+
+  pub fn restore_resolver_err_state(st: Array(Int)) {
+    self.resolver.errors.truncate(st[0])
+    self.resolver_pulled = st[1]
+    self.resolver_pushes = st[2]
+    self.resolver_hidden = st[3]
+    self.resolver_kept = st[4]
+  }
+
   // The cascade rule: an expression whose type already failed is not
   // reported again. Once a statement has an error (poisoned, cleared
   // before each statement), what reads the failed part (an operator, a
@@ -2953,6 +2972,9 @@ pub class Checker {
     check_expr_flag(expr, false, t_int())
   }
 
+  // Concrete `want` assignability is enforced inside `check_expr_flag`, so
+  // callers passing a concrete type such as `t_string()` (for example
+  // `check_expect`) do not need to re-check the returned `Ty`.
   pub fn check_expr_as(expr: Expr, want: Ty): Ty {
     check_expr_flag(expr, true, want)
   }
@@ -3006,6 +3028,8 @@ pub class Checker {
         return kind
       }
     }
+    // Enforces concrete `want` assignability for all `check_expr_as` callers
+    // (for example `check_expect`).
     if has_want && !type.ty_has_var(want) && !ty_assignable(kind, want) && !fn_compatible(kind, want) {
       fail(expr.loc, "expected ${show_beside(want, kind)}, got ${show_beside(kind, want)}")
       // The generic message: the reader's own replaces it (fail).
@@ -6316,6 +6340,13 @@ pub class Checker {
         }
       }
     }
+    if ty.is_struct() && ty.origin.starts_with("Tuple") && ty.ty_args.size > 0 {
+      for a in ty.ty_args {
+        if a.includes_nil() || a.is_nil() || a.is_var() || ty_has_nested_nil_slot_seen(a, seen) {
+          return true
+        }
+      }
+    }
     if ty.is_union() {
       for m in ty.members {
         if ty_has_nested_nil_slot_seen(m, seen) {
@@ -6669,7 +6700,7 @@ pub class Checker {
 
   pub fn tuple_needs_target_ty(e: Expr): Bool {
     for fe in e.field_exprs {
-      if fe.kind == ex_enum_lit || is_empty_array(fe) {
+      if fe.kind == ex_enum_lit || fe.kind == ex_nil || is_empty_array(fe) {
         return true
       }
       if fe.kind == ex_array && fe.elems.size > 0 && array_needs_target_ty(fe) {
@@ -6740,12 +6771,33 @@ pub class Checker {
     false
   }
 
+  fn tuple_has_nil(e: Expr): Bool {
+    for fe in e.field_exprs {
+      if fe.kind == ex_nil {
+        return true
+      }
+      if fe.kind == ex_array && (array_has_direct_nil(fe) || array_has_nested_nil(fe)) {
+        return true
+      }
+      if fe.kind == ex_hash_lit && (hash_has_direct_nil_val(fe) || hash_has_nested_nil_val(fe)) {
+        return true
+      }
+      if is_tuple_lit(fe) && tuple_has_nil(fe) {
+        return true
+      }
+    }
+    false
+  }
+
   fn array_has_nested_nil(e: Expr): Bool {
     for el in e.elems {
       if el.kind == ex_array && (array_has_direct_nil(el) || array_has_nested_nil(el)) {
         return true
       }
       if el.kind == ex_hash_lit && (hash_has_direct_nil_val(el) || hash_has_nested_nil_val(el)) {
+        return true
+      }
+      if is_tuple_lit(el) && tuple_has_nil(el) {
         return true
       }
     }
@@ -6760,6 +6812,9 @@ pub class Checker {
         return true
       }
       if v.kind == ex_hash_lit && (hash_has_direct_nil_val(v) || hash_has_nested_nil_val(v)) {
+        return true
+      }
+      if is_tuple_lit(v) && tuple_has_nil(v) {
         return true
       }
       i += 2
@@ -6835,7 +6890,28 @@ pub class Checker {
     false
   }
 
+  fn sort_tag_strings(tags: Array(String)) {
+    i = 1
+    while i < tags.size {
+      key = tags[i]
+      j = i - 1
+      while j >= 0 && tags[j] > key {
+        tags[j + 1] = tags[j]
+        j -= 1
+      }
+      tags[j + 1] = key
+      i += 1
+    }
+  }
+
   fn ty_tag(t: Ty, coarse: Bool): String {
+    if t.rec {
+      rk = if t.mod_name.size > 0 { "${t.mod_name}.${t.name}" } else { t.name }
+      return "rec:${rk}"
+    }
+    if t.is_nil() {
+      return "nil"
+    }
     if t.is_string() {
       return "str"
     }
@@ -6857,8 +6933,32 @@ pub class Checker {
     if t.is_bool() {
       return "bool"
     }
+    if t.is_buf() {
+      return "buf"
+    }
+    if t.is_bytes() {
+      return "bytes"
+    }
     if t.is_fn() {
       return "fn"
+    }
+    if t.is_ptr() {
+      if e = t.inner {
+        et = ty_tag(e, coarse)
+        if et.size > 0 {
+          return "ptr[${et}]"
+        }
+      }
+      return "ptr"
+    }
+    if t.is_join() {
+      if e = t.inner {
+        et = ty_tag(e, coarse)
+        if et.size > 0 {
+          return "join[${et}]"
+        }
+      }
+      return "join"
     }
     if t.is_array() {
       if e = t.inner {
@@ -6902,6 +7002,27 @@ pub class Checker {
       b.push_str(")")
       return b.to_s()
     }
+    if t.is_iface() {
+      base = if t.origin.size > 0 { t.origin } else { t.name }
+      q = if t.mod_name.size > 0 { "${t.mod_name}.${base}" } else { base }
+      if t.ty_args.size > 0 {
+        b = Buf.new()
+        b.push_str("iface:${q}(")
+        for idx, a in t.ty_args {
+          if idx > 0 {
+            b.push_str(",")
+          }
+          at = ty_tag(a, coarse)
+          if at.size == 0 {
+            return "iface:${q}"
+          }
+          b.push_str(at)
+        }
+        b.push_str(")")
+        return b.to_s()
+      }
+      return "iface:${q}"
+    }
     if t.is_agg() || t.is_enum() || t.is_adt() {
       base = if t.origin.size > 0 { t.origin } else { t.name }
       q = if t.mod_name.size > 0 { "${t.mod_name}.${base}" } else { base }
@@ -6924,9 +7045,204 @@ pub class Checker {
       return "nom:${q}"
     }
     if t.is_union() {
+      if t.members.size > 0 {
+        mtags: Array(String) = []
+        for m in t.members {
+          mt = ty_tag(m, coarse)
+          if mt.size == 0 {
+            return "union"
+          }
+          mtags.push(mt)
+        }
+        sort_tag_strings(mtags)
+        b = Buf.new()
+        b.push_str("union(")
+        for idx, mt in mtags {
+          if idx > 0 {
+            b.push_str(",")
+          }
+          b.push_str(mt)
+        }
+        b.push_str(")")
+        return b.to_s()
+      }
       return "union"
     }
     ""
+  }
+
+  fn type_name_tag(tn: TypeName, coarse: Bool): String {
+    if tn.fn_type {
+      base = "fn"
+      if tn.nilable {
+        return "union(${base},nil)"
+      }
+      return base
+    }
+    if tn.members.size > 0 {
+      mtags: Array(String) = []
+      for m in tn.members {
+        mt = type_name_tag(m, coarse)
+        if mt.size == 0 {
+          return "union"
+        }
+        mtags.push(mt)
+      }
+      if tn.nilable {
+        mtags.push("nil")
+      }
+      sort_tag_strings(mtags)
+      b = Buf.new()
+      b.push_str("union(")
+      for idx, mt in mtags {
+        if idx > 0 {
+          b.push_str(",")
+        }
+        b.push_str(mt)
+      }
+      b.push_str(")")
+      return b.to_s()
+    }
+    base = ""
+    if tn.mod_name.size == 0 {
+      if tn.name == "String" {
+        base = "str"
+      } else if tn.name == "Int" {
+        base = if coarse { "num" } else { "int" }
+      } else if tn.name == "Int32" {
+        base = if coarse { "num" } else { "i32" }
+      } else if tn.name == "UInt32" {
+        base = if coarse { "num" } else { "u32" }
+      } else if tn.name == "UInt64" {
+        base = if coarse { "num" } else { "u64" }
+      } else if tn.name == "Float" {
+        base = if coarse { "num" } else { "flt" }
+      } else if tn.name == "Bool" {
+        base = "bool"
+      } else if tn.name == "Nil" {
+        base = "nil"
+      } else if tn.name == "Buf" {
+        base = "buf"
+      } else if tn.name == "Bytes" {
+        base = "bytes"
+      } else if tn.name == "Array" {
+        if tn.args.size == 1 {
+          et = type_name_tag(tn.args[0], coarse)
+          base = if et.size > 0 { "arr[${et}]" } else { "arr" }
+        } else {
+          base = "arr"
+        }
+      } else if tn.name == "Set" {
+        if tn.args.size == 1 {
+          kt = type_name_tag(tn.args[0], coarse)
+          base = if kt.size > 0 { "set[${kt}]" } else { "set" }
+        } else {
+          base = "set"
+        }
+      } else if tn.name == "Hash" {
+        if tn.args.size == 2 {
+          kt = type_name_tag(tn.args[0], coarse)
+          vt = type_name_tag(tn.args[1], coarse)
+          base = if kt.size > 0 || vt.size > 0 { "hash[${kt}:${vt}]" } else { "hash" }
+        } else {
+          base = "hash"
+        }
+      } else if tn.name == "Ptr" {
+        if tn.args.size == 1 {
+          et = type_name_tag(tn.args[0], coarse)
+          base = if et.size > 0 { "ptr[${et}]" } else { "ptr" }
+        } else {
+          base = "ptr"
+        }
+      } else if tn.name == "JoinHandle" {
+        if tn.args.size == 1 {
+          et = type_name_tag(tn.args[0], coarse)
+          base = if et.size > 0 { "join[${et}]" } else { "join" }
+        } else {
+          base = "join"
+        }
+      }
+    }
+    if base.size == 0 {
+      if tn.name.size == 0 {
+        return ""
+      }
+      q = if tn.mod_name.size > 0 { "${tn.mod_name}.${tn.name}" } else { tn.name }
+      if tn.mod_name.size == 0 {
+        if st = self.resolver.get_named_for(self.current_module, tn.name), st.mod_name.size > 0 {
+          q = "${st.mod_name}.${tn.name}"
+        }
+      }
+      if tn.args.size > 0 {
+        b = Buf.new()
+        b.push_str("nom:${q}(")
+        for idx, a in tn.args {
+          if idx > 0 {
+            b.push_str(",")
+          }
+          at = type_name_tag(a, coarse)
+          if at.size == 0 {
+            b = Buf.new()
+            b.push_str("nom:${q}")
+            break
+          }
+          b.push_str(at)
+        }
+        if b.to_s() != "nom:${q}" {
+          b.push_str(")")
+        }
+        base = b.to_s()
+      } else {
+        base = "nom:${q}"
+      }
+    }
+    if tn.nilable {
+      mtags: Array(String) = [base, "nil"]
+      sort_tag_strings(mtags)
+      return "union(${mtags[0]},${mtags[1]})"
+    }
+    base
+  }
+
+  fn nom_lit_tag(q: String, type_args: Array(TypeName), exprs: Array(Expr), coarse: Bool): String {
+    if type_args.size > 0 {
+      b = Buf.new()
+      b.push_str("nom:${q}(")
+      for idx, ta in type_args {
+        if idx > 0 {
+          b.push_str(",")
+        }
+        at = type_name_tag(ta, coarse)
+        if at.size == 0 {
+          return "nom:${q}"
+        }
+        b.push_str(at)
+      }
+      b.push_str(")")
+      return b.to_s()
+    }
+    if exprs.size > 0 {
+      any_tag = false
+      b = Buf.new()
+      b.push_str("nom:${q}(")
+      for idx, ex in exprs {
+        if idx > 0 {
+          b.push_str(",")
+        }
+        et = lit_value_tag(ex, coarse)
+        if et.size > 0 {
+          any_tag = true
+          b.push_str(et)
+        } else {
+          b.push_str("?")
+        }
+      }
+      b.push_str(")")
+      if any_tag {
+        return b.to_s()
+      }
+    }
+    "nom:${q}"
   }
 
   fn lightweight_expr_ty(e: Expr): Ty? {
@@ -7102,13 +7418,17 @@ pub class Checker {
             return ty_tag(st, coarse)
           }
         }
-        return "nom:${e.mod_name}.${e.type_name}"
+        return nom_lit_tag("${e.mod_name}.${e.type_name}", e.type_args, e.field_exprs, coarse)
       }
-      if st = self.resolver.get_named_for(self.current_module, e.type_name), !st.template {
-        return ty_tag(st, coarse)
+      if st = self.resolver.get_named_for(self.current_module, e.type_name) {
+        if !st.template {
+          return ty_tag(st, coarse)
+        }
+        q = if st.mod_name.size > 0 { "${st.mod_name}.${e.type_name}" } else { e.type_name }
+        return nom_lit_tag(q, e.type_args, e.field_exprs, coarse)
       }
       if e.type_name.size > 0 {
-        return "nom:${e.type_name}"
+        return nom_lit_tag(e.type_name, e.type_args, e.field_exprs, coarse)
       }
       return ""
     }
@@ -7141,12 +7461,16 @@ pub class Checker {
                   return ty_tag(st, coarse)
                 }
               }
-              return "nom:${cmod}.${cname}"
+              return nom_lit_tag("${cmod}.${cname}", flat.type_args, e.args, coarse)
             }
-            if st = self.resolver.get_named_for(self.current_module, cname), !st.template {
-              return ty_tag(st, coarse)
+            if st = self.resolver.get_named_for(self.current_module, cname) {
+              if !st.template {
+                return ty_tag(st, coarse)
+              }
+              q = if st.mod_name.size > 0 { "${st.mod_name}.${cname}" } else { cname }
+              return nom_lit_tag(q, flat.type_args, e.args, coarse)
             }
-            return "nom:${cname}"
+            return nom_lit_tag(cname, flat.type_args, e.args, coarse)
           }
         }
       }
@@ -7262,7 +7586,7 @@ pub class Checker {
   }
 
   fn expr_has_spawn(e: Expr): Bool {
-    if e.kind == ex_call && e.callee == "spawn" {
+    if e.kind == ex_call && e.callee == "spawn" && e.receiver.is_nil() && !e.method_call && !e.indirect && !e.type_call && e.lib_name.size == 0 && e.block.is_some() {
       return true
     }
     if e.kind == ex_lambda {
@@ -8272,7 +8596,7 @@ pub class Checker {
       }
       return c == "each" || c == "any" || c == "all" || c == "sort" || c == "sorted" || c == "parallel" || c == "find" || c == "index_of" || c == "min_by" || c == "max_by" || c == "delete_if" || c == "map" || c == "select" || c == "reject" || c == "reduce" || c == "flat_map" || c == "with" || c == "try_with" || c == "sort_by"
     }
-    c == "spawn" || c == "Array.new"
+    (c == "spawn" && !expr.indirect && !expr.type_call && expr.lib_name.size == 0 && !root_is_value("spawn")) || c == "Array.new"
   }
 
   pub fn stray_block_text(expr: Expr): String {
@@ -9277,6 +9601,106 @@ pub class Checker {
     }
   }
 
+  fn expr_adopts_set_for_pat(arg: Expr, pat: Ty): Bool {
+    if pat.rec {
+      return false
+    }
+    if arg.kind == ex_array {
+      pt = unwrap_container_target(pat, false)
+      if pt.is_set() {
+        return true
+      }
+      if pt.is_array() {
+        if pe = pt.inner {
+          for el in arg.elems {
+            if expr_adopts_set_for_pat(el, pe) {
+              return true
+            }
+          }
+        }
+      }
+      return false
+    }
+    if arg.kind == ex_hash_lit {
+      pt = unwrap_container_target(pat, true)
+      if pt.is_hash() && !pt.is_set() {
+        hi = 0
+        while hi + 1 < arg.elems.size {
+          if pk = pt.key, expr_adopts_set_for_pat(arg.elems[hi], pk) {
+            return true
+          }
+          if pv = pt.val, expr_adopts_set_for_pat(arg.elems[hi + 1], pv) {
+            return true
+          }
+          hi += 2
+        }
+      }
+      return false
+    }
+    if is_tuple_lit(arg) {
+      if pt = unwrap_tuple_target(pat, arg.type_name), pt.ty_args.size == arg.field_exprs.size {
+        for fi in 0..arg.field_exprs.size {
+          if expr_adopts_set_for_pat(arg.field_exprs[fi], pt.ty_args[fi]) {
+            return true
+          }
+        }
+      }
+    }
+    false
+  }
+
+  fn expr_widens_num_lit_for_pat(arg: Expr, pat: Ty): Bool {
+    if arg.kind == ex_int {
+      if arg.int_suffix == "u64" {
+        return !pat.is_uint64()
+      }
+      return !pat.is_int()
+    }
+    if arg.kind == ex_float {
+      return !pat.is_float()
+    }
+    if arg.kind == ex_unary && (arg.op == tk_minus || arg.op == tk_plus) {
+      if u = arg.inner {
+        return expr_widens_num_lit_for_pat(u, pat)
+      }
+    }
+    false
+  }
+
+  fn score_init_candidate(expr: Expr, cdef: ClassDef, cand: Function, params: Array(String), c_keys: Array(String), c_vals: Array(Ty)): Int {
+    self.resolver.set_tparams(params)
+    saved_mod = self.current_module
+    self.current_module = cdef.mod_name
+    pats: Array(Ty) = []
+    for param in cand.params {
+      pats.push(resolve_value_in_module(param.type))
+      self.pull_resolve()
+    }
+    self.current_module = saved_mod
+    self.resolver.clear_tparams()
+    adopts = false
+    widens = false
+    for i in 0..expr.args.size {
+      if i < pats.size {
+        inst_pat = subst_ty(pats[i], c_keys, c_vals)
+        if expr_adopts_set_for_pat(expr.args[i], inst_pat) {
+          adopts = true
+        }
+        if expr_widens_num_lit_for_pat(expr.args[i], inst_pat) {
+          widens = true
+        }
+      }
+    }
+    score = 0
+    if adopts {
+      score += 4
+    }
+    if widens {
+      score += 2
+    }
+    score
+  }
+
   pub fn infer_new(expr: Expr, recv: Expr, cdef: ClassDef, mod_name: String, has_want: Bool, want: Ty, pinned: Bool): Ty {
     self.drop_spliced_defaults(expr)
     params = cdef.type_params
@@ -9288,8 +9712,9 @@ pub class Checker {
     if inits.size == 1 {
       infer_new_with_init(expr, cdef, inits[0], params, keys, vals, pre)
     } else if inits.size > 1 {
-      matched = false
-      for cand in inits {
+      best_idx = -1
+      best_score = 999
+      for ci, cand in inits {
         saved_err_mark = self.errors.pushes
         saved_failed = self.failed
         saved_poisoned = self.poisoned
@@ -9299,11 +9724,17 @@ pub class Checker {
         saved_r_pulled = self.resolver_pulled
         saved_r_pushes = self.resolver_pushes
         saved_r_hidden = self.resolver_hidden
+        saved_r_kept = self.resolver_kept
+        saved_ph = self.pending_handles.dup()
+        saved_pa = self.pending_arrays.dup()
+        saved_facts = self.facts
+        self.facts = self.scratch_facts()
+        probe_expr = ast.clone_expr(expr)
         c_keys: Array(String) = []
         c_vals: Array(Ty) = []
         apply_want_args(cdef.name, params, has_want, want, c_keys, c_vals)
         c_pre: Array(Ty) = []
-        infer_new_with_init(expr, cdef, cand, params, c_keys, c_vals, c_pre)
+        infer_new_with_init(probe_expr, cdef, cand, params, c_keys, c_vals, c_pre)
         all_bound = true
         for tp in params {
           if subst_get(c_keys, c_vals, tp).is_nil() {
@@ -9312,12 +9743,15 @@ pub class Checker {
           }
         }
         if self.errors.pushes == saved_err_mark && all_bound {
-          keys = c_keys
-          vals = c_vals
-          pre = c_pre
-          matched = true
-          break
+          score = score_init_candidate(probe_expr, cdef, cand, params, c_keys, c_vals)
+          if best_idx < 0 || score < best_score {
+            best_idx = ci
+            best_score = score
+          }
         }
+        self.facts = saved_facts
+        self.pending_handles = saved_ph
+        self.pending_arrays = saved_pa
         self.errors.truncate(saved_err_mark)
         self.failed = saved_failed
         self.poisoned = saved_poisoned
@@ -9327,10 +9761,10 @@ pub class Checker {
         self.resolver_pulled = saved_r_pulled
         self.resolver_pushes = saved_r_pushes
         self.resolver_hidden = saved_r_hidden
+        self.resolver_kept = saved_r_kept
       }
-      if !matched {
-        infer_new_with_init(expr, cdef, inits[0], params, keys, vals, pre)
-      }
+      chosen_idx = if best_idx >= 0 { best_idx } else { 0 }
+      infer_new_with_init(expr, cdef, inits[chosen_idx], params, keys, vals, pre)
     } else if init = template_initialize(cdef) {
       infer_new_with_init(expr, cdef, init, params, keys, vals, pre)
     } else {
@@ -10509,6 +10943,7 @@ pub class Checker {
     }
     saved_ph = self.pending_handles.dup()
     saved_pa = self.pending_arrays.dup()
+    // `check_expr_as` enforces `String` assignability inside `check_expr_flag`.
     check_expr_as(expr.args[0], t_string())
     self.pending_handles = saved_ph
     self.pending_arrays = saved_pa
@@ -11360,7 +11795,7 @@ pub class Checker {
           fail(b.loc, hasher_held_text("a JoinHandle"))
           result = t_int()
         } else if result.is_nil() {
-          fail(b.loc, "a spawn block's value cannot be nil without a type: write nil as Int? or return a value")
+          fail(b.loc, "a spawn block's value cannot be nil without a type: declare a typed variable (e.g. v: Int? = nil) or return a value")
           result = t_int()
         }
       }

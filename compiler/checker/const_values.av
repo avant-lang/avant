@@ -874,7 +874,7 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
   }
   for fnn in all {
     in_init = ""
-    if fnn.name == "initialize" && fnn.owner.size > 0 {
+    if fnn.name == "initialize" && !fnn.type_method && fnn.owner.size > 0 {
       om = fnn.owner_mod
       if om.size == 0 {
         om = fnn.mod_name
@@ -1096,7 +1096,7 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
     return
   }
   if e.kind == ex_call {
-    if e.callee == "initialize" && !e.indirect {
+    if e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 {
       if rec = e.receiver, o = rec.ty, o.is_class() {
         for i, c in cls {
           if o.name == c.name && o.mod_name == c.mod_name {
@@ -1125,7 +1125,7 @@ pub fn (checker_self: Checker) startup_const_stores_expr(e: Expr, in_init: Strin
       checker_self.startup_const_stores_expr(r, in_init, self_name, owner_ty, cls, owners, rw, esc)
     }
     if b = e.block {
-      if e.callee == "spawn" || e.callee == "parallel" {
+      if is_builtin_spawn_call(e) || e.callee == "parallel" {
         if esc.active && !esc.escaped && init_body_mentions_self(b.body, self_name, b.params) {
           esc.escaped = true
         }
@@ -1299,7 +1299,7 @@ fn const_collect_implicit_methods(t: Ty, all: Array(Function), callees: Array(St
   }
   if t.is_class() || t.is_struct() || t.is_enum() || t.is_adt() {
     for g2 in all {
-      if (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare" || g2.name == "<" || g2.name == "to_s" || g2.name == "__avant_error_text") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+      if !g2.type_method && (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare" || g2.name == "<" || g2.name == "to_s" || g2.name == "__avant_error_text") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
         callees.push(g2.emit_name)
       }
     }
@@ -1416,7 +1416,7 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
           if e.kind == ex_call && e.callee == "new" {
             if t = e.ty, t.is_class() || t.is_struct() {
               for g2 in all {
-                if g2.name == "initialize" && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+                if !g2.type_method && g2.name == "initialize" && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
                   callees.push(g2.emit_name)
                 }
               }

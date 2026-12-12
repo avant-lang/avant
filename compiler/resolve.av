@@ -1957,10 +1957,12 @@ pub class TypeResolver {
         record_inst_child(parent_ckey, ckey)
       }
     }
-    if pbounds.size > 0 && (self.inst_filling.index_of(ckey) ?? -1) < 0 {
+    if pbounds.size > 0 {
+      in_filling = (self.inst_filling.index_of(ckey) ?? -1) >= 0
+      parent_diff = self.inst_filling.size > 0 && self.inst_filling[self.inst_filling.size - 1] != ckey
       bkey = "${self.scope_mod}@${self.fallback_mod}@${ckey}"
-      need_push = !self.bound_use_seen.has(bkey)
-      need_trans = self.inst_filling.size > 0
+      need_push = !in_filling && !self.bound_use_seen.has(bkey)
+      need_trans = parent_diff
       if need_push || need_trans {
         use = BoundUse.new(tn.loc)
         use.label = label

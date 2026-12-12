@@ -1,0 +1,224 @@
+// Regression tests covering indirect clone helper bypasses in Mutex.with,
+// mutually recursive generic bound privacy across modules, private type-method
+// initialize visibility and diagnostics, startup const ordering with type
+// methods, non-builtin spawn method calls and spawn nil diagnostics, nested
+// tuple/container literal coercion and generic struct field coercion, tuples
+// with nil and unannotated lambdas, heterogeneous container literals, and
+// overloaded initialize and tuple array-literal preference ranking.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Indirect __avant_clone_* local lambdas cannot bypass Mutex.with freshness.
+  t.test("indirect-clone-helper-mutex-with-escape-guards", () {
+    // 1a. Local __avant_clone_same lambda cannot leak a guarded array out of Mutex.with.
+    p_same = "${dir}/indirect_clone_same_mutex.av"
+    _ = fs.write(p_same, "import std.sync\n\nfn main {\n  m = sync.Mutex.new([1, 2])\n  __avant_clone_same = (a: Array(Int)): Array(Int) {\n    a\n  }\n  out = m.with (xs) {\n    __avant_clone_same(xs)\n  }\n  out.push(3)\n}\n")
+    if res = process.output(compiler, ["check", p_same]) {
+      t.check(res.status > 0 && res.status < 128, "local __avant_clone_same lambda returning guarded array from Mutex.with is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Mutex"), "local __avant_clone_same rejection reports Mutex freshness error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check indirect_clone_same_mutex.av")
+    }
+
+    // 1b. Local __avant_clone_array lambda cannot leak a guarded array out of Mutex.with.
+    p_arr = "${dir}/indirect_clone_array_mutex.av"
+    _ = fs.write(p_arr, "import std.sync\n\nfn main {\n  m = sync.Mutex.new([1, 2])\n  __avant_clone_array = (a: Array(Int)): Array(Int) {\n    a\n  }\n  out = m.with (xs) {\n    __avant_clone_array(xs)\n  }\n  out.push(3)\n}\n")
+    if res = process.output(compiler, ["check", p_arr]) {
+      t.check(res.status > 0 && res.status < 128, "local __avant_clone_array lambda returning guarded array from Mutex.with is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Mutex"), "local __avant_clone_array rejection reports Mutex freshness error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check indirect_clone_array_mutex.av")
+    }
+
+    // 1c. Local __avant_clone_opt lambda cannot leak a guarded optional array out of Mutex.with.
+    p_opt = "${dir}/indirect_clone_opt_mutex.av"
+    _ = fs.write(p_opt, "import std.sync\n\nfn main {\n  init: Array(Int)? = [1, 2]\n  m = sync.Mutex.new(init)\n  __avant_clone_opt = (a: Array(Int)?): Array(Int)? {\n    a\n  }\n  out = m.with (xs) {\n    __avant_clone_opt(xs)\n  }\n  if arr = out {\n    arr.push(3)\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_opt]) {
+      t.check(res.status > 0 && res.status < 128, "local __avant_clone_opt lambda returning guarded optional array from Mutex.with is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Mutex"), "local __avant_clone_opt rejection reports Mutex freshness error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check indirect_clone_opt_mutex.av")
+    }
+    nil
+  })
+
+  // 2. Mutually recursive generic bound privacy across modules.
+  t.test("mutually-recursive-generic-bound-privacy", () {
+    sub_mut = "${dir}/mutual_bound_privacy"
+    _ = fs.make_dir(sub_mut)
+    _ = fs.write("${sub_mut}/m2.av", "pub interface Showable {\n  fn show: String\n}\n\npub class A(T: Showable) {\n  pub b: B(T)? = nil\n}\n\npub class B(T) {\n  pub a: A(T)? = nil\n}\n")
+    _ = fs.write("${sub_mut}/m_priv.av", "import m2\n\npub struct Foo {\n  pub v: Int\n\n  fn show: String {\n    \"secret\"\n  }\n}\n\nFoo: m2.Showable\n\npub fn make_a: m2.A(Foo) {\n  m2.A(Foo).new()\n}\n")
+    _ = fs.write("${sub_mut}/main.av", "import m2\nimport m_priv\n\nfn main {\n  _ = m_priv.make_a()\n  x = m2.B(m_priv.Foo).new()\n  puts(x.a.is_nil())\n}\n")
+    if res = process.output(compiler, ["check", "${sub_mut}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "m2.B(m_priv.Foo) is rejected even after m_priv.make_a() warms instantiation cache: ${res.stderr}")
+      t.check(res.stderr.contains("Showable"), "mutually recursive bound privacy rejection mentions Showable: ${res.stderr}")
+      t.check(res.stderr.contains("main.av"), "mutually recursive bound privacy fails at main.av after m_priv.make_a() succeeds: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check mutual_bound_privacy/main.av")
+    }
+    nil
+  })
+
+  // 3. Private fn self.initialize visibility, external instance method coexistence,
+  // and named-argument diagnostic naming.
+  t.test("type-method-initialize-visibility-coexistence-and-diagnostics", () {
+    // 3a. Cross-module call to private secret.Secret.initialize() is rejected as private.
+    sub_priv_init = "${dir}/private_type_init"
+    _ = fs.make_dir(sub_priv_init)
+    _ = fs.write("${sub_priv_init}/secret.av", "pub class Secret {\n  pub v: Int = 1\n\n  fn self.initialize: Int {\n    42\n  }\n}\n")
+    _ = fs.write("${sub_priv_init}/main.av", "import secret\n\nfn main {\n  puts(secret.Secret.initialize())\n}\n")
+    if res = process.output(compiler, ["check", "${sub_priv_init}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "cross-module call to private Secret.initialize() is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("private"), "private Secret.initialize() rejection reports private visibility error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check private_type_init/main.av")
+    }
+
+    // 3b. Cross-module private external instance method fn (f: a.Foo) initialize
+    // coexists with private fn self.initialize: Int on a.Foo.
+    sub_coexist = "${dir}/coexist_type_and_ext_init"
+    _ = fs.make_dir(sub_coexist)
+    _ = fs.write("${sub_coexist}/a.av", "pub class Foo {\n  pub v: Int = 10\n\n  fn self.initialize: Int {\n    99\n  }\n}\n\npub fn call_type_init: Int {\n  Foo.initialize()\n}\n")
+    _ = fs.write("${sub_coexist}/main.av", "import a\n\nfn (f: a.Foo) initialize {\n  f.v += 5\n}\n\nfn main {\n  f = a.Foo.new()\n  f.initialize()\n  puts(\"\${a.call_type_init()}:\${f.v}\")\n}\n")
+    if res = process.output(compiler, ["run", "${sub_coexist}/main.av"]) {
+      t.check_eq(res.status, 0, "cross-module private external instance initialize coexists with private fn self.initialize: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "99:15", "both type-level and external instance initialize methods execute cleanly")
+    } else _ {
+      t.fail("failed to run coexist_type_and_ext_init/main.av")
+    }
+
+    // 3c. Named-arg error on Foo.initialize(bogus: 2) reports initialize, not new.
+    p_named_init = "${dir}/type_init_named_arg_diag.av"
+    _ = fs.write(p_named_init, "class Foo {\n  pub v: Int = 1\n\n  pub fn self.initialize(a: Int = 1): Int {\n    a\n  }\n}\n\nfn main {\n  puts(Foo.initialize(bogus: 2))\n}\n")
+    if res = process.output(compiler, ["check", p_named_init]) {
+      t.check(res.status > 0 && res.status < 128, "unknown named argument on Foo.initialize is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("initialize has no parameter named bogus"), "unknown named argument diagnostic names initialize: ${res.stderr}")
+      t.check(!res.stderr.contains("new has no parameter"), "unknown named argument diagnostic does not misreport new: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_init_named_arg_diag.av")
+    }
+    nil
+  })
+
+  // 4. Startup const order with type methods, non-builtin h.spawn() calls,
+  // and spawn { nil } diagnostic wording.
+  t.test("const-order-type-methods-non-builtin-spawn-and-nil-diag", () {
+    // 4a. const first = Box.new() and const second = "${Tag.ok}" before const later
+    // compile and run cleanly when only fn self.initialize and fn self.to_s reference later.
+    p_const_order = "${dir}/const_order_type_methods.av"
+    _ = fs.write(p_const_order, "class Box {\n  pub v: Int = 7\n\n  fn self.initialize: Int {\n    later.size\n  }\n}\n\nenum Tag {\n  ok\n\n  fn self.to_s: String {\n    later[0].to_s()\n  }\n}\n\nconst first = Box.new()\nconst second = \"\${Tag.ok}\"\nconst later = [1, 2, 3]\n\nfn main {\n  puts(\"\${first.v}:\${second}:\${Box.initialize()}:\${Tag.to_s()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_const_order]) {
+      t.check_eq(res.status, 0, "startup consts constructing Box and stringifying Tag before later compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7:ok:3:1", "startup consts and type methods produce expected values")
+    } else _ {
+      t.fail("failed to run const_order_type_methods.av")
+    }
+
+    // 4b. Non-builtin method call after an arg with push+spawn+join in arr.slice
+    // compiles and runs cleanly, and h.spawn() is not misclassified as a builtin spawn.
+    p_user_spawn = "${dir}/user_method_spawn_in_slice.av"
+    _ = fs.write(p_user_spawn, "struct Helper {\n  fn end_idx: Int {\n    3\n  }\n}\n\nfn main {\n  arr = [10, 20, 30]\n  h = Helper {}\n  sub = arr.slice(if true {\n    arr.push(4)\n    t = spawn {\n      arr.size\n    }\n    _ = t.join()\n    0\n  } else {\n    0\n  }, h.end_idx())\n  puts(\"\${sub.size}:\${sub[0]}:\${sub[2]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_user_spawn]) {
+      t.check_eq(res.status, 0, "method call alongside builtin spawn in arr.slice compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3:10:30", "arr.slice with push+spawn+join and helper method produces expected slice")
+    } else _ {
+      t.fail("failed to run user_method_spawn_in_slice.av")
+    }
+
+    p_method_spawn = "${dir}/method_named_spawn_not_builtin.av"
+    _ = fs.write(p_method_spawn, "struct Helper {}\n\nfn main {\n  arr = [10, 20, 30]\n  h = Helper {}\n  _ = arr.slice(if true {\n    arr.push(4)\n    t = spawn {\n      arr.size\n    }\n    _ = t.join()\n    0\n  } else {\n    0\n  }, h.spawn())\n}\n")
+    if res = process.output(compiler, ["check", p_method_spawn]) {
+      t.check(res.status > 0 && res.status < 128, "h.spawn() on Helper is rejected as missing method: ${res.stderr}")
+      t.check(res.stderr.contains("no method spawn on Helper"), "h.spawn() reports missing method without spurious spawn-share error: ${res.stderr}")
+      t.check(!res.stderr.contains("cannot mutate"), "h.spawn() does not trigger spurious spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check method_named_spawn_not_builtin.av")
+    }
+
+    // 4c. spawn { nil } diagnostic suggests valid Avant syntax (typed variable, not nil as Int?).
+    p_spawn_nil = "${dir}/spawn_nil_diagnostic.av"
+    _ = fs.write(p_spawn_nil, "fn main {\n  t = spawn {\n    nil\n  }\n  _ = t.join()\n}\n")
+    if res = process.output(compiler, ["check", p_spawn_nil]) {
+      t.check(res.status > 0 && res.status < 128, "spawn { nil } without type is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("declare a typed variable"), "spawn { nil } diagnostic suggests declaring a typed variable: ${res.stderr}")
+      t.check(!res.stderr.contains("nil as Int?"), "spawn { nil } diagnostic does not suggest invalid nil as Int? syntax: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check spawn_nil_diagnostic.av")
+    }
+    nil
+  })
+
+  // 5. Nested tuple-in-container coercion, deferred recursion, and generic struct field coercion.
+  t.test("nested-tuple-container-and-generic-struct-field-coercion", () {
+    p_nested = "${dir}/nested_tuple_container_coercion.av"
+    _ = fs.write(p_nested, "enum Color {\n  red\n  blue\n}\n\nstruct Wrap(T) {\n  s: Set(T)\n}\n\nfn take_arr(xs: Array((Int, Set(T)))): Int {\n  xs[0].0 * 10 + xs[0].1.size\n}\n\nfn take_hash(h: Hash(String, (Int, Set(T)))): Int {\n  if p = h.get(\"a\") {\n    p.0 * 10 + p.1.size\n  } else {\n    -1\n  }\n}\n\nfn take_hash_u(h: Hash(String, (Int, Set(T)) | String)): Int {\n  total = 0\n  if v = h.get(\"a\") {\n    switch v {\n      case p: (Int, Set(T)) { total += p.0 * 10 + p.1.size }\n      case s: String { total += s.size }\n    }\n  }\n  if v = h.get(\"b\") {\n    switch v {\n      case (Int, Set(T)) { total += 100 }\n      case s: String { total += s.size }\n    }\n  }\n  total\n}\n\nfn f1(xs: Array((T, Array(Int)))): Int {\n  xs.size * 10 + xs[0].1.size\n}\n\nfn f2(xs: Array((T, Color))): Int {\n  switch xs[0].1 {\n    case red { 1 }\n    case blue { 2 }\n  }\n}\n\nfn f3(h: Hash(String, (T, Array(Int)))): Int {\n  if p = h.get(\"a\") {\n    p.1.size + 5\n  } else {\n    -1\n  }\n}\n\nfn f4(xs: Array(Wrap(T) | String)): Int {\n  total = 0\n  for x in xs {\n    switch x {\n      case w: Wrap(T) { total += w.s.size * 10 }\n      case s: String { total += s.size }\n    }\n  }\n  total\n}\n\nfn main {\n  r1 = take_arr([(1, [2, 2])])\n  r2 = take_hash([\"a\": (1, [2, 2])])\n  r3 = take_hash_u([\"a\": (1, [2]), \"b\": \"hi\"])\n  r4 = f1([(1, [])])\n  r5 = f2([(1, :red)])\n  r6 = f3([\"a\": (1, [])])\n  r7 = f4([Wrap { s: [1, 2] }, \"a\"])\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}\")\n}\n")
+    if res = process.output(compiler, ["run", p_nested]) {
+      t.check_eq(res.status, 0, "nested tuple-in-container coercion, deferred recursion, and generic struct field coercion compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11:11:13:10:1:5:21", "nested tuple and generic struct field coercions produce exact results")
+    } else _ {
+      t.fail("failed to run nested_tuple_container_coercion.av")
+    }
+    nil
+  })
+
+  // 6. Tuples with nil, tuples with unannotated lambdas, and heterogeneous container literals.
+  t.test("tuples-with-nil-unannotated-lambdas-and-heterogeneity", () {
+    p_tup_het = "${dir}/tuple_nil_lambda_and_heterogeneity.av"
+    _ = fs.write(p_tup_het, "struct Box(T) {\n  val: T\n}\n\nfn take_arr(xs: Array((Int, String?))): Int {\n  total = 0\n  for p in xs {\n    total += p.0\n    if s = p.1 {\n      total += s.size * 10\n    }\n  }\n  total\n}\n\nfn take_gen(p: (T, String?)): T {\n  p.0\n}\n\nfn run_tuple_fns(pair: (fn(A): B, fn(B): C), seed: A): C {\n  pair.1(pair.0(seed))\n}\n\nfn take_u(xs: Array(T)): Int {\n  xs.size\n}\n\nfn take_b(xs: Array(T)): Int {\n  xs.size\n}\n\nfn take_g(xs: Array(U)): Int {\n  xs.size\n}\n\nfn main {\n  r1 = take_arr([(1, \"a\"), (2, nil)])\n  r2 = take_gen((1, nil))\n  r3 = run_tuple_fns(((x) {\n    \"\${x}!\"\n  }, (s) {\n    s.size\n  }), 1234)\n  a: Int? = 1\n  b: String? = \"hi\"\n  buf = Buf.new()\n  r4 = take_u([a, b])\n  r5 = take_b([buf, \"hi\"])\n  r6 = take_g([Box(Int) { val: 1 }, Box(String) { val: \"a\" }])\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}\")\n}\n")
+    if res = process.output(compiler, ["run", p_tup_het]) {
+      t.check_eq(res.status, 0, "tuples with nil, tuples with unannotated lambdas, and heterogeneous containers compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "13:1:5:2:2:2", "tuple nil, tuple lambdas, and heterogeneous arrays produce exact results")
+    } else _ {
+      t.fail("failed to run tuple_nil_lambda_and_heterogeneity.av")
+    }
+    nil
+  })
+
+  // 7. Overloaded initialize ranking in infer_new and Tuple traversal in prefer_array_literals.
+  t.test("overloaded-initialize-ranking-and-tuple-array-preference", () {
+    // 7a. Overloaded generic class initialize ranking in infer_new:
+    // Box.new("a", [2]) prefers Array(T) over Set(Int) (inferring T = Int),
+    // and Num.new("a", 1) prefers Int over Float64 (inferring T = Int),
+    // so only the initialize-overload error is emitted (no String + Int error).
+    p_init_rank_box = "${dir}/overloaded_init_ranking_box.av"
+    _ = fs.write(p_init_rank_box, "class Box(T) {\n  pub val: T\n\n  fn initialize(x: T, xs: Set(Int)) {\n    self.val = x\n  }\n\n  fn initialize(x: String, xs: Array(T)) {\n    self.val = xs[0]\n  }\n}\n\nfn main {\n  b = Box.new(\"a\", [2])\n  puts(b.val + 1)\n}\n")
+    if res = process.output(compiler, ["check", p_init_rank_box]) {
+      t.check(res.status > 0 && res.status < 128, "overloaded Box initialize is rejected as overloaded: ${res.stderr}")
+      t.check(res.stderr.contains("initialize cannot be overloaded"), "Box.new reports initialize cannot be overloaded: ${res.stderr}")
+      t.check(!res.stderr.contains("joins two Strings"), "Box.new ranks Array(T) over Set(Int) and infers T = Int: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check overloaded_init_ranking_box.av")
+    }
+
+    p_init_rank_num = "${dir}/overloaded_init_ranking_num.av"
+    _ = fs.write(p_init_rank_num, "class Num(T) {\n  pub val: T\n\n  fn initialize(k: T, n: Float64) {\n    self.val = k\n  }\n\n  fn initialize(k: String, n: T) {\n    self.val = n\n  }\n}\n\nfn main {\n  n = Num.new(\"a\", 1)\n  puts(n.val + 1)\n}\n")
+    if res = process.output(compiler, ["check", p_init_rank_num]) {
+      t.check(res.status > 0 && res.status < 128, "overloaded Num initialize is rejected as overloaded: ${res.stderr}")
+      t.check(res.stderr.contains("initialize cannot be overloaded"), "Num.new reports initialize cannot be overloaded: ${res.stderr}")
+      t.check(!res.stderr.contains("joins two Strings"), "Num.new ranks Int over Float64 and infers T = Int: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check overloaded_init_ranking_num.av")
+    }
+
+    // 7b. Tuple traversal in prefer_array_literals disambiguates (Int, Array(T)) vs (Int, Set(T))
+    // and (Int | String, Array(Int)) vs (Int | String, Set(Int)).
+    p_tup_pref = "${dir}/tuple_prefer_array_literals.av"
+    _ = fs.write(p_tup_pref, "fn pick(p: (Int, Set(T))): String {\n  \"set\"\n}\n\nfn pick(p: (Int, Array(T))): String {\n  \"arr\"\n}\n\nfn pick2(p: (Int | String, Set(Int))): String {\n  \"set2\"\n}\n\nfn pick2(p: (Int | String, Array(Int))): String {\n  \"arr2\"\n}\n\nfn main {\n  puts(\"\${pick((1, [2]))}:\${pick2((1, [2]))}\")\n}\n")
+    if res = process.output(compiler, ["run", p_tup_pref]) {
+      t.check_eq(res.status, 0, "tuple array-literal preference resolves without ambiguity: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "arr:arr2", "pick and pick2 both prefer Array over Set inside tuples")
+    } else _ {
+      t.fail("failed to run tuple_prefer_array_literals.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

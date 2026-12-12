@@ -2669,7 +2669,7 @@ pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defa
   }
   for msig in checker_self.methods {
     m = msig.node
-    if m.name == "initialize" && opaque_owner_matches(m.owner, cdef.name) && (m.owner_mod == cdef.mod_name || m.mod_name == cdef.mod_name) {
+    if m.name == "initialize" && !m.type_method && opaque_owner_matches(m.owner, cdef.name) && (m.owner_mod == cdef.mod_name || m.mod_name == cdef.mod_name) {
       if scan_init_defaults {
         pkey = "@ipdef:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
         if checker_self.opaque_scan_param_defaults(m.params, m.owner, pkey, visiting, saw_unchecked) {
@@ -2694,7 +2694,7 @@ pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defa
   }
   if cdef.type_params.size > 0 {
     for mi, m in cdef.methods {
-      if m.name == "initialize" {
+      if m.name == "initialize" && !m.type_method {
         if scan_init_defaults {
           pkey = "@ipdef_gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
           if checker_self.opaque_scan_param_defaults(m.params, cdef.name, pkey, visiting, saw_unchecked) {

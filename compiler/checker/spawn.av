@@ -339,7 +339,7 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
       if om.size == 0 {
         om = fnn.mod_name
       }
-      if fnn.name == "initialize" {
+      if fnn.name == "initialize" && !fnn.type_method {
         in_init = "${om}.${fnn.owner}"
       }
       if cty = checker_self.resolver.get_named_for(om, fnn.owner), cty.is_class() && cty.is_const {
@@ -734,7 +734,7 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       checker_self.const_class_stores_expr(r, in_init, self_name, owner_const, rw, esc)
     }
     if b = e.block {
-      if e.callee == "spawn" || e.callee == "parallel" {
+      if is_builtin_spawn_call(e) || e.callee == "parallel" {
         if esc.active && !esc.escaped && init_body_mentions_self(b.body, self_name, b.params) {
           esc.escaped = true
         }
@@ -1546,7 +1546,7 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
       if om.size == 0 {
         om = fnn.mod_name
       }
-      if fnn.name == "initialize" {
+      if fnn.name == "initialize" && !fnn.type_method {
         in_init = "${om}.${fnn.owner}"
       }
       owner_ty = checker_self.resolver.get_named_for(om, fnn.owner)
@@ -1779,7 +1779,7 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
       checker_self.handle_stores_expr(r, in_init, self_name, owner_ty, esc)
     }
     if b = e.block {
-      if e.callee == "spawn" || e.callee == "parallel" {
+      if is_builtin_spawn_call(e) || e.callee == "parallel" {
         if esc.active && !esc.escaped && init_body_mentions_self(b.body, self_name, b.params) {
           esc.escaped = true
         }

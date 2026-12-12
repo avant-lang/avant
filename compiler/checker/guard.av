@@ -2127,7 +2127,7 @@ pub fn is_verb_template_name(name: String): Bool {
 }
 
 pub fn is_verb_template_call(e: Expr): Bool {
-  !e.indirect && e.lib_name.size == 0 && e.receiver.is_nil() && e.args.size >= 1 && is_verb_template_name(e.callee)
+  !e.indirect && !e.type_call && e.lib_name.size == 0 && e.receiver.is_nil() && e.args.size >= 1 && is_verb_template_name(e.callee)
 }
 
 pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
@@ -2322,7 +2322,7 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
   if recv = e.receiver {
     checker_self.guard_expr(w, recv)
     recv_bad = checker_self.guard_bad(w, recv)
-    if recv_bad && e.callee == "initialize" && !e.indirect {
+    if recv_bad && e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 {
       checker_self.guard_fail(w, e, "a direct initialize call on a guarded object")
       return
     }
@@ -3955,7 +3955,7 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
   }
   if recv = e.receiver {
     checker_self.cw_expr(w, recv)
-    if e.callee == "initialize" && !e.indirect && checker_self.cw_root(w, recv) != 0 {
+    if e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 && checker_self.cw_root(w, recv) != 0 {
       checker_self.cw_fail(w, e.loc, "calls initialize directly on a guarded object")
       return
     }
@@ -3966,7 +3966,7 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
   if checker_self.any_err() {
     return
   }
-  if e.receiver.is_nil() && !e.method_call && !e.indirect && e.lib_name.size == 0 && e.callee == "spawn" {
+  if is_builtin_spawn_call(e) {
     if b = e.block {
       if init_body_mentions_self(b.body, w.self_name, b.params) {
         checker_self.cw_fail(w, e.loc, "captures self (or a value reached from it) in a spawn block, which could run outside the lock")
