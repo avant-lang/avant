@@ -812,14 +812,15 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     }
     if v = st.value {
       if st.op == tk_eq {
-        val = lw.snap(lw.lower_coerced(v, ty, tt), t)
-        if lw.failed() {
+        val = lw.lower_coerced(v, ty, tt)
+        if lw.failed() || !lw.open_now() {
           return
         }
+        val = lw.snap(val, t)
         lw.lw_task.store_check = mir_field_in_element(t)
         p = lw.place_of(t)
         lw.lw_task.store_check = false
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -861,13 +862,13 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         }
         b = lw.lw_b
         h_op = lw.lower_expr(arr_e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         h = b.temp(aty)
         b.assign(b.pl(h), b.rv_use(h_op))
         i_val = lw.lower_index(idx_e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         i_loc = b.temp(mt_int)
@@ -889,7 +890,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
           } else if ix_e = fe.right {
             has_carray_idx = true
             k_op = lw.lower_index(ix_e)
-            if lw.failed() {
+            if lw.failed() || !lw.open_now() {
               return
             }
             lw.at(fe.loc)
@@ -920,7 +921,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         lw.at(st.loc)
         cur = lw.tmp(ty, b.rv_use(b.copy(p_read)))
         rhs = lw.lower_expr(v)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         r = lw.compound_arith(st, ty, cur, rhs, v)
@@ -944,7 +945,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       lw.lw_task.store_check = mir_field_in_element(t)
       p2 = lw.place_of(t)
       lw.lw_task.store_check = false
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
@@ -958,7 +959,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       }
       cur = lw.tmp(ty, lw.lw_b.rv_use(lw.lw_b.copy(lw.clone_place(p2))))
       rhs = lw.lower_expr(v)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       r = lw.compound_arith(st, ty, cur, rhs, v)
@@ -1003,14 +1004,15 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
   if tt = t.ty {
     if v = st.value {
       if st.op == tk_eq {
-        val = lw.snap(lw.lower_coerced(v, vt, tt), t)
-        if lw.failed() {
+        val = lw.lower_coerced(v, vt, tt)
+        if lw.failed() || !lw.open_now() {
           return
         }
+        val = lw.snap(val, t)
         lw.lw_task.store_check = mir_field_in_element(t)
         p = lw.place_of(t)
         lw.lw_task.store_check = false
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.recv_store_check(p, st.loc)
@@ -1048,13 +1050,13 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         }
         b = lw.lw_b
         h_op = lw.lower_expr(arr_e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         h = b.temp(aty)
         b.assign(b.pl(h), b.rv_use(h_op))
         i_val = lw.lower_index(idx_e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         i_loc = b.temp(mt_int)
@@ -1076,7 +1078,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
           } else if ix_e = fe.right {
             has_carray_idx = true
             k_op = lw.lower_index(ix_e)
-            if lw.failed() {
+            if lw.failed() || !lw.open_now() {
               return
             }
             lw.at(fe.loc)
@@ -1108,7 +1110,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
         raw0 = lw.tmp(nt, b.rv_use(b.copy(p_read)))
         cur0 = lw.from_c_scalar(raw0, ck)
         rhs0 = lw.lower_expr(v)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         r0 = lw.compound_arith(st, vt, cur0, rhs0, v)
@@ -1132,7 +1134,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
       lw.lw_task.store_check = mir_field_in_element(t)
       p2 = lw.place_of(t)
       lw.lw_task.store_check = false
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
@@ -1147,7 +1149,7 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
       raw = lw.tmp(nt, lw.lw_b.rv_use(lw.lw_b.copy(lw.clone_place(p2))))
       cur = lw.from_c_scalar(raw, ck)
       rhs = lw.lower_expr(v)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       r = lw.compound_arith(st, vt, cur, rhs, v)
@@ -1190,11 +1192,14 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
         return b.c_i32(0)
       }
       o = lw.lower_coerced(e.field_exprs[i], b.types.layouts[l].fields[k], t.fields[k].ty)
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(sty))
+        }
+        return b.c_i32(0)
+      }
       for j in i + 1..e.field_exprs.size {
         o = lw.snap(o, e.field_exprs[j])
-      }
-      if lw.failed() {
-        return b.c_i32(0)
       }
       slots[k] = o
       have[k] = true
@@ -1250,11 +1255,14 @@ pub fn (lw: MirLower) lower_class_lit(e: Expr, t: Ty): MOperand {
       return b.c_i32(0)
     }
     o = lw.lower_coerced(e.field_exprs[i], b.types.layouts[layout].fields[k], t.fields[k].ty)
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(cty))
+      }
+      return b.c_i32(0)
+    }
     for j in i + 1..n {
       o = lw.snap(o, e.field_exprs[j])
-    }
-    if lw.failed() {
-      return b.c_i32(0)
     }
     vals.push(lw.tmp(b.types.layouts[layout].fields[k], b.rv_use(o)))
     ks.push(k)
@@ -1352,7 +1360,10 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
     p = lw.place_of(recv)
     lw.lw_task.store_check = false
     lw.lw_task.hold_req = false
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ret != mt_void {
+        return b.copy_local(b.temp(ret))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1376,7 +1387,10 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
       return lw.held_method_call(e, recv, ret, sym, r, ops, held)
     }
   }
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ret != mt_void {
+      return b.copy_local(b.temp(ret))
+    }
     return b.c_i32(0)
   }
   all: Array(MOperand) = []

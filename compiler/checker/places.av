@@ -254,12 +254,16 @@ fn shadow_rename_stmt(st: Stmt, map: Hash(String, String)) {
         inner_binds.push(t9.ident)
       }
     }
-    for ps in st.pre {
-      if pv = ps.value {
-        shadow_rename_expr(pv, map)
+    sub = if inner_binds.size > 0 { shadow_map_drop(map, inner_binds) } else { map }
+    for pi, ps in st.pre {
+      if pi < 2 {
+        if pv = ps.value {
+          shadow_rename_expr(pv, map)
+        }
+      } else {
+        shadow_rename_stmt(ps, sub)
       }
     }
-    sub = if inner_binds.size > 0 { shadow_map_drop(map, inner_binds) } else { map }
     if c = st.cond {
       shadow_rename_expr(c, sub)
     }
@@ -342,6 +346,11 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
           fresh = checker_self.shadow_fresh(name)
           t.ident = fresh
           map = [name: fresh]
+          pi = 2
+          while pi < stmt.pre.size {
+            shadow_rename_stmt(stmt.pre[pi], map)
+            pi += 1
+          }
           if c = stmt.cond {
             shadow_rename_expr(c, map)
           }

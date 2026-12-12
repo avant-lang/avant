@@ -1,0 +1,198 @@
+// Regression tests covering downward range-loop shadowing, multiline else
+// guards on bare expressions and tuple destructuring, invariant generic
+// container and union unification across functions, methods, and interface
+// witnesses, module-qualified shadowing and type-call resolution, deferred
+// qualified function values, qualified generic calls with expected types,
+// implicit tail-return of overloaded function values, negated integer and
+// literal-set arguments in deferred calls, and nilable function trailing-block
+// absorption.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Downward and inclusive range-loop shadowing must preserve outer
+  // bindings and rename loop-setup statements in both direct and nested scopes.
+  t.test("downward-range-loop-shadowing", () {
+    p_shadow = "${dir}/downward_range_shadow.av"
+    _ = fs.write(p_shadow, "fn main {\n  i = 99\n  a: Array(Int) = []\n  for i in 1..=4 by -1 {\n    a.push(i)\n  }\n  k = 50\n  b: Array(Int) = []\n  for k in 1..5 by -1 {\n    b.push(k)\n  }\n  x = 100\n  c: Array(Int) = []\n  for x in 1..=2 {\n    for y in 1..=x by -1 {\n      c.push(x * 10 + y)\n    }\n    for x in 1..=3 by -1 {\n      c.push(x)\n    }\n  }\n  puts(\"\${i}|\${a.size}:\${a[0]},\${a[3]}|\${k}|\${b.size}:\${b[0]},\${b[3]}|\${x}|\${c.size}:\${c[0]},\${c[1]},\${c[4]},\${c[8]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_shadow]) {
+      t.check_eq(res.status, 0, "downward range-loop shadowing compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "99|4:4,1|50|4:4,1|100|9:11,3,22,1", "downward range-loop shadowing preserves outer variables and loop order")
+    } else _ {
+      t.fail("failed to run downward_range_shadow.av")
+    }
+    nil
+  })
+
+  // 2. Multiline else-guards on bare expression statements and single-line or
+  // multiline else-guards on tuple destructuring assignments.
+  t.test("multiline-else-guard-expr-and-tuple", () {
+    p_else = "${dir}/multiline_else_guard.av"
+    _ = fs.write(p_else, "class Boom: Error {\n  pub message: String\n\n  pub fn initialize(self.message) {}\n}\n\nfn check_void(ok: Bool): Void | Boom {\n  if !ok {\n    return Boom.new(\"void-err\")\n  }\n}\n\nfn pair_or_err(ok: Bool): (Int, Int) | Boom {\n  if !ok {\n    return Boom.new(\"pair-err\")\n  }\n  (3, 4)\n}\n\nfn run_void(ok: Bool): String {\n  check_void(ok)\n    else e {\n      return e.message\n    }\n  \"ok\"\n}\n\nfn run_tuple(ok1: Bool, ok2: Bool): String {\n  a, b = pair_or_err(ok1) else e {\n    return \"first:\" + e.message\n  }\n  c, d = pair_or_err(ok2)\n    else e {\n      return \"second:\" + e.message\n    }\n  \"\${a + b + c + d}\"\n}\n\nfn main {\n  puts(\"\${run_void(true)},\${run_void(false)},\${run_tuple(true, true)},\${run_tuple(false, true)},\${run_tuple(true, false)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_else]) {
+      t.check_eq(res.status, 0, "multiline else-guards on bare expr and tuple destructuring compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok,void-err,14,first:pair-err,second:pair-err", "multiline else-guards produce expected results")
+    } else _ {
+      t.fail("failed to run multiline_else_guard.av")
+    }
+    nil
+  })
+
+  // 3. Invariant generic container, method receiver, union rollback, and
+  // interface witness unification.
+  t.test("invariant-generic-container-union-and-witness", () {
+    p_box_fn = "${dir}/inv_box_fn.av"
+    _ = fs.write(p_box_fn, "class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\nfn take_opt(b: Box(Int?)): Int {\n  b.val ?? 0\n}\n\nfn main {\n  b = Box.new(5)\n  _ = take_opt(b)\n}\n")
+    if res = process.output(compiler, ["run", p_box_fn]) {
+      t.check(res.status > 0 && res.status < 128, "Box(Int) passed to Box(Int?) must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "Box(Int) to Box(Int?) emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "Box(Int) to Box(Int?) does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_box_fn.av")
+    }
+
+    p_box_meth = "${dir}/inv_box_method.av"
+    _ = fs.write(p_box_meth, "class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\nfn (b: Box(T?)) unwrap_or(fb: T): T {\n  b.val ?? fb\n}\n\nfn main {\n  b = Box.new(5)\n  _ = b.unwrap_or(0)\n}\n")
+    if res = process.output(compiler, ["run", p_box_meth]) {
+      t.check(res.status > 0 && res.status < 128, "method on Box(T?) called on Box(Int) must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "method on Box(T?) with Box(Int) emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "method on Box(T?) with Box(Int) does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_box_method.av")
+    }
+
+    p_box_seed = "${dir}/inv_box_method_deferred.av"
+    _ = fs.write(p_box_seed, "class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\nfn (b: Box(T?)) map_only(f: fn(T): T): Int {\n  if v = b.val {\n    _ = f(v)\n    1\n  } else {\n    0\n  }\n}\n\nfn main {\n  b = Box.new(5)\n  _ = b.map_only((x) {\n    x + 1\n  })\n}\n")
+    if res = process.output(compiler, ["run", p_box_seed]) {
+      t.check(res.status > 0 && res.status < 128, "deferred method on Box(T?) called on Box(Int) must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "deferred method on Box(T?) with Box(Int) emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "deferred method on Box(T?) with Box(Int) does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_box_method_deferred.av")
+    }
+
+    p_union_arr = "${dir}/inv_array_union_rollback.av"
+    _ = fs.write(p_union_arr, "fn take_u(a: Array(T | String)): Int {\n  a.size\n}\n\nfn main {\n  xs: Array(Int | Bool) = [1, true]\n  _ = take_u(xs)\n}\n")
+    if res = process.output(compiler, ["run", p_union_arr]) {
+      t.check(res.status > 0 && res.status < 128, "Array(Int | Bool) passed to Array(T | String) must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot infer type argument"), "Array(Int | Bool) to Array(T | String) rolls back exact union unification: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "Array(Int | Bool) to Array(T | String) does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_array_union_rollback.av")
+    }
+
+    p_witness_bad = "${dir}/inv_witness_bad.av"
+    _ = fs.write(p_witness_bad, "interface Showable {\n  fn show: String\n}\n\nclass Box(T): Showable {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub fn (b: Box(T?)) show: String {\n  if _ = b.val {\n    \"some\"\n  } else {\n    \"none\"\n  }\n}\n\nfn render(x: T: Showable): String {\n  x.show()\n}\n\nfn main {\n  b = Box.new(5)\n  _ = render(b)\n}\n")
+    if res = process.output(compiler, ["run", p_witness_bad]) {
+      t.check(res.status > 0 && res.status < 128, "Box(Int) satisfying Box(T?) interface witness must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("error[E400"), "Box(Int) witness mismatch emits E400 diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("internal error") && !res.stderr.contains("V7"), "Box(Int) witness mismatch does not trigger internal error or V7: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run inv_witness_bad.av")
+    }
+
+    p_inv_ok = "${dir}/inv_exact_ok.av"
+    _ = fs.write(p_inv_ok, "interface Showable {\n  fn show: String\n}\n\nclass Box(T): Showable {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub fn (b: Box(T?)) show: String {\n  if _ = b.val {\n    \"some\"\n  } else {\n    \"none\"\n  }\n}\n\nfn (b: Box(T?)) unwrap_or(fb: T): T {\n  b.val ?? fb\n}\n\nfn (b: Box(T?)) map_or(fb: T, f: fn(T): T): T {\n  if v = b.val {\n    f(v)\n  } else {\n    fb\n  }\n}\n\nfn render(x: T: Showable): String {\n  x.show()\n}\n\nfn take_u(a: Array(T | String)): Int {\n  a.size\n}\n\nfn main {\n  xs: Array(Int | String) = [1, \"a\"]\n  v1 = take_u(xs)\n  b1: Box(Int?) = Box.new(5)\n  b2: Box(Int?) = Box.new(nil)\n  v2 = render(b1)\n  v3 = render(b2)\n  v4 = b1.unwrap_or(0)\n  v5 = b1.map_or(0, (x) {\n    x * 3\n  })\n  puts(\"\${v1},\${v2},\${v3},\${v4},\${v5}\")\n}\n")
+    if res = process.output(compiler, ["run", p_inv_ok]) {
+      t.check_eq(res.status, 0, "exact invariant generic union and witness matches compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,some,none,5,15", "exact invariant generic union and witness produce expected output")
+    } else _ {
+      t.fail("failed to run inv_exact_ok.av")
+    }
+    nil
+  })
+
+  // 4. Local values shadowing module qualifiers across generic types, aliases,
+  // enums, static calls, and `.new()` method-call fallback, while genuine
+  // module-qualified generic types, enums, and module functions still work.
+  t.test("module-shadowing-and-type-call-resolution", () {
+    sub = "${dir}/mod_shadow_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub struct Tok(T) {\n  pub a: T\n}\n\npub type Alias = Box\n\npub enum Color {\n  red\n  blue\n}\n\npub enum Item {\n  one(Int)\n  none\n}\n\npub class Foo {\n  pub fn self.bar: Int {\n    77\n  }\n}\n\npub class Factory {\n  pub seed: Int\n\n  pub fn initialize(self.seed) {}\n\n  pub fn get: Int {\n    self.seed + 1\n  }\n}\n\npub fn make(x: Int): Factory {\n  Factory.new(x)\n}\n")
+
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nstruct Holder {\n  pub a: Int\n  pub v: Int\n  pub red: Int\n}\n\nstruct ColorVal {\n  pub red: Int\n}\n\nclass FooVal {\n  pub fn bar: Int {\n    88\n  }\n}\n\nclass LocalMod {\n  pub Color: ColorVal\n  pub Foo: FooVal\n\n  pub fn initialize {\n    self.Color = ColorVal { red: 11 }\n    self.Foo = FooVal.new()\n  }\n\n  pub fn Tok(x: Int): Holder {\n    Holder { a: x + 1, v: 0, red: 0 }\n  }\n\n  pub fn Alias(x: Int): Holder {\n    Holder { a: 0, v: x + 2, red: 0 }\n  }\n\n  pub fn Item(x: Int): Holder {\n    Holder { a: 0, v: 0, red: x + 3 }\n  }\n\n  pub fn Box(x: Int): m.Factory {\n    m.make(x)\n  }\n\n  pub fn make(x: Int): m.Factory {\n    m.make(x + 5)\n  }\n}\n\nfn use_real_mod: String {\n  b = m.Box(Int).new(42)\n  al = m.Alias(Int).new(43)\n  o = m.Item.one(44)\n  ov = switch o {\n    case one(n) {\n      n\n    }\n    case none {\n      0\n    }\n  }\n  c = m.Color.red\n  cv = switch c {\n    case red {\n      1\n    }\n    case blue {\n      2\n    }\n  }\n  f = m.Foo.bar()\n  mk = m.make(10).get()\n  \"\${b.val},\${al.val},\${ov},\${cv},\${f},\${mk}\"\n}\n\nfn main {\n  m = LocalMod.new()\n  obj = LocalMod.new()\n  x = 10\n  v1 = m.Tok(x).a\n  v2 = m.Alias(x).v\n  v3 = m.Item(x).red\n  v4 = m.Box(x).get()\n  v5 = m.Color.red\n  v6 = m.Foo.bar()\n  v7 = obj.make(x).get()\n  puts(\"\${v1},\${v2},\${v3},\${v4},\${v5},\${v6},\${v7}|\${use_real_mod()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "module shadowing and genuine module-qualified type calls compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11,12,13,11,11,88,16|42,43,44,1,77,11", "module shadowing and genuine module-qualified calls produce expected output")
+    } else _ {
+      t.fail("failed to run mod_shadow_dir/main.av")
+    }
+
+    p_new_mod = "${sub}/new_mod_fn.av"
+    _ = fs.write(p_new_mod, "import m\n\nfn main {\n  x = 10\n  _ = m.make(x).new()\n}\n")
+    if res = process.output(compiler, ["run", p_new_mod]) {
+      t.check(res.status > 0 && res.status < 128, "m.make(x).new() must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("new is a type constructor"), "m.make(x).new() reports new is a type constructor rather than unknown type: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run mod_shadow_dir/new_mod_fn.av")
+    }
+
+    p_new_obj = "${sub}/new_obj_fn.av"
+    _ = fs.write(p_new_obj, "import m\n\nclass LocalMod {\n  pub fn Box(x: Int): m.Factory {\n    m.make(x)\n  }\n\n  pub fn make(x: Int): m.Factory {\n    m.make(x)\n  }\n}\n\nfn main {\n  m = LocalMod.new()\n  obj = LocalMod.new()\n  x = 10\n  _ = m.Box(x).new()\n  _ = obj.make(x).new()\n}\n")
+    if res = process.output(compiler, ["run", p_new_obj]) {
+      t.check(res.status > 0 && res.status < 128, "shadowed m.Box(x).new() and obj.make(x).new() must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("new is a type constructor"), "shadowed m.Box(x).new() and obj.make(x).new() report new is a type constructor: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown type"), "shadowed m.Box(x).new() and obj.make(x).new() do not report unknown type: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run mod_shadow_dir/new_obj_fn.av")
+    }
+    nil
+  })
+
+  // 5. Positional qualified function values in deferred calls, diagnostic name
+  // reporting on mismatched qualified function values, qualified generic calls
+  // with expected types, and implicit tail-return of overloaded function values.
+  t.test("deferred-qualified-fn-expected-type-and-tail-return", () {
+    sub = "${dir}/qual_fn_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub fn f(x: Int): Int {\n  x + 10\n}\n\npub fn f(x: String): String {\n  x + \"!\"\n}\n\npub class Box(T) {\n  pub items: Array(T)\n\n  pub fn initialize(self.items) {}\n}\n\npub fn empty: Box(T) {\n  xs: Array(T) = []\n  Box.new(xs)\n}\n")
+
+    p_ok = "${sub}/main.av"
+    _ = fs.write(p_ok, "import m\n\nfn bf(x: Int): Int {\n  x * 2\n}\n\nfn bf(x: String): String {\n  x\n}\n\nfn apply_opt(cb: (fn(Int): Int)?): Int {\n  if g = cb {\n    g(5)\n  } else {\n    0\n  }\n}\n\nfn apply_plain(cb: fn(Int): Int): Int {\n  cb(6)\n}\n\nfn map_val(x: T, cb: fn(T): U): U {\n  cb(x)\n}\n\nfn pick_local: fn(Int): Int {\n  bf\n}\n\nfn pick_qual: fn(Int): Int {\n  m.f\n}\n\nfn pick_opt(flag: Bool): (fn(Int): Int)? {\n  if flag {\n    bf\n  } else {\n    m.f\n  }\n}\n\nfn main {\n  v1 = apply_opt(m.f)\n  v2 = apply_plain(m.f)\n  v3 = map_val(7, m.f)\n  b: m.Box(Int) = m.empty()\n  b.items.push(99)\n  v4 = b.items[0]\n  v5 = pick_local()(4)\n  v6 = pick_qual()(4)\n  v7 = if g = pick_opt(true) {\n    g(3)\n  } else {\n    0\n  }\n  v8 = if g = pick_opt(false) {\n    g(3)\n  } else {\n    0\n  }\n  puts(\"\${v1},\${v2},\${v3},\${v4},\${v5},\${v6},\${v7},\${v8}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "qualified fn values, expected-type qualified calls, and tail fn returns compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "15,16,17,99,8,14,6,13", "qualified fn values, expected-type calls, and tail fn returns produce expected values")
+    } else _ {
+      t.fail("failed to run qual_fn_dir/main.av")
+    }
+
+    p_bad = "${sub}/bad_qual_fn.av"
+    _ = fs.write(p_bad, "import m\n\nfn need_bool(cb: fn(Bool): Bool): Bool {\n  cb(true)\n}\n\nfn main {\n  _ = need_bool(m.f)\n}\n")
+    if res = process.output(compiler, ["run", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "mismatched qualified fn value must fail cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("no function m.f has the type"), "mismatched qualified fn diagnostic names m.f rather than a lambda: ${res.stderr}")
+      t.check(!res.stderr.contains("a lambda"), "mismatched qualified fn diagnostic does not mislabel m.f as a lambda: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run qual_fn_dir/bad_qual_fn.av")
+    }
+    nil
+  })
+
+  // 6. Negated integer literals and array-literal Set arguments in deferred
+  // calls, plus nilable function type trailing-block absorption across
+  // qualified functions, type methods, and instance methods.
+  t.test("deferred-negated-int-lit-set-and-nilable-fn-blocks", () {
+    sub = "${dir}/deferred_blocks_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub fn apply_opt(cb: (fn(Int): Int)?): Int {\n  if f = cb {\n    f(10)\n  } else {\n    0\n  }\n}\n")
+
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nfn with_i32(n: Int32, f: fn(Int32): Int32): Int32 {\n  f(n)\n}\n\nfn with_i32_gen(n: Int32, x: T, f: fn(T): T): Int {\n  n.to_i() + f(x)\n}\n\nfn with_set(s: Set(Int), x: T, f: fn(T): T): Int {\n  s.size + f(x)\n}\n\nfn with_set_i32(s: Set(Int32), x: T, f: fn(T): T): Int {\n  s.size + f(x)\n}\n\nclass Inst {\n  pub base: Int\n\n  pub fn initialize(self.base) {}\n\n  pub fn apply_opt(cb: (fn(Int): Int)?): Int {\n    if g = cb {\n      g(self.base)\n    } else {\n      0\n    }\n  }\n}\n\nclass S {\n  pub fn self.apply_opt(cb: (fn(Int): Int)?): Int {\n    if g = cb {\n      g(20)\n    } else {\n      0\n    }\n  }\n}\n\nfn main {\n  v1 = with_i32(-5, (x) {\n    x + 1\n  })\n  v2 = with_i32_gen(-5, 10, (x) {\n    x + 2\n  })\n  v3 = with_set([1, 2, 3], 10, (x) {\n    x + 1\n  })\n  v4 = with_set_i32([1, 2, 3], 10, (x) {\n    x + 2\n  })\n  s = Inst.new(30)\n  v5 = m.apply_opt (x) {\n    x + 1\n  }\n  v6 = S.apply_opt (x) {\n    x + 1\n  }\n  v7 = s.apply_opt (x) {\n    x + 1\n  }\n  puts(\"\${v1},\${v2},\${v3},\${v4},\${v5},\${v6},\${v7}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "negated int, lit set, and nilable fn trailing blocks compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "-4,7,14,15,11,21,31", "negated int, lit set, and nilable fn trailing blocks produce expected values")
+    } else _ {
+      t.fail("failed to run deferred_blocks_dir/main.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

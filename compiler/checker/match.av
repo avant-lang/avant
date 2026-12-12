@@ -63,7 +63,9 @@ pub fn (checker_self: Checker) unify_ty_mode(pattern: Ty, actual: Ty, keys: Arra
     }
     mark = keys.size
     if checker_self.unify_union(pattern, actual, keys, vals) == 1 {
-      return true
+      if !exact || checker_self.subst_ty(pattern, keys, vals).same_as(actual) {
+        return true
+      }
     }
     unify_rollback(keys, vals, mark)
     return false
@@ -408,7 +410,7 @@ pub fn (checker_self: Checker) infer_subst_recv_body(fnn: Function, params: Arra
   } else if pat.kind == act.kind && !(pat.mod_name.size > 0 && act.mod_name.size > 0 && pat.mod_name != act.mod_name) && pat.origin == act.origin {
     if pat.ty_args.size == act.ty_args.size {
       for i, ty_arg in pat.ty_args {
-        if !checker_self.unify_ty(ty_arg, act.ty_args[i], keys, vals) {
+        if !checker_self.unify_ty_mode(ty_arg, act.ty_args[i], keys, vals, true) {
           return nil
         }
       }
@@ -1459,6 +1461,8 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
       if checker_self.has_const_in_scope(recv.ident) {
         return none
       }
+    } else if checker_self.root_is_value(checker_self.first_mod_seg(recv.mod_name)) {
+      return none
     }
     tname = recv.ident
     tmod = recv.mod_name
@@ -1762,11 +1766,17 @@ pub fn is_builtin_type_name(name: String): Bool {
 // and not a value.
 pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
   none: Ty? = nil
+  if !recv.derived && recv.kind == ex_name && recv.type_args.size > 0 {
+    return none
+  }
   if recv.kind == ex_name && (recv.derived || recv.mod_name.size > 0) {
     if recv.derived {
       if t = checker_self.resolver.get_named_in(recv.mod_name, recv.ident), t.is_enum() || t.is_adt() {
         return t
       }
+      return none
+    }
+    if checker_self.root_is_value(checker_self.first_mod_seg(recv.mod_name)) {
       return none
     }
     if checker_self.qualifier_ok(recv.mod_name, checker_self.current_module) {
@@ -1912,7 +1922,7 @@ pub fn (checker_self: Checker) absorb_type_method_block(expr: Expr, ty: Ty, owne
   for sig in checker_self.methods {
     if sig.node.type_method && sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, ty, owner, owner_mod) && sig.params.size == want_n {
       last = sig.params[want_n - 1]
-      if last.is_fn() {
+      if _ = checker_self.unwrap_fn_ty(last) {
         take = true
       }
     }
@@ -2187,7 +2197,7 @@ pub fn (checker_self: Checker) absorb_method_block(expr: Expr, object: Ty, owner
   for sig in checker_self.methods {
     if !sig.node.type_method && sig.name == expr.callee && checker_self.method_is_visible(sig.node, checker_self.current_module) && !checker_self.sig_is_instance(sig) && checker_self.method_targets_owner(sig, object, owner, owner_mod) && sig.params.size == want_n {
       last = sig.params[want_n - 1]
-      if last.is_fn() {
+      if _ = checker_self.unwrap_fn_ty(last) {
         take = true
       }
     }
@@ -2237,7 +2247,7 @@ pub fn (checker_self: Checker) seed_method_subst(sig: FuncSig, object: Ty, owner
       checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
       ok = true
       for i, ty_arg in pat.ty_args {
-        if !checker_self.unify_ty(ty_arg, act.ty_args[i], keys, vals) {
+        if !checker_self.unify_ty_mode(ty_arg, act.ty_args[i], keys, vals, true) {
           ok = false
           break
         }

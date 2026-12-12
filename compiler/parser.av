@@ -2333,10 +2333,7 @@ pub class Parser {
     }
     // `f() else e { ... }`: the else guard of a call whose success is
     // nothing (`Void | E`), the guard of an assignment without a name.
-    if self.current().kind == tk_else {
-      return stmt_expr(expr2.loc, self.parse_else_guard(expr2))
-    }
-    stmt_expr(expr2.loc, expr2)
+    stmt_expr(expr2.loc, self.parse_else_guard(expr2))
   }
 
   // `n = f() else e { ...; continue }`: the else guard of a plain
@@ -2779,7 +2776,7 @@ pub class Parser {
     }
     expect(tk_eq)
     self.skip_newlines()
-    rhs = maybe_trailing_block(self.parse_expr())
+    rhs = self.parse_else_guard(maybe_trailing_block(self.parse_expr()))
     self.tuple_n += 1
     if names.size < 2 || names.size > 8 {
       fail(loc, "tuple destructuring requires between 2 and 8 names, got ${names.size}")

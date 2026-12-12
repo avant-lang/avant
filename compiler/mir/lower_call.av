@@ -39,6 +39,9 @@ pub fn (lw: MirLower) lower_args(args: Array(Expr)): Array(MOperand) {
   out: Array(MOperand) = []
   for i, arg in args {
     o = lw.lower_expr(arg)
+    if lw.failed() || !lw.open_now() {
+      break
+    }
     j = i + 1
     while j < args.size {
       o = lw.snap(o, args[j])
@@ -144,7 +147,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       // String.from_code_point(n): the runtime's UTF-8 of one code point
       // (it traps outside them).
       ops = lw.lower_args(e.args)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return lw.lw_b.copy_local(lw.lw_b.temp(mt_str))
+        }
         return zero
       }
       lw.at(e.loc)

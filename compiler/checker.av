@@ -1804,6 +1804,10 @@ pub class Checker {
           self.ctx.switch_tail = true
           got = check_expr_as(expr, expected)
           self.ctx.switch_tail = false
+        } else if at_tail && !expected.is_void() && !expected.includes_void() && (expr.kind == ex_name || expr.kind == ex_field) && (if _ = self.unwrap_fn_ty (expected) { true } else { false }) {
+          // A function-value tail (`{ bf }`, `{ m.f }`) sees the expected
+          // function type, as `return bf` / `return m.f` does.
+          got = check_expr_as(expr, expected)
         } else {
           got = check_expr(expr)
         }
@@ -3803,7 +3807,7 @@ pub class Checker {
         return check_type_call(expr, ty)
       }
       if obj.kind == ex_name && obj.type_args.size > 0 {
-        if (obj.mod_name.size > 0 || !root_is_value(obj.ident)) && is_generic_template_in(obj.ident, obj.mod_name) {
+        if !root_is_value(if obj.mod_name.size > 0 { first_mod_seg(obj.mod_name) } else { obj.ident }) && is_generic_template_in(obj.ident, obj.mod_name) {
           take_type_app(obj)
         } else {
           call = type_app_as_call(obj)
@@ -7205,7 +7209,7 @@ pub class Checker {
       expr.receiver = nil
       return check_call(expr, has_want, want)
     }
-    if recv.kind == ex_name && (recv.mod_name.size > 0 || !root_is_value(recv.ident)) {
+    if recv.kind == ex_name && !root_is_value(if recv.mod_name.size > 0 { first_mod_seg(recv.mod_name) } else { recv.ident }) {
       cdef = find_class_template(recv.ident, recv.mod_name)
       cdef_pinned = pinned
       if cdef.is_nil() {
@@ -7766,6 +7770,22 @@ pub class Checker {
     recv
   }
 
+  pub fn first_mod_seg(m: String): String {
+    if idx = m.index_of(".") {
+      return m.slice(0, idx)
+    }
+    m
+  }
+
+  pub fn mod_has_fn(mod_name: String, name: String): Bool {
+    for idx in fn_indices_named(name) {
+      if self.functions[idx].node.mod_name == mod_name {
+        return true
+      }
+    }
+    false
+  }
+
   // A receiver naming an alias of a generic type with type arguments
   // (`type Mutex = sync.Mutex`, then `Mutex(Int).new(1)`) is rewritten
   // in place to the generic's own name and module.
@@ -7773,7 +7793,11 @@ pub class Checker {
     if recv.kind != ex_name || recv.type_args.size == 0 {
       return false
     }
-    if recv.mod_name.size == 0 {
+    if recv.mod_name.size > 0 {
+      if root_is_value(first_mod_seg(recv.mod_name)) {
+        return false
+      }
+    } else {
       if root_is_value(recv.ident) {
         return false
       }
@@ -7904,7 +7928,7 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name && recv.type_args.size > 0 {
-      if (recv.mod_name.size > 0 || !root_is_value(recv.ident)) && is_generic_template_in(recv.ident, recv.mod_name) {
+      if !root_is_value(if recv.mod_name.size > 0 { first_mod_seg(recv.mod_name) } else { recv.ident }) && is_generic_template_in(recv.ident, recv.mod_name) {
         take_type_app(recv)
         if expr.callee == "new" || (expr.callee == "from_ptr" && recv.ident == "Callback") {
         } else {
@@ -7919,7 +7943,8 @@ pub class Checker {
       } else {
         if expr.callee == "new" {
           if f = find_fn(recv.ident) {
-          } else if root_is_value(recv.ident) || (recv.mod_name.size == 0 && self.find_const(recv.ident, self.current_module, recv.loc).is_some()) {
+          } else if root_is_value(recv.ident) || (recv.mod_name.size == 0 && (if _ = self.find_const(recv.ident, self.current_module, recv.loc) { true } else { false })) {
+          } else if recv.mod_name.size > 0 && (root_is_value(first_mod_seg(recv.mod_name)) || (if _ = self.find_const(first_mod_seg(recv.mod_name), self.current_module, recv.loc) { true } else { false }) || (self.known_mods.has(recv.mod_name) && mod_has_fn(recv.mod_name, recv.ident))) {
           } else {
             // `Channel(Int).new` with no such generic type: before, the
             // call reading said "new is a type constructor". Two
@@ -7971,7 +7996,8 @@ pub class Checker {
                 expr.receiver = nil
                 return check_json_call(expr)
               }
-              res = dispatch_qualified_call(expr, recv.ident)
+              want_opt: Ty? = if has_want { want } else { nil }
+              res = self.dispatch_qualified_call_as(expr, recv.ident, want_opt)
               if expr.callee == "main" && is_root_main_emit(expr.resolved) {
                 fail(expr.loc, "cannot call main directly: main is the program's entry point")
               }

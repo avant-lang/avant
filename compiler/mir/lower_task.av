@@ -1226,8 +1226,15 @@ pub fn (lw: MirLower) lower_mutex_with(e: Expr, recv: Expr, rt: Ty, bl: Block): 
     lw.refuse(e.loc, "this sync.Mutex.with")
     return zero
   }
+  vt = ty_void()
+  if t = e.ty {
+    vt = t
+  }
   o = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && !vt.is_void() {
+      return b.copy_local(b.temp(lw.ety(e)))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1312,10 +1319,6 @@ pub fn (lw: MirLower) lower_mutex_with(e: Expr, recv: Expr, rt: Ty, bl: Block): 
   lw.lw_ffi.with_gate[h] = gi
   lw.lw_ffi.pins.push(-2 - h)
   lw.lw_ffi.pin_depth.push(lw.lw_heads.size)
-  vt = ty_void()
-  if t = e.ty {
-    vt = t
-  }
   got: MOperand? = nil
   if bl.body.size > 0 {
     got = lw.task_value(bl, vt)

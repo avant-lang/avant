@@ -1,0 +1,227 @@
+// Regression tests covering MIR lowering of leaving control-flow expressions
+// (such as exhaustive switch expressions whose arms all return or exit) across
+// call arguments, string/hash/buf/array operations, composite string-slice
+// hash keys, FFI calls and pin scopes, Mutex.with receivers, collection block
+// methods and leaving lambdas, field/struct/class/method lowering, captured
+// local box assignments, ADT constructors, optional array queries, and hash
+// reads under AVANT_VERIFY=1.
+
+import std.fs
+import std.process
+import std.testing
+
+fn extract_fn_mir(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${out}${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn run_and_dump_verified(t: testing.Test, compiler: String, path: String, src: String, expected: String, label: String): String {
+  _ = fs.write(path, src)
+  if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", path]) {
+    t.check_eq(res.status, 0, "${label} compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+    t.check_eq(res.stdout.strip(), expected, "${label} prints expected output")
+  } else _ {
+    t.fail("failed to run ${label}")
+  }
+  if dump_res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "dump", path]) {
+    t.check_eq(dump_res.status, 0, "${label} dumps MIR cleanly under AVANT_VERIFY=1: ${dump_res.stderr}")
+    return dump_res.stdout
+  }
+  t.fail("failed to dump MIR for ${label}")
+  ""
+}
+
+fn check_no_dead_op(t: testing.Test, dump: String, fn_marker: String, forbidden: String, label: String) {
+  fn_mir = extract_fn_mir(dump, fn_marker)
+  t.check(fn_mir.size > 0, "${label}: MIR dump contains ${fn_marker}")
+  t.check(!fn_mir.contains(forbidden), "${label}: MIR must not emit dead '${forbidden}' after leaving switch")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Multi-argument free and method calls where an early argument is a leaving switch.
+  t.test("leaving-switch-in-call-args", () {
+    src = "class Adder {\n  pub base: Int = 10\n  pub fn sum(a: Int, b: Int, c: Int): Int {\n    self.base + a + b + c\n  }\n}\n\nfn side(v: Int): Int {\n  v + 1\n}\n\nfn combine(a: Int, b: Int, c: Int): Int {\n  a + b + c\n}\n\nfn free_early(flag: Bool): Int {\n  combine(switch flag {\n    case true {\n      return 11\n      0\n    }\n    else {\n      return 12\n      0\n    }\n  }, side(2), 3)\n}\n\nfn method_early(flag: Bool): Int {\n  a = Adder.new()\n  a.sum(switch flag {\n    case true {\n      return 21\n      0\n    }\n    else {\n      return 22\n      0\n    }\n  }, side(2), 3)\n}\n\nfn main {\n  puts(\"\${free_early(true)},\${free_early(false)},\${method_early(true)},\${method_early(false)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_call_args.av", src, "11,12,21,22", "leaving-switch-in-call-args")
+    check_no_dead_op(t, dump, "/free_early(", "call ", "free_early")
+    check_no_dead_op(t, dump, "/method_early(", "Adder.sum", "method_early")
+    nil
+  })
+
+  // 2. String.from_code_point and string member operations with leaving switch in arg or receiver.
+  t.test("leaving-switch-in-string-ops", () {
+    src = "fn cp_leave(flag: Bool): String {\n  String.from_code_point(switch flag {\n    case true {\n      return \"cp-t\"\n      65\n    }\n    else {\n      return \"cp-f\"\n      66\n    }\n  })\n}\n\nfn slice1_arg(flag: Bool): String {\n  \"hello\".slice(switch flag {\n    case true {\n      return \"s1a\"\n      0\n    }\n    else {\n      return \"s1b\"\n      1\n    }\n  })\n}\n\nfn slice1_recv(flag: Bool): String {\n  (switch flag {\n    case true {\n      return \"s1r\"\n      \"\"\n    }\n    else {\n      return \"s1q\"\n      \"\"\n    }\n  }).slice(1)\n}\n\nfn slice2_arg(flag: Bool): String {\n  \"hello\".slice(0, switch flag {\n    case true {\n      return \"s2a\"\n      1\n    }\n    else {\n      return \"s2b\"\n      2\n    }\n  })\n}\n\nfn slice2_recv(flag: Bool): String {\n  (switch flag {\n    case true {\n      return \"s2r\"\n      \"\"\n    }\n    else {\n      return \"s2q\"\n      \"\"\n    }\n  }).slice(1, 3)\n}\n\nfn replace_arg(flag: Bool): String {\n  \"hello\".replace(\"l\", switch flag {\n    case true {\n      return \"rep\"\n      \"x\"\n    }\n    else {\n      return \"req\"\n      \"y\"\n    }\n  })\n}\n\nfn search_arg(flag: Bool): Bool {\n  \"hello\".contains(switch flag {\n    case true {\n      return true\n      \"a\"\n    }\n    else {\n      return false\n      \"b\"\n    }\n  })\n}\n\nfn main {\n  puts(\"\${cp_leave(true)},\${slice1_arg(true)},\${slice1_recv(false)},\${slice2_arg(true)},\${slice2_recv(false)},\${replace_arg(true)},\${search_arg(true)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_string_ops.av", src, "cp-t,s1a,s1q,s2a,s2q,rep,true", "leaving-switch-in-string-ops")
+    check_no_dead_op(t, dump, "/cp_leave(", "avant_str_from_code_point", "cp_leave")
+    check_no_dead_op(t, dump, "/slice1_arg(", "avant_str_slice", "slice1_arg")
+    check_no_dead_op(t, dump, "/slice1_recv(", "avant_str_slice", "slice1_recv")
+    check_no_dead_op(t, dump, "/slice2_arg(", "avant_str_slice", "slice2_arg")
+    check_no_dead_op(t, dump, "/slice2_recv(", "avant_str_slice", "slice2_recv")
+    check_no_dead_op(t, dump, "/replace_arg(", "avant_str_replace", "replace_arg")
+    check_no_dead_op(t, dump, "/search_arg(", "call ", "search_arg")
+    nil
+  })
+
+  // 3. Reverse-evaluated arguments and args-then-receiver: Hash.has, Hash.get, Hash.delete, Array.slice, Array.join.
+  t.test("leaving-switch-in-args-rev-and-args-then-recv", () {
+    src = "fn hash_has_arg(flag: Bool, h: Hash(String, Int)): Bool {\n  h.has(switch flag {\n    case true {\n      return true\n      \"a\"\n    }\n    else {\n      return false\n      \"b\"\n    }\n  })\n}\n\nfn hash_has_recv(flag: Bool, h: Hash(String, Int)): Bool {\n  (switch flag {\n    case true {\n      return true\n      h\n    }\n    else {\n      return false\n      h\n    }\n  }).has(\"a\")\n}\n\nfn hash_get_arg(flag: Bool, h: Hash(String, Int)): Int? {\n  h.get(switch flag {\n    case true {\n      return 7\n      \"a\"\n    }\n    else {\n      return 8\n      \"b\"\n    }\n  })\n}\n\nfn hash_delete_arg(flag: Bool, h: Hash(String, Int)): Int {\n  h.delete(switch flag {\n    case true {\n      return 9\n      \"a\"\n    }\n    else {\n      return 10\n      \"b\"\n    }\n  })\n  0\n}\n\nfn arr_slice_arg(flag: Bool, xs: Array(Int)): Array(Int) {\n  xs.slice(0, switch flag {\n    case true {\n      return [10]\n      1\n    }\n    else {\n      return [20]\n      2\n    }\n  })\n}\n\nfn arr_slice_recv(flag: Bool, xs: Array(Int)): Array(Int) {\n  (switch flag {\n    case true {\n      return [30]\n      xs\n    }\n    else {\n      return [40]\n      xs\n    }\n  }).slice(0, 2)\n}\n\nfn arr_join_arg(flag: Bool, xs: Array(String)): String {\n  xs.join(switch flag {\n    case true {\n      return \"ja\"\n      \",\"\n    }\n    else {\n      return \"jb\"\n      \",\"\n    }\n  })\n}\n\nfn arr_join_recv(flag: Bool, xs: Array(String)): String {\n  (switch flag {\n    case true {\n      return \"jr\"\n      xs\n    }\n    else {\n      return \"jq\"\n      xs\n    }\n  }).join(\",\")\n}\n\nfn main {\n  h = Hash(String, Int).new()\n  h[\"a\"] = 1\n  xs = [1, 2, 3, 4]\n  ss = [\"a\", \"b\"]\n  g = hash_get_arg(true, h) ?? 0\n  puts(\"\${hash_has_arg(true, h)},\${hash_has_recv(false, h)},\${g},\${hash_delete_arg(true, h)},\${arr_slice_arg(true, xs)[0]},\${arr_slice_recv(false, xs)[0]},\${arr_join_arg(true, ss)},\${arr_join_recv(false, ss)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_args_rev_recv.av", src, "true,false,7,9,10,40,ja,jq", "leaving-switch-in-args-rev-and-args-then-recv")
+    check_no_dead_op(t, dump, "/hash_has_arg(", "call ", "hash_has_arg")
+    check_no_dead_op(t, dump, "/hash_has_recv(", "call ", "hash_has_recv")
+    check_no_dead_op(t, dump, "/hash_get_arg(", "call ", "hash_get_arg")
+    check_no_dead_op(t, dump, "/hash_delete_arg(", "call ", "hash_delete_arg")
+    check_no_dead_op(t, dump, "/arr_slice_arg(", "avant_array_slice", "arr_slice_arg")
+    check_no_dead_op(t, dump, "/arr_slice_recv(", "avant_array_slice", "arr_slice_recv")
+    check_no_dead_op(t, dump, "/arr_join_arg(", "call ", "arr_join_arg")
+    check_no_dead_op(t, dump, "/arr_join_recv(", "call ", "arr_join_recv")
+    nil
+  })
+
+  // 4. Composite string-slice hash key lookup, write, and delete with leaving switch in key parts.
+  t.test("leaving-switch-in-composite-hash-key-parts", () {
+    src = "fn kp_get_arg(flag: Bool, h: Hash(String, Int)): Int? {\n  s = \"hello\"\n  h.get(s.slice(1, switch flag {\n    case true {\n      return 1\n      3\n    }\n    else {\n      return 2\n      4\n    }\n  }))\n}\n\nfn kp_get_src(flag: Bool, h: Hash(String, Int)): Int? {\n  h.get((switch flag {\n    case true {\n      return 3\n      \"hello\"\n    }\n    else {\n      return 4\n      \"world\"\n    }\n  }).slice(1, 4))\n}\n\nfn kp_has_arg(flag: Bool, h: Hash(String, Int)): Bool {\n  s = \"hello\"\n  h.has(s.slice(switch flag {\n    case true {\n      return true\n      1\n    }\n    else {\n      return false\n      2\n    }\n  }, 4))\n}\n\nfn kp_store_arg(flag: Bool, h: Hash(String, Int)): Int {\n  s = \"hello\"\n  h[s.slice(1, switch flag {\n    case true {\n      return 5\n      3\n    }\n    else {\n      return 6\n      4\n    }\n  })] = 99\n  0\n}\n\nfn kp_delete_arg(flag: Bool, h: Hash(String, Int)): Int {\n  s = \"hello\"\n  h.delete(s.slice(1, switch flag {\n    case true {\n      return 7\n      3\n    }\n    else {\n      return 8\n      4\n    }\n  }))\n  0\n}\n\nfn main {\n  h = Hash(String, Int).new()\n  h[\"ell\"] = 42\n  a = kp_get_arg(true, h) ?? 0\n  b = kp_get_src(false, h) ?? 0\n  puts(\"\${a},\${b},\${kp_has_arg(true, h)},\${kp_store_arg(true, h)},\${kp_delete_arg(false, h)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_key_parts.av", src, "1,4,true,5,8", "leaving-switch-in-composite-hash-key-parts")
+    check_no_dead_op(t, dump, "/kp_get_arg(", "call ", "kp_get_arg")
+    check_no_dead_op(t, dump, "/kp_get_src(", "call ", "kp_get_src")
+    check_no_dead_op(t, dump, "/kp_has_arg(", "call ", "kp_has_arg")
+    check_no_dead_op(t, dump, "/kp_store_arg(", "call ", "kp_store_arg")
+    check_no_dead_op(t, dump, "/kp_delete_arg(", "call ", "kp_delete_arg")
+    nil
+  })
+
+  // 5. Buf.new (capacity and filled) and Buf member calls with leaving switch.
+  t.test("leaving-switch-in-buf-new-and-members", () {
+    src = "fn buf_cap(flag: Bool): Int {\n  b = Buf.new(switch flag {\n    case true {\n      return 1\n      4\n    }\n    else {\n      return 2\n      8\n    }\n  })\n  b.size\n}\n\nfn buf_filled_len(flag: Bool): Int {\n  b = Buf.new(switch flag {\n    case true {\n      return 3\n      4\n    }\n    else {\n      return 4\n      8\n    }\n  }, 65)\n  b.size\n}\n\nfn buf_filled_byte(flag: Bool): Int {\n  b = Buf.new(4, switch flag {\n    case true {\n      return 5\n      65\n    }\n    else {\n      return 6\n      66\n    }\n  })\n  b.size\n}\n\nfn buf_push_arg(flag: Bool, b: Buf): Int {\n  b.push_byte(switch flag {\n    case true {\n      return 7\n      65\n    }\n    else {\n      return 8\n      66\n    }\n  })\n  b.size\n}\n\nfn buf_slice_arg(flag: Bool, b: Buf): Int {\n  c = b.slice(0, switch flag {\n    case true {\n      return 9\n      1\n    }\n    else {\n      return 10\n      2\n    }\n  })\n  c.size\n}\n\nfn main {\n  b = Buf.new(4, 65)\n  puts(\"\${buf_cap(true)},\${buf_filled_len(false)},\${buf_filled_byte(true)},\${buf_push_arg(false, b)},\${buf_slice_arg(true, b)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_buf_ops.av", src, "1,4,5,8,9", "leaving-switch-in-buf-new-and-members")
+    check_no_dead_op(t, dump, "/buf_cap(", "avant_buf_new", "buf_cap")
+    check_no_dead_op(t, dump, "/buf_filled_len(", "avant_buf_new_filled", "buf_filled_len")
+    check_no_dead_op(t, dump, "/buf_filled_byte(", "avant_buf_new_filled", "buf_filled_byte")
+    check_no_dead_op(t, dump, "/buf_push_arg(", "avant_buf_push", "buf_push_arg")
+    check_no_dead_op(t, dump, "/buf_slice_arg(", "avant_buf_slice", "buf_slice_arg")
+    nil
+  })
+
+  // 6. C-ABI lib calls and pin scopes with leaving switch in argument or pinned expression.
+  t.test("leaving-switch-in-c-call-and-pin", () {
+    src = "lib c_probe {\n  fun labs(x: Int): Int\n}\n\nfn c_call_arg(flag: Bool): Int {\n  c_probe.labs(switch flag {\n    case true {\n      return 11\n      -1\n    }\n    else {\n      return 12\n      -2\n    }\n  })\n}\n\nfn pin_expr(flag: Bool): Int {\n  pin(switch flag {\n    case true {\n      return 21\n      \"a\"\n    }\n    else {\n      return 22\n      \"b\"\n    }\n  }) {\n    return 99\n  }\n  0\n}\n\nfn main {\n  puts(\"\${c_call_arg(true)},\${c_call_arg(false)},\${pin_expr(true)},\${pin_expr(false)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_ffi_pin.av", src, "11,12,21,22", "leaving-switch-in-c-call-and-pin")
+    check_no_dead_op(t, dump, "/c_call_arg(", "call labs(", "c_call_arg")
+    check_no_dead_op(t, dump, "/pin_expr(", "avant_pin", "pin_expr")
+    nil
+  })
+
+  // 7. Mutex.with with leaving switch in Mutex receiver expression (value-returning and void).
+  t.test("leaving-switch-in-mutex-with-receiver", () {
+    src = "import std.sync\n\nfn mutex_val_recv(flag: Bool, m: sync.Mutex(Int)): Int {\n  (switch flag {\n    case true {\n      return 31\n      m\n    }\n    else {\n      return 32\n      m\n    }\n  }).with((v): Int {\n    v + 1\n  })\n}\n\nfn mutex_void_recv(flag: Bool, m: sync.Mutex(Int)): Int {\n  (switch flag {\n    case true {\n      return 41\n      m\n    }\n    else {\n      return 42\n      m\n    }\n  }).with((v) {\n    _ = v\n  })\n  0\n}\n\nfn main {\n  m = sync.Mutex(Int).new(0)\n  puts(\"\${mutex_val_recv(true, m)},\${mutex_val_recv(false, m)},\${mutex_void_recv(true, m)},\${mutex_void_recv(false, m)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_mutex_recv.av", src, "31,32,41,42", "leaving-switch-in-mutex-with-receiver")
+    check_no_dead_op(t, dump, "/mutex_val_recv(", "avant_gate_lock", "mutex_val_recv")
+    check_no_dead_op(t, dump, "/mutex_void_recv(", "avant_gate_lock", "mutex_void_recv")
+    nil
+  })
+
+  // 8. Collection block methods with leaving switch in receiver, build size, or initial accumulator.
+  t.test("leaving-switch-in-block-collection-receivers-and-init", () {
+    src = "fn side(x: Int): Int {\n  x + 1\n}\n\nfn build_size(flag: Bool): Array(Int) {\n  Array(Int).new(switch flag {\n    case true {\n      return [1]\n      2\n    }\n    else {\n      return [2]\n      3\n    }\n  }, (i) {\n    side(i)\n  })\n}\n\nfn each_recv(flag: Bool, xs: Array(Int)): Int {\n  (switch flag {\n    case true {\n      return 3\n      xs\n    }\n    else {\n      return 4\n      xs\n    }\n  }).each((x) {\n    _ = side(x)\n  })\n  0\n}\n\nfn pred_recv(flag: Bool, xs: Array(Int)): Bool {\n  (switch flag {\n    case true {\n      return true\n      xs\n    }\n    else {\n      return false\n      xs\n    }\n  }).any((x) {\n    side(x) > 0\n  })\n}\n\nfn map_recv(flag: Bool, xs: Array(Int)): Array(Int) {\n  (switch flag {\n    case true {\n      return [5]\n      xs\n    }\n    else {\n      return [6]\n      xs\n    }\n  }).map((x) {\n    side(x)\n  })\n}\n\nfn select_recv(flag: Bool, xs: Array(Int)): Array(Int) {\n  (switch flag {\n    case true {\n      return [7]\n      xs\n    }\n    else {\n      return [8]\n      xs\n    }\n  }).select((x) {\n    side(x) > 0\n  })\n}\n\nfn flat_map_recv(flag: Bool, xs: Array(Int)): Array(Int) {\n  (switch flag {\n    case true {\n      return [9]\n      xs\n    }\n    else {\n      return [10]\n      xs\n    }\n  }).flat_map((x) {\n    [side(x)]\n  })\n}\n\nfn find_recv(flag: Bool, xs: Array(Int)): Int? {\n  (switch flag {\n    case true {\n      return 11\n      xs\n    }\n    else {\n      return 12\n      xs\n    }\n  }).find((x) {\n    side(x) > 0\n  })\n}\n\nfn min_by_recv(flag: Bool, xs: Array(Int)): Int? {\n  (switch flag {\n    case true {\n      return 13\n      xs\n    }\n    else {\n      return 14\n      xs\n    }\n  }).min_by((x) {\n    side(x)\n  })\n}\n\nfn delete_if_recv(flag: Bool, xs: Array(Int)): Int {\n  (switch flag {\n    case true {\n      return 15\n      xs\n    }\n    else {\n      return 16\n      xs\n    }\n  }).delete_if((x) {\n    side(x) > 0\n  })\n  0\n}\n\nfn reduce_recv(flag: Bool, xs: Array(Int)): Int {\n  (switch flag {\n    case true {\n      return 17\n      xs\n    }\n    else {\n      return 18\n      xs\n    }\n  }).reduce(0, (acc, x) {\n    side(acc + x)\n  })\n}\n\nfn reduce_init(flag: Bool, xs: Array(Int)): Int {\n  xs.reduce(switch flag {\n    case true {\n      return 19\n      0\n    }\n    else {\n      return 20\n      1\n    }\n  }, (acc, x) {\n    side(acc + x)\n  })\n}\n\nfn hash_each_recv(flag: Bool, h: Hash(String, Int)): Int {\n  (switch flag {\n    case true {\n      return 21\n      h\n    }\n    else {\n      return 22\n      h\n    }\n  }).each((k, v) {\n    _ = k\n    _ = side(v)\n  })\n  0\n}\n\nfn hash_delete_if_recv(flag: Bool, h: Hash(String, Int)): Int {\n  (switch flag {\n    case true {\n      return 23\n      h\n    }\n    else {\n      return 24\n      h\n    }\n  }).delete_if((k, v) {\n    _ = k\n    side(v) > 0\n  })\n  0\n}\n\nfn main {\n  xs = [1, 2, 3]\n  h = Hash(String, Int).new()\n  h[\"a\"] = 1\n  f1 = find_recv(true, xs) ?? 0\n  m1 = min_by_recv(false, xs) ?? 0\n  puts(\"\${build_size(true)[0]},\${each_recv(false, xs)},\${pred_recv(true, xs)},\${map_recv(true, xs)[0]},\${select_recv(false, xs)[0]},\${flat_map_recv(true, xs)[0]},\${f1},\${m1},\${delete_if_recv(true, xs)},\${reduce_recv(false, xs)},\${reduce_init(true, xs)},\${hash_each_recv(true, h)},\${hash_delete_if_recv(false, h)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_block_recv.av", src, "1,4,true,5,8,9,11,14,15,18,19,21,24", "leaving-switch-in-block-collection-receivers-and-init")
+    check_no_dead_op(t, dump, "/build_size(", "/side(", "build_size")
+    check_no_dead_op(t, dump, "/each_recv(", "/side(", "each_recv")
+    check_no_dead_op(t, dump, "/pred_recv(", "/side(", "pred_recv")
+    check_no_dead_op(t, dump, "/map_recv(", "/side(", "map_recv")
+    check_no_dead_op(t, dump, "/select_recv(", "/side(", "select_recv")
+    check_no_dead_op(t, dump, "/flat_map_recv(", "/side(", "flat_map_recv")
+    check_no_dead_op(t, dump, "/find_recv(", "/side(", "find_recv")
+    check_no_dead_op(t, dump, "/min_by_recv(", "/side(", "min_by_recv")
+    check_no_dead_op(t, dump, "/delete_if_recv(", "/side(", "delete_if_recv")
+    check_no_dead_op(t, dump, "/reduce_recv(", "/side(", "reduce_recv")
+    check_no_dead_op(t, dump, "/reduce_init(", "/side(", "reduce_init")
+    check_no_dead_op(t, dump, "/hash_each_recv(", "/side(", "hash_each_recv")
+    check_no_dead_op(t, dump, "/hash_delete_if_recv(", "/side(", "hash_delete_if_recv")
+    nil
+  })
+
+  // 9. Lambda expressions whose bodies leave on all paths (lam_return and lam_value_scoped dead end block).
+  t.test("leaving-lambda-body-and-lam-return", () {
+    src = "import std.sync\n\nfn map_leaving_if(xs: Array(Int), flag: Bool): Array(Int) {\n  xs.map((x): Int {\n    if flag {\n      return x + 1\n    } else {\n      return x + 2\n    }\n  })\n}\n\nfn map_leaving_switch(xs: Array(Int), flag: Bool): Array(Int) {\n  xs.map((x): Int {\n    switch flag {\n      case true {\n        return x * 2\n      }\n      else {\n        return x * 3\n      }\n    }\n  })\n}\n\nfn map_lam_ret_leave(xs: Array(Int), flag: Bool): Array(Int) {\n  m = sync.Mutex(Int).new(0)\n  xs.map((x): Int {\n    _ = x\n    return m.with((v): Int {\n      _ = v\n      switch flag {\n        case true {\n          exit(0)\n        }\n        else {\n          exit(0)\n        }\n      }\n    })\n  })\n}\n\nfn main {\n  a = map_leaving_if([1, 2], true)\n  b = map_leaving_switch([2, 3], false)\n  puts(\"\${a[0]},\${a[1]},\${b[0]},\${b[1]}\")\n  if false {\n    _ = map_lam_ret_leave([1], true)\n  }\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_leaving_lambda.av", src, "2,3,6,9", "leaving-lambda-body-and-lam-return")
+    check_no_dead_op(t, dump, "/map_lam_ret_leave(", "avant_arr_push", "map_lam_ret_leave")
+    nil
+  })
+
+  // 10. Field assignment (plain and compound), struct/class literals, and method calls with leaving switch.
+  t.test("leaving-switch-in-field-assign-agg-lit-and-method-call", () {
+    src = "struct Pair {\n  pub a: Int\n  pub b: Int\n}\n\nclass Box {\n  pub x: Int = 0\n  fn initialize(self.x) {\n  }\n  pub fn bump(d: Int): Int {\n    self.x + d\n  }\n}\n\nfn side(v: Int): Int {\n  v + 1\n}\n\nfn field_plain_rhs(flag: Bool, b: Box): Int {\n  b.x = switch flag {\n    case true {\n      return 1\n      0\n    }\n    else {\n      return 2\n      0\n    }\n  }\n  side(b.x)\n}\n\nfn field_plain_recv(flag: Bool, b: Box): Int {\n  (switch flag {\n    case true {\n      return 3\n      b\n    }\n    else {\n      return 4\n      b\n    }\n  }).x = 9\n  side(0)\n}\n\nfn field_compound_rhs(flag: Bool, b: Box): Int {\n  b.x += switch flag {\n    case true {\n      return 5\n      0\n    }\n    else {\n      return 6\n      0\n    }\n  }\n  side(b.x)\n}\n\nfn field_compound_recv(flag: Bool, b: Box): Int {\n  (switch flag {\n    case true {\n      return 7\n      b\n    }\n    else {\n      return 8\n      b\n    }\n  }).x += side(1)\n  0\n}\n\nfn struct_lit_val(flag: Bool): Pair {\n  Pair {\n    a: switch flag {\n      case true {\n        return Pair { a: 9, b: 10 }\n        0\n      }\n      else {\n        return Pair { a: 11, b: 12 }\n        0\n      }\n    },\n    b: side(1)\n  }\n}\n\nfn class_lit_val(flag: Bool): Box {\n  Box.new(switch flag {\n    case true {\n      return Box.new(13)\n      0\n    }\n    else {\n      return Box.new(14)\n      0\n    }\n  })\n}\n\nfn method_recv(flag: Bool, b: Box): Int {\n  (switch flag {\n    case true {\n      return 15\n      b\n    }\n    else {\n      return 16\n      b\n    }\n  }).bump(1)\n}\n\nfn main {\n  b = Box.new(0)\n  p = struct_lit_val(true)\n  bx = class_lit_val(false)\n  puts(\"\${field_plain_rhs(true, b)},\${field_plain_recv(false, b)},\${field_compound_rhs(true, b)},\${field_compound_recv(false, b)},\${p.a},\${bx.x},\${method_recv(true, b)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_agg_assign.av", src, "1,4,5,8,9,14,15", "leaving-switch-in-field-assign-agg-lit-and-method-call")
+    check_no_dead_op(t, dump, "/field_plain_rhs(", "/side(", "field_plain_rhs")
+    check_no_dead_op(t, dump, "/field_plain_recv(", "/side(", "field_plain_recv")
+    check_no_dead_op(t, dump, "/field_compound_rhs(", "/side(", "field_compound_rhs")
+    check_no_dead_op(t, dump, "/field_compound_recv(", "/side(", "field_compound_recv")
+    check_no_dead_op(t, dump, "/struct_lit_val(", "/side(", "struct_lit_val")
+    check_no_dead_op(t, dump, "/method_recv(", "Box.bump", "method_recv")
+    nil
+  })
+
+  // 11. Array literals, Array.new, index assignment (plain and compound), and Array member methods with leaving switch.
+  t.test("leaving-switch-in-array-ops-and-index-assign", () {
+    src = "fn side(v: Int): Int {\n  v + 1\n}\n\nfn arr_lit(flag: Bool): Array(Int) {\n  [1, switch flag {\n    case true {\n      return [10]\n      0\n    }\n    else {\n      return [20]\n      0\n    }\n  }, side(3)]\n}\n\nfn arr_new_len(flag: Bool): Array(Int) {\n  Array(Int).new(switch flag {\n    case true {\n      return [11]\n      2\n    }\n    else {\n      return [12]\n      2\n    }\n  }, side(0))\n}\n\nfn arr_new_fill(flag: Bool): Array(Int) {\n  Array(Int).new(3, switch flag {\n    case true {\n      return [13]\n      0\n    }\n    else {\n      return [14]\n      0\n    }\n  })\n}\n\nfn idx_plain_rhs(flag: Bool, xs: Array(Int)): Int {\n  xs[0] = switch flag {\n    case true {\n      return 15\n      0\n    }\n    else {\n      return 16\n      0\n    }\n  }\n  side(xs[0])\n}\n\nfn idx_plain_idx(flag: Bool, xs: Array(String)): Int {\n  xs[switch flag {\n    case true {\n      return 17\n      0\n    }\n    else {\n      return 18\n      0\n    }\n  }] = \"z\"\n  side(xs.size)\n}\n\nfn idx_plain_int_idx(flag: Bool, xs: Array(Int)): Int {\n  xs[switch flag {\n    case true {\n      return 35\n      0\n    }\n    else {\n      return 36\n      0\n    }\n  }] = 9\n  side(xs.size)\n}\n\nfn idx_read_int_idx(flag: Bool, xs: Array(Int)): Int {\n  v = xs[switch flag {\n    case true {\n      return 37\n      0\n    }\n    else {\n      return 38\n      0\n    }\n  }]\n  side(v)\n}\n\nfn idx_compound_rhs(flag: Bool, xs: Array(Int)): Int {\n  xs[0] += switch flag {\n    case true {\n      return 19\n      0\n    }\n    else {\n      return 20\n      0\n    }\n  }\n  side(xs[0])\n}\n\nfn arr_push_arg(flag: Bool, xs: Array(Int)): Int {\n  xs.push(switch flag {\n    case true {\n      return 21\n      0\n    }\n    else {\n      return 22\n      0\n    }\n  })\n  side(xs.size)\n}\n\nfn arr_has_arg(flag: Bool, xs: Array(Int)): Bool {\n  xs.has(switch flag {\n    case true {\n      return true\n      0\n    }\n    else {\n      return false\n      0\n    }\n  })\n}\n\nfn arr_fill_arg(flag: Bool, xs: Array(Int)): Int {\n  xs.fill(switch flag {\n    case true {\n      return 23\n      0\n    }\n    else {\n      return 24\n      0\n    }\n  })\n  side(xs[0])\n}\n\nfn arr_insert_arg(flag: Bool, xs: Array(Int)): Int {\n  xs.insert(0, switch flag {\n    case true {\n      return 25\n      0\n    }\n    else {\n      return 26\n      0\n    }\n  })\n  side(xs.size)\n}\n\nfn arr_delete_at_arg(flag: Bool, xs: Array(Int)): Int {\n  xs.delete_at(switch flag {\n    case true {\n      return 27\n      0\n    }\n    else {\n      return 28\n      0\n    }\n  })\n}\n\nfn arr_concat_arg(flag: Bool, xs: Array(Int)): Array(Int) {\n  xs.concat(switch flag {\n    case true {\n      return [29]\n      xs\n    }\n    else {\n      return [30]\n      xs\n    }\n  })\n  xs\n}\n\nfn arr_reserve_arg(flag: Bool, xs: Array(Int)): Int {\n  xs.reserve(switch flag {\n    case true {\n      return 31\n      4\n    }\n    else {\n      return 32\n      4\n    }\n  })\n  side(xs.size)\n}\n\nfn arr_truncate_arg(flag: Bool, xs: Array(Int)): Int {\n  xs.truncate(switch flag {\n    case true {\n      return 33\n      1\n    }\n    else {\n      return 34\n      1\n    }\n  })\n  side(xs.size)\n}\n\nfn main {\n  xs = [1, 2]\n  ss = [\"a\", \"b\"]\n  puts(\"\${arr_lit(true)[0]},\${arr_new_len(false)[0]},\${arr_new_fill(true)[0]},\${idx_plain_rhs(false, xs)},\${idx_plain_idx(true, ss)},\${idx_plain_int_idx(true, xs)},\${idx_read_int_idx(false, xs)},\${idx_compound_rhs(false, xs)},\${arr_push_arg(true, xs)},\${arr_has_arg(true, xs)},\${arr_fill_arg(false, xs)},\${arr_insert_arg(true, xs)},\${arr_delete_at_arg(false, xs)},\${arr_concat_arg(true, xs)[0]},\${arr_reserve_arg(false, xs)},\${arr_truncate_arg(true, xs)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_array_ops.av", src, "10,12,13,16,17,35,38,20,21,true,24,25,28,29,32,33", "leaving-switch-in-array-ops-and-index-assign")
+    check_no_dead_op(t, dump, "/arr_lit(", "/side(", "arr_lit")
+    check_no_dead_op(t, dump, "/arr_new_len(", "/side(", "arr_new_len")
+    check_no_dead_op(t, dump, "/idx_plain_rhs(", "/side(", "idx_plain_rhs")
+    check_no_dead_op(t, dump, "/idx_plain_idx(", "/side(", "idx_plain_idx")
+    check_no_dead_op(t, dump, "/idx_plain_int_idx(", "/side(", "idx_plain_int_idx")
+    check_no_dead_op(t, dump, "/idx_read_int_idx(", "/side(", "idx_read_int_idx")
+    check_no_dead_op(t, dump, "/idx_compound_rhs(", "/side(", "idx_compound_rhs")
+    check_no_dead_op(t, dump, "/arr_push_arg(", "/side(", "arr_push_arg")
+    check_no_dead_op(t, dump, "/arr_has_arg(", "call ", "arr_has_arg")
+    check_no_dead_op(t, dump, "/arr_fill_arg(", "/side(", "arr_fill_arg")
+    check_no_dead_op(t, dump, "/arr_insert_arg(", "/side(", "arr_insert_arg")
+    check_no_dead_op(t, dump, "/arr_delete_at_arg(", "call ", "arr_delete_at_arg")
+    check_no_dead_op(t, dump, "/arr_concat_arg(", "avant_array_concat", "arr_concat_arg")
+    check_no_dead_op(t, dump, "/arr_reserve_arg(", "/side(", "arr_reserve_arg")
+    check_no_dead_op(t, dump, "/arr_truncate_arg(", "/side(", "arr_truncate_arg")
+    nil
+  })
+
+  // 12. Captured mutable local (box_assign) assigned a leaving switch inside if/else (plain and compound).
+  t.test("leaving-switch-in-captured-box-assign", () {
+    src = "fn side(v: Int): Int {\n  v + 1\n}\n\nfn box_plain(flag: Bool, take: Bool): Int {\n  x = 10\n  f = () {\n    x += 1\n    x\n  }\n  if take {\n    x = switch flag {\n      case true {\n        return 41\n        0\n      }\n      else {\n        return 42\n        0\n      }\n    }\n    _ = side(x)\n  } else {\n    x = 20\n  }\n  f()\n}\n\nfn box_compound(flag: Bool, take: Bool): Int {\n  x = 10\n  f = () {\n    x += 1\n    x\n  }\n  if take {\n    x += switch flag {\n      case true {\n        return 51\n        0\n      }\n      else {\n        return 52\n        0\n      }\n    }\n    _ = side(x)\n  } else {\n    x += 5\n  }\n  f()\n}\n\nfn main {\n  puts(\"\${box_plain(true, true)},\${box_plain(false, false)},\${box_compound(false, true)},\${box_compound(true, false)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_box_assign.av", src, "41,21,52,16", "leaving-switch-in-captured-box-assign")
+    check_no_dead_op(t, dump, "/box_plain(", "/side(", "box_plain")
+    check_no_dead_op(t, dump, "/box_compound(", "/side(", "box_compound")
+    nil
+  })
+
+  // 13. ADT constructors (1-field and multi-field), Array optional queries (index_of, min, max), and Hash reads with leaving switch.
+  t.test("leaving-switch-in-adt-ctor-arr-opt-and-hash-read", () {
+    src = "enum Shape {\n  one(Int)\n  two(Int, Int)\n}\n\nfn side(v: Int): Int {\n  v + 1\n}\n\nfn adt_one(flag: Bool): Shape {\n  s = Shape.one(switch flag {\n    case true {\n      return Shape.one(1)\n      0\n    }\n    else {\n      return Shape.one(2)\n      0\n    }\n  })\n  _ = side(0)\n  s\n}\n\nfn adt_two(flag: Bool): Shape {\n  Shape.two(switch flag {\n    case true {\n      return Shape.two(3, 4)\n      0\n    }\n    else {\n      return Shape.two(5, 6)\n      0\n    }\n  }, side(1))\n}\n\nfn arr_index_of_arg(flag: Bool, xs: Array(Int)): Int? {\n  xs.index_of(switch flag {\n    case true {\n      return 7\n      10\n    }\n    else {\n      return 8\n      20\n    }\n  })\n}\n\nfn arr_index_of_recv(flag: Bool, xs: Array(Int)): Int? {\n  (switch flag {\n    case true {\n      return 9\n      xs\n    }\n    else {\n      return 10\n      xs\n    }\n  }).index_of(20)\n}\n\nfn arr_min_recv(flag: Bool, xs: Array(Int)): Int? {\n  (switch flag {\n    case true {\n      return 11\n      xs\n    }\n    else {\n      return 12\n      xs\n    }\n  }).min()\n}\n\nfn arr_max_recv(flag: Bool, xs: Array(Int)): Int? {\n  (switch flag {\n    case true {\n      return 13\n      xs\n    }\n    else {\n      return 14\n      xs\n    }\n  }).max()\n}\n\nfn hash_read_recv(flag: Bool, h: Hash(String, Int)): Int? {\n  (switch flag {\n    case true {\n      return 15\n      h\n    }\n    else {\n      return 16\n      h\n    }\n  }).get(\"k\")\n}\n\nfn main {\n  xs = [10, 20, 30]\n  h = Hash(String, Int).new()\n  h[\"k\"] = 1\n  s1 = switch adt_one(true) {\n    case one(v) {\n      v\n    }\n    else {\n      0\n    }\n  }\n  s2 = switch adt_two(false) {\n    case two(a, b) {\n      a + b\n    }\n    else {\n      0\n    }\n  }\n  i1 = arr_index_of_arg(true, xs) ?? 0\n  i2 = arr_index_of_recv(false, xs) ?? 0\n  mn = arr_min_recv(true, xs) ?? 0\n  mx = arr_max_recv(false, xs) ?? 0\n  hr = hash_read_recv(true, h) ?? 0\n  puts(\"\${s1},\${s2},\${i1},\${i2},\${mn},\${mx},\${hr}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_union_opt_hash.av", src, "1,11,7,10,11,14,15", "leaving-switch-in-adt-ctor-arr-opt-and-hash-read")
+    check_no_dead_op(t, dump, "/adt_one(", "/side(", "adt_one")
+    check_no_dead_op(t, dump, "/adt_two(", "/side(", "adt_two")
+    check_no_dead_op(t, dump, "/arr_index_of_arg(", "call ", "arr_index_of_arg")
+    check_no_dead_op(t, dump, "/arr_index_of_recv(", "call ", "arr_index_of_recv")
+    check_no_dead_op(t, dump, "/arr_min_recv(", "call ", "arr_min_recv")
+    check_no_dead_op(t, dump, "/arr_max_recv(", "call ", "arr_max_recv")
+    check_no_dead_op(t, dump, "/hash_read_recv(", "call ", "hash_read_recv")
+    nil
+  })
+
+  t.finish()
+}

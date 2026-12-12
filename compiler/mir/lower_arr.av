@@ -323,7 +323,10 @@ pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
   fi = lit_made_first(e)
   if fi >= 0 {
     v0 = lw.lower_coerced(e.elems[fi], et, want)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(aty))
+      }
       return b.c_i32(0)
     }
     first = lw.hold(v0, et)
@@ -347,7 +350,10 @@ pub fn (lw: MirLower) lower_array_lit(e: Expr): MOperand {
       continue
     }
     v = lw.lower_coerced(e.elems[i], et, want)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(aty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.elems[i].loc)
@@ -417,7 +423,10 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
     nv = lw.lower_expr(se)
     sized = true
   }
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(aty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -465,7 +474,10 @@ pub fn (lw: MirLower) lower_array_new(e: Expr): MOperand {
   if zero_member {
   } else if e.elems.size == 1 {
     v = lw.lower_coerced(e.elems[0], et, want)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(aty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1444,9 +1456,13 @@ pub fn (lw: MirLower) index_place(e: Expr): MPlace {
   lw.lw_task.recheck_bounds = false
   if arr = e.left, ix = e.right {
     aty = lw.ety(arr)
-    i = lw.snap(lw.lower_index(ix), arr)
+    i_raw = lw.lower_index(ix)
+    if lw.failed() || !lw.open_now() {
+      return b.pl(0)
+    }
+    i = lw.snap(i_raw, arr)
     a = lw.lower_expr(arr)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.pl(0)
     }
     lw.at(e.loc)
@@ -1477,7 +1493,10 @@ pub fn (lw: MirLower) lower_seq_index(e: Expr): MOperand {
   b = lw.lw_b
   ty = lw.ety(e)
   p = lw.index_place(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1520,11 +1539,19 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
     if v = st.value {
       if st.op == tk_eq {
         if ct.is_array() && b.types.is_refkind(et) {
-          val = lw.snap(lw.lower_coerced(v, et, want), arr)
+          val = lw.lower_coerced(v, et, want)
+          if lw.failed() || !lw.open_now() {
+            return
+          }
+          val = lw.snap(val, arr)
           val = lw.snap(val, ix)
-          a = lw.snap(lw.lower_expr(arr), ix)
+          a = lw.lower_expr(arr)
+          if lw.failed() || !lw.open_now() {
+            return
+          }
+          a = lw.snap(a, ix)
           i = lw.lower_index(ix)
-          if lw.failed() {
+          if lw.failed() || !lw.open_now() {
             return
           }
           lw.at(st.loc)
@@ -1535,7 +1562,7 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
           return
         }
         val2 = lw.lower_coerced(v, et, want)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         if ct.is_buf() {
@@ -1545,7 +1572,7 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
         val2 = lw.snap(val2, t)
         lw.lw_task.store_check = ct.is_array()
         p = lw.index_place(t)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -1557,13 +1584,13 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
         return
       }
       i_val = lw.lower_index(ix)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       i_op = b.temp(mt_int)
       b.assign(b.pl(i_op), b.rv_use(i_val))
       a_op = lw.lower_expr(arr)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(t.loc)
@@ -1579,7 +1606,7 @@ pub fn (lw: MirLower) lower_index_assign(st: Stmt, t: Expr) {
         cur_op = lw.tmp(mt_int, b.rv_cast(cur_op, mt_int))
       }
       rhs = lw.lower_expr(v)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       r = lw.compound_arith(st, vty, cur_op, rhs, v)
@@ -1676,7 +1703,10 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // An Array(String)'s elements with the separator between them: the
     // separator, then the array; the result allocated once.
     ops = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -1701,9 +1731,19 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   want = lw.elem_ty_of(recv)
   // The value first, then the receiver: push, has, fill.
   if (name == "push" || name == "has" || name == "fill") && args.size == 1 {
-    v = lw.snap(lw.lower_coerced(args[0], et, want), recv)
+    v = lw.lower_coerced(args[0], et, want)
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && name == "has" {
+        return b.copy_local(b.temp(mt_bool))
+      }
+      return zero
+    }
+    v = lw.snap(v, recv)
     a = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && name == "has" {
+        return b.copy_local(b.temp(mt_bool))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -1744,10 +1784,18 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // The value, the position, then the receiver; the runtime opens the
     // slot at the position (moving the rest up) and the value is stored
     // through it, as a push's.
-    v = lw.snap(lw.snap(lw.lower_coerced(args[1], et, want), args[0]), recv)
-    ip = lw.snap(lw.lower_expr(args[0]), recv)
+    v = lw.lower_coerced(args[1], et, want)
+    if lw.failed() || !lw.open_now() {
+      return zero
+    }
+    v = lw.snap(lw.snap(v, args[0]), recv)
+    ip = lw.lower_expr(args[0])
+    if lw.failed() || !lw.open_now() {
+      return zero
+    }
+    ip = lw.snap(ip, recv)
     a = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return zero
     }
     lw.at(e.loc)
@@ -1765,9 +1813,19 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   if name == "delete_at" && args.size == 1 {
     // The position, then the receiver; the element read as xs[i] (its
     // bounds checked), then removed.
-    ip = lw.snap(lw.lower_expr(args[0]), recv)
+    ip = lw.lower_expr(args[0])
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(et))
+      }
+      return zero
+    }
+    ip = lw.snap(ip, recv)
     a = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(et))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -1785,9 +1843,13 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   }
   if name == "concat" && args.size == 1 {
     // The other array, then the receiver.
-    o = lw.snap(lw.lower_expr(args[0]), recv)
+    o = lw.lower_expr(args[0])
+    if lw.failed() || !lw.open_now() {
+      return zero
+    }
+    o = lw.snap(o, recv)
     a = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return zero
     }
     lw.at(e.loc)
@@ -1803,7 +1865,10 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // A new array of the elements start up to stop (the size when there
     // is no stop): the bounds, then the receiver.
     ops = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(aty))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -1827,7 +1892,13 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     return zero
   }
   a2 = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      rt_m = lw.ety(e)
+      if !lw.failed() && rt_m != mt_void {
+        return b.copy_local(b.temp(rt_m))
+      }
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1841,7 +1912,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   if name == "reserve" && args.size == 1 {
     // The receiver, then the count (builtins.av:1309-1330).
     n = lw.lower_expr(args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return zero
     }
     lw.at(e.loc)
@@ -1873,7 +1944,7 @@ pub fn (lw: MirLower) arr_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   }
   if name == "truncate" && args.size == 1 {
     new_n = lw.lower_expr(args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return zero
     }
     lw.at(e.loc)

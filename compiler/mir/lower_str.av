@@ -29,6 +29,9 @@ pub fn (lw: MirLower) lower_args_rev(args: Array(Expr)): Array(MOperand) {
   i = args.size - 1
   while i >= 0 {
     o = lw.lower_expr(args[i])
+    if lw.failed() || !lw.open_now() {
+      break
+    }
     j = i - 1
     while j >= 0 {
       o = lw.snap(o, args[j])
@@ -306,7 +309,10 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // `s.slice(start)`, `s[start..]`: the start, then the receiver, whose
     // size is the stop.
     ops1 = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -321,13 +327,19 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
   if (rt.is_bytes() || rt.is_string()) && name == "slice" && args.size == 2 {
     // builtins.av:1820-1844: stop, start, then the receiver.
     ops = lw.lower_args_rev(args)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return b.c_i32(0)
     }
     ops[0] = lw.snap(ops[0], recv)
     ops[1] = lw.snap(ops[1], recv)
     s = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -344,7 +356,10 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // The arguments last to first, then the receiver; one runtime call
     // that allocates the result once.
     ops2 = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -366,7 +381,10 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // The pattern, then the receiver; a slice of the receiver, or the
     // receiver itself when the pattern is not there.
     ops3 = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -478,7 +496,13 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
 pub fn (lw: MirLower) lower_str_builtin(e: Expr, c: String): MOperand {
   b = lw.lw_b
   ops = lw.lower_args_rev(e.args)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      ret = lw.ety(e)
+      if !lw.failed() && ret != mt_void {
+        return b.copy_local(b.temp(ret))
+      }
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -582,7 +606,13 @@ pub fn (lw: MirLower) seq_search(e: Expr, recv: Expr, rt: Ty, name: String, args
     return nil
   }
   ops = lw.args_then_recv(args, recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      ret = lw.ety(e)
+      if !lw.failed() && ret != mt_void {
+        return b.copy_local(b.temp(ret))
+      }
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)

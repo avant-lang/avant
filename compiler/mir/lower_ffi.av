@@ -176,7 +176,8 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         ps.push(lw.ty_at(param, e.loc, "a C parameter"))
       }
     }
-    ret = lw.ty_at(cs.ret, e.loc, "a C result")
+    ret_av = lw.ty_at(cs.ret, e.loc, "a C result")
+    ret = ret_av
     if cs.ret.c_scalar > 0 {
       ret = lw.c_scalar_mty(cs.ret.c_scalar)
     }
@@ -206,7 +207,10 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         } else {
           lw.out_cell(a, cs.params[i], ps[i])
         }
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() && ret_av != mt_void {
+            return b.copy_local(b.temp(ret_av))
+          }
           return zero
         }
         if x = a.inner {
@@ -228,10 +232,19 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
         }
       } else {
         o = lw.lower_expr(a)
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() && ret_av != mt_void {
+            return b.copy_local(b.temp(ret_av))
+          }
+          return zero
+        }
         if t = a.ty {
           o = lw.coerce(o, t, cs.params[i], a.loc)
         }
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() && ret_av != mt_void {
+            return b.copy_local(b.temp(ret_av))
+          }
           return zero
         }
         if cs.params[i].c_scalar > 0 {
@@ -275,7 +288,10 @@ pub fn (lw: MirLower) lower_lib_call(e: Expr): MOperand {
       args.push(o)
       i += 1
     }
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ret_av != mt_void {
+        return b.copy_local(b.temp(ret_av))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -1665,7 +1681,7 @@ pub fn (lw: MirLower) lower_pin(st: Stmt) {
     if et = e.ty {
       ty = lw.ety(e)
       v = lw.lower_expr(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)

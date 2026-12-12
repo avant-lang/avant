@@ -90,8 +90,8 @@ pub fn (lw: MirLower) lower_block_call(e: Expr): MOperand? {
 pub fn (lw: MirLower) block_recv(recv: Expr, ty: Int): Int {
   b = lw.lw_b
   a = lw.lower_expr(recv)
-  if lw.failed() {
-    return 0
+  if lw.failed() || !lw.open_now() {
+    return -1
   }
   lw.at(recv.loc)
   h = b.temp(ty)
@@ -279,7 +279,10 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
     return zero
   }
   nv = lw.lower_expr(e.args[0])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(aty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -422,7 +425,7 @@ pub fn (lw: MirLower) arr_each(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)
@@ -461,7 +464,7 @@ pub fn (lw: MirLower) arr_pred(e: Expr, recv: Expr, bl: Block, is_any: Bool): MO
     return zero
   }
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)
@@ -532,7 +535,7 @@ pub fn (lw: MirLower) hash_each(e: Expr, recv: Expr, ht: Ty, bl: Block): MOperan
     return zero
   }
   h = lw.block_recv(recv, hty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)
@@ -609,7 +612,7 @@ pub fn (lw: MirLower) hash_delete_if(e: Expr, recv: Expr, ht: Ty, bl: Block): MO
     return zero
   }
   h = lw.block_recv(recv, hty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)
@@ -754,14 +757,14 @@ pub fn (lw: MirLower) lam_return(st: Stmt) {
   if e = st.expr {
     if slot >= 0 {
       v = lw.lower_coerced(e, b.func.locals[slot].ty, lw.lw_lam_tys[top])
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
       b.assign(b.pl(slot), b.rv_use(v))
     } else {
       lw.lower_expr(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
     }
@@ -814,6 +817,7 @@ pub fn (lw: MirLower) lam_value(bl: Block, want: Ty, mty: Int, cont: Int, exit: 
 pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int, exit: Int): MOperand? {
   b = lw.lw_b
   slot = if !want.is_void() { b.temp(mty) } else { -1 }
+  start_bb = b.cur_bb
   end = b.block()
   lw.lam_open(end, slot, want)
   mark = lw.lw_ffi.pins.size
@@ -857,6 +861,10 @@ pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int,
   }
   lw.goto_if_open(end, bl.loc)
   b.at(end)
+  if !lw.failed() && !lw.block_has_pred(start_bb, end) {
+    lw.at(bl.loc)
+    b.unreachable()
+  }
   if slot >= 0 {
     return b.copy_local(slot)
   }
@@ -996,7 +1004,10 @@ pub fn (lw: MirLower) arr_find(e: Expr, recv: Expr, bl: Block, want_index: Bool)
     return zero
   }
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(wty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1071,7 +1082,10 @@ pub fn (lw: MirLower) arr_min_by(e: Expr, recv: Expr, bl: Block, is_max: Bool): 
     return zero
   }
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(wty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1160,7 +1174,7 @@ pub fn (lw: MirLower) arr_delete_if(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)
@@ -1233,7 +1247,10 @@ pub fn (lw: MirLower) arr_map(e: Expr, recv: Expr, bl: Block): MOperand {
   out_et = lw.elem_of(out_aty)
   out_want = lw.elem_ty_of(e)
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(out_aty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1281,7 +1298,10 @@ pub fn (lw: MirLower) arr_select(e: Expr, recv: Expr, bl: Block, invert: Bool): 
   }
   et = lw.elem_of(out_aty)
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(out_aty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1346,7 +1366,10 @@ pub fn (lw: MirLower) arr_flat_map(e: Expr, recv: Expr, bl: Block): MOperand {
   }
   out_et = lw.elem_of(out_aty)
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(out_aty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1411,11 +1434,17 @@ pub fn (lw: MirLower) arr_reduce(e: Expr, recv: Expr, bl: Block): MOperand {
     return zero
   }
   h = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if h < 0 || lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(acc_mty))
+    }
     return zero
   }
   init_v = lw.lower_coerced(e.args[0], acc_mty, acc_ty)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(acc_mty))
+    }
     return zero
   }
   lw.at(e.loc)

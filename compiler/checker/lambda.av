@@ -207,6 +207,32 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
     }
     return true
   }
+  if arg.kind == ex_field {
+    if obj = arg.object {
+      segs: Array(String) = []
+      if checker_self.ident_chain(obj, segs) && segs.size > 0 {
+        if checker_self.root_is_value(segs[0]) {
+          return false
+        }
+        qual = checker_self.join_segs(segs, segs.size)
+        if checker_self.known_mods.get(qual).is_nil() {
+          return false
+        }
+        if !checker_self.qualifier_ok(qual, checker_self.current_module) {
+          return false
+        }
+        if _ = checker_self.const_at(qual, arg.ident) {
+          return false
+        }
+        for i in checker_self.fn_indices_named(arg.ident) {
+          sig = checker_self.functions[i]
+          if sig.node.mod_name == qual && !checker_self.sig_is_instance(sig) {
+            return true
+          }
+        }
+      }
+    }
+  }
   false
 }
 
@@ -305,7 +331,7 @@ pub fn (checker_self: Checker) absorb_fn_block_q(expr: Expr, qual: String) {
     sig = checker_self.functions[i]
     if sig.name == expr.callee && checker_self.fn_candidate_q(sig.node, qual) && !checker_self.sig_is_instance(sig) && sig.params.size == want_n {
       last = sig.params[want_n - 1]
-      if last.is_fn() {
+      if _ = checker_self.unwrap_fn_ty(last) {
         take = true
       }
     }
@@ -352,7 +378,7 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
       }
     }
   }
-  arg.kind == ex_int && pty.is_integer()
+  checker_self.is_int_literal(arg) && pty.is_integer()
 }
 
 // The same for a generic parameter: unified, unless the argument is `[]`
@@ -362,7 +388,10 @@ pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, ke
   if checker_self.is_empty_array_ty(got) {
     return checker_self.empty_fits(got, pty)
   }
-  if arg.kind == ex_int && pty.is_integer() {
+  if checker_self.is_int_literal(arg) && pty.is_integer() {
+    return checker_self.early_arg_fits(arg, got, pty)
+  }
+  if !type.ty_has_var(pty) && checker_self.lit_set_fits(got, pty) {
     return checker_self.early_arg_fits(arg, got, pty)
   }
   checker_self.unify_ty(pty, got, keys, vals) || ty_assignable(got, pty)
@@ -466,6 +495,13 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
           }
           if deferred[k] == 1 && arg.kind == ex_name {
             given.push_str(arg.ident)
+          } else if deferred[k] == 1 && arg.kind == ex_field {
+            segs: Array(String) = []
+            if checker_self.ident_chain(arg, segs) && segs.size > 0 {
+              given.push_str(checker_self.join_segs(segs, segs.size))
+            } else {
+              given.push_str(arg.ident)
+            }
           } else if deferred[k] == 1 {
             given.push_str("a lambda")
           } else {
@@ -1912,7 +1948,7 @@ pub fn (checker_self: Checker) witness_fits(sig: FuncSig, concrete: Ty): Bool {
         checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
         ok = true
         for i, ty_arg in pat.ty_args {
-          if !checker_self.unify_ty(ty_arg, concrete.ty_args[i], keys, vals) {
+          if !checker_self.unify_ty_mode(ty_arg, concrete.ty_args[i], keys, vals, true) {
             ok = false
             break
           }

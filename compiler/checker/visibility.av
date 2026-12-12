@@ -1498,6 +1498,11 @@ pub fn (checker_self: Checker) type_from_recv(recv: Expr, loc: Location): Ty? {
 }
 
 pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String): Ty {
+  none: Ty? = nil
+  checker_self.dispatch_qualified_call_as(expr, mod, none)
+}
+
+pub fn (checker_self: Checker) dispatch_qualified_call_as(expr: Expr, mod: String, expected: Ty?): Ty {
   if expr.callee == "new" {
     checker_self.fail(expr.loc, "new is a type constructor")
     return checker_self.t_int()
@@ -1505,8 +1510,7 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
   // A block or lambda argument: `m.f (x) { ... }` picks m's f as
   // `f { ... }` would, its body checked in the calling module.
   checker_self.absorb_fn_block_q(expr, mod)
-  none: Ty? = nil
-  if got = checker_self.dispatch_deferred_q(expr, none, mod) {
+  if got = checker_self.dispatch_deferred_q(expr, expected, mod) {
     expr.receiver = nil
     return got
   }
@@ -1516,7 +1520,7 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
     arg_tys.push(checker_self.check_call_arg(arg))
   }
   checker_self.call_mod = mod
-  matched = checker_self.match_func(expr.callee, arg_tys, none, expr.loc, checker_self.int_literal_flags(expr.args))
+  matched = checker_self.match_func(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args))
   checker_self.call_mod = ""
   if sig = matched {
     checker_self.fill_defaults(expr, sig.node)

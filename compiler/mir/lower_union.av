@@ -590,7 +590,10 @@ pub fn (lw: MirLower) lower_adt_ctor(e: Expr, t: Ty): MOperand {
   if ps.size == 1 {
     pty_m = lw.field_mty(ps[0], e.loc)
     v = lw.lower_coerced(e.args[0], pty_m, ps[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -606,7 +609,10 @@ pub fn (lw: MirLower) lower_adt_ctor(e: Expr, t: Ty): MOperand {
   for j, arg in e.args {
     ft = lw.field_mty(ps[j], arg.loc)
     v = lw.lower_coerced(arg, ft, ps[j])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mty))
+      }
       return b.c_i32(0)
     }
     k = j + 1
@@ -1512,9 +1518,19 @@ pub fn (lw: MirLower) lower_arr_opt(e: Expr, recv: Expr, rt: Ty, name: String, a
         lw.refuse(e.loc, "Array.index_of on ${want.show()}")
         return b.c_i32(0)
       }
-      v = lw.snap(lw.lower_coerced(args[0], et, want), recv)
+      v = lw.lower_coerced(args[0], et, want)
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(lw.ety(e)))
+        }
+        return b.c_i32(0)
+      }
+      v = lw.snap(v, recv)
       a = lw.lower_expr(recv)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(lw.ety(e)))
+        }
         return b.c_i32(0)
       }
       lw.at(e.loc)
@@ -1534,7 +1550,10 @@ pub fn (lw: MirLower) lower_arr_opt(e: Expr, recv: Expr, rt: Ty, name: String, a
     lw.at(e.loc)
     fl = lw.found_local()
     a2 = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(lw.ety(e)))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1578,8 +1597,17 @@ pub fn (lw: MirLower) lower_hash_read(e: Expr, recv: Expr, ht: Ty, name: String,
     if f == "get" {
       if kp = mir_key_part(ht, args[0], recv) {
         kops = lw.key_part_ops(kp)
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return b.copy_local(b.temp(lw.ety(e)))
+          }
+          return b.c_i32(0)
+        }
         h = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return b.copy_local(b.temp(lw.ety(e)))
+          }
           return b.c_i32(0)
         }
         lw.at(e.loc)
@@ -1588,7 +1616,10 @@ pub fn (lw: MirLower) lower_hash_read(e: Expr, recv: Expr, ht: Ty, name: String,
       }
     }
     ops = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(lw.ety(e)))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
