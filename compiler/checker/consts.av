@@ -425,6 +425,18 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
     } else if obj = e.object {
       mod = checker_self.const_qual_mod(obj)
       if mod.size > 0 {
+        if !mod.contains(".") && checker_self.last_names.has(mod) {
+          if mod == m || checker_self.known_mods.get(mod).is_nil() {
+            mark = checker_self.err_count()
+            full = checker_self.last_name_module(mod, m, obj.loc)
+            if checker_self.new_err_since(mark) {
+              return nil
+            }
+            if full.size > 0 {
+              mod = full
+            }
+          }
+        }
         found = checker_self.find_qualified_const(mod, e.ident, m)
         if _ = found {
         } else if hidden = checker_self.const_at(mod, e.ident) {
@@ -808,9 +820,21 @@ pub fn (checker_self: Checker) check_enum_consts {
         if decl.val_kinds[i] == 2 {
           cname = decl.val_names[i]
           cv: ConstVal? = nil
+          mark = checker_self.err_count()
           if decl.val_quals[i].size > 0 {
-            cname = "${decl.val_quals[i]}.${decl.val_names[i]}"
-            cv = checker_self.find_qualified_const(decl.val_quals[i], decl.val_names[i], sdef.mod_name)
+            q = decl.val_quals[i]
+            cname = "${q}.${decl.val_names[i]}"
+            if !q.contains(".") && checker_self.last_names.has(q) {
+              if q == sdef.mod_name || checker_self.known_mods.get(q).is_nil() {
+                full = checker_self.last_name_module(q, sdef.mod_name, loc)
+                if full.size > 0 {
+                  q = full
+                }
+              }
+            }
+            if !checker_self.new_err_since(mark) {
+              cv = checker_self.find_qualified_const(q, decl.val_names[i], sdef.mod_name)
+            }
           } else {
             cv = checker_self.find_const(decl.val_names[i], sdef.mod_name, loc)
           }
@@ -829,7 +853,9 @@ pub fn (checker_self: Checker) check_enum_consts {
               ok = false
             }
           } else {
-            checker_self.fail(loc, "${cname} is not a constant: an enum member's value is an integer literal or a constant")
+            if !checker_self.new_err_since(mark) {
+              checker_self.fail(loc, "${cname} is not a constant: an enum member's value is an integer literal or a constant")
+            }
             ok = false
           }
         } else if decl.val_kinds[i] == 1 {

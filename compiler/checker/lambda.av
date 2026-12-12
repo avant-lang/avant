@@ -174,18 +174,28 @@ pub fn (checker_self: Checker) fn_matches_want(sig: FuncSig, want: Ty): Bool {
   if want.members.size != sig.params.size {
     return false
   }
-  for i, member in want.members {
-    if type.ty_has_var(member) {
-      return false
+  if type.ty_has_var(want) {
+    keys: Array(String) = []
+    vals: Array(Ty) = []
+    if want.inner.is_nil() {
+      if !sig.ret.is_void() {
+        return false
+      }
+      for i, member in want.members {
+        if !checker_self.unify_ty_mode(member, sig.params[i], keys, vals, true) {
+          return false
+        }
+      }
+      return true
     }
+    return checker_self.unify_ty_mode(want, checker_self.fn_sig_ty(sig), keys, vals, true)
+  }
+  for i, member in want.members {
     if !member.same_as(sig.params[i]) {
       return false
     }
   }
   if wr = want.inner {
-    if type.ty_has_var(wr) {
-      return true
-    }
     return wr.same_as(sig.ret)
   }
   sig.ret.is_void()
@@ -303,6 +313,75 @@ pub fn (checker_self: Checker) deferred_slots_are_fn(sig: FuncSig, deferred: Arr
   true
 }
 
+pub fn (checker_self: Checker) deferred_arg_supplies_types(arg: Expr, fty: Ty): Bool {
+  if arg.kind == ex_lambda {
+    if b = arg.block {
+      if b.params.size != fty.members.size {
+        return false
+      }
+      for k, mem in fty.members {
+        if type.ty_has_var(mem) {
+          if k >= b.param_types.size || !checker_self.ann_present(b.param_types[k]) {
+            return false
+          }
+        }
+      }
+      return true
+    }
+    return false
+  }
+  if arg.kind == ex_name {
+    hits = 0
+    for fi in checker_self.fn_indices_named(arg.ident) {
+      cand = checker_self.functions[fi]
+      if cand.name == arg.ident && checker_self.fn_is_visible(cand.node, checker_self.current_module) && !checker_self.sig_is_instance(cand) && !cand.node.generic {
+        if checker_self.fn_matches_want(cand, fty) {
+          hits += 1
+        }
+      }
+    }
+    return hits == 1
+  }
+  if arg.kind == ex_field {
+    if obj = arg.object {
+      segs: Array(String) = []
+      if checker_self.ident_chain(obj, segs) && segs.size > 0 {
+        qual = checker_self.join_segs(segs, segs.size)
+        if checker_self.known_mods.get(qual).is_nil() {
+          if segs.size == 1 {
+            full = checker_self.resolve_short_mod(qual)
+            if full.size == 0 {
+              return false
+            }
+            qual = full
+          } else {
+            return false
+          }
+        } else if segs.size == 1 && qual == checker_self.current_module {
+          full = checker_self.resolve_short_mod(qual)
+          if full.size > 0 {
+            qual = full
+          }
+        }
+        if !checker_self.qualifier_ok(qual, checker_self.current_module) {
+          return false
+        }
+        hits = 0
+        for fi in checker_self.fn_indices_named(arg.ident) {
+          cand = checker_self.functions[fi]
+          if cand.name == arg.ident && checker_self.fn_candidate_q(cand.node, qual) && !checker_self.sig_is_instance(cand) && !cand.node.generic {
+            if checker_self.fn_matches_want(cand, fty) {
+              hits += 1
+            }
+          }
+        }
+        return hits == 1
+      }
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr)): Bool {
   keys: Array(String) = []
   vals: Array(Ty) = []
@@ -325,7 +404,7 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
       if deferred[i] == 1 && i < sig.params.size {
         pty = checker_self.subst_ty(sig.params[i], keys, vals)
         if fty = checker_self.unwrap_fn_ty(pty) {
-          if checker_self.fn_param_needs_type(fty) {
+          if checker_self.fn_param_needs_type(fty) && !checker_self.deferred_arg_supplies_types(args[i], fty) {
             return false
           }
         } else {
@@ -344,7 +423,7 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     } else {
       if i < sig.params.size {
         if fty = checker_self.unwrap_fn_ty(sig.params[i]) {
-          if checker_self.fn_param_needs_type(fty) {
+          if checker_self.fn_param_needs_type(fty) && !checker_self.deferred_arg_supplies_types(args[i], fty) {
             return false
           }
         } else {
@@ -435,7 +514,16 @@ pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, ke
   if !type.ty_has_var(pty) {
     return checker_self.early_arg_fits(arg, got, pty)
   }
-  checker_self.unify_ty(pty, got, keys, vals) || ty_assignable(got, pty)
+  actual = got
+  if got.lit_arr {
+    pt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+    if pt.is_set() {
+      if elem = got.inner {
+        actual = ty_set(elem, checker_self.t_bool())
+      }
+    }
+  }
+  checker_self.unify_ty(pty, actual, keys, vals) || ty_assignable(actual, pty)
 }
 
 pub fn (checker_self: Checker) dispatch_deferred(expr: Expr, expected: Ty?): Ty? {
@@ -1929,8 +2017,9 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   if idef.type_params.size > 0 {
     subst_function_types(fnn, idef.type_params, arg_tns)
   }
-  fnn.mod_name = if opt_vis { idef.mod_name } else { opt_mod }
+  fnn.mod_name = idef.mod_name
   fnn.vis = opt_vis && idef.vis
+  fnn.vis_mod = if opt_vis { "" } else { opt_mod }
   owner_key = impl_type_key(concrete)
   if concrete.is_class() || concrete.is_struct() || concrete.is_enum() || concrete.is_adt() {
     fnn.owner = concrete.name

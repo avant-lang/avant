@@ -109,8 +109,9 @@ pub class ExprCtx {
   pub switch_stmt: Bool = false
   pub switch_tail: Bool = false
   pub switch_pre: Ty? = nil
-  pub pre_expr: Expr? = nil
-  pub pre_ty: Ty? = nil
+  pub pre_exprs: Array(Expr) = []
+  pub pre_tys: Array(Ty) = []
+  pub pre_used: Array(Bool) = []
   pub infer_note: String = ""
   pub match_recv: Ty? = nil
   pub lit_arg: Bool = false
@@ -2645,9 +2646,10 @@ pub class Checker {
         fail(stmt.loc, "cannot assign to this expression")
         return
       }
+      prev_target = self.ctx.target_expr
       self.ctx.target_expr = target
       place = check_expr(target)
-      self.ctx.target_expr = nil
+      self.ctx.target_expr = prev_target
       self.register_spawn_pending_expr(target, "")
       if (target.kind == ex_field && target.method_call) || target.kind == ex_call {
         fail(stmt.loc, "cannot assign to a method")
@@ -2768,9 +2770,10 @@ pub class Checker {
         }
       }
       orig = clone_expr(target)
+      prev_target = self.ctx.target_expr
       self.ctx.target_expr = target
       place = check_expr(target)
-      self.ctx.target_expr = nil
+      self.ctx.target_expr = prev_target
       self.register_spawn_pending_expr(target, "")
       binop = compound_binop(stmt.op)
       if target.kind == ex_call && target.callee == "[]" && orig.kind == ex_index {
@@ -2886,13 +2889,17 @@ pub class Checker {
   }
 
   pub fn set_pre_checked(expr: Expr, ty: Ty) {
-    self.ctx.pre_expr = expr
-    self.ctx.pre_ty = ty
+    self.ctx.pre_exprs.push(expr)
+    self.ctx.pre_tys.push(ty)
+    self.ctx.pre_used.push(false)
   }
 
   pub fn clear_pre_checked {
-    self.ctx.pre_expr = nil
-    self.ctx.pre_ty = nil
+    if self.ctx.pre_exprs.size > 0 {
+      _ = self.ctx.pre_exprs.pop()
+      _ = self.ctx.pre_tys.pop()
+      _ = self.ctx.pre_used.pop()
+    }
   }
 
   fn same_pre_expr(a: Expr, b: Expr): Bool {
@@ -2903,15 +2910,19 @@ pub class Checker {
     if self.has_err() {
       return t_int()
     }
-    if pe = self.ctx.pre_expr, pt = self.ctx.pre_ty, same_pre_expr(pe, expr) {
-      self.ctx.pre_expr = nil
-      self.ctx.pre_ty = nil
-      if has_want && !type.ty_has_var(want) && !ty_assignable(pt, want) && !fn_compatible(pt, want) {
-        fail(expr.loc, "expected ${show_beside(want, pt)}, got ${show_beside(pt, want)}")
-        self.weak_at = self.errors.pushes
+    pi = self.ctx.pre_exprs.size - 1
+    while pi >= 0 {
+      if !self.ctx.pre_used[pi] && same_pre_expr(self.ctx.pre_exprs[pi], expr) {
+        self.ctx.pre_used[pi] = true
+        pt = self.ctx.pre_tys[pi]
+        if has_want && !type.ty_has_var(want) && !ty_assignable(pt, want) && !fn_compatible(pt, want) {
+          fail(expr.loc, "expected ${show_beside(want, pt)}, got ${show_beside(pt, want)}")
+          self.weak_at = self.errors.pushes
+        }
+        expr.ty = pt
+        return pt
       }
-      expr.ty = pt
-      return pt
+      pi -= 1
     }
     mark = self.err_count()
     kind = check_expr_core(expr, has_want, want)
@@ -3739,11 +3750,11 @@ pub class Checker {
   // expression becomes its literal (a negative one is the negation of
   // its magnitude, as `-9223372036854775808` is written); nil for any
   // other name.
-  pub fn builtin_type_constant(obj: Expr, expr: Expr): Ty? {
+  pub fn builtin_type_constant(obj: Expr, expr: Expr, pinned: Bool = false): Ty? {
     if obj.kind != ex_name || obj.type_args.size > 0 || obj.mod_name.size > 0 {
       return nil
     }
-    if root_is_value(obj.ident) || self.const_named(obj).is_some() {
+    if !pinned && (root_is_value(obj.ident) || self.const_named(obj).is_some()) {
       return nil
     }
     n = obj.ident
@@ -3803,9 +3814,36 @@ pub class Checker {
     carray_here = self.ctx.carray_ok
     self.ctx.carray_ok = false
     if obj = expr.object {
+      obj_pinned = false
+      if obj.kind == ex_name && obj.mod_name.size == 0 && obj.type_args.size == 0 {
+        if t = alias_value_target(obj.ident, obj.loc) {
+          obj.ident = t.name
+          obj.mod_name = t.mod_name
+          obj.type_args = t.args
+          obj_pinned = true
+        } else {
+          why = alias_not_value_text(obj.ident, obj.loc)
+          if why.size > 0 {
+            fail(obj.loc, why)
+            return t_int()
+          }
+        }
+      }
       // An enum's member (`Tok.eof`): a value of the enum, marked
       // type_call for the lowering.
-      if et = enum_type_named(obj) {
+      et_opt: Ty? = nil
+      if obj_pinned && obj.kind == ex_name && obj.type_args.size == 0 {
+        if t = self.resolver.get_named_in(obj.mod_name, obj.ident), t.is_enum() || t.is_adt() {
+          et_opt = t
+        } else if obj.mod_name.size > 0 {
+          if t = self.alias_value_target_in(obj.mod_name, obj.ident, obj.loc), t.is_enum() || t.is_adt() {
+            et_opt = t
+          }
+        }
+      } else {
+        et_opt = enum_type_named(obj)
+      }
+      if et = et_opt {
         idx = et.enum_index(expr.ident)
         if idx >= 0 {
           if et.is_adt() {
@@ -3819,13 +3857,15 @@ pub class Checker {
           expr.type_call = true
           return et
         }
-        if tc = type_call_target(obj, expr.ident) {
+        if tc = type_call_target_pinned(obj, expr.ident, obj_pinned) {
         } else {
           fail_hint(expr.loc, "${et.show()} has no member ${expr.ident}", member_hint(et, expr.ident, false))
           return et
         }
       }
-      obj_pinned = expand_generic_alias_recv(obj)
+      if expand_generic_alias_recv(obj) {
+        obj_pinned = true
+      }
       if ty = type_call_target_pinned(obj, expr.ident, obj_pinned) {
         // A type-level function in field form (`Money.zero`, declared
         // `fn self.zero: Money`), as a method without parameters is called
@@ -3846,22 +3886,28 @@ pub class Checker {
           obj = call
         }
       }
-      if ct = builtin_type_constant(obj, expr) {
+      if ct = builtin_type_constant(obj, expr, obj_pinned) {
         return ct
       }
       // `T.name` on a type without that type-level function.
       tn = receiver_type_name(obj)
+      if tn.size == 0 && obj_pinned {
+        tn = if obj.mod_name.size > 0 { "${obj.mod_name}.${obj.ident}" } else { obj.ident }
+      }
       if tn.size > 0 {
         fail_no_type_fn(expr.loc, obj, tn, expr.ident)
         return t_int()
       }
       mark = err_count()
+      prev_rt = self.ctx.recv_type
       self.ctx.recv_name = obj.kind == ex_name
       self.ctx.recv_type = ""
       self.ctx.carray_ok = expr.ident == "size"
       object = check_expr(obj)
       self.ctx.carray_ok = false
       self.ctx.recv_name = false
+      rt = self.ctx.recv_type
+      self.ctx.recv_type = prev_rt
       if object.is_carray() {
         if expr.ident == "size" {
           // `r.vtype.size`: N, a constant.
@@ -3871,8 +3917,8 @@ pub class Checker {
           return t_int()
         }
       }
-      if self.ctx.recv_type.size > 0 {
-        fail_no_type_fn(expr.loc, obj, self.ctx.recv_type, expr.ident)
+      if rt.size > 0 {
+        fail_no_type_fn(expr.loc, obj, rt, expr.ident)
         return t_int()
       }
       if new_err_since(mark) && is_ident_chain(obj) {
@@ -5435,6 +5481,7 @@ pub class Checker {
     seen = Hash(String, Int).new()
     gots: Array(Ty) = []
     got_names: Array(String) = []
+    got_exprs: Array(Expr) = []
     // A value that says nothing of a type parameter (`nil`, `[]`, `[:]`,
     // a lambda) is checked after the others, which fix the parameters it
     // then takes: `Box { xs: [], v: 1 }` reads as `Box { v: 1, xs: [] }`.
@@ -5475,8 +5522,25 @@ pub class Checker {
           got = check_expr_flag(value, !type.ty_has_var(pat_ty), pat_ty)
         }
         self.register_spawn_pending_expr(value, "")
+        if value.kind == ex_array && value.elems.size > 0 && got.is_array() {
+          if elem = got.inner {
+            t_lit = ty_array(elem)
+            t_lit.lit_arr = true
+            got = t_lit
+          }
+        }
         gots.push(got)
         got_names.push(fname)
+        got_exprs.push(value)
+        unify_got = got
+        if got.lit_arr && got.is_array() {
+          pt = if pat_ty.is_nilable() { ty_without_nil(pat_ty) } else { pat_ty }
+          if pt.is_set() {
+            if elem = got.inner {
+              unify_got = ty_set(elem, self.t_bool())
+            }
+          }
+        }
         saved_err = self.infer_err_params
         self.infer_err_params = []
         for b in tmpl.param_bounds {
@@ -5484,7 +5548,7 @@ pub class Checker {
             self.infer_err_params.push(b.param)
           }
         }
-        unified = unify_ty(pat_ty, got, keys, vals)
+        unified = unify_ty(pat_ty, unify_got, keys, vals)
         self.infer_err_params = saved_err
         if !unified {
           if type.ty_has_var(pat_ty) {
@@ -5511,11 +5575,18 @@ pub class Checker {
       for i2 in 0..got_names.size {
         if field_ty = ty.field_named(got_names[i2]) {
           check_field_visible(ty, got_names[i2], expr.loc)
-          if !ty_assignable(gots[i2], field_ty) {
+          g2 = gots[i2]
+          if g2.lit_arr && got_exprs[i2].kind == ex_array {
+            wt = if field_ty.is_nilable() { ty_without_nil(field_ty) } else { field_ty }
+            if wt.is_set() && lit_set_fits(g2, field_ty) {
+              g2 = adopt_set_literal(got_exprs[i2], wt)
+            }
+          }
+          if !ty_assignable(g2, field_ty) {
             // A defensive stop: each value unified with its field's pattern
             // above, which for every form tried implies it fits the solved
             // field type.
-            fail(expr.loc, "field ${got_names[i2]} is ${gots[i2].show()}, expected ${field_ty.show()}")
+            fail(expr.loc, "field ${got_names[i2]} is ${g2.show()}, expected ${field_ty.show()}")
           }
         }
       }
@@ -7177,6 +7248,36 @@ pub class Checker {
     want
   }
 
+  // Whether a non-empty array literal (possibly nested, e.g. `[[1]]`) fits
+  // an Array (or nilable Array) target type `want` by recursively widening
+  // its element literals.
+  pub fn lit_arr_fits(expr: Expr, got: Ty, want: Ty): Bool {
+    if expr.kind != ex_array || expr.elems.size == 0 || !got.is_array() || type.ty_has_var(want) {
+      return false
+    }
+    wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+    if !wt.is_array() {
+      return false
+    }
+    if we = wt.inner {
+      for el in expr.elems {
+        eg = t_int()
+        if t = el.ty {
+          eg = t
+        }
+        if ty_assignable(eg, we) {
+          continue
+        }
+        if el.kind == ex_array && eg.is_array() && lit_arr_fits(el, eg, we) {
+          continue
+        }
+        return false
+      }
+      return true
+    }
+    false
+  }
+
   pub fn fit_call_arg(expr: Expr, got: Ty, want: Ty): Ty {
     if expr.kind == ex_enum_lit {
       return check_expr_as(expr, want)
@@ -7186,7 +7287,7 @@ pub class Checker {
       if wt.is_set() && lit_set_fits(got, want) {
         return adopt_set_literal(expr, wt)
       }
-      if wt.is_array() && !ty_assignable(got, want) && lit_set_fits(got, want) {
+      if wt.is_array() && !ty_assignable(got, want) && (lit_set_fits(got, want) || lit_arr_fits(expr, got, want)) {
         return adopt_array_literal(expr, wt)
       }
       if t = expr.ty {
@@ -7238,7 +7339,7 @@ pub class Checker {
       wt = if want.is_nilable() { ty_without_nil(want) } else { want }
       if wt.is_array() && !type.ty_has_var(wt) {
         if ge = got.inner, we = wt.inner {
-          if ty_assignable(ge, we) {
+          if ty_assignable(ge, we) || lit_arr_fits(expr, got, wt) {
             return adopt_array_literal(expr, wt)
           }
         }
@@ -7443,6 +7544,22 @@ pub class Checker {
             got = check_expr_flag(expr.args[i], !type.ty_has_var(pat_ty), pat_ty)
           }
           self.register_spawn_pending_expr(expr.args[i], "")
+          if expr.args[i].kind == ex_array && expr.args[i].elems.size > 0 && got.is_array() {
+            if elem = got.inner {
+              t_lit = ty_array(elem)
+              t_lit.lit_arr = true
+              got = t_lit
+            }
+          }
+          unify_got = got
+          if got.lit_arr && got.is_array() {
+            pt = if pat_ty.is_nilable() { ty_without_nil(pat_ty) } else { pat_ty }
+            if pt.is_set() {
+              if elem = got.inner {
+                unify_got = ty_set(elem, self.t_bool())
+              }
+            }
+          }
           saved_err = self.infer_err_params
           self.infer_err_params = []
           for b in cdef.param_bounds {
@@ -7450,10 +7567,12 @@ pub class Checker {
               self.infer_err_params.push(b.param)
             }
           }
-          unified = unify_ty(pat_ty, got, keys, vals)
+          unified = unify_ty(pat_ty, unify_got, keys, vals)
           self.infer_err_params = saved_err
           if !unified {
-            if type.ty_has_var(pats[i]) {
+            if type.ty_has_var(pat_ty) {
+              fail(expr.args[i].loc, "cannot infer type argument: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${cdef.name}(...).new(...))")
+            } else if type.ty_has_var(pats[i]) {
               fail(expr.args[i].loc, "conflicting type arguments: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
             } else {
               fail(expr.args[i].loc, "argument ${i + 1} of ${cdef.name}.new is ${got.show()}, expected ${pat_ty.show()}")
@@ -8270,9 +8389,13 @@ pub class Checker {
     // checked as a value ("unknown name T") and the call then read as a
     // method of Int.
     tn = receiver_type_name(recv)
+    if tn.size == 0 && recv_pinned {
+      tn = if recv.mod_name.size > 0 { "${recv.mod_name}.${recv.ident}" } else { recv.ident }
+    }
     mark = err_count()
     object = t_int()
     if tn.size == 0 {
+      prev_rt = self.ctx.recv_type
       self.ctx.recv_name = recv.kind == ex_name
       self.ctx.recv_type = ""
       self.ctx.carray_ok = expr.callee == "to_s" && expr.args.size == 0
@@ -8280,6 +8403,7 @@ pub class Checker {
       self.ctx.carray_ok = false
       self.ctx.recv_name = false
       tn = self.ctx.recv_type
+      self.ctx.recv_type = prev_rt
       self.register_spawn_pending_expr(recv, "")
     }
     pending_before = self.pending_adds

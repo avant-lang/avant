@@ -2319,7 +2319,7 @@ fn opaque_is_hook(name: String): Bool {
 // Builtin methods on Array, Hash, Set, or composites that may implicitly invoke
 // element/key hooks (`==`, `equals`, `hash`, `compare`, `to_s`) or print via `to_s`.
 pub fn is_implicit_hook_builtin(name: String): Bool {
-  name == "contains" || name == "index_of" || name == "last_index_of" || name == "binary_search" || name == "sort" || name == "sorted" || name == "sort_by" || name == "shuffle" || name == "shuffled" || name == "min" || name == "max" || name == "to_s" || name == "get" || name == "get_or" || name == "has" || name == "inc" || name == "delete" || name == "add" || name == "unique" || name == "puts" || name == "print" || name == "eputs" || name == "eprint"
+  name == "contains" || name == "index_of" || name == "last_index_of" || name == "binary_search" || name == "sort" || name == "sorted" || name == "sort_by" || name == "shuffle" || name == "shuffled" || name == "min" || name == "max" || name == "to_s" || name == "get" || name == "get_or" || name == "has" || name == "inc" || name == "delete" || name == "add" || name == "unique" || name == "puts" || name == "print" || name == "eputs" || name == "eprint" || name == "clone"
 }
 
 pub fn (checker_self: Checker) find_fn_by_emit(resolved: String): Function? {
@@ -2713,6 +2713,140 @@ pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defa
   false
 }
 
+fn opaque_is_json_builtin_type(name: String): Bool {
+  name == "Int" || name == "Float" || name == "Bool" || name == "String" || name == "Nil" || name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64" || name == "Float32" || name == "Float64" || name == "Array" || name == "Hash" || name == "Set" || name == "JsonValue" || name == "JsonError"
+}
+
+pub fn (checker_self: Checker) opaque_class_field_defaults(cdef: ClassDef, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  cdkey = "@json_class:${cdef.mod_name}::${cdef.name}"
+  if visiting.has(cdkey) {
+    return false
+  }
+  visiting.add(cdkey)
+  no_params: Array(Param) = []
+  for fld in cdef.fields {
+    if def = fld.default {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, "", no_params, def_locals, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_json_type_name(tname: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if tname.size == 0 || opaque_is_json_builtin_type(tname) {
+    return false
+  }
+  jkey = "@json_type:${tname}"
+  if visiting.has(jkey) {
+    return false
+  }
+  visiting.add(jkey)
+  targets = checker_self.opaque_alias_targets(tname)
+  matched = false
+  for al in checker_self.program.aliases {
+    if targets.has(al.name) {
+      matched = true
+      if checker_self.opaque_scan_json_typename(al.target, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    if targets.has(sdef.name) {
+      matched = true
+      if checker_self.opaque_struct_calls(sdef, visiting, saw_unchecked) {
+        return true
+      }
+      for fld in sdef.fields {
+        if checker_self.opaque_scan_json_typename(fld.type, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    if targets.has(cdef.name) {
+      matched = true
+      if checker_self.opaque_class_field_defaults(cdef, visiting, saw_unchecked) {
+        return true
+      }
+      for fld in cdef.fields {
+        if checker_self.opaque_scan_json_typename(fld.type, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  if !matched {
+    // Unresolved name (e.g. a generic type parameter `T` in `json.decode(s, T)`):
+    // conservatively scan all struct and class field defaults in the program.
+    for sdef in checker_self.program.structs {
+      if checker_self.opaque_struct_calls(sdef, visiting, saw_unchecked) {
+        return true
+      }
+    }
+    for cdef in checker_self.program.classes {
+      if checker_self.opaque_class_field_defaults(cdef, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_json_typename(tn: TypeName, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if tn.name.size > 0 && checker_self.opaque_scan_json_type_name(tn.name, visiting, saw_unchecked) {
+    return true
+  }
+  for ta in tn.args {
+    if checker_self.opaque_scan_json_typename(ta, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  for mem in tn.members {
+    if checker_self.opaque_scan_json_typename(mem, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_json_type_expr(e: Expr, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if e.kind == ex_name {
+    if e.ident.size > 0 && checker_self.opaque_scan_json_type_name(e.ident, visiting, saw_unchecked) {
+      return true
+    }
+    for ta in e.type_args {
+      if checker_self.opaque_scan_json_typename(ta, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  } else if e.kind == ex_field {
+    if e.ident.size > 0 && checker_self.opaque_scan_json_type_name(e.ident, visiting, saw_unchecked) {
+      return true
+    }
+  } else if e.kind == ex_call {
+    if e.callee.size > 0 && checker_self.opaque_scan_json_type_name(e.callee, visiting, saw_unchecked) {
+      return true
+    }
+    for a in e.args {
+      if checker_self.opaque_scan_json_type_expr(a, visiting, saw_unchecked) {
+        return true
+      }
+    }
+    for ta in e.type_args {
+      if checker_self.opaque_scan_json_typename(ta, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) opaque_named_fns(name: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
   if k = checker_self.fns_named.get(name) {
     for idx in checker_self.fn_lists[k] {
@@ -3002,6 +3136,21 @@ pub fn (checker_self: Checker) opaque_scan_stmts(body: Array(Stmt), owner: Strin
 }
 
 pub fn (checker_self: Checker) opaque_scan_stmt(s: Stmt, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if s.kind == st_assign && s.op != tk_eq {
+    unchecked_assign = if x_t = s.target { x_t.ty.is_nil() } else { true }
+    if unchecked_assign {
+      saw_unchecked[0] = true
+      binop = compound_binop(s.op)
+      if binop != 0 {
+        opname = binary_op_method_name(binop)
+        if opname.size > 0 && (checker_self.methods_named.has(opname) || checker_self.opaque_has_iface_default(opname) || checker_self.opaque_has_generic_type_method(opname)) {
+          if checker_self.opaque_named_methods(opname, "", visiting, saw_unchecked) {
+            return true
+          }
+        }
+      }
+    }
+  }
   if x_expr = s.expr, checker_self.opaque_scan_expr(x_expr, owner, params, locals, visiting, saw_unchecked) {
     return true
   }
@@ -3167,6 +3316,16 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
             }
           }
         } else {
+          if e.callee == "decode" && ((r.kind == ex_name && (r.ident == "json" || r.ident == "std.json")) || (r.kind == ex_field && r.ident == "json")) {
+            if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+              return true
+            }
+            if e.args.size >= 2 {
+              if checker_self.opaque_scan_json_type_expr(e.args[1], visiting, saw_unchecked) {
+                return true
+              }
+            }
+          }
           if checker_self.opaque_named_methods(e.callee, "", visiting, saw_unchecked) {
             return true
           }

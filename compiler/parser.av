@@ -3286,6 +3286,9 @@ pub class Parser {
     while i < self.tokens.size && self.tokens[i].kind == tk_newline {
       i += 1
     }
+    if i >= self.tokens.size || self.tokens[i].kind != tk_colon {
+      return false
+    }
     i += 1
     while i < self.tokens.size && self.tokens[i].kind == tk_newline {
       i += 1
@@ -4578,19 +4581,31 @@ pub class Parser {
 
   // Whether the `(` at the current token begins a lambda: a parameter
   // list, a result type maybe, and the body's `{` on the same line. One
-  // bare name in parentheses is an expression when the `{` after it
-  // begins a statement's body (a head's operand: `if (ok) { ... }`).
+  // or more bare names in parentheses (`(ok)` or `(a, b)`) is an
+  // expression when the `{` after it begins a statement's body (a head's
+  // operand: `if (ok) { ... }` or `if p == (a, b) { ... }`).
   pub fn paren_lambda_ahead: Bool {
     brace = self.lambda_head_at(self.index)
     if brace < 0 {
       return false
     }
     if !self.allow_struct_lit {
+      n = self.tokens.size
       i = self.skip_nl_at(self.index + 1)
-      if i < self.tokens.size && self.tokens[i].kind == tk_ident {
-        j = self.skip_nl_at(i + 1)
-        if j < self.tokens.size && self.tokens[j].kind == tk_r_paren && j + 1 == brace {
-          return false
+      if i < n && self.tokens[i].kind == tk_ident {
+        while true {
+          j = self.skip_nl_at(i + 1)
+          if j < n && self.tokens[j].kind == tk_comma {
+            i = self.skip_nl_at(j + 1)
+            if i >= n || self.tokens[i].kind != tk_ident {
+              break
+            }
+          } else {
+            if j < n && self.tokens[j].kind == tk_r_paren && j + 1 == brace {
+              return false
+            }
+            break
+          }
         }
       }
     }

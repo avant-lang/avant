@@ -1647,7 +1647,11 @@ pub fn (checker_self: Checker) named_type_seen(name: String): Ty? {
 // of the receiver or a module of that name wins, as in the checking of a
 // name.
 pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
-  if recv.type_args.size > 0 {
+  checker_self.type_receiver_pinned(recv, false)
+}
+
+pub fn (checker_self: Checker) type_receiver_pinned(recv: Expr, pinned: Bool): String {
+  if !pinned && recv.type_args.size > 0 {
     return ""
   }
   // Every method call and field read passes here: a bare name is read
@@ -1660,6 +1664,15 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
       }
       if _ = checker_self.alias_value_target_in(recv.mod_name, name, recv.loc) {
         return "${recv.mod_name}.${name}"
+      }
+      return ""
+    }
+    if pinned {
+      if t = checker_self.named_type_seen(name) {
+        return name
+      }
+      if checker_self.is_generic_template(name) || is_builtin_type_name(name) {
+        return name
       }
       return ""
     }
@@ -1705,32 +1718,37 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   if root.kind != ex_name {
     return ""
   }
-  if !checker_self.known_mods.has(root.ident) {
-    return ""
-  }
-  if found = checker_self.lookup(root.ident) {
-    return ""
-  }
-  if ft = checker_self.implicit_field(root.ident) {
-    return ""
-  }
-  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, root.ident, 0) {
-    return ""
-  }
-  if checker_self.has_const_in_scope(root.ident) {
-    return ""
+  if !pinned {
+    if found = checker_self.lookup(root.ident) {
+      return ""
+    }
+    if ft = checker_self.implicit_field(root.ident) {
+      return ""
+    }
+    if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, root.ident, 0) {
+      return ""
+    }
+    if checker_self.has_const_in_scope(root.ident) {
+      return ""
+    }
   }
   segs: Array(String) = []
   if !checker_self.ident_chain(recv, segs) {
     return ""
   }
   mod = checker_self.join_segs(segs, segs.size - 1)
-  if checker_self.qualifier_ok(mod, checker_self.current_module) {
+  if !checker_self.known_mods.has(mod) {
+    return ""
+  }
+  if pinned || checker_self.qualifier_ok(mod, checker_self.current_module) {
     tname = segs[segs.size - 1]
-    if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
-      if t = checker_self.resolver.get_named_in(mod, tname) {
+    if pinned || checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+      if _ = checker_self.resolver.get_named_in(mod, tname) {
         return "${mod}.${tname}"
       }
+    }
+    if _ = checker_self.alias_value_target_in(mod, tname, recv.loc) {
+      return "${mod}.${tname}"
     }
   }
   ""
@@ -1797,7 +1815,12 @@ pub fn (checker_self: Checker) fail_no_type_fn(loc: Location, recv: Expr, tn: St
     if segs.size == 1 {
       ty = checker_self.named_type_seen(segs[0])
     } else {
-      ty = checker_self.resolver.get_named_in(checker_self.join_segs(segs, segs.size - 1), segs[segs.size - 1])
+      mod = checker_self.join_segs(segs, segs.size - 1)
+      tname = segs[segs.size - 1]
+      ty = checker_self.resolver.get_named_in(mod, tname)
+      if ty.is_nil() {
+        ty = checker_self.alias_value_target_in(mod, tname, recv.loc)
+      }
     }
     ty_seen = ty
     if t = ty {
@@ -2357,7 +2380,7 @@ pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owne
     if deferred[i] == 1 && i < sig.params.size {
       pty = checker_self.subst_ty(sig.params[i], keys, vals)
       if fty = checker_self.unwrap_fn_ty(pty) {
-        if checker_self.fn_param_needs_type(fty) {
+        if checker_self.fn_param_needs_type(fty) && !checker_self.deferred_arg_supplies_types(args[i], fty) {
           return false
         }
       } else {

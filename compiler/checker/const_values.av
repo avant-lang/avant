@@ -68,6 +68,30 @@ pub fn (checker_self: Checker) const_quiet(e: Expr, m: String): ConstVal? {
     if obj = e.object {
       mod = checker_self.const_qual_mod(obj)
       if mod.size > 0 {
+        if !mod.contains(".") && checker_self.last_names.has(mod) {
+          if mod == m || checker_self.known_mods.get(mod).is_nil() {
+            if mod != "gc" {
+              found = ""
+              ambig = false
+              for info in checker_self.program.mods {
+                if info.name == m {
+                  for imp in info.imports {
+                    if imp.ends_with(".${mod}") && imp != mod {
+                      if found.size == 0 {
+                        found = imp
+                      } else if imp != found {
+                        ambig = true
+                      }
+                    }
+                  }
+                }
+              }
+              if found.size > 0 && !ambig {
+                return checker_self.const_at(found, e.ident)
+              }
+            }
+          }
+        }
         return checker_self.const_at(mod, e.ident)
       }
     }

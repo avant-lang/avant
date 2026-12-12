@@ -897,11 +897,12 @@ pub fn (checker_self: Checker) method_is_visible(fnn: Function, from_mod: String
   // external method of String, Bytes, Buf, a number, Bool, an Array, a
   // Hash or a Set is seen as a function is, in
   // its module and, when pub, in the modules that import it.
+  vis_m = if fnn.vis_mod.size > 0 { fnn.vis_mod } else { fnn.mod_name }
   if builtin_owner_name(fnn.owner) {
-    if fnn.mod_name == from_mod {
+    if vis_m == from_mod {
       return true
     }
-    return fnn.vis && checker_self.imported_by(from_mod, fnn.mod_name)
+    return fnn.vis && checker_self.imported_by(from_mod, vis_m)
   }
   if fnn.vis {
     return true
@@ -909,10 +910,10 @@ pub fn (checker_self: Checker) method_is_visible(fnn: Function, from_mod: String
   if fnn.name == "initialize" {
     return true
   }
-  if fnn.mod_name == from_mod {
+  if vis_m == from_mod {
     return true
   }
-  if fnn.mod_name.size == 0 {
+  if vis_m.size == 0 {
     return true
   }
   if from_mod.size == 0 {
