@@ -191,6 +191,32 @@ pub fn (checker_self: Checker) fn_matches_want(sig: FuncSig, want: Ty): Bool {
   sig.ret.is_void()
 }
 
+pub fn (checker_self: Checker) resolve_short_mod(q: String): String {
+  if q == "gc" || !checker_self.last_names.has(q) {
+    return ""
+  }
+  if q != checker_self.current_module {
+    if _ = checker_self.known_mods.get(q) {
+      return ""
+    }
+  }
+  found = ""
+  for info in checker_self.program.mods {
+    if info.name == checker_self.current_module {
+      for imp in info.imports {
+        if imp.ends_with(".${q}") {
+          if found.size == 0 {
+            found = imp
+          } else if imp != found {
+            return ""
+          }
+        }
+      }
+    }
+  }
+  found
+}
+
 pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
   if arg.kind == ex_lambda {
     return true
@@ -216,7 +242,20 @@ pub fn (checker_self: Checker) arg_is_deferred(arg: Expr): Bool {
         }
         qual = checker_self.join_segs(segs, segs.size)
         if checker_self.known_mods.get(qual).is_nil() {
-          return false
+          if segs.size == 1 {
+            full = checker_self.resolve_short_mod(qual)
+            if full.size == 0 {
+              return false
+            }
+            qual = full
+          } else {
+            return false
+          }
+        } else if segs.size == 1 && qual == checker_self.current_module {
+          full = checker_self.resolve_short_mod(qual)
+          if full.size > 0 {
+            qual = full
+          }
         }
         if !checker_self.qualifier_ok(qual, checker_self.current_module) {
           return false
@@ -1025,10 +1064,13 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
       checker_self.fail(expr.loc, "the lambda has ${has} where ${want.show()} takes ${checker_self.args_word(want.members.size)}")
       return checker_self.t_int()
     }
-    for mem in want.members {
+    for i, mem in want.members {
       if type.ty_has_var(mem) {
-        checker_self.fail(expr.loc, "lambda parameter needs a type")
-        return checker_self.t_int()
+        has_ann = i < b.param_types.size && checker_self.ann_present(b.param_types[i])
+        if !has_ann {
+          checker_self.fail(expr.loc, "lambda parameter needs a type")
+          return checker_self.t_int()
+        }
       }
     }
     expr.cap_names = []
@@ -1038,6 +1080,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     // not one its `break` or `continue` can leave.
     saved_loops = checker_self.loop_depth
     checker_self.loop_depth = 0
+    resolved_params: Array(Ty) = []
     for i, param in b.params {
       if checker_self.self_name.size > 0 && param == checker_self.self_name {
         checker_self.fail(b.loc, "lambda parameter cannot be named ${param}: ${param} is this method's receiver")
@@ -1054,12 +1097,13 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
             checker_self.pop_lambda()
             return checker_self.t_int()
           }
-          if !got.same_as(pty) {
+          if !type.ty_has_var(pty) && !got.same_as(pty) {
             checker_self.fail(b.loc, "lambda parameter ${checker_self.arg_is_text(got, pty)}")
           }
           pty = got
         }
       }
+      resolved_params.push(pty)
       checker_self.bind(param, pty)
     }
     ret = checker_self.t_void()
@@ -1237,9 +1281,7 @@ pub fn (checker_self: Checker) check_lambda_against(expr: Expr, want: Ty): Ty {
     // Standalone Nil is a valid lambda return type (for example
     // std.testing.test takes body: fn(): Nil), so result_ret.is_nil()
     // is intentionally permitted here.
-    ps: Array(Ty) = []
-    ps.concat(want.members)
-    out = ty_fn(ps, result_ret)
+    out = ty_fn(resolved_params, result_ret)
     expr.ty = out
     return out
   }
@@ -1664,7 +1706,7 @@ pub fn (checker_self: Checker) record_impl(concrete: Ty, tn: TypeName, loc: Loca
         checker_self.fail(loc, "${concrete.show()} cannot implement const interface ${label}: only const classes and value types whose fields are shareable can implement a const interface")
         return
       }
-      n = checker_self.count_witnesses(concrete, defn, args, checker_self.current_module, label)
+      n = checker_self.count_witnesses(concrete, defn, args, checker_self.current_module, label, vis)
       if n == 1 {
         fact = ImplFact.new()
         fact.type_key = tkey
@@ -1714,16 +1756,18 @@ pub fn (checker_self: Checker) use_impl(concrete: Ty, tn: TypeName, loc: Locatio
       }
       key = iface_key_of(defn.mod_name, defn.name, args)
       tkey = impl_fact_type_key(concrete)
+      opt_vis = true
       if fact = checker_self.find_impl(tkey, key) {
         if !checker_self.fact_visible(fact) {
           checker_self.fail(loc, "${concrete.show()} does not implement ${label}")
           return false
         }
+        opt_vis = fact.vis
       } else {
         checker_self.fail(loc, "${concrete.show()} does not implement ${label}")
         return false
       }
-      n = checker_self.count_witnesses(concrete, defn, args, checker_self.current_module, label)
+      n = checker_self.count_witnesses(concrete, defn, args, checker_self.current_module, label, opt_vis)
       if n == 1 {
         return true
       }
@@ -1806,7 +1850,7 @@ pub fn (checker_self: Checker) load_iface_method(idef: InterfaceDef, method: Fun
   true
 }
 
-pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef, arg_tys: Array(Ty), from_mod: String, label: String): Int {
+pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef, arg_tys: Array(Ty), from_mod: String, label: String, opt_vis: Bool): Int {
   if idef.methods.size == 0 {
     checker_self.witness_note = ""
     return 1
@@ -1832,6 +1876,11 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
         if !checker_self.method_is_visible(sig.node, from_mod) {
           if checker_self.sigs_match() {
             hidden_hit = true
+          } else if checker_self.params_match() {
+            hidden_hit = true
+            if method_note.size == 0 {
+              method_note = "${concrete.show()} does not implement ${label}: ${protocol_shown(method.name)} is private and returns ${checker_self.wit_ret.show()}, expected ${checker_self.sig_ret.show()}"
+            }
           }
         } else if checker_self.sigs_match() {
           method_hits += 1
@@ -1847,7 +1896,7 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
         checker_self.witness_note = "${concrete.show()}.${method.name} is both a field and a method: rename one"
         return 0
       }
-      checker_self.derive_iface_default(concrete, idef, method, arg_tys)
+      checker_self.derive_iface_default(concrete, idef, method, arg_tys, opt_vis, from_mod)
       method_hits = 1
     }
     if method_hits == 0 {
@@ -1871,7 +1920,7 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
 
 // Synthesize an interface's default method onto an implementing type that
 // did not define an override of its own.
-pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: InterfaceDef, method: Function, arg_tys: Array(Ty)) {
+pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: InterfaceDef, method: Function, arg_tys: Array(Ty), opt_vis: Bool, opt_mod: String) {
   arg_tns: Array(TypeName) = []
   for arg_ty in arg_tys {
     arg_tns.push(ty_to_type_name(arg_ty, method.loc))
@@ -1880,8 +1929,8 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   if idef.type_params.size > 0 {
     subst_function_types(fnn, idef.type_params, arg_tns)
   }
-  fnn.mod_name = idef.mod_name
-  fnn.vis = idef.vis
+  fnn.mod_name = if opt_vis { idef.mod_name } else { opt_mod }
+  fnn.vis = opt_vis && idef.vis
   owner_key = impl_type_key(concrete)
   if concrete.is_class() || concrete.is_struct() || concrete.is_enum() || concrete.is_adt() {
     fnn.owner = concrete.name
@@ -1918,11 +1967,18 @@ pub fn (checker_self: Checker) derive_iface_default(concrete: Ty, idef: Interfac
   }
 }
 
-pub fn (checker_self: Checker) sigs_match: Bool {
+pub fn (checker_self: Checker) params_match: Bool {
   for i, sig_param in checker_self.sig_params {
     if !ty_eq_sig(sig_param, checker_self.wit_params[i], checker_self.sig_vars, checker_self.wit_vars) {
       return false
     }
+  }
+  true
+}
+
+pub fn (checker_self: Checker) sigs_match: Bool {
+  if !checker_self.params_match() {
+    return false
   }
   ty_eq_sig(checker_self.sig_ret, checker_self.wit_ret, checker_self.sig_vars, checker_self.wit_vars)
 }
@@ -2184,7 +2240,20 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
       }
       qual = checker_self.join_segs(segs, segs.size)
       if checker_self.known_mods.get(qual).is_nil() {
-        return nil
+        if segs.size == 1 {
+          full = checker_self.resolve_short_mod(qual)
+          if full.size == 0 {
+            return nil
+          }
+          qual = full
+        } else {
+          return nil
+        }
+      } else if segs.size == 1 && qual == checker_self.current_module {
+        full = checker_self.resolve_short_mod(qual)
+        if full.size > 0 {
+          qual = full
+        }
       }
       if !checker_self.qualifier_ok(qual, checker_self.current_module) {
         return nil

@@ -2632,6 +2632,23 @@ pub fn (checker_self: Checker) opaque_struct_calls(sdef: StructDef, visiting: Se
   false
 }
 
+// Whether an owner name matches a filter in opaque-call reachability scans.
+// Instantiated generic types carry mangled names (`Box__Int`, `mod__Box__Int`,
+// `Box__Int__g1`), whereas generic templates and external methods carry the
+// base type name (`Box`), so matching checks both directions.
+pub fn opaque_owner_matches(owner: String, filter: String): Bool {
+  if filter.size == 0 || filter == "@iface" || owner == filter {
+    return true
+  }
+  if owner.size == 0 {
+    return false
+  }
+  if owner.starts_with("${filter}__") || owner.ends_with("__${filter}") || owner.contains("__${filter}__") {
+    return true
+  }
+  filter.starts_with("${owner}__") || filter.ends_with("__${owner}") || filter.contains("__${owner}__")
+}
+
 pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defaults: Bool, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
   ckey = "@class:${cdef.mod_name}::${cdef.name}"
   if visiting.has(ckey) {
@@ -2650,7 +2667,7 @@ pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defa
   }
   for msig in checker_self.methods {
     m = msig.node
-    if m.name == "initialize" && m.owner == cdef.name && (m.owner_mod == cdef.mod_name || m.mod_name == cdef.mod_name) {
+    if m.name == "initialize" && opaque_owner_matches(m.owner, cdef.name) && (m.owner_mod == cdef.mod_name || m.mod_name == cdef.mod_name) {
       if scan_init_defaults {
         pkey = "@ipdef:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
         if checker_self.opaque_scan_param_defaults(m.params, m.owner, pkey, visiting, saw_unchecked) {
@@ -2760,7 +2777,7 @@ pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: 
   if k = checker_self.methods_named.get(name) {
     for idx in checker_self.method_lists[k] {
       msig = checker_self.methods[idx]
-      if owner_filter.size > 0 && owner_filter != "@iface" && msig.node.owner != owner_filter {
+      if !opaque_owner_matches(msig.node.owner, owner_filter) {
         continue
       }
       pkey = "@mpdef:${msig.node.mod_name}::${msig.node.owner}::${msig.node.name}::${msig.node.ol_index}"
@@ -2808,7 +2825,7 @@ pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: 
   // scan their AST bodies conservatively.
   for cdef in checker_self.program.classes {
     if cdef.type_params.size > 0 {
-      if owner_filter.size > 0 && owner_filter != "@iface" && cdef.name != owner_filter && !owner_filter.starts_with("${cdef.name}(") {
+      if !opaque_owner_matches(cdef.name, owner_filter) {
         continue
       }
       for mi, m in cdef.methods {
@@ -2831,7 +2848,7 @@ pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: 
   }
   for sdef in checker_self.program.structs {
     if sdef.type_params.size > 0 {
-      if owner_filter.size > 0 && owner_filter != "@iface" && sdef.name != owner_filter && !owner_filter.starts_with("${sdef.name}(") {
+      if !opaque_owner_matches(sdef.name, owner_filter) {
         continue
       }
       for mi, m in sdef.methods {

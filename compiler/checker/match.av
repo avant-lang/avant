@@ -1100,10 +1100,13 @@ pub fn (checker_self: Checker) lit_fit_tys(params: Array(Ty), arg_tys: Array(Ty)
     if k < params.size && checker_self.is_empty_array_ty(a) && checker_self.empty_fits(a, params[k]) && !type.ty_has_var(params[k]) {
       a = params[k]
     }
-    if k < params.size && a.lit_arr && params[k].is_set() {
-      // An array literal meeting a Set parameter is inferred as that Set.
-      if elem = a.inner {
-        a = ty_set(elem, checker_self.t_bool())
+    if k < params.size && a.lit_arr {
+      pt = if params[k].is_nilable() { ty_without_nil(params[k]) } else { params[k] }
+      if pt.is_set() {
+        // An array literal meeting a Set (or nilable Set) parameter is inferred as that Set.
+        if elem = a.inner {
+          a = ty_set(elem, checker_self.t_bool())
+        }
       }
     }
     out.push(a)
@@ -1651,6 +1654,15 @@ pub fn (checker_self: Checker) type_receiver(recv: Expr): String {
   // without building its chain (no allocation).
   if recv.kind == ex_name {
     name = recv.ident
+    if recv.mod_name.size > 0 {
+      if _ = checker_self.resolver.get_named_in(recv.mod_name, name) {
+        return "${recv.mod_name}.${name}"
+      }
+      if _ = checker_self.alias_value_target_in(recv.mod_name, name, recv.loc) {
+        return "${recv.mod_name}.${name}"
+      }
+      return ""
+    }
     // Most receivers are values: a name no module declares as a type and
     // without a builtin type's capital is one, at the cost of one lookup.
     if listed = checker_self.type_list.get(name) {
@@ -1766,7 +1778,21 @@ pub fn (checker_self: Checker) receiver_clash(recv: Expr): String {
 pub fn (checker_self: Checker) fail_no_type_fn(loc: Location, recv: Expr, tn: String, callee: String) {
   segs: Array(String) = []
   ty_seen: Ty? = nil
-  if checker_self.ident_chain(recv, segs) {
+  if recv.kind == ex_name && recv.mod_name.size > 0 {
+    ty: Ty? = checker_self.resolver.get_named_in(recv.mod_name, recv.ident)
+    if ty.is_nil() {
+      ty = checker_self.alias_value_target_in(recv.mod_name, recv.ident, recv.loc)
+    }
+    ty_seen = ty
+    if t = ty {
+      for sig in checker_self.methods {
+        if sig.owner == t.name && sig.node.owner_mod == t.mod_name && sig.name == callee && !sig.node.type_method && checker_self.method_is_visible(sig.node, checker_self.current_module) {
+          checker_self.fail(loc, "${tn}.${callee} is an instance method; call it on a value")
+          return
+        }
+      }
+    }
+  } else if checker_self.ident_chain(recv, segs) {
     ty: Ty? = nil
     if segs.size == 1 {
       ty = checker_self.named_type_seen(segs[0])
@@ -2782,8 +2808,11 @@ pub fn (checker_self: Checker) prefer_array_literals(cands: Array(FuncSig), arg_
   for sig in cands {
     adopts = false
     for k, arg_ty in arg_tys {
-      if k < sig.params.size && arg_ty.lit_arr && sig.params[k].is_set() {
-        adopts = true
+      if k < sig.params.size && arg_ty.lit_arr {
+        pt = if sig.params[k].is_nilable() { ty_without_nil(sig.params[k]) } else { sig.params[k] }
+        if pt.is_set() {
+          adopts = true
+        }
       }
     }
     if !adopts {

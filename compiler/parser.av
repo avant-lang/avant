@@ -3114,10 +3114,12 @@ pub class Parser {
       blabel.tname = self.parse_type_name()
       return blabel
     }
-    if self.current().kind == tk_ident && self.label_is_type() {
+    ck = self.current().kind
+    if (ck == tk_ident && self.label_is_type()) || ck == tk_l_paren || ck == tk_fn || ck == tk_pound {
       // A union member's type without a binding: a capital first
-      // letter means a type, as in `case Json`; `case Tok.eof` stays a
-      // member label.
+      // letter means a type, as in `case Json`, while tuple `(A, B)`,
+      // function `fn(...)`, and spliced `#(...)` types are unambiguous;
+      // `case Tok.eof` stays a member label.
       tloc = self.current().loc
       tlabel = CaseLabel.new(lb_type, tloc)
       tlabel.tname = self.parse_type_name()
@@ -3295,7 +3297,7 @@ pub class Parser {
     if k == tk_ident {
       return i + 1 < self.tokens.size && self.tokens[i + 1].kind == tk_comma
     }
-    k != tk_fn && k != tk_pound
+    k != tk_fn && k != tk_pound && k != tk_l_paren
   }
 
   pub fn parse_misplaced_literal(tok: Token, qual: String): Expr {
@@ -4583,8 +4585,14 @@ pub class Parser {
     if brace < 0 {
       return false
     }
-    if !self.allow_struct_lit && brace == self.index + 3 {
-      return false
+    if !self.allow_struct_lit {
+      i = self.skip_nl_at(self.index + 1)
+      if i < self.tokens.size && self.tokens[i].kind == tk_ident {
+        j = self.skip_nl_at(i + 1)
+        if j < self.tokens.size && self.tokens[j].kind == tk_r_paren && j + 1 == brace {
+          return false
+        }
+      }
     }
     true
   }

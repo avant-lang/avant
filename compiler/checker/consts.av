@@ -294,17 +294,16 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
           }
         }
         if root.kind == ex_name {
-          if got2 = checker_self.lookup(root.ident) {
+          if checker_self.root_is_value(root.ident) {
             return nil
           }
-          if ft2 = checker_self.implicit_field(root.ident) {
-            return nil
-          }
-          if st2 = checker_self.bare_receiver(), checker_self.receiver_method_fits(st2, root.ident, 0) {
-            return nil
-          }
-          if checker_self.has_const_in_scope(root.ident) {
-            return nil
+        }
+        if !mod.contains(".") && checker_self.last_names.has(mod) {
+          if mod == checker_self.current_module || checker_self.known_mods.get(mod).is_nil() {
+            full = checker_self.last_name_module(mod, checker_self.current_module, root.loc)
+            if full.size > 0 {
+              return checker_self.find_qualified_const(full, e.ident, checker_self.current_module)
+            }
           }
         }
         if k = checker_self.known_mods.get(mod) {

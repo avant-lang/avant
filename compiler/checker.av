@@ -109,6 +109,8 @@ pub class ExprCtx {
   pub switch_stmt: Bool = false
   pub switch_tail: Bool = false
   pub switch_pre: Ty? = nil
+  pub pre_expr: Expr? = nil
+  pub pre_ty: Ty? = nil
   pub infer_note: String = ""
   pub match_recv: Ty? = nil
   pub lit_arg: Bool = false
@@ -2598,7 +2600,7 @@ pub class Checker {
               stmt.expr = call
               stmt.target = nil
               stmt.value = nil
-              check_expr(call)
+              check_method_call_checked(call, arr, container, false, t_int())
               return
             }
             if user_op(container, "[]") {
@@ -2784,7 +2786,9 @@ pub class Checker {
         stmt.op = tk_eq
         stmt.target = orig
         stmt.value = opx
+        self.set_pre_checked(target, place)
         check_assign_stmt(stmt)
+        self.clear_pre_checked()
         return
       }
       if (target.kind == ex_field && target.method_call) || target.kind == ex_call {
@@ -2881,9 +2885,33 @@ pub class Checker {
     check_expr_flag(expr, true, want)
   }
 
+  pub fn set_pre_checked(expr: Expr, ty: Ty) {
+    self.ctx.pre_expr = expr
+    self.ctx.pre_ty = ty
+  }
+
+  pub fn clear_pre_checked {
+    self.ctx.pre_expr = nil
+    self.ctx.pre_ty = nil
+  }
+
+  fn same_pre_expr(a: Expr, b: Expr): Bool {
+    a.kind == b.kind && a.loc.line() == b.loc.line() && a.loc.column() == b.loc.column() && a.loc.path == b.loc.path && a.callee == b.callee && a.ident == b.ident
+  }
+
   pub fn check_expr_flag(expr: Expr, has_want: Bool, want: Ty): Ty {
     if self.has_err() {
       return t_int()
+    }
+    if pe = self.ctx.pre_expr, pt = self.ctx.pre_ty, same_pre_expr(pe, expr) {
+      self.ctx.pre_expr = nil
+      self.ctx.pre_ty = nil
+      if has_want && !type.ty_has_var(want) && !ty_assignable(pt, want) && !fn_compatible(pt, want) {
+        fail(expr.loc, "expected ${show_beside(want, pt)}, got ${show_beside(pt, want)}")
+        self.weak_at = self.errors.pushes
+      }
+      expr.ty = pt
+      return pt
     }
     mark = self.err_count()
     kind = check_expr_core(expr, has_want, want)
@@ -3617,7 +3645,10 @@ pub class Checker {
         expr.receiver = nil
         expr.callee = "__avant_to_s_base"
         expr.args = parts
-        return check_call(expr, false, t_int())
+        self.set_pre_checked(recv, object)
+        res = check_call(expr, false, t_int())
+        self.clear_pre_checked()
+        return res
       }
     }
     // One text for every scalar.
@@ -3849,7 +3880,7 @@ pub class Checker {
       }
       if object.is_enum() || object.is_adt() {
         // `t.to_i`, `t.name` and the enum's methods, as calls.
-        return paren_call_of(expr)
+        return paren_call_of(expr, object)
       }
       if object.is_float() {
         return check_float_field(expr)
@@ -4041,10 +4072,10 @@ pub class Checker {
         return field_as_call(expr, object)
       }
       if expr.ident == "to_s" && text_to_s(object) {
-        return paren_call_of(expr)
+        return paren_call_of(expr, object)
       }
       if object.is_bool() && owner_has_method("Bool", expr.ident) {
-        return paren_call_of(expr)
+        return paren_call_of(expr, object)
       }
       if object.is_agg() {
         if field_ty = object.field_named(expr.ident) {
@@ -4083,7 +4114,7 @@ pub class Checker {
           none: Ty? = nil
           if sig = match_method(object.name, expr.ident, arg_tys, none, expr.loc, object.name, object.mod_name, no_int_literals()) {
             if sig.node.params.size > 0 {
-              return paren_call_of(expr)
+              return paren_call_of(expr, object)
             }
             expr.method_call = true
             expr.resolved = sig.node.emit_name
@@ -4216,7 +4247,7 @@ pub class Checker {
       none: Ty? = nil
       if sig = match_method(owner, expr.ident, arg_tys, none, expr.loc, object.show_bare(), "", no_int_literals()) {
         if sig.node.params.size > 0 {
-          return paren_call_of(expr)
+          return paren_call_of(expr, object)
         }
         expr.method_call = true
         expr.resolved = sig.node.emit_name
@@ -4283,13 +4314,13 @@ pub class Checker {
   // spliced and checked, and every later walk sees them, as for the form
   // with parentheses (before, the member was lowered as a call without
   // its arguments, and the MIR verifier stopped the build).
-  pub fn paren_call_of(expr: Expr): Ty {
+  pub fn paren_call_of(expr: Expr, object: Ty): Ty {
     if recv = expr.object {
       expr.kind = ex_call
       expr.callee = expr.ident
       expr.receiver = recv
       expr.object = nil
-      return check_method_call(expr, recv, false, t_int())
+      return check_method_call_checked(expr, recv, object, false, t_int())
     }
     t_int()
   }
@@ -4420,7 +4451,7 @@ pub class Checker {
       none: Ty? = nil
       if sig = match_method(owner, expr.ident, arg_tys, none, expr.loc, object.show(), object.mod_name, no_int_literals()) {
         if sig.node.params.size > 0 {
-          return paren_call_of(expr)
+          return paren_call_of(expr, object)
         }
         expr.method_call = true
         expr.resolved = sig.node.emit_name
@@ -4549,7 +4580,7 @@ pub class Checker {
     if (container.is_agg() || container.is_adt() || container.is_enum()) && user_op(container, "[]") {
       // `c[i]` is the call `c.[](i)`.
       rewrite_op_call(expr, arr, "[]", index_args(expr))
-      return check_expr_core(expr, false, t_int())
+      return check_method_call_checked(expr, arr, container, false, t_int())
     }
     if expr.elems.size > 0 {
       fail(expr.elems[0].loc, "${container.show()} takes one index; several (g[x, y]) are for a type that defines fn [] with as many parameters")
@@ -4944,7 +4975,7 @@ pub class Checker {
       call.callee = "values"
       call.receiver = v
       pre.value = call
-      arr = check_expr(call)
+      arr = check_method_call_checked(call, v, st, false, t_int())
       t.ty = arr
       bind(t.ident, arr)
     }
@@ -6175,7 +6206,7 @@ pub class Checker {
           // `-x` is the call `x.-()`, the method `-` without parameters.
           no_args: Array(Expr) = []
           rewrite_op_call(expr, inner, "-", no_args)
-          return check_expr_core(expr, false, t_int())
+          return check_method_call_checked(expr, inner, got, false, t_int())
         }
         fail(expr.loc, "unary minus expects Int or Float64")
         return t_int()
@@ -7089,6 +7120,63 @@ pub class Checker {
     want
   }
 
+  // Widen a previously checked non-empty array literal to `want` without
+  // re-checking already-checked element expressions.
+  pub fn adopt_array_literal(expr: Expr, want: Ty): Ty {
+    if elem = want.inner {
+      for el in expr.elems {
+        got = t_int()
+        if t = el.ty {
+          got = t
+        }
+        if !ty_assignable(got, elem) {
+          got = fit_call_arg(el, got, elem)
+        }
+        if !ty_assignable(got, elem) {
+          fail(el.loc, "array element is ${got.show()}, expected ${elem.show()}")
+        }
+      }
+    }
+    expr.ty = want
+    want
+  }
+
+  // Widen a previously checked non-empty hash literal to `want` without
+  // re-checking already-checked key or value expressions.
+  pub fn adopt_hash_literal(expr: Expr, want: Ty): Ty {
+    if wk = want.key, wv = want.val {
+      key_fns(wk, expr.loc)
+      i = 0
+      while i + 1 < expr.elems.size {
+        ke = expr.elems[i]
+        gk = t_int()
+        if t = ke.ty {
+          gk = t
+        }
+        if !ty_assignable(gk, wk) {
+          gk = fit_call_arg(ke, gk, wk)
+        }
+        if !ty_assignable(gk, wk) {
+          fail(ke.loc, "hash literal key is ${gk.show()}, expected ${wk.show()}")
+        }
+        ve = expr.elems[i + 1]
+        gv = t_int()
+        if t = ve.ty {
+          gv = t
+        }
+        if !ty_assignable(gv, wv) {
+          gv = fit_call_arg(ve, gv, wv)
+        }
+        if !ty_assignable(gv, wv) {
+          fail(ve.loc, "hash literal value is ${gv.show()}, expected ${wv.show()}")
+        }
+        i += 2
+      }
+    }
+    expr.ty = want
+    want
+  }
+
   pub fn fit_call_arg(expr: Expr, got: Ty, want: Ty): Ty {
     if expr.kind == ex_enum_lit {
       return check_expr_as(expr, want)
@@ -7099,7 +7187,7 @@ pub class Checker {
         return adopt_set_literal(expr, wt)
       }
       if wt.is_array() && !ty_assignable(got, want) && lit_set_fits(got, want) {
-        return check_expr_as(expr, wt)
+        return adopt_array_literal(expr, wt)
       }
       if t = expr.ty {
         return t
@@ -7141,7 +7229,7 @@ pub class Checker {
       if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
         if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
           if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
-            return check_expr_as(expr, wt)
+            return adopt_hash_literal(expr, wt)
           }
         }
       }
@@ -7151,7 +7239,7 @@ pub class Checker {
       if wt.is_array() && !type.ty_has_var(wt) {
         if ge = got.inner, we = wt.inner {
           if ty_assignable(ge, we) {
-            return check_expr_as(expr, wt)
+            return adopt_array_literal(expr, wt)
           }
         }
       }
@@ -7214,11 +7302,11 @@ pub class Checker {
 
   pub fn check_constructor(expr: Expr, recv: Expr, has_want: Bool, want: Ty, pinned: Bool): Ty {
     recv = flatten_type_chain(recv)
-    if recv.kind == ex_name && recv.ident == "Hasher" && recv.mod_name.size == 0 && !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
+    if recv.kind == ex_name && recv.ident == "Hasher" && recv.mod_name.size == 0 && (pinned || (!root_is_value(recv.ident) && self.const_named(recv).is_nil())) {
       fail(expr.loc, hasher_made_text())
       return t_int()
     }
-    if recv.kind == ex_name && recv.ident == "Buf" && recv.type_args.size == 0 && recv.mod_name.size == 0 && !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
+    if recv.kind == ex_name && recv.ident == "Buf" && recv.type_args.size == 0 && recv.mod_name.size == 0 && (pinned || (!root_is_value(recv.ident) && self.const_named(recv).is_nil())) {
       // `Buf.new`, `Buf.new(cap)` and `Buf.new(n, byte)`: the builtin
       // #buf_new, a name no program can write.
       expr.callee = "#buf_new"
@@ -7470,6 +7558,7 @@ pub class Checker {
                   narrowed.push(csig)
                 }
               }
+              narrowed = self.prefer_array_literals(narrowed, pre_tys)
               if narrowed.size == 1 {
                 init_sig = narrowed[0]
               }
@@ -8132,13 +8221,13 @@ pub class Checker {
         return cb_ty.ty_args[0]
       }
     }
-    if recv.kind == ex_name && recv.type_args.size == 0 && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
-      if !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
+    if recv.kind == ex_name && recv.type_args.size == 0 && recv.mod_name.size == 0 && (recv.ident == "String" || recv.ident == "Bytes") && expr.callee == "from_c" {
+      if recv_pinned || (!root_is_value(recv.ident) && self.const_named(recv).is_nil()) {
         return check_from_c(expr, recv.ident)
       }
     }
-    if recv.kind == ex_name && recv.type_args.size == 0 && recv.ident == "Float64" && expr.callee == "from_bits" {
-      if !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
+    if recv.kind == ex_name && recv.type_args.size == 0 && recv.mod_name.size == 0 && recv.ident == "Float64" && expr.callee == "from_bits" {
+      if recv_pinned || (!root_is_value(recv.ident) && self.const_named(recv).is_nil()) {
         // `Float64.from_bits(u)`: the float whose 64 bits are u.
         if expr.args.size != 1 {
           fail(expr.loc, "Float64.from_bits takes one UInt64")
@@ -8151,7 +8240,7 @@ pub class Checker {
         return t_float()
       }
     }
-    if recv.kind == ex_name && recv.type_args.size == 0 && !root_is_value(recv.ident) && self.const_named(recv).is_nil() {
+    if recv.kind == ex_name && recv.type_args.size == 0 && recv.mod_name.size == 0 && (recv_pinned || (!root_is_value(recv.ident) && self.const_named(recv).is_nil())) {
       if recv.ident == "String" {
         if expr.callee == "from_utf8" {
           if expr.args.size != 1 {
@@ -8207,6 +8296,30 @@ pub class Checker {
         scan_earlier_call_args(expr)
       }
     }
+    got
+  }
+
+  pub fn check_method_call_checked(expr: Expr, recv: Expr, object: Ty, has_want: Bool, want: Ty): Ty {
+    mark = err_count()
+    self.register_spawn_pending_expr(recv, "")
+    pending_before = self.pending_adds
+    got = check_method_call_body(expr, recv, object, "", mark, has_want, want)
+    if !self.has_err() {
+      for a in expr.args {
+        self.register_spawn_pending_expr(a, "")
+      }
+    }
+    if !self.has_err() && self.pending_adds > pending_before {
+      self.check_pending_expr_node(expr)
+      self.scan_pending_expr_mode(recv, false)
+      if expr.resolved.size == 0 {
+        scan_earlier_call_args(expr)
+      }
+    }
+    if !self.has_err() && self.pending_arrays.size > 0 {
+      check_pending_expr_node(expr)
+    }
+    expr.ty = got
     got
   }
 
