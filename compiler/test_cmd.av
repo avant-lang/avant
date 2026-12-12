@@ -19,6 +19,7 @@ pub class FileRun {
   compiled: Bool = false
   exclusive: Bool = false
   reported: Bool = false
+  pub ran: Bool = false
   map: String = ""
   frags: Array(String) = []
   pending: Int = 0
@@ -624,6 +625,7 @@ fn emit_file(host: TestHost, f: FileRun) {
     return
   }
   f.reported = true
+  f.ran = true
   if f.output.size > 0 {
     text = f.output
     if text[text.size - 1] == 10 {
@@ -1104,52 +1106,112 @@ fn cdata_text(text: String): String {
   b.to_s()
 }
 
+// Index of the closing `>` of an XML opening tag starting at `at`, or
+// text.size if unclosed, respecting double-quoted attribute values.
+fn xml_tag_end(text: String, at: Int): Int {
+  j = at
+  in_quote = false
+  while j < text.size {
+    c = text[j]
+    if c == 34 {
+      in_quote = !in_quote
+    } else if c == 62 && !in_quote {
+      return j
+    }
+    j += 1
+  }
+  text.size
+}
+
+// Index of the next `<testsuite` opening tag at or after `from`, skipping
+// `<![CDATA[...]]>` sections (or -1 if none).
+fn next_testsuite_at(text: String, from: Int): Int {
+  pos = from
+  while pos < text.size {
+    at = text.index_of("<testsuite", pos) ?? -1
+    if at < 0 {
+      return -1
+    }
+    cdata = text.index_of("<![CDATA[", pos) ?? -1
+    if cdata >= 0 && cdata < at {
+      cend = text.index_of("]]>", cdata + 9) ?? -1
+      if cend < 0 {
+        return -1
+      }
+      pos = cend + 3
+      continue
+    }
+    next_i = at + 10
+    if next_i < text.size {
+      nc = text[next_i]
+      if nc == 32 || nc == 9 || nc == 10 || nc == 13 || nc == 62 || nc == 47 {
+        return at
+      }
+    }
+    pos = next_i
+  }
+  -1
+}
+
 fn attr_sum(text: String, key: String): Int {
   total = 0
-  from = 0
-  while at = text.index_of(key, from) {
-    j = at + key.size
-    n = 0
-    while j < text.size && text[j] >= 48 && text[j] <= 57 {
-      n = n * 10 + (text[j] - 48)
-      j += 1
+  pos = 0
+  spaced = " ${key}"
+  while true {
+    at = next_testsuite_at(text, pos)
+    if at < 0 {
+      break
     }
-    total += n
-    from = j
+    end = xml_tag_end(text, at)
+    tag = text[at..end]
+    if k = tag.index_of(spaced, 0) {
+      j = k + spaced.size
+      n = 0
+      while j < tag.size && tag[j] >= 48 && tag[j] <= 57 {
+        n = n * 10 + (tag[j] - 48)
+        j += 1
+      }
+      total += n
+    }
+    pos = end + 1
   }
   total
 }
 
 fn suite_time_ms(text: String): Int {
   total = 0
-  from = 0
-  while at = text.index_of("<testsuite", from) {
-    t = text.index_of("time=\"", at) ?? -1
-    if t < 0 {
-      return total
+  pos = 0
+  while true {
+    at = next_testsuite_at(text, pos)
+    if at < 0 {
+      break
     }
-    j = t + 6
-    whole = 0
-    while j < text.size && text[j] >= 48 && text[j] <= 57 {
-      whole = whole * 10 + (text[j] - 48)
-      j += 1
-    }
-    frac = 0
-    digits = 0
-    if j < text.size && text[j] == 46 {
-      j += 1
-      while j < text.size && text[j] >= 48 && text[j] <= 57 && digits < 3 {
-        frac = frac * 10 + (text[j] - 48)
-        digits += 1
+    end = xml_tag_end(text, at)
+    tag = text[at..end]
+    if t = tag.index_of(" time=\"", 0) {
+      j = t + 7
+      whole = 0
+      while j < tag.size && tag[j] >= 48 && tag[j] <= 57 {
+        whole = whole * 10 + (tag[j] - 48)
         j += 1
       }
+      frac = 0
+      digits = 0
+      if j < tag.size && tag[j] == 46 {
+        j += 1
+        while j < tag.size && tag[j] >= 48 && tag[j] <= 57 && digits < 3 {
+          frac = frac * 10 + (tag[j] - 48)
+          digits += 1
+          j += 1
+        }
+      }
+      while digits < 3 {
+        frac *= 10
+        digits += 1
+      }
+      total = total + whole * 1000 + frac
     }
-    while digits < 3 {
-      frac *= 10
-      digits += 1
-    }
-    total = total + whole * 1000 + frac
-    from = j
+    pos = end + 1
   }
   total
 }
@@ -1259,6 +1321,9 @@ fn write_junit(path: String, files: Array(FileRun)) {
       rm_file(frag)
     }
     fragtext = frag_buf.to_s()
+    if !f.ran && f.ok && fragtext.size == 0 {
+      continue
+    }
     frag_bad = 0
     if fragtext.size > 0 {
       if f.procs > 0 {
@@ -1305,7 +1370,10 @@ fn write_junit(path: String, files: Array(FileRun)) {
   // The level every test program was compiled at (the machine's highest):
   // a report says which code it tested (no double hyphen: XML comments
   // cannot hold one).
-  cpu_safe = test_cpu().replace("--", "-").replace(">", "")
+  cpu_safe = test_cpu().replace(">", "")
+  while cpu_safe.contains("--") {
+    cpu_safe = cpu_safe.replace("--", "-")
+  }
   b.push_str("  <!-- avant test: the test programs compiled for cpu=${cpu_safe} -->\n")
   b.push_str(body.to_s())
   if fb_tests > 0 {
@@ -1746,7 +1814,7 @@ pub fn driver_test(args: Array(String)) {
     argv0 = args0[0]
   }
   if mutate {
-    rc_mut = run_mutate_suite(argv0, run_order, cwd, mutate_filter, mutate_limit, mutate_timeout, mutate_min)
+    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, mutate_filter, mutate_limit, mutate_timeout, mutate_min)
     diag_exit(rc_mut)
   }
   host = TestHost.new(argv0, jobs)
@@ -1836,22 +1904,31 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
   survived_lines: Array(String) = []
   baseline_failed = false
 
+  // Isolate child compiles and test runs from inherited test-runner env vars.
+  process.env_unset("AVANT_TEST_ONLY")
+  process.env_unset("AVANT_TEST_LIST")
+  process.env_unset("AVANT_TEST_NAMES")
+  process.env_unset("AVANT_TEST_FILTER")
+  process.env_unset("AVANT_TEST_MATCHES")
+  process.env_unset("AVANT_TEST_RESULTS")
+  process.env_unset("AVANT_JUNIT_FRAGMENT")
+  process.env_unset("AVANT_MUTANT_ID")
+  process.env_set("AVANT_COMPILER", compiler)
+
   for fr in files {
     map_path = "${fr.bin}.mutants.tsv"
-    cargs: Array(String) = [
-      "AVANT_MUTATE_MAP=${map_path}",
-      "AVANT_MUTATE_FILTER=${filter}",
-      compiler,
-      "compile",
-      fr.abs,
-      fr.bin,
-      "--debug",
-    ]
-    comp = process.output("/usr/bin/env", cargs) else e {
+    process.env_unset("AVANT_MUTANT_ID")
+    process.env_set("AVANT_MUTATE_MAP", map_path)
+    process.env_set("AVANT_MUTATE_FILTER", filter)
+    comp = process.output(compiler, ["compile", fr.abs, fr.bin, "--debug"]) else e {
+      process.env_unset("AVANT_MUTATE_MAP")
+      process.env_unset("AVANT_MUTATE_FILTER")
       diag_puts("FAIL ${fr.rel}: mutate compile failed: ${e.message()}")
       baseline_failed = true
       continue
     }
+    process.env_unset("AVANT_MUTATE_MAP")
+    process.env_unset("AVANT_MUTATE_FILTER")
     if comp.status != 0 {
       diag_puts("FAIL ${fr.rel}: mutate compile exited with status ${comp.status}")
       if comp.stderr.size > 0 {
@@ -1861,7 +1938,8 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
       continue
     }
     // Baseline run with AVANT_MUTANT_ID=0 must pass before testing mutants.
-    base = process.output("/usr/bin/env", ["AVANT_MUTANT_ID=0", "AVANT_COMPILER=${compiler}", "timeout", "${timeout_s}", fr.bin]) else e {
+    process.env_set("AVANT_MUTANT_ID", "0")
+    base = process.output("timeout", ["${timeout_s}", fr.bin]) else e {
       diag_puts("FAIL ${fr.rel}: baseline run failed: ${e.message()}")
       baseline_failed = true
       continue
@@ -1893,7 +1971,8 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
       mdesc = cols[5]
       f_total += 1
       total_mutants += 1
-      res = process.output("/usr/bin/env", ["AVANT_MUTANT_ID=${mid}", "AVANT_COMPILER=${compiler}", "timeout", "${timeout_s}", fr.bin]) else _ {
+      process.env_set("AVANT_MUTANT_ID", mid)
+      res = process.output("timeout", ["${timeout_s}", fr.bin]) else _ {
         f_killed += 1
         total_killed += 1
         continue

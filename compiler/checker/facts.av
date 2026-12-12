@@ -3245,6 +3245,9 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
     }
     recv = if k == ex_field { e.object } else { e.receiver }
     if r = recv, rt = r.ty {
+      if (k == ex_call && (bname == "with" || bname == "try_with") && checker_self.is_mutex_ty(rt)) || (bname == "join" && rt.is_join()) {
+        return true
+      }
       if rt.is_hash() || rt.is_set() || (rt.is_array() && !plain_array_method(bname)) {
         if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
           return true
@@ -3270,6 +3273,9 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
           return true
         }
         if (e.callee == "sort_by" && e.block.is_nil() && e.args.size == 0) || e.callee == "shuffle" || e.callee == "shuffled" {
+          return true
+        }
+        if e.callee == "with" || e.callee == "try_with" || e.callee == "join" {
           return true
         }
         if e.block.is_nil() && opaque_takes_block_builtin(e.callee) && e.args.size > 0 {
@@ -3388,6 +3394,11 @@ pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: 
         }
       }
     } else if k == ex_field {
+      if e.ident == "join" {
+        if _ = e.object {
+          return true
+        }
+      }
       if is_implicit_hook_builtin(e.ident) && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
         return true
       }
@@ -3601,6 +3612,9 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
     if r = recv {
       if rt = r.ty {
         if e.resolved.size == 0 {
+          if (k == ex_call && (name == "with" || name == "try_with") && checker_self.is_mutex_ty(rt)) || (name == "join" && rt.is_join()) {
+            return true
+          }
           if rt.is_array() {
             if array_verb_has(name, av_shrinks) {
               return checker_self.expr_root_name(r) == c || rt.same_as(cty)

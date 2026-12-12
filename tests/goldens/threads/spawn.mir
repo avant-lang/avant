@@ -35,9 +35,10 @@ const str.5 = "three"
 const str.6 = "rec-name"
 const str.7 = "t"
 const str.8 = "holder"
-const str.9 = "the task trapped: "
-const str.10 = " at "
-const str.11 = "held"
+const str.9 = "spawn.av:111:5"
+const str.10 = "the task trapped: "
+const str.11 = " at "
+const str.12 = "held"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -61,6 +62,8 @@ extern avant_alloc(u64, u32) -> ref collects alloc
 extern avant_array_freeze(ref, i32) -> void never
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
 extern avant_array_thaw(ref, i32, u64) -> void never
+extern avant_array_walk_begin(ptr, ref str) -> void never
+extern avant_array_walk_end(ptr) -> void never
 extern avant_array_zero_range(ref, i64, i64, u64) -> void never
 extern avant_exit(i32) -> void never noreturn
 extern avant_gc_poll() -> void collects
@@ -440,47 +443,50 @@ fn main(_1: i32, _2: ptr) -> i32 frame extern @spawn.av:64:1 {
   let _153: i64
   let _154 (sum): i64
   let _155: ref %Array(JoinHandle(Int)) slot
-  let _156: i32
-  let _157: i32
-  let _158: bool
-  let _159: ref %elems(JoinHandle(Int))
-  let _160: ref
-  let _161 (h): ref
-  let _162: ref slot
-  let _163: ref str
-  let _164: %(Int|task.TaskError)
-  let _165: bool
-  let _166: ref %task_handle(Int)
-  let _167: i64
-  let _168: %(Int|task.TaskError)
-  let _169: ref str
-  let _170: ref %task.TaskError
-  let _171: %(Int|task.TaskError)
-  let _172: i64
-  let _173: i32
-  let _174: bool
-  let _175: i64
-  let _176: i64
-  let _177: ref
-  let _178: ref slot
-  let _179: ref str
-  let _180: %(Int|task.TaskError)
-  let _181: bool
-  let _182: ref %task_handle(Int)
-  let _183: i64
-  let _184: %(Int|task.TaskError)
-  let _185: ref str
-  let _186: ref %task.TaskError
+  let _156: ref %Array(JoinHandle(Int)) slot
+  let _157: ptr ref %Array(JoinHandle(Int))
+  let _158: i32
+  let _159: i32
+  let _160: bool
+  let _161: ref %elems(JoinHandle(Int))
+  let _162: ref
+  let _163 (h): ref
+  let _164: ref slot
+  let _165: ref str
+  let _166: %(Int|task.TaskError)
+  let _167: bool
+  let _168: ref %task_handle(Int)
+  let _169: i64
+  let _170: %(Int|task.TaskError)
+  let _171: ref str
+  let _172: ref %task.TaskError
+  let _173: %(Int|task.TaskError)
+  let _174: i64
+  let _175: i32
+  let _176: bool
+  let _177: i64
+  let _178: i64
+  let _179: ptr ref %Array(JoinHandle(Int))
+  let _180: ref
+  let _181: ref slot
+  let _182: ref str
+  let _183: %(Int|task.TaskError)
+  let _184: bool
+  let _185: ref %task_handle(Int)
+  let _186: i64
   let _187: %(Int|task.TaskError)
-  let _188: i64
-  let _189: i32
-  let _190: bool
+  let _188: ref str
+  let _189: ref %task.TaskError
+  let _190: %(Int|task.TaskError)
   let _191: i64
-  let _192: ref str
-  let _193: i32
+  let _192: i32
+  let _193: bool
   let _194: i64
-  let _195: ref %elems(String)
-  let _196: ref str
+  let _195: ref str
+  let _196: i32
+  let _197: i64
+  let _198: ref %elems(String)
+  let _199: ref str
 
 bb0:
   _3 = zero   @64:1
@@ -525,10 +531,11 @@ bb0:
   _125 = zero   @64:1
   _140 = zero   @64:1
   _155 = zero   @64:1
-  _162 = zero   @64:1
-  _178 = zero   @64:1
+  _156 = zero   @64:1
+  _164 = zero   @64:1
+  _181 = zero   @64:1
   gc.enter   @64:1
-  gc.roots _2, _3, _4, _5, _7, _8, _10, _13, _14, _15, _17, _19, _20, _24, _25, _27, _28, _31, _32, _35, _37, _40, _41, _43, _47, _48, _50, _52, _56, _59, _60, _61, _65, _66, _67, _68, _69, _83, _97, _111, _125, _140, _155, _162, _178   @64:1
+  gc.roots _2, _3, _4, _5, _7, _8, _10, _13, _14, _15, _17, _19, _20, _24, _25, _27, _28, _31, _32, _35, _37, _40, _41, _43, _47, _48, _50, _52, _56, _59, _60, _61, _65, _66, _67, _68, _69, _83, _97, _111, _125, _140, _155, _156, _164, _181   @64:1
   call __avant_type_maps() nocollect   @64:1
   call avant_io_init_argv(copy _1, copy _2) collects   @64:1
   _2 = zero   @64:1
@@ -921,113 +928,119 @@ bb43:
   _154 = const i64 0   @110:7
   _155 = copy _50   @111:3
   _50 = zero   @111:3
-  _156 = const i32 0   @111:5
+  _156 = copy _155   @111:5
+  _157 = addr.raw _156   @111:5
+  call avant_array_walk_begin(copy _157, const str.9) nocollect   @111:5
+  _158 = const i32 0   @111:5
   goto bb44   @111:5
 
 bb44:
   call avant_gc_poll() collects   @111:5
-  _157 = copy (*_155).1   @111:5
-  _158 = lt copy _156, copy _157   @111:5
-  branch copy _158, bb45, bb47   @111:5
+  _159 = copy (*_155).1   @111:5
+  _160 = lt copy _158, copy _159   @111:5
+  branch copy _160, bb45, bb47   @111:5
 
 bb45:
-  _159 = copy (*_155).0   @111:5
-  _160 = copy (*_159)[copy _156]   @111:5
-  _161 = copy _160   @111:11
-  _162 = copy _161   @111:31
-  call avant_join(copy _162) collects   @111:31
-  _163 = call avant_join_what(copy _162) nocollect   @111:31
-  _165 = eq copy _163, const ref str null   @111:31
-  branch copy _165, bb48, bb49   @111:31
+  _161 = copy (*_155).0   @111:5
+  _162 = copy (*_161)[copy _158]   @111:5
+  _163 = copy _162   @111:11
+  _164 = copy _163   @111:31
+  call avant_join(copy _164) collects   @111:31
+  _165 = call avant_join_what(copy _164) nocollect   @111:31
+  _167 = eq copy _165, const ref str null   @111:31
+  branch copy _167, bb48, bb49   @111:31
 
 bb46:
-  _156 = add copy _156, const i32 1   @111:5
+  _158 = add copy _158, const i32 1   @111:5
   goto bb44   @111:5
 
 bb47:
-  _155 = zero   @112:3
+  _155 = zero   @111:5
+  _179 = addr.raw _156   @111:5
+  call avant_array_walk_end(copy _179) nocollect   @111:5
+  _156 = zero   @111:5
   call avant_puts_i64(copy _154) nocollect   @112:3
-  _177 = copy (*_68).0   @113:14
-  _178 = copy _177   @113:16
-  call avant_join(copy _178) collects   @113:16
-  _179 = call avant_join_what(copy _178) nocollect   @113:16
-  _181 = eq copy _179, const ref str null   @113:16
-  branch copy _181, bb54, bb55   @113:16
+  _180 = copy (*_68).0   @113:14
+  _181 = copy _180   @113:16
+  call avant_join(copy _181) collects   @113:16
+  _182 = call avant_join_what(copy _181) nocollect   @113:16
+  _184 = eq copy _182, const ref str null   @113:16
+  branch copy _184, bb54, bb55   @113:16
 
 bb48:
-  _166 = cast copy _162 to ref %task_handle(Int)   @111:31
-  _162 = zero   @111:31
-  _167 = copy (*_166).3   @111:31
-  _168 = union %(Int|task.TaskError) tag 0 (copy _167)   @111:31
-  _164 = copy _168   @111:31
+  _168 = cast copy _164 to ref %task_handle(Int)   @111:31
+  _164 = zero   @111:31
+  _169 = copy (*_168).3   @111:31
+  _170 = union %(Int|task.TaskError) tag 0 (copy _169)   @111:31
+  _166 = copy _170   @111:31
   goto bb50   @111:31
 
 bb49:
-  _169 = call avant_join_site(copy _162) nocollect   @111:31
-  _162 = zero   @111:31
-  _170 = call av.task/__avant_task_error(copy _163, copy _169) collects   @111:31
-  _171 = union %(Int|task.TaskError) tag 1 (copy _170)   @111:31
-  _164 = copy _171   @111:31
+  _171 = call avant_join_site(copy _164) nocollect   @111:31
+  _164 = zero   @111:31
+  _172 = call av.task/__avant_task_error(copy _165, copy _171) collects   @111:31
+  _173 = union %(Int|task.TaskError) tag 1 (copy _172)   @111:31
+  _166 = copy _173   @111:31
   goto bb50   @111:31
 
 bb50:
-  _173 = copy _164.0   @111:39
-  _174 = eq copy _173, const i32 1   @111:39
-  branch copy _174, bb51, bb52   @111:39
+  _175 = copy _166.0   @111:39
+  _176 = eq copy _175, const i32 1   @111:39
+  branch copy _176, bb51, bb52   @111:39
 
 bb51:
-  _172 = const i64 -1   @111:39
+  _174 = const i64 -1   @111:39
   goto bb53   @111:39
 
 bb52:
-  _175 = copy _164.1   @111:39
-  _172 = copy _175   @111:39
+  _177 = copy _166.1   @111:39
+  _174 = copy _177   @111:39
   goto bb53   @111:39
 
 bb53:
-  _176 = add.chk copy _154, copy _172   @111:27
-  _154 = copy _176   @111:21
+  _178 = add.chk copy _154, copy _174   @111:27
+  _154 = copy _178   @111:21
   goto bb46   @111:5
 
 bb54:
-  _182 = cast copy _178 to ref %task_handle(Int)   @113:16
-  _183 = copy (*_182).3   @113:16
-  _184 = union %(Int|task.TaskError) tag 0 (copy _183)   @113:16
-  _180 = copy _184   @113:16
+  _185 = cast copy _181 to ref %task_handle(Int)   @113:16
+  _186 = copy (*_185).3   @113:16
+  _187 = union %(Int|task.TaskError) tag 0 (copy _186)   @113:16
+  _183 = copy _187   @113:16
   goto bb56   @113:16
 
 bb55:
-  _185 = call avant_join_site(copy _178) nocollect   @113:16
-  _178 = zero   @113:16
-  _186 = call av.task/__avant_task_error(copy _179, copy _185) collects   @113:16
-  _187 = union %(Int|task.TaskError) tag 1 (copy _186)   @113:16
-  _180 = copy _187   @113:16
+  _188 = call avant_join_site(copy _181) nocollect   @113:16
+  _181 = zero   @113:16
+  _189 = call av.task/__avant_task_error(copy _182, copy _188) collects   @113:16
+  _190 = union %(Int|task.TaskError) tag 1 (copy _189)   @113:16
+  _183 = copy _190   @113:16
   goto bb56   @113:16
 
 bb56:
-  _189 = copy _180.0   @113:24
-  _190 = eq copy _189, const i32 1   @113:24
-  branch copy _190, bb57, bb58   @113:24
+  _192 = copy _183.0   @113:24
+  _193 = eq copy _192, const i32 1   @113:24
+  branch copy _193, bb57, bb58   @113:24
 
 bb57:
-  _188 = const i64 -1   @113:24
+  _191 = const i64 -1   @113:24
   goto bb59   @113:24
 
 bb58:
-  _191 = copy _180.1   @113:24
-  _188 = copy _191   @113:24
+  _194 = copy _183.1   @113:24
+  _191 = copy _194   @113:24
   goto bb59   @113:24
 
 bb59:
-  call avant_puts_i64(copy _188) nocollect   @113:3
-  _192 = copy (*_68).1   @114:14
-  call avant_puts_str(copy _192) nocollect   @114:3
-  _193 = copy (*_52).1   @115:12
-  _194 = cast copy _193 to i64   @115:12
-  check.bounds const i64 23, copy _194   @115:12
-  _195 = copy (*_52).0   @115:12
-  _196 = copy (*_195)[const i64 23]   @115:12
-  call avant_puts_str(copy _196) nocollect   @115:3
+  call avant_puts_i64(copy _191) nocollect   @113:3
+  _195 = copy (*_68).1   @114:14
+  call avant_puts_str(copy _195) nocollect   @114:3
+  _196 = copy (*_52).1   @115:12
+  _197 = cast copy _196 to i64   @115:12
+  check.bounds const i64 23, copy _197   @115:12
+  _198 = copy (*_52).0   @115:12
+  _199 = copy (*_198)[const i64 23]   @115:12
+  call avant_puts_str(copy _199) nocollect   @115:3
   _0 = const i32 0   @64:1
   call avant_exit(copy _0) nocollect   @64:1
   unreachable   @64:1
@@ -1651,7 +1664,7 @@ fn av.spawn/main#spawn8#body(_1: ref) -> i64 frame @spawn.av:102:23 {
   let _2: i64
 
 bb0:
-  _2 = call av.spawn/churn_sum(const str.11, const i64 500) collects   @102:31
+  _2 = call av.spawn/churn_sum(const str.12, const i64 500) collects   @102:31
   _0 = copy _2   @102:23
   return   @102:23
 }

@@ -32,15 +32,16 @@ const str.1 = "): the thread pool's size is from 1 to 1024"
 const str.2 = ") after the thread pool's size was fixed: it is fixed when the pool starts (the first spawn or .parallel) or when http.listen without loops: takes its loop count from it"
 const str.3 = "msg"
 const str.4 = ""
-const str.5 = "the mutex is poisoned: a task or an HTTP handler trapped while it held it, so its value may be half-changed"
-const str.6 = "sync.Semaphore permits must be >= 0"
-const str.7 = "sync.Semaphore permit counter overflow"
-const str.8 = "sync.WaitGroup counter overflow"
-const str.9 = "sync.WaitGroup negative counter"
-const str.10 = "the task trapped: "
-const str.11 = " at "
-const str.12 = "-"
-const str.13 = "worker"
+const str.5 = "channels.av:76:10"
+const str.6 = "the mutex is poisoned: a task or an HTTP handler trapped while it held it, so its value may be half-changed"
+const str.7 = "sync.Semaphore permits must be >= 0"
+const str.8 = "sync.Semaphore permit counter overflow"
+const str.9 = "sync.WaitGroup counter overflow"
+const str.10 = "sync.WaitGroup negative counter"
+const str.11 = "the task trapped: "
+const str.12 = " at "
+const str.13 = "-"
+const str.14 = "worker"
 
 typemap 1022 %Array(*) stride 0 bits [0x1]
 typemap 1021 %Buf stride 0 bits [0x1]
@@ -64,6 +65,8 @@ extern avant_alloc(u64, u32) -> ref collects alloc
 extern avant_array_copy(ref, u64, u32) -> ref collects
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
 extern avant_array_set_ptr(ref, i64, ref) -> void never
+extern avant_array_walk_begin(ptr, ref str) -> void never
+extern avant_array_walk_end(ptr) -> void never
 extern avant_chosen_threads() -> i64 collects
 extern avant_clock_ms() -> i64 never
 extern avant_exit(i32) -> void never noreturn
@@ -277,32 +280,32 @@ fn main(_1: i32, _2: ptr) -> i32 frame extern @channels.av:20:1 {
   let _103: bool
   let _104 (sum): i64
   let _105: ref %Array(JoinHandle(Int)) slot
-  let _106: i32
-  let _107: i32
-  let _108: bool
-  let _109: ref %elems(JoinHandle(Int))
-  let _110: ref
-  let _111 (w): ref
-  let _112: ref slot
-  let _113: ref str
-  let _114: %(Int|task.TaskError)
-  let _115: bool
-  let _116: ref %task_handle(Int)
-  let _117: i64
-  let _118: %(Int|task.TaskError)
-  let _119: ref str
-  let _120: ref %task.TaskError
-  let _121: %(Int|task.TaskError)
-  let _122: i64
-  let _123: i32
-  let _124: bool
-  let _125: i64
-  let _126: i64
-  let _127: ref %Array(String) slot
-  let _128: ref %Array(String) slot
-  let _129: i32
-  let _130: i32
-  let _131: i32
+  let _106: ref %Array(JoinHandle(Int)) slot
+  let _107: ptr ref %Array(JoinHandle(Int))
+  let _108: i32
+  let _109: i32
+  let _110: bool
+  let _111: ref %elems(JoinHandle(Int))
+  let _112: ref
+  let _113 (w): ref
+  let _114: ref slot
+  let _115: ref str
+  let _116: %(Int|task.TaskError)
+  let _117: bool
+  let _118: ref %task_handle(Int)
+  let _119: i64
+  let _120: %(Int|task.TaskError)
+  let _121: ref str
+  let _122: ref %task.TaskError
+  let _123: %(Int|task.TaskError)
+  let _124: i64
+  let _125: i32
+  let _126: bool
+  let _127: i64
+  let _128: i64
+  let _129: ptr ref %Array(JoinHandle(Int))
+  let _130: ref %Array(String) slot
+  let _131: ref %Array(String) slot
   let _132: i32
   let _133: i32
   let _134: i32
@@ -323,242 +326,245 @@ fn main(_1: i32, _2: ptr) -> i32 frame extern @channels.av:20:1 {
   let _149: i32
   let _150: i32
   let _151: i32
-  let _152: bool
-  let _153: ref str
-  let _154: ref str
-  let _155: ref str
+  let _152: i32
+  let _153: i32
+  let _154: i32
+  let _155: bool
   let _156: ref str
-  let _157: bool
-  let _158: ref %elems(String) slot
-  let _159: %carray(i32x72)
-  let _160: i64
-  let _161: i64
-  let _162: i64
-  let _163: bool
-  let _164: bool
-  let _165: bool
-  let _166: i32
-  let _167: ref %elems(String)
-  let _168: ref str
-  let _169: ref %elems(String)
-  let _170: ref str
-  let _171: bool
-  let _172 (a): ref str
-  let _173 (b): ref str
-  let _174: i64
-  let _175: i64
-  let _176: bool
-  let _177: bool
+  let _157: ref str
+  let _158: ref str
+  let _159: ref str
+  let _160: bool
+  let _161: ref %elems(String) slot
+  let _162: %carray(i32x72)
+  let _163: i64
+  let _164: i64
+  let _165: i64
+  let _166: bool
+  let _167: bool
+  let _168: bool
+  let _169: i32
+  let _170: ref %elems(String)
+  let _171: ref str
+  let _172: ref %elems(String)
+  let _173: ref str
+  let _174: bool
+  let _175 (a): ref str
+  let _176 (b): ref str
+  let _177: i64
   let _178: i64
-  let _179: i64
+  let _179: bool
   let _180: bool
-  let _181: bool
+  let _181: i64
   let _182: i64
-  let _183: i32
-  let _184: ptr u8
-  let _185: u8
-  let _186: i64
-  let _187: i64
-  let _188: i32
-  let _189: ptr u8
-  let _190: u8
-  let _191: i64
-  let _192: bool
-  let _193: bool
-  let _194: bool
-  let _195: i32
+  let _183: bool
+  let _184: bool
+  let _185: i64
+  let _186: i32
+  let _187: ptr u8
+  let _188: u8
+  let _189: i64
+  let _190: i64
+  let _191: i32
+  let _192: ptr u8
+  let _193: u8
+  let _194: i64
+  let _195: bool
   let _196: bool
   let _197: bool
   let _198: i32
-  let _199: ref %elems(String)
-  let _200: ref str
-  let _201: ref %elems(String)
-  let _202: ref str
-  let _203: bool
-  let _204: i64
-  let _205: i64
+  let _199: bool
+  let _200: bool
+  let _201: i32
+  let _202: ref %elems(String)
+  let _203: ref str
+  let _204: ref %elems(String)
+  let _205: ref str
   let _206: bool
-  let _207: bool
+  let _207: i64
   let _208: i64
-  let _209: i64
+  let _209: bool
   let _210: bool
-  let _211: bool
+  let _211: i64
   let _212: i64
-  let _213: i32
-  let _214: ptr u8
-  let _215: u8
-  let _216: i64
-  let _217: i64
-  let _218: i32
-  let _219: ptr u8
-  let _220: u8
-  let _221: i64
-  let _222: bool
-  let _223: bool
-  let _224: bool
+  let _213: bool
+  let _214: bool
+  let _215: i64
+  let _216: i32
+  let _217: ptr u8
+  let _218: u8
+  let _219: i64
+  let _220: i64
+  let _221: i32
+  let _222: ptr u8
+  let _223: u8
+  let _224: i64
   let _225: bool
-  let _226: ref %elems(String)
-  let _227: ref str
-  let _228: ref %elems(String)
-  let _229: ref str
-  let _230: ref %elems(String)
+  let _226: bool
+  let _227: bool
+  let _228: bool
+  let _229: ref %elems(String)
+  let _230: ref str
   let _231: ref %elems(String)
-  let _232: i32
-  let _233: bool
-  let _234: bool
-  let _235: ref %elems(String)
-  let _236: ref str
+  let _232: ref str
+  let _233: ref %elems(String)
+  let _234: ref %elems(String)
+  let _235: i32
+  let _236: bool
   let _237: bool
-  let _238: i32
-  let _239: ref %elems(String)
-  let _240: ref str
-  let _241: bool
-  let _242: i64
-  let _243: i64
+  let _238: ref %elems(String)
+  let _239: ref str
+  let _240: bool
+  let _241: i32
+  let _242: ref %elems(String)
+  let _243: ref str
   let _244: bool
-  let _245: bool
+  let _245: i64
   let _246: i64
-  let _247: i64
+  let _247: bool
   let _248: bool
-  let _249: bool
+  let _249: i64
   let _250: i64
-  let _251: i32
-  let _252: ptr u8
-  let _253: u8
-  let _254: i64
-  let _255: i64
-  let _256: i32
-  let _257: ptr u8
-  let _258: u8
-  let _259: i64
-  let _260: bool
-  let _261: bool
-  let _262: ref %elems(String)
+  let _251: bool
+  let _252: bool
+  let _253: i64
+  let _254: i32
+  let _255: ptr u8
+  let _256: u8
+  let _257: i64
+  let _258: i64
+  let _259: i32
+  let _260: ptr u8
+  let _261: u8
+  let _262: i64
   let _263: bool
-  let _264: ref %elems(String)
-  let _265: bool
-  let _266: i64
-  let _267: i64
+  let _264: bool
+  let _265: ref %elems(String)
+  let _266: bool
+  let _267: ref %elems(String)
   let _268: bool
-  let _269: bool
-  let _270: bool
-  let _271: i32
-  let _272: i32
-  let _273: i32
-  let _274: bool
+  let _269: i64
+  let _270: i64
+  let _271: bool
+  let _272: bool
+  let _273: bool
+  let _274: i32
   let _275: i32
   let _276: i32
-  let _277: i32
-  let _278: bool
+  let _277: bool
+  let _278: i32
   let _279: i32
   let _280: i32
-  let _281: i32
-  let _282: ref %elems(String)
-  let _283: ref str
-  let _284: ref %elems(String)
-  let _285: ref str
-  let _286: bool
-  let _287: i64
-  let _288: i64
+  let _281: bool
+  let _282: i32
+  let _283: i32
+  let _284: i32
+  let _285: ref %elems(String)
+  let _286: ref str
+  let _287: ref %elems(String)
+  let _288: ref str
   let _289: bool
-  let _290: bool
+  let _290: i64
   let _291: i64
-  let _292: i64
+  let _292: bool
   let _293: bool
-  let _294: bool
+  let _294: i64
   let _295: i64
-  let _296: i32
-  let _297: ptr u8
-  let _298: u8
-  let _299: i64
-  let _300: i64
-  let _301: i32
-  let _302: ptr u8
-  let _303: u8
-  let _304: i64
-  let _305: bool
-  let _306: bool
-  let _307: i32
-  let _308: u64
-  let _309: u64
-  let _310: bool
-  let _311: bool
-  let _312: i32
-  let _313: ref %elems(String)
-  let _314: ref str
-  let _315: ref %elems(String)
-  let _316: ref str
+  let _296: bool
+  let _297: bool
+  let _298: i64
+  let _299: i32
+  let _300: ptr u8
+  let _301: u8
+  let _302: i64
+  let _303: i64
+  let _304: i32
+  let _305: ptr u8
+  let _306: u8
+  let _307: i64
+  let _308: bool
+  let _309: bool
+  let _310: i32
+  let _311: u64
+  let _312: u64
+  let _313: bool
+  let _314: bool
+  let _315: i32
+  let _316: ref %elems(String)
   let _317: ref str
-  let _318: bool
-  let _319: i64
-  let _320: i64
+  let _318: ref %elems(String)
+  let _319: ref str
+  let _320: ref str
   let _321: bool
-  let _322: bool
+  let _322: i64
   let _323: i64
-  let _324: i64
+  let _324: bool
   let _325: bool
-  let _326: bool
+  let _326: i64
   let _327: i64
-  let _328: i32
-  let _329: ptr u8
-  let _330: u8
-  let _331: i64
-  let _332: i64
-  let _333: i32
-  let _334: ptr u8
-  let _335: u8
-  let _336: i64
-  let _337: bool
-  let _338: bool
-  let _339: ref %elems(String)
+  let _328: bool
+  let _329: bool
+  let _330: i64
+  let _331: i32
+  let _332: ptr u8
+  let _333: u8
+  let _334: i64
+  let _335: i64
+  let _336: i32
+  let _337: ptr u8
+  let _338: u8
+  let _339: i64
   let _340: bool
   let _341: bool
-  let _342: bool
-  let _343: ref str
-  let _344: ref %elems(String)
+  let _342: ref %elems(String)
+  let _343: bool
+  let _344: bool
   let _345: bool
-  let _346: i32
+  let _346: ref str
   let _347: ref %elems(String)
-  let _348: ref str
-  let _349: ref %elems(String)
-  let _350: ref str
+  let _348: bool
+  let _349: i32
+  let _350: ref %elems(String)
   let _351: ref str
-  let _352: bool
-  let _353: i64
-  let _354: i64
+  let _352: ref %elems(String)
+  let _353: ref str
+  let _354: ref str
   let _355: bool
-  let _356: bool
+  let _356: i64
   let _357: i64
-  let _358: i64
+  let _358: bool
   let _359: bool
-  let _360: bool
+  let _360: i64
   let _361: i64
-  let _362: i32
-  let _363: ptr u8
-  let _364: u8
-  let _365: i64
-  let _366: i64
-  let _367: i32
-  let _368: ptr u8
-  let _369: u8
-  let _370: i64
-  let _371: bool
-  let _372: bool
-  let _373: ref %elems(String)
+  let _362: bool
+  let _363: bool
+  let _364: i64
+  let _365: i32
+  let _366: ptr u8
+  let _367: u8
+  let _368: i64
+  let _369: i64
+  let _370: i32
+  let _371: ptr u8
+  let _372: u8
+  let _373: i64
   let _374: bool
   let _375: bool
-  let _376: bool
-  let _377: ref str
-  let _378: ref %elems(String)
-  let _379 (sorted): ref %Array(String)
-  let _380: i32
-  let _381: i64
-  let _382: ref %elems(String)
-  let _383: ref str
-  let _384: i32
-  let _385: i64
-  let _386: ref %elems(String)
-  let _387: ref str
+  let _376: ref %elems(String)
+  let _377: bool
+  let _378: bool
+  let _379: bool
+  let _380: ref str
+  let _381: ref %elems(String)
+  let _382 (sorted): ref %Array(String)
+  let _383: i32
+  let _384: i64
+  let _385: ref %elems(String)
+  let _386: ref str
+  let _387: i32
+  let _388: i64
+  let _389: ref %elems(String)
+  let _390: ref str
 
 bb0:
   _4 = zero   @20:1
@@ -585,12 +591,13 @@ bb0:
   _95 = zero   @20:1
   _101 = zero   @20:1
   _105 = zero   @20:1
-  _112 = zero   @20:1
-  _127 = zero   @20:1
-  _128 = zero   @20:1
-  _158 = zero   @20:1
+  _106 = zero   @20:1
+  _114 = zero   @20:1
+  _130 = zero   @20:1
+  _131 = zero   @20:1
+  _161 = zero   @20:1
   gc.enter   @20:1
-  gc.roots _2, _4, _5, _7, _8, _9, _11, _12, _23, _37, _52, _53, _54, _56, _57, _60, _67, _82, _84, _88, _89, _90, _95, _101, _105, _112, _127, _128, _158   @20:1
+  gc.roots _2, _4, _5, _7, _8, _9, _11, _12, _23, _37, _52, _53, _54, _56, _57, _60, _67, _82, _84, _88, _89, _90, _95, _101, _105, _106, _114, _130, _131, _161   @20:1
   call __avant_type_maps() nocollect   @20:1
   call avant_io_init_argv(copy _1, copy _2) collects   @20:1
   _2 = zero   @20:1
@@ -864,7 +871,10 @@ bb37:
   _104 = const i64 0   @75:7
   _105 = copy _84   @76:3
   _84 = zero   @76:3
-  _106 = const i32 0   @76:10
+  _106 = copy _105   @76:10
+  _107 = addr.raw _106   @76:10
+  call avant_array_walk_begin(copy _107, const str.5) nocollect   @76:10
+  _108 = const i32 0   @76:10
   goto bb42   @76:10
 
 bb38:
@@ -887,35 +897,35 @@ bb41:
 
 bb42:
   call avant_gc_poll() collects   @76:10
-  _107 = copy (*_105).1   @76:10
-  _108 = lt copy _106, copy _107   @76:10
-  branch copy _108, bb43, bb45   @76:10
+  _109 = copy (*_105).1   @76:10
+  _110 = lt copy _108, copy _109   @76:10
+  branch copy _110, bb43, bb45   @76:10
 
 bb43:
-  _109 = copy (*_105).0   @76:10
-  _110 = copy (*_109)[copy _106]   @76:10
-  _111 = copy _110   @76:16
-  _112 = copy _111   @76:36
-  call avant_join(copy _112) collects   @76:36
-  _113 = call avant_join_what(copy _112) nocollect   @76:36
-  _115 = eq copy _113, const ref str null   @76:36
-  branch copy _115, bb46, bb47   @76:36
+  _111 = copy (*_105).0   @76:10
+  _112 = copy (*_111)[copy _108]   @76:10
+  _113 = copy _112   @76:16
+  _114 = copy _113   @76:36
+  call avant_join(copy _114) collects   @76:36
+  _115 = call avant_join_what(copy _114) nocollect   @76:36
+  _117 = eq copy _115, const ref str null   @76:36
+  branch copy _117, bb46, bb47   @76:36
 
 bb44:
-  _106 = add copy _106, const i32 1   @76:10
+  _108 = add copy _108, const i32 1   @76:10
   goto bb42   @76:10
 
 bb45:
-  _105 = zero   @77:3
+  _105 = zero   @76:10
+  _129 = addr.raw _106   @76:10
+  call avant_array_walk_end(copy _129) nocollect   @76:10
+  _106 = zero   @76:10
   call avant_puts_i64(copy _104) nocollect   @77:3
-  _127 = copy _95   @78:12
+  _130 = copy _95   @78:12
   _95 = zero   @78:12
-  _128 = call avant_array_copy(copy _127, const u64 8, const u32 65535) collects   @78:17
-  _127 = zero   @78:17
-  _129 = copy (*_128).1   @78:17
-  _130 = const i32 0   @78:17
-  _131 = const i32 0   @78:17
-  _132 = const i32 0   @78:17
+  _131 = call avant_array_copy(copy _130, const u64 8, const u32 65535) collects   @78:17
+  _130 = zero   @78:17
+  _132 = copy (*_131).1   @78:17
   _133 = const i32 0   @78:17
   _134 = const i32 0   @78:17
   _135 = const i32 0   @78:17
@@ -935,150 +945,153 @@ bb45:
   _149 = const i32 0   @78:17
   _150 = const i32 0   @78:17
   _151 = const i32 0   @78:17
-  _152 = const bool false   @78:17
-  _153 = zero   @78:17
-  _154 = zero   @78:17
-  _155 = zero   @78:17
+  _152 = const i32 0   @78:17
+  _153 = const i32 0   @78:17
+  _154 = const i32 0   @78:17
+  _155 = const bool false   @78:17
   _156 = zero   @78:17
-  _157 = const bool false   @78:17
-  _158 = const ref %elems(String) null   @78:17
+  _157 = zero   @78:17
+  _158 = zero   @78:17
   _159 = zero   @78:17
-  _160 = const i64 0   @78:17
-  _161 = const i64 0   @78:17
-  _162 = const i64 0   @78:17
-  _163 = lt copy _129, const i32 2   @78:17
-  branch copy _163, bb115, bb52   @78:17
+  _160 = const bool false   @78:17
+  _161 = const ref %elems(String) null   @78:17
+  _162 = zero   @78:17
+  _163 = const i64 0   @78:17
+  _164 = const i64 0   @78:17
+  _165 = const i64 0   @78:17
+  _166 = lt copy _132, const i32 2   @78:17
+  branch copy _166, bb115, bb52   @78:17
 
 bb46:
-  _116 = cast copy _112 to ref %task_handle(Int)   @76:36
-  _112 = zero   @76:36
-  _117 = copy (*_116).3   @76:36
-  _118 = union %(Int|task.TaskError) tag 0 (copy _117)   @76:36
-  _114 = copy _118   @76:36
+  _118 = cast copy _114 to ref %task_handle(Int)   @76:36
+  _114 = zero   @76:36
+  _119 = copy (*_118).3   @76:36
+  _120 = union %(Int|task.TaskError) tag 0 (copy _119)   @76:36
+  _116 = copy _120   @76:36
   goto bb48   @76:36
 
 bb47:
-  _119 = call avant_join_site(copy _112) nocollect   @76:36
-  _112 = zero   @76:36
-  _120 = call av.task/__avant_task_error(copy _113, copy _119) collects   @76:36
-  _121 = union %(Int|task.TaskError) tag 1 (copy _120)   @76:36
-  _114 = copy _121   @76:36
+  _121 = call avant_join_site(copy _114) nocollect   @76:36
+  _114 = zero   @76:36
+  _122 = call av.task/__avant_task_error(copy _115, copy _121) collects   @76:36
+  _123 = union %(Int|task.TaskError) tag 1 (copy _122)   @76:36
+  _116 = copy _123   @76:36
   goto bb48   @76:36
 
 bb48:
-  _123 = copy _114.0   @76:44
-  _124 = eq copy _123, const i32 1   @76:44
-  branch copy _124, bb49, bb50   @76:44
+  _125 = copy _116.0   @76:44
+  _126 = eq copy _125, const i32 1   @76:44
+  branch copy _126, bb49, bb50   @76:44
 
 bb49:
-  _122 = const i64 -1   @76:44
+  _124 = const i64 -1   @76:44
   goto bb51   @76:44
 
 bb50:
-  _125 = copy _114.1   @76:44
-  _122 = copy _125   @76:44
+  _127 = copy _116.1   @76:44
+  _124 = copy _127   @76:44
   goto bb51   @76:44
 
 bb51:
-  _126 = add.chk copy _104, copy _122   @76:32
-  _104 = copy _126   @76:26
+  _128 = add.chk copy _104, copy _124   @76:32
+  _104 = copy _128   @76:26
   goto bb44   @76:10
 
 bb52:
   call avant_gc_poll() collects   @78:17
-  _164 = ge copy _130, copy _129   @78:17
-  branch copy _164, bb87, bb53   @78:17
+  _167 = ge copy _133, copy _132   @78:17
+  branch copy _167, bb87, bb53   @78:17
 
 bb53:
-  _131 = copy _130   @78:17
-  _132 = add copy _130, const i32 1   @78:17
-  _165 = ge copy _132, copy _129   @78:17
-  branch copy _165, bb63, bb54   @78:17
+  _134 = copy _133   @78:17
+  _135 = add copy _133, const i32 1   @78:17
+  _168 = ge copy _135, copy _132   @78:17
+  branch copy _168, bb63, bb54   @78:17
 
 bb54:
-  _166 = sub copy _132, const i32 1   @78:17
-  _167 = copy (*_128).0   @78:17
-  _168 = copy (*_167)[copy _132]   @78:17
-  _169 = copy (*_128).0   @78:17
-  _170 = copy (*_169)[copy _166]   @78:17
-  _172 = copy _168   @78:25
-  _173 = copy _170   @78:25
-  _174 = call avant_str_size(copy _172) nocollect   @78:35
-  _175 = call avant_str_size(copy _173) nocollect   @78:44
-  _176 = lt copy _174, copy _175   @78:41
-  _177 = copy _176   @78:50
-  branch copy _177, bb119, bb118   @78:50
+  _169 = sub copy _135, const i32 1   @78:17
+  _170 = copy (*_131).0   @78:17
+  _171 = copy (*_170)[copy _135]   @78:17
+  _172 = copy (*_131).0   @78:17
+  _173 = copy (*_172)[copy _169]   @78:17
+  _175 = copy _171   @78:25
+  _176 = copy _173   @78:25
+  _177 = call avant_str_size(copy _175) nocollect   @78:35
+  _178 = call avant_str_size(copy _176) nocollect   @78:44
+  _179 = lt copy _177, copy _178   @78:41
+  _180 = copy _179   @78:50
+  branch copy _180, bb119, bb118   @78:50
 
 bb55:
-  _195 = add copy _131, const i32 1   @78:17
-  _196 = eq copy _132, copy _195   @78:17
-  branch copy _196, bb57, bb63   @78:17
+  _198 = add copy _134, const i32 1   @78:17
+  _199 = eq copy _135, copy _198   @78:17
+  branch copy _199, bb57, bb63   @78:17
 
 bb56:
-  _132 = add copy _132, const i32 1   @78:17
-  _194 = lt copy _132, copy _129   @78:17
-  branch copy _194, bb54, bb63   @78:17
+  _135 = add copy _135, const i32 1   @78:17
+  _197 = lt copy _135, copy _132   @78:17
+  branch copy _197, bb54, bb63   @78:17
 
 bb57:
-  _132 = add copy _132, const i32 1   @78:17
-  _197 = lt copy _132, copy _129   @78:17
-  branch copy _197, bb58, bb60   @78:17
+  _135 = add copy _135, const i32 1   @78:17
+  _200 = lt copy _135, copy _132   @78:17
+  branch copy _200, bb58, bb60   @78:17
 
 bb58:
-  _198 = sub copy _132, const i32 1   @78:17
-  _199 = copy (*_128).0   @78:17
-  _200 = copy (*_199)[copy _132]   @78:17
-  _201 = copy (*_128).0   @78:17
-  _202 = copy (*_201)[copy _198]   @78:17
-  _172 = copy _200   @78:25
-  _173 = copy _202   @78:25
-  _204 = call avant_str_size(copy _172) nocollect   @78:35
-  _205 = call avant_str_size(copy _173) nocollect   @78:44
-  _206 = lt copy _204, copy _205   @78:41
-  _207 = copy _206   @78:50
-  branch copy _207, bb125, bb124   @78:50
+  _201 = sub copy _135, const i32 1   @78:17
+  _202 = copy (*_131).0   @78:17
+  _203 = copy (*_202)[copy _135]   @78:17
+  _204 = copy (*_131).0   @78:17
+  _205 = copy (*_204)[copy _201]   @78:17
+  _175 = copy _203   @78:25
+  _176 = copy _205   @78:25
+  _207 = call avant_str_size(copy _175) nocollect   @78:35
+  _208 = call avant_str_size(copy _176) nocollect   @78:44
+  _209 = lt copy _207, copy _208   @78:41
+  _210 = copy _209   @78:50
+  branch copy _210, bb125, bb124   @78:50
 
 bb59:
-  _132 = add copy _132, const i32 1   @78:17
-  _224 = lt copy _132, copy _129   @78:17
-  branch copy _224, bb58, bb60   @78:17
+  _135 = add copy _135, const i32 1   @78:17
+  _227 = lt copy _135, copy _132   @78:17
+  branch copy _227, bb58, bb60   @78:17
 
 bb60:
-  _138 = copy _131   @78:17
-  _139 = sub copy _132, const i32 1   @78:17
+  _141 = copy _134   @78:17
+  _142 = sub copy _135, const i32 1   @78:17
   goto bb61   @78:17
 
 bb61:
-  _225 = lt copy _138, copy _139   @78:17
-  branch copy _225, bb62, bb63   @78:17
+  _228 = lt copy _141, copy _142   @78:17
+  branch copy _228, bb62, bb63   @78:17
 
 bb62:
-  _226 = copy (*_128).0   @78:17
-  _227 = copy (*_226)[copy _138]   @78:17
-  _228 = copy (*_128).0   @78:17
-  _229 = copy (*_228)[copy _139]   @78:17
-  _230 = copy (*_128).0   @78:17
-  barrier copy _230   @78:17
-  (*_230)[copy _138] = copy _229   @78:17
-  _231 = copy (*_128).0   @78:17
-  barrier copy _231   @78:17
-  (*_231)[copy _139] = copy _227   @78:17
-  _138 = add copy _138, const i32 1   @78:17
-  _139 = add copy _139, const i32 -1   @78:17
+  _229 = copy (*_131).0   @78:17
+  _230 = copy (*_229)[copy _141]   @78:17
+  _231 = copy (*_131).0   @78:17
+  _232 = copy (*_231)[copy _142]   @78:17
+  _233 = copy (*_131).0   @78:17
+  barrier copy _233   @78:17
+  (*_233)[copy _141] = copy _232   @78:17
+  _234 = copy (*_131).0   @78:17
+  barrier copy _234   @78:17
+  (*_234)[copy _142] = copy _230   @78:17
+  _141 = add copy _141, const i32 1   @78:17
+  _142 = add copy _142, const i32 -1   @78:17
   goto bb61   @78:17
 
 bb63:
-  _133 = copy _132   @78:17
-  _232 = sub copy _129, copy _131   @78:17
-  _233 = gt copy _232, const i32 16   @78:17
-  branch copy _233, bb64, bb65   @78:17
+  _136 = copy _135   @78:17
+  _235 = sub copy _132, copy _134   @78:17
+  _236 = gt copy _235, const i32 16   @78:17
+  branch copy _236, bb64, bb65   @78:17
 
 bb64:
-  _140 = add copy _131, const i32 16   @78:17
+  _143 = add copy _134, const i32 16   @78:17
   goto bb66   @78:17
 
 bb65:
-  _140 = copy _129   @78:17
+  _143 = copy _132   @78:17
   goto bb66   @78:17
 
 bb66:
@@ -1086,583 +1099,583 @@ bb66:
 
 bb67:
   call avant_gc_poll() collects   @78:17
-  _234 = lt copy _133, copy _140   @78:17
-  branch copy _234, bb68, bb75   @78:17
+  _237 = lt copy _136, copy _143   @78:17
+  branch copy _237, bb68, bb75   @78:17
 
 bb68:
-  _235 = copy (*_128).0   @78:17
-  _236 = copy (*_235)[copy _133]   @78:17
-  _155 = copy _236   @78:17
-  _141 = copy _133   @78:17
+  _238 = copy (*_131).0   @78:17
+  _239 = copy (*_238)[copy _136]   @78:17
+  _158 = copy _239   @78:17
+  _144 = copy _136   @78:17
   goto bb69   @78:17
 
 bb69:
-  _237 = gt copy _141, copy _131   @78:17
-  branch copy _237, bb70, bb72   @78:17
+  _240 = gt copy _144, copy _134   @78:17
+  branch copy _240, bb70, bb72   @78:17
 
 bb70:
-  _238 = sub copy _141, const i32 1   @78:17
-  _239 = copy (*_128).0   @78:17
-  _240 = copy (*_239)[copy _238]   @78:17
-  _154 = copy _240   @78:17
-  _172 = copy _155   @78:25
-  _173 = copy _154   @78:25
-  _242 = call avant_str_size(copy _172) nocollect   @78:35
-  _243 = call avant_str_size(copy _173) nocollect   @78:44
-  _244 = lt copy _242, copy _243   @78:41
-  _245 = copy _244   @78:50
-  branch copy _245, bb131, bb130   @78:50
+  _241 = sub copy _144, const i32 1   @78:17
+  _242 = copy (*_131).0   @78:17
+  _243 = copy (*_242)[copy _241]   @78:17
+  _157 = copy _243   @78:17
+  _175 = copy _158   @78:25
+  _176 = copy _157   @78:25
+  _245 = call avant_str_size(copy _175) nocollect   @78:35
+  _246 = call avant_str_size(copy _176) nocollect   @78:44
+  _247 = lt copy _245, copy _246   @78:41
+  _248 = copy _247   @78:50
+  branch copy _248, bb131, bb130   @78:50
 
 bb71:
-  _262 = copy (*_128).0   @78:17
-  barrier copy _262   @78:17
-  (*_262)[copy _141] = copy _154   @78:17
-  _141 = add copy _141, const i32 -1   @78:17
+  _265 = copy (*_131).0   @78:17
+  barrier copy _265   @78:17
+  (*_265)[copy _144] = copy _157   @78:17
+  _144 = add copy _144, const i32 -1   @78:17
   goto bb69   @78:17
 
 bb72:
-  _263 = ne copy _141, copy _133   @78:17
-  branch copy _263, bb73, bb74   @78:17
+  _266 = ne copy _144, copy _136   @78:17
+  branch copy _266, bb73, bb74   @78:17
 
 bb73:
-  _264 = copy (*_128).0   @78:17
-  barrier copy _264   @78:17
-  (*_264)[copy _141] = copy _155   @78:17
+  _267 = copy (*_131).0   @78:17
+  barrier copy _267   @78:17
+  (*_267)[copy _144] = copy _158   @78:17
   goto bb74   @78:17
 
 bb74:
-  _133 = add copy _133, const i32 1   @78:17
+  _136 = add copy _136, const i32 1   @78:17
   goto bb67   @78:17
 
 bb75:
-  _265 = eq copy _135, const i32 0   @78:17
-  branch copy _265, bb76, bb77   @78:17
+  _268 = eq copy _138, const i32 0   @78:17
+  branch copy _268, bb76, bb77   @78:17
 
 bb76:
-  _134 = copy _131   @78:17
-  _135 = copy _133   @78:17
-  _130 = copy _133   @78:17
+  _137 = copy _134   @78:17
+  _138 = copy _136   @78:17
+  _133 = copy _136   @78:17
   goto bb52   @78:17
 
 bb77:
-  _160 = cast copy _134 to i64   @78:17
-  _266 = cast copy _135 to i64   @78:17
-  _160 = add copy _160, copy _266   @78:17
-  _161 = cast copy _135 to i64   @78:17
-  _267 = cast copy _133 to i64   @78:17
-  _161 = add copy _161, copy _267   @78:17
-  _162 = cast copy _129 to i64   @78:17
-  _137 = const i32 0   @78:17
+  _163 = cast copy _137 to i64   @78:17
+  _269 = cast copy _138 to i64   @78:17
+  _163 = add copy _163, copy _269   @78:17
+  _164 = cast copy _138 to i64   @78:17
+  _270 = cast copy _136 to i64   @78:17
+  _164 = add copy _164, copy _270   @78:17
+  _165 = cast copy _132 to i64   @78:17
+  _140 = const i32 0   @78:17
   goto bb78   @78:17
 
 bb78:
-  _137 = add copy _137, const i32 1   @78:17
-  _268 = ge copy _160, copy _162   @78:17
-  branch copy _268, bb79, bb80   @78:17
+  _140 = add copy _140, const i32 1   @78:17
+  _271 = ge copy _163, copy _165   @78:17
+  branch copy _271, bb79, bb80   @78:17
 
 bb79:
-  _160 = sub copy _160, copy _162   @78:17
-  _161 = sub copy _161, copy _162   @78:17
+  _163 = sub copy _163, copy _165   @78:17
+  _164 = sub copy _164, copy _165   @78:17
   goto bb81   @78:17
 
 bb80:
-  _269 = ge copy _161, copy _162   @78:17
-  branch copy _269, bb82, bb81   @78:17
+  _272 = ge copy _164, copy _165   @78:17
+  branch copy _272, bb82, bb81   @78:17
 
 bb81:
-  _160 = add copy _160, copy _160   @78:17
-  _161 = add copy _161, copy _161   @78:17
+  _163 = add copy _163, copy _163   @78:17
+  _164 = add copy _164, copy _164   @78:17
   goto bb78   @78:17
 
 bb82:
-  _270 = gt copy _136, const i32 0   @78:17
-  branch copy _270, bb83, bb85   @78:17
+  _273 = gt copy _139, const i32 0   @78:17
+  branch copy _273, bb83, bb85   @78:17
 
 bb83:
-  _271 = add copy _136, copy _136   @78:17
-  _272 = sub copy _271, const i32 1   @78:17
-  _273 = copy _159[copy _272]   @78:17
-  _274 = gt copy _273, copy _137   @78:17
-  branch copy _274, bb84, bb85   @78:17
+  _274 = add copy _139, copy _139   @78:17
+  _275 = sub copy _274, const i32 1   @78:17
+  _276 = copy _162[copy _275]   @78:17
+  _277 = gt copy _276, copy _140   @78:17
+  branch copy _277, bb84, bb85   @78:17
 
 bb84:
-  _275 = sub copy _271, const i32 2   @78:17
-  _142 = copy _159[copy _275]   @78:17
-  _143 = copy _134   @78:17
-  _144 = copy _135   @78:17
-  _136 = add copy _136, const i32 -1   @78:17
-  _152 = const bool false   @78:17
+  _278 = sub copy _274, const i32 2   @78:17
+  _145 = copy _162[copy _278]   @78:17
+  _146 = copy _137   @78:17
+  _147 = copy _138   @78:17
+  _139 = add copy _139, const i32 -1   @78:17
+  _155 = const bool false   @78:17
   goto bb90   @78:17
 
 bb85:
-  _276 = add copy _136, copy _136   @78:17
-  _159[copy _276] = copy _134   @78:17
-  _277 = add copy _276, const i32 1   @78:17
-  _159[copy _277] = copy _137   @78:17
-  _136 = add copy _136, const i32 1   @78:17
-  _134 = copy _131   @78:17
-  _135 = copy _133   @78:17
-  _130 = copy _133   @78:17
+  _279 = add copy _139, copy _139   @78:17
+  _162[copy _279] = copy _137   @78:17
+  _280 = add copy _279, const i32 1   @78:17
+  _162[copy _280] = copy _140   @78:17
+  _139 = add copy _139, const i32 1   @78:17
+  _137 = copy _134   @78:17
+  _138 = copy _136   @78:17
+  _133 = copy _136   @78:17
   goto bb52   @78:17
 
 bb86:
-  _134 = copy _142   @78:17
+  _137 = copy _145   @78:17
   goto bb82   @78:17
 
 bb87:
-  _278 = gt copy _136, const i32 0   @78:17
-  branch copy _278, bb88, bb115   @78:17
+  _281 = gt copy _139, const i32 0   @78:17
+  branch copy _281, bb88, bb115   @78:17
 
 bb88:
-  _279 = add copy _136, copy _136   @78:17
-  _280 = sub copy _279, const i32 2   @78:17
-  _142 = copy _159[copy _280]   @78:17
-  _143 = copy _134   @78:17
-  _144 = copy _135   @78:17
-  _136 = add copy _136, const i32 -1   @78:17
-  _152 = const bool true   @78:17
+  _282 = add copy _139, copy _139   @78:17
+  _283 = sub copy _282, const i32 2   @78:17
+  _145 = copy _162[copy _283]   @78:17
+  _146 = copy _137   @78:17
+  _147 = copy _138   @78:17
+  _139 = add copy _139, const i32 -1   @78:17
+  _155 = const bool true   @78:17
   goto bb90   @78:17
 
 bb89:
-  _134 = copy _142   @78:17
+  _137 = copy _145   @78:17
   goto bb87   @78:17
 
 bb90:
-  _281 = sub copy _143, const i32 1   @78:17
-  _282 = copy (*_128).0   @78:17
-  _283 = copy (*_282)[copy _143]   @78:17
-  _284 = copy (*_128).0   @78:17
-  _285 = copy (*_284)[copy _281]   @78:17
-  _172 = copy _283   @78:25
-  _173 = copy _285   @78:25
-  _287 = call avant_str_size(copy _172) nocollect   @78:35
-  _288 = call avant_str_size(copy _173) nocollect   @78:44
-  _289 = lt copy _287, copy _288   @78:41
-  _290 = copy _289   @78:50
-  branch copy _290, bb137, bb136   @78:50
+  _284 = sub copy _146, const i32 1   @78:17
+  _285 = copy (*_131).0   @78:17
+  _286 = copy (*_285)[copy _146]   @78:17
+  _287 = copy (*_131).0   @78:17
+  _288 = copy (*_287)[copy _284]   @78:17
+  _175 = copy _286   @78:25
+  _176 = copy _288   @78:25
+  _290 = call avant_str_size(copy _175) nocollect   @78:35
+  _291 = call avant_str_size(copy _176) nocollect   @78:44
+  _292 = lt copy _290, copy _291   @78:41
+  _293 = copy _292   @78:50
+  branch copy _293, bb137, bb136   @78:50
 
 bb91:
-  branch copy _157, bb93, bb92   @78:17
+  branch copy _160, bb93, bb92   @78:17
 
 bb92:
-  _158 = zero   @78:17
-  _307 = div copy _129, const i32 2   @78:17
-  _308 = cast copy _307 to u64   @78:17
-  _309 = mul copy _308, const u64 8   @78:17
-  _158 = call avant_alloc(copy _309, const u32 65535) collects   @78:17
-  _157 = const bool true   @78:17
+  _161 = zero   @78:17
+  _310 = div copy _132, const i32 2   @78:17
+  _311 = cast copy _310 to u64   @78:17
+  _312 = mul copy _311, const u64 8   @78:17
+  _161 = call avant_alloc(copy _312, const u32 65535) collects   @78:17
+  _160 = const bool true   @78:17
   goto bb93   @78:17
 
 bb93:
-  _145 = sub copy _143, copy _142   @78:17
-  _146 = sub copy _144, copy _143   @78:17
-  _147 = const i32 0   @78:17
-  _310 = lt copy _146, copy _145   @78:17
-  branch copy _310, bb104, bb94   @78:17
+  _148 = sub copy _146, copy _145   @78:17
+  _149 = sub copy _147, copy _146   @78:17
+  _150 = const i32 0   @78:17
+  _313 = lt copy _149, copy _148   @78:17
+  branch copy _313, bb104, bb94   @78:17
 
 bb94:
-  _311 = lt copy _147, copy _145   @78:17
-  branch copy _311, bb95, bb96   @78:17
+  _314 = lt copy _150, copy _148   @78:17
+  branch copy _314, bb95, bb96   @78:17
 
 bb95:
-  _312 = add copy _142, copy _147   @78:17
-  _313 = copy (*_128).0   @78:17
-  _314 = copy (*_313)[copy _312]   @78:17
-  barrier copy _158   @78:17
-  (*_158)[copy _147] = copy _314   @78:17
-  _147 = add copy _147, const i32 1   @78:17
+  _315 = add copy _145, copy _150   @78:17
+  _316 = copy (*_131).0   @78:17
+  _317 = copy (*_316)[copy _315]   @78:17
+  barrier copy _161   @78:17
+  (*_161)[copy _150] = copy _317   @78:17
+  _150 = add copy _150, const i32 1   @78:17
   goto bb94   @78:17
 
 bb96:
-  _147 = const i32 0   @78:17
-  _148 = copy _143   @78:17
-  _149 = copy _142   @78:17
+  _150 = const i32 0   @78:17
+  _151 = copy _146   @78:17
+  _152 = copy _145   @78:17
   goto bb97   @78:17
 
 bb97:
-  _315 = copy (*_128).0   @78:17
-  _316 = copy (*_315)[copy _148]   @78:17
-  _153 = copy _316   @78:17
-  _317 = copy (*_158)[copy _147]   @78:17
-  _154 = copy _317   @78:17
-  _172 = copy _153   @78:25
-  _173 = copy _154   @78:25
-  _319 = call avant_str_size(copy _172) nocollect   @78:35
-  _320 = call avant_str_size(copy _173) nocollect   @78:44
-  _321 = lt copy _319, copy _320   @78:41
-  _322 = copy _321   @78:50
-  branch copy _322, bb143, bb142   @78:50
+  _318 = copy (*_131).0   @78:17
+  _319 = copy (*_318)[copy _151]   @78:17
+  _156 = copy _319   @78:17
+  _320 = copy (*_161)[copy _150]   @78:17
+  _157 = copy _320   @78:17
+  _175 = copy _156   @78:25
+  _176 = copy _157   @78:25
+  _322 = call avant_str_size(copy _175) nocollect   @78:35
+  _323 = call avant_str_size(copy _176) nocollect   @78:44
+  _324 = lt copy _322, copy _323   @78:41
+  _325 = copy _324   @78:50
+  branch copy _325, bb143, bb142   @78:50
 
 bb98:
-  _156 = copy _153   @78:17
-  _151 = const i32 1   @78:17
-  _150 = const i32 0   @78:17
+  _159 = copy _156   @78:17
+  _154 = const i32 1   @78:17
+  _153 = const i32 0   @78:17
   goto bb100   @78:17
 
 bb99:
-  _156 = copy _154   @78:17
-  _151 = const i32 0   @78:17
-  _150 = const i32 1   @78:17
+  _159 = copy _157   @78:17
+  _154 = const i32 0   @78:17
+  _153 = const i32 1   @78:17
   goto bb100   @78:17
 
 bb100:
-  _339 = copy (*_128).0   @78:17
-  barrier copy _339   @78:17
-  (*_339)[copy _149] = copy _156   @78:17
-  _149 = add copy _149, const i32 1   @78:17
-  _148 = add copy _148, copy _151   @78:17
-  _147 = add copy _147, copy _150   @78:17
-  _340 = lt copy _147, copy _145   @78:17
-  branch copy _340, bb101, bb114   @78:17
+  _342 = copy (*_131).0   @78:17
+  barrier copy _342   @78:17
+  (*_342)[copy _152] = copy _159   @78:17
+  _152 = add copy _152, const i32 1   @78:17
+  _151 = add copy _151, copy _154   @78:17
+  _150 = add copy _150, copy _153   @78:17
+  _343 = lt copy _150, copy _148   @78:17
+  branch copy _343, bb101, bb114   @78:17
 
 bb101:
-  _341 = lt copy _148, copy _144   @78:17
-  branch copy _341, bb97, bb102   @78:17
+  _344 = lt copy _151, copy _147   @78:17
+  branch copy _344, bb97, bb102   @78:17
 
 bb102:
-  _342 = lt copy _147, copy _145   @78:17
-  branch copy _342, bb103, bb114   @78:17
+  _345 = lt copy _150, copy _148   @78:17
+  branch copy _345, bb103, bb114   @78:17
 
 bb103:
-  _343 = copy (*_158)[copy _147]   @78:17
-  _344 = copy (*_128).0   @78:17
-  barrier copy _344   @78:17
-  (*_344)[copy _149] = copy _343   @78:17
-  _149 = add copy _149, const i32 1   @78:17
-  _147 = add copy _147, const i32 1   @78:17
+  _346 = copy (*_161)[copy _150]   @78:17
+  _347 = copy (*_131).0   @78:17
+  barrier copy _347   @78:17
+  (*_347)[copy _152] = copy _346   @78:17
+  _152 = add copy _152, const i32 1   @78:17
+  _150 = add copy _150, const i32 1   @78:17
   goto bb102   @78:17
 
 bb104:
-  _345 = lt copy _147, copy _146   @78:17
-  branch copy _345, bb105, bb106   @78:17
+  _348 = lt copy _150, copy _149   @78:17
+  branch copy _348, bb105, bb106   @78:17
 
 bb105:
-  _346 = add copy _143, copy _147   @78:17
-  _347 = copy (*_128).0   @78:17
-  _348 = copy (*_347)[copy _346]   @78:17
-  barrier copy _158   @78:17
-  (*_158)[copy _147] = copy _348   @78:17
-  _147 = add copy _147, const i32 1   @78:17
+  _349 = add copy _146, copy _150   @78:17
+  _350 = copy (*_131).0   @78:17
+  _351 = copy (*_350)[copy _349]   @78:17
+  barrier copy _161   @78:17
+  (*_161)[copy _150] = copy _351   @78:17
+  _150 = add copy _150, const i32 1   @78:17
   goto bb104   @78:17
 
 bb106:
-  _147 = sub copy _146, const i32 1   @78:17
-  _148 = sub copy _143, const i32 1   @78:17
-  _149 = sub copy _144, const i32 1   @78:17
+  _150 = sub copy _149, const i32 1   @78:17
+  _151 = sub copy _146, const i32 1   @78:17
+  _152 = sub copy _147, const i32 1   @78:17
   goto bb107   @78:17
 
 bb107:
-  _349 = copy (*_128).0   @78:17
-  _350 = copy (*_349)[copy _148]   @78:17
-  _153 = copy _350   @78:17
-  _351 = copy (*_158)[copy _147]   @78:17
-  _154 = copy _351   @78:17
-  _172 = copy _154   @78:25
-  _173 = copy _153   @78:25
-  _353 = call avant_str_size(copy _172) nocollect   @78:35
-  _354 = call avant_str_size(copy _173) nocollect   @78:44
-  _355 = lt copy _353, copy _354   @78:41
-  _356 = copy _355   @78:50
-  branch copy _356, bb149, bb148   @78:50
+  _352 = copy (*_131).0   @78:17
+  _353 = copy (*_352)[copy _151]   @78:17
+  _156 = copy _353   @78:17
+  _354 = copy (*_161)[copy _150]   @78:17
+  _157 = copy _354   @78:17
+  _175 = copy _157   @78:25
+  _176 = copy _156   @78:25
+  _356 = call avant_str_size(copy _175) nocollect   @78:35
+  _357 = call avant_str_size(copy _176) nocollect   @78:44
+  _358 = lt copy _356, copy _357   @78:41
+  _359 = copy _358   @78:50
+  branch copy _359, bb149, bb148   @78:50
 
 bb108:
-  _156 = copy _153   @78:17
-  _151 = const i32 1   @78:17
-  _150 = const i32 0   @78:17
+  _159 = copy _156   @78:17
+  _154 = const i32 1   @78:17
+  _153 = const i32 0   @78:17
   goto bb110   @78:17
 
 bb109:
-  _156 = copy _154   @78:17
-  _151 = const i32 0   @78:17
-  _150 = const i32 1   @78:17
+  _159 = copy _157   @78:17
+  _154 = const i32 0   @78:17
+  _153 = const i32 1   @78:17
   goto bb110   @78:17
 
 bb110:
-  _373 = copy (*_128).0   @78:17
-  barrier copy _373   @78:17
-  (*_373)[copy _149] = copy _156   @78:17
-  _149 = add copy _149, const i32 -1   @78:17
-  _148 = sub copy _148, copy _151   @78:17
-  _147 = sub copy _147, copy _150   @78:17
-  _374 = ge copy _147, const i32 0   @78:17
-  branch copy _374, bb111, bb114   @78:17
+  _376 = copy (*_131).0   @78:17
+  barrier copy _376   @78:17
+  (*_376)[copy _152] = copy _159   @78:17
+  _152 = add copy _152, const i32 -1   @78:17
+  _151 = sub copy _151, copy _154   @78:17
+  _150 = sub copy _150, copy _153   @78:17
+  _377 = ge copy _150, const i32 0   @78:17
+  branch copy _377, bb111, bb114   @78:17
 
 bb111:
-  _375 = ge copy _148, copy _142   @78:17
-  branch copy _375, bb107, bb112   @78:17
+  _378 = ge copy _151, copy _145   @78:17
+  branch copy _378, bb107, bb112   @78:17
 
 bb112:
-  _376 = ge copy _147, const i32 0   @78:17
-  branch copy _376, bb113, bb114   @78:17
+  _379 = ge copy _150, const i32 0   @78:17
+  branch copy _379, bb113, bb114   @78:17
 
 bb113:
-  _377 = copy (*_158)[copy _147]   @78:17
-  _378 = copy (*_128).0   @78:17
-  barrier copy _378   @78:17
-  (*_378)[copy _149] = copy _377   @78:17
-  _149 = add copy _149, const i32 -1   @78:17
-  _147 = add copy _147, const i32 -1   @78:17
+  _380 = copy (*_161)[copy _150]   @78:17
+  _381 = copy (*_131).0   @78:17
+  barrier copy _381   @78:17
+  (*_381)[copy _152] = copy _380   @78:17
+  _152 = add copy _152, const i32 -1   @78:17
+  _150 = add copy _150, const i32 -1   @78:17
   goto bb112   @78:17
 
 bb114:
-  branch copy _152, bb89, bb86   @78:17
+  branch copy _155, bb89, bb86   @78:17
 
 bb115:
-  _379 = copy _128   @78:10
-  _380 = copy (*_379).1   @79:14
-  _381 = cast copy _380 to i64   @79:14
-  check.bounds const i64 0, copy _381   @79:14
-  _382 = copy (*_379).0   @79:14
-  _383 = copy (*_382)[const i64 0]   @79:14
-  call avant_puts_str(copy _383) nocollect   @79:3
-  _384 = copy (*_379).1   @80:14
-  _385 = cast copy _384 to i64   @80:14
-  check.bounds const i64 3, copy _385   @80:14
-  _386 = copy (*_379).0   @80:14
-  _387 = copy (*_386)[const i64 3]   @80:14
-  call avant_puts_str(copy _387) nocollect   @80:3
+  _382 = copy _131   @78:10
+  _383 = copy (*_382).1   @79:14
+  _384 = cast copy _383 to i64   @79:14
+  check.bounds const i64 0, copy _384   @79:14
+  _385 = copy (*_382).0   @79:14
+  _386 = copy (*_385)[const i64 0]   @79:14
+  call avant_puts_str(copy _386) nocollect   @79:3
+  _387 = copy (*_382).1   @80:14
+  _388 = cast copy _387 to i64   @80:14
+  check.bounds const i64 3, copy _388   @80:14
+  _389 = copy (*_382).0   @80:14
+  _390 = copy (*_389)[const i64 3]   @80:14
+  call avant_puts_str(copy _390) nocollect   @80:3
   _0 = const i32 0   @20:1
   call avant_exit(copy _0) nocollect   @20:1
   unreachable   @20:1
 
 bb116:
-  _171 = const bool false   @78:17
+  _174 = const bool false   @78:17
   goto bb117   @78:17
 
 bb117:
-  branch copy _171, bb55, bb56   @78:17
+  branch copy _174, bb55, bb56   @78:17
 
 bb118:
-  _178 = call avant_str_size(copy _172) nocollect   @78:55
-  _179 = call avant_str_size(copy _173) nocollect   @78:65
-  _180 = eq copy _178, copy _179   @78:61
-  _181 = copy _180   @78:71
-  branch copy _181, bb120, bb121   @78:71
+  _181 = call avant_str_size(copy _175) nocollect   @78:55
+  _182 = call avant_str_size(copy _176) nocollect   @78:65
+  _183 = eq copy _181, copy _182   @78:61
+  _184 = copy _183   @78:71
+  branch copy _184, bb120, bb121   @78:71
 
 bb119:
-  _193 = copy _177   @78:50
-  _171 = copy _193   @78:17
+  _196 = copy _180   @78:50
+  _174 = copy _196   @78:17
   goto bb117   @78:17
 
 bb120:
-  _182 = call avant_str_size(copy _172) nocollect   @78:75
-  check.bounds const i64 6, copy _182   @78:75
-  _183 = call avant_str_view_test(copy _172) nocollect   @78:75
-  _184 = call avant_str_data(copy _172, copy _183) nocollect   @78:75
-  _185 = copy (*_184)[const i64 6]   @78:75
-  _186 = cast copy _185 to i64   @78:75
-  _187 = call avant_str_size(copy _173) nocollect   @78:82
-  check.bounds const i64 6, copy _187   @78:82
-  _188 = call avant_str_view_test(copy _173) nocollect   @78:82
-  _189 = call avant_str_data(copy _173, copy _188) nocollect   @78:82
-  _190 = copy (*_189)[const i64 6]   @78:82
-  _191 = cast copy _190 to i64   @78:82
-  _192 = lt copy _186, copy _191   @78:79
-  _181 = copy _192   @78:71
+  _185 = call avant_str_size(copy _175) nocollect   @78:75
+  check.bounds const i64 6, copy _185   @78:75
+  _186 = call avant_str_view_test(copy _175) nocollect   @78:75
+  _187 = call avant_str_data(copy _175, copy _186) nocollect   @78:75
+  _188 = copy (*_187)[const i64 6]   @78:75
+  _189 = cast copy _188 to i64   @78:75
+  _190 = call avant_str_size(copy _176) nocollect   @78:82
+  check.bounds const i64 6, copy _190   @78:82
+  _191 = call avant_str_view_test(copy _176) nocollect   @78:82
+  _192 = call avant_str_data(copy _176, copy _191) nocollect   @78:82
+  _193 = copy (*_192)[const i64 6]   @78:82
+  _194 = cast copy _193 to i64   @78:82
+  _195 = lt copy _189, copy _194   @78:79
+  _184 = copy _195   @78:71
   goto bb121   @78:71
 
 bb121:
-  _177 = copy _181   @78:50
+  _180 = copy _184   @78:50
   goto bb119   @78:50
 
 bb122:
-  _203 = const bool false   @78:17
+  _206 = const bool false   @78:17
   goto bb123   @78:17
 
 bb123:
-  branch copy _203, bb59, bb60   @78:17
+  branch copy _206, bb59, bb60   @78:17
 
 bb124:
-  _208 = call avant_str_size(copy _172) nocollect   @78:55
-  _209 = call avant_str_size(copy _173) nocollect   @78:65
-  _210 = eq copy _208, copy _209   @78:61
-  _211 = copy _210   @78:71
-  branch copy _211, bb126, bb127   @78:71
+  _211 = call avant_str_size(copy _175) nocollect   @78:55
+  _212 = call avant_str_size(copy _176) nocollect   @78:65
+  _213 = eq copy _211, copy _212   @78:61
+  _214 = copy _213   @78:71
+  branch copy _214, bb126, bb127   @78:71
 
 bb125:
-  _223 = copy _207   @78:50
-  _203 = copy _223   @78:17
+  _226 = copy _210   @78:50
+  _206 = copy _226   @78:17
   goto bb123   @78:17
 
 bb126:
-  _212 = call avant_str_size(copy _172) nocollect   @78:75
-  check.bounds const i64 6, copy _212   @78:75
-  _213 = call avant_str_view_test(copy _172) nocollect   @78:75
-  _214 = call avant_str_data(copy _172, copy _213) nocollect   @78:75
-  _215 = copy (*_214)[const i64 6]   @78:75
-  _216 = cast copy _215 to i64   @78:75
-  _217 = call avant_str_size(copy _173) nocollect   @78:82
-  check.bounds const i64 6, copy _217   @78:82
-  _218 = call avant_str_view_test(copy _173) nocollect   @78:82
-  _219 = call avant_str_data(copy _173, copy _218) nocollect   @78:82
-  _220 = copy (*_219)[const i64 6]   @78:82
-  _221 = cast copy _220 to i64   @78:82
-  _222 = lt copy _216, copy _221   @78:79
-  _211 = copy _222   @78:71
+  _215 = call avant_str_size(copy _175) nocollect   @78:75
+  check.bounds const i64 6, copy _215   @78:75
+  _216 = call avant_str_view_test(copy _175) nocollect   @78:75
+  _217 = call avant_str_data(copy _175, copy _216) nocollect   @78:75
+  _218 = copy (*_217)[const i64 6]   @78:75
+  _219 = cast copy _218 to i64   @78:75
+  _220 = call avant_str_size(copy _176) nocollect   @78:82
+  check.bounds const i64 6, copy _220   @78:82
+  _221 = call avant_str_view_test(copy _176) nocollect   @78:82
+  _222 = call avant_str_data(copy _176, copy _221) nocollect   @78:82
+  _223 = copy (*_222)[const i64 6]   @78:82
+  _224 = cast copy _223 to i64   @78:82
+  _225 = lt copy _219, copy _224   @78:79
+  _214 = copy _225   @78:71
   goto bb127   @78:71
 
 bb127:
-  _207 = copy _211   @78:50
+  _210 = copy _214   @78:50
   goto bb125   @78:50
 
 bb128:
-  _241 = const bool false   @78:17
+  _244 = const bool false   @78:17
   goto bb129   @78:17
 
 bb129:
-  branch copy _241, bb71, bb72   @78:17
+  branch copy _244, bb71, bb72   @78:17
 
 bb130:
-  _246 = call avant_str_size(copy _172) nocollect   @78:55
-  _247 = call avant_str_size(copy _173) nocollect   @78:65
-  _248 = eq copy _246, copy _247   @78:61
-  _249 = copy _248   @78:71
-  branch copy _249, bb132, bb133   @78:71
+  _249 = call avant_str_size(copy _175) nocollect   @78:55
+  _250 = call avant_str_size(copy _176) nocollect   @78:65
+  _251 = eq copy _249, copy _250   @78:61
+  _252 = copy _251   @78:71
+  branch copy _252, bb132, bb133   @78:71
 
 bb131:
-  _261 = copy _245   @78:50
-  _241 = copy _261   @78:17
+  _264 = copy _248   @78:50
+  _244 = copy _264   @78:17
   goto bb129   @78:17
 
 bb132:
-  _250 = call avant_str_size(copy _172) nocollect   @78:75
-  check.bounds const i64 6, copy _250   @78:75
-  _251 = call avant_str_view_test(copy _172) nocollect   @78:75
-  _252 = call avant_str_data(copy _172, copy _251) nocollect   @78:75
-  _253 = copy (*_252)[const i64 6]   @78:75
-  _254 = cast copy _253 to i64   @78:75
-  _255 = call avant_str_size(copy _173) nocollect   @78:82
-  check.bounds const i64 6, copy _255   @78:82
-  _256 = call avant_str_view_test(copy _173) nocollect   @78:82
-  _257 = call avant_str_data(copy _173, copy _256) nocollect   @78:82
-  _258 = copy (*_257)[const i64 6]   @78:82
-  _259 = cast copy _258 to i64   @78:82
-  _260 = lt copy _254, copy _259   @78:79
-  _249 = copy _260   @78:71
+  _253 = call avant_str_size(copy _175) nocollect   @78:75
+  check.bounds const i64 6, copy _253   @78:75
+  _254 = call avant_str_view_test(copy _175) nocollect   @78:75
+  _255 = call avant_str_data(copy _175, copy _254) nocollect   @78:75
+  _256 = copy (*_255)[const i64 6]   @78:75
+  _257 = cast copy _256 to i64   @78:75
+  _258 = call avant_str_size(copy _176) nocollect   @78:82
+  check.bounds const i64 6, copy _258   @78:82
+  _259 = call avant_str_view_test(copy _176) nocollect   @78:82
+  _260 = call avant_str_data(copy _176, copy _259) nocollect   @78:82
+  _261 = copy (*_260)[const i64 6]   @78:82
+  _262 = cast copy _261 to i64   @78:82
+  _263 = lt copy _257, copy _262   @78:79
+  _252 = copy _263   @78:71
   goto bb133   @78:71
 
 bb133:
-  _245 = copy _249   @78:50
+  _248 = copy _252   @78:50
   goto bb131   @78:50
 
 bb134:
-  _286 = const bool false   @78:17
+  _289 = const bool false   @78:17
   goto bb135   @78:17
 
 bb135:
-  branch copy _286, bb91, bb114   @78:17
+  branch copy _289, bb91, bb114   @78:17
 
 bb136:
-  _291 = call avant_str_size(copy _172) nocollect   @78:55
-  _292 = call avant_str_size(copy _173) nocollect   @78:65
-  _293 = eq copy _291, copy _292   @78:61
-  _294 = copy _293   @78:71
-  branch copy _294, bb138, bb139   @78:71
+  _294 = call avant_str_size(copy _175) nocollect   @78:55
+  _295 = call avant_str_size(copy _176) nocollect   @78:65
+  _296 = eq copy _294, copy _295   @78:61
+  _297 = copy _296   @78:71
+  branch copy _297, bb138, bb139   @78:71
 
 bb137:
-  _306 = copy _290   @78:50
-  _286 = copy _306   @78:17
+  _309 = copy _293   @78:50
+  _289 = copy _309   @78:17
   goto bb135   @78:17
 
 bb138:
-  _295 = call avant_str_size(copy _172) nocollect   @78:75
-  check.bounds const i64 6, copy _295   @78:75
-  _296 = call avant_str_view_test(copy _172) nocollect   @78:75
-  _297 = call avant_str_data(copy _172, copy _296) nocollect   @78:75
-  _298 = copy (*_297)[const i64 6]   @78:75
-  _299 = cast copy _298 to i64   @78:75
-  _300 = call avant_str_size(copy _173) nocollect   @78:82
-  check.bounds const i64 6, copy _300   @78:82
-  _301 = call avant_str_view_test(copy _173) nocollect   @78:82
-  _302 = call avant_str_data(copy _173, copy _301) nocollect   @78:82
-  _303 = copy (*_302)[const i64 6]   @78:82
-  _304 = cast copy _303 to i64   @78:82
-  _305 = lt copy _299, copy _304   @78:79
-  _294 = copy _305   @78:71
+  _298 = call avant_str_size(copy _175) nocollect   @78:75
+  check.bounds const i64 6, copy _298   @78:75
+  _299 = call avant_str_view_test(copy _175) nocollect   @78:75
+  _300 = call avant_str_data(copy _175, copy _299) nocollect   @78:75
+  _301 = copy (*_300)[const i64 6]   @78:75
+  _302 = cast copy _301 to i64   @78:75
+  _303 = call avant_str_size(copy _176) nocollect   @78:82
+  check.bounds const i64 6, copy _303   @78:82
+  _304 = call avant_str_view_test(copy _176) nocollect   @78:82
+  _305 = call avant_str_data(copy _176, copy _304) nocollect   @78:82
+  _306 = copy (*_305)[const i64 6]   @78:82
+  _307 = cast copy _306 to i64   @78:82
+  _308 = lt copy _302, copy _307   @78:79
+  _297 = copy _308   @78:71
   goto bb139   @78:71
 
 bb139:
-  _290 = copy _294   @78:50
+  _293 = copy _297   @78:50
   goto bb137   @78:50
 
 bb140:
-  _318 = const bool false   @78:17
+  _321 = const bool false   @78:17
   goto bb141   @78:17
 
 bb141:
-  branch copy _318, bb98, bb99   @78:17
+  branch copy _321, bb98, bb99   @78:17
 
 bb142:
-  _323 = call avant_str_size(copy _172) nocollect   @78:55
-  _324 = call avant_str_size(copy _173) nocollect   @78:65
-  _325 = eq copy _323, copy _324   @78:61
-  _326 = copy _325   @78:71
-  branch copy _326, bb144, bb145   @78:71
+  _326 = call avant_str_size(copy _175) nocollect   @78:55
+  _327 = call avant_str_size(copy _176) nocollect   @78:65
+  _328 = eq copy _326, copy _327   @78:61
+  _329 = copy _328   @78:71
+  branch copy _329, bb144, bb145   @78:71
 
 bb143:
-  _338 = copy _322   @78:50
-  _318 = copy _338   @78:17
+  _341 = copy _325   @78:50
+  _321 = copy _341   @78:17
   goto bb141   @78:17
 
 bb144:
-  _327 = call avant_str_size(copy _172) nocollect   @78:75
-  check.bounds const i64 6, copy _327   @78:75
-  _328 = call avant_str_view_test(copy _172) nocollect   @78:75
-  _329 = call avant_str_data(copy _172, copy _328) nocollect   @78:75
-  _330 = copy (*_329)[const i64 6]   @78:75
-  _331 = cast copy _330 to i64   @78:75
-  _332 = call avant_str_size(copy _173) nocollect   @78:82
-  check.bounds const i64 6, copy _332   @78:82
-  _333 = call avant_str_view_test(copy _173) nocollect   @78:82
-  _334 = call avant_str_data(copy _173, copy _333) nocollect   @78:82
-  _335 = copy (*_334)[const i64 6]   @78:82
-  _336 = cast copy _335 to i64   @78:82
-  _337 = lt copy _331, copy _336   @78:79
-  _326 = copy _337   @78:71
+  _330 = call avant_str_size(copy _175) nocollect   @78:75
+  check.bounds const i64 6, copy _330   @78:75
+  _331 = call avant_str_view_test(copy _175) nocollect   @78:75
+  _332 = call avant_str_data(copy _175, copy _331) nocollect   @78:75
+  _333 = copy (*_332)[const i64 6]   @78:75
+  _334 = cast copy _333 to i64   @78:75
+  _335 = call avant_str_size(copy _176) nocollect   @78:82
+  check.bounds const i64 6, copy _335   @78:82
+  _336 = call avant_str_view_test(copy _176) nocollect   @78:82
+  _337 = call avant_str_data(copy _176, copy _336) nocollect   @78:82
+  _338 = copy (*_337)[const i64 6]   @78:82
+  _339 = cast copy _338 to i64   @78:82
+  _340 = lt copy _334, copy _339   @78:79
+  _329 = copy _340   @78:71
   goto bb145   @78:71
 
 bb145:
-  _322 = copy _326   @78:50
+  _325 = copy _329   @78:50
   goto bb143   @78:50
 
 bb146:
-  _352 = const bool false   @78:17
+  _355 = const bool false   @78:17
   goto bb147   @78:17
 
 bb147:
-  branch copy _352, bb108, bb109   @78:17
+  branch copy _355, bb108, bb109   @78:17
 
 bb148:
-  _357 = call avant_str_size(copy _172) nocollect   @78:55
-  _358 = call avant_str_size(copy _173) nocollect   @78:65
-  _359 = eq copy _357, copy _358   @78:61
-  _360 = copy _359   @78:71
-  branch copy _360, bb150, bb151   @78:71
+  _360 = call avant_str_size(copy _175) nocollect   @78:55
+  _361 = call avant_str_size(copy _176) nocollect   @78:65
+  _362 = eq copy _360, copy _361   @78:61
+  _363 = copy _362   @78:71
+  branch copy _363, bb150, bb151   @78:71
 
 bb149:
-  _372 = copy _356   @78:50
-  _352 = copy _372   @78:17
+  _375 = copy _359   @78:50
+  _355 = copy _375   @78:17
   goto bb147   @78:17
 
 bb150:
-  _361 = call avant_str_size(copy _172) nocollect   @78:75
-  check.bounds const i64 6, copy _361   @78:75
-  _362 = call avant_str_view_test(copy _172) nocollect   @78:75
-  _363 = call avant_str_data(copy _172, copy _362) nocollect   @78:75
-  _364 = copy (*_363)[const i64 6]   @78:75
-  _365 = cast copy _364 to i64   @78:75
-  _366 = call avant_str_size(copy _173) nocollect   @78:82
-  check.bounds const i64 6, copy _366   @78:82
-  _367 = call avant_str_view_test(copy _173) nocollect   @78:82
-  _368 = call avant_str_data(copy _173, copy _367) nocollect   @78:82
-  _369 = copy (*_368)[const i64 6]   @78:82
-  _370 = cast copy _369 to i64   @78:82
-  _371 = lt copy _365, copy _370   @78:79
-  _360 = copy _371   @78:71
+  _364 = call avant_str_size(copy _175) nocollect   @78:75
+  check.bounds const i64 6, copy _364   @78:75
+  _365 = call avant_str_view_test(copy _175) nocollect   @78:75
+  _366 = call avant_str_data(copy _175, copy _365) nocollect   @78:75
+  _367 = copy (*_366)[const i64 6]   @78:75
+  _368 = cast copy _367 to i64   @78:75
+  _369 = call avant_str_size(copy _176) nocollect   @78:82
+  check.bounds const i64 6, copy _369   @78:82
+  _370 = call avant_str_view_test(copy _176) nocollect   @78:82
+  _371 = call avant_str_data(copy _176, copy _370) nocollect   @78:82
+  _372 = copy (*_371)[const i64 6]   @78:82
+  _373 = cast copy _372 to i64   @78:82
+  _374 = lt copy _368, copy _373   @78:79
+  _363 = copy _374   @78:71
   goto bb151   @78:71
 
 bb151:
-  _356 = copy _360   @78:50
+  _359 = copy _363   @78:50
   goto bb149   @78:50
 }
 
@@ -3899,7 +3912,7 @@ bb1:
 
 bb2:
   _9 = call avant_str_from_int(copy _7) collects   @40:31
-  _10 = call avant_str_concat3(copy _6, const str.12, copy _9) collects   @40:18
+  _10 = call avant_str_concat3(copy _6, const str.13, copy _9) collects   @40:18
   _9 = zero   @40:18
   _11 = call av.std.sync/Channel(String).send(copy _4, copy _10, const i64 -1) collects   @40:12
   _12 = add.chk copy _7, const i64 1   @41:13
@@ -3976,7 +3989,7 @@ bb0:
   _4 = copy _3   @63:18
   _5 = copy (*_2).1   @63:18
   _6 = copy _5   @63:18
-  _7 = call avant_str_cat_int(const str.13, copy _6) collects   @64:20
+  _7 = call avant_str_cat_int(const str.14, copy _6) collects   @64:20
   _8 = call av.std.sync/Channel(String).send(copy _4, copy _7, const i64 -1) collects   @64:14
   _0 = copy _6   @63:18
   gc.leave   @63:18

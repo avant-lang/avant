@@ -1,0 +1,404 @@
+// Regression tests covering Mutex.with/try_with and JoinHandle.join opaque
+// bounds-check preservation, overloaded operator/method u8 byte-push safety,
+// compound-assign 0-arg method single-evaluation rejection, private owner
+// to_s/equals refusals across interpolation/puts/short enum equality,
+// overloaded []= dropped-error and CLayout-value checks, tail-expression
+// lambda/exit/Void-error adoption, union-wrapped numeric/container/fn/generic
+// literal inference and overload matching, JUnit fail-fast/CDATA and mutate
+// env isolation, bind stderr routing, formatter receiver []= and nested head
+// depths, and std.testing env separator handling.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Mutex.with / Mutex.try_with and JoinHandle.join are treated as
+  // opaque/shrinking so array walk guards and bounds checks are preserved.
+  t.test("mutex-and-join-opaque-bounds-check-preservation", () {
+    p_with = "${dir}/mutex_with_walk.av"
+    _ = fs.write(p_with, "import std.sync\n\nfn main {\n  m = sync.Mutex(Int).new(0)\n  xs = [10, 20, 30]\n  for x in xs {\n    _ = m.with((v) {\n      v\n    })\n    puts(x)\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_with]) {
+      t.check_eq(dump_res.status, 0, "dump mutex_with_walk succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_array_walk_begin"), "Mutex.with inside for-loop preserves array walk guard in MIR")
+    } else _ {
+      t.fail("failed to dump mutex_with_walk.av")
+    }
+
+    p_try = "${dir}/mutex_try_with_walk.av"
+    _ = fs.write(p_try, "import std.sync\n\nfn main {\n  m = sync.Mutex(Int).new(0)\n  xs = [10, 20, 30]\n  for x in xs {\n    _ = m.try_with((v) {\n      v\n    })\n    puts(x)\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_try]) {
+      t.check_eq(dump_res.status, 0, "dump mutex_try_with_walk succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_array_walk_begin"), "Mutex.try_with inside for-loop preserves array walk guard in MIR")
+    } else _ {
+      t.fail("failed to dump mutex_try_with_walk.av")
+    }
+
+    p_join_call = "${dir}/join_call_bce.av"
+    _ = fs.write(p_join_call, "fn worker: Int {\n  1\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    h = spawn {\n      worker()\n    }\n    _ = h.join()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_join_call]) {
+      t.check_eq(dump_res.status, 0, "dump join_call_bce succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "JoinHandle.join() inside loop preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump join_call_bce.av")
+    }
+
+    p_join_helper = "${dir}/join_helper_bce.av"
+    _ = fs.write(p_join_helper, "fn worker: Int {\n  1\n}\n\nfn wait_worker {\n  h = spawn {\n    worker()\n  }\n  _ = h.join()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    wait_worker()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_join_helper]) {
+      t.check_eq(dump_res.status, 0, "dump join_helper_bce succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "helper calling JoinHandle.join() inside loop preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump join_helper_bce.av")
+    }
+    nil
+  })
+
+  // 2. Buf.push_byte does not assume overloaded &, |, or to_i produces a u8.
+  t.test("buf-push-byte-overloaded-ops-not-known-u8", () {
+    p_amp = "${dir}/u8_overload_amp.av"
+    _ = fs.write(p_amp, "struct Wrap {\n  n: Int\n\n  fn &(other: Int): Int {\n    _ = other\n    self.n\n  }\n}\n\nfn main {\n  b = Buf.new()\n  w = Wrap { n: 300 }\n  b.push_byte(w & 255)\n  puts(b.size)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_amp]) {
+      t.check_eq(dump_res.status, 0, "dump u8_overload_amp succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_trap_byte"), "Buf.push_byte(w & 255) with overloaded & emits MIR byte range check")
+    } else _ {
+      t.fail("failed to dump u8_overload_amp.av")
+    }
+    if run_res = process.output(compiler, ["run", p_amp]) {
+      t.check(run_res.status != 0, "Buf.push_byte(w & 255) with overloaded & returning 300 traps: stdout=${run_res.stdout} stderr=${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run u8_overload_amp.av")
+    }
+
+    p_pipe = "${dir}/u8_overload_pipe.av"
+    _ = fs.write(p_pipe, "struct Wrap {\n  n: Int\n\n  fn &(other: Int): Wrap {\n    _ = other\n    self\n  }\n\n  fn |(other: Int): Int {\n    _ = other\n    self.n\n  }\n}\n\nfn main {\n  b = Buf.new()\n  w = Wrap { n: 300 }\n  b.push_byte((w & 255) | 1)\n  puts(b.size)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_pipe]) {
+      t.check_eq(dump_res.status, 0, "dump u8_overload_pipe succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_trap_byte"), "Buf.push_byte((w & 255) | 1) with overloaded | emits MIR byte range check")
+    } else _ {
+      t.fail("failed to dump u8_overload_pipe.av")
+    }
+    if run_res = process.output(compiler, ["run", p_pipe]) {
+      t.check(run_res.status != 0, "Buf.push_byte((w & 255) | 1) with overloaded | returning 300 traps: stdout=${run_res.stdout} stderr=${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run u8_overload_pipe.av")
+    }
+    nil
+  })
+
+  // 3. Compound assignment to an overloaded [] rejects 0-arg method calls on
+  // the index (such as Error.message) instead of double-evaluating them.
+  t.test("compound-assign-overloaded-index-rejects-zero-arg-method", () {
+    p_idx = "${dir}/compound_idx_arg_method.av"
+    _ = fs.write(p_idx, "class Grid {\n  v: Int = 10\n\n  fn [](k: String): Int {\n    _ = k\n    self.v\n  }\n\n  fn []=(k: String, n: Int) {\n    _ = k\n    self.v = n\n  }\n}\n\nclass KeyErr: Error {\n  calls: Int = 0\n\n  fn message: String {\n    self.calls += 1\n    \"k\"\n  }\n}\n\nfn main {\n  g = Grid.new()\n  e = KeyErr.new()\n  g[e.message] += 5\n  puts(e.calls)\n}\n")
+    if res = process.output(compiler, ["check", p_idx]) {
+      t.check(res.status > 0 && res.status < 128, "g[e.message] += 5 rejected when message is a 0-arg method: ${res.stderr}")
+      t.check(res.stderr.contains("without side effects"), "g[e.message] += 5 explains side-effect-free requirement: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check compound_idx_arg_method.av")
+    }
+    nil
+  })
+
+  // 4. Private owner-module to_s is refused in string interpolation, union
+  // interpolation, and puts(union).
+  t.test("private-owner-to-s-refused-in-interp-and-union-puts", () {
+    sub = "${dir}/priv_tos_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/colors.av", "pub enum Color {\n  red\n  blue\n\n  fn to_s: String {\n    \"secret\"\n  }\n}\n")
+
+    p_interp = "${sub}/use_interp.av"
+    _ = fs.write(p_interp, "import colors\n\nfn main {\n  c = colors.Color.red\n  puts(\"\${c}\")\n}\n")
+    if res = process.output(compiler, ["check", p_interp]) {
+      t.check(res.status > 0 && res.status < 128, "interpolation of enum with private to_s refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "interpolation reports private to_s: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check use_interp.av")
+    }
+
+    p_u_interp = "${sub}/use_union_interp.av"
+    _ = fs.write(p_u_interp, "import colors\n\nfn main {\n  u: colors.Color | Int = colors.Color.red\n  puts(\"\${u}\")\n}\n")
+    if res = process.output(compiler, ["check", p_u_interp]) {
+      t.check(res.status > 0 && res.status < 128, "union interpolation with private to_s refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "union interpolation reports private to_s: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check use_union_interp.av")
+    }
+
+    p_u_puts = "${sub}/use_union_puts.av"
+    _ = fs.write(p_u_puts, "import colors\n\nfn main {\n  u: colors.Color | Int = colors.Color.red\n  puts(u)\n}\n")
+    if res = process.output(compiler, ["check", p_u_puts]) {
+      t.check(res.status > 0 && res.status < 128, "puts(union) with private to_s refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "puts(union) reports private to_s: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check use_union_puts.av")
+    }
+    nil
+  })
+
+  // 5. Private owner-module equals is refused for short enum literal equality
+  // in both operand orders (c == :blue and :blue == c).
+  t.test("private-owner-equals-refused-with-short-enum-literal", () {
+    sub = "${dir}/priv_eq_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/colors.av", "pub enum Color {\n  red\n  blue\n\n  fn equals(other: Color): Bool {\n    _ = other\n    true\n  }\n\n  fn hash(h: Hasher) {\n    h.add(1)\n  }\n}\n")
+
+    p_rhs = "${sub}/use_rhs.av"
+    _ = fs.write(p_rhs, "import colors\n\nfn main {\n  c = colors.Color.red\n  puts(c == :blue)\n}\n")
+    if res = process.output(compiler, ["check", p_rhs]) {
+      t.check(res.status > 0 && res.status < 128, "c == :blue with private equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "c == :blue reports private equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check use_rhs.av")
+    }
+
+    p_lhs = "${sub}/use_lhs.av"
+    _ = fs.write(p_lhs, "import colors\n\nfn main {\n  c = colors.Color.red\n  puts(:blue == c)\n}\n")
+    if res = process.output(compiler, ["check", p_lhs]) {
+      t.check(res.status > 0 && res.status < 128, ":blue == c with private equals refused: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), ":blue == c reports private equals: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check use_lhs.av")
+    }
+    nil
+  })
+
+  // 6. Overloaded []= refuses silently dropped errors and CLayout return values.
+  t.test("overloaded-index-assign-checks-dropped-error-and-clayout", () {
+    p_err = "${dir}/index_assign_dropped_err.av"
+    _ = fs.write(p_err, "enum StoreErr: Error {\n  bad\n}\n\nclass Store {\n  fn []=(i: Int, v: Int): Int | StoreErr {\n    _ = i\n    _ = v\n    :bad\n  }\n}\n\nfn main {\n  s = Store.new()\n  s[0] = 1\n}\n")
+    if res = process.output(compiler, ["check", p_err]) {
+      t.check(res.status > 0 && res.status < 128, "overloaded []= returning error union is refused when error is dropped: ${res.stderr}")
+      t.check(res.stderr.contains("error") || res.stderr.contains("StoreErr"), "overloaded []= reports dropped error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check index_assign_dropped_err.av")
+    }
+
+    p_cl = "${dir}/index_assign_clayout.av"
+    _ = fs.write(p_cl, "lib c {\n  struct RawPair {\n    a: Int32\n    b: Int32\n  }\n}\n\nclass Store {\n  fn []=(i: Int, v: Int): RawPair {\n    _ = i\n    _ = v\n    RawPair { a: 1, b: 2 }\n  }\n}\n\nfn main {\n  s = Store.new()\n  s[0] = 1\n}\n")
+    if res = process.output(compiler, ["check", p_cl]) {
+      t.check(res.status > 0 && res.status < 128, "overloaded []= returning CLayout struct value is refused: ${res.stderr}")
+      t.check(res.stderr.contains("C struct") || res.stderr.contains("RawPair"), "overloaded []= reports CLayout value refusal: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check index_assign_clayout.av")
+    }
+    nil
+  })
+
+  // 7. Implicit tail expressions adopt unannotated lambdas, local exit-named
+  // calls, and Void | Error enum/struct error values.
+  t.test("tail-expr-lambda-exit-and-void-error-adoption", () {
+    p = "${dir}/tail_expr_adoption.av"
+    _ = fs.write(p, "enum FailCode: Error {\n  boom\n}\n\nstruct FailErr: Error {\n  message: String\n}\n\nfn make_adder: fn(Int): Int {\n  (x) {\n    x + 1\n  }\n}\n\nfn fail_enum: Void | FailCode {\n  :boom\n}\n\nfn fail_struct: Void | FailErr {\n  FailErr { message: \"oops\" }\n}\n\nfn local_exit_tail: Int {\n  exit = (n: Int) {\n    n + 5\n  }\n  exit(2)\n}\n\nfn main {\n  f = make_adder()\n  a = f(41)\n  b = switch fail_enum() {\n    case Void { 0 }\n    case FailCode { 1 }\n  }\n  c = switch fail_struct() {\n    case Void { 0 }\n    case e: FailErr { e.message.size }\n  }\n  d = local_exit_tail()\n  puts(\"\${a}:\${b}:\${c}:\${d}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "tail_expr_adoption compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "42:1:4:7", "tail_expr_adoption produces expected output")
+    } else _ {
+      t.fail("failed to run tail_expr_adoption.av")
+    }
+    nil
+  })
+
+  // 8. Union-wrapped numeric targets unwrap across integer, negated, binary,
+  // float, array element, and call-argument literal contexts.
+  t.test("union-wrapped-numeric-literal-targets", () {
+    p = "${dir}/union_numeric_targets.av"
+    _ = fs.write(p, "fn take_i32_u(v: Int32 | String): Int {\n  switch v {\n    case n: Int32 {\n      return n.to_i()\n    }\n    case String {\n      return -1\n    }\n  }\n}\n\nfn take_u64_u(v: UInt64 | String): Bool {\n  switch v {\n    case n: UInt64 {\n      return n > 0u64\n    }\n    case String {\n      return false\n    }\n  }\n}\n\nfn take_f_u(v: Float64 | String): Int {\n  switch v {\n    case x: Float64 {\n      return x.to_i()\n    }\n    case String {\n      return -1\n    }\n  }\n}\n\nfn main {\n  a: Int32 | String = 42\n  b: Int32 | String = -2147483648\n  c: Int32 | String = 1 + 2\n  u: UInt64 | String = 18446744073709551615\n  f: Float64 | String = 7\n  xs: Array(Int32 | String) = [1, 2, \"hi\"]\n  r1 = take_i32_u(42)\n  r2 = take_i32_u(-10)\n  r3 = take_i32_u(1 + 2)\n  r4 = take_u64_u(18446744073709551615)\n  r5 = take_f_u(9)\n  _ = a\n  _ = b\n  _ = c\n  _ = u\n  _ = f\n  puts(\"\${xs.size}:\${r1}:\${r2}:\${r3}:\${r4}:\${r5}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "union_numeric_targets compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "3:42:-10:3:true:9", "union_numeric_targets produces expected output")
+    } else _ {
+      t.fail("failed to run union_numeric_targets.av")
+    }
+    nil
+  })
+
+  // 9. Method overload resolution matches concrete numeric literal parameters
+  // on pass 1 even when a generic overload also exists.
+  t.test("method-overload-pass1-numeric-literal-with-generic-sibling", () {
+    p = "${dir}/method_overload_num_generic.av"
+    _ = fs.write(p, "class Picker {\n  fn pick(x: Int32): String {\n    _ = x\n    \"i32\"\n  }\n\n  fn pick(xs: Array(T)): String {\n    _ = xs\n    \"arr\"\n  }\n}\n\nfn main {\n  p = Picker.new()\n  puts(\"\${p.pick(5)}:\${p.pick([\"hi\"])}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "method_overload_num_generic compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "i32:arr", "concrete Int32 method overload matches integer literal despite generic sibling")
+    } else _ {
+      t.fail("failed to run method_overload_num_generic.av")
+    }
+    nil
+  })
+
+  // 10. Union-wrapped containers, generic nil-containing arrays, nested 2D nil
+  // overloads, heterogeneous container overload filtering, and recursive Set
+  // coercion for generic Array(Set(T)) / Set(T) | String inference.
+  t.test("union-containers-nested-nil-heterogeneous-and-recursive-set-infer", () {
+    p = "${dir}/union_containers_and_infer.av"
+    _ = fs.write(p, "fn take_set_u(x: Set(Int) | String): Int {\n  switch x {\n    case s: Set(Int) {\n      return s.size\n    }\n    case String {\n      return -1\n    }\n  }\n}\n\nfn arr_len(xs: Array(T), sample: T): Int {\n  _ = sample\n  xs.size\n}\n\nfn pick_2d(xs: Array(Array(Int))): String {\n  _ = xs\n  \"plain\"\n}\n\nfn pick_2d(xs: Array(Array(Int?))): String {\n  _ = xs\n  \"nilable\"\n}\n\nfn pick_het(xs: Array(Int)): String {\n  _ = xs\n  \"int\"\n}\n\nfn pick_het(xs: Array(Int | String)): String {\n  _ = xs\n  \"union\"\n}\n\nfn count_sets(xs: Array(Set(T))): Int {\n  total = 0\n  for s in xs {\n    total += s.size\n  }\n  total\n}\n\nfn count_set_or_str(x: Set(T) | String): Int {\n  switch x {\n    case s: Set(T) {\n      return s.size\n    }\n    case String {\n      return -1\n    }\n  }\n}\n\nfn main {\n  a: Array(Int) | String = []\n  s: Set(Int) | String = [1, 2, 2, 3]\n  h: Hash(String, Int) | String = [:]\n  _ = a\n  _ = s\n  _ = h\n  r1 = take_set_u([1, 2, 2])\n  r2 = take_set_u([])\n  sample: Int? = 1\n  r3 = arr_len([1, nil], sample)\n  r4 = pick_2d([[1, nil]])\n  r5 = pick_het([1, \"a\"])\n  r6 = count_sets([[1, 1, 2], [3]])\n  r7 = count_set_or_str([4, 4, 5])\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "union_containers_and_infer compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "2:0:2:nilable:union:3:2", "union containers and generic inference produce expected output")
+    } else _ {
+      t.fail("failed to run union_containers_and_infer.av")
+    }
+    nil
+  })
+
+  // 11. Heterogeneous array and hash literals containing local variables or
+  // field reads defer to the target union element/value type without side effects.
+  t.test("heterogeneous-container-literals-with-locals-and-fields", () {
+    p = "${dir}/het_container_locals.av"
+    _ = fs.write(p, "struct Item {\n  id: Int\n  name: String\n}\n\nfn count_arr(xs: Array(Int | String)): Int {\n  xs.size\n}\n\nfn count_hash(h: Hash(String, Int | String)): Int {\n  h.size\n}\n\nfn main {\n  n = 1\n  s = \"two\"\n  it = Item { id: 3, name: \"four\" }\n  r1 = count_arr([n, s])\n  r2 = count_arr([it.id, it.name])\n  r3 = count_hash([\"a\": n, \"b\": s])\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "het_container_locals compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "2:2:2", "heterogeneous container literals with locals/fields adopt union target")
+    } else _ {
+      t.fail("failed to run het_container_locals.av")
+    }
+    nil
+  })
+
+  // 12. Generic struct/class inference unwraps nilable/union targets in
+  // apply_want_args and orders lambda arguments before deferred empty/nil args.
+  t.test("generic-struct-and-new-nilable-union-target-and-lambda-order", () {
+    p = "${dir}/generic_target_and_order.av"
+    _ = fs.write(p, "struct Box(T) {\n  val: T\n}\n\nclass CBox(T) {\n  pub val: T\n\n  fn initialize(self.val) {}\n}\n\nstruct Pair(T) {\n  empty: Array(T)\n  f: fn(T): T\n}\n\nclass CPair(T) {\n  pub empty: Array(T)\n  pub f: fn(T): T\n\n  fn initialize(self.empty, self.f) {}\n}\n\nfn main {\n  b1: Box(Int32)? = Box { val: 3 }\n  b2: Box(Int32) | String = Box { val: 4 }\n  c1: CBox(Int32)? = CBox.new(5)\n  c2: CBox(Int32) | String = CBox.new(6)\n  p1 = Pair { empty: [], f: (x: Int) { x + 1 } }\n  p2 = CPair.new([], (x: Int) { x + 2 })\n  v1 = if x = b1 { x.val.to_i() } else { 0 }\n  v2 = switch b2 {\n    case x: Box(Int32) { x.val.to_i() }\n    case String { 0 }\n  }\n  v3 = if x = c1 { x.val.to_i() } else { 0 }\n  v4 = switch c2 {\n    case x: CBox(Int32) { x.val.to_i() }\n    case String { 0 }\n  }\n  puts(\"\${v1}:\${v2}:\${v3}:\${v4}:\${p1.f(10)}:\${p2.f(10)}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "generic_target_and_order compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "3:4:5:6:11:12", "generic struct/new target unwrapping and lambda ordering work")
+    } else _ {
+      t.fail("failed to run generic_target_and_order.av")
+    }
+    nil
+  })
+
+  // 13. Union-wrapped function types unwrap for unannotated lambdas and named
+  // function references in variable targets and call parameters.
+  t.test("union-wrapped-fn-type-targets-for-lambdas-and-fn-refs", () {
+    p = "${dir}/union_fn_targets.av"
+    _ = fs.write(p, "fn dbl(x: Int): Int {\n  x * 2\n}\n\nfn apply_u(cb: (fn(Int): Int) | String, v: Int): Int {\n  switch cb {\n    case f: fn(Int): Int {\n      return f(v)\n    }\n    case String {\n      return -1\n    }\n  }\n}\n\nfn main {\n  f1: (fn(Int): Int) | String = (x) {\n    x + 1\n  }\n  f2: (fn(Int): Int) | String = dbl\n  r1 = apply_u(f1, 10)\n  r2 = apply_u(f2, 10)\n  r3 = apply_u((x) {\n    x * 3\n  }, 10)\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "union_fn_targets compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "11:20:30", "union-wrapped fn targets produce expected output")
+    } else _ {
+      t.fail("failed to run union_fn_targets.av")
+    }
+    nil
+  })
+
+  // 14. Test runner JUnit XML omits unexecuted files under --fail-fast, ignores
+  // spoofed <testsuite> tags inside CDATA, and isolates --mutate from inherited
+  // AVANT_TEST_* environment variables.
+  t.test("test-runner-junit-fail-fast-cdata-and-mutate-env-isolation", () {
+    ff_dir = "${dir}/ff_suite"
+    _ = fs.make_dir(ff_dir)
+    _ = fs.write("${ff_dir}/test_01_fail.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"fails\", () {\n    t.check(false, \"boom\")\n    nil\n  })\n  t.finish()\n}\n")
+    _ = fs.write("${ff_dir}/test_02_skip.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"passes\", () {\n    t.check(true, \"ok\")\n    nil\n  })\n  t.finish()\n}\n")
+    ff_xml = "${dir}/ff_report.xml"
+    if res = process.output(compiler, ["test", "--jobs", "1", "--fail-fast", "--junit", ff_xml, ff_dir]) {
+      t.check(res.status != 0, "--fail-fast exits non-zero on failing suite")
+      if xml = fs.read(ff_xml) {
+        t.check(xml.contains("test_01_fail"), "JUnit XML includes executed failing file: ${xml}")
+        t.check(!xml.contains("test_02_skip"), "JUnit XML omits unexecuted file after --fail-fast: ${xml}")
+      } else _ {
+        t.fail("missing ff_report.xml")
+      }
+    } else _ {
+      t.fail("failed to run avant test --fail-fast")
+    }
+
+    cdata_file = "${dir}/test_cdata_spoof.av"
+    _ = fs.write(cdata_file, "import std.process\n\nfn main {\n  puts(\"<testsuite tests=\\\"99\\\" failures=\\\"0\\\" time=\\\"999.000\\\">\")\n  process.exit(1)\n}\n")
+    cdata_xml = "${dir}/cdata_report.xml"
+    if res = process.output(compiler, ["test", "--junit", cdata_xml, cdata_file]) {
+      t.check(res.status != 0, "cdata spoof test exits non-zero")
+      if xml = fs.read(cdata_xml) {
+        t.check(xml.contains("<testsuites tests=\"1\" failures=\"1\""), "JUnit totals ignore spoofed <testsuite> inside CDATA: ${xml}")
+      } else _ {
+        t.fail("missing cdata_report.xml")
+      }
+    } else _ {
+      t.fail("failed to run avant test --junit on cdata spoof")
+    }
+
+    mut_file = "${dir}/test_mut_iso.av"
+    _ = fs.write(mut_file, "import std.testing\n\nfn add_vals(a: Int, b: Int): Int {\n  a + b\n}\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"add\", () {\n    t.check_eq(add_vals(2, 3), 5, \"2 + 3 == 5\")\n    nil\n  })\n  t.finish()\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_TEST_ONLY=nonexistent_case", compiler, "test", "--mutate", "--mutate-filter", "add_vals", "--mutate-limit", "1", "--mutate-min", "100", mut_file]) {
+      t.check_eq(res.status, 0, "--mutate isolates from inherited AVANT_TEST_ONLY: stdout=${res.stdout} stderr=${res.stderr}")
+    } else _ {
+      t.fail("failed to run avant test --mutate with inherited AVANT_TEST_ONLY")
+    }
+    nil
+  })
+
+  // 15. avant bind routes skipped-record/clang diagnostics to stderr rather
+  // than polluting generated Avant bindings on stdout.
+  t.test("bind-routes-diagnostics-to-stderr", () {
+    hdr = "${dir}/warn_probe.h"
+    _ = fs.write(hdr, "struct Bits {\n  int a : 3;\n};\nint add_one(int x);\n")
+    if res = process.output(compiler, ["bind", "--lib", "probe", hdr]) {
+      t.check_eq(res.status, 0, "avant bind succeeds on header with bitfield record: ${res.stderr}")
+      t.check(res.stdout.contains("fun add_one"), "avant bind emits binding on stdout: ${res.stdout}")
+      t.check(!res.stdout.contains("Bits: bitfield; skipped"), "avant bind keeps skipped-record diagnostic out of stdout: ${res.stdout}")
+      t.check(res.stderr.contains("Bits: bitfield; skipped"), "avant bind emits skipped-record diagnostic on stderr: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run avant bind")
+    }
+    nil
+  })
+
+  // 16. Formatter keeps receiver-method []= / [] glued to its parameter list
+  // and tracks nested control-flow heads on a stack.
+  t.test("formatter-receiver-index-op-and-nested-head-depths", () {
+    p_idx = "${dir}/fmt_recv_idx.av"
+    _ = fs.write(p_idx, "pub fn (s: Box) []=(i: Int, v: Int) {\n}\n\npub fn (s: Box) [](i: Int): Int {\n  0\n}\n")
+    if res = process.output(compiler, ["format", p_idx]) {
+      t.check_eq(res.status, 0, "format receiver []= succeeds: ${res.stderr}")
+      t.check(res.stdout.contains("[]=(i: Int, v: Int)"), "receiver []= hugs its parameter list: ${res.stdout}")
+      t.check(res.stdout.contains("[](i: Int): Int"), "receiver [] hugs its parameter list: ${res.stdout}")
+    } else _ {
+      t.fail("failed to format fmt_recv_idx.av")
+    }
+
+    p_head = "${dir}/fmt_nested_head.av"
+    _ = fs.write(p_head, "fn f(a: Bool): Int {\n  if (if check(a) {\n    true\n  } else {\n    false\n  }) {\n    return 1\n  }\n  0\n}\n")
+    if res = process.output(compiler, ["format", p_head]) {
+      t.check_eq(res.status, 0, "format nested control-flow head succeeds: ${res.stderr}")
+      t.check(res.stdout.contains("if (if check(a) {"), "nested control-flow head keeps call parens tight: ${res.stdout}")
+    } else _ {
+      t.fail("failed to format fmt_nested_head.av")
+    }
+    nil
+  })
+
+  // 17. std.testing testing_run separates env flags from the binary name with
+  // "--" so a bare binary name starting with "-" is not parsed as an env flag.
+  t.test("std-testing-run-handles-leading-dash-binary-name", () {
+    bin_dir = "${dir}/dash_bin"
+    _ = fs.make_dir(bin_dir)
+    dash_tool = "${bin_dir}/-avant-dash-probe"
+    _ = fs.write(dash_tool, "#!/bin/sh\necho dash_probe_marker >&2\nexit 1\n")
+    _ = process.output("chmod", ["+x", dash_tool])
+    dummy_src = "${dir}/dummy_reject.av"
+    _ = fs.write(dummy_src, "fn main {}\n")
+    sub_test = "${dir}/test_dash_reject.av"
+    _ = fs.write(sub_test, "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.rejects(\"${dummy_src}\", \"dash_probe_marker\")\n  t.finish()\n}\n")
+    sub_bin = "${dir}/test_dash_reject.bin"
+    if comp = process.output(compiler, ["compile", sub_test, sub_bin]) {
+      t.check_eq(comp.status, 0, "compile test_dash_reject succeeds: ${comp.stderr}")
+      old_path = process.env("PATH") ?? "/usr/bin:/bin"
+      if run_res = process.output("/usr/bin/env", ["PATH=${bin_dir}:${old_path}", "AVANT_COMPILER=-avant-dash-probe", sub_bin]) {
+        t.check_eq(run_res.status, 0, "testing.Test.rejects executes leading-dash bare binary via env --: stdout=${run_res.stdout} stderr=${run_res.stderr}")
+      } else _ {
+        t.fail("failed to run test_dash_reject.bin")
+      }
+    } else _ {
+      t.fail("failed to compile test_dash_reject.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

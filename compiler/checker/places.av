@@ -1609,6 +1609,10 @@ fn wp_operands_give(p: WalkProof, e: Expr): Bool {
   false
 }
 
+fn is_mutex_type(ty: Ty): Bool {
+  ty.is_class() && ty.mod_name == "std.sync" && (ty.origin == "Mutex" || ty.name == "Mutex")
+}
+
 fn wp_expr(p: WalkProof, e: Expr) {
   if !p.ok {
     return
@@ -1640,6 +1644,16 @@ fn wp_expr(p: WalkProof, e: Expr) {
       // A function value's call, C library call, gc.collect(), or gc.finalize(): what it runs may lead anywhere.
       p.ok = false
       return
+    }
+    if e.resolved.size == 0 {
+      if r = recv, rt = r.ty {
+        if (k == ex_call && (name == "with" || name == "try_with") && is_mutex_type(rt)) || (name == "join" && rt.is_join()) {
+          // Mutex.with/try_with may synchronously invoke a recover hook, and
+          // JoinHandle.join may synchronously execute a queued task in-place.
+          p.ok = false
+          return
+        }
+      }
     }
   }
   is_set_lit = if et = e.ty { et.is_set() } else { false }
@@ -1923,6 +1937,13 @@ fn ws_expr(sc: WsScan, e: Expr) {
     }
     if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize") {
       sc.unknown = true
+    }
+    if e.resolved.size == 0 {
+      if r = recv, rt = r.ty {
+        if (k == ex_call && (name == "with" || name == "try_with") && is_mutex_type(rt)) || (name == "join" && rt.is_join()) {
+          sc.unknown = true
+        }
+      }
     }
   }
   if e.resolved.size > 0 && k != ex_lambda && !e.indirect && k != ex_const_ref {

@@ -1339,30 +1339,37 @@ fn expr_known_u8(e: Expr): Bool {
     v = e.int_bits.wrap_i()
     return v >= 0 && v <= 255
   }
-  if e.kind == ex_binary {
-    if e.op == tk_amp {
-      if r = e.right, r.kind == ex_int {
-        m = r.int_bits.wrap_i()
-        return m >= 0 && m <= 255
+  if e.kind == ex_binary && e.resolved.size == 0 && e.op_form == 0 {
+    if et = e.ty, et.is_integer() {
+      if e.op == tk_amp {
+        if r = e.right, r.kind == ex_int {
+          m = r.int_bits.wrap_i()
+          return m >= 0 && m <= 255
+        }
+        if l = e.left, l.kind == ex_int {
+          m = l.int_bits.wrap_i()
+          return m >= 0 && m <= 255
+        }
       }
-      if l = e.left, l.kind == ex_int {
-        m = l.int_bits.wrap_i()
-        return m >= 0 && m <= 255
-      }
-    }
-    if e.op == tk_pipe {
-      if l = e.left, r = e.right {
-        return expr_known_u8(l) && expr_known_u8(r)
+      if e.op == tk_pipe {
+        if l = e.left, r = e.right {
+          return expr_known_u8(l) && expr_known_u8(r)
+        }
       }
     }
   }
-  if e.kind == ex_index {
+  if e.kind == ex_index && e.resolved.size == 0 {
     if arr = e.left, at = arr.ty, at.is_bytes() || at.is_string() || at.is_buf() {
       return true
     }
   }
-  if e.kind == ex_call && e.method_call && (e.callee == "to_i" || e.callee == "wrap_i") && e.args.size == 0 {
-    if obj = e.object {
+  if e.kind == ex_call && e.resolved.size == 0 && (e.callee == "to_i" || e.callee == "wrap_i") && e.args.size == 0 {
+    if obj = e.receiver, ot = obj.ty, ot.is_integer() {
+      return expr_known_u8(obj)
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.resolved.size == 0 && (e.ident == "to_i" || e.ident == "wrap_i") {
+    if obj = e.object, ot = obj.ty, ot.is_integer() {
       return expr_known_u8(obj)
     }
   }

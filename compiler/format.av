@@ -691,8 +691,8 @@ pub fn paren_hugs(tokens: Array(Token), i: Int, prev: Int): Bool {
   names_operator_method(tokens, i)
 }
 
-// Whether the token at i ends `fn [ ]` or `fn [ ] =`, the name of an
-// indexing operator method (`fn [](i: Int)`, `fn []=(i: Int, v: T)`).
+// Whether the token at i ends `fn [ ]`, `fn [ ] =`, `fn (r: T) [ ]`, or
+// `fn (r: T) [ ] =`, the name of an indexing operator method.
 pub fn index_op_name_at(tokens: Array(Token), i: Int): Bool {
   j = i
   if j >= 0 && tokens[j].kind == tk_eq {
@@ -706,7 +706,33 @@ pub fn index_op_name_at(tokens: Array(Token), i: Int): Bool {
     return false
   }
   j = prev_significant(tokens, j)
-  j >= 0 && tokens[j].kind == tk_fn
+  if j < 0 {
+    return false
+  }
+  if tokens[j].kind == tk_fn {
+    return true
+  }
+  if tokens[j].kind != tk_r_paren {
+    return false
+  }
+  depth = 0
+  while j >= 0 {
+    k = tokens[j].kind
+    if k == tk_r_paren {
+      depth += 1
+    } else if k == tk_l_paren {
+      depth -= 1
+      if depth == 0 {
+        before = prev_significant(tokens, j)
+        if before < 0 {
+          return false
+        }
+        return tokens[before].kind == tk_fn
+      }
+    }
+    j -= 1
+  }
+  false
 }
 
 pub fn no_space(tokens: Array(Token), i: Int, prev: Int, curr: Int, after_tight: Bool, separate: Bool): Bool {
@@ -899,9 +925,9 @@ pub fn reprint(tokens: Array(Token)): String {
   prev2 = -1
   prev_i = -1
   after_tight = false
-  // The bracket depth of the head of the `if`, `while`, `for` or
-  // `switch` being printed, up to its body's `{`; -1 outside one.
-  head_depth = -1
+  // The bracket depths of open `if`, `while`, `for` or `switch` heads
+  // being printed, up to each one's body `{`.
+  head_depths: Array(Int) = []
   pending = 0
   for i, t in tokens {
     k = t.kind
@@ -946,7 +972,7 @@ pub fn reprint(tokens: Array(Token)): String {
       nextk = next_significant(tokens, i)
       separate = must_separate(prev, prev2, k, nextk)
       tight = no_space(tokens, i, prev, k, after_tight, separate)
-      if k == tk_l_paren && !separate && head_depth == opened.size && shorthand_at(tokens, i) {
+      if k == tk_l_paren && !separate && head_depths.size > 0 && head_depths[head_depths.size - 1] == opened.size && shorthand_at(tokens, i) {
         // Directly in a statement's head the `{` begins its body: a call.
         tight = after_tight || paren_hugs(tokens, i, prev)
       }
@@ -960,16 +986,19 @@ pub fn reprint(tokens: Array(Token)): String {
         push_token(buf, t)
       }
     }
-    if k == tk_l_brace && head_depth == opened.size {
-      head_depth = -1
+    if k == tk_l_brace && head_depths.size > 0 && head_depths[head_depths.size - 1] == opened.size {
+      _ = head_depths.pop()
     }
-    if (k == tk_if || k == tk_while || k == tk_for || k == tk_switch) && head_depth < 0 {
-      head_depth = opened.size
+    if k == tk_if || k == tk_while || k == tk_for || k == tk_switch {
+      head_depths.push(opened.size)
     }
     if opens_bracket(k) {
       opened.push(line_indent)
     } else if closes_bracket(k) && opened.size > 0 {
       opened.pop()
+      while head_depths.size > 0 && head_depths[head_depths.size - 1] > opened.size {
+        _ = head_depths.pop()
+      }
     }
     switch k {
       case tk_comment {

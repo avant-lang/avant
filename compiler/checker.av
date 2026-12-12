@@ -1567,7 +1567,8 @@ pub class Checker {
           self.ctx.switch_stmt = true
         }
         tail_switch = at_tail && !expected.is_void() && expr.kind == ex_switch && expr.op != tk_return
-        if at_tail && !expected.is_void() && !expected.includes_void() && (expr.kind == ex_array || expr.kind == ex_hash_lit || is_lit_expr(expr) || expr.kind == ex_enum_lit || expr.kind == ex_struct || (expr.kind == ex_call && !ast_is_exit_call(expr)) || expr.kind == ex_name || expr.kind == ex_field) {
+        void_err_tail = at_tail && !expected.is_void() && expected.includes_void() && (expr.kind == ex_enum_lit || (expr.kind == ex_struct && is_error_struct_expr(expr, expected)))
+        if (at_tail && !expected.is_void() && !expected.includes_void() && (expr.kind == ex_array || expr.kind == ex_hash_lit || is_lit_expr(expr) || expr.kind == ex_enum_lit || expr.kind == ex_struct || expr.kind == ex_lambda || (expr.kind == ex_call && !self.expr_is_exit_call(expr)) || expr.kind == ex_name || expr.kind == ex_field)) || void_err_tail {
           // A tail expression adopts the result type, as `return ...` does
           // (widening literals and constants, adopting Set/enum/struct/call
           // targets, and resolving function values).
@@ -2636,7 +2637,13 @@ pub class Checker {
               stmt.expr = call
               stmt.target = nil
               stmt.value = nil
-              check_method_call_checked(call, arr, container, false, t_int())
+              got = check_method_call_checked(call, arr, container, false, t_int())
+              if !self.has_err() {
+                refuse_dropped_error(got, stmt.loc)
+                if !self.has_err() {
+                  reject_clayout_value(got, stmt.loc)
+                }
+              }
               return
             }
             if user_op(container, "[]") {
@@ -2718,12 +2725,9 @@ pub class Checker {
             }
           }
           if tlay.is_clayout() {
-            if place.is_fn() {
+            if fn_ty = self.unwrap_fn_ty(place) {
               c_fn_field = true
-              want_place = ty_cb_view(place)
-            } else if place.is_nilable() && ty_without_nil(place).is_fn() {
-              c_fn_field = true
-              want_place = ty_nilable(ty_cb_view(ty_without_nil(place)))
+              want_place = if place.is_nilable() { ty_nilable(ty_cb_view(fn_ty)) } else { ty_cb_view(fn_ty) }
             }
           }
         }
@@ -2819,7 +2823,19 @@ pub class Checker {
       binop = compound_binop(stmt.op)
       if target.kind == ex_call && target.callee == "[]" && orig.kind == ex_index {
         // `c[i] op= v` on a type with [] and []=: `c[i] = c[i] op v`.
-        if !simple_place(orig) {
+        // Inspect the checked `target` (receiver and index arguments) rather
+        // than the unchecked clone `orig`, so 0-arg method calls on the
+        // receiver or index are rejected instead of being evaluated twice.
+        idx_simple = false
+        if recv = target.receiver, simple_place(recv) {
+          idx_simple = true
+          for x in target.args {
+            if !(x.kind == ex_name || x.kind == ex_int) {
+              idx_simple = false
+            }
+          }
+        }
+        if !idx_simple {
           fail(stmt.loc, "compound assignment to an element of a type's [] needs an index read without side effects (a name or a literal); write the assignment out: c[i] = c[i] ${fn_op_name(binop)} v")
           return
         }
@@ -3520,6 +3536,10 @@ pub class Checker {
           continue
         }
         if (ty.is_enum() || ty.is_adt()) && !self.has_err() {
+          if !ty.error_mark && self.user_op_in_owner_mod(ty, "to_s") {
+            fail(inner.loc, "method ${ty.show()}.to_s of module ${ty.mod_name} is private to its module; mark it pub")
+            continue
+          }
           // An enum prints its member's name.
           if call = enum_text_call(inner, ty) {
             part.expr = call
@@ -4548,7 +4568,7 @@ pub class Checker {
             return ty_c_view(field_ty)
           }
         }
-        if (field_ty.is_fn() || (field_ty.is_nilable() && ty_without_nil(field_ty).is_fn())) && !is_assign_target(expr) {
+        if self.unwrap_fn_ty(field_ty).is_some() && !is_assign_target(expr) {
           fail(expr.loc, "cannot read C function-pointer field ${pointee.show()}.${expr.ident} as a value; assign a callback or nil to it instead")
           return t_int()
         }
@@ -4581,7 +4601,7 @@ pub class Checker {
 
   pub fn check_clayout_member(expr: Expr, object: Ty): Ty {
     if field_ty = object.field_named(expr.ident) {
-      if (field_ty.is_fn() || (field_ty.is_nilable() && ty_without_nil(field_ty).is_fn())) && !is_assign_target(expr) {
+      if self.unwrap_fn_ty(field_ty).is_some() && !is_assign_target(expr) {
         fail(expr.loc, "cannot read C function-pointer field ${object.show()}.${expr.ident} as a value; assign a callback or nil to it instead")
         return t_int()
       }
@@ -5476,13 +5496,58 @@ pub class Checker {
     false
   }
 
+  fn is_error_struct_expr(expr: Expr, expected: Ty): Bool {
+    if !expected.is_union() {
+      return expected.error_mark
+    }
+    for m in expected.members {
+      if m.error_mark && m.is_struct() {
+        if m.name == expr.type_name || m.origin == expr.type_name {
+          return true
+        }
+      }
+    }
+    if g = resolve_generic_alias(expr.type_name, expr.mod_name, expr.loc) {
+      for m in expected.members {
+        if m.error_mark && m.is_struct() && (m.name == g.name || m.origin == g.name) {
+          return true
+        }
+      }
+    }
+    false
+  }
+
   // Binds each type parameter of the template from the wanted type's
   // arguments: each is a fresh variable bound once (the parser refuses a
   // repeated type parameter), so no binding conflicts.
   pub fn apply_want_args(origin: String, params: Array(String), has_want: Bool, want: Ty, keys: Array(String), vals: Array(Ty)) {
-    if has_want && want.origin == origin && want.ty_args.size == params.size {
+    if !has_want {
+      return
+    }
+    target: Ty? = nil
+    if want.origin == origin && want.ty_args.size == params.size {
+      target = want
+    } else if want.is_nilable() {
+      inner = ty_without_nil(want)
+      if inner.origin == origin && inner.ty_args.size == params.size {
+        target = inner
+      }
+    } else if want.is_union() {
+      found: Ty? = nil
+      hits = 0
+      for m in want.members {
+        if m.origin == origin && m.ty_args.size == params.size {
+          found = m
+          hits += 1
+        }
+      }
+      if hits == 1 {
+        target = found
+      }
+    }
+    if t = target {
       for i, param in params {
-        warg = want.ty_args[i]
+        warg = t.ty_args[i]
         if !type.ty_has_var(warg) {
           _ = unify_ty(ty_var(param), warg, keys, vals)
         }
@@ -5575,15 +5640,19 @@ pub class Checker {
     // a lambda) is checked after the others, which fix the parameters it
     // then takes: `Box { xs: [], v: 1 }` reads as `Box { v: 1, xs: [] }`.
     order: Array(Int) = []
+    later_fns: Array(Int) = []
     later: Array(Int) = []
     for oi in 0..expr.field_names.size {
       fv = expr.field_exprs[oi]
-      if fv.kind == ex_nil || fv.kind == ex_lambda || fv.kind == ex_enum_lit || is_empty_array(fv) || (fv.kind == ex_array && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && hash_needs_target_ty(fv)) || self.arg_is_deferred(fv) {
+      if fv.kind == ex_lambda || self.arg_is_deferred(fv) {
+        later_fns.push(oi)
+      } else if fv.kind == ex_nil || fv.kind == ex_enum_lit || is_empty_array(fv) || (fv.kind == ex_array && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && hash_needs_target_ty(fv)) {
         later.push(oi)
       } else {
         order.push(oi)
       }
     }
+    order.concat(later_fns)
     order.concat(later)
     k = 0
     while k < order.size {
@@ -5604,8 +5673,7 @@ pub class Checker {
       if p = pat {
         pat_ty = subst_ty(p, keys, vals)
         got = t_int()
-        if self.arg_is_deferred(value) && (pat_ty.is_fn() || (pat_ty.is_nilable() && ty_without_nil(pat_ty).is_fn())) {
-          want_fn = if pat_ty.is_fn() { pat_ty } else { ty_without_nil(pat_ty) }
+        if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(value) {
           got = self.check_fn_arg(value, want_fn)
         } else {
           got = check_expr_flag(value, !type.ty_has_var(pat_ty), pat_ty)
@@ -5623,7 +5691,7 @@ pub class Checker {
         got_exprs.push(value)
         unify_got = got
         if got.lit_arr && got.is_array() {
-          pt = if pat_ty.is_nilable() { ty_without_nil(pat_ty) } else { pat_ty }
+          pt = unwrap_container_target(pat_ty, false)
           if pt.is_set() {
             if elem = got.inner {
               unify_got = ty_set(elem, self.t_bool())
@@ -5788,9 +5856,10 @@ pub class Checker {
     if ct = const_read(expr) {
       return ct
     }
-    if has_want && (want.is_fn() || (want.is_nilable() && ty_without_nil(want).is_fn())) {
-      want_fn = if want.is_nilable() { ty_without_nil(want) } else { want }
-      return check_fn_ref(expr, want_fn)
+    if has_want {
+      if want_fn = self.unwrap_fn_ty(want) {
+        return check_fn_ref(expr, want_fn)
+      }
     }
     if got = check_fn_ref_bare(expr) {
       return got
@@ -5841,6 +5910,29 @@ pub class Checker {
     t_int()
   }
 
+  // Unwraps a nilable or union target to its unique numeric member, if any.
+  pub fn unwrap_numeric_target(want: Ty): Ty {
+    if want.is_nilable() {
+      return ty_without_nil(want)
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      hits = 0
+      for m in want.members {
+        if m.is_integer() || m.is_float() {
+          found = m
+          hits += 1
+        }
+      }
+      if hits == 1 {
+        if m = found {
+          return m
+        }
+      }
+    }
+    want
+  }
+
   // An integer literal's type: its suffix (u64), else the integer type
   // the context wants (UInt64, Int32, UInt32), else Int, a 64-bit
   // integer.
@@ -5849,7 +5941,7 @@ pub class Checker {
       return t_uint64()
     }
     if has_want {
-      w = if want.is_nilable() { ty_without_nil(want) } else { want }
+      w = unwrap_numeric_target(want)
       if w.is_uint64() {
         return t_uint64()
       }
@@ -5879,7 +5971,7 @@ pub class Checker {
   }
 
   pub fn check_integer(expr: Expr, has_want: Bool, want: Ty): Ty {
-    w = if has_want && want.is_nilable() { ty_without_nil(want) } else { want }
+    w = if has_want { unwrap_numeric_target(want) } else { want }
     if has_want && w.is_float() {
       return t_float()
     }
@@ -5905,7 +5997,7 @@ pub class Checker {
   // may be the minimum's (-2147483648 as Int32, -9223372036854775808 as
   // Int); an unsigned type has no negative literal.
   pub fn check_negated_literal(expr: Expr, lit: Expr, has_want: Bool, want: Ty): Ty {
-    w = if has_want && want.is_nilable() { ty_without_nil(want) } else { want }
+    w = if has_want { unwrap_numeric_target(want) } else { want }
     if has_want && w.is_float() {
       lit.ty = t_float()
       return t_float()
@@ -6023,31 +6115,105 @@ pub class Checker {
       }
       return false
     }
-    if p.is_nilable() {
-      // An optional container takes an empty literal as its value.
-      inner = ty_without_nil(p)
-      if !inner.is_union() {
-        return empty_fits(t, inner)
-      }
+    up = unwrap_container_target(p, t.is_hash() && !t.is_set())
+    if !up.same_as(p) {
+      return empty_fits(t, up)
     }
     if t.lit_has_nil {
       if t.is_array() {
         if p.is_array() {
           if elem = p.inner {
-            return elem.includes_nil() || elem.is_nil()
+            if !(elem.includes_nil() || elem.is_nil() || elem.is_var()) {
+              return false
+            }
+          } else {
+            return false
           }
+        } else {
+          return false
         }
-        return false
-      }
-      if t.is_hash() {
+      } else if t.is_hash() {
         if p.is_hash() && !p.is_set() {
           if v = p.val {
-            return v.includes_nil() || v.is_nil()
+            if !(v.includes_nil() || v.is_nil() || v.is_var()) {
+              return false
+            }
+          } else {
+            return false
           }
+        } else {
+          return false
         }
+      } else {
         return false
       }
-      return false
+    }
+    if (t.count & 2) != 0 {
+      elem_opt: Ty? = nil
+      if t.is_array() && p.is_array() {
+        elem_opt = p.inner
+      } else if t.is_hash() && p.is_hash() && !p.is_set() {
+        elem_opt = p.val
+      } else {
+        return false
+      }
+      if elem = elem_opt {
+        if !elem.is_var() {
+          ec_arr = unwrap_container_target(elem, false)
+          ec_hash = unwrap_container_target(elem, true)
+          nested_ok = false
+          if ec_arr.is_array() {
+            if inner2 = ec_arr.inner {
+              nested_ok = inner2.includes_nil() || inner2.is_nil() || inner2.is_var()
+            }
+          }
+          if !nested_ok && ec_hash.is_hash() && !ec_hash.is_set() {
+            if v2 = ec_hash.val {
+              nested_ok = v2.includes_nil() || v2.is_nil() || v2.is_var()
+            }
+          }
+          if !nested_ok {
+            return false
+          }
+        }
+      } else {
+        return false
+      }
+    }
+    if (t.count & 4) != 0 {
+      if t.is_array() {
+        if p.is_array() {
+          if elem = p.inner {
+            if !((elem.is_union() && !elem.is_nilable()) || elem.is_var() || elem.is_iface()) {
+              return false
+            }
+          } else {
+            return false
+          }
+        } else if p.is_set() {
+          if k = p.key {
+            if !((k.is_union() && !k.is_nilable()) || k.is_var() || k.is_iface()) {
+              return false
+            }
+          } else {
+            return false
+          }
+        } else {
+          return false
+        }
+      } else if t.is_hash() {
+        if p.is_hash() && !p.is_set() {
+          if v = p.val {
+            if !((v.is_union() && !v.is_nilable()) || v.is_var() || v.is_iface()) {
+              return false
+            }
+          } else {
+            return false
+          }
+        } else {
+          return false
+        }
+      }
     }
     (t.is_array() && (p.is_array() || p.is_set())) || (t.is_hash() && p.is_hash() && !p.is_set())
   }
@@ -6106,6 +6272,7 @@ pub class Checker {
   // A call's argument, checked before the call picks its function: a bare
   // integer literal may be above Int's range (the parameter decides).
   fn array_needs_target_ty(e: Expr): Bool {
+    first_bucket = 0
     for i, el in e.elems {
       if el.kind == ex_enum_lit || el.kind == ex_nil {
         return true
@@ -6118,6 +6285,14 @@ pub class Checker {
       }
       if el.kind == ex_hash_lit && el.elems.size > 0 && hash_needs_target_ty(el) {
         return true
+      }
+      b = lit_value_bucket(el)
+      if b != 0 {
+        if first_bucket == 0 {
+          first_bucket = b
+        } else if b != first_bucket {
+          return true
+        }
       }
     }
     false
@@ -6143,12 +6318,209 @@ pub class Checker {
     false
   }
 
+  fn array_has_nested_nil(e: Expr): Bool {
+    for el in e.elems {
+      if el.kind == ex_array && array_has_direct_nil(el) {
+        return true
+      }
+      if el.kind == ex_hash_lit && hash_has_direct_nil_val(el) {
+        return true
+      }
+    }
+    false
+  }
+
+  fn hash_has_nested_nil_val(e: Expr): Bool {
+    i = 0
+    while i + 1 < e.elems.size {
+      v = e.elems[i + 1]
+      if v.kind == ex_array && array_has_direct_nil(v) {
+        return true
+      }
+      if v.kind == ex_hash_lit && hash_has_direct_nil_val(v) {
+        return true
+      }
+      i += 2
+    }
+    false
+  }
+
+  fn coarse_bucket(b: Int): Int {
+    if b == 22 || b == 23 || b == 24 || b == 3 {
+      return 2
+    }
+    b
+  }
+
+  fn array_is_heterogeneous(e: Expr): Bool {
+    first_bucket = 0
+    for el in e.elems {
+      b = coarse_bucket(lit_value_bucket(el))
+      if b != 0 {
+        if first_bucket == 0 {
+          first_bucket = b
+        } else if b != first_bucket {
+          return true
+        }
+      }
+    }
+    false
+  }
+
+  fn hash_is_heterogeneous(e: Expr): Bool {
+    first_bucket = 0
+    i = 0
+    while i + 1 < e.elems.size {
+      b = coarse_bucket(lit_value_bucket(e.elems[i + 1]))
+      if b != 0 {
+        if first_bucket == 0 {
+          first_bucket = b
+        } else if b != first_bucket {
+          return true
+        }
+      }
+      i += 2
+    }
+    false
+  }
+
+  fn ty_bucket(t: Ty): Int {
+    if t.is_string() {
+      return 1
+    }
+    if t.is_int() {
+      return 2
+    }
+    if t.is_int32() {
+      return 22
+    }
+    if t.is_uint32() {
+      return 23
+    }
+    if t.is_uint64() {
+      return 24
+    }
+    if t.is_float() {
+      return 3
+    }
+    if t.is_bool() {
+      return 4
+    }
+    if t.is_array() {
+      return 5
+    }
+    if t.is_hash() {
+      return 6
+    }
+    if t.is_agg() || t.is_enum() || t.is_adt() {
+      return 7
+    }
+    if t.is_union() {
+      return 8
+    }
+    0
+  }
+
+  fn lightweight_expr_ty(e: Expr): Ty? {
+    if e.kind == ex_name {
+      if t = lookup(e.ident) {
+        return t
+      }
+      if t = implicit_field(e.ident) {
+        return t
+      }
+      return nil
+    }
+    if e.kind == ex_field {
+      if obj = e.object, ot = lightweight_expr_ty(obj) {
+        if ft = ot.field_named(e.ident) {
+          return ft
+        }
+        if e.ident == "size" && (ot.is_string() || ot.is_array() || ot.is_hash() || ot.is_buf() || ot.is_bytes()) {
+          return t_int()
+        }
+        found: Ty? = nil
+        hits = 0
+        for mi in method_indices_named(e.ident) {
+          ms = self.methods[mi]
+          if ms.is_method_of(ot) && !ms.node.type_method && arity_ok(ms.node, 0) && self.method_is_visible(ms.node, self.current_module) {
+            found = ms.ret
+            hits += 1
+          }
+        }
+        if hits == 1 {
+          if rt = found, !type.ty_has_var(rt) {
+            return rt
+          }
+        }
+      }
+      return nil
+    }
+    if e.kind == ex_call {
+      if recv = e.receiver {
+        if recv.kind == ex_name && self.known_mods.get(recv.ident).is_some() && qualifier_ok(recv.ident, self.current_module) {
+          found: Ty? = nil
+          hits = 0
+          for idx in fn_indices_named(e.callee) {
+            sig = self.functions[idx]
+            if sig.node.type_params.size == 0 && arity_ok(sig.node, e.args.size) && self.fn_is_visible_q(sig.node, self.current_module, recv.ident) {
+              found = sig.ret
+              hits += 1
+            }
+          }
+          if hits == 1 {
+            if rt = found, !type.ty_has_var(rt) {
+              return rt
+            }
+          }
+          return nil
+        }
+        if ot = lightweight_expr_ty(recv) {
+          found: Ty? = nil
+          hits = 0
+          for mi in method_indices_named(e.callee) {
+            ms = self.methods[mi]
+            if ms.is_method_of(ot) && !ms.node.type_method && arity_ok(ms.node, e.args.size) && self.method_is_visible(ms.node, self.current_module) {
+              found = ms.ret
+              hits += 1
+            }
+          }
+          if hits == 1 {
+            if rt = found, !type.ty_has_var(rt) {
+              return rt
+            }
+          }
+        }
+        return nil
+      }
+      found: Ty? = nil
+      hits = 0
+      for idx in fn_indices_named(e.callee) {
+        sig = self.functions[idx]
+        if sig.node.type_params.size == 0 && arity_ok(sig.node, e.args.size) && self.fn_is_visible_q(sig.node, self.current_module, "") {
+          found = sig.ret
+          hits += 1
+        }
+      }
+      if hits == 1 {
+        if rt = found, !type.ty_has_var(rt) {
+          return rt
+        }
+      }
+      return nil
+    }
+    nil
+  }
+
   fn lit_value_bucket(e: Expr): Int {
     k = e.kind
     if k == ex_string || k == ex_interp {
       return 1
     }
     if k == ex_int {
+      if e.int_suffix == "u64" {
+        return 24
+      }
       return 2
     }
     if k == ex_float {
@@ -6163,26 +6535,15 @@ pub class Checker {
     if k == ex_hash_lit {
       return 6
     }
-    if k == ex_name {
-      if t = lookup(e.ident) {
-        if t.is_string() {
-          return 1
-        }
-        if t.is_integer() {
-          return 2
-        }
-        if t.is_float() {
-          return 3
-        }
-        if t.is_bool() {
-          return 4
-        }
-        if t.is_array() {
-          return 5
-        }
-        if t.is_hash() {
-          return 6
-        }
+    if k == ex_struct {
+      return 7
+    }
+    if k == ex_name || k == ex_field || k == ex_call {
+      if t = lightweight_expr_ty(e) {
+        return ty_bucket(t)
+      }
+      if k == ex_call && e.callee == "new" {
+        return 7
       }
       return 0
     }
@@ -6208,6 +6569,15 @@ pub class Checker {
       }
       if lb == 3 || rb == 3 {
         return 3
+      }
+      if lb == 22 || rb == 22 {
+        return 22
+      }
+      if lb == 23 || rb == 23 {
+        return 23
+      }
+      if lb == 24 || rb == 24 {
+        return 24
       }
       if lb == 2 || rb == 2 {
         return 2
@@ -6390,6 +6760,12 @@ pub class Checker {
       if array_has_direct_nil(e) {
         et.lit_has_nil = true
       }
+      if array_has_nested_nil(e) {
+        et.count = et.count | 2
+      }
+      if array_is_heterogeneous(e) {
+        et.count = et.count | 4
+      }
       return et
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 && hash_needs_target_ty(e) {
@@ -6399,6 +6775,12 @@ pub class Checker {
       ht = empty_hash_ty()
       if hash_has_direct_nil_val(e) {
         ht.lit_has_nil = true
+      }
+      if hash_has_nested_nil_val(e) {
+        ht.count = ht.count | 2
+      }
+      if hash_is_heterogeneous(e) {
+        ht.count = ht.count | 4
       }
       return ht
     }
@@ -6492,9 +6874,10 @@ pub class Checker {
         return check_negated_literal(expr, inner, has_want, want)
       }
       got = t_int()
-      if has_want && (want.is_integer() || (want.is_float() && expr.op == tk_minus)) && is_lit_expr(inner) {
+      uw = if has_want { unwrap_numeric_target(want) } else { want }
+      if has_want && (uw.is_integer() || (uw.is_float() && expr.op == tk_minus)) && is_lit_expr(inner) {
         // `-(2 - 1)` and `~0` take their context's type (`u: UInt64 = ~0`).
-        got = check_expr_as(inner, want)
+        got = check_expr_as(inner, uw)
       } else {
         got = check_expr(inner)
       }
@@ -6770,6 +7153,10 @@ pub class Checker {
         kt = check_expr(known)
         self.register_spawn_pending_expr(known, "")
         st = check_expr_as(short, kt)
+        if kt.is_enum() && !user_op(kt, "==") && self.user_op_in_owner_mod(kt, "==") {
+          fail(expr.loc, "method ${kt.show()}.equals of module ${kt.mod_name} is private to its module; mark it pub")
+          return t_bool()
+        }
         if (kt.is_adt() || (kt.is_enum() && user_op(kt, "=="))) && st.same_as(kt) {
           expr.op_form = 0
           if !user_op(kt, "==") {
@@ -6810,8 +7197,9 @@ pub class Checker {
       // Two literals take the integer type the context wants (`x:
       // Int32 = 46340 * 46340`), as one literal does.
       left = t_int()
-      if has_want && is_lit_expr(l) && is_lit_expr(r) && ((want.is_integer() && (arith_op(op) || shift_op(op))) || (want.is_float() && float_arith_op(op))) {
-        left = check_expr_as(l, want)
+      bw = if has_want { unwrap_numeric_target(want) } else { want }
+      if has_want && is_lit_expr(l) && is_lit_expr(r) && ((bw.is_integer() && (arith_op(op) || shift_op(op))) || (bw.is_float() && float_arith_op(op))) {
+        left = check_expr_as(l, bw)
       } else {
         left = check_expr(l)
       }
@@ -7193,8 +7581,7 @@ pub class Checker {
   // (checker/match.av place_named_args), as a positional one would be.
   pub fn check_named_arg(arg: Expr, param: Ty): Ty {
     got = t_int()
-    if param.is_fn() || (param.is_nilable() && ty_without_nil(param).is_fn()) {
-      want_fn = if param.is_nilable() { ty_without_nil(param) } else { param }
+    if want_fn = self.unwrap_fn_ty(param) {
       if arg.kind == ex_lambda {
         got = check_fn_arg(arg, want_fn)
       } else if arg.kind == ex_name {
@@ -7414,7 +7801,7 @@ pub class Checker {
     if !t.lit_arr || type.ty_has_var(p) {
       return false
     }
-    wt = if p.is_nilable() { ty_without_nil(p) } else { p }
+    wt = unwrap_container_target(p, t.is_hash() && !t.is_set())
     if t.is_array() && wt.is_set() {
       if e = t.inner, k = wt.key {
         return ty_assignable(e, k)
@@ -7475,7 +7862,7 @@ pub class Checker {
           got = t
         }
         if el.kind == ex_array && el.elems.size == 0 {
-          we = if elem.is_nilable() { ty_without_nil(elem) } else { elem }
+          we = unwrap_container_target(elem, false)
           if we.is_array() || we.is_set() {
             if we.is_set() {
               if k = we.key {
@@ -7487,7 +7874,7 @@ pub class Checker {
           }
         }
         if el.kind == ex_hash_lit && el.elems.size == 0 {
-          we = if elem.is_nilable() { ty_without_nil(elem) } else { elem }
+          we = unwrap_container_target(elem, true)
           if we.is_hash() && !we.is_set() {
             if k = we.key {
               key_fns(k, el.loc)
@@ -7536,7 +7923,7 @@ pub class Checker {
           gv = t
         }
         if ve.kind == ex_array && ve.elems.size == 0 {
-          we = if wv.is_nilable() { ty_without_nil(wv) } else { wv }
+          we = unwrap_container_target(wv, false)
           if we.is_array() || we.is_set() {
             if we.is_set() {
               if k = we.key {
@@ -7549,7 +7936,7 @@ pub class Checker {
           }
         }
         if ve.kind == ex_hash_lit && ve.elems.size == 0 {
-          we = if wv.is_nilable() { ty_without_nil(wv) } else { wv }
+          we = unwrap_container_target(wv, true)
           if we.is_hash() && !we.is_set() {
             if k = we.key {
               key_fns(k, ve.loc)
@@ -7579,7 +7966,7 @@ pub class Checker {
     if (el.kind == ex_array && eg.is_array()) || (el.kind == ex_hash_lit && eg.is_hash()) {
       return lit_arr_fits(el, eg, we)
     }
-    we_inner = if we.is_nilable() { ty_without_nil(we) } else { we }
+    we_inner = unwrap_numeric_target(we)
     if is_lit_expr(el) && !lit_suffixed(el) && eg.is_numeric() && (we_inner.is_integer() || we_inner.is_float()) {
       if we_inner.is_unsigned() && el.kind == ex_unary && el.op == tk_minus {
         return false
@@ -7592,7 +7979,7 @@ pub class Checker {
     false
   }
 
-  fn unwrap_container_target(want: Ty, is_hash_lit: Bool): Ty {
+  pub fn unwrap_container_target(want: Ty, is_hash_lit: Bool): Ty {
     if want.is_nilable() {
       return ty_without_nil(want)
     }
@@ -7730,14 +8117,10 @@ pub class Checker {
     if (expr.kind == ex_array || expr.kind == ex_hash_lit) && is_empty_array_ty(got) {
       // `[]`, `[:]`, or deferred literals (`[:a, :b]`, heterogeneous hashes)
       // take the parameter's concrete array/hash/set type.
-      wt_deferred = if want.is_nilable() { ty_without_nil(want) } else { want }
-      nil_container_check = got.lit_has_nil && ((expr.kind == ex_array && (wt_deferred.is_array() || wt_deferred.is_set())) || (expr.kind == ex_hash_lit && wt_deferred.is_hash() && !wt_deferred.is_set()))
+      wt_deferred = unwrap_container_target(want, expr.kind == ex_hash_lit)
+      nil_container_check = (got.lit_has_nil || got.count != 0) && ((expr.kind == ex_array && (wt_deferred.is_array() || wt_deferred.is_set())) || (expr.kind == ex_hash_lit && wt_deferred.is_hash() && !wt_deferred.is_set()))
       if (empty_fits(got, want) || nil_container_check) && !type.ty_has_var(want) && !is_empty_array_ty(want) {
-        res = if want.is_nilable() {
-          check_expr_as(expr, ty_without_nil(want))
-        } else {
-          check_expr_as(expr, want)
-        }
+        res = check_expr_as(expr, wt_deferred)
         self.register_spawn_pending_expr(expr, "")
         return res
       }
@@ -7785,7 +8168,7 @@ pub class Checker {
         }
       }
     }
-    wt_lit = if want.is_nilable() { ty_without_nil(want) } else { want }
+    wt_lit = unwrap_numeric_target(want)
     if expr.kind == ex_int {
       widened = check_integer(expr, true, wt_lit)
       if ty_assignable(widened, want) {
@@ -7818,8 +8201,7 @@ pub class Checker {
     }
     for i, call_arg in expr.args {
       got = t_int()
-      if params[i].is_fn() || (params[i].is_nilable() && ty_without_nil(params[i]).is_fn()) {
-        want_fn = if params[i].is_nilable() { ty_without_nil(params[i]) } else { params[i] }
+      if want_fn = self.unwrap_fn_ty(params[i]) {
         if call_arg.kind == ex_lambda {
           got = check_fn_arg(call_arg, want_fn)
         } else if call_arg.kind == ex_name {
@@ -7960,16 +8342,20 @@ pub class Checker {
       self.current_module = saved_mod
       self.resolver.clear_tparams()
       order: Array(Int) = []
+      later_fns: Array(Int) = []
       later: Array(Int) = []
       for oi in 0..expr.args.size {
         pre.push(t_int())
         av = expr.args[oi]
-        if av.kind == ex_nil || av.kind == ex_lambda || av.kind == ex_enum_lit || is_empty_array(av) || (av.kind == ex_array && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && hash_needs_target_ty(av)) || self.arg_is_deferred(av) {
+        if av.kind == ex_lambda || self.arg_is_deferred(av) {
+          later_fns.push(oi)
+        } else if av.kind == ex_nil || av.kind == ex_enum_lit || is_empty_array(av) || (av.kind == ex_array && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && hash_needs_target_ty(av)) {
           later.push(oi)
         } else {
           order.push(oi)
         }
       }
+      order.concat(later_fns)
       order.concat(later)
       k = 0
       while k < order.size {
@@ -7978,8 +8364,7 @@ pub class Checker {
         got = t_int()
         if i < pats.size {
           pat_ty = subst_ty(pats[i], keys, vals)
-          if self.arg_is_deferred(expr.args[i]) && (pat_ty.is_fn() || (pat_ty.is_nilable() && ty_without_nil(pat_ty).is_fn())) {
-            want_fn = if pat_ty.is_fn() { pat_ty } else { ty_without_nil(pat_ty) }
+          if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(expr.args[i]) {
             got = self.check_fn_arg(expr.args[i], want_fn)
           } else {
             got = check_expr_flag(expr.args[i], !type.ty_has_var(pat_ty), pat_ty)
@@ -7994,7 +8379,7 @@ pub class Checker {
           }
           unify_got = got
           if got.lit_arr && got.is_array() {
-            pt = if pat_ty.is_nilable() { ty_without_nil(pat_ty) } else { pat_ty }
+            pt = unwrap_container_target(pat_ty, false)
             if pt.is_set() {
               if elem = got.inner {
                 unify_got = ty_set(elem, self.t_bool())
@@ -8076,8 +8461,7 @@ pub class Checker {
                   if self.arg_is_deferred(carg) {
                     if ci < csig.params.size {
                       cpty = csig.params[ci]
-                      if cpty.is_fn() || (cpty.is_nilable() && ty_without_nil(cpty).is_fn()) {
-                        want_fn = if cpty.is_fn() { cpty } else { ty_without_nil(cpty) }
+                      if want_fn = self.unwrap_fn_ty(cpty) {
                         if !self.deferred_arg_supplies_types(carg, want_fn) {
                           ok = false
                           break
@@ -8134,8 +8518,7 @@ pub class Checker {
             checked = false
             if isig = init_sig, i < isig.params.size && self.arg_is_deferred(arg) {
               pty = isig.params[i]
-              if pty.is_fn() || (pty.is_nilable() && ty_without_nil(pty).is_fn()) {
-                want_fn = if pty.is_fn() { pty } else { ty_without_nil(pty) }
+              if want_fn = self.unwrap_fn_ty(pty) {
                 arg_tys.push(self.check_fn_arg(arg, want_fn))
                 self.register_spawn_pending_expr(arg, "")
                 checked = true

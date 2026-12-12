@@ -289,10 +289,17 @@ pub fn (checker_self: Checker) unwrap_fn_ty(t: Ty): Ty? {
   if t.is_fn() {
     return t
   }
-  if t.is_nilable() {
-    u = ty_without_nil(t)
-    if u.is_fn() {
-      return u
+  if t.is_union() {
+    one: Ty? = nil
+    count = 0
+    for m in t.members {
+      if m.is_fn() {
+        one = m
+        count += 1
+      }
+    }
+    if f = one, count == 1 {
+      return f
     }
   }
   nil
@@ -492,9 +499,9 @@ pub fn lit_has_int_only_op(e: Expr): Bool {
 }
 
 // Whether an unsuffixed numeric literal expression fits a concrete numeric
-// (or nilable numeric) parameter type pty.
+// (or nilable/union numeric) parameter type pty.
 pub fn (checker_self: Checker) lit_numeric_fits(arg: Expr, got: Ty, pty: Ty): Bool {
-  wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+  wt = checker_self.unwrap_numeric_target(pty)
   if type.ty_has_var(wt) || !(wt.is_integer() || wt.is_float()) {
     return false
   }
@@ -519,14 +526,14 @@ pub fn (checker_self: Checker) lit_numeric_fits(arg: Expr, got: Ty, pty: Ty): Bo
 // integer parameter's (fit_call_arg types it once the function is
 // chosen).
 pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool {
-  if ty_assignable(got, pty) || checker_self.lit_set_fits(got, pty) || (pty.is_nilable() && checker_self.lit_set_fits(got, ty_without_nil(pty))) || checker_self.lit_arr_fits(arg, got, pty) {
+  if ty_assignable(got, pty) || checker_self.lit_set_fits(got, pty) || checker_self.lit_set_fits(got, checker_self.unwrap_container_target(pty, false)) || checker_self.lit_arr_fits(arg, got, pty) {
     return true
   }
   if checker_self.is_empty_array_ty(got) {
     return checker_self.empty_fits(got, pty) && !type.ty_has_var(pty)
   }
   if arg.kind == ex_hash_lit && got.is_hash() {
-    wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+    wt = checker_self.unwrap_container_target(pty, true)
     if wt.is_hash() && !wt.is_set() && !type.ty_has_var(wt) {
       if gk = got.key, gv = got.val, wk = wt.key, wv = wt.val {
         if ty_assignable(gk, wk) && ty_assignable(gv, wv) {
@@ -536,7 +543,7 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
     }
   }
   if arg.kind == ex_array && got.is_array() {
-    wt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
+    wt = checker_self.unwrap_container_target(pty, false)
     if wt.is_array() && !type.ty_has_var(wt) {
       if ge = got.inner, we = wt.inner {
         if ty_assignable(ge, we) {
@@ -562,12 +569,7 @@ pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, ke
   }
   actual = got
   if got.lit_arr {
-    pt = if pty.is_nilable() { ty_without_nil(pty) } else { pty }
-    if pt.is_set() {
-      if elem = got.inner {
-        actual = ty_set(elem, checker_self.t_bool())
-      }
-    }
+    actual = checker_self.coerce_lit_arr_for_pat(got, pty)
   }
   checker_self.unify_ty(pty, actual, keys, vals) || ty_assignable(actual, pty)
 }
