@@ -451,6 +451,14 @@ pub class Checker {
     self.weak_at = 0
   }
 
+  pub fn restore_err_state(c_mark: Int, was_failed: Bool, was_poisoned: Bool, was_weak_at: Int, was_err: CompileError?) {
+    self.errors.truncate(c_mark)
+    self.failed = was_failed
+    self.poisoned = was_poisoned
+    self.weak_at = was_weak_at
+    self.err = was_err
+  }
+
   // The cascade rule: an expression whose type already failed is not
   // reported again. Once a statement has an error (poisoned, cleared
   // before each statement), what reads the failed part (an operator, a
@@ -1302,7 +1310,7 @@ pub class Checker {
   }
 
   fn body_has_break_expr(e: Expr): Bool {
-    if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+    if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn" && e.receiver.is_nil() && !e.method_call && !e.indirect && !e.type_call && e.lib_name.size == 0 && e.block.is_some()) {
       return false
     }
     if e.kind == ex_switch {
@@ -4245,7 +4253,7 @@ pub class Checker {
               owner_hit = true
             }
           }
-          if owner_hit && arity_ok(ms.node, 0) {
+          if owner_hit && !ms.node.type_method && arity_ok(ms.node, 0) {
             has_zero = true
           }
         }
@@ -4274,7 +4282,7 @@ pub class Checker {
               owner_hit = true
             }
           }
-          if owner_hit && self.method_is_visible(ms.node, self.current_module) {
+          if owner_hit && !ms.node.type_method && self.method_is_visible(ms.node, self.current_module) {
             has_method = true
           }
         }
@@ -5691,6 +5699,85 @@ pub class Checker {
     false
   }
 
+  fn infer_struct_field(expr: Expr, tmpl: StructDef, names: Array(String), patterns: Array(Ty), i: Int, seen: Hash(String, Int), keys: Array(String), vals: Array(Ty), gots: Array(Ty), got_names: Array(String), got_exprs: Array(Expr)) {
+    fname = expr.field_names[i]
+    value = expr.field_exprs[i]
+    if prev = seen.get(fname) {
+      fail(value.loc, "duplicate field ${fname}")
+    }
+    seen[fname] = 1
+    pat: Ty? = nil
+    for j, name in names {
+      if name == fname {
+        pat = patterns[j]
+      }
+    }
+    if p = pat {
+      pat_ty = subst_ty(p, keys, vals)
+      if type.ty_has_var(pat_ty) && ((value.kind == ex_array && array_needs_target_ty(value)) || (value.kind == ex_hash_lit && hash_needs_target_ty(value)) || (is_tuple_lit(value) && tuple_needs_target_ty(value))) {
+        saved_err_c = self.infer_err_params
+        self.infer_err_params = []
+        for b in tmpl.param_bounds {
+          if b.iface.name == "Error" && b.iface.args.size == 0 {
+            self.infer_err_params.push(b.param)
+          }
+        }
+        inferred_c = self.infer_deferred_container_lit(value, pat_ty, keys, vals)
+        self.infer_err_params = saved_err_c
+        if inferred_c {
+          pat_ty = subst_ty(p, keys, vals)
+        }
+      }
+      got = t_int()
+      if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(value) {
+        got = self.check_fn_arg(value, want_fn)
+      } else {
+        got = check_expr_flag(value, !type.ty_has_var(pat_ty), pat_ty)
+      }
+      self.register_spawn_pending_expr(value, "")
+      if value.kind == ex_array && value.elems.size > 0 && got.is_array() {
+        if elem = got.inner {
+          t_lit = ty_array(elem)
+          t_lit.lit_arr = true
+          got = t_lit
+        }
+      } else if value.kind == ex_hash_lit && value.elems.size > 0 && got.is_hash() && !got.is_set() {
+        if gk = got.key, gv = got.val {
+          t_lit = ty_hash(gk, gv)
+          t_lit.lit_arr = true
+          got = t_lit
+        }
+      }
+      gots.push(got)
+      got_names.push(fname)
+      got_exprs.push(value)
+      unify_got = got
+      if got.lit_arr || is_tuple_lit_with_container(value) {
+        unify_got = self.coerce_lit_expr_for_pat(value, got, pat_ty)
+      }
+      saved_err = self.infer_err_params
+      self.infer_err_params = []
+      for b in tmpl.param_bounds {
+        if b.iface.name == "Error" && b.iface.args.size == 0 {
+          self.infer_err_params.push(b.param)
+        }
+      }
+      unified = unify_ty(pat_ty, unify_got, keys, vals)
+      self.infer_err_params = saved_err
+      if !unified {
+        if type.ty_has_var(pat_ty) {
+          fail(value.loc, "cannot infer type argument: field ${fname} is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${tmpl.name}(...) { ... })")
+        } else if type.ty_has_var(p) {
+          fail(value.loc, "conflicting type arguments: field ${fname} is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
+        } else {
+          fail(value.loc, "field ${fname} is ${show_beside(got, pat_ty)}, expected ${show_beside(pat_ty, got)}")
+        }
+      }
+    } else {
+      fail(value.loc, "no field ${fname} on ${tmpl.name}")
+    }
+  }
+
   pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty, pinned: Bool): Ty {
     drop_struct_defaults(expr)
     params = tmpl.type_params
@@ -5731,95 +5818,90 @@ pub class Checker {
         } else {
           later_fns.push(oi)
         }
-      } else if fv.kind == ex_nil || fv.kind == ex_enum_lit || is_empty_array(fv) || (fv.kind == ex_array && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && hash_needs_target_ty(fv)) {
+      } else if fv.kind == ex_nil || fv.kind == ex_enum_lit || is_empty_array(fv) || (fv.kind == ex_array && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && hash_needs_target_ty(fv)) || (is_tuple_lit(fv) && tuple_needs_target_ty(fv)) {
         later.push(oi)
       } else {
         order.push(oi)
       }
     }
     order.concat(later_typed_fns)
-    order.concat(later_fns)
-    order.concat(later)
-    k = 0
-    while k < order.size {
-      i = order[k]
-      k += 1
-      fname = expr.field_names[i]
-      value = expr.field_exprs[i]
-      if prev = seen.get(fname) {
-        fail(value.loc, "duplicate field ${fname}")
-      }
-      seen[fname] = 1
-      pat: Ty? = nil
-      for j, name in names {
-        if name == fname {
-          pat = patterns[j]
+    for i in order {
+      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs)
+    }
+    // Pre-infer type parameters from non-empty deferred containers/tuples
+    // before checking unannotated lambdas so lambdas see those bindings.
+    if later_fns.size > 0 && later.size > 0 {
+      saved_err_c = self.infer_err_params
+      self.infer_err_params = []
+      for b in tmpl.param_bounds {
+        if b.iface.name == "Error" && b.iface.args.size == 0 {
+          self.infer_err_params.push(b.param)
         }
       }
-      if p = pat {
-        pat_ty = subst_ty(p, keys, vals)
-        if type.ty_has_var(pat_ty) && ((value.kind == ex_array && array_needs_target_ty(value)) || (value.kind == ex_hash_lit && hash_needs_target_ty(value))) {
-          saved_err_c = self.infer_err_params
-          self.infer_err_params = []
-          for b in tmpl.param_bounds {
-            if b.iface.name == "Error" && b.iface.args.size == 0 {
-              self.infer_err_params.push(b.param)
+      for li in later {
+        fv = expr.field_exprs[li]
+        if (fv.kind == ex_array && fv.elems.size > 0 && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && fv.elems.size > 0 && hash_needs_target_ty(fv)) || (is_tuple_lit(fv) && fv.field_exprs.size > 0 && tuple_needs_target_ty(fv)) {
+          fname = expr.field_names[li]
+          for j, name in names {
+            if name == fname {
+              pat_ty = subst_ty(patterns[j], keys, vals)
+              if type.ty_has_var(pat_ty) {
+                _ = self.infer_deferred_container_lit(fv, pat_ty, keys, vals)
+              }
+              break
             }
           }
-          inferred_c = self.infer_deferred_container_lit(value, pat_ty, keys, vals)
-          self.infer_err_params = saved_err_c
-          if inferred_c {
-            pat_ty = subst_ty(p, keys, vals)
-          }
         }
-        got = t_int()
-        if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(value) {
-          got = self.check_fn_arg(value, want_fn)
-        } else {
-          got = check_expr_flag(value, !type.ty_has_var(pat_ty), pat_ty)
-        }
-        self.register_spawn_pending_expr(value, "")
-        if value.kind == ex_array && value.elems.size > 0 && got.is_array() {
-          if elem = got.inner {
-            t_lit = ty_array(elem)
-            t_lit.lit_arr = true
-            got = t_lit
-          }
-        } else if value.kind == ex_hash_lit && value.elems.size > 0 && got.is_hash() && !got.is_set() {
-          if gk = got.key, gv = got.val {
-            t_lit = ty_hash(gk, gv)
-            t_lit.lit_arr = true
-            got = t_lit
-          }
-        }
-        gots.push(got)
-        got_names.push(fname)
-        got_exprs.push(value)
-        unify_got = got
-        if got.lit_arr {
-          unify_got = self.coerce_lit_arr_for_pat(got, pat_ty)
-        }
-        saved_err = self.infer_err_params
-        self.infer_err_params = []
-        for b in tmpl.param_bounds {
-          if b.iface.name == "Error" && b.iface.args.size == 0 {
-            self.infer_err_params.push(b.param)
-          }
-        }
-        unified = unify_ty(pat_ty, unify_got, keys, vals)
-        self.infer_err_params = saved_err
-        if !unified {
-          if type.ty_has_var(pat_ty) {
-            fail(value.loc, "cannot infer type argument: field ${fname} is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${tmpl.name}(...) { ... })")
-          } else if type.ty_has_var(p) {
-            fail(value.loc, "conflicting type arguments: field ${fname} is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
-          } else {
-            fail(value.loc, "field ${fname} is ${show_beside(got, pat_ty)}, expected ${show_beside(pat_ty, got)}")
-          }
-        }
-      } else {
-        fail(value.loc, "no field ${fname} on ${tmpl.name}")
       }
+      self.infer_err_params = saved_err_c
+    }
+    // Fixed-point pass over unannotated lambdas so cross-lambda inference
+    // works regardless of field order.
+    fn_done: Array(Int) = []
+    for fi0 in 0..later_fns.size {
+      fn_done.push(0)
+    }
+    empty_bound: Array(String) = []
+    progress = true
+    while progress && !self.has_err() {
+      progress = false
+      for fi in 0..later_fns.size {
+        if fn_done[fi] == 0 {
+          idx = later_fns[fi]
+          fname = expr.field_names[idx]
+          value = expr.field_exprs[idx]
+          ready = true
+          for j, name in names {
+            if name == fname {
+              pat_ty = subst_ty(patterns[j], keys, vals)
+              fn_want = self.unwrap_fn_ty(pat_ty) ?? pat_ty
+              if fn_want.is_fn() && self.fn_param_needs_type_bound(fn_want, empty_bound) && !self.deferred_arg_supplies_types(value, fn_want) {
+                ready = false
+              }
+              break
+            }
+          }
+          if !ready {
+            continue
+          }
+          fn_done[fi] = 1
+          progress = true
+          infer_struct_field(expr, tmpl, names, patterns, idx, seen, keys, vals, gots, got_names, got_exprs)
+          if self.has_err() {
+            break
+          }
+        }
+      }
+    }
+    if !self.has_err() {
+      for fi in 0..later_fns.size {
+        if fn_done[fi] == 0 {
+          infer_struct_field(expr, tmpl, names, patterns, later_fns[fi], seen, keys, vals, gots, got_names, got_exprs)
+        }
+      }
+    }
+    for i in later {
+      infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs)
     }
     if solved = solved_args(params, keys, vals, expr.loc) {
       inst_mod = expr.mod_name
@@ -6306,6 +6388,12 @@ pub class Checker {
       }
       return false
     }
+    if t.is_struct() && t.origin.starts_with("Tuple") && t.ty_args.size > 0 && t.ty_args[0].is_void() {
+      if pt = unwrap_tuple_target(p, t.origin) {
+        return pt.ty_args.size == t.ty_args.size
+      }
+      return false
+    }
     up = unwrap_container_target(p, t.is_hash() && !t.is_set())
     if !up.same_as(p) {
       return empty_fits(t, up)
@@ -6398,16 +6486,37 @@ pub class Checker {
         }
       } else if t.is_hash() {
         if p.is_hash() && !p.is_set() {
+          k_ok = false
+          if k = p.key {
+            k_ok = (k.is_union() && !k.is_nilable()) || k.is_var() || k.is_iface()
+          }
+          v_ok = false
           if v = p.val {
-            if !((v.is_union() && !v.is_nilable()) || v.is_var() || v.is_iface()) {
-              return false
-            }
-          } else {
+            v_ok = (v.is_union() && !v.is_nilable()) || v.is_var() || v.is_iface()
+          }
+          if !k_ok && !v_ok {
             return false
           }
         } else {
           return false
         }
+      }
+    }
+    if (t.count & 16) != 0 {
+      elem_opt: Ty? = nil
+      if t.is_array() && p.is_array() {
+        elem_opt = p.inner
+      } else if t.is_hash() && p.is_hash() && !p.is_set() {
+        elem_opt = p.val
+      } else {
+        return false
+      }
+      if elem = elem_opt {
+        if !(self.unwrap_fn_ty(elem).is_some() || elem.is_var()) {
+          return false
+        }
+      } else {
+        return false
       }
     }
     (t.is_array() && (p.is_array() || p.is_set())) || (t.is_hash() && p.is_hash() && !p.is_set())
@@ -6447,6 +6556,56 @@ pub class Checker {
     ty_array(t_void())
   }
 
+  pub fn empty_tuple_ty(arity: Int): Ty {
+    args: Array(Ty) = []
+    for ti in 0..arity {
+      args.push(t_void())
+    }
+    ty_app(tyk_struct, "Tuple${arity}", "Tuple${arity}", "", args)
+  }
+
+  pub fn is_tuple_lit(e: Expr): Bool {
+    e.kind == ex_struct && e.mod_name.size == 0 && e.type_args.size == 0 && e.type_name.starts_with("Tuple") && e.type_name.size > 5 && e.type_name == "Tuple${e.field_exprs.size}"
+  }
+
+  pub fn is_tuple_lit_with_container(e: Expr): Bool {
+    if !is_tuple_lit(e) {
+      return false
+    }
+    for fe in e.field_exprs {
+      if (fe.kind == ex_array && fe.elems.size > 0) || (fe.kind == ex_hash_lit && fe.elems.size > 0) || is_tuple_lit_with_container(fe) {
+        return true
+      }
+    }
+    false
+  }
+
+  pub fn unwrap_tuple_target(want: Ty, origin: String): Ty? {
+    if want.is_struct() && want.origin == origin {
+      return want
+    }
+    if want.is_nilable() {
+      inner = ty_without_nil(want)
+      if inner.is_struct() && inner.origin == origin {
+        return inner
+      }
+    }
+    if want.is_union() {
+      found: Ty? = nil
+      hits = 0
+      for m in want.members {
+        if m.is_struct() && m.origin == origin {
+          found = m
+          hits += 1
+        }
+      }
+      if hits == 1 {
+        return found
+      }
+    }
+    nil
+  }
+
   pub fn is_empty_array_ty(t: Ty): Bool {
     if t.is_enum() && t.name.starts_with(":") {
       return true
@@ -6461,15 +6620,80 @@ pub class Checker {
         return k.is_void()
       }
     }
+    if t.is_struct() && t.origin.starts_with("Tuple") && t.ty_args.size > 0 && t.ty_args[0].is_void() {
+      return true
+    }
+    false
+  }
+
+  fn elem_is_unannotated_fn(el: Expr): Bool {
+    if el.kind == ex_lambda {
+      return !fn_arg_supplies_own_types(el)
+    }
+    if el.kind == ex_name && self.arg_is_deferred(el) {
+      has_fn = false
+      for fi in fn_indices_named(el.ident) {
+        sig = self.functions[fi]
+        if sig.name == el.ident && self.fn_is_visible(sig.node, self.current_module) && !self.sig_is_instance(sig) {
+          has_fn = true
+          break
+        }
+      }
+      return has_fn && !fn_arg_supplies_own_types(el)
+    }
+    if el.kind == ex_field && self.arg_is_deferred(el) {
+      return !fn_arg_supplies_own_types(el)
+    }
+    false
+  }
+
+  fn array_has_unannotated_fn(e: Expr): Bool {
+    for el in e.elems {
+      if elem_is_unannotated_fn(el) {
+        return true
+      }
+    }
+    false
+  }
+
+  fn hash_has_unannotated_fn_val(e: Expr): Bool {
+    i = 0
+    while i + 1 < e.elems.size {
+      if elem_is_unannotated_fn(e.elems[i + 1]) {
+        return true
+      }
+      i += 2
+    }
+    false
+  }
+
+  pub fn tuple_needs_target_ty(e: Expr): Bool {
+    for fe in e.field_exprs {
+      if fe.kind == ex_enum_lit || is_empty_array(fe) {
+        return true
+      }
+      if fe.kind == ex_array && fe.elems.size > 0 && array_needs_target_ty(fe) {
+        return true
+      }
+      if fe.kind == ex_hash_lit && fe.elems.size > 0 && hash_needs_target_ty(fe) {
+        return true
+      }
+      if is_tuple_lit(fe) && tuple_needs_target_ty(fe) {
+        return true
+      }
+      if elem_is_unannotated_fn(fe) {
+        return true
+      }
+    }
     false
   }
 
   // A call's argument, checked before the call picks its function: a bare
   // integer literal may be above Int's range (the parameter decides).
   fn array_needs_target_ty(e: Expr): Bool {
-    first_bucket = 0
+    first_tag = ""
     for i, el in e.elems {
-      if el.kind == ex_enum_lit || el.kind == ex_nil {
+      if el.kind == ex_enum_lit || el.kind == ex_nil || elem_is_unannotated_fn(el) {
         return true
       }
       if i == 0 && is_empty_array(el) {
@@ -6481,11 +6705,14 @@ pub class Checker {
       if el.kind == ex_hash_lit && el.elems.size > 0 && hash_needs_target_ty(el) {
         return true
       }
-      b = lit_value_bucket(el)
-      if b != 0 {
-        if first_bucket == 0 {
-          first_bucket = b
-        } else if b != first_bucket {
+      if is_tuple_lit(el) && tuple_needs_target_ty(el) {
+        return true
+      }
+      tag = lit_value_tag(el, false)
+      if tag.size > 0 {
+        if first_tag.size == 0 {
+          first_tag = tag
+        } else if tag != first_tag {
           return true
         }
       }
@@ -6567,21 +6794,14 @@ pub class Checker {
     false
   }
 
-  fn coarse_bucket(b: Int): Int {
-    if b == 22 || b == 23 || b == 24 || b == 3 {
-      return 2
-    }
-    b
-  }
-
   fn array_is_heterogeneous(e: Expr): Bool {
-    first_bucket = 0
+    first_tag = ""
     for el in e.elems {
-      b = coarse_bucket(lit_value_bucket(el))
-      if b != 0 {
-        if first_bucket == 0 {
-          first_bucket = b
-        } else if b != first_bucket {
+      tag = lit_value_tag(el, true)
+      if tag.size > 0 {
+        if first_tag.size == 0 {
+          first_tag = tag
+        } else if tag != first_tag {
           return true
         }
       }
@@ -6590,14 +6810,23 @@ pub class Checker {
   }
 
   fn hash_is_heterogeneous(e: Expr): Bool {
-    first_bucket = 0
+    first_ktag = ""
+    first_vtag = ""
     i = 0
     while i + 1 < e.elems.size {
-      b = coarse_bucket(lit_value_bucket(e.elems[i + 1]))
-      if b != 0 {
-        if first_bucket == 0 {
-          first_bucket = b
-        } else if b != first_bucket {
+      kt = lit_value_tag(e.elems[i], true)
+      if kt.size > 0 {
+        if first_ktag.size == 0 {
+          first_ktag = kt
+        } else if kt != first_ktag {
+          return true
+        }
+      }
+      vt = lit_value_tag(e.elems[i + 1], true)
+      if vt.size > 0 {
+        if first_vtag.size == 0 {
+          first_vtag = vt
+        } else if vt != first_vtag {
           return true
         }
       }
@@ -6606,41 +6835,98 @@ pub class Checker {
     false
   }
 
-  fn ty_bucket(t: Ty): Int {
+  fn ty_tag(t: Ty, coarse: Bool): String {
     if t.is_string() {
-      return 1
+      return "str"
     }
     if t.is_int() {
-      return 2
+      return if coarse { "num" } else { "int" }
     }
     if t.is_int32() {
-      return 22
+      return if coarse { "num" } else { "i32" }
     }
     if t.is_uint32() {
-      return 23
+      return if coarse { "num" } else { "u32" }
     }
     if t.is_uint64() {
-      return 24
+      return if coarse { "num" } else { "u64" }
     }
     if t.is_float() {
-      return 3
+      return if coarse { "num" } else { "flt" }
     }
     if t.is_bool() {
-      return 4
+      return "bool"
+    }
+    if t.is_fn() {
+      return "fn"
     }
     if t.is_array() {
-      return 5
+      if e = t.inner {
+        et = ty_tag(e, coarse)
+        if et.size > 0 {
+          return "arr[${et}]"
+        }
+      }
+      return "arr"
+    }
+    if t.is_set() {
+      if k = t.key {
+        kt = ty_tag(k, coarse)
+        if kt.size > 0 {
+          return "set[${kt}]"
+        }
+      }
+      return "set"
     }
     if t.is_hash() {
-      return 6
+      kt = if k = t.key { ty_tag(k, coarse) } else { "" }
+      vt = if v = t.val { ty_tag(v, coarse) } else { "" }
+      if kt.size > 0 || vt.size > 0 {
+        return "hash[${kt}:${vt}]"
+      }
+      return "hash"
+    }
+    if t.is_struct() && t.origin.starts_with("Tuple") && t.ty_args.size > 0 {
+      b = Buf.new()
+      b.push_str("tup(")
+      for idx, a in t.ty_args {
+        if idx > 0 {
+          b.push_str(",")
+        }
+        at = ty_tag(a, coarse)
+        if at.size == 0 {
+          return ""
+        }
+        b.push_str(at)
+      }
+      b.push_str(")")
+      return b.to_s()
     }
     if t.is_agg() || t.is_enum() || t.is_adt() {
-      return 7
+      base = if t.origin.size > 0 { t.origin } else { t.name }
+      q = if t.mod_name.size > 0 { "${t.mod_name}.${base}" } else { base }
+      if t.ty_args.size > 0 {
+        b = Buf.new()
+        b.push_str("nom:${q}(")
+        for idx, a in t.ty_args {
+          if idx > 0 {
+            b.push_str(",")
+          }
+          at = ty_tag(a, coarse)
+          if at.size == 0 {
+            return "nom:${q}"
+          }
+          b.push_str(at)
+        }
+        b.push_str(")")
+        return b.to_s()
+      }
+      return "nom:${q}"
     }
     if t.is_union() {
-      return 8
+      return "union"
     }
-    0
+    ""
   }
 
   fn lightweight_expr_ty(e: Expr): Ty? {
@@ -6734,91 +7020,198 @@ pub class Checker {
     nil
   }
 
-  fn lit_value_bucket(e: Expr): Int {
+  fn lit_value_tag(e: Expr, coarse: Bool): String {
     k = e.kind
     if k == ex_string || k == ex_interp {
-      return 1
+      return "str"
     }
     if k == ex_int {
-      if e.int_suffix == "u64" {
-        return 24
+      if coarse {
+        return "num"
       }
-      return 2
+      if e.int_suffix == "u64" {
+        return "u64"
+      }
+      return "int"
     }
     if k == ex_float {
-      return 3
+      return if coarse { "num" } else { "flt" }
     }
     if k == ex_bool {
-      return 4
+      return "bool"
+    }
+    if k == ex_lambda {
+      return "fn"
     }
     if k == ex_array {
-      return 5
+      if e.elems.size == 0 {
+        return ""
+      }
+      for el in e.elems {
+        et = lit_value_tag(el, coarse)
+        if et.size > 0 {
+          return "arr[${et}]"
+        }
+      }
+      return "arr"
     }
     if k == ex_hash_lit {
-      return 6
+      if e.elems.size == 0 {
+        return ""
+      }
+      kt = ""
+      vt = ""
+      hi = 0
+      while hi + 1 < e.elems.size {
+        if kt.size == 0 {
+          kt = lit_value_tag(e.elems[hi], coarse)
+        }
+        if vt.size == 0 {
+          vt = lit_value_tag(e.elems[hi + 1], coarse)
+        }
+        if kt.size > 0 && vt.size > 0 {
+          break
+        }
+        hi += 2
+      }
+      if kt.size > 0 || vt.size > 0 {
+        return "hash[${kt}:${vt}]"
+      }
+      return "hash"
     }
     if k == ex_struct {
-      return 7
+      if is_tuple_lit(e) {
+        b = Buf.new()
+        b.push_str("tup(")
+        for idx, fe in e.field_exprs {
+          if idx > 0 {
+            b.push_str(",")
+          }
+          ft = lit_value_tag(fe, coarse)
+          if ft.size == 0 {
+            return ""
+          }
+          b.push_str(ft)
+        }
+        b.push_str(")")
+        return b.to_s()
+      }
+      if e.mod_name.size > 0 {
+        if qualifier_ok(e.mod_name, self.current_module) {
+          if st = self.resolver.get_named_in(e.mod_name, e.type_name), !st.template {
+            return ty_tag(st, coarse)
+          }
+        }
+        return "nom:${e.mod_name}.${e.type_name}"
+      }
+      if st = self.resolver.get_named_for(self.current_module, e.type_name), !st.template {
+        return ty_tag(st, coarse)
+      }
+      if e.type_name.size > 0 {
+        return "nom:${e.type_name}"
+      }
+      return ""
     }
     if k == ex_name || k == ex_field || k == ex_call {
       if t = lightweight_expr_ty(e) {
-        return ty_bucket(t)
+        return ty_tag(t, coarse)
       }
       if k == ex_call && e.callee == "new" {
-        return 7
+        if r = e.receiver {
+          flat = flatten_type_chain(r)
+          cname = ""
+          cmod = ""
+          if flat.kind == ex_name {
+            cname = flat.ident
+          } else if flat.kind == ex_field {
+            cname = flat.ident
+            if obj = flat.object, obj.kind == ex_name {
+              cmod = obj.ident
+            }
+          } else if flat.kind == ex_call {
+            cname = flat.callee
+            if r2 = flat.receiver, r2.kind == ex_name {
+              cmod = r2.ident
+            }
+          }
+          if cname.size > 0 {
+            if cmod.size > 0 {
+              if qualifier_ok(cmod, self.current_module) {
+                if st = self.resolver.get_named_in(cmod, cname), !st.template {
+                  return ty_tag(st, coarse)
+                }
+              }
+              return "nom:${cmod}.${cname}"
+            }
+            if st = self.resolver.get_named_for(self.current_module, cname), !st.template {
+              return ty_tag(st, coarse)
+            }
+            return "nom:${cname}"
+          }
+        }
       }
-      return 0
+      return ""
     }
     if k == ex_unary {
       if e.op == tk_bang {
-        return 4
+        return "bool"
       }
       if u = e.inner {
-        return lit_value_bucket(u)
+        return lit_value_tag(u, coarse)
       }
-      return 0
+      return ""
     }
     if k == ex_binary {
       if e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq || e.op == tk_amp_amp || e.op == tk_pipe_pipe {
-        return 4
+        return "bool"
       }
-      lb = if l = e.left { lit_value_bucket(l) } else { 0 }
-      rb = if r = e.right { lit_value_bucket(r) } else { 0 }
-      if lb == 7 || rb == 7 {
-        return 0
+      lb = if l = e.left { lit_value_tag(l, coarse) } else { "" }
+      rb = if r = e.right { lit_value_tag(r, coarse) } else { "" }
+      if lb.starts_with("nom:") || rb.starts_with("nom:") || lb.starts_with("tup(") || rb.starts_with("tup(") {
+        return ""
       }
       if e.op == tk_plus {
-        if lb == 1 || rb == 1 {
-          return 1
+        if lb == "str" || rb == "str" {
+          return "str"
         }
       }
-      if lb == 3 || rb == 3 {
-        return 3
+      if coarse {
+        if lb == "num" || rb == "num" {
+          return "num"
+        }
+        if e.op != tk_plus {
+          return "num"
+        }
+        return ""
       }
-      if lb == 22 || rb == 22 {
-        return 22
+      if lb == "flt" || rb == "flt" {
+        return "flt"
       }
-      if lb == 23 || rb == 23 {
-        return 23
+      if lb == "i32" || rb == "i32" {
+        return "i32"
       }
-      if lb == 24 || rb == 24 {
-        return 24
+      if lb == "u32" || rb == "u32" {
+        return "u32"
       }
-      if lb == 2 || rb == 2 {
-        return 2
+      if lb == "u64" || rb == "u64" {
+        return "u64"
+      }
+      if lb == "int" || rb == "int" {
+        return "int"
       }
       if e.op != tk_plus {
-        return 2
+        return "int"
       }
     }
-    0
+    ""
   }
 
   fn hash_needs_target_ty(e: Expr): Bool {
     if e.elems.size == 0 {
       return false
     }
-    first_bucket = 0
+    first_ktag = ""
+    first_vtag = ""
     i = 0
     while i + 1 < e.elems.size {
       k = e.elems[i]
@@ -6831,8 +7224,19 @@ pub class Checker {
       if k.kind == ex_hash_lit && hash_needs_target_ty(k) {
         return true
       }
+      if is_tuple_lit(k) && tuple_needs_target_ty(k) {
+        return true
+      }
+      kt = lit_value_tag(k, false)
+      if kt.size > 0 {
+        if first_ktag.size == 0 {
+          first_ktag = kt
+        } else if kt != first_ktag {
+          return true
+        }
+      }
       v = e.elems[i + 1]
-      if v.kind == ex_enum_lit || v.kind == ex_nil || is_empty_array(v) {
+      if v.kind == ex_enum_lit || v.kind == ex_nil || is_empty_array(v) || elem_is_unannotated_fn(v) {
         return true
       }
       if v.kind == ex_array && array_needs_target_ty(v) {
@@ -6841,11 +7245,14 @@ pub class Checker {
       if v.kind == ex_hash_lit && hash_needs_target_ty(v) {
         return true
       }
-      b = lit_value_bucket(v)
-      if b != 0 {
-        if first_bucket == 0 {
-          first_bucket = b
-        } else if b != first_bucket {
+      if is_tuple_lit(v) && tuple_needs_target_ty(v) {
+        return true
+      }
+      vt = lit_value_tag(v, false)
+      if vt.size > 0 {
+        if first_vtag.size == 0 {
+          first_vtag = vt
+        } else if vt != first_vtag {
           return true
         }
       }
@@ -6994,6 +7401,9 @@ pub class Checker {
       if array_has_nested_heterogeneous(e) {
         et.count = et.count | 8
       }
+      if array_has_unannotated_fn(e) {
+        et.count = et.count | 16
+      }
       return et
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 && hash_needs_target_ty(e) {
@@ -7013,7 +7423,16 @@ pub class Checker {
       if hash_has_nested_heterogeneous(e) {
         ht.count = ht.count | 8
       }
+      if hash_has_unannotated_fn_val(e) {
+        ht.count = ht.count | 16
+      }
       return ht
+    }
+    if is_tuple_lit(e) && tuple_needs_target_ty(e) {
+      if expr_has_spawn(e) {
+        self.pre_register_deferred_spawns(e)
+      }
+      return empty_tuple_ty(e.field_exprs.size)
     }
     if e.kind == ex_hash_lit && e.elems.size > 0 {
       got = check_expr(e)
@@ -8255,7 +8674,7 @@ pub class Checker {
     }
     for mi in method_indices_named("initialize") {
       sig = self.methods[mi]
-      if sig.is_method_of(wt) && expr.args.size <= sig.params.size && arity_ok(sig.node, expr.args.size) {
+      if !sig.node.type_method && sig.is_method_of(wt) && expr.args.size <= sig.params.size && arity_ok(sig.node, expr.args.size) {
         ok = true
         for ai in 0..expr.args.size {
           ae = expr.args[ai]
@@ -8446,6 +8865,17 @@ pub class Checker {
       if t = expr.ty {
         return t
       }
+    }
+    if expr.kind == ex_struct && is_empty_array_ty(got) {
+      if wt = unwrap_tuple_target(want, expr.type_name), !type.ty_has_var(want) && !is_empty_array_ty(want) {
+        res = check_expr_as(expr, wt)
+        self.register_spawn_pending_expr(expr, "")
+        return res
+      }
+      if !type.ty_has_var(want) {
+        fail(expr.loc, "tuple literal cannot be used as ${want.show()}")
+      }
+      return want
     }
     if (expr.kind == ex_array || expr.kind == ex_hash_lit) && is_empty_array_ty(got) {
       // `[]`, `[:]`, or deferred literals (`[:a, :b]`, heterogeneous hashes)
@@ -8666,11 +9096,185 @@ pub class Checker {
 
   pub fn template_initialize(cdef: ClassDef): Function? {
     for method in cdef.methods {
-      if method.name == "initialize" {
+      if !method.type_method && method.name == "initialize" {
         return method
       }
     }
     nil
+  }
+
+  fn template_initializes(cdef: ClassDef, argc: Int): Array(Function) {
+    out: Array(Function) = []
+    for method in cdef.methods {
+      if !method.type_method && method.name == "initialize" && arity_ok(method, argc) {
+        out.push(method)
+      }
+    }
+    out
+  }
+
+  fn infer_new_arg(expr: Expr, cdef: ClassDef, pats: Array(Ty), i: Int, keys: Array(String), vals: Array(Ty), pre: Array(Ty)) {
+    got = t_int()
+    if i < pats.size {
+      pat_ty = subst_ty(pats[i], keys, vals)
+      if type.ty_has_var(pat_ty) && ((expr.args[i].kind == ex_array && array_needs_target_ty(expr.args[i])) || (expr.args[i].kind == ex_hash_lit && hash_needs_target_ty(expr.args[i])) || (is_tuple_lit(expr.args[i]) && tuple_needs_target_ty(expr.args[i]))) {
+        saved_err_c = self.infer_err_params
+        self.infer_err_params = []
+        for b in cdef.param_bounds {
+          if b.iface.name == "Error" && b.iface.args.size == 0 {
+            self.infer_err_params.push(b.param)
+          }
+        }
+        inferred_c = self.infer_deferred_container_lit(expr.args[i], pat_ty, keys, vals)
+        self.infer_err_params = saved_err_c
+        if inferred_c {
+          pat_ty = subst_ty(pats[i], keys, vals)
+        }
+      }
+      if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(expr.args[i]) {
+        got = self.check_fn_arg(expr.args[i], want_fn)
+      } else {
+        got = check_expr_flag(expr.args[i], !type.ty_has_var(pat_ty), pat_ty)
+      }
+      self.register_spawn_pending_expr(expr.args[i], "")
+      if expr.args[i].kind == ex_array && expr.args[i].elems.size > 0 && got.is_array() {
+        if elem = got.inner {
+          t_lit = ty_array(elem)
+          t_lit.lit_arr = true
+          got = t_lit
+        }
+      } else if expr.args[i].kind == ex_hash_lit && expr.args[i].elems.size > 0 && got.is_hash() && !got.is_set() {
+        if gk = got.key, gv = got.val {
+          t_lit = ty_hash(gk, gv)
+          t_lit.lit_arr = true
+          got = t_lit
+        }
+      }
+      unify_got = got
+      if got.lit_arr || is_tuple_lit_with_container(expr.args[i]) {
+        unify_got = self.coerce_lit_expr_for_pat(expr.args[i], got, pat_ty)
+      }
+      saved_err = self.infer_err_params
+      self.infer_err_params = []
+      for b in cdef.param_bounds {
+        if b.iface.name == "Error" && b.iface.args.size == 0 {
+          self.infer_err_params.push(b.param)
+        }
+      }
+      unified = unify_ty(pat_ty, unify_got, keys, vals)
+      self.infer_err_params = saved_err
+      if !unified {
+        if type.ty_has_var(pat_ty) {
+          fail(expr.args[i].loc, "cannot infer type argument: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${cdef.name}(...).new(...))")
+        } else if type.ty_has_var(pats[i]) {
+          fail(expr.args[i].loc, "conflicting type arguments: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
+        } else {
+          fail(expr.args[i].loc, "argument ${i + 1} of ${cdef.name}.new is ${got.show()}, expected ${pat_ty.show()}")
+        }
+      }
+    } else {
+      got = check_expr(expr.args[i])
+      self.register_spawn_pending_expr(expr.args[i], "")
+    }
+    pre[i] = got
+  }
+
+  fn infer_new_with_init(expr: Expr, cdef: ClassDef, init: Function, params: Array(String), keys: Array(String), vals: Array(Ty), pre: Array(Ty)) {
+    self.resolver.set_tparams(params)
+    saved_mod = self.current_module
+    self.current_module = cdef.mod_name
+    pats: Array(Ty) = []
+    for param in init.params {
+      pats.push(resolve_value_in_module(param.type))
+      self.pull_resolve()
+    }
+    self.current_module = saved_mod
+    self.resolver.clear_tparams()
+    order: Array(Int) = []
+    later_typed_fns: Array(Int) = []
+    later_fns: Array(Int) = []
+    later: Array(Int) = []
+    for oi in 0..expr.args.size {
+      pre.push(t_int())
+      av = expr.args[oi]
+      if av.kind == ex_lambda || self.arg_is_deferred(av) {
+        if fn_arg_supplies_own_types(av) {
+          later_typed_fns.push(oi)
+        } else {
+          later_fns.push(oi)
+        }
+      } else if av.kind == ex_nil || av.kind == ex_enum_lit || is_empty_array(av) || (av.kind == ex_array && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && hash_needs_target_ty(av)) || (is_tuple_lit(av) && tuple_needs_target_ty(av)) {
+        later.push(oi)
+      } else {
+        order.push(oi)
+      }
+    }
+    order.concat(later_typed_fns)
+    for i in order {
+      infer_new_arg(expr, cdef, pats, i, keys, vals, pre)
+    }
+    if later_fns.size > 0 && later.size > 0 {
+      saved_err_c = self.infer_err_params
+      self.infer_err_params = []
+      for b in cdef.param_bounds {
+        if b.iface.name == "Error" && b.iface.args.size == 0 {
+          self.infer_err_params.push(b.param)
+        }
+      }
+      for li in later {
+        if li < pats.size {
+          av = expr.args[li]
+          if (av.kind == ex_array && av.elems.size > 0 && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && av.elems.size > 0 && hash_needs_target_ty(av)) || (is_tuple_lit(av) && av.field_exprs.size > 0 && tuple_needs_target_ty(av)) {
+            pat_ty = subst_ty(pats[li], keys, vals)
+            if type.ty_has_var(pat_ty) {
+              _ = self.infer_deferred_container_lit(av, pat_ty, keys, vals)
+            }
+          }
+        }
+      }
+      self.infer_err_params = saved_err_c
+    }
+    fn_done: Array(Int) = []
+    for fi0 in 0..later_fns.size {
+      fn_done.push(0)
+    }
+    empty_bound: Array(String) = []
+    progress = true
+    while progress && !self.has_err() {
+      progress = false
+      for fi in 0..later_fns.size {
+        if fn_done[fi] == 0 {
+          idx = later_fns[fi]
+          ready = true
+          if idx < pats.size {
+            pat_ty = subst_ty(pats[idx], keys, vals)
+            fn_want = self.unwrap_fn_ty(pat_ty) ?? pat_ty
+            if fn_want.is_fn() && self.fn_param_needs_type_bound(fn_want, empty_bound) && !self.deferred_arg_supplies_types(expr.args[idx], fn_want) {
+              ready = false
+            }
+          }
+          if !ready {
+            continue
+          }
+          fn_done[fi] = 1
+          progress = true
+          infer_new_arg(expr, cdef, pats, idx, keys, vals, pre)
+          if self.has_err() {
+            break
+          }
+        }
+      }
+    }
+    if !self.has_err() {
+      for fi in 0..later_fns.size {
+        if fn_done[fi] == 0 {
+          infer_new_arg(expr, cdef, pats, later_fns[fi], keys, vals, pre)
+        }
+      }
+    }
+    for i in later {
+      infer_new_arg(expr, cdef, pats, i, keys, vals, pre)
+    }
   }
 
   pub fn infer_new(expr: Expr, recv: Expr, cdef: ClassDef, mod_name: String, has_want: Bool, want: Ty, pinned: Bool): Ty {
@@ -8680,107 +9284,55 @@ pub class Checker {
     vals: Array(Ty) = []
     apply_want_args(cdef.name, params, has_want, want, keys, vals)
     pre: Array(Ty) = []
-    if init = template_initialize(cdef) {
-      self.resolver.set_tparams(params)
-      saved_mod = self.current_module
-      self.current_module = cdef.mod_name
-      pats: Array(Ty) = []
-      for param in init.params {
-        pats.push(resolve_value_in_module(param.type))
-        self.pull_resolve()
-      }
-      self.current_module = saved_mod
-      self.resolver.clear_tparams()
-      order: Array(Int) = []
-      later_typed_fns: Array(Int) = []
-      later_fns: Array(Int) = []
-      later: Array(Int) = []
-      for oi in 0..expr.args.size {
-        pre.push(t_int())
-        av = expr.args[oi]
-        if av.kind == ex_lambda || self.arg_is_deferred(av) {
-          if fn_arg_supplies_own_types(av) {
-            later_typed_fns.push(oi)
-          } else {
-            later_fns.push(oi)
+    inits = template_initializes(cdef, expr.args.size)
+    if inits.size == 1 {
+      infer_new_with_init(expr, cdef, inits[0], params, keys, vals, pre)
+    } else if inits.size > 1 {
+      matched = false
+      for cand in inits {
+        saved_err_mark = self.errors.pushes
+        saved_failed = self.failed
+        saved_poisoned = self.poisoned
+        saved_weak_at = self.weak_at
+        saved_err_obj = self.err
+        saved_r_mark = self.resolver.errors.pushes
+        saved_r_pulled = self.resolver_pulled
+        saved_r_pushes = self.resolver_pushes
+        saved_r_hidden = self.resolver_hidden
+        c_keys: Array(String) = []
+        c_vals: Array(Ty) = []
+        apply_want_args(cdef.name, params, has_want, want, c_keys, c_vals)
+        c_pre: Array(Ty) = []
+        infer_new_with_init(expr, cdef, cand, params, c_keys, c_vals, c_pre)
+        all_bound = true
+        for tp in params {
+          if subst_get(c_keys, c_vals, tp).is_nil() {
+            all_bound = false
+            break
           }
-        } else if av.kind == ex_nil || av.kind == ex_enum_lit || is_empty_array(av) || (av.kind == ex_array && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && hash_needs_target_ty(av)) {
-          later.push(oi)
-        } else {
-          order.push(oi)
         }
-      }
-      order.concat(later_typed_fns)
-      order.concat(later_fns)
-      order.concat(later)
-      k = 0
-      while k < order.size {
-        i = order[k]
-        k += 1
-        got = t_int()
-        if i < pats.size {
-          pat_ty = subst_ty(pats[i], keys, vals)
-          if type.ty_has_var(pat_ty) && ((expr.args[i].kind == ex_array && array_needs_target_ty(expr.args[i])) || (expr.args[i].kind == ex_hash_lit && hash_needs_target_ty(expr.args[i]))) {
-            saved_err_c = self.infer_err_params
-            self.infer_err_params = []
-            for b in cdef.param_bounds {
-              if b.iface.name == "Error" && b.iface.args.size == 0 {
-                self.infer_err_params.push(b.param)
-              }
-            }
-            inferred_c = self.infer_deferred_container_lit(expr.args[i], pat_ty, keys, vals)
-            self.infer_err_params = saved_err_c
-            if inferred_c {
-              pat_ty = subst_ty(pats[i], keys, vals)
-            }
-          }
-          if want_fn = self.unwrap_fn_ty(pat_ty), self.arg_is_deferred(expr.args[i]) {
-            got = self.check_fn_arg(expr.args[i], want_fn)
-          } else {
-            got = check_expr_flag(expr.args[i], !type.ty_has_var(pat_ty), pat_ty)
-          }
-          self.register_spawn_pending_expr(expr.args[i], "")
-          if expr.args[i].kind == ex_array && expr.args[i].elems.size > 0 && got.is_array() {
-            if elem = got.inner {
-              t_lit = ty_array(elem)
-              t_lit.lit_arr = true
-              got = t_lit
-            }
-          } else if expr.args[i].kind == ex_hash_lit && expr.args[i].elems.size > 0 && got.is_hash() && !got.is_set() {
-            if gk = got.key, gv = got.val {
-              t_lit = ty_hash(gk, gv)
-              t_lit.lit_arr = true
-              got = t_lit
-            }
-          }
-          unify_got = got
-          if got.lit_arr {
-            unify_got = self.coerce_lit_arr_for_pat(got, pat_ty)
-          }
-          saved_err = self.infer_err_params
-          self.infer_err_params = []
-          for b in cdef.param_bounds {
-            if b.iface.name == "Error" && b.iface.args.size == 0 {
-              self.infer_err_params.push(b.param)
-            }
-          }
-          unified = unify_ty(pat_ty, unify_got, keys, vals)
-          self.infer_err_params = saved_err
-          if !unified {
-            if type.ty_has_var(pat_ty) {
-              fail(expr.args[i].loc, "cannot infer type argument: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, which does not fix ${pat_ty.show()}; write the type (${cdef.name}(...).new(...))")
-            } else if type.ty_has_var(pats[i]) {
-              fail(expr.args[i].loc, "conflicting type arguments: argument ${i + 1} of ${cdef.name}.new is ${got.show()}, and the type arguments make it ${pat_ty.show()}")
-            } else {
-              fail(expr.args[i].loc, "argument ${i + 1} of ${cdef.name}.new is ${got.show()}, expected ${pat_ty.show()}")
-            }
-          }
-        } else {
-          got = check_expr(expr.args[i])
-          self.register_spawn_pending_expr(expr.args[i], "")
+        if self.errors.pushes == saved_err_mark && all_bound {
+          keys = c_keys
+          vals = c_vals
+          pre = c_pre
+          matched = true
+          break
         }
-        pre[i] = got
+        self.errors.truncate(saved_err_mark)
+        self.failed = saved_failed
+        self.poisoned = saved_poisoned
+        self.weak_at = saved_weak_at
+        self.err = saved_err_obj
+        self.resolver.errors.truncate(saved_r_mark)
+        self.resolver_pulled = saved_r_pulled
+        self.resolver_pushes = saved_r_pushes
+        self.resolver_hidden = saved_r_hidden
       }
+      if !matched {
+        infer_new_with_init(expr, cdef, inits[0], params, keys, vals, pre)
+      }
+    } else if init = template_initialize(cdef) {
+      infer_new_with_init(expr, cdef, init, params, keys, vals, pre)
     } else {
       if expr.args.size != 0 {
         fail(expr.loc, "${cdef.name}.new takes no arguments")
@@ -8807,7 +9359,7 @@ pub class Checker {
       shown = ty.show()
       init_sigs: Array(FuncSig) = []
       for mi in method_indices_named("initialize") {
-        if self.methods[mi].is_method_of(ty) {
+        if !self.methods[mi].node.type_method && self.methods[mi].is_method_of(ty) {
           init_sigs.push(self.methods[mi])
         }
       }
@@ -8879,7 +9431,15 @@ pub class Checker {
                   narrowed.push(csig)
                 }
               }
-              narrowed = self.prefer_array_literals(narrowed, pre_tys)
+              def_mask: Array(Int) = []
+              for pc in pre_checked {
+                if pc {
+                  def_mask.push(0)
+                } else {
+                  def_mask.push(1)
+                }
+              }
+              narrowed = self.prefer_array_literals(narrowed, pre_tys, def_mask)
               if narrowed.size == 1 {
                 init_sig = narrowed[0]
               }

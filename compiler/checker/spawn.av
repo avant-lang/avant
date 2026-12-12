@@ -14,6 +14,10 @@ import checker.names
 import checker
 import receiver_writes
 
+pub fn is_builtin_spawn_call(e: Expr): Bool {
+  e.kind == ex_call && e.callee == "spawn" && e.receiver.is_nil() && !e.method_call && !e.indirect && !e.type_call && e.lib_name.size == 0 && e.block.is_some()
+}
+
 // std.sync's Channel and Mutex cross a task as shared handles: that
 // is their purpose. A class of another module with one of those
 // names is an ordinary class (before, any class named Channel or
@@ -706,7 +710,7 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
     return
   }
   if e.kind == ex_call {
-    if e.callee == "initialize" && !e.indirect {
+    if e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 {
       if rec = e.receiver, rt = rec.ty, rt.is_class() && rt.is_const {
         checker_self.fail(e.loc, "cannot call initialize directly on const class ${rt.show()}: a const class sets its fields only when constructed via new")
         return
@@ -1746,7 +1750,7 @@ pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self
     return
   }
   if e.kind == ex_call {
-    if e.callee == "initialize" && !e.indirect {
+    if e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 {
       if rec = e.receiver, ot = rec.ty, ot.is_class() {
         for i, ht in checker_self.handle_tys {
           if ot.name == ht.name && ot.mod_name == ht.mod_name {
@@ -3815,7 +3819,7 @@ pub fn (checker_self: Checker) scan_pending_expr_mode(expr: Expr, may_clear: Boo
 // embedded in a deferred array/hash literal argument (whose full type-check
 // waits for fit_call_arg once the callee's parameter type is known).
 pub fn (checker_self: Checker) pre_register_deferred_spawns(e: Expr) {
-  if e.kind == ex_call && e.callee == "spawn" {
+  if is_builtin_spawn_call(e) {
     if b = e.block {
       for st in b.body {
         checker_self.pre_register_spawn_stmt(st)
@@ -4263,7 +4267,7 @@ pub fn (checker_self: Checker) block_returns(body: Array(Stmt)): Bool {
 }
 
 fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: String, shadowed: Array(String)) {
-  if e.kind == ex_call && e.callee == "spawn" {
+  if is_builtin_spawn_call(e) {
     eff_handle = if shadow_list_has(shadowed, handle) { "" } else { handle }
     for i, cap_name in e.cap_names {
       if checker_self.ty_needs_share_freeze(e.cap_tys[i]) {

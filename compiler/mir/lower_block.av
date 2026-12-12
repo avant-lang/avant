@@ -255,7 +255,11 @@ pub fn (lw: MirLower) block_value_scoped(bl: Block, cont: Int, exit: Int): MOper
     return b.c_bool(false)
   }
   if x = last.expr, last.kind == st_expr {
+    lw.lw_heads.push(cont)
+    lw.lw_exits.push(exit)
     v = lw.lower_expr(x)
+    lw.lw_heads.pop()
+    lw.lw_exits.pop()
     if lw.failed() || !lw.open_now() {
       lw.scope_end(mark)
       return b.c_bool(false)
@@ -420,7 +424,11 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
           }
         }
       } else if x = last.expr, last.kind == st_expr {
+        lw.lw_heads.push(step)
+        lw.lw_exits.push(exit)
         v = lw.lower_coerced(x, et, want)
+        lw.lw_heads.pop()
+        lw.lw_exits.pop()
         if lw.failed() {
           lw.lw_cl.box_ready = ready
           return zero
@@ -887,7 +895,15 @@ pub fn (lw: MirLower) lam_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int,
             b.unreachable()
           }
         } else {
+          if cont >= 0 {
+            lw.lw_heads.push(cont)
+            lw.lw_exits.push(exit)
+          }
           v = lw.lower_coerced(x, mty, want)
+          if cont >= 0 {
+            lw.lw_heads.pop()
+            lw.lw_exits.pop()
+          }
           if !lw.failed() && lw.open_now() {
             lw.at(x.loc)
             b.assign(b.pl(slot), b.rv_use(v))
@@ -1017,7 +1033,11 @@ pub fn (lw: MirLower) verb_value_scoped(bl: Block, want: Ty, mty: Int, cont: Int
     return b.c_i32(0)
   }
   if x = last.expr, last.kind == st_expr {
+    lw.lw_heads.push(cont)
+    lw.lw_exits.push(exit)
     v = lw.lower_coerced(x, mty, want)
+    lw.lw_heads.pop()
+    lw.lw_exits.pop()
     if lw.failed() || !lw.open_now() {
       lw.scope_end(mark)
       return b.c_i32(0)

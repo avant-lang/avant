@@ -474,7 +474,7 @@ pub fn (checker_self: Checker) guard_returns_reaches(w: GuardWalk, body: Array(S
 }
 
 pub fn (checker_self: Checker) guard_returns_reaches_expr(w: GuardWalk, e: Expr): Bool {
-  if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+  if e.kind == ex_lambda || is_builtin_spawn_call(e) {
     return false
   }
   if b = e.block {
@@ -809,7 +809,7 @@ pub fn (checker_self: Checker) guard_replay_inward_stmt(w: GuardWalk, st: Stmt, 
 
 pub fn (checker_self: Checker) guard_replay_inward_expr(w: GuardWalk, e: Expr, base_scope: Int): Bool {
   k = e.kind
-  if k == ex_lambda || (k == ex_call && e.callee == "spawn") {
+  if k == ex_lambda || is_builtin_spawn_call(e) {
     return true
   }
   if k == ex_switch {
@@ -1414,7 +1414,7 @@ pub fn (checker_self: Checker) with_returns_ok(body: Array(Stmt), fresh: Set(Str
 }
 
 pub fn (checker_self: Checker) with_returns_expr(e: Expr, fresh: Set(String)): Bool {
-  if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+  if e.kind == ex_lambda || is_builtin_spawn_call(e) {
     return true
   }
   if b = e.block {
@@ -1468,7 +1468,7 @@ pub fn (checker_self: Checker) guard_fresh_try_ok(body: Array(Stmt)): Bool {
 }
 
 pub fn (checker_self: Checker) guard_fresh_try_expr(e: Expr): Bool {
-  if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+  if e.kind == ex_lambda || is_builtin_spawn_call(e) {
     return true
   }
   if e.kind == ex_try {
@@ -2139,22 +2139,16 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     callee.ident = e.callee
     checker_self.guard_name(w, callee)
   }
-  if e.callee == "spawn" && !e.method_call {
-    is_spawn = true
-    if r = e.receiver {
-      is_spawn = false
-    }
-    if is_spawn {
-      if w.consume && w.task && !w.passed && e.loc.show() == w.call_loc {
-        // The spawn that takes the name: its block owns it from here.
-        checker_self.guard_consume_at(w, e)
-        return
-      }
-      if b = e.block {
-        checker_self.guard_captured_body(w, b)
-      }
+  if is_builtin_spawn_call(e) {
+    if w.consume && w.task && !w.passed && e.loc.show() == w.call_loc {
+      // The spawn that takes the name: its block owns it from here.
+      checker_self.guard_consume_at(w, e)
       return
     }
+    if b = e.block {
+      checker_self.guard_captured_body(w, b)
+    }
+    return
   }
   if w.consume && !w.passed && e.callee == w.verb && e.loc.show() == w.call_loc {
     if recv0 = e.receiver {
@@ -3383,7 +3377,7 @@ pub fn (checker_self: Checker) cw_returns_root(w: ClassWalk, body: Array(Stmt)):
 }
 
 pub fn (checker_self: Checker) cw_returns_expr(w: ClassWalk, e: Expr): Int {
-  if e.kind == ex_lambda || (e.kind == ex_call && e.callee == "spawn") {
+  if e.kind == ex_lambda || is_builtin_spawn_call(e) {
     return 0
   }
   bits = 0

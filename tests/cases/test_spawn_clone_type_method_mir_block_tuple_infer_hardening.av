@@ -1,0 +1,371 @@
+// Regression tests covering clone and spawn call-shape isolation guards,
+// type-level method filtering across compiler checks, cross-module transitive
+// generic bound privacy and mutual recursion, parser field-parameter and
+// macro-spliced new restrictions, MIR value-block defer/return and Void|Error
+// switch arms and empty task blocks, and generic tuple/container literal and
+// fixed-point lambda inference.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Clone and spawn call-shape isolation guards.
+  t.test("clone-and-spawn-call-shape-isolation-guards", () {
+    // 1a. Type.clone() is not treated as a fresh Array.clone() by Mutex.new.
+    p_type_clone = "${dir}/type_clone_mutex.av"
+    _ = fs.write(p_type_clone, "import std.sync\n\nconst frozen = [1, 2, 3]\n\nstruct Holder {\n  fn self.clone: Array(Int) {\n    frozen\n  }\n}\n\nfn main {\n  m = sync.Mutex.new(Holder.clone())\n  m.with (xs) {\n    xs.push(4)\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_type_clone]) {
+      t.check(res.status > 0 && res.status < 128, "Type.clone() smuggling frozen const array into Mutex.new is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Mutex"), "Type.clone() rejection reports Mutex freshness error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_clone_mutex.av")
+    }
+
+    // 1b. Type.clone() is not treated as a fresh clone when returning from Mutex.with.
+    p_type_clone_with = "${dir}/type_clone_mutex_with.av"
+    _ = fs.write(p_type_clone_with, "import std.sync\n\nconst frozen = [1, 2, 3]\n\nstruct Holder {\n  fn self.clone: Array(Int) {\n    frozen\n  }\n}\n\nfn main {\n  m = sync.Mutex.new([1])\n  out = m.with (xs) {\n    xs.push(2)\n    Holder.clone()\n  }\n  out.push(9)\n}\n")
+    if res = process.output(compiler, ["check", p_type_clone_with]) {
+      t.check(res.status > 0 && res.status < 128, "Type.clone() smuggling frozen const array out of Mutex.with is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("Mutex.with"), "Type.clone() return rejection reports Mutex.with freshness error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_clone_mutex_with.av")
+    }
+
+    // 1c. Macro-spliced fn #("spawn") is rejected as a keyword so non-builtin
+    // spawn methods cannot be forged.
+    p_splice_spawn = "${dir}/splice_spawn_keyword.av"
+    _ = fs.write(p_splice_spawn, "struct Runner {\n  quote {\n    fn #(\"spawn\")(x: Int): Int {\n      x\n    }\n  }\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_splice_spawn]) {
+      t.check(res.status > 0 && res.status < 128, "macro-spliced fn spawn is rejected as a keyword: ${res.stderr}")
+      t.check(res.stderr.contains("keyword"), "macro-spliced fn spawn reports keyword error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check splice_spawn_keyword.av")
+    }
+
+    // 1d. Non-builtin method, type-method, and indirect calls cannot bypass
+    // Mutex.with return/inward escape checks, hide inner spawn share-freezing,
+    // or hide break in definite-return analysis.
+    p_call_ret = "${dir}/call_mutex_return_escape.av"
+    _ = fs.write(p_call_ret, "import std.sync\n\nstruct Runner {\n  fn run(x: Int): Int {\n    x\n  }\n}\n\nfn leak(m: sync.Mutex(Array(Int))): Array(Int) {\n  r = Runner {}\n  m.with (xs) {\n    _ = r.run(if true { return xs } else { 0 })\n  }\n  []\n}\n\nfn main {\n  m = sync.Mutex.new([1])\n  puts(leak(m).size)\n}\n")
+    if res = process.output(compiler, ["check", p_call_ret]) {
+      t.check(res.status > 0 && res.status < 128, "method call cannot bypass Mutex.with return escape check: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check call_mutex_return_escape.av")
+    }
+
+    p_hidden_spawn = "${dir}/call_hides_inner_spawn.av"
+    _ = fs.write(p_hidden_spawn, "struct Runner {\n  fn self.wrap(h: JoinHandle(Int)): JoinHandle(Int) {\n    h\n  }\n}\n\nfn main {\n  xs = [1, 2]\n  h = Runner.wrap(spawn {\n    xs.size\n  })\n  xs.push(3)\n  _ = h.join()\n}\n")
+    if res = process.output(compiler, ["check", p_hidden_spawn]) {
+      t.check(res.status > 0 && res.status < 128, "type call cannot hide inner spawn share-freezing of a mutated array: ${res.stderr}")
+      t.check(res.stderr.contains("xs"), "hidden inner spawn rejection names the mutated array xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check call_hides_inner_spawn.av")
+    }
+
+    p_hidden_break = "${dir}/call_hides_break.av"
+    _ = fs.write(p_hidden_break, "struct Runner {\n  fn run(x: Int): Int {\n    x\n  }\n}\n\nfn bad(r: Runner): Int {\n  while true {\n    _ = r.run(if true { break } else { 0 })\n    return 1\n  }\n}\n\nfn main {\n  puts(bad(Runner {}))\n}\n")
+    if res = process.output(compiler, ["check", p_hidden_break]) {
+      t.check(res.status > 0 && res.status < 128, "method call cannot hide break in definite-return analysis: ${res.stderr}")
+      t.check(res.stderr.contains("return") || res.stderr.contains("bad"), "hidden break rejection reports missing return: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check call_hides_break.av")
+    }
+
+    // 1e. Valid ConstCls.initialize() type method is allowed on a const class.
+    p_const_type_init = "${dir}/const_class_type_initialize.av"
+    _ = fs.write(p_const_type_init, "const class Cfg {\n  pub val: Int\n\n  fn initialize(self.val) {}\n\n  fn self.initialize: Cfg {\n    Cfg.new(42)\n  }\n}\n\nfn main {\n  c = Cfg.initialize()\n  puts(c.val)\n}\n")
+    if res = process.output(compiler, ["run", p_const_type_init]) {
+      t.check_eq(res.status, 0, "const class type method initialize compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "const class type method initialize returns expected instance")
+    } else _ {
+      t.fail("failed to run const_class_type_initialize.av")
+    }
+    nil
+  })
+
+  // 2. Type-level method (fn self.*) filtering across compiler checks.
+  t.test("type-level-method-filtering", () {
+    // 2a. struct with equals + fn self.hash(h: Hasher) is rejected as Hash key.
+    p_hash_key = "${dir}/type_method_hash_key.av"
+    _ = fs.write(p_hash_key, "struct K {\n  v: Int\n\n  fn equals(other: K): Bool {\n    self.v == other.v\n  }\n\n  fn self.hash(h: Hasher) {\n    h.add(1)\n  }\n}\n\nfn main {\n  m: Hash(K, Int) = [:]\n  m[K { v: 1 }] = 10\n  puts(m.size)\n}\n")
+    if res = process.output(compiler, ["check", p_hash_key]) {
+      t.check(res.status > 0 && res.status < 128, "struct with only fn self.hash is rejected as Hash key: ${res.stderr}")
+      t.check(res.stderr.contains("hash"), "Hash key rejection mentions missing hash method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_method_hash_key.av")
+    }
+
+    // 2b. struct with fn self.compare compiles cleanly without broken < derivation,
+    // and enum with fn self.to_s still prints its variant name.
+    p_cmp_enum = "${dir}/type_method_compare_and_enum_to_s.av"
+    _ = fs.write(p_cmp_enum, "struct S {\n  v: Int\n\n  fn self.compare(other: S): Int {\n    other.v\n  }\n}\n\nenum Color {\n  red\n  blue\n\n  fn self.to_s: String {\n    \"ColorType\"\n  }\n}\n\nfn main {\n  c = Color.red\n  s = S { v: 5 }\n  puts(\"\${S.compare(s)}:\${c}:\${Color.to_s()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_cmp_enum]) {
+      t.check_eq(res.status, 0, "struct with fn self.compare and enum with fn self.to_s compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "5:red:ColorType", "enum prints variant name while type methods remain callable on the type")
+    } else _ {
+      t.fail("failed to run type_method_compare_and_enum_to_s.av")
+    }
+
+    // 2c. struct S: Show with only fn self.show is rejected as missing witness.
+    p_iface_show = "${dir}/type_method_show_witness.av"
+    _ = fs.write(p_iface_show, "interface Show {\n  fn show: String\n}\n\nstruct S: Show {\n  v: Int\n\n  fn self.show: String {\n    \"S\"\n  }\n}\n\nfn main {\n  s = S { v: 1 }\n  puts(s.v)\n}\n")
+    if res = process.output(compiler, ["check", p_iface_show]) {
+      t.check(res.status > 0 && res.status < 128, "struct with only fn self.show is rejected as missing interface witness: ${res.stderr}")
+      t.check(res.stderr.contains("show"), "missing Show witness diagnostic mentions show: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_method_show_witness.av")
+    }
+
+    // 2d. struct MyErr: Error with only fn self.message is rejected.
+    p_err_msg = "${dir}/type_method_error_message.av"
+    _ = fs.write(p_err_msg, "struct MyErr: Error {\n  code: Int\n\n  fn self.message: String {\n    \"err\"\n  }\n}\n\nfn main {\n  e = MyErr { code: 1 }\n  puts(e.code)\n}\n")
+    if res = process.output(compiler, ["check", p_err_msg]) {
+      t.check(res.status > 0 && res.status < 128, "struct MyErr: Error with only fn self.message is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("message"), "missing Error witness diagnostic mentions message: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_method_error_message.av")
+    }
+
+    // 2e. class Box with fn self.initialize coexists with default/instance initialize
+    // and definite-init checks.
+    p_box_init = "${dir}/type_method_class_initialize.av"
+    _ = fs.write(p_box_init, "class DefaultBox {\n  pub v: Int = 9\n\n  fn self.initialize(v: Int): DefaultBox {\n    b = DefaultBox.new()\n    b.v = v\n    b\n  }\n}\n\nclass CustomBox {\n  pub v: Int\n\n  fn initialize(self.v) {}\n\n  fn self.initialize: CustomBox {\n    CustomBox.new(21)\n  }\n}\n\nfn main {\n  a = DefaultBox.new()\n  b = DefaultBox.initialize(12)\n  c = CustomBox.new(20)\n  d = CustomBox.initialize()\n  puts(\"\${a.v}:\${b.v}:\${c.v}:\${d.v}\")\n}\n")
+    if res = process.output(compiler, ["run", p_box_init]) {
+      t.check_eq(res.status, 0, "class with fn self.initialize coexists with default and instance initialize: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "9:12:20:21", "both new() and Type.initialize() work as expected")
+    } else _ {
+      t.fail("failed to run type_method_class_initialize.av")
+    }
+
+    // 2f. Definite-init check still rejects uninitialized field when only fn self.initialize exists.
+    p_box_uninit = "${dir}/type_method_class_uninit.av"
+    _ = fs.write(p_box_uninit, "class Inner {\n  pub x: Int = 1\n}\n\nclass BadBox {\n  pub inner: Inner\n\n  fn self.initialize(v: Int): BadBox {\n    BadBox.new()\n  }\n}\n\nfn main {\n  _ = BadBox.new()\n}\n")
+    if res = process.output(compiler, ["check", p_box_uninit]) {
+      t.check(res.status > 0 && res.status < 128, "class without instance initialize still enforces definite-init even when fn self.initialize exists: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_method_class_uninit.av")
+    }
+
+    // 2g. Reading non-existent instance field b.foo when only fn self.foo exists reports "no field".
+    p_no_field = "${dir}/type_method_no_field.av"
+    _ = fs.write(p_no_field, "class Box {\n  pub v: Int = 1\n\n  fn self.foo: Int {\n    99\n  }\n}\n\nfn main {\n  b = Box.new()\n  puts(b.foo)\n}\n")
+    if res = process.output(compiler, ["check", p_no_field]) {
+      t.check(res.status > 0 && res.status < 128, "reading b.foo when only fn self.foo exists is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("no field"), "reading b.foo reports no field instead of treating fn self.foo as instance method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_method_no_field.av")
+    }
+    nil
+  })
+
+  // 3. Cross-module transitive generic bounds and mutually recursive bounded
+  // generic classes.
+  t.test("cross-module-transitive-generic-bounds-and-mutual-recursion", () {
+    // 3a. mod_a warming inst_cache for pkg.Outer(pkg.Item) with private Item: Iface
+    // does not let mod_b (without Item: Iface) compile pkg.Outer(pkg.Item).
+    sub_trans = "${dir}/transitive_bound_cache"
+    _ = fs.make_dir(sub_trans)
+    _ = fs.write("${sub_trans}/pkg.av", "pub interface Iface {\n  fn score: Int\n}\n\npub struct Item {\n  pub n: Int\n\n  pub fn score: Int {\n    self.n\n  }\n}\n\npub struct Inner(T: Iface) {\n  pub val: T\n}\n\npub struct Outer(T) {\n  pub inner: Inner(T)?\n}\n")
+    _ = fs.write("${sub_trans}/mod_a.av", "import pkg\n\npkg.Item: pkg.Iface\n\npub fn warm: Int {\n  o = pkg.Outer(pkg.Item) { inner: pkg.Inner(pkg.Item) { val: pkg.Item { n: 7 } } }\n  if i = o.inner {\n    i.val.score()\n  } else {\n    0\n  }\n}\n")
+    _ = fs.write("${sub_trans}/mod_b.av", "import pkg\n\npub fn abuse: Int {\n  o = pkg.Outer(pkg.Item) { inner: nil }\n  if i = o.inner {\n    i.val.n\n  } else {\n    0\n  }\n}\n")
+    _ = fs.write("${sub_trans}/main.av", "import mod_a\nimport mod_b\n\nfn main {\n  puts(\"\${mod_a.warm()}:\${mod_b.abuse()}\")\n}\n")
+    if res = process.output(compiler, ["check", "${sub_trans}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "mod_a warming inst_cache for pkg.Outer(pkg.Item) does not let mod_b bypass transitive Inner(T: Iface) bound: ${res.stderr}")
+      t.check(res.stderr.contains("Iface"), "transitive bound rejection mentions Iface: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check transitive_bound_cache/main.av")
+    }
+
+    // 3b. Mutually-recursive bounded generic classes BoxA(T: Iface) <-> BoxB(T: Iface)
+    // instantiate cleanly in main holding a private Item: Iface.
+    sub_mut = "${dir}/mutual_rec_bounded_classes"
+    _ = fs.make_dir(sub_mut)
+    _ = fs.write("${sub_mut}/pkg.av", "pub interface Iface {\n  fn score: Int\n}\n\npub struct Item {\n  pub n: Int\n\n  pub fn score: Int {\n    self.n\n  }\n}\n\npub class BoxA(T: Iface) {\n  pub item: T\n  pub peer: BoxB(T)? = nil\n\n  pub fn initialize(self.item) {}\n}\n\npub class BoxB(T: Iface) {\n  pub item: T\n  pub peer: BoxA(T)? = nil\n\n  pub fn initialize(self.item) {}\n}\n")
+    _ = fs.write("${sub_mut}/main.av", "import pkg\n\npkg.Item: pkg.Iface\n\nfn main {\n  a = pkg.BoxA.new(pkg.Item { n: 10 })\n  b = pkg.BoxB.new(pkg.Item { n: 20 })\n  a.peer = b\n  b.peer = a\n  s = if p = a.peer { p.item.score() } else { 0 }\n  puts(\"\${a.item.score()}:\${s}\")\n}\n")
+    if res = process.output(compiler, ["run", "${sub_mut}/main.av"]) {
+      t.check_eq(res.status, 0, "mutually-recursive bounded generic classes instantiate cleanly with private impl in main: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10:20", "mutually-recursive bounded generic classes produce expected output")
+    } else _ {
+      t.fail("failed to run mutual_rec_bounded_classes/main.av")
+    }
+    nil
+  })
+
+  // 4. Parser field_param restrictions and macro-spliced new rejection.
+  t.test("parser-field-param-and-macro-spliced-new", () {
+    // 4a. Receiver field param fn (self.n) bad_recv: Int is rejected.
+    p_recv_fp = "${dir}/field_param_receiver.av"
+    _ = fs.write(p_recv_fp, "struct S {\n  n: Int\n}\n\nfn (self.n) bad_recv: Int {\n  1\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_recv_fp]) {
+      t.check(res.status > 0 && res.status < 128, "fn (self.n) receiver field param is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check field_param_receiver.av")
+    }
+
+    // 4b. Macro-spliced method name with field param is rejected.
+    p_splice_fp = "${dir}/field_param_spliced_fn.av"
+    _ = fs.write(p_splice_fp, "class C {\n  k: Int = 0\n\n  quote {\n    fn #(\"bad\")(self.k): Int {\n      k\n    }\n  }\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_splice_fp]) {
+      t.check(res.status > 0 && res.status < 128, "quote-spliced fn with self.k field param is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check field_param_spliced_fn.av")
+    }
+
+    // 4c. quote { fn initialize(self.label) {} } in a class is rejected.
+    p_quote_init_fp = "${dir}/field_param_quote_init.av"
+    _ = fs.write(p_quote_init_fp, "class C {\n  label: String\n\n  quote {\n    fn initialize(self.label) {}\n  }\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_quote_init_fp]) {
+      t.check(res.status > 0 && res.status < 128, "quote { fn initialize(self.label) {} } in a class is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check field_param_quote_init.av")
+    }
+
+    // 4d. Type-level fn self.initialize(self.x) is rejected.
+    p_type_init_fp = "${dir}/field_param_type_init.av"
+    _ = fs.write(p_type_init_fp, "class C {\n  x: Int = 0\n\n  fn self.initialize(self.x) {}\n}\n\nfn main {}\n")
+    if res = process.output(compiler, ["check", p_type_init_fp]) {
+      t.check(res.status > 0 && res.status < 128, "fn self.initialize(self.x) is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check field_param_type_init.av")
+    }
+
+    // 4e. Spliced quote { fn #("new"): Int { 42 } } in a generic class is rejected.
+    p_splice_new_cls = "${dir}/spliced_new_generic_class.av"
+    _ = fs.write(p_splice_new_cls, "class Box(T) {\n  val: T\n\n  fn initialize(self.val) {}\n\n  quote {\n    fn #(\"new\"): Int {\n      42\n    }\n  }\n}\n\nfn main {\n  b = Box.new(1)\n  puts(b.val)\n}\n")
+    if res = process.output(compiler, ["check", p_splice_new_cls]) {
+      t.check(res.status > 0 && res.status < 128, "spliced fn new in generic class is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("new is reserved; write initialize"), "spliced fn new in generic class reports reserved-new error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check spliced_new_generic_class.av")
+    }
+
+    // 4f. Spliced quote { fn #("new"): Int { 42 } } in a struct is rejected.
+    p_splice_new_struct = "${dir}/spliced_new_struct.av"
+    _ = fs.write(p_splice_new_struct, "struct Pair {\n  x: Int\n\n  quote {\n    fn #(\"new\"): Int {\n      42\n    }\n  }\n}\n\nfn main {\n  p = Pair { x: 1 }\n  puts(p.x)\n}\n")
+    if res = process.output(compiler, ["check", p_splice_new_struct]) {
+      t.check(res.status > 0 && res.status < 128, "spliced fn new in struct is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("new is reserved; write initialize"), "spliced fn new in struct reports reserved-new error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check spliced_new_struct.av")
+    }
+    nil
+  })
+
+  // 5. MIR value-block defer/return in map and select, Void | Error switch arms,
+  // and empty task blocks.
+  t.test("mir-value-block-defer-void-switch-and-empty-task", () {
+    // 5a. xs.map and xs.select with trailing switch containing early return
+    // plus inner defer inside an outer while loop.
+    p_map_sel = "${dir}/map_select_trailing_switch_defer.av"
+    _ = fs.write(p_map_sel, "fn main {\n  log: Array(String) = []\n  iter = 0\n  mapped_total = 0\n  selected_total = 0\n  while iter < 2 {\n    xs = [1, 2, 3, 4]\n    m = xs.map (x): Int {\n      defer { log.push(\"m\${x}\") }\n      switch x {\n        case 2 { return 200 }\n        case 4 { return 400 }\n        else { x * 10 }\n      }\n    }\n    for v in m {\n      mapped_total += v\n    }\n    s = xs.select (x): Bool {\n      defer { log.push(\"s\${x}\") }\n      switch x {\n        case 2 { return false }\n        case 4 { return true }\n        else { x == 1 }\n      }\n    }\n    for v in s {\n      selected_total += v\n    }\n    iter += 1\n  }\n  puts(\"\${iter}:\${mapped_total}:\${selected_total}:\${log.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_map_sel]) {
+      t.check_eq(res.status, 0, "map and select trailing switch with early return and defer compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:1280:10:16", "inner defer runs on every element and outer while loop keeps running with exact totals")
+    } else _ {
+      t.fail("failed to run map_select_trailing_switch_defer.av")
+    }
+
+    // 5b. Value switch over Void | Err where an arm is empty or ends in a
+    // non-expression statement produces Void (not Err).
+    p_void_sw = "${dir}/switch_void_err_arms.av"
+    _ = fs.write(p_void_sw, "struct Boom: Error {\n  msg: String\n\n  fn message: String {\n    self.msg\n  }\n}\n\nfn classify(k: Int): Void | Boom {\n  side = 0\n  switch k {\n    case 0 {}\n    case 1 { side += 1 }\n    else { Boom { msg: \"bad\" } }\n  }\n}\n\nfn tag(v: Void | Boom): String {\n  switch v {\n    case Void { \"void\" }\n    case b: Boom { \"err:\${b.msg}\" }\n  }\n}\n\nfn main {\n  puts(\"\${tag(classify(0))},\${tag(classify(1))},\${tag(classify(2))}\")\n}\n")
+    if res = process.output(compiler, ["run", p_void_sw]) {
+      t.check_eq(res.status, 0, "Void | Boom switch with empty and statement-ending arms compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "void,void,err:bad", "empty and statement-ending switch arms produce Void")
+    } else _ {
+      t.fail("failed to run switch_void_err_arms.av")
+    }
+
+    // 5c. Empty parallel task block returning Void | Err compiles and runs cleanly.
+    p_empty_task = "${dir}/empty_task_block_void_err.av"
+    _ = fs.write(p_empty_task, "struct Boom: Error {\n  msg: String\n\n  fn message: String {\n    self.msg\n  }\n}\n\nfn main {\n  xs = [1, 2, 3]\n  res = xs.parallel (x): Void | Boom {}\n  ok = 0\n  for r in res {\n    switch r {\n      case Void { ok += 1 }\n      case Boom {}\n    }\n  }\n  puts(ok)\n}\n")
+    if res = process.output(compiler, ["run", p_empty_task]) {
+      t.check_eq(res.status, 0, "empty parallel Void | Boom task block compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3", "empty parallel Void | Boom task block yields Void for every element")
+    } else _ {
+      t.fail("failed to run empty_task_block_void_err.av")
+    }
+    nil
+  })
+
+  // 6. Generic tuple/container literal inference and heterogeneous literals.
+  t.test("generic-tuple-container-and-heterogeneous-literals", () {
+    p_tup_lit = "${dir}/generic_tuple_and_hetero_literals.av"
+    _ = fs.write(p_tup_lit, "struct Point {\n  x: Int\n  y: Int\n}\n\nstruct A {\n  x: Int\n}\n\nstruct B {\n  y: Int\n}\n\nfn f_int_set(x: (Int, Set(T))): Int {\n  x.0 + x.1.size\n}\n\nfn f_arr_set(x: (Array(T), Set(T))): Int {\n  x.0.size * 10 + x.1.size\n}\n\nfn f_val_empty_arr(x: (T, Array(T))): Int {\n  x.1.size\n}\n\nfn accept_union(xs: Array(T | String)): Int {\n  xs.size\n}\n\nfn take_arr(xs: Array(T)): Int {\n  xs.size\n}\n\nfn take_hash(h: Hash(Int, V)): Int {\n  h.size\n}\n\nfn main {\n  r1 = f_int_set((1, [2, 3, 3]))\n  r2 = f_arr_set(([1, 2], [3, 4, 4]))\n  r3 = f_val_empty_arr((1, []))\n  r4 = accept_union([Point { x: 1, y: 2 }, \"abc\"])\n  r5 = take_arr([A { x: 1 }, B { y: 2 }])\n  r6 = take_arr([[1], [\"a\"]])\n  r7 = take_hash([1: 10, 2: \"a\"])\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}\")\n}\n")
+    if res = process.output(compiler, ["run", p_tup_lit]) {
+      t.check_eq(res.status, 0, "generic tuple/container and heterogeneous literals compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3:22:0:2:2:2:2", "tuple Set/Array inference, deferred struct-literal container, and heterogeneous literals produce expected results")
+    } else _ {
+      t.fail("failed to run generic_tuple_and_hetero_literals.av")
+    }
+
+    // Heterogeneous hash keys [1: 10, "a": 20] infer K = Int | String and report
+    // the invalid union Hash key error rather than a mismatched-key error.
+    p_het_hkey = "${dir}/hetero_hash_key_union.av"
+    _ = fs.write(p_het_hkey, "fn take_hash_k(h: Hash(K, Int)): Int {\n  h.size\n}\n\nfn main {\n  puts(take_hash_k([1: 10, \"a\": 20]))\n}\n")
+    if res = process.output(compiler, ["check", p_het_hkey]) {
+      t.check(res.status > 0 && res.status < 128, "heterogeneous hash keys infer Int | String and reject invalid union Hash key: ${res.stderr}")
+      t.check(res.stderr.contains("Int | String"), "heterogeneous hash key error reports inferred Int | String key union: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check hetero_hash_key_union.av")
+    }
+    nil
+  })
+
+  // 7. Fixed-point lambda inference, overloaded fn refs, overloaded generic
+  // class initialize, deferred-call retry, and lambdas inside container literals.
+  t.test("fixed-point-lambda-overloads-and-container-lambdas", () {
+    // 7a. Reversed-order cross-lambda inference and early container literal
+    // inference in generic struct literal and generic .new(...).
+    p_struct_new = "${dir}/fixed_point_struct_and_new.av"
+    _ = fs.write(p_struct_new, "struct Pipe(A, B, C) {\n  a: A\n  g: fn(B): C\n  f: fn(A): B\n}\n\nclass CPipe(A, B, C) {\n  a: A\n  g: fn(B): C\n  f: fn(A): B\n\n  fn initialize(self.a, self.g, self.f) {}\n}\n\nstruct WithLit(T) {\n  xs: Array(T | String)\n  f: fn(T): T\n}\n\nclass CWithLit(T) {\n  xs: Array(T | String)\n  f: fn(T): T\n\n  fn initialize(self.xs, self.f) {}\n}\n\nfn main {\n  p = Pipe { a: 1, g: (y) { y.size }, f: (x) { \"\${x}xx\" } }\n  cp = CPipe.new(1, (y) { y.size }, (x) { \"\${x}xx\" })\n  wl = WithLit { xs: [1, \"a\"], f: (x) { x + 1 } }\n  cwl = CWithLit.new([1, \"a\"], (x) { x + 1 })\n  puts(\"\${p.g(p.f(p.a))}:\${cp.g(cp.f(cp.a))}:\${wl.f(5)}:\${cwl.f(6)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_struct_new]) {
+      t.check_eq(res.status, 0, "reversed-order cross-lambda and early container literal inference in struct and new compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3:3:6:7", "struct literal and class .new fixed-point inference produce expected values")
+    } else _ {
+      t.fail("failed to run fixed_point_struct_and_new.av")
+    }
+
+    // 7b. Overloaded fn ref disambiguated by return type, non-deferred exact Int
+    // vs Int | (fn(Int): Int) overload, and generic class with type-method
+    // fn self.initialize preceding instance fn initialize.
+    p_overloads = "${dir}/overloaded_fn_ref_exact_int_and_generic_init.av"
+    _ = fs.write(p_overloads, "fn ov(x: Int): String {\n  \"\${x}!\"\n}\n\nfn ov(x: String): Int {\n  x.size\n}\n\nfn chain(f: fn(Int): A, g: fn(A): B, h: fn(B): C): C {\n  h(g(f(10)))\n}\n\nfn pick(x: Int): Int {\n  x + 100\n}\n\nfn pick(x: Int | (fn(Int): Int)): Int {\n  -1\n}\n\nclass Box(T) {\n  pub tag: String\n  pub val: T\n\n  fn self.initialize(tag: String, val: T): Box(T) {\n    b = Box.new(val)\n    b.tag = tag\n    b\n  }\n\n  fn initialize(self.val) {\n    self.tag = \"default\"\n  }\n}\n\nfn main {\n  r1 = chain(ov, (s: String) { s.size }, (x) { x + 1 })\n  r2 = pick(5)\n  b1 = Box.new(42)\n  b2 = Box(Int).initialize(\"hi\", 7)\n  puts(\"\${r1}:\${r2}:\${b1.tag}:\${b1.val}:\${b2.tag}:\${b2.val}\")\n}\n")
+    if res = process.output(compiler, ["run", p_overloads]) {
+      t.check_eq(res.status, 0, "overloaded fn ref, exact Int overload, and generic class with type-method initialize compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "4:105:default:42:hi:7", "overload resolution picks exact matches cleanly")
+    } else _ {
+      t.fail("failed to run overloaded_fn_ref_exact_int_and_generic_init.av")
+    }
+
+    // 7c. Overloaded generic class initialize (two instance initializers) still
+    // infers T from the matching-arity overload and reports initialize-overload error.
+    p_over_init = "${dir}/overloaded_generic_class_initialize.av"
+    _ = fs.write(p_over_init, "class OverBox(T) {\n  pub tag: String\n  pub val: T\n\n  fn initialize(self.tag, self.val) {}\n\n  fn initialize(self.val) {\n    self.tag = \"default\"\n  }\n}\n\nfn main {\n  b = OverBox.new(42)\n  puts(b.val)\n}\n")
+    if res = process.output(compiler, ["check", p_over_init]) {
+      t.check(res.status > 0 && res.status < 128, "overloaded generic class initialize is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("initialize cannot be overloaded"), "OverBox.new(42) infers T and reports initialize cannot be overloaded: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check overloaded_generic_class_initialize.av")
+    }
+
+    // 7d. Deferred-call union & container literal retry, plus unannotated lambdas
+    // inside array literals in call position.
+    p_retry_and_lams = "${dir}/deferred_call_retry_and_container_lambdas.av"
+    _ = fs.write(p_retry_and_lams, "fn split_with(x: A | B, fallback: B, f: fn(A): A): A | B {\n  switch x {\n    case a: A { f(a) }\n    case b: B { fallback }\n  }\n}\n\nfn lit_with(xs: Array(A | B), fallback: B, f: fn(A): A): Int {\n  total = 0\n  for x in xs {\n    switch x {\n      case a: A {\n        total += 1\n        _ = f(a)\n      }\n      case b: B { _ = fallback }\n    }\n  }\n  total\n}\n\nfn apply_all(fs: Array(fn(T): T), x: T): T {\n  cur = x\n  for f in fs {\n    cur = f(cur)\n  }\n  cur\n}\n\nfn main {\n  r: Int | String = 41\n  s1 = split_with(r, \"err\", (v) { v + 1 })\n  s1_out = switch s1 {\n    case n: Int { n }\n    case String { -1 }\n  }\n  s2 = lit_with([1, \"a\", 2], \"b\", (v) { v + 1 })\n  a1 = apply_all([(x) { x + 1 }, (x) { x * 2 }], 5)\n  puts(\"\${s1_out}:\${s2}:\${a1}\")\n}\n")
+    if res = process.output(compiler, ["run", p_retry_and_lams]) {
+      t.check_eq(res.status, 0, "deferred-call union/container retry and unannotated lambdas in array literals compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:2:12", "deferred-call retry and container-literal lambdas produce expected results")
+    } else _ {
+      t.fail("failed to run deferred_call_retry_and_container_lambdas.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -68,7 +68,7 @@ pub fn (checker_self: Checker) count_named_methods(owner: String, name: String, 
   n = 0
   for i in checker_self.method_indices_named(name) {
     sig = checker_self.methods[i]
-    if sig.owner == owner && sig.node.owner_mod == owner_mod {
+    if sig.owner == owner && sig.node.owner_mod == owner_mod && !sig.node.type_method {
       n += 1
     }
   }
@@ -275,7 +275,7 @@ pub fn (checker_self: Checker) assign_emit_names {
       name = sig.name
       owner = sig.owner
       owner_mod = sig.node.owner_mod
-      if name == "initialize" {
+      if name == "initialize" && !sig.node.type_method {
         if checker_self.count_named_methods(owner, name, owner_mod) > 1 {
           checker_self.fail(sig.node.loc, "initialize cannot be overloaded")
           return
@@ -1326,7 +1326,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     checker_self.ensure_pub_sig(fnn.return_type, ret, fnn.loc, fnn)
   }
   checker_self.current_module = saved_mod
-  if fnn.name == "initialize" {
+  if fnn.name == "initialize" && !fnn.type_method {
     if !ret.is_void() {
       checker_self.fail(fnn.loc, "initialize cannot return a value")
       return
@@ -1515,8 +1515,14 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
       n += 1
     }
   }
-  if name == "initialize" {
-    if n > 1 {
+  if name == "initialize" && !sig.node.type_method {
+    init_n = 0
+    for other in checker_self.methods {
+      if !other.node.generic && !other.node.type_method && other.owner == owner && other.node.owner_mod == sig.node.owner_mod && other.name == name {
+        init_n += 1
+      }
+    }
+    if init_n > 1 {
       checker_self.fail(sig.node.loc, "initialize cannot be overloaded")
       return
     }

@@ -138,7 +138,7 @@ pub fn (checker_self: Checker) check_hash_key_uses {
 pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return true
     }
   }
@@ -149,7 +149,7 @@ pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
 pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return ms
     }
   }
@@ -160,7 +160,7 @@ pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
 pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return ms
     }
   }
@@ -174,7 +174,7 @@ pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
 pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+    if ms.is_method_of(ty) && !ms.node.type_method && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if ms.node.lazy || vis_m == ty.mod_name {
         return ms
@@ -191,7 +191,7 @@ pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
 pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
   for mi in checker_self.method_indices_named("==") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if vis_m != ty.mod_name {
         return true
@@ -200,7 +200,7 @@ pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
   }
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if vis_m != ty.mod_name {
         return true
@@ -215,7 +215,7 @@ pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
 pub fn (checker_self: Checker) own_op_in_owner_mod(ty: Ty, name: String): Bool {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if vis_m == ty.mod_name {
         return true
@@ -248,7 +248,7 @@ pub fn (checker_self: Checker) private_key_method_problem(ty: Ty, what: String):
 pub fn (checker_self: Checker) own_owner_op(ty: Ty, name: String): Bool {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if vis_m == ty.mod_name {
         return true
@@ -263,7 +263,7 @@ pub fn (checker_self: Checker) own_owner_op(ty: Ty, name: String): Bool {
 pub fn (checker_self: Checker) own_owner_hash(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if vis_m == ty.mod_name {
         return ms
@@ -519,7 +519,7 @@ pub fn (checker_self: Checker) has_lt_in_mod(ty: Ty, mod_name: String): Bool {
   for mi in checker_self.method_indices_named("<") {
     ms = checker_self.methods[mi]
     vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-    if ms.is_method_of(ty) && vis_m == mod_name {
+    if ms.is_method_of(ty) && !ms.node.type_method && vis_m == mod_name {
       return true
     }
   }
@@ -532,7 +532,7 @@ pub fn (checker_self: Checker) derive_orders {
   while i < n {
     ms = checker_self.methods[i]
     i += 1
-    if ms.node.lazy || ms.name != "compare" || ms.params.size != 1 || !ms.ret.is_int() || ms.node.generic {
+    if ms.node.lazy || ms.node.type_method || ms.name != "compare" || ms.params.size != 1 || !ms.ret.is_int() || ms.node.generic {
       continue
     }
     if oty = checker_self.resolver.get_named_for(ms.node.owner_mod, ms.owner) {
@@ -550,7 +550,7 @@ pub fn (checker_self: Checker) derive_orders {
 pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
   for mi in checker_self.method_indices_named("<") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return true
     }
   }
@@ -559,7 +559,7 @@ pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
   }
   for mi in checker_self.method_indices_named("compare") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       checker_self.derive_lt_method(ty, loc, ms.node.mod_name, ms.node.vis, ms.node.vis_mod)
       return true
     }
@@ -645,7 +645,7 @@ pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
     ms = checker_self.methods[i]
     i += 1
     vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-    if !ms.node.lazy && ms.name == "==" {
+    if !ms.node.lazy && !ms.node.type_method && ms.name == "==" {
       hm = checker_self.named_method(ms.owner, ms.node.owner_mod, "hash", vis_m, false)
       if h = hm {
         if !(h.params.size == 1 && h.params[0].is_hasher() && h.ret.is_void()) {
@@ -655,7 +655,7 @@ pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
         checker_self.fail(ms.node.loc, "${ms.owner} defines equals but no hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares")
       }
     }
-    if !ms.node.lazy && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() {
+    if !ms.node.lazy && !ms.node.type_method && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() {
       if e = checker_self.named_method(ms.owner, ms.node.owner_mod, "==", vis_m, ms.node.has_body) {
       } else {
         checker_self.fail(ms.node.loc, "${ms.owner} defines hash but no equals: a hash agrees with an equality; add fn equals(other: ${ms.owner}): Bool comparing the values hash adds")
@@ -671,7 +671,7 @@ pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
 pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, name: String, from_mod: String, allow_lazy: Bool): FuncSig? {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.owner == owner && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && (allow_lazy || !ms.node.lazy) && checker_self.method_is_visible(ms.node, from_mod) {
+    if ms.owner == owner && !ms.node.type_method && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && (allow_lazy || !ms.node.lazy) && checker_self.method_is_visible(ms.node, from_mod) {
       return ms
     }
   }
@@ -682,7 +682,7 @@ pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, na
 pub fn (checker_self: Checker) user_op(ty: Ty, name: String): Bool {
   for i in checker_self.method_indices_named(name) {
     ms = checker_self.methods[i]
-    if ms.is_method_of(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method && checker_self.method_is_visible(ms.node, checker_self.current_module) {
       return true
     }
   }
@@ -695,7 +695,7 @@ pub fn (checker_self: Checker) user_op(ty: Ty, name: String): Bool {
 pub fn (checker_self: Checker) user_op_in_owner_mod(ty: Ty, name: String): Bool {
   for i in checker_self.method_indices_named(name) {
     ms = checker_self.methods[i]
-    if ms.is_method_of(ty) {
+    if ms.is_method_of(ty) && !ms.node.type_method {
       vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
       if ms.node.lazy || vis_m == ty.mod_name {
         return true

@@ -20,6 +20,7 @@ pub class BoundUse {
   pub mod_name: String = ""
   pub caller_mod: String = ""
   pub fallback_mod: String = ""
+  pub ckey: String = ""
 
   fn initialize(self.loc) {
   }
@@ -104,6 +105,13 @@ pub class TypeResolver {
   rec_hash_val: Array(Ty) = []
   pub bound_uses: Array(BoundUse) = []
   bound_use_seen: Set(String) = Set(String).new()
+  // Transitive bounded generic instantiations referenced while filling
+  // an instance's fields, plus child instantiation edges, so later
+  // inst_cache hits replay every transitive bound under the new caller.
+  inst_trans_bounds: Hash(String, Array(BoundUse)) = Hash(String, Array(BoundUse)).new()
+  inst_trans_seen: Set(String) = Set(String).new()
+  inst_children: Hash(String, Array(String)) = Hash(String, Array(String)).new()
+  inst_child_seen: Set(String) = Set(String).new()
   pub hash_key_uses: Array(HashKeyUse) = []
 
   fn initialize {
@@ -1380,10 +1388,15 @@ pub class TypeResolver {
       // A field's type names the types its template's module sees (the
       // type arguments are pinned where the instance is made).
       saved_scope = self.scope_mod
+      saved_fb = self.fallback_mod
       self.scope_mod = ty.mod_name
+      if self.fallback_mod.size == 0 && saved_scope.size > 0 && saved_scope != ty.mod_name {
+        self.fallback_mod = saved_scope
+      }
       qualify_seen(field.type, ty.mod_name)
       fty = no_hasher(resolve_value(field.type), field.type, "a field")
       self.scope_mod = saved_scope
+      self.fallback_mod = saved_fb
       if cx = field.count {
         if d = field.default {
           fail(field.loc, "inline array fields are zero-initialized and cannot have a default")
@@ -1938,10 +1951,17 @@ pub class TypeResolver {
       fail(tn.loc, "struct layout of ${label} is infinite")
       return self.t_int
     }
+    if self.inst_filling.size > 0 {
+      parent_ckey = self.inst_filling[self.inst_filling.size - 1]
+      if parent_ckey != ckey {
+        record_inst_child(parent_ckey, ckey)
+      }
+    }
     if pbounds.size > 0 && (self.inst_filling.index_of(ckey) ?? -1) < 0 {
       bkey = "${self.scope_mod}@${self.fallback_mod}@${ckey}"
-      if !self.bound_use_seen.has(bkey) {
-        self.bound_use_seen.add(bkey)
+      need_push = !self.bound_use_seen.has(bkey)
+      need_trans = self.inst_filling.size > 0
+      if need_push || need_trans {
         use = BoundUse.new(tn.loc)
         use.label = label
         use.params = params
@@ -1955,10 +1975,18 @@ pub class TypeResolver {
         use.mod_name = mod_name
         use.caller_mod = self.scope_mod
         use.fallback_mod = self.fallback_mod
-        self.bound_uses.push(use)
+        use.ckey = ckey
+        if need_push {
+          self.bound_use_seen.add(bkey)
+          self.bound_uses.push(use)
+        }
+        if need_trans {
+          record_trans_bound(self.inst_filling[self.inst_filling.size - 1], use)
+        }
       }
     }
     if existing = self.inst_cache.get(ckey) {
+      replay_trans_bounds(ckey, tn.loc)
       return existing
     }
     key = inst_key(origin_key, arg_tys)
@@ -2064,6 +2092,89 @@ pub class TypeResolver {
     }
     self.inst_depth -= 1
     shell
+  }
+
+  fn record_inst_child(parent_ckey: String, child_ckey: String) {
+    ekey = "${parent_ckey}@${child_ckey}"
+    if self.inst_child_seen.has(ekey) {
+      return
+    }
+    self.inst_child_seen.add(ekey)
+    if list = self.inst_children.get(parent_ckey) {
+      list.push(child_ckey)
+    } else {
+      arr: Array(String) = []
+      arr.push(child_ckey)
+      self.inst_children[parent_ckey] = arr
+    }
+  }
+
+  fn record_trans_bound(enc_ckey: String, tmpl: BoundUse) {
+    tkey = "${enc_ckey}@${tmpl.caller_mod}@${tmpl.ckey}"
+    if self.inst_trans_seen.has(tkey) {
+      return
+    }
+    self.inst_trans_seen.add(tkey)
+    if list = self.inst_trans_bounds.get(enc_ckey) {
+      list.push(tmpl)
+    } else {
+      arr: Array(BoundUse) = []
+      arr.push(tmpl)
+      self.inst_trans_bounds[enc_ckey] = arr
+    }
+  }
+
+  // Replays every transitive field BoundUse reachable from root_ckey
+  // under the current caller context, using a visited set so mutually
+  // recursive generic types terminate cleanly.
+  fn replay_trans_bounds(root_ckey: String, loc: Location) {
+    queue: Array(String) = []
+    queue.push(root_ckey)
+    visited = Set(String).new()
+    visited.add(root_ckey)
+    qi = 0
+    while qi < queue.size {
+      cur = queue[qi]
+      qi += 1
+      if list = self.inst_trans_bounds.get(cur) {
+        for tu in list {
+          if (self.inst_filling.index_of(tu.ckey) ?? -1) >= 0 {
+            continue
+          }
+          replay_caller = if tu.caller_mod.size > 0 { tu.caller_mod } else { self.scope_mod }
+          replay_fb = if self.fallback_mod.size > 0 {
+            self.fallback_mod
+          } else if self.scope_mod.size > 0 && self.scope_mod != replay_caller {
+            self.scope_mod
+          } else {
+            ""
+          }
+          bkey = "${replay_caller}@${replay_fb}@${tu.ckey}"
+          if !self.bound_use_seen.has(bkey) {
+            self.bound_use_seen.add(bkey)
+            ru = BoundUse.new(loc)
+            ru.label = tu.label
+            ru.params = tu.params
+            ru.bounds = tu.bounds
+            ru.args = tu.args
+            ru.arg_tys = tu.arg_tys
+            ru.mod_name = tu.mod_name
+            ru.caller_mod = replay_caller
+            ru.fallback_mod = replay_fb
+            ru.ckey = tu.ckey
+            self.bound_uses.push(ru)
+          }
+        }
+      }
+      if children = self.inst_children.get(cur) {
+        for ch in children {
+          if !visited.has(ch) {
+            visited.add(ch)
+            queue.push(ch)
+          }
+        }
+      }
+    }
   }
 }
 

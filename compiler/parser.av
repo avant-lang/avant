@@ -1290,7 +1290,7 @@ pub class Parser {
   // initialize has them (parse_fn refuses them elsewhere).
   pub fn field_params(owner: String, body: TypeBody) {
     for m in body.methods {
-      if m.name != "initialize" {
+      if m.name != "initialize" || m.type_method {
         continue
       }
       sets: Array(Stmt) = []
@@ -1828,6 +1828,7 @@ pub class Parser {
         self.bump()
         self.skip_newlines()
         recv = self.parse_param()
+        refuse_field_params([recv])
         if d = recv.default {
           fail(recv.loc, "receiver cannot have a default")
         }
@@ -1869,6 +1870,7 @@ pub class Parser {
       }
       self.skip_newlines()
       fnn_hold.body = self.parse_block()
+      refuse_field_params(fnn_hold.params)
       return fnn_hold
     }
     type_meth = false
@@ -1926,7 +1928,7 @@ pub class Parser {
       self.skip_newlines()
       fnn.return_type = self.parse_bounded_type()
     }
-    if name != "initialize" || owner.size == 0 {
+    if self.in_quote || type_meth || name != "initialize" || owner.size == 0 {
       refuse_field_params(fnn.params)
     }
     self.skip_newlines()

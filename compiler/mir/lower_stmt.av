@@ -998,6 +998,16 @@ pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
     }
     lw.lower_stmt(st)
   }
+  if !lw.failed() && lw.open_now() {
+    if want = sw.ty, want.is_union() && want.includes_void() {
+      loc = if body.size > 0 { body[body.size - 1].loc } else { sw.loc }
+      v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), want, loc)
+      if !lw.failed() {
+        lw.at(loc)
+        lw.lw_b.assign(lw.lw_b.pl(dest), lw.lw_b.rv_use(v))
+      }
+    }
+  }
 }
 
 // The trap of an enum value that is no member: v (of the enum's width)
