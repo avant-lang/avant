@@ -352,7 +352,7 @@ pub fn (checker_self: Checker) absorb_fn_block_q(expr: Expr, qual: String) {
 // integer parameter's (fit_call_arg types it once the function is
 // chosen).
 pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool {
-  if ty_assignable(got, pty) || checker_self.lit_set_fits(got, pty) {
+  if ty_assignable(got, pty) || checker_self.lit_set_fits(got, pty) || (pty.is_nilable() && checker_self.lit_set_fits(got, ty_without_nil(pty))) {
     return true
   }
   if checker_self.is_empty_array_ty(got) {
@@ -378,20 +378,22 @@ pub fn (checker_self: Checker) early_arg_fits(arg: Expr, got: Ty, pty: Ty): Bool
       }
     }
   }
-  checker_self.is_int_literal(arg) && pty.is_integer()
+  if !type.ty_has_var(pty) && (pty.is_integer() || pty.is_float()) && checker_self.is_lit_expr(arg) && !checker_self.lit_suffixed(arg) && got.is_numeric() {
+    if pty.is_unsigned() && arg.kind == ex_unary && arg.op == tk_minus {
+      return false
+    }
+    return true
+  }
+  false
 }
 
 // The same for a generic parameter: unified, unless the argument is `[]`
-// (it says nothing of the element) or a literal meeting a concrete
-// integer parameter.
+// (it says nothing of the element) or the parameter is concrete.
 pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, keys: Array(String), vals: Array(Ty)): Bool {
   if checker_self.is_empty_array_ty(got) {
     return checker_self.empty_fits(got, pty)
   }
-  if checker_self.is_int_literal(arg) && pty.is_integer() {
-    return checker_self.early_arg_fits(arg, got, pty)
-  }
-  if !type.ty_has_var(pty) && checker_self.lit_set_fits(got, pty) {
+  if !type.ty_has_var(pty) {
     return checker_self.early_arg_fits(arg, got, pty)
   }
   checker_self.unify_ty(pty, got, keys, vals) || ty_assignable(got, pty)
@@ -513,6 +515,7 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
     }
     return checker_self.t_int()
   }
+  cands = checker_self.prefer_array_literals(cands, ctypes)
   if cands.size > 1 {
     checker_self.fail_ambiguous_call(expr.loc, expr.callee, cands, "ambiguous call to ${expr.callee}")
     return checker_self.t_int()
@@ -1823,9 +1826,14 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
     }
     method_hits = 0
     method_note = ""
+    hidden_hit = false
     for sig in checker_self.methods {
-      if sig.name == method.name && checker_self.method_is_visible(sig.node, from_mod) && checker_self.witness_fits(sig, concrete) && checker_self.wit_params.size == checker_self.sig_params.size {
-        if checker_self.sigs_match() {
+      if sig.name == method.name && checker_self.witness_fits(sig, concrete) && checker_self.wit_params.size == checker_self.sig_params.size {
+        if !checker_self.method_is_visible(sig.node, from_mod) {
+          if checker_self.sigs_match() {
+            hidden_hit = true
+          }
+        } else if checker_self.sigs_match() {
           method_hits += 1
         } else {
           if method_note.size == 0 {
@@ -1834,7 +1842,7 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
         }
       }
     }
-    if method_hits == 0 && method_note.size == 0 && method.has_body {
+    if method_hits == 0 && method_note.size == 0 && !hidden_hit && method.has_body {
       if concrete.field_named(method.name).is_some() {
         checker_self.witness_note = "${concrete.show()}.${method.name} is both a field and a method: rename one"
         return 0
@@ -1845,6 +1853,8 @@ pub fn (checker_self: Checker) count_witnesses(concrete: Ty, idef: InterfaceDef,
     if method_hits == 0 {
       if method_note.size > 0 {
         checker_self.witness_note = method_note
+      } else if hidden_hit {
+        checker_self.witness_note = "${concrete.show()} does not implement ${label}: ${protocol_shown(method.name)} is private"
       } else {
         checker_self.witness_note = "${concrete.show()} does not implement ${label}: missing ${protocol_shown(method.name)}"
       }
@@ -2134,8 +2144,8 @@ pub fn (checker_self: Checker) absorb_lambda_arg(expr: Expr, object: Ty) {
     return
   }
   last = expr.args[expr.args.size - 1]
-  if last.kind == ex_name && object.is_array() && c != "parallel" {
-    // A function value or a function's name (`xs.each(show)`): the
+  if (last.kind == ex_name || last.kind == ex_field) && object.is_array() && c != "parallel" {
+    // A function value or a function's name (`xs.each(show)`, `xs.map(m.f)`): the
     // same loop, its body one call of the function per element.
     if fb = checker_self.fn_arg_block(expr, last, c) {
       expr.block = fb
@@ -2153,17 +2163,50 @@ pub fn (checker_self: Checker) absorb_lambda_arg(expr: Expr, object: Ty) {
 }
 
 // The lambda `(a) { f(a) }` (two parameters for a comparator) standing
-// for the function named f given to the array builtin c, when f is a
-// variable of a function type or, with no variable of that name, a
-// declared function; nil otherwise (`xs.index_of(v)` keeps its value).
-// The parameters are hidden names of their own, so the lambda reuses
-// no name of the function around it.
+// for the function named f (or module-qualified `m.f`) given to the array
+// builtin c, when f is a variable of a function type or, with no variable
+// of that name, a declared function; nil otherwise (`xs.index_of(v)` keeps
+// its value). The parameters are hidden names of their own, so the lambda
+// reuses no name of the function around it.
 pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Block? {
   want_args = if c == "reduce" { 2 } else { 1 }
   if expr.args.size != want_args {
     return nil
   }
-  if t = checker_self.lookup(f.ident) {
+  if f.kind == ex_field {
+    if obj = f.object {
+      segs: Array(String) = []
+      if !checker_self.ident_chain(obj, segs) || segs.size == 0 {
+        return nil
+      }
+      if checker_self.root_is_value(segs[0]) {
+        return nil
+      }
+      qual = checker_self.join_segs(segs, segs.size)
+      if checker_self.known_mods.get(qual).is_nil() {
+        return nil
+      }
+      if !checker_self.qualifier_ok(qual, checker_self.current_module) {
+        return nil
+      }
+      if _ = checker_self.const_at(qual, f.ident) {
+        return nil
+      }
+      vis_fn = false
+      for fi in checker_self.fn_indices_named(f.ident) {
+        sig = checker_self.functions[fi]
+        if sig.node.mod_name == qual && !checker_self.sig_is_instance(sig) && checker_self.fn_is_visible_q(sig.node, checker_self.current_module, qual) {
+          vis_fn = true
+          break
+        }
+      }
+      if !vis_fn {
+        return nil
+      }
+    } else {
+      return nil
+    }
+  } else if t = checker_self.lookup(f.ident) {
     if !t.is_fn() {
       return nil
     }
@@ -2191,6 +2234,11 @@ pub fn (checker_self: Checker) fn_arg_block(expr: Expr, f: Expr, c: String): Blo
   b.paren = true
   call = Expr.new(ex_call, f.loc)
   call.callee = f.ident
+  if f.kind == ex_field {
+    if obj = f.object {
+      call.receiver = clone_expr(obj)
+    }
+  }
   for k in 0..n {
     p = "__avant_arg_${f.loc.line()}_${f.loc.column()}_${k}"
     b.params.push(p)

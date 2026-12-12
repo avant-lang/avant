@@ -165,7 +165,10 @@ pub fn (lw: MirLower) lower_interp(e: Expr): MOperand {
   if e.parts.size == 2 {
     if text = e.parts[0].text, inner = e.parts[1].expr, it = inner.ty, it.is_int() {
       n = lw.lower_expr(inner)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(mt_str))
+        }
         return b.c_i32(0)
       }
       lw.at(e.loc)
@@ -183,7 +186,10 @@ pub fn (lw: MirLower) lower_interp(e: Expr): MOperand {
     if inner = part.expr {
       if it = inner.ty {
         v = lw.lower_expr(inner)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return b.copy_local(b.temp(mt_str))
+          }
           return b.c_i32(0)
         }
         lw.at(inner.loc)
@@ -226,9 +232,25 @@ pub fn (lw: MirLower) lower_interp(e: Expr): MOperand {
 // first, then the right; == is avant_str_eq(a, b) == 1, != is == 0.
 pub fn (lw: MirLower) lower_str_binary(e: Expr, l: Expr, r: Expr): MOperand {
   b = lw.lw_b
-  a = lw.snap(lw.lower_expr(l), r)
+  a = lw.lower_expr(l)
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      if e.op == tk_plus {
+        return b.copy_local(b.temp(mt_str))
+      }
+      return b.c_bool(false)
+    }
+    return b.c_i32(0)
+  }
+  a = lw.snap(a, r)
   c = lw.lower_expr(r)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      if e.op == tk_plus {
+        return b.copy_local(b.temp(mt_str))
+      }
+      return b.c_bool(false)
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -262,9 +284,19 @@ pub fn (lw: MirLower) lower_str_binary(e: Expr, l: Expr, r: Expr): MOperand {
 // `ptr u8` used at once.
 pub fn (lw: MirLower) lower_str_index(e: Expr, arr: Expr, ix: Expr): MOperand {
   b = lw.lw_b
-  i = lw.snap(lw.lower_index(ix), arr)
+  i = lw.lower_index(ix)
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(mt_int))
+    }
+    return b.c_i32(0)
+  }
+  i = lw.snap(i, arr)
   s = lw.lower_expr(arr)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(mt_int))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -438,9 +470,19 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
       }
     }
     if rf.size > 0 {
-      off = lw.snap(lw.lower_expr(args[0]), recv)
+      off = lw.lower_expr(args[0])
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(ret_ty))
+        }
+        return b.c_i32(0)
+      }
+      off = lw.snap(off, recv)
       s = lw.lower_expr(recv)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(ret_ty))
+        }
         return b.c_i32(0)
       }
       lw.at(e.loc)
@@ -466,7 +508,10 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     return b.c_i32(0)
   }
   s = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(if name == "size" { mt_int } else { mt_str }))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -541,10 +586,26 @@ pub fn (lw: MirLower) str_parse(e: Expr, recv: Expr, name: String, args: Array(E
   b = lw.lw_b
   base = b.c_i64(10)
   if args.size == 1 {
-    base = lw.snap(lw.lower_expr(args[0]), recv)
+    base = lw.lower_expr(args[0])
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        rty = lw.ety(e)
+        if !lw.failed() {
+          return b.copy_local(b.temp(rty))
+        }
+      }
+      return b.c_i32(0)
+    }
+    base = lw.snap(base, recv)
   }
   s = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      rty2 = lw.ety(e)
+      if !lw.failed() {
+        return b.copy_local(b.temp(rty2))
+      }
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)

@@ -3807,7 +3807,7 @@ pub class Checker {
         return check_type_call(expr, ty)
       }
       if obj.kind == ex_name && obj.type_args.size > 0 {
-        if !root_is_value(if obj.mod_name.size > 0 { first_mod_seg(obj.mod_name) } else { obj.ident }) && is_generic_template_in(obj.ident, obj.mod_name) {
+        if (obj_pinned || !root_is_value(if obj.mod_name.size > 0 { first_mod_seg(obj.mod_name) } else { obj.ident })) && is_generic_template_in(obj.ident, obj.mod_name) {
           take_type_app(obj)
         } else {
           call = type_app_as_call(obj)
@@ -3905,6 +3905,7 @@ pub class Checker {
           return t_int()
         }
         if expr.ident == "pop" {
+          _ = self.refuse_walk_change(expr, obj)
           expr.method_call = true
           if e = object.inner {
             return ty_nilable(e)
@@ -3912,6 +3913,9 @@ pub class Checker {
           return ty_nilable(t_int())
         }
         if expr.ident == "clear" {
+          if self.refuse_walk_change(expr, obj) {
+            return t_void()
+          }
           expr.method_call = true
           return t_void()
         }
@@ -3920,6 +3924,9 @@ pub class Checker {
           return field_as_call(expr, object)
         }
         if expr.ident == "sort" {
+          if self.refuse_walk_change(expr, obj) {
+            return t_void()
+          }
           expr.method_call = true
           if e = object.inner, !is_ordered_ty(e) {
             fail(expr.loc, "Array.sort needs an ordered element type or a comparator block")
@@ -3937,6 +3944,9 @@ pub class Checker {
           return ty_array(t_int())
         }
         if expr.ident == "reverse" {
+          if self.refuse_walk_change(expr, obj) {
+            return t_void()
+          }
           expr.method_call = true
           return t_void()
         }
@@ -5431,7 +5441,7 @@ pub class Checker {
           want_fn = if pat_ty.is_fn() { pat_ty } else { ty_without_nil(pat_ty) }
           got = self.check_fn_arg(value, want_fn)
         } else {
-          got = check_expr_flag(value, true, pat_ty)
+          got = check_expr_flag(value, !type.ty_has_var(pat_ty), pat_ty)
         }
         self.register_spawn_pending_expr(value, "")
         gots.push(got)
@@ -6801,6 +6811,13 @@ pub class Checker {
         }
       }
     }
+    for idef in self.program.interfaces {
+      for m3 in idef.methods {
+        if m3.name == expr.callee {
+          return true
+        }
+      }
+    }
     false
   }
 
@@ -7029,13 +7046,13 @@ pub class Checker {
     if !t.lit_arr || type.ty_has_var(p) {
       return false
     }
-    if t.is_array() && p.is_set() {
-      if e = t.inner, k = p.key {
+    wt = if p.is_nilable() { ty_without_nil(p) } else { p }
+    if t.is_array() && wt.is_set() {
+      if e = t.inner, k = wt.key {
         return ty_assignable(e, k) || (e.is_integer() && k.is_integer())
       }
       return false
     }
-    wt = if p.is_nilable() { ty_without_nil(p) } else { p }
     if t.is_array() && wt.is_array() {
       if e = t.inner, we = wt.inner {
         return ty_assignable(e, we)
@@ -7077,10 +7094,10 @@ pub class Checker {
       return check_expr_as(expr, want)
     }
     if got.lit_arr && expr.kind == ex_array {
-      if want.is_set() && lit_set_fits(got, want) {
-        return adopt_set_literal(expr, want)
-      }
       wt = if want.is_nilable() { ty_without_nil(want) } else { want }
+      if wt.is_set() && lit_set_fits(got, want) {
+        return adopt_set_literal(expr, wt)
+      }
       if wt.is_array() && !ty_assignable(got, want) && lit_set_fits(got, want) {
         return check_expr_as(expr, wt)
       }
@@ -7209,7 +7226,7 @@ pub class Checker {
       expr.receiver = nil
       return check_call(expr, has_want, want)
     }
-    if recv.kind == ex_name && !root_is_value(if recv.mod_name.size > 0 { first_mod_seg(recv.mod_name) } else { recv.ident }) {
+    if recv.kind == ex_name && (pinned || !root_is_value(if recv.mod_name.size > 0 { first_mod_seg(recv.mod_name) } else { recv.ident })) {
       cdef = find_class_template(recv.ident, recv.mod_name)
       cdef_pinned = pinned
       if cdef.is_nil() {
@@ -7261,6 +7278,18 @@ pub class Checker {
           }
         }
       }
+    }
+    if pinned && recv.kind == ex_name && recv.mod_name.size > 0 {
+      if ty = self.lookup_module_type(recv.mod_name, recv.ident, recv.loc) {
+        recv.ty = ty
+        if ty.template {
+          fail(expr.loc, "${ty.name} needs type arguments")
+          return t_int()
+        }
+        empty: Array(Ty) = []
+        return finish_constructor(expr, ty, false, empty)
+      }
+      return t_int()
     }
     if ty = type_from_recv(recv, expr.loc) {
       recv.ty = ty
@@ -7323,7 +7352,7 @@ pub class Checker {
             want_fn = if pat_ty.is_fn() { pat_ty } else { ty_without_nil(pat_ty) }
             got = self.check_fn_arg(expr.args[i], want_fn)
           } else {
-            got = check_expr_flag(expr.args[i], true, pat_ty)
+            got = check_expr_flag(expr.args[i], !type.ty_has_var(pat_ty), pat_ty)
           }
           self.register_spawn_pending_expr(expr.args[i], "")
           saved_err = self.infer_err_params
@@ -7386,6 +7415,8 @@ pub class Checker {
           arg_tys.concat(pre)
         } else {
           init_sig: FuncSig? = nil
+          pre_checked: Array(Bool) = []
+          pre_tys: Array(Ty) = []
           if init_sigs.size == 1 {
             init_sig = init_sigs[0]
           } else if self.expr_has_deferred(expr) {
@@ -7414,6 +7445,34 @@ pub class Checker {
             }
             if matched.size == 1 {
               init_sig = matched[0]
+            } else if matched.size > 1 {
+              for ci, carg in expr.args {
+                if self.arg_is_deferred(carg) {
+                  pre_checked.push(false)
+                  pre_tys.push(t_int())
+                } else {
+                  pre_checked.push(true)
+                  pre_tys.push(check_call_arg(carg))
+                }
+              }
+              narrowed: Array(FuncSig) = []
+              for csig in matched {
+                ok = true
+                for ci, carg in expr.args {
+                  if pre_checked[ci] && ci < csig.params.size {
+                    if !self.early_arg_fits(carg, pre_tys[ci], csig.params[ci]) {
+                      ok = false
+                      break
+                    }
+                  }
+                }
+                if ok {
+                  narrowed.push(csig)
+                }
+              }
+              if narrowed.size == 1 {
+                init_sig = narrowed[0]
+              }
             }
           }
           for i, arg in expr.args {
@@ -7429,7 +7488,11 @@ pub class Checker {
               }
             }
             if !checked {
-              arg_tys.push(check_call_arg(arg))
+              if i < pre_checked.size && pre_checked[i] {
+                arg_tys.push(pre_tys[i])
+              } else {
+                arg_tys.push(check_call_arg(arg))
+              }
             }
           }
         }
@@ -7880,20 +7943,10 @@ pub class Checker {
     if recv.kind == ex_name && recv.mod_name.size == 0 && recv.type_args.size == 0 {
       // A type alias used as a value stands for the type it names.
       if t = alias_value_target(recv.ident, recv.loc) {
-        if t.mod_name.size > 0 && t.args.size == 0 {
-          // Written as the qualified name it stands for (`regex.Regex`).
-          m = Expr.new(ex_name, recv.loc)
-          m.ident = t.mod_name
-          q = Expr.new(ex_field, recv.loc)
-          q.object = m
-          q.ident = t.name
-          recv = q
-        } else {
-          recv.ident = t.name
-          recv.mod_name = t.mod_name
-          recv.type_args = t.args
-          recv_pinned = t.pinned
-        }
+        recv.ident = t.name
+        recv.mod_name = t.mod_name
+        recv.type_args = t.args
+        recv_pinned = true
       } else {
         why = alias_not_value_text(recv.ident, recv.loc)
         if why.size > 0 {
@@ -7928,7 +7981,7 @@ pub class Checker {
       }
     }
     if recv.kind == ex_name && recv.type_args.size > 0 {
-      if !root_is_value(if recv.mod_name.size > 0 { first_mod_seg(recv.mod_name) } else { recv.ident }) && is_generic_template_in(recv.ident, recv.mod_name) {
+      if (recv_pinned || !root_is_value(if recv.mod_name.size > 0 { first_mod_seg(recv.mod_name) } else { recv.ident })) && is_generic_template_in(recv.ident, recv.mod_name) {
         take_type_app(recv)
         if expr.callee == "new" || (expr.callee == "from_ptr" && recv.ident == "Callback") {
         } else {
@@ -7943,8 +7996,8 @@ pub class Checker {
       } else {
         if expr.callee == "new" {
           if f = find_fn(recv.ident) {
-          } else if root_is_value(recv.ident) || (recv.mod_name.size == 0 && (if _ = self.find_const(recv.ident, self.current_module, recv.loc) { true } else { false })) {
-          } else if recv.mod_name.size > 0 && (root_is_value(first_mod_seg(recv.mod_name)) || (if _ = self.find_const(first_mod_seg(recv.mod_name), self.current_module, recv.loc) { true } else { false }) || (self.known_mods.has(recv.mod_name) && mod_has_fn(recv.mod_name, recv.ident))) {
+          } else if !recv_pinned && (root_is_value(recv.ident) || (recv.mod_name.size == 0 && (if _ = self.find_const(recv.ident, self.current_module, recv.loc) { true } else { false }))) {
+          } else if !recv_pinned && recv.mod_name.size > 0 && (root_is_value(first_mod_seg(recv.mod_name)) || (if _ = self.find_const(first_mod_seg(recv.mod_name), self.current_module, recv.loc) { true } else { false }) || (self.known_mods.has(recv.mod_name) && mod_has_fn(recv.mod_name, recv.ident))) {
           } else {
             // `Channel(Int).new` with no such generic type: before, the
             // call reading said "new is a type constructor". Two
@@ -7963,7 +8016,7 @@ pub class Checker {
         return rewrite_type_app_call(expr, recv, has_want, want)
       }
     }
-    if recv.kind == ex_name {
+    if !recv_pinned && recv.kind == ex_name && recv.mod_name.size == 0 {
       if lookup(recv.ident).is_nil() {
         if !(recv.type_args.size > 0) {
           if recv.ident == "gc" && imported_by(self.current_module, "std.gc") {
@@ -8013,7 +8066,19 @@ pub class Checker {
         return check_type_call(expr, ty)
       }
     }
-    if et = enum_type_named(recv), et.is_adt() {
+    et_opt: Ty? = nil
+    if recv_pinned && recv.kind == ex_name && recv.type_args.size == 0 {
+      if t = self.resolver.get_named_in(recv.mod_name, recv.ident), t.is_enum() || t.is_adt() {
+        et_opt = t
+      } else if recv.mod_name.size > 0 {
+        if t = self.alias_value_target_in(recv.mod_name, recv.ident, recv.loc), t.is_enum() || t.is_adt() {
+          et_opt = t
+        }
+      }
+    } else {
+      et_opt = enum_type_named(recv)
+    }
+    if et = et_opt, et.is_adt() {
       idx = et.enum_index(expr.callee)
       if idx >= 0 {
         ps = et.adt_payloads(idx)
@@ -8522,7 +8587,7 @@ pub class Checker {
       fail(expr.loc, "switch expression needs else")
       return t_int()
     }
-    if has_want && !want.is_void() {
+    if has_want && !want.is_void() && !type.ty_has_var(want) {
       one = true
       for bi, branch_ty in branch_tys {
         if !ty_assignable(branch_ty, want) {
@@ -8990,7 +9055,7 @@ pub class Checker {
           if e = stmt.expr {
             use_want = false
             use_ty = t_int()
-            if has_want && !want.is_void() {
+            if has_want && !want.is_void() && !type.ty_has_var(want) {
               use_want = true
               use_ty = want
             }
@@ -9729,7 +9794,7 @@ pub class Checker {
           if e = stmt.expr {
             use_want = false
             use_ty = t_int()
-            if has_want && !want.is_void() {
+            if has_want && !want.is_void() && !type.ty_has_var(want) {
               use_want = true
               use_ty = want
             }
@@ -9910,7 +9975,7 @@ pub class Checker {
         }
       }
     }
-    if has_want && !want.is_void() {
+    if has_want && !want.is_void() && !type.ty_has_var(want) {
       for t2b in tys {
         if !ty_assignable(t2b, want) {
           fail(stmt.loc, "if branch is ${t2b.show()}, expected ${want.show()}")
@@ -9995,7 +10060,7 @@ pub class Checker {
           if e = st.expr {
             use_want = false
             use_ty = t_int()
-            if has_want && !want.is_void() {
+            if has_want && !want.is_void() && !type.ty_has_var(want) {
               use_want = true
               use_ty = want
             }

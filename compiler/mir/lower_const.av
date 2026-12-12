@@ -267,6 +267,9 @@ pub fn (lw: MirLower) lower_const_inits {
       if lw.failed() {
         return
       }
+      if !lw.open_now() {
+        break
+      }
       lw.at(d.loc)
       fails = ty_failures(vt)
       if fails.size > 0 {
@@ -315,8 +318,10 @@ pub fn (lw: MirLower) lower_const_inits {
       }
     }
   }
-  none2: Array(MOperand) = []
-  b.call(-1, "avant_const_end", none2)
-  b.ret()
+  if lw.open_now() {
+    none2: Array(MOperand) = []
+    b.call(-1, "avant_const_end", none2)
+    b.ret()
+  }
   b.end_fn()
 }

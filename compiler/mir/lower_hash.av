@@ -594,7 +594,10 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
   }
   if x = e.size_expr {
     nv = lw.lower_expr(x)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(ty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -791,7 +794,11 @@ pub fn (lw: MirLower) lower_hash_store(st: Stmt, t: Expr, arr: Expr, ix: Expr, h
   }
   if v = st.value {
     vty = lw.ty_at(mir_hash_val(ht), st.loc, "a hash value")
-    val = lw.snap(lw.snap(lw.hash_val_lowered(v, vty, ht), ix), arr)
+    val0 = lw.hash_val_lowered(v, vty, ht)
+    if lw.failed() || !lw.open_now() {
+      return
+    }
+    val = lw.snap(lw.snap(val0, ix), arr)
     if kp = mir_key_part(ht, ix, arr) {
       kops = lw.key_part_ops(kp)
       if lw.failed() || !lw.open_now() {
@@ -805,9 +812,13 @@ pub fn (lw: MirLower) lower_hash_store(st: Stmt, t: Expr, arr: Expr, ix: Expr, h
       lw.part_set(kp, ht, h1, kops, val, vty, st.loc)
       return
     }
-    key = lw.snap(lw.lower_expr(ix), arr)
+    key0 = lw.lower_expr(ix)
+    if lw.failed() || !lw.open_now() {
+      return
+    }
+    key = lw.snap(key0, arr)
     h = lw.lower_expr(arr)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     lw.at(st.loc)
@@ -863,9 +874,19 @@ pub fn (lw: MirLower) lower_hash_lit(e: Expr): MOperand {
     vty = lw.ty_at(mir_hash_val(ht), e.loc, "a hash value")
     i = 0
     while i + 1 < e.elems.size {
-      key = lw.snap(lw.lower_expr(e.elems[i]), e.elems[i + 1])
+      key0 = lw.lower_expr(e.elems[i])
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return h
+        }
+        return b.c_i32(0)
+      }
+      key = lw.snap(key0, e.elems[i + 1])
       val = lw.hash_val_lowered(e.elems[i + 1], vty, ht)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return h
+        }
         return b.c_i32(0)
       }
       lw.at(e.elems[i].loc)
@@ -957,7 +978,10 @@ pub fn (lw: MirLower) lower_set_lit(e: Expr, st: Ty): MOperand {
   }
   for el in e.elems {
     v = lw.lower_expr(el)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return h
+      }
       return b.c_i32(0)
     }
     lw.at(el.loc)
@@ -1384,7 +1408,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
     if inner = part.expr {
       if it = inner.ty {
         v = lw.lower_expr(inner)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return zero
         }
         lw.at(inner.loc)
@@ -1413,7 +1437,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
     }
   }
   r = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)

@@ -323,11 +323,13 @@ pub fn (lw: MirLower) arr_build_scoped(e: Expr, bl: Block): MOperand {
     // A lambda whose `return` gives the element: its value from the
     // result slot.
     if v = lw.lam_value(bl, want, et, step, exit) {
-      lw.at(e.loc)
-      if rc {
-        b.barrier(d)
+      if lw.open_now() {
+        lw.at(e.loc)
+        if rc {
+          b.barrier(d)
+        }
+        b.assign(b.index(b.deref(b.pl(d)), b.copy_local(i)), b.rv_use(v))
       }
-      b.assign(b.index(b.deref(b.pl(d)), b.copy_local(i)), b.rv_use(v))
     }
     lw.lw_cl.box_ready = ready
     if lw.failed() {

@@ -407,7 +407,10 @@ pub fn (lw: MirLower) lower_fail_thunk(e: Expr, sym: String, l: Int) {
 pub fn (lw: MirLower) lower_join(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
   h0 = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(lw.ety(e)))
+    }
     return b.c_i32(0)
   }
   if rt = recv.ty, rt.is_join(), vt = rt.inner {
@@ -517,7 +520,10 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
     return zero
   }
   a0 = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(oty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1420,7 +1426,13 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
     if e.resolved == "sync.Callback.from_ptr" && e.args.size == 1 {
       if cb_ty = recv.ty, cb_ty.ty_args.size == 1 {
         p_op = lw.lower_expr(e.args[0])
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            ret_mty0 = lw.ty_at(cb_ty.ty_args[0], e.loc, "sync.Callback.from_ptr result")
+            if !lw.failed() && ret_mty0 != mt_void {
+              return b.copy_local(b.temp(ret_mty0))
+            }
+          }
           return b.c_i32(0)
         }
         cb_mty = lw.ty_at(cb_ty, e.loc, "sync.Callback.from_ptr")
@@ -1471,7 +1483,7 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_callback_pin" && e.args.size == 1 {
     o = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1481,7 +1493,7 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_callback_unpin" && e.args.size == 1 {
     o = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1491,7 +1503,10 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_callback_ptr" && e.args.size == 1 {
     o = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_ptr))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1506,7 +1521,10 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   if c == "avant_gate_poisoned" && e.args.size == 1 {
     // Whether the gate is poisoned (Mutex.poisoned): a Bool.
     p0 = lw.place_of(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.c_bool(false)
+      }
       return b.c_i32(0)
     }
     if p0.proj.size != 2 || p0.proj[0].kind != mpk_deref || p0.proj[1].kind != mpk_field {
@@ -1520,8 +1538,17 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_gate_wait_timeout" && e.args.size == 2 {
     p1 = lw.place_of(e.args[0])
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.c_bool(false)
+      }
+      return b.c_i32(0)
+    }
     ms = lw.lower_expr(e.args[1])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.c_bool(false)
+      }
       return b.c_i32(0)
     }
     if p1.proj.size != 2 || p1.proj[0].kind != mpk_deref || p1.proj[1].kind != mpk_field {
@@ -1539,7 +1566,7 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
     // The gate field's object and offset (the checker allows only a
     // field, whose place is its holder's local, a deref and the field).
     p = lw.place_of(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     if p.proj.size != 2 || p.proj[0].kind != mpk_deref || p.proj[1].kind != mpk_field {

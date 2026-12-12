@@ -113,7 +113,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     if recv.kind == ex_name && recv.ident == "Float64" && e.callee == "from_bits" && e.args.size == 1 && e.resolved.size == 0 {
       // Float64.from_bits(u): a bitcast of the 64 bits.
       u = lw.lower_expr(e.args[0])
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return lw.lw_b.copy_local(lw.lw_b.temp(mt_f64))
+        }
         return zero
       }
       lw.at(e.loc)
@@ -130,7 +133,13 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       // `v.as(T)`: the same address, as a Ptr(T).
       if t = e.ty {
         o = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            dty = lw.ty_at(t, e.loc, "a pointer cast")
+            if !lw.failed() {
+              return lw.lw_b.copy_local(lw.lw_b.temp(dty))
+            }
+          }
           return zero
         }
         lw.at(e.loc)
@@ -182,7 +191,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       }
       if rt.is_nilable() && (e.callee == "is_nil" || e.callee == "is_some") && e.args.size == 0 && e.resolved.size == 0 {
         v = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.c_bool(false)
+          }
           return zero
         }
         lw.at(e.loc)
@@ -193,7 +205,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       if rt.is_enum() && e.callee == "to_i" && e.args.size == 0 && e.resolved.size == 0 {
         // `t.to_i`: the value, extended to an Int.
         v = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.copy_local(lw.lw_b.temp(mt_int))
+          }
           return zero
         }
         lw.at(e.loc)
@@ -207,9 +222,19 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       }
       if rt.is_float() && e.args.size == 1 && e.resolved.size == 0 && float_math_binary(e.callee).size > 0 {
         // `x.pow(y)`, `y.atan2(x)`: the C library's two-argument call.
-        x = lw.snap(lw.lower_expr(recv), e.args[0])
+        x = lw.lower_expr(recv)
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.copy_local(lw.lw_b.temp(mt_f64))
+          }
+          return zero
+        }
+        x = lw.snap(x, e.args[0])
         y = lw.lower_expr(e.args[0])
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.copy_local(lw.lw_b.temp(mt_f64))
+          }
           return zero
         }
         lw.at(e.loc)
@@ -325,7 +350,7 @@ pub fn (lw: MirLower) lower_puts(arg: Expr, unsigned: Bool, loc: Location): MOpe
   b = lw.lw_b
   ty = lw.ety(arg)
   v = lw.lower_expr(arg)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(loc)
@@ -368,7 +393,7 @@ pub fn (lw: MirLower) lower_out(arg: Expr, how: Int, loc: Location): MOperand {
   b = lw.lw_b
   ty = lw.ety(arg)
   v = lw.lower_expr(arg)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(loc)
@@ -416,7 +441,7 @@ pub fn (lw: MirLower) lower_out_str(v: MOperand, puts: Bool, how: Int): MOperand
 pub fn (lw: MirLower) lower_exit(e: Expr): MOperand {
   b = lw.lw_b
   v = lw.lower_expr(e.args[0])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   if lw.ety(e.args[0]) != mt_int {
@@ -433,7 +458,7 @@ pub fn (lw: MirLower) lower_exit(e: Expr): MOperand {
 pub fn (lw: MirLower) lower_panic(e: Expr): MOperand {
   b = lw.lw_b
   v = lw.lower_expr(e.args[0])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -500,7 +525,13 @@ pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
     ck = lw.c_field_scalar(e)
     if ck > 0 {
       p = lw.place_of(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          fty = lw.ety(e)
+          if !lw.failed() && fty != mt_void {
+            return lw.lw_b.copy_local(lw.lw_b.temp(fty))
+          }
+        }
         return lw.lw_b.c_i32(0)
       }
       lw.at(e.loc)
@@ -509,7 +540,13 @@ pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
     }
     if et = lw.c_field_enum(e) {
       p2 = lw.place_of(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          fty2 = lw.ety(e)
+          if !lw.failed() && fty2 != mt_void {
+            return lw.lw_b.copy_local(lw.lw_b.temp(fty2))
+          }
+        }
         return lw.lw_b.c_i32(0)
       }
       lw.at(e.loc)
@@ -528,7 +565,13 @@ pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
       // A `String` field of C memory: through avant_c_str, so the
       // program keeps a string with its length (lower_ffi.av
       // c_string_owned).
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          fty3 = lw.ety(e)
+          if !lw.failed() && fty3 != mt_void {
+            return lw.lw_b.copy_local(lw.lw_b.temp(fty3))
+          }
+        }
         return got
       }
       v = lw.lw_b.temp(lw.ety(e))
@@ -552,7 +595,10 @@ pub fn (lw: MirLower) member(obj: Expr, ot: Ty, name: String, e: Expr): MOperand
   from = lw.ety(obj)
   ty = lw.ety(e)
   v = lw.lower_expr(obj)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -788,9 +834,13 @@ pub fn (lw: MirLower) enum_const(t: Ty, member: String): MOperand {
 pub fn (lw: MirLower) lower_hasher_add(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
   arg = e.args[0]
-  h = lw.snap(lw.lower_expr(recv), arg)
+  h = lw.lower_expr(recv)
+  if lw.failed() || !lw.open_now() {
+    return b.c_i32(0)
+  }
+  h = lw.snap(h, arg)
   v = lw.lower_expr(arg)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(e.loc)

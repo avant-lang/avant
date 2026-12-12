@@ -680,6 +680,9 @@ pub fn (lw: MirLower) place_of(e: Expr): MPlace {
     if obj = e.object, ot = obj.ty {
       if ot.is_struct() || ot.is_clayout() {
         p = lw.place_of(obj)
+        if lw.failed() || !lw.open_now() {
+          return b.pl(0)
+        }
         k = lw.field_of(ot, e.ident, e.loc)
         return b.field(p, k)
       }
@@ -688,7 +691,7 @@ pub fn (lw: MirLower) place_of(e: Expr): MPlace {
       }
       if ot.is_class() {
         o = lw.lower_expr(obj)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return b.pl(0)
         }
         h = mir_bare_copy(o)
@@ -704,7 +707,7 @@ pub fn (lw: MirLower) place_of(e: Expr): MPlace {
   }
   ty = lw.ety(e)
   v = lw.lower_expr(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.pl(0)
   }
   lw.at(e.loc)
@@ -722,7 +725,10 @@ pub fn (lw: MirLower) lower_place_read(e: Expr): MOperand {
     return lw.lw_b.c_i32(0)
   }
   p = lw.place_of(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return lw.lw_b.copy_local(lw.lw_b.temp(ty))
+    }
     return lw.lw_b.c_i32(0)
   }
   lw.at(e.loc)
@@ -767,7 +773,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       lw.lw_task.store_check = mir_field_in_element(t)
       p0 = lw.place_of(t)
       lw.lw_task.store_check = false
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.recv_store_check(p0, st.loc)
@@ -777,7 +783,7 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         lw.store_place(p0, mt_ptr, b.c_null(mt_ptr))
       } else {
         cb = lw.cb_pointer(v, fty)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -789,14 +795,15 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
   if et = lw.c_field_enum(t) {
     // A C layout's enum field is C's int.
     if v = st.value {
-      val = lw.snap(lw.lower_expr(v), t)
-      if lw.failed() {
+      val0 = lw.lower_expr(v)
+      if lw.failed() || !lw.open_now() {
         return
       }
+      val = lw.snap(val0, t)
       lw.lw_task.store_check = mir_field_in_element(t)
       p0 = lw.place_of(t)
       lw.lw_task.store_check = false
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.recv_store_check(p0, st.loc)
@@ -1615,8 +1622,10 @@ pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   if lw.failed() {
     return
   }
-  b.assign(b.pl(0), b.rv_use(b.copy_local(o)))
-  b.ret()
+  if lw.open_now() {
+    b.assign(b.pl(0), b.rv_use(b.copy_local(o)))
+    b.ret()
+  }
   b.end_fn()
 }
 
@@ -1755,7 +1764,7 @@ pub fn (lw: MirLower) ctor_fill(cdef: ClassDef, t: Ty, o: Int, layout: Int, init
         lw.lw_cl.base = saved_base
         lw.lw_fn_loc = saved_loc
       }
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         lw.lw_vars = params
         return
       }

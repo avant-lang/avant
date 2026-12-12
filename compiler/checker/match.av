@@ -1447,26 +1447,29 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
     }
     return none
   }
+  is_pinned = pinned || recv.derived
   if recv.kind == ex_name && recv.type_args.size > 0 {
-    if recv.mod_name.size == 0 {
-      if found = checker_self.lookup(recv.ident) {
+    if !is_pinned {
+      if recv.mod_name.size == 0 {
+        if found = checker_self.lookup(recv.ident) {
+          return none
+        }
+        if ft = checker_self.implicit_field(recv.ident) {
+          return none
+        }
+        if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, recv.ident, 0) {
+          return none
+        }
+        if checker_self.has_const_in_scope(recv.ident) {
+          return none
+        }
+      } else if checker_self.root_is_value(checker_self.first_mod_seg(recv.mod_name)) {
         return none
       }
-      if ft = checker_self.implicit_field(recv.ident) {
-        return none
-      }
-      if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, recv.ident, 0) {
-        return none
-      }
-      if checker_self.has_const_in_scope(recv.ident) {
-        return none
-      }
-    } else if checker_self.root_is_value(checker_self.first_mod_seg(recv.mod_name)) {
-      return none
     }
     tname = recv.ident
     tmod = recv.mod_name
-    use_pinned = pinned
+    use_pinned = is_pinned
     if !checker_self.is_generic_template_in(tname, tmod) {
       if g = checker_self.resolve_generic_alias(tname, tmod, recv.loc) {
         tname = g.name
@@ -1517,6 +1520,30 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
     }
     return none
   }
+  if recv.kind == ex_name && recv.mod_name.size > 0 && recv.type_args.size == 0 {
+    if !is_pinned && checker_self.root_is_value(checker_self.first_mod_seg(recv.mod_name)) {
+      return none
+    }
+    ty0: Ty? = nil
+    if is_pinned || (checker_self.qualifier_ok(recv.mod_name, checker_self.current_module) && checker_self.type_is_visible(recv.ident, checker_self.current_module, recv.mod_name)) {
+      if t = checker_self.resolver.get_named_in(recv.mod_name, recv.ident) {
+        ty0 = t
+      }
+    }
+    if ty0.is_nil() {
+      if t = checker_self.alias_value_target_in(recv.mod_name, recv.ident, recv.loc) {
+        ty0 = t
+      }
+    }
+    if tt = ty0 {
+      for sig in checker_self.methods {
+        if sig.node.type_method && sig.owner == tt.name && sig.name == callee && (tt.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == tt.mod_name) {
+          return ty0
+        }
+      }
+    }
+    return none
+  }
   segs: Array(String) = []
   if !checker_self.ident_chain(recv, segs) {
     return none
@@ -1524,17 +1551,19 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
   if segs.size == 0 {
     return none
   }
-  if found = checker_self.lookup(segs[0]) {
-    return none
-  }
-  if ft = checker_self.implicit_field(segs[0]) {
-    return none
-  }
-  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
-    return none
-  }
-  if checker_self.has_const_in_scope(segs[0]) {
-    return none
+  if !is_pinned {
+    if found = checker_self.lookup(segs[0]) {
+      return none
+    }
+    if ft = checker_self.implicit_field(segs[0]) {
+      return none
+    }
+    if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
+      return none
+    }
+    if checker_self.has_const_in_scope(segs[0]) {
+      return none
+    }
   }
   ty: Ty? = nil
   if segs.size == 1 {
@@ -1562,9 +1591,9 @@ pub fn (checker_self: Checker) type_call_target_pinned(recv: Expr, callee: Strin
     }
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
-    if checker_self.qualifier_ok(mod, checker_self.current_module) {
+    if is_pinned || checker_self.qualifier_ok(mod, checker_self.current_module) {
       tname = segs[segs.size - 1]
-      if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+      if is_pinned || checker_self.type_is_visible(tname, checker_self.current_module, mod) {
         if t = checker_self.resolver.get_named_in(mod, tname) {
           ty = t
         }
@@ -1765,12 +1794,17 @@ pub fn is_builtin_type_name(name: String): Bool {
 // The enum a receiver names (`Tok`, `mod.Tok`), when it is a type name
 // and not a value.
 pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
+  checker_self.enum_type_named_pinned(recv, recv.derived)
+}
+
+pub fn (checker_self: Checker) enum_type_named_pinned(recv: Expr, pinned: Bool): Ty? {
   none: Ty? = nil
-  if !recv.derived && recv.kind == ex_name && recv.type_args.size > 0 {
+  is_pinned = pinned || recv.derived
+  if !is_pinned && recv.kind == ex_name && recv.type_args.size > 0 {
     return none
   }
-  if recv.kind == ex_name && (recv.derived || recv.mod_name.size > 0) {
-    if recv.derived {
+  if recv.kind == ex_name && (is_pinned || recv.mod_name.size > 0) {
+    if is_pinned {
       if t = checker_self.resolver.get_named_in(recv.mod_name, recv.ident), t.is_enum() || t.is_adt() {
         return t
       }
@@ -1795,17 +1829,19 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
   if segs.size == 0 {
     return none
   }
-  if found = checker_self.lookup(segs[0]) {
-    return none
-  }
-  if ft = checker_self.implicit_field(segs[0]) {
-    return none
-  }
-  if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
-    return none
-  }
-  if checker_self.has_const_in_scope(segs[0]) {
-    return none
+  if !is_pinned {
+    if found = checker_self.lookup(segs[0]) {
+      return none
+    }
+    if ft = checker_self.implicit_field(segs[0]) {
+      return none
+    }
+    if st = checker_self.bare_receiver(), checker_self.receiver_method_fits(st, segs[0], 0) {
+      return none
+    }
+    if checker_self.has_const_in_scope(segs[0]) {
+      return none
+    }
   }
   if segs.size == 1 {
     if t = checker_self.named_type_seen(segs[0]), t.is_enum() || t.is_adt() {
@@ -1827,9 +1863,9 @@ pub fn (checker_self: Checker) enum_type_named(recv: Expr): Ty? {
     }
   } else if segs.size > 1 {
     mod = checker_self.join_segs(segs, segs.size - 1)
-    if checker_self.qualifier_ok(mod, checker_self.current_module) {
+    if is_pinned || checker_self.qualifier_ok(mod, checker_self.current_module) {
       tname = segs[segs.size - 1]
-      if checker_self.type_is_visible(tname, checker_self.current_module, mod) {
+      if is_pinned || checker_self.type_is_visible(tname, checker_self.current_module, mod) {
         if t = checker_self.resolver.get_named_in(mod, tname), t.is_enum() || t.is_adt() {
           return t
         }

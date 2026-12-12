@@ -2201,10 +2201,6 @@ pub class Parser {
     if k == tk_if {
       return self.parse_if()
     }
-    if k == tk_switch {
-      expr = self.parse_switch()
-      return stmt_expr(expr.loc, expr)
-    }
     if k == tk_while {
       return self.parse_while()
     }
@@ -2322,8 +2318,14 @@ pub class Parser {
       value = maybe_trailing_block(self.parse_expr())
       if op.kind == tk_eq {
         value = self.parse_else_guard(value)
-      } else if self.current().kind == tk_else {
-        fail(self.current().loc, "an else guard follows a plain assignment: write `v = f() else e { ... }`, then update with v")
+      } else {
+        i = self.index
+        while i < self.tokens.size && self.tokens[i].kind == tk_newline {
+          i += 1
+        }
+        if i < self.tokens.size && self.tokens[i].kind == tk_else {
+          fail(self.tokens[i].loc, "an else guard follows a plain assignment: write `v = f() else e { ... }`, then update with v")
+        }
       }
       s = Stmt.new(st_assign, op.loc)
       s.target = expr2
@@ -2989,9 +2991,14 @@ pub class Parser {
   // else: a for has none. The else and its block are read and dropped,
   // so the rest of the file still parses.
   pub fn refuse_for_else {
-    if self.current().kind != tk_else {
+    i = self.index
+    while i < self.tokens.size && self.tokens[i].kind == tk_newline {
+      i += 1
+    }
+    if i >= self.tokens.size || self.tokens[i].kind != tk_else {
       return
     }
+    self.skip_newlines()
     fail(self.current().loc, "a for loop has no else: a walk whose step can fail is written while v = it.next() { ... } else e { ... }, whose else runs once when the loop ends, with the failure in e")
     self.bump()
     self.skip_newlines()

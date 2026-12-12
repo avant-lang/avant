@@ -163,9 +163,6 @@ pub class CovReport {
     if cov_excluded(path, self.excludes) {
       return
     }
-    if bare && self.by_path.has(path) {
-      return
-    }
     key = "${kind}\t${path}\t${line}\t${name}"
     if idx = self.slot_idx[key] {
       s = self.slots[idx]
@@ -220,6 +217,9 @@ pub class CovReport {
   }
 
   fn add_bare(rel: String, abs: String) {
+    if self.by_path.has(rel) {
+      return
+    }
     if text = fs.read(abs) {
       lines = cov_code_lines(text)
       for line in lines {

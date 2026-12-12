@@ -160,7 +160,10 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
     return zero
   }
   arr = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if arr < 0 || lw.failed() || !lw.open_now() {
+    if do_copy && !lw.failed() {
+      return b.copy_local(b.temp(aty))
+    }
     return zero
   }
   lw.at(e.loc)

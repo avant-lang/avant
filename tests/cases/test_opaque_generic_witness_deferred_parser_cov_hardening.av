@@ -1,0 +1,265 @@
+// Regression tests covering opaque elision across uninstantiated generic
+// methods/initializers/hooks and Error interpolation, enum-literal diagnostics
+// on generic fields, private overrides of interface default methods, field-form
+// array walk mutations, deferred literal widening and overload disambiguation,
+// overloaded constructors with unannotated lambdas, module-qualified array
+// block callbacks, alias-expanded receivers under local shadowing, interface
+// default named arguments on generic types, type-variable expected types in
+// switch/if expressions, multi-member union array verbs and equality refusal,
+// statement-position switch postfix/else-guard parsing and multiline else
+// diagnostics, and bare-file coverage line accounting.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque elision on uninstantiated generic methods, initializers, hooks,
+  // Error interpolation, and enum-literal diagnostic hygiene on generic fields.
+  t.test("opaque-elision-generic-and-error-text", () {
+    p_method = "${dir}/opaque_generic_method.av"
+    _ = fs.write(p_method, "import std.gc\n\nclass Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n\n  pub fn run {\n    gc.collect()\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  b = Box.new(1)\n  b.run()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_method]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_generic_method succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "uninstantiated generic Box(T).run calling gc.collect() preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_generic_method.av")
+    }
+    if run_res = process.output(compiler, ["run", p_method]) {
+      t.check_eq(run_res.status, 0, "opaque_generic_method runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_generic_method prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_generic_method.av")
+    }
+
+    p_init = "${dir}/opaque_generic_init.av"
+    _ = fs.write(p_init, "import std.gc\n\nclass Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {\n    gc.collect()\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  _ = Box.new(1)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_init]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_generic_init succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "uninstantiated generic Box(T).initialize calling gc.collect() preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_generic_init.av")
+    }
+    if run_res = process.output(compiler, ["run", p_init]) {
+      t.check_eq(run_res.status, 0, "opaque_generic_init runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_generic_init prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_generic_init.av")
+    }
+
+    p_hook = "${dir}/opaque_generic_hook_warm.av"
+    _ = fs.write(p_hook, "import std.gc\n\nstruct Tag(T) {\n  pub val: T\n\n  pub fn to_s: String {\n    gc.collect()\n    \"tag\"\n  }\n}\n\nfn warm(n: Int): String {\n  \"\${n}\"\n}\n\nfn main {\n  _ = warm(1)\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  tg = Tag { val: 1 }\n  _ = \"\${tg}\"\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_hook]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_generic_hook_warm succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "uninstantiated generic Tag(T).to_s after warm(1) preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_generic_hook_warm.av")
+    }
+    if run_res = process.output(compiler, ["run", p_hook]) {
+      t.check_eq(run_res.status, 0, "opaque_generic_hook_warm runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_generic_hook_warm prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_generic_hook_warm.av")
+    }
+
+    p_err = "${dir}/opaque_error_text.av"
+    _ = fs.write(p_err, "import std.gc\n\nclass MyErr: Error {\n  pub fn initialize {}\n\n  pub fn message: String {\n    gc.collect()\n    \"boom\"\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  e = MyErr.new()\n  _ = \"\${e}\"\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_err]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_error_text succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "Error interpolation calling gc.collect() in message preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_error_text.av")
+    }
+    if run_res = process.output(compiler, ["run", p_err]) {
+      t.check_eq(run_res.status, 0, "opaque_error_text runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_error_text prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_error_text.av")
+    }
+
+    p_enum_lit = "${dir}/enum_lit_generic_field.av"
+    _ = fs.write(p_enum_lit, "struct Box(T) {\n  pub val: T\n}\n\nfn main {\n  _ = Box { val: :red }\n}\n")
+    if res = process.output(compiler, ["run", p_enum_lit]) {
+      t.check(res.status > 0 && res.status < 128, "unknown enum literal in generic struct field fails cleanly: ${res.stderr}")
+      t.check(res.stderr.contains("no type"), "enum literal diagnostic reports no type instead of leaking T: ${res.stderr}")
+      t.check(!res.stderr.contains("and T is expected here"), "enum literal diagnostic does not leak internal type variable T: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run enum_lit_generic_field.av")
+    }
+    nil
+  })
+
+  // 2. Private override of an interface default method must be rejected at
+  // compile time rather than silently falling back to the default body.
+  t.test("private-override-of-interface-default", () {
+    sub = "${dir}/priv_iface_default"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub interface Greet {\n  fn greet: String {\n    \"default\"\n  }\n}\n\npub struct Person: Greet {\n  pub id: Int\n\n  fn greet: String {\n    \"custom\"\n  }\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nfn run(x: T: m.Greet): String {\n  x.greet()\n}\n\nfn main {\n  p = m.Person { id: 1 }\n  puts(run(p))\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check(res.status > 0 && res.status < 128, "private override of interface default fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("Person does not implement Greet"), "private override rejected at generic interface bound: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_iface_default/main.av")
+    }
+
+    p_impl = "${sub}/impl_main.av"
+    _ = fs.write("${sub}/m2.av", "pub interface Greet {\n  fn greet: String {\n    \"default\"\n  }\n}\n\npub struct Person2 {\n  pub id: Int\n\n  fn greet: String {\n    \"custom\"\n  }\n}\n")
+    _ = fs.write(p_impl, "import m2\n\nm2.Person2: m2.Greet\n\nfn main {\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["run", p_impl]) {
+      t.check(res.status > 0 && res.status < 128, "external implement with private override of interface default fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("is private"), "external implement diagnostic says method is private: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_iface_default/impl_main.av")
+    }
+    nil
+  })
+
+  // 3. Field-form array mutations (pop, clear, sort, reverse) during a for-walk
+  // must be rejected at compile time.
+  t.test("field-form-array-walk-mutations-rejected", () {
+    struct_ops = ["pop", "clear"]
+    for op in struct_ops {
+      p_walk = "${dir}/walk_mut_${op}.av"
+      _ = fs.write(p_walk, "struct Pt {\n  pub x: Int\n}\n\nfn main {\n  ps = [Pt { x: 1 }, Pt { x: 2 }]\n  for p in ps {\n    _ = p.x\n    _ = ps.${op}\n  }\n}\n")
+      if res = process.output(compiler, ["run", p_walk]) {
+        t.check(res.status > 0 && res.status < 128, "field-form ps.${op} inside struct for-walk fails at compile time: ${res.stderr}")
+        t.check(res.stderr.contains("cannot ${op} ps while walking it"), "field-form ps.${op} emits walk-mutation error: ${res.stderr}")
+      } else _ {
+        t.fail("failed to run walk_mut_${op}.av")
+      }
+    }
+    reorder_ops = ["sort", "reverse"]
+    for op in reorder_ops {
+      p_walk = "${dir}/walk_mut_${op}.av"
+      _ = fs.write(p_walk, "fn main {\n  xs = [3, 1, 2]\n  for x in xs {\n    _ = x\n    _ = xs.${op}\n  }\n}\n")
+      if res = process.output(compiler, ["run", p_walk]) {
+        t.check(res.status > 0 && res.status < 128, "field-form xs.${op} inside for-walk fails at compile time: ${res.stderr}")
+        t.check(res.stderr.contains("cannot ${op} xs while walking it"), "field-form xs.${op} emits walk-mutation error: ${res.stderr}")
+      } else _ {
+        t.fail("failed to run walk_mut_${op}.av")
+      }
+    }
+    nil
+  })
+
+  // 4. Deferred literal widening, suffixed/negative/Float64 literals,
+  // prefer_array_literals, Set(T)?, overloaded constructors with unannotated
+  // lambdas, and module-qualified function values in Array block methods.
+  t.test("deferred-literals-overloads-ctors-and-array-blocks", () {
+    sub = "${dir}/deferred_mod_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub fn f(x: Int): Int {\n  x * 2\n}\n\npub fn pred(x: Int): Bool {\n  x % 2 == 0\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nfn take_opt_arr(xs: Array(Int?), cb: fn(Int): Int): Int {\n  cb(xs.size)\n}\n\nfn take_union_arr(xs: Array(Int | String), cb: fn(Int): Int): Int {\n  cb(xs.size)\n}\n\nfn take_opt_set(xs: Set(Int)?, cb: fn(Int): Int): Int {\n  if s = xs {\n    cb(s.size)\n  } else {\n    0\n  }\n}\n\nfn take_opt_hash(hs: Hash(String, Int?), cb: fn(Int): Int): Int {\n  cb(hs.size)\n}\n\nfn take_gen_opt_arr(xs: Array(Int?), v: T, cb: fn(T): T): T {\n  _ = xs.size\n  cb(v)\n}\n\nfn apply(n: Int32, cb: fn(Int): Int): String {\n  \"i32:\${n}:\${cb(1)}\"\n}\n\nfn apply(n: UInt64, cb: fn(Int): Int): String {\n  \"u64:\${n}:\${cb(2)}\"\n}\n\nfn i32only(n: Int32, cb: fn(Int): Int): Int {\n  cb(n.to_i())\n}\n\nfn flt(n: Float64, cb: fn(Int): Int): String {\n  \"\${n}:\${cb(3)}\"\n}\n\nfn pick(xs: Array(Int), cb: fn(Int): Int): String {\n  \"arr:\${cb(xs.size)}\"\n}\n\nfn pick(xs: Set(Int), cb: fn(Int): Int): String {\n  \"set:\${cb(xs.size)}\"\n}\n\nclass Box {\n  pub out: Int\n\n  pub fn initialize(n: Int, cb: fn(Int): Int) {\n    self.out = cb(n)\n  }\n}\n\nclass StrBox {\n  pub out: Int\n\n  pub fn initialize(s: String, cb: fn(String): Int) {\n    self.out = cb(s)\n  }\n}\n\nfn main {\n  r1 = take_opt_arr([1, 2], (x) { x + 10 })\n  r2 = take_union_arr([1, 2], (x) { x + 20 })\n  r3 = take_opt_set([1, 2], (x) { x + 30 })\n  r4 = take_opt_hash([\"a\": 1], (x) { x + 40 })\n  r4g = take_gen_opt_arr([1, 2], 5, (x) { x + 1 })\n  r5 = apply(5u64, (x) { x + 1 })\n  r6 = apply(-5, (x) { x + 1 })\n  r7 = i32only(1 + 2, (x) { x * 10 })\n  r8 = flt(5, (x) { x + 1 })\n  r9 = pick([1, 2], (x) { x * 5 })\n  b1 = Box.new(7, (x) { x + 3 })\n  b2 = StrBox.new(\"abcd\", (s) { s.size })\n  mapped = [1, 2, 3, 4].map(m.f)\n  selected = [1, 2, 3, 4].select(m.pred)\n  puts(\"\${r1},\${r2},\${r3},\${r4},\${r4g}|\${r5},\${r6},\${r7},\${r8},\${r9}|\${b1.out},\${b2.out}|\${mapped.size}:\${mapped[0]},\${mapped[3]}|\${selected.size}:\${selected[0]},\${selected[1]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "deferred literals, overloads, ctors, and module callbacks compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "12,22,32,41,6|u64:5:3,i32:-5:2,30,5.0:4,arr:10|10,4|4:2,8|2:2,4", "deferred literals, overloads, ctors, and module callbacks produce expected output")
+    } else _ {
+      t.fail("failed to run deferred_mod_dir/main.av")
+    }
+    nil
+  })
+
+  // 5. Alias-expanded receivers shadowed by local m, interface default named
+  // arguments on uninstantiated generic types, type-variable expected types in
+  // switch/if, and multi-member union verbs and equality refusal.
+  t.test("alias-shadow-iface-named-typevar-switch-if-union-verbs", () {
+    sub = "${dir}/alias_shadow_dir"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub class Box(T) {\n  pub v: T\n\n  pub fn initialize(self.v) {}\n}\n\npub enum Adt {\n  val(Int)\n  empty\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\ntype MyBox = m.Box\ntype MyAdt = m.Adt\n\ninterface Greetable {\n  fn greet(suffix: String = \"!\"): String {\n    \"hi\" + suffix\n  }\n}\n\nstruct GBox(T): Greetable {\n  pub v: T\n}\n\nclass Wrap(T) {\n  pub v: T\n\n  pub fn initialize(self.v) {}\n}\n\nstruct Cell(T) {\n  pub v: T\n}\n\nfn main {\n  m = 123\n  b = MyBox(Int).new(1)\n  a = MyAdt.val(1)\n  av = switch a {\n    case val(n) {\n      n\n    }\n    case empty {\n      0\n    }\n  }\n  g = GBox(Int) { v: 1 }.greet(suffix: \"?\")\n  f = true\n  t1 = (switch f {\n    case true {\n      10\n    }\n    else {\n      20\n    }\n  }, 3)\n  t2 = (if f {\n    30\n  } else {\n    40\n  }, 3)\n  w1 = Wrap.new(switch f {\n    case true {\n      50\n    }\n    else {\n      60\n    }\n  })\n  w2 = Wrap.new(if f {\n    70\n  } else {\n    80\n  })\n  c1 = Cell { v: switch f {\n    case true {\n      90\n    }\n    else {\n      100\n    }\n  } }\n  c2 = Cell { v: if f {\n    110\n  } else {\n    120\n  } }\n  xs: Array(Int | String) = [1, \"a\", 1]\n  i1 = xs.index_of(1, 0) ?? -1\n  i2 = xs.last_index_of(1) ?? -1\n  u = xs.unique()\n  puts(\"\${m},\${b.v},\${av}|\${g}|\${t1.0},\${t1.1},\${t2.0},\${t2.1},\${w1.v},\${w2.v},\${c1.v},\${c2.v}|\${i1},\${i2},\${u.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "alias shadow, interface default named arg, switch/if typevar, and union verbs compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "123,1,1|hi?|10,3,30,3,50,70,90,110|0,2,2", "alias shadow, interface default named arg, switch/if typevar, and union verbs produce expected output")
+    } else _ {
+      t.fail("failed to run alias_shadow_dir/main.av")
+    }
+
+    p_eq_bad = "${dir}/union_fn_eq_refusal.av"
+    _ = fs.write(p_eq_bad, "fn main {\n  a: Int | fn(Int): Int = 1\n  b: Int | fn(Int): Int = 1\n  _ = a == b\n}\n")
+    if res = process.output(compiler, ["run", p_eq_bad]) {
+      t.check(res.status > 0 && res.status < 128, "Int | fn(Int): Int == fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("fn(Int): Int has no =="), "union == refusal names non-equatable member fn(Int): Int: ${res.stderr}")
+      t.check(!res.stderr.contains("take it apart with switch"), "union == refusal does not emit stale switch hint: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run union_fn_eq_refusal.av")
+    }
+    nil
+  })
+
+  // 6. Statement-position switch else-guards and postfix operators, multiline
+  // else diagnostics, and bare-file coverage line accounting.
+  t.test("parser-switch-postfix-else-and-bare-coverage", () {
+    p_sw = "${dir}/switch_stmt_postfix_else.av"
+    _ = fs.write(p_sw, "class Boom: Error {\n  pub message: String\n\n  pub fn initialize(self.message) {}\n}\n\nfn may_fail(bad: Bool): Void | Boom {\n  if bad {\n    return Boom.new(\"err\")\n  }\n}\n\nfn maybe_int(flag: Bool): Int? {\n  if flag {\n    7\n  } else {\n    nil\n  }\n}\n\nfn run_guard(bad: Bool): String {\n  switch bad {\n    case true {\n      may_fail(true)\n    }\n    else {\n      may_fail(false)\n    }\n  } else e {\n    return \"caught:\" + e.message\n  }\n  \"ok\"\n}\n\nfn main {\n  switch false {\n    case true {\n      maybe_int(true)\n    }\n    else {\n      maybe_int(false)\n    }\n  } ?? 0\n  switch true {\n    case true {\n      \"hello\"\n    }\n    else {\n      \"world\"\n    }\n  }.size\n  puts(\"\${run_guard(true)},\${run_guard(false)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_sw]) {
+      t.check_eq(res.status, 0, "statement-position switch else-guard, ??, and .size compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "caught:err,ok", "statement-position switch else-guard produces expected output")
+    } else _ {
+      t.fail("failed to run switch_stmt_postfix_else.av")
+    }
+
+    p_aug_else = "${dir}/aug_assign_multiline_else.av"
+    _ = fs.write(p_aug_else, "class Boom: Error {\n  pub message: String\n\n  pub fn initialize(self.message) {}\n}\n\nfn f: Int | Boom {\n  1\n}\n\nfn main {\n  x = 0\n  x += f()\n  else e {\n    _ = e\n  }\n}\n")
+    if res = process.output(compiler, ["run", p_aug_else]) {
+      t.check(res.status > 0 && res.status < 128, "multiline else after += fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("an else guard follows a plain assignment"), "multiline else after += emits plain-assignment diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run aug_assign_multiline_else.av")
+    }
+
+    p_for_else = "${dir}/for_multiline_else.av"
+    _ = fs.write(p_for_else, "fn main {\n  xs = [1, 2]\n  for x in xs {\n    _ = x\n  }\n  else e {\n    _ = e\n  }\n}\n")
+    if res = process.output(compiler, ["run", p_for_else]) {
+      t.check(res.status > 0 && res.status < 128, "multiline else after for-loop fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("a for loop has no else"), "multiline else after for-loop emits for-has-no-else diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run for_multiline_else.av")
+    }
+
+    proj = "${dir}/cov_bare_proj"
+    _ = fs.make_dir(proj)
+    _ = fs.make_dir("${proj}/src")
+    _ = fs.make_dir("${proj}/tests")
+    _ = fs.write("${proj}/avant.toml", "[package]\nname = \"cov_bare_proj\"\nversion = \"0.1.0\"\n\n[coverage]\ninclude = [\"src\"]\n")
+    _ = fs.write("${proj}/src/unused.av", "pub fn alpha(n: Int): Int {\n  a = n + 1\n  b = a * 2\n  c = b + 3\n  c\n}\n\npub fn beta(n: Int): Int {\n  x = n * 4\n  x + 5\n}\n")
+    _ = fs.write("${proj}/tests/test_ok.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(1 + 1, 2, \"basic math\")\n  t.finish()\n}\n")
+    if res = process.output("/bin/sh", ["-c", "comp=$(realpath \"$1\"); cd \"$2\" && \"$comp\" test --coverage", "_", compiler, proj]) {
+      t.check_eq(res.status, 0, "avant test --coverage succeeds on project with bare unused file: ${res.stderr}")
+      if lcov = fs.read("${proj}/coverage/lcov.info") {
+        t.check(lcov.contains("SF:src/unused.av"), "lcov.info includes untested src/unused.av")
+        found_lf = false
+        lf_val = 0
+        in_unused = false
+        for line in lcov.split("\n") {
+          if line == "SF:src/unused.av" {
+            in_unused = true
+          } else if line == "end_of_record" {
+            in_unused = false
+          } else if in_unused && line.starts_with("LF:") {
+            found_lf = true
+            if n = line.slice(3, line.size).to_i() {
+              lf_val = n
+            }
+          }
+        }
+        t.check(found_lf, "lcov.info has LF entry for src/unused.av")
+        t.check(lf_val > 1, "bare untested src/unused.av reports all code lines (LF=${lf_val} > 1)")
+      } else _ {
+        t.fail("coverage/lcov.info was not written")
+      }
+    } else _ {
+      t.fail("failed to run avant test --coverage")
+    }
+    nil
+  })
+
+  t.finish()
+}

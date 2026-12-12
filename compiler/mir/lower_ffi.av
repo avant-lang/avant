@@ -395,7 +395,7 @@ pub fn (lw: MirLower) out_cell(a: Expr, pt: Ty, pty: Int): Int {
   et = lw.lw_m.types.pointee(pty)
   if x = a.inner {
     v = lw.lower_expr(x)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return 0
     }
     lw.at(a.loc)
@@ -420,7 +420,7 @@ pub fn (lw: MirLower) out_cell_native(a: Expr, pt: Ty, pty: Int): Int {
   b = lw.lw_b
   if x = a.inner {
     v = lw.lower_expr(x)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return 0
     }
     lw.at(a.loc)
@@ -1281,7 +1281,10 @@ pub fn (lw: MirLower) c_field_string_read(e: Expr, name: String): MOperand {
   b = lw.lw_b
   ty = lw.ety(e)
   v = lw.lower_place_read(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1300,7 +1303,7 @@ pub fn (lw: MirLower) ptr_field_place(e: Expr, obj: Expr, ot: Ty): MPlace {
   b = lw.lw_b
   if inner = ot.inner, inner.is_clayout() {
     o = lw.lower_expr(obj)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.pl(0)
     }
     lw.at(e.loc)
@@ -1340,7 +1343,7 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
         lw.lw_task.store_check = false
         lw.lw_task.hold_req = false
         i0 = lw.lower_index(ix)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           lw.lw_task.store_check = saved_sc
           lw.lw_task.hold_req = saved_hr
           return b.pl(0)
@@ -1354,13 +1357,13 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
         lw.lw_task.recheck_bounds = true
         p = lw.place_of(arr)
         lw.lw_task.recheck_bounds = false
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return b.pl(0)
         }
         return b.index(p, b.copy_local(k0))
       }
       p = lw.place_of(arr)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return b.pl(0)
       }
       if p.last_deref() >= 0 && mir_has_switch(ix) {
@@ -1370,7 +1373,7 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
         p.local = tb
       }
       i0 = lw.lower_index(ix)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return b.pl(0)
       }
       lw.at(e.loc)
@@ -1380,7 +1383,7 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
       return b.index(p, b.copy_local(k0))
     }
     o = lw.lower_expr(arr)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.pl(0)
     }
     o = lw.snap(o, ix)
@@ -1388,7 +1391,7 @@ pub fn (lw: MirLower) ptr_index_place(e: Expr): MPlace {
     pt = lw.ety(arr)
     h = lw.hold(o, pt)
     i = lw.lower_index(ix)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.pl(0)
     }
     lw.at(e.loc)
@@ -1412,7 +1415,10 @@ pub fn (lw: MirLower) lower_ptr_index_read(e: Expr): MOperand {
   ck = lw.c_field_scalar(e)
   ty = lw.ety(e)
   p = lw.ptr_index_place(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1480,7 +1486,10 @@ pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
   if rt = recv.ty {
     p = lw.place_of(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_str))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1565,7 +1574,10 @@ pub fn (lw: MirLower) lower_carray_to_s(e: Expr, recv: Expr): MOperand {
 pub fn (lw: MirLower) lower_from_c(e: Expr, what: String): MOperand {
   b = lw.lw_b
   po = lw.lower_expr(e.args[0])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(mt_str))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1586,7 +1598,10 @@ pub fn (lw: MirLower) lower_from_c(e: Expr, what: String): MOperand {
     return lw.call_to(mt_str, "avant_str_from_c_nul", [b.copy_local(p)])
   }
   no = lw.lower_expr(e.args[1])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(mt_str))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1645,7 +1660,7 @@ pub fn (lw: MirLower) lower_release(st: Stmt) {
     n = 0
     if lw.lw_m.types.is_ptr(ty) {
       v = lw.lower_expr(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
@@ -1653,7 +1668,7 @@ pub fn (lw: MirLower) lower_release(st: Stmt) {
       n = lw.lw_m.types.size_of(lw.lw_m.types.pointee(ty))
     } else {
       p = lw.place_of(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
@@ -1885,7 +1900,10 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
     args.push(lw.lower_expr(flags))
     for k in 2..5 {
       ak = lw.lower_expr(e.args[k])
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(lw.ety(e)))
+        }
         return b.c_i32(0)
       }
       for j in k + 1..5 {

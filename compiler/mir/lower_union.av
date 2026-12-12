@@ -1415,7 +1415,10 @@ pub fn (lw: MirLower) lower_get(e: Expr, recv: Expr, rt: Ty, args: Array(Expr)):
     wty = lw.ety(e)
     aty = lw.ety(recv)
     r = lw.lower_expr(recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(wty))
+      }
       return b.c_i32(0)
     }
     if args.size > 0 {
@@ -1427,7 +1430,10 @@ pub fn (lw: MirLower) lower_get(e: Expr, recv: Expr, rt: Ty, args: Array(Expr)):
     if args.size > 0 {
       iv = lw.lower_expr(args[0])
     }
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(wty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
