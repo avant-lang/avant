@@ -177,12 +177,9 @@ pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
 // synthesizing a duplicate and to diagnose private owner-module hash
 // methods cleanly in check_hasher_method.
 pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && is_hasher_sig(ms) {
-      if ms.node.lazy || method_vis_mod(ms) == ty.mod_name {
-        return ms
-      }
+  for ms in checker_self.instance_methods_of(ty, "hash") {
+    if is_hasher_sig(ms) && (ms.node.lazy || method_vis_mod(ms) == ty.mod_name) {
+      return ms
     }
   }
   nil
@@ -209,9 +206,8 @@ pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
 // Whether ty has a non-lazy method of this name defined in ty's own
 // module (regardless of visibility from current_module).
 pub fn (checker_self: Checker) own_op_in_owner_mod(ty: Ty, name: String): Bool {
-  for mi in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && method_vis_mod(ms) == ty.mod_name {
+  for ms in checker_self.instance_methods_of(ty, name) {
+    if !ms.node.lazy && method_vis_mod(ms) == ty.mod_name {
       return true
     }
   }
@@ -501,10 +497,8 @@ pub fn (checker_self: Checker) spell_method(fnn: Function) {
 // < 0`, lazy, as derive_eq_method writes ==), so >, <=, >=, sort,
 // sorted, min and max follow compare and cannot disagree with it.
 pub fn (checker_self: Checker) has_lt_in_mod(ty: Ty, mod_name: String): Bool {
-  for mi in checker_self.method_indices_named("<") {
-    ms = checker_self.methods[mi]
-    vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-    if ms.is_method_of(ty) && !ms.node.type_method && vis_m == mod_name {
+  for ms in checker_self.instance_methods_of(ty, "<") {
+    if method_vis_mod(ms) == mod_name {
       return true
     }
   }
@@ -661,26 +655,16 @@ pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, na
 
 // Whether ty (a struct or class) has a visible method of this name.
 pub fn (checker_self: Checker) user_op(ty: Ty, name: String): Bool {
-  for i in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[i]
-    if ms.is_method_of(ty) && !ms.node.type_method && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      return true
-    }
-  }
-  false
+  checker_self.visible_instance_methods(ty, name).size > 0
 }
 
 // Whether ty already has a method of this name in its own module
 // (regardless of visibility from current_module) or a derived method,
 // to avoid synthesizing a duplicate.
 pub fn (checker_self: Checker) user_op_in_owner_mod(ty: Ty, name: String): Bool {
-  for i in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[i]
-    if ms.is_method_of(ty) && !ms.node.type_method {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if ms.node.lazy || vis_m == ty.mod_name {
-        return true
-      }
+  for ms in checker_self.instance_methods_of(ty, name) {
+    if ms.node.lazy || method_vis_mod(ms) == ty.mod_name {
+      return true
     }
   }
   false

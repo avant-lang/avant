@@ -2029,15 +2029,46 @@ pub fn (checker_self: Checker) std_io_builtin(expr: Expr) {
   }
 }
 
-// All non-type-level instance methods named `name` on `ty` that are visible
-// from `current_module`.
-pub fn (checker_self: Checker) visible_instance_methods(ty: Ty, name: String): Array(FuncSig) {
+// All non-type-level instance methods named `name` on `ty` (regardless of
+// visibility, used for owner-module checks and private-method diagnostics).
+pub fn (checker_self: Checker) instance_methods_of(ty: Ty, name: String): Array(FuncSig) {
   out: Array(FuncSig) = []
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+    if ms.is_method_of(ty) && !ms.node.type_method {
       out.push(ms)
     }
   }
   out
+}
+
+// All non-type-level instance methods named `name` on `ty`, including generic
+// template methods matching `ty.origin`.
+pub fn (checker_self: Checker) instance_methods_or_generic(ty: Ty, name: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if !ms.node.type_method && (ms.is_method_of(ty) || (ty.origin.size > 0 && ms.node.generic && ms.owner == ty.origin && ms.node.owner_mod == ty.mod_name)) {
+      out.push(ms)
+    }
+  }
+  out
+}
+
+// All non-type-level instance methods named `name` on `ty` that are visible
+// from `from_mod`.
+pub fn (checker_self: Checker) visible_instance_methods_from(ty: Ty, name: String, from_mod: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for ms in checker_self.instance_methods_of(ty, name) {
+    if checker_self.method_is_visible(ms.node, from_mod) {
+      out.push(ms)
+    }
+  }
+  out
+}
+
+// All non-type-level instance methods named `name` on `ty` that are visible
+// from `current_module`.
+pub fn (checker_self: Checker) visible_instance_methods(ty: Ty, name: String): Array(FuncSig) {
+  checker_self.visible_instance_methods_from(ty, name, checker_self.current_module)
 }

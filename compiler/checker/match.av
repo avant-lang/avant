@@ -3529,37 +3529,27 @@ fn (checker_self: Checker) refine_method_deferred_refit(sig: FuncSig, args: Arra
   if !sig.node.generic || refit.size == 0 {
     return false
   }
-  saved_err = checker_self.infer_err_params
-  checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
-  bound_any = false
-  rp = true
-  while rp {
-    rp = false
-    for ri in refit {
-      rpty = checker_self.subst_ty(sig.params[ri], keys, vals)
-      if !type.ty_has_var(rpty) {
-        continue
+  later_lits: Array(Int) = []
+  later_unions: Array(Int) = []
+  for ri in refit {
+    if checker_self.is_empty_array_ty(ctypes[ri]) {
+      if args[ri].elems.size > 0 || (args[ri].kind == ex_struct && args[ri].field_exprs.size > 0) {
+        later_lits.push(ri)
       }
-      before = keys.size
-      if checker_self.is_empty_array_ty(ctypes[ri]) {
-        if args[ri].elems.size > 0 || (args[ri].kind == ex_struct && args[ri].field_exprs.size > 0) {
-          _ = checker_self.infer_deferred_container_lit(args[ri], rpty, keys, vals)
-        }
-      } else if rpty.is_union() {
-        actual = ctypes[ri]
-        if ctypes[ri].lit_arr || checker_self.is_tuple_lit_with_container(args[ri]) {
-          actual = checker_self.coerce_lit_expr_for_pat(args[ri], ctypes[ri], rpty)
-        }
-        _ = checker_self.unify_union(rpty, actual, keys, vals)
-      }
-      if keys.size > before {
-        rp = true
-        bound_any = true
-      }
+    } else if checker_self.subst_ty(sig.params[ri], keys, vals).is_union() {
+      later_unions.push(ri)
     }
   }
+  if later_lits.size == 0 && later_unions.size == 0 {
+    return false
+  }
+  saved_err = checker_self.infer_err_params
+  checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+  before_all = keys.size
+  out_unions: Array(Int) = []
+  _ = checker_self.run_deferred_union_fixed_point(sig, args, ctypes, later_lits, later_unions, keys, vals, false, out_unions)
   checker_self.infer_err_params = saved_err
-  bound_any
+  keys.size > before_all
 }
 
 pub fn (checker_self: Checker) method_deferred_ok(sig: FuncSig, object: Ty, owner: String, owner_mod: String, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), expected: Ty?, require_covered: Bool): Bool {

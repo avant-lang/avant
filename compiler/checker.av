@@ -2729,6 +2729,60 @@ pub class Checker {
     finish_pending_branches(saved_h, saved_a, branch_h, branch_a)
   }
 
+  pub fn finish_pending_inline_exits(saved: PendingSnap, include_saved: Bool, b: Block, masked: Array(String), inline_exits: PendingExits?) {
+    branch_h: Array(Array(String)) = []
+    branch_a: Array(Array(String)) = []
+    if include_saved {
+      branch_h.push(saved.handles)
+      branch_a.push(saved.arrays)
+    }
+    if !self.block_leaves(b.body) {
+      branch_h.push(self.pending_handles.dup())
+      branch_a.push(self.pending_arrays.dup())
+    }
+    collect_inline_exits(inline_exits, b.params, masked, branch_h, branch_a)
+    finish_pending_branches(saved.handles, saved.arrays, branch_h, branch_a)
+  }
+
+  fn check_cond_chain_pending(stmt: Stmt, then_masked: Array(String), then_binds: Array(String)): PendingSnap {
+    saved = PendingSnap.new()
+    if stmt.pre.size > 0 {
+      for i, el in stmt.pre {
+        if i == 0 {
+          check_cond_element(el, true)
+          finish_cond_element(el, then_masked, then_binds)
+          cur_ph = self.pending_handles.dup()
+          detach_and_unmask(then_binds, then_masked)
+          saved = snap_pending()
+          self.pending_handles = cur_ph
+        } else {
+          pre = snap_pending()
+          check_cond_element(el, false)
+          finish_pending_two(pre)
+          finish_cond_element(el, then_masked, then_binds)
+        }
+      }
+      pre = snap_pending()
+      check_cond_element(stmt, false)
+      finish_pending_two(pre)
+      finish_cond_element(stmt, then_masked, then_binds)
+      then_in = snap_pending()
+      detach_and_unmask(then_binds, then_masked)
+      finish_pending_two(saved)
+      saved = snap_pending()
+      self.pending_handles = then_in.handles
+      self.pending_arrays = then_in.arrays
+    } else {
+      check_cond_element(stmt, true)
+      finish_cond_element(stmt, then_masked, then_binds)
+      then_in_ph = self.pending_handles.dup()
+      detach_and_unmask(then_binds, then_masked)
+      saved = snap_pending()
+      self.pending_handles = then_in_ph
+    }
+    saved
+  }
+
   pub fn finish_pending_walk_exits(saved: PendingSnap, b: Block, masked: Array(String), walk_exits: PendingExits?) {
     detach_and_unmask(b.params, masked)
     branch_h: Array(Array(String)) = [saved.handles]
@@ -2856,61 +2910,9 @@ pub class Checker {
     self.push_scope()
     then_masked: Array(String) = []
     then_binds: Array(String) = []
-    saved_ph: Array(String) = []
-    saved_pa: Array(String) = []
-    if stmt.pre.size > 0 {
-      for i, el in stmt.pre {
-        if i == 0 {
-          check_cond_element(el, true)
-          finish_cond_element(el, then_masked, then_binds)
-          cur_ph = self.pending_handles.dup()
-          for bn in then_binds {
-            self.pending_detach(bn)
-          }
-          self.pending_unmask_names(then_masked)
-          saved_ph = self.pending_handles.dup()
-          saved_pa = self.pending_arrays.dup()
-          self.pending_handles = cur_ph
-        } else {
-          pre_ph = self.pending_handles.dup()
-          pre_pa = self.pending_arrays.dup()
-          check_cond_element(el, false)
-          post_ph = self.pending_handles
-          post_pa = self.pending_arrays
-          finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-          finish_cond_element(el, then_masked, then_binds)
-        }
-      }
-      pre_ph = self.pending_handles.dup()
-      pre_pa = self.pending_arrays.dup()
-      check_cond_element(stmt, false)
-      post_ph = self.pending_handles
-      post_pa = self.pending_arrays
-      finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-      finish_cond_element(stmt, then_masked, then_binds)
-      then_in_ph = self.pending_handles.dup()
-      then_in_pa = self.pending_arrays.dup()
-      for bn in then_binds {
-        self.pending_detach(bn)
-      }
-      self.pending_unmask_names(then_masked)
-      finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
-      self.pending_handles = then_in_ph
-      self.pending_arrays = then_in_pa
-    } else {
-      check_cond_element(stmt, true)
-      finish_cond_element(stmt, then_masked, then_binds)
-      then_in_ph = self.pending_handles.dup()
-      for bn in then_binds {
-        self.pending_detach(bn)
-      }
-      self.pending_unmask_names(then_masked)
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
-      self.pending_handles = then_in_ph
-    }
+    saved = check_cond_chain_pending(stmt, then_masked, then_binds)
+    saved_ph = saved.handles
+    saved_pa = saved.arrays
     ps = mark_pending_scope(then_binds, then_masked)
     check_body(stmt.then_body, expected, false)
     leave_pending_scope(ps)
@@ -3680,8 +3682,7 @@ pub class Checker {
       if s = ty_success_part(left) {
         payload = s
       }
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
+      saved = snap_pending()
       self.push_scope()
       bind(guard.ident, fty)
       eps = enter_pending_scope([guard.ident])
@@ -3689,12 +3690,9 @@ pub class Checker {
       leave_pending_scope(eps)
       self.pop_scope()
       if self.block_returns(guard.else_body) {
-        self.pending_handles = saved_ph
-        self.pending_arrays = saved_pa
+        restore_pending_snap(saved)
       } else {
-        else_ph = self.pending_handles
-        else_pa = self.pending_arrays
-        finish_pending_branches(saved_ph, saved_pa, [saved_ph, else_ph], [saved_pa, else_pa])
+        finish_pending_two(saved)
       }
       cap_kill_assigned_in(guard.else_body)
       if !self.has_err() && !block_leaves(guard.else_body) {
@@ -4689,11 +4687,11 @@ pub class Checker {
         return paren_call_of(expr, object)
       }
       if object.is_agg() {
+        cands = self.instance_methods_or_generic(object, expr.ident)
         if field_ty = object.field_named(expr.ident) {
           has_vis_method = false
-          for mi in method_indices_named(expr.ident) {
-            ms = self.methods[mi]
-            if (ms.is_method_of(object) || (object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name)) && !ms.node.type_method && self.method_is_visible(ms.node, self.current_module) {
+          for ms in cands {
+            if self.method_is_visible(ms.node, self.current_module) {
               has_vis_method = true
               break
             }
@@ -4706,17 +4704,8 @@ pub class Checker {
           return carray_member(expr, field_ty, carray_here)
         }
         has_zero = false
-        for mi in method_indices_named(expr.ident) {
-          ms = self.methods[mi]
-          owner_hit = false
-          if ms.is_method_of(object) {
-            owner_hit = true
-          } else {
-            if object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name {
-              owner_hit = true
-            }
-          }
-          if owner_hit && !ms.node.type_method && arity_ok(ms.node, 0) {
+        for ms in cands {
+          if arity_ok(ms.node, 0) {
             has_zero = true
           }
         }
@@ -4735,17 +4724,8 @@ pub class Checker {
           return t_int()
         }
         has_method = false
-        for mi in method_indices_named(expr.ident) {
-          ms = self.methods[mi]
-          owner_hit = false
-          if ms.is_method_of(object) {
-            owner_hit = true
-          } else {
-            if object.origin.size > 0 && ms.node.generic && ms.owner == object.origin && ms.node.owner_mod == object.mod_name {
-              owner_hit = true
-            }
-          }
-          if owner_hit && !ms.node.type_method && self.method_is_visible(ms.node, self.current_module) {
+        for ms in cands {
+          if self.method_is_visible(ms.node, self.current_module) {
             has_method = true
           }
         }
@@ -5329,8 +5309,7 @@ pub class Checker {
       region_kills = self.facts.kill_cont.size
       lw_build_mark = self.facts.lam_written.size
       cap_kill_assigned_in(b.body)
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
+      saved = snap_pending()
       pending_before = self.pending_adds
       saved_loops = self.loop_depth
       self.loop_depth = 0
@@ -5346,14 +5325,7 @@ pub class Checker {
       self.loop_depth = saved_loops
       self.end_for_vars(saved_for)
       self.pop_scope()
-      branch_h: Array(Array(String)) = [saved_ph]
-      branch_a: Array(Array(String)) = [saved_pa]
-      if !self.block_leaves(b.body) {
-        branch_h.push(self.pending_handles.dup())
-        branch_a.push(self.pending_arrays.dup())
-      }
-      collect_inline_exits(inline_exits, b.params, masked, branch_h, branch_a)
-      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+      finish_pending_inline_exits(saved, true, b, masked, inline_exits)
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
       }
@@ -9647,9 +9619,8 @@ pub class Checker {
     } else {
       return false
     }
-    for mi in method_indices_named("initialize") {
-      sig = self.methods[mi]
-      if !sig.node.type_method && sig.is_method_of(wt) && expr.args.size <= sig.params.size && arity_ok(sig.node, expr.args.size) {
+    for sig in self.instance_methods_of(wt, "initialize") {
+      if expr.args.size <= sig.params.size && arity_ok(sig.node, expr.args.size) {
         ok = true
         for ai in 0..expr.args.size {
           ae = expr.args[ai]
@@ -10585,12 +10556,7 @@ pub class Checker {
     }
     if ty.is_class() {
       shown = ty.show()
-      init_sigs: Array(FuncSig) = []
-      for mi in method_indices_named("initialize") {
-        if !self.methods[mi].node.type_method && self.methods[mi].is_method_of(ty) {
-          init_sigs.push(self.methods[mi])
-        }
-      }
+      init_sigs = self.instance_methods_of(ty, "initialize")
       has_init = init_sigs.size > 0
       if has_init {
         arg_tys: Array(Ty) = []
@@ -11865,8 +11831,7 @@ pub class Checker {
     }
     // An arm that leaves (its last statement a return, break or
     // continue) gives no value and joins nothing.
-    saved_ph = self.pending_handles.dup()
-    saved_pa = self.pending_arrays.dup()
+    saved = snap_pending()
     if stmt_mode {
       // A switch used as a statement: every arm is a block of
       // statements, as an `if`'s branches; a value an arm ends with is
@@ -11874,8 +11839,7 @@ pub class Checker {
       branch_h: Array(Array(String)) = []
       branch_a: Array(Array(String)) = []
       for sarm in expr.cases {
-        self.pending_handles = saved_ph.dup()
-        self.pending_arrays = saved_pa.dup()
+        restore_pending_snap(saved)
         check_switch_stmts_arm(sarm, disc)
         if !self.block_returns(sarm.body) {
           branch_h.push(self.pending_handles)
@@ -11883,18 +11847,17 @@ pub class Checker {
         }
       }
       if expr.has_else {
-        self.pending_handles = saved_ph.dup()
-        self.pending_arrays = saved_pa.dup()
+        restore_pending_snap(saved)
         check_switch_stmts(expr.else_body, "", t_void())
         if !self.block_returns(expr.else_body) {
           branch_h.push(self.pending_handles)
           branch_a.push(self.pending_arrays)
         }
       } else if !countable {
-        branch_h.push(saved_ph)
-        branch_a.push(saved_pa)
+        branch_h.push(saved.handles)
+        branch_a.push(saved.arrays)
       }
-      finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+      finish_pending_branches(saved.handles, saved.arrays, branch_h, branch_a)
       return t_void()
     }
     branch_tys: Array(Ty) = []
@@ -11902,8 +11865,7 @@ pub class Checker {
     branch_h: Array(Array(String)) = []
     branch_a: Array(Array(String)) = []
     for c in expr.cases {
-      self.pending_handles = saved_ph.dup()
-      self.pending_arrays = saved_pa.dup()
+      restore_pending_snap(saved)
       bt = check_switch_branch_arm(c, disc, has_want, want)
       if !block_leaves_shadowed(c.body, arm_shadows(c, "panic"), arm_shadows(c, "exit")) {
         branch_tys.push(bt)
@@ -11915,8 +11877,7 @@ pub class Checker {
       }
     }
     if expr.has_else {
-      self.pending_handles = saved_ph.dup()
-      self.pending_arrays = saved_pa.dup()
+      restore_pending_snap(saved)
       et = check_switch_branch(expr.else_body, has_want, want)
       if !self.block_leaves(expr.else_body) {
         branch_tys.push(et)
@@ -11927,10 +11888,10 @@ pub class Checker {
         branch_a.push(self.pending_arrays)
       }
     } else if !countable {
-      branch_h.push(saved_ph)
-      branch_a.push(saved_pa)
+      branch_h.push(saved.handles)
+      branch_a.push(saved.arrays)
     }
-    finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+    finish_pending_branches(saved.handles, saved.arrays, branch_h, branch_a)
     all_void = true
     any_void = false
     for branch_ty in branch_tys {
@@ -12939,8 +12900,7 @@ pub class Checker {
       // Used as a statement, the block ends without a value; used as a
       // value, its last expression is the value.
       is_try = expr.callee == "try_with"
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
+      saved = snap_pending()
       result = t_void()
       if b.paren {
         res = t_void()
@@ -12967,18 +12927,7 @@ pub class Checker {
         inline_exits = self.inline_pending_exits.pop()
         self.inline_pending_blocks.pop()
         inline_leave(s)
-        branch_h: Array(Array(String)) = []
-        branch_a: Array(Array(String)) = []
-        if is_try {
-          branch_h.push(saved_ph)
-          branch_a.push(saved_pa)
-        }
-        if !self.block_leaves(b.body) {
-          branch_h.push(self.pending_handles.dup())
-          branch_a.push(self.pending_arrays.dup())
-        }
-        collect_inline_exits(inline_exits, b.params, masked, branch_h, branch_a)
-        finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
+        finish_pending_inline_exits(saved, is_try, b, masked, inline_exits)
         if !dropped && !res.is_var() && (!self.has_err() || self.weak_at == self.errors.pushes) {
           if b.body.size == 0 && !res.is_void() {
             // A written result and nothing to give it: no last
@@ -12994,7 +12943,7 @@ pub class Checker {
         result = check_with_body(b, !dropped, false, t_void())
         leave_pending_scope(ps)
         if is_try {
-          finish_pending_optional(saved_ph, saved_pa, self.pending_handles.dup(), self.pending_arrays.dup(), self.block_leaves(b.body))
+          finish_pending_optional(saved.handles, saved.arrays, self.pending_handles.dup(), self.pending_arrays.dup(), self.block_leaves(b.body))
         }
       }
       self.pop_scope()
@@ -13213,61 +13162,9 @@ pub class Checker {
     self.push_scope()
     then_masked: Array(String) = []
     then_binds: Array(String) = []
-    saved_ph: Array(String) = []
-    saved_pa: Array(String) = []
-    if stmt.pre.size > 0 {
-      for i, el in stmt.pre {
-        if i == 0 {
-          check_cond_element(el, true)
-          finish_cond_element(el, then_masked, then_binds)
-          cur_ph = self.pending_handles.dup()
-          for bn in then_binds {
-            self.pending_detach(bn)
-          }
-          self.pending_unmask_names(then_masked)
-          saved_ph = self.pending_handles.dup()
-          saved_pa = self.pending_arrays.dup()
-          self.pending_handles = cur_ph
-        } else {
-          pre_ph = self.pending_handles.dup()
-          pre_pa = self.pending_arrays.dup()
-          check_cond_element(el, false)
-          post_ph = self.pending_handles
-          post_pa = self.pending_arrays
-          finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-          finish_cond_element(el, then_masked, then_binds)
-        }
-      }
-      pre_ph = self.pending_handles.dup()
-      pre_pa = self.pending_arrays.dup()
-      check_cond_element(stmt, false)
-      post_ph = self.pending_handles
-      post_pa = self.pending_arrays
-      finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-      finish_cond_element(stmt, then_masked, then_binds)
-      then_in_ph = self.pending_handles.dup()
-      then_in_pa = self.pending_arrays.dup()
-      for bn in then_binds {
-        self.pending_detach(bn)
-      }
-      self.pending_unmask_names(then_masked)
-      finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
-      self.pending_handles = then_in_ph
-      self.pending_arrays = then_in_pa
-    } else {
-      check_cond_element(stmt, true)
-      finish_cond_element(stmt, then_masked, then_binds)
-      then_in_ph = self.pending_handles.dup()
-      for bn in then_binds {
-        self.pending_detach(bn)
-      }
-      self.pending_unmask_names(then_masked)
-      saved_ph = self.pending_handles.dup()
-      saved_pa = self.pending_arrays.dup()
-      self.pending_handles = then_in_ph
-    }
+    saved = check_cond_chain_pending(stmt, then_masked, then_binds)
+    saved_ph = saved.handles
+    saved_pa = saved.arrays
     ps = mark_pending_scope(then_binds, then_masked)
     t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
     leave_pending_scope(ps)
