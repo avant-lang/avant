@@ -2023,6 +2023,9 @@ pub class TypeResolver {
     self.inst_emit_used.add(key)
     put_named(key, shell)
     if p = self.program {
+      r_err_mark = self.errors.pushes
+      ps_mark = p.structs.size
+      pc_mark = p.classes.size
       // The arguments as the instance carries them: copies, pinned to
       // the types they name here (pin_type_name).
       pargs: Array(TypeName) = []
@@ -2065,6 +2068,8 @@ pub class TypeResolver {
         opted.push(subst_type_name(src_opt[i], params, pargs))
         i += 1
       }
+      pushed_struct: StructDef? = nil
+      pushed_class: ClassDef? = nil
       if is_struct {
         if !has_struct_named(key) {
           sinst = StructDef.new(loc, key)
@@ -2074,6 +2079,7 @@ pub class TypeResolver {
           sinst.mod_name = mod_name
           sinst.vis = vis
           p.structs.push(sinst)
+          pushed_struct = sinst
         }
       } else {
         if !has_class_named(key) {
@@ -2085,6 +2091,7 @@ pub class TypeResolver {
           cinst.vis = vis
           cinst.is_const = src_const
           p.classes.push(cinst)
+          pushed_class = cinst
         }
       }
       self.inst_filling.push(ckey)
@@ -2100,6 +2107,39 @@ pub class TypeResolver {
         self.struct_inflight = saved
       }
       self.inst_filling.pop()
+      if self.errors.pushes > r_err_mark {
+        self.inst_cache.delete(ckey)
+        self.named.delete(key)
+        self.inst_emit_used.delete(key)
+        self.inst_trans_bounds.delete(ckey)
+        self.inst_trans_hash_keys.delete(ckey)
+        if chs = self.inst_children.get(ckey) {
+          for ch in chs {
+            self.inst_child_seen.delete("${ckey}@${ch}")
+          }
+          self.inst_children.delete(ckey)
+        }
+        if ps_def = pushed_struct {
+          si = p.structs.size - 1
+          while si >= ps_mark {
+            if p.structs[si] == ps_def {
+              _ = p.structs.delete_at(si)
+              break
+            }
+            si -= 1
+          }
+        }
+        if pc_def = pushed_class {
+          ci = p.classes.size - 1
+          while ci >= pc_mark {
+            if p.classes[ci] == pc_def {
+              _ = p.classes.delete_at(ci)
+              break
+            }
+            ci -= 1
+          }
+        }
+      }
     }
     self.inst_depth -= 1
     shell

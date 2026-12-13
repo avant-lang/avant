@@ -62,25 +62,58 @@ pub fn path_link_target(path: String): String {
   ""
 }
 
+// Canonicalizes path separators and current-directory segments: collapses
+// repeated `/` and `/./`, strips leading `./` (keeping `.` when the whole
+// path is `.` or `./`), and strips trailing `/` except for `/`.
+pub fn normalize_path(p: String): String {
+  if p.size == 0 {
+    return ""
+  }
+  is_abs = p[0] == 47
+  parts: Array(String) = []
+  for seg in p.split("/") {
+    if seg.size == 0 || seg == "." {
+      continue
+    }
+    parts.push(seg)
+  }
+  if parts.size == 0 {
+    return if is_abs { "/" } else { "." }
+  }
+  buf = Buf.new()
+  if is_abs {
+    buf.push_byte(47)
+  }
+  for idx, seg in parts {
+    if idx > 0 {
+      buf.push_byte(47)
+    }
+    buf.push_str(seg)
+  }
+  buf.to_s()
+}
+
 pub fn path_basename(path: String): String {
-  i = path.size - 1
+  p = normalize_path(path)
+  i = p.size - 1
   while i >= 0 {
-    if path[i] == 47 {
-      return path[i + 1..]
+    if p[i] == 47 {
+      return p[i + 1..]
     }
     i -= 1
   }
-  path
+  p
 }
 
 pub fn path_dirname(path: String): String {
-  i = path.size - 1
+  p = normalize_path(path)
+  i = p.size - 1
   while i >= 0 {
-    if path[i] == 47 {
+    if p[i] == 47 {
       if i == 0 {
         return "/"
       }
-      return path[..i]
+      return p[..i]
     }
     i -= 1
   }
@@ -107,33 +140,43 @@ pub fn child_av_path(importer: String, name: String): String {
 }
 
 pub fn path_under(dir: String, path: String): Bool {
-  if dir == "." {
-    if path.size == 0 {
+  d = normalize_path(dir)
+  p = normalize_path(path)
+  if d == "." {
+    if p.size == 0 {
       return false
     }
-    if path[0] == 47 {
+    if p[0] == 47 {
       return false
     }
     return true
   }
-  prefix = dir.size
-  if path.size <= prefix {
+  if d == "/" {
+    return p.size > 1 && p[0] == 47
+  }
+  prefix = d.size
+  if p.size <= prefix {
     return false
   }
-  if path.starts_with(dir) && path[prefix] == 47 {
+  if p.starts_with(d) && p[prefix] == 47 {
     return true
   }
   false
 }
 
 pub fn join_dir(dir: String, rel: String): String {
-  if dir == "." {
-    return rel
+  d = normalize_path(dir)
+  r = normalize_path(rel)
+  if d.size == 0 || d == "." {
+    return r
   }
-  if dir == "/" {
-    return "/${rel}"
+  if r.size == 0 || r == "." {
+    return d
   }
-  "${dir}/${rel}"
+  if d == "/" {
+    return normalize_path("/${r}")
+  }
+  normalize_path("${d}/${r}")
 }
 
 pub fn import_rel(name: String): String {
@@ -150,11 +193,13 @@ pub fn import_rel(name: String): String {
 }
 
 pub fn rel_module_name(dir: String, path: String): String {
-  rel = path
-  if dir == "." {
+  d = normalize_path(dir)
+  p = normalize_path(path)
+  rel = p
+  if d == "." {
   } else {
-    if path_under(dir, path) {
-      rel = path[dir.size + 1..]
+    if path_under(d, p) {
+      rel = if d == "/" { p[1..] } else { p[d.size + 1..] }
     }
   }
   if rel.size > 3 {
@@ -481,7 +526,7 @@ pub class Loader {
         fail(loc, "cannot find ${name}: ${exe}.versions.txt names the library ${libdir}, which does not exist; set AVANT_ROOT to the checkout whose lib/ this compiler should read")
         return ""
       }
-      path = "${libdir}/${rel}"
+      path = join_dir(libdir, rel)
       if fs.exists(path) {
         self.std_names[path] = name
         return path
@@ -624,19 +669,20 @@ pub class Loader {
   }
 
   pub fn load_root(path: String): Program? {
-    if !fs.exists(path) {
-      fail(Location.new(path, 1, 1, 0), "cannot read ${path}")
+    p = normalize_path(path)
+    if !fs.exists(p) {
+      fail(Location.new(p, 1, 1, 0), "cannot read ${p}")
       return nil
     }
-    setup_deps(path)
+    setup_deps(p)
     if self.failed {
       return nil
     }
-    load_file(path)
+    load_file(p)
     if self.failed {
       return nil
     }
-    if merged = merge(path) {
+    if merged = merge(p) {
       if self.wants_prelude {
         add_prelude(merged, self.wants_prelude_more)
       }

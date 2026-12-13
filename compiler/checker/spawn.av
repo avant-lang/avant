@@ -1150,29 +1150,68 @@ pub fn lam_assigns_name_expr(e: Expr, name: String, rw: ReceiverWrites): Bool {
 
 // Whether local variable `name` escapes in `body` (used anywhere other than
 // as the callee of a direct call `name(...)` or as its own assignment target).
+// Capturing `name` inside another local lambda `outer = (...) { ... }` only
+// causes `name` to escape if `outer` itself escapes or `name` escapes from
+// `outer`'s body.
 pub fn local_fn_escapes(body: Array(Stmt), name: String): Bool {
+  local_fn_escapes_in(body, name, Set(String).new())
+}
+
+fn local_fn_escapes_in(body: Array(Stmt), name: String, captured: Set(String)): Bool {
+  visited = Set(String).new()
+  visited.add(name)
+  local_fn_escapes_stmts(body, body, name, visited, captured)
+}
+
+fn local_fn_escapes_stmts(body: Array(Stmt), fn_body: Array(Stmt), name: String, visited: Set(String), captured: Set(String)): Bool {
   for st in body {
     if st.kind == st_assign {
-      if t = st.target, t.kind == ex_name && t.ident == name {
-        if v = st.value, local_fn_escapes_expr(v, name) {
-          return true
+      if t = st.target, t.kind == ex_name && !t.implicit_field {
+        if t.ident == name {
+          if v = st.value, local_fn_escapes_expr(v, fn_body, name, visited, captured) {
+            return true
+          }
+          continue
         }
-        continue
+        if v = st.value, v.kind == ex_lambda {
+          cap_hit = false
+          for cn in v.cap_names {
+            if cn == name {
+              cap_hit = true
+              break
+            }
+          }
+          if cap_hit {
+            if captured.has(t.ident) {
+              return true
+            }
+            if !visited.has(t.ident) {
+              visited.add(t.ident)
+              if local_fn_escapes_stmts(fn_body, fn_body, t.ident, visited, captured) {
+                return true
+              }
+            }
+          }
+          if b = v.block, local_fn_escapes_stmts(b.body, fn_body, name, visited, captured) {
+            return true
+          }
+          continue
+        }
       }
     }
     for e in [st.expr, st.cond, st.target, st.value] {
-      if x = e, local_fn_escapes_expr(x, name) {
+      if x = e, local_fn_escapes_expr(x, fn_body, name, visited, captured) {
         return true
       }
     }
-    if local_fn_escapes(st.pre, name) || local_fn_escapes(st.then_body, name) || local_fn_escapes(st.else_body, name) || local_fn_escapes(st.body, name) {
+    if local_fn_escapes_stmts(st.pre, fn_body, name, visited, captured) || local_fn_escapes_stmts(st.then_body, fn_body, name, visited, captured) || local_fn_escapes_stmts(st.else_body, fn_body, name, visited, captured) || local_fn_escapes_stmts(st.body, fn_body, name, visited, captured) {
       return true
     }
   }
   false
 }
 
-pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
+pub fn local_fn_escapes_expr(e: Expr, fn_body: Array(Stmt), name: String, visited: Set(String), captured: Set(String)): Bool {
   for cn in e.cap_names {
     if cn == name {
       return true
@@ -1184,49 +1223,49 @@ pub fn local_fn_escapes_expr(e: Expr, name: String): Bool {
   if e.kind == ex_call && e.indirect && e.callee == name {
     if e.receiver.is_nil() {
       for a in e.args {
-        if local_fn_escapes_expr(a, name) {
+        if local_fn_escapes_expr(a, fn_body, name, visited, captured) {
           return true
         }
       }
-      if b = e.block, local_fn_escapes(b.body, name) {
+      if b = e.block, local_fn_escapes_stmts(b.body, fn_body, name, visited, captured) {
         return true
       }
       return false
     }
   }
-  if b = e.block, local_fn_escapes(b.body, name) {
+  if b = e.block, local_fn_escapes_stmts(b.body, fn_body, name, visited, captured) {
     return true
   }
   for cs in e.cases {
-    if local_fn_escapes(cs.body, name) {
+    if local_fn_escapes_stmts(cs.body, fn_body, name, visited, captured) {
       return true
     }
   }
-  if local_fn_escapes(e.else_body, name) {
+  if local_fn_escapes_stmts(e.else_body, fn_body, name, visited, captured) {
     return true
   }
   for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
-    if y = x, local_fn_escapes_expr(y, name) {
+    if y = x, local_fn_escapes_expr(y, fn_body, name, visited, captured) {
       return true
     }
   }
   for a in e.args {
-    if local_fn_escapes_expr(a, name) {
+    if local_fn_escapes_expr(a, fn_body, name, visited, captured) {
       return true
     }
   }
   for a2 in e.elems {
-    if local_fn_escapes_expr(a2, name) {
+    if local_fn_escapes_expr(a2, fn_body, name, visited, captured) {
       return true
     }
   }
   for a3 in e.field_exprs {
-    if local_fn_escapes_expr(a3, name) {
+    if local_fn_escapes_expr(a3, fn_body, name, visited, captured) {
       return true
     }
   }
   for part in e.parts {
-    if pe = part.expr, local_fn_escapes_expr(pe, name) {
+    if pe = part.expr, local_fn_escapes_expr(pe, fn_body, name, visited, captured) {
       return true
     }
   }
@@ -1328,7 +1367,7 @@ pub fn (checker_self: Checker) check_shared_fns(fns: Array(Function)) {
   if checker_self.shared_fn_tys.size == 0 || checker_self.any_err() {
     return
   }
-  checked = Set(String).new()
+  checked: Array(Expr) = []
   while true {
     before = checker_self.shared_fn_tys.size
     for fnn in all {
@@ -1380,7 +1419,7 @@ pub fn (checker_self: Checker) match_shared_fn(ty: Ty): Int {
   -1
 }
 
-pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, checked: Set(String), rw: ReceiverWrites) {
+pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, checked: Array(Expr), rw: ReceiverWrites) {
   if !escapes {
     return
   }
@@ -1389,21 +1428,10 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
     if idx < 0 {
       return
     }
-    key = "${lam.loc.show()}|${canon_ty_key(lt)}"
-    for ct in lam.cap_tys {
-      key = "${key}|${canon_ty_key(ct)}"
-    }
-    if checked.has(key) {
-      if lam.cap_names.size > 0 {
-        lam.copy_caps = true
-        for ct in lam.cap_tys {
-          if checker_self.ty_needs_share_freeze(ct) {
-            lam.share_freeze = true
-            break
-          }
-        }
+    for prev in checked {
+      if prev == lam {
+        return
       }
-      return
     }
     what = checker_self.shared_fn_what[idx]
     at = checker_self.shared_fn_at[idx]
@@ -1426,7 +1454,7 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
         needs_freeze = true
       }
     }
-    checked.add(key)
+    checked.push(lam)
     if lam.cap_names.size > 0 {
       lam.copy_caps = true
       if needs_freeze {
@@ -1439,7 +1467,7 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
   }
 }
 
-pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites, captured: Set(String)) {
+pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array(Stmt), checked: Array(Expr), rw: ReceiverWrites, captured: Set(String)) {
   for st in body {
     if checker_self.has_err() {
       return
@@ -1447,15 +1475,17 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
     if st.kind == st_assign {
       if t = st.target, t.kind == ex_name && !t.implicit_field {
         if v = st.value, v.kind == ex_lambda {
-          esc = captured.has(t.ident) || local_fn_escapes(fn_body, t.ident)
+          esc = captured.has(t.ident) || local_fn_escapes_in(fn_body, t.ident, captured)
           checker_self.verify_shared_lambda(v, esc, checked, rw)
           if b = v.block {
             ncap = Set(String).new()
             for cn in captured {
               ncap.add(cn)
             }
-            for cn2 in v.cap_names {
-              ncap.add(cn2)
+            if esc {
+              for cn2 in v.cap_names {
+                ncap.add(cn2)
+              }
             }
             checker_self.shared_fn_stmts(b.body, b.body, checked, rw, ncap)
           }
@@ -1475,7 +1505,7 @@ pub fn (checker_self: Checker) shared_fn_stmts(body: Array(Stmt), fn_body: Array
   }
 }
 
-pub fn (checker_self: Checker) shared_fn_expr(e: Expr, fn_body: Array(Stmt), checked: Set(String), rw: ReceiverWrites, captured: Set(String)) {
+pub fn (checker_self: Checker) shared_fn_expr(e: Expr, fn_body: Array(Stmt), checked: Array(Expr), rw: ReceiverWrites, captured: Set(String)) {
   if checker_self.has_err() {
     return
   }
@@ -3316,6 +3346,79 @@ fn (checker_self: Checker) clear_pending_joins_stmt(stmt: Stmt) {
   }
 }
 
+fn stmts_may_exit_early(body: Array(Stmt)): Bool {
+  for st in body {
+    if st.kind == st_return || st.kind == st_break || st.kind == st_continue {
+      return true
+    }
+    for e in [st.expr, st.cond, st.target, st.value] {
+      if x = e, expr_may_exit_early(x) {
+        return true
+      }
+    }
+    if stmts_may_exit_early(st.pre) || stmts_may_exit_early(st.then_body) || stmts_may_exit_early(st.else_body) || stmts_may_exit_early(st.body) {
+      return true
+    }
+  }
+  false
+}
+
+// Whether evaluating `e` may transfer control out of the enclosing expression
+// before subsequent sibling subexpressions run (via `?`, `else return`, a
+// leaving `switch`/`else` arm, or an exit call such as `panic`/`exit`).
+fn expr_may_exit_early(e: Expr): Bool {
+  k = e.kind
+  if k == ex_lambda {
+    return false
+  }
+  if k == ex_try || ast_is_exit_call(e) {
+    return true
+  }
+  if k == ex_switch {
+    if e.op == tk_return {
+      return true
+    }
+    if c = e.cond, expr_may_exit_early(c) {
+      return true
+    }
+    for cs in e.cases {
+      if stmts_may_exit_early(cs.body) {
+        return true
+      }
+    }
+    if e.else_body.size > 0 && stmts_may_exit_early(e.else_body) {
+      return true
+    }
+    return false
+  }
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr, e.splice] {
+    if y = x, expr_may_exit_early(y) {
+      return true
+    }
+  }
+  for arg in e.args {
+    if expr_may_exit_early(arg) {
+      return true
+    }
+  }
+  for elem in e.elems {
+    if expr_may_exit_early(elem) {
+      return true
+    }
+  }
+  for field_expr in e.field_exprs {
+    if expr_may_exit_early(field_expr) {
+      return true
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, expr_may_exit_early(pe) {
+      return true
+    }
+  }
+  false
+}
+
 fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
   k = expr.kind
   if k == ex_lambda {
@@ -3341,9 +3444,15 @@ fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
     }
     if inner = expr.inner {
       checker_self.clear_pending_joins_expr(inner)
+      if expr_may_exit_early(inner) {
+        return
+      }
     }
     if recv = expr.receiver {
       checker_self.clear_pending_joins_expr(recv)
+      if expr_may_exit_early(recv) {
+        return
+      }
     }
     skip_short_arg0 = !expr.receiver.is_nil() && (expr.callee == "or" || expr.callee == "expect")
     for i, arg in expr.args {
@@ -3351,15 +3460,24 @@ fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
         continue
       }
       checker_self.clear_pending_joins_expr(arg)
+      if expr_may_exit_early(arg) {
+        return
+      }
     }
     for field_expr in expr.field_exprs {
       checker_self.clear_pending_joins_expr(field_expr)
+      if expr_may_exit_early(field_expr) {
+        return
+      }
     }
     return
   }
   if k == ex_binary {
     if l = expr.left {
       checker_self.clear_pending_joins_expr(l)
+      if expr_may_exit_early(l) {
+        return
+      }
     }
     short_circuit = expr.op == tk_amp_amp || expr.op == tk_pipe_pipe || expr.op == tk_question_question
     if !short_circuit {
@@ -3371,36 +3489,69 @@ fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
   }
   if inner = expr.inner {
     checker_self.clear_pending_joins_expr(inner)
+    if expr_may_exit_early(inner) {
+      return
+    }
   }
   if l = expr.left {
     checker_self.clear_pending_joins_expr(l)
+    if expr_may_exit_early(l) {
+      return
+    }
   }
   if r = expr.right {
     checker_self.clear_pending_joins_expr(r)
+    if expr_may_exit_early(r) {
+      return
+    }
   }
   if obj = expr.object {
     checker_self.clear_pending_joins_expr(obj)
+    if expr_may_exit_early(obj) {
+      return
+    }
   }
   if recv = expr.receiver {
     checker_self.clear_pending_joins_expr(recv)
+    if expr_may_exit_early(recv) {
+      return
+    }
   }
   for arg in expr.args {
     checker_self.clear_pending_joins_expr(arg)
+    if expr_may_exit_early(arg) {
+      return
+    }
   }
   for elem in expr.elems {
     checker_self.clear_pending_joins_expr(elem)
+    if expr_may_exit_early(elem) {
+      return
+    }
   }
   for field_expr in expr.field_exprs {
     checker_self.clear_pending_joins_expr(field_expr)
+    if expr_may_exit_early(field_expr) {
+      return
+    }
   }
   if sz = expr.size_expr {
     checker_self.clear_pending_joins_expr(sz)
+    if expr_may_exit_early(sz) {
+      return
+    }
   }
   if sl = expr.splice {
     checker_self.clear_pending_joins_expr(sl)
+    if expr_may_exit_early(sl) {
+      return
+    }
   }
   if c = expr.cond {
     checker_self.clear_pending_joins_expr(c)
+    if expr_may_exit_early(c) {
+      return
+    }
   }
   if expr.cases.size > 0 && expr.else_body.size > 0 {
     saved_h = checker_self.pending_handles
@@ -3430,6 +3581,9 @@ fn (checker_self: Checker) clear_pending_joins_expr(expr: Expr) {
   for part in expr.parts {
     if inner = part.expr {
       checker_self.clear_pending_joins_expr(inner)
+      if expr_may_exit_early(inner) {
+        return
+      }
     }
   }
 }

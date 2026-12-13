@@ -101,28 +101,34 @@ pub fn pkg_git_ask(args: Array(String), tag: String): String {
 }
 
 pub fn pkg_join(dir: String, leaf: String): String {
-  if dir == "." {
-    return leaf
+  d = normalize_path(dir)
+  l = normalize_path(leaf)
+  if d.size == 0 || d == "." {
+    return l
   }
-  if dir.size > 0 && dir[dir.size - 1] == 47 {
-    return "${dir}${leaf}"
+  if l.size == 0 || l == "." {
+    return d
   }
-  "${dir}/${leaf}"
+  if d == "/" {
+    return normalize_path("/${l}")
+  }
+  normalize_path("${d}/${l}")
 }
 
 // A directory as an absolute path, for git, which runs elsewhere.
 pub fn pkg_abs_dir(dir: String): String {
-  if dir.size > 0 && dir[0] == 47 {
-    return dir
+  d = normalize_path(dir)
+  if d.size > 0 && d[0] == 47 {
+    return d
   }
-  cwd = cwd_physical()
-  if dir == "." || dir.size == 0 {
+  cwd = normalize_path(cwd_physical())
+  if d.size == 0 || d == "." {
     return cwd
   }
-  if dir.starts_with("./") {
-    return "${cwd}/${dir[2..]}"
+  if cwd == "/" {
+    return normalize_path("/${d}")
   }
-  "${cwd}/${dir}"
+  normalize_path("${cwd}/${d}")
 }
 
 // Whether git is a remote URL (https://, http://, ssh://, git://, or
@@ -156,8 +162,11 @@ pub fn pkg_git_source(git: String, manifest_dir: String): String {
   if git.size == 0 || git[0] == 45 || git[0] == 58 || git.contains("::") {
     return ""
   }
-  if git.contains("://") || git[0] == 47 {
+  if git.contains("://") {
     return git
+  }
+  if git[0] == 47 {
+    return normalize_path(git)
   }
   for c in git.bytes {
     if c == 47 {
@@ -168,11 +177,14 @@ pub fn pkg_git_source(git: String, manifest_dir: String): String {
     }
   }
   base = pkg_abs_dir(manifest_dir)
-  rel = git
-  while rel.starts_with("./") {
-    rel = rel[2..]
+  rel = normalize_path(git)
+  if rel.size == 0 || rel == "." {
+    return base
   }
-  "${base}/${rel}"
+  if base == "/" {
+    return normalize_path("/${rel}")
+  }
+  normalize_path("${base}/${rel}")
 }
 
 // The commit rev names in the checkout at dest: a full SHA as written,

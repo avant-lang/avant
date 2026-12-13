@@ -433,17 +433,25 @@ fn has_slash(path: String): Bool {
 }
 
 fn abs_join(dir: String, rel: String): String {
-  if rel.size > 0 && rel[0] == 47 {
-    return rel
+  r = normalize_path(rel)
+  if r.size > 0 && r[0] == 47 {
+    return r
   }
-  if dir == "/" {
-    return "/${rel}"
+  d = normalize_path(dir)
+  if r.size == 0 || r == "." {
+    return d
   }
-  "${dir}/${rel}"
+  if d.size == 0 || d == "." {
+    return r
+  }
+  if d == "/" {
+    return normalize_path("/${r}")
+  }
+  normalize_path("${d}/${r}")
 }
 
 fn rel_of(cwd: String, abs: String): String {
-  prefix = "${cwd}/"
+  prefix = if cwd == "/" { "/" } else { "${cwd}/" }
   if abs.starts_with(prefix) {
     return abs[prefix.size..]
   }
@@ -1705,7 +1713,7 @@ pub fn driver_test(args: Array(String)) {
       if !fs.exists(arg) {
         test_fail("test path does not exist: ${arg}")
       }
-      abs = if arg.size == 0 || arg[0] != 47 { abs_join(cwd, arg) } else { arg }
+      abs = if arg.size == 0 || arg[0] != 47 { abs_join(cwd, arg) } else { normalize_path(arg) }
       if arg.ends_with(".av") {
         seq += 1
         files.push(FileRun.new(abs, rel_of(cwd, abs), tmp_path("bin-${seq}")))

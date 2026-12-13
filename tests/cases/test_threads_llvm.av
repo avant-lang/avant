@@ -221,9 +221,10 @@ fn test_threads_llvm(c: Checks, compiler: String, root: String, dir: String) {
   c.eq_int(runs[cbase].code, 0, "coverage/points.av under llvm: exit 0")
   // The slot map and the counts the old back end wrote, frozen when it retired
   // (paths under the checkout written ROOT/ in the golden).
-  gmap = log_text("${root}/tests/goldens/runs/fixtures/coverage/points.map").replace("ROOT/", "${root}/")
+  gmap_prefix = if root == "." { "" } else { "${root}/" }
+  gmap = log_text("${root}/tests/goldens/runs/fixtures/coverage/points.map").replace("ROOT/", gmap_prefix).replace("\t./", "\t${gmap_prefix}")
   c.expect(gmap.contains("avant-cov 1\n"), "coverage/points.av: the golden slot map is a slot map")
-  c.eq_str(lib_relative(log_text("${dir}/cov-new.map"), compiler).replace("\tlib/", "\t${root}/lib/"), gmap, "coverage/points.av: the golden slot map")
+  c.eq_str(lib_relative(log_text("${dir}/cov-new.map"), compiler).replace("\tlib/", "\t${gmap_prefix}lib/"), gmap, "coverage/points.av: the golden slot map")
   glcov = log_text("${root}/tests/goldens/runs/fixtures/coverage/points.lcov")
   c.expect(glcov.contains("FNDA:"), "coverage/points.av: the golden counts have FNDA")
   c.eq_str(log_text("${dir}/cov-new.lcov"), glcov, "coverage/points.av: the golden counts (lcov)")

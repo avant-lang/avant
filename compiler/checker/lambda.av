@@ -434,8 +434,35 @@ pub fn (checker_self: Checker) deferred_arg_supplies_types_bound(arg: Expr, fty:
         return false
       }
       for k, mem in fty.members {
+        has_ann = k < b.param_types.size && checker_self.ann_present(b.param_types[k])
         if checker_self.ty_has_unbound_var(mem, bound) {
-          if k >= b.param_types.size || !checker_self.ann_present(b.param_types[k]) {
+          if !has_ann {
+            return false
+          }
+        }
+        if has_ann && !type.ty_has_var(mem) {
+          ps = checker_self.save_probe_state()
+          got = checker_self.resolve_value_in_module(b.param_types[k])
+          checker_self.pull_resolve()
+          had_err = checker_self.has_probe_err(ps)
+          checker_self.restore_probe_state(ps)
+          if !had_err && !got.same_as(mem) {
+            return false
+          }
+        }
+      }
+      if rt = b.ret_type {
+        ret_ty = checker_self.t_void()
+        if r = fty.inner {
+          ret_ty = r
+        }
+        if !type.ty_has_var(ret_ty) {
+          ps = checker_self.save_probe_state()
+          got_ret = checker_self.resolve_in_module(rt)
+          checker_self.pull_resolve()
+          had_err = checker_self.has_probe_err(ps)
+          checker_self.restore_probe_state(ps)
+          if !had_err && !got_ret.same_as(ret_ty) {
             return false
           }
         }
@@ -513,16 +540,130 @@ pub fn (checker_self: Checker) deferred_arg_supplies_types_bound(arg: Expr, fty:
   false
 }
 
+pub fn (checker_self: Checker) deferred_tuple_concrete_siblings_fit(arg: Expr, p: Ty): Bool {
+  if !checker_self.is_tuple_lit(arg) {
+    return true
+  }
+  if pt = checker_self.unwrap_tuple_target(p, arg.type_name) {
+    if pt.ty_args.size != arg.field_exprs.size {
+      return false
+    }
+    for fi in 0..arg.field_exprs.size {
+      fe = arg.field_exprs[fi]
+      fp = pt.ty_args[fi]
+      if type.ty_has_var(fp) {
+        continue
+      }
+      if fe.kind == ex_lambda || checker_self.arg_is_deferred(fe) {
+        continue
+      }
+      if checker_self.is_tuple_lit(fe) {
+        if !checker_self.deferred_tuple_concrete_siblings_fit(fe, fp) {
+          return false
+        }
+        continue
+      }
+      ps = checker_self.save_probe_state()
+      probe = ast.clone_expr(fe)
+      ft = checker_self.check_call_arg(probe)
+      had_err = checker_self.has_probe_err(ps)
+      checker_self.restore_probe_state(ps)
+      if had_err {
+        continue
+      }
+      if !checker_self.early_arg_fits(fe, ft, fp) {
+        return false
+      }
+    }
+    return true
+  }
+  type.ty_has_var(p)
+}
+
+fn (checker_self: Checker) collect_container_lambda_vars(arg: Expr, pat: Ty, bound: Array(String)): Bool {
+  if arg.kind == ex_lambda || checker_self.arg_is_deferred(arg) {
+    if fty = checker_self.unwrap_fn_ty(pat) {
+      if checker_self.deferred_arg_supplies_types_bound(arg, fty, bound) {
+        before = bound.size
+        checker_self.collect_ty_vars(fty, bound)
+        return bound.size > before
+      }
+    }
+    return false
+  }
+  if checker_self.is_tuple_lit(arg) && arg.field_exprs.size > 0 {
+    if pt = checker_self.unwrap_tuple_target(pat, arg.type_name), pt.ty_args.size == arg.field_exprs.size {
+      added = false
+      for fi in 0..arg.field_exprs.size {
+        if checker_self.collect_container_lambda_vars(arg.field_exprs[fi], pt.ty_args[fi], bound) {
+          added = true
+        }
+      }
+      return added
+    }
+    return false
+  }
+  if arg.kind == ex_array && arg.elems.size > 0 {
+    pt = checker_self.unwrap_container_target(pat, false)
+    pe_opt: Ty? = nil
+    if pt.is_array() {
+      pe_opt = pt.inner
+    } else if pt.is_set() {
+      pe_opt = pt.key
+    }
+    if pe = pe_opt {
+      added = false
+      for el in arg.elems {
+        if checker_self.collect_container_lambda_vars(el, pe, bound) {
+          added = true
+        }
+      }
+      return added
+    }
+    return false
+  }
+  if arg.kind == ex_hash_lit && arg.elems.size > 0 {
+    pt = checker_self.unwrap_container_target(pat, true)
+    if pt.is_hash() && !pt.is_set() {
+      added = false
+      if pk = pt.key, pv = pt.val {
+        i = 0
+        while i + 1 < arg.elems.size {
+          if checker_self.collect_container_lambda_vars(arg.elems[i], pk, bound) {
+            added = true
+          }
+          if checker_self.collect_container_lambda_vars(arg.elems[i + 1], pv, bound) {
+            added = true
+          }
+          i += 2
+        }
+      }
+      return added
+    }
+    return false
+  }
+  false
+}
+
 pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), expected: Ty?, check_cover: Bool): Bool {
   keys: Array(String) = []
   vals: Array(Ty) = []
   if sig.node.generic {
     saved_err = checker_self.infer_err_params
     checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
-    ok = checker_self.unify_early_deferred_args(sig, deferred, ctypes, args, keys, vals)
+    rem_unions: Array(Int) = []
+    ok = checker_self.unify_early_deferred_args_keep(sig, deferred, ctypes, args, keys, vals, rem_unions)
     checker_self.infer_err_params = saved_err
     if !ok {
       return false
+    }
+    for i, d in deferred {
+      if d == 0 && i < sig.params.size && checker_self.is_empty_array_ty(ctypes[i]) && checker_self.is_tuple_lit(args[i]) {
+        pty = checker_self.subst_ty(sig.params[i], keys, vals)
+        if !checker_self.deferred_tuple_concrete_siblings_fit(args[i], pty) {
+          return false
+        }
+      }
     }
     bound: Array(String) = []
     done: Array(Int) = []
@@ -532,10 +673,35 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
     progress = true
     while progress {
       progress = false
+      for ui in rem_unions {
+        if ui < sig.params.size {
+          pty = checker_self.subst_ty(sig.params[ui], keys, vals)
+          uvars: Array(String) = []
+          checker_self.collect_ty_vars(pty, uvars)
+          missing: Array(String) = []
+          for uv in uvars {
+            if !bound.has(uv) {
+              missing.push(uv)
+            }
+          }
+          if missing.size == 1 {
+            bound.push(missing[0])
+            progress = true
+          }
+        }
+      }
       for i, d in deferred {
         if d == 1 && done[i] == 0 && i < sig.params.size {
           pty = checker_self.subst_ty(sig.params[i], keys, vals)
-          if fty = checker_self.unwrap_fn_ty(pty) {
+          if checker_self.is_tuple_lit(args[i]) {
+            if !checker_self.deferred_tuple_concrete_siblings_fit(args[i], pty) {
+              return false
+            }
+            done[i] = 1
+            if checker_self.collect_container_lambda_vars(args[i], pty, bound) {
+              progress = true
+            }
+          } else if fty = checker_self.unwrap_fn_ty(pty) {
             if checker_self.deferred_arg_supplies_types_bound(args[i], fty, bound) {
               done[i] = 1
               checker_self.collect_ty_vars(fty, bound)
@@ -543,6 +709,14 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
             }
           } else {
             return false
+          }
+        } else if d == 0 && i < sig.params.size && checker_self.is_empty_array_ty(ctypes[i]) {
+          a = args[i]
+          if a.elems.size > 0 || (a.kind == ex_struct && a.field_exprs.size > 0) {
+            pty = checker_self.subst_ty(sig.params[i], keys, vals)
+            if type.ty_has_var(pty) && checker_self.collect_container_lambda_vars(a, pty, bound) {
+              progress = true
+            }
           }
         }
       }
@@ -569,12 +743,23 @@ pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(In
   }
   for i, d in deferred {
     if d == 0 {
-      if i < sig.params.size && !checker_self.early_arg_fits(args[i], ctypes[i], sig.params[i]) {
-        return false
+      if i < sig.params.size {
+        if !checker_self.early_arg_fits(args[i], ctypes[i], sig.params[i]) {
+          return false
+        }
+        if checker_self.is_empty_array_ty(ctypes[i]) && checker_self.is_tuple_lit(args[i]) {
+          if !checker_self.deferred_tuple_concrete_siblings_fit(args[i], sig.params[i]) {
+            return false
+          }
+        }
       }
     } else {
       if i < sig.params.size {
-        if fty = checker_self.unwrap_fn_ty(sig.params[i]) {
+        if checker_self.is_tuple_lit(args[i]) {
+          if !checker_self.deferred_tuple_concrete_siblings_fit(args[i], sig.params[i]) {
+            return false
+          }
+        } else if fty = checker_self.unwrap_fn_ty(sig.params[i]) {
           if !checker_self.deferred_arg_supplies_types(args[i], fty) {
             return false
           }
@@ -730,6 +915,11 @@ pub fn (checker_self: Checker) early_arg_unifies(arg: Expr, got: Ty, pty: Ty, ke
 }
 
 pub fn (checker_self: Checker) unify_early_deferred_args(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), keys: Array(String), vals: Array(Ty)): Bool {
+  rem_unions: Array(Int) = []
+  checker_self.unify_early_deferred_args_keep(sig, deferred, ctypes, args, keys, vals, rem_unions)
+}
+
+pub fn (checker_self: Checker) unify_early_deferred_args_keep(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), keys: Array(String), vals: Array(Ty), out_unions: Array(Int)): Bool {
   later_unions: Array(Int) = []
   later_lits: Array(Int) = []
   for i, d in deferred {
@@ -767,35 +957,60 @@ pub fn (checker_self: Checker) unify_early_deferred_args(sig: FuncSig, deferred:
       }
     }
   }
-  if later_lits.size > 0 {
-    lit_progress = true
-    lit_rounds = 0
-    lit_limit = sig.node.type_params.size + 1
-    while lit_progress && lit_rounds < lit_limit {
-      lit_progress = false
-      lit_rounds += 1
+  pending_unions = later_unions
+  if later_lits.size > 0 || pending_unions.size > 0 {
+    progress = true
+    rounds = 0
+    limit = sig.node.type_params.size + later_lits.size + pending_unions.size + 2
+    while progress && rounds < limit {
+      progress = false
+      rounds += 1
       for li in later_lits {
         pty = checker_self.subst_ty(sig.params[li], keys, vals)
         if type.ty_has_var(pty) {
           before_k = keys.size
           _ = checker_self.infer_deferred_container_lit(args[li], pty, keys, vals)
           if keys.size > before_k {
-            lit_progress = true
+            progress = true
           }
         }
       }
+      if pending_unions.size > 0 {
+        next_unions: Array(Int) = []
+        for ui in pending_unions {
+          pty = checker_self.subst_ty(sig.params[ui], keys, vals)
+          actual = ctypes[ui]
+          if ctypes[ui].lit_arr || checker_self.is_tuple_lit_with_container(args[ui]) {
+            actual = checker_self.coerce_lit_expr_for_pat(args[ui], ctypes[ui], pty)
+          }
+          if !type.ty_has_var(pty) {
+            if !checker_self.early_arg_fits(args[ui], actual, pty) {
+              return false
+            }
+            continue
+          }
+          before_k = keys.size
+          if pty.is_union() {
+            u = checker_self.unify_union(pty, actual, keys, vals)
+            if u == 0 {
+              return false
+            }
+            if u == 2 {
+              next_unions.push(ui)
+            }
+          } else if !(checker_self.unify_ty(pty, actual, keys, vals) || ty_assignable(actual, pty)) {
+            return false
+          }
+          if keys.size > before_k {
+            progress = true
+          }
+        }
+        pending_unions = next_unions
+      }
     }
   }
-  for ui in later_unions {
-    pty = checker_self.subst_ty(sig.params[ui], keys, vals)
-    actual = ctypes[ui]
-    if ctypes[ui].lit_arr || checker_self.is_tuple_lit_with_container(args[ui]) {
-      actual = checker_self.coerce_lit_expr_for_pat(args[ui], ctypes[ui], pty)
-    }
-    u = checker_self.unify_union(pty, actual, keys, vals)
-    if u == 0 {
-      return false
-    }
+  for ui in pending_unions {
+    out_unions.push(ui)
   }
   true
 }
@@ -891,6 +1106,14 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
                 } else {
                   gok = false
                   break
+                }
+              } else if d == 0 && k < gsig.params.size && checker_self.is_empty_array_ty(ctypes[k]) {
+                a = expr.args[k]
+                if a.elems.size > 0 || (a.kind == ex_struct && a.field_exprs.size > 0) {
+                  pty = checker_self.subst_ty(gsig.params[k], gkeys, gvals)
+                  if type.ty_has_var(pty) && checker_self.collect_container_lambda_vars(a, pty, gbound) {
+                    gprogress = true
+                  }
                 }
               }
             }
@@ -1001,14 +1224,74 @@ pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qu
   checker_self.finish_deferred(expr, cands[0], deferred, ctypes, expected)
 }
 
+fn (checker_self: Checker) retry_deferred_refit_and_unions(sig: FuncSig, expr: Expr, ctypes: Array(Ty), refit: Array(Int), rem_unions: Array(Int), keys: Array(String), vals: Array(Ty)): Array(Int) {
+  if !sig.node.generic || (refit.size == 0 && rem_unions.size == 0) {
+    return rem_unions
+  }
+  saved_err = checker_self.infer_err_params
+  checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
+  pending_unions = rem_unions
+  retry = true
+  rounds = 0
+  limit = sig.node.type_params.size + refit.size + pending_unions.size + 2
+  while retry && rounds < limit {
+    retry = false
+    rounds += 1
+    for ri in refit {
+      if checker_self.is_empty_array_ty(ctypes[ri]) {
+        a = expr.args[ri]
+        if a.elems.size > 0 || (a.kind == ex_struct && a.field_exprs.size > 0) {
+          rpty = checker_self.subst_ty(sig.params[ri], keys, vals)
+          if type.ty_has_var(rpty) {
+            before_k = keys.size
+            _ = checker_self.infer_deferred_container_lit(a, rpty, keys, vals)
+            if keys.size > before_k {
+              retry = true
+            }
+          }
+        }
+      }
+    }
+    if pending_unions.size > 0 {
+      next_unions: Array(Int) = []
+      for ui in pending_unions {
+        upty = checker_self.subst_ty(sig.params[ui], keys, vals)
+        if !type.ty_has_var(upty) {
+          continue
+        }
+        actual = ctypes[ui]
+        if ctypes[ui].lit_arr || checker_self.is_tuple_lit_with_container(expr.args[ui]) {
+          actual = checker_self.coerce_lit_expr_for_pat(expr.args[ui], ctypes[ui], upty)
+        }
+        before_k = keys.size
+        if upty.is_union() {
+          u = checker_self.unify_union(upty, actual, keys, vals)
+          if u == 2 {
+            next_unions.push(ui)
+          }
+        } else {
+          _ = checker_self.unify_ty(upty, actual, keys, vals)
+        }
+        if keys.size > before_k {
+          retry = true
+        }
+      }
+      pending_unions = next_unions
+    }
+  }
+  checker_self.infer_err_params = saved_err
+  pending_unions
+}
+
 pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, deferred: Array(Int), ctypes: Array(Ty), expected: Ty?): Ty {
   sig = chosen
   keys: Array(String) = []
   vals: Array(Ty) = []
+  rem_unions: Array(Int) = []
   if sig.node.generic {
     saved_err = checker_self.infer_err_params
     checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
-    _ = checker_self.unify_early_deferred_args(sig, deferred, ctypes, expr.args, keys, vals)
+    _ = checker_self.unify_early_deferred_args_keep(sig, deferred, ctypes, expr.args, keys, vals, rem_unions)
     checker_self.infer_err_params = saved_err
   }
   // `[]` and the literals take their parameters' types now that the
@@ -1053,10 +1336,14 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
         // check_fn_arg itself; what it returns binds the parameters.
         got = checker_self.check_fn_arg(expr.args[i], fn_want)
         ctypes[i] = got
+        before_k = keys.size
         saved_err = checker_self.infer_err_params
         checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
         uok = checker_self.unify_ty(pty, got, keys, vals)
         checker_self.infer_err_params = saved_err
+        if !checker_self.has_err() && sig.node.generic && keys.size > before_k {
+          rem_unions = checker_self.retry_deferred_refit_and_unions(sig, expr, ctypes, refit, rem_unions, keys, vals)
+        }
         if !checker_self.has_err() && !uok {
           want_ty = if sig.node.generic { checker_self.subst_ty(sig.params[i], keys, vals) } else { pty }
           if !ty_assignable(got, want_ty) {
@@ -1080,10 +1367,14 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
         fn_want = checker_self.unwrap_fn_ty(pty) ?? pty
         got = checker_self.check_fn_arg(expr.args[i], fn_want)
         ctypes[i] = got
+        before_k = keys.size
         saved_err = checker_self.infer_err_params
         checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
         uok = checker_self.unify_ty(pty, got, keys, vals)
         checker_self.infer_err_params = saved_err
+        if !checker_self.has_err() && sig.node.generic && keys.size > before_k {
+          rem_unions = checker_self.retry_deferred_refit_and_unions(sig, expr, ctypes, refit, rem_unions, keys, vals)
+        }
         if !checker_self.has_err() && !uok {
           want_ty = if sig.node.generic { checker_self.subst_ty(sig.params[i], keys, vals) } else { pty }
           if !ty_assignable(got, want_ty) {
@@ -1098,6 +1389,7 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
     return checker_self.t_int()
   }
   if sig.node.generic {
+    rem_unions = checker_self.retry_deferred_refit_and_unions(sig, expr, ctypes, refit, rem_unions, keys, vals)
     if e = expected, !e.is_void() {
       unbound = false
       for name in sig.node.type_params {
@@ -1108,10 +1400,14 @@ pub fn (checker_self: Checker) finish_deferred(expr: Expr, chosen: FuncSig, defe
         }
       }
       if unbound {
+        before_k = keys.size
         saved_err = checker_self.infer_err_params
         checker_self.infer_err_params = checker_self.err_params_from_bounds(sig.node.bounds)
         _ = checker_self.unify_ty(sig.ret, e, keys, vals)
         checker_self.infer_err_params = saved_err
+        if keys.size > before_k {
+          rem_unions = checker_self.retry_deferred_refit_and_unions(sig, expr, ctypes, refit, rem_unions, keys, vals)
+        }
       }
     }
     subst: Array(Ty) = []

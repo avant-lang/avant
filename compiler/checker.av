@@ -105,7 +105,7 @@ pub class ExprCtx {
   pub recv_type: String = ""
   pub in_default: Bool = false
   pub default_owner: Ty? = nil
-  pub with_drop: String = ""
+  pub with_drop: Expr? = nil
   pub switch_stmt: Bool = false
   pub switch_tail: Bool = false
   pub switch_pre: Ty? = nil
@@ -183,6 +183,7 @@ pub class ProbeState {
   pub handle_mark: Int = 0
   pub shared_fn_mark: Int = 0
   pub fin_mark: Int = 0
+  pub attached_mark: Int = 0
   pub handler_mark: Int = 0
   pub task_mark: Int = 0
   pub elem_mark: Int = 0
@@ -194,6 +195,13 @@ pub class ProbeState {
   pub fns_mark: Int = 0
   pub meths_mark: Int = 0
   pub fn_inst_keys: Set(String) = Set(String).new()
+  pub adopted_keys: Set(String) = Set(String).new()
+  pub impls_mark: Int = 0
+  pub spawn_fails_mark: Int = 0
+  pub has_finalizers: Bool = false
+  pub fn_box_mark: Int = 0
+  pub lam_cap_marks: Array(Int) = []
+  pub lam_box_marks: Array(Int) = []
 
   pub fn initialize {
   }
@@ -293,6 +301,7 @@ pub class Checker {
   // (checker/const_values.av), -1 elsewhere.
   pub const_checking: Int = -1
   pub current_fn: Function? = nil
+  pub attached_methods: Array(Function) = []
   // The `Mutex(T).new(name)` calls of the function being checked, whose
   // names they consume (checker/guard.av check_consumes).
   pub consumes: Array(Expr) = []
@@ -367,6 +376,7 @@ pub class Checker {
   pub inline_pending_exits: Array(PendingExits) = []
   pub active_defers: Array(Stmt) = []
   pub active_defer_scope: Array(String) = []
+  pub inline_target_ids: Array(Block) = []
   pub loop_defer_depths: Array(Int) = []
   pub facts: FlowFacts = FlowFacts.new()
   pub adopted: Hash(String, Int) = Hash(String, Int).new()
@@ -550,8 +560,20 @@ pub class Checker {
     ps.prog_fns_mark = self.program.functions.size
     ps.fns_mark = self.functions.size
     ps.meths_mark = self.methods.size
+    ps.attached_mark = self.attached_methods.size
     for k in self.fn_inst_cache.keys() {
       ps.fn_inst_keys.add(k)
+    }
+    for k in self.adopted.keys() {
+      ps.adopted_keys.add(k)
+    }
+    ps.impls_mark = self.impls.size
+    ps.spawn_fails_mark = self.spawn_fails.size
+    ps.has_finalizers = self.program.has_finalizers
+    ps.fn_box_mark = if cf = self.current_fn { cf.box_names.size } else { 0 }
+    for le in self.lam_exprs {
+      ps.lam_cap_marks.push(le.cap_names.size)
+      ps.lam_box_marks.push(le.box_names.size)
     }
     ps
   }
@@ -592,6 +614,32 @@ pub class Checker {
     self.pending.truncate(ps.pending_mark)
     self.instances.truncate(ps.instances_mark)
     self.program.functions.truncate(ps.prog_fns_mark)
+    if self.adopted.size > ps.adopted_keys.size {
+      ad_del: Array(String) = []
+      for k in self.adopted.keys() {
+        if !ps.adopted_keys.has(k) {
+          ad_del.push(k)
+        }
+      }
+      for k in ad_del {
+        self.adopted.delete(k)
+      }
+    }
+    self.impls.truncate(ps.impls_mark)
+    self.spawn_fails.truncate(ps.spawn_fails_mark)
+    self.program.has_finalizers = ps.has_finalizers
+    if cf = self.current_fn {
+      cf.box_names.truncate(ps.fn_box_mark)
+    }
+    for li in 0..ps.lam_cap_marks.size {
+      if li < self.lam_exprs.size {
+        le = self.lam_exprs[li]
+        le.cap_names.truncate(ps.lam_cap_marks[li])
+        le.cap_tys.truncate(ps.lam_cap_marks[li])
+        le.box_names.truncate(ps.lam_box_marks[li])
+      }
+    }
+    rolled_fns = self.functions.size > ps.fns_mark
     while self.functions.size > ps.fns_mark {
       idx = self.functions.size - 1
       if sig = self.functions.pop() {
@@ -603,6 +651,18 @@ pub class Checker {
         }
       }
     }
+    if rolled_fns {
+      fn_del: Array(String) = []
+      for k in self.fn_index.keys() {
+        if id = self.fn_index.get(k), id >= ps.fns_mark {
+          fn_del.push(k)
+        }
+      }
+      for k in fn_del {
+        self.fn_index.delete(k)
+      }
+    }
+    rolled_meths = self.methods.size > ps.meths_mark
     while self.methods.size > ps.meths_mark {
       idx = self.methods.size - 1
       if sig = self.methods.pop() {
@@ -612,7 +672,22 @@ pub class Checker {
             _ = list.pop()
           }
         }
-        self.detach_method_fn(sig.node)
+      }
+    }
+    while self.attached_methods.size > ps.attached_mark {
+      if fnn = self.attached_methods.pop() {
+        self.detach_method_fn(fnn)
+      }
+    }
+    if rolled_meths {
+      meth_del: Array(String) = []
+      for k in self.method_index.keys() {
+        if id = self.method_index.get(k), id >= ps.meths_mark {
+          meth_del.push(k)
+        }
+      }
+      for k in meth_del {
+        self.method_index.delete(k)
       }
     }
     if self.fn_inst_cache.size > ps.fn_inst_keys.size {
@@ -642,18 +717,34 @@ pub class Checker {
     om = fnn.owner_mod
     for sdef in self.program.structs {
       if sdef.name == owner && (om.size == 0 || sdef.mod_name == om) {
-        if sdef.methods.size > 0 && sdef.methods[sdef.methods.size - 1].ol_index == fnn.ol_index && sdef.methods[sdef.methods.size - 1].emit_name == fnn.emit_name {
-          _ = sdef.methods.pop()
+        mi = sdef.methods.size - 1
+        while mi >= 0 {
+          m = sdef.methods[mi]
+          if m == fnn || (m.ol_index == fnn.ol_index && m.emit_name == fnn.emit_name) {
+            _ = sdef.methods.delete_at(mi)
+            return
+          }
+          mi -= 1
         }
-        return
+        if om.size > 0 {
+          return
+        }
       }
     }
     for cdef in self.program.classes {
       if cdef.name == owner && (om.size == 0 || cdef.mod_name == om) {
-        if cdef.methods.size > 0 && cdef.methods[cdef.methods.size - 1].ol_index == fnn.ol_index && cdef.methods[cdef.methods.size - 1].emit_name == fnn.emit_name {
-          _ = cdef.methods.pop()
+        mi = cdef.methods.size - 1
+        while mi >= 0 {
+          m = cdef.methods[mi]
+          if m == fnn || (m.ol_index == fnn.ol_index && m.emit_name == fnn.emit_name) {
+            _ = cdef.methods.delete_at(mi)
+            return
+          }
+          mi -= 1
         }
-        return
+        if om.size > 0 {
+          return
+        }
       }
     }
   }
@@ -966,6 +1057,7 @@ pub class Checker {
     self.pending_arrays = []
     self.active_defers = []
     self.active_defer_scope = []
+    self.inline_target_ids = []
     self.loop_defer_depths = []
     memo = self.facts.reach_memo
     self.facts = FlowFacts.new()
@@ -1135,6 +1227,7 @@ pub class Checker {
     self.pending_arrays = []
     self.active_defers = []
     self.active_defer_scope = []
+    self.inline_target_ids = []
     self.loop_defer_depths = []
     memo = self.facts.reach_memo
     self.facts = FlowFacts.new()
@@ -1235,8 +1328,18 @@ pub class Checker {
     "break inside a lambda given to ${builtin}: the lambda has no loop of its own to leave; ${way}"
   }
 
+  fn inline_target_id(b: Block): Int {
+    for i, seen in self.inline_target_ids {
+      if seen == b {
+        return i + 1
+      }
+    }
+    self.inline_target_ids.push(b)
+    self.inline_target_ids.size
+  }
+
   fn defer_scope_key: String {
-    it = if b = self.inline_target { b.loc.show() } else { "" }
+    it = if b = self.inline_target { "${inline_target_id(b)}" } else { "0" }
     "${self.lam_exprs.size}:${self.in_task}:${it}"
   }
 
@@ -1310,6 +1413,8 @@ pub class Checker {
   // changes do: the loop around it reads the containers it shrinks, and
   // the names its lambdas assign carry no fact after it.
   pub fn check_defer(stmt: Stmt) {
+    saved_ph = self.pending_handles.dup()
+    saved_pa = self.pending_arrays.dup()
     saved_try = self.try_in
     saved_loops = self.loop_depth
     saved_defers = self.active_defers
@@ -1342,6 +1447,25 @@ pub class Checker {
     self.active_defers = saved_defers
     self.active_defer_scope = saved_defer_scope
     self.loop_defer_depths = saved_loop_defers
+    after_ph = self.pending_handles
+    after_pa = self.pending_arrays
+    self.pending_handles = saved_ph
+    self.pending_arrays = saved_pa
+    for pi in 0..after_ph.size {
+      h = after_ph[pi]
+      a = after_pa[pi]
+      has = false
+      for si in 0..self.pending_handles.size {
+        if self.pending_handles[si] == h && self.pending_arrays[si] == a {
+          has = true
+          break
+        }
+      }
+      if !has {
+        self.pending_handles.push(h)
+        self.pending_arrays.push(a)
+      }
+    }
     self.try_in = saved_try
     self.loop_depth = saved_loops
     self.facts = outer
@@ -1812,7 +1936,7 @@ pub class Checker {
         if expr.kind == ex_call && expr.callee == "with" && (!at_tail || expected.is_void()) {
           // A `with` whose value nobody uses: its block ends
           // without a value (check_mutex_with).
-          self.ctx.with_drop = expr.loc.show()
+          self.ctx.with_drop = expr
         }
         if expr.kind == ex_switch && expr.op != tk_if && expr.op != tk_return && (!at_tail || expected.is_void()) {
           self.ctx.switch_stmt = true
@@ -2151,6 +2275,7 @@ pub class Checker {
   pub fn check_if_assign(stmt: Stmt, expected: Ty, at_tail: Bool) {
     if cond = stmt.cond {
       got = check_expr(cond)
+      then_masked = self.pending_mask_names([stmt.bind])
       self.register_spawn_pending_expr(cond, stmt.bind)
       if stmt.for_kind == 7 && !(got.is_nilable() && ty_failures(got).size == 1) && !self.has_err() {
         // A for loop's step over a type with next (checker/places.av).
@@ -2168,6 +2293,8 @@ pub class Checker {
       if stmt.for_kind == 7 && stmt.tuple_arity > 0 && !self.has_err() {
         want = stmt.tuple_arity
         if !(success.is_struct() && success.mod_name == "prelude_tuples" && success.ty_args.size == want) {
+          self.pending_detach(stmt.bind)
+          self.pending_unmask_names(then_masked)
           fail(stmt.loc, "cannot destructure ${success.show()} into ${want} variables: expected a ${want}-element tuple")
           return
         }
@@ -2176,17 +2303,23 @@ pub class Checker {
         loop_drops_error(got, cond.loc)
       }
       refuse_bind_outer_name(stmt, stmt.loc)
+      then_in_ph = self.pending_handles.dup()
+      self.pending_detach(stmt.bind)
+      self.pending_unmask_names(then_masked)
       saved_ph = self.pending_handles.dup()
       saved_pa = self.pending_arrays.dup()
+      self.pending_handles = then_in_ph
       self.push_scope()
       bind(stmt.bind, success)
       if stmt.for_kind == 7 {
         note_for_var(stmt.bind, 11)
       }
-      then_masked = self.pending_mask_names([stmt.bind])
+      lm = loop_exit_mark()
+      im = inline_exit_mark()
       check_body(stmt.then_body, expected, false)
       self.pending_detach(stmt.bind)
       self.pending_unmask_names(then_masked)
+      clean_pending_exits(lm, im, [stmt.bind], then_masked)
       self.pop_scope()
       then_ph = self.pending_handles
       then_pa = self.pending_arrays
@@ -2198,9 +2331,12 @@ pub class Checker {
           self.push_scope()
           bind(stmt.else_bind, fty)
           else_masked = self.pending_mask_names([stmt.else_bind])
+          elm = loop_exit_mark()
+          eim = inline_exit_mark()
           check_body(stmt.else_body, expected, false)
           self.pending_detach(stmt.else_bind)
           self.pending_unmask_names(else_masked)
+          clean_pending_exits(elm, eim, [stmt.else_bind], else_masked)
           self.pop_scope()
           else_ph = self.pending_handles
           else_pa = self.pending_arrays
@@ -2588,6 +2724,66 @@ pub class Checker {
     }
   }
 
+  fn loop_exit_mark: Int {
+    if self.loop_pending_exits.size > 0 {
+      return self.loop_pending_exits[self.loop_pending_exits.size - 1].handles.size
+    }
+    0
+  }
+
+  fn inline_exit_mark: Int {
+    if self.inline_pending_exits.size > 0 {
+      return self.inline_pending_exits[self.inline_pending_exits.size - 1].handles.size
+    }
+    0
+  }
+
+  fn clean_pending_exits(loop_mark: Int, inline_mark: Int, binds: Array(String), masked: Array(String)) {
+    if binds.size == 0 && masked.size == 0 {
+      return
+    }
+    cur_ph = self.pending_handles
+    if self.loop_pending_exits.size > 0 {
+      top = self.loop_pending_exits[self.loop_pending_exits.size - 1]
+      for ei in loop_mark..top.handles.size {
+        self.pending_handles = top.handles[ei]
+        for bn in binds {
+          if bn.size > 0 && bn != "_" {
+            self.pending_detach(bn)
+          }
+        }
+        self.pending_unmask_names(masked)
+        top.handles[ei] = self.pending_handles
+      }
+    }
+    if self.inline_pending_exits.size > 0 {
+      top = self.inline_pending_exits[self.inline_pending_exits.size - 1]
+      for ei in inline_mark..top.handles.size {
+        self.pending_handles = top.handles[ei]
+        for bn in binds {
+          if bn.size > 0 && bn != "_" {
+            self.pending_detach(bn)
+          }
+        }
+        self.pending_unmask_names(masked)
+        top.handles[ei] = self.pending_handles
+      }
+    }
+    self.pending_handles = cur_ph
+  }
+
+  fn finish_cond_element(el: Stmt, then_masked: Array(String), then_binds: Array(String)) {
+    if el.bind.size > 0 {
+      then_masked.concat(self.pending_mask_names([el.bind]))
+      if el.bind != "_" {
+        then_binds.push(el.bind)
+      }
+    }
+    if cond = el.cond {
+      self.register_spawn_pending_expr(cond, el.bind)
+    }
+  }
+
   // One element of a condition list: a binding (bound in the current
   // scope to the success part) or a Bool test.
   pub fn check_cond_element(el: Stmt, may_clear: Bool) {
@@ -2596,7 +2792,6 @@ pub class Checker {
         self.scan_pending_expr_mode(cond, may_clear)
       }
       got = check_expr(cond)
-      self.register_spawn_pending_expr(cond, el.bind)
       if el.bind.size > 0 {
         if el.opt_chain {
           if !(got.is_union() && got.members.size == 2 && got.includes_nil()) {
@@ -2626,14 +2821,22 @@ pub class Checker {
     saved_for = self.walk.for_names.size
     self.push_scope()
     then_masked: Array(String) = []
+    then_binds: Array(String) = []
     saved_ph: Array(String) = []
     saved_pa: Array(String) = []
     if stmt.pre.size > 0 {
       for i, el in stmt.pre {
         if i == 0 {
           check_cond_element(el, true)
+          finish_cond_element(el, then_masked, then_binds)
+          cur_ph = self.pending_handles.dup()
+          for bn in then_binds {
+            self.pending_detach(bn)
+          }
+          self.pending_unmask_names(then_masked)
           saved_ph = self.pending_handles.dup()
           saved_pa = self.pending_arrays.dup()
+          self.pending_handles = cur_ph
         } else {
           pre_ph = self.pending_handles.dup()
           pre_pa = self.pending_arrays.dup()
@@ -2641,9 +2844,7 @@ pub class Checker {
           post_ph = self.pending_handles
           post_pa = self.pending_arrays
           finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-        }
-        if el.bind.size > 0 {
-          then_masked.concat(self.pending_mask_names([el.bind]))
+          finish_cond_element(el, then_masked, then_binds)
         }
       }
       pre_ph = self.pending_handles.dup()
@@ -2652,34 +2853,38 @@ pub class Checker {
       post_ph = self.pending_handles
       post_pa = self.pending_arrays
       finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-      if stmt.bind.size > 0 {
-        then_masked.concat(self.pending_mask_names([stmt.bind]))
+      finish_cond_element(stmt, then_masked, then_binds)
+      then_in_ph = self.pending_handles.dup()
+      then_in_pa = self.pending_arrays.dup()
+      for bn in then_binds {
+        self.pending_detach(bn)
       }
       self.pending_unmask_names(then_masked)
       finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
       saved_ph = self.pending_handles.dup()
       saved_pa = self.pending_arrays.dup()
-      then_masked = self.pending_mask_names(then_masked)
+      self.pending_handles = then_in_ph
+      self.pending_arrays = then_in_pa
     } else {
       check_cond_element(stmt, true)
-      if stmt.bind.size > 0 {
-        then_masked.concat(self.pending_mask_names([stmt.bind]))
+      finish_cond_element(stmt, then_masked, then_binds)
+      then_in_ph = self.pending_handles.dup()
+      for bn in then_binds {
+        self.pending_detach(bn)
       }
       self.pending_unmask_names(then_masked)
       saved_ph = self.pending_handles.dup()
       saved_pa = self.pending_arrays.dup()
-      then_masked = self.pending_mask_names(then_masked)
+      self.pending_handles = then_in_ph
     }
+    lm = loop_exit_mark()
+    im = inline_exit_mark()
     check_body(stmt.then_body, expected, false)
-    for el in stmt.pre {
-      if el.bind.size > 0 && el.bind != "_" {
-        self.pending_detach(el.bind)
-      }
-    }
-    if stmt.bind.size > 0 && stmt.bind != "_" {
-      self.pending_detach(stmt.bind)
+    for bn in then_binds {
+      self.pending_detach(bn)
     }
     self.pending_unmask_names(then_masked)
+    clean_pending_exits(lm, im, then_binds, then_masked)
     self.pop_scope()
     self.end_for_vars(saved_for)
     then_ph = self.pending_handles
@@ -3224,7 +3429,7 @@ pub class Checker {
   }
 
   fn same_pre_expr(a: Expr, b: Expr): Bool {
-    a.kind == b.kind && a.loc.line() == b.loc.line() && a.loc.column() == b.loc.column() && a.loc.path == b.loc.path && a.callee == b.callee && a.ident == b.ident
+    a == b
   }
 
   pub fn check_expr_flag(expr: Expr, has_want: Bool, want: Ty): Ty {
@@ -3471,9 +3676,12 @@ pub class Checker {
       self.push_scope()
       bind(guard.ident, fty)
       else_masked = self.pending_mask_names([guard.ident])
+      lm = loop_exit_mark()
+      im = inline_exit_mark()
       check_body(guard.else_body, self.return_type, false)
       self.pending_detach(guard.ident)
       self.pending_unmask_names(else_masked)
+      clean_pending_exits(lm, im, [guard.ident], else_masked)
       self.pop_scope()
       if self.block_returns(guard.else_body) {
         self.pending_handles = saved_ph
@@ -3675,6 +3883,7 @@ pub class Checker {
           t.returns = true
         }
         if success = failure_split(got, loc, "postfix ?") {
+          self.record_inline_pending_exit()
           fails = ty_failures(got)
           if fails.size > 1 && got.includes_nil() && !ty_assignable(ty_nil(), self.return_type) {
             if keep_nil = ty_without_error_failures(got) {
@@ -4067,7 +4276,7 @@ pub class Checker {
     if self.has_err() {
       return
     }
-    if t = self.ctx.target_expr, t.loc.line() == expr.loc.line() && t.loc.column() == expr.loc.column() && t.loc.path == expr.loc.path {
+    if t = self.ctx.target_expr, t == expr {
       return
     }
     fail(at, "a method call takes parentheses: write ${name}()")
@@ -4818,7 +5027,7 @@ pub class Checker {
   }
 
   pub fn is_assign_target(expr: Expr): Bool {
-    if t = self.ctx.target_expr, t.loc.line() == expr.loc.line() && t.loc.column() == expr.loc.column() && t.loc.path == expr.loc.path {
+    if t = self.ctx.target_expr, t == expr {
       return true
     }
     false
@@ -5129,7 +5338,12 @@ pub class Checker {
       s = inline_enter(b, "Array(T).new", elem)
       self.inline_pending_blocks.push(b)
       self.inline_pending_exits.push(PendingExits.new())
+      masked = self.pending_mask_names(b.params)
       bt = check_block_value_as(b, true, elem)
+      for p in b.params {
+        self.pending_detach(p)
+      }
+      self.pending_unmask_names(masked)
       inline_exits = self.inline_pending_exits.pop()
       self.inline_pending_blocks.pop()
       inline_leave(s)
@@ -5143,10 +5357,17 @@ pub class Checker {
         branch_a.push(self.pending_arrays.dup())
       }
       if exits = inline_exits {
+        cur_ph = self.pending_handles
         for ei in 0..exits.handles.size {
-          branch_h.push(exits.handles[ei])
+          self.pending_handles = exits.handles[ei]
+          for p in b.params {
+            self.pending_detach(p)
+          }
+          self.pending_unmask_names(masked)
+          branch_h.push(self.pending_handles)
           branch_a.push(exits.arrays[ei])
         }
+        self.pending_handles = cur_ph
       }
       finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       if !self.has_err() {
@@ -6128,6 +6349,43 @@ pub class Checker {
     self.infer_err_params = saved_err
   }
 
+  fn preinfer_struct_later(expr: Expr, tmpl: StructDef, names: Array(String), patterns: Array(Ty), later: Array(Int), keys: Array(String), vals: Array(Ty)): Bool {
+    saved_err_c = self.infer_err_params
+    self.infer_err_params = []
+    for b in tmpl.param_bounds {
+      if b.iface.name == "Error" && b.iface.args.size == 0 {
+        self.infer_err_params.push(b.param)
+      }
+    }
+    grew = false
+    c_progress = true
+    while c_progress {
+      c_progress = false
+      for li in later {
+        fv = expr.field_exprs[li]
+        if (fv.kind == ex_array && fv.elems.size > 0 && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && fv.elems.size > 0 && hash_needs_target_ty(fv)) || (is_tuple_lit(fv) && fv.field_exprs.size > 0 && tuple_needs_target_ty(fv)) {
+          fname = expr.field_names[li]
+          for j, name in names {
+            if name == fname {
+              pat_ty = subst_ty(patterns[j], keys, vals)
+              if type.ty_has_var(pat_ty) {
+                before = keys.size
+                _ = self.infer_deferred_container_lit(fv, pat_ty, keys, vals)
+                if keys.size > before {
+                  c_progress = true
+                  grew = true
+                }
+              }
+              break
+            }
+          }
+        }
+      }
+    }
+    self.infer_err_params = saved_err_c
+    grew
+  }
+
   pub fn infer_struct_literal(expr: Expr, tmpl: StructDef, has_want: Bool, want: Ty, pinned: Bool): Ty {
     drop_struct_defaults(expr)
     params = tmpl.type_params
@@ -6184,43 +6442,19 @@ pub class Checker {
     // Pre-infer type parameters from non-empty deferred containers/tuples
     // before checking lambdas so lambdas see those bindings.
     if (later_typed_fns.size > 0 || later_fns.size > 0) && later.size > 0 {
-      saved_err_c = self.infer_err_params
-      self.infer_err_params = []
-      for b in tmpl.param_bounds {
-        if b.iface.name == "Error" && b.iface.args.size == 0 {
-          self.infer_err_params.push(b.param)
-        }
-      }
-      c_progress = true
-      while c_progress {
-        c_progress = false
-        for li in later {
-          fv = expr.field_exprs[li]
-          if (fv.kind == ex_array && fv.elems.size > 0 && array_needs_target_ty(fv)) || (fv.kind == ex_hash_lit && fv.elems.size > 0 && hash_needs_target_ty(fv)) || (is_tuple_lit(fv) && fv.field_exprs.size > 0 && tuple_needs_target_ty(fv)) {
-            fname = expr.field_names[li]
-            for j, name in names {
-              if name == fname {
-                pat_ty = subst_ty(patterns[j], keys, vals)
-                if type.ty_has_var(pat_ty) {
-                  before = keys.size
-                  _ = self.infer_deferred_container_lit(fv, pat_ty, keys, vals)
-                  if keys.size > before {
-                    c_progress = true
-                  }
-                }
-                break
-              }
-            }
-          }
-        }
-      }
-      self.infer_err_params = saved_err_c
+      _ = preinfer_struct_later(expr, tmpl, names, patterns, later, keys, vals)
       retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
     }
+    before_typed_keys = keys.size
     for i in later_typed_fns {
       infer_struct_field(expr, tmpl, names, patterns, i, seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
     }
     retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
+    if later_fns.size > 0 && later.size > 0 && keys.size > before_typed_keys {
+      if preinfer_struct_later(expr, tmpl, names, patterns, later, keys, vals) {
+        retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
+      }
+    }
     // Fixed-point pass over unannotated lambdas so cross-lambda inference
     // works regardless of field order.
     fn_done: Array(Int) = []
@@ -6252,8 +6486,14 @@ pub class Checker {
           }
           fn_done[fi] = 1
           progress = true
+          before_fn_keys = keys.size
           infer_struct_field(expr, tmpl, names, patterns, idx, seen, keys, vals, gots, got_names, got_exprs, later_unions, later_union_gots, later_union_pats)
           retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
+          if later.size > 0 && keys.size > before_fn_keys && !self.has_err() {
+            if preinfer_struct_later(expr, tmpl, names, patterns, later, keys, vals) {
+              retry_struct_unions(expr, tmpl, later_unions, later_union_gots, later_union_pats, keys, vals, false)
+            }
+          }
           if self.has_err() {
             break
           }
@@ -7078,8 +7318,13 @@ pub class Checker {
       if el.kind == ex_enum_lit || el.kind == ex_nil || elem_is_unannotated_fn(el) {
         return true
       }
-      if i == 0 && is_empty_array(el) {
-        return true
+      if is_empty_array(el) {
+        if i == 0 {
+          return true
+        }
+        if first_tag.size > 0 && ((el.kind == ex_array && !first_tag.starts_with("arr") && !first_tag.starts_with("set")) || (el.kind == ex_hash_lit && !first_tag.starts_with("hash"))) {
+          return true
+        }
       }
       if el.kind == ex_array && el.elems.size > 0 && array_needs_target_ty(el) {
         return true
@@ -7749,6 +7994,45 @@ pub class Checker {
     nil
   }
 
+  fn lit_nom_tag(mod_name: String, type_name: String, type_args: Array(TypeName), exprs: Array(Expr), loc: Location, coarse: Bool): String {
+    tmod = mod_name
+    tname = type_name
+    targs = type_args
+    if targs.size == 0 {
+      al = if tmod.size > 0 { alias_value_target_name_in(tmod, tname, loc) } else { alias_value_target(tname, loc) }
+      if target = al {
+        if target.mod_name.size == 0 && (target.name == "Array" || target.name == "Hash" || target.name == "Set") {
+          return type_name_tag(target, coarse)
+        }
+        tmod = target.mod_name
+        tname = target.name
+        targs = target.args
+      }
+    } else if target = resolve_generic_alias(tname, tmod, loc) {
+      tmod = target.mod_name
+      tname = target.name
+    }
+    if tmod.size > 0 {
+      if qualifier_ok(tmod, self.current_module) {
+        if st = self.resolver.get_named_in(tmod, tname), !st.template {
+          return ty_tag(st, coarse)
+        }
+      }
+      return nom_lit_tag("${tmod}.${tname}", targs, exprs, coarse)
+    }
+    if st = self.resolver.get_named_for(self.current_module, tname) {
+      if !st.template {
+        return ty_tag(st, coarse)
+      }
+      q = if st.mod_name.size > 0 { "${st.mod_name}.${tname}" } else { tname }
+      return nom_lit_tag(q, targs, exprs, coarse)
+    }
+    if tname.size > 0 {
+      return nom_lit_tag(tname, targs, exprs, coarse)
+    }
+    ""
+  }
+
   fn lit_value_tag(e: Expr, coarse: Bool): String {
     k = e.kind
     if k == ex_string || k == ex_interp {
@@ -7773,11 +8057,11 @@ pub class Checker {
       return "fn"
     }
     if k == ex_array {
-      if e.elems.size == 0 {
-        return ""
-      }
       if coarse {
         return "arr"
+      }
+      if e.elems.size == 0 {
+        return ""
       }
       for el in e.elems {
         et = lit_value_tag(el, coarse)
@@ -7788,11 +8072,11 @@ pub class Checker {
       return "arr"
     }
     if k == ex_hash_lit {
-      if e.elems.size == 0 {
-        return ""
-      }
       if coarse {
         return "hash"
+      }
+      if e.elems.size == 0 {
+        return ""
       }
       kt = ""
       vt = ""
@@ -7831,25 +8115,7 @@ pub class Checker {
         b.push_str(")")
         return b.to_s()
       }
-      if e.mod_name.size > 0 {
-        if qualifier_ok(e.mod_name, self.current_module) {
-          if st = self.resolver.get_named_in(e.mod_name, e.type_name), !st.template {
-            return ty_tag(st, coarse)
-          }
-        }
-        return nom_lit_tag("${e.mod_name}.${e.type_name}", e.type_args, e.field_exprs, coarse)
-      }
-      if st = self.resolver.get_named_for(self.current_module, e.type_name) {
-        if !st.template {
-          return ty_tag(st, coarse)
-        }
-        q = if st.mod_name.size > 0 { "${st.mod_name}.${e.type_name}" } else { e.type_name }
-        return nom_lit_tag(q, e.type_args, e.field_exprs, coarse)
-      }
-      if e.type_name.size > 0 {
-        return nom_lit_tag(e.type_name, e.type_args, e.field_exprs, coarse)
-      }
-      return ""
+      return lit_nom_tag(e.mod_name, e.type_name, e.type_args, e.field_exprs, e.loc, coarse)
     }
     if k == ex_name || k == ex_field || k == ex_call {
       if t = lightweight_expr_ty(e) {
@@ -7874,22 +8140,7 @@ pub class Checker {
             }
           }
           if cname.size > 0 {
-            if cmod.size > 0 {
-              if qualifier_ok(cmod, self.current_module) {
-                if st = self.resolver.get_named_in(cmod, cname), !st.template {
-                  return ty_tag(st, coarse)
-                }
-              }
-              return nom_lit_tag("${cmod}.${cname}", flat.type_args, e.args, coarse)
-            }
-            if st = self.resolver.get_named_for(self.current_module, cname) {
-              if !st.template {
-                return ty_tag(st, coarse)
-              }
-              q = if st.mod_name.size > 0 { "${st.mod_name}.${cname}" } else { cname }
-              return nom_lit_tag(q, flat.type_args, e.args, coarse)
-            }
-            return nom_lit_tag(cname, flat.type_args, e.args, coarse)
+            return lit_nom_tag(cmod, cname, flat.type_args, e.args, e.loc, coarse)
           }
         }
       }
@@ -7907,6 +8158,18 @@ pub class Checker {
     if k == ex_binary {
       if e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq || e.op == tk_amp_amp || e.op == tk_pipe_pipe {
         return "bool"
+      }
+      if e.op == tk_question_question {
+        if r = e.right {
+          rb = lit_value_tag(r, coarse)
+          if rb.size > 0 {
+            return rb
+          }
+        }
+        return ""
+      }
+      if !arith_op(e.op) && !shift_op(e.op) {
+        return ""
       }
       lb = if l = e.left { lit_value_tag(l, coarse) } else { "" }
       rb = if r = e.right { lit_value_tag(r, coarse) } else { "" }
@@ -10008,6 +10271,39 @@ pub class Checker {
     self.infer_err_params = saved_err
   }
 
+  fn preinfer_new_later(expr: Expr, cdef: ClassDef, pats: Array(Ty), later: Array(Int), keys: Array(String), vals: Array(Ty)): Bool {
+    saved_err_c = self.infer_err_params
+    self.infer_err_params = []
+    for b in cdef.param_bounds {
+      if b.iface.name == "Error" && b.iface.args.size == 0 {
+        self.infer_err_params.push(b.param)
+      }
+    }
+    grew = false
+    c_progress = true
+    while c_progress {
+      c_progress = false
+      for li in later {
+        if li < pats.size {
+          av = expr.args[li]
+          if (av.kind == ex_array && av.elems.size > 0 && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && av.elems.size > 0 && hash_needs_target_ty(av)) || (is_tuple_lit(av) && av.field_exprs.size > 0 && tuple_needs_target_ty(av)) {
+            pat_ty = subst_ty(pats[li], keys, vals)
+            if type.ty_has_var(pat_ty) {
+              before = keys.size
+              _ = self.infer_deferred_container_lit(av, pat_ty, keys, vals)
+              if keys.size > before {
+                c_progress = true
+                grew = true
+              }
+            }
+          }
+        }
+      }
+    }
+    self.infer_err_params = saved_err_c
+    grew
+  }
+
   fn infer_new_with_init(expr: Expr, cdef: ClassDef, init: Function, params: Array(String), keys: Array(String), vals: Array(Ty), pre: Array(Ty)) {
     self.resolver.set_tparams(params)
     saved_mod = self.current_module
@@ -10045,39 +10341,19 @@ pub class Checker {
     }
     retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
     if (later_typed_fns.size > 0 || later_fns.size > 0) && later.size > 0 {
-      saved_err_c = self.infer_err_params
-      self.infer_err_params = []
-      for b in cdef.param_bounds {
-        if b.iface.name == "Error" && b.iface.args.size == 0 {
-          self.infer_err_params.push(b.param)
-        }
-      }
-      c_progress = true
-      while c_progress {
-        c_progress = false
-        for li in later {
-          if li < pats.size {
-            av = expr.args[li]
-            if (av.kind == ex_array && av.elems.size > 0 && array_needs_target_ty(av)) || (av.kind == ex_hash_lit && av.elems.size > 0 && hash_needs_target_ty(av)) || (is_tuple_lit(av) && av.field_exprs.size > 0 && tuple_needs_target_ty(av)) {
-              pat_ty = subst_ty(pats[li], keys, vals)
-              if type.ty_has_var(pat_ty) {
-                before = keys.size
-                _ = self.infer_deferred_container_lit(av, pat_ty, keys, vals)
-                if keys.size > before {
-                  c_progress = true
-                }
-              }
-            }
-          }
-        }
-      }
-      self.infer_err_params = saved_err_c
+      _ = preinfer_new_later(expr, cdef, pats, later, keys, vals)
       retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
     }
+    before_typed_keys = keys.size
     for i in later_typed_fns {
       infer_new_arg(expr, cdef, pats, i, keys, vals, pre, later_unions, later_union_gots)
     }
     retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
+    if later_fns.size > 0 && later.size > 0 && keys.size > before_typed_keys {
+      if preinfer_new_later(expr, cdef, pats, later, keys, vals) {
+        retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
+      }
+    }
     fn_done: Array(Int) = []
     for fi0 in 0..later_fns.size {
       fn_done.push(0)
@@ -10102,8 +10378,14 @@ pub class Checker {
           }
           fn_done[fi] = 1
           progress = true
+          before_fn_keys = keys.size
           infer_new_arg(expr, cdef, pats, idx, keys, vals, pre, later_unions, later_union_gots)
           retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
+          if later.size > 0 && keys.size > before_fn_keys && !self.has_err() {
+            if preinfer_new_later(expr, cdef, pats, later, keys, vals) {
+              retry_new_unions(expr, cdef, pats, later_unions, later_union_gots, keys, vals, false)
+            }
+          }
           if self.has_err() {
             break
           }
@@ -10172,6 +10454,9 @@ pub class Checker {
   }
 
   fn expr_widens_num_lit_for_pat(arg: Expr, pat: Ty): Bool {
+    if pat.rec {
+      return false
+    }
     if arg.kind == ex_int {
       if arg.int_suffix == "u64" {
         return !pat.is_uint64()
@@ -10181,9 +10466,60 @@ pub class Checker {
     if arg.kind == ex_float {
       return !pat.is_float()
     }
-    if arg.kind == ex_unary && (arg.op == tk_minus || arg.op == tk_plus) {
+    if arg.kind == ex_unary && (arg.op == tk_minus || arg.op == tk_plus || arg.op == tk_tilde) {
       if u = arg.inner {
         return expr_widens_num_lit_for_pat(u, pat)
+      }
+    }
+    if arg.kind == ex_binary && (arith_op(arg.op) || shift_op(arg.op)) && is_lit_expr(arg) {
+      if l = arg.left, expr_widens_num_lit_for_pat(l, pat) {
+        return true
+      }
+      if r = arg.right, expr_widens_num_lit_for_pat(r, pat) {
+        return true
+      }
+      return false
+    }
+    if arg.kind == ex_array {
+      pt = unwrap_container_target(pat, false)
+      elem_pat: Ty? = nil
+      if pt.is_set() {
+        elem_pat = pt.key
+      } else if pt.is_array() {
+        elem_pat = pt.inner
+      }
+      if pe = elem_pat {
+        for el in arg.elems {
+          if expr_widens_num_lit_for_pat(el, pe) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+    if arg.kind == ex_hash_lit {
+      pt = unwrap_container_target(pat, true)
+      if pt.is_hash() && !pt.is_set() {
+        hi = 0
+        while hi + 1 < arg.elems.size {
+          if pk = pt.key, expr_widens_num_lit_for_pat(arg.elems[hi], pk) {
+            return true
+          }
+          if pv = pt.val, expr_widens_num_lit_for_pat(arg.elems[hi + 1], pv) {
+            return true
+          }
+          hi += 2
+        }
+      }
+      return false
+    }
+    if is_tuple_lit(arg) {
+      if pt = unwrap_tuple_target(pat, arg.type_name), pt.ty_args.size == arg.field_exprs.size {
+        for fi in 0..arg.field_exprs.size {
+          if expr_widens_num_lit_for_pat(arg.field_exprs[fi], pt.ty_args[fi]) {
+            return true
+          }
+        }
       }
     }
     false
@@ -12109,6 +12445,8 @@ pub class Checker {
     bind_switch_arm(arm, disc)
     arm_binds = switch_arm_binds(arm)
     masked = self.pending_mask_names(arm_binds)
+    lm = loop_exit_mark()
+    im = inline_exit_mark()
     d0 = self.active_defers.size
     for stmt in arm.body {
       check_block_stmt(stmt, self.return_type, false)
@@ -12118,6 +12456,7 @@ pub class Checker {
       self.pending_detach(bn)
     }
     self.pending_unmask_names(masked)
+    clean_pending_exits(lm, im, arm_binds, masked)
     self.pop_scope()
   }
 
@@ -12131,6 +12470,8 @@ pub class Checker {
     }
     arm_binds = switch_arm_binds(arm)
     masked = self.pending_mask_names(arm_binds)
+    lm = loop_exit_mark()
+    im = inline_exit_mark()
     d0 = self.active_defers.size
     for i, stmt in body {
       if i == body.size - 1 {
@@ -12158,6 +12499,7 @@ pub class Checker {
               self.pending_detach(bn)
             }
             self.pending_unmask_names(masked)
+            clean_pending_exits(lm, im, arm_binds, masked)
             self.pop_scope()
             return ty
           }
@@ -12178,6 +12520,7 @@ pub class Checker {
             self.pending_detach(bn)
           }
           self.pending_unmask_names(masked)
+          clean_pending_exits(lm, im, arm_binds, masked)
           self.pop_scope()
           return ty
         }
@@ -12187,6 +12530,7 @@ pub class Checker {
           self.pending_detach(bn)
         }
         self.pending_unmask_names(masked)
+        clean_pending_exits(lm, im, arm_binds, masked)
         self.pop_scope()
         return t_void()
       }
@@ -12197,6 +12541,7 @@ pub class Checker {
       self.pending_detach(bn)
     }
     self.pending_unmask_names(masked)
+    clean_pending_exits(lm, im, arm_binds, masked)
     self.pop_scope()
     t_void()
   }
@@ -12652,9 +12997,9 @@ pub class Checker {
       }
       // std.sync's Mutex(T): one type argument, cell: T, gate: UInt64.
       t = object.ty_args[0]
-      dropped = self.ctx.with_drop == expr.loc.show()
+      dropped = if wd = self.ctx.with_drop { wd == expr } else { false }
       if dropped {
-        self.ctx.with_drop = ""
+        self.ctx.with_drop = nil
       }
       refuse_block_param_outer(b, expr.callee)
       self.push_scope()
@@ -12732,11 +13077,14 @@ pub class Checker {
         }
       } else {
         masked = self.pending_mask_names(b.params)
+        lm = loop_exit_mark()
+        im = inline_exit_mark()
         result = check_with_body(b, !dropped, false, t_void())
         for p in b.params {
           self.pending_detach(p)
         }
         self.pending_unmask_names(masked)
+        clean_pending_exits(lm, im, b.params, masked)
         if is_try {
           branch_h: Array(Array(String)) = [saved_ph]
           branch_a: Array(Array(String)) = [saved_pa]
@@ -12969,8 +13317,15 @@ pub class Checker {
       for i, el in stmt.pre {
         if i == 0 {
           check_cond_element(el, true)
+          finish_cond_element(el, then_masked, then_binds)
+          cur_ph = self.pending_handles.dup()
+          for bn in then_binds {
+            self.pending_detach(bn)
+          }
+          self.pending_unmask_names(then_masked)
           saved_ph = self.pending_handles.dup()
           saved_pa = self.pending_arrays.dup()
+          self.pending_handles = cur_ph
         } else {
           pre_ph = self.pending_handles.dup()
           pre_pa = self.pending_arrays.dup()
@@ -12978,12 +13333,7 @@ pub class Checker {
           post_ph = self.pending_handles
           post_pa = self.pending_arrays
           finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-        }
-        if el.bind.size > 0 {
-          then_masked.concat(self.pending_mask_names([el.bind]))
-          if el.bind != "_" {
-            then_binds.push(el.bind)
-          }
+          finish_cond_element(el, then_masked, then_binds)
         }
       }
       pre_ph = self.pending_handles.dup()
@@ -12992,35 +13342,38 @@ pub class Checker {
       post_ph = self.pending_handles
       post_pa = self.pending_arrays
       finish_pending_branches(pre_ph, pre_pa, [pre_ph, post_ph], [pre_pa, post_pa])
-      if stmt.bind.size > 0 {
-        then_masked.concat(self.pending_mask_names([stmt.bind]))
-        if stmt.bind != "_" {
-          then_binds.push(stmt.bind)
-        }
+      finish_cond_element(stmt, then_masked, then_binds)
+      then_in_ph = self.pending_handles.dup()
+      then_in_pa = self.pending_arrays.dup()
+      for bn in then_binds {
+        self.pending_detach(bn)
       }
       self.pending_unmask_names(then_masked)
       finish_pending_branches(saved_ph, saved_pa, [saved_ph, self.pending_handles], [saved_pa, self.pending_arrays])
       saved_ph = self.pending_handles.dup()
       saved_pa = self.pending_arrays.dup()
-      then_masked = self.pending_mask_names(then_masked)
+      self.pending_handles = then_in_ph
+      self.pending_arrays = then_in_pa
     } else {
       check_cond_element(stmt, true)
-      if stmt.bind.size > 0 {
-        then_masked.concat(self.pending_mask_names([stmt.bind]))
-        if stmt.bind != "_" {
-          then_binds.push(stmt.bind)
-        }
+      finish_cond_element(stmt, then_masked, then_binds)
+      then_in_ph = self.pending_handles.dup()
+      for bn in then_binds {
+        self.pending_detach(bn)
       }
       self.pending_unmask_names(then_masked)
       saved_ph = self.pending_handles.dup()
       saved_pa = self.pending_arrays.dup()
-      then_masked = self.pending_mask_names(then_masked)
+      self.pending_handles = then_in_ph
     }
+    lm = loop_exit_mark()
+    im = inline_exit_mark()
     t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
     for bn in then_binds {
       self.pending_detach(bn)
     }
     self.pending_unmask_names(then_masked)
+    clean_pending_exits(lm, im, then_binds, then_masked)
     self.pop_scope()
     then_ph = self.pending_handles
     then_pa = self.pending_arrays
@@ -13045,9 +13398,12 @@ pub class Checker {
         self.push_scope()
         bind(stmt.else_bind, fty)
         else_masked = self.pending_mask_names([stmt.else_bind])
+        elm = loop_exit_mark()
+        eim = inline_exit_mark()
         t2 = check_value_branch(stmt.else_body, has_want, want, void_ok)
         self.pending_detach(stmt.else_bind)
         self.pending_unmask_names(else_masked)
+        clean_pending_exits(elm, eim, [stmt.else_bind], else_masked)
         self.pop_scope()
       }
     } else {

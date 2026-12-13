@@ -57,6 +57,7 @@ pub class GuardWalk {
   // assignment of this walk and in which scope, and how many loops
   // enclose the walk now and enclosed that declaration.
   pub consume: Bool = false
+  pub call_expr: Expr? = nil
   pub call_loc: String = ""
   pub call_at: String = ""
   pub ctor: String = ""
@@ -2140,37 +2141,41 @@ pub fn (checker_self: Checker) guard_call(w: GuardWalk, e: Expr) {
     checker_self.guard_name(w, callee)
   }
   if is_builtin_spawn_call(e) {
-    if w.consume && w.task && !w.passed && e.loc.show() == w.call_loc {
-      // The spawn that takes the name: its block owns it from here.
-      checker_self.guard_consume_at(w, e)
-      return
+    if w.consume && w.task && !w.passed {
+      if ce = w.call_expr, ce == e {
+        // The spawn that takes the name: its block owns it from here.
+        checker_self.guard_consume_at(w, e)
+        return
+      }
     }
     if b = e.block {
       checker_self.guard_captured_body(w, b)
     }
     return
   }
-  if w.consume && !w.passed && e.callee == w.verb && e.loc.show() == w.call_loc {
-    if recv0 = e.receiver {
-      checker_self.guard_expr(w, recv0)
-      if checker_self.has_err() {
-        return
+  if w.consume && !w.passed && e.callee == w.verb {
+    if ce = w.call_expr, ce == e {
+      if recv0 = e.receiver {
+        checker_self.guard_expr(w, recv0)
+        if checker_self.has_err() {
+          return
+        }
       }
+      ai = 1
+      while ai < e.args.size {
+        if e.callee == "new" && ai == 1 {
+          checker_self.guard_expr(w, e.args[ai])
+        } else {
+          checker_self.guard_use(w, e.args[ai], "this argument")
+        }
+        if checker_self.has_err() {
+          return
+        }
+        ai += 1
+      }
+      checker_self.guard_consume_at(w, e)
+      return
     }
-    ai = 1
-    while ai < e.args.size {
-      if e.callee == "new" && ai == 1 {
-        checker_self.guard_expr(w, e.args[ai])
-      } else {
-        checker_self.guard_use(w, e.args[ai], "this argument")
-      }
-      if checker_self.has_err() {
-        return
-      }
-      ai += 1
-    }
-    checker_self.guard_consume_at(w, e)
-    return
   }
   if is_clone_call(e) && e.args.size == 1 {
     // A clone's template takes the cloned value as its argument
@@ -2786,6 +2791,7 @@ pub fn (checker_self: Checker) check_consumes(body: Array(Stmt)) {
     place = if call.callee == "spawn" { checker_self.consume_names[ci] } else { call.args[0].ident }
     w = GuardWalk.new(place)
     w.consume = true
+    w.call_expr = call
     w.call_loc = call.loc.show()
     w.call_at = "${call.loc.line()}:${call.loc.column()}"
     if t = call.ty {

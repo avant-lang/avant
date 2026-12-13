@@ -97,6 +97,10 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
   } else if c == "count" {
     res = checker_self.t_int()
   }
+  if expr.block.is_some() {
+    checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
+    return res
+  }
   most = if c == "index_of" { 2 } else { 1 }
   if expr.args.size < 1 || expr.args.size > most {
     shape = "one pattern: a String, Bytes, Buf or a byte"
@@ -271,6 +275,10 @@ pub fn (checker_self: Checker) check_binary_search(expr: Expr, array: Ty, e: Ty)
 // type from the lambda.
 pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
   res = checker_self.t_void()
+  if expr.block.is_some() {
+    checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
+    return res
+  }
   key = Expr.new(ex_lambda, expr.loc)
   // A lambda stays the argument: sort_by is not among the verbs whose
   // lambda becomes the call's block (absorb_lambda_arg).
@@ -307,7 +315,6 @@ pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
     args.push(recv)
     args.push(key)
     expr.args = args
-    expr.block = nil
     expr.receiver = nil
     expr.callee = tmpl
     expr.method_call = false
