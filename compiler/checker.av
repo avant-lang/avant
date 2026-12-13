@@ -1493,34 +1493,7 @@ pub class Checker {
 
   pub fn has_bare_method_name(name: String): Bool {
     if st = self.bare_receiver() {
-      cowner = container_owner(st)
-      owner = if cowner.size > 0 { cowner } else if builtin_receiver_ok(st) { st.show() } else if st.is_ptr() { self.method_owner_name(st) } else { st.name }
-      for idx in self.method_indices_named(name) {
-        sig = self.methods[idx]
-        if sig.node.type_method || sig.name != name || !self.method_is_visible(sig.node, self.current_module) {
-          continue
-        }
-        if cowner.size > 0 {
-          if sig.owner == cowner && (st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name) {
-            keys: Array(String) = []
-            vals: Array(Ty) = []
-            if self.container_recv_matches(sig, st, keys, vals) {
-              return true
-            }
-          }
-          continue
-        }
-        if sig.owner == owner && (st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name) {
-          return true
-        }
-        if st.origin.size > 0 && sig.owner == st.origin && sig.node.owner_mod == st.mod_name {
-          keys: Array(String) = []
-          vals: Array(Ty) = []
-          if self.container_recv_matches(sig, st, keys, vals) {
-            return true
-          }
-        }
-      }
+      return self.receiver_method_fits(st, name, -1)
     }
     false
   }

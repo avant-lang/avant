@@ -3525,6 +3525,56 @@ pub class Parser {
     call
   }
 
+  fn make_field_expr(at: Location, obj: Expr, ident: String, bare: Location): Expr {
+    fa = Expr.new(ex_field, at)
+    fa.object = obj
+    fa.ident = ident
+    fa.bare_name = bare
+    fa
+  }
+
+  fn make_method_call(at: Location, recv: Expr, callee: String, args: Array(Expr)): Expr {
+    call = Expr.new(ex_call, at)
+    call.callee = callee
+    call.args = args
+    take_arg_names(call)
+    call.receiver = recv
+    call
+  }
+
+  fn parse_tuple_index_member(at: Location, obj: Expr, opt_chain: Bool): Expr {
+    if self.current().kind == tk_integer {
+      itok = self.bump()
+      return make_field_expr(at, obj, "_${itok.value}", itok.loc)
+    }
+    ftok = self.bump()
+    fparts = ftok.value.split(".")
+    if fparts.size == 2 {
+      fa1 = make_field_expr(at, obj, "_${fparts[0]}", ftok.loc)
+      return make_field_expr(if opt_chain { ftok.loc } else { at }, fa1, "_${fparts[1]}", ftok.loc)
+    }
+    if opt_chain {
+      fail(ftok.loc, "expected field or tuple index after ?.")
+      return Expr.new(ex_nil, at)
+    }
+    fail(ftok.loc, "invalid tuple index `.${ftok.value}`")
+    obj
+  }
+
+  fn parse_index_rest(at: Location, recv: Expr, first_idx: Expr): Expr {
+    ix = Expr.new(ex_index, at)
+    // `g[x, y]`: the indexes after the first, for a type's `fn []`.
+    while match_tok(tk_comma) {
+      self.skip_newlines()
+      ix.elems.push(self.parse_expr())
+      self.skip_newlines()
+    }
+    expect(tk_r_bracket)
+    ix.left = recv
+    ix.right = first_idx
+    ix
+  }
+
   pub fn parse_postfix(left: Expr): Expr {
     cur = left
     keep = true
@@ -3556,39 +3606,15 @@ pub class Parser {
               fa.bare_name = sp.loc
               cur = fa
             }
-          } else if self.current().kind == tk_integer {
-            itok = self.bump()
-            fa = Expr.new(ex_field, at)
-            fa.object = cur
-            fa.ident = "_${itok.value}"
-            fa.bare_name = itok.loc
-            cur = fa
-          } else if self.current().kind == tk_float {
-            ftok = self.bump()
-            fparts = ftok.value.split(".")
-            if fparts.size == 2 {
-              fa1 = Expr.new(ex_field, at)
-              fa1.object = cur
-              fa1.ident = "_${fparts[0]}"
-              fa1.bare_name = ftok.loc
-              fa2 = Expr.new(ex_field, at)
-              fa2.object = fa1
-              fa2.ident = "_${fparts[1]}"
-              fa2.bare_name = ftok.loc
-              cur = fa2
-            } else {
-              fail(ftok.loc, "invalid tuple index `.${ftok.value}`")
-            }
+          } else if self.current().kind == tk_integer || self.current().kind == tk_float {
+            cur = parse_tuple_index_member(at, cur, false)
           } else {
             field = self.take_name_after_dot()
             if field.kind != tk_ident {
               // No name after the dot (refused above): the member ends
               // here, so what follows (`x.() {}`) never reads a name that
               // is not there.
-              fa = Expr.new(ex_field, at)
-              fa.object = cur
-              fa.bare_name = field.loc
-              cur = fa
+              cur = make_field_expr(at, cur, "", field.loc)
             } else if self.current().kind == tk_l_paren {
               took_type = false
               qual_pre = qual_of(cur)
@@ -3604,13 +3630,7 @@ pub class Parser {
                 }
               }
               if !took_type {
-                args = self.parse_call_args(field.value)
-                call = Expr.new(ex_call, at)
-                call.callee = field.value
-                call.args = args
-                take_arg_names(call)
-                call.receiver = cur
-                cur = call
+                cur = make_method_call(at, cur, field.value, self.parse_call_args(field.value))
               }
             } else if field.value == "new" {
               call = Expr.new(ex_call, at)
@@ -3622,20 +3642,12 @@ pub class Parser {
               if self.struct_literal_ahead(field.value) {
                 cur = parse_struct_literal(field, qual_of(cur))
               } else {
-                fa = Expr.new(ex_field, at)
-                fa.object = cur
-                fa.ident = field.value
-                fa.bare_name = field.loc
-                cur = fa
+                cur = make_field_expr(at, cur, field.value, field.loc)
               }
             } else if misplaced_literal_ahead(field.value) {
               cur = parse_misplaced_literal(field, qual_of(cur))
             } else {
-              fa = Expr.new(ex_field, at)
-              fa.object = cur
-              fa.ident = field.value
-              fa.bare_name = field.loc
-              cur = fa
+              cur = make_field_expr(at, cur, field.value, field.loc)
             }
           }
         }
@@ -3653,17 +3665,7 @@ pub class Parser {
             if self.current().kind == tk_dot_dot || self.current().kind == tk_dot_dot_eq {
               cur = self.parse_slice_rest(cur, at, idxe)
             } else {
-              ix = Expr.new(ex_index, at)
-              // `g[x, y]`: the indexes after the first, for a type's `fn []`.
-              while match_tok(tk_comma) {
-                self.skip_newlines()
-                ix.elems.push(self.parse_expr())
-                self.skip_newlines()
-              }
-              expect(tk_r_bracket)
-              ix.left = cur
-              ix.right = idxe
-              cur = ix
+              cur = parse_index_rest(at, cur, idxe)
             }
           }
         }
@@ -3686,55 +3688,15 @@ pub class Parser {
             self.skip_newlines()
             idxe = self.parse_expr()
             self.skip_newlines()
-            ix = Expr.new(ex_index, bat)
-            while match_tok(tk_comma) {
-              self.skip_newlines()
-              ix.elems.push(self.parse_expr())
-              self.skip_newlines()
-            }
-            expect(tk_r_bracket)
-            ix.left = recv_ref
-            ix.right = idxe
-            inner_expr = ix
-          } else if self.current().kind == tk_integer {
-            itok = self.bump()
-            fa = Expr.new(ex_field, at)
-            fa.object = recv_ref
-            fa.ident = "_${itok.value}"
-            fa.bare_name = itok.loc
-            inner_expr = fa
-          } else if self.current().kind == tk_float {
-            ftok = self.bump()
-            fparts = ftok.value.split(".")
-            if fparts.size == 2 {
-              fa1 = Expr.new(ex_field, at)
-              fa1.object = recv_ref
-              fa1.ident = "_${fparts[0]}"
-              fa1.bare_name = ftok.loc
-              fa2 = Expr.new(ex_field, ftok.loc)
-              fa2.object = fa1
-              fa2.ident = "_${fparts[1]}"
-              fa2.bare_name = ftok.loc
-              inner_expr = fa2
-            } else {
-              fail(ftok.loc, "expected field or tuple index after ?.")
-            }
+            inner_expr = parse_index_rest(bat, recv_ref, idxe)
+          } else if self.current().kind == tk_integer || self.current().kind == tk_float {
+            inner_expr = parse_tuple_index_member(at, recv_ref, true)
           } else {
             field = self.take_name_after_dot()
             if self.current().kind == tk_l_paren {
-              args = self.parse_call_args(field.value)
-              call = Expr.new(ex_call, at)
-              call.callee = field.value
-              call.args = args
-              take_arg_names(call)
-              call.receiver = recv_ref
-              inner_expr = call
+              inner_expr = make_method_call(at, recv_ref, field.value, self.parse_call_args(field.value))
             } else {
-              fa = Expr.new(ex_field, at)
-              fa.object = recv_ref
-              fa.ident = field.value
-              fa.bare_name = field.loc
-              inner_expr = fa
+              inner_expr = make_field_expr(at, recv_ref, field.value, field.loc)
             }
           }
           st = Stmt.new(st_if, at)

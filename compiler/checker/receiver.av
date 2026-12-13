@@ -39,34 +39,32 @@ pub fn (checker_self: Checker) bare_receiver: Ty? {
 }
 
 // Whether the receiver type st has an instance method name taking argc
-// arguments.
+// arguments (or any arity when argc < 0).
 pub fn (checker_self: Checker) receiver_method_fits(st: Ty, name: String, argc: Int): Bool {
   cowner = container_owner(st)
   owner = if cowner.size > 0 { cowner } else if builtin_receiver_ok(st) { st.show() } else if st.is_ptr() { checker_self.method_owner_name(st) } else { st.name }
-  named = checker_self.method_indices_named(name)
-  for idx in named {
-    sig = checker_self.methods[idx]
-    if sig.node.type_method || sig.name != name || !checker_self.method_is_visible(sig.node, checker_self.current_module) || !arity_ok(sig.node, argc) {
+  for sig in checker_self.named_instance_methods(owner, st.mod_name, name, checker_self.current_module) {
+    if argc >= 0 && !arity_ok(sig.node, argc) {
       continue
     }
     if cowner.size > 0 {
-      if sig.owner == cowner && (st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name) {
+      keys: Array(String) = []
+      vals: Array(Ty) = []
+      if checker_self.container_recv_matches(sig, st, keys, vals) {
+        return true
+      }
+      continue
+    }
+    return true
+  }
+  if cowner.size == 0 && st.origin.size > 0 {
+    for sig in checker_self.named_instance_methods(st.origin, st.mod_name, name, checker_self.current_module) {
+      if (argc < 0 || arity_ok(sig.node, argc)) && sig.node.owner_mod == st.mod_name {
         keys: Array(String) = []
         vals: Array(Ty) = []
         if checker_self.container_recv_matches(sig, st, keys, vals) {
           return true
         }
-      }
-      continue
-    }
-    if sig.owner == owner && (st.mod_name.size == 0 || sig.node.owner_mod.size == 0 || sig.node.owner_mod == st.mod_name) {
-      return true
-    }
-    if st.origin.size > 0 && sig.owner == st.origin && sig.node.owner_mod == st.mod_name {
-      keys: Array(String) = []
-      vals: Array(Ty) = []
-      if checker_self.container_recv_matches(sig, st, keys, vals) {
-        return true
       }
     }
   }

@@ -2072,3 +2072,16 @@ pub fn (checker_self: Checker) visible_instance_methods_from(ty: Ty, name: Strin
 pub fn (checker_self: Checker) visible_instance_methods(ty: Ty, name: String): Array(FuncSig) {
   checker_self.visible_instance_methods_from(ty, name, checker_self.current_module)
 }
+
+// All non-type-level instance methods named `name` with raw owner name `owner`
+// (and matching `owner_mod` when non-empty) that are visible from `from_mod`.
+pub fn (checker_self: Checker) named_instance_methods(owner: String, owner_mod: String, name: String, from_mod: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if ms.owner == owner && !ms.node.type_method && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && checker_self.method_is_visible(ms.node, from_mod) {
+      out.push(ms)
+    }
+  }
+  out
+}
