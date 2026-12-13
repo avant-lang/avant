@@ -605,6 +605,64 @@ fn (checker_self: Checker) sub_matches_container_pat(sub: Expr, sub_pat: Ty): Bo
   false
 }
 
+// Inspect one sub-expression of a deferred array/set/hash literal against pat:
+// returns 1 if it bound a type variable, 0 if it yielded a concrete type pushed
+// into out_tys (or is an empty container skipped for now), or -1 on mismatch.
+fn (checker_self: Checker) infer_deferred_sub_expr(sub: Expr, pat: Ty, keys: Array(String), vals: Array(Ty), out_tys: Array(Ty)): Int {
+  cur = checker_self.subst_ty(pat, keys, vals)
+  if checker_self.sub_matches_container_pat(sub, cur) && checker_self.infer_deferred_container_lit(sub, cur, keys, vals) {
+    return 1
+  }
+  if st = checker_self.infer_lit_elem_ty(sub) {
+    if st.lit_arr || checker_self.is_tuple_lit_with_container(sub) {
+      st = checker_self.coerce_lit_expr_for_pat(sub, st, cur)
+    }
+    out_tys.push(st)
+    return 0
+  }
+  if (sub.kind == ex_array && sub.elems.size > 0) || (sub.kind == ex_hash_lit && sub.elems.size > 0) || (checker_self.is_tuple_lit(sub) && sub.field_exprs.size > 0) {
+    if checker_self.infer_deferred_container_lit(sub, cur, keys, vals) {
+      return 1
+    }
+    return 0
+  }
+  if (sub.kind == ex_array || sub.kind == ex_hash_lit) && sub.elems.size == 0 {
+    return 0
+  }
+  -1
+}
+
+fn (checker_self: Checker) unify_deferred_elem_tys(pat: Ty, elem_tys: Array(Ty), keys: Array(String), vals: Array(Ty)): Bool {
+  p_final = checker_self.subst_ty(pat, keys, vals)
+  actual = if elem_tys.size == 1 { elem_tys[0] } else { ty_union_build(elem_tys) }
+  if p_final.is_union() {
+    return checker_self.unify_union(p_final, actual, keys, vals) == 1
+  }
+  checker_self.unify_ty(p_final, actual, keys, vals)
+}
+
+// Fixed-point driver over a parallel list of deferred container/tuple expressions
+// and their expected parameter/field patterns.
+pub fn (checker_self: Checker) infer_deferred_containers_fixed_point(exprs: Array(Expr), pats: Array(Ty), keys: Array(String), vals: Array(Ty)): Bool {
+  grew = false
+  progress = true
+  while progress {
+    progress = false
+    for i, e in exprs {
+      sp = checker_self.subst_ty(pats[i], keys, vals)
+      if type.ty_has_var(sp) {
+        before = keys.size
+        _ = checker_self.infer_deferred_container_lit(e, sp, keys, vals)
+        if keys.size > before {
+          progress = true
+          grew = true
+        }
+      }
+    }
+  }
+  grew
+}
+
 // Extract generic type variables from a deferred non-empty container literal
 // meeting a container parameter pattern whose element/value type is a union
 // or nested container (e.g. `Array(T | String)`, `Array(Set(T) | String)`,
@@ -799,30 +857,19 @@ pub fn (checker_self: Checker) infer_deferred_container_lit(arg: Expr, pat: Ty, 
     bound_any = false
     elem_tys: Array(Ty) = []
     for el in arg.elems {
-      pe_cur = checker_self.subst_ty(pe, keys, vals)
-      if checker_self.sub_matches_container_pat(el, pe_cur) && checker_self.infer_deferred_container_lit(el, pe_cur, keys, vals) {
-        bound_any = true
-      } else if et = checker_self.infer_lit_elem_ty(el) {
-        if et.lit_arr || checker_self.is_tuple_lit_with_container(el) {
-          et = checker_self.coerce_lit_expr_for_pat(el, et, pe_cur)
-        }
-        elem_tys.push(et)
-      } else if (el.kind == ex_array && el.elems.size > 0) || (el.kind == ex_hash_lit && el.elems.size > 0) || (checker_self.is_tuple_lit(el) && el.field_exprs.size > 0) {
-        if checker_self.infer_deferred_container_lit(el, pe_cur, keys, vals) {
-          bound_any = true
-        }
-      } else if !((el.kind == ex_array || el.kind == ex_hash_lit) && el.elems.size == 0) {
+      rc = checker_self.infer_deferred_sub_expr(el, pe, keys, vals, elem_tys)
+      if rc < 0 {
         unify_rollback(keys, vals, mark)
         return false
+      }
+      if rc > 0 {
+        bound_any = true
       }
     }
     if elem_tys.size == 0 {
       return bound_any
     }
-    pe_final = checker_self.subst_ty(pe, keys, vals)
-    actual_elem = if elem_tys.size == 1 { elem_tys[0] } else { ty_union_build(elem_tys) }
-    ok = if pe_final.is_union() { checker_self.unify_union(pe_final, actual_elem, keys, vals) == 1 } else { checker_self.unify_ty(pe_final, actual_elem, keys, vals) }
-    if !ok {
+    if !checker_self.unify_deferred_elem_tys(pe, elem_tys, keys, vals) {
       unify_rollback(keys, vals, mark)
       return false
     }
@@ -841,57 +888,33 @@ pub fn (checker_self: Checker) infer_deferred_container_lit(arg: Expr, pat: Ty, 
     val_tys: Array(Ty) = []
     hi = 0
     while hi + 1 < arg.elems.size {
-      ke = arg.elems[hi]
-      pk_cur = checker_self.subst_ty(pk, keys, vals)
-      if checker_self.sub_matches_container_pat(ke, pk_cur) && checker_self.infer_deferred_container_lit(ke, pk_cur, keys, vals) {
-        bound_any = true
-      } else if kt = checker_self.infer_lit_elem_ty(ke) {
-        if kt.lit_arr || checker_self.is_tuple_lit_with_container(ke) {
-          kt = checker_self.coerce_lit_expr_for_pat(ke, kt, pk_cur)
-        }
-        key_tys.push(kt)
-      } else if (ke.kind == ex_array && ke.elems.size > 0) || (ke.kind == ex_hash_lit && ke.elems.size > 0) || (checker_self.is_tuple_lit(ke) && ke.field_exprs.size > 0) {
-        if checker_self.infer_deferred_container_lit(ke, pk_cur, keys, vals) {
-          bound_any = true
-        }
-      } else if !((ke.kind == ex_array || ke.kind == ex_hash_lit) && ke.elems.size == 0) {
+      krc = checker_self.infer_deferred_sub_expr(arg.elems[hi], pk, keys, vals, key_tys)
+      if krc < 0 {
         unify_rollback(keys, vals, mark)
         return false
       }
-      ve = arg.elems[hi + 1]
-      pv_cur = checker_self.subst_ty(pv, keys, vals)
-      if checker_self.sub_matches_container_pat(ve, pv_cur) && checker_self.infer_deferred_container_lit(ve, pv_cur, keys, vals) {
+      if krc > 0 {
         bound_any = true
-      } else if vt = checker_self.infer_lit_elem_ty(ve) {
-        if vt.lit_arr || checker_self.is_tuple_lit_with_container(ve) {
-          vt = checker_self.coerce_lit_expr_for_pat(ve, vt, pv_cur)
-        }
-        val_tys.push(vt)
-      } else if (ve.kind == ex_array && ve.elems.size > 0) || (ve.kind == ex_hash_lit && ve.elems.size > 0) || (checker_self.is_tuple_lit(ve) && ve.field_exprs.size > 0) {
-        if checker_self.infer_deferred_container_lit(ve, pv_cur, keys, vals) {
-          bound_any = true
-        }
-      } else if !((ve.kind == ex_array || ve.kind == ex_hash_lit) && ve.elems.size == 0) {
+      }
+      vrc = checker_self.infer_deferred_sub_expr(arg.elems[hi + 1], pv, keys, vals, val_tys)
+      if vrc < 0 {
         unify_rollback(keys, vals, mark)
         return false
+      }
+      if vrc > 0 {
+        bound_any = true
       }
       hi += 2
     }
     if key_tys.size > 0 {
-      pk_final = checker_self.subst_ty(pk, keys, vals)
-      actual_key = if key_tys.size == 1 { key_tys[0] } else { ty_union_build(key_tys) }
-      kok = if pk_final.is_union() { checker_self.unify_union(pk_final, actual_key, keys, vals) == 1 } else { checker_self.unify_ty(pk_final, actual_key, keys, vals) }
-      if !kok {
+      if !checker_self.unify_deferred_elem_tys(pk, key_tys, keys, vals) {
         unify_rollback(keys, vals, mark)
         return false
       }
       bound_any = true
     }
     if val_tys.size > 0 {
-      pv_final = checker_self.subst_ty(pv, keys, vals)
-      actual_val = if val_tys.size == 1 { val_tys[0] } else { ty_union_build(val_tys) }
-      vok = if pv_final.is_union() { checker_self.unify_union(pv_final, actual_val, keys, vals) == 1 } else { checker_self.unify_ty(pv_final, actual_val, keys, vals) }
-      if !vok {
+      if !checker_self.unify_deferred_elem_tys(pv, val_tys, keys, vals) {
         unify_rollback(keys, vals, mark)
         return false
       }
@@ -906,21 +929,16 @@ fn (checker_self: Checker) infer_empty_later(params: Array(Ty), args: Array(Expr
   if empty_later.size == 0 {
     return
   }
-  progress = true
-  while progress {
-    progress = false
-    for ei in empty_later {
-      if ei < args.size && (args[ei].elems.size > 0 || (args[ei].kind == ex_struct && args[ei].field_exprs.size > 0)) {
-        sp = checker_self.subst_ty(params[ei], keys, vals)
-        if type.ty_has_var(sp) {
-          before = keys.size
-          _ = checker_self.infer_deferred_container_lit(args[ei], sp, keys, vals)
-          if keys.size > before {
-            progress = true
-          }
-        }
-      }
+  exprs: Array(Expr) = []
+  pats: Array(Ty) = []
+  for ei in empty_later {
+    if ei < args.size && (args[ei].elems.size > 0 || (args[ei].kind == ex_struct && args[ei].field_exprs.size > 0)) {
+      exprs.push(args[ei])
+      pats.push(params[ei])
     }
+  }
+  if exprs.size > 0 {
+    _ = checker_self.infer_deferred_containers_fixed_point(exprs, pats, keys, vals)
   }
 }
 

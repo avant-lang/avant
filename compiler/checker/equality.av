@@ -132,13 +132,20 @@ pub fn (checker_self: Checker) check_hash_key_uses {
   }
 }
 
+fn method_vis_mod(ms: FuncSig): String {
+  if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+}
+
+fn is_hasher_sig(ms: FuncSig): Bool {
+  ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void()
+}
+
 // Whether ty (a struct or class) has a method of this name that the
 // program wrote (not one the checker derived: derive_eq_method's ==,
 // derive_hash_method's hash).
 pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
-  for mi in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+  for ms in checker_self.visible_instance_methods(ty, name) {
+    if !ms.node.lazy {
       return true
     }
   }
@@ -147,9 +154,8 @@ pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
 
 // The struct's hash method, written by the program: `fn hash(h: Hasher)`.
 pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if !ms.node.lazy && is_hasher_sig(ms) {
       return ms
     }
   }
@@ -158,9 +164,8 @@ pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
 
 // The struct's hash method, its own or the one derive_hash_method wrote.
 pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if is_hasher_sig(ms) {
       return ms
     }
   }
@@ -174,9 +179,8 @@ pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
 pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
   for mi in checker_self.method_indices_named("hash") {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if ms.node.lazy || vis_m == ty.mod_name {
+    if ms.is_method_of(ty) && !ms.node.type_method && is_hasher_sig(ms) {
+      if ms.node.lazy || method_vis_mod(ms) == ty.mod_name {
         return ms
       }
     }
@@ -189,22 +193,14 @@ pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
 // would break cross-module coherence because the runtime dispatches key
 // hash/equality by type alone.
 pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
-  for mi in checker_self.method_indices_named("==") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if vis_m != ty.mod_name {
-        return true
-      }
+  for ms in checker_self.visible_instance_methods(ty, "==") {
+    if !ms.node.lazy && method_vis_mod(ms) != ty.mod_name {
+      return true
     }
   }
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if vis_m != ty.mod_name {
-        return true
-      }
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if !ms.node.lazy && is_hasher_sig(ms) && method_vis_mod(ms) != ty.mod_name {
+      return true
     }
   }
   false
@@ -215,11 +211,8 @@ pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
 pub fn (checker_self: Checker) own_op_in_owner_mod(ty: Ty, name: String): Bool {
   for mi in checker_self.method_indices_named(name) {
     ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if vis_m == ty.mod_name {
-        return true
-      }
+    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && method_vis_mod(ms) == ty.mod_name {
+      return true
     }
   }
   false
@@ -246,13 +239,9 @@ pub fn (checker_self: Checker) private_key_method_problem(ty: Ty, what: String):
 // Whether ty has a visible non-lazy method of this name defined in ty's
 // own module.
 pub fn (checker_self: Checker) own_owner_op(ty: Ty, name: String): Bool {
-  for mi in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if vis_m == ty.mod_name {
-        return true
-      }
+  for ms in checker_self.visible_instance_methods(ty, name) {
+    if !ms.node.lazy && method_vis_mod(ms) == ty.mod_name {
+      return true
     }
   }
   false
@@ -261,13 +250,9 @@ pub fn (checker_self: Checker) own_owner_op(ty: Ty, name: String): Bool {
 // The struct's or enum's visible non-lazy hash method defined in ty's own
 // module: `fn hash(h: Hasher)`.
 pub fn (checker_self: Checker) own_owner_hash(ty: Ty): FuncSig? {
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
-      if vis_m == ty.mod_name {
-        return ms
-      }
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if !ms.node.lazy && is_hasher_sig(ms) && method_vis_mod(ms) == ty.mod_name {
+      return ms
     }
   }
   nil
@@ -548,18 +533,14 @@ pub fn (checker_self: Checker) derive_orders {
 // `fn compare` when derive_orders could not (an instance of a generic
 // struct, whose methods exist only once it is instantiated).
 pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
-  for mi in checker_self.method_indices_named("<") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && checker_self.method_is_visible(ms.node, checker_self.current_module) {
-      return true
-    }
+  if checker_self.visible_instance_methods(ty, "<").size > 0 {
+    return true
   }
   if !ty.is_struct() && !ty.is_class() && !ty.is_adt() && !ty.is_enum() {
     return false
   }
-  for mi in checker_self.method_indices_named("compare") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.type_method && !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) && checker_self.method_is_visible(ms.node, checker_self.current_module) {
+  for ms in checker_self.visible_instance_methods(ty, "compare") {
+    if !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) {
       checker_self.derive_lt_method(ty, loc, ms.node.mod_name, ms.node.vis, ms.node.vis_mod)
       return true
     }
