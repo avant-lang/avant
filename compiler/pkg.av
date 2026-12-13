@@ -101,34 +101,12 @@ pub fn pkg_git_ask(args: Array(String), tag: String): String {
 }
 
 pub fn pkg_join(dir: String, leaf: String): String {
-  d = normalize_path(dir)
-  l = normalize_path(leaf)
-  if d.size == 0 || d == "." {
-    return l
-  }
-  if l.size == 0 || l == "." {
-    return d
-  }
-  if d == "/" {
-    return normalize_path("/${l}")
-  }
-  normalize_path("${d}/${l}")
+  join_dir(dir, leaf)
 }
 
 // A directory as an absolute path, for git, which runs elsewhere.
 pub fn pkg_abs_dir(dir: String): String {
-  d = normalize_path(dir)
-  if d.size > 0 && d[0] == 47 {
-    return d
-  }
-  cwd = normalize_path(cwd_physical())
-  if d.size == 0 || d == "." {
-    return cwd
-  }
-  if cwd == "/" {
-    return normalize_path("/${d}")
-  }
-  normalize_path("${cwd}/${d}")
+  join_abs(cwd_physical(), dir)
 }
 
 // Whether git is a remote URL (https://, http://, ssh://, git://, or
@@ -176,15 +154,7 @@ pub fn pkg_git_source(git: String, manifest_dir: String): String {
       return git
     }
   }
-  base = pkg_abs_dir(manifest_dir)
-  rel = normalize_path(git)
-  if rel.size == 0 || rel == "." {
-    return base
-  }
-  if base == "/" {
-    return normalize_path("/${rel}")
-  }
-  normalize_path("${base}/${rel}")
+  join_dir(pkg_abs_dir(manifest_dir), git)
 }
 
 // The commit rev names in the checkout at dest: a full SHA as written,

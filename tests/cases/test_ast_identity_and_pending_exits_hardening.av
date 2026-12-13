@@ -1,0 +1,135 @@
+// Regression tests covering AST node identity on comptime/quote-expanded nodes
+// (shared-lambda capture verification, Mutex.new consume guards, nested
+// Mutex.with and nested inline walks with defer) and pending-spawn tracking
+// (switch/loop exit snapshot cleaning, inline ? exit preservation, early-exit
+// sibling joins, defer join isolation, and Array.new builder shadowing).
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. AST identity on comptime/quote-expanded nodes.
+  t.test("comptime-quote-ast-identity", () {
+    // 1a. comptime expanding quote twice to produce read_v (valid) and
+    // write_v (mutating captured Counter) sent to Channel(fn(): Int) must
+    // reject write_v instead of caching the first expansion by source location.
+    p_cap = "${dir}/comptime_quote_cap_send.av"
+    _ = fs.write(p_cap, "import std.sync\n\nstruct Counter {\n  pub n: Int\n\n  pub fn read_v: Int {\n    self.n\n  }\n\n  pub fn write_v: Int {\n    self.n += 1\n    self.n\n  }\n}\n\nstruct Ops {\n  pub read_v: Int\n  pub write_v: Int\n}\n\ncomptime {\n  for f in Ops.fields {\n    quote {\n      fn #(f.name): fn(): Int {\n        c = Counter { n: 1 }\n        () {\n          c.#(f.name)()\n        }\n      }\n    }\n  }\n}\n\nfn main {\n  ch = sync.Channel(fn(): Int).new(2)\n  _ = ch.send(read_v())\n  _ = ch.send(write_v())\n}\n")
+    if res = process.output(compiler, ["check", p_cap]) {
+      t.check(res.status > 0 && res.status < 128, "comptime quote-expanded closure mutating captured variable is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("closure assigns captured variable"), "rejection diagnostic reports captured variable mutation: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check comptime_quote_cap_send.av")
+    }
+
+    // 1b. comptime expanding sync.Mutex(Box).new for distinct generated
+    // functions must match each consume call cleanly by AST node identity.
+    p_mtx = "${dir}/comptime_quote_mutex_consume.av"
+    _ = fs.write(p_mtx, "import std.sync\n\nclass Box {\n  pub v: Int\n\n  pub fn initialize(v: Int) {\n    self.v = v\n  }\n}\n\nstruct Vars {\n  pub wrap_a: Int\n  pub wrap_b: Int\n}\n\ncomptime {\n  for f in Vars.fields {\n    quote {\n      fn #(f.name)(n: Int): Int {\n        b = Box.new(n)\n        m = sync.Mutex(Box).new(b)\n        m.with((x) { x.v })\n      }\n    }\n  }\n}\n\nfn main {\n  puts(\"\${wrap_a(10)}:\${wrap_b(20)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_mtx]) {
+      t.check_eq(res.status, 0, "comptime quote-expanded Mutex.new consumes compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10:20", "comptime quote-expanded Mutex.new prints 10:20")
+    } else _ {
+      t.fail("failed to run comptime_quote_mutex_consume.av")
+    }
+
+    // 1c. comptime expanding nested Mutex.with calls and nested inline walks
+    // with defer must compile and run cleanly.
+    p_nested = "${dir}/comptime_quote_nested_with_walk.av"
+    _ = fs.write(p_nested, "import std.sync\n\nclass Counter {\n  pub n: Int\n\n  pub fn initialize(n: Int) {\n    self.n = n\n  }\n}\n\nstruct Two {\n  pub run_a: Int\n  pub run_b: Int\n}\n\ncomptime {\n  for f in Two.fields {\n    quote {\n      fn #(f.name)(m1: sync.Mutex(Counter), m2: sync.Mutex(Counter)): Int {\n        total = 0\n        _ = m1.with((c1) {\n          m2.with((c2) {\n            total += c1.n + c2.n\n            0\n          })\n        })\n        xs = [1, 2]\n        ys = [10, 20]\n        xs.each((x) {\n          defer {\n            total += x\n          }\n          ys.each((y) {\n            defer {\n              total += y\n            }\n            _ = y\n          })\n        })\n        total\n      }\n    }\n  }\n}\n\nfn main {\n  m1 = sync.Mutex(Counter).new(Counter.new(1))\n  m2 = sync.Mutex(Counter).new(Counter.new(2))\n  puts(\"\${run_a(m1, m2)}:\${run_b(m1, m2)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_nested]) {
+      t.check_eq(res.status, 0, "comptime nested with and nested inline walk with defer compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "66:66", "nested with and nested inline walk produce expected totals")
+    } else _ {
+      t.fail("failed to run comptime_quote_nested_with_walk.av")
+    }
+    nil
+  })
+
+  // 2. Pending-spawn exit cleaning, inline ?, early-exit sibling joins,
+  // check_defer, and check_array_build shadowing.
+  t.test("pending-spawn-exits-inline-try-defer-and-shadowing", () {
+    // 2a. Switch arm shadowing outer handle t inside loop with break must
+    // detach the inner spawn so outer t.join() cannot clear arr's pending use.
+    p_sw_brk = "${dir}/pending_switch_break_shadow.av"
+    _ = fs.write(p_sw_brk, "enum Box {\n  some(JoinHandle(Int))\n  none\n}\n\nfn main {\n  arr = [1, 2, 3]\n  t = spawn { 0 }\n  b = Box.some(spawn { 1 })\n  while true {\n    switch b {\n      case some(t) {\n        t = spawn { arr[0] }\n        break\n      }\n      case none {\n        break\n      }\n    }\n  }\n  _ = t.join()\n  arr.push(4)\n  puts(arr.size)\n}\n")
+    if res = process.output(compiler, ["check", p_sw_brk]) {
+      t.check(res.status > 0 && res.status < 128, "switch-bound shadowed spawn before break cannot be cleared by outer join: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate arr while a spawn using it is running"), "switch-break shadow reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_switch_break_shadow.av")
+    }
+
+    // 2b. Companion false-positive check: outer t = spawn { arr[0] } with
+    // shadowed case binding that does NOT spawn must still allow join + push.
+    p_sw_ok = "${dir}/pending_switch_break_outer_ok.av"
+    _ = fs.write(p_sw_ok, "enum Box {\n  some(Int)\n  none\n}\n\nfn main {\n  arr = [1, 2, 3]\n  t = spawn { arr[0] }\n  b = Box.some(9)\n  while true {\n    switch b {\n      case some(t) {\n        _ = t\n        break\n      }\n      case none {\n        break\n      }\n    }\n  }\n  _ = t.join()\n  arr.push(4)\n  puts(arr.size)\n}\n")
+    if res = process.output(compiler, ["run", p_sw_ok]) {
+      t.check_eq(res.status, 0, "outer pending spawn joined after non-spawning shadowed switch break compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "4", "outer pending spawn companion prints 4")
+    } else _ {
+      t.fail("failed to run pending_switch_break_outer_ok.av")
+    }
+
+    // 2c. Inline ? inside Mutex.with can exit before t.join(), leaving spawn
+    // live when arr.push(4) runs after the with call.
+    p_with_try = "${dir}/pending_with_inline_try.av"
+    _ = fs.write(p_with_try, "import std.sync\n\nclass Err: Error {\n  pub message: String\n\n  pub fn initialize(message: String) {\n    self.message = message\n  }\n}\n\nfn fail_now: Int | Err {\n  Err.new(\"boom\")\n}\n\nclass Box {\n  pub v: Int\n\n  pub fn initialize(v: Int) {\n    self.v = v\n  }\n}\n\nfn main {\n  arr = [1, 2, 3]\n  m = sync.Mutex(Box).new(Box.new(0))\n  _ = m.with((v): Int | Err {\n    _ = v\n    t = spawn { arr[0] }\n    _ = fail_now()?\n    _ = t.join()\n    0\n  })\n  arr.push(4)\n  puts(arr.size)\n}\n")
+    if res = process.output(compiler, ["check", p_with_try]) {
+      t.check(res.status > 0 && res.status < 128, "inline ? inside Mutex.with before join leaves arr pending: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate arr while a spawn using it is running"), "inline ? inside Mutex.with reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_with_inline_try.av")
+    }
+
+    // 2d. Early-exit sibling join: break in first arg skips t.join() in second
+    // arg; ? in first arg skips t.join() before defer mutates arr.
+    p_sib_brk = "${dir}/pending_sibling_break_join.av"
+    _ = fs.write(p_sib_brk, "fn maybe: Int? {\n  nil\n}\n\nfn pair(a: Int, b: Int | TaskError): Int {\n  _ = b\n  a\n}\n\nfn main {\n  arr = [1, 2, 3]\n  while true {\n    t = spawn { arr[0] }\n    _ = pair(if v = maybe() { v } else { break }, t.join())\n    break\n  }\n  arr.push(4)\n  puts(arr.size)\n}\n")
+    if res = process.output(compiler, ["check", p_sib_brk]) {
+      t.check(res.status > 0 && res.status < 128, "early-exit break before sibling t.join() leaves arr pending: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate arr while a spawn using it is running"), "sibling break join reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_sibling_break_join.av")
+    }
+
+    p_sib_try = "${dir}/pending_sibling_try_defer_join.av"
+    _ = fs.write(p_sib_try, "class Err: Error {\n  pub message: String\n\n  pub fn initialize(message: String) {\n    self.message = message\n  }\n}\n\nfn fail_now: Int | Err {\n  Err.new(\"boom\")\n}\n\nfn pair(a: Int, b: Int | TaskError): Int {\n  _ = b\n  a\n}\n\nfn work: Int | Err {\n  arr = [1, 2, 3]\n  defer {\n    arr.push(4)\n  }\n  t = spawn { arr[0] }\n  pair(fail_now()?, t.join())\n}\n\nfn main {\n  _ = work()\n}\n")
+    if res = process.output(compiler, ["check", p_sib_try]) {
+      t.check(res.status > 0 && res.status < 128, "early-exit ? before sibling t.join() rejects defer mutation of arr: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate arr while a spawn using it is running"), "sibling ? defer join reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_sibling_try_defer_join.av")
+    }
+
+    // 2e. defer { _ = h.join() } does not clear pending spawns for statements
+    // that execute immediately in the same block before scope exit.
+    p_defer_join = "${dir}/pending_defer_join_same_block.av"
+    _ = fs.write(p_defer_join, "fn main {\n  xs = [1, 2, 3]\n  h = spawn { xs[0] }\n  defer {\n    _ = h.join()\n  }\n  xs.push(4)\n  puts(xs.size)\n}\n")
+    if res = process.output(compiler, ["check", p_defer_join]) {
+      t.check(res.status > 0 && res.status < 128, "defer join does not clear pending spawn for subsequent statement in same block: ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs while a spawn using it is running"), "defer join rejection reports active spawn mutation error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_defer_join_same_block.av")
+    }
+
+    // 2f. Array(Int).new(2, (h) { ... }) shadowing an outer pending handle name
+    // must preserve the outer handle's pending state cleanly.
+    p_arr_build = "${dir}/pending_array_build_shadow.av"
+    _ = fs.write(p_arr_build, "fn main {\n  arr = [10, 20, 30]\n  h = spawn { arr[0] }\n  built = Array(Int).new(2, (h) {\n    h + 1\n  })\n  v = h.join()\n  arr.push(40)\n  puts(\"\${v}:\${built[0]}:\${built[1]}:\${arr.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_arr_build]) {
+      t.check_eq(res.status, 0, "Array.new builder shadowing outer pending handle name compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10:1:2:4", "Array.new builder shadowing preserves outer pending handle")
+    } else _ {
+      t.fail("failed to run pending_array_build_shadow.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -25,6 +25,13 @@ pub class PendingExits {
   pub arrays: Array(Array(String)) = []
 }
 
+class PendingScope {
+  pub binds: Array(String) = []
+  pub masked: Array(String) = []
+  pub loop_mark: Int = 0
+  pub inline_mark: Int = 0
+}
+
 // The flow facts the checker proves inside one function body (bounds,
 // non-nil, capacity, positivity; checker/facts.av), reset per function,
 // in an object of their own. (An old seed's
@@ -375,7 +382,7 @@ pub class Checker {
   pub inline_pending_blocks: Array(Block) = []
   pub inline_pending_exits: Array(PendingExits) = []
   pub active_defers: Array(Stmt) = []
-  pub active_defer_scope: Array(String) = []
+  pub active_defer_scope: Array(Int) = []
   pub inline_target_ids: Array(Block) = []
   pub loop_defer_depths: Array(Int) = []
   pub facts: FlowFacts = FlowFacts.new()
@@ -1338,9 +1345,9 @@ pub class Checker {
     self.inline_target_ids.size
   }
 
-  fn defer_scope_key: String {
-    it = if b = self.inline_target { "${inline_target_id(b)}" } else { "0" }
-    "${self.lam_exprs.size}:${self.in_task}:${it}"
+  fn defer_scope_key: Int {
+    it = if b = self.inline_target { inline_target_id(b) } else { 0 }
+    (self.lam_exprs.size << 32) | (self.in_task << 20) | it
   }
 
   pub fn pop_defers_to(d0: Int) {
@@ -2314,12 +2321,9 @@ pub class Checker {
       if stmt.for_kind == 7 {
         note_for_var(stmt.bind, 11)
       }
-      lm = loop_exit_mark()
-      im = inline_exit_mark()
+      ps = mark_pending_scope([stmt.bind], then_masked)
       check_body(stmt.then_body, expected, false)
-      self.pending_detach(stmt.bind)
-      self.pending_unmask_names(then_masked)
-      clean_pending_exits(lm, im, [stmt.bind], then_masked)
+      leave_pending_scope(ps)
       self.pop_scope()
       then_ph = self.pending_handles
       then_pa = self.pending_arrays
@@ -2330,13 +2334,9 @@ pub class Checker {
         if fty = check_else_bind(stmt) {
           self.push_scope()
           bind(stmt.else_bind, fty)
-          else_masked = self.pending_mask_names([stmt.else_bind])
-          elm = loop_exit_mark()
-          eim = inline_exit_mark()
+          eps = enter_pending_scope([stmt.else_bind])
           check_body(stmt.else_body, expected, false)
-          self.pending_detach(stmt.else_bind)
-          self.pending_unmask_names(else_masked)
-          clean_pending_exits(elm, eim, [stmt.else_bind], else_masked)
+          leave_pending_scope(eps)
           self.pop_scope()
           else_ph = self.pending_handles
           else_pa = self.pending_arrays
@@ -2724,52 +2724,69 @@ pub class Checker {
     }
   }
 
-  fn loop_exit_mark: Int {
-    if self.loop_pending_exits.size > 0 {
-      return self.loop_pending_exits[self.loop_pending_exits.size - 1].handles.size
+  fn exit_stack_mark(stack: Array(PendingExits)): Int {
+    if stack.size > 0 {
+      return stack[stack.size - 1].handles.size
     }
     0
   }
 
-  fn inline_exit_mark: Int {
-    if self.inline_pending_exits.size > 0 {
-      return self.inline_pending_exits[self.inline_pending_exits.size - 1].handles.size
+  fn detach_and_unmask(binds: Array(String), masked: Array(String)) {
+    for bn in binds {
+      if bn.size > 0 && bn != "_" {
+        self.pending_detach(bn)
+      }
     }
-    0
+    self.pending_unmask_names(masked)
   }
 
-  fn clean_pending_exits(loop_mark: Int, inline_mark: Int, binds: Array(String), masked: Array(String)) {
-    if binds.size == 0 && masked.size == 0 {
+  fn clean_exit_stack(stack: Array(PendingExits), mark: Int, binds: Array(String), masked: Array(String)) {
+    if stack.size == 0 {
       return
     }
+    top = stack[stack.size - 1]
     cur_ph = self.pending_handles
-    if self.loop_pending_exits.size > 0 {
-      top = self.loop_pending_exits[self.loop_pending_exits.size - 1]
-      for ei in loop_mark..top.handles.size {
-        self.pending_handles = top.handles[ei]
-        for bn in binds {
-          if bn.size > 0 && bn != "_" {
-            self.pending_detach(bn)
-          }
-        }
-        self.pending_unmask_names(masked)
-        top.handles[ei] = self.pending_handles
-      }
-    }
-    if self.inline_pending_exits.size > 0 {
-      top = self.inline_pending_exits[self.inline_pending_exits.size - 1]
-      for ei in inline_mark..top.handles.size {
-        self.pending_handles = top.handles[ei]
-        for bn in binds {
-          if bn.size > 0 && bn != "_" {
-            self.pending_detach(bn)
-          }
-        }
-        self.pending_unmask_names(masked)
-        top.handles[ei] = self.pending_handles
-      }
+    for ei in mark..top.handles.size {
+      self.pending_handles = top.handles[ei]
+      detach_and_unmask(binds, masked)
+      top.handles[ei] = self.pending_handles
     }
     self.pending_handles = cur_ph
+  }
+
+  fn mark_pending_scope(binds: Array(String), masked: Array(String)): PendingScope {
+    ps = PendingScope.new()
+    ps.binds = binds
+    ps.masked = masked
+    ps.loop_mark = exit_stack_mark(self.loop_pending_exits)
+    ps.inline_mark = exit_stack_mark(self.inline_pending_exits)
+    ps
+  }
+
+  fn enter_pending_scope(binds: Array(String)): PendingScope {
+    mark_pending_scope(binds, self.pending_mask_names(binds))
+  }
+
+  fn leave_pending_scope(ps: PendingScope) {
+    if ps.binds.size == 0 && ps.masked.size == 0 {
+      return
+    }
+    detach_and_unmask(ps.binds, ps.masked)
+    clean_exit_stack(self.loop_pending_exits, ps.loop_mark, ps.binds, ps.masked)
+    clean_exit_stack(self.inline_pending_exits, ps.inline_mark, ps.binds, ps.masked)
+  }
+
+  fn collect_inline_exits(inline_exits: PendingExits?, binds: Array(String), masked: Array(String), branch_h: Array(Array(String)), branch_a: Array(Array(String))) {
+    if exits = inline_exits {
+      cur_ph = self.pending_handles
+      for ei in 0..exits.handles.size {
+        self.pending_handles = exits.handles[ei]
+        detach_and_unmask(binds, masked)
+        branch_h.push(self.pending_handles)
+        branch_a.push(exits.arrays[ei])
+      }
+      self.pending_handles = cur_ph
+    }
   }
 
   fn finish_cond_element(el: Stmt, then_masked: Array(String), then_binds: Array(String)) {
@@ -2877,14 +2894,9 @@ pub class Checker {
       saved_pa = self.pending_arrays.dup()
       self.pending_handles = then_in_ph
     }
-    lm = loop_exit_mark()
-    im = inline_exit_mark()
+    ps = mark_pending_scope(then_binds, then_masked)
     check_body(stmt.then_body, expected, false)
-    for bn in then_binds {
-      self.pending_detach(bn)
-    }
-    self.pending_unmask_names(then_masked)
-    clean_pending_exits(lm, im, then_binds, then_masked)
+    leave_pending_scope(ps)
     self.pop_scope()
     self.end_for_vars(saved_for)
     then_ph = self.pending_handles
@@ -3428,17 +3440,13 @@ pub class Checker {
     }
   }
 
-  fn same_pre_expr(a: Expr, b: Expr): Bool {
-    a == b
-  }
-
   pub fn check_expr_flag(expr: Expr, has_want: Bool, want: Ty): Ty {
     if self.has_err() {
       return t_int()
     }
     pi = self.ctx.pre_exprs.size - 1
     while pi >= 0 {
-      if !self.ctx.pre_used[pi] && same_pre_expr(self.ctx.pre_exprs[pi], expr) {
+      if !self.ctx.pre_used[pi] && self.ctx.pre_exprs[pi] == expr {
         self.ctx.pre_used[pi] = true
         pt = self.ctx.pre_tys[pi]
         if has_want && !type.ty_has_var(want) && !ty_assignable(pt, want) && !fn_compatible(pt, want) {
@@ -3675,13 +3683,9 @@ pub class Checker {
       saved_pa = self.pending_arrays.dup()
       self.push_scope()
       bind(guard.ident, fty)
-      else_masked = self.pending_mask_names([guard.ident])
-      lm = loop_exit_mark()
-      im = inline_exit_mark()
+      eps = enter_pending_scope([guard.ident])
       check_body(guard.else_body, self.return_type, false)
-      self.pending_detach(guard.ident)
-      self.pending_unmask_names(else_masked)
-      clean_pending_exits(lm, im, [guard.ident], else_masked)
+      leave_pending_scope(eps)
       self.pop_scope()
       if self.block_returns(guard.else_body) {
         self.pending_handles = saved_ph
@@ -5340,10 +5344,7 @@ pub class Checker {
       self.inline_pending_exits.push(PendingExits.new())
       masked = self.pending_mask_names(b.params)
       bt = check_block_value_as(b, true, elem)
-      for p in b.params {
-        self.pending_detach(p)
-      }
-      self.pending_unmask_names(masked)
+      detach_and_unmask(b.params, masked)
       inline_exits = self.inline_pending_exits.pop()
       self.inline_pending_blocks.pop()
       inline_leave(s)
@@ -5356,19 +5357,7 @@ pub class Checker {
         branch_h.push(self.pending_handles.dup())
         branch_a.push(self.pending_arrays.dup())
       }
-      if exits = inline_exits {
-        cur_ph = self.pending_handles
-        for ei in 0..exits.handles.size {
-          self.pending_handles = exits.handles[ei]
-          for p in b.params {
-            self.pending_detach(p)
-          }
-          self.pending_unmask_names(masked)
-          branch_h.push(self.pending_handles)
-          branch_a.push(exits.arrays[ei])
-        }
-        self.pending_handles = cur_ph
-      }
+      collect_inline_exits(inline_exits, b.params, masked, branch_h, branch_a)
       finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
       if !self.has_err() {
         loop_region_end(region_stamp, region_uses, region_kills)
@@ -12443,20 +12432,13 @@ pub class Checker {
   pub fn check_switch_stmts_arm(arm: SwitchCase, disc: Ty) {
     self.push_scope()
     bind_switch_arm(arm, disc)
-    arm_binds = switch_arm_binds(arm)
-    masked = self.pending_mask_names(arm_binds)
-    lm = loop_exit_mark()
-    im = inline_exit_mark()
+    ps = enter_pending_scope(switch_arm_binds(arm))
     d0 = self.active_defers.size
     for stmt in arm.body {
       check_block_stmt(stmt, self.return_type, false)
     }
     rescan_defers_exit(d0)
-    for bn in arm_binds {
-      self.pending_detach(bn)
-    }
-    self.pending_unmask_names(masked)
-    clean_pending_exits(lm, im, arm_binds, masked)
+    leave_pending_scope(ps)
     self.pop_scope()
   }
 
@@ -12468,10 +12450,7 @@ pub class Checker {
       self.pop_scope()
       return t_void()
     }
-    arm_binds = switch_arm_binds(arm)
-    masked = self.pending_mask_names(arm_binds)
-    lm = loop_exit_mark()
-    im = inline_exit_mark()
+    ps = enter_pending_scope(switch_arm_binds(arm))
     d0 = self.active_defers.size
     for i, stmt in body {
       if i == body.size - 1 {
@@ -12495,11 +12474,7 @@ pub class Checker {
             self.ctx.if_void_ok = saved_void_ok
             self.register_spawn_pending_expr(e, "")
             rescan_defers_exit(d0)
-            for bn in arm_binds {
-              self.pending_detach(bn)
-            }
-            self.pending_unmask_names(masked)
-            clean_pending_exits(lm, im, arm_binds, masked)
+            leave_pending_scope(ps)
             self.pop_scope()
             return ty
           }
@@ -12516,32 +12491,20 @@ pub class Checker {
             ty = t
           }
           rescan_defers_exit(d0)
-          for bn in arm_binds {
-            self.pending_detach(bn)
-          }
-          self.pending_unmask_names(masked)
-          clean_pending_exits(lm, im, arm_binds, masked)
+          leave_pending_scope(ps)
           self.pop_scope()
           return ty
         }
         check_block_stmt(stmt, self.return_type, false)
         rescan_defers_exit(d0)
-        for bn in arm_binds {
-          self.pending_detach(bn)
-        }
-        self.pending_unmask_names(masked)
-        clean_pending_exits(lm, im, arm_binds, masked)
+        leave_pending_scope(ps)
         self.pop_scope()
         return t_void()
       }
       check_block_stmt(stmt, self.return_type, false)
     }
     rescan_defers_exit(d0)
-    for bn in arm_binds {
-      self.pending_detach(bn)
-    }
-    self.pending_unmask_names(masked)
-    clean_pending_exits(lm, im, arm_binds, masked)
+    leave_pending_scope(ps)
     self.pop_scope()
     t_void()
   }
@@ -13034,10 +12997,7 @@ pub class Checker {
         self.inline_pending_exits.push(PendingExits.new())
         masked = self.pending_mask_names(b.params)
         result = check_with_body(b, !dropped, !dropped && !res.is_var(), res)
-        for p in b.params {
-          self.pending_detach(p)
-        }
-        self.pending_unmask_names(masked)
+        detach_and_unmask(b.params, masked)
         inline_exits = self.inline_pending_exits.pop()
         self.inline_pending_blocks.pop()
         inline_leave(s)
@@ -13051,19 +13011,7 @@ pub class Checker {
           branch_h.push(self.pending_handles.dup())
           branch_a.push(self.pending_arrays.dup())
         }
-        if exits = inline_exits {
-          cur_ph = self.pending_handles
-          for ei in 0..exits.handles.size {
-            self.pending_handles = exits.handles[ei]
-            for p in b.params {
-              self.pending_detach(p)
-            }
-            self.pending_unmask_names(masked)
-            branch_h.push(self.pending_handles)
-            branch_a.push(exits.arrays[ei])
-          }
-          self.pending_handles = cur_ph
-        }
+        collect_inline_exits(inline_exits, b.params, masked, branch_h, branch_a)
         finish_pending_branches(saved_ph, saved_pa, branch_h, branch_a)
         if !dropped && !res.is_var() && (!self.has_err() || self.weak_at == self.errors.pushes) {
           if b.body.size == 0 && !res.is_void() {
@@ -13076,15 +13024,9 @@ pub class Checker {
           result = res
         }
       } else {
-        masked = self.pending_mask_names(b.params)
-        lm = loop_exit_mark()
-        im = inline_exit_mark()
+        ps = enter_pending_scope(b.params)
         result = check_with_body(b, !dropped, false, t_void())
-        for p in b.params {
-          self.pending_detach(p)
-        }
-        self.pending_unmask_names(masked)
-        clean_pending_exits(lm, im, b.params, masked)
+        leave_pending_scope(ps)
         if is_try {
           branch_h: Array(Array(String)) = [saved_ph]
           branch_a: Array(Array(String)) = [saved_pa]
@@ -13366,14 +13308,9 @@ pub class Checker {
       saved_pa = self.pending_arrays.dup()
       self.pending_handles = then_in_ph
     }
-    lm = loop_exit_mark()
-    im = inline_exit_mark()
+    ps = mark_pending_scope(then_binds, then_masked)
     t1 = check_value_branch(stmt.then_body, has_want, want, void_ok)
-    for bn in then_binds {
-      self.pending_detach(bn)
-    }
-    self.pending_unmask_names(then_masked)
-    clean_pending_exits(lm, im, then_binds, then_masked)
+    leave_pending_scope(ps)
     self.pop_scope()
     then_ph = self.pending_handles
     then_pa = self.pending_arrays
@@ -13397,13 +13334,9 @@ pub class Checker {
       if fty = check_else_bind(stmt) {
         self.push_scope()
         bind(stmt.else_bind, fty)
-        else_masked = self.pending_mask_names([stmt.else_bind])
-        elm = loop_exit_mark()
-        eim = inline_exit_mark()
+        eps = enter_pending_scope([stmt.else_bind])
         t2 = check_value_branch(stmt.else_body, has_want, want, void_ok)
-        self.pending_detach(stmt.else_bind)
-        self.pending_unmask_names(else_masked)
-        clean_pending_exits(elm, eim, [stmt.else_bind], else_masked)
+        leave_pending_scope(eps)
         self.pop_scope()
       }
     } else {

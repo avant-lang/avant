@@ -1,0 +1,43 @@
+// Regression tests covering deferred container/tuple coercion, union/nil
+// deferral, alias and nil-coalesce container tagging, deferred tuple sibling
+// overloads, explicit lambda annotations, interleaved container/lambda
+// inference, and chained union fixed-point splits.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Deferred container/tuple coercion, union/nil deferral, alias & ?? tagging.
+  t.test("deferred-container-tuple-union-alias-coalesce", () {
+    p_def6 = "${dir}/deferred_container_tuple_union_alias.av"
+    _ = fs.write(p_def6, "struct Pair(A, B) {\n  pub a: A\n  pub b: B\n}\n\nstruct Point {\n  pub x: Int\n}\n\ntype Pt = Point\n\nfn f_arr(xs: Array(Array(String) | T)): Int {\n  xs.size\n}\n\nfn g_tup(p: (Array(String) | T, Int?)): Int {\n  if n = p.1 { n } else { 0 }\n}\n\nfn f_nil_tup(p: (T?, T)): T {\n  p.0 ?? p.1\n}\n\nfn pair_union(p: (T | U, T, U, Int?)): String {\n  \"\${p.1}:\${p.2}\"\n}\n\nfn g_opt_arr(xs: Array(T?)): Int {\n  xs.size\n}\n\nfn f_empty_arr(xs: Array(Int | Array(String))): Int {\n  xs.size\n}\n\nfn g_empty_hash(xs: Array(Int | Hash(String, Int))): Int {\n  xs.size\n}\n\nfn h_ov(x: Int): Int {\n  x\n}\n\nfn h_ov(m: Hash(String, Int | Array(String))): Int {\n  m.size\n}\n\nfn f_alias(xs: Array(T)): Int {\n  xs.size\n}\n\nfn f_coal_gen(xs: Array(T)): Int {\n  xs.size\n}\n\nfn f_coal_ov(x: Int): Int {\n  x\n}\n\nfn f_coal_ov(xs: Array(String)): Int {\n  xs.size\n}\n\nfn main {\n  a = f_arr([[1, 2], [\"a\"]])\n  b = g_tup(([1, 2], nil))\n  c = f_nil_tup((nil, 42))\n  d = pair_union((1, 2, \"hi\", nil))\n  e = g_opt_arr([Pair { a: \"hi\", b: 42 }, nil])\n  f = f_empty_arr([1, []])\n  g = g_empty_hash([1, [:]])\n  h = h_ov([\"a\": 1, \"b\": []])\n  k = f_alias([Point { x: 1 }, Pt { x: 2 }])\n  x: String? = nil\n  m = f_coal_gen([\"a\", x ?? \"b\"])\n  n = f_coal_ov([\"a\", x ?? \"b\"])\n  puts(\"\${a}:\${b}:\${c}:\${d}:\${e}:\${f}:\${g}:\${h}:\${k}:\${m}:\${n}\")\n}\n")
+    if res = process.output(compiler, ["run", p_def6]) {
+      t.check_eq(res.status, 0, "deferred container/tuple coercion, union/nil deferral, alias & ?? tagging compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:0:42:2:hi:2:2:2:2:2:2:2", "deferred container/tuple/union/alias/coalesce outputs match")
+    } else _ {
+      t.fail("failed to run deferred_container_tuple_union_alias.av")
+    }
+    nil
+  })
+
+  // 2. Deferred tuple sibling overloads, explicit lambda annotations,
+  // interleaved container/lambda inference, and chained union fixed-point.
+  t.test("deferred-tuple-overloads-lambda-annot-interleaved-chained-unions", () {
+    p_def7 = "${dir}/deferred_tuple_lambda_chained_unions.av"
+    _ = fs.write(p_def7, "struct Chain(A, B, C) {\n  pub first: fn(A): B\n  pub mid: (fn(B): C, Int)\n  pub last: fn(C): String\n}\n\nclass Picker {}\n\nfn (p: Picker) pick_fn(x: T | U, f: fn(T): Int, g: fn(U): String): String {\n  _ = x\n  \"\${f(\"abc\")},\${g(7)}\"\n}\n\nfn pair_pick(p: (fn(Int): String, Int), f: fn(Int): Int): String {\n  p.0(f(p.1))\n}\n\nfn pair_pick(p: (fn(Int): Int, String), f: fn(Int): Int): String {\n  \"\${p.0(f(10))}:\${p.1}\"\n}\n\nfn run(f: fn(Int): Int): Int {\n  f(1)\n}\n\nfn run(f: fn(String): String): String {\n  f(\"ok\")\n}\n\nfn run2(x: T, f: fn(Int): Int): Int {\n  _ = x\n  f(2)\n}\n\nfn run2(x: T, f: fn(String): String): String {\n  _ = x\n  f(\"gen\")\n}\n\nfn chain(f: fn(A): B, mid: (fn(B): C, Int), v: A): C {\n  mid.0(f(v))\n}\n\nfn pick(a: T | U, b: U | V, c: V): String {\n  _ = a\n  _ = b\n  \"\${c}\"\n}\n\nfn pick_fn_one(x: T | U, f: fn(T): Int): String {\n  _ = x\n  \"\${f(\"abc\")}\"\n}\n\nfn pick_tup(x: T | U, p: (fn(T): String, Int), u: U): String {\n  _ = x\n  \"\${p.0(9)}:\${p.1}:\${u}\"\n}\n\nfn main {\n  r1 = pair_pick(((x) { x + 5 }, \"abc\"), (y) { y })\n  r2 = run((x: String) { x })\n  r3 = run2(1, (x: String) { x })\n  r4 = chain((x) { x.to_s() }, ((s) { s.size }, 1), 42)\n  ch = Chain {\n    first: (x: Int) { x.to_s() },\n    mid: ((s) { s.size }, 1),\n    last: (n) { n.to_s() }\n  }\n  r5 = ch.last(ch.mid.0(ch.first(123)))\n  ux: Int | String = 1\n  uy: String | Bool = \"s\"\n  r6 = pick(ux, uy, true)\n  uf: String | Int = 5\n  r7a = Picker.new().pick_fn(uf, (s: String) { s.size }, (n) { n.to_s() })\n  r7b = pick_fn_one(uf, (s: String) { s.size })\n  ut: Int | String = 3\n  r8 = pick_tup(ut, ((n) { n.to_s() }, 1), \"hi\")\n  puts(\"\${r1}|\${r2}|\${r3}|\${r4}|\${r5}|\${r6}|\${r7a}|\${r7b}|\${r8}\")\n}\n")
+    if res = process.output(compiler, ["run", p_def7]) {
+      t.check_eq(res.status, 0, "deferred tuple overloads, explicit lambda annotations, interleaved container/lambda, and chained unions compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "15:abc|ok|gen|2|3|true|3,7|3|9:1:hi", "all deferred tuple/lambda/union inference outputs match")
+    } else _ {
+      t.fail("failed to run deferred_tuple_lambda_chained_unions.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

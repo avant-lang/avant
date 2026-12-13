@@ -1,0 +1,226 @@
+// Regression tests covering non-escaping nested local lambdas, stray trailing
+// blocks on bare calls / search verbs / sort_by, speculative probe adopted
+// generic methods and failed instantiation eviction, path normalization across
+// loader/test runner/package manager, and manifest TOML string parsing.
+
+import std.fs
+import std.process
+import std.testing
+
+fn abs_compiler_path(compiler: String): String {
+  if compiler.size > 0 && compiler[0] == 47 {
+    return compiler
+  }
+  if cwd = process.cwd() {
+    return "${cwd}/${compiler}"
+  }
+  compiler
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  abs_compiler = abs_compiler_path(compiler)
+  dir = t.temp_dir()
+
+  // 1. Non-escaping nested local lambdas and stray trailing blocks.
+  t.test("nested-local-lambdas-and-stray-trailing-blocks", () {
+    // 1a. Non-escaping nested local lambdas with an unrelated Channel(fn(): Int)
+    // must read live counter (10, not 0) and allow arr.push(20) without trapping.
+    p_nest_ok = "${dir}/nested_local_lambda_non_escaping.av"
+    _ = fs.write(p_nest_ok, "import std.sync\n\nfn main {\n  ch = sync.Channel(fn(): Int).new(1)\n  _ = ch.send(() {\n    0\n  })\n  counter = 0\n  arr = [1]\n  inner = () {\n    counter\n  }\n  outer = () {\n    inner() * 2\n  }\n  counter = 5\n  arr.push(20)\n  puts(\"\${outer()}:\${arr.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_nest_ok]) {
+      t.check_eq(res.status, 0, "non-escaping nested local lambdas compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10:2", "non-escaping nested local lambdas see live counter and allow arr.push")
+    } else _ {
+      t.fail("failed to run nested_local_lambda_non_escaping.av")
+    }
+
+    // 1b. Genuinely escaping nested lambda (outer sent to Channel capturing
+    // inner which mutates counter) must still be rejected.
+    p_nest_esc = "${dir}/nested_local_lambda_escaping.av"
+    _ = fs.write(p_nest_esc, "import std.sync\n\nfn main {\n  ch = sync.Channel(fn(): Int).new(1)\n  counter = 0\n  inner = () {\n    counter += 1\n    counter\n  }\n  outer = () {\n    inner() * 2\n  }\n  _ = ch.send(outer)\n  puts(counter)\n}\n")
+    if res = process.output(compiler, ["check", p_nest_esc]) {
+      t.check(res.status > 0 && res.status < 128, "escaping nested lambda mutating outer variable is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("counter") || res.stderr.contains("cannot"), "escaping nested lambda diagnostic reports capture error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check nested_local_lambda_escaping.av")
+    }
+
+    // 1c. Stray trailing blocks on bare calls, search verbs, and sort_by must
+    // all be rejected.
+    p_stray_bare = "${dir}/stray_bare_call.av"
+    _ = fs.write(p_stray_bare, "fn foo(x: Int): Int {\n  x + 1\n}\n\nfn main {\n  _ = foo(1) {\n    puts(\"stray\")\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray_bare]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on bare call is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("a block after a call") || res.stderr.contains("does not take a block"), "bare call stray block diagnostic mentions block rejection: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_bare_call.av")
+    }
+
+    p_stray_str = "${dir}/stray_string_index_of.av"
+    _ = fs.write(p_stray_str, "fn main {\n  _ = \"hello\".index_of(\"e\") {\n    puts(\"stray\")\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray_str]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on String.index_of is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("a block after a call") || res.stderr.contains("does not take a block"), "String.index_of stray block diagnostic mentions block rejection: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_string_index_of.av")
+    }
+
+    p_stray_bytes = "${dir}/stray_bytes_index_of.av"
+    _ = fs.write(p_stray_bytes, "fn main {\n  _ = \"hello\".bytes.index_of(101) {\n    puts(\"stray\")\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray_bytes]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on Bytes.index_of is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("a block after a call") || res.stderr.contains("does not take a block"), "Bytes.index_of stray block diagnostic mentions block rejection: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_bytes_index_of.av")
+    }
+
+    p_stray_buf = "${dir}/stray_buf_index_of.av"
+    _ = fs.write(p_stray_buf, "fn main {\n  _ = Buf.new().index_of(\"e\") {\n    puts(\"stray\")\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray_buf]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on Buf.index_of is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("a block after a call") || res.stderr.contains("does not take a block"), "Buf.index_of stray block diagnostic mentions block rejection: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_buf_index_of.av")
+    }
+
+    p_stray_sort = "${dir}/stray_sort_by.av"
+    _ = fs.write(p_stray_sort, "fn main {\n  xs = [3, 1, 2]\n  xs.sort_by((n: Int) { n }) {\n    puts(\"stray\")\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_stray_sort]) {
+      t.check(res.status > 0 && res.status < 128, "stray trailing block on Array.sort_by is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("a block after a call") || res.stderr.contains("does not take a block"), "Array.sort_by stray block diagnostic mentions block rejection: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check stray_sort_by.av")
+    }
+    nil
+  })
+
+  // 2. ProbeState adopted generic methods and failed instantiation eviction.
+  t.test("probe-state-generic-methods-and-failed-inst-eviction", () {
+    // 2a. Speculative probe instantiating Box(Int).new() inside a deferred
+    // tuple lambda must preserve Box(Int).initialize when adopted.
+    p_probe_init = "${dir}/probe_adopted_generic_initialize.av"
+    _ = fs.write(p_probe_init, "class Box(T) {\n  pub x: Int = 0\n\n  fn initialize {\n    self.x = 42\n  }\n}\n\nfn take(p: (T, fn(T): U)): U {\n  p.1(p.0)\n}\n\nfn main {\n  puts(take((1, (n) { Box(Int).new() })).x)\n}\n")
+    if res = process.output(compiler, ["run", p_probe_init]) {
+      t.check_eq(res.status, 0, "adopted generic Box(Int).initialize from speculative probe compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "Box(Int).initialize runs and sets x to 42 instead of leaving 0")
+    } else _ {
+      t.fail("failed to run probe_adopted_generic_initialize.av")
+    }
+
+    // 2b. Failed speculative instantiation of a bad-key generic struct during
+    // overload probing must not poison inst_cache for a later real use.
+    p_badkey_evict = "${dir}/probe_badkey_inst_eviction.av"
+    _ = fs.write(p_badkey_evict, "struct BadMap(T) {\n  pub m: Hash(T, Int)\n}\n\nfn make_bad(x: T): BadMap(T)? {\n  _ = x\n  nil\n}\n\nfn pick(p: (T, fn(Array(T)): U), tag: Int): Int {\n  _ = p\n  tag\n}\n\nfn pick(p: (Int, fn(Int): Int), tag: Int): Int {\n  _ = p\n  tag\n}\n\nfn main {\n  _ = pick((1, (x) {\n    _ = make_bad(x)\n    0\n  }), 7)\n  bad: BadMap(Array(Int))? = nil\n  _ = bad\n}\n")
+    if res = process.output(compiler, ["check", p_badkey_evict]) {
+      t.check(res.status > 0 && res.status < 128, "later real use of bad-key generic struct still fails after speculative probe: ${res.stderr}")
+      t.check(res.stderr.contains("Hash") || res.stderr.contains("key"), "bad-key generic struct diagnostic mentions Hash/key: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check probe_badkey_inst_eviction.av")
+    }
+
+    // 2c. Evicting a failing Parent(Array(Int)) during speculative probing
+    // must keep valid nested Child(Array(Int)) intact for subsequent real use.
+    p_child_intact = "${dir}/probe_valid_child_intact.av"
+    _ = fs.write(p_child_intact, "struct Child(T) {\n  pub v: T\n}\n\nstruct Parent(T) {\n  pub child: Child(T)\n  pub bad: Hash(T, Int)\n}\n\nfn make_parent(x: T): Parent(T)? {\n  _ = x\n  nil\n}\n\nfn pick(p: (T, fn(Array(T)): U), tag: Int): Int {\n  _ = p\n  tag\n}\n\nfn pick(p: (Int, fn(Int): Int), tag: Int): Int {\n  _ = p\n  tag\n}\n\nfn main {\n  a = pick((1, (x) {\n    _ = make_parent(x)\n    0\n  }), 7)\n  c = Child(Array(Int)) { v: [10, 20] }\n  puts(\"\${a}:\${c.v.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_child_intact]) {
+      t.check_eq(res.status, 0, "valid nested Child(Array(Int)) stays intact after Parent(Array(Int)) probe eviction: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7:2", "valid nested Child(Array(Int)) prints 7:2")
+    } else _ {
+      t.fail("failed to run probe_valid_child_intact.av")
+    }
+    nil
+  })
+
+  // 3. Path normalization and manifest TOML parsing.
+  t.test("path-normalization-and-manifest-toml", () {
+    // 3a. Compiling/dumping ./main.av must not produce ..main or double-load
+    // on import cycles.
+    sub_dot = "${dir}/dot_prefix_proj"
+    _ = fs.make_dir(sub_dot)
+    _ = fs.write("${sub_dot}/main.av", "fn main {\n  puts(\"hi\")\n}\n")
+    if res = process.output("sh", ["-c", "cd \"${sub_dot}\" && \"${abs_compiler}\" dump ./main.av"]) {
+      t.check_eq(res.status, 0, "avant dump ./main.av succeeds: ${res.stderr}")
+      t.check(!res.stdout.contains("..main"), "avant dump ./main.av does not produce ..main module prefix")
+    } else _ {
+      t.fail("failed to run avant dump ./main.av")
+    }
+
+    sub_cyc = "${dir}/dot_prefix_cycle"
+    _ = fs.make_dir(sub_cyc)
+    _ = fs.write("${sub_cyc}/main.av", "import helper\n\npub fn root_v: Int {\n  helper.help_v()\n}\n\nfn main {\n  puts(root_v())\n}\n")
+    _ = fs.write("${sub_cyc}/helper.av", "import main\n\npub fn help_v: Int {\n  main.root_v()\n}\n")
+    if res = process.output("sh", ["-c", "cd \"${sub_cyc}\" && \"${abs_compiler}\" check ./main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "avant check ./main.av on import cycle reports error: ${res.stderr}")
+      t.check(res.stderr.contains("cycle"), "avant check ./main.av detects import cycle instead of double-loading: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run avant check ./main.av on cycle")
+    }
+
+    // 3b. avant test --only-exclusive and --skip-exclusive with ./tests/test_a.av
+    // and with [test] dir = "." and exclusive = ["test_a.av"].
+    sub_ex1 = "${dir}/exclusive_tests_subdir"
+    _ = fs.make_dir(sub_ex1)
+    _ = fs.make_dir("${sub_ex1}/tests")
+    _ = fs.write("${sub_ex1}/avant.toml", "[package]\nname = \"excl_sub\"\nversion = \"0.1.0\"\n\n[test]\ndir = \"tests\"\nexclusive = [\"tests/test_a.av\"]\n")
+    _ = fs.write("${sub_ex1}/tests/test_a.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"a\", () {\n    t.check_eq(1, 1, \"ok\")\n    nil\n  })\n  t.finish()\n}\n")
+    _ = fs.write("${sub_ex1}/tests/test_b.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"b\", () {\n    t.check_eq(2, 2, \"ok\")\n    nil\n  })\n  t.finish()\n}\n")
+    if res = process.output("sh", ["-c", "cd \"${sub_ex1}\" && \"${abs_compiler}\" test --only-exclusive ./tests/test_a.av"]) {
+      t.check_eq(res.status, 0, "avant test --only-exclusive ./tests/test_a.av succeeds: ${res.stderr}")
+      t.check(res.stdout.contains("test_a.av"), "--only-exclusive ./tests/test_a.av runs test_a.av: ${res.stdout}")
+    } else _ {
+      t.fail("failed to run avant test --only-exclusive ./tests/test_a.av")
+    }
+    if res = process.output("sh", ["-c", "cd \"${sub_ex1}\" && \"${abs_compiler}\" test --skip-exclusive ./tests/test_a.av ./tests/test_b.av"]) {
+      t.check_eq(res.status, 0, "avant test --skip-exclusive ./tests/test_a.av ./tests/test_b.av succeeds: ${res.stderr}")
+      t.check(!res.stdout.contains("test_a.av") && res.stdout.contains("test_b.av"), "--skip-exclusive skips test_a.av and runs test_b.av: ${res.stdout}")
+    } else _ {
+      t.fail("failed to run avant test --skip-exclusive ./tests/test_a.av ./tests/test_b.av")
+    }
+
+    sub_ex2 = "${dir}/exclusive_tests_dotdir"
+    _ = fs.make_dir(sub_ex2)
+    _ = fs.write("${sub_ex2}/avant.toml", "[package]\nname = \"excl_dot\"\nversion = \"0.1.0\"\n\n[test]\ndir = \".\"\nexclusive = [\"test_a.av\"]\n")
+    _ = fs.write("${sub_ex2}/test_a.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"a\", () {\n    t.check_eq(2, 2, \"ok\")\n    nil\n  })\n  t.finish()\n}\n")
+    _ = fs.write("${sub_ex2}/test_b.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"b\", () {\n    t.check_eq(3, 3, \"ok\")\n    nil\n  })\n  t.finish()\n}\n")
+    if res = process.output("sh", ["-c", "cd \"${sub_ex2}\" && \"${abs_compiler}\" test --only-exclusive ./test_a.av"]) {
+      t.check_eq(res.status, 0, "avant test --only-exclusive with [test] dir=\".\" succeeds: ${res.stderr}")
+      t.check(res.stdout.contains("test_a.av"), "--only-exclusive with dir=\".\" runs test_a.av: ${res.stdout}")
+    } else _ {
+      t.fail("failed to run avant test --only-exclusive with dir=.")
+    }
+    if res = process.output("sh", ["-c", "cd \"${sub_ex2}\" && \"${abs_compiler}\" test --skip-exclusive ./test_a.av ./test_b.av"]) {
+      t.check_eq(res.status, 0, "avant test --skip-exclusive with [test] dir=\".\" succeeds: ${res.stderr}")
+      t.check(!res.stdout.contains("test_a.av") && res.stdout.contains("test_b.av"), "--skip-exclusive with dir=\".\" skips test_a.av and runs test_b.av: ${res.stdout}")
+    } else _ {
+      t.fail("failed to run avant test --skip-exclusive with dir=.")
+    }
+
+    // 3c. avant.toml with trailing garbage after a closing quote must be
+    // rejected, while # comment after a closing quote must be accepted.
+    sub_toml_bad = "${dir}/toml_trailing_garbage"
+    _ = fs.make_dir(sub_toml_bad)
+    _ = fs.write("${sub_toml_bad}/avant.toml", "[package]\nname = \"demo\" garbage\nversion = \"0.1.0\"\n")
+    _ = fs.write("${sub_toml_bad}/main.av", "fn main {\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["check", "${sub_toml_bad}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "avant.toml with trailing garbage after closing quote is rejected: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check toml_trailing_garbage/main.av")
+    }
+
+    sub_toml_ok = "${dir}/toml_trailing_comment"
+    _ = fs.make_dir(sub_toml_ok)
+    _ = fs.write("${sub_toml_ok}/avant.toml", "[package]\nname = \"demo\" # ok\nversion = \"0.1.0\" # also ok\n")
+    _ = fs.write("${sub_toml_ok}/main.av", "fn main {\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["run", "${sub_toml_ok}/main.av"]) {
+      t.check_eq(res.status, 0, "avant.toml with # comment after closing quote is accepted: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok", "toml_trailing_comment prints ok")
+    } else _ {
+      t.fail("failed to run toml_trailing_comment/main.av")
+    }
+    nil
+  })
+
+  t.finish()
+}
