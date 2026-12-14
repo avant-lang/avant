@@ -61,36 +61,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Resolve the target ref once: explicit workflow_dispatch input if given,
-  # else refactor/language when that branch exists on origin, else the
-  # repository's default branch (so scheduled runs stay green between a
-  # release squash-merge and the next refactor/language branch).
-  resolve-ref:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    outputs:
-      ref: ${{ steps.pick.outputs.ref }}
-    steps:
-      - name: Resolve target ref
-        id: pick
-        env:
-          INPUT_REF: ${{ github.event.inputs.ref }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ -n "$INPUT_REF" ]; then
-            target="$INPUT_REF"
-          elif git ls-remote --exit-code --heads "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/heads/refactor/language" >/dev/null 2>&1; then
-            target="refactor/language"
-          else
-            target="${DEFAULT_BRANCH:-master}"
-          fi
-          echo "ref=$target" >> "$GITHUB_OUTPUT"
-          echo "scheduled: resolved target ref=$target"
-
   # One job a part, each on its own runner (the same steps; PART names it).
   fuzz-std:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -106,8 +78,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -166,7 +148,6 @@ jobs:
           if-no-files-found: ignore
 
   fuzz-http:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -182,8 +163,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -242,7 +233,6 @@ jobs:
           if-no-files-found: ignore
 
   fuzz-frontend:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -258,8 +248,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -318,7 +318,6 @@ jobs:
           if-no-files-found: ignore
 
   mutants:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -334,8 +333,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -394,7 +403,6 @@ jobs:
           if-no-files-found: ignore
 
   plants:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -410,8 +418,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -470,7 +488,6 @@ jobs:
           if-no-files-found: ignore
 
   gen:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -486,8 +503,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -546,7 +573,6 @@ jobs:
           if-no-files-found: ignore
 
   chaos:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -562,8 +588,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
@@ -622,7 +658,6 @@ jobs:
           if-no-files-found: ignore
 
   soak:
-    needs: resolve-ref
     runs-on: ubuntu-26.04
     timeout-minutes: 330
     env:
@@ -638,8 +673,18 @@ jobs:
       SOAK_HOURS: ${{ github.event.inputs.soak_hours || '0.5' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-ref.outputs.ref }}
+
+      - name: Checkout target ref
+        env:
+          TARGET_REF: ${{ github.event.inputs.ref || 'refactor/language' }}
+        run: |
+          if [ -d .git ]; then
+            if git fetch --no-tags --depth=1 origin "$TARGET_REF" 2>/dev/null; then
+              git checkout --detach FETCH_HEAD
+            else
+              echo "scheduled: ref $TARGET_REF not found on origin; staying on $(git rev-parse --short HEAD)"
+            fi
+          fi
 
       - name: Prefer non-Azure Ubuntu mirrors, install the toolchain
         run: |
