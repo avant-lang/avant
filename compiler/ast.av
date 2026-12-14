@@ -1076,6 +1076,24 @@ pub fn is_builtin_spawn_call(e: Expr): Bool {
   e.kind == ex_call && e.callee == "spawn" && e.receiver.is_nil() && !e.method_call && !e.indirect && !e.type_call && e.lib_name.size == 0 && e.block.is_some()
 }
 
+// The class's constructor `initialize`, if it has one: either declared inside
+// `cdef.methods` or as an out-of-body `fn (me: C) initialize(...)` in the same
+// module (`prog.functions`). Cross-module external `initialize` methods are
+// ordinary methods, not constructors.
+pub fn class_initialize_of(prog: Program, cdef: ClassDef): Function? {
+  for m in cdef.methods {
+    if m.name == "initialize" && !m.type_method {
+      return m
+    }
+  }
+  for f in prog.functions {
+    if f.name == "initialize" && !f.type_method && f.owner == cdef.name && f.mod_name == cdef.mod_name && (f.owner_mod == cdef.mod_name || f.owner_mod.size == 0) {
+      return f
+    }
+  }
+  nil
+}
+
 pub fn clone_expr(e: Expr): Expr {
   out = Expr.new(e.kind, e.loc)
   out.ident = e.ident

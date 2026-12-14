@@ -1925,3 +1925,16 @@ pub fn (checker_self: Checker) named_instance_methods(owner: String, owner_mod: 
   }
   out
 }
+
+// All non-type-level `initialize` constructors defined in `ty`'s own module.
+// Cross-module `fn (x: mod.T) initialize` methods are ordinary extension methods,
+// not constructors for `T.new(...)`.
+pub fn (checker_self: Checker) class_init_methods(ty: Ty): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for ms in checker_self.instance_methods_of(ty, "initialize") {
+    if ms.node.mod_name == ty.mod_name {
+      out.push(ms)
+    }
+  }
+  out
+}
