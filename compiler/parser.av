@@ -92,13 +92,6 @@ pub class Parser {
   int_suffix: String = ""
   in_quote: Bool = false
   for_id: Int = 0
-  // The end of the range whose body for_advance walks ("" for an array):
-  // its step stops before the increment can overflow.
-  for_last: String = ""
-  for_incl: Bool = false
-  // The step of the range whose body for_advance walks (`by k`; 1
-  // without one).
-  for_by: UInt64 = 1
   // The `defer` statements parsed so far: a `for` whose body holds one
   // has a latch (parse_for).
   defers_seen: Int = 0
@@ -2665,32 +2658,6 @@ pub class Parser {
     e
   }
 
-  pub fn for_inc(loc: Location, name: String): Stmt {
-    for_inc_by(loc, name, 1)
-  }
-
-  pub fn for_inc_by(loc: Location, name: String, by: UInt64): Stmt {
-    for_assign(loc, name, for_binary(loc, tk_plus, for_name_expr(loc, name), for_int_expr(loc, by)))
-  }
-
-  // The step a range's body takes (Parser.for_last and for_by, read
-  // where the body is walked).
-  pub fn range_step_now: RangeStep {
-    rs = RangeStep.new()
-    rs.last = self.for_last
-    rs.incl = self.for_incl
-    rs.by = self.for_by
-    rs
-  }
-
-  pub fn for_step(loc: Location, counter: String, into: Array(Stmt)) {
-    range_step_into(range_step_now(), loc, counter, into)
-  }
-
-  pub fn for_advance(body: Array(Stmt), counter: String, loc: Location): Array(Stmt) {
-    range_advance(range_step_now(), body, counter, loc)
-  }
-
   // `by k` after a range: k an integer literal or a module constant
   // (`by 4`, `by -1`, `by chunk`, `by -m.step`), the stride (the values
   // a, a + k, a + 2k, ... inside the range; a step down gives the same
@@ -2780,13 +2747,20 @@ pub class Parser {
     i < self.tokens.size && self.tokens[i].kind == tk_eq
   }
 
-  pub fn parse_tuple_destructure(into: Array(Stmt)) {
-    loc = self.current().loc
-    parens = match_tok(tk_l_paren)
+  fn parse_tuple_binders(parens: Bool, skip_nl: Bool): Array(Token) {
     names: Array(Token) = []
+    if skip_nl {
+      self.skip_newlines()
+    }
     while true {
       names.push(expect(tk_ident))
+      if skip_nl {
+        self.skip_newlines()
+      }
       if match_tok(tk_comma) {
+        if skip_nl {
+          self.skip_newlines()
+        }
         if parens && self.current().kind == tk_r_paren {
           break
         }
@@ -2797,31 +2771,29 @@ pub class Parser {
     if parens {
       expect(tk_r_paren)
     }
-    expect(tk_eq)
-    self.skip_newlines()
-    rhs = self.parse_else_guard(maybe_trailing_block(self.parse_expr()))
-    self.tuple_n += 1
+    if skip_nl {
+      self.skip_newlines()
+    }
+    names
+  }
+
+  fn check_tuple_binders(loc: Location, names: Array(Token), ctx: String) {
     if names.size < 2 || names.size > 8 {
-      fail(loc, "tuple destructuring requires between 2 and 8 names, got ${names.size}")
+      fail(loc, "${ctx} requires between 2 and 8 names, got ${names.size}")
     }
     for i, tok in names {
       if tok.value != "_" {
         for j in 0..i {
           if names[j].value == tok.value {
-            fail(tok.loc, "duplicate binding ${tok.value} in tuple destructuring")
+            fail(tok.loc, "duplicate binding ${tok.value} in ${ctx}")
             break
           }
         }
       }
     }
-    tmp = "__tup${names.size}_${self.tuple_n}"
-    tmp_st = Stmt.new(st_assign, loc)
-    tmp_st.target = for_name_expr(loc, tmp)
-    tmp_st.value = rhs
-    tmp_st.op = tk_eq
-    tmp_st.synthetic = true
-    tmp_st.tuple_arity = names.size
-    into.push(tmp_st)
+  }
+
+  fn emit_tuple_unpack(into: Array(Stmt), tmp: String, names: Array(Token), for_kind: Int) {
     for i, tok in names {
       if tok.value != "_" {
         fa = Expr.new(ex_field, tok.loc)
@@ -2832,9 +2804,30 @@ pub class Parser {
         dst_st.target = for_name_expr(tok.loc, tok.value)
         dst_st.value = fa
         dst_st.op = tk_eq
+        dst_st.for_kind = for_kind
         into.push(dst_st)
       }
     }
+  }
+
+  pub fn parse_tuple_destructure(into: Array(Stmt)) {
+    loc = self.current().loc
+    parens = match_tok(tk_l_paren)
+    names = parse_tuple_binders(parens, false)
+    expect(tk_eq)
+    self.skip_newlines()
+    rhs = self.parse_else_guard(maybe_trailing_block(self.parse_expr()))
+    self.tuple_n += 1
+    check_tuple_binders(loc, names, "tuple destructuring")
+    tmp = "__tup${names.size}_${self.tuple_n}"
+    tmp_st = Stmt.new(st_assign, loc)
+    tmp_st.target = for_name_expr(loc, tmp)
+    tmp_st.value = rhs
+    tmp_st.op = tk_eq
+    tmp_st.synthetic = true
+    tmp_st.tuple_arity = names.size
+    into.push(tmp_st)
+    emit_tuple_unpack(into, tmp, names, 0)
   }
 
   fn parse_for_body: ForBody {
@@ -2847,23 +2840,6 @@ pub class Parser {
     fb
   }
 
-  fn finish_for_body(s: Stmt, loc: Location, counter: String, fb: ForBody, use_step: Bool) {
-    if fb.latched {
-      s.body.concat(fb.body)
-    } else {
-      s.body.concat(for_advance(fb.body, counter, loc))
-    }
-    n_before = s.body.size
-    if use_step {
-      for_step(loc, counter, s.body)
-    } else {
-      s.body.push(for_inc(loc, counter))
-    }
-    if fb.latched {
-      s.latch = s.body.size - n_before
-    }
-  }
-
   pub fn parse_for: Stmt {
     loc = expect(tk_for).loc
     self.skip_newlines()
@@ -2872,34 +2848,8 @@ pub class Parser {
     pos_name = ""
     if self.current().kind == tk_l_paren {
       self.bump()
-      self.skip_newlines()
-      while true {
-        tuple_binders.push(expect(tk_ident))
-        self.skip_newlines()
-        if match_tok(tk_comma) {
-          self.skip_newlines()
-          if self.current().kind == tk_r_paren {
-            break
-          }
-        } else {
-          break
-        }
-      }
-      expect(tk_r_paren)
-      self.skip_newlines()
-      if tuple_binders.size < 2 || tuple_binders.size > 8 {
-        fail(loc, "for tuple destructuring requires between 2 and 8 names, got ${tuple_binders.size}")
-      }
-      for i, tok in tuple_binders {
-        if tok.value != "_" {
-          for j in 0..i {
-            if tuple_binders[j].value == tok.value {
-              fail(tok.loc, "duplicate binding ${tok.value} in for tuple destructuring")
-              break
-            }
-          }
-        }
-      }
+      tuple_binders = parse_tuple_binders(true, true)
+      check_tuple_binders(loc, tuple_binders, "for tuple destructuring")
       self.tuple_n += 1
       var_tok = Token.new(tk_ident, loc, "__tup${tuple_binders.size}_for_${self.tuple_n}")
     } else {
@@ -2946,43 +2896,14 @@ pub class Parser {
         rb = self.parse_for_by()
         self.skip_newlines()
       }
-      by = rb.by
       fb = parse_for_body()
-      end_name = "__for${id}_end"
-      pending = false
-      if _ = rb.named {
-        pending = true
-      }
-      if rb.down || pending {
-        return range_loop(loc, var_tok.value, first, end_expr, end_name, incl, rb, fb.body, fb.latched)
-      }
-      s = Stmt.new(st_while, loc)
-      s.for_kind = 1
-      s.pre.push(for_assign(loc, var_tok.value, first))
-      end_st = for_assign(loc, end_name, end_expr)
-      end_st.synthetic = true
-      s.pre.push(end_st)
-      op = tk_less
-      self.for_last = end_name
-      self.for_incl = incl
-      if incl {
-        op = tk_less_eq
-      }
-      s.cond = for_binary(loc, op, for_name_expr(loc, var_tok.value), for_name_expr(loc, end_name))
-      self.for_by = by
-      finish_for_body(s, loc, var_tok.value, fb, true)
-      self.for_last = ""
-      self.for_incl = false
-      self.for_by = 1
-      return s
+      return range_loop(loc, var_tok.value, first, end_expr, "__for${id}_end", incl, rb, fb.body, fb.latched)
     }
     if self.current().kind == tk_ident && self.current().value == "by" {
       fail(self.current().loc, "for ... by takes a range (for i in a..b by 2); to visit every k-th element, walk the positions: for i in 0..xs.size by k")
       self.bump()
     }
     fb2 = parse_for_body()
-    self.for_last = ""
-    self.for_incl = false
     xs_name = "__for${id}_xs"
     idx_name = "__for${id}_i"
     if pos_name.size > 0 {
@@ -3009,18 +2930,8 @@ pub class Parser {
     elem_set.synthetic = tuple_binders.size > 0
     elem_set.tuple_arity = tuple_binders.size
     s2.body.push(elem_set)
-    for ti, ttok in tuple_binders {
-      if ttok.value != "_" {
-        fa = Expr.new(ex_field, ttok.loc)
-        fa.object = for_name_expr(ttok.loc, var_tok.value)
-        fa.ident = "_${ti}"
-        fa.bare_name = ttok.loc
-        tset = for_assign(ttok.loc, ttok.value, fa)
-        tset.for_kind = 4
-        s2.body.push(tset)
-      }
-    }
-    finish_for_body(s2, loc, idx_name, fb2, pos_name.size > 0)
+    emit_tuple_unpack(s2.body, var_tok.value, tuple_binders, 4)
+    append_for_body(s2, RangeStep.new(), fb2.body, idx_name, loc, fb2.latched, pos_name.size > 0)
     s2
   }
 
@@ -5229,16 +5140,26 @@ pub fn range_build(s: Stmt, loc: Location, var: String, end_name: String, incl: 
   range_body(s, rs, raw_body, var, loc, latched)
 }
 
-pub fn range_body(s: Stmt, rs: RangeStep, raw_body: Array(Stmt), var: String, loc: Location, latched: Bool) {
+pub fn append_for_body(s: Stmt, rs: RangeStep, raw_body: Array(Stmt), var: String, loc: Location, latched: Bool, use_step: Bool) {
   if latched {
-    s.body = raw_body
-    n = s.body.size
-    range_step_into(rs, loc, var, s.body)
-    s.latch = s.body.size - n
-    return
+    s.body.concat(raw_body)
+  } else {
+    s.body.concat(range_advance(rs, raw_body, var, loc))
   }
-  s.body = range_advance(rs, raw_body, var, loc)
-  range_step_into(rs, loc, var, s.body)
+  n = s.body.size
+  if use_step {
+    range_step_into(rs, loc, var, s.body)
+  } else {
+    s.body.push(range_assign(loc, var, range_binary(loc, tk_plus, range_name(loc, var), range_int(loc, 1))))
+  }
+  if latched {
+    s.latch = s.body.size - n
+  }
+}
+
+pub fn range_body(s: Stmt, rs: RangeStep, raw_body: Array(Stmt), var: String, loc: Location, latched: Bool) {
+  s.body = []
+  append_for_body(s, rs, raw_body, var, loc, latched, true)
 }
 
 // The refusal of a block in pipes (`{ |x| ... }`, `{ || ... }`).
