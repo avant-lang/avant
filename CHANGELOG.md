@@ -1,5 +1,17 @@
 # Avant Language changelog
 
+## 0.74.0 - 2026-12-14
+
+### Fixed
+
+* Concurrency, immutability, and type-system soundness (`compiler/ast.av`, `compiler/checker.av`, `compiler/checker/`, `compiler/resolve.av`, `compiler/parser.av`): closed isolation bypasses across `spawn`, `Mutex.with`, `const class`, handle classes, and startup `const` declarations; replaced string-based location identity keys with AST node identity and packed integer defer scope keys (eliminating comptime/macro collisions); fixed same-module out-of-body `fn (me: T) initialize(...)` constructors and prevented cross-module `initialize` methods from hijacking `T.new(...)`; and hardened deferred container/tuple/lambda inference, transactional speculative overload rollback (`ProbeState`), recursive union cycle guards, cross-module generic bound and `Hash` key replay, owner-module visibility for `equals`/`hash`/`to_s`/type methods, and late opt-in visibility propagation.
+* MIR lowering, CLI, tooling, and standard library (`compiler/mir/`, `compiler/loader.av`, `compiler/pkg.av`, `compiler/test_cmd.av`, `lib/std/sync.av`, `lib/std/testing.av`, `.github/workflows/scheduled.yml`): guarded builtin MIR dispatch (`e.resolved.size == 0`) against user-defined symbol shadowing and closed leaving-control-flow lowering edge cases; normalized relative `./` path joins across the loader, package manager, and test runner; fixed nilable `std.sync.Callback(T?)` handling and `std.testing` subprocess environment isolation; updated checked-verdicts MIR dump tests; and added a default-branch fallback to the scheduled CI workflow when `refactor/language` is absent.
+
+### Changed
+
+* Compiler simplification and organization (`compiler/checker.av`, `compiler/checker/`, `compiler/parser.av`, `compiler/mir/lower_block.av`, `compiler/ast.av`): removed ~1,300 net lines of duplicated compiler code by unifying pending-spawn branch and inline-block scope tracking, deferred argument fixed-point inference, method-lookup helpers, `initialize` store-checker walkers (`InitStoreCtx`), multi-hop type-alias unwrapping (`walk_alias_chain`), parser postfix/`.new`/for-loop/tuple/range helpers, and MIR value-block tail lowering (`lower_value_tail`), verified across 256 test suites (31,021 tests) with byte-identical bootstrap fixed point and clean ASan/UBSan/TSan and GC verify/stress runs.
+* The compiler is built from v0.73.0.
+
 ## 0.73.0 - 2026-12-09
 
 ### Security
