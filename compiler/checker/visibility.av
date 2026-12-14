@@ -453,42 +453,31 @@ pub fn (checker_self: Checker) unknown_type_text(name: String): String {
   "unknown type ${name}"
 }
 
-// The type a type alias names where the alias is used as a value
-// (`type Rx = regex.Regex`, then `Rx.compile(...)`, `Rx { ... }` or, for
-// an alias of a class, `Rx.new(...)`): its target when that is a named
-// type, through an alias of an alias; nil when name is a local, not an
-// alias this module sees, or an alias of a union or a function type.
-pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): TypeName? {
-  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
-    return nil
+class AliasWalkResult {
+  pub al: AliasDef? = nil
+  pub is_non_value: Bool = false
+  pub entry_mod: String = ""
+  pub entry_name: String = ""
+}
+
+fn (checker_self: Checker) alias_unqual_blocked(name: String): Bool {
+  if checker_self.current_module.size == 0 {
+    return false
   }
-  if checker_self.current_module.size > 0 {
-    if checker_self.resolver.template_in(checker_self.current_module, name) {
-      return nil
-    }
-    if _ = checker_self.resolver.get_named_in(checker_self.current_module, name) {
-      return nil
-    }
-    if checker_self.clash_unqualified(name, checker_self.current_module) {
-      return nil
-    }
+  if checker_self.resolver.template_in(checker_self.current_module, name) {
+    return true
   }
-  first = TypeName.new(loc, name)
-  saved0 = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = checker_self.current_module
-  any = checker_self.resolver.find_alias(first)
-  checker_self.resolver.scope_mod = saved0
-  if any.is_nil() {
-    return nil
+  if _ = checker_self.resolver.get_named_in(checker_self.current_module, name) {
+    return true
   }
-  if checker_self.root_is_value(name) {
-    return nil
-  }
+  checker_self.clash_unqualified(name, checker_self.current_module)
+}
+
+fn (checker_self: Checker) walk_alias_chain(qual_in: String, name: String, loc: Location, check_root_val: Bool, check_clash: Bool): AliasWalkResult {
+  res = AliasWalkResult.new()
   cur = name
-  qual = ""
+  qual = qual_in
   lookup_mod = checker_self.current_module
-  entry_mod = ""
-  entry_name = ""
   depth = 0
   while depth < 16 {
     tn = TypeName.new(loc, cur)
@@ -499,86 +488,23 @@ pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): 
     checker_self.resolver.scope_mod = saved
     if al = got {
       if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
-        return nil
+        return res
       }
-      if entry_mod.size == 0 && al.mod_name.size > 0 && checker_self.qualifier_ok(al.mod_name, checker_self.current_module) {
-        entry_mod = al.mod_name
-        entry_name = cur
+      if depth == 0 && check_root_val && checker_self.root_is_value(name) {
+        return res
       }
-      t = al.target
-      if t.fn_type || t.members.size > 0 || t.nilable {
-        return nil
-      }
-      if t.args.size == 0 {
-        cur = t.name
-        qual = t.mod_name
-        more: AliasDef? = nil
-        if t.mod_name.size > 0 || (!checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) && !checker_self.clash_unqualified(t.name, al.mod_name)) {
-          saved_next = checker_self.resolver.scope_mod
-          checker_self.resolver.scope_mod = al.mod_name
-          more = checker_self.resolver.find_alias(t)
-          checker_self.resolver.scope_mod = saved_next
-        }
-        if _ = more {
-          lookup_mod = al.mod_name
-          depth += 1
-          continue
-        }
-      }
-      out = clone_type_name(t)
-      saved_pin = checker_self.resolver.scope_mod
-      checker_self.resolver.scope_mod = al.mod_name
-      checker_self.resolver.pin_type_name(out)
-      checker_self.resolver.scope_mod = saved_pin
-      if out.args.size == 0 && out.mod_name.size > 0 && entry_mod.size > 0 && !(checker_self.qualifier_ok(out.mod_name, checker_self.current_module) && checker_self.type_is_visible(out.name, checker_self.current_module, out.mod_name)) {
-        // The alias re-exports a type from a module the caller did not
-        // import directly or a private type of its declaring module:
-        // keep the entry alias qualified by its own module so
-        // lookup_named_type / lookup_module_type / type_call_target
-        // resolve it via alias_value_target_in.
-        re = TypeName.new(loc, entry_name)
-        re.mod_name = entry_mod
-        re.pinned = true
-        return re
-      }
-      out.pinned = true
-      return out
-    }
-    return nil
-  }
-  nil
-}
-
-// The resolved target type of a module-qualified type alias (`m.Alias`)
-// used in a value/constructor/struct/enum position. Verifies visibility
-// of `mod_name.name` from the current module and follows alias chains
-// within each alias's declaring module.
-pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: String, loc: Location): Ty? {
-  if mod_name.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
-    return nil
-  }
-  cur = name
-  qual = mod_name
-  lookup_mod = checker_self.current_module
-  depth = 0
-  while depth < 16 {
-    q = TypeName.new(loc, cur)
-    q.mod_name = qual
-    saved = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = lookup_mod
-    got = checker_self.resolver.find_alias(q)
-    checker_self.resolver.scope_mod = saved
-    if al = got {
-      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
-        return nil
+      if res.entry_mod.size == 0 && al.mod_name.size > 0 && checker_self.qualifier_ok(al.mod_name, checker_self.current_module) {
+        res.entry_mod = al.mod_name
+        res.entry_name = cur
       }
       t = al.target
       if t.fn_type || t.members.size > 0 || t.nilable {
-        return nil
+        res.is_non_value = true
+        return res
       }
       if t.args.size == 0 {
         more: AliasDef? = nil
-        if t.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) {
+        if t.mod_name.size > 0 || (!checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) && (!check_clash || !checker_self.clash_unqualified(t.name, al.mod_name))) {
           saved_next = checker_self.resolver.scope_mod
           checker_self.resolver.scope_mod = al.mod_name
           more = checker_self.resolver.find_alias(t)
@@ -591,50 +517,105 @@ pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: Str
           depth += 1
           continue
         }
-        if t.mod_name.size > 0 {
-          if !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
-            return nil
-          }
-          if ty = checker_self.resolver.get_named_in(t.mod_name, t.name) {
-            return ty
-          }
+      }
+      res.al = al
+      return res
+    }
+    return res
+  }
+  res
+}
+
+fn (checker_self: Checker) finish_alias_value_name(w: AliasWalkResult, loc: Location): TypeName? {
+  if al = w.al {
+    out = clone_type_name(al.target)
+    saved_pin = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = al.mod_name
+    checker_self.resolver.pin_type_name(out)
+    checker_self.resolver.scope_mod = saved_pin
+    if out.args.size == 0 && out.mod_name.size > 0 && w.entry_mod.size > 0 && !(checker_self.qualifier_ok(out.mod_name, checker_self.current_module) && checker_self.type_is_visible(out.name, checker_self.current_module, out.mod_name)) {
+      // The alias re-exports a type from a module the caller did not
+      // import directly or a private type of its declaring module:
+      // keep the entry alias qualified by its own module so
+      // lookup_named_type / lookup_module_type / type_call_target
+      // resolve it via alias_value_target_in.
+      re = TypeName.new(loc, w.entry_name)
+      re.mod_name = w.entry_mod
+      re.pinned = true
+      return re
+    }
+    out.pinned = true
+    return out
+  }
+  nil
+}
+
+// The type a type alias names where the alias is used as a value
+// (`type Rx = regex.Regex`, then `Rx.compile(...)`, `Rx { ... }` or, for
+// an alias of a class, `Rx.new(...)`): its target when that is a named
+// type, through an alias of an alias; nil when name is a local, not an
+// alias this module sees, or an alias of a union or a function type.
+pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): TypeName? {
+  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) || checker_self.alias_unqual_blocked(name) {
+    return nil
+  }
+  checker_self.finish_alias_value_name(checker_self.walk_alias_chain("", name, loc, true, true), loc)
+}
+
+// The resolved target type of a module-qualified type alias (`m.Alias`)
+// used in a value/constructor/struct/enum position. Verifies visibility
+// of `mod_name.name` from the current module and follows alias chains
+// within each alias's declaring module.
+pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: String, loc: Location): Ty? {
+  if mod_name.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+    return nil
+  }
+  w = checker_self.walk_alias_chain(mod_name, name, loc, false, false)
+  if al = w.al {
+    t = al.target
+    if t.args.size == 0 {
+      if t.mod_name.size > 0 {
+        if !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
           return nil
         }
-        if ty = checker_self.resolver.get_named_in(al.mod_name, t.name) {
+        if ty = checker_self.resolver.get_named_in(t.mod_name, t.name) {
           return ty
         }
-        owner = checker_self.visible_type_mod(t.name, al.mod_name, "")
-        if owner.size > 0 {
-          if ty = checker_self.resolver.get_named_in(owner, t.name) {
-            return ty
-          }
+        return nil
+      }
+      if ty = checker_self.resolver.get_named_in(al.mod_name, t.name) {
+        return ty
+      }
+      owner = checker_self.visible_type_mod(t.name, al.mod_name, "")
+      if owner.size > 0 {
+        if ty = checker_self.resolver.get_named_in(owner, t.name) {
+          return ty
         }
-        if t.name == "Int" || t.name == "Int8" || t.name == "Int16" || t.name == "Int32" || t.name == "Int64" || t.name == "UInt8" || t.name == "UInt16" || t.name == "UInt32" || t.name == "UInt64" || t.name == "Float32" || t.name == "Float64" || t.name == "Bool" || t.name == "String" || t.name == "Bytes" || t.name == "Buf" || t.name == "Hasher" {
-          saved_b = checker_self.resolver.scope_mod
-          checker_self.resolver.scope_mod = al.mod_name
-          resolved_b = checker_self.resolver.resolve(t)
-          checker_self.resolver.scope_mod = saved_b
-          checker_self.pull_resolve()
-          if !checker_self.has_err() {
-            return resolved_b
-          }
+      }
+      if t.name == "Int" || t.name == "Int8" || t.name == "Int16" || t.name == "Int32" || t.name == "Int64" || t.name == "UInt8" || t.name == "UInt16" || t.name == "UInt32" || t.name == "UInt64" || t.name == "Float32" || t.name == "Float64" || t.name == "Bool" || t.name == "String" || t.name == "Bytes" || t.name == "Buf" || t.name == "Hasher" {
+        saved_b = checker_self.resolver.scope_mod
+        checker_self.resolver.scope_mod = al.mod_name
+        resolved_b = checker_self.resolver.resolve(t)
+        checker_self.resolver.scope_mod = saved_b
+        checker_self.pull_resolve()
+        if !checker_self.has_err() {
+          return resolved_b
         }
-        return nil
       }
-      if t.mod_name.size > 0 && !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
-        return nil
-      }
-      saved_r = checker_self.resolver.scope_mod
-      checker_self.resolver.scope_mod = al.mod_name
-      resolved = checker_self.resolver.resolve(t)
-      checker_self.resolver.scope_mod = saved_r
-      checker_self.pull_resolve()
-      if checker_self.has_err() {
-        return nil
-      }
-      return resolved
+      return nil
     }
-    return nil
+    if t.mod_name.size > 0 && !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
+      return nil
+    }
+    saved_r = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = al.mod_name
+    resolved = checker_self.resolver.resolve(t)
+    checker_self.resolver.scope_mod = saved_r
+    checker_self.pull_resolve()
+    if checker_self.has_err() {
+      return nil
+    }
+    return resolved
   }
   nil
 }
@@ -646,64 +627,7 @@ pub fn (checker_self: Checker) alias_value_target_name_in(mod: String, name: Str
   if mod.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
     return nil
   }
-  cur = name
-  qual = mod
-  lookup_mod = checker_self.current_module
-  entry_mod = ""
-  entry_name = ""
-  depth = 0
-  while depth < 16 {
-    tn = TypeName.new(loc, cur)
-    tn.mod_name = qual
-    saved = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = lookup_mod
-    got = checker_self.resolver.find_alias(tn)
-    checker_self.resolver.scope_mod = saved
-    if al = got {
-      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
-        return nil
-      }
-      if entry_mod.size == 0 && al.mod_name.size > 0 && checker_self.qualifier_ok(al.mod_name, checker_self.current_module) {
-        entry_mod = al.mod_name
-        entry_name = cur
-      }
-      t = al.target
-      if t.fn_type || t.members.size > 0 || t.nilable {
-        return nil
-      }
-      if t.args.size == 0 {
-        more: AliasDef? = nil
-        if t.mod_name.size > 0 || (!checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) && !checker_self.clash_unqualified(t.name, al.mod_name)) {
-          saved_next = checker_self.resolver.scope_mod
-          checker_self.resolver.scope_mod = al.mod_name
-          more = checker_self.resolver.find_alias(t)
-          checker_self.resolver.scope_mod = saved_next
-        }
-        if _ = more {
-          cur = t.name
-          qual = t.mod_name
-          lookup_mod = al.mod_name
-          depth += 1
-          continue
-        }
-      }
-      out = clone_type_name(t)
-      saved_pin = checker_self.resolver.scope_mod
-      checker_self.resolver.scope_mod = al.mod_name
-      checker_self.resolver.pin_type_name(out)
-      checker_self.resolver.scope_mod = saved_pin
-      if out.args.size == 0 && out.mod_name.size > 0 && entry_mod.size > 0 && !(checker_self.qualifier_ok(out.mod_name, checker_self.current_module) && checker_self.type_is_visible(out.name, checker_self.current_module, out.mod_name)) {
-        re = TypeName.new(loc, entry_name)
-        re.mod_name = entry_mod
-        re.pinned = true
-        return re
-      }
-      out.pinned = true
-      return out
-    }
-    return nil
-  }
-  nil
+  checker_self.finish_alias_value_name(checker_self.walk_alias_chain(mod, name, loc, false, true), loc)
 }
 
 // Why a module-qualified type alias (`m.Alias`) used as a value names
@@ -712,43 +636,8 @@ pub fn (checker_self: Checker) alias_not_value_text_in(mod: String, name: String
   if mod.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
     return ""
   }
-  cur = name
-  qual = mod
-  lookup_mod = checker_self.current_module
-  depth = 0
-  while depth < 16 {
-    tn = TypeName.new(loc, cur)
-    tn.mod_name = qual
-    saved = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = lookup_mod
-    got = checker_self.resolver.find_alias(tn)
-    checker_self.resolver.scope_mod = saved
-    if al = got {
-      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
-        return ""
-      }
-      t = al.target
-      if t.members.size > 0 || t.fn_type || t.nilable {
-        return "${mod}.${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
-      }
-      if t.args.size == 0 {
-        more: AliasDef? = nil
-        if t.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) {
-          saved_next = checker_self.resolver.scope_mod
-          checker_self.resolver.scope_mod = al.mod_name
-          more = checker_self.resolver.find_alias(t)
-          checker_self.resolver.scope_mod = saved_next
-        }
-        if _ = more {
-          cur = t.name
-          qual = t.mod_name
-          lookup_mod = al.mod_name
-          depth += 1
-          continue
-        }
-      }
-    }
-    return ""
+  if checker_self.walk_alias_chain(mod, name, loc, false, false).is_non_value {
+    return "${mod}.${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
   }
   ""
 }
@@ -756,60 +645,11 @@ pub fn (checker_self: Checker) alias_not_value_text_in(mod: String, name: String
 // Why a type alias used as a value names no one type to build (an alias
 // of a union or a function type), or "" (not such an alias, or a local).
 pub fn (checker_self: Checker) alias_not_value_text(name: String, loc: Location): String {
-  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) || checker_self.alias_unqual_blocked(name) {
     return ""
   }
-  if checker_self.current_module.size > 0 {
-    if checker_self.resolver.template_in(checker_self.current_module, name) {
-      return ""
-    }
-    if _ = checker_self.resolver.get_named_in(checker_self.current_module, name) {
-      return ""
-    }
-    if checker_self.clash_unqualified(name, checker_self.current_module) {
-      return ""
-    }
-  }
-  cur = name
-  qual = ""
-  lookup_mod = checker_self.current_module
-  depth = 0
-  while depth < 16 {
-    tn = TypeName.new(loc, cur)
-    tn.mod_name = qual
-    saved = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = lookup_mod
-    got = checker_self.resolver.find_alias(tn)
-    checker_self.resolver.scope_mod = saved
-    if al = got {
-      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
-        return ""
-      }
-      if depth == 0 && checker_self.root_is_value(name) {
-        return ""
-      }
-      t = al.target
-      if t.members.size > 0 || t.fn_type || t.nilable {
-        return "${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
-      }
-      if t.args.size == 0 {
-        more: AliasDef? = nil
-        if t.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) {
-          saved_next = checker_self.resolver.scope_mod
-          checker_self.resolver.scope_mod = al.mod_name
-          more = checker_self.resolver.find_alias(t)
-          checker_self.resolver.scope_mod = saved_next
-        }
-        if _ = more {
-          cur = t.name
-          qual = t.mod_name
-          lookup_mod = al.mod_name
-          depth += 1
-          continue
-        }
-      }
-    }
-    return ""
+  if checker_self.walk_alias_chain("", name, loc, true, false).is_non_value {
+    return "${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
   }
   ""
 }
