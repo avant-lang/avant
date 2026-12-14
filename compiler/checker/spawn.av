@@ -344,45 +344,54 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     }
     sname = fn_self_name(fnn)
     esc = InitEscape.new(in_init.size > 0, sname)
-    checker_self.const_class_stores(fnn.body, in_init, sname, owner_const, rw, esc)
+    sctx = InitStoreCtx.new(store_kind_const_class)
+    sctx.owner_ty = owner_const
+    sctx.rw = rw
+    checker_self.walk_init_stores(fnn.body, in_init, sname, sctx, esc)
     if checker_self.has_err() {
       return
     }
   }
-  no_esc = InitEscape.new(false, "")
-  for cdef in checker_self.program.classes {
-    for fl in cdef.fields {
-      if d = fl.default {
-        checker_self.const_class_stores_expr(d, "", "", nil, rw, no_esc)
-        if checker_self.has_err() {
-          return
-        }
-      }
-    }
-  }
-  for sdef in checker_self.program.structs {
-    for fl in sdef.fields {
-      if d = fl.default {
-        checker_self.const_class_stores_expr(d, "", "", nil, rw, no_esc)
-        if checker_self.has_err() {
-          return
-        }
-      }
-    }
+  dctx = InitStoreCtx.new(store_kind_const_class)
+  dctx.rw = rw
+  checker_self.walk_init_stores_defaults(dctx)
+}
+
+pub const store_kind_const_class = 0
+pub const store_kind_handle = 1
+pub const store_kind_startup_const = 2
+
+pub class InitStoreCtx {
+  pub kind: Int = 0
+  pub owner_ty: Ty? = nil
+  pub rw: ReceiverWrites? = nil
+  pub cls: Array(Ty) = []
+  pub owners: Array(ConstDef) = []
+
+  pub fn initialize(self.kind) {
   }
 }
 
 // Walks an ex_field / inline-array ex_index chain (e.g. `cfg.pos.x`,
-// `cfg.a[0]`, or an implicit field `c.n` inside a const class method)
-// and returns the first ancestor expression whose type is a const class,
-// or nil. If the root is an implicit field of `owner_const`, returns `cur`.
-fn const_class_owner(e: Expr, owner_const: Ty?): Expr? {
+// `cfg.a[0]`, or an implicit field `c.n` inside a class method) and
+// returns the first ancestor expression whose type matches the store
+// context (`const class` or a class in `ctx.cls`), or nil.
+fn store_chain_owner(e: Expr, ctx: InitStoreCtx): Expr? {
   cur = e
   while true {
     if cur.kind == ex_field {
       if obj = cur.object, ot = obj.ty {
-        if ot.is_class() && ot.is_const {
-          return obj
+        if ot.is_class() {
+          if ctx.kind == store_kind_const_class && ot.is_const {
+            return obj
+          }
+          if ctx.kind == store_kind_startup_const {
+            for c in ctx.cls {
+              if ot.name == c.name && ot.mod_name == c.mod_name {
+                return obj
+              }
+            }
+          }
         }
         if !ot.is_ptr() {
           cur = obj
@@ -399,13 +408,27 @@ fn const_class_owner(e: Expr, owner_const: Ty?): Expr? {
       return nil
     }
     if cur.kind == ex_name && cur.implicit_field {
-      if _ = owner_const {
-        return cur
+      if ctx.kind == store_kind_const_class {
+        if _ = ctx.owner_ty {
+          return cur
+        }
+      } else if ctx.kind == store_kind_startup_const {
+        if ot = ctx.owner_ty, ot.is_class() {
+          for c in ctx.cls {
+            if ot.name == c.name && ot.mod_name == c.mod_name {
+              return cur
+            }
+          }
+        }
       }
     }
     break
   }
   nil
+}
+
+fn is_field_or_carray_target(t: Expr): Bool {
+  t.kind == ex_field || (t.kind == ex_name && t.implicit_field) || (t.kind == ex_index && (if l = t.left, lt = l.ty { lt.is_carray() } else { false }))
 }
 
 // Tracks whether the receiver (`self` or a custom receiver name) has escaped
@@ -539,7 +562,171 @@ pub fn init_expr_mentions_self(e: Expr, self_name: String): Bool {
   false
 }
 
-pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: String, self_name: String, owner_const: Ty?, rw: ReceiverWrites, esc: InitEscape) {
+fn (checker_self: Checker) check_init_assign(t: Expr, in_init: String, self_name: String, ctx: InitStoreCtx, esc: InitEscape) {
+  if ctx.kind == store_kind_handle {
+    ot_opt: Ty? = nil
+    self_match = false
+    if t.kind == ex_field {
+      if obj = t.object {
+        ot_opt = obj.ty
+        self_match = obj.kind == ex_name && obj.ident == self_name
+      }
+    } else if t.kind == ex_name && t.implicit_field {
+      ot_opt = ctx.owner_ty
+      self_match = true
+    } else {
+      return
+    }
+    if ot = ot_opt, ot.is_class() {
+      for i, ht in checker_self.handle_tys {
+        if ot.name == ht.name && ot.mod_name == ht.mod_name {
+          is_self_init_target = self_match && in_init == "${ht.mod_name}.${ht.name}"
+          if !is_self_init_target || esc.escaped {
+            at = checker_self.handle_at[i]
+            if is_self_init_target && esc.escaped {
+              checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize or after ${self_name} escapes initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields before ${self_name} escapes initialize, or keep the changing value in one of its Mutexes")
+            } else {
+              checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields in initialize, or keep the changing value in one of its Mutexes")
+            }
+            return
+          }
+        }
+      }
+    }
+    return
+  }
+  if !is_field_or_carray_target(t) {
+    return
+  }
+  if obj = store_chain_owner(t, ctx) {
+    ot_opt = if obj.kind == ex_name && obj.implicit_field { ctx.owner_ty } else { obj.ty }
+    if ot = ot_opt {
+      self_store = obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
+      fname = if t.kind == ex_field || t.kind == ex_name { t.ident } else { "element" }
+      if ctx.kind == store_kind_const_class {
+        is_self_init_target = self_store && in_init == "${ot.mod_name}.${ot.name}"
+        if !is_self_init_target || esc.escaped {
+          if is_self_init_target && esc.escaped {
+            checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()} after ${self_name} escapes initialize: a const class sets its fields only before ${self_name} escapes initialize")
+          } else {
+            checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+          }
+          return
+        }
+      } else if ot.is_class() {
+        for i, c in ctx.cls {
+          if ot.name == c.name && ot.mod_name == c.mod_name {
+            is_self_init_target = self_store && in_init == "${c.mod_name}.${c.name}"
+            if !is_self_init_target || esc.escaped {
+              checker_self.clear_poison()
+              if is_self_init_target && esc.escaped {
+                checker_self.fail(ctx.owners[i].loc, "the constant ${ctx.owners[i].name} never changes, so it cannot hold a ${c.show()}: its field ${fname} is assigned at ${t.loc.show()} after ${self_name} escapes initialize; set the field before ${self_name} escapes initialize, or build the value from a struct")
+              } else {
+                checker_self.fail(ctx.owners[i].loc, "the constant ${ctx.owners[i].name} never changes, so it cannot hold a ${c.show()}: its field ${fname} is assigned at ${t.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
+              }
+              return
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn (checker_self: Checker) check_init_direct_call(loc: Location, rec: Expr, ctx: InitStoreCtx) {
+  if ot = rec.ty, ot.is_class() {
+    if ctx.kind == store_kind_const_class {
+      if ot.is_const {
+        checker_self.fail(loc, "cannot call initialize directly on const class ${ot.show()}: a const class sets its fields only when constructed via new")
+      }
+      return
+    }
+    if ctx.kind == store_kind_handle {
+      for i, ht in checker_self.handle_tys {
+        if ot.name == ht.name && ot.mod_name == ht.mod_name {
+          at = checker_self.handle_at[i]
+          checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.initialize is called directly at ${loc.line()}:${loc.column()}; construct a new instance instead")
+          return
+        }
+      }
+      return
+    }
+    for i, c in ctx.cls {
+      if ot.name == c.name && ot.mod_name == c.mod_name {
+        checker_self.clear_poison()
+        checker_self.fail(ctx.owners[i].loc, "the constant ${ctx.owners[i].name} never changes, so it cannot hold a ${c.show()}: initialize is called directly at ${loc.show()}; construct a new instance instead")
+        return
+      }
+    }
+  }
+}
+
+fn (checker_self: Checker) check_init_mut_method(loc: Location, rec: Expr, resolved: String, mname: String, in_init: String, self_name: String, ctx: InitStoreCtx, esc: InitEscape) {
+  if ctx.kind == store_kind_handle || !is_field_or_carray_target(rec) {
+    return
+  }
+  if rw = ctx.rw, rt = rec.ty, rt.is_struct() && rw.writes(resolved) {
+    if obj = store_chain_owner(rec, ctx) {
+      ot_opt = if obj.kind == ex_name && obj.implicit_field { ctx.owner_ty } else { obj.ty }
+      if ot = ot_opt {
+        self_store = obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
+        rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
+        if ctx.kind == store_kind_const_class {
+          is_self_init_target = self_store && in_init == "${ot.mod_name}.${ot.name}"
+          if !is_self_init_target || esc.escaped {
+            if is_self_init_target && esc.escaped {
+              checker_self.fail(loc, "cannot call mutating method ${mname} on field ${rname} of const class ${ot.show()} after ${self_name} escapes initialize: a const class sets its fields only before ${self_name} escapes initialize")
+            } else {
+              checker_self.fail(loc, "cannot call mutating method ${mname} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
+            }
+            return
+          }
+        } else if ot.is_class() {
+          for i, c in ctx.cls {
+            if ot.name == c.name && ot.mod_name == c.mod_name {
+              is_self_init_target = self_store && in_init == "${c.mod_name}.${c.name}"
+              if !is_self_init_target || esc.escaped {
+                checker_self.clear_poison()
+                if is_self_init_target && esc.escaped {
+                  checker_self.fail(ctx.owners[i].loc, "the constant ${ctx.owners[i].name} never changes, so it cannot hold a ${c.show()}: mutating method ${mname} is called on field ${rname} at ${loc.show()} after ${self_name} escapes initialize; set the field before ${self_name} escapes initialize, or build the value from a struct")
+                } else {
+                  checker_self.fail(ctx.owners[i].loc, "the constant ${ctx.owners[i].name} never changes, so it cannot hold a ${c.show()}: mutating method ${mname} is called on field ${rname} at ${loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
+                }
+                return
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn (checker_self: Checker) walk_init_stores_defaults(ctx: InitStoreCtx) {
+  no_esc = InitEscape.new(false, "")
+  for cdef in checker_self.program.classes {
+    for fl in cdef.fields {
+      if d = fl.default {
+        checker_self.walk_init_stores_expr(d, "", "", ctx, no_esc)
+        if checker_self.has_err() {
+          return
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fl in sdef.fields {
+      if d = fl.default {
+        checker_self.walk_init_stores_expr(d, "", "", ctx, no_esc)
+        if checker_self.has_err() {
+          return
+        }
+      }
+    }
+  }
+}
+
+pub fn (checker_self: Checker) walk_init_stores(body: Array(Stmt), in_init: String, self_name: String, ctx: InitStoreCtx, esc: InitEscape) {
   defer_base = esc.defers.size
   for st in body {
     if checker_self.has_err() {
@@ -549,25 +736,25 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
       if esc.active {
         esc.defers.push(st.body)
       } else {
-        checker_self.const_class_stores(st.body, in_init, self_name, owner_const, rw, esc)
+        checker_self.walk_init_stores(st.body, in_init, self_name, ctx, esc)
       }
       continue
     }
     if st.kind == st_if {
-      checker_self.const_class_stores(st.pre, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(st.pre, in_init, self_name, ctx, esc)
       if c = st.cond {
-        checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
+        checker_self.walk_init_stores_expr(c, in_init, self_name, ctx, esc)
       }
       esc_after_cond = esc.escaped
       cyc_after_cond = esc.has_self_cycle
       esc.escaped = esc_after_cond
       esc.has_self_cycle = cyc_after_cond
-      checker_self.const_class_stores(st.then_body, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(st.then_body, in_init, self_name, ctx, esc)
       esc_then = esc.escaped
       cyc_then = esc.has_self_cycle
       esc.escaped = esc_after_cond
       esc.has_self_cycle = cyc_after_cond
-      checker_self.const_class_stores(st.else_body, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(st.else_body, in_init, self_name, ctx, esc)
       esc_else = esc.escaped
       cyc_else = esc.has_self_cycle
       esc.escaped = esc_then || esc_else
@@ -575,26 +762,26 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
       continue
     }
     if st.kind == st_while {
-      checker_self.const_class_stores(st.pre, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(st.pre, in_init, self_name, ctx, esc)
       while !checker_self.has_err() {
         esc_before = esc.escaped
         cyc_before = esc.has_self_cycle
         if c = st.cond {
-          checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
+          checker_self.walk_init_stores_expr(c, in_init, self_name, ctx, esc)
         }
-        checker_self.const_class_stores(st.body, in_init, self_name, owner_const, rw, esc)
+        checker_self.walk_init_stores(st.body, in_init, self_name, ctx, esc)
         if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
           break
         }
       }
-      checker_self.const_class_stores(st.else_body, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(st.else_body, in_init, self_name, ctx, esc)
       continue
     }
     if st.kind == st_assign {
       if t = st.target {
         direct_self_field = (t.kind == ex_name && t.implicit_field) || (t.kind == ex_field && !t.method_call && !t.fn_ref && (if o = t.object { init_is_direct_self(o, self_name) } else { false }))
         if !direct_self_field {
-          checker_self.const_class_stores_expr(t, in_init, self_name, owner_const, rw, esc)
+          checker_self.walk_init_stores_expr(t, in_init, self_name, ctx, esc)
         }
       }
       if v = st.value {
@@ -602,52 +789,38 @@ pub fn (checker_self: Checker) const_class_stores(body: Array(Stmt), in_init: St
         if self_cycle {
           esc.has_self_cycle = true
         } else {
-          checker_self.const_class_stores_expr(v, in_init, self_name, owner_const, rw, esc)
+          checker_self.walk_init_stores_expr(v, in_init, self_name, ctx, esc)
         }
       }
       if checker_self.has_err() {
         return
       }
-      if t = st.target, t.kind == ex_field || (t.kind == ex_name && t.implicit_field) || (t.kind == ex_index && (if l = t.left, lt = l.ty { lt.is_carray() } else { false })) {
-        if obj = const_class_owner(t, owner_const) {
-          ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
-          if ot = ot_opt {
-            is_self_init_target = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
-            if !is_self_init_target || esc.escaped {
-              fname = if t.kind == ex_field || t.kind == ex_name { t.ident } else { "element" }
-              if is_self_init_target && esc.escaped {
-                checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()} after ${self_name} escapes initialize: a const class sets its fields only before ${self_name} escapes initialize")
-              } else {
-                checker_self.fail(t.loc, "cannot assign field ${fname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-              }
-              return
-            }
-          }
-        }
+      if t = st.target {
+        checker_self.check_init_assign(t, in_init, self_name, ctx, esc)
       }
       continue
     }
     for e in [st.expr, st.cond, st.target, st.value] {
       if x = e {
-        checker_self.const_class_stores_expr(x, in_init, self_name, owner_const, rw, esc)
+        checker_self.walk_init_stores_expr(x, in_init, self_name, ctx, esc)
       }
     }
-    checker_self.const_class_stores(st.pre, in_init, self_name, owner_const, rw, esc)
-    checker_self.const_class_stores(st.then_body, in_init, self_name, owner_const, rw, esc)
-    checker_self.const_class_stores(st.else_body, in_init, self_name, owner_const, rw, esc)
-    checker_self.const_class_stores(st.body, in_init, self_name, owner_const, rw, esc)
+    checker_self.walk_init_stores(st.pre, in_init, self_name, ctx, esc)
+    checker_self.walk_init_stores(st.then_body, in_init, self_name, ctx, esc)
+    checker_self.walk_init_stores(st.else_body, in_init, self_name, ctx, esc)
+    checker_self.walk_init_stores(st.body, in_init, self_name, ctx, esc)
   }
   while esc.defers.size > defer_base {
     if checker_self.has_err() {
       return
     }
     if dbody = esc.defers.pop() {
-      checker_self.const_class_stores(dbody, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(dbody, in_init, self_name, ctx, esc)
     }
   }
 }
 
-pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String, self_name: String, owner_const: Ty?, rw: ReceiverWrites, esc: InitEscape) {
+pub fn (checker_self: Checker) walk_init_stores_expr(e: Expr, in_init: String, self_name: String, ctx: InitStoreCtx, esc: InitEscape) {
   if checker_self.has_err() {
     return
   }
@@ -665,56 +838,44 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
             esc.escaped = true
           }
         } else {
-          checker_self.const_class_stores_expr(obj, in_init, self_name, owner_const, rw, esc)
+          checker_self.walk_init_stores_expr(obj, in_init, self_name, ctx, esc)
         }
       }
       return
     }
     if obj = e.object {
-      checker_self.const_class_stores_expr(obj, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(obj, in_init, self_name, ctx, esc)
     }
     if checker_self.has_err() {
       return
     }
     if e.method_call && e.ident == "initialize" {
-      if rec = e.object, rt = rec.ty, rt.is_class() && rt.is_const {
-        checker_self.fail(e.loc, "cannot call initialize directly on const class ${rt.show()}: a const class sets its fields only when constructed via new")
+      if rec = e.object {
+        checker_self.check_init_direct_call(e.loc, rec, ctx)
+      }
+      if checker_self.has_err() {
         return
       }
     }
     if e.method_call && e.resolved.size > 0 {
-      if rec = e.object, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
-        if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
-          if obj = const_class_owner(rec, owner_const) {
-            ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
-            if ot = ot_opt {
-              is_self_init_target = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
-              if !is_self_init_target || esc.escaped {
-                rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
-                if is_self_init_target && esc.escaped {
-                  checker_self.fail(e.loc, "cannot call mutating method ${e.ident} on field ${rname} of const class ${ot.show()} after ${self_name} escapes initialize: a const class sets its fields only before ${self_name} escapes initialize")
-                } else {
-                  checker_self.fail(e.loc, "cannot call mutating method ${e.ident} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-                }
-                return
-              }
-            }
-          }
-        }
+      if rec = e.object {
+        checker_self.check_init_mut_method(e.loc, rec, e.resolved, e.ident, in_init, self_name, ctx, esc)
       }
     }
     return
   }
   if e.kind == ex_call {
     if e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 {
-      if rec = e.receiver, rt = rec.ty, rt.is_class() && rt.is_const {
-        checker_self.fail(e.loc, "cannot call initialize directly on const class ${rt.show()}: a const class sets its fields only when constructed via new")
+      if rec = e.receiver {
+        checker_self.check_init_direct_call(e.loc, rec, ctx)
+      }
+      if checker_self.has_err() {
         return
       }
     }
     for x in [e.inner, e.object] {
       if y = x {
-        checker_self.const_class_stores_expr(y, in_init, self_name, owner_const, rw, esc)
+        checker_self.walk_init_stores_expr(y, in_init, self_name, ctx, esc)
       }
     }
     ord_i = 0
@@ -723,11 +884,11 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       if ord = e.arg_order, ord.size == e.args.size {
         ai = ord[ord_i]
       }
-      checker_self.const_class_stores_expr(e.args[ai], in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(e.args[ai], in_init, self_name, ctx, esc)
       ord_i += 1
     }
     if r = e.receiver {
-      checker_self.const_class_stores_expr(r, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(r, in_init, self_name, ctx, esc)
     }
     if b = e.block {
       if is_builtin_spawn_call(e) || e.callee == "parallel" {
@@ -737,14 +898,14 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
         // A spawn or parallel block created inside initialize may run after
         // initialize returns (including on another thread), so it does not
         // inherit initialize's field-write privilege.
-        checker_self.const_class_stores(b.body, "", self_name, owner_const, rw, InitEscape.new(false, ""))
+        checker_self.walk_init_stores(b.body, "", self_name, ctx, InitEscape.new(false, ""))
       } else if e.callee == "with" || e.callee == "try_with" {
-        checker_self.const_class_stores(b.body, in_init, self_name, owner_const, rw, esc)
+        checker_self.walk_init_stores(b.body, in_init, self_name, ctx, esc)
       } else {
         while !checker_self.has_err() {
           esc_before = esc.escaped
           cyc_before = esc.has_self_cycle
-          checker_self.const_class_stores(b.body, in_init, self_name, owner_const, rw, esc)
+          checker_self.walk_init_stores(b.body, in_init, self_name, ctx, esc)
           if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
             break
           }
@@ -755,24 +916,8 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       return
     }
     if e.resolved.size > 0 {
-      if rec = e.receiver, rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
-        if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
-          if obj = const_class_owner(rec, owner_const) {
-            ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
-            if ot = ot_opt {
-              is_self_init_target = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
-              if !is_self_init_target || esc.escaped {
-                rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
-                if is_self_init_target && esc.escaped {
-                  checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rname} of const class ${ot.show()} after ${self_name} escapes initialize: a const class sets its fields only before ${self_name} escapes initialize")
-                } else {
-                  checker_self.fail(e.loc, "cannot call mutating method ${e.callee} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-                }
-                return
-              }
-            }
-          }
-        }
+      if rec = e.receiver {
+        checker_self.check_init_mut_method(e.loc, rec, e.resolved, e.callee, in_init, self_name, ctx, esc)
       }
     }
     return
@@ -785,13 +930,13 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
       // A lambda created inside initialize may run after initialize returns
       // (including on another thread), so it does not inherit initialize's
       // field-write privilege.
-      checker_self.const_class_stores(b.body, "", self_name, owner_const, rw, InitEscape.new(false, ""))
+      checker_self.walk_init_stores(b.body, "", self_name, ctx, InitEscape.new(false, ""))
     }
     return
   }
   if e.kind == ex_switch {
     if c = e.cond {
-      checker_self.const_class_stores_expr(c, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(c, in_init, self_name, ctx, esc)
     }
     esc_after_cond = esc.escaped
     cyc_after_cond = esc.has_self_cycle
@@ -800,7 +945,7 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
     for cs in e.cases {
       esc.escaped = esc_after_cond
       esc.has_self_cycle = cyc_after_cond
-      checker_self.const_class_stores(cs.body, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(cs.body, in_init, self_name, ctx, esc)
       if esc.escaped {
         esc_any = true
       }
@@ -811,7 +956,7 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
     if e.else_body.size > 0 {
       esc.escaped = esc_after_cond
       esc.has_self_cycle = cyc_after_cond
-      checker_self.const_class_stores(e.else_body, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores(e.else_body, in_init, self_name, ctx, esc)
       if esc.escaped {
         esc_any = true
       }
@@ -825,54 +970,36 @@ pub fn (checker_self: Checker) const_class_stores_expr(e: Expr, in_init: String,
   }
   if e.kind == ex_binary {
     if l = e.left {
-      checker_self.const_class_stores_expr(l, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(l, in_init, self_name, ctx, esc)
     }
     if r = e.right {
-      checker_self.const_class_stores_expr(r, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(r, in_init, self_name, ctx, esc)
     }
     if checker_self.has_err() {
       return
     }
     if rec = binary_op_receiver(e) {
-      if rec.kind == ex_field || (rec.kind == ex_name && rec.implicit_field) || (rec.kind == ex_index && (if l = rec.left, lt = l.ty { lt.is_carray() } else { false })) {
-        if rt = rec.ty, rt.is_struct() && rw.writes(e.resolved) {
-          if obj = const_class_owner(rec, owner_const) {
-            ot_opt = if obj.kind == ex_name && obj.implicit_field { owner_const } else { obj.ty }
-            if ot = ot_opt {
-              is_self_init_target = in_init == "${ot.mod_name}.${ot.name}" && obj.kind == ex_name && (obj.ident == self_name || obj.implicit_field)
-              if !is_self_init_target || esc.escaped {
-                rname = if rec.kind == ex_field || rec.kind == ex_name { rec.ident } else { "element" }
-                if is_self_init_target && esc.escaped {
-                  checker_self.fail(e.loc, "cannot call mutating method ${fn_op_name(e.op)} on field ${rname} of const class ${ot.show()} after ${self_name} escapes initialize: a const class sets its fields only before ${self_name} escapes initialize")
-                } else {
-                  checker_self.fail(e.loc, "cannot call mutating method ${fn_op_name(e.op)} on field ${rname} of const class ${ot.show()}: a const class sets its fields only in initialize")
-                }
-                return
-              }
-            }
-          }
-        }
-      }
+      checker_self.check_init_mut_method(e.loc, rec, e.resolved, fn_op_name(e.op), in_init, self_name, ctx, esc)
     }
     return
   }
-  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr, e.splice] {
     if y = x {
-      checker_self.const_class_stores_expr(y, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(y, in_init, self_name, ctx, esc)
     }
   }
   for a in e.args {
-    checker_self.const_class_stores_expr(a, in_init, self_name, owner_const, rw, esc)
+    checker_self.walk_init_stores_expr(a, in_init, self_name, ctx, esc)
   }
   for a2 in e.elems {
-    checker_self.const_class_stores_expr(a2, in_init, self_name, owner_const, rw, esc)
+    checker_self.walk_init_stores_expr(a2, in_init, self_name, ctx, esc)
   }
   for a3 in e.field_exprs {
-    checker_self.const_class_stores_expr(a3, in_init, self_name, owner_const, rw, esc)
+    checker_self.walk_init_stores_expr(a3, in_init, self_name, ctx, esc)
   }
   for part in e.parts {
     if pe = part.expr {
-      checker_self.const_class_stores_expr(pe, in_init, self_name, owner_const, rw, esc)
+      checker_self.walk_init_stores_expr(pe, in_init, self_name, ctx, esc)
     }
   }
 }
@@ -1582,314 +1709,14 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
     }
     sname = fn_self_name(fnn)
     esc = InitEscape.new(in_init.size > 0, sname)
-    checker_self.handle_stores(fnn.body, in_init, sname, owner_ty, esc)
+    sctx = InitStoreCtx.new(store_kind_handle)
+    sctx.owner_ty = owner_ty
+    checker_self.walk_init_stores(fnn.body, in_init, sname, sctx, esc)
     if checker_self.has_err() {
       return
     }
   }
-  no_esc = InitEscape.new(false, "")
-  for cdef in checker_self.program.classes {
-    for fl in cdef.fields {
-      if d = fl.default {
-        checker_self.handle_stores_expr(d, "", "", nil, no_esc)
-        if checker_self.has_err() {
-          return
-        }
-      }
-    }
-  }
-  for sdef in checker_self.program.structs {
-    for fl in sdef.fields {
-      if d = fl.default {
-        checker_self.handle_stores_expr(d, "", "", nil, no_esc)
-        if checker_self.has_err() {
-          return
-        }
-      }
-    }
-  }
-}
-
-pub fn (checker_self: Checker) handle_stores(body: Array(Stmt), in_init: String, self_name: String, owner_ty: Ty?, esc: InitEscape) {
-  defer_base = esc.defers.size
-  for st in body {
-    if checker_self.has_err() {
-      return
-    }
-    if st.kind == st_defer {
-      if esc.active {
-        esc.defers.push(st.body)
-      } else {
-        checker_self.handle_stores(st.body, in_init, self_name, owner_ty, esc)
-      }
-      continue
-    }
-    if st.kind == st_if {
-      checker_self.handle_stores(st.pre, in_init, self_name, owner_ty, esc)
-      if c = st.cond {
-        checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
-      }
-      esc_after_cond = esc.escaped
-      cyc_after_cond = esc.has_self_cycle
-      esc.escaped = esc_after_cond
-      esc.has_self_cycle = cyc_after_cond
-      checker_self.handle_stores(st.then_body, in_init, self_name, owner_ty, esc)
-      esc_then = esc.escaped
-      cyc_then = esc.has_self_cycle
-      esc.escaped = esc_after_cond
-      esc.has_self_cycle = cyc_after_cond
-      checker_self.handle_stores(st.else_body, in_init, self_name, owner_ty, esc)
-      esc_else = esc.escaped
-      cyc_else = esc.has_self_cycle
-      esc.escaped = esc_then || esc_else
-      esc.has_self_cycle = cyc_then || cyc_else
-      continue
-    }
-    if st.kind == st_while {
-      checker_self.handle_stores(st.pre, in_init, self_name, owner_ty, esc)
-      while !checker_self.has_err() {
-        esc_before = esc.escaped
-        cyc_before = esc.has_self_cycle
-        if c = st.cond {
-          checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
-        }
-        checker_self.handle_stores(st.body, in_init, self_name, owner_ty, esc)
-        if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
-          break
-        }
-      }
-      checker_self.handle_stores(st.else_body, in_init, self_name, owner_ty, esc)
-      continue
-    }
-    if st.kind == st_assign {
-      if t = st.target {
-        direct_self_field = (t.kind == ex_name && t.implicit_field) || (t.kind == ex_field && !t.method_call && !t.fn_ref && (if o = t.object { init_is_direct_self(o, self_name) } else { false }))
-        if !direct_self_field {
-          checker_self.handle_stores_expr(t, in_init, self_name, owner_ty, esc)
-        }
-      }
-      if v = st.value {
-        self_cycle = esc.active && init_is_direct_self(v, self_name) && (if t = st.target { init_is_self_field_target(t, self_name) } else { false })
-        if self_cycle {
-          esc.has_self_cycle = true
-        } else {
-          checker_self.handle_stores_expr(v, in_init, self_name, owner_ty, esc)
-        }
-      }
-      if checker_self.has_err() {
-        return
-      }
-      if t = st.target, t.kind == ex_field {
-        if obj = t.object, ot = obj.ty {
-          for i, ht in checker_self.handle_tys {
-            if ot.is_class() && ot.name == ht.name && ot.mod_name == ht.mod_name {
-              is_self_init_target = in_init == "${ht.mod_name}.${ht.name}" && obj.kind == ex_name && obj.ident == self_name
-              if !is_self_init_target || esc.escaped {
-                at = checker_self.handle_at[i]
-                if is_self_init_target && esc.escaped {
-                  checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize or after ${self_name} escapes initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields before ${self_name} escapes initialize, or keep the changing value in one of its Mutexes")
-                } else {
-                  checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields in initialize, or keep the changing value in one of its Mutexes")
-                }
-                return
-              }
-            }
-          }
-        }
-      } else if t = st.target, t.kind == ex_name && t.implicit_field {
-        if ot = owner_ty {
-          for i, ht in checker_self.handle_tys {
-            if ot.is_class() && ot.name == ht.name && ot.mod_name == ht.mod_name {
-              is_self_init_target = in_init == "${ht.mod_name}.${ht.name}"
-              if !is_self_init_target || esc.escaped {
-                at = checker_self.handle_at[i]
-                if is_self_init_target && esc.escaped {
-                  checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize or after ${self_name} escapes initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields before ${self_name} escapes initialize, or keep the changing value in one of its Mutexes")
-                } else {
-                  checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.${t.ident} is assigned at ${t.loc.line()}:${t.loc.column()}; set its fields in initialize, or keep the changing value in one of its Mutexes")
-                }
-                return
-              }
-            }
-          }
-        }
-      }
-      continue
-    }
-    for e in [st.expr, st.cond, st.target, st.value] {
-      if x = e {
-        checker_self.handle_stores_expr(x, in_init, self_name, owner_ty, esc)
-      }
-    }
-    checker_self.handle_stores(st.pre, in_init, self_name, owner_ty, esc)
-    checker_self.handle_stores(st.then_body, in_init, self_name, owner_ty, esc)
-    checker_self.handle_stores(st.else_body, in_init, self_name, owner_ty, esc)
-    checker_self.handle_stores(st.body, in_init, self_name, owner_ty, esc)
-  }
-  while esc.defers.size > defer_base {
-    if checker_self.has_err() {
-      return
-    }
-    if dbody = esc.defers.pop() {
-      checker_self.handle_stores(dbody, in_init, self_name, owner_ty, esc)
-    }
-  }
-}
-
-pub fn (checker_self: Checker) handle_stores_expr(e: Expr, in_init: String, self_name: String, owner_ty: Ty?, esc: InitEscape) {
-  if checker_self.has_err() {
-    return
-  }
-  if e.kind == ex_name {
-    if esc.active && !esc.escaped && (init_is_direct_self(e, self_name) || (esc.has_self_cycle && e.implicit_field)) {
-      esc.escaped = true
-    }
-    return
-  }
-  if e.kind == ex_field {
-    if !e.method_call && !e.fn_ref {
-      if obj = e.object {
-        if init_is_direct_self(obj, self_name) {
-          if esc.active && esc.has_self_cycle {
-            esc.escaped = true
-          }
-        } else {
-          checker_self.handle_stores_expr(obj, in_init, self_name, owner_ty, esc)
-        }
-      }
-      return
-    }
-    if obj = e.object {
-      checker_self.handle_stores_expr(obj, in_init, self_name, owner_ty, esc)
-    }
-    if checker_self.has_err() {
-      return
-    }
-    if e.method_call && e.ident == "initialize" {
-      if rec = e.object, ot = rec.ty, ot.is_class() {
-        for i, ht in checker_self.handle_tys {
-          if ot.name == ht.name && ot.mod_name == ht.mod_name {
-            at = checker_self.handle_at[i]
-            checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.initialize is called directly at ${e.loc.line()}:${e.loc.column()}; construct a new instance instead")
-            return
-          }
-        }
-      }
-    }
-    return
-  }
-  if e.kind == ex_call {
-    if e.callee == "initialize" && !e.indirect && !e.type_call && e.lib_name.size == 0 {
-      if rec = e.receiver, ot = rec.ty, ot.is_class() {
-        for i, ht in checker_self.handle_tys {
-          if ot.name == ht.name && ot.mod_name == ht.mod_name {
-            at = checker_self.handle_at[i]
-            checker_self.fail(at, "${checker_self.handle_what[i]}: a ${ht.show()}, a class of Mutex and Channel fields, crosses as a handle only when no field of it is assigned after initialize, and ${ht.show()}.initialize is called directly at ${e.loc.line()}:${e.loc.column()}; construct a new instance instead")
-            return
-          }
-        }
-      }
-    }
-    for x in [e.inner, e.object] {
-      if y = x {
-        checker_self.handle_stores_expr(y, in_init, self_name, owner_ty, esc)
-      }
-    }
-    ord_i = 0
-    while ord_i < e.args.size {
-      ai = ord_i
-      if ord = e.arg_order, ord.size == e.args.size {
-        ai = ord[ord_i]
-      }
-      checker_self.handle_stores_expr(e.args[ai], in_init, self_name, owner_ty, esc)
-      ord_i += 1
-    }
-    if r = e.receiver {
-      checker_self.handle_stores_expr(r, in_init, self_name, owner_ty, esc)
-    }
-    if b = e.block {
-      if is_builtin_spawn_call(e) || e.callee == "parallel" {
-        if esc.active && !esc.escaped && init_body_mentions_self(b.body, self_name, b.params) {
-          esc.escaped = true
-        }
-        checker_self.handle_stores(b.body, "", self_name, owner_ty, InitEscape.new(false, ""))
-      } else if e.callee == "with" || e.callee == "try_with" {
-        checker_self.handle_stores(b.body, in_init, self_name, owner_ty, esc)
-      } else {
-        while !checker_self.has_err() {
-          esc_before = esc.escaped
-          cyc_before = esc.has_self_cycle
-          checker_self.handle_stores(b.body, in_init, self_name, owner_ty, esc)
-          if esc.escaped == esc_before && esc.has_self_cycle == cyc_before {
-            break
-          }
-        }
-      }
-    }
-    return
-  }
-  if e.kind == ex_lambda {
-    if b = e.block {
-      if esc.active && !esc.escaped && init_body_mentions_self(b.body, self_name, b.params) {
-        esc.escaped = true
-      }
-      checker_self.handle_stores(b.body, "", self_name, owner_ty, InitEscape.new(false, ""))
-    }
-    return
-  }
-  if e.kind == ex_switch {
-    if c = e.cond {
-      checker_self.handle_stores_expr(c, in_init, self_name, owner_ty, esc)
-    }
-    esc_after_cond = esc.escaped
-    cyc_after_cond = esc.has_self_cycle
-    esc_any = esc_after_cond
-    cyc_any = cyc_after_cond
-    for cs in e.cases {
-      esc.escaped = esc_after_cond
-      esc.has_self_cycle = cyc_after_cond
-      checker_self.handle_stores(cs.body, in_init, self_name, owner_ty, esc)
-      if esc.escaped {
-        esc_any = true
-      }
-      if esc.has_self_cycle {
-        cyc_any = true
-      }
-    }
-    if e.else_body.size > 0 {
-      esc.escaped = esc_after_cond
-      esc.has_self_cycle = cyc_after_cond
-      checker_self.handle_stores(e.else_body, in_init, self_name, owner_ty, esc)
-      if esc.escaped {
-        esc_any = true
-      }
-      if esc.has_self_cycle {
-        cyc_any = true
-      }
-    }
-    esc.escaped = esc_any
-    esc.has_self_cycle = cyc_any
-    return
-  }
-  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
-    if y = x {
-      checker_self.handle_stores_expr(y, in_init, self_name, owner_ty, esc)
-    }
-  }
-  for a in e.args {
-    checker_self.handle_stores_expr(a, in_init, self_name, owner_ty, esc)
-  }
-  for a2 in e.elems {
-    checker_self.handle_stores_expr(a2, in_init, self_name, owner_ty, esc)
-  }
-  for a3 in e.field_exprs {
-    checker_self.handle_stores_expr(a3, in_init, self_name, owner_ty, esc)
-  }
-  for part in e.parts {
-    if pe = part.expr {
-      checker_self.handle_stores_expr(pe, in_init, self_name, owner_ty, esc)
-    }
-  }
+  checker_self.walk_init_stores_defaults(InitStoreCtx.new(store_kind_handle))
 }
 
 // The part of a type spawn's rule refuses that names it best: an
