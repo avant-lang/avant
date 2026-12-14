@@ -2986,6 +2986,20 @@ pub fn (checker_self: Checker) inline_leave(s: InlineSave) {
   checker_self.loop_defer_depths = s.loop_defers
 }
 
+pub fn (checker_self: Checker) inline_pending_enter(b: Block, what: String, res: Ty): InlineSave {
+  s = checker_self.inline_enter(b, what, res)
+  checker_self.inline_pending_blocks.push(b)
+  checker_self.inline_pending_exits.push(PendingExits.new())
+  s
+}
+
+pub fn (checker_self: Checker) inline_pending_leave(s: InlineSave): PendingExits? {
+  exits = checker_self.inline_pending_exits.pop()
+  checker_self.inline_pending_blocks.pop()
+  checker_self.inline_leave(s)
+  exits
+}
+
 // Whether the builtin a lambda is given to walks elements, so the way
 // out of a refused `break`, `continue` or `?` is a `for`.
 pub fn (checker_self: Checker) inline_walks(what: String): Bool {
@@ -3149,13 +3163,9 @@ pub fn (checker_self: Checker) check_walk_body(b: Block, what: String) {
   masked = checker_self.pending_mask_names(b.params)
   walk_exits: PendingExits? = nil
   if b.paren {
-    s = checker_self.inline_enter(b, what, checker_self.t_void())
-    checker_self.inline_pending_blocks.push(b)
-    checker_self.inline_pending_exits.push(PendingExits.new())
+    s = checker_self.inline_pending_enter(b, what, checker_self.t_void())
     checker_self.check_body(b.body, checker_self.t_void(), false)
-    walk_exits = checker_self.inline_pending_exits.pop()
-    checker_self.inline_pending_blocks.pop()
-    checker_self.inline_leave(s)
+    walk_exits = checker_self.inline_pending_leave(s)
   } else {
     checker_self.loop_pending_exits.push(PendingExits.new())
     checker_self.check_body(b.body, checker_self.return_type, false)
@@ -3189,13 +3199,9 @@ pub fn (checker_self: Checker) check_walk_value(b: Block, what: String, res: Ty)
   use_want = !res.is_var() && !res.is_bool()
   walk_exits: PendingExits? = nil
   if b.paren {
-    s = checker_self.inline_enter(b, what, res)
-    checker_self.inline_pending_blocks.push(b)
-    checker_self.inline_pending_exits.push(PendingExits.new())
+    s = checker_self.inline_pending_enter(b, what, res)
     bt = checker_self.check_block_value_as(b, use_want, res)
-    walk_exits = checker_self.inline_pending_exits.pop()
-    checker_self.inline_pending_blocks.pop()
-    checker_self.inline_leave(s)
+    walk_exits = checker_self.inline_pending_leave(s)
   } else {
     checker_self.loop_pending_exits.push(PendingExits.new())
     bt = checker_self.check_block_value_as(b, use_want, res)

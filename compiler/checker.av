@@ -5286,15 +5286,11 @@ pub class Checker {
       pending_before = self.pending_adds
       saved_loops = self.loop_depth
       self.loop_depth = 0
-      s = inline_enter(b, "Array(T).new", elem)
-      self.inline_pending_blocks.push(b)
-      self.inline_pending_exits.push(PendingExits.new())
+      s = inline_pending_enter(b, "Array(T).new", elem)
       masked = self.pending_mask_names(b.params)
       bt = check_block_value_as(b, true, elem)
       detach_and_unmask(b.params, masked)
-      inline_exits = self.inline_pending_exits.pop()
-      self.inline_pending_blocks.pop()
-      inline_leave(s)
+      inline_exits = inline_pending_leave(s)
       self.loop_depth = saved_loops
       self.end_for_vars(saved_for)
       self.pop_scope()
@@ -12876,15 +12872,11 @@ pub class Checker {
             return t_void()
           }
         }
-        s = inline_enter(b, expr.callee, res)
-        self.inline_pending_blocks.push(b)
-        self.inline_pending_exits.push(PendingExits.new())
+        s = inline_pending_enter(b, expr.callee, res)
         masked = self.pending_mask_names(b.params)
         result = check_with_body(b, !dropped, !dropped && !res.is_var(), res)
         detach_and_unmask(b.params, masked)
-        inline_exits = self.inline_pending_exits.pop()
-        self.inline_pending_blocks.pop()
-        inline_leave(s)
+        inline_exits = inline_pending_leave(s)
         finish_pending_inline_exits(saved, is_try, b, masked, inline_exits)
         if !dropped && !res.is_var() && (!self.has_err() || self.weak_at == self.errors.pushes) {
           if b.body.size == 0 && !res.is_void() {
