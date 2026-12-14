@@ -51,7 +51,7 @@ fn main: Int {
 
     p_else = "${dir}/opaque_else_guard_binder.av"
     _ = fs.write(p_else, "import std.gc\n\nfn e {\n  gc.collect()\n}\n\nstruct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn may_fail(ok: Bool): Int | MyErr {\n  if ok {\n    1\n  } else {\n    MyErr { msg: \"fail\" }\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    _ = trigger(true)\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn trigger(ok: Bool): Int {\n  v = may_fail(ok) else e {\n    _ = e.msg\n    return 0\n  }\n  v\n}\n")
-    if res = process.output(compiler, ["dump", p_else]) {
+    if res = process.output("/usr/bin/env", ["-u", "AVANT_CHECK_VERDICTS", compiler, "dump", p_else]) {
       t.check_eq(res.status, 0, "dump opaque_else_guard_binder succeeds: ${res.stderr}")
       t.check(!mir_main_has_bounds_check(res.stdout), "else-guard binder shadowing opaque fn is tracked as local rather than calling outer fn")
     } else _ {

@@ -152,7 +152,7 @@ fn main: Int {
   t.test("for-in-walk-mark-with-gc-finalize-not-marked-proven", () {
     p = "${dir}/for_walk_with_finalizer.av"
     _ = fs.write(p, "import std.gc\n\nclass Tok {\n  pub id: Int = 0\n}\n\nfn arm {\n  tok = Tok.new()\n  gc.finalize(tok, () { })\n}\n\nfn main {\n  arm()\n  arr = [1, 2, 3, 4]\n  sum = 0\n  for x in arr {\n    tok = Tok.new()\n    sum += tok.id + x\n  }\n  puts(sum)\n}\n")
-    if dump_res = process.output(compiler, ["dump", p]) {
+    if dump_res = process.output("/usr/bin/env", ["-u", "AVANT_CHECK_VERDICTS", compiler, "dump", p]) {
       t.check_eq(dump_res.status, 0, "dump for_walk_with_finalizer succeeds: ${dump_res.stderr}")
       t.check(dump_res.stdout.contains("avant_array_walk_begin"), "for-in walk in finalizer module keeps walk mark")
       t.check(!dump_res.stdout.contains("a defect of the compiler"), "for-in walk mark in finalizer module is not tagged as a compiler defect")
