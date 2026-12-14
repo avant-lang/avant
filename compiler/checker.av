@@ -12633,6 +12633,41 @@ pub class Checker {
     check_block_value(block)
   }
 
+  fn inline_leave_ty(has_want: Bool, want: Ty, use_ret: Bool): Ty {
+    if has_want {
+      return want
+    }
+    if use_ret && !self.return_type.is_var() {
+      return self.return_type
+    }
+    t_void()
+  }
+
+  fn fail_block_value(loc: Location, d0: Int): Ty {
+    fail(loc, "block must end with a value")
+    pop_defers_to(d0)
+    self.pop_scope()
+    t_int()
+  }
+
+  fn check_block_tail_expr(e: Expr, has_want: Bool, want: Ty, void_if_ok: Bool, restore_void: Bool): Ty {
+    saved_void_ok = self.ctx.if_void_ok
+    if void_if_ok && e.kind == ex_switch && e.op == tk_if {
+      self.ctx.if_void_ok = true
+    }
+    use_want = has_want
+    if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
+      use_want = false
+    }
+    scan_pending_expr(e)
+    ty = check_expr_flag(e, use_want, want)
+    if restore_void {
+      self.ctx.if_void_ok = saved_void_ok
+    }
+    self.register_spawn_pending_expr(e, "")
+    ty
+  }
+
   pub fn check_block_value(block: Block): Ty {
     check_block_value_as(block, false, t_int())
   }
@@ -12664,31 +12699,14 @@ pub class Checker {
       if i == block.body.size - 1 {
         if stmt.kind == st_expr {
           if e = stmt.expr {
-            saved_void_ok = self.ctx.if_void_ok
-            if e.kind == ex_switch && e.op == tk_if && has_want && want.includes_void() {
-              self.ctx.if_void_ok = true
-            }
-            use_want = has_want
-            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
-              use_want = false
-            }
-            scan_pending_expr(e)
-            ty = check_expr_flag(e, use_want, want)
-            self.ctx.if_void_ok = saved_void_ok
-            self.register_spawn_pending_expr(e, "")
+            ty = check_block_tail_expr(e, has_want, want, has_want && want.includes_void(), true)
             if ty.is_void() && !(has_want && want.includes_void()) {
               if self.block_leaves(block.body) {
                 rescan_defers_exit(d0)
                 self.pop_scope()
-                if has_want {
-                  return want
-                }
-                return t_void()
+                return inline_leave_ty(has_want, want, false)
               }
-              fail(stmt.loc, "block must end with a value")
-              pop_defers_to(d0)
-              self.pop_scope()
-              return t_int()
+              return fail_block_value(stmt.loc, d0)
             }
             rescan_defers_exit(d0)
             self.pop_scope()
@@ -12709,15 +12727,9 @@ pub class Checker {
           if self.block_leaves(block.body) {
             rescan_defers_exit(d0)
             self.pop_scope()
-            if has_want {
-              return want
-            }
-            return t_void()
+            return inline_leave_ty(has_want, want, false)
           }
-          fail(stmt.loc, "block must end with a value")
-          pop_defers_to(d0)
-          self.pop_scope()
-          return t_int()
+          return fail_block_value(stmt.loc, d0)
         }
         if stmt.kind == st_break || stmt.kind == st_continue {
           // A break that leaves no loop says so first: the block's
@@ -12730,10 +12742,7 @@ pub class Checker {
             return t_int()
           }
         }
-        fail(stmt.loc, "block must end with a value")
-        pop_defers_to(d0)
-        self.pop_scope()
-        return t_int()
+        return fail_block_value(stmt.loc, d0)
       }
       check_block_stmt(stmt, self.return_type, false)
     }
@@ -12774,35 +12783,16 @@ pub class Checker {
           }
           rescan_defers_exit(d0)
           if self.inline_what.size > 0 {
-            if has_want {
-              return want
-            }
-            if !self.return_type.is_var() {
-              return self.return_type
-            }
+            return inline_leave_ty(has_want, want, true)
           }
           return t_void()
         }
         if st.kind == st_expr {
           if e = st.expr {
-            if e.kind == ex_switch && e.op == tk_if && (!has_want || want.is_void() || want.includes_void()) {
-              self.ctx.if_void_ok = true
-            }
-            use_want = has_want
-            if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
-              use_want = false
-            }
-            scan_pending_expr(e)
-            ty = check_expr_flag(e, use_want, want)
-            self.register_spawn_pending_expr(e, "")
+            ty = check_block_tail_expr(e, has_want, want, !has_want || want.is_void() || want.includes_void(), false)
             rescan_defers_exit(d0)
             if ty.is_void() && self.inline_what.size > 0 && self.block_leaves(b.body) {
-              if has_want {
-                return want
-              }
-              if !self.return_type.is_var() {
-                return self.return_type
-              }
+              return inline_leave_ty(has_want, want, true)
             }
             return ty
           }
@@ -12830,12 +12820,7 @@ pub class Checker {
     }
     rescan_defers_exit(d0)
     if want_value && self.inline_what.size > 0 && self.block_leaves(b.body) {
-      if has_want {
-        return want
-      }
-      if !self.return_type.is_var() {
-        return self.return_type
-      }
+      return inline_leave_ty(has_want, want, true)
     }
     t_void()
   }
